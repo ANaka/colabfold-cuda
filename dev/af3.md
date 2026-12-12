@@ -2926,3 +2926,18 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
 - **8-seed `af3-kitchen-sink` audit (`af3/bonds.py`)**: ligand bond RMS `0.0506 -> 0.0496 A` mean (max `0.057 -> 0.056`), mean pLDDT `75.85 -> 75.62`.
 - **Gate**: 17/20 cold + all 32 served arms (`0.0000 A`) passed unchanged; re-recorded `af3/gate-baseline.h100-pcie.json` for 3 single-seed f16 reduction-order moves (`protenix2-6mrr 0.661 -> 1.522 A` returning to pre-`upswiglu90` `1.515 A` at identical `pLDDT 87.83/87.80, pTM 0.8817/0.8815`; `af3-kitchen-sink pLDDT 82.58 -> 81.72`; unfolded `af3-glycan pLDDT 47.06 -> 44.98`). `sm_80` and `sm_75` compile clean.
 
+### Hopper FP8 `e4m3` OuterProductMean (`gopm::inK8` + `fp8GemmTN`) + GH200 `b465083`/`b533b46` (H100 PCIe)
+
+- **`af3/src/gopmin.cuh`, `af3/src/trunk.cuh`** (`AF3_OPM8=0` off): inspired by A100 `14b6225`'s 8-seed OPM accuracy proof, added `gopm::inK8<CM, O, LN_GIVEN>` (`0` spills, `90/128` regs) which fuses LayerNorm (or reads `lnGiven` for `CM=128` Protenix-2 / OpenDDE) + `L`/`R` projection + mask + `e4m3` quantization (`scale8 = 4.f`) + shared-memory transpose directly into `[n*O][Sp]` (`Sp = ceil16(S)`, zero-padded past `S`, half the bytes of f16 `opm.lr`), feeding cuBLASLt `fp8GemmTN` (full FP32 accumulation).
+- **GH200 `b533b46` & `b465083`** (`af3/src/upswiglu90.cuh` synced verbatim from GH200, `af3/src/diffusion.cuh`): 3-part `n96` `upSwiglu90K` (`AF3_UPSW3=0` off) for Boltz-2's conditioned transition and `E8B` (`AF3_NR8=0` off) `upSwiglu90K` for Chai-1 / RoseTTAFold 3.
+- Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`5e33ff6` -> this commit, `5CAJ + 7,907 MSA`):
+  - **Boltz-2**: trunk `337.6 -> 318.2 ms (-19.4 ms, -5.8%)`, diffusion `283.4 -> 271.4 ms (-12.0 ms, -4.2%)`, whole fold **`639.9 -> 607.7 ms (-32.2 ms, -5.0%, 1.47x vs main)`**, pLDDT `95.03 / 95.12`.
+  - **Protenix-2**: trunk `463.2 -> 443.5 ms (-19.7 ms, -4.3%)`, diffusion `266.6 -> 266.4`, whole fold **`749.8 -> 728.5 ms (-21.3 ms, -2.8%, 1.38x vs main)`**, pLDDT `94.94 / 94.95`.
+  - **Chai-1**: trunk `331.2 -> 329.9`, diffusion `163.1 -> 157.9 ms (-5.1 ms, -3.1%)`, whole fold **`515.1 -> 509.4 ms (-5.8 ms, -1.1%)`**, pLDDT `93.70 / 93.70`.
+  - **AlphaFold 3**: trunk `171.8 -> 169.4 ms (-2.4 ms, -1.4%)`, diffusion `248.6 -> 248.1`, whole fold **`435.8 -> 432.6 ms (-3.1 ms)`**, pLDDT `95.39 / 95.44`.
+- **8-seed ligand bond & pLDDT audits (`af3/bonds.py`)**:
+  - Boltz-2 `5CAJ+7,907 MSA+ATP`: mean pLDDT `95.16 -> 95.17`, ligand `0.0516 -> 0.0525 A` (max `0.059 -> 0.063`).
+  - Protenix-2 `5CAJ+7,907 MSA+ATP`: mean pLDDT `94.70 -> 94.68`, ligand `0.0483 -> 0.0489 A` (max `0.052 -> 0.054`).
+  - Chai-1 `5CAJ+ATP`: mean pLDDT `92.01 -> 92.02`, ligand `0.0460 -> 0.0474 A` (max `0.056 -> 0.061`).
+- **Gate & portability**: `af3/gate.py` passed **20/20 cold + 32/32 served (`0.0000 A`) unchanged**; `sm_80` and `sm_75` compile clean.
+
