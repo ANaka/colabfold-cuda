@@ -1158,3 +1158,30 @@ jobs per server. Pooled medians of six per arm, ms. 390 tokens 838.95 → 841.50
 All selected PDBs matched, including eight GOL seeds each on 5CAJ with MSA
 and on 6MRR with SEP at residue 3 (mean ligand bond RMS 0.02169 and 0.02050 Å).
 All three gates passed. Left this trial out.
+
+### H100A, 2026-12-12, 8×16 right edge in triOutG90K
+
+The 2×64 body stays intact. For 193–207 tokens padded to 208, the last
+16 columns use eight rows per block, one row per warp. TMA reads the
+product in four-row groups, the pair in eight-row groups. Output still
+goes directly to the pair. At 195 this cuts 392 tiles to 319, four waves
+to three on 114 SMs. No change in precision or settings.
+
+Warm servers, 21 passes including LM, ABBA against 5e1ac52a. Whole folds
+on 1BRS A:D, 195 tokens, Fast 600M, 14 jobs per side, 301.15 → 293.75 ms.
+5CAJ with deep MSA, 261 tokens, ef2.1, six jobs per side, 1051.80 → 1053.35 ms
+on the unchanged path. The earlier trial including 261 cut no kernel time
+there (CUPTI 114.02 → 114.62 ms across 1174 calls). Kept the shorter range.
+
+Fast CUPTI, 195 tokens, 1008 calls, 62.03 → 54.40 ms, 61.5 → 54.0 us/call.
+Streaming estimate 30.6 us (read and write 195² pair rows plus read 195×208
+product rows, 512 bytes each at 1.949 TB/s), 1.76×. Hot weights cost ~7.1 us
+at 8.84 TB/s. Gate and projection take at least 10.25 us on the tensor cores.
+
+1BRS A:D + GOL, 201 tokens, ef2.1 seeds 0–7. Eight byte-identical PDBs,
+mean bond RMS 0.02411 Å, max 0.03495 Å, mean pLDDT 94.58. Median over
+the seven warm folds 548.1 → 531.3 ms.
+6MRR + GOL with SEP at residue 3 (83 tokens, outside this dispatch) also
+matched the prior eight seeds, mean bond RMS 0.02050 Å. Additional Fast
+600M checks on 5CAJ prefixes without MSA, first warm PDB identical at
+193, 194, 196, 199, 200, 202, 205, 207 and 208 tokens.

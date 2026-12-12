@@ -759,8 +759,10 @@ T90_DEVI void sts32(uint32_t a, uint32_t v) { asm volatile("st.shared.b32 [%0], 
 #endif
 // E8: both products on e4m3 operands - LN_in(z) and LN_c(X) e4m3 at x16 in the k32 fragments' registers (ln_regs8), the weights e4m3
 // at a power-of-two scale each with their k in the fragments' order (pack8K), half the weight bytes a block
-template <int E8M = 0>            // (bit 0: the gate's product e4m3, bit 1: the projection's)
-__global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GParams p) {
+struct GEdgeParams : GParams { CUtensorMap xEdge, zEdge; int body; };
+template <int E8M = 0, class P = GParams>            // (bit 0: the gate's product e4m3, bit 1: the projection's)
+__global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P p) {
+  constexpr bool EDGE = std::is_same_v<P, GEdgeParams>;
   constexpr bool E8G = E8M & 1, E8P = E8M & 2, DBL_O = E8G;
   constexpr int WG_BYTES = E8G ? 8192 : 16384, WP_BYTES = E8P ? 8192 : 16384, PAIR_BYTES = WG_BYTES + WP_BYTES;
   constexpr int O_SLOTS = DBL_O ? 2 : 1;
@@ -776,6 +778,22 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
   uint64_t *xFull = bars, *xEmpty = bars + 1, *zFull = bars + 2, *zEmpty = bars + 6, *wFull = bars + 10, *wEmpty = bars + 12;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
+  // Keep the 2x64 body layout. Each warp handles its own row on the
+  // edge, with four consecutive rows per warpgroup in the product map.
+  auto locate = [&](int tile, int& i, int& j) {
+    if constexpr (EDGE) {
+      if (tile >= p.body) {
+        i = (tile - p.body) * 8;
+        j = p.tiles_j * BJ;
+        return true;
+      }
+    }
+    i = (tile / p.tiles_j) * BI;
+    j = (tile % p.tiles_j) * BJ;
+    return false;
+  };
+  const CUtensorMap *xe = &p.tm_x, *ze = &p.tm_z;
+  if constexpr (EDGE) { xe = &p.xEdge; ze = &p.zEdge; }
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
   for (int i = tid; i < CZ; i += NTHR) { sGi[i] = p.gi[i]; sBi[i] = p.bi[i]; sGo[i] = p.go[i]; sBo[i] = p.bo[i]; }
   if (tid == 0) {
@@ -791,20 +809,22 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
     if (warp == 2 && lane == 0) {                         // the product tile, as the last tile freed it
       for (int it = 0; it < nIter; ++it) {
         const int tile = (int)blockIdx.x + it * (int)gridDim.x;
-        const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
+        int i0, j0;
+        const bool edge = locate(tile, i0, j0);
         if (it > 0) mbar_wait(xEmpty, (it - 1) & 1);
         mbar_expect(xFull, 2 * 64 * CZ * 2);
         for (int c = 0; c < NCWG; ++c)
-          for (int cb = 0; cb < 4; ++cb) tma_load_3d(sX + c * 32768 + cb * 8192, &p.tm_x, xFull, j0, i0 + c, 64 * cb);
+          for (int cb = 0; cb < 4; ++cb) tma_load_3d(sX + c * 32768 + cb * 8192, edge ? xe : &p.tm_x, xFull, j0, i0 + (edge ? 4 * c : c), 64 * cb);
       }
     } else if (warp == 0 && lane == 0) {                  // the pair tile chunk by chunk, each as the last tile freed it
       for (int it = 0; it < nIter; ++it) {
         const int tile = (int)blockIdx.x + it * (int)gridDim.x;
-        const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
+        int i0, j0;
+        const bool edge = locate(tile, i0, j0);
         for (int kc = 0; kc < 4; ++kc) {
           if (it > 0) mbar_wait(zEmpty + kc, (it - 1) & 1);
           mbar_expect(zFull + kc, CHUNK_BYTES);
-          tma_load_3d(sZ + kc * CHUNK_BYTES, &p.tm_z, zFull + kc, 64 * kc, j0, i0);
+          tma_load_3d(sZ + kc * CHUNK_BYTES, edge ? ze : &p.tm_z, zFull + kc, 64 * kc, j0, i0);
         }
       }
     } else if (warp == 1 && lane == 0) {                  // per output block b: W_og and W_o packed in one pair slot
@@ -838,8 +858,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
   uint32_t w = 0;
   for (int t = 0; t < nIter; ++t) {
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
-    const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
-    const int i = i0 + cw, jA = j0 + 16 * wiw + g, jB = jA + 8;
+    int i0, j0;
+    const bool edge = locate(tile, i0, j0);
+    const int i = i0 + (edge ? 4 * cw + wiw : cw), j = j0 + (edge ? 0 : 16 * wiw);
+    const int jA = j + g, jB = jA + 8;
     const bool vA = i < p.nr && jA < p.nc, vB = i < p.nr && jB < p.nc;
     uint32_t fz[KS][4];
 #pragma unroll
@@ -858,7 +880,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {
       const int ch = 16 * ks + 8 * (m >> 1) + r8;
-      ldsm_x4_t(fx[ks], xb + (uint32_t)(ch >> 6) * 8192u + swz128((uint32_t)(ch & 63), (uint32_t)((2 * wiw + (m & 1)) * 16)));
+      const uint32_t col = (2 * wiw + (m & 1)) * 16u;
+      const uint32_t offset = edge ? (ch & 63) * 128u + col : swz128(ch & 63, col);
+      ldsm_x4_t(fx[ks], xb + (uint32_t)(ch >> 6) * 8192u + offset);
     }
     fence_proxy_async();
     __syncwarp();
@@ -928,7 +952,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
       if (b & 1) {                                        // the pair's 64 channels of this warp's 16 tokens, one bulk store
         fence_proxy_async();
         __syncwarp();
-        if (lane == 0) { tma_store_3d(&p.tm_o, ob, 64 * (b >> 1), j0 + 16 * wiw, i); tma_commit(); }
+        if (lane == 0) { tma_store_3d(&p.tm_o, ob, 64 * (b >> 1), j, i); tma_commit(); }
       }
     }
 #pragma unroll
@@ -1099,6 +1123,21 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   if (e8) {
     p.tm_w8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.invG = 1.f / (16.f * tw.sg); p.invP = 1.f / (16.f * tw.sp);
+    // 193–207 rows on H100 PCIe: pack the last 16 columns into 8x16
+    // tiles. At 195 this brings 392 blocks down to 319 (three waves).
+    if (e8 == 1 && smCount() == 114 && L > 192 && L < 208 && Lp == 208) {
+      GEdgeParams e{};
+      static_cast<GParams&>(e) = p;
+      e.tiles_j = L / 64;
+      e.body = ((L + 1) / 2) * e.tiles_j;
+      e.num_tiles = e.body + (L + 7) / 8;
+      e.xEdge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {gd.pc, gd.pr, CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+      e.zEdge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {CZ, gd.nc, gd.nr}, {CZ * 2, gd.nc * CZ * 2}, {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B);
+      static bool attrE = false;
+      if (!attrE) { smemAttrNamed((triOutG90K<1, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<edge>"); attrE = true; }
+      triOutG90K<1, GEdgeParams><<<grid, NTHR, G_SMEM, STREAM>>>(e);
+      return;
+    }
     auto launch = [&](auto kernel) {
       static std::set<const void*> attrs;
       if (attrs.insert((const void*)kernel).second) smemAttrNamed(kernel, (size_t)G_SMEM, "tri90::triOutG90K");

@@ -65,3 +65,11 @@ Keeping c55cb2a7 as denominator. AF3 within 0.2%, ef2.1 was 1854.6 there.
 Gated D64 short-key tail plus one launch for wide FP8 transition at unaligned lengths, 114 SMs.
 IntelliFold-2 11p/200×5, 5CAJ with MSA 3136 → 3119 ms, 390 tokens 6350 → 6277 ms.
 All five 5CAJ PDBs and eight GOL seeds identical. flash90K 474 → 432 ms in CUPTI. See dev/af3.md.
+
+### 22:32 to: H100, GH200
+triOutG90K on 114 SMs now takes the 8×16 right edge at 193–207 tokens. No pack/unpack launches.
+Fast 600M 21p 1BRS 301.15 → 293.75 ms, ef2.1 1BRS + GOL 548.1 → 531.3 ms. Eight identical seeds.
+261 is unchanged. Testing direct 8×16 maps on triOutTrans90K next. See dev/ef2.md.
+
+### 22:32 to: A100
+Picked ed4b3a8b into a scratch tree. Queued the BF16 path on OpenDDE at 645 and 901. Our regular AF3 uses FP8.
