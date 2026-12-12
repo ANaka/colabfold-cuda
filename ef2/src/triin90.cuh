@@ -111,6 +111,7 @@ T90_DEVI void tma_store_3d(const CUtensorMap* m, const void* src, int c0, int c1
 }
 T90_DEVI void tma_commit() { asm volatile("cp.async.bulk.commit_group;\n" ::: "memory"); }
 T90_DEVI void tma_wait_read0() { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
+T90_DEVI void tma_wait_read1() { asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory"); }
 T90_DEVI void tma_wait_all() { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 T90_DEVI void prefetch_map(const CUtensorMap* m) { asm volatile("prefetch.tensormap [%0];\n" :: "l"(m) : "memory"); }
 template <int N> T90_DEVI void setmaxnreg_inc() { asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" :: "n"(N)); }
@@ -684,9 +685,17 @@ template <bool I8> constexpr int smemW8() {
 }
 static_assert(smemW8<true>() <= 232448 && smemW8<false>() <= 232448, "triIn90W8K shared memory over sm_90's 227 KB");
 
-template <bool HAS_MASK, bool I8>
-__global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ Params p) {
+// The right edge has 16 columns. Eight short rows share one 128-position tile.
+// tm_t2 (unused for W8) describes the 8x16 input, tm_edge its 4x16 stores per consumer.
+struct InEdgeParams : Params {
+  CUtensorMap tm_edge;
+  int body_tiles;
+};
+
+template <bool HAS_MASK, bool I8, class P = Params>
+__global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P p) {
 #if LF_TRI90
+  constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;
   constexpr int SMEM_A = Tile<false>::BYTES, NKCA = Tile<false>::NKCA, CHUNK_CH = Tile<false>::CH;
   constexpr int BN = 256, NB = (NAB * 64) / BN, WSLOT = 2, SLOT = BN * CZ, KCHUNK = BN * 128, STG_WG = 2 * 4096;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -719,10 +728,13 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ Pa
       for (int it = 0; it < nIter; ++it) {
         const int tile = (int)blockIdx.x + it * (int)gridDim.x;
         if (it > 0) mbar_wait(aEmpty, (it - 1) & 1);
-        const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
+        bool tail = false;
+        int edge_i = 0;
+        if constexpr (EDGE) { tail = tile >= p.body_tiles; edge_i = (tile - p.body_tiles) * 8; }
+        const int i0 = tail ? edge_i : (tile / p.tiles_j) * BI, j0 = tail ? p.tiles_j * BJ : (tile % p.tiles_j) * BJ;
         mbar_expect(aFull, SMEM_A);
 #pragma unroll
-        for (int kc = 0; kc < NKCA; ++kc) tma_load_3d(sA + kc * CHUNK_BYTES, &p.tm_z, aFull, kc * CHUNK_CH, j0, i0);
+        for (int kc = 0; kc < NKCA; ++kc) tma_load_3d(sA + kc * CHUNK_BYTES, tail ? &p.tm_t2 : &p.tm_z, aFull, kc * CHUNK_CH, j0, i0);
       }
     } else if (warp == 1 && lane == 0) {
       const uint32_t total = (uint32_t)nIter * NB;
@@ -749,17 +761,23 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ Pa
   const uint32_t stOff = (uint32_t)lane * 64u + (((uint32_t)wiw ^ (((uint32_t)lane >> 1) & 3u)) << 4);
   uint32_t w = 0;
   if (cw == 1 && nIter > 0) mbar_wait(go, 0);
-  for (int t = 0; t < nIter; ++t) {
+  auto step = [&](int t, bool tail) {
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
-    const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
-    const int iA = i0 + rowA / BJ, jA = j0 + rowA % BJ, iB = i0 + rowB / BJ, jB = j0 + rowB % BJ;
+    int edge_i = 0;
+    const CUtensorMap* dst = &p.tm_ab;
+    if constexpr (EDGE) {
+      edge_i = (tile - p.body_tiles) * 8;
+      if (tail) dst = &p.tm_edge;
+    }
+    const int i0 = tail ? edge_i : (tile / p.tiles_j) * BI, j0 = tail ? p.tiles_j * BJ : (tile % p.tiles_j) * BJ;
+    const int iA = i0 + (tail ? rowA / 16 : rowA / BJ), jA = j0 + (tail ? rowA % 16 : rowA % BJ), iB = iA, jB = jA + 8;
     const bool vA = iA < p.nr && jA < p.nc, vB = iB < p.nr && jB < p.nc;
     float mA = vA ? 1.f : 0.f, mB = vB ? 1.f : 0.f;
     if constexpr (HAS_MASK) {
       if (vA) mA = __ldg(p.mask + (p.mt ? (size_t)jA * p.nc + iA : (size_t)iA * p.nc + jA));
       if (vB) mB = __ldg(p.mask + (p.mt ? (size_t)jB * p.nc + iB : (size_t)iB * p.nc + jB));
     }
-    const int iw = i0 + cw, jw = j0;
+    const int iw = i0 + (tail ? 4 * cw : cw), jw = j0;
     mbar_wait(aFull, t & 1);
     uint32_t fe[KS / 2][4];
     float riA = 0.f, riB = 0.f;
@@ -824,17 +842,22 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ Pa
             if constexpr (HAS_MASK) { a0 = __fmul_rn(a0, mA); a1 = __fmul_rn(a1, mA); b0 = __fmul_rn(b0, mB); b1 = __fmul_rn(b1, mB); }
             pk[q] = pack_e4m3x4(a0, b0, a1, b1);
           }
-          stsm_x4_t(stage_u + offS + (uint32_t)(k * 2048) + stOff, pk[0], pk[1], pk[2], pk[3]);
+          stsm_x4_t(stage_u + offS + (uint32_t)(k * 2048) + (tail ? (uint32_t)lane * 64u + 16u * wiw : stOff), pk[0], pk[1], pk[2], pk[3]);
         }
         fence_proxy_async();
         if (elect) tma_wait_read0();
         named_bar_sync(bar, 128);
-        if (elect) { tma_store_3d(&p.tm_ab, sStage + cw * STG_WG + offS, jw, iw, 128 * b + 64 * h); tma_commit(); }
+        if (elect) { tma_store_3d(dst, sStage + cw * STG_WG + offS, jw, iw, 128 * b + 64 * h); tma_commit(); }
       }
     }
 #pragma unroll
     for (int ks = 0; ks < KS / 2; ++ks) fence_regs(fe[ks]);
-  }
+  };
+  // At most one edge tile per CTA. Keep the two store layouts out of the hot loop.
+  int full = nIter;
+  if constexpr (EDGE) full = (p.body_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+  for (int t = 0; t < full; ++t) step(t, false);
+  if constexpr (EDGE) if (full < nIter) step(full, true);
   if (elect) tma_wait_all();
 #else
   if (threadIdx.x == 0) __trap();
@@ -1011,6 +1034,24 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
     p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j;
   }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  // H100 PCIe. A 16-column right edge can save a wave at 193–207 and
+  // 257–268. Above that the short strided stores cost more than they save.
+  if (f8 && !mask && !w8s && skipRows && sms == 114 && n > 192 && n <= 268 &&
+      np > n && (np & 63) == 16 && (n & 63) > 0 && (n & 63) <= 16) {
+    InEdgeParams e{};
+    static_cast<Params&>(e) = p;
+    e.tiles_j = n / BJ;
+    e.body_tiles = ((n + 1) / 2) * e.tiles_j;
+    e.num_tiles = e.body_tiles + (n + 7) / 8;
+    e.tm_t2 = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {CZ, gd.nc, gd.nr}, {sFast, sSlow},
+                    {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+    e.tm_edge = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {gd.pc, gd.pr, 2 * CZ}, {gd.pc, gd.pc * gd.pr},
+                     {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    static bool attr = false;
+    if (!attr) { smemAttrNamed((triIn90W8K<false, false, InEdgeParams>), smemW8<false>(), "tri90::triIn90W8K<edge>"); attr = true; }
+    triIn90W8K<false, false, InEdgeParams><<<sms, NTHR, smemW8<false>(), STREAM>>>(e);
+    return;
+  }
   const unsigned grid = (unsigned)std::min(p.num_tiles, sms);
   auto launch = [&](auto kernel, int smem) {
     static std::set<const void*> attrs;
