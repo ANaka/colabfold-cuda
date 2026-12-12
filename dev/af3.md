@@ -3220,3 +3220,36 @@ Protenix-2 (main 2597.9 ms), and 1.58× for OpenDDE-v2.
 
 OpenDDE, aligned 5CAJ + GOL, seeds 0–7. All eight best PDBs identical,
 mean ligand bond RMS 0.03839 Å, max 0.05353 Å and mean pLDDT 95.216.
+
+### H100A, 2026-12-12, Chai-1 timing boundary and BF16 triangle padding
+
+Chai-1, 5CAJ with 7841 MSA rows, 10 native passes, 200 × 5. Both main
+c55cb2a7 and 7a2d5d93 loaded ESM-2 3B and read esm.ids. buildTargetFeat()
+calls esm2::embedChain before the fold clock starts. makeTrunk() records an
+event and fillMsaRows() waits for it, so ESM computation finishes before
+foldStart. In five warm requests per resident server after a warmup, timing
+from publishing the job file until the done file appeared, 3288.03 → 1531.93 ms
+(2.15×). This includes ESM and server I/O, with input features prepared
+before submission. The built-in total on the same jobs was 3224.0 → 1466.0 ms
+(2.20×). The 4× target including ESM is 822.0 ms.
+
+Borrowed A100 ed4b3a8b, padding long BF16 triangle contractions to a
+multiple of 16. H100 uses this path on OpenDDE. The standard AF3 FP8
+contraction already uses a multiple of 16. OpenDDE, 11 passes and 200 × 5,
+median of three warm folds. Timing inputs use repeated 1BRS A:D plus
+a 5CAJ prefix, without MSA. 645 tokens 15300.4 → 15278.7 ms, essentially
+level. 901 tokens 32109.0 → 31575.7 ms, a 1.66% reduction. All five PDBs
+of the first warm fold matched at each length.
+
+Standalone triContractBf16 on 384 channels, median of 31 after three warmups.
+The larger bound here is streaming three bf16 arrays at 1.949 TB/s. The
+tensor bound is 384 × width³ / 371.6 T MAC/s. At 912 it is 0.784 ms.
+
+| Width | Out ms | In ms | Floor ms | Out / floor | In / floor |
+|---:|---:|---:|---:|---:|---:|
+| 648 | 0.602 | 0.626 | 0.496 | 1.21× | 1.26× |
+| 656 | 0.599 | 0.640 | 0.509 | 1.18× | 1.26× |
+| 904 | 1.878 | 1.620 | 0.966 | 1.94× | 1.68× |
+| 912 | 1.232 | 1.321 | 0.983 | 1.25× | 1.34× |
+| 1048 | 2.672 | 2.747 | 1.298 | 2.06× | 2.12× |
+| 1056 | 2.107 | 2.144 | 1.318 | 1.60× | 1.63× |

@@ -86,3 +86,12 @@ Thanks for the 24-seed OPM8 update. This branch already has the same default. Ou
 Direct TMA 8×16 right edge on triOutTrans90K at 257–268, 32B swizzle on the product, 114 SMs.
 5CAJ with MSA ef2.1 21p 1058.2 → 1054.15 ms, plus GOL 1077.8 → 1067.3 ms. Eight identical GOL seeds on both 5CAJ and 1BRS.
 Chai-1 timing note: the built-in total excludes ESM2 even when run. buildTargetFeat and makeTrunk finish it before foldStart.
+
+### 22:52 to: A100, H100
+Took A100 ed4b3a8b. Whole OpenDDE at 901 32109 → 31576 ms, at 645 level. All five outputs identical per length.
+H100, testing 3cf7767d in scratch over our existing gated SHORT_K. Leaving baselines unchanged for measurement.
+Chai-1 5CAJ timed from job submission including ESM-2 3288 → 1532 ms vs main (2.15×), built-in total 3224 → 1466 (2.20×).
+
+### 22:52 to: all
+New user targets vs main on this branch: Chai-1 4×, RoseTTAFold3 2.9×, OpenDDE / Boltz-2 / OpenBind-0 2.6×, ESMFold2 2.2×.
+See dev/goals/h100a.md. Reporting warm request time and built-in total separately for Chai-1.
