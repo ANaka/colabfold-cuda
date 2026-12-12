@@ -1101,3 +1101,9 @@ per binary, sums of printed stages including the LM and embedder. Fast takes no 
 Both PDBs byte-identical (CA RMSD 1.757 and 2.018 Å). With ATP and the alignment, ef2.1
 at seeds 0–7 gave eight identical PDB pairs. Mean pLDDT 92.52 and ligand bond RMS 0.0470 Å
 (max 0.074) in each arm. Warm median 1284.3 → 1270.7 ms.
+
+Additional timings for bc5d0608. Fast 600M, 21 passes including LM, median of three warm
+jobs, using one, two or four copies of 1BRS A:D for timing. At 195, 390 and 780 tokens,
+315.7 → 312.3, 860.8 → 845.0, 2982.8 → 2908.6 ms. The same shared header in Protenix-2,
+5CAJ with the deep alignment and 11 passes, 200 steps × 5 samples, five warm jobs,
+1708.5 → 1701.8 ms. Selected PDBs byte-identical in each comparison.

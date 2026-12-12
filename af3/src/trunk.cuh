@@ -2395,9 +2395,11 @@ __global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int he
     for (int h = 0; h < heads; ++h) pl[(size_t)h * pairs + p] += b;
   }
 }
+// phase 1: only the pair logits (the one read of the pair), returned; phase 2: the rest, from `plGiven` - the whole-pair
+// form's two halves, for the trunk's second stream (pairformerBlockAt)
 template <class T>
-void singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
-                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1) {
+float* singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
+                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1, int phase = 0, float* plGiven = nullptr) {
   // shardLo >= 0: several GPUs on a sharded pair (sharded.cuh) - `pair` is this rank's slab, rows from shardLo; the
   // query-row blocks are this rank's rows, their outputs all-gathered
   // a bf16 pair (PAIR16) is read here only for the pair logits; everything else is the f32 single
@@ -2484,10 +2486,11 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
     gateK<T><<<blocks(qbElems), 256, 0, STREAM>>>(o, qkvg, n, Wd, gateBias);
     linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
     singleTransition();
-    return;
+    return nullptr;
   }
-  float* pl = scratch<float>("st.pl", pairs * heads);
+  float* pl = phase == 2 ? plGiven : scratch<float>("st.pl", pairs * heads);
   bool fused = false, extraFused = false;
+  if (phase != 2) {
   if constexpr (std::is_same_v<T, half>) {
     if (C == 128 && heads == 16) {     // one kernel: LN, the projection, the head-major layout
       PAIR16 = pair16;
@@ -2516,6 +2519,8 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
     logitsLayoutK<<<blocks(pairs * heads), 256, 0, STREAM>>>(flat, pl, pairs, heads);
   }
   if (extraBias && !extraFused) addBiasHeadsK<<<blocks((pairs & 3) == 0 ? (pairs >> 2) : pairs), 256, 0, STREAM>>>(pl, extraBias, pairs, heads);
+  }
+  if (phase == 1) return pl;
   // the scores' and probabilities' rows padded to a multiple of 8 in f16, and P V's K with them (P's padded columns
   // and qkvg's padded rows zero): at a token count that is not one, cuBLAS took both GEMMs on its align-1 kernels
   const int ldn = std::is_same_v<T, half> ? (n + 7) / 8 * 8 : n;
@@ -2547,8 +2552,24 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
   gateK<T><<<blocks(qbElems), 256, 0, STREAM>>>(o, qkvg, n, Wd, gateBias);
   linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
   singleTransition();
+  return nullptr;
 }
 
+// The trunk's single track on a SECOND STREAM (set around the trunk's own block loop, joined after it): a block's pair
+// updates do not read the single, so block b's single track - after its one read of the pair, the pair logits, on the
+// main stream - runs beside block b + 1's pair updates. The same kernels on the same numbers. Taken while the track's
+// buffers are under the shared-scratch floor (no slot of theirs is another family's), which is also where it pays:
+// the pair kernels of a long fold fill the card by themselves.
+inline LF_TLS bool ST_FORK = false, ST_PENDING = false;
+inline cudaEvent_t stEvent(int k) {
+  static LF_TLS cudaEvent_t ev[2] = {};
+  if (!ev[k]) CK(cudaEventCreateWithFlags(&ev[k], cudaEventDisableTiming));
+  return ev[k];
+}
+inline void singleTrackJoin() {
+  if (ST_PENDING) CK(cudaStreamWaitEvent(STREAM, stEvent(1), 0));
+  ST_PENDING = false;
+}
 template <class T>
 void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
                        int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr) {
@@ -2562,6 +2583,36 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
     return;
   }
   pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C));
+  // (on a Hopper card only inside a CAPTURED pass: a kernel launched eagerly on the second stream - any kernel, one is enough -
+  // makes every later graph-replayed diffusion step of the fold 83 us longer there (AlphaFold 3 at 256 tokens: 198 -> 214.5 ms),
+  // while the same launches recorded into a graph do not. The eager pass makes the stream and its handle and runs unforked)
+  static const bool stCaptureOnly = hopperKernels() && !(getenv("AF3_ST_EAGER") && atoi(getenv("AF3_ST_EAGER")));
+  if (ST_FORK && stCaptureOnly && !capturingNow() && !shortPair((size_t)n * n, C) && !STAGES &&
+      (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
+    // (the eager pass: the same two halves on the main stream, the second under the second stream's scratch names - a capture
+    // can neither make a stream nor grow a buffer, so both exist before one starts)
+    sideStream();
+    float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1);
+    SCRATCH_NS = "@side";
+    singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
+    SCRATCH_NS = nullptr;
+    return;
+  }
+  if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES &&
+      (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
+    singleTrackJoin();                       // (the block before's track still reads the logits this one writes)
+    float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1);
+    CK(cudaEventRecord(stEvent(0), STREAM));
+    {
+      Side side(stEvent(0), stEvent(1));
+      SCRATCH_NS = "@side";
+      singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
+      SCRATCH_NS = nullptr;
+      side.join(false);
+    }
+    ST_PENDING = true;
+    return;
+  }
   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
 }
 template <class T>
@@ -2911,7 +2962,14 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     onSeam("single", t.single, (size_t)t.n * t.Cs);
     return;
   }
+  // (...and a Hopper card, measured on a GH200 - AF3_ST_FORK=0/1 on any card)
+  static const int stForkEnv = getenv("AF3_ST_FORK") ? atoi(getenv("AF3_ST_FORK")) : -1;
+  // (on Hopper it forks only inside a captured pass - singleTrack's caller: an eager launch on the second stream cost the
+  // diffusion 17 ms a fold there. Whole folds on a GH200, off / on: AlphaFold 3 337.6 / 335.7 ms at 261 tokens, 640.7 / 639.4 at
+  // 512; Boltz-2 401.7 / 398.0 and 783.8 / 782.2; nothing below 200 tokens, where the pass is not captured)
+  ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
   for (int k = 0; k < blocks_; ++k) pairformerBlock<T>(t, k);
+  ST_FORK = false; singleTrackJoin();
   PAIR16 = false;
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they

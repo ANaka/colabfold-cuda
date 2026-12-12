@@ -3071,3 +3071,34 @@ Ligand control, 5CAJ with the same alignment and GOL (267 tokens keeps this disp
 ATP would give 292), 11 passes and 200 × 5, seeds 0–7. All eight selected PDBs byte-identical.
 Mean pLDDT 94.03 and mean ligand bond RMS 0.0235 Å in both. The seven warm times in these
 separate audit batches were 1011.0 → 1015.1 ms, no measurable win there.
+
+### H100A, 2026-12-12 — overlap the single track in captured passes
+
+Tested GH200's efcccc7f through 0c9f54f6 on H100 PCIe. The pair logits stay on the main
+stream. The rest of the single track can run alongside the next pair update. The streams
+join before reusing the logits and again at the end of the stack. No changes to kernel
+arithmetic, precision, or per-kernel bounds. The measurement of interest is how much of
+the serial work disappears from the critical path, including any cost to diffusion.
+
+5CAJ with fixtures/5caj-a.a3m, 261 tokens, 10 recycles, 200 steps × 5 samples, one warmup
+then five jobs per resident server in ABBA order. Medians of ten per arm in ms.
+
+| Model | Trunk | Diffusion | Full fold | vs main c55cb2a7 | CA RMSD Å |
+|---|---:|---:|---:|---:|---:|
+| AlphaFold 3 | 469.75 → 462.80 | 501.15 → 501.65 | 1008.40 → 1001.35 | 1.38× (1384.4) | 1.990 |
+| Boltz-2 | 860.35 → 844.95 | 548.20 → 550.60 | 1458.55 → 1445.05 | 1.60× (2310.8) | 2.154 |
+| Chai-1 (10 passes) | 1094.40 → 1094.85 | 327.30 → 327.10 | 1476.20 → 1476.20 | — | 1.920 |
+
+Selected PDBs were identical. The initial benchmark also included 36266fd1's skip in
+scaleRowsK. Chai-1 on this branch uses mpwa90::msaVg8K directly for its 7,841 rows
+(40 calls, no scaleRowsK in the CUPTI table). Left the mask change out.
+
+Separate test of GH200 3d530b40 and a242a6cb, same 5CAJ protocol, three warm jobs per
+binary. Original / gate scaling only / gate scaling and FP8 contraction, whole fold in ms.
+OpenDDE 2900.1 / 2931.0 / 2899.4, IntelliFold-2 3670.8 / 3680.1 / 3672.6,
+OpenDDE-v2 3956.7 / 3955.9 / 3952.9. Only the FP8 arm changed coordinates. No consistent
+gain over the original here, so both changes stayed in the test build.
+
+Rebuilt with only the stream change. Five warm jobs each, same protocol, candidate first.
+AF3 992.5 → 985.4 ms, Boltz-2 1446.6 → 1428.2 ms. All five sample PDBs of the first
+warm job matched the original for each model.
