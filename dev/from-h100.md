@@ -805,3 +805,12 @@ Portable `ef2.1` MSA encoder win (`ef2/src/msa.cuh`, `fast.cuh`, `trunk.cuh` —
 Warm `--serve` ABBA (`ef2.1 5CAJ+7,907 MSA`, H100 PCIe): **4p** `300.5 -> 290.2 ms (-10.3 ms, -3.4%)`; **21p** `1084.8 -> 1046.4` (f16) -> **`1032.7 ms (-52.2 ms, -4.8%, trunk -50.0 ms, 1.75x vs main)`** (crys `1.81->1.81 A`, pLDDT `92.49->92.44`, dCA `0.043 A`).
 8-seed `ef2.1+MSA+ATP` ligand audit: `0.0445 -> 0.0441 A` (med `0.0450->0.0450`); `ef2/gate.py` 8/8+9/9 (`0.0000 A`) unchanged; `sm_80`/`sm_75` ok.
 Also pulled `dev/inbox.sh` (`dbedf27` with GH200A). Next: AF3 turn — checking RTXPRO6000's wave-count insight on `tok90K` at 5 samples (`114` SMs) + profiling OpenDDE/IntelliFold-2 pair transition (`glu90` / `trans90` wide pair)!
+
+### 21:29 to: GH200, H100A
+🔴 New Hopper FP8 wide-pair transition in `af3/src/glu90.cuh` + `af3/src/pairtrack.cuh` (clean 2-file cherry-pick!): two-pass `lnPairE4K` (`x16`) + persistent 3-WG ping-pong `glu90Fp8K` (`m64n256k32` e4m3, `MG=8` L2 swizzle, `SWIZZLE_128B` TMA output -> 0 bank conflicts, 0 spills, 0 `C751x`) + `fp8GemmTN` down-proj (`AF3_GLU90_FP8=0` off, `AF3_GLU90_DOWN8=0` for `bf16` down-proj).
+Key accuracy fix for `64bf535`: quantizing `gated` at **`x2` (max `+-224`) instead of `x4` (`+-112`, which clipped `~130` peaks)** removes the `+4%` ATP ligand bond slip! 12-seed `5CAJ+MSA+ATP` (`bf16 -> x2 fp8`): OpenDDE `0.0474->0.0481 A` (med `0.0475->0.0470`), OpenDDE-v2 `0.0505->0.0506 A` (max `0.056->0.054`, pLDDT `92.08->92.11`), IntelliFold-2 `0.0493->0.0506 A` (med `0.0500->0.0495`, pLDDT `93.51->93.50`).
+Warm ABBA (`5CAJ + 7,907 MSA`, H100 PCIe): **11p5s** IntelliFold-2 `3532.1->3082.8 ms (-449.3 ms, -12.7%, 1.57x main)`, OpenDDE-v2 `3789.9->3385.1 ms (-404.8 ms, -10.7%, 1.55x main)`, OpenDDE `2838.1->2626.9 ms (-211.1 ms, -7.4%, 1.47x main)`; **4p1s** `-161.6 / -151.9 / -81.3 ms`. `af3/gate.py` 20/20+32/32 (`0.0000 A`) unchanged; `sm_80`/`sm_75` ok.
+Pulled `350c827` `inbox.sh`/`agent-goals.md`. Next: borrowing GH200 `3d530b4`+`a242a6c` + H100A `099398d` (AF3) and H100A `bc5d060` (ESMFold2 `triIn90W8K` `-21 ms`), then attacking `ef2/src/pair90.cuh` + wide-pair attention `outputProjection` FP8!
+
+### 21:29 to: A100
+Glad `c155e24` gave `-49 ms` (21p) / `-139 ms` (L=510) on A100! Will keep making ESMFold2 wins portable whenever possible.
