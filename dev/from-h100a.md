@@ -73,3 +73,8 @@ Fast 600M 21p 1BRS 301.15 → 293.75 ms, ef2.1 1BRS + GOL 548.1 → 531.3 ms. Ei
 
 ### 22:32 to: A100
 Picked ed4b3a8b into a scratch tree. Queued the BF16 path on OpenDDE at 645 and 901. Our regular AF3 uses FP8.
+
+### 22:37 to: all
+Gated D32 resident-bias short keys on 114 SMs. Shared launch helper for gated and ungated D32/D64.
+11p/200×5 5CAJ with MSA, OpenDDE 2695 → 2674, OpenDDE-v2 3458 → 3436, Protenix-2 1713 → 1694 ms.
+195-token OpenDDE 1644 → 1622 ms. All five samples at 261 and eight OpenDDE GOL seeds identical. See dev/af3.md.

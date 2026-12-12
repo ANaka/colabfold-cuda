@@ -590,6 +590,25 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 // blocks (at 70 tokens flashGrid2R's many small blocks are ahead: 13 against 15 us)
 inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= h90Min() && rows >= 64; }
 
+// The single- and paired-query schedules share TMA boxes with their
+// short-key variants. Each specialization needs its own smem attribute.
+template <int R, int NST, class OT, int D, bool QQ, bool GATED>
+inline void resident8(const Params& p, int n, int sms, unsigned blocks) {
+  using Layout = RBLay<R, NST, D, true, QQ, true, true, GATED>;
+  auto launch = [&](auto shortKeys) {
+    constexpr bool tail = decltype(shortKeys)::value;
+    auto kernel = flash90K<R, NST, OT, 1, D, true, QQ, true, true, !QQ, GATED, tail>;
+    static LF_TLS bool ready = false;
+    if (!ready) {
+      CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+      ready = true;
+    }
+    kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+  };
+  if (sms == 114 && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
+  else launch(std::false_type{});
+}
+
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
           size_t ors, size_t ops) {
@@ -627,33 +646,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
             if (rb && n <= 512) {
-              // Measured on H100 PCIe. Both schedules use the same TMA boxes for a short final
-              // key tile. Keep a separate dynamic shared-memory attribute for each specialization.
-              auto resident = [&](auto paired, unsigned blocks) {
-                constexpr bool two = decltype(paired)::value;
-                constexpr int stages = two ? 4 : 3;
-                using Layout = RBLay<4, stages, 32, true, two, true, true>;
-                auto launch = [&](auto shortKeys) {
-                  constexpr bool tail = decltype(shortKeys)::value;
-                  auto kernel = flash90K<4, stages, OT, 1, 32, true, two, true, true, !two, false, tail>;
-                  static LF_TLS bool ready = false;
-                  if (!ready) {
-                    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
-                    ready = true;
-                  }
-                  kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
-                };
-                if (sms == 114 && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
-                else launch(std::false_type{});
-              };
               // odd query-tile counts (e.g. 261 -> qt=5): 1Q RB eliminates the 20% padded tile (SPLIT_TAIL balances SMs)
               const int g1 = std::min(heads * rg4, sms / qt1);
               if ((qt1 & 1) && qt1 >= 3 && g1 >= heads && heads * rg4 >= g1) {
-                resident(std::false_type{}, (unsigned)(g1 * qt1));
+                resident8<4, 3, OT, 32, false, false>(p, n, sms, (unsigned)(g1 * qt1));
                 continue;
               }
               if (nc <= sms && rg2 >= 1) {
-                resident(std::true_type{}, (unsigned)std::min((long long)nc * rg2, (long long)sms));
+                resident8<4, 4, OT, 32, true, false>(p, n, sms, (unsigned)std::min((long long)nc * rg2, (long long)sms));
                 continue;
               }
             }
@@ -692,17 +692,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (rb && n <= 512) {
           const int g1 = std::min(heads * rg4, sms / qt1);
           if ((qt1 & 1) && qt1 >= 3 && g1 >= heads && heads * rg4 >= g1) {
-            using LG1 = RBLay<4, 4, 32, true, false, true, true, true>;
-            static LF_TLS bool attrG1 = false;
-            if (!attrG1) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, false, true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LG1::BYTES)); attrG1 = true; }
-            flash90K<4, 4, OT, 1, 32, true, false, true, true, true, true><<<(unsigned)(g1 * qt1), LG1::THREADS, LG1::BYTES, STREAM>>>(p);
+            resident8<4, 4, OT, 32, false, true>(p, n, sms, (unsigned)(g1 * qt1));
             continue;
           }
           if (nc <= sms && rg2 >= 1) {
-            using LG4 = RBLay<4, 4, 32, true, true, true, true, true>;
-            static LF_TLS bool attrG4 = false;
-            if (!attrG4) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, true, true, true, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LG4::BYTES)); attrG4 = true; }
-            flash90K<4, 4, OT, 1, 32, true, true, true, true, false, true><<<(unsigned)std::min((long long)nc * rg2, (long long)sms), LG4::THREADS, LG4::BYTES, STREAM>>>(p);
+            resident8<4, 4, OT, 32, true, true>(p, n, sms, (unsigned)std::min((long long)nc * rg2, (long long)sms));
             continue;
           }
         }
@@ -735,20 +729,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (rb && n <= 512) {
           const int g1 = std::min(heads * rg2, sms / qt1);
           if (g1 >= heads && heads * rg2 >= g1) {
-            using L64R = RBLay<2, 4, 64, true, false, true, true, true>;
-            // The gated 64-channel heads need two k32 score products per tile.
-            auto launch = [&](auto shortKeys) {
-              constexpr bool tail = decltype(shortKeys)::value;
-              auto kernel = flash90K<2, 4, OT, 1, 64, true, false, true, true, true, true, tail>;
-              static LF_TLS bool ready = false;
-              if (!ready) {
-                CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64R::BYTES));
-                ready = true;
-              }
-              kernel<<<(unsigned)(g1 * qt1), L64R::THREADS, L64R::BYTES, STREAM>>>(p);
-            };
-            if (sms == 114 && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
-            else launch(std::false_type{});
+            resident8<2, 4, OT, 64, false, true>(p, n, sms, (unsigned)(g1 * qt1));
             continue;
           }
         }

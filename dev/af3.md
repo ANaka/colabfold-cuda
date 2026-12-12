@@ -3188,3 +3188,35 @@ mean pLDDT 94.11 on both arms. Median over the seven warm jobs 3281.8 → 3241.9
 
 Length check, 390 tokens (two copies of 1BRS A:D without MSA), three warm
 jobs each. IntelliFold-2 6350.2 → 6276.7 ms. The first warm best PDB matched.
+
+### H100A, 2026-12-12, gated D32 short-key tiles
+
+The gated 32-wide heads now use the same narrow final score product as
+the ungated heads on 114 SMs. One helper covers both query schedules and
+both head sizes. The TMA layout, scales and reduction order stay the same.
+
+5CAJ with fixtures/5caj-a.a3m, 11 passes, 200 steps × 5 samples, median
+of three full jobs after a warmup on each binary against 9385dc42.
+1BRS A:D at 195 tokens also exercises the paired-query variant.
+OpenDDE there took 1644.1 → 1621.8 ms with matching best PDBs.
+
+| Model at 261 | Before ms | After ms | CA RMSD Å |
+|---|---:|---:|---:|
+| OpenDDE | 2694.9 | 2673.9 | 2.001 |
+| Protenix-2 | 1712.9 | 1693.7 | 1.924 |
+| OpenDDE-v2 | 3457.7 | 3436.2 | 2.021 |
+
+All five sample PDBs for the first warm job matched byte for byte per model.
+At 261, OpenDDE has 12 heads of width 32. Q/K/G plus V and output at
+7 bytes per channel, and the 12 bias planes, take at least 94.8 us at
+1.949 TB/s. The useful score, value and sum products take 32.7 us at
+703.3 and 371.6 T MAC/s. K/V traffic across five query tiles stays
+below the streaming estimate at 8.84 TB/s from L2.
+CUPTI measured 348.17 → 315.25 ms for 1144 gated single-query-tile calls,
+304.3 → 275.6 us each, now 2.91× the streaming floor. A separate 8-head
+bf16 standalone comparison at 261 took 165 → 147 us (81 interleaved pairs).
+Against main c55cb2a7 the whole folds are 1.46× for OpenDDE, 1.53× for
+Protenix-2 (main 2597.9 ms), and 1.58× for OpenDDE-v2.
+
+OpenDDE, aligned 5CAJ + GOL, seeds 0–7. All eight best PDBs identical,
+mean ligand bond RMS 0.03839 Å, max 0.05353 Å and mean pLDDT 95.216.
