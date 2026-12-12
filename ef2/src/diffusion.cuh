@@ -13,6 +13,7 @@
 #pragma once
 #include "atoms.cuh"
 #include "../../af3/src/multigpu.cuh"      // (several GPUs: the token attention's query rows, EF2_QLO)
+#include "../../af3/src/upswiglu90.cuh"    // (Hopper fused e4m3 up-projection + SwiGLU -> e4m3)
 
 constexpr int DIFFUSION_HALF_WINDOW = 64;     // the diffusion's atom stacks are windowed (128) in both references
 
@@ -1063,6 +1064,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     static const bool attOut8 = fp8TriHopper() && getenv("EF2_ATTOUT8") && atoi(getenv("EF2_ATTOUT8"));
     static const bool up8 = fp8TriHopper() && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
     static const bool down8 = fp8TriHopper() && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
+    static const bool upSw90 = !(getenv("EF2_UPSW90") && !atoi(getenv("EF2_UPSW90")));
     if (b == 0) {
       adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/");
     } else {
@@ -1105,31 +1107,39 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
                 o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, useUp8);
     int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
-    float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
-    // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes)
-    if ((Hd & 7) == 0 && (C & 7) == 0) {
-      half* wh = reinterpret_cast<half*>(w);
-      if (useUp8) {
-        auto w8 = packSamplerW8(Fh(B + "transition/swishWeights"), C, 2 * Hd);
-        fp8GemmTN(2 * Hd, T, C, 1.f / (4.f * w8.second), w8.first, C, 0, xh, C, 0, wh, 2 * Hd, 0, 1, CUDA_R_16F);
-      } else {
-        ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
-      }
-      // (Hopper FP8 down projection: SwiGLU writes e4m3 at 1/32, GH200 f08f3cb; EF2_DOWN8=0 for f16)
-      if (oH && T >= 64 && down8) {
-        auto w8 = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
-        swigluRowsH8K<true><<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd, 1.f / 32.f);
-        fp8GemmTN(C, T, Hd, 32.f / w8.second, w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
-        goto downDone;
-      }
-      swigluRowsH8K<false><<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd);
+    if (useUp8 && down8 && upSw90 && upsw90::use(T, C, Hd)) {
+      auto wUp = upsw90::packUpW8(Fh(B + "transition/swishWeights"), C, Hd);
+      auto wDn = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
+      upsw90::run(reinterpret_cast<const uint8_t*>(xh), wUp.first, reinterpret_cast<uint8_t*>(gh),
+                  T, C, Hd, 1.f / (4.f * wUp.second), 1.f / 32.f);
+      fp8GemmTN(C, T, Hd, 32.f / wDn.second, wDn.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
     } else {
-    gemmHPre(xh, Fh(B + "transition/swishWeights"), w, T, C, 2 * Hd);
-    swigluK<half><<<blocks((Hd & 3) == 0 ? (size_t)T * (Hd >> 2) : (size_t)T * Hd), 256, 0, STREAM>>>(w, gh, T, Hd);
+      float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
+      // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes)
+      if ((Hd & 7) == 0 && (C & 7) == 0) {
+        half* wh = reinterpret_cast<half*>(w);
+        if (useUp8) {
+          auto w8 = packSamplerW8(Fh(B + "transition/swishWeights"), C, 2 * Hd);
+          fp8GemmTN(2 * Hd, T, C, 1.f / (4.f * w8.second), w8.first, C, 0, xh, C, 0, wh, 2 * Hd, 0, 1, CUDA_R_16F);
+        } else {
+          ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
+        }
+        // (Hopper FP8 down projection: SwiGLU writes e4m3 at 1/32, GH200 f08f3cb; EF2_DOWN8=0 for f16)
+        if (oH && T >= 64 && down8) {
+          auto w8 = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
+          swigluRowsH8K<true><<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd, 1.f / 32.f);
+          fp8GemmTN(C, T, Hd, 32.f / w8.second, w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
+          goto downDone;
+        }
+        swigluRowsH8K<false><<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd);
+      } else {
+      gemmHPre(xh, Fh(B + "transition/swishWeights"), w, T, C, 2 * Hd);
+      swigluK<half><<<blocks((Hd & 3) == 0 ? (size_t)T * (Hd >> 2) : (size_t)T * Hd), 256, 0, STREAM>>>(w, gh, T, Hd);
+      }
+      if (oH) ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
+      else gemmHPre(gh, Fh(B + "transition/outWeights"), o, T, Hd, C);
     }
-    if (oH) ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
-    else gemmHPre(gh, Fh(B + "transition/outWeights"), o, T, Hd, C);
     downDone:;
     if (b + 1 == nb) {
       if (oH && (C & 3) == 0 && (ld & 3) == 0)

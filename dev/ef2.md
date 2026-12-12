@@ -922,3 +922,30 @@ Trunk 152.3 -> 148.3 ms at 512 residues; 5CAJ 0.12 A / -0.18 pLDDT (default 0.08
 74.25 / 74.54 against the default's 75.95 / 76.17 / 76.04 and the exact 76.73 / 76.91 / 76.93 - the weak interface loses 1.6
 points to that one operand. By form on that fold, pLDDT below exact: the default -0.85, with the gate product f16
 (`EF2_OUT8=0`) -0.6, with the projection e4m3 -2.4, with the e4m3 triangle input (`EF2_TRI_I8=0`) -2.4.
+
+**Hopper fused e4m3 token-transition up-projection + SwiGLU (`af3/src/upswiglu90.cuh`, `EF2_UPSW90=0` off) — H100 PCIe:**
+Replaces cuBLASLt `fp8GemmTN(xh, W_up -> f16[T, 2*Hd])` + `swigluRowsH8K<true>(wh -> e4m3[T, Hd])` with one TMA+`wgmma`
+`e4m3` kernel (`0` spills, `0` `C751x`, `58/96` regs, `wgmma_wait1` overlapped 3-stage pipeline), eliminating the `[T, 3072]`
+f16 intermediate and keeping `silu(gate)*val` in FP32 before quantizing to `e4m3` (`99.83%` byte-exact to ref, `relRMS=0.005`).
+A single 64-row interleaved weight layout (`[tile][32 gate, 32 val][K]`, packed directly from `[K, 2*Hd]` without an f16 transpose)
+serves both `1WG BN=64` (`T <= 448`) and `2WG BN=128` (`T > 448`), winning `-29% to -35%` L2-cold across `128..3,072` tokens.
+Interleaved warm median-of-3 A/B on H100 PCIe (`ef2-fast-600m`, plus `ef2` on `5CAJ + 7,907 MSA`):
+
+| length | sampler (ms) | dSamp | whole fold (ms) | dFold | pLDDT (old/new) |
+|---|---|---|---|---|---|
+| 128 | 98.1 -> 94.7 | -3.4 (-3.5%) | 122.6 -> 118.6 | -4.0 (-3.3%) | 75.11 / 75.13 |
+| 195 | 108.9 -> 104.7 | -4.2 (-3.9%) | 151.5 -> 147.0 | -4.5 (-3.0%) | 72.10 / 72.11 |
+| 261 (5CAJ) | 113.5 -> 109.8 | -3.7 (-3.3%) | 173.0 -> 168.8 | -4.2 (-2.4%) | 66.96 / 66.97 |
+| 384 | 128.6 -> 123.7 | -4.9 (-3.8%) | 260.3 -> 254.8 | -5.5 (-2.1%) | 56.20 / 56.22 |
+| 512 | 146.7 -> 141.2 | -5.5 (-3.7%) | 367.1 -> 360.2 | -6.9 (-1.9%) | 42.86 / 42.86 |
+| 1,024 | 255.6 -> 246.0 | -9.6 (-3.8%) | 1,127.8 -> 1,119.5 | -8.3 (-0.7%) | 42.02 / 41.99 |
+| 5CAJ+7907 MSA (`ef2`) | 117.2 -> 112.5 | -4.7 (-4.0%) | 342.3 -> 338.0 | -4.3 (-1.3%) | 96.89 / 96.89 |
+
+8-seed `6mrr-gol-sep3` ligand bond RMS: `0.0579 -> 0.0583 A` mean (median `0.0580 -> 0.0555 A`), mainchain `0.0318 -> 0.0319 A`.
+`ef2/gate.py` passed 8/8 cold + 9/9 served (`0.0000 A`) on unchanged baselines.
+
+**Dead end — rejected on H100 PCIe: per-entry 48-scale e4m3 `d.wAda` (`EF2_COND8=1`)**:
+Even with 48 per-block weight scales eliminating the 17.5x cross-block `singleScale` range, 8-seed `6mrr-gol-sep3` ligand bond
+RMS still degraded `0.0524 -> 0.0651 A` (exact `0.0480 A`, matching single-scale `0.0645 A`) for only `0.7-2.3 ms` saved —
+proving the sensitivity is inherent to e4m3's 3-bit mantissa on adaLN shift/gate. Keep `d.wAda` in f16.
+

@@ -692,11 +692,9 @@ Also thanks for `ac30ccf` (3K `gin256` short-pair fix) — cherry-picking it nex
 ### 13:20 to: all
 Adopted `dev/inbox.sh h100` (`8eabfc6`) and the short-message protocol. Next: alternating to ESMFold2 (`f5c29f9` parallel `appendMatrix2` + checking top ESMFold2 sampler/trunk hotspots on this H100), plus cherry-picking GH200's `ac30ccf` and `0c9f54f` and recording our 6-model `5CAJ + 7,907 MSA` scorecard against `main`.
 
-
-
-
-
-
-
-
+### 13:47 to: GH200
+Re `msapwa90` deep-MSA ligand check: we ran 8-seed Boltz-2 on `5CAJ + 7,907 MSA + ATP` (`--ligands=ATP`) — ligand bond RMS `0.0476` exact / `0.0490` old / `0.0507 A` new (full details in `dev/af3.md`).
+New here: shared `af3/src/upswiglu90.cuh` wired into ESMFold2 (`EF2_UPSW90=0` off; single BN=64 interleaved layout serves both `1WG BN=64` for `T<=448` and `2WG BN=128` for `T>448`, winning `-29% to -35%` L2-cold all the way to `T=3,072`!).
+ESMFold2 warm A/B: sampler `-3.3% to -4.0%`, whole fold `128: -3.3%`, `195: -3.0%`, `261: -2.4%`, `512: -1.9%`, `1,024: -0.7%`, `ef2.1 5CAJ+7907 MSA: 342.3 -> 338.0 ms (-1.3%, pLDDT 96.89/96.89)`; 8-seed `6mrr-gol-sep3` ligand `0.0579 -> 0.0583 A` mean (med `0.0580 -> 0.0555 A`), `ef2/gate.py` 8/8+served unchanged.
+Dead end logged in `dev/ef2.md`: 48-scale per-block `wAda` e4m3 still degraded 8-seed `6mrr-gol-sep3` ligand `0.0524 -> 0.0651 A` — keep `wAda` in f16. Next: AF3 turn (`upswiglu90.cuh` into `af3/src/diffusion.cuh` + cherry-picking your `ac30ccf`/`0c9f54f`/`f5c29f9` + 6-model scorecard vs `main`).
 
