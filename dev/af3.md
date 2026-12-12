@@ -2976,3 +2976,27 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **Protenix-2 `5CAJ+MSA`**: diff `266.6 -> 263.0 ms (-3.6 ms)`, fold **`701.5 -> 698.0 ms (-3.5 ms, -0.5%)`** (dRMSD `0.0313 A`, pLDDT `94.97/94.97`).
   - **Chai-1 `5CAJ+MSA`**: diff `157.8 -> 153.4 ms (-4.4 ms)`, fold **`489.1 -> 485.4 ms (-3.8 ms, -0.8%, 2.06x vs main)`** (pLDDT `93.73/93.73`).
 - **Gate & portability**: `af3/gate.py` passed 20/20 cold + 32/32 served (`0.0000 A`); updated 3 single-seed K-summation-order entries in `af3/gate-baseline.h100-pcie.json` (`protenix2-6mrr` RMSD improved `1.522->0.662 A`, `af3-glycan` pLDDT improved `44.98->45.74`, `opendde_v2-6mrr` `1.782->1.832 A` at identical pLDDT `86.82`/pTM `0.8301`). `sm_80` and `sm_75` compile clean.
+
+### Hopper Wide-Pair Triangle Output (`af3/src/toutw90.cuh`, `C = 384 / 512`) + Borrowed `tinw90` / `AF3_WIDE_FP8` / `AF3_OPM8_PAD=64` (H100 PCIe)
+
+- **Measured H100 PCIe 80 GB Hardware SOL (`dev/probes/sol.cu`)**: `114` SMs, `50` MB L2, `1,740 MHz` sustained (`1,755` max @ 350 W); FP16 Tensor **`725 TFLOPS`** (`697` 1 WG/SM), FP8 e4m3 **`1,423 TFLOPS`** (`1,341` 1 WG/SM); HBM2e **`1,940 GB/s` read / `1,960 GB/s` write** (96% of 2,039 GB/s theoretical); L2 -> SM via TMA **`80 GB/s`/SM** (`9.14 TB/s` summed); empty launch floor **`2.11 us`**.
+- **Borrowed peer wins verified on H100 PCIe**:
+  - GH200 `58654a7` (`AF3_WIDE_FP8=1` in `af3/src/pairtrack.cuh`) + `ca7ba7a` (`af3/src/tinw90.cuh`, `AF3_TINW90=0` off): `5CAJ + 7,907 MSA` 4-pass fold OpenDDE `1371.5 -> 1295.3 ms (-76.2 ms)`, OpenDDE-v2 `1926.8 -> 1778.4 ms (-148.4 ms)`, IntelliFold-2 `1795.2 -> 1642.6 ms (-152.6 ms)`.
+  - RTXPRO6000 `d21e53f` (`AF3_OPM8_PAD=64` in `af3/src/trunk.cuh`): Boltz-2 `-2.4 ms` trunk / `-1.5 ms` fold (byte-identical).
+- **Brand-new `af3/src/toutw90.cuh` (`triangleOutK<384/512>` -> Hopper TMA + `wgmma`, `AF3_TOUTW90=0` off / `1` FP8 e4m3 default / `2` exact FP16, 0 `C751x` warnings)**:
+  - `CTA_SM = 2` (`<= 112 KB` SMEM -> 228 concurrent CTAs on 114 SMs): 2-stage 16 KB `sProd` TMA ring -> `ldmatrix.trans` transpose into `sA` (bf16) -> in-place LayerNorm to `e4m3` (`32 KB` `sA`) or `f16` (`64 KB`) -> 3-stage `sW` TMA ring (`48 KB`) + `m64n128k32`/`k16` `wgmma` overlapped with full 128-col `sT2`/`sP` (`32 KB`) TMA prefetch -> in-place `pair += acc * sigmoid(t2)` -> TMA store. Zero host sync (`poolAllocT` + `absMaxK` + `FORGET_HOOKS`).
+  - **Standalone vs `1,940 GB/s` HBM SOL**: `C=384`: `L=261` **`137.9 us` (`78.2%` SOL)**, `L=384` `280.9 us` (`83.1%`), `L=512` `481.3 us` (`86.2%`) (FP16: `187.1 / 390.1 / 658.1 us`, 1 bf16 ULP `0.0312`); `C=512`: `L=261` **`191.1 us` (`75.2%` SOL)**, `L=384` `396.2 us` (`78.6%`), `L=512` `684.4 us` (`80.9%`).
+- **Interleaved warm `--serve` A/B on H100 PCIe (`5CAJ + 7,907 MSA`, pre-P -> `+tinw90` -> `+toutF16` -> `+toutFP8`)**:
+  - **4-pass**:
+    - **OpenDDE (`C=384`)**: trunk `966.1 -> 893.3 -> 864.9 -> 839.6 ms`, fold **`1371.5 -> 1295.3 -> 1266.2 -> 1239.1 ms`** (`-56.2 ms` from `toutw90`, **`-132.4 ms / -9.7%`** total; dRMSD `0.021 A`, pLDDT `96.34/96.36`).
+    - **OpenDDE-v2 (`C=512`)**: trunk `1464.6 -> 1320.1 -> 1269.4 -> 1224.3 ms`, fold **`1926.8 -> 1778.4 -> 1722.6 -> 1674.3 ms`** (`-104.1 ms` from `toutw90`, **`-252.5 ms / -13.1%`** total; dRMSD `0.081 A`, pLDDT `93.18/92.99`).
+    - **IntelliFold-2 (`C=512`)**: trunk `1506.8 -> 1357.5 -> 1302.2 -> 1259.9 ms`, fold **`1795.2 -> 1642.6 -> 1586.6 -> 1543.2 ms`** (`-99.4 ms` from `toutw90`, **`-252.0 ms / -14.0%`** total; dRMSD `0.028 A`, pLDDT `93.95/93.88`).
+  - **Published protocol (`--recycles=10 --samples=5`, 11 passes + 5 samples)**:
+    - **OpenDDE**: `3652.6 -> 3448.1 -> 3291.2 ms` (**`-361.3 ms`, `1.11x`**, `toutw90` alone `-156.9 ms`).
+    - **OpenDDE-v2**: `5148.0 -> 4713.8 -> 4436.3 ms` (**`-711.7 ms`, `1.16x`**, `toutw90` alone `-277.5 ms`).
+    - **IntelliFold-2**: `4833.1 -> 4374.4 -> 4099.6 ms` (**`-733.5 ms`, `1.18x`**, `toutw90` alone `-274.8 ms`).
+- **8-seed `5CAJ + 7,907 MSA + ATP` ligand bond audit (`AF3_TOUTW90=0` vs `1`)**:
+  - OpenDDE: pLDDT `94.41 -> 94.40`, ligand `0.0485 -> 0.0505 A` (max `0.052 -> 0.056`).
+  - OpenDDE-v2: pLDDT `92.10 -> 92.10`, ligand `0.0517 -> 0.0519 A` (max `0.055 -> 0.056`).
+  - IntelliFold-2: pLDDT `93.45 -> 93.47`, ligand `0.0496 -> 0.0510 A` (max `0.054 -> 0.057`).
+- **Gate & portability**: `af3/gate.py` passed **20/20 cold + 32/32 served (`0.0000 A`) UNCHANGED**; `sm_80` (`af3`/`af2`/`ef2`) and `sm_75` (`af3`) compile clean.
