@@ -93,6 +93,40 @@ T90_DEVI void chainSS8_(float (&acc)[32], uint32_t alo, uint32_t ahi, uint32_t b
 T90_DEVI void chainSS8(float (&acc)[32], uint64_t da, uint64_t db) {
   chainSS8_(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32), std::make_integer_sequence<int, KS / 2>{});
 }
+// D[64 x 128 f32] (+)= A[64 x 32] B[32 x 128], e4m3, both shared-memory descriptors: single-shot W1 (64a | 64b)
+template <int OFFA, int OFFB, int SD>
+T90_DEVI void mma128s8(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
+  asm volatile(
+    "{\n.reg .b32 la, lb;\n.reg .b64 da, db;\nadd.u32 la, %64, %68;\nadd.u32 lb, %66, %69;\n"
+    "mov.b64 da, {la, %65};\nmov.b64 db, {lb, %67};\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, da, db, %70, 1, 1;\n}\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),
+      "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63])
+    : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "n"(OFFA >> 4), "n"(OFFB >> 4), "n"(SD));
+}
+// A: [64 rows][256 k] e4m3 in 2 slabs 16 KB apart; B: [128 n (64a|64b)][256 k] in 2 chunks of [128 n][128 k] (16 KB apart)
+T90_DEVI void chainSS128_8(float (&d)[64], uint64_t da, uint64_t db) {
+  const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
+  const uint32_t blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+  mma128s8<0,     0,     0>(d, alo, ahi, blo, bhi);
+  mma128s8<32,    32,    1>(d, alo, ahi, blo, bhi);
+  mma128s8<64,    64,    1>(d, alo, ahi, blo, bhi);
+  mma128s8<96,    96,    1>(d, alo, ahi, blo, bhi);
+  mma128s8<16384, 16384, 1>(d, alo, ahi, blo, bhi);
+  mma128s8<16416, 16416, 1>(d, alo, ahi, blo, bhi);
+  mma128s8<16448, 16448, 1>(d, alo, ahi, blo, bhi);
+  mma128s8<16480, 16480, 1>(d, alo, ahi, blo, bhi);
+}
 // W8: the up-projections on e4m3 operands - the LayerNorm'd tile at x16 (a byte a channel: two slabs), W1 at a power-of-two scale, a
 // slice's a rows and b rows in ONE ring slot - at twice the tensor cores' rate; the down projection e4m3 as well (below)
 // TIK: the hidden width (1,024; chai-1's 512) - a template parameter: as a kernel argument it cost ESMFold2's trunk 1%
@@ -129,12 +163,9 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
         mbar_expect(wFull + s, (W8 && h == 1) ? T_SLOT / 2 : T_SLOT);      // (W8: W2's slice is [256 n][64 k] bytes)
         uint8_t* dst = sW + s * T_SLOT;
         if constexpr (W8) {
-          if (h == 0) {                                   // a's [64 n][256 k] bytes (two chunks), then b's
-#pragma unroll
-            for (int ab = 0; ab < 2; ++ab) {
-              tma_load_3d(dst + ab * 16384, &p.tm_w1, wFull + s, 0, ab * TIr + 64 * j, 0);
-              tma_load_3d(dst + ab * 16384 + 8192, &p.tm_w1, wFull + s, 128, ab * TIr + 64 * j, 0);
-            }
+          if (h == 0) {                                   // interleaved [128 n (64a|64b)][256 k] bytes in 2 chunks of 16 KB
+            tma_load_3d(dst,         &p.tm_w1, wFull + s, 0,   128 * j, 0);
+            tma_load_3d(dst + 16384, &p.tm_w1, wFull + s, 128, 128 * j, 0);
           } else tma_load_3d(dst, &p.tm_w2, wFull + s, 64 * j, 0, 0);
         } else if (h < 2) {                                      // [64 hidden (n)][256 ch (k)] as 4 chunks of 64 k
 #pragma unroll
@@ -235,40 +266,36 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
       for (int j = 0; j < TIK / BH; ++j, w += 2) {
         const int s1 = w % T_NSLOT, s2 = (w + 1) % T_NSLOT;
         const uint32_t w1 = sW_u + s1 * T_SLOT, w2 = sW_u + s2 * T_SLOT;
-#pragma unroll
-        for (int e = 0; e < 32; ++e) { a[e] = 0.f; b[e] = 0.f; }
-        fence_regs(a); fence_regs(b);
+        float ab[64];
         mbar_wait(wFull + s1, (w / T_NSLOT) & 1);
         wgmma_fence();
-        chainSS8(a, dxa, smem_desc(w1));
-        wgmma_commit();                                   // (a's chain its own group: silu(a) runs under b's)
-        wgmma_fence();
-        chainSS8(b, dxa, smem_desc(w1 + 16384));
+        chainSS128_8(ab, dxa, smem_desc(w1));
         wgmma_commit();
-        wgmma_wait1();                                    // a retired (and the previous slice's down projection before it)
-        fence_regs(a);
-        __syncwarp();
-        if (lane == 0 && j > 0) mbar_arrive(wEmpty + (w - 1) % T_NSLOT);
-        const float hinv = 0.5f * p.inv, hsi = 2.f * p.inv * p.inv;   // (p.inv is an exact power of 2: folded scales are bit-exact)
-        float sl[32];
-#pragma unroll
-        for (int e = 0; e < 32; ++e) sl[e] = a[e] * fmaf(hsi, tanhf_(a[e] * hinv), hsi);
         wgmma_wait0();
-        fence_regs(b);
+        fence_regs(ab);
         __syncwarp();
-        if (lane == 0) mbar_arrive(wEmpty + s1);
-        // the gated slice e4m3 at x4 (saturating at +-112) in the k32 fragment's registers: a register four k of one row, this thread's
-        // eight values of a 32-k step in ln_regs8's order - position 16 h + 4 q + i holds hidden channel 16 h + 8 (i >> 1) + 2 q + (i & 1),
-        // and W2's k axis is packed the same (transW2e4K)
+        if (lane == 0) {
+          if (j > 0) mbar_arrive(wEmpty + (w - 1) % T_NSLOT);
+          mbar_arrive(wEmpty + s1);
+        }
+        const float hinv = 0.5f * p.inv, hsi = 2.f * p.inv * p.inv;   // (p.inv is an exact power of 2: folded scales are bit-exact)
+        // the gated slice e4m3 at x4 (saturating at +-112) in the k32 fragment's registers
         uint32_t hf[2][4];
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
             const int c0 = 4 * s + 2 * h, c1 = c0 + 1;
-            auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
-            hf[s][2 * h] = e2(sl[4 * c0 + 0] * b[4 * c0 + 0], sl[4 * c0 + 1] * b[4 * c0 + 1]) | (e2(sl[4 * c1 + 0] * b[4 * c1 + 0], sl[4 * c1 + 1] * b[4 * c1 + 1]) << 16);
-            hf[s][2 * h + 1] = e2(sl[4 * c0 + 2] * b[4 * c0 + 2], sl[4 * c0 + 3] * b[4 * c0 + 3]) | (e2(sl[4 * c1 + 2] * b[4 * c1 + 2], sl[4 * c1 + 3] * b[4 * c1 + 3]) << 16);
+            const float a00 = ab[4 * c0 + 0], a01 = ab[4 * c0 + 1], a02 = ab[4 * c0 + 2], a03 = ab[4 * c0 + 3];
+            const float a10 = ab[4 * c1 + 0], a11 = ab[4 * c1 + 1], a12 = ab[4 * c1 + 2], a13 = ab[4 * c1 + 3];
+            hf[s][2 * h] = cvt_e4m3x2_f32(a00 * fmaf(hsi, tanhf_(a00 * hinv), hsi) * ab[32 + 4 * c0 + 0],
+                                          a01 * fmaf(hsi, tanhf_(a01 * hinv), hsi) * ab[32 + 4 * c0 + 1]) |
+                           (cvt_e4m3x2_f32(a10 * fmaf(hsi, tanhf_(a10 * hinv), hsi) * ab[32 + 4 * c1 + 0],
+                                           a11 * fmaf(hsi, tanhf_(a11 * hinv), hsi) * ab[32 + 4 * c1 + 1]) << 16);
+            hf[s][2 * h + 1] = cvt_e4m3x2_f32(a02 * fmaf(hsi, tanhf_(a02 * hinv), hsi) * ab[32 + 4 * c0 + 2],
+                                              a03 * fmaf(hsi, tanhf_(a03 * hinv), hsi) * ab[32 + 4 * c0 + 3]) |
+                               (cvt_e4m3x2_f32(a12 * fmaf(hsi, tanhf_(a12 * hinv), hsi) * ab[32 + 4 * c1 + 2],
+                                               a13 * fmaf(hsi, tanhf_(a13 * hinv), hsi) * ab[32 + 4 * c1 + 3]) << 16);
           }
         }
         mbar_wait(wFull + s2, ((w + 1) / T_NSLOT) & 1);
@@ -420,11 +447,8 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
         mbar_expect(wFull + s, h == 1 ? T_SLOT / 2 : T_SLOT);
         uint8_t* dst = sW + s * T_SLOT;
         if (h == 0) {
-#pragma unroll
-          for (int ab = 0; ab < 2; ++ab) {
-            tma_load_3d(dst + ab * 16384, &p.tm_w1, wFull + s, 0, ab * TIr + 64 * j, 0);
-            tma_load_3d(dst + ab * 16384 + 8192, &p.tm_w1, wFull + s, 128, ab * TIr + 64 * j, 0);
-          }
+          tma_load_3d(dst,         &p.tm_w1, wFull + s, 0,   128 * j, 0);
+          tma_load_3d(dst + 16384, &p.tm_w1, wFull + s, 128, 128 * j, 0);
         } else tma_load_3d(dst, &p.tm_w2, wFull + s, 64 * j, 0, 0);
       }
     }
@@ -510,38 +534,38 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
     }
     fence_proxy_async();
     named_bar_sync(bar, 128);
-    float out[128], a[32], b[32];
+    float out[128];
     auto step = [&](bool first) {
       const int s1 = w % T_NSLOT_SR, s2 = (w + 1) % T_NSLOT_SR;
       const uint32_t w1 = sW_u + s1 * T_SLOT, w2 = sW_u + s2 * T_SLOT;
+      float ab[64];
       mbar_wait(wFull + s1, (w / T_NSLOT_SR) & 1);
       wgmma_fence();
-      chainSS8(a, dxa, smem_desc(w1));
+      chainSS128_8(ab, dxa, smem_desc(w1));
       wgmma_commit();
-      wgmma_fence();
-      chainSS8(b, dxa, smem_desc(w1 + 16384));
-      wgmma_commit();
-      wgmma_wait1();
-      fence_regs(a);
-      __syncwarp();
-      if (lane == 0 && !first) mbar_arrive(wEmpty + (w - 1) % T_NSLOT_SR);
-      float sl[32];
-#pragma unroll
-      for (int e = 0; e < 32; ++e) sl[e] = a[e] * fmaf(hsi, tanhf_(a[e] * hinv), hsi);
       wgmma_wait0();
-      fence_regs(b);
+      fence_regs(ab);
       __syncwarp();
-      if (lane == 0) mbar_arrive(wEmpty + s1);
+      if (lane == 0) {
+        if (!first) mbar_arrive(wEmpty + (w - 1) % T_NSLOT_SR);
+        mbar_arrive(wEmpty + s1);
+      }
       uint32_t hf[2][4];
 #pragma unroll
       for (int s = 0; s < 2; ++s) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const int c0 = 4 * s + 2 * h, c1 = c0 + 1;
-          hf[s][2 * h] = cvt_e4m3x2_f32(sl[4 * c0 + 0] * b[4 * c0 + 0], sl[4 * c0 + 1] * b[4 * c0 + 1]) |
-                         (cvt_e4m3x2_f32(sl[4 * c1 + 0] * b[4 * c1 + 0], sl[4 * c1 + 1] * b[4 * c1 + 1]) << 16);
-          hf[s][2 * h + 1] = cvt_e4m3x2_f32(sl[4 * c0 + 2] * b[4 * c0 + 2], sl[4 * c0 + 3] * b[4 * c0 + 3]) |
-                             (cvt_e4m3x2_f32(sl[4 * c1 + 2] * b[4 * c1 + 2], sl[4 * c1 + 3] * b[4 * c1 + 3]) << 16);
+          const float a00 = ab[4 * c0 + 0], a01 = ab[4 * c0 + 1], a02 = ab[4 * c0 + 2], a03 = ab[4 * c0 + 3];
+          const float a10 = ab[4 * c1 + 0], a11 = ab[4 * c1 + 1], a12 = ab[4 * c1 + 2], a13 = ab[4 * c1 + 3];
+          hf[s][2 * h] = cvt_e4m3x2_f32(a00 * fmaf(hsi, tanhf_(a00 * hinv), hsi) * ab[32 + 4 * c0 + 0],
+                                        a01 * fmaf(hsi, tanhf_(a01 * hinv), hsi) * ab[32 + 4 * c0 + 1]) |
+                         (cvt_e4m3x2_f32(a10 * fmaf(hsi, tanhf_(a10 * hinv), hsi) * ab[32 + 4 * c1 + 0],
+                                         a11 * fmaf(hsi, tanhf_(a11 * hinv), hsi) * ab[32 + 4 * c1 + 1]) << 16);
+          hf[s][2 * h + 1] = cvt_e4m3x2_f32(a02 * fmaf(hsi, tanhf_(a02 * hinv), hsi) * ab[32 + 4 * c0 + 2],
+                                            a03 * fmaf(hsi, tanhf_(a03 * hinv), hsi) * ab[32 + 4 * c0 + 3]) |
+                             (cvt_e4m3x2_f32(a12 * fmaf(hsi, tanhf_(a12 * hinv), hsi) * ab[32 + 4 * c1 + 2],
+                                             a13 * fmaf(hsi, tanhf_(a13 * hinv), hsi) * ab[32 + 4 * c1 + 3]) << 16);
         }
       }
       mbar_wait(wFull + s2, ((w + 1) / T_NSLOT_SR) & 1);
@@ -956,7 +980,18 @@ inline int smCount() { static const int s = [] { int d, n; CK(cudaGetDevice(&d))
 
 // ---------------------------------------------------------------- host: the pair transition, from 64 x 64 rows on Hopper (tri90::use's floor)
 inline bool useTrans(size_t P, int I) { static const bool hopper = hopperKernels(); return hopper && I == TI && P >= (size_t)64 * 64; }
-// W1 [2 TI][CZ] e4m3 at `scale` (the largest power of two that keeps it in range), for transIn90K's W8
+// W1 [2 TI][CZ] half -> interleaved [TI/64][128 n (64a|64b)][CZ] e4m3 at `scale` for single-shot m64n128k32
+__global__ void transW1InterleavedE4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, int TI) {
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t tot = (size_t)2 * TI * CZ;
+  if (e >= tot) return;
+  const int r = (int)(e / CZ), k = (int)(e % CZ);
+  const int sl = r >> 7, q = r & 127;
+  const int srcR = q < 64 ? (sl * 64 + q) : (TI + sl * 64 + (q - 64));
+  const __nv_fp8_e4m3 v(__half2float(w[(size_t)srcR * CZ + k]) * scale);
+  out[e] = *reinterpret_cast<const uint8_t*>(&v);
+}
+// W1 [2 TI][CZ] e4m3 at `scale` (the largest power of two that keeps it in range), for diffusion.cuh
 __global__ void transW1e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= n) return;
@@ -994,7 +1029,7 @@ inline TransW& getTransW(const std::string& Tn, int TI, bool need8) {
     const float mx1 = absMaxH(w.w1, e1);
     w.s1 = mx1 > 0 ? exp2f(floorf(log2f(448.f / mx1))) : 1.f;
     w.w1e = wpool<uint8_t>(e1);
-    transW1e4K<<<(unsigned)((e1 + 255) / 256), 256, 0, STREAM>>>(w.w1, w.w1e, w.s1, e1);
+    transW1InterleavedE4K<<<(unsigned)((e1 + 255) / 256), 256, 0, STREAM>>>(w.w1, w.w1e, w.s1, TI);
   }
   return w;
 }
@@ -1013,7 +1048,7 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
   if (w8) {
     p.tm_w2 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w2e, {(uint64_t)TI, (uint64_t)CZ, 1}, {(uint64_t)TI, (uint64_t)CZ * TI}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
     p.inv2 = 1.f / (4.f * tw.s2);
-    p.tm_w1 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w1e, {(uint64_t)CZ, (uint64_t)2 * TI, 1}, {(uint64_t)CZ, (uint64_t)2 * TI * CZ}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.tm_w1 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w1e, {(uint64_t)CZ, (uint64_t)2 * TI, 1}, {(uint64_t)CZ, (uint64_t)2 * TI * CZ}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.inv = 1.f / (16.f * tw.s1);
   }
   const unsigned grid = (unsigned)std::min(p.num_tiles, smCount());
@@ -1277,11 +1312,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
             if (u > 0) mbar_wait(w1Empty + s, (u - 1) & 1);
             uint8_t* dst = sW + s * 32768;
             mbar_expect(w1Full + s, 32768);
-#pragma unroll
-            for (int ab = 0; ab < 2; ++ab) {
-              tma_load_3d(dst + ab * 16384, &p.tm_w1, w1Full + s, 0, ab * TI + 64 * j, 0);
-              tma_load_3d(dst + ab * 16384 + 8192, &p.tm_w1, w1Full + s, 128, ab * TI + 64 * j, 0);
-            }
+            tma_load_3d(dst,         &p.tm_w1, w1Full + s, 0,   128 * j, 0);
+            tma_load_3d(dst + 16384, &p.tm_w1, w1Full + s, 128, 128 * j, 0);
             ++w1c;
           }
           {
@@ -1439,29 +1471,21 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     fence_proxy_async();
     named_bar_sync(bar, 128);
     {
-      float out[128], a[32], b[32];
+      float out[128];
       auto step = [&](int j, bool first) {
         const int s1 = w1c & 1, s2 = w2c & 1;
         const uint32_t w1 = sW_u + s1 * 32768;
         const uint32_t w2 = s2 ? (sW_u + 65536) : (sX_u + 32768);
+        float ab[64];
         mbar_wait(w1Full + s1, (w1c >> 1) & 1);
         wgmma_fence();
-        chainSS8(a, dxa, smem_desc(w1));
+        chainSS128_8(ab, dxa, smem_desc(w1));
         wgmma_commit();
-        wgmma_fence();
-        chainSS8(b, dxa, smem_desc(w1 + 16384));
-        wgmma_commit();
-        wgmma_wait1();
-        fence_regs(a);
-        __syncwarp();
-        if (lane == 0 && !first) mbar_arrive(w2Empty + (s2 ^ 1));
-        float sl[32];
-#pragma unroll
-        for (int e = 0; e < 32; ++e) sl[e] = a[e] * fmaf(hsi1, tanhf_(a[e] * hinv1), hsi1);
         wgmma_wait0();
-        fence_regs(b);
+        fence_regs(ab);
         __syncwarp();
         if (lane == 0) {
+          if (!first) mbar_arrive(w2Empty + (s2 ^ 1));
           mbar_arrive(w1Empty + s1);
           if (j == TI / BH - 1) mbar_arrive(xEmpty);      // sX is 100% free mid-j=15 -> prefetch next tile's prod!
         }
@@ -1471,10 +1495,16 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
             const int c0 = 4 * s + 2 * h, c1 = c0 + 1;
-            hf[s][2 * h] = cvt_e4m3x2_f32(sl[4 * c0 + 0] * b[4 * c0 + 0], sl[4 * c0 + 1] * b[4 * c0 + 1]) |
-                           (cvt_e4m3x2_f32(sl[4 * c1 + 0] * b[4 * c1 + 0], sl[4 * c1 + 1] * b[4 * c1 + 1]) << 16);
-            hf[s][2 * h + 1] = cvt_e4m3x2_f32(sl[4 * c0 + 2] * b[4 * c0 + 2], sl[4 * c0 + 3] * b[4 * c0 + 3]) |
-                               (cvt_e4m3x2_f32(sl[4 * c1 + 2] * b[4 * c1 + 2], sl[4 * c1 + 3] * b[4 * c1 + 3]) << 16);
+            const float a00 = ab[4 * c0 + 0], a01 = ab[4 * c0 + 1], a02 = ab[4 * c0 + 2], a03 = ab[4 * c0 + 3];
+            const float a10 = ab[4 * c1 + 0], a11 = ab[4 * c1 + 1], a12 = ab[4 * c1 + 2], a13 = ab[4 * c1 + 3];
+            hf[s][2 * h] = cvt_e4m3x2_f32(a00 * fmaf(hsi1, tanhf_(a00 * hinv1), hsi1) * ab[32 + 4 * c0 + 0],
+                                          a01 * fmaf(hsi1, tanhf_(a01 * hinv1), hsi1) * ab[32 + 4 * c0 + 1]) |
+                           (cvt_e4m3x2_f32(a10 * fmaf(hsi1, tanhf_(a10 * hinv1), hsi1) * ab[32 + 4 * c1 + 0],
+                                           a11 * fmaf(hsi1, tanhf_(a11 * hinv1), hsi1) * ab[32 + 4 * c1 + 1]) << 16);
+            hf[s][2 * h + 1] = cvt_e4m3x2_f32(a02 * fmaf(hsi1, tanhf_(a02 * hinv1), hsi1) * ab[32 + 4 * c0 + 2],
+                                              a03 * fmaf(hsi1, tanhf_(a03 * hinv1), hsi1) * ab[32 + 4 * c0 + 3]) |
+                               (cvt_e4m3x2_f32(a12 * fmaf(hsi1, tanhf_(a12 * hinv1), hsi1) * ab[32 + 4 * c1 + 2],
+                                               a13 * fmaf(hsi1, tanhf_(a13 * hinv1), hsi1) * ab[32 + 4 * c1 + 3]) << 16);
           }
         }
         mbar_wait(w2Full + s2, (w2c >> 1) & 1);
@@ -1554,7 +1584,7 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     p.tm_z = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ow.wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_w8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ow.w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.tm_w1 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w1e, {(uint64_t)CZ, (uint64_t)2 * TI, 1}, {(uint64_t)CZ, (uint64_t)2 * TI * CZ}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.tm_w1 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w1e, {(uint64_t)CZ, (uint64_t)2 * TI, 1}, {(uint64_t)CZ, (uint64_t)2 * TI * CZ}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_w2 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w2e, {(uint64_t)TI, (uint64_t)CZ, 1}, {(uint64_t)TI, (uint64_t)CZ * TI}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
     p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, BJ, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.gi = TRI90_F(TriN + "leftNormInputScale"); p.bi = TRI90_F(TriN + "leftNormInputOffset");

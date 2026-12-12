@@ -271,7 +271,8 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
   size_t rows = (size_t)S * T;
   const bool f16 = msaUseF16() && (Hh & 3) == 0;
   static const bool opmF16 = !(getenv("EF2_OPM_F16") && !atoi(getenv("EF2_OPM_F16")));
-  static const bool opm8On = (fp8TriHopper() || fp8Tensor()) && !(getenv("EF2_OPM8") && !atoi(getenv("EF2_OPM8")));
+  // Default on Hopper (ATP ligand audit level on H100/GH200); opt-in via EF2_OPM8=1 off Hopper (Blackwell e973221 saw +0.005 A)
+  static const bool opm8On = getenv("EF2_OPM8") ? (atoi(getenv("EF2_OPM8")) != 0 && (fp8TriHopper() || fp8Tensor())) : fp8TriHopper();
   static const size_t opmL2MB = getenv("EF2_OPM_L2_MB") ? (size_t)std::max(4, atoi(getenv("EF2_OPM_L2_MB"))) : 256;
   const bool useOpmF16 = f16 && opmF16 && (Hh & 7) == 0 && (C & 3) == 0 && (size_t)T * T * Hh * (Hh >> 3) < (1ull << 32);
   const bool useOpm8 = useOpmF16 && opm8On && (S & 15) == 0;
