@@ -2941,3 +2941,17 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - Chai-1 `5CAJ+ATP`: mean pLDDT `92.01 -> 92.02`, ligand `0.0460 -> 0.0474 A` (max `0.056 -> 0.061`).
 - **Gate & portability**: `af3/gate.py` passed **20/20 cold + 32/32 served (`0.0000 A`) unchanged**; `sm_80` and `sm_75` compile clean.
 
+### Hopper `f32` MSA transitions (`tr90::trans90K<0, true>` + resident-weight `tr90::trans64_90K`) + A100 `5a73985` (H100 PCIe)
+
+- **`af3/src/trans90.cuh`, `af3/src/fusedtransition.cuh`** (`AF3_TR90F32=0` off, 0 `C751x` warnings, exact FP16 `wgmma` / FP32 accum):
+  - `tr90::trans90K<0, true>` (`C=128, I=512`, `float*` rows): keeps the raw `float` tile in SMEM (`sR`, 64 KB, 4 slabs of 32 floats × 128 B swizzle) and writes back via 4-slab TMA store (`FLOAT32`, box `{32, 64, 1}`), cutting HBM traffic by 33% (`3.18 -> 2.12 GB` per Protenix-2 call, `42.56 -> 26.55 ms` across 16 calls on `5CAJ + 7,907 MSA`).
+  - `tr90::trans64_90K` (`C=64, I=256`, `float*` rows): all 96 KB of weights (`W1a`/`W1b`/`W2`) load once via TMA and stay resident in SMEM for the entire persistent loop (2 compute WGs, 256 threads, double-buffered `sR` overlapping TMA store with next-tile LN/`wgmma`), cutting Boltz-2's 16 calls `19.31 -> 11.93 ms` (`1.62x`).
+- **A100 `5a73985`** (`af3/src/af3.cu`, byte-identical): starts host clash/disorder scoring asynchronously beside the confidence head (`-4 to -6.5 ms` whole fold across every model). Also picks up our Commit K `ef2/src/pair90.cuh` live-tiling fix (`triOutG90K<1>` `44.83 -> 39.48 ms` on Protenix-2).
+- Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`e52bb62` -> this commit, `5CAJ + 7,907 MSA`):
+  - **Protenix-2**: trunk `442.6 -> 418.6 ms (-24.0 ms, -5.4%)`, whole fold **`727.4 -> 697.8 ms (-29.7 ms, -4.1%, 1.44x vs main)`** (CA dRMSD `0.037 A`, pLDDT `96.99 / 97.01`).
+  - **Boltz-2**: trunk `315.5 -> 306.6 ms (-8.9 ms, -2.8%)`, whole fold **`605.4 -> 590.5 ms (-14.9 ms, -2.5%, 1.51x vs main)`** (CA dRMSD `0.053 A`, pLDDT `95.02 / 94.98`).
+  - **Chai-1**: trunk `329.4 -> 318.0 ms (-11.4 ms, -3.5%)`, whole fold **`507.9 -> 490.0 ms (-17.9 ms, -3.5%, 2.04x vs main)`**.
+  - **AlphaFold 3**: trunk `169.8 -> 168.9 ms (-0.9 ms)`, whole fold **`433.2 -> 428.7 ms (-4.5 ms, -1.0%, 1.29x vs main)`**; 5-sample **`701.6 -> 693.1 ms (-8.5 ms, -1.2%)`**.
+  - **Protenix-2 `512` (1 MSA row)**: neutral (`1530.7 -> 1530.4 ms`).
+- **Gate & portability**: `af3/gate.py` passed **20/20 cold + 32/32 served (`0.0000 A`) unchanged**; `sm_80` and `sm_75` compile clean.
+
