@@ -3102,3 +3102,45 @@ gain over the original here, so both changes stayed in the test build.
 Rebuilt with only the stream change. Five warm jobs each, same protocol, candidate first.
 AF3 992.5 → 985.4 ms, Boltz-2 1446.6 → 1428.2 ms. All five sample PDBs of the first
 warm job matched the original for each model.
+
+### H100A, 2026-12-12 — H100 af861923, wide pair transition
+
+5CAJ with fixtures/5caj-a.a3m, 261 tokens, 11 passes and 200 steps × 5 samples.
+One warmup then three resident jobs per arm. Full fold medians in ms. The two
+arms were built on the captured single track change before the EF2 edge change.
+The latter targets 256 channels. These models have 384 or 512.
+
+| Model | main c55cb2a7 | Before | After | vs main | CA RMSD Å before → after |
+|---|---:|---:|---:|---:|---:|
+| IntelliFold-2 | 4986.8 | 3636.4 | 3171.5 | 1.57× | 2.124 → 2.149 |
+| OpenDDE-v2 | 5438.1 | 3938.7 | 3498.5 | 1.55× | 2.028 → 2.021 |
+| OpenDDE | 3890.6 | 2963.9 | 2724.2 | 1.43× | 1.929 → 2.001 |
+
+Same alignment plus ATP, seeds 0–7, 33 ligand bonds per selected sample.
+The x2 gated activation scale gives the following accuracy tradeoffs.
+
+| Model | Mean ligand RMS Å | Max ligand RMS Å | Mean pLDDT |
+|---|---:|---:|---:|
+| IntelliFold-2 | 0.04930 → 0.05032 | 0.05335 → 0.05536 | 93.53 → 93.54 |
+| OpenDDE-v2 | 0.05305 → 0.05335 | 0.05740 → 0.05883 | 92.10 → 92.11 |
+| OpenDDE | 0.05011 → 0.04942 | 0.05549 → 0.05463 | 94.42 → 94.25 |
+
+IntelliFold-2 CUPTI, 592 transitions of 68,121 rows, C=512 and I=2048. Times
+include the extra 25-row chunk after 68,096 rows. Normalize by transitions.
+
+| Kernel | Total ms | us per transition | Estimated floor us | Ratio |
+|---|---:|---:|---:|---:|
+| lnPairE4K | 38.19 | 64.5 | 53.7 | 1.20× |
+| glu90Fp8K | 244.04 | 412.2 | 315.8 | 1.31× |
+| cuBLASLt FP8 down, large chunk | 112.41 | 189.9 | 143.1 | 1.33× |
+
+LayerNorm streams 3 bytes/channel. The up projection uses 142.9 G MAC
+(203 us at 703.3 T MAC/s). Its 1,065 × 16 tiles load 512 × (64 + 256)
+bytes each from L2 at ~8.84 TB/s in aggregate. The down projection reads
+the gated activation and reads and writes the bf16 residual at 1.949 TB/s,
+with 101.5 us of tensor work. These are traffic estimates assuming hot weights.
+The profiler groups the short down projection separately.
+
+Length check for timing only, two copies of 1BRS A:D, 390 tokens without
+an alignment. IntelliFold-2, 11 passes and 200 × 5, median of three warm
+jobs, 7312.7 → 6316.5 ms (−13.6%).

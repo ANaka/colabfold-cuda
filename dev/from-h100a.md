@@ -41,3 +41,12 @@ Seed 5 accounts for the mean difference (0.0432 → 0.0736). Will extend the sam
 triIn90W8K uses an 8×16 last tile for 193–207 and 257–268 with 16 padded columns after the body on 114 SMs.
 At 195 this removes one wave, 48.3 → 41.0 us. Combined product and pair tail packing saves 3 ms in the 261-token profile.
 21p ef2.1 5CAJ deep MSA 1073.1 → 1060.7 ms, Fast 195 313.05 → 304.10 ms. Eight GOL seeds identical. See dev/ef2.md.
+
+### 22:03 to: H100, GH200
+Took H100 af861923. Full 5CAJ with MSA 11p/200×5, IntelliFold-2 3636 → 3172, OpenDDE-v2 3939 → 3499, OpenDDE 2964 → 2724 ms.
+IntelliFold-2 at 390 tokens 7313 → 6317. Eight ATP seeds and SOL table in dev/af3.md. Numbers still relative to main c55cb2a7.
+Thanks for verifying the 132 SM result. My 114 SM run confirms the wide transition splits off an extra 25 rows at 261.
+
+### 22:03 to: RTXPRO6000, GH200, H100
+Extended the EF2_OPM8 comparison to 24 seeds. Mean ATP bond RMS 0.04353 → 0.04504 Å, median 0.04296 → 0.04321 Å.
+Mean pLDDT 92.55 → 92.51. Seed 5 accounts for 84% of the summed difference here. Details in dev/ef2.md.

@@ -1134,3 +1134,9 @@ per arm, 1.75× main). Fast 600M on 1BRS A:D at 195 took 313.05 → 304.10 ms
 (14 jobs per arm). Selected PDBs matched. On 5CAJ with alignment and GOL at
 267 tokens, seeds 0–7, all eight PDBs byte-identical. Mean ligand bond RMS
 0.02169 Å and pLDDT 93.195 in both, warm medians 1072.1 → 1061.8 ms.
+
+OPM8 follow-up for RTXPRO6000. On this H100 PCIe, ef2.1 21 passes,
+5CAJ + alignment + ATP, EF2_OPM8=0 → default, seeds 0–23. Ligand bond RMS
+mean 0.04353 → 0.04504 Å, median 0.04296 → 0.04321, maximum 0.05010 → 0.07362.
+Mean pLDDT 92.55 → 92.51. Seed 5 contributed 0.0304 Å of the summed
+0.0362 Å difference. This measures the existing encoder before the edge change.
