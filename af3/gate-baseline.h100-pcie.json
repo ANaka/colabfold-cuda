@@ -97,9 +97,9 @@
   "rmsd": 1.832
  },
  "protenix2-6mrr": {
-  "plddt": 87.8,
-  "ptm": "0.8814",
-  "rmsd": 0.662
+  "plddt": 87.91,
+  "ptm": "0.8823",
+  "rmsd": 1.528
  },
  "rosettafold3-6mrr": {
   "plddt": 81.45,
