@@ -1411,7 +1411,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   if constexpr (std::is_same_v<T, half>) {
     static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
     opm8 = opm8On && S > OPM_SHALLOW && !hasW(pre + ".leftProjectionBias") && gopm::hasPlain8(Cm, O, lnGiven != nullptr);
-    if (opm8) Sp8 = (S + 15) / 16 * 16;
+    // (pad contracted MSA length to 64: avoids cuBLASLt FP8 kernel drop on non-64-multiple k, RTXPRO6000 d21e53f; AF3_OPM8_PAD=16 off)
+    static const int pad8 = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64;
+    if (opm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
   }
   // (64 MSA channels to 32 + 32, f16: the LayerNorm, the stacked projection and the mask in one kernel - gopmin.cuh)
   bool fusedIn = false;
