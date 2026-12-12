@@ -1043,3 +1043,15 @@ Interleaved warm median-of-3 A/B on H100 PCIe (`75e74bb` -> this commit):
   - **`ef2-fast 512` (`21p`, published protocol)**: trunk **`1087.2 -> 1055.0 ms (-32.1 ms, -2.95%)`**, fold **`1244.9 -> 1213.6 ms (-31.3 ms, -2.52%)`**.
   - **`ef2-fast 1,024` (`4p`)**: trunk **`812.5 -> 795.8 ms (-16.6 ms, -2.05%)`**, fold `1120.7 -> 1103.2 ms (-17.5 ms, -1.56%)`.
 - **Gate & portability**: `ef2/gate.py` passed **8/8 cold + 9/9 served (`0.0000 A`) UNCHANGED**; `sm_80` (`ef2`/`af3`) and `sm_75` (`ef2`) compile clean.
+
+### Portable `ef2.1` MSA Encoder Upgrades (`bf16` internal `m`, `pwaHeadK<16, true>`, `f16`/`e4m3` OPM, H100 PCIe)
+
+- `nsys` profiling of `ef2.1 + MSA` under the published **21-pass** protocol showed `ef2/src/msa.cuh` taking **`165.8 ms`** across 21 passes (`msaEncode` runs fresh per recycle pass). Landed 3 clean, portable upgrades (`ef2/src/msa.cuh`, `ef2/src/fast.cuh`, `ef2/src/trunk.cuh`):
+  1. **Internal `bf16` MSA state (`EF2_MSA_M16=0` off, `Cm == 128`)**: halves all `m` HBM traffic (`136.8 -> 68.4 MB` at `S=1024, T=261`): vectorized `msaEmbedEf2Bf16V` (`7.8 -> ~0.8 ms`), `layerNormVK<128, bf16, half>` (`16.3 -> 12.0 ms`), `tr90::run(true)` / `fusedTransitionK<128, ..., bf16>` (`23.8 -> 19.6 ms`), and direct `bf16` PWA output accumulation (`13.2 -> 4.7 ms`).
+  2. **Templated `pwaHeadK<D, OUT_BF16>` (`D=16` for `ef2.1`, `D=32` for MSA Pairformer) + fused `valueGate` (`EF2_PWA_FUSED=0` off, `EF2_PWA_SC=256`)**: eliminates `pwaToHeadsHV`, `cublasGemmStridedBatchedEx`, `pwaFromHeadsHV`, fuses `value`+`gate` into one GEMM, and emits `bf16` directly in the epilogue.
+  3. **`f16` / `e4m3` `msaOuterProductMean` (`EF2_OPM_F16=0`, `EF2_OPM8=0`, `EF2_OPM_L2_MB=256`)**: writes `P` in `CUDA_R_16F` (`139.5` vs `279 MB`), vectorized 16B/thread `opmPermuteEf2HH`, `half` `X` + `opmAddClampedBf16HV`, plus `opmSplitE4TK` + `fp8GemmTN` (`OPM8_SC=8.f`) on Ada/Hopper/Blackwell (`-14 ms` extra over f16 OPM).
+- **Interleaved warm `--serve` ABBA (`ef2.1 5CAJ + 7,907 MSA`, H100 PCIe)**:
+  - **4-pass**: trunk `171.5 -> 165.3` (f16) -> **`163.7 ms (-7.8 ms)`** (e8), fold `300.5 -> 292.1` (f16) -> **`290.2 ms (-10.3 ms, -3.4%)`** (e8), `dCA 0.032 A`, crys `1.82->1.82 A`, pLDDT `92.54->92.55`.
+  - **21-pass (published protocol)**: trunk `955.8 -> 919.7` (f16) -> **`905.8 ms (-50.0 ms, -5.2%)`** (e8), fold `1084.8 -> 1046.4` (f16) -> **`1032.7 ms (-52.2 ms, -4.8%, 1.75× vs main)`** (e8), `dCA 0.043 A`, crys `1.81->1.81 A`, pLDDT `92.49->92.44`.
+- **8-seed `ef2.1 + 7,907 MSA + ATP` ligand bond audit**: pLDDT `92.67 -> 92.64`, ligand mean **`0.0445 -> 0.0441 A`** (med `0.0450 -> 0.0450`, max `0.047 -> 0.050`).
+- **Gate & portability**: `ef2/gate.py` **8/8 cold + 9/9 served (`0.0000 A`) UNCHANGED**; `sm_80` and `sm_75` (`ef2.cu`) compile clean.
