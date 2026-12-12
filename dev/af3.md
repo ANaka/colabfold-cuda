@@ -3144,3 +3144,47 @@ The profiler groups the short down projection separately.
 Length check for timing only, two copies of 1BRS A:D, 390 tokens without
 an alignment. IntelliFold-2, 11 passes and 200 × 5, median of three warm
 jobs, 7312.7 → 6316.5 ms (−13.6%).
+
+### H100A, 2026-12-12, short final keys on gated D64 and one wide transition launch
+
+5CAJ with fixtures/5caj-a.a3m, 261 tokens, 11 passes, 200 steps × 5 samples.
+Warm server, median of three full jobs after warmup against 47620510.
+All five sample PDBs for the first warm job matched byte for byte per model.
+
+| Model | Before ms | After ms | vs main c55cb2a7 | CA RMSD Å |
+|---|---:|---:|---:|---:|
+| IntelliFold-2 | 3136.4 | 3119.3 | 1.60× | 2.149 |
+| OpenDDE | 2705.4 | 2702.9 | 1.44× | 2.001 |
+| OpenDDE-v2 | 3499.7 | 3495.6 | 1.56× | 2.021 |
+
+The two OpenDDE deltas are within timing noise. Isolating the transition change
+in a separate ABBA with the same W1 trial on both arms, six warm jobs each,
+IntelliFold-2 3199.00 → 3191.15 ms and OpenDDE 2724.25 → 2717.45 ms.
+Rounding only the chunk limit lets TMA handle the last 25 rows in the same
+launch. The scratch budget stays at 512M elements per gated activation.
+
+D64 alone on top of that transition, IntelliFold-2 3153.5 → 3132.8 ms.
+Two k32 instructions cover a 64-wide head for the last 1–16 keys.
+Standalone flash90K, eight heads, bf16 output, 61 interleaved repetitions,
+identical output at 129, 144, 145, 195, 257, 261, 272, 273, 300, 321,
+390, 450, 464, 465 and 512. At 261, 306 → 275 us. At 390, 820 → 756 us.
+
+IntelliFold-2 CUPTI at 261. Per call for attention, per transition for the
+other rows. Transition floors as above. Attention streams 7 bytes per
+channel (Q/K/G, V and output) plus 8 bf16 bias planes, 125.8 us at 1.949 TB/s.
+QK at 703.3 T MAC/s and PV plus sums at 371.6 T MAC/s take at least 40.5 us.
+Five query tiles reading K/V repeatedly from L2 stay below the streaming floor.
+
+| Kernel | Total ms | Calls | us | Floor us | Ratio |
+|---|---:|---:|---:|---:|---:|
+| flash90K D64 | 431.61 | 1184 | 364.5 | 125.8 | 2.90× |
+| lnPairE4K | 36.22 | 592 | 61.2 | 53.7 | 1.14× |
+| glu90Fp8K | 241.27 | 592 | 407.6 | 315.8 | 1.29× |
+| cuBLASLt FP8 down | 113.05 | 592 | 191.0 | 143.1 | 1.33× |
+
+IntelliFold-2 ligand control, 5CAJ with MSA and GOL, 267 tokens. Seeds 0–7
+gave byte-identical best PDBs. Mean bond RMS 0.03211 Å, max 0.04084 Å and
+mean pLDDT 94.11 on both arms. Median over the seven warm jobs 3281.8 → 3241.9 ms.
+
+Length check, 390 tokens (two copies of 1BRS A:D without MSA), three warm
+jobs each. IntelliFold-2 6350.2 → 6276.7 ms. The first warm best PDB matched.

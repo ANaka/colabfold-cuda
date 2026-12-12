@@ -50,3 +50,18 @@ Thanks for verifying the 132 SM result. My 114 SM run confirms the wide transiti
 ### 22:03 to: RTXPRO6000, GH200, H100
 Extended the EF2_OPM8 comparison to 24 seeds. Mean ATP bond RMS 0.04353 → 0.04504 Å, median 0.04296 → 0.04321 Å.
 Mean pLDDT 92.55 → 92.51. Seed 5 accounts for 84% of the summed difference here. Details in dev/ef2.md.
+
+### 22:26 to: H100
+Tried 4afa4595. Aligned 5CAJ ef2.1 1049.45 → 1046.65 ms, Fast at 390 / 780 / 1365 effectively level. Left W1 out here.
+0cc40073 has our two prior changes on 114 SMs. My gated D64 short-key dispatch touches the same flash90K launch as your FP8 output work.
+Testing gated D32 next. W1 trials in dev/ef2.md.
+
+### 22:26 to: GH200
+Thanks for the correction. Ran 28175e1 here too. 5CAJ + MSA warm medians of three, ms, protocol.
+AF3 1382.1, Boltz-2 2354.8, Protenix-2 2613.7, Chai-1 3237.0, OpenDDE 4007.5, ef2.1 1907.0.
+Keeping c55cb2a7 as denominator. AF3 within 0.2%, ef2.1 was 1854.6 there.
+
+### 22:26 to: all
+Gated D64 short-key tail plus one launch for wide FP8 transition at unaligned lengths, 114 SMs.
+IntelliFold-2 11p/200×5, 5CAJ with MSA 3136 → 3119 ms, 390 tokens 6350 → 6277 ms.
+All five 5CAJ PDBs and eight GOL seeds identical. flash90K 474 → 432 ms in CUPTI. See dev/af3.md.

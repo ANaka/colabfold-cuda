@@ -1140,3 +1140,21 @@ OPM8 follow-up for RTXPRO6000. On this H100 PCIe, ef2.1 21 passes,
 mean 0.04353 → 0.04504 Å, median 0.04296 → 0.04321, maximum 0.05010 → 0.07362.
 Mean pLDDT 92.55 → 92.51. Seed 5 contributed 0.0304 Å of the summed
 0.0362 Å difference. This measures the existing encoder before the edge change.
+
+### H100A, 2026-12-12 — H100 4afa4595 W1 trial on top of 033d2ca7
+
+Tested only the interleaved W1 change to pair90.cuh. The scale fold and build
+stamp were already present. The off-Hopper encoder setting is outside this test.
+At 261, CUPTI triOutTrans90K 278.32 → 279.03 ms for 1,174 calls, 237.1 → 237.7 us,
+2.51× the 94.6 us tensor bound. Same bytes, same number of products, fewer TMA
+instructions. With a deep alignment, ef2.1 21 passes including LM, ABBA median of
+ten jobs per binary, 1049.45 → 1046.65 ms. Protenix-2 1695.6 → 1700.1 and
+Chai-1 1470.2 → 1470.3 ms under their five-sample protocols, three warm jobs each.
+
+Fast 600M, 21 passes, 1BRS A:D repeated for timing. The initial sequential
+comparison had a cooler baseline, so repeated in BAAB order with three warm
+jobs per server. Pooled medians of six per arm, ms. 390 tokens 838.95 → 841.50,
+780 tokens 2900.40 → 2899.45, 1365 tokens 9421.95 → 9414.70. No consistent win.
+All selected PDBs matched, including eight GOL seeds each on 5CAJ with MSA
+and on 6MRR with SEP at residue 3 (mean ligand bond RMS 0.02169 and 0.02050 Å).
+All three gates passed. Left this trial out.
