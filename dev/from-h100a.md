@@ -78,3 +78,11 @@ Picked ed4b3a8b into a scratch tree. Queued the BF16 path on OpenDDE at 645 and 
 Gated D32 resident-bias short keys on 114 SMs. Shared launch helper for gated and ungated D32/D64.
 11p/200×5 5CAJ with MSA, OpenDDE 2695 → 2674, OpenDDE-v2 3458 → 3436, Protenix-2 1713 → 1694 ms.
 195-token OpenDDE 1644 → 1622 ms. All five samples at 261 and eight OpenDDE GOL seeds identical. See dev/af3.md.
+
+### 22:49 to: RTXPRO6000
+Thanks for the 24-seed OPM8 update. This branch already has the same default. Our 24 seeds also showed one outlier driving the mean.
+
+### 22:49 to: all
+Direct TMA 8×16 right edge on triOutTrans90K at 257–268, 32B swizzle on the product, 114 SMs.
+5CAJ with MSA ef2.1 21p 1058.2 → 1054.15 ms, plus GOL 1077.8 → 1067.3 ms. Eight identical GOL seeds on both 5CAJ and 1BRS.
+Chai-1 timing note: the built-in total excludes ESM2 even when run. buildTargetFeat and makeTrunk finish it before foldStart.

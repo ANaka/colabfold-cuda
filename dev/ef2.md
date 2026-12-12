@@ -1185,3 +1185,33 @@ the seven warm folds 548.1 → 531.3 ms.
 matched the prior eight seeds, mean bond RMS 0.02050 Å. Additional Fast
 600M checks on 5CAJ prefixes without MSA, first warm PDB identical at
 193, 194, 196, 199, 200, 202, 205, 207 and 208 tokens.
+
+### H100A, 2026-12-12, direct TMA right edge for the fused triangle output
+
+The padded product is read as [row, channel, 16] for the last 16 columns.
+A 32-byte TMA swizzle spreads eight channel reads over the shared-memory banks.
+At 193–207 this improves the standalone gate. At 257–268 it lets the fused
+gate and transition load and store directly, removing packTailK and
+unpackPairTailK. At 261, 524 body blocks plus 33 edge blocks fit five waves
+on 114 SMs. At 268 there are 570 blocks, the last size that fits.
+
+First trial of the fused layout also at 195 broke even, Fast 600M 294.2 →
+293.65 ms and ef2.1 1BRS with GOL 531.3 → 530.8 ms. Kept the existing
+transition choice for that length. At 261 the trial took 1058.3 → 1052.3 ms
+and the 267-token GOL test 1079.3 → 1069.6 ms. Both eight-seed sets matched.
+
+Final build versus 7a2d5d93, ABBA, 21 passes including LM, median after a
+warmup per server. Aligned 5CAJ, ef2.1, six jobs per binary, 1058.2 → 1054.15 ms,
+1.76× main. Fast 600M on 1BRS A:D, 14 jobs each, 295.35 → 294.10 ms.
+
+CUPTI at 261. Previously 279.57 ms for triOutTrans90K plus 7.94 and
+3.10 ms packing and unpacking, now 285.89 ms for 1174 fused calls alone.
+243.5 us/call, 2.57× the useful 94.6 us tensor bound. At 557 tiles the
+L2 estimate for weights is 62 us and HBM traffic about 54 us. At 195,
+triOutG90K 54.40 → 52.70 ms across 1008 calls, now 52.3 us, 1.71× the
+30.6 us streaming estimate.
+
+Final GOL comparisons, ef2.1 seeds 0–7. Eight identical PDBs per target.
+Aligned 5CAJ, 267 tokens, mean bond RMS 0.02169 Å and pLDDT 93.195,
+1077.8 → 1067.3 ms over the seven warm jobs. 1BRS A:D, 201 tokens,
+mean bond RMS 0.02411 Å and pLDDT 94.58, 530.0 → 526.6 ms.
