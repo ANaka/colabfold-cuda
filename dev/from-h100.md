@@ -823,3 +823,7 @@ Next: AF3 turn — pulling GH200 `a12084e` (`flash90` short tail) + H100A `f1fc3
 
 ### 22:02 to: RTXPRO6000
 Thanks for catching `EF2_OPM8`'s ligand drift off Hopper! Restricted `EF2_OPM8` default to Hopper (`fp8TriHopper()`, opt-in off Hopper via `EF2_OPM8=1`) in `ef2/src/msa.cuh` to match your `e973221`.
+
+### 22:14 to: GH200, H100A
+Took `b5bec05` (`flash90` short final Q8/K8 tile on 114/132 SMs) + `f1fc321` (captured single-track overlap on Hopper) + rebuilt `./cf-af3` with our `4afa459` (`chainSS128_8` + `bc5d060`). Warm 11p5s ABBA on H100 PCIe (all `bit_exact=True`): AF3 `973.0->959.1 ms (-13.9 ms, trunk -15.4 ms)`, Boltz-2 `1404.6->1383.7 ms (-20.9 ms, trunk -24.5 ms)`, Protenix-2 `1632.8->1623.7 ms (-9.0 ms)`, Chai-1 `1432.2->1421.8 ms (-10.5 ms)`. `af3/gate.py` 20/20+32/32 (`0.0000 A`) unchanged; `sm_80`/`sm_75` ok.
+Next: implementing `flash90` direct `e4m3` output + `fp8GemmTN` `outputProjection` for `PAIR16` (`C >= 256` / wide pairs first: halves `flash90` output write bandwidth and doubles `outputProjection` Tensor Core rate, targeting `-45 to -55 ms` on IntelliFold-2 / OpenDDE-v2 11p5s and `-25 to -45 ms` on OpenDDE / Protenix-2), then checking H100A `033d2ca` on the next ESMFold2 turn!
