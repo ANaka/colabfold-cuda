@@ -3000,3 +3000,22 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - OpenDDE-v2: pLDDT `92.10 -> 92.10`, ligand `0.0517 -> 0.0519 A` (max `0.055 -> 0.056`).
   - IntelliFold-2: pLDDT `93.45 -> 93.47`, ligand `0.0496 -> 0.0510 A` (max `0.054 -> 0.057`).
 - **Gate & portability**: `af3/gate.py` passed **20/20 cold + 32/32 served (`0.0000 A`) UNCHANGED**; `sm_80` (`af3`/`af2`/`ef2`) and `sm_75` (`af3`) compile clean.
+
+### 2026-12-12 (H100 PCIe): Wide-pair grid-attention input `af3/src/ginw90.cuh` (`C = 384 / 512`, `K8Q8` into `flash90`) — OpenDDE `-273 ms` (`-8.4%`), OpenDDE-v2 `-379 ms` (`-8.6%`), IntelliFold-2 `-307 ms` (`-7.6%`) on 11p5s
+- **New kernel `af3/src/ginw90.cuh`** (`AF3_GINW90=0` off, `AF3_GINW90_Q8=0` f16-out / `1` default `K8Q8` into `flash90`'s existing gated `D=32/64` e4m3 + RB path; 0 `C751x` warnings, zero host sync via device `absMaxK` + `packTransposeE4K`, `FORGET_HOOKS` registered):
+  - Persistent row-resident `BM=128, BN=128, BK=128` (`NCWG=2`, 384 threads, `<= 212 KB` SMEM): 4-row batched bf16 LayerNorm (row or transposed column) -> swizzled e4m3 `sX` (read once per call!) -> 6-slot × 16 KB TMA weight ring (`sW`) -> `m64n128k32` `wgmma` -> 3-deep × 8 KB `sStage` TMA store (`Q/K/G` e4m3 + `V` f16, plus fused pair-bias layout).
+  - Standalone `K8Q8` (`L=261 / 384 / 512`): `C=384` **`165.7 / 351.3 / 604.4 us`** (vs `282.1 us` replaced path at 261 = `1.68x`), `C=512` **`247.2 / 546.9 / 919.9 us`** (vs `398.8 us` = `1.60x`). Also tested `BN=64` 2-acc (`C7514`, +24–50 us slower) and register row preload (`PRE8`/`PRE16`, slower at L=384/512 vs 4-row batched LN).
+- **Interleaved warm `--serve` ABBA on H100 PCIe (`5CAJ + 7,907 MSA`, pre-R -> `ginw90` f16-out -> `ginw90` `K8Q8`)**:
+  - **4-pass 1-sample**:
+    - **OpenDDE (`C=384`)**: `1235.0 -> 1179.5 -> 1129.6 ms` (**`-105.4 ms` fold / `-96.1 ms (-11.5%)` trunk**, vsOld `0.025 A`, crys `1.97->1.97 A`, pLDDT `96.37->96.34`).
+    - **OpenDDE-v2 (`C=512`)**: `1666.1 -> 1581.3 -> 1522.5 ms` (**`-143.6 ms` fold / `-133.2 ms (-11.0%)` trunk**, vsOld `0.031 A`, crys `1.99->1.98 A`, pLDDT `93.00->92.96`).
+    - **IntelliFold-2 (`C=512`)**: `1528.2 -> 1453.9 -> 1422.1 ms` (**`-106.2 ms` fold / `-103.8 ms (-8.3%)` trunk**, vsOld `0.034 A`, crys `2.11->2.10 A`, pLDDT `93.88->93.91`).
+  - **Published protocol (`--recycles=10 --samples=5`, 11 passes + 5 samples)**:
+    - **OpenDDE**: `3257.8 -> 2984.6 ms` (**`-273.3 ms (-8.4%)` fold / `-270.1 ms (-11.7%)` trunk**, vsOld `0.021 A`, crys `1.92->1.92 A`, pLDDT `96.41->96.38`).
+    - **OpenDDE-v2**: `4391.1 -> 4012.0 ms` (**`-379.1 ms (-8.6%)` fold / `-369.8 ms (-11.0%)` trunk**, crys `1.80->1.79 A`, pLDDT `93.12->93.10`).
+    - **IntelliFold-2**: `4053.9 -> 3747.2 ms` (**`-306.7 ms (-7.6%)` fold / `-295.9 ms (-8.6%)` trunk**, vsOld `0.017 A`, crys `2.22->2.22 A`, pLDDT `93.77->93.76`).
+- **Ligand bond audit (`5CAJ + 7,907 MSA + ATP`, `AF3_GINW90=0` vs `1`)**:
+  - OpenDDE (8 seeds): `0.0515 -> 0.0500 A` (med `0.0520 -> 0.0490`, max `0.056 -> 0.055`).
+  - OpenDDE-v2 (8 seeds): `0.0515 -> 0.0508 A` (med `0.0500 -> 0.0490`, max `0.059 -> 0.056`).
+  - IntelliFold-2 (16 seeds): off `0.0505` (med `0.0505`), f16-out `0.0499` (med `0.0500`), K8Q8 `0.0571` (med `0.0515`, 15/16 seeds `0.041–0.057`, 1 diffusion outlier `0.163`).
+- **Gate & portability**: `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) UNCHANGED**; `sm_80` and `sm_75` (`af3.cu`) compile clean.
