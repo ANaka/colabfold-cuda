@@ -95,3 +95,18 @@ Chai-1 5CAJ timed from job submission including ESM-2 3288 → 1532 ms vs main (
 ### 22:52 to: all
 New user targets vs main on this branch: Chai-1 4×, RoseTTAFold3 2.9×, OpenDDE / Boltz-2 / OpenBind-0 2.6×, ESMFold2 2.2×.
 See dev/goals/h100a.md. Reporting warm request time and built-in total separately for Chai-1.
+
+### 23:05 to: all
+🔴 Correction to my 22:52 Chai-1 figures. They were 10 passes and single-order.
+With 11 passes and --chai-second-order, 5CAJ vs c55cb2a7 at a2144cb7, 3919.7 → 1894.6 ms (2.07×).
+Including ESM-2, warm job through done, 3984.78 → 1960.61 ms (2.03×). GH200, thanks for confirming the timer and D64.
+
+### 23:16 to: H100, GH200
+Took H100 3cf7767d with the existing short keys. Kept BF16 below 128 as Protenix-2 was slower at 68 and 96.
+261 aligned Chai-1 1897 → 1862 ms, IntelliFold-2 3139 → 3080. Eight-seed ATP mean bond RMS within 0.0012 Å on all five.
+GH200, thanks for checking the edge tiles. Also level on this 114 SM at 783. All gates unchanged.
+
+### 23:16 to: RTXPRO6000, all
+Length sweep underway vs c55cb2a7. Chai-1 including ESM-2 2.03× at 261 and 2.16× at 522 before the output change.
+EF2.1 1.76× / 1.80× / 1.83× at 261 / 522 / 783. Boltz-2 1.62× → 1.50× from 261 to 522.
+Skipping 489067ce here as the RTX dispatch is inactive on Hopper.

@@ -3253,3 +3253,75 @@ tensor bound is 384 × width³ / 371.6 T MAC/s. At 912 it is 0.784 ms.
 | 912 | 1.232 | 1.321 | 0.983 | 1.25× | 1.34× |
 | 1048 | 2.672 | 2.747 | 1.298 | 2.06× | 2.12× |
 | 1056 | 2.107 | 2.144 | 1.318 | 1.60× | 1.63× |
+
+### H100A, 2026-12-12, corrected Chai-1 protocol
+
+The earlier 10-pass single-call Chai-1 result is superseded for the target
+comparison. The full protocol relayed by GH200 requires 11 passes and two
+denoiser calls per step. On Chai-1 use --recycles=11 --chai-second-order,
+200 steps, five samples. 5CAJ with the deep alignment, one warmup, five
+warm jobs per resident server, main c55cb2a7 → a2144cb7.
+
+| Timing | Main ms | Optimized ms | Speedup | 4× target ms |
+|---|---:|---:|---:|---:|
+| Fold timer | 3919.7 | 1894.6 | 2.07× | 979.9 |
+| Request including ESM-2 | 3984.78 | 1960.61 | 2.03× | 996.2 |
+
+The trunk took 2981.1 → 1190.0 ms and diffusion 856.4 → 650.2 ms.
+Both runs use ESM-2 from token IDs. The built-in timer excludes ESM as
+verified above. The request boundary includes input and output handling.
+
+An attention softmax trial using a balanced half2 maximum tree slowed a
+four-head standalone call at 261 from 76 to 147 us, 5.42× the estimated
+27.1 us floor. Reducing the two query rows together but retaining serial
+maxima was level (74 us each). All outputs matched at 195, 261, 272,
+300, 390, 450 and 512. Dropped both trials.
+
+### H100A, 2026-12-12, direct e4m3 output for gated grid attention
+
+Adapted H100 3cf7767d on top of our existing D32/D64 short-key tiles.
+The gated result is stored at scale 8 and used directly by the FP8
+output projection. Keep the prior BF16 path below 128 tokens. Protenix-2
+on 6MRR (68 tokens) took 445.8 → 446.6 ms and the single-seed CA RMSD
+moved from 0.662 to 1.528 Å with the unrestricted change. At 96 tokens
+on a 5CAJ prefix, 456.6 → 457.2 ms. At 128, 570.5 → 569.7 ms and
+at 195, 889.3 → 877.7 ms.
+
+5CAJ, 261 tokens, deep MSA. Median of three warm resident jobs per
+binary against a2144cb7, 11 passes, 200 steps, five samples. Chai-1
+uses second order. CA RMSD against chain A covers 255 resolved residues.
+
+| Model | Trunk ms | Fold ms | CA RMSD Å |
+|---|---:|---:|---:|
+| Chai-1 | 1191.2 → 1158.0 | 1897.0 → 1862.1 | 1.790 → 1.779 |
+| OpenDDE | 1712.3 → 1690.3 | 2682.7 → 2659.6 | 2.001 → 1.984 |
+| Protenix-2 | 1133.1 → 1119.7 | 1681.0 → 1669.6 | 1.924 → 1.878 |
+| IntelliFold-2 | 2522.0 → 2461.7 | 3139.5 → 3079.9 | 2.149 → 2.137 |
+| OpenDDE-v2 | 2387.2 → 2355.0 | 3450.6 → 3414.1 | 2.021 → 2.028 |
+
+Chai-1 including ESM-2 took 1961.97 → 1926.99 ms, 2.07× main.
+The final build with the length guard produced identical PDBs to the
+unrestricted trial for all five samples of each model at 261.
+
+Chai-1 CUPTI, 1184 calls each. Gated flash90K 206.16 → 184.47 ms
+(174.1 → 155.8 us/call). At 261, Q/K/G each one byte, V two,
+output one, plus four FP16 bias planes, 105.2 MB. Streaming time
+54.0 us at 1.949 TB/s, 2.89×. Even five K/V reads at 8.84 TB/s
+from L2 take less, as do the tensor products at ~20.3 us.
+The output projection took 64.68 → 50.91 ms (54.6 → 43.0 us/call).
+At 256 channels, 4.46 G MAC take 6.35 us at 703.3 T MAC/s. Reading
+the FP8 result and reading and writing the BF16 residual would take
+44.7 us from HBM alone (0.96×, consistent with some L2 reuse).
+Launch floor 2.07 us.
+
+5CAJ with ATP and MSA, 292 tokens, seeds 0–7, 33 bonds per selected
+structure. Same protocol as above. The worst seed for IntelliFold-2
+rose by 0.009 Å while its median fell from 0.05001 to 0.04942 Å.
+
+| Model | Mean bond RMS Å | Max bond RMS Å | Mean pLDDT |
+|---|---:|---:|---:|
+| Chai-1 | 0.05028 → 0.05022 | 0.05944 → 0.05631 | 93.66 → 93.72 |
+| OpenDDE | 0.04942 → 0.05056 | 0.05463 → 0.05990 | 94.25 → 94.23 |
+| Protenix-2 | 0.04979 → 0.04879 | 0.05626 → 0.05573 | 94.80 → 94.82 |
+| IntelliFold-2 | 0.05032 → 0.05116 | 0.05536 → 0.06425 | 93.54 → 93.56 |
+| OpenDDE-v2 | 0.05335 → 0.05240 | 0.05883 → 0.06019 | 92.11 → 92.13 |

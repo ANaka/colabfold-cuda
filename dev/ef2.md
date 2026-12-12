@@ -1215,3 +1215,19 @@ Final GOL comparisons, ef2.1 seeds 0–7. Eight identical PDBs per target.
 Aligned 5CAJ, 267 tokens, mean bond RMS 0.02169 Å and pLDDT 93.195,
 1077.8 → 1067.3 ms over the seven warm jobs. 1BRS A:D, 201 tokens,
 mean bond RMS 0.02411 Å and pLDDT 94.58, 530.0 → 526.6 ms.
+
+### H100A, 2026-12-12, trials left out of the kernels
+
+Moving the x16 transition input scale into the norm weights saved
+only 1 ms on aligned 5CAJ, 1055.8 → 1054.8 over six warm ef2.1
+folds per build in ABBA order. CUPTI triOutTrans90K 286.35 →
+284.71 ms for 1174 calls, 242.5 us per call, 2.56× the 94.6 us
+useful tensor bound. Both 5CAJ and 1BRS with GOL produced eight
+identical PDBs per target.
+
+Extended the direct 8×16 output edge to the standalone and fused
+gates at longer lengths. Two warm folds per build at each length,
+aligned 5CAJ repeated twice and three times. 522 tokens 3419.8 →
+3410.4 ms and 783 tokens 7369.0 → 7365.5 ms. First warm PDB identical
+at each length. These savings were smaller than the variation between
+control runs. Kept the prior length cutoffs.
