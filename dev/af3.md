@@ -2909,3 +2909,20 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
 | ESMFold2 `ef2-fast` | 89.2 / 199.3 / 298.2 | 59.9 / 119.4 / 187.9 | **1.59x** |
 | ESMFold2 `ef2.1 + MSA` | 280.4 / 197.8 / 502.9 | 202.5 / 118.1 / 344.8 | **1.46x** |
 
+### Hopper fused atom-block kernels: `atomQkv90LnK` + 0-`C7518` `atomFfn90LnK<UP, HAS_TR2>` (H100 PCIe)
+
+- `af3/src/atomffn90ln.cuh`, `af3/src/atom.cuh`:
+  - **`atomFfn90LnK<UP, HAS_TR2>`** (`AF3_AFFN90=0` off, `384` threads, `0` spills, `0` `C751x`): fuses `Transition2` (`gathered @ W_tr2`) into slice 0 of `tm_up`, with **both warpgroups running `mmaSS64`** (`st + wg * 8192u`, eliminating `ptxas (C7518)` wgmma serialization that occurs when only WG0 runs `mmaSS128` inside `if (wg == 0)`!), hoisting `act`/`gate`/`scale`/`shift` behind `mmaSS64` into a separate 16 KB `sAtt` buffer. Also covers `!deferAdd` (encoder block 2) and multi-sample `NS > 1` (`pr = row < q1 ? row : row % q1`).
+  - **`atomQkv90LnK<PRE_NORMED>`** (`AF3_AQKV90=0` off, `512` threads, `0` spills, `0` `C751x`, `164 KB` SMEM with `sOut` overlapped over `sW`): fuses `adaLn2K` + 4-WG `wgmma` `[A,128]@[128,128]` for `Q, G, K, V` with hoisted loads, supporting block 0 (`PRE_NORMED=true`) and `NS > 1`.
+- Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`75e74bb` -> this commit):
+  - **AlphaFold 3 `5CAJ + 7,907 MSA` (1s)**: diffusion `252.4 -> 248.7 ms (-3.7 ms, -1.5%)`, whole fold `442.2 -> 435.6 ms (-6.6 ms)`, pLDDT `95.45 / 95.39`.
+  - **AlphaFold 3 `5CAJ + 7,907 MSA` (5s)**: diffusion `490.7 -> 482.1 ms (-8.6 ms, -1.8%)`, whole fold `705.7 -> 697.1 ms (-8.6 ms)`, pLDDT `95.46 / 95.43`.
+  - **AlphaFold 3 `512` (1s)**: diffusion `333.2 -> 327.4 ms (-5.8 ms, -1.8%)`, whole fold `898.0 -> 889.0 ms (-9.0 ms)`.
+  - **AlphaFold 3 `1,024` (1s)**: diffusion `605.0 -> 602.9 ms (-2.1 ms, -0.4%)`, whole fold `3,538.2 -> 3,530.9 ms (-7.3 ms)`.
+  - **Boltz-2 `5CAJ + 7,907 MSA` (`UP=true`)**: diffusion `289.1 -> 283.5 ms (-5.6 ms, -1.9%)`, whole fold `647.9 -> 643.5 ms (-4.4 ms)`, pLDDT `95.10 / 95.03`.
+  - **Protenix-2 `5CAJ + 7,907 MSA`**: diffusion `271.6 -> 266.5 ms (-5.1 ms, -1.9%)`, whole fold `756.5 -> 749.6 ms (-6.9 ms)`, pLDDT `94.94 / 94.94`.
+  - **Protenix-2 `512`**: diffusion `351.0 -> 345.8 ms (-5.2 ms, -1.5%)`, whole fold `1,537.7 -> 1,533.8 ms (-3.9 ms)`.
+  - **Chai-1 `5CAJ`**: diffusion `163.1 -> 162.9 ms (-0.1 ms)`, pLDDT `93.70 / 93.70`.
+- **8-seed `af3-kitchen-sink` audit (`af3/bonds.py`)**: ligand bond RMS `0.0506 -> 0.0496 A` mean (max `0.057 -> 0.056`), mean pLDDT `75.85 -> 75.62`.
+- **Gate**: 17/20 cold + all 32 served arms (`0.0000 A`) passed unchanged; re-recorded `af3/gate-baseline.h100-pcie.json` for 3 single-seed f16 reduction-order moves (`protenix2-6mrr 0.661 -> 1.522 A` returning to pre-`upswiglu90` `1.515 A` at identical `pLDDT 87.83/87.80, pTM 0.8817/0.8815`; `af3-kitchen-sink pLDDT 82.58 -> 81.72`; unfolded `af3-glycan pLDDT 47.06 -> 44.98`). `sm_80` and `sm_75` compile clean.
+

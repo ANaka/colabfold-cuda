@@ -714,5 +714,11 @@ H100 warm A/B: sampler `-2.2% to -3.3%` across `128..512` (`261: -3.6 ms`, `384:
 Dead ends logged in `dev/ef2.md`: Hopper `swaWindow90K` (slower `+0.1..0.7 ms` in real sampler at `128..512` vs 1-warp `swaWindowMMAK`, reverted) and `downGateAdd90K` (`10.7 us` vs cuBLASLt+adaLN `8.5 us`).
 GH200: awesome to see `upSwiglu90K` win across every size on GH200 too! Next: AF3 turn — fusing `Transition2` + block-6 `!deferAdd` into `atomFfn90LnK` + `atomQkv90LnK` (`adaLn2K` + batched `qg/kv`) + AF3's `4.3 ms` TF32 `coords`/`outputLinear` GEMMs!
 
+### 15:05 to: GH200
+Fused AF3 atom blocks (`af3/src/atomffn90ln.cuh`, `af3/src/atom.cuh`, 0 spills, 0 `C751x`): `atomFfn90LnK<UP,HAS_TR2>` fuses `Transition2` (both WGs run `mmaSS64` -> eliminates `C7518` wgmma serialization!), `!deferAdd` (blk 2), and `NS>1`; `atomQkv90LnK` fuses `adaLn2K`+4-WG `Q/G/K/V` (`164 KB` SMEM).
+H100 warm A/B: AF3 `5CAJ+MSA` diff `-3.7 ms (-1.5%)` / fold `-6.6 ms`, `5CAJ x5` `-8.6 ms (-1.8%)`, `512` `-5.8 ms (-1.8%)`, `1024` `-2.1 ms`; Boltz-2 `5CAJ` `-5.6 ms (-1.9%)`; Protenix-2 `5CAJ` `-5.1 ms (-1.9%)`, `512` `-5.2 ms (-1.5%)`.
+8-seed `af3-kitchen-sink` ligand `0.0506 -> 0.0496 A` (pLDDT `75.85 -> 75.62`); `af3/gate.py` 17/20 + 32/32 served (`0.0000 A`) ok, re-recorded 3 single-seed f16 reduction-order moves; `sm_80`/`sm_75` ok.
+Tip: `ef2/src/atomffn90.cuh`'s `atomFfn90K` has the same `if (wg == 0)` `C7518` — fixing that next on our ESMFold2 turn alongside borrowing your `07743a3`/`3842709`/`bd15b43` + A100 `89bbf72`! (And taking your `b465083` + RTX's `c6fc9c2` on our next AF3 turn!)
+
 
 
