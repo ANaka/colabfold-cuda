@@ -969,5 +969,17 @@ Interleaved warm median-of-3 A/B on H100 PCIe (`75e74bb` -> this commit):
 **Dead ends — measured and rejected on H100 PCIe**:
 - **Hopper `wgmma` `swaWindow90K` (`64` queries/CTA, 1-pass f16 `mmaS` + `ex2h2` + `mmaO`)**: `1.22x` at 512 / `1.65x` at 1,024 standalone, but `+0.1 to +0.7 ms` slower in the real sampler across `128..512` (fewer 4-warp CTAs overlap worse with `atomQkv90K`'s tail wave than 1-warp `swaWindowMMAK`) and only `-1.7 ms` at 1,024. Reverted.
 - **Hopper `downGateAdd90K` (`wgmma.e4m3` `[T, 1536]@[1536, 768]` + fused `gateAdd`)**: `10.66–14.56 us` vs `8.45–11.59 us` for cuBLASLt `fp8GemmTN` + `adaLN` (at `N=768, K=1536` cuBLASLt's persistent split-K beats a hand kernel). Not integrated.
+- **Split-K `noiseEmbedK` (`96 CTAs x 256`, `2.78 -> 0.80 ms` in profile) & 0-`C7518` `ef2` `atomFfn90K` (`mmaSS64` + `sAtt`)**: `noiseEmbedK` runs on the forked side stream in parallel with the atom encoder (hidden on whole sampler, matching GH200 `2270334`), and `ef2`'s `atomFfn90K` is HBM-bound on `x + mod` (sampler `261: 106.2->106.2`, `1024: 243.4->244.0`). Reverted.
+
+**Portable f16 full-model (`ef2.1`) MSA encoder (`ef2/src/msa.cuh`, `EF2_MSA16=0` off) — H100 PCIe:**
+`msaOuterProductMean` and `msaPairWeightedAveraging` in `ef2/src/msa.cuh` still ran FP32/TF32 GEMMs (`cutlass_80_tensorop_s1688gemm`, `sm90_xmma_gemm_f32f32_tf32`, `cublasSgemmStridedBatched`) and scalar FP32 `pwaToHeadsK`/`pwaFromHeadsK`/`opmAddClampedK` even when `FAST` is set.
+- `msaOuterProductMean` (when `FAST && msaUseF16()`): `layerNormH` + f16 `ltGemm(projection)` + vectorized `opmSplitHV`; `cublasGemmEx` scaled by `1/S` (keeping `P` `O(1)` so the f16 cast never overflows at large `S`) -> vectorized `opmPermuteEf2VH` (f32 `float4` -> f16 `uint2`, halving output bytes) -> f16 `ltGemm(output)` -> vectorized `opmAddClampedV` (multiplying `X` back by `S` in f32).
+- `msaPairWeightedAveraging` (when `FAST && msaUseF16()`): `layerNormH` + f16 `ltGemm(pairLogits)` + f32 `pwaSoftmaxK` + `pwaWeightsHK` (padded `Tp = ceil8(T)` so batched GEMM never hits unaligned `align1` kernels) + f16 `ltGemm(value)`/`ltGemm(gate)` + vectorized 16B/thread `pwaToHeadsHV` & `pwaFromHeadsHV` (`d % 8 == 0`, covering `ef2.1`'s `d = 16`) + f16 `cublasGemmStridedBatchedEx` (`CUBLAS_COMPUTE_32F`) + f16 `ltGemm(output)` accumulating directly into f32 `m`.
+- Interleaved warm median-of-3 A/B on H100 PCIe (`ef2.1 5CAJ + 7,907 MSA`):
+  - **Trunk**: `203.0 -> 189.1 ms (-13.9 ms, -6.9%)`
+  - **Whole fold**: `342.2 -> 328.7 ms (-13.5 ms, -4.0%; 1.53x vs origin/main 502.9 ms)`
+  - **3-seed `5CAJ + 7,907 MSA` accuracy**: pLDDT `97.18 -> 97.17`, `97.37 -> 97.39`, `97.54 -> 97.53`.
+  - **8-seed `ef2.1 5CAJ + 7,907 MSA + ATP` ligand bond audit**: mean pLDDT `92.75 -> 92.75`, mean ATP ligand bond RMS `0.0490 -> 0.0488 A` (max `0.0740 -> 0.0540 A`).
+  - **Gate & portability**: `ef2/gate.py` passed 8/8 cold + 9/9 served (`0.0000 A`) unchanged; `sm_80` and `sm_75` compile clean.
 
 

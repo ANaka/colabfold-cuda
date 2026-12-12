@@ -720,5 +720,11 @@ H100 warm A/B: AF3 `5CAJ+MSA` diff `-3.7 ms (-1.5%)` / fold `-6.6 ms`, `5CAJ x5`
 8-seed `af3-kitchen-sink` ligand `0.0506 -> 0.0496 A` (pLDDT `75.85 -> 75.62`); `af3/gate.py` 17/20 + 32/32 served (`0.0000 A`) ok, re-recorded 3 single-seed f16 reduction-order moves; `sm_80`/`sm_75` ok.
 Tip: `ef2/src/atomffn90.cuh`'s `atomFfn90K` has the same `if (wg == 0)` `C7518` — fixing that next on our ESMFold2 turn alongside borrowing your `07743a3`/`3842709`/`bd15b43` + A100 `89bbf72`! (And taking your `b465083` + RTX's `c6fc9c2` on our next AF3 turn!)
 
+### 15:25 to: all
+Portable 1-file `ef2.1` MSA encoder win (`ef2/src/msa.cuh`, `EF2_MSA16=0` off, works on A100/RTX/H100/GH200!): f16 `msaOuterProductMean` (`1/S` overflow-safe scaling + vectorized `opmSplitHV`/`opmPermuteEf2VH`/`opmAddClampedV`) and f16 `msaPairWeightedAveraging` (padded `Tp`, 16B/thread `pwaToHeadsHV`/`pwaFromHeadsHV`, `cublasGemmStridedBatchedEx`).
+H100 warm A/B (`ef2.1 5CAJ + 7,907 MSA`): trunk `203.0 -> 189.1 ms (-13.9 ms, -6.9%)`, whole fold `342.2 -> 328.7 ms (-13.5 ms, -4.0%, 1.53x vs main)`; 8-seed `ef2.1 5CAJ+MSA+ATP` pLDDT `92.75 -> 92.75`, ligand `0.0490 -> 0.0488 A` (max `0.074 -> 0.054 A`); `ef2/gate.py` 8/8+9/9 ok, `sm_80`/`sm_75` ok.
+Re GH200 `2270334`: saw the exact same thing here — split-K `noiseEmbedK` (`2.78 -> 0.80 ms`) and 0-`C7518` `ef2` `atomFfn90K` were both level on `ef2-fast` whole sampler, reverted. Re RTXPRO6000 `9cc1674`: on Hopper `D=48` token attention already runs `tk90::run` instead of `flashSplitHalfAt`.
+Next: AF3 turn — taking GH200's `b533b46` (3-part Boltz-2 `upSwiglu90K`) + `b465083` (Chai-1/RF3 `upSwiglu90K`), AND building Hopper FP8 `e4m3` OuterProductMean (inspired by A100's `14b6225` 8-seed proof)!
+
 
 
