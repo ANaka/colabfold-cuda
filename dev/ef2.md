@@ -1011,3 +1011,19 @@ Interleaved warm median-of-3 A/B on H100 PCIe (`75e74bb` -> this commit):
   - **Gate & portability**: `ef2/gate.py` passed 8/8 cold + 9/9 served (`0.0000 A`) unchanged; `sm_80` and `sm_75` compile clean.
 
 
+
+### Hopper TMA + `wgmma` Denoiser GEMMs (`af3/src/denoisegemm90.cuh`, `ef2/src/diffusion.cuh`, H100 PCIe)
+
+- Wired our bit-exact (`0.0000` max err vs cuBLASLt, 0 `ptxas C751x`) Hopper denoiser GEMMs into `ef2/src/diffusion.cuh` (`EF2_DGEMM90=0` off):
+  - `q/k/v/g` (`768 -> 3,072` FP16): `dgemm90::runF16Qkv` (`C^T = W @ X^T`, 96 CTAs = 1 wave across `T = 64..1024`).
+  - `outWeights` (`768 -> 768` FP16, since `attOut8` stays off): `dgemm90::runF16Out` (`f16CtK<1, 64, 12>` / `<1, 128, 6>`, beats cuBLASLt `-3.6% to -10.4%`).
+  - `transition/outWeights` (`1,536 -> 768` FP8): `dgemm90::runFp8Down` (`fp8TileK<1, 64, 12>` / `fp8CtK`, beats cuBLASLt `-3.2% to -15.6%`).
+- Interleaved warm `--serve` ABBA (`322a836` -> this commit, H100 PCIe):
+  - `ef2-fast 195`: sampler `108.3 -> 106.7 ms (-1.6 ms)`, fold `150.5 -> 148.8 ms (-1.7 ms, -1.1%)`, dRMSD `0.0324 A`.
+  - `ef2-fast 261`: sampler `112.7 -> 111.0 ms (-1.7 ms)`, fold `171.8 -> 170.2 ms (-1.6 ms, -0.9%)`, dRMSD `0.0966 A`.
+  - `ef2-fast 384`: sampler `126.0 -> 123.2 ms (-2.9 ms)`, fold `257.0 -> 254.3 ms (-2.7 ms, -1.0%)`.
+  - `ef2-fast 512`: sampler `143.3 -> 138.9 ms (-4.4 ms)`, fold `362.9 -> 359.1 ms (-3.8 ms, -1.0%)`.
+  - `ef2-fast 1,024`: sampler `250.6 -> 249.6 ms (-1.1 ms)`, fold `1121.1 -> 1120.4 ms (-0.7 ms)`.
+  - `ef2.1 5CAJ+7,907 MSA`: sampler `114.8 -> 111.4 ms (-3.4 ms)`, fold **`314.6 -> 310.8 ms (-3.8 ms, -1.2%)`**, dRMSD `0.0289 A`, pLDDT `97.08 -> 97.09`.
+  - `ef2.1 5CAJ+7,907 MSA` (`--passes=21`, published protocol): sampler `115.9 -> 111.8 ms (-4.1 ms)`, fold **`1119.4 -> 1112.7 ms (-6.7 ms, -0.6%)`**, dRMSD `0.0254 A`.
+- **Gate & portability**: `ef2/gate.py` passed **8/8 cold + 9/9 served (`0.0000 A`) unchanged**; `sm_80` and `sm_75` compile clean.

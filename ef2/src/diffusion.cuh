@@ -14,6 +14,7 @@
 #include "atoms.cuh"
 #include "../../af3/src/multigpu.cuh"      // (several GPUs: the token attention's query rows, EF2_QLO)
 #include "../../af3/src/upswiglu90.cuh"    // (Hopper fused e4m3 up-projection + SwiGLU -> e4m3)
+#include "../../af3/src/denoisegemm90.cuh" // (Hopper TMA+wgmma denoiser GEMMs: q/k/v/g, f16 outProj, fp8 downProj)
 
 constexpr int DIFFUSION_HALF_WINDOW = 64;     // the diffusion's atom stacks are windowed (128) in both references
 
@@ -1194,6 +1195,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     static const bool up8 = fp8TriHopper() && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
     static const bool down8 = fp8TriHopper() && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
     static const bool upSw90 = !(getenv("EF2_UPSW90") && !atoi(getenv("EF2_UPSW90")));
+    static const bool dgemm90On = !(getenv("EF2_DGEMM90") && !atoi(getenv("EF2_DGEMM90")));
     if (b == 0) {
       adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/");
     } else {
@@ -1206,7 +1208,8 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
                                                                      {"f/" + B + "attention/gateWeights", C, false}});
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
-    if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
+    if (dgemm90On && dgemm90::useF16Qkv(T, C, 4 * C)) dgemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
     else {
       float* qkvg = scratch<float>("tb.qkvg", (size_t)T * 4 * C);
       gemmHPre(xh, Wh(wq), qkvg, T, C, 4 * C);
@@ -1229,7 +1232,9 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
                       F(B + "attention/queryBias"));
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
       if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
-      if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
+      if (oH && dgemm90On && dgemm90::useF16Out(T, C, C))
+        dgemm90::runF16Out(oh, ptc::kMajor(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), T);
+      else if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
       else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
     }
     const bool useUp8 = oH && T >= 64 && up8;
@@ -1242,7 +1247,10 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
       auto wDn = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
       upsw90::run(reinterpret_cast<const uint8_t*>(xh), wUp.first, reinterpret_cast<uint8_t*>(gh),
                   T, C, Hd, 1.f / (4.f * wUp.second), 1.f / 32.f);
-      fp8GemmTN(C, T, Hd, 32.f / wDn.second, wDn.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
+      if (dgemm90On && dgemm90::useFp8Down(T, Hd, C))
+        dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), wDn.first, reinterpret_cast<half*>(o), T, 32.f / wDn.second);
+      else
+        fp8GemmTN(C, T, Hd, 32.f / wDn.second, wDn.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
     } else {
       float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
       // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes)
@@ -1258,7 +1266,10 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
         if (oH && T >= 64 && down8) {
           auto w8 = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
           swigluRowsH8K<true><<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd, 1.f / 32.f);
-          fp8GemmTN(C, T, Hd, 32.f / w8.second, w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
+          if (dgemm90On && dgemm90::useFp8Down(T, Hd, C))
+            dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), w8.first, reinterpret_cast<half*>(o), T, 32.f / w8.second);
+          else
+            fp8GemmTN(C, T, Hd, 32.f / w8.second, w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
           goto downDone;
         }
         swigluRowsH8K<false><<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd);
