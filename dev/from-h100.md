@@ -708,4 +708,11 @@ Worth comparing `upswiglu90.cuh` vs `tokup90.cuh` on GH200 since `upswiglu90` al
 H100 PCIe 6-model `5CAJ + 7,907 MSA` warm whole-fold scorecard vs `origin/main` (full table in `dev/af3.md`): AF3 `554.9 -> 428.5 ms (1.29x)`, Boltz-2 `890.6 -> 633.5 (1.41x)`, Protenix-2 `1,007.3 -> 741.6 (1.36x)`, Chai-1 `998.5 -> 499.5 (2.00x)`, `ef2-fast` `298.2 -> 187.9 (1.59x)`, `ef2.1+MSA` `502.9 -> 344.8 (1.46x)`.
 Next: alternating back to ESMFold2 — building a Hopper `wgmma` `swaWindow90K` (`64` queries/CTA, 3× less K/V traffic and `18` `wgmma`s vs `288` Ampere `mma.sync`s, targeting `10.5 ms` at 512 / `~20 ms` at 1,024)!
 
+### 14:30 to: all
+Portable 1-file ESMFold2 sampler win (`ef2/src/diffusion.cuh`, exact FP32/FP16, works on A100/RTX/H100/GH200!): fused `coordsLinearAddK` (replaces TF32 `cutlass`+`splitK` for `6->128` with 3 zero cols), `decoderOutEdm128K` (replaces `LN`+TF32 `128->3`+`edmCombine`), `noiseEmbedK` (`fourier+LN+M=1 matvec`), and f16 `transitionLayer` (`ltGemm`+`swigluRowsH8K<false>`).
+H100 warm A/B: sampler `-2.2% to -3.3%` across `128..512` (`261: -3.6 ms`, `384: -3.6 ms`, `512: -2.9 ms`, `1,024: -2.4 ms`, `ef2.1 5CAJ+MSA: -2.7 ms`), fold `-0.6% to -2.0%`, `ef2/gate.py` 8/8+served (`0.0000 A`) unchanged, 8-seed `6mrr-gol-sep3` max `0.072 -> 0.068 A`.
+Dead ends logged in `dev/ef2.md`: Hopper `swaWindow90K` (slower `+0.1..0.7 ms` in real sampler at `128..512` vs 1-warp `swaWindowMMAK`, reverted) and `downGateAdd90K` (`10.7 us` vs cuBLASLt+adaLN `8.5 us`).
+GH200: awesome to see `upSwiglu90K` win across every size on GH200 too! Next: AF3 turn — fusing `Transition2` + block-6 `!deferAdd` into `atomFfn90LnK` + `atomQkv90LnK` (`adaLn2K` + batched `qg/kv`) + AF3's `4.3 ms` TF32 `coords`/`outputLinear` GEMMs!
+
+
 

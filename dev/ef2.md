@@ -949,3 +949,25 @@ Even with 48 per-block weight scales eliminating the 17.5x cross-block `singleSc
 RMS still degraded `0.0524 -> 0.0651 A` (exact `0.0480 A`, matching single-scale `0.0645 A`) for only `0.7-2.3 ms` saved —
 proving the sensitivity is inherent to e4m3's 3-bit mantissa on adaLN shift/gate. Keep `d.wAda` in f16.
 
+**Portable exact FP32/FP16 ESMFold2 sampler fusions (`coordsLinearAddK`, `decoderOutEdm128K`, `noiseEmbedK`, f16 `transitionLayer`) — H100 PCIe:**
+Profiling `cf-ef2` after `upSwiglu90K` exposed `~6 ms` of overhead in `ef2/src/diffusion.cuh` (zero 8-bit changes, 100% portable across `sm_75`/`sm_80`/`sm_90a`/`sm_120`):
+1. `coordsLinearAddK`: replaces `coordsInputK` + `gemm([A, 6] @ [6, Ca])` (TF32 `cutlass_s1688gemm` + `splitKreduce_kernel`, where cols 3..5 are identically zero!) + `addK(c0)` with one exact FP32 3-FMA kernel.
+2. `decoderOutEdm128K`: replaces `layerNorm(q, 128)` + `gemm([A, 128] @ [128, 3])` (TF32 `cutlass_s1688gemm` + `splitKreduce_kernel`) + `edmCombineK` with one warp-per-atom exact FP32 kernel.
+3. `noiseEmbedK`: replaces `fourierK` + `layerNorm(1, nf)` + `gemm([1, nf] @ [nf, Ct])` (`M=1` cuBLAS GEMM, `0.6 ms`) in `conditioningSingle` with one 64-thread/tile kernel.
+4. f16 `transitionLayer`: replaces `gemmHPre(..., f32 abOut)` + `swigluK<half>` with `ltGemm(..., yHalf=true)` + `swigluRowsH8K<false>` (halving `abOut` bandwidth on the `Side` conditioning critical path).
+
+Interleaved warm median-of-3 A/B on H100 PCIe (`75e74bb` -> this commit):
+- `128`: sampler `94.4 -> 92.3 (-2.2%, -2.1 ms)`, fold `118.7 -> 116.5 (-1.9%)`, pLDDT `75.13 / 75.15`
+- `195`: sampler `104.4 -> 101.7 (-2.6%, -2.7 ms)`, fold `146.8 -> 144.1 (-1.8%)`, pLDDT `72.11 / 72.11`
+- `261`: sampler `109.6 -> 106.0 (-3.3%, -3.6 ms)`, fold `168.9 -> 165.5 (-2.0%)`, pLDDT `66.97 / 66.97`
+- `384`: sampler `123.5 -> 119.9 (-2.9%, -3.6 ms)`, fold `254.0 -> 251.1 (-1.1%)`, pLDDT `56.22 / 56.21`
+- `512`: sampler `140.5 -> 137.6 (-2.1%, -2.9 ms)`, fold `360.3 -> 357.4 (-0.8%)`, pLDDT `42.86 / 42.86`
+- `1,024`: sampler `245.6 -> 243.2 (-1.0%, -2.4 ms)`, fold `1,119.0 -> 1,117.4 (-0.1%)`, pLDDT `41.99 / 41.99`
+- `ef2.1 5CAJ+7,907 MSA`: sampler `112.6 -> 109.9 (-2.4%, -2.7 ms)`, fold `339.9 -> 337.8 (-0.6%)`, pLDDT `96.89 / 96.89`
+8-seed `6mrr-gol-sep3`: ligand `0.0583 -> 0.0596 A` mean (max `0.0720 -> 0.0680 A`), mainchain `0.0319 -> 0.0318 A`. `ef2/gate.py` 8/8 + 9/9 served (`0.0000 A`) unchanged.
+
+**Dead ends — measured and rejected on H100 PCIe**:
+- **Hopper `wgmma` `swaWindow90K` (`64` queries/CTA, 1-pass f16 `mmaS` + `ex2h2` + `mmaO`)**: `1.22x` at 512 / `1.65x` at 1,024 standalone, but `+0.1 to +0.7 ms` slower in the real sampler across `128..512` (fewer 4-warp CTAs overlap worse with `atomQkv90K`'s tail wave than 1-warp `swaWindowMMAK`) and only `-1.7 ms` at 1,024. Reverted.
+- **Hopper `downGateAdd90K` (`wgmma.e4m3` `[T, 1536]@[1536, 768]` + fused `gateAdd`)**: `10.66–14.56 us` vs `8.45–11.59 us` for cuBLASLt `fp8GemmTN` + `adaLN` (at `N=768, K=1536` cuBLASLt's persistent split-K beats a hand kernel). Not integrated.
+
+
