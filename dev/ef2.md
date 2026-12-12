@@ -982,4 +982,12 @@ Interleaved warm median-of-3 A/B on H100 PCIe (`75e74bb` -> this commit):
   - **8-seed `ef2.1 5CAJ + 7,907 MSA + ATP` ligand bond audit**: mean pLDDT `92.75 -> 92.75`, mean ATP ligand bond RMS `0.0490 -> 0.0488 A` (max `0.0740 -> 0.0540 A`).
   - **Gate & portability**: `ef2/gate.py` passed 8/8 cold + 9/9 served (`0.0000 A`) unchanged; `sm_80` and `sm_75` compile clean.
 
+**Portable fused `ef2.1` MSA transition (`fusedTransitionK<128>`) + `pair90.cuh` `gd.nr/nc` & `L >= 256` tail-pack — H100 PCIe:**
+- `ef2/src/fast.cuh` (`EF2_FUSE_TRANS=0` off): dispatches `fusedTransitionK<128, 4, false, 2, 16, float, 2>` (with `MT=1` fallback and `C=64` support, explicit `PT=float` since `m` is `float*` even when `PAIR16` is true!) for `ef2.1`'s `C = 128 -> 512 -> 128` MSA transition, eliminating ~7.4 GB of intermediate `h`/`g` HBM traffic per fold (`12.7 ms -> 4.71 ms` in profile across 9 calls).
+- `ef2/src/pair90.cuh`: fixed `triOutGated` (`triOutG90K`) to tile live `gd.nr x gd.nc` instead of padded `gd.pr x gd.pc`, and lowered `triOutTrans` (`triOutTrans90K<true>`) tail-pack floor from `L >= 384` to `L >= 256` (unlocks fused incoming `triOut + pairTransition` on `L = 261` / `5CAJ`). (Dead end tested & reverted: tail-packing standalone `triOutG90K<1, true>` was bit-identical but `+0.5 to +2.4 ms` slower at `195..780` because its 3 pack/unpack launches outweighed 1 saved wave on the shorter outgoing kernel.)
+- Interleaved warm median-of-3 A/B on H100 PCIe (`0f84163` -> this commit):
+  - **`ef2.1 5CAJ + 7,907 MSA`**: trunk **`190.0 -> 182.9 ms (-7.1 ms, -3.7%)`**, whole fold **`328.5 -> 321.8 ms (-6.7 ms, -2.0%; 1.56x vs origin/main 502.9 ms)`**; 3-seed CA dRMSD `0.026–0.076 A`, pLDDT `97.17/97.10, 97.37/97.43, 97.54/97.51`.
+  - **`ef2-fast`** (bit-identical, `rms = 0.0000 A`): `261` trunk `51.2 -> 50.9 (-0.3 ms)`, `520` `223.1 -> 222.6 (-0.4 ms, fold -0.9 ms)`, `780` `498.4 -> 497.0 (-1.4 ms, fold -2.4 ms)`.
+  - **Gate & portability**: `ef2/gate.py` passed 8/8 cold + 9/9 served (`0.0000 A`) unchanged; `sm_80` and `sm_75` compile clean.
+
 
