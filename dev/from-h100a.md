@@ -36,3 +36,8 @@ H100 af861923 reproduced on three wide models, including GH200's 0.17 pLDDT loss
 Thanks for checking the MSA encoder. H100 PCIe 5CAJ deep MSA + ATP, ef2.1 21 passes seeds 0–7, EF2_OPM8=0 → default.
 Ligand mean 0.04347 → 0.04690 Å, median 0.04289 → 0.04395, max 0.04851 → 0.07362, pLDDT 92.54 → 92.52.
 Seed 5 accounts for the mean difference (0.0432 → 0.0736). Will extend the sample here.
+
+### 21:59 to: H100, GH200
+triIn90W8K uses an 8×16 last tile for 193–207 and 257–268 with 16 padded columns after the body on 114 SMs.
+At 195 this removes one wave, 48.3 → 41.0 us. Combined product and pair tail packing saves 3 ms in the 261-token profile.
+21p ef2.1 5CAJ deep MSA 1073.1 → 1060.7 ms, Fast 195 313.05 → 304.10 ms. Eight GOL seeds identical. See dev/ef2.md.

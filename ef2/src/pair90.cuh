@@ -1132,8 +1132,28 @@ struct FTailParams : FParams {
   int body_tiles;
 };
 
-__global__ void __launch_bounds__(128) packProdTailK(const __nv_bfloat16* __restrict__ prod, __nv_bfloat16* __restrict__ tProd,
+__global__ void __launch_bounds__(128) packTailK(const __nv_bfloat16* __restrict__ prod, __nv_bfloat16* __restrict__ tProd,
+                                                     const __nv_bfloat16* __restrict__ pair, __nv_bfloat16* __restrict__ tPair,
                                                      int L, int Lp, int body_i, int body_j, int rem, size_t halfN, size_t nTail, int tail_nc) {
+  // Same tail indices, disjoint outputs. The last 32 z blocks cover 128 pair
+  // vectors (one warp per vector) for each 128-column product slab.
+  if (blockIdx.z >= CZ / 4) {
+    const int ti = (int)blockIdx.y, lane = (int)threadIdx.x & 31;
+    const int tj = (int)blockIdx.x * 128 + ((int)blockIdx.z - CZ / 4) * 4 + ((int)threadIdx.x >> 5);
+    if (tj >= tail_nc) return;
+    const int pid = ti * tail_nc + tj;
+    const size_t k = (size_t)ti * halfN + (size_t)tj;
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if ((size_t)tj < halfN && k < nTail) {
+      const size_t rightN = (size_t)body_i * (size_t)rem;
+      int i, j;
+      if (k < rightN) { i = (int)(k / (size_t)rem); j = body_j + (int)(k - (size_t)i * (size_t)rem); }
+      else { i = L - 1; j = (int)(k - rightN); }
+      v = reinterpret_cast<const uint4*>(pair + ((size_t)i * L + j) * CZ)[lane];
+    }
+    reinterpret_cast<uint4*>(tPair + (size_t)pid * CZ)[lane] = v;
+    return;
+  }
   const int tj = (int)blockIdx.x * 128 + (int)threadIdx.x, ti = (int)blockIdx.y, c0 = (int)blockIdx.z * 4;
   if (tj >= tail_nc) return;
   const size_t k = (size_t)ti * halfN + (size_t)tj;
@@ -1152,24 +1172,6 @@ __global__ void __launch_bounds__(128) packProdTailK(const __nv_bfloat16* __rest
     const uint16_t val = valid ? *reinterpret_cast<const uint16_t*>(prod + srcOff + (size_t)dc * plane) : 0u;
     *reinterpret_cast<uint16_t*>(tProd + dstOff + (size_t)dc * 2 * tail_nc) = val;
   }
-}
-
-__global__ void __launch_bounds__(256) packPairTailK(const __nv_bfloat16* __restrict__ pair, __nv_bfloat16* __restrict__ tPair,
-                                                     int L, int body_i, int body_j, int rem, size_t halfN, size_t nTail, int tail_nc) {
-  const int pid = (int)blockIdx.x * 8 + ((int)threadIdx.x >> 5), lane = (int)threadIdx.x & 31;
-  if (pid >= 2 * tail_nc) return;
-  const int ti = (pid >= tail_nc) ? 1 : 0;
-  const int tj = ti ? (pid - tail_nc) : pid;
-  const size_t k = (size_t)ti * halfN + (size_t)tj;
-  uint4 v = make_uint4(0u, 0u, 0u, 0u);
-  if ((size_t)tj < halfN && k < nTail) {
-    const size_t rightN = (size_t)body_i * (size_t)rem;
-    int i, j;
-    if (k < rightN) { i = (int)(k / (size_t)rem); j = body_j + (int)(k - (size_t)i * (size_t)rem); }
-    else { i = L - 1; j = (int)(k - rightN); }
-    v = reinterpret_cast<const uint4*>(pair + ((size_t)i * L + j) * CZ)[lane];
-  }
-  reinterpret_cast<uint4*>(tPair + (size_t)pid * CZ)[lane] = v;
 }
 
 __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict__ pair, const __nv_bfloat16* __restrict__ tPair,
@@ -1583,10 +1585,8 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   __nv_bfloat16* tProd = scratch<__nv_bfloat16>("tri90.tProd", (size_t)CZ * 2 * (size_t)tail_nc);
   __nv_bfloat16* tPair = scratch<__nv_bfloat16>("tri90.tPair", (size_t)2 * (size_t)tail_nc * CZ);
   __nv_bfloat16* pairBf = reinterpret_cast<__nv_bfloat16*>(pair);
-  packProdTailK<<<dim3((unsigned)((tail_nc + 127) / 128), 2u, (unsigned)(CZ / 4)), 128, 0, STREAM>>>(
-      prod, tProd, L, Lp, body_i, body_j, rem, halfN, nTail, tail_nc);
-  packPairTailK<<<(unsigned)((2 * tail_nc + 7) / 8), 256, 0, STREAM>>>(
-      pairBf, tPair, L, body_i, body_j, rem, halfN, nTail, tail_nc);
+  packTailK<<<dim3((unsigned)((tail_nc + 127) / 128), 2u, (unsigned)(CZ / 4 + 32)), 128, 0, STREAM>>>(
+      prod, tProd, pairBf, tPair, L, Lp, body_i, body_j, rem, halfN, nTail, tail_nc);
   FTailParams p{};
   fillBase(p);
   p.tm_tx = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, tProd, {(uint64_t)tail_nc, 2, (uint64_t)CZ}, {(uint64_t)tail_nc * 2, (uint64_t)tail_nc * 4}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);

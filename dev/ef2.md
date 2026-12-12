@@ -1107,3 +1107,30 @@ jobs, using one, two or four copies of 1BRS A:D for timing. At 195, 390 and 780 
 315.7 → 312.3, 860.8 → 845.0, 2982.8 → 2908.6 ms. The same shared header in Protenix-2,
 5CAJ with the deep alignment and 11 passes, 200 steps × 5 samples, five warm jobs,
 1708.5 → 1701.8 ms. Selected PDBs byte-identical in each comparison.
+
+### H100A, 2026-12-12 — pack the triangle input edge into fewer tiles
+
+At 195 tokens the usual 2×64 tiles take 392 blocks. With 8×16 tiles for the
+right edge this falls to 319, three waves on 114 SMs. At 261, 655 → 557
+blocks, six waves → five. Each warp has one row on the edge. The final
+iteration has its own TMA maps and unswizzled stores. Putting it first or
+branching inside the main loop lost time. At 269 the new grid reaches 574
+blocks and the extra wave made it slower (76 → 84 us). Use this only for
+193–207 and 257–268 with 16 columns of the padded plane after the body,
+114 SMs and the unmasked e4m3 path. Other shapes keep the old layout.
+
+Standalone sweep, both directions, 26 lengths from 193 through 272, all bytes
+matched. At 195 outgoing/incoming 48.32/48.52 → 40.95/41.16 us. At 261
+74.36/75.80 → 74.42/74.91 us. The resident ef2.1 profile at 261 showed
+185.70 ms for 2348 triIn90W8K calls, 79.1 us each or 2.16× the 36.6 us
+streaming estimate above. The transition now packs both right edges in
+one grid. A separate packing trial gave 11.14 → 7.89 ms per 1174 calls.
+With both changes packTailK took 6.77 us/call, 3.27× the launch floor
+(about 3.25 MB read + written at 261, 1.67 us at peak HBM bandwidth).
+
+Whole 21-pass folds including LM, ABBA, one warmup per resident process.
+For 5CAJ with the deep alignment ef2.1 took 1073.1 → 1060.7 ms (ten jobs
+per arm, 1.75× main). Fast 600M on 1BRS A:D at 195 took 313.05 → 304.10 ms
+(14 jobs per arm). Selected PDBs matched. On 5CAJ with alignment and GOL at
+267 tokens, seeds 0–7, all eight PDBs byte-identical. Mean ligand bond RMS
+0.02169 Å and pLDDT 93.195 in both, warm medians 1072.1 → 1061.8 ms.
