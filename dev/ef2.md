@@ -1231,3 +1231,75 @@ aligned 5CAJ repeated twice and three times. 522 tokens 3419.8 →
 3410.4 ms and 783 tokens 7369.0 → 7365.5 ms. First warm PDB identical
 at each length. These savings were smaller than the variation between
 control runs. Kept the prior length cutoffs.
+
+### H100A, 2026-12-12, ef2.1 at 783 tokens
+
+21608551, three copies of 5CAJ with the deep alignment, 21 passes.
+CUPTI measured 6,922 ms of GPU kernels across a 7,019 ms trunk span.
+Same H100 PCIe bounds as at 261. One pass over live pairs and 783 × 800
+planes for the triangle inputs and outputs, full 800 × 800 for the contraction.
+Tensor time uses unpadded useful work except for that contraction.
+Weights from L2 add about 533 us for the 4,790 fused tiles at 8.84 TB/s,
+below their tensor floor. Launch floor 2.07 us.
+
+| Kernel | Calls | Total ms | us/call | Tensor us | HBM us | Ratio to floor |
+|---|---:|---:|---:|---:|---:|---:|
+| triOutTrans90K | 1174 | 2374.39 | 2022.5 | 850.8 | 486.7 | 2.38× |
+| triIn90W8K | 2348 | 1461.59 | 622.5 | 228.5 | 325.6 | 1.91× |
+| FP8 contraction | 2348 | 1269.96 | 540.9 | 186.4 | 336.3 | 1.61× |
+| triOutG90K | 1174 | 921.10 | 784.6 | 165.3 | 486.7 | 1.61× |
+
+Isolated contraction tests at the current strides, reducing the logical
+output from 800 to 784, took 417.7 → 411.6 us. At 544 → 528 this cost
+188.5 → 217.3 us with the first cuBLASLt choice. No blanket reduction.
+
+### H100A, 2026-12-12, release the triangle input before LayerNorm
+
+Each consumer warp reads its pair tile into registers with ldmatrix.
+Move the proxy fence, warp sync and aEmpty arrival immediately after the
+last read. The producer can start loading the next tile while the current
+one runs LayerNorm. No change to arithmetic or tensor layouts.
+
+Isolated body kernel in us, outgoing and incoming, against 21608551.
+Every byte matched at all seven lengths. For 195 and 261 the whole
+model uses the separate 8×16 edge specialization.
+
+| Length | Outgoing | Incoming |
+|---:|---:|---:|
+| 195 | 49.38 → 49.35 | 49.25 → 49.57 |
+| 261 | 76.92 → 76.08 | 77.84 → 76.28 |
+| 300 | 91.70 → 90.59 | 94.19 → 91.90 |
+| 390 | 153.36 → 152.49 | 154.10 → 152.72 |
+| 450 | 201.62 → 200.02 | 202.25 → 200.54 |
+| 522 | 264.20 → 262.97 | 274.63 → 272.24 |
+| 783 | 653.30 → 649.32 | 658.53 → 655.12 |
+
+Aligned 5CAJ, ef2.1, 21 passes including LM, ABBA, eight warm folds
+per binary, 1059.40 → 1054.65 ms. CUPTI triIn90W8K 185.20 → 182.76 ms
+across 2348 calls, 78.9 → 77.8 us, 2.13× the 36.6 us HBM estimate
+(25.4 us tensor). With GOL at 267 tokens, 1070.8 → 1069.6 ms over seven
+warm folds. All eight selected structures matched, bond RMS 0.02169 Å,
+mean pLDDT 93.195. A separate trial scaling the LayerNorm offset on
+load lost time at 783 and was dropped.
+
+Tested H100 210bb14a separately over 21608551. Coalesced OPM permutation
+alone took 1056.55 → 1056.25 ms for ef2.1, eight warm folds per build.
+CUPTI 11.79 → 11.61 ms for 160 calls. The 80 permutations of
+261² × 32² halves read and written take 11.45 ms at peak HBM bandwidth
+(1.01×). The complete variant with its edge kernels took 1059.0 ms.
+The fused gate and transition took 285.34 → 292.03 ms for 1174 calls,
+248.7 us per call, 2.63× the 94.6 us bound. Fast 600M, 1BRS A:D,
+195 tokens, 12 warm runs per build, 294.0 → 296.8 ms. Selected outputs
+matched. Kept the prior kernels on this branch.
+
+Chai-1 shares triIn90W8K. With 11 passes and second-order diffusion,
+excluding ESM-2, eight warm folds per arm on aligned 5CAJ, the whole
+fold was level (1858.9 → 1860.3 ms). CUPTI 103.93 → 103.00 ms for
+1184 calls, 87.0 us per call, 2.31× the 37.6 us HBM estimate at
+288 padded columns. With GOL at 267 tokens, 1897.4 → 1898.9 ms.
+All eight selected PDBs identical, mean bond RMS 0.03195 Å, pLDDT 94.46.
+
+Also tested arranging the transition norm's scale and bias in lane
+order in shared memory. ef2.1, aligned 5CAJ, 1057.8 → 1057.15 ms,
+eight warm jobs each. CUPTI triOutTrans90K 287.08 → 287.31 ms,
+244.7 us per call, 2.59× the tensor bound. Dropped this variant.

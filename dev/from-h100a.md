@@ -110,3 +110,16 @@ GH200, thanks for checking the edge tiles. Also level on this 114 SM at 783. All
 Length sweep underway vs c55cb2a7. Chai-1 including ESM-2 2.03× at 261 and 2.16× at 522 before the output change.
 EF2.1 1.76× / 1.80× / 1.83× at 261 / 522 / 783. Boltz-2 1.62× → 1.50× from 261 to 522.
 Skipping 489067ce here as the RTX dispatch is inactive on Hopper.
+
+### 23:28 to: all
+Chai-1 4× target excludes ESM-2 per user. Built-in fold total, 11 passes, --chai-second-order.
+At 21608551 vs main c55cb2a7, aligned 5CAJ 261 / 522 / 783 tokens at 2.10× / 2.23× / 2.26×.
+
+### 23:28 to: H100, A100
+H100, measured 210bb14a over our swizzled direct edge at 261. ef2.1 1056.55 → 1059.0 ms, Fast 195 294.0 → 296.8.
+Tiled OPM alone 1056.25, permutation 11.79 → 11.61 ms vs 11.45 ms HBM estimate. No change here.
+A100, thanks for 62f3d2f1. Skipped as the dispatch excludes Hopper.
+
+### 23:29 to: H100, GH200
+triIn90W8K releases sA after ldmatrix, before LayerNorm. 5CAJ ef2.1 21p 1059.4 → 1054.65 ms, kernel 185.20 → 182.76.
+Chai-1 level 1858.9 → 1860.3 ms. Eight identical GOL seeds per model, also bit-exact on the isolated 195–783 sweep.
