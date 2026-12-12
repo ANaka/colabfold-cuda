@@ -1027,3 +1027,19 @@ Interleaved warm median-of-3 A/B on H100 PCIe (`75e74bb` -> this commit):
   - `ef2.1 5CAJ+7,907 MSA`: sampler `114.8 -> 111.4 ms (-3.4 ms)`, fold **`314.6 -> 310.8 ms (-3.8 ms, -1.2%)`**, dRMSD `0.0289 A`, pLDDT `97.08 -> 97.09`.
   - `ef2.1 5CAJ+7,907 MSA` (`--passes=21`, published protocol): sampler `115.9 -> 111.8 ms (-4.1 ms)`, fold **`1119.4 -> 1112.7 ms (-6.7 ms, -0.6%)`**, dRMSD `0.0254 A`.
 - **Gate & portability**: `ef2/gate.py` passed **8/8 cold + 9/9 served (`0.0000 A`) unchanged**; `sm_80` and `sm_75` compile clean.
+
+### Bit-Exact Hopper `pair90.cuh` Pipeline Upgrades (`triOutTrans90K`, `triOutG90K`, `transIn90SRK`, H100 PCIe)
+
+- SOL + `clock64()` profiling of `triOutTrans90K` (`L=512`: `Phase2` already at `98.4%` of measured 1,423 TF FP8 SOL, while `epi+tmaStore` + `zWait` = `7,942` cyc = `14.1%` serialized TMA store/load round-trips!) yielded 3 clean, **100% bit-identical (`0` diffs, `0` spills in `triOutTrans90K`, `0` `C751x`)** upgrades in `ef2/src/pair90.cuh`:
+  1. **`triOutTrans90K`**: stages the epilogue TMA store in `sW[0..64 KB]` so `zEmpty` fires immediately before `tma_store_3d` (overlapping TMA store with next tile's `sZ` TMA load); consumes `xFull` + `ln_regs(fx)` BEFORE `mbar_wait(zFull)` (hiding `zWait` behind `lnX`); swaps `W2` slots (`sX+32K` on even `j`, `sW+64K` on odd `j`) so `xEmpty` fires mid-`j=15`; uses `scaleD=0` (`chain32`/`chain32e`/`chainSS8` + peeled `j=0` `mma256r8<0, 0>`) and inline PTX `cvt.rn.satfinite.e4m3x2.f32`. Standalone: `-7.5%` (256), **`-10.9%` (384), `-12.8%` (512)**, `-5.7%` (1,024), `0` spills, `0` diffs.
+  2. **`triOutG90K<E8M>`**: packs `(W_og, W_o)` into a 2-slot paired ring (`24 KB` for `E8M=1`), freeing 16 KB SMEM for **double-buffered `2 × 2 KB/warp` `sO` (`tma_wait_read1()`)** + `scaleD=0` (`24 B -> 8 B` spills). Standalone: `-3.9%` to `-6.2%`, `0` diffs.
+  3. **`transIn90SRK`**: `scaleD=0` (`chainSS8` + peeled `j=0` `mma256r8<0, 0>`) + `cvt.rn.satfinite.e4m3x2.f32` (also speeds up Protenix-2 / Chai-1 / EF2 odd lengths).
+- **Interleaved warm `--serve` ABBA (`0eddbb6` -> this commit, H100 PCIe — ALL 7 CASES `BYTE-IDENTICAL` PDB!)**:
+  - **`ef2.1 5CAJ+7,907 MSA` (`4p`)**: trunk `173.8 -> 170.9 ms (-2.9 ms, -1.70%)`, fold **`325.8 -> 320.2 ms (-5.5 ms, -1.69%)`**.
+  - **`ef2.1 5CAJ+7,907 MSA` (`21p`, published protocol)**: trunk `970.0 -> 954.0 ms (-16.0 ms, -1.65%)`, fold **`1119.2 -> 1102.7 ms (-16.6 ms, -1.48%)`**.
+  - **`ef2-fast 261` (`4p`)**: trunk `51.1 -> 49.6 ms (-1.5 ms, -3.03%)`, fold `171.2 -> 169.2 ms (-1.9 ms, -1.14%)`.
+  - **`ef2-fast 384` (`4p`)**: trunk `118.3 -> 114.9 ms (-3.4 ms, -2.92%)`, fold `254.9 -> 251.3 ms (-3.6 ms, -1.43%)`.
+  - **`ef2-fast 512` (`4p`)**: trunk **`201.5 -> 195.5 ms (-6.0 ms, -2.98%)`**, fold `359.9 -> 353.7 ms (-6.2 ms, -1.72%)`.
+  - **`ef2-fast 512` (`21p`, published protocol)**: trunk **`1087.2 -> 1055.0 ms (-32.1 ms, -2.95%)`**, fold **`1244.9 -> 1213.6 ms (-31.3 ms, -2.52%)`**.
+  - **`ef2-fast 1,024` (`4p`)**: trunk **`812.5 -> 795.8 ms (-16.6 ms, -2.05%)`**, fold `1120.7 -> 1103.2 ms (-17.5 ms, -1.56%)`.
+- **Gate & portability**: `ef2/gate.py` passed **8/8 cold + 9/9 served (`0.0000 A`) UNCHANGED**; `sm_80` (`ef2`/`af3`) and `sm_75` (`ef2`) compile clean.
