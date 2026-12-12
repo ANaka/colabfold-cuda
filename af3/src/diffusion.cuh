@@ -4,6 +4,7 @@
 #pragma once
 #include "atom.cuh"
 #include "sharded.cuh"
+#include "upswiglu90.cuh"
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -1578,30 +1579,38 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at x16 into
     // bytes of its own, the weight e4m3. Emulated: 5CAJ 0.01 A from the exact fold at the same seed, dev/af3.md)
-    bool up8 = false;
+    bool up8 = false, upSw90Done = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool on = fp8TriHopper() && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")));
+      static const bool dOn = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
+      static const bool fuseOn = !(getenv("AF3_UPSW90") && !atoi(getenv("AF3_UPSW90")));
       if (on && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
-        const int N = up ? 3 * I : 2 * I;
-        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
-        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-        (void)hook;
-        const half* wu = Wh(w1);
-        auto& w8 = packed8[wu];
-        if (!w8.first) {                                   // [N (n)][C (k)] e4m3 at a power of two
-          const half* km = ptc::kMajor(wu, C, N);
-          const size_t e = (size_t)N * C;
-          const float mx = tri90::absMaxH(km, e);
-          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-          w8.first = tri90_wpool8(e);
-          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-        }
         uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
         zeroOnce(tn8, prows * C);
         ADALN_E8 = 16.f;
         gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
         ADALN_E8 = 0.f;
-        fp8GemmTN(N, (int)grows, C, 1.f / (16.f * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
+        if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I);
+          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), 4.f);
+          upSw90Done = true;
+        } else {
+          const int N = up ? 3 * I : 2 * I;
+          static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+          static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+          (void)hook;
+          const half* wu = Wh(w1);
+          auto& w8 = packed8[wu];
+          if (!w8.first) {                                   // [N (n)][C (k)] e4m3 at a power of two
+            const half* km = ptc::kMajor(wu, C, N);
+            const size_t e = (size_t)N * C;
+            const float mx = tri90::absMaxH(km, e);
+            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            w8.first = tri90_wpool8(e);
+            tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+          }
+          fp8GemmTN(N, (int)grows, C, 1.f / (16.f * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
+        }
         up8 = true;
       }
     }
@@ -1631,9 +1640,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             w8.first = tri90_wpool8(e);
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
           }
-          SWIGLU_E8 = 4.f;
-          swiglu<T>(wide, gated, krows, I, up);
-          SWIGLU_E8 = 0.f;
+          if (!upSw90Done) {
+            SWIGLU_E8 = 4.f;
+            swiglu<T>(wide, gated, krows, I, up);
+            SWIGLU_E8 = 0.f;
+          }
           fp8GemmTN(C, (int)grows, I, 1.f / (4.f * w8.second), w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
           down8 = true;
         }

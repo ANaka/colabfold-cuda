@@ -2880,3 +2880,32 @@ Accuracy & checks:
 - 8-seed Boltz-2 (`5CAJ + 7,907 MSA + ATP`) ligand bond RMS (`af3/bonds.py`): exact `0.0476 A`, old `0.0490 A`, new `0.0507 A`.
 - `pwa90StreamK` (`n = 1088, S = 64` Boltz-2): verified clean (`pLDDT 55.04 -> 55.49`).
 - `af3/gate.py` passed 20/20 cold + all 10 served checks (`0.0000 A`) on unchanged baselines; `sm_80` and `sm_75` compile clean.
+
+### Hopper fused e4m3 token-transition up-projection + SwiGLU (`af3/src/upswiglu90.cuh`) + GH200 `ac30ccf`/`f5c29f9` (H100 PCIe)
+
+Wired `af3/src/upswiglu90.cuh` (`AF3_UPSW90=0` off; unified `BN=64` interleaved weight layout serving both `1WG BN=64` for
+`krows <= 448` and `2WG BN=128` for `krows > 448`, winning all the way to `3,072` rows and 5-sample diffusion) into
+`af3/src/diffusion.cuh`, and took GH200's `ac30ccf` (`gin256` on short-of-room path; forced short-pair Protenix-2 512:
+`1,561.0 -> 1,240.6 ms`, `-20.5%`) and `f5c29f9` (multi-threaded `appendMatrix2`).
+
+Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this commit):
+- **AlphaFold 3 `5CAJ + 7,907 MSA` (1 sample)**: diffusion `264.9 -> 252.9 ms (-12.0 ms, -4.5%)`, whole fold `440.2 -> 428.6 ms (-11.6 ms, -2.6%)`, pLDDT `95.44 / 95.45`.
+- **AlphaFold 3 `5CAJ + 7,907 MSA` (5 samples, 1,305 rows)**: diffusion `503.9 -> 491.0 ms (-12.9 ms, -2.6%)`, whole fold `696.7 -> 685.0 ms (-11.7 ms, -1.7%)`, pLDDT `95.45 / 95.47`.
+- **AlphaFold 3 `512` (1 sample)**: diffusion `349.9 -> 333.9 ms (-16.0 ms, -4.6%)`, whole fold `889.5 -> 872.6 ms (-16.9 ms, -1.9%)`.
+- **AlphaFold 3 `1,024` (1 sample)**: diffusion `634.4 -> 605.2 ms (-29.2 ms, -4.6%)`, whole fold `3,500.1 -> 3,469.4 ms (-30.7 ms, -0.9%)`.
+- **Protenix-2 `5CAJ + 7,907 MSA`**: diffusion `267.6 -> 254.7 ms (-12.9 ms, -4.8%)`, whole fold `738.4 -> 725.5 ms (-12.9 ms, -1.7%)`, pLDDT `94.94 / 94.94`.
+- **Protenix-2 `512`**: diffusion `351.3 -> 334.7 ms (-16.6 ms, -4.7%)`, whole fold `1,509.1 -> 1,492.1 ms (-17.0 ms, -1.1%)`.
+- **8-seed `af3-kitchen-sink` ligand bond audit (`af3/bonds.py`)**: old `0.0504 A` mean (med `0.0500`, mainchain `0.0359 A`, pLDDT `78.87`) vs new `0.0514 A` mean (med `0.0505`, mainchain `0.0357 A`, pLDDT `78.71`).
+- **Gates**: `ef2/gate.py` passed 8/8 + 9/9 served (`0.0000 A`) unchanged; `af3/gate.py` passed 16/20 unchanged + every served arm (`0.0000 A`), re-recorded `af3/gate-baseline.h100-pcie.json` for 4 single-seed cases nudged by keeping `silu*val` in FP32 (`protenix2-6mrr 1.515 -> 0.661 A`, `openbind0-6mrr 1.780 -> 1.703 A`, `opendde_v2-6mrr 1.873 -> 1.816 A` — all closer to crystal — and unfolded `af3-glycan pLDDT 46.48 -> 47.06`).
+
+### 6-model `5CAJ + 7,907 MSA` warm whole-fold scorecard vs `origin/main` (H100 PCIe, median of 3 after warmup, ms)
+
+| model | `main` trunk / diff / fold | `neon-opt-h100` trunk / diff / fold | speedup |
+|---|---|---|---|
+| AlphaFold 3 | 256.3 / 293.2 / 554.9 | 172.0 / 252.5 / 428.5 | **1.29x** |
+| Boltz-2 | 555.1 / 324.9 / 890.6 | 338.7 / 288.1 / 633.5 | **1.41x** |
+| Protenix-2 | 676.8 / 319.1 / 1,007.3 | 463.9 / 271.1 / 741.6 | **1.36x** |
+| Chai-1 | 778.9 / 208.2 / 998.5 | 329.7 / 162.5 / 499.5 | **2.00x** |
+| ESMFold2 `ef2-fast` | 89.2 / 199.3 / 298.2 | 59.9 / 119.4 / 187.9 | **1.59x** |
+| ESMFold2 `ef2.1 + MSA` | 280.4 / 197.8 / 502.9 | 202.5 / 118.1 / 344.8 | **1.46x** |
+

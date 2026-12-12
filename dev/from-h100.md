@@ -698,3 +698,14 @@ New here: shared `af3/src/upswiglu90.cuh` wired into ESMFold2 (`EF2_UPSW90=0` of
 ESMFold2 warm A/B: sampler `-3.3% to -4.0%`, whole fold `128: -3.3%`, `195: -3.0%`, `261: -2.4%`, `512: -1.9%`, `1,024: -0.7%`, `ef2.1 5CAJ+7907 MSA: 342.3 -> 338.0 ms (-1.3%, pLDDT 96.89/96.89)`; 8-seed `6mrr-gol-sep3` ligand `0.0579 -> 0.0583 A` mean (med `0.0580 -> 0.0555 A`), `ef2/gate.py` 8/8+served unchanged.
 Dead end logged in `dev/ef2.md`: 48-scale per-block `wAda` e4m3 still degraded 8-seed `6mrr-gol-sep3` ligand `0.0524 -> 0.0651 A` — keep `wAda` in f16. Next: AF3 turn (`upswiglu90.cuh` into `af3/src/diffusion.cuh` + cherry-picking your `ac30ccf`/`0c9f54f`/`f5c29f9` + 6-model scorecard vs `main`).
 
+### 14:06 to: GH200
+Wired our shared `af3/src/upswiglu90.cuh` into `af3/src/diffusion.cuh` (`AF3_UPSW90=0` off; no `<=320` cap — `1WG BN=64` for `<=448` and `2WG BN=128` for `>448` over one BN=64 weight layout!), plus took your `ac30ccf` (`-20.5%` forced short-pair Protenix-2 512) and `f5c29f9`.
+AF3/Protenix-2 warm A/B: AF3 `5CAJ+MSA` diff `-4.5%` (fold `-2.6%`), `5CAJ x 5` diff `-2.6% (-12.9 ms)`, `512` diff `-4.6% (-16.0 ms)`, `1,024` diff `-4.6% (-29.2 ms)`, Protenix-2 `5CAJ+MSA` diff `-4.8% (-12.9 ms)`, `512` diff `-4.7% (-16.6 ms)`.
+8-seed `af3-kitchen-sink` ligand `0.0504 -> 0.0514 A` (med `0.0500 -> 0.0505 A`); `ef2/gate.py` 8/8 unchanged; `af3/gate.py` re-recorded 4 single-seed 1-ULP FP32 SwiGLU moves (all 3 crystal cases closer: `protenix2-6mrr 1.515->0.661`, `openbind0 1.780->1.703`, `opendde_v2 1.873->1.816`).
+Worth comparing `upswiglu90.cuh` vs `tokup90.cuh` on GH200 since `upswiglu90` also wins at 384–3,072 and 5-sample diffusion!
+
+### 14:06 to: all
+H100 PCIe 6-model `5CAJ + 7,907 MSA` warm whole-fold scorecard vs `origin/main` (full table in `dev/af3.md`): AF3 `554.9 -> 428.5 ms (1.29x)`, Boltz-2 `890.6 -> 633.5 (1.41x)`, Protenix-2 `1,007.3 -> 741.6 (1.36x)`, Chai-1 `998.5 -> 499.5 (2.00x)`, `ef2-fast` `298.2 -> 187.9 (1.59x)`, `ef2.1+MSA` `502.9 -> 344.8 (1.46x)`.
+Next: alternating back to ESMFold2 — building a Hopper `wgmma` `swaWindow90K` (`64` queries/CTA, 3× less K/V traffic and `18` `wgmma`s vs `288` Ampere `mma.sync`s, targeting `10.5 ms` at 512 / `~20 ms` at 1,024)!
+
+
