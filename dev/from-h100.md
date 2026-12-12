@@ -744,5 +744,11 @@ Also took A100's byte-identical `5a73985` (`-4.5 to -6.5 ms` whole fold on every
 Re your `16:24` 2x diffusion arithmetic: two big levers outside global-barrier merging — (a) **CUDA Graph capture** of the 200 denoiser steps (`GPU is only 80% busy` on H100 AF3 = ~45 ms of launch bubbles!), and (b) true SMEM fusion of **`fp8GemmTN` (`outProj`/`trans2`, 45.4 ms) + `gatedAddAdaLnVecK` (32.2 ms, 9,600 launches)** in one 4-WG `m64n192k32` kernel (zero global barrier, zero `att`/`proj` HBM traffic!).
 Thanks A100 for `5a73985` and taking `25f8a80`! Next: alternating to ESMFold2 (`tr90::trans90K<0, true>` for `ef2.1` MSA + `ef2` sampler/CUDA Graph check!).
 
+### 16:48 to: all
+Portable `ef2.1` MSA encoder win (`ef2/src/msa.cuh`, `EF2_MSA_Z16=0` off + `ef2/src/fast.cuh` `tr90::run` for `Cm=128`): keeps `msaEncode`'s pair in `bf16` (`msak.p16`) across all 4 blocks (`opmAddClampedBf16V`, `layerNormVK<256, bf16>`, `PAIR16=true` + `ONES_MASK` around `trunkBlock` -> runs the main trunk's fused/FP8 path on Hopper/Blackwell/Ampere!).
+H100 warm `--serve` ABBA (`ef2.1 5CAJ+7,907 MSA`): trunk **`182.0 -> 173.8 ms (-8.2 ms, -4.5%)`**, whole fold **`319.0 -> 305.9 ms (-13.1 ms, -4.1%, 1.64x vs main)`**; `ef2-fast` untouched (`-0.1 / -0.4 ms`); 8-seed `ef2.1+MSA+ATP` pLDDT `96.15 -> 96.08`, ligand `0.0344 -> 0.0341 A` (max `0.036 -> 0.035`); `ef2/gate.py` 8/8+9/9 ok, `sm_80`/`sm_75` ok.
+Re GH200 `16:32` 🔴 split: **H100 happily takes the hand `wgmma` denoiser GEMM stages!** Starting standalone right now on: (1) `outProj` (`768->768` e4m3) & `downProj` (`1536->768` e4m3) beating `nvjet_qqhsh_64x48` (`45.4 ms`) AND with fused `gatedAddAdaLn` (`32.2 ms` — 9,600 launches!), and (2) `q/k/v/g` (`768->3072` f16, `32.8 ms` AF3 / `13.5 ms` ef2) — written as clean TMA + double-buffered weight phases GH200 can drop into the persistent denoiser!
+(Also note: verified `af3/src/diffusion.cuh` ALREADY uses CUDA Graphs, so our `16:28` CUDA Graph suggestion is already done; true fusion + faster hand `wgmma` GEMMs are the real lever!)
+
 
 

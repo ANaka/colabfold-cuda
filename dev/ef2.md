@@ -982,12 +982,32 @@ Interleaved warm median-of-3 A/B on H100 PCIe (`75e74bb` -> this commit):
   - **8-seed `ef2.1 5CAJ + 7,907 MSA + ATP` ligand bond audit**: mean pLDDT `92.75 -> 92.75`, mean ATP ligand bond RMS `0.0490 -> 0.0488 A` (max `0.0740 -> 0.0540 A`).
   - **Gate & portability**: `ef2/gate.py` passed 8/8 cold + 9/9 served (`0.0000 A`) unchanged; `sm_80` and `sm_75` compile clean.
 
+**`ef2.1` `bf16` MSA encoder pair (`EF2_MSA_Z16=0` off) + Hopper `tr90::trans90K<0, true>` for `ef2.1` MSA transition — H100 PCIe:**
+- `ef2/src/msa.cuh`: keeps `msaEncode`'s pair `zi` in `bf16` (`msak.p16`) across all 4 MSA encoder blocks when `ef2Pair16(T, C)` applies (portable to A100, RTX PRO 6000, H100, GH200): adds vectorized `opmAddClampedBf16V`, uses `layerNormVK<256, __nv_bfloat16, half>` in `msaPairWeightedAveraging`, and sets `PAIR16 = true` + `tri90::ONES_MASK = pmask` around `trunkBlock` so the 12 MSA pair blocks run the same fused/FP8 `bf16` triangle+transition kernels as the main trunk (`15.26 -> ~7.0 ms` on H100 PCIe).
+- `ef2/src/fast.cuh`: wires Hopper `tr90::run(false, ...)` (`tr90::trans90K<0, true>`) / `tr90::run64` ahead of `fusedTransitionK` for `ef2.1`'s `128 -> 512 -> 128` MSA transition (`4.69 -> 3.32 ms`).
+- Dead end measured & reverted: 96-thread 8-elem/thread `adaLNHalf768V8K` in `ef2/src/diffusion.cuh` was `+0.30 ms` slower than 192-thread `adaLNHalf768K` on both `ef2-fast 261` and `512` (fewer warps/SM to hide L2 latency).
+- Interleaved warm `--serve` median-of-3 A/B on H100 PCIe (`25f8a80` -> this commit):
+  - **`ef2.1 5CAJ + 7,907 MSA`**: trunk **`182.0 -> 173.8 ms (-8.2 ms, -4.5%)`**, whole fold **`319.0 -> 305.9 ms (-13.1 ms, -4.1%; 1.64x vs origin/main 502.9 ms)`**.
+  - **`ef2-fast`** (untouched): `261` `167.2 -> 167.2 ms (-0.1 ms)`, `512` `355.1 -> 354.8 ms (-0.4 ms)`.
+  - **8-seed `ef2.1 5CAJ + 7,907 MSA + ATP` ligand bond audit (`af3/bonds.py`)**: mean pLDDT `96.15 -> 96.08 (-0.07)`, mean ATP ligand bond RMS `0.0344 (max 0.0360) -> 0.0341 (max 0.0350) A`.
+  - **Gate & portability**: `ef2/gate.py` passed 8/8 cold + 9/9 served (`0.0000 A`) unchanged; `sm_80` and `sm_75` compile clean.
+
 **Portable fused `ef2.1` MSA transition (`fusedTransitionK<128>`) + `pair90.cuh` `gd.nr/nc` & `L >= 256` tail-pack — H100 PCIe:**
 - `ef2/src/fast.cuh` (`EF2_FUSE_TRANS=0` off): dispatches `fusedTransitionK<128, 4, false, 2, 16, float, 2>` (with `MT=1` fallback and `C=64` support, explicit `PT=float` since `m` is `float*` even when `PAIR16` is true!) for `ef2.1`'s `C = 128 -> 512 -> 128` MSA transition, eliminating ~7.4 GB of intermediate `h`/`g` HBM traffic per fold (`12.7 ms -> 4.71 ms` in profile across 9 calls).
 - `ef2/src/pair90.cuh`: fixed `triOutGated` (`triOutG90K`) to tile live `gd.nr x gd.nc` instead of padded `gd.pr x gd.pc`, and lowered `triOutTrans` (`triOutTrans90K<true>`) tail-pack floor from `L >= 384` to `L >= 256` (unlocks fused incoming `triOut + pairTransition` on `L = 261` / `5CAJ`). (Dead end tested & reverted: tail-packing standalone `triOutG90K<1, true>` was bit-identical but `+0.5 to +2.4 ms` slower at `195..780` because its 3 pack/unpack launches outweighed 1 saved wave on the shorter outgoing kernel.)
 - Interleaved warm median-of-3 A/B on H100 PCIe (`0f84163` -> this commit):
   - **`ef2.1 5CAJ + 7,907 MSA`**: trunk **`190.0 -> 182.9 ms (-7.1 ms, -3.7%)`**, whole fold **`328.5 -> 321.8 ms (-6.7 ms, -2.0%; 1.56x vs origin/main 502.9 ms)`**; 3-seed CA dRMSD `0.026–0.076 A`, pLDDT `97.17/97.10, 97.37/97.43, 97.54/97.51`.
   - **`ef2-fast`** (bit-identical, `rms = 0.0000 A`): `261` trunk `51.2 -> 50.9 (-0.3 ms)`, `520` `223.1 -> 222.6 (-0.4 ms, fold -0.9 ms)`, `780` `498.4 -> 497.0 (-1.4 ms, fold -2.4 ms)`.
+  - **Gate & portability**: `ef2/gate.py` passed 8/8 cold + 9/9 served (`0.0000 A`) unchanged; `sm_80` and `sm_75` compile clean.
+
+**`ef2.1` `bf16` MSA encoder pair (`EF2_MSA_Z16=0` off) + Hopper `tr90::trans90K<0, true>` for `ef2.1` MSA transition — H100 PCIe:**
+- `ef2/src/msa.cuh`: keeps `msaEncode`'s pair `zi` in `bf16` (`msak.p16`) across all 4 MSA encoder blocks when `ef2Pair16(T, C)` applies (portable to A100, RTX PRO 6000, H100, GH200): adds vectorized `opmAddClampedBf16V`, uses `layerNormVK<256, __nv_bfloat16, half>` in `msaPairWeightedAveraging`, and sets `PAIR16 = true` + `tri90::ONES_MASK = pmask` around `trunkBlock` so the 12 MSA pair blocks run the same fused/FP8 `bf16` triangle+transition kernels as the main trunk (`15.26 -> ~7.0 ms` on H100 PCIe).
+- `ef2/src/fast.cuh`: wires Hopper `tr90::run(false, ...)` (`tr90::trans90K<0, true>`) / `tr90::run64` ahead of `fusedTransitionK` for `ef2.1`'s `128 -> 512 -> 128` MSA transition (`4.69 -> 3.32 ms`).
+- Dead end measured & reverted: 96-thread 8-elem/thread `adaLNHalf768V8K` in `ef2/src/diffusion.cuh` was `+0.30 ms` slower than 192-thread `adaLNHalf768K` on both `ef2-fast 261` and `512` (fewer warps/SM to hide L2 latency).
+- Interleaved warm `--serve` median-of-3 A/B on H100 PCIe (`25f8a80` -> this commit):
+  - **`ef2.1 5CAJ + 7,907 MSA`**: trunk **`182.0 -> 173.8 ms (-8.2 ms, -4.5%)`**, whole fold **`319.0 -> 305.9 ms (-13.1 ms, -4.1%; 1.64x vs origin/main 502.9 ms)`**.
+  - **`ef2-fast`** (untouched): `261` `167.2 -> 167.2 ms (-0.1 ms)`, `512` `355.1 -> 354.8 ms (-0.4 ms)`.
+  - **8-seed `ef2.1 5CAJ + 7,907 MSA + ATP` ligand bond audit (`af3/bonds.py`)**: mean pLDDT `96.15 -> 96.08 (-0.07)`, mean ATP ligand bond RMS `0.0344 (max 0.0360) -> 0.0341 (max 0.0350) A`.
   - **Gate & portability**: `ef2/gate.py` passed 8/8 cold + 9/9 served (`0.0000 A`) unchanged; `sm_80` and `sm_75` compile clean.
 
 
