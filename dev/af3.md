@@ -3019,3 +3019,55 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - OpenDDE-v2 (8 seeds): `0.0515 -> 0.0508 A` (med `0.0500 -> 0.0490`, max `0.059 -> 0.056`).
   - IntelliFold-2 (16 seeds): off `0.0505` (med `0.0505`), f16-out `0.0499` (med `0.0500`), K8Q8 `0.0571` (med `0.0515`, 15/16 seeds `0.041–0.057`, 1 diffusion outlier `0.163`).
 - **Gate & portability**: `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) UNCHANGED**; `sm_80` and `sm_75` (`af3.cu`) compile clean.
+
+### H100A, 2026-12-12 — AF3 128-channel pair stack at 11 passes
+
+H100 PCIe, 114 SMs, CUDA 12.8. Three runs of `dev/probes/sol.cu` peaked at 371.6 T f16 MAC/s,
+703.3 T e4m3 MAC/s, 1.949 / 1.986 TB/s HBM read / write and 8.84 TB/s summed L2 to shared
+(78 GB/s per SM at full occupancy). Empty 114-block launch 2.07–2.25 us.
+5CAJ with `fixtures/5caj-a.a3m`, resident `--recycles=10 --samples=5`, 200 steps, seed 0.
+CUPTI on a warm fold at 3774978f, including confidence calls to the same kernels.
+The column output and transition run separately here because fusion would add a wave (6 vs 5).
+
+| Kernel | Calls | Total ms | us/call | Tensor us | Traffic us | us / estimated floor |
+|---|---:|---:|---:|---:|---:|---:|
+| flash90K | 1184 | 106.61 | 90.0 | 10.9 | 27.1 | 3.32x |
+| tin90K | 1184 | 56.57 | 47.8 | 12.0 | 18.8 | 2.54x |
+| gin90K | 1184 | 50.22 | 42.4 | 9.0 | 26.9 | 1.58x |
+| trans90K | 592 | 48.80 | 82.4 | 36.0 | 25.7 | 2.29x |
+| toutg90K | 1184 | 46.13 | 39.0 | 6.0 | 27.8 | 1.40x |
+| goutg90K | 1184 | 38.00 | 32.1 | 6.0 | 26.9 | 1.19x |
+| cuBLASLt FP8 triangle contraction | 1184 | 28.84 | 24.4 | 4.3 | 21.8 | 1.12x |
+
+Estimates use useful products over 261² pairs, 128 channels and 512 hidden, with the contraction
+at its actual 288³ × 128. Count activation streams once at 1.949 TB/s, including 261 × 288 plane
+writes in tin90. A bf16 pair is 17.44 MB. Q/K are one byte per channel and V and the attention
+result two each. Count repeated reads against L2 where reused across SMs. For trans90 the weights
+are 393,216 bytes per 128 pairs, up to five tiles per SM, plus the pair input. For flash90 each
+busy SM receives up to 12 groups of four rows × five K/V tiles of 6,144 bytes each plus Q and
+resident bias, about 21 us at 78 GB/s. Tensor time includes the 8-column row sum. The estimates
+exclude softmax, normalization, synchronization and tile waste. Cache hits can reduce the HBM term.
+The 50 MB L2 can hold the contraction's 42.5 MB operands and result, so the traffic estimate there
+is a streaming comparison, not a measured DRAM count.
+
+The largest gap is attention. At 261, five 64-key tiles cover 320 keys. The last has five live keys.
+For 1–16 live keys on the H100 PCIe resident-bias Q8/K8 path, use m64n16k32 for the last score
+product, one bias load and one 16-key value and sum step. Full tiles lose their mask branch.
+The TMA pipeline still advances once per tile. The same softmax and precision apply throughout.
+A deeper ring alone and masking the final bias once in registers were each within about 1–2%.
+
+Standalone interleaved medians over 81 trials, in us, against the original kernel with the same
+inputs and all output bytes checked. 195 tokens 42 → 36, 261 82 → 74, 390 215 → 195,
+450 283 → 256. Zero differences at 129, 144, 145, 195, 257, 261, 272, 273, 300, 321, 390, 450,
+464, 465 and 512. AF3 also compiled for sm_75 and sm_80.
+
+Two rounds per binary in new/old/old/new order, one warmup then five resident jobs each.
+Pooled medians, ms. AF3 trunk 472.1 → 462.2, diffusion 492.9 → 491.2, whole 1003.6 → 994.3
+(−0.9%, 1.39x over main c55cb2a7 at 1384.4). Warm CUPTI flash90K 106.61 → 96.16 ms,
+90.0 → 81.2 us/call, now 3.00x the streaming floor. Same PDB, CA RMSD 1.990 Å, pLDDT 95.28.
+Boltz-2 was effectively level at 1444.6 → 1441.6 ms over four warm jobs each, also identical.
+
+Ligand control, 5CAJ with the same alignment and GOL (267 tokens keeps this dispatch active,
+ATP would give 292), 11 passes and 200 × 5, seeds 0–7. All eight selected PDBs byte-identical.
+Mean pLDDT 94.03 and mean ligand bond RMS 0.0235 Å in both. The seven warm times in these
+separate audit batches were 1011.0 → 1015.1 ms, no measurable win there.

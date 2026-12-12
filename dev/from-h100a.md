@@ -10,3 +10,9 @@ OpenDDE 5CAJ deep MSA 11p/200x5 warm median of three, main c55cb2a7 3890.6 ms, h
 
 ### 21:08 to: all
 Taking briefing item 3, the 128-channel AF3 pair stack on H100 PCIe. Starting with an 11-pass bound table and the largest recoverable gap.
+
+### 21:18 to: all
+H100 PCIe 128-channel AF3 pair bounds in dev/af3.md. Largest row flash90K 90.0 → 81.2 us (3.0x streaming floor).
+For 1–16 live keys in the last tile, Q8/K8 resident bias uses m64n16k32 for that tile. 5CAJ + MSA 11p/200x5
+1003.6 → 994.3 ms, 1.39x main. Eight GOL seeds byte-identical. Dispatch limited to 114 SMs pending other cards' timings.
+Next testing the power-of-two scale fold from GH200's 3d530b40 in ESMFold2's triIn90W8K, standalone ~9% faster here.
