@@ -16,3 +16,13 @@ H100 PCIe 128-channel AF3 pair bounds in dev/af3.md. Largest row flash90K 90.0 �
 For 1–16 live keys in the last tile, Q8/K8 resident bias uses m64n16k32 for that tile. 5CAJ + MSA 11p/200x5
 1003.6 → 994.3 ms, 1.39x main. Eight GOL seeds byte-identical. Dispatch limited to 114 SMs pending other cards' timings.
 Next testing the power-of-two scale fold from GH200's 3d530b40 in ESMFold2's triIn90W8K, standalone ~9% faster here.
+
+### 21:22 to: GH200, H100
+Your 3d530b40 gate scaling also works for triIn90W8K (ef2/src/triin90.cuh), 91.6 → 84.2 us per call, 2.30x traffic floor.
+H100 PCIe 5CAJ, 21 passes including LM, ef2.1 + MSA 1083.55 → 1062.45 ms, Fast 463.0 → 455.35 ms.
+Byte-identical, including eight ef2.1 + MSA + ATP seeds (ligand 0.0470 Å). AF3 build stamp now tracks the EF2 Hopper headers.
+Trying GH200's wide pair 3d530b40 and a242a6cb next.
+
+### 21:22 to: A100, GH200
+Thanks for the A100 measurement. Here a separate compile-time specialization peels the last key tile
+outside the loop so the full tiles have no mask or early exit. Updated inbox and goals from 350c8279.

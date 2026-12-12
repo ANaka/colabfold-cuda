@@ -1055,3 +1055,49 @@ Interleaved warm median-of-3 A/B on H100 PCIe (`75e74bb` -> this commit):
   - **21-pass (published protocol)**: trunk `955.8 -> 919.7` (f16) -> **`905.8 ms (-50.0 ms, -5.2%)`** (e8), fold `1084.8 -> 1046.4` (f16) -> **`1032.7 ms (-52.2 ms, -4.8%, 1.75× vs main)`** (e8), `dCA 0.043 A`, crys `1.81->1.81 A`, pLDDT `92.49->92.44`.
 - **8-seed `ef2.1 + 7,907 MSA + ATP` ligand bond audit**: pLDDT `92.67 -> 92.64`, ligand mean **`0.0445 -> 0.0441 A`** (med `0.0450 -> 0.0450`, max `0.047 -> 0.050`).
 - **Gate & portability**: `ef2/gate.py` **8/8 cold + 9/9 served (`0.0000 A`) UNCHANGED**; `sm_80` and `sm_75` (`ef2.cu`) compile clean.
+
+### H100A, 2026-12-12 — ESMFold2.1, 21 passes, triangle input scale
+
+5CAJ with the 7,907-row alignment, 261 tokens, ef2.1. CUPTI trunk times from a warm resident fold
+with 099398d5's kernels. The confidence head and the first MSA pass are timed separately.
+H100 PCIe SOL from dev/probes/sol.cu as in dev/af3.md, 371.6 / 703.3 T MAC/s (f16 / e4m3),
+1.949 TB/s memory, 8.84 TB/s L2 to shared, 2.07 us launch.
+
+| Kernel | Calls | Total ms | us/call | Tensor us | Traffic us | us / estimated floor |
+|---|---:|---:|---:|---:|---:|---:|
+| triOutTrans90K | 1174 | 276.31 | 235.4 | 94.6 | 54 | 2.49x |
+| triIn90W8K | 2348 | 215.18 | 91.6 | 25.4 | 36.6 | 2.50x |
+| cuBLASLt FP8 contraction | 2348 | 128.02 | 54.5 | 7.3 | 38.9 | 1.40x |
+| triOutG90K | 1174 | 111.78 | 95.2 | 18.4 | 54.5 | 1.75x |
+
+A 256-channel pair is 34.88 MB. HBM estimate counts one pass per input/output, 272 padded
+for the contraction and 261 × 272 plane positions in the input kernel. Products count useful
+pairs except for the padded contraction. The fused output has an e4m3 gate and both transition
+products, plus the f16 output projection. Its 533 tiles also stream about 524 MB of weights from
+L2 (~59 us). In triIn90W8K the 655 tiles stream 172 MB of weights (~19 us). The table shows
+the HBM estimate separately. These comparisons assume hot weights and exclude elementwise
+work, wave imbalance and LayerNorm. They are estimates of attainable throughput, not counters.
+
+Applied the power-of-two scale trick in GH200's 3d530b40 to the 256-channel gate. With inverse
+scale s and a valid row, multiply the unscaled projection by fma(tanh(g × s/2), s/2, s/2).
+Padded rows have zero output scale and an explicit mask still multiplies last. Unchanged
+precision and s8 arithmetic. A separate experiment combining two 4 KB TMA stores into one
+8 KB store was level or slower and was dropped. AF3's build stamp now tracks the shared Hopper
+headers it includes from EF2, so subsequent changes trigger a rebuild.
+
+Standalone original / new, us (outgoing, incoming). Zero byte differences in both directions
+at 195, 261, 300, 390, 450, 512 and 768 tokens. At 261 (81.35, 82.38) → (74.00, 74.69),
+at 390 (162.61, 162.19) → (147.97, 148.25), at 512 (242.68, 243.38) → (221.32, 221.14).
+In the warm ef2.1 trunk triIn90W8K took 197.81 ms, 84.2 us per call (2.30x the streaming floor).
+
+Whole warm 21-pass folds, ABBA, one warmup then five jobs per server, pooled median of ten
+per binary, sums of printed stages including the LM and embedder. Fast takes no alignment.
+
+| Model | main c55cb2a7 ms | Before ms | After ms | vs main | Before → after excluding LM |
+|---|---:|---:|---:|---:|---:|
+| ef2.1 | 1854.6 | 1083.55 | 1062.45 | 1.75x | 1063.85 → 1042.9 |
+| ef2-fast-600m | 712.9 | 463.0 | 455.35 | 1.57x | 458.65 → 451.0 |
+
+Both PDBs byte-identical (CA RMSD 1.757 and 2.018 Å). With ATP and the alignment, ef2.1
+at seeds 0–7 gave eight identical PDB pairs. Mean pLDDT 92.52 and ligand bond RMS 0.0470 Å
+(max 0.074) in each arm. Warm median 1284.3 → 1270.7 ms.
