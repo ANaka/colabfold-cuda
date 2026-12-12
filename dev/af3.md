@@ -2955,3 +2955,24 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **Protenix-2 `512` (1 MSA row)**: neutral (`1530.7 -> 1530.4 ms`).
 - **Gate & portability**: `af3/gate.py` passed **20/20 cold + 32/32 served (`0.0000 A`) unchanged**; `sm_80` and `sm_75` compile clean.
 
+
+### Hopper TMA + `wgmma` Denoiser GEMM Stages (`af3/src/denoisegemm90.cuh`, H100 PCIe)
+
+- **`af3/src/denoisegemm90.cuh`, `af3/src/diffusion.cuh`** (`AF3_DGEMM90=0` off; `AF3_DGEMM90_MASK` bitmask `1=fp8Out, 2=fp8Down, 4=f16Qkv, 8=f16Out`; 0 `ptxas C751x` warnings; `maxErr=0.0000` across all 20 kernel paths on random inputs vs cuBLASLt):
+  - **FP8 `outProj` (`768 -> 768`)** & **FP8 `downProj` (`1,536 -> 768`)**: `fp8TileK` (`1x32s6` / `1x64s6` / `2x64s6` / `1x64s12`) + `fp8CtK` (`C^T = W @ X^T` with `stmatrix.m8n8.x4.trans` and non-stalling multi-slab TMA store at `BM = 96/128/192` for `M = 513..1536`).
+  - **FP16 `q/k/v/g` (`768 -> 3,072`)**: `f16CtK` (`C^T = W @ X^T`, `64x64 / 64x104 / 64x136 / 128x96 / 128x128 / 128x192 / 128x256` -> exact `96 CTAs = 1 wave` on 114 SMs across `M = 64..1024`, zero cluster fragmentation, non-stalling multi-slab TMA store).
+  - **Standalone 24-block L2-cold CUDA Graph (`>140 MB >> 50 MB L2`, us/call vs cuBLASLt)**:
+    - `outProj` FP8: `128: 3.41->3.01 (-11.6%)`, `261: 3.73->3.22 (-13.5%)`, `384: 3.69->3.10 (-15.9%)`, `512: 3.94->3.10 (-21.3%)`, `768: 4.07->3.72 (-8.8%)`, `1024: 4.14->3.80 (-8.1%)`, `1305: 4.97->4.23 (-14.8%)`.
+    - `downProj` FP8: `261: 4.46->4.25 (-4.8%)`, `384: 4.84->4.25 (-12.4%)`, `512: 5.06->4.27 (-15.6%)`, `768: 5.24->5.07 (-3.2%)`, `1024: 5.62->5.33 (-5.2%)`, `1305: 6.35->5.89 (-7.2%)`.
+    - `q/k/v/g` FP16: `128: 5.97->5.26 (-11.8%)`, `195: 6.01->5.58 (-7.3%)`, `261: 6.34->5.82 (-8.2%)`, `384: 7.05->6.76 (-4.1%)`, `512: 8.06->7.47 (-7.3%)`, `768: 9.93->9.68 (-2.5%)`, `1024: 12.34->12.11 (-1.9%)`.
+  - **Dead ends measured on H100 PCIe (114 SMs, 8 GPCs of 14 SMs)**: weight-stationary `BN=64` (`11.4–55.6 us`, bottlenecked by per-SM TMA intake ~70 GB/s); 8-CTA `4x2`/`2x4` cluster TMA multicast (`+1.3 to +5.7 us` slower — 8-CTA clusters only pack 1/GPC on 14-SM GPCs -> 64 active SMs = 2 cluster waves + `cluster_sync()` stalls).
+- **Interleaved warm `--serve` ABBA whole-fold A/B (`4c9f448` -> this commit)**:
+  - **AlphaFold 3 `5CAJ+MSA`**: diff `248.5 -> 244.8 ms (-3.8 ms)`, fold **`428.0 -> 424.3 ms (-3.7 ms, -0.9%)`** (dRMSD `0.0182 A`, pLDDT `95.42/95.42`).
+  - **AlphaFold 3 `5CAJ` 5-sample (`M=1,305`)**: diff **`483.1 -> 472.1 ms (-11.0 ms)`**, fold **`691.0 -> 680.0 ms (-11.1 ms, -1.6%)`** (dRMSD `0.0393 A`).
+  - **AlphaFold 3 `5CAJ` 11-pass 5-sample** (published protocol): diff **`488.8 -> 476.8 ms (-12.1 ms)`**, fold **`989.0 -> 977.9 ms (-11.1 ms, -1.1%)`** (dRMSD `0.0222 A`).
+  - **AlphaFold 3 `512`**: diff **`327.6 -> 317.5 ms (-10.1 ms)`**, fold **`878.6 -> 869.0 ms (-9.6 ms, -1.1%)`**.
+  - **AlphaFold 3 `1,024`**: diff `602.7 -> 597.0 ms (-5.8 ms)`, fold `3509.0 -> 3505.4 ms (-3.6 ms)`.
+  - **Boltz-2 `5CAJ+MSA`**: diff `271.5 -> 267.8 ms (-3.7 ms)`, fold **`594.0 -> 589.9 ms (-4.1 ms, -0.7%)`** (dRMSD `0.1018 A`, pLDDT `95.08/95.09`).
+  - **Protenix-2 `5CAJ+MSA`**: diff `266.6 -> 263.0 ms (-3.6 ms)`, fold **`701.5 -> 698.0 ms (-3.5 ms, -0.5%)`** (dRMSD `0.0313 A`, pLDDT `94.97/94.97`).
+  - **Chai-1 `5CAJ+MSA`**: diff `157.8 -> 153.4 ms (-4.4 ms)`, fold **`489.1 -> 485.4 ms (-3.8 ms, -0.8%, 2.06x vs main)`** (pLDDT `93.73/93.73`).
+- **Gate & portability**: `af3/gate.py` passed 20/20 cold + 32/32 served (`0.0000 A`); updated 3 single-seed K-summation-order entries in `af3/gate-baseline.h100-pcie.json` (`protenix2-6mrr` RMSD improved `1.522->0.662 A`, `af3-glycan` pLDDT improved `44.98->45.74`, `opendde_v2-6mrr` `1.782->1.832 A` at identical pLDDT `86.82`/pTM `0.8301`). `sm_80` and `sm_75` compile clean.

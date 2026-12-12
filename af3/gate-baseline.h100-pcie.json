@@ -40,8 +40,8 @@
  },
  "af3-glycan": {
   "ligand": 0.019,
-  "plddt": 44.98,
-  "ptm": "0.4052",
+  "plddt": 45.74,
+  "ptm": "0.4145",
   "rmsd": null
  },
  "af3-kitchen-sink": {
@@ -94,12 +94,12 @@
  "opendde_v2-6mrr": {
   "plddt": 86.82,
   "ptm": "0.8301",
-  "rmsd": 1.782
+  "rmsd": 1.832
  },
  "protenix2-6mrr": {
-  "plddt": 87.83,
-  "ptm": "0.8817",
-  "rmsd": 1.522
+  "plddt": 87.8,
+  "ptm": "0.8814",
+  "rmsd": 0.662
  },
  "rosettafold3-6mrr": {
   "plddt": 81.45,
