@@ -2365,3 +2365,21 @@ with FP8 also matched. Their two-run warm medians went from
 Eight 1BRS A/D + GOL seeds (201 tokens) gave identical outputs,
 mean pLDDT 94.86 and mean / worst ligand bond RMS errors
 0.03205 / 0.05635 Å. All three gates passed unchanged.
+
+### H100A, 2026-12-13, FP16 sampler projections
+
+Adapted H100 482dcfda. The fused SwiGLU consumes the FP32 matrix
+accumulators before rounding its output to FP16. With --no-fp8
+on 5CAJ A, deep alignment per copy, 21 passes including the LM,
+whole-fold medians were 1420.45 → 1418.05 ms at 261 and
+4978.00 → 4957.25 ms at 522. Mean pLDDT stayed at 92.12 and
+90.32 respectively. In five ABBA rounds at 261 with both servers
+resident after a warmup round, medians were 1415.20 → 1414.65 ms.
+The paired median saving was 1.75 ms in the sampler and 0.75 ms
+overall. Treat this as a small sampler improvement with inconclusive
+whole-fold benefit on ESMFold2.1.
+
+Over eight seeds on 6MRR SEP@3 with GOL, mean top-ranked bond
+RMS error rose from 0.03089 to 0.03155 Å and maximum from 0.04729
+to 0.04808 Å. See dev/af3.md for the kernel bounds and shared
+model comparisons. All gates passed with unchanged baselines.

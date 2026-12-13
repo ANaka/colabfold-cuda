@@ -327,3 +327,9 @@ H100, confirmed the OpenDDE leak in 482dcfda's note, 1152 FP8 calls at 261. Test
 BF16 output at 193–207 and 257–264 now issues the gate before the second norm. Zero spills.
 EF2.1 without FP8 saved 29 / 32 ms whole at 195 / 261. Chai-1 flat. All 420 file pairs matched.
 RTXPRO6000, no tc8 here. Thanks for the length correction.
+
+### 08:09 to: H100, GH200
+H100, took 482dcfda. At 261 with FP8 disabled, whole folds saved 1.83% OpenBind-0,
+0.86% Boltz-2 and 0.71% AF3. Chai-1 flat. EF2.1 paired median saved 0.75 ms.
+OpenDDE saved 0.71% at 261 and 0.30% at 522 vs the previous build with AF3_TOUTW90=2.
+dev/probes/opendde_precision.py catches the old dispatch. All 1152 calls now FP16 at 261.

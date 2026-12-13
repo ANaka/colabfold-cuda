@@ -4536,3 +4536,121 @@ predictions (SE 0.00048) and +0.00119 Å across samples (SE
 small mean changes against main. The higher worst errors remain
 a limitation. All three gates passed unchanged. The Chai-1 probe
 at 522 gave 90.55 without FP8 and 90.53 with it.
+
+### H100A, 2026-12-13, fused FP16 diffusion projections and wide triangle precision
+
+Adapted H100 482dcfda. The persistent FP16 SwiGLU projection
+packs the weights once in groups of 32 output channels and uses
+one producer warpgroup and one consumer warpgroup. The gate and
+value products, and the extra product on Boltz-2, stay in registers
+until the activation is complete. This avoids a launch and both
+the write and read of the expanded projection. The intermediate
+now reaches the activation as FP32 accumulators, changing rounding.
+The stored result is FP16. FP16 query/key/value/gate and attention
+output projections are now available independently of FP8.
+
+**OpenDDE correction.** On this branch the earlier --no-fp8
+numbers for 384- and 512-channel wide triangle output could
+include FP8. At 261, CUPTI found 1152 calls of toutW90Fp8K<384>
+(178.85 ms) in the old OpenDDE profile. With the fix, the same
+1152 calls use toutW90F16K<384> (273.19 ms). The regression
+probe dev/probes/opendde_precision.py checks the observed kernel,
+rejecting the old profile even though mean pLDDT was almost
+unchanged. This is a dispatch check on this path. The arithmetic
+flag leaves the stored checkpoint format unchanged.
+
+Whole warm folds in ms on H100 PCIe with --no-fp8. A is 811bcb2b,
+B is this build. F is the previous build with AF3_TOUTW90=2
+for an isolated FP16 control on OpenDDE. Use F/B to measure its
+speed change at matched precision. A/B for OpenDDE includes the
+cost of correcting the flag. A/B/B/A order, each visit after a
+warmup. F was measured separately with three warm timings.
+Seed 0, 5CAJ A with its deep alignment per copy, 11 passes and
+five samples, 200 steps except 50 for RoseTTAFold3. Chai-1 uses
+second order and its fold timer excludes ESM. ESMFold2.1 runs
+21 passes, one sample, and includes the language model. The first
+time column is the diffusion portion alone.
+
+| Model | Tokens | Builds | Runs | Diffusion | Whole | Time saved |
+|---|---:|---|---:|---:|---:|---:|
+| af3 | 261 | A/B | 6 / 6 | 601.85 → 592.95 | 1173.25 → 1164.90 | 0.71% |
+| boltz2 | 261 | A/B | 6 / 6 | 656.40 → 639.15 | 1861.65 → 1845.55 | 0.86% |
+| chai1 | 261 | A/B | 6 / 6 | 784.75 → 788.40 | 2322.20 → 2326.20 | -0.17% |
+| chai1 | 522 | A/B | 4 / 4 | 1488.30 → 1468.75 | 7110.55 → 7097.20 | 0.19% |
+| ef2.1 | 261 | A/B | 6 / 6 | 129.35 → 126.15 | 1420.45 → 1418.05 | 0.17% |
+| ef2.1 | 522 | A/B | 4 / 4 | 169.25 → 165.40 | 4978.00 → 4957.25 | 0.42% |
+| openbind0 | 261 | A/B | 6 / 6 | 616.80 → 595.75 | 1188.70 → 1166.90 | 1.83% |
+| opendde | 261 | A/B | 6 / 6 | 969.05 → 940.80 | 3322.70 → 3372.15 | -1.49% |
+| opendde | 261 | F/B | 3 / 6 | 968.50 → 940.80 | 3396.30 → 3372.15 | 0.71% |
+| opendde | 522 | A/B | 4 / 4 | 2166.20 → 2099.60 | 11776.55 → 12025.30 | -2.11% |
+| opendde | 522 | F/B | 3 / 4 | 2165.30 → 2099.60 | 12061.10 → 12025.30 | 0.30% |
+| rosettafold3 | 261 | A/B | 6 / 6 | 147.35 → 146.50 | 762.00 → 761.00 | 0.13% |
+
+Accuracy, mean pLDDT across matching sample indices, first-chain
+Cα RMSD to the 5CAJ crystal and between builds, in Å. Values use
+seed 0. At 522 the repeated chain is a timing fixture with no
+assumption about the accuracy of the chain placement.
+
+| Model | Tokens | Control | pLDDT | Crystal RMSD | Between builds |
+|---|---:|---|---:|---:|---:|
+| af3 | 261 | A | 95.212 → 95.228 | 1.9988 → 1.999 | 0.0054 |
+| boltz2 | 261 | A | 95.192 → 95.192 | 1.8134 → 1.8125 | 0.0113 |
+| chai1 | 261 | A | 93.936 → 93.936 | 1.7114 → 1.7118 | 0.0039 |
+| ef2.1 | 261 | A | 92.12 → 92.12 | 1.7495 → 1.7505 | 0.0129 |
+| openbind0 | 261 | A | 91.646 → 91.646 | 1.9776 → 1.9773 | 0.0028 |
+| opendde | 261 | A | 96.38 → 96.378 | 1.9222 → 1.924 | 0.0139 |
+| opendde | 261 | F | 96.376 → 96.378 | 1.923 → 1.924 | 0.0034 |
+| rosettafold3 | 261 | A | 87.452 → 87.452 | 1.7916 → 1.7924 | 0.0057 |
+| chai1 | 522 | A | 90.55 → 90.55 | 1.8551 → 1.8544 | 0.0091 |
+| ef2.1 | 522 | A | 90.32 → 90.32 | 1.6776 → 1.6751 | 0.0167 |
+| opendde | 522 | A | 91.32 → 91.374 | 1.904 → 1.8934 | 0.0816 |
+| opendde | 522 | F | 91.374 → 91.374 | 1.8933 → 1.8934 | 0.0063 |
+
+Top-ranked ligand bond RMS error in Å from af3/bonds.py, eight
+seeds, A/B. The AF3-port checks use 5CAJ with ATP (33 bonds).
+ESMFold2.1 uses 6MRR SEP@3 with GOL (five bonds). The OpenDDE
+comparison includes the precision correction.
+
+| Model | Mean | Worst | Top mean pLDDT |
+|---|---:|---:|---:|
+| Chai-1 | 0.04473 → 0.04476 | 0.05470 → 0.05471 | 93.665 → 93.665 |
+| OpenDDE | 0.04743 → 0.04686 | 0.05328 → 0.05137 | 94.434 → 94.436 |
+| Boltz-2 | 0.04796 → 0.04790 | 0.05138 → 0.05158 | 95.299 → 95.305 |
+| ESMFold2.1 | 0.03089 → 0.03155 | 0.04729 → 0.04808 | 82.576 → 82.575 |
+
+CUPTI, µs per launch at 261 unless marked. SOL takes the
+maximum of 371.6 T half MAC/s, HBM read/write 1.949/1.986 TB/s,
+L2 at 78 GB/s per SM over 114 SMs, and 2.07 µs to launch.
+HBM counts inputs, weights and outputs once. L2 counts the
+inputs per output column tile and weights per row tile. The
+wide triangle output reads the product and gate at padded
+stride, reads and writes the pair, and reloads the weight for
+each 64-position tile. SwiGLU uses 64×64 output tiles with
+two or three 768-wide projections, 1536 hidden channels. Tensor
+work includes padded tiles. The AF3-port token GEMMs use
+the five samples together, rounded up to 16 rows. Kernel times
+can include overlap with other work.
+
+| Model | Kernel | Calls | Tensor | HBM | L2 | Measured | Ratio |
+|---|---|---:|---:|---:|---:|---:|---:|
+| ef2.1 | SwiGLU 2 | 1608 | 2.03 | 3.03 | 3.83 | 9.02 | 2.36× |
+| ef2.1 | QKVG | 1608 | 1.73 | 3.43 | 3.41 | 6.80 | 1.98× |
+| ef2.1 | Output | 1608 | 0.51 | 1.01 | 1.25 | 5.07 | 2.45× |
+| opendde | Wide | 1152 | 33.14 | 107.64 | 66.95 | 237.14 | 2.20× |
+| opendde | SwiGLU 2 | 4800 | 8.53 | 5.48 | 17.04 | 34.72 | 2.04× |
+| chai1 | SwiGLU 2 | 6368 | 8.53 | 5.48 | 17.04 | 43.27 | 2.54× |
+| chai1 522 | SwiGLU 2 | 6368 | 16.66 | 8.55 | 33.54 | 51.33 | 1.53× |
+| af3 | SwiGLU 2 | 4800 | 8.53 | 5.48 | 17.04 | 20.93 | 1.23× |
+| af3 | Output | 4800 | 2.13 | 2.65 | 3.87 | 8.07 | 2.08× |
+| boltz2 | SwiGLU 3 | 4800 | 12.80 | 6.69 | 22.61 | 27.48 | 1.22× |
+| boltz2 | Output | 4800 | 2.13 | 2.65 | 3.87 | 7.87 | 2.03× |
+| rosettafold3 | SwiGLU 2 | 1200 | 8.53 | 5.48 | 17.04 | 41.33 | 2.43× |
+| rosettafold3 | Output | 1200 | 2.13 | 2.65 | 3.87 | 9.55 | 2.46× |
+| openbind0 | SwiGLU 2 | 4800 | 8.53 | 5.48 | 17.04 | 20.65 | 1.21× |
+| openbind0 | Output | 4800 | 2.13 | 2.65 | 3.87 | 7.97 | 2.06× |
+
+The C++ pin check and AF3, AF2 and EF2 gates passed without
+baseline changes. The Chai-1 probe at 522 gave 90.55 with
+--no-fp8 and 90.53 with default arithmetic. This local repeated
+chain does not cover the original reported inputs. The OpenDDE
+precision probe passed on this build and rejected the old profile.

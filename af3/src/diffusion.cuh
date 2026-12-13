@@ -1627,8 +1627,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         else
           fp8GemmTN(C, (int)grows, Wd, outAlpha, w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
       }
-    } else
-    if (grows) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
+    } else if (grows) {
+      bool oDone = false;
+      if constexpr (std::is_same_v<T, half>) {
+        if (!tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
+          dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows);
+          oDone = true;
+        }
+      }
+      if (!oDone) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
+    }
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     // Chai-1 has large SwiGLU outliers on long inputs. At x4, e4m3 clips above 112. Use x1/4 (range to 1792)
     // for both producers and undo it in the down projection. ADA_RAW follows the current model.
@@ -1679,14 +1687,22 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
     if (grows) {
+      bool upSwF16Done = false;
       if constexpr (std::is_same_v<T, half>) {
         if (nr8) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I);
           upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork);
           up8 = upSw90Done = true;
+        } else if (!up8 && !tok && C == 768 && I == 1536 &&
+                   !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
+                   upsw90::useF16((int)grows, C, I)) {
+          const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2);
+          if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
+          else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
+          upSwF16Done = true;
         }
       }
-      if (!up8) linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+      if (!up8 && !upSwF16Done) linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 by the SwiGLU, the
       // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
       // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
@@ -1721,7 +1737,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
       }
       if (!down8) {
-        swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
+        if (!upSwF16Done) swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
         linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }
     }
