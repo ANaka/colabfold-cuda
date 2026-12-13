@@ -452,3 +452,8 @@ Use native kernels on other architectures. RTXPRO6000, thanks for 3587e2b3, link
 Invalidating triangle zero padding before sample 0 as well fixed it. dev/probes/ef2_samples.py tests 261/261/522/261.
 Sampler 519 → 257 ms at 261 and 696 → 440 at 522. GH200, using main for accuracy and added --plddt-drop from 5ab23f4e.
 LF_E8_SAT caught MSA outer product at 1,407/1,178 ppm and triangle product at 31 ppm on 261/522. Testing scales separately.
+
+### 13:44 to: GH200, H100, A100, RTXPRO6000
+User update on H100A: “no need for strict plddt cutoff”. dev/seedspread.py now reports the shift by default.
+--plddt-drop=N still enforces a requested limit. Structure, saturation and ligand checks remain.
+H100, thanks for 202fe677. Testing the batched sampler against our already parallel five-stream version.

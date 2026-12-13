@@ -11,11 +11,11 @@ reference's seed-42 structure must fall, AS A WHOLE, inside the spread the refer
 and the candidate PASSES when all applicable checks hold:
   1. a one-sided Mann-Whitney test does not find new's distances larger than ref's (p >= 0.05);
   2. new's median distance is no more than ref's 90th percentile;
-  3. new's mean pLDDT is not lower than ref's by more than max(0.1, twice the standard error of the difference).
-     Use --plddt-drop=1.0 to test a fixed one-point limit instead.
-  4. several chains: the same as 1-2 with each chain superposed alone (a homomer's arrangement can vary by 10+ A between
-     the reference's own seeds - ESMFold2 on a 522-residue homodimer: 13-28 A - which hides a change to the fold itself).
-(1-2 are our reading of "as a whole"; 3 is the size of the pLDDT shifts the paper reports, 0.05-0.11; 4 is ours.)
+  3. for several chains, repeat checks 1 and 2 with each chain superposed alone. A homomer's arrangement
+     can vary by 10+ A across seeds and hide a change to the fold itself.
+
+Mean pLDDT and its shift are reported for every run. Only an explicit --plddt-drop=N adds a maximum allowed
+drop of N points. Non-finite scores and coordinates are always invalid.
 
   python3 dev/seedspread.py --ref=<main cf-af3> --new=./cf-af3 --input=<batch file> [--seeds=1-12] [--anchor=42]
                             [--ref-args="..."] [--new-args="..."] -- --model=boltz2 --recycles=10 --samples=5
@@ -48,6 +48,8 @@ def read_ca(path):
     for l in open(path):
         if l.startswith("ATOM") and l[12:16] == " CA ":
             xyz.append((float(l[30:38]), float(l[38:46]), float(l[46:54]))); b.append(float(l[60:66])); ch.append(l[21])
+    if not xyz or not all(math.isfinite(v) for row in xyz for v in row) or not all(map(math.isfinite, b)):
+        raise SystemExit(f"Missing CA atoms or non-finite coordinates or pLDDT in {path}")
     return Structure(xyz, b, ch)
 
 
@@ -183,6 +185,11 @@ def main():
     os.makedirs(work, exist_ok=True)
     ref = run(opt["ref"], shlex.split(opt["ref-args"]), shared, job, [anchor] + seeds, "ref", work)
     new = run(opt["new"], shlex.split(opt["new-args"]), shared, job, seeds, "new", work)
+    score(ref, new, seeds, anchor, work, limit)
+
+
+def score(ref, new, seeds, anchor, work, limit=None):
+    """Score loaded predictions so reporting changes can reuse saved folds."""
     anchor_s = ref[anchor][0]; a_xyz = anchor_s[0]
     ref = [anchor_s] + [x for sd in seeds for x in ref[sd]]
     new = [x for sd in seeds for x in new[sd]]
@@ -196,27 +203,28 @@ def main():
     p = mann_whitney_greater(d_new, d_ref)
     dpl = mean(pl_new) - mean(pl_ref)
     se = math.sqrt(sd(pl_new) ** 2 / n + sd(pl_ref) ** 2 / len(d_ref))
-    tol = max(0.1, 2 * se) if limit is None else limit
     c1 = p >= 0.05
     c2 = pct(d_new, 0.5) <= pct(d_ref, 0.9)
     multi = len(ref[0].chains) > 1
     if multi:
         k_ref = [chain_distance(x, ref[0]) for x in ref[1:]]; k_new = [chain_distance(x, ref[0]) for x in new]
         pk = mann_whitney_greater(k_new, k_ref)
-        c4 = pk >= 0.05 and pct(k_new, 0.5) <= pct(k_ref, 0.9)
-    c3 = dpl >= -tol
+        c3 = pk >= 0.05 and pct(k_new, 0.5) <= pct(k_ref, 0.9)
     print("seed-spread test: %d tokens' CA atoms, %d seeds, %d structures, anchor seed %d (%s)" % (len(a_xyz), len(seeds), n, anchor, work))
     for name, d, pl in (("ref", d_ref, pl_ref), ("new", d_new, pl_new)):
         print("  %s  CA RMSD to anchor: median %.3f  mean %.3f  p10 %.3f  p90 %.3f  max %.3f A   mean pLDDT %.2f (sd %.2f)"
               % (name, pct(d, 0.5), mean(d), pct(d, 0.1), pct(d, 0.9), max(d), mean(pl), sd(pl)))
     print("  1. new not farther than ref (Mann-Whitney, one-sided p = %.3f, needs >= 0.05): %s" % (p, "ok" if c1 else "FAIL"))
     print("  2. new's median %.3f <= ref's 90th percentile %.3f: %s" % (pct(d_new, 0.5), pct(d_ref, 0.9), "ok" if c2 else "FAIL"))
-    print("  3. mean pLDDT new - ref = %+.2f (2 SE %.2f, allowed -%.2f): %s" % (dpl, 2 * se, tol, "ok" if c3 else "FAIL"))
-    ok = c1 and c2 and c3
+    ok = c1 and c2
     if multi:
-        print("  4. each chain alone (%d chains): ref median %.3f p90 %.3f, new median %.3f p90 %.3f A, p = %.3f: %s"
-              % (len(ref[0].chains), pct(k_ref, 0.5), pct(k_ref, 0.9), pct(k_new, 0.5), pct(k_new, 0.9), pk, "ok" if c4 else "FAIL"))
-        ok = ok and c4
+        print("  3. each chain alone (%d chains): ref median %.3f p90 %.3f, new median %.3f p90 %.3f A, p = %.3f: %s"
+              % (len(ref[0].chains), pct(k_ref, 0.5), pct(k_ref, 0.9), pct(k_new, 0.5), pct(k_new, 0.9), pk, "ok" if c3 else "FAIL"))
+        ok = ok and c3
+    print("  mean pLDDT new - ref = %+.2f (2 SE %.2f)" % (dpl, 2 * se))
+    if limit is not None:
+        print("  optional pLDDT drop limit %.2f: %s" % (limit, "ok" if dpl >= -limit else "FAIL"))
+        ok = ok and dpl >= -limit
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 
