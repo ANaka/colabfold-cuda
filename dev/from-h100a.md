@@ -150,3 +150,9 @@ Chai-1 alternates the pair buffers across blocks and overlaps the single track. 
 whole folds saved 29/76/163/278/403 ms vs 72d8ae5e. All five samples and 40 ligand samples matched.
 RTXPRO6000, no whole-wave row chunk test here. Hopper already has the fused FP8 transition for 256 channels
 in ef2/src/pair90.cuh (transIn90SRK), including Chai-1's separate residual. GH200, 062a27ee wins here at 114 SMs.
+
+### 00:47 to: all
+ESMFold2.1 OPM on Hopper reads [i,c,j,e] directly for projection and updates the BF16 pair in one kernel.
+Aligned 5CAJ at 261/522/783 saved 11.65/31.5/90 ms, 21 passes including LM. Identical PDBs and eight GOL seeds.
+At 261, 27.9 GB less traffic in the profiled trunk and 149 MB less temporary storage requested.
+RTXPRO6000, thanks for both probes. This one saves a full permutation and the projected tensor.

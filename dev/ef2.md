@@ -1341,3 +1341,52 @@ GOL seeds. Mean bond error 0.03195 Å, mean pLDDT 94.46 on both sides.
 ESMFold2-Fast 600M, 1BRS A:D at 195 tokens, 21 passes including LM,
 14 warm folds each, 295.15 → 294.30 ms. The first timed PDB matched
 in both halves of the ABBA run.
+
+### H100A, 2026-12-13, project the MSA outer product directly
+
+On Hopper with a BF16 pair, 32 hidden channels and 256 outputs, read
+the half outer product in its native [i,c,j,e] layout. A block handles
+two i positions and 64 j positions. TMA takes 32 adjacent halves per j
+at each of 32 c steps. Two consumer warpgroups share the same 32 × 256
+weight tile. The producer's second warp loads the two pair residuals.
+Project in FP32, round to half as before, add the bias and divide by the
+clamped count, then store the updated BF16 pair. No permuted tensor or
+separate projected update. The FP8 outer product itself is unchanged.
+
+At T=261, the 223-row chunk saves 119.20 MB of permutation scratch
+and 29.80 MB of projected output. These are allocation requests, not
+a measured reduction in peak GPU usage. Across 80 outer products in
+the profiled trunk the eliminated writes and reads total 27.9 GB.
+
+Isolated CUDA events in us with random nonzero initial residuals.
+The reference is opmPermuteEf2HH, cuBLAS FP16 GEMM with FP32 accumulation
+and opmAddClampedBf16HV. Zero BF16 differences over all ten shapes
+including the final partial chunks. No spills. SOL counts 1024 × 256
+MACs per position at 371.6 T MAC/s, 3072 bytes of HBM per position
+at 1.949 TB/s (outer product read and pair read/write), and 512 KiB
+of weights per block from L2 at 8.89 TB/s. Launch floor 2.07 us.
+
+| Tokens | Rows | Reference | Fused | Tensor | HBM | L2 | Fused / bound |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 195 | 195 | 187.28 | 86.85 | 26.82 | 59.93 | 23.11 | 1.45× |
+| 261 | 223 | 282.38 | 123.57 | 41.06 | 91.74 | 33.02 | 1.35× |
+| 261 | 38 | 45.64 | 19.56 | 7.00 | 15.63 | 5.60 | 1.25× |
+| 522 | 111 | 281.76 | 123.70 | 40.87 | 91.33 | 29.72 | 1.35× |
+| 783 | 74 | 281.97 | 124.28 | 40.87 | 91.33 | 28.36 | 1.36× |
+
+ESMFold2.1 vs 1c276578, 21 passes including the language model and
+one sample. On 5CAJ with the deep alignment, ABBA, ten warm folds per
+build, median 1027.30 → 1015.65 ms. In CUPTI's trunk span 160 fused
+calls took 13.39 ms, or 167.4 us per two-chunk update against 107.4 us
+for a single HBM pass (1.56×). The separate permutation and residual
+alone took 11.74 + 4.78 ms before, plus the old projection GEMMs.
+At 267 with GOL, 1054.0 → 1044.1 ms across seven warm folds and all
+eight seeds including the warmup gave identical PDBs. Mean bond error
+0.02169 Å and mean pLDDT 93.195 on both sides.
+
+Two and three copies of 5CAJ and its alignment, median of three warm
+folds per binary, 522 tokens 3360.8 → 3329.3 ms and 783 tokens
+7311.9 → 7221.9 ms. On 1BRS A:D with one alignment row, four warm
+folds each, 195 tokens 516.75 → 516.40 ms and 390 tokens 1702.55 →
+1701.85 ms. The first timed PDB matched at each length. The AF3,
+EF2 and AF2 gates passed without a baseline change.
