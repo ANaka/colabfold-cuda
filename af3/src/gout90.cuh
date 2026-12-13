@@ -24,7 +24,7 @@ __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Param
 #if LF_GIN90
   using namespace tr90;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint8_t* sW = smem + W_O;
   float* sOb = reinterpret_cast<float*>(smem + OB_O);
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + BAR_O);       // [warpgroup][stage]

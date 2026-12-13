@@ -21,7 +21,7 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
 #if LF_GIN90
   using namespace tr90;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint8_t* sW = smem + W_O;
   float* sG = reinterpret_cast<float*>(smem + GB_O);
   float* sB = sG + lnh90::C;

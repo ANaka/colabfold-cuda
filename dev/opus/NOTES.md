@@ -258,3 +258,10 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   - fold A/B (2 pairs): trunk 486.2 -> 484.1 ms (noise-level; per-kernel numbers are firm). Other sites: gout90K,
     goutTrans90K, tout90 (CS2R zeroing 1.6%), gin90 (MOV 1.7%) - not on this fold's hot path or small.
 - Rule for this card: under the cap, count INSTRUCTIONS (and bytes). ~1 nJ a warp-instruction in tin90 (3.6M fewer = -10 us).
+- **TAKEN: the 1 KB-aligned shared-memory pointer kept in the shared address space** (9 files, 12 kernels). `smem =
+  (uint8_t*)(((uintptr_t)smem_raw + 1023) & ~1023)` loses the address space through the integer, so every plain C++ access
+  through it compiled to a GENERIC LD.E / ST.E (with a 64-bit memory descriptor R2UR'd into a fresh uniform pair for each,
+  and in tok90 a local spill). `smem_raw + ((1024 - (cvta(smem_raw) & 1023)) & 1023)` is the same address and stays LDS/STS.
+  Byte-identical. Per call: tok90 3.29 -> 3.05 M instructions, 17.1 -> 16.2 us (x 4,800 a fold); trans90 83.8 -> 81.5 us;
+  gin90 -5.6% instructions; tin90 / toutg / goutg level. Fold, 2 pairs: trunk 484.3 -> 480.8, diffusion 527.3 -> 525.7,
+  total 1049.9 -> 1046.4 ms.

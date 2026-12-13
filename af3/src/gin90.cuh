@@ -88,7 +88,7 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
   using L = Lay<RW, NB, K8, Q8>;
   constexpr int BM = L::BM, NTHR = L::NTHR, XS = L::XS, WS = L::WS, X_B = L::X_B, W_B = L::W_B, YS_B = L::YS_B, YS_WG = L::YS_WG;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint8_t* sX = smem;                 // [2 slabs][BM rows][128 B] f16, swizzled rows
   uint8_t* sW = sX + X_B;             // [2 k-chunks][128 NB n][128 B]
   uint8_t* sWb = sW + W_B;            // [2 k-chunks][16 n][128 B]
