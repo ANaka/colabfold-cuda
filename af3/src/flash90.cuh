@@ -693,10 +693,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               if (g1 >= heads && heads * rg4 >= g1) {
                 using LL = RBLay<4, 3, 32, true, false, true, true, false, 13>;
                 static_assert(LL::BYTES <= 232448, "flash90 RB long smem");
-                auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, false, false, 13>;
-                static LF_TLS bool ready = false;
-                if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
-                kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
+                auto launch = [&](auto shortKeys) {
+                  constexpr bool tail = decltype(shortKeys)::value;
+                  auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, false, tail, 13>;
+                  static LF_TLS bool ready = false;
+                  if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
+                  kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
+                };
+                if (sms == 114 && (n - 1) % BK < 16) launch(std::true_type{});
+                else launch(std::false_type{});
                 continue;
               }
             }
@@ -923,10 +928,14 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
         if (g1 >= heads && heads * rg4 >= g1) {
           using LL = RBLay<4, 3, 32, true, false, true, true, true, 13>;
           static_assert(LL::BYTES <= 232448, "flash90 RB long gated smem");
-          auto kernel = flash90K<4, 3, uint8_t, 1, 32, true, false, true, true, true, true, false, 13>;
-          static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
-          kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
+          auto launch = [&](auto shortKeys) {
+            constexpr bool tail = decltype(shortKeys)::value;
+            auto kernel = flash90K<4, 3, uint8_t, 1, 32, true, false, true, true, true, true, tail, 13>;
+            static LF_TLS bool ready = false;
+            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
+            kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
+          };
+          if (useShort) launch(std::true_type{}); else launch(std::false_type{});
           continue;
         }
       }

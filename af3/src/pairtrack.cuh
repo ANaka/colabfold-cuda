@@ -1503,14 +1503,14 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   }
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use8(C, I, rows)) {
     // Hopper, a bf16 wide pair with FP8 on: LN->e4m3 + persistent ping-pong wgmma m64n256k32 SwiGLU.
-    // Default writes e4m3 gated at x2 (max +-224, no clipping) -> fp8GemmTN; AF3_GLU90_DOWN8=0 keeps bf16 down-projection.
+    // Keep the 384-channel gated activation in BF16. Other widths default to E4M3 at x2.
     using B16 = __nv_bfloat16;
     // Align only the chunk limit. TMA masks the final partial tile, so a
     // short last tile can share its launch and down projection with the body.
     const size_t rowsPer = std::max<size_t>(glu90::BM, ((size_t)1 << 29) / I / glu90::BM * glu90::BM);
     const size_t chunk = std::min(rowsPer, rows);
     uint8_t* x8 = scratch<uint8_t>("tr.x8", chunk * C);
-    if (glu90::down8On()) {
+    if (glu90::down8On(C)) {
       uint8_t* gated8 = scratch<uint8_t>("tr.gated8", chunk * I);
       for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
         size_t r = std::min(rowsPer, rows - r0);

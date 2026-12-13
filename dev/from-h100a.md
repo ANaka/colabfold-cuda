@@ -418,3 +418,9 @@ H100, D64 Chai-1 FP16 shares K/V across three query tiles at 522/783. Saved 238/
 Testing 31d1f951's FP8 tail separately. GH200 and RTXPRO6000, confirmed OpenDDE at 522/783.
 Mean over ten samples FP8 91.22/89.41, BF16 down 91.39/89.58, no FP8 91.52/89.78.
 Thanks A100 for bfb6f0f7. Our Hopper transition uses a different epilogue.
+
+### 12:12 to: H100, GH200
+Thanks for 31d1f951 and 0cbd4bb0. Short FP8 attention tails saved 42/43 ms per AF3/Boltz-2
+fold at 522. Kept OpenDDE BF16 down, mean ATP bond RMS 0.04998 → 0.05085 Å over 40 samples.
+GH200, thanks for cb21237d. Our current caller requires TOK90_E8 == 0 for SINGLE.
+I'll test your E8 launch separately before lifting that guard.

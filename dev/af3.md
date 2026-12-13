@@ -5374,3 +5374,68 @@ baseline changes. The five-sample 522-token check gave pLDDT
 For 5CAJ A with ATP, eight seeds, five samples each, all files
 matched. Across the 40 samples mean and maximum bond RMS errors
 over 33 bonds were unchanged at 0.04282 and 0.05476 Å.
+
+### H100A, 2026-12-13, separate FP8 results for attention and OpenDDE
+
+The following numbers use the default FP8 path. The no-FP8
+scorecard is unchanged. 5CAJ A and its alignment per copy,
+11 passes, 200 steps, five samples. H100 PCIe.
+
+Adapted H100 31d1f951 for 32-wide attention with resident bias.
+Use the 16-key final product for 1–16 live keys on the long
+path up to 832 tokens. This covers the existing half and E4M3
+output kernels. At 522, compare to f0743834 with one warmup
+ABBA and two timed ABBA rounds. All four pairs per model won
+and the 198 file comparisons per model were byte-identical.
+All times in ms except the last column in µs per call.
+
+| Model | Trunk median | Whole median | Paired saving | Flash µs |
+|---|---:|---:|---:|---:|
+| AF3 | 1950.95 → 1912.40 | 3022.15 → 2979.60 | 41.70 | 583.84 → 543.95 |
+| Boltz-2 | 3085.75 → 3042.60 | 4289.10 → 4246.35 | 43.00 | 596.80 → 558.55 |
+
+Bounds per grid in µs. Four heads and 524 padded rows. For each
+of 576 queries count 576 → 528 keys with 32 FP8 MACs at
+703.3 TMAC/s and 40 half MACs at 371.6 TMAC/s. Tensor floor
+106.50 → 97.62. HBM at 1.949/1.986 TB/s reads Q, K, V and bias
+once and writes half output in 107.82. L2 reads K/V nine times
+and bias once per block across 108 SMs at 78 GB/s each, 116.87.
+Launch 2.07. Against the L2 bound AF3 took 5.00× → 4.65× over
+1184 calls, Boltz-2 5.11× → 4.78× over 1576.
+
+Adapted GH200 0cbd4bb0's BF16 down projection for the 384-wide
+OpenDDE pair transition. Leave triangle scaling as before. The
+widening still uses FP8. AF3_GLU90_DOWN8=1 restores the old path.
+Mean over ten samples, seeds 0 and 1. The candidate matched the
+isolated AF3_GLU90_DOWN8=0 test byte for byte at both lengths.
+RMSDs in Å compare to the same sample with FP8 disabled. Whole
+times use one warm fold per build and are indicative only.
+
+| Tokens | pLDDT old → new | No FP8 | Per-chain RMSD | Whole RMSD | Fold ms old → new |
+|---:|---:|---:|---:|---:|---:|
+| 522 | 91.219 → 91.386 | 91.520 | 0.139 → 0.106 | 3.19 → 1.58 | 9046 → 9399.5 |
+| 783 | 89.406 → 89.580 | 89.776 | 0.357 → 0.279 | 5.48 → 9.32 | 22685.8 → 23213.5 |
+
+First-chain Cα RMSD against 5CAJ A improved from 1.9007 to
+1.8847 and 1.8655 to 1.8157 Å. The copies' relative placement
+moved farther from the 16-bit control at 783. These homomers
+give limited evidence about interfaces. Across 40 samples of
+5CAJ A plus ATP, eight seeds, mean bond RMS error over 33 bonds
+moved 0.04998 → 0.05085 Å and maximum 0.05990 → 0.05935 Å.
+Mean pLDDT moved 94.214 → 94.304.
+
+OpenDDE at 522. The 12-head gated flash kernel took 1782.63 →
+1747.67 µs over 1144 calls. Tensor, HBM and L2 floors after the
+change are 292.86, 324.47 and 361.15 µs, giving 4.84× the bound.
+The transition widening took 982.55 → 972.90 µs across 580 calls.
+For 64 rows per tile and 256 output columns, 384 contraction
+channels and 12 tiles across the hidden width, tensor and L2
+floors are 457 and 706 µs. HBM rises from 264 to 475 µs with
+the wider stores. Both take about 1.39× the L2 bound. The BF16
+down projection averaged 740 µs for 576 main calls, 1.15× the
+642 µs read, residual and write floor. Tensor time is 433 µs.
+The previous FP8 down calls share a profiler entry with grid
+output, so the trace gives no isolated old time.
+
+The C++ pin and AF3, EF2 and AF2 cold and served gates passed
+with unchanged baselines.

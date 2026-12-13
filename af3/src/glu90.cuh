@@ -604,9 +604,11 @@ inline bool use8(int C, int I, size_t rows) {
   static const bool on = fp8TriHopper() && !(getenv("AF3_GLU90_FP8") && !atoi(getenv("AF3_GLU90_FP8")));
   return on && (C == 256 || C == 384 || C == 512) && I % HN == 0 && rows >= 16384;
 }
-inline bool down8On() {
-  static const bool on = !(getenv("AF3_GLU90_DOWN8") && !atoi(getenv("AF3_GLU90_DOWN8")));
-  return on;
+// Keep OpenDDE's gated activation in BF16. FP8 loses confidence on long inputs.
+// AF3_GLU90_DOWN8=0 or 1 overrides this for comparisons.
+inline bool down8On(int C) {
+  static const int forced = getenv("AF3_GLU90_DOWN8") ? atoi(getenv("AF3_GLU90_DOWN8")) : -1;
+  return forced >= 0 ? forced != 0 : C != 384;
 }
 
 struct Packed8 { uint8_t* w1; uint8_t* w2; float s1; float s2; };
