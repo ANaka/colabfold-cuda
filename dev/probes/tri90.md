@@ -1,0 +1,56 @@
+# Fast kernel comparisons on Hopper
+
+The first version is in H100A commit `9f0ded6e`. For just the runner,
+copy `dev/probes/tri90.py` and `dev/probes/tri90.cpp` together into
+the same directory in your checkout. Run from the repo root with nvcc
+on PATH. The probe targets sm_90a and the CUDA driver API.
+
+1. Edit a device function in the production header. Leave the baseline
+   committed. Use `input` for the BF16 triangle projection, `input8`
+   for the split FP8 projection or `fusion` for FP16 output plus transition.
+2. Run the comparison on an idle GPU. With a busy GPU, compile first
+   using the second command and run the first when the card is free.
+
+```sh
+python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
+python3 dev/probes/tri90.py fusion --against HEAD --build-only
+```
+
+3. Read the reference time first, then the candidate time and their
+   ratio. Above 1 means faster. Check register spills in the build
+   output. Repeat a comparison before trusting a small difference.
+   An unchanged input kernel at 522 measured 0.999× against itself.
+4. Keep building and measuring just the changed specialization until
+   it merits a whole-fold test. Confirm with real inputs at the protocol
+   settings and check outputs and gates before shipping.
+
+`--against` also accepts a git revision or another worktree. Use
+`--root /path/to/candidate` to test an uncommitted candidate elsewhere.
+Both sources must have compatible parameter structs. After warmup, the
+runner alternates order over ten groups of eight launches per variant
+using CUDA events. It reports the median per launch. In-place inputs
+are restored before each group.
+
+## Porting the workflow
+
+* In `sources()`, extract the device helpers and kernel from production
+  headers by name. Add one explicit instantiation to `TARGETS`. Build
+  one cubin with nvcc and export the launch parameters through `config`.
+* In the C++ driver, mirror production buffer sizes, strides, swizzles,
+  grid and launch arguments. The runner bypasses dispatch. Update it
+  when changing layouts. Copy the model's math flags too.
+* The runner compiles separately with g++. Cache keys include source,
+  flags and compiler versions. Clear `$XDG_CACHE_HOME/localfold/tri90`
+  (default `~/.cache/localfold/tri90`) after changing toolkit headers
+  in place. A device-only edit should leave the host executable cached.
+* Recalibrate the hardware floors and tile counts for your GPU.
+  The current constants are for the 114-SM H100 PCIe. On A100 and
+  RTX PRO 6000, use native kernels and architecture flags. The CUDA
+  driver and cache pattern transfer. See also RTX PRO 6000 commit
+  `3587e2b3` for a flash8 probe with an output checksum.
+
+On H100A, a fusion edit compiled in 1.53 s. The two-length comparison
+took 3.05 s including compilation and 1.50 s cached. A separate
+Chai-1 pilot using the same workflow compiled the 16-bit grid projection
+in 0.83 s. Synthetic input timing can be optimistic. The probe alone
+does not establish model accuracy or end-to-end speedup.
