@@ -5850,3 +5850,66 @@ both modes. Zero hits over 645,732,808,704 monitored bytes and
 no monitored FP8 activity with --no-fp8. Earlier AF3-family
 ceiling concerns remain separate. C++ pin, AF3, EF2 and AF2
 gates passed.
+
+### H100A, 2026-12-13, one attention product for the values and the row sums
+
+For D=32 the 64-byte swizzle puts the 32 columns of V in one
+block of the N-major operand. A 40-column WGMMA reads one more
+block for the final eight columns. Use the leading dimension
+field of the descriptor to point that block at the shared ones
+already present. Each 16-key step advances the start address by
+1,024 bytes and decreases the offset by the same amount. The
+tensor cores accumulate the same value and row sum fragments in
+the original order. No change to softmax, TMA boxes, shared memory
+usage or precision. One fewer matrix instruction per 16 keys.
+
+The first version constructed a full descriptor every step.
+At 522 this took 384.88 → 397.24 µs on half output and 408.24
+→ 429.97 µs with gating. Three follow-ups. Combine the two
+16-byte address fields as a single 32-bit increment, then try
+alternating between two halves of the shared ones to simplify
+the offset, then generate the base fields with one multiply.
+For half output at 522 these gave 1.055×, 1.045× and 1.063×.
+At 783 the same trials gave 1.053×, 1.055× and 1.058×. Keep
+the first increment. Gated 522 lost on all three, so leave
+gated output alone.
+
+Selected ungated resident single-query cases on 114 SMs with
+Q8/K8. Through 512 tokens only the short final key tile uses
+this. From 513 through 832 both key widths do. The flash8-full
+probe measures the 17–64 live key case in isolation. All 42
+comparisons to f42fc9d3 matched byte for byte and improved in
+the standalone test, 21 lengths with ordinary and rising bias.
+Synthetic timings in µs for ordinary bias. Launch floor 2.07 µs.
+
+| Tokens | Tensor | HBM | L2 | Control | Joined | Joined / floor |
+|---:|---:|---:|---:|---:|---:|---:|
+| 261 | 14.1 | 27.0 | 16.8 | 69.90 | 68.39 | 2.54× |
+| 390 | 43.0 | 60.2 | 49.8 | 183.49 | 176.48 | 2.93× |
+| 522 | 97.6 | 107.8 | 116.9 | 390.04 | 377.05 | 3.23× |
+| 600 | 150.5 | 142.5 | 167.5 | 646.73 | 596.79 | 3.56× |
+| 783 | 313.3 | 242.6 | 388.3 | 1278.48 | 1195.90 | 3.08× |
+| 812 | 344.3 | 260.9 | 417.5 | 1515.57 | 1372.62 | 3.29× |
+
+One warm ABBA group, two timed ABBA groups at seed 0 against
+f42fc9d3. One complex, 11 passes, five samples, 200 steps except
+50 for RoseTTAFold3. Use 5CAJ A once at 261 and twice at 522.
+For 600 use three copies of the first 200 aligned positions,
+cutting each MSA row after its 200th match column. This exercises
+the 64-key final product. All times in ms. Savings are medians
+of paired differences, wins count whole calls.
+
+| Model | Tokens | Trunk | Saving | Whole call | Saving | Wins |
+|---|---:|---:|---:|---:|---:|---:|
+| AF3 | 261 | 461.10 → 457.15 | 3.80 | 982.50 → 978.95 | 4.25 | 4/4 |
+| AF3 | 522 | 1861.30 → 1841.70 | 18.80 | 2884.45 → 2865.25 | 18.25 | 4/4 |
+| AF3 | 600 | 2546.85 → 2508.45 | 38.75 | 3770.75 → 3729.70 | 36.25 | 4/4 |
+| Boltz-2 | 522 | 3008.45 → 2981.70 | 23.50 | 4183.45 → 4157.80 | 22.45 | 4/4 |
+| OpenBind-0 | 522 | 1900.25 → 1878.95 | 20.85 | 2942.70 → 2921.95 | 20.95 | 4/4 |
+| RoseTTAFold3 | 522 | 2006.20 → 1986.65 | 19.55 | 2381.85 → 2364.60 | 17.25 | 4/4 |
+
+All 1,188 PDB and confidence file comparisons matched. On the
+267-token GOL test 144 files matched the saved control across
+eight seeds with five samples each. Bond RMS mean, median and
+max were 0.02997, 0.02898 and 0.06474 Å on both builds. Mean
+pLDDT was 93.90925. The C++ pin and AF3, AF2 and EF2 gates passed.

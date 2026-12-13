@@ -85,8 +85,9 @@ int main(int argc, char** argv) {
   const std::string name = argv[1];
   const int n = std::atoi(argv[2]);
   const bool grid = name == "grid" || name == "grid-t";
-  const bool gated = name == "flash8-gated", flash = gated || name == "flash8";
-  if (flash && (n > 832 || (n - 1) % 64 >= 16)) return 2;
+  const bool wide = name == "flash8-full";
+  const bool gated = name == "flash8-gated", flash = wide || gated || name == "flash8";
+  if (flash && (n > 832 || wide != ((n - 1) % 64 >= 16))) return 2;
   const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fusion8;
   const bool oi = name == "out-in8";
   const bool fp8 = name == "input8" || name == "input8-unsplit" || fusion8 || oi;
@@ -330,7 +331,7 @@ int main(int argc, char** argv) {
   const double weightBytes = (grid ? 544 : oi ? 384 : fusion8 ? 896 : fusion ? 1792 : fp8 ? 256 : 512) * 1024.;
   double l2 = (tiles * weightBytes + reads * pairBytes) / (78000. * 114);
   if (flash) {
-    const double scores = double((n+3)/4*4) * 4 * qt*64 * ((qt-1)*64+16);
+    const double scores = double((n+3)/4*4) * 4 * qt*64 * ((qt-1)*64+(wide ? 64 : 16));
     tensor = scores * (32/703.3e6 + 40/371.6e6);
     const double channels = double(n)*n*128;
     hbm = (channels*(4+gated) + double(n)*n*8)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;

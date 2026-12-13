@@ -84,3 +84,13 @@ for rising bias, or set it to 0 for ordinary inputs.
 python3 dev/probes/tri90.py flash8-gated --short-grid --against HEAD --lengths 261 390 --check
 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --short-grid --against HEAD --lengths 261 390 --check
 ```
+
+For the ungated 513–832 token path with 17–64 keys in the last
+tile, use `flash8-full`. This times a 64-key final product and
+counts all 64 keys in the tensor floor. Older reference revisions
+with separate products can be compared directly to the new
+40-column product. Use `flash8` for 1–16 live keys as before.
+
+```sh
+python3 dev/probes/tri90.py flash8-full --against f42fc9d3 --lengths 529 576 600 812 --check
+```

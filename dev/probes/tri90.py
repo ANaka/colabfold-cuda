@@ -4,6 +4,7 @@
 python3 dev/probes/tri90.py input --lengths 261 522 783
 python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
 python3 dev/probes/tri90.py grid-t --against HEAD --lengths 512 522 --check
+python3 dev/probes/tri90.py flash8-full --against HEAD --lengths 550 600 700 --check
 python3 dev/probes/tri90.py flash8 --against HEAD --lengths 261 522 783 --check
 flash8 and flash8-gated use four 32-wide heads, resident bias, 13 bias slots
 and a 16-key last tile. Use --short-grid for eight slots at 261 or 390. Both time a full square of rows. The gated variant
@@ -31,6 +32,7 @@ TARGETS = {
     'input8-unsplit': ('triIn90W8K<false,false,InEdgeParams,false>', 'InEdgeParams', 'smemW8<false>()'),
     'out-in8': ('triOutIn90K<OIEParams>', 'OIEParams', 'OI_SMEM'),
     'input8': ('triIn90W8K<false,false,InEdgeParams,true>', 'InEdgeParams', 'smemW8<false>()'),
+    'flash8-full': ('half', 'Params', 'Layout::BYTES'),
     'flash8': ('half', 'Params', 'Layout::BYTES'),
     'flash8-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
     'fusion8': ('triOutTrans90K<true,FTailParams,true,true,true>', 'FTailParams', 'F_SMEM'),
@@ -66,7 +68,11 @@ def sources(root, target, short_grid=False):
         gate = 'true' if target.endswith('-gated') else 'false'
         stages = 4 if short_grid and gate == 'true' else 3
         slots = 8 if short_grid else 13
-        kernel = f'flash90K<4,{stages},{output},1,32,true,false,true,true,true,{gate},true,{slots}>'
+        full = target == 'flash8-full'
+        tail = 'false' if full else 'true'
+        # Older revisions use the same wide last tile with separate row sums.
+        extra = ',false,true' if full and 'bool JOIN_LONG' in hopper else ''
+        kernel = f'flash90K<4,{stages},{output},1,32,true,false,true,true,true,{gate},{tail},{slots}{extra}>'
         abi += '#define FLASH_PROBE 1\nnamespace fl90 {\n' + struct(hopper, 'Params') + '}\n'
         body = headers + '#define LF_TLS thread_local\n'
         body += section(flash, 'constexpr float LOG2E', ';') + ';\n'
@@ -140,7 +146,10 @@ def main():
         parser.error('--check requires --against and an actual run')
     if any(not 193 <= n <= 1400 for n in args.lengths):
         parser.error("Choose lengths between 193 and 1400")
-    if args.kernel.startswith('flash8') and any(n > 832 or (n-1) % 64 >= 16 for n in args.lengths):
+    if args.kernel == 'flash8-full':
+        if any(not 513 <= n <= 832 or (n-1) % 64 < 16 for n in args.lengths):
+            parser.error('flash8-full needs 513–832 tokens and 17–64 live keys in the last tile')
+    elif args.kernel.startswith('flash8') and any(n > 832 or (n-1) % 64 >= 16 for n in args.lengths):
         parser.error("Choose 1–16 live keys in the last tile and at most 832 tokens")
     if not args.kernel.startswith(('grid', 'flash8')) and any(n % 16 == 0 for n in args.lengths):
         parser.error("Choose padded triangle lengths, excluding multiples of 16")

@@ -122,6 +122,13 @@ FL90_DEVI void mmaO(float (&d)[16], const uint32_t* a, uint64_t b) {
                  "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+// P [V | 1] accumulates 32 value columns and eight copies of the row sum.
+FL90_DEVI void mmaOL(float (&l)[4], float (&d)[16], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n40k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19}, {%20,%21,%22,%23}, %24, 1, 1, 1, 1;\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]),
+                 "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(l[0]), "+f"(l[1]), "+f"(l[2]), "+f"(l[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 // O[64 x 64, f32] += P[64 x 16 f16, registers] V[16 x 64 f16, N-major] (a 64-wide head: chai-1's)
 FL90_DEVI void mmaO64(float* d, const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, "
@@ -191,7 +198,7 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT>;
@@ -552,9 +559,21 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       wgFence();
 #pragma unroll
       for (int kk = 0; kk < N / 16; ++kk) {
-        if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
-        else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024)); else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
-        mmaL(l, S + 4 * kk, dOnes);
+        if constexpr ((packedMax && !GATED) || JOIN_LONG) {
+          static_assert(D == 32 && RB && !QQ && K8 && Q8 && !GATED);
+          // V is N-major with 64-byte swizzling. Its next 32-column
+          // block starts at the leading dimension offset. Point it at
+          // the shared ones. Both descriptor fields count 16-byte units.
+          // Each K step advances V by 1024 bytes and backs the offset
+          // up by the same amount, keeping the ones fixed.
+          const uint32_t start = (vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12);
+          const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + kk * (64u - (64u << 16)));
+          mmaOL(l, o, S + 4 * kk, vd);
+        } else {
+          if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
+          else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024)); else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
+          mmaL(l, S + 4 * kk, dOnes);
+        }
       }
       wgCommit();
       wgWait0();
@@ -715,15 +734,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               if (g1 >= heads && heads * rg4 >= g1) {
                 using LL = RBLay<4, 3, 32, true, false, true, true, false, 13>;
                 static_assert(LL::BYTES <= 232448, "flash90 RB long smem");
-                auto launch = [&](auto shortKeys) {
+                auto launch = [&](auto shortKeys, auto joinLong) {
                   constexpr bool tail = decltype(shortKeys)::value;
-                  auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, false, tail, 13>;
+                  auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, false, tail, 13, false, decltype(joinLong)::value>;
                   static LF_TLS bool ready = false;
                   if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
                   kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
                 };
-                if (sms == 114 && (n - 1) % BK < 16) launch(std::true_type{});
-                else launch(std::false_type{});
+                if (sms == 114 && (n - 1) % BK < 16) launch(std::true_type{}, std::false_type{});
+                else if (sms == 114) launch(std::false_type{}, std::true_type{});
+                else launch(std::false_type{}, std::false_type{});
                 continue;
               }
             }
