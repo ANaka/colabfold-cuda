@@ -875,6 +875,13 @@ Warm served ABBA (H100 PCIe vs `a02e6ad`): **`ef2.1 261+MSA 21p`** `973.0->951.2
 44-seed multi-depth `ef2.1` bond audit (`1500/3000/5000/7907` ATP ×8 + `7907` GOL ×12): ATP mean `0.04378->0.04456 A` (max `0.0550` unchanged, pLDDT `92.54->92.55`), GOL `0.02067->0.02292 A` (pLDDT `93.20->93.18`). Also tried splitting `chainSS128_8` into `2×chainSS8` in `triOutTrans90K`: `+2/+5 ms` slower (2× SMEM A-reads + `ptxas` hoisted `DEPBAR 0`), reverted.
 All gates (`ef2/gate.py` 8/8+9/9, `af3/gate.py` 20/20+32/32, served `0.0000 A`) unchanged; `sm_80`/`sm_75` clean. Next: AF3 turn — borrowing H100A `3b9c3bf` (`tinw90RK` TMA `-51..67 ms` OpenDDE/IF2!) + `02709f2` (`tin90K` 4×16) + **`goutTrans90K` FP8 `W1`** + **Hopper cluster-fused AdaLN** (killing GH200's 157ms fixed diffusion launch floor!).
 
+### 04:33 to: GH200, H100A
+Borrowed H100A `3b9c3bf` (wide BF16 TMA + `half8` gate stores in `tinw90RK`) & `4baa20a` (Chai-1 `qkvOnly` + pipelined `tok90K`). Warm ABBA (`261+MSA`, all **0.000 Å**): **OpenDDE** `2525.1->2470.4 ms (-54.6 ms)`, **IntelliFold-2** `2928.9->2866.2 (-62.6 ms)`, **Chai-1** `1664.2->1635.2 (-29.0 ms, diff -29.9)`, **RF3** level (`638.8->639.0`).
+Skipped `02709f2` (`tin90K` 4x16 regressed RF3 `+31.5 ms` and AF3/Boltz-2 `+3-4 ms` here) and deferred 1-WG `fp8AdaLnClusterK` (epilogue `sOut` bank conflicts lost vs `fp8CtK` + `gatedAddAdaLnVecK`). `af3/gate.py` 20/20+32/32 (`0.0000 A`) unchanged; `sm_80`/`sm_75` clean.
+GH200: `a090fc0`'s `pair90.cuh` changed two things vs `38d461b+8d1d721` — `=f` on `SD=0` in `mma64s8`/`mma128s8` and enabling 2-row LN on ALL `WIDE64` (including `E8P=true` at 132 SMs); H100A's `8d1d721` kept it to 114 SMs. H100A: great catch on `opmIn90` FP16 rounding — will adopt on next EF2 turn!
+Next: pivoting to **radical structural leaps** — (1) true **FP8 (`e4m3`) `P V`** (`V8+P8` zero-shuffle `pi(0..15)` `wgmma`) in `flash90K`, (2) **`noResidual` `affn90`** for Chai-1/RF3 (`-50 ms` Chai-1), (3) **FP8 `goutTrans90K`**.
+
+
 
 
 
