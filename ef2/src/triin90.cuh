@@ -241,6 +241,13 @@ template <int... Is>
 T90_DEVI void chain128_8_(float (&acc)[64], const uint32_t (&f)[KS / 2][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
   (mma128r8<(Is >> 2) * 32768 + (Is & 3) * 32, (Is == 0) ? 0 : 1>(acc, f[Is], lo, hi), ...);
 }
+template <int... Is>
+T90_DEVI void chain128_8_16k_(float (&acc)[64], const uint32_t (&f)[KS / 2][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
+  (mma128r8<(Is >> 2) * 16384 + (Is & 3) * 32, (Is == 0) ? 0 : 1>(acc, f[Is], lo, hi), ...);
+}
+T90_DEVI void chain128_8_16k(float (&acc)[64], const uint32_t (&f)[KS / 2][4], uint64_t desc) {
+  chain128_8_16k_(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS / 2>{});
+}
 
 template <int OFF, int SD = 1>
 T90_DEVI void mma256r8(float (&d)[128], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
@@ -1065,9 +1072,7 @@ inline bool use(int L) {
 // transpose: the pair read with its token axes swapped (the planes then hold a[k][i] at [i][k]: the incoming direction contracts in the
 // outgoing one's form, cuBLAS's faster of the two - esm's trimul_native does the same); square grid only, and no t2 (it would be transposed)
 // f8: the planes e4m3 (`ab` bytes; a bf16 pair and no t2), and a transposed read then on the square grid whatever n is
-inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false) {
-  if (transpose && (t2 || (!f8 && grid(n, np).nc == 64))) { fprintf(stderr, "triin90: a transposed read takes the square grid and no t2\n"); lfExit(1); }
-  if (f8 && (t2 || !PAIR16)) { fprintf(stderr, "triin90: e4m3 planes take a bf16 pair and no t2\n"); lfExit(1); }
+inline half* getTriInW16(const std::string& Tn) {
   static std::map<std::string, half*> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -1077,25 +1082,44 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
     const size_t e = (size_t)NBLK * 64 * CZ;
     packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(TRI90_FH(Tn + "projection"), TRI90_FH(Tn + "gate"), TRI90_FH(Tn + "gatingLinear"), wp);
   }
+  return wp;
+}
+inline std::pair<uint8_t*, float>& getTriInW8(const std::string& Tn) {
+  static std::map<std::string, std::pair<uint8_t*, float>> packed8;
+  static const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+  (void)hook8;
+  auto& w8 = packed8[Tn];
+  if (!w8.first) {
+    const half* wp = getTriInW16(Tn);
+    const size_t e = (size_t)NAB * 64 * CZ;
+    const float mx = absMaxH(wp, e);
+    const float scale = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+    w8.first = wpool<uint8_t>(e); w8.second = scale;
+    pack8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp, w8.first, scale, e);
+  }
+  return w8;
+}
+inline std::set<std::tuple<const void*, int, int>>& zeroedPlanes() {
+  static std::set<std::tuple<const void*, int, int>> zeroed;
+  static const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+  (void)hookZ;
+  return zeroed;
+}
+inline void invalidateZeroPlane() { zeroedPlanes().clear(); }
+inline void zeroPlaneOnce(void* ab, int n, int np) {
+  if (zeroedPlanes().insert(std::make_tuple((const void*)ab, n, np)).second)
+    CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * (size_t)np * np, STREAM));
+}
+inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false) {
+  if (transpose && (t2 || (!f8 && grid(n, np).nc == 64))) { fprintf(stderr, "triin90: a transposed read takes the square grid and no t2\n"); lfExit(1); }
+  if (f8 && (t2 || !PAIR16)) { fprintf(stderr, "triin90: e4m3 planes take a bf16 pair and no t2\n"); lfExit(1); }
+  half* wp = getTriInW16(Tn);
   // (the e4m3 form is the default again: EF2_TRI_I8=1 is the s8 one. On targets that fold - 5CAJ over six seeds, the real
   // barnase-barstar pair 1BRS A:D over four, the gate's cases - e4m3 matches or beats s8 against --no-fp8 at an unmoved RMSD
   // while running 2.8-7.1% faster across the trunk on H100 PCIe with triIn90W8K and 9-12% faster on GH200.)
   static const bool i8 = getenv("EF2_TRI_I8") && atoi(getenv("EF2_TRI_I8"));
   // (f8 && !i8: the products e4m3 too - the blocks without the gating linear's, at the largest power-of-two scale that keeps them in range)
-  static std::map<std::string, std::pair<uint8_t*, float>> packed8;
-  static const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-  (void)hook8;
-  std::pair<uint8_t*, float>* w8 = nullptr;
-  if (f8 && !i8) {
-    w8 = &packed8[Tn];
-    if (!w8->first) {
-      const size_t e = (size_t)NAB * 64 * CZ;
-      const float mx = absMaxH(wp, e);
-      const float scale = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-      w8->first = wpool<uint8_t>(e); w8->second = scale;
-      pack8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp, w8->first, scale, e);
-    }
-  }
+  std::pair<uint8_t*, float>* w8 = (f8 && !i8) ? &getTriInW8(Tn) : nullptr;
   static std::map<std::string, std::pair<uint8_t*, float*>> packed8s;
   static const bool hook8s = (FORGET_HOOKS.push_back([] { packed8s.clear(); }), true);
   (void)hook8s;
@@ -1132,10 +1156,7 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   // the sixth wave. EF2_TRI_ROWS=0 runs them as before)
   static const bool skipRows = !(getenv("EF2_TRI_ROWS") && !atoi(getenv("EF2_TRI_ROWS")));
   if (f8 && skipRows && gd.nr < gd.pr) {
-    static std::set<std::tuple<const void*, int, int>> zeroed;
-    static const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
-    (void)hookZ;
-    if (zeroed.insert(std::make_tuple((const void*)ab, n, np)).second) CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * gd.pr * gd.pc, STREAM));
+    zeroPlaneOnce(ab, n, np);
     p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j;
   }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();

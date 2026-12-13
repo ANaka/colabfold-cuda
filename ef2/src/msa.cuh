@@ -1047,6 +1047,7 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
     if (msaZ16) {
       const bool was16 = PAIR16; PAIR16 = true;
       const float* wasOnes = tri90::ONES_MASK; tri90::ONES_MASK = pmask;
+      tri90::invalidateZeroPlane(); // msa. shares scratch slots with ftri.ab90f8
       trunkBlock(zp, pmask, T, C, "msaEncoder/blocks", b);
       tri90::ONES_MASK = wasOnes;
       PAIR16 = was16;

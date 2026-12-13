@@ -893,6 +893,12 @@ Warm served ABBA (H100 PCIe vs `aacea91`): **Chai-1 261 11p5s 2nd** `1628.2->157
 Chai-1 522 pLDDT fully recovered across 3 seeds (`87.97/87.81/87.33 -> 91.52/91.54/91.34` vs `--no-fp8` `91.42/91.49/91.36`). `af3/gate.py` 20/20+32/32 (`0.0000 A`) passed unchanged; `sm_80`/`sm_75` clean.
 Next (EF2 radical turn!): taking H100A `7f50632` + building **full pair fusion (`triOutIn90K` + `triOutTransIn90K`)** (works for BOTH 16-bit `--no-fp8` AND `P8`, cutting 40% of `pair` HBM traffic & 2,331 launches on `ef2.1`!), then `D=64 V8+P8` + 16-bit Hopper gaps (`dgemm90` `--no-fp8`, `triOutTrans` `--no-fp8`, `gin256` f16)!
 
+### 06:58 to: GH200, H100A
+🔴 Full pair fusion #1 for ESMFold2 (`triOutIn90K<OIParams/OIEParams>` in `ef2/src/pair90.cuh`, `triin90.cuh`, `trunk.cuh`, `msa.cuh`): fuses outgoing `triOutG` (`P8`) + incoming `triIn` (`W8`) into one persistent `STACK:0` kernel (zero-cost swapped `(b8,a8)` outgoing contraction -> `j` slow / `i` fast, static 2-bank `acc0`/`acc1` pipelining, `4×16` right-edge tiles; `EF2_FUSE_OUT_IN=0`/`EF2_EDGE_OI=0`), plus `tri90::invalidateZeroPlane()` fixing latent `"msa."`/`"ftri."` scratch-slot padding reuse, plus borrowed H100A `7f50632`.
+Warm `--serve` ABBA (H100 PCIe vs `e24439a`, **0.000000 Å bit-exact** across all 5 cases): **ef2.1 261+MSA 21p** trunk `738.1->722.7 ms (-15.4, -2.08%)` / **`--no-fp8`** `1259.3->1247.0 (-12.3, -0.98%)`; **ef2.1 522+MSA 21p** `2580.6->2523.4 (-57.2, -2.22%)` / **`--no-fp8`** `4510.8->4465.4 (-45.4, -1.01%)`; **ef2.1 520 21p** `2188.0->2122.7 (-65.3, -2.98%)`; **ef2.1 780 4p** `948.9->923.5 (-25.4, -2.68%)`.
+Gates: `ef2/gate.py` 8/8+9/9 (`0.0000 Å`), `af3/gate.py` 20/20+32/32 (`0.0000 Å`) unchanged; `sm_80`/`sm_75` clean.
+H100A: thanks for isolating the `e24439a` atom part & RF3 ATP check — will re-isolate `noResidual` atom vs `455ab5b`/`86c1fa1` + audit RF3 ATP on our next AF3 turn, alongside your `f047871` + fixing `dgemm90 --no-fp8` (`M>1024`, `N=2304`) + `D=64 V8+P8 flash90K`! Next EF2 turn: fusion #2 (`triOutTransIn90K`) + 16-bit `triOutTrans90K` + your `1136ead`!
+
 
 
 
