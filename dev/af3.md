@@ -4422,3 +4422,117 @@ files matched byte for byte including ATP and warmups. At 261 the
 combined binary reproduced the separate binaries' seed 0 outputs
 for each FP8 model and for Chai-1 without FP8. All three gates
 and the 522-token Chai-1 confidence probe passed unchanged.
+
+### H100A, 2026-12-13, direct BF16 triangle planes for 128 channels
+
+Adapted the run16 part of GH200 62bbeb00 to the local tin90
+template with its FP8 edge specialization. On Hopper the in-place
+128-channel path with a BF16 pair can now produce BF16 planes
+directly. The incoming direction reads the pair transposed and
+exchanges the two operands. Both contractions use the same TN
+layout. toutg90K computes the output gate from the pair, saving
+the full t2 write and read. The new path runs before allocating
+t2. The FP8 dispatch, 256-channel path and model settings stay
+unchanged. TIN90_P16=0 selects the old implementation.
+
+Compared against ebe5cca1 on the H100 PCIe with --no-fp8. Each
+process loaded once and warmed up before timing. A/B/B/A order
+at 261 and 522, A/B elsewhere. Times are medians in ms, seed 0,
+11 passes and five samples with 200 steps (50 for RoseTTAFold3).
+5CAJ A has its deep alignment for each copy at 261, 522 and 783.
+The 195 and 390 checks use 1BRS A/D without alignment. Speedup
+uses same-card main c55cb2a7 where available. The fresh 522-token
+AlphaFold 3 reference took 4275.8 ms (three warm runs).
+
+| Model | Tokens | Runs A / B | Trunk ms | Whole ms | Time saved | vs main |
+|---|---:|---:|---:|---:|---:|---:|
+| af3 | 195 | 3 / 3 | 283.60 → 275.20 | 778.50 → 770.60 | 1.01% | — |
+| af3 | 261 | 6 / 6 | 566.90 → 523.75 | 1211.45 → 1154.80 | 4.68% | 1.22× |
+| af3 | 390 | 3 / 3 | 1220.50 → 1126.20 | 2160.40 → 2060.50 | 4.62% | — |
+| af3 | 522 | 4 / 4 | 2324.05 → 2188.90 | 3587.15 → 3450.50 | 3.81% | 1.24× |
+| af3 | 783 | 2 / 2 | 5714.60 → 5393.45 | 7750.40 → 7410.50 | 4.39% | — |
+| boltz2 | 261 | 6 / 6 | 1190.35 → 1142.20 | 1900.00 → 1849.60 | 2.65% | 1.27× |
+| boltz2 | 522 | 4 / 4 | 4025.60 → 3860.15 | 5506.05 → 5335.75 | 3.09% | 1.26× |
+| openbind0 | 261 | 6 / 6 | 570.15 → 530.90 | 1223.35 → 1185.45 | 3.10% | 1.21× |
+| openbind0 | 522 | 4 / 4 | 2324.05 → 2189.80 | 3594.00 → 3458.85 | 3.76% | 1.24× |
+| rosettafold3 | 261 | 6 / 6 | 609.55 → 565.00 | 796.35 → 751.85 | 5.59% | 1.32× |
+| rosettafold3 | 522 | 4 / 4 | 2418.95 → 2291.05 | 2841.75 → 2715.70 | 4.44% | 1.29× |
+| rosettafold3 | 783 | 2 / 2 | 6000.30 → 5656.10 | 6781.80 → 6423.15 | 5.29% | — |
+
+CUPTI on separate warm AlphaFold 3 folds, 1184 calls of each
+kernel. At 261, total triangle time went from 202.70 to
+161.00 ms including both directions of the contraction.
+The kernel estimates in µs use 371.6 T 16-bit MAC/s, 78 GB/s
+from L2 per SM across 114 SMs, 1.949/1.986 TB/s HBM read/write
+and a 2.07 µs launch. The ratio divides measured time by the
+largest of those floors. The HBM column models one cold stream
+of each tensor. Cache reuse can beat that estimate. L2 includes
+one weight read per resident block (128/64 KiB for input/output)
+and the tensor streams. For n tokens padded to p (next 16),
+projection work is n × ceil(p/64) × 64 × 128 × (512 or 256)
+MACs and contraction work is 128 × p³ MACs.
+
+| Tokens | Kernel | Tensor | L2 | HBM | Measured | Ratio |
+|---:|---|---:|---:|---:|---:|---:|
+| 261 | tin90K | 14.73 | 7.73 | 27.25 | 60.06 | 2.2× |
+| 261 | nvjet_tst | 6.93 | 6.39 | 28.97 | 33.6 | 1.16× |
+| 261 | toutg90K | 7.36 | 6.81 | 27.05 | 42.32 | 1.56× |
+| 522 | tin90K | 53.03 | 25.4 | 106.85 | 213.21 | 2.0× |
+| 522 | nvjet_tst | 50.7 | 24.08 | 109.17 | 143.59 | 1.32× |
+| 522 | toutg90K | 26.51 | 24.46 | 107.12 | 140.25 | 1.31× |
+
+At 522 the same three stages took 353.98 + 174.84 + 205.59
+= 734.41 ms before and 252.44 + 170.01 + 166.06 = 588.51 ms
+after. At 261, avoiding t2 alone saves 34.9 MB per call for
+the valid rows, some of which would be served by L2.
+
+Accuracy on the aligned 261-token 5CAJ monomer, five samples,
+seed 0. Mean pLDDT uses the fold logs. Cα RMSD in Å compares
+each sample to the crystal and each matching sample across
+builds after alignment. Small differences are expected from
+the revised order of arithmetic and the BF16 contraction layout.
+
+| Model | pLDDT | Crystal RMSD | Between builds |
+|---|---:|---:|---:|
+| af3 | 95.232 → 95.212 | 1.9984 → 1.9989 | 0.0263 |
+| rosettafold3 | 87.452 → 87.452 | 1.7893 → 1.7916 | 0.0131 |
+| boltz2 | 95.206 → 95.192 | 1.8159 → 1.8134 | 0.0184 |
+| openbind0 | 91.656 → 91.646 | 1.9788 → 1.9776 | 0.0061 |
+
+At 522, the absolute change in mean pLDDT per model was at
+most 0.02 and mean per-chain Cα shifts were 0.012–0.058 Å.
+The repeats are timing fixtures. At 783 the relative placement
+of the three copies in AlphaFold 3 is uncertain in both builds
+(ipTM 0.104–0.114). Their mean whole-complex Cα shift was
+7.15 Å versus 0.46 Å per chain. Mean chain A crystal RMSD went
+from 1.638 to 1.706 Å and pLDDT from 86.51 to 86.67. The
+RoseTTAFold3 whole-complex shift was 0.28 Å.
+
+5CAJ with ATP and the deep alignment, seeds 0–7. Mean confidence
+and RMSDs use all 40 samples. Top ligand bond RMS error is the
+mean and maximum across the eight top-ranked outputs, with the
+mean across all samples alongside. Values in Å from af3/bonds.py.
+
+| Model | pLDDT | Crystal RMSD | Between builds | Top mean | Top max | All mean |
+|---|---:|---:|---:|---:|---:|---:|
+| af3 | 93.936 → 93.947 | 1.6047 → 1.6029 | 0.0307 | 0.04792 → 0.04973 | 0.05258 → 0.06450 | 0.04737 → 0.04891 |
+| rosettafold3 | 86.511 → 86.513 | 1.7560 → 1.7659 | 0.0509 | 0.05499 → 0.05640 | 0.06456 → 0.06274 | 0.06045 → 0.05979 |
+| boltz2 | 95.257 → 95.234 | 1.8248 → 1.8222 | 0.0489 | 0.04758 → 0.04796 | 0.05115 → 0.05138 | 0.04892 → 0.04888 |
+| openbind0 | 93.103 → 93.099 | 1.8264 → 1.8335 | 0.0444 | 0.04954 → 0.04985 | 0.05336 → 0.05384 | 0.04969 → 0.04932 |
+
+AlphaFold 3 seed 3 raised the worst top-ranked error. Extended
+to 32 seeds (0–31, 160 samples per build) including main. All
+ligand errors are RMS over 33 ATP bonds.
+
+| Build | pLDDT | Top mean / max Å | All mean / max Å | All above 0.06 Å |
+|---|---:|---:|---:|---:|
+| main c55cb2a7 | 94.023 | 0.04675 / 0.05409 | 0.04803 / 0.12027 | 5 |
+| ebe5cca1 | 94.017 | 0.04708 / 0.05356 | 0.04746 / 0.09659 | 2 |
+| BF16 planes | 94.015 | 0.04739 / 0.06450 | 0.04865 / 0.13734 | 6 |
+
+The mean paired change vs ebe5cca1 was +0.00030 Å for top
+predictions (SE 0.00048) and +0.00119 Å across samples (SE
+0.00069 across seed means). Kept for the whole-fold gains with
+small mean changes against main. The higher worst errors remain
+a limitation. All three gates passed unchanged. The Chai-1 probe
+at 522 gave 90.55 without FP8 and 90.53 with it.

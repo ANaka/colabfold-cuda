@@ -1350,6 +1350,23 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         });
         return;
       }
+      // Form BF16 planes directly and compute the gate with the output to avoid storing t2.
+      if (C == 128 && PAIR16 && bf16Tensor() && into(pair) == pair && hopperKernels() && n >= h90TriMin()) {
+        __nv_bfloat16* a16 = scratch<__nv_bfloat16>("tri.abf16", cs8 * C);
+        __nv_bfloat16* b16 = scratch<__nv_bfloat16>("tri.bbf16", cs8 * C);
+        if (tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                         Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing)) {
+          __nv_bfloat16* pb16 = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
+          if (outgoing) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
+          else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false);
+          if (!tout90::runGated(true, pb16, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8)) {
+            fprintf(stderr, "tin90::run16 ran and tout90::runGated did not\n"); lfExit(1);
+          }
+          return;
+        }
+      }
       half* t2 = scratch<half>("tri.t2whole", cs * C);
       if (bf16Tensor()) {
         // as the 128-channel path: a, b and the product in bf16, the product half the bytes both ways
