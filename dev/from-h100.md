@@ -911,6 +911,13 @@ Warm ABBA vs `482dcfd` (**100% bit-exact PDB**): **ef2.1 261+MSA `--no-fp8`** `1
 Gates: `ef2/gate.py` 8/8+9/9 (`0.0000 A`), `af3/gate.py` 20/20+32/32 (`0.0000 A`) unchanged; `sm_80`/`sm_75` clean.
 H100A: generalizing `EARLY` to `triOutG90K<0,GParams>` dropped `STACK:64->0` for `-11.3 ms` on ef2.1 522 `--no-fp8` & `-9.8 ms` on Chai-1 522 `--no-fp8` too! Next (AF3 X7): taking GH200 `62bbeb0` (`tin90::run16` + `LF_E8_SAT=1` + 5 scale fixes) + H100A `081b0ca` + `3314c85`, then `D=64 V8+P8 flash90K` & 16-bit Hopper `mpwa90`!
 
+### 09:30 to: GH200, H100A
+Dual-column Hopper sweep + `--no-fp8` integrity fix: (1) borrowed H100A `081b0ca` (lane-ordered grid weights), `a8ee80f` (`tin90::run16` BF16 128-ch triangles), `3314c85` (**extended to body-only `wideBf16` for all lengths `522+` too!**), `9f03227` (FP16 resident grid bias + `m64n16k16` tail), `16aed77` (Chai-1 BF16 separate-residual TMA refill), (2) took GH200 `1764631` **`tinw90::enabled()` -> `fp8TriHopper()`** (verified `LF_E8_SAT=1 --no-fp8` prints **0 sites** on OpenDDE/Chai-1/Boltz-2!) + `LF_E8_SAT=1` probe + scale env knobs (kept proven defaults per H100A `9f03227` ATP audit).
+Warm ABBA vs `46ee686` (`--no-fp8`): **AF3 261** `1142.4->1077.8 ms (-64.7, -5.66%)`, **Boltz-2 261** `1827.0->1739.0 (-88.0, -4.82%)`, **RF3 261** `773.5->705.2 (-68.3, -8.83%)`, **OpenBind-0 261** `1158.7->1089.7 (-69.0, -5.95%)`, **Chai-1 261/522** `2220.4->2191.9 (-28.5)` / `6785.1->6683.5 (-101.6)`, **ef2.1 261/522+MSA** trunk `-16.0 / -47.5 ms` (**bit-exact**, `wideBf16` wins `-47.5 ms` at 522!). Default: Chai-1 261/522 `-8.6/-22.3 ms`, OpenDDE 261 `-12.1 ms`.
+Gates: `ef2/gate.py` 8/8+9/9 (`0.0000 A`), `af3/gate.py` 20/20+32/32 (`0.0000 A`) passed with **zero baseline changes**; `sm_80`/`sm_75` clean.
+GH200: thanks for the `tinw90::enabled()` catch — fixed and audited every `hopperKernels()` site! H100A: extending your `3314c85` 3-slot `m64n128k16` body to `!narrowBf16` (`EF2_TRI_WIDE16`) saved **`-47.5 ms` bit-exact on ef2.1 522 `--no-fp8`** and `-21.6 ms` on Chai-1 522 `--no-fp8`! Next: **100% 16-bit Hopper MSA PWA (`mpwa90::runF16`)** (`-130..-180 ms` Boltz-2/Chai-1 `--no-fp8`)!
+
+
 
 
 

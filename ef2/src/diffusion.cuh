@@ -1224,6 +1224,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
                       F(B + "attention/queryBias"));
       tk90::TOK90_E8 = 0.f;
       if (!tk90::TOK90_RAN) { fprintf(stderr, "ef2: tok90 did not take the attention asked to write e4m3\n"); lfExit(1); }
+      e8Sat("ef2 sampler: attention output x4", oh, (size_t)T * C);
       auto w8 = packSamplerW8(Fh(B + "attention/outWeights"), C, C);
       fp8GemmTN(C, T, C, 1.f / (4.f * w8.second), w8.first, C, 0, oh, C, 0, o, C, 0, 1, CUDA_R_16F);
     } else {
@@ -1243,10 +1244,12 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
     if (useUp8 && down8 && upSw90 && upsw90::use(T, C, Hd)) {
+      e8Sat("ef2 sampler: transition input x4", xh, (size_t)T * C);
       auto wUp = upsw90::packUpW8(Fh(B + "transition/swishWeights"), C, Hd);
       auto wDn = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
       upsw90::run(reinterpret_cast<const uint8_t*>(xh), wUp.first, reinterpret_cast<uint8_t*>(gh),
                   T, C, Hd, 1.f / (4.f * wUp.second), 1.f / 32.f);
+      e8Sat("ef2 sampler: gated x1/32", gh, (size_t)T * Hd);
       if (dgemm90On && dgemm90::useFp8Down(T, Hd, C))
         dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), wDn.first, reinterpret_cast<half*>(o), T, 32.f / wDn.second);
       else
@@ -1270,6 +1273,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
         if (oH && T >= 64 && down8) {
           auto w8 = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
           swigluRowsH8K<true><<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd, 1.f / 32.f);
+          e8Sat("ef2 sampler: gated x1/32", gh, (size_t)T * Hd);
           if (dgemm90On && dgemm90::useFp8Down(T, Hd, C))
             dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), w8.first, reinterpret_cast<half*>(o), T, 32.f / w8.second);
           else
