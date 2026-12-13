@@ -64,3 +64,8 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   take a whole SM a CTA. Graph node priorities (pair kernels raised, or the single track raised; cudaGraphInstantiateFlag-
   UseNodePriority, 680 nodes) change nothing: priority orders pending CTAs, and running ones still hold their SMs. Reverted.
 - Merged astra-63-opt-h100's two newest AF3 commits: level here (they are Chai-1's D=64 heads).
+- **PDL round 2** (kept): f16CtK and upSwigluF16Pers1K issue their first weight stages before griddepcontrol.wait: 16-bit
+  diffusion ~555 -> ~548 ms, exact. The same for tok90's pair-bias tiles (its predecessor is cuBLAS's QKV, which never
+  triggers early) and for gatedAddAdaLnSamplesK's conditioning (two load phases instead of one): each +2..+5 ms, reverted.
+- **dgemm90's f16CtK in place of cuBLAS** at M = 1305 (AF3_QKV_WIDE, AF3_DOWN16 tried; reverted): QKV +22..+38 ms in every
+  tile shape; down projection at best level (BM 192: 549.9 against 551.9) - the PDL chain it would close buys nothing.
