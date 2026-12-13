@@ -3062,10 +3062,20 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       float* src = t.pair;
       float* dst = scratch<float>("par.base", pairs * t.C / 2);
       const int np = trianglePlaneSize(t.n);
+      static const bool triDualOn = !(getenv("AF3_TRI_DUAL") && !atoi(getenv("AF3_TRI_DUAL")));
       for (; k < (blocks_ & ~1); ++k) {
         const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
         scheduleSingleTrack<T>(src, t.single, t.seqMask, t.n, t.C, t.Cs, B, nullptr);
-        if (fp8TriHopper()) {
+        const bool didDualTri = triDualOn && tri90::smCount() == 114;
+        if (didDualTri) {
+          if (fp8TriHopper()) {
+            triangle256Dual(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
+                            B + ".triangleMultiplicationIncoming", dst);
+          } else {
+            triangle256DualBf16(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
+                                B + ".triangleMultiplicationIncoming", t.divide ? 1.f / t.n : 1.f, dst);
+          }
+        } else if (fp8TriHopper()) {
           auto* prod = scratch<__nv_bfloat16>("tri.pbf", (size_t)np * np * t.C);
           triangle256(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing", true, prod, src, dst);
         } else {
@@ -3073,10 +3083,18 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
                           t.divide ? 1.f / t.n : 1.f, src, dst);
         }
         RESIDUAL_INTO = dst;
-        for (auto u : {PairUpdate::TriIn, PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition}) {
-          RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
-          runPairUpdate<T>(u, src, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+        if (!didDualTri) {
+          RESIDUAL_UNTRANSPOSED = false;
+          runPairUpdate<T>(PairUpdate::TriIn, src, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
         }
+        if (!gridAttentionJoined256(src, dst, t.pairMask, t.n, t.C, B + ".pairAttention1", B + ".pairAttention2", t.swap)) {
+          for (auto u : {PairUpdate::GridRow, PairUpdate::GridCol}) {
+            RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
+            runPairUpdate<T>(u, src, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+          }
+        }
+        RESIDUAL_UNTRANSPOSED = false;
+        runPairUpdate<T>(PairUpdate::Transition, src, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
         RESIDUAL_INTO = nullptr;
         std::swap(src, dst);
       }

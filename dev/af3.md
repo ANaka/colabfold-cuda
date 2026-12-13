@@ -3114,3 +3114,20 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2482.7 -> 2467.2 (-15.5 ms, -0.62%)` | `--no-fp8`: `3239.5 -> 3232.3 (-7.2 ms, -0.22%)`
   - **RF3 261 (`50s`)**: `594.4 -> 586.0 (-8.4 ms, -1.41%)` | `--no-fp8`: `676.3 -> 668.3 (-8.0 ms, -1.18%)`
 - **Gate & portability**: `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) with ZERO baseline edits**; `LF_E8_SAT=1 --no-fp8` = 0 sites; `sm_80`/`sm_75` (`-std=c++17`) clean.
+
+### 2026-12-13 (H100 PCIe): Commit X16 — Chai-1 parallel pairformer DRAM fusions (`triOutDual90K` + `gridAttentionJoined256`), `gatedAddAdaLnSamplesK<E8>`, and `goutTrans90K` `downFirst`
+- **What changed**:
+  - `ef2/src/pair90.cuh`, `af3/src/pairtrack.cuh`, `af3/src/trunk.cuh`: new **`tri90::triOutDual90K`** (`AF3_TRI_DUAL=0` off) fuses Chai-1's parallel outgoing + incoming `triOutGated` into ONE pass over `src` and `dst` (`dst = src + triOut(out) + triOut(in)`), cutting `420 MB/block` (`242 GB/fold`) of pair DRAM traffic with **0 bit diffs** (`cmp -s` bit-exact PDB on both 8-bit & `--no-fp8`, zero `C751x`/`C7520`). Standalone (`E8M=1`/`0`): `-24.1/-19.5 ms` at 261, `-97.1/-64.1 ms` at 522, `-245.0/-184.7 ms` at 783.
+  - `af3/src/pairtrack.cuh`, `af3/src/trunk.cuh`: new **`gridAttentionJoined256`** (`AF3_GRID_JOIN=0` off) merges Chai-1's parallel `gridRow` + `gridCol` output projections into ONE `K = 512` cuBLASLt GEMM (`fp8GemmTN` / `ltGemm` with `beta = 1` into `dst`), eliminating one full pair read+write per block (`joinW8`/`joinW16` cached and registered in `FORGET_HOOKS`; 8-bit keeps full per-branch weight scales via activation ratio `sMin / s_i`, `0 ppm` saturation across 6.7B bytes).
+  - `af3/src/diffusion.cuh`: extended `gatedAddAdaLnSamplesK` (`dim3(5, period)` L2-shared conditioning) to `ADALN_E8 > 0.f` (`!out2`, bit-exact).
+  - `af3/src/gout90.cuh`: folded H100A `fe1ae67` `downFirst` + added `downFirstE8` (predicate `scale-d` from slice index `j` on `W2` slice 0 across `E8`, `RELU`, and `!RELU`, bit-exact).
+- **Warm `--serve` ABBA vs `b3e5506` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; `0` `--no-fp8` `e8sat` sites, `0 ppm` across all 9 Chai-1 8-bit sites)**:
+  - **Chai-1 522**: `4472.6 -> 4338.7 (-133.9 ms, -2.99%, 2.83x vs main)` | `--no-fp8`: `6072.9 -> 5940.1 (-132.8 ms, -2.19%, 2.07x vs main)`
+  - **Chai-1 261**: `1535.6 -> 1507.9 (-27.7 ms, -1.80%, 2.52x vs main)` | `--no-fp8`: `2059.9 -> 2025.7 (-34.2 ms, -1.66%, 1.87x vs main)`
+  - **AF3 261** (PDB identical): `877.2 -> 873.3 (-3.9 ms, 1.54x vs main)` | `--no-fp8`: `1027.3 -> 1024.6 (-2.7 ms, 1.31x vs main)`
+  - **OpenBind-0 261** (PDB identical): `880.5 -> 875.7 (-4.8 ms)` | `--no-fp8`: `1024.6 -> 1025.6 (+1.0 ms)`
+  - **Boltz-2 522** (PDB identical): `3705.8 -> 3702.7 (-3.1 ms)` | `--no-fp8`: `4694.3 -> 4692.4 (-1.9 ms)`
+  - **AF3 522** (PDB identical): `2584.9 -> 2590.3 (+5.4 ms, tr +0.2)` | `--no-fp8`: `3005.0 -> 3001.6 (-3.4 ms)`
+  - **OpenDDE 261** (PDB identical): `2469.2 -> 2468.6 (-0.6 ms)` | `--no-fp8`: `3232.7 -> 3232.1 (-0.6 ms)`
+  - **RF3 261 (`50s`)** (PDB identical): `584.1 -> 583.7 (-0.4 ms, tr -2.0)` | `--no-fp8`: `669.3 -> 668.1 (-1.2 ms)`
+- **Accuracy, gate & portability**: `triOutDual90K` alone is 100% byte-identical PDB on both Chai-1 522 columns; combined `triOutDual + gridAttentionJoined256` 4-seed Chai-1 522 check held pLDDT `91.46 -> 91.42 (-0.03)` (8-bit) and `91.40 -> 91.41 (+0.01)` (16-bit). `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) with ZERO baseline edits**; `LF_E8_SAT=1 --no-fp8` = 0 sites on AF3/Boltz-2/Chai-1; `sm_80`/`sm_75` (`-std=c++17`) clean.

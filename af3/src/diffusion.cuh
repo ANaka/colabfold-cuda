@@ -737,11 +737,12 @@ __global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, f
 // Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
-template <bool RAW, bool Dual>
+template <bool RAW, bool Dual, bool E8 = false>
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
-                      const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2) {
+                      const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2,
+                      float e8 = 0.f) {
   constexpr int B = Dual ? 2 : 1;
   PDL_WAIT(); PDL_TRIGGER();
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
@@ -792,6 +793,22 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   for (int h = 0; h < 2; ++h) {
 #pragma unroll
     for (int b = 0; b < B; ++b) {
+      if constexpr (E8) {
+        if (b == 0) {
+          float yv[4];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
+            float sc = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
+            float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
+            yv[j] = ((RAW ? sc : sigmH(sc)) * norm + sh) * e8;
+          }
+          const __nv_fp8x2_e4m3 e0(make_float2(yv[0], yv[1])), e1(make_float2(yv[2], yv[3]));
+          const uint32_t w4 = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+          *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(out) + base + h * 128) = w4;
+          continue;
+        }
+      }
       uint2 packed;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -820,15 +837,24 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
         constexpr unsigned th = (std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96u : 192u;
         if constexpr (std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
           if (ADALN_E8 > 0.f && ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, true, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8, ADALN_E8B); return; }
-          if (ADALN_E8 > 0.f) { gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return; }
+          if (ADALN_E8 > 0.f) {
+            if (y && !noRes && !out2 && period >= 195 && period <= 65535 && rows == 5 * period && hopperKernels() && tri90::smCount() >= 114) {
+              if (rows <= 1536) pdlLaunch(gatedAddAdaLnSamplesK<R, false, true>, dim3(5, period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period,
+                                          scale2, shift2, out2, y2, gate2, ADALN_E8);
+              else gatedAddAdaLnSamplesK<R, false, true><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
+                                                                                             scale2, shift2, out2, y2, gate2, ADALN_E8);
+              return;
+            }
+            gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return;
+          }
           if (ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B); return; }
           if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
               rows == 5 * period && hopperKernels() && tri90::smCount() >= 114) {
             auto kernel = out2 ? gatedAddAdaLnSamplesK<R, true> : gatedAddAdaLnSamplesK<R, false>;
             if (rows <= 1536) pdlLaunch(kernel, dim3(5, period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period,
-                                        scale2, shift2, out2, y2, gate2);
+                                        scale2, shift2, out2, y2, gate2, 0.f);
             else kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
-                                                            scale2, shift2, out2, y2, gate2);
+                                                            scale2, shift2, out2, y2, gate2, 0.f);
             return;
           }
         }
