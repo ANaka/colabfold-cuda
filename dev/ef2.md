@@ -1553,3 +1553,35 @@ Separate diagnostic at the other H100's full bcb4ec6a with its timed
 algorithm choice. FAST_ACCUM off/on, 12 GOL seeds, mean bond RMS
 0.02221/0.02241 Å, seed 3 at 0.0279/0.0284 Å. The earlier outlier from
 the isolated batched change did not recur. No accumulation change here.
+
+### H100 PCIe, two rows per warp in the fused pair transition, 2026-12-13
+
+On the direct 8 × 16 edge path, assign each half warp a row and put
+channels c and c+128 together. This keeps the original addition order
+for mean and variance while reducing shuffle instructions for 16 rows
+from 160 to 64 per warp. Eight lanes per row lost at three lengths.
+Splitting the weight producer and merging two widening tiles into
+a single wider MMA also failed to improve on this version.
+
+Isolated triOutTrans90K timings in us. Same SOL model as the direct
+edge change, with a 2.07 us launch floor. All output bytes matched.
+
+| Tokens | 4aeb3528 | New | Tensor | HBM | L2 | New / bound |
+|---|---:|---:|---:|---:|---:|---:|
+| 261 | 195.66 | 194.85 | 94.5 | 53.4 | 61.6 | 2.06× |
+| 522 | 754.90 | 742.90 | 378.1 | 213.4 | 238.1 | 1.96× |
+| 783 | 1691.06 | 1682.94 | 850.8 | 480.2 | 530.9 | 1.98× |
+
+CUPTI at 261 measured 274.02 → 271.39 ms over 1174 trunk calls.
+ESMFold2.1, 21 passes including LM, aligned 5CAJ repeated to length.
+Warm ABBA medians in ms, ten timings per build at 261 and four at each
+longer length. The 783 result is a tie within timing variation.
+
+| Tokens | 4aeb3528 | New | vs main c55cb2a7 |
+|---|---:|---:|---:|
+| 261 | 1012.80 | 1010.25 | 1.84× |
+| 522 | 3302.65 | 3292.40 | 1.86× |
+| 783 | 7140.45 | 7140.40 | 1.89× |
+
+Every warmup and timed PDB matched byte for byte. All eight GOL seeds
+also matched, mean ligand bond RMS 0.02169 Å and mean pLDDT 93.195.
