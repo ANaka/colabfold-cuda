@@ -1,0 +1,66 @@
+--- a/af3/src/af3.cu
++++ b/af3/src/af3.cu
+@@ -1378,2 +1378,8 @@
+ int main(int argc, char** argv) {
++  auto reportHistogram = []{
++    unsigned long long h[2][5]={};
++    auto e=cudaMemcpyFromSymbol(h,tr90::histogram,sizeof(h));
++    fprintf(stderr,"hist status %s\n",cudaGetErrorString(e));
++    for(int k=0;k<2;k++) fprintf(stderr,"w2zeros %d %llu %llu %llu %llu %llu\n",k,h[k][0],h[k][1],h[k][2],h[k][3],h[k][4]);
++  };
+   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+@@ -1393,3 +1399,5 @@
+   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af3", argc, argv, foldMain);
+-  return foldMain(argc, argv);
++  int rv = foldMain(argc, argv);
++  reportHistogram();
++  return rv;
+ }
+--- a/af3/src/trans90.cuh
++++ b/af3/src/trans90.cuh
+@@ -18,2 +18,3 @@
+ namespace tr90 {
++__device__ unsigned long long histogram[2][5];
+ #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+@@ -422,2 +423,19 @@
+       }
++      if (!F32 && t == 0 && row0 + BM <= p.rows) {
++        // A lane owns two pairs on each row, separated by eight columns.
++        // Count +/- zero in the actual half representation consumed by W2.
++        int counts[5]={};
++#pragma unroll
++        for(int u=0;u<8;++u){
++          unsigned x=hf[u/2][u%2], y=hf[u/2][u%2+2];
++          int z=((x&32767)==0)+((x&0x7fff0000)==0)+((y&32767)==0)+((y&0x7fff0000)==0);
++#pragma unroll
++          for(int i=0;i<5;++i)counts[i]+=z==i;
++        }
++#pragma unroll
++        for(int i=0;i<5;++i){
++          unsigned n=__reduce_add_sync(0xffffffffu,(unsigned)counts[i]);
++          if(lane==0 && n) atomicAdd(&tr90::histogram[0][i],(unsigned long long)n);
++        }
++      }
+       barWait(wFull + s3, ((w + 2) / NSLOT) & 1);
+--- a/af3/src/gout90.cuh
++++ b/af3/src/gout90.cuh
+@@ -659,2 +659,19 @@
+         }
++        if (it == 0 && valid && b0+64 <= p.n) {
++          // A lane owns two pairs on each row, separated by eight columns.
++          // Count +/- zero in the actual half representation consumed by W2.
++          int counts[5]={};
++#pragma unroll
++          for(int u=0;u<8;++u){
++            unsigned x=hf[u/2][u%2], y=hf[u/2][u%2+2];
++            int z=((x&32767)==0)+((x&0x7fff0000)==0)+((y&32767)==0)+((y&0x7fff0000)==0);
++#pragma unroll
++            for(int i=0;i<5;++i)counts[i]+=z==i;
++          }
++#pragma unroll
++          for(int i=0;i<5;++i){
++            unsigned n=__reduce_add_sync(0xffffffffu,(unsigned)counts[i]);
++            if(lane==0 && n) atomicAdd(&tr90::histogram[1][i],(unsigned long long)n);
++          }
++        }
+         barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
