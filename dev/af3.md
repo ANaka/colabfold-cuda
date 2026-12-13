@@ -5913,3 +5913,67 @@ All 1,188 PDB and confidence file comparisons matched. On the
 eight seeds with five samples each. Bond RMS mean, median and
 max were 0.02997, 0.02898 and 0.06474 Å on both builds. Mean
 pLDDT was 93.90925. The C++ pin and AF3, AF2 and EF2 gates passed.
+
+### Chai-1, 64-channel attention on the 114-SM H100
+
+Extend the earlier 40-column product to 72 columns. The
+128-byte swizzle puts the ones at the next column block.
+For each set of 16 keys the descriptor advances V by 2 KiB
+and reduces the offset to the ones by the same amount.
+Use the packed maxima from H100 0c6a303e and overlap the next
+16 exponentials with the preceding product. The reduction
+order stays fixed.
+
+Standalone pilots at 783 tokens, speed ratios against 7d6a9ee2.
+The first trial still issued a separate row sum. The next
+trials varied the number of keys prepared before issue and
+finally grouped all four products under one commit.
+
+| Schedule | FP16 | FP8 |
+|---|---:|---:|
+| Packed maxima and 16-key overlap | 0.989× | 1.077× |
+| Joined, 16 keys per commit | 1.043× | 1.104× |
+| Joined, 32 keys per commit | 1.044× | 1.062× |
+| Joined, 64 keys before issue | 1.038× | 1.030× |
+| Joined, issue every 16 keys, commit once | 1.065× | 1.113× |
+
+Final probes in µs, one square, synthetic inputs. Both ordinary
+and rising-bias checks matched all bytes at 261, 320, 522, 576,
+600, 783 and 1044 tokens in both modes. Normal bias below.
+
+| Mode | Tokens | Before | After | Limiting estimate | Ratio to floor |
+|---|---:|---:|---:|---|---:|
+| FP16 | 261 | 162.36 | 153.85 | HBM 89.4 | 1.72× |
+| FP16 | 522 | 782.53 | 749.42 | HBM 357.7 | 2.10× |
+| FP16 | 783 | 2415.85 | 2360.07 | tensor 862.7 | 2.74× |
+| FP8 | 261 | 120.46 | 111.97 | HBM 53.8 | 2.08× |
+| FP8 | 522 | 592.70 | 558.20 | HBM 215.2 | 2.59× |
+| FP8 | 783 | 2186.20 | 1916.35 | L2 732.0 | 2.62× |
+
+Kept D32 unchanged. At 522 the 16, 32 and 64-key schedules
+lost 3.5–5.3% on the ungated 40-column path. One commit gave
+372.60 µs against 368.82, 3.19× the estimated L2 floor. Gated
+gave 408.19 against 410.90, 3.37× its floor. Packed maxima in
+tok90 lost 2.7–5% at 261 and changed 522 by at most 1%.
+
+Chai-1 warm forward ms against 7d6a9ee2, ESM excluded, one
+complex of aligned 5CAJ A copies. 11 recycles, second order,
+200 steps, five samples. Discard one warm ABBA group. Measure
+two ABBA groups at 261 and 522, one at 783. Savings are medians
+of paired differences by occurrence.
+
+| Mode | Tokens | Trunk | Saving | Whole call | Saving | Wins |
+|---|---:|---:|---:|---:|---:|---:|
+| default | 522 | 3371.15 → 3328.00 | 45.60 | 4773.05 → 4730.70 | 44.80 | 4/4 |
+| --no-fp8 | 522 | 4853.25 → 4808.90 | 44.70 | 6521.50 → 6473.30 | 48.20 | 4/4 |
+| default | 261 | 965.60 → 954.50 | 10.90 | 1631.00 → 1619.80 | 11.20 | 4/4 |
+| --no-fp8 | 261 | 1356.55 → 1344.40 | 11.45 | 2184.35 → 2172.00 | 12.00 | 4/4 |
+| default | 783 | 8363.75 → 8182.35 | 181.40 | 10775.05 → 10587.10 | 187.95 | 2/2 |
+| --no-fp8 | 783 | 11760.65 → 11584.10 | 176.55 | 14520.30 → 14338.10 | 182.20 | 2/2 |
+
+All 1,044 file comparisons matched. The 267-token GOL case
+matched 144 files over eight seeds, five samples each. Bond RMS
+mean, median and maximum 0.03193, 0.02802 and 0.07058 Å, mean
+pLDDT 94.74875 on both builds. This checks equivalence to the
+parent. AF3 has no LF_E8_SAT instrumentation here. The C++ pin
+and AF3, AF2 and EF2 gates passed.

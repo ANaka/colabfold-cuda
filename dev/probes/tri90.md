@@ -111,3 +111,24 @@ the layout preserves results on identical inputs.
 TRI90_PLANE_ALIGN=32 python3 dev/probes/tri90.py input8-unsplit --lengths 261
 TRI90_PLANE_ALIGN=64 python3 dev/probes/tri90.py out-in8 --against 731f257c --lengths 522 783 1037 --check
 ```
+
+### Chai-1 attention on 114 SMs
+
+Use `flash64` for the FP16 inputs and BF16 output or
+`flash64-gated` for FP8 inputs and gated FP8 output. The driver
+groups lengths by the query schedule and last key tile width,
+compiling just the required specializations. FP8 requires at
+least five query tiles and excludes seven. Each timing covers
+one square grid. A whole call may split the grid into chunks.
+
+```sh
+python3 dev/probes/tri90.py flash64 --against 7d6a9ee2 --lengths 261 522 600 783 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash64-gated --against 7d6a9ee2 --lengths 261 522 600 783 --check
+```
+
+With FLASH_STRESS=1 the bias rises at every 64-key boundary
+to exercise rescaling of the running numerator and denominator.
+The tensor floor charges the padded query rows and final key
+tile, 64 channels of scores and 72 channels of value and sum.
+The L2 estimate assumes each query group rereads K, V and bias.
+The HBM estimate charges each useful input and output once.

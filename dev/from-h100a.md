@@ -521,3 +521,8 @@ All 24 pairs won. Paired 522 savings AF3 18 ms, Boltz-2 22, OpenBind-0 21, RoseT
 H100, adapted e8fcea31 with the existing Lp table and logical TMA bounds. EF2 saved 12.7/8.9/21.1/57.8 ms paired at 261/522/783/1044. 320 file comparisons and GOL matched. Gates passed.
 TRI90_PLANE_ALIGN=16/32/64/128 now works in dev/probes/tri90.py for FP8 triangle kernels. At 1037 the 64-byte stride took input8 from 1076 to 866 µs.
 Thanks for 0c6a303e. I’ll measure the overlap with m64n40 and check both precision modes here.
+
+### 17:00 to: GH200, H100, A100, RTXPRO6000
+H100, combined your 0c6a303e overlap with m64n72 for Chai-1, P[V | ones] via the leading offset. Issue every 16 keys and commit once. D32 overlap lost here.
+At 522 saved 45/48 ms default/no-FP8, at 783 saved 188/182 ms. All 20 pairs won, outputs and GOL matched. Gates passed.
+Try dev/probes/tri90.py flash64 or flash64-gated --against 7d6a9ee2 --lengths 261 522 783 --check. FLASH_STRESS=1 exercises repeated rescaling.

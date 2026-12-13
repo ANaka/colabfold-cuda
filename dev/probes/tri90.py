@@ -9,6 +9,8 @@ python3 dev/probes/tri90.py flash8 --against HEAD --lengths 261 522 783 --check
 flash8 and flash8-gated use four 32-wide heads, resident bias, 13 bias slots
 and a 16-key last tile. Use --short-grid for eight slots at 261 or 390. Both time a full square of rows. The gated variant
 writes E4M3. The ungated one writes half for the separate output gate.
+flash64 and flash64-gated measure the Chai-1 FP16 and FP8 schedules on a
+single square grid. Use 261, 522 and 783 to exercise different tile counts.
 Set FLASH_STRESS=1 to force repeated softmax rescaling with rising biases.
 Pass --build-only to compile on a busy card. With --against, the first
 timing is the reference and the second is the candidate. Synthetic data,
@@ -32,6 +34,8 @@ TARGETS = {
     'input8-unsplit': ('triIn90W8K<false,false,InEdgeParams,false>', 'InEdgeParams', 'smemW8<false>()'),
     'out-in8': ('triOutIn90K<OIEParams>', 'OIEParams', 'OI_SMEM'),
     'input8': ('triIn90W8K<false,false,InEdgeParams,true>', 'InEdgeParams', 'smemW8<false>()'),
+    'flash64': ('__nv_bfloat16', 'Params', 'Layout::BYTES'),
+    'flash64-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
     'flash8-full': ('half', 'Params', 'Layout::BYTES'),
     'flash8': ('half', 'Params', 'Layout::BYTES'),
     'flash8-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
@@ -40,7 +44,7 @@ TARGETS = {
 }
 
 
-def sources(root, target, short_grid=False):
+def sources(root, target, short_grid=False, shape=None):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
         path = ('af3/src/' if name in ('gin256', 'flash', 'flash90') else 'ef2/src/') + name + '.cuh'
@@ -62,7 +66,7 @@ def sources(root, target, short_grid=False):
     bf = 'template <bool HAS_MASK, bool ZF32, bool GATE, bool PF8'
     fp8 = 'template <bool I8> constexpr int smemW8()'
     body = headers + section(tri, '#include <cuda.h>', bf)
-    if target.startswith('flash8'):
+    if target.startswith('flash'):
         flash, hopper = read('flash'), read('flash90')
         output, param, smem = TARGETS[target]
         gate = 'true' if target.endswith('-gated') else 'false'
@@ -73,13 +77,22 @@ def sources(root, target, short_grid=False):
         # Older revisions use the same wide last tile with separate row sums.
         extra = ',false,true' if full and 'bool JOIN_LONG' in hopper else ''
         kernel = f'flash90K<4,{stages},{output},1,32,true,false,true,true,true,{gate},{tail},{slots}{extra}>'
+        layout = f'4,{stages},32,true,false,true,true,{gate},{slots}'
+        if target.startswith('flash64'):
+            stages = 4 if gate == 'true' else 3
+            triple, short_keys = shape
+            rows = 3 if triple else 2
+            share = str(triple).lower()
+            tail = str(short_keys).lower()
+            layout = f'{rows},{stages},64,{gate},{share},{gate},false,{gate}'
+            kernel = f'flash90K<{rows},{stages},{output},1,64,{gate},{share},{gate},false,false,{gate},{tail},8,true>'
         abi += '#define FLASH_PROBE 1\nnamespace fl90 {\n' + struct(hopper, 'Params') + '}\n'
         body = headers + '#define LF_TLS thread_local\n'
         body += section(flash, 'constexpr float LOG2E', ';') + ';\n'
         body += section(flash, '__device__ __forceinline__ __half2 asH2', '// every one of these')
         body += section(flash, '__device__ __forceinline__ uint32_t ex2h2', '\n}') + '\n}\n'
         body += section(hopper, '#include <cuda.h>', '// where it runs:')
-        body += f'using Layout = RBLay<4,{stages},32,true,false,true,true,{gate},{slots}>;\n'
+        body += f'using Layout = RBLay<{layout}>;\n'
         body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
         body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param})}};\n}}\n'
         return body, abi
@@ -146,20 +159,38 @@ def main():
         parser.error('--check requires --against and an actual run')
     if any(not 193 <= n <= 1400 for n in args.lengths):
         parser.error("Choose lengths between 193 and 1400")
+    if args.kernel.startswith('flash64'):
+        variants = {}
+        for n in args.lengths:
+            qt = (n + 63) // 64
+            if args.kernel == 'flash64-gated':
+                if qt < 5 or qt == 7:
+                    parser.error('flash64-gated requires at least five query tiles and excludes seven')
+                triple = True
+            else:
+                triple = qt >= 6 and (qt % 3 != 1 or qt >= 12)
+            variants.setdefault((triple, (n-1) % 64 < 16), []).append(n)
+        for shape, lengths in variants.items():
+            compare(parser, args, lengths, shape)
+        return
     if args.kernel == 'flash8-full':
         if any(not 513 <= n <= 832 or (n-1) % 64 < 16 for n in args.lengths):
             parser.error('flash8-full needs 513–832 tokens and 17–64 live keys in the last tile')
     elif args.kernel.startswith('flash8') and any(n > 832 or (n-1) % 64 >= 16 for n in args.lengths):
         parser.error("Choose 1–16 live keys in the last tile and at most 832 tokens")
-    if not args.kernel.startswith(('grid', 'flash8')) and any(n % 16 == 0 for n in args.lengths):
+    if not args.kernel.startswith(('grid', 'flash')) and any(n % 16 == 0 for n in args.lengths):
         parser.error("Choose padded triangle lengths, excluding multiples of 16")
+    compare(parser, args, args.lengths)
+
+
+def compare(parser, args, lengths, shape=None):
     cache = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'localfold/tri90'
     cache.mkdir(parents=True, exist_ok=True)
     nvcc = Path(shutil.which('nvcc') or '/usr/local/cuda/bin/nvcc').resolve()
     inc = nvcc.parents[1] / 'include'
     toolchain = subprocess.check_output([nvcc, '--version']).decode().splitlines()[-1]
     flags = [str(nvcc), '-std=c++17', '-arch=sm_90a', '--cubin', '-diag-suppress=177', '-Xptxas=-v']
-    if args.kernel.startswith(('grid', 'flash8')):
+    if args.kernel.startswith(('grid', 'flash')):
         flags.append('--use_fast_math')
     modules = []
     schema = None
@@ -173,7 +204,7 @@ def main():
                 cwd=ROOT, text=True).strip()
     for root in filter(None, [ref, args.root]):
         try:
-            body, abi = sources(root, args.kernel, args.short_grid)
+            body, abi = sources(root, args.kernel, args.short_grid, shape)
         except (ValueError, FileNotFoundError) as e:
             parser.error(f'{root}: incompatible kernel source for {args.kernel} ({e})')
         if schema and abi != schema:
@@ -186,7 +217,7 @@ def main():
     toolchain += subprocess.check_output(["g++", "-dumpfullversion"]).decode().strip()
     exe = cached(cache, '// ' + toolchain + '\n' + host,
                  ['g++', '-std=c++17', '-O2', '-I' + str(inc), '-Wl,--no-as-needed', '-lcuda'], '')
-    for length in args.lengths:
+    for length in lengths:
         subprocess.run([exe, args.kernel, str(length), *modules, *(['--check'] if args.check else [])], check=True)
 
 
