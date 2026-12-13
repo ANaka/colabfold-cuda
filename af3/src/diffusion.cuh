@@ -1509,7 +1509,21 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
-    { std::string wq = qkvgWeight(B, C, Wd, false);
+    bool kqNorm = hasW(B + ".queryLayerNormScale");
+    bool useO8 = false, qkvOnly = false;
+    if constexpr (std::is_same_v<T, half>) {
+      static const bool o8on = fp8TriHopper() && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
+      useO8 = o8on && !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
+      // Chai-1's loader synthesizes a zero gatingQuery. Keep sigmoid(0) in tok90
+      // and project just the three live matrices into contiguous rows.
+      qkvOnly = useO8 && ADA_RAW && !kqNorm && grows > 1024 && tri90::smCount() == 114;
+    }
+    if (qkvOnly) {
+      auto wq = concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
+                                                {B + ".vProjection", Wd, false}});
+      linear<T, T>(x, qkvg, grows, C, 3 * Wd, wq);
+    } else {
+      std::string wq = qkvgWeight(B, C, Wd, false);
       if (grows) {
         bool qDone = false;
         if constexpr (std::is_same_v<T, half>) {
@@ -1521,7 +1535,6 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!qDone) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
       }
     }
-    bool kqNorm = hasW(B + ".queryLayerNormScale");
     if (kqNorm && krows) {
       if (Wd == 768)
         kqNormVecK<T, 6><<<dim3((unsigned)krows, 2), std::is_same_v<T, half> ? 96u : 192u, 0, STREAM>>>(at(qkvg, 4 * Wd), W(B + ".qBias"), W(B + ".queryLayerNormScale"),
@@ -1552,13 +1565,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // (a Hopper card's FP8 forms: the attention's output e4m3 at x2 straight out of tok90 - its own instantiation - for an FP8
       // output projection below. 5CAJ is 0.02 A from the exact fold with it; emulated at x0.5 to x8 the same; x16 clips and
       // loses 4.5 pLDDT. AF3_OUT8=0 for the f16 projection)
-      static const bool o8on = fp8TriHopper() && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
       o8 = nullptr;
-      if (o8on && !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64) {
+      if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
         tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false;
-        flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
+        if (qkvOnly) tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, reinterpret_cast<half*>(o8), n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
+        else flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
         tk90::TOK90_E8 = 0.f;
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }

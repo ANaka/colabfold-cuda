@@ -3835,3 +3835,86 @@ all 40 samples moved less, 0.10181 → 0.10471 Å. Boltz-2 selected
 mean rose 0.02180 → 0.02348 Å, all-sample mean 0.02431 → 0.02432 Å.
 The small timing gain did not justify the outlier risk. Kept the
 original dispatch.
+
+### H100 PCIe, Chai-1 diffusion without the synthetic gate matrix, 2026-12-13
+
+The Chai-1 loader in cpp/featurise/af3_weights.h supplies zeros for
+the token gatingQuery. The existing path projects all four matrices
+and cancels sigmoid(0) = 0.5 with a factor of two in the output
+projection. Keep both factors in their original positions and remove
+the fourth matrix. This saves one quarter of the projection MACs,
+one quarter of its output writes, the gate's TMA loads and its
+sigmoid instructions. At 261, each of 6368 blocks avoids writing
+1312 × 768 × 2 bytes, 12.83 GB per fold. Buffer capacity unchanged.
+Only on 114 SMs for Chai-1's unsharded, unmasked tok90 FP8 output
+path with no QK norm and more than 1024 padded projection rows.
+
+Standalone test, five samples, median of 11 groups of 20 calls,
+times in us. Compared full QKVG with zero G to compact QKV with
+the same random QKV weights, inputs and bias. Attention output
+matched byte for byte at each length. Last column times both calls
+back to back. Standalone timings do not include stream contention.
+
+For M = roundUp(5n,16) and W = 768, QKV uses 3MW² FP16 MACs,
+reads 2MW + 6W² bytes and writes 6MW. Attention uses 10n²W MACs,
+reads 30nW + 32n² bytes and writes 5nW. HBM floors are cold reads
+at 1.949 TB/s plus writes at 1.986 TB/s. L2 for attention includes
+repeated K/V once per group of queries and bias once per sample.
+Measured 371.6 T FP16 MAC/s, 78 GB/s L2 to each of 114 SMs and
+2.07 us launch.
+For projection L2 traffic use 128 × 224 output tiles, the cuBLAS
+kernel seen at 261. This is an estimate at other lengths, where
+cuBLAS may pick a different tile. Count the input 18 times and
+the weights ceil(M/224) times. Times are divided by the largest
+bound for each new kernel.
+
+| n | Projection | Tensor | HBM | L2 | Ratio | Attention | Tensor | HBM | L2 | Ratio | Both |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 205 | 14.58 → 11.20 | 4.95 | 5.05 | 5.22 | 2.14× | 13.79 → 12.67 | 0.87 | 3.51 | 2.35 | 3.61× | 28.75 → 24.28 |
+| 261 | 15.50 → 12.79 | 6.25 | 5.89 | 6.47 | 1.98× | 18.77 → 17.95 | 1.41 | 4.71 | 3.71 | 3.81× | 34.86 → 31.16 |
+| 292 | 19.03 → 13.99 | 7.01 | 6.39 | 7.36 | 1.90× | 17.71 → 16.66 | 1.76 | 5.42 | 4.31 | 3.08× | 37.20 → 31.15 |
+| 390 | 21.14 → 17.53 | 9.29 | 7.88 | 9.65 | 1.82× | 28.71 → 24.04 | 3.14 | 7.86 | 5.77 | 3.06× | 51.00 → 41.52 |
+| 522 | 26.94 → 23.81 | 12.49 | 9.97 | 12.93 | 1.84× | 41.71 → 35.03 | 5.63 | 11.65 | 9.86 | 3.01× | 70.48 → 61.61 |
+| 783 | 41.76 → 31.34 | 18.67 | 14.00 | 19.35 | 1.62× | 70.22 → 64.32 | 12.67 | 20.84 | 21.18 | 3.04× | 125.05 → 108.15 |
+| 1044 | 55.65 → 44.82 | 24.91 | 18.08 | 25.82 | 1.74× | 135.91 → 125.22 | 22.53 | 32.26 | 36.74 | 3.41× | 214.94 → 184.28 |
+| 1305 | 67.72 → 57.48 | 31.08 | 22.11 | 32.24 | 1.78× | 209.53 → 188.67 | 35.20 | 45.91 | 56.57 | 3.34× | 300.25 → 264.44 |
+
+The two-query-tile path also overlaps QK for the next tile with PV
+for the current tile. Compared with compact QKV without this overlap,
+attention alone at 522/783 fell from 41.55/72.82 to 35.03/64.32 us
+in separate trials. The one-query-tile path already overlaps them.
+
+First trial without the additional overlap, Chai-1 5CAJ with deep MSA,
+11 passes and second-order diffusion with five samples, excluding ESM2.
+At 261, eight warm folds per arm in ABBA order gave 1701.40 → 1662.90
+ms including 640.00 → 607.15 ms diffusion. At 522, four per arm gave
+5282.90 → 5231.85 ms including 1333.95 → 1281.05 ms diffusion.
+CUPTI at 261 measured 116.02 → 99.33 ms projection and 141.47 → 132.64
+ms attention across 6368 calls each. These kernel times can overlap
+with the transition on another stream.
+At 783 the same trial gave 11471.25 → 11332.50 ms including
+2161.35 → 2022.10 ms diffusion. All individual sample files matched.
+
+The final build with the overlap, warm fold medians against bfdf0392.
+Each input repeats the chain and the alignment to length. The
+261-token case has six timed folds per arm, the others four, in
+ABBA order. These are the internal fold times excluding ESM2.
+
+| Tokens | Fold ms | Diffusion ms | Saved ms | vs main c55cb2a7 |
+|---|---:|---:|---:|---:|
+| 261 | 1722.80 → 1688.00 | 648.85 → 617.05 | 34.80 | 2.32× |
+| 522 | 5289.10 → 5215.35 | 1336.35 → 1261.30 | 73.75 | 2.44× |
+| 783 | 11483.40 → 11319.05 | 2162.95 → 1994.95 | 164.35 | 2.51× |
+
+All five samples from each warmup and timed fold matched byte for
+byte at all three lengths. All 40 individual ATP predictions matched
+over eight seeds. Mean selected ATP bond RMS 0.04835 Å, worst
+0.05826 Å, mean pLDDT 93.57. AF3, EF2 and AF2 gates passed with
+unchanged baselines.
+
+Follow-up to the separate goutTrans90K trial at GH200's suggestion.
+At 267 with GOL, RoseTTAFold3 seeds 8 through 19 gave mean selected
+bond RMS 0.10200 → 0.10092 Å and worst 0.11397 → 0.11274 Å. Across
+all 20 seeds, mean 0.10075 → 0.10576 Å. The earlier 0.19413 Å outlier
+did not recur. Evidence for a systematic effect is weak. The tiny
+whole-fold savings and changed outputs still favor leaving it off.
