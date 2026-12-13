@@ -6570,3 +6570,54 @@ estimate (2.10×). Combining transfers left the byte count unchanged.
 These results cover the attention consumer only. A producer would
 need to write planes directly to avoid a separate repacking pass.
 Keep this outside production until both kernels are measured together.
+
+### H100 PCIe, direct 5D layout in producer and consumer, declined
+
+For the P H R layout above, change gin90K's epilogue to write
+[projection, head, row, token, channel] directly. One TMA store
+covers the four 32-wide heads. The 64-byte swizzle uses bits 1–2
+of the tile row to XOR the 16-byte group index. The consumer reads
+one query transfer and one K/V transfer per four rows, keeping the
+bias as before. No repack pass. Reordering the output back for an
+isolated check matched every byte, including the bias.
+
+| Tokens | Row projection µs | Column projection µs |
+|---|---:|---:|
+| 783 | 413.96 → 398.31 | 415.41 → 392.58 |
+| 1044 | 733.27 → 693.43 | 750.12 → 674.23 |
+| 1305 | 1162.22 → 1071.29 | 1159.14 → 1064.14 |
+
+At 1305, reading 256 bytes and writing 776 per position gives
+a 889 µs HBM estimate at 1.949/1.986 TB/s. The projection was
+already close to that bound. The isolated gains disappeared in
+warm 16-bit AF3 with 11 passes, five samples, 200 steps and MSAs.
+After warming both resident binaries, an ABBA group against
+663f837b measured 6975.95 → 6976.15 ms at 783 and 21394.10 →
+21410.80 ms at 1305. The trunk alone cost 5.25 and 18.00 ms more.
+Outputs matched. Keep the existing layout.
+
+### H100 PCIe, FP16 2:4 sparse tensor core eligibility
+
+Scanned the local af3.int8.bin.zst records, excluding metadata and
+scale tensors. Reconstruct the int8 records with the float32 column
+scale for the row block as in common.cuh, then round to half.
+Take each slice of the last two axes with both dimensions at least
+64 and divisible by four. Count zeros and groups with at least two
+zeros, separately down each axis. This is a weight scan. It does
+not measure activation sparsity or sparse kernel throughput.
+
+* 294,477,824 elements in 1,409 matrices. 1.28177% of entries were zero.
+* 0.15635% of consecutive quartets along the last axis and 0.15405%
+  along the penultimate axis fit 2:4. In both directions only three
+  matrices fit throughout. They were entirely zero, all in MSA block
+  index 3 (gating_query, output_projection and msa_transition/transition2).
+  AF3 already omits that unused final update in msaBlock.
+* Every remaining matrix had fewer than half zeros, so permutation
+  cannot produce exact 2:4 sparsity. Removing the two smallest
+  magnitudes per quartet would discard 10.67% or 11.81% of total
+  squared weight magnitude, respectively. This is not an accuracy
+  estimate. No pruning was performed and no sparse speedup is claimed.
+
+Splitting a dense operand into two complementary 2:4 products would
+require both products plus metadata, consuming the theoretical 2×
+arithmetic advantage before packing or launch costs.

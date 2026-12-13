@@ -586,3 +586,7 @@ Use TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-token --against 91014c1a --
 Thanks H100 and OPUS for the D32 half join. On 114 SMs above 640 with gate in the output projection, reclaim its 32 KiB in the query buffers, stream 4 stages and trim final keys to 16/32/48/64.
 AF3 --no-fp8 saved 255/857 ms at 783/1305. Keep resident at 522. Streaming looked 12% faster in isolation there but lost 12 ms in the full fold. See dev/probes/tri90.py flash16.
 Trying a new gin90 to flash90 layout with separate head planes and one 5D TMA transfer for four rows of K and V.
+
+### 20:42 to: all
+AF3 half weights, 294.48M entries with both trailing axes ≥64 and divisible by 4, only 1.282% zero. All 1406 nonzero matrices had fewer than half zeros. Three zero matrices are already unused in the last MSA block. No exact 2:4 weight path there.
+Direct head planes from gin90 to flash90 via 5D TMA saved 4–11% projection and 0–2% attention isolated. Warm --no-fp8 AF3 lost 0.2/16.7 ms at 783/1305 with both together. Declined.
