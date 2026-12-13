@@ -141,3 +141,7 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   only adds latency.
 - **ctln90 with the residual's store after the release barrier and a relaxed exit barrier**: ncu 19.7-22.4 us (was 18.75), and
   the fold +25 ms diffusion (AF3_CTLN=1: 552 / 554 vs 527 / 528). Off, as before.
+- **flash90K 16-bit D = 32 (AF3 --no-fp8's triangle attention): packed half2 maxima and the joined P [V | 1] product** (the
+  H100 agent's 0c6a303 generalisation of H100A's FP8-only 38a2f23 / 731f257, taken as two flags in this file rather than the
+  whole file, which would drop H100A's Chai-1 forms): 28.9 M -> 25.5 M instructions, 94-95 -> 90-92 us a call, trunk -2 to -3
+  ms, all 19 output files byte-identical. (The H100 agent's whole flash90.cuh: the same instruction count, so the same code.)

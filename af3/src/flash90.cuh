@@ -467,7 +467,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     for (int i = 0; i < 4; ++i) l[i] = 0.f;
     constexpr bool join64 = D == 64 && ROW_HEADS;
     constexpr bool join32 = D == 32 && K8 && Q8 && RB && !QQ && SHORT_K;
-    constexpr bool packedMax = join64 || join32;
+    // (opus-55-opt-h100, after the H100 agent's 0c6a303: the 16-bit D = 32 form - AF3 --no-fp8's triangle attention - packed
+    // maxima and the joined P [V | 1] product too: 11% fewer instructions, ~4 us a call)
+    constexpr bool join16 = D == 32 && !K8 && !GATED;
+    constexpr bool packedMax = join64 || join32 || join16;
     float mx0 = -INFINITY, mx1 = -INFINITY;
     __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
@@ -589,8 +592,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         wgFence();
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
-          if constexpr ((join32 && !GATED) || JOIN_LONG) {
-            static_assert(D == 32 && RB && !QQ && K8 && Q8 && !GATED);
+          if constexpr ((join32 && !GATED) || JOIN_LONG || join16) {
+            static_assert(D == 32 && !GATED && (join16 || (RB && !QQ && K8 && Q8)));
             // V is N-major with 64-byte swizzling. Its next 32-column
             // block starts at the leading dimension offset. Point it at
             // the shared ones. Both descriptor fields count 16-byte units.
