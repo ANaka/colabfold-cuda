@@ -736,13 +736,15 @@ __global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, f
 // Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
-template <bool RAW, bool Dual>
+template <bool RAW, bool Dual, bool PRE_COND = true>
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
                       const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2) {
   constexpr int B = Dual ? 2 : 1;
-  PDL_WAIT(); PDL_TRIGGER();
+  if (!PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
+  // (opus-55-opt-h100) the conditioning - gate, scale, shift: the step's, written before the sampler - read BEFORE the
+  // programmatic wait, under the previous kernel's tail; the residual and the update after it
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) { scale += oN; shift += oN; if (scale2) { scale2 += oN; shift2 += oN; } if (gate) gate += oR; if (gate2) gate2 += oR; } }
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -752,15 +754,20 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   uint2 update[B][2], cond[B][3][2];
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
 #pragma unroll
     for (int b = 0; b < B; ++b) {
-      update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
       const int col = c + h * 128;
-      cond[b][0][h] = *reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col);
-      cond[b][1][h] = *reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col);
-      cond[b][2][h] = *reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * lds + col);
+      cond[b][0][h] = __ldg(reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col));
+      cond[b][1][h] = __ldg(reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col));
+      cond[b][2][h] = __ldg(reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * lds + col));
     }
+  }
+  if (PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
+#pragma unroll
+    for (int b = 0; b < B; ++b) update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
   }
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
@@ -823,7 +830,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if (ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B); return; }
           if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
               rows == 5 * period && hopperKernels() && tri90::smCount() == 114 && !fp8TriHopper()) {
-            auto kernel = out2 ? gatedAddAdaLnSamplesK<R, true> : gatedAddAdaLnSamplesK<R, false>;
+            static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
+            auto kernel = preCond ? (out2 ? gatedAddAdaLnSamplesK<R, true, true> : gatedAddAdaLnSamplesK<R, false, true>)
+                                  : (out2 ? gatedAddAdaLnSamplesK<R, true, false> : gatedAddAdaLnSamplesK<R, false, false>);
             pdlLaunch(kernel, dim3(5, period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period,
                       scale2, shift2, out2, y2, gate2);
             return;

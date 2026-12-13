@@ -124,3 +124,11 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   nvjet reads 22 MB. The planes tin90 just wrote (38 MB) do not survive in L2, so the contraction's floor is ~28 us of
   DRAM at 2 TB/s - cuBLAS is near it. The lever is L2 residency (tin90 + contraction in channel halves, ~19 MB live), not tiling.
 - **atomQkv90LnK loads front-loaded** (all four rounds of global loads issued together): diffusion +3 ms. Reverted.
+- **ctln90 revisited** (still OFF, AF3_CTLN=1): 27.5 -> 17.1 us on the out projection's critical path, against 13.2 for
+  f16CtK + gatedAddAdaLnSamplesK. (1) 🔴 **this card holds 27 four-CTA clusters at one CTA an SM** (cudaOccupancyMaxActive-
+  Clusters: 27 of 4, 13 of 8, 6 of 16 - GPC sizes), and 48-row tiles made 28: the 28th cluster ran as a second wave. 64-row
+  tiles: 21 clusters, one wave, a fourth warpgroup for the epilogue's 8 threads a row (23.3 -> 17.1). (2) the epilogue's
+  conditioning read before the programmatic wait and the residual right after it, under the main loop (27.5 -> 23.3).
+  Left: 84 SMs stream 295 KB of weights each; a 2-D cluster with the weights TMA-multicast down the rows is what could
+  take it under 13.
+- **gatedAddAdaLnSamplesK conditioning before the PDL wait** (kept, AF3_PRECOND): level (-1.6 / 0 ms).

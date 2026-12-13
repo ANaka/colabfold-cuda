@@ -14,7 +14,9 @@ struct P {
   float* act; const half* gate; const half* scale; const half* shift; half* out;
   int M, K, ldg, lds, period;
 };
-constexpr int NW = 3, BW = 64 * NW, BM = 48, BK = 64, ST = 7;
+// (BM 64, not 48: 1,305 rows at 48 are 28 four-CTA clusters, and this card holds 27 at one CTA an SM - the 28th ran as a
+// second wave. 21 at 64. A fourth warpgroup joins the epilogue, 8 threads a row)
+constexpr int NW = 3, BW = 64 * NW, BM = 64, BK = 64, ST = 7, NTHR = 512;
 constexpr int WB = BW * BK * 2, XB = BM * BK * 2, SB = WB + XB;
 constexpr int SMEM = ST * SB + 128;
 static_assert(SMEM + BM * 8 <= 232448, "ctln90 shared memory");
@@ -31,7 +33,7 @@ __device__ __forceinline__ float2 ldCluster(const float2* local, unsigned rank) 
 }
 #endif
 
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(384, 1) ctLn90K(const __grid_constant__ P p) {
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(NTHR, 1) ctLn90K(const __grid_constant__ P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace dgemm90;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -47,22 +49,49 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(384, 1) ctLn90K(cons
     fence_barrier_init();
     for (int s = 0; s < pre; ++s) { mbar_expect(bars + s, SB); tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0); }
   }
+  // (opus-55-opt-h100) the epilogue's operands asked for under the main loop: the conditioning (the step's, written before
+  // the sampler) before the programmatic wait, the residual after it - ncu had a third of the stall samples on them
+  const int r = tid >> 3, pp = tid & 7, row = m0 + r;
+  const bool live = row < p.M;
+  const size_t token = live ? (size_t)(row % p.period) : 0;
+  const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
+  uint4 gv[3], scv[3], shv[3];
+  float4 a0v[3], a1v[3];
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const int gc = n0 + j * 64 + pp * 8;
+    if (live) {
+      gv[j] = __ldg(reinterpret_cast<const uint4*>(p.gate + oR + token * p.ldg + gc));
+      if (p.out) {
+        scv[j] = __ldg(reinterpret_cast<const uint4*>(p.scale + oN + token * p.lds + gc));
+        shv[j] = __ldg(reinterpret_cast<const uint4*>(p.shift + oN + token * p.lds + gc));
+      }
+    }
+  }
   PDL_WAIT(); PDL_TRIGGER();
   if (tid == 0)
     for (int s = 0; s < pre; ++s) tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    if (live) {
+      const float* ap = p.act + (size_t)row * 768 + n0 + j * 64 + pp * 8;
+      a0v[j] = *reinterpret_cast<const float4*>(ap); a1v[j] = *reinterpret_cast<const float4*>(ap + 4);
+    }
+  }
   __syncthreads();
 
   const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK * 2), sX_u = smem_u32(sX);
   float acc[BM / 2];
+  const bool mma = wg < NW;
   mbar_wait(bars + 0, 0);
-  stepF16<BM, 0>(acc, sW_u, sX_u);
+  if (mma) stepF16<BM, 0>(acc, sW_u, sX_u);
   for (int ch = 1; ch < nch; ++ch) {
     const int cur = ch % ST;
     mbar_wait(bars + cur, (ch / ST) & 1);
-    stepF16<BM, 1>(acc, sW_u + (uint32_t)(cur * WB), sX_u + (uint32_t)(cur * XB));
+    if (mma) stepF16<BM, 1>(acc, sW_u + (uint32_t)(cur * WB), sX_u + (uint32_t)(cur * XB));
     const int oldCh = ch - 2, nxtCh = oldCh + ST;
     if (oldCh >= 0 && nxtCh < nch) {
-      wgmma_wait<2>();
+      if (mma) wgmma_wait<2>();
       __syncthreads();
       if (tid == 0) {
         const int rslot = oldCh % ST;
@@ -72,14 +101,14 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(384, 1) ctLn90K(cons
       }
     }
   }
-  wgmma_wait<0>();
+  if (mma) wgmma_wait<0>();
   __syncthreads();
-  {                                    // the f16 products into [48 rows][64 columns] a warpgroup, 128-byte swizzled
+  if (mma) {                                    // the f16 products into [BM rows][64 columns] a warpgroup, 128-byte swizzled
     const uint32_t sO_u = smem_u32(sm + wg * 8192);
     const int mtx = lane >> 3;
     const uint32_t gran = (uint32_t)(2 * wiw + (mtx & 1));
 #pragma unroll
-    for (int c2 = 0; c2 < 3; ++c2) {
+    for (int c2 = 0; c2 < BM / 16; ++c2) {
       const int g0 = 2 * c2;
       const uint32_t hA0 = pack_h2(acc[4 * g0], acc[4 * g0 + 1]);
       const uint32_t hB0 = pack_h2(acc[4 * g0 + 2], acc[4 * g0 + 3]);
@@ -91,11 +120,6 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(384, 1) ctLn90K(cons
   }
   __syncthreads();
   // the epilogue: 8 threads a row, each three 8-column granules (one in each warpgroup's 64)
-  const int r = tid >> 3, pp = tid & 7, row = m0 + r;
-  const bool live = row < p.M;
-  const size_t token = live ? (size_t)(row % p.period) : 0;
-  const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
-  const half* gate = p.gate + oR;
   float v[3][8];
   float s = 0.f, ss = 0.f;
 #pragma unroll
@@ -104,10 +128,9 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(384, 1) ctLn90K(cons
     const uint4 yv = *reinterpret_cast<const uint4*>(sm + j * 8192 + r * 128 + ((pp ^ (r & 7)) << 4));
     if (live) {
       float* ap = p.act + (size_t)row * 768 + gc;
-      float4 a0 = *reinterpret_cast<const float4*>(ap), a1 = *reinterpret_cast<const float4*>(ap + 4);
-      const uint4 gv = *reinterpret_cast<const uint4*>(gate + token * p.ldg + gc);
+      const float4 a0 = a0v[j], a1 = a1v[j];
       const half* y = reinterpret_cast<const half*>(&yv);
-      const half* g = reinterpret_cast<const half*>(&gv);
+      const half* g = reinterpret_cast<const half*>(&gv[j]);
       v[j][0] = a0.x; v[j][1] = a0.y; v[j][2] = a0.z; v[j][3] = a0.w;
       v[j][4] = a1.x; v[j][5] = a1.y; v[j][6] = a1.z; v[j][7] = a1.w;
 #pragma unroll
@@ -130,15 +153,11 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(384, 1) ctLn90K(cons
     for (unsigned q = 0; q < 4; ++q) { const float2 t = ldCluster(&red[r], q); S += t.x; SS += t.y; }
     const float mean = S * (1.f / 768.f);
     const float inv = rsqrtf(fmaxf(SS * (1.f / 768.f) - mean * mean, 0.f) + 1e-5f);
-    const half* scale = p.scale + oN;
-    const half* shift = p.shift + oN;
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
       const int gc = n0 + j * 64 + pp * 8;
-      const uint4 scv = *reinterpret_cast<const uint4*>(scale + token * p.lds + gc);
-      const uint4 shv = *reinterpret_cast<const uint4*>(shift + token * p.lds + gc);
-      const half* sc = reinterpret_cast<const half*>(&scv);
-      const half* sh = reinterpret_cast<const half*>(&shv);
+      const half* sc = reinterpret_cast<const half*>(&scv[j]);
+      const half* sh = reinterpret_cast<const half*>(&shv[j]);
       uint4 o;
       half* oh = reinterpret_cast<half*>(&o);
 #pragma unroll
@@ -165,6 +184,6 @@ inline void run(const half* x, const half* wKMajor, int M, int K, float* act, co
   dgemm90::makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
   p.act = act; p.gate = gate; p.scale = scale; p.shift = shift; p.out = out;
   p.M = M; p.K = K; p.ldg = ldg; p.lds = lds; p.period = period;
-  pdlLaunch(ctLn90K, dim3(4, (unsigned)((M + BM - 1) / BM)), dim3(384), (size_t)SMEM, p);
+  pdlLaunch(ctLn90K, dim3(4, (unsigned)((M + BM - 1) / BM)), dim3(NTHR), (size_t)SMEM, p);
 }
 }  // namespace ctln90
