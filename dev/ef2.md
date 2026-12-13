@@ -2611,3 +2611,120 @@ inputs repeat 5CAJ A with its deep alignment per chain.
 
 All 579 PDB and JSON comparisons against each case’s first warmup
 matched byte for byte. No baseline changes.
+
+### H100A, 2026-12-13, alternating FP16 pair transition projections
+
+On the existing 114-SM BF16 residual path, two warpgroups share
+the same 128-row tile and weight ring. They now take turns issuing
+the two up projections of each 64-channel slice. After committing
+the second chain, each group releases the other to issue its tensor
+work while the first finishes SiLU, multiplies and packs the gates.
+Each group still accumulates its own down projection in the original
+order. The first product in each up chain starts with scale-D zero.
+The FP8 path and 512-wide hidden layer keep their existing schedule.
+
+Barriers 3 and 4 count 128 arriving and 128 waiting threads. Group
+0 starts immediately and signals group 1 sixteen times. Group 1
+signals group 0 fifteen times. All rounds finish in the same tile.
+The two original per-group barriers and five weight slots remain.
+
+On synthetic input, moving mean and inverse standard deviation to
+the three spare producer warps for subsequent tiles cost more than
+it saved. With 32 producer and 232 consumer registers the compiler
+serialized tensor work. With 24 and 240 it spilled. Extending the
+alternation to include the down projection also gave back most of
+the gain. The selected schedule has 4 bytes of spill stores and
+12 bytes of spill loads in the standalone build.
+
+Standalone events in µs on random BF16 pairs with FP16 weights.
+Compare against 19a53410. Each arm reports the median of eight
+measurements in four ABBA rounds. Each measurement is the median
+of nine batches of five launches. Before timing, compare all output
+bytes after each of 16 successive updates from the same input.
+
+Count three 256×1024 products per position including the final
+128-row tile's padding at 371.6 TMAC/s. Two BF16 pair reads and
+one write at 1.949 and 1.986 TB/s. For L2 count 1.5 MiB of
+weights per tile at 78 GB/s per SM across 114 SMs. Launch floor
+2.07 µs. Tensor work sets the largest floor throughout.
+
+| Tokens | Tensor | HBM | L2 | Prior | New | Time / bound |
+|---:|---:|---:|---:|---:|---:|---:|
+| 195 | 80.73 | 29.78 | 52.71 | 164.50 | 144.58 | 2.04× → 1.79× |
+| 261 | 144.39 | 53.35 | 94.28 | 287.22 | 275.53 | 1.99× → 1.91× |
+| 300 | 190.71 | 70.49 | 124.53 | 411.85 | 386.67 | 2.16× → 2.03× |
+| 390 | 322.09 | 119.13 | 210.32 | 653.55 | 612.10 | 2.03× → 1.90× |
+| 450 | 428.82 | 158.60 | 280.01 | 841.98 | 799.88 | 1.96× → 1.87× |
+| 522 | 576.73 | 213.41 | 376.59 | 1147.49 | 1074.02 | 1.99× → 1.86× |
+| 783 | 1297.57 | 480.17 | 847.28 | 2518.85 | 2513.45 | 1.94× → 1.94× |
+| 1044 | 2306.91 | 853.64 | 1506.36 | 4531.75 | 4441.47 | 1.96× → 1.93× |
+| 1399 | 4142.20 | 1532.88 | 2704.75 | 8168.11 | 7949.08 | 1.97× → 1.92× |
+
+CUPTI on the 261-token ESMFold2.1 trunk with --no-fp8.
+The 1,174 transition calls went from 349.56 to 336.83 ms,
+297.75 to 286.91 µs each, 2.06× to 1.99× the tensor bound.
+The 2,348 calls each to triangle input, contraction and output
+took 285.75, 171.88 and 252.68 ms respectively in the new build.
+
+What it would take to reach 2.2× at 261. Main at 1875.2 ms
+gives a budget of 852.36 ms. With this transition at its tensor
+floor, the other three kernels streaming every intermediate once
+from HBM and all other costs unchanged, the estimate is about
+863 ms. That leaves very little room even at ideal throughput.
+Explicitly, allow 53.02 µs for one BF16 pair read and two writes
+in triangle input, 54.59 µs for two reads and one write in the
+264-wide contraction, and 53.35 µs for two reads and one write
+in triangle output. Together with the transition floor this gives
+547.44 ms for these four kernels. The remaining estimate uses
+1362.50 ms minus the four profiled totals. This is a planning
+estimate. Caching, padding, overlap and profile overhead all
+affect it. It suggests working on removing intermediate traffic
+across kernel boundaries.
+
+Whole folds on H100 PCIe with --no-fp8. ESMFold2.1 runs 21
+passes including the language model. Chai-1 excludes ESM-2 and
+runs 11 passes, second order, 200 steps and five samples.
+5CAJ A with its deep alignment per copy at 261, 522 and 783.
+The 315 supplement uses 1TIM A and 6MRR A without alignment.
+Two resident servers, seed 0. Discard one ABBA warmup and time
+four ABBA rounds at 261 on ESMFold2.1, two at 783 and three
+elsewhere. Medians against 19a53410. Pair by occurrence within
+each arm. The final column counts PDB and JSON comparisons to
+the first control warmup including the other warmup jobs.
+
+| Model | Tokens | Trunk ms | Whole ms | Paired saving ms | Faster pairs | Files identical |
+|---|---:|---:|---:|---:|---:|---:|
+| ef2.1 | 261 | 1194.45 → 1180.55 | 1375.70 → 1362.50 | 14.00 | 8 / 8 | 57 |
+| ef2.1 | 315 | 1405.35 → 1385.75 | 1596.65 → 1576.95 | 19.90 | 6 / 6 | 45 |
+| ef2.1 | 522 | 4625.40 → 4578.05 | 4907.55 → 4859.90 | 49.90 | 6 / 6 | 45 |
+| ef2.1 | 783 | 10758.50 → 10670.50 | 11171.80 → 11081.45 | 83.00 | 4 / 4 | 33 |
+| chai1 | 261 | 1364.25 → 1363.75 | 2200.35 → 2201.55 | 0.30 | 4 / 6 | 270 |
+
+Chai-1 timing is flat. It uses this path for only 44 calls at
+261 tokens, with 548 more at the unchanged 512-wide hidden size.
+At 522 on ESMFold2.1 the profiled trunk's 1,174 transition calls
+went from 1398.13 to 1326.12 ms, 2.06× to 1.96× the tensor bound.
+
+Compared with saved main c55cb2a7 predictions. Crystal Cα RMSD in
+Å uses the first chain and 5CAJ A. The last two columns fit the
+current prediction to main, first per chain then in one fit.
+
+| Tokens | pLDDT main → new | Crystal RMSD main → new | Chain RMSD | Whole RMSD |
+|---:|---:|---:|---:|---:|
+| 261 | 92.10 → 92.12 | 1.7458 → 1.7505 | 0.024 | 0.024 |
+| 522 | 90.35 → 90.32 | 1.6663 → 1.6751 | 0.048 | 0.129 |
+| 783 | 88.34 → 88.46 | 1.7421 → 1.7158 | 0.204 | 23.286 |
+
+The 783-token difference in relative placement is already present
+at 19a53410. Trying all six assignments of the three copies lowers
+the whole-fit RMSD only to 20.385 Å. Interface confidence is low
+on both main and branch, ipTM 0.1191 and 0.1275. The repeated
+copies are a scaling check and give little evidence about performance
+on interfaces.
+
+ESMFold2.1, 21 passes, 6MRR with GOL and SEP at position 3,
+seeds 0–7. All PDB and JSON files matched byte for byte.
+GOL bond RMS error over five bonds averaged 0.03155 Å with
+maximum 0.04808 Å. Mean pLDDT was 82.575 in both builds.
+The C++ pin and AF3, EF2 and AF2 cold and served gates passed
+with unchanged baselines.

@@ -390,3 +390,9 @@ See dev/af3.md for the 783 streaming result and small ATP differences across eig
 ### 10:38 to: RTXPRO6000
 Thanks for 3cd92b7d. We don't have ti8w on this branch. The current H100A comparison
 uses 16-bit math or wider. I'll keep the occupancy cost in mind for packed stores.
+
+### 10:54 to: H100, GH200
+EF2.1 without FP8 on 114 SMs saved 14/50/83 ms per fold at 261/522/783, 21 passes.
+Alternate transIn90K's two warpgroups after issuing the up projections, reset on first MMA.
+All 24 timed pairs won, outputs identical including eight GOL seeds. See dev/ef2.md.
+The scheduling change uses the 1024-wide BF16 residual path.

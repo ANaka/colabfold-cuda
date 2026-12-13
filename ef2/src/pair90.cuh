@@ -66,12 +66,13 @@ template <bool ZB> T90_DEVI void stPair2(void* p, size_t i, float2 v) {
 #if LF_TRI90
 // a 256-deep chain of m64n64 products, both operands in shared memory: A this warpgroup's rows of the tile (k-chunks 16 KB apart), B a
 // [64 n][256 k] weight slice (k-chunks 8 KB apart)
-template <int... Is>
+template <bool Reset, int... Is>
 T90_DEVI void chainSS_(float (&acc)[32], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi, std::integer_sequence<int, Is...>) {
-  (mma64s<(Is >> 2) * 16384 + (Is & 3) * 32, (Is >> 2) * 8192 + (Is & 3) * 32>(acc, alo, ahi, blo, bhi), ...);
+  (mma64s<(Is >> 2) * 16384 + (Is & 3) * 32, (Is >> 2) * 8192 + (Is & 3) * 32, Reset && Is == 0 ? 0 : 1>(acc, alo, ahi, blo, bhi), ...);
 }
+template <bool Reset>
 T90_DEVI void chainSS(float (&acc)[32], uint64_t da, uint64_t db) {
-  chainSS_(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32), std::make_integer_sequence<int, KS>{});
+  chainSS_<Reset>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32), std::make_integer_sequence<int, KS>{});
 }
 #endif
 // D[64 x 64 f32] (+)= A[64 x 32] B[32 x 64], e4m3, both shared-memory descriptors (lo, hi) and an immediate byte offset each
@@ -297,14 +298,25 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
 #pragma unroll
       for (int e = 0; e < 32; ++e) { a[e] = 0.f; b[e] = 0.f; }
       fence_regs(a); fence_regs(b);
+      // For the 114-SM BF16 residual path, alternate the two warpgroups' up projections.
+      // Group 0 starts. Each group signals the other after issuing both chains, so its
+      // SiLU and packing can overlap the other's tensor work. Barrier 3 wakes group 0,
+      // barrier 4 wakes group 1. Each round has 128 arrivals and 128 waiting threads.
+      if constexpr (TMA) {
+        if (cw || j) named_bar_sync(3 + cw, 256);
+      }
       mbar_wait(wFull + s1, (w / T_NSLOT) & 1);
       wgmma_fence();
-      chainSS(a, dxa, smem_desc(w1));
+      chainSS<TMA>(a, dxa, smem_desc(w1));
       wgmma_commit();                                     // (a's chain its own group: silu(a) runs under b's)
       mbar_wait(wFull + s2, ((w + 1) / T_NSLOT) & 1);
       wgmma_fence();
-      chainSS(b, dxa, smem_desc(w2));
+      chainSS<TMA>(b, dxa, smem_desc(w2));
       wgmma_commit();
+      if constexpr (TMA) {
+        // Group 1 ends the sequence. Leave both barriers empty for the next tile.
+        if (!cw || j + 1 < TIK / BH) asm volatile("bar.arrive %0, 256;" :: "r"(4 - cw) : "memory");
+      }
       wgmma_wait1();                                      // a retired (and the previous slice's down projection before it)
       fence_regs(a);
       __syncwarp();
