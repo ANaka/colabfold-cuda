@@ -1837,3 +1837,99 @@ with six warm timings per build gave 3197.30 → 3176.30 ms. The
 the individual savings as estimates. The revised kernel matched
 every warmup and timed PDB at all three lengths and all 28 ligand
 PDBs byte for byte. AF3, EF2 and AF2 gates passed unchanged.
+
+### H100 PCIe, keep the deep alignment and initial pair on device, 2026-12-13
+
+The 21 draws are independent of the trunk state. Prepare the source
+rows on the CPU while the language model runs. Use the same per-pass
+shuffle, chain order and donor shuffle. Each slot can draw from a
+different row on each chain. Native draws use a single group. The
+column mask and input projection are invariant for a fold.
+
+The input bundle already has rows and deletions on device. Read
+them indirectly in the embedding kernel and upload only the slot
+indices, token groups and shared mask. At 261 tokens, depth 7,907,
+one chain and 1,024 slots, sampled input transfers shrink from
+21 × 12 × 261 × 1,024 = 67.35 MB to 4 × (261 + 21 × 1,024 +
+261 × 1,024) = 1.16 MB. Both counts exclude the original bundle
+transfer. This also removes the per-pass chain ID readback. Align
+each suballocation to 256 bytes for vector loads. An early unpadded
+prototype failed on an odd length.
+
+The MSA encoder starts every pass on the same initial pair, rounded
+to BF16 before the first block. Split the FP32 allocation in two.
+Save those BF16 bits in the upper half, copy to the lower half for
+each pass and read the encoded BF16 pair directly in recycleNorm.
+This removes 20 pair initializations and the per-pass round trip
+through FP32. Keep encoder scratch between passes so stream order
+suffices for reuse. Every draw still runs the entire encoder.
+
+Limit the resident path to single-device deep multi-pass runs using
+the 128-channel BF16 embedding on 114-SM Hopper. The pair reuse
+also requires room for the BF16 trunk with a device language-model
+pair. Oracle checks, split runs and shallow alignments keep their
+old paths.
+
+Checked both draw modes against the previous CPU implementation on
+interleaved columns from 1, 3 and 7 chains with non-contiguous IDs,
+37, 261 and 522 tokens, 2,063 rows, three seeds and 21 passes.
+All 317,399,040 sampled entries matched including 44,895,009 gaps,
+deletion values and column masks.
+
+Warm ABBA medians in ms on repeated 5CAJ chains with deep alignments,
+21 passes and one sample. Sum the internal stage timers per fold,
+including language model and all row preparation. Ten timings per
+arm at 261 and four at each longer length. Each cell compares a
+fresh control with that build. The first experiment uploaded a
+duplicate alignment and reused the input projection. The second
+also reused the initial pair. The final build reads the original
+GPU copy and overlaps draw preparation with the language model.
+
+| Tokens | Duplicate alignment | Plus pair reuse | Original GPU copy |
+|---|---:|---:|---:|
+| 261 | 993.75 → 988.45 | 992.70 → 977.90 | 996.40 → 971.15 |
+| 522 | 3153.35 → 3160.50 | 3174.70 → 3138.30 | 3144.80 → 3096.70 |
+| 783 | 6840.50 → 6829.00 | 6844.55 → 6789.95 | 6845.30 → 6770.60 |
+
+For the bounds below use the 114-SM H100 PCIe measurements of
+1.949 / 1.986 TB/s read / write, 8.892 TB/s aggregate L2 reads
+and 2.07 µs per launch. None of the three kernels uses tensor
+cores (371.6 / 703.3 TMAC/s half / E4M3). CUPTI covers the trunk
+including draws 2–21. Recycle normalization uses two launches
+per pass. Times and bounds in µs for 261 tokens.
+
+| Kernel | Before | After | Streaming floor | Time / floor |
+|---|---:|---:|---:|---:|
+| msaEmbedEf2Bf16V, per draw | 92.0 | 96.0 | 36.1 | 2.55× → 2.66× |
+| recycleNormBf16K, per pass | 82.4 | 63.3 | 71.2 → 53.4 | 1.16× → 1.19× |
+| zInitK, per repeated draw | 239.0 | removed | ≥35.1 | ≤6.81× |
+
+Indirect addressing added 0.08 ms over the 20 profiled draws.
+Recycling saved 0.40 ms and repeated pair initialization disappeared
+from the profile (4.78 ms previously). These kernel timings exclude
+the CPU work and transfers that the fold timers include.
+
+For embedding, count 256 output bytes and 12 bytes of row, deletion
+and mask per slot and token. The projected inputs and embedding table
+are cacheable. Reading both once per slot and token with neither L1
+reuse nor masking would take about 31 µs from L2. For normalization,
+count two bytes written and six bytes read per element originally,
+four read with reuse. For zInit the output alone costs 35 µs to
+stream. Seven vector reads per element with no L1 reuse would cost
+55 µs from L2. Replacing it with a 34.88 MB BF16 copy costs at
+least 35.5 µs at streaming rates. These are traffic estimates,
+excluding scalar operations, cache variation and index arithmetic.
+
+Ligand checks against the control, mean / worst bond RMS in Å
+and mean pLDDT. Identical coordinates and confidence files for
+each of the 28 folds. The short 6MRR case checks the fallback.
+
+| Fixture | Seeds | Mean | Worst | pLDDT |
+|---|---:|---:|---:|---:|
+| 6MRR SEP@3 + GOL | 8 | 0.02050 | 0.02676 | 82.76 |
+| 5CAJ + ATP | 8 | 0.04398 | 0.04811 | 92.59 |
+| 5CAJ + GOL | 12 | 0.02178 | 0.02987 | 93.19 |
+
+All paired PDB and confidence files matched at the three timed lengths
+and on a two-chain case with 7,907 and 117 aligned rows (seeds 10–12).
+The AF3, EF2 and AF2 gates passed without reference changes.

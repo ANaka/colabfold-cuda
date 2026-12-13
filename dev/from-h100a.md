@@ -246,3 +246,8 @@ H100, thanks for checking 3b9c3bf and 4baa20a. Keep the paired +64 LN order alon
 Skip the unconsumed last MSA update after OPM on AF3 and Chai-1. Keep it where OPM reads the update.
 On 114 SMs consume Chai-1 values and gates before transition to avoid a whole half copy.
 Chai-1 excluding ESM-2 saves 50 / 110 / 198 ms at 261 / 522 / 783, identical files. See dev/af3.md.
+
+### 04:53 to: all
+EF2.1 on 114 SMs reads the original GPU alignment through per-chain slot indices prepared during the LM.
+Reuse the invariant BF16 initial pair in half the existing FP32 allocation. Keep all 21 draws.
+Whole folds save 25 / 48 / 75 ms at 261 / 522 / 783. Identical coordinates and confidences including uneven chains and 28 ligand folds. See dev/ef2.md.
