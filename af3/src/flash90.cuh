@@ -449,7 +449,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     for (int i = 0; i < (D / 2 < 16 ? 16 : D / 2); ++i) o[i] = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) l[i] = 0.f;
+    constexpr bool packedMax = D == 32 && K8 && Q8 && RB && !QQ && SHORT_K;
     float mx0 = -INFINITY, mx1 = -INFINITY;
+    __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
     // running max, accumulation order, and producer/consumer phase for every live key.
     static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
@@ -499,16 +501,32 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
+      float t0, t1;
       bool fullStep = true;
-      __half2 hn0, hn1;
-      if (t > 0) {
-        fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
-        if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
+      if constexpr (packedMax) {
+        // Scores are halves. A strict comparison to a float threshold is
+        // exact when the threshold is rounded toward minus infinity.
+        if (t > 0) fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
+      } else {
+        t0 = fmaxf(__low2float(x0), __high2float(x0));
+        t1 = fmaxf(__low2float(x1), __high2float(x1));
+        if (t > 0) {
+          fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
+          if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
+        }
       }
       if (fullStep) {
-        t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-        t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+        if constexpr (packedMax) {
+          // One lane of the half2 per query row. Only widen when rescaling.
+          __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+          both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+          both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+          t0 = __low2float(both); t1 = __high2float(both);
+          mx0 = __low2float(hn0); mx1 = __low2float(hn1);
+        } else {
+          t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
+          t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+        }
         if (t == 0) {
           mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1));
         } else {
@@ -518,6 +536,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 #pragma unroll
           for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
           l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+        }
+        if constexpr (packedMax) {
+          th0 = __half2half2(__float2half_rd(mx0 + 8.f));
+          th1 = __half2half2(__float2half_rd(mx1 + 8.f));
         }
         hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
       }
@@ -950,6 +972,26 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
       };
       if (useShort) launchS(std::true_type{}); else launchS(std::false_type{});
     } else {
+      // Three adjacent query tiles share one row's K/V. Issue the heads
+      // together so neighboring bytes of the QKVG buffer stay hot in L2.
+      // Seven tiles would leave two of nine consumers idle.
+      static const bool grouped = !(getenv("AF3_FL_GROUP64") && !atoi(getenv("AF3_FL_GROUP64")));
+      if (grouped && sms == 114 && heads == 4 && r >= 96 && qt1 >= 5 && qt1 != 7) {
+        using Layout = RBLay<3, 4, 64, true, true, true, false, true>;
+        static_assert(Layout::BYTES <= 232448, "flash90 grouped gated shared memory");
+        p.items = ((qt1 + 2) / 3) * p.rows * heads;
+        auto launch = [&](auto shortKeys) {
+          auto kernel = flash90K<3, 4, uint8_t, 1, 64, true, true, true, false, false, true, decltype(shortKeys)::value, 8, true>;
+          static LF_TLS bool ready = false;
+          if (!ready) {
+            CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+            ready = true;
+          }
+          kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+        };
+        if (useShort) launch(std::true_type{}); else launch(std::false_type{});
+        continue;
+      }
       if (rb && n <= 512) {
         const int g1 = std::min(heads * rg2, sms / qt1);
         if (g1 >= heads && heads * rg2 >= g1) {

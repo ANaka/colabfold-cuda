@@ -7,7 +7,11 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
 
 1. Edit a device function in the production header. Leave the baseline
    committed. Use `input` for the BF16 triangle projection, `input8`
-   for the split FP8 projection or `fusion` for FP16 output plus transition.
+   for the split FP8 projection (522 and 783), `input8-unsplit` for the
+   261-token FP8 projection, or `fusion` for FP16 output plus transition.
+   Use `out-in8` for the fused outgoing and incoming triangles with a
+   16-column right edge. Output 0 is the updated pair, output 1 the
+   incoming planes including padding. This tests both transposed strides.
    Use `fusion8` for the FP8 output plus transition on lengths with
    a direct 16-column right edge, such as 261, 522 and 783.
    For Chai-1 FP16 grid projections use `grid` for rows or `grid-t` for
@@ -16,6 +20,7 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
    using the second command and run the first when the card is free.
 
 ```sh
+python3 dev/probes/tri90.py out-in8 --against HEAD --lengths 261 522 783 --check
 python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
 python3 dev/probes/tri90.py fusion --against HEAD --build-only
 python3 dev/probes/tri90.py grid-t --against HEAD --lengths 512 522 --check
@@ -64,3 +69,18 @@ took 3.05 s including compilation and 1.50 s cached. A separate
 Chai-1 pilot using the same workflow compiled the 16-bit grid projection
 in 0.83 s. Synthetic input timing can be optimistic. The probe alone
 does not establish model accuracy or end-to-end speedup.
+
+## Short grid attention on H100 PCIe
+
+For an odd number of query tiles up to 512 tokens, the single-query
+path reserves eight bias slots. The gated version has four K/V
+stages and the half-output version has three. Select that layout
+explicitly when comparing against the application at 261 or 390.
+The default keeps 13 slots and three stages for both variants.
+Each probe needs 1–16 live keys in the last tile. Set FLASH_STRESS=1
+for rising bias, or set it to 0 for ordinary inputs.
+
+```sh
+python3 dev/probes/tri90.py flash8-gated --short-grid --against HEAD --lengths 261 390 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --short-grid --against HEAD --lengths 261 390 --check
+```

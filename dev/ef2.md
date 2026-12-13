@@ -3143,3 +3143,180 @@ and 768.87 µs against respective controls of 743.88, 756.98 and
 764.32 µs. That is 2.08–2.15× the 359.7 µs tensor floor. At 261
 all three were slower by 0.9–1.7%. Kept the original register
 schedule and retained the fusion8 probe.
+
+### H100A, 2026-12-13, overlap the triangle product load with the transition
+
+Used dev/probes/tri90.py fusion8 --against 8a82e3ac --check.
+A new device variant compiles in about 1.3 seconds on this host.
+The probe compares every BF16 output byte on synthetic data.
+Times here are µs for one call on H100 PCIe.
+
+First tried removing the 64 shuffles per thread that turn the
+transposed product's neighboring tokens into the matrix fragment
+order. Keep them paired through the gate and output projections
+by changing the matrix loads of the pair and the residual stores.
+The direct layout cost 760 versus 746 at 522. Flipping the pairs
+in the second half warp to avoid bank conflicts cost 760 versus
+738. Folding that swap into the byte selectors cost 763 versus
+740, or 756 versus 739 with XOR selectors. The schedules spilled
+8–24 bytes per thread. Converting adjacent bytes together and
+keeping the original shuffles removed spills but left 739 versus
+743 at 522 and 1640 versus 1641 at 783. At 2.05× the 359.7 µs
+tensor floor at 522, removing the shuffles alone did not help.
+
+Next tried prefetching the next tile into L2 from the weight
+producer halfway through the transition. At 783 the pair and
+product together cost 1769 versus 1623. The product alone cost
+1656 versus 1644, the pair alone 1680 versus 1624, and waiting
+until step 12 cost 1745 versus 1595. These were 2.07–2.21×
+the 801.9 µs tensor floor. The producer issues the next two
+weight loads in this same loop.
+
+The FP8 edge path has 16 KiB of unused shared memory throughout
+the transition. The product producer can load half the next tile
+there as soon as both consumers finish the current projections.
+The rest waits until the final up projection releases the first
+32 KiB. At 261, loading one consumer's rows early saved 4.5 µs.
+Splitting the early bytes across both consumers saved 4.8 µs.
+Giving the early rows their own barrier lets one consumer begin
+normalizing independently and saved 5.5 µs. The barrier slot is
+otherwise used only by the mixed precision kernel.
+
+Standalone medians of four comparisons through 783, three above.
+All 22 comparisons were byte-identical. The gain is strongest at
+261 and small or within timing variation at longer lengths.
+
+| Tokens | Tensor floor | Control | Split load |
+|---:|---:|---:|---:|
+| 261 | 93.0 | 182.58 | 176.86 |
+| 390 | 203.6 | 400.27 | 401.25 |
+| 522 | 359.7 | 742.87 | 738.96 |
+| 783 | 801.9 | 1641.66 | 1633.51 |
+| 1037 | 1408.4 | 2805.98 | 2813.76 |
+| 1293 | 2187.8 | 4207.11 | 4204.50 |
+
+ESMFold2.1, 21 passes, 134 steps and five samples, with the
+5CAJ A chain and its alignment repeated per copy. Two servers,
+warm ABBA, then pair by occurrence in repeated ABBA runs. All
+six pairs in the first test improved at 261 and 522 (median
+6.30 and 14.95 ms). At 783 the same test lost all six pairs
+(median 5.60 ms), so use the split load only through nine
+64-column tiles on 114 SMs. Other shapes retain the previous
+schedule. The fusion8 probe instantiates the split kernel
+directly even outside that dispatch range.
+
+The final build matched the control at 87 padded edge lengths
+between 193 and 527 in the standalone byte comparison. Four
+pairs per length in the final warm fold test against 8a82e3ac.
+All 264 PDB and confidence file comparisons matched. The 783
+control exercises the unchanged schedule. The timing difference
+there was 0.05% of the fold.
+
+| Tokens | Trunk ms | Whole fold ms | Paired saving ms | Wins |
+|---:|---:|---:|---:|---:|
+| 261 | 765.35 → 761.10 | 1009.50 → 1006.05 | 3.90 | 4 / 4 |
+| 522 | 2760.10 → 2747.65 | 3259.35 → 3246.10 | 13.25 | 4 / 4 |
+| 783 | 6196.85 → 6198.85 | 7024.40 → 7027.90 | −3.65 | 0 / 4 |
+
+The change only moves loads. With LF_E8_SAT=1, seed 42 at
+261 and 522 reproduced all 32 saved files across both modes.
+Zero ceiling hits on the monitored buffers and no monitored
+FP8 site reached with --no-fp8.
+
+### H100 PCIe, 128-byte plane transfers, 2026-12-13
+
+Tested the H100 agent's proposed 1 × 128 layout in the actual
+FP8 projection and fused triangle kernels on synthetic data. Each
+warpgroup owns 64 columns of the same row. The 16-column right edge
+keeps the existing map. Times in µs per launch, paired with 38a2f23e.
+The HBM bounds here include minimum useful reads and writes.
+
+| Kernel and change | 261 | 522 | 783 |
+|---|---:|---:|---:|
+| Input HBM bound | 35.5 | 141.8 | 319.1 |
+| Split input, shared stores | 72.0 → 68.0 | 226.7 → 245.3 | 504.6 → 610.7 |
+| Double buffer, one barrier per 128 channels | 71.2 → 66.3 | 225.5 → 238.6 | 517.8 → 590.3 |
+| Traverse down columns | 70.7 → 73.5 | 228.9 → 263.1 | 492.5 → 596.1 |
+| One 16 KiB store per block, original traversal | 72.2 → 67.3 | 225.8 → 238.9 | 508.1 → 575.3 |
+| Fused out/in HBM bound | 62.0 | 247.9 | 557.7 |
+| Wide product load only | 131.3 → 130.3 | 472.4 → 471.7 | 1055.0 → 1045.7 |
+| Also share incoming stores | 132.2 → 133.3 | 464.9 → 498.0 | 1051.8 → 1127.1 |
+| One 32 KiB product load | 130.7 → 133.4 | 455.9 → 495.8 | 1073.5 → 1155.6 |
+| Also traverse down columns | 131.9 → 143.4 | 462.3 → 500.5 | 1046.2 → 1132.5 |
+
+The 261 split input gain disappears with the unsplit projection
+actually selected here (70.4 → 71.2 µs double buffered). Input
+bytes matched. Fused outputs matched on live elements. On odd
+lengths the old layout writes signed zeros into an extra padding
+row that the new layout leaves zeroed. The temporary experiment
+allowed this difference only in padded rows. The committed probe
+compares every byte. Two attempts to move the wait into the store
+barrier crashed ptxas and yielded no timing.
+
+Keep independent stores. Sharing adds synchronization and the
+best load-only result at 522 still costs 1.90× the HBM floor.
+No model change or whole-fold speedup claimed. Use the out-in8 and
+input8-unsplit probes in dev/probes/tri90.md to test successors.
+
+### H100A, 2026-12-13, share the confidence projection and rank before chain scoring
+
+Adapted the idea of H100 commit 1d5d75fb. The ordinary and batched
+heads use the same code. The projected pair up to the distance
+embedding depends on the trunk and the input singles alone. Compute
+it once in the trunk allocation. Each sample still adds its own
+distance embedding into a separate residual and runs all four blocks,
+atom scoring, PAE and global pTM/ipTM. The ranking formula and tie
+order are unchanged. Only the winner needs chain-level TM and a
+host PAE matrix for JSON. Preserve device logits through ranking so
+that the extra chain softmax and reductions run once.
+
+A room check includes all samples' logits, PAE, rows and atom outputs,
+plus the working pair and BF16 stack. At 522 tokens the five sets of
+64-bin FP32 logits take 349 MB. These buffers have dedicated scratch
+names because cf. slots can be overwritten by the next sample's
+triangle blocks. A short-of-memory job, a parked or BF16 trunk pair,
+a single sample or EF2_BATCH_CONF=0 retains separate confidence calls.
+
+At 522 the baseline profile spent 2.38 ms on five confZNorm256K calls,
+3.11 ms on the associated 20 TF32 projections across the head,
+0.74 ms on 25 outer-product chunks and 1.17 ms on five interface
+softmaxes. Each normalization reads and writes at least 279 MB per
+direction. At 1.949/1.986 TB/s that costs at least 284 µs per call,
+versus 476 µs measured (1.68×). Removing four identical rounds saves
+at least 2.23 GB of pair traffic in normalization alone. A first version
+reduced confidence from 59.60 to 51.45 ms in two paired warm calls.
+The final version also marks the head's own freshly filled all-ones
+mask for the existing Hopper triangle path, restoring the old pointer
+on exit. Each sample still invalidates the padding cache.
+
+The final 522 profile shows one confZNorm256K, five outer-product
+chunks, five distance embeddings, five paeK calls and one
+tmInterfaceK. Twenty fused outgoing/incoming triangle launches
+replace the twenty outgoing and twenty incoming input/output
+boundaries. The confidence head took 50.1 ms in that profile.
+
+Measured against de2f0f48, one aligned 5CAJ A complex per call,
+21 trunk passes and five samples of 134 steps. Both servers warmed
+in ABBA order. Two further ABBA groups for default and one for
+--no-fp8. The forward timer sums the six device stages including
+the language model. Times are medians in ms. Paired savings use
+corresponding calls and can include variation outside confidence.
+
+| Tokens | Mode | Confidence | Forward | Paired forward saving | Wins |
+|---:|---|---:|---:|---:|---:|
+| 261 | Default | 17.40 → 14.20 | 1024.25 → 1020.75 | 3.65 | 4/4 |
+| 522 | Default | 60.55 → 50.75 | 3262.50 → 3247.10 | 18.85 | 4/4 |
+| 783 | Default | 140.00 → 117.75 | 7020.60 → 6994.95 | 25.10 | 4/4 |
+| 261 | --no-fp8 | 23.25 → 20.10 | 1509.50 → 1508.20 | 1.30 | 2/2 |
+| 522 | --no-fp8 | 88.55 → 77.50 | 5044.05 → 5032.00 | 12.05 | 2/2 |
+| 783 | --no-fp8 | 204.35 → 183.75 | 11399.10 → 11375.35 | 23.75 | 2/2 |
+
+All 432 comparisons to the first warmup in each series matched
+byte for byte. All printed sample scores and winners agreed.
+dev/probes/ef2_samples.py also passed in both modes with alternating
+261/522 inputs and the separate-call reference. The EF2 gate
+passed without a baseline update. LF_E8_SAT=1 on 261 and 522,
+seeds 42 and 2, showed zero ceiling hits in default mode. Seed 42
+with --no-fp8 reached no monitored FP8 site. Seed 2 at 522 still
+selects sample 1, the earlier ranking outlier. Its scores and all
+eight files matched the preceding build. No new approximation.

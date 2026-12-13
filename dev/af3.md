@@ -5566,3 +5566,203 @@ The default path stayed byte-identical across arms for the PDB and
 confidence files. No default speedup claimed. With LF_E8_SAT=1 on
 an instrumented build, no audited FP8 operand ran with --no-fp8 at
 261 or 522. The AF3 gate and C++ pin check passed.
+
+### H100A, 2026-12-13, gated FP8 grid attention for Chai-1
+
+At 522 tokens the previous grid attention took 1067.87 ms across
+1184 launches, 30% of the 3548.9 ms trunk. The two-row schedule
+shares a bias tile. The new schedule uses three query tiles of
+one row and shares the key and value tiles. It retains two sets
+of Q and gate buffers, which fit with four pipeline stages because
+the queries and gates are E4M3. The values stay FP16. All queries
+still visit every key in the original order.
+
+Standalone medians in µs on synthetic full grids with four heads
+and 64 channels. Interleave 31 calls per arm. Each column has
+its own control. All output bytes matched.
+
+| Tokens | Three queries | Also group heads by row | Three stages instead of four | Two queries, four stages | Two queries, two stages, two blocks per SM |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 133 → 143 | 132 → 123 | 133 → 126 | 133 → 149 | 133 → 137 |
+| 390 | 337 → 362 | 337 → 337 | 336 → 341 | 336 → 360 | 339 → 318 |
+| 522 | 707 → 620 | 691 → 561 | 694 → 562 | 695 → 731 | 710 → 649 |
+| 640 | 1222 → 1149 | 1115 → 1051 | 1235 → 1179 | 1110 → 1070 | 1112 → 931 |
+| 783 | 2233 → 2074 | 2313 → 2095 | 2167 → 2007 | 2131 → 2267 | 2274 → 1984 |
+
+The two-block schedule spills 24–36 bytes per thread. It wins
+at 640 where triples round ten query tiles up to twelve, but
+loses at 261 and 522. Keep the four-stage triple with adjacent
+heads on 114 SMs for four heads, at least 96 rows and at least
+five query tiles, except seven. AF3_FL_GROUP64=0 disables this
+and the earlier FP16 schedule.
+
+Lower bounds per whole grid in µs. Count padded query tiles and
+a 16-key final product, 64 E4M3 MACs at 703.3 TMAC/s then 72 FP16
+MACs at 371.6 TMAC/s per score. HBM reads live QKVG and bias once
+and writes one byte per output channel. L2 reads K/V per query
+group and bias per row group, except the resident bias at 261.
+Use 1.949 and 1.986 TB/s HBM read and write and 114 × 78 GB/s L2.
+
+| Tokens | Tensor old → new | HBM | L2 old → new | Floor old → new |
+|---:|---:|---:|---:|---:|
+| 261 | 25.88 → 31.05 | 53.80 | 33.85 → 31.69 | 53.80 → 53.80 |
+| 522 | 180.83 → 180.83 | 215.20 | 291.48 → 214.26 | 291.48 → 215.20 |
+| 783 | 581.75 → 671.25 | 484.19 | 939.90 → 731.96 | 939.90 → 731.96 |
+
+Compiled the integrated dispatch with fast math against 21e9e65c.
+All 33 standalone comparisons matched byte for byte, including
+113-row windows from 256 through 1400 tokens. At 522 the full
+grid took 709 → 569 µs (2.43× → 2.64× its respective floor).
+At 783 the 669- and 114-row windows together took 2419 → 2181 µs
+(2.57× → 2.98×). Medians of 51 interleaved calls per arm.
+
+Separately, Chai-1 now defaults to AF3_GRID_OUT8_SC=4. The
+original scale 8 hit the E4M3 ceiling 81 and 55 times at 261
+and 522 tokens for seed 42. A ceiling hit can include an in-range
+value rounded up. With 4, LF_E8_SAT=1 on the instrumented build
+before the schedule change saw zero hits at all eight monitored
+sites at 261 and 522 (seed 42) and 783, 1044 and 1305 (seed 0).
+Same result across seeds 0–7 for the 522 case with GOL added.
+For those 40 samples the ligand bond RMS error across five bonds
+was 0.03094 → 0.03097 Å on average and 0.06180 → 0.06298 Å
+at worst. Mean pLDDT was 91.951 → 91.941. These fixtures do
+not reproduce the external long-input confidence report.
+
+The integrated default passed dev/seedspread.py against main
+c55cb2a7 on 5CAJ A with its deep alignment per copy, seeds 1–12
+and five samples each. Anchor seed 42. At 261 and 522, p = 0.314
+and 0.269, with 0.257 per chain at 522. Mean pLDDT changes were
+−0.02 and −0.11. All 120 sample PDBs matched the previous
+schedule with AF3_GRID_OUT8_SC=4 byte for byte.
+
+At 522 CUPTI recorded 862.69 ms over 1184 calls, 729 µs each
+versus 902 µs before (3.39× and 3.09× their respective floors).
+The reduction accounts for 205 ms of the paired fold saving.
+
+Chai-1 warm forward ms excluding ESM. Same 5CAJ inputs, seed 0,
+11 passes, second order, 200 steps and five samples. Warm two
+servers in ABBA order then repeat ABBA twice (once for --no-fp8).
+The control uses 21e9e65c with AF3_GRID_OUT8_SC=4. All PDBs
+and confidence JSON files matched the first control job.
+
+| Tokens | Mode | Trunk median | Fold median | Paired saving |
+|---:|---|---:|---:|---:|
+| 261 | default | 966.40 → 963.15 | 1636.30 → 1632.50 | 3.95 |
+| 522 | default | 3580.25 → 3376.80 | 5004.70 → 4788.10 | 215.95 |
+| 783 | default | 8624.70 → 8351.45 | 11059.00 → 10772.75 | 286.90 |
+| 522 | --no-fp8 | 4873.00 → 4871.60 | 6548.35 → 6545.10 | 3.25 |
+
+### H100A, 2026-12-13, packed running maxima for grid attention
+
+At 522 the 32-channel attention took 4.65× its L2 bound on
+AF3 and 4.78× on Boltz-2. First tried overlapping the next
+score product with the current value product. The compiler
+serialized the cross-iteration schedule (C7518). At 522 the
+standalone full grid took 460 → 476 µs. Issuing the next score
+after the value product within a pair of tiles took 461 → 465.
+Two scores together took 459 → 490. Moving the second score
+ahead of the first softmax took 459 → 488. The L2 floor was
+117 µs. At 783 the best paired schedule took 1433 → 1430 µs
+against a 388 µs floor. All outputs matched the control.
+
+The retained change moves the check for a new maximum before
+the conversion to float. Compare each pair of half scores with
+the running maximum plus eight, rounded **down** to half. A
+half score is strictly above that number exactly when it is
+above the float threshold. A separate GPU check exhausted all
+63,488 finite half starting values. The rounded threshold and
+its next larger half bracketed the float threshold in every
+case. Round-to-nearest gave a different answer in 17,915 cases.
+
+Keep the two rows in one half2 for the warp reduction. The
+previous code already rounded each running maximum to half.
+Reload it from the half2 used for subtraction, avoiding two
+extra live floats. The exponent and accumulator rescale still
+use float. The first version kept both float maxima live and
+spilled 36 bytes per thread with gating. Recomputing the
+thresholds eliminated spills but reduced the benefit on
+ungated attention. Initializing the maxima once and widening
+them inside the update removed spills on both variants.
+
+For a new variant use the following from the repository root.
+The cubin took 0.6 seconds per specialization here. Each command
+checks the full output of a synthetic square grid. FLASH_STRESS
+raises the bias across key tiles to exercise repeated rescaling.
+
+```bash
+python3 dev/probes/tri90.py flash8 --against fe9927ce --lengths 261 390 522 783 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash8-gated --against fe9927ce --lengths 261 390 522 783 --check
+```
+
+All 92 comparisons matched across 23 lengths from 193 to 784,
+two bias patterns and two output types. The probe fixes four
+heads and 13 slots for resident bias. It does not model host
+dispatch, which uses eight slots at shorter lengths and can
+also pair query tiles. See the 522 bounds above. For gated
+output add one byte per channel for the gate and subtract one
+from the output. L2 reads the gate once.
+
+| 522 tokens, µs | Control | Packed | Tensor | HBM | L2 | Packed / floor |
+|---|---:|---:|---:|---:|---:|---:|
+| Half output | 411.15 | 391.08 | 97.6 | 107.8 | 116.9 | 3.35× |
+| Gated E4M3 | 432.84 | 405.92 | 97.6 | 108.2 | 121.0 | 3.35× |
+| Half, rising bias | 476.07 | 457.26 | 97.6 | 107.8 | 116.9 | 3.91× |
+| Gated, rising bias | 486.59 | 467.12 | 97.6 | 108.2 | 121.0 | 3.86× |
+
+Final AF3 lineage folds against fe9927ce. One 522-token complex
+per call, 5CAJ A twice with its deep alignment per copy, seed 0,
+11 passes and five samples. RoseTTAFold3 ran 50 steps and the
+others 200. Warm both servers with ABBA and repeat ABBA twice.
+Pair the first timed A with the first timed B and so on. Times
+in ms. All 990 comparisons of PDB and confidence JSON files
+matched the first control warmup.
+
+| Model | Trunk median | Forward median | Paired saving | Wins |
+|---|---:|---:|---:|---:|
+| AF3 | 1881.20 → 1865.85 | 2912.60 → 2898.85 | 11.30 | 4 / 4 |
+| Boltz-2 | 3016.80 → 2994.25 | 4194.35 → 4171.55 | 19.60 | 4 / 4 |
+| OpenDDE | 6963.40 → 6892.50 | 9413.35 → 9340.00 | 70.40 | 4 / 4 |
+| OpenBind-0 | 1915.05 → 1899.25 | 2963.55 → 2948.35 | 15.60 | 4 / 4 |
+| RoseTTAFold3 | 2024.20 → 2007.30 | 2399.55 → 2384.90 | 15.35 | 4 / 4 |
+
+The packed reduction requires the existing 32-wide Q8/K8
+resident single-query path with a short last tile. It leaves
+Chai-1's 64-wide path and --no-fp8 outside its dispatch. The
+AF3 and AF2 cold and served gates passed.
+
+### H100A, 2026-12-13, attention prologue and K/V dependencies
+
+D32, 4 warpgroups, one query tile, resident bias, 16 live key
+slots in the final tile. Tested the production kernel on synthetic
+square grids with tri90.py against 74b56cea. Each variant matched
+the output bytes at 261, 522 and 783. At 522 the bounds in µs for
+half and gated output were 97.6/97.6 tensor, 107.8/108.2 HBM,
+116.9/121.0 L2. Changes below are paired times in µs at 522.
+
+| Schedule | Half output | Gated FP8 |
+|---|---:|---:|
+| Separate the initial softmax tile | 398 → 404 | 410 → 403 |
+| Initialize O and L by first product, scale D zero | 383 → 394 | 395 → 403 |
+| Keep explicit zeros, load resident bias before K/V wait | 398 → 406 | 400 → 402 |
+| Also unroll by ring depth | 402 → 410 | 410 → 414 |
+| Separate K/V ready barrier per row | 405 → 412 | 400 → 408 |
+| Share one ready barrier per two rows | 393 → 411 | 398 → 393 |
+| Separate ready and empty per row | 384 → 387 | 399 → 389 |
+| Also let four producer lanes issue independently | 397 → 462 | 397 → 449 |
+| Wait for keys before scores, values after softmax | 389 → 416 | 407 → 412 |
+| Also issue all keys before all values | 400 → 412 | 410 → 411 |
+| Wait for values before softmax | 400 → 408 | 409 → 400 |
+| Wait after softmax, load bias before keys arrive | 405 → 402 | 398 → 399 |
+
+The first-product initialization caused ptxas to insert three extra
+warpgroup fences. Independent ready and empty barriers gave the
+best gated result, still 3.21× the L2 bound. At 783 the gain shrank
+to 1289 → 1278. Four rising-bias checks at 522 all lost (461–470
+→ 461–472). With the 13-slot, three-stage probe the gated gain
+was 3% at 261 and 390. The actual short dispatch uses eight slots
+and four stages. With that layout, 261 took 70.51 → 71.10 and
+390 took 186.23 → 188.72. All six short lengths lost with ordinary
+bias. Keep the existing shared barrier and main loop. The new
+--short-grid option reproduces these short dispatches. Setting
+FLASH_STRESS=0 now selects ordinary bias just like unsetting it.
+No inference change. AF3 and AF2 gates passed.

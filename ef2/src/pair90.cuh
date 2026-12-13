@@ -1446,7 +1446,7 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
       reinterpret_cast<const uint4*>(tPair + ((size_t)ti * tail_nc + tj) * CZ)[lane];
 }
 
-template <bool TAIL, typename P, bool EDGE = false, bool E8P = false, bool P8 = false>
+template <bool TAIL, typename P, bool EDGE = false, bool E8P = false, bool P8 = false, bool earlyX = EDGE && P8>
 __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant__ P p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -1460,7 +1460,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   uint64_t *p1Full = bars + 4, *p1Empty = bars + 7;
   uint64_t *w1Full = bars + 10, *w1Empty = bars + 12, *w2Full = bars + 14, *w2Empty = bars + 16;
   uint64_t *m1Done = bars + 18, *m2Done = bars + 19;
-  uint64_t* xRead = bars + 20;  // both consumers have moved the product into registers
+  // The FP8 edge path uses the spare barrier for the second half of X.
+  // The mixed path uses it to signal that X has moved to registers.
+  static_assert(!earlyX || (EDGE && P8), "early X requires the FP8 edge layout");
+  uint64_t* xRead = bars + 20;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
@@ -1468,7 +1471,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     sGi[i] = p.gi[i]; sBi[i] = p.bi[i]; sGo[i] = p.go[i]; sBo[i] = p.bo[i]; sGt[i] = p.gt[i]; sBt[i] = p.bt[i];
   }
   if (tid == 0) {
-    if constexpr (EDGE && !E8P) mbar_init(xRead, 4 * NCWG);
+    if constexpr (earlyX) mbar_init(xRead, 1);
+    else if constexpr (EDGE && !E8P) mbar_init(xRead, 4 * NCWG);
     mbar_init(xFull, 1); mbar_init(xEmpty, 4 * NCWG);
     mbar_init(zFull, 1); mbar_init(zEmpty, NCWG);
     for (int s = 0; s < (EDGE || E8P ? 2 : 3); ++s) { mbar_init(p1Full + s, 1); mbar_init(p1Empty + s, 4 * NCWG); }
@@ -1486,6 +1490,29 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     if (warp == 2 && lane == 0) {
       for (int it = 0; it < nIter; ++it) {
         const int tile = (int)blockIdx.x + it * (int)gridDim.x;
+        if constexpr (earlyX) {
+          // The transition uses only sX[0..48 KiB). Once the product
+          // projections finish, load the next 64 rows in the free 16 KiB.
+          // The other 64 rows must wait for the last W1 multiply.
+          if (it > 0) mbar_wait(m1Done, (it - 1) & 1);
+          const bool edge = tile >= p.body_tiles;
+          const int i0 = edge ? (tile - p.body_tiles) * 8 : (tile / p.tiles_j) * BI;
+          const int j0 = edge ? p.tiles_j * BJ : (tile % p.tiles_j) * BJ;
+#pragma unroll
+          for (int pass = 0; pass < 2; ++pass) {
+            if (pass && it > 0) mbar_wait(xEmpty, (it - 1) & 1);
+            const int c = 1 - pass;
+            uint64_t* ready = c ? xRead : xFull;
+            mbar_expect(ready, 16384);
+#pragma unroll
+            for (int cb = 0; cb < 4; ++cb) {
+              uint8_t* dst = sX + c * 49152 + cb * 4096;
+              if (edge) tma_load_3d(dst, &p.tm_tx, ready, j0, i0 + 4 * c, 64 * cb);
+              else tma_load_3d(dst, &p.tm_x, ready, j0, i0 + c, 64 * cb);
+            }
+          }
+          continue;
+        }
         if (it > 0) mbar_wait(xEmpty, (it - 1) & 1);
         mbar_expect(xFull, 2 * 64 * CZ * (P8 ? 1 : 2));
         if constexpr (TAIL) {
@@ -1581,7 +1608,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           {
             const int s = w2c & 1; const uint32_t u = w2c >> 1;
             if (u > 0) mbar_wait(w2Empty + s, (u - 1) & 1);
-            // Slot 0 in sX+32K (even j=0..14), slot 1 in sW+64K (odd j=1..15) -> sX is 100% free mid-j=15!
+            // Slot 0 in sX+32K (even j=0..14), slot 1 in sW+64K (odd j=1..15) -> sX[0..48 KiB) is free mid-j=15!
             uint8_t* dst = s ? (sW + 65536) : (sX + 32768);
             mbar_expect(w2Full + s, 16384);
             tma_load_3d(dst, &p.tm_w2, w2Full + s, 64 * j, 0, 0);
@@ -1595,7 +1622,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   }
   setmaxnreg_inc<240>();
   const int cw = wg - 1, wiw = warp & 3, g = lane >> 2, q = lane & 3, m = lane >> 3, r8 = lane & 7;
-  const uint32_t xb = smem_u32(sX) + (uint32_t)(cw * 32768), sX_u = smem_u32(sX), sZ_u = smem_u32(sZ), sW_u = smem_u32(sW);
+  const uint32_t xb = smem_u32(sX) + (uint32_t)(cw * (earlyX ? 49152 : 32768)), sX_u = smem_u32(sX), sZ_u = smem_u32(sZ), sW_u = smem_u32(sW);
   const uint64_t dxa = smem_desc(sX_u + (uint32_t)(cw * 8192));
   const int rho0 = 64 * cw + 16 * wiw, bar = 1 + cw;
   const bool elect = wiw == 0 && lane == 0;
@@ -1614,8 +1641,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
       j0 = (tile % p.tiles_j) * BJ;
     }
     {
-      // Consume sX (prefetched mid-j=15 of prev tile) FIRST while prev TMA store (from sW) & next sZ load run in parallel
-      mbar_wait(xFull, t & 1);
+      // Consume each half of sX as soon as it arrives while prev TMA store (from sW) & next sZ load run in parallel
+      mbar_wait(earlyX && cw ? xRead : xFull, t & 1);
       uint32_t fx[KS][4], ex[E8P ? KS / 2 : 1][4];
       if constexpr (P8) {
 #pragma unroll
@@ -1837,7 +1864,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         __syncwarp();
         if (lane == 0) {
           mbar_arrive(w1Empty + s1);
-          if (j == TI / BH - 1) mbar_arrive(xEmpty);      // sX is 100% free mid-j=15 -> prefetch next tile's prod!
+          if (j == TI / BH - 1) mbar_arrive(xEmpty);      // sX[0..48 KiB) is free mid-j=15 -> prefetch next tile's prod!
         }
         uint32_t hf[2][4];
 #pragma unroll
@@ -1952,9 +1979,18 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
     p.tm_tz = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_to = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tiles_j = L / BJ; p.body_tiles = edge_body; p.num_tiles = edge_tiles;
-    static bool attrE8p = false;
-    if (!attrE8p) { smemAttrNamed((triOutTrans90K<true, FTailParams, true, true, true>), (size_t)F_SMEM, "tri90::triOutTrans90K<edge,e8,p8>"); attrE8p = true; }
-    triOutTrans90K<true, FTailParams, true, true, true><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+    auto launch = [&](auto early) {
+      auto kernel = triOutTrans90K<true, FTailParams, true, true, true, decltype(early)::value>;
+      static bool ready = false;
+      if (!ready) {
+        smemAttrNamed(kernel, (size_t)F_SMEM, "tri90::triOutTrans90K<edge,e8,p8>");
+        ready = true;
+      }
+      kernel<<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+    };
+    // The split load won at 261 and 522 but lost at 783 on H100 PCIe.
+    if (sms == 114 && L <= 9 * BJ) launch(std::true_type{});
+    else launch(std::false_type{});
     return true;
   }
   if (!useTail) {

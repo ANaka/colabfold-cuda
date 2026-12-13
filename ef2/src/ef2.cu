@@ -509,22 +509,39 @@ static int foldInput(const Opts& o, bool warm) {
       fprintf(stderr, "--samples requires room for the trunk pair on the device\n");
       lfExit(1);
     }
-    // Only the last confidence call can overwrite the trunk pair. Scratch
-    // reuse can dirty the FP8 plane padding between calls at the same address.
+    // A batch projects the trunk in place once. Separate calls preserve
+    // the original pair through the penultimate sample.
+    ConfidenceBatch batch;
+    if (!EF2_Z16 && NSAMP > 1) batch.prepare(T, A, C, NSAMP);
     bool chains = false;
+    std::vector<int> asym(T);
     if (NSAMP > 1) {
-      std::vector<int> asym(T);
       CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * sizeof(int), cudaMemcpyDeviceToHost));
       for (int t = 1; t < T; ++t) chains |= asym[t] != asym[0];
     }
+    auto evaluate = [&](int k) {
+      if (k) CK(cudaMemcpyAsync(xd, moreCoords[k - 1].data(), (size_t)A * 12, cudaMemcpyHostToDevice, STREAM));
+      // The sampler or a previous head can have reused the same scratch.
+      tri90::invalidateZeroPlane();
+      return confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, k + 1 == NSAMP, z16Kept,
+                            batch.count ? &batch : nullptr, k);
+    };
+    std::vector<float> atoms, atomMask;
+    std::vector<double> rows;
+    if (batch.count) {
+      for (int k = 0; k < NSAMP; ++k) evaluate(k);
+      atoms = download(batch.atoms, (size_t)NSAMP * A);
+      atomMask = download(W("atom_mask"), A);
+      rows.resize((size_t)NSAMP * T * 2);
+      CK(cudaMemcpy(rows.data(), batch.rows, rows.size() * sizeof(double), cudaMemcpyDeviceToHost));
+    }
     double bestScore = -1.;
     for (int k = 0; k < NSAMP; ++k) {
-      if (k) {
-        CK(cudaMemcpy(xd, moreCoords[k - 1].data(), (size_t)A * 12, cudaMemcpyHostToDevice));
-      }
-      // The sampler can also reuse the trunk plane before sample zero.
-      tri90::invalidateZeroPlane();
-      Confidence c = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, k + 1 == NSAMP, z16Kept);
+      Confidence c;
+      if (batch.count) {
+        c.plddtAtom.assign(atoms.begin() + (size_t)k * A, atoms.begin() + (size_t)(k + 1) * A);
+        summarizeConfidence(c, T, A, batch.a2t, atomMask, rows.data() + (size_t)k * T * 2);
+      } else c = evaluate(k);
       double score = chains ? 0.8 * c.iptm + 0.2 * c.ptm : c.ptm;
       if (NSAMP > 1) {
         say("  sample %d: mean pLDDT %.2f  pTM %.4f  ipTM %.4f  ranking %.4f\n", k, 100 * c.meanPlddt, c.ptm, c.iptm, score);
@@ -536,6 +553,11 @@ static int foldInput(const Opts& o, bool warm) {
         best = k;
         conf = std::move(c);
       }
+    }
+    if (batch.count) {
+      const size_t offset = (size_t)best * T * T;
+      finishConfidence(conf, T, asym, batch.pae + offset, batch.logits + offset * dimOf("f/confidence/pae", 1),
+                       batch.a2t, atomMask);
     }
   }
   mem("confidence");
