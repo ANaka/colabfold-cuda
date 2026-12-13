@@ -137,3 +137,6 @@ triGateK
 upsw90::packUpW16K
 upsw90::upSwigluF16Pers1K
 ctLn90K
+lnh90::lnh90K
+aggregateGatherHK
+halveRowsK

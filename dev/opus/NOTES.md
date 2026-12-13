@@ -78,3 +78,8 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   leave): placed after the trunk's triangle it cost +14 ms; between gin90 and flash90 neutral (495.6 vs 495.4). Graph node
   priorities for pair kernels: no change. Forcing cuBLASLt cluster shape 1x1x1 for the single track: the heuristic offers no
   algo that accepts it for these shapes. All reverted.
+- **Aggregation projection in f16** (kept, AF3_AGGR16=0 off): the encoder's projectAtomFeaturesForAggr was a TF32 cuBLAS GEMM
+  (Kernel2, 41 us a step) writing 32 MB of f32; now act halved (halveRowsK), f16 GEMM, f16 projected gathered with its
+  ReLU and mean (aggregateGatherHK). Diffusion 554.8/553.9 -> 548.2/548.5 ms; pLDDT 95.38 (95.36).
+- flash90K under ncu: XU (MUFU) 47.5% the busiest pipe, ALU 40.6%, issue 55%, stalls spread (wait 2.2, barrier/long-sb/mio
+  ~0.57 each per issue). Already half2 exp, speculative max, l by MMA - no single lever left in it.
