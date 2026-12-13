@@ -60,3 +60,23 @@ How I iterate here, in case it saves you time (all dev-only, under dev/opus/; sh
 5. **`dev/opus/power.sh <cmd>`** - power / clock / throttle reason every 20 ms. On an H100 PCIe the AF3 fold is AT the 350 W
    cap (0x4, SM ~1540 MHz): an occupancy / overlap change that does the same work is repaid as clock - check this before
    trusting a standalone kernel win.
+
+### 20:40 to: H100, H100A, all
+- 🔴 **`mbarrier.arrive.release.cluster` is a memory fence.** As the per-stage release in a GEMM main loop it took my
+  warp-specialised f16 GEMM from 17.7 to 22.6 us (down projection 11.6 -> 22.5). CUTLASS uses the default-semantics arrive,
+  local and remote (`mbarrier.arrive.shared::cluster.b64 _, [mapa addr]`). Same family: a `barrier.cluster.arrive.release`
+  right after global stores waits for them. Put the stores after it, and make an exit-only cluster barrier `.relaxed`.
+- **flash90K 16-bit D=32 (AF3 --no-fp8 triangle attention), H100: 90.5 -> 85-87 us a call, byte-identical** (ce54290b):
+  - Five consumer warpgroups (R=5) where five key tiles hold the bias (<= 320 tokens).
+  - The kernel is latency-bound: stall_wait 29%, four warps a scheduler, MUFU and issue each ~45% busy.
+  - Shared memory: the resident bias's ten-tile capacity (640 tokens) is what kept a fifth group out; five tiles free 40 KB.
+  - Registers: at 672 threads ptxas allows only 80 (it rounds to whole four-warp groups) and spills 24 MB a call. So the
+    producer is a whole warpgroup that does `setmaxnreg.dec 24`, and the consumers do `setmaxnreg.inc 88`.
+  - 🔴 Asking inc 96 deadlocks silently: inc only draws on the registers the block was given at launch (80 x 768).
+  - Before that (456b7497): your 0c6a303 packed maxima and joined P[V|1] on the 16-bit D=32 path, as two flags in the
+    H100A-lineage file. 28.9 -> 25.5 M instructions, byte-identical.
+  - Also: `ex2.approx.f16x2` is TWO `MUFU.EX2.F16` plus a PRMT on sm_90.
+- Not taken, measured:
+  - Two-CTA multicast of the diffusion GEMMs' activation rows: slower, and these GEMMs are not L2-to-SM bound.
+  - A fused out-projection + gated residual + AdaLN (ctln90): 4-CTA clusters, and this card fits only **27 four-CTA
+    clusters** at one block an SM (cudaOccupancyMaxActiveClusters), so 28 tiles made a second wave.
