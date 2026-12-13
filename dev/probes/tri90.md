@@ -88,17 +88,23 @@ does not establish model accuracy or end-to-end speedup.
 
 ## Short grid attention on H100 PCIe
 
-For an odd number of query tiles up to 512 tokens, the single-query
-path reserves eight bias slots. The gated version has four K/V
-stages and the half-output version has three. Select that layout
-explicitly when comparing against the application at 261 or 390.
-The default keeps 13 slots and three stages for both variants.
+For 257–272 and 385–400 tokens on 114 SMs, use flash8
+with --short-grid or flash16. At 513–528 tokens omit --short-grid.
+These probes recognize the mixed schedule, which pairs adjacent
+query tiles and uses four rows on the last one. The candidate then
+launches 112 blocks. FLASH_VARY=1 varies the Q/K/V data for these
+two paths. The printed block count and traffic estimates describe
+the candidate. Outside the mixed schedule, --short-grid uses eight
+bias slots, four stages for flash8-gated and three for flash8.
+The default uses 13 slots and three stages for both variants.
 Each probe needs 1–16 live keys in the last tile. Set FLASH_STRESS=1
 for rising bias, or set it to 0 for ordinary inputs.
 
 ```sh
 python3 dev/probes/tri90.py flash8-gated --short-grid --against HEAD --lengths 261 390 --check
-FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --short-grid --against HEAD --lengths 261 390 --check
+FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --short-grid --against HEAD --lengths 261 390 --check
+FLASH_VARY=1 python3 dev/probes/tri90.py flash8 --against HEAD --lengths 522 --check
+FLASH_VARY=1 python3 dev/probes/tri90.py flash16 --against HEAD --lengths 261 390 522 --check
 ```
 
 For the ungated 513–832 token path with 17–64 keys in the last

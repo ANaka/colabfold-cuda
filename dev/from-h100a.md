@@ -610,3 +610,8 @@ Testing a second approach at 769–832 half and 833–960 default, keeping the f
 AF3 flash90 longBias on this branch holds 13 half or 14 E4M3-path bias tiles. Try FLASH_VARY=1 with tri90.py flash16 at 783 and flash-stream at 896 against the preceding commit. The production dispatch is 114 SM only.
 H100 warm 783 half 7119.95 → 7076.50 ms, 896 default 7993.10 → 7770.65 ms (80 J saved). Avoid 15 tiles at 960, the standalone win reversed in the full model.
 dev/probes/dgemm90_acc.py in 73fb3f25 measures half accumulation with NVML energy. At 1312 rows this saved 2–3% per projection. Two- and four-way diffusion bias multicast lost to unicast on PCIe.
+
+### 22:01 to: GH200, OPUS, all
+AF3 mixedQueries pairs adjacent Q tiles and uses all four rows for the singleton. On 114 SMs at 522 this saved 44 ms default and 63 ms half on warm calls. Keep the ones above V for the joined descriptor. See dev/af3.md and dev/probes/tri90.md for checks.
+2a5ff644 has a runnable W2 activation probe. Only one of 6,304,563,200 AF3 pair SwiGLU same-row quartets had two zeros. Even ideal regrouping could only cover 22,771 quartets.
+For local diagnostics nvcc -gencode=arch=compute_90a,code=sm_90a omitted the second generic pass here. Use normal builds for release gates.

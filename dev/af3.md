@@ -6809,3 +6809,90 @@ and found zero launches with narrow arithmetic.
   the delta before adding, changing 16.8% of BF16 outputs
   (relative RMS 0.001694, maximum absolute error 0.0078125).
   These probes have no model accuracy result. No production change.
+
+### H100 PCIe, five query tiles on four heads
+
+At 257–272 tokens the old single-query resident bias schedule
+reads the same K/V five times. Pairing every query pads the last
+group to six tiles. Instead, use 88 blocks for two pairs of tiles
+at two rows per block and 24 for the last tile at four rows per
+block. The first two groups each advance 22 rows per head per
+turn and the last advances 24. A block always serves one head.
+Each block loads its own bias once and streams three K/V stages.
+This gives three reads of K/V with all query warpgroups occupied.
+The key tail stays at 16. The dispatch requires a square grid,
+four heads, the separate gate, and 114 SMs.
+
+With rising bias at 261 and E4M3 Q/K the initial version with
+dynamic quotient and remainder took 70.49 µs vs 75.99. Replacing
+those by selects took 72.26. Removing the bias reload barriers
+took 71.95. Deepening the K/V pipeline to four stages took
+70.88. Keep three stages for both precisions, removing the
+reload barriers and the unused gate slots in half.
+
+In the integrated kernel probe all 64 comparisons passed across
+16 lengths, two bias patterns and two precisions with varied Q/K/V.
+At 261 and ordinary bias, default fell from 68.93 to 62.74 µs
+(2.33× the 27.0 µs HBM floor) and half from 73.88 to 68.16 µs
+(1.90× the 35.9 µs floor). Rising bias gave 76.04 → 71.39 and
+79.45 → 73.60 µs respectively.
+
+The five-tile prototype in a full warm AF3 call at 261 (four
+ABBA groups) saved 4.20 ms default and 5.00 ms half. The final
+version below also changes the shared memory layout.
+
+### Seven and nine tiles with the same schedule
+
+At 390 the two-stage version took 207.58 vs 202.05 µs default
+and 229.05 vs 216.92 µs half with rising bias. At 522 it only
+gained 1.019× default. The paired blocks need two rows of K/V
+and two planes of bias. The singleton blocks need four rows of
+K/V and one plane of bias. Allocate for the larger of those two
+footprints so three stages fit. Placing extra V rows above the
+ones caused an illegal memory access in the probe. The joined
+P[V|1] descriptor needs a positive stride. Place all active K/V
+rows first, then bias, then ones at a fixed offset. For five tiles
+in half, the singleton needs 8 KiB more than paired blocks.
+At 390 and 522 default, a fourth stage gave 1.117× and 1.081×
+with rising bias. Three stages work in both precisions.
+
+Final standalone schedule, 112 blocks on 114 SMs. All 192
+comparisons passed byte for byte at 257–272, 385–400 and
+513–528, varying Q/K/V with two bias patterns. Kernel speedups
+ranged from 1.022× to 1.167×. Ordinary bias timings in µs follow.
+
+| Tokens | Default old → new | HBM floor | Half old → new | HBM floor |
+|---|---:|---:|---:|---:|
+| 261 | 68.77 → 63.78 | 27.0 | 73.89 → 69.02 | 35.9 |
+| 390 | 179.45 → 162.67 | 60.2 | 200.58 → 178.77 | 80.2 |
+| 522 | 393.77 → 374.64 | 107.8 | 450.08 → 407.14 | 143.6 |
+
+Final AF3 warm medians in ms on H100 PCIe at 350 W. One complex
+per call, 11 passes, 200 steps, five samples and seed 0. Use
+5CAJ-A and its MSA once, twice with 195 aligned columns, and twice
+at full width. Baseline 28175e1d default has seven warm calls at
+261 and five at each other length. Compare 04f2748f against this
+change with one discarded ABBA group followed by three measured
+groups per precision. All PDB, JSON and CSV files matched the
+prior binary byte for byte.
+
+| Tokens | Baseline | Default old → new | Half old → new |
+|---|---:|---:|---:|
+| 261 | 1370.70 | 955.80 → 952.00 | 1095.00 → 1090.35 |
+| 390 | 2581.20 | 1787.65 → 1760.25 | 2015.10 → 1980.80 |
+| 522 | 4212.50 | 2887.60 → 2843.90 | 3251.50 → 3188.25 |
+
+Geometric means versus baseline are 1.462× default and 1.294×
+half over just these three lengths. At 261 half one diffusion
+call took 628.3 ms vs the 560.15 ms median. Keep it in the
+sample. A separate five-group repeat gave 1102.50 → 1098.80 ms.
+At 522 all three ABBA groups improved in both modes. Mean NVML
+board energy from job submission to completion fell by 11.37 J
+default and 26.52 J half.
+
+The activation sparsity measurements for the pair transition are
+in [w2zeros.md](probes/w2zeros.md). Only one sampled same-row
+quartet in 6.30 billion contained two exact zeros.
+
+The three --no-fp8 traces resolved all kernels and found no narrow
+arithmetic in 59,409, 58,808 and 59,841 launches respectively.

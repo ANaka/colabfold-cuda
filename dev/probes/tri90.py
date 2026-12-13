@@ -87,6 +87,9 @@ def sources(root, target, short_grid=False, shape=None):
         extra = ',false,true' if full and 'bool JOIN_LONG' in hopper else ''
         kernel = f'flash90K<4,{stages},{output},1,32,true,false,true,true,true,{gate},{tail},{slots}{extra}>'
         layout = f'4,{stages},32,true,false,true,true,{gate},{slots}'
+        odd = shape if isinstance(shape, int) and shape in (5, 7, 9) and target in ('flash8', 'flash16') else 0
+        if odd and target == 'flash16':
+            shape = (False, True, True, 16, False, False)
         if target == 'flash16':
             pair, resident, short, width, keep, long_bias = shape
             stream16 = not resident and 'streamRows16(' in hopper
@@ -126,6 +129,12 @@ def sources(root, target, short_grid=False, shape=None):
                 cap = 14 if e8 else 13
                 layout = f'4,3,32,{flag},false,{flag},true,false,{cap},{half_q},false,true'
                 kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,true,false,{tail},{cap},false,{flag},{width},{half_q},false,true>'
+        if odd and 'mixedQueries(' in hopper:
+            e8 = target == 'flash8'
+            flag, half_q = str(e8).lower(), str(not e8).lower()
+            layout = f'4,3,32,{flag},false,{flag},true,false,{2*odd},{half_q},false,false,true'
+            kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,false,false,true,{2*odd},false,false,16,{half_q},false,false,true>'
+            query_count = str(odd)
         if target.startswith('flash64'):
             stages = 4 if gate == 'true' else 3
             triple, short_keys = shape
@@ -224,7 +233,7 @@ def main():
     parser.add_argument('--against', help='reference worktree or git revision from this repository')
     parser.add_argument('--lengths', nargs='+', type=int, default=[522])
     parser.add_argument('--short-grid', action='store_true',
-                        help='use the single-query flash8 dispatch for odd tile counts up to 512 tokens')
+                        help='use the H100 flash8 dispatch for odd tile counts up to 512 tokens')
     parser.add_argument('--h100a', action='store_true',
                         help='match 114-SM out-in8 or fusion8 dispatch and FP8 plane pitch')
     parser.add_argument('--build-only', action='store_true')
@@ -267,6 +276,16 @@ def main():
         for shape, lengths in variants.items():
             compare(parser, args, lengths, shape)
         return
+    if args.kernel in ('flash8', 'flash16'):
+        for tiles in (5, 7, 9):
+            if args.kernel == 'flash8' and not args.short_grid and tiles < 9:
+                continue
+            lengths = [n for n in args.lengths if 1 <= n - (tiles - 1)*64 <= 16]
+            if lengths:
+                compare(parser, args, lengths, tiles)
+                args.lengths = [n for n in args.lengths if n not in lengths]
+                if not args.lengths:
+                    return
     if args.kernel == 'flash16':
         variants = {}
         for n in args.lengths:
