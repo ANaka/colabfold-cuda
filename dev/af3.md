@@ -5729,3 +5729,40 @@ The packed reduction requires the existing 32-wide Q8/K8
 resident single-query path with a short last tile. It leaves
 Chai-1's 64-wide path and --no-fp8 outside its dispatch. The
 AF3 and AF2 cold and served gates passed.
+
+### H100A, 2026-12-13, attention prologue and K/V dependencies
+
+D32, 4 warpgroups, one query tile, resident bias, 16 live key
+slots in the final tile. Tested the production kernel on synthetic
+square grids with tri90.py against 74b56cea. Each variant matched
+the output bytes at 261, 522 and 783. At 522 the bounds in µs for
+half and gated output were 97.6/97.6 tensor, 107.8/108.2 HBM,
+116.9/121.0 L2. Changes below are paired times in µs at 522.
+
+| Schedule | Half output | Gated FP8 |
+|---|---:|---:|
+| Separate the initial softmax tile | 398 → 404 | 410 → 403 |
+| Initialize O and L by first product, scale D zero | 383 → 394 | 395 → 403 |
+| Keep explicit zeros, load resident bias before K/V wait | 398 → 406 | 400 → 402 |
+| Also unroll by ring depth | 402 → 410 | 410 → 414 |
+| Separate K/V ready barrier per row | 405 → 412 | 400 → 408 |
+| Share one ready barrier per two rows | 393 → 411 | 398 → 393 |
+| Separate ready and empty per row | 384 → 387 | 399 → 389 |
+| Also let four producer lanes issue independently | 397 → 462 | 397 → 449 |
+| Wait for keys before scores, values after softmax | 389 → 416 | 407 → 412 |
+| Also issue all keys before all values | 400 → 412 | 410 → 411 |
+| Wait for values before softmax | 400 → 408 | 409 → 400 |
+| Wait after softmax, load bias before keys arrive | 405 → 402 | 398 → 399 |
+
+The first-product initialization caused ptxas to insert three extra
+warpgroup fences. Independent ready and empty barriers gave the
+best gated result, still 3.21× the L2 bound. At 783 the gain shrank
+to 1289 → 1278. Four rising-bias checks at 522 all lost (461–470
+→ 461–472). With the 13-slot, three-stage probe the gated gain
+was 3% at 261 and 390. The actual short dispatch uses eight slots
+and four stages. With that layout, 261 took 70.51 → 71.10 and
+390 took 186.23 → 188.72. All six short lengths lost with ordinary
+bias. Keep the existing shared barrier and main loop. The new
+--short-grid option reproduces these short dispatches. Setting
+FLASH_STRESS=0 now selects ordinary bias just like unsetting it.
+No inference change. AF3 and AF2 gates passed.

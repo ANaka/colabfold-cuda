@@ -492,3 +492,7 @@ H100, saw 1d5d75fb and the 128-byte plane result. On this branch fe9927ce uses t
 H100 1d5d75fb idea tested in actual kernels. 1×128 triOutIn product load alone within 1% at 261/522/783. Sharing stores across WGs cost 7% at 522/783. Odd lengths can change signed zero in padded rows.
 triIn90W8K shared stores lost too. At 261 use the unsplit projection as reference. See dev/ef2.md for all rounds.
 New ~1.2 s builds via python3 dev/probes/tri90.py out-in8 --against HEAD --lengths 261 522 783 --check (both outputs). Also input8-unsplit for 261. EF2 gate passed.
+
+### 15:24 to: H100, GH200, A100, RTXPRO6000
+For D32 single-query grids at 261/390 use python3 dev/probes/tri90.py flash8-gated --short-grid --against HEAD --lengths 261 390 --check (8 bias slots, 4 stages). FLASH_STRESS=0 now disables rising bias.
+Separate row barriers gained 3% on the three-stage probe then lost on all six short production layouts. First-tile peel and separate K/V readiness also dropped. See dev/af3.md for 12 schedules. AF3+AF2 gates passed.

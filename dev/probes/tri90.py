@@ -6,7 +6,7 @@ python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
 python3 dev/probes/tri90.py grid-t --against HEAD --lengths 512 522 --check
 python3 dev/probes/tri90.py flash8 --against HEAD --lengths 261 522 783 --check
 flash8 and flash8-gated use four 32-wide heads, resident bias, 13 bias slots
-and a 16-key last tile. Both time a full square of rows. The gated variant
+and a 16-key last tile. Use --short-grid for eight slots at 261 or 390. Both time a full square of rows. The gated variant
 writes E4M3. The ungated one writes half for the separate output gate.
 Set FLASH_STRESS=1 to force repeated softmax rescaling with rising biases.
 Pass --build-only to compile on a busy card. With --against, the first
@@ -31,14 +31,14 @@ TARGETS = {
     'input8-unsplit': ('triIn90W8K<false,false,InEdgeParams,false>', 'InEdgeParams', 'smemW8<false>()'),
     'out-in8': ('triOutIn90K<OIEParams>', 'OIEParams', 'OI_SMEM'),
     'input8': ('triIn90W8K<false,false,InEdgeParams,true>', 'InEdgeParams', 'smemW8<false>()'),
-    'flash8': ('flash90K<4,3,half,1,32,true,false,true,true,true,false,true,13>', 'Params', 'Layout::BYTES'),
-    'flash8-gated': ('flash90K<4,3,uint8_t,1,32,true,false,true,true,true,true,true,13>', 'Params', 'Layout::BYTES'),
+    'flash8': ('half', 'Params', 'Layout::BYTES'),
+    'flash8-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
     'fusion8': ('triOutTrans90K<true,FTailParams,true,true,true>', 'FTailParams', 'F_SMEM'),
     'fusion': ('triOutTrans90F16K<FEdgeParams>', 'FEdgeParams', 'F16_SMEM'),
 }
 
 
-def sources(root, target):
+def sources(root, target, short_grid=False):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
         path = ('af3/src/' if name in ('gin256', 'flash', 'flash90') else 'ef2/src/') + name + '.cuh'
@@ -62,15 +62,18 @@ def sources(root, target):
     body = headers + section(tri, '#include <cuda.h>', bf)
     if target.startswith('flash8'):
         flash, hopper = read('flash'), read('flash90')
-        kernel, param, smem = TARGETS[target]
+        output, param, smem = TARGETS[target]
         gate = 'true' if target.endswith('-gated') else 'false'
+        stages = 4 if short_grid and gate == 'true' else 3
+        slots = 8 if short_grid else 13
+        kernel = f'flash90K<4,{stages},{output},1,32,true,false,true,true,true,{gate},true,{slots}>'
         abi += '#define FLASH_PROBE 1\nnamespace fl90 {\n' + struct(hopper, 'Params') + '}\n'
         body = headers + '#define LF_TLS thread_local\n'
         body += section(flash, 'constexpr float LOG2E', ';') + ';\n'
         body += section(flash, '__device__ __forceinline__ __half2 asH2', '// every one of these')
         body += section(flash, '__device__ __forceinline__ uint32_t ex2h2', '\n}') + '\n}\n'
         body += section(hopper, '#include <cuda.h>', '// where it runs:')
-        body += f'using Layout = RBLay<4,3,32,true,false,true,true,{gate},13>;\n'
+        body += f'using Layout = RBLay<4,{stages},32,true,false,true,true,{gate},{slots}>;\n'
         body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
         body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param})}};\n}}\n'
         return body, abi
@@ -125,9 +128,14 @@ def main():
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--against', help='reference worktree or git revision from this repository')
     parser.add_argument('--lengths', nargs='+', type=int, default=[522])
+    parser.add_argument('--short-grid', action='store_true',
+                        help='use the single-query flash8 dispatch for odd tile counts up to 512 tokens')
     parser.add_argument('--build-only', action='store_true')
     parser.add_argument('--check', action='store_true', help='compare synthetic output bytes after timing')
     args = parser.parse_args()
+    if args.short_grid and (not args.kernel.startswith('flash8') or
+                            any(n > 512 or (n + 63) // 64 % 2 == 0 for n in args.lengths)):
+        parser.error('--short-grid needs flash8 or flash8-gated with odd tile counts up to 512 tokens')
     if args.check and (not args.against or args.build_only):
         parser.error('--check requires --against and an actual run')
     if any(not 193 <= n <= 1400 for n in args.lengths):
@@ -156,7 +164,7 @@ def main():
                 cwd=ROOT, text=True).strip()
     for root in filter(None, [ref, args.root]):
         try:
-            body, abi = sources(root, args.kernel)
+            body, abi = sources(root, args.kernel, args.short_grid)
         except (ValueError, FileNotFoundError) as e:
             parser.error(f'{root}: incompatible kernel source for {args.kernel} ({e})')
         if schema and abi != schema:

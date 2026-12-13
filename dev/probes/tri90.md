@@ -69,3 +69,18 @@ took 3.05 s including compilation and 1.50 s cached. A separate
 Chai-1 pilot using the same workflow compiled the 16-bit grid projection
 in 0.83 s. Synthetic input timing can be optimistic. The probe alone
 does not establish model accuracy or end-to-end speedup.
+
+## Short grid attention on H100 PCIe
+
+For an odd number of query tiles up to 512 tokens, the single-query
+path reserves eight bias slots. The gated version has four K/V
+stages and the half-output version has three. Select that layout
+explicitly when comparing against the application at 261 or 390.
+The default keeps 13 slots and three stages for both variants.
+Each probe needs 1–16 live keys in the last tile. Set FLASH_STRESS=1
+for rising bias, or set it to 0 for ordinary inputs.
+
+```sh
+python3 dev/probes/tri90.py flash8-gated --short-grid --against HEAD --lengths 261 390 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --short-grid --against HEAD --lengths 261 390 --check
+```

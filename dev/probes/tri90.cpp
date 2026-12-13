@@ -154,7 +154,8 @@ int main(int argc, char** argv) {
     const unsigned stride = (L + 7) / 8 * 8;
     const auto qkvg = buffer(size_t(L)*L*8*W, 0x2020);
     const auto bias = buffer(size_t(L)*stride*8, 0x3800);
-    if (std::getenv("FLASH_STRESS")) {
+    const char* stress = std::getenv("FLASH_STRESS");
+    if (stress && std::atoi(stress)) {
       // Raise the bias every tile to exercise the running-max rescale.
       std::vector<uint16_t> ramp(size_t(L)*stride*4);
       for (size_t i = 0; i < ramp.size(); ++i) {
