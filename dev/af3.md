@@ -3423,3 +3423,28 @@ and writes one, with 533 tiles loading 512 KiB of weights apiece.
 | RoseTTAFold3 | 664.85 | 664.30 |
 
 All five samples from each first timed fold matched across builds.
+
+### H100A, 2026-12-13, resident attention bias beyond 512
+
+GH200 a46c2253 measured on 114 SMs. Keep 13 key tiles of bias resident
+for four rows sharing a query tile. Compare AF3_FL_RBL=0 and 1 within
+the same binary, with the persistent diffusion change on both sides.
+Repeated 5CAJ with an alignment per chain, 11 passes, five samples,
+two timed folds after warmup. All five first timed samples matched
+byte for byte at each setting.
+
+| Model | Tokens | Streamed ms | Resident ms |
+|---|---:|---:|---:|
+| Boltz-2 | 522 | 4392.0 | 4285.1 |
+| Boltz-2 | 783 | 9604.75 | 9466.9 |
+| AlphaFold 3 | 522 | 3129.8 | 3048.3 |
+| OpenDDE | 522 | 9639.5 | 9539.85 |
+
+Boltz-2 at 522, CUPTI 1576 flash90K calls, 1004.75 → 936.28 ms,
+637.5 → 594.1 us each. At 108 active SMs (9 query tiles × 12 groups),
+resident K/V tile delivery and bias alone need 124.8 us at 78 GB/s
+per SM. Useful tensor operations including row sums need 87.1 us,
+one HBM pass for Q/K/V and output needs 107.4 us and a launch 2.07 us.
+That puts the call at up to 4.76× the largest of these lower bounds.
+The L2 estimate assumes reuse across query tiles. Any HBM rereads
+raise the floor. At 783 the grid uses 104 SMs (13 × 8).
