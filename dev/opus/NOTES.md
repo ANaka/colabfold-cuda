@@ -265,3 +265,15 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   Byte-identical. Per call: tok90 3.29 -> 3.05 M instructions, 17.1 -> 16.2 us (x 4,800 a fold); trans90 83.8 -> 81.5 us;
   gin90 -5.6% instructions; tin90 / toutg / goutg level. Fold, 2 pairs: trunk 484.3 -> 480.8, diffusion 527.3 -> 525.7,
   total 1049.9 -> 1046.4 ms.
+- **Diffusion GEMMs (f16CtK) - a model that predicts the main loops: each SM ingests ~35 B a cycle from L2.**
+  Phase clocks (cycles, in-fold): QKV (NW 3, 192 x 192): first data ~1,300 after the PDL wait, main loop 16,250, epilogue
+  3,400-4,500 (fp32 -> f16, stmatrix, TMA store, wait for its read). Out-proj (NW 1, 152, K 768): main loop 8,950; down-proj
+  (K 1,536): 18,350. Bytes a block / 35 B/clk = 16.8K, 9.5K, 19.0K - matches. lts__throughput is only ~30% (so NOT the L2
+  output, which corrects my earlier "L2-fed at its limit"), and the 2-CTA multicast (fewer L2 reads, same SM ingress) was
+  level: the limit is ingress per SM. For one tile an SM, 192 x 192 is already the best-shaped QKV tile. What can still pay:
+  the QKV epilogue (~2.5 us of 18) overlapped with something, or fewer operand bytes. Tested and NOT taken: only stage 0's
+  weights before the PDL wait (AF3_CT_W0) - in the fold the wait is long enough for all four stages, and first data came
+  LATER (~2,230 vs ~1,310 cycles); fold level.
+- Diffusion block critical path (prof.py --seq, cf-sh): QKV 18-19, tok90 15, out 7, gatedAdd 6, upSwiglu 20-22, down 11,
+  gatedAdd 6 = ~84 us; 4,800 blocks a fold, so 1 us a block = 4.8 ms. upSwiglu: tensor 55%, 44% of stalls long_sb, its
+  TMA-wait branch 46% - the same ingress limit.

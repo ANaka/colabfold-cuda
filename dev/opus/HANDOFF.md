@@ -20,6 +20,23 @@ idea with an estimate. Detail per experiment is in `dev/opus/NOTES.md`. Messages
   - Earlier in the session: 2d8ce4d5 (152-row tiles), 677deaa7 and 3c6efb91 (confidence pipelining, contact matrix once),
     and others; see `git log`.
 
+## 0. Latest (02:45, 13-14 Dec, before the move to an H100 SXM)
+
+- Branch tip: 1.36x on this H100 PCIe, warm fold ~1,045 ms at -O2 (trunk ~481, diffusion ~523), pLDDT 95.41, pTM 0.9498.
+- Tonight's two byte-identical wins: 0e9ac4d4 (each wgmma chain starts with scale-d 0 - no accumulator zeroing) and
+  c14d7682 (the 1 KB-aligned smem pointer kept in the shared address space - no generic LD/ST). Both apply on any card.
+- **The key finding on this card: the heavy pair kernels are POWER-bound** (in isolation tin90 runs at 1.43 GHz, flash90
+  1.39, trans90 1.38 of 1.755). Their time follows energy, i.e. instructions and bytes; re-scheduling the same work is
+  level. NOTES.md (00:40-02:00) lists every tin90 restructure tried. **On an uncapped SXM, re-test these first:**
+  1. tin90 with three warpgroups (168 regs, 32-channel stores through a 2-slot ring, next tile a whole tile ahead)
+  2. tin90's products in m64n64 halves double-buffered under the epilogue
+  3. tin90's packed row tails for the bf16 planes (EdgeParams<P16>, 1,305 -> 1,110 tiles)
+  4. five-warpgroup flash90 (taken here, AF3_FL_R5), the ctln90 cluster kernel (AF3_CTLN=1), the warp-specialised and
+     2-CTA multicast QKV GEMMs, the L2-pinned pair. None of 1-3 is in the tree: rebuild them from the NOTES descriptions.
+- The diffusion GEMMs are bound by ~35 B/clk of L2 ingress per SM (NOTES.md): check whether the SXM's rate differs.
+- An SXM has 132 SMs: every `== 114` gate (section 2, item 5) falls back to older paths. Re-tune first.
+- Rule relayed by GH200 (21:55): nothing pushed names the comparison's source or states its figures; only our ratios.
+
 ## 2. Resuming on a new node: checklist
 
 1. **Get the repo:**
