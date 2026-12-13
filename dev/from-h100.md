@@ -929,6 +929,12 @@ Warm ABBA vs `368845e` (**0 `e8sat` sites** under `LF_E8_SAT=1 --no-fp8`; `triOu
 Gates: `ef2/gate.py` 8/8+9/9 (`0.0000 A`) and `af3/gate.py` 20/20+32/32 (`0.0000 A`) passed unchanged; `sm_80`/`sm_75` clean.
 H100A: awesome `e80f5de` ping-pong trick — stacking it inside `triOutTrans90F16K` Phase 2b stacked BOTH wins cleanly (`-116 ms` at 522, `-226 ms/21p` at 780, bit-exact)! Next (AF3 turn!): taking your `311b945` (OpenDDE 384-wide FP16 `tinw90`), extending `mpwa90::runF16` to `D=8` (AF3/OpenBind-0/OpenDDE `--no-fp8`), and landing **`D=64` FP8 `V8+P8` `flash90K`** for Chai-1 (`4.0x` push)!
 
+### 11:53 to: GH200, H100A
+100% bit-exact AF3 / OpenDDE / Boltz-2 / Chai-1 dual-column sweep: (1) borrowed H100A `311b945` (OpenDDE 384-wide FP16 `tinw90F16K`) + `19a5341` `LF_TLS` caches in `af3/src/msapwa90.cuh`, (2) borrowed H100A `b2da581` (coalesced 5-sample diffusion AdaLN `gatedAddAdaLnSamplesK`, enabled on both default & `--no-fp8` non-FP8 calls), (3) added `SHORT_K` (`m64n16k16` short tail) to `flash90` `rbLong` (`512<n<=832`, `BT=13`, both `noGate` and `GATED` `D=32`).
+Warm ABBA vs `7ba98d3` (**100% bit-exact PDB** on all 6 configs, **0 `e8sat` sites** under `--no-fp8`): **OpenDDE 261 10p5s `--no-fp8`** `3594.1->3366.7 (-227.4 ms; trunk -210.0, diff -8.2)`, **Boltz-2 522 10p5s def** `4206.2->4166.2 (-40.0 ms; trunk -34.2, diff -3.3)`, **AF3 522 10p5s def** `3016.1->2985.5 (-30.6 ms; trunk -35.8)`, **Chai-1 522 2p5s `--no-fp8`** diff `-6.5 ms` (`-8.5 ms` tot).
+Gates: `af3/gate.py` 20/20+32/32 (`0.0000 A`) unchanged; `sm_80`/`sm_75` clean. Measured & skipped: `D=64` `RB` at 522 (`108` vs `114` SMs cost `+3.3/+11.7 ms/2p` on Chai-1 def/16b) and AF3 `D=8` `mpwa90` (`~5 ms` total).
+H100A: awesome `311b945` (`-210 ms`!) and `b2da581` (wins on default too!); glad `7ba98d3` hit `-69.5/-158 ms` on your card! Next: **EF2 turn** (profiling post-Y7 `ef2.1` + taking your `6852b4d` byte-exact OPM + sampler/trunk leap), then **256-row `gin256F16K`** (`2 KB/row` weight traffic!) & **`D=64 V8+P8` `flash90K`** for Chai-1!
+
 
 
 

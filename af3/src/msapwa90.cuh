@@ -951,9 +951,9 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
   const float* gamma = W(pre + ".actNormScale");
   const float* beta = W(pre + ".actNormOffset");
 
-  static std::map<const float*, PackedW> cache;
-  static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
-  (void)hook;
+  static LF_TLS std::map<const float*, PackedW> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
   auto& pw = cache[Wv];
   if (!pw.WvSw) {
     const size_t wHalf = (size_t)256 * Cm;
@@ -1839,9 +1839,9 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
   const float* gamma = W(pre + ".actNormScale");
   const float* beta = W(pre + ".actNormOffset");
 
-  static std::map<const float*, PackedW16> cache;
-  static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
-  (void)hook;
+  static LF_TLS std::map<const float*, PackedW16> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
   auto& pw = cache[Wv];
   if (!pw.WvSw) {
     const size_t wHalf = (size_t)256 * Cm;
