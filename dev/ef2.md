@@ -3320,3 +3320,41 @@ seeds 42 and 2, showed zero ceiling hits in default mode. Seed 42
 with --no-fp8 reached no monitored FP8 site. Seed 2 at 522 still
 selects sample 1, the earlier ranking outlier. Its scores and all
 eight files matched the preceding build. No new approximation.
+
+### H100A, 2026-12-13, budget for five samples against one on main
+
+Warm ms, 21 passes, EF2.1, 134 steps. Includes the language model,
+MSA and confidence. The saved inputs for main c55cb2a7 and the new
+build match byte for byte, including the 5CAJ A alignment per chain.
+Recomputed the main medians from three saved warm one-sample logs
+per length. Candidate medians use four warm jobs in default mode
+and two with --no-fp8. See dev/af3.md for paired differences from
+31857d90. The target time is main divided by 2.2. The last column
+shows the reduction in trunk time needed if other stages stay fixed.
+
+| Tokens | Mode | Main ×1 | Branch ×5 | Speedup | Target | Gap | Trunk | Sampler | Required trunk cut |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 261 | Default | 1865.50 | 1016.35 | 1.835× | 847.95 | 168.40 | 772.80 | 201.90 | 21.8% |
+| 261 | --no-fp8 | 1865.50 | 1498.60 | 1.245× | 847.95 | 650.65 | 1188.85 | 232.40 | 54.7% |
+| 522 | Default | 6136.00 | 3253.10 | 1.886× | 2789.09 | 464.01 | 2765.65 | 369.40 | 16.8% |
+| 522 | --no-fp8 | 6136.00 | 5030.60 | 1.220× | 2789.09 | 2241.51 | 4432.70 | 416.85 | 50.6% |
+| 783 | Default | 13545.00 | 6990.10 | 1.938× | 6156.82 | 833.28 | 6187.80 | 566.95 | 13.5% |
+| 783 | --no-fp8 | 13545.00 | 11375.55 | 1.191× | 6156.82 | 5218.73 | 10386.55 | 640.70 | 50.2% |
+
+At 522 the default gap exceeds the entire sampler. The previous
+522-token profile with five samples measured 1,174 calls each to
+three kernels. Totals in ms use the earlier calibrated floors.
+The profile and the timed jobs are separate measurements.
+
+| Kernel | Profile | Floor | Profile / floor | Potential saving at floor |
+|---|---:|---:|---:|---:|
+| triOutTrans90K | 908.37 | 422.29 tensor | 2.15× | 486.08 |
+| triOutIn90K | 632.62 | 291.03 HBM | 2.17× | 341.59 |
+| triIn90W8K | 304.20 | 166.47 HBM | 1.83× | 137.73 |
+
+Closing the 464 ms gap with triOutTrans90K alone would require
+444 ms, just 5% above its tensor floor for the whole kernel.
+Saving the same amount across all three would require 25% of
+their combined time. The two fused projections account for the
+largest opportunities. These floors assume the current work
+and data movement and do not predict attainable speedups.
