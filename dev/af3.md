@@ -5293,3 +5293,84 @@ C++ pin, cold and served AF3, EF2 and AF2 gates passed. The
 522-token Chai-1 probe gave mean pLDDT 90.54 without FP8 and
 90.53 at default precision. The OpenDDE no-FP8 probe confirmed
 both FP16 triangle kernels.
+
+### H100A, 2026-12-13, share Chai-1 grid attention keys across queries
+
+The previous FP16 D64 path used two warpgroups on different grid
+rows at the same query tile. It loaded a shared bias tile and
+separate K/V tiles. At 522 tokens each row has nine query tiles.
+Now three warpgroups process adjacent query tiles on one row.
+They load three bias tiles but share K and V. This reduces the
+number of K/V reads per row from nine to three. Each stage still
+takes 40 KiB. A single query and gate buffer leaves room for three
+stages. The arithmetic within a query and the key order are unchanged.
+
+Schedule the heads of a row together in the work queue to keep nearby
+QKVG addresses active at the same time. At 522 on random inputs,
+31 interleaved calls per arm, query sharing alone took 862 → 775 µs.
+Changing just the order took 864 → 843 µs, both together 857 → 721 µs.
+At 261 the triple has one completely unused query tile. Changing
+the order alone took 181 → 169 µs vs 183 → 174 µs for both changes.
+
+Use triples from six query tiles, except when rounding up adds two
+tiles below twelve. Other eligible shapes only change the order.
+Require 114 SMs, four 64-wide heads, FP16 inputs, BF16 output,
+at least 193 tokens and 96 rows. AF3_FL_GROUP64=0 disables both.
+The standalone comparison against 6852b4d9 matched every element at
+22 full grids from 192 to 1044 and nine partial grids up to 1400.
+At 783 the 669-row and 114-row chunks took 2468 → 2119 µs and
+388 → 339 µs respectively, medians of 41 interleaved calls.
+
+Chai-1 with --no-fp8 and second order. 11 passes, 200 steps and
+five samples, excluding ESM-2. 5CAJ A with its alignment per copy,
+seed 0. The separate 315-token control uses 1TIM A with 6MRR A
+without an alignment. Warm both servers with ABBA then repeat ABBA
+for timing. Pair by occurrence within each build. Compare PDBs
+and confidence JSON files with the first control warmup. Times in ms.
+
+| Model | Tokens | Trunk median | Fold median | Paired saving | Wins | File matches |
+|---|---:|---:|---:|---:|---:|---:|
+| chai1 | 261 | 1357.40 → 1346.10 | 2186.75 → 2172.05 | 11.75 | 8 / 8 | 342 |
+| chai1 | 315 | 1429.70 → 1415.85 | 2365.95 → 2349.80 | 15.00 | 4 / 4 | 198 |
+| chai1 | 522 | 5178.80 → 4948.75 | 6867.05 → 6629.50 | 237.75 | 6 / 6 | 270 |
+| chai1 | 783 | 12304.05 → 11905.15 | 15100.05 → 14685.50 | 414.75 | 4 / 4 | 198 |
+
+Per grid attention in µs. FP16 at 371.6 TMAC/s with padded query
+tiles and 16 final keys for the short tile. Count 64 channels
+for scores, 64 for values and eight for the sum. HBM reads QKVG
+and bias once at 1.949 TB/s and writes BF16 at 1.986 TB/s.
+L2 reads use 78 GB/s per SM across 114 SMs. Count Q and gate once,
+K/V once per query group and bias once per row group, live elements
+only. The ratio uses the largest of these bounds and a 2.07 µs
+launch per chunk. CUPTI time sums chunks for the same grid.
+
+| Tokens | Build | Calls | Tensor | HBM | L2 | Time | Time / floor |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 261 | base | 1184 | 33.38 | 89.42 | 55.10 | 221.44 | 2.48× |
+| 261 | new | 1184 | 33.38 | 89.42 | 55.10 | 213.89 | 2.39× |
+| 522 | base | 1184 | 232.41 | 357.69 | 377.78 | 1178.72 | 3.12× |
+| 522 | new | 1184 | 232.41 | 357.69 | 253.48 | 961.98 | 2.69× |
+| 783 | base | 2368 | 748.65 | 804.80 | 1204.67 | 3511.80 | 2.92× |
+| 783 | new | 2368 | 862.72 | 804.80 | 855.51 | 3116.98 | 3.61× |
+
+783 uses two chunks, hence 2368 launches across 1184 grids.
+The triple executes 15 query tiles for 13 useful ones. K/V
+traffic falls from 13 reads to five. Bias traffic roughly doubles.
+
+Five-sample averages against main c55cb2a7. Crystal RMSD uses
+the first chain against 5CAJ A. The other RMSDs compare each
+sample to the corresponding prediction on main, fitting the
+chains separately and then the whole complex. All in Å.
+
+| Tokens | pLDDT main → new | Crystal RMSD main → new | Chain | Whole |
+|---:|---:|---:|---:|---:|
+| 261 | 93.942 → 93.934 | 1.7114 → 1.7126 | 0.0085 | 0.0085 |
+| 522 | 90.546 → 90.544 | 1.8518 → 1.8537 | 0.0230 | 0.0714 |
+| 783 | 89.688 → 89.680 | 1.8070 → 1.8060 | 0.0218 | 0.1980 |
+
+C++ pin, cold and served AF3, EF2 and AF2 gates passed without
+baseline changes. The five-sample 522-token check gave pLDDT
+90.54 without FP8 and 90.53 with default precision.
+For 5CAJ A with ATP, eight seeds, five samples each, all files
+matched. Across the 40 samples mean and maximum bond RMS errors
+over 33 bonds were unchanged at 0.04282 and 0.05476 Å.

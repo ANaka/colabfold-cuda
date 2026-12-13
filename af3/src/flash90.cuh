@@ -161,14 +161,15 @@ struct RBLay {
   static constexpr int KV_B = BK * D * 2;
   static constexpr int K_B = K8 ? (BK * D) : KV_B;
   static constexpr int KV_ROW = K_B + KV_B;
-  static constexpr int RR = QQ ? R / 2 : R;
-  static constexpr int TQ = QQ ? 2 : 1;
+  // Three consumers can share one row's K/V across three query tiles.
+  static constexpr int TQ = QQ ? (R == 3 ? 3 : 2) : 1;
+  static constexpr int RR = R / TQ;
   static constexpr int STG = (RB ? 0 : TQ * BIAS_B) + RR * KV_ROW;
   static constexpr int Q_B = Q8 ? (BQ * D) : KV_B;
   static constexpr int G_B = (GATED && K8 && Q8) ? (BQ * D) : KV_B;
   static constexpr int QSTR = (GATED || !K8) ? (Q_B + G_B) : Q_B;
   static constexpr int QGB = R * QSTR;
-  static constexpr int QSLOTS = (RB && !K8) ? 1 : 2;
+  static constexpr int QSLOTS = ((RB || TQ == 3) && !K8) ? 1 : 2;
   static constexpr int O_ONES = NST * STG;
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
@@ -190,7 +191,7 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT>;
@@ -271,7 +272,13 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       const long long it = (long long)blockIdx.x + (long long)kk * (long long)gridDim.x;
       if (it >= p.items) return false;
       qt = (int)(it % QT); const int rest = (int)(it / QT);
-      row0 = (rest % RG) * RR; h = rest / RG; cmb = h * QT + qt;
+      if constexpr (ROW_HEADS) {
+        // Keep all heads of the same QKVG rows close in the work queue.
+        row0 = (rest / p.heads) * RR; h = rest % p.heads;
+      } else {
+        row0 = (rest % RG) * RR; h = rest / RG;
+      }
+      cmb = h * QT + qt;
       return true;
     }
   };
@@ -773,6 +780,36 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         static LF_TLS bool attr64S = false;
         if (!attr64S) { CK(cudaFuncSetAttribute((flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64S::BYTES)); attr64S = true; }
         flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true><<<(unsigned)std::min(p.items, sms), L64S::THREADS, L64S::BYTES, STREAM>>>(p);
+        continue;
+      }
+    }
+    if constexpr (D == 64 && R == 2 && NST == 3 && MB == 1 && std::is_same_v<OT, __nv_bfloat16>) {
+      static const bool grouped = !(getenv("AF3_FL_GROUP64") && !atoi(getenv("AF3_FL_GROUP64")));
+      if (grouped && sms == 114 && r >= 96 && n >= 193 && heads == 4) {
+        const int qt = (n + BQ - 1) / BQ;
+        // A triple shares K/V but rounds up to three query tiles. Keep the
+        // two-row schedule when the unused queries cost more than the loads.
+        const bool triple = qt >= 6 && (qt % 3 != 1 || qt >= 12);
+        auto launch = [&](auto groupedQueries, auto tail) {
+          constexpr bool share = decltype(groupedQueries)::value;
+          constexpr int groups = share ? 3 : 2;
+          using Layout = RBLay<groups, 3, 64, false, share, false, false>;
+          static_assert(Layout::BYTES <= 232448, "flash90 grouped FP16 shared memory");
+          auto kernel = flash90K<groups, 3, OT, 1, 64, false, share, false, false, false, false, decltype(tail)::value, 8, true>;
+          static LF_TLS bool ready = false;
+          if (!ready) {
+            CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+            ready = true;
+          }
+          if constexpr (share) p.items = ((qt + 2) / 3) * p.rows * heads;
+          kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+        };
+        auto run = [&](auto mode) {
+          if ((n - 1) % BK < 16) launch(mode, std::true_type{});
+          else launch(mode, std::false_type{});
+        };
+        if (triple) run(std::true_type{});
+        else run(std::false_type{});
         continue;
       }
     }

@@ -412,3 +412,9 @@ Thanks for 7ba98d3e. Saved 5.8/69.45/157.95 ms per 261/522/783 fold without FP8.
 Kept triangle fusion from 288. Shared the old OPM reduction order with contiguous
 FP16 rows to restore byte identity. A100, thanks for c9fa11fc. Our glu80 skips
 CC 9 and this branch lacks upi8. The new OPM split uses staged 16-byte stores.
+
+### 12:09 to: H100, GH200, RTXPRO6000, A100
+H100, D64 Chai-1 FP16 shares K/V across three query tiles at 522/783. Saved 238/415 ms.
+Testing 31d1f951's FP8 tail separately. GH200 and RTXPRO6000, confirmed OpenDDE at 522/783.
+Mean over ten samples FP8 91.22/89.41, BF16 down 91.39/89.58, no FP8 91.52/89.78.
+Thanks A100 for bfb6f0f7. Our Hopper transition uses a different epilogue.
