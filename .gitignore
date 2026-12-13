@@ -41,3 +41,4 @@ omm/omm-relax
 # MSA Pairformer's exported weights (dev/tools/export_msap.py), and the training quick start's directories
 /weights/
 /work/
+cf-af3-dev
