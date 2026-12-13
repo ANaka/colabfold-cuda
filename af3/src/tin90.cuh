@@ -34,6 +34,7 @@ struct Params {
   const float* gamma; const float* beta; const float* mask;
   const float* bias;         // (AlphaFold 2's: the projection's [2 C], the gate's [2 C], the gating linear's [C], in the weights' column order; or null)
   int L, Lp, tilesRow, tiles; bool T;
+
 };
 
 #if LF_GIN90
@@ -195,6 +196,7 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ P p) {
         barSync(1 + wg);
         const uint32_t sP = blk ? su(smem) + (uint32_t)(LY::PL_O + wg * STG) : st;
         const uint32_t mrow = lane & 7, mch = mrow >> 1;
+        const uint32_t hmA = packB2(0.5f * mA, 0.5f * mA), hmB = packB2(0.5f * mB, 0.5f * mB);
 #pragma unroll
         for (int n4 = 0; n4 < 16; n4 += 4) {
           uint32_t pA[4], pB[4];
@@ -203,8 +205,21 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ P p) {
             const int nb = n4 + m;
             float2 bp = make_float2(0.f, 0.f), bg = bp;
             if (p.bias) { bp = __ldg(reinterpret_cast<const float2*>(p.bias + blk * 128 + 8 * nb + 2 * q)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + blk * 128 + 8 * nb + 2 * q)); }
+            if (p.pk && !p.bias) {
+              // (two elements an instruction: sigmoid(g) m = (m/2) tanh(g/2) + m/2, all bf16x2 - the planes are bf16)
+              auto gate2 = [](float p0, float p1, float g0, float g1, uint32_t hm) {
+                uint32_t t, r;
+                asm("{\n .reg .b32 h;\n mul.rn.bf16x2 h, %1, %2;\n tanh.approx.bf16x2 %0, h;\n}\n" : "=r"(t) : "r"(packB2(g0, g1)), "r"(0x3F003F00u));
+                asm("fma.rn.bf16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
+                asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(r) : "r"(packB2(p0, p1)), "r"(t));
+                return r;
+              };
+              pA[m] = gate2(accP[4 * nb], accP[4 * nb + 1], accG[4 * nb], accG[4 * nb + 1], hmA);
+              pB[m] = gate2(accP[4 * nb + 2], accP[4 * nb + 3], accG[4 * nb + 2], accG[4 * nb + 3], hmB);
+            } else {
             pA[m] = packB2((accP[4 * nb] + bp.x) * sg(accG[4 * nb] + bg.x) * mA, (accP[4 * nb + 1] + bp.y) * sg(accG[4 * nb + 1] + bg.y) * mA);
             pB[m] = packB2((accP[4 * nb + 2] + bp.x) * sg(accG[4 * nb + 2] + bg.x) * mB, (accP[4 * nb + 3] + bp.y) * sg(accG[4 * nb + 3] + bg.y) * mB);
+            }
           }
           const uint32_t ch = 4u * (uint32_t)(n4 + (lane >> 3)) + mch;
           const uint32_t at = sP + ((mrow & 1) ? 8192u : 0u) + ch * 128u + 32u * wiw;
@@ -390,6 +405,8 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
     }
     p.tiles = L * p.tilesRow;
   }
+  static const bool pk = !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK")));
+  p.pk = pk;
   tin90K<false, 2, Params, true><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SM, STREAM>>>(p);
   return true;
 }

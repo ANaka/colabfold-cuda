@@ -153,3 +153,11 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   drops to 24 registers (setmaxnreg.dec) and the five consumers rise to 88. 🔴 setmaxnreg.inc only draws on what the block
   was given at launch (80 x 768): asking 96 deadlocks the kernel silently.
   The instruction stream is the 16-bit one: ex2.approx.f16x2 is TWO MUFU.EX2.F16 and a PRMT on sm_90.
+- **tin90K (triangle multiplication input, 16-bit planes P16): the gated product in packed bf16x2** - (m/2) tanh(g/2) + m/2
+  times the projection, two elements an instruction, the mask folded into the sigmoid's affine (AF3_TIN_PK, default on).
+  ncu dev build 63.7-66.5 -> 54.6-55.0 us a call, 11.4 -> 7.8 M instructions; trunk 496.3 -> 489.0 ms (two pairs).
+  NOT byte-identical: pLDDT 95.39 -> 95.43, pTM 0.9495 -> 0.9501 (the planes are bf16 already; now rounded inside the gate).
+  Profile that led here (O2, warm): 1 block an SM, 256 threads, 255 registers, 232 KB - two warps a scheduler; tensor 33%,
+  issue 34%, DRAM 41%; stalls long_sb 29 / selected 18 / wait 17%; FP32 FMUL+FADD+FFMA 52% of instructions (the
+  LayerNorm and this epilogue, serial within each warpgroup). Next: the LayerNorm in packed math too, and a structure with a
+  transform warpgroup (LN into smem as the A operand) so the MMA groups stop holding 128 accumulators + A fragments.
