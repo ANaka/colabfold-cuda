@@ -27,6 +27,12 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
    the same residual before each timed batch and each single-launch check.
    It tests both partial tiles and full tiles. The fused probe assumes the
    whole square fits in one chunk and omits optional biases.
+   For 256-channel pair transitions use `transition-chai` (512 hidden,
+   separate residual, fast math) or `transition-ef2` (1024 hidden,
+   in-place, ordinary math). Both test half weights with a BF16 pair.
+   The probe checks the 114-SM residual TMA launch in each revision.
+   Compare to a checkout from before the launch change with
+   `python3 dev/probes/tri90.py transition-chai --against fe1ae679 --lengths 261 522 783 --check`.
    For standalone grid output, use `grid-out`. It accepts lengths from
    64 through 1400 and uses a transposed pair map, matching the column
    case of `gout90K`. For example, run

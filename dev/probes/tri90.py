@@ -30,6 +30,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = {
+    'transition-chai': ('transIn90K', 'TParams', 'T_SMEM'),
+    'transition-ef2': ('transIn90K', 'TParams', 'T_SMEM'),
     'transition': ('trans90K<0,false>', 'Params', 'SMEM'),
     'transition-gated': ('goutTrans90K<false>', 'ParamsT', 'LayT::SMEM'),
     'grid-out': ('gout90K', 'Params', 'SMEM'),
@@ -79,6 +81,16 @@ def sources(root, target, short_grid=False, shape=None):
     bf = 'template <bool HAS_MASK, bool ZF32, bool GATE, bool PF8'
     fp8 = 'template <bool I8> constexpr int smemW8()'
     body = headers + section(tri, '#include <cuda.h>', bf)
+    if target in ('transition-chai', 'transition-ef2'):
+        width = 512 if target == 'transition-chai' else 1024
+        # Mirror the 114-SM BF16 path separately in the two checkouts.
+        dispatch = section(pair, 'const bool residualTma =', 'return;')
+        use_tma = f'transIn90K<true, false, {width}, true>' in dispatch
+        abi += '#define TRANS_WIDE 1\n' + section(pair, 'struct TParams ', 'struct OParams ')
+        body += section(pair, 'constexpr int TI =', '// In-place bf16')
+        body += f'template __global__ void transIn90K<true,false,{width},{str(use_tma).lower()}>(const __grid_constant__ TParams);\n'
+        body += 'extern "C" __device__ __constant__ int config[] = {NTHR, T_SMEM, sizeof(TParams), 0};\n}\n'
+        return body, abi
     if target.startswith('transition') or target == 'grid-out':
         trans, gout = read('trans90'), read('gout90')
         abi += '#define TRANS_PROBE 1\nnamespace tr90 {\n'
@@ -377,7 +389,7 @@ def compare(parser, args, lengths, shape=None):
     inc = nvcc.parents[1] / 'include'
     toolchain = subprocess.check_output([nvcc, '--version']).decode().splitlines()[-1]
     flags = [str(nvcc), '-std=c++17', '-arch=sm_90a', '--cubin', '-diag-suppress=177', '-Xptxas=-v']
-    if args.kernel.startswith(('grid', 'flash', 'transition')):
+    if args.kernel != 'transition-ef2' and args.kernel.startswith(('grid', 'flash', 'transition')):
         flags.append('--use_fast_math')
     modules = []
     schema = None

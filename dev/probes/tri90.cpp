@@ -96,9 +96,11 @@ int main(int argc, char** argv) {
   if (argc != 4 && argc != 5 && !compare) return 2;
   const std::string name = argv[1];
   const int n = std::atoi(argv[2]);
+  const bool chai = name == "transition-chai";
+  const bool wideTrans = chai || name == "transition-ef2";
   const bool gridOut = name == "grid-out";
   const bool gateTrans = name == "transition-gated";
-  const bool trans = gridOut || gateTrans || name == "transition";
+  const bool trans = wideTrans || gridOut || gateTrans || name == "transition";
   const bool grid = name == "grid" || name == "grid-t";
   const bool compact = name == "flash-token-qkv" || name == "flash-token-qkv8";
   const bool token8 = name == "flash-token8" || name == "flash-token-qkv8";
@@ -166,7 +168,7 @@ int main(int argc, char** argv) {
                     d64 ? items64 : (streamed || pair16 || (grid16 && n > 640)) ? sms : flash ? groups * qt :
                     grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
   const int blocks = token ? tiles : std::min(tiles, sms);
-  const size_t pairBytes = size_t(L) * L * (trans ? 256 : 512);
+  const size_t pairBytes = size_t(L) * L * (trans && !wideTrans ? 256 : 512);
   CUdeviceptr z = flash ? 0 : buffer(pairBytes, 0x3f00);
   CUdeviceptr gamma = buffer(1024, 0), beta = buffer(1024, 0);
   CK(cuMemsetD32(gamma, 0x3f800000, 256));
@@ -291,10 +293,14 @@ int main(int argc, char** argv) {
     size = sizeof(att);
   } else
 #endif
-#ifdef TRANS_PROBE
+#if defined(TRANS_PROBE) || defined(TRANS_WIDE)
+#ifdef TRANS_WIDE
+  TParams tr{};
+#else
   tr90::Params tr{};
   ParamsT gt{};
   gout90::Params go{};
+#endif
   if (trans) {
     // Vary both inputs and weights. Constant rows would vanish under LN.
     uint32_t state = 0x1731beef;
@@ -317,6 +323,20 @@ int main(int argc, char** argv) {
     original = varied(pairBytes, 0x3e00, 384);
     outputs.push_back({z, pairBytes});
     auto weights = [&](unsigned count) { return varied(count*2, 0x2000, 3072); };
+#ifdef TRANS_WIDE
+    const unsigned h = chai ? 512 : 1024;
+    tr.tm_w1 = tiled(weights(256*2*h), hf, {256,2*h,1}, {64,64,1});
+    tr.tm_w2 = tiled(weights(h*256), hf, {h,256,1}, {64,256,1});
+    tr.tm_o = tiled(z, bf, {256,L*L,1}, {64,64,1});
+    // Chai reads the original pair and accumulates into a separate residual.
+    tr.x = reinterpret_cast<const void*>(chai ? varied(pairBytes, 0x3e00, 384) : z);
+    tr.dst = chai ? reinterpret_cast<void*>(z) : nullptr;
+    tr.gamma = reinterpret_cast<const float*>(gamma);
+    tr.beta = reinterpret_cast<const float*>(beta);
+    tr.P = n*n; tr.num_tiles = tiles; tr.eps = 1e-5f; tr.inv = 1.f;
+    param = &tr;
+    size = sizeof(tr);
+#else
     if (!gridOut) {
       tr.m1 = tiled(weights(128*1024), hf, {128,1024,1}, {64,64,1});
       tr.m2 = tiled(weights(512*128), hf, {512,128,1}, {64,128,1});
@@ -350,6 +370,7 @@ int main(int argc, char** argv) {
       param = &tr;
       size = sizeof(tr);
     }
+#endif
   } else
 #endif
 #ifdef GRID_PROBE
@@ -542,6 +563,11 @@ int main(int argc, char** argv) {
     tensor = n*qt*64.*128*128 / 371.6e6;
     hbm = (2.*pairBytes + 32768.)/1.949e6 + pairBytes/1.986e6;
     l2 = (blocks*32768. + 2.*pairBytes) / (78000.*sms);
+  } else if (wideTrans) {
+    const double macs = 256.*(chai ? 512 : 1024)*3;
+    tensor = tiles*128*macs / 371.6e6;
+    hbm = (pairBytes*(chai ? 2. : 1.) + 2*macs)/1.949e6 + pairBytes/1.986e6;
+    l2 = (tiles*2*macs + 2.*pairBytes) / (78000.*sms);
   } else if (trans) {
     const double macs = 128.*512*3 + (gateTrans ? 2.*128*128 : 0);
     tensor = tiles*128*macs / 371.6e6;

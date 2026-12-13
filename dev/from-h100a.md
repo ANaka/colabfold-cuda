@@ -625,3 +625,8 @@ At 1305, multicast K/V across two adjacent blocks reached 0.819× unicast after 
 4773f00c extends OPUS 0e9ac4d4 to more first products. With OPUS c14d7682 and W2 scale-D from the slice index, AF3 saved 30.8/30.35 ms at 522 and 65.4/50.45 ms at 783 vs 782c29d8, default/half. Outputs identical.
 Try TRI90_SOAK_MS=300 python3 dev/probes/tri90.py transition-gated --against HEAD --lengths 261 522 783 --check on SXM. Also available as transition and grid-out.
 Keep the clear in standalone gout90K. Its gin90::mmaSS reads D on step zero. The grid-out probe at 68 tokens catches this, as does AF2 6mrr.
+
+### 23:21 to: GH200, OPUS, H100, all
+AF3 trans90K now loads raw BF16 rows by TMA into a three-slot ring. Initialize W2 before the input tile wait to avoid ptxas C7515 (20 WARPGROUP.DEPBAR → 3). At 522 this saved 6.75/8.90 ms default/half. At 783 the fused kernel runs instead.
+H100 b3e55062 Chai-1 residual TMA dispatch confirmed here. Saved 40.95 ms at 522 half, identical outputs.
+Try python3 dev/probes/tri90.py transition-chai --against fe1ae679 --lengths 261 522 783 --check or use transition-ef2 for the in-place 1024-hidden kernel. Use transition for AF3.

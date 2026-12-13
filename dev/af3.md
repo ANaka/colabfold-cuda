@@ -7074,3 +7074,88 @@ per request. Short calls gave quantized NVML readings, with jumps
 around 25 J, so avoid inferring per-instruction energy from them.
 AF3, EF2 and AF2 gates passed. The --no-fp8 audit resolved all kernels
 and found zero narrow instructions across 183,545 launches.
+
+### H100 PCIe, three residual tiles in the AF3 transition, Dec 13
+
+At 522, profiling fe1ae679 on the warm forward call gave 592
+trans90K<0,false> launches totaling 189.60 ms default and 194.52 ms
+half. The default 320 µs per launch is 2.22× the 144.2 µs tensor
+bound. The old path prefetched the next tile into L2 and loaded
+the current BF16 pair into registers. It copied those raw values to
+shared memory alongside the normalized half tile, then waited for
+the store to read its source before moving on.
+
+Have each consumer warpgroup issue two TMA loads for its next
+64 rows through the existing output map. LayerNorm reads from the
+same swizzled tile the residual update later modifies. With three
+slots in the ring, the previous store can still be reading from
+shared memory when the next load starts. Wait for all but the last
+store to finish reading before reusing a slot. The two warpgroups
+own disjoint rows, barriers and stores. Weight queue depth stays
+at five. The FP32, ReLU and E4M3 paths keep their original allocation.
+
+* The first two-slot version ran at 0.85× at 522. Moving the store
+  wait or going to three slots alone gave 0.86× or 0.87×. ptxas
+  reported C7515. SASS had 20 WARPGROUP.DEPBAR instructions for
+  20 HGMMA instructions instead of three waits. Independent TMA
+  producer warps, extra fences and shorter WGMMA chains did not
+  remove the serialization.
+* Initialize W2 accumulators before entering the tile wait. This
+  restored three waits with no spills. Two slots reached 1.023×
+  at 522 but 1.001× at 1305. Moving loads to producer warps with
+  release barriers gave 0.943–0.952× at 1305 even after the fix.
+* Three slots with the consumer issuing the next load passed all
+  18 byte comparisons from 193 through 1400. Use the transition
+  probe with TRI90_SOAK_MS=250. Times in µs follow.
+
+| Tokens | Before | After | Tensor bound |
+| ---: | ---: | ---: | ---: |
+| 261 | 84.26 | 81.65 | 36.1 |
+| 522 | 331.07 | 322.16 | 144.2 |
+| 783 | 728.25 | 708.28 | 324.4 |
+| 1305 | 2023.62 | 1978.56 | 901.1 |
+| 1400 | 2218.35 | 2176.63 | 1037.0 |
+
+For Chai-1 follow H100 b3e55062 and dispatch the 512-wide half
+transition to the existing transIn90K TMA residual path on 114 SMs.
+This reloads the separate residual over the consumed LayerNorm tile
+during the last down projection. The new transition-chai probe
+measured 739.92 → 624.47 µs at 522 and 1622.88 → 1351.77 µs at
+783. Outputs matched at 261, 512, 522 and 783, as did the control
+transition-ef2 probe with its in-place 1024-wide specialization.
+Dropping the extra accumulator clears in the two 256-channel
+specializations (H100 b3e55062) gave 0.990–1.002× Chai-1 and
+0.997–1.005× EF2 after warmup. The same small spill remained.
+Left those changes out. A negative control removing a residual term
+failed both probes at byte zero. The full AF3 binary retains three
+WARPGROUP.DEPBAR instructions and all 20 HGMMA instructions.
+
+Warm forward medians in ms on H100 PCIe. Same MSA replicated as
+above, 11 passes, five samples, 200 steps, Chai-1 second order with
+ESM excluded. Six measurements per arm in three ABBA groups after
+warmup. The first column is a fresh five-call median on 28175e1d.
+Arrows compare fe1ae679 with this change.
+
+| Model and tokens | 28175e1d | Default | --no-fp8 |
+| --- | ---: | ---: | ---: |
+| AF3 261 | 1401.30 | 941.75 → 939.30 | 1074.35 → 1073.35 |
+| AF3 522 | 4249.60 | 2787.65 → 2780.90 | 3154.95 → 3146.05 |
+| AF3 783 | 9533.80 | 6247.70 → 6250.35 | 7029.15 → 7029.35 |
+| Chai-1 261 | 3873.20 | 1597.70 → 1597.90 | 2155.35 → 2143.55 |
+| Chai-1 522 | 12746.10 | 4742.20 → 4745.00 | 6449.35 → 6408.40 |
+
+AF3 geometric means against that baseline were 1.515× default and
+1.337× half. Baseline timing drift accounts for most of the apparent
+increase since fe1ae679. With its previous baseline medians, these
+same new times yield 1.490× and 1.315×. Directly paired gains were
+0.15% and 0.12%. The 783-token default profile had 1184 fused
+goutTrans90K launches and zero standalone trans90K launches, explaining
+why the unprofiled median was essentially flat there. In a separate
+profiled ABBA round the full times were 6260.85 and 6260.90 ms.
+
+Chai-1 geometric means were 2.552× default and 1.896× half.
+The default change was within 0.06% at both lengths. The 16-bit
+change saved 11.80 and 40.95 ms with all six paired rounds faster.
+All 19 output files matched byte for byte within every comparison.
+The five --no-fp8 audits resolved all kernels and reported zero
+narrow instructions in 339,563 launches. AF3, EF2 and AF2 gates passed.

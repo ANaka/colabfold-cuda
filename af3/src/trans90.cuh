@@ -24,7 +24,9 @@ namespace tr90 {
 constexpr int C = 128, I = 512, BM = 128, BH = 64, NHC = I / BH, KS = C / 16;
 constexpr int SLOT = 16384, NSLOT = 5, NTHR = 384;
 constexpr int X_B = BM * C * 2;                               // the f16 tile, two slabs of [128 rows][64 channels]: 32 KB; the raw tile the same
-constexpr int SMEM = 2 * X_B + NSLOT * SLOT + 2 * C * 4 + 2 * NSLOT * 8 + 1024;
+constexpr int SMEM_SINGLE = 2 * X_B + NSLOT * SLOT + 2 * C * 4 + 2 * NSLOT * 8 + 1024;
+constexpr int RESIDUAL_STAGES = 3;
+constexpr int SMEM = SMEM_SINGLE + (RESIDUAL_STAGES - 1) * X_B + RESIDUAL_STAGES * 2 * 8;
 constexpr int SMEM_F32 = X_B + BM * C * 4 + NSLOT * SLOT + 2 * C * 4 + 2 * NSLOT * 8 + 1024;
 static_assert(SMEM <= 232448 && SMEM_F32 <= 232448, "trans90 shared memory");
 
@@ -175,16 +177,19 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint8_t* sX = smem;                 // [2 slabs][128 rows][128 B] f16, swizzled rows
-  uint8_t* sR = smem + X_B;           // [2 (bf16) or 4 (f32) slabs][128 rows][128 B], swizzled: raw rows, then x + update
-  uint8_t* sW = sR + R_B;
+  uint8_t* sRaw = smem + X_B;           // [2 (bf16) or 4 (f32) slabs][128 rows][128 B], swizzled: raw rows, then x + update
+  constexpr int NR = (MODE == 0 && !F32) ? RESIDUAL_STAGES : 1;
+  uint8_t* sW = sRaw + NR * R_B;
   float* sG = reinterpret_cast<float*>(sW + NSLOT * SLOT);
   float* sB = sG + C;
   uint64_t* wFull = reinterpret_cast<uint64_t*>(sB + C);
   uint64_t* wEmpty = wFull + NSLOT;
+  uint64_t* rFull = wEmpty + NSLOT;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
   const int nIter = (p.tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
   for (int i = tid; i < C; i += NTHR) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
   if (tid == 0) {
+    if constexpr (NR > 1) for (int s = 0; s < NR * 2; ++s) barInit(rFull + s, 1);
     for (int s = 0; s < NSLOT; ++s) { barInit(wFull + s, 1); barInit(wEmpty + s, 8); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
@@ -222,11 +227,36 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
   float gm[8], bt[8];
 #pragma unroll
   for (int e = 0; e < 8; ++e) { gm[e] = sG[8 * l16 + e]; bt[e] = sB[8 * l16 + e]; }
+  const bool issuer = wiw == 0 && lane == 0;
+  // Each consumer owns 64 independent rows. The three slots hold a
+  // retiring store, the current tile and the next tile's raw BF16 input.
+  auto loadRows = [&](int it) {
+    const int slot = it % NR;
+    const int row = ((int)blockIdx.x + it * (int)gridDim.x) * BM + cw * 64;
+    const uint32_t addr = su(sRaw) + slot * X_B + cw * 8192;
+    uint64_t* ready = rFull + slot * 2 + cw;
+    barExpect(ready, 16384);
+    tma3(addr, &p.mx, ready, 0, row);
+    tma3(addr + 16384, &p.mx, ready, 64, row);
+  };
+  if constexpr (NR > 1) { if (issuer && nIter) loadRows(0); }
   uint32_t w = 0;
   for (int t = 0; t < nIter; ++t) {
+    float out[64], a[32], b[32];
+#pragma unroll
+    for (int e = 0; e < 64; ++e) out[e] = 0.f;           // (every accumulator defined before the pipeline, never inside it: ptxas
+    fenceF(out);                                          //  serialises every wgmma of a kernel that does)
     const long long row0 = ((long long)blockIdx.x + (long long)t * gridDim.x) * BM;
-    // the next tile's rows into L2 now, so their LayerNorm (a tile from now) reads L2 rather than DRAM
-    if (cw == 0 && wiw == 0 && lane == 0) {
+    uint8_t* sR = sRaw + (t % NR) * R_B;
+    if constexpr (NR > 1) {
+      if (issuer && t + 1 < nIter) {
+        // Slot t+1 last held t-2. Only the store for t-1 may still read its source.
+        if (t) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+        loadRows(t + 1);
+      }
+      barWait(rFull + (t % NR) * 2 + cw, (t / NR) & 1);
+    } else if (cw == 0 && issuer) {
+      // Single-buffer paths still prefetch the next tile into L2.
       const long long nrow0 = row0 + (long long)gridDim.x * BM;
       if (nrow0 < p.rows) {
         const long long rows = (p.rows - nrow0) < BM ? (p.rows - nrow0) : BM;
@@ -285,7 +315,8 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
         const long long row = row0 + 64 * cw + 16 * wiw + 2 * u + half_;
-        raw[u] = row < p.rows ? *reinterpret_cast<const uint4*>(p.x + row * C + 8 * l16) : make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (NR > 1) raw[u] = *reinterpret_cast<const uint4*>(sR + (l16 >> 3) * 16384 + swz(64 * cw + 16 * wiw + 2 * u + half_, (l16 & 7) * 16));
+        else raw[u] = row < p.rows ? *reinterpret_cast<const uint4*>(p.x + row * C + 8 * l16) : make_uint4(0u, 0u, 0u, 0u);
       }
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
@@ -321,15 +352,11 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
           h.w = packH(fmaf((v[6] - mean) * r, gm[6], bt[6]), fmaf((v[7] - mean) * r, gm[7], bt[7]));
           *reinterpret_cast<uint4*>(sX + (l16 >> 3) * 16384 + swz(trow, (uint32_t)((l16 & 7) * 16))) = h;
         }
-        *reinterpret_cast<uint4*>(sR + (l16 >> 3) * 16384 + swz(trow, (uint32_t)((l16 & 7) * 16))) = x;
+        if constexpr (NR == 1) *reinterpret_cast<uint4*>(sR + (l16 >> 3) * 16384 + swz(trow, (uint32_t)((l16 & 7) * 16))) = x;
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // the tile's writes before the wgmma's reads of them
     barSync(1 + cw);
-    float out[64], a[32], b[32];
-#pragma unroll
-    for (int e = 0; e < 64; ++e) out[e] = 0.f;           // (every accumulator defined before the pipeline, never inside it: ptxas
-    fenceF(out);                                          //  serialises every wgmma of a kernel that does)
     if constexpr (W8) {
 #pragma unroll 1
       for (int j = 0; j < NHC; ++j, w += 2) {
@@ -492,9 +519,9 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
         }
       }
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-      asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");     // (read before the next tile's rows are laid over them)
+      if constexpr (NR == 1) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");     // (read before the next tile's rows are laid over them)
     }
-    barSync(1 + cw);
+    if constexpr (NR == 1) barSync(1 + cw);
   }
   if (wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
@@ -732,7 +759,7 @@ inline bool run(bool pair16, float* x, size_t rows, int Cin, int Iin, const floa
   };
   static LF_TLS bool attr8 = false, attr16 = false, attr32 = false;
   if (!pair16) launch(trans90K<0, true>, attr32, SMEM_F32);
-  else if (w8) launch(trans90K<1, false>, attr8, SMEM);
+  else if (w8) launch(trans90K<1, false>, attr8, SMEM_SINGLE);
   else launch(trans90K<0, false>, attr16, SMEM);
   return true;
 }
@@ -769,8 +796,8 @@ inline bool runRelu(bool pair16, float* x, size_t rows, int Cin, int Iin, const 
   p.rows = (long long)rows; p.tiles = (int)((rows + BM - 1) / BM); p.eps = 1e-5f;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed((trans90K<2, false>), (size_t)SMEM, "tr90::trans90K"); attr = true; }
-  trans90K<2, false><<<(unsigned)std::min(p.tiles, sms), NTHR, SMEM, STREAM>>>(p);
+  if (!attr) { smemAttrNamed((trans90K<2, false>), (size_t)SMEM_SINGLE, "tr90::trans90K"); attr = true; }
+  trans90K<2, false><<<(unsigned)std::min(p.tiles, sms), NTHR, SMEM_SINGLE, STREAM>>>(p);
   return true;
 }
 }  // namespace tr90
