@@ -177,3 +177,8 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   two stages of 48 KB a warpgroup. The packed-epilogue lever pays only where issue is the limit (tin90: -10 us; trans90:
   -2-3 us; toutg: 0). What toutg (and tin90 / gin90) need is a deeper load pipeline: a producer warp streaming more,
   smaller stages to two consumer groups - a restructure, not a tweak.
+- **gin90K (triangle attention input, 16-bit NB=3) profile**: 46 us, 2 warps a scheduler, 252 registers, DRAM 60% of peak
+  (q, k, v written ~49 MB; the gate is already goutg's), issue 29%, tensor 26%; stalls barrier 21 / wait 20 / long_sb 15%.
+  Upper-bound probe on the barrier: the 16-bit epilogue's single 16 KB staging buffer waits for the previous block's TMA store
+  (wait_group.read 0) - letting it lag one (unsafe, probe only) gained <= 0.5 us. Not the limit; double-buffering it would
+  also need 3 KB the layout does not have (202,752 + 32,768 > 232,448). Like toutg: latency of the loads at two groups.
