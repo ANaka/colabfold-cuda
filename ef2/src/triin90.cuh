@@ -112,6 +112,7 @@ T90_DEVI void tma_store_3d(const CUtensorMap* m, const void* src, int c0, int c1
 T90_DEVI void tma_commit() { asm volatile("cp.async.bulk.commit_group;\n" ::: "memory"); }
 T90_DEVI void tma_wait_read0() { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
 T90_DEVI void tma_wait_read1() { asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory"); }
+T90_DEVI void tma_wait_read2() { asm volatile("cp.async.bulk.wait_group.read 2;\n" ::: "memory"); }
 T90_DEVI void tma_wait_all() { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 T90_DEVI void prefetch_map(const CUtensorMap* m) { asm volatile("prefetch.tensormap [%0];\n" :: "l"(m) : "memory"); }
 template <int N> T90_DEVI void setmaxnreg_inc() { asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" :: "n"(N)); }
@@ -533,7 +534,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
   const int tRow = 16 * wiw + 8 * (idx & 1) + rr;
   const int bar = 1 + cw;
   const bool elect = wiw == 0 && lane == 0;
-  uint32_t w = 0;
+  uint32_t w = 0, stIdx = 0;
   if (cw == 1 && nIter > 0) mbar_wait(go, 0);   // warpgroup 1 starts a block behind: the two warpgroups' MMA bursts and epilogues interleave
   for (int t = 0; t < nIter; ++t) {
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
@@ -647,7 +648,9 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
           stsm_x4(sbuf + (uint32_t)tRow * 128 + ((gran ^ (uint32_t)(tRow & 7)) << 4), hA[2 * c2], hB[2 * c2], hA[2 * c2 + 1], hB[2 * c2 + 1]);
         }
         fence_proxy_async();
-        if (elect) tma_wait_read0();
+        if (elect) {
+          if constexpr (I8) { tma_wait_read0(); } else { tma_wait_read2(); }
+        }
         named_bar_sync(bar, 128);
         if (elect) { tma_store_3d(&p.tm_t2, sbufp, 64 * g, jw, iw); tma_commit(); }
       }
@@ -681,7 +684,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
 // Wide m64n256k32 W8/I8 input kernel (bf16 pair -> e4m3 planes, no t2): 4 weight blocks of [256 n][256 k] (64 KB, 2-slot ring),
 // one accumulator in flight (zero C7514/C7517, zero register spills), 2 x 4 KB SWIZZLE_64B staging buffers per consumer warpgroup.
 template <bool I8> constexpr int smemW8() {
-  return Tile<false>::BYTES + 2 * (256 * CZ) + NCWG * 2 * 4096 + SMEM_GB + SMEM_BAR + (I8 ? NAB * 64 * 4 : 0);
+  return Tile<false>::BYTES + 2 * (256 * CZ) + NCWG * (I8 ? 2 : 4) * 4096 + SMEM_GB + SMEM_BAR + (I8 ? NAB * 64 * 4 : 0);
 }
 static_assert(smemW8<true>() <= 232448 && smemW8<false>() <= 232448, "triIn90W8K shared memory over sm_90's 227 KB");
 
@@ -697,7 +700,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;
   constexpr int SMEM_A = Tile<false>::BYTES, NKCA = Tile<false>::NKCA, CHUNK_CH = Tile<false>::CH;
-  constexpr int BN = 256, NB = (NAB * 64) / BN, WSLOT = 2, SLOT = BN * CZ, KCHUNK = BN * 128, STG_WG = 2 * 4096;
+  constexpr int BN = 256, NB = (NAB * 64) / BN, WSLOT = 2, SLOT = BN * CZ, KCHUNK = BN * 128, STG_SLOTS = I8 ? 2 : 4, STG_WG = STG_SLOTS * 4096;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sA = smem;
   uint8_t* sW = sA + SMEM_A;
@@ -759,7 +762,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
   const bool elect = wiw == 0 && lane == 0;
   // 64B swizzle for 64-byte plane rows: 4 granules of 16 B, granule wiw XORed with (row >> 1) & 3
   const uint32_t stOff = (uint32_t)lane * 64u + (((uint32_t)wiw ^ (((uint32_t)lane >> 1) & 3u)) << 4);
-  uint32_t w = 0;
+  uint32_t w = 0, stIdx = 0;
   if (cw == 1 && nIter > 0) mbar_wait(go, 0);
   auto step = [&](int t, bool tail) {
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
@@ -786,12 +789,13 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
       const int mat = lane >> 3, r8 = lane & 7, row = rho0 + r8 + ((mat & 1) ? 8 : 0);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) ldsm_x4(fa[ks], sA_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((mat & 2) ? 8 : 0)) * 2)));
+      // Pair tile is now in registers; release sA so the next tile's TMA load overlaps LayerNorm (H100A 6356b41).
+      fence_proxy_async();
+      __syncwarp();
+      if (lane == 0) mbar_arrive(aEmpty);
       if constexpr (I8) { ln_regs8i(fe, fa, sG, sBt, lane, p.eps, riA, riB); }
       else { ln_regs8(fe, fa, sG, sBt, lane, p.eps); }
     }
-    fence_proxy_async();
-    __syncwarp();
-    if (lane == 0) mbar_arrive(aEmpty);
     const float riAm = HAS_MASK ? riA : (riA * mA), riBm = HAS_MASK ? riB : (riB * mB);
     const float invA = HAS_MASK ? p.inv : (p.inv * mA), invB = HAS_MASK ? p.inv : (p.inv * mB);
 
@@ -810,8 +814,8 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
       if (cw == 0 && t == 0 && b == 0 && elect) mbar_arrive(go);
 
 #pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const uint32_t offS = (uint32_t)(h * 4096);
+      for (int h = 0; h < 2; ++h, ++stIdx) {
+        const uint32_t offS = I8 ? (uint32_t)(h * 4096) : (uint32_t)((stIdx & 3u) * 4096u);
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
           const int sb = 2 * h + k, b64 = 4 * b + sb, base = 32 * sb;
@@ -845,7 +849,9 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
           stsm_x4_t(stage_u + offS + (uint32_t)(k * 2048) + (tail ? (uint32_t)lane * 64u + 16u * wiw : stOff), pk[0], pk[1], pk[2], pk[3]);
         }
         fence_proxy_async();
-        if (elect) tma_wait_read0();
+        if (elect) {
+          if constexpr (I8) { tma_wait_read0(); } else { tma_wait_read2(); }
+        }
         named_bar_sync(bar, 128);
         if (elect) { tma_store_3d(dst, sStage + cw * STG_WG + offS, jw, iw, 128 * b + 64 * h); tma_commit(); }
       }
