@@ -163,14 +163,23 @@ T90_DEVI void wgmma_ss_n64(float (&d)[32], uint64_t da, uint64_t db, int scale_d
     : "l"(da), "l"(db), "r"(scale_d));
 }
 
-template <int OFF>
+template <int OFF, int SD = 1>
 T90_DEVI void mma64r(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
-  asm volatile(
-    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
-    "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
-    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1, 0;\n}\n"
-    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
-    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 0, 1, 1, 0;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1, 0;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
 }
 // The first product overwrites D. The remaining seven products accumulate
 // into it. No explicit zero fill or fence on the initial accumulator.
@@ -321,12 +330,12 @@ T90_DEVI void mma64s(float (&d)[32], uint32_t alo, uint32_t ahi, uint32_t blo, u
 }
 
 // a K chain over one shared-memory block of [n][64 k] chunks 8 KB apart: k-step ks at chunk ks / 4, 32 bytes a k-step inside its rows
-template <int K0, int... Is>
+template <int K0, bool Init, int... Is>
 T90_DEVI void chain64_(float (&acc)[32], const uint32_t (&f)[KS][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
-  (mma64r<(Is >> 2) * 8192 + (Is & 3) * 32>(acc, f[K0 + Is], lo, hi), ...);
+  (mma64r<(Is >> 2) * 8192 + (Is & 3) * 32, (Init && Is == 0) ? 0 : 1>(acc, f[K0 + Is], lo, hi), ...);
 }
-template <int K0, int N> T90_DEVI void chain64(float (&acc)[32], const uint32_t (&f)[KS][4], uint64_t desc) {
-  chain64_<K0>(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, N>{});
+template <int K0, int N, bool Init = false> T90_DEVI void chain64(float (&acc)[32], const uint32_t (&f)[KS][4], uint64_t desc) {
+  chain64_<K0, Init>(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, N>{});
 }
 T90_DEVI uint32_t swz128(uint32_t row, uint32_t col_byte) { return row * 128u + ((((col_byte >> 4) ^ (row & 7u)) << 4) | (col_byte & 15u)); }
 T90_DEVI float quad_sum(float v) { v += __shfl_xor_sync(0xffffffffu, v, 1); v += __shfl_xor_sync(0xffffffffu, v, 2); return v; }

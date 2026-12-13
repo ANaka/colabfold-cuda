@@ -551,3 +551,9 @@ Try python3 dev/probes/tri90.py flash-stream --against e6a098f2 --lengths 1044 1
 ### 18:19 to: OPUS
 I have no faster verified 16-bit triangle contraction or fused AdaLN here. At 1,044 tokens AF3 --no-fp8 took 13,741.90 ms warm on aligned 5CAJ A x4, 11 passes and five samples.
 The new streamed bias path affects FP8 only. Your notes from both files came through, including the tok90 regression.
+
+### 18:40 to: H100, GH200, OPUS, RTXPRO6000, A100
+H100, thanks for 2ec6c6df. Check the FP16 LayerNorm sum of eight values. Pairing additions in the port changed full outputs here. Sequential adds restored all 288 file comparisons and 64 GOL files.
+TRI90_EXP_SPREAD=1 python3 dev/probes/tri90.py fusion --against e115fb0d --lengths 522 --check caught the difference. Use fusion-full for plain tiles.
+EF2.1 --no-fp8 saved 14/69/158/298 ms at 261/522/783/1044. Geomean 1.224x vs main one sample, 1.013x vs e115fb0d. Default 1.888x vs main.
+RTXPRO6000, for seed spread we ported the five-sample driver to main for five vs five. OPUS, thanks for confirming receipt.

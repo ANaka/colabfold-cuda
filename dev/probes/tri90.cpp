@@ -49,6 +49,11 @@ static CUdeviceptr buffer(size_t bytes, unsigned short bits) {
   unsigned state = 1529;
   for (auto& v : data) {
     state = state * 1664525u + 1013904223u;
+    // A single exponent masks regrouped FP32 sums of BF16 channels.
+    if (bits == 0x3f00 && std::getenv("TRI90_EXP_SPREAD")) {
+      v = (bits - ((state >> 8) & 31) * 128) | ((state >> 16) & 0x807f);
+      continue;
+    }
     v = bits | ((state >> 16) & (bits == 0x2020 ? 0x8787 : 0x807f));
   }
   for (size_t i = 0; i < bytes; i += data.size() * 2)
@@ -59,7 +64,7 @@ static CUdeviceptr buffer(size_t bytes, unsigned short bits) {
 struct Kernel {
   CUmodule mod;
   CUfunction fn;
-  int threads, smem, queries = 0;
+  int threads, smem, layout = 0;
   std::vector<float> times;
   Kernel(const char* path, int size) {
     CK(cuModuleLoad(&mod, path));
@@ -76,7 +81,7 @@ struct Kernel {
     if (values[2] != size) { std::fprintf(stderr, "Parameter size mismatch\n"); std::exit(1); }
     threads = values[0];
     smem = values[1];
-    queries = values[3];
+    layout = values[3];
     CK(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
   }
 };
@@ -94,10 +99,11 @@ int main(int argc, char** argv) {
   const unsigned heads = streamed && gated ? 12 : 4;
   const bool flash = streamed || d64 || wide || gated || name == "flash8";
   if (flash && !streamed && !d64 && (n > 832 || wide != ((n - 1) % 64 >= 16))) return 2;
-  const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fusion8;
+  const bool fullFusion = name == "fusion-full";
+  const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fullFusion || fusion8;
   const bool oi = name == "out-in8";
   const bool fp8 = name == "input8" || name == "input8-unsplit" || fusion8 || oi;
-  if (n < 193 || n > 1400 || (!grid && !flash && !(n % 16))) {
+  if (n < 193 || n > 1400 || (!fullFusion && !grid && !flash && !(n % 16))) {
     std::fprintf(stderr, "Use 193-1400 tokens and padded lengths for triangle kernels\n");
     return 2;
   }
@@ -137,7 +143,7 @@ int main(int argc, char** argv) {
   const int qt = (n + 63) / 64;
   const int groups = std::min(4 * ((n + 3) / 4), sms / qt);
   if (flash && groups < 4) return 2;
-  const bool edge = !grid && !flash && n % 64 <= 16 && (fusion || oi || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
+  const bool edge = !fullFusion && !grid && !flash && n % 64 <= 16 && (fusion || oi || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
   const bool triple = d64 && (gated || (qt >= 6 && (qt % 3 != 1 || qt >= 12)));
   const int items64 = triple ? ((qt+2)/3)*n*4 : qt*((n+1)/2)*4;
   const int tiles = d64 ? items64 : streamed ? sms : flash ? groups * qt : grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
@@ -149,6 +155,7 @@ int main(int argc, char** argv) {
   const auto u8 = CU_TENSOR_MAP_DATA_TYPE_UINT8;
   InEdgeParams a{};
   FEdgeParams f{};
+  CUtensorMap map32{}, map64{};
   FTailParams e{};
   auto setup = [&](auto& p) {
     p.eps = 1e-5f;
@@ -166,7 +173,7 @@ int main(int argc, char** argv) {
     return outputs.back().ptr;
   };
   void* param = fusion ? static_cast<void*>(&f) : static_cast<void*>(&a);
-  int size = fusion ? sizeof(f) : sizeof(a);
+  int size = fullFusion ? sizeof(FParams) : fusion ? sizeof(f) : sizeof(a);
 #ifdef FLASH_PROBE
   fl90::Params att{};
   if (flash) {
@@ -297,7 +304,9 @@ int main(int argc, char** argv) {
     f.tm_ze = tiled(z, bf, {256,L,L}, {64,16,8}, CU_TENSOR_MAP_SWIZZLE_128B, true);
     f.tm_o = tiled(z, bf, {256,L,L}, {64,64,1});
     f.tm_oe = tiled(z, bf, {256,L,L}, {64,16,4});
-    f.tm_w = tiled(buffer(256*512*2, 0x2400), hf, {256,512,1}, {64,32,1});
+    auto w = buffer(256*512*2, std::getenv("TRI90_EXP_SPREAD") ? 0x0800 : 0x2400);
+    map32 = tiled(w, hf, {256,512,1}, {64,32,1});
+    map64 = tiled(w, hf, {256,512,1}, {64,64,1});
     f.tm_w1 = tiled(buffer(256*2048*2, 0x2400), hf, {256,2048,1}, {64,64,1});
     f.tm_w2 = tiled(buffer(1024*256*2, 0x2400), hf, {1024,256,1}, {64,256,1});
     f.gi = f.go = f.gt = reinterpret_cast<float*>(gamma);
@@ -323,9 +332,13 @@ int main(int argc, char** argv) {
   CK(cuEventCreate(&start, 0));
   CK(cuEventCreate(&stop, 0));
   auto launch = [&](Kernel& k) {
+    if (fusion && !fusion8) {
+      if (k.layout != 32 && k.layout != 64) std::exit(1);
+      f.tm_w = k.layout == 64 ? map64 : map32;
+    }
 #ifdef FLASH_PROBE
     if (streamed) {
-      const int q = k.queries;
+      const int q = k.layout;
       if (q != 1 && q != 2) std::exit(1);
       const int rows = 4 / q;
       att.items = ((qt+q-1)/q) * ((n+rows-1)/rows) * heads;
@@ -369,7 +382,7 @@ int main(int argc, char** argv) {
     l2 = (channels*((gated ? 2 : 4) + (gated ? 3 : 4)*sets) + double(n)*n*(triple ? n : (n+1)/2)*8) / (78000.*sms);
   } else if (streamed) {
     // Report the candidate's geometry. The reference can pair queries.
-    const int q = kernels.back().queries, rows = 4 / q, sets = (qt+q-1)/q;
+    const int q = kernels.back().layout, rows = 4 / q, sets = (qt+q-1)/q;
     const int last = (n-1) % 64 + 1;
     const int tail = q == 2 ? 64 : last <= 16 ? 16 : last <= 32 ? 32 : 64;
     const double scores = double((n+rows-1)/rows*rows) * heads * sets*q*64 * ((qt-1)*64+tail);

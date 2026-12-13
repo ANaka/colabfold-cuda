@@ -20,6 +20,7 @@ for acceptance. See tri90.cpp for the layouts.
 import argparse
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -42,6 +43,7 @@ TARGETS = {
     'flash8': ('half', 'Params', 'Layout::BYTES'),
     'flash8-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
     'fusion8': ('triOutTrans90K<true,FTailParams,true,true,true>', 'FTailParams', 'F_SMEM'),
+    'fusion-full': ('triOutTrans90F16K<FParams>', 'FParams', 'F16_SMEM'),
     'fusion': ('triOutTrans90F16K<FEdgeParams>', 'FEdgeParams', 'F16_SMEM'),
 }
 
@@ -118,7 +120,7 @@ def sources(root, target, short_grid=False, shape=None):
     if target == 'out-in8':
         abi += '#define OI_PROBE 1\n' + struct(pair, 'OIParams') + struct(pair, 'OIEParams')
         body += section(pair, 'struct OIParams ', 'inline bool triOutIn8(')
-    if target == 'fusion':
+    if target in ('fusion', 'fusion-full'):
         body += section(fusion, 'struct FEdgeParams ', 'inline bool triOutTrans16(')
     if target == 'fusion8':
         body += section(pair, 'constexpr int F_W_BYTES', 'struct FParams ')
@@ -134,7 +136,15 @@ def sources(root, target, short_grid=False, shape=None):
         # Match the 114-SM production choices for the two direct edge kernels.
         kernel = kernel[:-1] + ',' + str(shape).lower() + '>'
     body += f'\ntemplate __global__ void {kernel}(const __grid_constant__ {param});\n'
-    body += f'extern "C" __device__ __constant__ int config[] = {{NTHR, {smem}, sizeof({param})}};\n}}\n'
+    extra = ''
+    if target in ('fusion', 'fusion-full'):
+        # The TMA box is encoded by the host. Read each revision independently.
+        mapping = section(fusion, 'inline bool triOutTrans16(', 'return true;')
+        weights = re.search(r'p\.tm_w\s*=\s*map3\([^;]*?\{64,\s*(32|64),\s*1\}', mapping)
+        if not weights:
+            raise ValueError('unknown FP16 weight map')
+        extra = ', ' + weights[1]
+    body += f'extern "C" __device__ __constant__ int config[] = {{NTHR, {smem}, sizeof({param}){extra}}};\n}}\n'
     return body, abi
 
 
@@ -217,7 +227,7 @@ def main():
             parser.error('flash8-full needs 513–832 tokens and 17–64 live keys in the last tile')
     elif args.kernel.startswith('flash8') and any(n > 832 or (n-1) % 64 >= 16 for n in args.lengths):
         parser.error("Choose 1–16 live keys in the last tile and at most 832 tokens")
-    if not args.kernel.startswith(('grid', 'flash')) and any(n % 16 == 0 for n in args.lengths):
+    if args.kernel != 'fusion-full' and not args.kernel.startswith(('grid', 'flash')) and any(n % 16 == 0 for n in args.lengths):
         parser.error("Choose padded triangle lengths, excluding multiples of 16")
     compare(parser, args, args.lengths)
 

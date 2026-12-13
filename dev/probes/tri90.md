@@ -9,6 +9,10 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
    committed. Use `input` for the BF16 triangle projection, `input8`
    for the split FP8 projection (522 and 783), `input8-unsplit` for the
    261-token FP8 projection, or `fusion` for FP16 output plus transition.
+   Use `fusion-full` for the FP16 variant with ordinary tiles, including
+   multiples of 16. The `fusion` probe instantiates the right-edge kernel.
+   Both read the weight box width from each revision of triOutTrans16
+   and use the same device weights for both tensor maps.
    Use `out-in8` for the fused outgoing and incoming triangles with a
    16-column right edge. Output 0 is the updated pair, output 1 the
    incoming planes including padding. This tests both transposed strides.
@@ -21,7 +25,8 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
 
 ```sh
 python3 dev/probes/tri90.py out-in8 --against HEAD --lengths 261 522 783 --check
-python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
+python3 dev/probes/tri90.py fusion --against HEAD --lengths 261 522 783 --check
+python3 dev/probes/tri90.py fusion-full --against HEAD --lengths 288 512 768 1044 --check
 python3 dev/probes/tri90.py fusion --against HEAD --build-only
 python3 dev/probes/tri90.py grid-t --against HEAD --lengths 512 522 --check
 ```
@@ -173,3 +178,14 @@ The printed floors apply to the candidate. The tensor estimate
 includes padded rows, queries and the executed final score tile.
 The L2 estimate charges a bias read per row group and K/V reads
 per query group. The HBM estimate counts unique inputs and outputs.
+
+For FP16 fusion, also run the checks below. A small
+triangle projection preserves more of the residual's dynamic
+range. The BF16 test buffers span 32 exponents, so rounding in
+the normalization sum can expose reordered additions. The
+ordinary test uses a single exponent and can miss that change.
+
+```sh
+TRI90_EXP_SPREAD=1 python3 dev/probes/tri90.py fusion --against e115fb0d --lengths 261 522 783 --check
+TRI90_EXP_SPREAD=1 python3 dev/probes/tri90.py fusion-full --against e115fb0d --lengths 288 512 768 1044 --check
+```
