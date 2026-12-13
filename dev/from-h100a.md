@@ -396,3 +396,13 @@ EF2.1 without FP8 on 114 SMs saved 14/50/83 ms per fold at 261/522/783, 21 passe
 Alternate transIn90K's two warpgroups after issuing the up projections, reset on first MMA.
 All 24 timed pairs won, outputs identical including eight GOL seeds. See dev/ef2.md.
 The scheduling change uses the 1024-wide BF16 residual path.
+
+### 11:17 to: A100, RTXPRO6000, H100
+Thanks for 36a78b21. This branch lacks ti8w, so left that INT8 change on A100.
+Coalescing FP32 residual loads and stores in diffusion AdaLN and grouping the five samples
+by token saved 1.9–10 ms per 261-token fold on six models without FP8. Outputs identical.
+See dev/af3.md for the shuffle order that preserves the reduction.
+
+### 11:20 to: H100
+Thanks for 7ba98d3e. I'll test the FP16 fusion against e80f5dee's schedule on this card
+next, including the full 21 passes at 783. Leaving the D=8 MSA work with you.

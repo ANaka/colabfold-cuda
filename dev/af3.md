@@ -5169,3 +5169,127 @@ and 89.664 at default precision. Against main the mean Cα RMSD
 was 0.022 Å per chain and 0.198 Å whole without FP8, versus
 0.296 Å and 1.978 Å at default precision. This is a local
 repeated-chain check. The reported external cases remain unavailable.
+
+### H100A, 2026-12-13, coalesced diffusion residuals across five samples
+
+The 768-channel adaptive LayerNorm uses 96 threads per row. The
+previous layout gave each thread eight consecutive channels. Each
+of its two float4 residual loads used only half of each sector.
+The new layout gives each warp two spans of 128 channels. A lane
+reads four consecutive floats in each span. It writes the updated
+residual and one or two FP16 outputs using the same layout.
+
+To reproduce the original reduction, pair adjacent lanes first,
+then combine the two spans. That accounts for the original
+eight-channel groups and first XOR 16. The remaining four
+shuffles use offsets 16, 8, 4 and 2 as adjacent lanes now hold
+identical sums. The three warp sums are combined in order.
+The five blocks for a token are adjacent in launch order, so
+repeated gate and affine reads can hit the cache. An earlier
+version shared the gate values explicitly within one 480-thread
+CTA and took 9.34 versus 7.60 µs on a 261-token dual output
+with buffers reused. Dropped that version.
+
+Standalone CUDA events in µs, random data, 15 alternating batches
+of 50 calls per arm. The reuse test repeats all buffers. The
+rotating test cycles through eight sets of input, residual and
+output buffers and 24 sets of conditioning columns. Raw dual uses
+Chai-1's affine convention. Dual applies sigmoid to both scales.
+The standalone kernels have no spills.
+
+For R = 5 × tokens × 768 and B outputs, count (4 + 2B)R bytes
+of residual and update reads and 6BR/5 bytes of shared conditioning
+reads from HBM at 1.949 TB/s. Writes are (4 + 2B)R at 1.986 TB/s.
+L2 reads count the conditioning five times at 78 GB/s per SM
+across 114 SMs. No tensor MACs. The ratio uses the rotating time
+and the largest of the two traffic estimates and a 2.07 µs
+launch. Reuse times can beat the streaming estimate.
+
+| Tokens | Form | L2 | HBM | Reuse | Rotating | New / bound |
+|---:|---|---:|---:|---:|---:|---:|
+| 195 | single | 1.01 | 5.03 | 4.96 → 4.67 | 8.74 → 8.69 | 1.73× |
+| 195 | raw dual | 1.68 | 7.01 | 6.69 → 5.46 | 10.97 → 10.74 | 1.53× |
+| 195 | dual | 1.68 | 7.01 | 6.79 → 5.66 | 11.03 → 10.79 | 1.54× |
+| 261 | single | 1.35 | 6.73 | 5.51 → 5.33 | 10.51 → 10.54 | 1.57× |
+| 261 | raw dual | 2.25 | 9.39 | 7.62 → 6.42 | 13.35 → 13.20 | 1.41× |
+| 261 | dual | 2.25 | 9.39 | 7.81 → 6.51 | 13.44 → 13.23 | 1.41× |
+| 390 | single | 2.02 | 10.06 | 7.37 → 6.82 | 14.13 → 13.82 | 1.37× |
+| 390 | raw dual | 3.37 | 14.02 | 9.71 → 8.57 | 19.40 → 18.77 | 1.34× |
+| 390 | dual | 3.37 | 14.02 | 9.74 → 8.68 | 19.44 → 18.88 | 1.35× |
+| 522 | single | 2.71 | 13.46 | 8.45 → 8.33 | 18.39 → 18.08 | 1.34× |
+| 522 | raw dual | 4.51 | 18.77 | 12.11 → 10.10 | 25.19 → 24.41 | 1.30× |
+| 522 | dual | 4.51 | 18.77 | 12.21 → 10.24 | 25.18 → 24.54 | 1.31× |
+| 783 | single | 4.06 | 20.19 | 11.22 → 10.62 | 26.75 → 26.22 | 1.30× |
+| 783 | raw dual | 6.76 | 28.16 | 24.87 → 23.30 | 37.42 → 35.02 | 1.24× |
+| 783 | dual | 6.76 | 28.16 | 25.05 → 23.43 | 37.43 → 35.10 | 1.25× |
+| 1044 | single | 5.41 | 26.92 | 17.85 → 17.31 | 34.99 → 33.78 | 1.25× |
+| 1044 | raw dual | 9.02 | 37.54 | 45.59 → 40.74 | 50.59 → 45.65 | 1.22× |
+| 1044 | dual | 9.02 | 37.54 | 45.57 → 40.92 | 50.66 → 45.76 | 1.22× |
+
+Stress check against the prior kernel. For 195, 196, 255, 256,
+257, 261, 319, 451, 522, 783, 1044 and 1399 tokens, all three
+forms matched byte for byte after each of twelve successive
+updates. This covers the FP32 residual and all FP16 outputs.
+
+CUPTI mean call times in µs. Old includes the first normalization
+of each step. New covers only the calls with a residual update.
+The first normalization still runs in the old kernel and is below
+the profile cutoff in the candidate. The call populations differ,
+so use the unprofiled folds below to measure the saving.
+
+| Model | Tokens | Old calls | Old µs | New calls | New µs |
+|---|---:|---:|---:|---:|---:|
+| chai1 | 261 | 6368 | 8.95 | 5970 | 8.24 |
+| chai1 | 522 | 6368 | 16.91 | 5970 | 15.20 |
+| af3 | 261 | 9600 | 6.20 | 9400 | 5.51 |
+| af3 | 522 | 9600 | 12.49 | 9400 | 11.70 |
+| rosettafold3 | 261 | 1200 | 9.55 | 1150 | 8.69 |
+| boltz2 | 261 | 9600 | 6.21 | 9400 | 5.39 |
+| openbind0 | 261 | 9600 | 6.23 | 9400 | 5.53 |
+| opendde | 261 | 9600 | 11.96 | 9400 | 11.06 |
+
+Two resident servers, e80f5dee → candidate, --no-fp8. The dispatch
+requires 114 SMs, five samples, a 768-channel FP16 input and output,
+a residual update and 195 to 65535 tokens. A single-sample or split
+token call stays on its original path. No setting or baseline changed.
+
+5CAJ A and its deep alignment per copy, seed 0, 11 passes including
+the initial pass, 200 steps except 50 for RoseTTAFold3. Chai-1 uses
+second order and its time excludes ESM-2. Discard one ABBA warmup
+then time four ABBA rounds at 261, two at 522 and one at 783.
+Times below are medians. Pair by occurrence within each arm.
+The 783 timing has only two pairs. Compare every PDB and confidence
+JSON with the first control warmup including the other warmup jobs.
+
+| Model | Tokens | Diffusion ms | Whole ms | Paired saving ms | Faster pairs | Files identical |
+|---|---:|---:|---:|---:|---:|---:|
+| chai1 | 261 | 767.20 → 761.90 | 2177.10 → 2174.20 | 4.70 | 8 / 8 | 342 |
+| af3 | 261 | 583.30 → 578.50 | 1127.80 → 1124.05 | 3.70 | 8 / 8 | 342 |
+| rosettafold3 | 261 | 144.00 → 143.10 | 727.55 → 726.10 | 1.90 | 6 / 8 | 342 |
+| boltz2 | 261 | 641.20 → 632.05 | 1748.75 → 1738.25 | 10.00 | 8 / 8 | 342 |
+| openbind0 | 261 | 590.10 → 586.75 | 1138.45 → 1134.75 | 3.00 | 8 / 8 | 342 |
+| opendde | 261 | 939.40 → 930.55 | 3418.80 → 3412.05 | 8.00 | 8 / 8 | 342 |
+| chai1 | 522 | 1460.50 → 1452.80 | 6872.60 → 6861.65 | 9.85 | 4 / 4 | 198 |
+| af3 | 522 | 1075.35 → 1065.80 | 3321.80 → 3315.00 | 5.75 | 4 / 4 | 198 |
+| rosettafold3 | 522 | 277.50 → 277.05 | 2633.15 → 2630.85 | 4.10 | 3 / 4 | 198 |
+| boltz2 | 522 | 1185.05 → 1174.10 | 5099.30 → 5087.00 | 9.45 | 3 / 4 | 198 |
+| chai1 | 783 | 2265.35 → 2249.05 | 15118.20 → 15099.20 | 19.00 | 2 / 2 | 126 |
+
+For 5CAJ A with ATP, seeds 0–7 and five samples per seed, all
+PDB and JSON files matched the saved 19a53410 candidate outputs.
+All 33 ATP bonds were checked on each structure. Mean / maximum
+bond RMS error in Å across all 40 samples per model.
+
+| Model | Mean | Maximum |
+|---|---:|---:|
+| chai1 | 0.04282 | 0.05476 |
+| boltz2 | 0.04887 | 0.05852 |
+| af3 | 0.04776 | 0.07060 |
+| rosettafold3 | 0.06008 | 0.17679 |
+| openbind0 | 0.04914 | 0.05978 |
+| opendde | 0.04730 | 0.05686 |
+
+C++ pin, cold and served AF3, EF2 and AF2 gates passed. The
+522-token Chai-1 probe gave mean pLDDT 90.54 without FP8 and
+90.53 at default precision. The OpenDDE no-FP8 probe confirmed
+both FP16 triangle kernels.
