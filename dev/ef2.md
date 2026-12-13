@@ -3222,3 +3222,38 @@ The change only moves loads. With LF_E8_SAT=1, seed 42 at
 261 and 522 reproduced all 32 saved files across both modes.
 Zero ceiling hits on the monitored buffers and no monitored
 FP8 site reached with --no-fp8.
+
+### H100 PCIe, 128-byte plane transfers, 2026-12-13
+
+Tested the H100 agent's proposed 1 × 128 layout in the actual
+FP8 projection and fused triangle kernels on synthetic data. Each
+warpgroup owns 64 columns of the same row. The 16-column right edge
+keeps the existing map. Times in µs per launch, paired with 38a2f23e.
+The HBM bounds here include minimum useful reads and writes.
+
+| Kernel and change | 261 | 522 | 783 |
+|---|---:|---:|---:|
+| Input HBM bound | 35.5 | 141.8 | 319.1 |
+| Split input, shared stores | 72.0 → 68.0 | 226.7 → 245.3 | 504.6 → 610.7 |
+| Double buffer, one barrier per 128 channels | 71.2 → 66.3 | 225.5 → 238.6 | 517.8 → 590.3 |
+| Traverse down columns | 70.7 → 73.5 | 228.9 → 263.1 | 492.5 → 596.1 |
+| One 16 KiB store per block, original traversal | 72.2 → 67.3 | 225.8 → 238.9 | 508.1 → 575.3 |
+| Fused out/in HBM bound | 62.0 | 247.9 | 557.7 |
+| Wide product load only | 131.3 → 130.3 | 472.4 → 471.7 | 1055.0 → 1045.7 |
+| Also share incoming stores | 132.2 → 133.3 | 464.9 → 498.0 | 1051.8 → 1127.1 |
+| One 32 KiB product load | 130.7 → 133.4 | 455.9 → 495.8 | 1073.5 → 1155.6 |
+| Also traverse down columns | 131.9 → 143.4 | 462.3 → 500.5 | 1046.2 → 1132.5 |
+
+The 261 split input gain disappears with the unsplit projection
+actually selected here (70.4 → 71.2 µs double buffered). Input
+bytes matched. Fused outputs matched on live elements. On odd
+lengths the old layout writes signed zeros into an extra padding
+row that the new layout leaves zeroed. The temporary experiment
+allowed this difference only in padded rows. The committed probe
+compares every byte. Two attempts to move the wait into the store
+barrier crashed ptxas and yielded no timing.
+
+Keep independent stores. Sharing adds synchronization and the
+best load-only result at 522 still costs 1.90× the HBM floor.
+No model change or whole-fold speedup claimed. Use the out-in8 and
+input8-unsplit probes in dev/probes/tri90.md to test successors.

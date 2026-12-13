@@ -28,6 +28,8 @@ TARGETS = {
     'grid': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
     'grid-t': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
     'input': ('triIn90K<false,false,false,false,false,false,InEdgeParams>', 'InEdgeParams', 'smemOf<false>()'),
+    'input8-unsplit': ('triIn90W8K<false,false,InEdgeParams,false>', 'InEdgeParams', 'smemW8<false>()'),
+    'out-in8': ('triOutIn90K<OIEParams>', 'OIEParams', 'OI_SMEM'),
     'input8': ('triIn90W8K<false,false,InEdgeParams,true>', 'InEdgeParams', 'smemW8<false>()'),
     'flash8': ('flash90K<4,3,half,1,32,true,false,true,true,true,false,true,13>', 'Params', 'Layout::BYTES'),
     'flash8-gated': ('flash90K<4,3,uint8_t,1,32,true,false,true,true,true,true,true,13>', 'Params', 'Layout::BYTES'),
@@ -74,12 +76,15 @@ def sources(root, target):
         return body, abi
     if target == 'input':
         body += section(tri, bf, fp8)
-    if target == 'input8':
+    if target.startswith('input8'):
         body += section(tri, fp8, '__global__ void packK(')
-    if target.startswith('fusion'):
+    if target.startswith('fusion') or target == 'out-in8':
         body += section(pair, 'constexpr int TI =', 'template <bool ZB, bool W8 = false')
         body += section(pair, 'constexpr int G_SLOT =', 'struct GResidualParams')
         body += struct(pair, 'FParams')
+    if target == 'out-in8':
+        abi += '#define OI_PROBE 1\n' + struct(pair, 'OIParams') + struct(pair, 'OIEParams')
+        body += section(pair, 'struct OIParams ', 'inline bool triOutIn8(')
     if target == 'fusion':
         body += section(fusion, 'struct FEdgeParams ', 'inline bool triOutTrans16(')
     if target == 'fusion8':

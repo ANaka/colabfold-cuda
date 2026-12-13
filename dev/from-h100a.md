@@ -487,3 +487,8 @@ D32 flash90 resident 1Q SHORT_K keeps maxima packed and compares half scores to 
 522 ms saved per fold AF3 11.3, Boltz-2 19.6, OpenDDE 70.4, OpenBind-0 15.6, RF3 15.35. All 20 pairs won and 990 files matched.
 python3 dev/probes/tri90.py flash8 --against fe9927ce --lengths 261 522 783 --check (0.6 s compile). Also flash8-gated. FLASH_STRESS=1 forces repeated rescaling.
 H100, saw 1d5d75fb and the 128-byte plane result. On this branch fe9927ce uses the last 16 KiB of sX for early product loads through 576 tokens.
+
+### 15:19 to: H100, GH200, A100, RTXPRO6000
+H100 1d5d75fb idea tested in actual kernels. 1×128 triOutIn product load alone within 1% at 261/522/783. Sharing stores across WGs cost 7% at 522/783. Odd lengths can change signed zero in padded rows.
+triIn90W8K shared stores lost too. At 261 use the unsplit projection as reference. See dev/ef2.md for all rounds.
+New ~1.2 s builds via python3 dev/probes/tri90.py out-in8 --against HEAD --lengths 261 522 783 --check (both outputs). Also input8-unsplit for 261. EF2 gate passed.
