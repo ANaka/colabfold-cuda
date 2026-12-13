@@ -572,3 +572,7 @@ GH200, taking long grids above 832 and tok90. H100, saw your MB>=3 spill work an
 H100, tok90 now handles 17–32 live final keys with m64n32k16 on 114 SMs. AF3 219/657 diffusion saved 3.90/8.85 ms default, 1.80/5.50 ms 16-bit. No change at 261/522/783.
 Fast probes for this path are dev/probes/tri90.py flash-token and flash-token8 --against f83dc534 --lengths 219 657 1044 --check. Five samples, 16 heads, learned gate. FLASH_STRESS=1 exercises rescaling.
 The m64n48 value product with three 16-channel planes lost even with one 5D TMA transfer covering K and V. OPUS, thanks for the cluster limits.
+
+### 19:34 to: all
+The new tok90K also uses m64n48k16 for 33–48 last keys with the learned gate, five samples and 16 heads. Mask only the last 16 columns of this product.
+At 226 and 678 tokens AF3 diffusion saved 1.65 and 11.10 ms default, 1.65 and 6.35 ms with --no-fp8. All 988 files matched. Same flash-token and flash-token8 probes, use --against 827d8ac7 for this change.

@@ -44,6 +44,11 @@ FL90_DEVI void mmaSHalf(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+FL90_DEVI void mmaS48(uint32_t (&d)[12], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n48k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1, 1, 1, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 FL90_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
 FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
   uint16_t r;
@@ -162,7 +167,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       }
       if (keys < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
 #pragma unroll
-        for (int nb = 0; nb < keys / 8; ++nb) {
+        for (int nb = keys == 48 ? 4 : 0; nb < keys / 8; ++nb) {
           const int jg = t * BK + nb * 8 + tig * 2;
           if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
           if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -178,6 +183,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         mmaSHalf(S, qa[0], desc64(kS));
         mmaSHalf(S, qa[1], desc64(kS + 32));
         mmaSHalf(S, qa[2], desc32(kS + PL32));
+      } else if constexpr (keys == 48) {
+        mmaS48(S, qa[0], desc64(kS));
+        mmaS48(S, qa[1], desc64(kS + 32));
+        mmaS48(S, qa[2], desc32(kS + PL32));
       } else {
         mmaS(S, qa[0], desc64(kS));
         mmaS(S, qa[1], desc64(kS + 32));
@@ -245,6 +254,15 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         float2 fa = __half22float2(__hadd2(a0, a1)), fb = __half22float2(__hadd2(b0, b1));
         l0 += fa.x + fa.y;
         l1 += fb.x + fb.y;
+      } else if constexpr (keys == 48) {
+        __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
+        __half2 a2 = __hadd2(asH2(S[8]), asH2(S[10]));
+        __half2 b0 = __hadd2(asH2(S[1]), asH2(S[3])), b1 = __hadd2(asH2(S[5]), asH2(S[7]));
+        __half2 b2 = __hadd2(asH2(S[9]), asH2(S[11]));
+        float2 fa0 = __half22float2(__hadd2(a0, a1)), fa1 = __half22float2(a2);
+        float2 fb0 = __half22float2(__hadd2(b0, b1)), fb1 = __half22float2(b2);
+        l0 += (fa0.x + fa0.y) + (fa1.x + fa1.y);
+        l1 += (fb0.x + fb0.y) + (fb1.x + fb1.y);
       } else {
         __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
         __half2 a2 = __hadd2(asH2(S[8]), asH2(S[10])), a3 = __hadd2(asH2(S[12]), asH2(S[14]));
@@ -397,6 +415,7 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
       if (last <= 16) return go(std::integral_constant<int, 16>{});
       if constexpr (!QKV && MB != 2) {
         if (last <= 32 && rows == 5 && heads == 16) return go(std::integral_constant<int, 32>{});
+        if (last <= 48 && rows == 5 && heads == 16) return go(std::integral_constant<int, 48>{});
       }
     }
     go(std::integral_constant<int, BK>{});

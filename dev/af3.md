@@ -6388,3 +6388,58 @@ At 657 the default diffusion saving was 8.85 ms.
 The --no-fp8 instruction audit resolved all 58,575 launches at
 219 and all 59,725 at 657 with no 8-bit math instructions.
 The C++ pin and AF3, EF2 and AF2 gates passed.
+
+### H100A, 2026-12-13, 33–48 live keys in the last diffusion tile
+
+Use the 48-column score fragment, the first three value products
+and the same first three terms of the row sum. Start the mask
+at column 33 because the first 32 keys are live. The 64-key TMA
+boxes and slot release stay the same. Tested four schedules
+with both output types at 232, 297, 555, 676, 1064 and 1328.
+The first schedule checked all 48 columns. Next restrict the
+mask to the last 16 columns. Then overlap the last two products
+with the full mask and with the restricted mask. All 48 output
+comparisons matched. The restricted mask alone gained in all
+12 comparisons. Keep it with a separate final iteration.
+
+Full 256-byte TMA promotion, 17 lengths, both output types,
+ordinary and rising bias. All 68 comparisons matched the
+32-key build in dev/probes/tri90.py. Synthetic timings in µs.
+
+| Output | Tokens | Tensor | HBM | L2 | Old → new | New / floor |
+|---|---:|---:|---:|---:|---:|---:|
+| Half | 226 | 1.1 | 5.3 | 2.9 | 12.70 → 12.28 | 2.33x |
+| Half | 304 | 1.9 | 7.5 | 4.8 | 16.07 → 15.67 | 2.09x |
+| Half | 432 | 3.9 | 11.5 | 7.1 | 26.93 → 25.89 | 2.24x |
+| Half | 560 | 6.5 | 16.1 | 15.3 | 38.33 → 37.79 | 2.34x |
+| Half | 678 | 9.5 | 20.9 | 16.5 | 58.87 → 57.86 | 2.77x |
+| Half | 1057 | 23.1 | 39.1 | 38.4 | 125.37 → 122.81 | 3.14x |
+| Half | 1328 | 36.4 | 55.0 | 59.3 | 198.51 → 196.14 | 3.31x |
+| E4M3 | 226 | 1.1 | 4.8 | 2.9 | 12.59 → 12.30 | 2.54x |
+| E4M3 | 304 | 1.9 | 6.9 | 4.8 | 15.86 → 15.55 | 2.26x |
+| E4M3 | 432 | 3.9 | 10.7 | 7.1 | 26.80 → 26.03 | 2.43x |
+| E4M3 | 560 | 6.5 | 15.1 | 15.3 | 37.44 → 36.82 | 2.40x |
+| E4M3 | 678 | 9.5 | 19.5 | 16.5 | 57.56 → 56.67 | 2.90x |
+| E4M3 | 1057 | 23.1 | 37.0 | 38.4 | 122.91 → 120.19 | 3.13x |
+| E4M3 | 1328 | 36.4 | 52.5 | 59.3 | 193.93 → 191.06 | 3.22x |
+
+Full warm comparison with f83dc534, which uses 64 keys for both
+tested lengths. Same procedure as the 219- and 657-token test,
+using the first 226 match columns of 5CAJ A and 7,905 alignment
+records including the query. Reference times are the four-call
+warm medians of 28175e1d. The separate 32-key and combined builds
+were compiled in parallel in different trees. After transferring
+the combined build, build.sh verified both source stamps.
+
+| Tokens | Reference | Default | Speedup | Paired saving | 16-bit | Speedup | Paired saving |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 226 | 1076.95 | 775.00 | 1.390× | 1.40 | 877.60 | 1.227× | 2.05 |
+| 678 | 6908.70 | 4650.50 | 1.486× | 10.25 | 5359.00 | 1.289× | 5.65 |
+| Geomean | | | 1.437× | | | 1.258× | |
+
+All 988 file comparisons matched. At 226 paired diffusion saved
+1.65 ms in each mode. At 678 it saved 11.10 ms default and
+6.35 ms with --no-fp8. The 16-bit instruction audit resolved all
+58,573 launches at 226 and 59,943 at 678 with no 8-bit math.
+The combined build also matched 152 files at 219 and 657 tokens
+in the two modes. C++ pin and AF3, EF2 and AF2 gates passed.

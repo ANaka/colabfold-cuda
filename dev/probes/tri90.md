@@ -203,7 +203,7 @@ blocks per SM, pipelining and final key tile width. Each distinct
 variant compiles once and can be reused across runs.
 
 ```sh
-python3 dev/probes/tri90.py flash-token --against f83dc534 --lengths 208 209 219 224 225 261 522 657 --check
+python3 dev/probes/tri90.py flash-token --against f83dc534 --lengths 208 209 219 224 225 240 241 261 522 657 678 --check
 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-token8 --against f83dc534 --lengths 783 1044 1305 --check
 ```
 

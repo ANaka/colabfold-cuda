@@ -112,6 +112,8 @@ def sources(root, target, short_grid=False, shape=None):
             r, stages, mb, pipe, last = shape
             # Old revisions take a boolean for the 16-key specialization.
             tail = last if 'int LAST_K' in tok else last == 16
+            if last == 48 and 'int LAST_K' in tok and 'mmaS48' not in tok:
+                tail = 64
             flags = ','.join(str(b).lower() for b in (target.endswith('8'), False, pipe, tail))
             abi += '#define TOKEN_PROBE 1\nnamespace tk90 {\n' + struct(tok, 'Params').replace('half*', 'uint16_t*') + '}\n'
             body += '}\n' + section(tok, 'namespace tk90 {', 'template <int R, int NST, int MB, bool QKV = false>\nvoid runR')
@@ -222,7 +224,7 @@ def main():
             else:
                 r, stages, mb = 2, 4, 1
             last = (n - 1) % 64 + 1
-            shape = r, stages, mb, r == 2 and n <= 800, 16 if last <= 16 else 32 if last <= 32 else 64
+            shape = r, stages, mb, r == 2 and n <= 800, ((last + 15) // 16) * 16
             variants.setdefault(shape, []).append(n)
         for shape, lengths in variants.items():
             compare(parser, args, lengths, shape)
