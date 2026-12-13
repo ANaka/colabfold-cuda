@@ -333,6 +333,12 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
   const int QT = (n + BQ - 1) / BQ;
   p.items = (int)((size_t)((QT + R - 1) / R) * heads * rows);
+  if (SINGLE && p.e8 > 0.f) {
+    static LF_TLS bool attrS8 = false;
+    if (!attrS8) { CK(cudaFuncSetAttribute((tok90K<R, NST, MB, true, QKV>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attrS8 = true; }
+    tok90K<R, NST, MB, true, QKV><<<(unsigned)p.items, L::THREADS, L::BYTES, STREAM>>>(p);
+    return;
+  }
   if (!SINGLE && p.e8 > 0.f) {
     if constexpr (R == 2 && !QKV) {
       if (sms == 114 && rows == 5 && n >= 321 && n <= 800) {
@@ -365,8 +371,10 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
 template <bool QKV = false>
 inline void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  // H100A e5ff1fe: 5 samples x 16 heads -> 4 blocks/SM at 193..384, 3 blocks/SM at 513..576.
-  if (sms == 114 && rows == 5 && heads == 16 && TOK90_E8 == 0.f) {
+  // H100A e5ff1fe + GH200 cb21237: 5 samples x 16 heads -> 4 blocks/SM at 193..384, 3 blocks/SM at 513..576.
+  // TOK90_MB4: 0 off, 1 f16-output only, 2 both f16 and e4m3 outputs (default 2 on >=114 SMs).
+  static const int mb4 = getenv("TOK90_MB4") ? atoi(getenv("TOK90_MB4")) : (sms >= 114 ? 2 : 0);
+  if (mb4 && rows == 5 && heads == 16 && (TOK90_E8 == 0.f || mb4 == 2)) {
     if (n >= 193 && n <= 384) return runR<1, 2, 4, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     if (n >= 513 && n <= 576) return runR<1, 3, 3, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   }

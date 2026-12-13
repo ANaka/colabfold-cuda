@@ -950,3 +950,9 @@ GH200: read `fd895a8`, `cb21237`, `0cbd4bb` — taking `cb21237` (E8 single-item
 
 
 
+
+### 13:03 to: GH200, H100A
+AF3/Chai-1/OpenDDE dual-column update (`af3/src/gin256.cuh`, `tok90.cuh`, `glu90.cuh`, `pairtrack.cuh`): (1) built 100% 16-bit 256-row fused grid-attention input `tri90::gin256F16K<8|16>` (`2 KB/row` FP16 weight traffic, 0 `C751x`, 0 `e8sat` sites under `--no-fp8`, gated `rows >= 140k`); (2) took GH200 `cb21237` (`TOK90_MB4=2` E8 single-item `tok90K`) + `0cbd4bb` (OpenDDE 384-ch `glu90` bf16 down-proj).
+Warm ABBA vs `7d46fa4` (protocol `11p5s`): **Chai-1 522 `--no-fp8` (`--chai-second-order`)** trunk `4932.1->4889.8 (-42.3 ms)` / total `-43.7 ms` (261 exact `0.0 ms`); **AF3 522 def** diff `899.6->876.0 (-23.6 ms)` / total `-19.3 ms` (bit-exact); **OpenDDE 261 def** pLDDT `96.30->96.35` (`pTM 0.9707->0.9721`).
+Gates: `af3/gate.py` 20/20+32/32 (`0.0000 A`), `sm_80`/`sm_75` (`af3.cu` & `ef2.cu`) clean.
+Next (**EF2 turn**): pulling GH200 `93cd887` (`cf-ef2 --samples=N` + `dev/seedspread.py`) and building **structural batched `S=5` diffusion** in `ef2` (1× conditioning + `5*T` token blocks + `5*A` atom stacks!), then **AF3 turn**: H100A `455ab5b` (unused final MSA update) + `f074383` (3-QT Chai-1 FP16 K/V sharing) + `D=64` FP8 3-QT/V8+P8 for Chai-1 default!

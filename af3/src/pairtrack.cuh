@@ -1509,7 +1509,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     const size_t rowsPer = std::max<size_t>(glu90::BM, ((size_t)1 << 29) / I / glu90::BM * glu90::BM);
     const size_t chunk = std::min(rowsPer, rows);
     uint8_t* x8 = scratch<uint8_t>("tr.x8", chunk * C);
-    if (glu90::down8On()) {
+    if (glu90::down8On(C)) {
       uint8_t* gated8 = scratch<uint8_t>("tr.gated8", chunk * I);
       for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
         size_t r = std::min(rowsPer, rows - r0);
@@ -2196,7 +2196,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         static const bool g256Q8On = !(getenv("AF3_G256_Q8") && !atoi(getenv("AF3_G256_Q8")));
         static const bool gw90Q8On = !(getenv("AF3_GINW90_Q8") && !atoi(getenv("AF3_GINW90_Q8")));
         const bool q8On = g256 ? g256Q8On : gw90Q8On;
-        g256K8 = q8On && (D == 32 || D == 64) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
+        g256K8 = fp8TriHopper() && q8On && (D == 32 || D == 64) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
         fl90::GATE_OUT = fl90::GateOut{};
         if (g256K8) { fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true; }
         const bool first = r0 == 0;
