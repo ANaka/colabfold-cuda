@@ -156,7 +156,8 @@ gin90 (a/b projections) → contraction → toutg, 64 channels at a time.
 - Estimate: contraction 33 → ~20 µs, and fewer gin and toutg DRAM bytes. About 15–25 ms a fold.
 - Cost: gin90 must emit half its channels per launch, or write a channel-major layout the halves can address.
 
-**C. Diffusion as dataflow (the "megakernel").**
+**C. Diffusion as dataflow (the "megakernel"). PREMISE FAILED (22:50): the kernels' isolated times sum to ~87 µs a block
+against a ~81–83 µs critical path. PDL already overlaps them; there are no gaps to reclaim (NOTES.md). Keep only C1 below.**
 - A transformer block's critical path is ~81 µs, about the sum of its kernels' own times; PDL already hides the launches.
 - So a persistent megakernel would only recover:
   - the stage fill and drain inside each kernel,

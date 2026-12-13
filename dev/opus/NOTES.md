@@ -182,3 +182,13 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   Upper-bound probe on the barrier: the 16-bit epilogue's single 16 KB staging buffer waits for the previous block's TMA store
   (wait_group.read 0) - letting it lag one (unsafe, probe only) gained <= 0.5 us. Not the limit; double-buffering it would
   also need 3 KB the layout does not have (202,752 + 32,768 > 232,448). Like toutg: latency of the loads at two groups.
+- **Diffusion megakernel premise: FAILS.** -O2, warm, ncu isolated times in one transformer block (us): QKV 17.4-17.6, tok90
+  16.8-18.1, out 7.8-8.7, gatedAdd 7.4-8.6, upSwiglu 19.4-19.7, down 11.1-11.4, gatedAdd 6.1 = ~87 us, against a critical path
+  of ~81-83 us a block (prof.py --seq). The chain already runs FASTER than its kernels back to back (PDL overlaps each one's
+  start with the previous one's tail): there are no gaps between kernels to reclaim. The time is inside them - the GEMMs at
+  ~50% of the capped tensor peak, tok90, and gatedAdd (~12 MB of traffic in 6-8 us: latency). Not building it.
+- **QKV GEMM f16CtK<3,192,4,1> profile** (-O2 warm): 18.75 us, 112 CTAs x 384 threads, 122 registers, tensor 54% of active
+  cycles, issue 15%; stalls long_sb 37 / barrier 31%, and 44% of stall samples on the mbarrier spin's BRA - waiting for TMA
+  data. 12 K-chunks of 64, 4 stages, refills issued at chunk ch for ch + 2 (two chunks of lookahead, ~1.5 us of MMA). The
+  warp-specialised form (lookahead 3) was level, so the lookahead alone is not it; next to try: BK = 128 chunks (half the
+  barrier round trips, 6 chunks of 96 KB - needs ST = 2 at 192 KB) or 2 CTAs an SM at 96-row tiles.
