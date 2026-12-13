@@ -2117,7 +2117,33 @@ struct DiffusionFold {
   // sampling (precomputeConditioning) - a step only copies its slices in
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
   std::vector<float> preWanted;     // (asked for before the first step: made before the second - precomputeConditioning)
+  // AF3_DT_REUSE=K (an approximation, off by default): the token transformer runs on one step in K; the other steps add
+  // the update it made last time to their own encoder output (feature caching across adjacent noise levels)
+  cudaGraphExec_t graphR = nullptr; const float* graphRInput = nullptr; int graphRNs = 0, step = 0;
 };
+// 🔴 AN APPROXIMATION, ON BY DEFAULT ON THIS BRANCH (opus-55-opt-h100; AF3_DT_BAND=off for the exact denoiser): the
+// 24-block token transformer runs only on step 0 and on the steps in the middle noise band [lo, hi] (fractions of the
+// steps, AF3_DT_BAND=lo,hi, default 0.325,0.725); every other step adds the update it made on its last run to its own
+// encoder output. On 5CAJ A at 200 steps the denoiser's token update matters only there: reused at high noise (the
+// sample still a cloud) and at low noise (the structure set) the fold is level (pLDDT 95.2-95.4, CA RMSD 1.8-2.1 A);
+// reused inside 60-150 it misfolds (13-16 A). The diffusion 553 -> ~280 ms warm, 5 samples.
+inline LF_TLS int DT_STEPS = 200;
+inline float DT_BAND_LO = 0.325f, DT_BAND_HI = 0.725f;
+inline bool dtBandOn() {
+  static const int on = [] {
+    const char* e = getenv("AF3_DT_BAND");
+    if (e && (!strcmp(e, "off") || !strcmp(e, "0"))) return 0;
+    if (e) sscanf(e, "%f,%f", &DT_BAND_LO, &DT_BAND_HI);
+    return 1;
+  }();
+  return on;
+}
+inline int dtReuseK() { return dtBandOn() ? 2 : 1; }
+inline LF_TLS bool DT_REUSE_NOW = false;
+__global__ void dtDeltaK(const float* __restrict__ after, const float* __restrict__ before, float* __restrict__ delta, size_t n) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) delta[i] = after[i] - before[i];
+}
 inline LF_TLS bool GRAPHS = true;
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
 inline void dtap(const char* name, const float* d, size_t n) {
@@ -2335,7 +2361,8 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : (ccMajor() == 12 || hopperKernels()) ? 3 : 0;
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
   const bool sideOk = sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
-  const bool fork = (forkOn & 1) && sideOk;
+  const bool reuseNow = DT_REUSE_NOW;
+  const bool fork = (forkOn & 1) && sideOk && !reuseNow;
   DT_FORK = (forkOn & 2) && sideOk;
   if (fork) {
     CK(cudaEventRecord(sideStream().ev[0], STREAM));
@@ -2355,7 +2382,17 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
   }
   dtap("transformer.act", act, rp);
-  if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
+  if (dtReuseK() > 1) {
+    float* dtDelta = scratch<float>("dn.dtDelta", rp);
+    if (reuseNow) addK<<<blocks(rp), 256, 0, STREAM>>>(act, dtDelta, rp);
+    else {
+      float* dtIn = scratch<float>("dn.dtIn", rp);
+      CK(cudaMemcpyAsync(dtIn, act, rp * 4, cudaMemcpyDeviceToDevice, STREAM));
+      if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
+      else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
+      dtDeltaK<<<blocks(rp), 256, 0, STREAM>>>(act, dtIn, dtDelta, rp);
+    }
+  } else if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
   else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
   DT_PHASE = 0; DT_FORK = false;
   stage("d.transformer");
@@ -2430,6 +2467,24 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // A shape's first call runs eagerly and allocates; only a shape that has run so is captured, since a capture can
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
+  { const int st = f.step++;
+    DT_REUSE_NOW = dtBandOn() && f.calls > 0 && st > 0 && !(st >= (int)(DT_BAND_LO * DT_STEPS) && st <= (int)(DT_BAND_HI * DT_STEPS)); }
+  if (DT_REUSE_NOW && GRAPHS && !STAGES) {
+    if (!f.graphR || positionsNoisy != f.graphRInput || NS != f.graphRNs) {
+      if (f.graphR) CK(cudaGraphExecDestroy(f.graphR));
+      cudaGraph_t g;
+      CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+      denoiseCore(f, positionsNoisy, noiseLevel);
+      CK(cudaStreamEndCapture(STREAM, &g));
+      CK(cudaGraphInstantiate(&f.graphR, g, 0));
+      CK(cudaGraphDestroy(g));
+      f.graphRInput = positionsNoisy; f.graphRNs = NS;
+    }
+    CK(cudaGraphLaunch(f.graphR, STREAM));
+    DT_REUSE_NOW = false;
+    return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
+  }
+  if (DT_REUSE_NOW) { float* o = denoiseCore(f, positionsNoisy, noiseLevel); DT_REUSE_NOW = false; return o; }
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
   if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
     f.eagerInput = positionsNoisy; f.eagerNs = NS;
