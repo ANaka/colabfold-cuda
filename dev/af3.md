@@ -4796,3 +4796,133 @@ output's 100 / 26 hits fell to zero. Mean pLDDT at 522 went
 0.294 → 0.355 Å. ATP mean and maximum rose from 0.04875 /
 0.05879 to 0.04965 / 0.05957 Å. This is separate from the
 earlier Chai-1 denoiser fix for the much larger confidence loss.
+
+### H100A, 2026-12-13, FP16 token attention with one query tile per block
+
+The 48-wide diffusion attention uses 16 heads on all six models
+tested here. With five samples and 261 tokens, that gives 400
+query tiles of 64 positions. The previous kernel assigned two
+blocks per SM and kept a second set of queries and gates for
+the next work item. At 114 SMs the last 172 tiles needed
+another iteration.
+
+For 193–384 tokens, take one work item per block. Keep two
+K/V and bias stages, load the gate into registers after attention,
+and stage each warp's output over its 16 query rows. The
+learned-gate layout needs 54,336 bytes of dynamic shared memory
+per block (40,960 staged bytes, 12,288 for Q and gate, 64 for
+barriers, 1024 for alignment). Four blocks per SM cover 400
+tiles in one wave. On the compact Chai-1 layout the gate is
+implicit and needs no storage. The standalone learned-gate
+build spilled 8 bytes of stores with the late gate against
+28 with the early gate. Compact had no spills.
+
+For 513–576 tokens the single-item block uses three stages
+and three blocks per SM. At 385–512 and 577–800, keep two query
+tiles sharing K/V and overlap the next QK product with the
+current PV product on the learned-gate kernel. The compact
+path already did this. All paths keep the same softmax,
+accumulation order and mask. FP8 scheduling is unchanged.
+
+Isolated CUDA event timings in µs, median of 11 groups of
+20 calls, five samples. Repeated uses one bias buffer and
+streamed cycles through 20 equal copies. Random FP16 projections,
+a nonzero query bias and both learned (QKVG) and compact (QKV)
+gates. Output bytes matched on every tested shape. At 513
+the streamed compact kernel lost 0.49 µs and at 550 it was
+nearly level. Both won at 522 and 576.
+
+Use 371.6 T half MAC/s for QK and PV on live tokens, HBM read
+and write rates of 1.949 and 1.986 TB/s for one read of the
+inputs and bias and one write of the output. Count K/V per
+query group and bias per sample at 78 GB/s of L2 per SM, and
+a 2.07 µs launch. The ratio uses the streamed time over the
+largest of the four estimates.
+
+| Tokens | Input | Repeated | Streamed | Tensor | HBM | L2 | New / bound |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 195 | QKVG | 13.87 → 12.07 | 14.70 → 12.81 | 0.79 | 4.45 | 2.37 → 2.37 | 2.88× |
+| 195 | QKV | 14.37 → 12.06 | 14.85 → 12.60 | 0.79 | 3.68 | 2.20 → 2.20 | 3.42× |
+| 261 | QKVG | 18.06 → 16.98 | 18.82 → 17.57 | 1.41 | 6.24 | 3.93 → 3.93 | 2.82× |
+| 261 | QKV | 17.62 → 16.24 | 18.19 → 16.88 | 1.41 | 5.21 | 3.71 → 3.71 | 3.24× |
+| 329 | QKVG | 25.43 → 22.00 | 26.41 → 22.51 | 2.24 | 8.24 | 4.22 → 5.93 | 2.73× |
+| 329 | QKV | 22.80 → 20.79 | 23.65 → 21.35 | 2.24 | 6.94 | 3.94 → 5.64 | 3.08× |
+| 390 | QKVG | 29.02 → 26.81 | 29.84 → 27.62 | 3.14 | 10.15 | 6.11 → 6.11 | 2.72× |
+| 450 | QKVG | 30.67 → 28.77 | 31.92 → 29.80 | 4.19 | 12.16 | 7.53 → 7.53 | 2.45× |
+| 512 | QKVG | 30.73 → 28.07 | 32.35 → 29.76 | 5.42 | 14.35 | 9.14 → 9.14 | 2.07× |
+| 513 | QKVG | 42.38 → 41.70 | 44.18 → 42.55 | 5.44 | 14.39 | 10.05 → 13.60 | 2.96× |
+| 513 | QKV | 38.83 → 39.33 | 40.34 → 40.84 | 5.44 | 12.37 | 9.61 → 13.15 | 3.10× |
+| 522 | QKVG | 43.26 → 38.08 | 45.35 → 40.33 | 5.63 | 14.72 | 10.31 → 13.92 | 2.74× |
+| 522 | QKV | 37.44 → 35.63 | 39.57 → 37.56 | 5.63 | 12.66 | 9.86 → 13.47 | 2.79× |
+| 550 | QKVG | 43.89 → 41.39 | 45.95 → 43.79 | 6.25 | 15.76 | 11.14 → 14.94 | 2.78× |
+| 550 | QKV | 38.28 → 38.92 | 41.05 → 40.85 | 6.25 | 13.60 | 10.67 → 14.47 | 2.82× |
+| 576 | QKVG | 44.39 → 37.92 | 46.47 → 39.76 | 6.86 | 16.75 | 11.94 → 15.92 | 2.37× |
+| 576 | QKV | 38.26 → 34.45 | 40.09 → 36.35 | 6.86 | 14.48 | 11.44 → 15.42 | 2.36× |
+| 640 | QKVG | 49.08 → 44.91 | 52.25 → 48.64 | 8.47 | 19.29 | 14.00 → 14.00 | 2.52× |
+| 783 | QKVG | 72.43 → 66.89 | 75.89 → 69.93 | 12.67 | 25.44 | 21.85 → 21.85 | 2.75× |
+
+**OpenDDE precision correction.** Following GH200 17646310,
+use fp8TriHopper() for tinw90. Although the wide input kernel
+can write BF16 planes, its internal products are E4M3. The prior
+fix for toutw90 only covered the triangle output. The 1.22×
+OpenDDE entry for 261 in the preceding scorecard and earlier
+wide-model --no-fp8 timings that used tinw90 are mixed precision.
+This correction affects 384- and 512-channel triangle inputs.
+The FP8 path retains its existing scales.
+
+CUPTI on OpenDDE at 261 found 1192 calls of tinw90RK in a
+previous --no-fp8 profile. The revised probe rejects that log.
+In the corrected profile it sees triInGemmK<384, __nv_bfloat16>
+(566.37 ms, 1192 calls) and toutW90F16K<384>. Confidence alone
+would not verify the dispatch.
+
+For a 261-token 384-channel input, the fallback multiplies a
+264²-row matrix in 545 tiles of 128 rows by 15 tiles of 128
+columns, K=384. Its tensor floor is 138.41 µs. Count one FP16
+plane read, five C² half weights and three 16-bit planes written
+for 109.08 µs of HBM. The 15 input reads and 545 weight reads
+from L2 cost 180.67 µs assuming no L1 reuse. The 475.14 µs
+profile mean is 2.63× this estimate, with the same 2.07 µs
+launch floor. This is a new target for a 16-bit kernel.
+
+Whole folds on 5CAJ A with its deep alignment per copy, seed 0,
+11 passes and five samples. 200 steps except 50 for RoseTTAFold3.
+Chai-1 uses second order and its internal timer excludes ESM-2.
+Two warm servers resident together, one ABBA warmup and three
+timed rounds at 261 or two at 522. Medians in ms. The paired
+saving is the median of adjacent A−B times. Control is 16aed774
+with --no-fp8. For OpenDDE only, force AF3_TINW90=0 on the
+control to get matching precision. The candidate runs with
+--no-fp8 alone. The 261 AF3 and Chai-1 and 522 AF3 measurements
+used an intermediate build that also allowed a 32-head dispatch
+and preceded the wide-input correction. Their projections have
+16 heads and their pair widths are 128 or 256.
+
+| Model | Tokens | Diffusion | Whole fold | Paired saving | Faster pairs |
+|---|---:|---:|---:|---:|---:|
+| af3 | 261 | 570.85 → 564.25 | 1103.65 → 1098.75 | 4.90 | 6 / 6 |
+| chai1 | 261 | 785.15 → 771.15 | 2279.65 → 2264.70 | 15.60 | 6 / 6 |
+| af3 | 522 | 1096.50 → 1072.55 | 3343.30 → 3316.85 | 26.50 | 4 / 4 |
+| boltz2 | 261 | 634.80 → 629.30 | 1799.40 → 1793.50 | 6.60 | 6 / 6 |
+| rosettafold3 | 261 | 145.90 → 143.40 | 733.80 → 731.95 | 1.95 | 6 / 6 |
+| openbind0 | 261 | 591.90 → 589.60 | 1138.55 → 1137.20 | 2.10 | 4 / 6 |
+| boltz2 | 522 | 1210.45 → 1185.15 | 5185.50 → 5159.55 | 23.65 | 4 / 4 |
+| chai1 | 522 | 1469.25 → 1458.40 | 7020.50 → 7007.10 | 10.45 | 4 / 4 |
+| opendde | 261 | 943.80 → 937.80 | 3661.95 → 3653.60 | 6.85 | 6 / 6 |
+
+Across these nine tests 46 of 48 pairs improved. A separate
+OpenDDE run forcing the input fallback on both sides gave
+3626.00 → 3616.40 ms, 7.30 ms paired. In the 512-channel
+checks at 261 tokens, OpenDDE-v2 and IntelliFold-2 both ran
+triInGemmK<512, __nv_bfloat16> and toutW90F16K<512>. The
+input took 792.75 and 793.77 µs per call respectively, about
+2.47× the L2 estimate of 321.19 µs for 20 column tiles
+(246.06 µs tensor, 145.77 µs HBM).
+
+All 2484 PDB and JSON comparisons in the timed runs including
+warmups matched the first control for their input byte for byte.
+Two profiled requests on the final build for each of the nine
+model/length combinations gave 324 further identical files.
+These comparisons use matched precision on both sides. The
+AF3, EF2 and AF2 gates passed without baseline changes, along
+with the C++ pin check and both precision probes.

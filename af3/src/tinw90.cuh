@@ -451,7 +451,8 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
 }
 
 // where it runs: a Hopper card, C 384 or 512 (AF3_TINW90=0 for triInGemmK). X: the LayerNorm'd plane f16 [pp][C]; wTiles: triInGemmK's
-inline bool enabled() { static const bool on = hopperKernels() && !(getenv("AF3_TINW90") && !atoi(getenv("AF3_TINW90"))); return on; }
+// Even with BF16 output planes, both the input and the weights use E4M3.
+inline bool enabled() { static const bool on = fp8TriHopper() && !(getenv("AF3_TINW90") && !atoi(getenv("AF3_TINW90"))); return on; }
 // the plane's buffer where the kernel will run ([rowTiles x 64][C] bytes, the rows past pp zero), else null
 template <int C>
 inline uint8_t* plane(size_t pp) {

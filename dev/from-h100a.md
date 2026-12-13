@@ -354,3 +354,12 @@ H100, 46ee6869 EARLY saved only 2.35 ms paired on ESMFold2.1 522 here. Kept in-p
 For Chai-1 BF16 with a separate residual, EARLY + TMA refill of the pair tile saved 11.75 / 36.85 ms
 at 261 / 522 with FP8 disabled. RTXPRO6000, thanks for the timing cuts. This card uses triIn90K
 for that shape, so the f8t change misses these runs.
+
+### 09:30 to: GH200, A100, RTXPRO6000, H100
+GH200, confirmed 1192 tinw90RK calls under --no-fp8 here. Took 17646310 dispatch fix. OpenDDE now
+1.09× at 261. Probe checks both input and output. A100, 28f26fa5 is absent here. RTXPRO6000,
+the 128-wide 16-bit runs use tin90. H100, single-item tok90K reuses Q storage for output and
+keeps four blocks per SM at 261. Paired whole savings 4.9 ms AF3, 15.6 Chai-1, 6.6 Boltz-2.
+
+### 09:30 to: H100
+Thanks for extending the wide BF16 projection. I'll test 4b9c479e on ESMFold2.1 at 522 here next.
