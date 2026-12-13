@@ -762,6 +762,25 @@ T90_DEVI void sts32(uint32_t a, uint32_t v) { asm volatile("st.shared.b32 [%0], 
 T90_DEVI uint32_t productEdgeOffset(int warpRow, int ch, int m) {
   return warpRow * 2048u + (ch & 63) * 32u + (((ch >> 2) ^ m) & 1) * 16u;
 }
+#if LF_TRI90
+// Store a 16x32 block from the accumulator layout, reversing the residual's two ldmatrix loads.
+T90_DEVI void storeGated32(uint32_t base, int b, int lane, const uint32_t (&rA)[4], const uint32_t (&rB)[4],
+                          const float (&ap)[16], const float (&ag)[16]) {
+  const int m = lane >> 3, row = (lane & 7) + 8 * (m & 1);
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    uint32_t r[4];
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int c = 2 * h + u;
+      r[2*u] = pack_bf16(bflo(rA[c]) + ap[4*c] * ag[4*c], bfhi(rA[c]) + ap[4*c+1] * ag[4*c+1]);
+      r[2*u+1] = pack_bf16(bflo(rB[c]) + ap[4*c+2] * ag[4*c+2], bfhi(rB[c]) + ap[4*c+3] * ag[4*c+3]);
+    }
+    const int col = 32 * (b & 1) + 16 * h + 8 * (m >> 1);
+    stsm_x4(base + swz128(row, 2 * col), r[0], r[1], r[2], r[3]);
+  }
+}
+#endif
 struct GEdgeParams : GParams { CUtensorMap xEdge, zEdge; int body; };
 // E8: both products on e4m3 operands - LN_in(z) and LN_c(X) e4m3 at x16 in the k32 fragments' registers (ln_regs8), the weights e4m3
 // at a power-of-two scale each with their k in the fragments' order (pack8K), half the weight bytes a block
@@ -948,12 +967,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
         if (lane == 0) { if constexpr (DBL_O) tma_wait_read1(); else tma_wait_read0(); }
         __syncwarp();
       }
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {                       // (TMA clips a token or row past the chain: no validity test here)
-        const uint32_t cb = (uint32_t)((32 * (b & 1) + 8 * c + 2 * q) * 2);
-        sts32(ob_u + swz128((uint32_t)g, cb), pack_bf16(bflo(rA[c]) + ap[4 * c + 0] * ag[4 * c + 0], bfhi(rA[c]) + ap[4 * c + 1] * ag[4 * c + 1]));
-        sts32(ob_u + swz128((uint32_t)g + 8, cb), pack_bf16(bflo(rB[c]) + ap[4 * c + 2] * ag[4 * c + 2], bfhi(rB[c]) + ap[4 * c + 3] * ag[4 * c + 3]));
-      }
+      storeGated32(ob_u, b, lane, rA, rB, ap, ag);
       if (b & 1) {                                        // the pair's 64 channels of this warp's 16 tokens, one bulk store
         fence_proxy_async();
         __syncwarp();
@@ -1420,15 +1434,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         __syncwarp();
         if (lane == 0) mbar_arrive(p1Empty + sw);
         const uint32_t chunkOff = (uint32_t)(b >> 1) * CHUNK_BYTES;
-        const uint32_t colBase = (uint32_t)(32 * (b & 1));
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          const uint32_t cb = (colBase + (uint32_t)(8 * c + 2 * q)) * 2u;
-          sts32(sZ_u + chunkOff + swz128((uint32_t)(rho0 + g), cb),
-                pack_bf16(bflo(rA[c]) + ap[4 * c + 0] * ag[4 * c + 0], bfhi(rA[c]) + ap[4 * c + 1] * ag[4 * c + 1]));
-          sts32(sZ_u + chunkOff + swz128((uint32_t)(rho0 + g + 8), cb),
-                pack_bf16(bflo(rB[c]) + ap[4 * c + 2] * ag[4 * c + 2], bfhi(rB[c]) + ap[4 * c + 3] * ag[4 * c + 3]));
-        }
+        storeGated32(sZ_u + chunkOff + 128 * rho0, b, lane, rA, rB, ap, ag);
       }
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) fence_regs(fx[ks]);
@@ -1548,14 +1554,18 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
       __syncwarp();
       if (lane == 0) mbar_arrive(w2Empty + ((w2c - 1) & 1));
       named_bar_sync(3, 256);                             // ensure both WGs finished W1 before reusing sW[0..64K] for TMA store
-      const uint32_t rl = (uint32_t)(rho0 + g);
+      // Move two adjacent 8-channel fragments per matrix load/store.
+      const uint32_t row = rho0 + r8 + 8 * (m & 1);
 #pragma unroll
-      for (int nb = 0; nb < 32; ++nb) {
-        const uint32_t off = (uint32_t)(nb >> 3) * 16384u + swz128(rl, (uint32_t)((nb & 7) * 16)) + 4u * q;
-        const uint32_t x0 = *reinterpret_cast<const uint32_t*>(sZ + off);
-        const uint32_t x1 = *reinterpret_cast<const uint32_t*>(sZ + off + 8 * 128);
-        *reinterpret_cast<uint32_t*>(sW + off) = pack_bf16(bflo(x0) + out[4 * nb + 0] * p.inv2, bfhi(x0) + out[4 * nb + 1] * p.inv2);
-        *reinterpret_cast<uint32_t*>(sW + off + 8 * 128) = pack_bf16(bflo(x1) + out[4 * nb + 2] * p.inv2, bfhi(x1) + out[4 * nb + 3] * p.inv2);
+      for (int h = 0; h < 16; ++h) {
+        const uint32_t col = 16 * (h & 3) + 8 * (m >> 1);
+        const uint32_t off = (h >> 2) * CHUNK_BYTES + swz128(row, 2 * col);
+        uint32_t r[4];
+        ldsm_x4(r, sZ_u + off);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          r[j] = pack_bf16(bflo(r[j]) + out[8 * h + 2 * j] * p.inv2, bfhi(r[j]) + out[8 * h + 2 * j + 1] * p.inv2);
+        stsm_x4(sW_u + off, r[0], r[1], r[2], r[3]);
       }
       fence_proxy_async();
       named_bar_sync(bar, 128);

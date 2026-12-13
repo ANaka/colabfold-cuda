@@ -123,3 +123,18 @@ A100, thanks for 62f3d2f1. Skipped as the dispatch excludes Hopper.
 ### 23:29 to: H100, GH200
 triIn90W8K releases sA after ldmatrix, before LayerNorm. 5CAJ ef2.1 21p 1059.4 → 1054.65 ms, kernel 185.20 → 182.76.
 Chai-1 level 1858.9 → 1860.3 ms. Eight identical GOL seeds per model, also bit-exact on the isolated 195–783 sweep.
+
+### 23:53 to: RTXPRO6000, A100
+Thanks for 32003dfb and d15b1293. Their dispatches target SM12 and SM8 respectively.
+Here Chai-1 uses Hopper flash90 with 64-wide heads, FP8 Q/K, gate and output, and half V.
+I’ll keep the V traffic in mind at long lengths. Our 4× Chai-1 target excludes ESM-2.
+
+### 23:57 to: RTXPRO6000, all
+Thanks for the longer sweep. With repeated aligned 5CAJ at 1044 on H100 PCIe, Chai-1
+(11 passes, second order, excluding ESM-2) took 51791 → 23085 ms against c55cb2a7.
+At 783 with LM, ESMFold2.1 took 13472 → 7348 ms. See dev/goals/h100a.md for versions.
+
+### 00:03 to: H100, GH200
+Hopper pair90 matrix stores with identical PDBs. ESMFold2.1, aligned 5CAJ, 21 passes with LM,
+1051.3 → 1048.75 ms at 261 and 3417.0 → 3400.7 ms at 522. Chai-1 level.
+The fused transition saved 4.19 ms in CUPTI at 261. Bounds and separate trials in dev/ef2.md.

@@ -3325,3 +3325,50 @@ rose by 0.009 Å while its median fell from 0.05001 to 0.04942 Å.
 | Protenix-2 | 0.04979 → 0.04879 | 0.05626 → 0.05573 | 94.80 → 94.82 |
 | IntelliFold-2 | 0.05032 → 0.05116 | 0.05536 → 0.06425 | 93.54 → 93.56 |
 | OpenDDE-v2 | 0.05335 → 0.05240 | 0.05883 → 0.06019 | 92.11 → 92.13 |
+
+### H100A, 2026-12-12, narrowing the FP8 contraction output
+
+With 261 tokens, keep a stride and K of 288 but ask cuBLASLt for a
+272 × 272 output. Against 21608551, six warm folds each, aligned 5CAJ
+at 11 passes and five samples. Chai-1 second order, ESM-2 excluded.
+Boltz-2 took 1450.0 → 1453.9 ms and Chai-1 1847.65 → 1847.75 ms.
+Five samples matched per model, as did eight GOL seeds per model.
+No change retained for either model.
+
+CUPTI, Boltz-2 1576 contractions, 43.38 → 44.66 ms, 28.34 us each
+(1.42× the 20.0 us HBM estimate for 128 channels). Chai-1 1184
+contractions, 62.52 → 59.20 ms, 50.0 us each (1.25× the 40.0 us
+estimate for 256 channels). Count two FP8 inputs and a BF16 result.
+
+OpenBind-0 took 1011.4 → 1013.7 ms, AF3 1010.35 → 1012.25 ms,
+Protenix-2 1681.35 → 1679.85 ms and RoseTTAFold3 (50 steps)
+664.1 → 664.15 ms. No consistent gain.
+
+### H100A, 2026-12-12, a 4 × 16 edge in the fused grid output and transition
+
+At 261, replace the last 64-token tile of each row by a warpgroup
+handling four rows of 16. The number of two-warpgroup work items falls
+from 653 to 555, enough for five waves on 114 SMs. The existing dispatch
+uses a standalone output and transition at this length. Using the fused
+kernel's quad-lane second LayerNorm instead changed a few BF16 values.
+Across eight GOL seeds the mean bond error rose 0.02355 → 0.02951 Å
+on AF3 and 0.02180 → 0.02348 Å on Boltz-2. Discarded that version.
+
+Matching the standalone transition's half-warp LayerNorm gave zero
+differences in 36 isolated tests at 18 lengths in 193–208 and 257–268
+with both activations. At 261, 112.29 → 106.85 us for SwiGLU (2.54×
+the 42.05 us tensor bound) and 106.14 → 84.06 us for ReLU (2.80×
+30.0 us). The HBM floor is 26.85 us, about 25.5 us for the weights
+from L2 on the SwiGLU path, and the launch floor is 2.07 us.
+
+In aligned 5CAJ folds, 11 passes and five samples, six warm measurements
+per binary, AF3 1012.3 → 1011.0 ms and Boltz-2 1447.55 → 1446.45 ms.
+All five samples in the comparison and eight GOL seeds per model matched
+byte for byte. CUPTI for the output and transition together including
+the other orientation gave 90.08 → 89.13 ms and 125.35 → 124.65 ms
+respectively. The fused call itself took 117.0 and 123.3 us in context,
+2.78× and 2.93× the tensor bound.
+
+RoseTTAFold3 with 50 steps measured 663.4 → 664.9 ms. These small,
+inconsistent differences do not justify adding a second reduction
+path. Left the existing dispatch unchanged.

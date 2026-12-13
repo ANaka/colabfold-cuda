@@ -1303,3 +1303,41 @@ Also tested arranging the transition norm's scale and bias in lane
 order in shared memory. ef2.1, aligned 5CAJ, 1057.8 → 1057.15 ms,
 eight warm jobs each. CUPTI triOutTrans90K 287.08 → 287.31 ms,
 244.7 us per call, 2.59× the tensor bound. Dropped this variant.
+
+### H100A, 2026-12-12, matrix stores in the 256-channel pair output
+
+The projection and gate produce a 16 × 32 fragment per warp. Store it
+with two stmatrix.x4 instructions in place of eight scalar stores.
+For the fused transition's final residual, use 16 ldmatrix.x4 and
+stmatrix.x4 pairs in place of 64 scalar load/store pairs. Both preserve
+the BF16 rounding and swizzle. The transition still waits for both
+warpgroups before reusing the weight buffer.
+
+ESMFold2.1, 21 passes including LM, aligned 5CAJ, 261 tokens, one sample.
+Against 6356b417 (10 warm folds each), median 1055.7 ms, final residual
+alone 1052.0 ms, gate stores alone 1050.4 ms. A separate ABBA with both
+changes (8 warm folds each) gave 1051.3 → 1048.75 ms. With GOL, 1069.0
+→ 1067.1 ms, all eight seed PDBs byte-identical including the warmup.
+Mean GOL bond error 0.02169 Å and mean pLDDT 93.195 on both sides.
+
+CUPTI, 1174 calls each, 114 SMs. Bounds in us per call, 2.07 us launch.
+
+| Kernel | Before | After | Tensor | HBM | L2 | After / bound |
+|---|---:|---:|---:|---:|---:|---:|
+| triOutTrans90K | 245.0 | 241.4 | 94.6 | 54.5 | 62 | 2.55× |
+| triOutG90K | 99.2 | 99.1 | 18.4 | 54.5 | 14.6 | 1.82× |
+
+HBM counts one product read and a pair read and write. The fused
+kernel saves most of the time in this run.
+
+At 522 (two copies of the chain and alignment), medians of three warm
+folds were 3417.0 → 3400.7 ms, with identical first timed PDBs.
+On Chai-1, which uses the standalone gate, eight warm folds at 261
+took 1863.5 → 1863.3 ms excluding ESM-2. CUPTI measured 134.32 →
+134.38 ms across 1184 standalone calls (113.5 us, 2.04× a 55.6 us
+HBM floor). All five samples matched at 261 and for each of eight
+GOL seeds. Mean bond error 0.03195 Å, mean pLDDT 94.46 on both sides.
+
+ESMFold2-Fast 600M, 1BRS A:D at 195 tokens, 21 passes including LM,
+14 warm folds each, 295.15 → 294.30 ms. The first timed PDB matched
+in both halves of the ABBA run.
