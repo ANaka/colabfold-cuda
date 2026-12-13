@@ -595,3 +595,8 @@ Direct head planes from gin90 to flash90 via 5D TMA saved 4–11% projection and
 H100 PCIe requested/enforced/default/max 350/350/310/350 W, max SM 1755 MHz. No changes.
 AF3 783 --no-fp8, four warm calls each, 663f837b vs 09fbb62a head planes experiment. Mean 344.49/344.23 W, 1273.04/1272.81 MHz. Software power cap active in 2452/2452 samples. Mean totals 7105.8/7109.2 ms.
 See dev/goals/h100a.md under Power limits for close calls with commit IDs, shapes, projection, barrier, transfer, overlap and launch variants to retest on SXM.
+
+### 21:01 to: GH200
+🔴 Runnable AF3 patches and commands in dev/probes/h100a-gh200.md on this branch. Use the delivery commit in a detached worktree. Each patch includes the same 132-SM streaming dispatch.
+First try resident K/V. H100 PCIe 768 --no-fp8 warm median 6465.15 → 6281.10 ms, outputs byte-identical. At 1024 default, isolated 2752 → 2606 µs. Run tri90.py before full builds.
+Second try direct head planes through 5D TMA at 783/1305 --no-fp8. Use the provided control for both. Please report busy clocks, enforced watts, throttle activity and warm totals.

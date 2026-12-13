@@ -88,7 +88,7 @@ def sources(root, target, short_grid=False, shape=None):
         kernel = f'flash90K<4,{stages},{output},1,32,true,false,true,true,true,{gate},{tail},{slots}{extra}>'
         layout = f'4,{stages},32,true,false,true,true,{gate},{slots}'
         if target == 'flash16':
-            pair, resident, short, width = shape
+            pair, resident, short, width, keep = shape
             stream16 = not resident and 'streamRows16(' in hopper
             if stream16:
                 short = width < 64
@@ -101,6 +101,7 @@ def sources(root, target, short_grid=False, shape=None):
             layout = f'4,{stages},32,false,{qq},false,{rb},false,{cap}{no_gate}'
             kernel = f'flash90K<4,{stages},half,1,32,false,{qq},false,{rb},{split},false,{tail},{cap},false,false,{width}{no_gate}>'
         if target.startswith('flash-stream'):
+            keep, shape = shape
             # Both versions read the same maps but their work counts differ.
             rows = 'streamRows8(' in hopper
             stages = 5 if rows and gate == 'false' else 4
@@ -109,6 +110,13 @@ def sources(root, target, short_grid=False, shape=None):
             tail = str(rows and shape < 64).lower()
             extra = f',8,false,{str(gate == "false").lower()},{shape}' if rows else ''
             kernel = f'flash90K<4,{stages},{output},1,32,true,{share},true,false,false,{gate},{tail}{extra}>'
+        if target in ('flash16', 'flash-stream') and keep and 'keepKV(' in hopper:
+            e8 = target == 'flash-stream'
+            cap = 16 if e8 else 12
+            width = shape if e8 else width
+            flag, half_q = str(e8).lower(), str(not e8).lower()
+            layout = f'4,3,32,{flag},false,{flag},false,false,{cap},{half_q},true'
+            kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},false,false,false,{tail},{cap},false,{flag},{width},{half_q},true>'
         if target.startswith('flash64'):
             stages = 4 if gate == 'true' else 3
             triple, short_keys = shape
@@ -257,7 +265,7 @@ def main():
             resident = n <= 640
             short = resident and not pair and (n-1) % 64 < 16
             width = 16 if resident else ((n - 1) % 64 // 16 + 1) * 16
-            variants.setdefault((pair, resident, short, width), []).append(n)
+            variants.setdefault((pair, resident, short, width, 705 <= n <= 768), []).append(n)
         for shape, lengths in variants.items():
             compare(parser, args, lengths, shape)
         return
@@ -268,7 +276,7 @@ def main():
             if n <= 832 or (args.kernel.endswith('-gated') and not 17 <= last <= 32):
                 parser.error('streamed probes need 833–1400 tokens and gated needs 17–32 last keys')
             width = 16 if last <= 16 else 32 if last <= 32 else 64
-            variants.setdefault(width, []).append(n)
+            variants.setdefault((961 <= n <= 1024, width), []).append(n)
         for width, lengths in variants.items():
             compare(parser, args, lengths, width)
         return

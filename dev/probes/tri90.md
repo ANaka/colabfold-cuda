@@ -51,6 +51,17 @@ runner alternates order over ten groups of eight launches per variant
 using CUDA events. It reports the median per launch. In-place inputs
 are restored before each group.
 
+For a sustained comparison, set `TRI90_SOAK_MS=4000`. Each length
+warms up for at least four seconds of CUDA event time, summed across
+both variants, before the ten measured groups. This excludes builds
+and input resets. Unset the variable for the usual single warmup
+group. Check clocks and power separately on a full fold since a
+single kernel can draw a different amount of power.
+
+```sh
+TRI90_SOAK_MS=4000 python3 dev/probes/tri90.py flash16 --against HEAD --lengths 768 --check
+```
+
 ## Porting the workflow
 
 * In `sources()`, extract the device helpers and kernel from production
@@ -237,3 +248,10 @@ multiple of 16. The displayed floors use the candidate geometry.
 python3 dev/probes/tri90.py flash16 --against fb5b3fe6 --lengths 261 512 522 640 657 783 1044 1305 1400 --check
 FLASH_STRESS=1 python3 dev/probes/tri90.py flash16 --against fb5b3fe6 --lengths 641 656 657 672 673 688 689 704 --check
 ```
+
+The resident K/V experiment in [the GH200 handoff](h100a-gh200.md)
+uses four query tiles per group and one block per row and head. For
+headers defining `keepKV`, the runner uses that schedule at 705–768
+for `flash16` and 961–1024 for `flash-stream`. It selects the reference
+and candidate schedules independently. The probe bypasses the host
+SM-count check. The paired full builds in the handoff test dispatch.

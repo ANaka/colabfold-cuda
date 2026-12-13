@@ -398,14 +398,21 @@ int main(int argc, char** argv) {
 #ifdef FLASH_PROBE
     if (streamed || grid16) {
       const int q = k.layout;
-      if (q != 1 && q != 2) std::exit(1);
+      if (q != 1 && q != 2 && q != 4) std::exit(1);
       const int rows = 4 / q;
       att.items = ((qt+q-1)/q) * ((n+rows-1)/rows) * heads;
     }
 #endif
-    CK(cuLaunchKernel(k.fn, blocks,1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
+    CK(cuLaunchKernel(k.fn, (grid16 || streamed) && k.layout == 4 ? n*heads : blocks,1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
   };
-  for (int r = 0; r <= 10; ++r) {
+  // Count GPU time in the same alternating batches as the measurement.
+  // Always discard at least one full round, even with no soak requested.
+  const char* soakEnv = std::getenv("TRI90_SOAK_MS");
+  const int soak = soakEnv ? std::atoi(soakEnv) : 0;
+  double elapsed = 0;
+  int measured = 0;
+  for (int r = 0; measured < 10; ++r) {
+    const bool record = r && elapsed >= soak;
     for (size_t idx = 0; idx < kernels.size(); ++idx) {
       auto& k = kernels[r % 2 ? idx : kernels.size() - 1 - idx];
       if (fusion || oi) CK(cuMemcpyDtoD(z, original, pairBytes));
@@ -415,14 +422,18 @@ int main(int argc, char** argv) {
       CK(cuEventSynchronize(stop));
       float ms;
       CK(cuEventElapsedTime(&ms, start, stop));
-      if (r) k.times.push_back(ms * 1000 / reps);
+      elapsed += ms;
+      if (record) k.times.push_back(ms * 1000 / reps);
     }
+    if (record) ++measured;
   }
-  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, blocks, n - (qt - 1)*64);
+  const bool keep = (streamed || grid16) && kernels.back().layout == 4;
+  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, keep ? n*heads : blocks, n - (qt - 1)*64);
   else std::printf("%s n=%d tiles=%d edge=%d", name.c_str(), n, tiles, edge);
 #ifdef TOKEN_PROBE
   if (sets > 1) std::printf(" buffers=%d", sets);
 #endif
+  if (soak > 0) std::printf(" soak_ms=%d", soak);
   if (fp8) std::printf(" np=%u pitch=%u", np, pitch);
   // H100 PCIe calibration in dev/ef2.md. Minimum useful HBM traffic,
   // full tiles for tensor work and one weight read per tile from L2.
@@ -448,13 +459,13 @@ int main(int argc, char** argv) {
     hbm = (channels*(gated ? 5 : 8) + double(n)*n*8)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
     l2 = (channels*((gated ? 2 : 4) + (gated ? 3 : 4)*sets) + double(n)*n*(triple ? n : (n+1)/2)*8) / (78000.*sms);
   } else if (grid16) {
-    const int rows = pair16 ? 2 : 4, sets = qt * rows / 4;
+    const int rows = keep ? 1 : pair16 ? 2 : 4, sets = keep ? 1 : qt * rows / 4;
     const int last = n > 640 ? ((n-1)%64/16+1)*16 : !pair16 && (n-1)%64 < 16 ? 16 : 64;
     const double scores = double((n+rows-1)/rows*rows) * heads * qt*64 * ((qt-1)*64+last);
     const double channels = double(n)*n*128;
     tensor = scores * 72/371.6e6;
     hbm = (channels*6 + double(n)*n*8)/1.949e6 + channels*2/1.986e6;
-    const double bias = n <= 640 ? double(blocks)*qt*8192*(4/rows) : double(n)*n*8*((n+3)/4);
+    const double bias = n <= 640 ? double(blocks)*qt*8192*(4/rows) : double(n)*n*8*((n+rows-1)/rows);
     l2 = (channels*(2+4*sets) + bias) / (78000.*blocks);
   } else if (streamed) {
     // Report the candidate's geometry. The reference can pair queries.
@@ -465,7 +476,7 @@ int main(int argc, char** argv) {
     const double channels = double(n)*n*32*heads;
     tensor = scores * (32/703.3e6 + 40/371.6e6);
     hbm = (channels*(4+gated) + double(n)*n*2*heads)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
-    l2 = (channels*(1+gated+3*sets) + double(n)*n*2*heads*((n+rows-1)/rows)) / (78000.*sms);
+    l2 = (channels*(1+gated+3*(keep ? 1 : sets)) + double(n)*n*2*heads*((n+rows-1)/rows)) / (78000.*sms);
   } else if (flash) {
     const double scores = double((n+3)/4*4) * 4 * qt*64 * ((qt-1)*64+(wide ? 64 : 16));
     tensor = scores * (32/703.3e6 + 40/371.6e6);
