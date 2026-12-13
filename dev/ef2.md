@@ -1489,3 +1489,67 @@ mean bond RMS 0.02169 Å and mean pLDDT 93.195, warm median 1051.9 →
 (two copies) took 521.0 → 518.4 and 1714.2 → 1697.0 ms respectively,
 three warm folds each, identical first timed structures. All three
 gates passed without changing baselines.
+
+### H100A, 2026-12-13 — three weight slots for the outgoing triangle
+
+For E4M3 gates with FP16 projection, each 32-channel weight block
+takes 24 KiB. Replace one of two 16 KiB output stages with a third
+weight slot. Total shared memory grows 8 KiB to 220 KiB + 256 bytes.
+Keep the original double output staging for separate residuals, the
+short edge kernel and other GPU sizes. The three-slot loop uses a
+running block counter across tiles because eight blocks per tile
+rotate the slots. Applies on 114 SMs from 256 tokens.
+
+Isolated triOutG90K on BF16 tiles, 48 updates per side, identical final
+output bytes. Times in us. The 2.07 us launch is below all three floors.
+The tensor floor uses 256² MACs per pair at each of 371.6 and 703.3 T
+MAC/s. The streaming estimate counts the live pair read and write and
+the product read with padded columns at 1.949/1.986 TB/s. L2 weight
+traffic is 192 KiB per tile at 114 × 78 GB/s.
+
+| Tokens | Old | Three slots | Tensor | HBM | L2 | New / floor |
+|---|---:|---:|---:|---:|---:|---:|
+| 261 | 90.95 | 84.89 | 18.4 | 54.1 | 14.5 | 1.57× |
+| 390 | 176.25 | 163.90 | 41.0 | 120.2 | 30.2 | 1.36× |
+| 522 | 315.10 | 286.75 | 73.5 | 216.4 | 51.9 | 1.32× |
+| 783 | 700.88 | 634.68 | 165.3 | 483.7 | 112.7 | 1.31× |
+
+Removing the separate-residual branch alone gave 89.93 → 88.60 us
+at 261 and 688.31 → 688.78 at 783. Holding the full residual tile in
+registers until the addition spilled 432 bytes of loads per thread
+and took 118.13 us at 261. Dropped that version.
+
+Also prototyped fusing the outgoing gate with the next triangle input.
+On contiguous synthetic tiles the pair matched exactly, and the plane
+bytes matched except for signs of zeros. At 261/522/783 the two
+kernels together took 166/553/1183 us and fusion took 158/515/1154 us.
+The three-slot change alone saved more at 783 without changing the
+contraction layout or writing the pair transposed.
+
+ESMFold2.1, 21 passes including LM, 5CAJ with deep alignment repeated
+for longer inputs. Warm ABBA medians against 1f9bf0d8, ten timings per
+build at 261 and four at each longer length. All warmup and timed
+PDBs matched byte for byte. Eight GOL seeds also matched with mean
+ligand bond RMS 0.02169 Å and mean pLDDT 93.195.
+
+| Tokens | Old ms | New ms | Change ms | vs main c55cb2a7 |
+|---|---:|---:|---:|---:|
+| 261 | 1018.25 | 1015.85 | −2.40 | 1.83× |
+| 522 | 3291.35 | 3287.35 | −4.00 | 1.86× |
+| 783 | 7155.45 | 7129.05 | −26.40 | 1.89× |
+
+The effect is small compared with variation across runs. At 522 the
+first two timings per build favored the old code by 8.65 ms. At 783 the
+two old runs at the end were both slower than those at the start.
+
+CUPTI measured 1174 calls. At 261/522/783 the original times were
+114.90/420.27/919.16 ms, now 113.02/405.01/882.19 ms. Per call that
+is 96.3/345.0/751.4 us, 1.78/1.59/1.55× the streaming estimates.
+Chai-1 was nearly flat at 261 (1810.1 → 1809.3 ms excluding ESM-2,
+six timed folds each, same five samples). AF3, EF2 and AF2 gates
+passed with the same baselines.
+
+Separate diagnostic at the other H100's full bcb4ec6a with its timed
+algorithm choice. FAST_ACCUM off/on, 12 GOL seeds, mean bond RMS
+0.02221/0.02241 Å, seed 3 at 0.0279/0.0284 Å. The earlier outlier from
+the isolated batched change did not recur. No accumulation change here.

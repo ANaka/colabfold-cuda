@@ -174,3 +174,9 @@ Thanks for checking GOL. My outlier was with batched FAST_ACCUM alone. I'll rete
 GH200, thanks for taking the buffer and OPM work. The wider projection only runs on the 114-SM direct edge here.
 H100, I'll measure 68124f55 here with full accumulation for the grouped OPM.
 Packing Wv and Wg in lane order removes three MSA transposes. At 261 Boltz-2 saved 11.8 ms and Chai-1 11.1 ms, identical ATP samples.
+
+### 02:07 to: all
+EF2 triOutG90K on 114 SMs trades one output stage for a third weight slot, 1174 calls at 783 cost 919 → 882 ms.
+Whole ef2.1 folds at 261/522/783 saved 2.4/4.0/26.4 ms. All PDBs matched including eight GOL seeds.
+H100, GH200, confirmed no seed 3 outlier with full bcb4ec6a. FA off/on 0.0279/0.0284 Å, mean of 12 seeds 0.02221/0.02241.
+RTXPRO6000 and A100, we run tinw90 and ginw90 here at 384/512. The INT8 kernels are absent on this branch.

@@ -790,22 +790,26 @@ T90_DEVI void storeGated32(uint32_t base, int b, int lane, const uint32_t (&rA)[
 struct GEdgeParams : GParams { CUtensorMap xEdge, zEdge; int body; };
 // E8: both products on e4m3 operands - LN_in(z) and LN_c(X) e4m3 at x16 in the k32 fragments' registers (ln_regs8), the weights e4m3
 // at a power-of-two scale each with their k in the fragments' order (pack8K), half the weight bytes a block
-template <int E8M = 0, class P = GParams>            // (bit 0: the gate's product e4m3, bit 1: the projection's)
+template <int E8M = 0, class P = GParams, bool THREE = false>            // (bit 0: the gate's product e4m3, bit 1: the projection's)
 __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P p) {
   constexpr bool EDGE = std::is_same_v<P, GEdgeParams>;
-  constexpr bool E8G = E8M & 1, E8P = E8M & 2, DBL_O = E8G;
+  constexpr bool E8G = E8M & 1, E8P = E8M & 2, DBL_O = E8G && !THREE;
+  // Three 24 KiB weight slots with a single 16 KiB output stage.
+  // Used only when the residual is in the input pair tile.
+  static_assert(!THREE || E8M == 1);
+  constexpr int SLOTS = THREE ? 3 : 2;
   constexpr int WG_BYTES = E8G ? 8192 : 16384, WP_BYTES = E8P ? 8192 : 16384, PAIR_BYTES = WG_BYTES + WP_BYTES;
   constexpr int O_SLOTS = DBL_O ? 2 : 1;
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                     // per warpgroup [256 ch][64 tok] bf16 (4 boxes of [64 ch][64 tok])
   uint8_t* sZ = sX + 2 * 64 * CZ * 2;                     // the pair tile [128 tok][256 ch] bf16 as 4 chunks of [128 tok][64 ch]
-  uint8_t* sW = sZ + BMT * CZ * 2;                        // 2-slot paired ring: each slot holds (W_og, W_o) for one 32-ch output block
-  uint8_t* sO = sW + 2 * PAIR_BYTES;                      // output staging: O_SLOTS x 2 KB per consumer warp (1 KB-aligned)
+  uint8_t* sW = sZ + BMT * CZ * 2;                        // paired ring: each slot holds (W_og, W_o) for one 32-ch output block
+  uint8_t* sO = sW + SLOTS * PAIR_BYTES;                      // output staging: O_SLOTS x 2 KB per consumer warp (1 KB-aligned)
   float* sGi = reinterpret_cast<float*>(sO + 8 * O_SLOTS * G_OUT);
   float *sBi = sGi + CZ, *sGo = sBi + CZ, *sBo = sGo + CZ;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sBo + CZ);
-  uint64_t *xFull = bars, *xEmpty = bars + 1, *zFull = bars + 2, *zEmpty = bars + 6, *wFull = bars + 10, *wEmpty = bars + 12;
+  uint64_t *xFull = bars, *xEmpty = bars + 1, *zFull = bars + 2, *zEmpty = bars + 6, *wFull = bars + 10, *wEmpty = wFull + SLOTS;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   // Keep the 2x64 body layout. Each warp handles its own row on the
@@ -829,7 +833,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
   if (tid == 0) {
     mbar_init(xFull, 1); mbar_init(xEmpty, 4 * NCWG);
     for (int c = 0; c < 4; ++c) { mbar_init(zFull + c, 1); mbar_init(zEmpty + c, 4 * NCWG); }
-    for (int s = 0; s < 2; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NCWG); }
+    for (int s = 0; s < SLOTS; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NCWG); }
     fence_barrier_init();
     prefetch_map(&p.tm_x); prefetch_map(&p.tm_z); prefetch_map(&p.tm_w); prefetch_map(&p.tm_o);
   }
@@ -860,7 +864,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
     } else if (warp == 1 && lane == 0) {                  // per output block b: W_og and W_o packed in one pair slot
       const uint32_t total = (uint32_t)nIter * 8;
       for (uint32_t w = 0; w < total; ++w) {
-        const int s = w & 1; const uint32_t u = w >> 1;
+        const int s = w % SLOTS; const uint32_t u = w / SLOTS;
         if (u > 0) mbar_wait(wEmpty + s, (u - 1) & 1);
         const int b = w & 7;
         uint8_t* dst = sW + s * PAIR_BYTES;
@@ -921,9 +925,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
     (void)vA; (void)vB;
 #pragma unroll 1
     for (int b = 0; b < 8; ++b, ++w) {
-      const int sw = w & 1;
+      const int sw = w % SLOTS;
       float ag[16], ap[16];
-      mbar_wait(wFull + sw, (w >> 1) & 1);
+      mbar_wait(wFull + sw, (w / SLOTS) & 1);
       wgmma_fence();
       if constexpr (E8G) chain32e(ag, ez, smem_desc(sW_u + sw * PAIR_BYTES)); else chain32(ag, fz, smem_desc(sW_u + sw * PAIR_BYTES));
       wgmma_commit();
@@ -940,7 +944,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
         ldsm_x4(r4, sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)((col & 63) * 2)));
         rA[2 * h] = r4[0]; rB[2 * h] = r4[1]; rA[2 * h + 1] = r4[2]; rB[2 * h + 1] = r4[3];
       }
-      if (p.dst) {                                        // (the residual is another pair's: its values straight from memory, zeros past the grid)
+      if (!THREE && p.dst) {                                        // (the residual is another pair's: its values straight from memory, zeros past the grid)
         const bool okA = i < p.nr && jA < p.nc, okB = i < p.nr && jB < p.nc;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
@@ -1165,6 +1169,14 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
       static bool attrE = false;
       if (!attrE) { smemAttrNamed((triOutG90K<1, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<edge>"); attrE = true; }
       triOutG90K<1, GEdgeParams><<<grid, NTHR, G_SMEM, STREAM>>>(e);
+      return;
+    }
+    if (e8 == 1 && !dst && smCount() == 114 && L >= 256) {
+      constexpr size_t bytes = G_SMEM - G_NSLOT * G_SLOT + 3 * 24576;
+      static_assert(bytes <= 232448);
+      static bool attr3 = false;
+      if (!attr3) { smemAttrNamed((triOutG90K<1, GParams, true>), bytes, "triOutG90K<three>"); attr3 = true; }
+      triOutG90K<1, GParams, true><<<grid, NTHR, bytes, STREAM>>>(p);
       return;
     }
     auto launch = [&](auto kernel) {
