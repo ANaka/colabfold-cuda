@@ -569,11 +569,16 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
     fence_barrier_init();
+    // the weights first - they do not depend on the previous kernel, so a programmatic launch asks for them before its wait
+#pragma unroll
+    for (int s = 0; s < ST; ++s)
+      if (s < nch) { mbar_expect(bars + s, SB); tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0); }
+  }
+  PDL_WAIT(); PDL_TRIGGER();
+  if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
       if (s < nch) {
-        mbar_expect(bars + s, SB);
-        tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
         if constexpr (BM <= 136) {
           tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
         } else {
@@ -685,7 +690,6 @@ template <int NW, int BM, int ST, int CTA_SM>
 __global__ void __launch_bounds__(128 * NW, CTA_SM)
 f16CtK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  PDL_WAIT(); PDL_TRIGGER();
   extern __shared__ __align__(1024) uint8_t sm[];
   f16CtPhase<NW, BM, ST>(sm, p, blockIdx.x * (64 * NW), blockIdx.y * BM);
 #endif

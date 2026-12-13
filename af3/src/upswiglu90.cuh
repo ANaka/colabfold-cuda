@@ -496,7 +496,7 @@ template <int BN, int ST>
 __global__ void __launch_bounds__(256, 2)
 upSwigluF16Pers1K(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  PDL_WAIT(); PDL_TRIGGER();
+  PDL_TRIGGER();
   constexpr int BM = 64, BK = 64, PARTS = (BN == 192 ? 3 : 2), HALF = BN / PARTS;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB, O_WG = 64 * HALF * 2;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -520,6 +520,14 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
   if (wg == 0) {
     setmaxnreg_dec<24>();
     if (tid == 0) {
+      // the first tile's first stages: the weights asked for BEFORE the programmatic wait (they do not depend on the previous
+      // kernel), its activations after it
+      const int pre = nIter > 0 ? (nch < ST ? nch : ST) : 0;
+      for (int ch = 0; ch < pre; ++ch) {
+        mbar_expect(full + ch, SB);
+        tma_load_2d(sB + ch * BB, &p.tmW, full + ch, ch * BK, ((int)blockIdx.x / p.mTiles) * BN);
+      }
+      PDL_WAIT();
       uint32_t st = 0;
       for (int it = 0; it < nIter; ++it) {
         const int tile = (int)blockIdx.x + it * (int)gridDim.x;
@@ -527,15 +535,17 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
         const int m0 = mt * BM, n0 = nt * BN;
         for (int ch = 0; ch < nch; ++ch, ++st) {
           const int s = st % ST; const uint32_t u = st / ST;
+          if (it == 0 && ch < pre) { tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0); continue; }
           if (u > 0) mbar_wait(empty + s, (u - 1) & 1);
           mbar_expect(full + s, SB);
           tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0);
           tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
         }
       }
-    }
+    } else PDL_WAIT();
     return;
   }
+  PDL_WAIT();
 
   setmaxnreg_inc<200>();
   const bool elect = (wiw == 0 && lane == 0);
