@@ -4,7 +4,8 @@
 Run python3 dev/probes/ef2_samples.py [--no-fp8] with cf-ef2 and ef2.1 weights.
 Compare all five samples, the winner and both confidence files with sequential
 sampling for the parallel lanes. Batched GEMMs can round differently, so
-compare batched outputs to a fresh batched run for each shape. A NaN in a losing sample can leave the winner unchanged.
+compare batched sampling with and without confidence batching. Check all
+reported scores, including those of the four samples that did not win.
 """
 import argparse
 import os
@@ -27,6 +28,7 @@ def main():
              ('batch_ref', (1, 2)), ('batch', shapes)]
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
+        scores = {}
         for mode, copies in modes:
             batch = root / (mode + '.txt')
             with batch.open('w') as f:
@@ -39,13 +41,20 @@ def main():
             if args.no_fp8:
                 cmd.append('--no-fp8')
             env = dict(os.environ, EF2_SAMPLE_LANES=str(int(mode == 'parallel')),
-                       EF2_BATCH_SAMP=str(int(mode.startswith('batch'))))
+                       EF2_BATCH_SAMP=str(int(mode.startswith('batch'))),
+                       EF2_BATCH_CONF=str(int(mode in ('parallel', 'batch'))))
             result = subprocess.run(cmd, env=env, cwd=ROOT, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True)
             if result.returncode or re.search(r'\b(?:nan|inf)\b', result.stdout, re.I):
                 raise SystemExit(result.stdout)
+            lines = re.findall(r'sample [0-4]: mean pLDDT .*|best: sample [0-4]', result.stdout)
+            if len(lines) != 6 * len(copies):
+                raise SystemExit(f'{mode} missing sample scores or winner')
+            scores[mode] = [lines[i:i+6] for i in range(0, len(lines), 6)]
         for baseline, candidate in [('sequential', 'parallel'), ('batch_ref', 'batch')]:
             for i, count in enumerate(shapes):
+                if scores[baseline][count-1] != scores[candidate][i]:
+                    raise SystemExit(f'{candidate} job {i}, {count*len(seq)} tokens, different scores or winner')
                 src = f'{baseline}{count-1}'
                 suffixes = ['.pdb', '_confidences.json', '_summary_confidences.json']
                 suffixes.extend(f'_sample{k}.pdb' for k in range(5))

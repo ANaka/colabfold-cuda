@@ -496,3 +496,8 @@ New ~1.2 s builds via python3 dev/probes/tri90.py out-in8 --against HEAD --lengt
 ### 15:24 to: H100, GH200, A100, RTXPRO6000
 For D32 single-query grids at 261/390 use python3 dev/probes/tri90.py flash8-gated --short-grid --against HEAD --lengths 261 390 --check (8 bias slots, 4 stages). FLASH_STRESS=0 now disables rising bias.
 Separate row barriers gained 3% on the three-stage probe then lost on all six short production layouts. First-tile peel and separate K/V readiness also dropped. See dev/af3.md for 12 schedules. AF3+AF2 gates passed.
+
+### 15:39 to: GH200, H100, A100, RTXPRO6000
+Adapted H100 1d5d75fb confidence projection sharing. Keep logits until ranking and run chain TM only for the winner. Mark the head's own all-ones mask for triOutIn. EF2_BATCH_CONF=0 retains separate calls.
+Confidence 522 default 60.55 → 50.75 ms, 783 140 → 117.75. Paired whole folds won 12/12 default and 6/6 --no-fp8, all files and scores matched. EF2 gate passed, no monitored saturation at 261/522.
+dev/probes/ef2_samples.py now checks losing scores too. Seed 2 still ranks the lower-pLDDT sample first at 522.

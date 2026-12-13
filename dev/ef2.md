@@ -3257,3 +3257,66 @@ Keep independent stores. Sharing adds synchronization and the
 best load-only result at 522 still costs 1.90× the HBM floor.
 No model change or whole-fold speedup claimed. Use the out-in8 and
 input8-unsplit probes in dev/probes/tri90.md to test successors.
+
+### H100A, 2026-12-13, share the confidence projection and rank before chain scoring
+
+Adapted the idea of H100 commit 1d5d75fb. The ordinary and batched
+heads use the same code. The projected pair up to the distance
+embedding depends on the trunk and the input singles alone. Compute
+it once in the trunk allocation. Each sample still adds its own
+distance embedding into a separate residual and runs all four blocks,
+atom scoring, PAE and global pTM/ipTM. The ranking formula and tie
+order are unchanged. Only the winner needs chain-level TM and a
+host PAE matrix for JSON. Preserve device logits through ranking so
+that the extra chain softmax and reductions run once.
+
+A room check includes all samples' logits, PAE, rows and atom outputs,
+plus the working pair and BF16 stack. At 522 tokens the five sets of
+64-bin FP32 logits take 349 MB. These buffers have dedicated scratch
+names because cf. slots can be overwritten by the next sample's
+triangle blocks. A short-of-memory job, a parked or BF16 trunk pair,
+a single sample or EF2_BATCH_CONF=0 retains separate confidence calls.
+
+At 522 the baseline profile spent 2.38 ms on five confZNorm256K calls,
+3.11 ms on the associated 20 TF32 projections across the head,
+0.74 ms on 25 outer-product chunks and 1.17 ms on five interface
+softmaxes. Each normalization reads and writes at least 279 MB per
+direction. At 1.949/1.986 TB/s that costs at least 284 µs per call,
+versus 476 µs measured (1.68×). Removing four identical rounds saves
+at least 2.23 GB of pair traffic in normalization alone. A first version
+reduced confidence from 59.60 to 51.45 ms in two paired warm calls.
+The final version also marks the head's own freshly filled all-ones
+mask for the existing Hopper triangle path, restoring the old pointer
+on exit. Each sample still invalidates the padding cache.
+
+The final 522 profile shows one confZNorm256K, five outer-product
+chunks, five distance embeddings, five paeK calls and one
+tmInterfaceK. Twenty fused outgoing/incoming triangle launches
+replace the twenty outgoing and twenty incoming input/output
+boundaries. The confidence head took 50.1 ms in that profile.
+
+Measured against de2f0f48, one aligned 5CAJ A complex per call,
+21 trunk passes and five samples of 134 steps. Both servers warmed
+in ABBA order. Two further ABBA groups for default and one for
+--no-fp8. The forward timer sums the six device stages including
+the language model. Times are medians in ms. Paired savings use
+corresponding calls and can include variation outside confidence.
+
+| Tokens | Mode | Confidence | Forward | Paired forward saving | Wins |
+|---:|---|---:|---:|---:|---:|
+| 261 | Default | 17.40 → 14.20 | 1024.25 → 1020.75 | 3.65 | 4/4 |
+| 522 | Default | 60.55 → 50.75 | 3262.50 → 3247.10 | 18.85 | 4/4 |
+| 783 | Default | 140.00 → 117.75 | 7020.60 → 6994.95 | 25.10 | 4/4 |
+| 261 | --no-fp8 | 23.25 → 20.10 | 1509.50 → 1508.20 | 1.30 | 2/2 |
+| 522 | --no-fp8 | 88.55 → 77.50 | 5044.05 → 5032.00 | 12.05 | 2/2 |
+| 783 | --no-fp8 | 204.35 → 183.75 | 11399.10 → 11375.35 | 23.75 | 2/2 |
+
+All 432 comparisons to the first warmup in each series matched
+byte for byte. All printed sample scores and winners agreed.
+dev/probes/ef2_samples.py also passed in both modes with alternating
+261/522 inputs and the separate-call reference. The EF2 gate
+passed without a baseline update. LF_E8_SAT=1 on 261 and 522,
+seeds 42 and 2, showed zero ceiling hits in default mode. Seed 42
+with --no-fp8 reached no monitored FP8 site. Seed 2 at 522 still
+selects sample 1, the earlier ranking outlier. Its scores and all
+eight files matched the preceding build. No new approximation.
