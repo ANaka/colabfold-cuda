@@ -1,4 +1,4 @@
-// Hopper MSA outer product input. Fuse LayerNorm, projection, masking and the FP8 split.
+// Hopper MSA outer product input. Fuse LayerNorm, projection, masking and the output split.
 #pragma once
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -82,18 +82,21 @@ __global__ void packOpmW128x64K(const float* __restrict__ W, half* __restrict__ 
 }
 
 // Persistent 2-WG CTA with Wproj (16 KB) resident in SMEM.
-// Each WG processes 64 sequences (s0..s0+63) at one token t -> coalesced 256B reads of m & 16B stores of a8/b8.
+// FP8 transposes 64 sequences at one token. FP16 keeps the original row order,
+// so each warpgroup can process 64 contiguous rows with T=1.
+template <typename Out>
 __global__ void __launch_bounds__(256, 2)
 opmIn90Ef2K(const __nv_bfloat16* __restrict__ m, const float* __restrict__ gamma, const float* __restrict__ beta,
             const float* __restrict__ mask, const half* __restrict__ Wsw,
-            uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, int S, int T, float opmSc) {
+            Out* __restrict__ a, Out* __restrict__ b, int S, int T, float opmSc) {
 #if LF_EF2_OPMIN90
-  // SMEM: sW (16 KB) + 2 * sX (32 KB) + 2 * sOut (2 * 64 * 80 = 10240 B) + sG/sB (1024 B) = 60,416 B
+  constexpr bool f16 = sizeof(Out) == 2;
+  constexpr int stage = f16 ? 64 * 72 * 2 : 64 * 80;
   extern __shared__ __align__(128) uint8_t sm[];
   uint8_t* sW   = sm;
   uint8_t* sX   = sW + 16384;
   uint8_t* sOut = sX + 32768;
-  float* sG     = reinterpret_cast<float*>(sOut + 10240);
+  float* sG     = reinterpret_cast<float*>(sOut + 2 * stage);
   float* sB     = sG + 128;
 
   const int tid = threadIdx.x, wg = tid >> 7, ltid = tid & 127, wiw = ltid >> 5, lane = ltid & 31;
@@ -106,7 +109,7 @@ opmIn90Ef2K(const __nv_bfloat16* __restrict__ m, const float* __restrict__ gamma
   __syncthreads();
 
   uint8_t* myX   = sX + wg * 16384;
-  uint8_t* myOut = sOut + wg * 5120;
+  Out* myOut = reinterpret_cast<Out*>(sOut + wg * stage);
   const uint32_t x0U = smem_u32(myX), x1U = x0U + 8192u;
   const uint32_t w0U = smem_u32(sW),  w1U = w0U + 8192u;
 
@@ -193,24 +196,40 @@ opmIn90Ef2K(const __nv_bfloat16* __restrict__ m, const float* __restrict__ gamma
     const float m0 = ok0 ? __ldg(mask + (size_t)(s0 + r0) * T + t) * opmSc : 0.f;
     const float m1 = ok1 ? __ldg(mask + (size_t)(s0 + r1) * T + t) * opmSc : 0.f;
     wgmma_wait0();
-    // Preserve the projection's FP16 rounding before the FP8 split.
+    // Preserve the projection's FP16 rounding before the output split.
 #pragma unroll
     for (int i = 0; i < 32; ++i) acc[i] = __half2float(__float2half_rn(acc[i]));
 
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
       const int c0 = k * 8 + tig * 2;
-      const uint16_t p0 = pack_e4m3x2(acc[4 * k + 0] * m0, acc[4 * k + 1] * m0);
-      const uint16_t p1 = pack_e4m3x2(acc[4 * k + 2] * m1, acc[4 * k + 3] * m1);
-      myOut[(c0 + 0) * 80 + r0] = p0 & 0xffu; myOut[(c0 + 1) * 80 + r0] = p0 >> 8;
-      myOut[(c0 + 0) * 80 + r1] = p1 & 0xffu; myOut[(c0 + 1) * 80 + r1] = p1 >> 8;
+      if constexpr (f16) {
+        *reinterpret_cast<uint32_t*>(myOut + r0 * 72 + c0) = pack_h2(acc[4 * k] * m0, acc[4 * k + 1] * m0);
+        *reinterpret_cast<uint32_t*>(myOut + r1 * 72 + c0) = pack_h2(acc[4 * k + 2] * m1, acc[4 * k + 3] * m1);
+      } else {
+        const uint16_t p0 = pack_e4m3x2(acc[4 * k + 0] * m0, acc[4 * k + 1] * m0);
+        const uint16_t p1 = pack_e4m3x2(acc[4 * k + 2] * m1, acc[4 * k + 3] * m1);
+        myOut[(c0 + 0) * 80 + r0] = p0 & 0xffu; myOut[(c0 + 1) * 80 + r0] = p0 >> 8;
+        myOut[(c0 + 0) * 80 + r1] = p1 & 0xffu; myOut[(c0 + 1) * 80 + r1] = p1 >> 8;
+      }
     }
     named_bar_sync(1 + wg, 128);
 
-    if (s0 + qOut * 16 < S) {
+    if constexpr (f16) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int row = h * 32 + cOut;
+        if (s0 + row < S) {
+          const size_t dst = (size_t)(s0 + row) * 32 + qOut * 8;
+          const half* src = myOut + row * 72 + qOut * 8;
+          *reinterpret_cast<uint4*>(a + dst) = *reinterpret_cast<const uint4*>(src);
+          *reinterpret_cast<uint4*>(b + dst) = *reinterpret_cast<const uint4*>(src + 32);
+        }
+      }
+    } else if (s0 + qOut * 16 < S) {
       const size_t dstOff = (size_t)(t * 32 + cOut) * S + s0 + qOut * 16;
-      *reinterpret_cast<uint4*>(a8 + dstOff) = *reinterpret_cast<const uint4*>(myOut + cOut * 80 + qOut * 16);
-      *reinterpret_cast<uint4*>(b8 + dstOff) = *reinterpret_cast<const uint4*>(myOut + (cOut + 32) * 80 + qOut * 16);
+      *reinterpret_cast<uint4*>(a + dstOff) = *reinterpret_cast<const uint4*>(myOut + cOut * 80 + qOut * 16);
+      *reinterpret_cast<uint4*>(b + dstOff) = *reinterpret_cast<const uint4*>(myOut + (cOut + 32) * 80 + qOut * 16);
     }
     named_bar_sync(1 + wg, 128);
   }
@@ -222,26 +241,34 @@ inline bool opmInEnabled(int S, int T, int Cm, int Hh, bool m16) {
   return on && tri90::smCount() == 114 && m16 && Cm == 128 && Hh == 32 && (S & 15) == 0 && S >= 32 && T >= 16;
 }
 
+template <typename Out>
 inline void runOpmIn(const __nv_bfloat16* m, const float* gamma, const float* beta, const float* mask,
-                     const float* Wproj, uint8_t* a8, uint8_t* b8, int S, int T, float opmSc) {
-  static std::map<const float*, half*> cache;
-  static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+                     const float* Wproj, Out* a, Out* b, int S, int T, float opmSc) {
+  static LF_TLS std::map<const float*, half*> cache;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
   (void)hook;
   half*& wsw = cache[Wproj];
   if (!wsw) {
     wsw = wpool<half>(128 * 64);
     packOpmW128x64K<<<1, 64, 0, STREAM>>>(Wproj, wsw);
   }
-  constexpr int smem = 16384 + 32768 + 10240 + 1024;
+  constexpr bool f16 = sizeof(Out) == 2;
+  if constexpr (f16) { S *= T; T = 1; }
+  constexpr int smem = 16384 + 32768 + (f16 ? 2 * 64 * 72 * 2 : 10240) + 1024;
   static LF_TLS bool attr = false;
   if (!attr) {
-    CK(cudaFuncSetAttribute(opmIn90Ef2K, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute(opmIn90Ef2K<Out>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     attr = true;
   }
   const int sm = tri90::smCount();
   const int totalTiles = T * ((S + 63) >> 6);
-  const int grid = std::min((totalTiles + 1) >> 1, sm * 2);
-  opmIn90Ef2K<<<(unsigned)grid, 256, smem, STREAM>>>(m, gamma, beta, mask, wsw, a8, b8, S, T, opmSc);
+  const int grid = std::min((totalTiles + 1) >> 1, sm * (f16 ? 3 : 2));
+  opmIn90Ef2K<Out><<<(unsigned)grid, 256, smem, STREAM>>>(m, gamma, beta, mask, wsw, a, b, S, T, opmSc);
+}
+
+inline bool opmInEnabled16(int S, int T, int Cm, int Hh, bool m16) {
+  static const bool on = hopperKernels() && !(getenv("EF2_OPMIN90_F16") && !atoi(getenv("EF2_OPMIN90_F16")));
+  return on && tri90::smCount() == 114 && !fp8TriHopper() && m16 && Cm == 128 && Hh == 32 && S >= 32 && T >= 16;
 }
 
 }  // namespace opmin90

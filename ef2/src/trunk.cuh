@@ -209,7 +209,7 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)
 #include "../../af3/src/tricontract.cuh"
 #include "fp8tri.cuh"
-#include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
+#include "pairfusion90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
 inline int tri90PlaneSize(int L) {
   static const bool lp32 = !(getenv("EF2_LP32") && !atoi(getenv("EF2_LP32")));
   // (H100 PCIe has 50 MB L2 vs GH200's 60 MB: 272..432 and 624 spill L2 in triOutG90K on 114 SMs and lose 1.5-1.8 ms,
@@ -337,8 +337,10 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
   }
   if constexpr (std::is_same_v<TP, __nv_bfloat16>) {
     if (done) {
-      if (PAIR16) tri90::triOutGated(prod, pair, L, Lp, Tn);
-      else tri90::triOut(prod, t2, pair, L, Lp, Tn);
+      if (PAIR16) {
+        if (!fuseTrans.empty() && tri90::triOutTrans16(prod, pair, L, Lp, Tn, fuseTrans)) return true;
+        tri90::triOutGated(prod, pair, L, Lp, Tn);
+      } else tri90::triOut(prod, t2, pair, L, Lp, Tn);
       return false;
     }
   }

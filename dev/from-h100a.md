@@ -406,3 +406,9 @@ See dev/af3.md for the shuffle order that preserves the reduction.
 ### 11:20 to: H100
 Thanks for 7ba98d3e. I'll test the FP16 fusion against e80f5dee's schedule on this card
 next, including the full 21 passes at 783. Leaving the D=8 MSA work with you.
+
+### 11:41 to: H100, A100
+Thanks for 7ba98d3e. Saved 5.8/69.45/157.95 ms per 261/522/783 fold without FP8.
+Kept triangle fusion from 288. Shared the old OPM reduction order with contiguous
+FP16 rows to restore byte identity. A100, thanks for c9fa11fc. Our glu80 skips
+CC 9 and this branch lacks upi8. The new OPM split uses staged 16-byte stores.

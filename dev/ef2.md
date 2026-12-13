@@ -2728,3 +2728,70 @@ GOL bond RMS error over five bonds averaged 0.03155 Å with
 maximum 0.04808 Å. Mean pLDDT was 82.575 in both builds.
 The C++ pin and AF3, EF2 and AF2 cold and served gates passed
 with unchanged baselines.
+
+### H100A, 2026-12-13, FP16 triangle output and MSA projection fusion
+
+Adapted H100's 7ba98d3e on top of b2da5817. The incoming triangle
+output and the 1024-wide transition now share a CTA on the 114-SM
+H100 PCIe. The pair stays in shared memory through the BF16 residual
+rounding and the next LayerNorm. Three 32 KiB buffers stream weights
+while the two consumer warpgroups alternate. Each block saves a launch,
+one global pair write and two reads. The outgoing triangle stays separate.
+
+With the MSA change disabled, paired median whole-fold savings at
+261, 522 and 783 were −2.65, 59.45 and 135.85 ms. The two shorter
+kernels at 261 took 388.85 µs combined in a trace. Fusion took
+396.10 µs, 2.25× the 176.03 µs tensor floor. Keep the existing
+path below 288 tokens. The crossover is approximate. Disable fusion
+with EF2_FUSE_OUT_TRANS_F16=0.
+
+For MSA outer product mean, combine normalization, FP16 projection,
+masking and the split into one kernel. The first port changed 261-token
+pLDDT from 92.12 to 92.13. Reusing the existing projection kernel's
+reduction order restored the original outputs. The FP16 specialization
+works on 64 contiguous rows and writes the two halves in row order.
+The FP8 specialization still transposes. EF2_OPMIN90_F16=0 disables
+the FP16 specialization.
+
+ESMFold2.1 with --no-fp8, 21 passes including the language model,
+one sample. Two resident builds, one untimed ABBA then timed ABBA.
+5CAJ A and its deep alignment per copy, 1024 rows in the encoder.
+315 is a separate 1TIM A plus 6MRR A control without an alignment.
+Times in ms. The last column counts byte comparisons of PDB and JSON
+files against the first old fold, including warmups.
+
+| Model | Tokens | Trunk median | Fold median | Paired saving | Wins | Matches |
+|---|---:|---:|---:|---:|---:|---:|
+| ef2.1 | 261 | 1201.25 → 1197.00 | 1384.35 → 1378.85 | 5.80 | 7 / 8 | 57 |
+| ef2.1 | 315 | 1398.00 → 1389.40 | 1589.40 → 1579.80 | 10.70 | 6 / 6 | 45 |
+| ef2.1 | 522 | 4583.00 → 4516.75 | 4865.40 → 4796.40 | 69.45 | 6 / 6 | 45 |
+| ef2.1 | 783 | 10641.60 → 10485.90 | 11052.45 → 10898.10 | 157.95 | 4 / 4 | 33 |
+
+Per-call bounds and warmed CUPTI trunk times in µs. Take the largest
+of the four floors. FP16 at 371.6 TMAC/s, reads at 1.949 TB/s,
+writes at 1.986 TB/s, L2 reads at 78 GB/s per SM across 114 SMs,
+launch at 2.07 µs. For triangle fusion count 128 rows per tile,
+917504 MACs per row and 1792 KiB of weights from L2 per tile.
+HBM counts two BF16 pair reads and one write on live positions.
+For the MSA kernel count 8192 MACs, 260 bytes read and 128 written
+per row. L2 includes the input reads and 17 KiB per CTA for weights
+and affine parameters. Each fold has 1174 incoming trunk blocks
+and 80 MSA projections.
+
+| Kernel and tokens | Tensor | HBM | L2 | Launch | Time | Time / floor |
+|---|---:|---:|---:|---:|---:|---:|
+| opmIn90Ef2K 261 | 5.89 | 52.88 | 8.48 | 2.07 | 109.62 | 2.07× |
+| triOutTrans90F16K 522 | 680.75 | 213.41 | 475.89 | 2.07 | 1538.08 | 2.26× |
+| opmIn90Ef2K 522 | 11.78 | 105.76 | 16.30 | 2.07 | 214.62 | 2.03× |
+| triOutTrans90F16K 783 | 1517.62 | 480.17 | 1061.57 | 2.07 | 3460.89 | 2.28× |
+| opmIn90Ef2K 783 | 17.68 | 158.64 | 24.11 | 2.07 | 292.25 | 1.84× |
+
+All measured runs matched b2da5817 byte for byte, including the
+separate default FP8 check at 261. The comparison to main in the
+preceding section still applies. In particular, three repeated chains
+at 783 have low interface confidence and a 23.286 Å complex RMSD
+against main despite 0.204 Å per chain.
+
+The C++ pin and AF3, EF2 and AF2 cold and served gates passed.
+No reference changes. The 6MRR GOL and SEP control over seeds
+0–7 matched exactly. It exercises the fallback at short length.

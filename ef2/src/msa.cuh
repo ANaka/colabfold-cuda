@@ -291,6 +291,9 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
     b8 = scratch<uint8_t>("msa.opmb8", rows * Hh);
     opmin90::runOpmIn(reinterpret_cast<const __nv_bfloat16*>(m), F(Bn + "normScale"), F(Bn + "normOffset"),
                       mask, F(Bn + "projection"), a8, b8, S, T, OPM8_SC);
+  } else if (!useOpm8 && f16 && opmin90::opmInEnabled16(S, T, Cm, Hh, m16)) {
+    opmin90::runOpmIn(reinterpret_cast<const __nv_bfloat16*>(m), F(Bn + "normScale"), F(Bn + "normOffset"),
+                      mask, F(Bn + "projection"), a, b, S, T, 1.f);
   } else if (f16) {
     half* lnh = scratch<half>("msa.lnh", rows * Cm);
     if (m16 && Cm == 128)
