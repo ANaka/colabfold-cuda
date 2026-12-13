@@ -1,0 +1,129 @@
+// H100 AF3 diffusion projection probe, microseconds per call.
+// nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/dg
+// for shape in '768 768' '768 1536' '3072 768'; do /tmp/dg 1312 $shape; done
+// M = round_up(5 * tokens, 16). Labels give warpgroups x rows and pipeline stages.
+// Floors use the local 114-SM F16 MAC and HBM rates, excluding launch time.
+// Each arm must match cuBLAS bytes before capture. Exit 1 flags any difference.
+#include <cuda.h>
+#include <cuda_fp16.h>
+#include <cublas_v2.h>
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
+#include <vector>
+#include <random>
+#include <cstring>
+#define CK(op)                                                               \
+  do {                                                                       \
+    cudaError_t status = (op);                                               \
+    if (status) {                                                            \
+      fprintf(stderr, "line %d %s\n", __LINE__, cudaGetErrorString(status)); \
+      exit(2);                                                               \
+    }                                                                        \
+  } while (0)
+#define CB(op)                                       \
+  do {                                               \
+    if ((op) != CUBLAS_STATUS_SUCCESS) {             \
+      fprintf(stderr, "cublas line %d\n", __LINE__); \
+      exit(2);                                       \
+    }                                                \
+  } while (0)
+namespace tc5a {
+inline auto encoder() { return cuTensorMapEncodeTiled; }
+}  // namespace tc5a
+static cudaStream_t STREAM;
+static bool hopperKernels() { return true; }
+static bool fp8TriHopper() { return false; }
+#define lfExit exit
+#include "../../af3/src/denoisegemm90.cuh"
+using namespace dgemm90;
+using Call = void (*)(const half*, const half*, half*, int, int, int);
+struct Arm {
+  const char* name;
+  Call run;
+  cudaGraphExec_t exec{};
+  std::vector<float> times;
+};
+static cublasHandle_t H;
+static void ref(const half* x, const half* w, half* y, int m, int n, int k) {
+  float a = 1, b = 0;
+  CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &a, w, CUDA_R_16F, n, x, CUDA_R_16F, k, &b, y, CUDA_R_16F, n,
+                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+#define ARM(a, b, c) {#a "x" #b "s" #c, launchF16Ct<a, b, c, 1>}
+int main(int argc, char** argv) {
+  if (argc != 4) {
+    fprintf(stderr, "usage: %s padded_rows out_channels in_channels\n", argv[0]);
+    return 2;
+  }
+  int M = atoi(argv[1]), N = atoi(argv[2]), K = atoi(argv[3]);
+  if (M <= 0 || M > 7200 || M % 16 || !((N == 768 && (K == 768 || K == 1536)) || (N == 3072 && K == 768))) return 2;
+  CK(cudaStreamCreate(&STREAM));
+  CB(cublasCreate(&H));
+  CB(cublasSetStream(H, STREAM));
+  std::vector<Arm> arms = {{"cublas", ref}, ARM(1, 152, 5), ARM(1, 152, 6), ARM(1, 152, 7),
+                           ARM(1, 152, 8),  ARM(2, 152, 6), ARM(1, 192, 5), ARM(3, 192, 4)};
+  // Rotate through 24 disjoint input and weight buffers as in the token blocks.
+  const int R = 24;
+  bool matched = true;
+  size_t X = size_t(M) * K, W = size_t(N) * K, Y = size_t(M) * N;
+  auto alloc = [](size_t count) {
+    half* p;
+    CK(cudaMalloc(&p, count * 2));
+    return p;
+  };
+  auto x = alloc(X * R), w = alloc(W * R), wt = alloc(W * R), y = alloc(Y);
+  std::mt19937 g(114);
+  std::vector<half> a(X), b(W), t(W), base(Y), got(Y);
+  auto rnd = [&]() { return __float2half(std::uniform_real_distribution<float>(-0.125f, 0.125f)(g)); };
+  for (auto& v : a) v = rnd();
+  for (int i = 0; i < K; ++i)
+    for (int j = 0; j < N; ++j) t[j * K + i] = b[i * N + j] = rnd();
+  for (int i = 0; i < R; ++i) {
+    CK(cudaMemcpy(x + i * X, a.data(), 2 * X, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(w + i * W, b.data(), 2 * W, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(wt + i * W, t.data(), 2 * W, cudaMemcpyHostToDevice));
+  }
+  for (auto& arm : arms) {
+    auto call = [&](int i) { arm.run(x + i * X, (arm.run == ref ? w : wt) + i * W, y, M, N, K); };
+    CK(cudaMemsetAsync(y, 0xff, Y * 2, STREAM));
+    call(0);
+    CK(cudaStreamSynchronize(STREAM));
+    CK(cudaMemcpy(got.data(), y, 2 * Y, cudaMemcpyDeviceToHost));
+    if (arm.run == ref) base = got;
+    if (memcmp(base.data(), got.data(), Y * 2)) {
+      matched = false;
+      size_t c = 0;
+      for (size_t i = 0; i < Y; ++i) c += memcmp(&base[i], &got[i], 2) != 0;
+      printf("%s mismatches=%zu/%zu\n", arm.name, c, Y);
+    }
+    cudaGraph_t graph;
+    CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeGlobal));
+    for (int i = 0; i < R; ++i) call(i);
+    CK(cudaStreamEndCapture(STREAM, &graph));
+    CK(cudaGraphInstantiate(&arm.exec, graph, 0));
+    CK(cudaGraphDestroy(graph));
+  }
+  cudaEvent_t e, f;
+  CK(cudaEventCreate(&e));
+  CK(cudaEventCreate(&f));
+  for (int r = 0; r < 17; ++r)
+    for (int j = 0; j < (int)arms.size(); ++j) {
+      auto& arm = arms[(j + r) % arms.size()];
+      CK(cudaEventRecord(e, STREAM));
+      for (int i = 0; i < 5; ++i) CK(cudaGraphLaunch(arm.exec, STREAM));
+      CK(cudaEventRecord(f, STREAM));
+      CK(cudaEventSynchronize(f));
+      float ms;
+      CK(cudaEventElapsedTime(&ms, e, f));
+      if (r >= 2) arm.times.push_back(ms * 1000 / (R * 5));
+    }
+  printf("%d %d %d tensor %.2f stream %.2f", M, N, K, (double)M * N * K / 371.6e6,
+         (X + W) * 2 / 1.949e6 + Y * 2 / 1.986e6);
+  for (auto& arm : arms) {
+    std::sort(arm.times.begin(), arm.times.end());
+    printf(" %s %.2f", arm.name, arm.times[7]);
+  }
+  puts("");
+  return matched ? 0 : 1;
+}

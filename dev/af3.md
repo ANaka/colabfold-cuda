@@ -6149,3 +6149,108 @@ Two AF3 seeds in one job (1 and 3) matched in all 34 files.
 Eight AF3 seeds with GOL at 267 matched in all 152 files.
 Ligand bond RMS error over 40 samples averaged 0.02997 Å with
 maximum 0.06474 Å. C++ pin and AF3, AF2 and EF2 gates passed.
+
+### H100A, 2026-12-13, testing OPUS fast builds
+
+Used dev/opus at bd15dadc on this branch with a private temporary
+build directory and the cached AF3 bundle. The keep list covered
+the 261-token 5CAJ A --no-fp8 fold. It kept 111 kernels and
+replaced 410 with traps in a copy. The first build took 94 s.
+For a kernel edit, use the isolated probe first, then a development
+build to check a full stage. Use the normal build for total times
+and gates. The development build's host code uses -O0.
+
+Run fastbuild.sh with NVFLAGS=--use_fast_math to match the AF3
+device math in build.sh. The OPUS script at this revision omits
+that flag by default. Its unmodified math gave seed 42 pLDDT
+95.36 and pTM 0.9493 both with and without the hand projections.
+The previous production build gave 95.38 and 0.9492.
+
+Using OPUS bench.sh with the cached local weights, the baseline
+28175e1d on this GPU took 1,368.4 ms default and 1,374.5 ms
+with --no-fp8 (median of three warm calls after one discarded call,
+11 passes, five samples and 200 steps). OPUS reports 1,413.6 ms
+on its own GPU. Keep local denominators. On b5d5b289, power.sh
+sampled 344 W and 1,519 MHz during the busy intervals, with the
+software power cap active in 218 of 220 samples.
+
+With the flag set the build took 91 s. Seed 42 returned 95.38
+and 0.9492. For seed 0, two consecutive calls matched all 38
+production PDB, JSON and CSV files byte for byte. The warm call
+took 1,128.2 ms against production's 1,097.3 ms. Trunk times were
+505.6 vs 505.4 ms and diffusion 563.4 vs 560.5 ms.
+
+### H100A, 2026-12-13, long AF3 grid attention with paired queries
+
+The profiled 522-token AF3 call on b5d5b289 spent 587 ms (20.5%)
+in grid attention and 207 ms (7.2%) in token attention. With
+--no-fp8 these were 677 ms (20.9%) and 211 ms (6.5%). For the
+longer grids, tested the 40-column value plus row-sum product
+and packed maxima with two query tiles sharing K/V on each of
+two rows. This cuts the staged traffic per key tile from 32 to
+28 KiB. Odd query tile counts still pay for one dead query tile.
+
+All 20 comparisons of the synthetic half-output grid with FP8 Q/K
+matched the current four-row kernel byte for byte. At 1,152 tokens
+the tensor, HBM and L2 estimates were 936.5, 525.1 and 1,222.6 µs
+respectively. Launch floor 2.07 µs. Four stages took 3,493 µs,
+five 3,480, six 3,523 and five grouping heads by row 3,550.
+Best 2.85× the estimated L2 floor. The six-stage 1.017× win at
+1,152 fell to 0.886× at 1,044 and 0.915× at 1,305. At 896 and
+1,152, both even query counts, no version saved over 2%. Keep
+the four-row schedule.
+
+### H100A, 2026-12-13, AF3 diffusion projections on 114 SMs
+
+Adapted the 152-row WGMMA from OPUS 2d8ce4d5. With five samples
+at 261 tokens the dense operations see 1,312 rows. The attention
+output and transition down projection can both use nine row tiles
+by twelve channel tiles, filling 108 of the 114 SMs. The old
+attention output used seven by twelve. Keep the 152-row dispatch
+to 1,217–1,368 padded rows, five samples, unsharded half inputs
+and 768 output channels. Both kernels use eight stages. The
+attention and down stage mask bits still control them separately.
+
+dev/probes/dgemm90.cu times a graph of 24 distinct input and
+weight addresses with synthetic half inputs. Median µs per call,
+15 timed batches, after two warmups. The stream estimate charges
+one read of each input and one output write. Launch floor 2.07 µs.
+
+| Projection | Tensor | Stream | cuBLAS | Old hand kernel | Trial | Trial / larger floor |
+|---|---:|---:|---:|---:|---:|---:|
+| Output | 2.08 | 2.65 | 6.84 | 6.63 | 5.91 | 2.23× |
+| Down | 4.16 | 4.29 | 10.49 | — | 10.05 | 2.34× |
+| QKV and gate | 8.33 | 7.51 | 17.74 | — | 17.67 | 2.12× |
+
+All synthetic output bytes matched cuBLAS. The QKV trial with
+three warpgroups, 192 rows and four stages tied or lost on
+repeats. Leave that projection on cuBLAS.
+
+Also tested a dedicated TMA producer warp with a second barrier
+per stage to release consumed slots. At 1,312 rows QKV took
+16.84 µs against 16.59 for cuBLAS. Allowing two outstanding
+products gave 17.67 vs 17.31. Unrolling the fixed twelve K steps
+gave 17.18 vs 16.89. Releasing once per warpgroup after a named
+barrier gave 17.00 vs 16.80, still 2.04× the tensor floor.
+The eight-stage down projection reached 9.28 vs 9.96 µs with two
+outstanding products and the output reached 5.75 µs with seven
+stages and unrolling. Kept the shared producer schedule for both
+to avoid a second implementation for the small incremental gain.
+
+Production comparison against b5d5b289, 261 tokens with MSA,
+11 passes, five samples and 200 steps. Two resident processes,
+an ABBA warmup and five timed ABBA groups in 16-bit, three
+in default mode. All 722 file comparisons matched. Times in ms.
+
+| Mode | Old total | New total | Median paired saving | Paired diffusion saving |
+|---|---:|---:|---:|---:|
+| Default | 965.00 | 964.45 | 0.65 | 0.25 |
+| --no-fp8 | 1095.30 | 1085.05 | 8.40 | 6.55 |
+
+The default path uses neither new launch. Treat its difference
+as noise. The 16-bit change saves about 0.8% of the warm call.
+
+Eight 267-token GOL seeds also matched in all 152 files.
+On the 261-token --no-fp8 call, dev/probes/ops.py resolved
+161 of 161 kernels, 59,409 launches, zero narrow instructions.
+The C++ pin and AF3, EF2 and AF2 gates passed.

@@ -1533,6 +1533,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   T* P = std::is_same_v<T, half> ? nullptr : scratch<T>("dt.P", (size_t)heads * pairs);
   // (several GPUs on a sharded pair: o shared, each rank's query rows all-gathered - sized for ten samples, the batch's most)
   const bool shardedQ = sh::DLO >= 0;
+  // Nine 152-row tiles by twelve 64-channel tiles occupy 108 of 114 SMs in one wave.
+  const bool wave152 = std::is_same_v<T, half> && !tok && !shardedQ && !ADA_RAW && NS == 5 &&
+                       C == 768 && grows > 8 * 152 && grows <= 9 * 152 &&
+                       dgemm90::stageMask() && tri90::smCount() == 114;
   if (shardedQ && (NS > 10 || !std::is_same_v<T, half>)) { fprintf(stderr, "a sharded pair's token attention: the f16 path, ten samples at most\n"); lfExit(1); }
   mg::Shared* oS = shardedQ && !tok ? &mg::shared("sh.dt.o", (std::is_same_v<T, half> ? padRows16((size_t)n * 10) : (size_t)n * 10) * Wd * sizeof(T)) : nullptr;
   T* o = oS ? (T*)oS->local : scratch<T>("dt.o", prows * Wd);
@@ -1706,7 +1710,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool oDone = false;
       if constexpr (std::is_same_v<T, half>) {
         if (!tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
-          dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows);
+          const half* w = ptc::kMajor(Wh(B + ".Transition2"), Wd, C);
+          if (wave152) dgemm90::launchF16Ct<1, 152, 8, 1>(at(o, Wd), w, at(att, C), (int)grows, C, Wd);
+          else dgemm90::runF16Out(at(o, Wd), w, at(att, C), (int)grows);
           oDone = true;
         }
       }
@@ -1781,7 +1787,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 by the SwiGLU, the
       // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
       // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
-      bool down8 = false;
+      bool downDone = false;
       if constexpr (std::is_same_v<T, half>) {
         static const bool on = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
         if (on && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
@@ -1808,12 +1814,19 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
           else
             fp8GemmTN(C, (int)grows, I, downAlpha, w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
-          down8 = true;
+          downDone = true;
         }
       }
-      if (!down8) {
+      if (!downDone) {
         if (!upSwF16Done) swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
-        linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
+        if constexpr (std::is_same_v<T, half>) {
+          if (wave152 && I == 1536 && (dgemm90::stageMask() & 2)) {
+            const half* w = ptc::kMajor(Wh(B + ".ffwTransition2"), I, C);
+            dgemm90::launchF16Ct<1, 152, 8, 1>(at(gated, I), w, at(proj, C), (int)grows, C, I);
+            downDone = true;
+          }
+        }
+        if (!downDone) linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }
     }
   }
