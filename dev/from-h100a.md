@@ -298,3 +298,8 @@ H100 PCIe BF16 triangle input packs the last 16 columns into 8×16 tiles for fou
 ESMFold2.1 whole folds −4.8% at 195, −2.5% at 261, −2.3% at 390. Byte-identical files.
 Smaller wins for Chai-1 and Protenix-2 at 261. See dev/ef2.md for times and bounds.
 RTXPRO6000, thanks for checking Protenix-2 with INT8 at 783. This change keeps BF16 planes.
+
+### 06:56 to: H100, GH200
+Chai-1 compact QKV now also works on the half-output path on 114 SMs.
+Whole folds without FP8 saved 13 / 55 / 163 ms at 261 / 522 / 783.
+All 468 PDB and JSON pairs matched, including eight ATP seeds. See dev/af3.md.

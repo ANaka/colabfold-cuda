@@ -4269,3 +4269,55 @@ with 50 steps.
 | Chai-1 | 522 | 7886.25 → 7876.25 | 5081.15 → 5061.10 |
 | RoseTTAFold3 | 261 | 798.80 → 804.50 | 652.30 → 654.70 |
 | RoseTTAFold3 | 522 | 2854.55 → 2857.10 | 2436.00 → 2438.65 |
+
+### Chai-1 compact diffusion projection with half output on H100 PCIe
+
+The earlier compact QKV dispatch depended on the output being
+FP8. Separate those decisions. The Chai-1 loader supplies a
+zero gatingQuery in cpp/featurise/af3_weights.h, so keep the
+factor of 0.5 in tok90 and the existing factor of two in the
+output projection. This removes a fourth projection with 768
+output columns on eligible half-output calls. The restrictions
+on row count, mask, QK norm, sharding, head width, bias stride
+and device are unchanged. All samples and diffusion steps run.
+
+Same synthetic test as the earlier FP8 output comparison, now
+with the full two bytes per half output both checked and counted
+in the HBM floor. Five samples, median of 11 groups of 20 calls.
+Projection and attention together produced byte-identical outputs
+at every tested length. Timings and bounds in µs. Use 371.6 T
+half MAC/s, 1.949 / 1.986 TB/s HBM read / write, 78 GB/s L2 to
+each of 114 SMs and a 2.07 µs launch. The projection L2 estimate
+assumes 128 × 224 tiles. Count K/V loads per query group and
+bias per sample for the attention L2 estimate.
+
+| n | Projection | Tensor | HBM | L2 | Ratio | Attention | Tensor | HBM | L2 | Ratio | Both |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 205 | 14.38 → 11.01 | 4.95 | 5.05 | 5.22 | 2.11× | 13.48 → 12.38 | 0.87 | 3.91 | 2.35 | 3.17× | 28.36 → 23.72 |
+| 261 | 15.42 → 12.88 | 6.25 | 5.89 | 6.47 | 1.99× | 19.37 → 17.52 | 1.41 | 5.21 | 3.71 | 3.36× | 35.41 → 30.55 |
+| 292 | 19.00 → 14.08 | 7.01 | 6.39 | 7.36 | 1.91× | 17.52 → 16.58 | 1.76 | 5.98 | 4.31 | 2.77× | 37.09 → 30.91 |
+| 390 | 22.03 → 18.18 | 9.29 | 7.88 | 9.65 | 1.88× | 28.43 → 25.14 | 3.14 | 8.62 | 5.77 | 2.92× | 52.13 → 44.16 |
+| 522 | 27.99 → 24.75 | 12.49 | 9.97 | 12.93 | 1.91× | 41.59 → 37.40 | 5.63 | 12.66 | 9.86 | 2.95× | 72.60 → 68.85 |
+| 783 | 43.32 → 32.24 | 18.67 | 14.00 | 19.35 | 1.67× | 72.92 → 68.50 | 12.67 | 22.35 | 21.18 | 3.06× | 131.39 → 110.60 |
+| 1044 | 57.78 → 46.35 | 24.91 | 18.08 | 25.82 | 1.80× | 147.00 → 130.87 | 22.53 | 34.27 | 36.74 | 3.56× | 219.52 → 189.86 |
+| 1305 | 70.34 → 59.45 | 31.08 | 22.11 | 32.24 | 1.84× | 215.54 → 195.78 | 35.20 | 48.43 | 56.57 | 3.46× | 301.68 → 269.96 |
+
+Chai-1 on 5CAJ with the deep alignment per chain, 11 passes,
+second order, 200 steps, five samples, excluding ESM, no FP8.
+Warm ABBA medians in ms for 1136eadd and the compact projection.
+Main is c55cb2a7 from dev/goals/h100a.md. Counts exclude warmups.
+
+| Tokens | Runs before/after | Diffusion | Whole fold | vs main |
+|---:|---:|---:|---:|---:|
+| 261 | 8/8 | 803.75 → 782.75 | 2338.50 → 2325.50 | 1.65× |
+| 522 | 2/2 | 1551.85 → 1491.10 | 7168.05 → 7113.45 | 1.79× |
+| 783 | 2/2 | 2494.15 → 2358.30 | 15662.85 → 15499.95 | 1.84× |
+
+All 468 PDB and JSON file pairs agreed byte for byte including
+warmups and 5CAJ with ATP over eight seeds. On ATP the top
+prediction per seed gave 0.04473 Å mean and 0.05470 Å worst
+bond RMS error over 33 bonds and 93.665 mean pLDDT in both
+builds. At 261, the 6368 attention calls in the fold went
+from 246.48 to 238.24 ms and compact QKV took 100.09 ms.
+The old projection shared its profiler entry with a second
+GEMM, so the table above uses isolated measurements.

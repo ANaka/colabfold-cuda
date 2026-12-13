@@ -1513,10 +1513,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool useO8 = false, qkvOnly = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool o8on = fp8TriHopper() && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
-      useO8 = o8on && !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
+      const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
+      useO8 = o8on && tokenAttention;
       // Chai-1's loader synthesizes a zero gatingQuery. Keep sigmoid(0) in tok90
       // and project just the three live matrices into contiguous rows.
-      qkvOnly = useO8 && ADA_RAW && !kqNorm && grows > 1024 && tri90::smCount() == 114;
+      qkvOnly = tokenAttention && ADA_RAW && !kqNorm && grows > 1024 && tri90::smCount() == 114;
     }
     if (qkvOnly) {
       auto wq = concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
@@ -1575,8 +1576,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
         tk90::TOK90_E8 = 0.f;
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
-      } else
-      if (!shardedQ || sh::DROWS)
+      } else if (qkvOnly) {
+        tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
+      } else if (!shardedQ || sh::DROWS)
         flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
