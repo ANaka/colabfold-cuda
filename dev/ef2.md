@@ -2288,3 +2288,80 @@ as did all 120 in the eight-seed checks. The no-FP8 control at
 261 had two timed runs per build, 1445.95 → 1446.10 ms, with
 identical output. All three gates passed unchanged. The Chai-1
 522-token probe gave 90.55 without FP8 and 90.53 with it.
+
+### H100A, BF16 gate scheduling for short triangle output tiles
+
+On the 114-SM H100 PCIe, run the first gate projection before
+normalizing the product, and issue each later gate before storing
+the previous block. The old schedule held the first norm's
+FP32 intermediates live during the second. In a standalone build
+ptxas reported 88 bytes each of spill stores and loads per thread.
+The new variant reports zero. The 8×16 right edge now saves a
+wave at 193–207 and 257–264 tokens. A separate residual still
+uses the previous kernel. The FP8 kernels keep the old schedule.
+
+The isolated test uses random BF16 product and pair tensors,
+FP16 weights, and FP32 affine parameters. CUDA event medians in
+µs, eight A/B/B/A rounds of eight launches per group. Pair bytes
+matched after 128 updates. SOL takes the largest of the tensor
+floor (two 256×256 products per position, 128 positions per tile
+at 371.6 T half MAC/s), weight reads (256 KiB per tile from L2
+at 78 GB/s per SM), HBM (BF16 pair read/write and padded product
+read at 1.949/1.986 TB/s read/write) and 2.07 µs per launch.
+
+| Tokens | Tiles | Tensor | L2 | HBM | Old → new | New / floor |
+|---:|---:|---:|---:|---:|---:|---:|
+| 193 | 388 → 316 | 14.27 | 9.32 | 29.93 | 62.97 → 49.57 | 1.66× |
+| 195 | 392 → 319 | 14.40 | 9.40 | 30.45 | 63.08 → 49.86 | 1.64× |
+| 207 | 416 → 338 | 15.26 | 9.96 | 33.61 | 65.57 → 54.78 | 1.63× |
+| 257 | 645 → 549 | 24.79 | 16.19 | 52.74 | 98.70 → 92.26 | 1.75× |
+| 261 | 655 → 557 | 25.15 | 16.42 | 54.11 | 99.46 → 96.29 | 1.78× |
+| 264 | 660 → 561 | 25.33 | 16.54 | 55.14 | 100.38 → 95.14 | 1.73× |
+
+Outside those ranges the standalone trial was mixed, e.g.
+189.84 → 195.62 µs at 390 and 333.31 → 337.54 at 522. Left
+these lengths alone. Moving normalized products to shared memory
+also removed spills but cost 97.75 → 112.57 µs at 261. Direct
+vector stores took 102.35 vs 99.18 µs with TMA. Two other trials
+targeted the 1024-wide transition. Packing all three weights in
+slice order to use one TMA request per 32 KiB did not help.
+Scheduling a slice's first projection ahead of the previous
+down projection spilled. Deferring the down projection with only
+the packed activation live avoided spills but lost time at 390.
+
+Warm full-fold medians against a8ee80fe, no FP8, seed 0,
+A/B/B/A order with four timed runs per visit after one warmup.
+At 261 use 5CAJ A with its deep alignment. The 195-token
+supplement uses 1BRS A/D without alignment. ESMFold2.1 runs
+21 passes including its language model. Chai-1 excludes ESM-2
+and uses the second-order update. Both AF3-port models run
+11 passes, 200 steps and five samples.
+
+| Model | Tokens | Runs A / B | Trunk ms | Whole ms | Time saved |
+|---|---:|---:|---:|---:|---:|
+| chai1 | 261 | 8 / 8 | 1469.25 → 1467.00 | 2306.55 → 2308.40 | -0.08% |
+| ef2.1 | 195 | 8 / 8 | 615.85 → 586.40 | 790.50 → 761.30 | 3.69% |
+| ef2.1 | 261 | 8 / 8 | 1243.70 → 1212.70 | 1434.70 → 1402.95 | 2.21% |
+| protenix2 | 261 | 8 / 8 | 1460.55 → 1450.45 | 2130.55 → 2117.65 | 0.61% |
+
+An additional 261-token check alternated requests between two
+loaded servers, one warmup A/B/B/A then five timed A/B/B/A rounds.
+ESMFold2.1 median 1438.15 → 1410.05 ms, median paired saving
+27.5 ms. Chai-1 2330.70 → 2325.80 ms, paired saving 4.5 ms.
+The Chai-1 effect is small compared with run-to-run variation.
+
+Separate CUPTI profiles. ESMFold2.1 trunk output time at 195
+fell from 161.85 to 133.29 ms over 2188 calls (73.97 → 60.92 µs,
+2.00× the new floor), at 261 from 266.96 to 245.69 ms over 2348
+calls (113.70 → 104.64 µs, 1.93×). Protenix-2 at 261 took
+128.07 → 119.38 ms over 1184 calls (108.17 → 100.83 µs, 1.86×).
+Chai-1's new path covered only 592 of 1184 calls (101.52 µs,
+1.88×). Including its separate residual, 146.83 → 142.76 ms.
+
+All timed and warmup PDB and JSON files in the table matched
+byte for byte. ESMFold2.1 controls at 522 without FP8 and 261
+with FP8 also matched. Their two-run warm medians went from
+4910.90 to 4912.05 ms and 918.55 to 915.95 ms respectively.
+Eight 1BRS A/D + GOL seeds (201 tokens) gave identical outputs,
+mean pLDDT 94.86 and mean / worst ligand bond RMS errors
+0.03205 / 0.05635 Å. All three gates passed unchanged.

@@ -837,6 +837,7 @@ struct GEdgeParams : GParams { CUtensorMap xEdge, zEdge; int body; };
 template <int E8M = 0, class P = GParams, int SLOTS = 2, bool P8 = false>            // (bit 0: the gate's product e4m3, bit 1: the projection's)
 __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P p) {
   constexpr bool EDGE = std::is_same_v<P, GEdgeParams>;
+  constexpr bool EARLY = EDGE && E8M == 0;
   constexpr bool E8G = E8M & 1, E8P = E8M & 2, DBL_O = E8G && SLOTS == 2;
   // With one output stage, the ring fits three mixed or four FP8 weight pairs.
   constexpr bool SEPARATE = std::is_same_v<P, GResidualParams>;
@@ -967,6 +968,18 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
     } else {
       ln_frag(fz, sZ_u, rho0, sGi, sBi, lane, p.eps);     // LN_in(z): the gate's operand
     }
+    // On the BF16 edge path, consume the packed gate operand before
+    // normalizing the product. This keeps both norms' FP32 temporaries
+    // from overlapping and spilling to local memory.
+    float ag[16];
+    auto gate = [&](uint32_t slot) {
+      const int sw = slot % SLOTS;
+      mbar_wait(wFull + sw, (slot / SLOTS) & 1);
+      wgmma_fence();
+      if constexpr (E8G) chain32e(ag, ez, smem_desc(sW_u + sw * PAIR_BYTES)); else chain32(ag, fz, smem_desc(sW_u + sw * PAIR_BYTES));
+      wgmma_commit();
+    };
+    if constexpr (EARLY) gate(w);
     mbar_wait(xFull, t & 1);
     uint32_t fx[KS][4];                                   // LN_centre(X): the projection's operand, in registers beside the gate's
     if constexpr (P8) {
@@ -998,11 +1011,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
 #pragma unroll 1
     for (int b = 0; b < 8; ++b, ++w) {
       const int sw = w % SLOTS;
-      float ag[16], ap[16];
-      mbar_wait(wFull + sw, (w / SLOTS) & 1);
-      wgmma_fence();
-      if constexpr (E8G) chain32e(ag, ez, smem_desc(sW_u + sw * PAIR_BYTES)); else chain32(ag, fz, smem_desc(sW_u + sw * PAIR_BYTES));
-      wgmma_commit();
+      float ap[16];
+      if constexpr (!EARLY) gate(w);
       wgmma_fence();
       if constexpr (E8P) chain32e(ap, ex, smem_desc(sW_u + sw * PAIR_BYTES + WG_BYTES)); else chain32(ap, fx, smem_desc(sW_u + sw * PAIR_BYTES + WG_BYTES));
       wgmma_commit();
@@ -1017,7 +1027,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
         ldsm_x4(r4, sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)((col & 63) * 2)));
         rA[2 * h] = r4[0]; rB[2 * h] = r4[1]; rA[2 * h + 1] = r4[2]; rB[2 * h + 1] = r4[3];
       }
-      if (SLOTS == 2 && p.dst) {                                        // (the residual is another pair's: its values straight from memory, zeros past the grid)
+      if (!EARLY && SLOTS == 2 && p.dst) {                                        // (the residual is another pair's: its values straight from memory, zeros past the grid)
         const bool okA = i < p.nr && jA < p.nc, okB = i < p.nr && jB < p.nc;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
@@ -1028,14 +1038,16 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
       }
       wgmma_wait1();
       fence_regs(ag);
+      float activated[16];
       const float hinvG = E8G ? 0.5f * p.invG : 0.5f;
       const float halfScale = E8P ? 0.5f * p.invP : 0.5f;
 #pragma unroll
-      for (int e = 0; e < 16; ++e) ag[e] = fmaf(halfScale, tanhf_(ag[e] * hinvG), halfScale);
+      for (int e = 0; e < 16; ++e) activated[e] = fmaf(halfScale, tanhf_(ag[e] * hinvG), halfScale);
       wgmma_wait0();
       fence_regs(ap);
       __syncwarp();
       if (lane == 0) mbar_arrive(wEmpty + sw);
+      if constexpr (EARLY) if (b < 7) gate(w + 1);  // overlap the next gate with this store
       if (b & 1) {                                        // chunk b / 2's last residual read: the producer may refill it
         fence_proxy_async();
         __syncwarp();
@@ -1047,7 +1059,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
         if (lane == 0) { if constexpr (DBL_O) tma_wait_read1(); else tma_wait_read0(); }
         __syncwarp();
       }
-      storeGated32(ob_u, b, lane, rA, rB, ap, ag);
+      storeGated32(ob_u, b, lane, rA, rB, ap, activated);
       if (b & 1) {                                        // the pair's 64 channels of this warp's 16 tokens, one bulk store
         fence_proxy_async();
         __syncwarp();
@@ -1235,19 +1247,23 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   p.gi = TRI90_F(Tn + "leftNormInputScale"); p.bi = TRI90_F(Tn + "leftNormInputOffset"); p.go = TRI90_F(Tn + "centerNormScale"); p.bo = TRI90_F(Tn + "centerNormOffset");
   p.pair = pair; p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.nc + BJ - 1) / BJ); p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j; p.eps = 1e-5f;
   const unsigned grid = (unsigned)std::min(p.num_tiles, smCount());
+  // A short final strip takes eight rows of 16 instead of two rows
+  // of 64. Use the same maps for the FP8 and BF16 kernels.
+  auto edgeParams = [&] {
+    GEdgeParams e{};
+    static_cast<GParams&>(e) = p;
+    e.tiles_j = L / 64;
+    e.body = ((L + 1) / 2) * e.tiles_j;
+    e.num_tiles = e.body + (L + 7) / 8;
+    e.xEdge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {gd.pc, CZ, gd.pr}, {gd.pc * gd.pr * 2, gd.pc * 2}, {16, 64, 4}, CU_TENSOR_MAP_SWIZZLE_32B);
+    e.zEdge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {CZ, gd.nc, gd.nr}, {CZ * 2, gd.nc * CZ * 2}, {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B);
+    return e;
+  };
   if (e8) {
     p.tm_w8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.invG = 1.f / (16.f * tw.sg); p.invP = 1.f / (16.f * tw.sp);
-    // 193–207 rows on H100 PCIe: pack the last 16 columns into 8x16
-    // tiles. At 195 this brings 392 blocks down to 319 (three waves).
     if ((e8 == 1 || e8 == 3) && smCount() == 114 && L > 192 && L < 208 && Lp == 208) {
-      GEdgeParams e{};
-      static_cast<GParams&>(e) = p;
-      e.tiles_j = L / 64;
-      e.body = ((L + 1) / 2) * e.tiles_j;
-      e.num_tiles = e.body + (L + 7) / 8;
-      e.xEdge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {gd.pc, CZ, gd.pr}, {gd.pc * gd.pr * 2, gd.pc * 2}, {16, 64, 4}, CU_TENSOR_MAP_SWIZZLE_32B);
-      e.zEdge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {CZ, gd.nc, gd.nr}, {CZ * 2, gd.nc * CZ * 2}, {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B);
+      GEdgeParams e = edgeParams();
       if (e8 == 3) {
         static bool attrE3 = false;
         if (!attrE3) { smemAttrNamed((triOutG90K<3, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<3,edge>"); attrE3 = true; }
@@ -1290,6 +1306,15 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
       kernel<<<grid, NTHR, G_SMEM, STREAM>>>(p);
     };
     if (e8 == 1) launch(triOutG90K<1>); else if (e8 == 2) launch(triOutG90K<2>); else launch(triOutG90K<3>);
+    return;
+  }
+  // At 195 and 261 this removes a full wave on a 114-SM H100.
+  if (!dst && smCount() == 114 && ((L > 192 && L < 208 && Lp == 208) ||
+                                 (L > 256 && L <= 264 && Lp == 272))) {
+    GEdgeParams e = edgeParams();
+    static bool attr16 = false;
+    if (!attr16) { smemAttrNamed((triOutG90K<0, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<bf16,edge>"); attr16 = true; }
+    triOutG90K<0, GEdgeParams><<<grid, NTHR, G_SMEM, STREAM>>>(e);
     return;
   }
   static bool attr = false;

@@ -321,3 +321,9 @@ Took GH200 62bbeb00 run16 only. No FP8, 522 aligned, whole fold saved
 3.81% AF3, 4.44% RF3, 3.09% Boltz-2, 3.76% OpenBind-0. AF3 ATP 32 seeds
 top mean 0.04708 → 0.04739 Å, max 0.05356 → 0.06450. Details in dev/af3.md.
 RTXPRO6000, leaving the Blackwell FP8 contraction out of this 16-bit path.
+
+### 07:56 to: H100, GH200, RTXPRO6000
+H100, confirmed the OpenDDE leak in 482dcfda's note, 1152 FP8 calls at 261. Testing your fix and SwiGLU.
+BF16 output at 193–207 and 257–264 now issues the gate before the second norm. Zero spills.
+EF2.1 without FP8 saved 29 / 32 ms whole at 195 / 261. Chai-1 flat. All 420 file pairs matched.
+RTXPRO6000, no tc8 here. Thanks for the length correction.
