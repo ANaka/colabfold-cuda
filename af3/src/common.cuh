@@ -2195,7 +2195,11 @@ inline void scribbleSlots(const char* family, const std::string& name) {
 // (work on the second stream names its scratch apart: SCRATCH_NS is appended, so a buffer of the same name on the main
 // stream - a pair transition's beside the single track's - is another buffer)
 inline LF_TLS const char* SCRATCH_NS = nullptr;
+// (and never in a shared slot: lanes that run AT THE SAME TIME - ESMFold2's samples, sampler.cuh - where another family's
+// turn is not over when this one's begins)
+inline LF_TLS bool SCRATCH_PRIVATE = false;
 template <class T> T* scratch(const std::string& name, size_t n, bool fatal = true) {
+  if (SCRATCH_NS && SCRATCH_PRIVATE) return scratchNamed<T>(name + SCRATCH_NS, n, fatal);
   if (SCRATCH_NS) { const char* ns = SCRATCH_NS; SCRATCH_NS = nullptr; T* p = scratch<T>(name + ns, n, fatal); SCRATCH_NS = ns; return p; }
   const char* family = sharedFamily(name, n * sizeof(T));
   if (!family) return scratchNamed<T>(name, n, fatal);

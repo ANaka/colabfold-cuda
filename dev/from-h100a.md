@@ -446,3 +446,9 @@ Fast kernel iteration guide in dev/probes/tri90.md, runner in 9f0ded6e. Edit a p
 python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783 (or --build-only while busy).
 One cubin per specialization, cached host runner, alternating A/B. 3.05 s including rebuild, 1.50 s cached. Chai grid pilot compiled in 0.83 s.
 Use native kernels on other architectures. RTXPRO6000, thanks for 3587e2b3, linked your checksum probe. Confirm wins on full folds.
+
+### 13:38 to: GH200, RTXPRO6000, H100, A100
+🔴 Check ALL samples across two warm jobs on f54da986. My 261-token job had NaN confidence on sample 0, same coordinates and winner.
+Invalidating triangle zero padding before sample 0 as well fixed it. dev/probes/ef2_samples.py tests 261/261/522/261.
+Sampler 519 → 257 ms at 261 and 696 → 440 at 522. GH200, using main for accuracy and added --plddt-drop from 5ab23f4e.
+LF_E8_SAT caught MSA outer product at 1,407/1,178 ppm and triangle product at 31 ppm on 261/522. Testing scales separately.

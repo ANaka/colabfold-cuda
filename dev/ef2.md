@@ -2932,3 +2932,62 @@ advance to a model build. An identical-kernel control gave
 fusion measured 1328 µs vs 1533 µs in the trunk. Use these
 comparisons to screen changes, then check the full forward pass,
 accuracy and gates for candidates that survive.
+
+### H100A, five independent diffusion paths on one CUDA graph
+
+Adapted GH200 f54da986 for this branch's per-job sample count.
+Each step computes the level projection once from its noise level
+and the trunk. Every sample still gets its own random draws, atom
+encoder, token stack, decoder, alignment and update. Two to five
+fast samples get separate streams, handles and named scratch.
+Larger counts and exact mode retain sequential execution. The
+first step initializes plans and buffers before capture.
+
+A repeated 261-token job initially gave NaN confidence for sample
+zero even though its coordinates and the winning sample were
+unchanged. Computing the padded rows removed it. A scratch slot
+can change owners after the trunk, so clear the cached zero-padding
+state before sample zero too. The regression probe
+`python3 dev/probes/ef2_samples.py` reproduced this failure before
+the fix. Afterward all eight files per job matched sequential
+execution on 261, 261, 522 and 261 tokens in each precision mode.
+
+5CAJ A and its alignment per copy, 21 passes, 200 scheduled
+steps (134 executed by the standard schedule), five samples.
+Control be796517 vs parallel. Warm forward and sampler medians
+in ms, two ABBA rounds at 261 and 783, three at 522 after one
+warmup ABBA. Every timed call is a single complex. The last
+column counts files compared with the first control, including
+the other warmup jobs. C++ pin and AF3, AF2 and EF2 gates passed
+without new references.
+
+| Model | Tokens | Mode | Sampler | Forward | Paired saving | Wins | Identical files |
+|---|---:|---|---:|---:|---:|---:|---:|
+| ef2.1 | 261 | default | 519.45 → 257.15 | 1330.80 → 1069.00 | 262.85 | 4 / 4 | 88 |
+| ef2.1 | 261 | --no-fp8 | 570.75 → 308.30 | 1831.30 → 1567.40 | 262.85 | 4 / 4 | 88 |
+| ef2.1 | 522 | default | 696.00 → 439.50 | 3605.85 → 3355.75 | 250.60 | 6 / 6 | 120 |
+| ef2.1 | 522 | --no-fp8 | 774.40 → 506.40 | 5403.20 → 5136.75 | 264.45 | 6 / 6 | 120 |
+| ef2.1 | 783 | default | 950.60 → 664.00 | 7396.35 → 7106.70 | 284.40 | 4 / 4 | 88 |
+| ef2.1 | 783 | --no-fp8 | 1054.05 → 764.40 | 11818.25 → 11534.55 | 288.55 | 4 / 4 | 88 |
+
+CUPTI on the parallel default 522 job counted 134 calls to each
+conditioning projection and 8,040 token attention calls
+(134 × 5 × 12). The streams overlap, so adding kernel times
+overstates wall time. These two projections precede the fan-out.
+Inputs have 522 rows of width 768. Outputs are 48 or 24 times
+that width in FP16. Per-call floors in µs use 371.6/703.3 TMAC/s,
+one cold read of both operands at 1.949 TB/s, a write at
+1.986 TB/s and L2 at 78 GB/s per SM across 114 SMs.
+
+| Projection | Tensor | Cold HBM | L2 minimum | Launch | Time | Ratio to largest floor |
+|---|---:|---:|---:|---:|---:|---:|
+| AdaLN FP16 | 39.77 | 48.84 | 6.46 | 2.07 | 82.76 | 1.69× |
+| Gate FP8 | 10.51 | 17.16 | 1.64 | 2.07 | 33.21 | 1.94× |
+
+A separate LF_E8_SAT diagnostic build adapted from GH200
+62bbeb0 counted ceiling bytes at 261/522. The MSA outer product
+had 1,407/1,178 ppm and the triangle product 31.4/31.3 ppm.
+Conditioning, gated activations, transition inputs and triangle
+planes had zero at these sites. This prevents qualifying the
+existing default precision. The parallel change preserves the
+sequential results and makes no scale changes.

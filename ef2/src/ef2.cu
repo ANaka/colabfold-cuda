@@ -465,9 +465,14 @@ static int foldInput(const Opts& o, bool warm) {
     };
   }
   if (profile) { prof::start(); }               // (--profile: the sampler's kernels, a second table - the A100 branch's 4714700)
-  std::vector<float> coords = sample(dn, sampler, seed, &stepsRun);
+  std::vector<float> coords;
   std::vector<std::vector<float>> moreCoords;                      // (samples 1 ..: the same trunk, the sampler's seed + (k << 32))
-  for (int k = 1; k < NSAMP; ++k) moreCoords.push_back(sample(dn, sampler, seed + ((uint64_t)k << 32)));
+  if (NSAMP == 1) coords = sample(dn, sampler, seed, &stepsRun);
+  else {
+    std::vector<uint64_t> seeds; for (int k = 0; k < NSAMP; ++k) seeds.push_back(seed + ((uint64_t)k << 32));
+    moreCoords = sampleMany(dn, sampler, seeds, &stepsRun);
+    coords = moreCoords[0]; moreCoords.erase(moreCoords.begin());
+  }
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
   FRAME_HOOK = nullptr;
   if (!FRAMES_DIR.empty()) TAP().drain();
@@ -517,8 +522,9 @@ static int foldInput(const Opts& o, bool warm) {
     for (int k = 0; k < NSAMP; ++k) {
       if (k) {
         CK(cudaMemcpy(xd, moreCoords[k - 1].data(), (size_t)A * 12, cudaMemcpyHostToDevice));
-        tri90::invalidateZeroPlane();
       }
+      // The sampler can also reuse the trunk plane before sample zero.
+      tri90::invalidateZeroPlane();
       Confidence c = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, k + 1 == NSAMP, z16Kept);
       double score = chains ? 0.8 * c.iptm + 0.2 * c.ptm : c.ptm;
       if (NSAMP > 1) {
@@ -568,7 +574,7 @@ static int foldInput(const Opts& o, bool warm) {
 // --samples=N: N diffusion samples a fold (biohub's fold() takes num_diffusion_samples; the other group's benchmark of this
 // model draws five). Sample k is the sampler run again from the same trunk with seed + (k << 32) - sample 0 is the one
 // sample of before, bit for bit - each scored by the confidence head; the structure written is the best by 0.8 ipTM +
-// 0.2 pTM (pTM for one chain), the others beside it as <out>_sampleK.pdb. One after another: the denoiser is one sample wide
+// 0.2 pTM (pTM for one chain), the others beside it as <out>_sampleK.pdb. Up to five fast samples can run concurrently.
 static bool parseSamples(const char* arg, int& samples) {
   char* end = nullptr;
   long n = strtol(arg, &end, 10);
