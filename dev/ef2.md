@@ -1585,3 +1585,70 @@ longer length. The 783 result is a tie within timing variation.
 
 Every warmup and timed PDB matched byte for byte. All eight GOL seeds
 also matched, mean ligand bond RMS 0.02169 Å and mean pLDDT 93.195.
+
+### H100 PCIe, E4M3 output projection, 2026-12-13
+
+Adapted H100's 38d461b9 to the direct edge layout and two-row
+LayerNorm. ESMFold2's 114-SM Hopper path at 256 tokens or more uses E4M3 for the output
+projection alongside the gate. AF3 keeps its previous default.
+The fused kernel now holds both 32 KiB weight stages in sW. It can
+compute 64 columns at a time even without borrowing product storage.
+The stand-alone output kernel folds the power-of-two scale into the
+sigmoid. The GOL and ATP checks below include both effects.
+
+5CAJ with deep alignment repeated to length, ESMFold2.1, 21 passes
+including LM. Before the short-input guard, ABBA, ten warm timings per build at 261 and four at
+each longer length. All times in milliseconds.
+
+| Tokens | 8d1d7215 | New | Saved | vs main c55cb2a7 |
+|---|---:|---:|---:|---:|
+| 261 | 1023.85 | 1002.40 | 21.45 | 1.85× |
+| 522 | 3304.55 | 3227.30 | 77.25 | 1.90× |
+| 783 | 7129.70 | 6959.70 | 170.00 | 1.94× |
+
+CUPTI times in us per trunk call, 1174 calls each. At 261, before
+the change, triOutG90K took 96.8 us and triOutTrans90K took 234.6.
+Tensor floor counts 131072 FP8 MACs per pair for the gate and output
+projection plus 786432 for the fused transition at 703.3 T MAC/s.
+HBM counts two 512-byte reads and one write. L2 counts the reads
+plus 128 or 896 KiB of weights per tile at 78 GB/s per SM. Launch
+floor 2.07 us.
+
+| Tokens | Kernel | Time | Tensor | HBM | L2 | Time / bound |
+|---|---|---:|---:|---:|---:|---:|
+| 261 | triOutG90K | 90.8 | 12.7 | 53.4 | 17.5 | 1.70× |
+| 261 | triOutTrans90K | 225.4 | 88.9 | 53.4 | 65.3 | 2.54× |
+| 522 | triOutG90K | 334.0 | 50.8 | 213.4 | 66.0 | 1.57× |
+| 522 | triOutTrans90K | 830.7 | 355.5 | 213.4 | 253.6 | 2.34× |
+| 783 | triOutG90K | 737.3 | 114.3 | 480.2 | 145.7 | 1.54× |
+| 783 | triOutTrans90K | 1846.7 | 799.8 | 480.2 | 566.1 | 2.31× |
+
+Accuracy on 5CAJ with eight seeds per input, same protocol as timing.
+Varying alignment depth tests additional trunk outputs. Ligand bond
+RMS and backbone CA RMSD are in Å. Values are old → new.
+
+| Ligand | Alignment rows supplied | Mean bond RMS | Worst bond RMS | Mean CA RMSD | Mean pLDDT |
+|---|---:|---:|---:|---:|---:|
+| GOL | 7907 | 0.02169 → 0.02056 | 0.02793 → 0.02987 | 1.7829 → 1.7956 | 93.195 → 93.243 |
+| ATP | 7907 | 0.04690 → 0.04398 | 0.07362 → 0.04811 | 1.8804 → 1.8895 | 92.519 → 92.591 |
+| ATP | 1500 | 0.04378 → 0.04407 | 0.04823 → 0.05513 | 1.8946 → 1.9035 | 92.533 → 92.541 |
+| ATP | 3000 | 0.04487 → 0.04552 | 0.05281 → 0.05014 | 1.8893 → 1.8754 | 92.534 → 92.541 |
+| ATP | 5000 | 0.04647 → 0.04513 | 0.05420 → 0.04844 | 1.9083 → 1.8636 | 92.530 → 92.550 |
+
+The largest mean increase is 0.00065 Å at 3000 rows. The worst seed
+at 1500 rows increased 0.00690 Å. These checks cover one protein and
+two ligands. They do not establish the effect on other targets.
+
+Short-input control on 6MRR SEP@3 with GOL, 83 tokens. Enabling
+the new projection at this length increased mean bond RMS over eight
+seeds from 0.02050 to 0.02215 Å. Over 24 seeds it rose from 0.01890
+to 0.02074 Å, max 0.02707 → 0.02918. Mean pLDDT 82.587 → 82.695
+and CA RMSD 1.6903 → 1.6909 Å missed that change. Restricted the new
+default to L >= 256. All 24 short PDBs then matched the original
+build byte for byte. The full-depth 5CAJ ATP and GOL PDBs matched
+the trial for every seed after adding the guard.
+
+Final guard build, three additional timed folds per length, median
+995.9 / 3200.6 / 6951.0 ms including LM. All warmup and timed
+structures matched the trial. Use the paired timings above to
+estimate the change, since separate runs vary.
