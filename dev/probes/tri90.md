@@ -88,33 +88,30 @@ does not establish model accuracy or end-to-end speedup.
 
 ## Short grid attention on H100 PCIe
 
-For 257–272 and 385–400 tokens on 114 SMs, use flash8
-with --short-grid or flash16. At 513–528 tokens omit --short-grid.
-These probes recognize the mixed schedule, which pairs adjacent
-query tiles and uses four rows on the last one. The candidate then
-launches 112 blocks. FLASH_VARY=1 varies the Q/K/V data for these
-two paths. The printed block count and traffic estimates describe
-the candidate. Outside the mixed schedule, --short-grid uses eight
-bias slots, four stages for flash8-gated and three for flash8.
-The default uses 13 slots and three stages for both variants.
-Each probe needs 1–16 live keys in the last tile. Set FLASH_STRESS=1
-for rising bias, or set it to 0 for ordinary inputs.
+For 257–320, 385–448 and 513–576 tokens on 114 SMs, the
+ungated grid pairs adjacent query tiles and uses four rows on
+the last one. This mixed schedule launches 112 blocks. The
+printed block count and traffic estimates describe the candidate.
+Use `flash16` for any of these lengths in half. With E4M3 Q/K,
+use `flash8` for 1–16 live keys in the last tile, or `flash8-full`
+for 17–64. Add `--short-grid` to those E4M3 probes below 513.
+For example, 424 tokens have 40 live keys in the final tile.
+The mixed kernel uses a 48-key product there. The flash8-full
+reference at 0a86c842 uses 64.
+
+Set FLASH_VARY=1 to vary Q/K/V on these ungated paths.
+FLASH_STRESS=1 supplies rising bias to force repeated softmax
+rescaling. Set it to 0 for ordinary inputs. The separate
+`flash8-gated` probe requires 1–16 live keys in the final tile.
+With --short-grid it uses eight bias slots and four stages.
 
 ```sh
 python3 dev/probes/tri90.py flash8-gated --short-grid --against HEAD --lengths 261 390 --check
 FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --short-grid --against HEAD --lengths 261 390 --check
+FLASH_VARY=1 python3 dev/probes/tri90.py flash8-full --short-grid --against 0a86c842 --lengths 280 424 --check
 FLASH_VARY=1 python3 dev/probes/tri90.py flash8 --against HEAD --lengths 522 --check
-FLASH_VARY=1 python3 dev/probes/tri90.py flash16 --against HEAD --lengths 261 390 522 --check
-```
-
-For the ungated 513–832 token path with 17–64 keys in the last
-tile, use `flash8-full`. This times a 64-key final product and
-counts all 64 keys in the tensor floor. Older reference revisions
-with separate products can be compared directly to the new
-40-column product. Use `flash8` for 1–16 live keys as before.
-
-```sh
-python3 dev/probes/tri90.py flash8-full --against f42fc9d3 --lengths 529 576 600 812 --check
+FLASH_VARY=1 python3 dev/probes/tri90.py flash8-full --against 0a86c842 --lengths 529 576 600 812 --check
+FLASH_VARY=1 python3 dev/probes/tri90.py flash16 --against 0a86c842 --lengths 261 280 390 424 522 576 --check
 ```
 
 ## FP8 triangle row alignment

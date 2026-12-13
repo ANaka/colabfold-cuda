@@ -6896,3 +6896,86 @@ quartet in 6.30 billion contained two exact zeros.
 
 The three --no-fp8 traces resolved all kernels and found no narrow
 arithmetic in 59,409, 58,808 and 59,841 launches respectively.
+
+### H100 PCIe, mixed query groups with 17–64 live keys at the end
+
+The first five-tile version saved 2–3% in E4M3 with a full-width
+last tile at 277/296/320. At 576 the nine-tile version regressed
+to 0.963×. Joining the value and row sum products with packed
+maxima raised this to 1.033×. Peeling the final product and
+using a 32-key MMA at 401/407/416 gave 1.249–1.261× with rising
+bias. The 48-key path used the half Q/K product in the first
+E4M3 prototype and failed at output byte zero. Give E4M3 its own
+m64n48k32 instruction. Use the existing 64-key loop with masking
+for 49–64 live keys. All widths still read full TMA tiles.
+
+For the three new widths use one kernel per precision and width.
+Select the 5/7/9-tile layout per block and reserve space for nine
+tiles in each plane. There is still one block per SM. This adds
+six specializations, saving twelve compared with specializing on
+the number of tiles as well. Keep the 16-key specializations.
+
+### H100 PCIe, cache and multicast trials on streamed attention
+
+At 1044/1305 with full rows and varied Q/K/V, TMA L2 evict-first
+on queries gave 1.005/1.000× default and 0.999/0.992× half.
+Also marking K/V evict-last gave 0.998/0.999× and 0.997/0.997×.
+Giving bias priority and evicting Q/K/V first fell to 0.525/0.556×
+and 0.794/0.811×. Evicting everything first fell to 0.422/0.431×
+and 0.532/0.549×. All 16 matched byte for byte. Adjacent query
+tiles rely on K/V reuse. Keep the default policy.
+
+Next cluster two adjacent blocks and multicast K/V for the shared
+four rows. At 1152/1305 default, clustering with ordinary loads
+gave 1.011/0.983×. Multicast two rows from each producer, using
+remote empty-barrier arrivals from all consumer warps to protect
+the ring. This gave 0.579/0.603×. For pairs straddling a row
+boundary, changing ordinary transfers to a single-destination mask
+gave 0.600/0.614×. Moving the remote handshake from consumers to
+producers gave 0.825/0.819×. At 1305 the latter took 6514 µs vs
+5331 for the control, 3.15× even the original 2070 µs L2 floor.
+All eight comparisons matched. Keep unicast.
+
+### Validation of the wider mixed query schedule
+
+Standalone tri90 ran every length in 257–320, 385–448 and
+513–576 with varied Q/K/V and ordinary and rising bias. Both
+precision paths matched 0a86c842 byte for byte in all 768 checks.
+Each row reports 192 comparisons. Ratios are old time over new.
+
+| Live final keys | Minimum | Median | Maximum |
+|---|---:|---:|---:|
+| 1–16 control | 0.959× | 1.014× | 1.065× |
+| 17–32 | 1.044× | 1.153× | 1.275× |
+| 33–48 | 1.023× | 1.127× | 1.191× |
+| 49–64 | 0.975× | 1.064× | 1.123× |
+
+All 13 slower comparisons in the three wider rows were in
+561–576 default. Rechecking the five slower ordinary-bias
+lengths at a one-second soak gave 1.021–1.029× default and
+1.056–1.066× half. At 576 default, 569 → 554 µs against a
+131 µs HBM floor. At 424 default, 235 → 200 µs against
+71 µs. A 700 ms soak on the 390/400 controls gave
+0.996–1.005× across both precisions and both bias patterns.
+The 390-token default full warm control was 1766.75 → 1767.05 ms.
+
+Final AF3 warm medians in ms on H100 PCIe at 350 W. One complex
+per call, 11 passes, 200 steps, five samples and seed 0. Take the
+first 140/212/192 aligned columns of 5CAJ-A and its MSA, repeated
+2/2/3 times. Each default baseline at 28175e1d uses five warm
+calls. For the comparison against 0a86c842, warm both servers,
+then measure three ABBA groups. All groups improved in all six
+cases. The PDB, JSON and CSV files matched the preceding build
+byte for byte. All three --no-fp8 traces resolved every kernel
+and found no narrow arithmetic in 59437, 58860 and 59521 launches.
+
+| Tokens | Baseline | Default old → new | Half old → new |
+|---|---:|---:|---:|
+| 280 | 1477.90 | 1046.90 → 1036.55 | 1192.15 → 1182.40 |
+| 424 | 2906.40 | 2001.75 → 1955.90 | 2259.10 → 2215.75 |
+| 576 | 4881.60 | 3286.55 → 3240.95 | 3682.65 → 3624.00 |
+
+Geometric mean ratios for these lengths only are 1.472× default
+and 1.302× half. Mean NVML board energy per request increased
+by 1.49/5.15 J at 280 and decreased by 15.02/22.12 J at 424 and
+14.42/4.93 J at 576 (default/half, submission to completion).

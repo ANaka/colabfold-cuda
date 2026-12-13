@@ -250,7 +250,7 @@ int main(int argc, char** argv) {
     // period so adjacent tiles sample different data. Both packed E4M3
     // bytes and the enclosing half must stay finite and moderate.
     const char* varied = std::getenv("FLASH_VARY");
-    if (varied && std::atoi(varied) && (grid16 || streamed || name == "flash8")) {
+    if (varied && std::atoi(varied) && (grid16 || streamed || name == "flash8" || wide)) {
       const size_t bytes = size_t(L)*L*8*W;
       std::vector<uint16_t> pattern(std::min<size_t>(bytes / 2, 524287));
       uint32_t state = 0x1731beef;
@@ -418,8 +418,8 @@ int main(int argc, char** argv) {
       f.tm_w = k.layout == 64 ? map64 : map32;
     }
 #ifdef FLASH_PROBE
-    if ((grid16 || name == "flash8") && k.layout >= 5) {
-      if (sms != 114 || qt != k.layout || (n-1)%64 >= 16) std::exit(1);
+    if ((grid16 || name == "flash8" || wide) && k.layout >= 5) {
+      if (sms != 114 || qt != k.layout) std::exit(1);
     } else if (streamed || grid16) {
       const int q = std::abs(k.layout);
       if (q != 1 && q != 2 && q != 4) std::exit(1);
@@ -431,7 +431,7 @@ int main(int argc, char** argv) {
       att.items = ((qt+q-1)/q) * ((n+rows-1)/rows) * heads;
     }
 #endif
-    CK(cuLaunchKernel(k.fn, (grid16 || name == "flash8") && k.layout >= 5 ? 112 : (grid16 || streamed) && k.layout == 4 ? n*heads : blocks,1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
+    CK(cuLaunchKernel(k.fn, (grid16 || name == "flash8" || wide) && k.layout >= 5 ? 112 : (grid16 || streamed) && k.layout == 4 ? n*heads : blocks,1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
   };
   // Count GPU time in the same alternating batches as the measurement.
   // Always discard at least one full round, even with no soak requested.
@@ -455,7 +455,7 @@ int main(int argc, char** argv) {
     }
     if (record) ++measured;
   }
-  const bool mixed = (grid16 || name == "flash8") && kernels.back().layout >= 5;
+  const bool mixed = (grid16 || name == "flash8" || wide) && kernels.back().layout >= 5;
   const bool keep = (streamed || grid16) && kernels.back().layout == 4;
   if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, mixed ? 112 : keep ? n*heads : blocks, n - (qt - 1)*64);
   else std::printf("%s n=%d tiles=%d edge=%d", name.c_str(), n, tiles, edge);
@@ -506,7 +506,8 @@ int main(int argc, char** argv) {
     // Adjacent pairs of query tiles share K/V over two rows each. The
     // last query tile runs over four rows with a single bias plane.
     const int rows2 = (n+1)/2*2, rows4 = (n+3)/4*4;
-    const double scores = double((qt-1)*rows2 + rows4) * heads * 64 * ((qt-1)*64 + 16);
+    const int tail = ((n-1)%64/16 + 1)*16;
+    const double scores = double((qt-1)*rows2 + rows4) * heads * 64 * ((qt-1)*64 + tail);
     tensor = scores * (grid16 ? 72/371.6e6 : 32/703.3e6 + 40/371.6e6);
     const double channels = double(n)*n*128;
     hbm = (channels*(grid16 ? 6 : 4) + double(n)*n*8)/1.949e6 + channels*2/1.986e6;

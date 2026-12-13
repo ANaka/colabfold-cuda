@@ -6,9 +6,9 @@ python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
 python3 dev/probes/tri90.py grid-t --against HEAD --lengths 512 522 --check
 python3 dev/probes/tri90.py flash8-full --against HEAD --lengths 550 600 700 --check
 python3 dev/probes/tri90.py flash8 --against HEAD --lengths 261 522 783 --check
-flash8 and flash8-gated use four 32-wide heads, resident bias, 13 bias slots
-and a 16-key last tile. Use --short-grid for eight slots at 261 or 390. Both time a full square of rows. The gated variant
-writes E4M3. The ungated one writes half for the separate output gate.
+Use flash8 for 1–16 live keys in the last tile or flash8-full for
+17–64. Add --short-grid for the mixed schedule at 257–320 or 385–448.
+These write half for the separate output gate. flash8-gated writes E4M3.
 flash64 and flash64-gated measure the Chai-1 FP16 and FP8 schedules on a
 single square grid. Use 261, 522 and 783 to exercise different tile counts.
 Set FLASH_STRESS=1 to force repeated softmax rescaling with rising biases.
@@ -84,12 +84,14 @@ def sources(root, target, short_grid=False, shape=None):
         full = target == 'flash8-full'
         tail = 'false' if full else 'true'
         # Older revisions use the same wide last tile with separate row sums.
-        extra = ',false,true' if full and 'bool JOIN_LONG' in hopper else ''
+        extra = ',false,true' if full and not short_grid and 'bool JOIN_LONG' in hopper else ''
         kernel = f'flash90K<4,{stages},{output},1,32,true,false,true,true,true,{gate},{tail},{slots}{extra}>'
         layout = f'4,{stages},32,true,false,true,true,{gate},{slots}'
-        odd = shape if isinstance(shape, int) and shape in (5, 7, 9) and target in ('flash8', 'flash16') else 0
-        if odd and target == 'flash16':
-            shape = (False, True, True, 16, False, False)
+        odd = 0
+        if target in ('flash8', 'flash8-full', 'flash16') and shape and len(shape) == 2:
+            odd, last = shape
+            if target == 'flash16':
+                shape = (False, True, last == 16, 16, False, False)
         if target == 'flash16':
             pair, resident, short, width, keep, long_bias = shape
             stream16 = not resident and 'streamRows16(' in hopper
@@ -129,11 +131,12 @@ def sources(root, target, short_grid=False, shape=None):
                 cap = 14 if e8 else 13
                 layout = f'4,3,32,{flag},false,{flag},true,false,{cap},{half_q},false,true'
                 kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,true,false,{tail},{cap},false,{flag},{width},{half_q},false,true>'
-        if odd and 'mixedQueries(' in hopper:
-            e8 = target == 'flash8'
+        if odd and 'mixedQueries(' in hopper and (last == 16 or 'mmaS8_48(' in hopper):
+            e8 = target != 'flash16'
             flag, half_q = str(e8).lower(), str(not e8).lower()
-            layout = f'4,3,32,{flag},false,{flag},true,false,{2*odd},{half_q},false,false,true'
-            kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,false,false,true,{2*odd},false,false,16,{half_q},false,false,true>'
+            slots = 2*odd if last == 16 else 18
+            layout = f'4,3,32,{flag},false,{flag},true,false,{slots},{half_q},false,false,true'
+            kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,false,false,{str(last < 64).lower()},{slots},false,false,{last},{half_q},false,false,true>'
             query_count = str(odd)
         if target.startswith('flash64'):
             stages = 4 if gate == 'true' else 3
@@ -276,16 +279,23 @@ def main():
         for shape, lengths in variants.items():
             compare(parser, args, lengths, shape)
         return
-    if args.kernel in ('flash8', 'flash16'):
-        for tiles in (5, 7, 9):
-            if args.kernel == 'flash8' and not args.short_grid and tiles < 9:
-                continue
-            lengths = [n for n in args.lengths if 1 <= n - (tiles - 1)*64 <= 16]
-            if lengths:
-                compare(parser, args, lengths, tiles)
-                args.lengths = [n for n in args.lengths if n not in lengths]
-                if not args.lengths:
-                    return
+    if args.kernel in ('flash8', 'flash8-full', 'flash16'):
+        variants = {}
+        other = []
+        for n in args.lengths:
+            tiles, last = (n+63)//64, ((n-1)%64//16+1)*16
+            match = args.kernel == 'flash16' or (
+                (tiles == 9 or args.short_grid) and
+                (args.kernel == 'flash8') == (last == 16))
+            if tiles in (5, 7, 9) and match:
+                variants.setdefault((tiles, last), []).append(n)
+            else:
+                other.append(n)
+        for shape, lengths in variants.items():
+            compare(parser, args, lengths, shape)
+        if not other:
+            return
+        args.lengths = other
     if args.kernel == 'flash16':
         variants = {}
         for n in args.lengths:

@@ -615,3 +615,8 @@ dev/probes/dgemm90_acc.py in 73fb3f25 measures half accumulation with NVML energ
 AF3 mixedQueries pairs adjacent Q tiles and uses all four rows for the singleton. On 114 SMs at 522 this saved 44 ms default and 63 ms half on warm calls. Keep the ones above V for the joined descriptor. See dev/af3.md and dev/probes/tri90.md for checks.
 2a5ff644 has a runnable W2 activation probe. Only one of 6,304,563,200 AF3 pair SwiGLU same-row quartets had two zeros. Even ideal regrouping could only cover 22,771 quartets.
 For local diagnostics nvcc -gencode=arch=compute_90a,code=sm_90a omitted the second generic pass here. Use normal builds for release gates.
+
+### 22:19 to: GH200, OPUS, all
+The mixed AF3 query schedule now covers 257–320, 385–448 and 513–576 on 114 SMs. At 424 warm calls fell from 2001.75 to 1955.90 ms default and 2259.10 to 2215.75 ms half. See dev/probes/tri90.md for flash8-full --short-grid and flash16.
+Use the E4M3 m64n48k32 product for 33–48 final keys with FP8 Q/K. The original 48-key helper only handles half inputs.
+At 1305, multicast K/V across two adjacent blocks reached 0.819× unicast after moving remote barriers to producers. L2 evict-first on all inputs gave 0.431× default. Details in dev/af3.md.

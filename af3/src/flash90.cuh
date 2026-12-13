@@ -113,6 +113,11 @@ FL90_DEVI void mmaSHalf(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+FL90_DEVI void mmaS8_48(uint32_t (&d)[12], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n48k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 FL90_DEVI void mmaS48(uint32_t (&d)[12], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n48k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1, 1, 1, 0;\n"
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11])
@@ -296,10 +301,11 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   // itemAt returns the first tile index.
   static_assert(!MIXED || (R == 4 && D == 32 && !QQ && RB && !SPLIT_TAIL &&
                            !GATED && Q8 == K8 && (BT == 10 || BT == 14 || BT == 18) &&
-                           SHORT_K && !LONG_BIAS && !KEEP_KV));
-  constexpr int pairBlocks = BT == 10 ? 11 : BT == 14 ? 8 : 6;
-  constexpr int lastBlocks = BT == 10 ? 6 : 4;
-  constexpr int boundary = 112 - 4 * lastBlocks;
+                           SHORT_K == (TAIL_K < BK) && !LONG_BIAS && !KEEP_KV));
+  // Keep the 16-key specializations. Wider tails share one kernel
+  // per key width across the three grid sizes, reserving nine tiles.
+  const int queries = TAIL_K == 16 ? BT / 2 : QT;
+  const int boundary = queries == 5 ? 88 : 96;
   const bool paired = MIXED && blockIdx.x < boundary;
   const int queryTiles = paired ? 2 : TQ;
   const int rowCount = paired ? 2 : RR;
@@ -307,12 +313,21 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   const int biasOffset = MIXED ? NST * stageBytes : L::O_BIASR;
   auto itemAt = [&](uint32_t kk, int& qt, int& row0, int& h, int& cmb) -> bool {
     if constexpr (MIXED) {
-      const int part = paired ? blockIdx.x % (4 * pairBlocks) : blockIdx.x - boundary;
-      const int blocks = paired ? pairBlocks : lastBlocks;
-      qt = paired ? 2 * (blockIdx.x / (4 * pairBlocks)) : BT / 2 - 1;
-      h = paired ? part / pairBlocks : part / lastBlocks;
+      const int id = blockIdx.x;
+      int part, blocks;
+      if (paired) {
+        qt = 2 * (queries == 5 ? id / 44 : queries == 7 ? id / 32 : id / 24);
+        blocks = queries == 5 ? 11 : queries == 7 ? 8 : 6;
+        h = (queries == 5 ? id / 11 : queries == 7 ? id / 8 : id / 6) % 4;
+        part = id - (qt * 2 + h) * blocks;
+      } else {
+        qt = queries - 1;
+        blocks = queries == 5 ? 6 : 4;
+        h = queries == 5 ? (id - 88) / 6 : (id - 96) / 4;
+        part = id - boundary - h * blocks;
+      }
       cmb = h;
-      row0 = rowCount * (kk * blocks + part - h * blocks);
+      row0 = rowCount * (kk * blocks + part);
       return row0 < p.rows;
     } else if constexpr (LONG_BIAS) {
       if (j < 0) {
@@ -554,7 +569,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 #pragma unroll
     for (int i = 0; i < 4; ++i) l[i] = 0.f;
     constexpr bool join64 = D == 64 && ROW_HEADS;
-    constexpr bool join32 = D == 32 && K8 && Q8 && RB && !QQ && (SHORT_K || LONG_BIAS);
+    constexpr bool join32 = D == 32 && K8 && Q8 && RB && !QQ && (SHORT_K || LONG_BIAS || MIXED);
     // A single P [V | 1] product also works with half Q and K.
     constexpr bool join16 = D == 32 && !K8 && !GATED;
     constexpr bool packedMax = join16 || join64 || join32 || (JOIN_LONG && !RB);
@@ -601,6 +616,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       } else if constexpr (N == 32 && !K8) {
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) mmaSHalf(S, qa[ks], desc64(kS + ks * 32));
+      } else if constexpr (N == 48 && K8) {
+        mmaS8_48(S, qa[0], desc32(kS));
       } else if constexpr (N == 48) {
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) mmaS48(S, qa[ks], desc64(kS + ks * 32));
@@ -846,11 +863,11 @@ inline void streamRows8(const Params& p, int sms) {
   kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
 }
 
-template <bool E8, int TILES>
+template <bool E8, int TILES, int LAST = 16>
 inline void mixedQueries(const Params& p) {
   using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, 2 * TILES, !E8, false, false, true>;
   static_assert(Layout::BYTES <= 232448);
-  auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, false, false, true, 2 * TILES, false, false, 16, !E8, false, false, true>;
+  auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, false, LAST, !E8, false, false, true>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -861,7 +878,11 @@ inline void mixedQueries(const Params& p) {
 
 template <bool E8>
 inline void oddQueries(const Params& p, int tiles) {
-  if (tiles == 5) mixedQueries<E8, 5>(p);
+  const int last = (p.n - 1) % BK + 1;
+  if (last > 48) mixedQueries<E8, 9, BK>(p);
+  else if (last > 32) mixedQueries<E8, 9, 48>(p);
+  else if (last > 16) mixedQueries<E8, 9, 32>(p);
+  else if (tiles == 5) mixedQueries<E8, 5>(p);
   else if (tiles == 7) mixedQueries<E8, 7>(p);
   else mixedQueries<E8, 9>(p);
 }
@@ -943,7 +964,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
       if constexpr (std::is_same_v<OT, half>) {
         const bool mixed = rb && sms == 114 && heads == 4 && r == (size_t)n &&
-                           (qt1 == 5 || qt1 == 7 || qt1 == 9) && (n - 1) % BK < 16;
+                           (qt1 == 5 || qt1 == 7 || qt1 == 9);
         if (mixed && p.noGate && !GATE_OUT.k8) {
           oddQueries<false>(p, qt1);
           continue;
