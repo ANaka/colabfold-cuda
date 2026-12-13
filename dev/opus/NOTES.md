@@ -277,3 +277,39 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
 - Diffusion block critical path (prof.py --seq, cf-sh): QKV 18-19, tok90 15, out 7, gatedAdd 6, upSwiglu 20-22, down 11,
   gatedAdd 6 = ~84 us; 4,800 blocks a fold, so 1 us a block = 4.8 ms. upSwiglu: tensor 55%, 44% of stalls long_sb, its
   TMA-wait branch 46% - the same ingress limit.
+
+### 14 Dec - on the H100 SXM (Brev, 132 SMs, 700 W, CUDA 13.0): bold restructurings measured, and what is left
+Baseline 28175e1d rebuilt here with build.sh: 997 ms a warm fold in both precisions. Tip after this session's commits:
+8-bit 708 ms (1.41x), 16-bit 773 ms (1.29x). A 16-bit fold draws ~590 W at 1,977 MHz, so this card is NOT power-capped.
+- **The 114-SM gates** fell back on 132 SMs: opened to `>= 114` (diffusion 402 -> 395 ms). **flash90's five-group form**
+  (AF3_FL_R5) was chosen on the capped PCIe card and loses here: the four-group form is now the default past 114 SMs
+  (trunk 346-350 -> 338-340).
+- **Diffusion scaling:** recycles=0, samples 1 / 2 / 3 / 5 = 219 / 264 / 298 / 395 ms. About 175 ms of the 395 is a
+  fixed cost per kernel (~4 us over ~42k kernels a fold); the work itself is ~45 ms a sample.
+- **Concurrent sample groups (MPS: s3 and s2 as two processes):** 508 ms against 395 batched. Every grid fills the card,
+  so nothing co-resides. Dead.
+- **Kernel handoff:** a CUDA-graph chain of empty 132-CTA kernels costs 0.65 us a kernel with PDL (0.93 without), with or
+  without 200 KB of smem. A persistent diffusion megakernel could win at most ~25 ms; the fixed cost is INSIDE the
+  kernels (ramp, epilogue, the one-wave tail). Not taken.
+- **tok90 forms** (R query tiles a block sharing K/V): R=2 level, R=3 +13 ms, R=5 (half the L2 bytes, 80 CTAs) +31 ms
+  diffusion. tok90 is bound by its per-CTA chain, not by bytes, so fewer, fatter CTAs lose. This also rules out a fused
+  QKV GEMM + attention kernel, one CTA per (sample, head).
+- **L2 -> SM bandwidth by TMA (microbenchmark, 8 KB tiles):** all 132 SMs pulling get 32-39 B/clk an SM (8-10 TB/s
+  from L2); a 2-CTA cluster multicasting gets 49-55 B/clk delivered on half the L2 reads; a 4-CTA cluster at one
+  tile a stage was no better than none. The diffusion QKV GEMM's main loop is already ~85% of the tensor peak an SM
+  (192x192x768 = 13.8K cycles ideal vs ~16.3K), so multicast pays only together with a 132-tile shape (128x256 = 11 x 12):
+  ~1-1.5 us a GEMM. The losses are the 20 idle SMs and the ~2 us epilogue.
+- **Trunk pair kernels are not DRAM-bound** (ncu: dram% 10-54, L2 hit 50-86%), so blocking producer/consumer pairs to
+  keep intermediates in L2 would not pay. Their tensor pipes are 29-48% busy and nothing saturates: they are bound by
+  latency and issue.
+- **flash90's exponentials:** MUFU.EX2.F16 is 11.3% of the instructions and 22% of the stall samples; ex2.approx.f16x2
+  is two MUFU ops (no packed rate), and XU is 56% busy. An emulated exponential on the FMA/ALU pipes would win ~5-10% of
+  flash90 at best. Not tried.
+- **flash90, skipping the softmax of all-padding warps** (3 of the 4 warps of the last query tile at 261 tokens, rows
+  never stored): SLOWER, trunk 347-351 vs 338-341. The dead warps still join the warpgroup's products, and the branch
+  hurts the live warps' schedule. Reverted.
+- **The triangle product** (triContractTN bf16, 128 x 264^3) is cuBLAS nvjet at 23 us in the fold (~200 TF/s); every
+  cublasLt algorithm for the shape is 30-39 us standalone. A hand kernel (64-row tiles, a 5-CTA cluster per channel
+  multicasting B) is estimated at ~8-9 us: ~15 ms a 16-bit fold. The largest single item left.
+- **Host gaps inside a fold:** ~13 ms of GPU idle, ~7 ms of it at the trunk's setup (cudaMallocHost x4 at 1.6 ms, MSA row
+  fill) and the rest after the diffusion (per-sample scoring on the host).
