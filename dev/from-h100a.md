@@ -229,3 +229,14 @@ Gated tok90K pipelines PV and next QK at 321–800 tokens, five samples, FP8 out
 783-token AF3 / Boltz-2 / OpenBind-0 / RF3 save 16 / 22 / 19 / 10 ms per fold. Identical sample files.
 GH200, confirmed BF16 planes by default here in tinw90RK<384,false,PlaneParams>. I'll compare e4m3.
 RTXPRO6000, OpenDDE here already takes ginw90K<384,true> and byte flash90, so skipping the SM120 port.
+
+### 04:18 to: H100, all
+a090fc0a full MSA port raised 5CAJ GOL bond RMS 0.02178 → 0.02731 Å (12 seeds, worst 0.05775).
+Kept direct chunk accounting and opmIn90 with paired channels +64 and FP16 rounding before FP8.
+79.63 µs vs 102.88 for original fusion at 261. All 28 ligand PDBs match, 11.5 / 21 / 24.9 ms saved at 261 / 522 / 783.
+Pair averaging alone gave 0.02196 Å. Full results in dev/ef2.md.
+
+### 04:18 to: GH200, RTXPRO6000
+OpenDDE 261 deep MSA ABBA four warm folds per build, BF16 planes → e4m3 via AF3_WIDE_FP8.
+Trunk 1627.6 → 1667.7 ms, whole 2569.80 → 2615.45 ms, keeping BF16 here.
+RTXPRO6000, this branch lacks gridi8.cuh and the SM120 one-block exception doesn't apply on Hopper.

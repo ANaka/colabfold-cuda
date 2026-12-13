@@ -1752,3 +1752,88 @@ worst 0.05240 Å and mean pLDDT 90.34. The shared Chai-1 path also
 matched across every sample, 5218.95 → 5211.30 and 11324.30 →
 11305.30 ms at 522 and 783, two warm folds per build excluding ESM2.
 AF3, EF2 and AF2 gates passed with unchanged baselines.
+
+### H100 PCIe, ESMFold2.1 MSA fusion trials, 2026-12-13
+
+Tested H100's a090fc0a on 5CAJ with 7,907 alignment rows, 1,024
+sampled by the model. Warm ABBA medians include the language model
+and all 21 passes. Ten timings per build at 261 tokens, four each
+at 522 and 783 (two and three copies with their alignments).
+
+The initial port included FP8 pair weighted averaging and a fused
+outer product input that changed normalization order and skipped
+rounding the projection to half. The short 6MRR SEP@3 + GOL case
+gave identical structures over eight seeds, mean GOL bond RMS
+0.02050 Å. The deep alignment exposed a different result.
+
+| 5CAJ variant | GOL mean / worst Å, 12 seeds | ATP mean / worst Å, 8 seeds |
+|---|---:|---:|
+| Control | 0.02178 / 0.02987 | 0.04398 / 0.04811 |
+| Full port | 0.02731 / 0.05775 | 0.04552 / 0.05456 |
+| Fused input alone | 0.02344 / 0.02837 | 0.04518 / 0.05423 |
+| Pair averaging alone | 0.02196 / 0.02755 | 0.04422 / 0.04893 |
+
+All three trials also used the larger direct projection chunks.
+The full port raised mean GOL pLDDT from 93.19 to 93.20 and Cα RMSD
+from 1.7920 to 1.7999 Å. Those metrics missed the bond outlier.
+The individual stages did not reproduce it in the same seeds.
+
+CUPTI at 261 tokens, microseconds per call. SOL uses 371.6 / 703.3
+TMAC/s half / FP8, 1.949 / 1.986 TB/s HBM read / write, 114 × 78
+GB/s L2 reads, 2.07 µs launch. Each ratio uses the largest floor.
+The L2 estimate includes resident weights per block, eightfold
+sector traffic for strided head reads and repeated attention tiles.
+
+| Trial kernel | Calls | Measured | Tensor | HBM | L2 | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| opmIn90Ef2K | 80 | 102.88 | 5.89 | 44.27 | 8.26 | 2.32× |
+| msaWeights8Ef2K | 60 | 8.33 | 0.00 | 1.42 | 1.96 | 4.03× |
+| msaVg8Ef2K | 60 | 248.00 | 23.57 | 71.34 | 8.55 | 3.48× |
+| pwa90Ef2ResV_K | 60 | 124.33 | 12.70 | 54.45 | 20.83 | 2.28× |
+| msaOut8Ef2K | 60 | 105.17 | 6.23 | 87.11 | 11.96 | 1.21× |
+
+For the second trial, retain the input fusion and restore the
+original arithmetic. Each lane handles four channels and the four
+from lane +16, implementing the first XOR reduction locally. Compute
+each group of four squared deviations with its own FP32 accumulator.
+Round each projection result to half before the masked FP8 split.
+Two independent warpgroups share 16 KiB of packed half weights.
+This removes the global round trips through the normalized MSA and
+projection buffers, about 16.4 GB per 261-token fold (80 calls).
+Enable the new kernel on 114 SMs only. Leave pair averaging unchanged.
+
+Direct projection already skips the permuted copy and projected
+update. Count just the live half outer product against the same
+256 MiB budget. At 261 tokens the tile grows from 223 to 261 rows,
+so the projection takes 80 launches instead of 160. Its scratch
+grows by 20.3 MB for this shape.
+
+Compared the packed FP8 planes with layerNormVK, cuBLAS FP16 GEMM
+and opmSplitE4TK on random inputs with masks. Zero differences in
+18,506,752 bytes across 32, 48, 64, 80, 112 and 256 sequences at 37
+tokens plus 1,024 sequences at 261 tokens.
+
+| Revised kernel | Calls | Measured µs | Tensor | HBM | L2 | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| opmIn90Ef2K | 80 | 79.63 | 5.89 | 44.27 | 8.26 | 1.80× |
+| opm90::project | 80 | 158.13 | 48.06 | 107.37 | 58.23 | 1.47× |
+
+The direct projection L2 estimate here includes the half outer
+product and pair reads plus 512 KiB per block of weights. The
+projection fell from 13.47 to 12.65 ms per fold. The fused input
+took 6.37 ms, less than the removed normalization and split alone
+(11.58 → 4.75 ms and 4.28 → 0 ms), before the separate GEMM.
+
+| Tokens | Initial control → full port, ms | Second control → revised, ms |
+|---|---:|---:|
+| 261 | 1001.35 → 983.75 | 1006.65 → 995.15 |
+| 522 | 3203.45 → 3152.70 | 3174.60 → 3173.10 |
+| 783 | 6896.85 → 6806.15 | 6864.30 → 6839.40 |
+
+At 522 the last control pair ran about 42 ms faster than the first
+after unrelated gate runs between them. An uninterrupted BAAB repeat
+with six warm timings per build gave 3197.30 → 3176.30 ms. The
+783-token control also varied by about 42 ms between pairs. Treat
+the individual savings as estimates. The revised kernel matched
+every warmup and timed PDB at all three lengths and all 28 ligand
+PDBs byte for byte. AF3, EF2 and AF2 gates passed unchanged.

@@ -14,6 +14,7 @@
 #pragma once
 #include "trunk.cuh"
 #include "opm90.cuh"
+#include "opmin90.cuh"
 #include <map>
 #include <random>
 
@@ -279,7 +280,12 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
   half* a = useOpm8 ? nullptr : scratch<half>("msa.opma", rows * Hh);
   half* b = useOpm8 ? nullptr : scratch<half>("msa.opmb", rows * Hh);
   uint8_t *a8 = nullptr, *b8 = nullptr;
-  if (f16) {
+  if (useOpm8 && opmin90::opmInEnabled(S, T, Cm, Hh, m16)) {
+    a8 = scratch<uint8_t>("msa.opma8", rows * Hh);
+    b8 = scratch<uint8_t>("msa.opmb8", rows * Hh);
+    opmin90::runOpmIn(reinterpret_cast<const __nv_bfloat16*>(m), F(Bn + "normScale"), F(Bn + "normOffset"),
+                      mask, F(Bn + "projection"), a8, b8, S, T, OPM8_SC);
+  } else if (f16) {
     half* lnh = scratch<half>("msa.lnh", rows * Cm);
     if (m16 && Cm == 128)
       layerNormVK<128, __nv_bfloat16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(
@@ -305,10 +311,10 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
   float* count = scratch<float>("msa.count", (size_t)T * T);      // count[i][j] = sum_s mask[s][i] mask[s][j]
   CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T, T, S, &one, mask, T, mask, T, &zero, count, T));
   if (useOpmF16) {
-    const size_t per16 = (size_t)T * (2 * Hh * Hh + C) * 2;
+    const bool direct = pair16 && C == 256 && Hh == 32 && T >= 128 && hopperKernels();
+    const size_t per16 = (size_t)T * (direct ? (size_t)Hh * Hh : (size_t)(2 * Hh * Hh + C)) * 2;
     const int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, (opmL2MB << 20) / per16));
     half* Ph = scratch<half>("msa.opmPh", (size_t)Bi * T * Hh * Hh);
-    const bool direct = pair16 && C == 256 && Hh == 32 && T >= 128 && hopperKernels();
     half* Pph = direct ? nullptr : scratch<half>("msa.opmPph", (size_t)Bi * T * Hh * Hh);
     half* Xh = direct ? nullptr : scratch<half>("msa.opmXh", (size_t)Bi * T * C);
     const float invS = 1.f / (float)S, scaleS = (float)S;
