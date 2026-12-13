@@ -584,7 +584,7 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
                   const TI* __restrict__ scale, const TI* __restrict__ shift, int lds, TO* __restrict__ out,
                   int C, int period, bool noRes = false,
                   const TI* __restrict__ scale2 = nullptr, const TI* __restrict__ shift2 = nullptr, TO* __restrict__ out2 = nullptr,
-                  const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr, float e8 = 0.f) {
+                  const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr, float e8 = 0.f, float e8b = 0.f) {
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) { scale += oN; shift += oN; if (scale2) { scale2 += oN; shift2 += oN; } if (gate) gate += oR; if (gate2) gate2 += oR; } }
   if constexpr (NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
@@ -659,7 +659,8 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
       o2b[2] = __floats2half2_rn(sb2.x * n1x + hb2.x, sb2.y * n1y + hb2.y);
       o2b[3] = __floats2half2_rn(sb3.x * n1z + hb3.x, sb3.y * n1w + hb3.y);
       if constexpr (E8B) {
-        auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * e8, b * e8)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+        const float sb = e8b > 0.f ? e8b : e8;
+        auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * sb, b * sb)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
         const uint32_t lo = q2(sb0.x * n0x + hb0.x, sb0.y * n0y + hb0.y) | (q2(sb1.x * n0z + hb1.x, sb1.y * n0w + hb1.y) << 16);
         const uint32_t hi = q2(sb2.x * n1x + hb2.x, sb2.y * n1y + hb2.y) | (q2(sb3.x * n1z + hb3.x, sb3.y * n1w + hb3.y) << 16);
         *(uint2*)((uint8_t*)out2 + (size_t)r * 768 + c) = make_uint2(lo, hi);
@@ -818,6 +819,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
       if (C == 768) {
         constexpr unsigned th = (std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96u : 192u;
         if constexpr (std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
+          if (ADALN_E8 > 0.f && ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, true, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8, ADALN_E8B); return; }
           if (ADALN_E8 > 0.f) { gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return; }
           if (ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B); return; }
           if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
@@ -1599,26 +1601,37 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if (tok) qkvg = (T*)qS[b % 2]->local;
     // (a block whose transition reads the block's INPUT - Chai-1, RoseTTAFold 3 - on a Hopper card: that second output written
     // e4m3 at x16 for upSwiglu90K, the fused FP8 widening + SwiGLU. AF3_NR8=0 for the f16 path)
-    bool nr8 = false; uint8_t* nrTn8 = nullptr;
+    // (AF3_DT_QKV8: QKVg projection in e4m3 on Hopper when fp8TriHopper() is on - AF3_DT_QKV8=0 for f16, AF3_QKV8_SC for scale)
+    bool nr8 = false, qkv8 = false; uint8_t *nrTn8 = nullptr, *x8 = nullptr;
+    const float qkv8Sc = []() { static const float s = getenv("AF3_QKV8_SC") ? (float)atof(getenv("AF3_QKV8_SC")) : 16.f; return s; }();
     if constexpr (std::is_same_v<T, half>) {
       static const bool on = fp8TriHopper() && !(getenv("AF3_NR8") && !atoi(getenv("AF3_NR8"))) && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")))
                              && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8"))) && !(getenv("AF3_UPSW90") && !atoi(getenv("AF3_UPSW90")));
-      nr8 = on && noResidual && !tok && C == 768 && I == 1536 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0
+      static const bool q8on = fp8TriHopper() && getenv("AF3_DT_QKV8") && atoi(getenv("AF3_DT_QKV8"));
+      nr8 = on && noResidual && !tok && !shardedQ && C == 768 && I == 1536 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
+      qkv8 = q8on && !tok && !shardedQ && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
+      if (qkv8) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
     }
     if (krows) {
       if (noResidual) {
+        if (qkv8) ADALN_E8 = qkv8Sc;
         if (nr8) ADALN_E8B = adaln8Scale();
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
-                         at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n, false,
+                         at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : at(x, C), krows, C, n, false,
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), nr8 ? reinterpret_cast<T*>(nrTn8) : at(tn, C),
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
-        ADALN_E8B = 0.f;
+        ADALN_E8 = 0.f; ADALN_E8B = 0.f;
+        if (qkv8) e8Sat("denoiser: QKV AdaLN (qkv8Sc)", x8, (size_t)krows * C);
         if (nr8) e8Sat("denoiser: transition AdaLN (adaln8Scale, input-fed)", nrTn8, (size_t)krows * C);
-      } else
+      } else {
+        if (qkv8) ADALN_E8 = qkv8Sc;
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
-                         at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n);
+                         at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : at(x, C), krows, C, n);
+        ADALN_E8 = 0.f;
+        if (qkv8) e8Sat("denoiser: QKV AdaLN (qkv8Sc)", x8, (size_t)krows * C);
+      }
     }
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
@@ -1632,7 +1645,28 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // and project just the three live matrices into contiguous rows.
       qkvOnly = tokenAttention && ADA_RAW && !kqNorm && grows > 1024 && tri90::smCount() == 114;
     }
-    if (qkvOnly) {
+    if (qkv8) {
+      if constexpr (std::is_same_v<T, half>) {
+        std::string wq = qkvOnly ? concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
+                                                                  {B + ".vProjection", Wd, false}})
+                                 : qkvgWeight(B, C, Wd, false);
+        const int NQ = qkvOnly ? 3 * Wd : 4 * Wd;
+        static std::map<const half*, std::pair<uint8_t*, float>> qkvPacked8;
+        static const bool hook = (FORGET_HOOKS.push_back([] { qkvPacked8.clear(); }), true);
+        (void)hook;
+        const half* wPtr = Wh(wq);
+        auto& w8 = qkvPacked8[wPtr];
+        if (!w8.first) {
+          const half* km = ptc::kMajor(wPtr, C, NQ);
+          const size_t e = (size_t)NQ * C;
+          const float mx = tri90::absMaxH(km, e);
+          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+          w8.first = tri90_wpool8(e);
+          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+        }
+        fp8GemmTN(NQ, (int)grows, C, 1.f / (qkv8Sc * w8.second), w8.first, C, 0, x8, C, 0, qkvg, NQ, 0, 1, CUDA_R_16F);
+      }
+    } else if (qkvOnly) {
       auto wq = concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
                                                 {B + ".vProjection", Wd, false}});
       linear<T, T>(x, qkvg, grows, C, 3 * Wd, wq);

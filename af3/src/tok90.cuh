@@ -38,6 +38,16 @@ inline LF_TLS float TOK90_E8 = 0.f;
 inline LF_TLS bool TOK90_RAN = false;
 
 #if LF_FL90
+FL90_DEVI void mmaSHalf(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n32k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+FL90_DEVI void mmaS48(uint32_t (&d)[12], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n48k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1, 1, 1, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 FL90_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
 FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
   uint16_t r;
@@ -47,10 +57,11 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 #endif
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
-template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, bool SHORT_K = false>
+template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, int LAST_K = BK, bool SAMPLES_FIRST = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
   PDL_WAIT(); PDL_TRIGGER();
+  constexpr bool SHORT_K = LAST_K < BK;
   constexpr bool SINGLE = MB >= 3;
   using L = Lay<R, NST, QKV, SINGLE>;
   extern __shared__ uint8_t smem_raw[];
@@ -68,12 +79,27 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
-  // a persistent block: work items blockIdx.x, + gridDim.x, ... - (sample, head, query group), the query group fastest
+  // Group the five samples of a query tile so they fetch the same
+  // bias together. Keep adjacent query groups on the same head for K/V.
+  auto locate = [&](int item, int& qg0, int& h, int& row) {
+    if constexpr (SAMPLES_FIRST) {
+      const int group = item / 5;
+      qg0 = (group % QGN) * R;
+      h = group / QGN;
+      row = item % 5;
+    } else {
+      const int rest = item / QGN;
+      qg0 = (item % QGN) * R;
+      h = rest % p.heads;
+      row = rest / p.heads;
+    }
+  };
   if (wg == R) {                          // ---- the loads
     if (lane == 0) {
       uint32_t u = 0, k = 0;
       auto issueQG = [&](int item, uint32_t kk) {
-        const int qg0 = (item % QGN) * R, rest = item / QGN, h = rest % p.heads, row = rest / p.heads;
+        int qg0, h, row;
+        locate(item, qg0, h, row);
         if (kk >= 2) barWait(qEmpty + (kk & 1), ((kk >> 1) - 1) & 1);
         const uint32_t qg = su(smem) + L::QGS + (kk & 1) * L::QG;
         barExpect(qFull + (kk & 1), L::QG);
@@ -85,7 +111,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       };
       if ((int)blockIdx.x < p.items) issueQG(blockIdx.x, 0);
       for (int item = blockIdx.x; item < p.items; item += gridDim.x, ++k) {
-        const int qg0 = (item % QGN) * R, rest = item / QGN, h = rest % p.heads, row = rest / p.heads;
+        int qg0, h, row;
+        locate(item, qg0, h, row);
         if (!SINGLE && item + (int)gridDim.x < p.items) issueQG(item + gridDim.x, k + 1);
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = u % NST;
@@ -111,7 +138,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
   half* Ys = reinterpret_cast<half*>(smem + L::YS) + (size_t)(wg * 4 + warp) * 16 * D;
   uint32_t u = 0, k = 0;
   for (int item = blockIdx.x; item < p.items; item += gridDim.x, ++k) {
-    const int qg0 = (item % QGN) * R, rest = item / QGN, h = rest % p.heads, row = rest / p.heads, q0 = (qg0 + wg) * BQ;
+    int qg0, h, row;
+    locate(item, qg0, h, row);
+    const int q0 = (qg0 + wg) * BQ;
     barWait(qFull + (k & 1), (k >> 1) & 1);
     const half* Qs = reinterpret_cast<const half*>(smem + L::QGS + (k & 1) * L::QG + wg * (QKV ? 1 : 2) * KV_B);
     const int ql = warp * 16 + g;
@@ -147,17 +176,18 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
     float smx0 = -INFINITY, smx1 = -INFINITY;
     __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
 
-    auto loadAndQK = [&](uint32_t (&S)[16], uint32_t st, int t) {
+    auto loadAndQK = [&](auto& S, uint32_t st, int t) {
+      constexpr int keys = (int)(sizeof(S) / sizeof(S[0])) * 4;
       const uint32_t bS = st + wg * BIAS_B, kS = st + R * BIAS_B;
 #pragma unroll
-      for (int nb = 0; nb < 8; nb += 2) {
+      for (int nb = 0; nb < keys / 8; nb += 2) {
         uint32_t r4[4];
         ldsm4x(r4, bS + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
         S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
       }
-      if (!SHORT_K && t == tiles - 1) {                 // keys past n: -inf
+      if (keys < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
 #pragma unroll
-        for (int nb = 0; nb < 8; ++nb) {
+        for (int nb = keys == 48 ? 4 : 0; nb < keys / 8; ++nb) {
           const int jg = t * BK + nb * 8 + tig * 2;
           if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
           if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -165,16 +195,31 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       }
       fenceR(S);
       wgFence();
-      mmaS(S, qa[0], desc64(kS));
-      mmaS(S, qa[1], desc64(kS + 32));
-      mmaS(S, qa[2], desc32(kS + PL32));
+      if constexpr (keys == 16) {
+        mmaSTail(S, qa[0], desc64(kS));
+        mmaSTail(S, qa[1], desc64(kS + 32));
+        mmaSTail(S, qa[2], desc32(kS + PL32));
+      } else if constexpr (keys == 32) {
+        mmaSHalf(S, qa[0], desc64(kS));
+        mmaSHalf(S, qa[1], desc64(kS + 32));
+        mmaSHalf(S, qa[2], desc32(kS + PL32));
+      } else if constexpr (keys == 48) {
+        mmaS48(S, qa[0], desc64(kS));
+        mmaS48(S, qa[1], desc64(kS + 32));
+        mmaS48(S, qa[2], desc32(kS + PL32));
+      } else {
+        mmaS(S, qa[0], desc64(kS));
+        mmaS(S, qa[1], desc64(kS + 32));
+        mmaS(S, qa[2], desc32(kS + PL32));
+      }
       wgCommit();
     };
-    auto softmaxAndScale = [&](uint32_t (&S)[16], int t) {
+    auto softmaxAndScale = [&](auto& S, int t) {
+      constexpr int keys = (int)(sizeof(S) / sizeof(S[0])) * 4;
       fenceR(S);
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-      for (int nb = 1; nb < 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+      for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
       __half2 sh0, sh1;
       if constexpr (SINGLE) {
         float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
@@ -225,29 +270,52 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         sh0 = hn0; sh1 = hn1;
       }
 #pragma unroll
-      for (int nb = 0; nb < 8; ++nb) {
+      for (int nb = 0; nb < keys / 8; ++nb) {
         S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), sh0)));
         S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), sh1)));
       }
     };
-    auto issuePVAndSumL = [&](uint32_t (&S)[16], uint32_t st) {
+    auto issuePVAndSumL = [&](auto& S, uint32_t st) {
+      constexpr int keys = (int)(sizeof(S) / sizeof(S[0])) * 4;
       const uint32_t vS = st + R * BIAS_B + KV_B;
       fenceR(S); fenceF(o0); fenceF(o1);
       wgFence();
 #pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
+      for (int kk = 0; kk < keys / 16; ++kk) {
         mmaO(o0,   S + 4 * kk, desc64(vS + kk * 1024));
         mmaO16(o1, S + 4 * kk, desc32(vS + PL32 + kk * 512));
       }
       wgCommit();
-      __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
-      __half2 a2 = __hadd2(asH2(S[8]), asH2(S[10])), a3 = __hadd2(asH2(S[12]), asH2(S[14]));
-      __half2 b0 = __hadd2(asH2(S[1]), asH2(S[3])), b1 = __hadd2(asH2(S[5]), asH2(S[7]));
-      __half2 b2 = __hadd2(asH2(S[9]), asH2(S[11])), b3 = __hadd2(asH2(S[13]), asH2(S[15]));
-      float2 fa0 = __half22float2(__hadd2(a0, a1)), fa1 = __half22float2(__hadd2(a2, a3));
-      float2 fb0 = __half22float2(__hadd2(b0, b1)), fb1 = __half22float2(__hadd2(b2, b3));
-      l0 += (fa0.x + fa0.y) + (fa1.x + fa1.y);
-      l1 += (fb0.x + fb0.y) + (fb1.x + fb1.y);
+      if constexpr (keys == 16) {
+        const float2 a = __half22float2(__hadd2(asH2(S[0]), asH2(S[2])));
+        const float2 b = __half22float2(__hadd2(asH2(S[1]), asH2(S[3])));
+        l0 += a.x + a.y;
+        l1 += b.x + b.y;
+      } else if constexpr (keys == 32) {
+        __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
+        __half2 b0 = __hadd2(asH2(S[1]), asH2(S[3])), b1 = __hadd2(asH2(S[5]), asH2(S[7]));
+        float2 fa = __half22float2(__hadd2(a0, a1)), fb = __half22float2(__hadd2(b0, b1));
+        l0 += fa.x + fa.y;
+        l1 += fb.x + fb.y;
+      } else if constexpr (keys == 48) {
+        __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
+        __half2 a2 = __hadd2(asH2(S[8]), asH2(S[10]));
+        __half2 b0 = __hadd2(asH2(S[1]), asH2(S[3])), b1 = __hadd2(asH2(S[5]), asH2(S[7]));
+        __half2 b2 = __hadd2(asH2(S[9]), asH2(S[11]));
+        float2 fa0 = __half22float2(__hadd2(a0, a1)), fa1 = __half22float2(a2);
+        float2 fb0 = __half22float2(__hadd2(b0, b1)), fb1 = __half22float2(b2);
+        l0 += (fa0.x + fa0.y) + (fa1.x + fa1.y);
+        l1 += (fb0.x + fb0.y) + (fb1.x + fb1.y);
+      } else {
+        __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
+        __half2 a2 = __hadd2(asH2(S[8]), asH2(S[10])), a3 = __hadd2(asH2(S[12]), asH2(S[14]));
+        __half2 b0 = __hadd2(asH2(S[1]), asH2(S[3])), b1 = __hadd2(asH2(S[5]), asH2(S[7]));
+        __half2 b2 = __hadd2(asH2(S[9]), asH2(S[11])), b3 = __hadd2(asH2(S[13]), asH2(S[15]));
+        float2 fa0 = __half22float2(__hadd2(a0, a1)), fa1 = __half22float2(__hadd2(a2, a3));
+        float2 fb0 = __half22float2(__hadd2(b0, b1)), fb1 = __half22float2(__hadd2(b2, b3));
+        l0 += (fa0.x + fa0.y) + (fa1.x + fa1.y);
+        l1 += (fb0.x + fb0.y) + (fb1.x + fb1.y);
+      }
     };
 
     const int fullTiles = SHORT_K ? (tiles - 1) : tiles;
@@ -298,68 +366,18 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       }
     }
     if constexpr (SHORT_K) {
-      const int t = tiles - 1, s = u % NST;
+      // Consume the same ring slot as a full tile. Omitted columns
+      // have zero probability, so they contribute nothing to PV or L.
+      const int s = u % NST;
       barWait(full + s, (u / NST) & 1);
       const uint32_t st = su(smem) + s * L::STAGE;
-      const uint32_t bS = st + wg * BIAS_B, kS = st + R * BIAS_B, vS = kS + KV_B;
-      uint32_t St[4];
-      ldsm4x(St, bS + brow * 128 + (((bkb ^ (brow & 7))) << 4));
-#pragma unroll
-      for (int nb = 0; nb < 2; ++nb) {
-        const int jg = t * BK + nb * 8 + tig * 2;
-        if (jg >= n) { St[2 * nb] = (St[2 * nb] & 0xFFFF0000u) | 0xFC00u; St[2 * nb + 1] = (St[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
-        if (jg + 1 >= n) { St[2 * nb] = (St[2 * nb] & 0xFFFFu) | 0xFC000000u; St[2 * nb + 1] = (St[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
-      }
-      fenceR(St); wgFence();
-      mmaSTail(St, qa[0], desc64(kS)); mmaSTail(St, qa[1], desc64(kS + 32)); mmaSTail(St, qa[2], desc32(kS + PL32));
-      wgCommit(); wgWait0(); fenceR(St);
-      __half2 x0 = __hmax2(asH2(St[0]), asH2(St[2])), x1 = __hmax2(asH2(St[1]), asH2(St[3]));
-      __half2 sh0, sh1;
-      if constexpr (SINGLE) {
-        float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
-        const bool fullStep = __any_sync(~0u, (t0 > smx0 + 8.f) | (t1 > smx1 + 8.f));
-        if (fullStep) {
-          t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-          t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
-          const float n0 = __half2float(__float2half(fmaxf(smx0, t0))), n1 = __half2float(__float2half(fmaxf(smx1, t1)));
-          const float c0 = exp2f(smx0 - n0), c1 = exp2f(smx1 - n1);
-          smx0 = n0; smx1 = n1;
-#pragma unroll
-          for (int et = 0; et < 4; ++et) { o0[4 * et] *= c0; o0[4 * et + 1] *= c0; o0[4 * et + 2] *= c1; o0[4 * et + 3] *= c1; }
-#pragma unroll
-          for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
-          l0 *= c0; l1 *= c1;
-        }
-        sh0 = __float2half2_rn(smx0); sh1 = __float2half2_rn(smx1);
-      } else {
-        const bool fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
-        if (fullStep) {
-          __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-          both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-          both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-          const float t0 = __low2float(both), t1 = __high2float(both);
-          const float mx0 = __low2float(hn0), mx1 = __low2float(hn1);
-          const float n0 = __half2float(__float2half(fmaxf(mx0, t0))), n1 = __half2float(__float2half(fmaxf(mx1, t1)));
-          const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
-#pragma unroll
-          for (int et = 0; et < 4; ++et) { o0[4 * et] *= c0; o0[4 * et + 1] *= c0; o0[4 * et + 2] *= c1; o0[4 * et + 3] *= c1; }
-#pragma unroll
-          for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
-          l0 *= c0; l1 *= c1;
-          hn0 = __float2half2_rn(n0); hn1 = __float2half2_rn(n1);
-        }
-        sh0 = hn0; sh1 = hn1;
-      }
-      St[0] = ex2h2(asU32(__hsub2(asH2(St[0]), sh0))); St[1] = ex2h2(asU32(__hsub2(asH2(St[1]), sh1)));
-      St[2] = ex2h2(asU32(__hsub2(asH2(St[2]), sh0))); St[3] = ex2h2(asU32(__hsub2(asH2(St[3]), sh1)));
-      fenceR(St); fenceF(o0); fenceF(o1); wgFence();
-      mmaO(o0, St, desc64(vS));
-      mmaO16(o1, St, desc32(vS + PL32));
-      wgCommit();
-      float2 fa = __half22float2(__hadd2(asH2(St[0]), asH2(St[2])));
-      float2 fb = __half22float2(__hadd2(asH2(St[1]), asH2(St[3])));
-      l0 += fa.x + fa.y; l1 += fb.x + fb.y;
-      wgWait0(); fenceF(o0); fenceF(o1);
+      uint32_t St[LAST_K / 4];
+      loadAndQK(St, st, fullTiles);
+      wgWait0();
+      softmaxAndScale(St, fullTiles);
+      issuePVAndSumL(St, st);
+      wgWait0();
+      fenceF(o0); fenceF(o1);
       if (lane == 0) barArrive(empty + s);
       ++u;
     }
@@ -428,18 +446,31 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
   const int QT = (n + BQ - 1) / BQ;
   p.items = (int)((size_t)((QT + R - 1) / R) * heads * rows);
-  const bool useShort = shortTail(sms) && n >= 128 && (n - 1) % BK < 16;
   auto launch = [&](auto e8Tag, auto pipeTag, unsigned grid) {
     constexpr bool E8 = decltype(e8Tag)::value, PIPE = decltype(pipeTag)::value;
-    auto go = [&](auto skTag) {
-      constexpr bool SK = decltype(skTag)::value;
-      auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, SK>;
+    auto dispatch = [&](auto tail, auto samplesFirst) {
+      auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, decltype(samplesFirst)::value>;
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
       if (rows * (size_t)n <= 1536) pdlLaunch(kernel, dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p);
       else kernel<<<grid, L::THREADS, L::BYTES, STREAM>>>(p);
     };
-    if (useShort) go(std::true_type{}); else go(std::false_type{});
+    auto go = [&](auto tail) {
+      if constexpr (R == 2 || MB == 3) {
+        if (sms == 114 && rows == 5 && heads == 16 && n >= 385)
+          return dispatch(tail, std::true_type{});
+      }
+      dispatch(tail, std::false_type{});
+    };
+    if (shortTail(sms) && n >= 128) {
+      const int last = (n - 1) % BK + 1;
+      if (last <= 16) return go(std::integral_constant<int, 16>{});
+      if constexpr (!QKV && MB != 2) {
+        if (last <= 32 && rows == 5 && heads == 16) return go(std::integral_constant<int, 32>{});
+        if (last <= 48 && rows == 5 && heads == 16) return go(std::integral_constant<int, 48>{});
+      }
+    }
+    go(std::integral_constant<int, BK>{});
   };
   if (SINGLE && p.e8 > 0.f) { launch(std::true_type{}, std::false_type{}, (unsigned)p.items); return; }
   if (!SINGLE && p.e8 > 0.f) {
