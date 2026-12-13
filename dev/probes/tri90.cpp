@@ -84,9 +84,11 @@ int main(int argc, char** argv) {
   const std::string name = argv[1];
   const int n = std::atoi(argv[2]);
   const bool grid = name == "grid" || name == "grid-t";
+  const bool gated = name == "flash8-gated", flash = gated || name == "flash8";
+  if (flash && (n > 832 || (n - 1) % 64 >= 16)) return 2;
   const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fusion8;
   const bool fp8 = name == "input8" || fusion8;
-  if (n < 193 || n > 1400 || (!grid && !(n % 16))) {
+  if (n < 193 || n > 1400 || (!grid && !flash && !(n % 16))) {
     std::fprintf(stderr, "Use 193-1400 tokens and padded lengths for triangle kernels\n");
     return 2;
   }
@@ -112,10 +114,13 @@ int main(int argc, char** argv) {
   const int full = (fusion || fp8 ? rows : int(np / 2)) * ((n + 63) / 64);
   const int body = (fusion || fp8 ? rows : edgeRows * 4) * (n / 64);
   auto waves = [&](int tiles) { return (tiles + sms - 1) / sms; };
-  const bool edge = !grid && n % 64 <= 16 && (fusion || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
-  const int tiles = grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
+  const int qt = (n + 63) / 64;
+  const int groups = std::min(4 * ((n + 3) / 4), sms / qt);
+  if (flash && groups < 4) return 2;
+  const bool edge = !grid && !flash && n % 64 <= 16 && (fusion || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
+  const int tiles = flash ? groups * qt : grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
   const size_t pairBytes = size_t(L) * L * 512;
-  CUdeviceptr z = buffer(pairBytes, 0x3f00);
+  CUdeviceptr z = flash ? 0 : buffer(pairBytes, 0x3f00);
   CUdeviceptr gamma = buffer(1024, 0), beta = buffer(1024, 0);
   CK(cuMemsetD32(gamma, 0x3f800000, 256));
   const auto bf = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, hf = CU_TENSOR_MAP_DATA_TYPE_FLOAT16;
@@ -140,6 +145,39 @@ int main(int argc, char** argv) {
   };
   void* param = fusion ? static_cast<void*>(&f) : static_cast<void*>(&a);
   int size = fusion ? sizeof(f) : sizeof(a);
+#ifdef FLASH_PROBE
+  fl90::Params att{};
+  if (flash) {
+    constexpr unsigned W = 128;
+    const unsigned stride = (L + 7) / 8 * 8;
+    const auto qkvg = buffer(size_t(L)*L*8*W, 0x2020);
+    const auto bias = buffer(size_t(L)*stride*8, 0x3800);
+    if (std::getenv("FLASH_STRESS")) {
+      // Raise the bias every tile to exercise the running-max rescale.
+      std::vector<uint16_t> ramp(size_t(L)*stride*4);
+      for (size_t i = 0; i < ramp.size(); ++i) {
+        const unsigned tile = (i % stride) / 64;
+        ramp[i] = static_cast<uint16_t>((tile ? 0x4800 + (tile - 1)*0x200 : 0x3800) + (i*37 % 128));
+      }
+      CK(cuMemcpyHtoD(bias, ramp.data(), ramp.size()*2));
+    }
+    att.mq = tiled(qkvg, hf, {4*W,L,L}, {32,64,1}, CU_TENSOR_MAP_SWIZZLE_64B);
+    att.mb = tiled(bias, hf, {stride,L,4}, {64,64,1});
+    att.mk8 = tiled(qkvg, u8, {8*W,L,L}, {32,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
+    att.mq8 = tiled(qkvg, u8, {8*W,L,L}, {32,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    att.out = reinterpret_cast<void*>(output(size_t(L)*L*W*(gated ? 1 : 2)));
+    att.outRowStride = L*W;
+    att.outPosStride = W;
+    att.n = att.rows = n;
+    att.heads = 4;
+    att.items = qt * ((n+3)/4) * 4;
+    att.scale = 0.1767766953f;
+    att.outSc = gated ? 8.f : 1.f;
+    att.noGate = !gated;
+    param = &att;
+    size = sizeof(att);
+  } else
+#endif
 #ifdef GRID_PROBE
   Q16Params g{};
   if (grid) {
@@ -238,16 +276,24 @@ int main(int argc, char** argv) {
       if (r) k.times.push_back(ms * 1000 / reps);
     }
   }
-  std::printf("%s n=%d tiles=%d edge=%d", name.c_str(), n, tiles, edge);
+  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, tiles, n - (qt - 1)*64);
+  else std::printf("%s n=%d tiles=%d edge=%d", name.c_str(), n, tiles, edge);
   // H100 PCIe calibration in dev/ef2.md. Minimum useful HBM traffic,
   // full tiles for tensor work and one weight read per tile from L2.
-  const double tensor = double(tiles) * (grid ? 256 * 1088 * 256 : 128 * (fusion ? 14 : 4) * 256 * 256) /
+  double tensor = double(tiles) * (grid ? 256 * 1088 * 256 : 128 * (fusion ? 14 : 4) * 256 * 256) /
                         (fp8 ? 703.3e6 : 371.6e6);
   const double reads = fusion8 ? 1.5 : fusion ? 2 : 1;
   const double writes = grid ? 1028. / 256 : fusion || fp8 ? 1 : 2;
-  const double hbm = pairBytes * (reads / 1.949e6 + writes / 1.986e6);
+  double hbm = pairBytes * (reads / 1.949e6 + writes / 1.986e6);
   const double weightBytes = (grid ? 544 : fusion8 ? 896 : fusion ? 1792 : fp8 ? 256 : 512) * 1024.;
-  const double l2 = (tiles * weightBytes + reads * pairBytes) / (78000. * 114);
+  double l2 = (tiles * weightBytes + reads * pairBytes) / (78000. * 114);
+  if (flash) {
+    const double scores = double((n+3)/4*4) * 4 * qt*64 * ((qt-1)*64+16);
+    tensor = scores * (32/703.3e6 + 40/371.6e6);
+    const double channels = double(n)*n*128;
+    hbm = (channels*(4+gated) + double(n)*n*8)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
+    l2 = (channels*(1+gated+3*qt) + double(tiles)*qt*8192) / (78000.*tiles);
+  }
   const double floor = std::max({tensor, hbm, l2, 2.07});
   std::printf("  floors(us) tensor=%.1f HBM=%.1f L2=%.1f launch=2.07", tensor, hbm, l2);
   if (compare) {

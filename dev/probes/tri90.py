@@ -4,6 +4,11 @@
 python3 dev/probes/tri90.py input --lengths 261 522 783
 python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
 python3 dev/probes/tri90.py grid-t --against HEAD --lengths 512 522 --check
+python3 dev/probes/tri90.py flash8 --against HEAD --lengths 261 522 783 --check
+flash8 and flash8-gated use four 32-wide heads, resident bias, 13 bias slots
+and a 16-key last tile. Both time a full square of rows. The gated variant
+writes E4M3. The ungated one writes half for the separate output gate.
+Set FLASH_STRESS=1 to force repeated softmax rescaling with rising biases.
 Pass --build-only to compile on a busy card. With --against, the first
 timing is the reference and the second is the candidate. Synthetic data,
 fixed specialization, no host dispatch. Use --check to compare output bytes and whole folds
@@ -24,6 +29,8 @@ TARGETS = {
     'grid-t': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
     'input': ('triIn90K<false,false,false,false,false,false,InEdgeParams>', 'InEdgeParams', 'smemOf<false>()'),
     'input8': ('triIn90W8K<false,false,InEdgeParams,true>', 'InEdgeParams', 'smemW8<false>()'),
+    'flash8': ('flash90K<4,3,half,1,32,true,false,true,true,true,false,true,13>', 'Params', 'Layout::BYTES'),
+    'flash8-gated': ('flash90K<4,3,uint8_t,1,32,true,false,true,true,true,true,true,13>', 'Params', 'Layout::BYTES'),
     'fusion8': ('triOutTrans90K<true,FTailParams,true,true,true>', 'FTailParams', 'F_SMEM'),
     'fusion': ('triOutTrans90F16K<FEdgeParams>', 'FEdgeParams', 'F16_SMEM'),
 }
@@ -32,7 +39,7 @@ TARGETS = {
 def sources(root, target):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
-        path = ('af3/src/' if name == 'gin256' else 'ef2/src/') + name + '.cuh'
+        path = ('af3/src/' if name in ('gin256', 'flash', 'flash90') else 'ef2/src/') + name + '.cuh'
         if isinstance(root, Path):
             return (root / path).read_text()
         return subprocess.check_output(['git', 'show', root + ':' + path], cwd=ROOT, text=True)
@@ -47,10 +54,24 @@ def sources(root, target):
         return section(s, 'struct ' + name + ' ', '\n};') + '\n};\n'
 
     abi = struct(tri, 'Params') + struct(tri, 'InEdgeParams') + struct(pair, 'FParams') + struct(fusion, 'FEdgeParams') + struct(pair, 'FTailParams')
-    body = '#include <cuda_fp8.h>\n#include <cstdint>\n#include <type_traits>\n'
+    headers = '#include <cuda_fp8.h>\n#include <cstdint>\n#include <type_traits>\n'
     bf = 'template <bool HAS_MASK, bool ZF32, bool GATE, bool PF8'
     fp8 = 'template <bool I8> constexpr int smemW8()'
-    body += section(tri, '#include <cuda.h>', bf)
+    body = headers + section(tri, '#include <cuda.h>', bf)
+    if target.startswith('flash8'):
+        flash, hopper = read('flash'), read('flash90')
+        kernel, param, smem = TARGETS[target]
+        gate = 'true' if target.endswith('-gated') else 'false'
+        abi += '#define FLASH_PROBE 1\nnamespace fl90 {\n' + struct(hopper, 'Params') + '}\n'
+        body = headers + '#define LF_TLS thread_local\n'
+        body += section(flash, 'constexpr float LOG2E', ';') + ';\n'
+        body += section(flash, '__device__ __forceinline__ __half2 asH2', '// every one of these')
+        body += section(flash, '__device__ __forceinline__ uint32_t ex2h2', '\n}') + '\n}\n'
+        body += section(hopper, '#include <cuda.h>', '// where it runs:')
+        body += f'using Layout = RBLay<4,3,32,true,false,true,true,{gate},13>;\n'
+        body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
+        body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param})}};\n}}\n'
+        return body, abi
     if target == 'input':
         body += section(tri, bf, fp8)
     if target == 'input8':
@@ -106,7 +127,9 @@ def main():
         parser.error('--check requires --against and an actual run')
     if any(not 193 <= n <= 1400 for n in args.lengths):
         parser.error("Choose lengths between 193 and 1400")
-    if not args.kernel.startswith('grid') and any(n % 16 == 0 for n in args.lengths):
+    if args.kernel.startswith('flash8') and any(n > 832 or (n-1) % 64 >= 16 for n in args.lengths):
+        parser.error("Choose 1–16 live keys in the last tile and at most 832 tokens")
+    if not args.kernel.startswith(('grid', 'flash8')) and any(n % 16 == 0 for n in args.lengths):
         parser.error("Choose padded triangle lengths, excluding multiples of 16")
     cache = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'localfold/tri90'
     cache.mkdir(parents=True, exist_ok=True)
@@ -114,7 +137,7 @@ def main():
     inc = nvcc.parents[1] / 'include'
     toolchain = subprocess.check_output([nvcc, '--version']).decode().splitlines()[-1]
     flags = [str(nvcc), '-std=c++17', '-arch=sm_90a', '--cubin', '-diag-suppress=177', '-Xptxas=-v']
-    if args.kernel.startswith('grid'):
+    if args.kernel.startswith(('grid', 'flash8')):
         flags.append('--use_fast_math')
     modules = []
     schema = None

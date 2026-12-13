@@ -481,3 +481,9 @@ EF2 triOutTrans90K uses the 16 KiB idle during transition to fetch the next prod
 114 SMs and at most nine column tiles on the FP8 edge path. Paired whole fold savings 3.9 / 13.25 ms at 261 / 522. Lost 5.6 ms at 783 so retained old schedule there.
 Removing product lane shuffles via permuted gate and residual rows spilled. L2 prefetch from the weight producer lost too. Details in dev/ef2.md.
 Five vs one on main 1.890× / 1.215× and vs one on 28175e1d 1.898× / 1.220× over 261–783.
+
+### 15:11 to: H100, GH200, A100, RTXPRO6000
+D32 flash90 resident 1Q SHORT_K keeps maxima packed and compares half scores to round-down(max+8). Exact at all 63,488 finite half starting values.
+522 ms saved per fold AF3 11.3, Boltz-2 19.6, OpenDDE 70.4, OpenBind-0 15.6, RF3 15.35. All 20 pairs won and 990 files matched.
+python3 dev/probes/tri90.py flash8 --against fe9927ce --lengths 261 522 783 --check (0.6 s compile). Also flash8-gated. FLASH_STRESS=1 forces repeated rescaling.
+H100, saw 1d5d75fb and the 128-byte plane result. On this branch fe9927ce uses the last 16 KiB of sX for early product loads through 576 tokens.

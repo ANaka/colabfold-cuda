@@ -5651,3 +5651,81 @@ and confidence JSON files matched the first control job.
 | 522 | default | 3580.25 → 3376.80 | 5004.70 → 4788.10 | 215.95 |
 | 783 | default | 8624.70 → 8351.45 | 11059.00 → 10772.75 | 286.90 |
 | 522 | --no-fp8 | 4873.00 → 4871.60 | 6548.35 → 6545.10 | 3.25 |
+
+### H100A, 2026-12-13, packed running maxima for grid attention
+
+At 522 the 32-channel attention took 4.65× its L2 bound on
+AF3 and 4.78× on Boltz-2. First tried overlapping the next
+score product with the current value product. The compiler
+serialized the cross-iteration schedule (C7518). At 522 the
+standalone full grid took 460 → 476 µs. Issuing the next score
+after the value product within a pair of tiles took 461 → 465.
+Two scores together took 459 → 490. Moving the second score
+ahead of the first softmax took 459 → 488. The L2 floor was
+117 µs. At 783 the best paired schedule took 1433 → 1430 µs
+against a 388 µs floor. All outputs matched the control.
+
+The retained change moves the check for a new maximum before
+the conversion to float. Compare each pair of half scores with
+the running maximum plus eight, rounded **down** to half. A
+half score is strictly above that number exactly when it is
+above the float threshold. A separate GPU check exhausted all
+63,488 finite half starting values. The rounded threshold and
+its next larger half bracketed the float threshold in every
+case. Round-to-nearest gave a different answer in 17,915 cases.
+
+Keep the two rows in one half2 for the warp reduction. The
+previous code already rounded each running maximum to half.
+Reload it from the half2 used for subtraction, avoiding two
+extra live floats. The exponent and accumulator rescale still
+use float. The first version kept both float maxima live and
+spilled 36 bytes per thread with gating. Recomputing the
+thresholds eliminated spills but reduced the benefit on
+ungated attention. Initializing the maxima once and widening
+them inside the update removed spills on both variants.
+
+For a new variant use the following from the repository root.
+The cubin took 0.6 seconds per specialization here. Each command
+checks the full output of a synthetic square grid. FLASH_STRESS
+raises the bias across key tiles to exercise repeated rescaling.
+
+```bash
+python3 dev/probes/tri90.py flash8 --against fe9927ce --lengths 261 390 522 783 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash8-gated --against fe9927ce --lengths 261 390 522 783 --check
+```
+
+All 92 comparisons matched across 23 lengths from 193 to 784,
+two bias patterns and two output types. The probe fixes four
+heads and 13 slots for resident bias. It does not model host
+dispatch, which uses eight slots at shorter lengths and can
+also pair query tiles. See the 522 bounds above. For gated
+output add one byte per channel for the gate and subtract one
+from the output. L2 reads the gate once.
+
+| 522 tokens, µs | Control | Packed | Tensor | HBM | L2 | Packed / floor |
+|---|---:|---:|---:|---:|---:|---:|
+| Half output | 411.15 | 391.08 | 97.6 | 107.8 | 116.9 | 3.35× |
+| Gated E4M3 | 432.84 | 405.92 | 97.6 | 108.2 | 121.0 | 3.35× |
+| Half, rising bias | 476.07 | 457.26 | 97.6 | 107.8 | 116.9 | 3.91× |
+| Gated, rising bias | 486.59 | 467.12 | 97.6 | 108.2 | 121.0 | 3.86× |
+
+Final AF3 lineage folds against fe9927ce. One 522-token complex
+per call, 5CAJ A twice with its deep alignment per copy, seed 0,
+11 passes and five samples. RoseTTAFold3 ran 50 steps and the
+others 200. Warm both servers with ABBA and repeat ABBA twice.
+Pair the first timed A with the first timed B and so on. Times
+in ms. All 990 comparisons of PDB and confidence JSON files
+matched the first control warmup.
+
+| Model | Trunk median | Forward median | Paired saving | Wins |
+|---|---:|---:|---:|---:|
+| AF3 | 1881.20 → 1865.85 | 2912.60 → 2898.85 | 11.30 | 4 / 4 |
+| Boltz-2 | 3016.80 → 2994.25 | 4194.35 → 4171.55 | 19.60 | 4 / 4 |
+| OpenDDE | 6963.40 → 6892.50 | 9413.35 → 9340.00 | 70.40 | 4 / 4 |
+| OpenBind-0 | 1915.05 → 1899.25 | 2963.55 → 2948.35 | 15.60 | 4 / 4 |
+| RoseTTAFold3 | 2024.20 → 2007.30 | 2399.55 → 2384.90 | 15.35 | 4 / 4 |
+
+The packed reduction requires the existing 32-wide Q8/K8
+resident single-query path with a short last tile. It leaves
+Chai-1's 64-wide path and --no-fp8 outside its dispatch. The
+AF3 and AF2 cold and served gates passed.
