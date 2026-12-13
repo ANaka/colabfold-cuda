@@ -69,3 +69,12 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   triggers early) and for gatedAddAdaLnSamplesK's conditioning (two load phases instead of one): each +2..+5 ms, reverted.
 - **dgemm90's f16CtK in place of cuBLAS** at M = 1305 (AF3_QKV_WIDE, AF3_DOWN16 tried; reverted): QKV +22..+38 ms in every
   tile shape; down projection at best level (BM 192: 549.9 against 551.9) - the PDL chain it would close buys nothing.
+
+## Round: f16 accumulation, lnh90 plain rows, SM reserve, deferred single track (2026-12-13)
+- AF3_ACC16 (cuBLAS COMPUTE_16F for half->half GEMMs): diffusion 597 vs 550 ms. cuBLAS's f16-accumulate kernels are worse. Reverted.
+- lnh90 at rows%16 != 0 (plain stores, replacing the trunk's lnHeadsK 18 us/block): trunk 492/495/497 vs 496/494/494. Neutral, reverted.
+- AF3_SM_RESERVE=k (persistent grids sized for 114-k SMs, leaving room for the single track): k=4 +24 ms, k=8 +53 ms. Dead.
+- ST_DEFER (single track's second half launched between the next block's gin90 and flash90, to use the SMs flash90's 110 CTAs
+  leave): placed after the trunk's triangle it cost +14 ms; between gin90 and flash90 neutral (495.6 vs 495.4). Graph node
+  priorities for pair kernels: no change. Forcing cuBLASLt cluster shape 1x1x1 for the single track: the heuristic offers no
+  algo that accepts it for these shapes. All reverted.
