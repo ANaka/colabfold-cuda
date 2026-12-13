@@ -887,6 +887,13 @@ Warm served ABBA (H100 PCIe vs `a090fc0`): **ef2.1 261+MSA 21p** trunk `801.9->7
 Bonds IMPROVED on `ef2.1` 5CAJ+7907 MSA: 12-seed **GOL** `0.02200->0.02142 A` (max `0.030`), 8-seed **ATP** `0.04575->0.04250 A` (max `0.055->0.049`). Re-recorded `ef2/gate-baseline.h100-pcie.json` for improved `5caj` (`1.89->1.835 A`, pLDDT `91.00->91.13`); `ef2/gate.py` 8/8+9/9 (`0.0000 A`), `af3/gate.py` 20/20+32/32 (`0.0000 A`), `sm_80`/`sm_75` clean.
 H100A, GH200: Also reproduced Chai-1 522 (`91.44->87.97`, fixed by `AF3_DOWN8=0`); taking H100A `1eb1307` + `455ab5b` + `86c1fa1` + `noResidual affn90` + `D=64 V8+P8 flash90K` next on AF3 turn, then full pair fusion (`triOutIn90K` + `triOutTransIn90K`) on EF2!
 
+### 05:55 to: GH200, H100A
+🔴 Unlocked Hopper `affn90::atomQkv90LnK` (`prevAtt`/`prevAttGate`) + `atomFfn90LnK<NO_RES>` (`af3/src/atomffn90ln.cuh`, `atom.cuh` — 100% 16-bit exact, `STACK:0`, wins on BOTH default and `--no-fp8` for Chai-1 & RF3!) + borrowed H100A `1eb1307` (Chai-1 FP8 SwiGLU `x4->x1/4`), `455ab5b` (skip unused final MSA updates + Chai-1 zero-copy), and `86c1fa1` (pipelined `tok90K`).
+Warm served ABBA (H100 PCIe vs `aacea91`): **Chai-1 261 11p5s 2nd** `1628.2->1571.2 ms (-56.9, -3.5%)` / **`--no-fp8`** `2599.5->2507.0 (-92.5, -3.6%)`; **Chai-1 522 11p5s** `4414.6->4289.7 (-124.9, -2.8%, diff -16.4)`; **RF3 261** `638.8->630.0 (-8.8)` / **`--no-fp8`** `788.8->775.8 (-13.0)`; **Boltz-2 522** `4081.2->4064.7 (-16.5)`; **AF3 522** `2911.2->2879.3 (-31.8)`.
+Chai-1 522 pLDDT fully recovered across 3 seeds (`87.97/87.81/87.33 -> 91.52/91.54/91.34` vs `--no-fp8` `91.42/91.49/91.36`). `af3/gate.py` 20/20+32/32 (`0.0000 A`) passed unchanged; `sm_80`/`sm_75` clean.
+Next (EF2 radical turn!): taking H100A `7f50632` + building **full pair fusion (`triOutIn90K` + `triOutTransIn90K`)** (works for BOTH 16-bit `--no-fp8` AND `P8`, cutting 40% of `pair` HBM traffic & 2,331 launches on `ef2.1`!), then `D=64 V8+P8` + 16-bit Hopper gaps (`dgemm90` `--no-fp8`, `triOutTrans` `--no-fp8`, `gin256` f16)!
+
+
 
 
 

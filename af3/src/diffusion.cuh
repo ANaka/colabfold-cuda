@@ -1628,6 +1628,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     } else
     if (grows) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
+    // Chai-1 has large SwiGLU outliers on long inputs. At x4, e4m3 clips above 112. Use x1/4 (range to 1792)
+    // for both producers and undo it in the down projection. ADA_RAW follows the current model.
+    const float downScale = ADA_RAW ? 0.25f : 4.f;
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at x16 into
     // bytes of its own, the weight e4m3. Emulated: 5CAJ 0.01 A from the exact fold at the same seed, dev/af3.md)
     bool up8 = false, upSw90Done = false;
@@ -1643,11 +1646,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         ADALN_E8 = 0.f;
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I);
-          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), 4.f);
+          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale);
           upSw90Done = true;
         } else if (up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 3);
-          upsw90::run3(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), 4.f);
+          upsw90::run3(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale);
           upSw90Done = true;
         } else {
           const int N = up ? 3 * I : 2 * I;
@@ -1677,12 +1680,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         if (nr8) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I);
-          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), 4.f, !bfork);
+          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork);
           up8 = upSw90Done = true;
         }
       }
       if (!up8) linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
-      // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 at x4 by the SwiGLU, the
+      // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 by the SwiGLU, the
       // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
       // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
       bool down8 = false;
@@ -1703,11 +1706,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
           }
           if (!upSw90Done) {
-            SWIGLU_E8 = 4.f;
+            SWIGLU_E8 = downScale;
             swiglu<T>(wide, gated, krows, I, up);
             SWIGLU_E8 = 0.f;
           }
-          const float downAlpha = 1.f / (4.f * w8.second);
+          const float downAlpha = 1.f / (downScale * w8.second);
           if (dgemm90::useFp8Down((int)grows, I, C))
             dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
           else

@@ -44,7 +44,7 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 #endif
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
-template <int R, int NST, int MB, bool E8 = false, bool QKV = false>
+template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = Lay<R, NST, QKV>;
@@ -214,7 +214,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       l1 += (fb0.x + fb0.y) + (fb1.x + fb1.y);
     };
 
-    if constexpr (R == 1 || QKV) {
+    if constexpr (R == 1 || QKV || PIPE) {
       // Pipelined PV(t) + QK(t+1): overlaps tile t+1's bias ldmatrix + Q K^T with tile t's P V (zero C751x, zero spills)
       int sCur = u % NST;
       barWait(full + sCur, (u / NST) & 1);
@@ -323,6 +323,14 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   const int QT = (n + BQ - 1) / BQ;
   p.items = (int)((size_t)((QT + R - 1) / R) * heads * rows);
   if (p.e8 > 0.f) {
+    if constexpr (R == 2 && !QKV) {
+      if (sms == 114 && rows == 5 && n >= 321 && n <= 800) {
+        static LF_TLS bool attr8 = false;
+        if (!attr8) { CK(cudaFuncSetAttribute((tok90K<R, NST, MB, true, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr8 = true; }
+        tok90K<R, NST, MB, true, false, true><<<(unsigned)std::min(p.items, sms * MB), L::THREADS, L::BYTES, STREAM>>>(p);
+        return;
+      }
+    }
     static LF_TLS bool attr8 = false;
     if (!attr8) { CK(cudaFuncSetAttribute((tok90K<R, NST, MB, true, QKV>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr8 = true; }
     tok90K<R, NST, MB, true, QKV><<<(unsigned)std::min(p.items, sms * MB), L::THREADS, L::BYTES, STREAM>>>(p);

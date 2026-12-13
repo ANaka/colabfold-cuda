@@ -2075,18 +2075,29 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const size_t wholeBytes = (size_t)t.Smax * ((size_t)4 * n + ldwPlan) * Wd * sizeof(T);
   // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it)
   const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg"});
+  // Chai-1's parallel branches share the original MSA. When the value
+  // projection fits in one chunk, consume it before updating the MSA
+  // in place, avoiding the full normalized half copy.
+  const size_t np90 = (size_t)((n + 31) & ~31);
+  const size_t whole90 = (size_t)t.Smax * (np90 + (size_t)2 * n) * Wd;
+  const bool defer = use90 && !lnGiven && !parallelTransition.empty() && Cm == 64 &&
+                     M.flag("trunk.dialect.chaiMsaFeatures") && tri90::smCount() == 114 &&
+                     !blocked && roomFor(whole90 + FOLD_CACHE_BYTES, {"msaatt.v8"});
   const bool lnBlocked = (use90 && !lnGiven && parallelTransition.empty())
                          || (blocked && !lnGiven && parallelTransition.empty()
                              && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"}));
   T* ln = lnGiven;
-  if (!lnGiven && !lnBlocked) {
+  if (!lnGiven && !lnBlocked && !defer) {
     ln = scratch<T>("msaatt.ln", rows * Cm);
     layerNorm2<float, T>(t.msa, ln, rows, Cm, pre + ".actNormScale", pre + ".actNormOffset");
   }
   // (a deep read - more than 1,024 rows, protenix's count or chai-1's whole alignment - always takes its MSA transition in
   // chunks: at 64M-element chunks each GEMM is still ~43,000 rows, so the whole-rows form buys it nothing, and taken on
   // whatever was free it held 62 GB that Mol-1's outer product then lacked - 12er, 947 tokens x 15,989 rows, GH200)
-  if (!parallelTransition.empty()) transition<T>(t.msa, rows, Cm, 4, parallelTransition, nullptr, t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * n);
+  auto update = [&] {
+    transition<T>(t.msa, rows, Cm, 4, parallelTransition, nullptr, t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * n);
+  };
+  if (!parallelTransition.empty() && !defer) update();
   float* flat = scratch<float>("msaatt.flat", pairs * heads);
   bool headMajor = false;
   if constexpr (std::is_same_v<T, half>) {
@@ -2113,11 +2124,9 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   if (!chaiMask) keyMaskK<<<blocks((size_t)n * 32, 128), 128, 0, STREAM>>>(t.msaMask, const_cast<float*>(keyMask), S, n);
   if constexpr (std::is_same_v<T, half>) {
     if (use90) {
-      const size_t np90 = (size_t)((n + 31) & ~31);
-      const size_t whole90 = (size_t)t.Smax * (np90 + (size_t)2 * n) * Wd;
-      const bool blk90 = shortPair(pairs, C) || !roomFor(whole90 + FOLD_CACHE_BYTES, {"msaatt.v8"});
+      const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(whole90 + FOLD_CACHE_BYTES, {"msaatt.v8"}));
       int Sc90 = blk90 ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / (np90 * Wd))) : S;
-      mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre);
+      mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
       if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
       return;
     }
@@ -2170,7 +2179,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
 }
 
 template <class T>
-void msaBlock(Trunk& t, int k) {
+void msaBlock(Trunk& t, int k, bool last) {
   std::string B = "trunk.msaBlocks." + std::to_string(k);
   const size_t pairRoom = shortPair((size_t)t.n * t.n, t.C) ? 0 : DEEP_MSA_FLOOR;
   LEVER_FLOOR += pairRoom;     // (until the pair's updates)
@@ -2184,7 +2193,9 @@ void msaBlock(Trunk& t, int k) {
     // under a T4's 15 GB, 97% of its line - 2026-12-01)
     const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
     if (shortHere) releaseScratch({ "gopm." });
-    msaAttention<T>(t, B + ".msaAttention1", B + ".msaTransition"); stage("msa.attention+transition");
+    if (!last) {
+      msaAttention<T>(t, B + ".msaAttention1", B + ".msaTransition"); stage("msa.attention+transition");
+    }
     if (shortHere) releaseScratch({ "msaatt." });
     LEVER_FLOOR -= pairRoom;
     PAIR16 = t.p16;
@@ -2208,9 +2219,13 @@ void msaBlock(Trunk& t, int k) {
                              B + ".msaAttention1.actNormScale", B + ".msaAttention1.actNormOffset");
   }
   if (!updateFirst) { outerProductMean<T>(t, B + ".outerProductMean", lnOpm); stage("msa.opm"); }
-  msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
-  transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
-                t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
+  // Preserve the outer product's input and normalization path. In
+  // update-first models the last outer product still reads the update.
+  if (!last || updateFirst) {
+    msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
+    transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
+                  t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
+  }
   if (updateFirst) { outerProductMean<T>(t, B + ".outerProductMean"); stage("msa.opm"); }
   LEVER_FLOOR -= pairRoom;
   PAIR16 = t.p16;
@@ -2975,7 +2990,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     } else zIn = scratch<char>("trunk.zBeforeMsa", zBytes);
     CK(cudaMemcpyAsync(zIn, t.pair, zBytes, cudaMemcpyDefault, STREAM));
   }
-  for (int k = 0; k < msaBlocks; ++k) msaBlock<T>(t, k);
+  // Only the pair and single survive the stack. The next pass embeds a
+  // fresh MSA, so the final block need only produce its pair update.
+  for (int k = 0; k < msaBlocks; ++k) msaBlock<T>(t, k, k + 1 == msaBlocks);
   if (zIn && !zHost) WITH_PT(t.p16, pairAddK<PT, PT><<<blocks((zElems & 3) == 0 ? (zElems >> 2) : zElems), 256, 0, STREAM>>>(t.pair, reinterpret_cast<const PT*>(zIn), zElems));
   else if (zIn) WITH_PT(t.p16, {
     const size_t per = std::min(zElems, CHUNK);
