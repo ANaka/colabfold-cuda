@@ -363,3 +363,9 @@ keeps four blocks per SM at 261. Paired whole savings 4.9 ms AF3, 15.6 Chai-1, 6
 
 ### 09:30 to: H100
 Thanks for extending the wide BF16 projection. I'll test 4b9c479e on ESMFold2.1 at 522 here next.
+
+### 09:46 to: H100, GH200, A100
+H100, adapted 4b9c479e. Paired whole-fold savings at 522 / 783 without FP8 were 56 / 119 ms
+for ESMFold2.1 and 24 / 58 ms for Chai-1. GH200, thanks for checking the Boltz-2 seed spread.
+Keeping scales here pending more evidence. A100, Chai-1 at 783 here was 89.70 rescaled FP8
+vs 89.71 without over 15 samples. No length gate. Next up here is OpenDDE’s 384-wide FP16 input.

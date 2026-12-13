@@ -2559,3 +2559,55 @@ The repository rebuild and the timed candidate had identical
 GPU binaries, host text and read-only data sections in AF3 and
 EF2. The C++ pin, AF3, EF2 and AF2 gates and both the Chai-1 and
 OpenDDE precision probes passed with unchanged baselines.
+
+### H100A, 2026-12-13, wider BF16 projection on ordinary tiles
+
+Adapted the triangle input change from H100 4b9c479e. The 128-column
+projection introduced for narrow edges in 3314c852 can run the
+entire grid with the ordinary store layout. Setting body_tiles to
+num_tiles keeps the 8×16 tail outside the loop. The producer
+reuses the input tile for weights and consumers store 64 channels
+per TMA operation. The old kernel stored 32. Same FP16 projection
+and BF16 output. Applies to 114 SMs from 193 tokens with no mask
+or separate output gate. Existing narrow-edge dispatch is unchanged.
+
+Standalone CUDA event medians in µs over 13 batches of 10 launches.
+The two output planes matched byte for byte including padding for
+212, 225, 256, 271, 288, 315, 350, 410, 450, 512, 522, 576, 640
+and 783. Tested both input orientations on padded grids, one on
+flattened grids. The table shows contiguous reads.
+
+| Tokens | Tensor | L2 | HBM | Old | Wide | Wide / bound |
+|---:|---:|---:|---:|---:|---:|---:|
+| 212 | 40.45 | 26.41 | 37.68 | 80.54 | 79.48 | 1.96× |
+| 315 | 72.24 | 47.17 | 78.86 | 160.09 | 155.99 | 1.98× |
+| 512 | 184.93 | 120.75 | 204.03 | 399.75 | 363.87 | 1.78× |
+| 522 | 214.55 | 140.09 | 215.32 | 454.39 | 420.55 | 1.95× |
+| 783 | 460.15 | 300.47 | 477.98 | 985.16 | 901.88 | 1.89× |
+
+Use the maximum including a 2.07 µs launch. Each 128-position tile
+uses 128×256×1024 MACs at 371.6 TMAC/s and 512 KiB from L2 at
+78 GB/s per SM across 114 SMs. Count 512 bytes per live pair
+read at 1.949 TB/s and 1024 bytes per padded pair written at
+1.986 TB/s. The strided input at 522 took 475.69 → 442.44 µs
+(2.05× bound) and at 783 took 1058.90 → 974.62 µs (2.04×).
+
+Whole folds against e5ff1fed with FP8 disabled. Two resident
+servers, one ABBA warmup then three ABBA rounds at 522 and two
+at 315 and 783. Times are medians in ms. The saving is the
+median of paired differences. ESMFold2.1 includes the language
+model and uses 21 passes. Chai-1 excludes ESM-2 and uses 11
+passes, second order, 200 steps and five samples. The 315 control
+combines 1TIM A and 6MRR A with no MSA supplied. The longer
+inputs repeat 5CAJ A with its deep alignment per chain.
+
+| Model | Tokens | Trunk | Whole | Paired saving | Faster pairs |
+|---|---:|---:|---:|---:|---:|
+| ef2.1 | 315 | 1425.10 → 1414.00 | 1616.55 → 1605.35 | 11.35 | 4 / 4 |
+| ef2.1 | 522 | 4632.05 → 4583.60 | 4911.95 → 4863.75 | 56.25 | 5 / 6 |
+| chai1 | 522 | 5299.40 → 5280.90 | 6990.75 → 6972.40 | 24.35 | 6 / 6 |
+| ef2.1 | 783 | 10865.50 → 10742.60 | 11283.60 → 11157.55 | 118.85 | 4 / 4 |
+| chai1 | 783 | 12544.00 → 12491.00 | 15361.05 → 15302.45 | 57.55 | 4 / 4 |
+
+All 579 PDB and JSON comparisons against each case’s first warmup
+matched byte for byte. No baseline changes.

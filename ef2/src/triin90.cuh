@@ -1230,28 +1230,36 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
     p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j;
   }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  // H100 PCIe. A 16-column right edge can save a wave at 193–207 and
-  // 257–268. Above that the short strided stores cost more than they save.
-  if (!f8 && z16 && !mask && !t2 && sms == 114 && narrowBf16(n, np)) {
+  // The three-slot BF16 projection also handles ordinary 2 x 64
+  // tiles. Only split off an 8 x 16 strip where the grid saves work.
+  if (!f8 && z16 && !mask && !t2 && sms == 114 && n >= 193) {
+    const bool useEdge = narrowBf16(n, np);
     InEdgeParams e{};
     static_cast<Params&>(e) = p;
-    e.tiles_j = n / BJ;
-    e.body_tiles = ((n + 7) / 8 * 4) * e.tiles_j;
-    e.num_tiles = e.body_tiles + (n + 7) / 8;
-    e.tm_t2 = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {CZ, gd.nc, gd.nr}, {sFast, sSlow},
-                    {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+    if (useEdge) {
+      e.tiles_j = n / BJ;
+      e.body_tiles = ((n + 7) / 8 * 4) * e.tiles_j;
+      e.num_tiles = e.body_tiles + (n + 7) / 8;
+      e.tm_t2 = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {CZ, gd.nc, gd.nr}, {sFast, sSlow},
+                      {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+    } else {
+      e.body_tiles = p.num_tiles;
+      e.tm_t2 = p.tm_z;
+    }
     e.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {CZ, NAB * 64, 1}, {CZ * 2, NAB * 64 * CZ * 2},
                   {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     e.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, 2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2},
                    {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
-    e.tm_edge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, 2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2},
-                     {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    e.tm_edge = useEdge
+      ? map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, 2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2},
+             {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE)
+      : e.tm_ab;
     static bool attr = false;
     if (!attr) {
       smemAttrNamed((triIn90K<false, false, false, false, false, false, InEdgeParams>), smemOf<false>(), "tri90::triIn90K<edge>");
       attr = true;
     }
-    triIn90K<false, false, false, false, false, false, InEdgeParams><<<sms, NTHR, smemOf<false>(), STREAM>>>(e);
+    triIn90K<false, false, false, false, false, false, InEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, smemOf<false>(), STREAM>>>(e);
     return;
   }
   if (f8 && !mask && !w8s && skipRows && sms == 114 && n > 192 && n <= 268 &&
