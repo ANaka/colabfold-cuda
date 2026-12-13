@@ -870,7 +870,7 @@ static int foldMain(int argc, char** argv) {
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
     if (c0 > 0) {
       if (keptLo >= 0) { fprintf(stderr, "several GPUs: ten seed x sample runs at most yet\n"); return 1; }
-      if (df.graph) CK(cudaGraphExecDestroy(df.graph)); if (df.graphR) CK(cudaGraphExecDestroy(df.graphR));
+      if (df.graph) CK(cudaGraphExecDestroy(df.graph));
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
@@ -924,7 +924,6 @@ static int foldMain(int argc, char** argv) {
       }
       if (dopt.motifSlots.size() < 3) { fprintf(stderr, "--motif=%s: %zu atoms, a fit needs 3\n", dopt.motifFile.c_str(), dopt.motifSlots.size()); return 1; }
     }
-    DT_STEPS = steps;
     std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
       return (const float*)denoiseStep(df, noisy, tHat, dLevel);
     }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt) : std::vector<float>();
@@ -1268,7 +1267,7 @@ static int foldMain(int argc, char** argv) {
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));
     if (profiling) prof::stop(40);
     }
-    if (df.graph) CK(cudaGraphExecDestroy(df.graph)); if (df.graphR) CK(cudaGraphExecDestroy(df.graphR));
+    if (df.graph) CK(cudaGraphExecDestroy(df.graph));
     df.preSingle = df.preSnProj = nullptr;
     releaseScratch();      // the next fold's trunk starts from the card it had
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an
