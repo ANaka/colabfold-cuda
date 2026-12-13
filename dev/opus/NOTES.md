@@ -83,3 +83,12 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   ReLU and mean (aggregateGatherHK). Diffusion 554.8/553.9 -> 548.2/548.5 ms; pLDDT 95.38 (95.36).
 - flash90K under ncu: XU (MUFU) 47.5% the busiest pipe, ALU 40.6%, issue 55%, stalls spread (wait 2.2, barrier/long-sb/mio
   ~0.57 each per issue). Already half2 exp, speculative max, l by MMA - no single lever left in it.
+- **Merged astra-63** again (40-column grid attention WGMMA, short last diffusion attention tile): diffusion 548 -> 545 ms.
+- **Confidence heads pipelined** (kept, AF3_CONF_DEFER=0 off; byte-identical outputs): each sample's results copied into
+  pinned memory behind its head and finished on the host after the NEXT sample's head is queued. nsys at -O0 showed
+  12 ms of the 32 ms five-sample head was the card idle between samples (pageable D2H into fresh vectors, pTM, the next
+  head's setup). At host -O2 (OPT=-O2 dev/opus/fastbuild.sh, 3.5 min): confidence 23.3/22.9 -> 21.2/20.5, total -3 ms.
+- The fold's host tail at -O2: ~20 ms after the last head (its structure 3.6 + confidences JSON 11.9 ms). Starting
+  every sample's clash/disorder scoring at the diffusion's end (AF3_SCORE_EARLY, not kept): neutral at -O2, worse at -O0
+  (five 17-thread DSSP passes at once).
+- dev host -O0 inflates host time ~45 ms a fold: compare trunk/diffusion phases on -O0 builds, totals only at -O2.
