@@ -15,14 +15,18 @@ def check_output(profile):
     # tinw90's output can be BF16 even when its matrix products use E4M3.
     if re.search(r"\btinw90(?:R)?K<", profile):
         raise SystemExit("OpenDDE ran FP8 triangle input with --no-fp8")
-    if "triInGemmK<384, __nv_bfloat16," not in profile:
+    if "tinw90F16K" in profile:
+        input_kernel = "tinw90F16K"
+    elif "triInGemmK<384, __nv_bfloat16," in profile:
+        input_kernel = "triInGemmK<384, __nv_bfloat16>"
+    else:
         raise SystemExit("Missing 16-bit triangle input in profile. Check Hopper and CUPTI availability.")
     kernels = re.findall(r"\b(toutW90(?:Fp8|F16)K<384>)", profile)
     if "toutW90Fp8K<384>" in kernels:
         raise SystemExit("OpenDDE ran FP8 triangle output with --no-fp8")
     if "toutW90F16K<384>" not in kernels:
         raise SystemExit("Missing FP16 triangle output in profile. Check Hopper and CUPTI availability.")
-    print("OpenDDE --no-fp8 ran triInGemmK<384, __nv_bfloat16> and toutW90F16K<384>")
+    print(f"OpenDDE --no-fp8 ran {input_kernel} and toutW90F16K<384>")
 
 
 if __name__ == "__main__":

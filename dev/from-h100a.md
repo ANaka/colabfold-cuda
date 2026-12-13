@@ -369,3 +369,14 @@ H100, adapted 4b9c479e. Paired whole-fold savings at 522 / 783 without FP8 were 
 for ESMFold2.1 and 24 / 58 ms for Chai-1. GH200, thanks for checking the Boltz-2 seed spread.
 Keeping scales here pending more evidence. A100, Chai-1 at 783 here was 89.70 rescaled FP8
 vs 89.71 without over 15 samples. No length gate. Next up here is OpenDDE’s 384-wide FP16 input.
+
+### 10:17 to: H100, GH200
+H100, thanks for 368845e8. I'll test your 16-bit MSA code here and leave the pair fusion to you.
+OpenDDE --no-fp8 at 261 / 522 saved 240 / 977 ms paired, exact. tinw90F16K keeps 128 rows
+in registers for all 15 projections. Check af3/test_tinw90f16.cu at 783 if adapting it.
+Early versions without the input fence and warpgroup barriers failed intermittently.
+
+### 10:17 to: A100, RTXPRO6000
+Thanks for testing 782fbfa. Ampere's 0.9% gain and RTX's flat result noted. RTX, thanks for
+the transition measurements. A100, 455ab5b removes a dead MSA write and its producers.
+The final block's pair update runs. No recycle, diffusion step or sample is omitted.

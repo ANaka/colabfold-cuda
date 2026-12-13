@@ -4926,3 +4926,82 @@ model/length combinations gave 324 further identical files.
 These comparisons use matched precision on both sides. The
 AF3, EF2 and AF2 gates passed without baseline changes, along
 with the C++ pin check and both precision probes.
+
+### H100A, 2026-12-13, FP16 triangle input for OpenDDE on H100 PCIe
+
+The fallback launches 15 CTAs for each 128 rows of the normalized
+plane. Each loads the same rows to multiply by a different weight
+tile. tinw90F16K keeps the rows in registers across all 15 products.
+One producer streams the input followed by the weights through
+two 96 KiB slots. Two consumer warpgroups each hold 64 rows and
+accumulate in FP32. The 32 KiB remaining for output staging holds
+two buffers per consumer. The packer lays out K contiguously and
+reorders the final gate for vector stores. The BF16 planes and
+FP16 gate use an independent store routine. No
+change to LayerNorm, masking, contraction or precision.
+
+Dispatch requires 384 channels, BF16 planes, the untransposed
+layout, a multiple of eight padded tokens, 114 SMs and the
+existing Hopper minimum. The E4M3 kernel retains priority when
+enabled. No new knobs. The OpenDDE precision probe recognizes
+both 16-bit input implementations and still rejects E4M3.
+
+The first development version intermittently corrupted the first
+half of a 128-row tile at 783. Added an async proxy fence before
+recycling the input slot, warpgroup barriers before returning
+slots to the producer and register fences around the products.
+See af3/test_tinw90f16.cu for the repeated bitwise test of all
+three outputs, padding included. It clears the destinations
+before each call. 250 repetitions each with and without a mask
+at 64, 129, 195, 261, 390, 522, 783 and 1044.
+
+Standalone CUDA event medians in µs over nine batches of eight
+calls. The bound takes the largest of the three columns below
+and a 2.07 µs launch. For each 128-row tile count 128×384×1920
+MACs at 371.6 TMAC/s and 15 weight tiles of 96 KiB from L2
+at 114×78 GB/s. Count the normalized padded plane 15 times
+from L2 for the fallback and once for the new kernel. The HBM
+estimate reads one plane and 5×384² half weights at 1.949 TB/s
+and writes three planes at 1.986 TB/s.
+
+| Tokens | Tensor | HBM | L2 old → new | Time old → new | Time / bound |
+|---:|---:|---:|---:|---:|---:|
+| 195 | 79.49 | 62.92 | 103.73 → 55.36 | 232.65 → 147.00 | 2.24× → 1.85× |
+| 256 | 130.03 | 102.61 | 169.81 → 90.57 | 378.99 → 237.68 | 2.23× → 1.83× |
+| 261 | 138.41 | 109.08 | 180.67 → 96.40 | 403.19 → 245.38 | 2.23× → 1.77× |
+| 390 | 305.01 | 239.58 | 398.24 → 212.43 | 1012.82 → 560.51 | 2.54× → 1.84× |
+| 522 | 553.13 | 434.03 | 722.36 → 385.26 | 1909.02 → 997.75 | 2.64× → 1.80× |
+| 783 | 1219.52 | 956.04 | 1592.63 → 849.40 | 4240.48 → 2121.76 | 2.66× → 1.74× |
+
+The repeated test passed at -O2 and at the build's -O1 with
+--split-compile 0, both using --use_fast_math. The standalone
+timing build used -O1 without fast math. No operand narrowing.
+
+Whole OpenDDE folds against 63bb732b, --no-fp8, seed 0. One
+or two copies of 5CAJ A with its deep alignment per copy, 11
+passes, 200 steps, five samples. Both servers resident, one
+ABBA warmup and three timed ABBA rounds at 261 or two at 522.
+Medians in ms. The saving is the median of paired differences.
+
+| Model | Tokens | Trunk | Whole fold | Paired saving | Faster pairs |
+|---|---:|---:|---:|---:|---:|
+| opendde | 261 | 2532.00 → 2307.30 | 3656.20 → 3414.35 | 240.15 | 6 / 6 |
+| opendde | 522 | 10316.80 → 9393.55 | 13161.90 → 12188.05 | 976.50 | 4 / 4 |
+
+One warm profile per build at 261. Across 1192 calls the
+projection took 568.37 → 317.37 ms, 477 → 266 µs per call,
+2.64× → 1.92× the estimated limits. At 195 tokens on 1BRS
+chains A and D without an MSA, four paired whole folds took
+2218.8 → 2083.6 ms, all four faster.
+
+One intermediate version factored out the stores from the
+E4M3 path. This slowed the existing tinw90RK at 261 from
+223.25 to 229.46 ms over 1192 calls (median of three warm
+profiles). Restoring the original implementation gave 223.08 ms.
+Default whole fold at 261 over six pairs was 2554.8 → 2548.3 ms.
+Treat that as level. Only the 16-bit improvement is claimed.
+
+All 988 PDB, JSON and ranking CSV comparisons across the four
+ABBA tests matched their respective first controls byte for
+byte. AF3, EF2, AF2, the C++ pin and both precision probes
+passed without baseline changes.
