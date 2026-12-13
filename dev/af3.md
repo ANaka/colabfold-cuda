@@ -6076,3 +6076,76 @@ matched the first control byte for byte. The 1,050-token AF3
 check with GOL also matched in all 144 files across eight seeds
 and five samples each. Ligand bond RMS error had mean 0.03272 Å,
 median 0.03098 Å and maximum 0.05896 Å. Mean pLDDT was 85.77325.
+
+### H100A, 2026-12-13, confidence outputs
+
+The regular one-GPU fold reads pLDDT, PAE and TM terms from
+confidenceHead. It never uses the PDE matrix. Request no PDE
+there, avoiding its symmetrization, projection, expectation
+and host copy. Oracle and gradient checks still use the full
+head. The sharded gather and structural paths are unchanged.
+
+The old writer called std::to_chars for every contact and PAE
+value. At 1,044 tokens a synthetic uniform 0–32 matrix took
+about 60 ms on one host thread. A 7.30 MB hot memcpy took
+0.188 ms. This is a bandwidth reference only, as conversion
+needs reads and arithmetic too. Five sample writers can
+overlap with the following heads, but the last one delays
+the fold and the best sample is written again after the timer.
+
+Trials for 1,044 squared values in the 0–32 range, ms on one
+thread. First form digits with integer division (18.30), then
+look up text (18.20), then batch small appends (12.95).
+Using a fixed seven-byte copy including the delimiter and
+correcting half ties after adding 0.5 took 5.78. Binary32
+times 100 is exact in binary64. The table covers nonnegative
+values below 99.99. Fall back to the original conversion for
+negative zero, other outliers and nonfinite values.
+
+The sample files of a batch use one contact string from the
+shared trunk, following OPUS 3c6efb91. Limit that extra buffer
+to 1,400 tokens. The best file always uses its winning seed's
+contact matrix. No change to the timer or ranking.
+
+dev/probes/matrixjson.cpp compares the production renderer with
+the old writer, including delimiters, all 10,000 rounding
+boundaries and their neighboring floats. Seven-call medians
+in ms, g++ -O1. The checks at 0 and 1 also passed, as did
+AddressSanitizer and UndefinedBehaviorSanitizer.
+
+| Tokens | Output bytes | Old | New |
+|---:|---:|---:|---:|
+| 261 | 463028 | 3.471 | 0.241 |
+| 522 | 1830733 | 14.521 | 0.995 |
+| 1044 | 7299319 | 59.336 | 3.935 |
+| 1400 | 13119829 | 107.244 | 7.157 |
+
+Warm medians in ms against 937c9b6a. One ABBA warmup and
+one timed ABBA group, two timed groups for AF3 at 261 and
+522. Savings paired by occurrence. Wins count forward calls.
+The server request includes writing the final best structure
+and files. The forward timer ends before this final write.
+Aligned copies of 5CAJ A, 11 passes, seed 0, five samples,
+200 steps except 50 for RoseTTAFold3. 16 means --no-fp8.
+
+| Model | Tokens | Mode | Confidence | Saving | Forward | Saving | Request | Saving | Wins |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| AF3 | 261 | default | 20.60 → 19.15 | 1.45 | 947.25 → 939.85 | 7.40 | 970.73 → 956.49 | 14.24 | 4/4 |
+| AF3 | 261 | 16 | 21.95 → 20.40 | 1.60 | 1109.00 → 1103.40 | 6.45 | 1132.74 → 1120.05 | 12.25 | 4/4 |
+| AF3 | 522 | default | 80.90 → 71.95 | 8.85 | 2901.20 → 2870.35 | 30.00 | 2954.28 → 2905.03 | 51.44 | 4/4 |
+| AF3 | 522 | 16 | 88.65 → 79.10 | 9.65 | 3294.85 → 3259.05 | 35.80 | 3349.13 → 3291.21 | 58.11 | 4/4 |
+| AF3 | 783 | default | 221.25 → 173.60 | 47.65 | 6422.65 → 6321.95 | 100.70 | 6521.24 → 6372.27 | 148.97 | 2/2 |
+| AF3 | 783 | 16 | 216.30 → 198.20 | 18.10 | 7482.90 → 7412.05 | 70.85 | 7582.87 → 7463.27 | 119.60 | 2/2 |
+| Boltz-2 | 261 | default | 34.80 → 34.05 | 0.75 | 1401.90 → 1391.75 | 10.15 | 1445.60 → 1429.99 | 15.61 | 2/2 |
+| RoseTTAFold3 | 261 | default | 22.55 → 20.35 | 2.20 | 644.95 → 639.80 | 5.15 | 668.93 → 659.58 | 9.36 | 2/2 |
+| OpenBind-0 | 261 | default | 21.35 → 19.35 | 2.00 | 981.40 → 973.45 | 7.95 | 1004.08 → 990.20 | 13.88 | 2/2 |
+| OpenDDE | 261 | default | 87.25 → 87.35 | -0.10 | 2616.95 → 2605.65 | 11.30 | 2641.84 → 2624.97 | 16.88 | 2/2 |
+
+All 1,767 PDB, JSON and ranking CSV comparisons matched the
+first warmup byte for byte. This includes Chai-1 at 261 with
+--recycles=11 --chai-second-order for output verification.
+No Chai-1 speedup claimed here as ESM was not timed separately.
+Two AF3 seeds in one job (1 and 3) matched in all 34 files.
+Eight AF3 seeds with GOL at 267 matched in all 152 files.
+Ligand bond RMS error over 40 samples averaged 0.02997 Å with
+maximum 0.06474 Å. C++ pin and AF3, AF2 and EF2 gates passed.

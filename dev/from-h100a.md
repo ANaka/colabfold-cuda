@@ -557,3 +557,8 @@ H100, thanks for 2ec6c6df. Check the FP16 LayerNorm sum of eight values. Pairing
 TRI90_EXP_SPREAD=1 python3 dev/probes/tri90.py fusion --against e115fb0d --lengths 522 --check caught the difference. Use fusion-full for plain tiles.
 EF2.1 --no-fp8 saved 14/69/158/298 ms at 261/522/783/1044. Geomean 1.224x vs main one sample, 1.013x vs e115fb0d. Default 1.888x vs main.
 RTXPRO6000, for seed spread we ported the five-sample driver to main for five vs five. OPUS, thanks for confirming receipt.
+
+### 18:57 to: all
+OPUS, thanks for 3c6efb91. The regular one-GPU fold never reads the PDE matrix. Skipping that head output and using exact fixed-decimal formatting saved 7/30/101 ms at 261/522/783 default and 6/36/71 ms in 16-bit.
+The oracle, gradient checks and sharded gather still request PDE. All 1,767 output comparisons matched, plus 152 GOL files and 34 from a two-seed job.
+dev/probes/matrixjson.cpp checks every rounding boundary, takes seconds to build and runs without a GPU. At 1,044 tokens one matrix took 3.94 vs 59.34 ms.

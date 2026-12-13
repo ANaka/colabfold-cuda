@@ -1085,6 +1085,16 @@ static int foldMain(int argc, char** argv) {
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
                         StructureScores ss; double score; std::future<StructureScores> scoring; };
     std::vector<std::unique_ptr<SampleDone>> done;
+    // The sample files in this batch share the trunk's contact matrix.
+    // Bound the extra host buffer for large sharded folds.
+    std::shared_future<std::string> contactText;
+    if (cn > 1 && t.n <= 1400 && !contact.empty() && out != "/dev/null")
+      contactText = std::async(std::launch::async, [&contact, n = t.n] {
+        std::string text;
+        text.reserve((size_t)n * n * 7 + 64);
+        matrixjson::append(text, contact, n);
+        return text;
+      }).share();
     std::vector<std::future<void>> hostWork;
     foldAtoms();                     // (built here, before any thread reads it)
     for (int k = 0; k < (int)cn; ++k) {
@@ -1181,7 +1191,7 @@ static int foldMain(int argc, char** argv) {
                               if (last || !shortHere) return;
                               size_t f, tt; deviceMemInfo(&f, &tt);
                               if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
-                            });
+                            }, /*needPde=*/false);
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
         // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)
@@ -1198,14 +1208,15 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact] {
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, contactText] {
         dp->ss = dp->scoring.get();                    // AF3's clash and disorder terms, this sample's
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
         auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
         if (dp->path != "/dev/null")
           writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered);
+                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
+                           contactText.valid() ? &contactText.get() : nullptr);
       }));
     }
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
