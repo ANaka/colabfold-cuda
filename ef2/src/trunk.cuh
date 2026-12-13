@@ -279,6 +279,20 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
     if (C == tri90::CZ && tri90::use(L) && PAIR16 && fp8TriHopper()) {
       uint8_t* a8 = scratch<uint8_t>("ftri.ab90f8", 2 * plane * C); uint8_t* b8 = a8 + plane * C;
       tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a8, nullptr, L, Lp, !outgoing, true);
+#ifdef LF_EF2_BUILD
+      static const bool prod8On = !(getenv("EF2_PROD8") && !atoi(getenv("EF2_PROD8")));
+#else
+      static const bool prod8On = getenv("EF2_PROD8") && atoi(getenv("EF2_PROD8"));
+#endif
+      if (prod8On && tri90::outputMode(L) == 3) {
+        const float pScale = exp2f(-floorf(log2f((float)std::max(L, 256))) - 3.f);
+        uint8_t* prod8 = scratch<uint8_t>("ftri.prod8", plane * C);
+        if (outgoing) triContractTN8(Lp, plane, C, pScale, a8, b8, prod8);
+        else triContractTN8(Lp, plane, C, pScale, b8, a8, prod8);
+        if (!fuseTrans.empty() && tri90::triOutTrans8(prod8, pair, L, Lp, Tn, fuseTrans, pScale)) return true;
+        tri90::triOutGated8(prod8, pair, L, Lp, Tn, pScale);
+        return false;
+      }
       TP* prod8 = scratch<TP>("ftri.prod", plane * C);
       if (outgoing) triContractTN(Lp, plane, C, 1.f, a8, b8, prod8, true);
       else triContractTN(Lp, plane, C, 1.f, b8, a8, prod8, true);

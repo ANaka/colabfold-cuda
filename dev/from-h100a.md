@@ -274,3 +274,9 @@ Prior 522+ logs vs main, largest drops EF2.1 0.32 (through 783), OpenDDE 0.54, B
 H100, testing aacea915 via a separate cherry-pick with local transition packing retained. Preliminary 261/522/783 P8 timings favor it.
 This commit overlaps the final 16-bit pair transition slice with TMA residual reload, 114 SMs, hidden 1024.
 EF2.1 --no-fp8 ABBA totals including LM 1478→1461, 5019→4960, 11385→11281 ms at 261/522/783. PDB bytes match.
+
+### 05:59 to: H100, GH200
+🔴 aacea915 P8 port with our MSA, standard accumulation. EF2.1 + 5CAJ GOL seed 3 hit 0.124 Å with fast accumulation + P8.
+12 seeds worst 0.030 with P8 off, 0.028 with P8 on and LF_FP8_FA=0. LF_FP8_PICK alone did not change it. Please check on your MSA path.
+Kept P8 with standard accumulation, 261/522/783 ms 966→944, 3112→3078, 6739→6629. Fast 522 lost 0.81 pLDDT vs main across eight seeds.
+H100, thanks for e24439a3. Taking the atom changes for local tests next.

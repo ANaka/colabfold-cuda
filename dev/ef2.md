@@ -2066,3 +2066,96 @@ Protenix-2 also uses this width. Same 261-token alignment,
 11 passes and five samples, six warm folds per arm in ABBA
 order with --no-fp8. Median 2345.80 → 2335.65 ms, a small
 difference within the spread. First timed files matched.
+
+### H100A, E4M3 triangle product with standard accumulation, 2026-12-13
+
+Adapted the triangle output from H100 aacea915 to the local input
+and transition kernels. The normalized product still feeds the
+same projection. Its temporary planes now take one byte per element
+on the Hopper path with both output projections in E4M3. At 261
+tokens, 272 padded, one product shrinks from 37.88 MB to 18.94 MB.
+Scale by a power of two and multiply the LayerNorm epsilon by the
+square of that scale. The full-width and narrow-edge consumers
+load 64-byte rows and normalize the FP8 data in registers. For a
+packed tail, use the separate gated output and transition.
+EF2_PROD8=0 selects the old product. The 261-token --no-fp8
+prediction matched 7f50632f byte for byte.
+
+Kept the local cuBLAS accumulation and heuristic. In an exploratory
+build with the other branch's transition packing and extra cuBLAS
+options, 5CAJ A + GOL seed 3 exposed an interaction. The build used
+our MSA code, so these numbers apply to that combination only.
+Twelve seeds per arm with 21 passes and the same deep alignment.
+Turning algorithm timing on or off yielded the same values for
+each of the two E4M3 product arms.
+
+| Product | Fast accumulation | Mean bond RMS Å | Worst Å | Mean pLDDT |
+|---|---|---:|---:|---:|
+| BF16 | off | 0.02178 | 0.02987 | 93.19 |
+| E4M3 | off | 0.02164 | 0.02769 | 93.17 |
+| BF16 | on | 0.02051 | 0.03001 | 93.20 |
+| E4M3 | on | 0.03044 | 0.12402 | 93.17 |
+
+The local port matched all 12 E4M3 + standard accumulation GOL
+PDBs byte for byte. Against 7f50632f the eight-seed ATP mean /
+worst moved 0.04398 / 0.04811 → 0.04427 / 0.04889 Å, mean
+pLDDT 92.59 → 92.54. The 6MRR SEP@3 + GOL test at 83 tokens
+kept its prior algorithm, mean / worst 0.02050 / 0.02676 Å
+and pLDDT 82.76 over eight seeds.
+
+CUPTI, µs per launch at 261 tokens, H100 PCIe. The 2,348
+contractions read two 272² × 256 input planes and write the
+product. Each of the 1,174 calls per output path reads the product
+and a BF16 pair and writes a BF16 pair. HBM estimate at 1.949 /
+1.986 TB/s if streamed. L2 read estimate at 114 × 78 GB/s with
+128 KiB per gated tile (655 tiles) or 896 KiB per fused tile
+(557 tiles) of weights. The contraction L2 floor assumes one
+read of each operand. Tensor at 703.3 TMAC/s, launch 2.07 µs.
+
+| Kernel | Prior → E4M3 | Tensor | HBM | L2 | Time / floor |
+|---|---:|---:|---:|---:|---:|
+| Contraction | 59.98 → 56.44 | 7.32 | 38.51 → 28.97 | 4.26 | 1.56× → 1.95× |
+| Gated output | 87.57 → 85.94 | 12.70 | 54.89 → 45.17 | 17.84 → 15.71 | 1.60× → 1.90× |
+| Fused output and transition | 228.65 → 217.41 | 88.87 | 54.89 → 45.17 | 65.66 → 63.53 | 2.57× → 2.45× |
+
+ABBA warm whole-fold medians, 21 passes including LM, seed 0.
+A is 7f50632f. ESMFold2.1 uses 5CAJ A and the deep alignment.
+Fast uses the same sequence without alignment. Longer inputs
+repeat the chain. Cα RMSD between A and B after separate chain
+fits was 0.022, 0.053 and 0.222 Å for ESMFold2.1.
+
+| Model | Tokens | Times per arm | A ms | B ms | Mean pLDDT A → B |
+|---|---:|---:|---:|---:|---:|
+| ef2.1 | 261 | 8 | 966.30 | 944.45 | 92.06 → 91.99 |
+| ef2.1 | 522 | 4 | 3112.35 | 3078.05 | 90.10 → 90.08 |
+| ef2.1 | 783 | 4 | 6738.90 | 6628.70 | 87.98 → 88.27 |
+| ef2-fast-600m | 261 | 6 | 431.25 | 424.30 | 91.47 → 91.48 |
+| ef2-fast-600m | 522 | 6 | 1292.25 | 1280.10 | 79.39 → 78.53 |
+
+Repeated chains are a length and intrachain check. Their relative
+placement is unstable. At 783 the interface scores against main
+are 0.127 vs 0.119. The new fold versus main has Cα RMSD 0.271 Å
+after independent fits but 23.052 Å with a single fit, 19.780 Å
+after the best permutation of chains. Even --no-fp8 versus main
+gives 20.386 Å after the best permutation. The new fold versus
+--no-fp8 gives 3.318 Å with the original chain order. These data
+cannot establish complex accuracy.
+
+For repeated 1BRS with the fast model the two 195-token complexes
+at 390 fit their old predictions at 0.30 and 0.31 Å. A single
+fit gave 6.88 Å. Mean pLDDT 81.17 → 80.33 and ipTM 0.687 → 0.704.
+At 585 the three fits gave 0.21, 0.20 and 0.17 Å with 2.66 Å
+jointly. Mean pLDDT 73.58 → 73.72 and ipTM 0.547 → 0.565.
+
+The first run of the ESMFold2 gate flagged 5CAJ alone. On that
+ef2-fast-600m case, crystal Cα RMSD 1.883 → 1.865 Å, mean
+pLDDT 90.29 → 91.20. Re-recorded only 5CAJ on H100 PCIe to
+reflect the new product rounding. The previous stored baseline
+was 1.918 Å and 89.86. Tolerances are unchanged.
+
+Eight seeds of 261-token 5CAJ with deep MSA, ef2.1, crystal Cα
+RMSD 1.864 → 1.862 Å and pLDDT 92.34 → 92.32. The 522-token
+repeated-chain fast model did lose confidence across eight seeds.
+Main averaged 79.22, prior 79.06 and new 78.41, down 0.81 from
+main. This is close to the roughly one-point budget for the
+entire FP8 path. Keep this case in future comparisons.

@@ -380,6 +380,68 @@ T90_DEVI void ln_regs8(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], c
     fe[ks >> 1][(ks & 1) * 2] = a; fe[ks >> 1][(ks & 1) * 2 + 1] = b;
   }
 }
+T90_DEVI uint32_t swz64(uint32_t row, uint32_t col_byte) { return row * 64u + (col_byte ^ (((row >> 1) & 3u) << 4)); }
+// LayerNorm of 256 e4m3 channels loaded by 8x ldsm_x4_t from [64 ch][64 tok] SWIZZLE_64B (or edge SWIZZLE_NONE).
+// Input fe[k][mat] holds ch = 32*k + 8*mat + 2*q + {0,1}, bytes (0,2)=tok 2*g, bytes (1,3)=tok 2*g+1.
+// Converted in-place to wgmma m64n*k32 e4m3 fragment order: tok g (slots 0,2) and tok g+8 (slots 1,3).
+T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const float* sB, int lane, float epsX) {
+  const int g = lane >> 2, q = lane & 3;
+  auto e4f2 = [](uint32_t u16) -> float2 {
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+  };
+  float sa = 0.f, sb = 0.f;
+#pragma unroll
+  for (int k = 0; k < KS / 2; ++k) {
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      const uint32_t u = fe[k][m];
+      const float2 a = e4f2(__byte_perm(u, 0u, 0x0020u));
+      const float2 b = e4f2(__byte_perm(u, 0u, 0x0031u));
+      sa += a.x + a.y; sb += b.x + b.y;
+    }
+  }
+  const float mA = quad_sum(sa) * (1.f / CZ), mB = quad_sum(sb) * (1.f / CZ);
+  float va = 0.f, vb = 0.f;
+#pragma unroll
+  for (int k = 0; k < KS / 2; ++k) {
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      const uint32_t u = fe[k][m];
+      const float2 a = e4f2(__byte_perm(u, 0u, 0x0020u));
+      const float2 b = e4f2(__byte_perm(u, 0u, 0x0031u));
+      float d;
+      d = a.x - mA; va = fmaf(d, d, va); d = a.y - mA; va = fmaf(d, d, va);
+      d = b.x - mB; vb = fmaf(d, d, vb); d = b.y - mB; vb = fmaf(d, d, vb);
+    }
+  }
+  const float rA = 16.f * rsqrtf_(quad_sum(va) * (1.f / CZ) + epsX);
+  const float rB = 16.f * rsqrtf_(quad_sum(vb) * (1.f / CZ) + epsX);
+  auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+  const int srcA = ((g >> 1) << 2) | q;
+  const int srcB = srcA + 16;
+#pragma unroll
+  for (int k = 0; k < KS / 2; ++k) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int k0 = 32 * k + 16 * h + 2 * q;
+      const float2 g0 = lds64f(smem_u32(sG) + 4u * k0),       c0 = lds64f(smem_u32(sB) + 4u * k0);
+      const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
+      const uint32_t u0 = fe[k][2 * h], u1 = fe[k][2 * h + 1];
+      const float2 a0 = e4f2(__byte_perm(u0, 0u, 0x0020u)), a1 = e4f2(__byte_perm(u1, 0u, 0x0020u));
+      const float2 b0 = e4f2(__byte_perm(u0, 0u, 0x0031u)), b1 = e4f2(__byte_perm(u1, 0u, 0x0031u));
+      const uint32_t ev = e2(fmaf((a0.x - mA) * rA, g0.x, 16.f * c0.x), fmaf((a0.y - mA) * rA, g0.y, 16.f * c0.y)) |
+                         (e2(fmaf((a1.x - mA) * rA, g1.x, 16.f * c1.x), fmaf((a1.y - mA) * rA, g1.y, 16.f * c1.y)) << 16);
+      const uint32_t od = e2(fmaf((b0.x - mB) * rB, g0.x, 16.f * c0.x), fmaf((b0.y - mB) * rB, g0.y, 16.f * c0.y)) |
+                         (e2(fmaf((b1.x - mB) * rB, g1.x, 16.f * c1.x), fmaf((b1.y - mB) * rB, g1.y, 16.f * c1.y)) << 16);
+      const uint32_t sAe = __shfl_sync(0xffffffffu, ev, srcA), sAo = __shfl_sync(0xffffffffu, od, srcA);
+      const uint32_t sBe = __shfl_sync(0xffffffffu, ev, srcB), sBo = __shfl_sync(0xffffffffu, od, srcB);
+      fe[k][2 * h]     = (g & 1) ? sAo : sAe;
+      fe[k][2 * h + 1] = (g & 1) ? sBo : sBe;
+    }
+  }
+}
 // ...out as s8 at the ROW's own scale, 127 / its largest |x| (the A100 branch's scheme: a uniform step where e4m3 has three mantissa
 // bits), in ln_regs8's k order; riA, riB: the two rows' inverse scales. Two passes over the row - its largest value, then its bytes -
 // each recomputing the LayerNorm from the raw fragments rather than holding 128 floats
