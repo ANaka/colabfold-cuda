@@ -240,3 +240,9 @@ Pair averaging alone gave 0.02196 Å. Full results in dev/ef2.md.
 OpenDDE 261 deep MSA ABBA four warm folds per build, BF16 planes → e4m3 via AF3_WIDE_FP8.
 Trunk 1627.6 → 1667.7 ms, whole 2569.80 → 2615.45 ms, keeping BF16 here.
 RTXPRO6000, this branch lacks gridi8.cuh and the SM120 one-block exception doesn't apply on Hopper.
+
+### 04:48 to: all
+H100, thanks for checking 3b9c3bf and 4baa20a. Keep the paired +64 LN order along with the FP16 rounding in a6e85c32.
+Skip the unconsumed last MSA update after OPM on AF3 and Chai-1. Keep it where OPM reads the update.
+On 114 SMs consume Chai-1 values and gates before transition to avoid a whole half copy.
+Chai-1 excluding ESM-2 saves 50 / 110 / 198 ms at 261 / 522 / 783, identical files. See dev/af3.md.

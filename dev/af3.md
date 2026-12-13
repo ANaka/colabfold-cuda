@@ -3973,3 +3973,102 @@ bond RMS 0.04594 Å, worst 0.05084 Å and mean pLDDT 88.61.
 All 480 sample PDBs from the ABBA runs matched their respective
 controls byte for byte, including warmups. AF3, EF2 and AF2 gates
 passed without baseline changes.
+
+### H100 PCIe, eliminate unused MSA branches and a full alignment copy, 2026-12-13
+
+The trunk carries the single and pair tracks forward. The next pass
+re-embeds all its MSA rows. In Chai-1, the last grouped outer product
+has already consumed the MSA before parallel attention and transition
+update it. Skip both updates there, keeping all the pair operations.
+Do the same for AF3-style blocks whose outer product comes first.
+Keep the pre-existing dual normalization where used so the surviving
+outer product receives exactly the same input. Models with an
+update-first outer product, including Boltz-2, still need that update.
+The dependency test applies on every card. Measurements here cover
+one H100 PCIe.
+
+For Chai-1's remaining blocks, read the MSA directly in the value
+and gate kernel. Move the transition between that read and the
+attention residual. Both branches read the original MSA and the
+additions stay in order. This removes a 262 MB half buffer at 261
+tokens with 7,841 rows, saving 17.3 GB of logical reads and writes
+across the 33 surviving updates. Shared scratch can have other users
+so this is not a measurement of peak memory. Use the reordered path
+on 114 SMs only when all rows fit in one chunk.
+
+The fused LayerNorm preserves the original 32-lane reduction tree.
+Each of eight lanes holds eight elements per row. Combine channels
+separated by 32, 16 and 8 locally before shuffling at 4, 2 and 1.
+The second moment uses the same FP32 FMA order as layerNormK.
+All packed values and gates matched in the isolated comparison with
+masked rows. Times are medians of seven groups of ten launches on
+1,024 sequences. Baseline includes the separate normalization.
+Microseconds per call, 371.6 TMAC/s half, HBM read / write at
+1.949 / 1.986 TB/s, L2 at 114 × 78 GB/s and a 2.07 µs launch
+floor. Each row reads 64 floats and a mask and writes 256 bytes
+each of values and gates, padding values to 32 tokens. L2 includes
+228 copies of the resident weights and normalization parameters.
+
+| Tokens | Baseline | 32 lanes | 16 lanes | 8 lanes | Tensor | HBM | L2 | 8 lanes / bound |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 195 | 159.6 | 142.2 | 141.1 | 138.2 | 17.61 | 81.94 | 7.53 | 1.69× |
+| 261 | 197.3 | 172.2 | 171.1 | 168.8 | 23.57 | 108.12 | 9.51 | 1.56× |
+| 390 | 284.4 | 253.0 | 252.5 | 245.3 | 35.22 | 159.66 | 13.37 | 1.54× |
+| 522 | 371.0 | 318.6 | 322.0 | 309.4 | 47.14 | 212.01 | 17.32 | 1.46× |
+| 783 | 550.4 | 461.8 | 461.5 | 449.6 | 70.70 | 315.91 | 25.14 | 1.42× |
+| 1044 | 737.6 | 613.4 | 611.9 | 588.5 | 94.27 | 419.81 | 32.95 | 1.40× |
+
+On 5CAJ, the reordered path alone changed 44 normalization plus
+projection calls from 20.65 + 46.02 to 58.02 ms in CUPTI. At
+1,319 µs per call the kernel is 1.59× the 828 µs streaming floor
+(tensor 180 µs, L2 62 µs). Warm ABBA whole folds excluding ESM-2,
+11 passes and second-order diffusion, 200 steps and five samples.
+Ten timings per build at 261, four at 522 and 783. Repeated the
+chain and deep alignment to length.
+
+| Tokens | Control ms | Reorder alone ms |
+|---|---:|---:|
+| 261 | 1677.80 | 1660.25 |
+| 522 | 5200.30 | 5173.40 |
+| 783 | 11290.85 | 11234.05 |
+
+Removing the unused update alone cut 261-token Chai-1 from 1694.10
+to 1650.30 ms (six warm folds per build). Each of the five kernels
+below went from 44 calls to 33. Combined time fell from 196.63 to
+147.46 ms. Times in µs for one call in the unmodified model at
+7,841 rows. FP8 peak 703.3 TMAC/s. The averaging L2 estimate
+includes repeated weight reads for groups of four sequences.
+
+| Kernel | Before | Tensor | HBM | L2 | Before / bound |
+|---|---:|---:|---:|---:|---:|
+| layerNormK | 472.0 | 0.0 | 400.7 | 58.9 | 1.18× |
+| msaVg8K | 1069.8 | 180.5 | 693.5 | 32.1 | 1.54× |
+| pwa90ResV_K | 1196.1 | 194.4 | 829.5 | 319.1 | 1.44× |
+| msaOut8K | 878.0 | 47.7 | 801.4 | 118.5 | 1.10× |
+| trans64_90K | 853.0 | 270.7 | 532.6 | 60.2 | 1.60× |
+
+For AF3, removing the last update alone was level at 261 tokens,
+995.55 to 995.80 ms (trunk 462.75 to 460.70). With both changes
+in the binary, CUPTI recorded 33 Chai-1 value and gate launches in
+43.77 ms at 261 tokens, or 1,326 µs each, 1.60× the streaming bound.
+The separate normalization disappeared.
+
+Warm ABBA comparison against a6e85c32 on the same fixtures, ms.
+Chai-1 excludes ESM-2. Eight timings per arm for Chai-1 at 261,
+four each at the longer lengths, six for each other model.
+
+| Model | Tokens | Control | Both changes |
+|---|---:|---:|---:|
+| Chai-1 | 261 | 1695.55 | 1646.00 |
+| Chai-1 | 522 | 5199.55 | 5089.20 |
+| Chai-1 | 783 | 11289.20 | 11091.25 |
+| AF3 | 261 | 999.55 | 996.55 |
+| Boltz-2 | 261 | 1419.40 | 1423.00 |
+
+The gain is clear on Chai-1. Treat AF3 and the unaffected Boltz-2
+path as level within run variation. Eight ATP seeds × five samples
+also gave identical PDBs for both Chai-1 and AF3. Mean and worst
+bond RMS in Å and mean pLDDT were 0.04835 / 0.05826 / 93.57
+for Chai-1 and 0.04905 / 0.05285 / 93.94 for AF3. The AF3, EF2
+and AF2 gates passed without changing references.
+The paired coordinates, confidence files and rankings also matched byte for byte at all timed lengths.
