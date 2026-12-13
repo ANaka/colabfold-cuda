@@ -196,3 +196,9 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   SLOWER in isolation, 10.75 / 7.94 us against 9.47 / 6.18. The block form (96 threads a row, 1,305 blocks) keeps ~34 warps
   an SM in flight against ~11, and this kernel is load latency (long_sb 47%); the barrier it saves (14% of stalls) costs less
   than the parallelism it loses. Not taken. (Profile: 10 us isolated, 1,305 x 96, 32 registers, issue 21%, DRAM 31%.)
+- **QKV GEMM at two CTAs an SM** (3 x 64-col weight groups x 96 / 104 rows, 3 stages, one wave of 224 / 208): SLOWER,
+  20.4-21.3 / 20.5-20.8 us against 17.9-18.5. With the warp-specialised form level and these slower, the starvation is the
+  per-tile fill and drain of a one-tile-a-CTA kernel, not lookahead or occupancy.
+- **The bf16 pair pinned in L2 across the trunk pass** (an access-policy window on every kernel node of the captured pass,
+  persisting hits / streaming misses, 17 MB set aside): trunk SLOWER, 489.6-494.2 against 485.8-486.7 ms. The set-aside L2 is
+  taken from the planes and q/k/v the other kernels stream; LRU already serves the pair. Not taken.
