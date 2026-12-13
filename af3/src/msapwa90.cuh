@@ -1812,7 +1812,7 @@ struct PackedW16 {
 };
 
 inline bool enabled16(int S, int n, int Cm, int heads, int d) {
-  static const bool on = hopperKernels() && tri90::smCount() == 114 && !fp8TriHopper() && !(getenv("AF3_MSAPWA90_F16") && !atoi(getenv("AF3_MSAPWA90_F16")));
+  static const bool on = hopperKernels() && tri90::smCount() >= 114 && !fp8TriHopper() && !(getenv("AF3_MSAPWA90_F16") && !atoi(getenv("AF3_MSAPWA90_F16")));
   return on && S >= 32 && n >= 16 && (Cm == 64 || Cm == 128) && heads == 8 && d == 32;
 }
 

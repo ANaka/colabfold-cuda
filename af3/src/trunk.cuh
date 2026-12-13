@@ -2084,7 +2084,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const size_t np90 = use90_16 ? (size_t)((n + 63) & ~63) : (size_t)((n + 31) & ~31);
   const size_t whole90 = (size_t)t.Smax * (np90 + (size_t)2 * n) * Wd * elem90;
   const bool defer = use90 && !lnGiven && !parallelTransition.empty() && Cm == 64 &&
-                     M.flag("trunk.dialect.chaiMsaFeatures") && tri90::smCount() == 114 &&
+                     M.flag("trunk.dialect.chaiMsaFeatures") && tri90::smCount() >= 114 &&
                      !blocked && roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"});
   const bool lnBlocked = (use90 && !lnGiven && parallelTransition.empty())
                          || (blocked && !lnGiven && parallelTransition.empty()

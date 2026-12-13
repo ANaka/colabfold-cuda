@@ -709,7 +709,7 @@ inline void resident8(const Params& p, int n, int sms, unsigned blocks) {
     }
     kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
   };
-  if (sms == 114 && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
+  if (sms >= 114 && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
   else launch(std::false_type{});
 }
 
@@ -778,8 +778,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
                   kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
                 };
-                if (sms == 114 && (n - 1) % BK < 16) launch(std::true_type{}, std::false_type{});
-                else if (sms == 114) launch(std::false_type{}, std::true_type{});
+                if (sms >= 114 && (n - 1) % BK < 16) launch(std::true_type{}, std::false_type{});
+                else if (sms >= 114) launch(std::false_type{}, std::true_type{});
                 else launch(std::false_type{}, std::false_type{});
                 continue;
               }
@@ -869,7 +869,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     }
     if constexpr (D == 64 && R == 2 && NST == 3 && MB == 1 && std::is_same_v<OT, __nv_bfloat16>) {
       static const bool grouped = !(getenv("AF3_FL_GROUP64") && !atoi(getenv("AF3_FL_GROUP64")));
-      if (grouped && sms == 114 && r >= 96 && n >= 193 && heads == 4) {
+      if (grouped && sms >= 114 && r >= 96 && n >= 193 && heads == 4) {
         const int qt = (n + BQ - 1) / BQ;
         // A triple shares K/V but rounds up to three query tiles. Keep the
         // two-row schedule when the unused queries cost more than the loads.
@@ -905,7 +905,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       static const bool rb5 = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
       const int qt = (n + BK - 1) / BK;
       const int groups = std::min(heads * (int)((r + 4) / 5), sms / qt);
-      if (r5 && rb5 && sms == 114 && r == (size_t)n && n >= 193 && qt <= 5 && groups >= heads) {
+      if (r5 && rb5 && sms >= 114 && r == (size_t)n && n >= 193 && qt <= 5 && groups >= heads) {
         p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + 4) / 5) * heads);
         auto launch = [&](auto tail) {
           using Layout = RBLay<5, 3, 32, false, false, false, true, false, 5>;
@@ -935,7 +935,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       const int qt = (n + BK - 1) / BK;
       const int groups = std::min(heads * (int)((r + R - 1) / R), sms / qt);
       const bool shortKeys = (n - 1) % BK < 16;
-      if (sms == 114 && r == (size_t)n && n >= 193 && qt <= capacity &&
+      if (sms >= 114 && r == (size_t)n && n >= 193 && qt <= capacity &&
           (resident ? (rb && groups >= heads) : shortKeys)) {
         auto launch = [&](auto tail) {
           using Layout = RBLay<R, NST, D, false, false, false, resident, false, capacity>;
@@ -1001,7 +1001,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
     const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
     const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
-    const bool useShort = sms == 114 && n >= 128 && (n - 1) % BK < 16;
+    const bool useShort = sms >= 114 && n >= 128 && (n - 1) % BK < 16;
     if constexpr (D == 32) {
       if (rb && n <= 512) {
         auto residentG8 = [&](auto paired, unsigned blocks) {
@@ -1059,7 +1059,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
       // together so neighboring bytes of the QKVG buffer stay hot in L2.
       // Seven tiles would leave two of nine consumers idle.
       static const bool grouped = !(getenv("AF3_FL_GROUP64") && !atoi(getenv("AF3_FL_GROUP64")));
-      if (grouped && sms == 114 && heads == 4 && r >= 96 && qt1 >= 5 && qt1 != 7) {
+      if (grouped && sms >= 114 && heads == 4 && r >= 96 && qt1 >= 5 && qt1 != 7) {
         using Layout = RBLay<3, 4, 64, true, true, true, false, true>;
         static_assert(Layout::BYTES <= 232448, "flash90 grouped gated shared memory");
         p.items = ((qt1 + 2) / 3) * p.rows * heads;

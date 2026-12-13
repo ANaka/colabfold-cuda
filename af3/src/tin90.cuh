@@ -449,7 +449,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     // Pack the final 1..16 positions of four rows into one 64-position tile.
     // These lengths save a wave at 228 workers. With no gate, mt is available
     // for the input map, whose strides put the short dimension first.
-    if (skipRows && sms == 114 && L < Lp && Lp <= (L / 64) * 64 + 32 && ((L >= 193 && L <= 207) || (L >= 257 && L <= 268))) {
+    if (skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 && ((L >= 193 && L <= 207) || (L >= 257 && L <= 268))) {
       EdgeParams e{};
       static_cast<Params&>(e) = p;
       e.a = a; e.b = b;

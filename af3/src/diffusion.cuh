@@ -829,7 +829,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if (ADALN_E8 > 0.f) { gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return; }
           if (ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B); return; }
           if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
-              rows == 5 * period && hopperKernels() && tri90::smCount() == 114 && !fp8TriHopper()) {
+              rows == 5 * period && hopperKernels() && tri90::smCount() >= 114 && !fp8TriHopper()) {
             static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
             auto kernel = preCond ? (out2 ? gatedAddAdaLnSamplesK<R, true, true> : gatedAddAdaLnSamplesK<R, false, true>)
                                   : (out2 ? gatedAddAdaLnSamplesK<R, true, false> : gatedAddAdaLnSamplesK<R, false, false>);
@@ -1628,7 +1628,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       useO8 = o8on && tokenAttention;
       // Chai-1's loader synthesizes a zero gatingQuery. Keep sigmoid(0) in tok90
       // and project just the three live matrices into contiguous rows.
-      qkvOnly = tokenAttention && ADA_RAW && !kqNorm && grows > 1024 && tri90::smCount() == 114;
+      qkvOnly = tokenAttention && ADA_RAW && !kqNorm && grows > 1024 && tri90::smCount() >= 114;
     }
     if (qkvOnly) {
       auto wq = concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},

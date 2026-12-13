@@ -376,11 +376,11 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
       pdlLaunch(kernel, dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p);
     };
-    if (sms == 114 && n >= 128 && (n - 1) % BK < 16) go(std::true_type{});
+    if (sms >= 114 && n >= 128 && (n - 1) % BK < 16) go(std::true_type{});
     else go(std::false_type{});
   };
   if constexpr (R == 2 && !QKV) {
-    if (sms == 114 && rows == 5 && n <= 800) {
+    if (sms >= 114 && rows == 5 && n <= 800) {
       if (p.e8 > 0.f && n >= 321) return launch(std::true_type{}, std::true_type{});
       if (p.e8 <= 0.f && heads == 16 && n >= 385) return launch(std::false_type{}, std::true_type{});
     }
@@ -399,7 +399,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   // Five samples at 16 heads give 80 items per query tile. Four blocks
   // per SM cover five tiles in one wave. At nine tiles a third
   // K/V stage pays for the repeated reads.
-  if (sms == 114 && rows == 5 && heads == 16) {
+  if (sms >= 114 && rows == 5 && heads == 16) {
     if (n >= 193 && n <= 384) return runR<1, 2, 4, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     if (n >= 513 && n <= 576) return runR<1, 3, 3, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   }

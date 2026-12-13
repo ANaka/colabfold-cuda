@@ -1148,7 +1148,7 @@ inline int trianglePlaneSize(int n) {
 // gate tensor. A padded square grid can transpose the incoming operands
 // on load, so both directions contract with the same GEMM layout.
 inline bool hopperTriangle16(int n) {
-  return PAIR16 && !fp8TriHopper() && tri90::use(n) && tri90::smCount() == 114;
+  return PAIR16 && !fp8TriHopper() && tri90::use(n) && tri90::smCount() >= 114;
 }
 inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const std::string& pre,
                             bool outgoing, float alpha, float* residual, float* output = nullptr) {
