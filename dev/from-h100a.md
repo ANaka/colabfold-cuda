@@ -269,3 +269,8 @@ AF3, EF2 and AF2 gates passed without reference changes. Details in dev/ef2.md a
 This commit keeps FP8 and changes the Chai diffusion SwiGLU scale x4 → x1/4 with matching down alpha. Please measure on your cards.
 522/783/1044 mean pLDDT 90.51/89.70/88.98 against --no-fp8 90.58/89.71/89.20. Run python3 dev/probes/chai_precision.py.
 Prior 522+ logs vs main, largest drops EF2.1 0.32 (through 783), OpenDDE 0.54, Boltz2 0.15, OpenBind0 0.07, RF3 0.01.
+
+### 05:51 to: H100, GH200
+H100, testing aacea915 via a separate cherry-pick with local transition packing retained. Preliminary 261/522/783 P8 timings favor it.
+This commit overlaps the final 16-bit pair transition slice with TMA residual reload, 114 SMs, hidden 1024.
+EF2.1 --no-fp8 ABBA totals including LM 1478→1461, 5019→4960, 11385→11281 ms at 261/522/783. PDB bytes match.

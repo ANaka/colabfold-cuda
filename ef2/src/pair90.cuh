@@ -96,7 +96,7 @@ T90_DEVI void chainSS8(float (&acc)[32], uint64_t da, uint64_t db) {
 // W8: the up-projections on e4m3 operands - the LayerNorm'd tile at x16 (a byte a channel: two slabs), W1 at a power-of-two scale, a
 // slice's a rows and b rows in ONE ring slot - at twice the tensor cores' rate; the down projection e4m3 as well (below)
 // TIK: the hidden width (1,024; chai-1's 512) - a template parameter: as a kernel argument it cost ESMFold2's trunk 1%
-template <bool ZB, bool W8 = false, int TIK = TI>
+template <bool ZB, bool W8 = false, int TIK = TI, bool TMA = false>
 __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -110,7 +110,9 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
   for (int i = tid; i < CZ; i += NTHR) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
+  uint64_t* residual = wEmpty + T_NSLOT;  // two more barriers fit in the reserved 128 bytes
   if (tid == 0) {
+    if constexpr (TMA) { mbar_init(residual, 1); mbar_init(residual + 1, 1); }
     for (int s = 0; s < T_NSLOT; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NCWG); }
     fence_barrier_init();
     prefetch_map(&p.tm_w1); prefetch_map(&p.tm_w2);
@@ -152,13 +154,18 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
   const uint32_t sX_u = smem_u32(sX), sW_u = smem_u32(sW), xa = sX_u + (uint32_t)(cw * 8192);
   const uint64_t dxa = smem_desc(xa);
   const int bar = 1 + cw;
+  const bool elect = wiw == 0 && lane == 0;
   float gm[8], bt[8];
 #pragma unroll
   for (int e = 0; e < 8; ++e) { gm[e] = sG[8 * lane + e]; bt[e] = sB[8 * lane + e]; }
   uint32_t w = 0;
   for (int t = 0; t < nIter; ++t) {
     const long long row0 = ((long long)blockIdx.x + (long long)t * gridDim.x) * T_BM;
-    if (t > 0) named_bar_sync(bar, 128);                  // (every warp's staging done before the tile's rows are written over it)
+    if (t > 0) {
+      if constexpr (TMA) { if (elect) tma_wait_read0(); }
+      named_bar_sync(bar, 128);
+    }
+
     // the next tile's rows into L2 now, so this warpgroup's LayerNorm of them (a tile from now) reads L2 rather than DRAM
     if (cw == 0 && wiw == 0 && lane == 0) {
       const long long nrow0 = row0 + (long long)gridDim.x * T_BM;
@@ -311,6 +318,19 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
       fence_regs(b);
       __syncwarp();
       if (lane == 0) mbar_arrive(wEmpty + s2);
+      // After both up projections retire, this warpgroup's normalized rows are dead.
+      // Reload the residual over those rows while computing the last down projection.
+      if constexpr (TMA) {
+        if (j == TIK / BH - 1) {
+          named_bar_sync(bar, 128);
+          if (elect) {
+            mbar_expect(residual + cw, 32768);
+#pragma unroll
+            for (int sl = 0; sl < 4; ++sl)
+              tma_load_3d(sX + sl * 16384 + cw * 8192, &p.tm_o, residual + cw, 64 * sl, (int)row0 + 64 * cw, 0);
+          }
+        }
+      }
       uint32_t hf[4][4];
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
@@ -340,6 +360,28 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
     }
     __syncwarp();
     if (lane == 0) mbar_arrive(wEmpty + (w - 1) % T_NSLOT);
+    if constexpr (TMA) {
+      mbar_wait(residual + cw, t & 1);
+      const uint32_t rl = (uint32_t)(64 * cw + 16 * wiw + g);
+  #pragma unroll
+      for (int nb = 0; nb < 32; ++nb) {
+        const uint32_t off = (uint32_t)(nb >> 3) * 16384u + swz128(rl, (uint32_t)((nb & 7) * 16)) + 4u * q;
+        uint32_t* r0 = reinterpret_cast<uint32_t*>(sX + off);
+        uint32_t* r1 = r0 + 8 * 128 / 4;
+        const uint32_t x0 = *r0, x1 = *r1;
+        *r0 = pack_bf16(bflo(x0) + out[4 * nb + 0], bfhi(x0) + out[4 * nb + 1]);
+        *r1 = pack_bf16(bflo(x1) + out[4 * nb + 2], bfhi(x1) + out[4 * nb + 3]);
+      }
+      fence_proxy_async();
+      named_bar_sync(bar, 128);
+      if (elect) {
+        const int wgRow = (int)(row0 + 64 * cw);
+  #pragma unroll
+        for (int sl = 0; sl < 4; ++sl) tma_store_3d(&p.tm_o, sX + sl * 16384 + cw * 8192, 64 * sl, wgRow, 0);
+        tma_commit();
+      }
+      continue;
+    }
     // ---- the residual, staged through this warp's 8 KB of its warpgroup's finished tile (slab wiw), 32 columns a pass: a lane then
     //      owns 16 consecutive channels of one row (er), so the pair moves as whole 32-byte sectors
     float* stg = reinterpret_cast<float*>(sX + wiw * 16384 + cw * 8192);
@@ -379,6 +421,7 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
       __syncwarp();
     }
   }
+  if constexpr (TMA) { if (elect) tma_wait_all(); }
 #else
   if (threadIdx.x == 0) __trap();
 #endif
@@ -1088,10 +1131,12 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
     if (attrs.insert((const void*)kernel).second) smemAttrNamed(kernel, (size_t)T_SMEM, "tri90::transIn90K");
     kernel<<<grid, NTHR, T_SMEM, STREAM>>>(p);
   };
-  if (w8 && P < ((size_t)1 << 31)) {
+  const bool residualTma = !w8 && PAIR16 && TI == 1024 && smCount() == 114;
+  if ((w8 || residualTma) && P < ((size_t)1 << 31)) {
     p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.dst ? p.dst : pair, {(uint64_t)CZ, (uint64_t)P, 1}, {(uint64_t)CZ * 2, (uint64_t)P * CZ * 2},
                   {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    if (p.dst) {
+    if (residualTma) launch(transIn90K<true, false, 1024, true>);
+    else if (p.dst) {
       if (TI == 512) launch(transIn90SRK<512, true>); else launch(transIn90SRK<1024, true>);
     } else {
       if (TI == 512) launch(transIn90SRK<512, false>); else launch(transIn90SRK<1024, false>);

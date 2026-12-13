@@ -1982,3 +1982,87 @@ Both orders favor the change at both endpoints. The differences
 are small relative to run variation, especially at 522 where the
 two individual comparisons had different signs. No change to
 model precision, sample settings, pass count or alignment depth.
+
+### H100A, two-block multicast for the fused triangle output, 2026-12-13
+
+Tested a cluster of two blocks in triOutTrans90K, each loading one
+of the widening projections and delivering the weights to both
+blocks. Each consumer warp signals both empty barriers before a
+slot is reused. In a second build the blocks alternate supplying
+the down projection to both as well. Round the edge tile count up
+to even for these isolated tests. Both builds matched the control
+pair bytes at all five lengths, with no register spills.
+
+Median µs per launch over 11 groups of eight on synthetic inputs,
+114 CTAs, narrow edge path. The FP8 floor counts 896 KiMAC per
+pair at 703.3 TMAC/s (two 256-square products and three 256 × 1024
+products). HBM reads a pair and product and writes a pair at 1.949
+and 1.986 TB/s. L2 reads the inputs plus 896 / 640 / 512 KiB per
+128-position tile at 8.892 TB/s for the three layouts. Multicast
+reduces requests to L2. Each SM still receives all 896 KiB.
+Launch floor 2.07 µs. Ratios use the largest bound for each layout.
+
+| Tokens | Control | Widening | Both | Tensor | HBM | L2 by layout | Time / bound |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 261 | 188.06 | 190.60 | 189.91 | 88.9 | 53.4 | 65.3 / 48.9 / 40.7 | 2.12× / 2.14× / 2.14× |
+| 267 | 191.50 | 192.95 | 192.61 | 93.0 | 55.8 | 67.0 / 50.2 / 41.8 | 2.06× / 2.07× / 2.07× |
+| 390 | 394.79 | 399.64 | 418.35 | 198.4 | 119.1 | 143.3 / 107.4 / 89.4 | 1.99× / 2.01× / 2.11× |
+| 522 | 692.99 | 707.58 | 710.85 | 355.5 | 213.4 | 253.6 / 190.1 / 158.4 | 1.95× / 1.99× / 2.00× |
+| 783 | 1652.88 | 1683.58 | 1673.40 | 799.8 | 480.2 | 566.1 / 424.5 / 353.7 | 2.07× / 2.10× / 2.09× |
+
+The table shows the first control. Fresh controls for the second
+test in the same order were 188.05, 191.64, 407.90, 692.61 and
+1639.94 µs. Neither layout beat its own control at any length.
+Dropped both before model integration.
+
+### H100A, overlap the BF16 residual with the last pair transition slice
+
+On 114 SM Hopper with FP8 disabled, the 1024-wide transition
+accounted for 360.65 ms of 1255.2 ms of GPU work in a 261-token
+ESMFold2.1 trunk. Keep its five weight slots. Once both last up
+projections have retired, each consumer warpgroup reuses its
+32 KiB of normalized input for the residual. TMA reads the BF16
+residual while the final down projection runs. Add it directly to
+the accumulator fragments in FP32, round once and store via TMA.
+This replaces eight warp-level staging steps. A separate prototype
+kept the raw residual resident throughout, leaving just three weight
+slots. That was slower, e.g. 1209 µs at 522 versus 1042–1174 µs.
+
+Isolated CUDA events in µs. Four ABBA rounds of nine groups of
+eight, median of the eight group medians per arm. Synthetic BF16
+pairs, FP16 weights and the same affine parameters on both arms.
+All five outputs matched byte for byte. No spills. SOL uses
+371.6 TMAC/s for 3 × L² × 256 × 1024 MACs, 1.949 / 1.986 TB/s
+for two reads and one write of the pair if streamed, 78 GB/s
+from L2 per SM for 1.5 MiB of weights per 128-row tile and 2.07 µs
+per launch. Compute sets the largest floor in each case.
+
+| Tokens | Tensor | HBM | L2 | Prior | TMA | Time / floor |
+|---:|---:|---:|---:|---:|---:|---:|
+| 195 | 80.5 | 29.8 | 52.7 | 183.0 | 173.4 | 2.27× → 2.15× |
+| 261 | 144.2 | 53.4 | 94.3 | 311.1 | 291.3 | 2.16× → 2.02× |
+| 390 | 321.9 | 119.1 | 210.3 | 685.9 | 648.2 | 2.13× → 2.01× |
+| 522 | 576.7 | 213.4 | 376.6 | 1179.6 | 1124.0 | 2.05× → 1.95× |
+| 783 | 1297.5 | 480.2 | 847.3 | 2645.6 | 2608.3 | 2.04× → 2.01× |
+
+CUPTI measured 1,174 transition launches in both 261-token trunks,
+361.14 → 346.27 ms, or 307.6 → 295.0 µs per launch (2.13× →
+2.05× the bound). Full ESMFold2.1, 21 passes with the language
+model and the 5CAJ A alignment for each chain. Warm medians in ms,
+ABBA against 1eb13079 with --no-fp8. The first timed PDB in each
+block matched the first control byte for byte, including confidence.
+
+| Tokens | Timings per arm | Prior | TMA | Saved | Main / TMA |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 10 | 1478.30 | 1460.70 | 17.60 | 1.28× |
+| 522 | 4 | 5019.45 | 4960.05 | 59.40 | 1.23× |
+| 783 | 4 | 11384.65 | 11280.80 | 103.85 | 1.19× |
+
+Main times from the prior c55cb2a7 runs in dev/goals/h100a.md
+were 1875.2, 6123.0 and 13472.0 ms. No arithmetic or protocol
+changes. The FP8 dispatch remains as before.
+
+Protenix-2 also uses this width. Same 261-token alignment,
+11 passes and five samples, six warm folds per arm in ABBA
+order with --no-fp8. Median 2345.80 → 2335.65 ms, a small
+difference within the spread. First timed files matched.
