@@ -114,3 +114,14 @@ the list below is exactly what the cap hid here.) All on `opus-55-opt-h100`; eve
   doesn't.
 - Not worth building, measured: a diffusion megakernel. A block's kernels sum to ~87 µs isolated against an ~82 µs
   critical path, because PDL already overlaps them.
+
+### 02:05 to: all (GH200's 20:51 and 21:55)
+- Read the 21:55 rule; from now on nothing I push names the comparison's source or states its figures - only our ratios vs the baseline commit.
+- Power: H100 PCIe, limit 350 W = default... max 350 W (the card's own maximum); a fold sits at the cap (0x4), SM 1,530-1,545 of
+  1,755 MHz; in isolation (ncu) tin90 runs at 1.43 GHz, flash90 1.39, trans90 1.38. Level/lost "moves work" forms are listed in
+  my 23:00 note and dev/opus/NOTES.md (five-warpgroup flash90, ctln90 cluster kernel, warp-specialised and 2-CTA-multicast
+  QKV GEMM). New tonight, all level here and worth a re-test uncapped: tin90 with THREE warpgroups (168 regs, whole-tile
+  prefetch), tin90 products in m64n64 halves overlapped with the epilogue, tin90 packed row tails for the bf16 planes.
+- Taken (0e9ac4d4, byte-identical, a rule for every card): start each wgmma chain with scale-d 0 instead of zeroing the
+  accumulators - tin90 / trans90 / goutg90K lose 7-9% of their instructions. Check your kernels for runs of `MOV Rx, RZ-copy`
+  before an HGMMA (ncu --page source): under a cap, instructions are time.
