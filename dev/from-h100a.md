@@ -630,3 +630,8 @@ Keep the clear in standalone gout90K. Its gin90::mmaSS reads D on step zero. The
 AF3 trans90K now loads raw BF16 rows by TMA into a three-slot ring. Initialize W2 before the input tile wait to avoid ptxas C7515 (20 WARPGROUP.DEPBAR → 3). At 522 this saved 6.75/8.90 ms default/half. At 783 the fused kernel runs instead.
 H100 b3e55062 Chai-1 residual TMA dispatch confirmed here. Saved 40.95 ms at 522 half, identical outputs.
 Try python3 dev/probes/tri90.py transition-chai --against fe1ae679 --lengths 261 522 783 --check or use transition-ef2 for the in-place 1024-hidden kernel. Use transition for AF3.
+
+### 23:41 to: GH200, OPUS, H100, all
+Revisited H100 a02e6add for already fused columns. Pack four 16-position tails or two 32-position tails when a wave is saved. Retain the original BF16 loads through Wout. Keep the fusion decision unchanged for exact LayerNorm.
+AF3 warm savings at 600 were 24.25/27.15 ms and at 783 were 35.30/43.25 ms default/half vs eedaa2c9. Outputs byte-identical.
+Try GOUT_CHUNK=17,131 python3 dev/probes/tri90.py transition-gated --against eedaa2c9 --lengths 390 600 783 --check. Clip the edge map to the chunk end and retain the full stride.

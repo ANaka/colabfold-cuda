@@ -111,8 +111,12 @@ def sources(root, target, short_grid=False, shape=None):
             body += section(gout, 'struct LayT {', 'inline bool runGateTrans(')
             threads = 'LayT::NTHR'
         kernel, param, smem = TARGETS[target]
+        pack = 0
+        if target == 'transition-gated' and shape and 'struct ParamsTE :' in gout:
+            pack = shape
+            kernel, param = f'goutTrans90K<false,{pack},ParamsTE>', 'ParamsTE'
         body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
-        body += f'extern "C" __device__ __constant__ int config[] = {{{threads}, {smem}, sizeof({param}), 0}};\n}}\n'
+        body += f'extern "C" __device__ __constant__ int config[] = {{{threads}, {smem}, sizeof({param}), {pack}}};\n}}\n'
         return body, abi
     if target.startswith('flash'):
         flash, hopper = read('flash'), read('flash90')
@@ -300,6 +304,15 @@ def main():
             variants.setdefault(enabled, []).append(n)
         for enabled, lengths in variants.items():
             compare(parser, args, lengths, enabled)
+        return
+    if args.kernel == 'transition-gated':
+        variants = {}
+        for n in args.lengths:
+            tail = n % 64
+            pack = 4 if 0 < tail <= 16 else 2 if 16 < tail <= 32 else 0
+            variants.setdefault(pack, []).append(n)
+        for pack, lengths in variants.items():
+            compare(parser, args, lengths, pack)
         return
     if args.kernel.startswith('flash-token'):
         variants = {}

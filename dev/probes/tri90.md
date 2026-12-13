@@ -25,8 +25,14 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
    and SwiGLU together. Both use a BF16 residual and FP16 weights.
    The probe generates signed, nonconstant inputs and weights and restores
    the same residual before each timed batch and each single-launch check.
-   It tests both partial tiles and full tiles. The fused probe assumes the
-   whole square fits in one chunk and omits optional biases.
+   The fused probe omits optional biases. It forces the available packed
+   specialization for 1–16 or 17–32 columns left in the final tile, even
+   when host dispatch would skip fusion or packing. The printed bounds
+   and tile counts use the candidate geometry. Set `GOUT_CHUNK=17,131`
+   to test 131 columns starting at column 17 and compare the entire pair,
+   including the columns outside this range. Without it, one chunk
+   covers the whole square. For example, run
+   `GOUT_CHUNK=17,131 python3 dev/probes/tri90.py transition-gated --against eedaa2c9 --lengths 390 600 783 --check`.
    For 256-channel pair transitions use `transition-chai` (512 hidden,
    separate residual, fast math) or `transition-ef2` (1024 hidden,
    in-place, ordinary math). Both test half weights with a BF16 pair.

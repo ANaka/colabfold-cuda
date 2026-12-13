@@ -7159,3 +7159,74 @@ change saved 11.80 and 40.95 ms with all six paired rounds faster.
 All 19 output files matched byte for byte within every comparison.
 The five --no-fp8 audits resolved all kernels and reported zero
 narrow instructions in 339,563 launches. AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, packing column tails inside the fused transition, Dec 13
+
+At 783 the eedaa2c9-era grid schedule issued 1184 goutTrans90K
+calls per AF3 fold. A profile of fe1ae679, which uses the same
+fused kernel, charged 612.24 ms or 9.9% to it. The standalone
+transition never ran. Two changes keep the existing fusion decision
+and the order of every row's LayerNorm reductions.
+
+1. Keep the two original BF16 rows per thread in registers through
+   the gate and output products. Read those registers for the
+   residual. At 783 the kernel fell from 994.24 to 973.07 µs.
+   Keeping the updated pair across the subsequent hidden slices
+   instead cost 176 B of spill stores and 204 B of spill loads.
+   Retaining both versions still spilled 136/144 B for a gain of
+   just 0.5 percentage points over retaining the original alone.
+2. Adapt H100 a02e6add's four-way edge to the already fused
+   column path and add a two-way edge. For 1–16 positions left,
+   combine four tails of 16. For 17–32, combine two tails of 32.
+   A single TMA box per half of the channel axis brings in the
+   gathered rows. Separate boxes for the corresponding columns
+   preserve element order in the transposed pair. Limit the pair
+   map to the end of the chunk so a partial last group cannot
+   overwrite its neighbor. Only pack when it eliminates a wave.
+   The 261 and 522 cases still use standalone transitions.
+
+At 783 the initial packed layout reached 1.048×. Specializing the
+column stride reached 1.051×. Delaying the row division until the
+store issuer needs it reached 1.057×. The final versions had no
+spills. Timings below are µs per isolated launch, one whole square
+per call, including an unpacked control at 1024. The tensor bound
+charges issued work including any remaining padding.
+
+| Tokens | Tails per tile | Before | After | Tensor bound |
+| ---: | ---: | ---: | ---: | ---: |
+| 390 | 4 | 270.76 | 251.42 | 96.3 |
+| 600 | 2 | 606.12 | 556.16 | 225.2 |
+| 783 | 4 | 1002.88 | 951.28 | 378.9 |
+| 1024 | 1 | 1595.46 | 1562.10 | 647.3 |
+| 1305 | 2 | 2621.18 | 2523.77 | 1056.9 |
+
+The transition-gated probe matched byte for byte on 18 full grids
+and 32 subgrids. All 32 tail widths at 769–800 also matched, at
+1.038–1.074×. A negative control without the clip for GOUT_CHUNK=17,131
+corrupted column 148 at both 390 and 600. See dev/probes/tri90.md.
+
+Warm AF3 forward medians in ms on H100 PCIe. The 390, 600 and
+783-token inputs repeat 195, 200 and 261 columns of the alignment
+two, three and three times respectively. Five warm default calls for
+28175e1d. Arrows start at eedaa2c9 and use six calls per arm in
+three ABBA rounds after warmup. Seed 0, 11 trunk passes, five samples
+and 200 diffusion steps. These lengths exercise the fused path and
+differ from the previous table.
+
+| Tokens | 28175e1d | Default | --no-fp8 |
+| ---: | ---: | ---: | ---: |
+| 390 | 2582.60 | 1725.55 → 1712.85 | 1953.65 → 1938.95 |
+| 600 | 5435.90 | 3620.05 → 3595.80 | 4112.75 → 4085.60 |
+| 783 | 9501.90 | 6245.15 → 6209.85 | 7038.75 → 6995.50 |
+
+Geometric mean ratios were 1.517× default and 1.340× half versus
+28175e1d, or 1.0066× and 1.0068× versus eedaa2c9. All 18 paired
+rounds improved, with all 19 files byte-identical for each mode
+and length. Board energy at 783 dropped an estimated 14.19 J
+default and 12.75 J half, measured from submission to completion.
+In a separate profiled ABBA at 783 default, the two warm calls
+per arm averaged 609.93 → 572.94 ms in goutTrans90K. The 1184
+launches split evenly between four-way packing and the original
+layout, since the smaller chunk would use the same number of waves.
+AF3, EF2 and AF2 gates passed. The --no-fp8 instruction audits
+resolved all kernels with zero narrow operations in 182,620 launches.

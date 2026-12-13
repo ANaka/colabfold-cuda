@@ -23,11 +23,11 @@ static void check(CUresult rc, int line) {
 using Dims = std::array<cuuint64_t, 3>;
 using Box = std::array<cuuint32_t, 3>;
 static CUtensorMap tiled(CUdeviceptr data, CUtensorMapDataType type, Dims dims, Box box,
-                         CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_128B, bool promote = false, bool transpose = false, unsigned pitch = 0) {
+                         CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_128B, bool promote = false, bool transpose = false, unsigned pitch = 0, unsigned planeRows = 0) {
   CUtensorMap out;
   cuuint64_t bytes = type == CU_TENSOR_MAP_DATA_TYPE_UINT8 ? 1 : 2;
   const cuuint64_t ld = pitch ? pitch : dims[0];
-  cuuint64_t strides[] = {ld * bytes, ld * dims[1] * bytes};
+  cuuint64_t strides[] = {ld * bytes, ld * (planeRows ? planeRows : dims[1]) * bytes};
   if (transpose) std::swap(strides[0], strides[1]);
   cuuint32_t steps[] = {1, 1, 1};
   CK(cuTensorMapEncodeTiled(&out, type, 3, reinterpret_cast<void*>(data), dims.data(), strides,
@@ -66,6 +66,13 @@ static CUdeviceptr buffer(size_t bytes, unsigned short bits) {
   return p;
 }
 
+#ifdef TRANS_PROBE
+struct PackedOutput : ParamsT {
+  CUtensorMap mxEdge, mpEdge;
+  int body;
+};
+#endif
+
 struct Kernel {
   CUmodule mod;
   CUfunction fn;
@@ -83,6 +90,9 @@ struct Kernel {
     int values[4]{};
     if (bytes != 3 * sizeof(int) && bytes != sizeof(values)) std::exit(1);
     CK(cuMemcpyDtoH(values, cfg, bytes));
+#ifdef TRANS_PROBE
+    if (values[3]) size = sizeof(PackedOutput);
+#endif
     if (values[2] != size) { std::fprintf(stderr, "Parameter size mismatch\n"); std::exit(1); }
     threads = values[0];
     smem = values[1];
@@ -100,6 +110,17 @@ int main(int argc, char** argv) {
   const bool wideTrans = chai || name == "transition-ef2";
   const bool gridOut = name == "grid-out";
   const bool gateTrans = name == "transition-gated";
+  unsigned offset = 0, count = n;
+  if (gateTrans) {
+    if (const char* chunk = std::getenv("GOUT_CHUNK")) {
+      char extra;
+      if (std::sscanf(chunk, "%u,%u%c", &offset, &count, &extra) != 2 ||
+          !count || offset >= unsigned(n) || count > unsigned(n) - offset) {
+        std::fprintf(stderr, "GOUT_CHUNK needs start,count inside the pair grid\n");
+        return 2;
+      }
+    }
+  }
   const bool trans = wideTrans || gridOut || gateTrans || name == "transition";
   const bool grid = name == "grid" || name == "grid-t";
   const bool compact = name == "flash-token-qkv" || name == "flash-token-qkv8";
@@ -163,7 +184,7 @@ int main(int argc, char** argv) {
   const int items64 = triple ? ((qt+2)/3)*n*4 : qt*((n+1)/2)*4;
   const int tokenR = n <= 384 || (n >= 513 && n <= 576) ? 1 : 2;
   const int tokenItems = 5 * 16 * ((qt + tokenR - 1) / tokenR);
-  const int tiles = gridOut ? (n*qt+2)/3 : trans ? (gateTrans ? (n*qt+1)/2 : (n*n+127)/128) :
+  const int tiles = gridOut ? (n*qt+2)/3 : trans ? (gateTrans ? (int(count)*qt+1)/2 : (n*n+127)/128) :
                     token ? (tokenR == 1 ? tokenItems : sms) :
                     d64 ? items64 : (streamed || pair16 || (grid16 && n > 640)) ? sms : flash ? groups * qt :
                     grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
@@ -299,6 +320,7 @@ int main(int argc, char** argv) {
 #else
   tr90::Params tr{};
   ParamsT gt{};
+  PackedOutput packed{};
   gout90::Params go{};
 #endif
   if (trans) {
@@ -353,14 +375,26 @@ int main(int argc, char** argv) {
       size = sizeof(go);
     } else if (gateTrans) {
       gt.m1 = tr.m1; gt.m2 = tr.m2;
-      gt.mx = tiled(varied(pairBytes, 0x3000, 2048), hf, {128,L*L,1}, {64,64,1});
+      auto gathered = varied(pairBytes, 0x3000, 2048);
+      gt.mx = tiled(gathered, hf, {128,L*count,1}, {64,64,1});
       gt.mp = tiled(z, bf, {128,L,L}, {64,1,64});
       gt.mw = tiled(weights(128*128), hf, {128,128,1}, {64,128,1});
       gt.mwg = tiled(weights(128*512), hf, {128,512,1}, {64,128,1});
       gt.gmG = gt.gmT = tr.gamma;
       gt.btG = gt.btT = tr.beta;
-      gt.n = n; gt.tilesRow = qt; gt.tiles = n*qt; gt.pairs = tiles;
+      gt.n = n; gt.a0 = offset; gt.tilesRow = qt; gt.tiles = count*qt; gt.pairs = tiles;
       gt.eps = tr.eps; gt.tr = true;
+      if (n % 64 && n % 64 <= 32) {
+        const unsigned pack = n % 64 <= 16 ? 4 : 2;
+        static_cast<ParamsT&>(packed) = gt;
+        packed.tilesRow = n / 64;
+        packed.body = count * packed.tilesRow;
+        packed.tiles = packed.body + (count + pack - 1) / pack;
+        packed.pairs = (packed.tiles + 1) / 2;
+        packed.mxEdge = tiled(gathered, hf, {128,L,count}, {64,64/pack,pack});
+        packed.mpEdge = tiled(z, bf, {128,offset+count,L}, {64,1,64/pack},
+                              CU_TENSOR_MAP_SWIZZLE_128B, false, false, 0, L);
+      }
       param = &gt;
       size = sizeof(gt);
     } else {
@@ -496,6 +530,15 @@ int main(int argc, char** argv) {
   CK(cuEventCreate(&start, 0));
   CK(cuEventCreate(&stop, 0));
   auto launch = [&](Kernel& k, int index = 0) {
+#ifdef TRANS_PROBE
+    if (gateTrans) {
+      if (k.layout && k.layout != (n % 64 <= 16 ? 4 : 2)) std::exit(1);
+      args[0] = k.layout ? static_cast<void*>(&packed) : param;
+      const int work = k.layout ? packed.pairs : tiles;
+      CK(cuLaunchKernel(k.fn, std::min(work, sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
+      return;
+    }
+#endif
 #ifdef TOKEN_PROBE
     args[0] = &tokens[index % sets];
 #endif
@@ -544,6 +587,10 @@ int main(int argc, char** argv) {
   const bool mixed = (grid16 || name == "flash8" || wide) && kernels.back().layout >= 5;
   const bool keep = (streamed || grid16) && kernels.back().layout == 4;
   if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, mixed ? 112 : keep ? n*heads : blocks, n - (qt - 1)*64);
+#ifdef TRANS_PROBE
+  else if (gateTrans) std::printf("%s n=%d start=%u count=%u tiles=%d pack=%d", name.c_str(), n, offset, count,
+                                  kernels.back().layout ? packed.pairs : tiles, kernels.back().layout);
+#endif
   else std::printf("%s n=%d tiles=%d edge=%d", name.c_str(), n, tiles, edge);
 #ifdef TOKEN_PROBE
   if (sets > 1) std::printf(" buffers=%d", sets);
@@ -569,12 +616,17 @@ int main(int argc, char** argv) {
     hbm = (pairBytes*(chai ? 2. : 1.) + 2*macs)/1.949e6 + pairBytes/1.986e6;
     l2 = (tiles*2*macs + 2.*pairBytes) / (78000.*sms);
   } else if (trans) {
+    int pairs = tiles;
+#ifdef TRANS_PROBE
+    if (gateTrans && kernels.back().layout) pairs = packed.pairs;
+#endif
     const double macs = 128.*512*3 + (gateTrans ? 2.*128*128 : 0);
-    tensor = tiles*128*macs / 371.6e6;
-    hbm = (pairBytes*(gateTrans ? 2. : 1.) + 2*macs)/1.949e6 + pairBytes/1.986e6;
+    tensor = pairs*128*macs / 371.6e6;
+    const double activeBytes = double(pairBytes) * count / n;
+    hbm = (activeBytes*(gateTrans ? 2. : 1.) + 2*macs)/1.949e6 + activeBytes/1.986e6;
     // The fused kernel loads the gate and output weights once per block.
-    l2 = (tiles*128.*512*6 + (gateTrans ? blocks*65536. : 0) +
-          (gateTrans ? 2. : 1.)*pairBytes) / (78000.*sms);
+    l2 = (pairs*128.*512*6 + (gateTrans ? std::min(pairs, sms)*65536. : 0) +
+          (gateTrans ? 2. : 1.)*activeBytes) / (78000.*sms);
   }
   // Count one bias map per (block, head, query tile) visited. Spare
   // blocks can cross more than one such boundary on their final rows.
