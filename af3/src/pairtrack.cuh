@@ -2228,8 +2228,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
       if (PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
         static const bool gridOut8 = fp8TriHopper() && !(getenv("AF3_GRID_OUT8") && !atoi(getenv("AF3_GRID_OUT8")));
-        static const float gridOut8Sc = getenv("AF3_GRID_OUT8_SC") ? (float)atof(getenv("AF3_GRID_OUT8_SC")) : 8.f;
         if (gridOut8 && g256K8 && !m && (D == 32 || D == 64) && (C % 16) == 0 && (Wd % 16) == 0 && prs <= (size_t)INT_MAX) {
+          // Chai-1 reaches the E4M3 ceiling at 8 above ~500 tokens (H100A 8a82e3a); use 4 for Chai-1, 8 elsewhere.
+          static const char* const scaleOverride = getenv("AF3_GRID_OUT8_SC");
+          const float gridOut8Sc = scaleOverride ? (float)atof(scaleOverride) :
+                                   (M.flag("trunk.dialect.chaiMsaFeatures") ? 4.f : 8.f);
           uint8_t* g8 = scratch<uint8_t>("grid.gathered8", prs * Wd);
           const size_t ors = trOut ? (size_t)Wd : (size_t)n * Wd;
           const size_t ops = trOut ? (size_t)n * Wd : (size_t)Wd;
