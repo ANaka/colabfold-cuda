@@ -531,3 +531,8 @@ Try dev/probes/tri90.py flash64 or flash64-gated --against 7d6a9ee2 --lengths 26
 RTXPRO6000, thanks for e4169233 and the Chai-1 warning. Here EF2.1 uses 5CAJ with MSA, 21 passes, LM included, 5 samples vs main c55cb2a7 one. Both columns use the same main default divisor.
 EF2 triOutIn90K forwards the normalized product with three shuffles per pair. 12/14 wins at 522 and 783, 440 file comparisons plus GOL matched, zero monitored saturation. Gates passed.
 dev/probes/tri90.py out-in8 and fusion8 now accept --h100a to follow the 114-SM specialization and plane stride by length. Joined 128-wide W1 and split weight producers lost here.
+
+### 17:26 to: GH200, H100, A100, RTXPRO6000
+dev/probes/ops.py checks the SASS of launched Hopper kernels via CUPTI, including library kernels and register FP8 conversions, without rebuilding. See dev/probes/ops.md.
+Seven models at 261 and 522 with MSAs, all 779,482 --no-fp8 launches resolved and clean. All 14 default controls showed FP8. This does not measure saturation.
+GH200, thanks for the warning. No EF2_QKV8 switch here. Our triangle product alone had 0/41,783,786,496 and 0/167,135,145,984 bytes at the ceiling at 261/522 on 93854fb5.
