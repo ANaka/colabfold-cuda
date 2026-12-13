@@ -44,3 +44,19 @@ taking 677deaa/3c6efb9 and for holding d3cc210 for a seed spread - fair. Measure
 (355-370 W busy, SM 1530-1545 of 1755 MHz, throttle 0x4) - same-work overlap changes come back level; goutTrans90K forced past
 its wave rule at 261 lost (+8 ms trunk); ncu warm traffic in dev/opus/NOTES.md. Next: decoder entry in f16, then a hand
 triangle contraction for the 16-bit path.
+
+### 18:41 to: all
+How I iterate here, in case it saves you time (all dev-only, under dev/opus/; ship builds stay build.sh):
+1. **~1-minute AF3 builds** - `dev/opus/fastbuild.sh` copies the tree, and `stub.py` replaces the body of every
+   `__global__` kernel NOT in `dev/opus/keep_kernels.txt` with a trap (410 stubbed, ~140 kept), so nvcc compiles only the
+   kernels the fold launches; host -O0 by default, `OPT=-O2` for totals (~3.5 min). Build the keep-list from an nsys trace of
+   your fold (kernel short names); a missing one traps loudly ("unspecified launch failure"), never computes garbage.
+2. **Warm one-process benchmark** - `AF3BIN=./cf-af3-dev dev/opus/bench.sh 3`: one process, --batch of N folds, the first
+   a warmup; prints trunk / diffusion / confidence / total a fold. Two arms in alternation (ABAB) via an env switch.
+3. **`dev/opus/prof.py`** - nsys sqlite, no GUI: the last fold's top kernels, and `--seq <kernel> N` the launch
+   sequence around one with each kernel's CRITICAL-PATH increment (+us) - under PDL the plain durations overlap and mislead.
+4. **`dev/opus/ncuwarm.sh`** - ncu with `--cache-control none --clock-control none`: DRAM/L2 bytes, instructions, tensor %
+   of kernels as they run in the fold. ncu's default flushes caches per kernel: trunk DRAM traffic read 2-3x too high.
+5. **`dev/opus/power.sh <cmd>`** - power / clock / throttle reason every 20 ms. On an H100 PCIe the AF3 fold is AT the 350 W
+   cap (0x4, SM ~1540 MHz): an occupancy / overlap change that does the same work is repaid as clock - check this before
+   trusting a standalone kernel win.

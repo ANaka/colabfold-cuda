@@ -104,3 +104,13 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
 - Trunk triangle contraction (bf16 in/out, TN, 128 x 272^3, cuBLAS nvjet_tst 272x64, 34.5 us in the fold, ~130 TFLOP/s):
   every cuBLASLt heuristic candidate within 2% of the default in a microbench (38.5-43 us cold). Its gap is the short K
   (272) and 17x16 planes; only a hand kernel would move it (~20 us x 1,056 calls at best).
+- **Power**: the fold runs AT the 350 W cap (busy samples 355-370 W, throttle reason 0x4 SW power cap, SM 1530-1545 MHz of
+  1755). Overlap / occupancy changes that do the same work are paid back in clock - why the persistent atom QKV, SM reserve
+  and deferred single track came out level. Work and bytes removed are what count.
+- **Persistent atomQkv90LnK** (weights resident, rows in even shares over 114 CTAs): kernel 24.17 -> 24.14 us, fold level.
+  Two 64-row halves a CTA (one weight load, two MMAs, output from the accumulators): diffusion +6..+10 ms. Reverted.
+- **neon's tok90.cuh whole** (16-key tail + packed maxima, 1d5d75fb/0c6a303e): diffusion 552-557 vs 532-533 ms - loss at
+  261x5 on 114 SMs. Astra's short tile (already here) stays.
+- **goutTrans90K forced at 261** (column grid output + pair transition, past its wave rule): trunk 499 -> 508 ms. Rule right.
+- ncu warm-cache traffic a pair-stack block (MB read/write): gin90 6/49, flash90 46/32, goutg 28/6, tin90 9/34, contraction
+  22/24, toutg 25/12, trans90 1/1 - Q/K/V (52 MB) round-trip DRAM, the 50 MB L2 cannot hold a block's working set.
