@@ -36,6 +36,36 @@ static bool hopperKernels() { return true; }
 static bool fp8TriHopper() { return false; }
 #define lfExit exit
 #include "../../af3/src/denoisegemm90.cuh"
+#ifdef PROBE_HALF_ACC
+#include "half.cuh"
+#include <dlfcn.h>
+#include <cmath>
+// NVML reports cumulative board energy in millijoules. Use the same
+// physical device as the CUDA context even with CUDA_VISIBLE_DEVICES.
+static double energy() {
+  using Read = int (*)(void*, unsigned long long*);
+  static void* device = nullptr;
+  static Read readEnergy = nullptr;
+  if (!device) {
+    char bus[64];
+    CK(cudaDeviceGetPCIBusId(bus, sizeof bus, 0));
+    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW);
+    auto init = lib ? reinterpret_cast<int (*)()>(dlsym(lib, "nvmlInit_v2")) : nullptr;
+    auto find = lib ? reinterpret_cast<int (*)(const char*, void**)>(dlsym(lib, "nvmlDeviceGetHandleByPciBusId_v2")) : nullptr;
+    readEnergy = lib ? reinterpret_cast<Read>(dlsym(lib, "nvmlDeviceGetTotalEnergyConsumption")) : nullptr;
+    if (!init || !find || !readEnergy || init() || find(bus, &device)) {
+      fprintf(stderr, "Cannot initialize NVML for %s\n", bus);
+      exit(2);
+    }
+  }
+  unsigned long long mj;
+  if (readEnergy(device, &mj)) {
+    fprintf(stderr, "NVML energy counter unavailable\n");
+    exit(2);
+  }
+  return double(mj);
+}
+#endif
 using namespace dgemm90;
 using Call = void (*)(const half*, const half*, half*, int, int, int);
 struct Arm {
@@ -61,8 +91,15 @@ int main(int argc, char** argv) {
   CK(cudaStreamCreate(&STREAM));
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
+#ifdef PROBE_HALF_ACC
+#define HARM(a, b, c, mb) {"h" #a "x" #b "s" #c, hgemm90::launchF16Ct<a, b, c, mb>}
+  std::vector<Arm> arms = {{"cublas", ref}, ARM(1, 152, 8), HARM(1, 152, 8, 1),
+                           ARM(1, 192, 5), HARM(1, 192, 5, 1), ARM(2, 256, 4), HARM(2, 256, 4, 1),
+                           HARM(1, 152, 4, 2), HARM(2, 128, 3, 2), HARM(3, 192, 4, 1), HARM(3, 256, 4, 1)};
+#else
   std::vector<Arm> arms = {{"cublas", ref}, ARM(1, 152, 5), ARM(1, 152, 6), ARM(1, 152, 7),
                            ARM(1, 152, 8),  ARM(2, 152, 6), ARM(1, 192, 5), ARM(3, 192, 4)};
+#endif
   // Rotate through 24 disjoint input and weight buffers as in the token blocks.
   const int R = 24;
   bool matched = true;
@@ -92,7 +129,20 @@ int main(int argc, char** argv) {
     CK(cudaMemcpy(got.data(), y, 2 * Y, cudaMemcpyDeviceToHost));
     if (arm.run == ref) base = got;
     if (memcmp(base.data(), got.data(), Y * 2)) {
-      matched = false;
+#ifdef PROBE_HALF_ACC
+      if (arm.name[0] == 'h') {
+        double err = 0, norm = 0;
+        for (size_t i = 0; i < Y; ++i) {
+          const double v = __half2float(base[i]), e = __half2float(got[i]) - v;
+          err += e*e;
+          norm += v*v;
+        }
+        printf("%s relative_rms=%.7f\n", arm.name, std::sqrt(err/norm));
+        if (!std::isfinite(err) || !norm) return 2;
+        // Report the error. Only full model tests can accept an approximation.
+      } else
+#endif
+      { matched = false; }
       size_t c = 0;
       for (size_t i = 0; i < Y; ++i) c += memcmp(&base[i], &got[i], 2) != 0;
       printf("%s mismatches=%zu/%zu\n", arm.name, c, Y);
@@ -125,5 +175,27 @@ int main(int argc, char** argv) {
     printf(" %s %.2f", arm.name, arm.times[7]);
   }
   puts("");
+#ifdef PROBE_HALF_ACC
+  if (const char* value = getenv("PROBE_ENERGY_REPEATS")) {
+    const int count = atoi(value);
+    if (count < 1) return 2;
+    bool warm = true;
+    for (int j : {1, 1, 2, 2, 1, 2, 1, 1, 2}) {
+      auto& arm = arms[j];
+      const double before = energy();
+      CK(cudaEventRecord(e, STREAM));
+      for (int i = 0; i < count; ++i) CK(cudaGraphLaunch(arm.exec, STREAM));
+      CK(cudaEventRecord(f, STREAM));
+      CK(cudaEventSynchronize(f));
+      const double mj = energy() - before;
+      float ms;
+      CK(cudaEventElapsedTime(&ms, e, f));
+      const double calls = double(count) * R;
+      printf("%s %s %.4f us %.4f mJ %.1f W\n", warm ? "warm" : "energy", arm.name,
+             ms*1000/calls, mj/calls, mj/ms);
+      warm = false;
+    }
+  }
+#endif
   return matched ? 0 : 1;
 }
