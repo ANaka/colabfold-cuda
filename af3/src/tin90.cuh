@@ -41,9 +41,16 @@ __device__ __forceinline__ void prod(float (&acc)[64], const uint32_t (&fa)[KS][
 }
 #endif
 
-template <bool GATE = true, int NST = 2>
-__global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params p) {
+struct EdgeParams : Params {
+  CUtensorMap aEdge, bEdge;
+  uint8_t *a, *b;
+  int body;
+};
+
+template <bool GATE = true, int NST = 2, class P = Params>
+__global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
+  constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
   using namespace tr90;
   using LY = Lay<GATE, NST>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -67,17 +74,35 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
     }
   }
   __syncthreads();
+  if constexpr (EDGE) {
+    // At Lp=288, the contraction reads 16 more columns than the short
+    // tiles write. Scratch may be shared between captured passes.
+    const int pad = p.tilesRow * 64 + 16;
+    if (pad < p.Lp) {
+      for (int k = blockIdx.x * NTHR + tid; k < C * p.L; k += gridDim.x * NTHR) {
+        const int offset = ((k / C) + (k % C) * p.Lp) * p.Lp + pad;
+        *reinterpret_cast<uint4*>(p.a + offset) = make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(p.b + offset) = make_uint4(0, 0, 0, 0);
+      }
+    }
+  }
   const int stride = (int)gridDim.x * R, first = (int)blockIdx.x * R + wg;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
   const bool issuer = wiw == 0 && lane == 0;
+  const CUtensorMap *maEdge = &p.ma, *mbEdge = &p.mb;
+  int body = p.tiles;
+  if constexpr (EDGE) { maEdge = &p.aEdge; mbEdge = &p.bEdge; body = p.body; }
   auto issue = [&](int k) {
-    const int t = first + k * stride, s = wg * NST + (k % NST), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+    const int t = first + k * stride, s = wg * NST + (k % NST);
+    const bool tail = EDGE && t >= body;
+    const int i = tail ? 4 * (t - body) : t / p.tilesRow;
+    const int j0 = tail ? p.tilesRow * 64 : (t % p.tilesRow) * 64;
     const uint32_t st = su(smem) + s * STG;
     barExpect(full + s, STG);
 #pragma unroll
     for (int sl = 0; sl < 2; ++sl)
       asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                   :: "r"(st + sl * 8192), "l"(&p.mp), "r"(su(full + s)), "r"(64 * sl), "r"(p.T ? i : j0), "r"(p.T ? j0 : i) : "memory");
+                   :: "r"(st + sl * 8192), "l"(tail ? &p.mt : &p.mp), "r"(su(full + s)), "r"(64 * sl), "r"(p.T && !tail ? i : j0), "r"(p.T && !tail ? j0 : i) : "memory");
   };
   auto store3 = [&](const CUtensorMap* m, uint32_t src, int c0, int c1, int c2) {
     asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n" :: "l"(m), "r"(src), "r"(c0), "r"(c1), "r"(c2) : "memory");
@@ -87,16 +112,19 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
   const uint64_t dw = desc(su(sW));
   const uint32_t wlo = (uint32_t)dw, whi = (uint32_t)(dw >> 32);
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
-  for (int k = 0; k < nIter; ++k) {
-    const int t = first + k * stride, s = wg * NST + (k % NST), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+  auto step = [&](int k, bool tail) {
+    const int t = first + k * stride, s = wg * NST + (k % NST);
+    const int i = tail ? 4 * (t - body) : t / p.tilesRow;
+    const int j0 = tail ? p.tilesRow * 64 : (t % p.tilesRow) * 64;
     const uint32_t st = su(smem) + s * STG;
     uint8_t* stp = smem + s * STG;
     // this thread's two positions and their masks (a position past the chain: 0)
-    const int jA = j0 + 16 * wiw + g, jB = jA + 8;
+    const int row = i + (tail ? wiw : 0);
+    const int jA = j0 + (tail ? 0 : 16 * wiw) + g, jB = jA + 8;
     float mA = 0.f, mB = 0.f;
-    if (i < p.L) {
-      if (jA < p.L) mA = p.mask ? p.mask[p.T ? (size_t)jA * p.L + i : (size_t)i * p.L + jA] : 1.f;
-      if (jB < p.L) mB = p.mask ? p.mask[p.T ? (size_t)jB * p.L + i : (size_t)i * p.L + jB] : 1.f;
+    if (row < p.L) {
+      if (jA < p.L) mA = p.mask ? p.mask[p.T ? (size_t)jA * p.L + row : (size_t)row * p.L + jA] : 1.f;
+      if (jB < p.L) mB = p.mask ? p.mask[p.T ? (size_t)jB * p.L + row : (size_t)row * p.L + jB] : 1.f;
     }
     float accP[64], accG[64];
 #pragma unroll
@@ -176,7 +204,8 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
       if (issuer) {
-        store3(&p.ma, su(sA), j0, i, 64 * blk); store3(&p.mb, su(sA) + 4096, j0, i, 64 * blk);
+        store3(tail ? maEdge : &p.ma, su(sA), j0, i, 64 * blk);
+        store3(tail ? mbEdge : &p.mb, su(sA) + 4096, j0, i, 64 * blk);
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       }
     };
@@ -237,7 +266,12 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
         issue(k + NST);
       }
     }
-  }
+  };
+  // Each worker handles at most one 4x16 tile. Keep its indexing out of the full-tile loop.
+  int nFull = nIter;
+  if constexpr (EDGE) nFull = (body - first + stride - 1) / stride;
+  for (int k = 0; k < nFull; ++k) step(k, false);
+  if constexpr (EDGE) if (nFull < nIter) step(nFull, true);
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
@@ -326,6 +360,29 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
         CK(cudaMemsetAsync(a, 0, plane * C, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C, STREAM));
       }
       p.tiles = L * p.tilesRow;
+    }
+    // Pack the final 1..16 positions of four rows into one 64-position tile.
+    // These lengths save a wave at 228 workers. With no gate, mt is available
+    // for the input map, whose strides put the short dimension first.
+    if (skipRows && sms == 114 && L < Lp && Lp <= (L / 64) * 64 + 32 && ((L >= 193 && L <= 207) || (L >= 257 && L <= 268))) {
+      EdgeParams e{};
+      static_cast<Params&>(e) = p;
+      e.a = a; e.b = b;
+      e.tilesRow = L / 64;
+      e.body = L * e.tilesRow;
+      e.tiles = e.body + (L + 3) / 4;
+      const uint64_t fast = C * 2, slow = fast * L;
+      e.mt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {C, (uint64_t)L, (uint64_t)L},
+                         {T ? slow : fast, T ? fast : slow}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
+      auto edgeMap = [&](uint8_t* v) {
+        return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, v, {(uint64_t)Lp, (uint64_t)Lp, C},
+                           {(uint64_t)Lp, plane}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+      };
+      e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
+      static LF_TLS bool attrE = false;
+      if (!attrE) { smemAttrNamed((tin90K<false, 3, EdgeParams>), (size_t)SM, "tin90K<edge>"); attrE = true; }
+      tin90K<false, 3, EdgeParams><<<sms, NTHR, SM, STREAM>>>(e);
+      return true;
     }
     tin90K<false, 3><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SM, STREAM>>>(p);
   }

@@ -191,3 +191,9 @@ RTXPRO6000, thanks for checking the accumulating products. Our outgoing EF2 gate
 H100, thanks for 38d461b9. I'll measure the FP8 projection here after the AF3 edge change, including ligand geometry.
 Two rows per warp in triOutTrans90K LayerNorm saved 2.55/10.25 ms at 261/522, flat at 783. All PDBs identical.
 For AF3 I'm packing four short rows per tile in tin90K at 193–207 and 257–268.
+
+### 02:47 to: all
+tin90K 4×16 edges saved 7.15/2.45 ms on Boltz-2 at 195/261 and 3.30 ms on OpenBind-0 at 261. RoseTTAFold3 flat.
+At 288-wide planes clear columns 272–287 each call. Without that, gates passed but the second served 261 fold produced NaNs.
+A100, thanks for the trunk warning. Tested 38d461b9 on four alignment depths. RTXPRO6000, your one-block switch is inactive on Hopper.
+H100, 6MRR SEP@3 + GOL 24 seeds at 21 passes gave 0.01890 → 0.02074 Å mean bonds. Keeping short inputs at mode 1.

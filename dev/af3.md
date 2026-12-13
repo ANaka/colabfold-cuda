@@ -3680,3 +3680,60 @@ across the five lengths. Final rebuild after correcting comments
 passed the AF3, EF2 and AF2 gates unchanged and reproduced all five
 261-token samples and all 40 ATP samples. Its unpaired four-fold
 median at 261 was 1707.8 ms.
+
+### H100 PCIe, four short rows per triangle input tile, 2026-12-13
+
+In the 128-channel path without a separate gate buffer, one warpgroup
+handles the final 16 positions of four rows. The input TMA map swaps
+the row strides for incoming triangles. The within-16 permutation of
+the planes stays the same. A separate final iteration keeps edge
+indexing out of the full-tile loop. At 261, 1305 tiles become 1110,
+five waves of 228 workers instead of six. At 195, 780 become 634.
+Limited to 193–207 and 257–268. Testing at 522 and 783 showed no gain.
+
+The first version passed the model gates but failed the second served
+Boltz-2 and RoseTTAFold3 folds at 261. At plane width 288 it left
+columns 272–287 unwritten. The 272-wide diagnostic passed. Explicitly
+zeroing those columns on every call covers every live row. In isolation
+we filled them with 0xff before repeated trials. Across 193/195/207
+and 257/261/267/268 both directions matched on live rows, allowing
+signs of zero in padding. Values in unused rows past L are ignored.
+
+Times in us, masked synthetic inputs. Tensor floor uses 128 × 512
+FP16 MACs per pair. HBM counts 260 bytes of input and mask per pair
+and 256 bytes per padded column per live row. L2 reads the inputs
+and 128 KiB of weights per SM. Launch floor 2.07 us.
+
+| Tokens | Old out / in | New out / in | Tensor | HBM | L2 | New / bound |
+|---|---:|---:|---:|---:|---:|---:|
+| 195 | 30.52 / 30.45 | 25.75 / 25.81 | 6.7 | 10.3 | 2.8 | 2.50 / 2.51× |
+| 261 | 43.67 / 43.17 | 41.26 / 40.83 | 12.0 | 18.8 | 3.7 | 2.19 / 2.17× |
+| 267 | 43.46 / 43.74 | 41.16 / 41.45 | 12.6 | 19.4 | 3.8 | 2.12 / 2.14× |
+
+Full folds vs 8d1d7215. Six warm timings per build in ABBA order,
+11 passes, five samples, 200 steps (50 on RoseTTAFold3), 5CAJ with
+7907 aligned rows at 261 and 1BRS A:D at 195. CUPTI columns cover
+1576 calls for Boltz-2 and 1184 for the others. All times in ms.
+
+| Model | Tokens | Old fold | New fold | Old kernel | New kernel |
+|---|---:|---:|---:|---:|---:|
+| Boltz-2 | 195 | 778.15 | 771.00 | 53.58 | 47.09 |
+| Boltz-2 | 261 | 1422.55 | 1420.10 | 85.77 | 82.99 |
+| RoseTTAFold3 | 261 | 653.70 | 653.50 | 60.28 | 58.97 |
+| OpenBind-0 | 261 | 995.10 | 991.80 | 60.67 | 59.57 |
+
+RoseTTAFold3 is flat within variation. All five samples from each
+warmup and timed fold matched byte for byte. AF3, EF2 and AF2 gates
+passed against the unchanged baselines.
+
+Also tried changing the diffusion schedule. Serializing the two
+branches increased Chai-1 from 1715.55 to 1760.00 ms excluding ESM-2
+and RoseTTAFold3 from 660.45 to 668.65. With both branches running,
+switching Chai-1 to a persistent SwiGLU with 84, 114, 126, 168 or 228
+blocks gave 1739.9, 1735.7, 1733.5, 1724.6 or 1727.4 ms vs 1727.85
+for the original. No consistent gain. Kept the existing schedule.
+
+ATP, eight seeds, five samples each. All 120 individual sample PDBs
+matched the previous build. Mean bond RMS on the selected structures
+was unchanged at 0.04511 Å for Boltz-2, 0.05378 Å for RoseTTAFold3 and
+0.05174 Å for OpenBind-0.
