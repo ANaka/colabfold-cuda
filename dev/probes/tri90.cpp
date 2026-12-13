@@ -96,6 +96,8 @@ int main(int argc, char** argv) {
   if (argc != 4 && argc != 5 && !compare) return 2;
   const std::string name = argv[1];
   const int n = std::atoi(argv[2]);
+  const bool gateTrans = name == "transition-gated";
+  const bool trans = gateTrans || name == "transition";
   const bool grid = name == "grid" || name == "grid-t";
   const bool compact = name == "flash-token-qkv" || name == "flash-token-qkv8";
   const bool token8 = name == "flash-token8" || name == "flash-token-qkv8";
@@ -112,7 +114,7 @@ int main(int argc, char** argv) {
   const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fullFusion || fusion8;
   const bool oi = name == "out-in8";
   const bool fp8 = name == "input8" || name == "input8-unsplit" || fusion8 || oi;
-  if (n < 193 || n > 1400 || (!fullFusion && !grid && !flash && !(n % 16))) {
+  if (n < 193 || n > 1400 || (!trans && !fullFusion && !grid && !flash && !(n % 16))) {
     std::fprintf(stderr, "Use 193-1400 tokens and padded lengths for triangle kernels\n");
     return 2;
   }
@@ -152,17 +154,18 @@ int main(int argc, char** argv) {
   const int qt = (n + 63) / 64;
   const int groups = std::min(4 * ((n + 3) / 4), sms / qt);
   if (flash && groups < 4) return 2;
-  const bool edge = !fullFusion && !grid && !flash && n % 64 <= 16 && (fusion || oi || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
+  const bool edge = !trans && !fullFusion && !grid && !flash && n % 64 <= 16 && (fusion || oi || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
   const bool pair16 = grid16 && n <= 512 && qt % 2 == 0;
   const bool triple = d64 && (gated || (qt >= 6 && (qt % 3 != 1 || qt >= 12)));
   const int items64 = triple ? ((qt+2)/3)*n*4 : qt*((n+1)/2)*4;
   const int tokenR = n <= 384 || (n >= 513 && n <= 576) ? 1 : 2;
   const int tokenItems = 5 * 16 * ((qt + tokenR - 1) / tokenR);
-  const int tiles = token ? (tokenR == 1 ? tokenItems : sms) :
+  const int tiles = trans ? (gateTrans ? (n*qt+1)/2 : (n*n+127)/128) :
+                    token ? (tokenR == 1 ? tokenItems : sms) :
                     d64 ? items64 : (streamed || pair16 || (grid16 && n > 640)) ? sms : flash ? groups * qt :
                     grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
   const int blocks = token ? tiles : std::min(tiles, sms);
-  const size_t pairBytes = size_t(L) * L * 512;
+  const size_t pairBytes = size_t(L) * L * (trans ? 256 : 512);
   CUdeviceptr z = flash ? 0 : buffer(pairBytes, 0x3f00);
   CUdeviceptr gamma = buffer(1024, 0), beta = buffer(1024, 0);
   CK(cuMemsetD32(gamma, 0x3f800000, 256));
@@ -285,6 +288,57 @@ int main(int argc, char** argv) {
     att.noGate = !d64 && !gated;
     param = &att;
     size = sizeof(att);
+  } else
+#endif
+#ifdef TRANS_PROBE
+  tr90::Params tr{};
+  ParamsT gt{};
+  if (trans) {
+    // Vary both inputs and weights. Constant rows would vanish under LN.
+    uint32_t state = 0x1731beef;
+    auto varied = [&](size_t bytes, unsigned low, unsigned range) {
+      auto data = buffer(bytes, 0);
+      std::vector<uint16_t> pattern(std::min<size_t>(bytes/2, 524287));
+      for (auto& x : pattern) {
+        state = 1664525u*state + 1013904223u;
+        x = ((state >> 16) & 0x8000) | (low + (state >> 5) % range);
+      }
+      size_t filled = pattern.size()*2;
+      CK(cuMemcpyHtoD(data, pattern.data(), filled));
+      while (filled < bytes) {
+        size_t count = std::min(filled, bytes-filled);
+        CK(cuMemcpyDtoD(data+filled, data, count));
+        filled += count;
+      }
+      return data;
+    };
+    original = varied(pairBytes, 0x3e00, 384);
+    outputs.push_back({z, pairBytes});
+    auto weights = [&](unsigned count) { return varied(count*2, 0x2000, 3072); };
+    tr.m1 = tiled(weights(128*1024), hf, {128,1024,1}, {64,64,1});
+    tr.m2 = tiled(weights(512*128), hf, {512,128,1}, {64,128,1});
+    tr.gamma = reinterpret_cast<const float*>(gamma);
+    tr.beta = reinterpret_cast<const float*>(beta);
+    tr.eps = 1e-5f;
+    if (gateTrans) {
+      gt.m1 = tr.m1; gt.m2 = tr.m2;
+      gt.mx = tiled(varied(pairBytes, 0x3000, 2048), hf, {128,L*L,1}, {64,64,1});
+      gt.mp = tiled(z, bf, {128,L,L}, {64,1,64});
+      gt.mw = tiled(weights(128*128), hf, {128,128,1}, {64,128,1});
+      gt.mwg = tiled(weights(128*512), hf, {128,512,1}, {64,128,1});
+      gt.gmG = gt.gmT = tr.gamma;
+      gt.btG = gt.btT = tr.beta;
+      gt.n = n; gt.tilesRow = qt; gt.tiles = n*qt; gt.pairs = tiles;
+      gt.eps = tr.eps; gt.tr = true;
+      param = &gt;
+      size = sizeof(gt);
+    } else {
+      tr.mx = tiled(z, bf, {128,L*L,1}, {64,64,1});
+      tr.x = reinterpret_cast<uint16_t*>(z);
+      tr.rows = n*n; tr.tiles = tiles;
+      param = &tr;
+      size = sizeof(tr);
+    }
   } else
 #endif
 #ifdef GRID_PROBE
@@ -443,7 +497,7 @@ int main(int argc, char** argv) {
     const bool record = r && elapsed >= soak;
     for (size_t idx = 0; idx < kernels.size(); ++idx) {
       auto& k = kernels[r % 2 ? idx : kernels.size() - 1 - idx];
-      if (fusion || oi) CK(cuMemcpyDtoD(z, original, pairBytes));
+      if (trans || fusion || oi) CK(cuMemcpyDtoD(z, original, pairBytes));
       CK(cuEventRecord(start, nullptr));
       for (int j = 0; j < reps; ++j) launch(k, j);
       CK(cuEventRecord(stop, nullptr));
@@ -473,6 +527,14 @@ int main(int argc, char** argv) {
   double hbm = pairBytes * (reads / 1.949e6 + writes / 1.986e6);
   const double weightBytes = (grid ? 544 : oi ? 384 : fusion8 ? 896 : fusion ? 1792 : fp8 ? 256 : 512) * 1024.;
   double l2 = (tiles * weightBytes + reads * pairBytes) / (78000. * 114);
+  if (trans) {
+    const double macs = 128.*512*3 + (gateTrans ? 2.*128*128 : 0);
+    tensor = tiles*128*macs / 371.6e6;
+    hbm = (pairBytes*(gateTrans ? 2. : 1.) + 2*macs)/1.949e6 + pairBytes/1.986e6;
+    // The fused kernel loads the gate and output weights once per block.
+    l2 = (tiles*128.*512*6 + (gateTrans ? blocks*65536. : 0) +
+          (gateTrans ? 2. : 1.)*pairBytes) / (78000.*sms);
+  }
   // Count one bias map per (block, head, query tile) visited. Spare
   // blocks can cross more than one such boundary on their final rows.
   auto biasBytes = [&](int rows) {
@@ -546,7 +608,7 @@ int main(int argc, char** argv) {
     // One untimed invocation per module from the same initial state.
     // Keep a device snapshot and compare on the CPU in bounded chunks.
     auto once = [&](Kernel& k) {
-      if (fusion || oi) CK(cuMemcpyDtoD(z, original, pairBytes));
+      if (trans || fusion || oi) CK(cuMemcpyDtoD(z, original, pairBytes));
       for (auto out : outputs) if (out.ptr != z) CK(cuMemsetD8(out.ptr, 0, out.bytes));
       launch(k);
       CK(cuCtxSynchronize());

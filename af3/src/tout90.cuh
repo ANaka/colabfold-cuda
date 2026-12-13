@@ -73,9 +73,6 @@ __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Pa
     const int t = first + k * stride, s = wg * NST + (k % NST), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
     const uint32_t st = su(smem) + s * STG;
     float acc[64];
-#pragma unroll
-    for (int e = 0; e < 64; ++e) acc[e] = 0.f;
-    fenceF(acc);
     barWait(full + s, (k / NST) & 1);
     // ---- the product tile ([128 channels][64 positions], a channel a 128-byte row) into the A fragments by ldmatrix.trans: matrix
     //      m = lane >> 3 is channels 16 ks + 8 (m >> 1) .., positions 16 wiw + 8 (m & 1) ..; then the centre norm in registers
@@ -123,7 +120,7 @@ __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Pa
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
     wgFence();
-    mmaRS<0>(acc, fa[0], wlo, whi); mmaRS<32>(acc, fa[1], wlo, whi); mmaRS<64>(acc, fa[2], wlo, whi); mmaRS<96>(acc, fa[3], wlo, whi);
+    mmaRS0<0>(acc, fa[0], wlo, whi); mmaRS<32>(acc, fa[1], wlo, whi); mmaRS<64>(acc, fa[2], wlo, whi); mmaRS<96>(acc, fa[3], wlo, whi);
     mmaRS<16384>(acc, fa[4], wlo, whi); mmaRS<16384 + 32>(acc, fa[5], wlo, whi); mmaRS<16384 + 64>(acc, fa[6], wlo, whi); mmaRS<16384 + 96>(acc, fa[7], wlo, whi);
     wgCommit();
     wgWait0();
@@ -300,12 +297,9 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     }
     float acc[64];
 #pragma unroll
-    for (int e = 0; e < 64; ++e) acc[e] = 0.f;
-    fenceF(acc);
-#pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(af[ks]);
     wgFence();
-    mmaRS<0>(acc, af[0], wglo, wghi); mmaRS<32>(acc, af[1], wglo, wghi); mmaRS<64>(acc, af[2], wglo, wghi); mmaRS<96>(acc, af[3], wglo, wghi);
+    mmaRS0<0>(acc, af[0], wglo, wghi); mmaRS<32>(acc, af[1], wglo, wghi); mmaRS<64>(acc, af[2], wglo, wghi); mmaRS<96>(acc, af[3], wglo, wghi);
     mmaRS<16384>(acc, af[4], wglo, wghi); mmaRS<16384 + 32>(acc, af[5], wglo, wghi); mmaRS<16384 + 64>(acc, af[6], wglo, wghi); mmaRS<16384 + 96>(acc, af[7], wglo, wghi);
     wgCommit();
     // 2) while Wg WGMMA runs, load sProd and run LN_c(prod) into fa[8][4]
@@ -365,12 +359,9 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     }
     // 3) Wout WGMMA
 #pragma unroll
-    for (int e = 0; e < 64; ++e) acc[e] = 0.f;
-    fenceF(acc);
-#pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
     wgFence();
-    mmaRS<0>(acc, fa[0], wolo, wohi); mmaRS<32>(acc, fa[1], wolo, wohi); mmaRS<64>(acc, fa[2], wolo, wohi); mmaRS<96>(acc, fa[3], wolo, wohi);
+    mmaRS0<0>(acc, fa[0], wolo, wohi); mmaRS<32>(acc, fa[1], wolo, wohi); mmaRS<64>(acc, fa[2], wolo, wohi); mmaRS<96>(acc, fa[3], wolo, wohi);
     mmaRS<16384>(acc, fa[4], wolo, wohi); mmaRS<16384 + 32>(acc, fa[5], wolo, wohi); mmaRS<16384 + 64>(acc, fa[6], wolo, wohi); mmaRS<16384 + 96>(acc, fa[7], wolo, wohi);
     wgCommit();
     wgWait0();

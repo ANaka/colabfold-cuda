@@ -20,6 +20,13 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
    a direct 16-column right edge, such as 261, 522 and 783.
    For Chai-1 FP16 grid projections use `grid` for rows or `grid-t` for
    columns. Both variants require the reference to contain gin256F16K.
+   For AF3 pair transitions use `transition` for the standalone SwiGLU
+   and `transition-gated` for the column attention gate, output projection
+   and SwiGLU together. Both use a BF16 residual and FP16 weights.
+   The probe generates signed, nonconstant inputs and weights and restores
+   the same residual before each timed batch and each single-launch check.
+   It tests both partial tiles and full tiles. The fused probe assumes the
+   whole square fits in one chunk and omits optional biases.
 2. Run the comparison on an idle GPU. With a busy GPU, compile first
    using the second command and run the first when the card is free.
 

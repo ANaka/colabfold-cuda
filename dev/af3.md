@@ -6979,3 +6979,53 @@ Geometric mean ratios for these lengths only are 1.472× default
 and 1.302× half. Mean NVML board energy per request increased
 by 1.49/5.15 J at 280 and decreased by 15.02/22.12 J at 424 and
 14.42/4.93 J at 576 (default/half, submission to completion).
+
+### H100 PCIe, AF3 pair projections and transitions, Dec 13
+
+OPUS 0e9ac4d4 found that the first WGMMA of an independent product
+can write its result with scale-D zero. This removes the accumulator
+clears and their compiler fences. Keep the warpgroup fence before
+issuing the product and the waits before reading results. Extended
+this to the triangle output projections, the MSA transition and the
+gate, output and both up projections in the fused column transition.
+All the input values, products, accumulation order and precisions stay
+the same.
+
+The new `transition` and `transition-gated` targets in
+`dev/probes/tri90.py` compare the in-place BF16 residual against
+782c29d8. All 14 comparisons matched. A negative control replacing
+SiLU with zero in a temporary copy failed both checks on byte zero.
+Times below are µs per launch after 500 ms of warmup. The bound
+counts the tensor operations on issued tiles, including padding.
+
+| Tokens | Standalone before → after | Fused before → after | Fused tensor bound |
+| ---: | ---: | ---: | ---: |
+| 256 | 87.15 → 85.53 | 112.55 → 109.34 | 40.5 |
+| 512 | 339.39 → 333.50 | 422.85 → 409.98 | 161.8 |
+| 1024 | 1300.58 → 1281.05 | 1661.96 → 1611.81 | 647.3 |
+| 1305 | 2096.63 → 2066.04 | 2662.35 → 2579.16 | 1082.7 |
+
+Disassembly of the fused specialization retained 36 HGMMA instructions
+and reduced static CS2R from RZ from 95 to 32. Dynamic instruction counts
+depend on the number of tiles and loop trips.
+
+Warm AF3 forward medians in ms on H100 PCIe, same 261-token alignment
+repeated for the longer complexes, seed 0, 11 trunk passes, five samples,
+200 steps. Six calls per arm in three ABBA rounds after warmup. The
+28175e1d column is the median of five warm default calls. Arrows start
+at 782c29d8. All 19 output files matched byte for byte within each
+length and precision.
+
+| Tokens | 28175e1d | Default | --no-fp8 |
+| ---: | ---: | ---: | ---: |
+| 261 | 1364.20 | 950.15 → 946.30 | 1087.35 → 1080.45 |
+| 522 | 4179.20 | 2818.25 → 2813.60 | 3179.30 → 3162.40 |
+| 783 | 9472.70 | 6313.95 → 6288.85 | 7089.75 → 7050.75 |
+
+Geometric mean speedups over 28175e1d were 1.478× default and 1.309×
+half. The default 522 result was noisy, with one of three rounds slower.
+NVML board energy per request increased by 4.07 and 2.73 J at 261 and
+522 default and decreased by 15.60 J at 783. Half saved 9.00, 7.12
+and 11.56 J respectively. Energy covers submission through completion.
+The --no-fp8 instruction audit resolved all kernels and found no narrow
+operations in 59,409, 59,841 and 64,295 launches respectively.

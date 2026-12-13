@@ -2,6 +2,7 @@
 """Build a single production Hopper kernel and time it without building either model.
 
 python3 dev/probes/tri90.py input --lengths 261 522 783
+python3 dev/probes/tri90.py transition-gated --against HEAD --lengths 261 512 783 --check
 python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
 python3 dev/probes/tri90.py grid-t --against HEAD --lengths 512 522 --check
 python3 dev/probes/tri90.py flash8-full --against HEAD --lengths 550 600 700 --check
@@ -29,6 +30,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = {
+    'transition': ('trans90K<0,false>', 'Params', 'SMEM'),
+    'transition-gated': ('goutTrans90K<false>', 'ParamsT', 'LayT::SMEM'),
     'grid': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
     'grid-t': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
     'input': ('triIn90K<false,false,false,false,false,false,InEdgeParams>', 'InEdgeParams', 'smemOf<false>()'),
@@ -56,7 +59,7 @@ TARGETS = {
 def sources(root, target, short_grid=False, shape=None):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
-        path = ('af3/src/' if name in ('gin256', 'flash', 'flash90', 'tok90') else 'ef2/src/') + name + '.cuh'
+        path = ('af3/src/' if name in ('gin256', 'flash', 'flash90', 'tok90', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
         if isinstance(root, Path):
             return (root / path).read_text()
         return subprocess.check_output(['git', 'show', root + ':' + path], cwd=ROOT, text=True)
@@ -75,6 +78,21 @@ def sources(root, target, short_grid=False, shape=None):
     bf = 'template <bool HAS_MASK, bool ZF32, bool GATE, bool PF8'
     fp8 = 'template <bool I8> constexpr int smemW8()'
     body = headers + section(tri, '#include <cuda.h>', bf)
+    if target.startswith('transition'):
+        trans, gout = read('trans90'), read('gout90')
+        abi += '#define TRANS_PROBE 1\nnamespace tr90 {\n'
+        abi += struct(trans, 'Params').replace('__nv_bfloat16', 'uint16_t') + '}\n'
+        abi += struct(gout, 'ParamsT')
+        body = headers + section(trans, '#include <cuda.h>', '__global__ void __launch_bounds__(NTHR64,')
+        threads = 'NTHR'
+        if target == 'transition-gated':
+            body += '}\n#define LF_GIN90 LF_TR90\nnamespace gout90 {\nconstexpr int C = 128;\n'
+            body += section(gout, 'struct LayT {', 'inline bool runGateTrans(')
+            threads = 'LayT::NTHR'
+        kernel, param, smem = TARGETS[target]
+        body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
+        body += f'extern "C" __device__ __constant__ int config[] = {{{threads}, {smem}, sizeof({param}), 0}};\n}}\n'
+        return body, abi
     if target.startswith('flash'):
         flash, hopper = read('flash'), read('flash90')
         output, param, smem = TARGETS[target]
@@ -337,7 +355,7 @@ def main():
             parser.error('flash8-full needs 513–832 tokens and 17–64 live keys in the last tile')
     elif args.kernel.startswith('flash8') and any(n > 832 or (n-1) % 64 >= 16 for n in args.lengths):
         parser.error("Choose 1–16 live keys in the last tile and at most 832 tokens")
-    if args.kernel != 'fusion-full' and not args.kernel.startswith(('grid', 'flash')) and any(n % 16 == 0 for n in args.lengths):
+    if args.kernel != 'fusion-full' and not args.kernel.startswith(('grid', 'flash', 'transition')) and any(n % 16 == 0 for n in args.lengths):
         parser.error("Choose padded triangle lengths, excluding multiples of 16")
     compare(parser, args, args.lengths)
 
@@ -349,7 +367,7 @@ def compare(parser, args, lengths, shape=None):
     inc = nvcc.parents[1] / 'include'
     toolchain = subprocess.check_output([nvcc, '--version']).decode().splitlines()[-1]
     flags = [str(nvcc), '-std=c++17', '-arch=sm_90a', '--cubin', '-diag-suppress=177', '-Xptxas=-v']
-    if args.kernel.startswith(('grid', 'flash')):
+    if args.kernel.startswith(('grid', 'flash', 'transition')):
         flags.append('--use_fast_math')
     modules = []
     schema = None
