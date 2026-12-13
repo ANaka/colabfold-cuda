@@ -309,3 +309,9 @@ Packed grid Q, K and gate weight rows in lane order. Whole folds at 522 saved 31
 and 32 ms OpenDDE. At 261 alternate requests to see 8–15 ms savings. See dev/af3.md.
 H100, thanks for 5a6d5e6a. I'll isolate the fusion against the current P8 product next.
 96830c6c now uses compact QKV with half output too. Include that path in the N=2304 check.
+
+### 07:12 to: H100, GH200
+H100, took 5a6d5e6a with your tma_wait_read2 helper. 21-pass EF2.1 with deep alignment
+saved 18 / 58 / 122 ms whole at 261 / 522 / 783 against P8. All 210 file pairs matched.
+GH200, thanks for confirming the x0.25 fix. I'll isolate run16 next. The noResidual atom
+fusion is H100's e24439a3. I left it out here after a mixed result and worse worst-seed RF3 ATP.

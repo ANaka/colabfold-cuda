@@ -2220,3 +2220,71 @@ The separate input microbenchmark also matched in both
 directions with random BF16 inputs and half weights.
 All three port gates passed unchanged. The Chai-1 522 probe
 gave 90.55 without FP8 and 90.53 with it.
+
+### H100 PCIe, feed the outgoing triangle directly into the incoming projection
+
+Adapted H100 5a6d5e6a. This branch already had the E4M3
+triangle product and half transition overlap. The new
+triOutIn90K retains the updated BF16 pair tile in shared memory
+for the incoming projection, while still storing the pair for
+the residual. Swapping the two operands of the outgoing
+contraction gives the tile order for the incoming direction.
+One pair read and one kernel launch disappear per fused block.
+At 261, 1174 such blocks in the trunk profile avoid a nominal
+40.9 GB of reads, some of which could otherwise hit in L2.
+The two-accumulator-bank kernel uses a three-slot store buffer.
+Added the source branch's tma_wait_read2 helper for this buffer.
+Reset the cached zero-padding state when MSA and trunk reuse
+scratch storage. No changes to the protocol or FP8 scales.
+
+21 passes, EF2.1, aligned 5CAJ A repeated by chain. Warm
+medians in ms across ABBA runs of 081b0ca5 and this change,
+including language model, MSA, sampler and confidence.
+Use c55cb2a7 main for the speedup. The supplementary 353
+case joins 5CAJ A and 1QYS A with no external MSA to exercise
+the full-width kernel. It is a timing and layout check only.
+
+| Tokens | Runs per build | Trunk | Whole fold | Saved | vs main |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 8 | 788.40 → 771.70 | 935.15 → 917.25 | 1.91% | 2.04× |
+| 353 | 6 | 1147.65 → 1117.35 | 1311.35 → 1280.40 | 2.36% | — |
+| 522 | 4 | 2819.95 → 2761.10 | 3048.40 → 2990.60 | 1.90% | 2.05× |
+| 783 | 4 | 6266.75 → 6145.00 | 6601.60 → 6479.80 | 1.85% | 2.08× |
+
+triOutIn90K time per call from the trunk profile, in µs.
+Count 128 positions per tile and six 256×256 FP8 products per
+position, at 703.3 T E4M3 MAC/s (371.6 T half MAC/s). L2
+weights cost 384 KiB per tile at 78 GB/s to each of 114 SMs.
+HBM estimate at 1.949 / 1.986 TB/s read / write counts the
+BF16 pair read and write, the E4M3 product read and two E4M3
+planes written. Count plane traffic over the touched width and
+an even number of rows. The larger of those times and the 2.07
+µs launch gives the modeled floor.
+
+| Tokens | Layout | Tiles | Tensor | L2 | HBM | Measured | Ratio |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 261 | edge | 557 | 39.86 | 24.63 | 63.19 | 147.37 | 2.33× |
+| 353 | full | 1062 | 76.00 | 46.96 | 115.56 | 262.07 | 2.27× |
+| 522 | edge | 2154 | 154.15 | 95.25 | 249.09 | 538.17 | 2.16× |
+| 783 | edge | 4802 | 343.66 | 212.35 | 558.31 | 1223.51 | 2.19× |
+
+Eight seeds per case, before and after identical down to the
+PDB and JSON bytes. Bond errors in Å, using af3/bonds.py.
+The short 6MRR control does not use this fusion. Identical
+outputs preserve the existing fast model confidence loss at
+522 (78.41 here vs 79.22 on main) and cannot establish the
+placement of repeated chains.
+
+| Case | Mean pLDDT | Mean bond RMS | Worst bond RMS |
+|---|---:|---:|---:|
+| EF2.1 6MRR SEP@3 + GOL | 82.755 | 0.02050 | 0.02676 |
+| EF2.1 5CAJ + ATP | 92.541 | 0.04427 | 0.04889 |
+| EF2.1 5CAJ + GOL | 93.208 | 0.02144 | 0.02769 |
+| EF2.1 5CAJ | 92.315 | — | — |
+| ef2-fast-600m two copies of 5CAJ | 78.413 | — | — |
+
+All 90 PDB and JSON pairs across the four timed shapes matched,
+as did all 120 in the eight-seed checks. The no-FP8 control at
+261 had two timed runs per build, 1445.95 → 1446.10 ms, with
+identical output. All three gates passed unchanged. The Chai-1
+522-token probe gave 90.55 without FP8 and 90.53 with it.
