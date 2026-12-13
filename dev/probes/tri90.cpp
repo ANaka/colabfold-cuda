@@ -22,10 +22,11 @@ static void check(CUresult rc, int line) {
 using Dims = std::array<cuuint64_t, 3>;
 using Box = std::array<cuuint32_t, 3>;
 static CUtensorMap tiled(CUdeviceptr data, CUtensorMapDataType type, Dims dims, Box box,
-                         CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_128B, bool promote = false, bool transpose = false) {
+                         CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_128B, bool promote = false, bool transpose = false, unsigned pitch = 0) {
   CUtensorMap out;
   cuuint64_t bytes = type == CU_TENSOR_MAP_DATA_TYPE_UINT8 ? 1 : 2;
-  cuuint64_t strides[] = {dims[0] * bytes, dims[0] * dims[1] * bytes};
+  const cuuint64_t ld = pitch ? pitch : dims[0];
+  cuuint64_t strides[] = {ld * bytes, ld * dims[1] * bytes};
   if (transpose) std::swap(strides[0], strides[1]);
   cuuint32_t steps[] = {1, 1, 1};
   CK(cuTensorMapEncodeTiled(&out, type, 3, reinterpret_cast<void*>(data), dims.data(), strides,
@@ -85,8 +86,11 @@ int main(int argc, char** argv) {
   const std::string name = argv[1];
   const int n = std::atoi(argv[2]);
   const bool grid = name == "grid" || name == "grid-t";
-  const bool gated = name == "flash8-gated", flash = gated || name == "flash8";
-  if (flash && (n > 832 || (n - 1) % 64 >= 16)) return 2;
+  const bool wide = name == "flash8-full";
+  const bool d64 = name == "flash64" || name == "flash64-gated";
+  const bool gated = name == "flash8-gated" || name == "flash64-gated";
+  const bool flash = d64 || wide || gated || name == "flash8";
+  if (flash && !d64 && (n > 832 || wide != ((n - 1) % 64 >= 16))) return 2;
   const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fusion8;
   const bool oi = name == "out-in8";
   const bool fp8 = name == "input8" || name == "input8-unsplit" || fusion8 || oi;
@@ -112,6 +116,16 @@ int main(int argc, char** argv) {
       if (np == pad) { np += 16; break; }
     }
   }
+  unsigned pitch = np;
+  if (fp8) {
+    const char* env = std::getenv("TRI90_PLANE_ALIGN");
+    const int align = env ? std::atoi(env) : 16;
+    if (align != 16 && align != 32 && align != 64 && align != 128) {
+      std::fprintf(stderr, "TRI90_PLANE_ALIGN must be 16, 32, 64 or 128 bytes\n");
+      return 2;
+    }
+    pitch = (np + align - 1) / align * align;
+  }
   const int rows = (n + 1) / 2, edgeRows = (n + 7) / 8;
   const int full = (fusion || fp8 ? rows : int(np / 2)) * ((n + 63) / 64);
   const int body = (fusion || fp8 ? rows : edgeRows * 4) * (n / 64);
@@ -120,7 +134,9 @@ int main(int argc, char** argv) {
   const int groups = std::min(4 * ((n + 3) / 4), sms / qt);
   if (flash && groups < 4) return 2;
   const bool edge = !grid && !flash && n % 64 <= 16 && (fusion || oi || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
-  const int tiles = flash ? groups * qt : grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
+  const bool triple = d64 && (gated || (qt >= 6 && (qt % 3 != 1 || qt >= 12)));
+  const int items64 = triple ? ((qt+2)/3)*n*4 : qt*((n+1)/2)*4;
+  const int tiles = d64 ? items64 : flash ? groups * qt : grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
   const size_t pairBytes = size_t(L) * L * 512;
   CUdeviceptr z = flash ? 0 : buffer(pairBytes, 0x3f00);
   CUdeviceptr gamma = buffer(1024, 0), beta = buffer(1024, 0);
@@ -150,9 +166,9 @@ int main(int argc, char** argv) {
 #ifdef FLASH_PROBE
   fl90::Params att{};
   if (flash) {
-    constexpr unsigned W = 128;
+    const unsigned D = d64 ? 64 : 32, W = D * 4;
     const unsigned stride = (L + 7) / 8 * 8;
-    const auto qkvg = buffer(size_t(L)*L*8*W, 0x2020);
+    const auto qkvg = buffer(size_t(L)*L*8*W, d64 && !gated ? 0x3800 : 0x2020);
     const auto bias = buffer(size_t(L)*stride*8, 0x3800);
     const char* stress = std::getenv("FLASH_STRESS");
     if (stress && std::atoi(stress)) {
@@ -164,19 +180,20 @@ int main(int argc, char** argv) {
       }
       CK(cuMemcpyHtoD(bias, ramp.data(), ramp.size()*2));
     }
-    att.mq = tiled(qkvg, hf, {4*W,L,L}, {32,64,1}, CU_TENSOR_MAP_SWIZZLE_64B);
+    att.mq = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);
+    att.mg = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
     att.mb = tiled(bias, hf, {stride,L,4}, {64,64,1});
-    att.mk8 = tiled(qkvg, u8, {8*W,L,L}, {32,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
-    att.mq8 = tiled(qkvg, u8, {8*W,L,L}, {32,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    att.mk8 = tiled(qkvg, u8, {8*W,L,L}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
+    att.mq8 = tiled(qkvg, u8, {8*W,L,L}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
     att.out = reinterpret_cast<void*>(output(size_t(L)*L*W*(gated ? 1 : 2)));
     att.outRowStride = L*W;
     att.outPosStride = W;
     att.n = att.rows = n;
     att.heads = 4;
-    att.items = qt * ((n+3)/4) * 4;
-    att.scale = 0.1767766953f;
-    att.outSc = gated ? 8.f : 1.f;
-    att.noGate = !gated;
+    att.items = d64 ? tiles : qt * ((n+3)/4) * 4;
+    att.scale = d64 ? 0.125f : 0.1767766953f;
+    att.outSc = gated ? (d64 ? 4.f : 8.f) : 1.f;
+    att.noGate = !d64 && !gated;
     param = &att;
     size = sizeof(att);
   } else
@@ -217,12 +234,12 @@ int main(int argc, char** argv) {
     o.num_tiles = tiles;
     outputs.push_back({z, pairBytes});
     original = buffer(pairBytes, 0x3f00);
-    CUdeviceptr x = buffer(size_t(np)*np*256, 0x2020);
-    CUdeviceptr ab = output(size_t(np)*np*512);
-    o.tm_x = tiled(x, u8, {np,np,256}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B);
-    o.tm_xe = tiled(x, u8, {np,np,256}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    o.tm_ab = tiled(ab, u8, {np,np,512}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B);
-    o.tm_abe = tiled(ab, u8, {np,np,512}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    CUdeviceptr x = buffer(size_t(pitch)*np*256, 0x2020);
+    CUdeviceptr ab = output(size_t(pitch)*np*512);
+    o.tm_x = tiled(x, u8, {np,np,256}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B, false, false, pitch);
+    o.tm_xe = tiled(x, u8, {np,np,256}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE, false, false, pitch);
+    o.tm_ab = tiled(ab, u8, {np,np,512}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B, false, false, pitch);
+    o.tm_abe = tiled(ab, u8, {np,np,512}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE, false, false, pitch);
     // The pair is traversed in transposed order for incoming triangles.
     auto pairMap = [&](Box box, bool load) {
       return tiled(z, bf, {256,L,L}, box, CU_TENSOR_MAP_SWIZZLE_128B, load, true);
@@ -251,9 +268,9 @@ int main(int argc, char** argv) {
     size = sizeof(e);
     outputs.push_back({z, pairBytes});
     original = buffer(pairBytes, 0x3f00);
-    CUdeviceptr x = buffer(size_t(np)*np*256, 0x2020);
-    e.tm_x = tiled(x, u8, {np,np,256}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B);
-    e.tm_tx = tiled(x, u8, {np,np,256}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    CUdeviceptr x = buffer(size_t(pitch)*np*256, 0x2020);
+    e.tm_x = tiled(x, u8, {np,np,256}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B, false, false, pitch);
+    e.tm_tx = tiled(x, u8, {np,np,256}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE, false, false, pitch);
     e.tm_tz = tiled(z, bf, {256,L,L}, {64,16,8});
     e.tm_o = tiled(z, bf, {256,L,L}, {64,64,1});
     e.tm_to = tiled(z, bf, {256,L,L}, {64,16,4});
@@ -284,12 +301,12 @@ int main(int argc, char** argv) {
   } else {
     setup(a);
     auto type = fp8 ? u8 : bf;
-    CUdeviceptr ab = output(size_t(np)*np*512*(fp8 ? 1 : 2));
+    CUdeviceptr ab = output(size_t(pitch)*np*512*(fp8 ? 1 : 2));
     CUdeviceptr w = buffer(256*1024*(fp8 ? 1 : 2), fp8 ? 0x2020 : 0x2400);
     a.tm_t2 = tiled(z, bf, {256,L,L}, {64,16,8}, CU_TENSOR_MAP_SWIZZLE_128B, true);
     a.tm_ab = tiled(ab, type, {np,np,512}, {64,1,64},
-                    fp8 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B);
-    a.tm_edge = tiled(ab, type, {np,np,512}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+                    fp8 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B, false, false, pitch);
+    a.tm_edge = tiled(ab, type, {np,np,512}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE, false, false, pitch);
     a.tm_w = tiled(w, fp8 ? u8 : hf, {256,1024,1}, fp8 ? Box{128,256,1} : Box{64,128,1});
     a.gamma = reinterpret_cast<float*>(gamma);
     a.beta = reinterpret_cast<float*>(beta);
@@ -318,8 +335,9 @@ int main(int argc, char** argv) {
       if (r) k.times.push_back(ms * 1000 / reps);
     }
   }
-  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, tiles, n - (qt - 1)*64);
+  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, std::min(tiles,sms), n - (qt - 1)*64);
   else std::printf("%s n=%d tiles=%d edge=%d", name.c_str(), n, tiles, edge);
+  if (fp8) std::printf(" np=%u pitch=%u", np, pitch);
   // H100 PCIe calibration in dev/ef2.md. Minimum useful HBM traffic,
   // full tiles for tensor work and one weight read per tile from L2.
   double tensor = double(tiles) * (grid ? 256 * 1088 * 256 : 128 * (oi ? 6 : fusion ? 14 : 4) * 256 * 256) /
@@ -329,8 +347,16 @@ int main(int argc, char** argv) {
   double hbm = pairBytes * (reads / 1.949e6 + writes / 1.986e6);
   const double weightBytes = (grid ? 544 : oi ? 384 : fusion8 ? 896 : fusion ? 1792 : fp8 ? 256 : 512) * 1024.;
   double l2 = (tiles * weightBytes + reads * pairBytes) / (78000. * 114);
-  if (flash) {
-    const double scores = double((n+3)/4*4) * 4 * qt*64 * ((qt-1)*64+16);
+  if (d64) {
+    const double sets = triple ? (qt+2)/3 : qt, channels = double(n)*n*256;
+    const int last = (n-1) % 64 < 16 ? 16 : 64;
+    const int rows64 = triple ? n : (n+1)/2*2;
+    const double scores = double(rows64) * 4 * sets*(triple ? 192 : 64) * ((qt-1)*64+last);
+    tensor = scores * (64/(gated ? 703.3e6 : 371.6e6) + 72/371.6e6);
+    hbm = (channels*(gated ? 5 : 8) + double(n)*n*8)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
+    l2 = (channels*((gated ? 2 : 4) + (gated ? 3 : 4)*sets) + double(n)*n*(triple ? n : (n+1)/2)*8) / (78000.*sms);
+  } else if (flash) {
+    const double scores = double((n+3)/4*4) * 4 * qt*64 * ((qt-1)*64+(wide ? 64 : 16));
     tensor = scores * (32/703.3e6 + 40/371.6e6);
     const double channels = double(n)*n*128;
     hbm = (channels*(4+gated) + double(n)*n*8)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;

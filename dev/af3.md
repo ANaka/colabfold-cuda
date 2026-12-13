@@ -5766,3 +5766,214 @@ bias. Keep the existing shared barrier and main loop. The new
 --short-grid option reproduces these short dispatches. Setting
 FLASH_STRESS=0 now selects ordinary bias just like unsetting it.
 No inference change. AF3 and AF2 gates passed.
+
+### H100A, 2026-12-13, 16-key final tile for diffusion attention
+
+Adapted the idea from H100 1d5d75fb in af3/src/tok90.cuh.
+On the 114-SM H100 at n ≥ 128 with 1–16 live keys in the last
+64-key tile, specialize the same three operations for 16 keys.
+The bias load and QK product feed the same mask and softmax.
+Only the first 16-key PV product and its row sum survive. The
+other three groups had zero probability. The producer still fills
+a normal ring slot and the consumer releases it exactly once.
+The 48-wide head, gate and output scale stay unchanged. Both
+the single-item and persistent paths use this code.
+
+Synthetic inputs with 16 heads, five samples and 48 channels.
+Median µs over 12 groups of 24 calls with alternating order.
+The 261 and 522 floors use the same calibration as the
+single-item attention table above. Gated E4M3 at 261 runs
+at 2.48× the HBM floor, at 522 at 2.43× the L2 floor.
+Compact QKV means an implicit gate as in Chai-1.
+
+| Output | Gate | 261 | 522 | 783 |
+|---|---|---:|---:|---:|
+| Half | Learned | 15.21 → 14.29 | 35.60 → 34.62 | 63.93 → 61.28 |
+| E4M3 | Learned | 15.36 → 14.22 | 35.03 → 33.84 | 63.87 → 61.19 |
+| Half | Implicit | 13.72 → 12.75 | 33.19 → 32.00 | 60.29 → 57.79 |
+| E4M3 | Implicit | 13.59 → 12.67 | 33.09 → 31.75 | 58.61 → 57.21 |
+
+Also tried smaller final TMA boxes for K/V alone, bias alone
+and both. For gated E4M3 at 522 the three candidate speedups
+over full tiles were 1.025×, 1.023× and 1.027× versus 1.035×
+for the arithmetic change alone. At 261 narrowing both reached
+1.107× but added three tensor maps and spills in that variant.
+Keep the original transfers. With rising bias, all 320 byte
+comparisons matched across 1–16 live keys after 128, 256, 512,
+768 or 1,280 full keys, two output types and both gate forms.
+
+Whole calls in ms against 31857d90. One ABBA warmup and two
+timed groups for default, one for --no-fp8. One aligned 5CAJ A
+complex, repeated per chain for 522 tokens. Eleven passes, five
+samples, 200 steps except RoseTTAFold3 at 50. Chai-1 uses second
+order and excludes ESM. EF2.1 uses 21 passes and 134 steps
+including its language model. Savings are medians of paired
+differences. Wins count whole calls.
+
+| Model | Tokens | Mode | Diffusion | Saving | Whole call | Saving | Wins |
+|---|---:|---|---:|---:|---:|---:|---:|
+| AF3 | 261 | --no-fp8 | 578.85 → 576.20 | 2.65 | 1125.05 → 1122.60 | 2.45 | 2/2 |
+| AF3 | 261 | Default | 489.70 → 484.40 | 5.30 | 988.75 → 982.05 | 6.60 | 4/4 |
+| AF3 | 522 | --no-fp8 | 1066.50 → 1061.85 | 4.65 | 3312.00 → 3311.70 | 0.30 | 1/2 |
+| AF3 | 522 | Default | 923.35 → 919.10 | 4.10 | 2946.35 → 2941.65 | 5.40 | 3/4 |
+| Boltz-2 | 261 | --no-fp8 | 634.30 → 626.70 | 7.60 | 1739.50 → 1731.35 | 8.15 | 2/2 |
+| Boltz-2 | 261 | Default | 538.30 → 531.35 | 7.05 | 1417.55 → 1408.10 | 9.50 | 4/4 |
+| Chai-1 | 261 | --no-fp8 | 770.45 → 765.95 | 4.50 | 2182.30 → 2177.10 | 5.20 | 2/2 |
+| Chai-1 | 261 | Default | 615.25 → 611.35 | 3.95 | 1623.95 → 1618.70 | 5.35 | 4/4 |
+| Chai-1 | 522 | --no-fp8 | 1452.85 → 1446.45 | 6.40 | 6547.95 → 6535.25 | 12.70 | 2/2 |
+| Chai-1 | 522 | Default | 1245.25 → 1239.60 | 5.90 | 4854.75 → 4849.05 | 8.05 | 4/4 |
+| EF2.1 | 261 | --no-fp8 | 232.10 → 232.40 | -0.30 | 1496.35 → 1498.60 | -2.25 | 0/2 |
+| EF2.1 | 261 | Default | 202.70 → 201.90 | 1.15 | 1015.85 → 1016.35 | -0.05 | 2/4 |
+| EF2.1 | 522 | --no-fp8 | 419.25 → 416.85 | 2.40 | 5026.95 → 5030.60 | -3.65 | 1/2 |
+| EF2.1 | 522 | Default | 370.40 → 369.40 | 0.95 | 3259.90 → 3253.10 | 7.40 | 4/4 |
+| EF2.1 | 783 | --no-fp8 | 645.00 → 640.70 | 4.30 | 11378.70 → 11375.55 | 3.15 | 1/2 |
+| EF2.1 | 783 | Default | 571.05 → 566.95 | 4.20 | 6993.35 → 6990.10 | 3.05 | 4/4 |
+| OpenBind-0 | 261 | --no-fp8 | 583.30 → 582.20 | 1.10 | 1130.10 → 1129.10 | 1.00 | 2/2 |
+| OpenBind-0 | 261 | Default | 488.60 → 484.15 | 4.70 | 987.25 → 983.05 | 4.05 | 4/4 |
+| OpenDDE | 261 | --no-fp8 | 929.50 → 928.45 | 1.05 | 3407.85 → 3403.80 | 4.05 | 2/2 |
+| OpenDDE | 261 | Default | 795.00 → 795.05 | 0.20 | 2609.80 → 2612.75 | -3.20 | 0/4 |
+| RoseTTAFold3 | 261 | --no-fp8 | 143.60 → 141.75 | 1.85 | 725.45 → 723.90 | 1.55 | 2/2 |
+| RoseTTAFold3 | 261 | Default | 120.65 → 118.85 | 1.65 | 650.40 → 649.20 | 0.75 | 3/4 |
+
+Diffusion won 62/66 pairs and the whole call won 53/66.
+All 3,024 PDB and JSON comparisons with the first control matched.
+EF2.1 whole-call gains were small and inconsistent. OpenDDE at
+261 lost all four default whole-call pairs despite essentially
+unchanged diffusion. No new approximation or precision change.
+
+The AF3 GOL check at 267 tokens, eight seeds and five samples
+matched all 144 files. Bond RMS errors for five bonds were
+0.02997 Å mean, 0.02898 Å median and 0.06474 Å maximum.
+Mean pLDDT was 93.90925 on both builds. With LF_E8_SAT=1,
+EF2.1 seed 42 at 261 and 522 matched all 32 saved files across
+both modes. Zero hits over 645,732,808,704 monitored bytes and
+no monitored FP8 activity with --no-fp8. Earlier AF3-family
+ceiling concerns remain separate. C++ pin, AF3, EF2 and AF2
+gates passed.
+
+### H100A, 2026-12-13, one attention product for the values and the row sums
+
+For D=32 the 64-byte swizzle puts the 32 columns of V in one
+block of the N-major operand. A 40-column WGMMA reads one more
+block for the final eight columns. Use the leading dimension
+field of the descriptor to point that block at the shared ones
+already present. Each 16-key step advances the start address by
+1,024 bytes and decreases the offset by the same amount. The
+tensor cores accumulate the same value and row sum fragments in
+the original order. No change to softmax, TMA boxes, shared memory
+usage or precision. One fewer matrix instruction per 16 keys.
+
+The first version constructed a full descriptor every step.
+At 522 this took 384.88 → 397.24 µs on half output and 408.24
+→ 429.97 µs with gating. Three follow-ups. Combine the two
+16-byte address fields as a single 32-bit increment, then try
+alternating between two halves of the shared ones to simplify
+the offset, then generate the base fields with one multiply.
+For half output at 522 these gave 1.055×, 1.045× and 1.063×.
+At 783 the same trials gave 1.053×, 1.055× and 1.058×. Keep
+the first increment. Gated 522 lost on all three, so leave
+gated output alone.
+
+Selected ungated resident single-query cases on 114 SMs with
+Q8/K8. Through 512 tokens only the short final key tile uses
+this. From 513 through 832 both key widths do. The flash8-full
+probe measures the 17–64 live key case in isolation. All 42
+comparisons to f42fc9d3 matched byte for byte and improved in
+the standalone test, 21 lengths with ordinary and rising bias.
+Synthetic timings in µs for ordinary bias. Launch floor 2.07 µs.
+
+| Tokens | Tensor | HBM | L2 | Control | Joined | Joined / floor |
+|---:|---:|---:|---:|---:|---:|---:|
+| 261 | 14.1 | 27.0 | 16.8 | 69.90 | 68.39 | 2.54× |
+| 390 | 43.0 | 60.2 | 49.8 | 183.49 | 176.48 | 2.93× |
+| 522 | 97.6 | 107.8 | 116.9 | 390.04 | 377.05 | 3.23× |
+| 600 | 150.5 | 142.5 | 167.5 | 646.73 | 596.79 | 3.56× |
+| 783 | 313.3 | 242.6 | 388.3 | 1278.48 | 1195.90 | 3.08× |
+| 812 | 344.3 | 260.9 | 417.5 | 1515.57 | 1372.62 | 3.29× |
+
+One warm ABBA group, two timed ABBA groups at seed 0 against
+f42fc9d3. One complex, 11 passes, five samples, 200 steps except
+50 for RoseTTAFold3. Use 5CAJ A once at 261 and twice at 522.
+For 600 use three copies of the first 200 aligned positions,
+cutting each MSA row after its 200th match column. This exercises
+the 64-key final product. All times in ms. Savings are medians
+of paired differences, wins count whole calls.
+
+| Model | Tokens | Trunk | Saving | Whole call | Saving | Wins |
+|---|---:|---:|---:|---:|---:|---:|
+| AF3 | 261 | 461.10 → 457.15 | 3.80 | 982.50 → 978.95 | 4.25 | 4/4 |
+| AF3 | 522 | 1861.30 → 1841.70 | 18.80 | 2884.45 → 2865.25 | 18.25 | 4/4 |
+| AF3 | 600 | 2546.85 → 2508.45 | 38.75 | 3770.75 → 3729.70 | 36.25 | 4/4 |
+| Boltz-2 | 522 | 3008.45 → 2981.70 | 23.50 | 4183.45 → 4157.80 | 22.45 | 4/4 |
+| OpenBind-0 | 522 | 1900.25 → 1878.95 | 20.85 | 2942.70 → 2921.95 | 20.95 | 4/4 |
+| RoseTTAFold3 | 522 | 2006.20 → 1986.65 | 19.55 | 2381.85 → 2364.60 | 17.25 | 4/4 |
+
+All 1,188 PDB and confidence file comparisons matched. On the
+267-token GOL test 144 files matched the saved control across
+eight seeds with five samples each. Bond RMS mean, median and
+max were 0.02997, 0.02898 and 0.06474 Å on both builds. Mean
+pLDDT was 93.90925. The C++ pin and AF3, AF2 and EF2 gates passed.
+
+### Chai-1, 64-channel attention on the 114-SM H100
+
+Extend the earlier 40-column product to 72 columns. The
+128-byte swizzle puts the ones at the next column block.
+For each set of 16 keys the descriptor advances V by 2 KiB
+and reduces the offset to the ones by the same amount.
+Use the packed maxima from H100 0c6a303e and overlap the next
+16 exponentials with the preceding product. The reduction
+order stays fixed.
+
+Standalone pilots at 783 tokens, speed ratios against 7d6a9ee2.
+The first trial still issued a separate row sum. The next
+trials varied the number of keys prepared before issue and
+finally grouped all four products under one commit.
+
+| Schedule | FP16 | FP8 |
+|---|---:|---:|
+| Packed maxima and 16-key overlap | 0.989× | 1.077× |
+| Joined, 16 keys per commit | 1.043× | 1.104× |
+| Joined, 32 keys per commit | 1.044× | 1.062× |
+| Joined, 64 keys before issue | 1.038× | 1.030× |
+| Joined, issue every 16 keys, commit once | 1.065× | 1.113× |
+
+Final probes in µs, one square, synthetic inputs. Both ordinary
+and rising-bias checks matched all bytes at 261, 320, 522, 576,
+600, 783 and 1044 tokens in both modes. Normal bias below.
+
+| Mode | Tokens | Before | After | Limiting estimate | Ratio to floor |
+|---|---:|---:|---:|---|---:|
+| FP16 | 261 | 162.36 | 153.85 | HBM 89.4 | 1.72× |
+| FP16 | 522 | 782.53 | 749.42 | HBM 357.7 | 2.10× |
+| FP16 | 783 | 2415.85 | 2360.07 | tensor 862.7 | 2.74× |
+| FP8 | 261 | 120.46 | 111.97 | HBM 53.8 | 2.08× |
+| FP8 | 522 | 592.70 | 558.20 | HBM 215.2 | 2.59× |
+| FP8 | 783 | 2186.20 | 1916.35 | L2 732.0 | 2.62× |
+
+Kept D32 unchanged. At 522 the 16, 32 and 64-key schedules
+lost 3.5–5.3% on the ungated 40-column path. One commit gave
+372.60 µs against 368.82, 3.19× the estimated L2 floor. Gated
+gave 408.19 against 410.90, 3.37× its floor. Packed maxima in
+tok90 lost 2.7–5% at 261 and changed 522 by at most 1%.
+
+Chai-1 warm forward ms against 7d6a9ee2, ESM excluded, one
+complex of aligned 5CAJ A copies. 11 recycles, second order,
+200 steps, five samples. Discard one warm ABBA group. Measure
+two ABBA groups at 261 and 522, one at 783. Savings are medians
+of paired differences by occurrence.
+
+| Mode | Tokens | Trunk | Saving | Whole call | Saving | Wins |
+|---|---:|---:|---:|---:|---:|---:|
+| default | 522 | 3371.15 → 3328.00 | 45.60 | 4773.05 → 4730.70 | 44.80 | 4/4 |
+| --no-fp8 | 522 | 4853.25 → 4808.90 | 44.70 | 6521.50 → 6473.30 | 48.20 | 4/4 |
+| default | 261 | 965.60 → 954.50 | 10.90 | 1631.00 → 1619.80 | 11.20 | 4/4 |
+| --no-fp8 | 261 | 1356.55 → 1344.40 | 11.45 | 2184.35 → 2172.00 | 12.00 | 4/4 |
+| default | 783 | 8363.75 → 8182.35 | 181.40 | 10775.05 → 10587.10 | 187.95 | 2/2 |
+| --no-fp8 | 783 | 11760.65 → 11584.10 | 176.55 | 14520.30 → 14338.10 | 182.20 | 2/2 |
+
+All 1,044 file comparisons matched. The 267-token GOL case
+matched 144 files over eight seeds, five samples each. Bond RMS
+mean, median and maximum 0.03193, 0.02802 and 0.07058 Å, mean
+pLDDT 94.74875 on both builds. This checks equivalence to the
+parent. AF3 has no LF_E8_SAT instrumentation here. The C++ pin
+and AF3, AF2 and EF2 gates passed.

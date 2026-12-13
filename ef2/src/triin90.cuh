@@ -172,19 +172,29 @@ T90_DEVI void mma64r(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32
     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
 }
-// the same with e4m3 operands, 32 k a step: A's registers hold rows g and g + 8, four k a register
-template <int OFF>
+// The first product overwrites D. The remaining seven products accumulate
+// into it. No explicit zero fill or fence on the initial accumulator.
+template <int OFF, int SD = 1>
 T90_DEVI void mma64r8(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
-  asm volatile(
-    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
-    "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
-    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1;\n}\n"
-    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
-    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 0, 1, 1;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
 }
 template <int... Is>
 T90_DEVI void chain8_(float (&acc)[32], const uint32_t (&f)[KS / 2][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
-  (mma64r8<(Is >> 2) * 8192 + (Is & 3) * 32>(acc, f[Is], lo, hi), ...);
+  (mma64r8<(Is >> 2) * 8192 + (Is & 3) * 32, Is ? 1 : 0>(acc, f[Is], lo, hi), ...);
 }
 T90_DEVI void chain8(float (&acc)[32], const uint32_t (&f)[KS / 2][4], uint64_t desc) {
   chain8_(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS / 2>{});
@@ -702,9 +712,11 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
     constexpr int NB = GATE ? NBLK : NAB;
     // a block's MMAs: its slots waited for in turn, the K chain committed a slot at a time
     auto issue = [&](ACC (&acc)[32], uint32_t wi) {
+      if constexpr (!W8 || I8) {
 #pragma unroll
-      for (int i = 0; i < 32; ++i) acc[i] = 0;
-      fence_regs(acc);
+        for (int i = 0; i < 32; ++i) acc[i] = 0;
+        fence_regs(acc);
+      }
       const int s0 = wi % NSLOT; mbar_wait(wFull + s0, (wi / NSLOT) & 1);
       wgmma_fence();
       if constexpr (I8) {
@@ -1170,18 +1182,18 @@ inline std::pair<uint8_t*, float>& getTriInW8(const std::string& Tn) {
   }
   return w8;
 }
-inline std::set<std::tuple<const void*, int, int>>& zeroedPlanes() {
-  static std::set<std::tuple<const void*, int, int>> zeroed;
+inline std::set<std::tuple<const void*, int, int, int>>& zeroedPlanes() {
+  static std::set<std::tuple<const void*, int, int, int>> zeroed;
   static const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
   (void)hookZ;
   return zeroed;
 }
 inline void invalidateZeroPlane() { zeroedPlanes().clear(); }
-inline void zeroPlaneOnce(void* ab, int n, int np) {
-  if (zeroedPlanes().insert(std::make_tuple((const void*)ab, n, np)).second)
-    CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * (size_t)np * np, STREAM));
+inline void zeroPlaneOnce(void* ab, int n, int np, int ld) {
+  if (zeroedPlanes().insert(std::make_tuple((const void*)ab, n, np, ld)).second)
+    CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * (size_t)np * ld, STREAM));
 }
-inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false) {
+inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false, int ld = 0) {
   if (transpose && (t2 || (!f8 && grid(n, np).nc == 64))) { fprintf(stderr, "triin90: a transposed read takes the square grid and no t2\n"); lfExit(1); }
   if (f8 && (t2 || !PAIR16)) { fprintf(stderr, "triin90: e4m3 planes take a bf16 pair and no t2\n"); lfExit(1); }
   half* wp = getTriInW16(Tn);
@@ -1216,7 +1228,8 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   else p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)NBLK * 64, 1}, {(uint64_t)CZ * 2, (uint64_t)NBLK * 64 * CZ * 2},
                 {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.inv = w8 ? 1.f / (16.f * w8->second) : 1.f;
-  if (f8) p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {gd.pc, gd.pc * gd.pr}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
+  const uint64_t pitch = ld > np ? (uint64_t)ld : gd.pc;
+  if (f8) p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {pitch, pitch * gd.pr}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
   else p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {64, 1, 32}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_t2 = p.tm_ab;       // (with no t2 it is only prefetched, and driver 535 refuses to encode a null address)
   if (t2) p.tm_t2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, {(uint64_t)CZ, gd.pc, gd.pr}, {(uint64_t)CZ * 2, gd.pc * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1227,7 +1240,7 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   // the sixth wave. EF2_TRI_ROWS=0 runs them as before)
   static const bool skipRows = !(getenv("EF2_TRI_ROWS") && !atoi(getenv("EF2_TRI_ROWS")));
   if (f8 && skipRows && gd.nr < gd.pr) {
-    zeroPlaneOnce(ab, n, np);
+    zeroPlaneOnce(ab, n, np, (int)pitch);
     p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j;
   }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -1282,7 +1295,7 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
       e.num_tiles = eTiles;
       e.tm_t2 = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {CZ, gd.nc, gd.nr}, {sFast, sSlow},
                       {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
-      e.tm_edge = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {gd.pc, gd.pr, 2 * CZ}, {gd.pc, gd.pc * gd.pr},
+      e.tm_edge = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {gd.pc, gd.pr, 2 * CZ}, {pitch, pitch * gd.pr},
                        {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
       if (n >= 300) {
         static bool attr2 = false;

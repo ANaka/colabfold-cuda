@@ -1347,12 +1347,13 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   triOutG90K<0><<<grid, NTHR, G_SMEM, STREAM>>>(p);
 }
 
-inline void triOutGated8(const uint8_t* prod8, float* pair, int L, int Lp, const std::string& Tn, float pScale) {
+inline void triOutGated8(const uint8_t* prod8, float* pair, int L, int Lp, const std::string& Tn, float pScale, int ld) {
   const Grid gd = grid(L, Lp);
+  const uint64_t pitch = ld > Lp ? (uint64_t)ld : gd.pc;
   const TriOutW& tw = getTriOutW(Tn, true);
   using tc5a::map3;
   GParams p{};
-  p.tm_x = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {gd.pc, gd.pr, (uint64_t)CZ}, {gd.pc, gd.pc * gd.pr}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
+  p.tm_x = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {gd.pc, gd.pr, (uint64_t)CZ}, {pitch, pitch * gd.pr}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
   p.tm_z = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw.wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1685,8 +1686,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #pragma unroll 1
         for (int b = 0; b < 4; ++b) {
           const int sw = b & 1;
-          float ag[32] = {}, ap[32] = {};
-          fence_regs(ag); fence_regs(ap);
+          float ag[32], ap[32];
+          if constexpr (!E8P) {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) ap[j] = 0.f;
+            fence_regs(ap);
+          }
           mbar_wait(p1Full + sw, (b >> 1) & 1);
           wgmma_fence();
           if constexpr (E8P) {
@@ -1938,10 +1943,11 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #endif
 }
 
-inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float pScale) {
+inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float pScale, int ld) {
   static const bool enabled = !getenv("EF2_FUSE_OUT_TRANS") || atoi(getenv("EF2_FUSE_OUT_TRANS")) != 0;
   if (!(enabled && PAIR16 && fp8TriHopper() && use(L))) return false;
   const Grid gd = grid(L, Lp);
+  const uint64_t pitch = ld > Lp ? (uint64_t)ld : gd.pc;
   const int tiles_j = (int)((gd.nc + BJ - 1) / BJ);
   const int f_tiles = (int)((gd.nr + BI - 1) / BI) * tiles_j;
   const int t_tiles = (int)(((size_t)L * L + T_BM - 1) / T_BM);
@@ -1959,7 +1965,7 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
   const TransW& tw = getTransW(TransN, TI, true);
   using tc5a::map3;
   auto fillBase = [&](FParams& p) {
-    p.tm_x = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {gd.pc, gd.pr, (uint64_t)CZ}, {gd.pc, gd.pc * gd.pr}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
+    p.tm_x = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {gd.pc, gd.pr, (uint64_t)CZ}, {pitch, pitch * gd.pr}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
     p.tm_z = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ow.wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_w8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ow.w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1975,7 +1981,7 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
   if (useEdge) {
     FTailParams p{};
     fillBase(p);
-    p.tm_tx = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {gd.pc, gd.pr, (uint64_t)CZ}, {gd.pc, gd.pc * gd.pr}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    p.tm_tx = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {gd.pc, gd.pr, (uint64_t)CZ}, {pitch, pitch * gd.pr}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.tm_tz = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_to = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tiles_j = L / BJ; p.body_tiles = edge_body; p.num_tiles = edge_tiles;
@@ -2127,7 +2133,7 @@ struct OIEParams : OIParams {
 constexpr int OI_SMEM = 65536 + 3 * 32768 + 32768 + 2 * 3 * 4096 + 6 * 1024 + 256;
 static_assert(OI_SMEM <= 232448, "triOutIn90K shared memory over sm_90's 227 KB");
 
-template <class P = OIParams>
+template <class P = OIParams, bool FORWARD = std::is_same_v<P, OIEParams>>
 __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P p) {
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, OIEParams>;
@@ -2268,6 +2274,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
     }
     const int jw = isEdge ? (j0 + 4 * cw) : (j0 + cw);
 
+    // A residual stmatrix and the incoming ldmatrix use the same lane order.
+    // Forward their rounded BF16 words and keep the global pair store.
+    uint32_t fa[KS][4];
     // ---- Phase 1: outgoing triOutG (P8) -> updates sZ in-place & TMA-stores updated pair
     {
       mbar_wait(xFull, t & 1);
@@ -2295,10 +2304,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
         ln_regs8(ez, fzTmp, sGi, sBi, lane, p.eps);
       }
 
-#pragma unroll 1
+      constexpr int UNROLL = FORWARD ? 4 : 1;
+#pragma unroll UNROLL
       for (int b = 0; b < 4; ++b) {
-        float ag[32] = {}, ap[32] = {};
-        fence_regs(ag); fence_regs(ap);
+        float ag[32], ap[32];
         mbar_wait(wFull + sw, sph);
         wgmma_fence();
         chain8(ag, ez, smem_desc(sW_u + sw * 32768));
@@ -2328,6 +2337,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
             const int u = 8 * h + 2 * j;
             r[h][j] = pack_bf16(bflo(r[h][j]) + ap[u] * ag[u], bfhi(r[h][j]) + ap[u + 1] * ag[u + 1]);
           }
+          if constexpr (FORWARD) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) fa[4 * b + h][j] = r[h][j];
+          }
           stsm_x4(base + swz128(row, (uint32_t)(32 * h + 16 * (m >> 1))), r[h][0], r[h][1], r[h][2], r[h][3]);
         }
       }
@@ -2346,11 +2359,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
     {
       uint32_t fe[KS / 2][4];
       {
-        uint32_t fa[KS][4];
-        const int row = rho0 + r8 + ((m & 1) ? 8 : 0);
+        if constexpr (!FORWARD) {
+          const int row = rho0 + r8 + ((m & 1) ? 8 : 0);
 #pragma unroll
-        for (int ks = 0; ks < KS; ++ks)
-          ldsm_x4(fa[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
+          for (int ks = 0; ks < KS; ++ks)
+            ldsm_x4(fa[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
+        }
         ln_regs8(fe, fa, sGin, sBin, lane, p.eps);
       }
 
@@ -2441,7 +2455,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
 }
 
 inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int Lp,
-                      const std::string& OutN, const std::string& InN, float pScale) {
+                      const std::string& OutN, const std::string& InN, float pScale, int ld) {
   static const bool enabled = !(getenv("EF2_FUSE_OUT_IN") && !atoi(getenv("EF2_FUSE_OUT_IN")));
   static const bool i8 = getenv("EF2_TRI_I8") && atoi(getenv("EF2_TRI_I8"));
   if (!(enabled && !i8 && PAIR16 && fp8TriHopper() && use(L) && outputMode(L) == 3)) return false;
@@ -2449,10 +2463,11 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
   const auto& w8In = getTriInW8(InN);
   using tc5a::map3;
   const uint64_t n = (uint64_t)L, np = (uint64_t)Lp;
-  if (L < Lp) zeroPlaneOnce(ab, L, Lp);
+  const uint64_t pitch = (uint64_t)ld;
+  if (L < Lp) zeroPlaneOnce(ab, L, Lp, ld);
   const uint64_t sFast = n * CZ * 2, sSlow = (uint64_t)CZ * 2;
   auto fillBase = [&](OIParams& p) {
-    p.tm_x = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {np, np, (uint64_t)CZ}, {np, np * np}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
+    p.tm_x = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {np, np, (uint64_t)CZ}, {pitch, pitch * np}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
     p.tm_z  = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, n, n}, {sFast, sSlow}, {64, BJ, BI},
                     CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
     p.tm_zo = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, n, n}, {sFast, sSlow}, {64, BJ, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -2460,7 +2475,7 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
                       {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_w_in  = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8In.first, {(uint64_t)CZ, (uint64_t)NAB * 64, 1}, {(uint64_t)CZ, (uint64_t)NAB * 64 * CZ},
                       {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.tm_ab    = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {np, np, (uint64_t)2 * CZ}, {np, np * np}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
+    p.tm_ab    = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {np, np, (uint64_t)2 * CZ}, {pitch, pitch * np}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
     p.gi = TRI90_F(OutN + "leftNormInputScale");  p.bi = TRI90_F(OutN + "leftNormInputOffset");
     p.go = TRI90_F(OutN + "centerNormScale");     p.bo = TRI90_F(OutN + "centerNormOffset");
     p.gin = TRI90_F(InN + "leftNormInputScale");  p.bin = TRI90_F(InN + "leftNormInputOffset");
@@ -2482,14 +2497,19 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
     p.tiles_i = L / BJ;
     p.body_tiles = edge_body;
     p.num_tiles = edge_tiles;
-    p.tm_xe  = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {np, np, (uint64_t)CZ}, {np, np * np}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    p.tm_xe  = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {np, np, (uint64_t)CZ}, {pitch, pitch * np}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.tm_ze  = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, n, n}, {sFast, sSlow}, {64, 16, 8},
                      CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
     p.tm_zoe = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, n, n}, {sFast, sSlow}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.tm_abe = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {np, np, (uint64_t)2 * CZ}, {np, np * np}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    static bool attrE = false;
-    if (!attrE) { smemAttrNamed(triOutIn90K<OIEParams>, (size_t)OI_SMEM, "tri90::triOutIn90K<edge>"); attrE = true; }
-    triOutIn90K<OIEParams><<<(unsigned)std::min(p.num_tiles, sms), NTHR, OI_SMEM, STREAM>>>(p);
+    p.tm_abe = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {np, np, (uint64_t)2 * CZ}, {pitch, pitch * np}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    auto launch = [&](auto forward) {
+      auto kernel = triOutIn90K<OIEParams, decltype(forward)::value>;
+      static bool ready = false;
+      if (!ready) { smemAttrNamed(kernel, (size_t)OI_SMEM, "tri90::triOutIn90K<edge>"); ready = true; }
+      kernel<<<(unsigned)std::min(p.num_tiles, sms), NTHR, OI_SMEM, STREAM>>>(p);
+    };
+    if (sms == 114 && L >= 320) launch(std::true_type{});
+    else launch(std::false_type{});
     return true;
   }
   OIParams p{};

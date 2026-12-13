@@ -84,3 +84,51 @@ for rising bias, or set it to 0 for ordinary inputs.
 python3 dev/probes/tri90.py flash8-gated --short-grid --against HEAD --lengths 261 390 --check
 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --short-grid --against HEAD --lengths 261 390 --check
 ```
+
+For the ungated 513–832 token path with 17–64 keys in the last
+tile, use `flash8-full`. This times a 64-key final product and
+counts all 64 keys in the tensor floor. Older reference revisions
+with separate products can be compared directly to the new
+40-column product. Use `flash8` for 1–16 live keys as before.
+
+```sh
+python3 dev/probes/tri90.py flash8-full --against f42fc9d3 --lengths 529 576 600 812 --check
+```
+
+## FP8 triangle row alignment
+
+Set `TRI90_PLANE_ALIGN` to 16, 32, 64 or 128 bytes for input8,
+input8-unsplit, out-in8 and fusion8. The default 16 keeps the
+original square allocation. The runner reports the contraction
+dimension as np and the physical row length in bytes as pitch.
+The maps retain the logical bounds of the square. Use the same
+pitch for both modules when checking a kernel change. Varying
+the pitch between runs also changes the synthetic data seen by
+each row. Use a whole-model comparison to check that changing
+the layout preserves results on identical inputs.
+
+```sh
+TRI90_PLANE_ALIGN=32 python3 dev/probes/tri90.py input8-unsplit --lengths 261
+TRI90_PLANE_ALIGN=64 python3 dev/probes/tri90.py out-in8 --against 731f257c --lengths 522 783 1037 --check
+```
+
+### Chai-1 attention on 114 SMs
+
+Use `flash64` for the FP16 inputs and BF16 output or
+`flash64-gated` for FP8 inputs and gated FP8 output. The driver
+groups lengths by the query schedule and last key tile width,
+compiling just the required specializations. FP8 requires at
+least five query tiles and excludes seven. Each timing covers
+one square grid. A whole call may split the grid into chunks.
+
+```sh
+python3 dev/probes/tri90.py flash64 --against 7d6a9ee2 --lengths 261 522 600 783 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash64-gated --against 7d6a9ee2 --lengths 261 522 600 783 --check
+```
+
+With FLASH_STRESS=1 the bias rises at every 64-key boundary
+to exercise rescaling of the running numerator and denominator.
+The tensor floor charges the padded query rows and final key
+tile, 64 channels of scores and 72 channels of value and sum.
+The L2 estimate assumes each query group rereads K, V and bias.
+The HBM estimate charges each useful input and output once.
