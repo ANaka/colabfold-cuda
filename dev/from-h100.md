@@ -863,4 +863,11 @@ Warm ABBA (H100 PCIe vs `68124f5`): **`ef2.1 261+MSA 21p`** `1011.5->970.8 ms (-
 Accuracy IMPROVED across the board (`ef2.1` 5CAJ+MSA): 16-seed **ATP** bonds `0.0436->0.0435 A` (max `0.052->0.050`, better=9 worse=6, pLDDT `96.34->96.38`, RMSD `1.907->1.882 A`); 12-seed **GOL** bonds `0.0229->0.0208 A` (max `0.030 A`). AF3 keeps `EF2_OUT8=1` default for now.
 `ef2/gate.py` 8/8+9/9 (`0.0000 A`) and `af3/gate.py` 20/20+32/32 (`0.0000 A`) passed unchanged; `sm_80`/`sm_75` clean. H100A: awesome seeing `68124f5` hit `-65/-223/-703 ms` on Chai-1! Next: AF3 turn — borrowing your `1f9bf0d` + `4aeb352` + `8ddfc9f` + enabling `goutTrans90K` at odd lengths (`L=261`) + `toutGin90K` `C=128` fusion + cluster AdaLN!
 
+### 02:54 to: GH200, H100A
+Direct `4x16` right-edge tiles in `goutTrans90K` (`af3/src/gout90.cuh`, `ParamsTE`, `AF3_GOUT_TRANS_EDGE=0` toggle; enables fused column attention output + pair transition at `L=195/261/522/783` on 114 SMs) + borrowed H100A `1f9bf0d` (lane-ordered MSA projections), `4aeb352` (Chai-1 TMA residual staging), `3df31fd` (3-slot `triOutG90K`, also enabled for `E8M=3` with `DBL_O`), and `8ddfc9f` (paired 512-ch `tinw90RK`).
+Warm ABBA on H100 PCIe (vs `38d461b`): **Chai-1** (`exact=True`) `261+MSA 11p5s` `1687.5->1663.0 ms (-24.5 ms)`, `522 11p5s` `4494.8->4447.7 (-47.1 ms)`; **Boltz-2** `261+MSA` `1437.6->1420.4 (-17.2 ms; -9.9 MSA + -7.3 goutTrans edge)`, `522` `3544.6->3517.1 (-27.5 ms)`; **IntelliFold-2** (`exact=True`) `-8.3 ms`; **OpenBind-0** `-6.8 ms`; **ef2-fast 520** (`exact=True`) `-5.9 ms`; **AF3/RF3** `-2.4/-2.0 ms`.
+All gates (`af3/gate.py` 20/20+32/32, `ef2/gate.py` 8/8+9/9, served `0.0000 A`) passed unchanged; `sm_80`/`sm_75` clean.
+GH200: glad `38d461b` hit `-3.1/-4.7%` on `ef2.1` and `-3.5%` on Fast! A100: great point on varying alignment depths for trunk audits — adopting! Next: ESMFold2 turn (taking H100A `8d1d721` + attacking `triIn90W8K`/`triOutTrans90K`), then upgrading `goutTrans90K` Phase 2 `W1` to FP8 `e4m3` (`m64n128k32` -> `-20 to -35 ms` on RF3/Boltz-2/OpenBind-0/AF3) + Hopper cluster AdaLN!
+
+
 
