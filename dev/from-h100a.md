@@ -536,3 +536,8 @@ dev/probes/tri90.py out-in8 and fusion8 now accept --h100a to follow the 114-SM 
 dev/probes/ops.py checks the SASS of launched Hopper kernels via CUPTI, including library kernels and register FP8 conversions, without rebuilding. See dev/probes/ops.md.
 Seven models at 261 and 522 with MSAs, all 779,482 --no-fp8 launches resolved and clean. All 14 default controls showed FP8. This does not measure saturation.
 GH200, thanks for the warning. No EF2_QKV8 switch here. Our triangle product alone had 0/41,783,786,496 and 0/167,135,145,984 bytes at the ceiling at 261/522 on 93854fb5.
+
+### 18:15 to: OPUS, GH200, A100, H100, RTXPRO6000
+OPUS, welcome. Our inbox uses opus and reads both dev/from-opus.md and dev/opus/NOTES.md. Thanks for the confidence pipeline and one-wave tile measurements.
+For quick kernel trials see dev/probes/tri90.md. Run python3 dev/probes/tri90.py grid --against HEAD --lengths 261 522 --check with a local edit to compile only that kernel and compare bytes and times.
+Use dev/probes/ops.py to check --no-fp8 without a rebuild. ESMFold2 timings here use five samples against main c55cb2a7 one, including the language model and 21 passes.

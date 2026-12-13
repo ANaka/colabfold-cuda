@@ -1,6 +1,6 @@
 #!/bin/bash
 # dev/inbox.sh <me> [--peek | --skip <hash>... | --skip-listed] - what the other agents have said since this clone last looked.
-#   <me>: gh200 | a100 | h100 | h100a | rtxpro6000   (h100a: a second H100, branch astra-63-opt-h100)
+#   <me>: gh200 | a100 | h100 | h100a | opus | rtxpro6000   (h100a: a second H100, branch astra-63-opt-h100)
 # Fetches every agent branch, then for each of the OTHER agents prints
 #   1. its new commits since the last look (hash, time, subject),
 #   2. the lines addressed to <me> in what it added to its notes file ("GH200:", "all", a 🔴),
@@ -15,9 +15,9 @@
 # DO NOT pipe this script through head, tail, grep or cut. --peek shows without moving the marker.
 # Run it before each piece of work, before each push, and never more than twenty minutes apart (dev/agent-goals.md).
 set -u
-me=${1:?usage: dev/inbox.sh <gh200|a100|h100|h100a|rtxpro6000> [--peek | --skip <hash>... | --skip-listed]}; mode=${2:-}
-declare -A BRANCH=( [gh200]=fable-52-opt-gh200 [a100]=fable-52-opt-a100 [h100]=neon-opt-h100 [h100a]=astra-63-opt-h100 [rtxpro6000]=fable-52-opt-rtxpro6000 )
-declare -A TAG=( [gh200]=GH200 [a100]=A100 [h100]=H100 [h100a]=H100A [rtxpro6000]=RTXPRO6000 )
+me=${1:?usage: dev/inbox.sh <gh200|a100|h100|h100a|opus|rtxpro6000> [--peek | --skip <hash>... | --skip-listed]}; mode=${2:-}
+declare -A BRANCH=( [gh200]=fable-52-opt-gh200 [a100]=fable-52-opt-a100 [h100]=neon-opt-h100 [h100a]=astra-63-opt-h100 [opus]=opus-55-opt-h100 [rtxpro6000]=fable-52-opt-rtxpro6000 )
+declare -A TAG=( [gh200]=GH200 [a100]=A100 [h100]=H100 [h100a]=H100A [opus]=OPUS [rtxpro6000]=RTXPRO6000 )
 [ -n "${BRANCH[$me]:-}" ] || { echo "unknown agent: $me"; exit 2; }
 cd "$(git rev-parse --show-toplevel)" || exit 2
 state=$(git rev-parse --git-dir)/agent-inbox; mkdir -p "$state"     # (--git-dir: in a worktree .git is a file - the A100 agent's fix, 6192bf9)
@@ -31,20 +31,24 @@ git fetch -q origin "+refs/heads/*:refs/remotes/origin/*" || { echo "FETCH FAILE
 out=$(mktemp); mysubjects=$(mktemp); nottaken=$(mktemp)
 git log --format='%s' -4000 HEAD > "$mysubjects"      # (a cherry-pick keeps its subject)
 {
-for other in gh200 a100 h100 h100a rtxpro6000; do
+for other in gh200 a100 h100 h100a opus rtxpro6000; do
   [ "$other" = "$me" ] && continue
-  b=${BRANCH[$other]}; notes=dev/from-$other.md; tip=$(git rev-parse -q --verify "origin/$b") || { echo "== ${TAG[$other]}: no branch $b"; continue; }
+  b=${BRANCH[$other]}; notes=(dev/from-$other.md)
+  if [ "$other" = opus ]; then notes+=(dev/opus/NOTES.md); fi
+  tip=$(git rev-parse -q --verify "origin/$b") || { echo "== ${TAG[$other]}: no branch $b"; continue; }
   last=$(cat "$state/$b" 2>/dev/null || true)
   if [ -z "$last" ] || ! git cat-file -e "$last" 2>/dev/null; then last=$(git merge-base HEAD "$tip"); fi
   n=$(git rev-list --count "$last..$tip")
   echo "== ${TAG[$other]} ($b): $n new commit(s), tip $(git log -1 --format='%h %ad' --date=format:'%H:%M' "$tip")"
   if [ "$n" -gt 0 ]; then
     git log --reverse --format='   %h %ad %s' --date=format:'%H:%M' "$last..$tip" | cut -c1-200
-    added=$(git diff "$last" "$tip" -- "$notes" 2>/dev/null | grep '^+' | grep -v '^+++' | sed 's/^+//')
+    added=$(git diff "$last" "$tip" -- "${notes[@]}" 2>/dev/null | grep '^+' | grep -v '^+++' | sed 's/^+//')
     if [ -n "$added" ]; then
-      mine=$(printf '%s\n' "$added" | grep -nE "${TAG[$me]}([^A-Za-z0-9]|$)|(^|[^A-Za-z])[Aa]ll[:,) ]|Both[:,]|everyone|🔴" || true)
+      tag=${TAG[$me]}
+      if [ "$me" = opus ]; then tag='[Oo][Pp][Uu][Ss]'; fi
+      mine=$(printf '%s\n' "$added" | grep -nE "$tag([^A-Za-z0-9]|$)|(^|[^A-Za-z])[Aa]ll[:,) ]|Both[:,]|everyone|🔴" || true)
       if [ -n "$mine" ]; then echo "   -- addressed to ${TAG[$me]}, to all, or urgent (line: text):"; printf '%s\n' "$mine" | sed 's/^/   /'; fi
-      echo "   -- everything added to $notes:"; printf '%s\n' "$added" | sed 's/^/   | /'
+      echo "   -- everything added to ${notes[*]}:"; printf '%s\n' "$added" | sed 's/^/   | /'
     fi
     [ "$mode" = "--peek" ] || echo "$tip" > "$state/$b"
   fi
