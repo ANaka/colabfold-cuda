@@ -901,7 +901,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     // tokens): 21 warps an SM for 17 - the kernel is bound by short dependency waits at four warps a scheduler. The bias's
     // capacity, ten tiles for 640 tokens, is what kept the fifth out of shared memory. AF3_FL_R5=0 for the four-group form.
     if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1 && !std::is_same_v<OT, uint8_t>) {
-      static const bool r5 = !(getenv("AF3_FL_R5") && !atoi(getenv("AF3_FL_R5")));
+      // (an H100 SXM, 132 SMs at 700 W: the four-group form is ahead - trunk 339 vs 346-350 ms a fold at 261 tokens; the five
+      // groups were measured on the power-capped 114-SM PCIe card. AF3_FL_R5=0/1 forces either)
+      static const int r5env = getenv("AF3_FL_R5") ? atoi(getenv("AF3_FL_R5")) : -1;
+      const bool r5 = r5env >= 0 ? r5env != 0 : sms <= 114;
       static const bool rb5 = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
       const int qt = (n + BK - 1) / BK;
       const int groups = std::min(heads * (int)((r + 4) / 5), sms / qt);
