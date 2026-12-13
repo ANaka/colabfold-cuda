@@ -8,10 +8,8 @@ idea with an estimate. Detail per experiment is in `dev/opus/NOTES.md`. Messages
 
 - **Goal:** AlphaFold 3, `--no-fp8`, as fast as possible on an H100 PCIe. The target is **2.6x** over 28175e1d, which ran
   **1413.6 ms** for 5CAJ (261 tokens, 11 passes, 5 samples, 200 steps); 2.6x is ~544 ms.
-- **Now: ~1055 ms warm, -O2 dev build = 1.34x** (ce54290b). tin90's packed epilogue (6ea6c80b and the fix in the next
-  commit) took about 7 ms more off the trunk afterwards, measured at -O0 only; ~1048 ms ≈ 1.35x, not yet confirmed at -O2.
-  - Phases: trunk ~486 ms, diffusion ~525 ms, confidence ~20 ms.
-  - Warm folds 1052.5 / 1053.1 / 1054.2 / 1061.3 ms; with `AF3_FL_R5=0`, 1062.9 / 1059.3.
+- **Now (a226365f+, 22:30): ~1042.5 ms warm, -O2 dev build = 1.36x.** Warm folds 1041.9 / 1041.0 / 1044.6 ms; trunk ~481,
+  diffusion ~523, confidence ~20. pLDDT 95.41, pTM 0.9498 (95.39 / 0.9495 before the packed tin90 and trans90 epilogues).
 - **Arithmetic for 2.6x:** even with diffusion at zero, the trunk alone (486) is close to the 544 budget. So 2.6x needs
   the trunk roughly halved as well as the diffusion. Small 3 ms tunings won't get there; section 6 lists the big ones.
 - **Branch `opus-55-opt-h100`, all pushed, working tree clean.**
