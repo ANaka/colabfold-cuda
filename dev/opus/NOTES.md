@@ -132,3 +132,12 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   Left: 84 SMs stream 295 KB of weights each; a 2-D cluster with the weights TMA-multicast down the rows is what could
   take it under 13.
 - **gatedAddAdaLnSamplesK conditioning before the PDL wait** (kept, AF3_PRECOND): level (-1.6 / 0 ms).
+- **f16CtK, the diffusion GEMMs, as a warp-specialised pipeline and as a two-CTA multicast** (not taken). (1) A producer warp
+  with an empty barrier a stage, stages released as their products retire: 18.6 / 8.3 / 12.1 us against the original's
+  17.7 / 8.2 / 11.6 (QKV 192x4, out 152x5, down 152x6) - level at best. 🔴 FIRST it read 22.6 / 13.5 / 22.5: the release was
+  `mbarrier.arrive.release.cluster`, a memory fence every chunk. CUTLASS's barriers use the default (cta-scope) arrive,
+  local and remote; use those. (2) Two CTAs along N each loading half the activation rows and multicasting them: 19.9 / 9.7 /
+  13.4 us, with MORE L2 traffic counted (69 vs 60 MB). These GEMMs are not bound by L2-to-SM bytes; the cross-CTA handshake
+  only adds latency.
+- **ctln90 with the residual's store after the release barrier and a relaxed exit barrier**: ncu 19.7-22.4 us (was 18.75), and
+  the fold +25 ms diffusion (AF3_CTLN=1: 552 / 554 vs 527 / 528). Off, as before.
