@@ -3050,7 +3050,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     // puts the result back in t.pair without any full-pair copies.
     if (blocks_ >= 2 && M.flag("trunk.dialect.parallelPairformer") && !sharded(t) && PAIR16 &&
         t.C == tri90::CZ && !TIGHT_STACK && !shortPair(pairs, t.C) && t.n >= FUSED_WIDE_MIN_TOKENS &&
-        fp8TriHopper() && tri90::use(t.n) && fitsSmem(wideTriFitsSmem(t.C))) {
+        (fp8TriHopper() || hopperTriangle16(t.n)) && tri90::use(t.n) && fitsSmem(wideTriFitsSmem(t.C))) {
       float* src = t.pair;
       float* dst = scratch<float>("par.base", pairs * t.C / 2);
       const int np = trianglePlaneSize(t.n);
@@ -3059,8 +3059,13 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
         // The input is ready now. Only the single track's pair logits read
         // it, so the rest of the track can run alongside this block.
         scheduleSingleTrack<T>(src, t.single, t.seqMask, t.n, t.C, t.Cs, B, nullptr);
-        auto* prod = scratch<__nv_bfloat16>("tri.pbf", (size_t)np * np * t.C);
-        triangle256(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing", true, prod, src, dst);
+        if (fp8TriHopper()) {
+          auto* prod = scratch<__nv_bfloat16>("tri.pbf", (size_t)np * np * t.C);
+          triangle256(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing", true, prod, src, dst);
+        } else {
+          triangle256Bf16(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing", true,
+                          t.divide ? 1.f / t.n : 1.f, src, dst);
+        }
         RESIDUAL_INTO = dst;
         for (auto u : {PairUpdate::TriIn, PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition}) {
           RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;

@@ -4179,3 +4179,93 @@ At 261 tokens without ligand the rescaled Cα RMSD against main
 is 0.092 Å across the five seed 0 samples. The standalone probe
 on the final binary gives 90.53 at 522 versus 90.54 without FP8.
 The separate SwiGLU path with AF3_NR8=0 also recovers to 90.51.
+
+### H100 PCIe, 256-channel triangle multiplication without FP8
+
+The BF16 pair now goes through the Hopper kernels shared with
+ESMFold2. The output kernel computes the gate from the block
+input, removing a half-precision tensor written and reread once
+per direction (69.8 MB of traffic per direction at 261). For
+a padded square, transpose the incoming operands while reading
+the pair and use the same contraction layout in both directions.
+For a flat unpadded grid retain the original GEMM orientations.
+Chai-1 also alternates the pair buffers, preserving the original
+input for the parallel updates and the single track. Two blocks
+return the output to the original address.
+
+The borrowed noResidual atom changes in e24439a3 were tested
+separately. They change Chai-1 seed 0 by 0.010 Å Cα at 261
+without FP8. Across eight 5CAJ + ATP seeds the default-mode
+mean / worst bond RMS error in Å went from 0.04875 / 0.05879
+to 0.04862 / 0.05896 on Chai-1 and 0.05378 / 0.05717 to
+0.05462 / 0.06202 on RoseTTAFold3. They are excluded here.
+
+Profiling this build at 261 tokens, 1,184 calls per stage.
+Measured card rates are 371.6 T half MAC/s, 703.3 T E4M3 MAC/s,
+1.949 / 1.986 TB/s HBM read / write, 78 GB/s L2 per SM across
+114 SMs and 2.07 µs per launch. The input reads a 261² BF16
+pair and stores two 272² BF16 planes per channel. Model the
+contraction as streaming two 264² operands and writing one
+264² product, the output as reading the product and pair and
+writing a pair. Incoming Chai-1 also reads the separate running
+sum. Model these as streaming HBM traffic, ignoring cache hits
+between stages. The weights come from L2 per tile. The input
+has 680 tiles and the output 655, with 512 and 256 KiB of
+weights per tile. Include padded tiles for tensor work. Times
+in µs. Distance uses the largest modeled time.
+
+| Kernel | Tensor | L2 weights | HBM | Chai-1 measured | Distance | Protenix-2 measured | Distance |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| triIn90K | 61.40 | 40.09 | 56.04 | 138.99 | 2.26× | 134.93 | 2.20× |
+| BF16 contraction | 12.68 | — | 54.59 | 72.34 | 1.33× | 69.98 | 1.28× |
+| triOutG90K | 29.57 | 19.31 | 62.30 / 53.35 | 125.80 | 2.02× | 109.71 | 2.06× |
+
+5CAJ A with its deep alignment per chain, 11 passes, 200
+steps, five samples. Chai-1 uses second order and excludes ESM.
+Warm fold times in ms with no FP8, comparing 14e9cdc5 to this
+change in BAAB order. Medians of six timings at 261 and two at
+522 per build. Accuracy compares all five seed 0 sample pairs
+in order, in Å.
+
+| Model | Tokens | Before | After | Mean pLDDT before / after | Cα per chain / assembly |
+|---|---:|---:|---:|---:|---:|
+| Chai-1 | 261 | 2580.15 | 2365.30 | 93.944 / 93.936 | 0.0077 / 0.0077 |
+| Chai-1 | 522 | 7906.65 | 7177.95 | 90.544 / 90.55 | 0.0269 / 0.1126 |
+| Protenix-2 | 261 | 2348.55 | 2161.65 | 94.99 / 94.978 | 0.1701 / 0.1701 |
+| Protenix-2 | 522 | 7595.35 | 6898.15 | 90.814 / 90.652 | 0.5603 / 11.206 |
+
+Repeated chains have weak evidence for the interface. In the
+Protenix-2 dimer, seed 0 sample 0 has ipTM 0.163. The old and
+new assemblies differ from main by 6.69 and 6.55 Å over seed 0
+respectively. The confidence results do not establish assembly
+accuracy. The four-seed 522-token check over all twenty samples
+gave 90.342 on main c55cb2a7, 90.108 on 14e9cdc5 default FP8
+and 90.263 on the BF16 trial with e24439a3. Against main the
+last two differ by 0.289 / 0.104 Å per chain and 5.119 / 1.728
+Å whole. The standalone BF16 build reproduced the trial's top
+seed 0 PDB byte for byte. No change to FP8 here.
+
+5CAJ A + ATP, no FP8, 33 bonds, top prediction per seed,
+seeds 0 through 7.
+
+| Model | Mean bond RMS error Å | Worst Å | Mean pLDDT |
+|---|---:|---:|---:|
+| Chai-1 | 0.04455 → 0.04473 | 0.05480 → 0.05470 | 93.664 → 93.665 |
+| Protenix-2 | 0.04568 → 0.04567 | 0.04891 → 0.05041 | 94.853 → 94.854 |
+
+Chai-1 at 783 tokens on seeds 0 and 1 against the earlier
+no-FP8 reference, ten samples. Mean pLDDT 89.693 → 89.708,
+Cα RMSD 0.043 Å per chain and 1.188 Å overall. One warm
+timing of 15663.9 ms. The standalone 522-token regression
+probe gives 90.55 without FP8 and 90.53 with it.
+
+Separate e24439a3 comparison against 14e9cdc5, same lengths and
+timing counts in ABBA order. Whole folds in ms, RoseTTAFold3
+with 50 steps.
+
+| Model | Tokens | No FP8 | Default |
+|---|---:|---:|---:|
+| Chai-1 | 261 | 2556.60 → 2569.30 | 1641.90 → 1642.70 |
+| Chai-1 | 522 | 7886.25 → 7876.25 | 5081.15 → 5061.10 |
+| RoseTTAFold3 | 261 | 798.80 → 804.50 | 652.30 → 654.70 |
+| RoseTTAFold3 | 522 | 2854.55 → 2857.10 | 2436.00 → 2438.65 |

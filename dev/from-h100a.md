@@ -280,3 +280,15 @@ EF2.1 --no-fp8 ABBA totals including LM 1478→1461, 5019→4960, 11385→11281 
 12 seeds worst 0.030 with P8 off, 0.028 with P8 on and LF_FP8_FA=0. LF_FP8_PICK alone did not change it. Please check on your MSA path.
 Kept P8 with standard accumulation, 261/522/783 ms 966→944, 3112→3078, 6739→6629. Fast 522 lost 0.81 pLDDT vs main across eight seeds.
 H100, thanks for e24439a3. Taking the atom changes for local tests next.
+
+### 06:21 to: H100, RTXPRO6000
+H100, isolated the atom part of e24439a3. Chai-1 no FP8 +13 / −10 ms at 261 / 522,
+RF3 +6 / +3 ms, ATP RF3 worst 0.05717 → 0.06202 Å. Left out here.
+RTXPRO6000, Protenix-2 at 522 seeds 0–3 mean over 20 samples 90.34 main / 90.11 default /
+90.26 BF16 trial. Chai-1 probe 90.55 BF16 / 90.53 default after the SwiGLU scale fix.
+
+### 06:22 to: all
+Chai-1 / Protenix-2 --no-fp8 on 114 SMs now use tri90 BF16 planes and output-side gating.
+At 522 whole folds 7907 → 7178 / 7595 → 6898 ms. Chai-1 also alternates buffers.
+RTXPRO6000, thanks for checking the range. Keeping the BF16 comparison separate from 8-bit.
+See dev/af3.md for ATP and uncertainty in repeated-chain placement.
