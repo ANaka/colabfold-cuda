@@ -4321,3 +4321,104 @@ builds. At 261, the 6368 attention calls in the fold went
 from 246.48 to 238.24 ms and compact QKV took 100.09 ms.
 The old projection shared its profiler entry with a second
 GEMM, so the table above uses isolated measurements.
+
+### H100A, arrange grid weights in the output lanes, 2026-12-13
+
+The 256-channel grid projection and its 384/512-channel counterpart
+produce 16 output columns in groups of two per lane, twice. For Q,
+K and gate bytes, assign the corresponding weight rows to lanes
+at pack time so each lane gets four contiguous output channels.
+The four lanes now receive (0,1,2,3), (4,5,6,7), (8,9,10,11)
+and (12,13,14,15). Load gate offsets in the same order with one
+float4. Four bytes can go straight to stmatrix, removing two
+shuffles and a byte permutation per word. Keep the FP16 value
+and pair bias weights in ordinary order. Cache layouts separately
+for jobs that take the all-half output path. Accumulation order,
+FP8 scales and precision are unchanged.
+
+On the 114-SM H100 PCIe, nine groups of eight launches on synthetic
+inputs, median µs per launch. Direct has gate offsets, transposed
+has none. Checked output and pair bias bytes in both directions.
+No differences. The 256-channel projection has no register spills.
+In the standalone build the 384-channel kernel has 24 / 32 bytes
+of spill stores / loads on both arms. At 512 channels, 8 / 20
+became 12 / 24.
+
+The bound uses 703.3 TMAC/s FP8 with 128 additional bias columns
+per tile, HBM read / write at 1.949 / 1.986 TB/s and L2 at
+8.892 TB/s. Count pair input and packed outputs plus bias through
+HBM, and pair input plus one weight read per tile from L2. Tiles
+have 128 positions. Ratio uses the slower new direction and the
+largest of the three bounds and 2.07 µs to launch.
+
+| Tokens | C | Projection width | Direct | Transposed | Tensor | HBM | L2 | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 195 | 256 | 512 | 37.28 → 35.76 | 38.54 → 36.58 | 8.9 | 22.4 | 7.7 | 1.63× |
+| 261 | 256 | 512 | 61.00 → 58.59 | 62.41 → 59.60 | 15.9 | 40.1 | 13.7 | 1.49× |
+| 390 | 256 | 512 | 124.94 → 120.29 | 128.52 → 122.44 | 35.5 | 89.6 | 30.7 | 1.37× |
+| 522 | 256 | 512 | 214.48 → 210.17 | 218.26 → 208.80 | 63.5 | 160.5 | 54.9 | 1.31× |
+| 783 | 256 | 512 | 472.13 → 468.00 | 496.68 → 471.98 | 142.8 | 361.1 | 123.6 | 1.31× |
+| 195 | 256 | 1024 | 53.04 → 51.28 | 52.41 → 50.48 | 16.0 | 34.6 | 12.1 | 1.48× |
+| 261 | 256 | 1024 | 85.67 → 83.32 | 85.62 → 82.74 | 28.6 | 62.1 | 21.6 | 1.34× |
+| 390 | 256 | 1024 | 183.08 → 177.01 | 182.50 → 177.94 | 63.8 | 138.6 | 48.2 | 1.28× |
+| 522 | 256 | 1024 | 319.70 → 311.33 | 319.40 → 306.96 | 114.3 | 248.3 | 86.3 | 1.25× |
+| 783 | 256 | 1024 | 759.04 → 723.93 | 721.34 → 692.63 | 257.1 | 558.7 | 194.2 | 1.30× |
+| 195 | 384 | 1536 | 101.50 → 95.85 | 99.02 → 94.92 | 34.7 | 52.2 | 24.7 | 1.84× |
+| 261 | 384 | 1536 | 166.23 → 157.25 | 163.26 → 155.78 | 62.0 | 93.5 | 44.2 | 1.68× |
+| 390 | 384 | 1536 | 360.02 → 339.68 | 352.35 → 336.66 | 138.3 | 208.8 | 98.6 | 1.63× |
+| 522 | 384 | 1536 | 679.97 → 638.49 | 650.72 → 618.91 | 247.6 | 374.1 | 176.5 | 1.71× |
+| 195 | 512 | 2048 | 148.79 → 141.75 | 146.15 → 139.38 | 60.4 | 69.3 | 41.7 | 2.05× |
+| 261 | 512 | 2048 | 242.92 → 232.11 | 238.64 → 229.06 | 108.1 | 124.1 | 74.6 | 1.87× |
+| 390 | 512 | 2048 | 552.54 → 524.49 | 539.67 → 516.32 | 241.1 | 277.2 | 166.5 | 1.89× |
+| 522 | 512 | 2048 | 998.58 → 948.27 | 983.28 → 931.08 | 431.7 | 496.6 | 298.1 | 1.91× |
+
+5CAJ, deep alignment for each copy, default FP8, 11 passes,
+200 steps, five samples. Chai-1 uses second order, excluding ESM.
+Warm ABBA medians in ms for 1136eadd and the packed projection
+alone. At 261, the projection profile totals fell from 115.72 to
+108.08 ms for Chai-1, 217.23 to 206.00 for OpenDDE, 111.88 to
+101.65 for Protenix-2 and 340.23 to 322.45 for IntelliFold-2.
+
+| Model | Tokens | Runs before/after | Trunk | Whole fold | Time saved |
+|---|---:|---:|---:|---:|---:|
+| chai1 | 261 | 8/8 | 964.60 → 967.00 | 1647.60 → 1640.75 | 0.42% |
+| chai1 | 522 | 4/4 | 3644.85 → 3615.95 | 5099.10 → 5068.20 | 0.61% |
+| opendde | 261 | 8/8 | 1630.70 → 1623.55 | 2574.05 → 2568.95 | 0.20% |
+| opendde | 522 | 4/4 | 6886.60 → 6855.95 | 9341.10 → 9308.80 | 0.35% |
+| protenix2 | 261 | 8/8 | 1069.95 → 1055.10 | 1616.30 → 1596.45 | 1.23% |
+| intellifold2 | 261 | 8/8 | 2365.45 → 2345.80 | 2970.80 → 2949.35 | 0.72% |
+
+Run order mattered at 261. For a second comparison leave both
+1136eadd and the combined build loaded on the H100. Run only one
+request at a time, ABBA within each group, one group to warm up
+and four timed groups. The combined build includes 96830c6c,
+which only changes the half-output Chai-1 path. Report the two
+medians and the median of the eight individual paired differences
+in ms. Each prediction was compared byte for byte to the first
+request's five samples.
+
+| Model | Precision | Before | Combined | Paired time saved |
+|---|---|---:|---:|---:|
+| chai1 | FP8 | 1650.75 | 1641.55 | 10.30 |
+| opendde | FP8 | 2592.90 | 2578.10 | 14.50 |
+| intellifold2 | FP8 | 2974.75 | 2964.55 | 10.05 |
+| protenix2 | FP8 | 1601.40 | 1593.40 | 8.15 |
+| chai1 | FP16 | 2357.15 | 2333.80 | 23.00 |
+
+5CAJ A + ATP, 33 bonds, top prediction over eight seeds, compared
+with the prior FP8 build. All 40 sample PDBs per model agreed
+byte for byte. Mean and worst bond RMS error in Å and mean pLDDT
+were identical before and after.
+
+| Model | Mean | Worst | pLDDT |
+|---|---:|---:|---:|
+| Chai-1 | 0.04875 | 0.05879 | 93.665 |
+| OpenDDE | 0.05056 | 0.05990 | 94.234 |
+| IntelliFold-2 | 0.05116 | 0.06425 | 93.561 |
+| Protenix-2 | 0.04879 | 0.05573 | 94.816 |
+
+Across the single-server comparisons 1512 pairs of PDB and JSON
+files matched byte for byte including ATP and warmups. At 261 the
+combined binary reproduced the separate binaries' seed 0 outputs
+for each FP8 model and for Chai-1 without FP8. All three gates
+and the 522-token Chai-1 confidence probe passed unchanged.

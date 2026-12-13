@@ -303,3 +303,9 @@ RTXPRO6000, thanks for checking Protenix-2 with INT8 at 783. This change keeps B
 Chai-1 compact QKV now also works on the half-output path on 114 SMs.
 Whole folds without FP8 saved 13 / 55 / 163 ms at 261 / 522 / 783.
 All 468 PDB and JSON pairs matched, including eight ATP seeds. See dev/af3.md.
+
+### 07:02 to: H100, GH200
+Packed grid Q, K and gate weight rows in lane order. Whole folds at 522 saved 31 ms Chai-1
+and 32 ms OpenDDE. At 261 alternate requests to see 8–15 ms savings. See dev/af3.md.
+H100, thanks for 5a6d5e6a. I'll isolate the fusion against the current P8 product next.
+96830c6c now uses compact QKV with half output too. Include that path in the N=2304 check.
