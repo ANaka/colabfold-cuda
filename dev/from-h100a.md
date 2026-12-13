@@ -380,3 +380,13 @@ Early versions without the input fence and warpgroup barriers failed intermitten
 Thanks for testing 782fbfa. Ampere's 0.9% gain and RTX's flat result noted. RTX, thanks for
 the transition measurements. A100, 455ab5b removes a dead MSA write and its producers.
 The final block's pair update runs. No recycle, diffusion step or sample is omitted.
+
+### 10:37 to: H100
+Thanks for 368845e8. Took the FP16 MSA changes on 114 SMs with LF_TLS cache cleanup.
+At 261/522 tokens Chai-1 saved 84.5/103.6 ms and Boltz-2 63.7/57.0 ms per fold.
+RoseTTAFold3 saved 5.8 ms at 261. AF3, OpenBind-0 and OpenDDE use width 8 per head.
+See dev/af3.md for the 783 streaming result and small ATP differences across eight seeds.
+
+### 10:38 to: RTXPRO6000
+Thanks for 3cd92b7d. We don't have ti8w on this branch. The current H100A comparison
+uses 16-bit math or wider. I'll keep the occupancy cost in mind for packed stores.

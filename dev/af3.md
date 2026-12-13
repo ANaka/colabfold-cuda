@@ -5005,3 +5005,167 @@ All 988 PDB, JSON and ranking CSV comparisons across the four
 ABBA tests matched their respective first controls byte for
 byte. AF3, EF2, AF2, the C++ pin and both precision probes
 passed without baseline changes.
+
+### H100A, 2026-12-13, FP16 MSA pair-weighted averaging on 114 SMs
+
+Adapted the MSA changes in H100 368845e8 to 311b945f. Kept our
+own token-attention kernel, which was already present. Limited the
+new path to the H100 PCIe shape tested here and used LF_TLS for
+the packed weight cache and its cleanup registration.
+
+The value and gate projections write FP16 directly in head order.
+A group of four alignment rows shares one attention matrix.
+For up to 320 tokens two warpgroups handle 128 output rows at a
+time, then four handle 256 up to 640 tokens. Longer sequences
+stream the values again for each 128-row tile. The output
+projection adds directly to the FP32 MSA. Chai-1 can read the
+original alignment before updating it in place. The intermediates
+use two bytes per element in the chunk budget. The E4M3 path
+retains its own dispatch.
+
+The averaging kernel prefetches the next weight tile and waits
+for outstanding products before reusing a buffer. It uses
+wgmma_wait0 in the inner loop.
+The FP16 gate is rounded after sigmoid and the weighted sum is
+accumulated in FP32 before gating, so this path can change
+coordinates. No INT8 or FP8 operation in the new kernels.
+
+The standalone test af3/test_msapwa90f16.cu compares the packed
+projection and averaging against a scalar reference using a
+sparse value matrix, zero gate logits, exact binary fractions
+and 33 alignment rows. Four repetitions at 16 lengths from 16
+to 1400 matched every element, including 319/320/321 and
+639/640/641. The independent reference uses original channel
+indices and excludes padded positions.
+
+Standalone CUDA event medians in µs over seven timed batches
+of four calls, zero inputs. 371.6 TMAC/s FP16, 1.949/1.986 TB/s
+HBM read/write, L2 reads 78 GB/s per SM across 114 SMs except
+the single-CTA setup pack, launch 2.07 µs. Ratios divide by
+the maximum. Pack counts three FP32 weight matrices read and
+FP16 written, once per weight set. Softmax counts logits and
+mask reads and padded weights written. Arithmetic outside tensor
+cores is excluded. HBM assumes one pass per array. L2 includes
+one weight read per persistent CTA in V/G and output, one
+attention matrix per four alignment rows in PWA, and V reread
+once per 128-row tile for streaming. Count padded tensor work,
+including 64-wide K tiles and whole output tiles in PWA.
+
+| Tokens | Rows | Kernel | Tensor | HBM | L2 | Time | Time / bound |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 261 | 7841 | pack | 0.00 | 0.15 | 2.52 | 51.42 | 20.40× |
+| 261 | 7841 | softmax | 0.00 | 1.79 | 0.49 | 6.42 | 3.10× |
+| 261 | 7841 | V/G | 221.26 | 1447.50 | 61.52 | 1977.14 | 1.37× |
+| 261 | 7841 | PWA | 664.02 | 1725.04 | 557.02 | 2085.51 | 1.21× |
+| 261 | 7841 | output | 110.63 | 1070.24 | 178.02 | 1225.82 | 1.15× |
+| 261 | 7721 | pack | 0.00 | 0.15 | 2.52 | 51.28 | 20.34× |
+| 261 | 7721 | softmax | 0.00 | 1.79 | 0.49 | 6.44 | 3.11× |
+| 261 | 7721 | V/G | 217.87 | 1421.21 | 59.70 | 1911.75 | 1.35× |
+| 261 | 7721 | PWA | 653.86 | 1698.65 | 548.49 | 2358.43 | 1.39× |
+| 261 | 7721 | output | 108.94 | 1053.86 | 175.31 | 1209.46 | 1.15× |
+| 261 | 1024 | pack | 0.00 | 0.15 | 2.52 | 51.25 | 20.33× |
+| 261 | 1024 | softmax | 0.00 | 1.79 | 0.49 | 6.19 | 2.99× |
+| 261 | 1024 | V/G | 28.90 | 188.52 | 9.37 | 256.78 | 1.36× |
+| 261 | 1024 | PWA | 86.69 | 225.88 | 72.73 | 317.67 | 1.41× |
+| 261 | 1024 | output | 14.45 | 139.78 | 24.34 | 170.28 | 1.22× |
+| 261 | 1280 | pack | 0.00 | 0.30 | 5.04 | 99.66 | 19.77× |
+| 261 | 1280 | softmax | 0.00 | 1.79 | 0.49 | 6.38 | 3.08× |
+| 261 | 1280 | V/G | 72.24 | 279.55 | 20.92 | 361.53 | 1.29× |
+| 261 | 1280 | PWA | 108.36 | 282.18 | 90.91 | 359.58 | 1.27× |
+| 261 | 1280 | output | 36.12 | 261.69 | 40.15 | 369.62 | 1.41× |
+| 522 | 7841 | pack | 0.00 | 0.15 | 2.52 | 51.37 | 20.38× |
+| 522 | 7841 | softmax | 0.00 | 6.90 | 1.96 | 12.10 | 1.75× |
+| 522 | 7841 | V/G | 398.26 | 2765.60 | 121.36 | 3920.35 | 1.42× |
+| 522 | 7841 | PWA | 2390.48 | 3319.35 | 1556.67 | 6221.26 | 1.87× |
+| 522 | 7841 | output | 199.13 | 2140.45 | 354.77 | 2516.77 | 1.18× |
+| 783 | 7721 | pack | 0.00 | 0.15 | 2.52 | 51.14 | 20.29× |
+| 783 | 7721 | softmax | 0.00 | 15.32 | 4.41 | 20.26 | 1.32× |
+| 783 | 7721 | V/G | 566.46 | 4008.79 | 175.73 | 5472.34 | 1.37× |
+| 783 | 7721 | PWA | 3966.78 | 4839.62 | 5200.84 | 8448.14 | 1.62× |
+| 783 | 7721 | output | 283.23 | 3161.54 | 523.41 | 3592.57 | 1.14× |
+
+The 1280-row case uses synthetic 128-channel MSA input. All
+three affected models here use 64 channels and 8 heads of
+width 32. AF3, OpenBind-0 and OpenDDE use width 8 per head
+and serve as controls.
+
+CUPTI totals in ms on served jobs after warmup. At 261 and
+522 Chai-1 takes 2536 and 7485 µs per averaging call, 1.47×
+and 2.26× the bounds above. At 783 Boltz-2 takes 11571 µs,
+2.22× the streaming bound.
+
+| Model | Tokens | Calls each | V/G | PWA | Output |
+|---|---:|---:|---:|---:|---:|
+| chai1 | 261 | 33 | 66.53 | 83.68 | 40.84 |
+| chai1 | 522 | 33 | 138.92 | 247.01 | 86.46 |
+| boltz2 | 261 | 44 | 84.35 | 108.89 | 53.45 |
+| boltz2 | 783 | 44 | 262.81 | 509.11 | 165.52 |
+| rosettafold3 | 261 | 33 | 7.43 | 11.15 | 5.31 |
+
+Two resident servers, 311b945f → candidate, --no-fp8,
+5CAJ A with deep alignment repeated for longer lengths,
+seed 0, 11 passes and five samples. 200 steps except 50 for
+RoseTTAFold3. Chai-1 uses second order and excludes ESM-2.
+Discard one ABBA warmup and time three ABBA blocks at 261,
+two at 522 and one at 783. Each arm reproduced its own
+warmup PDB and JSON files byte for byte. Paired savings
+are medians of differences by occurrence within each arm.
+The 783 timing has only two pairs.
+
+| Model | Tokens | Trunk ms | Whole ms | Paired saving ms | Faster pairs |
+|---|---:|---:|---:|---:|---:|
+| chai1 | 261 | 1434.20 → 1353.30 | 2265.45 → 2180.20 | 84.50 | 6 / 6 |
+| boltz2 | 261 | 1119.05 → 1055.85 | 1809.55 → 1745.30 | 63.70 | 6 / 6 |
+| af3 | 261 | 507.15 → 507.30 | 1133.05 → 1133.45 | 1.60 | 3 / 6 |
+| rosettafold3 | 261 | 548.10 → 543.00 | 733.05 → 727.30 | 5.80 | 6 / 6 |
+| openbind0 | 261 | 510.05 → 509.75 | 1137.55 → 1139.00 | -1.50 | 2 / 6 |
+| opendde | 261 | 2307.40 → 2306.75 | 3414.25 → 3413.35 | 0.95 | 4 / 6 |
+| chai1 | 522 | 5279.65 → 5173.35 | 6968.15 → 6864.60 | 103.55 | 4 / 4 |
+| boltz2 | 522 | 3777.20 → 3723.40 | 5162.30 → 5104.80 | 57.00 | 4 / 4 |
+| boltz2 | 783 | 8952.55 → 8842.15 | 11270.20 → 11162.10 | 108.10 | 2 / 2 |
+
+Five-sample means. The first two metrics list main c55cb2a7,
+311b945f and candidate in that order. Crystal Cα RMSD uses the
+first chain against 5CAJ A. The last two columns compare the
+candidate to each reference by fitting each chain separately
+and by fitting the entire structure. All RMSDs in Å. Repeated
+chains test scaling and give limited evidence about interfaces.
+
+| Model | Tokens | pLDDT | Crystal RMSD | vs main chain / whole | vs 311b945f chain / whole |
+|---|---:|---|---|---|---|
+| chai1 | 261 | 93.942 / 93.936 / 93.934 | 1.7114 / 1.7118 / 1.7126 | 0.0085 / 0.0085 | 0.0085 / 0.0085 |
+| boltz2 | 261 | 95.208 / 95.192 / 95.206 | 1.8091 / 1.8125 / 1.8008 | 0.0401 / 0.0401 | 0.0791 / 0.0791 |
+| af3 | 261 | 95.214 / 95.228 / 95.228 | 1.996 / 1.999 / 1.999 | 0.016 / 0.016 | 0.0 / 0.0 |
+| rosettafold3 | 261 | 87.422 / 87.452 / 87.442 | 1.7898 / 1.7924 / 1.7907 | 0.011 / 0.011 | 0.0142 / 0.0142 |
+| openbind0 | 261 | 91.622 / 91.646 / 91.646 | 1.9796 / 1.9773 / 1.9773 | 0.0077 / 0.0077 | 0.0 / 0.0 |
+| opendde | 261 | 96.35 / 96.348 / 96.348 | 1.926 / 1.9235 / 1.9235 | 0.0114 / 0.0114 | 0.0 / 0.0 |
+| chai1 | 522 | 90.546 / 90.55 / 90.544 | 1.8518 / 1.8544 / 1.8537 | 0.023 / 0.0714 | 0.0188 / 0.0758 |
+| boltz2 | 522 | 94.058 / 94.048 / 94.044 | 1.6009 / 1.6006 / 1.602 | 0.0378 / 0.1706 | 0.0371 / 0.1398 |
+| boltz2 | 783 | 93.294 / 93.286 / 93.288 | 1.6365 / 1.6411 / 1.6348 | 0.0157 / 0.0763 | 0.0354 / 0.0831 |
+
+5CAJ A plus ATP, 33 bonds, seeds 0–7, 311b945f → candidate.
+Bond RMS errors in Å, top-ranked sample per seed and all
+five samples per seed. The top-ranked mean increased by
+0.00074 Å on RoseTTAFold3 and 0.00003 Å on Chai-1.
+
+| Model | Top mean | Top max | All mean | All max | All pLDDT |
+|---|---:|---:|---:|---:|---:|
+| chai1 | 0.04476 → 0.04479 | 0.05471 → 0.05476 | 0.04299 → 0.04282 | 0.05471 → 0.05476 | 93.62000 → 93.61975 |
+| boltz2 | 0.04790 → 0.04758 | 0.05158 → 0.05103 | 0.04952 → 0.04887 | 0.07850 → 0.05852 | 95.23725 → 95.24475 |
+| af3 | 0.04884 → 0.04884 | 0.05315 → 0.05315 | 0.04776 → 0.04776 | 0.07060 → 0.07060 | 93.94175 → 93.94175 |
+| rosettafold3 | 0.05499 → 0.05573 | 0.06440 → 0.06367 | 0.05984 → 0.06008 | 0.17889 → 0.17679 | 86.51250 → 86.50700 |
+| openbind0 | 0.04931 → 0.04931 | 0.05361 → 0.05361 | 0.04914 → 0.04914 | 0.05978 → 0.05978 | 93.09525 → 93.09525 |
+| opendde | 0.04930 → 0.04930 | 0.05565 → 0.05565 | 0.04730 → 0.04730 | 0.05686 → 0.05686 | 94.35475 → 94.35475 |
+
+The final build reproduced all three affected models' 261-token
+candidate outputs byte for byte. The C++ pin and AF3, EF2 and AF2
+cold and served gates passed with unchanged baselines. OpenDDE
+used both FP16 triangle kernels. The Chai-1 probe at 522 gave
+90.54 without FP8 and 90.53 at default precision.
+
+Additional Chai-1 precision check at 783 tokens, seed 0, five
+samples. Mean pLDDT was 89.688 on main, 89.680 without FP8
+and 89.664 at default precision. Against main the mean Cα RMSD
+was 0.022 Å per chain and 0.198 Å whole without FP8, versus
+0.296 Å and 1.978 Å at default precision. This is a local
+repeated-chain check. The reported external cases remain unavailable.
