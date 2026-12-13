@@ -568,6 +568,9 @@ __global__ void gatedAddAdaLnWarpK(float* act, const float* y, const float* gate
 // in the same precision, and a step's kernels read their slice at these element offsets, which the step's pre-copy writes
 // ([0]: into gNorm - scale / shift; [1]: into gRaw - gates). Zero unless that path runs. AF3_PRE_G=0: the per-step GEMMs.
 __device__ unsigned long long LF_DT_OFF[2];
+struct DtLastRes { const half* y; const half* g; int ld; int period; bool pending; };
+inline LF_TLS DtLastRes DT_LAST_RES{};
+inline LF_TLS bool DT_DEFER_LAST = false;
 inline LF_TLS bool DT_PRE_ON = false;
 inline LF_TLS half *DT_PRE_GN = nullptr, *DT_PRE_GR = nullptr;
 inline void dtCondOffZero() {
@@ -1887,6 +1890,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if (noResidual)
       addGatedStridedK<T><<<blocks(gw), 256, 0, STREAM>>>(at(act, C), at(att, C), at(zLastAtt, ldr),
                                                           ldr, krows, C, n, at(proj, C), at(zLast, ldr));
+    else if (std::is_same_v<T, half> && DT_DEFER_LAST && !tok && C == 768)
+      DT_LAST_RES = { reinterpret_cast<const half*>(proj), reinterpret_cast<const half*>(zLast), (int)ldr, n, true };
     else
       addGatedStridedK<T><<<blocks(gw), 256, 0, STREAM>>>(at(act, C), at(proj, C), at(zLast, ldr),
                                                           ldr, krows, C, n);
@@ -1900,6 +1905,56 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     for (int r = 0; r < mg::WORLD; ++r) { int a, e; sh::rowsOf(n, r, a, e); pa.lo[r] = a; pa.p[r] = (const float*)aS.local; }
     gatherActK<<<blocks((size_t)n * (C / 4)), 256, 0, STREAM>>>(pa, act, n, C);
     mg::fence();                // (no rank rewrites its rows before every other has read them)
+  }
+}
+
+// (opus-55-opt-h100) the decoder's entry in f16: the transformer's last transition residual (deferred here from
+// diffusionTransformer), the output LayerNorm and its f16 rows in one pass - the residual itself is never read again (the
+// f32 LN ran in place over it) - then the token projection as an f16 GEMM in place of TF32 + split-K. AF3_DEC16=0: off
+// (DtLastRes, DT_LAST_RES, DT_DEFER_LAST: beside LF_DT_OFF)
+inline bool dec16On() { static const bool on = !(getenv("AF3_DEC16") && !atoi(getenv("AF3_DEC16"))); return on; }
+template <bool ADD>
+__global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x, const half* __restrict__ y, const half* gate, int ld,
+                                                     int period, size_t rows, const float* __restrict__ scale,
+                                                     const float* __restrict__ offset, half* __restrict__ out) {
+  if (ADD) { const unsigned long long oR = LF_DT_OFF[1]; if (oR) gate += oR; }
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const size_t r = (size_t)blockIdx.x * 8 + warp;
+  if (r >= rows) return;
+  const size_t pr = r % (size_t)period;
+  float4 v[6];
+  float s = 0.f;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const int c = i * 128 + lane * 4;
+    v[i] = *reinterpret_cast<const float4*>(x + r * 768 + c);
+    if (ADD) {
+      const float4 yv = load4(y + r * 768 + c), gv = load4(gate + pr * ld + c);
+      v[i].x += yv.x * sigm(gv.x); v[i].y += yv.y * sigm(gv.y); v[i].z += yv.z * sigm(gv.z); v[i].w += yv.w * sigm(gv.w);
+    }
+    s += (v[i].x + v[i].y) + (v[i].z + v[i].w);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  const float mean = s * (1.f / 768.f);
+  float q = 0.f;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    v[i].x -= mean; v[i].y -= mean; v[i].z -= mean; v[i].w -= mean;
+    q += (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
+  const float inv = rsqrtf(q * (1.f / 768.f) + 1e-5f);
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const int c = i * 128 + lane * 4;
+    const float4 sc = *reinterpret_cast<const float4*>(scale + c);
+    const float4 of = offset ? *reinterpret_cast<const float4*>(offset + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+    __half2 h0 = __floats2half2_rn(v[i].x * inv * sc.x + of.x, v[i].y * inv * sc.y + of.y);
+    __half2 h1 = __floats2half2_rn(v[i].z * inv * sc.z + of.z, v[i].w * inv * sc.w + of.w);
+    uint2 u; u.x = *reinterpret_cast<uint32_t*>(&h0); u.y = *reinterpret_cast<uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(out + r * 768 + c) = u;
   }
 }
 
@@ -2062,14 +2117,15 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
     d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b]));
   return d;
 }
-inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const DecoderCache& d) {
+inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const DecoderCache& d, const half* tokenActH = nullptr) {
   const std::string Dd = "diffusion.decoder";
   AtomShape sh = atomShape();
   int C = d.C;
   size_t atoms = (size_t)sh.tokens * sh.dense, q1 = (size_t)sh.subsets * sh.queries, qRows = q1 * NS;
   Gather t2q = gatherOf("batch.tokenAtomsToQueries"), q2t = gatherOf("batch.queriesToTokenAtoms");
   float* proj = scratch<float>("dec.proj", (size_t)sh.tokens * NS * C);
-  linear<float, float>(tokenAct, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
+  if (tokenActH) linear<half, float>(tokenActH, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
+  else linear<float, float>(tokenAct, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
   // broadcast to token atoms, gather to queries, add the skip and mask: one pass, nothing between
   float* act = scratch<float>("dec.act", qRows * C);
   // (the diffusion's tokens split: this rank's subsets and their halo only - ATOM_S0/S1)
@@ -2443,18 +2499,31 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
   }
   dtap("transformer.act", act, rp);
+  const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
+  DT_LAST_RES = {}; DT_DEFER_LAST = dec16;
   if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
   else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
+  DT_DEFER_LAST = false;
   DT_PHASE = 0; DT_FORK = false;
   stage("d.transformer");
   dtap("transformer.out", act, rows * perToken);
   float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;
+  half* actH = nullptr;
+  if (dec16) {
+    actH = scratch<half>("dn.actH", rows * perToken);
+    const DtLastRes lr = DT_LAST_RES;
+    if (lr.pending) addLnHalf768K<true><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
+        W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+    else addLnHalf768K<false><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, nullptr, nullptr, 0, 1, rows,
+        W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+    DT_LAST_RES = {};
+  } else
   layerNormSlow(act, actn, rows, perToken, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"));
   if (tok) {
     const int halo = ar.reach * (int)f.dec.blocks.size(), subsets = atomShape().subsets;
     ATOM_S0 = std::max(0, ar.s0 - halo); ATOM_S1 = std::min(subsets, ar.s1 + halo);
   }
-  float* upd = atomDecoder(actn, f.enc, f.dec);
+  float* upd = atomDecoder(actn, f.enc, f.dec, actH);
   ATOM_S0 = ATOM_S1 = 0;
   if (tok) {                     // every rank's tokens' atoms' updates
     mg::Shared& uS = mg::shared("sh.dn.upd", atoms * 3 * 4);

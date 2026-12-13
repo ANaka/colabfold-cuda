@@ -114,3 +114,7 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
 - **goutTrans90K forced at 261** (column grid output + pair transition, past its wave rule): trunk 499 -> 508 ms. Rule right.
 - ncu warm-cache traffic a pair-stack block (MB read/write): gin90 6/49, flash90 46/32, goutg 28/6, tin90 9/34, contraction
   22/24, toutg 25/12, trans90 1/1 - Q/K/V (52 MB) round-trip DRAM, the 50 MB L2 cannot hold a block's working set.
+- **Decoder entry in f16** (kept, AF3_DEC16): the last transformer block's transition residual deferred into one kernel
+  with the output LayerNorm writing f16 (addLnHalf768K), then the token projection as an f16 GEMM - in place of
+  addGatedStridedK + layerNormSlowK (f32, in place) + a TF32 GEMM with split-K. Diffusion 533 -> 530.5 ms; pLDDT 95.38 -> 95.39.
+- -O2 build at 9c6..: total 1068-1071 ms warm (1.32x).

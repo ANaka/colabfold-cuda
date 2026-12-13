@@ -140,3 +140,5 @@ ctLn90K
 lnh90::lnh90K
 aggregateGatherHK
 halveRowsK
+goutTrans90K
+addLnHalf768K
