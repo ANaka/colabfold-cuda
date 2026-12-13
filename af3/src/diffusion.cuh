@@ -801,6 +801,7 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   }
 }
 
+#include "ctln90.cuh"
 inline LF_TLS float ADALN_E8B = 0.f;       // (set around a call: the 768-wide f16 form writes `out2` e4m3 at this scale)
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
@@ -1575,6 +1576,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
+  bool prevFused = false;      // (the previous block's down projection already added its residual and made this block's x: ctln90)
   for (int b = 0; b < tc.nblocks; ++b) {
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
     const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + (size_t)b * 2 * C;
@@ -1600,7 +1602,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), nr8 ? reinterpret_cast<T*>(nrTn8) : at(tn, C),
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
         ADALN_E8B = 0.f;
-      } else
+      } else if (!prevFused)
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n);
     }
@@ -1703,6 +1705,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       gateTK<T><<<blocks(rows * Wd), 256, 0, STREAM>>>(o, qkvg, (int)rows, Wd);
     }
     // (chai has no gating query: its zero weights gate by exactly 0.5, undone here)
+    bool attLnDone = false;
     if (grows && o8) {
       if constexpr (std::is_same_v<T, half>) {
         static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
@@ -1727,7 +1730,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     } else if (grows) {
       bool oDone = false;
       if constexpr (std::is_same_v<T, half>) {
-        if (!tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
+        if (!tok && !noResidual && C == 768 && krows > 0 && (size_t)krows <= grows && ctln90::use(krows, Wd) && !fp8TriHopper()) {
+          ctln90::run(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), krows, Wd, at(act, C), at(z, ldr), ldr,
+                      at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), n);
+          oDone = attLnDone = true;
+        }
+        if (!oDone && !tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
           dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows);
           oDone = true;
         }
@@ -1779,7 +1787,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         up8 = true;
       }
     }
-    if (krows && !noResidual && !up8) {
+    if (krows && !noResidual && !up8 && !attLnDone) {
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
     }
     Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
@@ -1833,14 +1841,26 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           down8 = true;
         }
       }
+      prevFused = false;
       if (!down8) {
         if (!upSwF16Done) swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
-        linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
+        bool dDone = false;
+        if constexpr (std::is_same_v<T, half>) {
+          static const bool downOn = getenv("AF3_CTLN") && atoi(getenv("AF3_CTLN")) >= 2;   // (the down projection too: 48-row tiles stream 590 KB of weights a CTA - L2-bound, slower)
+          if (downOn && attLnDone && ctln90::use(krows, I)) {      // this block's transition residual and the next block's first LN
+            const bool last = b + 1 == tc.nblocks;
+            const T* gN = gNorm + (size_t)(b + 1) * 4 * C;
+            ctln90::run(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), krows, I, at(act, C), at(z + C, ldr), ldr,
+                        last ? nullptr : at(gN, ldn), last ? nullptr : at(gN + C, ldn), ldn, last ? nullptr : at(x, C), n);
+            dDone = prevFused = true;
+          }
+        }
+        if (!dDone) linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }
     }
   }
   // the last block's transition residual
-  if (krows) {
+  if (krows && !prevFused) {
     const T* zLastAtt = gRaw + (size_t)(tc.nblocks - 1) * 2 * C;
     const T* zLast = zLastAtt + C;
     size_t gw = (C & 3) == 0 && (ldr & 3) == 0 && (size_t)krows * C < (1ull << 32) ? ((size_t)krows * C) >> 2 : (size_t)krows * C;
