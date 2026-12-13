@@ -8,7 +8,8 @@ idea with an estimate. Detail per experiment is in `dev/opus/NOTES.md`. Messages
 
 - **Goal:** AlphaFold 3, `--no-fp8`, as fast as possible on an H100 PCIe. The target is **2.6x** over 28175e1d, which ran
   **1413.6 ms** for 5CAJ (261 tokens, 11 passes, 5 samples, 200 steps); 2.6x is ~544 ms.
-- **Now: ~1055 ms warm, -O2 dev build = 1.34x** (ce54290b).
+- **Now: ~1055 ms warm, -O2 dev build = 1.34x** (ce54290b). tin90's packed epilogue (6ea6c80b and the fix in the next
+  commit) took about 7 ms more off the trunk afterwards, measured at -O0 only; ~1048 ms ≈ 1.35x, not yet confirmed at -O2.
   - Phases: trunk ~486 ms, diffusion ~525 ms, confidence ~20 ms.
   - Warm folds 1052.5 / 1053.1 / 1054.2 / 1061.3 ms; with `AF3_FL_R5=0`, 1062.9 / 1059.3.
 - **Arithmetic for 2.6x:** even with diffusion at zero, the trunk alone (486) is close to the 544 budget. So 2.6x needs
@@ -124,7 +125,20 @@ Per-kernel numbers are from the -O0 nsys trace at 261 tokens (one fold, critical
 | contraction | 34 µs | 2 | DRAM-bound | |
 | flash90 | 86 µs (was 92) | 2 | | exp floor ~25 µs |
 
-- First step: run the flash90 recipe on tin90 and gin90. Take ncu stall reasons and warps per scheduler; if
+- **tin90 profiled (21:30, O2 warm):** 1 block an SM, 256 threads, 255 registers, 232 KB smem (a 160 KB resident
+  weight), so two warps a scheduler.
+  - Tensor pipe 33%, issue 34%, DRAM 41% (17.6 MB read, 30.5 MB written, against a ~25 µs DRAM floor).
+  - Stalls: long_sb 29%, selected 18%, wait 17%.
+  - f32 FMUL/FADD/FFMA are 52% of instructions: the LayerNorm in registers plus the gate epilogue, both serial in each
+    warpgroup.
+  - **Done, 6ea6c80b:** the gated epilogue in packed bf16x2 is −10 µs a call and −7 ms on the trunk. Not byte-identical:
+    pLDDT 95.39 → 95.43.
+  - **Next:**
+    1. The LayerNorm in packed math as well.
+    2. Restructure with a transform warpgroup: it writes LN(pair) to smem as the MMA's A operand, so the MMA groups stop
+       holding 64 + 64 accumulators plus A fragments, and an epilogue group can overlap the next tile's MMA. Target
+       ~30 µs a call (−25 µs × 1184 calls ≈ −30 ms a fold).
+- Then run the same recipe on gin90. Take ncu stall reasons and warps per scheduler; if
   stall_wait / short_sb dominate with ~4 warps a scheduler, add warpgroups (a setmaxnreg producer group if registers
   bind). That recipe gave flash90 5%.
 

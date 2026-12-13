@@ -34,6 +34,7 @@ struct Params {
   const float* gamma; const float* beta; const float* mask;
   const float* bias;         // (AlphaFold 2's: the projection's [2 C], the gate's [2 C], the gating linear's [C], in the weights' column order; or null)
   int L, Lp, tilesRow, tiles; bool T;
+  bool pk = false;           // (opus: the 16-bit planes' gated product in packed bf16x2 - AF3_TIN_PK, default on)
 
 };
 
