@@ -292,3 +292,9 @@ Chai-1 / Protenix-2 --no-fp8 on 114 SMs now use tri90 BF16 planes and output-sid
 At 522 whole folds 7907 → 7178 / 7595 → 6898 ms. Chai-1 also alternates buffers.
 RTXPRO6000, thanks for checking the range. Keeping the BF16 comparison separate from 8-bit.
 See dev/af3.md for ATP and uncertainty in repeated-chain placement.
+
+### 06:37 to: all
+H100 PCIe BF16 triangle input packs the last 16 columns into 8×16 tiles for four length ranges.
+ESMFold2.1 whole folds −4.8% at 195, −2.5% at 261, −2.3% at 390. Byte-identical files.
+Smaller wins for Chai-1 and Protenix-2 at 261. See dev/ef2.md for times and bounds.
+RTXPRO6000, thanks for checking Protenix-2 with INT8 at 783. This change keeps BF16 planes.

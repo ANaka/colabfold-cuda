@@ -2159,3 +2159,64 @@ repeated-chain fast model did lose confidence across eight seeds.
 Main averaged 79.22, prior 79.06 and new 78.41, down 0.81 from
 main. This is close to the roughly one-point budget for the
 entire FP8 path. Keep this case in future comparisons.
+
+### H100 PCIe BF16 triangle input on short final tiles
+
+Each persistent CTA normally processes two rows of 64 positions.
+At 261 only five positions in each row of the last tile are real.
+For 193–207, 257–264, 321–335 and 385–399 on 114 SMs, process
+the right edge as eight rows of 16. The TMA input still fills
+128 positions. Each consumer warpgroup writes four consecutive
+rows of 16 in channel-major order, without the body tile's
+shared-memory swizzle. The 8-row rounding covers the full extent
+of the contraction. At 261 the input takes 561 tiles instead of
+680. Tests at 265–271 regressed when the sixth wave returned.
+At 522 the separate kernel test was flat. No change there.
+
+Compared against f0478716 with FP8 disabled. Warm ABBA medians,
+three timings per arm per visit, 21 passes for ESMFold2.1.
+At 261 use 5CAJ A and its deep alignment. At 195 use 1BRS A:D,
+at 390 repeat it twice. At 329 concatenate 5CAJ A and 6MRR A
+as separate chains for the length test. Those three supplementary
+cases use no external MSA. Chai-1 excludes ESM and uses second
+order. Both AF3-port models use 11 passes, 200 steps, five samples.
+
+| Model | Tokens | Before ms | After ms | Time saved |
+|---|---:|---:|---:|---:|
+| ESMFold2.1 | 195 | 830.70 | 791.05 | 4.77% |
+| ESMFold2.1 | 261 | 1484.80 | 1447.55 | 2.51% |
+| ESMFold2.1 | 329 | 1850.75 | 1827.60 | 1.25% |
+| ESMFold2.1 | 390 | 2598.70 | 2538.30 | 2.32% |
+| Chai-1 | 261 | 2363.85 | 2342.80 | 0.89% |
+| Protenix-2 | 261 | 2153.55 | 2137.60 | 0.74% |
+
+The modeled floor in µs for triIn90K uses the maximum of
+371.6 T half MAC/s (703.3 T E4M3 MAC/s, unused here),
+HBM at 1.949 TB/s read and 1.986 TB/s write, L2 at
+78 GB/s per SM over 114 SMs, and a 2.07 µs launch.
+Count four 256×256 projections for each of the 128 positions
+per tile, 512 KiB of weights from L2 per tile, one BF16 pair
+read and two BF16 planes written with rows rounded to 8 and
+columns to 16. Timings are profiler totals divided by calls.
+
+| Model | Tokens | Tensor | L2 | HBM | Old | New | New / floor |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ESMFold2.1 | 195 | 29.35 | 19.16 | 31.44 | 91.79 | 75.26 | 2.39× |
+| ESMFold2.1 | 261 | 50.66 | 33.08 | 54.92 | 144.80 | 131.96 | 2.40× |
+| ESMFold2.1 | 329 | 79.64 | 52.00 | 86.65 | 215.62 | 206.89 | 2.39× |
+| ESMFold2.1 | 390 | 110.61 | 72.23 | 120.80 | 305.00 | 280.05 | 2.32× |
+| Chai-1 | 261 | 50.66 | 33.08 | 54.92 | 139.53 | 127.24 | 2.32× |
+| Protenix-2 | 261 | 50.66 | 33.08 | 54.92 | 134.43 | 124.03 | 2.26× |
+
+Also tried the same narrow layout on the output. It helped
+at 195 (74.87 → 69.64 µs for triOutG90K) but slowed the
+261, 329 and 390 profiles (114.61 → 116.80, 173.36 → 180.09
+and 236.21 → 255.82 µs). With both changes Chai-1 at 261
+went from 2347.55 to 2350.90 ms. Kept only the input change.
+
+All 384 pairs of PDB and JSON files matched byte for byte
+across the two visits per build, including the warmups.
+The separate input microbenchmark also matched in both
+directions with random BF16 inputs and half weights.
+All three port gates passed unchanged. The Chai-1 522 probe
+gave 90.55 without FP8 and 90.53 with it.
