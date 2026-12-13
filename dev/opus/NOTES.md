@@ -161,3 +161,10 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   issue 34%, DRAM 41%; stalls long_sb 29 / selected 18 / wait 17%; FP32 FMUL+FADD+FFMA 52% of instructions (the
   LayerNorm and this epilogue, serial within each warpgroup). Next: the LayerNorm in packed math too, and a structure with a
   transform warpgroup (LN into smem as the A operand) so the MMA groups stop holding 128 accumulators + A fragments.
+- **trans90K (pair transition, MODE 0 16-bit): silu(a) b in packed f16x2** (h + h tanh(h), h = a/2, then x b; AF3_TR_PK,
+  default on): 20.04 -> 18.98 M instructions, ~2-3 us a call (88.8-92.1 -> 85.8-90.3), trunk 490.4 -> 488.6 ms (two pairs);
+  pLDDT 95.43 -> 95.41, pTM 0.9501 -> 0.9499. Smaller than tin90's because trans90 already runs the tensor pipe at 54% (2.25
+  warps a scheduler, 168 registers) with silu(a) under b's product. New tool: dev/opus/opmix.sh <kernel> <bin> <batch>.
+- **2:4 sparse tensor cores (wgmma .sp)**: not tried - no operand in AF3 is 2:4 sparse (dense weights, SwiGLU / SiLU not ReLU,
+  softmax never exactly 0, masks all ones), so it would mean pruning half the weights: a different model. And the kernels
+  are not tensor-bound (tin90 33%, trans90 54% of the pipe).

@@ -42,6 +42,7 @@ struct Params {
   long long rows; int tiles; float eps;
   float inv;                 // W8: 1 / (16 x W1's scale)
   const float* b1; const float* b2;   // (MODE 2: the two biases)
+  bool pk = false;           // (opus: silu(a) b in packed f16x2 - AF3_TR_PK, default on)
 };
 
 #define TR90_DEVI __device__ __forceinline__
@@ -403,15 +404,37 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
       fenceF(a);
       __syncwarp();
       if (lane == 0) { barArrive(wEmpty + s1); if (j > 0) barArrive(wEmpty + (w - 1) % NSLOT); }
+      // (opus: p.pk - silu(a) as h + h tanh(h), h = a / 2, and its product with b in f16x2: two elements an instruction; the
+      // fragment is f16 either way)
       float sl[32];
+      uint32_t sh[16];
+      if (p.pk) {
 #pragma unroll
-      for (int e = 0; e < 32; ++e) sl[e] = silu(a[e]);
+        for (int e = 0; e < 16; ++e) {
+          uint32_t h = packH(0.5f * a[2 * e], 0.5f * a[2 * e + 1]), t;
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
+          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sh[e]) : "r"(h), "r"(t));
+        }
+      } else {
+#pragma unroll
+        for (int e = 0; e < 32; ++e) sl[e] = silu(a[e]);
+      }
       wgWait0();
       fenceF(b);
       __syncwarp();
       if (lane == 0) barArrive(wEmpty + s2);
       // silu * gate as the m64k64 A fragment: k-step s holds hidden columns 16 s .. 16 s + 15 of the slice
       uint32_t hf[4][4];
+      if (p.pk) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            const int e2 = 2 * (2 * s + (r >> 1)) + (r & 1);           // (element pair e2 = elements 2 e2, 2 e2 + 1)
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hf[s][r]) : "r"(sh[e2]), "r"(packH(b[2 * e2], b[2 * e2 + 1])));
+          }
+        }
+      } else
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
         const int c0 = 2 * s, c1 = 2 * s + 1;
@@ -719,7 +742,11 @@ inline bool run(bool pair16, float* x, size_t rows, int Cin, int Iin, const floa
   static LF_TLS bool attr8 = false, attr16 = false, attr32 = false;
   if (!pair16) launch(trans90K<0, true>, attr32, SMEM_F32);
   else if (w8) launch(trans90K<1, false>, attr8, SMEM);
-  else launch(trans90K<0, false>, attr16, SMEM);
+  else {
+    static const bool pk = !(getenv("AF3_TR_PK") && !atoi(getenv("AF3_TR_PK")));
+    p.pk = pk;
+    launch(trans90K<0, false>, attr16, SMEM);
+  }
   return true;
 }
 // C = 64, I = 256, f32 rows (AF3/Boltz-2/Chai-1 MSA transition), weights resident in SMEM
