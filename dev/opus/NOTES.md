@@ -21,3 +21,10 @@ atom FFN/QKV/attention 89, f16CtK 37. Every kernel is at 25-45% of the tensor pi
 Running the diffusion's token transformer only on some steps and adding its cached update on the others: level on
 5CAJ (pLDDT 95.2-95.4, CA RMSD 1.8-2.1 A) when it runs on steps 0 and 60-150 only (diffusion 553 -> 287 ms); reused
 inside steps 60-150 it misfolds (13-16 A). Reverted (4d072f5d).
+
+## Tried and NOT taken: L2-resident triangle attention (row chunks)
+Hypothesis: gin90 writes q/k/v/g (70 MB at 261 tokens) to HBM and flash90 reads it back, so chunks of rows whose qkvg fits
+the 50 MB L2 should cut both. Forced the existing chunk loop (gridAttention, fused AF3 path) to 131 rows (two chunks, 17 MB
+qkvg each): per call flash90 91.6 -> 2 x 51.1 us, gin90 44.9 -> 2 x 29.8, goutg90 31.6 -> 2 x 18.3; trunk 496 -> 530 ms.
+Half the rows in L2 bought nothing - these kernels are not HBM-bound at 261 tokens (latency / pipeline-bound: a smaller
+grid only adds tail). Not kept.
