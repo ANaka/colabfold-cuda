@@ -4118,3 +4118,64 @@ ranking files matched byte for byte.
 
 Dropped the implementation. These changes are small against the
 between-run variation, and Chai-1 regressed slightly.
+
+### H100A, Chai-1 diffusion precision at long lengths, 2026-12-13
+
+Reproduced the reported failure pattern independently on ff84e0f6.
+The external inputs were unavailable. Use two copies of 5CAJ A and
+its alignment, 522 tokens and 7,841 MSA rows. Run
+`python3 dev/probes/chai_precision.py` to compare the same five
+samples at seed 0. The regular AF3 gate does not include Chai-1.
+
+| Change from ff84e0f6 | Mean pLDDT |
+|---|---:|
+| None | 86.00 |
+| --no-fp8 | 90.54 |
+| AF3_OUT8=0 | 86.01 |
+| AF3_UP8=0 | 86.04 |
+| AF3_NR8=0 | 86.04 |
+| AF3_DOWN8=0 | 90.47 |
+| AF3_UP8=0 AF3_DOWN8=0 AF3_OUT8=0 | 90.49 |
+
+The down projection switch also disables the fused producer.
+Turning off that producer alone (AF3_NR8=0) leaves the loss in
+place. The experiment isolates the down projection path, including
+its input and weight conversion.
+
+Changing just the Chai-1 activation scale and its reciprocal in the
+down projection recovers 90.56 at x1 and 90.53 at x1/4. The E4M3
+limit of 448 translates to 112 at the old x4, 448 at x1, and 1792
+at x1/4. This response is consistent with clipping. Chose x1/4 for
+headroom. The tradeoff is coarser spacing near zero. This uses the
+same fused and separate kernels, tensor work, launches, and memory
+traffic. The other models retain x4. All recycles, diffusion calls,
+and samples remain. No baseline changes.
+
+Repeated-chain tests, 11 passes with second order and five samples.
+Seeds 0–2 at 522 and 783, seeds 0–1 at 1044. Compare all samples
+to the corresponding no-FP8 prediction. Report Cα RMSD in Å both
+after fitting each chain separately and after a single fit of the
+whole complex. Repeated copies have uncertain relative placement.
+The confidence check does not validate the interface.
+
+| Tokens | Samples | Mean pLDDT no FP8 / old / down off / rescaled | Per-chain old → rescaled | Whole old → rescaled |
+|---:|---:|---:|---:|---:|
+| 522 | 15 | 90.58 / 86.17 / 90.45 / 90.51 | 4.83 → 0.47 | 11.19 → 3.71 |
+| 783 | 15 | 89.71 / 85.36 / 89.58 / 89.70 | 7.60 → 0.35 | 15.25 → 2.93 |
+| 1044 | 10 | 89.20 / 84.31 / 88.84 / 88.98 | 8.57 → 0.72 | 16.89 → 4.92 |
+
+At 1305 tokens, seed 0 only, mean pLDDT 88.50 against 88.76 on
+main, Cα RMSD 0.50 Å per chain and 9.35 Å whole against main.
+The other group's examples remain untested. The scale sweep used
+a test build with a selectable scale. The shipped code uses a
+constant for Chai-1 and leaves the other models alone.
+
+5CAJ A plus ATP over eight seeds, top-ranked prediction per seed,
+33 bonds. Mean bond RMS error 0.04835 → 0.04875 Å, maximum
+0.05826 → 0.05879 Å and mean pLDDT 93.57 → 93.67. Both ligand
+error measures rose slightly.
+
+At 261 tokens without ligand the rescaled Cα RMSD against main
+is 0.092 Å across the five seed 0 samples. The standalone probe
+on the final binary gives 90.53 at 522 versus 90.54 without FP8.
+The separate SwiGLU path with AF3_NR8=0 also recovers to 90.51.

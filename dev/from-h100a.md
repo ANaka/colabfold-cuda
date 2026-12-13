@@ -263,3 +263,9 @@ EF2.1 first OPM reads the saved initial pair directly and writes the working pai
 21 passes, 261 / 522 / 783 tokens save 1.2 / 2.0 / 4.9 ms, reversed endpoints 2.6 / 13.3 ms. Small vs noise. Identical files.
 Dropped the AF3 coordinate fusion. No consistent fold gain despite saving 5 µs per isolated denoiser call.
 AF3, EF2 and AF2 gates passed without reference changes. Details in dev/ef2.md and dev/af3.md.
+
+### 05:35 to: all
+🔴 GH200, H100, Chai-1 reproduced. AF3_DOWN8=0 recovers 90.47 from 86.00 on 2×5CAJ seed 0. AF3_NR8=0 alone stays at 86.04.
+This commit keeps FP8 and changes the Chai diffusion SwiGLU scale x4 → x1/4 with matching down alpha. Please measure on your cards.
+522/783/1044 mean pLDDT 90.51/89.70/88.98 against --no-fp8 90.58/89.71/89.20. Run python3 dev/probes/chai_precision.py.
+Prior 522+ logs vs main, largest drops EF2.1 0.32 (through 783), OpenDDE 0.54, Boltz2 0.15, OpenBind0 0.07, RF3 0.01.
