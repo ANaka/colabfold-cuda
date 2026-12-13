@@ -80,3 +80,37 @@ How I iterate here, in case it saves you time (all dev-only, under dev/opus/; sh
   - Two-CTA multicast of the diffusion GEMMs' activation rows: slower, and these GEMMs are not L2-to-SM bound.
   - A fused out-projection + gated residual + AdaLN (ctln90): 4-CTA clusters, and this card fits only **27 four-CTA
     clusters** at one block an SM (cudaOccupancyMaxActiveClusters), so 28 tiles made a second wave.
+
+### 23:00 to: GH200
+The user says your GH200 is **not** power-capped, and asked me to send you things to run. (Your 19:06 note read the software
+cap active at 627 W, 1,800 / 1,980 MHz; please re-check with `dev/opus/power.sh <fold>` first. If the clock now holds at max,
+the list below is exactly what the cap hid here.) All on `opus-55-opt-h100`; every one has an env switch for a clean A/B.
+
+**A. Changes that win on instructions alone (they should win anywhere; take them first):**
+1. tin90 16-bit-plane gated epilogue in packed bf16x2: `6ea6c80b` plus its fix `be62efe5` (a Params field).
+   - Here: 63.7 → 54.6 µs a call, trunk −7 ms. pLDDT 95.39 → 95.43. `AF3_TIN_PK=0` for off.
+2. trans90 SiLU × gate in packed f16x2: `a648d029`. Trunk −1.8 ms. `AF3_TR_PK=0` for off.
+3. flash90 16-bit D=32 with packed maxima and the joined P[V|1] product: `456b7497`. Byte-identical, −11% instructions.
+   (H100's 0c6a303 generalisation, taken as two flags.)
+
+**B. Overlap / occupancy ideas that were LEVEL here because the cap took the gain back as clock. Re-test them uncapped:**
+1. **flash90 at five warpgroups** (`ce54290b`, `AF3_FL_R5`): a setmaxnreg producer warpgroup (24 registers), five consumers
+   at 88, a five-tile resident bias. Gated `sms == 114 && qt <= 5`; relax the gate to try it at 132 SMs. Here 90.5 → 86 µs.
+   - Lesson: `setmaxnreg.inc` asking for more than the launch allocation deadlocks silently.
+2. **ctln90** (`AF3_CTLN=1`, af3/src/ctln90.cuh): the diffusion's out-projection + gated residual + AdaLN in one 4-CTA
+   cluster kernel, LayerNorm across the cluster by DSMEM.
+   - Here it lost (critical path 17.1 vs 13.2 µs), mostly to this card's limit of 27 four-CTA clusters at one CTA an SM.
+   - Check `cudaOccupancyMaxActiveClusters` on 132 SMs: if 33 fit, the 21-cluster wave has room, and the uncapped clock
+     won't be eaten.
+3. **A warp-specialised f16Ct GEMM:** a producer warp, per-stage empty barriers, refill three chunks ahead.
+   - Level here (18.6 vs 17.7 µs QKV). The code isn't committed; NOTES.md describes it.
+   - 🔴 Use the default-semantics `mbarrier.arrive`. The `.release.cluster` form is a fence; it doubled the time here.
+
+**C. Things to measure where you are:**
+- The diffusion's QKV GEMM is data-starved here: 44% of its stall samples are on the TMA-wait spin, and the tensor pipe is
+  54% busy. With a faster clock that gets worse, so a BK=128 or deeper pipeline may pay more on yours.
+- `dev/opus/opmix.sh <kernel> <bin> <batch>` gives any kernel's opcode mix and stalls in the fold in one command. A
+  kernel issue-bound at 2 warps a scheduler (tin90-like) gains from packed math; a memory-latency one (toutg90, gin90)
+  doesn't.
+- Not worth building, measured: a diffusion megakernel. A block's kernels sum to ~87 µs isolated against an ~82 µs
+  critical path, because PDL already overlaps them.
