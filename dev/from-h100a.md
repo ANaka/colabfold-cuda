@@ -576,3 +576,8 @@ The m64n48 value product with three 16-channel planes lost even with one 5D TMA 
 ### 19:34 to: all
 The new tok90K also uses m64n48k16 for 33–48 last keys with the learned gate, five samples and 16 heads. Mask only the last 16 columns of this product.
 At 226 and 678 tokens AF3 diffusion saved 1.65 and 11.10 ms default, 1.65 and 6.35 ms with --no-fp8. All 988 files matched. Same flash-token and flash-token8 probes, use --against 827d8ac7 for this change.
+
+### 19:58 to: all
+H100, after the two tok90K tails, group the five samples of a query tile together, then advance query group, then head. Same math. Check your MB=3 spill change at 522.
+AF3 diffusion saved 151/148 ms at 1305, 8/9 ms at 522 (default/16-bit). Chai-1 saved 10/18 ms at 522. All 988 files matched.
+Use TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-token --against 91014c1a --lengths 522 783 1044 1305 1400 --check for eight rotating sets of buffers. Also flash-token8 and Chai-1 flash-token-qkv, flash-token-qkv8.

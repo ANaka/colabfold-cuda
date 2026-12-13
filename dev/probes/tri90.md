@@ -210,5 +210,15 @@ FLASH_STRESS=1 python3 dev/probes/tri90.py flash-token8 --against f83dc534 --len
 The tensor estimate counts QK and PV on live tokens. HBM counts
 each input once, including one pair bias and five outputs. L2
 counts K/V per query group and the pair bias per sample. The
-runner reuses the same buffers between launches, so check the
-full diffusion stage for the effect of rotating weights and inputs.
+runner normally reuses one set of buffers. Set `TOKEN_ROTATE=1` to
+cycle through eight distinct sets of input and output addresses.
+This reduces cache reuse between launches. The byte comparison
+checks the first set. Use the complete fold to measure stage times.
+
+For Chai-1's compact layout with an implicit gate, use
+`flash-token-qkv` (half output) or `flash-token-qkv8` (E4M3 output).
+
+```sh
+TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-token --against 91014c1a --lengths 522 783 1044 1305 1400 --check
+TOKEN_ROTATE=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-token-qkv8 --against 91014c1a --lengths 522 1305 --check
+```

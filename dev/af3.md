@@ -6443,3 +6443,48 @@ All 988 file comparisons matched. At 226 paired diffusion saved
 58,573 launches at 226 and 59,943 at 678 with no 8-bit math.
 The combined build also matched 152 files at 219 and 657 tokens
 in the two modes. C++ pin and AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, diffusion token attention work order, 2026-12-13
+
+The 1,305-token half-output probe took 190 us against floors of
+35.2 us for live tensor arithmetic, 53.6 us for minimum HBM traffic
+and 57.7 us for the estimated L2 traffic. At five samples every
+pair bias tile has five readers. The old work order put the other
+15 heads and many query groups between these reads.
+
+First tried removing a completely padded 64-query warpgroup on
+odd tile counts. With one set of buffers, making the idle group
+only advance the barriers took 195.53 vs 194.25 us. Omitting its
+query and gate loads too took 195.68 vs 194.10. Grouping by query
+took 160.45 vs 187.16 (2.78× the L2 floor). Polling with one lane
+per warp took 164.71 vs 193.66. At 657 and 783 tokens the grouped
+version lost about 3–4%. Moving just the partial group to the end
+took 206.17 vs 194.30 at 1,305. Reordering alone delivered 1.156×
+grouped by query and 1.201× with samples adjacent, so keep the
+barriers, loads and arithmetic unchanged.
+
+The selected work order varies sample fastest, then query group,
+then head. Consumers of the same bias run together and nearby
+queries still use the same head's keys and values. The divisor
+five is constant. With eight rotating sets of buffers, interleaving
+1, 2, 4 and 8 heads gave 1.069/1.054/1.047/1.051× at 522 and
+1.244/1.175/1.248/1.222× at 1,305 in half. Use one head. Restrict
+to five samples and 16 heads on 114 SMs from 385 tokens. At 261
+the pilot was mixed (1.025× half, 0.987× E4M3).
+
+Final rotating probe against 91014c1a, ordinary bias, kernel only.
+The column labels indicate the output type.
+
+| Tokens | AF3 half | AF3 E4M3 | Compact half | Compact E4M3 |
+|---|---:|---:|---:|---:|
+| 448 | 1.015× | 0.990× | 1.031× | 1.025× |
+| 512 | 1.019× | 0.987× | 1.017× | 1.026× |
+| 522 | 1.068× | 1.075× | 1.083× | 1.083× |
+| 783 | 1.088× | 1.071× | 1.076× | 1.073× |
+| 1,044 | 1.072× | 1.082× | 1.111× | 1.103× |
+| 1,305 | 1.199× | 1.188× | 1.210× | 1.208× |
+| 1,400 | 1.294× | 1.236× | 1.290× | 1.305× |
+
+At 1,305 half took 158.39 us (2.75× L2 floor). All 168 comparisons
+matched byte for byte across 21 lengths, both layouts, both output
+types and ordinary or rising bias. See dev/probes/tri90.md.

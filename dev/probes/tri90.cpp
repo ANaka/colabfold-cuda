@@ -97,7 +97,9 @@ int main(int argc, char** argv) {
   const std::string name = argv[1];
   const int n = std::atoi(argv[2]);
   const bool grid = name == "grid" || name == "grid-t";
-  const bool token = name == "flash-token" || name == "flash-token8";
+  const bool compact = name == "flash-token-qkv" || name == "flash-token-qkv8";
+  const bool token8 = name == "flash-token8" || name == "flash-token-qkv8";
+  const bool token = compact || token8 || name == "flash-token";
   const bool wide = name == "flash8-full";
   const bool d64 = name == "flash64" || name == "flash64-gated";
   const bool streamed = name == "flash-stream" || name == "flash-stream-gated";
@@ -183,6 +185,7 @@ int main(int argc, char** argv) {
     outputs.push_back({buffer(bytes, 0), bytes});
     return outputs.back().ptr;
   };
+  constexpr int reps = 8;
   void* param = fusion ? static_cast<void*>(&f) : static_cast<void*>(&a);
   int size = fullFusion ? sizeof(FParams) : fusion ? sizeof(f) : sizeof(a);
 #ifdef FLASH_PROBE
@@ -202,31 +205,39 @@ int main(int argc, char** argv) {
   };
   fl90::Params att{};
 #ifdef TOKEN_PROBE
-  tk90::Params tok{};
+  // Rotating inputs approximate the footprint of successive diffusion blocks.
+  const char* rotate = std::getenv("TOKEN_ROTATE");
+  const int sets = rotate && std::atoi(rotate) ? reps : 1;
+  tk90::Params tokens[reps]{};
   if (token) {
     constexpr unsigned W = 768, samples = 5;
+    const unsigned pitch = W * (compact ? 3 : 4);
     const unsigned stride = (L + 7) / 8 * 8;
-    const auto qkvg = buffer(size_t(samples)*L*8*W, 0x3800);
-    const auto bias = makeBias(16, stride);
-    const Dims dims{4*W,L,samples};
-    tok.mq32 = tiled(qkvg, hf, dims, {32,64,1}, CU_TENSOR_MAP_SWIZZLE_64B);
-    tok.mq = tiled(qkvg, hf, dims, {16,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
-    tok.mg = tiled(qkvg, hf, dims, {48,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    tok.mb = tiled(bias, hf, {stride,L,16}, {64,64,1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    tok.e8 = name == "flash-token8" ? 2.f : 0.f;
-    tok.out = reinterpret_cast<uint16_t*>(output(size_t(samples)*L*W*(tok.e8 ? 1 : 2)));
-    tok.outRowStride = L*W;
-    tok.outPosStride = W;
-    tok.n = n;
-    tok.heads = 16;
-    tok.rows = samples;
-    tok.items = tokenItems;
-    tok.scale = 1.f / std::sqrt(48.f);
-    const auto queryBias = buffer(W * sizeof(float), 0);
-    CK(cuMemsetD32(queryBias, 0x3c000000, W));
-    tok.qBias = reinterpret_cast<const float*>(queryBias);
-    param = &tok;
-    size = sizeof(tok);
+    for (int set = 0; set < sets; ++set) {
+      auto& tok = tokens[set];
+      const auto qkvg = buffer(size_t(samples)*L*2*pitch, 0x3800);
+      const auto bias = makeBias(16, stride);
+      const Dims dims{pitch,L,samples};
+      tok.mq32 = tiled(qkvg, hf, dims, {32,64,1}, CU_TENSOR_MAP_SWIZZLE_64B);
+      tok.mq = tiled(qkvg, hf, dims, {16,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
+      tok.mg = tiled(qkvg, hf, dims, {48,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+      tok.mb = tiled(bias, hf, {stride,L,16}, {64,64,1}, CU_TENSOR_MAP_SWIZZLE_128B);
+      tok.e8 = token8 ? 2.f : 0.f;
+      const size_t bytes = size_t(samples)*L*W*(tok.e8 ? 1 : 2);
+      tok.out = reinterpret_cast<uint16_t*>(set ? buffer(bytes, 0) : output(bytes));
+      tok.outRowStride = L*W;
+      tok.outPosStride = W;
+      tok.n = n;
+      tok.heads = 16;
+      tok.rows = samples;
+      tok.items = tokenItems;
+      tok.scale = 1.f / std::sqrt(48.f);
+      const auto queryBias = buffer(W * sizeof(float), 0);
+      CK(cuMemsetD32(queryBias, 0x3c000000, W));
+      tok.qBias = reinterpret_cast<const float*>(queryBias);
+    }
+    param = tokens;
+    size = sizeof(tokens[0]);
   } else
 #endif
   if (flash) {
@@ -374,7 +385,10 @@ int main(int argc, char** argv) {
   CUevent start, stop;
   CK(cuEventCreate(&start, 0));
   CK(cuEventCreate(&stop, 0));
-  auto launch = [&](Kernel& k) {
+  auto launch = [&](Kernel& k, int index = 0) {
+#ifdef TOKEN_PROBE
+    args[0] = &tokens[index % sets];
+#endif
     if (fusion && !fusion8) {
       if (k.layout != 32 && k.layout != 64) std::exit(1);
       f.tm_w = k.layout == 64 ? map64 : map32;
@@ -389,13 +403,12 @@ int main(int argc, char** argv) {
 #endif
     CK(cuLaunchKernel(k.fn, blocks,1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
   };
-  constexpr int reps = 8;
   for (int r = 0; r <= 10; ++r) {
     for (size_t idx = 0; idx < kernels.size(); ++idx) {
       auto& k = kernels[r % 2 ? idx : kernels.size() - 1 - idx];
       if (fusion || oi) CK(cuMemcpyDtoD(z, original, pairBytes));
       CK(cuEventRecord(start, nullptr));
-      for (int j = 0; j < reps; ++j) launch(k);
+      for (int j = 0; j < reps; ++j) launch(k, j);
       CK(cuEventRecord(stop, nullptr));
       CK(cuEventSynchronize(stop));
       float ms;
@@ -405,6 +418,9 @@ int main(int argc, char** argv) {
   }
   if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, blocks, n - (qt - 1)*64);
   else std::printf("%s n=%d tiles=%d edge=%d", name.c_str(), n, tiles, edge);
+#ifdef TOKEN_PROBE
+  if (sets > 1) std::printf(" buffers=%d", sets);
+#endif
   if (fp8) std::printf(" np=%u pitch=%u", np, pitch);
   // H100 PCIe calibration in dev/ef2.md. Minimum useful HBM traffic,
   // full tiles for tensor work and one weight read per tile from L2.
@@ -419,8 +435,8 @@ int main(int argc, char** argv) {
     const double channels = 5.*n*768;
     const int sets = (qt + tokenR - 1) / tokenR;
     tensor = 2*channels*n/371.6e6;
-    hbm = (8*channels + 32.*n*n)/1.949e6 + channels*(name == "flash-token8" ? 1 : 2)/1.986e6;
-    l2 = (channels*(4+4*sets) + 160.*n*n)/(78000.*sms);
+    hbm = ((compact ? 6 : 8)*channels + 32.*n*n)/1.949e6 + channels*(token8 ? 1 : 2)/1.986e6;
+    l2 = (channels*((compact ? 2 : 4)+4*sets) + 160.*n*n)/(78000.*sms);
   } else if (d64) {
     const double sets = triple ? (qt+2)/3 : qt, channels = double(n)*n*256;
     const int last = (n-1) % 64 < 16 ? 16 : 64;
