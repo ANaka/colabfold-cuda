@@ -2795,3 +2795,42 @@ against main despite 0.204 Å per chain.
 The C++ pin and AF3, EF2 and AF2 cold and served gates passed.
 No reference changes. The 6MRR GOL and SEP control over seeds
 0–7 matched exactly. It exercises the fallback at short length.
+
+### H100A, 2026-12-13, FP16 outgoing update and incoming projection trial
+
+Kept in scratch for further work. The outgoing contraction writes a
+transposed product. A single block updates 128 pairs in BF16 and
+normalizes them in shared memory, writes the residual back, and
+reuses the dead product buffer to transpose the two incoming planes.
+Both projections share a three-slot ring of 32 KiB weights.
+This removes a pair read and launch in each of 1,174 trunk blocks.
+
+Whole-fold median paired cost in ms against 0828a714 on 5CAJ A
+with deep alignment per copy, --no-fp8, 21 passes, one sample.
+This build does not yet support five ESMFold2 samples per call.
+Positive numbers are regressions. All 270 comparisons of PDB
+and confidence files across both trials were exact.
+
+| Tokens | Pairs per trial | Serial projection | Two projections in flight |
+|---:|---:|---:|---:|
+| 261 | 8 | 39.65 | 46.90 |
+| 522 | 6 | 83.30 | 119.75 |
+| 783 | 4 | 259.05 | 333.25 |
+
+CUPTI for the serial version in µs. Count 128 positions per
+tile at 6 × 256² half MACs per position and 371.6 TMAC/s.
+HBM counts two live reads and three writes of 512 bytes each
+at 1.949 and 1.986 TB/s. L2 counts the reads and 768 KiB of
+weights per tile at 78 GB/s per SM over 114 SMs. Launch 2.07 µs.
+
+| Tokens | Tiles | Tensor | HBM | L2 | Time | Time / floor |
+|---:|---:|---:|---:|---:|---:|---:|
+| 261 | 557 | 75.44 | 88.48 | 57.11 | 274.14 | 3.10× |
+| 522 | 2154 | 291.75 | 353.91 | 221.88 | 1029.20 | 2.91× |
+| 783 | 4802 | 650.41 | 796.29 | 495.30 | 2360.27 | 2.96× |
+
+At 522 the old output plus incoming projection cost about
+868 µs. A continuous two-bank schedule crashed ptxas twice.
+Issuing two multiplies per iteration compiled but cost more
+than serial. The next design should address the wait for plane
+stores before prefetching the next product.

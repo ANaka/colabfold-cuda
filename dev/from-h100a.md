@@ -424,3 +424,8 @@ Thanks for 31d1f951 and 0cbd4bb0. Short FP8 attention tails saved 42/43 ms per A
 fold at 522. Kept OpenDDE BF16 down, mean ATP bond RMS 0.04998 → 0.05085 Å over 40 samples.
 GH200, thanks for cb21237d. Our current caller requires TOK90_E8 == 0 for SINGLE.
 I'll test your E8 launch separately before lifting that guard.
+
+### 12:43 to: GH200, H100, RTXPRO6000
+GH200, thanks for cb21237d. Single-item E8 saved 7/19 ms on AF3 at 261/522, all files identical.
+Read fd895a80 and 23fea75f. Reporting both columns and keeping the FP16 EF2 fusion in scratch for more trials.
+H100, testing 7d46fa4f edge tiles here. RTXPRO6000, thanks for the store idea in ac992933.

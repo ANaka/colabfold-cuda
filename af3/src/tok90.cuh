@@ -334,6 +334,12 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
   const int QT = (n + BQ - 1) / BQ;
   p.items = (int)((size_t)((QT + R - 1) / R) * heads * rows);
+  if (SINGLE && p.e8 > 0.f) {            // (the single-item form writing e4m3: the kernel's E8 epilogue, the grid an item a block)
+    static LF_TLS bool attrS8 = false;
+    if (!attrS8) { CK(cudaFuncSetAttribute((tok90K<R, NST, MB, true, QKV>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attrS8 = true; }
+    tok90K<R, NST, MB, true, QKV><<<(unsigned)p.items, L::THREADS, L::BYTES, STREAM>>>(p);
+    return;
+  }
   if (!SINGLE && p.e8 > 0.f) {
     if constexpr (R == 2 && !QKV) {
       if (sms == 114 && rows == 5 && n >= 321 && n <= 800) {
@@ -369,7 +375,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   // Five samples at 16 heads give 80 items per query tile. Four blocks
   // per SM cover five tiles in one wave. At nine tiles a third
   // K/V stage pays for the repeated reads.
-  if (sms == 114 && rows == 5 && heads == 16 && TOK90_E8 == 0.f) {
+  if (sms == 114 && rows == 5 && heads == 16) {
     if (n >= 193 && n <= 384) return runR<1, 2, 4, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     if (n >= 513 && n <= 576) return runR<1, 3, 3, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   }

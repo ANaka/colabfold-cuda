@@ -5439,3 +5439,61 @@ output, so the trace gives no isolated old time.
 
 The C++ pin and AF3, EF2 and AF2 cold and served gates passed
 with unchanged baselines.
+
+### H100A, 2026-12-13, FP8 output for single-item token attention
+
+Adapted GH200 cb21237d to the 114-SM schedule from e5ff1fed.
+Use the same E4M3 conversion at scale 2 and the same arithmetic.
+A block owns one 64-query tile, so the launch grid covers all
+items. At 261, four blocks per SM fit the 400 tiles in one wave.
+At 522, three blocks per SM run nine query tiles per head and
+sample in three waves. Here each query tile loads its own K/V.
+The old 522 grid shared K/V between two tiles per block.
+The FP16 launch and the dispatch outside 193–384 and 513–576
+tokens are unchanged.
+
+Warmed CUPTI time in µs per call. QK and PV count 2 × 80 × 48 × n²
+half MACs at 371.6 TMAC/s. HBM reads Q, K, V, the learned gate
+when present and one copy of the bias at 1.949 TB/s, and writes
+one byte per output at 1.986 TB/s. L2 counts K/V per query tile
+and bias per sample at 78 GB/s per SM. Launch costs 2.07 µs.
+Use the maximum of the four floors. AF3 has 4,800 calls and
+Chai-1 has 6,368 with an implicit gate.
+
+| Model | Tokens | Tensor | HBM | L2 | Time | Time / floor |
+|---|---:|---:|---:|---:|---:|---:|
+| AF3 | 261 | 1.41 | 5.74 | 3.93 | 19.25 → 17.80 | 3.10× |
+| AF3 | 522 | 5.63 | 13.71 | 13.92 | 50.06 → 45.35 | 3.26× |
+| Chai-1 | 261 | 1.41 | 4.71 | 3.71 | 19.81 | 4.21× |
+| Chai-1 | 522 | 5.63 | 11.65 | 13.47 | 49.24 | 3.66× |
+
+Warm ABBA comparisons with 0828a714, 5CAJ A with its deep
+alignment repeated per chain, 11 passes, five samples, 200
+steps except 50 for RoseTTAFold3. Chai-1 uses second order
+and excludes ESM. Times in ms. The final column counts
+byte-identical PDB and confidence file comparisons to the
+first warmup. The paired median can differ from the difference
+of medians. OpenDDE diffusion at 261 was essentially flat.
+The two --no-fp8 rows are unchanged-path controls.
+
+| Model | Tokens and precision | Diffusion | Whole fold | Paired saving | Wins | Files |
+|---|---|---:|---:|---:|---:|---:|
+| af3 | 261 default | 497.75 → 491.00 | 998.60 → 991.55 | 6.95 | 6 / 6 | 270 |
+| af3 | 522 default | 941.55 → 922.75 | 2980.75 → 2961.80 | 19.15 | 6 / 6 | 270 |
+| af3 | 261 --no-fp8 | 574.40 → 576.50 | 1125.55 → 1122.65 | -3.95 | 1 / 4 | 198 |
+| af3 | 522 --no-fp8 | 1068.50 → 1067.25 | 3315.85 → 3315.95 | -1.20 | 2 / 4 | 198 |
+| chai1 | 261 default | 620.30 → 612.60 | 1627.55 → 1620.90 | 8.15 | 4 / 4 | 198 |
+| boltz2 | 261 default | 541.65 → 537.30 | 1422.10 → 1414.95 | 7.55 | 4 / 4 | 198 |
+| openbind0 | 261 default | 494.45 → 490.20 | 993.25 → 989.70 | 3.70 | 4 / 4 | 198 |
+| rosettafold3 | 261 default | 121.85 → 120.45 | 654.10 → 652.55 | 1.20 | 3 / 4 | 198 |
+| opendde | 261 default | 795.45 → 795.30 | 2623.40 → 2618.30 | 4.75 | 3 / 4 | 198 |
+| chai1 | 522 default | 1262.50 → 1246.50 | 5075.70 → 5060.90 | 14.80 | 4 / 4 | 198 |
+
+ATP on aligned 5CAJ A over seeds 0–7, five samples each.
+All 144 PDB and confidence files matched byte for byte. Across
+40 predictions, mean RMS error over 33 ligand bonds was
+0.04835 Å and maximum 0.05507 Å in both builds. Mean pLDDT
+was 93.893. This checks equivalence to the prior schedule.
+No scale or precision change. Saturation was not instrumented.
+The C++ pin check and cold and served AF3, EF2 and AF2 gates
+passed with exit code zero. No references changed.
