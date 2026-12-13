@@ -481,6 +481,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   // then comes back a chunk at a time and is added (the same sum: one more pair-sized tensor not on the card)
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);
+  tri90::ONES_MASK = mask;
   if (p16Conf) {
     PAIR16 = true;
     for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b)
@@ -663,6 +664,7 @@ inline std::vector<Confidence> confidenceHeadBatch(int T, int A, float* zTrunk, 
   __nv_bfloat16* p16 = scratch<__nv_bfloat16>("ef2.p16", P * C);
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);
+  tri90::ONES_MASK = mask;
   const bool hasPaeNorm = M.has("f/confidence/paeNorm/scale");
   size_t paePer = std::max<size_t>(1, std::min(P, ((size_t)64 << 20) / (4 * (size_t)C)));
   float*  paAll      = scratch<float>("cfkeep.paAll", (size_t)NS * A);
@@ -679,8 +681,7 @@ inline std::vector<Confidence> confidenceHeadBatch(int T, int A, float* zTrunk, 
         zTrunk, zCur, xdAll + (size_t)k * A * 3, Idev("distogram_atom_idx"),
         F("confidence/boundaries"), (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), T, C, p16);
     PAIR16 = true;
-    for (int b = 0; b < nConfBlocks; ++b)
-      trunkBlock(reinterpret_cast<float*>(p16), mask, T, C, "confidence/blocks", b);
+    runTrunkBlocks16(reinterpret_cast<float*>(p16), mask, T, C, "confidence/blocks", 0, nConfBlocks);
     PAIR16 = false;
     float* pooled = scratch<float>("cf.pooled", (size_t)T * C);
     float* single = scratch<float>("cf.single", (size_t)T * Cs);

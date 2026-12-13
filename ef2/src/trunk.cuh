@@ -215,7 +215,7 @@ inline int tri90PlaneSize(int L) {
   // (H100 PCIe has 50 MB L2 vs GH200's 60 MB: 272..432 and 624 spill L2 in triOutG90K on 114 SMs and lose 1.5-1.8 ms,
   // while 528 and 688..1008 win -2.1 to -23.5 ms; smCount() >= 120 keeps GH200's full 16-entry table.)
   static const int faster32_gh[] = { 80, 112, 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
-  static const int faster32_h100[] = { 528, 688, 752, 784, 816, 848, 880, 976, 1008 };
+  static const int faster32_h100[] = { 528, 688, 752, 816, 848, 880, 976, 1008 };
   int Lp = (L + 15) / 16 * 16;
   if (lp32 && PAIR16 && fp8TriHopper()) {
     const bool gh = tri90::smCount() >= 120;
@@ -224,6 +224,14 @@ inline int tri90PlaneSize(int L) {
     for (int ti = 0; ti < nt; ++ti) if (tbl[ti] == Lp) { Lp += 16; break; }
   }
   return Lp;
+}
+inline int tri90PlaneLD(int L, int Lp) {
+  static const bool ldAlign = !(getenv("EF2_PLANE_LD") && !atoi(getenv("EF2_PLANE_LD")));
+  if (!ldAlign) return Lp;
+  // Separate 1-byte FP8 plane row stride LD from GEMM dim Lp: 32B-align (<512) and 64B-align (>=512, matching
+  // 64B TMA swizzle) so every row starts on a clean sector boundary without inflating contraction FLOPs.
+  if (Lp == L && (L % 8) == 0) return Lp;
+  return Lp < 512 ? ((Lp + 31) & ~31) : ((Lp + 63) & ~63);
 }
 inline float triangleProductScale(int L) {
   int64_t span = 256;
@@ -281,22 +289,25 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
     // ...its planes e4m3 and the contraction cuBLASLt's FP8 GEMM where the pair is bf16 (fp8TriHopper, af3/src/common.cuh: the one FP8
     // form ahead on this card; both directions in the outgoing layout, the incoming one's pair read transposed)
     if (C == tri90::CZ && tri90::use(L) && PAIR16 && fp8TriHopper()) {
-      uint8_t* a8 = scratch<uint8_t>("ftri.ab90f8", 2 * plane * C); uint8_t* b8 = a8 + plane * C;
-      tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a8, nullptr, L, Lp, !outgoing, true);
-      e8Sat("ef2 trunk: triangle planes", a8, 2 * plane * C, plane, (size_t)Lp, (size_t)L);
 #ifdef LF_EF2_BUILD
       static const bool prod8On = !(getenv("EF2_PROD8") && !atoi(getenv("EF2_PROD8")));
 #else
       static const bool prod8On = getenv("EF2_PROD8") && atoi(getenv("EF2_PROD8"));
 #endif
-      if (prod8On && tri90::outputMode(L) == 3) {
+      const bool useP8 = prod8On && tri90::outputMode(L) == 3;
+      const int ld = useP8 ? tri90PlaneLD(L, Lp) : Lp;
+      const size_t p8 = (size_t)Lp * ld;
+      uint8_t* a8 = scratch<uint8_t>("ftri.ab90f8", 2 * p8 * C); uint8_t* b8 = a8 + p8 * C;
+      tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a8, nullptr, L, Lp, !outgoing, true, ld);
+      e8Sat("ef2 trunk: triangle planes", a8, 2 * p8 * C, p8, (size_t)ld, (size_t)L);
+      if (useP8) {
         const float pScale = triangleProductScale(L);
-        uint8_t* prod8 = scratch<uint8_t>("ftri.prod8", plane * C);
-        if (outgoing) triContractTN8(Lp, plane, C, pScale, a8, b8, prod8);
-        else triContractTN8(Lp, plane, C, pScale, b8, a8, prod8);
-        e8Sat("ef2 trunk: triangle product", prod8, plane * C, plane, (size_t)Lp, (size_t)L);
-        if (!fuseTrans.empty() && tri90::triOutTrans8(prod8, pair, L, Lp, Tn, fuseTrans, pScale)) return true;
-        tri90::triOutGated8(prod8, pair, L, Lp, Tn, pScale);
+        uint8_t* prod8 = scratch<uint8_t>("ftri.prod8", p8 * C);
+        if (outgoing) triContractTN8(Lp, ld, p8, C, pScale, a8, b8, prod8);
+        else triContractTN8(Lp, ld, p8, C, pScale, b8, a8, prod8);
+        e8Sat("ef2 trunk: triangle product", prod8, p8 * C, p8, (size_t)ld, (size_t)L);
+        if (!fuseTrans.empty() && tri90::triOutTrans8(prod8, pair, L, Lp, Tn, fuseTrans, pScale, ld)) return true;
+        tri90::triOutGated8(prod8, pair, L, Lp, Tn, pScale, ld);
         return false;
       }
       TP* prod8 = scratch<TP>("ftri.prod", plane * C);
@@ -717,23 +728,24 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     if (fuseOutIn && prod8On && !triI8 && PAIR16 && bf16Mma() && fp8TriHopper() && !fp8Tensor() &&
         tri90::use(L) && tri90::outputMode(L) == 3 && mask == tri90::ONES_MASK) {
       const int Lp = tri90PlaneSize(L);
-      const size_t plane = (size_t)Lp * Lp;
+      const int ld = tri90PlaneLD(L, Lp);
+      const size_t plane = (size_t)Lp * ld;
       const float pScale = triangleProductScale(L);
       uint8_t* a8 = scratch<uint8_t>("ftri.ab90f8", 2 * plane * C); uint8_t* b8 = a8 + plane * C;
       uint8_t* prod8 = scratch<uint8_t>("ftri.prod8", plane * C);
       const std::string tOut = B + "triangleMultiplicationOutgoing/";
       const std::string tIn  = B + "triangleMultiplicationIncoming/";
       const std::string tTr  = B + "pairTransition/";
-      tri90::triIn(pair, nullptr, tOut, a8, nullptr, L, Lp, false, true);
-      e8Sat("ef2 trunk: triangle planes", a8, 2 * plane * C, plane, (size_t)Lp, (size_t)L);
-      triContractTN8(Lp, plane, C, pScale, b8, a8, prod8);     // swapped (b8,a8) -> Q_out[c][j][i] = P_out[c][i][j]
-      e8Sat("ef2 trunk: triangle product", prod8, plane * C, plane, (size_t)Lp, (size_t)L);
-      tri90::triOutIn8(prod8, pair, a8, L, Lp, tOut, tIn, pScale);
-      e8Sat("ef2 trunk: triangle planes", a8, 2 * plane * C, plane, (size_t)Lp, (size_t)L);
-      triContractTN8(Lp, plane, C, pScale, b8, a8, prod8);     // incoming contraction -> P_in[c][i][j]
-      e8Sat("ef2 trunk: triangle product", prod8, plane * C, plane, (size_t)Lp, (size_t)L);
-      if (!tri90::triOutTrans8(prod8, pair, L, Lp, tIn, tTr, pScale)) {
-        tri90::triOutGated8(prod8, pair, L, Lp, tIn, pScale);
+      tri90::triIn(pair, nullptr, tOut, a8, nullptr, L, Lp, false, true, ld);
+      e8Sat("ef2 trunk: triangle planes", a8, 2 * plane * C, plane, (size_t)ld, (size_t)L);
+      triContractTN8(Lp, ld, plane, C, pScale, b8, a8, prod8);     // swapped (b8,a8) -> Q_out[c][j][i] = P_out[c][i][j]
+      e8Sat("ef2 trunk: triangle product", prod8, plane * C, plane, (size_t)ld, (size_t)L);
+      tri90::triOutIn8(prod8, pair, a8, L, Lp, tOut, tIn, pScale, ld);
+      e8Sat("ef2 trunk: triangle planes", a8, 2 * plane * C, plane, (size_t)ld, (size_t)L);
+      triContractTN8(Lp, ld, plane, C, pScale, b8, a8, prod8);     // incoming contraction -> P_in[c][i][j]
+      e8Sat("ef2 trunk: triangle product", prod8, plane * C, plane, (size_t)ld, (size_t)L);
+      if (!tri90::triOutTrans8(prod8, pair, L, Lp, tIn, tTr, pScale, ld)) {
+        tri90::triOutGated8(prod8, pair, L, Lp, tIn, pScale, ld);
         transition256(pair, (size_t)L * L, C, tTr);
       }
       return;
@@ -934,32 +946,33 @@ inline void runTrunkBlocks16(float* pair, const float* mask, int L, int C, const
       bf16Mma() && fp8TriHopper() && !fp8Tensor() && tri90::use(L) && tri90::outputMode(L) == 3 &&
       mask == tri90::ONES_MASK && !shortPair((size_t)L * L, C)) {
     const int Lp = tri90PlaneSize(L);
-    const size_t plane = (size_t)Lp * Lp;
+    const int ld = tri90PlaneLD(L, Lp);
+    const size_t plane = (size_t)Lp * ld;
     const float pScale = triangleProductScale(L);
     uint8_t* a8 = scratch<uint8_t>("ftri.ab90f8", 2 * plane * C); uint8_t* b8 = a8 + plane * C;
     uint8_t* prod8 = scratch<uint8_t>("ftri.prod8", plane * C);
     auto B = [&](int idx) { return prefix + "/" + std::to_string(idx) + "/"; };
-    tri90::triIn(pair, nullptr, B(from) + "triangleMultiplicationOutgoing/", a8, nullptr, L, Lp, false, true);
-    e8Sat("ef2 trunk: triangle planes", a8, 2 * plane * C, plane, (size_t)Lp, (size_t)L);
+    tri90::triIn(pair, nullptr, B(from) + "triangleMultiplicationOutgoing/", a8, nullptr, L, Lp, false, true, ld);
+    e8Sat("ef2 trunk: triangle planes", a8, 2 * plane * C, plane, (size_t)ld, (size_t)L);
     for (int b = from; b < to; ++b) {
       const std::string tOut = B(b) + "triangleMultiplicationOutgoing/";
       const std::string tIn  = B(b) + "triangleMultiplicationIncoming/";
       const std::string tTr  = B(b) + "pairTransition/";
-      triContractTN8(Lp, plane, C, pScale, b8, a8, prod8);     // swapped (b8,a8) -> Q_out[c][j][i]
-      e8Sat("ef2 trunk: triangle product", prod8, plane * C, plane, (size_t)Lp, (size_t)L);
-      tri90::triOutIn8(prod8, pair, a8, L, Lp, tOut, tIn, pScale);
-      e8Sat("ef2 trunk: triangle planes", a8, 2 * plane * C, plane, (size_t)Lp, (size_t)L);
-      triContractTN8(Lp, plane, C, pScale, b8, a8, prod8);     // incoming contraction -> P_in[c][i][j]
-      e8Sat("ef2 trunk: triangle product", prod8, plane * C, plane, (size_t)Lp, (size_t)L);
+      triContractTN8(Lp, ld, plane, C, pScale, b8, a8, prod8);     // swapped (b8,a8) -> Q_out[c][j][i]
+      e8Sat("ef2 trunk: triangle product", prod8, plane * C, plane, (size_t)ld, (size_t)L);
+      tri90::triOutIn8(prod8, pair, a8, L, Lp, tOut, tIn, pScale, ld);
+      e8Sat("ef2 trunk: triangle planes", a8, 2 * plane * C, plane, (size_t)ld, (size_t)L);
+      triContractTN8(Lp, ld, plane, C, pScale, b8, a8, prod8);     // incoming contraction -> P_in[c][i][j]
+      e8Sat("ef2 trunk: triangle product", prod8, plane * C, plane, (size_t)ld, (size_t)L);
       if (b + 1 < to && tri90::triOutTransIn8(prod8, pair, a8, L, Lp, tIn, tTr,
-                                              B(b + 1) + "triangleMultiplicationOutgoing/", pScale))
+                                              B(b + 1) + "triangleMultiplicationOutgoing/", pScale, ld))
         continue;
-      if (!tri90::triOutTrans8(prod8, pair, L, Lp, tIn, tTr, pScale)) {
-        tri90::triOutGated8(prod8, pair, L, Lp, tIn, pScale);
+      if (!tri90::triOutTrans8(prod8, pair, L, Lp, tIn, tTr, pScale, ld)) {
+        tri90::triOutGated8(prod8, pair, L, Lp, tIn, pScale, ld);
         transition256(pair, (size_t)L * L, C, tTr);
       }
       if (b + 1 < to)
-        tri90::triIn(pair, nullptr, B(b + 1) + "triangleMultiplicationOutgoing/", a8, nullptr, L, Lp, false, true);
+        tri90::triIn(pair, nullptr, B(b + 1) + "triangleMultiplicationOutgoing/", a8, nullptr, L, Lp, false, true, ld);
     }
     return;
   }
