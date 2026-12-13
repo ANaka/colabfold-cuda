@@ -1143,11 +1143,12 @@ inline bool use(int L) {
   return hopper && L >= 64;
 }
 // A 16-column right edge can share one tile across eight short rows.
-// At 265 the 8-row rounding needs a sixth wave again on 114 SMs.
+// Take it whenever packing the last 1..16 columns saves at least one wave on 114 SMs.
 inline bool narrowBf16(int n, int np) {
-  return np > n && (np & 63) == 16 &&
-         ((n > 192 && n < 208) || (n > 256 && n <= 264) ||
-          (n > 320 && n < 336) || (n > 384 && n < 400));
+  if (!(np > n && (np & 63) == 16 && n > 192 && (n & 63) > 0 && (n & 63) <= 16)) return false;
+  const int fullTiles = ((np + 1) / 2) * ((np + 63) / 64);
+  const int edgeTiles = ((n + 7) / 8 * 4) * (n / 64) + (n + 7) / 8;
+  return (edgeTiles + 113) / 114 < (fullTiles + 113) / 114;
 }
 // ab: a's CZ planes then b's (each np * np, channel-major bf16); t2: [np * np][CZ] f16. The contraction reads up to n rounded to 8. The BF16 edge kernel leaves any rows beyond that untouched.
 // transpose: the pair read with its token axes swapped (the planes then hold a[k][i] at [i][k]: the incoming direction contracts in the
@@ -1274,21 +1275,38 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
     triIn90K<false, false, false, false, false, false, InEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, smemOf<false>(), STREAM>>>(e);
     return;
   }
-  if (f8 && !mask && !w8s && skipRows && sms == 114 && n > 192 && n <= 268 &&
-      np > n && (np & 63) == 16 && (n & 63) > 0 && (n & 63) <= 16) {
-    InEdgeParams e{};
-    static_cast<Params&>(e) = p;
-    e.tiles_j = n / BJ;
-    e.body_tiles = ((n + 1) / 2) * e.tiles_j;
-    e.num_tiles = e.body_tiles + (n + 7) / 8;
-    e.tm_t2 = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {CZ, gd.nc, gd.nr}, {sFast, sSlow},
-                    {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
-    e.tm_edge = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {gd.pc, gd.pr, 2 * CZ}, {gd.pc, gd.pc * gd.pr},
-                     {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    static bool attr = false;
-    if (!attr) { smemAttrNamed((triIn90W8K<false, false, InEdgeParams>), smemW8<false>(), "tri90::triIn90W8K<edge>"); attr = true; }
-    triIn90W8K<false, false, InEdgeParams><<<sms, NTHR, smemW8<false>(), STREAM>>>(e);
-    return;
+  // In af3, tri.ab90f8 aliases grid.qkvg via SHARED_SLOT between blocks, so edge tiles must cover
+  // all np columns ((np & 63) == 16). In ef2, ftri.ab90f8 is dedicated across the trunk loop
+  // (guarded by invalidateZeroPlane()), so trailing zeroed columns stay zero when np > (n/64)*64+16.
+#ifdef LF_EF2_BUILD
+  const bool edgeNpOk = (np >= (n / BJ) * BJ + 16);
+#else
+  const bool edgeNpOk = (np == (n / BJ) * BJ + 16);
+#endif
+  if (f8 && !mask && !w8s && skipRows && sms == 114 && n > 192 && (n + 7) / 8 <= sms &&
+      edgeNpOk && (n & 63) > 0 && (n & 63) <= 16) {
+    const int eTiles = ((n + 1) / 2) * (n / BJ) + (n + 7) / 8;
+    if ((eTiles + sms - 1) / sms < (p.num_tiles + sms - 1) / sms) {
+      InEdgeParams e{};
+      static_cast<Params&>(e) = p;
+      e.tiles_j = n / BJ;
+      e.body_tiles = ((n + 1) / 2) * e.tiles_j;
+      e.num_tiles = eTiles;
+      e.tm_t2 = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {CZ, gd.nc, gd.nr}, {sFast, sSlow},
+                      {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+      e.tm_edge = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {gd.pc, gd.pr, 2 * CZ}, {gd.pc, gd.pc * gd.pr},
+                       {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+      if (n >= 300) {
+        static bool attr2 = false;
+        if (!attr2) { smemAttrNamed((triIn90W8K<false, false, InEdgeParams, true>), smemW8<false>(), "tri90::triIn90W8K<edge,2>"); attr2 = true; }
+        triIn90W8K<false, false, InEdgeParams, true><<<sms, NTHR, smemW8<false>(), STREAM>>>(e);
+      } else {
+        static bool attr = false;
+        if (!attr) { smemAttrNamed((triIn90W8K<false, false, InEdgeParams>), smemW8<false>(), "tri90::triIn90W8K<edge>"); attr = true; }
+        triIn90W8K<false, false, InEdgeParams><<<sms, NTHR, smemW8<false>(), STREAM>>>(e);
+      }
+      return;
+    }
   }
   const unsigned grid = (unsigned)std::min(p.num_tiles, sms);
   auto launch = [&](auto kernel, int smem) {

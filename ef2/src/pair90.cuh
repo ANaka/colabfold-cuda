@@ -622,14 +622,16 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
     fence_proxy_async();
     named_bar_sync(bar, 128);
     float out[128];
-    auto step = [&](bool first) {
+    auto step = [&](int j, bool first) {
       const int s1 = w % T_NSLOT_SR, s2 = (w + 1) % T_NSLOT_SR;
       const uint32_t w1 = sW_u + s1 * T_SLOT, w2 = sW_u + s2 * T_SLOT;
       float ab[64];
+      if (cw || !first) named_bar_sync(3 + cw, 256);
       mbar_wait(wFull + s1, (w / T_NSLOT_SR) & 1);
       wgmma_fence();
       chainSS128_8(ab, dxa, smem_desc(w1));
       wgmma_commit();
+      if (!cw || j + 1 < TIK / BH) asm volatile("bar.arrive %0, 256;" :: "r"(4 - cw) : "memory");
       wgmma_wait0();
       fence_regs(ab);
       __syncwarp();
@@ -668,9 +670,9 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
       for (int s = 0; s < 2; ++s) fence_regs(hf[s]);
       w += 2;
     };
-    step(true);
+    step(0, true);
 #pragma unroll 1
-    for (int j = 1; j < TIK / BH; ++j) step(false);
+    for (int j = 1; j < TIK / BH; ++j) step(j, false);
     wgmma_wait0();
     fence_regs(out);
     __syncwarp();
@@ -1425,9 +1427,9 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     triOutG90K<0, GResidualParams><<<grid, NTHR, G_SMEM, STREAM>>>(r);
     return;
   }
-  // At 195 and 261 this removes a full wave on a 114-SM H100 (H100A 811bcb2).
-  if (edgeOutOn && !dst && !output && sms == 114 &&
-      ((L > 192 && L < 208 && Lp == 208) || (L > 256 && L <= 264 && Lp == 272))) {
+  // Pack 1..16 right-edge columns into 8x16 tiles whenever doing so saves a wave on 114 SMs.
+  if (edgeOutOn && !dst && !output && sms == 114 && L > 192 && rem > 0 && rem <= 16 &&
+      Lp == (L / BJ) * BJ + 16 && edgeWaves < fullWaves) {
     GEdgeParams e = edgeParams();
     static bool attr16 = false;
     if (!attr16) { smemAttrNamed((triOutG90K<0, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<bf16,edge>"); attr16 = true; }
@@ -1940,10 +1942,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         const uint32_t w1 = sW_u + s1 * 32768;
         const uint32_t w2 = s2 ? (sW_u + 65536) : (sX_u + 32768);
         float ab[64];
+        if (cw || !first) named_bar_sync(4 + cw, 256);
         mbar_wait(w1Full + s1, (w1c >> 1) & 1);
         wgmma_fence();
         chainSS128_8(ab, dxa, smem_desc(w1));
         wgmma_commit();
+        if (!cw || j + 1 < TI / BH) asm volatile("bar.arrive %0, 256;" :: "r"(5 - cw) : "memory");
         wgmma_wait0();
         fence_regs(ab);
         __syncwarp();
@@ -2926,10 +2930,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTransIn90K(const __grid_constan
         const uint32_t w1 = sW_u + s1 * 32768;
         const uint32_t w2 = s2 ? (sW_u + 65536) : (sX_u + 32768);
         float ab[64];
+        if (cw || !first) named_bar_sync(4 + cw, 256);
         mbar_wait(w1Full + s1, ph);
         wgmma_fence();
         chainSS128_8(ab, dxa, smem_desc(w1));
         wgmma_commit();
+        if (!cw || j + 1 < TI / BH) asm volatile("bar.arrive %0, 256;" :: "r"(5 - cw) : "memory");
         wgmma_wait0();
         fence_regs(ab);
         __syncwarp();

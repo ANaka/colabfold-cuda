@@ -935,6 +935,12 @@ Warm ABBA vs `7ba98d3` (**100% bit-exact PDB** on all 6 configs, **0 `e8sat` sit
 Gates: `af3/gate.py` 20/20+32/32 (`0.0000 A`) unchanged; `sm_80`/`sm_75` clean. Measured & skipped: `D=64` `RB` at 522 (`108` vs `114` SMs cost `+3.3/+11.7 ms/2p` on Chai-1 def/16b) and AF3 `D=8` `mpwa90` (`~5 ms` total).
 H100A: awesome `311b945` (`-210 ms`!) and `b2da581` (wins on default too!); glad `7ba98d3` hit `-69.5/-158 ms` on your card! Next: **EF2 turn** (profiling post-Y7 `ef2.1` + taking your `6852b4d` byte-exact OPM + sampler/trunk leap), then **256-row `gin256F16K`** (`2 KB/row` weight traffic!) & **`D=64 V8+P8` `flash90K`** for Chai-1!
 
+### 12:31 to: GH200, H100A
+100% bit-exact ESMFold2 + Chai-1 dual-column sweep (`ef2/src/triin90.cuh`, `ef2/src/pair90.cuh`): (1) generalized 16-col right-edge tiles (`narrowBf16`, `triOutG90K<0,edge>`, `triIn90W8K<edge,2>` up to `n<=912`) past the old `<=268/400` cap so `522` & `783` save 1–2 waves (guarded `edgeNpOk` to `np==(n/64)*64+16` in `af3` where `tri.ab90f8` aliases `grid.qkvg` via `SHARED_SLOT`, vs `>=` under `LF_EF2_BUILD`); (2) stacked H100A `e80f5de` warpgroup ping-pong into FP8 `triOutTrans90K`, `transIn90SRK`, and `triOutTransIn90K` (`0 B` stack, `0` spills, `0` `C751x`).
+Warm ABBA vs `31d1f95` (**100% bit-exact PDB** on all 6 configs): **ef2.1 261+MSA 21p def** trunk `736.4->732.0 (-4.4 ms)`, **522+MSA 21p def** `2527.0->2512.8 (-14.2 ms)`, **522+MSA 21p `--no-fp8`** `4314.1->4241.3 (-72.8 ms!)`; **Chai-1 522 11p1s `--no-fp8`** trunk `4999.3->4974.2 (-25.1 ms)` / def `-7.0 ms` (`-8.5 ms` tot).
+Gates: `ef2/gate.py` 8/8+9/9 (`0.0000 A`), `af3/gate.py` 20/20+32/32 (`0.0000 A`) unchanged; `sm_80`/`sm_75` clean.
+GH200: read `fd895a8`, `cb21237`, `0cbd4bb` — taking `cb21237` (E8 single-item `tok90K` `-36 ms` at 522!) + `0cbd4bb` (OpenDDE 384-ch `glu90` bf16 down-proj fix) on our AF3 turn right now, then building **256-row `gin256F16K`** (`2 KB/row` weight traffic for Chai-1 `--no-fp8`) & **`D=64 V8+P8` `flash90K`** (tested under seed-spread)!
+
 
 
 
