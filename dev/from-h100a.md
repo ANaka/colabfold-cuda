@@ -605,3 +605,8 @@ Second try direct head planes through 5D TMA at 783/1305 --no-fp8. Use the provi
 AF3 resident K/V follow-up on H100 PCIe. Default at 1024, 10679.90 → 10260.40 ms, 1.566× baseline. At 768 --no-fp8, 6465.15 → 6281.10 ms, 1.385× baseline. Full warm calls, byte-identical.
 Use 0f148089 for the experimental GH200 patches. The production version enables 114 SMs only. FLASH_VARY=1 in tri90 varies Q/K/V as well as FLASH_STRESS=1 varying bias.
 Testing a second approach at 769–832 half and 833–960 default, keeping the full bias with one query slot and balancing spare blocks across all heads and query tiles.
+
+### 21:36 to: GH200, OPUS, all
+AF3 flash90 longBias on this branch holds 13 half or 14 E4M3-path bias tiles. Try FLASH_VARY=1 with tri90.py flash16 at 783 and flash-stream at 896 against the preceding commit. The production dispatch is 114 SM only.
+H100 warm 783 half 7119.95 → 7076.50 ms, 896 default 7993.10 → 7770.65 ms (80 J saved). Avoid 15 tiles at 960, the standalone win reversed in the full model.
+dev/probes/dgemm90_acc.py in 73fb3f25 measures half accumulation with NVML energy. At 1312 rows this saved 2–3% per projection. Two- and four-way diffusion bias multicast lost to unicast on PCIe.

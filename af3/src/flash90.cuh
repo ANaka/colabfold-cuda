@@ -187,7 +187,7 @@ FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
 // D = 32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1) run RB too. SPLIT_TAIL handles odd query-tile counts (QQ = false,
 // e.g. 5CAJ n = 261, qt = 5) with 4-head lockstep + tail-steal so zero padded query tiles are computed.
 // (BT: the resident bias's key tiles a query tile - 8 to 512 tokens; 18 with two stages holds 1,152 tokens' bias, 147 KB)
-template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8, bool NO_GATE = false, bool KEEP_KV = false>
+template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false>
 struct RBLay {
   static constexpr int KV_B = BK * D * 2;
   static constexpr int K_B = K8 ? (BK * D) : KV_B;
@@ -196,6 +196,8 @@ struct RBLay {
   // tile of one row. BT bounds the number of K/V tiles, not bias slots.
   static_assert(!KEEP_KV || (R == 4 && D == 32 && !RB && !QQ && !GATED &&
                              K8 == Q8 && NO_GATE == !K8 && BT == (K8 ? 16 : 12)));
+  static_assert(!LONG_BIAS || (R == 4 && D == 32 && RB && !QQ && !GATED &&
+                               K8 == Q8 && NO_GATE == !K8 && !KEEP_KV));
   static constexpr int TQ = KEEP_KV ? R : QQ ? (R == 3 ? 3 : 2) : 1;
   static constexpr int RR = R / TQ;
   static constexpr int STG = (RB ? 0 : TQ * BIAS_B) + (KEEP_KV ? 0 : RR * KV_ROW);
@@ -203,11 +205,11 @@ struct RBLay {
   static constexpr int G_B = (GATED && K8 && Q8) ? (BQ * D) : KV_B;
   static constexpr int QSTR = (GATED || (!K8 && !NO_GATE)) ? (Q_B + G_B) : Q_B;
   static constexpr int QGB = R * QSTR;
-  static constexpr int QSLOTS = (KEEP_KV || ((RB || TQ == 3) && !K8)) ? 1 : 2;
+  static constexpr int QSLOTS = (LONG_BIAS || KEEP_KV || ((RB || TQ == 3) && !K8)) ? 1 : 2;
   static constexpr int O_ONES = NST * STG + (KEEP_KV ? BT * KV_ROW : 0);
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
-  static constexpr int O_BIASR = O_YS + R * BQ * D * 2;
+  static constexpr int O_BIASR = O_YS + R * BQ * D * (LONG_BIAS && !K8 ? 1 : 2);
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8;
@@ -225,11 +227,11 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
-  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE, KEEP_KV>;
+  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE, KEEP_KV, LONG_BIAS>;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -272,8 +274,32 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   const int tIdx = SPLIT_TAIL ? (grp - Q * p.heads) : 0;
   const int tIt0 = (SPLIT_TAIL && rem > 0) ? (tailTot * tIdx) / rem : 0;
   const int tIt1 = (SPLIT_TAIL && rem > 0) ? (tailTot * (tIdx + 1)) / rem : 0;
+  // Spread complete (query tile, head) sets across the card. The
+  // remaining blocks divide the final rows across all query tiles.
+  // 114 SMs and 52 or 56 pairs give two complete sets. Leave
+  // the spare blocks a little less work because they reload bias.
+  const int pairs = p.heads * QT, sets = LONG_BIAS ? gridDim.x / pairs : 0;
+  const int mainBlocks = sets * pairs, spare = gridDim.x - mainBlocks;
+  const int chunk = LONG_BIAS ? min(RG / sets, (RG * pairs + 2 * spare + int(gridDim.x) - 1) / int(gridDim.x)) : 0;
+  const int left = RG - chunk * sets;
+  const int j = int(blockIdx.x) - mainBlocks;
+  const int lo = LONG_BIAS && spare ? j * left * pairs / spare : 0;
+  const int hi = LONG_BIAS && spare ? (j + 1) * left * pairs / spare : 0;
   auto itemAt = [&](uint32_t kk, int& qt, int& row0, int& h, int& cmb) -> bool {
-    if constexpr (KEEP_KV) {
+    if constexpr (LONG_BIAS) {
+      if (j < 0) {
+        if (kk >= chunk) return false;
+        cmb = blockIdx.x % pairs;
+        row0 = (blockIdx.x / pairs * chunk + kk) * RR;
+      } else {
+        const int it = lo + kk;
+        if (it >= hi) return false;
+        cmb = it / left;
+        row0 = (sets * chunk + it - cmb * left) * RR;
+      }
+      qt = cmb / p.heads; h = cmb % p.heads;
+      return true;
+    } else if constexpr (KEEP_KV) {
       qt = kk;
       row0 = blockIdx.x / 4;
       h = blockIdx.x % 4;
@@ -408,7 +434,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   const uint64_t dOnes = desc128(su(smem + L::O_ONES));
   // the bias tile's rows for ldmatrix: matrix m = lane >> 3 is (rows 8 (m & 1) .., key block m >> 1 of a pair)
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
-  OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * 16 * D;
+  OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * (LONG_BIAS && !K8 ? 8 : 16) * D;
   uint32_t u = 0, k = 0, bPhase = 0;
   int curCmb = -1;
   bool biasIn = false;
@@ -498,7 +524,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 #pragma unroll
     for (int i = 0; i < 4; ++i) l[i] = 0.f;
     constexpr bool join64 = D == 64 && ROW_HEADS;
-    constexpr bool join32 = D == 32 && K8 && Q8 && RB && !QQ && SHORT_K;
+    constexpr bool join32 = D == 32 && K8 && Q8 && RB && !QQ && (SHORT_K || LONG_BIAS);
     // A single P [V | 1] product also works with half Q and K.
     constexpr bool join16 = D == 32 && !K8 && !GATED;
     constexpr bool packedMax = join16 || join64 || join32 || (JOIN_LONG && !RB);
@@ -674,6 +700,26 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     // o / l under the gate, staged in the warp's slice and stored as whole 16-byte pieces
     const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[0];
     const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[2];
+    if constexpr (LONG_BIAS && !K8) {
+      // Stage eight rows per warp at a time. The saved 8 KiB holds
+      // the thirteenth bias tile while all three K/V stages stay live.
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const float inv = side ? inv1 : inv0;
+#pragma unroll
+        for (int et = 0; et < 4; ++et) {
+          const int pos = 4 * et + 2 * side;
+          *reinterpret_cast<half2*>(Ys + g * D + et * 8 + tig * 2) = __floats2half2_rn(o[pos] * inv, o[pos + 1] * inv);
+        }
+        __syncwarp();
+        const int i = q0 + warp * 16 + side * 8 + g;
+        if (live && i < n)
+          *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + h * D + tig * 8) =
+              *reinterpret_cast<const uint4*>(Ys + g * D + tig * 8);
+        __syncwarp();
+      }
+      continue;
+    }
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       const int e = et * 8 + tig * 2;
@@ -770,6 +816,20 @@ inline void streamRows8(const Params& p, int sms) {
   kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
 }
 
+template <bool E8, int LAST>
+inline void longBias(const Params& p, int sms) {
+  constexpr int tiles = E8 ? 14 : 13;
+  using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, tiles, !E8, false, true>;
+  static_assert(Layout::BYTES <= 232448);
+  auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, true, false, LAST < BK, tiles, false, E8, LAST, !E8, false, true>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+    ready = true;
+  }
+  kernel<<<sms, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+}
+
 // Four query tiles per round. Keep the keys and values from the first
 // round in shared memory and stream only the bias for later rounds.
 template <bool E8, int LAST>
@@ -834,6 +894,13 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       if constexpr (std::is_same_v<OT, half>) {
         if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
           const int last = (n - 1) % BK + 1;
+          if (n >= 769 && n <= 832) {
+            if (last <= 16) longBias<false, 16>(p, sms);
+            else if (last <= 32) longBias<false, 32>(p, sms);
+            else if (last <= 48) longBias<false, 48>(p, sms);
+            else longBias<false, BK>(p, sms);
+            continue;
+          }
           if (n >= 705 && n <= 768) {
             if (last <= 16) keepKV<false, 16>(p);
             else if (last <= 32) keepKV<false, 32>(p);
@@ -891,6 +958,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             }
             if (sms == 114 && heads == 4 && n > 13 * BK && n <= 1400) {
               const int last = (n - 1) % BK + 1;
+              if (n >= 833 && n <= 896) {
+                if (last <= 16) longBias<true, 16>(p, sms);
+                else if (last <= 32) longBias<true, 32>(p, sms);
+                else longBias<true, BK>(p, sms);
+                continue;
+              }
               if (n >= 961 && n <= 1024) {
                 if (last <= 16) keepKV<true, 16>(p);
                 else if (last <= 32) keepKV<true, 32>(p);

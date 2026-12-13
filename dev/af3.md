@@ -6689,3 +6689,123 @@ both uniform and rising bias with constant and varied Q/K/V.
 All three sm_90a cubins extracted from the final AF3 build with
 cuobjdump matched the timed build by SHA-256, including all 73
 flash90K specializations.
+
+### H100 PCIe, five query tiles in one diffusion attention block, 2026-12-13
+
+OPUS measured 34% of sampled stalls spinning on TMA in 261-token
+diffusion attention. Tried one block per sample and head with five
+consumer warpgroups. Each K/V tile is read once per block. The
+five groups have independent biases, queries, gates and outputs.
+This launches 80 blocks for 114 SMs. The old one-tile schedule
+launches 400 blocks of 160 threads, up to four resident per SM.
+
+With eight rotating input sets and 261 tokens, a producer warp
+and two stages lost 4% (FP8 output 17.61 → 18.36 µs, half
+18.19 → 18.98 µs). At 672 threads the compiler allowed 80
+registers and reported spills and serialized WGMMA. Three stages
+gave 0.940× and 0.935×. Overlapping the next QK with PV reached
+0.968× and 0.971×. Grouping by sample reached parity.
+
+Removed the producer warp, using one consumer lane for loads.
+This freed registers and removed spills. With overlap, FP8 output
+17.55 → 17.58 µs and half 18.03 → 17.88 µs. At 272–320 it
+lost 2–8%. Splitting bias, Q and gate loads among all five
+groups gave 0.933× and 0.930× at 261. Minimum HBM times
+5.7 and 6.2 µs versus 1.4 µs live tensor work, leaving the
+cooperative version at 3.06× and 2.86× the larger bound.
+Keep the one-tile schedule.
+
+### H100 PCIe, balancing long resident bias, 2026-12-13
+
+At 783 tokens the 13th query tile would leave three of four
+consumers idle in the last round of the resident K/V schedule.
+Instead assign a group of four rows to the same head and query
+tile. Keep its bias across row groups. The earlier split-tail
+schedule rounds the grid down to a multiple of the query count,
+which uses only 104 of 114 SMs at 783.
+
+* First keep a prefix of nine bias tiles and stream the rest
+  through three slots. At 783 the probe took 1473.20 µs versus
+  1328.83 µs streaming everything. Four stages left room for
+  four fixed tiles and still lost 10%.
+* Assign complete sets of (query, head) pairs to the first
+  blocks. Distribute the leftover rows across the remaining
+  blocks with one contiguous range per block. This raised
+  the ratio to 0.988× at 783. At 1024, changing head order
+  and giving the spare blocks less work lifted 0.537× to
+  0.964×. At 1044 the E4M3 path was still only 0.647×.
+* Eliminate the streamed portion. In half, one query slot and
+  two rounds of eight output rows per warp leave 104 KiB for
+  13 bias tiles. In E4M3, one query slot alone suffices for
+  15 tiles in the prototype. In both paths K/V still use three stages. Restrict
+  the schedule to 13 tiles in half and 14 with E4M3 Q/K.
+  The other lengths keep their previous dispatch.
+
+At 783 half the standalone time fell from 1412.81 to 1376.99 µs,
+2.88× the 478.5 µs L2 floor. At 896 default it fell from 1846.09
+to 1768.43 µs, 3.54× the 499.1 µs L2 floor. Varied Q/K/V with two
+bias patterns yielded 48 byte matches across 24 lengths. At 960
+the prototype won 1.04× in isolation but lost in two warm ABBA
+groups (9391.90 → 9496.15 ms). Keep streaming there.
+
+### Warm AF3 totals on the 350 W H100 PCIe
+
+5CAJ-A with its MSA, repeated three times at 261 or four times
+at 224 or 240 aligned columns. One complex, 11 passes, 200 steps,
+five samples, seed 0. Baseline is the median of three warm calls
+at 28175e1d default. Each comparison discards a cold call from
+both servers then uses one warm ABBA group. Times in ms.
+
+| Tokens | Baseline | Default before → after | 16-bit before → after |
+|---|---:|---:|---:|
+| 783 | 9458.90 | 6287.65 → 6290.45 | 7119.95 → 7076.50 |
+| 896 | 12057.80 | 7993.10 → 7770.65 | 9070.50 → 9044.05 |
+| 960 | 14006.60 | 9404.75 → 9402.65 | 10478.05 → 10482.30 |
+
+At 783 only half changed and at 896 only default changed. NVML
+board energy from request submission to completion averaged
+2480.48 → 2459.06 J and 2781.14 → 2701.33 J respectively.
+These are two warm observations per arm. Treat small differences
+on unchanged paths as run variation.
+All six runs matched the prior binary byte for byte on PDB, JSON
+and CSV outputs. The three --no-fp8 traces resolved all kernels
+and found zero launches with narrow arithmetic.
+
+### Hopper diffusion experiments on the same board
+
+* Share token bias across the first four samples with cluster
+  multicast. Use remote barriers for safe reuse and serve sample
+  five separately. At 261 tokens the ordinary E4M3 path took
+  17.54 µs. Just clustering two blocks cost 19.79 µs. Two-way
+  multicast took 21.14 µs, four-way 20.32 µs. Issuing K/V first
+  gave 20.66 and 20.46 µs. Best multicast time was still 3.54×
+  the probe's bandwidth floor. All ten checks at 261 and 320
+  matched byte for byte. Cluster overhead alone erased the gain.
+* For diffusion projections see dev/probes/dgemm90_acc.md.
+  Half accumulation reduced registers, but shared memory still
+  limited occupancy. Cutting pipeline depth to fit two blocks
+  lost throughput. Keep FP32 accumulation.
+* Sparse W2 would require two exact zeros per quartet. Negative
+  SiLU inputs do not guarantee this. For example SiLU(-1) is
+  about -0.269. A static permutation can change lane ownership
+  but cannot enforce the zero count. No live products dropped.
+* Both AF3 denoiseCore and EF2 denoiseAtLevel already use CUDA
+  graph replay after setup. Profile outside the captured region
+  before adding another graph.
+* For tok90K gates, packed tanh plus half FMA gave 0.985–1.008×
+  across both precisions and 261, 390, 522 and 783 tokens. Float FMA
+  after packed tanh gave 0.992–1.005×. Computing all gate pairs
+  immediately after loading gave 0.984–1.007×. At 261 a 17–18 µs
+  kernel still runs about 3× the bandwidth floor. No consistent win.
+* In EF2 transIn90K (1024 hidden, half weights) a BF16 TMA add
+  can replace the residual load, FP32 add and store. On varied
+  synthetic inputs at 261/522/783 this ran at 1.030/1.012/1.021×
+  the original throughput. 234.13 µs at 261 against a tensor
+  floor of 144.4 µs. Moving the storage reuse barrier to the
+  epilogue and removing unused barrier initialization gave
+  1.016/1.010/1.007×. Issuing the reduction in two groups gave
+  1.032/1.014/1.007×.
+  Four groups gave 1.030/1.009/1.009×. All versions rounded
+  the delta before adding, changing 16.8% of BF16 outputs
+  (relative RMS 0.001694, maximum absolute error 0.0078125).
+  These probes have no model accuracy result. No production change.

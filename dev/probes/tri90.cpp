@@ -419,8 +419,12 @@ int main(int argc, char** argv) {
     }
 #ifdef FLASH_PROBE
     if (streamed || grid16) {
-      const int q = k.layout;
+      const int q = std::abs(k.layout);
       if (q != 1 && q != 2 && q != 4) std::exit(1);
+      if (k.layout < 0 && (sms < heads*qt || sms % (heads*qt) == 0)) {
+        std::fprintf(stderr, "Unsupported SM count for long bias schedule\n");
+        std::exit(1);
+      }
       const int rows = 4 / q;
       att.items = ((qt+q-1)/q) * ((n+rows-1)/rows) * heads;
     }
@@ -466,6 +470,21 @@ int main(int argc, char** argv) {
   double hbm = pairBytes * (reads / 1.949e6 + writes / 1.986e6);
   const double weightBytes = (grid ? 544 : oi ? 384 : fusion8 ? 896 : fusion ? 1792 : fp8 ? 256 : 512) * 1024.;
   double l2 = (tiles * weightBytes + reads * pairBytes) / (78000. * 114);
+  // Count one bias map per (block, head, query tile) visited. Spare
+  // blocks can cross more than one such boundary on their final rows.
+  auto biasBytes = [&](int rows) {
+    if (kernels.back().layout >= 0) return double(n)*n*2*heads*((n+rows-1)/rows);
+    const int pairs = heads*qt, sets = sms/pairs, spare = sms%pairs;
+    const int rg = (n+rows-1)/rows;
+    const int chunk = std::min(rg/sets, (rg*pairs+2*spare+sms-1)/sms);
+    const int left = rg - chunk*sets;
+    int maps = sets*pairs;
+    for (int j = 0; j < spare && left; ++j) {
+      const int lo = j*left*pairs/spare, hi = (j+1)*left*pairs/spare;
+      if (hi > lo) maps += (hi-1)/left - lo/left + 1;
+    }
+    return double(maps)*qt*8192;
+  };
   if (token) {
     const double channels = 5.*n*768;
     const int sets = (qt + tokenR - 1) / tokenR;
@@ -487,18 +506,18 @@ int main(int argc, char** argv) {
     const double channels = double(n)*n*128;
     tensor = scores * 72/371.6e6;
     hbm = (channels*6 + double(n)*n*8)/1.949e6 + channels*2/1.986e6;
-    const double bias = n <= 640 ? double(blocks)*qt*8192*(4/rows) : double(n)*n*8*((n+rows-1)/rows);
+    const double bias = n <= 640 ? double(blocks)*qt*8192*(4/rows) : biasBytes(rows);
     l2 = (channels*(2+4*sets) + bias) / (78000.*blocks);
   } else if (streamed) {
     // Report the candidate's geometry. The reference can pair queries.
-    const int q = kernels.back().layout, rows = 4 / q, sets = (qt+q-1)/q;
+    const int q = std::abs(kernels.back().layout), rows = 4 / q, sets = (qt+q-1)/q;
     const int last = (n-1) % 64 + 1;
     const int tail = q == 2 ? 64 : last <= 16 ? 16 : last <= 32 ? 32 : 64;
     const double scores = double((n+rows-1)/rows*rows) * heads * sets*q*64 * ((qt-1)*64+tail);
     const double channels = double(n)*n*32*heads;
     tensor = scores * (32/703.3e6 + 40/371.6e6);
     hbm = (channels*(4+gated) + double(n)*n*2*heads)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
-    l2 = (channels*(1+gated+3*(keep ? 1 : sets)) + double(n)*n*2*heads*((n+rows-1)/rows)) / (78000.*sms);
+    l2 = (channels*(1+gated+3*(keep ? 1 : sets)) + biasBytes(rows)) / (78000.*sms);
   } else if (flash) {
     const double scores = double((n+3)/4*4) * 4 * qt*64 * ((qt-1)*64+(wide ? 64 : 16));
     tensor = scores * (32/703.3e6 + 40/371.6e6);

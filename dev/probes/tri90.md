@@ -260,3 +260,14 @@ For `flash16` and `flash-stream`, set `FLASH_VARY=1` to vary the Q/K/V
 values across rows, heads and tiles. These synthetic bits are finite as
 both half and pairs of E4M3 bytes. Combine with `FLASH_STRESS=1` to
 exercise changing softmax maxima and add `--check` to compare output bytes.
+
+For headers with `longBias`, `flash16` uses resident bias for 769–832
+and `flash-stream` for 833–896. In these ranges the probe counts the
+bias loads made by each block, including changes of query or head on
+blocks handling the last rows. The launch uses all 114 SMs. Check both
+sides of each boundary with
+
+```bash
+FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash16 --against 37ba35e7 --lengths 768 769 783 800 816 832 833 --check
+FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-stream --against 37ba35e7 --lengths 833 848 864 896 897 912 928 960 961 --check
+```
