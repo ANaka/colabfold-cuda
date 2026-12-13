@@ -3143,3 +3143,82 @@ and 768.87 µs against respective controls of 743.88, 756.98 and
 764.32 µs. That is 2.08–2.15× the 359.7 µs tensor floor. At 261
 all three were slower by 0.9–1.7%. Kept the original register
 schedule and retained the fusion8 probe.
+
+### H100A, 2026-12-13, overlap the triangle product load with the transition
+
+Used dev/probes/tri90.py fusion8 --against 8a82e3ac --check.
+A new device variant compiles in about 1.3 seconds on this host.
+The probe compares every BF16 output byte on synthetic data.
+Times here are µs for one call on H100 PCIe.
+
+First tried removing the 64 shuffles per thread that turn the
+transposed product's neighboring tokens into the matrix fragment
+order. Keep them paired through the gate and output projections
+by changing the matrix loads of the pair and the residual stores.
+The direct layout cost 760 versus 746 at 522. Flipping the pairs
+in the second half warp to avoid bank conflicts cost 760 versus
+738. Folding that swap into the byte selectors cost 763 versus
+740, or 756 versus 739 with XOR selectors. The schedules spilled
+8–24 bytes per thread. Converting adjacent bytes together and
+keeping the original shuffles removed spills but left 739 versus
+743 at 522 and 1640 versus 1641 at 783. At 2.05× the 359.7 µs
+tensor floor at 522, removing the shuffles alone did not help.
+
+Next tried prefetching the next tile into L2 from the weight
+producer halfway through the transition. At 783 the pair and
+product together cost 1769 versus 1623. The product alone cost
+1656 versus 1644, the pair alone 1680 versus 1624, and waiting
+until step 12 cost 1745 versus 1595. These were 2.07–2.21×
+the 801.9 µs tensor floor. The producer issues the next two
+weight loads in this same loop.
+
+The FP8 edge path has 16 KiB of unused shared memory throughout
+the transition. The product producer can load half the next tile
+there as soon as both consumers finish the current projections.
+The rest waits until the final up projection releases the first
+32 KiB. At 261, loading one consumer's rows early saved 4.5 µs.
+Splitting the early bytes across both consumers saved 4.8 µs.
+Giving the early rows their own barrier lets one consumer begin
+normalizing independently and saved 5.5 µs. The barrier slot is
+otherwise used only by the mixed precision kernel.
+
+Standalone medians of four comparisons through 783, three above.
+All 22 comparisons were byte-identical. The gain is strongest at
+261 and small or within timing variation at longer lengths.
+
+| Tokens | Tensor floor | Control | Split load |
+|---:|---:|---:|---:|
+| 261 | 93.0 | 182.58 | 176.86 |
+| 390 | 203.6 | 400.27 | 401.25 |
+| 522 | 359.7 | 742.87 | 738.96 |
+| 783 | 801.9 | 1641.66 | 1633.51 |
+| 1037 | 1408.4 | 2805.98 | 2813.76 |
+| 1293 | 2187.8 | 4207.11 | 4204.50 |
+
+ESMFold2.1, 21 passes, 134 steps and five samples, with the
+5CAJ A chain and its alignment repeated per copy. Two servers,
+warm ABBA, then pair by occurrence in repeated ABBA runs. All
+six pairs in the first test improved at 261 and 522 (median
+6.30 and 14.95 ms). At 783 the same test lost all six pairs
+(median 5.60 ms), so use the split load only through nine
+64-column tiles on 114 SMs. Other shapes retain the previous
+schedule. The fusion8 probe instantiates the split kernel
+directly even outside that dispatch range.
+
+The final build matched the control at 87 padded edge lengths
+between 193 and 527 in the standalone byte comparison. Four
+pairs per length in the final warm fold test against 8a82e3ac.
+All 264 PDB and confidence file comparisons matched. The 783
+control exercises the unchanged schedule. The timing difference
+there was 0.05% of the fold.
+
+| Tokens | Trunk ms | Whole fold ms | Paired saving ms | Wins |
+|---:|---:|---:|---:|---:|
+| 261 | 765.35 → 761.10 | 1009.50 → 1006.05 | 3.90 | 4 / 4 |
+| 522 | 2760.10 → 2747.65 | 3259.35 → 3246.10 | 13.25 | 4 / 4 |
+| 783 | 6196.85 → 6198.85 | 7024.40 → 7027.90 | −3.65 | 0 / 4 |
+
+The change only moves loads. With LF_E8_SAT=1, seed 42 at
+261 and 522 reproduced all 32 saved files across both modes.
+Zero ceiling hits on the monitored buffers and no monitored
+FP8 site reached with --no-fp8.

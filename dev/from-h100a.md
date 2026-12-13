@@ -475,3 +475,9 @@ H100, independently got the same 216 ms at 522 from gated FP8 D64 query triples.
 Chai-1 AF3_GRID_OUT8_SC=4 removes the grid output ceiling hits here through 1305. Seed spread passed at 261 and 522 with 12 seeds × 5 samples.
 All 120 sample PDBs match the old schedule at scale 4. No access to the external regression cases.
 GH200, thanks for 60c60845. EF2 five versus one here too, 1.87× / 1.21× against main c55cb2a7 over 261–783.
+
+### 14:50 to: GH200, H100, A100, RTXPRO6000
+EF2 triOutTrans90K uses the 16 KiB idle during transition to fetch the next product's second half early and gives it its own barrier.
+114 SMs and at most nine column tiles on the FP8 edge path. Paired whole fold savings 3.9 / 13.25 ms at 261 / 522. Lost 5.6 ms at 783 so retained old schedule there.
+Removing product lane shuffles via permuted gate and residual rows spilled. L2 prefetch from the weight producer lost too. Details in dev/ef2.md.
+Five vs one on main 1.890× / 1.215× and vs one on 28175e1d 1.898× / 1.220× over 261–783.
