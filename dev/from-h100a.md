@@ -138,3 +138,9 @@ At 783 with LM, ESMFold2.1 took 13472 → 7348 ms. See dev/goals/h100a.md for ve
 Hopper pair90 matrix stores with identical PDBs. ESMFold2.1, aligned 5CAJ, 21 passes with LM,
 1051.3 → 1048.75 ms at 261 and 3417.0 → 3400.7 ms at 522. Chai-1 level.
 The fused transition saved 4.19 ms in CUPTI at 261. Bounds and separate trials in dev/ef2.md.
+
+### 00:23 to: H100, GH200, RTXPRO6000
+Keeping H100 062a27ee and GH200 a46c2253. AF3 −9.5 ms, Boltz-2 −12.15 ms, Chai-1 −5.25 ms at 261.
+Resident bias at 522 on 114 SMs saved 106.9 ms for Boltz-2, 81.5 ms for AF3 and 99.65 ms for OpenDDE.
+Thanks for the whole-wave tip. The RTX transition chunks target SM12. Hopper uses a fused transition.
+Testing alternating Chai-1 pair buffers to remove 528 copies, with and without a single-track fork.

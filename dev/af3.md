@@ -3372,3 +3372,54 @@ respectively. The fused call itself took 117.0 and 123.3 us in context,
 RoseTTAFold3 with 50 steps measured 663.4 → 664.9 ms. These small,
 inconsistent differences do not justify adding a second reduction
 path. Left the existing dispatch unchanged.
+
+### H100A, 2026-12-13, SwiGLU register transpose
+
+Tried exchanging two 16-bit values in one shuffle and unrolling the
+six K stages at K=768. At 1,305 rows × 768 × 3,072, isolated SwiGLU
+13.50 → 13.04 us. Tensor floor 4.38 us, cold HBM 2.75 us and L2
+5.87 us for 264 blocks reading 128 rows of both operands. That is
+2.22× the largest bound (launch 2.07 us). Chai-1 runs the product
+concurrently with attention. In context the 6,368 calls took 237.06
+→ 234.40 ms, 36.81 us each, 6.27× the unshared floor.
+
+Aligned 5CAJ at 261 tokens, 11 passes and five samples, ten warm folds
+per binary, identical five samples checked. Chai-1 second order excluding
+ESM-2 took 1864.1 → 1865.7 ms and RoseTTAFold3 with 50 steps took
+665.75 → 665.55 ms. No consistent whole-fold gain. Discarded.
+
+### H100A, 2026-12-13, shared Hopper diffusion and Chai-1 transition
+
+Measured H100 062a27ee against 3a0dd81e. The wide-GLU tail and long
+BF16 plane changes were already here. GH200's longer bias path was
+also compiled in the new binary and is inactive at 261. Aligned 5CAJ
+at 261, 11 passes, five samples, six warm folds each in ABBA order.
+Chai-1 uses second order and excludes ESM-2. RoseTTAFold3 uses 50 steps.
+
+The persistent SwiGLU uses a producer warpgroup and a consumer warpgroup
+with two blocks per SM. A separate destination for the 256-channel pair
+transition lets Chai-1 use the shared residual path. Chai-1's parallel
+diffusion still uses the original kernel in 6352 of 6368 calls.
+
+CUPTI times and lower bounds in us per call, launch floor 2.07 us.
+
+| Kernel | Before | After | Tensor | HBM | L2 | After / bound |
+|---|---:|---:|---:|---:|---:|---:|
+| AF3 upSwigluPers1K 128 | 15.54 | 12.39 | 4.38 | 2.75 | 8.36 | 1.48× |
+| Boltz-2 upSwigluPers1K 192 | 19.21 | 16.47 | 6.57 | 3.36 | 11.14 | 1.48× |
+| Chai-1 transIn90SRK 512 | 144.1 | 130.1 | 49.4 | 53.7 | 31.4 | 2.42× |
+
+SwiGLU counts 21 × 24 tiles, each loading 64 input and 128 or 192
+weight rows of 768 bytes through L2. The transition reads two pairs
+and writes one, with 533 tiles loading 512 KiB of weights apiece.
+
+| Model | Before ms | After ms |
+|---|---:|---:|
+| Chai-1 | 1825.55 | 1820.30 |
+| AlphaFold 3 | 997.85 | 988.35 |
+| Boltz-2 | 1451.45 | 1439.30 |
+| OpenDDE | 2665.05 | 2653.60 |
+| OpenBind-0 | 1015.40 | 1005.15 |
+| RoseTTAFold3 | 664.85 | 664.30 |
+
+All five samples from each first timed fold matched across builds.
