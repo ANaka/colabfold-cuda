@@ -39,11 +39,13 @@ struct Params {
 };
 
 #if LF_GIN90
+// (opus-55-opt-h100: each product's first k-step is tr90::mmaRS0, D = A B - the 128 accumulator-zeroing MOVs a tile a
+// thread were 9% of the kernel's instructions, and under the power cap instructions are time)
 // one m64n128 product of the fragments against weight rows 128 G .. (k-chunks WCH bytes apart)
 template <int G, int WCH>
 __device__ __forceinline__ void prod(float (&acc)[64], const uint32_t (&fa)[KS][4], uint32_t lo, uint32_t hi) {
-  using tr90::mmaRS;
-  mmaRS<G * 16384>(acc, fa[0], lo, hi); mmaRS<G * 16384 + 32>(acc, fa[1], lo, hi); mmaRS<G * 16384 + 64>(acc, fa[2], lo, hi); mmaRS<G * 16384 + 96>(acc, fa[3], lo, hi);
+  using tr90::mmaRS; using tr90::mmaRS0;
+  mmaRS0<G * 16384>(acc, fa[0], lo, hi); mmaRS<G * 16384 + 32>(acc, fa[1], lo, hi); mmaRS<G * 16384 + 64>(acc, fa[2], lo, hi); mmaRS<G * 16384 + 96>(acc, fa[3], lo, hi);
   mmaRS<WCH + G * 16384>(acc, fa[4], lo, hi); mmaRS<WCH + G * 16384 + 32>(acc, fa[5], lo, hi);
   mmaRS<WCH + G * 16384 + 64>(acc, fa[6], lo, hi); mmaRS<WCH + G * 16384 + 96>(acc, fa[7], lo, hi);
 }
@@ -135,10 +137,7 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ P p) {
       if (jA < p.L) mA = p.mask ? p.mask[p.T ? (size_t)jA * p.L + row : (size_t)row * p.L + jA] : 1.f;
       if (jB < p.L) mB = p.mask ? p.mask[p.T ? (size_t)jB * p.L + row : (size_t)row * p.L + jB] : 1.f;
     }
-    float accP[64], accG[64];
-#pragma unroll
-    for (int e = 0; e < 64; ++e) { accP[e] = 0.f; accG[e] = 0.f; }
-    fenceF(accP); fenceF(accG);
+    float accP[64], accG[64];          // (each product's first step overwrites them: mmaRS0)
     barWait(full + s, (k / NST) & 1);
     // ---- the pair tile ([64 positions][64 channels] twice, swizzled) into the A fragments, then the LayerNorm in registers
     uint32_t fa[KS][4];
@@ -270,9 +269,6 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ P p) {
     wgCommit();
     wgWait0();
     planes(0);
-#pragma unroll
-    for (int e = 0; e < 64; ++e) { accP[e] = 0.f; accG[e] = 0.f; }
-    fenceF(accP); fenceF(accG);
     wgFence();
     prod<1, LY::WCH>(accP, fa, wlo, whi); prod<3, LY::WCH>(accG, fa, wlo, whi);
     wgCommit();
@@ -280,9 +276,6 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ P p) {
     planes(1);
     if constexpr (GATE) {
       // ---- the gating linear, raw (the output kernel takes its sigmoid), staged f16 in the stage once the planes' stores have read it
-#pragma unroll
-      for (int e = 0; e < 64; ++e) accP[e] = 0.f;
-      fenceF(accP);
       wgFence();
       prod<4, LY::WCH>(accP, fa, wlo, whi);
       wgCommit();

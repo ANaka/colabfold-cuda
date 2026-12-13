@@ -216,3 +216,45 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   - Checked: atoms ARE the wgmma M in atomFfn90LnK (mmaSS64 m64n64k16, A = the 64-row activation tile, both groups split
     the hidden N). 96-row tiles: impossible; 128-row: same time as two waves. Only a split of the hidden dimension
     rebalances (~1.5 waves for 2), and it needs the down-projection partials reduced before the next LayerNorm.
+- **QKV GEMM at BK=128** (f16CtSK: two 64-wide k sub-chunks a stage under one barrier, 2 stages x 96 KB): SLOWER,
+  22.3-23.2 us against 17.4-18.5. Its control (the same kernel at SUB=1, ST=4, refilling a stage one chunk earlier, i.e.
+  three stages of lookahead): level, 17.4-18.5. Budget: 112 CTAs x 590 KB = 66 MB through L2 in 18 us = ~3.7 TB/s,
+  near this card's L2 rate at 1.53 GHz; the math alone is ~9 us. This GEMM is L2-fed at its limit. Only less L2 traffic
+  can help, and the 2-CTA multicast (half the weight reads) was level, so the activation side would need it too: a
+  2x2 cluster multicasting both operands. Fourth QKV form tried; the shape is done.
+
+### 00:10 - the user's Hopper-feature audit, read against AF3 16-bit on this H100 PCIe
+1. 2:4 sparse wgmma: the operand must be EXACTLY 2-of-4 zero. silu(a) is small, not zero, below 0, so it means dropping the
+   two smallest of every four hidden values: an approximation (H100A's scan: weights don't fit either, 0.16%). The peak is
+   1,513 TF sparse f16 on PCIe (3,026 is FP8 sparse). Not without changing the model's math.
+2. f16-accumulator wgmma: same dense rate as f32 on H100; the win is registers (64 for tin90's two accumulators), which pays
+   only with a restructure that turns them into more warps - candidate for tin90's 4-warpgroup form (HANDOFF A.2).
+3. TMA multicast: tried on the QKV GEMM (2-CTA weight multicast) - level, as was 2 CTAs an SM and BK=128: L2-fed GEMMs here
+   cap near 3.7 TB/s and multicast halving ONE operand did not move it. tok90's bias across samples: H100A's area.
+4. packed tanh/fma: taken where issue-bound (tin90 6ea6c80b, trans90 a648d029); toutg's was -17% instructions and 0 us,
+   gatedAdd is load-latency-bound (long_sb 47%). Rule: pays only where issue limits.
+5. e5m2: 8-bit only; this is the --no-fp8 path.
+6. TMA reduce-add: split-K/hidden for atomFfn90LnK is blocked by the LayerNorm right after the residual (needs the whole
+   sum); pair += delta in toutg / trans90 is a candidate (removes a read of the pair tile) - not yet tried.
+7. Diffusion graphs: AF3's denoise IS captured, one graph a step (diffusion.cuh 2611-2621). evict_first hints on streaming
+   intermediates: cheap, untried; the L2 pin of the pair was slower (persisting carve-out), hints have no carve-out.
+
+### 00:40-02:00 - tin90 deep dive: the pair kernels are POWER-bound, so time follows instructions, not scheduling
+- tin90 (53-56 us, ~57 ms a fold): five restructurings, all LEVEL at ~53 us -
+  - the 8-bit path's packed row tails ported to the bf16 planes (1,305 -> 1,110 tiles, 6 -> 5 rounds): level
+  - plane stores switched off (debug): level - not DRAM
+  - branch hoisted out of the epilogue loop: SLOWER (64-67 us) - the compiler at 255 registers schedules worse given freedom
+  - products in m64n64 halves double-buffered under the epilogue: SLOWER (56-60)
+  - THREE warpgroups (168 registers, 32-channel stores through a 2-slot ring, next tile asked for a whole tile ahead,
+    232,448 B of smem exactly): level (51.7-55.0)
+  - but half the ROWS (debug) halves the time. ncu: the SM clock in tin90 is 1.43 GHz, flash90 1.39, trans90 1.38 (of
+    1.755); the short QKV GEMM 1.58. Under the 350 W cap the heavy pair kernels' time is their ENERGY: re-scheduling the same
+    work moves nothing, and tiles of zeros (OOB tails) cost little energy, so skipping them saved nothing.
+  - clock64 per tile (2 WGs): wait 100, LayerNorm 1,200, products 2 x 1,250, planes epilogue 2 x 2,950 cycles.
+- **TAKEN: no accumulator zeroing (scale-d 0 on each product's first wgmma; tr90::mmaRS0, tr90::mmaSS0)** - byte-identical:
+  - tin90: 135 `MOV Rx, R87(=0)` sites x 5,220 = 705K of 7.75M instructions; 7.75 -> 7.08 M, 54.4 -> 53.1 us
+  - trans90 (SiLU and RELU chains): 18.88 -> 17.55 M, 86.7 -> 83.3 us
+  - goutg90K: 8.38 -> 7.75 M, 30.5 -> 29.4 us
+  - fold A/B (2 pairs): trunk 486.2 -> 484.1 ms (noise-level; per-kernel numbers are firm). Other sites: gout90K,
+    goutTrans90K, tout90 (CS2R zeroing 1.6%), gin90 (MOV 1.7%) - not on this fold's hot path or small.
+- Rule for this card: under the cap, count INSTRUCTIONS (and bytes). ~1 nJ a warp-instruction in tin90 (3.6M fewer = -10 us).
