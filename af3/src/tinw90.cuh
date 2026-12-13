@@ -232,7 +232,6 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ Param
   const int tid = threadIdx.x, wg = tid >> 7, wt = tid & 127, warp = wt >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
   uint8_t* sA = smem + LY::A_O + wg * LY::A_B;
   uint16_t* sOa = reinterpret_cast<uint16_t*>(smem + LY::OUT_O + wg * LY::OUT_B);
-  uint16_t* sOb = sOa + 32 * 64;
   uint64_t* bars = reinterpret_cast<uint64_t*>(smem + LY::BAR_O);
   uint64_t* wFull = bars;            // [2]: a weight stage landed
   uint64_t* d0 = bars + 2;           // [2]: the first warpgroup's products on the stage are out
@@ -315,8 +314,17 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ Param
             } else {
               const uint32_t x0 = packB2(acc[4 * jj] * inv * ga0 * m0, acc[4 * jj + 1] * inv * gb0 * m0);
               const uint32_t x1 = packB2(acc[4 * jj + 2] * inv * ga1 * m1, acc[4 * jj + 3] * inv * gb1 * m1);
-              sOa[ch * 64 + r0] = (uint16_t)x0; sOb[ch * 64 + r0] = (uint16_t)(x0 >> 16);
-              sOa[ch * 64 + r0 + 8] = (uint16_t)x1; sOb[ch * 64 + r0 + 8] = (uint16_t)(x1 >> 16);
+              if constexpr (C == 512) {
+                // Keep a and b paired until the vector loads. XOR the eight-row strips
+                // by lane in the quad so the 32 stores hit distinct banks.
+                uint32_t* ab = reinterpret_cast<uint32_t*>(sOa) + ch * 64;
+                ab[r0 ^ (q4 * 8)] = x0;
+                ab[(r0 + 8) ^ (q4 * 8)] = x1;
+              } else {
+                uint16_t* sOb = sOa + 32 * 64;
+                sOa[ch * 64 + r0] = (uint16_t)x0; sOb[ch * 64 + r0] = (uint16_t)(x0 >> 16);
+                sOa[ch * 64 + r0 + 8] = (uint16_t)x1; sOb[ch * 64 + r0 + 8] = (uint16_t)(x1 >> 16);
+              }
             }
           }
         }
@@ -339,8 +347,21 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ Param
             const long long qq = row0 + piece * 8;
             if (qq < p.cs) {
               const size_t at = (size_t)(t * 32 + ch) * (size_t)p.cs + (size_t)qq;
-              *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(p.a) + at) = *reinterpret_cast<const uint4*>(sOa + ch * 64 + piece * 8);
-              *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(p.b) + at) = *reinterpret_cast<const uint4*>(sOb + ch * 64 + piece * 8);
+              auto va = reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(p.a) + at);
+              auto vb = reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(p.b) + at);
+              if constexpr (C == 512) {
+                const uint4* src = reinterpret_cast<const uint4*>(sOa) + ch * 16 + (piece ^ (ch & 3)) * 2;
+                const uint4 l = src[0], h = src[1];
+                auto unpack = [&](int sel) {
+                  return make_uint4(__byte_perm(l.x, l.y, sel), __byte_perm(l.z, l.w, sel),
+                                    __byte_perm(h.x, h.y, sel), __byte_perm(h.z, h.w, sel));
+                };
+                *va = unpack(0x5410);
+                *vb = unpack(0x7632);
+              } else {
+                *va = *reinterpret_cast<const uint4*>(sOa + ch * 64 + piece * 8);
+                *vb = *reinterpret_cast<const uint4*>(sOa + (32 + ch) * 64 + piece * 8);
+              }
             }
           }
         }

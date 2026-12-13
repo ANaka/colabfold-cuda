@@ -3491,3 +3491,48 @@ At 1044 and 1305 the combined change saved 277.9 and 403.4 ms
 respectively on a single warm fold per binary. Across all five aligned
 lengths the first timed fold's five sample PDBs matched byte for byte.
 AF3, EF2 and AF2 gates passed without changing baselines.
+
+### H100A, 2026-12-13 — paired BF16 stores for the 512-channel triangle input
+
+`tinw90RK<512,false>` keeps the A and B halves of each conversion together
+in shared memory. The four lanes of a quad write four different eight-row
+strips via XOR. Each thread then loads two vectors and selects the low or
+high halves with PRMT for the existing channel-major stores. The TMA input,
+products, rounding and global layout stay the same. A standalone comparison
+of all three tensors matched bitwise on both widths over 12 padded cases
+(195, 261 with three paddings, 522 and 783). No register spills.
+
+At 261, np=264, C=512 each call does 91.35 G MAC. The measured 703.3 T
+MAC/s FP8 rate gives 129.9 us. One byte in and six out per element take
+126.1 us at 1.949/1.986 TB/s. The 1.31 MB weights stay in L2, shared
+by two 64-row consumers. With five iterations on 114 SMs, weight and
+plane TMA reads take at least 88.0 us at 78 GB/s per SM. A launch is
+2.07 us. The 129.9 us tensor floor dominates.
+
+Trials on the 384-channel path at 261 (264 padded) had a streaming
+floor of 94.6 us, tensor 73.1 us and L2 50.3 us. Isolated, two consumers
+took 197 us (2.08×). Sharing weights across three or four consumers with
+a separate loader took 215 and 221 us. Moving LayerNorm into one producer
+warpgroup with a four-tile ring took 309 us against 245 us separate.
+Two producers with less unrolling reached 243 us, still behind the packed
+variant plus separate LayerNorm. Packing alone took 190 us in isolation,
+but OpenDDE whole folds at 261/522 went 2633 → 2628 and 9521.6 → 9523.8 ms.
+At 261 plus ATP, 3077.7 → 3096.6 ms, all 40 samples identical. Left the
+384-channel stores alone.
+
+Aligned 5CAJ, 11 passes and five samples. At 261, six warm folds per
+arm with the final binary, candidate first and last. IntelliFold-2 went
+3058.35 → 3047.80 ms. Its 1184 tinw90RK calls went from 434.14 to
+420.97 ms, or 366.7 → 355.5 us (2.82 → 2.74× SOL). A previous run
+in the opposite order with packing enabled on both widths had been
+3080.9 → 3074.9 ms. With two copies at 522 (three warm folds per arm)
+11239.7 → 11209.9 ms in the initial comparison and 11232.2 ms in the
+final build. The long-input effect is small relative to run variation.
+All five sample PDBs matched at both lengths. With GOL all 40 sample
+PDBs across eight seeds matched, mean ligand bond RMS 0.03228 Å,
+mean pLDDT 94.099, warm median 3153.0 → 3147.5 ms.
+
+OpenDDE-v2 at 261 in the same comparison went 3411.85 → 3405.00 ms
+(initial opposite order 3404.25 → 3397.70 ms). All five samples matched.
+Its 1192 calls went 447.15 → 431.24 ms, 375.1 → 361.8 us (2.89 → 2.79× SOL).
+AF3, EF2 and AF2 gates passed unchanged.

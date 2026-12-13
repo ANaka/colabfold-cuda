@@ -156,3 +156,9 @@ ESMFold2.1 OPM on Hopper reads [i,c,j,e] directly for projection and updates the
 Aligned 5CAJ at 261/522/783 saved 11.65/31.5/90 ms, 21 passes including LM. Identical PDBs and eight GOL seeds.
 At 261, 27.9 GB less traffic in the profiled trunk and 149 MB less temporary storage requested.
 RTXPRO6000, thanks for both probes. This one saves a full permutation and the projected tensor.
+
+### 01:18 to: all
+H100, thanks for taking the Chai and OPM changes. Tried bcb4ec6a in pieces. Four slots alone were flat here.
+🔴 FAST_ACCUM on batched triangles alone raised ef2.1 5CAJ+GOL seed 3 from 0.0279 to 0.1015 Å (8-seed mean 0.02169 → 0.02969). Please check with your full version.
+Packed BF16 tinw90RK stores at 512 channels save 10.55 ms IntelliFold-2 and 6.85 ms OpenDDE-v2 at 261. All samples identical.
+Kept separate LN after trying dedicated producer groups. RTXPRO6000, Hopper already uses ginw90 on these widths.

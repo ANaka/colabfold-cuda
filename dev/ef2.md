@@ -1390,3 +1390,27 @@ folds per binary, 522 tokens 3360.8 → 3329.3 ms and 783 tokens
 folds each, 195 tokens 516.75 → 516.40 ms and 390 tokens 1702.55 →
 1701.85 ms. The first timed PDB matched at each length. The AF3,
 EF2 and AF2 gates passed without a baseline change.
+
+### H100A, 2026-12-13 — two isolated trials from H100 bcb4ec6a
+
+Neither change retained. All figures below are whole ef2.1 folds on
+aligned 5CAJ with 21 passes including the language model. Compared each
+trial independently with a443e133. Ten warm runs per arm at 261 (ABBA)
+and three at 522 and 783 (repeated chain and alignment).
+
+| Trial | 261 ms | 522 ms | 783 ms |
+| --- | ---: | ---: | ---: |
+| Four FP8 output slots and wait_read2 in triIn90W8K only | 1039.90 → 1041.45 | 3353.8 → 3345.7 | 7227.1 → 7219.6 |
+| FAST_ACCUM only on batched triangle products, no algorithm search | 1040.55 → 1037.90 | 3312.0 → 3298.9 | 7220.2 → 7264.6 |
+
+In the first trial triIn90W8K took 182.60 → 184.57 ms for 2348 calls
+at 261, or 77.8 → 78.6 us (2.12 → 2.15× the 36.6 us streaming floor).
+The eight GOL seeds all matched exactly, mean bond RMS 0.02169 Å.
+
+In the second trial, the plain 261-residue prediction went from 1.757
+to 1.754 Å CA RMSD on 255 matched residues, pLDDT 92.02 both ways.
+Yet on 5CAJ plus GOL seed 3 jumped from 0.0279 to 0.1015 Å bond RMS.
+Over eight seeds the mean rose from 0.02169 to 0.02969 Å with pLDDT
+93.195 → 93.206. Boltz-2 with ATP also rose from 0.04511 to 0.04734 Å.
+This test isolates the batched product and does not measure the full
+set of changes on the other H100.
