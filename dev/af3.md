@@ -3804,3 +3804,34 @@ samples matched across both builds, including warmup. With ATP at
 eight seeds, all 120 sample files matched across the three models.
 Mean selected ATP bond RMS remained 0.05056, 0.05116 and 0.05240 Å
 in table order.
+
+### H100 PCIe, declined the goutTrans90K edge path, 2026-12-13
+
+Tested the 4 × 16 partial tiles from a02e6add against 3b9c3bfa.
+At 261, five waves instead of six allow fusion of column attention
+output and transition. Warm full-fold medians on aligned 5CAJ, six
+timings per arm, 11 passes and five samples. Cα RMSD against crystal
+and pLDDT averaged over all 40 samples from eight seeds without ligand.
+
+| Model | Fold ms | Cα RMSD Å | pLDDT |
+|---|---:|---:|---:|
+| Boltz-2 | 1423.50 → 1418.70 | 1.8336 → 1.7914 | 95.231 → 95.200 |
+| RoseTTAFold3 | 662.65 → 660.80 | 1.8472 → 1.8461 | 87.911 → 87.917 |
+| OpenBind-0 | 1001.75 → 999.40 | 1.9403 → 1.9395 | 91.895 → 91.897 |
+| AlphaFold 3 | 1003.80 → 1000.45 | 1.9594 → 1.9598 | 95.241 → 95.249 |
+
+Boltz-2 also gave 781.25 → 775.00 ms at 195 and 4286.90 → 4278.80
+at 522. At 261, 229376 FP16 MACs per pair give a 42.05 us floor.
+512 bytes read and 256 written per pair give 26.7 us for HBM.
+L2 input and weights (64 KiB × 114 and 384 KiB × 555) give 29.3 us,
+launch 2.07 us. CUPTI measured 113.9–120.4 us, 2.71–2.86× bound.
+
+Fusion changes the LayerNorm reduction order. Boltz-2 switched its
+top sample at seed zero. All 160 ATP sample files matched at 292
+tokens where the new path stays off. At 267 with GOL the path runs.
+On RoseTTAFold3 the eight selected structures gave mean bond RMS
+0.09887 → 0.11303 Å and worst 0.11506 → 0.19413 Å. The mean over
+all 40 samples moved less, 0.10181 → 0.10471 Å. Boltz-2 selected
+mean rose 0.02180 → 0.02348 Å, all-sample mean 0.02431 → 0.02432 Å.
+The small timing gain did not justify the outlier risk. Kept the
+original dispatch.

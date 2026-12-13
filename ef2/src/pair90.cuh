@@ -791,14 +791,13 @@ struct GResidualParams : GParams { CUtensorMap tm_r; };
 struct GEdgeParams : GParams { CUtensorMap xEdge, zEdge; int body; };
 // E8: both products on e4m3 operands - LN_in(z) and LN_c(X) e4m3 at x16 in the k32 fragments' registers (ln_regs8), the weights e4m3
 // at a power-of-two scale each with their k in the fragments' order (pack8K), half the weight bytes a block
-template <int E8M = 0, class P = GParams, bool THREE = false>            // (bit 0: the gate's product e4m3, bit 1: the projection's)
+template <int E8M = 0, class P = GParams, int SLOTS = 2>            // (bit 0: the gate's product e4m3, bit 1: the projection's)
 __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P p) {
   constexpr bool EDGE = std::is_same_v<P, GEdgeParams>;
-  constexpr bool E8G = E8M & 1, E8P = E8M & 2, DBL_O = E8G && !THREE;
-  // Three 24 KiB weight slots with a single 16 KiB output stage.
+  constexpr bool E8G = E8M & 1, E8P = E8M & 2, DBL_O = E8G && SLOTS == 2;
+  // With one output stage, the ring fits three mixed or four FP8 weight pairs.
   constexpr bool SEPARATE = std::is_same_v<P, GResidualParams>;
-  static_assert(!THREE || E8M == 1);
-  constexpr int SLOTS = THREE ? 3 : 2;
+  static_assert(SLOTS == 2 || (SLOTS == 3 && E8M == 1) || (SLOTS == 4 && E8M == 3));
   constexpr int WG_BYTES = E8G ? 8192 : 16384, WP_BYTES = E8P ? 8192 : 16384, PAIR_BYTES = WG_BYTES + WP_BYTES;
   constexpr int O_SLOTS = DBL_O ? 2 : 1;
 #if LF_TRI90
@@ -961,7 +960,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
         ldsm_x4(r4, sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)((col & 63) * 2)));
         rA[2 * h] = r4[0]; rB[2 * h] = r4[1]; rA[2 * h + 1] = r4[2]; rB[2 * h + 1] = r4[3];
       }
-      if (!THREE && p.dst) {                                        // (the residual is another pair's: its values straight from memory, zeros past the grid)
+      if (SLOTS == 2 && p.dst) {                                        // (the residual is another pair's: its values straight from memory, zeros past the grid)
         const bool okA = i < p.nr && jA < p.nc, okB = i < p.nr && jB < p.nc;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
@@ -1210,13 +1209,20 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
         r.tm_r = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dst, {CZ, gd.nc, gd.nr}, {CZ * 2, gd.nc * CZ * 2},
                       {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
         static bool attrR = false;
-        if (!attrR) { smemAttrNamed((triOutG90K<1, GResidualParams, true>), bytes, "triOutG90K<residual>"); attrR = true; }
-        triOutG90K<1, GResidualParams, true><<<grid, NTHR, bytes, STREAM>>>(r);
+        if (!attrR) { smemAttrNamed((triOutG90K<1, GResidualParams, 3>), bytes, "triOutG90K<residual>"); attrR = true; }
+        triOutG90K<1, GResidualParams, 3><<<grid, NTHR, bytes, STREAM>>>(r);
         return;
       }
       static bool attr3 = false;
-      if (!attr3) { smemAttrNamed((triOutG90K<1, GParams, true>), bytes, "triOutG90K<three>"); attr3 = true; }
-      triOutG90K<1, GParams, true><<<grid, NTHR, bytes, STREAM>>>(p);
+      if (!attr3) { smemAttrNamed((triOutG90K<1, GParams, 3>), bytes, "triOutG90K<three>"); attr3 = true; }
+      triOutG90K<1, GParams, 3><<<grid, NTHR, bytes, STREAM>>>(p);
+      return;
+    }
+    if (e8 == 3 && !dst && smCount() == 114 && L >= 256) {
+      constexpr size_t bytes = G_SMEM;
+      static bool attr4 = false;
+      if (!attr4) { smemAttrNamed((triOutG90K<3, GParams, 4>), bytes, "triOutG90K<3,four>"); attr4 = true; }
+      triOutG90K<3, GParams, 4><<<grid, NTHR, bytes, STREAM>>>(p);
       return;
     }
     auto launch = [&](auto kernel) {

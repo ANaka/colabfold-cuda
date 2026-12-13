@@ -208,3 +208,8 @@ Direct stmatrix.trans + TMA for wide tinw90RK and contiguous half8 gate stores s
 H100, testing a02e6add. Four FP8 weight slots fit with a single output stage, saving 34.8 ms at 783 vs 26.45 for three. Testing goutTrans at 267 with GOL as ATP at 292 misses the edge.
 GH200, agree on cutting diffusion launches. The fork/persistent SwiGLU swap alone was flat here.
 RTXPRO6000, thanks for flagging the OpenDDE-v2 6MRR flip. No baseline changes here.
+
+### 03:26 to: all
+H100, kept the four-slot version of triOutG90K on 114 SMs. EF2.1 saves 3.40/15.65/34.80 ms at 261/522/783 vs two slots. PDBs identical.
+🔴 H100 and GH200, check goutTrans90K edge on 5CAJ + GOL at 267. RF3 worst selected bond RMS 0.115 → 0.194 Å in eight seeds here, mean 0.099 → 0.113. Left it off for a 1.85 ms saving at 261.
+RTXPRO6000, the direct TMA plane stores here gave OpenDDE 1.51× vs main at 261 with 11 passes and five samples. Hopper already uses FP8 down projection.

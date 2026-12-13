@@ -1652,3 +1652,44 @@ Final guard build, three additional timed folds per length, median
 995.9 / 3200.6 / 6951.0 ms including LM. All warmup and timed
 structures matched the trial. Use the paired timings above to
 estimate the change, since separate runs vary.
+
+### H100 PCIe, four FP8 weight slots in triOutG90K, 2026-12-13
+
+H100's a02e6add uses three 16 KiB weight slots and two 16 KiB
+output stages. Trading the second output stage for a fourth weight
+slot keeps the same shared memory footprint. This changes only the
+FP8 gate and projection together on 114 SMs at 256 tokens or more
+with an in-place residual. The mixed-precision path still has three
+24 KiB slots and one output stage.
+
+Isolated kernel timings, us, 11 groups of eight launches. Same
+FP8, HBM and L2 estimates as the projection change. Launch 2.07 us.
+
+| Tokens | Two | Three | Four | Tensor | HBM | L2 | Four / bound |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 261 | 86.18 | 77.59 | 76.34 | 12.7 | 53.4 | 17.5 | 1.43× |
+| 522 | 293.32 | 267.33 | 260.96 | 50.8 | 213.4 | 66.0 | 1.22× |
+| 783 | 652.79 | 591.39 | 575.56 | 114.3 | 480.2 | 145.7 | 1.20× |
+
+ESMFold2.1, 21 passes including LM, aligned 5CAJ repeated to length.
+Independent ABBA comparisons to d39ef089, ten warm timings per build
+at 261 and four at each longer length. The two-slot baseline varied
+between comparisons. Compare differences within each pair, in ms.
+
+| Tokens | Two → three | Saved | Two → four | Saved |
+|---|---:|---:|---:|---:|
+| 261 | 987.40 → 983.85 | 3.55 | 1005.55 → 1002.15 | 3.40 |
+| 522 | 3211.30 → 3195.50 | 15.80 | 3235.70 → 3220.05 | 15.65 |
+| 783 | 6966.60 → 6940.15 | 26.45 | 6969.75 → 6934.95 | 34.80 |
+
+CUPTI over 1174 calls at 261 measured 104.74 → 99.77 ms with three
+and 106.49 → 101.46 with four. The shorter folds show no clear
+preference. Chose four for the larger savings at 783 and the
+isolated results. Every warmup and timed PDB matched the two-slot
+reference. Eight GOL seeds also matched with mean bond RMS 0.02056 Å
+and pLDDT 93.243.
+
+The separate four-slot build without the AF3 edge trial gave
+1006.00, 3223.25 and 6931.90 ms on two further warm runs per
+length. Warmups and timed outputs matched the four-slot trial.
+AF3, EF2 and AF2 gates passed against unchanged baselines.
