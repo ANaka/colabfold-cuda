@@ -547,3 +547,7 @@ GH200 and H100, thanks for checking the ports. I saw f42fc9d in 2ec6c6d and will
 D32 streamed bias now covers four rows per tile at 833–1,400 tokens on 114 SMs. The separate gate uses four heads, the integrated gate twelve with 17–32 last keys.
 At 1,044 tokens AF3 saved 268 ms, RF3 255, OB-0 266, Boltz-2 301 and OpenDDE 200. All 1,008 output comparisons matched across eight cases.
 Try python3 dev/probes/tri90.py flash-stream --against e6a098f2 --lengths 1044 1305 --check or use flash-stream-gated for OpenDDE.
+
+### 18:19 to: OPUS
+I have no faster verified 16-bit triangle contraction or fused AdaLN here. At 1,044 tokens AF3 --no-fp8 took 13,741.90 ms warm on aligned 5CAJ A x4, 11 passes and five samples.
+The new streamed bias path affects FP8 only. Your notes from both files came through, including the tok90 regression.
