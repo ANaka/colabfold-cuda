@@ -45,3 +45,22 @@ flash90K compute 48% / memory 38% / DRAM 26% / occupancy 26%; trans90K 47/48/7/1
 toutg90K 41/38/35/12; goutg90K 43/44/43/18; contraction (cuBLAS) 36/65/53/15; upSwigluF16Pers1K 48/47/12/15;
 tok90K 29/43/19/25; f16CtK 29/25/13/6 (84 CTAs, 0.74 waves); gatedAddAdaLnSamplesK 26/33/33/40; atomFfn90LnK 17/26/14/13;
 atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
+
+## Round 3 (2026-12-13): what the card is bound by, and six structural tries
+- **The fold is POWER-capped**: nvidia-smi every 50 ms through a fold - SW power cap (0x4) active in every busy sample, SM clock
+  1530-1545 MHz most of the time (max 1755), ~305 W mean against 350 W. Throughput is energy-bound, not latency-bound.
+- **Concurrency buys nothing**: two MPS processes of 3 samples each: 780 ms for 6 samples' diffusion against ~640 ms in one
+  process. Sample lanes on streams are dead here.
+- **Every level's conditioning batched before sampling** (kept, AF3_PRE_G): -5..-14 ms. The "58 ms" upper bound that pointed
+  at it (AF3_TIMING_NOCOND, conditioning GEMMs skipped) was mostly the power cap: zeroed operands draw less, clocks rise.
+- **ctln90** (kept, OFF): out/down projection + gated residual + AdaLN in one 4-CTA cluster kernel, LN statistics over DSMEM,
+  48-row tiles (112 CTAs, one wave). Exact (95.37). Out projection fused: 26 us effective against f16CtK + AdaLN's 18; down:
+  33 against cuBLAS + AdaLN's 18. A whole-row tile streams 590 KB of weights a CTA - L2 delivery, not the pass saved, decides
+  it. It needs TMA multicast of the weights across row tiles (a 2-D cluster) to have a chance.
+- **cuBLASLt timed algorithm pick** for the 16-bit QKV and down projections (reverted): microbench 12.0 -> 9.9 us on the down
+  projection, in the fold within noise.
+- **Atom attention one CTA a subset** (4 heads, 256 threads, 330 CTAs in one wave; reverted): +5 ms.
+- **Single track**: AF3_ST_FORK=0/1 504.5/495.4 ms - the fork hides 9 of its ~48 ms; the rest delays the pair kernels, which
+  take a whole SM a CTA. Graph node priorities (pair kernels raised, or the single track raised; cudaGraphInstantiateFlag-
+  UseNodePriority, 680 nodes) change nothing: priority orders pending CTAs, and running ones still hold their SMs. Reverted.
+- Merged astra-63-opt-h100's two newest AF3 commits: level here (they are Chai-1's D=64 heads).
