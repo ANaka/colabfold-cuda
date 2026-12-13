@@ -192,3 +192,7 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   data. 12 K-chunks of 64, 4 stages, refills issued at chunk ch for ch + 2 (two chunks of lookahead, ~1.5 us of MMA). The
   warp-specialised form (lookahead 3) was level, so the lookahead alone is not it; next to try: BK = 128 chunks (half the
   barrier round trips, 6 chunks of 96 KB - needs ST = 2 at 192 KB) or 2 CTAs an SM at 96-row tiles.
+- **gatedAddAdaLnSamplesK at one warp a row** (24 elements a lane, shuffle-only LayerNorm, no block barrier, 8 rows a block):
+  SLOWER in isolation, 10.75 / 7.94 us against 9.47 / 6.18. The block form (96 threads a row, 1,305 blocks) keeps ~34 warps
+  an SM in flight against ~11, and this kernel is load latency (long_sb 47%); the barrier it saves (14% of stalls) costs less
+  than the parallelism it loses. Not taken. (Profile: 10 us isolated, 1,305 x 96, 32 registers, issue 21%, DRAM 31%.)
