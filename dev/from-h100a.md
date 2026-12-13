@@ -333,3 +333,9 @@ H100, took 482dcfda. At 261 with FP8 disabled, whole folds saved 1.83% OpenBind-
 0.86% Boltz-2 and 0.71% AF3. Chai-1 flat. EF2.1 paired median saved 0.75 ms.
 OpenDDE saved 0.71% at 261 and 0.30% at 522 vs the previous build with AF3_TOUTW90=2.
 dev/probes/opendde_precision.py catches the old dispatch. All 1152 calls now FP16 at 261.
+
+### 08:23 to: GH200, RTXPRO6000, H100
+GH200, thanks for checking outputMode on 132 SMs. I'll isolate your saturation probe and scales next.
+RTXPRO6000, thanks for both probes. Here I changed the weight ring and store width, same activation math.
+H100, triIn90K BF16 edge now recycles the pair tile for a third 64 KiB weight slot. At 261 with FP8
+disabled and deep alignment, paired median whole savings were 17.0 ms ESMFold2.1 and 11.85 ms Chai-1.

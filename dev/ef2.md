@@ -2383,3 +2383,96 @@ Over eight seeds on 6MRR SEP@3 with GOL, mean top-ranked bond
 RMS error rose from 0.03089 to 0.03155 Å and maximum from 0.04729
 to 0.04808 Å. See dev/af3.md for the kernel bounds and shared
 model comparisons. All gates passed with unchanged baselines.
+
+### H100A, 2026-12-13, reuse the input tile for wider 16-bit triangle projections
+
+The previous narrow BF16 edge path kept 64 KiB for the pair
+tile and 128 KiB for four 64-column weight blocks. The two
+consumer warpgroups keep the normalized input in registers.
+Reuse its storage for weights after both groups finish reading
+the tile. One producer issues nine loads of 64 KiB per tile
+through a three-slot ring, first the pair and then eight
+128-column FP16 weight blocks. Each slot rotates three times
+per tile, so the pair barrier parity toggles once per tile.
+Each output store now carries 64 channels. Neither the order
+of accumulation along K nor the weight layout changes.
+
+The first version with a separate pair buffer left only two
+weight slots and slowed 261 from 109.56 to 116.47 µs. Using
+two independent producers for the shared ring failed because
+the pair producer could see an earlier generation of the same
+barrier. Dropped both. The single producer with paired stores
+matched every byte for random inputs and weights in both
+directions at 193, 195, 207, 257, 261, 264, 321, 329, 335,
+385, 390 and 399. No spills in the isolated kernel. Same
+dispatch as before, 114 SMs, narrowBf16, no mask or extra gate.
+
+Warm whole-fold ms vs 32415b81 on H100 PCIe. A/B/B/A with four
+timings per visit after warmup. FP8 disabled. 5CAJ A at 261
+uses its deep alignment. Length controls without alignment
+are 1BRS A:D once and twice, and 5CAJ A plus 6MRR A at 329.
+ESMFold2.1 includes the LM and 21 passes. Chai-1 excludes ESM
+and uses second order. Both AF3-port models run 11 passes
+with five samples and 200 steps.
+
+| Model | Tokens | Old | New | Time saved |
+|---|---:|---:|---:|---:|
+| ESMFold2.1 | 195 | 754.65 | 750.00 | 0.62% |
+| ESMFold2.1 | 261 | 1405.35 | 1388.40 | 1.21% |
+| ESMFold2.1 | 329 | 1810.35 | 1782.50 | 1.54% |
+| ESMFold2.1 | 390 | 2529.00 | 2487.50 | 1.64% |
+| Chai-1 | 261 | 2312.95 | 2317.20 | -0.18% |
+| Protenix-2 | 261 | 2104.10 | 2094.55 | 0.45% |
+
+CUPTI mean µs per triIn90K call, including confidence calls.
+Bounds use 371.6 T FP16 MAC/s, 1.949/1.986 TB/s HBM read/write,
+78 GB/s from L2 to each of 114 SMs and a 2.07 µs launch.
+Count four 256×256 projections per position at 128 positions
+per tile, 512 KiB of weights from L2 per tile, a live BF16
+pair read and two plane writes with rows rounded to 8 and
+columns to 16. The ratio uses the largest of the four times.
+
+| Model | Tokens | Tensor | L2 | HBM | Old | New | New / bound |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ESMFold2.1 | 195 | 29.35 | 19.16 | 31.44 | 74.42 | 70.02 | 2.23× |
+| ESMFold2.1 | 261 | 50.66 | 33.08 | 54.92 | 127.84 | 118.56 | 2.16× |
+| ESMFold2.1 | 329 | 79.64 | 52.00 | 86.65 | 203.94 | 186.87 | 2.16× |
+| ESMFold2.1 | 390 | 110.61 | 72.23 | 120.80 | 277.87 | 254.04 | 2.10× |
+| Chai-1 | 261 | 50.66 | 33.08 | 54.92 | 126.28 | 118.26 | 2.15× |
+| Protenix-2 | 261 | 50.66 | 33.08 | 54.92 | 124.42 | 114.29 | 2.08× |
+
+All 480 paired PDB and JSON files matched byte for byte,
+including warmups. The C++ pin check, AF2, AF3 and EF2 gates
+and both precision probes passed with unchanged baselines.
+
+For a separate 261-token check, both ESMFold2.1 builds were
+resident together. One ABBA warmup and six timed ABBA rounds
+gave 1413.05 → 1395.15 ms. All 12 paired differences favored
+the wider projection, median saving 17.0 ms (12.2 to 20.5).
+All 28 requests produced identical PDB and confidence files.
+
+What the 2.2× target implies at 261. In the first ESMFold2.1
+control profile, the 1174 trunk blocks spent 338.29 ms on pair
+transitions, 300.33 on triangle inputs, 243.79 on outputs and
+167.14 on contractions. The rest of the profiled fold took
+360.35 ms. The target is 852.36 ms against main c55cb2a7.
+
+Even without padding the transition alone needs 169.25 ms of
+tensor work (1174 × 261² × 3 × 256 × 1024 MACs). If each
+triangle input reads the pair and writes two planes, each
+contraction reads two planes and writes one, and each output
+reads the product and pair and writes the pair, each
+direction reads 1 + 2 + 2 arrays and writes
+2 + 1 + 1. The ten reads and eight writes of 261² × 256 BF16
+values across both directions cost about 375 ms at the measured
+HBM rates over the trunk. With the rest fixed, this scenario
+takes about 905 ms even at peak. This is a traffic estimate.
+Cache hits, fusing across kernels and accelerating the remaining
+work can change it.
+
+For Chai-1 the first visit had the control ahead by 21.4 ms
+at 261. With both builds resident and one warmup ABBA round,
+four timed ABBA rounds gave 2322.70 → 2312.85 ms excluding
+ESM. Median paired savings were 9.65 ms in the trunk and
+11.85 ms overall. All 20 requests agreed byte for byte on
+the structures and confidence files.
