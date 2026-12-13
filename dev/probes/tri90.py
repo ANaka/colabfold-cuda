@@ -39,6 +39,7 @@ TARGETS = {
     'flash-token-qkv8': ('uint8_t', 'Params', 'Layout::BYTES'),
     'flash-token': ('half', 'Params', 'Layout::BYTES'),
     'flash-token8': ('uint8_t', 'Params', 'Layout::BYTES'),
+    'flash16': ('half', 'Params', 'Layout::BYTES'),
     'flash64': ('__nv_bfloat16', 'Params', 'Layout::BYTES'),
     'flash64-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
     'flash-stream': ('half', 'Params', 'Layout::BYTES'),
@@ -86,6 +87,19 @@ def sources(root, target, short_grid=False, shape=None):
         extra = ',false,true' if full and 'bool JOIN_LONG' in hopper else ''
         kernel = f'flash90K<4,{stages},{output},1,32,true,false,true,true,true,{gate},{tail},{slots}{extra}>'
         layout = f'4,{stages},32,true,false,true,true,{gate},{slots}'
+        if target == 'flash16':
+            pair, resident, short, width = shape
+            stream16 = not resident and 'streamRows16(' in hopper
+            if stream16:
+                short = width < 64
+            else:
+                width = 16
+            qq, rb, split, tail = (str(x).lower() for x in (pair, resident, resident and not pair, short))
+            cap = 10 if resident and not pair else 8
+            no_gate = ',true' if stream16 else ''
+            stages = 4 if stream16 else 3
+            layout = f'4,{stages},32,false,{qq},false,{rb},false,{cap}{no_gate}'
+            kernel = f'flash90K<4,{stages},half,1,32,false,{qq},false,{rb},{split},false,{tail},{cap},false,false,{width}{no_gate}>'
         if target.startswith('flash-stream'):
             # Both versions read the same maps but their work counts differ.
             rows = 'streamRows8(' in hopper
@@ -114,7 +128,7 @@ def sources(root, target, short_grid=False, shape=None):
             r, stages, mb, pipe, last, samples_first = shape
             # Old revisions take a boolean for the 16-key specialization.
             tail = last if 'int LAST_K' in tok else last == 16
-            if last == 48 and 'int LAST_K' in tok and 'mmaS48' not in tok:
+            if last == 48 and 'int LAST_K' in tok and 'mmaS48' not in tok and 'mmaS48' not in hopper:
                 tail = 64
             compact = '-qkv' in target
             flags = ','.join(str(b).lower() for b in (target.endswith('8'), compact, pipe, tail))
@@ -233,6 +247,17 @@ def main():
             width = 64 if compact and last > 16 else ((last + 15) // 16) * 16
             shape = r, stages, mb, not compact and r == 2 and n <= 800, width, n >= 385
             variants.setdefault(shape, []).append(n)
+        for shape, lengths in variants.items():
+            compare(parser, args, lengths, shape)
+        return
+    if args.kernel == 'flash16':
+        variants = {}
+        for n in args.lengths:
+            pair = n <= 512 and (n+63)//64 % 2 == 0
+            resident = n <= 640
+            short = resident and not pair and (n-1) % 64 < 16
+            width = 16 if resident else ((n - 1) % 64 // 16 + 1) * 16
+            variants.setdefault((pair, resident, short, width), []).append(n)
         for shape, lengths in variants.items():
             compare(parser, args, lengths, shape)
         return

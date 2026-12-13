@@ -222,3 +222,18 @@ For Chai-1's compact layout with an implicit gate, use
 TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-token --against 91014c1a --lengths 522 783 1044 1305 1400 --check
 TOKEN_ROTATE=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-token-qkv8 --against 91014c1a --lengths 522 1305 --check
 ```
+
+## AF3 triangle attention with 16-bit inputs
+
+Use `flash16` for four 32-wide heads with the gate in the output
+projection. The probe selects the 114-SM H100 schedule. Even query
+tile counts up to 512 tokens share keys and values between two query
+tiles. Other lengths through 640 keep one query tile's bias resident.
+Longer inputs stream the bias. For revisions with `streamRows16`, the
+long path uses four stages and rounds the last key count up to a
+multiple of 16. The displayed floors use the candidate geometry.
+
+```sh
+python3 dev/probes/tri90.py flash16 --against fb5b3fe6 --lengths 261 512 522 640 657 783 1044 1305 1400 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash16 --against fb5b3fe6 --lengths 641 656 657 672 673 688 689 704 --check
+```

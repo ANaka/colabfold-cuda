@@ -108,6 +108,16 @@ FL90_DEVI void mmaS8Half(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+FL90_DEVI void mmaSHalf(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n32k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+FL90_DEVI void mmaS48(uint32_t (&d)[12], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n48k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1, 1, 1, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 FL90_DEVI void mmaSTail(uint32_t (&d)[4], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n16k16.f16.f16.f16 {%0,%1,%2,%3}, {%4,%5,%6,%7}, %8, 1, 1, 1, 0;\n"
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
@@ -177,7 +187,7 @@ FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
 // D = 32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1) run RB too. SPLIT_TAIL handles odd query-tile counts (QQ = false,
 // e.g. 5CAJ n = 261, qt = 5) with 4-head lockstep + tail-steal so zero padded query tiles are computed.
 // (BT: the resident bias's key tiles a query tile - 8 to 512 tokens; 18 with two stages holds 1,152 tokens' bias, 147 KB)
-template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8>
+template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8, bool NO_GATE = false>
 struct RBLay {
   static constexpr int KV_B = BK * D * 2;
   static constexpr int K_B = K8 ? (BK * D) : KV_B;
@@ -188,7 +198,7 @@ struct RBLay {
   static constexpr int STG = (RB ? 0 : TQ * BIAS_B) + RR * KV_ROW;
   static constexpr int Q_B = Q8 ? (BQ * D) : KV_B;
   static constexpr int G_B = (GATED && K8 && Q8) ? (BQ * D) : KV_B;
-  static constexpr int QSTR = (GATED || !K8) ? (Q_B + G_B) : Q_B;
+  static constexpr int QSTR = (GATED || (!K8 && !NO_GATE)) ? (Q_B + G_B) : Q_B;
   static constexpr int QGB = R * QSTR;
   static constexpr int QSLOTS = ((RB || TQ == 3) && !K8) ? 1 : 2;
   static constexpr int O_ONES = NST * STG;
@@ -212,10 +222,11 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false, int TAIL_K = 16>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false, int TAIL_K = 16, bool NO_GATE = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
-  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT>;
+  static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
+  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE>;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -317,7 +328,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         const int qs = (QSLOTS == 1) ? 0 : (int)(kk & 1);
         if (kk >= (uint32_t)QSLOTS) barWait(qEmpty + qs, ((kk / (uint32_t)QSLOTS) - 1u) & 1u);
         const uint32_t qg = su(smem) + L::O_QGS + qs * QGB;
-        barExpect(qFull + qs, (GATED || (!K8 && !p.noGate)) ? R * (L::Q_B + L::G_B) : R * L::Q_B);
+        barExpect(qFull + qs, (GATED || (!K8 && !NO_GATE && !p.noGate)) ? R * (L::Q_B + L::G_B) : R * L::Q_B);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
           if constexpr (Q8) tma3(qg + r * QSTR, &p.mq8, qFull + qs, h * D, q0 + (r / RR) * BQ, row0 + r % RR);
@@ -326,7 +337,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
             tma3(qg + r * QSTR + L::Q_B, &p.mq8, qFull + qs, 6 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
           } else if constexpr (GATED) {
             tma3(qg + r * QSTR + L::Q_B, &p.mg, qFull + qs, 3 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
-          } else if constexpr (!K8) {
+          } else if constexpr (!K8 && !NO_GATE) {
             if (!p.noGate) tma3(qg + r * QSTR + KV_B, &p.mg, qFull + qs, 3 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
           }
         }
@@ -449,7 +460,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         ga[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + ql * D + e));
         gb[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + (ql + 8) * D + e));
       }
-    } else if constexpr (GATED || !K8) {
+    } else if constexpr (GATED || (!K8 && !NO_GATE)) {
       if (GATED || !p.noGate) {
         const half* Gs = reinterpret_cast<const half*>(reinterpret_cast<const uint8_t*>(Qs) + L::Q_B);
 #pragma unroll
@@ -472,13 +483,15 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     for (int i = 0; i < 4; ++i) l[i] = 0.f;
     constexpr bool join64 = D == 64 && ROW_HEADS;
     constexpr bool join32 = D == 32 && K8 && Q8 && RB && !QQ && SHORT_K;
-    constexpr bool packedMax = join64 || join32 || (JOIN_LONG && !RB);
+    // A single P [V | 1] product also works with half Q and K.
+    constexpr bool join16 = D == 32 && !K8 && !GATED;
+    constexpr bool packedMax = join16 || join64 || join32 || (JOIN_LONG && !RB);
     float mx0 = -INFINITY, mx1 = -INFINITY;
     __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
     // running max, accumulation order, and producer/consumer phase for every live key.
     static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
-    static_assert(TAIL_K != 32 || (K8 && D == 32));
+    static_assert(TAIL_K == 16 || D == 32);
     auto attend = [&](int t, auto width) {
       constexpr int N = decltype(width)::value;
       const int s = u % NST;
@@ -511,6 +524,12 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 #pragma unroll
         for (int ks = 0; ks < D / 32; ++ks)
           mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
+      } else if constexpr (N == 32 && !K8) {
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) mmaSHalf(S, qa[ks], desc64(kS + ks * 32));
+      } else if constexpr (N == 48) {
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) mmaS48(S, qa[ks], desc64(kS + ks * 32));
       } else if constexpr (N == 32) {
         mmaS8Half(S, qa[0], desc32(kS));
       } else if constexpr (K8) {
@@ -597,8 +616,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         wgFence();
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
-          if constexpr ((join32 && !GATED) || JOIN_LONG) {
-            static_assert(D == 32 && !QQ && K8 && Q8 && !GATED);
+          if constexpr ((join32 && !GATED) || JOIN_LONG || join16) {
+            static_assert(D == 32 && !GATED && (join16 || (!QQ && K8 && Q8)));
             // V is N-major with 64-byte swizzling. Its next 32-column
             // block starts at the leading dimension offset. Point it at
             // the shared ones. Both descriptor fields count 16-byte units.
@@ -649,7 +668,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         else return __floats2bfloat162_rn(x, y);
       };
       using OT2 = decltype(cv(0.f, 0.f));
-      if constexpr (K8 && !GATED) {
+      if constexpr ((K8 && !GATED) || NO_GATE) {
         *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
         *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
       } else if constexpr (GATED && K8 && Q8) {
@@ -733,6 +752,21 @@ inline void streamRows8(const Params& p, int sms) {
   kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
 }
 
+// The output projection owns the gate. Removing its shared memory
+// reservation from both query buffers makes room for a fourth stage.
+template <int LAST>
+inline void streamRows16(const Params& p, int sms) {
+  using Layout = RBLay<4, 4, 32, false, false, false, false, false, 8, true>;
+  static_assert(Layout::BYTES <= 232448);
+  auto kernel = flash90K<4, 4, half, 1, 32, false, false, false, false, false, false, LAST < BK, 8, false, false, LAST, true>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+    ready = true;
+  }
+  kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+}
+
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
           size_t ors, size_t ops) {
@@ -762,6 +796,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
       const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
       if constexpr (std::is_same_v<OT, half>) {
+        if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
+          const int last = (n - 1) % BK + 1;
+          if (last <= 16) streamRows16<16>(p, sms);
+          else if (last <= 32) streamRows16<32>(p, sms);
+          else if (last <= 48) streamRows16<48>(p, sms);
+          else streamRows16<BK>(p, sms);
+          continue;
+        }
         if (p.noGate && GATE_OUT.k8) {       // (the keys e4m3: their bytes at the head of the k quarter)
           const std::array<uint64_t, 3> dims8 = { (uint64_t)8 * W, (uint64_t)n, r };
           const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };

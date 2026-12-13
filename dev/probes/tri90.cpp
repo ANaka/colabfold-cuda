@@ -100,13 +100,14 @@ int main(int argc, char** argv) {
   const bool compact = name == "flash-token-qkv" || name == "flash-token-qkv8";
   const bool token8 = name == "flash-token8" || name == "flash-token-qkv8";
   const bool token = compact || token8 || name == "flash-token";
+  const bool grid16 = name == "flash16";
   const bool wide = name == "flash8-full";
   const bool d64 = name == "flash64" || name == "flash64-gated";
   const bool streamed = name == "flash-stream" || name == "flash-stream-gated";
   const bool gated = name == "flash-stream-gated" || name == "flash8-gated" || name == "flash64-gated";
   const unsigned heads = streamed && gated ? 12 : 4;
-  const bool flash = token || streamed || d64 || wide || gated || name == "flash8";
-  if (flash && !token && !streamed && !d64 && (n > 832 || wide != ((n - 1) % 64 >= 16))) return 2;
+  const bool flash = grid16 || token || streamed || d64 || wide || gated || name == "flash8";
+  if (flash && !grid16 && !token && !streamed && !d64 && (n > 832 || wide != ((n - 1) % 64 >= 16))) return 2;
   const bool fullFusion = name == "fusion-full";
   const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fullFusion || fusion8;
   const bool oi = name == "out-in8";
@@ -152,12 +153,13 @@ int main(int argc, char** argv) {
   const int groups = std::min(4 * ((n + 3) / 4), sms / qt);
   if (flash && groups < 4) return 2;
   const bool edge = !fullFusion && !grid && !flash && n % 64 <= 16 && (fusion || oi || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
+  const bool pair16 = grid16 && n <= 512 && qt % 2 == 0;
   const bool triple = d64 && (gated || (qt >= 6 && (qt % 3 != 1 || qt >= 12)));
   const int items64 = triple ? ((qt+2)/3)*n*4 : qt*((n+1)/2)*4;
   const int tokenR = n <= 384 || (n >= 513 && n <= 576) ? 1 : 2;
   const int tokenItems = 5 * 16 * ((qt + tokenR - 1) / tokenR);
   const int tiles = token ? (tokenR == 1 ? tokenItems : sms) :
-                    d64 ? items64 : streamed ? sms : flash ? groups * qt :
+                    d64 ? items64 : (streamed || pair16 || (grid16 && n > 640)) ? sms : flash ? groups * qt :
                     grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
   const int blocks = token ? tiles : std::min(tiles, sms);
   const size_t pairBytes = size_t(L) * L * 512;
@@ -243,7 +245,7 @@ int main(int argc, char** argv) {
   if (flash) {
     const unsigned D = d64 ? 64 : 32, W = D * heads;
     const unsigned stride = (L + 7) / 8 * 8;
-    const auto qkvg = buffer(size_t(L)*L*8*W, d64 && !gated ? 0x3800 : 0x2020);
+    const auto qkvg = buffer(size_t(L)*L*8*W, (grid16 || d64) && !gated ? 0x3800 : 0x2020);
     const auto bias = makeBias(heads, stride);
     att.mq = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);
     att.mg = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
@@ -394,7 +396,7 @@ int main(int argc, char** argv) {
       f.tm_w = k.layout == 64 ? map64 : map32;
     }
 #ifdef FLASH_PROBE
-    if (streamed) {
+    if (streamed || grid16) {
       const int q = k.layout;
       if (q != 1 && q != 2) std::exit(1);
       const int rows = 4 / q;
@@ -445,6 +447,15 @@ int main(int argc, char** argv) {
     tensor = scores * (64/(gated ? 703.3e6 : 371.6e6) + 72/371.6e6);
     hbm = (channels*(gated ? 5 : 8) + double(n)*n*8)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
     l2 = (channels*((gated ? 2 : 4) + (gated ? 3 : 4)*sets) + double(n)*n*(triple ? n : (n+1)/2)*8) / (78000.*sms);
+  } else if (grid16) {
+    const int rows = pair16 ? 2 : 4, sets = qt * rows / 4;
+    const int last = n > 640 ? ((n-1)%64/16+1)*16 : !pair16 && (n-1)%64 < 16 ? 16 : 64;
+    const double scores = double((n+rows-1)/rows*rows) * heads * qt*64 * ((qt-1)*64+last);
+    const double channels = double(n)*n*128;
+    tensor = scores * 72/371.6e6;
+    hbm = (channels*6 + double(n)*n*8)/1.949e6 + channels*2/1.986e6;
+    const double bias = n <= 640 ? double(blocks)*qt*8192*(4/rows) : double(n)*n*8*((n+3)/4);
+    l2 = (channels*(2+4*sets) + bias) / (78000.*blocks);
   } else if (streamed) {
     // Report the candidate's geometry. The reference can pair queries.
     const int q = kernels.back().layout, rows = 4 / q, sets = (qt+q-1)/q;

@@ -6488,3 +6488,85 @@ The column labels indicate the output type.
 At 1,305 half took 158.39 us (2.75× L2 floor). All 168 comparisons
 matched byte for byte across 21 lengths, both layouts, both output
 types and ordinary or rising bias. See dev/probes/tri90.md.
+
+### H100 PCIe, streamed D32 half triangle attention, 2026-12-13
+
+The old 1,305-token half path took 6,390 us against estimated floors
+of 898 us HBM, 1,788 us tensor (candidate shape) and 2,609 us L2.
+For all D32 half Q/K kernels, take the H100 and OPUS generalization
+(0c6a303 and 456b7497) of our packed maxima and joined P [V | 1]
+product. The joined operation preserves the reduction order. The
+half2 comparison uses the float threshold rounded down to half.
+This alone gave 1.044/1.073/1.095/1.093× at 261/522/783/1305.
+
+For long grids use the 16/32/48/64-column final product and keep
+one query tile per row, four rows per block. Move the two half
+score helpers from tok90 to flash90 so both use the same PTX.
+Against the joined version at 783/1305, reducing padding gave
+1.089/1.047×. Sharing K/V between two queries gave 1.010/1.044×
+as both lengths paid for an extra query tile. Adjacent heads
+instead of adjacent row groups gave 1.086/1.046× for a single
+query and 1.024/1.017× for paired queries. Keep the row order.
+
+When the output projection computes the gate, specialize away
+the unused space for the gate in both query buffers (32 KiB).
+The old four-stage ring would have required 242 KiB plus barriers.
+With only Q it fits in 210 KiB plus barriers. Two stages gave
+0.876/0.889×, three gave 1.114/1.056× and four gave 1.110/1.054×
+relative to the joined version. Four was also faster at 657,
+1024, 1044 and 1400. Use four on the 114-SM H100, n=641–1400,
+four heads with the gate in the output projection.
+
+The streaming path versus the joined resident version at 512/522
+was 0.941/1.119×, or 0.923/1.083× with rising bias. Tested an
+earlier switch at 513 in production. At 522 the full 16-bit fold
+directly comparing the two schedules in three ABBA groups after
+warmup was 3247.85 ms resident vs 3260.60 ms streamed. Streaming
+cost 15.30 ms in the trunk and 12.15 ms overall in paired calls.
+Keep the resident schedule through 640. Isolated comparisons
+do not include cache traffic from the adjacent projections.
+
+Final flash16 probe vs fb5b3fe6, times in microseconds. The
+floor column uses the larger of the candidate's tensor, HBM and
+L2 estimates. The last column changes bias to force rescaling.
+
+| Tokens | Prior | New | Floor | Speedup | Rising bias |
+|---|---:|---:|---:|---:|---:|
+| 261 | 77.26 | 73.81 | 35.9 | 1.047× | 1.032× |
+| 512 | 345.57 | 317.73 | 138.2 | 1.088× | 1.053× |
+| 522 | 488.74 | 467.84 | 158.3 | 1.045× | 1.061× |
+| 640 | 795.94 | 737.75 | 257.7 | 1.079× | 1.049× |
+| 641 | 985.12 | 806.26 | 331.6 | 1.222× | 1.156× |
+| 783 | 1647.34 | 1359.83 | 584.7 | 1.211× | 1.160× |
+| 1044 | 3468.30 | 2951.65 | 1354.2 | 1.175× | 1.119× |
+| 1305 | 6558.04 | 5643.96 | 2609.3 | 1.162× | 1.106× |
+| 1400 | 8020.94 | 7077.50 | 3156.5 | 1.133× | 1.074× |
+
+
+All 24 sizes matched byte for byte with both bias patterns.
+The rotating token probe also matched at 522/678/1044/1305.
+
+### H100 PCIe experiment, a single 5D TMA transfer for four K/V rows
+
+Tried a different contract between the input projection and attention.
+Move the 32-channel heads into separate planes, contiguous across all
+tokens in a row. A single 5D load then fills the four query tiles.
+One 32 KiB load per stage brings in all four rows of K and V in place
+of eight 4 KiB loads. When row is the innermost of the three outer
+axes, place all four K tiles before all four V tiles in shared memory.
+Otherwise alternate K and V per row. Tested with the same input values
+repacked before timing. Each layout matched the streamed half kernel
+byte for byte. H denotes head, R row and P projection (Q/K/V).
+
+| Outer axes, slowest first | 783 | 1044 | 1305 |
+|---|---:|---:|---:|
+| P H R | 1.004× | 1.022× | 1.020× |
+| R P H | 1.002× | 1.021× | 1.022× |
+| R H P | 1.009× | 1.022× | 1.022× |
+| H P R | 1.005× | 1.022× | 1.011× |
+
+The first layout took 5485 us at 1305 against a 2609 us L2
+estimate (2.10×). Combining transfers left the byte count unchanged.
+These results cover the attention consumer only. A producer would
+need to write planes directly to avoid a separate repacking pass.
+Keep this outside production until both kernels are measured together.

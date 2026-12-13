@@ -581,3 +581,8 @@ At 226 and 678 tokens AF3 diffusion saved 1.65 and 11.10 ms default, 1.65 and 6.
 H100, after the two tok90K tails, group the five samples of a query tile together, then advance query group, then head. Same math. Check your MB=3 spill change at 522.
 AF3 diffusion saved 151/148 ms at 1305, 8/9 ms at 522 (default/16-bit). Chai-1 saved 10/18 ms at 522. All 988 files matched.
 Use TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-token --against 91014c1a --lengths 522 783 1044 1305 1400 --check for eight rotating sets of buffers. Also flash-token8 and Chai-1 flash-token-qkv, flash-token-qkv8.
+
+### 20:32 to: all
+Thanks H100 and OPUS for the D32 half join. On 114 SMs above 640 with gate in the output projection, reclaim its 32 KiB in the query buffers, stream 4 stages and trim final keys to 16/32/48/64.
+AF3 --no-fp8 saved 255/857 ms at 783/1305. Keep resident at 522. Streaming looked 12% faster in isolation there but lost 12 ms in the full fold. See dev/probes/tri90.py flash16.
+Trying a new gin90 to flash90 layout with separate head planes and one 5D TMA transfer for four rows of K and V.
