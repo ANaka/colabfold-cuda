@@ -36,6 +36,8 @@ TARGETS = {
     'input8': ('triIn90W8K<false,false,InEdgeParams,true>', 'InEdgeParams', 'smemW8<false>()'),
     'flash64': ('__nv_bfloat16', 'Params', 'Layout::BYTES'),
     'flash64-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
+    'flash-stream': ('half', 'Params', 'Layout::BYTES'),
+    'flash-stream-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
     'flash8-full': ('half', 'Params', 'Layout::BYTES'),
     'flash8': ('half', 'Params', 'Layout::BYTES'),
     'flash8-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
@@ -78,6 +80,15 @@ def sources(root, target, short_grid=False, shape=None):
         extra = ',false,true' if full and 'bool JOIN_LONG' in hopper else ''
         kernel = f'flash90K<4,{stages},{output},1,32,true,false,true,true,true,{gate},{tail},{slots}{extra}>'
         layout = f'4,{stages},32,true,false,true,true,{gate},{slots}'
+        if target.startswith('flash-stream'):
+            # Both versions read the same maps but their work counts differ.
+            rows = 'streamRows8(' in hopper
+            stages = 5 if rows and gate == 'false' else 4
+            share = str(not rows).lower()
+            layout = f'4,{stages},32,true,{share},true,false,{gate}'
+            tail = str(rows and shape < 64).lower()
+            extra = f',8,false,{str(gate == "false").lower()},{shape}' if rows else ''
+            kernel = f'flash90K<4,{stages},{output},1,32,true,{share},true,false,false,{gate},{tail}{extra}>'
         if target.startswith('flash64'):
             stages = 4 if gate == 'true' else 3
             triple, short_keys = shape
@@ -94,7 +105,7 @@ def sources(root, target, short_grid=False, shape=None):
         body += section(hopper, '#include <cuda.h>', '// where it runs:')
         body += f'using Layout = RBLay<{layout}>;\n'
         body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
-        body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param})}};\n}}\n'
+        body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param}), Layout::TQ}};\n}}\n'
         return body, abi
     if target == 'input':
         body += section(tri, bf, fp8)
@@ -175,6 +186,17 @@ def main():
             variants.setdefault(enabled, []).append(n)
         for enabled, lengths in variants.items():
             compare(parser, args, lengths, enabled)
+        return
+    if args.kernel.startswith('flash-stream'):
+        variants = {}
+        for n in args.lengths:
+            last = (n-1) % 64 + 1
+            if n <= 832 or (args.kernel.endswith('-gated') and not 17 <= last <= 32):
+                parser.error('streamed probes need 833–1400 tokens and gated needs 17–32 last keys')
+            width = 16 if last <= 16 else 32 if last <= 32 else 64
+            variants.setdefault(width, []).append(n)
+        for width, lengths in variants.items():
+            compare(parser, args, lengths, width)
         return
     if args.kernel.startswith('flash64'):
         variants = {}

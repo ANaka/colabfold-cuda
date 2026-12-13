@@ -59,7 +59,7 @@ static CUdeviceptr buffer(size_t bytes, unsigned short bits) {
 struct Kernel {
   CUmodule mod;
   CUfunction fn;
-  int threads, smem;
+  int threads, smem, queries = 0;
   std::vector<float> times;
   Kernel(const char* path, int size) {
     CK(cuModuleLoad(&mod, path));
@@ -70,12 +70,13 @@ struct Kernel {
     CUdeviceptr cfg;
     size_t bytes;
     CK(cuModuleGetGlobal(&cfg, &bytes, mod, "config"));
-    int values[3];
-    if (bytes != sizeof(values)) std::exit(1);
+    int values[4]{};
+    if (bytes != 3 * sizeof(int) && bytes != sizeof(values)) std::exit(1);
     CK(cuMemcpyDtoH(values, cfg, bytes));
     if (values[2] != size) { std::fprintf(stderr, "Parameter size mismatch\n"); std::exit(1); }
     threads = values[0];
     smem = values[1];
+    queries = values[3];
     CK(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
   }
 };
@@ -88,9 +89,11 @@ int main(int argc, char** argv) {
   const bool grid = name == "grid" || name == "grid-t";
   const bool wide = name == "flash8-full";
   const bool d64 = name == "flash64" || name == "flash64-gated";
-  const bool gated = name == "flash8-gated" || name == "flash64-gated";
-  const bool flash = d64 || wide || gated || name == "flash8";
-  if (flash && !d64 && (n > 832 || wide != ((n - 1) % 64 >= 16))) return 2;
+  const bool streamed = name == "flash-stream" || name == "flash-stream-gated";
+  const bool gated = name == "flash-stream-gated" || name == "flash8-gated" || name == "flash64-gated";
+  const unsigned heads = streamed && gated ? 12 : 4;
+  const bool flash = streamed || d64 || wide || gated || name == "flash8";
+  if (flash && !streamed && !d64 && (n > 832 || wide != ((n - 1) % 64 >= 16))) return 2;
   const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fusion8;
   const bool oi = name == "out-in8";
   const bool fp8 = name == "input8" || name == "input8-unsplit" || fusion8 || oi;
@@ -137,7 +140,7 @@ int main(int argc, char** argv) {
   const bool edge = !grid && !flash && n % 64 <= 16 && (fusion || oi || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
   const bool triple = d64 && (gated || (qt >= 6 && (qt % 3 != 1 || qt >= 12)));
   const int items64 = triple ? ((qt+2)/3)*n*4 : qt*((n+1)/2)*4;
-  const int tiles = d64 ? items64 : flash ? groups * qt : grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
+  const int tiles = d64 ? items64 : streamed ? sms : flash ? groups * qt : grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
   const size_t pairBytes = size_t(L) * L * 512;
   CUdeviceptr z = flash ? 0 : buffer(pairBytes, 0x3f00);
   CUdeviceptr gamma = buffer(1024, 0), beta = buffer(1024, 0);
@@ -167,14 +170,14 @@ int main(int argc, char** argv) {
 #ifdef FLASH_PROBE
   fl90::Params att{};
   if (flash) {
-    const unsigned D = d64 ? 64 : 32, W = D * 4;
+    const unsigned D = d64 ? 64 : 32, W = D * heads;
     const unsigned stride = (L + 7) / 8 * 8;
     const auto qkvg = buffer(size_t(L)*L*8*W, d64 && !gated ? 0x3800 : 0x2020);
-    const auto bias = buffer(size_t(L)*stride*8, 0x3800);
+    const auto bias = buffer(size_t(L)*stride*heads*2, 0x3800);
     const char* stress = std::getenv("FLASH_STRESS");
     if (stress && std::atoi(stress)) {
       // Raise the bias every tile to exercise the running-max rescale.
-      std::vector<uint16_t> ramp(size_t(L)*stride*4);
+      std::vector<uint16_t> ramp(size_t(L)*stride*heads);
       for (size_t i = 0; i < ramp.size(); ++i) {
         const unsigned tile = (i % stride) / 64;
         ramp[i] = static_cast<uint16_t>((tile ? 0x4800 + (tile - 1)*0x200 : 0x3800) + (i*37 % 128));
@@ -183,14 +186,14 @@ int main(int argc, char** argv) {
     }
     att.mq = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);
     att.mg = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    att.mb = tiled(bias, hf, {stride,L,4}, {64,64,1});
+    att.mb = tiled(bias, hf, {stride,L,heads}, {64,64,1});
     att.mk8 = tiled(qkvg, u8, {8*W,L,L}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
     att.mq8 = tiled(qkvg, u8, {8*W,L,L}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
     att.out = reinterpret_cast<void*>(output(size_t(L)*L*W*(gated ? 1 : 2)));
     att.outRowStride = L*W;
     att.outPosStride = W;
     att.n = att.rows = n;
-    att.heads = 4;
+    att.heads = heads;
     att.items = d64 ? tiles : qt * ((n+3)/4) * 4;
     att.scale = d64 ? 0.125f : 0.1767766953f;
     att.outSc = gated ? (d64 ? 4.f : 8.f) : 1.f;
@@ -320,6 +323,14 @@ int main(int argc, char** argv) {
   CK(cuEventCreate(&start, 0));
   CK(cuEventCreate(&stop, 0));
   auto launch = [&](Kernel& k) {
+#ifdef FLASH_PROBE
+    if (streamed) {
+      const int q = k.queries;
+      if (q != 1 && q != 2) std::exit(1);
+      const int rows = 4 / q;
+      att.items = ((qt+q-1)/q) * ((n+rows-1)/rows) * heads;
+    }
+#endif
     CK(cuLaunchKernel(k.fn, std::min(tiles,sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
   };
   constexpr int reps = 8;
@@ -356,6 +367,16 @@ int main(int argc, char** argv) {
     tensor = scores * (64/(gated ? 703.3e6 : 371.6e6) + 72/371.6e6);
     hbm = (channels*(gated ? 5 : 8) + double(n)*n*8)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
     l2 = (channels*((gated ? 2 : 4) + (gated ? 3 : 4)*sets) + double(n)*n*(triple ? n : (n+1)/2)*8) / (78000.*sms);
+  } else if (streamed) {
+    // Report the candidate's geometry. The reference can pair queries.
+    const int q = kernels.back().queries, rows = 4 / q, sets = (qt+q-1)/q;
+    const int last = (n-1) % 64 + 1;
+    const int tail = q == 2 ? 64 : last <= 16 ? 16 : last <= 32 ? 32 : 64;
+    const double scores = double((n+rows-1)/rows*rows) * heads * sets*q*64 * ((qt-1)*64+tail);
+    const double channels = double(n)*n*32*heads;
+    tensor = scores * (32/703.3e6 + 40/371.6e6);
+    hbm = (channels*(4+gated) + double(n)*n*2*heads)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
+    l2 = (channels*(1+gated+3*sets) + double(n)*n*2*heads*((n+rows-1)/rows)) / (78000.*sms);
   } else if (flash) {
     const double scores = double((n+3)/4*4) * 4 * qt*64 * ((qt-1)*64+(wide ? 64 : 16));
     tensor = scores * (32/703.3e6 + 40/371.6e6);

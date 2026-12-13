@@ -5977,3 +5977,102 @@ mean, median and maximum 0.03193, 0.02802 and 0.07058 Å, mean
 pLDDT 94.74875 on both builds. This checks equivalence to the
 parent. AF3 has no LF_E8_SAT instrumentation here. The C++ pin
 and AF3, AF2 and EF2 gates passed.
+
+### H100A, 2026-12-13, stream one bias tile over four rows
+
+The D32 FP8 grid path above 832 tokens used two rows and two
+64-query tiles per block. At 1,044 that rounds 17 query tiles
+up to 18. Keeping the same four consumers but assigning each
+one a different row halves the bias reads per row, eliminates
+the padded query tile and increases the number of K/V reads.
+Use five stages with a separate gate and four with an integrated
+gate. In the separate gate case combine the value and row sum
+in one 40-column product and use packed maxima.
+
+At 1,044 tokens the last tile has 20 live keys. Issue a 32-key
+score product followed by two value products. The final TMA
+transfer stays full sized. Padded keys get a score of minus
+infinity and contribute zeros. The live keys and their order
+are unchanged. Dispatch this case for both output types from
+17 through 32 live keys. Only the separate gate path changes
+for 1–16 and 33–64 live keys. On 114 SMs from 833 through
+1,400 tokens, use four 32-wide heads for the separate gate
+and twelve for the integrated gate.
+
+Experiments on the separate gate path, 1,044 tokens, against
+e6a098f2. Keep the 40-column product when testing the resident
+layouts. The two-stage four-row layout needed more shared memory
+than available for the integrated gate, so that variant was
+only timed with a separate gate.
+
+| Schedule | Control µs | Trial µs | Ratio |
+|---|---:|---:|---:|
+| Resident, four rows, two stages | 3058.81 | 3681.08 | 0.831× |
+| Resident, three rows, three stages | 3209.13 | 3498.09 | 0.917× |
+| Resident, three rows, two stages | 3022.62 | 4074.37 | 0.742× |
+| Stream two rows, group heads by row | 3167.78 | 3181.09 | 0.996× |
+| Stream two rows, combined product | 3261.79 | 3117.91 | 1.046× |
+| Stream four rows, combined product | 3274.66 | 2942.62 | 1.113× |
+| Also group heads by row | 3271.87 | 3015.45 | 1.085× |
+| Six stages, full last tile | 3300.51 | 2962.47 | 1.114× |
+| Four stages, packed maxima, 32-key last tile | 3388.02 | 2707.10 | 1.252× |
+| Five stages, packed maxima, 32-key last tile | 3388.18 | 2700.61 | 1.255× |
+
+The four-row resident layout at 1,044 has only six groups
+of 17 blocks. Minimum K/V and query reads alone at 78 GB/s
+per SM take 911.8 µs, leaving the measured time about 4×
+that floor. On the integrated gate path, a 32-key product with
+only 16 live keys at 848 took 1620 vs 1605 µs, so this path
+keeps the earlier two-query schedule for short tails.
+
+Final single-grid tests with dev/probes/tri90.py flash-stream
+and flash-stream-gated. All values in µs, ordinary bias. Floors
+charge the candidate layout. The launch floor is 2.07 µs.
+
+| Output | Tokens | Tensor | HBM | L2 | Control | Trial | Trial / floor |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Half | 900 | 482.7 | 320.5 | 700.3 | 2442.35 | 1908.34 | 2.72× |
+| Half | 960 | 542.0 | 364.7 | 809.3 | 2581.64 | 2194.71 | 2.71× |
+| Half | 1044 | 734.8 | 431.3 | 1071.8 | 3472.06 | 2713.06 | 2.53× |
+| Half | 1305 | 1412.9 | 673.9 | 2070.0 | 6393.60 | 5316.11 | 2.57× |
+| Half | 1400 | 1700.2 | 775.6 | 2507.5 | 7287.67 | 6710.88 | 2.68× |
+| FP8 | 1044 | 2204.3 | 1297.9 | 3262.5 | 10103.91 | 9264.24 | 2.84× |
+| FP8 | 1305 | 4238.6 | 2027.9 | 6283.5 | 19179.54 | 18028.67 | 2.87× |
+
+The pilot used four heads for both outputs. All 38 ordinary
+and rising-bias comparisons matched byte for byte against
+e6a098f2, as did a 522-token resident control. The four-head
+guard missed OpenDDE entirely, with the full call 14.7 ms
+slower in 44.8 s. The FP8 rows above use the corrected
+twelve-head layout. All eight twelve-head comparisons using
+ordinary and rising bias matched byte for byte. The pilot with
+four heads on the gated path and the corrected build have
+identical .nv_fatbin sections. Only the host selection of the
+gated path changed. For the 1,305-token AF3 run the pilot
+and rebuilt executable had identical
+loadable sections, verified by comparing objcopy -O binary.
+Eight bytes differed in the non-loaded ELF string table.
+
+Warm call medians in ms, one warm ABBA group followed by one
+timed ABBA group. Report savings paired by occurrence. Use
+aligned 5CAJ A four or five times, seed 0, 11 passes, five
+samples and 200 diffusion steps except 50 for RoseTTAFold3.
+Use 225 or 240 match columns of each of four copies for 900
+and 960 tokens, truncating each aligned sequence accordingly.
+
+| Model | Tokens | Trunk | Saving | Whole call | Saving | Wins |
+|---|---:|---:|---:|---:|---:|---:|
+| AF3 | 900 | 6987.10 → 6765.60 | 221.50 | 9147.05 → 8914.90 | 232.15 | 2/2 |
+| AF3 | 960 | 7505.60 → 7238.75 | 266.85 | 9811.30 → 9544.95 | 266.35 | 2/2 |
+| AF3 | 1044 | 9842.80 → 9587.00 | 255.80 | 12557.95 → 12290.35 | 267.60 | 2/2 |
+| RoseTTAFold3 | 1044 | 10297.80 → 10050.55 | 247.25 | 11428.80 → 11173.90 | 254.90 | 2/2 |
+| OpenBind-0 | 1044 | 9852.55 → 9598.65 | 253.90 | 12566.30 → 12300.00 | 266.30 | 2/2 |
+| Boltz-2 | 1044 | 14271.60 → 13989.60 | 282.00 | 17447.40 → 17146.40 | 301.00 | 2/2 |
+| OpenDDE | 1044 | 36655.70 → 36452.50 | 203.20 | 44901.15 → 44700.70 | 200.45 | 2/2 |
+| AF3 | 1305 | 16522.20 → 16053.45 | 468.75 | 20280.95 → 19799.90 | 481.05 | 2/2 |
+
+All 1,008 PDB and JSON comparisons across these eight cases
+matched the first control byte for byte. The 1,050-token AF3
+check with GOL also matched in all 144 files across eight seeds
+and five samples each. Ligand bond RMS error had mean 0.03272 Å,
+median 0.03098 Å and maximum 0.05896 Å. Mean pLDDT was 85.77325.

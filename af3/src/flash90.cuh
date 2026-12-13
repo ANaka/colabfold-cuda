@@ -103,6 +103,11 @@ FL90_DEVI void mmaS8Tail(uint32_t (&d)[4], const uint32_t* a, uint64_t b) {
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+FL90_DEVI void mmaS8Half(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n32k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 FL90_DEVI void mmaSTail(uint32_t (&d)[4], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n16k16.f16.f16.f16 {%0,%1,%2,%3}, {%4,%5,%6,%7}, %8, 1, 1, 1, 0;\n"
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
@@ -207,7 +212,7 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false, int TAIL_K = 16>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT>;
@@ -467,12 +472,13 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     for (int i = 0; i < 4; ++i) l[i] = 0.f;
     constexpr bool join64 = D == 64 && ROW_HEADS;
     constexpr bool join32 = D == 32 && K8 && Q8 && RB && !QQ && SHORT_K;
-    constexpr bool packedMax = join64 || join32;
+    constexpr bool packedMax = join64 || join32 || (JOIN_LONG && !RB);
     float mx0 = -INFINITY, mx1 = -INFINITY;
     __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
     // running max, accumulation order, and producer/consumer phase for every live key.
     static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
+    static_assert(TAIL_K != 32 || (K8 && D == 32));
     auto attend = [&](int t, auto width) {
       constexpr int N = decltype(width)::value;
       const int s = u % NST;
@@ -505,6 +511,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 #pragma unroll
         for (int ks = 0; ks < D / 32; ++ks)
           mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
+      } else if constexpr (N == 32) {
+        mmaS8Half(S, qa[0], desc32(kS));
       } else if constexpr (K8) {
 #pragma unroll
         for (int ks = 0; ks < D / 32; ++ks) mmaS8(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
@@ -590,7 +598,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
           if constexpr ((join32 && !GATED) || JOIN_LONG) {
-            static_assert(D == 32 && RB && !QQ && K8 && Q8 && !GATED);
+            static_assert(D == 32 && !QQ && K8 && Q8 && !GATED);
             // V is N-major with 64-byte swizzling. Its next 32-column
             // block starts at the leading dimension offset. Point it at
             // the shared ones. Both descriptor fields count 16-byte units.
@@ -613,7 +621,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     };
     if constexpr (SHORT_K) {
       for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
-      attend(tiles - 1, std::integral_constant<int, 16>{});
+      attend(tiles - 1, std::integral_constant<int, TAIL_K>{});
       ++u;
     } else {
       for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
@@ -707,6 +715,24 @@ inline void resident8(const Params& p, int n, int sms, unsigned blocks) {
   else launch(std::false_type{});
 }
 
+// Above the resident bias limit, share one streamed bias tile over
+// four rows. A single query tile avoids an extra 64 queries when
+// the number of tiles is odd. The TMA ring still transfers full tiles.
+template <bool GATED, int LAST>
+inline void streamRows8(const Params& p, int sms) {
+  constexpr int stages = GATED ? 4 : 5;
+  using OT = std::conditional_t<GATED, uint8_t, half>;
+  using Layout = RBLay<4, stages, 32, true, false, true, false, GATED>;
+  static_assert(Layout::BYTES <= 232448);
+  auto kernel = flash90K<4, stages, OT, 1, 32, true, false, true, false, false, GATED, LAST < BK, 8, false, !GATED, LAST>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+    ready = true;
+  }
+  kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+}
+
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
           size_t ors, size_t ops) {
@@ -777,6 +803,13 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 else launch(std::false_type{}, std::false_type{});
                 continue;
               }
+            }
+            if (sms == 114 && heads == 4 && n > 13 * BK && n <= 1400) {
+              const int last = (n - 1) % BK + 1;
+              if (last <= 16) streamRows8<false, 16>(p, sms);
+              else if (last <= 32) streamRows8<false, 32>(p, sms);
+              else streamRows8<false, BK>(p, sms);
+              continue;
             }
             // n > 512 (or AF3_FL_RB=0): 2 rows x 2 qt, 4 stages (tightened K8 slot + 0 dead gate regs)
             p.items = qtp * rg2 * heads;
@@ -1011,6 +1044,10 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
           if (useShort) launch(std::true_type{}); else launch(std::false_type{});
           continue;
         }
+      }
+      if (sms == 114 && heads == 12 && n > 13 * BK && n <= 1400 && (n - 1) % BK / 16 == 1) {
+        streamRows8<true, 32>(p, sms);
+        continue;
       }
       p.items = qtp * rg2 * heads;
       using LGS = RBLay<4, 4, 32, true, true, true, false, true>;

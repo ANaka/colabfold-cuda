@@ -152,3 +152,24 @@ When logical padding is needed, the plane stride rounds up to
 32 bytes below 512 padded tokens and 64 bytes above. Lengths
 still need to fit the direct edge geometry. Without the flag
 the original fixed specializations and pitch controls remain.
+
+### Streamed grid attention above 832 tokens
+
+Use `flash-stream` for the FP8 query and key path with a separate
+gate and `flash-stream-gated` for fused FP8 output. The latter is
+restricted to 17–32 live keys in the last tile. Both time a square
+grid with 32-wide heads. The separate gate uses four heads and
+the fused gate uses twelve as in OpenDDE. The runner reads the query tile count
+from each module to set the correct number of work items for both
+the old two-query and new one-query kernels. Use an earlier revision
+with the same parameter structure for comparisons.
+
+```sh
+python3 dev/probes/tri90.py flash-stream --against e6a098f2 --lengths 900 960 1044 1305 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash-stream-gated --against e6a098f2 --lengths 980 1044 1305 --check
+```
+
+The printed floors apply to the candidate. The tensor estimate
+includes padded rows, queries and the executed final score tile.
+The L2 estimate charges a bias read per row group and K/V reads
+per query group. The HBM estimate counts unique inputs and outputs.
