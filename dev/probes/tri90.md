@@ -94,3 +94,20 @@ with separate products can be compared directly to the new
 ```sh
 python3 dev/probes/tri90.py flash8-full --against f42fc9d3 --lengths 529 576 600 812 --check
 ```
+
+## FP8 triangle row alignment
+
+Set `TRI90_PLANE_ALIGN` to 16, 32, 64 or 128 bytes for input8,
+input8-unsplit, out-in8 and fusion8. The default 16 keeps the
+original square allocation. The runner reports the contraction
+dimension as np and the physical row length in bytes as pitch.
+The maps retain the logical bounds of the square. Use the same
+pitch for both modules when checking a kernel change. Varying
+the pitch between runs also changes the synthetic data seen by
+each row. Use a whole-model comparison to check that changing
+the layout preserves results on identical inputs.
+
+```sh
+TRI90_PLANE_ALIGN=32 python3 dev/probes/tri90.py input8-unsplit --lengths 261
+TRI90_PLANE_ALIGN=64 python3 dev/probes/tri90.py out-in8 --against 731f257c --lengths 522 783 1037 --check
+```

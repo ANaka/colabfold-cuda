@@ -3421,3 +3421,84 @@ one timed group. Across the 1,174 trunk calls triOutIn90K took
 2.20× the HBM floor. The 20 confidence calls took 9.98 → 10.03
 ms. The profiled fold saved 5.65 ms. Both profiles include the
 same five samples. The profile confirms a modest kernel gain.
+
+### H100A, 2026-12-13, align the FP8 planes independently of contraction size
+
+Adapted the plane stride and chain8 from H100 e8fcea31. Keep
+the previous Lp table, including 784 → 800. For the padded FP8
+product path on the 114-SM H100, use a physical row pitch rounded
+to 32 bytes below 512 and 64 from there. Keep the tensor maps'
+logical dimensions at Lp and use the new pitch for their strides.
+Also pass the pitch to cuBLASLt, allocation, zeroing and saturation
+counters. The flattened 64-column grid stays unchanged. Set
+EF2_PLANE_LD=0 for square allocation in a diagnostic run.
+
+Separately, the first FP8 matrix product in each eight-step
+chain now overwrites the accumulator. The remaining seven add
+to it. Keep the zero initialization of the mixed precision
+kernel's half product. The standalone out-in8 and fusion8
+probes on square planes gave the following µs per launch.
+All six output checks matched. Floors take the maximum of
+tensor, HBM, L2 and a 2.07 µs launch.
+
+| Kernel | Tokens | Floor | Before | First product initializes D |
+|---|---:|---:|---:|---:|
+| out-in8 | 261 | 62.0 | 131.63 | 130.51 |
+| out-in8 | 522 | 247.9 | 467.66 | 459.65 |
+| out-in8 | 783 | 557.7 | 1021.74 | 1022.11 |
+| fusion8 | 261 | 93.0 | 176.64 | 176.45 |
+| fusion8 | 522 | 359.7 | 719.41 | 704.85 |
+| fusion8 | 783 | 801.9 | 1643.16 | 1633.18 |
+
+Tried 32, 64 and 128-byte row alignment in the isolated kernels.
+At 1,037 tokens the logical dimension is 1,040, just one 16-byte
+chunk over a 1,024-byte row. Each entry is one synthetic run,
+µs per launch. The probe uses identical physical data within a
+stride. Changing the pitch changes which bytes a row sees.
+
+| Kernel | 16 | 32 | 64 | 128 | 64 / floor |
+|---|---:|---:|---:|---:|---:|
+| input8 | 1075.84 | 895.63 | 865.67 | 886.78 | 1.55× |
+| out-in8 | 1924.20 | 1770.97 | 1768.54 | 1811.99 | 1.81× |
+| fusion8 | 2781.38 | 2832.72 | 2769.52 | 2814.90 | 1.97× |
+
+At 522 and 783 the original pitch is already divisible by 32.
+Moving to 64-byte alignment alone gave mixed standalone results.
+The 522 out-in8 took 446.49 → 447.18 µs and fusion8 took 665.25
+→ 645.99 µs. See dev/probes/tri90.md for TRI90_PLANE_ALIGN.
+
+CUPTI, same new binary, EF2_PLANE_LD=0 vs default, two timed
+pairs after one warm ABBA group, 21 passes and five samples.
+Totals in ms over the trunk. At 261, alignment alone saved 7.60
+ms on the trunk and 6.85 ms on the fold. At 522 the trunk took
+1.70 ms longer and the whole call was 2.45 ms faster, effectively
+level. All output files matched.
+
+| Tokens | Input | Out/in | Output and transition | Contractions |
+|---:|---:|---:|---:|---:|
+| 261 | 92.33 → 89.92 | 175.54 → 171.09 | 252.94 → 253.73 | 135.42 → 132.10 |
+| 522 | 313.60 → 314.59 | 643.39 → 645.74 | 933.43 → 934.05 | 538.82 → 538.99 |
+
+Combined changes against 731f257c, no profiler. Aligned copies
+of 5CAJ A, one complex per call, 21 passes, 134 steps and five
+samples. Warm ABBA, two timed groups except one at 1,044.
+Timings in ms. Savings are medians of differences by occurrence.
+
+| Tokens | Trunk | Saving | Whole call | Saving | Whole call wins |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 781.45 → 769.90 | 11.90 | 1027.20 → 1014.50 | 12.70 | 4/4 |
+| 522 | 2769.50 → 2768.85 | 4.10 | 3264.40 → 3255.50 | 8.90 | 3/4 |
+| 783 | 6177.80 → 6150.15 | 22.65 | 6980.80 → 6952.60 | 21.10 | 3/4 |
+| 1044 | 11798.45 → 11739.25 | 59.20 | 13060.05 → 13002.25 | 57.80 | 2/2 |
+
+All 320 file comparisons matched. Retained the 452.9 ms control
+sampler at 522. One candidate trunk at 783 took 6209.6 ms and
+lost its pair. The broader four-length improvement is small.
+
+Seed 42 at 261 and 522 with LF_E8_SAT=1 matched 32 saved files
+across both modes. No hits over 645,732,808,704 monitored bytes,
+no monitored FP8 activity with --no-fp8. The 267-token GOL
+case matched 64 files over eight seeds and five samples each.
+Mean, median and max RMS error on five bonds were 0.02302,
+0.02292 and 0.04047 Å on both builds, mean pLDDT 93.18675.
+The C++ pin, EF2, AF3 and AF2 gates passed.

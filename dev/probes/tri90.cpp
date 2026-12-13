@@ -22,10 +22,11 @@ static void check(CUresult rc, int line) {
 using Dims = std::array<cuuint64_t, 3>;
 using Box = std::array<cuuint32_t, 3>;
 static CUtensorMap tiled(CUdeviceptr data, CUtensorMapDataType type, Dims dims, Box box,
-                         CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_128B, bool promote = false, bool transpose = false) {
+                         CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_128B, bool promote = false, bool transpose = false, unsigned pitch = 0) {
   CUtensorMap out;
   cuuint64_t bytes = type == CU_TENSOR_MAP_DATA_TYPE_UINT8 ? 1 : 2;
-  cuuint64_t strides[] = {dims[0] * bytes, dims[0] * dims[1] * bytes};
+  const cuuint64_t ld = pitch ? pitch : dims[0];
+  cuuint64_t strides[] = {ld * bytes, ld * dims[1] * bytes};
   if (transpose) std::swap(strides[0], strides[1]);
   cuuint32_t steps[] = {1, 1, 1};
   CK(cuTensorMapEncodeTiled(&out, type, 3, reinterpret_cast<void*>(data), dims.data(), strides,
@@ -112,6 +113,16 @@ int main(int argc, char** argv) {
     for (unsigned pad : {528u,688u,752u,784u,816u,848u,880u,976u,1008u}) {
       if (np == pad) { np += 16; break; }
     }
+  }
+  unsigned pitch = np;
+  if (fp8) {
+    const char* env = std::getenv("TRI90_PLANE_ALIGN");
+    const int align = env ? std::atoi(env) : 16;
+    if (align != 16 && align != 32 && align != 64 && align != 128) {
+      std::fprintf(stderr, "TRI90_PLANE_ALIGN must be 16, 32, 64 or 128 bytes\n");
+      return 2;
+    }
+    pitch = (np + align - 1) / align * align;
   }
   const int rows = (n + 1) / 2, edgeRows = (n + 7) / 8;
   const int full = (fusion || fp8 ? rows : int(np / 2)) * ((n + 63) / 64);
@@ -218,12 +229,12 @@ int main(int argc, char** argv) {
     o.num_tiles = tiles;
     outputs.push_back({z, pairBytes});
     original = buffer(pairBytes, 0x3f00);
-    CUdeviceptr x = buffer(size_t(np)*np*256, 0x2020);
-    CUdeviceptr ab = output(size_t(np)*np*512);
-    o.tm_x = tiled(x, u8, {np,np,256}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B);
-    o.tm_xe = tiled(x, u8, {np,np,256}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    o.tm_ab = tiled(ab, u8, {np,np,512}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B);
-    o.tm_abe = tiled(ab, u8, {np,np,512}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    CUdeviceptr x = buffer(size_t(pitch)*np*256, 0x2020);
+    CUdeviceptr ab = output(size_t(pitch)*np*512);
+    o.tm_x = tiled(x, u8, {np,np,256}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B, false, false, pitch);
+    o.tm_xe = tiled(x, u8, {np,np,256}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE, false, false, pitch);
+    o.tm_ab = tiled(ab, u8, {np,np,512}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B, false, false, pitch);
+    o.tm_abe = tiled(ab, u8, {np,np,512}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE, false, false, pitch);
     // The pair is traversed in transposed order for incoming triangles.
     auto pairMap = [&](Box box, bool load) {
       return tiled(z, bf, {256,L,L}, box, CU_TENSOR_MAP_SWIZZLE_128B, load, true);
@@ -252,9 +263,9 @@ int main(int argc, char** argv) {
     size = sizeof(e);
     outputs.push_back({z, pairBytes});
     original = buffer(pairBytes, 0x3f00);
-    CUdeviceptr x = buffer(size_t(np)*np*256, 0x2020);
-    e.tm_x = tiled(x, u8, {np,np,256}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B);
-    e.tm_tx = tiled(x, u8, {np,np,256}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    CUdeviceptr x = buffer(size_t(pitch)*np*256, 0x2020);
+    e.tm_x = tiled(x, u8, {np,np,256}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B, false, false, pitch);
+    e.tm_tx = tiled(x, u8, {np,np,256}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE, false, false, pitch);
     e.tm_tz = tiled(z, bf, {256,L,L}, {64,16,8});
     e.tm_o = tiled(z, bf, {256,L,L}, {64,64,1});
     e.tm_to = tiled(z, bf, {256,L,L}, {64,16,4});
@@ -285,12 +296,12 @@ int main(int argc, char** argv) {
   } else {
     setup(a);
     auto type = fp8 ? u8 : bf;
-    CUdeviceptr ab = output(size_t(np)*np*512*(fp8 ? 1 : 2));
+    CUdeviceptr ab = output(size_t(pitch)*np*512*(fp8 ? 1 : 2));
     CUdeviceptr w = buffer(256*1024*(fp8 ? 1 : 2), fp8 ? 0x2020 : 0x2400);
     a.tm_t2 = tiled(z, bf, {256,L,L}, {64,16,8}, CU_TENSOR_MAP_SWIZZLE_128B, true);
     a.tm_ab = tiled(ab, type, {np,np,512}, {64,1,64},
-                    fp8 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B);
-    a.tm_edge = tiled(ab, type, {np,np,512}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+                    fp8 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B, false, false, pitch);
+    a.tm_edge = tiled(ab, type, {np,np,512}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE, false, false, pitch);
     a.tm_w = tiled(w, fp8 ? u8 : hf, {256,1024,1}, fp8 ? Box{128,256,1} : Box{64,128,1});
     a.gamma = reinterpret_cast<float*>(gamma);
     a.beta = reinterpret_cast<float*>(beta);
@@ -321,6 +332,7 @@ int main(int argc, char** argv) {
   }
   if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, tiles, n - (qt - 1)*64);
   else std::printf("%s n=%d tiles=%d edge=%d", name.c_str(), n, tiles, edge);
+  if (fp8) std::printf(" np=%u pitch=%u", np, pitch);
   // H100 PCIe calibration in dev/ef2.md. Minimum useful HBM traffic,
   // full tiles for tensor work and one weight read per tile from L2.
   double tensor = double(tiles) * (grid ? 256 * 1088 * 256 : 128 * (oi ? 6 : fusion ? 14 : 4) * 256 * 256) /
