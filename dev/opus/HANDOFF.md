@@ -138,6 +138,15 @@ Per-kernel numbers are from the -O0 nsys trace at 261 tokens (one fold, critical
     2. Restructure with a transform warpgroup: it writes LN(pair) to smem as the MMA's A operand, so the MMA groups stop
        holding 64 + 64 accumulators plus A fragments, and an epilogue group can overlap the next tile's MMA. Target
        ~30 µs a call (−25 µs × 1184 calls ≈ −30 ms a fold).
+- **Later the same evening:**
+  - trans90's SiLU in packed f16x2: −1.8 ms trunk, taken (a648d029).
+  - toutg90's packed gated residual: −17% instructions but 0 µs, so not taken. toutg is memory-latency-bound (2 warps a
+    scheduler, DRAM 50%).
+  - One-pass LayerNorm statistics: no gain; ptxas already shares the passes.
+  - Rule of thumb: packed epilogue math pays only where instruction issue limits the kernel.
+  - For toutg, tin90 and gin90 the remaining lever is a deeper load pipeline: a TMA producer warp feeding two consumer
+    groups through more, smaller stages.
+  - `dev/opus/opmix.sh <kernel> <bin> <batch>` gives a kernel's opcode mix and stalls in one command.
 - Then run the same recipe on gin90. Take ncu stall reasons and warps per scheduler; if
   stall_wait / short_sb dominate with ~4 warps a scheduler, add warpgroups (a setmaxnreg producer group if registers
   bind). That recipe gave flash90 5%.

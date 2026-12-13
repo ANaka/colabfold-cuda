@@ -168,3 +168,12 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
 - **2:4 sparse tensor cores (wgmma .sp)**: not tried - no operand in AF3 is 2:4 sparse (dense weights, SwiGLU / SiLU not ReLU,
   softmax never exactly 0, masks all ones), so it would mean pruning half the weights: a different model. And the kernels
   are not tensor-bound (tin90 33%, trans90 54% of the pipe).
+- **LayerNorm statistics in one pass (sum + sum of squares) in tin90 / toutg90**: instructions UP slightly (7.78 -> 7.82 M,
+  10.28 -> 10.36 M) - ptxas already shares the conversions between the passes. Not taken.
+- **toutg90K (triangle multiplication output): gated residual in packed bf16x2** (sigmoid in tanh.bf16x2, pair += out s as
+  one fma.bf16x2): 10.80 -> 8.91 M instructions but the kernel time unchanged (43.7-45.3 us both) and the trunk level
+  (-1 ms, noise), pLDDT 95.41 -> 95.39. Not taken. toutg is not issue-bound: 2 warps a scheduler, 254 registers, DRAM 50%
+  of peak (~51 MB a call: product + pair read, pair written; floor ~26 us), long_sb 19% - a memory-latency kernel at
+  two stages of 48 KB a warpgroup. The packed-epilogue lever pays only where issue is the limit (tin90: -10 us; trans90:
+  -2-3 us; toutg: 0). What toutg (and tin90 / gin90) need is a deeper load pipeline: a producer warp streaming more,
+  smaller stages to two consumer groups - a restructure, not a tweak.
