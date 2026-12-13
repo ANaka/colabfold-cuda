@@ -981,14 +981,11 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
       wgmma_wait1();
       fence_regs(ag);
       const float hinvG = E8G ? 0.5f * p.invG : 0.5f;
+      const float halfScale = E8P ? 0.5f * p.invP : 0.5f;
 #pragma unroll
-      for (int e = 0; e < 16; ++e) ag[e] = fmaf(0.5f, tanhf_(ag[e] * hinvG), 0.5f);
+      for (int e = 0; e < 16; ++e) ag[e] = fmaf(halfScale, tanhf_(ag[e] * hinvG), halfScale);
       wgmma_wait0();
       fence_regs(ap);
-      if constexpr (E8P) {
-#pragma unroll
-        for (int e = 0; e < 16; ++e) ap[e] *= p.invP;
-      }
       __syncwarp();
       if (lane == 0) mbar_arrive(wEmpty + sw);
       if (b & 1) {                                        // chunk b / 2's last residual read: the producer may refill it
@@ -1183,9 +1180,13 @@ inline TriOutW& getTriOutW(const std::string& Tn, bool need8) {
 // ---------------------------------------------------------------- host: the gated output kernel (a bf16 pair; the input kernel then wrote no t2)
 inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn, float* dst = nullptr, float* output = nullptr) {
   if (dst == pair) dst = nullptr;
-  // (the gate's product e4m3 where the card's FP8 forms are on; EF2_OUT8=0 none, 3 the projection's too - measured, dev/ef2.md:
-  // the gate alone is 4% of the trunk for 0.07 A, the projection adds 2% and moves 5CAJ's pLDDT most of a point)
+  // (on Hopper: ESMFold2 defaults to EF2_OUT8=3 — gate + output projection in e4m3 — after 16-seed ATP + 12-seed GOL
+  // ligand bond audits on ef2.1; AF3 callers keep EF2_OUT8=1 by default; EF2_OUT8=0/1/3 overrides)
+#ifdef LF_EF2_BUILD
+  static const int e8 = getenv("EF2_OUT8") ? atoi(getenv("EF2_OUT8")) : (fp8TriHopper() ? 3 : 0);
+#else
   static const int e8 = getenv("EF2_OUT8") ? atoi(getenv("EF2_OUT8")) : (fp8TriHopper() ? 1 : 0);
+#endif
   const TriOutW& tw = getTriOutW(Tn, e8 != 0);
   using tc5a::map3;
   const Grid gd = grid(L, Lp);
@@ -1208,7 +1209,7 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     const int rem = L & 63, sms = smCount();
     const int body = ((L + 1) / 2) * (L / BJ), edgeTiles = body + (L + 7) / 8;
     const int fullWaves = (p.num_tiles + sms - 1) / sms, edgeWaves = (edgeTiles + sms - 1) / sms;
-    if (edgeOutOn && e8 == 1 && !dst && !output && sms == 114 && L > 192 && L < 208 && rem > 0 && rem <= 16 && edgeWaves < fullWaves) {
+    if (edgeOutOn && (e8 == 1 || e8 == 3) && !dst && !output && sms == 114 && L > 192 && L < 208 && rem > 0 && rem <= 16 && edgeWaves < fullWaves) {
       GEdgeParams e{};
       static_cast<GParams&>(e) = p;
       e.tiles_j = L / BJ;
@@ -1216,9 +1217,15 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
       e.num_tiles = edgeTiles;
       e.xEdge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {gd.pc, gd.pr, (uint64_t)CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
       e.zEdge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B);
-      static bool attrE = false;
-      if (!attrE) { smemAttrNamed((triOutG90K<1, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<edge>"); attrE = true; }
-      triOutG90K<1, GEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, G_SMEM, STREAM>>>(e);
+      if (e8 == 3) {
+        static bool attrE3 = false;
+        if (!attrE3) { smemAttrNamed((triOutG90K<3, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<3,edge>"); attrE3 = true; }
+        triOutG90K<3, GEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, G_SMEM, STREAM>>>(e);
+      } else {
+        static bool attrE = false;
+        if (!attrE) { smemAttrNamed((triOutG90K<1, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<edge>"); attrE = true; }
+        triOutG90K<1, GEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, G_SMEM, STREAM>>>(e);
+      }
       return;
     }
     auto launch = [&](auto kernel) {
@@ -1247,7 +1254,7 @@ struct FParams {
   CUtensorMap tm_x, tm_z, tm_w, tm_w8, tm_w1, tm_w2, tm_o;
   const float *gi, *bi, *go, *bo, *gt, *bt;
   int nr, nc, tiles_j, num_tiles;
-  float eps, invG, inv1, inv2;
+  float eps, invG, invP, inv1, inv2;
 };
 struct FTailParams : FParams {
   CUtensorMap tm_tx, tm_tz, tm_to;
@@ -1314,21 +1321,22 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
 }
 
 // MODE: 0 = plain 2x64 tiles, 1 = packed tail (FTailParams), 2 = direct 8x16 right-edge tiles (FEdgeParams, no pack/unpack)
-template <int MODE, typename P>
+// E8P: false = FP16 W_p (64-col on EDGE borrowing sX+48K via xRead, 32-col otherwise); true = FP8 W_p (64-col 2x32KB in sW for all MODE)
+template <int MODE, typename P, bool E8P = false>
 __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant__ P p) {
 #if LF_TRI90
-  constexpr bool TAIL = MODE == 1, EDGE = MODE == 2;
+  constexpr bool TAIL = MODE == 1, EDGE = MODE == 2, WIDE64 = E8P || EDGE, BORROW_X = !E8P && EDGE;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                     // 64 KB: prod in Phase 1; e4m3 LN(z) [0..32KB] + W2 slot 1 [32..48KB] in Phase 2
   uint8_t* sZ = sX + 2 * 64 * CZ * 2;                     // 64 KB: raw bf16 pair tile, updated in-place across Phase 1 & Phase 2
-  uint8_t* sW = sZ + BMT * CZ * 2;                        // 80 KB: 3 x 24 KB in Phase 1; 2 x 32 KB W1 + 16 KB W2 slot 0 in Phase 2
+  uint8_t* sW = sZ + BMT * CZ * 2;                        // 80 KB: Phase 1 weights; 2 x 32 KB W1 + 16 KB W2 slot 0 in Phase 2
   float* sGi = reinterpret_cast<float*>(sW + F_W_BYTES);
   float *sBi = sGi + CZ, *sGo = sBi + CZ, *sBo = sGo + CZ, *sGt = sBo + CZ, *sBt = sGt + CZ;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sBt + CZ);
   uint64_t *xFull = bars, *xEmpty = bars + 1, *zFull = bars + 2, *zEmpty = bars + 3;
   uint64_t *p1Full = bars + 4, *p1Empty = bars + 7;
   uint64_t *w1Full = bars + 10, *w1Empty = bars + 12, *w2Full = bars + 14, *w2Empty = bars + 16;
-  uint64_t *m1Done = bars + 18, *m2Done = bars + 19;
+  uint64_t *m1Done = bars + 18, *m2Done = bars + 19, *xRead = bars + 20;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
@@ -1336,9 +1344,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     sGi[i] = p.gi[i]; sBi[i] = p.bi[i]; sGo[i] = p.go[i]; sBo[i] = p.bo[i]; sGt[i] = p.gt[i]; sBt[i] = p.bt[i];
   }
   if (tid == 0) {
+    if constexpr (BORROW_X) mbar_init(xRead, 4 * NCWG);
     mbar_init(xFull, 1); mbar_init(xEmpty, 4 * NCWG);
     mbar_init(zFull, 1); mbar_init(zEmpty, NCWG);
-    for (int s = 0; s < 3; ++s) { mbar_init(p1Full + s, 1); mbar_init(p1Empty + s, 4 * NCWG); }
+    for (int s = 0; s < (WIDE64 ? 2 : 3); ++s) { mbar_init(p1Full + s, 1); mbar_init(p1Empty + s, 4 * NCWG); }
     for (int s = 0; s < 2; ++s) { mbar_init(w1Full + s, 1); mbar_init(w1Empty + s, 4 * NCWG); }
     for (int s = 0; s < 2; ++s) { mbar_init(w2Full + s, 1); mbar_init(w2Empty + s, 4 * NCWG); }
     mbar_init(m1Done, 4 * NCWG); mbar_init(m2Done, NCWG);
@@ -1405,15 +1414,43 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
       uint32_t w1c = 0, w2c = 0, p1c = 0;
       for (int it = 0; it < nIter; ++it) {
         if (it > 0) mbar_wait(m2Done, (it - 1) & 1);
-        for (int b = 0; b < 8; ++b, ++p1c) {
-          const int s = p1c % 3; const uint32_t u = p1c / 3;
-          if (u > 0) mbar_wait(p1Empty + s, (u - 1) & 1);
-          uint8_t* dst = sW + s * 24576;
-          mbar_expect(p1Full + s, 24576);
+        if constexpr (E8P) {
+#pragma unroll 1
+          for (int b = 0; b < 4; ++b) {
+            const int s = b & 1; const uint32_t u = (uint32_t)(b >> 1);
+            if (it || u) mbar_wait(p1Empty + s, (u - 1u) & 1u);
+            uint8_t* dst = sW + s * 32768;
+            mbar_expect(p1Full + s, 32768);
 #pragma unroll
-          for (int kc = 0; kc < 2; ++kc) tma_load_3d(dst + kc * 4096, &p.tm_w8, p1Full + s, 128 * kc, 32 * b, 0);
+            for (int kc = 0; kc < 2; ++kc) tma_load_3d(dst + kc * 8192, &p.tm_w8, p1Full + s, 128 * kc, 64 * b, 0);
 #pragma unroll
-          for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + 8192 + kc * 4096, &p.tm_w, p1Full + s, 64 * kc, CZ + 32 * b, 0);
+            for (int kc = 0; kc < 2; ++kc) tma_load_3d(dst + 16384 + kc * 8192, &p.tm_w8, p1Full + s, 128 * kc, CZ + 64 * b, 0);
+          }
+        } else if constexpr (BORROW_X) {
+#pragma unroll 1
+          for (int b = 0; b < 4; ++b) {
+            const int s = b & 1; const uint32_t u = (uint32_t)(b >> 1);
+            if (it || u) mbar_wait(p1Empty + s, (u - 1u) & 1u);
+            if (b == 1) mbar_wait(xRead, it & 1);
+            uint8_t* dst = sW + s * 32768;
+            uint8_t* gate = s ? sX + 49152 : sW + 65536;
+            mbar_expect(p1Full + s, 49152);
+#pragma unroll
+            for (int kc = 0; kc < 2; ++kc) tma_load_3d(gate + kc * 8192, &p.tm_w8, p1Full + s, 128 * kc, 64 * b, 0);
+#pragma unroll
+            for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + kc * 8192, &p.tm_w, p1Full + s, 64 * kc, CZ + 64 * b, 0);
+          }
+        } else {
+          for (int b = 0; b < 8; ++b, ++p1c) {
+            const int s = p1c % 3; const uint32_t u = p1c / 3;
+            if (u > 0) mbar_wait(p1Empty + s, (u - 1) & 1);
+            uint8_t* dst = sW + s * 24576;
+            mbar_expect(p1Full + s, 24576);
+#pragma unroll
+            for (int kc = 0; kc < 2; ++kc) tma_load_3d(dst + kc * 4096, &p.tm_w8, p1Full + s, 128 * kc, 32 * b, 0);
+#pragma unroll
+            for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + 8192 + kc * 4096, &p.tm_w, p1Full + s, 64 * kc, CZ + 32 * b, 0);
+          }
         }
         mbar_wait(m1Done, it & 1);
         for (int j = 0; j < TI / BH; ++j) {
@@ -1447,7 +1484,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   const uint64_t dxa = smem_desc(sX_u + (uint32_t)(cw * 8192));
   const int rho0 = 64 * cw + 16 * wiw, bar = 1 + cw;
   const bool elect = wiw == 0 && lane == 0;
-  const float hinvG = 0.5f * p.invG, hinv1 = 0.5f * p.inv1, hsi1 = 2.f * p.inv1 * p.inv1;
+  const float hinvG = 0.5f * p.invG, hinvP = 0.5f * p.invP, hinv1 = 0.5f * p.inv1, hsi1 = 2.f * p.inv1 * p.inv1;
   uint32_t p1c = 0, w1c = 0, w2c = 0;
   for (int t = 0; t < nIter; ++t) {
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
@@ -1468,15 +1505,33 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     {
       // Consume sX (prefetched mid-j=15 of prev tile) FIRST while prev TMA store (from sW) & next sZ load run in parallel
       mbar_wait(xFull, t & 1);
-      uint32_t fx[KS][4];
+      uint32_t fx[E8P ? 1 : KS][4];
+      uint32_t ex[E8P ? KS / 2 : 1][4];
+      if constexpr (E8P) {
+        uint32_t fxTmp[KS][4];
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        const int ch = 16 * ks + 8 * (m >> 1) + r8;
-        const uint32_t col = (uint32_t)((2 * wiw + (m & 1)) * 16);
-        const uint32_t offset = isEdge ? (uint32_t)(ch & 63) * 128u + col : swz128((uint32_t)(ch & 63), col);
-        ldsm_x4_t(fx[ks], xb + (uint32_t)(ch >> 6) * 8192u + offset);
+        for (int ks = 0; ks < KS; ++ks) {
+          const int ch = 16 * ks + 8 * (m >> 1) + r8;
+          const uint32_t col = (uint32_t)((2 * wiw + (m & 1)) * 16);
+          const uint32_t offset = isEdge ? (uint32_t)(ch & 63) * 128u + col : swz128((uint32_t)(ch & 63), col);
+          ldsm_x4_t(fxTmp[ks], xb + (uint32_t)(ch >> 6) * 8192u + offset);
+        }
+        ln_regs8(ex, fxTmp, sGo, sBo, lane, p.eps);
+      } else {
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+          const int ch = 16 * ks + 8 * (m >> 1) + r8;
+          const uint32_t col = (uint32_t)((2 * wiw + (m & 1)) * 16);
+          const uint32_t offset = isEdge ? (uint32_t)(ch & 63) * 128u + col : swz128((uint32_t)(ch & 63), col);
+          ldsm_x4_t(fx[ks], xb + (uint32_t)(ch >> 6) * 8192u + offset);
+        }
+        if constexpr (BORROW_X) {
+          fence_proxy_async();
+          __syncwarp();
+          if (lane == 0) mbar_arrive(xRead);
+        }
+        ln_regs(fx, sGo, sBo, lane, p.eps);
       }
-      ln_regs(fx, sGo, sBo, lane, p.eps);
       if (t > 0 && elect) {
         tma_wait_read0();
         mbar_arrive(m2Done);
@@ -1490,38 +1545,91 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         for (int ks = 0; ks < KS; ++ks) ldsm_x4(fz[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
         ln_regs8(ez, fz, sGi, sBi, lane, p.eps);
       }
+      if constexpr (WIDE64) {
 #pragma unroll 1
-      for (int b = 0; b < 8; ++b, ++p1c) {
-        const int sw = p1c % 3;
-        float ag[16], ap[16];
-        mbar_wait(p1Full + sw, (p1c / 3) & 1);
-        wgmma_fence();
-        chain32e(ag, ez, smem_desc(sW_u + sw * 24576));
-        wgmma_commit();
-        wgmma_fence();
-        chain32(ap, fx, smem_desc(sW_u + sw * 24576 + 8192));
-        wgmma_commit();
-        uint32_t rA[4], rB[4];
+        for (int b = 0; b < 4; ++b) {
+          const int sw = b & 1;
+          float ag[32] = {}, ap[32] = {};
+          fence_regs(ag); fence_regs(ap);
+          mbar_wait(p1Full + sw, (b >> 1) & 1);
+          wgmma_fence();
+          if constexpr (E8P) {
+            chain8(ag, ez, smem_desc(sW_u + sw * 32768));
+          } else {
+            chain8(ag, ez, smem_desc(sw ? sX_u + 49152 : sW_u + 65536));
+          }
+          wgmma_commit();
+          wgmma_fence();
+          if constexpr (E8P) {
+            chain8(ap, ex, smem_desc(sW_u + sw * 32768 + 16384));
+          } else {
+            chain64<0, 16>(ap, fx, smem_desc(sW_u + sw * 32768));
+          }
+          wgmma_commit();
+          uint32_t r[4][4];
+          const uint32_t row = (uint32_t)(rho0 + r8 + 8 * (m & 1));
+          const uint32_t base = sZ_u + (uint32_t)b * CHUNK_BYTES;
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const int col = 32 * b + 16 * h + 8 * (m >> 1), row = rho0 + r8 + 8 * (m & 1);
-          uint32_t r4[4];
-          ldsm_x4(r4, sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)((col & 63) * 2)));
-          rA[2 * h] = r4[0]; rB[2 * h] = r4[1]; rA[2 * h + 1] = r4[2]; rB[2 * h + 1] = r4[3];
+          for (int h = 0; h < 4; ++h)
+            ldsm_x4(r[h], base + swz128(row, (uint32_t)(32 * h + 16 * (m >> 1))));
+          wgmma_wait1();
+          fence_regs(ag);
+          const float halfScale = E8P ? hinvP : 0.5f;
+#pragma unroll
+          for (int e = 0; e < 32; ++e) ag[e] = fmaf(halfScale, tanhf_(ag[e] * hinvG), halfScale);
+          wgmma_wait0();
+          fence_regs(ap);
+          __syncwarp();
+          if (lane == 0) mbar_arrive(p1Empty + sw);
+#pragma unroll
+          for (int h = 0; h < 4; ++h) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const int u = 8 * h + 2 * j;
+              r[h][j] = pack_bf16(bflo(r[h][j]) + ap[u] * ag[u], bfhi(r[h][j]) + ap[u + 1] * ag[u + 1]);
+            }
+            stsm_x4(base + swz128(row, (uint32_t)(32 * h + 16 * (m >> 1))), r[h][0], r[h][1], r[h][2], r[h][3]);
+          }
         }
-        wgmma_wait1();
-        fence_regs(ag);
+      } else {
+#pragma unroll 1
+        for (int b = 0; b < 8; ++b, ++p1c) {
+          const int sw = p1c % 3;
+          float ag[16], ap[16];
+          mbar_wait(p1Full + sw, (p1c / 3) & 1);
+          wgmma_fence();
+          chain32e(ag, ez, smem_desc(sW_u + sw * 24576));
+          wgmma_commit();
+          wgmma_fence();
+          chain32(ap, fx, smem_desc(sW_u + sw * 24576 + 8192));
+          wgmma_commit();
+          uint32_t rA[4], rB[4];
 #pragma unroll
-        for (int e = 0; e < 16; ++e) ag[e] = fmaf(0.5f, tanhf_(ag[e] * hinvG), 0.5f);
-        wgmma_wait0();
-        fence_regs(ap);
-        __syncwarp();
-        if (lane == 0) mbar_arrive(p1Empty + sw);
-        const uint32_t chunkOff = (uint32_t)(b >> 1) * CHUNK_BYTES;
-        storeGated32(sZ_u + chunkOff + 128u * (uint32_t)rho0, b, lane, rA, rB, ap, ag);
+          for (int h = 0; h < 2; ++h) {
+            const int col = 32 * b + 16 * h + 8 * (m >> 1), row = rho0 + r8 + 8 * (m & 1);
+            uint32_t r4[4];
+            ldsm_x4(r4, sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)((col & 63) * 2)));
+            rA[2 * h] = r4[0]; rB[2 * h] = r4[1]; rA[2 * h + 1] = r4[2]; rB[2 * h + 1] = r4[3];
+          }
+          wgmma_wait1();
+          fence_regs(ag);
+#pragma unroll
+          for (int e = 0; e < 16; ++e) ag[e] = fmaf(0.5f, tanhf_(ag[e] * hinvG), 0.5f);
+          wgmma_wait0();
+          fence_regs(ap);
+          __syncwarp();
+          if (lane == 0) mbar_arrive(p1Empty + sw);
+          const uint32_t chunkOff = (uint32_t)(b >> 1) * CHUNK_BYTES;
+          storeGated32(sZ_u + chunkOff + 128u * (uint32_t)rho0, b, lane, rA, rB, ap, ag);
+        }
       }
+      if constexpr (E8P) {
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks) fence_regs(fx[ks]);
+        for (int ks = 0; ks < KS / 2; ++ks) fence_regs(ex[ks]);
+      } else {
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) fence_regs(fx[ks]);
+      }
 #pragma unroll
       for (int ks = 0; ks < KS / 2; ++ks) fence_regs(ez[ks]);
     }
@@ -1683,9 +1791,14 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 }
 
 inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN) {
+#ifdef LF_EF2_BUILD
+  static const int e8 = getenv("EF2_OUT8") ? atoi(getenv("EF2_OUT8")) : (fp8TriHopper() ? 3 : 0);
+#else
   static const int e8 = getenv("EF2_OUT8") ? atoi(getenv("EF2_OUT8")) : (fp8TriHopper() ? 1 : 0);
+#endif
   static const bool enabled = !getenv("EF2_FUSE_OUT_TRANS") || atoi(getenv("EF2_FUSE_OUT_TRANS")) != 0;
-  if (!(enabled && e8 == 1 && PAIR16 && fp8TriHopper() && use(L))) return false;
+  if (!(enabled && (e8 == 1 || e8 == 3) && PAIR16 && fp8TriHopper() && use(L))) return false;
+  const bool e8p = (e8 == 3);
   const Grid gd = grid(L, Lp);
   const int tiles_j = (int)((gd.nc + BJ - 1) / BJ);
   const int f_tiles = (int)((gd.nr + BI - 1) / BI) * tiles_j;
@@ -1697,17 +1810,18 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   const int edge_body = ((L + 1) / 2) * (L / BJ);
   const int edge_tiles = edge_body + (L + 7) / 8;
   const int edge_waves = (edge_tiles + sms - 1) / sms;
-  const bool useEdge = (edgeOtOn && L > 192 && rem > 0 && rem <= 16 && edge_waves < f_waves);
+  const bool useEdge = (edgeOtOn && L > 192 && rem > 0 && rem <= 16 && Lp >= (L / BJ) * BJ + 16 && edge_waves < f_waves);
   const bool useTail = (!useEdge && L >= 256 && rem > 0 && rem <= 24 && f_waves > t_waves);
   if (!useEdge && !useTail && (long long)f_tiles * 100 > (long long)t_tiles * 109 && f_waves > t_waves) return false;
   const TriOutW& ow = getTriOutW(TriN, true);
   const TransW& tw = getTransW(TransN, TI, true);
   using tc5a::map3;
   auto fillBase = [&](FParams& p) {
+    const uint32_t cols = (e8p || useEdge) ? 64 : 32;
     p.tm_x = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {gd.pc, gd.pr, (uint64_t)CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_z = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ow.wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.tm_w8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ow.w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ow.wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, cols, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.tm_w8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ow.w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, cols, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_w1 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w1e, {(uint64_t)CZ, (uint64_t)2 * TI, 1}, {(uint64_t)CZ, (uint64_t)2 * TI * CZ}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_w2 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w2e, {(uint64_t)TI, (uint64_t)CZ, 1}, {(uint64_t)TI, (uint64_t)CZ * TI}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
     p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, BJ, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1715,7 +1829,7 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     p.go = TRI90_F(TriN + "centerNormScale"); p.bo = TRI90_F(TriN + "centerNormOffset");
     p.gt = TRI90_F(TransN + "inputLayerNormScale"); p.bt = TRI90_F(TransN + "inputLayerNormOffset");
     p.nr = (int)gd.nr; p.nc = (int)gd.nc;
-    p.eps = 1e-5f; p.invG = 1.f / (16.f * ow.sg); p.inv1 = 1.f / (16.f * tw.s1); p.inv2 = 1.f / (4.f * tw.s2);
+    p.eps = 1e-5f; p.invG = 1.f / (16.f * ow.sg); p.invP = 1.f / (16.f * ow.sp); p.inv1 = 1.f / (16.f * tw.s1); p.inv2 = 1.f / (4.f * tw.s2);
   };
   if (useEdge) {
     FEdgeParams p{};
@@ -1724,18 +1838,30 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     p.tm_ze = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_oe = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tiles_j = L / BJ; p.body_tiles = edge_body; p.num_tiles = edge_tiles;
-    static bool attrE = false;
-    if (!attrE) { smemAttrNamed((triOutTrans90K<2, FEdgeParams>), (size_t)F_SMEM, "tri90::triOutTrans90K<edge>"); attrE = true; }
-    triOutTrans90K<2, FEdgeParams><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+    if (e8p) {
+      static bool attrE8 = false;
+      if (!attrE8) { smemAttrNamed((triOutTrans90K<2, FEdgeParams, true>), (size_t)F_SMEM, "tri90::triOutTrans90K<edge,e8>"); attrE8 = true; }
+      triOutTrans90K<2, FEdgeParams, true><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+    } else {
+      static bool attrE = false;
+      if (!attrE) { smemAttrNamed((triOutTrans90K<2, FEdgeParams, false>), (size_t)F_SMEM, "tri90::triOutTrans90K<edge>"); attrE = true; }
+      triOutTrans90K<2, FEdgeParams, false><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+    }
     return true;
   }
   if (!useTail) {
     FParams p{};
     fillBase(p);
     p.tiles_j = tiles_j; p.num_tiles = f_tiles;
-    static bool attr = false;
-    if (!attr) { smemAttrNamed((triOutTrans90K<0, FParams>), (size_t)F_SMEM, "tri90::triOutTrans90K"); attr = true; }
-    triOutTrans90K<0, FParams><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+    if (e8p) {
+      static bool attr8 = false;
+      if (!attr8) { smemAttrNamed((triOutTrans90K<0, FParams, true>), (size_t)F_SMEM, "tri90::triOutTrans90K<e8>"); attr8 = true; }
+      triOutTrans90K<0, FParams, true><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+    } else {
+      static bool attr = false;
+      if (!attr) { smemAttrNamed((triOutTrans90K<0, FParams, false>), (size_t)F_SMEM, "tri90::triOutTrans90K"); attr = true; }
+      triOutTrans90K<0, FParams, false><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+    }
     return true;
   }
   // 1-launch tail-packed path (16 < rem <= 24, saves >= 1 whole SM wave): body [body_i][body_j] + packed tail [2][tail_nc]
@@ -1757,9 +1883,15 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   p.tm_tz = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, tPair, {(uint64_t)CZ, (uint64_t)tail_nc, 2}, {(uint64_t)CZ * 2, (uint64_t)tail_nc * CZ * 2}, {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_to = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, tPair, {(uint64_t)CZ, (uint64_t)tail_nc, 2}, {(uint64_t)CZ * 2, (uint64_t)tail_nc * CZ * 2}, {64, BJ, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tiles_j = body_tiles_j; p.body_tiles = body_tiles; p.num_tiles = body_tiles + tail_tiles;
-  static bool attrT = false;
-  if (!attrT) { smemAttrNamed((triOutTrans90K<1, FTailParams>), (size_t)F_SMEM, "tri90::triOutTrans90K<tail>"); attrT = true; }
-  triOutTrans90K<1, FTailParams><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+  if (e8p) {
+    static bool attrT8 = false;
+    if (!attrT8) { smemAttrNamed((triOutTrans90K<1, FTailParams, true>), (size_t)F_SMEM, "tri90::triOutTrans90K<tail,e8>"); attrT8 = true; }
+    triOutTrans90K<1, FTailParams, true><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+  } else {
+    static bool attrT = false;
+    if (!attrT) { smemAttrNamed((triOutTrans90K<1, FTailParams, false>), (size_t)F_SMEM, "tri90::triOutTrans90K<tail>"); attrT = true; }
+    triOutTrans90K<1, FTailParams, false><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+  }
   unpackPairTailK<<<(unsigned)((nTail + 7) / 8), 256, 0, STREAM>>>(
       pairBf, tPair, L, body_i, body_j, rem, halfN, nTail, tail_nc);
   return true;

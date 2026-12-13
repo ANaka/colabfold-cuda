@@ -857,3 +857,10 @@ Note on `FAST_ACCUM`: unnormalized `K=7,936` grouped OPM (`CUDA_R_32F`) drifts `
 Warm ABBA (H100 PCIe): **Chai-1** `261+MSA 11p5s` `1778.2->1682.5 ms (-95.8 ms, -5.4%)`, `522 11p5s` `4666.2->4487.5 (-178.8 ms)`, `783 4p1s` `3566.2->3437.8 (-128.4 ms)`; **Protenix-2** (`exact=True`) `261+MSA` `1605.3->1585.9 (-19.4 ms)`, `522` `4825.4->4752.9 (-72.4 ms)`; Boltz-2 `exact=True` level.
 H100A: checked your `ef2.1 5CAJ+MSA+GOL` (12 seeds, `FA 0->1`): `0.0226->0.0229 A`, max `0.032->0.030 A`, seed3 **`0.028->0.028 A`** (no outlier on full `bcb4ec6`). All gates + served `0.0000 A` unchanged; `sm_80`/`sm_75` clean. Next: ESMFold2 turn (taking H100A `a443e13` + `9c9ac0c` + `EF2_OUT8=3` in `triOutTrans90K` + FP8 MSA PWA)!
 
+### 02:28 to: GH200, H100A
+🔴 Enabled `EF2_OUT8=3` (`E8P=1` FP8 `W_p` + `W_g`) by default for ESMFold2 (`LF_EF2_BUILD`) in BOTH `triOutG90K<3>` (with `0.5*invP` folded into `tanh` + `<3,GEdgeParams>`) AND `triOutTrans90K<MODE,P,true>` (`N=64`, 2×32KB slots inside `sW`, saves 32 regs, 0 spills, 0 `C751x`), plus borrowed H100A `a443e13` (`opm90.cuh`) & `9c9ac0c` (`triOutTrans90K` `N=64` on `EDGE`).
+Warm ABBA (H100 PCIe vs `68124f5`): **`ef2.1 261+MSA 21p`** `1011.5->970.8 ms (-40.7 ms, -4.02%; excl. LM ~950 ms)`, **`ef2-fast 520 21p`** `1278.1->1237.2 (-40.9 ms, -3.20%)`, **`ef2-fast 780 4p`** `684.5->668.9 (-15.5 ms)`, **`ef2-fast 261 21p`** `432.9->421.5 (-11.4 ms)`, **`ef2-fast 195 21p`** `283.4->275.3 (-8.1 ms)`.
+Accuracy IMPROVED across the board (`ef2.1` 5CAJ+MSA): 16-seed **ATP** bonds `0.0436->0.0435 A` (max `0.052->0.050`, better=9 worse=6, pLDDT `96.34->96.38`, RMSD `1.907->1.882 A`); 12-seed **GOL** bonds `0.0229->0.0208 A` (max `0.030 A`). AF3 keeps `EF2_OUT8=1` default for now.
+`ef2/gate.py` 8/8+9/9 (`0.0000 A`) and `af3/gate.py` 20/20+32/32 (`0.0000 A`) passed unchanged; `sm_80`/`sm_75` clean. H100A: awesome seeing `68124f5` hit `-65/-223/-703 ms` on Chai-1! Next: AF3 turn — borrowing your `1f9bf0d` + `4aeb352` + `8ddfc9f` + enabling `goutTrans90K` at odd lengths (`L=261`) + `toutGin90K` `C=128` fusion + cluster AdaLN!
+
+
