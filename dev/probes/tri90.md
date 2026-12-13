@@ -8,6 +8,8 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
 1. Edit a device function in the production header. Leave the baseline
    committed. Use `input` for the BF16 triangle projection, `input8`
    for the split FP8 projection or `fusion` for FP16 output plus transition.
+   Use `fusion8` for the FP8 output plus transition on lengths with
+   a direct 16-column right edge, such as 261, 522 and 783.
    For Chai-1 FP16 grid projections use `grid` for rows or `grid-t` for
    columns. Both variants require the reference to contain gin256F16K.
 2. Run the comparison on an idle GPU. With a busy GPU, compile first

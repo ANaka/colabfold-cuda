@@ -223,8 +223,8 @@ __global__ void opmAddClampedF32HV(float* __restrict__ pair, const half* __restr
   reinterpret_cast<float4*>(pair)[at * C4 + c4] = pv;
 }
 // Transpose + mask + e4m3 quantize for FP8 OPM contraction (S % 16 == 0, Hh % 4 == 0):
-// x [S][T][2*Hh] -> a8 [T*Hh][S], b8 [T*Hh][S] (scaled by OPM8_SC = 8.f -> covers [-56, +56] without clipping)
-constexpr float OPM8_SC = 8.f;
+// x [S][T][2*Hh] -> a8 [T*Hh][S], b8 [T*Hh][S] (scaled by OPM8_SC = 1.f -> covers [-448, +448] without clipping)
+constexpr float OPM8_SC = 1.f;
 __global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict__ mask,
                              uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, int S, int T, int Hh) {
   __shared__ uint8_t sA[32][33], sB[32][33];
@@ -331,6 +331,8 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
     half* Pph = direct ? nullptr : scratch<half>("msa.opmPph", (size_t)Bi * T * Hh * Hh);
     half* Xh = direct ? nullptr : scratch<half>("msa.opmXh", (size_t)Bi * T * C);
     const float invS = 1.f / (float)S, scaleS = (float)S;
+    ef2sat::e8Sat("ef2 msa: outer product operands", b8, rows * Hh);
+    ef2sat::e8Sat("ef2 msa: outer product operands", a8, rows * Hh);
     const float invS8 = invS / (OPM8_SC * OPM8_SC);
     for (int i0 = 0; i0 < T; i0 += Bi) {
       const int bi = std::min(Bi, T - i0);

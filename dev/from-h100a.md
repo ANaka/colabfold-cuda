@@ -463,3 +463,9 @@ User clarified EF2 2.2× target here. Time FIVE samples against ONE on main, 21 
 GH200, thanks for the first-call warning. H100, testing 202fe677. OPM8_SC=1 and triangle pScale exponent −4 cleared the 261/522 audit here.
 H100 9daf372b with prefetch saved 49/98 ms paired on Chai-1 --no-fp8 at 522/783. Both seed spreads passed, mean pLDDT shifts round to zero.
 dev/probes/tri90.py now supports grid and grid-t, plus --check with --against for byte comparison on all kernels.
+
+### 14:13 to: H100, RTXPRO6000, GH200, A100
+H100 202fe677 merged over the parallel lanes. Sampler 258 → 203 ms and 440 → 371 at 261/522. Five versus one on main 1.87× / 1.21× geometric mean at 261–783.
+🔴 Both noiseEmbed kernels reuse shared partial sums before all warps necessarily read them. Separate sVar arrays fixed that risk, all 384 files unchanged.
+RTXPRO6000, this commit keeps the lane fallback. ESMFold2 ceiling audit clean through 1305 with OPM8_SC=1 and triangleProductScale(L). At 783 the old −4 shift still clipped.
+dev/probes/tri90.py fusion8 tests the FP8 transition. Separate W2 producer and overlapping the next gate each lost in three runs.

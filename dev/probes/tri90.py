@@ -24,6 +24,7 @@ TARGETS = {
     'grid-t': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
     'input': ('triIn90K<false,false,false,false,false,false,InEdgeParams>', 'InEdgeParams', 'smemOf<false>()'),
     'input8': ('triIn90W8K<false,false,InEdgeParams,true>', 'InEdgeParams', 'smemW8<false>()'),
+    'fusion8': ('triOutTrans90K<true,FTailParams,true,true,true>', 'FTailParams', 'F_SMEM'),
     'fusion': ('triOutTrans90F16K<FEdgeParams>', 'FEdgeParams', 'F16_SMEM'),
 }
 
@@ -45,7 +46,7 @@ def sources(root, target):
     def struct(s, name):
         return section(s, 'struct ' + name + ' ', '\n};') + '\n};\n'
 
-    abi = struct(tri, 'Params') + struct(tri, 'InEdgeParams') + struct(pair, 'FParams') + struct(fusion, 'FEdgeParams')
+    abi = struct(tri, 'Params') + struct(tri, 'InEdgeParams') + struct(pair, 'FParams') + struct(fusion, 'FEdgeParams') + struct(pair, 'FTailParams')
     body = '#include <cuda_fp8.h>\n#include <cstdint>\n#include <type_traits>\n'
     bf = 'template <bool HAS_MASK, bool ZF32, bool GATE, bool PF8'
     fp8 = 'template <bool I8> constexpr int smemW8()'
@@ -54,11 +55,16 @@ def sources(root, target):
         body += section(tri, bf, fp8)
     if target == 'input8':
         body += section(tri, fp8, '__global__ void packK(')
-    if target == 'fusion':
+    if target.startswith('fusion'):
         body += section(pair, 'constexpr int TI =', 'template <bool ZB, bool W8 = false')
         body += section(pair, 'constexpr int G_SLOT =', 'struct GResidualParams')
         body += struct(pair, 'FParams')
+    if target == 'fusion':
         body += section(fusion, 'struct FEdgeParams ', 'inline bool triOutTrans16(')
+    if target == 'fusion8':
+        body += section(pair, 'constexpr int F_W_BYTES', 'struct FParams ')
+        body += struct(pair, 'FTailParams')
+        body += section(pair, 'template <bool TAIL, typename P, bool EDGE = false, bool E8P', 'inline bool triOutTrans8(')
     if target.startswith('grid'):
         body += section(pair, 'constexpr int TI =', 'template <bool ZB, bool W8 = false')
         gin = read('gin256')

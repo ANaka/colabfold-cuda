@@ -469,8 +469,7 @@ static int foldInput(const Opts& o, bool warm) {
   std::vector<std::vector<float>> moreCoords;                      // (samples 1 ..: the same trunk, the sampler's seed + (k << 32))
   if (NSAMP == 1) coords = sample(dn, sampler, seed, &stepsRun);
   else {
-    std::vector<uint64_t> seeds; for (int k = 0; k < NSAMP; ++k) seeds.push_back(seed + ((uint64_t)k << 32));
-    moreCoords = sampleMany(dn, sampler, seeds, &stepsRun);
+    moreCoords = sampleBatch(dn, sampler, seed, NSAMP, &stepsRun);
     coords = moreCoords[0]; moreCoords.erase(moreCoords.begin());
   }
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
@@ -540,6 +539,7 @@ static int foldInput(const Opts& o, bool warm) {
     }
   }
   mem("confidence");
+  ef2sat::e8SatReport();
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(20); }
   say("confidence %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   if (NSAMP > 1) {
@@ -571,10 +571,10 @@ static int foldInput(const Opts& o, bool warm) {
   return 0;
 }
 
-// --samples=N: N diffusion samples a fold (biohub's fold() takes num_diffusion_samples; the other group's benchmark of this
-// model draws five). Sample k is the sampler run again from the same trunk with seed + (k << 32) - sample 0 is the one
-// sample of before, bit for bit - each scored by the confidence head; the structure written is the best by 0.8 ipTM +
-// 0.2 pTM (pTM for one chain), the others beside it as <out>_sampleK.pdb. Up to five fast samples can run concurrently.
+// Each of N samples uses the same trunk and a separate noise stream seeded with seed + (k << 32).
+// Batching changes GEMM shapes, so sample 0 can round differently from a single-sample call.
+// Score each sample by 0.8 ipTM + 0.2 pTM (pTM for one chain). Write the winner and, for N > 1,
+// all samples beside it as <out>_sampleK.pdb.
 static bool parseSamples(const char* arg, int& samples) {
   char* end = nullptr;
   long n = strtol(arg, &end, 10);

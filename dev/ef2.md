@@ -2991,3 +2991,155 @@ Conditioning, gated activations, transition inputs and triangle
 planes had zero at these sites. This prevents qualifying the
 existing default precision. The parallel change preserves the
 sequential results and makes no scale changes.
+
+### H100A, 2026-12-13, independent transition weight loads
+
+At 522 the fused FP8 triangle output and transition used 944 ms
+over 1,174 calls in a 21-pass ESMFold2.1 trunk. Each call took
+804 µs, 2.24× its 360 µs tensor floor. The two projections compete
+for the same producer warp. Tested three alternatives with
+`dev/probes/tri90.py fusion8 --against HEAD --check`.
+
+1. Give the down projection its own producer warp to prevent its
+   empty-slot wait from blocking up-projection prefetch.
+2. Pack both halves of the FP8 product into the lower 32 KiB.
+   Let the down projection fill the upper half before the first
+   phase finishes.
+3. Use the extra 16 KiB for a third rotating down-projection slot
+   and track phase independently across tiles.
+
+| Tokens | Tensor µs | HBM µs | L2 µs | Separate producer | Compact product | Three slots |
+|---:|---:|---:|---:|---:|---:|---:|
+| 261 | 93.0 | 44.4 | 63.4 | 186.85 → 187.92 | 186.11 → 187.18 | 186.41 → 188.27 |
+| 522 | 359.7 | 177.6 | 245.8 | 755.45 → 767.06 | 764.51 → 761.85 | 759.00 → 780.83 |
+| 783 | 801.9 | 399.6 | 548.4 | 1673.82 → 1682.91 | 1681.62 → 1694.59 | 1659.85 → 1703.02 |
+
+Each cell compares against its own interleaved control in µs.
+All nine output buffers matched exactly. The up and down projections
+still have to wait for the activated values. More weight buffering
+alone left the kernel at 2.01–2.17× its tensor floor, so retained
+the original schedule. The probe counts 128 × 14 × 256² MACs and
+896 KiB of weights per tile. The HBM model reads a 256-byte product
+and a 512-byte residual and writes a 512-byte pair per position.
+Launch floor 2.07 µs.
+
+### H100A, 2026-12-13, batch the five diffusion samples
+
+Adapted H100 202fe677. Batch token and atom operations across the
+samples while preserving a separate noise stream and coordinate
+trajectory per sample. All 134 diffusion steps and all confidence
+calls run for each of the five samples on ESMFold2.1. CUDA graphs
+capture the batched denoiser. The previous parallel lanes remain
+available with EF2_BATCH_SAMP=0. The order of FP32 reductions and
+the batched GEMM shapes can change rounding. The Fourier embedding
+uses separate shared arrays for mean and variance partials so no
+warp can overwrite a sum that another warp still needs.
+
+The isolated 256 → 768 noise embedding took 9.61 → 4.73 µs, 2.29×
+the 2.07 µs launch floor. The 768 KiB weight read costs at least
+0.40 µs cold or 0.09 µs from L2. Maximum absolute difference on
+synthetic inputs was 6.68e-6. For the 768-channel atom reduction,
+five samples and eight atoms per token, the minimum traffic per
+token is 41 float vectors read and five written. The 261-token
+working set fits in L2. Larger cases exceed 50 MB.
+
+| Tokens | L2 µs | Cold memory µs | Measured µs | Time / applicable floor |
+|---:|---:|---:|---:|---:|
+| 261 | 4.15 | 18.89 | 13.38 | 3.23× |
+| 522 | 8.30 | 37.77 | 46.96 | 1.24× |
+| 783 | 12.44 | 56.66 | 66.72 | 1.18× |
+
+The first batched trial kept the original FP8 scales. Separate
+servers ran ABBA, discarded the first round and measured four
+warm calls per arm. Same 5CAJ A alignment per chain, 21 passes
+and five samples including the language model. Times in ms.
+
+| Tokens | Precision | Sampler | Whole fold | Paired saving | Wins |
+|---:|---|---:|---:|---:|---:|
+| 261 | default | 258.35 → 203.60 | 1091.65 → 1038.65 | 52.80 | 4 / 4 |
+| 261 | --no-fp8 | 313.35 → 233.65 | 1587.75 → 1508.80 | 79.75 | 4 / 4 |
+| 522 | default | 440.00 → 371.20 | 3350.40 → 3281.35 | 69.30 | 4 / 4 |
+| 522 | --no-fp8 | 506.20 → 420.65 | 5131.60 → 5049.15 | 82.35 | 4 / 4 |
+
+### ESMFold2.1 length-dependent FP8 range check
+
+Added `LF_E8_SAT=1` instrumentation adapted from GH200 62bbeb0.
+It reads selected e4m3 buffers on the GPU and reports the number
+of bytes at either ceiling. A ceiling hit can include a value
+rounded to 448. Values within fused kernels that never reach
+those buffers are outside this check. Disable the audit for timing.
+
+The MSA outer product now uses scale 1, covering ±448. The
+triangle product uses 1/(16 × span) where span starts at 256
+and doubles whenever the length exceeds span by more than 1/8.
+Both directions use the same scale. The table shows the measured
+ceiling counts for the triangle product. The initial candidate
+rounded length down to a power of two. One complex, 21 passes,
+five samples, 5CAJ A and its alignment repeated per chain.
+
+| Tokens | Initial candidate | Final span | Final ceiling bytes |
+|---:|---:|---:|---:|
+| 261 | 0 | 256 | 0 |
+| 522 | 0 | 512 | 0 |
+| 783 | 902056 | 1024 | 0 |
+| 1044 | 0 | 1024 | 0 |
+| 1305 | 16497 | 2048 | 0 |
+
+All other monitored sites also had zero ceiling hits with these
+scales. The 16-bit runs at 261 and 522 reached no audited FP8
+operand. The long checks used an instrumented build with a manual
+power-of-two shift for each test. The production path calculates
+the scale from length.
+
+Accuracy against main c55cb2a7 with the sampling driver backported
+for matched best-of-five comparisons. One primary structure per
+seed for 12 seeds and reference anchor 42. The 522-token default
+comparison is close to the p = 0.05 threshold. Its median whole
+complex RMSD to the anchor was 18.684 Å versus 10.697 Å on main.
+The individual-chain medians were 1.333 and 1.251 Å. At seed 2
+the standard ranking chose sample 1 at 85.35 mean CA pLDDT
+versus 93.13 on main. The four other candidates were between
+92.54 and 92.75. Ranking and sample counts are unchanged.
+
+| Tokens | Precision | Whole p | Per-chain p | Mean pLDDT shift |
+|---:|---|---:|---:|---:|
+| 261 | default | 0.333 | — | −0.15 |
+| 522 | default | 0.063 | 0.375 | −1.09 |
+| 261 | --no-fp8 | 0.646 | — | +0.00 |
+| 522 | --no-fp8 | 0.580 | 0.512 | +0.02 |
+
+GOL bond RMS in Å versus the prior parallel sampler. Checked all
+40 structures per input, seeds 0–7, five samples each. No audited
+ceiling hits in either of the two test sets.
+
+| Input | Mean | Median | Maximum |
+|---|---:|---:|---:|
+| 6MRR SEP@3 + GOL | 0.02428 → 0.02345 | 0.02125 → 0.02158 | 0.08403 → 0.07374 |
+| 522 + GOL | 0.02212 → 0.02208 | 0.02081 → 0.02354 | 0.04751 → 0.04247 |
+
+Final combined run with the revised scales, separate variance storage
+and the audit compiled in but disabled for timing. Compared with
+ebc0af49 using the same paired protocol. The synchronization fix
+preserved all 384 sample, primary and confidence files in the two
+12-seed comparisons at both lengths and precisions. Enabling the
+audit on the production test reproduced all 32 files at seed 42.
+
+| Tokens | Precision | Sampler | Whole fold | Paired saving | Wins |
+|---:|---|---:|---:|---:|---:|
+| 261 | default | 257.70 → 203.05 | 1092.35 → 1035.05 | 57.05 | 4 / 4 |
+| 522 | default | 439.60 → 371.10 | 3355.05 → 3281.25 | 72.40 | 4 / 4 |
+| 261 | --no-fp8 | 313.45 → 233.40 | 1589.85 → 1511.75 | 77.50 | 4 / 4 |
+| 522 | --no-fp8 | 507.35 → 420.30 | 5134.70 → 5050.20 | 84.10 | 4 / 4 |
+
+### H100A, second FP8 fusion experiment, overlap the gate with the previous update
+
+On the same fused kernel, keep the next gate in a second register
+bank. Issue it before the preceding residual store, before the
+gate activation, or before waiting on either matrix product.
+The three variants held the output byte-identical but each spilled
+eight bytes per thread. The compiler inserted an extra wait on
+the earliest schedule. At 522 the variants took 748.03, 771.56
+and 768.87 µs against respective controls of 743.88, 756.98 and
+764.32 µs. That is 2.08–2.15× the 359.7 µs tensor floor. At 261
+all three were slower by 0.9–1.7%. Kept the original register
+schedule and retained the fusion8 probe.

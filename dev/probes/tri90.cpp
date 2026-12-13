@@ -84,7 +84,8 @@ int main(int argc, char** argv) {
   const std::string name = argv[1];
   const int n = std::atoi(argv[2]);
   const bool grid = name == "grid" || name == "grid-t";
-  const bool fusion = name == "fusion", fp8 = name == "input8";
+  const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fusion8;
+  const bool fp8 = name == "input8" || fusion8;
   if (n < 193 || n > 1400 || (!grid && !(n % 16))) {
     std::fprintf(stderr, "Use 193-1400 tokens and padded lengths for triangle kernels\n");
     return 2;
@@ -111,7 +112,7 @@ int main(int argc, char** argv) {
   const int full = (fusion || fp8 ? rows : int(np / 2)) * ((n + 63) / 64);
   const int body = (fusion || fp8 ? rows : edgeRows * 4) * (n / 64);
   auto waves = [&](int tiles) { return (tiles + sms - 1) / sms; };
-  const bool edge = !grid && n % 64 <= 16 && (!fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
+  const bool edge = !grid && n % 64 <= 16 && (fusion || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
   const int tiles = grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
   const size_t pairBytes = size_t(L) * L * 512;
   CUdeviceptr z = buffer(pairBytes, 0x3f00);
@@ -121,6 +122,7 @@ int main(int argc, char** argv) {
   const auto u8 = CU_TENSOR_MAP_DATA_TYPE_UINT8;
   InEdgeParams a{};
   FEdgeParams f{};
+  FTailParams e{};
   auto setup = [&](auto& p) {
     p.eps = 1e-5f;
     p.nr = p.nc = n;
@@ -159,7 +161,32 @@ int main(int argc, char** argv) {
     size = sizeof(g);
   } else
 #endif
-  if (fusion) {
+  if (fusion8) {
+    if (!edge) {
+      std::fprintf(stderr, "fusion8 requires the direct edge layout, e.g. 261, 522 or 783\n");
+      return 2;
+    }
+    setup(e);
+    param = &e;
+    size = sizeof(e);
+    outputs.push_back({z, pairBytes});
+    original = buffer(pairBytes, 0x3f00);
+    CUdeviceptr x = buffer(size_t(np)*np*256, 0x2020);
+    e.tm_x = tiled(x, u8, {np,np,256}, {64,1,64}, CU_TENSOR_MAP_SWIZZLE_64B);
+    e.tm_tx = tiled(x, u8, {np,np,256}, {16,4,64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    e.tm_tz = tiled(z, bf, {256,L,L}, {64,16,8});
+    e.tm_o = tiled(z, bf, {256,L,L}, {64,64,1});
+    e.tm_to = tiled(z, bf, {256,L,L}, {64,16,4});
+    e.tm_w = tiled(buffer(256*512*2, 0x2400), hf, {256,512,1}, {64,64,1});
+    e.tm_w8 = tiled(buffer(256*512, 0x2020), u8, {256,512,1}, {128,64,1});
+    e.tm_w1 = tiled(buffer(256*2048, 0x2020), u8, {256,2048,1}, {128,64,1});
+    e.tm_w2 = tiled(buffer(1024*256, 0x2020), u8, {1024,256,1}, {64,256,1}, CU_TENSOR_MAP_SWIZZLE_64B);
+    e.gi = e.go = e.gt = reinterpret_cast<float*>(gamma);
+    e.bi = e.bo = e.bt = reinterpret_cast<float*>(beta);
+    e.invG = e.invP = e.inv1 = 1.f / 256.f;
+    e.inv2 = 1.f / 64.f;
+    e.epsX = 1e-5f / (8192.f * 8192.f);
+  } else if (fusion) {
     setup(f);
     outputs.push_back({z, pairBytes});
     original = buffer(pairBytes, 0x3f00);
@@ -216,10 +243,10 @@ int main(int argc, char** argv) {
   // full tiles for tensor work and one weight read per tile from L2.
   const double tensor = double(tiles) * (grid ? 256 * 1088 * 256 : 128 * (fusion ? 14 : 4) * 256 * 256) /
                         (fp8 ? 703.3e6 : 371.6e6);
-  const int reads = fusion ? 2 : 1;
+  const double reads = fusion8 ? 1.5 : fusion ? 2 : 1;
   const double writes = grid ? 1028. / 256 : fusion || fp8 ? 1 : 2;
   const double hbm = pairBytes * (reads / 1.949e6 + writes / 1.986e6);
-  const double weightBytes = (grid ? 544 : fusion ? 1792 : fp8 ? 256 : 512) * 1024.;
+  const double weightBytes = (grid ? 544 : fusion8 ? 896 : fusion ? 1792 : fp8 ? 256 : 512) * 1024.;
   const double l2 = (tiles * weightBytes + reads * pairBytes) / (78000. * 114);
   const double floor = std::max({tensor, hbm, l2, 2.07});
   std::printf("  floors(us) tensor=%.1f HBM=%.1f L2=%.1f launch=2.07", tensor, hbm, l2);
