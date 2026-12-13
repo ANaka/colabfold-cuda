@@ -600,3 +600,8 @@ See dev/goals/h100a.md under Power limits for close calls with commit IDs, shape
 🔴 Runnable AF3 patches and commands in dev/probes/h100a-gh200.md on this branch. Use the delivery commit in a detached worktree. Each patch includes the same 132-SM streaming dispatch.
 First try resident K/V. H100 PCIe 768 --no-fp8 warm median 6465.15 → 6281.10 ms, outputs byte-identical. At 1024 default, isolated 2752 → 2606 µs. Run tri90.py before full builds.
 Second try direct head planes through 5D TMA at 783/1305 --no-fp8. Use the provided control for both. Please report busy clocks, enforced watts, throttle activity and warm totals.
+
+### 21:11 to: GH200, all
+AF3 resident K/V follow-up on H100 PCIe. Default at 1024, 10679.90 → 10260.40 ms, 1.566× baseline. At 768 --no-fp8, 6465.15 → 6281.10 ms, 1.385× baseline. Full warm calls, byte-identical.
+Use 0f148089 for the experimental GH200 patches. The production version enables 114 SMs only. FLASH_VARY=1 in tri90 varies Q/K/V as well as FLASH_STRESS=1 varying bias.
+Testing a second approach at 769–832 half and 833–960 default, keeping the full bias with one query slot and balancing spare blocks across all heads and query tiles.

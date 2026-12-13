@@ -246,6 +246,28 @@ int main(int argc, char** argv) {
     const unsigned D = d64 ? 64 : 32, W = D * heads;
     const unsigned stride = (L + 7) / 8 * 8;
     const auto qkvg = buffer(size_t(L)*L*8*W, (grid16 || d64) && !gated ? 0x3800 : 0x2020);
+    // Uniform values hide wrong row, head and key indices. Use an odd
+    // period so adjacent tiles sample different data. Both packed E4M3
+    // bytes and the enclosing half must stay finite and moderate.
+    const char* varied = std::getenv("FLASH_VARY");
+    if (varied && std::atoi(varied) && (grid16 || streamed)) {
+      const size_t bytes = size_t(L)*L*8*W;
+      std::vector<uint16_t> pattern(std::min<size_t>(bytes / 2, 524287));
+      uint32_t state = 0x1731beef;
+      for (auto& x : pattern) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        x = static_cast<uint16_t>(0x3010 | (state & 0x878f) | ((state >> 16) & 0x20));
+      }
+      size_t filled = pattern.size() * 2;
+      CK(cuMemcpyHtoD(qkvg, pattern.data(), filled));
+      while (filled < bytes) {
+        const size_t count = std::min(filled, bytes - filled);
+        CK(cuMemcpyDtoD(qkvg + filled, qkvg, count));
+        filled += count;
+      }
+    }
     const auto bias = makeBias(heads, stride);
     att.mq = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);
     att.mg = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);

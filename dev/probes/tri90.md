@@ -255,3 +255,8 @@ headers defining `keepKV`, the runner uses that schedule at 705–768
 for `flash16` and 961–1024 for `flash-stream`. It selects the reference
 and candidate schedules independently. The probe bypasses the host
 SM-count check. The paired full builds in the handoff test dispatch.
+
+For `flash16` and `flash-stream`, set `FLASH_VARY=1` to vary the Q/K/V
+values across rows, heads and tiles. These synthetic bits are finite as
+both half and pairs of E4M3 bytes. Combine with `FLASH_STRESS=1` to
+exercise changing softmax maxima and add `--check` to compare output bytes.

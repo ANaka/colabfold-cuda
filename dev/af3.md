@@ -6621,3 +6621,71 @@ not measure activation sparsity or sparse kernel throughput.
 Splitting a dense operand into two complementary 2:4 products would
 require both products plus metadata, consuming the theoretical 2×
 arithmetic advantage before packing or launch costs.
+
+### H100 PCIe, 2026-12-13, resident K/V in D32 triangle attention
+
+The four-row streaming kernel loads one bias tile and four sets
+of K/V at each step. Transpose the work assignment. Four consumer
+warpgroups now handle four consecutive query tiles of the same
+row and head. Keep all K/V in shared memory across the query
+groups of this block. Only the first group loads K/V. Every group
+still loads its own queries and bias and computes every score and
+value product in the original order. This changes neither the
+precision nor anything across diffusion steps.
+
+One block per row and head, heads adjacent. The first group's
+per-stage ready barrier accounts for both K/V and bias. The
+subsequent groups reuse those same read-only K/V addresses.
+The bias ring uses 96 KiB in three stages. Another 96 KiB holds
+12 half K/V tiles or 16 E4M3 K and half V tiles. One query slot,
+the ones operand and output staging take 34 or 26 KiB.
+
+* At 768, preloading all tiles with two bias stages ran at
+  0.755× the old speed. The first block waited 23,165 of 93,716
+  cycles for K/V. Starting with two tiles reached 0.778×.
+  Grouping heads of a row gave 0.932×, then one query slot 0.940×.
+* Filling alongside the first group and adding a third bias
+  stage reached 1.041×. Releasing the bias slot just after its
+  shared loads with a fence gave 1.030×. Three consumers with
+  four stages lost at 768 and 783 (0.924× and 0.786×).
+* Avoid incomplete four-tile groups. The half path ran at 0.924×
+  at 641. With E4M3 Q/K, 833, 896 and 960 gave 0.903×, 0.907×
+  and 0.972×. At 961 and 1024 it reached 1.060× and 1.059×.
+  Restrict dispatch to four heads, a deferred gate and 114 SMs.
+
+Isolated times after four seconds of alternating GPU work.
+The bounds use the candidate's traffic and PCIe H100 calibration.
+
+| Tokens and path | Before µs | After µs | Tensor µs | HBM µs | L2 µs | After / largest bound |
+|---|---:|---:|---:|---:|---:|---:|
+| 768 half | 1297.68 | 1235.68 | 351.1 | 310.9 | 458.5 | 2.70× |
+| 1024 E4M3 Q/K | 2751.71 | 2606.10 | 657.7 | 414.9 | 1026.4 | 2.54× |
+
+For the full AF3 comparison clip each aligned 5CAJ-A MSA row at
+256 non-lowercase characters, preserving insertions, and use three
+or four copies. See dev/probes/h100a-gh200.md for the fixture.
+One warm complex per call, seed 0, 11 passes, 200 steps, five
+samples. Timings are internal totals. The reference is the median
+of three warm calls on 28175e1d default. Compare against 663f837b
+in two ABBA groups after warming both servers. The unaffected
+precision at each size uses one ABBA group.
+
+| Tokens | 28175e1d ms | Default before → after ms | Speedup | --no-fp8 before → after ms | Speedup |
+|---|---:|---:|---:|---:|---:|
+| 768 | 8700.50 | 5755.45 → 5752.10 | 1.513× | 6465.15 → 6281.10 | 1.385× |
+| 1024 | 16068.10 | 10679.90 → 10260.40 | 1.566× | 11947.65 → 11951.40 | 1.344× |
+
+These are targeted sizes. The two-size geometric means of 1.539×
+and 1.365× do not describe the 261/522/783/1305 sweep, where
+dispatch is unchanged. The trunk saved 176.2 and 403.65 ms
+respectively in the affected paths. Under the software power
+limit the mean sampled clocks rose from 1312 to 1347 MHz at
+768 and from 1306 to 1337 MHz at 1024. The incremental speedup
+may differ on another card. All PDB, JSON and CSV files matched.
+The --no-fp8 audit resolved 165/165 kernels across 64,402 launches
+at 768 and 163/163 across 65,805 at 1024, zero narrow instructions
+in either run. The standalone kernels matched at 20 lengths under
+both uniform and rising bias with constant and varied Q/K/V.
+All three sm_90a cubins extracted from the final AF3 build with
+cuobjdump matched the timed build by SHA-256, including all 73
+flash90K specializations.
