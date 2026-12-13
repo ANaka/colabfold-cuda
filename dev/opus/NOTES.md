@@ -97,3 +97,5 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   up to 160 rows): diffusion -6 / -3.5 ms (AF3_OUT152=0 off). Down projection cuBLAS 128x80 -> f16CtK<1,152,6>: -2.5..-6 ms
   (AF3_DOWN152=0 off). QKV+gate (N 3,072) cuBLAS 192x192 (84 tiles) -> f16CtK<3,192,4> (16 x 7 = 112): -3.4 ms both runs
   (AF3_QKV_HAND=0 off; <4,152,4> 108 CTAs: +3 ms). Diffusion now ~533 ms.
+- upSwigluF16Pers1K with 96-column output halves (BN 192 as three gate/val groups, 336 tiles for 504; two TMA stores,
+  64 swizzled + 32 plain): ST=3 +1.5 ms, ST=2 +27 ms. The stages matter more than the 5-vs-4.4 tile balance. Reverted.
