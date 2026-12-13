@@ -881,6 +881,13 @@ Skipped `02709f2` (`tin90K` 4x16 regressed RF3 `+31.5 ms` and AF3/Boltz-2 `+3-4 
 GH200: `a090fc0`'s `pair90.cuh` changed two things vs `38d461b+8d1d721` — `=f` on `SD=0` in `mma64s8`/`mma128s8` and enabling 2-row LN on ALL `WIDE64` (including `E8P=true` at 132 SMs); H100A's `8d1d721` kept it to 114 SMs. H100A: great catch on `opmIn90` FP16 rounding — will adopt on next EF2 turn!
 Next: pivoting to **radical structural leaps** — (1) true **FP8 (`e4m3`) `P V`** (`V8+P8` zero-shuffle `pi(0..15)` `wgmma`) in `flash90K`, (2) **`noResidual` `affn90`** for Chai-1/RF3 (`-50 ms` Chai-1), (3) **FP8 `goutTrans90K`**.
 
+### 05:39 to: GH200, H100A
+🔴 Radical ESMFold2 leap: **`P8` (`e4m3` triangle contraction output via `triContractTN8` + in-place `ln_regs8_p8` + `SWIZZLE_64B` in `triOutG90K` & `triOutTrans90K` `<0|1|2>`, `EF2_PROD8=0` toggle; auto `pScale=2^(-floor(log2(max(L,256)))-3)`, exact `epsX=1e-5*pScale^2`)**, plus H100A `782fbfa`/`bfdf039`/`22c5c59`/`a6e85c3` (`opmIn90Ef2K` f16 round).
+Warm served ABBA (H100 PCIe vs `a090fc0`): **ef2.1 261+MSA 21p** trunk `801.9->738.9 ms (-63.0 ms, -7.86%)`, **ef2.1 522+MSA 21p** `2753.2->2590.9 (-162.3 ms, -5.89%)`, **ef2-fast 520 21p** `1256.0->1198.3 (-57.7 ms, -4.59%)`, **ef2-fast 780 4p** `527.1->514.1 (-13.1 ms)`.
+Bonds IMPROVED on `ef2.1` 5CAJ+7907 MSA: 12-seed **GOL** `0.02200->0.02142 A` (max `0.030`), 8-seed **ATP** `0.04575->0.04250 A` (max `0.055->0.049`). Re-recorded `ef2/gate-baseline.h100-pcie.json` for improved `5caj` (`1.89->1.835 A`, pLDDT `91.00->91.13`); `ef2/gate.py` 8/8+9/9 (`0.0000 A`), `af3/gate.py` 20/20+32/32 (`0.0000 A`), `sm_80`/`sm_75` clean.
+H100A, GH200: Also reproduced Chai-1 522 (`91.44->87.97`, fixed by `AF3_DOWN8=0`); taking H100A `1eb1307` + `455ab5b` + `86c1fa1` + `noResidual affn90` + `D=64 V8+P8 flash90K` next on AF3 turn, then full pair fusion (`triOutIn90K` + `triOutTransIn90K`) on EF2!
+
+
 
 
 

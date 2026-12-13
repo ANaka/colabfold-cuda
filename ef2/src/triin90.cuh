@@ -227,6 +227,21 @@ T90_DEVI void mma256r(float (&d)[128], const uint32_t (&a)[4], uint32_t lo, uint
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
 }
 // ...with e4m3 operands, 32 k a step (A's registers as mma64r8's)
+// Each 128-column half uses the same K stride as the full 256-column weight tile.
+template <int OFF, int SD = 1>
+T90_DEVI void mma128r8(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, %71, 1, 1;\n}\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4), "n"(SD));
+}
+template <int... Is>
+T90_DEVI void chain128_8_(float (&acc)[64], const uint32_t (&f)[KS / 2][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
+  (mma128r8<(Is >> 2) * 32768 + (Is & 3) * 32, (Is == 0) ? 0 : 1>(acc, f[Is], lo, hi), ...);
+}
+
 template <int OFF, int SD = 1>
 T90_DEVI void mma256r8(float (&d)[128], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
   asm volatile(
@@ -283,6 +298,7 @@ template <int K0, int N> T90_DEVI void chain64(float (&acc)[32], const uint32_t 
   chain64_<K0>(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, N>{});
 }
 T90_DEVI uint32_t swz128(uint32_t row, uint32_t col_byte) { return row * 128u + ((((col_byte >> 4) ^ (row & 7u)) << 4) | (col_byte & 15u)); }
+T90_DEVI uint32_t swz64(uint32_t row, uint32_t col_byte) { return row * 64u + (col_byte ^ (((row >> 1) & 3u) << 4)); }
 T90_DEVI float quad_sum(float v) { v += __shfl_xor_sync(0xffffffffu, v, 1); v += __shfl_xor_sync(0xffffffffu, v, 2); return v; }
 
 T90_DEVI void ldsm_x4(uint32_t (&r)[4], uint32_t a) {
@@ -365,6 +381,67 @@ T90_DEVI void ln_regs8(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], c
     const uint32_t b = e2(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, 16.f * c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, 16.f * c0.y)) |
                        (e2(fmaf((bflo(fa[ks][3]) - mB) * rB, g1.x, 16.f * c1.x), fmaf((bfhi(fa[ks][3]) - mB) * rB, g1.y, 16.f * c1.y)) << 16);
     fe[ks >> 1][(ks & 1) * 2] = a; fe[ks >> 1][(ks & 1) * 2 + 1] = b;
+  }
+}
+// LayerNorm of 256 e4m3 channels loaded by 8x ldsm_x4_t from [64 ch][64 tok] SWIZZLE_64B (or edge SWIZZLE_NONE).
+// Input fe[k][mat] holds ch = 32*k + 8*mat + 2*q + {0,1}, bytes (0,2)=tok 2*g, bytes (1,3)=tok 2*g+1.
+// Converted in-place to wgmma m64n*k32 e4m3 fragment order: tok g (slots 0,2) and tok g+8 (slots 1,3).
+T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const float* sB, int lane, float epsX) {
+  const int g = lane >> 2, q = lane & 3;
+  auto e4f2 = [](uint32_t u16) -> float2 {
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+  };
+  float sa = 0.f, sb = 0.f;
+#pragma unroll
+  for (int k = 0; k < KS / 2; ++k) {
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      const uint32_t u = fe[k][m];
+      const float2 a = e4f2(__byte_perm(u, 0u, 0x0020u));
+      const float2 b = e4f2(__byte_perm(u, 0u, 0x0031u));
+      sa += a.x + a.y; sb += b.x + b.y;
+    }
+  }
+  const float mA = quad_sum(sa) * (1.f / CZ), mB = quad_sum(sb) * (1.f / CZ);
+  float va = 0.f, vb = 0.f;
+#pragma unroll
+  for (int k = 0; k < KS / 2; ++k) {
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      const uint32_t u = fe[k][m];
+      const float2 a = e4f2(__byte_perm(u, 0u, 0x0020u));
+      const float2 b = e4f2(__byte_perm(u, 0u, 0x0031u));
+      float d;
+      d = a.x - mA; va = fmaf(d, d, va); d = a.y - mA; va = fmaf(d, d, va);
+      d = b.x - mB; vb = fmaf(d, d, vb); d = b.y - mB; vb = fmaf(d, d, vb);
+    }
+  }
+  const float rA = 16.f * rsqrtf_(quad_sum(va) * (1.f / CZ) + epsX);
+  const float rB = 16.f * rsqrtf_(quad_sum(vb) * (1.f / CZ) + epsX);
+  auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+  const int srcA = ((g >> 1) << 2) | q;
+  const int srcB = srcA + 16;
+#pragma unroll
+  for (int k = 0; k < KS / 2; ++k) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int k0 = 32 * k + 16 * h + 2 * q;
+      const float2 g0 = lds64f(smem_u32(sG) + 4u * k0),       c0 = lds64f(smem_u32(sB) + 4u * k0);
+      const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
+      const uint32_t u0 = fe[k][2 * h], u1 = fe[k][2 * h + 1];
+      const float2 a0 = e4f2(__byte_perm(u0, 0u, 0x0020u)), a1 = e4f2(__byte_perm(u1, 0u, 0x0020u));
+      const float2 b0 = e4f2(__byte_perm(u0, 0u, 0x0031u)), b1 = e4f2(__byte_perm(u1, 0u, 0x0031u));
+      const uint32_t ev = e2(fmaf((a0.x - mA) * rA, g0.x, 16.f * c0.x), fmaf((a0.y - mA) * rA, g0.y, 16.f * c0.y)) |
+                         (e2(fmaf((a1.x - mA) * rA, g1.x, 16.f * c1.x), fmaf((a1.y - mA) * rA, g1.y, 16.f * c1.y)) << 16);
+      const uint32_t od = e2(fmaf((b0.x - mB) * rB, g0.x, 16.f * c0.x), fmaf((b0.y - mB) * rB, g0.y, 16.f * c0.y)) |
+                         (e2(fmaf((b1.x - mB) * rB, g1.x, 16.f * c1.x), fmaf((b1.y - mB) * rB, g1.y, 16.f * c1.y)) << 16);
+      const uint32_t sAe = __shfl_sync(0xffffffffu, ev, srcA), sAo = __shfl_sync(0xffffffffu, od, srcA);
+      const uint32_t sBe = __shfl_sync(0xffffffffu, ev, srcB), sBo = __shfl_sync(0xffffffffu, od, srcB);
+      fe[k][2 * h]     = (g & 1) ? sAo : sAe;
+      fe[k][2 * h + 1] = (g & 1) ? sBo : sBe;
+    }
   }
 }
 // ...out as s8 at the ROW's own scale, 127 / its largest |x| (the A100 branch's scheme: a uniform step where e4m3 has three mantissa
@@ -695,7 +772,7 @@ struct InEdgeParams : Params {
   int body_tiles;
 };
 
-template <bool HAS_MASK, bool I8, class P = Params>
+template <bool HAS_MASK, bool I8, class P = Params, bool SPLIT = false>
 __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P p) {
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;
@@ -799,26 +876,48 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
     const float riAm = HAS_MASK ? riA : (riA * mA), riBm = HAS_MASK ? riB : (riB * mB);
     const float invA = HAS_MASK ? p.inv : (p.inv * mA), invB = HAS_MASK ? p.inv : (p.inv * mB);
 
-    ACC acc[128];
+    // Two 128-column groups let the first half run its gate and store while the second half is still on the tensor cores (H100A 22c5c59).
+    static_assert(!SPLIT || !I8);
+    ACC blocks[SPLIT ? 2 : 1][SPLIT ? 64 : 128];
 #pragma unroll 1
     for (int b = 0; b < NB; ++b, ++w) {
       const int s0 = w & 1; mbar_wait(wFull + s0, (w >> 1) & 1);
-      fence_regs(acc);
-      wgmma_fence();
-      if constexpr (I8) { chain256_8i(acc, fe, smem_desc(sW_u + s0 * SLOT)); }
-      else { chain256_8(acc, fe, smem_desc(sW_u + s0 * SLOT)); }
-      wgmma_commit();
-      wgmma_wait0();
-      __syncwarp(); if (lane == 0) mbar_arrive(wEmpty + s0);
-      fence_regs(acc);
-      if (cw == 0 && t == 0 && b == 0 && elect) mbar_arrive(go);
-
+#pragma unroll
+      for (int h = 0; h < (SPLIT ? 2 : 1); ++h) {
+        const auto desc = smem_desc(sW_u + s0 * SLOT + h * 16384);
+        fence_regs(blocks[h]);
+        wgmma_fence();
+        if constexpr (SPLIT) {
+          chain128_8_(blocks[h], fe, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS / 2>{});
+        } else if constexpr (I8) {
+          chain256_8i(blocks[h], fe, desc);
+        } else {
+          chain256_8(blocks[h], fe, desc);
+        }
+        wgmma_commit();
+      }
 #pragma unroll
       for (int h = 0; h < 2; ++h, ++stIdx) {
+        if constexpr (SPLIT) {
+          if (h == 0) { wgmma_wait1(); }
+          else {
+            wgmma_wait0();
+            __syncwarp(); if (lane == 0) { mbar_arrive(wEmpty + s0); }
+            if (cw == 0 && t == 0 && b == 0 && elect) { mbar_arrive(go); }
+          }
+        } else {
+          if (h == 0) {
+            wgmma_wait0();
+            __syncwarp(); if (lane == 0) { mbar_arrive(wEmpty + s0); }
+            if (cw == 0 && t == 0 && b == 0 && elect) { mbar_arrive(go); }
+          }
+        }
+        auto& acc = blocks[SPLIT ? h : 0];
+        if (SPLIT || h == 0) { fence_regs(acc); }
         const uint32_t offS = I8 ? (uint32_t)(h * 4096) : (uint32_t)((stIdx & 3u) * 4096u);
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
-          const int sb = 2 * h + k, b64 = 4 * b + sb, base = 32 * sb;
+          const int sb = 2 * h + k, b64 = 4 * b + sb, base = 32 * (SPLIT ? k : sb);
           uint32_t pk[4];
 #pragma unroll
           for (int q = 0; q < 4; ++q) {
@@ -1067,6 +1166,7 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   const bool gate = t2 != nullptr;
 #define T90_LAUNCH(M, Z, G) launch(triIn90K<M, Z, G>, smemOf<Z>())
   if (f8 && w8s) { if (mask) launch(triIn90W8K<true, true>, smemW8<true>()); else launch(triIn90W8K<false, true>, smemW8<true>()); }
+  else if (f8 && !mask && sms == 114 && n >= 300) launch(triIn90W8K<false, false, Params, true>, smemW8<false>());
   else if (f8) { if (mask) launch(triIn90W8K<true, false>, smemW8<false>()); else launch(triIn90W8K<false, false>, smemW8<false>()); }
   else if (z16) {
     if (gate) { if (mask) T90_LAUNCH(true, false, true); else T90_LAUNCH(false, false, true); }
