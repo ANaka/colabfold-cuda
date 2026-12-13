@@ -145,3 +145,11 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   H100 agent's 0c6a303 generalisation of H100A's FP8-only 38a2f23 / 731f257, taken as two flags in this file rather than the
   whole file, which would drop H100A's Chai-1 forms): 28.9 M -> 25.5 M instructions, 94-95 -> 90-92 us a call, trunk -2 to -3
   ms, all 19 output files byte-identical. (The H100 agent's whole flash90.cuh: the same instruction count, so the same code.)
+- **flash90K 16-bit D = 32 at five consumer warpgroups (R = 5) where the bias fits five key tiles (<= 320 tokens)**: 90.5 ->
+  85-87 us a call, trunk 496.0 -> 493.0 ms (four pairs), byte-identical. The kernel was latency-bound (stall_wait 29%, IPC 2.0,
+  four warps a scheduler; MUFU and issue both ~45% busy). Three things in the way: (1) the resident bias's ten-tile capacity
+  (640 tokens) - five tiles cover 261 and free 40 KB; (2) ptxas gives 672 threads only 80 registers (it rounds to whole
+  four-warp groups: 65536 / 768), which spilled 24 MB a call and ran 95 us; (3) so the producer is a whole warpgroup that
+  drops to 24 registers (setmaxnreg.dec) and the five consumers rise to 88. 🔴 setmaxnreg.inc only draws on what the block
+  was given at launch (80 x 768): asking 96 deadlocks the kernel silently.
+  The instruction stream is the 16-bit one: ex2.approx.f16x2 is TWO MUFU.EX2.F16 and a PRMT on sm_90.

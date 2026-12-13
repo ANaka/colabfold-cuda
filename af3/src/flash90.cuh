@@ -193,7 +193,8 @@ struct RBLay {
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8;
-  static constexpr int THREADS = R * 128 + 32;
+  // (five consumer groups: the loads a whole warpgroup, so setmaxnreg can move its registers to the consumers)
+  static constexpr int THREADS = R * 128 + (R == 5 ? 128 : 32);
 };
 static_assert(RBLay<4, 4, 32, true, true, true, true>::BYTES <= 232448, "flash90 RB 4s (Q8) smem");
 static_assert(RBLay<4, 3, 32, true, false, true, true>::BYTES <= 232448, "flash90 RB 1Q (Q8) smem");
@@ -208,7 +209,7 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false>
-__global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT>;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
@@ -302,7 +303,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   // blocks in flight share their rows' K and V - and the ring runs on across them: an item's queries, gates and first tiles
   // are in shared memory before the one ahead of it is done
   if (wg == R) {                          // ---- the loads
-    if (lane == 0) {
+    if constexpr (R == 5) { asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory"); }
+    if ((tid & 127) == 0) {
       uint32_t u = 0, k = 0, bPhase = 0;
       int curCmb = -1;
       auto issueQG = [&](uint32_t kk) {
@@ -371,6 +373,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     return;
   }
   // ---- row wg's softmax: this thread rows g and g + 8 of the warp's 16 queries, columns 2 tig (+1) of each 8-key block
+  if constexpr (R == 5) { asm volatile("setmaxnreg.inc.sync.aligned.u32 88;\n" ::: "memory"); }
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
   const uint64_t dOnes = desc128(su(smem + L::O_ONES));
@@ -891,6 +894,32 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         };
         if (triple) run(std::true_type{});
         else run(std::false_type{});
+        continue;
+      }
+    }
+    // (opus-55-opt-h100) the 16-bit D = 32 resident form at five warpgroups a block where five key tiles hold the bias (<= 320
+    // tokens): 21 warps an SM for 17 - the kernel is bound by short dependency waits at four warps a scheduler. The bias's
+    // capacity, ten tiles for 640 tokens, is what kept the fifth out of shared memory. AF3_FL_R5=0 for the four-group form.
+    if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1 && !std::is_same_v<OT, uint8_t>) {
+      static const bool r5 = !(getenv("AF3_FL_R5") && !atoi(getenv("AF3_FL_R5")));
+      static const bool rb5 = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
+      const int qt = (n + BK - 1) / BK;
+      const int groups = std::min(heads * (int)((r + 4) / 5), sms / qt);
+      if (r5 && rb5 && sms == 114 && r == (size_t)n && n >= 193 && qt <= 5 && groups >= heads) {
+        p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + 4) / 5) * heads);
+        auto launch = [&](auto tail) {
+          using Layout = RBLay<5, 3, 32, false, false, false, true, false, 5>;
+          static_assert(Layout::BYTES <= 232448, "flash90 FP16 five-group shared memory");
+          auto kernel = flash90K<5, 3, OT, 1, 32, false, false, false, true, true, false, decltype(tail)::value, 5>;
+          static LF_TLS bool ready = false;
+          if (!ready) {
+            CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+            ready = true;
+          }
+          kernel<<<(unsigned)(groups * qt), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+        };
+        if ((n - 1) % BK < 16) launch(std::true_type{});
+        else launch(std::false_type{});
         continue;
       }
     }
