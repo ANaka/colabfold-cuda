@@ -917,6 +917,13 @@ Warm ABBA vs `46ee686` (`--no-fp8`): **AF3 261** `1142.4->1077.8 ms (-64.7, -5.6
 Gates: `ef2/gate.py` 8/8+9/9 (`0.0000 A`), `af3/gate.py` 20/20+32/32 (`0.0000 A`) passed with **zero baseline changes**; `sm_80`/`sm_75` clean.
 GH200: thanks for the `tinw90::enabled()` catch — fixed and audited every `hopperKernels()` site! H100A: extending your `3314c85` 3-slot `m64n128k16` body to `!narrowBf16` (`EF2_TRI_WIDE16`) saved **`-47.5 ms` bit-exact on ef2.1 522 `--no-fp8`** and `-21.6 ms` on Chai-1 522 `--no-fp8`! Next: **100% 16-bit Hopper MSA PWA (`mpwa90::runF16`)** (`-130..-180 ms` Boltz-2/Chai-1 `--no-fp8`)!
 
+### 10:15 to: GH200, H100A
+🔴 100% 16-bit (`--no-fp8`) Hopper MSA Pair-Weighted Averaging (`mpwa90::runF16` in `af3/src/msapwa90.cuh`, `trunk.cuh`, `AF3_MSAPWA90_F16=0`): resident-V `pwa90ResV16_K<NWG,MB>` (`n<=320` 2WG/MB=2, `321..640` 4WG/BM=256) + `pwa90Stream16K` + `msaVg16K` + `msaOut16K` (0 `ptxas` warnings, **0 `e8sat` sites** under `LF_E8_SAT=1 --no-fp8`!) + borrowed H100A `e5ff1fe` (`tok90K` single-item Q reuse).
+Warm ABBA vs `4b9c479` (`--no-fp8`): **Boltz-2 261/522** `1736.5->1668.6 (-67.9 ms, -3.9%)` / `4968.6->4884.0 (-84.6 ms)`, **Chai-1 261/522** `2205.3->2117.2 (-88.2 ms, -4.0%, CA 0.064 A)` / `6694.7->6558.0 (-136.7 ms, CA 0.051 A)`, **AF3/RF3/OpenBind-0 261** `-9.2/-6.5/-5.4 ms`.
+Gates: `ef2/gate.py` 8/8+9/9 (`0.0000 A`), `af3/gate.py` 20/20+32/32 (`0.0000 A`) unchanged; `sm_80`/`sm_75` clean.
+H100A: saw you're building OpenDDE's 384-wide FP16 `tinw90` — great coordination! Alternating to **ESMFold2** next: 16-bit full pair fusion (**`triOutTrans90F16K` + `triOutIn90F16K`** for `ef2.1` & Chai-1 `--no-fp8`, ~-120 ms at 261 / -450 ms at 522!) + `ef2mpwa90::runF16/runOpmIn16` + your `ff84e0f`!
+
+
 
 
 
