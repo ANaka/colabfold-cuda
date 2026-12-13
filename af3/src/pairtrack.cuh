@@ -1174,12 +1174,15 @@ inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const
 inline void triangle256(float* pair, const float* mask, int n, int np8, const std::string& pre, bool outgoing,
                         __nv_bfloat16* pb, float* residual, float* output = nullptr) {
   constexpr int C = tri90::CZ;
-  const size_t cs8 = (size_t)np8 * np8;
-  uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * cs8 * C);
-  tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true);
-  e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * cs8 * C, cs8, (size_t)np8, (size_t)n);
-  if (outgoing) triContractTN(np8, cs8, C, 1.f, ab8, ab8 + cs8 * C, pb, true);
-  else triContractTN(np8, cs8, C, 1.f, ab8 + cs8 * C, ab8, pb, true);
+  static const bool ldAlign = !(getenv("AF3_PLANE_LD") && !atoi(getenv("AF3_PLANE_LD")));
+  const int ld8 = (ldAlign && np8 != n && tri90::smCount() == 114)
+                    ? (np8 < 512 ? ((np8 + 31) & ~31) : ((np8 + 63) & ~63)) : np8;
+  const size_t csA = (size_t)np8 * ld8, csC = (size_t)np8 * np8;
+  uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * csA * C);
+  tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true, ld8);
+  e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * csA * C, csA, (size_t)ld8, (size_t)n);
+  if (outgoing) triContractTN(np8, ld8, csA, np8, csC, C, 1.f, ab8, ab8 + csA * C, pb, true);
+  else triContractTN(np8, ld8, csA, np8, csC, C, 1.f, ab8 + csA * C, ab8, pb, true);
   tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
 }
 template <class T>

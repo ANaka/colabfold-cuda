@@ -159,12 +159,15 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   void* ws = pl.ws ? scratch<unsigned char>("tri.fp8ws", pl.ws) : nullptr;
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
-inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
+inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
   if (!fp8) {
-    bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, (const __nv_bfloat16*)b, np, cs, (const __nv_bfloat16*)a, np, cs, p, np, cs, C);
+    bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, (const __nv_bfloat16*)b, ldA, csA, (const __nv_bfloat16*)a, ldA, csA, p, ldC, csC, C);
     return;
   }
-  fp8GemmTN(np, np, np, alpha, b, np, (long long)cs, a, np, (long long)cs, p, np, (long long)cs, C);
+  fp8GemmTN(np, np, np, alpha, b, ldA, (long long)csA, a, ldA, (long long)csA, p, ldC, (long long)csC, C);
+}
+inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
+  triContractTN(np, np, cs, np, cs, C, alpha, a, b, p, fp8);
 }
 inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
   fp8GemmTN(np, np, np, alpha, b, ld, (long long)cs, a, ld, (long long)cs, p, ld, (long long)cs, C, CUDA_R_8F_E4M3);

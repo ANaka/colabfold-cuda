@@ -122,6 +122,13 @@ FL90_DEVI void mmaO(float (&d)[16], const uint32_t* a, uint64_t b) {
                  "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+// P [V | 1] accumulates D value columns and 8 copies of the row sum in one WGMMA (H100A 731f257 / 162802f, generalized to all D).
+FL90_DEVI void mmaOL(float (&l)[4], float (&d)[16], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n40k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19}, {%20,%21,%22,%23}, %24, 1, 1, 1, 1;\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]),
+                 "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(l[0]), "+f"(l[1]), "+f"(l[2]), "+f"(l[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 // O[64 x 64, f32] += P[64 x 16 f16, registers] V[16 x 64 f16, N-major] (a 64-wide head: chai-1's)
 FL90_DEVI void mmaO64(float* d, const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, "
@@ -131,10 +138,25 @@ FL90_DEVI void mmaO64(float* d, const uint32_t* a, uint64_t b) {
                  "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+FL90_DEVI void mmaOL64(float (&l)[4], float* d, const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n72k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35}, "
+               "{%36,%37,%38,%39}, %40, 1, 1, 1, 1;\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]),
+                 "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]),
+                 "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]),
+                 "+f"(l[0]), "+f"(l[1]), "+f"(l[2]), "+f"(l[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 // O[64 x 16, f32] += P[64 x 16 f16, registers] V[16 x 16 f16, N-major] (a 16-wide head)
 FL90_DEVI void mmaO16(float* d, const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1, 1;\n"
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+FL90_DEVI void mmaOL16(float (&l)[4], float* d, const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n24k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1, 1, 1, 1;\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
+                 "+f"(l[0]), "+f"(l[1]), "+f"(l[2]), "+f"(l[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
 // l[64 x 8, f32] += P[64 x 16] 1[16 x 8]
@@ -355,7 +377,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   // ---- row wg's softmax: this thread rows g and g + 8 of the warp's 16 queries, columns 2 tig (+1) of each 8-key block
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
-  const uint64_t dOnes = desc128(su(smem + L::O_ONES));
+  static_assert(L::O_ONES < (1 << 18), "flash90 O_ONES must fit 14-bit WGMMA LDO");
   // the bias tile's rows for ldmatrix: matrix m = lane >> 3 is (rows 8 (m & 1) .., key block m >> 1 of a pair)
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
   OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * 16 * D;
@@ -418,25 +440,28 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       }
     }
     uint32_t ga[D / 8], gb[D / 8];
-    if constexpr (GATED && K8 && Q8) {
-      const uint8_t* G8s = reinterpret_cast<const uint8_t*>(Qs) + L::Q_B;
-#pragma unroll
-      for (int et = 0; et < D / 8; ++et) {
-        const int e = et * 8 + tig * 2;
-        ga[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + ql * D + e));
-        gb[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + (ql + 8) * D + e));
-      }
-    } else if constexpr (GATED || !K8) {
-      if (GATED || !p.noGate) {
-        const half* Gs = reinterpret_cast<const half*>(reinterpret_cast<const uint8_t*>(Qs) + L::Q_B);
+    auto loadGate = [&] {
+      if constexpr (GATED && K8 && Q8) {
+        const uint8_t* G8s = reinterpret_cast<const uint8_t*>(Qs) + L::Q_B;
 #pragma unroll
         for (int et = 0; et < D / 8; ++et) {
           const int e = et * 8 + tig * 2;
-          ga[et] = *reinterpret_cast<const uint32_t*>(Gs + ql * D + e);
-          gb[et] = *reinterpret_cast<const uint32_t*>(Gs + (ql + 8) * D + e);
+          ga[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + ql * D + e));
+          gb[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + (ql + 8) * D + e));
+        }
+      } else if constexpr (GATED || !K8) {
+        if (GATED || !p.noGate) {
+          const half* Gs = reinterpret_cast<const half*>(reinterpret_cast<const uint8_t*>(Qs) + L::Q_B);
+#pragma unroll
+          for (int et = 0; et < D / 8; ++et) {
+            const int e = et * 8 + tig * 2;
+            ga[et] = *reinterpret_cast<const uint32_t*>(Gs + ql * D + e);
+            gb[et] = *reinterpret_cast<const uint32_t*>(Gs + (ql + 8) * D + e);
+          }
         }
       }
-    }
+    };
+    loadGate();
     if constexpr (QSLOTS == 1) {
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       __syncwarp();
@@ -519,26 +544,34 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         th1 = __half2half2(__float2half_rd(mx1 + 8.f));
         hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
       }
-      // 4-way SFU (ex2h2) / Tensor (mmaO + mmaL) overlap: issue each 16-key wgmma group as soon as its 4 S regs
-      // finish ex2h2 so SFU and Tensor pipes run concurrently (bit-exact, 0 spills, 9-11 fewer regs).
-      if constexpr (N == 64) {
+      // Joined P[V | 1] WGMMA (m64n24/40/72k16 via B leading-dim offset to O_ONES, H100A 731f257/162802f).
+      // For FP8 (K8) and D==64, overlap 4-way SFU (ex2h2) with Tensor (mmaOL) using in-place S[4*kk+j] and 1 wgCommit.
+      // For 16-bit D<=32 (!K8 && D<=32, R=4 96-reg budget), batch ex2h2 before mmaOL so ptxas stays at 0 spills.
+      const uint32_t start = (vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12);
+      auto issueOL = [&](int kk) {
+        if constexpr (D == 64) {
+          const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + (uint32_t)kk * (128u - (128u << 16)));
+          mmaOL64(l, o, S + 4 * kk, vd);
+        } else if constexpr (D == 32) {
+          const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
+          mmaOL(l, o, S + 4 * kk, vd);
+        } else {
+          const uint64_t vd = (3ull << 62) | (16ull << 32) | (start + (uint32_t)kk * (32u - (32u << 16)));
+          mmaOL16(l, o, S + 4 * kk, vd);
+        }
+      };
+      if constexpr (K8 || D == 64) {
         fenceF(o); fenceF(l);
 #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
+        for (int kk = 0; kk < N / 16; ++kk) {
           S[4 * kk + 0] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 0]), hn0)));
           S[4 * kk + 1] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 1]), hn1)));
           S[4 * kk + 2] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 2]), hn0)));
           S[4 * kk + 3] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 3]), hn1)));
           asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
           wgFence();
-          if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
-          else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024));
-          else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
-          mmaL(l, S + 4 * kk, dOnes);
-          wgCommit();
+          issueOL(kk);
         }
-        wgWait0();
-        fenceF(o); fenceF(l);
       } else {
 #pragma unroll
         for (int nb = 0; nb < N / 8; ++nb) {
@@ -548,16 +581,11 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         fenceR(S); fenceF(o); fenceF(l);
         wgFence();
 #pragma unroll
-        for (int kk = 0; kk < N / 16; ++kk) {
-          if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
-          else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024));
-          else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
-          mmaL(l, S + 4 * kk, dOnes);
-        }
-        wgCommit();
-        wgWait0();
-        fenceF(o); fenceF(l);
+        for (int kk = 0; kk < N / 16; ++kk) issueOL(kk);
       }
+      wgCommit();
+      wgWait0();
+      fenceF(o); fenceF(l);
       if (lane == 0) barArrive(empty + s);
     };
     if constexpr (SHORT_K) {

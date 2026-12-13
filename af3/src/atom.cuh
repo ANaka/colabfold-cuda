@@ -1157,6 +1157,39 @@ __global__ void encoderStartK(const float* __restrict__ qStart, const float* __r
   }
   act[t] = __ldg(qStart + gq * C + c) + v * __ldg(qMask + gq);
 }
+// (opus-55-opt-h100) the aggregation's projection in f16: the atoms' activations halved, the GEMM on f16 tensor cores (it was
+// TF32 at 41 us a step), the projected tensor half the bytes, gathered with its ReLU and mean here. AF3_AGGR16=0: f32
+__global__ void halveRowsK(const float* __restrict__ x, half* __restrict__ y, size_t n4) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  const float4 v = reinterpret_cast<const float4*>(x)[t];
+  const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+  uint2 o; o.x = *reinterpret_cast<const uint32_t*>(&a); o.y = *reinterpret_cast<const uint32_t*>(&b);
+  reinterpret_cast<uint2*>(y)[t] = o;
+}
+__global__ void aggregateGatherHK(const half* __restrict__ projected, const int* __restrict__ idx,
+                 const float* __restrict__ gmask, const float* __restrict__ atomMask,
+                 float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj) {
+  const unsigned token = blockIdx.x, c4 = threadIdx.x, cp4 = (unsigned)(Cp >> 2);
+  const unsigned k = token / (unsigned)tokens, tok = token - k * (unsigned)tokens;
+  const size_t g0 = (size_t)tok * dense;
+  float count = 0; float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+  for (int a = 0; a < dense; ++a) {
+    const float m = __ldg(atomMask + g0 + a);
+    count += m;
+    if (m != 0 && __ldg(gmask + g0 + a) != 0) {
+      const uint2 u = __ldg(reinterpret_cast<const uint2*>(projected) + ((size_t)__ldg(idx + g0 + a) + (size_t)k * q1) * cp4 + c4);
+      const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&u.x)), hi = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+      sum.x += fmaxf(lo.x, 0.f); sum.y += fmaxf(lo.y, 0.f); sum.z += fmaxf(hi.x, 0.f); sum.w += fmaxf(hi.y, 0.f);
+    }
+  }
+  float4 res = count > 0 ? make_float4(sum.x / count, sum.y / count, sum.z / count, sum.w / count) : make_float4(0.f, 0.f, 0.f, 0.f);
+  if (snProj) {
+    const float4 sn = __ldg(reinterpret_cast<const float4*>(snProj) + (size_t)tok * cp4 + c4);
+    res.x += sn.x; res.y += sn.y; res.z += sn.z; res.w += sn.w;
+  }
+  reinterpret_cast<float4*>(out)[(size_t)token * cp4 + c4] = res;
+}
 __global__ void aggregateGatherK(const float* __restrict__ projected, const int* __restrict__ idx,
                  const float* __restrict__ gmask, const float* __restrict__ atomMask,
                  float* __restrict__ out, size_t rows, int tokens, int dense, int Cp, size_t q1,
@@ -1596,6 +1629,18 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
                         prevAttGate, b == 0 && preNorm0);
   }
   o.skip = act;
+  static const bool aggr16 = !(getenv("AF3_AGGR16") && !atoi(getenv("AF3_AGGR16")));
+  if (aggr16 && !(ATOM_S1 > ATOM_S0 && NS == 1) && (C & 3) == 0 && (o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024 && qRows == (size_t)NS * q1) {
+    half* act16 = scratch<half>("enc.aggr.x16", qRows * C);
+    half* projected = scratch<half>("enc.aggr16", qRows * o.perToken);
+    halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, act16, qRows * C / 4);
+    linear<half, half>(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
+    const size_t rows = (size_t)sh.tokens * NS;
+    o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
+    aggregateGatherHK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
+      Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+    return;
+  }
   float* projected = scratch<float>("enc.aggr", qRows * o.perToken);
   {
     const bool part = ATOM_S1 > ATOM_S0 && NS == 1;
