@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <cstdint>
 #include <string>
@@ -32,7 +33,11 @@ static CUtensorMap tiled(CUdeviceptr data, CUtensorMapDataType type, Dims dims, 
   CK(cuTensorMapEncodeTiled(&out, type, 3, reinterpret_cast<void*>(data), dims.data(), strides,
       box.data(), steps, CU_TENSOR_MAP_INTERLEAVE_NONE,
       swizzle,
+#ifdef TOKEN_PROBE
+      CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+#else
       promote ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE,
+#endif
       CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
   return out;
 }
@@ -92,13 +97,14 @@ int main(int argc, char** argv) {
   const std::string name = argv[1];
   const int n = std::atoi(argv[2]);
   const bool grid = name == "grid" || name == "grid-t";
+  const bool token = name == "flash-token" || name == "flash-token8";
   const bool wide = name == "flash8-full";
   const bool d64 = name == "flash64" || name == "flash64-gated";
   const bool streamed = name == "flash-stream" || name == "flash-stream-gated";
   const bool gated = name == "flash-stream-gated" || name == "flash8-gated" || name == "flash64-gated";
   const unsigned heads = streamed && gated ? 12 : 4;
-  const bool flash = streamed || d64 || wide || gated || name == "flash8";
-  if (flash && !streamed && !d64 && (n > 832 || wide != ((n - 1) % 64 >= 16))) return 2;
+  const bool flash = token || streamed || d64 || wide || gated || name == "flash8";
+  if (flash && !token && !streamed && !d64 && (n > 832 || wide != ((n - 1) % 64 >= 16))) return 2;
   const bool fullFusion = name == "fusion-full";
   const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fullFusion || fusion8;
   const bool oi = name == "out-in8";
@@ -146,7 +152,12 @@ int main(int argc, char** argv) {
   const bool edge = !fullFusion && !grid && !flash && n % 64 <= 16 && (fusion || oi || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
   const bool triple = d64 && (gated || (qt >= 6 && (qt % 3 != 1 || qt >= 12)));
   const int items64 = triple ? ((qt+2)/3)*n*4 : qt*((n+1)/2)*4;
-  const int tiles = d64 ? items64 : streamed ? sms : flash ? groups * qt : grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
+  const int tokenR = n <= 384 || (n >= 513 && n <= 576) ? 1 : 2;
+  const int tokenItems = 5 * 16 * ((qt + tokenR - 1) / tokenR);
+  const int tiles = token ? (tokenR == 1 ? tokenItems : sms) :
+                    d64 ? items64 : streamed ? sms : flash ? groups * qt :
+                    grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
+  const int blocks = token ? tiles : std::min(tiles, sms);
   const size_t pairBytes = size_t(L) * L * 512;
   CUdeviceptr z = flash ? 0 : buffer(pairBytes, 0x3f00);
   CUdeviceptr gamma = buffer(1024, 0), beta = buffer(1024, 0);
@@ -175,22 +186,54 @@ int main(int argc, char** argv) {
   void* param = fusion ? static_cast<void*>(&f) : static_cast<void*>(&a);
   int size = fullFusion ? sizeof(FParams) : fusion ? sizeof(f) : sizeof(a);
 #ifdef FLASH_PROBE
-  fl90::Params att{};
-  if (flash) {
-    const unsigned D = d64 ? 64 : 32, W = D * heads;
-    const unsigned stride = (L + 7) / 8 * 8;
-    const auto qkvg = buffer(size_t(L)*L*8*W, d64 && !gated ? 0x3800 : 0x2020);
-    const auto bias = buffer(size_t(L)*stride*heads*2, 0x3800);
+  auto makeBias = [&](unsigned count, unsigned stride) {
+    const auto bias = buffer(size_t(L)*stride*count*2, 0x3800);
     const char* stress = std::getenv("FLASH_STRESS");
     if (stress && std::atoi(stress)) {
       // Raise the bias every tile to exercise the running-max rescale.
-      std::vector<uint16_t> ramp(size_t(L)*stride*heads);
+      std::vector<uint16_t> ramp(size_t(L)*stride*count);
       for (size_t i = 0; i < ramp.size(); ++i) {
         const unsigned tile = (i % stride) / 64;
         ramp[i] = static_cast<uint16_t>((tile ? 0x4800 + (tile - 1)*0x200 : 0x3800) + (i*37 % 128));
       }
       CK(cuMemcpyHtoD(bias, ramp.data(), ramp.size()*2));
     }
+    return bias;
+  };
+  fl90::Params att{};
+#ifdef TOKEN_PROBE
+  tk90::Params tok{};
+  if (token) {
+    constexpr unsigned W = 768, samples = 5;
+    const unsigned stride = (L + 7) / 8 * 8;
+    const auto qkvg = buffer(size_t(samples)*L*8*W, 0x3800);
+    const auto bias = makeBias(16, stride);
+    const Dims dims{4*W,L,samples};
+    tok.mq32 = tiled(qkvg, hf, dims, {32,64,1}, CU_TENSOR_MAP_SWIZZLE_64B);
+    tok.mq = tiled(qkvg, hf, dims, {16,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
+    tok.mg = tiled(qkvg, hf, dims, {48,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    tok.mb = tiled(bias, hf, {stride,L,16}, {64,64,1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    tok.e8 = name == "flash-token8" ? 2.f : 0.f;
+    tok.out = reinterpret_cast<uint16_t*>(output(size_t(samples)*L*W*(tok.e8 ? 1 : 2)));
+    tok.outRowStride = L*W;
+    tok.outPosStride = W;
+    tok.n = n;
+    tok.heads = 16;
+    tok.rows = samples;
+    tok.items = tokenItems;
+    tok.scale = 1.f / std::sqrt(48.f);
+    const auto queryBias = buffer(W * sizeof(float), 0);
+    CK(cuMemsetD32(queryBias, 0x3c000000, W));
+    tok.qBias = reinterpret_cast<const float*>(queryBias);
+    param = &tok;
+    size = sizeof(tok);
+  } else
+#endif
+  if (flash) {
+    const unsigned D = d64 ? 64 : 32, W = D * heads;
+    const unsigned stride = (L + 7) / 8 * 8;
+    const auto qkvg = buffer(size_t(L)*L*8*W, d64 && !gated ? 0x3800 : 0x2020);
+    const auto bias = makeBias(heads, stride);
     att.mq = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);
     att.mg = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
     att.mb = tiled(bias, hf, {stride,L,heads}, {64,64,1});
@@ -344,7 +387,7 @@ int main(int argc, char** argv) {
       att.items = ((qt+q-1)/q) * ((n+rows-1)/rows) * heads;
     }
 #endif
-    CK(cuLaunchKernel(k.fn, std::min(tiles,sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
+    CK(cuLaunchKernel(k.fn, blocks,1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
   };
   constexpr int reps = 8;
   for (int r = 0; r <= 10; ++r) {
@@ -360,7 +403,7 @@ int main(int argc, char** argv) {
       if (r) k.times.push_back(ms * 1000 / reps);
     }
   }
-  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, std::min(tiles,sms), n - (qt - 1)*64);
+  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, blocks, n - (qt - 1)*64);
   else std::printf("%s n=%d tiles=%d edge=%d", name.c_str(), n, tiles, edge);
   if (fp8) std::printf(" np=%u pitch=%u", np, pitch);
   // H100 PCIe calibration in dev/ef2.md. Minimum useful HBM traffic,
@@ -372,7 +415,13 @@ int main(int argc, char** argv) {
   double hbm = pairBytes * (reads / 1.949e6 + writes / 1.986e6);
   const double weightBytes = (grid ? 544 : oi ? 384 : fusion8 ? 896 : fusion ? 1792 : fp8 ? 256 : 512) * 1024.;
   double l2 = (tiles * weightBytes + reads * pairBytes) / (78000. * 114);
-  if (d64) {
+  if (token) {
+    const double channels = 5.*n*768;
+    const int sets = (qt + tokenR - 1) / tokenR;
+    tensor = 2*channels*n/371.6e6;
+    hbm = (8*channels + 32.*n*n)/1.949e6 + channels*(name == "flash-token8" ? 1 : 2)/1.986e6;
+    l2 = (channels*(4+4*sets) + 160.*n*n)/(78000.*sms);
+  } else if (d64) {
     const double sets = triple ? (qt+2)/3 : qt, channels = double(n)*n*256;
     const int last = (n-1) % 64 < 16 ? 16 : 64;
     const int rows64 = triple ? n : (n+1)/2*2;

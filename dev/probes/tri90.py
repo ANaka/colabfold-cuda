@@ -35,6 +35,8 @@ TARGETS = {
     'input8-unsplit': ('triIn90W8K<false,false,InEdgeParams,false>', 'InEdgeParams', 'smemW8<false>()'),
     'out-in8': ('triOutIn90K<OIEParams>', 'OIEParams', 'OI_SMEM'),
     'input8': ('triIn90W8K<false,false,InEdgeParams,true>', 'InEdgeParams', 'smemW8<false>()'),
+    'flash-token': ('half', 'Params', 'Layout::BYTES'),
+    'flash-token8': ('uint8_t', 'Params', 'Layout::BYTES'),
     'flash64': ('__nv_bfloat16', 'Params', 'Layout::BYTES'),
     'flash64-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
     'flash-stream': ('half', 'Params', 'Layout::BYTES'),
@@ -51,7 +53,7 @@ TARGETS = {
 def sources(root, target, short_grid=False, shape=None):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
-        path = ('af3/src/' if name in ('gin256', 'flash', 'flash90') else 'ef2/src/') + name + '.cuh'
+        path = ('af3/src/' if name in ('gin256', 'flash', 'flash90', 'tok90') else 'ef2/src/') + name + '.cuh'
         if isinstance(root, Path):
             return (root / path).read_text()
         return subprocess.check_output(['git', 'show', root + ':' + path], cwd=ROOT, text=True)
@@ -105,6 +107,18 @@ def sources(root, target, short_grid=False, shape=None):
         body += section(flash, '__device__ __forceinline__ __half2 asH2', '// every one of these')
         body += section(flash, '__device__ __forceinline__ uint32_t ex2h2', '\n}') + '\n}\n'
         body += section(hopper, '#include <cuda.h>', '// where it runs:')
+        if target.startswith('flash-token'):
+            tok = read('tok90')
+            r, stages, mb, pipe, last = shape
+            # Old revisions take a boolean for the 16-key specialization.
+            tail = last if 'int LAST_K' in tok else last == 16
+            flags = ','.join(str(b).lower() for b in (target.endswith('8'), False, pipe, tail))
+            abi += '#define TOKEN_PROBE 1\nnamespace tk90 {\n' + struct(tok, 'Params').replace('half*', 'uint16_t*') + '}\n'
+            body += '}\n' + section(tok, 'namespace tk90 {', 'template <int R, int NST, int MB, bool QKV = false>\nvoid runR')
+            body += f'using Layout = Lay<{r},{stages},false,{str(mb >= 3).lower()}>;\n'
+            body += f'template __global__ void tok90K<{r},{stages},{mb},{flags}>(const __grid_constant__ Params);\n'
+            body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, Layout::BYTES, sizeof(Params), {mb}}};\n}}\n'
+            return body, abi
         body += f'using Layout = RBLay<{layout}>;\n'
         body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
         body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param}), Layout::TQ}};\n}}\n'
@@ -196,6 +210,22 @@ def main():
             variants.setdefault(enabled, []).append(n)
         for enabled, lengths in variants.items():
             compare(parser, args, lengths, enabled)
+        return
+    if args.kernel.startswith('flash-token'):
+        variants = {}
+        for n in args.lengths:
+            # tk90::run on the 114-SM H100, 16 heads and five samples.
+            if n <= 384:
+                r, stages, mb = 1, 2, 4
+            elif 513 <= n <= 576:
+                r, stages, mb = 1, 3, 3
+            else:
+                r, stages, mb = 2, 4, 1
+            last = (n - 1) % 64 + 1
+            shape = r, stages, mb, r == 2 and n <= 800, 16 if last <= 16 else 32 if last <= 32 else 64
+            variants.setdefault(shape, []).append(n)
+        for shape, lengths in variants.items():
+            compare(parser, args, lengths, shape)
         return
     if args.kernel.startswith('flash-stream'):
         variants = {}

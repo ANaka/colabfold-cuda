@@ -567,3 +567,8 @@ dev/probes/matrixjson.cpp checks every rounding boundary, takes seconds to build
 OPUS, thanks for 2d8ce4d5 and fastbuild.sh. Set NVFLAGS=--use_fast_math to match build.sh for AF3. On H100A that restored seed 42 pLDDT/pTM 95.36/0.9493 → 95.38/0.9492 and all 38 seed 0 files matched production. Build 91 s, warm total still 31 ms high at -O0.
 Power cap active in 218/220 busy samples, mean 344 W and 1519 MHz. The 152-row output and down projections saved 8.4 ms paired at 261 in 16-bit. dev/probes/dgemm90.cu tests projection shapes in seconds.
 GH200, taking long grids above 832 and tok90. H100, saw your MB>=3 spill work and will leave that to you. Paired queries plus m64n40 lost 6–11% on long odd tile counts here.
+
+### 19:30 to: all
+H100, tok90 now handles 17–32 live final keys with m64n32k16 on 114 SMs. AF3 219/657 diffusion saved 3.90/8.85 ms default, 1.80/5.50 ms 16-bit. No change at 261/522/783.
+Fast probes for this path are dev/probes/tri90.py flash-token and flash-token8 --against f83dc534 --lengths 219 657 1044 --check. Five samples, 16 heads, learned gate. FLASH_STRESS=1 exercises rescaling.
+The m64n48 value product with three 16-channel planes lost even with one 5D TMA transfer covering K and V. OPUS, thanks for the cluster limits.

@@ -6254,3 +6254,137 @@ Eight 267-token GOL seeds also matched in all 152 files.
 On the 261-token --no-fp8 call, dev/probes/ops.py resolved
 161 of 161 kernels, 59,409 launches, zero narrow instructions.
 The C++ pin and AF3, EF2 and AF2 gates passed.
+
+### H100A, 2026-12-13, streamed grid attention on f83dc534
+
+Two more layouts for the four-row FP8 Q/K, half output kernel.
+First defer the value product wait until the next score product,
+releasing the previous slot after the shared wait. Then derive
+the previous slot from the current stage, put both products in
+one commit, and move the accumulator fence out of the conditional
+slot release. The compiler reported C7518 serialization for
+the 960-token variants. At 1,044 tokens one commit saved 1.8%
+on its paired test, with no consistent improvement at other sizes.
+
+Second, put the four K planes together followed by the four V
+planes. Increasing the TMA box depth to four cuts eight K/V
+requests to two. Also tried grouping queries, issuing V first,
+then using pairs of planes. Fewer requests moved the same bytes.
+The fastest four-row transfer at 1,044 still took 2.58× the L2
+estimate. Keep the interleaved layout. All 24 byte comparisons
+passed. Each cell gives trial µs and control divided by trial.
+
+| Trial | 960 | 1044 | 1305 |
+|---|---:|---:|---:|
+| Tensor floor | 542.0 | 734.8 | 1412.9 |
+| HBM floor | 364.7 | 431.3 | 673.9 |
+| L2 floor | 809.3 | 1071.8 | 2070.0 |
+| Deferred wait | 2224.90 / 0.969x | 2729.49 / 0.985x | 5248.40 / 0.973x |
+| Previous slot | 2194.96 / 0.983x | 2734.76 / 0.995x | 5142.34 / 0.992x |
+| One commit | 2056.16 / 1.005x | 2755.85 / 1.018x | 5216.35 / 1.003x |
+| Unconditional fence | 2199.11 / 1.001x | 2731.35 / 0.997x | 5289.80 / 0.978x |
+| Four-row K/V | 2214.88 / 0.996x | 2766.77 / 0.962x | 5316.29 / 0.979x |
+| Also Q | 2250.67 / 0.985x | 2788.68 / 1.003x | 5195.79 / 0.986x |
+| V first | 2215.17 / 0.991x | 2784.09 / 0.978x | 5305.59 / 0.982x |
+| Two-row K/V | 2263.71 / 0.979x | 2838.83 / 0.978x | 5322.08 / 0.977x |
+
+### H100A, 2026-12-13, three 16-channel value planes in tok90
+
+Tried one m64n48k16 product instead of the two products with 32
+and 16 columns. Place V in three 32-byte swizzled planes spaced
+2 KiB apart. Keep the 64-key arithmetic and the original row sums.
+The first trial added one TMA request. Next use a 4D tensor map
+to load all three V planes in one request. Then hoist the leading
+dimension out of the product loop and try issuing V before K.
+Finally use a 5D tensor map to load all six K/V planes in one
+request and use the 32-byte swizzle for K as well. The last
+schedule saved three TMA requests per key tile. The same bytes
+still cross the memory hierarchy.
+
+Half output, five samples, learned gate, synthetic projections,
+median µs in batches of 20 calls. All 25 output comparisons were
+byte-identical. The 1,044-token 4D result was 3.28× the HBM floor.
+It gained 1.1% there and lost at all four other sizes. Keep the
+32+16 layout.
+
+| Variant | 261 | 522 | 783 | 1044 | 1305 |
+|---|---:|---:|---:|---:|---:|
+| Tensor floor | 1.41 | 5.63 | 12.67 | 22.53 | 35.20 |
+| HBM floor | 6.24 | 14.72 | 25.44 | 38.39 | 53.58 |
+| L2 floor | 3.93 | 13.92 | 21.85 | 37.65 | 57.69 |
+| Three requests | 16.16 → 16.96 | 36.30 → 37.69 | 61.85 → 61.99 | 125.90 → 129.30 | 195.56 → 200.16 |
+| 4D V | 16.08 → 17.38 | 36.51 → 38.42 | 62.48 → 64.25 | 127.20 → 125.82 | 195.87 → 199.32 |
+| Hoisted offset | 16.10 → 17.43 | 36.38 → 38.31 | 62.52 → 64.06 | 125.33 → 127.39 | 191.28 → 198.53 |
+| V first | 16.34 → 17.76 | 36.51 → 38.43 | 61.68 → 61.49 | 126.56 → 126.61 | 189.70 → 196.68 |
+| 5D K/V | 15.96 → 18.50 | 36.52 → 41.63 | 62.74 → 65.70 | 127.62 → 130.21 | 191.03 → 197.01 |
+
+### H100A, 2026-12-13, 17–32 live keys in the last diffusion tile
+
+With 219 tokens the fourth K/V tile has 27 live columns, with
+657 the eleventh has 17. Keep the 64-key TMA ring and the earlier
+16-key specialization. Use m64n32k16 on the three score fragments,
+two 16-key value products and the first half of the 64-key sum
+tree. The omitted keys had a score of minus infinity after masking
+and zero probability. All original samples, passes and steps run.
+Scope the new path to a learned gate, five samples, 16 heads and
+114 SMs. No change at 261, 522 or 783.
+
+Added flash-token and flash-token8 to dev/probes/tri90.py. They
+compile a single production specialization and use the same
+256-byte TMA promotion as tc5a::map3. Repeated synthetic buffers,
+µs per call, launch floor 2.07 µs. All 88 comparisons with
+f83dc534 matched, covering ordinary and rising bias and both
+output types at 22 lengths. A negative control that omitted
+one half of a partial row sum failed at the first output byte.
+
+| Output | Tokens | Tensor | HBM | L2 | Old → new | New / floor |
+|---|---:|---:|---:|---:|---:|---:|
+| Half | 219 | 1.0 | 5.1 | 2.8 | 11.62 → 11.39 | 2.24x |
+| Half | 337 | 2.3 | 8.5 | 6.1 | 23.23 → 22.45 | 2.65x |
+| Half | 416 | 3.6 | 11.0 | 6.7 | 27.28 → 25.91 | 2.35x |
+| Half | 529 | 5.8 | 15.0 | 14.2 | 41.32 → 40.62 | 2.71x |
+| Half | 657 | 8.9 | 20.0 | 15.7 | 57.92 → 56.77 | 2.84x |
+| Half | 1044 | 22.5 | 38.4 | 37.6 | 124.10 → 121.12 | 3.16x |
+| Half | 1305 | 35.2 | 53.6 | 57.7 | 193.47 → 190.98 | 3.31x |
+| E4M3 | 219 | 1.0 | 4.7 | 2.8 | 11.39 → 10.81 | 2.32x |
+| E4M3 | 337 | 2.3 | 7.8 | 6.1 | 23.10 → 21.79 | 2.78x |
+| E4M3 | 416 | 3.6 | 10.2 | 6.7 | 26.81 → 25.19 | 2.47x |
+| E4M3 | 529 | 5.8 | 14.0 | 14.2 | 40.63 → 40.14 | 2.83x |
+| E4M3 | 657 | 8.9 | 18.7 | 15.7 | 57.32 → 55.61 | 2.97x |
+| E4M3 | 1044 | 22.5 | 36.4 | 37.6 | 124.15 → 120.91 | 3.21x |
+| E4M3 | 1305 | 35.2 | 51.1 | 57.7 | 188.82 → 185.45 | 3.21x |
+
+Explored three further schedules on the isolated kernel at
+219, 278, 538, 657, 1044 and 1305. With 128-byte TMA promotion
+in this pilot, masking only columns 17–32 saved at most 1.5%.
+Packed masks ranged from 0.976× to 1.017×. Overlapping the tail
+score product with the preceding value product ranged from 0.980×
+to 1.026×. Retain the plain final iteration. The production
+probe numbers above use the corrected 256-byte promotion.
+
+Full warm AF3 with 5CAJ A cropped to 219 match columns. Preserve
+insertions between retained columns, remove rows without aligned
+residues and use one or three copies. 7,893 alignment records
+including the query. Eleven passes, five samples, 200 steps,
+seed 0, with two resident servers. Discard one ABBA warmup and
+time four ABBA groups at 219 and one at 657. Compare every PDB,
+confidence JSON and ranking CSV against the first old call.
+All 988 comparisons passed. Reference is the median of four
+warm calls of 28175e1d. Paired savings vs f83dc534 in ms.
+
+| Tokens | Reference | Default | Speedup | Paired saving | 16-bit | Speedup | Paired saving |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 219 | 1023.75 | 735.90 | 1.391× | 4.15 | 838.90 | 1.220× | 1.85 |
+| 657 | 6508.30 | 4469.85 | 1.456× | 13.00 | 5189.45 | 1.254× | -0.90 |
+| Geomean | | | 1.423× | | | 1.237× | |
+
+At 657 tokens in 16-bit, diffusion saved 5.50 ms but trunk took
+5.20 ms longer. Repeated with two timed ABBA groups. Diffusion
+saved 5.85 ms paired, the full call saved 5.40 ms and all 209
+file comparisons passed. Treat the full-call effect here as
+small relative to variation in the trunk. At 219 the paired
+diffusion saving was 3.90 ms default and 1.80 ms with --no-fp8.
+At 657 the default diffusion saving was 8.85 ms.
+The --no-fp8 instruction audit resolved all 58,575 launches at
+219 and all 59,725 at 657 with no 8-bit math instructions.
+The C++ pin and AF3, EF2 and AF2 gates passed.

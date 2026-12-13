@@ -189,3 +189,26 @@ ordinary test uses a single exponent and can miss that change.
 TRI90_EXP_SPREAD=1 python3 dev/probes/tri90.py fusion --against e115fb0d --lengths 261 522 783 --check
 TRI90_EXP_SPREAD=1 python3 dev/probes/tri90.py fusion-full --against e115fb0d --lengths 288 512 768 1044 --check
 ```
+
+## AF3 diffusion token attention
+
+For the learned gate at 16 heads, 48 channels and five samples,
+use `flash-token` for half output or `flash-token8` for E4M3
+output at scale 2. Both read half inputs. The driver uses a
+nonzero query bias and shares one pair bias across samples.
+Set `FLASH_STRESS=1` to increase bias each key tile and exercise
+softmax rescaling. The dispatch follows the 114-SM H100 schedule.
+It groups lengths by query tiles per block, shared memory stages,
+blocks per SM, pipelining and final key tile width. Each distinct
+variant compiles once and can be reused across runs.
+
+```sh
+python3 dev/probes/tri90.py flash-token --against f83dc534 --lengths 208 209 219 224 225 261 522 657 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash-token8 --against f83dc534 --lengths 783 1044 1305 --check
+```
+
+The tensor estimate counts QK and PV on live tokens. HBM counts
+each input once, including one pair bias and five outputs. L2
+counts K/V per query group and the pair bias per sample. The
+runner reuses the same buffers between launches, so check the
+full diffusion stage for the effect of rotating weights and inputs.

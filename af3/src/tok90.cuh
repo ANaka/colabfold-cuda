@@ -39,6 +39,11 @@ inline LF_TLS float TOK90_E8 = 0.f;
 inline LF_TLS bool TOK90_RAN = false;
 
 #if LF_FL90
+FL90_DEVI void mmaSHalf(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n32k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 FL90_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
 FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
   uint16_t r;
@@ -48,9 +53,10 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 #endif
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
-template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, bool SHORT_K = false>
+template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, int LAST_K = BK>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
+  constexpr bool SHORT_K = LAST_K < BK;
   constexpr bool SINGLE = MB >= 3;
   using L = Lay<R, NST, QKV, SINGLE>;
   extern __shared__ uint8_t smem_raw[];
@@ -168,6 +174,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         mmaSTail(S, qa[0], desc64(kS));
         mmaSTail(S, qa[1], desc64(kS + 32));
         mmaSTail(S, qa[2], desc32(kS + PL32));
+      } else if constexpr (keys == 32) {
+        mmaSHalf(S, qa[0], desc64(kS));
+        mmaSHalf(S, qa[1], desc64(kS + 32));
+        mmaSHalf(S, qa[2], desc32(kS + PL32));
       } else {
         mmaS(S, qa[0], desc64(kS));
         mmaS(S, qa[1], desc64(kS + 32));
@@ -228,6 +238,13 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         const float2 b = __half22float2(__hadd2(asH2(S[1]), asH2(S[3])));
         l0 += a.x + a.y;
         l1 += b.x + b.y;
+      } else if constexpr (keys == 32) {
+        // Preserve the first half of the 64-key reduction tree.
+        __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
+        __half2 b0 = __hadd2(asH2(S[1]), asH2(S[3])), b1 = __hadd2(asH2(S[5]), asH2(S[7]));
+        float2 fa = __half22float2(__hadd2(a0, a1)), fb = __half22float2(__hadd2(b0, b1));
+        l0 += fa.x + fa.y;
+        l1 += fb.x + fb.y;
       } else {
         __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
         __half2 a2 = __hadd2(asH2(S[8]), asH2(S[10])), a3 = __hadd2(asH2(S[12]), asH2(S[14]));
@@ -288,12 +305,12 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       }
     }
     if constexpr (SHORT_K) {
-      // Consume the same ring slot as a full tile. Only the first 16
-      // columns reach the score, softmax, row sum and value products.
+      // Consume the same ring slot as a full tile. Omitted columns
+      // have zero probability, so they contribute nothing to PV or L.
       const int s = u % NST;
       barWait(full + s, (u / NST) & 1);
       const uint32_t st = su(smem) + s * L::STAGE;
-      uint32_t S[4];
+      uint32_t S[LAST_K / 4];
       loadAndQK(S, st, fullTiles);
       wgWait0();
       softmaxAndScale(S, fullTiles);
@@ -375,8 +392,14 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
       kernel<<<grid, L::THREADS, L::BYTES, STREAM>>>(p);
     };
-    if (sms == 114 && n >= 128 && (n - 1) % BK < 16) go(std::true_type{});
-    else go(std::false_type{});
+    if (sms == 114 && n >= 128) {
+      const int last = (n - 1) % BK + 1;
+      if (last <= 16) return go(std::integral_constant<int, 16>{});
+      if constexpr (!QKV && MB != 2) {
+        if (last <= 32 && rows == 5 && heads == 16) return go(std::integral_constant<int, 32>{});
+      }
+    }
+    go(std::integral_constant<int, BK>{});
   };
   if constexpr (R == 2 && !QKV) {
     if (sms == 114 && rows == 5 && n <= 800) {
