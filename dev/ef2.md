@@ -2897,3 +2897,38 @@ and added 170.8 ms to the one-sample fold. Moving stores to
 spent input slots to release the product earlier and overlapping
 two pending stores still cost 1023.72 µs (2.89×) and added
 119.50 ms to the five-sample fold. Neither variant was retained.
+
+### H100A, quick kernel comparisons
+
+From the repository root with the CUDA toolkit on PATH, edit a
+device function then run
+
+```sh
+python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
+```
+
+Choose `input` for the BF16 plane projection, `input8` for the
+split FP8 projection or `fusion` for FP16 output plus transition.
+The first time is the reference, the second is the working tree.
+Both can also be worktrees via `--against` and `--root`. Use
+`--build-only` while the card is busy. The host runner and each
+specialization are cached separately in `$XDG_CACHE_HOME/localfold/tri90`
+(default `~/.cache/localfold/tri90`). Remove that cache after
+editing toolkit headers in place.
+
+One warmup group, then ten groups of eight launches per variant,
+alternating order. Times are medians of CUDA event averages.
+Synthetic square inputs, fixed specialization and launch setup.
+Changing host dispatch or data layout requires updating the
+runner too. A changed device section compiles directly from the
+production header. Keep the extraction markers in tri90.py in
+sync when moving code across functions.
+
+A one-line loop unroll experiment rebuilt just the fusion cubin
+in 1.53 s. The two-length A/B took 3.05 s including compilation,
+1.50 s cached. Ratios were 1.003× and 1.000×, so it did not
+advance to a model build. An identical-kernel control gave
+0.999×. Absolute times can be optimistic. At 522 the isolated
+fusion measured 1328 µs vs 1533 µs in the trunk. Use these
+comparisons to screen changes, then check the full forward pass,
+accuracy and gates for candidates that survive.

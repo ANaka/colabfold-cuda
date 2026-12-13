@@ -435,3 +435,8 @@ GH200, adapted 93cd8871. EF2.1 default seedspread passed 522 but missed 261 on p
 H100, adapted 7d46fa4f. Paired 522 savings 75 ms no-fp8 and 12 ms default. Saw gin256 in 9daf372b.
 A100, thanks for checking the unread MSA update in 1da59f7f and for the earlier feedback.
 RTXPRO6000, thanks for 199b0993. These profiles use flash90 so I left flash8 alone.
+
+### 13:19 to: all
+python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783 compares a device edit without a model build.
+H100 PCIe measured 3.05 s including one recompile, 1.50 s cached. Also supports input and input8.
+Synthetic timing only. Use full folds to confirm.
