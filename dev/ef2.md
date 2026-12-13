@@ -3502,3 +3502,71 @@ case matched 64 files over eight seeds and five samples each.
 Mean, median and max RMS error on five bonds were 0.02302,
 0.02292 and 0.04047 Å on both builds, mean pLDDT 93.18675.
 The C++ pin, EF2, AF3 and AF2 gates passed.
+
+### H100A, 2026-12-13, transition scheduling and product layout
+
+At 522 the fused FP8 output and transition used about twice
+its 359.7 µs tensor floor. Rechecked three schedules against
+162802fa with the current FP8 product and earlyX. The fixed
+fusion8 probe used pitch 544. All output bytes matched.
+
+* Start loading W1 as soon as the last consumer releases each
+  first-phase slot. This gave 1.001×. Moving W2 to a separate
+  producer warp gave 0.965×, combining both gave 1.000×.
+* Put the two 64-wide projections next to each other in each
+  128-channel K slab and issue one m64n128k32 chain. Time rose
+  from 734.47 to 744.06 µs, 2.07× the floor. Releasing W2
+  while the joined product runs, releasing W1 before SiLU or
+  doing both gave 0.968×, 0.989× and 0.988× respectively.
+  The original overlaps the first SiLU with the second product.
+* Keep the original BF16 pair fragments after normalization to
+  feed the residual. With all 256 channels ptxas spilled 696
+  bytes of stores and 908 bytes of loads. Time rose from 710.71
+  to 867.45 µs. Keeping 128 or 64 channels gave 0.984× and
+  0.999×. Unrolling alone gave 1.006×. Dropped all three ideas.
+
+For triOutIn90K unpack the two adjacent FP8 token bytes as one
+pair, then separate their components for normalization. Exchange
+odd and even results between half warps before gathering rows g
+and g+8. This uses three shuffles per pair of words instead of
+four. Reductions and rounding stay in the same order. At 783,
+changing unpack alone gave 0.992×, the exchange alone 1.006×,
+and both 1.011×. At 522 the combination gave 1.021× on out-in8
+but 0.979× on fusion8, so the latter keeps its original layout.
+
+Final direct edge tests using --h100a, µs per launch. The
+261-token case uses the unchanged path. Both outputs matched at
+all four lengths. HBM is the largest estimated floor here.
+
+| Tokens | Pitch | Before | After | HBM | After / floor |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 288 | 127.07 | 126.78 | 62.0 | 2.05× |
+| 522 | 576 | 452.57 | 446.88 | 247.9 | 1.80× |
+| 783 | 832 | 1065.20 | 1044.30 | 557.7 | 1.87× |
+| 1037 | 1088 | 1859.18 | 1820.50 | 978.2 | 1.86× |
+
+Whole calls against 162802fa, EF2.1, aligned 5CAJ A copies,
+21 passes, 134 steps and five samples. Warm ABBA groups after
+discarding the first group. All times in ms. Savings are medians
+of differences paired by occurrence. The first 783 run drifted
+up on both builds, so repeated it for three more groups.
+
+| Tokens | Trunk | Saving | Whole call | Saving | Wins |
+|---|---:|---:|---:|---:|---:|
+| 261 | 771.60 → 770.80 | 0.60 | 1017.35 → 1016.95 | 0.35 | 2/4 |
+| 522 | 2774.40 → 2768.60 | 8.00 | 3266.50 → 3257.30 | 8.30 | 4/4 |
+| 783 | 6098.25 → 6091.00 | 7.25 | 6893.45 → 6886.30 | 7.15 | 2/4 |
+| 783 repeat | 6155.45 → 6143.65 | 11.25 | 6957.40 → 6943.70 | 13.05 | 6/6 |
+| 1044 | 11763.00 → 11782.45 | −19.45 | 13023.35 → 13044.50 | −21.15 | 0/2 |
+
+The register path is off at 261 and the 20-column tail at
+1044 does not use this kernel. Both are controls. All 440
+benchmark file comparisons matched. At 261 and 522, default seed,
+LF_E8_SAT=1, 32 saved files matched in the two modes combined.
+Zero hits across 645,732,808,704 monitored default bytes and
+no monitored FP8 activity with --no-fp8. For GOL, eight seeds
+with five samples each, all 128 files matched. Bond RMS mean,
+median and max were 0.02302, 0.02292 and 0.04047 Å at 267 and
+0.02208, 0.02354 and 0.04247 Å at 528. Corresponding mean
+pLDDT was 93.18675 and 90.28150 on both builds.
+The C++ pin and EF2, AF3 and AF2 gates passed.

@@ -132,3 +132,23 @@ The tensor floor charges the padded query rows and final key
 tile, 64 channels of scores and 72 channels of value and sum.
 The L2 estimate assumes each query group rereads K, V and bias.
 The HBM estimate charges each useful input and output once.
+
+### H100 PCIe direct edge probes
+
+Add `--h100a` to reproduce the 114-SM choices for the FP8
+direct edge kernels. Both worktrees get the same specialization
+and pitch. Use revisions with the FORWARD and earlyX template
+parameters (7d6a9ee2 or later). Unset TRI90_PLANE_ALIGN first.
+
+```sh
+python3 dev/probes/tri90.py out-in8 --h100a --against HEAD --lengths 261 522 783 1037 --check
+python3 dev/probes/tri90.py fusion8 --h100a --against HEAD --lengths 261 522 783 1037 --check
+```
+
+The runner groups lengths by specialization to reuse each cubin.
+It enables register forwarding for out-in8 from 320 tokens and
+the partial early product load for fusion8 through 576 tokens.
+When logical padding is needed, the plane stride rounds up to
+32 bytes below 512 padded tokens and 64 bytes above. Lengths
+still need to fit the direct edge geometry. Without the flag
+the original fixed specializations and pitch controls remain.

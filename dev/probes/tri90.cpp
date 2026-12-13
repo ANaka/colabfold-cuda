@@ -119,7 +119,8 @@ int main(int argc, char** argv) {
   unsigned pitch = np;
   if (fp8) {
     const char* env = std::getenv("TRI90_PLANE_ALIGN");
-    const int align = env ? std::atoi(env) : 16;
+    const bool h100a = env && std::string(env) == "h100a";
+    const int align = h100a && L != np ? (np < 512 ? 32 : 64) : h100a || !env ? 16 : std::atoi(env);
     if (align != 16 && align != 32 && align != 64 && align != 128) {
       std::fprintf(stderr, "TRI90_PLANE_ALIGN must be 16, 32, 64 or 128 bytes\n");
       return 2;

@@ -119,6 +119,9 @@ def sources(root, target, short_grid=False, shape=None):
         body += section(gin, 'constexpr int Q16_BM', 'inline bool gridIn256F16(')
         abi += '#define GRID_PROBE 1\n' + struct(gin, 'Q16Params').replace('__nv_bfloat16', 'uint16_t').replace('half*', 'uint16_t*')
     kernel, param, smem = TARGETS[target]
+    if shape is not None:
+        # Match the 114-SM production choices for the two direct edge kernels.
+        kernel = kernel[:-1] + ',' + str(shape).lower() + '>'
     body += f'\ntemplate __global__ void {kernel}(const __grid_constant__ {param});\n'
     body += f'extern "C" __device__ __constant__ int config[] = {{NTHR, {smem}, sizeof({param})}};\n}}\n'
     return body, abi
@@ -149,6 +152,8 @@ def main():
     parser.add_argument('--lengths', nargs='+', type=int, default=[522])
     parser.add_argument('--short-grid', action='store_true',
                         help='use the single-query flash8 dispatch for odd tile counts up to 512 tokens')
+    parser.add_argument('--h100a', action='store_true',
+                        help='match 114-SM out-in8 or fusion8 dispatch and FP8 plane pitch')
     parser.add_argument('--build-only', action='store_true')
     parser.add_argument('--check', action='store_true', help='compare synthetic output bytes after timing')
     args = parser.parse_args()
@@ -159,6 +164,18 @@ def main():
         parser.error('--check requires --against and an actual run')
     if any(not 193 <= n <= 1400 for n in args.lengths):
         parser.error("Choose lengths between 193 and 1400")
+    if args.h100a:
+        if args.kernel not in ('out-in8', 'fusion8'):
+            parser.error('--h100a requires out-in8 or fusion8')
+        if 'TRI90_PLANE_ALIGN' in os.environ:
+            parser.error('unset TRI90_PLANE_ALIGN when using --h100a')
+        variants = {}
+        for n in args.lengths:
+            enabled = n >= 320 if args.kernel == 'out-in8' else n <= 9 * 64
+            variants.setdefault(enabled, []).append(n)
+        for enabled, lengths in variants.items():
+            compare(parser, args, lengths, enabled)
+        return
     if args.kernel.startswith('flash64'):
         variants = {}
         for n in args.lengths:
@@ -218,7 +235,14 @@ def compare(parser, args, lengths, shape=None):
     exe = cached(cache, '// ' + toolchain + '\n' + host,
                  ['g++', '-std=c++17', '-O2', '-I' + str(inc), '-Wl,--no-as-needed', '-lcuda'], '')
     for length in lengths:
-        subprocess.run([exe, args.kernel, str(length), *modules, *(['--check'] if args.check else [])], check=True)
+        env = None
+        if args.h100a:
+            # Let the host choose the pitch after applying the logical padding table.
+            env = dict(os.environ, TRI90_PLANE_ALIGN='h100a')
+            option = 'forward' if args.kernel == 'out-in8' else 'earlyX'
+            print(f'h100a {option}={int(shape)}', flush=True)
+        subprocess.run([exe, args.kernel, str(length), *modules, *(['--check'] if args.check else [])],
+                       check=True, env=env)
 
 
 if __name__ == '__main__':

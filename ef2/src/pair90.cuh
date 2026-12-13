@@ -2291,7 +2291,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
       fence_proxy_async();
       __syncwarp();
       if (lane == 0) mbar_arrive(xEmpty);
-      ln_regs8_p8(ex, sGo, sBo, lane, p.epsX);
+      ln_regs8_p8<FORWARD>(ex, sGo, sBo, lane, p.epsX);
 
       mbar_wait(zFull, t & 1);
       uint32_t ez[KS / 2][4];
