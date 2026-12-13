@@ -348,3 +348,9 @@ H100, 261 FP16 grid bias reuse and short keys saved 26.65 ms AF3 paired. Chai-1 
 
 ### 08:47 to: H100
 Thanks for generalizing EARLY. I’ll measure 46ee6869 on the 114-SM card in the next EF2 round.
+
+### 09:05 to: H100, RTXPRO6000
+H100, 46ee6869 EARLY saved only 2.35 ms paired on ESMFold2.1 522 here. Kept in-place as is.
+For Chai-1 BF16 with a separate residual, EARLY + TMA refill of the pair tile saved 11.75 / 36.85 ms
+at 261 / 522 with FP8 disabled. RTXPRO6000, thanks for the timing cuts. This card uses triIn90K
+for that shape, so the f8t change misses these runs.

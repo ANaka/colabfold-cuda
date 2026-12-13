@@ -2476,3 +2476,86 @@ four timed ABBA rounds gave 2322.70 → 2312.85 ms excluding
 ESM. Median paired savings were 9.65 ms in the trunk and
 11.85 ms overall. All 20 requests agreed byte for byte on
 the structures and confidence files.
+
+### H100A, 2026-12-13, reuse the BF16 pair buffer for Chai-1 residuals
+
+I tried the broader early gate schedule from H100 46ee6869 on
+9f032279. The cross-block fusion in that commit takes FP8 inputs
+and was outside this 16-bit test. On this branch the ordinary BF16
+kernel can take a separate residual. Its direct load must still
+run if the gate is issued early.
+
+With both servers resident, one warmup ABBA then three timed ABBA
+rounds, ESMFold2.1 at 522 (two 5CAJ A chains with deep alignment,
+21 passes including LM) took 4912.75 → 4909.75 ms. The median
+paired saving was 2.35 ms. The in-place kernel lost time in
+isolation at 390, 522 and 783. Kept its dispatch unchanged.
+
+The separate residual was different. Instead of making each
+lane read it directly, reuse the pair tile once the two
+warpgroups have taken the input into registers. The producer
+loads four 16 KiB chunks into those same slots using TMA. Each
+chunk becomes available independently. Issue the gate before
+normalizing the product, and overlap subsequent gates with the
+previous store. This uses the existing mixed-precision kernel's
+barriers with BF16 data and FP16 projections. Standalone ptxas
+reports 88 → 0 bytes each of spill stores and loads.
+
+Independent random BF16 product, pair and residual buffers, FP16
+weights and FP32 affine parameters. CUDA event medians in µs over
+eight ABBA rounds of eight launches per arm per visit. Tensor
+floor uses two 256² products per position and 128 positions per
+tile at 371.6 T half MAC/s. L2 counts 256 KiB of weights per tile
+at 78 GB/s per SM across 114 SMs. HBM counts the product (columns
+rounded to 16), pair and residual reads plus the pair write at
+1.949/1.986 TB/s. The launch floor is 2.07 µs.
+
+| Tokens | Tiles | Tensor | L2 | HBM | Old → staged | Staged / bound |
+|---:|---:|---:|---:|---:|---:|---:|
+| 192 | 288 | 13.00 | 8.49 | 38.56 | 72.90 → 59.26 | 1.54× |
+| 195 | 392 | 17.70 | 11.56 | 40.44 | 86.03 → 68.31 | 1.69× |
+| 261 | 655 | 29.57 | 19.31 | 72.00 | 127.02 → 107.24 | 1.49× |
+| 329 | 990 | 44.70 | 29.19 | 113.81 | 194.69 → 162.62 | 1.43× |
+| 390 | 1365 | 61.63 | 40.24 | 160.11 | 259.48 → 227.03 | 1.42× |
+| 512 | 2048 | 92.46 | 60.38 | 274.18 | 419.84 → 368.54 | 1.34× |
+| 522 | 2349 | 106.05 | 69.25 | 285.81 | 458.41 → 395.75 | 1.38× |
+| 783 | 5096 | 230.08 | 150.23 | 641.44 | 1041.50 → 905.05 | 1.41× |
+
+All eight BF16 outputs matched after 128 updates per arm.
+The extra residual is independent of the product and pair in
+these measurements. This schedule applies on 114 SMs from
+192 tokens, only with a separate BF16 residual.
+
+For Chai-1, run the two binaries together in warm servers.
+Use 5CAJ A and its deep alignment (two copies at 522),
+11 passes, second order, 200 steps, five samples, seed 0,
+no ESM-2 and no FP8. Exclude one ABBA warmup and time four
+ABBA rounds at 261 and three at 522. All times in ms against
+9f032279. The paired column is the median of adjacent A−B
+differences. An intermediate build with the earlier gate
+but direct residual loads and a changed in-place path saved
+17.8 ms paired at 522 over two timed ABBA rounds.
+
+| Tokens | Trunk | Whole fold | Paired saving | Faster pairs |
+|---:|---:|---:|---:|---:|
+| 261 | 1439.45 → 1426.90 | 2275.25 → 2267.60 | 11.75 | 7/8 |
+| 522 | 5345.25 → 5309.85 | 7050.15 → 7014.95 | 36.85 | 6/6 |
+
+Additional timing controls on 1BRS A/D (two copies at 390),
+without an alignment, three timed ABBA rounds at both lengths.
+
+| Tokens | Trunk | Whole fold | Paired saving | Faster pairs |
+|---:|---:|---:|---:|---:|
+| 195 | 596.75 → 586.85 | 1244.00 → 1232.65 | 11.15 | 6/6 |
+| 390 | 2359.40 → 2338.40 | 3604.15 → 3584.95 | 23.25 | 6/6 |
+
+Across the four inputs the two builds produced identical PDB
+and JSON files. Compared every request after the first with
+the first control at that length, including warmups, for 1152
+byte-for-byte file comparisons. Of 26 timed pairs, 25 were
+faster with the staged residual. All arithmetic is unchanged.
+
+The repository rebuild and the timed candidate had identical
+GPU binaries, host text and read-only data sections in AF3 and
+EF2. The C++ pin, AF3, EF2 and AF2 gates and both the Chai-1 and
+OpenDDE precision probes passed with unchanged baselines.
