@@ -1087,6 +1087,12 @@ static int foldMain(int argc, char** argv) {
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
     foldAtoms();                     // (built here, before any thread reads it)
+    // the contact matrix's text, the same in every sample's confidences file of this trunk: rendered once, beside the
+    // first head (AF3_CONTACT_ONCE=0: each sample's writer renders its own)
+    static const bool contactOnce = !(getenv("AF3_CONTACT_ONCE") && !atoi(getenv("AF3_CONTACT_ONCE")));
+    std::shared_future<std::string> contactText;
+    if (contactOnce && many && !contact.empty())
+      contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
     static const bool confDeferOn = !(getenv("AF3_CONF_DEFER") && !atoi(getenv("AF3_CONF_DEFER")));
     static LF_TLS ConfDeferred confSlots[2];
     std::unique_ptr<SampleDone> pendD; ConfDeferred* pendSlot = nullptr;
@@ -1097,14 +1103,15 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact] {
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, contactText] {
         dp->ss = dp->scoring.get();                    // AF3's clash and disorder terms, this sample's
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
         auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
         if (dp->path != "/dev/null")
           writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered);
+                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
+                           contactText.valid() ? &contactText.get() : nullptr);
       }));
     };
     auto finishPending = [&] {
