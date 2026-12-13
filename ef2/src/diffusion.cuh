@@ -157,7 +157,7 @@ __global__ void noiseEmbed768K(const float* __restrict__ fw, const float* __rest
                                const float* __restrict__ lnOffset, const float* __restrict__ Wp,
                                float* __restrict__ noise, int nf) {
   __shared__ float sFour[1024];
-  __shared__ float sW[4];
+  __shared__ float sW[4], sVar[4];  // separate variance partials (H100A 21e9e65 warp-read race fix)
   __shared__ float sPart[4][8];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;  // 128 threads = 4 warps
   const float lv0 = __ldg(level);
@@ -173,9 +173,9 @@ __global__ void noiseEmbed768K(const float* __restrict__ fw, const float* __rest
   float ss = 0.f;
   for (int i = tid; i < nf; i += 128) { float d = sFour[i] - mean; sFour[i] = d; ss += d * d; }
   for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
-  if (lane == 0) sW[warp] = ss;
+  if (lane == 0) sVar[warp] = ss;
   __syncthreads();
-  const float inv = rsqrtf(((sW[0] + sW[1]) + (sW[2] + sW[3])) / (float)nf + 1e-5f);
+  const float inv = rsqrtf(((sVar[0] + sVar[1]) + (sVar[2] + sVar[3])) / (float)nf + 1e-5f);
   for (int i = tid; i < nf; i += 128) {
     float v = sFour[i] * inv;
     if (lnScale) v *= __ldg(lnScale + i);
@@ -201,7 +201,7 @@ __global__ void noiseEmbedK(const float* __restrict__ fw, const float* __restric
                             const float* __restrict__ lnOffset, const float* __restrict__ Wp,
                             float* __restrict__ noise, int nf, int Ct) {
   __shared__ float sFour[1024];
-  __shared__ float sW[2];
+  __shared__ float sW[2], sVar[2];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5; // 64 threads = 2 warps
   const float lv0 = __ldg(level);
   float sum = 0.f;
@@ -216,9 +216,9 @@ __global__ void noiseEmbedK(const float* __restrict__ fw, const float* __restric
   float ss = 0.f;
   for (int i = tid; i < nf; i += 64) { float d = sFour[i] - mean; sFour[i] = d; ss += d * d; }
   for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
-  if (lane == 0) sW[warp] = ss;
+  if (lane == 0) sVar[warp] = ss;
   __syncthreads();
-  const float inv = rsqrtf((sW[0] + sW[1]) / (float)nf + 1e-5f);
+  const float inv = rsqrtf((sVar[0] + sVar[1]) / (float)nf + 1e-5f);
   for (int i = tid; i < nf; i += 64) {
     float v = sFour[i] * inv;
     if (lnScale) v *= __ldg(lnScale + i);
@@ -1246,25 +1246,31 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     // oH: the block's two updates (the attention's and the transition's output projections) written f16 by their GEMMs and read so
     // by the adaptive LayerNorm's fused residual add - f32 rows before
     const bool oH = gHalf(d) && (C & 7) == 0 && ((int)dimOf("f/" + B + "transition/outWeights", 0) & 7) == 0;
-    // Hopper FP8 token-block GEMMs (matching AF3's UP8/DOWN8; attOut8 off by default per GH200 04534fe ligand bond audit):
+    // Hopper FP8 token-block GEMMs (matching AF3's UP8/DOWN8; QKV8 wins at T >= 2000 e.g. 522x5=2610, regresses at 261x5=1305):
+    static const bool qkv8 = fp8TriHopper() && !(getenv("EF2_QKV8") && !atoi(getenv("EF2_QKV8")));
     static const bool attOut8 = fp8TriHopper() && getenv("EF2_ATTOUT8") && atoi(getenv("EF2_ATTOUT8"));
     static const bool up8 = fp8TriHopper() && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
     static const bool down8 = fp8TriHopper() && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
     static const bool upSw90 = !(getenv("EF2_UPSW90") && !atoi(getenv("EF2_UPSW90")));
     static const bool dgemm90On = !(getenv("EF2_DGEMM90") && !atoi(getenv("EF2_DGEMM90")));
+    const bool useQkv8 = qkv8 && oH && T >= 2000 && (C & 15) == 0;
     if (b == 0) {
-      adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/", nullptr, nullptr, nullptr, false, false, S);
+      adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/", nullptr, nullptr, nullptr, false, useQkv8, S);
     } else {
       std::string Bp = "diffusion/tokenBlocks/" + std::to_string(b - 1) + "/";
       adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/",
-                  o, d.G + (size_t)(4 * nb + 2 * (b - 1) + 1) * C, F(Bp + "transition/outGateBias"), oH, false, S);
+                  o, d.G + (size_t)(4 * nb + 2 * (b - 1) + 1) * C, F(Bp + "transition/outGateBias"), oH, useQkv8, S);
     }
     std::string wq = concatColumns("f/" + B + "attention/qkvg~", C, {{"f/" + B + "attention/queryWeights", C, false},
                                                                      {"f/" + B + "attention/kvWeights", 2 * C, false},
                                                                      {"f/" + B + "attention/gateWeights", C, false}});
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
-    if (dgemm90On && dgemm90::useF16Qkv(T, C, 4 * C)) dgemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    if (useQkv8) {
+      e8Sat("ef2 sampler: qkv input x4", xh, (size_t)T * C);
+      auto w8 = packSamplerW8(Wh(wq), C, 4 * C);
+      fp8GemmTN(4 * C, T, C, 1.f / (4.f * w8.second), w8.first, C, 0, xh, C, 0, qh, 4 * C, 0, 1, CUDA_R_16F);
+    } else if (dgemm90On && dgemm90::useF16Qkv(T, C, 4 * C)) dgemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
     else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
     else {
       float* qkvg = scratch<float>("tb.qkvg", (size_t)T * 4 * C);

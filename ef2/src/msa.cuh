@@ -248,7 +248,7 @@ __global__ void opmAddClampedF32HV(float* __restrict__ pair, const half* __restr
   reinterpret_cast<float4*>(pair)[at * C4 + c4] = pv;
 }
 // Transpose + mask + e4m3 quantize for FP8 OPM contraction (S % 16 == 0, Hh % 4 == 0):
-inline float opm8ScEf2() { static const float s = getenv("EF2_OPM8_SC") ? (float)atof(getenv("EF2_OPM8_SC")) : 8.f; return s; }
+inline float opm8ScEf2() { static const float s = getenv("EF2_OPM8_SC") ? (float)atof(getenv("EF2_OPM8_SC")) : 1.f; return s; }
 __global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict__ mask,
                              uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, int S, int T, int Hh, float sc8) {
   __shared__ uint8_t sA[32][33], sB[32][33];
