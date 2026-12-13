@@ -3536,3 +3536,56 @@ OpenDDE-v2 at 261 in the same comparison went 3411.85 → 3405.00 ms
 (initial opposite order 3404.25 → 3397.70 ms). All five samples matched.
 Its 1192 calls went 447.15 → 431.24 ms, 375.1 → 361.8 us (2.89 → 2.79× SOL).
 AF3, EF2 and AF2 gates passed unchanged.
+
+### H100A, 2026-12-13 — pack the MSA projections in lane order
+
+A lane t in a four-lane group gets output pairs starting at 2t + 8j
+for j = 0..3. When caching Wv and Wg, put the pair for 8t + 2j
+there instead. That lets each lane write eight consecutive gate bytes,
+read those bytes back for the weighted sum and write eight consecutive
+result bytes. The weighted sum acts independently on each channel.
+The output projection still sees the original order, including scales.
+This removes three 4 × 4 transposes per eight bytes across two kernels,
+nine shuffle instructions per lane. Both resident and streaming paths
+use the same packing. No change to precision, reductions or settings.
+
+Standalone tests compared every input byte to the final projection
+with 9c9ac0cf. All eight matched. At 261 × 7841 with supplied LayerNorm
+and mask, value/gate went 1141 → 1046 us and weighted averaging went
+1397 → 1156 us. At 1044 × 1023, streaming averaging went 1243 → 1134 us
+(2.01× the 565 us estimated L2 floor counting nine reads of V, 420 us
+one-pass HBM and 406 us tensor). Packing the shared V stores with
+stmatrix.trans as well cost 10–15 us at 261 × 7841. Dropped that trial.
+
+H100 PCIe, useful work in us per call. Tensor rates 371.6 T FP16 and
+703.3 T E4M3 MAC/s. HBM at 1.949 TB/s read and 1.986 TB/s write counts
+the alignment or normalized input plus mask, V padded to 288, gate and
+result. L2 reads at 114 × 78 GB/s include persistent weights once per
+CTA and one attention matrix per four alignment rows. Launch 2.07 us.
+CUPTI measured 44 calls each at 261.
+
+| Model | Kernel | Tensor | HBM | L2 | Before → after us | After / floor |
+|---|---|---:|---:|---:|---:|---:|
+| Boltz-2, 7721 rows | msaVg8K | 177.7 | 811.1 | 59.7 | 1271 → 1174 | 1.45× |
+| Boltz-2 | pwa90ResV_K | 191.4 | 816.5 | 252.6 | 1387 → 1152 | 1.41× |
+| Chai-1, 7841 rows | msaVg8K | 180.5 | 693.5 | 32.1 | 1182 → 1065 | 1.54× |
+| Chai-1 | pwa90ResV_K | 194.4 | 829.2 | 256.5 | 1452 → 1190 | 1.44× |
+| RoseTTAFold3, 1024 rows | msaVg8K | 23.6 | 90.0 | 5.5 | 152 → 134 | 1.49× |
+| RoseTTAFold3 | pwa90ResV_K | 25.4 | 108.3 | 33.5 | 203 → 171 | 1.58× |
+
+Aligned 5CAJ, 11 passes, five samples, Chai-1 second order excluding
+ESM-2, RoseTTAFold3 at 50 steps. Six timed warm folds per build at
+261 in ABBA order. ATP used seeds 0–7 including the warmup. All five
+samples matched byte for byte both without ligand and for each ATP seed.
+Mean bond RMS and mean pLDDT are for the selected ATP predictions.
+
+| Model | 9c9ac0cf ms | New ms | vs main c55cb2a7 | ATP bond RMS Å | ATP pLDDT |
+|---|---:|---:|---:|---:|---:|
+| Boltz-2 | 1400.85 | 1389.05 | 1.66× | 0.04511 | 95.165 |
+| Chai-1 | 1814.20 | 1803.10 | 2.17× | 0.05022 | 93.723 |
+| RoseTTAFold3 | 658.80 | 656.75 | 1.52× | 0.05378 | 86.478 |
+
+Two copies of the chain and alignment, 522 tokens, three timed folds
+per build. Whole folds were flat within 0.1%, Boltz-2 4285.8 → 4287.9 ms,
+Chai-1 5554.1 → 5558.6 ms. Both trunks were slightly faster and all five
+samples matched at each run. AF3, EF2 and AF2 gates passed unchanged.
