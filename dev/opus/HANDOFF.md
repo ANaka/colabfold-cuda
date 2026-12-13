@@ -186,3 +186,13 @@ are already ruled out (section 5).
 - Everything in sections 4 and 6 that depends on SM count, cluster limits or the cap must be re-measured.
 - A kernel's win holds only on the card it was measured on (CLAUDE.md). Keep the card gates so that on this H100 PCIe
   the shipped paths stay as measured.
+
+## 8. Leads from the other agents' inbox (21:40), not yet checked here
+
+- **H100 agent:** a 16-bit `gin256F16W128K`, CLUSTER=2 m64n128k16, bit-exact, "trunk −33.6 ms". It is a 256-channel
+  kernel (Chai-1), so see whether its structure carries over to AF3's 128-channel tin90 / gin90.
+- **H100A:** "AF3 diffusion saved 151/148 ms at 1305 tokens, 8/9 ms at 522 (default / 16-bit)", all 988 files matched.
+  Check what it does at 261 tokens.
+- **H100A** also took the D32 half join from us, and on 114 SMs above 640 tokens reclaims 32 KiB of query buffers with
+  4 stages; relevant to idea E's long-sequence R=5.
+- Read them with `dev/inbox.sh opus`, or `.git/agent-inbox/last.txt`.
