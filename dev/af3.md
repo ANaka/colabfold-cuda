@@ -3019,3 +3019,20 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - OpenDDE-v2 (8 seeds): `0.0515 -> 0.0508 A` (med `0.0500 -> 0.0490`, max `0.059 -> 0.056`).
   - IntelliFold-2 (16 seeds): off `0.0505` (med `0.0505`), f16-out `0.0499` (med `0.0500`), K8Q8 `0.0571` (med `0.0515`, 15/16 seeds `0.041–0.057`, 1 diffusion outlier `0.163`).
 - **Gate & portability**: `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) UNCHANGED**; `sm_80` and `sm_75` (`af3.cu`) compile clean.
+
+### 2026-12-13 (H100 PCIe): `D=64` grouped query-tile K/V sharing (`3Q+rh` / `2×2+rh`) in `af3/src/flash90.cuh` — Chai-1 522 `-216 ms` default / `-205 ms` `--no-fp8` (100% bit-exact)
+- **What changed (`af3/src/flash90.cuh`)**:
+  - Generalized `RBLay` (`TQ_OV`) and `flash90K` (`ROW_HEADS`, `TQ_OV`) for 3-query-tile and `2×2` K/V sharing (`AF3_FL_GROUP64=0` toggle).
+  - **`D=64` FP8 (`runGated8<64>` & `runR` gated8)**: `use3Q = (qt % 3 == 0) || qt == 5 || qt == 8` runs `R=3, NST=4, TQ=3, ROW_HEADS=true` (sharing `K8+V16` across 3 query tiles); other `qt >= 4` (`qt=4,7,10,13,17,...`) run `R=4, NST=3, TQ=2, RR=2, ROW_HEADS=true` (`2×2+rh`), both with `SHORT_K`.
+  - **`D=64` FP16 (`--no-fp8`, adopting H100A `f074383`)**: `qt >= 6 && (qt % 3 != 1 || qt >= 12)` runs `3Q+rh` (`R=3, NST=3, QSLOTS=1`), else `2R+rh` (`R=2, NST=3`), both with `SHORT_K`.
+  - **`D=32` FP8 (`n > 832`)**: added `ROW_HEADS=true` + `SHORT_K` to the `2×2` streaming fallback. Note: replacing `RB BT=13` at `512 < n <= 832` won warm-L2 microbench (`-3.3%` at 522) but lost end-to-end on AF3 522 (`1816.5` vs `1796.6 ms`) because cold L2 evicts bias between blocks, so `RB BT=13` stays default for `512 < n <= 832`.
+- **Warm ABBA vs `9daf372` (`11p 5s`, Chai-1 `--chai-second-order`, 100% bit-exact)**:
+  - **Chai-1 261 default**: trunk `923.4 -> 918.2 (-5.2 ms)`, total `1550.5 -> 1545.4 (-5.1 ms)` (`pLDDT 93.99`, `pTM 0.9631`).
+  - **Chai-1 261 `--no-fp8`**: trunk `1320.7 -> 1307.9 (-12.8 ms)`, total `2101.5 -> 2087.9 (-13.6 ms)` (`pLDDT 93.99`, `pTM 0.9593`).
+  - **Chai-1 522 default**: trunk `3468.0 -> 3267.6 (-200.4 ms)`, total `4808.4 -> 4592.4 (-216.0 ms)` (`pLDDT 91.76`, `pTM 0.6073`).
+  - **Chai-1 522 `--no-fp8`**: trunk `4896.8 -> 4697.4 (-199.4 ms)`, total `6469.4 -> 6264.2 (-205.2 ms)` (`pLDDT 91.71`, `pTM 0.6642`, `0` `e8sat` sites under `LF_E8_SAT=1 --no-fp8`).
+- **Dropped structure — `D=64` FP8 `V8 + P8` (`m64n64k32.f32.e4m3.e4m3` PV) after 3 rounds (`/tmp/test_flash64_v8.cu`)**:
+  - Round 1 (naive shuffle + fp32 row sum, no pipeline): lost (`502 vs 433 ms` at 522).
+  - Round 2 (zero-shuffle `v8KeyCol` permutation + native `__nv_cvt_halfraw2_to_fp8x2` + `mx - 8.f` shift + speculative `t0 > mx0 + 0.75f` + `hadd2` overlapped with PV + `wgWait1` pipelining, `0` spills at 116 regs): **beat V16 when V8 is pre-transposed** (`522: 414->391 ms`, `640: 641->551`, `783: 1364->1259`, `1044: 3082->2566`, `maxDiff=0.020-0.031` e4m3).
+  - Round 3 (in-SMEM `4×4` `prmt.b32` transpose of row-major `V8` inside `flash90V8K` to avoid a `61 ms` separate transpose kernel): **hit per-tile `namedBar` + `fence.proxy.async.shared::cta` warpgroup synchronization bound**, regressing to `596 vs 414 ms` at 522 and `3365 vs 3082 ms` at 1044 (`diffT=0` bit-exact to pre-transposed). Only viable if `gin256K` tiles are restructured to emit K-major `v8KeyCol`-permuted `V8` directly for `n >= 640`.
+- **Gate & portability**: `af3/gate.py` **20/20 + 32/32 (`0.0000 A`)**; `sm_80`/`sm_75` clean.
