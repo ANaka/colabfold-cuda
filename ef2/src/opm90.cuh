@@ -5,7 +5,7 @@
 #pragma once
 namespace opm90 {
 struct Params {
-  CUtensorMap x, w, z;
+  CUtensorMap x, w, z, dst;
   const float *bias, *count;
   int t, bi;
   float scale;
@@ -136,18 +136,19 @@ __global__ void __launch_bounds__(384, 1) project(const __grid_constant__ Params
   if (!warp && !lane) {
 #pragma unroll
     for (int h = 0; h < 4; ++h)
-      tma_store_3d(&p.z, z + cw * 32768 + h * 8192, 64 * h, j, i + cw);
+      tma_store_3d(&p.dst, z + cw * 32768 + h * 8192, 64 * h, j, i + cw);
     tma_commit();
     tma_wait_all();
   }
 #endif
 }
-inline void run(const half* x, const half* w, void* pair, const float* bias, const float* count, int bi, int t, float scale) {
+inline void run(const half* x, const half* w, void* pair, const float* bias, const float* count, int bi, int t, float scale, void* base = nullptr) {
   using tc5a::map3;
   Params p{};
   p.x = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, {32, (uint64_t)t, (uint64_t)bi * 32}, {64, 64ull * t}, {32, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
   p.w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, {64, 1024, 4}, {512, 128}, {64, 32, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.z = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {256, (uint64_t)t, (uint64_t)bi}, {512, 512ull * t}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.dst = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {256, (uint64_t)t, (uint64_t)bi}, {512, 512ull * t}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.z = base ? map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, base, {256, (uint64_t)t, (uint64_t)bi}, {512, 512ull * t}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B) : p.dst;
   p.t = t; p.bi = bi; p.bias = bias; p.count = count; p.scale = scale;
   static LF_TLS bool ready = false;
   if (!ready) {

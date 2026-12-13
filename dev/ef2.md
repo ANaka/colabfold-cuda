@@ -1933,3 +1933,52 @@ each of the 28 folds. The short 6MRR case checks the fallback.
 All paired PDB and confidence files matched at the three timed lengths
 and on a two-chain case with 7,907 and 117 aligned rows (seeds 10–12).
 The AF3, EF2 and AF2 gates passed without reference changes.
+
+### H100A, initial pair as a direct residual in ESMFold2.1, 2026-12-13
+
+Let the first outer product of each pass read the initial pair
+from the upper half of the FP32 allocation. Write the updated
+pair straight to the working half through a second TMA descriptor.
+Subsequent blocks read and write the working pair as before.
+Fallback projections still copy the pair first. For the resident
+alignment the count matrix is a function of the shared column mask
+alone, so compute it once with the same SGEMM and give it the mask's
+lifetime. Every pass still draws its own rows and runs every block.
+
+The added count table is 4 × T² bytes. Direct residuals remove
+21 copies of 512 × T² bytes, or 1.46 / 5.86 / 13.18 GB of combined
+read and write traffic at 261 / 522 / 783 tokens. At 1.949 / 1.986
+TB/s the copy alone would cost 0.74 / 2.98 / 6.70 ms if streamed
+from HBM. The 261-token pair fits in L2. The direct projection
+has the same bounds as the earlier projection above, 48.06 µs
+for FP16 at 371.6 TMAC/s, 107.37 µs for HBM, 58.23 µs for L2
+and 2.07 µs to launch.
+
+CUPTI measured 80 projection calls in the profiled trunk on both
+arms at 261 tokens, 12.86 → 12.83 ms, 160.75 → 160.38 µs per
+call (1.50× → 1.49× the bound). The expected savings are outside
+this kernel. All 28 ligand folds matched including confidences.
+Mean / worst bond RMS in Å and mean pLDDT remained 0.02050 /
+0.02676 / 82.76 on 6MRR SEP@3 + GOL, 0.04398 / 0.04811 / 92.59
+on 5CAJ + ATP and 0.02178 / 0.02987 / 93.19 on 5CAJ + GOL
+(8, 8 and 12 seeds respectively).
+
+Warm full-fold medians in ms on repeated 5CAJ with the deep
+alignment, 21 passes including the language model. ABBA, followed
+by a separate BAAB repeat at the two endpoints. A is 782fbfa6.
+All paired coordinates and confidences matched in the initial
+comparison including three seeds on the uneven two-chain fixture.
+
+| Tokens | Order | Timings per arm | Control | Trial | Saved |
+|---|---|---:|---:|---:|---:|
+| 261 | ABBA | 10 | 959.40 | 958.20 | 1.20 |
+| 522 | ABBA | 4 | 3111.45 | 3109.50 | 1.95 |
+| 783 | ABBA | 4 | 6768.90 | 6764.00 | 4.90 |
+| 261 | BAAB | 18 | 974.15 | 971.55 | 2.60 |
+| 783 | BAAB | 6 | 6781.30 | 6768.00 | 13.30 |
+
+The repeat also matched byte for byte including confidences.
+Both orders favor the change at both endpoints. The differences
+are small relative to run variation, especially at 522 where the
+two individual comparisons had different signs. No change to
+model precision, sample settings, pass count or alignment depth.

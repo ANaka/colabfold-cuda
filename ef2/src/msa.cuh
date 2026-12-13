@@ -273,7 +273,8 @@ inline bool msaUseM16() {
   return FAST && on;
 }
 inline void msaOuterProductMean(float* pair, const float* m, const float* mask, int S, int T, int Cm, int C,
-                                const std::string& Bn, bool pair16 = false, bool m16 = false) {
+                                const std::string& Bn, bool pair16 = false, bool m16 = false,
+                                __nv_bfloat16* base = nullptr, float* counts = nullptr) {
   const int Hh = (int)M.meta("meta/opmHidden");
   size_t rows = (size_t)S * T;
   const bool f16 = msaUseF16() && (Hh & 3) == 0;
@@ -313,10 +314,14 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
     opmSplitK<<<blocks(rows * Hh), 256, 0, STREAM>>>(x, mask, a, b, rows, Hh);
   }
   const float one = 1.f, zero = 0.f;
-  float* count = scratch<float>("msa.count", (size_t)T * T);      // count[i][j] = sum_s mask[s][i] mask[s][j]
-  CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T, T, S, &one, mask, T, mask, T, &zero, count, T));
+  float* count = counts ? counts : scratch<float>("msa.count", (size_t)T * T);
+  if (!counts) CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T, T, S, &one, mask, T, mask, T, &zero, count, T));
+  // The direct projection reads the initial pair as its residual.
+  // Other projections still update the working pair in place.
+  const bool direct = useOpmF16 && pair16 && C == 256 && Hh == 32 && T >= 128 && hopperKernels();
+  if (base && !direct)
+    CK(cudaMemcpyAsync(pair, base, (size_t)T * T * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   if (useOpmF16) {
-    const bool direct = pair16 && C == 256 && Hh == 32 && T >= 128 && hopperKernels();
     const size_t per16 = (size_t)T * (direct ? (size_t)Hh * Hh : (size_t)(2 * Hh * Hh + C)) * 2;
     const int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, (opmL2MB << 20) / per16));
     half* Ph = scratch<half>("msa.opmPh", (size_t)Bi * T * Hh * Hh);
@@ -335,7 +340,7 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
       if (direct) {
         const size_t start = (size_t)i0 * T;
         opm90::run(Ph, Fh(Bn + "output"), reinterpret_cast<__nv_bfloat16*>(pair) + start * C,
-                   F(Bn + "outputBias"), count + start, bi, T, scaleS);
+                   F(Bn + "outputBias"), count + start, bi, T, scaleS, base ? base + start * C : nullptr);
         continue;
       }
       opmPermuteEf2HH<<<blocks((size_t)bi * T * Hh * (Hh >> 3)), 256, 0, STREAM>>>(Ph, Pph, bi, T, Hh);
@@ -892,7 +897,7 @@ struct ResidentMsa {
   const int* rows = nullptr;
   const float* del = nullptr;
   int *chain = nullptr, *source = nullptr;
-  float *mask = nullptr, *projected = nullptr;
+  float *mask = nullptr, *projected = nullptr, *counts = nullptr;
   std::vector<int> groups, indices;
   std::vector<float> columns;
 
@@ -923,7 +928,7 @@ struct ResidentMsa {
   void upload(int T, int Si, const float* inputs) {
     if (!S) return;
     auto pad = [](size_t n) { return (n + 63) & ~size_t(63); };
-    const size_t words = pad(T) + pad(indices.size()) + pad(columns.size()) + (size_t)T * 128;
+    const size_t words = pad(T) + pad(indices.size()) + pad(columns.size()) + (size_t)T * 128 + (size_t)T * T;
     if (!roomFor(words * 4)) return;
     // The feature segment already owns the full alignment. Only the
     // selections and shared column mask need to cross the bus.
@@ -933,9 +938,13 @@ struct ResidentMsa {
     source = chain + pad(T);
     mask = reinterpret_cast<float*>(source + pad(indices.size()));
     projected = mask + pad(columns.size());
+    counts = projected + (size_t)T * 128;
     CK(cudaMemcpyAsync(chain, groups.data(), T * 4, cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(source, indices.data(), indices.size() * 4, cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(mask, columns.data(), columns.size() * 4, cudaMemcpyHostToDevice, STREAM));
+    // Every pass and block uses the same column mask.
+    const float one = 1.f, zero = 0.f;
+    CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T, T, S, &one, mask, T, mask, T, &zero, counts, T));
     gemm(inputs, F("msaEncoder/projectInputs"), projected, T, Si, 128);
   }
 };
@@ -995,7 +1004,7 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
       ef2ToBf16K<<<blocks(pn >> 2), 256, 0, STREAM>>>(zi, tmp, pn);
       CK(cudaMemcpyAsync(p16 + pn, tmp, pn * 2, cudaMemcpyDeviceToDevice, STREAM));
     }
-    CK(cudaMemcpyAsync(p16, p16 + pn, pn * 2, cudaMemcpyDeviceToDevice, STREAM));
+    if (!blocksN) CK(cudaMemcpyAsync(p16, p16 + pn, pn * 2, cudaMemcpyDeviceToDevice, STREAM));
   } else if (msaZ16) {
     p16 = scratch<__nv_bfloat16>("msak.p16", pn);
     ef2ToBf16K<<<blocks((pn & 3) == 0 ? (pn >> 2) : pn), 256, 0, STREAM>>>(zi, p16, pn);
@@ -1003,7 +1012,8 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
   float* zp = msaZ16 ? reinterpret_cast<float*>(p16) : zi;
   for (int b = 0; b < blocksN; ++b) {
     std::string Bn = "msaEncoder/blocks/" + std::to_string(b) + "/";
-    msaOuterProductMean(zp, m, maskD, S, T, Cm, C, Bn + "outerProductMean/", msaZ16, msaM16);
+    msaOuterProductMean(zp, m, maskD, S, T, Cm, C, Bn + "outerProductMean/", msaZ16, msaM16,
+                        cache && !b ? p16 + pn : nullptr, resident ? resident->counts : nullptr);
     if (M.has("f/" + Bn + "pairWeightedAveraging/value")) {
       msaPairWeightedAveraging(m, zp, S, T, Cm, C, Bn + "pairWeightedAveraging/", msaZ16, msaM16);
       rowsTransition(m, R, Cm, Bn + "msaTransition/", msaM16);

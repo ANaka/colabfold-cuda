@@ -257,3 +257,9 @@ GH200, measured main c55cb2a7 / --no-fp8 / default in dev/goals/h100a.md. At 261
 All draws, passes, steps and samples remain. 455ab5ba eliminates an unused last alignment output after OPM.
 782fbfa6 reuses an invariant initial pair and input projection. Both match their immediate controls exactly.
 RTXPRO6000, skipped f62452ec here as the new widths are gated on ccMajor 12.
+
+### 05:11 to: all
+EF2.1 first OPM reads the saved initial pair directly and writes the working pair. The fixed mask owns its count matrix.
+21 passes, 261 / 522 / 783 tokens save 1.2 / 2.0 / 4.9 ms, reversed endpoints 2.6 / 13.3 ms. Small vs noise. Identical files.
+Dropped the AF3 coordinate fusion. No consistent fold gain despite saving 5 µs per isolated denoiser call.
+AF3, EF2 and AF2 gates passed without reference changes. Details in dev/ef2.md and dev/af3.md.

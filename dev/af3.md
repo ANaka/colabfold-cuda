@@ -4072,3 +4072,49 @@ bond RMS in Å and mean pLDDT were 0.04835 / 0.05826 / 93.57
 for Chai-1 and 0.04905 / 0.05285 / 93.94 for AF3. The AF3, EF2
 and AF2 gates passed without changing references.
 The paired coordinates, confidence files and rankings also matched byte for byte at all timed lengths.
+
+### H100A, query-order coordinates in diffusion, 2026-12-13
+
+Test scaling positions on the encoder gather and gathering decoder
+outputs directly in the denoiser's final combination. This removes
+two dense XYZ intermediates from the common path. Keep dense scaling
+for chirality and dense updates for split tokens and oracle checks.
+Chai-1's exponential Heun predictor can also write directly into the
+next denoiser input. It never needs the intermediate copy in x.
+
+Isolated CUDA events in µs over 11 groups of 100 calls. Chai-1 5CAJ
+query indices and masks, synthetic activations, five samples,
+6,264 dense slots and 2,112 queries per sample. No tensor operations.
+The small kernels have a 2.07 µs launch bound. The encoder reads
+seven FP32 vectors per query and writes the FP32 activation and
+three half results. For hot buffers count 37.85 MB of logical reads
+at 8.892 TB/s from L2 and 13.52 MB of stores at 1.986 TB/s as a
+streaming write estimate. Repeated conditioning reads can hit L1.
+The floor used is the largest of launch, read and write estimates.
+
+| Kernel | µs | Floor | Ratio |
+|---|---:|---:|---:|
+| scalePositionsK | 2.87 | 2.07 | 1.39× |
+| encoderStartK | 10.50 | 6.81 | 1.54× |
+| encoderStartK with scaling | 10.82 | 6.81 | 1.59× |
+| convertK | 3.49 | 2.07 | 1.69× |
+| denoiseOutK | 3.06 | 2.07 | 1.48× |
+| denoiseOutK with gather | 3.99 | 2.07 | 1.93× |
+
+The isolated sum fell from 19.92 to 14.81 µs, a saving of about
+2 ms over 398 denoiser calls before graph replay and overlap.
+
+Whole folds, warm ABBA at 261 tokens with the deep 5CAJ alignment,
+ten timings per build. 11 passes and five samples, Chai-1 second
+order excluding ESM-2. All 912 corresponding PDB, confidence and
+ranking files matched byte for byte.
+
+| Model | Control ms | Trial ms | Diffusion control / trial ms |
+|---|---:|---:|---:|
+| Chai-1 | 1632.70 | 1634.35 | 617.35 / 616.95 |
+| AF3 | 994.15 | 994.15 | 495.60 / 496.05 |
+| Boltz-2 | 1422.40 | 1420.60 | 540.10 / 539.15 |
+| RoseTTAFold3 | 655.25 | 654.85 | 122.05 / 121.80 |
+
+Dropped the implementation. These changes are small against the
+between-run variation, and Chai-1 regressed slightly.
