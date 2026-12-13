@@ -1,0 +1,249 @@
+diff --git a/ef2/src/pair90.cuh b/ef2/src/pair90.cuh
+index 42e7923..b070105 100644
+--- a/ef2/src/pair90.cuh
++++ b/ef2/src/pair90.cuh
+@@ -1351,6 +1351,12 @@ inline int outputMode(int L) {
+ #endif
+   return 1;
+ }
++constexpr int W64_SLOTS = 3;
++constexpr int W64_SMEM = 64 * CZ * 2 * 2 + BMT * CZ * 2 + W64_SLOTS * 32768 + 256;
++static_assert(W64_SMEM <= 232448, "triOutG90W64K shared memory");
++template <class GP = GParams>
++__global__ void __launch_bounds__(NTHR, 1) triOutG90W64K(const __grid_constant__ GP p);
++
+ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn, float* dst = nullptr, float* output = nullptr) {
+   if (dst == pair) dst = nullptr;
+   const int e8 = outputMode(L);
+@@ -1437,6 +1443,24 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
+     if (e8 == 1) launch(triOutG90K<1>); else if (e8 == 2) launch(triOutG90K<2>); else launch(triOutG90K<3>);
+     return;
+   }
++  // Optional WIDE64 16-bit triOutG90W64K (4x m64n64k16 SS-WGMMA, fx in sX, in-place sZ TMA store; EF2_OUT_W64=1).
++  static const bool w64On = getenv("EF2_OUT_W64") && atoi(getenv("EF2_OUT_W64"));
++  if (w64On && sms >= 114 && L >= 192) {
++    if (dst) {
++      GResidualParams r = residualParams();
++      r.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw.wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
++      static bool attrW64R = false;
++      if (!attrW64R) { smemAttrNamed((triOutG90W64K<GResidualParams>), (size_t)W64_SMEM, "triOutG90W64K<residual>"); attrW64R = true; }
++      triOutG90W64K<GResidualParams><<<grid, NTHR, W64_SMEM, STREAM>>>(r);
++      return;
++    }
++    GParams pw = p;
++    pw.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw.wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
++    static bool attrW64 = false;
++    if (!attrW64) { smemAttrNamed((triOutG90W64K<GParams>), (size_t)W64_SMEM, "triOutG90W64K"); attrW64 = true; }
++    triOutG90W64K<GParams><<<grid, NTHR, W64_SMEM, STREAM>>>(pw);
++    return;
++  }
+   // Stage Chai-1 BF16 separate residuals through sZ via TMA (H100A 16aed77).
+   if (dst && sms == 114 && L >= 192) {
+     GResidualParams r = residualParams();
+@@ -3864,4 +3888,206 @@ inline bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, int Lp,
+   return true;
+ }
+ 
++// 16-bit WIDE64 gated triangle output (4x m64n64k16 SS-WGMMA, fx staged in sX, in-place sZ TMA store; 0 spills, 0 diffs).
++// Standalone H100 PCIe: -16/-54/-85 us at 522/783/1044 Chai-1 --no-fp8; lost +14 ms in 350W warm fold -> probe on 700W/900W!
++#if LF_TRI90
++template <int OFF, int SD = 1>
++T90_DEVI void mma64ss(float (&d)[32], uint32_t loa, uint32_t hia, uint32_t lob, uint32_t hib) {
++  if constexpr (SD == 0) {
++    asm volatile(
++      "{\n.reg .b32 la, lb;\n.reg .b64 da, db;\nadd.u32 la, %32, %36;\nadd.u32 lb, %34, %36;\nmov.b64 da, {la, %33};\nmov.b64 db, {lb, %35};\n"
++      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
++      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, da, db, 0, 1, 1, 0, 0;\n}\n"
++      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31])
++      : "r"(loa), "r"(hia), "r"(lob), "r"(hib), "n"(OFF >> 4));
++  } else {
++    asm volatile(
++      "{\n.reg .b32 la, lb;\n.reg .b64 da, db;\nadd.u32 la, %32, %36;\nadd.u32 lb, %34, %36;\nmov.b64 da, {la, %33};\nmov.b64 db, {lb, %35};\n"
++      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
++      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, da, db, 1, 1, 1, 0, 0;\n}\n"
++      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
++      : "r"(loa), "r"(hia), "r"(lob), "r"(hib), "n"(OFF >> 4));
++  }
++}
++template <int K0, int... Is>
++T90_DEVI void chain64_ss_(float (&acc)[32], uint32_t loa, uint32_t hia, uint32_t lob, uint32_t hib, std::integer_sequence<int, Is...>) {
++  (mma64ss<(((K0 + Is) >> 2) * 8192 + ((K0 + Is) & 3) * 32), (K0 + Is == 0) ? 0 : 1>(acc, loa, hia, lob, hib), ...);
++}
++template <int K0, int N> T90_DEVI void chain64_ss(float (&acc)[32], uint64_t da, uint64_t db) {
++  chain64_ss_<K0>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32), std::make_integer_sequence<int, N>{});
++}
++#endif
++
++template <class GP>
++__global__ void __launch_bounds__(NTHR, 1) triOutG90W64K(const __grid_constant__ GP p) {
++  constexpr bool SEPARATE = std::is_same_v<GP, GResidualParams>;
++#if LF_TRI90
++  extern __shared__ __align__(1024) uint8_t smem[];
++  uint8_t* sX = smem;
++  uint8_t* sZ = sX + 2 * 64 * CZ * 2;
++  uint8_t* sW = sZ + BMT * CZ * 2;
++  uint64_t* bars = reinterpret_cast<uint64_t*>(sW + W64_SLOTS * 32768);
++  uint64_t *xFull = bars, *xEmpty = bars + 1, *zFull = bars + 2, *zEmpty = bars + 6, *wFull = bars + 10, *wEmpty = wFull + W64_SLOTS;
++  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++  const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
++  const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
++  if (tid == 0) {
++    mbar_init(xFull, 1); mbar_init(xEmpty, 4 * NCWG);
++    for (int c = 0; c < 4; ++c) { mbar_init(zFull + c, 1); mbar_init(zEmpty + c, 4 * NCWG); }
++    for (int s = 0; s < W64_SLOTS; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NCWG); }
++    fence_barrier_init();
++    prefetch_map(&p.tm_x); prefetch_map(&p.tm_z); prefetch_map(&p.tm_w); prefetch_map(&p.tm_o);
++    if constexpr (SEPARATE) { prefetch_map(&p.tm_r); }
++  }
++  __syncthreads();
++  if (wg == 0) {
++    setmaxnreg_dec<24>();
++    if (warp == 2 && lane == 0) {
++      for (int it = 0; it < nIter; ++it) {
++        const int tile = (int)blockIdx.x + it * (int)gridDim.x;
++        const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
++        if (it > 0) mbar_wait(xEmpty, (it - 1) & 1);
++        mbar_expect(xFull, 2 * 64 * CZ * 2);
++        for (int c = 0; c < NCWG; ++c)
++          for (int cb = 0; cb < 4; ++cb) tma_load_3d(sX + c * 64 * CZ * 2 + cb * 8192, &p.tm_x, xFull, j0, i0 + c, 64 * cb);
++      }
++    } else if (warp == 0 && lane == 0) {
++      for (int it = 0; it < nIter; ++it) {
++        const int tile = (int)blockIdx.x + it * (int)gridDim.x;
++        const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
++        for (int kc = 0; kc < 4; ++kc) {
++          if (it > 0) mbar_wait(zEmpty + kc, SEPARATE ? 1 : ((it - 1) & 1));
++          mbar_expect(zFull + kc, CHUNK_BYTES);
++          tma_load_3d(sZ + kc * CHUNK_BYTES, &p.tm_z, zFull + kc, 64 * kc, j0, i0);
++        }
++        if constexpr (SEPARATE) {
++          for (int kc = 0; kc < 4; ++kc) {
++            mbar_wait(zEmpty + kc, 0);
++            mbar_expect(zFull + kc, CHUNK_BYTES);
++            tma_load_3d(sZ + kc * CHUNK_BYTES, &p.tm_r, zFull + kc, 64 * kc, j0, i0);
++          }
++        }
++      }
++    } else if (warp == 1 && lane == 0) {
++      const uint32_t total = (uint32_t)nIter * 8;
++      for (uint32_t w = 0; w < total; ++w) {
++        const int s = w % W64_SLOTS; const uint32_t u = w / W64_SLOTS;
++        if (u > 0) mbar_wait(wEmpty + s, (u - 1) & 1);
++        const int b = (w >> 1) & 3;
++        const int rowW = (w & 1) ? (CZ + 64 * b) : (64 * b);
++        uint8_t* dst = sW + s * 32768;
++        mbar_expect(wFull + s, 32768);
++#pragma unroll
++        for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + kc * 8192, &p.tm_w, wFull + s, 64 * kc, rowW, 0);
++      }
++    }
++    __syncwarp();
++    return;
++  }
++  setmaxnreg_inc<240>();
++  const int cw = wg - 1, wiw = warp & 3, m = lane >> 3, r8 = lane & 7;
++  const uint32_t xb = smem_u32(sX) + (uint32_t)(cw * 64 * CZ * 2), sZ_u = smem_u32(sZ), sW_u = smem_u32(sW);
++  const uint64_t dxa = smem_desc(xb);
++  const int bar = 1 + cw;
++  const int rho0 = 64 * cw + 16 * wiw;
++  const uint32_t lrow = (uint32_t)(16 * wiw + r8 + 8 * (m & 1));
++  uint32_t wc = 0;
++  for (int t = 0; t < nIter; ++t) {
++    const int tile = (int)blockIdx.x + t * (int)gridDim.x;
++    const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
++    const int i = i0 + cw, j = j0 + 16 * wiw;
++    mbar_wait(xFull, t & 1);
++    {
++      uint32_t fx[KS][4];
++#pragma unroll
++      for (int ks = 0; ks < KS; ++ks) {
++        const int ch = 16 * ks + 8 * (m >> 1) + r8;
++        const uint32_t col = (2 * wiw + (m & 1)) * 16u;
++        ldsm_x4_t(fx[ks], xb + (uint32_t)(ch >> 6) * 8192u + swz128(ch & 63, col));
++      }
++      named_bar_sync(bar, 128);
++      ln_regs_ldg(fx, p.go, p.bo, lane, p.eps);
++#pragma unroll
++      for (int ks = 0; ks < KS; ++ks) {
++        const uint32_t col = (uint32_t)((ks & 3) * 32 + 16 * (m >> 1));
++        stsm_x4(xb + (uint32_t)(ks >> 2) * 8192u + swz128(lrow, col), fx[ks][0], fx[ks][1], fx[ks][2], fx[ks][3]);
++      }
++      fence_proxy_async();
++      named_bar_sync(bar, 128);
++    }
++    uint32_t fz[KS][4];
++#pragma unroll
++    for (int kc = 0; kc < 4; ++kc) mbar_wait(zFull + kc, SEPARATE ? 0 : (t & 1));
++    if constexpr (SEPARATE) {
++      const int row = rho0 + r8 + ((m & 1) ? 8 : 0);
++#pragma unroll
++      for (int ks = 0; ks < KS; ++ks) ldsm_x4(fz[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
++      fence_proxy_async();
++      __syncwarp();
++      if (lane == 0) { for (int kc = 0; kc < 4; ++kc) mbar_arrive(zEmpty + kc); }
++      ln_regs_ldg(fz, p.gi, p.bi, lane, p.eps);
++    } else {
++      ln_frag_ldg(fz, sZ_u, rho0, p.gi, p.bi, lane, p.eps);
++    }
++#pragma unroll 1
++    for (int b = 0; b < 4; ++b) {
++      const int sg = wc % W64_SLOTS; const uint32_t ug = wc / W64_SLOTS; ++wc;
++      float ag[32];
++      mbar_wait(wFull + sg, ug & 1);
++      wgmma_fence();
++      chain64<0, KS>(ag, fz, smem_desc(sW_u + sg * 32768));
++      wgmma_commit();
++      const int sp = wc % W64_SLOTS; const uint32_t up = wc / W64_SLOTS; ++wc;
++      float ap[32];
++      mbar_wait(wFull + sp, up & 1);
++      wgmma_fence();
++      chain64_ss<0, KS>(ap, dxa, smem_desc(sW_u + sp * 32768));
++      wgmma_commit();
++      if constexpr (SEPARATE) mbar_wait(zFull + b, 1);
++      uint32_t r[4][4];
++      const uint32_t row = (uint32_t)(rho0 + r8 + 8 * (m & 1));
++      const uint32_t base = sZ_u + (uint32_t)b * CHUNK_BYTES;
++#pragma unroll
++      for (int h = 0; h < 4; ++h)
++        ldsm_x4(r[h], base + swz128(row, (uint32_t)(32 * h + 16 * (m >> 1))));
++      wgmma_wait1();
++      fence_regs(ag);
++      __syncwarp();
++      if (lane == 0) mbar_arrive(wEmpty + sg);
++#pragma unroll
++      for (int e = 0; e < 32; ++e) ag[e] = fmaf(0.5f, tanhf_(ag[e] * 0.5f), 0.5f);
++      wgmma_wait0();
++      fence_regs(ap);
++      __syncwarp();
++      if (lane == 0) {
++        mbar_arrive(wEmpty + sp);
++        if (b == 3) mbar_arrive(xEmpty);
++      }
++#pragma unroll
++      for (int h = 0; h < 4; ++h) {
++#pragma unroll
++        for (int jj = 0; jj < 4; ++jj) {
++          const int u = 8 * h + 2 * jj;
++          r[h][jj] = pack_bf16(bflo(r[h][jj]) + ap[u] * ag[u], bfhi(r[h][jj]) + ap[u + 1] * ag[u + 1]);
++        }
++        stsm_x4(base + swz128(row, (uint32_t)(32 * h + 16 * (m >> 1))), r[h][0], r[h][1], r[h][2], r[h][3]);
++      }
++      fence_proxy_async();
++      __syncwarp();
++      if (lane == 0) {
++        tma_store_3d(&p.tm_o, sZ + b * CHUNK_BYTES + (warp - 4) * 2048, 64 * b, j, i);
++        tma_commit();
++        if (b > 0) { tma_wait_read1(); mbar_arrive(zEmpty + (b - 1)); }
++      }
++    }
++    if (lane == 0) { tma_wait_read0(); mbar_arrive(zEmpty + 3); }
++#pragma unroll
++    for (int ks = 0; ks < KS; ++ks) fence_regs(fz[ks]);
++  }
++  if (lane == 0) tma_wait_all();
++#else
++  if (threadIdx.x == 0) __trap();
++#endif
++}
++
+ }  // namespace tri90
