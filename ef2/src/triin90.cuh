@@ -164,14 +164,23 @@ T90_DEVI void wgmma_ss_n64(float (&d)[32], uint64_t da, uint64_t db, int scale_d
     : "l"(da), "l"(db), "r"(scale_d));
 }
 
-template <int OFF>
+template <int OFF, int SD = 1>
 T90_DEVI void mma64r(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
-  asm volatile(
-    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
-    "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
-    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1, 0;\n}\n"
-    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
-    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 0, 1, 1, 0;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1, 0;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
 }
 // the same with e4m3 operands, 32 k a step: A's registers hold rows g and g + 8, four k a register
 template <int OFF, int SD = 1>
@@ -237,12 +246,21 @@ T90_DEVI void mma256r(float (&d)[128], const uint32_t (&a)[4], uint32_t lo, uint
 }
 template <int OFF, int SD = 1>
 T90_DEVI void mma128f(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
-  asm volatile(
-    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
-    "wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 "
-    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, %71, 1, 1, 0;\n}\n"
-    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
-    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4), "n"(SD));
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 0, 1, 1, 0;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]), "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47]), "=f"(d[48]), "=f"(d[49]), "=f"(d[50]), "=f"(d[51]), "=f"(d[52]), "=f"(d[53]), "=f"(d[54]), "=f"(d[55]), "=f"(d[56]), "=f"(d[57]), "=f"(d[58]), "=f"(d[59]), "=f"(d[60]), "=f"(d[61]), "=f"(d[62]), "=f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 1, 1, 1, 0;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
 }
 template <int... I>
 T90_DEVI void chain128f(float (&acc)[64], const uint32_t (&f)[KS][4], uint64_t d, std::integer_sequence<int, I...>) {
@@ -252,12 +270,21 @@ T90_DEVI void chain128f(float (&acc)[64], const uint32_t (&f)[KS][4], uint64_t d
 // Each 128-column half uses the same K stride as the full 256-column weight tile.
 template <int OFF, int SD = 1>
 T90_DEVI void mma128r8(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
-  asm volatile(
-    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
-    "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
-    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, %71, 1, 1;\n}\n"
-    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
-    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4), "n"(SD));
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 0, 1, 1;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]), "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47]), "=f"(d[48]), "=f"(d[49]), "=f"(d[50]), "=f"(d[51]), "=f"(d[52]), "=f"(d[53]), "=f"(d[54]), "=f"(d[55]), "=f"(d[56]), "=f"(d[57]), "=f"(d[58]), "=f"(d[59]), "=f"(d[60]), "=f"(d[61]), "=f"(d[62]), "=f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 1, 1, 1;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
 }
 template <int... Is>
 T90_DEVI void chain128_8_(float (&acc)[64], const uint32_t (&f)[KS / 2][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
@@ -321,7 +348,7 @@ T90_DEVI void mma64s(float (&d)[32], uint32_t alo, uint32_t ahi, uint32_t blo, u
 // a K chain over one shared-memory block of [n][64 k] chunks 8 KB apart: k-step ks at chunk ks / 4, 32 bytes a k-step inside its rows
 template <int K0, int... Is>
 T90_DEVI void chain64_(float (&acc)[32], const uint32_t (&f)[KS][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
-  (mma64r<(Is >> 2) * 8192 + (Is & 3) * 32>(acc, f[K0 + Is], lo, hi), ...);
+  (mma64r<(Is >> 2) * 8192 + (Is & 3) * 32, (K0 == 0 && Is == 0) ? 0 : 1>(acc, f[K0 + Is], lo, hi), ...);
 }
 template <int K0, int N> T90_DEVI void chain64(float (&acc)[32], const uint32_t (&f)[KS][4], uint64_t desc) {
   chain64_<K0>(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, N>{});
@@ -466,6 +493,83 @@ T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const floa
                          (e2(fmaf((a1.x - mA) * rA, g1.x, 16.f * c1.x), fmaf((a1.y - mA) * rA, g1.y, 16.f * c1.y)) << 16);
       const uint32_t od = e2(fmaf((b0.x - mB) * rB, g0.x, 16.f * c0.x), fmaf((b0.y - mB) * rB, g0.y, 16.f * c0.y)) |
                          (e2(fmaf((b1.x - mB) * rB, g1.x, 16.f * c1.x), fmaf((b1.y - mB) * rB, g1.y, 16.f * c1.y)) << 16);
+      const uint32_t sAe = __shfl_sync(0xffffffffu, ev, srcA), sAo = __shfl_sync(0xffffffffu, od, srcA);
+      const uint32_t sBe = __shfl_sync(0xffffffffu, ev, srcB), sBo = __shfl_sync(0xffffffffu, od, srcB);
+      fe[k][2 * h]     = (g & 1) ? sAo : sAe;
+      fe[k][2 * h + 1] = (g & 1) ? sBo : sBe;
+    }
+  }
+}
+T90_DEVI uint32_t cvt_e4m3x2_f32_i(float a, float b) {
+  uint16_t r;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(r) : "f"(a), "f"(b));
+  return (uint32_t)r;
+}
+// Single-pass E[x^2]-m^2 LayerNorm + direct PTX cvt.rn.satfinite.e4m3x2.f32 (eliminates second pass over 64 regs + f16 intermediate).
+T90_DEVI void ln_regs8_fast(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], const float* sG, const float* sB, int lane, float eps) {
+  const int q = lane & 3;
+  float sa = 0.f, sb = 0.f, sa2 = 0.f, sb2 = 0.f;
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+    const float a0 = bflo(fa[ks][0]), a1 = bfhi(fa[ks][0]), a2 = bflo(fa[ks][2]), a3 = bfhi(fa[ks][2]);
+    const float b0 = bflo(fa[ks][1]), b1 = bfhi(fa[ks][1]), b2 = bflo(fa[ks][3]), b3 = bfhi(fa[ks][3]);
+    sa += (a0 + a1) + (a2 + a3);
+    sa2 = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, sa2))));
+    sb += (b0 + b1) + (b2 + b3);
+    sb2 = fmaf(b0, b0, fmaf(b1, b1, fmaf(b2, b2, fmaf(b3, b3, sb2))));
+  }
+  const float mA = quad_sum(sa) * (1.f / CZ), mB = quad_sum(sb) * (1.f / CZ);
+  const float rA = 16.f * rsqrtf_(fmaxf(0.f, quad_sum(sa2) * (1.f / CZ) - mA * mA) + eps);
+  const float rB = 16.f * rsqrtf_(fmaxf(0.f, quad_sum(sb2) * (1.f / CZ) - mB * mB) + eps);
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+    const int k0 = 16 * ks + 2 * q;
+    const float2 g0 = lds64f(smem_u32(sG) + 4u * k0), c0 = lds64f(smem_u32(sB) + 4u * k0);
+    const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
+    const uint32_t a = cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, 16.f * c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, 16.f * c0.y)) |
+                       (cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, 16.f * c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, 16.f * c1.y)) << 16);
+    const uint32_t b = cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, 16.f * c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, 16.f * c0.y)) |
+                       (cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][3]) - mB) * rB, g1.x, 16.f * c1.x), fmaf((bfhi(fa[ks][3]) - mB) * rB, g1.y, 16.f * c1.y)) << 16);
+    fe[ks >> 1][(ks & 1) * 2] = a; fe[ks >> 1][(ks & 1) * 2 + 1] = b;
+  }
+}
+T90_DEVI void ln_regs8_p8_fast(uint32_t (&fe)[KS / 2][4], const float* sG, const float* sB, int lane, float epsX) {
+  const int g = lane >> 2, q = lane & 3;
+  auto e4f2 = [](uint32_t u16) -> float2 {
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+  };
+  float sa = 0.f, sb = 0.f, sa2 = 0.f, sb2 = 0.f;
+#pragma unroll
+  for (int k = 0; k < KS / 2; ++k) {
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      const uint32_t u = fe[k][m];
+      const float2 a = e4f2(__byte_perm(u, 0u, 0x0020u));
+      const float2 b = e4f2(__byte_perm(u, 0u, 0x0031u));
+      sa += a.x + a.y; sa2 = fmaf(a.x, a.x, fmaf(a.y, a.y, sa2));
+      sb += b.x + b.y; sb2 = fmaf(b.x, b.x, fmaf(b.y, b.y, sb2));
+    }
+  }
+  const float mA = quad_sum(sa) * (1.f / CZ), mB = quad_sum(sb) * (1.f / CZ);
+  const float rA = 16.f * rsqrtf_(fmaxf(0.f, quad_sum(sa2) * (1.f / CZ) - mA * mA) + epsX);
+  const float rB = 16.f * rsqrtf_(fmaxf(0.f, quad_sum(sb2) * (1.f / CZ) - mB * mB) + epsX);
+  const int srcA = ((g >> 1) << 2) | q, srcB = srcA + 16;
+#pragma unroll
+  for (int k = 0; k < KS / 2; ++k) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int k0 = 32 * k + 16 * h + 2 * q;
+      const float2 g0 = lds64f(smem_u32(sG) + 4u * k0),       c0 = lds64f(smem_u32(sB) + 4u * k0);
+      const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
+      const uint32_t u0 = fe[k][2 * h], u1 = fe[k][2 * h + 1];
+      const float2 a0 = e4f2(__byte_perm(u0, 0u, 0x0020u)), a1 = e4f2(__byte_perm(u1, 0u, 0x0020u));
+      const float2 b0 = e4f2(__byte_perm(u0, 0u, 0x0031u)), b1 = e4f2(__byte_perm(u1, 0u, 0x0031u));
+      const uint32_t ev = cvt_e4m3x2_f32_i(fmaf((a0.x - mA) * rA, g0.x, 16.f * c0.x), fmaf((a0.y - mA) * rA, g0.y, 16.f * c0.y)) |
+                         (cvt_e4m3x2_f32_i(fmaf((a1.x - mA) * rA, g1.x, 16.f * c1.x), fmaf((a1.y - mA) * rA, g1.y, 16.f * c1.y)) << 16);
+      const uint32_t od = cvt_e4m3x2_f32_i(fmaf((b0.x - mB) * rB, g0.x, 16.f * c0.x), fmaf((b0.y - mB) * rB, g0.y, 16.f * c0.y)) |
+                         (cvt_e4m3x2_f32_i(fmaf((b1.x - mB) * rB, g1.x, 16.f * c1.x), fmaf((b1.y - mB) * rB, g1.y, 16.f * c1.y)) << 16);
       const uint32_t sAe = __shfl_sync(0xffffffffu, ev, srcA), sAo = __shfl_sync(0xffffffffu, od, srcA);
       const uint32_t sBe = __shfl_sync(0xffffffffu, ev, srcB), sBo = __shfl_sync(0xffffffffu, od, srcB);
       fe[k][2 * h]     = (g & 1) ? sAo : sAe;
@@ -708,9 +812,11 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
     constexpr int NB = GATE ? NBLK : NAB;
     // a block's MMAs: its slots waited for in turn, the K chain committed a slot at a time
     auto issue = [&](ACC (&acc)[32], uint32_t wi) {
+      if constexpr (I8) {
 #pragma unroll
-      for (int i = 0; i < 32; ++i) acc[i] = 0;
-      fence_regs(acc);
+        for (int i = 0; i < 32; ++i) acc[i] = 0;
+        fence_regs(acc);
+      }
       const int s0 = wi % NSLOT; mbar_wait(wFull + s0, (wi / NSLOT) & 1);
       wgmma_fence();
       if constexpr (I8) {
@@ -803,9 +909,6 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
     };
     if constexpr (EDGE) {
       auto project = [&](float (&acc)[64], uint32_t wi) {
-#pragma unroll
-        for (int i = 0; i < 64; ++i) acc[i] = 0;
-        fence_regs(acc);
         mbar_wait(wFull + wi % 3, (wi / 3) & 1);
         wgmma_fence();
         chain128f(acc, fa, smem_desc(sW_u + (wi % 3) * 65536), std::make_integer_sequence<int, 16>{});
@@ -862,7 +965,7 @@ template <bool I8> constexpr int smemW8() {
 }
 static_assert(smemW8<true>() <= 232448 && smemW8<false>() <= 232448, "triIn90W8K shared memory over sm_90's 227 KB");
 
-template <bool HAS_MASK, bool I8, class P = Params, bool SPLIT = false>
+template <bool HAS_MASK, bool I8, class P = Params, bool SPLIT = false, bool FAST_LN = false>
 __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P p) {
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;
@@ -961,6 +1064,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
       __syncwarp();
       if (lane == 0) mbar_arrive(aEmpty);
       if constexpr (I8) { ln_regs8i(fe, fa, sG, sBt, lane, p.eps, riA, riB); }
+      else if constexpr (FAST_LN) { ln_regs8_fast(fe, fa, sG, sBt, lane, p.eps); }
       else { ln_regs8(fe, fa, sG, sBt, lane, p.eps); }
     }
     const float riAm = HAS_MASK ? riA : (riA * mA), riBm = HAS_MASK ? riB : (riB * mB);
@@ -975,7 +1079,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
 #pragma unroll
       for (int h = 0; h < (SPLIT ? 2 : 1); ++h) {
         const auto desc = smem_desc(sW_u + s0 * SLOT + h * 16384);
-        fence_regs(blocks[h]);
+        if constexpr (!SPLIT) { fence_regs(blocks[h]); }
         wgmma_fence();
         if constexpr (SPLIT) {
           chain128_8_(blocks[h], fe, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS / 2>{});
@@ -1308,14 +1412,22 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
                       {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
       e.tm_edge = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {pld, gd.pr, 2 * CZ}, {pld, pld * gd.pr},
                        {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+#ifdef LF_EF2_BUILD
+      static const bool fastLn = !(getenv("EF2_FAST_LN") && !atoi(getenv("EF2_FAST_LN")));
+#else
+      static const bool fastLn = getenv("EF2_FAST_LN") && atoi(getenv("EF2_FAST_LN"));
+#endif
+      auto launchEdge = [&](auto k) {
+        static std::set<const void*> attrs;
+        if (attrs.insert((const void*)k).second) smemAttrNamed(k, smemW8<false>(), "tri90::triIn90W8K<edge>");
+        k<<<sms, NTHR, smemW8<false>(), STREAM>>>(e);
+      };
       if (n >= 300) {
-        static bool attr2 = false;
-        if (!attr2) { smemAttrNamed((triIn90W8K<false, false, InEdgeParams, true>), smemW8<false>(), "tri90::triIn90W8K<edge,2>"); attr2 = true; }
-        triIn90W8K<false, false, InEdgeParams, true><<<sms, NTHR, smemW8<false>(), STREAM>>>(e);
+        if (fastLn) launchEdge(triIn90W8K<false, false, InEdgeParams, true, true>);
+        else        launchEdge(triIn90W8K<false, false, InEdgeParams, true, false>);
       } else {
-        static bool attr = false;
-        if (!attr) { smemAttrNamed((triIn90W8K<false, false, InEdgeParams>), smemW8<false>(), "tri90::triIn90W8K<edge>"); attr = true; }
-        triIn90W8K<false, false, InEdgeParams><<<sms, NTHR, smemW8<false>(), STREAM>>>(e);
+        if (fastLn) launchEdge(triIn90W8K<false, false, InEdgeParams, false, true>);
+        else        launchEdge(triIn90W8K<false, false, InEdgeParams, false, false>);
       }
       return;
     }
@@ -1327,10 +1439,20 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
     kernel<<<grid, NTHR, smem, STREAM>>>(p);
   };
   const bool gate = t2 != nullptr;
+#ifdef LF_EF2_BUILD
+  static const bool fastLn = !(getenv("EF2_FAST_LN") && !atoi(getenv("EF2_FAST_LN")));
+#else
+  static const bool fastLn = getenv("EF2_FAST_LN") && atoi(getenv("EF2_FAST_LN"));
+#endif
 #define T90_LAUNCH(M, Z, G) launch(triIn90K<M, Z, G>, smemOf<Z>())
   if (f8 && w8s) { if (mask) launch(triIn90W8K<true, true>, smemW8<true>()); else launch(triIn90W8K<false, true>, smemW8<true>()); }
-  else if (f8 && !mask && sms == 114 && n >= 300) launch(triIn90W8K<false, false, Params, true>, smemW8<false>());
-  else if (f8) { if (mask) launch(triIn90W8K<true, false>, smemW8<false>()); else launch(triIn90W8K<false, false>, smemW8<false>()); }
+  else if (f8 && !mask && sms == 114 && n >= 300) {
+    if (fastLn) launch(triIn90W8K<false, false, Params, true, true>, smemW8<false>());
+    else        launch(triIn90W8K<false, false, Params, true, false>, smemW8<false>());
+  } else if (f8) {
+    if (mask) { if (fastLn) launch(triIn90W8K<true, false, Params, false, true>, smemW8<false>()); else launch(triIn90W8K<true, false, Params, false, false>, smemW8<false>()); }
+    else      { if (fastLn) launch(triIn90W8K<false, false, Params, false, true>, smemW8<false>()); else launch(triIn90W8K<false, false, Params, false, false>, smemW8<false>()); }
+  }
   else if (z16) {
     if (gate) { if (mask) T90_LAUNCH(true, false, true); else T90_LAUNCH(false, false, true); }
     else { if (mask) T90_LAUNCH(true, false, false); else T90_LAUNCH(false, false, false); }
