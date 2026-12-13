@@ -2834,3 +2834,66 @@ At 522 the old output plus incoming projection cost about
 Issuing two multiplies per iteration compiled but cost more
 than serial. The next design should address the wait for plane
 stores before prefetching the next product.
+
+### H100A, five samples per trunk and narrow triangle tiles
+
+Adapted GH200 93cd8871 and H100 7d46fa4f. Each call runs
+21 passes, samples five times and scores each result. The control
+is 139b2f73 with the same sampling driver. Use a short rightmost
+strip when the smaller grid saves a wave. The dedicated FP8
+plane can leave its extra padding untouched, unlike shared
+scratch in AF3. The FP8 projection splits the accumulator into
+two halves to overlap stores with the next multiply.
+
+ESMFold2.1, 5CAJ A with its deep alignment per copy, one job
+per call. Discard one ABBA warmup and time two more ABBA rounds
+(three at 522). Times in ms exclude structure writing. Files
+compared with the first control include the five samples, best
+structure and confidence outputs.
+
+| Model | Tokens | Mode | Trunk | Forward | Paired saving | Wins | Identical files |
+|---|---:|---|---:|---:|---:|---:|---:|
+| ef2.1 | 522 | --no-fp8 | 4516.15 → 4437.85 | 5476.85 → 5400.35 | 74.90 | 6 / 6 | 120 |
+| ef2.1 | 522 | default | 2796.60 → 2785.25 | 3622.15 → 3609.45 | 12.10 | 6 / 6 | 120 |
+| ef2.1 | 261 | --no-fp8 | 1188.30 → 1189.60 | 1839.75 → 1839.00 | 0.10 | 2 / 4 | 88 |
+| ef2.1 | 261 | default | 781.75 → 781.55 | 1347.10 → 1347.15 | -0.45 | 2 / 4 | 88 |
+| ef2.1 | 783 | --no-fp8 | 10488.15 → 10380.45 | 11911.15 → 11807.00 | 111.95 | 4 / 4 | 88 |
+| ef2.1 | 783 | default | 6206.50 → 6206.80 | 7415.80 → 7413.65 | 1.90 | 3 / 4 | 88 |
+
+All five structures were distinct and the highest ranked matched
+the primary output. At 522 sample zero also matched the earlier
+one-sample run. The two builds gave the same GOL bond RMS errors
+over eight seeds × five samples each. Mean/max in Å were
+0.02428/0.08403 on 6MRR and 0.02212/0.04751 on the aligned
+two-copy case plus GOL. The C++ pin and AF3, EF2 and AF2 gates
+passed without recording new references.
+
+Default vs 28175e1d with the same sampling driver, seedspread
+1–12, anchor 42, best structure per seed. At 261 the RMSD tests
+passed but mean pLDDT dropped 0.11 against a limit of 0.10.
+At 522 all tests passed (p = 0.056, pLDDT −1.01, limit −1.36).
+No LF_E8_SAT counter in this build. These timings do not qualify
+the existing FP8 approximation.
+
+Earlier single-sample CUPTI trunk profile, µs per call. H100
+PCIe calibration at 371.6/703.3 TMAC/s for FP16/FP8, HBM read
+and write rates 1.949 and 1.986 TB/s, L2 reads 78 GB/s per SM
+over 114 SMs including 512/256/256 KiB weights per tile for
+input/output/input8. Launch floor 2.07 µs.
+
+| Kernel | Tokens | Tiles | Tensor | HBM | L2 | Measured | Ratio to floor |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| input | 522 | 2178 | 196.67 | 212.08 | 144.11 | 446.27 | 2.10× |
+| output | 522 | 2154 | 97.25 | 213.41 | 94.88 | 407.02 | 1.91× |
+| input8 | 522 | 2154 | 102.77 | 141.83 | 79.19 | 266.41 | 1.88× |
+| input | 783 | 4802 | 433.61 | 477.17 | 318.44 | 943.16 | 1.98× |
+| output | 783 | 4802 | 216.80 | 480.17 | 212.17 | 914.84 | 1.91× |
+| input8 | 783 | 4802 | 229.10 | 319.11 | 176.87 | 581.27 | 1.82× |
+
+Follow-up to the output plus incoming projection fusion above.
+At 522, widening to m64n128 with two 32 KiB slots and four
+plane store buffers took 1166.83 µs (3.30× the 353.91 µs floor)
+and added 170.8 ms to the one-sample fold. Moving stores to
+spent input slots to release the product earlier and overlapping
+two pending stores still cost 1023.72 µs (2.89×) and added
+119.50 ms to the five-sample fold. Neither variant was retained.

@@ -70,7 +70,7 @@ static std::string writeWarmInput(int T, int A) {
 // one input, loaded: the whole fold. warm: the same launches on a synthetic input, nothing printed or
 // written - every weight conversion, cuBLAS plan and kernel module loaded while the real input is exported
 struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false;
-              int passes = 0; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
+              int passes = 0, samples = 1; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
 // --frames=DIR: the trunk's contact map (contacts-00-of-01.u8, a byte a pair) and every sampler step's
 // prediction (frame-SSSS-NNNN.pdb), written through common.cuh's AsyncTap so the fold does not wait for them
 static std::string FRAMES_DIR;
@@ -167,6 +167,11 @@ static int foldInput(const Opts& o, bool warm) {
   const bool splitOne = mg::WORLD == 1 && FAST && parcae && !check && !warm && shortPair((size_t)T * T, e.pair) && !ef2Pair16(T, e.pair);
 #endif
   const bool split = mg::WORLD > 1 || splitOne;
+  const int NSAMP = warm ? 1 : o.samples;
+  if (NSAMP > 1 && (check || split || !FRAMES_DIR.empty())) {
+    fprintf(stderr, "--samples requires a single-device fold without oracle checks or frame output\n");
+    return 1;
+  }
   EF2_SPLIT = split;
   if (splitOne) say("one card short of room for the whole pairs: the row-split form on its one rank\n");
   if (mg::WORLD > 1) {
@@ -461,6 +466,8 @@ static int foldInput(const Opts& o, bool warm) {
   }
   if (profile) { prof::start(); }               // (--profile: the sampler's kernels, a second table - the A100 branch's 4714700)
   std::vector<float> coords = sample(dn, sampler, seed, &stepsRun);
+  std::vector<std::vector<float>> moreCoords;                      // (samples 1 ..: the same trunk, the sampler's seed + (k << 32))
+  for (int k = 1; k < NSAMP; ++k) moreCoords.push_back(sample(dn, sampler, seed + ((uint64_t)k << 32)));
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
   FRAME_HOOK = nullptr;
   if (!FRAMES_DIR.empty()) TAP().drain();
@@ -469,6 +476,8 @@ static int foldInput(const Opts& o, bool warm) {
   // (the sampler's gathered attention rows given back: a small buffer that alone held a 1 GB shared segment through
   // the sharded confidence head, which was 0.6 GB short at 16,549 tokens on 8 x 40 GB)
   if (split) mg::release({ "ef2.tok.oh" }, mg::FREE);
+  if (NSAMP > 1) say("sampler %.1f ms (%d steps x %d)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun, NSAMP);
+  else
   say("sampler %.1f ms (%d steps)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
   if (!M.has("f/confidence/pae")) {
     fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see dev/ef2.md)\n");
@@ -482,6 +491,8 @@ static int foldInput(const Opts& o, bool warm) {
   if (profile) { prof::start(); }
   float* xd = upload(coords.data(), (size_t)A * 3);
   Confidence conf;
+  int best = 0;
+  std::vector<std::vector<float>> sampleB;
   if (split) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
     unparkShareEf2(T, C, shareKept);
     conf = confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept);
@@ -490,12 +501,53 @@ static int foldInput(const Opts& o, bool warm) {
     mg::finish();
     mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
   } else {
-    if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
-    conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept);   // (z is read by nothing after)
+    if (NSAMP > 1 && EF2_Z16 && !z16Kept) {
+      fprintf(stderr, "--samples requires room for the trunk pair on the device\n");
+      lfExit(1);
+    }
+    // Only the last confidence call can overwrite the trunk pair. Scratch
+    // reuse can dirty the FP8 plane padding between calls at the same address.
+    bool chains = false;
+    if (NSAMP > 1) {
+      std::vector<int> asym(T);
+      CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * sizeof(int), cudaMemcpyDeviceToHost));
+      for (int t = 1; t < T; ++t) chains |= asym[t] != asym[0];
+    }
+    double bestScore = -1.;
+    for (int k = 0; k < NSAMP; ++k) {
+      if (k) {
+        CK(cudaMemcpy(xd, moreCoords[k - 1].data(), (size_t)A * 12, cudaMemcpyHostToDevice));
+        tri90::invalidateZeroPlane();
+      }
+      Confidence c = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, k + 1 == NSAMP, z16Kept);
+      double score = chains ? 0.8 * c.iptm + 0.2 * c.ptm : c.ptm;
+      if (NSAMP > 1) {
+        say("  sample %d: mean pLDDT %.2f  pTM %.4f  ipTM %.4f  ranking %.4f\n", k, 100 * c.meanPlddt, c.ptm, c.iptm, score);
+        sampleB.emplace_back(A);
+        for (int a = 0; a < A; ++a) sampleB.back()[a] = 100.f * c.plddtAtom[a];
+      }
+      if (!k || score > bestScore) {
+        bestScore = score;
+        best = k;
+        conf = std::move(c);
+      }
+    }
   }
   mem("confidence");
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(20); }
   say("confidence %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  if (NSAMP > 1) {
+    say("  best: sample %d\n", best);
+    for (int k = 0; k < NSAMP; ++k) {
+      std::string nm = out;
+      size_t dot = nm.rfind('.');
+      if (dot == std::string::npos || nm.find('/', dot) != std::string::npos) dot = nm.size();
+      nm.insert(dot, "_sample" + std::to_string(k));
+      try { writeStructure(o.dir, nm, k ? moreCoords[k - 1] : coords, sampleB[k], T); }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    }
+    if (best) coords = std::move(moreCoords[best - 1]);
+  }
   std::vector<float> bf(A);
   for (int a = 0; a < A; ++a) bf[a] = 100.f * conf.plddtAtom[a];
   say("mean pLDDT %.2f  pTM %.4f", 100 * conf.meanPlddt, conf.ptm);
@@ -513,6 +565,20 @@ static int foldInput(const Opts& o, bool warm) {
   return 0;
 }
 
+// --samples=N: N diffusion samples a fold (biohub's fold() takes num_diffusion_samples; the other group's benchmark of this
+// model draws five). Sample k is the sampler run again from the same trunk with seed + (k << 32) - sample 0 is the one
+// sample of before, bit for bit - each scored by the confidence head; the structure written is the best by 0.8 ipTM +
+// 0.2 pTM (pTM for one chain), the others beside it as <out>_sampleK.pdb. One after another: the denoiser is one sample wide
+static bool parseSamples(const char* arg, int& samples) {
+  char* end = nullptr;
+  long n = strtol(arg, &end, 10);
+  if (*end || n < 1 || n > 64) {
+    fprintf(stderr, "--samples=N takes 1 <= N <= 64\n");
+    return false;
+  }
+  samples = (int)n;
+  return true;
+}
 // --detach-output: on success the last line is "ef2: done" and stdout closes, so a caller reading it to
 // its end returns while the driver releases this process's device (0.14 s of exit; ef2/fold does)
 static bool DETACH = false;
@@ -576,7 +642,7 @@ static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]\n"); return 1; }
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
-  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false;
+  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0, samples = 1; bool defaults = false;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
@@ -597,6 +663,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
+    else if (!strncmp(argv[i], "--samples=", 10)) { if (!parseSamples(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
     else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (the bundle's when absent)
       passes = atoi(argv[i] + 9);
@@ -653,7 +720,7 @@ static int foldMain(int argc, char** argv) {
   warmLibs.t = warmCublas();
   auto tCtx = std::chrono::steady_clock::now();
   if (defaults && passes == 0) passes = RUN_DEFAULT_PASSES;
-  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes};
+  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes, samples};
   // The warm-up runs WHILE the weights go up (0.24 s for 2.9 GB, the GPU otherwise idle): its kernels
   // read a copy still arriving, so its answers are garbage, and everything derived from the weights
   // is forgotten after it. The warm fold needs only the shapes - it loads every kernel module and
@@ -727,6 +794,7 @@ static int foldMain(int argc, char** argv) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (!f.compare(0, 7, "--seed=")) j.seed = strtoull(f.c_str() + 7, nullptr, 10);
         else if (!f.compare(0, 8, "--steps=")) { j.sampler.steps = atoi(f.c_str() + 8); j.stepsGiven = true; }
+        else if (!f.compare(0, 10, "--samples=")) { if (!parseSamples(f.c_str() + 10, j.samples)) return 1; }
         else if (f == "--defaults") jobDefaults = true;
         else if (!f.compare(0, 9, "--passes=")) {
           jobPasses = true;
@@ -747,7 +815,7 @@ static int foldMain(int argc, char** argv) {
         }
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
-                          "--passes, --defaults, --msa-draw, the sampler's, --frames, --inputs-window, --profile); the rest are the server's, given "
+                          "--passes, --samples, --defaults, --msa-draw, the sampler's, --frames, --inputs-window, --profile); the rest are the server's, given "
                           "when it starts\n", f.c_str());
           return 1;
         }

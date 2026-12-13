@@ -365,7 +365,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   float* pooled16 = nullptr; float* paeL16 = nullptr;
   int pb = (int)dimOf("f/confidence/pae", 1);
   if (!zTrunk) {
-    if (!consume) { fprintf(stderr, "a parked bf16 trunk pair is read by the last confidence call only\n"); lfExit(1); }
+    if (!consume && !z16Kept) { fprintf(stderr, "a parked bf16 trunk pair is read by the last confidence call only\n"); lfExit(1); }
     using B16 = __nv_bfloat16;
     const int rb = (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * C * 4));   // token rows a chunk
     const size_t per = (size_t)rb * T;
@@ -374,12 +374,13 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     // pair, else in the parked pair's own pinned buffer once read (an f32 residual pinned of its own was 6.3 s of a
     // 2,964-token fold on 40 GB, 9 GB of pinning)
     const bool kept = z16Kept != nullptr;
-    B16* stack = kept ? z16Kept : dallocT<B16>(P * C);
+    // Earlier samples read the kept pair and write a separate stack.
+    B16* stack = kept && consume ? z16Kept : dallocT<B16>(P * C);
     float* zc = scratch<float>("cf.zc", per * C); float* xn = scratch<float>("cf.xn", per * C);
     float* prodc = scratch<float>("cf.prodc", per * C); B16* stage = scratch<B16>("cf.z16", per * C);
     for (size_t p0 = 0; p0 < P; p0 += per) {
       size_t n = std::min(per, P - p0);
-      const B16* src = stack + p0 * C;
+      const B16* src = (kept ? z16Kept : stack) + p0 * C;
       if (!kept) { CK(cudaMemcpyAsync(stage, reinterpret_cast<const B16*>(PARK_HOST) + p0 * C, n * C * 2, cudaMemcpyHostToDevice, STREAM)); src = stage; }
       if (C == 256) {
         confZNorm256K<<<(unsigned)((n + 7) / 8), 256, 0, STREAM>>>(
@@ -427,7 +428,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     }
     CK(cudaStreamSynchronize(STREAM));
     if (kept) CK(cudaFree(resid));              // (a kept pair is the caller's, freed with z)
-    else CK(cudaFree(stack));
+    if (stack != z16Kept) CK(cudaFree(stack));
     releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.residRows" });
   }
   float* z = !zTrunk ? nullptr : inPlace ? const_cast<float*>(zTrunk) : dalloc(P * C);

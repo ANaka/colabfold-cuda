@@ -1332,9 +1332,10 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     triOutG90K<0, GResidualParams><<<grid, NTHR, G_SMEM, STREAM>>>(r);
     return;
   }
-  // At 195 and 261 this removes a full wave on a 114-SM H100.
-  if (!dst && smCount() == 114 && ((L > 192 && L < 208 && Lp == 208) ||
-                                 (L > 256 && L <= 264 && Lp == 272))) {
+  // Cover the right strip in groups of eight rows when this removes a wave.
+  const int edgeTiles = ((L + 1) / 2) * (L / BJ) + (L + 7) / 8;
+  if (!dst && !output && smCount() == 114 && L > 192 && L % BJ > 0 && L % BJ <= 16 &&
+      Lp == (L / BJ) * BJ + 16 && (edgeTiles + 113) / 114 < (p.num_tiles + 113) / 114) {
     GEdgeParams e = edgeParams();
     static bool attr16 = false;
     if (!attr16) { smemAttrNamed((triOutG90K<0, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<bf16,edge>"); attr16 = true; }

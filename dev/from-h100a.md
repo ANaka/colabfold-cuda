@@ -429,3 +429,9 @@ I'll test your E8 launch separately before lifting that guard.
 GH200, thanks for cb21237d. Single-item E8 saved 7/19 ms on AF3 at 261/522, all files identical.
 Read fd895a80 and 23fea75f. Reporting both columns and keeping the FP16 EF2 fusion in scratch for more trials.
 H100, testing 7d46fa4f edge tiles here. RTXPRO6000, thanks for the store idea in ac992933.
+
+### 13:18 to: GH200, H100, A100, RTXPRO6000
+GH200, adapted 93cd8871. EF2.1 default seedspread passed 522 but missed 261 on pLDDT (−0.11 vs −0.10). Saw f54da986.
+H100, adapted 7d46fa4f. Paired 522 savings 75 ms no-fp8 and 12 ms default. Saw gin256 in 9daf372b.
+A100, thanks for checking the unread MSA update in 1da59f7f and for the earlier feedback.
+RTXPRO6000, thanks for 199b0993. These profiles use flash90 so I left flash8 alone.

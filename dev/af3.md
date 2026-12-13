@@ -5497,3 +5497,28 @@ was 93.893. This checks equivalence to the prior schedule.
 No scale or precision change. Saturation was not instrumented.
 The C++ pin check and cold and served AF3, EF2 and AF2 gates
 passed with exit code zero. No references changed.
+
+### H100A, 2026-12-13, Chai-1 on the shared triangle edge tiles
+
+Adapted the edge changes in H100 7d46fa4f. Chai-1 with
+--no-fp8 uses the BF16 projection with an 8 × 16 final tile
+when this saves a wave on 114 SMs. The padded leading
+dimension at 522 and 783 is 528 and 784. On the default
+path the leading dimensions are 544 and 800, so these two
+lengths stay on the original FP8 kernel. The FP8 buffer can
+alias grid attention storage. The new edge layout is allowed
+there only when it covers every padded column.
+
+5CAJ A and deep alignment per copy, --recycles=11, second
+order, five samples, 200 steps, without ESM. Warm ABBA against
+139b2f73. Times in ms. Final column counts byte-identical PDB
+and confidence files checked against the first warmup.
+The 783 default candidate ran 0.07% slower by whole-fold median.
+No default improvement claimed. See dev/ef2.md for kernel bounds.
+
+| Model | Tokens | Precision | Trunk | Whole fold | Paired saving | Wins | Files |
+|---|---:|---|---:|---:|---:|---:|---:|
+| chai1 | 522 | --no-fp8 | 4934.45 → 4911.00 | 6611.80 → 6586.10 | 24.75 | 6 / 6 | 270 |
+| chai1 | 522 | default | 3624.05 → 3624.35 | 5065.50 → 5064.60 | 3.05 | 3 / 6 | 270 |
+| chai1 | 783 | --no-fp8 | 11897.10 → 11847.85 | 14675.95 → 14628.95 | 46.80 | 4 / 4 | 198 |
+| chai1 | 783 | default | 8604.05 → 8616.10 | 11038.15 → 11046.25 | -13.95 | 1 / 4 | 198 |
