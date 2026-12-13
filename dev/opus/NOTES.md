@@ -92,3 +92,8 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   every sample's clash/disorder scoring at the diffusion's end (AF3_SCORE_EARLY, not kept): neutral at -O2, worse at -O0
   (five 17-thread DSSP passes at once).
 - dev host -O0 inflates host time ~45 ms a fold: compare trunk/diffusion phases on -O0 builds, totals only at -O2.
+- **One-wave tiles for the diffusion's 768-wide GEMMs at 1,305 rows** (kept; all exact, pLDDT 95.38):
+  out projection f16CtK 192-row tiles (7 x 12 = 84 CTAs) -> 152 rows (9 x 12 = 108; new wgmma m64n152k16, one TMA box
+  up to 160 rows): diffusion -6 / -3.5 ms (AF3_OUT152=0 off). Down projection cuBLAS 128x80 -> f16CtK<1,152,6>: -2.5..-6 ms
+  (AF3_DOWN152=0 off). QKV+gate (N 3,072) cuBLAS 192x192 (84 tiles) -> f16CtK<3,192,4> (16 x 7 = 112): -3.4 ms both runs
+  (AF3_QKV_HAND=0 off; <4,152,4> 108 CTAs: +3 ms). Diffusion now ~533 ms.

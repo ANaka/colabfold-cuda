@@ -1632,6 +1632,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             qDone = true;
           }
         }
+        if constexpr (std::is_same_v<T, half>) {
+          // (opus-55-opt-h100: one wave on the hand kernel - AF3_QKV_HAND=3: 192-wide weight tiles x 192 rows, 16 x 7 = 112
+          // CTAs; 4: 256 x 152, 12 x 9 = 108; 0: cuBLAS's 192x192, 84 tiles)
+          static const int qkvHand = getenv("AF3_QKV_HAND") ? atoi(getenv("AF3_QKV_HAND")) : 3;
+          if (!qDone && qkvHand && hopperKernels() && grows > 1216 && grows <= 1368 && C == 768 && Wd == 768) {
+            if (qkvHand == 3) dgemm90::launchF16Ct<3, 192, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            else dgemm90::launchF16Ct<4, 152, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            qDone = true;
+          }
+        }
         if (!qDone) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
       }
     }
@@ -1853,6 +1863,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             ctln90::run(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), krows, I, at(act, C), at(z + C, ldr), ldr,
                         last ? nullptr : at(gN, ldn), last ? nullptr : at(gN + C, ldn), ldn, last ? nullptr : at(x, C), n);
             dDone = prevFused = true;
+          }
+        }
+        if constexpr (std::is_same_v<T, half>) {
+          // (opus-55-opt-h100) the down projection on the hand f16 kernel at 152-row tiles: 9 x 12 = 108 CTAs, one wave
+          // (cuBLAS's 128x80 tiles: 11 x 10 = 110). AF3_DOWN152=0: cuBLAS
+          static const int down152 = getenv("AF3_DOWN152") ? atoi(getenv("AF3_DOWN152")) : 6;
+          if (!dDone && down152 && hopperKernels() && grows > 1216 && grows <= 1368 && C == 768 && I % 64 == 0) {
+            if (down152 == 6) dgemm90::launchF16Ct<1, 152, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            else dgemm90::launchF16Ct<1, 152, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            dDone = true;
           }
         }
         if (!dDone) linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
