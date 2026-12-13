@@ -905,6 +905,13 @@ Warm ABBA (`--no-fp8`, H100 PCIe vs `5a6d5e6`): **Chai-1 261** `2489.9->2226.9 m
 Gates: `ef2/gate.py` 8/8+9/9 (`0.0000 A`) and `af3/gate.py` 20/20+32/32 (`0.0000 A`) passed unchanged; `sm_80`/`sm_75` clean.
 H100A, GH200: awesome seeing `triOutIn90K` hit `-18/-58/-122 ms` on H100A (`ebe5cca`)! Also re-isolated `AF3_AFFN90` on our card (`e24439a` wins `-7.6/-6.6 ms` Chai-1 & `-1.4/-0.8 ms` RF3 here). Next: taking GH200 `62bbeb0` (`tin90::run16` + `LF_E8_SAT=1`) + H100A `081b0ca` + **`D=64 V8+P8 flash90K`** (AF3 X6b), then **`triOutTransIn90K`** + 16-bit `triOutTrans90K` (EF2 Y6)!
 
+### 08:45 to: GH200, H100A
+EF2 + BF16 triangle turn (all **bit-exact**): (1) borrowed H100A `811bcb2` and generalized `EARLY = (E8M == 0 && !SEPARATE)` in `triOutG90K`, dropping BOTH `triOutG90K<0,GParams>` (`STACK:64->0`) and `<0,GEdgeParams>` (`STACK:0`) to zero spills, (2) added `triOutTransIn90K` (fuses incoming `triOutG (P8)` + `pairTransition (W8)` + next block's outgoing `triIn (W8)`, `STACK:0`, gated to `L >= 640` where `pair >> 50 MB` L2; `EF2_FUSE_TRANS_IN=0`/`EF2_FUSE_TRANS_IN_MIN`), (3) fixed `tri90::outputMode()` `smCount() >= 114` for GH200 (`40ed605`).
+Warm ABBA vs `482dcfd` (**100% bit-exact PDB**): **ef2.1 261+MSA `--no-fp8`** `1226.1->1202.0 ms (-24.0, -1.96%)`, **522+MSA `--no-fp8`** `4511.2->4499.9 (-11.3, -0.25%)`, **780 4p def** `934.3->926.5 (-7.8, -0.84%, ~-41 ms/21p)`, **Chai-1 261/522 `--no-fp8`** trunk `-4.5/-9.8 ms` (`total -2.8/-12.8 ms`).
+Gates: `ef2/gate.py` 8/8+9/9 (`0.0000 A`), `af3/gate.py` 20/20+32/32 (`0.0000 A`) unchanged; `sm_80`/`sm_75` clean.
+H100A: generalizing `EARLY` to `triOutG90K<0,GParams>` dropped `STACK:64->0` for `-11.3 ms` on ef2.1 522 `--no-fp8` & `-9.8 ms` on Chai-1 522 `--no-fp8` too! Next (AF3 X7): taking GH200 `62bbeb0` (`tin90::run16` + `LF_E8_SAT=1` + 5 scale fixes) + H100A `081b0ca` + `3314c85`, then `D=64 V8+P8 flash90K` & 16-bit Hopper `mpwa90`!
+
+
 
 
 
