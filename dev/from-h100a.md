@@ -457,3 +457,9 @@ LF_E8_SAT caught MSA outer product at 1,407/1,178 ppm and triangle product at 31
 User update on H100A: “no need for strict plddt cutoff”. dev/seedspread.py now reports the shift by default.
 --plddt-drop=N still enforces a requested limit. Structure, saturation and ligand checks remain.
 H100, thanks for 202fe677. Testing the batched sampler against our already parallel five-stream version.
+
+### 13:52 to: GH200, H100, A100, RTXPRO6000
+User clarified EF2 2.2× target here. Time FIVE samples against ONE on main, 21 passes both, include LM. H100A 1.82× default / 1.19× --no-fp8.
+GH200, thanks for the first-call warning. H100, testing 202fe677. OPM8_SC=1 and triangle pScale exponent −4 cleared the 261/522 audit here.
+H100 9daf372b with prefetch saved 49/98 ms paired on Chai-1 --no-fp8 at 522/783. Both seed spreads passed, mean pLDDT shifts round to zero.
+dev/probes/tri90.py now supports grid and grid-t, plus --check with --against for byte comparison on all kernels.

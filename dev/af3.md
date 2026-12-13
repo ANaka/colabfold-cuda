@@ -5522,3 +5522,47 @@ No default improvement claimed. See dev/ef2.md for kernel bounds.
 | chai1 | 522 | default | 3624.05 → 3624.35 | 5065.50 → 5064.60 | 3.05 | 3 / 6 | 270 |
 | chai1 | 783 | --no-fp8 | 11897.10 → 11847.85 | 14675.95 → 14628.95 | 46.80 | 4 / 4 | 198 |
 | chai1 | 783 | default | 8604.05 → 8616.10 | 11038.15 → 11046.25 | -13.95 | 1 / 4 | 198 |
+
+### H100 PCIe, Chai-1 grid projection in 16-bit arithmetic
+
+Adapted the Hopper path from H100 9daf372b. At 140,000 or more
+pair rows, keep the 256-channel pair normalization on chip for both
+the projection and head bias. Gather the transposed input in the
+same kernel. The FP8 gate layout requires the FP8 path.
+
+The 1,024-column probe reads 512 bytes and writes 2,056 bytes per
+row. At 1.949 TB/s read and 1.986 TB/s write, the cold memory
+floor is 354 / 796 µs for 522 / 783 tokens. Tensor work at 371.6
+TMAC/s takes at least 204 / 460 µs, L2 traffic 82 / 185 µs and
+launch 2.07 µs. Prefetching the next two fragments during reduction
+gave 1,244 / 1,226 / 1,242 µs with unroll 1 / 2 / 4 on 783 normal
+rows. All three used 168 registers without spills. Kept unroll 2.
+
+| Tokens | Layout | Before prefetch (µs) | After (µs) | Times memory floor |
+|---:|---|---:|---:|---:|
+| 522 | normal | 532.96 | 525.73 | 1.49× |
+| 522 | transposed | 564.70 | 562.19 | 1.59× |
+| 783 | normal | 1272.80 | 1230.27 | 1.55× |
+| 783 | transposed | 1291.98 | 1266.84 | 1.59× |
+
+Warm server comparison against the previous split projection on
+5CAJ A with its MSA repeated twice or three times. Eleven passes,
+second order, five samples, 200 steps, ESM excluded. Dropped the
+first ABBA round at each length and precision. Times in ms. Wins
+count positive whole-fold differences within matched pairs.
+The 16-bit fusion changes rounding. Against main c55cb2a7, all five
+samples for each of 12 seeds passed the seed-spread test as a group
+at 261 and 522 (p = 0.438 and 0.503, per-chain p = 0.457 at 522).
+The mean pLDDT change rounded to zero at both lengths.
+
+| Tokens | Precision | Trunk | Whole fold | Paired saving | Wins |
+|---:|---|---:|---:|---:|---:|
+| 522 | --no-fp8 | 4915.80 → 4869.65 | 6593.35 → 6544.15 | 49.45 | 6 / 6 |
+| 783 | --no-fp8 | 11854.15 → 11762.55 | 14632.55 → 14535.75 | 98.45 | 4 / 4 |
+| 522 | default | 3610.70 → 3611.10 | 5047.25 → 5049.25 | 0.75 | 3 / 6 |
+| 783 | default | 8603.85 → 8608.35 | 11042.30 → 11039.85 | 1.45 | 3 / 4 |
+
+The default path stayed byte-identical across arms for the PDB and
+confidence files. No default speedup claimed. With LF_E8_SAT=1 on
+an instrumented build, no audited FP8 operand ran with --no-fp8 at
+261 or 522. The AF3 gate and C++ pin check passed.

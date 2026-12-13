@@ -8,19 +8,27 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
 1. Edit a device function in the production header. Leave the baseline
    committed. Use `input` for the BF16 triangle projection, `input8`
    for the split FP8 projection or `fusion` for FP16 output plus transition.
+   For Chai-1 FP16 grid projections use `grid` for rows or `grid-t` for
+   columns. Both variants require the reference to contain gin256F16K.
 2. Run the comparison on an idle GPU. With a busy GPU, compile first
    using the second command and run the first when the card is free.
 
 ```sh
 python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
 python3 dev/probes/tri90.py fusion --against HEAD --build-only
+python3 dev/probes/tri90.py grid-t --against HEAD --lengths 512 522 --check
 ```
 
 3. Read the reference time first, then the candidate time and their
    ratio. Above 1 means faster. Check register spills in the build
    output. Repeat a comparison before trusting a small difference.
    An unchanged input kernel at 522 measured 0.999× against itself.
-4. Keep building and measuring just the changed specialization until
+4. For a change intended to be exact, add `--check`. After timing it
+   compares all output bytes from a fresh launch of each module with
+   identical synthetic inputs. A mismatch reports the output index and
+   byte offset and exits with status 1. This requires extra GPU memory
+   for one output snapshot. The grid outputs are bias then projection.
+5. Keep building and measuring just the changed specialization until
    it merits a whole-fold test. Confirm with real inputs at the protocol
    settings and check outputs and gates before shipping.
 

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include "params.h"
@@ -78,12 +79,14 @@ struct Kernel {
 };
 
 int main(int argc, char** argv) {
-  if (argc != 4 && argc != 5) return 2;
+  const bool compare = argc == 6 && std::string(argv[5]) == "--check";
+  if (argc != 4 && argc != 5 && !compare) return 2;
   const std::string name = argv[1];
   const int n = std::atoi(argv[2]);
+  const bool grid = name == "grid" || name == "grid-t";
   const bool fusion = name == "fusion", fp8 = name == "input8";
-  if (n < 193 || n > 1400 || !(n % 16)) {
-    std::fprintf(stderr, "Use a padded square input of 193-1400 tokens, not divisible by 16\n");
+  if (n < 193 || n > 1400 || (!grid && !(n % 16))) {
+    std::fprintf(stderr, "Use 193-1400 tokens and padded lengths for triangle kernels\n");
     return 2;
   }
   CK(cuInit(0));
@@ -108,8 +111,8 @@ int main(int argc, char** argv) {
   const int full = (fusion || fp8 ? rows : int(np / 2)) * ((n + 63) / 64);
   const int body = (fusion || fp8 ? rows : edgeRows * 4) * (n / 64);
   auto waves = [&](int tiles) { return (tiles + sms - 1) / sms; };
-  const bool edge = n % 64 <= 16 && (!fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
-  const int tiles = edge ? body + edgeRows : full;
+  const bool edge = !grid && n % 64 <= 16 && (!fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
+  const int tiles = grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
   const size_t pairBytes = size_t(L) * L * 512;
   CUdeviceptr z = buffer(pairBytes, 0x3f00);
   CUdeviceptr gamma = buffer(1024, 0), beta = buffer(1024, 0);
@@ -127,8 +130,38 @@ int main(int argc, char** argv) {
     p.tm_z = tiled(z, bf, {256,L,L}, {64,64,2}, CU_TENSOR_MAP_SWIZZLE_128B, true);
   };
   CUdeviceptr original = 0;
+  struct Output { CUdeviceptr ptr; size_t bytes; };
+  std::vector<Output> outputs;
+  auto output = [&](size_t bytes) {
+    outputs.push_back({buffer(bytes, 0), bytes});
+    return outputs.back().ptr;
+  };
+  void* param = fusion ? static_cast<void*>(&f) : static_cast<void*>(&a);
+  int size = fusion ? sizeof(f) : sizeof(a);
+#ifdef GRID_PROBE
+  Q16Params g{};
+  if (grid) {
+    constexpr unsigned nq = 1024;
+    g.n = n;
+    g.heads = 4;
+    g.stride = (n+7)/8*8;
+    g.rows = g.wRows = size_t(n)*n;
+    g.tiles = tiles;
+    g.tr = g.swap = name == "grid-t";
+    g.gate0 = 3*nq/4;
+    g.pair = reinterpret_cast<const uint16_t*>(z);
+    g.gamma = reinterpret_cast<const float*>(gamma);
+    g.beta = g.qb = reinterpret_cast<const float*>(beta);
+    g.bias = reinterpret_cast<uint16_t*>(output(g.heads*n*g.stride*2));
+    g.tm_o = tiled(output(g.rows*nq*2), hf, {nq,g.rows,1}, {64,64,1});
+    g.tm_w = tiled(buffer((nq+64)*512,0x2400), hf, {256,nq+64,1}, {64,64,1});
+    param = &g;
+    size = sizeof(g);
+  } else
+#endif
   if (fusion) {
     setup(f);
+    outputs.push_back({z, pairBytes});
     original = buffer(pairBytes, 0x3f00);
     CUdeviceptr x = buffer(size_t(np)*np*512, 0x3f00);
     f.tm_x = tiled(x, bf, {np,np,256}, {64,1,64});
@@ -144,7 +177,7 @@ int main(int argc, char** argv) {
   } else {
     setup(a);
     auto type = fp8 ? u8 : bf;
-    CUdeviceptr ab = buffer(size_t(np)*np*512*(fp8 ? 1 : 2), 0);
+    CUdeviceptr ab = output(size_t(np)*np*512*(fp8 ? 1 : 2));
     CUdeviceptr w = buffer(256*1024*(fp8 ? 1 : 2), fp8 ? 0x2020 : 0x2400);
     a.tm_t2 = tiled(z, bf, {256,L,L}, {64,16,8}, CU_TENSOR_MAP_SWIZZLE_128B, true);
     a.tm_ab = tiled(ab, type, {np,np,512}, {64,1,64},
@@ -155,20 +188,22 @@ int main(int argc, char** argv) {
     a.beta = reinterpret_cast<float*>(beta);
     a.inv = 1.f / 16.f;
   }
-  void* args[] = {fusion ? static_cast<void*>(&f) : static_cast<void*>(&a)};
+  void* args[] = {param};
   std::vector<Kernel> kernels;
-  for (int i = 3; i < argc; ++i) kernels.emplace_back(argv[i], fusion ? sizeof(f) : sizeof(a));
+  for (int i = 3; i < argc - compare; ++i) kernels.emplace_back(argv[i], size);
   CUevent start, stop;
   CK(cuEventCreate(&start, 0));
   CK(cuEventCreate(&stop, 0));
+  auto launch = [&](Kernel& k) {
+    CK(cuLaunchKernel(k.fn, std::min(tiles,sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
+  };
   constexpr int reps = 8;
   for (int r = 0; r <= 10; ++r) {
     for (size_t idx = 0; idx < kernels.size(); ++idx) {
       auto& k = kernels[r % 2 ? idx : kernels.size() - 1 - idx];
       if (fusion) CK(cuMemcpyDtoD(z, original, pairBytes));
       CK(cuEventRecord(start, nullptr));
-      for (int j = 0; j < reps; ++j)
-        CK(cuLaunchKernel(k.fn, std::min(tiles,sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
+      for (int j = 0; j < reps; ++j) launch(k);
       CK(cuEventRecord(stop, nullptr));
       CK(cuEventSynchronize(stop));
       float ms;
@@ -179,14 +214,50 @@ int main(int argc, char** argv) {
   std::printf("%s n=%d tiles=%d edge=%d", name.c_str(), n, tiles, edge);
   // H100 PCIe calibration in dev/ef2.md. Minimum useful HBM traffic,
   // full tiles for tensor work and one weight read per tile from L2.
-  const double tensor = double(tiles) * 128 * (fusion ? 14 : 4) * 256 * 256 /
+  const double tensor = double(tiles) * (grid ? 256 * 1088 * 256 : 128 * (fusion ? 14 : 4) * 256 * 256) /
                         (fp8 ? 703.3e6 : 371.6e6);
-  const int reads = fusion ? 2 : 1, writes = fusion || fp8 ? 1 : 2;
+  const int reads = fusion ? 2 : 1;
+  const double writes = grid ? 1028. / 256 : fusion || fp8 ? 1 : 2;
   const double hbm = pairBytes * (reads / 1.949e6 + writes / 1.986e6);
-  const double weightBytes = (fusion ? 1792 : fp8 ? 256 : 512) * 1024.;
+  const double weightBytes = (grid ? 544 : fusion ? 1792 : fp8 ? 256 : 512) * 1024.;
   const double l2 = (tiles * weightBytes + reads * pairBytes) / (78000. * 114);
   const double floor = std::max({tensor, hbm, l2, 2.07});
   std::printf("  floors(us) tensor=%.1f HBM=%.1f L2=%.1f launch=2.07", tensor, hbm, l2);
+  if (compare) {
+    // One untimed invocation per module from the same initial state.
+    // Keep a device snapshot and compare on the CPU in bounded chunks.
+    auto once = [&](Kernel& k) {
+      if (fusion) CK(cuMemcpyDtoD(z, original, pairBytes));
+      else for (auto out : outputs) CK(cuMemsetD8(out.ptr, 0, out.bytes));
+      launch(k);
+      CK(cuCtxSynchronize());
+    };
+    once(kernels[0]);
+    std::vector<CUdeviceptr> refs;
+    for (auto out : outputs) {
+      CUdeviceptr snapshot;
+      CK(cuMemAlloc(&snapshot, out.bytes));
+      CK(cuMemcpyDtoD(snapshot, out.ptr, out.bytes));
+      refs.push_back(snapshot);
+    }
+    once(kernels[1]);
+    std::vector<unsigned char> a(1 << 20), b(a.size());
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      auto out = outputs[i];
+      for (size_t pos = 0; pos < out.bytes; pos += a.size()) {
+        size_t bytes = std::min(a.size(), out.bytes - pos);
+        CK(cuMemcpyDtoH(a.data(), refs[i] + pos, bytes));
+        CK(cuMemcpyDtoH(b.data(), out.ptr + pos, bytes));
+        auto diff = std::mismatch(a.begin(), a.begin() + bytes, b.begin());
+        if (diff.first != a.begin() + bytes) {
+          std::fprintf(stderr, " output %zu differs at byte %zu\n", i, pos + (diff.first - a.begin()));
+          return 1;
+        }
+      }
+      CK(cuMemFree(refs[i]));
+    }
+    std::printf(" byte-identical");
+  }
   float base = 0;
   for (auto& k : kernels) {
     std::sort(k.times.begin(), k.times.end());

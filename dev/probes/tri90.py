@@ -3,9 +3,10 @@
 
 python3 dev/probes/tri90.py input --lengths 261 522 783
 python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
+python3 dev/probes/tri90.py grid-t --against HEAD --lengths 512 522 --check
 Pass --build-only to compile on a busy card. With --against, the first
 timing is the reference and the second is the candidate. Synthetic data,
-fixed specialization, no host dispatch or accuracy checks. Use whole folds
+fixed specialization, no host dispatch. Use --check to compare output bytes and whole folds
 for acceptance. See tri90.cpp for the layouts.
 """
 import argparse
@@ -19,6 +20,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = {
+    'grid': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
+    'grid-t': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
     'input': ('triIn90K<false,false,false,false,false,false,InEdgeParams>', 'InEdgeParams', 'smemOf<false>()'),
     'input8': ('triIn90W8K<false,false,InEdgeParams,true>', 'InEdgeParams', 'smemW8<false>()'),
     'fusion': ('triOutTrans90F16K<FEdgeParams>', 'FEdgeParams', 'F16_SMEM'),
@@ -28,7 +31,7 @@ TARGETS = {
 def sources(root, target):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
-        path = 'ef2/src/' + name + '.cuh'
+        path = ('af3/src/' if name == 'gin256' else 'ef2/src/') + name + '.cuh'
         if isinstance(root, Path):
             return (root / path).read_text()
         return subprocess.check_output(['git', 'show', root + ':' + path], cwd=ROOT, text=True)
@@ -56,6 +59,11 @@ def sources(root, target):
         body += section(pair, 'constexpr int G_SLOT =', 'struct GResidualParams')
         body += struct(pair, 'FParams')
         body += section(fusion, 'struct FEdgeParams ', 'inline bool triOutTrans16(')
+    if target.startswith('grid'):
+        body += section(pair, 'constexpr int TI =', 'template <bool ZB, bool W8 = false')
+        gin = read('gin256')
+        body += section(gin, 'constexpr int Q16_BM', 'inline bool gridIn256F16(')
+        abi += '#define GRID_PROBE 1\n' + struct(gin, 'Q16Params').replace('__nv_bfloat16', 'uint16_t').replace('half*', 'uint16_t*')
     kernel, param, smem = TARGETS[target]
     body += f'\ntemplate __global__ void {kernel}(const __grid_constant__ {param});\n'
     body += f'extern "C" __device__ __constant__ int config[] = {{NTHR, {smem}, sizeof({param})}};\n}}\n'
@@ -86,15 +94,22 @@ def main():
     parser.add_argument('--against', help='reference worktree or git revision from this repository')
     parser.add_argument('--lengths', nargs='+', type=int, default=[522])
     parser.add_argument('--build-only', action='store_true')
+    parser.add_argument('--check', action='store_true', help='compare synthetic output bytes after timing')
     args = parser.parse_args()
-    if any(n < 193 or n > 1400 or n % 16 == 0 for n in args.lengths):
-        parser.error("Choose padded lengths between 193 and 1400, excluding multiples of 16")
+    if args.check and (not args.against or args.build_only):
+        parser.error('--check requires --against and an actual run')
+    if any(not 193 <= n <= 1400 for n in args.lengths):
+        parser.error("Choose lengths between 193 and 1400")
+    if not args.kernel.startswith('grid') and any(n % 16 == 0 for n in args.lengths):
+        parser.error("Choose padded triangle lengths, excluding multiples of 16")
     cache = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'localfold/tri90'
     cache.mkdir(parents=True, exist_ok=True)
     nvcc = Path(shutil.which('nvcc') or '/usr/local/cuda/bin/nvcc').resolve()
     inc = nvcc.parents[1] / 'include'
     toolchain = subprocess.check_output([nvcc, '--version']).decode().splitlines()[-1]
     flags = [str(nvcc), '-std=c++17', '-arch=sm_90a', '--cubin', '-diag-suppress=177', '-Xptxas=-v']
+    if args.kernel.startswith('grid'):
+        flags.append('--use_fast_math')
     modules = []
     schema = None
     ref = args.against
@@ -121,7 +136,7 @@ def main():
     exe = cached(cache, '// ' + toolchain + '\n' + host,
                  ['g++', '-std=c++17', '-O2', '-I' + str(inc), '-Wl,--no-as-needed', '-lcuda'], '')
     for length in args.lengths:
-        subprocess.run([exe, args.kernel, str(length), *modules], check=True)
+        subprocess.run([exe, args.kernel, str(length), *modules, *(['--check'] if args.check else [])], check=True)
 
 
 if __name__ == '__main__':
