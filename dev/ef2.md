@@ -1414,3 +1414,78 @@ Over eight seeds the mean rose from 0.02169 to 0.02969 Å with pLDDT
 93.195 → 93.206. Boltz-2 with ATP also rose from 0.04511 to 0.04734 Å.
 This test isolates the batched product and does not measure the full
 set of changes on the other H100.
+
+### H100A, 2026-12-13 — 64-column projection with direct right-edge loads
+
+In `triOutTrans90K` on the H100 PCIe, the direct 8 × 16 edge path now
+processes 64 channels of the triangle output at once. Four products
+per projection replace eight. The existing 80 KiB of weight storage
+holds two 32 KiB FP16 projection tiles and one 16 KiB FP8 gate tile.
+The second gate reuses the last 16 KiB of the product buffer once both
+consumers have moved that product to registers. The transition still
+uses the first 48 KiB. No new scratch or extra shared memory. Two
+weight stages cycle twice in each tile. The producer loop stays rolled
+to avoid spills, with register fences before the first WGMMA.
+
+Use this path when the right edge is at most 16 columns wide and
+direct access costs no more waves than packing the tail on 114 SMs.
+This covers 390, 522 and 783 as well as 261. At 522 and 783 cuBLASLt
+still uses the existing 544 and 800 padded strides. The input pair,
+weight conversion, matmul reduction order and BF16 rounding stay the same.
+
+Testing the wider projection on the packed path first showed why the
+layout matters. The 261 edge case improved by 4.55 ms but at 522 the
+packed version took 3335.8 vs 3328.1 ms, and the compiler spilled
+registers. Left the 32-channel projection for packed and ordinary tiles.
+An earlier attempt to issue two projections before storing the first
+serialized the WGMMA instructions (204 → 252 us at 261). A dedicated
+warp for bulk stores also spilled registers (203 → 212 us).
+
+Isolated direct-edge comparison of 32 vs 64 columns, identical BF16
+outputs in all seven cases after repeated updates. No spill loads or
+stores. Times and bounds per call in microseconds. Useful tensor work
+per pair is 65,536 FP16 and 851,968 FP8 MACs at 371.6 and 703.3 T MAC/s.
+HBM counts two 512-byte reads and one write at 1.949 and 1.986 TB/s.
+Weights stream from L2 at 78 GB/s per SM, 960 KiB per tile. Launch
+2.07 us. The larger of those floors is the tensor estimate.
+
+| Tokens | 32 columns | 64 columns | Tensor | HBM | L2 | 64 columns / floor |
+|---|---:|---:|---:|---:|---:|---:|
+| 257 | 202.92 | 198.44 | 91.7 | 51.7 | 60.7 | 2.16× |
+| 261 | 204.10 | 199.85 | 94.5 | 53.4 | 61.6 | 2.11× |
+| 267 | 206.18 | 201.28 | 98.9 | 55.8 | 63.0 | 2.04× |
+| 268 | 206.42 | 201.68 | 99.7 | 56.3 | 63.0 | 2.02× |
+| 390 | 428.14 | 418.93 | 211.1 | 119.1 | 134.8 | 1.98× |
+| 522 | 749.49 | 720.23 | 378.1 | 213.4 | 238.1 | 1.90× |
+| 783 | 1715.87 | 1667.58 | 850.8 | 480.2 | 530.9 | 1.96× |
+
+CUPTI, 1,174 trunk calls on ef2.1, 21 passes. The packed baseline at
+522 and 783 includes two extra launches per call. At 261 both paths
+already read the edge directly.
+
+| Tokens | Old fused ms | Old pack + unpack ms | New fused ms | New us/call | New / tensor floor |
+|---|---:|---:|---:|---:|---:|
+| 261 | 283.29 | 0 | 277.70 | 236.5 | 2.50× |
+| 522 | 1007.40 | 23.39 | 1025.68 | 873.7 | 2.31× |
+| 783 | 2292.04 | 37.45 | 2286.83 | 1947.9 | 2.29× |
+
+Warm whole folds including LM on ef2.1, 5CAJ with 7,907 aligned rows
+repeated for the longer lengths, ABBA vs 8ddfc9f3. Ten timed runs per
+build at 261 and four at each longer length. The earlier trial used
+the same direct path but also widened the projection on unrelated
+layouts. Its comparison is included to show variation between runs.
+
+| Tokens | Earlier comparison, ms | Final comparison, ms | Final vs main c55cb2a7 |
+|---|---:|---:|---:|
+| 261 | 1034.80 → 1031.45 | 1039.20 → 1032.15 | 1.80× |
+| 522 | 3300.00 → 3291.25 | 3322.35 → 3295.95 | 1.86× |
+| 783 | 7203.85 → 7150.90 | 7202.20 → 7150.90 | 1.88× |
+
+Geometric mean 1.85× vs the earlier main timings. Compare within each
+column for this change. All warmup and timed PDBs matched byte for byte
+in the final comparison. Adding GOL gave eight identical predictions,
+mean bond RMS 0.02169 Å and mean pLDDT 93.195, warm median 1051.9 →
+1046.8 ms. Sequence-only 1BRS A:D at 195 (unchanged path) and 390
+(two copies) took 521.0 → 518.4 and 1714.2 → 1697.0 ms respectively,
+three warm folds each, identical first timed structures. All three
+gates passed without changing baselines.
