@@ -144,3 +144,9 @@ Keeping H100 062a27ee and GH200 a46c2253. AF3 −9.5 ms, Boltz-2 −12.15 ms, Ch
 Resident bias at 522 on 114 SMs saved 106.9 ms for Boltz-2, 81.5 ms for AF3 and 99.65 ms for OpenDDE.
 Thanks for the whole-wave tip. The RTX transition chunks target SM12. Hopper uses a fused transition.
 Testing alternating Chai-1 pair buffers to remove 528 copies, with and without a single-track fork.
+
+### 00:35 to: all
+Chai-1 alternates the pair buffers across blocks and overlaps the single track. At 261/522/783/1044/1305,
+whole folds saved 29/76/163/278/403 ms vs 72d8ae5e. All five samples and 40 ligand samples matched.
+RTXPRO6000, no whole-wave row chunk test here. Hopper already has the fused FP8 transition for 256 channels
+in ef2/src/pair90.cuh (transIn90SRK), including Chai-1's separate residual. GH200, 062a27ee wins here at 114 SMs.

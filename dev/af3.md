@@ -3448,3 +3448,46 @@ one HBM pass for Q/K/V and output needs 107.4 us and a launch 2.07 us.
 That puts the call at up to 4.76× the largest of these lower bounds.
 The L2 estimate assumes reuse across query tiles. Any HBM rereads
 raise the floor. At 783 the grid uses 104 SMs (13 × 8).
+
+### H100A, 2026-12-13, alternate the Chai-1 trunk pair buffers
+
+Chai-1's five pair updates and single track all read the same block
+input. The previous loop copied that input to par.base each block.
+For the unsharded Hopper BF16 path with room for a whole triangle,
+alternate the roles of the two existing buffers. The first triangle
+reads its residual from the input and writes its result into the other
+buffer. Each remaining update reads the input and adds into the result
+in the original order. An even number of blocks returns the result to
+the original allocation. A final odd block uses the existing path.
+
+Schedule the single track's pair logits before the updates. Its remaining
+work can then run alongside the current block in captured passes. Reuse
+the existing stream, scratch limits and events. Join before overwriting
+the logits or leaving the loop. Eager passes keep the work on one stream.
+
+No new device kernel. The removed copy moved 2 × n² × 256 BF16 elements
+per block. At 48 blocks × 11 passes, estimates at 1.949 TB/s follow.
+The 2.07 us launch floor is below the transfer time at each length.
+Cache hits and concurrent work can reduce observed time on the fold.
+
+| Tokens | Read + write GB | HBM ms | Fold ms saved by buffers alone | Fold ms saved with scheduling |
+|---|---:|---:|---:|---:|
+| 261 | 36.83 | 18.90 | 14.15 | 29.25 |
+| 522 | 147.32 | 75.59 | 75.95 | 75.90 |
+| 783 | 331.48 | 170.08 | 162.70 | 162.50 |
+
+See dev/goals/h100a.md for the aligned 5CAJ timings against 72d8ae5e
+and main. The single track overlaps profitably at 261 and is level
+at 522 and 783. Chai-1 second order, 11 passes, 200 steps, five
+samples, excluding ESM-2 throughout. With GOL on 5CAJ, 1888.9 →
+1867.0 → 1861.7 ms, all five samples for each of eight seeds matched
+byte for byte. Mean bond error 0.03195 Å, mean pLDDT 94.46 in both
+the baseline and combined runs. On 1BRS A:D without an alignment,
+three timed folds after warmup, 195 tokens 987.5 → 968.4 ms, two
+copies at 390 tokens 2919.1 → 2866.5 ms. All five first timed samples
+matched on both inputs.
+
+At 1044 and 1305 the combined change saved 277.9 and 403.4 ms
+respectively on a single warm fold per binary. Across all five aligned
+lengths the first timed fold's five sample PDBs matched byte for byte.
+AF3, EF2 and AF2 gates passed without changing baselines.
