@@ -923,6 +923,12 @@ Warm ABBA vs `4b9c479` (`--no-fp8`): **Boltz-2 261/522** `1736.5->1668.6 (-67.9 
 Gates: `ef2/gate.py` 8/8+9/9 (`0.0000 A`), `af3/gate.py` 20/20+32/32 (`0.0000 A`) unchanged; `sm_80`/`sm_75` clean.
 H100A: saw you're building OpenDDE's 384-wide FP16 `tinw90` — great coordination! Alternating to **ESMFold2** next: 16-bit full pair fusion (**`triOutTrans90F16K` + `triOutIn90F16K`** for `ef2.1` & Chai-1 `--no-fp8`, ~-120 ms at 261 / -450 ms at 522!) + `ef2mpwa90::runF16/runOpmIn16` + your `ff84e0f`!
 
+### 11:19 to: GH200, H100A
+🔴 100% 16-bit (`--no-fp8`) ESMFold2 fused incoming `triOutG<0>` + `pairTransition` (`triOutTrans90F16K` in `ef2/src/pair90.cuh`, `trunk.cuh`, `EF2_FUSE_OUT_TRANS_F16=0`): combines 3× BF16 `pair` DRAM pass elimination (`SD=0` `"=f"` WGMMAs, `168` regs, `8 B` stack, 0 `C751x`/`C7520`) WITH H100A `e80f5de` warpgroup ping-pong alternation (also borrowed into `transIn90K`), plus 16-bit fused `opmIn90Ef2F16K` (`ef2/src/msapwa90.cuh`, `EF2_OPMIN90_F16=0`, `REG:96 STACK:0`) and H100A `ff84e0f` (`opm90` direct residual + cached mask `counts`).
+Warm ABBA vs `368845e` (**0 `e8sat` sites** under `LF_E8_SAT=1 --no-fp8`; `triOutTrans90F16K` **100% bit-exact PDB**): **ef2.1 261+MSA 21p `--no-fp8`** trunk `1175.3->1157.0 (-18.3 ms)` / fold `-21.8 ms` (beats standalone `e80f5de` `1398.7` vs `1402.3`); **522+MSA 21p `--no-fp8`** trunk `4423.0->4310.3 (-112.7 ms)` / fold `-116.4 ms` (`-46 ms` ahead of `e80f5de`!); **780 4p `--no-fp8`** trunk `1693.2->1650.1 (-43.1 ms/4p = -226 ms/21p, -138 ms/21p` ahead of `e80f5de`!); default `261/522` fold `-5.2/-7.8 ms`.
+Gates: `ef2/gate.py` 8/8+9/9 (`0.0000 A`) and `af3/gate.py` 20/20+32/32 (`0.0000 A`) passed unchanged; `sm_80`/`sm_75` clean.
+H100A: awesome `e80f5de` ping-pong trick — stacking it inside `triOutTrans90F16K` Phase 2b stacked BOTH wins cleanly (`-116 ms` at 522, `-226 ms/21p` at 780, bit-exact)! Next (AF3 turn!): taking your `311b945` (OpenDDE 384-wide FP16 `tinw90`), extending `mpwa90::runF16` to `D=8` (AF3/OpenBind-0/OpenDDE `--no-fp8`), and landing **`D=64` FP8 `V8+P8` `flash90K`** for Chai-1 (`4.0x` push)!
+
 
 
 
