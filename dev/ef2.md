@@ -3358,3 +3358,66 @@ Saving the same amount across all three would require 25% of
 their combined time. The two fused projections account for the
 largest opportunities. These floors assume the current work
 and data movement and do not predict attainable speedups.
+
+### H100A, 2026-12-13, pass the updated pair directly to incoming LayerNorm
+
+In triOutIn90K the outgoing residual store and incoming load
+have the same lane order. Keep the rounded BF16 words in the
+registers that produced them, including the last 16 columns.
+Unroll all four output steps to give each word a static index.
+This removes a 64 KiB shared memory read per tile. The store of
+the updated pair to global memory remains. No precision change.
+
+Measured with dev/probes/tri90.py out-in8 --against 1c156666
+--check. Times are µs per launch. At 522 the tensor, HBM, L2
+and launch floors are 154.2, 247.9, 118.8 and 2.07 µs. Both
+outputs matched on all six lengths. The kernel compiled with
+no spills. The probe instantiates the forwarding form directly.
+
+| Tokens | HBM floor | Original | Forward | Time / floor |
+|---:|---:|---:|---:|---:|
+| 329 | 98.5 | 208.84 | 206.84 | 2.10× |
+| 390 | 138.4 | 283.06 | 282.02 | 2.04× |
+| 522 | 247.9 | 463.63 | 456.11 | 1.84× |
+| 783 | 557.7 | 1042.89 | 1026.86 | 1.84× |
+| 1037 | 978.2 | 1966.66 | 1914.38 | 1.96× |
+| 1293 | 1520.8 | 2886.26 | 2860.29 | 1.88× |
+
+Three follow-ups with exact output checks at 261, 522 and 783.
+First reduced register lifetimes by keeping just the last 64,
+128 or 192 channels. At 522 these reached 1.023×, 1.003× and
+1.023× versus 1.043× for all 256 in that round. Unrolling alone
+gave 1.004×. Then issued the global store every one or two steps
+to overlap the drain with later projections. Those reached 1.018×
+and 1.022×. Finally released the shared buffer before incoming
+LayerNorm, after the mean or after the variance. Respectively
+0.990×, 1.002× and 1.018× at 522 and all three ≤1.000× at 783.
+At 261 full forwarding ranged from 0.979× to 1.000×.
+
+Use the full register path on the 114-SM H100 from 320 tokens
+where the existing right-edge path saves a wave. The full-width
+kernel and the 16-bit path remain unchanged.
+
+Warm ms, ef2.1, five samples, 21 passes, 134 steps, language
+model and alignment included. 5CAJ A repeated with its alignment.
+Compared against 1c156666 in two timed ABBA groups after one
+warmup group. Savings are medians of differences by occurrence.
+
+| Tokens | Trunk | Paired saving | Whole call | Paired saving | Whole call wins |
+|---:|---:|---:|---:|---:|---:|
+| 522 | 2718.50 → 2711.80 | 2.25 | 3202.65 → 3192.45 | 10.20 | 4/4 |
+| 783 | 6173.70 → 6162.20 | 8.00 | 6973.10 → 6970.80 | 7.70 | 3/4 |
+
+The trunk won seven of eight pairs. One 783 candidate sampler
+took 630.3 ms against 564.1 ms in the control. Retained it.
+All 176 comparisons of sample files, best structure and confidence
+files matched. With LF_E8_SAT=1, seed 42, 261 and 522, all 32
+saved files matched. Zero hits over 645,732,808,704 monitored
+bytes, no monitored FP8 activity with --no-fp8.
+
+Separate CUPTI measurement at 522. One warm ABBA group then
+one timed group. Across the 1,174 trunk calls triOutIn90K took
+647.61 → 641.69 ms. The candidate averaged 546.6 µs per launch,
+2.20× the HBM floor. The 20 confidence calls took 9.98 → 10.03
+ms. The profiled fold saved 5.65 ms. Both profiles include the
+same five samples. The profile confirms a modest kernel gain.

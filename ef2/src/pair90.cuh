@@ -2127,7 +2127,7 @@ struct OIEParams : OIParams {
 constexpr int OI_SMEM = 65536 + 3 * 32768 + 32768 + 2 * 3 * 4096 + 6 * 1024 + 256;
 static_assert(OI_SMEM <= 232448, "triOutIn90K shared memory over sm_90's 227 KB");
 
-template <class P = OIParams>
+template <class P = OIParams, bool FORWARD = std::is_same_v<P, OIEParams>>
 __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P p) {
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, OIEParams>;
@@ -2268,6 +2268,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
     }
     const int jw = isEdge ? (j0 + 4 * cw) : (j0 + cw);
 
+    // A residual stmatrix and the incoming ldmatrix use the same lane order.
+    // Forward their rounded BF16 words and keep the global pair store.
+    uint32_t fa[KS][4];
     // ---- Phase 1: outgoing triOutG (P8) -> updates sZ in-place & TMA-stores updated pair
     {
       mbar_wait(xFull, t & 1);
@@ -2295,7 +2298,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
         ln_regs8(ez, fzTmp, sGi, sBi, lane, p.eps);
       }
 
-#pragma unroll 1
+      constexpr int UNROLL = FORWARD ? 4 : 1;
+#pragma unroll UNROLL
       for (int b = 0; b < 4; ++b) {
         float ag[32] = {}, ap[32] = {};
         fence_regs(ag); fence_regs(ap);
@@ -2328,6 +2332,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
             const int u = 8 * h + 2 * j;
             r[h][j] = pack_bf16(bflo(r[h][j]) + ap[u] * ag[u], bfhi(r[h][j]) + ap[u + 1] * ag[u + 1]);
           }
+          if constexpr (FORWARD) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) fa[4 * b + h][j] = r[h][j];
+          }
           stsm_x4(base + swz128(row, (uint32_t)(32 * h + 16 * (m >> 1))), r[h][0], r[h][1], r[h][2], r[h][3]);
         }
       }
@@ -2346,11 +2354,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
     {
       uint32_t fe[KS / 2][4];
       {
-        uint32_t fa[KS][4];
-        const int row = rho0 + r8 + ((m & 1) ? 8 : 0);
+        if constexpr (!FORWARD) {
+          const int row = rho0 + r8 + ((m & 1) ? 8 : 0);
 #pragma unroll
-        for (int ks = 0; ks < KS; ++ks)
-          ldsm_x4(fa[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
+          for (int ks = 0; ks < KS; ++ks)
+            ldsm_x4(fa[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
+        }
         ln_regs8(fe, fa, sGin, sBin, lane, p.eps);
       }
 
@@ -2487,9 +2496,14 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
                      CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
     p.tm_zoe = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, n, n}, {sFast, sSlow}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_abe = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {np, np, (uint64_t)2 * CZ}, {np, np * np}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    static bool attrE = false;
-    if (!attrE) { smemAttrNamed(triOutIn90K<OIEParams>, (size_t)OI_SMEM, "tri90::triOutIn90K<edge>"); attrE = true; }
-    triOutIn90K<OIEParams><<<(unsigned)std::min(p.num_tiles, sms), NTHR, OI_SMEM, STREAM>>>(p);
+    auto launch = [&](auto forward) {
+      auto kernel = triOutIn90K<OIEParams, decltype(forward)::value>;
+      static bool ready = false;
+      if (!ready) { smemAttrNamed(kernel, (size_t)OI_SMEM, "tri90::triOutIn90K<edge>"); ready = true; }
+      kernel<<<(unsigned)std::min(p.num_tiles, sms), NTHR, OI_SMEM, STREAM>>>(p);
+    };
+    if (sms == 114 && L >= 320) launch(std::true_type{});
+    else launch(std::false_type{});
     return true;
   }
   OIParams p{};

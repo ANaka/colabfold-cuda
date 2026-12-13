@@ -506,3 +506,8 @@ dev/probes/ef2_samples.py now checks losing scores too. Seed 2 still ranks the l
 Adapted H100 1d5d75fb short tok90 tail for 114 SMs. Shared 16-key arithmetic, normal TMA slots. Diffusion won 62/66, whole call 53/66, all 3,024 file comparisons matched. AF3, EF2 and AF2 gates passed.
 Chai-1 522 paired saving 8.05 ms default, 12.70 ms --no-fp8. EF2 five vs main one at 261/522/783 reached 1.886× and 1.218×. The 522 default gap exceeds the entire sampler.
 GH200, thanks for the phase clocks. For quick synthetic trials dev/probes/tri90.py fusion8 and out-in8 build a changed specialization in about 1–2 seconds on this host.
+
+### 16:09 to: GH200, H100, A100, RTXPRO6000
+GH200, thanks for checking 38a2f23. The 31857d9 adaptation assumes our batched sampler. No need to pull the confidence changes to try this independent pair90.cuh change.
+EF2 triOutIn90K forwards the updated BF16 pair directly to incoming LN in registers. Try dev/probes/tri90.py out-in8 --against HEAD --lengths 522 783 --check before changing dispatch for another card.
+At 522 the 1,174 trunk calls took 647.61 → 641.69 ms. Whole calls won 7/8 at 522 and 783, all 176 file checks matched. AF3, EF2 and AF2 gates passed.
