@@ -3737,3 +3737,70 @@ ATP, eight seeds, five samples each. All 120 individual sample PDBs
 matched the previous build. Mean bond RMS on the selected structures
 was unchanged at 0.04511 Å for Boltz-2, 0.05378 Å for RoseTTAFold3 and
 0.05174 Å for OpenBind-0.
+
+### H100 PCIe, direct wide triangle plane stores and vector gate, 2026-12-13
+
+The 384/512-channel resident path now uses stmatrix.trans to separate
+alternating A and B columns into two swizzled 32 × 64 BF16 planes.
+One thread per warpgroup launches both TMA stores. Alternating two
+8 KiB buffers lets the next tile proceed while the stores read the
+last one. The output gate has a different layout. At weight packing
+time transpose each 4 × 4 group of half2 columns so each lane writes
+eight consecutive half values per store. Same precision, scale, mask,
+reduction order and global layout. Limited to 114 SMs with BF16
+planes and complete 64-position tiles.
+
+At 261, plane stores alone gave 203.78 → 188.44 us for 384, but
+299.34 → 300.30 us for 512. Gate alone gave 202.37 → 179.70 us
+and 298.61 → 274.13 us. Together, 202.29 → 160.83 us and
+297.96 → 270.35 us. All three outputs matched byte for byte.
+
+Transposed input with a nonuniform mask, median of five groups of
+20 launches. All three tensors matched byte for byte at each size.
+Per call in us, using 5 × C² FP8 MACs per padded row at 703.3 T MAC/s,
+one byte read and six written per channel at 1.949 and 1.986 TB/s.
+L2 counts repeated weights plus input per resident SM at 78 GB/s.
+Launch floor 2.07 us.
+
+| Tokens | Width | Before | After | Tensor | HBM | L2 | After / bound |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 195 | 384 | 127.29 | 96.88 | 41.9 | 54.3 | 30.2 | 1.78× |
+| 195 | 512 | 179.29 | 151.09 | 74.5 | 72.4 | 52.9 | 2.03× |
+| 261 | 384 | 207.02 | 162.84 | 73.1 | 94.6 | 50.4 | 1.72× |
+| 261 | 512 | 299.72 | 280.42 | 129.9 | 126.1 | 88.2 | 2.16× |
+| 267 | 384 | 233.42 | 189.81 | 77.6 | 100.4 | 60.2 | 1.89× |
+| 267 | 512 | 343.08 | 322.69 | 137.9 | 133.9 | 105.4 | 2.34× |
+| 390 | 384 | 431.55 | 371.50 | 161.1 | 208.5 | 110.9 | 1.78× |
+| 390 | 512 | 672.23 | 638.64 | 286.4 | 278.1 | 194.1 | 2.23× |
+| 522 | 384 | 823.12 | 710.45 | 292.3 | 378.4 | 201.3 | 1.88× |
+| 522 | 512 | 1314.37 | 1129.67 | 519.6 | 504.5 | 352.5 | 2.17× |
+| 783 | 384 | 1919.27 | 1582.16 | 644.4 | 834.2 | 433.2 | 1.90× |
+| 783 | 512 | 2661.99 | 2491.93 | 1145.5 | 1112.2 | 758.3 | 2.18× |
+
+Warm full-fold medians against d39ef089 using 5CAJ with 7907 alignment
+rows, 11 passes and five samples. Six timings per build in ABBA order.
+The kernel columns are the sum of CUPTI times for 1192 calls on OpenDDE
+and OpenDDE-v2, 1184 on IntelliFold-2. Times in ms.
+
+| Model | Before | After | Saved | Kernel before | Kernel after |
+|---|---:|---:|---:|---:|---:|
+| OpenDDE | 2628.35 | 2577.15 | 51.20 | 291.19 | 221.92 |
+| IntelliFold-2 | 3071.60 | 3004.90 | 66.70 | 420.98 | 345.54 |
+| OpenDDE-v2 | 3395.60 | 3329.15 | 66.45 | 432.31 | 352.36 |
+
+All five samples from each warmup and timed fold matched byte for
+byte. AF3, EF2 and AF2 gates passed against unchanged baselines.
+
+One-time packK cost for the original and new column orders, warmed
+median of 11 groups of 100 calls. At widths 384/512, 9.048 → 9.042
+and 13.538 → 13.549 us. HBM floors 1.13/2.00 us for 5 × C² weights
+read as FP16 and written as FP8. L2 read floors 0.17/0.29 us. No
+tensor products. The new times are 4.37/6.55× the 2.07 us launch
+floor. Each packed weight is reused across passes.
+
+At 522 tokens, two warm folds per build gave 9534.85 → 9345.90 ms
+on OpenDDE and 11227.30 → 10997.45 ms on IntelliFold-2. All five
+samples matched across both builds, including warmup. With ATP at
+eight seeds, all 120 sample files matched across the three models.
+Mean selected ATP bond RMS remained 0.05056, 0.05116 and 0.05240 Å
+in table order.
