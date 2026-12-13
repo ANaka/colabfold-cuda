@@ -3589,3 +3589,94 @@ Two copies of the chain and alignment, 522 tokens, three timed folds
 per build. Whole folds were flat within 0.1%, Boltz-2 4285.8 → 4287.9 ms,
 Chai-1 5554.1 → 5558.6 ms. Both trunks were slightly faster and all five
 samples matched at each run. AF3, EF2 and AF2 gates passed unchanged.
+
+### H100A, 2026-12-13 — grouped OPM, wider grid projection and staged Chai-1 residual
+
+Cherry-picked the grouped outer product and 128-column grid projection
+from H100 68124f55. The alternating pair buffers were already here.
+The grouped input writes the masked left and right projections directly
+as E4M3 in the grouped GEMM layout. The depth is padded to 7872 from
+7841 at 261. This branch's fp8GemmTN already accumulates in full
+precision. The permute and normalization kernel stores FP16 for the
+output projection. The grid projection uses 128-column WGMMA chains
+with an output-only first accumulator. No protocol changes.
+
+Chai-1's parallel triangles start with a shared input. The second
+triangle adds its update to the first result in a separate buffer.
+Previously each lane fetched four-byte residuals from that buffer
+inside the projection loop. Now the consumer warps release the raw
+pair tile as soon as it reaches registers, before LayerNorm. The TMA
+producer refills the same four chunks with the residual. Each chunk
+cycles twice per tile, first the pair and then the residual. The
+consumer waits for each residual chunk before reading the first of
+its two 32-channel blocks. This reuses the three weight slots and
+the matrix loads of the in-place kernel. The 193–207 edge specialization
+still takes priority.
+
+Isolated separate-residual tests, 48 updates, identical BF16 results.
+At 261, 522 and 783 tokens the third weight slot alone went
+116.72 → 115.99, 419.96 → 419.06 and 948.72 → 937.17 us. Adding the
+TMA residual gave 117.53 → 99.46, 422.57 → 358.08 and 936.76 → 798.72 us.
+For these tests the product widths were 272, 544 and 800. Counting
+one additional 512-byte residual read per pair above the in-place
+estimates in dev/ef2.md gives 72.0, 288.0 and 644.7 us streaming floors
+(1.38×, 1.24× and 1.24×). Tensor floors 18.4/73.5/165.3 us, L2 weights
+14.5/51.9/112.7 us, launch 2.07 us.
+
+CUPTI on aligned Chai-1 at 261. Times in us per grid projection or
+per complete MSA block, including both chunks in each grouped product
+and normalization. Bounds use 371.6/703.3 T MAC/s, 1.949/1.986 TB/s
+HBM read/write, and 78 GB/s per SM. Grid L2 weight floor 17.7 us.
+HBM counts one pass over the arrays, so misses on reused inputs and
+partial tiles can cost more. The grouped weight and scale arrays fit
+in cache. The contraction keeps FP32 outputs.
+
+| Kernel | Old | New | Tensor | HBM | New / floor |
+|---|---:|---:|---:|---:|---:|
+| gin256K, 1184 calls | 120.4 | 98.8 | 25.8 | 62.9 | 1.57× |
+| Grouped input, 44 blocks | 819.3 | 813.0 | 45.1 | 405.4 | 2.01× |
+| Grouped product | 1487.7 | 771.8 | 390.4 | 205.2 | 1.98× |
+| Permute and normalize | 152.7 | 116.1 | — | 106.7 | 1.09× |
+
+5CAJ, 11 passes, five samples, second order, built-in fold timer
+excluding ESM-2. At 261, six timed folds per build in each ABBA.
+The first comparison starts at 3df31fde. The second repeats the
+middle build as its control. Use differences within a comparison.
+
+| Change | Before ms | After ms |
+|---|---:|---:|
+| H100 grouped OPM and grid projection | 1804.10 | 1739.10 |
+| Staged residual on top | 1742.00 | 1731.25 |
+
+For the first comparison, eight seeds without ligand gave mean CA
+RMSD to crystal 1.914 → 1.932 Å on 255 residues, mean pLDDT 93.903 →
+93.913. Seed 0 alone went 1.779 → 1.863 Å. Adding ATP over eight
+seeds gave mean ligand bond RMS 0.05022 → 0.04835 Å, maximum 0.05631 →
+0.05826 Å and mean pLDDT 93.723 → 93.568. These are selected predictions.
+
+For the second comparison, all five samples matched byte for byte,
+including all 40 ATP samples. With the actual 288-column product at
+261, the 592 separate-residual calls went from 79.51 to 68.72 ms,
+134.3 → 116.1 us per call, 1.59× the 73.1 us streaming estimate.
+The other 592 calls took 57.30 → 57.21 ms.
+
+Protenix-2 on the same aligned 261-token input, three warm folds
+per build, 1646.3 → 1636.5 ms from 3df31fde to both changes. All
+samples matched in each run. Its 1184 grid projections went 133.03 →
+110.83 ms, 112.4 → 93.6 us per call, 1.49× the streaming estimate.
+
+Two timed warm folds per build at each longer length, repeated chains
+and alignments. Again the control was rerun for the second comparison.
+The separate residual produced identical PDBs for all samples.
+
+| Tokens | H100 changes, ms | Staged residual on top, ms |
+|---|---:|---:|
+| 522 | 5558.95 → 5335.60 | 5343.25 → 5298.85 |
+| 783 | 12288.95 → 11586.20 | 11590.75 → 11531.55 |
+
+At 1044 and 1305 the combined build took 21491.1 and 34579.5 ms
+(one timed fold after warmup). Geometric mean 2.38× main c55cb2a7
+across the five lengths. Final rebuild after correcting comments
+passed the AF3, EF2 and AF2 gates unchanged and reproduced all five
+261-token samples and all 40 ATP samples. Its unpaired four-fold
+median at 261 was 1707.8 ms.

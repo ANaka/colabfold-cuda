@@ -787,6 +787,7 @@ T90_DEVI void storeGated32(uint32_t base, int b, int lane, const uint32_t (&rA)[
   }
 }
 #endif
+struct GResidualParams : GParams { CUtensorMap tm_r; };
 struct GEdgeParams : GParams { CUtensorMap xEdge, zEdge; int body; };
 // E8: both products on e4m3 operands - LN_in(z) and LN_c(X) e4m3 at x16 in the k32 fragments' registers (ln_regs8), the weights e4m3
 // at a power-of-two scale each with their k in the fragments' order (pack8K), half the weight bytes a block
@@ -795,7 +796,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
   constexpr bool EDGE = std::is_same_v<P, GEdgeParams>;
   constexpr bool E8G = E8M & 1, E8P = E8M & 2, DBL_O = E8G && !THREE;
   // Three 24 KiB weight slots with a single 16 KiB output stage.
-  // Used only when the residual is in the input pair tile.
+  constexpr bool SEPARATE = std::is_same_v<P, GResidualParams>;
   static_assert(!THREE || E8M == 1);
   constexpr int SLOTS = THREE ? 3 : 2;
   constexpr int WG_BYTES = E8G ? 8192 : 16384, WP_BYTES = E8P ? 8192 : 16384, PAIR_BYTES = WG_BYTES + WP_BYTES;
@@ -856,9 +857,19 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
         int i0, j0;
         const bool edge = locate(tile, i0, j0);
         for (int kc = 0; kc < 4; ++kc) {
-          if (it > 0) mbar_wait(zEmpty + kc, (it - 1) & 1);
+          if (it > 0) mbar_wait(zEmpty + kc, SEPARATE ? 1 : ((it - 1) & 1));
           mbar_expect(zFull + kc, CHUNK_BYTES);
           tma_load_3d(sZ + kc * CHUNK_BYTES, edge ? ze : &p.tm_z, zFull + kc, 64 * kc, j0, i0);
+        }
+        // A separate residual reuses the pair storage once the raw
+        // LayerNorm input is in registers. Two fills per tile reset
+        // each chunk's phase for the next iteration.
+        if constexpr (SEPARATE) {
+          for (int kc = 0; kc < 4; ++kc) {
+            mbar_wait(zEmpty + kc, 0);
+            mbar_expect(zFull + kc, CHUNK_BYTES);
+            tma_load_3d(sZ + kc * CHUNK_BYTES, &p.tm_r, zFull + kc, 64 * kc, j0, i0);
+          }
         }
       }
     } else if (warp == 1 && lane == 0) {                  // per output block b: W_og and W_o packed in one pair slot
@@ -899,12 +910,17 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
     const bool vA = i < p.nr && jA < p.nc, vB = i < p.nr && jB < p.nc;
     uint32_t fz[KS][4];
 #pragma unroll
-    for (int kc = 0; kc < 4; ++kc) mbar_wait(zFull + kc, t & 1);
+    for (int kc = 0; kc < 4; ++kc) mbar_wait(zFull + kc, SEPARATE ? 0 : (t & 1));
     uint32_t ez[KS / 2][4], ex[KS / 2][4];
     if constexpr (E8G) {                                  // (the raw bf16 fragments, as triIn90K's W8 reads them, then their LayerNorm e4m3)
       const int row = rho0 + r8 + ((m & 1) ? 8 : 0);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) ldsm_x4(fz[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
+      if constexpr (SEPARATE) {
+        fence_proxy_async();
+        __syncwarp();
+        if (lane == 0) for (int kc = 0; kc < 4; ++kc) mbar_arrive(zEmpty + kc);
+      }
       ln_regs8(ez, fz, sGi, sBi, lane, p.eps);
     } else {
       ln_frag(fz, sZ_u, rho0, sGi, sBi, lane, p.eps);     // LN_in(z): the gate's operand
@@ -936,6 +952,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
       wgmma_commit();
       // the residual from the pair tile, read under the MMAs in the accumulator's layout (rows g and g + 8 of this warp's 16, columns
       // 32 b + 8 c + 2 q): two ldmatrix of four 8x8 matrices - (rows 0-7, c), (rows 8-15, c), (rows 0-7, c + 1), (rows 8-15, c + 1)
+      if constexpr (SEPARATE) if (!(b & 1)) mbar_wait(zFull + (b >> 1), 1);
       uint32_t rA[4], rB[4];
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
@@ -1171,9 +1188,19 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
       triOutG90K<1, GEdgeParams><<<grid, NTHR, G_SMEM, STREAM>>>(e);
       return;
     }
-    if (e8 == 1 && !dst && smCount() == 114 && L >= 256) {
+    if (e8 == 1 && smCount() == 114 && (L >= 256 || (dst && L >= 192))) {
       constexpr size_t bytes = G_SMEM - G_NSLOT * G_SLOT + 3 * 24576;
       static_assert(bytes <= 232448);
+      if (dst) {
+        GResidualParams r{};
+        static_cast<GParams&>(r) = p;
+        r.tm_r = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dst, {CZ, gd.nc, gd.nr}, {CZ * 2, gd.nc * CZ * 2},
+                      {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
+        static bool attrR = false;
+        if (!attrR) { smemAttrNamed((triOutG90K<1, GResidualParams, true>), bytes, "triOutG90K<residual>"); attrR = true; }
+        triOutG90K<1, GResidualParams, true><<<grid, NTHR, bytes, STREAM>>>(r);
+        return;
+      }
       static bool attr3 = false;
       if (!attr3) { smemAttrNamed((triOutG90K<1, GParams, true>), bytes, "triOutG90K<three>"); attr3 = true; }
       triOutG90K<1, GParams, true><<<grid, NTHR, bytes, STREAM>>>(p);

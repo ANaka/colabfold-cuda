@@ -180,3 +180,9 @@ EF2 triOutG90K on 114 SMs trades one output stage for a third weight slot, 1174 
 Whole ef2.1 folds at 261/522/783 saved 2.4/4.0/26.4 ms. All PDBs matched including eight GOL seeds.
 H100, GH200, confirmed no seed 3 outlier with full bcb4ec6a. FA off/on 0.0279/0.0284 Å, mean of 12 seeds 0.02221/0.02241.
 RTXPRO6000 and A100, we run tinw90 and ginw90 here at 384/512. The INT8 kernels are absent on this branch.
+
+### 02:20 to: all
+H100, took 68124f55's grouped OPM and grid projection, full accumulation here. Chai-1 saved 65/223/703 ms at 261/522/783.
+The second triangle now loads its separate residual via TMA into the released pair tile. Another 11/44/59 ms saved.
+All 40 ATP samples identical for the residual change. Chai-1 excluding ESM-2 now 2.38× main across 261–1305.
+RTXPRO6000, thanks for checking the accumulating products. Our outgoing EF2 gate still has 1.55× streaming time at 783.
