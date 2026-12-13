@@ -118,3 +118,9 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   with the output LayerNorm writing f16 (addLnHalf768K), then the token projection as an f16 GEMM - in place of
   addGatedStridedK + layerNormSlowK (f32, in place) + a TF32 GEMM with split-K. Diffusion 533 -> 530.5 ms; pLDDT 95.38 -> 95.39.
 - -O2 build at 9c6..: total 1068-1071 ms warm (1.32x).
+- **Hand 16-bit triangle contraction** (dev/opus/attic/tricon90.cuh, not wired): persistent, 1,280 units of 64 x 136 x 272
+  (m64n136k16 bf16), B half resident and double-buffered, two consumer warpgroups, the K tail one k16 - exact (pLDDT/pTM
+  identical) but 59 us against cuBLAS's 33 (trunk +19 ms). ncu: DRAM-BOUND, 54 MB read + 22 written at 1.28 TB/s, tensor 15%;
+  nvjet reads 22 MB. The planes tin90 just wrote (38 MB) do not survive in L2, so the contraction's floor is ~28 us of
+  DRAM at 2 TB/s - cuBLAS is near it. The lever is L2 residency (tin90 + contraction in channel halves, ~19 MB live), not tiling.
+- **atomQkv90LnK loads front-loaded** (all four rounds of global loads issued together): diffusion +3 ms. Reverted.
