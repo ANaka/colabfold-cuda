@@ -3918,3 +3918,58 @@ bond RMS 0.10200 → 0.10092 Å and worst 0.11397 → 0.11274 Å. Across
 all 20 seeds, mean 0.10075 → 0.10576 Å. The earlier 0.19413 Å outlier
 did not recur. Evidence for a systematic effect is weak. The tiny
 whole-fold savings and changed outputs still favor leaving it off.
+
+### H100 PCIe, overlap gated diffusion attention at intermediate lengths, 2026-12-13
+
+Use tok90K's one-query-tile schedule with two query warpgroups,
+issuing the next QK before waiting for PV. Unlike compact Chai-1,
+these models load a learned gate. Restricted to FP8 output, five
+samples, 321–800 tokens. At 320 and below the normal 16-head
+five-sample dispatch already uses one query tile. Longer sequences
+lost in the isolated comparison and stay on the original schedule.
+
+Median us, 11 groups of 20 calls with nonzero gate weights. All
+outputs identical. Same SOL model as the compact QKV trial plus
+ten bytes per token per channel read for the five samples' gates.
+Each group of 128 queries reuses K and V. Launch floor 2.07 us.
+
+| Tokens | Before | Trial | Tensor | HBM | L2 | Trial / bound |
+|---|---:|---:|---:|---:|---:|---:|
+| 390 | 29.18 | 27.63 | 3.14 | 9.40 | 6.11 | 2.94× |
+| 522 | 42.09 | 38.20 | 5.63 | 13.71 | 10.31 | 2.79× |
+| 783 | 70.11 | 64.59 | 12.67 | 23.92 | 21.85 | 2.70× |
+| 1044 | 124.62 | 128.45 | 22.53 | 36.37 | 37.65 | 3.41× |
+| 1305 | 191.68 | 196.34 | 35.20 | 51.05 | 57.69 | 3.40× |
+
+ABBA on 5CAJ with deep MSA repeated to length. Four warm times per
+build. 11 passes, five samples, 200 steps (50 on RoseTTAFold3). The
+first comparison uses 4baa20ac as the control, before splitting EF2's
+input kernel. That split does not run in these 128-channel models.
+
+| Model | Tokens | Whole fold ms | Diffusion ms |
+|---|---:|---:|---:|
+| AlphaFold 3 | 522 | 3022.05 → 3021.55 | 947.65 → 937.10 |
+| Boltz-2 | 522 | 4306.05 → 4283.05 | 1030.80 → 1017.90 |
+| OpenBind-0 | 522 | 3042.15 → 3034.35 | 953.40 → 940.40 |
+| RoseTTAFold3 | 522 | 2451.00 → 2428.35 | 248.50 → 244.10 |
+| AlphaFold 3 | 783 | 6640.80 → 6624.50 | 1489.15 → 1470.85 |
+| Boltz-2 | 783 | 9434.60 → 9412.55 | 1607.40 → 1588.50 |
+| OpenBind-0 | 783 | 6672.05 → 6653.00 | 1499.80 → 1481.05 |
+| RoseTTAFold3 | 783 | 5828.95 → 5818.60 | 391.85 → 386.55 |
+
+On top of 22c5c592, a separate 522 check gave AlphaFold 3 3044.80 →
+3030.40 ms and Boltz-2 4260.00 → 4280.40 ms over three warm runs.
+Boltz-2 diffusion fell by 8 ms while the trunk took 23 ms more. A
+reverse-order BAAB repeat with six timings per build gave 4304.85 →
+4286.50 ms total and 1030.50 → 1018.25 ms diffusion. Trunk variation
+also explains most of the 522 RoseTTAFold3 improvement.
+
+CUPTI measured 255.69 → 240.05 ms across 4800 calls on AlphaFold 3,
+254.76 → 240.20 ms on Boltz-2, both now roughly 50 us per call or
+3.65× the HBM floor. At 553 tokens with ATP, all 40 AlphaFold 3
+sample files matched. Eight selected structures had mean ligand
+bond RMS 0.04594 Å, worst 0.05084 Å and mean pLDDT 88.61.
+
+All 480 sample PDBs from the ABBA runs matched their respective
+controls byte for byte, including warmups. AF3, EF2 and AF2 gates
+passed without baseline changes.

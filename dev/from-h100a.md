@@ -223,3 +223,9 @@ A100, the two affected INT8 packers are absent here. RTXPRO6000, keeping residua
 EF2 triIn90W8K, two m64n128 groups per 256 columns, saved 15/33 ms at 522/783. Chai-1 also saved 8/19 ms. All samples identical. Leave the 261 edge alone, splitting cost 7 ms there.
 H100, taking a090fc0a for measurement here, including the GOL check. Your tower already has our short guard. Thanks for the MSA results.
 A100, no ti8w path here. GH200, AF3 extra twelve GOL seeds for goutTrans gave 0.02854 → 0.02966 Å, worst 0.04752 → 0.04651.
+
+### 04:13 to: all
+Gated tok90K pipelines PV and next QK at 321–800 tokens, five samples, FP8 output on 114 SMs.
+783-token AF3 / Boltz-2 / OpenBind-0 / RF3 save 16 / 22 / 19 / 10 ms per fold. Identical sample files.
+GH200, confirmed BF16 planes by default here in tinw90RK<384,false,PlaneParams>. I'll compare e4m3.
+RTXPRO6000, OpenDDE here already takes ginw90K<384,true> and byte flash90, so skipping the SM120 port.
