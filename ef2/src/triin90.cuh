@@ -225,6 +225,21 @@ T90_DEVI void mma256r(float (&d)[128], const uint32_t (&a)[4], uint32_t lo, uint
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
 }
 // ...with e4m3 operands, 32 k a step (A's registers as mma64r8's)
+// Each 128-column half uses the same K stride as the full 256-column weight tile.
+template <int OFF, int SD = 1>
+T90_DEVI void mma128r8(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, %71, 1, 1;\n}\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4), "n"(SD));
+}
+template <int... Is>
+T90_DEVI void chain128_8_(float (&acc)[64], const uint32_t (&f)[KS / 2][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
+  (mma128r8<(Is >> 2) * 32768 + (Is & 3) * 32, (Is == 0) ? 0 : 1>(acc, f[Is], lo, hi), ...);
+}
+
 template <int OFF, int SD = 1>
 T90_DEVI void mma256r8(float (&d)[128], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
   asm volatile(
@@ -691,7 +706,7 @@ struct InEdgeParams : Params {
   int body_tiles;
 };
 
-template <bool HAS_MASK, bool I8, class P = Params>
+template <bool HAS_MASK, bool I8, class P = Params, bool SPLIT = false>
 __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P p) {
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;
@@ -795,26 +810,38 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
     const float riAm = HAS_MASK ? riA : (riA * mA), riBm = HAS_MASK ? riB : (riB * mB);
     const float invA = HAS_MASK ? p.inv : (p.inv * mA), invB = HAS_MASK ? p.inv : (p.inv * mB);
 
-    ACC acc[128];
+    // Two 128-column groups let the first half run its gate and store
+    // while the second half is still on the tensor cores.
+    static_assert(!SPLIT || !I8);
+    ACC blocks[SPLIT ? 2 : 1][SPLIT ? 64 : 128];
 #pragma unroll 1
     for (int b = 0; b < NB; ++b, ++w) {
       const int s0 = w & 1; mbar_wait(wFull + s0, (w >> 1) & 1);
-      fence_regs(acc);
-      wgmma_fence();
-      if constexpr (I8) { chain256_8i(acc, fe, smem_desc(sW_u + s0 * SLOT)); }
-      else { chain256_8(acc, fe, smem_desc(sW_u + s0 * SLOT)); }
-      wgmma_commit();
-      wgmma_wait0();
-      __syncwarp(); if (lane == 0) mbar_arrive(wEmpty + s0);
-      fence_regs(acc);
-      if (cw == 0 && t == 0 && b == 0 && elect) mbar_arrive(go);
-
+#pragma unroll
+      for (int h = 0; h < (SPLIT ? 2 : 1); ++h) {
+        const auto desc = smem_desc(sW_u + s0 * SLOT + h * 16384);
+        fence_regs(blocks[h]);
+        wgmma_fence();
+        if constexpr (SPLIT)
+          chain128_8_(blocks[h], fe, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS / 2>{});
+        else if constexpr (I8) chain256_8i(blocks[h], fe, desc);
+        else chain256_8(blocks[h], fe, desc);
+        wgmma_commit();
+      }
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
+        if (SPLIT && h == 0) wgmma_wait1();
+        if (h == (SPLIT ? 1 : 0)) {
+          wgmma_wait0();
+          __syncwarp(); if (lane == 0) mbar_arrive(wEmpty + s0);
+          if (cw == 0 && t == 0 && b == 0 && elect) mbar_arrive(go);
+        }
+        auto& acc = blocks[SPLIT ? h : 0];
+        if (SPLIT || h == 0) fence_regs(acc);
         const uint32_t offS = (uint32_t)(h * 4096);
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
-          const int sb = 2 * h + k, b64 = 4 * b + sb, base = 32 * sb;
+          const int sb = 2 * h + k, b64 = 4 * b + sb, base = 32 * (SPLIT ? k : sb);
           uint32_t pk[4];
 #pragma unroll
           for (int q = 0; q < 4; ++q) {
@@ -1061,6 +1088,7 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   const bool gate = t2 != nullptr;
 #define T90_LAUNCH(M, Z, G) launch(triIn90K<M, Z, G>, smemOf<Z>())
   if (f8 && w8s) { if (mask) launch(triIn90W8K<true, true>, smemW8<true>()); else launch(triIn90W8K<false, true>, smemW8<true>()); }
+  else if (f8 && !mask && sms == 114 && n >= 300) launch(triIn90W8K<false, false, Params, true>, smemW8<false>());
   else if (f8) { if (mask) launch(triIn90W8K<true, false>, smemW8<false>()); else launch(triIn90W8K<false, false>, smemW8<false>()); }
   else if (z16) {
     if (gate) { if (mask) T90_LAUNCH(true, false, true); else T90_LAUNCH(false, false, true); }

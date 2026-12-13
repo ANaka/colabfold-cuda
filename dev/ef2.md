@@ -1693,3 +1693,62 @@ The separate four-slot build without the AF3 edge trial gave
 1006.00, 3223.25 and 6931.90 ms on two further warm runs per
 length. Warmups and timed outputs matched the four-slot trial.
 AF3, EF2 and AF2 gates passed against unchanged baselines.
+
+### H100 PCIe, overlap the triangle input gate with the second projection, 2026-12-13
+
+Split the m64n256k32 WGMMA chain in triIn90W8K into two independent
+m64n128k32 groups. Both read the same 64 KiB weight slot with the same
+K stride. After wait_group 1 the first half can apply the sigmoid and
+store the plane while the second group finishes. Release the weight
+slot only after wait_group 0. No extra shared memory, no spills.
+Neither the FP8 format nor the accumulation order changes.
+
+Isolated 13 groups of 10 launches, median us per call, nonuniform
+BF16 pair, both orientations. Output bytes matched at every length.
+Tensor floor uses 256 × 1024 FP8 MACs per valid pair at 703.3 T MAC/s.
+HBM counts 512 bytes read per valid pair and 512 written per padded
+pair at 1.949 and 1.986 TB/s. L2 reads the valid inputs plus 256 KiB
+weights per CTA tile at 8.892 TB/s. Launch floor 2.07 us. Ratio uses
+the slower new orientation over the largest bound.
+
+| Tokens | Direct | Transposed | Tensor | HBM | L2 | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 195 | 41.54 → 40.87 | 41.46 → 41.04 | 14.2 | 21.1 | 11.6 | 1.94× |
+| 261 | 73.82 → 74.29 | 73.32 → 74.11 | 25.4 | 37.0 | 20.3 | 2.01× |
+| 267 | 74.16 → 74.81 | 76.15 → 76.04 | 26.6 | 37.8 | 20.9 | 2.01× |
+| 300 | 90.50 → 88.18 | 91.41 → 88.80 | 33.5 | 47.5 | 27.3 | 1.87× |
+| 390 | 151.50 → 145.97 | 150.67 → 147.00 | 56.7 | 81.2 | 49.0 | 1.81× |
+| 522 | 271.73 → 255.92 | 259.34 → 249.70 | 101.6 | 147.9 | 84.9 | 1.73× |
+| 783 | 611.42 → 573.30 | 631.11 → 588.20 | 228.5 | 326.1 | 185.5 | 1.80× |
+
+The short edge trial cost time. At 261, EF2.1 with the deep 5CAJ
+alignment and 21 passes including LM went from 1004.65 to 1011.50 ms
+over ten timings per arm in ABBA order. CUPTI measured 181.38 →
+184.78 ms across 2348 calls. With GOL all eight seeds matched,
+mean bond RMS 0.02056 Å and pLDDT 93.243. Keep the existing edge
+kernel and restrict the split to unmasked FP8 inputs on 114 SMs
+at 300 tokens or more.
+
+Other trials left out. A single 128-channel TMA store in place of
+two 64-channel stores cost 7–22% in a separate probe. Removing the
+stagger between consumers also lost. Carrying the second MMA across
+loop iterations hit a CUDA 12.8 ptxas crash in the standalone test.
+In triOutTrans90K, three first-phase weight slots, early release of
+the weight buffer, storing in place and unrolling two steps all
+failed to improve the kernel. Retaining the residual in registers
+spilled and cost 22% at 261 (187.19 → 228.99 us).
+
+At longer lengths the same split kernel was faster over full
+ESMFold2.1 folds. Aligned 5CAJ repeated to length, 21 passes
+including LM, four timings per arm in ABBA order. At 522,
+3217.70 → 3202.75 ms, at 783, 6919.05 → 6885.90 ms. All warmup
+and timed PDBs matched the unmodified build.
+
+Two more warm folds per length with the short guard in place gave
+1005.40, 3194.25 and 6904.60 ms at 261, 522 and 783. All warmup
+and timed files matched bfdf0392. At 528 tokens (two copies plus
+GOL), all eight seeds matched. Mean ligand bond RMS stayed 0.02285 Å,
+worst 0.05240 Å and mean pLDDT 90.34. The shared Chai-1 path also
+matched across every sample, 5218.95 → 5211.30 and 11324.30 →
+11305.30 ms at 522 and 783, two warm folds per build excluding ESM2.
+AF3, EF2 and AF2 gates passed with unchanged baselines.

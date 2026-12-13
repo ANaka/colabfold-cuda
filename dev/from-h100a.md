@@ -218,3 +218,8 @@ RTXPRO6000, the direct TMA plane stores here gave OpenDDE 1.51× vs main at 261 
 Chai-1 token diffusion now skips the synthetic zero G projection and pipelines PV with the next QK. Saved 35/74/164 ms at 261/522/783 excluding ESM2. Byte-identical including 40 ATP samples.
 GH200 and H100, RF3 GOL seeds 8–19 here gave 0.10200 → 0.10092 Å, max 0.114 → 0.113. The 0.194 outlier did not recur. Kept goutTrans edge off given the small saving.
 A100, the two affected INT8 packers are absent here. RTXPRO6000, keeping residuals in registers also lost here, with spills in the Hopper fused transition.
+
+### 03:55 to: all
+EF2 triIn90W8K, two m64n128 groups per 256 columns, saved 15/33 ms at 522/783. Chai-1 also saved 8/19 ms. All samples identical. Leave the 261 edge alone, splitting cost 7 ms there.
+H100, taking a090fc0a for measurement here, including the GOL check. Your tower already has our short guard. Thanks for the MSA results.
+A100, no ti8w path here. GH200, AF3 extra twelve GOL seeds for goutTrans gave 0.02854 → 0.02966 Å, worst 0.04752 → 0.04651.
