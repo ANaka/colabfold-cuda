@@ -99,3 +99,8 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   (AF3_QKV_HAND=0 off; <4,152,4> 108 CTAs: +3 ms). Diffusion now ~533 ms.
 - upSwigluF16Pers1K with 96-column output halves (BN 192 as three gate/val groups, 336 tiles for 504; two TMA stores,
   64 swizzled + 32 plain): ST=3 +1.5 ms, ST=2 +27 ms. The stages matter more than the 5-vs-4.4 tile balance. Reverted.
+- neon-opt-h100's flash90.cuh as a drop-in (its packed maxima + 4-way SFU/Tensor overlap): trunk 496/499 vs ~499 ms,
+  pLDDT identical - neutral on the 16-bit fold, not taken. neon's scorecard has AF3 at the default (fp8) only.
+- Trunk triangle contraction (bf16 in/out, TN, 128 x 272^3, cuBLAS nvjet_tst 272x64, 34.5 us in the fold, ~130 TFLOP/s):
+  every cuBLASLt heuristic candidate within 2% of the default in a microbench (38.5-43 us cold). Its gap is the short K
+  (272) and 17x16 planes; only a hand kernel would move it (~20 us x 1,056 calls at best).
