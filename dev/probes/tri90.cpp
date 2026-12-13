@@ -96,8 +96,9 @@ int main(int argc, char** argv) {
   if (argc != 4 && argc != 5 && !compare) return 2;
   const std::string name = argv[1];
   const int n = std::atoi(argv[2]);
+  const bool gridOut = name == "grid-out";
   const bool gateTrans = name == "transition-gated";
-  const bool trans = gateTrans || name == "transition";
+  const bool trans = gridOut || gateTrans || name == "transition";
   const bool grid = name == "grid" || name == "grid-t";
   const bool compact = name == "flash-token-qkv" || name == "flash-token-qkv8";
   const bool token8 = name == "flash-token8" || name == "flash-token-qkv8";
@@ -114,8 +115,8 @@ int main(int argc, char** argv) {
   const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fullFusion || fusion8;
   const bool oi = name == "out-in8";
   const bool fp8 = name == "input8" || name == "input8-unsplit" || fusion8 || oi;
-  if (n < 193 || n > 1400 || (!trans && !fullFusion && !grid && !flash && !(n % 16))) {
-    std::fprintf(stderr, "Use 193-1400 tokens and padded lengths for triangle kernels\n");
+  if (n < (gridOut ? 64 : 193) || n > 1400 || (!trans && !fullFusion && !grid && !flash && !(n % 16))) {
+    std::fprintf(stderr, "Use 193-1400 tokens (64-1400 for grid-out) and padded lengths for triangle kernels\n");
     return 2;
   }
   CK(cuInit(0));
@@ -160,7 +161,7 @@ int main(int argc, char** argv) {
   const int items64 = triple ? ((qt+2)/3)*n*4 : qt*((n+1)/2)*4;
   const int tokenR = n <= 384 || (n >= 513 && n <= 576) ? 1 : 2;
   const int tokenItems = 5 * 16 * ((qt + tokenR - 1) / tokenR);
-  const int tiles = trans ? (gateTrans ? (n*qt+1)/2 : (n*n+127)/128) :
+  const int tiles = gridOut ? (n*qt+2)/3 : trans ? (gateTrans ? (n*qt+1)/2 : (n*n+127)/128) :
                     token ? (tokenR == 1 ? tokenItems : sms) :
                     d64 ? items64 : (streamed || pair16 || (grid16 && n > 640)) ? sms : flash ? groups * qt :
                     grid ? (n*n + 255)/256 : edge ? body + edgeRows : full;
@@ -293,6 +294,7 @@ int main(int argc, char** argv) {
 #ifdef TRANS_PROBE
   tr90::Params tr{};
   ParamsT gt{};
+  gout90::Params go{};
   if (trans) {
     // Vary both inputs and weights. Constant rows would vanish under LN.
     uint32_t state = 0x1731beef;
@@ -315,12 +317,21 @@ int main(int argc, char** argv) {
     original = varied(pairBytes, 0x3e00, 384);
     outputs.push_back({z, pairBytes});
     auto weights = [&](unsigned count) { return varied(count*2, 0x2000, 3072); };
-    tr.m1 = tiled(weights(128*1024), hf, {128,1024,1}, {64,64,1});
-    tr.m2 = tiled(weights(512*128), hf, {512,128,1}, {64,128,1});
-    tr.gamma = reinterpret_cast<const float*>(gamma);
-    tr.beta = reinterpret_cast<const float*>(beta);
-    tr.eps = 1e-5f;
-    if (gateTrans) {
+    if (!gridOut) {
+      tr.m1 = tiled(weights(128*1024), hf, {128,1024,1}, {64,64,1});
+      tr.m2 = tiled(weights(512*128), hf, {512,128,1}, {64,128,1});
+      tr.gamma = reinterpret_cast<const float*>(gamma);
+      tr.beta = reinterpret_cast<const float*>(beta);
+      tr.eps = 1e-5f;
+    }
+    if (gridOut) {
+      go.mx = tiled(varied(pairBytes, 0x3000, 2048), hf, {128,L*L,1}, {64,64,1});
+      go.mp = tiled(z, bf, {128,L,L}, {64,1,64});
+      go.mw = tiled(weights(128*128), hf, {128,128,1}, {64,128,1});
+      go.n = n; go.tilesRow = qt; go.tiles = n*qt; go.tr = true;
+      param = &go;
+      size = sizeof(go);
+    } else if (gateTrans) {
       gt.m1 = tr.m1; gt.m2 = tr.m2;
       gt.mx = tiled(varied(pairBytes, 0x3000, 2048), hf, {128,L*L,1}, {64,64,1});
       gt.mp = tiled(z, bf, {128,L,L}, {64,1,64});
@@ -527,7 +538,11 @@ int main(int argc, char** argv) {
   double hbm = pairBytes * (reads / 1.949e6 + writes / 1.986e6);
   const double weightBytes = (grid ? 544 : oi ? 384 : fusion8 ? 896 : fusion ? 1792 : fp8 ? 256 : 512) * 1024.;
   double l2 = (tiles * weightBytes + reads * pairBytes) / (78000. * 114);
-  if (trans) {
+  if (gridOut) {
+    tensor = n*qt*64.*128*128 / 371.6e6;
+    hbm = (2.*pairBytes + 32768.)/1.949e6 + pairBytes/1.986e6;
+    l2 = (blocks*32768. + 2.*pairBytes) / (78000.*sms);
+  } else if (trans) {
     const double macs = 128.*512*3 + (gateTrans ? 2.*128*128 : 0);
     tensor = tiles*128*macs / 371.6e6;
     hbm = (pairBytes*(gateTrans ? 2. : 1.) + 2*macs)/1.949e6 + pairBytes/1.986e6;

@@ -84,7 +84,7 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
   using namespace tr90;
   using LY = Lay<C>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint8_t* sW = smem + LY::W_O;
   const int tid = threadIdx.x, wg = tid >> 7, wt = tid & 127, warp = wt >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
   uint8_t* sS = smem + wg * ST * LY::STG;                              // this warpgroup's stages
@@ -403,7 +403,7 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
   using LY = LayR<C>;
   constexpr bool DIRECT = std::is_same_v<P, PlaneParams>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   const int tid = threadIdx.x, wg = tid >> 7, wt = tid & 127, warp = wt >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
   uint8_t* sA = smem + LY::A_O + wg * LY::A_B;
   uint16_t* sOa = reinterpret_cast<uint16_t*>(smem + LY::OUT_O + wg * LY::OUT_B);

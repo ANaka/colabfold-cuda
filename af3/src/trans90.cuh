@@ -173,7 +173,7 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
   constexpr bool W8 = MODE == 1, RELU = MODE == 2;
   constexpr int R_B = F32 ? BM * C * 4 : X_B;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint8_t* sX = smem;                 // [2 slabs][128 rows][128 B] f16, swizzled rows
   uint8_t* sR = smem + X_B;           // [2 (bf16) or 4 (f32) slabs][128 rows][128 B], swizzled: raw rows, then x + update
   uint8_t* sW = sR + R_B;
@@ -506,7 +506,7 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
 __global__ void __launch_bounds__(NTHR64, 1) trans64_90K(const __grid_constant__ Params p) {
 #if LF_TR90
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint8_t* sX = smem;                       // [128 rows][64 f16 = 128 B] = 16 KB, 128B swizzle
   uint8_t* sR = sX + 16384;                 // [2 bufs][2 slabs][128 rows][32 f32 = 128 B] = 64 KB
   uint8_t* sW1a = sR + 65536;               // [4 slices][64 n][64 k] f16 = 32 KB

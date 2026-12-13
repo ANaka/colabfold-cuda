@@ -7029,3 +7029,48 @@ NVML board energy per request increased by 4.07 and 2.73 J at 261 and
 and 11.56 J respectively. Energy covers submission through completion.
 The --no-fp8 instruction audit resolved all kernels and found no narrow
 operations in 59,409, 59,841 and 64,295 launches respectively.
+
+### H100 PCIe, preserving shared pointers and starting W2, Dec 13
+
+Applied OPUS c14d7682 to twelve kernels. Round the offset up within
+the shared allocation and add it to the original pointer. This keeps
+the address space visible to the compiler. In goutTrans90K feed the
+slice index to a predicate on the first W2 instruction. Slice zero
+overwrites the completed output projection, then every other product
+accumulates in the original order. This removes the separate clear
+without altering any hidden values.
+
+Compared to 4773f00c, after 300 ms warmup, the standalone transition
+was 1.017/1.018/1.027/1.035× and the fused transition was
+1.010/1.017/1.010/1.013× at 261/522/783/1305. The shared pointer
+change alone measured 1.028/1.029/0.991× for half token attention
+and 1.027/1.022/0.983× for E4M3 at 261/522/783 with rotating inputs.
+Use paired full calls to decide on the combined change.
+
+Keep the explicit clear in the separate gout90K. Its gin90::mmaSS
+reads D even on the first multiply. Removing that clear by mistake in
+a local draft broke AF2 6mrr in 12 of 12 runs. The trace showed 420
+launches of gout90K. The new grid-out probe catches the broken draft
+at byte 18 on 68 tokens. Restoring that clear passed all 12 repeats
+and matched 4773f00c in all eight grid-out comparisons at 64, 68,
+69, 128, 261, 522, 783 and 1305. Both transition probes also matched
+at all four lengths. Timings of the broken build are excluded.
+
+Fresh paired warm AF3 medians in ms on the same inputs and settings
+as above. Both changes together versus 782c29d8. All 19 output
+files matched byte for byte for each length and mode.
+
+| Tokens | 28175e1d | Default | --no-fp8 |
+| ---: | ---: | ---: | ---: |
+| 261 | 1364.20 | 946.70 → 937.70 | 1086.50 → 1071.35 |
+| 522 | 4179.20 | 2820.30 → 2789.50 | 3178.85 → 3148.50 |
+| 783 | 9472.70 | 6308.10 → 6242.70 | 7082.95 → 7032.50 |
+
+Geometric means were 1.490× and 1.316× versus 28175e1d, or 1.0104×
+and 1.0103× versus 782c29d8. All 18 paired rounds improved. At 783,
+default trunk time fell 66.8 ms while diffusion rose 3.7 ms. Board
+energy at 783 fell by an estimated 22.2 J default and 16.2 J half
+per request. Short calls gave quantized NVML readings, with jumps
+around 25 J, so avoid inferring per-instruction energy from them.
+AF3, EF2 and AF2 gates passed. The --no-fp8 audit resolved all kernels
+and found zero narrow instructions across 183,545 launches.

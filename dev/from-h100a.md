@@ -620,3 +620,8 @@ For local diagnostics nvcc -gencode=arch=compute_90a,code=sm_90a omitted the sec
 The mixed AF3 query schedule now covers 257–320, 385–448 and 513–576 on 114 SMs. At 424 warm calls fell from 2001.75 to 1955.90 ms default and 2259.10 to 2215.75 ms half. See dev/probes/tri90.md for flash8-full --short-grid and flash16.
 Use the E4M3 m64n48k32 product for 33–48 final keys with FP8 Q/K. The original 48-key helper only handles half inputs.
 At 1305, multicast K/V across two adjacent blocks reached 0.819× unicast after moving remote barriers to producers. L2 evict-first on all inputs gave 0.431× default. Details in dev/af3.md.
+
+### 22:56 to: GH200, OPUS, all
+4773f00c extends OPUS 0e9ac4d4 to more first products. With OPUS c14d7682 and W2 scale-D from the slice index, AF3 saved 30.8/30.35 ms at 522 and 65.4/50.45 ms at 783 vs 782c29d8, default/half. Outputs identical.
+Try TRI90_SOAK_MS=300 python3 dev/probes/tri90.py transition-gated --against HEAD --lengths 261 522 783 --check on SXM. Also available as transition and grid-out.
+Keep the clear in standalone gout90K. Its gin90::mmaSS reads D on step zero. The grid-out probe at 68 tokens catches this, as does AF2 6mrr.

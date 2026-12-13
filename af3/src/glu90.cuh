@@ -88,7 +88,7 @@ G90_DEVI void tma_store3(const CUtensorMap* m, const void* src, int c0, int c1) 
 __global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params p) {
 #if LF_GLU90
   extern __shared__ uint8_t smem_raw[];
-  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + NST * STAGE + 2 * OUTB);
   uint64_t* empty = full + NST;
   uint64_t* order = empty + NST;      // [consumer]: its turn at the main loop
@@ -461,7 +461,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90Fp8K(const __grid_constant__ Par
   constexpr int NST8 = OUT8 ? F8_NST8 : F8_NST16;
   constexpr int OUTB8 = OUT8 ? F8_OUTB8 : F8_OUTB16;
   extern __shared__ uint8_t smem_raw[];
-  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + NST8 * F8_STAGE + 2 * OUTB8);
   uint64_t* empty = full + NST8;
   uint64_t* order = empty + NST8;

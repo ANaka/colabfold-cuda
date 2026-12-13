@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TARGETS = {
     'transition': ('trans90K<0,false>', 'Params', 'SMEM'),
     'transition-gated': ('goutTrans90K<false>', 'ParamsT', 'LayT::SMEM'),
+    'grid-out': ('gout90K', 'Params', 'SMEM'),
     'grid': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
     'grid-t': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
     'input': ('triIn90K<false,false,false,false,false,false,InEdgeParams>', 'InEdgeParams', 'smemOf<false>()'),
@@ -59,7 +60,7 @@ TARGETS = {
 def sources(root, target, short_grid=False, shape=None):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
-        path = ('af3/src/' if name in ('gin256', 'flash', 'flash90', 'tok90', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
+        path = ('af3/src/' if name in ('gin256', 'gin90', 'flash', 'flash90', 'tok90', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
         if isinstance(root, Path):
             return (root / path).read_text()
         return subprocess.check_output(['git', 'show', root + ':' + path], cwd=ROOT, text=True)
@@ -78,12 +79,20 @@ def sources(root, target, short_grid=False, shape=None):
     bf = 'template <bool HAS_MASK, bool ZF32, bool GATE, bool PF8'
     fp8 = 'template <bool I8> constexpr int smemW8()'
     body = headers + section(tri, '#include <cuda.h>', bf)
-    if target.startswith('transition'):
+    if target.startswith('transition') or target == 'grid-out':
         trans, gout = read('trans90'), read('gout90')
         abi += '#define TRANS_PROBE 1\nnamespace tr90 {\n'
         abi += struct(trans, 'Params').replace('__nv_bfloat16', 'uint16_t') + '}\n'
         abi += struct(gout, 'ParamsT')
         body = headers + section(trans, '#include <cuda.h>', '__global__ void __launch_bounds__(NTHR64,')
+        abi += 'namespace gout90 {\n' + struct(gout, 'Params') + '}\n'
+        if target == 'grid-out':
+            gin = read('gin90')
+            body += '}\n#define LF_GIN90 LF_TR90\nnamespace gin90 {\n'
+            body += section(gin, '#define GIN90_DEVI', '// a 128-deep chain')
+            body += '#endif\n}\n' + section(gout, 'namespace gout90 {', '// The gated form')
+            body += 'extern "C" __device__ __constant__ int config[] = {NTHR, SMEM, sizeof(Params), 0};\n}\n'
+            return body, abi
         threads = 'NTHR'
         if target == 'transition-gated':
             body += '}\n#define LF_GIN90 LF_TR90\nnamespace gout90 {\nconstexpr int C = 128;\n'
@@ -265,8 +274,9 @@ def main():
         parser.error('--short-grid needs flash8 or flash8-gated with odd tile counts up to 512 tokens')
     if args.check and (not args.against or args.build_only):
         parser.error('--check requires --against and an actual run')
-    if any(not 193 <= n <= 1400 for n in args.lengths):
-        parser.error("Choose lengths between 193 and 1400")
+    minimum = 64 if args.kernel == "grid-out" else 193
+    if any(not minimum <= n <= 1400 for n in args.lengths):
+        parser.error(f"Choose lengths between {minimum} and 1400")
     if args.h100a:
         if args.kernel not in ('out-in8', 'fusion8'):
             parser.error('--h100a requires out-in8 or fusion8')

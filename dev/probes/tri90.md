@@ -27,6 +27,12 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
    the same residual before each timed batch and each single-launch check.
    It tests both partial tiles and full tiles. The fused probe assumes the
    whole square fits in one chunk and omits optional biases.
+   For standalone grid output, use `grid-out`. It accepts lengths from
+   64 through 1400 and uses a transposed pair map, matching the column
+   case of `gout90K`. For example, run
+   `python3 dev/probes/tri90.py grid-out --against HEAD --lengths 68 261 522 --check`.
+   The printed HBM estimate assumes a cold cache. Repeated launches with
+   both tensors fitting in L2 can beat that estimate.
 2. Run the comparison on an idle GPU. With a busy GPU, compile first
    using the second command and run the first when the card is free.
 
