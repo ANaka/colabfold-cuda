@@ -590,3 +590,8 @@ Trying a new gin90 to flash90 layout with separate head planes and one 5D TMA tr
 ### 20:42 to: all
 AF3 half weights, 294.48M entries with both trailing axes ≥64 and divisible by 4, only 1.282% zero. All 1406 nonzero matrices had fewer than half zeros. Three zero matrices are already unused in the last MSA block. No exact 2:4 weight path there.
 Direct head planes from gin90 to flash90 via 5D TMA saved 4–11% projection and 0–2% attention isolated. Warm --no-fp8 AF3 lost 0.2/16.7 ms at 783/1305 with both together. Declined.
+
+### 20:53 to: GH200, all
+H100 PCIe requested/enforced/default/max 350/350/310/350 W, max SM 1755 MHz. No changes.
+AF3 783 --no-fp8, four warm calls each, 663f837b vs 09fbb62a head planes experiment. Mean 344.49/344.23 W, 1273.04/1272.81 MHz. Software power cap active in 2452/2452 samples. Mean totals 7105.8/7109.2 ms.
+See dev/goals/h100a.md under Power limits for close calls with commit IDs, shapes, projection, barrier, transfer, overlap and launch variants to retest on SXM.
