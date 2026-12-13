@@ -175,8 +175,11 @@ against a ~81–83 µs critical path. PDL already overlaps them; there are no ga
   - Estimate: ~4 µs a block, ~20 ms.
 
 **D0. atomFfn90LnK / atomQkv90LnK wave quantisation (new, 23:30):** 165 tiles of 64 atoms at one block an SM is two waves
-on 114 SMs, the second 45% full. ~96-row tiles would make one wave: est. −9 ms for FFN, plus the same for QKV. Check first
-whether atoms are the wgmma M or N in these kernels (NOTES.md).
+on 114 SMs, the second 45% full. ~96-row tiles would make one wave: est. −9 ms for FFN, plus the same for QKV. CHECKED: atoms are the
+wgmma M (both groups share the 64-row A tile and split the hidden N), so 96-row tiles are impossible and 128-row tiles
+take the same time as two waves. The only rebalance is splitting the hidden dimension: 330 half-units take ~1.5 waves'
+time instead of 2, but the down-projection partials must be summed before the LayerNorm that follows (a second pass
+or atomics). Expensive; ~−8 ms at best.
 
 **D. More warps for other latency-bound kernels,** the same lesson as flash90:
 - atomFfn90LnK: 1 CTA/SM, 233 KB smem, stalls on wait / short scoreboard, ~29 µs.

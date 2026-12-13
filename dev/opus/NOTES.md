@@ -213,3 +213,6 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
   (64, fixed) or its N in this kernel; atomQkv90LnK has the same 165-tile grid.
 - **H100A's 2:4 weight scan** (their 09fbb62a, dev/af3.md): 0.16% of AF3's weight quartets fit 2:4; forcing it would drop
   ~11% of the squared weight magnitude. Confirms: no sparse tensor-core path without changing the model.
+  - Checked: atoms ARE the wgmma M in atomFfn90LnK (mmaSS64 m64n64k16, A = the 64-row activation tile, both groups split
+    the hidden N). 96-row tiles: impossible; 128-row: same time as two waves. Only a split of the hidden dimension
+    rebalances (~1.5 waves for 2), and it needs the down-projection partials reduced before the next LayerNorm.
