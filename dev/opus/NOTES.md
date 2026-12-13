@@ -202,3 +202,14 @@ atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
 - **The bf16 pair pinned in L2 across the trunk pass** (an access-policy window on every kernel node of the captured pass,
   persisting hits / streaming misses, 17 MB set aside): trunk SLOWER, 489.6-494.2 against 485.8-486.7 ms. The set-aside L2 is
   taken from the planes and q/k/v the other kernels stream; LRU already serves the pair. Not taken.
+- **tok90K (diffusion token attention) profile** (-O2 warm): 18.6 us, 400 blocks x 160 (a producer warp + one consumer
+  group), 96 registers, tensor 13%, DRAM 13%, issue 32%; stalls long_sb 47%, and 34% of stall samples on the TMA-wait spin.
+  ~1 GFLOP and ~5 M exponentials a call: pure latency. The lever is K/V shared by the five query tiles of a (sample, head)
+  in one block (as flash90's R = 5) - H100A's area (its Q-reuse e5ff1fe), so left to it.
+- **atomFfn90LnK profile** (-O2 warm): 30.7 us, **165 blocks at one an SM (233 KB) = two waves on 114 SMs, the second 45%
+  full**; 384 threads (setmaxnreg producer group + two consumers), tensor 15%, issue 20%; stalls long_sb 21 / wait 19 /
+  short_sb 18%. 10,560 atom rows = 5 x 2,112 in 64-row tiles. One wave needs ~96-row tiles (110 blocks): about -25% of the
+  call if the per-tile time scales with rows, ~1,203 calls a fold -> ~9 ms. First check whether atoms are the wgmma's M
+  (64, fixed) or its N in this kernel; atomQkv90LnK has the same 165-tile grid.
+- **H100A's 2:4 weight scan** (their 09fbb62a, dev/af3.md): 0.16% of AF3's weight quartets fit 2:4; forcing it would drop
+  ~11% of the squared weight magnitude. Confirms: no sparse tensor-core path without changing the model.

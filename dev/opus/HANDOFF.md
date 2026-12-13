@@ -174,6 +174,10 @@ against a ~81–83 µs critical path. PDL already overlaps them; there are no ga
   - Fire the PDL trigger only after the spin, or the next kernel's CTAs can take the SMs the late CTAs need (deadlock).
   - Estimate: ~4 µs a block, ~20 ms.
 
+**D0. atomFfn90LnK / atomQkv90LnK wave quantisation (new, 23:30):** 165 tiles of 64 atoms at one block an SM is two waves
+on 114 SMs, the second 45% full. ~96-row tiles would make one wave: est. −9 ms for FFN, plus the same for QKV. Check first
+whether atoms are the wgmma M or N in these kernels (NOTES.md).
+
 **D. More warps for other latency-bound kernels,** the same lesson as flash90:
 - atomFfn90LnK: 1 CTA/SM, 233 KB smem, stalls on wait / short scoreboard, ~29 µs.
 - atomQkv90LnK: 25% occupancy, long scoreboard.
