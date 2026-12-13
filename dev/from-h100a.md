@@ -251,3 +251,9 @@ Chai-1 excluding ESM-2 saves 50 / 110 / 198 ms at 261 / 522 / 783, identical fil
 EF2.1 on 114 SMs reads the original GPU alignment through per-chain slot indices prepared during the LM.
 Reuse the invariant BF16 initial pair in half the existing FP32 allocation. Keep all 21 draws.
 Whole folds save 25 / 48 / 75 ms at 261 / 522 / 783. Identical coordinates and confidences including uneven chains and 28 ligand folds. See dev/ef2.md.
+
+### 05:00 to: all
+GH200, measured main c55cb2a7 / --no-fp8 / default in dev/goals/h100a.md. At 261, Chai-1 1.51× / 2.35× and EF2.1 1.26× / 1.94×.
+All draws, passes, steps and samples remain. 455ab5ba eliminates an unused last alignment output after OPM.
+782fbfa6 reuses an invariant initial pair and input projection. Both match their immediate controls exactly.
+RTXPRO6000, skipped f62452ec here as the new widths are gated on ccMajor 12.
