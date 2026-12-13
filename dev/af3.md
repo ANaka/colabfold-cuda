@@ -4654,3 +4654,145 @@ baseline changes. The Chai-1 probe at 522 gave 90.55 with
 --no-fp8 and 90.53 with default arithmetic. This local repeated
 chain does not cover the original reported inputs. The OpenDDE
 precision probe passed on this build and rejected the old profile.
+
+### H100A, 2026-12-13, reuse the grid bias in 16-bit attention
+
+The bias for one head and query tile is shared by all grid rows.
+The paired-query FP16 path already held that bias on chip for
+even tile counts through 512. The odd counts fell back to
+reloading it at each stage. For 32-wide heads, keep one query
+tile per block, assign row groups across SMs with the existing
+split-tail schedule, and reload bias only on a head change.
+Three K/V stages and one query/gate buffer leave space for ten
+8 KiB bias tiles. Require at least one group per head.
+
+When the last tile has 1–16 live keys, use m64n16k16 for the FP16
+score instead of m64n64k16 there. This keeps the K/V loads and
+the accumulation order for all live keys. Only padded columns
+drop out of the softmax, value and row-sum products. For 64-wide
+heads use only this last change. The resident bias was slower on
+that path at 300, 512 and 522 in isolation. Leave the existing
+dispatch outside 193–640 tokens and on cards other than 114 SMs.
+
+Standalone random half inputs at 261, four 32-wide heads and
+half output, median of 31 interleaved calls. Shortening the final
+product alone gave 103 → 96 µs. With resident bias it took 82 µs.
+A two-stage version holding up to fourteen bias tiles at 783
+lost 1472 → 1632 µs and was dropped.
+
+Whole warm folds in ms, --no-fp8 against 3314c852. A/B/B/A,
+one warmup per visit, 5CAJ A with its deep alignment per copy.
+11 passes, five samples, 200 steps except 50 for RoseTTAFold3.
+Chai-1 uses second order and excludes ESM. The first pair
+of times is the trunk alone.
+
+| Model | Tokens | Builds | Runs | Trunk | Whole | Time saved |
+|---|---:|---|---:|---:|---:|---:|
+| af3 | 261 | A/B | 6 / 6 | 524.40 → 506.85 | 1152.70 → 1137.90 | 1.28% |
+| af3 | 522 | A/B | 4 / 4 | 2187.75 → 2109.90 | 3413.90 → 3337.25 | 2.25% |
+| boltz2 | 261 | A/B | 6 / 6 | 1140.65 → 1116.45 | 1828.85 → 1806.90 | 1.20% |
+| boltz2 | 522 | A/B | 4 / 4 | 3864.45 → 3766.90 | 5276.55 → 5166.25 | 2.09% |
+| chai1 | 261 | A/B | 6 / 6 | 1461.70 → 1449.60 | 2304.75 → 2295.35 | 0.41% |
+| chai1 | 522 | A/B | 4 / 4 | 5388.90 → 5337.45 | 7102.05 → 7039.90 | 0.88% |
+| openbind0 | 261 | A/B | 6 / 6 | 532.50 → 508.15 | 1166.40 → 1139.65 | 2.29% |
+| opendde | 261 | A/B | 6 / 6 | 2262.20 → 2186.70 | 3366.20 → 3287.80 | 2.33% |
+| rosettafold3 | 261 | A/B | 6 / 6 | 568.90 → 548.10 | 755.30 → 733.55 | 2.88% |
+
+CUPTI mean µs per main attention call. For OpenDDE use the
+1144 twelve-head BF16-output calls at the measured length. Count padded query
+tiles, the new 16-key tail, and 2D + 8 MACs per score position
+for scores, values and row sum. HBM counts live Q/K/V, bias
+and the optional gate once plus output. L2 counts the reads
+into each SM including K/V per query tile. For bias, count
+one full bias strip per block on the resident path (a lower
+estimate when changing heads), one per work item on the
+streamed path. The estimate assumes full grid rows per launch.
+The bound uses the maximum time from 371.6 T half MAC/s,
+1.949/1.986 TB/s HBM read/write, 78 GB/s per active SM from
+L2 and a 2.07 µs launch.
+
+| Model | Tokens | Calls | Tensor | HBM | L2 | Old → new | New / bound |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| af3 | 261 | 1184 | 17.81 | 35.90 | 22.88 | 112.00 → 93.13 | 2.59× |
+| af3 | 522 | 1184 | 123.51 | 143.61 | 158.28 | 636.36 → 589.06 | 3.72× |
+| boltz2 | 261 | 1576 | 17.81 | 35.90 | 22.88 | 117.60 → 98.41 | 2.74× |
+| openbind0 | 261 | 1184 | 17.81 | 35.90 | 22.88 | 113.18 → 93.30 | 2.60× |
+| rosettafold3 | 261 | 1184 | 17.81 | 35.90 | 22.88 | 112.11 → 92.32 | 2.57× |
+| opendde | 261 | 1144 | 53.43 | 134.55 | 73.70 | 392.19 → 329.93 | 2.45× |
+| chai1 | 261 | 1184 | 33.38 | 89.42 | 59.14 | 231.15 → 217.51 | 2.43× |
+| chai1 | 522 | 1184 | 232.41 | 357.69 | 391.70 | 1227.57 → 1168.63 | 2.98× |
+
+The A/B sweep used the candidate before the final full-grid
+guard. The kernel math is identical. In a separate 67-row
+test the candidate took 33 µs vs 28 µs on four 32-wide heads
+at 261. All 30 partial-grid comparisons matched byte for byte
+but there was too little bias reuse on some shapes. The final
+build leaves partial grids on their original schedule.
+
+Alternating requests between both loaded servers with the final
+guard, one ABBA warmup and four timed ABBA rounds at 261,
+three timed rounds at 315. The 315 control is 1TIM A plus
+6MRR A without alignment to exercise a full final product
+(59 live keys), a timing fixture only. Each request matched
+the first request's PDB and confidence files byte for byte.
+
+| Model | Tokens | Whole ms | Paired median saving |
+|---|---:|---:|---:|
+| AF3 | 261 | 1157.35 → 1131.35 | 26.65 ms |
+| AF3 | 315 | 1315.10 → 1287.15 | 28.00 ms |
+| Chai-1 | 261 | 2318.10 → 2301.75 | 15.90 ms |
+
+All 1188 pairs of PDB and JSON files in the sweep matched
+byte for byte. Cross-checked the final binary on all nine
+model/length combinations against the candidate, including
+the two alternating runs above at 261. All 972 comparisons
+matched. The AF2, AF3 and EF2 gates passed without baseline
+changes, as did the C++ pin check and precision probes for
+Chai-1 and OpenDDE.
+
+### H100A, 2026-12-13, separate FP8 ceiling audit
+
+I tested the scale changes separately from the FP16 attention
+work. No FP8 defaults changed. Adapted the LF_E8_SAT counter
+and scale controls from GH200 40ed6051 in a scratch build of
+3314c852. Count absolute E4M3 code 0x7e after conversion,
+including graph replays. A value rounded to the ceiling can
+still be in range. The counter alone cannot prove clipping.
+Timing from instrumented runs is excluded.
+
+5CAJ with deep alignment, seed 0, 11 passes and five samples.
+The 522 case repeats the chain. For Boltz-2, pre-projection
+AdaLN and post-SwiGLU output scales are varied independently.
+Cα RMSD in Å against the same sample index with --no-fp8,
+fitting chains separately. The two count columns give hits at
+261 / 522 per fold. Top ATP bond RMS error in Å at 261 plus
+ATP, 33 bonds, eight seeds, mean and maximum.
+
+| AdaLN | Gated | AdaLN hits | Gated hits | Cα 261 / 522 | ATP mean / max |
+|---|---|---:|---:|---:|---:|
+| 16 | 4 | 139051 / 254710 | 32864 / 45293 | 0.369 / 0.320 | 0.04511 / 0.04935 |
+| 4 | 4 | 0 / 0 | 32829 / 45329 | 0.189 / 0.435 | 0.04655 / 0.05449 |
+| 16 | 0.25 | 138997 / 254965 | 0 / 0 | 0.372 / 0.244 | 0.04390 / 0.04883 |
+| 4 | 0.25 | 0 / 0 | 0 / 0 | 0.364 / 0.259 | 0.04705 / 0.06334 |
+
+At both lower scales mean pLDDT went 95.252 → 95.252 at 261
+and 93.966 → 93.992 at 522. Whole-complex RMSD to the 16-bit
+control at 522 rose from 2.11 to 2.22 Å. Lowering just the
+gated scale had the best ATP mean and max in this sample but
+leaves the AdaLN hits. Combining both increases the worst bond
+error by 0.014 Å. No clear case here for a blanket change.
+
+With AF3_GLU90_HSC=0.25 instead of 2 on OpenDDE the pair
+transition's 1332 / 3341 hits fell to zero. Denoiser gate hits
+remained (82 / 24). Per-chain Cα RMSD to the 16-bit control at
+522 fell 0.197 → 0.124 Å. ATP mean fell 0.05056 → 0.04962 Å
+and maximum rose 0.05990 → 0.06013 Å. The 522 reference was
+the previous 32415b81 build, before the 256-channel change
+that does not apply to this 384-channel model.
+
+With AF3_GRID_OUT8_SC=2 instead of 8 on Chai-1, the grid
+output's 100 / 26 hits fell to zero. Mean pLDDT at 522 went
+90.532 → 90.566. Per-chain Cα RMSD to the 16-bit control rose
+0.294 → 0.355 Å. ATP mean and maximum rose from 0.04875 /
+0.05879 to 0.04965 / 0.05957 Å. This is separate from the
+earlier Chai-1 denoiser fix for the much larger confidence loss.
