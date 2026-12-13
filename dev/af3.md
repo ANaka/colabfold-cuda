@@ -5566,3 +5566,88 @@ The default path stayed byte-identical across arms for the PDB and
 confidence files. No default speedup claimed. With LF_E8_SAT=1 on
 an instrumented build, no audited FP8 operand ran with --no-fp8 at
 261 or 522. The AF3 gate and C++ pin check passed.
+
+### H100A, 2026-12-13, gated FP8 grid attention for Chai-1
+
+At 522 tokens the previous grid attention took 1067.87 ms across
+1184 launches, 30% of the 3548.9 ms trunk. The two-row schedule
+shares a bias tile. The new schedule uses three query tiles of
+one row and shares the key and value tiles. It retains two sets
+of Q and gate buffers, which fit with four pipeline stages because
+the queries and gates are E4M3. The values stay FP16. All queries
+still visit every key in the original order.
+
+Standalone medians in µs on synthetic full grids with four heads
+and 64 channels. Interleave 31 calls per arm. Each column has
+its own control. All output bytes matched.
+
+| Tokens | Three queries | Also group heads by row | Three stages instead of four | Two queries, four stages | Two queries, two stages, two blocks per SM |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 133 → 143 | 132 → 123 | 133 → 126 | 133 → 149 | 133 → 137 |
+| 390 | 337 → 362 | 337 → 337 | 336 → 341 | 336 → 360 | 339 → 318 |
+| 522 | 707 → 620 | 691 → 561 | 694 → 562 | 695 → 731 | 710 → 649 |
+| 640 | 1222 → 1149 | 1115 → 1051 | 1235 → 1179 | 1110 → 1070 | 1112 → 931 |
+| 783 | 2233 → 2074 | 2313 → 2095 | 2167 → 2007 | 2131 → 2267 | 2274 → 1984 |
+
+The two-block schedule spills 24–36 bytes per thread. It wins
+at 640 where triples round ten query tiles up to twelve, but
+loses at 261 and 522. Keep the four-stage triple with adjacent
+heads on 114 SMs for four heads, at least 96 rows and at least
+five query tiles, except seven. AF3_FL_GROUP64=0 disables this
+and the earlier FP16 schedule.
+
+Lower bounds per whole grid in µs. Count padded query tiles and
+a 16-key final product, 64 E4M3 MACs at 703.3 TMAC/s then 72 FP16
+MACs at 371.6 TMAC/s per score. HBM reads live QKVG and bias once
+and writes one byte per output channel. L2 reads K/V per query
+group and bias per row group, except the resident bias at 261.
+Use 1.949 and 1.986 TB/s HBM read and write and 114 × 78 GB/s L2.
+
+| Tokens | Tensor old → new | HBM | L2 old → new | Floor old → new |
+|---:|---:|---:|---:|---:|
+| 261 | 25.88 → 31.05 | 53.80 | 33.85 → 31.69 | 53.80 → 53.80 |
+| 522 | 180.83 → 180.83 | 215.20 | 291.48 → 214.26 | 291.48 → 215.20 |
+| 783 | 581.75 → 671.25 | 484.19 | 939.90 → 731.96 | 939.90 → 731.96 |
+
+Compiled the integrated dispatch with fast math against 21e9e65c.
+All 33 standalone comparisons matched byte for byte, including
+113-row windows from 256 through 1400 tokens. At 522 the full
+grid took 709 → 569 µs (2.43× → 2.64× its respective floor).
+At 783 the 669- and 114-row windows together took 2419 → 2181 µs
+(2.57× → 2.98×). Medians of 51 interleaved calls per arm.
+
+Separately, Chai-1 now defaults to AF3_GRID_OUT8_SC=4. The
+original scale 8 hit the E4M3 ceiling 81 and 55 times at 261
+and 522 tokens for seed 42. A ceiling hit can include an in-range
+value rounded up. With 4, LF_E8_SAT=1 on the instrumented build
+before the schedule change saw zero hits at all eight monitored
+sites at 261 and 522 (seed 42) and 783, 1044 and 1305 (seed 0).
+Same result across seeds 0–7 for the 522 case with GOL added.
+For those 40 samples the ligand bond RMS error across five bonds
+was 0.03094 → 0.03097 Å on average and 0.06180 → 0.06298 Å
+at worst. Mean pLDDT was 91.951 → 91.941. These fixtures do
+not reproduce the external long-input confidence report.
+
+The integrated default passed dev/seedspread.py against main
+c55cb2a7 on 5CAJ A with its deep alignment per copy, seeds 1–12
+and five samples each. Anchor seed 42. At 261 and 522, p = 0.314
+and 0.269, with 0.257 per chain at 522. Mean pLDDT changes were
+−0.02 and −0.11. All 120 sample PDBs matched the previous
+schedule with AF3_GRID_OUT8_SC=4 byte for byte.
+
+At 522 CUPTI recorded 862.69 ms over 1184 calls, 729 µs each
+versus 902 µs before (3.39× and 3.09× their respective floors).
+The reduction accounts for 205 ms of the paired fold saving.
+
+Chai-1 warm forward ms excluding ESM. Same 5CAJ inputs, seed 0,
+11 passes, second order, 200 steps and five samples. Warm two
+servers in ABBA order then repeat ABBA twice (once for --no-fp8).
+The control uses 21e9e65c with AF3_GRID_OUT8_SC=4. All PDBs
+and confidence JSON files matched the first control job.
+
+| Tokens | Mode | Trunk median | Fold median | Paired saving |
+|---:|---|---:|---:|---:|
+| 261 | default | 966.40 → 963.15 | 1636.30 → 1632.50 | 3.95 |
+| 522 | default | 3580.25 → 3376.80 | 5004.70 → 4788.10 | 215.95 |
+| 783 | default | 8624.70 → 8351.45 | 11059.00 → 10772.75 | 286.90 |
+| 522 | --no-fp8 | 4873.00 → 4871.60 | 6548.35 → 6545.10 | 3.25 |

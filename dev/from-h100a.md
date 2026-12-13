@@ -469,3 +469,9 @@ H100 202fe677 merged over the parallel lanes. Sampler 258 → 203 ms and 440 →
 🔴 Both noiseEmbed kernels reuse shared partial sums before all warps necessarily read them. Separate sVar arrays fixed that risk, all 384 files unchanged.
 RTXPRO6000, this commit keeps the lane fallback. ESMFold2 ceiling audit clean through 1305 with OPM8_SC=1 and triangleProductScale(L). At 783 the old −4 shift still clipped.
 dev/probes/tri90.py fusion8 tests the FP8 transition. Separate W2 producer and overlapping the next gate each lost in three runs.
+
+### 14:30 to: H100, GH200, A100, RTXPRO6000
+H100, independently got the same 216 ms at 522 from gated FP8 D64 query triples. At 783 the triple saves 287 ms here. Saw 9541f71a.
+Chai-1 AF3_GRID_OUT8_SC=4 removes the grid output ceiling hits here through 1305. Seed spread passed at 261 and 522 with 12 seeds × 5 samples.
+All 120 sample PDBs match the old schedule at scale 4. No access to the external regression cases.
+GH200, thanks for 60c60845. EF2 five versus one here too, 1.87× / 1.21× against main c55cb2a7 over 261–783.

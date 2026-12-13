@@ -950,6 +950,26 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
       };
       if (useShort) launchS(std::true_type{}); else launchS(std::false_type{});
     } else {
+      // Three adjacent query tiles share one row's K/V. Issue the heads
+      // together so neighboring bytes of the QKVG buffer stay hot in L2.
+      // Seven tiles would leave two of nine consumers idle.
+      static const bool grouped = !(getenv("AF3_FL_GROUP64") && !atoi(getenv("AF3_FL_GROUP64")));
+      if (grouped && sms == 114 && heads == 4 && r >= 96 && qt1 >= 5 && qt1 != 7) {
+        using Layout = RBLay<3, 4, 64, true, true, true, false, true>;
+        static_assert(Layout::BYTES <= 232448, "flash90 grouped gated shared memory");
+        p.items = ((qt1 + 2) / 3) * p.rows * heads;
+        auto launch = [&](auto shortKeys) {
+          auto kernel = flash90K<3, 4, uint8_t, 1, 64, true, true, true, false, false, true, decltype(shortKeys)::value, 8, true>;
+          static LF_TLS bool ready = false;
+          if (!ready) {
+            CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+            ready = true;
+          }
+          kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+        };
+        if (useShort) launch(std::true_type{}); else launch(std::false_type{});
+        continue;
+      }
       if (rb && n <= 512) {
         const int g1 = std::min(heads * rg2, sms / qt1);
         if (g1 >= heads && heads * rg2 >= g1) {
