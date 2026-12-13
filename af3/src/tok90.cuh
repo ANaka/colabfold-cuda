@@ -51,6 +51,7 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
+  PDL_WAIT(); PDL_TRIGGER();
   constexpr bool SINGLE = MB >= 3;
   using L = Lay<R, NST, QKV, SINGLE>;
   extern __shared__ uint8_t smem_raw[];
@@ -362,7 +363,7 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
       return;
     }
   }
-  tok90K<R, NST, MB, false, QKV><<<(unsigned)(SINGLE ? p.items : std::min(p.items, sms * MB)), L::THREADS, L::BYTES, STREAM>>>(p);
+  pdlLaunch(tok90K<R, NST, MB, false, QKV>, dim3((unsigned)(SINGLE ? p.items : std::min(p.items, sms * MB))), dim3(L::THREADS), (size_t)L::BYTES, p);
 }
 // the shipped forms, by test_tok90 on a GH200 (us a call over 24 back to back, against flashGridHalf's 64-key form; one sample):
 // one query tile a block and two blocks an SM - 256 tokens 6.0 / 9.1, 384 7.5 / 11.7, 512 8.8 / 13.9, 768 13.8 / 23.8,

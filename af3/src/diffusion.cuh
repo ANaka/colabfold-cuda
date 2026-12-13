@@ -725,6 +725,7 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
                       const half* scale, const half* shift, int lds, half* out, int period,
                       const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2) {
   constexpr int B = Dual ? 2 : 1;
+  PDL_WAIT(); PDL_TRIGGER();
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int c = warp * 256 + lane * 4;
   const size_t token = blockIdx.y, base = (blockIdx.x * (size_t)period + token) * 768 + c;
@@ -803,8 +804,8 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
               rows == 5 * period && hopperKernels() && tri90::smCount() == 114 && !fp8TriHopper()) {
             auto kernel = out2 ? gatedAddAdaLnSamplesK<R, true> : gatedAddAdaLnSamplesK<R, false>;
-            kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
-                                                       scale2, shift2, out2, y2, gate2);
+            pdlLaunch(kernel, dim3(5, period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period,
+                      scale2, shift2, out2, y2, gate2);
             return;
           }
         }

@@ -28,3 +28,20 @@ the 50 MB L2 should cut both. Forced the existing chunk loop (gridAttention, fus
 qkvg each): per call flash90 91.6 -> 2 x 51.1 us, gin90 44.9 -> 2 x 29.8, goutg90 31.6 -> 2 x 18.3; trunk 496 -> 530 ms.
 Half the rows in L2 bought nothing - these kernels are not HBM-bound at 261 tokens (latency / pipeline-bound: a smaller
 grid only adds tail). Not kept.
+
+## Programmatic dependent launch (kept as plumbing, no gain yet)
+common.cuh `pdlLaunch` / `PDL_WAIT` / `PDL_TRIGGER` (AF3_PDL=0: off); the diffusion block's four hand kernels (gatedAddAdaLnSamplesK,
+tok90K, f16CtK, upSwigluF16Pers1K) launched with it, wait-then-trigger at entry. nsys shows it engages (the next kernel starts
+3-7 us before the previous ends: tok90->f16Ct -6.1, f16Ct->AdaLN -7.0, AdaLN->upSwiglu -2.7 us), diffusion 553 -> 554 ms: the
+early CTAs only wait. A gain needs useful work before the wait (weight tiles by TMA) - round 2.
+
+## Samples vs diffusion time (16-bit, warm)
+1 / 2 / 3 / 5 / 10 samples: 273 / 316 / 398 / 555 / 1015 ms. From 3 samples on each costs 80-90 ms: at 5 the card is full, so
+lanes of samples on streams (ef2's sampleMany) cannot buy much here; the per-sample work itself runs at ~25% of the tensor peak.
+
+## ncu speed-of-light (one warm instance each; base clocks, so durations read long)
+Every top kernel is LATENCY-bound - no throughput above 65%, one CTA of 8-12 warps an SM:
+flash90K compute 48% / memory 38% / DRAM 26% / occupancy 26%; trans90K 47/48/7/14; tin90K 31/53/21/12; gin90K 28/40/40/12;
+toutg90K 41/38/35/12; goutg90K 43/44/43/18; contraction (cuBLAS) 36/65/53/15; upSwigluF16Pers1K 48/47/12/15;
+tok90K 29/43/19/25; f16CtK 29/25/13/6 (84 CTAs, 0.74 waves); gatedAddAdaLnSamplesK 26/33/33/40; atomFfn90LnK 17/26/14/13;
+atomQkv90LnK 14/29/13/24; atomAttentionMMA 25/43/25/20.
