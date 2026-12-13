@@ -64,13 +64,16 @@ __global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int
 }
 
 #if LF_GIN90
-template <int... Ks> __device__ __forceinline__ void slab(float (&acc)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
-  (tr90::mmaSS8<Ks * 32>(acc, alo, ahi, blo, bhi), ...);
+template <bool FIRST, int... Ks> __device__ __forceinline__ void slab(float (&acc)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
+  ([&] {
+    if constexpr (FIRST && Ks == 0) tr90::mmaSS8_0<0>(acc, alo, ahi, blo, bhi);
+    else tr90::mmaSS8<Ks * 32>(acc, alo, ahi, blo, bhi);
+  }(), ...);
 }
 template <int C, int S> __device__ __forceinline__ void slabs(float (&acc)[64], uint32_t aU, uint32_t wU) {
   if constexpr (S < C / 128) {
     const uint64_t da = tr90::desc(aU + S * 8192), db = tr90::desc(wU + S * 16384);
-    slab<0, 1, 2, 3>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
+    slab<S == 0, 0, 1, 2, 3>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
     slabs<C, S + 1>(acc, aU, wU);
   }
 }
@@ -84,7 +87,7 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
   using namespace tr90;
   using LY = Lay<C>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
   uint8_t* sW = smem + LY::W_O;
   const int tid = threadIdx.x, wg = tid >> 7, wt = tid & 127, warp = wt >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
   uint8_t* sS = smem + wg * ST * LY::STG;                              // this warpgroup's stages
@@ -133,9 +136,6 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
     }
     barWait(full + st, (it / ST) & 1);
     float acc[64];
-#pragma unroll
-    for (int i = 0; i < 64; ++i) { acc[i] = 0.f; }
-    fenceF(acc);
     wgFence();
     slabs<C, 0>(acc, su(sS) + st * LY::STG, wU);
     wgCommit();
@@ -296,7 +296,10 @@ constexpr int SLOT16 = 128 * 384 * 2, SMEM16 = 2 * SLOT16 + 32768 + 128;
 #if LF_GIN90
 template <int... I>
 __device__ __forceinline__ void product16(float (&acc)[64], const uint32_t (&a)[24][4], uint64_t d, std::integer_sequence<int, I...>) {
-  (tr90::mmaRS<(I / 4) * 16384 + (I % 4) * 32>(acc, a[I], (uint32_t)d, (uint32_t)(d >> 32)), ...);
+  ([&] {
+    if constexpr (I == 0) tr90::mmaRS0<0>(acc, a[0], (uint32_t)d, (uint32_t)(d >> 32));
+    else tr90::mmaRS<(I / 4) * 16384 + (I % 4) * 32>(acc, a[I], (uint32_t)d, (uint32_t)(d >> 32));
+  }(), ...);
 }
 #endif
 __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ PlaneParams p) {
@@ -356,8 +359,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
     for (int t = 0; t < 15; ++t) {
       int s = (t + 1) & 1;
       barWait(full + s, ((t + 1) >> 1) & 1);
-      float acc[64] = {};
-      fenceF(acc);
+      float acc[64];
 #pragma unroll
       for (int k = 0; k < 24; ++k) fenceR4(a[k]);
       wgFence();
@@ -403,7 +405,7 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
   using LY = LayR<C>;
   constexpr bool DIRECT = std::is_same_v<P, PlaneParams>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
   const int tid = threadIdx.x, wg = tid >> 7, wt = tid & 127, warp = wt >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
   uint8_t* sA = smem + LY::A_O + wg * LY::A_B;
   uint16_t* sOa = reinterpret_cast<uint16_t*>(smem + LY::OUT_O + wg * LY::OUT_B);
@@ -456,9 +458,6 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
       barWait(wFull + st, par);
       if (wg == 1) barWait(d0 + st, par);            // after the first warpgroup's products on this stage
       float acc[64];
-#pragma unroll
-      for (int i = 0; i < 64; ++i) { acc[i] = 0.f; }
-      fenceF(acc);
       wgFence();
       slabs<C, 0>(acc, su(sA), su(smem) + st * LY::W_B);
       wgCommit();

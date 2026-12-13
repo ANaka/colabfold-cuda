@@ -352,20 +352,17 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
     for (int j = 0; j < TIK / BH; ++j, w += 3) {
       const int s1 = w % T_NSLOT, s2 = (w + 1) % T_NSLOT, s3 = (w + 2) % T_NSLOT;
       const uint32_t w1 = sW_u + s1 * T_SLOT, w2 = sW_u + s2 * T_SLOT, w3 = sW_u + s3 * T_SLOT;
-#pragma unroll
-      for (int e = 0; e < 32; ++e) { a[e] = 0.f; b[e] = 0.f; }
-      fence_regs(a); fence_regs(b);
       // H100A e80f5de: alternate the two warpgroups' up projections on the 114-SM BF16 residual path.
       if constexpr (TMA) {
         if (cw || j) named_bar_sync(3 + cw, 256);
       }
       mbar_wait(wFull + s1, (w / T_NSLOT) & 1);
       wgmma_fence();
-      chainSS<TMA>(a, dxa, smem_desc(w1));
+      chainSS<true>(a, dxa, smem_desc(w1));
       wgmma_commit();                                     // (a's chain its own group: silu(a) runs under b's)
       mbar_wait(wFull + s2, ((w + 1) / T_NSLOT) & 1);
       wgmma_fence();
-      chainSS<TMA>(b, dxa, smem_desc(w2));
+      chainSS<true>(b, dxa, smem_desc(w2));
       wgmma_commit();
       if constexpr (TMA) {
         if (!cw || j + 1 < TIK / BH) asm volatile("bar.arrive %0, 256;" :: "r"(4 - cw) : "memory");
@@ -1278,12 +1275,14 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
     if (attrs.insert((const void*)kernel).second) smemAttrNamed(kernel, (size_t)T_SMEM, "tri90::transIn90K");
     kernel<<<grid, NTHR, T_SMEM, STREAM>>>(p);
   };
-  const bool residualTma = !w8 && PAIR16 && TI == 1024 && smCount() == 114;
+  const bool residualTma = !w8 && PAIR16 && (TI == 1024 || TI == 512) && smCount() == 114;
   if ((w8 || residualTma) && P < ((size_t)1 << 31)) {
     p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.dst ? p.dst : pair, {(uint64_t)CZ, (uint64_t)P, 1}, {(uint64_t)CZ * 2, (uint64_t)P * CZ * 2},
                   {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    if (residualTma) launch(transIn90K<true, false, 1024, true>);
-    else if (p.dst) {
+    if (residualTma) {
+      if (TI == 512) launch(transIn90K<true, false, 512, true>);
+      else launch(transIn90K<true, false, 1024, true>);
+    } else if (p.dst) {
       if (TI == 512) launch(transIn90SRK<512, true>); else launch(transIn90SRK<1024, true>);
     } else {
       if (TI == 512) launch(transIn90SRK<512, false>); else launch(transIn90SRK<1024, false>);
