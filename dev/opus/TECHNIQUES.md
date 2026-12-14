@@ -41,6 +41,9 @@ it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_
 - `cuobjdump -sass` for `WARPGROUP.DEPBAR` after every wgmma.
 - A build that "succeeds" may be stale: check for `^built`, since `| tail` masks the exit code.
 
+**Check ligand bond geometry, not only protein pLDDT/pTM.** Precision regressions (e.g., quantising AdaLN scale/shift
+weights) can leave protein pLDDT flat while visibly degrading ligand bond dRMSD (`0.0478 -> 0.0539 Å`).
+
 **ncu: for the bound type, not the cost.** ncu runs a kernel alone, with cold caches and no PDL overlap.
 - Its stall mix and speed-of-light percentages say whether a kernel is latency-, issue-, L2- or tensor-bound. Use that.
 - Its durations mislead: gatedAddAdaLn is 7.8 µs isolated and ~3.2 µs on the fold's critical path; the QKV GEMM is
@@ -69,7 +72,7 @@ it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_
 
 4. **Hide ALU work and loads under in-flight wgmma.** Commit the wgmma, do the independent work, then wait.
    - Examples: toutg/goutgGin gates and bias behind the product (5f59d360), and the gathered tile read and its stage
-     released before the gate product's wait (GT_XE, from astra-63).
+     released before the gate product's wait (GT_XE + goutgGin reg residual, 9c079e0c).
 
 5. **Cut epilogue instructions: these kernels are issue-bound.** At 1-2 warpgroups per SM, time follows the instruction
    count.
@@ -97,8 +100,11 @@ it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_
     - CUDA graphs plus a conditional-while device loop for the diffusion (3da1d313).
     - The single track forked onto a second stream, which hides about half of it.
     - Confidence, scoring and PDB writing overlapped (9b9830bf, 1ca90f20).
-    - The MSA unpacked on the GPU with asynchronous allocations (51d69b44).
-    - The preconditioning GEMMs on cuBLASLt with a bias epilogue and exact K (c17d3311).
+    - The MSA unpacked on the GPU with a 16-slot pinned index ring and async pool allocations, removing the per-pass
+      host unpack and `cudaEventSynchronize` stall (51d69b44).
+    - The preconditioning GEMMs on cuBLASLt with a fused bias epilogue, exact K (384 vs 392-padded), Hopper large-tile
+      heuristics, and zero-host-sync device-pointer FP8 scaling (`A/B_SCALE_POINTER`) on the gate path while keeping
+      AdaLN scale/shift (`wNorm`) in FP16 (c17d3311).
 
 ## 3. Patterns that kept losing (do not repeat without a new reason)
 
@@ -123,7 +129,13 @@ it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_
   - The side kernels cannot co-reside with the pair kernels, which fill the register file. Their cost is SM-time
     wherever they go.
 - **Row-chunking for L2 residency at 261 tokens:** +34 ms. These kernels are not HBM-bound at this size.
-- **e4m3 QKV input:** faster, but 0.25 Å and −0.7 pLDDT. Declined on accuracy.
+- **e4m3 QKV input and AdaLN `wNorm` quantisation:** faster, but e4m3 QKV cost 0.25 Å and −0.7 pLDDT, and e4m3
+  `wNorm` (AdaLN scale/shift) degraded ligand bond geometry (`0.0478 -> 0.0539 Å`). Declined on accuracy.
+- **Eager diffusion steps before conditional graph capture (`AF3_DIFF_EAGER=1..3`):** +0.2..+1.7 ms. Without profiler
+  overhead, `cudaGraphInstantiate` already finishes under `preG`, so eager steps only trade zero-overhead graph replay
+  for host launch latency.
+- **CUDA graph capture on one-shot heads (`AF3_CONF_GRAPH=1`):** capture/instantiate overhead outweighs the launch
+  savings when a head only runs once per sample.
 
 ## 4. Working habits that paid
 
