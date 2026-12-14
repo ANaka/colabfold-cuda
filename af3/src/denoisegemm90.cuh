@@ -43,6 +43,10 @@ __device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
   asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n}\n"
                :: "r"(smem_u32(b)), "r"(bytes) : "memory");
 }
+__device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+  asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0];\n}\n"
+               :: "r"(smem_u32(b)) : "memory");
+}
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t phase) {
   uint32_t ok = 0;
   while (!ok) {
@@ -930,6 +934,162 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
 #endif
 }
 
+// Persistent warp-specialized 384-thread (no setmaxnreg, 154-reg static budget -> 0 spills, 192 KB SMEM <= 196 KiB carveout)
+// FP16 128x256 ZeroY GEMM for multi-wave (522 tok) with PDL weight preload, elect.sync producer, and nt-outer tile order.
+template <int ST, int KFIX = 0>
+__global__ void __launch_bounds__(384, 1)
+f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 128, BN = 256, BK = 64;
+  constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  uint64_t* empty = full + ST;
+
+  const int tid = threadIdx.x, wg_all = tid >> 7, lane = tid & 31;
+  const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
+  const int nTilesN = p.N >> 8;
+  const int totalTiles = p.mTiles * nTilesN;
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 8); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg_all == 0) {
+    if (tid >= 32) return;
+    unsigned el;
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el));
+    if (el) {
+      int u = 0;
+      for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+        // nt-outer: Wave 1 reads only ~6 weight columns shared 21-way across SMs (halves cold DRAM B reads vs mt-outer!).
+        const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+        const int m0 = mt * BM, n0 = nt * BN;
+        if (u == 0) {
+#pragma unroll
+          for (int s = 0; s < ST; ++s) {
+            if (s < nch) {
+              mbar_expect(full + s, SB);
+              tma_load_2d(sB + s * BB,          &p.tmW, full + s, s * BK, n0);
+              tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, s * BK, n0 + 128);
+            }
+          }
+          PDL_WAIT();
+          PDL_TRIGGER();
+#pragma unroll
+          for (int s = 0; s < ST; ++s) {
+            if (s < nch) { tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0); ++u; }
+          }
+#pragma unroll 1
+          for (int ch = ST; ch < nch; ++ch, ++u) {
+            const int s = u % ST;
+            mbar_wait(empty + s, ((u / ST) - 1) & 1);
+            mbar_expect(full + s, SB);
+            tma_load_2d(sA + s * AB,          &p.tmX, full + s, ch * BK, m0);
+            tma_load_2d(sB + s * BB,          &p.tmW, full + s, ch * BK, n0);
+            tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, ch * BK, n0 + 128);
+          }
+        } else {
+#pragma unroll 1
+          for (int ch = 0; ch < nch; ++ch, ++u) {
+            const int s = u % ST;
+            if (u >= ST) mbar_wait(empty + s, ((u / ST) - 1) & 1);
+            mbar_expect(full + s, SB);
+            tma_load_2d(sA + s * AB,          &p.tmX, full + s, ch * BK, m0);
+            tma_load_2d(sB + s * BB,          &p.tmW, full + s, ch * BK, n0);
+            tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, ch * BK, n0 + 128);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  const int wg = __shfl_sync(~0u, wg_all - 1, 0), wiw = (tid >> 5) & 3;
+  const int g = lane >> 2, tig = lane & 3;
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)wg * (uint32_t)(64 * BK * 2);
+  const uint32_t sB_u = smem_u32(sB);
+
+  auto storeZeroY = [&](float (&acc)[128], int m0, int n0) {
+    const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+    for (int gg = 0; gg < 8; ++gg) {
+      const int b = gg * 16;
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const int row = side ? r1 : r0, o = side ? 2 : 0;
+        const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
+        const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
+        const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
+        const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
+        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
+        const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
+        const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
+        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
+        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
+        if (row < p.M) {
+          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
+          *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = out4;
+        }
+      }
+    }
+  };
+
+  if constexpr (KFIX > 0 && ((KFIX >> 6) % ST == 0) && (((KFIX >> 6) / ST) & 1) == 1) {
+    // Specialized KFIX=768, ST=4 (12 chunks -> phase flips each tile): unroll 4 with zero modulo/div in inner loop!
+    int phase = 0;
+    for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+      const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+      const int m0 = mt * BM, n0 = nt * BN;
+      float acc[128];
+      mbar_wait(full + 0, phase);
+      stepF16<256, 0>(acc, sA_u, sB_u);
+#pragma unroll 4
+      for (int ch = 1; ch < (KFIX >> 6); ++ch) {
+        const int cur = ch % ST, prev = (ch - 1) % ST;
+        mbar_wait(full + cur, phase ^ ((ch / ST) & 1));
+        stepF16<256, 1>(acc, sA_u + (uint32_t)(cur * AB), sB_u + (uint32_t)(cur * BB));
+        wgmma_wait<1>();
+        if (lane == 0) mbar_arrive(empty + prev);
+      }
+      wgmma_wait<0>();
+      if (lane == 0) mbar_arrive(empty + (ST - 1));
+      phase ^= 1;
+      storeZeroY(acc, m0, n0);
+    }
+  } else {
+    int u = 0;
+    for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+      const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+      const int m0 = mt * BM, n0 = nt * BN;
+      float acc[128];
+      {
+        const int cur = u % ST;
+        mbar_wait(full + cur, (u / ST) & 1);
+        stepF16<256, 0>(acc, sA_u + (uint32_t)(cur * AB), sB_u + (uint32_t)(cur * BB));
+        ++u;
+      }
+      for (int ch = 1; ch < nch; ++ch, ++u) {
+        const int cur = u % ST, prev = (u - 1) % ST;
+        mbar_wait(full + cur, (u / ST) & 1);
+        stepF16<256, 1>(acc, sA_u + (uint32_t)(cur * AB), sB_u + (uint32_t)(cur * BB));
+        wgmma_wait<1>();
+        if (lane == 0) mbar_arrive(empty + prev);
+      }
+      wgmma_wait<0>();
+      if (lane == 0) mbar_arrive(empty + ((u - 1) % ST));
+      storeZeroY(acc, m0, n0);
+    }
+  }
+#endif
+}
+
 inline void makeMap2D(CUtensorMap* m, CUtensorMapDataType dt, const void* ptr,
                       int cols, int rows, size_t rowBytes, int boxC, int boxR,
                       CUtensorMapSwizzle sw = CU_TENSOR_MAP_SWIZZLE_128B) {
@@ -1039,7 +1199,7 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
 template <int ST, int KFIX = 0>
 inline void launchF16Tile256(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
   constexpr int BM = 128, BN = 256, BK = 64;
-  constexpr int smem = ST * (BM + BN) * BK * 2 + ST * 8 + 128;
+  constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
   static LF_TLS bool attrSet = false;
   if (!attrSet) {
     CK(cudaFuncSetAttribute(f16Tile256ZeroYK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
@@ -1051,6 +1211,24 @@ inline void launchF16Tile256(const half* x, const half* wKMajor, half* out, int 
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
   const dim3 grid((unsigned)p.mTiles, (unsigned)(N / BN));
   pdlLaunch(f16Tile256ZeroYK<ST, KFIX>, grid, dim3(256), smem, p);
+}
+
+template <int ST, int KFIX = 0>
+inline void launchF16Tile256Persist(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
+  constexpr int BM = 128, BN = 256, BK = 64;
+  constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  static LF_TLS bool attrSet = false;
+  if (!attrSet) {
+    CK(cudaFuncSetAttribute(f16Tile256WsPersistK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    attrSet = true;
+  }
+  F16N256P p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, 128);
+  p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
+  const int total = p.mTiles * (N / BN);
+  pdlLaunch(f16Tile256WsPersistK<ST, KFIX>, dim3((unsigned)std::min(total, sms)), dim3(384), smem, p);
 }
 
 inline int smCount() {

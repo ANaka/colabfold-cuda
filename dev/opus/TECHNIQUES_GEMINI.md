@@ -189,6 +189,20 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
         - **8-bit 522:** trunk **`952.7 -> 944.1 ms` (`-8.6 ms`!! min `939.8 ms`)**, diff **`507.0 -> 504.5 ms` (`-2.5 ms`, min `501.2 ms`)**, total **`1501.0 ms` (`-10.1 ms`!! min `1492.2 ms` — SUB-1500 ms!!)**
         - **16-bit 522:** trunk **`1125.6 -> 1108.6 ms` (`-17.0 ms`!! min `1103.2 ms`)**, diff **`592.6 -> 589.4 ms` (`-3.2 ms`, min `585.3 ms`)**, total **`1749.8 ms` (`-23.6 ms`!! SUB-1750 ms MEDIAN!! min `1749.0 ms`!!)**
 
+26. **Breaking `1490.6 ms` 8-bit 522 (`-11.1 ms`!) & `1747.5 ms` 16-bit 522 (`-7.3/-11.2 ms`!): Persistent 522 QKV & 16-bit UpSwiGLU (beating cuBLASLt!) + Claude's `LNH -> tin90K` fusion (`48 -> 1` `lnh90K` calls/recycle):**
+    - **Persistent 384-thread no-`setmaxnreg` 522 QKV (`f16Tile256WsPersistK<4, 768>`, `AF3_DG_WS522=1`, `0.000000 Å` bit-exact) & 16-bit UpSwiGLU (`upSwigluF16_2Wg256WsPersistK<4, 768>`, `AF3_UPSW_P522=1`, `0.000000 Å` bit-exact):**
+      - Beat cuBLASLt `nvjet_sm90_hsh_256x128_coopA` on 522-token QKV (`M=2624, N=3072, K=768`) AND replaced 2-wave non-persistent 522 16-bit UpSwiGLU with persistent 132-CTA warp-specialized `128x256` kernels (`196,736 B <= 196 KiB` carveout, `REG:154/161`, `STACK:0`, `C7512=0`).
+      - Key design wins: (1) **zero `setmaxnreg`** — fits cleanly in the static 168-reg budget for 384 threads with zero spills; (2) **`nt`-outer tile order** (`tile / p.mTiles`) so wave 1 shares ~6 weight columns 21-way across SMs instead of streaming all 12 cold columns (`~-3.5 ms` vs `mt`-outer); (3) **`phase ^= 1` `#pragma unroll 4`** inner consumer loop for `KFIX=768, ST=4` (12 chunks -> phase flips each tile, zero div/mod); (4) **`elect.sync` producer** + adjacent `PDL_WAIT(); PDL_TRIGGER();` (`ELECT 18->1`, `936->848` QKV / `992->904` Up); (5) **staying inside Hopper's `196 KiB` carveout (`196,736 B <= 200,704 B`)** — see Pitfalls below!
+      - Verified `0.000000 Å` CA-dRMSD vs Commit 42 (`AF3_LNH_TIN=0`) on BOTH `522 8b` and `522 16b`, and 25/25 independent launches with zero hangs.
+    - **Claude's `LNH -> tin90K` fusion (`pairtrack.cuh`, `tin90.cuh`, `trunk.cuh`, `AF3_LNH_TIN=1`):**
+      - Eliminates 47/48 serial `lnh90K` launches per recycle by computing the 16 head logits via `mma.sync m16n8k16` directly from `tin90K`'s own zero-sum `fa` fragments with hoisted B-fragment weights (`130 -> 150/154` regs, `STACK:0`).
+      - 3-seed 5CAJ A pLDDT `95.32 -> 95.32` (8b, max CA-dRMSD `0.0104 Å`) / `95.39 -> 95.39` (16b, max `0.0026 Å`); `kras_g12c_sotorasib` pLDDT `64.80->65.25` (8b, HET dRMSD `0.0152 Å`) / `65.00->65.04` (16b, HET dRMSD `0.0053 Å`); warm served repeat determinism (`kras -> 5caj -> 5caj -> strep -> 5caj`) = `0.000000 Å` on both 8b and 16b!
+    - **Warm H100 SXM 9-fold ABBA (`C42 bac02831` -> `C43`, `C7512=0 C7514=0 C7519=0 STACK:0`):**
+      - **8-bit 261:** trunk **`233.7 -> 232.9 ms` (`-0.8 ms`, min `231.8 ms`)**, total **`515.7 ms` (`-0.7 ms`, `1.931x` med / min `513.0 ms` = `1.942x`!)**
+      - **16-bit 261:** diff **`315.1 -> 314.9 ms` (min `310.1 ms`)**, total **`612.8 ms` (`1.624x`)**
+      - **8-bit 522:** trunk **`945.9 -> 938.0 ms` (`-7.9 ms`!! min `934.3 ms`)**, diff **`506.3 -> 502.7 ms` (`-3.6 ms`, min `500.7 ms`)**, total **`1490.6 ms` (`-11.1 ms`!! min `1484.4 ms`!!)**
+      - **16-bit 522:** trunk **`1110.5 -> 1108.7 ms` (`-1.8 ms`, min `1103.0 ms`)**, diff **`589.6 -> 581.3 ms` (`-8.3 ms`!! min `575.9 ms`!!)**, total **`1747.5 ms` (`-7.3 ms` med / `-11.2 ms` min -> `1738.0 ms`!!)**
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)
@@ -233,6 +247,9 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
 | `flash90K` `PEAKS` packed `__half2` maxima at 261 (`TILES == 5`, `attend`) | `+1.1 ms` 8-bit 261 (`REG:95 -> 96`) | Moving `both` ahead of the speculative vote costs on skipped steps at short `TILES == 5` (whereas on `522+` `PIPE` it stays `REG:96` and wins `-0.8 / -2.0 ms`). |
 | `tok90R2SingleK` delayed gate TMA (moved after tile `t` loop) | `+1.5 ms` 8-bit / `+0.5 ms` 16-bit 261 diff | At 261 tokens (`5` tiles, `SHORT_K` tail only 16 keys), delaying gate TMA until after tile 4 exposes `barWait(qFull+1)` stall (whereas `tok90R3OneWaveK` on 522 has a full `PV(7)+QK(8)+PV(8)` window and wins `-2.5/-3.2 ms`). |
 | `flash90K` `{32, 64, 2}` two-row TMA box (`AF3_FL_BOX2=1`) | `+0.8 ms` 16b 261, `+2.7/+4.0 ms` 16b 522 (`0.000000 Å`) | Coalescing 2 widely-strided (`266 KB` apart at 522) 16-bit rows into one 8 KB TMA serializes the 2nd row inside the TMA unit vs 2 independent 4 KB TMAs. |
+| Crossing Hopper's `196 KiB` -> `228 KiB` SMEM carveout (`+32 KiB` `STSM_EP` buffer = `229,504 B`) in 16-bit diffusion QKV/Up | `+5 to +9 ms` 16b 261 (`f16CtK` downProj `46.1 -> 55.6 ms`!), `+3.3 ms` 16b 522 | `smemBase = 196,736 B` fits Hopper's `196 KiB` (`200,704 B`) carveout; crossing to `229,504 B` forces an SMEM/L1 carveout reconfiguration drain against adjacent `196 KiB` `f16CtK<1,128,8,1,1536>` 4,800x/fold! Even reusing dead `sm` at `196,736 B` with `__syncthreads()` lost `+2.0 ms` on `upSwigluF16_2Wg256K` (loses MUFU/STG interleaving) and `+0.9 ms` on 16b QKV. |
+| `flash90.cuh` `tailBias[4]` hoist across persistent `for (;; ++k)` + `flash90`/`gout90` `elect.sync` + `mx8` | `+6..+8 ms` 16b 522 trunk (`tailBias`), `+1.6..+2.3 ms` trunk across all 4 configs (`elect.sync`/`mx8`) | Hoisting `tailBias[4]` kept 4 extra live registers across the entire persistent loop; `elect.sync` in `flash90` F16 added `+6..+8` static `R2UR` and hurt occupancy/scheduling. |
+| `atomFfn90LnTK` keeping `a10[RW]` in registers (saving 40 KiB SMEM + 40 `STS/LDS.128`/CTA) | `+0.16 ms` raw wash (`18.57 -> 18.73 ms`) on `261_16b` | `atomFfn90LnTK` is latency/small-M bound (`tensor 15.8%, dram 19.6%`), not SMEM-bandwidth bound; bumping register pressure to `168` gave zero net gain. |
 
 ---
 

@@ -36,6 +36,10 @@ struct Params {
   const float* bias;         // (AlphaFold 2's: the projection's [2 C], the gate's [2 C], the gating linear's [C], in the weights' column order; or null)
   int L, Lp, tilesRow, tiles; bool T;
   bool pk = false;           // (opus: the 16-bit planes' gated product in packed bf16x2 - AF3_TIN_PK, default on)
+  // (opus, LNH: the single track's pair logits of the block before - LN(pair) W_lnh, 16 heads, f32 head-major [16][stride] - off
+  // this kernel's own normalised rows: the zero-sum fold's (z + 1/4) fragments against the lnh weight folded the same way, lnhPacked.
+  // The three-warpgroup folded forms only; null: none)
+  const uint4* lnhW = nullptr; float* lnhOut = nullptr; long long lnhStride = 0;
 
 };
 
@@ -128,6 +132,17 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   const uint64_t dw = desc(su(sW));
   const uint32_t wlo = (uint32_t)dw, whi = (uint32_t)(dw >> 32);
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+  // (LNH: this thread's B words of the logits' weight, once a kernel - sixteen registers, the folded forms only)
+  [[maybe_unused]] uint4 wln[2][4];
+  if constexpr (FOLD && RR == 3) {
+    if (p.lnhW) {
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) { wln[nb][u] = __ldg(p.lnhW + ((nb * 8 + g) * 4 + q) * 4 + u); }
+      }
+    }
+  }
   auto step = [&](int k, bool tail) {
     const int t = first + k * stride, s = wg * NST + (k % NST);
     const int i = tail ? 4 * (t - body) : t / p.tilesRow;
@@ -439,6 +454,37 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           }
         }
       };
+      auto lnhLogits = [&]() {
+      if constexpr (FOLD) {
+        if (p.lnhW) {
+          // the pair logits: per warp, its 16 rows by mma.sync m16n8k16 - whose A fragment is the warpgroup product's, fa as it
+          // is - two n8 blocks of heads; each thread's B words (wln, in lnhPacked's order) loaded once a kernel
+          float la[2][4];
+#pragma unroll
+          for (int nb = 0; nb < 2; ++nb) {
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(wln[nb]);
+            la[nb][0] = la[nb][1] = la[nb][2] = la[nb][3] = 0.f;
+#pragma unroll
+            for (int ks = 0; ks < KS; ++ks)
+              asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                           : "+f"(la[nb][0]), "+f"(la[nb][1]), "+f"(la[nb][2]), "+f"(la[nb][3])
+                           : "r"(fa[ks][0]), "r"(fa[ks][1]), "r"(fa[ks][2]), "r"(fa[ks][3]), "r"(w[2 * ks]), "r"(w[2 * ks + 1]));
+          }
+          if (row < p.L) {
+            const size_t posA = p.T ? (size_t)jA * p.L + row : (size_t)row * p.L + jA;
+            const size_t posB = p.T ? (size_t)jB * p.L + row : (size_t)row * p.L + jB;
+#pragma unroll
+            for (int nb = 0; nb < 2; ++nb) {
+              float* o = p.lnhOut + (size_t)(8 * nb + 2 * q) * (size_t)p.lnhStride;
+              if (jA < p.L) { o[posA] = la[nb][0]; o[(size_t)p.lnhStride + posA] = la[nb][1]; }
+              if (jB < p.L) { o[posB] = la[nb][2]; o[(size_t)p.lnhStride + posB] = la[nb][3]; }
+            }
+          }
+        }
+      }
+      };
+      // (LNH: the logits first - mma.sync on fa may not run while a wgmma reading fa is in flight - their stores left to drain)
+      lnhLogits();
       wgFence(); prod<0, LY::WCH>(accP, fa, wlo, whi); wgCommit(); wgWait0(); planesIL(std::integral_constant<int, 0>{});
       wgFence(); prod<1, LY::WCH>(accP, fa, wlo, whi); wgCommit(); wgWait0(); planesIL(std::integral_constant<int, 1>{});
       wgFence(); prod<2, LY::WCH>(accP, fa, wlo, whi); wgCommit(); wgWait0(); planesIL(std::integral_constant<int, 2>{});
@@ -605,6 +651,66 @@ inline const half* packedConcat(const half* wpg, const half* Wg) {
   packConcatK<<<(640 * C + 255) / 256, 256, 0, STREAM>>>(wpg, Wg, d);
   return made[wpg] = d;
 }
+// ---- LNH (opus): the single track's pair logits fused into the next block's first tin90K (see trunk.cuh, scheduleSingleTrack)
+// the lnh weight W [C][16] (row-major, k by n) zero-sum folded as foldZeroSum4iK, (z + 1/4) W' == LN(x) W, and laid out for
+// mma.sync m16n8k16's B fragment: thread (nb, g, q)'s sixteen words - k-step ks, then its two k halves - contiguous
+__global__ void lnhFoldK(const half* __restrict__ W, const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
+  const int n = (int)blockIdx.x, k = (int)threadIdx.x;
+  const float w = __half2float(W[(size_t)k * 16 + n]);
+  const float a = g[k] * w;
+  float sA = a, sB = b[k] * w;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) { sA += __shfl_xor_sync(~0u, sA, o); sB += __shfl_xor_sync(~0u, sB, o); }
+  __shared__ float pA[4], pB[4];
+  if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
+  __syncthreads();
+  const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
+  const int nb = n >> 3, gg = n & 7, ks = k >> 4, kk = k & 15, hf = kk >> 3, qq = (kk & 7) >> 1, e = kk & 1;
+  dst[(size_t)((((nb * 8 + gg) * 4 + qq) * 8 + ks) * 2 + hf) * 2 + e] = __float2half_rn(a + delta);
+}
+inline const uint4* lnhPacked(const half* W, const float* g, const float* b) {
+  struct Key {
+    const half* w; const float *g, *b;
+    bool operator<(const Key& o) const { return std::tie(w, g, b) < std::tie(o.w, o.g, o.b); }
+  };
+  static LF_TLS std::map<Key, half*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
+  const Key key{ W, g, b };
+  auto it = made.find(key);
+  if (it != made.end()) return reinterpret_cast<const uint4*>(it->second);
+  // (made in the eager pass - the trunk asks for it there - since a capture cannot allocate: asked first inside one, none)
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap != cudaStreamCaptureStatusNone) return nullptr;
+  half* d; CK(cudaMalloc(&d, (size_t)16 * C * 2));
+  lnhFoldK<<<16, C, 0, STREAM>>>(W, g, b, d);
+  return reinterpret_cast<const uint4*>(made[key] = d);
+}
+// the pending logits, armed by the trunk at a block's end: the next tin90 call (the next block's first update, which reads the same
+// pair) takes them in its kernel and then calls fork() (the single track's rest, on the second stream); a call that cannot - not
+// a folded three-warpgroup form - runs standalone() (lnh90K, then the fork) before anything of its own
+struct LnhFuse {
+  bool want = false;
+  const half* W = nullptr; const float *g = nullptr, *b = nullptr;
+  float* out = nullptr; size_t stride = 0;
+  std::function<void()> fork, standalone;
+};
+inline LF_TLS LnhFuse LNH;
+inline void lnhStandalone() { auto f = std::move(LNH.standalone); LNH = {}; f(); }
+// at the top of run / run16: whether this call takes the logits (then they are set in p and fork() follows the launch)
+inline bool lnhTake(bool fuses, Params& p) {
+  if (!LNH.want) return false;
+  const uint4* w = fuses ? lnhPacked(LNH.W, LNH.g, LNH.b) : nullptr;
+  if (!w) { lnhStandalone(); return false; }
+  p.lnhW = w; p.lnhOut = LNH.out; p.lnhStride = (long long)LNH.stride;
+  return true;
+}
+struct LnhForkAfter {
+  bool on;
+  ~LnhForkAfter() { if (on) { auto f = std::move(LNH.fork); LNH = {}; f(); } }
+};
+
 // The bf16-plane form (the path without the 8-bit forms: --no-fp8, where this card's fold fell back to triIn256K): the planes in
 // the OUTGOING layout for either direction, as the e4m3 form's (T: the pair read transposed) - the contraction then sums over the
 // contiguous index alone, so the padding rows, zeroed once and never run, are never summed. The gate is tout90::runGated's.
@@ -612,9 +718,17 @@ inline const half* packedConcat(const half* wpg, const half* Wg) {
 inline bool run16(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
                   __nv_bfloat16* a, __nv_bfloat16* b, int L, int Lp, bool T) {
   static const bool on = hopperKernels() && !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
-  if (!on || !pair16 || L < h90TriMin() || Lp % 16) return false;
-  const uint64_t plane = (uint64_t)Lp * Lp;
+  static const bool tin3_ = !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3")));
+#if !defined(AF3_TIN_FAST) || AF3_TIN_FAST
+  static const bool tinFoldEnv_ = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
+#else
+  constexpr bool tinFoldEnv_ = false;
+#endif
+  const bool launches = on && pair16 && L >= h90TriMin() && Lp % 16 == 0;
   Params p;
+  const LnhForkAfter lnhAfter{ lnhTake(launches && tin3_ && tinFoldEnv_, p) };
+  if (!launches) return false;
+  const uint64_t plane = (uint64_t)Lp * Lp;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
@@ -697,6 +811,15 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
 inline bool run(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
                 const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr) {
   static const bool hopper = hopperKernels();
+  static const bool tin3e = !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3")));
+#if !defined(AF3_TIN_FAST) || AF3_TIN_FAST
+  static const bool foldE = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
+#else
+  constexpr bool foldE = false;
+#endif
+  const bool launches = hopper && pair16 && L >= h90TriMin() && Lp % 16 == 0;
+  Params p;
+  const LnhForkAfter lnhAfter{ lnhTake(launches && !t2 && !packedW && !bias && tin3e && foldE, p) };
   if (!hopper || !pair16 || L < h90TriMin() || Lp % 16) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
   static const bool tin3env = !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3")));
@@ -710,7 +833,6 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   const bool tinSwz = tin3 && tinSwzEnv;
   const bool tinFold = tin3 && tinFoldEnv && !bias;
   const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE;
-  Params p;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);

@@ -1890,10 +1890,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
         if constexpr (std::is_same_v<T, half>) {
           static const int qkv256 = getenv("AF3_QKV_256") ? atoi(getenv("AF3_QKV_256")) : 1;
+          static const int qkvWs522 = getenv("AF3_DG_WS522") ? atoi(getenv("AF3_DG_WS522")) : 1;
           if (!qDone && !getenv("AF3_QKV_HAND") && qkv256 && hopperKernels() && dgemm90::useBm128() &&
               C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
               grows > 1024 && grows <= 1408) {
             dgemm90::launchF16Tile256<4, 768>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            qDone = qkvEarly = true;
+          }
+          if (!qDone && qkvWs522 && hopperKernels() && dgemm90::useBm128() &&
+              C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
+              grows > 1408) {
+            dgemm90::launchF16Tile256Persist<4, 768>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
             qDone = qkvEarly = true;
           }
           // (opus-55-opt-h100: AF3_DIFF_LT=1 uses cuBLASLt tile=20 persistent 128x128 2x1 cluster on 132-SM Hopper when AF3_QKV_HAND is unset)

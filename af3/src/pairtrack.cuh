@@ -1197,6 +1197,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   if (HW != C && (mg::splitting(pair) || TIGHT_STACK)) {
     fprintf(stderr, "%s: a triangle %d wide on a %d-channel pair runs unsharded and with room only\n", pre.c_str(), HW, C); lfExit(1);
   }
+  // (LNH, trunk.cuh: the block before's single-track logits armed for tin90's first call here - made now unless this call surely
+  // reaches tin90::run / run16, which take them or make them themselves before anything writes the pair)
+  if (tin90::LNH.want) {
+    const bool route = outgoing && std::is_same_v<T, half> && HW == C && C == 128 && PAIR16 && into(pair) == pair && hopperKernels() &&
+                       n >= FUSED_WIDE_MIN_TOKENS && n >= h90TriMin() && !TIGHT_STACK && !mg::splitting(pair) && !shortPair(pairs, C) &&
+                       (fp8TriHopper() || !fp8Tensor());
+    if (!route) tin90::lnhStandalone();
+  }
   // a, b and their product live in a PADDED np x np space per channel, np a multiple of 8, the
   // padding zero: the contraction is unchanged and cuBLAS's GEMM runs twice as fast on an aligned
   // size (1044: 5.4 against 2.7 ms the pair of them; 522 the same). A multiple of 8 is enough for
