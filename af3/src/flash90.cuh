@@ -73,6 +73,10 @@ FL90_DEVI void tma3(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, i
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
                :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
 }
+FL90_DEVI void tma3Mcast(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint16_t mask) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+               :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2), "h"(mask) : "memory");
+}
 FL90_DEVI void wgFence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 FL90_DEVI void wgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 FL90_DEVI void wgWait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
@@ -267,10 +271,11 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false>
 __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
+  static_assert(!CL2 || MIXED, "flash90 CL2 requires MIXED");
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, TQ_OV, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, (int)sizeof(OT)>;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
@@ -285,17 +290,28 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
   const int QT = ((n + BQ - 1) / BQ + TQ - 1) / TQ, RG = (p.rows + RR - 1) / RR;
   const int tiles = (MIXED && TAIL_K == 16) ? (BT / 2) : ((n + BK - 1) / BK);
   const int Wd = (MIXED ? 4 : p.heads) * D;
+  const int queries = TAIL_K == 16 ? BT / 2 : QT;
+  const bool g132 = gridDim.x == 132;
+  const int pairedB = g132 ? (queries == 5 ? 13 : queries == 7 ? 9 : 7) : (queries == 5 ? 11 : queries == 7 ? 8 : 6);
+  const int singleB = g132 ? (queries == 5 ? 7 : queries == 7 ? 6 : 5) : (queries == 5 ? 6 : 4);
+  const int boundary = (queries >> 1) * 4 * pairedB;
+  const bool paired = MIXED && (int)blockIdx.x < boundary;
+  const int queryTiles = paired ? 2 : TQ;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
     if constexpr (RB) { barInit(bBar, 1); if constexpr (SPLIT_TAIL) barInit(bEmpty, 4 * R); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    if constexpr (CL2) barExpect(bBar, queryTiles * tiles * BIAS_B);
   }
   {   // the ones operand (any layout: every element is 1)
     uint32_t* o = reinterpret_cast<uint32_t*>(smem + L::O_ONES);
     for (int i = tid; i < 512; i += L::THREADS) o[i] = 0x3C003C00u;
   }
   __syncthreads();
+  if constexpr (CL2) {
+    asm volatile("barrier.cluster.arrive.release.aligned;\n barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+  }
   PDL_WAIT();
   PDL_TRIGGER();
   // the block's k-th work item: (query tile or pair, first row, head)
@@ -329,13 +345,6 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
   static_assert(!MIXED || (R == 4 && D == 32 && !QQ && RB && !SPLIT_TAIL &&
                            !GATED && Q8 == K8 && (BT == 10 || BT == 14 || BT == 18) &&
                            SHORT_K == (TAIL_K < BK) && !LONG_BIAS && !KEEP_KV));
-  const int queries = TAIL_K == 16 ? BT / 2 : QT;
-  const bool g132 = gridDim.x == 132;
-  const int pairedB = g132 ? (queries == 5 ? 13 : queries == 7 ? 9 : 7) : (queries == 5 ? 11 : queries == 7 ? 8 : 6);
-  const int singleB = g132 ? (queries == 5 ? 7 : queries == 7 ? 6 : 5) : (queries == 5 ? 6 : 4);
-  const int boundary = (queries >> 1) * 4 * pairedB;
-  const bool paired = MIXED && (int)blockIdx.x < boundary;
-  const int queryTiles = paired ? 2 : TQ;
   const int rowCount = paired ? 2 : RR;
   const int stageBytes = MIXED ? rowCount * KV_ROW : STG;
   const int biasOffset = MIXED ? NST * stageBytes : L::O_BIASR;
@@ -445,9 +454,23 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
       int qt, row0, h, cmb;
       if constexpr (RB && !SPLIT_TAIL) {   // the pair's bias, once
         if (itemAt(0, qt, row0, h, cmb)) {
-          barExpect(bBar, queryTiles * tiles * BIAS_B);
-          for (int tq = 0; tq < queryTiles; ++tq)
-            for (int t = 0; t < tiles; ++t) tma3(su(smem) + biasOffset + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
+          if constexpr (CL2) {
+            const int rank = (int)(blockIdx.x & 1u);
+            const bool pairOk = (unsigned)(mPart0 + (rank ? -1 : 1)) < mBlk;
+            if (pairOk) {
+              for (int tq = 0; tq < queryTiles; ++tq)
+                for (int t = ((rank + tq * tiles) & 1); t < tiles; t += 2)
+                  tma3Mcast(su(smem) + biasOffset + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h, 3u);
+            } else {
+              for (int tq = 0; tq < queryTiles; ++tq)
+                for (int t = 0; t < tiles; ++t)
+                  tma3(su(smem) + biasOffset + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
+            }
+          } else {
+            barExpect(bBar, queryTiles * tiles * BIAS_B);
+            for (int tq = 0; tq < queryTiles; ++tq)
+              for (int t = 0; t < tiles; ++t) tma3(su(smem) + biasOffset + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
+          }
         }
       }
       issueQG(0);
@@ -941,6 +964,45 @@ inline void mixedQueriesN(const Params& p, int sms) {
   }
   static const bool m132 = !(getenv("AF3_FL_M132") && !atoi(getenv("AF3_FL_M132")));
   const unsigned blocks = (sms >= 132 && m132) ? 132u : 112u;
+  if constexpr (NST == 4) {
+    static const bool cl2Env = !(getenv("AF3_FL_CL2") && !atoi(getenv("AF3_FL_CL2")));
+    if (cl2Env && (blocks & 1u) == 0u) {
+      auto kCl2 = flash90K<4, NST, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, true>;
+      static LF_TLS int cl2Ok = -1;
+      if (cl2Ok < 0) {
+        int dev = 0, clSup = 0; CK(cudaGetDevice(&dev));
+        CK(cudaDeviceGetAttribute(&clSup, cudaDevAttrClusterLaunch, dev));
+        cl2Ok = 0;
+        if (clSup) {
+          CK(cudaFuncSetAttribute(kCl2, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+          cudaLaunchConfig_t ocfg{};
+          ocfg.gridDim = dim3(blocks); ocfg.blockDim = dim3(Layout::THREADS);
+          ocfg.dynamicSmemBytes = Layout::BYTES; ocfg.stream = STREAM;
+          cudaLaunchAttribute oa[1]{};
+          oa[0].id = cudaLaunchAttributeClusterDimension;
+          oa[0].val.clusterDim.x = 2; oa[0].val.clusterDim.y = 1; oa[0].val.clusterDim.z = 1;
+          ocfg.attrs = oa; ocfg.numAttrs = 1;
+          int active = 0;
+          if (cudaOccupancyMaxActiveClusters(&active, kCl2, &ocfg) == cudaSuccess && active >= (int)(blocks / 2))
+            cl2Ok = 1;
+        }
+      }
+      if (cl2Ok == 1) {
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(blocks); cfg.blockDim = dim3(Layout::THREADS);
+        cfg.dynamicSmemBytes = Layout::BYTES; cfg.stream = STREAM;
+        cudaLaunchAttribute at[2]{};
+        at[0].id = cudaLaunchAttributeClusterDimension;
+        at[0].val.clusterDim.x = 2; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+        at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        at[1].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = at;
+        cfg.numAttrs = (trunkPdlMask() & (1 << 3)) ? 2 : 1;
+        CK(cudaLaunchKernelEx(&cfg, kCl2, p));
+        return;
+      }
+    }
+  }
   trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
 template <bool E8, int TILES, int LAST = 16>

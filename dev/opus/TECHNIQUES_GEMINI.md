@@ -113,6 +113,11 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
     - **`flash90K`:** Enabling SFU (`ex2h2`) + Tensor (`mmaOL`) interleaving on `MIXED && TAIL_K == 16 && NST == 4` (now spill-free thanks to hoisted `itemAt` indexing) shaved **`-12.4 ms` off 16-bit 522 trunk** (`1178.0 -> 1165.6 ms`, min `1163.3 ms`) and `-1.1 ms` off 16-bit 261 trunk!
     - Combined SXM interleaved win (`C7512=0`, `STACK:0`, **`0.000000 Å` bit-exact in BOTH 8-bit & 16-bit**): **8-bit 261 `541.8 ms` (`1.84x`, min `540.1 ms`, `-3.5 ms` diff)**, **16-bit 261 `636.7 ms` (`1.56x`, min `632.2 ms`, `-6.5 ms` total)**, **8-bit 522 `1585.1 ms` (`-19.1 ms`!! min `1578.4 ms`, `-17.0 ms` diff)**, **16-bit 522 `1844.7 ms` (`-27.9 ms`!! min `1842.4 ms`, `-12.4 ms` trunk / `-14.8 ms` diff)**!
 
+17. **One-shot `CL=2` TMA cluster multicast for `flash90K` resident bias (`AF3_FL_CL2=1`) + `K=768` unrolled `upSwiglu2WgK` (`0.000000 Å` bit-exact!):**
+    - Unlike K-loop GEMM cluster multicast (which stalled every chunk), `flash90K` `MIXED` loads its resident pair-bias **once** at kernel start: arming `barExpect(bBar)` before a single `barrier.cluster.arrive/wait` ahead of `PDL_WAIT()` and splitting bias tiles by cluster rank parity (`tma3Mcast` mask `3`) across `120/132` same-`(h, qt)` pairs at 261 (`112/132` at 522) halves resident-bias TMA payload (`9.22 -> 5.0 MiB` at 261) with **zero inner-loop cluster barriers**, full PDL preserved via `cudaLaunchKernelEx`, and `REG:95-96 STACK:0`.
+    - Specializing `upSwiglu2WgK<128, 3, 768>` (`#pragma unroll` over `nch=6` straight-line `QGMMA`, `REG:96 STACK:0`, 2 CTAs/SM intact) cut `-1.0..-1.4 ms` off 8-bit 261 diffusion.
+    - Combined SXM interleaved win (`C7512=0`, `STACK:0`, **`0.000000 Å` bit-exact both modes**): **8-bit 261 trunk `252.8 -> 250.7 ms` (`-2.1 ms`, min `249.9 ms`!), diff `271.9 -> 270.9 ms` (min `269.1 ms`!), total `541.6 -> 538.5 ms` (`-3.1 ms`, NEW `1.85x` med / `1.86x` min `536.6 ms`!!)**; **16-bit 261 trunk `299.5 -> 297.8 ms` (`-1.7 ms`, min `296.1 ms`), total min `632.9 ms` (`1.57x`)**; **16-bit 522 min `1841.7 ms`**.
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)
@@ -141,6 +146,7 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
 | `flash90K` `MIXED` `NST=5` (`AF3_FL_NST5=1`) | `+6.4 ms` 16-bit 261 trunk, neutral 8-bit | Full-TU compilation spilled 8B (`th0/th1`) on 16-bit 261 `ST=5` (whereas `NST=4` is `STACK:0` everywhere and 8-bit `NST=4` is already TMA-hidden). |
 | `f16Tile256ZeroYK<4>` (`252 CTAs`) or `diffLtF16NN(...,20)` for 522-tok QKV (`AF3_QKV_522`) | `+4.7 ms` 8-bit / `+0.75 ms` 16-bit (`Tile256`), `+3.9..+5.8 ms` (`Lt20`) | At 522-tok (`M=2624, N=3072`), cuBLASLt's `nvjet_sm90_hsh_256x128_coopA` outruns 2-wave `Tile256` by more than the upstream/downstream PDL overlap recovers. |
 | `flash90K` `QSLOTS=2` on 261-tok 16-bit (`BT==10, NST==4`) | `+1.0..+2.1 ms` 16-bit 261 trunk | Growing SMEM from 174 KB to 207 KB shrank L1 cache by 32 KB and added producer Q-barrier churn; `QSLOTS=1` beat it cleanly (`298.4` vs `299.7 ms`). |
+| 8-bit `upSwiglu2WgK<256, 4, 768>` (`m64n256k32`, `CTA_SM=1`) at 261 & 522 | `+1.6 ms` at 261, `+3.5 ms` at 522 | Even at 522-tok, FP8 `K=768` (`nch=6`) is TMA-latency-bound: `CTA_SM=2` (`128x128 ST=3`) hides cold-weight latency better than `CTA_SM=1` (`128x256 ST=4`). |
 
 ---
 

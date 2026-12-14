@@ -719,7 +719,7 @@ __device__ __forceinline__ unsigned long long utNow() { unsigned long long t; as
 #define UT_MARK(i)
 #define UT_END
 #endif
-template <int BN, int ST>
+template <int BN, int ST, int KFIX = 0>
 __global__ void __launch_bounds__(256, 2)
 upSwiglu2WgK(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -735,7 +735,7 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const uint32_t gmask = 0xfu << (g * 4);
-  const int nch = p.K >> 7;
+  const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
   const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
   const int m0 = mt * BM, n0 = nt * BN, c0 = nt * HALF;
 
@@ -784,7 +784,7 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
     }
   }
   issue(0, std::integral_constant<int, 0>{});
-  for (int ch = 1; ch < nch; ++ch) {
+  auto stepCh = [&](int ch) {
     const int cur = ch % ST, prev = (ch - 1) % ST, nxtCh = ch - 1 + ST;
     mbar_wait(full + cur, (ch / ST) & 1);
     issue(cur, std::integral_constant<int, 1>{});
@@ -797,6 +797,12 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
         tma_load_2d(sB + prev * BB, &p.tmW, full + prev, nxtCh * BK, n0);
       }
     }
+  };
+  if constexpr (KFIX > 0) {
+#pragma unroll
+    for (int ch = 1; ch < (KFIX >> 7); ++ch) stepCh(ch);
+  } else {
+    for (int ch = 1; ch < nch; ++ch) stepCh(ch);
   }
   wgmma_wait0();
   UT_MARK(2);
@@ -1212,13 +1218,13 @@ inline void launchPers(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
   else upSwigluPers1K<BN, ST><<<grid, 256, smem, STREAM>>>(p);
 }
 
-template <int BN, int ST>
+template <int BN, int ST, int KFIX = 0>
 inline void launch2Wg(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut) {
   constexpr int BM = 128, BK = 128, HALF = BN / 2;
   constexpr int smem = ST * (BM * BK + BN * BK) + 2 * ST * 8 + 128;
   static LF_TLS bool attrSet = false;
   if (!attrSet) {
-    CK(cudaFuncSetAttribute(upSwiglu2WgK<BN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute(upSwiglu2WgK<BN, ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     attrSet = true;
   }
   PParams p{};
@@ -1229,15 +1235,19 @@ inline void launch2Wg(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   const dim3 grid((unsigned)p.mTiles, (unsigned)p.nTiles);
   static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
-  if (pdl8) pdlLaunch(upSwiglu2WgK<BN, ST>, grid, dim3(256), smem, p);
-  else upSwiglu2WgK<BN, ST><<<grid, 256, smem, STREAM>>>(p);
+  if (pdl8) pdlLaunch(upSwiglu2WgK<BN, ST, KFIX>, grid, dim3(256), smem, p);
+  else upSwiglu2WgK<BN, ST, KFIX><<<grid, 256, smem, STREAM>>>(p);
 }
 
 inline void run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPers = true) {
   static const bool pers = !(getenv("LF_UPSW90_PERS") && !atoi(getenv("LF_UPSW90_PERS")));
   static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
+  static const bool k768 = !(getenv("AF3_UPSW_K768") && !atoi(getenv("AF3_UPSW_K768")));
   if (T <= 448)               launch<1, 64, 3, 4>(x8, w8, out8, T, K, Hd, scIn, scOut);
-  else if (use2Wg && allowPers) launch2Wg<128, 3>(x8, w8, out8, T, K, Hd, scIn, scOut);
+  else if (use2Wg && allowPers) {
+    if (k768 && K == 768) launch2Wg<128, 3, 768>(x8, w8, out8, T, K, Hd, scIn, scOut);
+    else                  launch2Wg<128, 3, 0>(x8, w8, out8, T, K, Hd, scIn, scOut);
+  }
   else if (pers && allowPers) launchPers<128, 4>(x8, w8, out8, T, K, Hd, scIn, scOut);
   else                        launch<2, 128, 3, 2>(x8, w8, out8, T, K, Hd, scIn, scOut);
 }
