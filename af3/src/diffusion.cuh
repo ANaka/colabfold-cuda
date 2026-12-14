@@ -1337,7 +1337,12 @@ inline void prepareTransformer(const float* pairCond, int n) {
                                        (size_t)heads * std::max(rowsB, 1) * tc.stride);
       tc.n = n; tc.ready = true; tc.kept = kept;
       for (int sb = 0; sb < kept; ++sb) refreshSuperBlockBias(sb, n);    // the kept super blocks' biases now
-      if (!lazy) { releaseScratch({ "dt.pn16" }); tc.pn16 = nullptr; }  // every one kept: the f16 pair given back
+      if (!lazy) {
+        static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") && atoi(getenv("AF3_PREP_STREAM_ALL"));
+        if (streamAll && mg::WORLD == 1 && sh::DLO < 0) releaseScratchStream({ "dt.pn16" });
+        else releaseScratch({ "dt.pn16" });
+        tc.pn16 = nullptr;
+      }  // every one kept: the f16 pair given back
       return;
     }
   }
@@ -1837,7 +1842,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     } else if (qkvOnly) {
       auto wq = concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
                                                 {B + ".vProjection", Wd, false}});
-      linear<T, T>(x, qkvg, grows, C, 3 * Wd, wq);
+      bool qDone = false;
+      if constexpr (std::is_same_v<T, half>) {
+        if (!tok && dgemm90::useF16QkvChai((int)grows, C, 3 * Wd)) {
+          dgemm90::runF16QkvChai(at(x, C), ptc::kMajor(Wh(wq), C, 3 * Wd), at(qkvg, 3 * Wd), (int)grows);
+          qDone = qkvEarly = true;
+        }
+      }
+      if (!qDone) linear<T, T>(x, qkvg, grows, C, 3 * Wd, wq);
     } else {
       std::string wq = qkvgWeight(B, C, Wd, false);
       if (grows) {
@@ -1960,8 +1972,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     } else if (grows) {
       bool oDone = false;
       if constexpr (std::is_same_v<T, half>) {
-        if (!tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
-          dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows);
+        if (!tok && dgemm90::useF16Out((int)grows, Wd, C, ADA_RAW)) {
+          dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows, ADA_RAW ? 2.f : 1.f);
           oDone = true;
         }
       }
@@ -2450,7 +2462,6 @@ inline void dtap(const char* name, const float* d, size_t n) {
   if (capturing != cudaStreamCaptureStatusNone) return;
   if (M.has(k) && M.len(k) == n) check((std::string("  ") + name).c_str(), d, n, k);
 }
-// what a streamed preparation holds that is pair-sized: the transformer's f16 LayerNorm'd pair, the encoder's pair
 // projection, and the one super block of biases a lazy transformer keeps (a step remakes the rest)
 inline size_t diffusionPrepBytes(size_t pairs) {
   const std::string T = "diffusion.transformer";
@@ -2506,8 +2517,13 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     }
     // the chunk loop's working rows given back before the encoder and decoder prepare beside tp and pn16
     // (0.9 GB at 1530 tokens, which is what they ran out of)
-    releaseScratch({ "dc.f2", "dc.f2n", "dc.pairChunk", "dc.trunkRows", "dc.trunkRows16", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj",
-                     "enc.tpln", "pt." });
+    static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") && atoi(getenv("AF3_PREP_STREAM_ALL"));
+    if (streamAll && mg::WORLD == 1 && !shardedPair)
+      releaseScratchStream({ "dc.f2", "dc.f2n", "dc.pairChunk", "dc.trunkRows", "dc.trunkRows16", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj",
+                             "enc.tpln", "pt." });
+    else
+      releaseScratch({ "dc.f2", "dc.f2n", "dc.pairChunk", "dc.trunkRows", "dc.trunkRows16", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj",
+                       "enc.tpln", "pt." });
     ENC_TP_GIVEN = tp;
     f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
     ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
@@ -2567,7 +2583,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   float* sn = scratch<float>("pre.sn", rows * Cs);
   singleCondEmbeddingNorm(f.preSingle, sn, rows, Cs);
   linear<float, float>(sn, f.preSnProj, rows, Cs, perToken, "diffusion.singleCondEmbeddingProjection");
-  releaseScratch({ "pre.lv", "pre.e", "pre.en", "pre.proj", "pre.sn" });
+  if (mg::WORLD == 1 && sh::DLO < 0)
+    releaseScratchStream({ "pre.lv", "pre.e", "pre.en", "pre.proj", "pre.sn" });
+  else
+    releaseScratch({ "pre.lv", "pre.e", "pre.en", "pre.proj", "pre.sn" });
   scratch<float>("dc.single", (size_t)n * Cs); scratch<float>("dn.snProj", (size_t)n * perToken);   // a step's slices land here
   f.preLevels = levels; f.usePre = true;
   // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of

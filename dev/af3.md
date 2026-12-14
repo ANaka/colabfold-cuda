@@ -3320,3 +3320,26 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2444.9 -> 2443.1 (-1.8 ms, 1.60x vs main 3900.0)` | `--no-fp8`: `3205.0 -> 3201.0 (-4.0 ms, 1.22x vs main)`
   - **RF3 261 (`50s`)**: `562.8 -> 555.1 (-7.7 ms, 1.98x vs main 1100.0)` | `--no-fp8`: `649.2 -> 638.6 (-10.6 ms, 1.72x vs main)`
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, ZERO baseline edits), `LF_E8_SAT=1 --no-fp8` = 0 sites, `0` new `C751x`/`C7520`.
+
+### Commit X26 (`neon-opt-h100`): Chai-1 261 16-bit warp-specialized `f16WsCtK` (`-36.7 ms`), `fp8CtK` PDL preload/trigger (`downProj`), compute-WG `PDL_WAIT()`, and bit-exact MSA/OPM/trans64 stack
+- **Changes** (100% PDB byte-identical across all 16 configs):
+  - `af3/src/denoisegemm90.cuh` + `af3/src/diffusion.cuh`:
+    - Added warp-specialized **`f16WsCtK<NW, BM, ST, SCALE>`** (`128*NW+32` threads, `wgmma_f16_n224`, PDL weight preload + early `PDL_TRIGGER()`, `L2_256B`, compute-WG `PDL_WAIT()` to avoid `mbar_wait` spin-wait during PDL overlap, 0 spills, 0 `C751x`, `AF3_F16_WS=10` default):
+      - Chai-1 261 `qkvOnly` (`1305 × 2304 × 768`): `f16WsCtK<2, 224, 4, false>` (`108` CTAs) + `qkvEarly = true` unlocking `tk90::TOK90_BIASPRE` on Chai-1 261 16-bit (`-20..-25 ms`).
+      - Chai-1 261 `outProj` (`ADA_RAW`, `alpha = 2.f`, `1305 × 768 × 768`): `f16WsCtK<1, 152, 5, true>` (`108` CTAs, `-9..-10 ms`).
+    - Templated **`fp8CtK<BM, ST, PDL>`** (`AF3_PDL8_CT=1` default): `PDL=true` on `runFp8Down` (`M=1025..1536`, `-3.1 ms` AF3 261 8-bit, `-2.9 ms` Chai-1 261 8-bit) and `PDL=false` on Chai-1 `qkvOnly` `outProj` (avoids `gatedAddAdaLnSamplesK` early-wake contention on free SMs); added compute-WG `PDL_WAIT()` to `fp8WsCtK`.
+  - `af3/src/gopmin.cuh` + `opmout90.cuh` + `trans90.cuh` + `msaatt8.cuh` + `trunk.cuh` + `common.cuh` + `af3.cu` + `diffusion.cuh`: ported OPUS `e7f413d` + `bc6b21e` (`inK8Tiled` + PDL, fused AF3 `d=8` `msaAttention` `vgToHeadsK`+`fromHeadsOutK` + PDL, 3-WG `trans64_90K` + PDL, stream-ordered `releaseScratchStream`), with `AF3_MSA_LAST_LN=1` using single `layerNorm2` for `lnOpm` only (skipping unused `lnAtt` while keeping 8-bit & 16-bit 100% bit-exact; `AF3_MSA_LAST_LN=2` opts into fused `inK8Tiled<LN_GIVEN=0>`).
+- **Dropped structural bounds (logged so nobody repeats them)**:
+  - `flash90K` `warpPV16<N, 64>` on `mixedStream64` (`D=64, setmaxnreg<112>`): regressed Chai-1 522 `+25.1 / +37.1 ms` at `ODD=115` (`+485/+441 ms` at `ODD=55/65`) — `warpPV16<N,64>` inside `runConsumer` spilled registers on paired CTAs under the 112-reg budget. Also `AF3_FL_Q5_B=96` (`BT=10`) regressed AF3 261 `+23.1 / +34.5 ms` (17 short singleton iters slower than 12 paired iters). Reverted.
+  - `f16WsCtK<3, 192, 4>` on AF3 261 QKVG (`1305 × 3072 × 768`): won `-1.47 us` (`-7.1 ms`) standalone vs non-WS `f16CtK<3, 192, 4, 1>`, but regressed `+2.5..+3.5 ms` end-to-end even after adding compute-WG `PDL_WAIT()` (13-warp asymmetric scheduler + `emptyB` overhead vs 12-warp lockstep under L2-cold rotating 24-block weights). Kept `f16CtK<3, 192, 4, 1>`.
+  - `f16WsCtK<2, 144, 5>` (`114` CTAs exact) on 522-tok 16-bit `outProj`/`downProj`: within `0.28 / 0.37 us` of cuBLAS standalone, but regressed `+6.0 ms` on AF3 522 16-bit and `+31.7 ms` on Chai-1 522 16-bit end-to-end vs cuBLAS under L2-cold weights. Kept cuBLAS at 522 16-bit.
+- **Warm `--serve` ABBA vs `777ba7d` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ALL 16/16 `same=True`)**:
+  - **AF3 261**: `799.1 -> 794.5 (-4.6 ms, 1.69x vs main 1343.8)` | `--no-fp8`: `942.3 -> 938.8 (-3.5 ms, 1.43x vs main 1341.0)`
+  - **AF3 522**: `2421.4 -> 2409.2 (-12.2 ms, 1.70x vs main 4106.0)` | `--no-fp8`: `2870.7 -> 2865.6 (-5.1 ms, 1.43x vs main)`
+  - **Boltz-2 522**: `3547.6 -> 3542.8 (-4.8 ms, 1.84x vs main 6517.0)` | `--no-fp8`: `4574.8 -> 4563.9 (-10.9 ms, 1.43x vs main)`
+  - **Chai-1 261**: `1422.9 -> 1422.8 (-0.1 ms, 2.66x vs main 3787.0)` | `--no-fp8`: `1977.7 -> 1941.0 (-36.7 ms, df -33.6, 1.95x vs main)`
+  - **Chai-1 522**: `4213.3 -> 4206.3 (-7.0 ms, 2.91x vs main 12245.0)` | `--no-fp8`: `5872.1 -> 5866.1 (-6.0 ms, 2.09x vs main)`
+  - **OpenBind-0 261**: `814.5 -> 805.7 (-8.8 ms, 1.67x vs main 1343.0)` | `--no-fp8`: `955.2 -> 949.4 (-5.8 ms, 1.41x vs main)`
+  - **OpenDDE 261**: `2440.6 -> 2442.4 (+1.8 ms, 1.60x vs main 3900.0)` | `--no-fp8`: `3203.1 -> 3199.5 (-3.6 ms, 1.22x vs main)`
+  - **RF3 261 (`50s`)**: `553.4 -> 553.3 (-0.1 ms, 1.99x vs main 1100.0)` | `--no-fp8`: `638.1 -> 636.9 (-1.2 ms, 1.73x vs main)`
+- **Gates**: `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, ZERO baseline edits), `LF_E8_SAT=1 --no-fp8` = 0 sites, `0` new `C751x`/`C7520`.

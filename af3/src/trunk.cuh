@@ -1447,6 +1447,7 @@ constexpr int OPM_SHALLOW = 128;
 // T: the projections and the contraction's inputs (f16 on the fast path, tensor cores, f32
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
 #include "gopmin.cuh"
+#include "msaatt8.cuh"
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
@@ -2226,14 +2227,18 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     msaWeightsK<T><<<(unsigned)(heads * n), (n <= 256 ? 32 : 128), (n > 256 && n <= 4096 ? n * sizeof(float) : 0), STREAM>>>(flat, keyMask, w, n, heads, 0, headMajor, wh, ldw);
     wT = wh;
   }
+  static const int msa8FuseEnv = getenv("AF3_MSA8_FUSE") ? atoi(getenv("AF3_MSA8_FUSE")) : 3;
+  const bool msa8Ok = std::is_same_v<T, half> && !chaiMask && Cm == 64 && heads == 8 && d == 8 && ccMajor() >= 8;
+  const bool fuseVg8  = msa8Ok && (msa8FuseEnv & 2) != 0;
+  const bool fuseOut8 = msa8Ok && (msa8FuseEnv & 1) != 0;
   int Sc = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * std::max(Wd, Cm)))) : S;
   T* lnBlock = lnBlocked ? scratch<T>("msaatt.ln", (size_t)Sc * n * Cm) : nullptr;
-  T* vg = scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
+  T* vg = fuseVg8 ? nullptr : scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
   T* v = vg;
-  T* gate = vg + (size_t)Sc * n * Wd;
+  T* gate = fuseVg8 ? scratch<T>("msaatt.gate", (size_t)Sc * n * Wd) : (vg + (size_t)Sc * n * Wd);
   T* vh = scratch<T>("msaatt.vh", (size_t)Sc * ldw * Wd);
   T* oh = scratch<T>("msaatt.oh", (size_t)Sc * n * Wd);
-  T* gated = scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
+  T* gated = fuseOut8 ? nullptr : scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   std::string wvg = concatColumns(pre + ".vg~stack", 1, {{pre + ".vProjection", Cm * Wd, false},
@@ -2243,18 +2248,40 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * n;
     const T* lnc = lnBlocked ? lnBlock : ln + (size_t)s0 * n * Cm;
     if (lnBlocked) layerNorm2<float, T>(t.msa + (size_t)s0 * n * Cm, lnBlock, cr, Cm, pre + ".actNormScale", pre + ".actNormOffset");
-    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
-       (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
-       CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    if (chaiMask) scaleRows<T>(v, t.msaMask + (size_t)s0 * n, cr, Wd);
-    msaVToHeads<T>(v, vh, sc, n, heads, d, ldw);
+    if constexpr (std::is_same_v<T, half>) {
+      if (fuseVg8) {
+        const half* wv = reinterpret_cast<const half*>(Wvg);
+        msa8::runVgToHeads(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
+      } else {
+        CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
+           (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
+           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (chaiMask) scaleRows<T>(v, t.msaMask + (size_t)s0 * n, cr, Wd);
+        msaVToHeads<T>(v, vh, sc, n, heads, d, ldw);
+      }
+    } else {
+      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
+         (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
+         CUBLAS_COMPUTE_32F, !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      if (chaiMask) scaleRows<T>(v, t.msaMask + (size_t)s0 * n, cr, Wd);
+      msaVToHeads<T>(v, vh, sc, n, heads, d, ldw);
+    }
     // per head: O_h (n x sc*d) = W_h (n x n) V_h (n x sc*d); col-major O^T = V^T W^T
     // (K = ldw: the weights' padded columns and the values' padded rows are zero)
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, sc * d, n, ldw, &one, vh, cudaType<T>(), sc * d,
        (size_t)ldw * sc * d, wT, cudaType<T>(), ldw, (size_t)n * ldw, &zero, oh, cudaType<T>(), sc * d, (size_t)n * sc * d, heads,
        CUBLAS_COMPUTE_32F, algo));
-    msaFromHeads<T>(oh, gate, gated, sc, n, heads, d);
-    linear<T, float>(gated, t.msa + (size_t)s0 * n * Cm, cr, Wd, Cm, pre + ".outputProjection", false, 1.f);
+    if constexpr (std::is_same_v<T, half>) {
+      if (fuseOut8) {
+        msa8::runFromHeadsOut(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
+      } else {
+        msaFromHeads<T>(oh, gate, gated, sc, n, heads, d);
+        linear<T, float>(gated, t.msa + (size_t)s0 * n * Cm, cr, Wd, Cm, pre + ".outputProjection", false, 1.f);
+      }
+    } else {
+      msaFromHeads<T>(oh, gate, gated, sc, n, heads, d);
+      linear<T, float>(gated, t.msa + (size_t)s0 * n * Cm, cr, Wd, Cm, pre + ".outputProjection", false, 1.f);
+    }
   }
   // (on a card short of room its pair-sized buffers go now, before the block's pair track allocates)
   if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
@@ -2290,15 +2317,32 @@ void msaBlock(Trunk& t, int k, bool last) {
   // the outer product off the pre-update MSA (AF3), or off the updated one (OpenDDE, boltz2)
   bool updateFirst = M.flag("trunk.dialect.msaUpdateBeforeOuterProduct");
   T *lnOpm = nullptr, *lnAtt = nullptr;
-  // (the outer product's and the attention's LayerNorms in one pass where both fit whole, at the most rows a pass reads)
+  // (the outer product's and the attention's LayerNorms in one pass where both fit whole, at the most rows a pass reads;
+  // on the last MSA block msaAttention does not run, so skip computing lnAtt: in FP8 let gopm::inK8 fuse LN in-register,
+  // in 16-bit compute only lnOpm via single layerNorm2. AF3_MSA_LAST_LN=0 restores the legacy dual LN.)
+  static const int msaLastLnOpt = getenv("AF3_MSA_LAST_LN") ? atoi(getenv("AF3_MSA_LAST_LN")) : 1;
   if (!updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
       && roomFor(2 * (size_t)t.Smax * t.n * t.Cm * sizeof(T), {"opm.ln", "msaatt.ln"})) {
     size_t rows = (size_t)t.S * t.n;
-    lnOpm = scratch<T>("opm.ln", rows * t.Cm);
-    lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
-    layerNormDual2<float, T>(t.msa, lnOpm, lnAtt, rows, t.Cm,
-                             B + ".outerProductMean.layerNormInputScale", B + ".outerProductMean.layerNormInputOffset",
-                             B + ".msaAttention1.actNormScale", B + ".msaAttention1.actNormOffset");
+    bool opm8FuseLast = false;
+    if constexpr (std::is_same_v<T, half>) {
+      static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
+      const int Oopm = (int)M.meta(B + ".outerProductMean.outerChannels", 32);
+      opm8FuseLast = last && (msaLastLnOpt >= 2) && opm8On && t.S > OPM_SHALLOW
+                     && !hasW(B + ".outerProductMean.leftProjectionBias") && gopm::hasPlain8(t.Cm, Oopm, false);
+    }
+    if (!opm8FuseLast) {
+      lnOpm = scratch<T>("opm.ln", rows * t.Cm);
+      if (last && msaLastLnOpt) {
+        layerNorm2<float, T>(t.msa, lnOpm, rows, t.Cm,
+                             B + ".outerProductMean.layerNormInputScale", B + ".outerProductMean.layerNormInputOffset");
+      } else {
+        lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
+        layerNormDual2<float, T>(t.msa, lnOpm, lnAtt, rows, t.Cm,
+                                 B + ".outerProductMean.layerNormInputScale", B + ".outerProductMean.layerNormInputOffset",
+                                 B + ".msaAttention1.actNormScale", B + ".msaAttention1.actNormOffset");
+      }
+    }
   }
   if (!updateFirst) { outerProductMean<T>(t, B + ".outerProductMean", lnOpm); stage("msa.opm"); }
   // Preserve the outer product's input and normalization path. In
