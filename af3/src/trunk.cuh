@@ -655,7 +655,35 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
     if (M.has("batch.msaPacked")) pool.packed = M.i("batch.msaPacked");
     else { pool.codes = M.i("batch.msa"); pool.deletion = M.f("batch.deletionMatrix"); pool.mask = M.f("batch.msaMask"); }
     t.slotChains = lf::msaChainIndex(M.i("batch.asymId"), (size_t)t.n, t.slotChain);
-    t.slotOcc = lf::msaChainOccupancy(pool, t.P, (size_t)t.n, t.slotChain, t.slotChains);
+    if (pool.packed) {
+      // (opus-55-opt-h100: scan packed cells directly with per-row early exit; bit-identical to lf::msaChainOccupancy)
+      t.slotOcc.assign((size_t)t.P * t.slotChains, 0);
+      const size_t nn = (size_t)t.n;
+      for (int r = 0; r < t.P; ++r) {
+        const int32_t* p = pool.packed + (size_t)r * nn;
+        uint8_t* o = t.slotOcc.data() + (size_t)r * t.slotChains;
+        if (t.slotChains == 1) {
+          for (size_t k = 0; k < nn; ++k) {
+            const int32_t v = p[k];
+            if (v & 0x10000) { const int c = (int8_t)(v & 0xff); if (c != 21 && c != 31) { o[0] = 1; break; } }
+          }
+        } else {
+          int found = 0;
+          for (size_t k = 0; k < nn; ++k) {
+            const int32_t v = p[k];
+            if (v & 0x10000) {
+              const int c = (int8_t)(v & 0xff);
+              if (c != 21 && c != 31) {
+                const int ch = t.slotChain[k];
+                if (!o[ch]) { o[ch] = 1; if (++found == t.slotChains) break; }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      t.slotOcc = lf::msaChainOccupancy(pool, t.P, (size_t)t.n, t.slotChain, t.slotChains);
+    }
     t.slotShuffle = !chaiRows;
   }
   if (M.meta("trunk.dialect.recycleMcDropout", 0) > 0) {
@@ -710,14 +738,47 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   const size_t rows = (size_t)t.S * t.n;
   t.msaRows = dallocT<int>(rows); t.deletion = dalloc(rows); t.msaMask = dalloc(rows);
   t.queryDrawn = dallocT<int>(1);
-  CK(cudaMallocHost(&t.hostRows, rows * 4)); CK(cudaMallocHost(&t.hostDeletion, rows * 4));
-  CK(cudaMallocHost(&t.hostMask, rows * 4)); CK(cudaMallocHost(&t.hostQuery, 4));
-  if (M.meta("batch.msaPairedBits", 0) > 0) { t.msaPairedRows = dallocT<int>(rows); CK(cudaMallocHost(&t.hostPaired, rows * 4)); }
-  CK(cudaEventCreateWithFlags(&t.drawDone, cudaEventDisableTiming));
+  // (opus-55-opt-h100: reuse pinned MSA staging buffers across folds instead of cudaMallocHost/cudaFreeHost each fold)
+  struct TrunkHostPin {
+    int* rows = nullptr; float* del = nullptr; float* mask = nullptr; int* query = nullptr; int* paired = nullptr;
+    size_t cap = 0, pairedCap = 0; cudaEvent_t ev = nullptr;
+  };
+  static LF_TLS TrunkHostPin pin{};
+  static LF_TLS bool pinHooked = false;
+  if (!pinHooked) {
+    FORGET_HOOKS.push_back([] {
+      if (pin.ev) { CK(cudaEventDestroy(pin.ev)); pin.ev = nullptr; }
+      for (void* p : {(void*)pin.rows, (void*)pin.del, (void*)pin.mask, (void*)pin.query, (void*)pin.paired})
+        if (p) CK(cudaFreeHost(p));
+      pin = TrunkHostPin{};
+    });
+    pinHooked = true;
+  }
+  if (pin.cap < rows) {
+    for (void* p : {(void*)pin.rows, (void*)pin.del, (void*)pin.mask}) if (p) CK(cudaFreeHost(p));
+    CK(cudaMallocHost(&pin.rows, rows * 4)); CK(cudaMallocHost(&pin.del, rows * 4));
+    CK(cudaMallocHost(&pin.mask, rows * 4));
+    pin.cap = rows;
+  }
+  if (!pin.query) CK(cudaMallocHost(&pin.query, 4));
+  if (!pin.ev) CK(cudaEventCreateWithFlags(&pin.ev, cudaEventDisableTiming));
+  t.hostRows = pin.rows; t.hostDeletion = pin.del; t.hostMask = pin.mask; t.hostQuery = pin.query;
+  if (M.meta("batch.msaPairedBits", 0) > 0) {
+    t.msaPairedRows = dallocT<int>(rows);
+    if (pin.pairedCap < rows) {
+      if (pin.paired) CK(cudaFreeHost(pin.paired));
+      CK(cudaMallocHost(&pin.paired, rows * 4));
+      pin.pairedCap = rows;
+    }
+    t.hostPaired = pin.paired;
+  }
+  t.drawDone = pin.ev;
   CK(cudaEventRecord(t.drawDone, STREAM));
-  std::vector<int> first(t.S);
-  for (int k = 0; k < t.S; ++k) first[k] = k;
-  fillMsaRows(t, first);
+  if (!t.drawn) {
+    std::vector<int> first(t.S);
+    for (int k = 0; k < t.S; ++k) first[k] = k;
+    fillMsaRows(t, first);
+  }
   return t;
 }
 
@@ -785,12 +846,11 @@ inline void mcDropout(const Trunk& t, float* x, size_t rows, int C, size_t row0)
 
 inline void freeTrunk(Trunk& t) {
   if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); ++MEM_GEN; }
-  if (t.drawDone) {     // (the trunk's own MSA rows and their staging: makeTrunk)
-    CK(cudaEventSynchronize(t.drawDone)); CK(cudaEventDestroy(t.drawDone));
+  if (t.drawDone) {     // (the trunk's own MSA rows; pinned staging + event are cached across folds)
+    CK(cudaEventSynchronize(t.drawDone));
     for (void* p : {(void*)t.msaRows, (void*)t.deletion, (void*)t.msaMask, (void*)t.queryDrawn}) { CK(cudaFree(p)); ++MEM_GEN; }
     if (t.msaPairedRows) { CK(cudaFree(t.msaPairedRows)); t.msaPairedRows = nullptr; ++MEM_GEN; }
-    for (void* p : {(void*)t.hostRows, (void*)t.hostDeletion, (void*)t.hostMask, (void*)t.hostQuery}) CK(cudaFreeHost(p));
-    if (t.hostPaired) { CK(cudaFreeHost(t.hostPaired)); t.hostPaired = nullptr; }
+    t.drawDone = nullptr; t.hostRows = nullptr; t.hostDeletion = nullptr; t.hostMask = nullptr; t.hostQuery = nullptr; t.hostPaired = nullptr;
   }
   for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.msa, (void*)t.targetFeat, (void*)t.pairMask,
                   (void*)t.prevSingle})
