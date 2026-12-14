@@ -166,8 +166,8 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     // ---- Phase 1a: wait for sP, quad-lane LN1(pair) -> af[8][4] -> Wg WGMMA (sX still arriving!)
     barWait(pFull + cw, ph);
     uint32_t af[8][4];
+    uint32_t x0[16], x1[16];      // (astra e32a628: the pair fragments kept across both products for the residual)
     {
-      uint32_t x0[16], x1[16];
       float s0 = 0.f, s1 = 0.f, v0 = 0.f, v1 = 0.f;
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
 #pragma unroll
@@ -277,9 +277,8 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     for (int nb = 0; nb < 16; ++nb) {
       uint32_t* r0 = reinterpret_cast<uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
       uint32_t* r1 = r0 + 8 * 128 / 4;
-      const uint32_t x0 = *r0, x1 = *r1;
-      const uint32_t n0 = packB(bflo(x0) + accA[4 * nb],     bfhi(x0) + accA[4 * nb + 1]);
-      const uint32_t n1 = packB(bflo(x1) + accA[4 * nb + 2], bfhi(x1) + accA[4 * nb + 3]);
+      const uint32_t n0 = packB(bflo(x0[nb]) + accA[4 * nb],     bfhi(x0[nb]) + accA[4 * nb + 1]);
+      const uint32_t n1 = packB(bflo(x1[nb]) + accA[4 * nb + 2], bfhi(x1[nb]) + accA[4 * nb + 3]);
       *r0 = n0; *r1 = n1;
       p0[nb] = n0; p1[nb] = n1;
       const float a0 = bflo(n0), a1 = bfhi(n0), b0v = bflo(n1), b1v = bfhi(n1);

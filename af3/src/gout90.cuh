@@ -297,6 +297,9 @@ inline void runGate(const half* gathered, const half* Wout, const float* ob, flo
 //   0 spills, 168 regs, SMEM 231,560 <= 232,448. RELU=false: AF3 SwiGLU; RELU=true: AF2 ReLU + biases.
 // (GT_ALU=1: goutTrans90K's tensor-idle phases on fewer instructions - one-pass LayerNorm statistics, the normalise as two
 // FMAs, E8's x16 in the affine, the gate in f16x2; -DGT_ALU=0 for the earlier forms)
+#ifndef GT_XE
+#define GT_XE 1
+#endif
 #ifndef GT_ALU
 #define GT_ALU 1
 #endif
@@ -702,6 +705,19 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       mmaRS<16384>(acc, af[4], lo, hi); mmaRS<16384 + 32>(acc, af[5], lo, hi); mmaRS<16384 + 64>(acc, af[6], lo, hi); mmaRS<16384 + 96>(acc, af[7], lo, hi);
     }
     wgCommit();
+#if GT_XE
+    // (astra e32a628: the gathered tile read while the gate product runs, and released before the wait - the next tile's TMA
+    // starts under the sigmoids)
+    barWait(xFull, it & 1);
+    uint32_t px[16], py[16];
+#pragma unroll
+    for (int nb = 0; nb < 16; ++nb) {
+      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+      px[nb] = r0[0]; py[nb] = r0[8 * 128 / 4];
+    }
+    __syncwarp();
+    if (lane == 0) barArrive(xEmpty);
+#endif
     wgWait0();
     fenceF(acc);
 #pragma unroll
@@ -709,7 +725,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 
     GT_CLK_MARK(1);
     // ---- Phase 1b: gate sX into af[8][4], release xEmpty immediately, mmaRS with Wout
+#if !GT_XE
     barWait(xFull, it & 1);
+#endif
     auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
     if constexpr (GT_ALU) {
       // (the gate in f16x2: a * sigmoid(v) = h + h * tanh(v / 2), h = a / 2)
@@ -724,7 +742,12 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
         const __half2 hh = __float2half2_rn(0.5f);
+#if GT_XE
+        (void)r0;
+        const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&px[nb]), hh), h1 = __hmul2(*reinterpret_cast<const __half2*>(&py[nb]), hh);
+#else
         const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(r0), hh), h1 = __hmul2(*reinterpret_cast<const __half2*>(r0 + 8 * 128 / 4), hh);
+#endif
         const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&t0), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&t1), h1);
         af[nb >> 1][(nb & 1) * 2] = *reinterpret_cast<const uint32_t*>(&g0);
         af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
@@ -734,14 +757,22 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     for (int nb = 0; nb < 16; ++nb) {
       const float2 qb = p.qb ? __ldg(reinterpret_cast<const float2*>(p.qb + 384 + 8 * nb + 2 * q)) : make_float2(0.f, 0.f);
       const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+#if GT_XE
+      (void)r0;
+      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&px[nb]));
+      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&py[nb]));
+#else
       const float2 a = __half22float2(*reinterpret_cast<const __half2*>(r0));
       const float2 b = __half22float2(*reinterpret_cast<const __half2*>(r0 + 8 * 128 / 4));
+#endif
       af[nb >> 1][(nb & 1) * 2] = packH(a.x * sg(acc[4 * nb] + qb.x), a.y * sg(acc[4 * nb + 1] + qb.y));
       af[nb >> 1][(nb & 1) * 2 + 1] = packH(b.x * sg(acc[4 * nb + 2] + qb.x), b.y * sg(acc[4 * nb + 3] + qb.y));
     }
     }
+#if !GT_XE
     __syncwarp();
     if (lane == 0) barArrive(xEmpty);
+#endif
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     wgFence();
