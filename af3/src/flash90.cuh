@@ -490,6 +490,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
           }
         }
         if constexpr (QSLOTS == 2) issueQG(k + 1);
+#pragma unroll 1
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = u % NST;
           if (u >= NST) barWait(empty + s, ((u / NST) - 1) & 1);

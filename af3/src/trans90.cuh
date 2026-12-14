@@ -542,7 +542,7 @@ __global__ void __launch_bounds__(NW * 128, 1) trans64_90K(const __grid_constant
   float* sG = reinterpret_cast<float*>(sW2 + 32768);
   float* sB = sG + C64;
   uint64_t* wBar = reinterpret_cast<uint64_t*>(sB + C64);
-  const int tid = threadIdx.x, cw = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, cw = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, q = lane & 3, l8 = lane & 7, r4 = lane >> 3;
   const int nIter = (p.tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
   if (tid < C64) { sG[tid] = p.gamma[tid]; sB[tid] = p.beta[tid]; }
@@ -726,7 +726,7 @@ __global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_const
 #if LF_TR90
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
-  const int tid = threadIdx.x, cw = tid >> 7, wt = tid & 127, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, cw = __shfl_sync(~0u, tid >> 7, 0), wt = tid & 127, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, q = lane & 3, l8 = lane & 7, r4 = lane >> 3;
   uint8_t* sM  = smem + cw * MOT_WG<NW>;   // [2 slabs][64 rows][32 f32], 128B swizzle
   uint8_t* sGt = sM + 16384;               // [64 rows][64 f16], 128B swizzle

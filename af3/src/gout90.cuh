@@ -479,6 +479,28 @@ __global__ void packF16RingK(const half* __restrict__ w1, const half* __restrict
     dst[idx] = w2[(size_t)(64 * j + c) * 128 + (size_t)r];
   }
 }
+// Direct zero-sum shifted-LN (c = 0.25) pack for F16 SwiGLU ring: folds gmT/btT into W1 with zero extra allocation.
+// Launch <<<1536, 128>>>: blocks 0..1023 fold W1 column n across k=0..127; blocks 1024..1535 copy W2 unchanged.
+__global__ void packF16RingFoldK(const half* __restrict__ w1, const half* __restrict__ w2,
+                                 const float* __restrict__ gmT, const float* __restrict__ btT, half* __restrict__ dst) {
+  const int blk = (int)blockIdx.x, t = (int)threadIdx.x;
+  if (blk < 1024) {
+    const int n = blk, k = t;
+    const float w = __half2float(w1[(size_t)k * 1024 + n]);
+    const float a = gmT[k] * w;
+    float sA = a, sB = btT[k] * w;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) { sA += __shfl_xor_sync(~0u, sA, o); sB += __shfl_xor_sync(~0u, sB, o); }
+    __shared__ float pA[4], pB[4];
+    if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
+    __syncthreads();
+    const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / 128.f);
+    dst[(size_t)(3 * ((n >> 6) & 7) + (n >> 9)) * 8192 + (size_t)((k >> 6) * 64 + (n & 63)) * 64 + (k & 63)] = __float2half_rn(a + delta);
+  } else {
+    const int k = blk - 1024, r = t;
+    dst[(size_t)(3 * (k >> 6) + 2) * 8192 + (size_t)64 * r + (k & 63)] = w2[(size_t)k * 128 + r];
+  }
+}
 // w [N][K] f16 (kMajor) -> out [rows of rowBytes]: row (n0 + n) holds K e4m3 bytes of w[n][k0 + perm(k)] x scale, zero-padded
 __global__ void packE8K(const half* w, uint8_t* out, float scale, int N, int K, int ldK, int k0, int rowBytes) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -496,7 +518,7 @@ __global__ void absMaxBitsK(const half* w, size_t n, int* out) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) { const float a = fabsf(__half2float(w[i])); atomicMax(out, __float_as_int(a)); }
 }
-template <bool RELU, typename PT = ParamsT, bool E8 = false, bool OPT = false, bool WPACK = false>
+template <bool RELU, typename PT = ParamsT, bool E8 = false, bool OPT = false, bool WPACK = false, bool FOLD = false>
 __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
@@ -524,10 +546,11 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
   const int nIter = first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0;
 
-  for (int i = tid; i < gout90::C; i += L::NTHR) {
+  if (tid < gout90::C) {
     // (GT_ALU: E8's x16 into the transition LayerNorm's affine - exact)
     const float t16 = (GT_ALU && E8) ? 16.f : 1.f;
-    sGmG[i] = p.gmG[i]; sBtG[i] = p.btG[i]; sGmT[i] = t16 * p.gmT[i]; sBtT[i] = t16 * p.btT[i];
+    sGmG[tid] = p.gmG[tid]; sBtG[tid] = p.btG[tid];
+    if constexpr (!FOLD) { sGmT[tid] = t16 * p.gmT[tid]; sBtT[tid] = t16 * p.btT[tid]; }
   }
   if (tid == 0) {
     barInit(xFull, 1); barInit(xEmpty, 4 * L::NCWG);
@@ -909,12 +932,18 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         q0 += __shfl_xor_sync(0xffffffffu, q0, 1); q0 += __shfl_xor_sync(0xffffffffu, q0, 2);
         q1 += __shfl_xor_sync(0xffffffffu, q1, 1); q1 += __shfl_xor_sync(0xffffffffu, q1, 2);
         const float i0 = rsqrtf(fmaxf(fmaf(q0, 1.f / gout90::C, -m0 * m0), 0.f) + p.eps), i1 = rsqrtf(fmaxf(fmaf(q1, 1.f / gout90::C, -m1 * m1), 0.f) + p.eps);
-        const float n0 = -m0 * i0, n1 = -m1 * i1;
+        const float n0 = FOLD ? fmaf(-m0, i0, 0.25f) : (-m0 * i0), n1 = FOLD ? fmaf(-m1, i1, 0.25f) : (-m1 * i1);
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
-          const float2 gm = *reinterpret_cast<const float2*>(sGmT + 8 * nb + 2 * q), bt = *reinterpret_cast<const float2*>(sBtT + 8 * nb + 2 * q);
-          const float a0 = fmaf(fmaf(bflo(y0[nb]), i0, n0), gm.x, bt.x), a1 = fmaf(fmaf(bfhi(y0[nb]), i0, n0), gm.y, bt.y);
-          const float c0 = fmaf(fmaf(bflo(y1[nb]), i1, n1), gm.x, bt.x), c1 = fmaf(fmaf(bfhi(y1[nb]), i1, n1), gm.y, bt.y);
+          float a0, a1, c0, c1;
+          if constexpr (FOLD) {
+            a0 = fmaf(bflo(y0[nb]), i0, n0); a1 = fmaf(bfhi(y0[nb]), i0, n0);
+            c0 = fmaf(bflo(y1[nb]), i1, n1); c1 = fmaf(bfhi(y1[nb]), i1, n1);
+          } else {
+            const float2 gm = *reinterpret_cast<const float2*>(sGmT + 8 * nb + 2 * q), bt = *reinterpret_cast<const float2*>(sBtT + 8 * nb + 2 * q);
+            a0 = fmaf(fmaf(bflo(y0[nb]), i0, n0), gm.x, bt.x); a1 = fmaf(fmaf(bfhi(y0[nb]), i0, n0), gm.y, bt.y);
+            c0 = fmaf(fmaf(bflo(y1[nb]), i1, n1), gm.x, bt.x); c1 = fmaf(fmaf(bfhi(y1[nb]), i1, n1), gm.y, bt.y);
+          }
           if constexpr (E8) {
             const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
             af8[st][2 * hh] |= e8x2(a0, a1) << sh;
@@ -1112,17 +1141,17 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         wgFence();
         chainRS64(a, af, desc(sWu + s1 * 16384));
         wgCommit();
-        barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
-        wgFence();
-        chainRS64(b, af, desc(sWu + s2 * 16384));
-        wgCommit();
         if constexpr (OPT) {
           if (j > 0) {
-            asm volatile("wgmma.wait_group.sync.aligned 2;\n" ::: "memory");
+            wgWait1();
             __syncwarp();
             if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT);
           }
         }
+        barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
+        wgFence();
+        chainRS64(b, af, desc(sWu + s2 * 16384));
+        wgCommit();
         wgWait1();
         fenceF(a);
         __syncwarp();
@@ -1282,25 +1311,31 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   static const bool pkOn = !(getenv("AF3_TR_PK") && !atoi(getenv("AF3_TR_PK")));
   static const bool gtOptEnv = !(getenv("AF3_GT_OPT") && !atoi(getenv("AF3_GT_OPT")));
   static const bool gtWpackEnv = !(getenv("AF3_GT_WPACK") && !atoi(getenv("AF3_GT_WPACK")));
+  static const bool gtFoldEnv = !(getenv("AF3_GT_FOLD") && !atoi(getenv("AF3_GT_FOLD")));
   const bool gtOpt = gtOptEnv && !ft.relu && !go.qb && !ob && pkOn;
   const bool gtWpack = gtOpt && !e8 && gtWpackEnv;
-  static LF_TLS std::map<std::pair<const half*, const half*>, half*> f16RingMade;
+  const bool gtFold = GT_ALU && gtWpack && gtFoldEnv;
+  static LF_TLS std::map<std::tuple<const half*, const half*, const float*, const float*>, half*> f16RingMade;
   static LF_TLS bool f16RingHook = false;
   static LF_TLS cudaStream_t f16RingSide = nullptr;
   if (!f16RingHook) { FORGET_HOOKS.push_back([] { for (auto& kv : f16RingMade) CK(cudaFreeAsync(kv.second, STREAM)); f16RingMade.clear(); }); f16RingHook = true; }
   half* f16Ring = nullptr;
   if (gtWpack) {
-    auto key = std::make_pair(ft.W1, ft.W2);
+    auto key = std::make_tuple(ft.W1, ft.W2, gtFold ? ft.gmT : nullptr, gtFold ? ft.btT : nullptr);
     half*& d = f16RingMade[key];
     if (!d) {
       CK(cudaMalloc(&d, (size_t)24 * 128 * 64 * sizeof(half)));
       cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
       CK(cudaStreamIsCapturing(STREAM, &cap));
+      auto launchPack = [&](cudaStream_t st) {
+        if (gtFold) packF16RingFoldK<<<1536, 128, 0, st>>>(ft.W1, ft.W2, ft.gmT, ft.btT, d);
+        else        packF16RingK<<<(24 * 128 * 64 + 255) / 256, 256, 0, st>>>(ft.W1, ft.W2, d);
+      };
       if (cap == cudaStreamCaptureStatusNone) {
-        packF16RingK<<<(24 * 128 * 64 + 255) / 256, 256, 0, STREAM>>>(ft.W1, ft.W2, d);
+        launchPack(STREAM);
       } else {
         if (!f16RingSide) CK(cudaStreamCreate(&f16RingSide));
-        packF16RingK<<<(24 * 128 * 64 + 255) / 256, 256, 0, f16RingSide>>>(ft.W1, ft.W2, d);
+        launchPack(f16RingSide);
         CK(cudaStreamSynchronize(f16RingSide));
       }
     }
@@ -1387,12 +1422,14 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K<edge>"); attr = true; }
       trunkPdlLaunch<5>(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
     };
-    static LF_TLS bool attrSE = false, attrRE = false, attrE8E = false, attrE8EO = false, attrSEO = false, attrSEW = false;
+    static LF_TLS bool attrSE = false, attrRE = false, attrE8E = false, attrE8EO = false, attrSEO = false, attrSEW = false, attrSEWF = false;
     if (e8) {
       if (gtOpt) launchE(goutTrans90K<false, ParamsTE, true, true, false>, attrE8EO);
       else       launchE(goutTrans90K<false, ParamsTE, true, false, false>, attrE8E);
     } else if (ft.relu) {
       launchE(goutTrans90K<true, ParamsTE>, attrRE);
+    } else if (gtFold) {
+      launchE(goutTrans90K<false, ParamsTE, false, true, true, true>, attrSEWF);
     } else if (gtWpack) {
       launchE(goutTrans90K<false, ParamsTE, false, true, true>, attrSEW);
     } else if (gtOpt) {
@@ -1410,12 +1447,14 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K"); attr = true; }
     trunkPdlLaunch<5>(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
   };
-  static LF_TLS bool attrS = false, attrR = false, attrE8 = false, attrE8O = false, attrSO = false, attrSW = false;
+  static LF_TLS bool attrS = false, attrR = false, attrE8 = false, attrE8O = false, attrSO = false, attrSW = false, attrSWF = false;
   if (e8) {
     if (gtOpt) launch(goutTrans90K<false, ParamsT, true, true, false>, attrE8O);
     else       launch(goutTrans90K<false, ParamsT, true, false, false>, attrE8);
   } else if (ft.relu) {
     launch(goutTrans90K<true, ParamsT>, attrR);
+  } else if (gtFold) {
+    launch(goutTrans90K<false, ParamsT, false, true, true, true>, attrSWF);
   } else if (gtWpack) {
     launch(goutTrans90K<false, ParamsT, false, true, true>, attrSW);
   } else if (gtOpt) {
