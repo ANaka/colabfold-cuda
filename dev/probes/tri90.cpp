@@ -667,7 +667,7 @@ int main(int argc, char** argv) {
     const double channels = double(n)*n*128;
     hbm = (channels*(grid16 ? 6 : 4) + double(n)*n*8)/1.949e6 + channels*2/1.986e6;
     const int sets = (qt+1)/2;
-    const double bias = (qt == 5 ? 200 : 208)*qt*8192.;
+    const double bias = (qt == 5 ? 200 : qt == 11 ? 212 : 208)*qt*8192.;
     l2 = (channels*(grid16 ? 2+4*sets : 1+3*sets) + bias) / (78000.*112);
   } else if (grid16) {
     const int rows = keep ? 1 : pair16 ? 2 : 4, sets = keep ? 1 : qt * rows / 4;

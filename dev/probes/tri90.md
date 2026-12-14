@@ -124,6 +124,16 @@ For example, 424 tokens have 40 live keys in the final tile.
 The mixed kernel uses a 48-key product there. The flash8-full
 reference at 0a86c842 uses 64.
 
+At 641–688 tokens only the E4M3 path also pairs queries. The
+probe selects the two-stage kernel automatically when present in
+the tested revision. Use the same command with a reference from
+before the change to check the dispatch boundaries.
+
+```sh
+FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --against b4b5120b --lengths 641 656 --check
+FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8-full --against b4b5120b --lengths 657 672 673 688 689 --check
+```
+
 Set FLASH_VARY=1 to vary Q/K/V on these ungated paths.
 FLASH_STRESS=1 supplies rising bias to force repeated softmax
 rescaling. Set it to 0 for ordinary inputs. The separate

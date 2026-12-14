@@ -7230,3 +7230,66 @@ launches split evenly between four-way packing and the original
 layout, since the smaller chunk would use the same number of waves.
 AF3, EF2 and AF2 gates passed. The --no-fp8 instruction audits
 resolved all kernels with zero narrow operations in 182,620 launches.
+
+### H100 PCIe, eleven query tiles in flash90K
+
+For E4M3 Q/K at 641–688 tokens, two 11-tile bias planes need
+176 KiB. Fit two K/V stages (24 KiB), one Q slot (8 KiB), the
+ones (2 KiB) and the original 16 KiB output area with room for
+the barriers. The first 100 blocks split five adjacent pairs over
+five blocks per head, two rows per iteration. The last 12 split
+the singleton over three blocks per head, four rows per iteration.
+This takes six K/V sweeps per row and head instead of eleven.
+The singleton uses the space of the second bias plane for its
+extra K/V rows. Each query keeps its original arithmetic order.
+
+Compared with b4b5120b, three designs at 650 / 680 / 704 in
+the stressed isolated probe gave the following speed ratios.
+
+| K/V stages | Q slots | output path | 650 | 680 | 704 |
+|---|---|---|---:|---:|---:|
+| 2 | 1 | full staged | 1.024 | 1.036 | 0.995 |
+| 2 | 2 | staged eight rows at a time | 1.050 | 1.021 | 0.989 |
+| 3 | 1 | direct half2 | 1.021 | 1.031 | 1.017 |
+
+Keep the full staged stores and the previous schedule above 688.
+A second sweep of the full staged design gave 1.007 and 0.993
+at 689 and 699. With the final indexing, the 684 probe took
+961.47 → 894.84 us against floors of 203 us tensor, 185 us HBM
+and 132 us L2. All 48 lengths in the new range were byte-identical
+with varying Q/K/V and rising bias. See dev/probes/tri90.md.
+
+**Separate output layout experiment, dropped.** The warp's half2
+stores at a stride of 16 words put four rows on each bank.
+XOR the 16-byte column with row >> 1, then replace eight STS
+with two STSM.16.M88.4, then move the inverse permutation to
+the global store to make shared reads linear. SASS retained two
+LDS.128 and two STG.E.128 in all cases. With varying inputs and
+rising bias the three designs gave 1.005 / 1.008 / 1.005 at 522
+and 0.994 / 0.993 / 0.994 at 783. The ordinary probe gave
+0.991 / 1.002 / 1.002 and 0.986 / 1.000 / 0.998. The 522 and
+783 stressed controls took 460 and 1510 us vs 108 us HBM and
+388 us L2 floors respectively. The smaller epilogue instruction
+count did not translate into a consistent gain across the key loop.
+
+**Warm forward validation.** One complex per call, three copies
+of the first 216 / 224 / 228 columns of the 261-token alignment,
+11 passes and 200 diffusion steps × five samples. Times in ms.
+Baseline 28175e1d default has five warm calls. Old (b4b5120b)
+and new have six each per precision, three ABBA groups after
+one warmup per arm. All 19 PDB, JSON and CSV files matched
+bytewise across all calls within each length and precision.
+
+| Tokens | Baseline | Old default | New default | Speedup | Old --no-fp8 | New --no-fp8 | Speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 648 | 6343.4 | 4230.30 | 4181.05 | 1.517× | 4828.10 | 4834.80 | 1.312× |
+| 672 | 6745.7 | 4490.95 | 4369.00 | 1.544× | 5052.80 | 5053.75 | 1.335× |
+| 684 | 7039.6 | 4616.10 | 4510.90 | 1.561× | 5167.05 | 5167.05 | 1.362× |
+
+The default path won in all nine paired groups. Its geometric
+mean speedup was 1.021× over b4b5120b and 1.540× over baseline
+on these lengths. The unchanged half path measured 1.336× over
+baseline. Estimated NVML board energy saved per default job
+from submission to completion was 21.04, 48.18 and 36.72 J.
+AF3, EF2 and AF2 gates passed. The three --no-fp8 audits resolved
+all 180,129 launches and found zero narrow instructions.

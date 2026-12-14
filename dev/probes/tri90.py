@@ -174,12 +174,14 @@ def sources(root, target, short_grid=False, shape=None):
                 cap = 14 if e8 else 13
                 layout = f'4,3,32,{flag},false,{flag},true,false,{cap},{half_q},false,true'
                 kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,true,false,{tail},{cap},false,{flag},{width},{half_q},false,true>'
-        if odd and 'mixedQueries(' in hopper and (last == 16 or 'mmaS8_48(' in hopper):
+        supports_grid = odd != 11 or 'mixedQueries<true, 11>' in hopper
+        if odd and supports_grid and 'mixedQueries(' in hopper and (last == 16 or 'mmaS8_48(' in hopper):
             e8 = target != 'flash16'
             flag, half_q = str(e8).lower(), str(not e8).lower()
-            slots = 2*odd if last == 16 else 18
-            layout = f'4,3,32,{flag},false,{flag},true,false,{slots},{half_q},false,false,true'
-            kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,false,false,{str(last < 64).lower()},{slots},false,false,{last},{half_q},false,false,true>'
+            stages = 2 if odd == 11 else 3
+            slots = 2*odd if last == 16 or odd == 11 else 18
+            layout = f'4,{stages},32,{flag},false,{flag},true,false,{slots},{half_q},false,false,true'
+            kernel = f'flash90K<4,{stages},half,1,32,{flag},false,{flag},true,false,false,{str(last < 64).lower()},{slots},false,false,{last},{half_q},false,false,true>'
             query_count = str(odd)
         if target.startswith('flash64'):
             stages = 4 if gate == 'true' else 3
@@ -340,7 +342,8 @@ def main():
             match = args.kernel == 'flash16' or (
                 (tiles == 9 or args.short_grid) and
                 (args.kernel == 'flash8') == (last == 16))
-            if tiles in (5, 7, 9) and match:
+            eleven = 641 <= n <= 688 and args.kernel == ('flash8' if last == 16 else 'flash8-full')
+            if eleven or (tiles in (5, 7, 9) and match):
                 variants.setdefault((tiles, last), []).append(n)
             else:
                 other.append(n)
