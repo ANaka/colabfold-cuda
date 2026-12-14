@@ -98,8 +98,8 @@ inK16Dual(const float* __restrict__ msa,
           const float* __restrict__ lnS0, const float* __restrict__ lnO0,
           half* __restrict__ lnAtt, const float* __restrict__ lnS1, const float* __restrict__ lnO1,
           const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
-          half* __restrict__ L, half* __restrict__ Rr, size_t rows) {
-  constexpr int O = 32, NC = 64, LDB = NC * 2 + 16, NT = 4;
+          half* __restrict__ L, half* __restrict__ Rr, size_t rows, int NT) {
+  constexpr int O = 32, NC = 64, LDB = NC * 2 + 16;
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* Bs   = sm;
   unsigned char* As   = Bs + (size_t)CM * LDB;
@@ -220,9 +220,15 @@ inline void runPlainDual(const float* msa, const float* lnS0, const float* lnO0,
                          half* lnAtt, const float* lnS1, const float* lnO1,
                          const half* wl, const half* wr, const float* mask,
                          half* L, half* Rr, size_t rows) {
-  const dim3 grid((unsigned)((rows + 4 * R - 1) / (4 * R)));
-  if (lnAtt) pdlLaunch(inK16Dual<true>,  grid, dim3(128), SMEM16_DUAL, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, L, Rr, rows);
-  else       pdlLaunch(inK16Dual<false>, grid, dim3(128), SMEM16_DUAL, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, L, Rr, rows);
+  // (AF3_IN16_NT: row tiles a block; 0 = as few as fill the card's 6-block slots in one wave - 4176 tiles at 261 tokens were
+  // 1044 blocks of 4 against 792 slots, a third-full second wave; 6 a block is 696 blocks, one wave)
+  static const int ntEnv = getenv("AF3_IN16_NT") ? atoi(getenv("AF3_IN16_NT")) : 0;
+  static const int slots = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return 6 * s; }();
+  const size_t tiles = (rows + R - 1) / R;
+  const int NT = ntEnv > 0 ? ntEnv : (int)std::max<size_t>(4, (tiles + slots - 1) / slots);
+  const dim3 grid((unsigned)((tiles + NT - 1) / NT));
+  if (lnAtt) pdlLaunch(inK16Dual<true>,  grid, dim3(128), SMEM16_DUAL, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, L, Rr, rows, NT);
+  else       pdlLaunch(inK16Dual<false>, grid, dim3(128), SMEM16_DUAL, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, L, Rr, rows, NT);
   CK(cudaGetLastError());
 }
 
