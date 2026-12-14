@@ -3131,3 +3131,20 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261** (PDB identical): `2469.2 -> 2468.6 (-0.6 ms)` | `--no-fp8`: `3232.7 -> 3232.1 (-0.6 ms)`
   - **RF3 261 (`50s`)** (PDB identical): `584.1 -> 583.7 (-0.4 ms, tr -2.0)` | `--no-fp8`: `669.3 -> 668.1 (-1.2 ms)`
 - **Accuracy, gate & portability**: `triOutDual90K` alone is 100% byte-identical PDB on both Chai-1 522 columns; combined `triOutDual + gridAttentionJoined256` 4-seed Chai-1 522 check held pLDDT `91.46 -> 91.42 (-0.03)` (8-bit) and `91.40 -> 91.41 (+0.01)` (16-bit). `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) with ZERO baseline edits**; `LF_E8_SAT=1 --no-fp8` = 0 sites on AF3/Boltz-2/Chai-1; `sm_80`/`sm_75` (`-std=c++17`) clean.
+
+### 2026-12-14 (H100 PCIe): Commit X17 — Fused 128-ch `toutGin90K` (`toutg90K(in)+gin90K(row)`), H100A `eedaa2c` 3-slot TMA `trans90K`, and `>= 114`-SM gates
+- **What changed**:
+  - `af3/src/tout90.cuh`, `af3/src/pairtrack.cuh`: new **`tout90::toutGin90K<K8, Q8>`** (`AF3_TOUT_GIN=0` off) fuses 128-ch `toutg90K(in)` + `gin90K(row)` in one zero-spill, zero-`C751x` persistent Hopper kernel (`231,488 B` SMEM, `254` regs):
+    - Computes `pair_new` (`bf16`), TMA-stores `pair_new`, then LayerNorms rounded `bf16` `pair_new` directly in registers (`ax[8][4]` matches `mmaRS` A-fragment layout with zero SMEM `sX` round-trip!).
+    - Keeps all `166 KB` weights resident (`sWg`, `sWo`, `sWqkv`, `2 KB` `m64n8k16` 4-head `sWb`) with split `wBarG`/`wBarO`/`wBarQ` barriers; reuses dead `sProd` (`16 KB/WG`) as `sY` for `Q/K/V`, hides next-tile `sP`/`sProd` TMA loads behind `Wk/Wv/Wb` and `LN_in+Wg`, packs `4×16` right-edge tiles when `1 <= L % 64 <= 16`, and inline zero-pads `bias` to `p.stride` (eliminating `cudaMemsetAsync`). Uses private `"tg.qkvg"` / `"tg.bias"` buffers to avoid `SHARED_FAMILIES` aliasing with `"tri.*"`/`"grid.*"`. Enabled for all 16-bit `--no-fp8` folds (`>= h90TriMin()`) and 8-bit `n >= 320`.
+    - Standalone (`/tmp/test_toutgin90.cu`, `0` spills, `0` `C751x`, `pDiff = 0`): `261` `1.00x/1.06x`, `522` **`1.25x/1.19x` (`-58.9/-52.6 us/call`)**, `783` **`1.23x/1.21x` (`-118.4/-125.6 us/call`)**.
+  - `af3/src/trans90.cuh`: folded H100A `eedaa2c` (3-slot TMA raw BF16 ring + hoisted `out[64]` zeroing before tile wait, 100% bit-exact).
+  - `af3/src/trunk.cuh`, `ef2/src/pair90.cuh`: opened `smCount() == 114` -> `>= 114` for `triOutDual90K` and `transIn90K<512|1024, true>` so 132-SM cards (H100 SXM / GH200) take them directly.
+- **Warm `--serve` ABBA vs `00a174d` (`11p 5s`, RF3 `50s`; `0` `--no-fp8` `e8sat` sites)**:
+  - **Boltz-2 522**: `3676.3 -> 3665.6 (-10.7 ms, tr -19.9, 1.78x vs main)` | `--no-fp8`: `4674.4 -> 4648.3 (-26.1 ms, tr -26.1, 1.40x vs main)`
+  - **AF3 522**: `2581.9 -> 2570.9 (-11.0 ms, tr -10.0, 1.60x vs main)` | `--no-fp8`: `2999.9 -> 2975.7 (-24.2 ms, tr -22.6, 1.38x vs main)`
+  - **Boltz-2 261**: `1264.8 -> 1267.0 (tr -1.3, exact)` | `--no-fp8`: `1614.4 -> 1607.7 (-6.7 ms, tr -6.6)`
+  - **AF3 261**: `872.4 -> 872.2 (-0.2 ms, 1.54x, exact)` | `--no-fp8`: `1024.0 -> 1021.8 (-2.2 ms, tr -3.0, 1.32x vs main)`
+  - **OpenBind-0 261 `--no-fp8`**: `1024.7 -> 1022.0 (-2.7 ms, tr -2.2)`
+  - **RF3 261 (`50s`)**: `584.2 -> 583.6 (-0.6 ms, tr -1.4, exact)` | `--no-fp8`: `666.2 -> 669.7 (pLDDT 89.14->89.14, 0.0050 A)`
+- **Accuracy, gate & portability**: same-seed CA-RMSD vs X16: `af3_261_def` `0.0000 A`, `rf3_261_def` `0.0000 A`, `rf3_261_nofp8` `0.0050 A`, `af3_261_nofp8` `0.0078 A`, `boltz2_522_nofp8` `0.0866 A`; `AF3_TOUT_GIN=0` bit-exact PDB. `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) with ZERO baseline edits**; `LF_E8_SAT=1 --no-fp8` = 0 sites; `sm_80`/`sm_75` (`-std=c++17`) clean.

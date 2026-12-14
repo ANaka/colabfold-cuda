@@ -3066,7 +3066,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       for (; k < (blocks_ & ~1); ++k) {
         const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
         scheduleSingleTrack<T>(src, t.single, t.seqMask, t.n, t.C, t.Cs, B, nullptr);
-        const bool didDualTri = triDualOn && tri90::smCount() == 114;
+        const bool didDualTri = triDualOn && tri90::smCount() >= 114;
         if (didDualTri) {
           if (fp8TriHopper()) {
             triangle256Dual(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
