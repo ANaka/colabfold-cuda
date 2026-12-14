@@ -2139,7 +2139,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           static const int down152 = getenv("AF3_DOWN152") ? atoi(getenv("AF3_DOWN152")) : 6;
           if (!dDone && down152 && hopperKernels() && grows > 1024 && grows <= 1408 && C == 768 && I % 64 == 0) {
             if (dgemm90::useBm128()) {
-              dgemm90::launchF16Ct<1, 128, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+              static const int downSt = getenv("AF3_DOWN_ST") ? atoi(getenv("AF3_DOWN_ST")) : 8;
+              if (downSt == 8 && I == 1536)
+                dgemm90::launchF16Ct<1, 128, 8, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+              else
+                dgemm90::launchF16Ct<1, 128, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
               dDone = true;
             } else if (grows > 1216 && grows <= 1368) {
               if (down152 == 6) dgemm90::launchF16Ct<1, 152, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
@@ -2196,9 +2200,17 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
                                                      const float* __restrict__ offset, half* __restrict__ out) {
   if (ADD) { const unsigned long long oR = LF_DT_OFF[1]; if (oR) gate += oR; }
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const size_t r = (size_t)blockIdx.x * 8 + warp;
-  if (r >= rows) return;
-  const size_t pr = r % (size_t)period;
+  size_t r, pr;
+  if constexpr (ADD) {
+    pr = (size_t)blockIdx.y * 8 + warp;
+    if (pr >= (size_t)period) return;
+    r = (size_t)blockIdx.x * (size_t)period + pr;
+    if (r >= rows) return;
+  } else {
+    r = (size_t)blockIdx.x * 8 + warp;
+    if (r >= rows) return;
+    pr = 0;
+  }
   float4 v[6];
   float s = 0.f;
 #pragma unroll
@@ -2207,7 +2219,7 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
     v[i] = *reinterpret_cast<const float4*>(x + r * 768 + c);
     if (ADD) {
       const float4 yv = load4(y + r * 768 + c), gv = load4(gate + pr * ld + c);
-      v[i].x += yv.x * sigm(gv.x); v[i].y += yv.y * sigm(gv.y); v[i].z += yv.z * sigm(gv.z); v[i].w += yv.w * sigm(gv.w);
+      v[i].x += yv.x * sigmH(gv.x); v[i].y += yv.y * sigmH(gv.y); v[i].z += yv.z * sigmH(gv.z); v[i].w += yv.w * sigmH(gv.w);
     }
     s += (v[i].x + v[i].y) + (v[i].z + v[i].w);
   }
@@ -3020,7 +3032,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   if (dec16) {
     actH = scratch<half>("dn.actH", rows * perToken);
     const DtLastRes lr = DT_LAST_RES;
-    if (lr.pending) addLnHalf768K<true><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
+    if (lr.pending) addLnHalf768K<true><<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
         W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
     else addLnHalf768K<false><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, nullptr, nullptr, 0, 1, rows,
         W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);

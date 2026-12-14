@@ -949,15 +949,8 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   constexpr int LD = 32, HALF_K = KEYS / 2;
   __shared__ __align__(16) half Ks[KEYS * LD];
   __shared__ __align__(16) half Vs[KEYS * LD];
-  const int h = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
-  const unsigned bx = (unsigned)blockIdx.x, subu = (unsigned)subsets;
-  unsigned sample, ss;
-  if (gridDim.x > subu) {
-    const unsigned ns = (unsigned)gridDim.x / subu;
-    ss = bx / ns; sample = bx - ss * ns;
-  } else {
-    sample = 0u; ss = bx;
-  }
+  const int h = blockIdx.z, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const unsigned sample = (unsigned)blockIdx.x, ss = (unsigned)blockIdx.y, subu = (unsigned)subsets;
   const int s = (int)(sample * subu + ss);
   int kIdx[KEYS / 16];
 #pragma unroll
@@ -1297,10 +1290,11 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       static const bool attSwz = !(getenv("AF3_ATOM_SWZ") && !atoi(getenv("AF3_ATOM_SWZ")));
       if (atomAttH2On() && !st.keyMasked) {
         const half* plH = reinterpret_cast<const half*>(bc.pairLogits) + (size_t)(part ? ATOM_S0 : 0) * heads * sh.queries * sh.keys;
-        if (pdl && fusedQkv) pdlLaunch(atomAttentionMMA1WH2<32, 128>, grid, dim3(64), (size_t)0,
+        const dim3 gridH2((unsigned)NS, (unsigned)subs, (unsigned)heads);
+        if (pdl && fusedQkv) pdlLaunch(atomAttentionMMA1WH2<32, 128>, gridH2, dim3(64), (size_t)0,
           (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
           plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale);
-        else atomAttentionMMA1WH2<32, 128><<<grid, 64, 0, STREAM>>>(
+        else atomAttentionMMA1WH2<32, 128><<<gridH2, 64, 0, STREAM>>>(
           qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
           plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale);
       } else {
@@ -1711,8 +1705,8 @@ __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int
   __shared__ int sIdx[32];
   __shared__ int sN;
   __shared__ float sCnt;
-  const unsigned token = blockIdx.x, c8 = threadIdx.x, cp8 = (unsigned)(Cp >> 3);
-  const unsigned k = token / (unsigned)tokens, tok = token - k * (unsigned)tokens;
+  const unsigned tok = blockIdx.x, k = blockIdx.y, token = k * (unsigned)tokens + tok;
+  const unsigned c8 = threadIdx.x, cp8 = (unsigned)(Cp >> 3);
   const size_t g0 = (size_t)tok * dense;
   if (c8 < 32u) {
     const bool inD = (int)c8 < dense;
@@ -2274,11 +2268,12 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     static const bool stepFuse = !(getenv("AF3_STEP_FUSE") && !atoi(getenv("AF3_STEP_FUSE")));
     static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
     if (stepFuse && (o.perToken & 7) == 0 && sh.dense <= 32 && (o.perToken >> 3) >= 32 && (o.perToken >> 3) <= 1024) {
+      const dim3 gridAg((unsigned)sh.tokens, (unsigned)NS);
       if (diffBndOn) {
-        pdlLaunch(aggregateGatherHK8, dim3((unsigned)rows), dim3((unsigned)(o.perToken >> 3)), 0, projected, q2t.idx, q2t.mask,
+        pdlLaunch(aggregateGatherHK8, gridAg, dim3((unsigned)(o.perToken >> 3)), 0, projected, q2t.idx, q2t.mask,
           Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
       } else {
-        aggregateGatherHK8<<<(unsigned)rows, (unsigned)(o.perToken >> 3), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
+        aggregateGatherHK8<<<gridAg, (unsigned)(o.perToken >> 3), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
           Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
       }
     } else {

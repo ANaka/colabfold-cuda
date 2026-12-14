@@ -101,6 +101,12 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
     - Moving the 49-CTA centroid reduction from `eulerMaskLnStepK` into Warp 0 of `augmentAndPreCopyStepK` with a double-buffered step index (`dLoopState[0]`/`[2]`/`[3]`, `AF3_CENTROID_BRIDGE=1`, **`0.000000 Å` bit-exact**) eliminated `__threadfence()` and 250 `atomicAdd`s per diffusion step.
     - Combined SXM interleaved win: **8-bit 261 `-2.6 ms` diff (`276.5 ms`, total min `545.3 ms`, `1.83x`)**, **16-bit 261 `-3.0 ms` diff (`325.7 ms`, total `645.3 ms` med / `640.4 ms` min, `1.54x`/`1.55x`)**, **8-bit 522 `-3.0 ms` diff / `-6.0 ms` total (`1606.0 ms`, min `1598.9 ms`)**, **16-bit 522 `-4.9 ms` diff / `-7.0 ms` total (`1876.1 ms`, min `1873.6 ms`)**.
 
+15. **Hoisted `flash90` `MIXED` indexing, 261 16-bit `downProj` `ST=8`, exact multiply-high `invQ` in `atomffn90t`, and atom/decoder 2D/3D grids:**
+    - Hoisting invariant `blockIdx.x` div/mod out of `flash90K`'s `MIXED` `itemAt` loop plus compile-time `tiles`/`Wd` cut static `MUFU.RCP`s `19 -> 5` with `STACK:0` across all 24 `MIXED` variants, saving `-0.7 ms` (8-bit 261), **`-3.7 ms` (8-bit 522)**, and **`-4.7 ms` (16-bit 522)** on trunk.
+    - Deepening 261-tok 16-bit `downProj` (`K=1536`, `M<=1408`) from `f16CtK<1,128,6,1>` to `f16CtK<1,128,8,1>` (`192 KB`, `REG:90 STACK:0`, `AF3_DOWN_ST=8`, zero PDL co-residency cost since predecessor `upSwigluF16_2Wg256K<4>` is already `192 KB`) cut **`-2.1 ms` alone** on 16-bit 261 diffusion.
+    - Precomputing `invQ = 0xffffffffu / q1` on host and replacing all 10 unrolled `row % p.q1` sites in `atomffn90t.cuh` with exact `__umulhi` modular reduction eliminated 20 (`atomFfn90LnTK`) + 10 (`atomQkv90LnTK`) static `MUFU.RCP`s (`0` spills, bit-exact), paired with 3D `atomAttentionMMA1WH2`, 2D `aggregateGatherHK8`, and 2D + `sigmH` `addLnHalf768K<true>`.
+    - Combined SXM interleaved win (`C7512=0`, `STACK:0`, `dRMSD 0.014 Å` 8-bit / `0.003 Å` 16-bit): **8-bit 261 `546.0 ms` (`1.82x`, min `543.9 ms`)**, **16-bit 261 `-4.0 ms` diff / `-2.4 ms` total -> `641.7 ms` (`1.55x`, min `636.3 ms`)**, **8-bit 522 `-6.6 ms` -> `1603.1 ms` (min `1595.6 ms`)**, **16-bit 522 `-5.1 ms` -> `1870.1 ms` (min `1865.2 ms`)**.
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)
@@ -125,6 +131,9 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
 | Half-shuffle `uint2` epilogue in `f16Tile256ZeroYK` | `12.89 us` vs `12.20 us` (`uint4`) | Doubling the number of global store instructions (`STG.64` x2 vs `STG.128`) costs `+0.70 us`, outweighing saving 2 warp shuffles. |
 | 10th-warp `mma16816` tail-folding in `tok90R2SingleK` (`240->160` CTAs at 261, `400->320` at 522) | `15.03 vs 12.86 us` at 261, `31.73 vs 30.16 us` at 522 | Single-warp `mma16816` is slower per K-tile than pipelined 4-warp WGMMA, stalling `empty` stage reuse for both main query warpgroups. |
 | Separate V-ready mbarrier (`SPLIT_V`) in `tok90R2SingleK` at 522 tok | `-1.14 us` isolated, but `+1.25..+1.65 ms` slower in real diffusion | In real diffusion `qkvg` is hot in L2 right after QKV, so `V` arrives nearly with `K` and the extra `barWait(vFull)`/`barExpect` per tile adds net overhead. |
+| `fp8CtPhase` `LEAD1` (`ch-1; wgmma_wait<1>()`) on 261-tok 8-bit `downProj` | `+0.95 ms` 8-bit 261 diff | `wgmma_wait<1>()` stalls earlier than `wgmma_wait<2>()` on the 12-chunk `ST=8` FP8 loop (unlike 24-chunk FP16 `ST=6`). |
+| `flash90K` `MIXED` `NST=5` (`AF3_FL_NST5=1`) | `+6.4 ms` 16-bit 261 trunk, neutral 8-bit | Full-TU compilation spilled 8B (`th0/th1`) on 16-bit 261 `ST=5` (whereas `NST=4` is `STACK:0` everywhere and 8-bit `NST=4` is already TMA-hidden). |
+| `f16Tile256ZeroYK<4>` (`252 CTAs`) or `diffLtF16NN(...,20)` for 522-tok QKV (`AF3_QKV_522`) | `+4.7 ms` 8-bit / `+0.75 ms` 16-bit (`Tile256`), `+3.9..+5.8 ms` (`Lt20`) | At 522-tok (`M=2624, N=3072`), cuBLASLt's `nvjet_sm90_hsh_256x128_coopA` outruns 2-wave `Tile256` by more than the upstream/downstream PDL overlap recovers. |
 
 ---
 

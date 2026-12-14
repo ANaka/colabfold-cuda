@@ -283,7 +283,8 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
   uint64_t* bEmpty = bBar + 1;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
   const int QT = ((n + BQ - 1) / BQ + TQ - 1) / TQ, RG = (p.rows + RR - 1) / RR;
-  const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
+  const int tiles = (MIXED && TAIL_K == 16) ? (BT / 2) : ((n + BK - 1) / BK);
+  const int Wd = (MIXED ? 4 : p.heads) * D;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
@@ -338,24 +339,16 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
   const int rowCount = paired ? 2 : RR;
   const int stageBytes = MIXED ? rowCount * KV_ROW : STG;
   const int biasOffset = MIXED ? NST * stageBytes : L::O_BIASR;
+  const unsigned mId = (unsigned)blockIdx.x - (paired ? 0u : (unsigned)boundary);
+  const unsigned mBlk = (unsigned)(paired ? pairedB : singleB);
+  const unsigned mGroup = MIXED ? (mId / mBlk) : 0u;
+  const int mPart0 = MIXED ? (int)(mId - mGroup * mBlk) : 0;
   auto itemAt = [&](uint32_t kk, int& qt, int& row0, int& h, int& cmb) -> bool {
     if constexpr (MIXED) {
-      const int id = (int)blockIdx.x;
-      int part, blocks;
-      if (paired) {
-        const int perPair = 4 * pairedB;
-        qt = 2 * (id / perPair);
-        blocks = pairedB;
-        h = (id / pairedB) % 4;
-        part = id - (qt * 2 + h) * blocks;
-      } else {
-        qt = queries - 1;
-        blocks = singleB;
-        h = (id - boundary) / singleB;
-        part = id - boundary - h * blocks;
-      }
+      qt = paired ? ((int)(mGroup >> 2) * 2) : (queries - 1);
+      h = (int)(mGroup & 3u);
       cmb = h;
-      row0 = rowCount * ((int)kk * blocks + part);
+      row0 = rowCount * ((int)kk * (int)mBlk + mPart0);
       return row0 < p.rows;
     } else if constexpr (LONG_BIAS) {
       if (j < 0) {
@@ -952,7 +945,7 @@ inline void mixedQueriesN(const Params& p, int sms) {
 }
 template <bool E8, int TILES, int LAST = 16>
 inline void mixedQueries(const Params& p, int sms) {
-  // 4 K/V ring stages wherever SMEM allows (TILES=5/7 both 8-bit & 16-bit, TILES=9 8-bit; AF3_FL_NST4=0 for 3 stages)
+  // 4 K/V ring stages wherever SMEM allows (TILES=5/7/9 both 8-bit & 16-bit with ZERO_Y; AF3_FL_NST4=0 for 3 stages)
   constexpr bool fits4 = RBLay<4, 4, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true>::BYTES <= 232448;
   if constexpr (fits4) {
     static const bool nst4 = !(getenv("AF3_FL_NST4") && !atoi(getenv("AF3_FL_NST4")));
