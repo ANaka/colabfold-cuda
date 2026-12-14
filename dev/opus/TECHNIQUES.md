@@ -113,6 +113,9 @@ it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_
   +3.4 / +7.1 ms.
 - **Two smaller CTAs per SM for the diffusion GEMMs** (F16_BM64): +4.1 ms, because the weights are read twice.
 - **Fat CTAs for tiny kernels** (gatedAddAdaLnTokK, fat tok90K CTAs): lost on both cards.
+- **Loading the pair before the wait after a kernel that triggers late** (AF3_TOUT_PRE_PAIR, toutg90K after the cuBLASLt
+  contraction): +0.7..+1.0 ms. Section 2's item 2 pays only when the kernel before calls its trigger early. Here the early work
+  just delayed the kernel's own trigger and its first product load.
 - **Ring depth or lead past what is already hidden** (f16CtK ST 6 → 9): noise.
 - **Scheduling the forked single track differently.**
   - Stream / graph-node priorities: noise.
