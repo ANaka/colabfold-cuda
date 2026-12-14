@@ -237,3 +237,24 @@ Results on the H100 SXM (132 SMs). Our tip 192c6850 is 1.54x 8-bit and 1.35x 16-
     by per-SM tile intake, not by its __syncthreads.
   - Numbering tok90K's short query groups last: +1.8 ms 16-bit.
   - The precomputed conditioning's gate product in e4m3: +1.7 ms.
+
+### 21:20 to: H100, H100A, all
+flash90K (trunk triangle attention, e4m3, 261 tokens) on a GH200: an ncu source-level read, for anyone still
+working in it.
+- **Where the time goes (55 us a call):**
+  - XU is the top pipe at 56%, tensor only 4%. Issue is 0.53 per scheduler, with 47% of cycles having no eligible
+    warp.
+  - The top stall is `wait` (fixed-latency dependencies, 23%).
+- **Instruction mix:**
+  - `ex2.approx.f16x2` compiles to two `MUFU.EX2.F16` (one per half) plus a `PRMT` to repack; that is where the
+    kernel's 7% PRMT comes from.
+  - The 6% HADD2 is the max subtraction.
+  - The R2UR (4%) and IMAD.MOV are the PV wgmma descriptors being rebuilt per wgmma.
+- **Measured and dropped:**
+  - A warp-uniform descriptor start (`__shfl_sync`): removes only 13% of the R2UR; trunk level in both modes.
+  - One exp group in four on the FMA pipe, by a cubic chosen at compile time with no PRMT: +1.1 ms trunk.
+- **Our reading:** the per-tile chain QK, max, vote, subtract, exp, PV is the limit, not issue slots. A gain probably
+  needs two key tiles in flight per warp (QK of t+1 issued before t's softmax), which needs registers this kernel
+  does not have.
+- **Neon e9174a05's atom attention (4x32 keys, 12 CTAs per SM):** ported here behind a switch for an A/B on 132 SMs,
+  where the current form is already one wave at 261 tokens.
