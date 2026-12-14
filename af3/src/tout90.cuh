@@ -252,6 +252,11 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
 #if LF_GIN90
   using namespace tr90;
   using LY = LayG<R, NST>;
+#if (!defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST) && (!defined(AF3_TOUT_RSM) || AF3_TOUT_RSM) && (!defined(AF3_TOUT_BFG) || AF3_TOUT_BFG)
+  constexpr bool BFG = FOLD;     // the gate in bf16x2 and the residual one fma.rn.bf16x2 a pair (folded form only)
+#else
+  constexpr bool BFG = false;
+#endif
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sWo = smem + LY::WO_O;
   uint8_t* sWg = smem + LY::WG_O;
@@ -262,6 +267,8 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   if constexpr (FOLD) {
     for (int i = tid; i < tout90::C; i += LY::NTHR) { sGc[i] = p.ob[i]; sGi[i] = p.gb[i]; }   // (the folded biases)
+    if constexpr (BFG)                                                                         // (sBc: 0.5 x the gate's, bf16x2)
+      for (int i = tid; i < tout90::C / 2; i += LY::NTHR) reinterpret_cast<uint32_t*>(sBc)[i] = packB(0.5f * p.gb[2 * i], 0.5f * p.gb[2 * i + 1]);
   } else {
     for (int i = tid; i < tout90::C; i += LY::NTHR) { sGc[i] = p.gc[i]; sBc[i] = p.bc[i]; sGi[i] = p.gi[i]; sBi[i] = p.bi[i]; }
   }
@@ -482,11 +489,16 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     uint32_t g16[32];
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
+      if constexpr (BFG) {                                               // (the bias joins in the sigmoid's first fma)
+        g16[2 * nb] = packB(acc[4 * nb], acc[4 * nb + 1]);
+        g16[2 * nb + 1] = packB(acc[4 * nb + 2], acc[4 * nb + 3]);
+      } else {
       float2 bg = make_float2(0.f, 0.f);
       if constexpr (FOLD) bg = *reinterpret_cast<const float2*>(sGi + 8 * nb + 2 * q);
       else if (p.gb) bg = __ldg(reinterpret_cast<const float2*>(p.gb + 8 * nb + 2 * q));
       g16[2 * nb] = packH(acc[4 * nb] + bg.x, acc[4 * nb + 1] + bg.y);
       g16[2 * nb + 1] = packH(acc[4 * nb + 2] + bg.x, acc[4 * nb + 3] + bg.y);
+      }
     }
     // 3) Wout WGMMA (overlap sigmoid(g16) in f16x2 while Wout runs on Tensor Cores!)
 #pragma unroll
@@ -499,9 +511,15 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
 #pragma unroll
     for (int gi = 0; gi < 32; ++gi) {
       uint32_t h, t;
+      if constexpr (BFG) {                                               // sigmoid(v + b) = 0.5 tanh(0.5 v + 0.5 b) + 0.5, bf16x2
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x3F003F00u), "r"(reinterpret_cast<const uint32_t*>(sBc)[4 * (gi >> 1) + q]));
+        asm("tanh.approx.bf16x2 %0, %1;\n" : "=r"(t) : "r"(h));
+        asm("fma.rn.bf16x2 %0, %1, %2, %2;\n" : "=r"(g16[gi]) : "r"(t), "r"(0x3F003F00u));
+      } else {
       asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x38003800u));
       asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
       asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(g16[gi]) : "r"(t), "r"(0x38003800u));
+      }
     }
 #endif
     wgWait0();
@@ -522,6 +540,13 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int nb = 2 * np + h;
+        if constexpr (BFG) {                                             // x + bf16(acc + bo) g: one bf16x2 fma a pair
+          const float2 bo = *reinterpret_cast<const float2*>(sGc + 8 * nb + 2 * q);
+          const uint32_t u0 = packB(acc[4 * nb] + bo.x, acc[4 * nb + 1] + bo.y), u1 = packB(acc[4 * nb + 2] + bo.x, acc[4 * nb + 3] + bo.y);
+          asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(y[2 * h]) : "r"(u0), "r"(g16[2 * nb]), "r"(x[2 * h]));
+          asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(y[2 * h + 1]) : "r"(u1), "r"(g16[2 * nb + 1]), "r"(x[2 * h + 1]));
+          continue;
+        }
         const float2 ga = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb]));
         const float2 gb = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb + 1]));
         float2 bo = make_float2(0.f, 0.f);

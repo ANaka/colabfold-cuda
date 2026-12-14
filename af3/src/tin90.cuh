@@ -58,7 +58,7 @@ struct EdgeParams : Params {
   int body;
 };
 
-template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false>
+template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
@@ -73,7 +73,9 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + LY::BAR_O);
   uint64_t* wBar = full + RR * NST;
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
-  for (int i = tid; i < tin90::C; i += RR * 128) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
+  if constexpr (!FOLD) {
+    if (tid < tin90::C) { sG[tid] = p.gamma[tid]; sB[tid] = p.beta[tid]; }
+  }
   if (tid == 0) {
     for (int s = 0; s < RR * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
@@ -171,6 +173,16 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       const float meanA = sa * (1.f / tin90::C), meanB = sb * (1.f / tin90::C);
       const float rA = rsqrtf(fmaxf(fmaf(-meanA, meanA, va * (1.f / tin90::C)), 0.f) + 1e-5f);
       const float rB = rsqrtf(fmaxf(fmaf(-meanB, meanB, vb * (1.f / tin90::C)), 0.f) + 1e-5f);
+      if constexpr (FOLD) {
+        const float mArA = fmaf(-meanA, rA, 0.25f), mBrB = fmaf(-meanB, rB, 0.25f);
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+          fa[ks][0] = packH(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
+          fa[ks][1] = packH(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
+          fa[ks][2] = packH(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
+          fa[ks][3] = packH(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+        }
+      } else {
       const float mArA = -meanA * rA, mBrB = -meanB * rB;
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
@@ -181,6 +193,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
         fa[ks][1] = packH(fmaf(fmaf(bflo(fa[ks][1]), rB, mBrB), g0.x, c0.x), fmaf(fmaf(bfhi(fa[ks][1]), rB, mBrB), g0.y, c0.y));
         fa[ks][2] = packH(fmaf(fmaf(bflo(fa[ks][2]), rA, mArA), g1.x, c1.x), fmaf(fmaf(bfhi(fa[ks][2]), rA, mArA), g1.y, c1.y));
         fa[ks][3] = packH(fmaf(fmaf(bflo(fa[ks][3]), rB, mBrB), g1.x, c1.x), fmaf(fmaf(bfhi(fa[ks][3]), rB, mBrB), g1.y, c1.y));
+      }
       }
 #else
 #pragma unroll
@@ -517,6 +530,47 @@ inline const half* packed4(const half* Wp, const half* Wgate) {
   CK(cudaMemcpyAsync(d + (size_t)256 * C, ptc::kMajor(Wgate, C, 2 * C), (size_t)256 * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   return made[Wp] = d;
 }
+// Zero-sum LayerNorm weight fold: since sum_k z_k = 0 for z = (x - mean)*rstd, choosing c = 0.25 and
+// W'[k, n] = gamma[k]*W[k, n] + (4 * sum_j(beta[j]*W[j, n]) - sum_j(gamma[j]*W[j, n])) / C yields
+// (z + 0.25) @ W' == (z * gamma + beta) @ W identically without output bias or per-channel affine reads.
+__global__ void foldZeroSum4iK(const half* __restrict__ Wp, const half* __restrict__ Wgate,
+                               const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
+  const int n = (int)blockIdx.x, k = (int)threadIdx.x;
+  const int G = n >> 7, isGate = (n >> 6) & 1, r64 = n & 63;
+  const float w = __half2float((isGate ? Wgate : Wp)[(size_t)k * 256 + (size_t)(64 * G + r64)]);
+  const float a = g[k] * w;
+  float sA = a, sB = b[k] * w;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) { sA += __shfl_xor_sync(~0u, sA, o); sB += __shfl_xor_sync(~0u, sB, o); }
+  __shared__ float pA[4], pB[4];
+  if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
+  __syncthreads();
+  const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
+  dst[(size_t)n * C + k] = __float2half_rn(a + delta);
+}
+inline const half* packed4iFolded(const half* Wp, const half* Wgate, const float* g, const float* b) {
+  struct Key {
+    const half *wp, *wg; const float *g, *b;
+    bool operator<(const Key& o) const { return std::tie(wp, wg, g, b) < std::tie(o.wp, o.wg, o.g, o.b); }
+  };
+  static LF_TLS std::map<Key, half*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
+  const Key key{ Wp, Wgate, g, b };
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  half* d; CK(cudaMalloc(&d, (size_t)512 * C * 2));
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap == cudaStreamCaptureStatusNone) foldZeroSum4iK<<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
+  else {
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreate(&side));
+    foldZeroSum4iK<<<512, C, 0, side>>>(Wp, Wgate, g, b, d);
+    CK(cudaStreamSynchronize(side));
+  }
+  return made[key] = d;
+}
 // ...interleaved for the three-warpgroup form (opus): piece G, rows 128 G .., the projection's rows 64 G .. then the gate's 256 + 64 G ..
 inline const half* packed4i(const half* Wp, const half* Wgate) {
   static LF_TLS std::map<const half*, half*> made;
@@ -567,8 +621,14 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   p.mt = p.ma;
   // (opus: three warpgroups on the interleaved weight, as run's e4m3 form; AF3_TIN3=0: two)
   static const bool tin3 = !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3")));
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate), { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
-                    { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+#if !defined(AF3_TIN_FAST) || AF3_TIN_FAST
+  static const bool tinFoldEnv = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
+#else
+  constexpr bool tinFoldEnv = false;
+#endif
+  const bool tinFold = tin3 && tinFoldEnv;
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate)),
+                    { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = nullptr; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
@@ -587,6 +647,12 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   p.pk = pk;
   if (tin3) {
     constexpr int SM3 = Lay<false, 2, false, 3>::SMEM;
+    if (tinFold) {
+      static LF_TLS bool attr3f = false;
+      if (!attr3f) { smemAttrNamed((tin90K<false, 2, Params, true, 3, false, true>), (size_t)SM3, "tin90K<P16,3wg,fold>"); attr3f = true; }
+      trunkPdlLaunch<0>(tin90K<false, 2, Params, true, 3, false, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
+      return true;
+    }
     static LF_TLS bool attr3 = false;
     if (!attr3) { smemAttrNamed((tin90K<false, 2, Params, true, 3>), (size_t)SM3, "tin90K<P16,3wg>"); attr3 = true; }
     trunkPdlLaunch<0>(tin90K<false, 2, Params, true, 3>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
@@ -604,8 +670,14 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   const uint64_t plane = (uint64_t)Lp * Lp;
   static const bool tin3env = !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3")));
   static const bool tinSwzEnv = !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ")));
+#if !defined(AF3_TIN_FAST) || AF3_TIN_FAST
+  static const bool tinFoldEnv = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
+#else
+  constexpr bool tinFoldEnv = false;
+#endif
   const bool tin3 = !t2 && tin3env && !packedW;
   const bool tinSwz = tin3 && tinSwzEnv;
+  const bool tinFold = tin3 && tinFoldEnv && !bias;
   const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE;
   Params p;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
@@ -628,8 +700,9 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   } else {
     // (opus: three warpgroups on the interleaved weight, tin90K<..., 3> - twelve warps an SM for eight, the kernel latency-bound
     // (61% of cycles no eligible warp). A GH200 at 261 tokens, 8-bit, trunk 284.1 -> 280.0 ms, identical output. AF3_TIN3=0: two)
-    p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, packedW ? packedW : tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate), { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
-                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
+                      packedW ? packedW : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate))),
+                      { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     static LF_TLS bool attr = false;
     constexpr int SM = Lay<false, 3>::SMEM;
     if (!attr) { smemAttrNamed((tin90K<false, 3>), (size_t)SM, "tin90::tin90K<false,3>"); attr = true; }
@@ -669,15 +742,16 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       if (!attrE) { smemAttrNamed((tin90K<false, 3, EdgeParams>), (size_t)SM, "tin90K<edge>"); attrE = true; }
       if (tin3) {
         constexpr int SM3 = Lay<false, 2, false, 3>::SMEM;
-        if (tinSwz) {
-          static LF_TLS bool attr3s = false;
-          if (!attr3s) { smemAttrNamed((tin90K<false, 2, EdgeParams, false, 3, true>), (size_t)SM3, "tin90K<edge,3wg,swz>"); attr3s = true; }
-          trunkPdlLaunch<0>(tin90K<false, 2, EdgeParams, false, 3, true>, dim3((unsigned)std::min((e.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, e);
-        } else {
-          static LF_TLS bool attr3 = false;
-          if (!attr3) { smemAttrNamed((tin90K<false, 2, EdgeParams, false, 3, false>), (size_t)SM3, "tin90K<edge,3wg>"); attr3 = true; }
-          trunkPdlLaunch<0>(tin90K<false, 2, EdgeParams, false, 3, false>, dim3((unsigned)std::min((e.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, e);
-        }
+        auto goE = [&](auto swzTag, auto foldTag) {
+          auto k = tin90K<false, 2, EdgeParams, false, 3, decltype(swzTag)::value, decltype(foldTag)::value>;
+          static LF_TLS bool ready = false;
+          if (!ready) { smemAttrNamed(k, (size_t)SM3, "tin90K<edge,3wg>"); ready = true; }
+          trunkPdlLaunch<0>(k, dim3((unsigned)std::min((e.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, e);
+        };
+        if (tinSwz && tinFold) goE(std::true_type{}, std::true_type{});
+        else if (tinSwz)       goE(std::true_type{}, std::false_type{});
+        else if (tinFold)      goE(std::false_type{}, std::true_type{});
+        else                   goE(std::false_type{}, std::false_type{});
         return true;
       }
       trunkPdlLaunch<0>(tin90K<false, 3, EdgeParams>, dim3((unsigned)sms), dim3(NTHR), (size_t)SM, e);
@@ -685,15 +759,16 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     }
     if (tin3) {
       constexpr int SM3 = Lay<false, 2, false, 3>::SMEM;
-      if (tinSwz) {
-        static LF_TLS bool attr3s = false;
-        if (!attr3s) { smemAttrNamed((tin90K<false, 2, Params, false, 3, true>), (size_t)SM3, "tin90K<3wg,swz>"); attr3s = true; }
-        trunkPdlLaunch<0>(tin90K<false, 2, Params, false, 3, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
-      } else {
-        static LF_TLS bool attr3 = false;
-        if (!attr3) { smemAttrNamed((tin90K<false, 2, Params, false, 3, false>), (size_t)SM3, "tin90K<3wg>"); attr3 = true; }
-        trunkPdlLaunch<0>(tin90K<false, 2, Params, false, 3, false>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
-      }
+      auto goB = [&](auto swzTag, auto foldTag) {
+        auto k = tin90K<false, 2, Params, false, 3, decltype(swzTag)::value, decltype(foldTag)::value>;
+        static LF_TLS bool ready = false;
+        if (!ready) { smemAttrNamed(k, (size_t)SM3, "tin90K<3wg>"); ready = true; }
+        trunkPdlLaunch<0>(k, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
+      };
+      if (tinSwz && tinFold) goB(std::true_type{}, std::true_type{});
+      else if (tinSwz)       goB(std::true_type{}, std::false_type{});
+      else if (tinFold)      goB(std::false_type{}, std::true_type{});
+      else                   goB(std::false_type{}, std::false_type{});
       return true;
     }
     trunkPdlLaunch<0>(tin90K<false, 3>, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SM, p);

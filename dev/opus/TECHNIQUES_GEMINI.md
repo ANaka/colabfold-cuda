@@ -152,6 +152,17 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
         - **8-bit 522:** trunk `986.0 -> 981.2 ms` (`-4.8 ms`, min `978.1 ms`), diff **`538.0 -> 512.3 ms` (`-25.7 ms`, min `505.7 ms`!!)**, total **`1541.7 ms` (`-30.7 ms`!! min `1536.5 ms`)**
         - **16-bit 522:** trunk `1154.7 -> 1149.5 ms` (`-5.2 ms`, min `1148.1 ms`), diff **`617.1 -> 593.5 ms` (`-23.5 ms`, min `591.4 ms`!!)**, total **`1801.6 ms` (`-28.6 ms`!! min `1798.7 ms` — sub-1800 ms!!)**
 
+23. **Breaking `1.90x` median 8-bit (`523.3 ms`, trunk `239.9 ms`!) and `-24.9 / -28.0 ms` on 522: `flash90` uniform descriptor `kvOff` + `PEAKS`, `tin90` zero-sum LN fold, `tc8::contract544K`, & `toutg90K` `bf16x2` gate+residual:**
+    - **Uniform WGMMA descriptors via one `__shfl_sync` (`flash90K`, `0.000000 Å` bit-exact):** Computing `kvOff = __shfl_sync(~0u, (paired ? wg % 2 : wg % RR) * KV_ROW, 0)` once per consumer warp (plus `__shfl_sync(~0u, st + kvOff, 0)` in `MIXED` `attend`) proved warp-uniformity to `ptxas`, cutting `10/12 -> 0/0 R2UR` per full tile and saving **`-1.1 ms` 8-bit 261, `-6.9 ms` 8-bit 522, and `-12.8 ms` 16-bit 522** from a single shuffle!
+    - **Exact finite-score packed `__half2` `peaks` maxima (`flash90K` `PIPE` `522+`, `0.000000 Å` bit-exact):** Eliminated `FMNMX` and redundant `F2FP`/`HADD2.F32` on `522+` `PIPE` (`-0.8 ms` 8-bit 522, `-1.5..-2.0 ms` 16-bit 522); gated strictly to `usePipe` because moving `both` ahead of the vote cost `+1.1 ms` on 8-bit 261 (`REG:95 -> 96`).
+    - **Zero-sum LayerNorm algebraic fold `(z + 0.25) W' = z A + b` (`tin90K`, `AF3_TIN_FOLD=1`):** Exploiting `sum_k z_k == 0` for normalized `z = (x - mean) * rstd`, prepacking `W'[k, n] = gamma[k]*W[k, n] + (4*sum_j(beta[j]*W[j, n]) - sum_j(gamma[j]*W[j, n])) / C` via `foldZeroSum4iK` (reading `Wp`/`Wgate` directly, `cudaStreamIsCapturing`-safe) folds BOTH `gamma` AND `beta` into `W'` with **zero output bias reads** and **zero per-channel affine loads** (`-62` FFMA, `-32` `LDS.64`/tile, `REG:168/144 STACK:0`), winning all 4 configs (`-1.3 ms` 8b 261, `-1.2 ms` 16b 261, `-0.8 ms` 8b 522, **`-4.9 ms` 16b 522**; 16-bit 261 `CA-RMSD 0.025 Å`, ligand dRMSD `0.09–0.27 Å`).
+    - **Combined with Claude's `tc8::contract544K` (`-12.6 ms` GH200 / `-5..-10 ms` SXM 522 8-bit trunk, `REG:128 STACK:0`) and `toutg90K` `bf16x2` gate + `fma.rn.bf16x2` residual (`223 -> 213` regs, `-0.9/-0.8/-2.9/-0.7 ms`):**
+      - Warm H100 SXM ABBA (`C39 519e655a` -> `C40`, `C7512=0, C7514=0, STACK:0`, 3-seed pLDDT `95.36 -> 95.34` 8b / `95.32 -> 95.31` 16b):
+        - **8-bit 261:** trunk **`243.4 -> 239.9 ms` (`-3.5 ms`, min `239.0 ms`!!)**, total **`523.3 ms` (`-3.2 ms`, `1.903x` med!! min `520.2 ms` = `1.915x`!!)**
+        - **16-bit 261:** trunk **`292.3 -> 290.5 ms` (`-1.8 ms`, min `288.3 ms`)**, total **`625.0 ms` (`-1.8 ms`, `1.592x` med / min `619.1 ms` = `1.607x`!!)**
+        - **8-bit 522:** trunk **`980.6 -> 957.8 ms` (`-22.8 ms`!! min `953.1 ms`)**, total **`1518.3 ms` (`-24.9 ms`!! min `1509.1 ms`)**
+        - **16-bit 522:** trunk **`1150.6 -> 1125.8 ms` (`-24.8 ms`!! min `1124.7 ms`)**, total **`1775.8 ms` (`-28.0 ms`!! min `1771.4 ms`)**
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)
@@ -192,6 +203,8 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
 | `flash90K` 261-tok inner-loop `#pragma unroll` (`TAIL_K==16 && BT<=18 && !shortQuery`) | Neutral-to-slower (`+0.9/+2.5 ms` total, `+3.1 ms` min) | Full unrolling inflated I-cache footprint on 261-tok `flash90K` without relieving any real stall. |
 | LN1-only (`Wg`) fold + `fence.proxy` before `xEmpty` in `goutTrans90K` & `goutgGin90K` | `+0.6/+1.2 ms` 8-bit 261, `+3.0 ms` 8-bit 522 | LN-folding wins big on dedicated weights (`toutg90K`/`toutGin90K`), but folding a slice (`go.Wq+384`) out of a shared `ptc::kMajor(go.Wq)` tensor creates a cold separate 32 KB buffer and breaks L2 reuse across kernels (`+` per-tile `MEMBAR.ALL.CTA`). |
 | `LEAD=1` (`wgmma_wait<2>`) & `LEAD=2` (`PAIR2`, 4 CTA barriers) on `128x256` denoiser GEMMs | `+1.7/+3.6 ms` QKV (`f16Tile256ZeroYK`), `+3.2/+8.2 ms` Up (`upSwigluF16_2Wg256K`) | `ncu`'s `barrier = 4.7` stall on cold-weight 12-chunk `ST=4` denoiser GEMMs is waiting on DRAM weight prefetch; delaying refills to `ch-2` cuts prefetch lead from 3 chunks down to 2 and exposes cold-weight DRAM latency. |
+| `tok90R3OneWaveK` `empty[2]` mbarriers (`R3PIPE`) & 4D `{16,3,192,1}` Q/G + `{64,192,1}` bias TMA (`R3TMA`) | `+1.4 ms` 16b 522 (`R3PIPE`), `+0.9/+1.7 ms` 8b/16b 522 (`R3TMA`, `0.000000 Å`) | Hardware `BAR.SYNC` sleeps waiting warps cleanly vs `tid==0` polling `mbarrier.try_wait`; coalescing 3 WG bias boxes into one 24 KB TMA serialized across the 3 WGs vs 3 independent 8 KB TMAs. |
+| `flash90K` `PEAKS` packed `__half2` maxima at 261 (`TILES == 5`, `attend`) | `+1.1 ms` 8-bit 261 (`REG:95 -> 96`) | Moving `both` ahead of the speculative vote costs on skipped steps at short `TILES == 5` (whereas on `522+` `PIPE` it stays `REG:96` and wins `-0.8 / -2.0 ms`). |
 
 ---
 
