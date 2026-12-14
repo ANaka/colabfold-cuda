@@ -1,0 +1,20 @@
+--- a/af3/src/flash90.cuh
++++ b/af3/src/flash90.cuh
+@@ -796,7 +796,7 @@
+       const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
+       const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
+       if constexpr (std::is_same_v<OT, half>) {
+-        if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
++        if ((sms == 114 || sms == 132) && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
+           const int last = (n - 1) % BK + 1;
+           if (last <= 16) streamRows16<16>(p, sms);
+           else if (last <= 32) streamRows16<32>(p, sms);
+@@ -846,7 +846,7 @@
+                 continue;
+               }
+             }
+-            if (sms == 114 && heads == 4 && n > 13 * BK && n <= 1400) {
++            if ((sms == 114 || sms == 132) && heads == 4 && n > 13 * BK && n <= 1400) {
+               const int last = (n - 1) % BK + 1;
+               if (last <= 16) streamRows8<false, 16>(p, sms);
+               else if (last <= 32) streamRows8<false, 32>(p, sms);

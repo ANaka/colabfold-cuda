@@ -163,14 +163,23 @@ T90_DEVI void wgmma_ss_n64(float (&d)[32], uint64_t da, uint64_t db, int scale_d
     : "l"(da), "l"(db), "r"(scale_d));
 }
 
-template <int OFF>
+template <int OFF, int SD = 1>
 T90_DEVI void mma64r(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
-  asm volatile(
-    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
-    "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
-    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1, 0;\n}\n"
-    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
-    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 0, 1, 1, 0;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1, 0;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
 }
 // The first product overwrites D. The remaining seven products accumulate
 // into it. No explicit zero fill or fence on the initial accumulator.
@@ -321,12 +330,12 @@ T90_DEVI void mma64s(float (&d)[32], uint32_t alo, uint32_t ahi, uint32_t blo, u
 }
 
 // a K chain over one shared-memory block of [n][64 k] chunks 8 KB apart: k-step ks at chunk ks / 4, 32 bytes a k-step inside its rows
-template <int K0, int... Is>
+template <int K0, bool Init, int... Is>
 T90_DEVI void chain64_(float (&acc)[32], const uint32_t (&f)[KS][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
-  (mma64r<(Is >> 2) * 8192 + (Is & 3) * 32>(acc, f[K0 + Is], lo, hi), ...);
+  (mma64r<(Is >> 2) * 8192 + (Is & 3) * 32, (Init && Is == 0) ? 0 : 1>(acc, f[K0 + Is], lo, hi), ...);
 }
-template <int K0, int N> T90_DEVI void chain64(float (&acc)[32], const uint32_t (&f)[KS][4], uint64_t desc) {
-  chain64_<K0>(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, N>{});
+template <int K0, int N, bool Init = false> T90_DEVI void chain64(float (&acc)[32], const uint32_t (&f)[KS][4], uint64_t desc) {
+  chain64_<K0, Init>(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, N>{});
 }
 T90_DEVI uint32_t swz128(uint32_t row, uint32_t col_byte) { return row * 128u + ((((col_byte >> 4) ^ (row & 7u)) << 4) | (col_byte & 15u)); }
 T90_DEVI float quad_sum(float v) { v += __shfl_xor_sync(0xffffffffu, v, 1); v += __shfl_xor_sync(0xffffffffu, v, 2); return v; }
@@ -417,6 +426,7 @@ T90_DEVI uint32_t swz64(uint32_t row, uint32_t col_byte) { return row * 64u + (c
 // LayerNorm of 256 e4m3 channels loaded by 8x ldsm_x4_t from [64 ch][64 tok] SWIZZLE_64B (or edge SWIZZLE_NONE).
 // Input fe[k][mat] holds ch = 32*k + 8*mat + 2*q + {0,1}, bytes (0,2)=tok 2*g, bytes (1,3)=tok 2*g+1.
 // Converted in-place to wgmma m64n*k32 e4m3 fragment order: tok g (slots 0,2) and tok g+8 (slots 1,3).
+template <bool CROSS = false>
 T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const float* sB, int lane, float epsX) {
   const int g = lane >> 2, q = lane & 3;
   auto e4f2 = [](uint32_t u16) -> float2 {
@@ -424,14 +434,24 @@ T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const floa
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
     return __half22float2(*reinterpret_cast<const __half2*>(&h2));
   };
+  auto unpack = [&](uint32_t u, float2& a, float2& b) {
+    if constexpr (CROSS) {
+      // Each adjacent pair contains one channel from two consecutive tokens.
+      const float2 lo = e4f2(u), hi = e4f2(u >> 16);
+      a = {lo.x, hi.x}; b = {lo.y, hi.y};
+    } else {
+      a = e4f2(__byte_perm(u, 0u, 0x0020u));
+      b = e4f2(__byte_perm(u, 0u, 0x0031u));
+    }
+  };
   float sa = 0.f, sb = 0.f;
 #pragma unroll
   for (int k = 0; k < KS / 2; ++k) {
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
       const uint32_t u = fe[k][m];
-      const float2 a = e4f2(__byte_perm(u, 0u, 0x0020u));
-      const float2 b = e4f2(__byte_perm(u, 0u, 0x0031u));
+      float2 a, b;
+      unpack(u, a, b);
       sa += a.x + a.y; sb += b.x + b.y;
     }
   }
@@ -442,8 +462,8 @@ T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const floa
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
       const uint32_t u = fe[k][m];
-      const float2 a = e4f2(__byte_perm(u, 0u, 0x0020u));
-      const float2 b = e4f2(__byte_perm(u, 0u, 0x0031u));
+      float2 a, b;
+      unpack(u, a, b);
       float d;
       d = a.x - mA; va = fmaf(d, d, va); d = a.y - mA; va = fmaf(d, d, va);
       d = b.x - mB; vb = fmaf(d, d, vb); d = b.y - mB; vb = fmaf(d, d, vb);
@@ -453,7 +473,7 @@ T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const floa
   const float rB = 16.f * rsqrtf_(quad_sum(vb) * (1.f / CZ) + epsX);
   auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
   const int srcA = ((g >> 1) << 2) | q;
-  const int srcB = srcA + 16;
+
 #pragma unroll
   for (int k = 0; k < KS / 2; ++k) {
 #pragma unroll
@@ -462,16 +482,27 @@ T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const floa
       const float2 g0 = lds64f(smem_u32(sG) + 4u * k0),       c0 = lds64f(smem_u32(sB) + 4u * k0);
       const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
       const uint32_t u0 = fe[k][2 * h], u1 = fe[k][2 * h + 1];
-      const float2 a0 = e4f2(__byte_perm(u0, 0u, 0x0020u)), a1 = e4f2(__byte_perm(u1, 0u, 0x0020u));
-      const float2 b0 = e4f2(__byte_perm(u0, 0u, 0x0031u)), b1 = e4f2(__byte_perm(u1, 0u, 0x0031u));
+      float2 a0, b0, a1, b1;
+      unpack(u0, a0, b0);
+      unpack(u1, a1, b1);
       const uint32_t ev = e2(fmaf((a0.x - mA) * rA, g0.x, 16.f * c0.x), fmaf((a0.y - mA) * rA, g0.y, 16.f * c0.y)) |
                          (e2(fmaf((a1.x - mA) * rA, g1.x, 16.f * c1.x), fmaf((a1.y - mA) * rA, g1.y, 16.f * c1.y)) << 16);
       const uint32_t od = e2(fmaf((b0.x - mB) * rB, g0.x, 16.f * c0.x), fmaf((b0.y - mB) * rB, g0.y, 16.f * c0.y)) |
                          (e2(fmaf((b1.x - mB) * rB, g1.x, 16.f * c1.x), fmaf((b1.y - mB) * rB, g1.y, 16.f * c1.y)) << 16);
-      const uint32_t sAe = __shfl_sync(0xffffffffu, ev, srcA), sAo = __shfl_sync(0xffffffffu, od, srcA);
-      const uint32_t sBe = __shfl_sync(0xffffffffu, ev, srcB), sBo = __shfl_sync(0xffffffffu, od, srcB);
-      fe[k][2 * h]     = (g & 1) ? sAo : sAe;
-      fe[k][2 * h + 1] = (g & 1) ? sBo : sBe;
+      if constexpr (CROSS) {
+        // Put both even rows in the lower half warp and both odd rows
+        // in the upper half. Each destination now needs only two gathers.
+        const uint32_t other = __shfl_xor_sync(0xffffffffu, g < 4 ? od : ev, 16);
+        const int src = srcA + 16 * (g & 1);
+        fe[k][2 * h] = __shfl_sync(0xffffffffu, g < 4 ? ev : other, src);
+        fe[k][2 * h + 1] = __shfl_sync(0xffffffffu, g < 4 ? other : od, src);
+      } else {
+        const int srcB = srcA + 16;
+        const uint32_t sAe = __shfl_sync(0xffffffffu, ev, srcA), sAo = __shfl_sync(0xffffffffu, od, srcA);
+        const uint32_t sBe = __shfl_sync(0xffffffffu, ev, srcB), sBo = __shfl_sync(0xffffffffu, od, srcB);
+        fe[k][2 * h]     = (g & 1) ? sAo : sAe;
+        fe[k][2 * h + 1] = (g & 1) ? sBo : sBe;
+      }
     }
   }
 }

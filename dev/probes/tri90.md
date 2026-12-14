@@ -9,6 +9,10 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
    committed. Use `input` for the BF16 triangle projection, `input8`
    for the split FP8 projection (522 and 783), `input8-unsplit` for the
    261-token FP8 projection, or `fusion` for FP16 output plus transition.
+   Use `fusion-full` for the FP16 variant with ordinary tiles, including
+   multiples of 16. The `fusion` probe instantiates the right-edge kernel.
+   Both read the weight box width from each revision of triOutTrans16
+   and use the same device weights for both tensor maps.
    Use `out-in8` for the fused outgoing and incoming triangles with a
    16-column right edge. Output 0 is the updated pair, output 1 the
    incoming planes including padding. This tests both transposed strides.
@@ -16,12 +20,38 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
    a direct 16-column right edge, such as 261, 522 and 783.
    For Chai-1 FP16 grid projections use `grid` for rows or `grid-t` for
    columns. Both variants require the reference to contain gin256F16K.
+   For AF3 pair transitions use `transition` for the standalone SwiGLU
+   and `transition-gated` for the column attention gate, output projection
+   and SwiGLU together. Both use a BF16 residual and FP16 weights.
+   The probe generates signed, nonconstant inputs and weights and restores
+   the same residual before each timed batch and each single-launch check.
+   The fused probe omits optional biases. It forces the available packed
+   specialization for 1–16 or 17–32 columns left in the final tile, even
+   when host dispatch would skip fusion or packing. The printed bounds
+   and tile counts use the candidate geometry. Set `GOUT_CHUNK=17,131`
+   to test 131 columns starting at column 17 and compare the entire pair,
+   including the columns outside this range. Without it, one chunk
+   covers the whole square. For example, run
+   `GOUT_CHUNK=17,131 python3 dev/probes/tri90.py transition-gated --against eedaa2c9 --lengths 390 600 783 --check`.
+   For 256-channel pair transitions use `transition-chai` (512 hidden,
+   separate residual, fast math) or `transition-ef2` (1024 hidden,
+   in-place, ordinary math). Both test half weights with a BF16 pair.
+   The probe checks the 114-SM residual TMA launch in each revision.
+   Compare to a checkout from before the launch change with
+   `python3 dev/probes/tri90.py transition-chai --against fe1ae679 --lengths 261 522 783 --check`.
+   For standalone grid output, use `grid-out`. It accepts lengths from
+   64 through 1400 and uses a transposed pair map, matching the column
+   case of `gout90K`. For example, run
+   `python3 dev/probes/tri90.py grid-out --against HEAD --lengths 68 261 522 --check`.
+   The printed HBM estimate assumes a cold cache. Repeated launches with
+   both tensors fitting in L2 can beat that estimate.
 2. Run the comparison on an idle GPU. With a busy GPU, compile first
    using the second command and run the first when the card is free.
 
 ```sh
 python3 dev/probes/tri90.py out-in8 --against HEAD --lengths 261 522 783 --check
-python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
+python3 dev/probes/tri90.py fusion --against HEAD --lengths 261 522 783 --check
+python3 dev/probes/tri90.py fusion-full --against HEAD --lengths 288 512 768 1044 --check
 python3 dev/probes/tri90.py fusion --against HEAD --build-only
 python3 dev/probes/tri90.py grid-t --against HEAD --lengths 512 522 --check
 ```
@@ -45,6 +75,17 @@ Both sources must have compatible parameter structs. After warmup, the
 runner alternates order over ten groups of eight launches per variant
 using CUDA events. It reports the median per launch. In-place inputs
 are restored before each group.
+
+For a sustained comparison, set `TRI90_SOAK_MS=4000`. Each length
+warms up for at least four seconds of CUDA event time, summed across
+both variants, before the ten measured groups. This excludes builds
+and input resets. Unset the variable for the usual single warmup
+group. Check clocks and power separately on a full fold since a
+single kernel can draw a different amount of power.
+
+```sh
+TRI90_SOAK_MS=4000 python3 dev/probes/tri90.py flash16 --against HEAD --lengths 768 --check
+```
 
 ## Porting the workflow
 
@@ -72,27 +113,40 @@ does not establish model accuracy or end-to-end speedup.
 
 ## Short grid attention on H100 PCIe
 
-For an odd number of query tiles up to 512 tokens, the single-query
-path reserves eight bias slots. The gated version has four K/V
-stages and the half-output version has three. Select that layout
-explicitly when comparing against the application at 261 or 390.
-The default keeps 13 slots and three stages for both variants.
-Each probe needs 1–16 live keys in the last tile. Set FLASH_STRESS=1
-for rising bias, or set it to 0 for ordinary inputs.
+For 257–320, 385–448 and 513–576 tokens on 114 SMs, the
+ungated grid pairs adjacent query tiles and uses four rows on
+the last one. This mixed schedule launches 112 blocks. The
+printed block count and traffic estimates describe the candidate.
+Use `flash16` for any of these lengths in half. With E4M3 Q/K,
+use `flash8` for 1–16 live keys in the last tile, or `flash8-full`
+for 17–64. Add `--short-grid` to those E4M3 probes below 513.
+For example, 424 tokens have 40 live keys in the final tile.
+The mixed kernel uses a 48-key product there. The flash8-full
+reference at 0a86c842 uses 64.
+
+At 641–688 tokens only the E4M3 path also pairs queries. The
+probe selects the two-stage kernel automatically when present in
+the tested revision. Use the same command with a reference from
+before the change to check the dispatch boundaries.
+
+```sh
+FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --against b4b5120b --lengths 641 656 --check
+FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8-full --against b4b5120b --lengths 657 672 673 688 689 --check
+```
+
+Set FLASH_VARY=1 to vary Q/K/V on these ungated paths.
+FLASH_STRESS=1 supplies rising bias to force repeated softmax
+rescaling. Set it to 0 for ordinary inputs. The separate
+`flash8-gated` probe requires 1–16 live keys in the final tile.
+With --short-grid it uses eight bias slots and four stages.
 
 ```sh
 python3 dev/probes/tri90.py flash8-gated --short-grid --against HEAD --lengths 261 390 --check
-FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --short-grid --against HEAD --lengths 261 390 --check
-```
-
-For the ungated 513–832 token path with 17–64 keys in the last
-tile, use `flash8-full`. This times a 64-key final product and
-counts all 64 keys in the tensor floor. Older reference revisions
-with separate products can be compared directly to the new
-40-column product. Use `flash8` for 1–16 live keys as before.
-
-```sh
-python3 dev/probes/tri90.py flash8-full --against f42fc9d3 --lengths 529 576 600 812 --check
+FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --short-grid --against HEAD --lengths 261 390 --check
+FLASH_VARY=1 python3 dev/probes/tri90.py flash8-full --short-grid --against 0a86c842 --lengths 280 424 --check
+FLASH_VARY=1 python3 dev/probes/tri90.py flash8 --against HEAD --lengths 522 --check
+FLASH_VARY=1 python3 dev/probes/tri90.py flash8-full --against 0a86c842 --lengths 529 576 600 812 --check
+FLASH_VARY=1 python3 dev/probes/tri90.py flash16 --against 0a86c842 --lengths 261 280 390 424 522 576 --check
 ```
 
 ## FP8 triangle row alignment
@@ -132,3 +186,126 @@ The tensor floor charges the padded query rows and final key
 tile, 64 channels of scores and 72 channels of value and sum.
 The L2 estimate assumes each query group rereads K, V and bias.
 The HBM estimate charges each useful input and output once.
+
+### H100 PCIe direct edge probes
+
+Add `--h100a` to reproduce the 114-SM choices for the FP8
+direct edge kernels. Both worktrees get the same specialization
+and pitch. Use revisions with the FORWARD and earlyX template
+parameters (7d6a9ee2 or later). Unset TRI90_PLANE_ALIGN first.
+
+```sh
+python3 dev/probes/tri90.py out-in8 --h100a --against HEAD --lengths 261 522 783 1037 --check
+python3 dev/probes/tri90.py fusion8 --h100a --against HEAD --lengths 261 522 783 1037 --check
+```
+
+The runner groups lengths by specialization to reuse each cubin.
+It enables register forwarding for out-in8 from 320 tokens and
+the partial early product load for fusion8 through 576 tokens.
+When logical padding is needed, the plane stride rounds up to
+32 bytes below 512 padded tokens and 64 bytes above. Lengths
+still need to fit the direct edge geometry. Without the flag
+the original fixed specializations and pitch controls remain.
+
+### Streamed grid attention above 832 tokens
+
+Use `flash-stream` for the FP8 query and key path with a separate
+gate and `flash-stream-gated` for fused FP8 output. The latter is
+restricted to 17–32 live keys in the last tile. Both time a square
+grid with 32-wide heads. The separate gate uses four heads and
+the fused gate uses twelve as in OpenDDE. The runner reads the query tile count
+from each module to set the correct number of work items for both
+the old two-query and new one-query kernels. Use an earlier revision
+with the same parameter structure for comparisons.
+
+```sh
+python3 dev/probes/tri90.py flash-stream --against e6a098f2 --lengths 900 960 1044 1305 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash-stream-gated --against e6a098f2 --lengths 980 1044 1305 --check
+```
+
+The printed floors apply to the candidate. The tensor estimate
+includes padded rows, queries and the executed final score tile.
+The L2 estimate charges a bias read per row group and K/V reads
+per query group. The HBM estimate counts unique inputs and outputs.
+
+For FP16 fusion, also run the checks below. A small
+triangle projection preserves more of the residual's dynamic
+range. The BF16 test buffers span 32 exponents, so rounding in
+the normalization sum can expose reordered additions. The
+ordinary test uses a single exponent and can miss that change.
+
+```sh
+TRI90_EXP_SPREAD=1 python3 dev/probes/tri90.py fusion --against e115fb0d --lengths 261 522 783 --check
+TRI90_EXP_SPREAD=1 python3 dev/probes/tri90.py fusion-full --against e115fb0d --lengths 288 512 768 1044 --check
+```
+
+## AF3 diffusion token attention
+
+For the learned gate at 16 heads, 48 channels and five samples,
+use `flash-token` for half output or `flash-token8` for E4M3
+output at scale 2. Both read half inputs. The driver uses a
+nonzero query bias and shares one pair bias across samples.
+Set `FLASH_STRESS=1` to increase bias each key tile and exercise
+softmax rescaling. The dispatch follows the 114-SM H100 schedule.
+It groups lengths by query tiles per block, shared memory stages,
+blocks per SM, pipelining and final key tile width. Each distinct
+variant compiles once and can be reused across runs.
+
+```sh
+python3 dev/probes/tri90.py flash-token --against f83dc534 --lengths 208 209 219 224 225 240 241 261 522 657 678 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash-token8 --against f83dc534 --lengths 783 1044 1305 --check
+```
+
+The tensor estimate counts QK and PV on live tokens. HBM counts
+each input once, including one pair bias and five outputs. L2
+counts K/V per query group and the pair bias per sample. The
+runner normally reuses one set of buffers. Set `TOKEN_ROTATE=1` to
+cycle through eight distinct sets of input and output addresses.
+This reduces cache reuse between launches. The byte comparison
+checks the first set. Use the complete fold to measure stage times.
+
+For Chai-1's compact layout with an implicit gate, use
+`flash-token-qkv` (half output) or `flash-token-qkv8` (E4M3 output).
+
+```sh
+TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-token --against 91014c1a --lengths 522 783 1044 1305 1400 --check
+TOKEN_ROTATE=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-token-qkv8 --against 91014c1a --lengths 522 1305 --check
+```
+
+## AF3 triangle attention with 16-bit inputs
+
+Use `flash16` for four 32-wide heads with the gate in the output
+projection. The probe selects the 114-SM H100 schedule. Even query
+tile counts up to 512 tokens share keys and values between two query
+tiles. Other lengths through 640 keep one query tile's bias resident.
+Longer inputs stream the bias. For revisions with `streamRows16`, the
+long path uses four stages and rounds the last key count up to a
+multiple of 16. The displayed floors use the candidate geometry.
+
+```sh
+python3 dev/probes/tri90.py flash16 --against fb5b3fe6 --lengths 261 512 522 640 657 783 1044 1305 1400 --check
+FLASH_STRESS=1 python3 dev/probes/tri90.py flash16 --against fb5b3fe6 --lengths 641 656 657 672 673 688 689 704 --check
+```
+
+The resident K/V experiment in [the GH200 handoff](h100a-gh200.md)
+uses four query tiles per group and one block per row and head. For
+headers defining `keepKV`, the runner uses that schedule at 705–768
+for `flash16` and 961–1024 for `flash-stream`. It selects the reference
+and candidate schedules independently. The probe bypasses the host
+SM-count check. The paired full builds in the handoff test dispatch.
+
+For `flash16` and `flash-stream`, set `FLASH_VARY=1` to vary the Q/K/V
+values across rows, heads and tiles. These synthetic bits are finite as
+both half and pairs of E4M3 bytes. Combine with `FLASH_STRESS=1` to
+exercise changing softmax maxima and add `--check` to compare output bytes.
+
+For headers with `longBias`, `flash16` uses resident bias for 769–832
+and `flash-stream` for 833–896. In these ranges the probe counts the
+bias loads made by each block, including changes of query or head on
+blocks handling the last rows. The launch uses all 114 SMs. Check both
+sides of each boundary with
+
+```bash
+FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash16 --against 37ba35e7 --lengths 768 769 783 800 816 832 833 --check
+FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-stream --against 37ba35e7 --lengths 833 848 864 896 897 912 928 960 961 --check
+```

@@ -2,13 +2,14 @@
 """Build a single production Hopper kernel and time it without building either model.
 
 python3 dev/probes/tri90.py input --lengths 261 522 783
+python3 dev/probes/tri90.py transition-gated --against HEAD --lengths 261 512 783 --check
 python3 dev/probes/tri90.py fusion --against HEAD --lengths 522 783
 python3 dev/probes/tri90.py grid-t --against HEAD --lengths 512 522 --check
 python3 dev/probes/tri90.py flash8-full --against HEAD --lengths 550 600 700 --check
 python3 dev/probes/tri90.py flash8 --against HEAD --lengths 261 522 783 --check
-flash8 and flash8-gated use four 32-wide heads, resident bias, 13 bias slots
-and a 16-key last tile. Use --short-grid for eight slots at 261 or 390. Both time a full square of rows. The gated variant
-writes E4M3. The ungated one writes half for the separate output gate.
+Use flash8 for 1–16 live keys in the last tile or flash8-full for
+17–64. Add --short-grid for the mixed schedule at 257–320 or 385–448.
+These write half for the separate output gate. flash8-gated writes E4M3.
 flash64 and flash64-gated measure the Chai-1 FP16 and FP8 schedules on a
 single square grid. Use 261, 522 and 783 to exercise different tile counts.
 Set FLASH_STRESS=1 to force repeated softmax rescaling with rising biases.
@@ -20,6 +21,7 @@ for acceptance. See tri90.cpp for the layouts.
 import argparse
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -28,18 +30,31 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = {
+    'transition-chai': ('transIn90K', 'TParams', 'T_SMEM'),
+    'transition-ef2': ('transIn90K', 'TParams', 'T_SMEM'),
+    'transition': ('trans90K<0,false>', 'Params', 'SMEM'),
+    'transition-gated': ('goutTrans90K<false>', 'ParamsT', 'LayT::SMEM'),
+    'grid-out': ('gout90K', 'Params', 'SMEM'),
     'grid': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
     'grid-t': ('gin256F16K<16>', 'Q16Params', 'Q16_SMEM'),
     'input': ('triIn90K<false,false,false,false,false,false,InEdgeParams>', 'InEdgeParams', 'smemOf<false>()'),
     'input8-unsplit': ('triIn90W8K<false,false,InEdgeParams,false>', 'InEdgeParams', 'smemW8<false>()'),
     'out-in8': ('triOutIn90K<OIEParams>', 'OIEParams', 'OI_SMEM'),
     'input8': ('triIn90W8K<false,false,InEdgeParams,true>', 'InEdgeParams', 'smemW8<false>()'),
+    'flash-token-qkv': ('half', 'Params', 'Layout::BYTES'),
+    'flash-token-qkv8': ('uint8_t', 'Params', 'Layout::BYTES'),
+    'flash-token': ('half', 'Params', 'Layout::BYTES'),
+    'flash-token8': ('uint8_t', 'Params', 'Layout::BYTES'),
+    'flash16': ('half', 'Params', 'Layout::BYTES'),
     'flash64': ('__nv_bfloat16', 'Params', 'Layout::BYTES'),
     'flash64-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
+    'flash-stream': ('half', 'Params', 'Layout::BYTES'),
+    'flash-stream-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
     'flash8-full': ('half', 'Params', 'Layout::BYTES'),
     'flash8': ('half', 'Params', 'Layout::BYTES'),
     'flash8-gated': ('uint8_t', 'Params', 'Layout::BYTES'),
     'fusion8': ('triOutTrans90K<true,FTailParams,true,true,true>', 'FTailParams', 'F_SMEM'),
+    'fusion-full': ('triOutTrans90F16K<FParams>', 'FParams', 'F16_SMEM'),
     'fusion': ('triOutTrans90F16K<FEdgeParams>', 'FEdgeParams', 'F16_SMEM'),
 }
 
@@ -47,7 +62,7 @@ TARGETS = {
 def sources(root, target, short_grid=False, shape=None):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
-        path = ('af3/src/' if name in ('gin256', 'flash', 'flash90') else 'ef2/src/') + name + '.cuh'
+        path = ('af3/src/' if name in ('gin256', 'gin90', 'flash', 'flash90', 'tok90', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
         if isinstance(root, Path):
             return (root / path).read_text()
         return subprocess.check_output(['git', 'show', root + ':' + path], cwd=ROOT, text=True)
@@ -66,6 +81,43 @@ def sources(root, target, short_grid=False, shape=None):
     bf = 'template <bool HAS_MASK, bool ZF32, bool GATE, bool PF8'
     fp8 = 'template <bool I8> constexpr int smemW8()'
     body = headers + section(tri, '#include <cuda.h>', bf)
+    if target in ('transition-chai', 'transition-ef2'):
+        width = 512 if target == 'transition-chai' else 1024
+        # Mirror the 114-SM BF16 path separately in the two checkouts.
+        dispatch = section(pair, 'const bool residualTma =', 'return;')
+        use_tma = f'transIn90K<true, false, {width}, true>' in dispatch
+        abi += '#define TRANS_WIDE 1\n' + section(pair, 'struct TParams ', 'struct OParams ')
+        body += section(pair, 'constexpr int TI =', '// In-place bf16')
+        body += f'template __global__ void transIn90K<true,false,{width},{str(use_tma).lower()}>(const __grid_constant__ TParams);\n'
+        body += 'extern "C" __device__ __constant__ int config[] = {NTHR, T_SMEM, sizeof(TParams), 0};\n}\n'
+        return body, abi
+    if target.startswith('transition') or target == 'grid-out':
+        trans, gout = read('trans90'), read('gout90')
+        abi += '#define TRANS_PROBE 1\nnamespace tr90 {\n'
+        abi += struct(trans, 'Params').replace('__nv_bfloat16', 'uint16_t') + '}\n'
+        abi += struct(gout, 'ParamsT')
+        body = headers + section(trans, '#include <cuda.h>', '__global__ void __launch_bounds__(NTHR64,')
+        abi += 'namespace gout90 {\n' + struct(gout, 'Params') + '}\n'
+        if target == 'grid-out':
+            gin = read('gin90')
+            body += '}\n#define LF_GIN90 LF_TR90\nnamespace gin90 {\n'
+            body += section(gin, '#define GIN90_DEVI', '// a 128-deep chain')
+            body += '#endif\n}\n' + section(gout, 'namespace gout90 {', '// The gated form')
+            body += 'extern "C" __device__ __constant__ int config[] = {NTHR, SMEM, sizeof(Params), 0};\n}\n'
+            return body, abi
+        threads = 'NTHR'
+        if target == 'transition-gated':
+            body += '}\n#define LF_GIN90 LF_TR90\nnamespace gout90 {\nconstexpr int C = 128;\n'
+            body += section(gout, 'struct LayT {', 'inline bool runGateTrans(')
+            threads = 'LayT::NTHR'
+        kernel, param, smem = TARGETS[target]
+        pack = 0
+        if target == 'transition-gated' and shape and 'struct ParamsTE :' in gout:
+            pack = shape
+            kernel, param = f'goutTrans90K<false,{pack},ParamsTE>', 'ParamsTE'
+        body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
+        body += f'extern "C" __device__ __constant__ int config[] = {{{threads}, {smem}, sizeof({param}), {pack}}};\n}}\n'
+        return body, abi
     if target.startswith('flash'):
         flash, hopper = read('flash'), read('flash90')
         output, param, smem = TARGETS[target]
@@ -75,9 +127,62 @@ def sources(root, target, short_grid=False, shape=None):
         full = target == 'flash8-full'
         tail = 'false' if full else 'true'
         # Older revisions use the same wide last tile with separate row sums.
-        extra = ',false,true' if full and 'bool JOIN_LONG' in hopper else ''
+        extra = ',false,true' if full and not short_grid and 'bool JOIN_LONG' in hopper else ''
         kernel = f'flash90K<4,{stages},{output},1,32,true,false,true,true,true,{gate},{tail},{slots}{extra}>'
         layout = f'4,{stages},32,true,false,true,true,{gate},{slots}'
+        odd = 0
+        if target in ('flash8', 'flash8-full', 'flash16') and shape and len(shape) == 2:
+            odd, last = shape
+            if target == 'flash16':
+                shape = (False, True, last == 16, 16, False, False)
+        if target == 'flash16':
+            pair, resident, short, width, keep, long_bias = shape
+            stream16 = not resident and 'streamRows16(' in hopper
+            if stream16:
+                short = width < 64
+            else:
+                width = 16
+            qq, rb, split, tail = (str(x).lower() for x in (pair, resident, resident and not pair, short))
+            cap = 10 if resident and not pair else 8
+            no_gate = ',true' if stream16 else ''
+            stages = 4 if stream16 else 3
+            layout = f'4,{stages},32,false,{qq},false,{rb},false,{cap}{no_gate}'
+            kernel = f'flash90K<4,{stages},half,1,32,false,{qq},false,{rb},{split},false,{tail},{cap},false,false,{width}{no_gate}>'
+        if target.startswith('flash-stream'):
+            keep, long_bias, shape = shape
+            # Both versions read the same maps but their work counts differ.
+            rows = 'streamRows8(' in hopper
+            stages = 5 if rows and gate == 'false' else 4
+            share = str(not rows).lower()
+            layout = f'4,{stages},32,true,{share},true,false,{gate}'
+            tail = str(rows and shape < 64).lower()
+            extra = f',8,false,{str(gate == "false").lower()},{shape}' if rows else ''
+            kernel = f'flash90K<4,{stages},{output},1,32,true,{share},true,false,false,{gate},{tail}{extra}>'
+        # Negative query count marks the balanced resident-bias schedule
+        # for the driver's traffic estimate. The two arms can differ.
+        query_count = 'Layout::TQ'
+        if target in ('flash16', 'flash-stream'):
+            e8 = target == 'flash-stream'
+            width = shape if e8 else width
+            flag, half_q = str(e8).lower(), str(not e8).lower()
+            if keep and 'keepKV(' in hopper:
+                cap = 16 if e8 else 12
+                layout = f'4,3,32,{flag},false,{flag},false,false,{cap},{half_q},true'
+                kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},false,false,false,{tail},{cap},false,{flag},{width},{half_q},true>'
+            elif long_bias and 'longBias(' in hopper:
+                query_count = '-Layout::TQ'
+                cap = 14 if e8 else 13
+                layout = f'4,3,32,{flag},false,{flag},true,false,{cap},{half_q},false,true'
+                kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,true,false,{tail},{cap},false,{flag},{width},{half_q},false,true>'
+        supports_grid = odd != 11 or 'mixedQueries<true, 11>' in hopper
+        if odd and supports_grid and 'mixedQueries(' in hopper and (last == 16 or 'mmaS8_48(' in hopper):
+            e8 = target != 'flash16'
+            flag, half_q = str(e8).lower(), str(not e8).lower()
+            stages = 2 if odd == 11 else 3
+            slots = 2*odd if last == 16 or odd == 11 else 18
+            layout = f'4,{stages},32,{flag},false,{flag},true,false,{slots},{half_q},false,false,true'
+            kernel = f'flash90K<4,{stages},half,1,32,{flag},false,{flag},true,false,false,{str(last < 64).lower()},{slots},false,false,{last},{half_q},false,false,true>'
+            query_count = str(odd)
         if target.startswith('flash64'):
             stages = 4 if gate == 'true' else 3
             triple, short_keys = shape
@@ -92,9 +197,26 @@ def sources(root, target, short_grid=False, shape=None):
         body += section(flash, '__device__ __forceinline__ __half2 asH2', '// every one of these')
         body += section(flash, '__device__ __forceinline__ uint32_t ex2h2', '\n}') + '\n}\n'
         body += section(hopper, '#include <cuda.h>', '// where it runs:')
+        if target.startswith('flash-token'):
+            tok = read('tok90')
+            r, stages, mb, pipe, last, samples_first = shape
+            # Old revisions take a boolean for the 16-key specialization.
+            tail = last if 'int LAST_K' in tok else last == 16
+            if last == 48 and 'int LAST_K' in tok and 'mmaS48' not in tok and 'mmaS48' not in hopper:
+                tail = 64
+            compact = '-qkv' in target
+            flags = ','.join(str(b).lower() for b in (target.endswith('8'), compact, pipe, tail))
+            if 'bool SAMPLES_FIRST' in tok:
+                flags += ',' + str(samples_first).lower()
+            abi += '#define TOKEN_PROBE 1\nnamespace tk90 {\n' + struct(tok, 'Params').replace('half*', 'uint16_t*') + '}\n'
+            body += '}\n' + section(tok, 'namespace tk90 {', 'template <int R, int NST, int MB, bool QKV = false>\nvoid runR')
+            body += f'using Layout = Lay<{r},{stages},{str(compact).lower()},{str(mb >= 3).lower()}>;\n'
+            body += f'template __global__ void tok90K<{r},{stages},{mb},{flags}>(const __grid_constant__ Params);\n'
+            body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, Layout::BYTES, sizeof(Params), {mb}}};\n}}\n'
+            return body, abi
         body += f'using Layout = RBLay<{layout}>;\n'
         body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
-        body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param})}};\n}}\n'
+        body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param}), {query_count}}};\n}}\n'
         return body, abi
     if target == 'input':
         body += section(tri, bf, fp8)
@@ -107,7 +229,7 @@ def sources(root, target, short_grid=False, shape=None):
     if target == 'out-in8':
         abi += '#define OI_PROBE 1\n' + struct(pair, 'OIParams') + struct(pair, 'OIEParams')
         body += section(pair, 'struct OIParams ', 'inline bool triOutIn8(')
-    if target == 'fusion':
+    if target in ('fusion', 'fusion-full'):
         body += section(fusion, 'struct FEdgeParams ', 'inline bool triOutTrans16(')
     if target == 'fusion8':
         body += section(pair, 'constexpr int F_W_BYTES', 'struct FParams ')
@@ -119,8 +241,19 @@ def sources(root, target, short_grid=False, shape=None):
         body += section(gin, 'constexpr int Q16_BM', 'inline bool gridIn256F16(')
         abi += '#define GRID_PROBE 1\n' + struct(gin, 'Q16Params').replace('__nv_bfloat16', 'uint16_t').replace('half*', 'uint16_t*')
     kernel, param, smem = TARGETS[target]
+    if shape is not None:
+        # Match the 114-SM production choices for the two direct edge kernels.
+        kernel = kernel[:-1] + ',' + str(shape).lower() + '>'
     body += f'\ntemplate __global__ void {kernel}(const __grid_constant__ {param});\n'
-    body += f'extern "C" __device__ __constant__ int config[] = {{NTHR, {smem}, sizeof({param})}};\n}}\n'
+    extra = ''
+    if target in ('fusion', 'fusion-full'):
+        # The TMA box is encoded by the host. Read each revision independently.
+        mapping = section(fusion, 'inline bool triOutTrans16(', 'return true;')
+        weights = re.search(r'p\.tm_w\s*=\s*map3\([^;]*?\{64,\s*(32|64),\s*1\}', mapping)
+        if not weights:
+            raise ValueError('unknown FP16 weight map')
+        extra = ', ' + weights[1]
+    body += f'extern "C" __device__ __constant__ int config[] = {{NTHR, {smem}, sizeof({param}){extra}}};\n}}\n'
     return body, abi
 
 
@@ -148,7 +281,9 @@ def main():
     parser.add_argument('--against', help='reference worktree or git revision from this repository')
     parser.add_argument('--lengths', nargs='+', type=int, default=[522])
     parser.add_argument('--short-grid', action='store_true',
-                        help='use the single-query flash8 dispatch for odd tile counts up to 512 tokens')
+                        help='use the H100 flash8 dispatch for odd tile counts up to 512 tokens')
+    parser.add_argument('--h100a', action='store_true',
+                        help='match 114-SM out-in8 or fusion8 dispatch and FP8 plane pitch')
     parser.add_argument('--build-only', action='store_true')
     parser.add_argument('--check', action='store_true', help='compare synthetic output bytes after timing')
     args = parser.parse_args()
@@ -157,8 +292,88 @@ def main():
         parser.error('--short-grid needs flash8 or flash8-gated with odd tile counts up to 512 tokens')
     if args.check and (not args.against or args.build_only):
         parser.error('--check requires --against and an actual run')
-    if any(not 193 <= n <= 1400 for n in args.lengths):
-        parser.error("Choose lengths between 193 and 1400")
+    minimum = 64 if args.kernel == "grid-out" else 193
+    if any(not minimum <= n <= 1400 for n in args.lengths):
+        parser.error(f"Choose lengths between {minimum} and 1400")
+    if args.h100a:
+        if args.kernel not in ('out-in8', 'fusion8'):
+            parser.error('--h100a requires out-in8 or fusion8')
+        if 'TRI90_PLANE_ALIGN' in os.environ:
+            parser.error('unset TRI90_PLANE_ALIGN when using --h100a')
+        variants = {}
+        for n in args.lengths:
+            enabled = n >= 320 if args.kernel == 'out-in8' else n <= 9 * 64
+            variants.setdefault(enabled, []).append(n)
+        for enabled, lengths in variants.items():
+            compare(parser, args, lengths, enabled)
+        return
+    if args.kernel == 'transition-gated':
+        variants = {}
+        for n in args.lengths:
+            tail = n % 64
+            pack = 4 if 0 < tail <= 16 else 2 if 16 < tail <= 32 else 0
+            variants.setdefault(pack, []).append(n)
+        for pack, lengths in variants.items():
+            compare(parser, args, lengths, pack)
+        return
+    if args.kernel.startswith('flash-token'):
+        variants = {}
+        for n in args.lengths:
+            # tk90::run on the 114-SM H100, 16 heads and five samples.
+            if n <= 384:
+                r, stages, mb = 1, 2, 4
+            elif 513 <= n <= 576:
+                r, stages, mb = 1, 3, 3
+            else:
+                r, stages, mb = 2, 4, 1
+            last = (n - 1) % 64 + 1
+            compact = '-qkv' in args.kernel
+            width = 64 if compact and last > 16 else ((last + 15) // 16) * 16
+            shape = r, stages, mb, not compact and r == 2 and n <= 800, width, n >= 385
+            variants.setdefault(shape, []).append(n)
+        for shape, lengths in variants.items():
+            compare(parser, args, lengths, shape)
+        return
+    if args.kernel in ('flash8', 'flash8-full', 'flash16'):
+        variants = {}
+        other = []
+        for n in args.lengths:
+            tiles, last = (n+63)//64, ((n-1)%64//16+1)*16
+            match = args.kernel == 'flash16' or (
+                (tiles == 9 or args.short_grid) and
+                (args.kernel == 'flash8') == (last == 16))
+            eleven = 641 <= n <= 688 and args.kernel == ('flash8' if last == 16 else 'flash8-full')
+            if eleven or (tiles in (5, 7, 9) and match):
+                variants.setdefault((tiles, last), []).append(n)
+            else:
+                other.append(n)
+        for shape, lengths in variants.items():
+            compare(parser, args, lengths, shape)
+        if not other:
+            return
+        args.lengths = other
+    if args.kernel == 'flash16':
+        variants = {}
+        for n in args.lengths:
+            pair = n <= 512 and (n+63)//64 % 2 == 0
+            resident = n <= 640
+            short = resident and not pair and (n-1) % 64 < 16
+            width = 16 if resident else ((n - 1) % 64 // 16 + 1) * 16
+            variants.setdefault((pair, resident, short, width, 705 <= n <= 768, 769 <= n <= 832), []).append(n)
+        for shape, lengths in variants.items():
+            compare(parser, args, lengths, shape)
+        return
+    if args.kernel.startswith('flash-stream'):
+        variants = {}
+        for n in args.lengths:
+            last = (n-1) % 64 + 1
+            if n <= 832 or (args.kernel.endswith('-gated') and not 17 <= last <= 32):
+                parser.error('streamed probes need 833–1400 tokens and gated needs 17–32 last keys')
+            width = 16 if last <= 16 else 32 if last <= 32 else 64
+            variants.setdefault((961 <= n <= 1024, n <= 896, width), []).append(n)
+        for width, lengths in variants.items():
+            compare(parser, args, lengths, width)
+        return
     if args.kernel.startswith('flash64'):
         variants = {}
         for n in args.lengths:
@@ -178,7 +393,7 @@ def main():
             parser.error('flash8-full needs 513–832 tokens and 17–64 live keys in the last tile')
     elif args.kernel.startswith('flash8') and any(n > 832 or (n-1) % 64 >= 16 for n in args.lengths):
         parser.error("Choose 1–16 live keys in the last tile and at most 832 tokens")
-    if not args.kernel.startswith(('grid', 'flash')) and any(n % 16 == 0 for n in args.lengths):
+    if args.kernel != 'fusion-full' and not args.kernel.startswith(('grid', 'flash', 'transition')) and any(n % 16 == 0 for n in args.lengths):
         parser.error("Choose padded triangle lengths, excluding multiples of 16")
     compare(parser, args, args.lengths)
 
@@ -190,7 +405,7 @@ def compare(parser, args, lengths, shape=None):
     inc = nvcc.parents[1] / 'include'
     toolchain = subprocess.check_output([nvcc, '--version']).decode().splitlines()[-1]
     flags = [str(nvcc), '-std=c++17', '-arch=sm_90a', '--cubin', '-diag-suppress=177', '-Xptxas=-v']
-    if args.kernel.startswith(('grid', 'flash')):
+    if args.kernel != 'transition-ef2' and args.kernel.startswith(('grid', 'flash', 'transition')):
         flags.append('--use_fast_math')
     modules = []
     schema = None
@@ -218,7 +433,14 @@ def compare(parser, args, lengths, shape=None):
     exe = cached(cache, '// ' + toolchain + '\n' + host,
                  ['g++', '-std=c++17', '-O2', '-I' + str(inc), '-Wl,--no-as-needed', '-lcuda'], '')
     for length in lengths:
-        subprocess.run([exe, args.kernel, str(length), *modules, *(['--check'] if args.check else [])], check=True)
+        env = None
+        if args.h100a:
+            # Let the host choose the pitch after applying the logical padding table.
+            env = dict(os.environ, TRI90_PLANE_ALIGN='h100a')
+            option = 'forward' if args.kernel == 'out-in8' else 'earlyX'
+            print(f'h100a {option}={int(shape)}', flush=True)
+        subprocess.run([exe, args.kernel, str(length), *modules, *(['--check'] if args.check else [])],
+                       check=True, env=env)
 
 
 if __name__ == '__main__':

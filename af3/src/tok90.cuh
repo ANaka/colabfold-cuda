@@ -48,10 +48,11 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 #endif
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
-template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, bool SHORT_K = false>
+template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, int LAST_K = BK, bool SAMPLES_FIRST = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
   PDL_WAIT(); PDL_TRIGGER();
+  constexpr bool SHORT_K = LAST_K < BK;
   constexpr bool SINGLE = MB >= 3;
   using L = Lay<R, NST, QKV, SINGLE>;
   extern __shared__ uint8_t smem_raw[];
@@ -69,12 +70,27 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
-  // a persistent block: work items blockIdx.x, + gridDim.x, ... - (sample, head, query group), the query group fastest
+  // Group the five samples of a query tile so they fetch the same
+  // bias together. Keep adjacent query groups on the same head for K/V.
+  auto locate = [&](int item, int& qg0, int& h, int& row) {
+    if constexpr (SAMPLES_FIRST) {
+      const int group = item / 5;
+      qg0 = (group % QGN) * R;
+      h = group / QGN;
+      row = item % 5;
+    } else {
+      const int rest = item / QGN;
+      qg0 = (item % QGN) * R;
+      h = rest % p.heads;
+      row = rest / p.heads;
+    }
+  };
   if (wg == R) {                          // ---- the loads
     if (lane == 0) {
       uint32_t u = 0, k = 0;
       auto issueQG = [&](int item, uint32_t kk) {
-        const int qg0 = (item % QGN) * R, rest = item / QGN, h = rest % p.heads, row = rest / p.heads;
+        int qg0, h, row;
+        locate(item, qg0, h, row);
         if (kk >= 2) barWait(qEmpty + (kk & 1), ((kk >> 1) - 1) & 1);
         const uint32_t qg = su(smem) + L::QGS + (kk & 1) * L::QG;
         barExpect(qFull + (kk & 1), L::QG);
@@ -86,7 +102,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       };
       if ((int)blockIdx.x < p.items) issueQG(blockIdx.x, 0);
       for (int item = blockIdx.x; item < p.items; item += gridDim.x, ++k) {
-        const int qg0 = (item % QGN) * R, rest = item / QGN, h = rest % p.heads, row = rest / p.heads;
+        int qg0, h, row;
+        locate(item, qg0, h, row);
         if (!SINGLE && item + (int)gridDim.x < p.items) issueQG(item + gridDim.x, k + 1);
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = u % NST;
@@ -112,7 +129,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
   half* Ys = reinterpret_cast<half*>(smem + L::YS) + (size_t)(wg * 4 + warp) * 16 * D;
   uint32_t u = 0, k = 0;
   for (int item = blockIdx.x; item < p.items; item += gridDim.x, ++k) {
-    const int qg0 = (item % QGN) * R, rest = item / QGN, h = rest % p.heads, row = rest / p.heads, q0 = (qg0 + wg) * BQ;
+    int qg0, h, row;
+    locate(item, qg0, h, row);
+    const int q0 = (qg0 + wg) * BQ;
     barWait(qFull + (k & 1), (k >> 1) & 1);
     const half* Qs = reinterpret_cast<const half*>(smem + L::QGS + (k & 1) * L::QG + wg * (QKV ? 1 : 2) * KV_B);
     const int ql = warp * 16 + g;
@@ -157,7 +176,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       }
       if (keys < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
 #pragma unroll
-        for (int nb = 0; nb < keys / 8; ++nb) {
+        for (int nb = keys == 48 ? 4 : 0; nb < keys / 8; ++nb) {
           const int jg = t * BK + nb * 8 + tig * 2;
           if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
           if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -169,6 +188,14 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         mmaSTail(S, qa[0], desc64(kS));
         mmaSTail(S, qa[1], desc64(kS + 32));
         mmaSTail(S, qa[2], desc32(kS + PL32));
+      } else if constexpr (keys == 32) {
+        mmaSHalf(S, qa[0], desc64(kS));
+        mmaSHalf(S, qa[1], desc64(kS + 32));
+        mmaSHalf(S, qa[2], desc32(kS + PL32));
+      } else if constexpr (keys == 48) {
+        mmaS48(S, qa[0], desc64(kS));
+        mmaS48(S, qa[1], desc64(kS + 32));
+        mmaS48(S, qa[2], desc32(kS + PL32));
       } else {
         mmaS(S, qa[0], desc64(kS));
         mmaS(S, qa[1], desc64(kS + 32));
@@ -229,6 +256,22 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         const float2 b = __half22float2(__hadd2(asH2(S[1]), asH2(S[3])));
         l0 += a.x + a.y;
         l1 += b.x + b.y;
+      } else if constexpr (keys == 32) {
+        // Preserve the first half of the 64-key reduction tree.
+        __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
+        __half2 b0 = __hadd2(asH2(S[1]), asH2(S[3])), b1 = __hadd2(asH2(S[5]), asH2(S[7]));
+        float2 fa = __half22float2(__hadd2(a0, a1)), fb = __half22float2(__hadd2(b0, b1));
+        l0 += fa.x + fa.y;
+        l1 += fb.x + fb.y;
+      } else if constexpr (keys == 48) {
+        __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
+        __half2 a2 = __hadd2(asH2(S[8]), asH2(S[10]));
+        __half2 b0 = __hadd2(asH2(S[1]), asH2(S[3])), b1 = __hadd2(asH2(S[5]), asH2(S[7]));
+        __half2 b2 = __hadd2(asH2(S[9]), asH2(S[11]));
+        float2 fa0 = __half22float2(__hadd2(a0, a1)), fa1 = __half22float2(a2);
+        float2 fb0 = __half22float2(__hadd2(b0, b1)), fb1 = __half22float2(b2);
+        l0 += (fa0.x + fa0.y) + (fa1.x + fa1.y);
+        l1 += (fb0.x + fb0.y) + (fb1.x + fb1.y);
       } else {
         __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
         __half2 a2 = __hadd2(asH2(S[8]), asH2(S[10])), a3 = __hadd2(asH2(S[12]), asH2(S[14]));
@@ -289,12 +332,12 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       }
     }
     if constexpr (SHORT_K) {
-      // Consume the same ring slot as a full tile. Only the first 16
-      // columns reach the score, softmax, row sum and value products.
+      // Consume the same ring slot as a full tile. Omitted columns
+      // have zero probability, so they contribute nothing to PV or L.
       const int s = u % NST;
       barWait(full + s, (u / NST) & 1);
       const uint32_t st = su(smem) + s * L::STAGE;
-      uint32_t S[4];
+      uint32_t S[LAST_K / 4];
       loadAndQK(S, st, fullTiles);
       wgWait0();
       softmaxAndScale(S, fullTiles);
@@ -370,14 +413,28 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   const unsigned grid = SINGLE ? p.items : std::min(p.items, sms * MB);
   auto launch = [&](auto e8Tag, auto pipeTag) {
     constexpr bool E8 = decltype(e8Tag)::value, PIPE = decltype(pipeTag)::value;
-    auto go = [&](auto tail) {
-      auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value>;
+    auto dispatch = [&](auto tail, auto samplesFirst) {
+      auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, decltype(samplesFirst)::value>;
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
       pdlLaunch(kernel, dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p);
     };
-    if (sms >= 114 && n >= 128 && (n - 1) % BK < 16) go(std::true_type{});
-    else go(std::false_type{});
+    auto go = [&](auto tail) {
+      if constexpr (R == 2 || MB == 3) {
+        if (sms >= 114 && rows == 5 && heads == 16 && n >= 385)
+          return dispatch(tail, std::true_type{});
+      }
+      dispatch(tail, std::false_type{});
+    };
+    if (sms >= 114 && n >= 128) {
+      const int last = (n - 1) % BK + 1;
+      if (last <= 16) return go(std::integral_constant<int, 16>{});
+      if constexpr (!QKV && MB != 2) {
+        if (last <= 32 && rows == 5 && heads == 16) return go(std::integral_constant<int, 32>{});
+        if (last <= 48 && rows == 5 && heads == 16) return go(std::integral_constant<int, 48>{});
+      }
+    }
+    go(std::integral_constant<int, BK>{});
   };
   if constexpr (R == 2 && !QKV) {
     if (sms >= 114 && rows == 5 && n <= 800) {

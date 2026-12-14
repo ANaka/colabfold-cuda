@@ -3502,3 +3502,137 @@ case matched 64 files over eight seeds and five samples each.
 Mean, median and max RMS error on five bonds were 0.02302,
 0.02292 and 0.04047 Å on both builds, mean pLDDT 93.18675.
 The C++ pin, EF2, AF3 and AF2 gates passed.
+
+### H100A, 2026-12-13, transition scheduling and product layout
+
+At 522 the fused FP8 output and transition used about twice
+its 359.7 µs tensor floor. Rechecked three schedules against
+162802fa with the current FP8 product and earlyX. The fixed
+fusion8 probe used pitch 544. All output bytes matched.
+
+* Start loading W1 as soon as the last consumer releases each
+  first-phase slot. This gave 1.001×. Moving W2 to a separate
+  producer warp gave 0.965×, combining both gave 1.000×.
+* Put the two 64-wide projections next to each other in each
+  128-channel K slab and issue one m64n128k32 chain. Time rose
+  from 734.47 to 744.06 µs, 2.07× the floor. Releasing W2
+  while the joined product runs, releasing W1 before SiLU or
+  doing both gave 0.968×, 0.989× and 0.988× respectively.
+  The original overlaps the first SiLU with the second product.
+* Keep the original BF16 pair fragments after normalization to
+  feed the residual. With all 256 channels ptxas spilled 696
+  bytes of stores and 908 bytes of loads. Time rose from 710.71
+  to 867.45 µs. Keeping 128 or 64 channels gave 0.984× and
+  0.999×. Unrolling alone gave 1.006×. Dropped all three ideas.
+
+For triOutIn90K unpack the two adjacent FP8 token bytes as one
+pair, then separate their components for normalization. Exchange
+odd and even results between half warps before gathering rows g
+and g+8. This uses three shuffles per pair of words instead of
+four. Reductions and rounding stay in the same order. At 783,
+changing unpack alone gave 0.992×, the exchange alone 1.006×,
+and both 1.011×. At 522 the combination gave 1.021× on out-in8
+but 0.979× on fusion8, so the latter keeps its original layout.
+
+Final direct edge tests using --h100a, µs per launch. The
+261-token case uses the unchanged path. Both outputs matched at
+all four lengths. HBM is the largest estimated floor here.
+
+| Tokens | Pitch | Before | After | HBM | After / floor |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 288 | 127.07 | 126.78 | 62.0 | 2.05× |
+| 522 | 576 | 452.57 | 446.88 | 247.9 | 1.80× |
+| 783 | 832 | 1065.20 | 1044.30 | 557.7 | 1.87× |
+| 1037 | 1088 | 1859.18 | 1820.50 | 978.2 | 1.86× |
+
+Whole calls against 162802fa, EF2.1, aligned 5CAJ A copies,
+21 passes, 134 steps and five samples. Warm ABBA groups after
+discarding the first group. All times in ms. Savings are medians
+of differences paired by occurrence. The first 783 run drifted
+up on both builds, so repeated it for three more groups.
+
+| Tokens | Trunk | Saving | Whole call | Saving | Wins |
+|---|---:|---:|---:|---:|---:|
+| 261 | 771.60 → 770.80 | 0.60 | 1017.35 → 1016.95 | 0.35 | 2/4 |
+| 522 | 2774.40 → 2768.60 | 8.00 | 3266.50 → 3257.30 | 8.30 | 4/4 |
+| 783 | 6098.25 → 6091.00 | 7.25 | 6893.45 → 6886.30 | 7.15 | 2/4 |
+| 783 repeat | 6155.45 → 6143.65 | 11.25 | 6957.40 → 6943.70 | 13.05 | 6/6 |
+| 1044 | 11763.00 → 11782.45 | −19.45 | 13023.35 → 13044.50 | −21.15 | 0/2 |
+
+The register path is off at 261 and the 20-column tail at
+1044 does not use this kernel. Both are controls. All 440
+benchmark file comparisons matched. At 261 and 522, default seed,
+LF_E8_SAT=1, 32 saved files matched in the two modes combined.
+Zero hits across 645,732,808,704 monitored default bytes and
+no monitored FP8 activity with --no-fp8. For GOL, eight seeds
+with five samples each, all 128 files matched. Bond RMS mean,
+median and max were 0.02302, 0.02292 and 0.04047 Å at 267 and
+0.02208, 0.02354 and 0.04247 Å at 528. Corresponding mean
+pLDDT was 93.18675 and 90.28150 on both builds.
+The C++ pin and EF2, AF3 and AF2 gates passed.
+
+### H100A, 2026-12-13, 64-column FP16 triangle output before the transition
+
+Ported the FP16 fusion from H100 2ec6c6df to pairfusion90.cuh.
+Each consumer can start as soon as its own 32 KiB of the triangle
+product arrives. Stream four pairs of 64-column weights through
+the same three 32 KiB slots. Each slot now holds one projection
+instead of two 32-column halves. The first multiply writes its
+accumulator directly. Other users of chain64 retain their previous
+accumulation mode. For the transition normalization, add the two
+channel groups 128 apart locally, then reduce over 16 lanes.
+This preserves the original 32-lane reduction order. No change
+to the variance formula or precision.
+
+dev/probes/tri90.py against e115fb0d. Use fusion for the direct
+right edge and fusion-full for ordinary tiles. Times and calibrated
+floors in µs. Launch floor 2.07 µs. All output bytes matched.
+
+| Tokens | Layout | Tensor | HBM | L2 | Old | Wide | Wide / floor |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 261 | Edge | 176.0 | 53.4 | 122.8 | 322.89 | 306.10 | 1.74× |
+| 522 | Edge | 680.8 | 213.4 | 475.9 | 1341.67 | 1272.70 | 1.87× |
+| 783 | Edge | 1517.6 | 480.2 | 1061.6 | 3014.40 | 2843.99 | 1.87× |
+| 288 | Full | 227.5 | 65.0 | 158.1 | 447.23 | 425.03 | 1.87× |
+| 512 | Full | 647.3 | 205.3 | 452.8 | 1324.20 | 1236.74 | 1.91× |
+| 768 | Full | 1456.3 | 462.0 | 1018.9 | 2953.71 | 2778.81 | 1.91× |
+| 1044 | Full | 2804.5 | 853.6 | 1956.8 | 5403.85 | 5076.53 | 1.81× |
+
+The initial port grouped the eight additions within each lane
+in pairs. That changed full model outputs at 261 and 522 despite
+passing the single-exponent probe. Keep the eight additions in
+sequence. TRI90_EXP_SPREAD=1 exercises a wider exponent range
+and a smaller triangle projection. At 522 it detected the initial
+difference at byte 24,305,856. All seven lengths above passed
+the same check after restoring the summation order.
+
+Before the summation fix, tried a single loop alternating weight slots at 522 (1285 µs),
+a dedicated producer warp for the down projection (1258 µs but
+2860 µs at 783), both together (1278 µs), and releasing the peer
+warpgroup after retiring the gate (1285 µs). None consistently
+beat the initial port. Unrolling three transition iterations
+spilled 168 bytes of stores and 188 of loads. At 261 that cost
+332 µs, 1.89× the tensor floor and slower than the original
+kernel. At 522 it took 1319 µs, 1.94× the floor.
+
+Warm ESMFold2.1 --no-fp8 against e115fb0d. Use 21 passes,
+five samples, seed 0, one to four aligned copies of 5CAJ A.
+Discard a warm ABBA group, then time two ABBA groups at 261
+and 522 and one at 783 and 1044. Times are medians in ms,
+including the language model. Savings are paired by occurrence.
+The previous version used separate kernels below 288. The new
+version enables fusion from 256 on this 114-SM H100 PCIe.
+
+| Tokens | Trunk | Saving | Whole call | Saving | Wins |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1169.80 → 1154.05 | 16.25 | 1476.25 → 1460.90 | 14.35 | 4/4 |
+| 522 | 4427.65 → 4359.85 | 69.40 | 5027.25 → 4959.20 | 68.95 | 4/4 |
+| 783 | 10379.75 → 10223.95 | 155.80 | 11367.35 → 11209.35 | 158.00 | 2/2 |
+| 1044 | 19490.65 → 19201.25 | 289.40 | 21030.15 → 20732.30 | 297.85 | 2/2 |
+
+The geometric mean speedup over the previous branch was 1.013×.
+All 288 PDB and JSON comparisons matched. At 528 with GOL, 64
+files matched over eight seeds and 40 samples. Mean ligand bond
+RMS error was 0.03533 Å, median 0.03266 Å, maximum 0.07152 Å.
+The AF3 rebuild had a byte-identical .nv_fatbin section. The
+C++ pin, AF3, AF2 and EF2 cold and served gates passed.

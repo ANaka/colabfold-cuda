@@ -1170,12 +1170,14 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
     if (attrs.insert((const void*)kernel).second) smemAttrNamed(kernel, (size_t)T_SMEM, "tri90::transIn90K");
     kernel<<<grid, NTHR, T_SMEM, STREAM>>>(p);
   };
-  const bool residualTma = !w8 && PAIR16 && TI == 1024 && smCount() == 114;
+  const bool residualTma = !w8 && PAIR16 && (TI == 512 || TI == 1024) && smCount() == 114;
   if ((w8 || residualTma) && P < ((size_t)1 << 31)) {
     p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.dst ? p.dst : pair, {(uint64_t)CZ, (uint64_t)P, 1}, {(uint64_t)CZ * 2, (uint64_t)P * CZ * 2},
                   {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    if (residualTma) launch(transIn90K<true, false, 1024, true>);
-    else if (p.dst) {
+    if (residualTma) {
+      if (TI == 512) launch(transIn90K<true, false, 512, true>);
+      else launch(transIn90K<true, false, 1024, true>);
+    } else if (p.dst) {
       if (TI == 512) launch(transIn90SRK<512, true>); else launch(transIn90SRK<1024, true>);
     } else {
       if (TI == 512) launch(transIn90SRK<512, false>); else launch(transIn90SRK<1024, false>);
@@ -2291,7 +2293,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
       fence_proxy_async();
       __syncwarp();
       if (lane == 0) mbar_arrive(xEmpty);
-      ln_regs8_p8(ex, sGo, sBo, lane, p.epsX);
+      ln_regs8_p8<FORWARD>(ex, sGo, sBo, lane, p.epsX);
 
       mbar_wait(zFull, t & 1);
       uint32_t ez[KS / 2][4];
