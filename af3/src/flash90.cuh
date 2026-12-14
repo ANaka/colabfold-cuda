@@ -910,16 +910,16 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
               }
             }
           }
-          const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
-          const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
-          const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
-          const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
-          const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
-          const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
-          if (live && i < n) {
-            const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
-            *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
-                                      + (size_t)i * p.outPosStride + h * D + blk * 32 + tig * 8) = out4;
+          // Paired-lane 2-XOR-1 register-to-global transpose (H100A 1a09ba0: half the shuffles of 4-XOR, 0 SMEM, bit-exact).
+          const size_t dst = (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + h * D + blk * 32;
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const bool odd = (tig & 1) != 0;
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, odd ? r[2 * j] : r[2 * j + 1], 1);
+            const uint2 pair = odd ? make_uint2(other, r[2 * j + 1]) : make_uint2(r[2 * j], other);
+            if (live && i < n) {
+              *reinterpret_cast<uint2*>(reinterpret_cast<OT*>(p.out) + dst + j * 16 + (tig & 1) * 8 + (tig & 2) * 2) = pair;
+            }
           }
         }
       }

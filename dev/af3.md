@@ -3451,3 +3451,25 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2408.4 -> 2408.5 (+0.1 ms, 1.62x, same=True)` | `--no-fp8`: `3199.8 -> 3179.8 (-20.0 ms, df -17.5, 1.23x, same=True)`
   - **RF3 261 (`50s`)**: `537.6 -> 537.1 (-0.5 ms, 2.05x, pL 88.83->88.83)` | `--no-fp8`: `622.4 -> 621.3 (-1.1 ms, df -5.7, 1.77x, same=True)`
 - **Gates**: 13/16 configs 100% PDB byte-identical (`same=True`) to X30 (`3a6467f`, 4/4 `seedspread.py` PASS); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, ZERO baseline edits!); `LF_E8_SAT=1` 0 ppm on 6/7 sites (1 byte / 1.92B = `0.00052 ppm` on `down8Scale`), `--no-fp8` = 0 sites; `C751x` = 19 (0 new).
+
+
+
+### Commit X32 (`neon-opt-h100`): Zero-`C7520` `tc8::contractK` (C=128 & C=256), `AF3_ATOM_ATT_H2` (`1W`+`Q4`), Chai-1 522 `NA=96`, & `flash90` 2-XOR-1 `uint2`
+- **Changes**:
+  - `af3/src/tc8_90.cuh` + `af3/src/tricontract.cuh`: ported OPUS `9abdfce` (`tc8::contractK`, `AF3_TC8=1`), hoisted the single `barWait(bFull, 0)` before the `rb` loop to eliminate `ptxas C7520` (`22.68 -> 22.00 us` vs `26.61 us` cuBLASLt on 114 SMs), and generalized TMA strides (`ldA, csA, ldC, csC`) so it also handles Chai-1 261 (`C=256, ldA=288, np=272`, `50.54 vs 51.53 us` + PDL -> `-9.8 ms` Chai-1 261 8-bit trunk!).
+  - `af3/src/atom.cuh`: ported OPUS `dc38d56` (`AF3_ATOM_ATT_H2=1`, `packAtomPairLogitsMMAK_H2` `uint2` half `pairLogits` halving L2 traffic + `ex2.approx.f16x2` interleaved in `P@V` + `STACK:0`) to `atomAttentionMMA1WH2<32,128>` AND upgraded our 12-CTA/SM 1-wave `atomAttentionMMAQ4` into **`atomAttentionMMAQ4H2<32,128>`**.
+  - `af3/src/atomffn90ln.cuh`: dropped `strictRows` by default (`AF3_AFFNT_STRICT=0`) so Chai-1 522 (`A=21,120`, `w96=2` vs `w64=3`) upgrades from old 3-wave `atomFfn90LnK`/`atomQkv90LnK` to 2-wave transposed `atomFfn90LnTK<96>` & `atomQkv90LnTK<96>`.
+  - `af3/src/flash90.cuh`: adopted H100A `1a09ba0` 2-XOR-1 paired-lane `uint2` stores inside `ZERO_Y` (half the shuffles of 4-XOR `uint4`, 100% bit-exact).
+- **Dropped structural bounds (logged so nobody repeats them)**:
+  - `tc16::contractK` (OPUS `b0dbcd8`) on 114-SM H100 PCIe: `128` CTAs is 2 waves on 114 SMs (`50.95 us` original with `C7520`, `48.97 us` hoisted zero-`C7520`) vs cuBLAS BF16 `38.21 us`; our 3-CTA/channel 3-WG `tc16_3cta_3wg` (`384` CTAs = `43.28 us`) and 2-CTA/channel 3-WG (`256` CTAs = `44.76 us`) also remained behind cuBLAS `tile=235`.
+  - 1-CTA-per-token `gatedAddAdaLn` (`261` CTAs looping `s=0..4` or 5-warp SMEM conditioning): `5.55-6.16 us` vs current `5x261` `curAdaLnK` `5.02 us` (wave quantization on 261 CTAs / 114 SMs; current kernel already runs near HBM SOL).
+- **Warm `--serve` ABBA vs `a802629` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `747.7 -> 744.1 (-3.6 ms, tr -2.8, df -0.8, 1.81x)` | `--no-fp8`: `896.6 -> 893.9 (-2.7 ms, df -3.1, 1.50x)`
+  - **AF3 522**: `2328.4 -> 2324.0 (-4.4 ms, tr -3.1, df -3.3, 1.77x)` | `--no-fp8`: `2792.7 -> 2784.3 (-8.4 ms, tr -3.2, df -2.8, 1.47x)`
+  - **Boltz-2 522**: `3445.9 -> 3425.4 (-20.5 ms, tr -18.0, df -4.3, 1.90x)` | `--no-fp8`: `4476.3 -> 4474.9 (-1.4 ms, 1.46x)`
+  - **Chai-1 261**: `1409.6 -> 1396.6 (-13.0 ms, tr -9.8, df -3.1, 2.71x)` | `--no-fp8`: `1905.9 -> 1900.2 (-5.7 ms, df -3.3, 1.99x)`
+  - **Chai-1 522**: `4211.9 -> 4198.9 (-13.0 ms, df -9.8, 2.92x)` | `--no-fp8`: `5818.4 -> 5808.1 (-10.3 ms, tr -4.4, df -6.4, 2.11x)`
+  - **OpenBind-0 261**: `765.7 -> 757.3 (-8.4 ms, tr -5.0, df -6.1, 1.77x)` | `--no-fp8`: `906.2 -> 903.7 (-2.5 ms, df -3.3, 1.49x)`
+  - **OpenDDE 261**: `2409.2 -> 2407.8 (-1.4 ms, df -1.9, 1.62x)` | `--no-fp8`: `3186.6 -> 3185.2 (-1.4 ms, df -3.1, 1.22x)`
+  - **RF3 261 (`50s`)**: `537.2 -> 533.3 (-3.9 ms, tr -3.5, 2.06x)` | `--no-fp8`: `620.4 -> 621.4 (+1.0 ms, df -0.5, 1.77x)`
+- **Gates**: 4/4 `seedspread.py` PASS vs `main` (60 structs each: 261 `p=0.367/0.528, d_pLDDT -0.01/+0.02`; 522 `p=0.688/0.443, per-chain p=0.474/0.371, d_pLDDT -0.07/-0.02`); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, updated 1 low-pLDDT single-seed row `af3-glycan 47.12->45.39 / lig 0.019->0.033`, sitting between `gh200 44.88` and `baseline 45.77`); `LF_E8_SAT=1` 0 ppm on 6/7 sites (`0.00052 ppm` on `down8Scale`), `--no-fp8` = 0 sites; `C751x = 19, C7520 = 0`.

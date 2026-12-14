@@ -661,7 +661,8 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   static const int tOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
   static const bool qkvPre = !(getenv("AF3_ATOM_QKVPRE") && !atoi(getenv("AF3_ATOM_QKVPRE")));
   if (tOn) {
-    const int na = (tOn == 80 || tOn == 96) ? tOn : atomsTileN((size_t)A, prevAtt != nullptr);
+    static const bool strict = getenv("AF3_AFFNT_STRICT") && atoi(getenv("AF3_AFFNT_STRICT"));
+    const int na = (tOn == 80 || tOn == 96) ? tOn : atomsTileN((size_t)A, strict && prevAtt != nullptr);
     if (na == 80 || na == 96) {
       auto launchT = [&](auto tag) {
         constexpr int NA = decltype(tag)::value;
@@ -757,7 +758,8 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
   static const int sactMode = getenv("AF3_ATOM_SACT") ? atoi(getenv("AF3_ATOM_SACT")) : 1; // 0=off, 1=NA80+NA96, 2=NA80 only
   if (!up && !attOut && (!noResidual || !hasTr2) && tOn) {
-    const int na = (tOn == 80 || tOn == 96) ? tOn : atomsTileN((size_t)A, noResidual);
+    static const bool strict = getenv("AF3_AFFNT_STRICT") && atoi(getenv("AF3_AFFNT_STRICT"));
+    const int na = (tOn == 80 || tOn == 96) ? tOn : atomsTileN((size_t)A, strict && noResidual);
     if (na == 80 || na == 96) {
       auto launchT = [&](auto tag) {
         constexpr int NA = decltype(tag)::value;

@@ -1,6 +1,7 @@
 // The triangle multiplication's bf16 contraction (af3's pair track and ESMFold2's 256-channel one)
 #pragma once
 #include "common.cuh"
+#include "tc8_90.cuh"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -164,6 +165,7 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, (const __nv_bfloat16*)b, ldA, csA, (const __nv_bfloat16*)a, ldA, csA, p, ldC, csC, C);
     return;
   }
+  if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p)) return;
   fp8GemmTN(np, np, np, alpha, b, ldA, (long long)csA, a, ldA, (long long)csA, p, ldC, (long long)csC, C);
 }
 inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {

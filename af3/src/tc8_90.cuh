@@ -1,0 +1,170 @@
+// tc8_90.cuh - Hopper e4m3 triangle contraction (adapted from OPUS 9abdfce with zero-C7520 single-barrier bFull hoist
+// and general ldA/ldC support for both C=128 AF3/Boltz-2/OB-0/OpenDDE/RF3 and C=256 Chai-1):
+//   p[c][r][s] = alpha sum_k a[c][r][k] b[c][s][k]  (a, b e4m3 [C][np][ldA], K contiguous; p bf16 [C][np][ldC]; f32 accum)
+// One CTA per channel (np <= 288): b's whole plane resident in SMEM (K tiled 128 + 128 + 32 bytes), a streamed in 64-row
+// blocks through a 2-stage ring per warpgroup pair, 4 consumer WGs (m64n144k32, 72 acc), TMA stores overlapped with next
+// block's WGMMA, PDL on both sides, 0 spills, 0 C7512/C7520.
+#pragma once
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include "flash_tc5.cuh"   // tc5a::map3
+
+namespace tc8 {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#define LF_TC8 1
+#else
+#define LF_TC8 0
+#endif
+constexpr int NPMAX = 288, BROWS = 144, NWG = 4, NTHR = 128 * NWG;
+constexpr int B_T = NPMAX * 128, B_T2 = NPMAX * 32, B_ALL = 2 * B_T + B_T2;
+constexpr int A_T = 64 * 128, A_T2 = 64 * 32, A_STAGE = 2 * A_T + A_T2;
+constexpr int C_BUF = 64 * BROWS * 2;
+constexpr int SMEM = B_ALL + 4 * A_STAGE + NWG * C_BUF + 16 * 8 + 1024;
+static_assert(SMEM <= 232448, "tc8 shared memory");
+struct Params { CUtensorMap ma, ma2, mb, mb2, mp; int np; float alpha; };
+#define TC8_DEVI __device__ __forceinline__
+#if LF_TC8
+TC8_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+TC8_DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory"); }
+TC8_DEVI void barArrive(uint64_t* b) { asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0];\n}\n" :: "r"(su(b)) : "memory"); }
+TC8_DEVI void barExpect(uint64_t* b, uint32_t bytes) {
+  asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n}\n" :: "r"(su(b)), "r"(bytes) : "memory");
+}
+TC8_DEVI void barWait(uint64_t* b, uint32_t phase) {
+  uint32_t ok = 0;
+  while (!ok)
+    asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n"
+                 : "=r"(ok) : "r"(su(b)), "r"(phase) : "memory");
+}
+TC8_DEVI void tma3(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+               :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+}
+TC8_DEVI uint64_t desc128(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)1 << 16) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62); }
+TC8_DEVI uint64_t desc32(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)1 << 16) | ((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62); }
+TC8_DEVI uint32_t packB(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+TC8_DEVI void mma0(float (&d)[72], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n144k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,%64,%65,%66,%67,%68,%69,%70,%71}, %72, %73, 0, 1, 1;\n"
+    : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]), "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47]), "=f"(d[48]), "=f"(d[49]), "=f"(d[50]), "=f"(d[51]), "=f"(d[52]), "=f"(d[53]), "=f"(d[54]), "=f"(d[55]), "=f"(d[56]), "=f"(d[57]), "=f"(d[58]), "=f"(d[59]), "=f"(d[60]), "=f"(d[61]), "=f"(d[62]), "=f"(d[63]), "=f"(d[64]), "=f"(d[65]), "=f"(d[66]), "=f"(d[67]), "=f"(d[68]), "=f"(d[69]), "=f"(d[70]), "=f"(d[71])
+    : "l"(da), "l"(db));
+}
+TC8_DEVI void mma1(float (&d)[72], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n144k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,%64,%65,%66,%67,%68,%69,%70,%71}, %72, %73, 1, 1, 1;\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63]), "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71])
+    : "l"(da), "l"(db));
+}
+#endif
+
+__global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Params p) {
+#if LF_TC8
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
+  uint8_t* sB = smem;
+  uint8_t* sA = sB + B_ALL;
+  uint8_t* sC = sA + 4 * A_STAGE;
+  uint64_t* bFull = reinterpret_cast<uint64_t*>(sC + NWG * C_BUF);
+  uint64_t* aFull = bFull + 4;
+  uint64_t* aEmpty = aFull + 4;
+  const int tid = threadIdx.x, wg = tid >> 7, c = blockIdx.x;
+  const int R = (p.np + 63) / 64;
+  if (tid == 0) {
+    barInit(bFull, 1);
+    for (int i = 0; i < 4; ++i) { barInit(aFull + i, 1); barInit(aEmpty + i, 2); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
+  auto issueA = [&](int rb) {
+    const int pr = rb & 1, idx = rb >> 1, st = idx & 1;
+    if (idx >= 2) barWait(aEmpty + 2 * pr + st, ((idx >> 1) - 1) & 1);
+    uint64_t* bar = aFull + 2 * pr + st;
+    barExpect(bar, (uint32_t)A_STAGE);
+    const uint32_t dst = su(sA) + (uint32_t)((2 * pr + st) * A_STAGE);
+    tma3(dst, &p.ma, bar, 0, rb * 64, c);
+    tma3(dst + A_T, &p.ma, bar, 128, rb * 64, c);
+    tma3(dst + 2 * A_T, &p.ma2, bar, 256, rb * 64, c);
+  };
+  if (tid == 0) {
+    barExpect(bFull, (uint32_t)B_ALL);
+    for (int kt = 0; kt < 3; ++kt) {
+      const uint32_t rowB = kt < 2 ? 128u : 32u;
+      const CUtensorMap* m = kt < 2 ? &p.mb : &p.mb2;
+      tma3(su(sB) + kt * B_T, m, bFull, kt * 128, 0, c);
+      tma3(su(sB) + kt * B_T + BROWS * rowB, m, bFull, kt * 128, BROWS, c);
+    }
+    for (int rb = 0; rb < R && rb < 4; ++rb) issueA(rb);
+  }
+  const int pr = wg >> 1, h = wg & 1, lane = tid & 31, wiw = (tid >> 5) & 3, g = lane >> 2, q = lane & 3;
+  const bool issuer = (tid & 127) == 0;
+  uint8_t* myC = sC + wg * C_BUF;
+  const uint32_t bh = su(sB) + (uint32_t)(h * BROWS * 128), bh2 = su(sB) + (uint32_t)(2 * B_T + h * BROWS * 32);
+  const int colOk = p.np - h * BROWS;
+  // Single hoisted bFull wait before the rb loop eliminates ptxas C7520 WGMMA serialization (-0.68 us/call).
+  barWait(bFull, 0);
+  for (int idx = 0, rb = pr; rb < R; ++idx, rb += 2) {
+    const int st = idx & 1;
+    barWait(aFull + 2 * pr + st, (idx >> 1) & 1);
+    const uint32_t a0 = su(sA) + (uint32_t)((2 * pr + st) * A_STAGE);
+    float d[72];
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+    mma0(d, desc128(a0), desc128(bh));
+#pragma unroll
+    for (int ks = 1; ks < 4; ++ks) mma1(d, desc128(a0 + ks * 32), desc128(bh + ks * 32));
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) mma1(d, desc128(a0 + A_T + ks * 32), desc128(bh + B_T + ks * 32));
+    mma1(d, desc32(a0 + 2 * A_T), desc32(bh2));
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    if (idx > 0) {
+      if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+    }
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+#pragma unroll
+    for (int i = 0; i < 72; ++i) { asm volatile("" : "+f"(d[i]) :: "memory"); }
+    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+    if (issuer) barArrive(aEmpty + 2 * pr + st);
+    if (tid == 0 && idx == 0 && R > 4) issueA(4);
+    const uint32_t rr = (uint32_t)(16 * wiw + g);
+#pragma unroll
+    for (int j = 0; j < 18; ++j) {
+      *reinterpret_cast<uint32_t*>(myC + rr * 288 + (8 * j + 2 * q) * 2) = packB(p.alpha * d[4 * j], p.alpha * d[4 * j + 1]);
+      *reinterpret_cast<uint32_t*>(myC + (rr + 8) * 288 + (8 * j + 2 * q) * 2) = packB(p.alpha * d[4 * j + 2], p.alpha * d[4 * j + 3]);
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+    if (issuer) {
+      if (colOk > 0)
+        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                     :: "l"(&p.mp), "r"(su(myC)), "r"(h * BROWS), "r"(rb * 64), "r"(c) : "memory");
+      asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+    }
+  }
+  if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+#endif
+}
+
+inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+                     const void* a, const void* b, __nv_bfloat16* p) {
+  static const int env = getenv("AF3_TC8") ? atoi(getenv("AF3_TC8")) : 1;
+  static const bool hopper = hopperKernels();
+  if (!env || !hopper || np > NPMAX || np < 160 || (np & 15) || (ldA & 15) || (ldC & 7) || (csA & 15) || (csC & 7) || ldA < np || ldC < np) return false;
+  if (env == 3 && C > 128) return false;
+  Params pr;
+  const std::array<uint64_t, 3> dims = { (uint64_t)np, (uint64_t)np, (uint64_t)C };
+  const std::array<uint64_t, 2> strA = { (uint64_t)ldA, (uint64_t)csA };
+  const std::array<uint64_t, 2> strC = { (uint64_t)ldC * 2, (uint64_t)csC * 2 };
+  pr.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, strA, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  pr.ma2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, strA, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+  pr.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dims, strA, { 128, (uint32_t)BROWS, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  pr.mb2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dims, strA, { 32, (uint32_t)BROWS, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+  pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dims, strC, { (uint32_t)BROWS, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  pr.np = np; pr.alpha = alpha;
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed(contractK, (size_t)SMEM, "tc8::contractK"); attr = true; }
+  if (env == 2) contractK<<<(unsigned)C, NTHR, (size_t)SMEM, STREAM>>>(pr);
+  else pdlLaunch(contractK, dim3((unsigned)C), dim3(NTHR), (size_t)SMEM, pr);
+  return true;
+}
+}  // namespace tc8
