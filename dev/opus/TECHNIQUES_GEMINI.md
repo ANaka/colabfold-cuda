@@ -118,6 +118,11 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
     - Specializing `upSwiglu2WgK<128, 3, 768>` (`#pragma unroll` over `nch=6` straight-line `QGMMA`, `REG:96 STACK:0`, 2 CTAs/SM intact) cut `-1.0..-1.4 ms` off 8-bit 261 diffusion.
     - Combined SXM interleaved win (`C7512=0`, `STACK:0`, **`0.000000 Å` bit-exact both modes**): **8-bit 261 trunk `252.8 -> 250.7 ms` (`-2.1 ms`, min `249.9 ms`!), diff `271.9 -> 270.9 ms` (min `269.1 ms`!), total `541.6 -> 538.5 ms` (`-3.1 ms`, NEW `1.85x` med / `1.86x` min `536.6 ms`!!)**; **16-bit 261 trunk `299.5 -> 297.8 ms` (`-1.7 ms`, min `296.1 ms`), total min `632.9 ms` (`1.57x`)**; **16-bit 522 min `1841.7 ms`**.
 
+18. **Peeled `SHORT_K` tail-QK overlap in `tok90R2SingleK` + `KFIX` loop unrolling across denoiser GEMMs (`0.000000 Å` bit-exact!):**
+    - Peeling the final full tile of `tok90R2SingleK`'s loop (`for (int t = 0; t + 1 < fullTiles; ++t)`) so `issuePVAndSumL(Scur, stCur)` overlaps directly with the 16-key tail `loadAndQK(S, st, fullTiles)` + `wgWait1()` resolved the earlier in-loop `PIPE_TAIL` spill & C7514 serialization (`REG:96 STACK:0`, `C7514=0`, `DEPBAR 0,1,0,1,0,0` across all 12 variants).
+    - Adding explicit `KFIX` compile-time unrolling (`#pragma unroll` for 6-chunk `fp8CtK`/`fp8Ct2WgK`, `#pragma unroll 4` for 12-24-chunk `f16CtK`/`f16Tile256ZeroYK`/`upSwigluF16_2Wg256K`) eliminated K-loop control overhead with zero register/spill regressions (`90/154/176 regs`, `STACK:0`).
+    - Combined SXM interleaved win (`C7512=0`, `C7514=0`, `STACK:0`, **`0.000000 Å` bit-exact both modes**): **8-bit 261 diff `271.2 -> 269.3 ms` (`-1.9 ms`, min `268.0 ms`), total `537.9 ms` (`1.85x` med / `1.86x` min `535.3 ms`)**, **16-bit 261 total `638.7 -> 636.7 ms` (`-2.0 ms`, `1.56x` med / `1.58x` min `628.8 ms`!)**, **16-bit 522 diff `-3.6 ms`, total `1853.8 -> 1843.9 ms` (min `1841.8 ms`)**.
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)
@@ -147,6 +152,8 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
 | `f16Tile256ZeroYK<4>` (`252 CTAs`) or `diffLtF16NN(...,20)` for 522-tok QKV (`AF3_QKV_522`) | `+4.7 ms` 8-bit / `+0.75 ms` 16-bit (`Tile256`), `+3.9..+5.8 ms` (`Lt20`) | At 522-tok (`M=2624, N=3072`), cuBLASLt's `nvjet_sm90_hsh_256x128_coopA` outruns 2-wave `Tile256` by more than the upstream/downstream PDL overlap recovers. |
 | `flash90K` `QSLOTS=2` on 261-tok 16-bit (`BT==10, NST==4`) | `+1.0..+2.1 ms` 16-bit 261 trunk | Growing SMEM from 174 KB to 207 KB shrank L1 cache by 32 KB and added producer Q-barrier churn; `QSLOTS=1` beat it cleanly (`298.4` vs `299.7 ms`). |
 | 8-bit `upSwiglu2WgK<256, 4, 768>` (`m64n256k32`, `CTA_SM=1`) at 261 & 522 | `+1.6 ms` at 261, `+3.5 ms` at 522 | Even at 522-tok, FP8 `K=768` (`nch=6`) is TMA-latency-bound: `CTA_SM=2` (`128x128 ST=3`) hides cold-weight latency better than `CTA_SM=1` (`128x256 ST=4`). |
+| `fp8CtK<128, 6, 768, true>` (`AF3_OUT8_CL2=1` `CL=2` `X`-multicast on 261 `outProj`) | `+1.1 ms` vs unroll-only (`270.7` vs `269.6 ms`) | Unlike 60 us `flash90K`, `outProj` is a 6.5 us PDL-overlapped kernel launching under `tok90`'s wave-2 tail; cluster co-scheduling forces pairs of SMs to wait to drain together. |
+| `fp8Ct2WgK<6, 768>` (`AF3_522_OUT_ST6=1`, 192 KB zero-refill at 522 `outProj`) | `+5.2 ms` 8-bit 522 diff (`540.7 -> 545.9 ms`) | Growing SMEM from 160 KB (`ST=5`) to 192 KB (`ST=6`) breaks PDL co-residency margin with `tok90`'s wave-2 tail. |
 
 ---
 

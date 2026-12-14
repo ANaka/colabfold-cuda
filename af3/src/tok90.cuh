@@ -577,40 +577,42 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
   loadAndQK(Scur, stCur, 0);
   wgWait0();
   softmaxAndScale(Scur, 0);
-  for (int t = 0; t < fullTiles; ++t) {
+  for (int t = 0; t + 1 < fullTiles; ++t) {
     issuePVAndSumL(Scur, stCur);
-    if (t + 1 < fullTiles) {
-      const int sNxt = (t + 1) % NST;
-      barWait(full + sNxt, ((t + 1) / NST) & 1);
-      const uint32_t stNxt = su(smem) + sNxt * L::STAGE;
-      uint32_t Snxt[16];
-      loadAndQK(Snxt, stNxt, t + 1);
-      wgWait1();
-      fenceF(o0); fenceF(o1);
-      if (lane == 0) barArrive(empty + sCur);
-      wgWait0();
-      softmaxAndScale(Snxt, t + 1);
+    const int sNxt = (t + 1) % NST;
+    barWait(full + sNxt, ((t + 1) / NST) & 1);
+    const uint32_t stNxt = su(smem) + sNxt * L::STAGE;
+    uint32_t Snxt[16];
+    loadAndQK(Snxt, stNxt, t + 1);
+    wgWait1();
+    fenceF(o0); fenceF(o1);
+    if (lane == 0) barArrive(empty + sCur);
+    wgWait0();
+    softmaxAndScale(Snxt, t + 1);
 #pragma unroll
-      for (int i = 0; i < 16; ++i) Scur[i] = Snxt[i];
-      sCur = sNxt; stCur = stNxt;
-    } else {
-      wgWait0();
-      fenceF(o0); fenceF(o1);
-      if (lane == 0) barArrive(empty + sCur);
-    }
+    for (int i = 0; i < 16; ++i) Scur[i] = Snxt[i];
+    sCur = sNxt; stCur = stNxt;
   }
+  issuePVAndSumL(Scur, stCur);
   if constexpr (SHORT_K) {
     const int s = fullTiles % NST;
     barWait(full + s, (fullTiles / NST) & 1);
     const uint32_t st = su(smem) + s * L::STAGE;
     uint32_t S[4];
     loadAndQK(S, st, fullTiles);
+    wgWait1();
+    fenceF(o0); fenceF(o1);
+    if (lane == 0) barArrive(empty + sCur);
     wgWait0();
     softmaxAndScale(S, fullTiles);
     issuePVAndSumL(S, st);
     wgWait0();
     fenceF(o0); fenceF(o1);
     if (lane == 0) barArrive(empty + s);
+  } else {
+    wgWait0();
+    fenceF(o0); fenceF(o1);
+    if (lane == 0) barArrive(empty + sCur);
   }
   barWait(qFull + 1, 0);
   uint32_t ga[6], gb[6];

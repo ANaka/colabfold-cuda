@@ -1893,7 +1893,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (!qDone && !getenv("AF3_QKV_HAND") && qkv256 && hopperKernels() && dgemm90::useBm128() &&
               C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
               grows > 1024 && grows <= 1408) {
-            dgemm90::launchF16Tile256<4>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            dgemm90::launchF16Tile256<4, 768>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
             qDone = qkvEarly = true;
           }
           // (opus-55-opt-h100: AF3_DIFF_LT=1 uses cuBLASLt tile=20 persistent 128x128 2x1 cluster on 132-SM Hopper when AF3_QKV_HAND is unset)
@@ -2151,7 +2151,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             if (dgemm90::useBm128()) {
               static const int downSt = getenv("AF3_DOWN_ST") ? atoi(getenv("AF3_DOWN_ST")) : 8;
               if (downSt == 8 && I == 1536)
-                dgemm90::launchF16Ct<1, 128, 8, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+                dgemm90::launchF16Ct<1, 128, 8, 1, 1536>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
               else
                 dgemm90::launchF16Ct<1, 128, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
               dDone = true;
@@ -2162,7 +2162,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             }
           }
           if (!dDone && down152 && hopperKernels() && C == 768 && I == 1536 && dgemm90::use522Ct((int)grows)) {
-            dgemm90::launchF16Ct<2, 128, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            dgemm90::launchF16Ct<2, 128, 5, 1, 1536>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
             dDone = true;
           }
           if (!dDone && diffLtOn() && grows > 1536 && C == 768 && I == 1536) {

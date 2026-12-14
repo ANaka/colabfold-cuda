@@ -996,7 +996,7 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
 // Wide-N 2-consumer-WG 100% FP16 SwiGLU (BM=128, BN=256, BK=64, ST=4, CTA_SM=1, 192 KB SMEM):
 // doubles WGMMA width (m64n256k16 -> 2x fewer WGMMA issues and 2x less activation traffic), fills 1 exact wave (132 CTAs)
 // at 261-tok (252 CTAs at 522-tok), and writes outputs via 4-shuffle register-to-global STG.128 (zero output SMEM / TMA store).
-template <int ST>
+template <int ST, int KFIX = 0>
 __global__ void __launch_bounds__(256, 1)
 upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1010,7 +1010,7 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
 
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
-  const int nch = p.K >> 6;
+  const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
   const int m0 = mt * BM, n0 = nt * BN, c0 = nt * HALF;
 
@@ -1052,7 +1052,7 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
   };
   mbar_wait(full + 0, 0);
   issue(0, std::integral_constant<int, 0>{});
-  for (int ch = 1; ch < nch; ++ch) {
+  auto stepCh = [&](int ch) {
     const int cur = ch % ST, prev = (ch - 1) % ST, nxtCh = ch - 1 + ST;
     mbar_wait(full + cur, (ch / ST) & 1);
     issue(cur, std::integral_constant<int, 1>{});
@@ -1066,6 +1066,12 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
         tma_load_2d(sB + prev * BB + BB / 2, &p.tmW, full + prev, nxtCh * BK, n0 + 128);
       }
     }
+  };
+  if constexpr (KFIX > 0) {
+#pragma unroll 4
+    for (int ch = 1; ch < (KFIX >> 6); ++ch) stepCh(ch);
+  } else {
+    for (int ch = 1; ch < nch; ++ch) stepCh(ch);
   }
   wgmma_wait0();
 
@@ -1323,13 +1329,13 @@ inline void launch2WgF16(const half* x, const half* w, half* out, int T, int K, 
   const dim3 grid((unsigned)p.mTiles, (unsigned)p.nTiles);
   pdlLaunch(upSwigluF16_2WgK<BN, ST>, grid, dim3(256), smem, p);
 }
-template <int ST>
+template <int ST, int KFIX = 0>
 inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int K, int Hd) {
   constexpr int BM = 128, BN = 256, BK = 64, HALF = 128;
   constexpr int smem = ST * (BM * BK * 2 + BN * BK * 2) + ST * 8 + 128;
   static LF_TLS bool attrSet = false;
   if (!attrSet) {
-    CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     attrSet = true;
   }
   PParams p{};
@@ -1340,15 +1346,17 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f; p.fast16 = fast16;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   const dim3 grid((unsigned)p.mTiles, (unsigned)p.nTiles);
-  pdlLaunch(upSwigluF16_2Wg256K<ST>, grid, dim3(256), smem, p);
+  pdlLaunch(upSwigluF16_2Wg256K<ST, KFIX>, grid, dim3(256), smem, p);
 }
 inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
   static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
   static const bool use256 = !(getenv("AF3_UPSW_N256") && !atoi(getenv("AF3_UPSW_N256")));
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (use2Wg && use256 && T > 448 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
-      ((T + 127) / 128) * (Hd / 128) >= (sms * 3) / 4)
-    launch2Wg256F16<4>(x, w, out, T, K, Hd);
+      ((T + 127) / 128) * (Hd / 128) >= (sms * 3) / 4) {
+    if (K == 768) launch2Wg256F16<4, 768>(x, w, out, T, K, Hd);
+    else          launch2Wg256F16<4, 0>(x, w, out, T, K, Hd);
+  }
   else if (use2Wg && T > 448) launch2WgF16<128, 3>(x, w, out, T, K, Hd);
   else                        launchPersF16<128, 4>(x, w, out, T, K, Hd);
 }
