@@ -1548,7 +1548,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
     opm8 = opm8On && S > OPM_SHALLOW && !hasW(pre + ".leftProjectionBias") && gopm::hasPlain8(Cm, O, lnGiven != nullptr);
     // (pad contracted MSA length to 64: avoids cuBLASLt FP8 kernel drop on non-64-multiple k, RTXPRO6000 d21e53f; AF3_OPM8_PAD=16 off)
-    static const int pad8 = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64;
+    static const int pad8 = [] { const int v = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64; return (v > 0 && v % 16 == 0) ? v : 64; }();   // (a positive multiple of 16: the 16-byte row stores)
     if (opm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
   }
   // (64 MSA channels to 32 + 32, f16: the LayerNorm, the stacked projection and the mask in one kernel - gopmin.cuh)
@@ -1568,7 +1568,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       gopm::runPlain8(t.msa, lnGiven,
                       lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
                       lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
-                      Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, 4.f);
+                      Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, 4.f,
+                      lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
+                      (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr);
     }
   } else if (fusedIn) {
     if constexpr (std::is_same_v<T, half>) {
@@ -1844,7 +1846,7 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   if constexpr (std::is_same_v<T, half>) {
     static const bool gopm8On = fp8TriHopper() && !(getenv("AF3_GOPM8") && !atoi(getenv("AF3_GOPM8"))) && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
     gopm8 = gopm8On && S > 32 && gopm::hasGrouped8(Cm, O, K);
-    static const int pad8 = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64;
+    static const int pad8 = [] { const int v = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64; return (v > 0 && v % 16 == 0) ? v : 64; }();   // (a positive multiple of 16: the 16-byte row stores)
     if (gopm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
   }
   uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
@@ -2428,7 +2430,7 @@ void msaBlock(Trunk& t, int k, bool last) {
       && roomFor(2 * (size_t)t.Smax * t.n * t.Cm * sizeof(T), {"opm.ln", "msaatt.ln"})) {
     size_t rows = (size_t)t.S * t.n;
     bool opm8FuseLast = false;
-    bool opm16Fuse = false;
+    bool opm16Fuse = false, opm8Dual = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
       static const bool opm16FuseOn = !(getenv("AF3_OPM16_FUSE") && !atoi(getenv("AF3_OPM16_FUSE")));
@@ -2437,8 +2439,10 @@ void msaBlock(Trunk& t, int k, bool last) {
       const bool willOpm8 = opm8On && t.S > OPM_SHALLOW && noBias && gopm::hasPlain8(t.Cm, Oopm, false);
       opm8FuseLast = last && msaLastLnOpt && willOpm8;
       opm16Fuse = opm16FuseOn && !willOpm8 && noBias && gopm::hasPlain(t.Cm, Oopm);
+      // (8-bit, a block before the last: inK8Tiled normalises in registers and writes the attention's LayerNorm beside)
+      opm8Dual = !last && willOpm8 && gopm::hasDual8(t.Cm, 128);
     }
-    if (opm16Fuse) {
+    if (opm16Fuse || opm8Dual) {
       if (!last) {
         lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
         lnAttFuse = lnAtt;

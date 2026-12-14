@@ -357,13 +357,16 @@ constexpr size_t SMEM8_TILED =
   + (size_t)128 * 4 * sizeof(float)
   + (LN_GIVEN ? 0 : (size_t)2 * CM8 * sizeof(float));
 
-template <int CM8, int O, bool LN_GIVEN>
+// (DUAL: the msa attention's LayerNorm of the same rows written beside, lnAtt - layerNormDualK's second output, so the
+// non-last MSA blocks of the 8-bit path read the f32 MSA once: opus-55-opt-h100)
+template <int CM8, int O, bool LN_GIVEN, bool DUAL = false>
 __global__ void __launch_bounds__(128, 4)
 inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
           const float* __restrict__ lnS, const float* __restrict__ lnO,
           const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
           uint8_t* __restrict__ Lt8, uint8_t* __restrict__ Rt8,
-          int S, int Sp, int n, float scale8) {
+          int S, int Sp, int n, float scale8,
+          half* __restrict__ lnAtt = nullptr, const float* __restrict__ lnS1 = nullptr, const float* __restrict__ lnO1 = nullptr) {
   constexpr int BT = 4, RS = 128, NC = 2 * O, LDA8 = CM8 * 2 + 16, LDB = NC * 2 + 16, TSTR = RS + 16;
   constexpr int NST = LN_GIVEN ? 2 : 1;
   const int tok0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * RS;
@@ -390,6 +393,7 @@ inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
   }
   if constexpr (!LN_GIVEN) {
     if (tid < CM8) { sLnS[tid] = lnS[tid]; sLnO[tid] = lnO[tid]; }
+    if constexpr (DUAL) if (tid < CM8) { sLnO[CM8 + tid] = lnS1[tid]; sLnO[2 * CM8 + tid] = lnO1[tid]; }
   }
   PDL_WAIT();
   auto loadAs = [&](unsigned char* dstAs, int it) {
@@ -422,6 +426,17 @@ inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
 
   auto q8 = [](float v) -> uint8_t { __nv_fp8_e4m3 e(v); return *reinterpret_cast<const uint8_t*>(&e); };
   const int colBase = tid >> 3, seg = (tid & 7) * 16;
+  float4 xpre[8];
+  auto prefetchX = [&](int it2) {
+    if constexpr (!LN_GIVEN) {
+      const int tk = tok0 + (it2 >> 1), sbase = s0 + (it2 & 1) * R + (tid >> 4), c4 = tid & 15;
+#pragma unroll
+      for (int b = 0; b < 8; ++b) {
+        const int s = sbase + b * 8;
+        xpre[b] = s < S ? __ldg(reinterpret_cast<const float4*>(msa + ((size_t)s * n + tk) * CM8) + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+    }
+  };
 
   for (int it = 0; it < nIter; ++it) {
     const int t = it >> 1, h = it & 1, tok = tok0 + t, sb = s0 + h * R;
@@ -436,29 +451,45 @@ inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
       }
       __syncthreads();
     } else {
-      constexpr int CH = CM8 / 2;
-      const int lr = tid >> 1, hf = tid & 1;
-      const int s = sb + lr;
-      const bool ok = s < S;
-      const size_t r = (size_t)(ok ? s : 0) * n + tok;
-      float xv[CH], sum = 0.f, ss = 0.f;
-      const float4* x = reinterpret_cast<const float4*>(msa + r * CM8 + hf * CH);
+      // (16 threads a row, one float4 each: a warp's load is two rows' 512 contiguous bytes - the half-row-a-thread form
+      // touched 32 lines an instruction and ran at L1's limit, 3x the LN_GIVEN kernel's time. Rows loaded one
+      // iteration ahead into xpre, under the previous MMAs and stores)
+      static_assert(CM8 == 64, "inK8Tiled: the coalesced LN reads 64 channels");
+      if (it == 0) prefetchX(0);
+      float4 xv[8];
 #pragma unroll
-      for (int q = 0; q < CH / 4; ++q) {
-        const float4 v = ok ? x[q] : make_float4(0.f, 0.f, 0.f, 0.f);
-        xv[q * 4] = v.x; xv[q * 4 + 1] = v.y; xv[q * 4 + 2] = v.z; xv[q * 4 + 3] = v.w;
-      }
+      for (int b = 0; b < 8; ++b) xv[b] = xpre[b];
+      if (it + 1 < nIter) prefetchX(it + 1);
+      const int l16 = tid & 15, c0 = l16 * 4;
+      const float4 g0 = *reinterpret_cast<const float4*>(sLnS + c0), b0 = *reinterpret_cast<const float4*>(sLnO + c0);
 #pragma unroll
-      for (int c = 0; c < CH; ++c) { sum += xv[c]; ss += xv[c] * xv[c]; }
-      sum += __shfl_xor_sync(~0u, sum, 1); ss += __shfl_xor_sync(~0u, ss, 1);
-      const float mean = sum / (float)CM8, inv = ok ? rsqrtf(ss / (float)CM8 - mean * mean + 1e-5f) : 0.f;
-      half2* y = reinterpret_cast<half2*>(curAs + lr * LDA8 + hf * CH * 2);
+      for (int b = 0; b < 8; ++b) {
+        const int lr = b * 8 + (tid >> 4), s = sb + lr;
+        const bool ok = s < S;
+        const float4 v = xv[b];
+        float sm1 = (v.x + v.y) + (v.z + v.w);
 #pragma unroll
-      for (int c = 0; c < CH; c += 2) {
-        const int ch = hf * CH + c;
-        y[c >> 1] = ok ? __floats2half2_rn((xv[c] - mean) * inv * sLnS[ch] + sLnO[ch],
-                                           (xv[c + 1] - mean) * inv * sLnS[ch + 1] + sLnO[ch + 1])
-                       : __floats2half2_rn(0.f, 0.f);
+        for (int off = 8; off; off >>= 1) sm1 += __shfl_xor_sync(~0u, sm1, off);
+        const float mean = sm1 * (1.f / (float)CM8);
+        const float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+        float ss = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)));
+#pragma unroll
+        for (int off = 8; off; off >>= 1) ss += __shfl_xor_sync(~0u, ss, off);
+        const float inv = ok ? rsqrtf(ss * (1.f / (float)CM8) + 1e-5f) : 0.f;
+        const float n0 = d0 * inv, n1 = d1 * inv, n2 = d2 * inv, n3 = d3 * inv;
+        union { half2 h2[2]; uint2 u2; } p0;
+        p0.h2[0] = __floats2half2_rn(ok ? fmaf(n0, g0.x, b0.x) : 0.f, ok ? fmaf(n1, g0.y, b0.y) : 0.f);
+        p0.h2[1] = __floats2half2_rn(ok ? fmaf(n2, g0.z, b0.z) : 0.f, ok ? fmaf(n3, g0.w, b0.w) : 0.f);
+        *reinterpret_cast<uint2*>(curAs + lr * LDA8 + c0 * 2) = p0.u2;
+        if constexpr (DUAL) {
+          if (ok) {
+            const float4 g1 = *reinterpret_cast<const float4*>(sLnO + CM8 + c0), b1 = *reinterpret_cast<const float4*>(sLnO + 2 * CM8 + c0);
+            union { half2 h2[2]; uint2 u2; } p1;
+            p1.h2[0] = __floats2half2_rn(fmaf(n0, g1.x, b1.x), fmaf(n1, g1.y, b1.y));
+            p1.h2[1] = __floats2half2_rn(fmaf(n2, g1.z, b1.z), fmaf(n3, g1.w, b1.w));
+            *reinterpret_cast<uint2*>(lnAtt + ((size_t)s * n + tok) * CM8 + c0) = p1.u2;
+          }
+        }
       }
       __syncthreads();
     }
@@ -510,14 +541,33 @@ inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
   }
 }
 
+inline bool hasDual8(int Cm, int Sp) {
+  static const bool tiled = !(getenv("AF3_OPM8_TILED") && !atoi(getenv("AF3_OPM8_TILED")));
+  static const bool dual = !(getenv("AF3_OPM8_DUAL") && !atoi(getenv("AF3_OPM8_DUAL")));
+  return tiled && dual && Cm == 64 && Sp >= 128;
+}
 inline void runPlain8(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
                       const half* wl, const half* wr, const float* mask,
-                      uint8_t* Lt8, uint8_t* Rt8, int S, int Sp, int n, int Cm, float scale8) {
+                      uint8_t* Lt8, uint8_t* Rt8, int S, int Sp, int n, int Cm, float scale8,
+                      half* lnAtt = nullptr, const float* lnS1 = nullptr, const float* lnO1 = nullptr) {
   static const bool tiled = !(getenv("AF3_OPM8_TILED") && !atoi(getenv("AF3_OPM8_TILED")));
+  static const bool carve = [] {
+    cudaFuncSetAttribute(inK8Tiled<64, 32, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(inK8Tiled<64, 32, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    return true;
+  }();
+  (void)carve;
+  if (lnAtt) {
+    const dim3 grid((unsigned)((n + 3) / 4), (unsigned)((Sp + 127) / 128));
+    pdlLaunch(inK8Tiled<64, 32, false, true>, grid, dim3(128), SMEM8_TILED<64, 32, false> + 2 * 64 * sizeof(float),
+              msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8, lnAtt, lnS1, lnO1);
+    CK(cudaGetLastError());
+    return;
+  }
   if (tiled && Cm == 64 && Sp >= 128) {
     const dim3 grid((unsigned)((n + 3) / 4), (unsigned)((Sp + 127) / 128));
-    if (lnIn) pdlLaunch(inK8Tiled<64, 32, true>, grid, dim3(128), SMEM8_TILED<64, 32, true>, msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
-    else      pdlLaunch(inK8Tiled<64, 32, false>, grid, dim3(128), SMEM8_TILED<64, 32, false>, msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
+    if (lnIn) pdlLaunch(inK8Tiled<64, 32, true>, grid, dim3(128), SMEM8_TILED<64, 32, true>, msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8, nullptr, nullptr, nullptr);
+    else      pdlLaunch(inK8Tiled<64, 32, false>, grid, dim3(128), SMEM8_TILED<64, 32, false>, msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8, nullptr, nullptr, nullptr);
     CK(cudaGetLastError());
     return;
   }
