@@ -2167,7 +2167,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
         ADALN_E8 = 0.f;
         e8Sat("denoiser: transition AdaLN (adaln8Scale)", tn8, (size_t)krows * C);
-        if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
+        if (!up && dOn && fuseOn && I == 1536 && upsw90::useCtE8((int)krows, C, I)) {
+          auto wUp = upsw90::packUpW8Ct(Wh(w1), C, I);
+          upsw90::runCtE8(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale);
+          upSw90Done = true;
+        } else if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I);
           upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale);
           upSw90Done = true;
@@ -2203,9 +2207,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool upSwF16Done = false;
       if constexpr (std::is_same_v<T, half>) {
         if (nr8) {
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I);
-          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale, !bfork);
+          if (upsw90::useCtE8((int)krows, C, I)) {
+            auto wUp = upsw90::packUpW8Ct(Wh(w1), C, I);
+            upsw90::runCtE8(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale, !bfork);
+          } else {
+            auto wUp = upsw90::packUpW8(Wh(w1), C, I);
+            upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale, !bfork);
+          }
           up8 = upSw90Done = true;
+        } else if (!up8 && !tok && C == 768 && I == 1536 &&
+                   !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
+                   !up && upsw90::useCtF16((int)grows, C, I)) {
+          const half* wUp = upsw90::packUpW16Ct(Wh(w1), C, I);
+          upsw90::runCtF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I, !bfork);
+          upSwF16Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
                    upsw90::useF16((int)grows, C, I)) {
@@ -2260,6 +2275,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (down152 && !tok && hopperKernels() && grows > 1216 && grows <= 1368 && C == 768 && I % 64 == 0) {
             if (down152 == 6) dgemm90::launchF16Ct<1, 152, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
             else dgemm90::launchF16Ct<1, 152, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            dDone = true;
+          } else if (dgemm90::f16Exact144() && !tok && hopperKernels() && grows > 2160 && grows <= 2736 && C == 768 && I % 64 == 0) {
+            // 6 x 19 = 114 CTAs = exact 1.000 wave on 114 SMs, ST=6, full PDL!
+            dgemm90::launchF16Ct<2, 144, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
             dDone = true;
           }
         }

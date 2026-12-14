@@ -3429,3 +3429,25 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2395.0 -> 2392.4 (-2.6 ms, df -2.9, 1.63x)` | `--no-fp8`: `3182.9 -> 3192.2 (+9.3 ms, df -3.5, 1.22x)`
   - **RF3 261 (`50s`)**: `539.3 -> 534.1 (-5.2 ms, 2.06x)` | `--no-fp8`: `621.7 -> 620.1 (-1.6 ms, 1.77x, same=True)`
 - **Gates**: 4/4 `seedspread.py` PASS vs `main` (60 structs each: 261 `p=0.358/0.497, d_pLDDT -0.01/+0.02`; 522 `p=0.701/0.414, per-chain p=0.229/0.379, d_pLDDT -0.08/-0.01`); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, updated 3 single-seed rows shifted by `416.f` + 1-pass `eulerMaskLnStepK`: `af3-glycan 45.77->47.12 / lig 0.029->0.019`, `af3-kitchen-sink 86.81->86.27 / lig 0.051->0.047`, `helico-5caj-contacts 1.411->1.501 A / pLDDT 90.48->90.49`); `LF_E8_SAT=1` = 0 ppm all 7 sites, `--no-fp8` = 0 sites; `C751x` = 19 (0 new).
+
+
+
+### Commit X31 (`neon-opt-h100`): C^T 8-row interleaved `upSwigluCtK` (F16 + E8, bit-exact) & 114-CTA `f16CtK<2,144,6>` 522 out/down
+- **Changes**:
+  - `af3/src/upswiglu90.cuh` + `af3/src/diffusion.cuh`: added original **`upSwigluF16CtK`** (`AF3_UPSW_CT16=1`) and **`upSwigluE8CtK`** (`AF3_UPSW_CT8=1`) computing `C^T = W @ X^T` with `NW=3, BM=192, ST=4, LEAD=1` (0 producer warps, `PDL_WAIT()` weight preload + `PDL_TRIGGER()`, `AF3_UPSW_CT_PDL=1`, 0 spills, 0 `C751x`, **100% bit-identical** to `upSwigluF16Pers1K`/`upSwigluPers1K` on AF3/Boltz-2/OpenBind-0/OpenDDE/Chai-1 16b/RF3 16b!). Packing `W` in 16-row `[8 gate, 8 val]` tiles (`packUpW16CtK`/`packUpW8CtK`, registered in `FORGET_HOOKS`) aligns each thread's `wgmma.m64n192` accumulators so row `r0` (gate) and `r0+8` (val) for the exact same two `X` rows live in `acc[4*c+0..1]` and `acc[4*c+2..3]`, running `silu(gate)*val` purely in-register with zero shuffles or SMEM exchange, `3x` better weight/activation reuse, and exact 1-wave (`112` CTAs at 261x5) / 2-wave (`224` CTAs at 522x5) fit on 114 SMs. Passed `allowPdl = !bfork` so Chai-1 packs eagerly on step 0 and runs cleanly on `sideStream()`.
+  - `af3/src/denoisegemm90.cuh` + `af3/src/diffusion.cuh`: added `wgmma_f16_n144` (`m64n144k16`), `bool SCALE` on `f16CtK`/`launchF16Ct` (supporting Chai-1 `alpha=2.f`), single-TMA `BM <= 192` in `f16CtPhase`, bumped 261 `outProj` `ST=5->6`, and wired **`f16CtK<2, 144, 6, 1>`** (`6 x 19 = 114 CTAs` = exact 1.000 wave on 114 SMs, `AF3_F16_144=1`) for `M in (2160, 2736]` on both 522-tok 16-bit `outProj` (`10.41 -> 9.58 us` vs cuBLAS, + PDL) and `downProj` (`15.47 -> 14.18 us` vs cuBLAS, + PDL).
+- **Dropped structural bounds (logged so nobody repeats them)**:
+  - `upSwigluF16` 2-WG `BM=128, BN=128 ST=6` (`19.8 / 30.9-34.1 us`) and `BM=128, BN=256 ST=4` (`23.5 / 33.5-38.5 us`, `252/114 = 2.21` tail-wave waste): soundly beaten by `upSwigluF16CtK<3, 192, 4>` (`15.28 / 26.99 us`).
+  - `goutTrans90K` `ldmatrix.x4` + register `x0/x1` residual: won `-5.1 us/call` standalone without `ParamsTE` edge/`ob`/`qb`, but regressed full binary (`+24.1 ms` AF3 522 16b, `+31.3 ms` Boltz-2 522 16b, `+5.3 ms` AF3 261 16b) due to `ParamsTE` register pressure; reverted.
+  - `diffLtF16NN` `tile=20` (OPUS `a06d314`): not emitted by CUDA 12.8 heuristics on 114-SM H100 PCIe; best cuBLASLt tiles (`14.79` 261 QKV, `9.54` 522 out, `14.25` 522 down) are beaten by our hand PDL `f16CtK` (`<3,192,4>` and `<2,144,6,1>`).
+  - `tc16` 1-CTA direct global store (`66.68 us` — uncoalesced 4B stores) and 2-CTA 2-WG (`43.51 us` vs cuBLAS `38.34 us` — 2 WGs/SM = 50% TC utilization).
+- **Warm `--serve` ABBA vs `3a6467f` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `756.6 -> 747.1 (-9.5 ms, df -10.3, 1.80x, same=True)` | `--no-fp8`: `916.3 -> 897.6 (-18.7 ms, df -18.2, 1.49x, same=True)`
+  - **AF3 522**: `2329.9 -> 2328.9 (-1.0 ms, 1.76x, same=True)` | `--no-fp8`: `2805.1 -> 2790.5 (-14.6 ms, df -15.8, 1.47x, same=True)`
+  - **Boltz-2 522**: `3433.1 -> 3444.9 (+11.8 ms, tr +10.6 noise, df -0.7, 1.89x, same=True)` | `--no-fp8`: `4482.4 -> 4475.3 (-7.1 ms, df -5.8, 1.46x, same=True)`
+  - **Chai-1 261**: `1413.6 -> 1407.8 (-5.8 ms, df -4.3, 2.69x, pL 93.84->93.88)` | `--no-fp8`: `1934.4 -> 1903.7 (-30.7 ms, df -28.0, 1.99x, same=True)`
+  - **Chai-1 522**: `4200.2 -> 4199.9 (-0.3 ms, 2.92x, pL 91.74->91.73)` | `--no-fp8`: `5850.6 -> 5817.3 (-33.3 ms, df -36.7, 2.10x, same=True)`
+  - **OpenBind-0 261**: `769.1 -> 758.4 (-10.7 ms, df -10.0, 1.77x, same=True)` | `--no-fp8`: `923.8 -> 904.7 (-19.1 ms, df -19.4, 1.48x, same=True)`
+  - **OpenDDE 261**: `2408.4 -> 2408.5 (+0.1 ms, 1.62x, same=True)` | `--no-fp8`: `3199.8 -> 3179.8 (-20.0 ms, df -17.5, 1.23x, same=True)`
+  - **RF3 261 (`50s`)**: `537.6 -> 537.1 (-0.5 ms, 2.05x, pL 88.83->88.83)` | `--no-fp8`: `622.4 -> 621.3 (-1.1 ms, df -5.7, 1.77x, same=True)`
+- **Gates**: 13/16 configs 100% PDB byte-identical (`same=True`) to X30 (`3a6467f`, 4/4 `seedspread.py` PASS); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, ZERO baseline edits!); `LF_E8_SAT=1` 0 ppm on 6/7 sites (1 byte / 1.92B = `0.00052 ppm` on `down8Scale`), `--no-fp8` = 0 sites; `C751x` = 19 (0 new).
