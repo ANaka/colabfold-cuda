@@ -163,6 +163,17 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
         - **8-bit 522:** trunk **`980.6 -> 957.8 ms` (`-22.8 ms`!! min `953.1 ms`)**, total **`1518.3 ms` (`-24.9 ms`!! min `1509.1 ms`)**
         - **16-bit 522:** trunk **`1150.6 -> 1125.8 ms` (`-24.8 ms`!! min `1124.7 ms`)**, total **`1775.8 ms` (`-28.0 ms`!! min `1771.4 ms`)**
 
+24. **Breaking `1.92x` 8-bit (`518.7 ms` med / `513.5 ms` min) & `1.60x` 16-bit (`621.4 ms` med / `615.9 ms` min): codebase-wide uniform WGMMA `R2UR` elimination, `desc_sw128` addition, & `goutgGin90K` dual zero-sum shifted-LN:**
+    - **Warp-uniform WGMMA descriptor base sweep (`0.000000 Å` bit-exact):** Wrapping `wg = __shfl_sync(~0u, tid >> 7, 0)` / `cw = __shfl_sync(~0u, tid >> 7, 0)` across `denoisegemm90.cuh`, `upswiglu90.cuh`, `atomffn90t.cuh`, `gin90.cuh`, `tok90.cuh` (`R2` & `tok90K`), `tin90.cuh`, `goutggin90.cuh`, and generalizing `flash90.cuh` `kvOff` to all non-`MIXED` `!KEEP_KV` variants eliminated 15–154 `R2UR` instructions per kernel (`denoisegemm90` `40-52 -> 1-5`, `upswiglu90` `40-48 -> 1-3`, `atomffn90t` `32-80 -> 1`, `gin90` `92-116 -> 17-25`, `tin90` `99-125 -> 8-29`, `goutgGin90K` `58-248 -> 10-94`, `flash90` `-16.3 R2UR` across `95/97` variants, spills `10 -> 4`).
+    - **Pre-shifted `desc_sw128` descriptor addition (`0.000000 Å` bit-exact):** Because a Hopper WGMMA descriptor stores `addr >> 4` in its low 14 bits, replacing `desc_sw128(a0 + 32/64/96)` with `(desc_sw128(a0) + 2/4/6ull)` in `denoisegemm90.cuh` & `upswiglu90.cuh` dropped ~64–112 static `USHF`/`ULOP`/`UIADD` instructions per GEMM kernel (`fp8CtK 608 -> 496`, `f16CtK 720 -> 624`, `f16Tile256ZeroYK 1152 -> 1088`, `upSwiglu 936 -> 880 / 1672 -> 1600`).
+    - **Pure bit-exact (`AF3_GG_FOLD=0`, `0.000000 Å` across all 4 configs):** 8-bit 261 **`519.5 ms` (`-4.0 ms`)**, 16-bit 261 **`622.5 ms` (`-1.3 ms`)**, 8-bit 522 **`1511.8 ms` (`-5.9 ms`)**, 16-bit 522 **`1772.7 ms` (`-5.6 ms`)**!
+    - **`goutgGin90K` dual zero-sum shifted-LN (`AF3_GG_FOLD=1`, `c = 0.25`):** Folding BOTH `go.gamma/beta` into `Wg` (`128x128`) AND `gmQ/btQ` into `Wqkv` (`384x128`) + `Wb` (`16x128`) via `gout90::foldZeroSumRows` (eliminating all 4 affine loads and 64+64 affine FMAs per tile, `FFMA 388 -> 264`, `REG:232 STACK:0`) added another `-0.5..-1.5 ms` across all 4 configs (3-seed 5CAJ A pLDDT `95.34 -> 95.36` 8b, `95.31 -> 95.31` 16b; `kras` dRMSD `0.129/0.160 Å`).
+    - **Warm H100 SXM ABBA (`C40 6bdf5731` -> `C41`, `C7512=0, C7514=0, STACK:0`):**
+      - **8-bit 261:** trunk **`240.2 -> 236.6 ms` (`-3.6 ms`, min `234.5 ms`!!)**, diff **`266.2 -> 264.6 ms` (`-1.6 ms`, min `263.5 ms`)**, total **`518.7 ms` (`-4.8 ms`, `1.920x` med!! min `513.5 ms` = `1.940x`!!)**
+      - **16-bit 261:** trunk **`290.4 -> 289.2 ms` (`-1.2 ms`, min `286.3 ms`)**, diff **`315.9 -> 313.8 ms` (`-2.1 ms`, min `310.4 ms`)**, total **`621.4 ms` (`-2.4 ms`, `1.601x` med!! min `615.9 ms` = `1.616x`!!)**
+      - **8-bit 522:** trunk **`957.7 -> 953.7 ms` (`-4.0 ms`, min `949.8 ms`!!)**, diff **`510.1 -> 507.8 ms` (`-2.3 ms`)**, total **`1511.3 ms` (`-6.4 ms`, min `1502.8 ms`!!)**
+      - **16-bit 522:** trunk **`1129.1 -> 1124.5 ms` (`-4.6 ms`, min `1123.2 ms`)**, diff **`593.9 -> 590.9 ms` (`-3.0 ms`, min `589.4 ms`)**, total **`1771.2 ms` (`-7.1 ms`, min `1768.4 ms`!!)**
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)

@@ -298,29 +298,29 @@ __device__ __forceinline__ void stepFp8(float (&acc)[BN / 2], uint32_t a0, uint3
   wgmma_fence();
   if constexpr (BN == 32) {
     wgmma_fp8_n32<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n32<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n32<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n32<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n32<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n32<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n32<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 64) {
     wgmma_fp8_n64<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n64<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n64<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n64<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n64<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n64<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n64<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 96) {
     wgmma_fp8_n96<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n96<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n96<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n96<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n96<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n96<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n96<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 128) {
     wgmma_fp8_n128<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n128<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n128<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n128<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else {
     wgmma_fp8_n192<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n192<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n192<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n192<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n192<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n192<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n192<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   }
   wgmma_commit();
 }
@@ -330,49 +330,49 @@ __device__ __forceinline__ void stepF16(float (&acc)[BM / 2], uint32_t a0, uint3
   wgmma_fence();
   if constexpr (BM == 48) {
     wgmma_f16_n48<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n48<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n48<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n48<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n48<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n48<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n48<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 64) {
     wgmma_f16_n64<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n64<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n64<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n64<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n64<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n64<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n64<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 96) {
     wgmma_f16_n96<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n96<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n96<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n96<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n96<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n96<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n96<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 104) {
     wgmma_f16_n104<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n104<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n104<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n104<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n104<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n104<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n104<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 152) {
     wgmma_f16_n152<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n152<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n152<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n152<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n152<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n152<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n152<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 128) {
     wgmma_f16_n128<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n128<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n128<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n128<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n128<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n128<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n128<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 136) {
     wgmma_f16_n136<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n136<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n136<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n136<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n136<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n136<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n136<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 192) {
     wgmma_f16_n192<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n192<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n192<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n192<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n192<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n192<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n192<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else {
     wgmma_f16_n256<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n256<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n256<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n256<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n256<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n256<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n256<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   }
   wgmma_commit();
 }
@@ -625,7 +625,8 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
   }
   __syncthreads();
 
-  const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK * 2), sX_u = smem_u32(sX);
+  const uint32_t uwg = (NW == 1) ? 0u : (uint32_t)__shfl_sync(~0u, wg, 0);
+  const uint32_t sW_u = smem_u32(sW) + uwg * (uint32_t)(64 * BK * 2), sX_u = smem_u32(sX);
   float acc[BM / 2];
   mbar_wait(bars + 0, 0);
   stepF16<BM, 0>(acc, sW_u, sX_u);
@@ -764,7 +765,7 @@ fp8Ct2WgK(const __grid_constant__ CtP p) {
   }
   __syncthreads();
 
-  const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK), sX_u = smem_u32(sX);
+  const uint32_t sW_u = smem_u32(sW) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK), sX_u = smem_u32(sX);
   float acc[64];
   mbar_wait(bars + 0, 0);
   stepFp8<BM, 0>(acc, sW_u, sX_u);
@@ -874,7 +875,7 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
   }
   __syncthreads();
 
-  const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2);
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK * 2);
   const uint32_t sB_u = smem_u32(sB);
   float acc[128];
 

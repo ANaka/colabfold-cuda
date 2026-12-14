@@ -530,7 +530,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
   // the bias tile's rows for ldmatrix: matrix m = lane >> 3 is (rows 8 (m & 1) .., key block m >> 1 of a pair)
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
   OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * (LONG_BIAS && !K8 ? 8 : 16) * D;
-  const uint32_t kvOff = MIXED ? __shfl_sync(~0u, (uint32_t)((paired ? wg % 2 : wg % RR) * KV_ROW), 0) : 0u;
+  const uint32_t kvOff = __shfl_sync(~0u, (uint32_t)((paired ? wg % 2 : wg % RR) * KV_ROW), 0);
   auto runConsumer = [&](auto shortTag) {
   constexpr bool shortQuery = decltype(shortTag)::value;
   uint32_t u = 0, k = 0, bPhase = 0;
@@ -673,7 +673,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
         }
       }
       const uint32_t kS = KEEP_KV ? (su(smem) + NST * STG + t * KV_ROW)
-                                  : (MIXED ? __shfl_sync(~0u, st + kvOff, 0) : (st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW));
+                                  : __shfl_sync(~0u, st + (RB ? 0 : TQ * BIAS_B) + kvOff, 0);
       const uint32_t vS = kS + K_B;
       fenceR(S);
       wgFence();

@@ -332,7 +332,7 @@ upSwiglu90K(const __grid_constant__ Params p) {
   }
   __syncthreads();
 
-  const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK);
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK);
   const uint32_t sB_u = smem_u32(sB);
   float acc[BN / 2];
 
@@ -343,19 +343,19 @@ upSwiglu90K(const __grid_constant__ Params p) {
     wgmma_fence();
     if constexpr (BN == 128) {
       wgmma_ss_n128k32_e4m3<0>(acc, desc_sw128(a0),      desc_sw128(b0));
-      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      wgmma_ss_n128k32_e4m3<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+      wgmma_ss_n128k32_e4m3<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+      wgmma_ss_n128k32_e4m3<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
     } else if constexpr (BN == 96) {
       wgmma_ss_n96k32_e4m3<0>(acc, desc_sw128(a0),      desc_sw128(b0));
-      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      wgmma_ss_n96k32_e4m3<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+      wgmma_ss_n96k32_e4m3<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+      wgmma_ss_n96k32_e4m3<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
     } else {
       wgmma_ss_n64k32_e4m3<0>(acc, desc_sw128(a0),      desc_sw128(b0));
-      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      wgmma_ss_n64k32_e4m3<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+      wgmma_ss_n64k32_e4m3<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+      wgmma_ss_n64k32_e4m3<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
     }
     wgmma_commit();
   }
@@ -367,19 +367,19 @@ upSwiglu90K(const __grid_constant__ Params p) {
     wgmma_fence();
     if constexpr (BN == 128) {
       wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0),      desc_sw128(b0));
-      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      wgmma_ss_n128k32_e4m3<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+      wgmma_ss_n128k32_e4m3<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+      wgmma_ss_n128k32_e4m3<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
     } else if constexpr (BN == 96) {
       wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0),      desc_sw128(b0));
-      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      wgmma_ss_n96k32_e4m3<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+      wgmma_ss_n96k32_e4m3<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+      wgmma_ss_n96k32_e4m3<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
     } else {
       wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0),      desc_sw128(b0));
-      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      wgmma_ss_n64k32_e4m3<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+      wgmma_ss_n64k32_e4m3<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+      wgmma_ss_n64k32_e4m3<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
     }
     wgmma_commit();
     int nxtCh = ch - 1 + ST;
@@ -505,14 +505,14 @@ upSwigluPers1K(const __grid_constant__ PParams p) {
       wgmma_fence();
       if constexpr (BN == 192) {
         wgmma_ss_n192k32_e4m3<SD>(acc, desc_sw128(a0),      desc_sw128(b0));
-        wgmma_ss_n192k32_e4m3<1>(acc,  desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-        wgmma_ss_n192k32_e4m3<1>(acc,  desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-        wgmma_ss_n192k32_e4m3<1>(acc,  desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+        wgmma_ss_n192k32_e4m3<1>(acc,  (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+        wgmma_ss_n192k32_e4m3<1>(acc,  (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+        wgmma_ss_n192k32_e4m3<1>(acc,  (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
       } else {
         wgmma_ss_n128k32_e4m3<SD>(acc, desc_sw128(a0),      desc_sw128(b0));
-        wgmma_ss_n128k32_e4m3<1>(acc,  desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-        wgmma_ss_n128k32_e4m3<1>(acc,  desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-        wgmma_ss_n128k32_e4m3<1>(acc,  desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+        wgmma_ss_n128k32_e4m3<1>(acc,  (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+        wgmma_ss_n128k32_e4m3<1>(acc,  (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+        wgmma_ss_n128k32_e4m3<1>(acc,  (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
       }
       wgmma_commit();
     };
@@ -639,14 +639,14 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
       wgmma_fence();
       if constexpr (BN == 192) {
         wgmma_ss_n192k16_f16<SD>(acc, desc_sw128(a0),      desc_sw128(b0));
-        wgmma_ss_n192k16_f16<1>(acc,  desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-        wgmma_ss_n192k16_f16<1>(acc,  desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-        wgmma_ss_n192k16_f16<1>(acc,  desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+        wgmma_ss_n192k16_f16<1>(acc,  (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+        wgmma_ss_n192k16_f16<1>(acc,  (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+        wgmma_ss_n192k16_f16<1>(acc,  (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
       } else {
         wgmma_ss_n128k16_f16<SD>(acc, desc_sw128(a0),      desc_sw128(b0));
-        wgmma_ss_n128k16_f16<1>(acc,  desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-        wgmma_ss_n128k16_f16<1>(acc,  desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-        wgmma_ss_n128k16_f16<1>(acc,  desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+        wgmma_ss_n128k16_f16<1>(acc,  (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+        wgmma_ss_n128k16_f16<1>(acc,  (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+        wgmma_ss_n128k16_f16<1>(acc,  (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
       }
       wgmma_commit();
     };
@@ -761,7 +761,7 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
   }
   __syncthreads();
 
-  const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK);
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK);
   const uint32_t sB_u = smem_u32(sB);
   float acc[BN / 2];
 
@@ -770,9 +770,9 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
     const uint32_t a0 = sA_u + (uint32_t)(s * AB), b0 = sB_u + (uint32_t)(s * BB);
     wgmma_fence();
     wgmma_ss_n128k32_e4m3<SD>(acc, desc_sw128(a0),      desc_sw128(b0));
-    wgmma_ss_n128k32_e4m3<1>(acc,  desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_ss_n128k32_e4m3<1>(acc,  desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_ss_n128k32_e4m3<1>(acc,  desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_ss_n128k32_e4m3<1>(acc,  (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_ss_n128k32_e4m3<1>(acc,  (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_ss_n128k32_e4m3<1>(acc,  (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
     wgmma_commit();
   };
   mbar_wait(full + 0, 0);
@@ -904,7 +904,7 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
   }
   __syncthreads();
 
-  const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2);
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK * 2);
   const uint32_t sB_u = smem_u32(sB);
   float acc[BN / 2];
 
@@ -913,9 +913,9 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
     const uint32_t a0 = sA_u + (uint32_t)(s * AB), b0 = sB_u + (uint32_t)(s * BB);
     wgmma_fence();
     wgmma_ss_n128k16_f16<SD>(acc, desc_sw128(a0),      desc_sw128(b0));
-    wgmma_ss_n128k16_f16<1>(acc,  desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_ss_n128k16_f16<1>(acc,  desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_ss_n128k16_f16<1>(acc,  desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_ss_n128k16_f16<1>(acc,  (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_ss_n128k16_f16<1>(acc,  (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_ss_n128k16_f16<1>(acc,  (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
     wgmma_commit();
   };
   mbar_wait(full + 0, 0);
@@ -1036,7 +1036,7 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
   }
   __syncthreads();
 
-  const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2);
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK * 2);
   const uint32_t sB_u = smem_u32(sB);
   float acc[128];
 
@@ -1045,9 +1045,9 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
     const uint32_t a0 = sA_u + (uint32_t)(s * AB), b0 = sB_u + (uint32_t)(s * BB);
     wgmma_fence();
     wgmma_ss_n256k16_f16<SD>(acc, desc_sw128(a0),      desc_sw128(b0));
-    wgmma_ss_n256k16_f16<1>(acc,  desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_ss_n256k16_f16<1>(acc,  desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_ss_n256k16_f16<1>(acc,  desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_ss_n256k16_f16<1>(acc,  (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_ss_n256k16_f16<1>(acc,  (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_ss_n256k16_f16<1>(acc,  (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
     wgmma_commit();
   };
   mbar_wait(full + 0, 0);

@@ -94,7 +94,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     return;
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
-  const int wg = wg_all - 1, cwarp = warp - 4, w4 = cwarp & 3;
+  const int wg = __shfl_sync(~0u, wg_all - 1, 0), cwarp = warp - 4, w4 = cwarp & 3;
   const int a0 = (int)blockIdx.x * NA;
   float* sAct = reinterpret_cast<float*>(smem + L::O_ACT);
   // Preload p.act -> sAct before PDL_WAIT(): preceding atomAttentionMMA never writes p.act and issues PDL_TRIGGER()
@@ -605,7 +605,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
   uint8_t* sXk = smem + 2 * XS;
   uint8_t* sW = smem + 4 * XS;
   uint64_t* full = reinterpret_cast<uint64_t*>(sW + 4 * WUP_B);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wg = tid >> 7;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wg = __shfl_sync(~0u, tid >> 7, 0);
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < 4; ++s) { barInit(full + s, 1); }

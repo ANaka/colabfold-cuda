@@ -68,7 +68,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
   uint64_t* emptyV = fullV + NST;
   const bool spl = p.splitRel;
   constexpr uint32_t KBB = R * BIAS_B + KV_B;     // (a stage's bias and K bytes; V is KV_B)
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31, n = p.n;
   const int QT = (n + BQ - 1) / BQ, QGN = (QT + R - 1) / R;
   const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   if (tid == 0) {
@@ -406,7 +406,7 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* empty = full + NST;
   uint64_t* qFull = empty + NST;
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31, n = p.n;
   const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   const int qg0 = 2 * (int)(SWZ ? blockIdx.z : blockIdx.x);
   const int h   = (int)(SWZ ? blockIdx.x : blockIdx.y);
