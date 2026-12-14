@@ -722,6 +722,271 @@ __global__ void __launch_bounds__(NW * 128, 1) trans64_90K(const __grid_constant
 #endif
 }
 
+// (opus) MSA attention's gated output projection + residual, then the MSA transition, one kernel (msaOutTrans64K): a warpgroup's tile
+// is 64 alignment rows s of ONE token i - oh [h][i][s][8] is s-contiguous there - so the f32 msa rows between the two (68 MB at 261
+// tokens, written and read back once each) stay in shared memory. Per tile: msa, gate and the 8 heads' oh by TMA; oh sigmoid(gate)
+// rounded f16 (msa8::fromHeadsOutK's numbers) into an A tile; its 64x64 product with Wout (resident) added to msa in place; the
+// transition's LayerNorm off those rows and trans64_90K's chain; the sum stored by TMA. Rows past S: zeros in, clipped out.
+struct MotP {
+  CUtensorMap m1, m2, mo, mm, mg, mh;      // W1, W2 (as run64), Wout K-major [64 n][64 k]; msa f32 {64, n, S} box {32, 1, 64};
+                                           // gate f16 {64, n, S} box {64, 1, 64}; oh f16 {8, sc, 8 n} box {8, 64, 1}
+  const float* gamma; const float* beta;
+  const half* oh;
+  int n, nsb, tiles, S; float eps;
+};
+template <int NW> constexpr int MOT_WG = 16384 + 8192 + 8192 + 8192;      // msa, gate, A tile, oh
+template <int NW> constexpr int MOT_SMEM = NW * MOT_WG<NW> + 3 * (NHC64 * 8192) + 8192 + 2 * C64 * 4 + (2 * NW + 1) * 8 + 1024;
+static_assert(MOT_SMEM<2> <= 232448 && MOT_SMEM<3> <= 232448, "msaOutTrans64 shared memory");
+#if LF_TR90
+TR90_DEVI void tma3c(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+               :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+}
+TR90_DEVI void pf3(const CUtensorMap* m, int c0, int c1, int c2) {
+  asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile [%0, {%1, %2, %3}];\n" :: "l"(m), "r"(c0), "r"(c1), "r"(c2) : "memory");
+}
+#endif
+#ifndef MOT_PF
+#define MOT_PF 1
+#endif
+template <int NW>
+__global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_constant__ MotP p) {
+#if LF_TR90
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
+  const int tid = threadIdx.x, cw = tid >> 7, wt = tid & 127, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, q = lane & 3, l8 = lane & 7, r4 = lane >> 3;
+  uint8_t* sM  = smem + cw * MOT_WG<NW>;   // [2 slabs][64 rows][32 f32], 128B swizzle
+  uint8_t* sGt = sM + 16384;               // [64 rows][64 f16], 128B swizzle
+  uint8_t* sX  = sGt + 8192;               // the A tile [64 rows][64 f16], 128B swizzle
+  uint8_t* sOh = sX + 8192;                // [8 heads][64 rows][8 f16]
+  uint8_t* sW1a = smem + NW * MOT_WG<NW>;
+  uint8_t* sW1b = sW1a + 32768;
+  uint8_t* sW2  = sW1b + 32768;
+  uint8_t* sWo  = sW2 + 32768;
+  float* sG = reinterpret_cast<float*>(sWo + 8192);
+  float* sB = sG + C64;
+  uint64_t* wBar = reinterpret_cast<uint64_t*>(sB + C64);
+  uint64_t* inBar = wBar + 1 + cw;          // msa
+  uint64_t* ghBar = wBar + 1 + NW + cw;     // gate and oh (the next tile's issued as soon as this one's A tile is built)
+  if (tid < C64) { sG[tid] = p.gamma[tid]; sB[tid] = p.beta[tid]; }
+  if (tid == 0) {
+    barInit(wBar, 1);
+    for (int w = 0; w < 2 * NW; ++w) barInit(wBar + 1 + w, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    barExpect(wBar, 98304u + 8192u);
+#pragma unroll
+    for (int j = 0; j < NHC64; ++j) {
+      tma3(su(sW1a) + (uint32_t)(j * 8192), &p.m1, wBar, 0, BH * j);
+      tma3(su(sW1b) + (uint32_t)(j * 8192), &p.m1, wBar, 0, I64 + BH * j);
+      tma3(su(sW2)  + (uint32_t)(j * 8192), &p.m2, wBar, BH * j, 0);
+    }
+    tma3(su(sWo), &p.mo, wBar, 0, 0);
+  }
+  __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
+  const uint64_t dxa = desc(su(sX));
+  const uint32_t sW1au = su(sW1a), sW1bu = su(sW1b), sW2u = su(sW2);
+  const bool issuer = wt == 0;
+  auto issueGh = [&](int t) {
+    const int ti = t / p.nsb, ts0 = (t - ti * p.nsb) * 64;
+    const int rows = (p.S - ts0) < 64 ? (p.S - ts0) : 64;
+    barExpect(ghBar, 8192u + 8u * 16u * (uint32_t)rows);
+    tma3c(su(sGt), &p.mg, ghBar, 0, ti, ts0);
+#pragma unroll
+    for (int h = 0; h < 8; ++h)
+      asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
+                   :: "r"(su(sOh) + (uint32_t)(h * 1024)), "l"(p.oh + (((size_t)h * p.n + ti) * p.S + ts0) * 8), "r"((uint32_t)(rows * 16)),
+                      "r"(su(ghBar)) : "memory");
+  };
+  if (issuer && (int)blockIdx.x * NW + cw < p.tiles) issueGh((int)blockIdx.x * NW + cw);
+  barWait(wBar, 0);
+  int k = 0;
+  for (int tile = (int)blockIdx.x * NW + cw; tile < p.tiles; tile += (int)gridDim.x * NW, ++k) {
+    const int i = tile / p.nsb, s0 = (tile - i * p.nsb) * 64;
+    if (issuer) {
+      asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");      // (the last tile's store has read sM)
+      barExpect(inBar, 16384u);
+      tma3c(su(sM), &p.mm, inBar, 0, i, s0); tma3c(su(sM) + 8192u, &p.mm, inBar, 32, i, s0);
+      // (the next tile's boxes into L2 while this one computes: its loads then wait on L2, not on DRAM)
+      const int nt = tile + (int)gridDim.x * NW;
+      if (MOT_PF && nt < p.tiles) {
+        const int ni = nt / p.nsb, ns0 = (nt - ni * p.nsb) * 64;
+        pf3(&p.mm, 0, ni, ns0); pf3(&p.mm, 32, ni, ns0);
+      }
+    }
+    barWait(ghBar, k & 1);
+    // oh sigmoid(gate) -> the A tile (rounded f16, as fromHeadsOutK)
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int it = wt + 128 * u, row = it >> 3, h = it & 7;
+      const uint4 ov = *reinterpret_cast<const uint4*>(sOh + h * 1024 + row * 16);
+      const uint4 gv = *reinterpret_cast<const uint4*>(sGt + swz((uint32_t)row, (uint32_t)(h * 16)));
+      const half2* o2 = reinterpret_cast<const half2*>(&ov);
+      const half2* g2 = reinterpret_cast<const half2*>(&gv);
+      uint4 rv; half2* r2 = reinterpret_cast<half2*>(&rv);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float2 of = __half22float2(o2[e]), gf = __half22float2(g2[e]);
+        r2[e] = __floats2half2_rn(of.x * sigmH(gf.x), of.y * sigmH(gf.y));
+      }
+      *reinterpret_cast<uint4*>(sX + swz((uint32_t)row, (uint32_t)(h * 16))) = rv;
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    barSync(1 + cw);
+    if (issuer && tile + (int)gridDim.x * NW < p.tiles) issueGh(tile + (int)gridDim.x * NW);
+    barWait(inBar, k & 1);
+    {
+      float o[32];
+      wgFence();
+      chain4(o, dxa, desc(su(sWo)));
+      wgCommit();
+      wgWait0();
+      fenceF(o);
+#pragma unroll
+      for (int nb = 0; nb < 8; ++nb) {
+        const uint32_t trow = 16 * wiw + g;
+        float2* r0 = reinterpret_cast<float2*>(sM + (nb >> 2) * 8192 + swz(trow, (uint32_t)((nb & 3) * 32 + 8 * q)));
+        float2* r1 = r0 + 8 * 128 / 8;
+        const float2 x0 = *r0, x1 = *r1;
+        *r0 = make_float2(x0.x + o[4 * nb],     x0.y + o[4 * nb + 1]);
+        *r1 = make_float2(x1.x + o[4 * nb + 2], x1.y + o[4 * nb + 3]);
+      }
+    }
+    barSync(1 + cw);
+    // the transition's LayerNorm off the summed rows (trans64_90K's, its rows from shared memory)
+    {
+      const float4 gm0 = *reinterpret_cast<const float4*>(sG + 8 * l8);
+      const float4 gm1 = *reinterpret_cast<const float4*>(sG + 8 * l8 + 4);
+      const float4 bt0 = *reinterpret_cast<const float4*>(sB + 8 * l8);
+      const float4 bt1 = *reinterpret_cast<const float4*>(sB + 8 * l8 + 4);
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const uint32_t trow = 16 * wiw + 4 * u + r4;
+        const uint32_t sl = (uint32_t)(l8 >> 2), cb = (uint32_t)((l8 & 3) * 32);
+        const float4 a0 = *reinterpret_cast<const float4*>(sM + sl * 8192 + swz(trow, cb));
+        const float4 a1 = *reinterpret_cast<const float4*>(sM + sl * 8192 + swz(trow, cb + 16u));
+        const float v[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        float s = 0.f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) { s += v[e]; }
+#pragma unroll
+        for (int o = 4; o; o >>= 1) { s += __shfl_xor_sync(0xffffffffu, s, o); }
+        const float mean = s * (1.f / C64);
+        float ss = 0.f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; ss = fmaf(d, d, ss); }
+#pragma unroll
+        for (int o = 4; o; o >>= 1) { ss += __shfl_xor_sync(0xffffffffu, ss, o); }
+        const float r = rsqrtf(ss * (1.f / C64) + p.eps);
+        uint4 hq;
+        hq.x = packH(fmaf((v[0] - mean) * r, gm0.x, bt0.x), fmaf((v[1] - mean) * r, gm0.y, bt0.y));
+        hq.y = packH(fmaf((v[2] - mean) * r, gm0.z, bt0.z), fmaf((v[3] - mean) * r, gm0.w, bt0.w));
+        hq.z = packH(fmaf((v[4] - mean) * r, gm1.x, bt1.x), fmaf((v[5] - mean) * r, gm1.y, bt1.y));
+        hq.w = packH(fmaf((v[6] - mean) * r, gm1.z, bt1.z), fmaf((v[7] - mean) * r, gm1.w, bt1.w));
+        *reinterpret_cast<uint4*>(sX + swz(trow, (uint32_t)(l8 * 16))) = hq;
+      }
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    barSync(1 + cw);
+    float out[32], a[32], b[32];
+#pragma unroll
+    for (int e = 0; e < 32; ++e) { out[e] = 0.f; }
+    fenceF(out);
+#pragma unroll 1
+    for (int j = 0; j < NHC64; ++j) {
+      wgFence();
+      chain4(a, dxa, desc(sW1au + (uint32_t)(j * 8192)));
+      wgCommit();
+      wgFence();
+      chain4(b, dxa, desc(sW1bu + (uint32_t)(j * 8192)));
+      wgCommit();
+      wgWait1();
+      fenceF(a);
+#pragma unroll
+      for (int e = 0; e < 32; ++e) { a[e] = silu(a[e]); }
+      wgWait0();
+      fenceF(b);
+      uint32_t hf[4][4];
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const int c0 = 2 * s, c1 = 2 * s + 1;
+        hf[s][0] = packH(a[4 * c0 + 0] * b[4 * c0 + 0], a[4 * c0 + 1] * b[4 * c0 + 1]);
+        hf[s][1] = packH(a[4 * c0 + 2] * b[4 * c0 + 2], a[4 * c0 + 3] * b[4 * c0 + 3]);
+        hf[s][2] = packH(a[4 * c1 + 0] * b[4 * c1 + 0], a[4 * c1 + 1] * b[4 * c1 + 1]);
+        hf[s][3] = packH(a[4 * c1 + 2] * b[4 * c1 + 2], a[4 * c1 + 3] * b[4 * c1 + 3]);
+      }
+      wgFence();
+      {
+        const uint64_t d3 = desc(sW2u + (uint32_t)(j * 8192));
+        const uint32_t lo = (uint32_t)d3, hi = (uint32_t)(d3 >> 32);
+        mmaRS64<0>(out, hf[0], lo, hi); mmaRS64<32>(out, hf[1], lo, hi);
+        mmaRS64<64>(out, hf[2], lo, hi); mmaRS64<96>(out, hf[3], lo, hi);
+      }
+      wgCommit();
+#pragma unroll
+      for (int s = 0; s < 4; ++s) { fenceR4(hf[s]); }
+    }
+    wgWait0();
+    fenceF(out);
+#pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+      const uint32_t trow = 16 * wiw + g;
+      float2* r0 = reinterpret_cast<float2*>(sM + (nb >> 2) * 8192 + swz(trow, (uint32_t)((nb & 3) * 32 + 8 * q)));
+      float2* r1 = r0 + 8 * 128 / 8;
+      const float2 x0 = *r0, x1 = *r1;
+      *r0 = make_float2(x0.x + out[4 * nb],     x0.y + out[4 * nb + 1]);
+      *r1 = make_float2(x1.x + out[4 * nb + 2], x1.y + out[4 * nb + 3]);
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    barSync(1 + cw);
+    if (issuer) {
+#pragma unroll
+      for (int sl = 0; sl < 2; ++sl) {
+        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                     :: "l"(&p.mm), "r"(su(sM) + (uint32_t)(sl * 8192)), "r"(32 * sl), "r"(i), "r"(s0) : "memory");
+      }
+      asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+    }
+  }
+  if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+#endif
+}
+// msa (f32 [S][n][64]) += oh sigmoid(gate) Wout, then the MSA transition on it - in place, one kernel. False where it does not run.
+inline bool runMsaOutTrans64(const half* oh, const half* gate, const half* Wout, float* msa, int S, int n,
+                             const float* lnScale, const float* lnOffset, const half* W1, const half* W2) {
+  static const bool hopper = hopperKernels();
+  static const int env = getenv("AF3_MSA_OT") ? atoi(getenv("AF3_MSA_OT")) : 3;
+  if (!hopper || !env || (getenv("AF3_TR90F32") && !atoi(getenv("AF3_TR90F32"))) || S < 64 || ((uintptr_t)msa & 15) || ((uintptr_t)oh & 15) || ((uintptr_t)gate & 15)) return false;
+  MotP p;
+  p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W1, C64, 2 * I64), { (uint64_t)C64, (uint64_t)2 * I64, 1 },
+                    { (uint64_t)C64 * 2, (uint64_t)2 * I64 * C64 * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W2, I64, C64), { (uint64_t)I64, (uint64_t)C64, 1 },
+                    { (uint64_t)I64 * 2, (uint64_t)C64 * I64 * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C64, C64), { (uint64_t)C64, (uint64_t)C64, 1 },
+                    { (uint64_t)C64 * 2, (uint64_t)C64 * C64 * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mm = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT32, msa, { (uint64_t)C64, (uint64_t)n, (uint64_t)S },
+                    { (uint64_t)C64 * 4, (uint64_t)n * C64 * 4 }, { 32, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gate, { (uint64_t)C64, (uint64_t)n, (uint64_t)S },
+                    { (uint64_t)C64 * 2, (uint64_t)n * C64 * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mh = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, oh, { 8, (uint64_t)S, (uint64_t)8 * n },
+                    { 16, (uint64_t)S * 16 }, { 8, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.oh = oh; p.S = S;
+  p.gamma = lnScale; p.beta = lnOffset; p.n = n; p.nsb = (S + 63) / 64; p.tiles = n * p.nsb; p.eps = 1e-5f;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (env == 3) {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed(msaOutTrans64K<3>, (size_t)MOT_SMEM<3>, "tr90::msaOutTrans64K<3>"); attr = true; }
+    pdlLaunch(msaOutTrans64K<3>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)MOT_SMEM<3>, p);
+  } else {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed(msaOutTrans64K<2>, (size_t)MOT_SMEM<2>, "tr90::msaOutTrans64K<2>"); attr = true; }
+    pdlLaunch(msaOutTrans64K<2>, dim3((unsigned)std::min((p.tiles + 1) / 2, sms)), dim3(256), (size_t)MOT_SMEM<2>, p);
+  }
+  return true;
+}
+
 inline bool f32On() {
   static const bool on = [] { const char* e = getenv("AF3_TR90F32"); return !e || atoi(e) != 0; }();
   return on;

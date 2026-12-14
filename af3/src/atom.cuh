@@ -1312,6 +1312,72 @@ __global__ void atomLogitsLayoutK(const float* __restrict__ flat, float* __restr
 // aggregateK over convert(q2t, ...)'s output, without materialising it: the same sum in the same
 // order (a query the gather masks reads as 0, which the ReLU keeps 0)
 // act[q] = qStart[q] + qMask[q] * ((positions gathered to q) Wp + (chiralGrads gathered to q) Wc), Wp/Wc (3, C)
+// Sample-swizzled 2D PDL fast path for AF3 encoderStart (C=128, !RAW, xq/xk pre-norm, !chained, !chiral):
+// grid=(NS, (q1+7)/8) puts all NS samples of the same 8 atoms on adjacent CTAs for 5x L2 sharing of qStart/s1/h1/s2/h2/Wp,
+// preloads all step-invariant inputs before PDL_WAIT(), fires PDL_TRIGGER() for downstream atomQkv90LnTK TMA weight loads,
+// and uses 1-pass LayerNorm with zero integer division/modulo.
+template <class TO>
+__global__ void __launch_bounds__(256, 4)
+encoderStart2DK(const float* __restrict__ qStart, const float* __restrict__ pos,
+                const int* __restrict__ idx, const float* __restrict__ gmask, const float* __restrict__ Wp,
+                const float* __restrict__ qMask, float* __restrict__ act, size_t q1, size_t atoms,
+                const float* __restrict__ s1, const float* __restrict__ h1,
+                const float* __restrict__ s2, const float* __restrict__ h2,
+                TO* __restrict__ xq, TO* __restrict__ xk) {
+  const size_t k = (size_t)blockIdx.x;
+  const size_t gq = (size_t)blockIdx.y * 8 + (size_t)(threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31, c = lane << 2;
+  const bool ok = gq < q1;
+  float gm = 0.f, qm = 0.f;
+  int atomIdx = 0;
+  float4 wp0 = make_float4(0.f, 0.f, 0.f, 0.f), wp1 = wp0, wp2 = wp0;
+  float4 qs = wp0, a = wp0, b = wp0, c2 = wp0, d = wp0;
+  if (ok) {
+    gm = __ldg(gmask + gq);
+    if (gm != 0.f) {
+      atomIdx = __ldg(idx + gq);
+      wp0 = __ldg(reinterpret_cast<const float4*>(Wp + c));
+      wp1 = __ldg(reinterpret_cast<const float4*>(Wp + 128 + c));
+      wp2 = __ldg(reinterpret_cast<const float4*>(Wp + 256 + c));
+    }
+    const size_t kb = gq * 128 + c;
+    qs = __ldg(reinterpret_cast<const float4*>(qStart + kb));
+    qm = __ldg(qMask + gq);
+    a  = __ldg(reinterpret_cast<const float4*>(s1 + kb));
+    b  = __ldg(reinterpret_cast<const float4*>(h1 + kb));
+    c2 = __ldg(reinterpret_cast<const float4*>(s2 + kb));
+    d  = __ldg(reinterpret_cast<const float4*>(h2 + kb));
+  }
+  PDL_WAIT();
+  PDL_TRIGGER();
+  if (!ok) return;
+  float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+  if (gm != 0.f) {
+    const float* p = pos + ((size_t)atomIdx + k * atoms) * 3;
+    const float p0 = __ldg(p), p1 = __ldg(p + 1), p2 = __ldg(p + 2);
+    v.x = fmaf(p0, wp0.x, fmaf(p1, wp1.x, p2 * wp2.x));
+    v.y = fmaf(p0, wp0.y, fmaf(p1, wp1.y, p2 * wp2.y));
+    v.z = fmaf(p0, wp0.z, fmaf(p1, wp1.z, p2 * wp2.z));
+    v.w = fmaf(p0, wp0.w, fmaf(p1, wp1.w, p2 * wp2.w));
+  }
+  const float4 act4 = make_float4(fmaf(v.x, qm, qs.x), fmaf(v.y, qm, qs.y), fmaf(v.z, qm, qs.z), fmaf(v.w, qm, qs.w));
+  const size_t outOff = (k * q1 + gq) * 128 + c;
+  *reinterpret_cast<float4*>(act + outOff) = act4;
+  float sum = (act4.x + act4.y) + (act4.z + act4.w);
+  float ss  = fmaf(act4.x, act4.x, fmaf(act4.y, act4.y, fmaf(act4.z, act4.z, act4.w * act4.w)));
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    ss  += __shfl_xor_sync(0xffffffffu, ss,  o);
+  }
+  const float mean = sum * (1.f / 128.f);
+  const float inv = rsqrtf(fmaxf(fmaf(-mean, mean, ss * (1.f / 128.f)), 0.f) + 1e-5f);
+  const float mi = -mean * inv;
+  const float n0 = fmaf(act4.x, inv, mi), n1 = fmaf(act4.y, inv, mi), n2 = fmaf(act4.z, inv, mi), n3 = fmaf(act4.w, inv, mi);
+  store4(xq + outOff, fmaf(a.x, n0, b.x),  fmaf(a.y, n1, b.y),  fmaf(a.z, n2, b.z),  fmaf(a.w, n3, b.w));
+  store4(xk + outOff, fmaf(c2.x, n0, d.x), fmaf(c2.y, n1, d.y), fmaf(c2.z, n2, d.z), fmaf(c2.w, n3, d.w));
+}
+
 template <class TO = float, bool RAW = false>
 __global__ void encoderStartK(const float* __restrict__ qStart, const float* __restrict__ pos,
               const int* __restrict__ idx, const float* __restrict__ gmask, const float* __restrict__ Wp,
@@ -1418,6 +1484,7 @@ __global__ void halveRowsK(const float* __restrict__ x, half* __restrict__ y, si
   reinterpret_cast<uint2*>(y)[t] = o;
 }
 // Warp-0 active-atom SMEM pack + 96-thread uint4 (8-half) gather: skips ~16/24 empty padding atoms per token.
+// Preloads step-invariant active atom index table and snProj before PDL_WAIT().
 __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int* __restrict__ idx,
                   const float* __restrict__ gmask, const float* __restrict__ atomMask,
                   float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj) {
@@ -1437,9 +1504,16 @@ __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int
     if (act) sIdx[__popc(bm & ((1u << c8) - 1u))] = __ldg(idx + g0 + c8);
     if (c8 == 0u) { sN = __popc(bm); sCnt = cnt; }
   }
+  float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), a1 = a0;
+  if (snProj) {
+    const float4* sp = reinterpret_cast<const float4*>(snProj) + (size_t)tok * (cp8 << 1) + (c8 << 1);
+    a0 = __ldg(sp); a1 = __ldg(sp + 1);
+  }
   __syncthreads();
   const int nAct = sN;
   const float count = sCnt;
+  PDL_WAIT();
+  PDL_TRIGGER();
   float4 sum0 = make_float4(0.f, 0.f, 0.f, 0.f), sum1 = make_float4(0.f, 0.f, 0.f, 0.f);
   const uint4* proj8 = reinterpret_cast<const uint4*>(projected) + (size_t)k * q1 * cp8 + c8;
   for (int a = 0; a < nAct; ++a) {
@@ -1454,8 +1528,6 @@ __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int
   float4 r0 = count > 0.f ? make_float4(sum0.x / count, sum0.y / count, sum0.z / count, sum0.w / count) : make_float4(0.f, 0.f, 0.f, 0.f);
   float4 r1 = count > 0.f ? make_float4(sum1.x / count, sum1.y / count, sum1.z / count, sum1.w / count) : make_float4(0.f, 0.f, 0.f, 0.f);
   if (snProj) {
-    const float4* sp = reinterpret_cast<const float4*>(snProj) + (size_t)tok * (cp8 << 1) + (c8 << 1);
-    const float4 a0 = __ldg(sp), a1 = __ldg(sp + 1);
     r0.x += a0.x; r0.y += a0.y; r0.z += a0.z; r0.w += a0.w;
     r1.x += a1.x; r1.y += a1.y; r1.z += a1.z; r1.w += a1.w;
   }
@@ -1896,7 +1968,12 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
           tn = scratch<T>("ab.tn", qRows * C) + r0 * C;
         }
       }
-      if (ADA_RAW)
+      static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
+      if (diffBndOn && !ADA_RAW && C == 128 && xq && !chained && !tn && !chiral && !part && R == (size_t)NS * q1) {
+        pdlLaunch(encoderStart2DK<T>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
+          o.qStart, atomPositions, t2q.idx, t2q.mask, W(E + ".atomPositionsToFeatures"), o.qMask,
+          act, q1, atoms, s1, h1, s2, h2, xq, xk);
+      } else if (ADA_RAW)
         encoderStartK<T, true><<<blocks((C & 3) == 0 ? (R * (C >> 2)) : (R * C)), 256, 0, STREAM>>>(
           o.qStart + r0 * C, atomPositions, t2q.idx + r0, t2q.mask + r0,
           W(E + ".atomPositionsToFeatures"), o.qMask + r0, act + r0 * C, R, C, q1, atoms,
@@ -1943,9 +2020,15 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     const size_t rows = (size_t)sh.tokens * NS;
     o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
     static const bool stepFuse = !(getenv("AF3_STEP_FUSE") && !atoi(getenv("AF3_STEP_FUSE")));
+    static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
     if (stepFuse && (o.perToken & 7) == 0 && sh.dense <= 32 && (o.perToken >> 3) >= 32 && (o.perToken >> 3) <= 1024) {
-      aggregateGatherHK8<<<(unsigned)rows, (unsigned)(o.perToken >> 3), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-        Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+      if (diffBndOn) {
+        pdlLaunch(aggregateGatherHK8, dim3((unsigned)rows), dim3((unsigned)(o.perToken >> 3)), 0, projected, q2t.idx, q2t.mask,
+          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+      } else {
+        aggregateGatherHK8<<<(unsigned)rows, (unsigned)(o.perToken >> 3), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
+          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+      }
     } else {
       aggregateGatherHK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
         Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);

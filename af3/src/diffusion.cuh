@@ -656,7 +656,7 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
         if ((threadIdx.x & 31) == 0) rmx3[threadIdx.x >> 5] = mx;
         __syncthreads();
         const float rowMax = fmaxf(fmaxf(rmx3[0], rmx3[1]), rmx3[2]);
-        const float sc = (rowMax > 1e-6f) ? (432.f / rowMax) : 1.f;
+        const float sc = (rowMax > 1e-6f) ? (416.f / rowMax) : 1.f;
         if (threadIdx.x == 0) dualSc[r] = 1.f / sc;
         auto q2d = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * sc, b * sc)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
         const uint32_t lo = q2d(y0, y1) | (q2d(y2v, y3) << 16);
@@ -802,7 +802,7 @@ __global__ void __launch_bounds__(256)
 preCondQuant8K(const float* __restrict__ in, uint8_t* __restrict__ out8,
                const uint32_t* __restrict__ dMaxBits, float* __restrict__ dInvScale, size_t elems4) {
   const float mx = __uint_as_float(*dMaxBits);
-  const float sc = mx > 0.f ? (432.f / mx) : 1.f;
+  const float sc = mx > 0.f ? (416.f / mx) : 1.f;
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i == 0) *dInvScale = 1.f / sc;
   if (i >= elems4) return;
@@ -913,7 +913,7 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
     if (!lane) rmx[warp] = mx;
     __syncthreads();
     const float rowMax = fmaxf(fmaxf(rmx[0], rmx[1]), rmx[2]);
-    const float sc = (rowMax > 1e-6f) ? (432.f / rowMax) : 1.f;
+    const float sc = (rowMax > 1e-6f) ? (416.f / rowMax) : 1.f;
     if (threadIdx.x == 0) dualSc[blockIdx.x * (size_t)period + token] = 1.f / sc;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -2345,6 +2345,62 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
 
 // act[q] = (t2q.mask[q] ? proj[token of t2q.idx[q]] : 0) + skip[q], times the query's mask - what
 // broadcastTokensK, convert(t2q, ...) and addSkipMaskK computed in three passes
+// Sample-swizzled 2D PDL fast path for AF3 broadcastSkip (C=128, !RAW, xq/xk pre-norm, !chained):
+// grid=(NS, (q1+7)/8) shares s1/h1/s2/h2/idx/gmask/qMask across all NS samples in L2, preloads step-invariant inputs +
+// encoder skip before PDL_WAIT(), fires PDL_TRIGGER() for downstream atomQkv90LnTK TMA weight loads, and uses 1-pass LN.
+template <class TO>
+__global__ void __launch_bounds__(256, 6)
+broadcastSkip2DK(const float* __restrict__ proj, const int* __restrict__ idx, const float* __restrict__ gmask,
+                 const float* __restrict__ skip, const float* __restrict__ qMask, float* __restrict__ act,
+                 size_t q1, int tokens, int dense,
+                 const float* __restrict__ s1, const float* __restrict__ h1,
+                 const float* __restrict__ s2, const float* __restrict__ h2,
+                 TO* __restrict__ xq, TO* __restrict__ xk) {
+  const size_t k = (size_t)blockIdx.x;
+  const size_t gq = (size_t)blockIdx.y * 8 + (size_t)(threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31, c = lane << 2;
+  const bool ok = gq < q1;
+  float gm = 0.f, qm = 0.f;
+  unsigned tok = 0u;
+  float4 sk = make_float4(0.f, 0.f, 0.f, 0.f), a = sk, b = sk, c2 = sk, d = sk;
+  const size_t outOff = (k * q1 + gq) * 128 + c;
+  if (ok) {
+    gm = __ldg(gmask + gq);
+    if (gm != 0.f) {
+      const unsigned raw = (unsigned)__ldg(idx + gq);
+      tok = dense == 24 ? (raw / 24u) : (raw / (unsigned)dense);
+    }
+    sk = __ldg(reinterpret_cast<const float4*>(skip + outOff));
+    qm = __ldg(qMask + gq);
+    const size_t kb = gq * 128 + c;
+    a  = __ldg(reinterpret_cast<const float4*>(s1 + kb));
+    b  = __ldg(reinterpret_cast<const float4*>(h1 + kb));
+    c2 = __ldg(reinterpret_cast<const float4*>(s2 + kb));
+    d  = __ldg(reinterpret_cast<const float4*>(h2 + kb));
+  }
+  PDL_WAIT();
+  PDL_TRIGGER();
+  if (!ok) return;
+  const float4 v = (gm != 0.f)
+      ? __ldg(reinterpret_cast<const float4*>(proj + ((size_t)tok + k * (size_t)tokens) * 128 + c))
+      : make_float4(0.f, 0.f, 0.f, 0.f);
+  const float4 act4 = make_float4((v.x + sk.x) * qm, (v.y + sk.y) * qm, (v.z + sk.z) * qm, (v.w + sk.w) * qm);
+  *reinterpret_cast<float4*>(act + outOff) = act4;
+  float sum = (act4.x + act4.y) + (act4.z + act4.w);
+  float ss  = fmaf(act4.x, act4.x, fmaf(act4.y, act4.y, fmaf(act4.z, act4.z, act4.w * act4.w)));
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    ss  += __shfl_xor_sync(0xffffffffu, ss,  o);
+  }
+  const float mean = sum * (1.f / 128.f);
+  const float inv = rsqrtf(fmaxf(fmaf(-mean, mean, ss * (1.f / 128.f)), 0.f) + 1e-5f);
+  const float mi = -mean * inv;
+  const float n0 = fmaf(act4.x, inv, mi), n1 = fmaf(act4.y, inv, mi), n2 = fmaf(act4.z, inv, mi), n3 = fmaf(act4.w, inv, mi);
+  store4(xq + outOff, fmaf(a.x, n0, b.x),  fmaf(a.y, n1, b.y),  fmaf(a.z, n2, b.z),  fmaf(a.w, n3, b.w));
+  store4(xk + outOff, fmaf(c2.x, n0, d.x), fmaf(c2.y, n1, d.y), fmaf(c2.z, n2, d.z), fmaf(c2.w, n3, d.w));
+}
+
 template <class TO = float, bool RAW = false>
 __global__ void broadcastSkipK(const float* __restrict__ proj, const int* __restrict__ idx, const float* __restrict__ gmask,
                                const float* __restrict__ skip, const float* __restrict__ qMask, float* __restrict__ act,
@@ -2505,6 +2561,15 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
 // augmentAndPreCopyStepK and fuse convertK + denoiseOutK into multi-CTA eulerConvertDenoiseStepK.
 inline LF_TLS float* DN_SCALED_GIVEN = nullptr;
 inline LF_TLS bool DEC_RAW_UPD = false;
+struct DecFuseLnInfo {
+  bool request = false;
+  bool fused = false;
+  const float* qMask = nullptr;
+  const float* lnScale = nullptr;
+  const float* lnOffset = nullptr;
+  const float* Wp = nullptr;
+};
+inline LF_TLS DecFuseLnInfo DEC_FUSE_LN{};
 
 inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const DecoderCache& d, const half* tokenActH = nullptr) {
   const std::string Dd = "diffusion.decoder";
@@ -2542,7 +2607,11 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
         tn = scratch<T>("ab.tn", qRows * C) + r0 * C;
       }
     }
-    if (ADA_RAW)
+    static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
+    if (diffBndOn && !ADA_RAW && C == 128 && xq && !chained && !tn && !part && R == (size_t)NS * q1) {
+      pdlLaunch(broadcastSkip2DK<T>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
+        proj, t2q.idx, t2q.mask, enc.skip, enc.qMask, act, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk);
+    } else if (ADA_RAW)
       broadcastSkipK<T, true><<<blocks((C & 3) == 0 ? (R * (C >> 2)) : (R * C)), 256, 0, STREAM>>>(
         proj, t2q.idx + r0, t2q.mask + r0, enc.skip + r0 * C, enc.qMask + r0,
         act + r0 * C, R, C, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk, chained, s3, h3, tn);
@@ -2565,8 +2634,16 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
                         maskPerBlock ? enc.qMask : nullptr, &folded);
     prevFolded = folded;
   }
-  float* upd = scratch<float>("dec.upd", qRows * 3);
   if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }
+  if (DEC_RAW_UPD && DEC_FUSE_LN.request && ATOM_HALF && C == 128 && !part && !st.noResidual && prevFolded) {
+    DEC_FUSE_LN.fused = true;
+    DEC_FUSE_LN.qMask = enc.qMask;
+    DEC_FUSE_LN.lnScale = W(Dd + ".atomFeaturesLayerNormScale");
+    DEC_FUSE_LN.lnOffset = Wopt(Dd + ".atomFeaturesLayerNormOffset");
+    DEC_FUSE_LN.Wp = W(Dd + ".atomFeaturesToPositionUpdate");
+    return act;
+  }
+  float* upd = scratch<float>("dec.upd", qRows * 3);
   const bool hasTr2Last = !d.blocks.empty() && hasW(Dd + ".blocks." + std::to_string(d.blocks.size() - 1) + ".Transition2");
   const float* prevGate = (d.blocks.empty() || prevFolded) ? nullptr : d.blocks.back().tg + r0 * C;
   const float* prevAttGate = (!d.blocks.empty() && st.noResidual) ? d.blocks.back().zg + r0 * C : nullptr;

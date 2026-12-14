@@ -239,6 +239,7 @@ struct RBLay {
   static constexpr int QSTR = (GATED || (!K8 && !NO_GATE)) ? (Q_B + G_B) : Q_B;
   static constexpr int QGB = R * QSTR;
   static constexpr bool HALF_Y = (LONG_BIAS && !K8) || (D == 64 && R == 4 && MIXED && !RB && YB == 2) || (D == 64 && R == 4 && !K8 && NST >= 3);
+  static constexpr bool ZERO_Y = (YB == 2 && (D == 32 || D == 64));
   static constexpr bool MIXED_S2 = (MIXED && !RB && D == 64 && !K8);
   static constexpr int QSLOTS = ((MIXED && (BT == 22 || (!RB && D == 64))) || LONG_BIAS || KEEP_KV || ((RB || TQ >= 3) && !K8) || (D == 64 && R == 4 && (!K8 || NST >= 4))) ? 1 : 2;
   // Paired queries use two K/V rows and two bias planes. A singleton uses four rows and one plane (H100A 0a86c84).
@@ -250,7 +251,7 @@ struct RBLay {
   static constexpr int O_ONES = MIXED ? MIXED_RING : NST * STG + (KEEP_KV ? BT * KV_ROW : 0);
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
-  static constexpr int O_BIASR = O_YS + R * BQ * D * (HALF_Y ? (YB / 2) : YB);
+  static constexpr int O_BIASR = O_YS + (ZERO_Y ? 0 : R * BQ * D * (HALF_Y ? (YB / 2) : YB));
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8;
@@ -866,7 +867,63 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
     // o / l under the gate, staged in the warp's slice and stored as whole 16-byte pieces
     const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[0];
     const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[2];
-    if constexpr (L::HALF_Y) {
+    if constexpr (L::ZERO_Y) {
+      // Zero-SMEM 4-shuffle register-to-global transpose (100% bit-exact, 0 SMEM, 0 __syncwarp, unlocks NST=4 for 522 16-bit!).
+      auto cv = [](float x, float y) -> uint32_t {
+        if constexpr (std::is_same_v<OT, half>) {
+          const half2 h = __floats2half2_rn(x, y);
+          return *reinterpret_cast<const uint32_t*>(&h);
+        } else {
+          const __nv_bfloat162 b = __floats2bfloat162_rn(x, y);
+          return *reinterpret_cast<const uint32_t*>(&b);
+        }
+      };
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const float inv = side ? inv1 : inv0;
+        const int i = q0 + warp * 16 + side * 8 + g;
+#pragma unroll
+        for (int blk = 0; blk < D / 32; ++blk) {
+          uint32_t r[4];
+#pragma unroll
+          for (int e4 = 0; e4 < 4; ++e4) {
+            const int et = blk * 4 + e4;
+            const int pos = 4 * et + 2 * side;
+            if constexpr ((K8 && !GATED) || NO_GATE) {
+              r[e4] = cv(o[pos] * inv, o[pos + 1] * inv);
+            } else if constexpr (PACK_G8) {
+              auto e4toF2 = [](uint32_t u16) -> float2 {
+                uint32_t h2;
+                asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
+                return __half22float2(asH2(h2));
+              };
+              auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
+              const float2 gv = e4toF2(side ? (ga[et] >> 16) : (ga[et] & 0xFFFFu));
+              r[e4] = cv(o[pos] * inv * sg16(gv.x), o[pos + 1] * inv * sg16(gv.y));
+            } else {
+              auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+              if (!GATED && p.noGate) {
+                r[e4] = cv(o[pos] * inv, o[pos + 1] * inv);
+              } else {
+                const float2 gv = __half22float2(asH2(side ? gb[et] : ga[et]));
+                r[e4] = cv(o[pos] * inv * sg(gv.x), o[pos + 1] * inv * sg(gv.y));
+              }
+            }
+          }
+          const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
+          const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
+          const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
+          const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
+          const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
+          const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
+          if (live && i < n) {
+            const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+            *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * D + blk * 32 + tig * 8) = out4;
+          }
+        }
+      }
+    } else if constexpr (L::HALF_Y) {
       // Stage eight rows per warp at a time, halving O_YS SMEM (LONG_BIAS 16-bit and D=64 R=4 16-bit/half-out).
       constexpr int ELEMS16 = 16 / (int)sizeof(OT);
       constexpr int PIECES = D / ELEMS16;
@@ -1000,7 +1057,7 @@ template <bool GATED, int LAST>
 inline void streamRows8(const Params& p, int sms) {
   constexpr int stages = GATED ? 4 : 5;
   using OT = std::conditional_t<GATED, uint8_t, half>;
-  using Layout = RBLay<4, stages, 32, true, false, true, false, GATED>;
+  using Layout = RBLay<4, stages, 32, true, false, true, false, GATED, 8, 0, false, false, false, false, (int)sizeof(OT)>;
   static_assert(Layout::BYTES <= 232448, "flash90 streamRows8 smem");
   auto kernel = flash90K<4, stages, OT, 1, 32, true, false, true, false, false, GATED, LAST < BK, 8, false, 0, LAST>;
   static LF_TLS bool ready = false;
@@ -1604,7 +1661,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
       if (rb && n <= 512) {
         auto residentG8 = [&](auto paired, unsigned blocks) {
           constexpr bool two = decltype(paired)::value;
-          using Layout = RBLay<4, 4, 32, true, two, true, true, true>;
+          using Layout = RBLay<4, 4, 32, true, two, true, true, true, 8, 0, false, false, false, false, 1>;
           auto launch = [&](auto shortKeys) {
             constexpr bool tail = decltype(shortKeys)::value;
             auto kernel = flash90K<4, 4, uint8_t, 1, 32, true, two, true, true, !two, true, tail>;
@@ -1628,7 +1685,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
       if (rb && rbLongG && n > 512 && n <= 13 * BK) {
         const int g1 = std::min(heads * rg4, sms / qt1);
         if (g1 >= heads && heads * rg4 >= g1) {
-          using LL = RBLay<4, 3, 32, true, false, true, true, true, 13>;
+          using LL = RBLay<4, 3, 32, true, false, true, true, true, 13, 0, false, false, false, false, 1>;
           static_assert(LL::BYTES <= 232448, "flash90 RB long gated smem");
           auto launch = [&](auto shortKeys) {
             constexpr bool tail = decltype(shortKeys)::value;
@@ -1646,7 +1703,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
         continue;
       }
       p.items = qtp * rg2 * heads;
-      using LGS = RBLay<4, 4, 32, true, true, true, false, true>;
+      using LGS = RBLay<4, 4, 32, true, true, true, false, true, 8, 0, false, false, false, false, 1>;
       auto launchS = [&](auto shortKeys) {
         constexpr bool tail = decltype(shortKeys)::value;
         auto kernel = flash90K<4, 4, uint8_t, 1, 32, true, true, true, false, false, true, tail, 8, true>;
@@ -1666,7 +1723,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
         const bool use3Q = (qt1 % 3 == 0) || (qt1 == 5) || (qt1 == 8);
         if (use3Q) {
           p.items = ((qt1 + 2) / 3) * (int)r * heads;
-          using L3 = RBLay<3, 4, 64, true, true, true, false, true, 8, 3>;
+          using L3 = RBLay<3, 4, 64, true, true, true, false, true, 8, 3, false, false, false, false, 1>;
           static_assert(L3::BYTES <= 232448, "flash90 D=64 FP8 3Q smem");
           auto launch = [&](auto shortKeys) {
             constexpr bool tail = decltype(shortKeys)::value;
@@ -1678,7 +1735,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
           if (useShort) launch(std::true_type{}); else launch(std::false_type{});
         } else {
           p.items = ((qt1 + 1) / 2) * rg2 * heads;
-          using L2 = RBLay<4, 3, 64, true, true, true, false, true, 8, 2>;
+          using L2 = RBLay<4, 3, 64, true, true, true, false, true, 8, 2, false, false, false, false, 1>;
           static_assert(L2::BYTES <= 232448, "flash90 D=64 FP8 2x2 smem");
           auto launch = [&](auto shortKeys) {
             constexpr bool tail = decltype(shortKeys)::value;
@@ -1694,7 +1751,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
       if (rb && n <= 512) {
         const int g1 = std::min(heads * rg2, sms / qt1);
         if (g1 >= heads && heads * rg2 >= g1) {
-          using L64R = RBLay<2, 4, 64, true, false, true, true, true>;
+          using L64R = RBLay<2, 4, 64, true, false, true, true, true, 8, 0, false, false, false, false, 1>;
           auto launch = [&](auto shortKeys) {
             constexpr bool tail = decltype(shortKeys)::value;
             auto kernel = flash90K<2, 4, uint8_t, 1, 64, true, false, true, true, true, true, tail>;
@@ -1706,7 +1763,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
           continue;
         }
       }
-      using L64S = RBLay<2, 4, 64, true, false, true, false, true>;
+      using L64S = RBLay<2, 4, 64, true, false, true, false, true, 8, 0, false, false, false, false, 1>;
       auto launchS = [&](auto shortKeys) {
         constexpr bool tail = decltype(shortKeys)::value;
         auto kernel = flash90K<2, 4, uint8_t, 1, 64, true, false, true, false, false, true, tail>;

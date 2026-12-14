@@ -1452,7 +1452,7 @@ __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8
   }
 #pragma unroll
   for (int o = 16; o; o >>= 1) { rmax = fmaxf(rmax, __shfl_xor_sync(~0u, rmax, o)); }
-  const float sc = (rmax > 1e-6f) ? (432.f / rmax) : 1.f;
+  const float sc = (rmax > 1e-6f) ? (416.f / rmax) : 1.f;
   if (lane == 0) xSc[row] = 1.f / sc;
   uint16_t* op = reinterpret_cast<uint16_t*>(x8 + (size_t)row * K);
   for (int i = lane; i < pairs; i += 32) {
@@ -1476,7 +1476,7 @@ __global__ void packColW8K(const half* __restrict__ wKM, uint8_t* __restrict__ w
   }
 #pragma unroll
   for (int o = 16; o; o >>= 1) { wmax = fmaxf(wmax, __shfl_xor_sync(~0u, wmax, o)); }
-  const float sc = (wmax > 1e-6f) ? (432.f / wmax) : 1.f;
+  const float sc = (wmax > 1e-6f) ? (416.f / wmax) : 1.f;
   if (lane == 0) wSc[n] = 1.f / sc;
   uint16_t* op = reinterpret_cast<uint16_t*>(w8 + (size_t)n * K);
   for (int i = lane; i < pairs; i += 32) {
