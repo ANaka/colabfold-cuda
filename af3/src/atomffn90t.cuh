@@ -96,6 +96,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     return;
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
+  PDL_WAIT();       // (pdlLaunch: the producer's weight loads - constants - already under way)
+  PDL_TRIGGER();
   const int wg = wg_all - 1, cwarp = warp - 4, w4 = cwarp & 3;
   const int a0 = (int)blockIdx.x * NA;
   const uint32_t sX_u = su(sX);
@@ -337,6 +339,8 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
       tma3(st + 16384u, &p.tm_w, full + s, 64, 0, s);
     }
   }
+  PDL_WAIT();       // (pdlLaunch: the weight loads - constants - already under way)
+  PDL_TRIGGER();
   const int a0 = (int)blockIdx.x * NA;
   {
     const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);

@@ -1090,6 +1090,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   return true;
 }
 
+#include "goutggin90.cuh"
+
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, whole grid rows of at least 64 positions, enough of
 // them to fill the persistent blocks. (A tile's positions past the row's end are the next row's in `gathered` and outside the pair's
 // map: computed, never stored.)
@@ -1097,6 +1099,10 @@ inline bool run(bool pair16, const half* gathered, const half* Wout, const float
   static const bool hopper = hopperKernels();
   if (!hopper || !pair16 || n < 64 || q0 % n || rows % n || rows < (size_t)h90Min() * h90Min()) return false;
   if (fl90::GATE_OUT.att) {            // (the gathered rows came ungated: the gate is made here)
+    if (FUSE_GIN.want && runGateGin(gathered, Wout, ob, pair, n, q0, rows, tr)) {
+      fl90::GATE_OUT.out = true;
+      return true;
+    }
     if (FUSE_TRANS.want && runGateTrans(gathered, Wout, ob, pair, n, q0, rows, tr)) {
       fl90::GATE_OUT.out = true;
       return true;

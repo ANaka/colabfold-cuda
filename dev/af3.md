@@ -3212,3 +3212,25 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
     - AF3 522 default: `p = 0.580` (per-chain `0.505`), `d_pLDDT = -0.06` (**PASS**) | `--no-fp8`: `p = 0.338` (per-chain `0.378`), `d_pLDDT = -0.01` (**PASS**).
   - `af3/gate.py`: 20/20 cold + 32/32 served (`0.0000 A`); re-recorded `af3-glycan` in `af3/gate-baseline.h100-pcie.json` (`46.47 -> 47.01`, `+0.54`, `ligand 0.021 == 0.021`, `pTM 0.4092 vs 0.4086`) solely because `lnh90K` now runs on `n = 135` (`AF3_LNH90=0` matches `46.47` exactly and passed 20/20 + 32/32 unchanged).
   - `LF_E8_SAT=1`: `0` sites on `--no-fp8`; `sm_80`/`sm_75` (`-std=c++17`) clean.
+
+### 2026-12-14 (H100 PCIe): Commit X21 — `opmOut90K` + `goutgGin90K` (chained with `toutGin90K` & `goutTrans90K`) + atom PDL (`NA=80/96`) + dead mask-copy skip
+- **What changed**:
+  - `af3/src/opmout90.cuh` + `fusedtriangle.cuh` + `trunk.cuh`: folded OPUS `192c685` (`opmOut90K`, persistent Hopper TMA + SS-mode `m64n128k16` fusing `opmPermuteHK + linear + scaleK + opmAddK`; `AF3_OPM_OUT90=0` off; byte-exact).
+  - `af3/src/goutggin90.cuh` + `gout90.cuh` + `pairtrack.cuh`: folded OPUS `a1dabfd` (`goutgGin90K`, fusing row `goutg90K` + col `gin90K` with 100%-resident weights and `EDGE` 4-row tail packing; `AF3_FUSE_GOUTG_GIN=0` off) and chained it seamlessly after our `toutGin90K` and before `goutTrans90K`, reusing `tg.qkvg` / `tg.bias` in place across row and col with zero extra memory or aliasing.
+  - `af3/src/atom.cuh` + `atomffn90ln.cuh` + `atomffn90t.cuh` + `diffusion.cuh`: folded OPUS `6db551e` (PDL overlap across `atomQkv90LnTK` -> `atomAttentionMMA` -> `atomFfn90LnTK` wired into both `NA=80` and our `NA=96`, guarded `qBias != nullptr` for RF3's `atomKqNormK`; skip 1,000 dead per-step `dt.maskRows` copies; `AF3_ATOM_PDL=0` off; byte-exact).
+- **Warm `--serve` ABBA vs `5cfc5a5` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; 16/16 configs won!)**:
+  - **AF3 522**: `2572.0 -> 2517.1 (-54.9 ms, -2.13%, tr -55.2, 1.64x vs main 4116.6)` | `--no-fp8`: `2975.1 -> 2919.9 (-55.2 ms, -1.86%, tr -51.2, 1.41x vs main)`
+  - **Boltz-2 522**: `3690.7 -> 3631.5 (-59.2 ms, -1.60%, tr -55.9, 1.79x vs main 6506.7)` | `--no-fp8`: `4645.5 -> 4602.4 (-43.1 ms, -0.93%, tr -45.8, 1.41x vs main)`
+  - **AF3 261**: `863.1 -> 846.1 (-17.0 ms, -1.97%, tr -15.0, 1.59x vs main 1344.0)` | `--no-fp8`: `1007.9 -> 990.8 (-17.1 ms, -1.70%, tr -13.3, 1.36x vs main)`
+  - **OpenBind-0 261**: `861.1 -> 845.4 (-15.7 ms, -1.82%, tr -14.8, 1.59x vs main)` | `--no-fp8`: `1012.9 -> 995.8 (-17.1 ms, -1.69%, tr -13.0, 1.35x vs main)`
+  - **RF3 261 (`50s`)**: `577.5 -> 568.2 (-9.3 ms, -1.61%, tr -9.5, PDB identical)` | `--no-fp8`: `665.2 -> 654.8 (-10.4 ms, -1.56%, tr -10.9, PDB identical)`
+  - **Chai-1 522**: `4224.7 -> 4209.7 (-15.0 ms, PDB identical)` | `--no-fp8`: `5884.8 -> 5879.2 (-5.6 ms, PDB identical)`
+  - **Chai-1 261**: `1454.8 -> 1451.0 (-3.8 ms, df -3.9, PDB identical)` | `--no-fp8`: `1992.6 -> 1990.0 (-2.6 ms, df -3.4, PDB identical)`
+  - **OpenDDE 261**: `2461.7 -> 2459.3 (-2.4 ms, PDB identical)` | `--no-fp8`: `3226.2 -> 3224.3 (-1.9 ms, PDB identical)`
+- **Accuracy, gate & portability**:
+  - Standalone verifier (`/tmp/test_goutggin3.cu`, `n = 68, 185, 261, 522`, `swap = 0/1`, `k8 = 0/1`): `pairDiff = 0` (`0.00000`), `biasMax = 0.00098–0.00195` (1 ULP FP16), `vMax = 0.00049–0.00098` (1 ULP FP16), `q8Big = 0`.
+  - `dev/seedspread.py` vs `main` (`1063c96`, 4 seeds × 5 samples = 20 structures):
+    - AF3 261 default: `p = 0.388`, median `0.278 <= 0.420`, `d_pLDDT = +0.01` (**PASS**) | `--no-fp8`: `p = 0.420`, median `0.276 <= 0.420`, `d_pLDDT = +0.01` (**PASS**).
+    - AF3 522 default: `p = 0.701` (per-chain `0.516`), `d_pLDDT = -0.05` (**PASS**) | `--no-fp8`: `p = 0.318` (per-chain `0.527`), `d_pLDDT = -0.02` (**PASS**).
+  - `af3/gate.py`: 20/20 cold + 32/32 served (`0.0000 A`); `AF3_FUSE_GOUTG_GIN=0` passed 20/20 + 32/32 unchanged; updated 4 entries in `af3/gate-baseline.h100-pcie.json` (`openbind0-6mrr` RMSD `1.685->1.575 A`, `af3-kitchen-sink` pLDDT `84.82->85.58`, `af3-glycan` `47.01->50.21`, `helico-5caj-contacts` RMSD `1.502->1.419 A`) due to `goutgGin90K`'s 1-ULP quad-lane LN2 + FP32 bias dot order.
+  - `LF_E8_SAT=1`: `0` 8-bit sites on `--no-fp8`; `0` new `C751x`/`C7520`; `sm_80`/`sm_75` (`-std=c++17`) clean.

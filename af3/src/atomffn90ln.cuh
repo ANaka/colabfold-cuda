@@ -628,6 +628,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
   half*& pw = packed[wq];
+  const bool fresh = !pw;   // (packed just now: launched the ordinary way, the weight TMA must not run ahead of the pack)
   if (!pw) {
     pw = wpool<half>((size_t)4 * 128 * 128);
     packAtomQkv4WK<<<(unsigned)(((size_t)4 * 128 * 128 + 255) / 256), 256, 0, STREAM>>>(wq, wg, wk, wv, pw);
@@ -657,8 +658,10 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
           attrT = true;
         }
         const unsigned gridT = (unsigned)((A + NA - 1) / NA);
-        if (preNormed) atomQkv90LnTK<true, NA><<<gridT, 512, Q4LNT_SMEM_V<NA>, STREAM>>>(p);
-        else           atomQkv90LnTK<false, NA><<<gridT, 512, Q4LNT_SMEM_V<NA>, STREAM>>>(p);
+        static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
+        auto k = preNormed ? atomQkv90LnTK<true, NA> : atomQkv90LnTK<false, NA>;
+        if (pdl && !fresh) pdlLaunch(k, dim3(gridT), dim3(512), (size_t)Q4LNT_SMEM_V<NA>, p);
+        else k<<<gridT, 512, Q4LNT_SMEM_V<NA>, STREAM>>>(p);
       };
       if (na == 96) launchT(std::integral_constant<int, 96>{});
       else          launchT(std::integral_constant<int, 80>{});
@@ -699,6 +702,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   const int nChunks = H / 64;
   const bool hasTr2 = wtr2 != nullptr;
   auto& pk = packed[wup];
+  const bool fresh = !pk.up;
   if (!pk.up) {
     pk.hasTr2 = hasTr2;
     pk.up = wpool<half>((size_t)(2 * H + (hasTr2 ? 128 : 0)) * 128);
@@ -747,8 +751,11 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
           attrT = true;
         }
         const unsigned gridT = (unsigned)((A + NA - 1) / NA);
-        if (hasTr2) atomFfn90LnTK<true, NA><<<gridT, 384, L1::SMEM, STREAM>>>(p);
-        else        atomFfn90LnTK<false, NA><<<gridT, 384, L0::SMEM, STREAM>>>(p);
+        static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
+        auto k = hasTr2 ? atomFfn90LnTK<true, NA> : atomFfn90LnTK<false, NA>;
+        const size_t sm = hasTr2 ? L1::SMEM : L0::SMEM;
+        if (pdl && !fresh) pdlLaunch(k, dim3(gridT), dim3(384), sm, p);
+        else k<<<gridT, 384, sm, STREAM>>>(p);
       };
       if (na == 96) launchT(std::integral_constant<int, 96>{});
       else          launchT(std::integral_constant<int, 80>{});

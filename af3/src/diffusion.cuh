@@ -1575,7 +1575,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   if (DT_PHASE == 1) return;
   // the key mask once per sample (the flash kernel reads it per row of its batch)
   const float* maskRows = mask;
-  if (NS > 1) {
+  // (read only by the f16 flash path, and only when some token is masked: otherwise 5 copies a step never read)
+  if (NS > 1 && !(std::is_same_v<T, half> && MASK_ALL_ONES)) {
     float* mr = scratch<float>("dt.maskRows", rows);
     for (int k = 0; k < NS; ++k) CK(cudaMemcpyAsync(mr + (size_t)k * n, mask, n * 4, cudaMemcpyDeviceToDevice, STREAM));
     maskRows = mr;
