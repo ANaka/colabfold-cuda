@@ -2056,6 +2056,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
       size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
       R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+      // (H100A a19a7e2a, ported by opus: the row cap above was sized for standalone projections - at 783 tokens 669 rows,
+      // at 1,305 401 - and every Hopper fusion that hands one grid's projection to the next (goutgGin90's column input,
+      // GATE_OUT) needs the WHOLE grid in one chunk. Where memory allows and the old last chunk would still have run the
+      // Hopper forms, one chunk of all n rows. AF3_GRID_CHAIN=0: the cap as before)
+      static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
+      if (chain && !lean && !f8 && n <= 1400 && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
+        const size_t last = n % R ? n % R : R;
+        const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half);
+        if (last >= 64 && last * n >= (size_t)h90Min() * h90Min() && !outBias && !gateBias &&
+            lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered"}))
+          R = n;
+      }
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
