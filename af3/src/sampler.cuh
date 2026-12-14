@@ -574,7 +574,7 @@ eulerConvertDenoiseStepK(float* __restrict__ x, const float* __restrict__ noisy,
 }
 // Fused augmentNoiseK + stepPreCopyK (+ optional scalePositionsK) reading the current step index from device memory.
 __global__ void __launch_bounds__(256)
-augmentAndPreCopyStepK(float* __restrict__ x, float* __restrict__ noisy, const float* __restrict__ mask,
+augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, const float* __restrict__ mask,
                        const float* __restrict__ c, const float* __restrict__ rotBase,
                        const uint64_t* __restrict__ seeds, const StepScalar* __restrict__ stepTab,
                        const int* __restrict__ dStepIdx, int ns, size_t atoms,
@@ -597,7 +597,7 @@ augmentAndPreCopyStepK(float* __restrict__ x, float* __restrict__ noisy, const f
   const size_t k = blockIdx.x / augPerSample;
   const size_t i = (size_t)(blockIdx.x - k * augPerSample) * blockDim.x + threadIdx.x;
   if (i >= atoms) return;
-  float* xs = x + k * atoms * 3;
+  const float* xs = x + k * atoms * 3;
   float* nsPtr = noisy + k * atoms * 3;
   const float* r = rotBase + ((size_t)s * ns + k) * 12;
   const float r0 = __ldg(r), r1 = __ldg(r + 1), r2 = __ldg(r + 2);
@@ -616,7 +616,6 @@ augmentAndPreCopyStepK(float* __restrict__ x, float* __restrict__ noisy, const f
     v1 = p0 * r1 + p1 * r4 + p2 * r7 + r10;
     v2 = p0 * r2 + p1 * r5 + p2 * r8 + r11;
   }
-  xs[i * 3] = v0; xs[i * 3 + 1] = v1; xs[i * 3 + 2] = v2;
   const float n0 = v0 + injected * gaussian(seed, step, i * 3);
   const float n1 = v1 + injected * gaussian(seed, step, i * 3 + 1);
   const float n2 = v2 + injected * gaussian(seed, step, i * 3 + 2);
@@ -1043,7 +1042,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
       if (diffBndOn) {
         pdlLaunch(augmentAndPreCopyStepK, dim3(augBlocks + preBlocks), dim3(256), 0,
-            dX, dNoisy, dMask, dC, dRot, dSeeds, dStepTab, dLoopState, ns, atoms, augPerSample, augBlocks,
+            (const float*)dX, dNoisy, dMask, dC, dRot, dSeeds, dStepTab, dLoopState, ns, atoms, augPerSample, augBlocks,
             noiseParams, dLevels,
             reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(dfOpt->preSingle), nS4,
             reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(dfOpt->preSnProj), nP4,

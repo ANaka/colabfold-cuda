@@ -901,11 +901,16 @@ atomAttentionMMA1W(const half* __restrict__ qg, const float* __restrict__ qBias,
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
   const float inv0 = fdividef(outScale, l0), inv1 = fdividef(outScale, l1);
   auto sg2 = [](half2 x) -> uint32_t {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     uint32_t u = *reinterpret_cast<const uint32_t*>(&x), h, t, r;
     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(u), "r"(0x38003800u));
     asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
     asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
     return r;
+#else
+    float2 f = __half22float2(x);
+    return pack2(1.f / (1.f + expf(-f.x)), 1.f / (1.f + expf(-f.y)));
+#endif
   };
 #pragma unroll
   for (int et = 0; et < D / 8; ++et) {
@@ -920,7 +925,7 @@ atomAttentionMMA1W(const half* __restrict__ qg, const float* __restrict__ qBias,
 
 // Hopper half-pairLogits + ex2.approx.f16x2 + zero-spill variant of atomAttentionMMA1W<32, 128, true> (AF3_ATOM_ATT_H2=1):
 // Cuts step-invariant pairLogits L2 traffic in half (float4 -> uint2), keeps Q@K^T and P@V in f32 accumulate (Q*K can
-// exceed FP16 max in targetFeat.encoder), halves MUFU.EX2 via ex2.approx.f16x2 interleaved with PV, and hits STACK:0.
+// exceed FP16 max in targetFeat.encoder), computes P on-the-fly via ex2.approx.f16x2 interleaved with PV, and hits STACK:0.
 inline bool atomAttH2On() {
   static const bool on = [] {
     if (!hopperKernels()) return false;
@@ -1002,9 +1007,14 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   }
   auto toH2 = [](uint32_t u) -> __half2 { __half2 r; memcpy(&r, &u, 4); return r; };
   auto ex2_h2 = [](uint32_t x) -> uint32_t {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     uint32_t r;
     asm("ex2.approx.f16x2 %0, %1;\n" : "=r"(r) : "r"(x));
     return r;
+#else
+    __half2 h; memcpy(&h, &x, 4); float2 f = __half22float2(h);
+    return pack2(exp2f(f.x), exp2f(f.y));
+#endif
   };
 
   float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
@@ -1107,11 +1117,16 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
   const float inv0 = fdividef(outScale, l0), inv1 = fdividef(outScale, l1);
   auto sg2 = [](half2 x) -> uint32_t {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     uint32_t u = *reinterpret_cast<const uint32_t*>(&x), h, t, r;
     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(u), "r"(0x38003800u));
     asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
     asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
     return r;
+#else
+    float2 f = __half22float2(x);
+    return pack2(1.f / (1.f + expf(-f.x)), 1.f / (1.f + expf(-f.y)));
+#endif
   };
 #pragma unroll
   for (int et = 0; et < D / 8; ++et) {
@@ -1280,7 +1295,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
       static const bool att1w = !(getenv("AF3_ATOM_ATT1W") && !atoi(getenv("AF3_ATOM_ATT1W")));
       static const bool attSwz = !(getenv("AF3_ATOM_SWZ") && !atoi(getenv("AF3_ATOM_SWZ")));
-      if (atomAttH2On()) {
+      if (atomAttH2On() && !st.keyMasked) {
         const half* plH = reinterpret_cast<const half*>(bc.pairLogits) + (size_t)(part ? ATOM_S0 : 0) * heads * sh.queries * sh.keys;
         if (pdl && fusedQkv) pdlLaunch(atomAttentionMMA1WH2<32, 128>, grid, dim3(64), (size_t)0,
           (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
@@ -1918,7 +1933,7 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
   if (!ATOM_HALF || D != 32 || queries != 32 || keys != 128 || logits.empty()) return;
   size_t per = (size_t)subsets * heads * 32 * 128;
   float* tmp = scratch<float>("apl.flat", per);
-  if (atomAttH2On()) {
+  if (atomAttH2On() && !keyMasked) {
     for (float* pl : logits) {
       packAtomPairLogitsMMAK_H2<<<blocks(per / 4), 256, 0, STREAM>>>(
         pl, qMask, kMask, reinterpret_cast<uint2*>(tmp), subsets, heads, keyMasked);

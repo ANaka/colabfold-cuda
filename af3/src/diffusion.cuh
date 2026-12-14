@@ -2142,6 +2142,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               dDone = true;
             }
           }
+          if (!dDone && down152 && hopperKernels() && C == 768 && I == 1536 && dgemm90::use522Ct((int)grows)) {
+            dgemm90::launchF16Ct<2, 128, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            dDone = true;
+          }
           if (!dDone && diffLtOn() && grows > 1536 && C == 768 && I == 1536) {
             dDone = diffLtF16NN(at(gated, I), Wh(B + ".ffwTransition2"), at(proj, C), (int)grows, C, I, 20);
           }

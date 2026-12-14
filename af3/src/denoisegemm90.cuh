@@ -715,6 +715,92 @@ fp8CtK(const __grid_constant__ CtP p) {
 #endif
 }
 
+// 2-WG FP8 C^T = W @ X^T (BW=128, BM=128, BK=128, ST=5, 160 KB SMEM, CTA_SM=1) with PDL weight preload.
+// Gives 6 x 21 = 126 CTAs (exact 1 wave on 132-SM Hopper) for 522-tok outProj and downProj.
+template <int ST>
+__global__ void __launch_bounds__(256, 1)
+fp8Ct2WgK(const __grid_constant__ CtP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BW = 128, BM = 128, BK = 128, WB = BW * BK, XB = BM * BK, SB = WB + XB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sW = sm;
+  uint8_t* sX = sm + ST * WB;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM, nch = p.K >> 7;
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
+    fence_barrier_init();
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
+      }
+    }
+  }
+  PDL_WAIT();
+  PDL_TRIGGER();
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
+    }
+  }
+  __syncthreads();
+
+  const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK), sX_u = smem_u32(sX);
+  float acc[64];
+  mbar_wait(bars + 0, 0);
+  stepFp8<BM, 0>(acc, sW_u, sX_u);
+  for (int ch = 1; ch < nch; ++ch) {
+    const int cur = ch % ST, oldCh = ch - 1, nxtCh = oldCh + ST;
+    mbar_wait(bars + cur, (ch / ST) & 1);
+    stepFp8<BM, 1>(acc, sW_u + (uint32_t)(cur * WB), sX_u + (uint32_t)(cur * XB));
+    if (nxtCh < nch) {
+      wgmma_wait<1>();
+      __syncthreads();
+      if (tid == 0) {
+        const int rs = oldCh % ST;
+        mbar_expect(bars + rs, SB);
+        tma_load_2d(sW + rs * WB, &p.tmW, bars + rs, nxtCh * BK, n0);
+        tma_load_2d(sX + rs * XB, &p.tmX, bars + rs, nxtCh * BK, m0);
+      }
+    }
+  }
+  wgmma_wait<0>();
+  __syncthreads();
+
+  uint8_t* sOutBase = sm + wg * (2 * 8192);
+  const float alpha = p.alpha;
+  const int mtx = lane >> 3;
+  const uint32_t gran = (uint32_t)(2 * wiw + (mtx & 1));
+#pragma unroll
+  for (int rb = 0; rb < 2; ++rb) {
+    const uint32_t sO_u = smem_u32(sOutBase + rb * 8192);
+#pragma unroll
+    for (int c2 = 0; c2 < 4; ++c2) {
+      const int g0 = rb * 8 + 2 * c2;
+      const uint32_t hA0 = pack_h2(acc[4 * g0] * alpha, acc[4 * g0 + 1] * alpha);
+      const uint32_t hB0 = pack_h2(acc[4 * g0 + 2] * alpha, acc[4 * g0 + 3] * alpha);
+      const uint32_t hA1 = pack_h2(acc[4 * (g0 + 1)] * alpha, acc[4 * (g0 + 1) + 1] * alpha);
+      const uint32_t hB1 = pack_h2(acc[4 * (g0 + 1) + 2] * alpha, acc[4 * (g0 + 1) + 3] * alpha);
+      const int srow = 16 * c2 + 8 * (mtx >> 1) + (lane & 7);
+      stsm_x4_t(sO_u + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), hA0, hB0, hA1, hB1);
+    }
+  }
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+  __syncthreads();
+  if (wiw == 0 && lane == 0) {
+    tma_store_2d(&p.tmOut64, sOutBase,        n0 + wg * 64, m0);
+    tma_store_2d(&p.tmOut64, sOutBase + 8192, n0 + wg * 64, m0 + 64);
+    asm volatile("cp.async.bulk.commit_group;\n cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+  }
+#endif
+}
+
 template <int NW, int BM, int ST, int CTA_SM>
 __global__ void __launch_bounds__(128 * NW, CTA_SM)
 f16CtK(const __grid_constant__ CtP p) {
@@ -880,6 +966,26 @@ inline void launchFp8Ct(const uint8_t* x8, const uint8_t* w8, half* out, int M, 
   else fp8CtK<BM, ST><<<gr, 128, smem, STREAM>>>(p);
 }
 
+template <int ST>
+inline void launchFp8Ct2Wg(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha) {
+  constexpr int BW = 128, BM = 128, BK = 128;
+  constexpr int smem = ST * (BW + BM) * BK + 128;
+  static LF_TLS bool attrSet = false;
+  if (!attrSet) {
+    CK(cudaFuncSetAttribute(fp8Ct2WgK<ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    attrSet = true;
+  }
+  CtP p{};
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, N, (size_t)K, BK, BW);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, BM);
+  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
+  p.M = M; p.N = N; p.K = K; p.alpha = alpha;
+  dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
+  static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
+  if (pdl8) pdlLaunch(fp8Ct2WgK<ST>, gr, dim3(256), smem, p);
+  else fp8Ct2WgK<ST><<<gr, 256, smem, STREAM>>>(p);
+}
+
 template <int NW, int BM, int ST, int CTA_SM>
 inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
   constexpr int BW = 64 * NW, BK = 64;
@@ -926,29 +1032,35 @@ inline bool useBm128() {
   static const bool on = getenv("AF3_BM128") ? (atoi(getenv("AF3_BM128")) != 0) : (smCount() >= 132);
   return on;
 }
+inline bool use522Ct(int M) {
+  static const bool on = !(getenv("AF3_522_CT") && !atoi(getenv("AF3_522_CT")));
+  return on && M > 1536 && ((M + 127) / 128) * 6 <= smCount();
+}
 
 // --- Stage 1: FP8 outProj (M x 768 @ 768 x 768^T -> f16[M, 768]) ---
 inline bool useFp8Out(int M, int K, int N) {
-  return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && M <= 1536;
+  return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && ((M >= 64 && M <= 1536) || use522Ct(M));
 }
 inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   if (M <= 128)       launchFp8Tile<1, 32, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 512)  launchFp8Tile<1, 64, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 1024) launchFp8Tile<2, 64, 6, 1>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 1408 && useBm128()) launchFp8Ct<128, 6>(x8, w8, out, M, 768, 768, alpha);
-  else                launchFp8Ct<192, 6>(x8, w8, out, M, 768, 768, alpha);
+  else if (M <= 1536) launchFp8Ct<192, 6>(x8, w8, out, M, 768, 768, alpha);
+  else                launchFp8Ct2Wg<5>(x8, w8, out, M, 768, 768, alpha);
 }
 
 // --- Stage 2: FP8 downProj (M x 1536 @ 768 x 1536^T -> f16[M, 768]) ---
 inline bool useFp8Down(int M, int K, int N) {
-  return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && M <= 1536;
+  return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && ((M >= 192 && M <= 1536) || use522Ct(M));
 }
 inline void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   if (M <= 512)       launchFp8Tile<1, 64, 12, 1>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 768)  launchFp8Ct<96, 9>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 1024) launchFp8Ct<128, 8>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 1408 && useBm128()) launchFp8Ct<128, 8>(x8, w8, out, M, 768, 1536, alpha);
-  else                launchFp8Ct<192, 6>(x8, w8, out, M, 768, 1536, alpha);
+  else if (M <= 1536) launchFp8Ct<192, 6>(x8, w8, out, M, 768, 1536, alpha);
+  else                launchFp8Ct2Wg<5>(x8, w8, out, M, 768, 1536, alpha);
 }
 
 // --- Stage 3: FP16 q/k/v/g (M x 768 @ 3072 x 768^T -> f16[M, 3072]) ---
@@ -967,7 +1079,7 @@ inline void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
 
 // --- Stage 4: FP16 outProj (M x 768 @ 768 x 768^T -> f16[M, 768], ESMFold2 & AF3 --no-fp8) ---
 inline bool useF16Out(int M, int K, int N) {
-  return (stageMask() & 8) && K == 768 && N == 768 && ((M >= 160 && M <= 512) || (M > 768 && M <= 1536));
+  return (stageMask() & 8) && K == 768 && N == 768 && ((M >= 160 && M <= 512) || (M > 768 && M <= 1536) || use522Ct(M));
 }
 inline const bool OUT152 = !(getenv("AF3_OUT152") && !atoi(getenv("AF3_OUT152")));
 inline void runF16Out(const half* x, const half* wKMajor, half* out, int M) {
@@ -975,7 +1087,8 @@ inline void runF16Out(const half* x, const half* wKMajor, half* out, int M) {
   else if (M <= 1024) launchF16Ct<1, 128,  6, 1>(x, wKMajor, out, M, 768, 768);
   else if (M <= 1408 && useBm128()) launchF16Ct<1, 128,  6, 1>(x, wKMajor, out, M, 768, 768);   // (11 x 12 = 132 CTAs, exact 1 wave on 132 SMs)
   else if (M > 1216 && M <= 1368 && OUT152) launchF16Ct<1, 152,  5, 1>(x, wKMajor, out, M, 768, 768);   // (9 row tiles: 108 CTAs, one wave on 114 SMs)
-  else                launchF16Ct<1, 192,  5, 1>(x, wKMajor, out, M, 768, 768);
+  else if (M <= 1536) launchF16Ct<1, 192,  5, 1>(x, wKMajor, out, M, 768, 768);
+  else                launchF16Ct<2, 128,  5, 1>(x, wKMajor, out, M, 768, 768);   // (6 x 21 = 126 CTAs, exact 1 wave on 132 SMs at 522 tok)
 }
 
 } // namespace dgemm90
