@@ -1874,6 +1874,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
         }
         if constexpr (std::is_same_v<T, half>) {
+          // (opus-55-opt-h100: AF3_DIFF_LT=1 uses cuBLASLt tile=20 persistent 128x128 2x1 cluster on 132-SM Hopper when AF3_QKV_HAND is unset)
+          if (!qDone && !getenv("AF3_QKV_HAND") && diffLtOn() && grows > 1024 && grows <= 1408 && C == 768 && Wd == 768) {
+            qDone = diffLtF16NN(at(x, C), Wh(wq), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, 20);
+          }
           // (opus-55-opt-h100: one wave on the hand kernel - AF3_QKV_HAND=3: 192-wide weight tiles x 192 rows, 16 x 7 = 112
           // CTAs; 4: 256 x 152, 12 x 9 = 108; 5: 256 x 128, 12 x 11 = 132 CTAs on 132 SMs; 0: cuBLAS)
           static const int qkvHand = getenv("AF3_QKV_HAND") ? atoi(getenv("AF3_QKV_HAND")) : (tri90::smCount() >= 132 ? 5 : 3);
@@ -1997,6 +2001,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!oDone && !tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
           dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows);
           oDone = true;
+        }
+        if (!oDone && !tok && !ADA_RAW && diffLtOn() && grows > 1536 && Wd == 768 && C == 768) {
+          oDone = diffLtF16NN(at(o, Wd), Wh(B + ".Transition2"), at(att, C), (int)grows, C, Wd, 20);
         }
       }
       if (!oDone) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
@@ -2127,6 +2134,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               else dgemm90::launchF16Ct<1, 152, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
               dDone = true;
             }
+          }
+          if (!dDone && diffLtOn() && grows > 1536 && C == 768 && I == 1536) {
+            dDone = diffLtF16NN(at(gated, I), Wh(B + ".ffwTransition2"), at(proj, C), (int)grows, C, I, 20);
           }
         }
         if (!dDone) linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");

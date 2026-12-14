@@ -75,6 +75,16 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 // through cuBLASLt into a bf16 product; else bf16 (bf16Gemms)
 // C (m x n, bf16 or `ct`, column-major, ld ldc) = A^T B, A k x m (ld lda) and B k x n (ld ldb) e4m3 - the one layout
 // (TN) an FP8 GEMM takes, batched over `batch` at the given strides; f32 accumulation. A plan a shape, cached
+inline bool diffLtOn() {
+  static const bool on = [] {
+    if (!hopperKernels()) return false;
+    if (const char* e = getenv("AF3_DIFF_LT")) return atoi(e) != 0;
+    int dev = 0, sms = 0; CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    return sms >= 132;
+  }();
+  return on;
+}
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
@@ -109,11 +119,24 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     pl.lc = layout(fp8Out ? CUDA_R_16BF : ct, m, n, ldc, sC);
     pl.ld = fp8Out ? layout(ct, m, n, ldc, sC) : pl.lc;
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
-    cublasLtMatmulHeuristicResult_t res[4]; int got = 0;
+    cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+    const int wantTile = (diffLtOn() && batch == 1 && ct == CUDA_R_16F && m == 768 && n > 1536 && (k == 768 || k == 1536))
+                             ? (k == 768 ? 456 : 20)
+                             : 0;
     for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {      // (no workspace where one suffices: a CUDA graph captures it as it is)
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
-        pl.algo = res[0].algo; pl.ws = res[0].workspaceSize; break;
+      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
+        int pick = 0;
+        if (wantTile) {
+          for (int i = 0; i < got; ++i) {
+            if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > ws) continue;
+            int tile = 0; size_t sz = 0;
+            if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS && tile == wantTile) {
+              pick = i; break;
+            }
+          }
+        }
+        pl.algo = res[pick].algo; pl.ws = res[pick].workspaceSize; break;
       }
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
@@ -123,6 +146,51 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   const Plan& pl = it->second;
   void* ws = pl.ws ? scratch<unsigned char>("tri.fp8ws", pl.ws) : nullptr;
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
+}
+// Cached FP16 NN cuBLASLt GEMM with deterministic Hopper tile selection (e.g. tile=20 -> persistent 128x128 2x1 cluster).
+// Row-major: out[rows, N] = x[rows, K] @ w[K, N] (reuses existing Wh(name) layout directly, zero workspace for splitk=1).
+inline bool diffLtF16NN(const half* x, const half* w, half* out, int rows, int N, int K, int wantTile) {
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; size_t ws; bool ok; };
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<int, int, int, int>, Plan> plans;
+  if (!lt) CB(cublasLtCreate(&lt));
+  auto key = std::make_tuple(rows, N, K, wantTile);
+  auto it = plans.find(key);
+  if (it == plans.end()) {
+    Plan pl{};
+    CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    cublasOperation_t ta = CUBLAS_OP_N, tb = CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    CB(cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_16F, N, K, N));
+    CB(cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_16F, K, rows, K));
+    CB(cublasLtMatrixLayoutCreate(&pl.lc, CUDA_R_16F, N, rows, N));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+    for (size_t ws : { (size_t)0, (size_t)4 << 20 }) {
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 16, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
+        int pick = -1;
+        for (int i = 0; i < got; ++i) {
+          if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > ws) continue;
+          if (pick < 0) pick = i;
+          int tile = 0; size_t sz = 0;
+          if (wantTile && cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS && tile == wantTile) {
+            pick = i; break;
+          }
+        }
+        if (pick >= 0) { pl.algo = res[pick].algo; pl.ws = res[pick].workspaceSize; pl.ok = true; break; }
+      }
+    }
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    it = plans.emplace(key, pl).first;
+  }
+  const Plan& pl = it->second;
+  if (!pl.ok) return false;
+  void* ws = pl.ws ? scratch<unsigned char>("diff.ltws", pl.ws) : nullptr;
+  const float one = 1.f, zero = 0.f;
+  CB(cublasLtMatmul(lt, pl.op, &one, w, pl.la, x, pl.lb, &zero, out, pl.lc, out, pl.lc, &pl.algo, ws, pl.ws, STREAM));
+  return true;
 }
 inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
   if (!fp8) {

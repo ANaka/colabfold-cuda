@@ -68,6 +68,10 @@ __device__ __forceinline__ uint32_t pack_f16x2(float a, float b) {
   __half2 h = __floats2half2_rn(a, b);
   return *reinterpret_cast<const uint32_t*>(&h);
 }
+__device__ __forceinline__ void stsm_x4(uint32_t addr, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+               :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+}
 template <int SD>
 __device__ __forceinline__ void wgmma_ss_n128k16_f16(float (&d)[64], uint64_t da, uint64_t db) {
   if constexpr (SD == 0) {
@@ -365,7 +369,7 @@ upSwiglu90K(const __grid_constant__ Params p) {
 struct PParams {
   CUtensorMap tmX, tmW, tmO;
   uint8_t* out8;
-  int T, Hd, K, mTiles, nTiles, numTiles;
+  int T, Hd, K, mTiles, nTiles, numTiles, fast16;
   float scIn, scOut;
 };
 
@@ -870,6 +874,32 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
   const int rBase = wiw * 16 + g;
   constexpr int NG32 = HALF / 32;
   auto swz128 = [](int r, int colHalf) -> int { return r * 128 + ((colHalf * 2) ^ ((r & 7) << 4)); };
+  if (p.fast16) {
+    // f16x2 tanh SwiGLU (2x MUFU throughput) + 4x stmatrix.m8n8.x4 (4x fewer SMEM stores vs 16 scalar STS.32)
+    auto sv2 = [](float x0, float x1, float v0, float v1) -> uint32_t {
+      uint32_t h2 = pack_f16x2(0.5f * x0, 0.5f * x1), th, sl, r2;
+      asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h2));
+      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(h2), "r"(th));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl), "r"(pack_f16x2(v0, v1)));
+      return r2;
+    };
+    const uint32_t sO_u = smem_u32(sO);
+    const int sr = wiw * 16 + (lane & 15), scOff = (lane >> 4) << 3;
+#pragma unroll
+    for (int gg = 0; gg < NG32; ++gg) {
+      const int b = gg * 32, v = b + 16;
+      stsm_x4(sO_u + (uint32_t)swz128(sr, gg * 32 + scOff),
+              sv2(acc[b+0], acc[b+1], acc[v+0], acc[v+1]),
+              sv2(acc[b+2], acc[b+3], acc[v+2], acc[v+3]),
+              sv2(acc[b+4], acc[b+5], acc[v+4], acc[v+5]),
+              sv2(acc[b+6], acc[b+7], acc[v+6], acc[v+7]));
+      stsm_x4(sO_u + (uint32_t)swz128(sr, gg * 32 + 16 + scOff),
+              sv2(acc[b+8],  acc[b+9],  acc[v+8],  acc[v+9]),
+              sv2(acc[b+10], acc[b+11], acc[v+10], acc[v+11]),
+              sv2(acc[b+12], acc[b+13], acc[v+12], acc[v+13]),
+              sv2(acc[b+14], acc[b+15], acc[v+14], acc[v+15]));
+    }
+  } else {
   // (UPSW_OPT: silu(x) v = (h + h tanh(h)) v, h = x / 2 - three ALU operations an output, not four)
   auto sv16 = [](float x, float v) { if constexpr (UPSW_OPT) { const float h = 0.5f * x; return fmaf(h, tanhf_(h), h) * v; } else { return silu_(x) * v; } };
 #pragma unroll
@@ -884,6 +914,7 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
     *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 8))  = pack_f16x2(sv16(acc[b+6], acc[v+6]),   sv16(acc[b+7], acc[v+7]));
     *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 16)) = pack_f16x2(sv16(acc[b+10], acc[v+10]), sv16(acc[b+11], acc[v+11]));
     *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 24)) = pack_f16x2(sv16(acc[b+14], acc[v+14]), sv16(acc[b+15], acc[v+15]));
+  }
   }
   fence_proxy_async();
   named_bar_sync(1 + wg, 128);
@@ -1077,7 +1108,8 @@ inline void launchPersF16(const half* x, const half* w, half* out, int T, int K,
   makeMap2D128F16(&p.tmX, x, T, K, BM, BK);
   makeMap2D128F16(&p.tmW, w, PARTS * Hd, K, BN, BK);
   makeMap2D128F16(&p.tmO, out, T, Hd, BM, HALF);
-  p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f;
+  static const int fast16 = !(getenv("AF3_UPSW_F16X2") && !atoi(getenv("AF3_UPSW_F16X2")));
+  p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f; p.fast16 = fast16;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   const unsigned grid = (unsigned)std::min(p.numTiles, sms * 2);
   pdlLaunch(upSwigluF16Pers1K<BN, ST>, dim3(grid), dim3(256), smem, p);
@@ -1095,7 +1127,8 @@ inline void launch2WgF16(const half* x, const half* w, half* out, int T, int K, 
   makeMap2D128F16(&p.tmX, x, T, K, BM, BK);
   makeMap2D128F16(&p.tmW, w, 2 * Hd, K, BN, BK);
   makeMap2D128F16(&p.tmO, out, T, Hd, 64, HALF);
-  p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f;
+  static const int fast16 = !(getenv("AF3_UPSW_F16X2") && !atoi(getenv("AF3_UPSW_F16X2")));
+  p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f; p.fast16 = fast16;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   const unsigned grid = (unsigned)p.numTiles;
   pdlLaunch(upSwigluF16_2WgK<BN, ST>, dim3(grid), dim3(256), smem, p);
