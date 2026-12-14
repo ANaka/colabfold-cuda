@@ -706,20 +706,22 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
     mma16816(o[2], pa, vb1[cur][0], vb1[cur][1]);
     mma16816(o[3], pa, vb1[cur][2], vb1[cur][3]);
   }
-  float inv0 = fdividef(1.f, l0), inv1 = fdividef(1.f, l1);
+  const float inv0 = fdividef(outScale, l0), inv1 = fdividef(outScale, l1);
+  auto sg2 = [](half2 x) -> uint32_t {
+    uint32_t u = *reinterpret_cast<const uint32_t*>(&x), h, t, r;
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(u), "r"(0x38003800u));
+    asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
+    asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
+    return r;
+  };
 #pragma unroll
   for (int et = 0; et < D / 8; ++et) {
-    int e = et * 8 + tig * 2;
-    float2 fa = __half22float2(ga[et]), fb = __half22float2(gb[et]);
-    half2 h0 = __floats2half2_rn((o[et][0] * inv0) * sigmH(fa.x), (o[et][1] * inv0) * sigmH(fa.y));
-    half2 h1 = __floats2half2_rn((o[et][2] * inv1) * sigmH(fb.x), (o[et][3] * inv1) * sigmH(fb.y));
-    if (outScale != 1.f) {
-      float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
-      h0 = __floats2half2_rn(outScale * f0.x, outScale * f0.y);
-      h1 = __floats2half2_rn(outScale * f1.x, outScale * f1.y);
-    }
-    *reinterpret_cast<half2*>(out + i0 * Wd + h * D + e) = h0;
-    *reinterpret_cast<half2*>(out + i1 * Wd + h * D + e) = h1;
+    const int e = et * 8 + tig * 2;
+    uint32_t r0, r1;
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(pack2(o[et][0] * inv0, o[et][1] * inv0)), "r"(sg2(ga[et])));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(pack2(o[et][2] * inv1, o[et][3] * inv1)), "r"(sg2(gb[et])));
+    *reinterpret_cast<uint32_t*>(out + i0 * Wd + h * D + e) = r0;
+    *reinterpret_cast<uint32_t*>(out + i1 * Wd + h * D + e) = r1;
   }
 }
 
@@ -805,11 +807,11 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
     cpCommit();
   };
 
-  const int q0 = warp * 16, r0 = q0 + g, r1 = r0 + 8;
-  const size_t i0 = (size_t)s * queries + r0, i1 = (size_t)s * queries + r1;
+  const int q0 = warp * 16, r0 = q0 + g;
+  const uint32_t i0 = (uint32_t)s * (uint32_t)queries + (uint32_t)r0;
   const float qs = scale * LOG2E;
-  auto q2 = [&](size_t i, int e, float2 qb) -> uint32_t {
-    float2 f = __half22float2(__ldg(reinterpret_cast<const half2*>(qg + i * W2 + h * D + e)));
+  auto q2 = [&](uint32_t row, int e, float2 qb) -> uint32_t {
+    float2 f = __half22float2(__ldg(reinterpret_cast<const half2*>(qg + (size_t)row * W2 + h * D + e)));
     return pack2((f.x + qb.x) * qs, (f.y + qb.y) * qs);
   };
   uint32_t qa[D / 16][4];
@@ -818,7 +820,7 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
     const int e = ks * 16 + tig * 2;
     const float2 qb0 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e)) : make_float2(0.f, 0.f);
     const float2 qb1 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e + 8)) : make_float2(0.f, 0.f);
-    qa[ks][0] = q2(i0, e, qb0); qa[ks][1] = q2(i1, e, qb0); qa[ks][2] = q2(i0, e + 8, qb1); qa[ks][3] = q2(i1, e + 8, qb1);
+    qa[ks][0] = q2(i0, e, qb0); qa[ks][1] = q2(i0 + 8u, e, qb0); qa[ks][2] = q2(i0, e + 8, qb1); qa[ks][3] = q2(i0 + 8u, e + 8, qb1);
   }
 
   float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
@@ -890,21 +892,24 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
   }
   l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
-  const float inv0 = fdividef(1.f, l0), inv1 = fdividef(1.f, l1);
+  const float inv0 = fdividef(outScale, l0), inv1 = fdividef(outScale, l1);
+  auto sg2 = [](half2 x) -> uint32_t {
+    uint32_t u = *reinterpret_cast<const uint32_t*>(&x), h, t, r;
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(u), "r"(0x38003800u));
+    asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
+    asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
+    return r;
+  };
 #pragma unroll
   for (int et = 0; et < D / 8; ++et) {
     const int e = et * 8 + tig * 2;
-    const float2 fa = __half22float2(__ldg(reinterpret_cast<const half2*>(qg + i0 * W2 + Wd + h * D + e)));
-    const float2 fb = __half22float2(__ldg(reinterpret_cast<const half2*>(qg + i1 * W2 + Wd + h * D + e)));
-    half2 h0 = __floats2half2_rn((o[et][0] * inv0) * sigmH(fa.x), (o[et][1] * inv0) * sigmH(fa.y));
-    half2 h1 = __floats2half2_rn((o[et][2] * inv1) * sigmH(fb.x), (o[et][3] * inv1) * sigmH(fb.y));
-    if (outScale != 1.f) {
-      const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
-      h0 = __floats2half2_rn(outScale * f0.x, outScale * f0.y);
-      h1 = __floats2half2_rn(outScale * f1.x, outScale * f1.y);
-    }
-    *reinterpret_cast<half2*>(out + i0 * Wd + h * D + e) = h0;
-    *reinterpret_cast<half2*>(out + i1 * Wd + h * D + e) = h1;
+    const half2 ga = __ldg(reinterpret_cast<const half2*>(qg + (size_t)i0 * W2 + Wd + h * D + e));
+    const half2 gb = __ldg(reinterpret_cast<const half2*>(qg + (size_t)(i0 + 8u) * W2 + Wd + h * D + e));
+    uint32_t r0, r1;
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(pack2(o[et][0] * inv0, o[et][1] * inv0)), "r"(sg2(ga)));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(pack2(o[et][2] * inv1, o[et][3] * inv1)), "r"(sg2(gb)));
+    *reinterpret_cast<uint32_t*>(out + (size_t)i0 * Wd + h * D + e) = r0;
+    *reinterpret_cast<uint32_t*>(out + (size_t)(i0 + 8u) * Wd + h * D + e) = r1;
   }
 }
 

@@ -62,9 +62,9 @@
     "rmsd": 0.577
   },
   "helico-5caj-contacts": {
-    "plddt": 90.73,
-    "ptm": "0.9315",
-    "rmsd": 1.419
+    "plddt": 90.49,
+    "ptm": "0.9294",
+    "rmsd": 1.491
   },
   "helico-6mrr": {
     "plddt": 83.13,

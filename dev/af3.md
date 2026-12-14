@@ -3359,3 +3359,27 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2439.2 -> 2438.4 (-0.8 ms, 1.60x)` | `--no-fp8`: `3202.7 -> 3202.5 (-0.2 ms, 1.22x)`
   - **RF3 261 (`50s`)**: `554.4 -> 543.1 (-11.3 ms, 2.03x)` | `--no-fp8`: `637.3 -> 628.1 (-9.2 ms, 1.75x)`
 - **Gates**: 4/4 `seedspread.py` PASS vs `main` (`1063c96`, 4 seeds × 5 samples = 20 structures): 261 default (`p=0.441, med 0.279 vs 0.276 A, d_pLDDT +0.00`), 261 `--no-fp8` (`p=0.430, med 0.277 vs 0.276 A, d_pLDDT +0.02`), 522 default (`p=0.622, per-chain p=0.495, d_pLDDT -0.05`), 522 `--no-fp8` (`p=0.338, per-chain p=0.378, d_pLDDT -0.06`); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, updated 4 single-seed rows `protenix2-6mrr`, `openbind0-6mrr`, `af3-glycan`, `helico-6mrr` from one-pass LN + `f16x2` gate); `LF_E8_SAT=1 --no-fp8` = 0 sites; `C751x` `22 -> 19`.
+
+### Commit X28 (`neon-opt-h100`): 114-CTA zero-producer-warp `fp8NoPwCtK` + `upSwigluPers1K` PDL + `DG_LEAD=1` + `flash90K MIXED NST=4` + `atom`/`gout` ALU/overlap stack
+- **Changes**:
+  - `af3/src/denoisegemm90.cuh`:
+    - Added zero-producer-warp **`fp8NoPwCtK<2, 72, 6, true>`** (`114` CTAs exact, `L2_256B`, 0 spills, 0 `C751x`, 0 K-loop barriers at `K=768`, `AF3_FP8_114=1`) for `outProj` (`M=1025..1368`, `wsSmall=true`) and **`fp8CtK<152, 6, true>`** (`108` CTAs) for `downProj` (`M=1025..1368`).
+    - Folded OPUS `9f1dab6` **`DG_LEAD=1`** (`oldCh = ch - 1, wgmma_wait<1>()`, +1 chunk TMA refill lead) into `f16CtPhase` & `fp8CtPhase`.
+  - `af3/src/upswiglu90.cuh`: added `upSwigluPers1K` PDL weight preload + early `PDL_TRIGGER()` + `pdlLaunch` (`AF3_UPSW_PDL=1`, `-2.9 ms` AF3 261 8-bit) and ported OPUS `2a5114f` 4-ALU `sw8` / 3-ALU `sv16` epilogue trim.
+  - `af3/src/atom.cuh` + `af3/src/atomffn90t.cuh`: ported OPUS `2a5114f` (`f16x2` tanh gate sigmoid with folded `outScale` + `uint32_t i0` in BOTH `atomAttentionMMAQ4` & `atomAttentionMMA`; `AF3_AFFNT_FAST=1` split `gv`/`vv` commit overlapping `f16x2` SiLU + epilogue `tg10`/`pm10` overlap for `NA=80/96`) and OPUS `e4ca46c` (`AF3_AQKV_FAST=1` per-WG `sW + wg * WUP_B` staging eliminating `__syncthreads()` + one-pass LN).
+  - `af3/src/flash90.cuh`: ported OPUS `e4ca46c` (`flash90K MIXED` `NST=4` wherever `RBLay <= 232 KB` + `shortQuery` dead-warp bias skip & redundant fence removal; bit-exact).
+  - `af3/src/gout90.cuh` + `af3/src/goutggin90.cuh`: ported H100A `e32a628` (`goutTrans90K` overlapping gathered `sXw` load behind `Wg` WGMMA releasing `xEmpty` early + `goutgGin90K` `ldmatrix.x4` pair load retained in regs across both projections for residual; bit-exact).
+- **Dropped structural bounds (logged so nobody repeats them)**:
+  - `fp8NoPwCtK<2, 144, 6>` at `M > 1536` (522 tok): won standalone (`9.19 vs 10.29 us`), but regressed `df +3.3 ms` on AF3 522 8-bit under L2-cold rotating 24-block weights (`NW=2` = 6 col CTAs loading `X` 6× vs `fp8WsCtK<3,104,6>`'s 4 col CTAs + `__syncthreads()` in `K=1536` loop), and `<2, 72, 6, false>` regressed `+3.2 ms` on Chai-1 261 `qkvOnly` `outProj` vs `fp8CtK<192, 6, false>`. Gated `fp8Exact114()` strictly to `M <= 1368` (and `wsSmall=true` for `runFp8Out`).
+  - `tin90::run16` `EdgeParams` (`P16=true`, `AF3_TIN16_EDGE=1`): verified 100% `same=True` at 261 & 522 16-bit, but regressed `+6.0 ms` at 261 (`tr 424.9 -> 430.9 ms`) due to per-call `pad..Lp` zeroing (`2.14 MB` for bf16 `a`+`b`) + 32 B TMA `{16, 4, 64}` burst overhead, and flat at 522 (`tr 1767.4 -> 1767.1 ms`). Reverted.
+  - `toutGin90K` at `n = 261` 8-bit (`AF3_TOUT_GIN_MIN=256`): regressed `+6.4 ms` (`tr 362.5 -> 366.9 ms`) vs split `toutg90K` + `gin90K` even with `AF3_TOUTG_FAST` (1 wave at 261 with higher register/SMEM pressure). Kept `n >= 320`.
+- **Warm `--serve` ABBA vs `494c732` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `781.9 -> 776.0 (-5.9 ms, tr -4.3, df -7.2, 1.73x)` | `--no-fp8`: `929.8 -> 922.0 (-7.8 ms, tr -1.8, df -5.3, 1.45x)`
+  - **AF3 522**: `2386.0 -> 2373.2 (-12.8 ms, tr -3.9, df -8.7, 1.73x)` | `--no-fp8`: `2835.9 -> 2831.2 (-4.7 ms, df -2.6, 1.45x)`
+  - **Boltz-2 522**: `3500.4 -> 3473.4 (-27.0 ms, tr -12.7, df -5.1, 1.88x)` | `--no-fp8`: `4521.6 -> 4516.6 (-5.0 ms, 1.44x)`
+  - **Chai-1 261**: `1421.4 -> 1424.0 (+2.6 ms, 2.66x)` | `--no-fp8`: `1937.2 -> 1937.9 (+0.7 ms, 1.95x)`
+  - **Chai-1 522**: `4202.8 -> 4204.3 (+1.5 ms, 2.91x)` | `--no-fp8`: `5862.8 -> 5860.0 (-2.8 ms, 2.09x)`
+  - **OpenBind-0 261**: `799.3 -> 787.5 (-11.8 ms, df -7.8, 1.71x)` | `--no-fp8`: `939.7 -> 933.9 (-5.8 ms, df -5.6, 1.44x)`
+  - **OpenDDE 261**: `2437.1 -> 2431.0 (-6.1 ms, df -8.0, 1.60x)` | `--no-fp8`: `3199.9 -> 3195.9 (-4.0 ms, 1.22x)`
+  - **RF3 261 (`50s`)**: `541.6 -> 539.6 (-2.0 ms, 2.04x)` | `--no-fp8`: `629.5 -> 625.5 (-4.0 ms, 1.76x)`
+- **Gates**: 4/4 `seedspread.py` PASS vs `main` (`1063c96`, 12 seeds × 5 samples = 60 structures): 261 8-bit (`p=0.404, d_pLDDT -0.01 +- 0.02`), 261 16-bit (`p=0.461, d_pLDDT +0.02 +- 0.02`), 522 8-bit (`p=0.766, per-chain p=0.493, d_pLDDT -0.10 +- 0.11`), 522 16-bit (`p=0.463, per-chain p=0.348, d_pLDDT -0.02 +- 0.11`); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, updated 1 single-seed row `helico-5caj-contacts` `1.419 -> 1.491 A` from `atom` `f16x2` gate/SiLU & one-pass LN); `LF_E8_SAT=1 --no-fp8` = 0 sites, default 0 ppm; `C751x` = `19` (0 new).

@@ -710,18 +710,20 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
       const uint32_t st = su(smem) + s * (MS > 0 ? CSTG : stageBytes);
       const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
       uint32_t S[N / 4];
+      if (!shortQuery || warp == 0) {
 #pragma unroll
-      for (int nb = 0; nb < N / 8; nb += 2) {
-        uint32_t r4[4];
-        ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
-        S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
-      }
-      if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
+        for (int nb = 0; nb < N / 8; nb += 2) {
+          uint32_t r4[4];
+          ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+          S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
+        }
+        if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
 #pragma unroll
-        for (int nb = 0; nb < N / 8; ++nb) {
-          const int jg = t * BK + nb * 8 + tig * 2;
-          if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
-          if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+          for (int nb = 0; nb < N / 8; ++nb) {
+            const int jg = t * BK + nb * 8 + tig * 2;
+            if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
+            if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+          }
         }
       }
       const uint32_t kS = KEEP_KV ? (su(smem) + NST * STG + t * KV_ROW) : (st + (RB ? 0 : CQT * BIAS_B) + wr * KV_ROW);
@@ -813,7 +815,6 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
           S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
         }
         warpPV16<N>(o, l, S, vS, lane);
-        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncwarp();
         if (lane == 0) barArrive(empty + s);
         return;
@@ -1009,10 +1010,11 @@ inline void streamRows8(const Params& p, int sms) {
   }
   trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
-// Pair adjacent query tiles over two rows and give four rows to the singleton odd tile (H100A 0a86c84 / 782c29d / e7792a9).
+// Pair adjacent query tiles over two rows and give four rows to the singleton odd tile (H100A 0a86c84 / 782c29d / e7792a9; OPUS e4ca46c NST=4).
 template <bool E8, int TILES, int LAST = 16>
 inline void mixedQueries(const Params& p) {
-  constexpr int stages = TILES == 11 ? 2 : 3;
+  constexpr bool fits4 = TILES != 11 && RBLay<4, 4, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true>::BYTES <= 232448;
+  constexpr int stages = TILES == 11 ? 2 : (fits4 ? 4 : 3);
   using Layout = RBLay<4, stages, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true>;
   static_assert(Layout::BYTES <= 232448, "flash90 mixedQueries smem");
   auto kernel = flash90K<4, stages, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true>;

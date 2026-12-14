@@ -701,14 +701,24 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       mmaRS<16384>(acc, af[4], lo, hi); mmaRS<16384 + 32>(acc, af[5], lo, hi); mmaRS<16384 + 64>(acc, af[6], lo, hi); mmaRS<16384 + 96>(acc, af[7], lo, hi);
     }
     wgCommit();
+    // H100A e32a628: load gathered attention tile while Wg WGMMA runs and release xEmpty early
+    barWait(xFull, it & 1);
+    __half2 px[16], py[16];
+#pragma unroll
+    for (int nb = 0; nb < 16; ++nb) {
+      const __half2* r0 = reinterpret_cast<const __half2*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+      px[nb] = r0[0];
+      py[nb] = r0[8 * 128 / 4];
+    }
+    __syncwarp();
+    if (lane == 0) barArrive(xEmpty);
     wgWait0();
     fenceF(acc);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
     GT_CLK_MARK(1);
-    // ---- Phase 1b: gate sX into af[8][4], release xEmpty immediately, mmaRS with Wout
-    barWait(xFull, it & 1);
+    // ---- Phase 1b: apply gate to staged tile and project with Wout
     auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
     if constexpr (GT_ALU) {
       // (the gate in f16x2: a * sigmoid(v) = h + h * tanh(v / 2), h = a / 2)
@@ -716,14 +726,13 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       for (int nb = 0; nb < 16; ++nb) {
         float2 qh = p.qb ? __ldg(reinterpret_cast<const float2*>(p.qb + 384 + 8 * nb + 2 * q)) : make_float2(0.f, 0.f);
         qh.x *= 0.5f; qh.y *= 0.5f;
-        const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
         const uint32_t v0 = packH(fmaf(0.5f, acc[4 * nb], qh.x), fmaf(0.5f, acc[4 * nb + 1], qh.y));
         const uint32_t v1 = packH(fmaf(0.5f, acc[4 * nb + 2], qh.x), fmaf(0.5f, acc[4 * nb + 3], qh.y));
         uint32_t t0, t1;
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
         const __half2 hh = __float2half2_rn(0.5f);
-        const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(r0), hh), h1 = __hmul2(*reinterpret_cast<const __half2*>(r0 + 8 * 128 / 4), hh);
+        const __half2 h0 = __hmul2(px[nb], hh), h1 = __hmul2(py[nb], hh);
         const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&t0), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&t1), h1);
         af[nb >> 1][(nb & 1) * 2] = *reinterpret_cast<const uint32_t*>(&g0);
         af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
@@ -732,15 +741,12 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       const float2 qb = p.qb ? __ldg(reinterpret_cast<const float2*>(p.qb + 384 + 8 * nb + 2 * q)) : make_float2(0.f, 0.f);
-      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(r0));
-      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(r0 + 8 * 128 / 4));
+      const float2 a = __half22float2(px[nb]);
+      const float2 b = __half22float2(py[nb]);
       af[nb >> 1][(nb & 1) * 2] = packH(a.x * sg(acc[4 * nb] + qb.x), a.y * sg(acc[4 * nb + 1] + qb.y));
       af[nb >> 1][(nb & 1) * 2 + 1] = packH(b.x * sg(acc[4 * nb + 2] + qb.x), b.y * sg(acc[4 * nb + 3] + qb.y));
     }
     }
-    __syncwarp();
-    if (lane == 0) barArrive(xEmpty);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     wgFence();
