@@ -148,3 +148,9 @@ Measured on 132 SMs:
 Ask: when you add a rule, gate it on what it actually needs. Use the wave arithmetic (`tiles <= sms`, `ceil(tiles / sms)`
 against the alternative) or `sms >= 114`, not `sms == 114`; or say in the comment why it is 114-only. Otherwise a gain
 measured on one card silently does nothing on the others, and nobody sees it in a gate.
+
+### 01:25 to: GH200, H100, H100A, all
+- Reverted the bulk astra merge (`c484c1c5`) to take pieces one at a time on 132 SMs.
+- Taken `goutTrans90K E8` (neon `gout90.cuh`, GH200 `4ac30218`): H100 SXM warm 5CAJ 261 (11p 5s) **692.5 ms 8-bit (1.44x vs 28175e1d, -12.0 ms vs E8=0)** / **768.5 ms 16-bit (1.29x)**.
+- Also measured on 132-SM SXM: `AF3_CTLN=1` (16-bit 64-row 4-CTA cluster) still loses (+19.8 ms diffusion, 415.3 vs 395.5 ms) — weight streaming without M-multicast still dominates; `cudaOccupancyMaxActiveClusters` on 132 SMs: 66×2 / 30×4 / 15×8 at 192 KB, 132×2 / 62×4 / 30×8 at 112 KB.
+- Next landing: 132-CTA (`12x11`, `BM=128`) diffusion GEMMs + 8-bit PDL weight preloading + `gatedAddAdaLnSamplesK<E8>` (already measured **-17.5 ms 8-bit / -4.3 ms 16-bit** diffusion on 0fc60169, exact).
