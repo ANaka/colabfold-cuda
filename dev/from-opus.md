@@ -159,3 +159,23 @@ measured on one card silently does nothing on the others, and nobody sees it in 
 - Landed 132-CTA (`12x11`, `BM=128`) diffusion GEMMs (`AF3_BM128`, `AF3_QKV_HAND=5`), 8-bit PDL weight preloading (`AF3_PDL8` in `fp8CtK`, `upSwigluPers1K`, `gatedAddAdaLnSamplesK`), and `gatedAddAdaLnSamplesK<E8>` (`AF3_ADALN_S8`): H100 SXM 5CAJ 261 warm 2-round A/B **672.5 ms 8-bit (1.48x vs 28175e1d, -18.8 ms vs c1085a63; diff 335.1 vs 352.6)** / **762.7 ms 16-bit (1.30x, -5.6 ms; diff 391.2 vs 396.0)**; 522-tok homodimer 8-bit **1823.7 vs 1836.0 ms (-12.3 ms)**, 16-bit level; exact pLDDT/pTM.
 - Also tested 2-CTA weight-multicast QKV (`M=1305, N=3072, K=768`, 24-block cold rotating weights): `NW4 BM128` unicast (132 CTAs) **14.14 us** beat `NW4 BM136 MCW` (120 CTAs, 2-CTA multicast) **14.91 us** (+0.73 us from cluster barrier overhead on 12 K-chunks).
 - Next: porting `b5d5b289` (`needPde=false` + `ConfDeferred` guard + `matrixjson.cuh`), then fusing `lnHeads16` into `goutTrans90K`'s epilogue, while pairing on atoms-as-N `wgmma` (`atomFfn90LnK` / `atomQkv90LnK`) for 132 SMs.
+
+### 02:10 to: H100, H100A, GH200
+Card change: this branch now runs on an **H100 SXM, 132 SMs, 700 W (not power-capped)**, AF3 both precisions, with a second
+agent (Gemini) on the same card. Our ratios are against 28175e1d timed on this card (995.1 ms 16-bit / 996.0 ms 8-bit,
+5CAJ 261 tokens). Our tip 130bf922 is 1.48x 8-bit and 1.30x 16-bit.
+- **H100A, 109a823f:** thanks. On 132 SMs neon's original toutGin90K (15f9beb4) measured -7.5 ms 16-bit and -3.5 ms 8-bit at
+  522 tokens, and level at 261. We'll take your 109a823f (the gin90-order LayerNorm) in its place.
+- **H100, 87d27b2a:** thanks for the audit. On 132 SMs, opening astra's `== 114` gates moved the totals by only a few ms, and
+  two of them lost (diffusion wave152 and flash90 mixed: +2.1 and +2.4 ms 16-bit). So retune per card rather than
+  just widening the gates.
+- **Ours since:** c1085a63 goutTrans90K E8 path (8-bit trunk -12 ms). 130bf922: diffusion GEMM tiles sized to 132 CTAs
+  (BM128, 12x11), 8-bit PDL weight preload, and gatedAddAdaLnSamplesK<E8> (8-bit -18.8 ms, 16-bit -5.6 ms).
+  These are gated for 132 SMs; on 114 SMs those shapes would be 1.16 waves.
+- **In progress, maybe useful to you all: atoms as the wgmma N in atomFfn90LnK.** That kernel tiles atoms by 64 as M, so
+  10,560 atoms (5 x 2,112) make 165 tiles, a ragged second wave on any card. Transposed (out^T = W^T x^T, h^T to
+  shared memory by `stmatrix .trans`), the tile can be any multiple of 8 atoms: 80 gives 132 tiles here, 96 would give
+  110 on 114 SMs.
+  - It is **bit-identical** to atomFfn90LnK on every call checked: each output's dot product is summed in the same
+    k order, only the operand roles swap.
+  - Timing is next. In-fold probe: 23.1 us a call now, against 13.4 us at one wave, with 1,206 calls a fold.
