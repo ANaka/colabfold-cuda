@@ -733,6 +733,66 @@ __global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, f
   const __nv_fp8_e4m3 v(k < K ? __half2float(w[n * K + k]) * scale : 0.f);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+// [K, N] row-major f16 -> [N, K] row-major e4m3 at `scale` (once per process for preG wRaw)
+__global__ void condW8TransK(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, int K, int N) {
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t tot = (size_t)K * N;
+  if (e >= tot) return;
+  const int k = (int)(e / N); const int n = (int)(e - (size_t)k * N);
+  const __nv_fp8_e4m3 v(__half2float(w[e]) * scale);
+  out[(size_t)n * K + k] = *reinterpret_cast<const uint8_t*>(&v);
+}
+// Plain LayerNorm [rows, C] f32 -> half + global absmax(|in|) in dMaxBits (zero host sync)
+__global__ void __launch_bounds__(256, 6)
+preCondLnMaxK(const float* __restrict__ in, half* __restrict__ outNorm, uint32_t* __restrict__ dMaxBits, size_t rows, int C) {
+  const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  const int lane = threadIdx.x & 31;
+  float mx = 0.f;
+  if (row < rows) {
+    const float* x = in + row * C;
+    half* y = outNorm + row * C;
+    if (C == 384) {
+      float xv[12], s = 0.f, v = 0.f;
+#pragma unroll
+      for (int k = 0; k < 12; ++k) { const float a = x[lane + k * 32]; xv[k] = a; s += a; mx = fmaxf(mx, fabsf(a)); }
+      for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+      const float mean = s / 384.f;
+#pragma unroll
+      for (int k = 0; k < 12; ++k) { const float d = xv[k] - mean; v += d * d; }
+      for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+      const float inv = rsqrtf(v / 384.f + 1e-5f);
+#pragma unroll
+      for (int k = 0; k < 12; ++k) y[lane + k * 32] = __float2half_rn((xv[k] - mean) * inv);
+    } else {
+      float s = 0.f, v = 0.f;
+      for (int c = lane; c < C; c += 32) { const float a = x[c]; s += a; mx = fmaxf(mx, fabsf(a)); }
+      for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+      const float mean = s / C;
+      for (int c = lane; c < C; c += 32) { const float d = x[c] - mean; v += d * d; }
+      for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+      const float inv = rsqrtf(v / C + 1e-5f);
+      for (int c = lane; c < C; c += 32) y[c] = __float2half_rn((x[c] - mean) * inv);
+    }
+  }
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  if (lane == 0 && mx > 0.f) atomicMax(dMaxBits, __float_as_uint(mx));
+}
+// Device-side f32 -> e4m3 quantization using absmax in *dMaxBits, writing 1/scale to *dInvScale (zero host sync)
+__global__ void __launch_bounds__(256)
+preCondQuant8K(const float* __restrict__ in, uint8_t* __restrict__ out8,
+               const uint32_t* __restrict__ dMaxBits, float* __restrict__ dInvScale, size_t elems4) {
+  const float mx = __uint_as_float(*dMaxBits);
+  const float sc = mx > 0.f ? (448.f / mx) : 1.f;
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i == 0) *dInvScale = 1.f / sc;
+  if (i >= elems4) return;
+  const float4 f = reinterpret_cast<const float4*>(in)[i];
+  const __nv_fp8x2_e4m3 e0(make_float2(f.x * sc, f.y * sc));
+  const __nv_fp8x2_e4m3 e1(make_float2(f.z * sc, f.w * sc));
+  const uint32_t packed = (uint32_t)*reinterpret_cast<const uint16_t*>(&e0) |
+                          ((uint32_t)*reinterpret_cast<const uint16_t*>(&e1) << 16);
+  reinterpret_cast<uint32_t*>(out8)[i] = packed;
+}
 // Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
@@ -2541,6 +2601,62 @@ inline void precomputeConditioning(DiffusionFold& f, const std::vector<float>& l
   if (f.calls == 0) { f.preWanted = levels; f.usePre = false; return; }
   precomputeNow(f, levels);
 }
+// Pre-diffusion conditioning GEMM via cuBLASLt with exact K=Cc (no bias-column padding) + fused BIAS epilogue.
+// Supports FP16 NN (100% exact FP16 for wNorm and --no-fp8 wRaw) and FP8 e4m3 TN with device scales (for 8-bit wRaw).
+inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
+                       int M, int N, int K, bool fp8, const float* dScaleA = nullptr, const float* dScaleB = nullptr) {
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  if (!lt) CB(cublasLtCreate(&lt));
+  const size_t wsSize = 4ull << 20;
+  void* ws = scratch<uint8_t>("pre.ltws", wsSize);
+  cublasLtMatmulDesc_t op;
+  CB(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+  const cublasOperation_t ta = fp8 ? CUBLAS_OP_T : CUBLAS_OP_N, tb = CUBLAS_OP_N;
+  CB(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+  CB(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+  if (fp8) {
+    const int8_t fast = 1;
+    CB(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast, sizeof(fast)));
+    CB(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dScaleA, sizeof(dScaleA)));
+    CB(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dScaleB, sizeof(dScaleB)));
+  }
+  const cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
+  CB(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep)));
+  const void* bp = bias;
+  CB(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof(bp)));
+  const cudaDataType_t dt = fp8 ? CUDA_R_8F_E4M3 : CUDA_R_16F;
+  cublasLtMatrixLayout_t la, lb, lc;
+  CB(cublasLtMatrixLayoutCreate(&la, dt, fp8 ? K : M, fp8 ? M : K, fp8 ? K : M));
+  CB(cublasLtMatrixLayoutCreate(&lb, dt, K, N, K));
+  CB(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, M, N, M));
+  struct AlgoKey { int M, N, K; bool fp8; bool operator<(const AlgoKey& o) const { return std::tie(M, N, K, fp8) < std::tie(o.M, o.N, o.K, o.fp8); } };
+  static LF_TLS std::map<AlgoKey, std::pair<cublasLtMatmulAlgo_t, bool>> algoCache;
+  auto& entry = algoCache[{ M, N, K, fp8 }];
+  if (!entry.second) {
+    cublasLtMatmulPreference_t pref;
+    CB(cublasLtMatmulPreferenceCreate(&pref));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsSize, sizeof(wsSize)));
+    cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+    CB(cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 16, res, &got));
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    int pick = -1;
+    // Prefer Hopper's large WGMMA tiles (421 for 73k FP16, 419 for 36k FP16, 423 for FP8) when offered by heuristic.
+    const int wantTile = fp8 ? 423 : (M >= 65536 ? 421 : 419);
+    for (int i = 0; i < got; ++i) {
+      if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > wsSize) continue;
+      if (pick < 0) pick = i;
+      int tile = 0; size_t sz = 0;
+      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS && tile == wantTile) {
+        pick = i; break;
+      }
+    }
+    if (pick >= 0) { entry.first = res[pick].algo; entry.second = true; }
+  }
+  const float one = 1.f, zero = 0.f;
+  CB(cublasLtMatmul(lt, op, &one, A, la, B, lb, &zero, C, lc, C, lc, entry.second ? &entry.first : nullptr, ws, wsSize, STREAM));
+  cublasLtMatrixLayoutDestroy(la); cublasLtMatrixLayoutDestroy(lb); cublasLtMatrixLayoutDestroy(lc);
+  cublasLtMatmulDescDestroy(op);
+}
 inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   const std::string P = "diffusion.conditioning";
   int S = (int)levels.size(), n = f.n;
@@ -2581,6 +2697,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   // levels so each GEMM stays a few thousand rows wide
   f.preG = false; DT_PRE_GN = DT_PRE_GR = nullptr;
   static const bool preGOn = !(getenv("AF3_PRE_G") && !atoi(getenv("AF3_PRE_G")));
+  static const bool preGLtOn = !(getenv("AF3_PRE_G_LT") && !atoi(getenv("AF3_PRE_G_LT")));
   TransformerCache& tc = TCACHE;
   const std::string Tn = "diffusion.transformer";
   if (preGOn && DIFF_HALF && tc.ready && !splitTokens() && sh::DLO < 0 && !ADA_RAW) {
@@ -2590,17 +2707,89 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     if (Cc == Cs && lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) {
       DT_PRE_GN = scratch<half>("pre.gN", rows * ldn);
       DT_PRE_GR = scratch<half>("pre.gR", rows * ldr);
-      half* cn = scratch<half>("pre.cn", rows * Ca);
-      half* condT = scratch<half>("pre.condT", rows * Ca);
-      layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Ca);
-      static const int preGChunkEnv = getenv("AF3_PRE_G_CHUNK") ? atoi(getenv("AF3_PRE_G_CHUNK")) : 16384;
-      const size_t maxSafe = std::max<size_t>(n, (size_t)((1ull << 30) / std::max(ldn, 1)) / n * n);
-      const size_t wantPer = preGChunkEnv <= 0 ? maxSafe : std::min(maxSafe, (size_t)std::max(1, preGChunkEnv / n) * n);
-      const size_t per = std::max<size_t>(n, wantPer);
-      for (size_t r0 = 0; r0 < rows; r0 += per) {
-        const size_t r = std::min(per, rows - r0);
-        linear<half, half>(cn + r0 * Ca, DT_PRE_GN + r0 * ldn, r, Ca, ldn, tc.wNorm);
-        linear<half, half>(condT + r0 * Ca, DT_PRE_GR + r0 * ldr, r, Ca, ldr, tc.wRaw);
+      if (preGLtOn && (Cc & 31) == 0 && (ldn & 15) == 0 && (ldr & 15) == 0) {
+        // Exact same precision contract as diffusionTransformer (line 1655):
+        // wNorm stays 100% FP16 (ligand bond geometry), wRaw uses e4m3 FP8 on Hopper AF3 in 8-bit mode.
+        static int af3OwnPre = -1;
+        static const bool ownPreHook = (FORGET_HOOKS.push_back([] { af3OwnPre = -1; }), true);
+        (void)ownPreHook;
+        if (af3OwnPre < 0) {
+          af3OwnPre = 1;
+          for (auto& kv : M.index)
+            if (kv.first.rfind("trunk.dialect.", 0) == 0 && kv.second.value != 0 && kv.first != "trunk.dialect.translateConformers") { af3OwnPre = 0; break; }
+        }
+        static const int raw8Env = getenv("AF3_PRE_G_RAW8") ? atoi(getenv("AF3_PRE_G_RAW8")) : -1;
+        const bool useRaw8 = raw8Env >= 0 ? (raw8Env != 0 && fp8Tensor()) : (fp8TriHopper() && af3OwnPre == 1);
+        const half* wn = Wh(tc.wNorm);
+        const half* bn = wn + (size_t)Cc * ldn;
+        const half* wr = Wh(tc.wRaw);
+        const half* br = wr + (size_t)Cc * ldr;
+        half* cn = scratch<half>("pre.cn", rows * Cc);
+        const size_t maxSafeN = std::max<size_t>(n, (size_t)((1ull << 30) / std::max(ldn, 1)) / n * n);
+        const size_t maxSafeR = std::max<size_t>(n, (size_t)((1ull << 30) / std::max(ldr, 1)) / n * n);
+        static const int preGChunkEnv = getenv("AF3_PRE_G_CHUNK") ? atoi(getenv("AF3_PRE_G_CHUNK")) : 16384;
+        const size_t wantN = preGChunkEnv <= 0 ? maxSafeN : std::min(maxSafeN, (size_t)std::max(1, preGChunkEnv / n) * n);
+        const size_t perN = std::max<size_t>(n, wantN);
+        const size_t perR = std::max<size_t>(n, maxSafeR);
+        if (useRaw8) {
+          struct PackedW8 { uint8_t* w = nullptr; float* dInvSc = nullptr; };
+          static std::map<const half*, PackedW8> packedRaw8;
+          static const bool raw8Hook = (FORGET_HOOKS.push_back([] {
+            for (auto& kv : packedRaw8) if (kv.second.dInvSc) cudaFree(kv.second.dInvSc);
+            packedRaw8.clear();
+          }), true);
+          (void)raw8Hook;
+          auto& pw = packedRaw8[wr];
+          if (!pw.w) {
+            const size_t ne = (size_t)Cc * ldr;
+            const float mx = tri90::absMaxH(wr, ne);
+            const float sc = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            const float invSc = 1.f / sc;
+            pw.w = tri90_wpool8(ne);
+            CK(cudaMalloc(&pw.dInvSc, sizeof(float)));
+            CK(cudaMemcpyAsync(pw.dInvSc, &invSc, sizeof(float), cudaMemcpyHostToDevice, STREAM));
+            condW8TransK<<<blocks(ne), 256, 0, STREAM>>>(wr, pw.w, sc, Cc, ldr);
+          }
+          uint32_t* dMaxBits = scratch<uint32_t>("pre.rawMax", 2);
+          float* dInvScX = reinterpret_cast<float*>(dMaxBits + 1);
+          uint8_t* cond8 = scratch<uint8_t>("pre.cond8", rows * Cc);
+          CK(cudaMemsetAsync(dMaxBits, 0, sizeof(uint32_t), STREAM));
+          preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, dMaxBits, rows, Cc);
+          const size_t elems4 = (rows * Cc) >> 2;
+          preCondQuant8K<<<blocks(elems4), 256, 0, STREAM>>>(f.preSingle, cond8, dMaxBits, dInvScX, elems4);
+          for (size_t r0 = 0; r0 < rows; r0 += perN) {
+            const size_t r = std::min(perN, rows - r0);
+            preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false);
+          }
+          for (size_t r0 = 0; r0 < rows; r0 += perR) {
+            const size_t r = std::min(perR, rows - r0);
+            preGLtGemm(pw.w, cond8 + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, true, pw.dInvSc, dInvScX);
+          }
+        } else {
+          half* condT = scratch<half>("pre.condT", rows * Cc);
+          layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Cc);
+          for (size_t r0 = 0; r0 < rows; r0 += perN) {
+            const size_t r = std::min(perN, rows - r0);
+            preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false);
+          }
+          for (size_t r0 = 0; r0 < rows; r0 += perR) {
+            const size_t r = std::min(perR, rows - r0);
+            preGLtGemm(wr, condT + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, false);
+          }
+        }
+      } else {
+        half* cn = scratch<half>("pre.cn", rows * Ca);
+        half* condT = scratch<half>("pre.condT", rows * Ca);
+        layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Ca);
+        static const int preGChunkEnv = getenv("AF3_PRE_G_CHUNK") ? atoi(getenv("AF3_PRE_G_CHUNK")) : 16384;
+        const size_t maxSafe = std::max<size_t>(n, (size_t)((1ull << 30) / std::max(ldn, 1)) / n * n);
+        const size_t wantPer = preGChunkEnv <= 0 ? maxSafe : std::min(maxSafe, (size_t)std::max(1, preGChunkEnv / n) * n);
+        const size_t per = std::max<size_t>(n, wantPer);
+        for (size_t r0 = 0; r0 < rows; r0 += per) {
+          const size_t r = std::min(per, rows - r0);
+          linear<half, half>(cn + r0 * Ca, DT_PRE_GN + r0 * ldn, r, Ca, ldn, tc.wNorm);
+          linear<half, half>(condT + r0 * Ca, DT_PRE_GR + r0 * ldr, r, Ca, ldr, tc.wRaw);
+        }
       }
       f.preG = true; f.preLdn = ldn; f.preLdr = ldr;
     }
