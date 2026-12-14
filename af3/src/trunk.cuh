@@ -3015,12 +3015,15 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   const size_t qbElems = vecQ ? (size_t)n * (Wd >> 3) : (size_t)n * Wd;
   if constexpr (std::is_same_v<T, half>) {
     static const bool stFused = !(getenv("AF3_ST_FUSED") && !atoi(getenv("AF3_ST_FUSED")));
-    if (stFused && d == 24 && n <= 1024 && ccMajor() >= 8) {
+    // (the head's keys and values whole in shared memory: 109 KB at 1024 tokens, past an SM86/89 card's 99 KB from 897 - there
+    // the unfused path below)
+    const int NP = (n + 63) & ~63, NW = std::min(8, NP / 64);
+    const size_t smem = (size_t)2 * NP * d * sizeof(half) + (size_t)NW * 16 * (2 + d) * sizeof(float);
+    if (stFused && d == 24 && n <= 1024 && ccMajor() >= 8 && fitsSmem(smem)) {
       T* o = scratch<T>("st.o", (size_t)n * Wd);
-      const int NP = (n + 63) & ~63, NW = std::min(8, NP / 64);
-      const size_t smem = (size_t)2 * NP * d * sizeof(half) + (size_t)NW * 16 * (2 + d) * sizeof(float);
       static LF_TLS size_t granted = 0;
-      if (smem > 48 * 1024 && smem > granted) { CK(cudaFuncSetAttribute(singleAttnFusedK<24>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); granted = smem; }
+      // (smemAttrNamed: under its lock and only ever raising - a raw attribute here could lower another --multi worker's grant)
+      if (smem > 48 * 1024 && smem > granted) { smemAttrNamed(singleAttnFusedK<24>, smem, "singleAttnFusedK<24>"); granted = smem; }
       singleAttnFusedK<24><<<dim3((unsigned)((n + 15) / 16), (unsigned)heads), 32 * NW, smem, STREAM>>>(
           qkvg, W(A + ".qBias"), pl, stPlStride ? stPlStride : pairs, seqMask, o, n, heads, 1.f / sqrtf((float)d), gateBias);
       linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
