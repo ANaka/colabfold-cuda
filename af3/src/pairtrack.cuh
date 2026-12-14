@@ -2597,10 +2597,16 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const std::string inPre = pre + ".triangleMultiplicationIncoming";
       const int np8 = trianglePlaneSize(n);
       if ((np8 % 16) == 0 && lenW(inPre + ".projection") == (size_t)2 * C * C) {
+#if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
+        static const bool toutFold = !getenv("AF3_TOUT_FOLD") || atoi(getenv("AF3_TOUT_FOLD"));
+#else
+        constexpr bool toutFold = false;
+#endif
+        const half* win = toutFold
+            ? tin90::packed4iFolded(Wh(inPre + ".projection"), Wh(inPre + ".gate"), W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"))
+            : tin90::packed4<true>(Wh(inPre + ".projection"), Wh(inPre + ".gate"));
         tout90::FUSE_TIN16 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
-                               MASK_ALL_ONES ? nullptr : mask,
-                               tin90::packed4<true>(Wh(inPre + ".projection"), Wh(inPre + ".gate")),
-                               nullptr, nullptr, n, np8 };
+                               MASK_ALL_ONES ? nullptr : mask, win, nullptr, nullptr, n, np8 };
       }
     }
   }
@@ -2637,7 +2643,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
               lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))
             R = n;
         }
-        if (R == (size_t)n && (!k8 || (q8 && n >= 320))) {
+        static const int tgMin8 = getenv("AF3_TOUTGIN_MIN") ? atoi(getenv("AF3_TOUTGIN_MIN")) : 192;
+        if (R == (size_t)n && (!k8 || (q8 && n >= tgMin8))) {
           const int stride = (n + 7) / 8 * 8;
           const std::string gPre = pre + ".pairAttention1";
           const std::string qkvg = qkvgWeight(gPre, C, Wd, true);

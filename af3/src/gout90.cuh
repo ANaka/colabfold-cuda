@@ -515,16 +515,26 @@ __global__ void packF16RingK(const half* __restrict__ w1, const half* __restrict
     dst[idx] = w2[(size_t)(64 * j + c) * 128 + (size_t)r];
   }
 }
-// Same ring layout, reading W1 from K-major [1024][128] (e.g. foldZeroSumRows output)
-__global__ void packF16RingFromKmK(const half* __restrict__ w1Km, const half* __restrict__ w2, half* __restrict__ dst) {
-  const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-  if (idx >= 24 * 128 * 64) return;
-  const int slot = idx >> 13, rem = idx & 8191, r = rem >> 6, c = rem & 63;
-  const int j = slot / 3, h = slot - 3 * j;
-  if (h < 2) {
-    dst[idx] = w1Km[(size_t)(h * 512 + 64 * j + (r & 63)) * 128 + (size_t)(64 * (r >> 6) + c)];
+// Direct zero-sum shifted-LN (c = 0.25) pack for F16 SwiGLU ring (OPUS bac02831): folds gmT/btT into W1 with zero extra allocation.
+// Launch <<<1536, 128>>>: blocks 0..1023 fold W1 column n across k=0..127; blocks 1024..1535 copy W2 unchanged.
+__global__ void packF16RingFoldK(const half* __restrict__ w1, const half* __restrict__ w2,
+                                 const float* __restrict__ gmT, const float* __restrict__ btT, half* __restrict__ dst) {
+  const int blk = (int)blockIdx.x, t = (int)threadIdx.x;
+  if (blk < 1024) {
+    const int n = blk, k = t;
+    const float w = __half2float(w1[(size_t)k * 1024 + n]);
+    const float a = gmT[k] * w;
+    float sA = a, sB = btT[k] * w;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) { sA += __shfl_xor_sync(~0u, sA, o); sB += __shfl_xor_sync(~0u, sB, o); }
+    __shared__ float pA[4], pB[4];
+    if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
+    __syncthreads();
+    const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / 128.f);
+    dst[(size_t)(3 * ((n >> 6) & 7) + (n >> 9)) * 8192 + (size_t)((k >> 6) * 64 + (n & 63)) * 64 + (k & 63)] = __float2half_rn(a + delta);
   } else {
-    dst[idx] = w2[(size_t)(64 * j + c) * 128 + (size_t)r];
+    const int k = blk - 1024, r = t;
+    dst[(size_t)(3 * (k >> 6) + 2) * 8192 + (size_t)64 * r + (k & 63)] = w2[(size_t)k * 128 + r];
   }
 }
 // w [N][K] f16 (kMajor) -> out [rows of rowBytes]: row (n0 + n) holds K e4m3 bytes of w[n][k0 + perm(k)] x scale, zero-padded
@@ -1178,17 +1188,17 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         wgFence();
         chainRS64(a, af, desc(sWu + s1 * 16384));
         wgCommit();
-        barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
-        wgFence();
-        chainRS64(b, af, desc(sWu + s2 * 16384));
-        wgCommit();
         if constexpr (OPT) {
           if (j > 0) {
-            asm volatile("wgmma.wait_group.sync.aligned 2;\n" ::: "memory");
+            wgWait1();
             __syncwarp();
             if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT);
           }
         }
+        barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
+        wgFence();
+        chainRS64(b, af, desc(sWu + s2 * 16384));
+        wgCommit();
         wgWait1();
         fenceF(a);
         __syncwarp();
@@ -1365,17 +1375,18 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     auto key = std::make_tuple(ft.W1, ft.W2, gtFold ? ft.gmT : nullptr, gtFold ? ft.btT : nullptr, gtFold);
     half*& d = f16RingMade[key];
     if (!d) {
-      const half* w1F = gtFold ? foldZeroSumRows(ft.W1, 2 * tr90::I, 0, 2 * tr90::I, ft.gmT, ft.btT) : nullptr;
       CK(cudaMalloc(&d, (size_t)24 * 128 * 64 * sizeof(half)));
       cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
       CK(cudaStreamIsCapturing(STREAM, &cap));
+      auto launchPack = [&](cudaStream_t st) {
+        if (gtFold) packF16RingFoldK<<<1536, 128, 0, st>>>(ft.W1, ft.W2, ft.gmT, ft.btT, d);
+        else        packF16RingK<<<(24 * 128 * 64 + 255) / 256, 256, 0, st>>>(ft.W1, ft.W2, d);
+      };
       if (cap == cudaStreamCaptureStatusNone) {
-        if (gtFold) packF16RingFromKmK<<<(24 * 128 * 64 + 255) / 256, 256, 0, STREAM>>>(w1F, ft.W2, d);
-        else        packF16RingK<<<(24 * 128 * 64 + 255) / 256, 256, 0, STREAM>>>(ft.W1, ft.W2, d);
+        launchPack(STREAM);
       } else {
         if (!f16RingSide) CK(cudaStreamCreate(&f16RingSide));
-        if (gtFold) packF16RingFromKmK<<<(24 * 128 * 64 + 255) / 256, 256, 0, f16RingSide>>>(w1F, ft.W2, d);
-        else        packF16RingK<<<(24 * 128 * 64 + 255) / 256, 256, 0, f16RingSide>>>(ft.W1, ft.W2, d);
+        launchPack(f16RingSide);
         CK(cudaStreamSynchronize(f16RingSide));
       }
     }

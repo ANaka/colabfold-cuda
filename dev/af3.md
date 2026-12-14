@@ -3620,3 +3620,25 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2375.6 -> 2360.3 (-15.3 ms, tr -8.2, df -5.9, same=True, 1.65x)` | `--no-fp8`: `3154.3 -> 3140.6 (-13.7 ms, tr -5.9, df -6.1, same=True, 1.24x)`
   - **RF3 261 (`50s`)**: `526.1 -> 517.8 (-8.3 ms, tr -9.8, 2.12x)` | `--no-fp8`: `612.6 -> 599.9 (-12.7 ms, tr -13.4, 1.83x)`
 - **Gates**: 4/4 `dev/seedspread.py` PASS vs `main` (`261 8b`: `p=0.270, d_pLDDT -0.01+-0.02`; `261 16b`: `p=0.518, +0.02+-0.02`; `522 8b`: `p=0.882, +0.07+-0.11`, chain `p=0.451`; `522 16b`: `p=0.499, +0.01+-0.10`, chain `p=0.373`); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`; 3 single-seed baselines updated for 1-ULP shifted-LN/`BFG` rounding: `af3-glycan` improved `43.68->46.44`, `ligand 0.035->0.017 A`, `openbind0-6mrr` `1.728->1.808 A`, `af3-kitchen-sink` `86.27->83.71`); `LF_E8_SAT=1 --no-fp8` = 0 sites, 8b = 0 ppm on 6/7 sites (`0.0133 ppm` on `down8Scale`); `C751x = 19, C7520 = 0`.
+
+
+### Commit X39 (`neon-opt-h100`): `toutgTin90K16` BFG + Zero-Sum `tin` Fold, `AF3_TOUTGIN_MIN=192`, `toutGin90K` `LM=3`/`BFG`, `tin90` P16 Edge, `flash90` `maskBias`/`lateWait`, `goutTrans90K` Early `W2` & `tok90` Desc Add
+- **Changes (`C751x = 19`, `C7520 = 0`, `STACK:0` on all modified kernels; 4/4 bit-exact with all `FOLD/LM=0, TOUTGIN_MIN=320` vs X38)**:
+  - `af3/src/tout90.cuh` + `af3/src/pairtrack.cuh`:
+    - **Original `toutgTin90K16` `BFG` + Phase 2 zero-sum shifted-LN (`fmaf(-mA, rA, 0.25f)`)**: `pairtrack.cuh` passes `tin90::packed4iFolded` into `FUSE_TIN16.packedWin` when `AF3_TOUT_FOLD=1`, eliminating `sGin`/`sBin` startup & all 32 `LDS.64` + 64 `FFMA`/tile in Phase 2, and upgrading Phase 1 gate + residual to `bf16x2` (`REG:222..224 STACK:0`).
+    - **Original `AF3_TOUTGIN_MIN=192` default** (lowered from `320` in `pairtrack.cuh`): with `LM=3`/`BFG` + `ldmatrix/stmatrix.x4`, fused `toutGin90K` now beats unfused `toutg90K + gin90K` at 261 tokens 8-bit (`tr -3.5 ms` AF3 261, `-1.9 ms` OpenBind-0 261, `-1.9 ms` / total `-2.7 ms` RF3 261).
+    - OPUS `bac02831` **`toutGin90K` `LM=3` + `BFG`** (`AF3_TOUTGIN_LM=3` default using `gout90::foldZeroSumRows` for `Wqkv` + `Wb`, stacked cleanly inside our X38 `ldmatrix/stmatrix.x4` loop, `REG:213..214 STACK:0`).
+  - `af3/src/tin90.cuh`: OPUS `bac02831` **`tin90` P16 4-row edge packing (`AF3_TIN16_EDGE=1`)**, stacked cleanly with our `SWIZZLE_128B` (`colA = (2u * wiw) ^ (tail ? 0u : (chLoc & 7u))`) + `FOLD=true` (`REG:134 STACK:0`, isolated `tr -0.5 ms` at 261, `-1.4 ms` / total `-2.1 ms` at 522).
+  - `af3/src/flash90.cuh`: H100A `058b6996` `maskBias()` (`PRE_MASK = (MIXED && RB && BT <= 18) || LONG_BIAS`, keeping `BT==22` & `!RB` `mixedStream64` exact), H100A `cc41d5f9` `lateWait` (`RB && (MIXED || LONG_BIAS)` deferring K/V `barWait` past resident bias `ldmatrix.x4` and `overlap` PV drain), and OPUS `bac02831` producer `#pragma unroll 1`. Verified RF3 6MRR served `15/15` bit-identical to cold in both 8-bit and 16-bit.
+  - `af3/src/gout90.cuh`: OPUS `bac02831` early `W2` release in `goutTrans90K` (`!E8`, retiring previous `W2` before `barWait(wFull + s2)`) and single-kernel `packF16RingFoldK<<<1536, 128>>>` (zero intermediate `[1024][128]` allocation).
+  - `af3/src/tok90.cuh` + `af3/src/trans90.cuh`: OPUS `bac02831` descriptor add (`dk64 + 2ull`, `dv64 + kk*64`, `dv32 + kk*32`) across `tok90K`/`tok90R2SingleK`/`tok90R3OneWaveK`, deferred gate TMA & uniform `wg` in `tok90R3OneWaveK`, and uniform `cw` in `trans64_90K`/`msaOutTrans64K`.
+- **Warm `--serve` ABBA vs `6eba5c3e` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `714.2 -> 706.2 (-8.0 ms, tr 338.3->330.6, 1.90x)` | `--no-fp8`: `858.5 -> 855.8 (-2.7 ms, tr -1.8, 1.57x)`
+  - **AF3 522**: `2233.2 -> 2230.2 (-3.0 ms, tr -1.4, 1.84x)` | `--no-fp8`: `2651.3 -> 2639.7 (-11.6 ms, tr -8.4, 1.56x)`
+  - **Boltz-2 522**: `3326.2 -> 3317.9 (-8.3 ms, tr -5.8, 1.96x)` | `--no-fp8`: `4306.8 -> 4298.9 (-7.9 ms, tr -7.1, 1.52x)`
+  - **Chai-1 261**: `1380.3 -> 1377.8 (-2.5 ms, same=True, 2.75x)` | `--no-fp8`: `1885.6 -> 1884.9 (-0.7 ms, same=True, 2.01x)`
+  - **Chai-1 522**: `4107.4 -> 4108.1 (+0.7 ms, same=True, 2.99x)` | `--no-fp8`: `5740.6 -> 5738.0 (-2.6 ms, same=True, 2.14x)`
+  - **OpenBind-0 261**: `718.9 -> 714.9 (-4.0 ms, tr -3.4, 1.88x)` | `--no-fp8`: `861.6 -> 859.0 (-2.6 ms, tr -3.0, 1.56x)`
+  - **OpenDDE 261**: `2343.4 -> 2342.1 (-1.3 ms, same=True, 1.66x)` | `--no-fp8`: `3129.9 -> 3126.9 (-3.0 ms, same=True, 1.24x)`
+  - **RF3 261 (`50s`)**: `513.4 -> 511.8 (-1.6 ms, tr -4.4, 2.15x)` | `--no-fp8`: `597.4 -> 599.1 (+1.7 ms, 1.83x)`
+- **Gates**: 4/4 `dev/seedspread.py` PASS vs `main` (`261 8b p=0.276 d_pLDDT=-0.01`, `261 16b p=0.472 +0.02`, `522 8b p=0.932 +0.09 chain 0.418`, `522 16b p=0.478 -0.02 chain 0.404`); `LF_E8_SAT=1 --no-fp8` = 0 sites; `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (1 single-seed baseline updated: `af3-kitchen-sink` improved `83.71 -> 86.54`, `pTM 0.8628 -> 0.8833` due to `toutGin90K` `LM=3`/`BFG` 1-ULP rounding).

@@ -272,21 +272,22 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       }
       fenceR(S);
       wgFence();
+      const uint64_t dk64 = desc64(kS);
       if constexpr (keys == 16) {
-        mmaSTail(S, qa[0], desc64(kS));
-        mmaSTail(S, qa[1], desc64(kS + 32));
+        mmaSTail(S, qa[0], dk64);
+        mmaSTail(S, qa[1], dk64 + 2ull);
         mmaSTail(S, qa[2], desc32(kS + PL32));
       } else if constexpr (keys == 32) {
-        mmaSHalf(S, qa[0], desc64(kS));
-        mmaSHalf(S, qa[1], desc64(kS + 32));
+        mmaSHalf(S, qa[0], dk64);
+        mmaSHalf(S, qa[1], dk64 + 2ull);
         mmaSHalf(S, qa[2], desc32(kS + PL32));
       } else if constexpr (keys == 48) {
-        mmaS48(S, qa[0], desc64(kS));
-        mmaS48(S, qa[1], desc64(kS + 32));
+        mmaS48(S, qa[0], dk64);
+        mmaS48(S, qa[1], dk64 + 2ull);
         mmaS48(S, qa[2], desc32(kS + PL32));
       } else {
-        mmaS(S, qa[0], desc64(kS));
-        mmaS(S, qa[1], desc64(kS + 32));
+        mmaS(S, qa[0], dk64);
+        mmaS(S, qa[1], dk64 + 2ull);
         mmaS(S, qa[2], desc32(kS + PL32));
       }
       wgCommit();
@@ -386,10 +387,11 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       }
       fenceR(S); fenceF(o0); fenceF(o1);
       wgFence();
+      const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + PL32);
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
-        mmaO(o0,   S + 4 * kk, desc64(vS + kk * 1024));
-        mmaO16(o1, S + 4 * kk, desc32(vS + PL32 + kk * 512));
+        mmaO(o0,   S + 4 * kk, dv64 + (uint64_t)(kk * 64));
+        mmaO16(o1, S + 4 * kk, dv32 + (uint64_t)(kk * 32));
       }
       wgCommit();
       l0 += p0;
@@ -648,10 +650,11 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
       }
     }
     fenceR(S); wgFence();
+    const uint64_t dk64 = desc64(kS);
     if constexpr (keys == 16) {
-      mmaSTail(S, qa[0], desc64(kS)); mmaSTail(S, qa[1], desc64(kS + 32)); mmaSTail(S, qa[2], desc32(kS + PL32));
+      mmaSTail(S, qa[0], dk64); mmaSTail(S, qa[1], dk64 + 2ull); mmaSTail(S, qa[2], desc32(kS + PL32));
     } else {
-      mmaS(S, qa[0], desc64(kS)); mmaS(S, qa[1], desc64(kS + 32)); mmaS(S, qa[2], desc32(kS + PL32));
+      mmaS(S, qa[0], dk64); mmaS(S, qa[1], dk64 + 2ull); mmaS(S, qa[2], desc32(kS + PL32));
     }
     wgCommit();
   };
@@ -705,10 +708,11 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
       p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
     }
     fenceR(S); fenceF(o0); fenceF(o1); wgFence();
+    const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + PL32);
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
-      mmaO(o0,   S + 4 * kk, desc64(vS + kk * 1024));
-      mmaO16(o1, S + 4 * kk, desc32(vS + PL32 + kk * 512));
+      mmaO(o0,   S + 4 * kk, dv64 + (uint64_t)(kk * 64));
+      mmaO16(o1, S + 4 * kk, dv32 + (uint64_t)(kk * 32));
     }
     wgCommit();
     l0 += p0; l1 += p1;
@@ -838,7 +842,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* qFull = full + NST;
-  const int tid = threadIdx.x, wg = tid >> 7, warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int n = p.n, h = (int)blockIdx.x, row = (int)blockIdx.y, qg0 = 3 * (int)blockIdx.z;
   const int q0 = (qg0 + wg) * BQ;
   const bool bPre = p.biasPre;
@@ -881,10 +885,6 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
     tma3(su(smem) + L::QGS + 2 * KV_B, &p.mg, qFull, h * D, (qg0 + 1) * BQ, row);
     tma3(su(smem) + L::QGS + 4 * KV_B, &p.mg, qFull, h * D, (qg0 + 2) * BQ, row);
     issueTile(0, !bPre);
-    barExpect(qFull + 1, (uint32_t)(R * KV_B));
-    tma3(su(smem) + L::QGS + KV_B,     &p.mg, qFull + 1, 3 * Wd + h * D, qg0 * BQ,       row);
-    tma3(su(smem) + L::QGS + 3 * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 1) * BQ, row);
-    tma3(su(smem) + L::QGS + 5 * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 2) * BQ, row);
     issueTile(1, !bPre);
   }
 
@@ -937,10 +937,11 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       }
     }
     fenceR(S); wgFence();
+    const uint64_t dk64 = desc64(kS);
     if constexpr (keys == 16) {
-      mmaSTail(S, qa[0], desc64(kS)); mmaSTail(S, qa[1], desc64(kS + 32)); mmaSTail(S, qa[2], desc32(kS + PL32));
+      mmaSTail(S, qa[0], dk64); mmaSTail(S, qa[1], dk64 + 2ull); mmaSTail(S, qa[2], desc32(kS + PL32));
     } else {
-      mmaS(S, qa[0], desc64(kS)); mmaS(S, qa[1], desc64(kS + 32)); mmaS(S, qa[2], desc32(kS + PL32));
+      mmaS(S, qa[0], dk64); mmaS(S, qa[1], dk64 + 2ull); mmaS(S, qa[2], desc32(kS + PL32));
     }
     wgCommit();
   };
@@ -994,10 +995,11 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
     }
     fenceR(S); fenceF(o0); fenceF(o1); wgFence();
+    const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + PL32);
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
-      mmaO(o0,   S + 4 * kk, desc64(vS + kk * 1024));
-      mmaO16(o1, S + 4 * kk, desc32(vS + PL32 + kk * 512));
+      mmaO(o0,   S + 4 * kk, dv64 + (uint64_t)(kk * 64));
+      mmaO16(o1, S + 4 * kk, dv32 + (uint64_t)(kk * 32));
     }
     wgCommit();
     l0 += p0; l1 += p1;
@@ -1022,6 +1024,12 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
     loadAndQK(Scur, stCur, t + 1);
     wgWait0();
     softmaxAndScale(Scur, t + 1);
+  }
+  if (tid == 0) {
+    barExpect(qFull + 1, (uint32_t)(R * KV_B));
+    tma3(su(smem) + L::QGS + KV_B,     &p.mg, qFull + 1, 3 * Wd + h * D, qg0 * BQ,       row);
+    tma3(su(smem) + L::QGS + 3 * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 1) * BQ, row);
+    tma3(su(smem) + L::QGS + 5 * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 2) * BQ, row);
   }
   issuePVAndSumL(Scur, stCur);
   wgWait0();

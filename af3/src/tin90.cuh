@@ -89,7 +89,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
-  if constexpr (EDGE) {
+  if constexpr (EDGE && !P16) {
     // At Lp=288, the contraction reads 16 more columns than the short
     // tiles write. Scratch may be shared between captured passes.
     const int pad = p.tilesRow * 64 + 16;
@@ -261,8 +261,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             const int nb = n4 + m;
             const int nbb = SWZ ? (nb ^ 1) : nb;
             float2 bp = make_float2(0.f, 0.f), bg = bp;
-            if (!interleaved && p.bias) { bp = __ldg(reinterpret_cast<const float2*>(p.bias + blk * 128 + 8 * (off + nb) + 2 * q)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + blk * 128 + 8 * (off + nb) + 2 * q)); }
-            if (p.pk && !p.bias) {
+            if constexpr (!FOLD) {
+              if (!interleaved && p.bias) { bp = __ldg(reinterpret_cast<const float2*>(p.bias + blk * 128 + 8 * (off + nb) + 2 * q)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + blk * 128 + 8 * (off + nb) + 2 * q)); }
+            }
+            if (p.pk && (FOLD || !p.bias)) {
               auto gate2 = [](float p0, float p1, float g0, float g1, uint32_t hm) {
                 uint32_t t, r;
                 asm("{\n .reg .b32 h;\n mul.rn.bf16x2 h, %1, %2;\n tanh.approx.bf16x2 %0, h;\n}\n" : "=r"(t) : "r"(packB2(g0, g1)), "r"(0x3F003F00u));
@@ -281,7 +283,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             const uint32_t chLoc = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
             const uint32_t ch = 4u * (uint32_t)(off + n4) + chLoc;
             const uint32_t rowBase = sP + ((mrow & 1) ? 8192u : 0u) + ch * 128u;
-            const uint32_t colA = (2u * wiw) ^ (chLoc & 7u);
+            const uint32_t colA = (2u * wiw) ^ (tail ? 0u : (chLoc & 7u));
             asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(rowBase + 16u * colA), "r"(pA[0]), "r"(pA[1]), "r"(pA[2]), "r"(pA[3]) : "memory");
             asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(rowBase + 16u * (colA ^ 1u)), "r"(pB[0]), "r"(pB[1]), "r"(pB[2]), "r"(pB[3]) : "memory");
           } else {
@@ -295,7 +297,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
         if (issuer) {
-          store3(&p.ma, sP, j0, i, 64 * blk); store3(&p.mb, sP + 8192u, j0, i, 64 * blk);
+          store3(tail ? maEdge : &p.ma, sP, j0, i, 64 * blk); store3(tail ? mbEdge : &p.mb, sP + 8192u, j0, i, 64 * blk);
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
         return;
@@ -308,7 +310,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       const uint32_t mrow = lane & 7, mch = mrow >> 1;
       const uint32_t hmAB = packH(0.5f * mA, 0.5f * mB);
 #if !defined(AF3_TIN_FAST) || AF3_TIN_FAST
-      if (p.pk && !p.bias) {
+      if (p.pk && (FOLD || !p.bias)) {
 #pragma unroll
         for (int n4 = 0; n4 < count; n4 += 4) {
           uint32_t pk[4];
@@ -431,7 +433,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   };
   // Each worker handles at most one 4x16 tile. Keep its indexing out of the full-tile loop.
   int nFull = nIter;
-  if constexpr (EDGE) nFull = (body - first + stride - 1) / stride;
+  if constexpr (EDGE) nFull = first < body ? (body - first + stride - 1) / stride : 0;
   for (int k = 0; k < nFull; ++k) step(k, false);
   if constexpr (EDGE) if (nFull < nIter) step(nFull, true);
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
@@ -591,7 +593,30 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
     }
     p.tiles = L * p.tilesRow;
   }
-  if (tin3) return launchThreeSwzFold<true>(p, sms, tinSwz, tinFold);
+  if (tin3) {
+    static const bool tinEdge16 = !(getenv("AF3_TIN16_EDGE") && !atoi(getenv("AF3_TIN16_EDGE")));
+    const int rem = L & 63;
+    const int eTiles = L * (L / 64) + (L + 3) / 4;
+    const int eGrid = std::min((eTiles + 2) / 3, sms);
+    if (tinEdge16 && L >= 129 && rem >= 1 && rem <= 16 && Lp == (L / 64) * 64 + 16 && (L + 3) / 4 <= 3 * eGrid) {
+      EdgeParams e{};
+      static_cast<Params&>(e) = p;
+      e.a = nullptr; e.b = nullptr;
+      e.tilesRow = L / 64;
+      e.body = L * e.tilesRow;
+      e.tiles = eTiles;
+      const uint64_t fast = C * 2, slow = fast * L;
+      e.mt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {C, (uint64_t)L, (uint64_t)L},
+                        {T ? slow : fast, T ? fast : slow}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
+      auto edgeMap = [&](__nv_bfloat16* v) {
+        return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, v, {(uint64_t)Lp, (uint64_t)Lp, C},
+                          {(uint64_t)Lp * 2, plane * 2}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+      };
+      e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
+      return launchThreeSwzFold<true>(e, sms, tinSwz, tinFold);
+    }
+    return launchThreeSwzFold<true>(p, sms, tinSwz, tinFold);
+  }
   static LF_TLS bool attr = false;
   constexpr int SM = Lay<false, 2, true>::SMEM;
   if (!attr) { smemAttrNamed((tin90K<false, 2, Params, true>), (size_t)SM, "tin90::tin90K<false,2,P16>"); attr = true; }

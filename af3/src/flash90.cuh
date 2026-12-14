@@ -550,6 +550,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           }
         }
         if constexpr (QSLOTS == 2) issueQG(k + 1);
+#pragma unroll 1
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = (int)(u % PNST);
           if (u >= (uint32_t)PNST) barWait(empty + s, ((u / PNST) - 1u) & 1u);
@@ -611,6 +612,28 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   uint32_t bPhase = 0; (void)bPhase;
   int curCmb = -1; (void)curCmb;
   bool biasIn = false; (void)biasIn;
+  // H100A 058b6996: mask padded keys once per resident bias load (excludes BT==22 and !RB streaming).
+  constexpr bool PRE_MASK = (MIXED && RB && BT <= 18) || LONG_BIAS;
+  auto maskBias = [&] {
+    const int valid = n - (tiles - 1) * BK;
+    const int r = tid / 16;
+    const int c = TAIL_K - 16 + (tid & 15);
+    const int off = biasOffset + (tiles - 1) * BIAS_B + r * 128 + ((c * 2) ^ ((r & 7) << 4));
+    if (c >= valid) {
+      *reinterpret_cast<uint16_t*>(smem + off) = 0xfc00;
+      *reinterpret_cast<uint16_t*>(smem + off + BIAS_B / 2) = 0xfc00;
+      if (paired) {
+        *reinterpret_cast<uint16_t*>(smem + off + tiles * BIAS_B) = 0xfc00;
+        *reinterpret_cast<uint16_t*>(smem + off + tiles * BIAS_B + BIAS_B / 2) = 0xfc00;
+      }
+    }
+    asm volatile("bar.sync 1, 512;" ::: "memory");
+  };
+  constexpr bool earlyMask = MIXED && RB && BT <= 18 && SHORT_K && (K8 || BT == 18);
+  if constexpr (earlyMask) {
+    barWait(bBar, 0);
+    maskBias();
+  }
   for (;; ++k) {
     const int wr = (MS > 0) ? (wg % CRR) : (paired ? wg % 2 : wg % RR);
     const int wq = (MS > 0) ? (wg / CRR) : (paired ? wg / 2 : wg / RR);
@@ -633,9 +656,17 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       if (!itemAt(k, qt, row0, h, cmb)) break;
     }
     if constexpr (RB && SPLIT_TAIL) {
-      if (cmb != curCmb) { barWait(bBar, bPhase & 1u); curCmb = cmb; ++bPhase; }
-    } else if constexpr (RB) {
-      if (!biasIn) { barWait(bBar, 0); biasIn = true; }
+      if (cmb != curCmb) {
+        barWait(bBar, bPhase & 1u);
+        if constexpr (LONG_BIAS) maskBias();
+        curCmb = cmb; ++bPhase;
+      }
+    } else if constexpr (RB && !earlyMask) {
+      if (!biasIn) {
+        barWait(bBar, 0);
+        if constexpr (PRE_MASK) maskBias();
+        biasIn = true;
+      }
     }
     const int q0 = (qt * TQ + wq) * BQ;
     const bool live = row0 + wr < p.rows;
@@ -745,10 +776,12 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
     static_assert(TAIL_K == 16 || D == 32 || D == 64, "32/48-key tails need D=32 or D=64");
     constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
+    // H100A cc41d5f9: resident bias already passed bBar, so defer K/V barWait until after bias ldmatrix and PV drain.
+    constexpr bool lateWait = RB && (MIXED || LONG_BIAS);
     auto attend = [&](int t, auto width) {
       constexpr int N = decltype(width)::value;
       const int s = (int)(u % CNST);
-      barWait(full + s, (u / CNST) & 1u);
+      if constexpr (!lateWait) barWait(full + s, (u / CNST) & 1u);
       const uint32_t st = su(smem) + s * (MS > 0 ? CSTG : stageBytes);
       const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
       uint32_t S[N / 4];
@@ -759,12 +792,14 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
           S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
         }
-        if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
+        if constexpr (!PRE_MASK) {
+          if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
 #pragma unroll
-          for (int nb = 0; nb < N / 8; ++nb) {
-            const int jg = t * BK + nb * 8 + tig * 2;
-            if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
-            if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+            for (int nb = 0; nb < N / 8; ++nb) {
+              const int jg = t * BK + nb * 8 + tig * 2;
+              if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
+              if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+            }
           }
         }
       }
@@ -779,6 +814,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           if (lane == 0) barArrive(empty + (s ? s - 1 : CNST - 1));
         }
       }
+      if constexpr (lateWait) barWait(full + s, (u / CNST) & 1u);
       fenceR(S);
       wgFence();
       if constexpr (N == 16 && !K8) {
