@@ -1466,7 +1466,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           useQ4 = (w12 < w8) && ((long long)w8 * 80 > (long long)w12 * 132);
         }
       }
-      if (atomAttH2On()) {
+      if (atomAttH2On() && !st.keyMasked) {
         const half* plH = reinterpret_cast<const half*>(bc.pairLogits) + (size_t)(part ? ATOM_S0 : 0) * heads * sh.queries * sh.keys;
         auto k = useQ4 ? (sf ? atomAttentionMMAQ4H2<32, 128, true> : atomAttentionMMAQ4H2<32, 128, false>)
                        : (sf ? atomAttentionMMA1WH2<32, 128, true> : atomAttentionMMA1WH2<32, 128, false>);
@@ -2107,7 +2107,7 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
   if (!ATOM_HALF || D != 32 || queries != 32 || keys != 128 || logits.empty()) return;
   size_t per = (size_t)subsets * heads * 32 * 128;
   float* tmp = scratch<float>("apl.flat", per);
-  if (atomAttH2On()) {
+  if (atomAttH2On() && !keyMasked) {
     for (float* pl : logits) {
       packAtomPairLogitsMMAK_H2<<<blocks(per / 4), 256, 0, STREAM>>>(
         pl, qMask, kMask, reinterpret_cast<uint2*>(tmp), subsets, heads, keyMasked);

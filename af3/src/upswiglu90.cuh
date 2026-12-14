@@ -656,9 +656,106 @@ struct CtParams {
   CUtensorMap tmW;
   CUtensorMap tmX;
   CUtensorMap tmO;
-  int T, Hd, K;
+  half* out;
+  int T, Hd, K, mTiles;
   float scIn, scOut;
 };
+
+// ZeroY 3-WG FP16 C = X @ W^T fused SwiGLU (BM=192, BN=192 -> 96 cols, BK=64, ST=4, 192 KB SMEM, REG:128 STACK:0):
+// Reuses packUpW16Ct's 16-row [8 gate, 8 val] interleave so gate & val pairs sit in registers, with 1+1 boxR=192 TMA,
+// PDL weight preload, exact F32 SwiGLU, and 4-shuffle ZeroY direct STG.128 (eliminating sOut SMEM + TMA stores).
+__global__ void __launch_bounds__(384, 1)
+upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 192, BN = 192, BK = 64, ST = 4;
+  constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3, nch = p.K >> 6;
+  const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
+    fence_barrier_init();
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, bars + s, s * BK, n0);
+      }
+    }
+  }
+  PDL_WAIT(); PDL_TRIGGER();
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) { tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0); }
+    }
+  }
+  __syncthreads();
+
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2), sB_u = smem_u32(sB);
+  float acc[96];
+  mbar_wait(bars + 0, 0);
+  wgmma_fence();
+  wgmma_ss_n192k16_f16<0>(acc, desc_sw128(sA_u),      desc_sw128(sB_u));
+  wgmma_ss_n192k16_f16<1>(acc, desc_sw128(sA_u + 32), desc_sw128(sB_u + 32));
+  wgmma_ss_n192k16_f16<1>(acc, desc_sw128(sA_u + 64), desc_sw128(sB_u + 64));
+  wgmma_ss_n192k16_f16<1>(acc, desc_sw128(sA_u + 96), desc_sw128(sB_u + 96));
+  wgmma_commit();
+  for (int ch = 1; ch < nch; ++ch) {
+    const int cur = ch % ST;
+    mbar_wait(bars + cur, (ch / ST) & 1);
+    const uint32_t aU = sA_u + (uint32_t)(cur * AB), bU = sB_u + (uint32_t)(cur * BB);
+    wgmma_fence();
+    wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU),      desc_sw128(bU));
+    wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU + 32), desc_sw128(bU + 32));
+    wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU + 64), desc_sw128(bU + 64));
+    wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU + 96), desc_sw128(bU + 96));
+    wgmma_commit();
+    const int oldCh = ch - 1, ref = oldCh + ST;
+    if (ref < nch) {
+      wgmma_wait1();
+      __syncthreads();
+      if (tid == 0) {
+        const int rs = oldCh % ST;
+        mbar_expect(bars + rs, SB);
+        tma_load_2d(sA + rs * AB, &p.tmX, bars + rs, ref * BK, m0);
+        tma_load_2d(sB + rs * BB, &p.tmW, bars + rs, ref * BK, n0);
+      }
+    }
+  }
+  wgmma_wait0();
+
+  const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8, outN0 = n0 >> 1;
+  auto sv = [](float x, float v) -> float { const float h = 0.5f * x; return fmaf(h, tanhf_(h), h) * v; };
+#pragma unroll
+  for (int gg = 0; gg < 3; ++gg) {
+    const int b = gg * 32;
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int row = side ? r1 : r0, o = side ? 2 : 0;
+      const uint32_t w0 = pack_f16x2(sv(acc[b+0+o],  acc[b+4+o]),  sv(acc[b+0+o+1],  acc[b+4+o+1]));
+      const uint32_t w1 = pack_f16x2(sv(acc[b+8+o],  acc[b+12+o]), sv(acc[b+8+o+1],  acc[b+12+o+1]));
+      const uint32_t w2 = pack_f16x2(sv(acc[b+16+o], acc[b+20+o]), sv(acc[b+16+o+1], acc[b+20+o+1]));
+      const uint32_t w3 = pack_f16x2(sv(acc[b+24+o], acc[b+28+o]), sv(acc[b+24+o+1], acc[b+28+o+1]));
+      const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+      const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
+      const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
+      const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
+      const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
+      const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
+      if (row < p.T) {
+        const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
+        *reinterpret_cast<uint4*>(p.out + (size_t)row * p.Hd + outN0 + gg * 32 + tig * 8) = out4;
+      }
+    }
+  }
+#endif
+}
 
 __global__ void __launch_bounds__(384, 1)
 upSwigluF16CtK(const __grid_constant__ CtParams p) {
@@ -1077,6 +1174,21 @@ inline std::pair<uint8_t*, float> packUpW8Ct(const half* w, int K, int Hd) {
 }
 inline void runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl = true) {
   constexpr int smem = 4 * (192 + 192) * 64 * 2 + 256;
+  static const bool zyOn = !(getenv("AF3_UPSW_ZY") && !atoi(getenv("AF3_UPSW_ZY")));
+  static const int ctPdl = getenv("AF3_UPSW_CT_PDL") ? atoi(getenv("AF3_UPSW_CT_PDL")) : 1;
+  const bool usePdl = allowPdl && (ctPdl == 1 || (ctPdl == 2 && T <= 1536));
+  if (zyOn && (((uintptr_t)out & 15) == 0)) {
+    static LF_TLS bool attrZy = false;
+    if (!attrZy) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrZy = true; }
+    CtParams p{};
+    makeMap2D128F16(&p.tmW, w, 2 * Hd, K, 192, 64);
+    makeMap2D128F16(&p.tmX, x, T, K, 192, 64);
+    p.out = out; p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 191) / 192; p.scIn = 1.f; p.scOut = 1.f;
+    const dim3 gr((unsigned)p.mTiles, (unsigned)(Hd / 96));
+    if (usePdl) pdlLaunch(upSwigluF16ZeroYK, gr, dim3(384), smem, p);
+    else upSwigluF16ZeroYK<<<gr, 384, smem, STREAM>>>(p);
+    return;
+  }
   static LF_TLS bool attrSet = false;
   if (!attrSet) { CK(cudaFuncSetAttribute(upSwigluF16CtK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
   CtParams p{};
@@ -1092,8 +1204,7 @@ inline void runCtF16(const half* x, const half* w, half* out, int T, int K, int 
   }
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f;
   dim3 gr((unsigned)(Hd / 96), (unsigned)((T + 191) / 192));
-  static const int ctPdl = getenv("AF3_UPSW_CT_PDL") ? atoi(getenv("AF3_UPSW_CT_PDL")) : 1;
-  if (allowPdl && (ctPdl == 1 || (ctPdl == 2 && T <= 1536))) pdlLaunch(upSwigluF16CtK, gr, dim3(384), smem, p);
+  if (usePdl) pdlLaunch(upSwigluF16CtK, gr, dim3(384), smem, p);
   else upSwigluF16CtK<<<gr, 384, smem, STREAM>>>(p);
 }
 inline void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl = true) {

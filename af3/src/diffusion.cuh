@@ -817,7 +817,11 @@ preCondQuant8K(const float* __restrict__ in, uint8_t* __restrict__ out8,
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
 template <bool RAW, bool Dual, bool PRE_COND = false, bool E8 = false, bool PRE_ACT = false, bool DUAL_Q8 = false>
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+__global__ void __launch_bounds__(96, (!RAW && !Dual && PRE_COND && E8 && !PRE_ACT && !DUAL_Q8) ? 20 : 0)
+#else
 __global__ void __launch_bounds__(96)
+#endif
 gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
                       const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2,
@@ -848,7 +852,7 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
         for (int j = 0; j < 4; ++j) {
           const float gv = __half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]);
           const float sv = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
-          reinterpret_cast<float*>(&preG[b][h])[j] = sigm(gv);
+          reinterpret_cast<float*>(&preG[b][h])[j] = RAW ? sigm(gv) : sigmH(gv);
           reinterpret_cast<float*>(&preSc[b][h])[j] = RAW ? sv : sigmH(sv);
         }
       }
@@ -868,7 +872,8 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const float sgv = PRE_ACT ? reinterpret_cast<const float*>(&preG[b][h])[j]
-                                  : sigm(__half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]));
+                                  : (RAW ? sigm(__half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]))
+                                         : sigmH(__half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j])));
         reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&update[b][h])[j]) * sgv;
       }
     }
@@ -2035,8 +2040,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           // (opus-55-opt-h100: one wave on the hand kernel - AF3_QKV_HAND=3: 192-wide weight tiles x 192 rows, 16 x 7 = 112
           // CTAs; 4: 256 x 152, 12 x 9 = 108; 0: cuBLAS's 192x192, 84 tiles)
           static const int qkvHand = getenv("AF3_QKV_HAND") ? atoi(getenv("AF3_QKV_HAND")) : 3;
+          static const bool qkvZy = !(getenv("AF3_QKV_ZY") && !atoi(getenv("AF3_QKV_ZY")));
           if (!qDone && qkvHand && !tok && hopperKernels() && grows > 1216 && grows <= 1368 && C == 768 && Wd == 768) {
-            if (qkvHand == 3) dgemm90::launchF16Ct<3, 192, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            if (qkvHand == 3 && qkvZy && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0))
+              dgemm90::launchF16ZeroY192(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            else if (qkvHand == 3)
+              dgemm90::launchF16Ct<3, 192, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
             else dgemm90::launchF16Ct<4, 152, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
             qDone = qkvEarly = true;
           }

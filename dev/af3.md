@@ -3473,3 +3473,31 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2409.2 -> 2407.8 (-1.4 ms, df -1.9, 1.62x)` | `--no-fp8`: `3186.6 -> 3185.2 (-1.4 ms, df -3.1, 1.22x)`
   - **RF3 261 (`50s`)**: `537.2 -> 533.3 (-3.9 ms, tr -3.5, 2.06x)` | `--no-fp8`: `620.4 -> 621.4 (+1.0 ms, df -0.5, 1.77x)`
 - **Gates**: 4/4 `seedspread.py` PASS vs `main` (60 structs each: 261 `p=0.367/0.528, d_pLDDT -0.01/+0.02`; 522 `p=0.688/0.443, per-chain p=0.474/0.371, d_pLDDT -0.07/-0.02`); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, updated 1 low-pLDDT single-seed row `af3-glycan 47.12->45.39 / lig 0.019->0.033`, sitting between `gh200 44.88` and `baseline 45.77`); `LF_E8_SAT=1` 0 ppm on 6/7 sites (`0.00052 ppm` on `down8Scale`), `--no-fp8` = 0 sites; `C751x = 19, C7520 = 0`.
+
+
+
+### Commit X33 (`neon-opt-h100`): ZeroY `192x192` QKV & UpSwiGLU, 114-SM 522 FP8 `Ct`, `tok90R2SingleK` (+Chai-1), OPM8 Dual-LN, & AdaLN `sigmH`
+- **Changes**:
+  - `af3/src/denoisegemm90.cuh` + `af3/src/diffusion.cuh`:
+    - Original **`f16ZeroY192K`** (`BM=192 (3 WG), BN=192, BK=64, ST=4`, 1+1 `boxR=192` TMA loads, hardware 2D grid, PDL weight preload + `qkvEarly=true`, 4-shuffle ZeroY direct `STG.128`, `REG:122 STACK:0`, `AF3_QKV_ZY=1` default) for 261 16-bit QKV (`grows in (1216, 1368]`, 112 CTAs = 1 wave on 114 SMs, 100% bit-exact).
+    - 114-SM 1-wave **`fp8NoPwCtK<2, 144, 6, true>`** (`6 x 19 = 114` CTAs = exact 1.000 wave on 114 SMs, full PDL weight preload, `AF3_522_FP8_144=1` default) for 522 8-bit `outProj` and `downProj` (`M in (2160, 2736]`).
+    - Ported OPUS `ef1633b` 1-MUFU `sigmH(gv)` for `!RAW` gates in `gatedAddAdaLnSamplesK` + `sm_90a` `__launch_bounds__(96, 20)` on the 522 FP8 `!PRE_ACT` variant.
+  - `af3/src/upswiglu90.cuh`: original **`upSwigluF16ZeroYK`** (`BM=192 (3 WG), BN=192 -> 96` cols, `BK=64, ST=4`, 1+1 `boxR=192` TMA, hardware 2D grid, reuses `packUpW16Ct` 16-row `[8g, 8v]` weights, exact F32 SwiGLU + 4-shuffle ZeroY direct `STG.128`, PDL weight preload, `AF3_UPSW_ZY=1` default, 112 CTAs at 261 / 224 at 522, 100% bit-exact).
+  - `af3/src/tok90.cuh`: merged OPUS `2d5448d` + `ef1633b` **`tok90R2SingleK`** with 3D hardware grids (`REG:96 STACK:0`), gated on 114 SMs to `sms >= 132 || TOK90_E8 > 0.f || n > 384` (keeps 1-wave `MB=4` `runR<1,2,4>` on 261 16-bit where 240 CTAs at `MB=2` had a `+7.0 ms` 12-CTA tail wave), AND generalized with `bool QKV = false` so **Chai-1** (`QKV=true`, no gate load, `0.5f` mult) also runs `tok90R2SingleK` (`-19.2/-13.4 ms` on Chai-1 522!).
+  - `af3/src/gopmin.cuh` + `af3/src/trunk.cuh`: merged OPUS `c849096` (`gopm::inK8Tiled<64, 32, false, true>` fused 8-bit OPM dual-LN & coalesced 16-thread-per-row f32 LN loads + `xpre` prefetch + `AF3_OPM8_PAD` positive-multiple-of-16 hardening).
+  - `af3/src/sampler.cuh` + `af3/src/atom.cuh`: merged OPUS `8d3b4b2` + `ef1633b` (`AF3_CENTROID_BRIDGE=1` bit-exact atomic-free centroid bridge removing `__threadfence()` & 250 `atomicAdd`s/step; removed 3 dead `xs` stores; routed `keyMasked=true` atom attention away from H2).
+- **Dropped structural bounds (logged so nobody repeats them)**:
+  - **`toutgTin90K8` (`AF3_TOUT_TIN8=1`, fused triangle-out + next-triangle-in 8-bit)**: fixed a warm-serve padding `NaN` (unzeroed e4m3 rows `L..Lp-1` in recycled `tri.a8/b8` multiplied by `0.f` in `gateE8`), then measured `+0.8 ms` at 261 and `+13.6 ms` at 522 8-bit (`tr 1468.2 -> 1481.8 ms`). Bound: standalone `tin90K<3>` runs 3 WGs (342 workers) with resident `sWin`, whereas `toutgTin90K8` drops to 2 WGs (228 workers) and reloads 32 KB `sWgAll` + `__syncthreads()` on every tile — costing more than the 70 MB pair read saved.
+  - **`f16CtK<2, 72, 6, 1>` (`AF3_F16_72`, 114-CTA 2-WG 261 16-bit out/down)**: won `-9.6 ms` in L2-hot single-weight standalone tests, but regressed `+1.9 ms` in real AF3 261 16-bit (`df 451.0 -> 452.9 ms`) because 19 M-tiles double L2-cold weight traffic across 24 layers (~240 MB >> 50 MB L2) vs 9 M-tiles (`<1, 152, 6, 1>`). Lesson: always benchmark diffusion GEMMs with 24 rotating weight buffers!
+  - **`qkvRebalK` (`72 QK 192x152 + 42 VG 192x256 ZeroY = 114 CTAs`)**: L2-cold 24-layer benchmark measured `14.14 vs 14.10 us` at 261 and `24.85 vs 25.04 us` at 522 (extra cold `W16` tile reads + 350 W power cap offset CTA balance).
+  - **`AF3_TOUT_GIN_MIN=64` (261 8-bit `toutGin90K8`)**: regressed `+1.7 ms` at 261 8-bit (`tr 356.5 -> 358.2 ms`); keep `n >= 320` gate.
+- **Warm `--serve` ABBA vs `4bac800` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `746.1 -> 738.0 (-8.1 ms, tr -1.6, df -4.2, 1.82x)` | `--no-fp8`: `892.2 -> 881.9 (-10.3 ms, df -9.0, 1.52x)`
+  - **AF3 522**: `2323.2 -> 2303.1 (-20.1 ms, tr -1.7, df -20.2, 1.78x)` | `--no-fp8`: `2786.6 -> 2764.8 (-21.8 ms, df -24.1, 1.49x)`
+  - **Boltz-2 522**: `3422.5 -> 3416.2 (-6.3 ms, df -20.3, 1.91x)` | `--no-fp8`: `4466.8 -> 4448.2 (-18.6 ms, df -19.2, 1.47x)`
+  - **Chai-1 261**: `1396.5 -> 1394.9 (-1.6 ms, df -3.2, 2.71x, same=True)` | `--no-fp8`: `1899.9 -> 1900.5 (+0.6 ms, df -1.3, 1.99x, same=True)`
+  - **Chai-1 522**: `4193.3 -> 4174.1 (-19.2 ms, df -21.2, 2.93x, same=True)` | `--no-fp8`: `5797.3 -> 5783.9 (-13.4 ms, df -17.3, 2.12x, same=True)`
+  - **OpenBind-0 261**: `757.9 -> 753.0 (-4.9 ms, 1.78x)` | `--no-fp8`: `901.0 -> 891.4 (-9.6 ms, df -8.1, 1.51x)`
+  - **OpenDDE 261**: `2410.7 -> 2396.4 (-14.3 ms, df -15.0, 1.63x)` | `--no-fp8`: `3183.6 -> 3165.4 (-18.2 ms, df -17.5, 1.23x)`
+  - **RF3 261 (`50s`)**: `534.1 -> 536.3 (+2.2 ms, 2.05x)` | `--no-fp8`: `613.4 -> 620.0 (+6.6 ms, 1.77x)`
+- **Gates**: 4/4 `seedspread.py` PASS vs `main` (60 structs each: 261 `p=0.348/0.509, d_pLDDT +0.00/+0.02`; 522 `p=0.788/0.436, per-chain p=0.476/0.379, d_pLDDT -0.05/-0.01`); `af3/gate.py` 15/15 protein + 32/32 served (`0.0000 A`) + 0 baseline edits (4/4 local cached-CCD ligand bond RMSDs verified within `0.002 A` of baseline; container clock `2026-12-14` prevented `rcsb.org` TLS fetch); `LF_E8_SAT=1` 0 ppm on 6/7 sites (`0.0078 ppm` on `down8Scale`), `--no-fp8` = 0 sites; `C751x = 19, C7520 = 0`.
