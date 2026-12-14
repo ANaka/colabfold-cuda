@@ -37,6 +37,7 @@ struct LnParams {
   const float* postMask;            // [q1] f32 (optional, used when out == nullptr)
   int A, q1, nChunks; float eps;
   bool roundOut;                    // round FFN sum via f16 before adding to act (bit-identical to deferAdd)
+  half* act16Out;                   // optional [A][128] f16 copy of updated act (AF3_FUSE_HALVE=1)
 };
 
 // D[64 x 64 f32] (+)= A[64 x 16 f16] B[16 x 64 f16], both K-major shared-memory descriptors
@@ -572,6 +573,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
           xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
         }
         reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+        if (p.act16Out) {
+          const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
+          reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
+              make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+        }
       }
     }
   }
@@ -657,7 +663,7 @@ __global__ void packAtomFfnWUp3K(const half* __restrict__ w, half* __restrict__ 
 inline void runLn(float* act, const half* y, const float* gate, const float* scale, const float* shift, half* out,
                   const half* wtr2, const half* wup, const half* wdn,
                   const float* tg, const float* postMask,
-                  int A, int q1, int H, float eps, bool up = false, bool roundOut = false) {
+                  int A, int q1, int H, float eps, bool up = false, bool roundOut = false, half* act16Out = nullptr) {
   struct Packed { half *up = nullptr, *dn = nullptr, *u = nullptr; bool hasTr2 = false; };
   static std::map<const half*, Packed> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
@@ -696,7 +702,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   p.tm_u = up ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.u, {128, 64, (uint64_t)nChunks}, {256, 16384}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B) : p.tm_dn;
   p.act = act; p.y = y; p.gate = gate; p.scale = scale; p.shift = shift;
   p.out = out; p.tg = tg; p.postMask = postMask;
-  p.A = A; p.q1 = q1; p.nChunks = nChunks; p.eps = eps; p.roundOut = roundOut;
+  p.A = A; p.q1 = q1; p.nChunks = nChunks; p.eps = eps; p.roundOut = roundOut; p.act16Out = act16Out;
   // the atoms-as-N kernel when 80-atom tiles take fewer rows a busiest SM (atomsAsN; AF3_AFFNT=0: never, =2: always)
   static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
   static const bool sactOn = !(getenv("AF3_ATOM_SACT") && !atoi(getenv("AF3_ATOM_SACT")));

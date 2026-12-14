@@ -964,8 +964,10 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
                           int C, int heads, int D, const std::string& B, const float* prevGateAll = nullptr,
                           const float* prevMaskAll = nullptr, bool deferAdd = false, const float* postMaskAll = nullptr,
                           const float* prevAttGateAll = nullptr, bool preNormed = false,
-                          const float* foldMaskAll = nullptr, bool* didFold = nullptr) {
+                          const float* foldMaskAll = nullptr, bool* didFold = nullptr,
+                          half* act16Out = nullptr, bool* didAct16Out = nullptr) {
   if (didFold) *didFold = false;
+  if (didAct16Out) *didAct16Out = false;
   size_t q1 = (size_t)sh.subsets * sh.queries;                  // one sample's query rows
   size_t qRows = q1 * NS;
   int Wd = heads * D;
@@ -1085,10 +1087,12 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     static const bool foldOn = !(getenv("AF3_ATOM_FOLD") && !atoi(getenv("AF3_ATOM_FOLD")));
     if (!st.noResidual && (!up || upOn) && !part && Wd == 128 && affn90::useLn(C, I, R)) {
       const bool doFold = deferAdd && foldOn && didFold != nullptr && !up;
+      half* a16 = (!deferAdd && act16Out) ? act16Out : nullptr;
       affn90::runLn(act, gathered, zg, ffwScale, ffwShift, (deferAdd && !doFold) ? projected : nullptr,
                     hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
-                    tg, doFold ? foldMask : postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, doFold);
+                    tg, doFold ? foldMask : postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, doFold, a16);
       if (doFold) *didFold = true;
+      if (a16 && didAct16Out) *didAct16Out = true;
       fusedFfn = true;
     }
   }
@@ -1119,8 +1123,9 @@ inline void crossAttentionBlock(float* act, const AtomStep& st, const AtomBlockC
                                 int C, int heads, int D, const std::string& B, const float* prevGate = nullptr,
                                 const float* prevMask = nullptr, bool deferAdd = false, const float* postMask = nullptr,
                                 const float* prevAttGate = nullptr, bool preNormed = false,
-                                const float* foldMask = nullptr, bool* didFold = nullptr) {
-  if (ATOM_HALF) crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold);
+                                const float* foldMask = nullptr, bool* didFold = nullptr,
+                                half* act16Out = nullptr, bool* didAct16Out = nullptr) {
+  if (ATOM_HALF) crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold, act16Out, didAct16Out);
   else crossAttentionBlockT<float>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold);
 }
 
@@ -1384,6 +1389,51 @@ __global__ void halveRowsK(const float* __restrict__ x, half* __restrict__ y, si
   const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
   uint2 o; o.x = *reinterpret_cast<const uint32_t*>(&a); o.y = *reinterpret_cast<const uint32_t*>(&b);
   reinterpret_cast<uint2*>(y)[t] = o;
+}
+// Warp-0 active-atom SMEM pack + 96-thread uint4 (8-half) gather: skips ~16/24 empty padding atoms per token.
+__global__ void aggregateGatherHK8(const half* __restrict__ projected, const int* __restrict__ idx,
+                  const float* __restrict__ gmask, const float* __restrict__ atomMask,
+                  float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj) {
+  __shared__ int sIdx[32];
+  __shared__ int sN;
+  __shared__ float sCnt;
+  const unsigned token = blockIdx.x, c8 = threadIdx.x, cp8 = (unsigned)(Cp >> 3);
+  const unsigned k = token / (unsigned)tokens, tok = token - k * (unsigned)tokens;
+  const size_t g0 = (size_t)tok * dense;
+  if (c8 < 32u) {
+    const bool inD = (int)c8 < dense;
+    const float m = inD ? __ldg(atomMask + g0 + c8) : 0.f;
+    const bool act = inD && (m != 0.f) && (__ldg(gmask + g0 + c8) != 0.f);
+    const unsigned bm = __ballot_sync(0xffffffffu, act);
+    float cnt = m;
+    for (int o = 16; o; o >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, o);
+    if (act) sIdx[__popc(bm & ((1u << c8) - 1u))] = __ldg(idx + g0 + c8);
+    if (c8 == 0u) { sN = __popc(bm); sCnt = cnt; }
+  }
+  __syncthreads();
+  const int nAct = sN;
+  const float count = sCnt;
+  float4 sum0 = make_float4(0.f, 0.f, 0.f, 0.f), sum1 = make_float4(0.f, 0.f, 0.f, 0.f);
+  const uint4* proj8 = reinterpret_cast<const uint4*>(projected) + (size_t)k * q1 * cp8 + c8;
+  for (int a = 0; a < nAct; ++a) {
+    const uint4 u = __ldg(proj8 + (size_t)sIdx[a] * cp8);
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u.w));
+    sum0.x += fmaxf(f0.x, 0.f); sum0.y += fmaxf(f0.y, 0.f); sum0.z += fmaxf(f1.x, 0.f); sum0.w += fmaxf(f1.y, 0.f);
+    sum1.x += fmaxf(f2.x, 0.f); sum1.y += fmaxf(f2.y, 0.f); sum1.z += fmaxf(f3.x, 0.f); sum1.w += fmaxf(f3.y, 0.f);
+  }
+  float4 r0 = count > 0.f ? make_float4(sum0.x / count, sum0.y / count, sum0.z / count, sum0.w / count) : make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 r1 = count > 0.f ? make_float4(sum1.x / count, sum1.y / count, sum1.z / count, sum1.w / count) : make_float4(0.f, 0.f, 0.f, 0.f);
+  if (snProj) {
+    const float4* sp = reinterpret_cast<const float4*>(snProj) + (size_t)tok * (cp8 << 1) + (c8 << 1);
+    const float4 a0 = __ldg(sp), a1 = __ldg(sp + 1);
+    r0.x += a0.x; r0.y += a0.y; r0.z += a0.z; r0.w += a0.w;
+    r1.x += a1.x; r1.y += a1.y; r1.z += a1.z; r1.w += a1.w;
+  }
+  float4* dst = reinterpret_cast<float4*>(out) + (size_t)token * (cp8 << 1) + (c8 << 1);
+  dst[0] = r0; dst[1] = r1;
 }
 __global__ void aggregateGatherHK(const half* __restrict__ projected, const int* __restrict__ idx,
                  const float* __restrict__ gmask, const float* __restrict__ atomMask,
@@ -1838,6 +1888,11 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
       CK(cudaMemcpyAsync(act + k * q1 * C, o.qStart, q1 * C * 4, cudaMemcpyDeviceToDevice, STREAM));
   }
   AtomStep st{ gatherOf("batch.queriesToKeys"), o.qMask, o.kMask, o.keyMasked, o.noResidual };
+  static const bool aggr16 = !(getenv("AF3_AGGR16") && !atoi(getenv("AF3_AGGR16")));
+  static const bool fuseHalve = !(getenv("AF3_FUSE_HALVE") && !atoi(getenv("AF3_FUSE_HALVE")));
+  const bool useAggr16 = aggr16 && !(ATOM_S1 > ATOM_S0 && NS == 1) && (C & 3) == 0 && (o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024 && qRows == (size_t)NS * q1;
+  half* act16 = useAggr16 ? scratch<half>("enc.aggr.x16", qRows * C) : nullptr;
+  bool didAct16 = false;
   bool prevFolded = false;
   for (size_t b = 0; b < o.blocks.size(); ++b) {
     bool last = b + 1 == o.blocks.size();
@@ -1848,20 +1903,26 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     crossAttentionBlock(act, st, o.blocks[b], sh, C, o.heads, o.D, E + ".blocks." + std::to_string(b),
                         prevGate, prevMask, !last, last ? o.qMask : nullptr,
                         prevAttGate, b == 0 && preNorm0,
-                        (!last && maskPerBlock) ? o.qMask : nullptr, !last ? &folded : nullptr);
+                        (!last && maskPerBlock) ? o.qMask : nullptr, !last ? &folded : nullptr,
+                        (last && fuseHalve && useAggr16) ? act16 : nullptr,
+                        (last && fuseHalve && useAggr16) ? &didAct16 : nullptr);
     prevFolded = folded;
   }
   o.skip = act;
-  static const bool aggr16 = !(getenv("AF3_AGGR16") && !atoi(getenv("AF3_AGGR16")));
-  if (aggr16 && !(ATOM_S1 > ATOM_S0 && NS == 1) && (C & 3) == 0 && (o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024 && qRows == (size_t)NS * q1) {
-    half* act16 = scratch<half>("enc.aggr.x16", qRows * C);
+  if (useAggr16) {
     half* projected = scratch<half>("enc.aggr16", qRows * o.perToken);
-    halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, act16, qRows * C / 4);
+    if (!didAct16) halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, act16, qRows * C / 4);
     linear<half, half>(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
     const size_t rows = (size_t)sh.tokens * NS;
     o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
-    aggregateGatherHK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-      Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+    static const bool stepFuse = !(getenv("AF3_STEP_FUSE") && !atoi(getenv("AF3_STEP_FUSE")));
+    if (stepFuse && (o.perToken & 7) == 0 && sh.dense <= 32 && (o.perToken >> 3) >= 32 && (o.perToken >> 3) <= 1024) {
+      aggregateGatherHK8<<<(unsigned)rows, (unsigned)(o.perToken >> 3), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
+        Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+    } else {
+      aggregateGatherHK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
+        Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+    }
     return;
   }
   float* projected = scratch<float>("enc.aggr", qRows * o.perToken);

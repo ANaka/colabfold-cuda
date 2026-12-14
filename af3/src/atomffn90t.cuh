@@ -437,6 +437,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
             xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
           }
           reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+          if (p.act16Out) {
+            const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
+            reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
+                make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+          }
         }
       }
     } else {
@@ -480,6 +485,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
             xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
           }
           reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+          if (p.act16Out) {
+            const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
+            reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
+                make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+          }
         }
       }
     }

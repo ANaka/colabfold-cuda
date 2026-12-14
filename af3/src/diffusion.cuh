@@ -2173,10 +2173,11 @@ __global__ void broadcastSkipK(const float* __restrict__ proj, const int* __rest
     } else { q = t / c4; c = (int)(t % c4) << 2; }
     size_t gq = rows <= q1 ? q : (q < (1ull << 32) ? (unsigned)q % (unsigned)q1 : q % q1);
     size_t k = rows <= q1 ? 0 : (q < (1ull << 32) ? (unsigned)q / (unsigned)q1 : q / q1);
-    float4 v = gmask[gq] != 0 ? *(const float4*)(proj + ((size_t)((unsigned)idx[gq] / (unsigned)dense) + k * tokens) * C + c)
-                              : make_float4(0.f, 0.f, 0.f, 0.f);
-    float4 sk = *(const float4*)(skip + (t << 2));
-    float qm = qMask[gq];
+    const unsigned tok = dense == 24 ? ((unsigned)__ldg(idx + gq) / 24u) : ((unsigned)__ldg(idx + gq) / (unsigned)dense);
+    float4 v = __ldg(gmask + gq) != 0 ? __ldg(reinterpret_cast<const float4*>(proj + ((size_t)tok + k * tokens) * C + c))
+                                      : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 sk = __ldg(reinterpret_cast<const float4*>(skip + (t << 2)));
+    float qm = __ldg(qMask + gq);
     float4 act4 = make_float4((v.x + sk.x) * qm, (v.y + sk.y) * qm, (v.z + sk.z) * qm, (v.w + sk.w) * qm);
     *(float4*)(act + (t << 2)) = act4;
     if (C == 128 && xq) {
@@ -2308,6 +2309,11 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
     d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b]));
   return d;
 }
+// Step-boundary fusion hooks (AF3_STEP_FUSE=1): let sampler.cuh's while-loop fuse scalePositionsK into
+// augmentAndPreCopyStepK and fuse convertK + denoiseOutK into multi-CTA eulerConvertDenoiseStepK.
+inline LF_TLS float* DN_SCALED_GIVEN = nullptr;
+inline LF_TLS bool DEC_RAW_UPD = false;
+
 inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const DecoderCache& d, const half* tokenActH = nullptr) {
   const std::string Dd = "diffusion.decoder";
   AtomShape sh = atomShape();
@@ -2386,6 +2392,7 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
       W(Dd + ".atomFeaturesLayerNormScale"), Wopt(Dd + ".atomFeaturesLayerNormOffset"), W(Dd + ".atomFeaturesToPositionUpdate"), upd + r0 * 3,
       prevProj, prevGate, prevAtt, prevAttGate);
   }
+  if (DEC_RAW_UPD) return upd;
   float* out = scratch<float>("dec.out", atoms * NS * 3);
   convert(q2t, upd, out, 3, q1, NS);
   return out;
@@ -2650,8 +2657,11 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   dtap("conditioning.single", cond.single, (size_t)n * (int)M.meta("diffusion.conditioning.seqChannels"));
   dtap("conditioning.pair", cond.pair, (size_t)n * n * (int)M.meta("diffusion.conditioning.pairChannels"));
   const float* atomMask = Fdev("batch.predDenseAtomMask");
-  float* scaled = scratch<float>("dn.scaled", total * 3);
-  scalePositionsK<<<blocks(total), 256, 0, STREAM>>>(positionsNoisy, atomMask, scaled, total, atoms, noiseParams);
+  float* scaled = DN_SCALED_GIVEN;
+  if (!scaled) {
+    scaled = scratch<float>("dn.scaled", total * 3);
+    scalePositionsK<<<blocks(total), 256, 0, STREAM>>>(positionsNoisy, atomMask, scaled, total, atoms, noiseParams);
+  }
   // (the tokens split: the atom blocks on this rank's subsets and their halo - the encoder's wide enough that the
   // decoder's halo is right after it, the decoder's that this rank's own subsets are)
   const bool tok = splitTokens();
@@ -2743,6 +2753,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     mg::fence();
   }
   stage("d.decoder");
+  if (DEC_RAW_UPD) return upd;
   dtap("decoder.update", upd, total * 3);
   float* out = scratch<float>("dn.out", total * 3);
   denoiseOutK<<<blocks(total), 256, 0, STREAM>>>(positionsNoisy, upd, atomMask, out, total, atoms, noiseParams);
