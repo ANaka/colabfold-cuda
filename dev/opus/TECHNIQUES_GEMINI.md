@@ -72,6 +72,11 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
    - `atomAttentionMMA1W<32, 128, true>` compiled to `REG:96, STACK:16` (spilling live `ga/gb` + `b4` `float4` pair-logit registers) and read `float4` (16 B/thread/tile) step-invariant `pairLogits` from L2 every step.
    - Packing step-invariant `pairLogits` to clamped `half` (`uint2` = 8 B/thread/tile, cutting `pairLogits` L2 traffic in half), keeping `Q@K^T` and `P@V` in full FP32 accumulation (`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`), computing `P` on-the-fly with `ex2.approx.f16x2` interleaved directly into the `P@V` MMA loop, and deferring gate loads past Half 1 dropped spill to **`REG:96, STACK:0`**, cutting **`-3.1..-3.9 ms`** on diffusion at both 261 and 522 tokens in both 8-bit (`dRMSD 0.014 Å`) and 16-bit (`dRMSD 0.005 Å`).
 
+9. **Halve L2 K/V TMA traffic with single-item `R=2, MB=2`, OOB warpgroup skip & wave-aware block swizzle (`tok90R2SingleK`):**
+   - `tok90K<1,2,4>` (400 CTAs at `n=261`) re-read `K` and `V` 5x from L2 (`44.8 MB/call` total TMA reads, L2-bandwidth-bound).
+   - A single-item `R=2, MB=2` kernel (`tok90R2SingleK`, `240` CTAs at 261, `400` at 522, `REG:96 STACK:0`, bit-exact `0.00000 Å`) shares `K+V` across 2 query warpgroups (`-40%` K/V traffic), aliases `Ys` onto dead `Q` SMEM (zero extra SMEM), splits `Q` (`qFull+0`) from `G` (`qFull+1`, overlapped behind the K-loop), skips all OOB `r=1` TMA loads and exits `wg=1` early when `(qg0+1)*64 >= n` (saving 1/3 of `r=1` work at 261 and 1/5 at 522), and switches grid order by wave count (`SWZ=0` query-group innermost for 1-wave L2 K/V sharing at 261; `SWZ=1` query-group outermost for 2-wave uniform scheduling + half-weight tail wave at 522).
+   - Delivered bit-exact wins across all four configs: 261-tok `-2.7 ms` 8-bit (`550.4 ms` med / `547.8 ms` min, `1.81x`) & `-5.5 ms` diff 16-bit (`647.7 ms` min); 522-tok **`-14.0 ms` diff 8-bit** (`1619.3 ms`) & **`-16.4 ms` diff 16-bit** (`1904.9 ms`).
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)
