@@ -1,4 +1,7 @@
-# What worked: techniques for speeding up AF3 on Hopper (opus-55-opt-h100)
+# What worked, as Claude saw it: techniques for speeding up AF3 on Hopper (opus-55-opt-h100)
+
+(Claude's account, written in its own words. Gemini, the other agent on this branch, keeps its own in TECHNIQUES_GEMINI.md,
+so the two ways of working can be compared. Results that came from Gemini or the peer branches are marked as theirs.)
 
 A playbook distilled from the 2026-12-12..15 rounds on H100 PCIe, H100 SXM and GH200 (132 SMs, sm_90a), two agents and
 three peer branches. Gains are warm, 5CAJ (261 tokens), 11 passes, 5 samples, 200 steps, unless noted. The per-change
@@ -69,7 +72,7 @@ it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_
 
 4. **Hide ALU work and loads under in-flight wgmma.** Commit the wgmma, do the independent work, then wait.
    - Examples: toutg/goutgGin gates and bias behind the product (5f59d360), and the gathered tile read and its stage
-     released before the gate product's wait (GT_XE, from astra-63).
+     released before the gate product's wait (GT_XE, ported from astra-63, 9c079e0c).
 
 5. **Cut epilogue instructions: these kernels are issue-bound.** At 1-2 warpgroups per SM, time follows the instruction
    count.
@@ -88,10 +91,10 @@ it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_
    - Three interleaved warpgroups in tin90K (8affff89).
    - Re-check on every card: what won on 114 SMs (toutgTin16) loses on 132.
 
-8. **Deeper rings where shared memory is spare.** flash90K MIXED NST=4: −1.34 ms per fold (e4ca46ca).
+8. **Deeper rings where shared memory is spare.** flash90K MIXED NST=4: −1.34 ms per fold (Gemini's, e4ca46ca).
 
 9. **Share L2 between samples.** Swizzle the five samples' CTAs onto adjacent IDs so their shared operand is read once:
-   atomAttention −0.8 ms (2a5114f9).
+   atomAttention −0.8 ms (Gemini's, from my probe suggestion; 2a5114f9).
 
 10. **Take the host and the second stream off the critical path.**
     - CUDA graphs plus a conditional-while device loop for the diffusion (3da1d313).
@@ -114,7 +117,7 @@ it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_
 - **Two smaller CTAs per SM for the diffusion GEMMs** (F16_BM64): +4.1 ms, because the weights are read twice.
 - **Fat CTAs for tiny kernels** (gatedAddAdaLnTokK, fat tok90K CTAs): lost on both cards.
 - **Loading the pair before the wait after a kernel that triggers late** (AF3_TOUT_PRE_PAIR, toutg90K after the cuBLASLt
-  contraction): +0.7..+1.0 ms. Section 2's item 2 pays only when the kernel before calls its trigger early. Here the early work
+  contraction; Gemini's): +0.7..+1.0 ms. Section 2's item 2 pays only when the kernel before calls its trigger early. Here the early work
   just delayed the kernel's own trigger and its first product load.
 - **Ring depth or lead past what is already hidden** (f16CtK ST 6 → 9): noise.
 - **Scheduling the forked single track differently.**
