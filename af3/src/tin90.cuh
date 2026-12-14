@@ -63,7 +63,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
   using namespace tr90;
-  using LY = Lay<GATE, NST, P16, RR>;
+  using LY = Lay<GATE, NST, P16 && RR != 3, RR>;      // (three warpgroups: the 16-bit planes staged in the tile's stage alone)
   static_assert(!(P16 && GATE), "tin90 P16: the form without the gating linear");
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
@@ -269,10 +269,60 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       // (opus, three warpgroups: the weight's columns interleaved - piece G, one m64n128 product, is the projection's 64 columns
       // 64 G .. and their gates' (tinInterleave) - so ONE 64-float accumulator a thread, 168 registers, twelve warps an SM.
       // Each piece is 32 channels of a and of b; a 64-channel block of the planes is stored once its second piece is staged)
-      static_assert(!GATE && !P16, "tin90 three warpgroups: the e4m3 planes without the gating linear");
+      static_assert(!GATE, "tin90 three warpgroups: the planes without the gating linear");
       auto planesIL = [&](auto gpc) {
         constexpr int Gp = decltype(gpc)::value, blk = Gp >> 1;
         fenceF(accP);
+        if constexpr (P16) {
+          // bf16 planes, both 64-channel blocks staged in the tile's own 16 KB: block 1's first piece waits for block 0's
+          // store to have read it (P16's two-warpgroup form keeps a second 16 KB a warpgroup, which three cannot afford)
+          if constexpr (Gp == 2) {
+            if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+            barSync(1 + wg);
+          }
+          const uint32_t mrow = lane & 7, mch = mrow >> 1;
+          const uint32_t hmA = packB2(0.5f * mA, 0.5f * mA), hmB = packB2(0.5f * mB, 0.5f * mB);
+#pragma unroll
+          for (int n4 = 0; n4 < 8; n4 += 4) {
+            uint32_t pA[4], pB[4];
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+              const int nb = n4 + m, ng = nb + 8;
+              float2 bp = make_float2(0.f, 0.f), bg = bp;
+              if (p.bias) {
+                const int cb = blk * 128 + 8 * (8 * (Gp & 1) + nb) + 2 * q;
+                bp = __ldg(reinterpret_cast<const float2*>(p.bias + cb)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + cb));
+              }
+              if (p.pk && !p.bias) {
+                auto gate2 = [](float p0, float p1, float g0, float g1, uint32_t hm) {
+                  uint32_t t, r;
+                  asm("{\n .reg .b32 h;\n mul.rn.bf16x2 h, %1, %2;\n tanh.approx.bf16x2 %0, h;\n}\n" : "=r"(t) : "r"(packB2(g0, g1)), "r"(0x3F003F00u));
+                  asm("fma.rn.bf16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
+                  asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(r) : "r"(packB2(p0, p1)), "r"(t));
+                  return r;
+                };
+                pA[m] = gate2(accP[4 * nb], accP[4 * nb + 1], accP[4 * ng], accP[4 * ng + 1], hmA);
+                pB[m] = gate2(accP[4 * nb + 2], accP[4 * nb + 3], accP[4 * ng + 2], accP[4 * ng + 3], hmB);
+              } else {
+                pA[m] = packB2((accP[4 * nb] + bp.x) * sg(accP[4 * ng] + bg.x) * mA, (accP[4 * nb + 1] + bp.y) * sg(accP[4 * ng + 1] + bg.y) * mA);
+                pB[m] = packB2((accP[4 * nb + 2] + bp.x) * sg(accP[4 * ng + 2] + bg.x) * mB, (accP[4 * nb + 3] + bp.y) * sg(accP[4 * ng + 3] + bg.y) * mB);
+              }
+            }
+            const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
+            const uint32_t at = st + ((mrow & 1) ? 8192u : 0u) + ch * 128u + 32u * wiw;
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(at), "r"(pA[0]), "r"(pA[1]), "r"(pA[2]), "r"(pA[3]) : "memory");
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(at + 16u), "r"(pB[0]), "r"(pB[1]), "r"(pB[2]), "r"(pB[3]) : "memory");
+          }
+          if constexpr ((Gp & 1) != 0) {
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            barSync(1 + wg);
+            if (issuer) {
+              store3(&p.ma, st, j0, i, 64 * blk); store3(&p.mb, st + 8192u, j0, i, 64 * blk);
+              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            }
+          }
+          return;
+        }
         uint8_t* sA = stp + blk * 8192;
         const uint32_t mrow = lane & 7, mch = mrow >> 1;
 #pragma unroll
@@ -444,7 +494,9 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   p.mt = p.ma;
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, packed4(Wp, Wgate), { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
+  // (opus: three warpgroups on the interleaved weight, as run's e4m3 form; AF3_TIN3=0: two)
+  static const bool tin3 = !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3")));
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate), { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = nullptr; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -462,6 +514,13 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   }
   static const bool pk = !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK")));
   p.pk = pk;
+  if (tin3) {
+    constexpr int SM3 = Lay<false, 2, false, 3>::SMEM;
+    static LF_TLS bool attr3 = false;
+    if (!attr3) { smemAttrNamed((tin90K<false, 2, Params, true, 3>), (size_t)SM3, "tin90K<P16,3wg>"); attr3 = true; }
+    tin90K<false, 2, Params, true, 3><<<(unsigned)std::min((p.tiles + 2) / 3, sms), 384, SM3, STREAM>>>(p);
+    return true;
+  }
   tin90K<false, 2, Params, true><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SM, STREAM>>>(p);
   return true;
 }
