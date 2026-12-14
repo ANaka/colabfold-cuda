@@ -956,11 +956,13 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
 #pragma unroll
   for (int i = 0; i < KEYS / 16; ++i) {
     const int key = i * 16 + (threadIdx.x >> 2);
-    const size_t gk = (size_t)ss * KEYS + key;
-    kIdx[i] = (__ldg(q2kMask + gk) != 0.f) ? __ldg(q2kIdx + gk) : -1;
+    const unsigned gk = ss * KEYS + (unsigned)key;
+    const int idx = __ldg(q2kIdx + gk);
+    const float mask = __ldg(q2kMask + gk);
+    kIdx[i] = (mask != 0.f) ? idx : -1;
   }
   const uint2* pl2 = reinterpret_cast<const uint2*>(pairLogitsH) + (((size_t)ss * heads + h) * 32 + warp * 16) * 32 + lane;
-  uint2 b2 = __ldg(pl2);
+  uint2 b2 = __ldca(pl2);
   PDL_WAIT();
   PDL_TRIGGER();
   const int Wd = heads * D, W2 = 2 * Wd, c = (threadIdx.x & 3) * 8;

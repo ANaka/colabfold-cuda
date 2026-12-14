@@ -107,6 +107,12 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
     - Precomputing `invQ = 0xffffffffu / q1` on host and replacing all 10 unrolled `row % p.q1` sites in `atomffn90t.cuh` with exact `__umulhi` modular reduction eliminated 20 (`atomFfn90LnTK`) + 10 (`atomQkv90LnTK`) static `MUFU.RCP`s (`0` spills, bit-exact), paired with 3D `atomAttentionMMA1WH2`, 2D `aggregateGatherHK8`, and 2D + `sigmH` `addLnHalf768K<true>`.
     - Combined SXM interleaved win (`C7512=0`, `STACK:0`, `dRMSD 0.014 Å` 8-bit / `0.003 Å` 16-bit): **8-bit 261 `546.0 ms` (`1.82x`, min `543.9 ms`)**, **16-bit 261 `-4.0 ms` diff / `-2.4 ms` total -> `641.7 ms` (`1.55x`, min `636.3 ms`)**, **8-bit 522 `-6.6 ms` -> `1603.1 ms` (min `1595.6 ms`)**, **16-bit 522 `-5.1 ms` -> `1870.1 ms` (min `1865.2 ms`)**.
 
+16. **SASS-audited pre-`ACQBULK` load pinning (`__ldca`), packed-`half2` speculative softmax + `qBias` preload in `tok90`, and 16-bit `flash90` SFU/Tensor interleaving (`0.000000 Å` bit-exact!):**
+    - **`ACQBULK` SASS audit:** `ptxas` treats non-volatile `__ldg` as freely reorderable across `griddepcontrol.wait` (`ACQBULK`), silently sinking ALL 17 pre-PDL loads in `atomAttentionMMA1WH2` AND ALL 6 conditioning loads in 522-tok `!PRE_ACT` `gatedAddAdaLnSamplesK` *below* `ACQBULK`! Switching `pl2` (with unconditional `q2kIdx`/`q2kMask` loads) and all 3 `!PRE_ACT` conditioning loads to `__ldca` — plus `__align__(16) LF_DT_OFF[2]` `ulonglong2` load, 32-bit `base`, and `h==0` `act` preload — pinned 17/17 loads in `atomAttentionMMA1WH2` (`REG:96 STACK:0`) and 8/8 loads in both 522 `!PRE_ACT` GAA variants (`REG:32 STACK:0`) strictly before `ACQBULK`.
+    - **`tok90R2SingleK`:** Carrying packed `hn0`/`hn1` + `uint32_t threshold` (`__hgt2_mask` speculative softmax, skipping warp-reduce + `exp2f` + 48-reg accumulator rescaling on most K-tiles) and hoisting all 6 `qBias` `LDG.E.64`s ahead of `barWait(qFull, 0)` stayed at `REG:96 STACK:0` across all 12 variants.
+    - **`flash90K`:** Enabling SFU (`ex2h2`) + Tensor (`mmaOL`) interleaving on `MIXED && TAIL_K == 16 && NST == 4` (now spill-free thanks to hoisted `itemAt` indexing) shaved **`-12.4 ms` off 16-bit 522 trunk** (`1178.0 -> 1165.6 ms`, min `1163.3 ms`) and `-1.1 ms` off 16-bit 261 trunk!
+    - Combined SXM interleaved win (`C7512=0`, `STACK:0`, **`0.000000 Å` bit-exact in BOTH 8-bit & 16-bit**): **8-bit 261 `541.8 ms` (`1.84x`, min `540.1 ms`, `-3.5 ms` diff)**, **16-bit 261 `636.7 ms` (`1.56x`, min `632.2 ms`, `-6.5 ms` total)**, **8-bit 522 `1585.1 ms` (`-19.1 ms`!! min `1578.4 ms`, `-17.0 ms` diff)**, **16-bit 522 `1844.7 ms` (`-27.9 ms`!! min `1842.4 ms`, `-12.4 ms` trunk / `-14.8 ms` diff)**!
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)
@@ -134,6 +140,7 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
 | `fp8CtPhase` `LEAD1` (`ch-1; wgmma_wait<1>()`) on 261-tok 8-bit `downProj` | `+0.95 ms` 8-bit 261 diff | `wgmma_wait<1>()` stalls earlier than `wgmma_wait<2>()` on the 12-chunk `ST=8` FP8 loop (unlike 24-chunk FP16 `ST=6`). |
 | `flash90K` `MIXED` `NST=5` (`AF3_FL_NST5=1`) | `+6.4 ms` 16-bit 261 trunk, neutral 8-bit | Full-TU compilation spilled 8B (`th0/th1`) on 16-bit 261 `ST=5` (whereas `NST=4` is `STACK:0` everywhere and 8-bit `NST=4` is already TMA-hidden). |
 | `f16Tile256ZeroYK<4>` (`252 CTAs`) or `diffLtF16NN(...,20)` for 522-tok QKV (`AF3_QKV_522`) | `+4.7 ms` 8-bit / `+0.75 ms` 16-bit (`Tile256`), `+3.9..+5.8 ms` (`Lt20`) | At 522-tok (`M=2624, N=3072`), cuBLASLt's `nvjet_sm90_hsh_256x128_coopA` outruns 2-wave `Tile256` by more than the upstream/downstream PDL overlap recovers. |
+| `flash90K` `QSLOTS=2` on 261-tok 16-bit (`BT==10, NST==4`) | `+1.0..+2.1 ms` 16-bit 261 trunk | Growing SMEM from 174 KB to 207 KB shrank L1 cache by 32 KB and added producer Q-barrier churn; `QSLOTS=1` beat it cleanly (`298.4` vs `299.7 ms`). |
 
 ---
 

@@ -715,7 +715,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
         if (lane == 0) barArrive(empty + s);
         return;
       }
-      if constexpr (K8 || D == 64) {
+      if constexpr (K8 || D == 64 || (MIXED && TAIL_K == 16 && NST == 4)) {
         fenceF(o); fenceF(l);
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
