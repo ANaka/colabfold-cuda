@@ -259,7 +259,7 @@ struct RBLay {
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8;
-  // H100A ddd922a: 4-stage mixed grids overlap PV with the next bias load & mask; full producer WG (64 regs) gives 4 consumers 104 regs.
+  // H100A ddd922a + OPUS 8d6a55f4: 4-stage mixed grids overlap PV with next bias load & mask; full producer WG (32 regs) gives 4 consumers 112 regs.
   static constexpr bool PIPE = MIXED && RB && NST == 4 && LAST < BK && (K8 || LAST == 16);
   // (five consumer groups, R=4 D=64, or PIPE: the loads a whole warpgroup, so setmaxnreg moves registers to the consumers)
   static constexpr int THREADS = R * 128 + ((R == 5 || (R == 4 && D == 64) || PIPE) ? 128 : 32);
@@ -458,7 +458,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   if (wg == R) {                          // ---- the loads
     if constexpr (R == 5) { asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory"); }
     if constexpr (R == 4 && D == 64) { asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory"); }
-    if constexpr (L::PIPE) { asm volatile("setmaxnreg.dec.sync.aligned.u32 64;\n" ::: "memory"); }
+    if constexpr (L::PIPE) { asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory"); }
     if ((tid & 127) == 0) {
       auto runProd = [&](auto msMode) {
       constexpr int MS = decltype(msMode)::value;
@@ -498,12 +498,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if (kk >= (uint32_t)QSLOTS) barWait(qEmpty + qs, ((kk / (uint32_t)QSLOTS) - 1u) & 1u);
         const uint32_t qg = su(smem) + L::O_QGS + qs * QGB;
         barExpect(qFull + qs, (GATED || (!K8 && !NO_GATE && !p.noGate)) ? R * (L::Q_B + L::G_B) : R * L::Q_B);
+        constexpr bool Q_LDSM = MIXED && TAIL_K == 16 && D == 32 && (K8 == Q8);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
           const int dq = (MS > 0) ? (r / PRR) : (paired ? r / 2 : r / RR);
           const int dr = (MS > 0) ? (r % PRR) : (paired ? r % 2 : r % RR);
-          if constexpr (Q8) tma3(qg + r * QSTR, &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
-          else tma3(qg + r * QSTR, &p.mg, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
+          if constexpr (Q8) tma3(qg + r * QSTR, Q_LDSM ? &p.mk8 : &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
+          else tma3(qg + r * QSTR, Q_LDSM ? &p.mq : &p.mg, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           if constexpr (GATED && K8 && Q8) {
             tma3(qg + r * QSTR + L::Q_B, &p.mq8, qFull + qs, 6 * Wd + h * D, q0 + dq * BQ, row0 + dr);
           } else if constexpr (GATED) {
@@ -591,7 +592,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   // ---- row wg's softmax: this thread rows g and g + 8 of the warp's 16 queries, columns 2 tig (+1) of each 8-key block
   if constexpr (R == 5) { asm volatile("setmaxnreg.inc.sync.aligned.u32 88;\n" ::: "memory"); }
   if constexpr (R == 4 && D == 64) { asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory"); }
-  if constexpr (L::PIPE) { asm volatile("setmaxnreg.inc.sync.aligned.u32 104;\n" ::: "memory"); }
+  if constexpr (L::PIPE) { asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory"); }
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
   static_assert(L::O_ONES < (1 << 18), "flash90 O_ONES must fit 14-bit WGMMA LDO");
@@ -647,8 +648,28 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
       return pack2(f.x * qs, f.y * qs);
     };
+    constexpr bool Q_LDSM = MIXED && TAIL_K == 16 && D == 32 && (K8 == Q8);
     uint32_t qa[K8 ? (D / 32) : (D / 16)][4];
-    if constexpr (K8) {            // (a register four k of one row: position 16 hh + 4 tig + j of each 32-byte chunk)
+    if constexpr (Q_LDSM && K8 && Q8) {
+      const int rr = warp * 16 + (lane & 15);
+      const int sw = (rr >> 2) & 1;
+      ldsm4x(qa[0], su(Qs) + (uint32_t)(rr * 32 + 16 * ((lane >> 4) ^ sw)));
+    } else if constexpr (Q_LDSM && !K8) {
+      const int rr = warp * 16 + (lane & 15);
+      const int sw = (rr >> 1) & 3;
+#pragma unroll
+      for (int ks = 0; ks < D / 16; ++ks) {
+        uint32_t v[4];
+        ldsm4x(v, su(Qs) + (uint32_t)(rr * 64 + 16 * ((ks * 2 + (lane >> 4)) ^ sw)));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float2 f = __half22float2(asH2(v[j]));
+          const int e = ks * 16 + tig * 2 + (j >= 2 ? 8 : 0);
+          if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
+          qa[ks][j] = pack2(f.x * qs, f.y * qs);
+        }
+      }
+    } else if constexpr (K8) {            // (a register four k of one row: position 16 hh + 4 tig + j of each 32-byte chunk)
       if constexpr (Q8) {          // (the bytes as gin90 / gin256 wrote them: a register four k of one row)
         const uint8_t* Q8s = reinterpret_cast<const uint8_t*>(Qs);
 #pragma unroll
@@ -749,9 +770,11 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       const uint32_t vS = kS + K_B;
       // H100A ddd922a: overlap PV with next tile's bias ldmatrix & mask; drain PV and retire prev K/V before QK.
       if constexpr (overlap) {
-        wgWait0();
-        fenceF(o); fenceF(l);
-        if (t && lane == 0) barArrive(empty + (s ? s - 1 : CNST - 1));
+        if (t > 0) {
+          wgWait0();
+          fenceF(o); fenceF(l);
+          if (lane == 0) barArrive(empty + (s ? s - 1 : CNST - 1));
+        }
       }
       fenceR(S);
       wgFence();
@@ -875,7 +898,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       }
     };
     if constexpr (SHORT_K) {
-      for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+      // H100A e29aded4: 16-key tail with RB has an exact tile count (BT/2); unrolling folds t==0 init and ring offsets.
+      if constexpr (MIXED && RB && TAIL_K == 16 && BT <= 18 && !shortQuery) {
+#pragma unroll
+        for (int t = 0; t < BT / 2 - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+      } else {
+        for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+      }
       attend(tiles - 1, std::integral_constant<int, TAIL_K>{});
       ++u;
     } else {

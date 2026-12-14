@@ -233,22 +233,32 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     chainRS128(accA, af, dwG);
     wgCommit();
     if (p.prePair && k == 0) { PDL_WAIT(); PDL_TRIGGER(); if (issuer) issueX(0); }
+    // Overlap xFull wait + conflict-free ldmatrix.x4 load of sXY behind Wg WGMMA!
+    barWait(xFull + cw, ph);
+    uint32_t g0[16], g1[16];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const uint32_t row = 16 * wiw + (lane & 15);
+      const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+      const uint32_t ptr = sXYu + (u >> 2) * 8192 + swz(row, col);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(g0[2 * u]), "=r"(g1[2 * u]), "=r"(g0[2 * u + 1]), "=r"(g1[2 * u + 1])
+                   : "r"(ptr) : "memory");
+    }
     wgWait0();
     fenceF(accA);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
-    // ---- Phase 1b: wait for sX (gathered), gate into af[8][4], run Wout WGMMA
-    barWait(xFull + cw, ph);
+    // ---- Phase 1b: gate preloaded sXY (g0/g1) into af[8][4], run Wout WGMMA
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
       uint32_t ha, hb, ga, gb, ta, tb, outA, outB;
       asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ga) : "r"(packH(accA[4 * nb], accA[4 * nb + 1])), "r"(0x38003800u));
       asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(gb) : "r"(packH(accA[4 * nb + 2], accA[4 * nb + 3])), "r"(0x38003800u));
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ha) : "r"(r0[0]), "r"(0x38003800u));
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hb) : "r"(r0[8 * 128 / 4]), "r"(0x38003800u));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ha) : "r"(g0[nb]), "r"(0x38003800u));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hb) : "r"(g1[nb]), "r"(0x38003800u));
       asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(ta) : "r"(ga));
       asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tb) : "r"(gb));
       asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outA) : "r"(ha), "r"(ta));
@@ -259,9 +269,8 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #else
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(r0));
-      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(r0 + 8 * 128 / 4));
+      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&g0[nb]));
+      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&g1[nb]));
       af[nb >> 1][(nb & 1) * 2]     = packH(a.x * sg(accA[4 * nb]),     a.y * sg(accA[4 * nb + 1]));
       af[nb >> 1][(nb & 1) * 2 + 1] = packH(b.x * sg(accA[4 * nb + 2]), b.y * sg(accA[4 * nb + 3]));
     }
@@ -276,16 +285,13 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
-    // ---- Update pair in sP + keep exact bf16-rounded values in p0/p1 for col LN2
+    // ---- Update pair in sP via stmatrix.x4 + keep exact bf16-rounded values in p0/p1 for col LN2
     uint32_t p0[16], p1[16];
     float s0 = 0.f, s1 = 0.f, v0 = 0.f, v1 = 0.f;
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      uint32_t* r0 = reinterpret_cast<uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      uint32_t* r1 = r0 + 8 * 128 / 4;
       const uint32_t n0 = packB(bflo(x0[nb]) + accA[4 * nb],     bfhi(x0[nb]) + accA[4 * nb + 1]);
       const uint32_t n1 = packB(bflo(x1[nb]) + accA[4 * nb + 2], bfhi(x1[nb]) + accA[4 * nb + 3]);
-      *r0 = n0; *r1 = n1;
       p0[nb] = n0; p1[nb] = n1;
       const float a0 = bflo(n0), a1 = bfhi(n0), b0v = bflo(n1), b1v = bfhi(n1);
       s0 += a0 + a1; s1 += b0v + b1v;
@@ -293,6 +299,14 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       v0 = fmaf(a0, a0, fmaf(a1, a1, v0));
       v1 = fmaf(b0v, b0v, fmaf(b1v, b1v, v1));
 #endif
+    }
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const uint32_t row = 16 * wiw + (lane & 15);
+      const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+      const uint32_t ptr = sPu + (u >> 2) * 8192 + swz(row, col);
+      asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                   :: "r"(ptr), "r"(p0[2 * u]), "r"(p1[2 * u]), "r"(p0[2 * u + 1]), "r"(p1[2 * u + 1]) : "memory");
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
@@ -473,11 +487,17 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         }
         return;
       }
+      const uint32_t Ysu = su(Ys);
 #pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-        *reinterpret_cast<uint32_t*>(Ys + off + rl * 128)       = packH(acc[4 * nb],     acc[4 * nb + 1]);
-        *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(acc[4 * nb + 2], acc[4 * nb + 3]);
+      for (int u = 0; u < 8; ++u) {
+        const int nb0 = 2 * u, nb1 = nb0 + 1;
+        const uint32_t h0 = packH(acc[4 * nb0], acc[4 * nb0 + 1]), h1 = packH(acc[4 * nb0 + 2], acc[4 * nb0 + 3]);
+        const uint32_t h2 = packH(acc[4 * nb1], acc[4 * nb1 + 1]), h3 = packH(acc[4 * nb1 + 2], acc[4 * nb1 + 3]);
+        const uint32_t row = 16 * wiw + (lane & 15);
+        const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+        const uint32_t ptr = Ysu + (u >> 2) * 8192 + swz(row, col);
+        asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                     :: "r"(ptr), "r"(h0), "r"(h1), "r"(h2), "r"(h3) : "memory");
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + cw);

@@ -3550,3 +3550,26 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2383.1 -> 2377.0 (-6.1 ms, df -2.7, 1.64x)` | `--no-fp8`: `3149.8 -> 3151.0 (+1.2 ms, df -1.6, 1.24x)`
   - **RF3 261 (`50s`)**: `531.4 -> 532.0 (+0.6 ms, 2.07x)` | `--no-fp8`: `614.4 -> 613.5 (-0.9 ms, 1.79x)`
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, ZERO baseline edits!); 16/16 ABBA `same=True` bit-exact to X34; `LF_E8_SAT=1 --no-fp8` = 0 sites, 8-bit = 0 ppm on 6/7 sites (`0.00052 ppm` on `down8Scale`); `C751x = 19, C7520 = 0`.
+
+
+### Commit X36 (`neon-opt-h100`): `flash90` Q-LDSM/`32/112`/Unroll, `goutgGin90K` & `goutTrans90K` `LDSM/STSM` + WGMMA Overlap, & `trunk` `fitsSmem`
+- **Changes (100% bit-exact to X35 across all 16/16 configs, `C751x = 19`, `C7520 = 0`, `STACK:0` everywhere)**:
+  - `af3/src/flash90.cuh`: stacked three orthogonal `MIXED NST=4` wins (`REG:96 STACK:0`):
+    - OPUS `8d6a55f4` **Q-LDSM** (`Q_LDSM = MIXED && TAIL_K == 16 && D == 32 && (K8 == Q8)`): reuses existing swizzled TMA maps (`&p.mk8`/`&p.mq`, zero new maps/barriers) + zero-conflict `ldsm4x` consumer Q-loads.
+    - OPUS `8d6a55f4` **`setmaxnreg 32/112`** on `L::PIPE` (upgrading producer/consumer split from `64/104` to exact `61,440`-reg `32/112`) + `if (t > 0)` fold on the `overlap` PV wait/retire.
+    - H100A `e29aded4` **unrolled full-key loop** for `MIXED && RB && TAIL_K == 16 && BT <= 18 && !shortQuery` (folds `t == 0` softmax init, ring indices, parities, and bias offsets; note `&& RB` is required so `!RB` `mixedStream64` with dummy `BT=8` stays on the dynamic `tiles - 1` loop).
+  - `af3/src/goutggin90.cuh` (`goutgGin90K`, `REG:235..243 STACK:0`): moved `barWait(xFull + cw, ph)` + `8x ldmatrix.x4(sXY)` into the `Wg` WGMMA shadow (between `wgCommit()` and `wgWait0()`), and replaced 32 scalar `STS.32` with `8x stmatrix.x4` on both `sP` residual updates and FP16 `epiStore` (Q/K/V).
+  - `af3/src/gout90.cuh` (`goutTrans90K`, `REG:168 STACK:0`): replaced all 4 scalar `LDS.32`/`STS.32` SMEM phases (192 scalar ops/tile) with `8x ldmatrix.x4` / `8x stmatrix.x4` (48 matrix ops/tile), and overlapped both `sPw` residual `ldmatrix.x4` reads behind `Wout` and final `W2` WGMMAs before `wgWait0()`.
+  - `af3/src/trunk.cuh`: OPUS `8d6a55f4` `fitsSmem(smem)` + `smemAttrNamed` safety guard on `singleAttnFusedK<24>`.
+- **Dropped bound (logged)**:
+  - Split K/V `cpCommit` groups (`cpWait<3>/cpWait<2>/cpWait<1>/cpWait<0>`) in `atomAttentionMMA1WH2` / `atomAttentionMMAQ4H2`: caused `1WH2` `STACK:0 -> STACK:8` and doubled `__syncthreads()` in 12-CTA/SM `Q4H2` (`4 -> 8` barriers/CTA), regressing AF3 261 8-bit `df` `+1.3 ms`; reverted to clean X35 `STACK:0` `1WH2`/`Q4H2`.
+- **Warm `--serve` ABBA vs `e8a4c892` (16/16 `same=True` bit-exact! `11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `727.6 -> 727.9 (+0.3 ms, 1.85x)` | `--no-fp8`: `874.3 -> 873.5 (-0.8 ms, 1.54x)`
+  - **AF3 522**: `2275.6 -> 2261.7 (-13.9 ms, tr -4.4, 1.82x)` | `--no-fp8`: `2715.8 -> 2705.5 (-10.3 ms, tr -7.7, 1.52x)`
+  - **Boltz-2 522**: `3375.8 -> 3367.7 (-8.1 ms, tr -7.0, 1.94x)` | `--no-fp8`: `4394.5 -> 4386.5 (-8.0 ms, tr -7.4, 1.49x)`
+  - **Chai-1 261**: `1384.8 -> 1385.2 (+0.4 ms, 2.73x)` | `--no-fp8`: `1891.4 -> 1890.7 (-0.7 ms, tr -1.6, 2.00x)`
+  - **Chai-1 522**: `4154.1 -> 4157.0 (+2.9 ms, 2.95x)` | `--no-fp8`: `5757.7 -> 5759.8 (+2.1 ms, 2.13x)`
+  - **OpenBind-0 261**: `738.7 -> 739.7 (+1.0 ms, 1.82x)` | `--no-fp8`: `882.8 -> 884.9 (+2.1 ms, 1.52x)`
+  - **OpenDDE 261**: `2376.5 -> 2376.6 (+0.1 ms, 1.64x)` | `--no-fp8`: `3149.6 -> 3149.1 (-0.5 ms, tr -4.3, 1.24x)`
+  - **RF3 261 (`50s`)**: `532.8 -> 531.0 (-1.8 ms, 2.07x)` | `--no-fp8`: `612.0 -> 610.1 (-1.9 ms, tr -1.8, 1.80x)`
+- **Gates**: `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, ZERO baseline edits!); 16/16 ABBA `same=True` bit-exact to X35; `LF_E8_SAT=1 --no-fp8` = 0 sites; `C751x = 19, C7520 = 0`.

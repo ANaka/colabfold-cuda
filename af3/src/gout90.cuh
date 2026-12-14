@@ -636,16 +636,24 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       barArrive(pEmpty + (ps ^ 1));
     }
 
-    // ---- Phase 1a: LN(pair) -> gate = LN(pair) @ Wg
+    // ---- Phase 1a: LN(pair) via ldmatrix.x4 -> gate = LN(pair) @ Wg
+    const uint32_t sPwu = su(sPw), sXwu = su(sXw);
     uint32_t af[8][4];
     if constexpr (GT_ALU) {
       // (one pass: the sums and the squares together, the normalise as two FMAs)
       uint32_t x0[16], x1[16];
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const uint32_t row = 16 * wiw + (lane & 15);
+        const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+        const uint32_t ptr = sPwu + (u >> 2) * 8192 + swz(row, col);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(x0[2 * u]), "=r"(x1[2 * u]), "=r"(x0[2 * u + 1]), "=r"(x1[2 * u + 1])
+                     : "r"(ptr) : "memory");
+      }
       float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sPw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-        x0[nb] = r0[0]; x1[nb] = r0[8 * 128 / 4];
         const float a = bflo(x0[nb]), b = bfhi(x0[nb]), c = bflo(x1[nb]), d = bfhi(x1[nb]);
         s0 += a + b; s1 += c + d;
         q0 = fmaf(a, a, q0); q0 = fmaf(b, b, q0); q1 = fmaf(c, c, q1); q1 = fmaf(d, d, q1);
@@ -701,14 +709,17 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       mmaRS<16384>(acc, af[4], lo, hi); mmaRS<16384 + 32>(acc, af[5], lo, hi); mmaRS<16384 + 64>(acc, af[6], lo, hi); mmaRS<16384 + 96>(acc, af[7], lo, hi);
     }
     wgCommit();
-    // H100A e32a628: load gathered attention tile while Wg WGMMA runs and release xEmpty early
+    // H100A e32a628 + ldmatrix.x4: load gathered attention tile while Wg WGMMA runs and release xEmpty early
     barWait(xFull, it & 1);
-    __half2 px[16], py[16];
+    uint32_t pxu[16], pyu[16];
 #pragma unroll
-    for (int nb = 0; nb < 16; ++nb) {
-      const __half2* r0 = reinterpret_cast<const __half2*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      px[nb] = r0[0];
-      py[nb] = r0[8 * 128 / 4];
+    for (int u = 0; u < 8; ++u) {
+      const uint32_t row = 16 * wiw + (lane & 15);
+      const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+      const uint32_t ptr = sXwu + (u >> 2) * 8192 + swz(row, col);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(pxu[2 * u]), "=r"(pyu[2 * u]), "=r"(pxu[2 * u + 1]), "=r"(pyu[2 * u + 1])
+                   : "r"(ptr) : "memory");
     }
     __syncwarp();
     if (lane == 0) barArrive(xEmpty);
@@ -728,21 +739,22 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         qh.x *= 0.5f; qh.y *= 0.5f;
         const uint32_t v0 = packH(fmaf(0.5f, acc[4 * nb], qh.x), fmaf(0.5f, acc[4 * nb + 1], qh.y));
         const uint32_t v1 = packH(fmaf(0.5f, acc[4 * nb + 2], qh.x), fmaf(0.5f, acc[4 * nb + 3], qh.y));
-        uint32_t t0, t1;
+        uint32_t t0, t1, h0, h1, g0, g1;
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
-        const __half2 hh = __float2half2_rn(0.5f);
-        const __half2 h0 = __hmul2(px[nb], hh), h1 = __hmul2(py[nb], hh);
-        const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&t0), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&t1), h1);
-        af[nb >> 1][(nb & 1) * 2] = *reinterpret_cast<const uint32_t*>(&g0);
-        af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(pxu[nb]), "r"(0x38003800u));
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(pyu[nb]), "r"(0x38003800u));
+        asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g0) : "r"(h0), "r"(t0));
+        asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g1) : "r"(h1), "r"(t1));
+        af[nb >> 1][(nb & 1) * 2] = g0;
+        af[nb >> 1][(nb & 1) * 2 + 1] = g1;
       }
     } else {
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       const float2 qb = p.qb ? __ldg(reinterpret_cast<const float2*>(p.qb + 384 + 8 * nb + 2 * q)) : make_float2(0.f, 0.f);
-      const float2 a = __half22float2(px[nb]);
-      const float2 b = __half22float2(py[nb]);
+      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&pxu[nb]));
+      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&pyu[nb]));
       af[nb >> 1][(nb & 1) * 2] = packH(a.x * sg(acc[4 * nb] + qb.x), a.y * sg(acc[4 * nb + 1] + qb.y));
       af[nb >> 1][(nb & 1) * 2 + 1] = packH(b.x * sg(acc[4 * nb + 2] + qb.x), b.y * sg(acc[4 * nb + 3] + qb.y));
     }
@@ -756,32 +768,47 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       mmaRS<16384>(acc, af[4], lo, hi); mmaRS<16384 + 32>(acc, af[5], lo, hi); mmaRS<16384 + 64>(acc, af[6], lo, hi); mmaRS<16384 + 96>(acc, af[7], lo, hi);
     }
     wgCommit();
+    // Overlap sPw residual read via ldmatrix.x4 behind Wout WGMMA!
+    uint32_t y0[16], y1[16];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const uint32_t row = 16 * wiw + (lane & 15);
+      const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+      const uint32_t ptr = sPwu + (u >> 2) * 8192 + swz(row, col);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(y0[2 * u]), "=r"(y1[2 * u]), "=r"(y0[2 * u + 1]), "=r"(y1[2 * u + 1])
+                   : "r"(ptr) : "memory");
+    }
     wgWait0();
     fenceF(acc);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
     GT_CLK_MARK(2);
-    // ---- Fused residual into sP + quad-lane LN2 straight into af[8][4] registers (zero sX writes, zero barSync!)
+    // ---- Fused residual into sP via stmatrix.x4 + quad-lane LN2 straight into af[8][4] registers
     uint32_t af8[4][4] = {};
     {
-      uint32_t y0[16], y1[16];
       float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float2 b = p.ob ? __ldg(reinterpret_cast<const float2*>(p.ob + 8 * nb + 2 * q)) : make_float2(0.f, 0.f);
-        uint32_t* r0 = reinterpret_cast<uint32_t*>(sPw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-        uint32_t* r1 = r0 + 8 * 128 / 4;
-        const uint32_t x0 = *r0, x1 = *r1;
+        const uint32_t x0 = y0[nb], x1 = y1[nb];
         const uint32_t v0 = packB(bflo(x0) + (acc[4 * nb] + b.x), bfhi(x0) + (acc[4 * nb + 1] + b.y));
         const uint32_t v1 = packB(bflo(x1) + (acc[4 * nb + 2] + b.x), bfhi(x1) + (acc[4 * nb + 3] + b.y));
-        *r0 = v0; *r1 = v1;
         y0[nb] = v0; y1[nb] = v1;
         s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
         if constexpr (GT_ALU) {
           q0 = fmaf(bflo(v0), bflo(v0), q0); q0 = fmaf(bfhi(v0), bfhi(v0), q0);
           q1 = fmaf(bflo(v1), bflo(v1), q1); q1 = fmaf(bfhi(v1), bfhi(v1), q1);
         }
+      }
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const uint32_t row = 16 * wiw + (lane & 15);
+        const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+        const uint32_t ptr = sPwu + (u >> 2) * 8192 + swz(row, col);
+        asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                     :: "r"(ptr), "r"(y0[2 * u]), "r"(y1[2 * u]), "r"(y0[2 * u + 1]), "r"(y1[2 * u + 1]) : "memory");
       }
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
@@ -1052,6 +1079,17 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         for (int s = 0; s < 4; ++s) fenceR4(hf[s]);
       }
     }
+    // Overlap final sPw residual read via ldmatrix.x4 behind last W2 WGMMA!
+    uint32_t fx0[16], fx1[16];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const uint32_t row = 16 * wiw + (lane & 15);
+      const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+      const uint32_t ptr = sPwu + (u >> 2) * 8192 + swz(row, col);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(fx0[2 * u]), "=r"(fx1[2 * u]), "=r"(fx0[2 * u + 1]), "=r"(fx1[2 * u + 1])
+                   : "r"(ptr) : "memory");
+    }
     wgWait0();
     fenceF(acc);
     if constexpr (!E8) {
@@ -1062,14 +1100,22 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT);
     GT_CLK_MARK(4);
 #pragma unroll
-    for (int nb = 0; nb < 16; ++nb) {
-      uint32_t* r0 = reinterpret_cast<uint32_t*>(sPw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      uint32_t* r1 = r0 + 8 * 128 / 4;
-      const uint32_t x0 = *r0, x1 = *r1;
-      float2 b2 = make_float2(0.f, 0.f);
-      if constexpr (RELU) b2 = __ldg(reinterpret_cast<const float2*>(p.b2 + 8 * nb + 2 * q));
-      *r0 = packB(bflo(x0) + (acc[4 * nb] + b2.x), bfhi(x0) + (acc[4 * nb + 1] + b2.y));
-      *r1 = packB(bflo(x1) + (acc[4 * nb + 2] + b2.x), bfhi(x1) + (acc[4 * nb + 3] + b2.y));
+    for (int u = 0; u < 8; ++u) {
+      const int nb0 = 2 * u, nb1 = nb0 + 1;
+      float2 b20 = make_float2(0.f, 0.f), b21 = make_float2(0.f, 0.f);
+      if constexpr (RELU) {
+        b20 = __ldg(reinterpret_cast<const float2*>(p.b2 + 8 * nb0 + 2 * q));
+        b21 = __ldg(reinterpret_cast<const float2*>(p.b2 + 8 * nb1 + 2 * q));
+      }
+      const uint32_t r0 = packB(bflo(fx0[nb0]) + (acc[4 * nb0] + b20.x),     bfhi(fx0[nb0]) + (acc[4 * nb0 + 1] + b20.y));
+      const uint32_t r1 = packB(bflo(fx1[nb0]) + (acc[4 * nb0 + 2] + b20.x), bfhi(fx1[nb0]) + (acc[4 * nb0 + 3] + b20.y));
+      const uint32_t r2 = packB(bflo(fx0[nb1]) + (acc[4 * nb1] + b21.x),     bfhi(fx0[nb1]) + (acc[4 * nb1 + 1] + b21.y));
+      const uint32_t r3 = packB(bflo(fx1[nb1]) + (acc[4 * nb1 + 2] + b21.x), bfhi(fx1[nb1]) + (acc[4 * nb1 + 3] + b21.y));
+      const uint32_t row = 16 * wiw + (lane & 15);
+      const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+      const uint32_t ptr = sPwu + (u >> 2) * 8192 + swz(row, col);
+      asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                   :: "r"(ptr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
