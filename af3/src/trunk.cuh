@@ -409,6 +409,7 @@ struct Trunk {
   int* msaPairedRows = nullptr; int* hostPaired = nullptr;
   int32_t* dMsaPool = nullptr; int* dSlotChain = nullptr; int* dDrawIdx = nullptr; size_t dDrawIdxCap = 0;
   int* hostDrawIdx = nullptr; size_t hostDrawIdxStride = 0; int drawRing = 0;
+  int opmNormPass = -1, keyMaskPass = -1;
   cudaEvent_t drawDone = nullptr;
   bool swap, divide;
   int pass = 0;              // the recycle pass embed() is building (chai-1 seeds the first from z_init/s_init)
@@ -829,6 +830,7 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
   else { pool.codes = M.i("batch.msa"); pool.deletion = M.f("batch.deletionMatrix"); pool.mask = M.f("batch.msaMask"); }
   const size_t n = (size_t)t.n;
   t.S = (int)chosen.size();          // (protenix's count changes pass to pass; every other draw is S rows)
+  t.opmNormPass = -1; t.keyMaskPass = -1;
   static const bool gpuMsaOn = !(getenv("AF3_GPU_MSA") && !atoi(getenv("AF3_GPU_MSA")));
   const size_t poolBytes = (size_t)t.P * n * sizeof(int32_t);
   if (gpuMsaOn && pool.packed && poolBytes <= (256ull << 20) && t.hostDrawIdx) {
@@ -1521,7 +1523,8 @@ constexpr int OPM_SHALLOW = 128;
 #include "gopmin.cuh"
 #include "msaatt8.cuh"
 template <class T>
-void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
+void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
+                      T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "") {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   const int qlo = sharded(t) ? t.shardLo : 0, qhi = sharded(t) ? t.shardLo + t.shardRows : n;   // (the rows written)
   int O = (int)M.meta(pre + ".outerChannels");
@@ -1571,8 +1574,15 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     if constexpr (std::is_same_v<T, half>) {
       std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                            {pre + ".rightProjection", Cm * O, false}});
-      gopm::runPlain(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), Wh(w), Wh(w) + (size_t)Cm * O,
-                     t.msaMask, L, R, rows);
+      static const bool opm16FuseOn = !(getenv("AF3_OPM16_FUSE") && !atoi(getenv("AF3_OPM16_FUSE")));
+      if (opm16FuseOn) {
+        gopm::runPlainDual(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
+                           lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,
+                           Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, L, R, rows);
+      } else {
+        gopm::runPlain(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), Wh(w), Wh(w) + (size_t)Cm * O,
+                       t.msaMask, L, R, rows);
+      }
     }
   } else {
     std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
@@ -1594,9 +1604,22 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   }
   if (!opm8 && !fusedIn) scaleRows<T>(L, t.msaMask, rows, O, R);
   // norm[i][j] = sum_s mask[s][i] mask[s][j]
+  // msaMask is binary (0/1) and unchanged across MSA blocks within a pass:
+  // TF32 Tensor Cores accumulate in f32 (exact for integer sums <= 2^24) and per-pass CSE reuses norm across the pass's MSA blocks.
   float* norm = scratch<float>("opm.norm", (size_t)n * n);
   const float one = 1.f, zero = 0.f;
-  CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, n, n, S, &one, t.msaMask, n, t.msaMask, n, &zero, norm, n));
+  static const bool msaCseOn = !(getenv("AF3_MSA_CSE") && !atoi(getenv("AF3_MSA_CSE")));
+  const bool reuseNorm = msaCseOn && !sharded(t) && !shortPair((size_t)n * n, C);
+  if (!reuseNorm || t.opmNormPass != t.pass) {
+    if (msaCseOn && ccMajor() >= 8) {
+      CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n, n, S, &one, t.msaMask, CUDA_R_32F, n,
+                      t.msaMask, CUDA_R_32F, n, &zero, norm, CUDA_R_32F, n,
+                      CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else {
+      CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, n, n, S, &one, t.msaMask, n, t.msaMask, n, &zero, norm, n));
+    }
+    if (reuseNorm) t.opmNormPass = t.pass;
+  }
   bool after = M.flag("trunk.dialect.opmBiasAfterNorm");
   // a shallow alignment (a single sequence, a few rows): the output projection folded into the right operand
   // first, then one contraction with K = O x S - af2's outerProductMean has the measurement (whole AF2
@@ -2268,7 +2291,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // chai: the logits masked by the TOKEN pair mask, not by the alignment's coverage; the values zeroed instead
   const bool chaiMask = M.flag("trunk.dialect.chaiMsaFeatures");
   const float* keyMask = chaiMask ? t.seqMask : scratch<float>("msaatt.keymask", n);
-  if (!chaiMask) keyMaskK<<<blocks((size_t)n * 32, 128), 128, 0, STREAM>>>(t.msaMask, const_cast<float*>(keyMask), S, n);
+  static const bool msaCseOn = !(getenv("AF3_MSA_CSE") && !atoi(getenv("AF3_MSA_CSE")));
+  const bool reuseKm = msaCseOn && !chaiMask && !sharded(t) && !shortPair(pairs, C);
+  if (!chaiMask && (!reuseKm || t.keyMaskPass != t.pass)) {
+    keyMaskK<<<blocks((size_t)n * 32, 128), 128, 0, STREAM>>>(t.msaMask, const_cast<float*>(keyMask), S, n);
+    if (reuseKm) t.keyMaskPass = t.pass;
+  }
   if constexpr (std::is_same_v<T, half>) {
     if (use90) {
       const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"}));
@@ -2381,22 +2409,31 @@ void msaBlock(Trunk& t, int k, bool last) {
   }
   // the outer product off the pre-update MSA (AF3), or off the updated one (OpenDDE, boltz2)
   bool updateFirst = M.flag("trunk.dialect.msaUpdateBeforeOuterProduct");
-  T *lnOpm = nullptr, *lnAtt = nullptr;
+  T *lnOpm = nullptr, *lnAtt = nullptr, *lnAttFuse = nullptr;
   // (the outer product's and the attention's LayerNorms in one pass where both fit whole, at the most rows a pass reads;
   // on the last MSA block msaAttention does not run, so skip computing lnAtt: in FP8 let gopm::inK8 fuse LN in-register,
-  // in 16-bit compute only lnOpm via single layerNorm2. AF3_MSA_LAST_LN=0 restores the legacy dual LN.)
+  // in 16-bit fuse msa -> (lnAtt [if !last], L, R) in gopm::inK16Dual, eliminating the lnOpm HBM round-trip. AF3_OPM16_FUSE=0 / AF3_MSA_LAST_LN=0 restore legacy.)
   static const bool msaLastLnOpt = !(getenv("AF3_MSA_LAST_LN") && !atoi(getenv("AF3_MSA_LAST_LN")));
   if (!updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
       && roomFor(2 * (size_t)t.Smax * t.n * t.Cm * sizeof(T), {"opm.ln", "msaatt.ln"})) {
     size_t rows = (size_t)t.S * t.n;
     bool opm8FuseLast = false;
+    bool opm16Fuse = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
+      static const bool opm16FuseOn = !(getenv("AF3_OPM16_FUSE") && !atoi(getenv("AF3_OPM16_FUSE")));
       const int Oopm = (int)M.meta(B + ".outerProductMean.outerChannels", 32);
-      opm8FuseLast = last && msaLastLnOpt && opm8On && t.S > OPM_SHALLOW
-                     && !hasW(B + ".outerProductMean.leftProjectionBias") && gopm::hasPlain8(t.Cm, Oopm, false);
+      const bool noBias = !hasW(B + ".outerProductMean.leftProjectionBias");
+      const bool willOpm8 = opm8On && t.S > OPM_SHALLOW && noBias && gopm::hasPlain8(t.Cm, Oopm, false);
+      opm8FuseLast = last && msaLastLnOpt && willOpm8;
+      opm16Fuse = opm16FuseOn && !willOpm8 && noBias && gopm::hasPlain(t.Cm, Oopm);
     }
-    if (!opm8FuseLast) {
+    if (opm16Fuse) {
+      if (!last) {
+        lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
+        lnAttFuse = lnAtt;
+      }
+    } else if (!opm8FuseLast) {
       lnOpm = scratch<T>("opm.ln", rows * t.Cm);
       if (last && msaLastLnOpt) {
         layerNorm2<float, T>(t.msa, lnOpm, rows, t.Cm,
@@ -2409,7 +2446,12 @@ void msaBlock(Trunk& t, int k, bool last) {
       }
     }
   }
-  if (!updateFirst) { outerProductMean<T>(t, B + ".outerProductMean", lnOpm); stage("msa.opm"); }
+  if (!updateFirst) {
+    outerProductMean<T>(t, B + ".outerProductMean", lnOpm, lnAttFuse,
+                        lnAttFuse ? (B + ".msaAttention1.actNormScale") : "",
+                        lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "");
+    stage("msa.opm");
+  }
   // Preserve the outer product's input and normalization path. In
   // update-first models the last outer product still reads the update.
   if (!last || updateFirst) {
