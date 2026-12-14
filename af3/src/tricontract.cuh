@@ -195,6 +195,8 @@ inline bool diffLtF16NN(const half* x, const half* w, half* out, int rows, int N
 }
 inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
   if (!fp8) {
+    const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
+    if (tc16::contract(np, np, cs, C, alpha, x, y, p)) return;    // (opus: Hopper, np <= 272 - tc8_90.cuh's tc16)
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, (const __nv_bfloat16*)b, np, cs, (const __nv_bfloat16*)a, np, cs, p, np, cs, C);
     return;
   }
