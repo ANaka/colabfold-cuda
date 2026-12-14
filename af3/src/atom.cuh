@@ -589,6 +589,8 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   __shared__ __align__(16) half Vs[KEYS * LD];
   int s = blockIdx.x, h = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned su = (unsigned)s, subu = (unsigned)subsets, sample = su < subu ? 0u : su / subu, ss = su - sample * subu;
+  PDL_WAIT();       // (a no-op launched the ordinary way)
+  PDL_TRIGGER();
   const int Wd = heads * D, W2 = 2 * Wd;
   // every load issued before anything waits: K and V gathered asynchronously from kvAtomAll (XOR-swizzled at LD = 32
   // so both cp.async writes and ldmatrix reads are conflict-free), then Q and S's starting value while they land
@@ -846,9 +848,16 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   dim3 grid((unsigned)nS, heads);
   if constexpr (std::is_same_v<T, half>) {
     if (D == 32 && sh.keys == 128 && sh.queries == 32)
-      atomAttentionMMA<32, 128><<<grid, 64, 0, STREAM>>>(
+    {
+      // (Hopper: launched dependent on atomQkv90LnTK, so its blocks are resident when the projection drains; AF3_ATOM_PDL=0)
+      static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
+      if (pdl && fusedQkv) pdlLaunch(atomAttentionMMA<32, 128>, grid, dim3(64), (size_t)0,
+        (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
+        qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
+      else atomAttentionMMA<32, 128><<<grid, 64, 0, STREAM>>>(
         qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
         qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
+    }
     else
       atomAttentionFusedK<T><<<grid, warps * 32, smem, STREAM>>>(
         qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
