@@ -224,6 +224,8 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     tma3(su(sWg), &p.mwg, wBar, 0, 0); tma3(su(sWg) + 16384, &p.mwg, wBar, 64, 0);
   }
   __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
   const int stride = (int)gridDim.x * R, first = (int)blockIdx.x + wg * (int)gridDim.x;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
   const bool issuer = wiw == 0 && lane == 0;
@@ -396,7 +398,7 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
       }
     }
   }
-  if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+  if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
 
@@ -515,6 +517,8 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     }
   }
   __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
   const int stride = (int)gridDim.x * R, first = (int)blockIdx.x + wg * (int)gridDim.x;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
   const bool issuer = wiw == 0 && lane == 0;
@@ -874,7 +878,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       issueProd(k + 1);
     }
   }
-  if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+  if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
 
@@ -925,11 +929,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   if (FUSE_GIN.k8 && FUSE_GIN.q8) {
     static LF_TLS bool attr8 = false;
     if (!attr8) { smemAttrNamed((toutGin90K<true, true>), (size_t)LayTG::SMEM, "tout90::toutGin90K8"); attr8 = true; }
-    toutGin90K<true, true><<<grid, LayTG::NTHR, LayTG::SMEM, STREAM>>>(p);
+    trunkPdlLaunch<1>(toutGin90K<true, true>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
   } else {
     static LF_TLS bool attr16 = false;
     if (!attr16) { smemAttrNamed((toutGin90K<false, false>), (size_t)LayTG::SMEM, "tout90::toutGin90K16"); attr16 = true; }
-    toutGin90K<false, false><<<grid, LayTG::NTHR, LayTG::SMEM, STREAM>>>(p);
+    trunkPdlLaunch<1>(toutGin90K<false, false>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
   }
   FUSE_GIN.done = true;
   return true;
@@ -954,7 +958,7 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((toutg90K<R, NST>), (size_t)LY::SMEM, "tout90::toutg90K"); attr = true; }
-  toutg90K<R, NST><<<(unsigned)std::min(p.tiles, sms), LY::NTHR, LY::SMEM, STREAM>>>(p);
+  trunkPdlLaunch<1>(toutg90K<R, NST>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
   return true;
 }
 }  // namespace tout90

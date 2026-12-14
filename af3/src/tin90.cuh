@@ -85,6 +85,8 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     }
   }
   __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
   if constexpr (EDGE) {
     // At Lp=288, the contraction reads 16 more columns than the short
     // tiles write. Scratch may be shared between captured passes.
@@ -327,7 +329,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   if constexpr (EDGE) nFull = (body - first + stride - 1) / stride;
   for (int k = 0; k < nFull; ++k) step(k, false);
   if constexpr (EDGE) if (nFull < nIter) step(nFull, true);
-  if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+  if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
 
@@ -394,7 +396,7 @@ inline bool launchThree(const P& p, int sms) {
     smemAttrNamed((tin90K<false, 2, P, P16, 3>), bytes, "tin90K<3wg>");
     ready = true;
   }
-  tin90K<false, 2, P, P16, 3><<<std::min((p.tiles + 2) / 3, sms), 384, bytes, STREAM>>>(p);
+  trunkPdlLaunch<0>(tin90K<false, 2, P, P16, 3>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes, p);
   return true;
 }
 
@@ -431,7 +433,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   static LF_TLS bool attr = false;
   constexpr int SM = Lay<false, 2, true>::SMEM;
   if (!attr) { smemAttrNamed((tin90K<false, 2, Params, true>), (size_t)SM, "tin90::tin90K<false,2,P16>"); attr = true; }
-  tin90K<false, 2, Params, true><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SM, STREAM>>>(p);
+  trunkPdlLaunch<0>(tin90K<false, 2, Params, true>, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SM, p);
   return true;
 }
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, planes padded to 16 (the FP8 contraction's)
@@ -500,11 +502,11 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       if (tin3) return launchThree<false>(e, sms);
       static LF_TLS bool attrE = false;
       if (!attrE) { smemAttrNamed((tin90K<false, 3, EdgeParams>), (size_t)SM, "tin90K<edge>"); attrE = true; }
-      tin90K<false, 3, EdgeParams><<<sms, NTHR, SM, STREAM>>>(e);
+      trunkPdlLaunch<0>(tin90K<false, 3, EdgeParams>, dim3((unsigned)sms), dim3(NTHR), (size_t)SM, e);
       return true;
     }
     if (tin3) return launchThree<false>(p, sms);
-    tin90K<false, 3><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SM, STREAM>>>(p);
+    trunkPdlLaunch<0>(tin90K<false, 3>, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SM, p);
   }
   return true;
 }

@@ -2019,6 +2019,19 @@ inline void pdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&.
   cfg.attrs = at; cfg.numAttrs = 1;
   CK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
 }
+inline int trunkPdlMask() {
+  static const int m = [] {
+    if (!pdlOn()) return 0;
+    const char* e = getenv("AF3_TRUNK_PDL");
+    return e ? atoi(e) : 62;
+  }();
+  return m;
+}
+template <int BIT, class... KA, class... A>
+inline void trunkPdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
+  if (trunkPdlMask() & (1 << BIT)) pdlLaunch(k, grid, block, smem, std::forward<A>(args)...);
+  else k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...);
+}
 // A Hopper card's triangle multiplication alone on e4m3 operands: the a and b planes written e4m3 by the f16-MMA input kernel (half
 // their bytes) and contracted by cuBLASLt's FP8 GEMM - the one FP8 form that gained on a GH200 (fp8Tensor's note: the contraction 43 ms
 // of a 1,024-residue fold ahead, flash8 and the e4m3 input and transition kernels behind). --no-fp8 turns it off as it does the rest

@@ -483,6 +483,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     tma3(su(sWg), &p.mwg, wRes, 0, 384); tma3(su(sWg) + 16384, &p.mwg, wRes, 64, 384);
   }
   __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
 
   if (wg == 0) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
@@ -952,7 +954,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     }
     GT_CLK_MARK(5);
   }
-  if (elect) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+  if (elect) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #else
   if (threadIdx.x == 0) __trap();
 #endif
@@ -1060,7 +1062,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                           tr ? std::array<uint32_t, 3>{ 64, 1, col } : std::array<uint32_t, 3>{ 64, col, (uint32_t)pack }, CU_TENSOR_MAP_SWIZZLE_128B);
     auto launchE = [&](auto kern, bool& attr) {
       if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K<edge>"); attr = true; }
-      kern<<<(unsigned)std::min(p.pairs, sms), LayT::NTHR, LayT::SMEM, STREAM>>>(p);
+      trunkPdlLaunch<5>(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
     };
     if (pack == 4) {
       static LF_TLS bool attrSE4 = false, attrRE4 = false, attrE8E4 = false;
@@ -1081,7 +1083,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   fillE8(p);
   auto launch = [&](auto kern, bool& attr) {
     if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K"); attr = true; }
-    kern<<<(unsigned)std::min(p.pairs, sms), LayT::NTHR, LayT::SMEM, STREAM>>>(p);
+    trunkPdlLaunch<5>(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
   };
   static LF_TLS bool attrS = false, attrR = false, attrE8 = false;
   if (e8) launch(goutTrans90K<false, ParamsT, true>, attrE8);

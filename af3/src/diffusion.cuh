@@ -845,6 +845,89 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   }
 }
 
+// Token-grid form of gatedAddAdaLnSamplesK (OPUS 691a3e5; AF3_GAA_TOK=0/1/2/3, AF3_GAA_CARVE=0/1):
+// One 96-thread CTA per token handles all 5 samples, halving register footprint so downstream GEMM fits beside it under PDL.
+template <bool RAW, bool E8>
+__global__ void __launch_bounds__(96)
+gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int ldg,
+                  const half* scale, const half* shift, int lds, half* out, int period, float e8) {
+  constexpr int NS = 5;
+  { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
+    if (oN | oR) { scale += oN; shift += oN; if (gate) gate += oR; } }
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c = warp * 256 + lane * 4;
+  const size_t token = blockIdx.x;
+  float4 v[NS][2];
+  float preG[2][4], preSc[2][4], preSh[2][4];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int col = c + h * 128;
+    const uint2 g = __ldg(reinterpret_cast<const uint2*>(gate + token * ldg + col));
+    const uint2 sc = __ldg(reinterpret_cast<const uint2*>(scale + token * lds + col));
+    const uint2 sh = __ldg(reinterpret_cast<const uint2*>(shift + token * lds + col));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      preG[h][j] = sigm(__half2float(reinterpret_cast<const half*>(&g)[j]));
+      const float sv = __half2float(reinterpret_cast<const half*>(&sc)[j]);
+      preSc[h][j] = RAW ? sv : sigmH(sv);
+      preSh[h][j] = __half2float(reinterpret_cast<const half*>(&sh)[j]);
+    }
+#pragma unroll
+    for (int sm = 0; sm < NS; ++sm) { v[sm][h] = *reinterpret_cast<const float4*>(act + ((size_t)sm * period + token) * 768 + c + h * 128); }
+  }
+  PDL_WAIT(); PDL_TRIGGER();
+  uint2 upd[NS][2];
+#pragma unroll
+  for (int sm = 0; sm < NS; ++sm) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) { upd[sm][h] = *reinterpret_cast<const uint2*>(y + ((size_t)sm * period + token) * 768 + c + h * 128); }
+  }
+  float s[NS], ss[NS];
+#pragma unroll
+  for (int sm = 0; sm < NS; ++sm) {
+    s[sm] = 0.f; ss[sm] = 0.f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      float* vv = reinterpret_cast<float*>(&v[sm][h]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) { vv[j] += __half2float(reinterpret_cast<const half*>(&upd[sm][h])[j]) * preG[h][j]; }
+      *reinterpret_cast<float4*>(act + ((size_t)sm * period + token) * 768 + c + h * 128) = v[sm][h];
+      float hs = vv[0] + vv[1] + vv[2] + vv[3], hq = vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2] + vv[3] * vv[3];
+      s[sm] += hs + __shfl_xor_sync(~0u, hs, 1); ss[sm] += hq + __shfl_xor_sync(~0u, hq, 1);
+    }
+  }
+  __shared__ float2 red[3][NS];
+#pragma unroll
+  for (int sm = 0; sm < NS; ++sm) {
+    for (int o = 16; o > 1; o >>= 1) { s[sm] += __shfl_xor_sync(~0u, s[sm], o); ss[sm] += __shfl_xor_sync(~0u, ss[sm], o); }
+    if (!lane) { red[warp][sm] = make_float2(s[sm], ss[sm]); }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int sm = 0; sm < NS; ++sm) {
+    const float mean = (red[0][sm].x + red[1][sm].x + red[2][sm].x) * (1.f / 768.f);
+    const float inv = rsqrtf(fmaxf((red[0][sm].y + red[1][sm].y + red[2][sm].y) * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
+    const size_t base = ((size_t)sm * period + token) * 768 + c;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const float* vv = reinterpret_cast<const float*>(&v[sm][h]);
+      float ov[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) { ov[j] = preSc[h][j] * ((vv[j] - mean) * inv) + preSh[h][j]; }
+      if constexpr (E8) {
+        const __nv_fp8x2_e4m3 e0(make_float2(ov[0] * e8, ov[1] * e8)), e1(make_float2(ov[2] * e8, ov[3] * e8));
+        *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(out) + base + h * 128) =
+            (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+      } else {
+        uint2 packed;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { reinterpret_cast<half*>(&packed)[j] = __float2half(ov[j]); }
+        *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
+      }
+    }
+  }
+}
+
 inline LF_TLS float ADALN_E8B = 0.f;       // (set around a call: the 768-wide f16 form writes `out2` e4m3 at this scale)
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
@@ -869,6 +952,11 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
               static const int preActEnv = getenv("AF3_PREACT") ? atoi(getenv("AF3_PREACT")) : -1;
               const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= 16 * tri90::smCount());
+              static const int gaaTok = getenv("AF3_GAA_TOK") ? atoi(getenv("AF3_GAA_TOK")) : 0;
+              if ((gaaTok & 1) && preCond && preAct && pdl8) {
+                pdlLaunch(gatedAddAdaLnTokK<R, true>, dim3(period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8);
+                return;
+              }
               auto kernel = preCond ? (preAct ? gatedAddAdaLnSamplesK<R, false, true, true, true>
                                               : gatedAddAdaLnSamplesK<R, false, true, true, false>)
                                     : gatedAddAdaLnSamplesK<R, false, false, true, false>;
@@ -885,6 +973,17 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
             static const int preActEnv = getenv("AF3_PREACT") ? atoi(getenv("AF3_PREACT")) : -1;
             const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= 16 * tri90::smCount());
+            static const int gaaTok = getenv("AF3_GAA_TOK") ? atoi(getenv("AF3_GAA_TOK")) : 0;
+            if ((gaaTok & 2) && preCond && preAct && !out2 && (!fp8TriHopper() || pdl8)) {
+              static const bool carve = [] {
+                if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
+                  cudaFuncSetAttribute(gatedAddAdaLnTokK<R, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                return true;
+              }();
+              (void)carve;
+              pdlLaunch(gatedAddAdaLnTokK<R, false>, dim3(period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period, 0.f);
+              return;
+            }
             auto kernel = preCond ? (out2 ? gatedAddAdaLnSamplesK<R, true, true, false, false>
                                           : (preAct ? gatedAddAdaLnSamplesK<R, false, true, false, true>
                                                     : gatedAddAdaLnSamplesK<R, false, true, false, false>))
@@ -1679,7 +1778,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
       qkv8 = q8on && !tok && !shardedQ && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
-      if (qkv8) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
+      bool qkvEarly = false;
+    if (qkv8) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
     }
     if (krows) {
       if (noResidual) {
@@ -1712,6 +1812,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // and project just the three live matrices into contiguous rows.
       qkvOnly = tokenAttention && ADA_RAW && !kqNorm && grows > 1024 && tri90::smCount() == 114;
     }
+    bool qkvEarly = false;
     if (qkv8) {
       if constexpr (std::is_same_v<T, half>) {
         std::string wq = qkvOnly ? concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
@@ -1744,7 +1845,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if constexpr (std::is_same_v<T, half>) {
           if (!tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {
             dgemm90::runF16Qkv(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows);
-            qDone = true;
+            qDone = qkvEarly = true;
           }
           // (opus-55-opt-h100: one wave on the hand kernel - AF3_QKV_HAND=3: 192-wide weight tiles x 192 rows, 16 x 7 = 112
           // CTAs; 4: 256 x 152, 12 x 9 = 108; 0: cuBLAS's 192x192, 84 tiles)
@@ -1752,7 +1853,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (!qDone && qkvHand && !tok && hopperKernels() && grows > 1216 && grows <= 1368 && C == 768 && Wd == 768) {
             if (qkvHand == 3) dgemm90::launchF16Ct<3, 192, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
             else dgemm90::launchF16Ct<4, 152, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
-            qDone = true;
+            qDone = qkvEarly = true;
           }
         }
         if (!qDone) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
@@ -1793,16 +1894,22 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
         tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false;
+        tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         if (qkvOnly) tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, reinterpret_cast<half*>(o8), n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
         else flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
-        tk90::TOK90_E8 = 0.f;
+        tk90::TOK90_E8 = 0.f; tk90::TOK90_BIASPRE = false;
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
       } else if (qkvOnly) {
+        tk90::TOK90_BIASPRE = qkvEarly && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
-      } else if (!shardedQ || sh::DROWS)
+        tk90::TOK90_BIASPRE = false;
+      } else if (!shardedQ || sh::DROWS) {
+        tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+        tk90::TOK90_BIASPRE = false;
+      }
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
       if (shardedQ && !tok) {   // every rank's query rows of o, each sample's
         mg::fence();

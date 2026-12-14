@@ -102,6 +102,8 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     }
   }
   __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
 
   uint8_t* sP  = sPAll + cw * L::HTILE;
   uint8_t* sXY = sXYAll + cw * L::HTILE;
@@ -416,7 +418,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       issueX(k + 1);
     }
   }
-  if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+  if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
 
@@ -488,15 +490,15 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     if (k8 && q8) {
       static LF_TLS bool attr = false;
       if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,1,E>"); attr = true; }
-      goutgGin90K<true, true, ParamsGGE><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
+      trunkPdlLaunch<4>(goutgGin90K<true, true, ParamsGGE>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
     } else if (k8) {
       static LF_TLS bool attr = false;
       if (!attr) { smemAttrNamed((goutgGin90K<true, false, ParamsGGE>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,0,E>"); attr = true; }
-      goutgGin90K<true, false, ParamsGGE><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
+      trunkPdlLaunch<4>(goutgGin90K<true, false, ParamsGGE>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
     } else {
       static LF_TLS bool attr = false;
       if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGGE>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<0,0,E>"); attr = true; }
-      goutgGin90K<false, false, ParamsGGE><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
+      trunkPdlLaunch<4>(goutgGin90K<false, false, ParamsGGE>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
     }
     FUSE_GIN.k8 = k8; FUSE_GIN.q8 = q8; FUSE_GIN.done = true;
     return true;
@@ -509,15 +511,15 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   if (k8 && q8) {
     static LF_TLS bool attr = false;
     if (!attr) { smemAttrNamed((goutgGin90K<true, true>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,1>"); attr = true; }
-    goutgGin90K<true, true><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
+    trunkPdlLaunch<4>(goutgGin90K<true, true>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
   } else if (k8) {
     static LF_TLS bool attr = false;
     if (!attr) { smemAttrNamed((goutgGin90K<true, false>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,0>"); attr = true; }
-    goutgGin90K<true, false><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
+    trunkPdlLaunch<4>(goutgGin90K<true, false>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
   } else {
     static LF_TLS bool attr = false;
     if (!attr) { smemAttrNamed((goutgGin90K<false, false>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<0,0>"); attr = true; }
-    goutgGin90K<false, false><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
+    trunkPdlLaunch<4>(goutgGin90K<false, false>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
   }
   FUSE_GIN.k8 = k8; FUSE_GIN.q8 = q8; FUSE_GIN.done = true;
   return true;

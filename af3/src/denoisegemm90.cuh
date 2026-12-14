@@ -278,6 +278,35 @@ template <int SD> __device__ __forceinline__ void wgmma_f16_n256(float (&d)[128]
     : "l"(da), "l"(db), "n"(SD));
 }
 
+template <int SD> __device__ __forceinline__ void wgmma_fp8_n56(float (&d)[28], uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n56k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27}, %28, %29, %30, 1, 1;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27])
+    : "l"(da), "l"(db), "n"(SD));
+}
+template <int SD> __device__ __forceinline__ void wgmma_fp8_n104(float (&d)[52], uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n104k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51}, %52, %53, %54, 1, 1;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51])
+    : "l"(da), "l"(db), "n"(SD));
+}
+__device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(smem_u32(bar)) : "memory");
+}
+
 template <int BN, int SD>
 __device__ __forceinline__ void stepFp8(float (&acc)[BN / 2], uint32_t a0, uint32_t b0) {
   wgmma_fence();
@@ -286,6 +315,11 @@ __device__ __forceinline__ void stepFp8(float (&acc)[BN / 2], uint32_t a0, uint3
     wgmma_fp8_n32<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
     wgmma_fp8_n32<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
     wgmma_fp8_n32<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+  } else if constexpr (BN == 56) {
+    wgmma_fp8_n56<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_fp8_n56<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+    wgmma_fp8_n56<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+    wgmma_fp8_n56<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
   } else if constexpr (BN == 64) {
     wgmma_fp8_n64<SD>(acc, desc_sw128(a0), desc_sw128(b0));
     wgmma_fp8_n64<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
@@ -296,6 +330,11 @@ __device__ __forceinline__ void stepFp8(float (&acc)[BN / 2], uint32_t a0, uint3
     wgmma_fp8_n96<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
     wgmma_fp8_n96<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
     wgmma_fp8_n96<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+  } else if constexpr (BN == 104) {
+    wgmma_fp8_n104<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_fp8_n104<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+    wgmma_fp8_n104<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+    wgmma_fp8_n104<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
   } else if constexpr (BN == 128) {
     wgmma_fp8_n128<SD>(acc, desc_sw128(a0), desc_sw128(b0));
     wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
@@ -692,6 +731,110 @@ f16CtK(const __grid_constant__ CtP p) {
 #endif
 }
 
+// Warp-specialized 3-MMA-WG + 1-Producer-Warp FP8 CtK with PDL weight preload and early PDL_TRIGGER:
+// Zero C7518, zero spills; extends FP8 hand outProj/downProj to 522 tokens (BM=104 -> 104 CTAs = 1 wave on 114 SMs)
+// and chains under PDL with downstream gatedAddAdaLnSamplesK (AF3_FP8_WS=0/1/2).
+template <int NW, int BM, int ST>
+__global__ void __launch_bounds__(128 * NW + 32, 1)
+fp8WsCtK(const __grid_constant__ CtP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BW = 64 * NW, BK = 128, WB = BW * BK, XB = BM * BK, SB = WB + XB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sW = sm;
+  uint8_t* sX = sm + ST * WB;
+  uint64_t* fullB = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  uint64_t* emptyB = fullB + ST;
+
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM;
+  const int nch = p.K / BK, pre = nch < ST ? nch : ST;
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(fullB + s, 1); mbar_init(emptyB + s, NW); }
+    for (int s = 0; s < pre; ++s) { mbar_expect(fullB + s, SB); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg == NW) {
+    if (lane == 0) {
+      // Preload constant weights before PDL_WAIT
+      for (int s = 0; s < pre; ++s) { tma_load_2d(sW + s * WB, &p.tmW, fullB + s, s * BK, n0); }
+    }
+    PDL_WAIT(); PDL_TRIGGER();
+    if (lane == 0) {
+      for (int s = 0; s < pre; ++s) { tma_load_2d(sX + s * XB, &p.tmX, fullB + s, s * BK, m0); }
+      for (int ch = ST; ch < nch; ++ch) {
+        const int slot = ch % ST, ph = ((ch - ST) / ST) & 1;
+        mbar_wait(emptyB + slot, ph);
+        mbar_expect(fullB + slot, SB);
+        tma_load_2d(sW + slot * WB, &p.tmW, fullB + slot, ch * BK, n0);
+        tma_load_2d(sX + slot * XB, &p.tmX, fullB + slot, ch * BK, m0);
+      }
+    }
+    return;
+  }
+
+  const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK), sX_u = smem_u32(sX);
+  float acc[BM / 2];
+  mbar_wait(fullB + 0, 0);
+  stepFp8<BM, 0>(acc, sW_u, sX_u);
+  for (int ch = 1; ch < nch; ++ch) {
+    const int cur = ch % ST;
+    mbar_wait(fullB + cur, (ch / ST) & 1);
+    stepFp8<BM, 1>(acc, sW_u + (uint32_t)(cur * WB), sX_u + (uint32_t)(cur * XB));
+    const int oldCh = ch - 2;
+    if (oldCh >= 0 && oldCh + ST < nch) {
+      wgmma_wait<2>();
+      if (wiw == 0 && lane == 0) mbar_arrive_cta(emptyB + (oldCh % ST));
+    }
+  }
+  wgmma_wait<0>();
+  asm volatile("bar.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
+
+  constexpr int NBLK = (BM + 63) / 64;
+  uint8_t* sOutBase = sm + wg * (NBLK * 8192);
+  const int mtx = lane >> 3;
+  const uint32_t gran = (uint32_t)(2 * wiw + (mtx & 1));
+  const float al = p.alpha;
+#pragma unroll
+  for (int rb = 0; rb < NBLK; ++rb) {
+    const int rOff = rb * 64, rLim = (BM - rOff) < 64 ? (BM - rOff) : 64, n16 = rLim >> 4;
+    const uint32_t sO_u = smem_u32(sOutBase + rb * 8192);
+#pragma unroll
+    for (int c2 = 0; c2 < 4; ++c2) {
+      if (c2 < n16) {
+        const int g0 = (rOff >> 3) + 2 * c2;
+        const uint32_t hA0 = pack_h2(acc[4 * g0] * al, acc[4 * g0 + 1] * al);
+        const uint32_t hB0 = pack_h2(acc[4 * g0 + 2] * al, acc[4 * g0 + 3] * al);
+        const uint32_t hA1 = pack_h2(acc[4 * (g0 + 1)] * al, acc[4 * (g0 + 1) + 1] * al);
+        const uint32_t hB1 = pack_h2(acc[4 * (g0 + 1) + 2] * al, acc[4 * (g0 + 1) + 3] * al);
+        const int srow = 16 * c2 + 8 * (mtx >> 1) + (lane & 7);
+        stsm_x4_t(sO_u + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), hA0, hB0, hA1, hB1);
+      }
+    }
+    if ((rLim & 15) == 8) {
+      const int g0 = (rOff >> 3) + 2 * n16;
+      const uint32_t hA0 = pack_h2(acc[4 * g0] * al, acc[4 * g0 + 1] * al);
+      const uint32_t hB0 = pack_h2(acc[4 * g0 + 2] * al, acc[4 * g0 + 3] * al);
+      const int srow = 16 * n16 + (lane & 7);
+      stsm_x2_t(sO_u + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), hA0, hB0);
+    }
+  }
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+  asm volatile("bar.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
+  if (wiw == 0 && lane == 0) {
+#pragma unroll
+    for (int rb = 0; rb < NBLK; ++rb) {
+      const int rOff = rb * 64, rLim = (BM - rOff) < 64 ? (BM - rOff) : 64;
+      tma_store_2d(rLim == 64 ? &p.tmOut64 : &p.tmOutTail, sOutBase + rb * 8192, n0 + wg * 64, m0 + rOff);
+    }
+    asm volatile("cp.async.bulk.commit_group;\n cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+  }
+#endif
+}
+
 inline void makeMap2D(CUtensorMap* m, CUtensorMapDataType dt, const void* ptr,
                       int cols, int rows, size_t rowBytes, int boxC, int boxR,
                       CUtensorMapSwizzle sw = CU_TENSOR_MAP_SWIZZLE_128B) {
@@ -776,26 +919,59 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
   pdlLaunch(f16CtK<NW, BM, ST, CTA_SM>, gr, dim3(128 * NW), smem, p);
 }
 
+template <int NW, int BM, int ST>
+inline void launchFp8Ws(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha) {
+  constexpr int BW = 64 * NW, BK = 128;
+  constexpr int smem = ST * (BW + BM) * BK + 256;
+  static LF_TLS bool attrSet = false;
+  if (!attrSet) {
+    CK(cudaFuncSetAttribute(fp8WsCtK<NW, BM, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    attrSet = true;
+  }
+  const int tailR = (BM % 64) ? (BM % 64) : 64;
+  CtP p{};
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, N, (size_t)K, BK, BW);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, BM);
+  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
+  makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
+  p.M = M; p.N = N; p.K = K; p.alpha = alpha;
+  dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
+  static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
+  if (pdl8) pdlLaunch(fp8WsCtK<NW, BM, ST>, gr, dim3(128 * NW + 32), smem, p);
+  else fp8WsCtK<NW, BM, ST><<<gr, 128 * NW + 32, smem, STREAM>>>(p);
+}
+
+inline int fp8WsMode() {
+  static const int m = getenv("AF3_FP8_WS") ? atoi(getenv("AF3_FP8_WS")) : 2;
+  return m;
+}
+
 // --- Stage 1: FP8 outProj (M x 768 @ 768 x 768^T -> f16[M, 768]) ---
 inline bool useFp8Out(int M, int K, int N) {
-  return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && M <= 1536;
+  const int lim = fp8WsMode() >= 1 ? 2704 : 1536;
+  return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && M <= lim;
 }
 inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   if (M <= 128)       launchFp8Tile<1, 32, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 512)  launchFp8Tile<1, 64, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 1024) launchFp8Tile<2, 64, 6, 1>(x8, w8, out, M, 768, 768, alpha);
-  else                launchFp8Ct<192, 6>(x8, w8, out, M, 768, 768, alpha);
+  else if (M <= 1536) {
+    if (fp8WsMode() >= 2) launchFp8Ws<3, 56, 6>(x8, w8, out, M, 768, 768, alpha);
+    else                  launchFp8Ct<192, 6>(x8, w8, out, M, 768, 768, alpha);
+  } else              launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 768, alpha);
 }
 
 // --- Stage 2: FP8 downProj (M x 1536 @ 768 x 1536^T -> f16[M, 768]) ---
 inline bool useFp8Down(int M, int K, int N) {
-  return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && M <= 1536;
+  const int lim = fp8WsMode() >= 1 ? 2704 : 1536;
+  return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && M <= lim;
 }
 inline void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   if (M <= 512)       launchFp8Tile<1, 64, 12, 1>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 768)  launchFp8Ct<96, 9>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 1024) launchFp8Ct<128, 8>(x8, w8, out, M, 768, 1536, alpha);
-  else                launchFp8Ct<192, 6>(x8, w8, out, M, 768, 1536, alpha);
+  else if (M <= 1536) launchFp8Ct<192, 6>(x8, w8, out, M, 768, 1536, alpha);
+  else                launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 1536, alpha);
 }
 
 // --- Stage 3: FP16 q/k/v/g (M x 768 @ 3072 x 768^T -> f16[M, 3072]) ---

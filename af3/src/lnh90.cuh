@@ -37,6 +37,8 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
     tma3(su(sW), &p.mw, wBar, 0, 0); tma3(su(sW) + 2048, &p.mw, wBar, 64, 0);
   }
   __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
   const int stride = (int)gridDim.x * R, first = (int)blockIdx.x * R + wg;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
   const bool issuer = wiw == 0 && lane == 0;
@@ -139,7 +141,7 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
   }
-  if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+  if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
 
@@ -159,7 +161,7 @@ inline bool run(bool pair16, const float* x, const float* scale, const float* of
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed(lnh90K, (size_t)SMEM, "lnh90::lnh90K"); attr = true; }
-  lnh90K<<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SMEM, STREAM>>>(p);
+  trunkPdlLaunch<6>(lnh90K, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SMEM, p);
   return true;
 }
 inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias) {

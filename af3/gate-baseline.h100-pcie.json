@@ -15,9 +15,9 @@
     "rmsd": 0.483
   },
   "af3-6mrr": {
-    "plddt": 87.6,
-    "ptm": "0.7647",
-    "rmsd": 0.614
+    "plddt": 87.05,
+    "ptm": "0.7494",
+    "rmsd": 0.595
   },
   "af3-6mrr-gol-sep3": {
     "ligand": 0.037,
@@ -82,9 +82,9 @@
     "rmsd": 1.489
   },
   "openbind0-6mrr": {
-    "plddt": 83.11,
-    "ptm": "0.7895",
-    "rmsd": 1.575
+    "plddt": 83.36,
+    "ptm": "0.7939",
+    "rmsd": 1.656
   },
   "opendde-6mrr": {
     "plddt": 89.57,
@@ -97,9 +97,9 @@
     "rmsd": 1.85
   },
   "protenix2-6mrr": {
-    "plddt": 87.85,
-    "ptm": "0.8799",
-    "rmsd": 1.537
+    "plddt": 87.82,
+    "ptm": "0.8796",
+    "rmsd": 0.666
   },
   "rosettafold3-6mrr": {
     "plddt": 81.45,

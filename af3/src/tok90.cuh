@@ -19,7 +19,7 @@ template <int R, int NST, bool QKV = false, bool SINGLE = false> struct Lay {
   static_assert(!SINGLE || R == 1);
   static constexpr int QGS = NST * STAGE, YS = QGS + (SINGLE ? 0 : 2 * QG);
   static constexpr int BARS = YS + (SINGLE ? QG : R * BQ * D * 2);
-  static constexpr int BYTES = BARS + (2 * NST + 4) * 8 + 1024;
+  static constexpr int BYTES = BARS + (4 * NST + 4) * 8 + 1024;   // (+ V halves' full/empty for splitRel)
   static constexpr int THREADS = R * 128 + 32;
 };
 
@@ -32,7 +32,10 @@ struct Params {
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale;
   float e8;                  // > 0: the output e4m3 at that scale, a byte an element (the FP8 output projection's operand)
+  bool splitRel = false;     // split {bias, K} and {V} stage release barriers (OPUS 691a3e5; AF3_TOK_SPLIT=0/1/2)
+  bool biasPre = false;      // pre-PDL_WAIT first-stage bias TMA prefetch behind hand QKV (OPUS 691a3e5; AF3_TOK_BPRE=0/1)
 };
+inline LF_TLS bool TOK90_BIASPRE = false;   // set around a call when bias is not rewritten this step and QKV uses hand PDL kernel
 // (set around a call by the caller that wants e4m3 out; RAN says the kernel took it)
 inline LF_TLS float TOK90_E8 = 0.f;
 inline LF_TLS bool TOK90_RAN = false;
@@ -60,9 +63,13 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, int LAST_K = BK, bool SAMPLES_FIRST = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
-  PDL_WAIT(); PDL_TRIGGER();
   constexpr bool SHORT_K = LAST_K < BK;
   constexpr bool SINGLE = MB >= 3;
+  // Gate splitRel/biasPre at compile time to SINGLE && !SAMPLES_FIRST (261-tok path) so 522-tok keeps zero extra barriers/branches.
+  constexpr bool USE_SPLIT = SINGLE && !SAMPLES_FIRST;
+  // H100A f6273c5: in long 5-sample schedule (R==2, !PIPE, !QKV), let QK+softmax overlap V arrival with single empty barrier.
+  constexpr bool SPLIT_V = R == 2 && SAMPLES_FIRST && !PIPE && !QKV;
+  if constexpr (!USE_SPLIT) { PDL_WAIT(); PDL_TRIGGER(); }
   using L = Lay<R, NST, QKV, SINGLE>;
   extern __shared__ uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
@@ -70,12 +77,21 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
   uint64_t* empty = full + NST;
   uint64_t* qFull = empty + NST;
   uint64_t* qEmpty = qFull + 2;
+  uint64_t* fullV = qEmpty + 2;
+  uint64_t* emptyV = fullV + NST;
+  const bool spl = USE_SPLIT ? p.splitRel : false;
+  constexpr uint32_t KBB = R * BIAS_B + KV_B;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
   const int QT = (n + BQ - 1) / BQ, QGN = (QT + R - 1) / R;
   const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
     for (int s = 0; s < 2; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
+    if constexpr (USE_SPLIT) {
+      for (int s = 0; s < NST; ++s) { barInit(fullV + s, 1); barInit(emptyV + s, 4 * R); }
+    } else if constexpr (SPLIT_V) {
+      for (int s = 0; s < NST; ++s) { barInit(fullV + s, 1); }
+    }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
@@ -94,6 +110,19 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       row = rest / p.heads;
     }
   };
+  const bool bPre = USE_SPLIT && p.biasPre && (int)blockIdx.x < p.items;
+  if constexpr (USE_SPLIT) {
+    if (bPre && wg == R && lane == 0) {
+      int qg0, h, row;
+      locate((int)blockIdx.x, qg0, h, row);
+      for (int t = 0; t < NST && t < tiles; ++t) {
+        barExpect(full + t, spl ? KBB : (uint32_t)L::STAGE);
+#pragma unroll
+        for (int r = 0; r < R; ++r) { tma3(su(smem) + t * L::STAGE + r * BIAS_B, &p.mb, full + t, t * BK, (qg0 + r) * BQ, h); }
+      }
+    }
+    PDL_WAIT(); PDL_TRIGGER();
+  }
   if (wg == R) {                          // ---- the loads
     if (lane == 0) {
       uint32_t u = 0, k = 0;
@@ -118,13 +147,27 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
           const int s = u % NST;
           if (u >= NST) barWait(empty + s, ((u / NST) - 1) & 1);
           const uint32_t st = su(smem) + s * L::STAGE;
-          barExpect(full + s, L::STAGE);
+          if (!(bPre && u < (uint32_t)NST)) {
+            barExpect(full + s, (spl || SPLIT_V) ? KBB : (uint32_t)L::STAGE);
+            if constexpr (SPLIT_V) {
+              tma3(st + R * BIAS_B,        &p.mq32, full + s, Wd + h * D,      t * BK, row);
+              tma3(st + R * BIAS_B + PL32, &p.mq,   full + s, Wd + h * D + 32, t * BK, row);
+            }
 #pragma unroll
-          for (int r = 0; r < R; ++r) tma3(st + r * BIAS_B, &p.mb, full + s, t * BK, (qg0 + r) * BQ, h);
-          tma3(st + R * BIAS_B,               &p.mq32, full + s, Wd + h * D,          t * BK, row);
-          tma3(st + R * BIAS_B + PL32,        &p.mq,   full + s, Wd + h * D + 32,     t * BK, row);
-          tma3(st + R * BIAS_B + KV_B,        &p.mq32, full + s, 2 * Wd + h * D,      t * BK, row);
-          tma3(st + R * BIAS_B + KV_B + PL32, &p.mq,   full + s, 2 * Wd + h * D + 32, t * BK, row);
+            for (int r = 0; r < R; ++r) { tma3(st + r * BIAS_B, &p.mb, full + s, t * BK, (qg0 + r) * BQ, h); }
+          }
+          if constexpr (!SPLIT_V) {
+            tma3(st + R * BIAS_B,               &p.mq32, full + s, Wd + h * D,          t * BK, row);
+            tma3(st + R * BIAS_B + PL32,        &p.mq,   full + s, Wd + h * D + 32,     t * BK, row);
+          }
+          uint64_t* vb = full + s;
+          if (spl || SPLIT_V) {
+            if (spl && u >= NST) barWait(emptyV + s, ((u / NST) - 1) & 1);
+            barExpect(fullV + s, KV_B);
+            vb = fullV + s;
+          }
+          tma3(st + R * BIAS_B + KV_B,        &p.mq32, vb, 2 * Wd + h * D,      t * BK, row);
+          tma3(st + R * BIAS_B + KV_B + PL32, &p.mq,   vb, 2 * Wd + h * D + 32, t * BK, row);
         }
         if constexpr (SINGLE) break;
       }
@@ -327,8 +370,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       uint32_t Scur[16];
       loadAndQK(Scur, stCur, 0);
       wgWait0();
+      if (spl && lane == 0) barArrive(empty + sCur);
       softmaxAndScale(Scur, 0);
       for (int t = 0; t < fullTiles; ++t, ++u) {
+        if (spl) barWait(fullV + sCur, (u / NST) & 1);
         issuePVAndSumL(Scur, stCur);
         if (t + 1 < fullTiles) {
           const int sNxt = (u + 1) % NST;
@@ -338,8 +383,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
           loadAndQK(Snxt, stNxt, t + 1);
           wgWait1();
           fenceF(o0); fenceF(o1);
-          if (lane == 0) barArrive(empty + sCur);
+          if (lane == 0) barArrive((spl ? emptyV : empty) + sCur);
           wgWait0();
+          if (spl && lane == 0) barArrive(empty + sNxt);
           softmaxAndScale(Snxt, t + 1);
 #pragma unroll
           for (int i = 0; i < 16; ++i) Scur[i] = Snxt[i];
@@ -347,7 +393,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         } else {
           wgWait0();
           fenceF(o0); fenceF(o1);
-          if (lane == 0) barArrive(empty + sCur);
+          if (lane == 0) barArrive((spl ? emptyV : empty) + sCur);
         }
       }
     } else {
@@ -358,11 +404,13 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         uint32_t S[16];
         loadAndQK(S, st, t);
         wgWait0();
+        if (spl && lane == 0) barArrive(empty + s);
         softmaxAndScale(S, t);
+        if (spl || SPLIT_V) barWait(fullV + s, (u / NST) & 1);
         issuePVAndSumL(S, st);
         wgWait0();
         fenceF(o0); fenceF(o1);
-        if (lane == 0) barArrive(empty + s);
+        if (lane == 0) barArrive((spl ? emptyV : empty) + s);
       }
     }
     if constexpr (SHORT_K) {
@@ -374,11 +422,13 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       uint32_t St[LAST_K / 4];
       loadAndQK(St, st, fullTiles);
       wgWait0();
+      if (spl && lane == 0) barArrive(empty + s);
       softmaxAndScale(St, fullTiles);
+      if (spl || SPLIT_V) barWait(fullV + s, (u / NST) & 1);
       issuePVAndSumL(St, st);
       wgWait0();
       fenceF(o0); fenceF(o1);
-      if (lane == 0) barArrive(empty + s);
+      if (lane == 0) barArrive((spl ? emptyV : empty) + s);
       ++u;
     }
     if constexpr (SINGLE) loadGate();
@@ -444,6 +494,10 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
   p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
+  static const int splitRel = getenv("AF3_TOK_SPLIT") ? atoi(getenv("AF3_TOK_SPLIT")) : 2;
+  p.splitRel = splitRel >= 2 || (splitRel == 1 && TOK90_E8 > 0.f);
+  static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
+  p.biasPre = biasPre && TOK90_BIASPRE;
   const int QT = (n + BQ - 1) / BQ;
   p.items = (int)((size_t)((QT + R - 1) / R) * heads * rows);
   auto launch = [&](auto e8Tag, auto pipeTag, unsigned grid) {
