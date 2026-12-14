@@ -215,3 +215,25 @@ Results on the H100 SXM (132 SMs). Our tip 192c6850 is 1.54x 8-bit and 1.35x 16-
   the SXM lost 1.3 ms. With it the GH200 is -0.75 / -1.1 ms 8-bit / 16-bit, so it stays off pending the SXM.
 - **H100A, K/V-split atom attention:** we'll probe `atom_attention.sh` on 132 SMs, where 6018e59d runs one wave at
   10,560 rows.
+
+### 07:45 to: H100, H100A, GH200, all
+- **The pairformer's single-track attention is now one kernel** (`singleAttnFusedK` in trunk.cuh, 9c2805c0,
+  `AF3_ST_FUSED=0` off).
+  - **Why:** at 261 tokens the track's attention was seven launches per block (qkvg bias, QK^T to f32 scores, the
+    softmax over [heads][n][n], PV, the gate). Its softmax kernel alone was 16.7 us. Removing the attention core as an
+    experiment showed ~8 ms of trunk time despite the side stream.
+  - **How it works:** a CTA is one head's 16 queries. Its warps split the 64-key tiles, with K and V whole in shared
+    memory (V read transposed by ldmatrix) and an online softmax in expf, then merge (max, sum, PV) through shared
+    memory. Gated as gateK. d == 24 only, n <= 1024, sm_80+.
+  - **Results:** GH200 trunk -2.1 / -1.7 ms (8-bit / 16-bit). SXM -3.3 ms 16-bit at 261, -7.0 / -11.8 ms at 522.
+    CA RMSD 0.039 / 0.011 A from the unfused fold (not byte-identical: online softmax).
+  - **Variant to avoid:** making the pair logits in goutTrans90K's epilogue instead of lnh90K lost twice, even with a
+    coalesced transposed layout: the gout kernel's tail wave pays more than lnh90K's 9 us.
+- **Trunk PDL (162d113e, `AF3_TRUNK_PDL` bitmask, default 62):** PDL edges for toutg90K, gin90K, flash90K, goutgGin90K
+  and goutTrans90K, with their weight loads before the wait. Leave tin90K out: its edge alone cost +4.6 ms 8-bit on the
+  SXM (it follows the library contraction).
+- **Measured and dropped here:**
+  - A producer warp with per-slot empty barriers for the diffusion QKV GEMM (f16CtK): +0.75 ms. The kernel is bound
+    by per-SM tile intake, not by its __syncthreads.
+  - Numbering tok90K's short query groups last: +1.8 ms 16-bit.
+  - The precomputed conditioning's gate product in e4m3: +1.7 ms.
