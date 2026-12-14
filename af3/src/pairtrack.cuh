@@ -1403,15 +1403,24 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       if (C == 128 && PAIR16 && bf16Tensor() && into(pair) == pair && hopperKernels() && n >= h90TriMin()) {
         __nv_bfloat16* a16 = scratch<__nv_bfloat16>("tri.abf16", cs8 * C);
         __nv_bfloat16* b16 = scratch<__nv_bfloat16>("tri.bbf16", cs8 * C);
-        if (tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                         Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing)) {
+        const bool skipTin = !outgoing && tout90::FUSE_TIN16.done && tout90::FUSE_TIN16.a16 == a16 && tout90::FUSE_TIN16.b16 == b16;
+        if (skipTin) tout90::FUSE_TIN16 = {};
+        if (skipTin || tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                    Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing)) {
           __nv_bfloat16* pb16 = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
-          if (outgoing) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
+          const bool fuseTin = outgoing && tout90::canFuseTin16(n, np8);
+          if (outgoing && !fuseTin) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
           else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false);
+          if (fuseTin) {
+            tout90::FUSE_TIN16.a16 = a16; tout90::FUSE_TIN16.b16 = b16;
+          }
           if (!tout90::runGated(true, pb16, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                 W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                 Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8)) {
             fprintf(stderr, "tin90::run16 ran and tout90::runGated did not\n"); lfExit(1);
+          }
+          if (fuseTin && !tout90::FUSE_TIN16.done) {
+            fprintf(stderr, "tout90::FUSE_TIN16 armed with transposed contraction but did not run\n"); lfExit(1);
           }
           return;
         }
@@ -2570,7 +2579,25 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
 template <class T>
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
                  bool divide, int transitionFactor, bool releaseBetween = false) {
+  if constexpr (std::is_same_v<T, half>) {
+    static const bool toutTin16On = !(getenv("AF3_TOUT_TIN16") && !atoi(getenv("AF3_TOUT_TIN16"))) &&
+                                    !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
+    const size_t pairs = (size_t)n * n;
+    if (toutTin16On && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
+        C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
+        !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
+      const std::string inPre = pre + ".triangleMultiplicationIncoming";
+      const int np8 = trianglePlaneSize(n);
+      if ((np8 % 16) == 0 && lenW(inPre + ".projection") == (size_t)2 * C * C) {
+        tout90::FUSE_TIN16 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
+                               MASK_ALL_ONES ? nullptr : mask,
+                               tin90::packed4<true>(Wh(inPre + ".projection"), Wh(inPre + ".gate")),
+                               nullptr, nullptr, n, np8 };
+      }
+    }
+  }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide); stage("tri.out");
+  if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
   if constexpr (std::is_same_v<T, half>) {
     static const bool toutGinOn = !(getenv("AF3_TOUT_GIN") && !atoi(getenv("AF3_TOUT_GIN")));
     const size_t pairs = (size_t)n * n;
@@ -2617,6 +2644,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
   }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
+  tout90::FUSE_TIN16 = {};
   if (!tout90::FUSE_GIN.done) tout90::FUSE_GIN = {};
   if (releaseBetween) releaseScratch({ "tri.", "trib." });
   // (Mol-1's PairMixer blocks carry no triangle attention, and run without it)

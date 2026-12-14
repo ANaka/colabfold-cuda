@@ -951,13 +951,13 @@ inline bool useFp8Out(int M, int K, int N) {
   const int lim = fp8WsMode() >= 1 ? 2704 : 1536;
   return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && M <= lim;
 }
-inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
+inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
   if (M <= 128)       launchFp8Tile<1, 32, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 512)  launchFp8Tile<1, 64, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 1024) launchFp8Tile<2, 64, 6, 1>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 1536) {
-    if (fp8WsMode() >= 2) launchFp8Ws<3, 56, 6>(x8, w8, out, M, 768, 768, alpha);
-    else                  launchFp8Ct<192, 6>(x8, w8, out, M, 768, 768, alpha);
+    if (wsSmall && fp8WsMode() >= 2) launchFp8Ws<3, 56, 6>(x8, w8, out, M, 768, 768, alpha);
+    else                             launchFp8Ct<192, 6>(x8, w8, out, M, 768, 768, alpha);
   } else              launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 768, alpha);
 }
 

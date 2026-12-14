@@ -18,6 +18,7 @@
 #include "diffusion.cuh"
 #include "sampler.cuh"
 #include "../../cpp/af3/src/scores.cuh"
+#include "scoresfast.cuh"
 #include "confidence.cuh"
 #include "structural.cuh"
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
@@ -573,7 +574,7 @@ static int foldMain(int argc, char** argv) {
     size_t pairs = (size_t)t.n * t.n;
     const bool profiling = profile;
     if (profiling && gi == 0) prof::start();
-    ++SCORE_ATOMS_GEN;                                // (this fold's input: its atoms are read once, scores.cuh)
+    ++SCORE_ATOMS_GEN; ++PDB_TPL_GEN;                 // (this fold's input: its atoms and PDB template are read once)
     auto f0 = clock();
     // A recycle pass is ~1000 launches with identical shapes and pointers, so from the second pass on
     // it replays as one CUDA graph, captured from that pass (the first has sized every scratch buffer)
@@ -733,11 +734,59 @@ static int foldMain(int argc, char** argv) {
     // (a sharded pair: after the diffusion, once rank 0 holds the whole pair)
     // (out == "/dev/null": no confidences file is written unless many samples write their own)
     const bool needContact = out != "/dev/null";
-    std::vector<float> contact = (sharded(t) || !needContact) ? std::vector<float>() : contactProbabilities(t);
-    // (opus-55-opt-h100: render contact_probs JSON right after trunk so it finishes behind the 300+ ms diffusion)
     static const bool contactOnce = !(getenv("AF3_CONTACT_ONCE") && !atoi(getenv("AF3_CONTACT_ONCE")));
+    struct ContactReady {
+      std::vector<float> contact;
+      std::string text;
+      std::vector<double> maxContact;
+    };
+    static LF_TLS ContactAsyncBuf contactAsyncBuf;
+    static LF_TLS bool contactAsyncHooked = false;
+    if (!contactAsyncHooked) {
+      FORGET_HOOKS.push_back([] {
+        if (contactAsyncBuf.recorded && contactAsyncBuf.ev) CK(cudaEventSynchronize(contactAsyncBuf.ev));
+        if (contactAsyncBuf.pin) { CK(cudaFreeHost(contactAsyncBuf.pin)); contactAsyncBuf.pin = nullptr; contactAsyncBuf.cap = 0; }
+        if (contactAsyncBuf.ev) { CK(cudaEventDestroy(contactAsyncBuf.ev)); contactAsyncBuf.ev = nullptr; }
+        contactAsyncBuf.recorded = false;
+      });
+      contactAsyncHooked = true;
+    }
+    std::vector<float> contact;
+    std::shared_future<ContactReady> contactFuture;
+    bool contactAsyncStarted = false;
+    if (!sharded(t) && needContact) {
+      size_t cPairs = 0;
+      if (contactOnce && !M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs)) {
+        contactAsyncStarted = true;
+        const bool wantMany = seedList.size() > 1 || samples > 1;
+        const int nTok = t.n;
+        const int* asymPtr = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
+        const int* resPtr = M.i("batch.residueIndex");
+        const float* seqPtr = M.f("batch.seqMask");
+        contactFuture = std::async(std::launch::async, [cPairs, wantMany, nTok, asymPtr, resPtr, seqPtr]() {
+          CK(cudaEventSynchronize(contactAsyncBuf.ev));
+          ContactReady cr;
+          cr.contact.assign(contactAsyncBuf.pin, contactAsyncBuf.pin + cPairs);
+          if (wantMany && !cr.contact.empty()) {
+            cr.text = renderMatrix2(cr.contact, nTok);
+            const ptm::Layout L = ptm::layout(asymPtr, seqPtr, nTok);
+            const int nc = L.nc();
+            cr.maxContact.assign((size_t)nc * nc, -1);
+            for (int i = 0; i < nTok; ++i) for (int j = i + 1; j < nTok; ++j) {
+              int a = L.of[i], b = L.of[j];
+              if (a < 0 || b < 0 || (a == b && std::abs(resPtr[i] - resPtr[j]) <= 6)) continue;
+              double v = cr.contact[(size_t)i * nTok + j];
+              if (v > cr.maxContact[(size_t)a * nc + b]) cr.maxContact[(size_t)a * nc + b] = cr.maxContact[(size_t)b * nc + a] = v;
+            }
+          }
+          return cr;
+        }).share();
+      } else {
+        contact = contactProbabilities(t);
+      }
+    }
     std::shared_future<std::string> contactText;
-    if (contactOnce && (seedList.size() > 1 || samples > 1) && !contact.empty())
+    if (!contactAsyncStarted && contactOnce && (seedList.size() > 1 || samples > 1) && !contact.empty())
       contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
@@ -851,6 +900,12 @@ static int foldMain(int argc, char** argv) {
     };
     prepare();
     releaseConcatCopies(); memReport("diffusion prepared");
+    // Pre-parse foldAtoms() + pdbTemplate() on a background thread behind the 300+ ms diffusion so
+    // post-diffusion host scoring & PDB writing can start immediately after Sample 0's confidence launch.
+    std::future<void> atomsPreFuture;
+    if (!structural) {
+      atomsPreFuture = std::async(std::launch::async, [] { foldAtoms(); pdbTemplate(); });
+    }
     // --samples=N: N diffusion samples off one trunk (AF3 runs five) for every seed, each through the
     // confidence head and ranked by AF3's ranking score (src/scores.cuh). A seed's samples run as one
     // batch through the denoiser, sample k of seed s seeded sampleSeed(s, k); the best of them all is
@@ -948,9 +1003,11 @@ static int foldMain(int argc, char** argv) {
     // the steps' precomputed conditioning (steps x tokens rows, 5 GB at 100 steps and 10761 tokens) is read by
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
-    if (df.preSingle) {
+    if (df.preSingle && (sharded(t) || repl || SHARE_PARKED || shortPair((size_t)t.n * t.n, t.C))) {
       releaseScratch({ "pre." });
       df.preSingle = df.preSnProj = nullptr;
+    } else if (df.preSingle) {
+      df.preSingle = df.preSnProj = nullptr;   // (freed immediately below by releaseScratch() before confidence)
     }
     if (SHARE_PARKED) { releaseScratch(); unparkShare(t); }     // (the share home, for the heads)
     FRAME_HOOK = nullptr;      // (the writer finishes the last frames while the confidence head runs)
@@ -1091,13 +1148,11 @@ static int foldMain(int argc, char** argv) {
                         StructureScores ss; double score; std::future<StructureScores> scoring; };
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
-    foldAtoms();                     // (built here, before any thread reads it)
-    if (contactOnce && many && !contact.empty() && !contactText.valid())
-      contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
     static const bool confDeferOn = !(getenv("AF3_CONF_DEFER") && !atoi(getenv("AF3_CONF_DEFER")));
-    // (opus-55-opt-h100: one pinned ConfDeferred slot per sample + pinned beta staging + launch all structureScores in
-    //  parallel right after diffusion so all 5 confidence heads run back-to-back with zero GPU bubbles and all clash/
-    //  disorder scoring finishes before the last head)
+    static const bool confFastOn = !(getenv("AF3_CONF_FAST") && !atoi(getenv("AF3_CONF_FAST")));
+    // (opus-55-opt-h100: one pinned ConfDeferred slot per sample + pinned beta staging + launch all confidence heads
+    //  FIRST before foldAtoms()/structureScores so there is zero GPU bubble between diffusion and confidence, and
+    //  all clash/disorder scoring finishes behind the GPU confidence heads)
     static LF_TLS std::vector<ConfDeferred> confSlots;
     static LF_TLS float* pinBeta = nullptr; static LF_TLS size_t pinBetaCap = 0;
     static LF_TLS bool confSlotsHooked = false;
@@ -1116,13 +1171,97 @@ static int foldMain(int argc, char** argv) {
       CK(cudaMallocHost(&pinBeta, betaNeed * sizeof(float)));
       pinBetaCap = betaNeed;
     }
+    const bool shortHereAll = shortPair((size_t)t.n * t.n, t.C);
+    const bool fastLaunchFirst = confFastOn && confDeferOn && !structural && shardedConf.empty() && !shortHereAll &&
+                                 !(M.flag("trunk.dialect.chaiConfidence")) && cn > 0;
+    if (fastLaunchFirst) {
+      if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
+      std::vector<std::unique_ptr<SampleDone>> samplesFast(cn);
+      const std::string* contactTextPtr = nullptr;
+      const std::vector<double>* maxContactPtr = nullptr;
+      auto startAllScoring = [&] {
+        if (atomsPreFuture.valid()) atomsPreFuture.get();
+        const FoldAtoms& fa = foldAtoms();
+        pdbTemplate();
+        if (contactAsyncStarted) contact = contactFuture.get().contact;
+        if (!contactAsyncStarted && contactOnce && many && !contact.empty() && !contactText.valid())
+          contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
+        contactTextPtr = contactAsyncStarted && !contactFuture.get().text.empty() ? &contactFuture.get().text : nullptr;
+        maxContactPtr = contactAsyncStarted && !contactFuture.get().maxContact.empty() ? &contactFuture.get().maxContact : nullptr;
+        for (int j = 0; j < (int)cn; ++j) {
+          auto d = std::make_unique<SampleDone>();
+          d->sd = runs[c0 + j].first; d->sk = runs[c0 + j].second; d->k = j;
+          if (many) {
+            std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(d->sd) : std::string()) + "_sample" + std::to_string(d->sk);
+            d->path = out == "/dev/null" ? out : stem + tag + ext;
+          }
+          SampleDone* dp = d.get();
+          dp->scoring = std::async(std::launch::async, [dp, &xs, atoms3, &fa, cn] {
+            dp->xk.assign(xs.begin() + (size_t)dp->k * atoms3, xs.begin() + (size_t)(dp->k + 1) * atoms3);
+            return scoresfast::structureScoresFast(dp->xk, fa, (int)cn);
+          });
+          samplesFast[j] = std::move(d);
+        }
+      };
+      auto finishSampleHost = [&](int k) {
+        SampleDone* dp = samplesFast[k].get();
+        done.push_back(std::move(samplesFast[k]));
+        ConfDeferred* slot = &confSlots[k];
+        hostWork.push_back(std::async(std::launch::async, [dp, slot, many, n = t.n, dense, &contact, contactText, contactTextPtr, maxContactPtr] {
+          dp->ck = confidenceFinish(*slot);
+          dp->ss = dp->scoring.get();
+          dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
+          if (!many) return;
+          auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+          if (dp->path != "/dev/null") {
+            const std::string* ctPtr = contactTextPtr ? contactTextPtr : (contactText.valid() ? &contactText.get() : nullptr);
+            writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
+                             dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
+                             ctPtr, maxContactPtr);
+          }
+        }));
+      };
+      auto confStart = clock();
+      for (int k = 0; k < (int)cn; ++k) {
+        const float* xkSrc = xs.data() + (size_t)k * atoms3;
+        float* beta = pinBeta + (size_t)k * nD * 3;
+        for (int r = 0; r < nD; ++r) {
+          if (pbMask[r]) {
+            const float* src = xkSrc + (size_t)pbIdx[r] * 3;
+            beta[r * 3] = src[0]; beta[r * 3 + 1] = src[1]; beta[r * 3 + 2] = src[2];
+          } else {
+            beta[r * 3] = beta[r * 3 + 1] = beta[r * 3 + 2] = 0.f;
+          }
+        }
+        float* dBeta = scratch<float>("conf.beta", (size_t)nD * 3);
+        CK(cudaMemcpyAsync(dBeta, beta, (size_t)nD * 3 * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+        const bool last = c0 + k + 1 == runs.size();
+        const bool consumeHere = last && lastGroup;
+        CONF_DEFER = &confSlots[k];
+        confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, consumeHere, {}, /*needPde=*/false);
+        CONF_DEFER = nullptr;
+        releaseConcatCopies(); memReport("confidence");
+        if (k == 0) startAllScoring();
+        finishSampleHost(k);
+      }
+      CK(cudaEventSynchronize(confSlots[cn - 1].ev));
+      confMs += ms(confStart, clock());
+    } else {
+    if (atomsPreFuture.valid()) atomsPreFuture.get();
+    const FoldAtoms& fa = foldAtoms();                     // (built here, before any thread reads it)
+    pdbTemplate();
+    if (contactAsyncStarted) contact = contactFuture.get().contact;
+    if (!contactAsyncStarted && contactOnce && many && !contact.empty() && !contactText.valid())
+      contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
+    const std::string* contactTextPtr = contactAsyncStarted && !contactFuture.get().text.empty() ? &contactFuture.get().text : nullptr;
+    const std::vector<double>* maxContactPtr = contactAsyncStarted && !contactFuture.get().maxContact.empty() ? &contactFuture.get().maxContact : nullptr;
     std::vector<std::unique_ptr<SampleDone>> samplesD(cn);
     for (int k = 0; k < (int)cn; ++k) {
       auto d = std::make_unique<SampleDone>();
       d->sd = runs[c0 + k].first; d->sk = runs[c0 + k].second; d->k = k;
       d->xk.assign(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
       if (!structural)
-        d->scoring = std::async(std::launch::async, [dp = d.get()] { return structureScores(dp->xk); });
+        d->scoring = std::async(std::launch::async, [dp = d.get(), &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); });
       samplesD[k] = std::move(d);
     }
     auto post = [&](std::unique_ptr<SampleDone> d, ConfidenceOut ck, ConfDeferred* slot = nullptr) {
@@ -1132,16 +1271,18 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, n = t.n, dense, &contact, contactText] {
+      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, n = t.n, dense, &contact, contactText, contactTextPtr, maxContactPtr] {
         if (slot) dp->ck = confidenceFinish(*slot);
         dp->ss = dp->scoring.get();                    // AF3's clash and disorder terms, this sample's
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
         auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-        if (dp->path != "/dev/null")
+        if (dp->path != "/dev/null") {
+          const std::string* ctPtr = contactTextPtr ? contactTextPtr : (contactText.valid() ? &contactText.get() : nullptr);
           writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
                            dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                           contactText.valid() ? &contactText.get() : nullptr);
+                           ctPtr, maxContactPtr);
+        }
       }));
     };
     ConfDeferred* lastDeferSlot = nullptr;
@@ -1149,7 +1290,7 @@ static int foldMain(int argc, char** argv) {
     for (int k = 0; k < (int)cn; ++k) {
       auto d = std::move(samplesD[k]);
       std::vector<float>& xk = d->xk;
-      auto startScoring = [&] { d->scoring = std::async(std::launch::async, [dp = d.get()] { return structureScores(dp->xk); }); };
+      auto startScoring = [&] { d->scoring = std::async(std::launch::async, [dp = d.get(), &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); }); };
       auto s1 = clock();
       // pseudo-beta off the structure, then the confidence head
       float* beta = pinBeta + (size_t)k * nD * 3;
@@ -1260,6 +1401,7 @@ static int foldMain(int argc, char** argv) {
     if (lastDeferSlot) {
       CK(cudaEventSynchronize(lastDeferSlot->ev));
       confMs += ms(confStart, clock());
+    }
     }
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
     for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }

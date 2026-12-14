@@ -44,6 +44,7 @@ struct ParamsGG {
   int n, tilesRow, tiles, stride;
   bool swap;
   float q8s;
+  bool prePair = false;
 };
 
 struct ParamsGGE : ParamsGG {
@@ -102,8 +103,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     }
   }
   __syncthreads();
-  PDL_WAIT();
-  PDL_TRIGGER();
+  if (!p.prePair) { PDL_WAIT(); PDL_TRIGGER(); }
 
   uint8_t* sP  = sPAll + cw * L::HTILE;
   uint8_t* sXY = sXYAll + cw * L::HTILE;
@@ -149,7 +149,8 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     tma3(sXYu + 8192u, &p.mx, xFull + cw, 64, ar * p.n + b0);
   };
 
-  if (issuer && nIter > 0) { issueP(0); issueX(0); }
+  if (issuer && nIter > 0) { issueP(0); if (!p.prePair) issueX(0); }
+  if (p.prePair && nIter == 0) { PDL_WAIT(); PDL_TRIGGER(); }
   barWait(wBar, 0);
 
   const uint64_t dwOut = desc(su(sWout)), dwG = desc(su(sWg));
@@ -200,6 +201,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     wgFence();
     chainRS128(accA, af, dwG);
     wgCommit();
+    if (p.prePair && k == 0) { PDL_WAIT(); PDL_TRIGGER(); if (issuer) issueX(0); }
     wgWait0();
     fenceF(accA);
 #pragma unroll
@@ -463,6 +465,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.bias = FUSE_GIN.bias;
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = FUSE_GIN.stride;
     p.swap = FUSE_GIN.swapBias; p.q8s = q8 ? (0.25f * FUSE_GIN.qs) : 0.f;
+    static const bool prePairOn = !(getenv("AF3_PRE_PAIR") && !atoi(getenv("AF3_PRE_PAIR")));
+    p.prePair = prePairOn;
   };
 
   if (useEdge) {

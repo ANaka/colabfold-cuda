@@ -41,10 +41,10 @@ AFT_DEVI void stmT4(uint32_t addr, uint32_t r0, uint32_t r1, uint32_t r2, uint32
 #endif
 
 template <int NA, bool HAS_TR2, bool SACT = false> struct TLay {
-  static constexpr int NST = 3;
+  static constexpr int NST = (SACT && NA == 96) ? 2 : 3;
   static constexpr int XS = NA * 128;                         // one 64-channel k-slab of [NA atoms][128 ch] f16
-  static constexpr int O_X = NST * STG_B;                      // 147,456
-  static constexpr int ACT_B = SACT ? (NA * 128 * 4) : 0;      // 40,960 B f32 sAct[NA][128] cached in SMEM (NA=80)
+  static constexpr int O_X = NST * STG_B;                      // 147,456 (98,304 for NA=96 SACT)
+  static constexpr int ACT_B = SACT ? (NA * 128 * 4) : 0;      // f32 sAct[NA][128] cached in SMEM (40 KB NA=80 / 48 KB NA=96)
   static constexpr int O_ACT = O_X + 2 * XS;
   static constexpr int O_H = O_ACT + ACT_B;                    // h^T [NA][64 hidden] f16, one a consumer warpgroup
   static constexpr int ATT_STR = 272;                          // bytes a row of att [NA][128 ch] f16 (+16 B pad)
@@ -53,17 +53,17 @@ template <int NA, bool HAS_TR2, bool SACT = false> struct TLay {
                                       : (2 * XS + (HAS_TR2 ? NA * ATT_STR : 0));
   static constexpr int O_BARS = O_H + H_ATT_B;
   static constexpr int SMEM = O_BARS + 256;
-  static constexpr int OSTR = 132;                             // epilogue f32 [NA][132] a warpgroup, over the stages
+  static constexpr int OSTR = 132;                             // epilogue f32 [NA][132] a warpgroup, over dead stages+sX
   static_assert(NA % 16 == 0 && XS % 1024 == 0 && O_X % 1024 == 0 && O_H % 1024 == 0, "atomFfn90LnTK tiles");
   static_assert(SMEM + (SACT ? 1024 : 0) <= 232448, "atomFfn90LnTK shared memory");
-  static_assert(2 * NA * OSTR * 4 <= O_X, "atomFfn90LnTK epilogue scratch");
+  static_assert(2 * NA * OSTR * 4 <= O_ACT, "atomFfn90LnTK epilogue scratch");
 };
 
 template <bool HAS_TR2, int NA, bool NO_RES = false, bool SACT = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "mmaSST supports NA=80 or NA=96");
-  static_assert(!(SACT && (NA != 80 || NO_RES)), "SACT fits SMEM for NA=80 !NO_RES");
+  static_assert(!(SACT && NO_RES), "SACT requires !NO_RES");
   using L = TLay<NA, HAS_TR2, SACT>;
   constexpr int NST = L::NST, XS = L::XS, RW = NA / 8;   // RW: atom rows a consumer warp in the prologue / epilogue
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -350,6 +350,14 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   int prevS = -1;
   for (int h = wg; h < p.nChunks; h += 2) {
     const int hi = h + (HAS_TR2 ? 1 : 0), s = hi % NST;
+    if constexpr (NST == 2) {
+      if (prevS >= 0) {
+        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+        fenceF(o0); fenceF(o1);
+        if (lane == 0) barArrive(empty + prevS);
+        prevS = -1;
+      }
+    }
     barWait(full + s, (hi / NST) & 1);
     const uint32_t st = su(sStg + s * STG_B);
     float gv[NA / 2], vv[NA / 2];

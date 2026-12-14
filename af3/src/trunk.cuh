@@ -3157,6 +3157,57 @@ inline std::vector<float> contactProbabilities(Trunk& t) {
   contactProbsK<<<blocks(pairs), 256, 0, STREAM>>>(logits, contactBins, t.pairMask, out, pairs, bins);
   return download(out, pairs);
 }
+// Async contact probabilities: enqueues the distogram + contactProbsK + pinned D2H + event without
+// blocking the host thread so prepareDiffusion can start immediately and host JSON rendering runs behind diffusion.
+struct ContactAsyncBuf {
+  float* pin = nullptr;
+  size_t cap = 0;
+  cudaEvent_t ev = nullptr;
+  bool recorded = false;
+};
+inline bool contactProbabilitiesAsync(Trunk& t, ContactAsyncBuf& buf, size_t& outPairs) {
+  outPairs = 0;
+  if (!M.has("batch.contactClasses")) return false;
+  int bins = (int)M.meta("trunk.distogram.bins");
+  const int* contactBins = contactBinsDevice(t.n, bins);
+  size_t pairs = (size_t)t.n * t.n;
+  float* out = scratch<float>("disto.contact", pairs);
+  if (shortPair(pairs, t.C)) {
+    int n = t.n, C = t.C;
+    size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * std::max(C, bins))));
+    float* rowsT = scratch<float>("disto.rowsT", (R * n * C * (t.p16 ? 2 : 4) + 3) / 4);
+    float* a = scratch<float>("disto.half", R * n * bins); float* b = scratch<float>("disto.halfT", R * n * bins);
+    for (size_t r0 = 0; r0 < (size_t)n; r0 += R) {
+      size_t r = std::min(R, (size_t)n - r0), rows = r * n;
+      const int e = t.p16 ? 2 : 4;
+      const float* own = t.p16 ? reinterpret_cast<const float*>(reinterpret_cast<const __nv_bfloat16*>(t.pair) + r0 * n * C)
+                               : t.pair + r0 * n * C;
+      distogramHalfP(own, t.p16, a, rows, C, bins);
+      gatherTransposedK<<<blocks(rows * C * e / 16), 256, 0, STREAM>>>(t.pair, rowsT, n, C, r0, r, e);
+      distogramHalfP(rowsT, t.p16, b, rows, C, bins);
+      addK<<<blocks(rows * bins), 256, 0, STREAM>>>(a, b, rows * bins);
+      if (distogramSymScale() != 1.f) scaleK<<<blocks(rows * bins), 256, 0, STREAM>>>(a, distogramSymScale(), rows * bins);
+      contactProbsK<<<blocks(rows), 256, 0, STREAM>>>(a, contactBins + r0 * n, t.pairMask + r0 * n,
+                                                      out + r0 * n, rows, bins);
+    }
+  } else {
+    float* logits = scratch<float>("disto.logits", pairs * bins);
+    distogram(t, logits);
+    contactProbsK<<<blocks(pairs), 256, 0, STREAM>>>(logits, contactBins, t.pairMask, out, pairs, bins);
+  }
+  if (buf.recorded && buf.ev) CK(cudaEventSynchronize(buf.ev));
+  if (buf.cap < pairs) {
+    if (buf.pin) CK(cudaFreeHost(buf.pin));
+    CK(cudaMallocHost(&buf.pin, pairs * sizeof(float)));
+    buf.cap = pairs;
+  }
+  if (!buf.ev) CK(cudaEventCreateWithFlags(&buf.ev, cudaEventDisableTiming));
+  CK(cudaMemcpyAsync(buf.pin, out, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaEventRecord(buf.ev, STREAM));
+  buf.recorded = true;
+  outPairs = pairs;
+  return true;
+}
 
 // ...on a sharded pair (several GPUs): this rank's rows, their transposed rows the same rows of z^T (one all-to-all
 // transpose of the trunk's slab), every rank's probabilities read onto rank 0. Collective; rank 0's result

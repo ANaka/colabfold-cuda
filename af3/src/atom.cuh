@@ -1100,10 +1100,11 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   bool fusedFfn = false;
   if constexpr (std::is_same_v<T, half>) {
     static const int foldMode = getenv("AF3_ATOM_FOLD") ? atoi(getenv("AF3_ATOM_FOLD")) : 1;
-    static const bool sactOn = !(getenv("AF3_ATOM_SACT") && !atoi(getenv("AF3_ATOM_SACT")));
+    static const int sactMode = getenv("AF3_ATOM_SACT") ? atoi(getenv("AF3_ATOM_SACT")) : 1;
     if (canFuseFfn) {
-      // Folding deferAdd into atomFfn90LnTK wins when sAct is SMEM-cached (NA=80, SACT=true); without sAct (NA=96) it adds a p.act round-trip.
-      const bool ffnSact = sactOn && (affn90::atomsTileN(R, false) == 80);
+      // Folding deferAdd into atomFfn90LnTK wins whenever sAct is SMEM-cached (NA=80 or NA=96 with NST=2).
+      const int naT = affn90::atomsTileN(R, false);
+      const bool ffnSact = (sactMode == 1 && (naT == 80 || naT == 96)) || (sactMode == 2 && naT == 80);
       const bool doFold = !st.noResidual && deferAdd && foldMode && didFold != nullptr && !up && (foldMode >= 2 || ffnSact);
       half* attOut = (st.noResidual && hasTr2 && deferAdd) ? (scratch<T>("ab.attention", qRows * C) + r0 * C) : nullptr;
       affn90::runLn(act, gathered, zg, ffwScale, ffwShift, (deferAdd && !doFold) ? projected : nullptr,
