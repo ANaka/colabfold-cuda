@@ -158,6 +158,67 @@ __device__ __forceinline__ void wgmma_ss_n192k16_f16(float (&d)[96], uint64_t da
 }
 
 template <int SD>
+__device__ __forceinline__ void wgmma_ss_n256k16_f16(float (&d)[128], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n256k16.f32.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+      "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,"
+      "%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75,%76,%77,%78,%79,"
+      "%80,%81,%82,%83,%84,%85,%86,%87,%88,%89,%90,%91,%92,%93,%94,%95,"
+      "%96,%97,%98,%99,%100,%101,%102,%103,%104,%105,%106,%107,%108,%109,%110,%111,"
+      "%112,%113,%114,%115,%116,%117,%118,%119,%120,%121,%122,%123,%124,%125,%126,%127}, %128, %129, 0, 1, 1, 0, 0;\n"
+      : "=f"(d[0]),"=f"(d[1]),"=f"(d[2]),"=f"(d[3]),"=f"(d[4]),"=f"(d[5]),"=f"(d[6]),"=f"(d[7]),
+        "=f"(d[8]),"=f"(d[9]),"=f"(d[10]),"=f"(d[11]),"=f"(d[12]),"=f"(d[13]),"=f"(d[14]),"=f"(d[15]),
+        "=f"(d[16]),"=f"(d[17]),"=f"(d[18]),"=f"(d[19]),"=f"(d[20]),"=f"(d[21]),"=f"(d[22]),"=f"(d[23]),
+        "=f"(d[24]),"=f"(d[25]),"=f"(d[26]),"=f"(d[27]),"=f"(d[28]),"=f"(d[29]),"=f"(d[30]),"=f"(d[31]),
+        "=f"(d[32]),"=f"(d[33]),"=f"(d[34]),"=f"(d[35]),"=f"(d[36]),"=f"(d[37]),"=f"(d[38]),"=f"(d[39]),
+        "=f"(d[40]),"=f"(d[41]),"=f"(d[42]),"=f"(d[43]),"=f"(d[44]),"=f"(d[45]),"=f"(d[46]),"=f"(d[47]),
+        "=f"(d[48]),"=f"(d[49]),"=f"(d[50]),"=f"(d[51]),"=f"(d[52]),"=f"(d[53]),"=f"(d[54]),"=f"(d[55]),
+        "=f"(d[56]),"=f"(d[57]),"=f"(d[58]),"=f"(d[59]),"=f"(d[60]),"=f"(d[61]),"=f"(d[62]),"=f"(d[63]),
+        "=f"(d[64]),"=f"(d[65]),"=f"(d[66]),"=f"(d[67]),"=f"(d[68]),"=f"(d[69]),"=f"(d[70]),"=f"(d[71]),
+        "=f"(d[72]),"=f"(d[73]),"=f"(d[74]),"=f"(d[75]),"=f"(d[76]),"=f"(d[77]),"=f"(d[78]),"=f"(d[79]),
+        "=f"(d[80]),"=f"(d[81]),"=f"(d[82]),"=f"(d[83]),"=f"(d[84]),"=f"(d[85]),"=f"(d[86]),"=f"(d[87]),
+        "=f"(d[88]),"=f"(d[89]),"=f"(d[90]),"=f"(d[91]),"=f"(d[92]),"=f"(d[93]),"=f"(d[94]),"=f"(d[95]),
+        "=f"(d[96]),"=f"(d[97]),"=f"(d[98]),"=f"(d[99]),"=f"(d[100]),"=f"(d[101]),"=f"(d[102]),"=f"(d[103]),
+        "=f"(d[104]),"=f"(d[105]),"=f"(d[106]),"=f"(d[107]),"=f"(d[108]),"=f"(d[109]),"=f"(d[110]),"=f"(d[111]),
+        "=f"(d[112]),"=f"(d[113]),"=f"(d[114]),"=f"(d[115]),"=f"(d[116]),"=f"(d[117]),"=f"(d[118]),"=f"(d[119]),
+        "=f"(d[120]),"=f"(d[121]),"=f"(d[122]),"=f"(d[123]),"=f"(d[124]),"=f"(d[125]),"=f"(d[126]),"=f"(d[127])
+      : "l"(da), "l"(db));
+  } else {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n256k16.f32.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+      "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,"
+      "%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75,%76,%77,%78,%79,"
+      "%80,%81,%82,%83,%84,%85,%86,%87,%88,%89,%90,%91,%92,%93,%94,%95,"
+      "%96,%97,%98,%99,%100,%101,%102,%103,%104,%105,%106,%107,%108,%109,%110,%111,"
+      "%112,%113,%114,%115,%116,%117,%118,%119,%120,%121,%122,%123,%124,%125,%126,%127}, %128, %129, 1, 1, 1, 0, 0;\n"
+      : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+        "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+        "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+        "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+        "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+        "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+        "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),
+        "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),
+        "+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67]),"+f"(d[68]),"+f"(d[69]),"+f"(d[70]),"+f"(d[71]),
+        "+f"(d[72]),"+f"(d[73]),"+f"(d[74]),"+f"(d[75]),"+f"(d[76]),"+f"(d[77]),"+f"(d[78]),"+f"(d[79]),
+        "+f"(d[80]),"+f"(d[81]),"+f"(d[82]),"+f"(d[83]),"+f"(d[84]),"+f"(d[85]),"+f"(d[86]),"+f"(d[87]),
+        "+f"(d[88]),"+f"(d[89]),"+f"(d[90]),"+f"(d[91]),"+f"(d[92]),"+f"(d[93]),"+f"(d[94]),"+f"(d[95]),
+        "+f"(d[96]),"+f"(d[97]),"+f"(d[98]),"+f"(d[99]),"+f"(d[100]),"+f"(d[101]),"+f"(d[102]),"+f"(d[103]),
+        "+f"(d[104]),"+f"(d[105]),"+f"(d[106]),"+f"(d[107]),"+f"(d[108]),"+f"(d[109]),"+f"(d[110]),"+f"(d[111]),
+        "+f"(d[112]),"+f"(d[113]),"+f"(d[114]),"+f"(d[115]),"+f"(d[116]),"+f"(d[117]),"+f"(d[118]),"+f"(d[119]),
+        "+f"(d[120]),"+f"(d[121]),"+f"(d[122]),"+f"(d[123]),"+f"(d[124]),"+f"(d[125]),"+f"(d[126]),"+f"(d[127])
+      : "l"(da), "l"(db));
+  }
+}
+
+template <int SD>
 __device__ __forceinline__ void wgmma_ss_n64k32_e4m3(float (&d)[32], uint64_t da, uint64_t db) {
   asm volatile(
     "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
@@ -926,6 +987,125 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
 #endif
 }
 
+// Wide-N 2-consumer-WG 100% FP16 SwiGLU (BM=128, BN=256, BK=64, ST=4, CTA_SM=1, 192 KB SMEM):
+// doubles WGMMA width (m64n256k16 -> 2x fewer WGMMA issues and 2x less activation traffic), fills 1 exact wave (132 CTAs)
+// at 261-tok (252 CTAs at 522-tok), and writes outputs via 4-shuffle register-to-global STG.128 (zero output SMEM / TMA store).
+template <int ST>
+__global__ void __launch_bounds__(256, 1)
+upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  PDL_TRIGGER();
+  constexpr int BM = 128, BN = 256, BK = 64, HALF = 128;
+  constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
+
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const int nch = p.K >> 6;
+  const int mt = (int)blockIdx.x % p.mTiles, nt = (int)blockIdx.x / p.mTiles;
+  const int m0 = mt * BM, n0 = nt * BN, c0 = nt * HALF;
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) mbar_init(full + s, 1);
+    fence_barrier_init();
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(full + s, SB);
+        tma_load_2d(sB + s * BB,          &p.tmW, full + s, s * BK, n0);
+        tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, s * BK, n0 + 128);
+      }
+    }
+  }
+  PDL_WAIT();
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0);
+    }
+  }
+  __syncthreads();
+
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2);
+  const uint32_t sB_u = smem_u32(sB);
+  float acc[128];
+
+  auto issue = [&](int s, auto sdTag) {
+    constexpr int SD = decltype(sdTag)::value;
+    const uint32_t a0 = sA_u + (uint32_t)(s * AB), b0 = sB_u + (uint32_t)(s * BB);
+    wgmma_fence();
+    wgmma_ss_n256k16_f16<SD>(acc, desc_sw128(a0),      desc_sw128(b0));
+    wgmma_ss_n256k16_f16<1>(acc,  desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+    wgmma_ss_n256k16_f16<1>(acc,  desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+    wgmma_ss_n256k16_f16<1>(acc,  desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_commit();
+  };
+  mbar_wait(full + 0, 0);
+  issue(0, std::integral_constant<int, 0>{});
+  for (int ch = 1; ch < nch; ++ch) {
+    const int cur = ch % ST, prev = (ch - 1) % ST, nxtCh = ch - 1 + ST;
+    mbar_wait(full + cur, (ch / ST) & 1);
+    issue(cur, std::integral_constant<int, 1>{});
+    if (nxtCh < nch) {
+      wgmma_wait1();
+      __syncthreads();
+      if (tid == 0) {
+        mbar_expect(full + prev, SB);
+        tma_load_2d(sA + prev * AB,          &p.tmX, full + prev, nxtCh * BK, m0);
+        tma_load_2d(sB + prev * BB,          &p.tmW, full + prev, nxtCh * BK, n0);
+        tma_load_2d(sB + prev * BB + BB / 2, &p.tmW, full + prev, nxtCh * BK, n0 + 128);
+      }
+    }
+  }
+  wgmma_wait0();
+
+  half* out = reinterpret_cast<half*>(p.out8);
+  const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+  auto storeRows = [&](auto pairFn) {
+#pragma unroll
+    for (int gg = 0; gg < 4; ++gg) {
+      const int b = gg * 32, v = b + 16;
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const int row = side ? r1 : r0, o = side ? 2 : 0;
+        const uint32_t w0 = pairFn(acc[b+o+0],  acc[b+o+1],  acc[v+o+0],  acc[v+o+1]);
+        const uint32_t w1 = pairFn(acc[b+o+4],  acc[b+o+5],  acc[v+o+4],  acc[v+o+5]);
+        const uint32_t w2 = pairFn(acc[b+o+8],  acc[b+o+9],  acc[v+o+8],  acc[v+o+9]);
+        const uint32_t w3 = pairFn(acc[b+o+12], acc[b+o+13], acc[v+o+12], acc[v+o+13]);
+        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
+        const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
+        const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
+        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
+        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
+        if (row < p.T) {
+          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
+          *reinterpret_cast<uint4*>(out + (size_t)row * p.Hd + c0 + gg * 32 + tig * 8) = out4;
+        }
+      }
+    }
+  };
+  if (p.fast16) {
+    storeRows([](float x0, float x1, float v0, float v1) -> uint32_t {
+      uint32_t h2 = pack_f16x2(0.5f * x0, 0.5f * x1), th, sl, r2;
+      asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h2));
+      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(h2), "r"(th));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl), "r"(pack_f16x2(v0, v1)));
+      return r2;
+    });
+  } else {
+    storeRows([](float x0, float x1, float v0, float v1) -> uint32_t {
+      auto sv16 = [](float x, float v) { if constexpr (UPSW_OPT) { const float h = 0.5f * x; return fmaf(h, tanhf_(h), h) * v; } else { return silu_(x) * v; } };
+      return pack_f16x2(sv16(x0, v0), sv16(x1, v1));
+    });
+  }
+#endif
+}
+
 // Transpose [K][parts*Hd] half -> [parts*Hd][K] half interleaved in 32*parts-row tiles (exact, zero quantization)
 __global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1133,10 +1313,34 @@ inline void launch2WgF16(const half* x, const half* w, half* out, int T, int K, 
   const unsigned grid = (unsigned)p.numTiles;
   pdlLaunch(upSwigluF16_2WgK<BN, ST>, dim3(grid), dim3(256), smem, p);
 }
+template <int ST>
+inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int K, int Hd) {
+  constexpr int BM = 128, BN = 256, BK = 64, HALF = 128;
+  constexpr int smem = ST * (BM * BK * 2 + BN * BK * 2) + ST * 8 + 128;
+  static LF_TLS bool attrSet = false;
+  if (!attrSet) {
+    CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    attrSet = true;
+  }
+  PParams p{};
+  makeMap2D128F16(&p.tmX, x, T, K, BM, BK);
+  makeMap2D128F16(&p.tmW, w, 2 * Hd, K, 128, BK);
+  p.out8 = reinterpret_cast<uint8_t*>(out);
+  static const int fast16 = !(getenv("AF3_UPSW_F16X2") && !atoi(getenv("AF3_UPSW_F16X2")));
+  p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f; p.fast16 = fast16;
+  p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
+  const unsigned grid = (unsigned)p.numTiles;
+  pdlLaunch(upSwigluF16_2Wg256K<ST>, dim3(grid), dim3(256), smem, p);
+}
 inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
   static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
-  if (use2Wg && T > 448) launch2WgF16<128, 3>(x, w, out, T, K, Hd);
-  else                   launchPersF16<128, 4>(x, w, out, T, K, Hd);
+  static const bool use256 = !(getenv("AF3_UPSW_N256") && !atoi(getenv("AF3_UPSW_N256")));
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (use2Wg && use256 && T > 448 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
+      ((T + 127) / 128) * (Hd / 128) >= (sms * 3) / 4)
+    launch2Wg256F16<4>(x, w, out, T, K, Hd);
+  else if (use2Wg && T > 448) launch2WgF16<128, 3>(x, w, out, T, K, Hd);
+  else                        launchPersF16<128, 4>(x, w, out, T, K, Hd);
 }
 inline void runF16_3(const half* x, const half* w, half* out, int T, int K, int Hd) {
   launchPersF16<192, 3>(x, w, out, T, K, Hd);

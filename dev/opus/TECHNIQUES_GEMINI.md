@@ -77,6 +77,15 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
    - A single-item `R=2, MB=2` kernel (`tok90R2SingleK`, `240` CTAs at 261, `400` at 522, `REG:96 STACK:0`, bit-exact `0.00000 Å`) shares `K+V` across 2 query warpgroups (`-40%` K/V traffic), aliases `Ys` onto dead `Q` SMEM (zero extra SMEM), splits `Q` (`qFull+0`) from `G` (`qFull+1`, overlapped behind the K-loop), skips all OOB `r=1` TMA loads and exits `wg=1` early when `(qg0+1)*64 >= n` (saving 1/3 of `r=1` work at 261 and 1/5 at 522), and switches grid order by wave count (`SWZ=0` query-group innermost for 1-wave L2 K/V sharing at 261; `SWZ=1` query-group outermost for 2-wave uniform scheduling + half-weight tail wave at 522).
    - Delivered bit-exact wins across all four configs: 261-tok `-2.7 ms` 8-bit (`550.4 ms` med / `547.8 ms` min, `1.81x`) & `-5.5 ms` diff 16-bit (`647.7 ms` min); 522-tok **`-14.0 ms` diff 8-bit** (`1619.3 ms`) & **`-16.4 ms` diff 16-bit** (`1904.9 ms`).
 
+10. **Zero-SMEM 4-shuffle register-to-global epilogue (`ZERO_Y`) to free SMEM and deepen pipelines (`0eb36ab3`):**
+    - In `flash90K` (`D=32/64`, 2-byte `half`/`bf16` output), replacing the 16 KB `Ys` SMEM staging buffer + two `__syncwarp()`s with 4 warp-shuffles (`__shfl_xor_sync` xor-1 then xor-2) and coalesced `uint4` (`STG.128`) direct global writes eliminated all epilogue SMEM traffic AND freed 16 KB SMEM, unlocking `NST=3 -> NST=4` for 522-tok 16-bit `mixedQueries` (`231,520 <= 232,448 B`).
+    - Bit-exact (`0.00000 Å`) across both modes; broke `<550 ms` 8-bit 261 (`549.7 ms`, `1.81x`) and `<1900 ms` 16-bit 522 (`1899.9 ms`, `-5.2 ms` trunk / `-6.2 ms` total).
+
+11. **Match WGMMA width & occupancy to compute-bound vs TMA-bound rooflines (`upSwigluF16_2Wg256K<4>`):**
+    - In **16-bit FP16** `upSwiglu` (`M=1305/2610, K=768, N=3072`, compute-bound at 989 TFLOPS FP16), widening from `BM=128, BN=128, ST=3, CTA_SM=2` (`m64n128k16`, 264 CTAs + `stmatrix`/TMA store) to **`BM=128, BN=256, ST=4, CTA_SM=1`** (`m64n256k16`, 192 KB SMEM, `132 CTAs` = 1 exact wave at 261-tok / `252` at 522-tok, `ZeroY` 4-shuffle direct `STG.128`, `REG:176 STACK:0`) halves WGMMA issues and activation reads, deepens the TMA pipeline (`ST=3 -> 4`), and eliminates the `sO` SMEM + TMA store epilogue.
+    - In **8-bit FP8** `upSwiglu` (`BK=128`, only 6 chunks, HBM/TMA-latency-bound at 1979 TFLOPS FP8, and already using direct `xpose4x4_u16` `STG.64`), `CTA_SM=2` `128x128 ST=3` (`8.54 us`) beat `128x256 ST=4` (`8.71 us`) because 2 CTAs/SM hides cold-weight TMA latency better.
+    - Shipping `BN=256 ST=4` on 16-bit only (`AF3_UPSW_N256=1`, bit-exact `0.000000 Å`) cut **`-7.1 ms` diffusion (`-5.9 ms` total -> `646.6 ms` med / `643.0 ms` min, `1.54x`/`1.55x`)** at 261-tok and **`-10.7 ms` diffusion (`-9.1 ms` total -> `1894.9 ms` med / `1888.3 ms` min)** at 522-tok.
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)
@@ -94,6 +103,8 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
 | `AF3_CONF_QUEUE=1` (`releaseScratchStreamAll()` + queuing all 5 confidence heads) | Hang on 8-bit `--batch`, `+2.3 ms` 16-bit | Stream-ordered `cudaFreeAsync` on `STREAM` raced with `SIDE_STREAM` reads across batch folds. |
 | `AF3_UPSW_F16X2` on 8-bit `upSwiglu2WgK` | `+0.9 ms` at 261 | Extra f16x2 scale/pack path hurt 8-bit `upSwiglu2WgK`, whereas 16-bit `upSwigluF16_2WgK` won cleanly (`-0.6 ms` at 261, `-1.4 ms` at 522). Always test 8-bit and 16-bit arms independently. |
 | `f16`-accumulate `mma16816` for `Q@K^T` in `atomAttentionMMA1WH2` | `pLDDT 95.4 -> 31.8`, `pTM 0.947 -> 0.224` (102k NaNs in block 0) | Standalone random tests passed (`0.000488`), but real `targetFeat.encoder.blocks.0` activations reach `qg ∈ [-1697, +2110]` and `kv ∈ [-454, +445]`: `Q·K / sqrt(32) * log2(e)` overflows FP16 `65504` -> `+inf - (+inf) = NaN`. Keeping `f32` accumulation for `Q@K^T` while keeping `half` `pairLogits` (`uint2`) + `ex2.approx.f16x2` fixed it completely (`dRMSD 0.005–0.014 Å`) AND eliminated spill (`STACK:8 -> STACK:0`). |
+| `tok90` `PIPE_TAIL` (overlap `PV(fullTiles-1)` with `SHORT_K` tail `QK`) | `+0.2..+0.3 us/call`, `STACK:8/16` | Extra live tail stage registers overflow the 96-reg budget (`MB=4` / `MB=2`). Keep `PIPE_TAIL=false` (`STACK:0`). |
+| `W`-resident / `X`-resident `ST=2` `CTA_SM=1` & 288-thr dedicated TMA warp (`n256WsK`) in 16-bit `upSwiglu` | `22.6–27.8 us` (`WRes`/`XRes`) and `12.09 us` (`Ws`) vs `11.81 us` (`n256K<4>`) | `ST=2` with `wgmma_wait1` leaves only 1 stage in flight; adding a 9th TMA warp (`288` thr) costs mbarrier overhead that outweighs removing K-loop `__syncthreads()` on a 12-chunk loop. |
 
 ---
 
