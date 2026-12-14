@@ -234,6 +234,121 @@ __global__ void eulerK(float* x, const float* noisy, const float* denoised, floa
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n3) x[i] = noisy[i] + scale * (noisy[i] - denoised[i]);
 }
+struct StepScalar { float injected; float coef; };
+// Fused Euler update + next-step centroid (identical summation order to centroidStepK: bit-exact).
+// With WITH_COND, the last block increments dStepIdx and updates the CUDA conditional while handle.
+template <bool WITH_COND>
+__global__ void __launch_bounds__(1024)
+eulerCentroidStepK(float* __restrict__ x, const float* __restrict__ noisy, const float* __restrict__ denoised,
+                   const float* __restrict__ mask, float* __restrict__ c, const StepScalar* __restrict__ stepTab,
+                   int* __restrict__ dStepIdx, int* __restrict__ dDone, int steps, size_t atoms, float fixedCoef,
+#if CUDART_VERSION >= 12040
+                   cudaGraphConditionalHandle condH
+#else
+                   unsigned long long condH
+#endif
+) {
+  __shared__ float s[4][32];
+  const int sIdx = WITH_COND ? *dStepIdx : 0;
+  const float scale = WITH_COND ? stepTab[sIdx].coef : fixedCoef;
+  const size_t k = blockIdx.x;
+  float* xs = x + k * atoms * 3;
+  const float* ns = noisy + k * atoms * 3;
+  const float* ds = denoised + k * atoms * 3;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+  for (size_t i = threadIdx.x; i < atoms; i += blockDim.x) {
+    const float n0 = ns[i * 3], n1 = ns[i * 3 + 1], n2 = ns[i * 3 + 2];
+    const float x0 = n0 + scale * (n0 - ds[i * 3]);
+    const float x1 = n1 + scale * (n1 - ds[i * 3 + 1]);
+    const float x2 = n2 + scale * (n2 - ds[i * 3 + 2]);
+    xs[i * 3] = x0; xs[i * 3 + 1] = x1; xs[i * 3 + 2] = x2;
+    if (__ldg(mask + i)) { a0 += x0; a1 += x1; a2 += x2; a3 += 1.f; }
+  }
+  int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  for (int o = 16; o; o >>= 1) {
+    a0 += __shfl_xor_sync(~0u, a0, o);
+    a1 += __shfl_xor_sync(~0u, a1, o);
+    a2 += __shfl_xor_sync(~0u, a2, o);
+    a3 += __shfl_xor_sync(~0u, a3, o);
+  }
+  if (lane == 0) { s[0][warp] = a0; s[1][warp] = a1; s[2][warp] = a2; s[3][warp] = a3; }
+  __syncthreads();
+  if (warp == 0) {
+    int nw = blockDim.x >> 5;
+    float v0 = lane < nw ? s[0][lane] : 0.f;
+    float v1 = lane < nw ? s[1][lane] : 0.f;
+    float v2 = lane < nw ? s[2][lane] : 0.f;
+    float v3 = lane < nw ? s[3][lane] : 0.f;
+    for (int o = 16; o; o >>= 1) {
+      v0 += __shfl_xor_sync(~0u, v0, o);
+      v1 += __shfl_xor_sync(~0u, v1, o);
+      v2 += __shfl_xor_sync(~0u, v2, o);
+      v3 += __shfl_xor_sync(~0u, v3, o);
+    }
+    if (lane < 3) c[k * 3 + lane] = (lane == 0 ? v0 : lane == 1 ? v1 : v2) / (v3 + 1e-6f);
+  }
+  if constexpr (WITH_COND) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      __threadfence();
+      if (atomicAdd(dDone, 1) == (int)gridDim.x - 1) {
+        *dDone = 0;
+        const int next = sIdx + 1;
+        *dStepIdx = next;
+#if CUDART_VERSION >= 12040
+        cudaGraphSetConditional(condH, next < steps ? 1u : 0u);
+#endif
+      }
+    }
+  }
+}
+// Fused augmentNoiseK + stepPreCopyK reading the current step index from device memory.
+__global__ void __launch_bounds__(256)
+augmentAndPreCopyStepK(float* __restrict__ x, float* __restrict__ noisy, const float* __restrict__ mask,
+                       const float* __restrict__ c, const float* __restrict__ rotBase,
+                       const uint64_t* __restrict__ seeds, const StepScalar* __restrict__ stepTab,
+                       const int* __restrict__ dStepIdx, int ns, size_t atoms,
+                       unsigned augPerSample, unsigned augBlocks,
+                       float* __restrict__ dstNoise, const float* __restrict__ srcLevels,
+                       float4* __restrict__ dstSingle, const float4* __restrict__ preSingleBase, size_t nSingle4,
+                       float4* __restrict__ dstSnProj, const float4* __restrict__ preSnProjBase, size_t nSnProj4,
+                       unsigned long long stepOffN, unsigned long long stepOffR) {
+  const int s = *dStepIdx;
+  if (blockIdx.x >= augBlocks) {
+    const size_t t = (size_t)(blockIdx.x - augBlocks) * blockDim.x + threadIdx.x;
+    if (t == 0 && srcLevels) *dstNoise = srcLevels[s];
+    if (t == 0) { LF_DT_OFF[0] = (unsigned long long)s * stepOffN; LF_DT_OFF[1] = (unsigned long long)s * stepOffR; }
+    if (t < nSingle4) dstSingle[t] = preSingleBase[(size_t)s * nSingle4 + t];
+    if (t < nSnProj4) dstSnProj[t] = preSnProjBase[(size_t)s * nSnProj4 + t];
+    return;
+  }
+  const size_t k = blockIdx.x / augPerSample;
+  const size_t i = (size_t)(blockIdx.x - k * augPerSample) * blockDim.x + threadIdx.x;
+  if (i >= atoms) return;
+  float* xs = x + k * atoms * 3;
+  float* nsPtr = noisy + k * atoms * 3;
+  const float* r = rotBase + ((size_t)s * ns + k) * 12;
+  const float r0 = __ldg(r), r1 = __ldg(r + 1), r2 = __ldg(r + 2);
+  const float r3 = __ldg(r + 3), r4 = __ldg(r + 4), r5 = __ldg(r + 5);
+  const float r6 = __ldg(r + 6), r7 = __ldg(r + 7), r8 = __ldg(r + 8);
+  const float r9 = __ldg(r + 9), r10 = __ldg(r + 10), r11 = __ldg(r + 11);
+  const float c0 = __ldg(c + k * 3), c1 = __ldg(c + k * 3 + 1), c2 = __ldg(c + k * 3 + 2);
+  const uint64_t seed = __ldg(seeds + k);
+  const float injected = stepTab[s].injected;
+  const uint32_t step = (uint32_t)(s + 1);
+  const bool live = __ldg(mask + i) != 0;
+  float v0 = 0.f, v1 = 0.f, v2 = 0.f;
+  if (live) {
+    const float p0 = xs[i * 3] - c0, p1 = xs[i * 3 + 1] - c1, p2 = xs[i * 3 + 2] - c2;
+    v0 = p0 * r0 + p1 * r3 + p2 * r6 + r9;
+    v1 = p0 * r1 + p1 * r4 + p2 * r7 + r10;
+    v2 = p0 * r2 + p1 * r5 + p2 * r8 + r11;
+  }
+  xs[i * 3] = v0; xs[i * 3 + 1] = v1; xs[i * 3 + 2] = v2;
+  nsPtr[i * 3]     = v0 + injected * gaussian(seed, step, i * 3);
+  nsPtr[i * 3 + 1] = v1 + injected * gaussian(seed, step, i * 3 + 1);
+  nsPtr[i * 3 + 2] = v2 + injected * gaussian(seed, step, i * 3 + 2);
+}
 // the multistep update: the previous prediction moved into this step's frame (the rotation and shift augmentNoiseK
 // gave x, about x's centroid), extrapolated with this one, x' = noisy + scale (noisy - D) for
 // D = (1 + w) d - w previous; then this prediction kept as the next step's previous
@@ -476,7 +591,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                                  double gamma0 = 0.8, double gammaMin = 1.0, double noiseScale = 1.003,
                                  double stepScale = 1.5,
                                  const std::function<void(const std::vector<float>&)>& onLevels = {},
-                                 const DiffusionOptions& opt = {}) {
+                                 const DiffusionOptions& opt = {},
+                                 DiffusionFold* dfOpt = nullptr) {
   int ns = (int)seeds.size();
   size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
   // a model's own EDM constants where its dialect carries them (boltz2)
@@ -568,6 +684,92 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+#if CUDART_VERSION >= 12040
+  static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
+  if (diffLoopOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+      !realign && !opt.multistep && steps >= 2) {
+    std::vector<StepScalar> stepTab(steps);
+    for (int step = 1; step <= steps; ++step) {
+      double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
+      double injected = (level > gammaMin && gamma0 != 0)
+          ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
+      double coef = opt.exponential ? std::pow(level / tHat, stepScale) - 1 : stepScale * (level - tHat) / tHat;
+      stepTab[step - 1] = { (float)injected, (float)coef };
+    }
+    // Step 1 eagerly (allocates every denoiser buffer).
+    centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
+    const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
+    if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
+      std::vector<float> l; l.swap(dfOpt->preWanted); precomputeNow(*dfOpt, l);
+    }
+    const size_t fn = (size_t)dfOpt->n;
+    const size_t nSingle = fn * (size_t)M.meta("diffusion.conditioning.seqChannels");
+    const size_t nSnProj = fn * (size_t)M.meta("diffusion.perTokenChannels");
+    if (dfOpt->usePre && dfOpt->preLevels.size() == (size_t)steps && ((nSingle | nSnProj) & 3) == 0) {
+      if (!noiseParams) setNoise(tHats[1]);
+      float* dcSingle = scratch<float>("dc.single", nSingle);
+      float* dnSnProj = scratch<float>("dn.snProj", nSnProj);
+      StepScalar* dStepTab = scratch<StepScalar>("sample.stepTab", steps);
+      CK(cudaMemcpyAsync(dStepTab, stepTab.data(), (size_t)steps * sizeof(StepScalar), cudaMemcpyHostToDevice, STREAM));
+      int* dLoopState = scratch<int>("sample.loopState", 2);
+      const int initState[2] = { 1, 0 };
+      CK(cudaMemcpyAsync(dLoopState, initState, sizeof(initState), cudaMemcpyHostToDevice, STREAM));
+      // Finish step 1 Euler update + compute step 2 centroid in one fused pass.
+      eulerCentroidStepK<false><<<ns, 1024, 0, STREAM>>>(
+          dX, dNoisy, d1, dMask, dC, nullptr, nullptr, nullptr, steps, atoms, stepTab[0].coef,
+          cudaGraphConditionalHandle{});
+      // Capture steps 2..steps into a single CUDA conditional while-loop graph.
+      if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
+      cudaGraph_t outer = nullptr;
+      CK(cudaGraphCreate(&outer, 0));
+      cudaGraphConditionalHandle condH{};
+      CK(cudaGraphConditionalHandleCreate(&condH, outer, 1, cudaGraphCondAssignDefault));
+      cudaGraphNodeParams np{};
+      np.type = cudaGraphNodeTypeConditional;
+      np.conditional.handle = condH;
+      np.conditional.type = cudaGraphCondTypeWhile;
+      np.conditional.size = 1;
+      cudaGraphNode_t condNode = nullptr;
+#if CUDART_VERSION >= 13000
+      CK(cudaGraphAddNode(&condNode, outer, nullptr, nullptr, 0, &np));
+#else
+      CK(cudaGraphAddNode(&condNode, outer, nullptr, 0, &np));
+#endif
+      cudaGraph_t bodyGraph = np.conditional.phGraph_out[0];
+      const size_t nS4 = nSingle >> 2, nP4 = nSnProj >> 2, mx4 = std::max(nS4, nP4);
+      const unsigned augPerSample = (unsigned)((atoms + 255) / 256);
+      const unsigned augBlocks = augPerSample * (unsigned)ns;
+      const unsigned preBlocks = (unsigned)((mx4 + 255) / 256);
+      const unsigned long long stepOffN = dfOpt->preG ? (unsigned long long)fn * dfOpt->preLdn : 0ull;
+      const unsigned long long stepOffR = dfOpt->preG ? (unsigned long long)fn * dfOpt->preLdr : 0ull;
+      DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
+      CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+      augmentAndPreCopyStepK<<<augBlocks + preBlocks, 256, 0, STREAM>>>(
+          dX, dNoisy, dMask, dC, dRot, dSeeds, dStepTab, dLoopState, ns, atoms, augPerSample, augBlocks,
+          noiseParams, dLevels,
+          reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(dfOpt->preSingle), nS4,
+          reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(dfOpt->preSnProj), nP4,
+          stepOffN, stepOffR);
+      const float* dOut = denoiseCore(*dfOpt, dNoisy, tHats[1]);
+      eulerCentroidStepK<true><<<ns, 1024, 0, STREAM>>>(
+          dX, dNoisy, dOut, dMask, dC, dStepTab, dLoopState, dLoopState + 1, steps, atoms, 0.f, condH);
+      CK(cudaStreamEndCapture(STREAM, &bodyGraph));
+      CK(cudaGraphInstantiate(&dfOpt->graph, outer, 0));
+      CK(cudaGraphDestroy(outer));
+      dfOpt->graphInput = nullptr;
+      CK(cudaGraphLaunch(dfOpt->graph, STREAM));
+      return download(dX, all3);
+    }
+    // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.
+    eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
+    for (int step = 2; step <= steps; ++step) {
+      centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
+      const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
+      eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
+    }
+    return download(dX, all3);
+  }
+#endif
   for (int step = 1; step <= steps; ++step) {
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
