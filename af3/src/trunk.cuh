@@ -2255,13 +2255,13 @@ __global__ void __launch_bounds__(256, MAX_K <= 4 ? 8 : MAX_K <= 8 ? 6 : 4)
 #endif
 singleSoftmaxWarpK(const float* __restrict__ logits, const float* __restrict__ pairLogits,
                    const float* __restrict__ seqMask, T* __restrict__ P,
-                   size_t totalRows, int n, float scale, int ld = 0) {
+                   size_t totalRows, int n, float scale, int ld = 0, size_t plStride = 0) {
   if (!ld) ld = n;
   size_t rowId = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   if (rowId >= totalRows) return;
   int lane = threadIdx.x & 31;
   const float* L = logits + rowId * ld;
-  const float* B = pairLogits + rowId * n;
+  const float* B = plStride ? (pairLogits + (rowId / n) * plStride + (rowId % n) * n) : (pairLogits + rowId * n);
   float rv[MAX_K];
   float mx = -INFINITY;
 #pragma unroll
@@ -2294,11 +2294,12 @@ template <class T>
 __global__ void __launch_bounds__(128, 16)
 singleSoftmaxK(const float* __restrict__ logits, const float* __restrict__ pairLogits,
                const float* __restrict__ seqMask, T* __restrict__ P,
-               int n, float scale, int ld = 0) {
+               int n, float scale, int ld = 0, size_t plStride = 0) {
   // ld: the logits' and P's row stride (0: n), P's columns from n to ld written zero
   if (!ld) ld = n;
   size_t rowId = blockIdx.x;
-  const float* L = logits + rowId * ld; const float* B = pairLogits + rowId * n;
+  const float* L = logits + rowId * ld;
+  const float* B = plStride ? (pairLogits + (rowId / n) * plStride + (rowId % n) * n) : (pairLogits + rowId * n);
   extern __shared__ float srow[];
   __shared__ float red[8];
   int tx = threadIdx.x;
@@ -2377,21 +2378,21 @@ singleSoftmaxK(const float* __restrict__ logits, const float* __restrict__ pairL
 }
 template <class T>
 inline void launchSingleSoftmax(const float* logits, const float* pairLogits, const float* seqMask, T* P,
-                                size_t totalRows, int n, float scale, int ld = 0) {
+                                size_t totalRows, int n, float scale, int ld = 0, size_t plStride = 0) {
   int maxCol = ld ? ld : n;
   unsigned g = (unsigned)((totalRows + 7) / 8);
   if (maxCol <= 96)
-    singleSoftmaxWarpK<T, 3><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld);
+    singleSoftmaxWarpK<T, 3><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld, plStride);
   else if (maxCol <= 128)
-    singleSoftmaxWarpK<T, 4><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld);
+    singleSoftmaxWarpK<T, 4><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld, plStride);
   else if (maxCol <= 256)
-    singleSoftmaxWarpK<T, 8><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld);
+    singleSoftmaxWarpK<T, 8><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld, plStride);
   else if (maxCol <= 384)
-    singleSoftmaxWarpK<T, 12><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld);
+    singleSoftmaxWarpK<T, 12><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld, plStride);
   else if (maxCol <= 512)
-    singleSoftmaxWarpK<T, 16><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld);
+    singleSoftmaxWarpK<T, 16><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld, plStride);
   else
-    singleSoftmaxK<T><<<(unsigned)totalRows, 128, (n > 512 && n <= 4096 ? n * sizeof(float) : 0), STREAM>>>(logits, pairLogits, seqMask, P, n, scale, ld);
+    singleSoftmaxK<T><<<(unsigned)totalRows, 128, (n > 512 && n <= 4096 ? n * sizeof(float) : 0), STREAM>>>(logits, pairLogits, seqMask, P, n, scale, ld, plStride);
 }
 template <class T>
 __global__ void addQBiasK(T* qkvg, const float* b, int n, int Wd, int ldn = 0) {
@@ -2560,15 +2561,23 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     singleTransition();
     return nullptr;
   }
-  float* pl = phase == 2 ? plGiven : scratch<float>("st.pl", pairs * heads);
+  static LF_TLS size_t stPlStride = 0;
+  const size_t plStride = (pairs + 3) & ~size_t(3);
+  float* pl = phase == 2 ? plGiven : scratch<float>("st.pl", plStride * heads);
   bool fused = false, extraFused = false;
   if (phase != 2) {
+  stPlStride = 0;
   if constexpr (std::is_same_v<T, half>) {
     if (C == 128 && heads == 16) {     // one kernel: LN, the projection, the head-major layout
-      PAIR16 = pair16;
-      lnHeads128<16>(pair, B + ".singlePairLogitsNormScale", B + ".singlePairLogitsNormOffset",
-                     B + ".singlePairLogitsProjection", pl, pairs, extraBias);
-      PAIR16 = false;
+      if (lnh90::run(pair16, pair, W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"),
+                     Wh(B + ".singlePairLogitsProjection"), pl, pairs, extraBias, plStride)) {
+        stPlStride = plStride == pairs ? 0 : plStride;
+      } else {
+        PAIR16 = pair16;
+        lnHeadsRaw<16, 128>(pair, W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"),
+                            Wh(B + ".singlePairLogitsProjection"), pl, pairs, nullptr, 0, 0, 0, false, 0, nullptr, extraBias);
+        PAIR16 = false;
+      }
       fused = extraFused = true;
     } else {
       PAIR16 = pair16;
@@ -2617,7 +2626,7 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, ldn, n, d, &one,
      qkvg + Wd, cudaType<T>(), 4 * Wd, d, qkvg, cudaType<T>(), 4 * Wd, d, &zero, logits, CUDA_R_32F, ldn,
      (size_t)n * ldn, heads, CUBLAS_COMPUTE_32F, algo));
-  launchSingleSoftmax<T>(logits, pl, seqMask, P, (size_t)heads * n, n, 1.f / sqrtf((float)d), ldn);
+  launchSingleSoftmax<T>(logits, pl, seqMask, P, (size_t)heads * n, n, 1.f / sqrtf((float)d), ldn, stPlStride);
   CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, d, n, ldn, &one,
      qkvg + 2 * Wd, cudaType<T>(), 4 * Wd, d, P, cudaType<T>(), ldn, (size_t)n * ldn, &zero, o, cudaType<T>(),
      Wd, d, heads, CUBLAS_COMPUTE_32F, algo));
