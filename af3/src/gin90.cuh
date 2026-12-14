@@ -116,7 +116,7 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
   uint64_t* wBar = reinterpret_cast<uint64_t*>(sB + gin90::C);
   const int tid = threadIdx.x, cw = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   const int nIter = (p.tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
-  for (int i = tid; i < gin90::C; i += NTHR) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
+  if (tid < gin90::C) { sG[tid] = p.gamma[tid]; sB[tid] = p.beta[tid]; }
   if (tid == 0) {
     barInit(wBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -132,7 +132,7 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
   PDL_WAIT();
   PDL_TRIGGER();
   const uint32_t sXu = su(sX);
-  const uint64_t dxa = desc(sXu + (uint32_t)(cw * 8192)), dw = desc(su(sW)), dwb = desc(su(sWb));
+  const uint64_t dxa = desc(sXu + (uint32_t)(__shfl_sync(~0u, cw, 0) * 8192)), dw = desc(su(sW)), dwb = desc(su(sWb));
   const int l16 = lane & 15, half_ = lane >> 4;
   const unsigned n = (unsigned)p.n;
   // a tile's raw rows are loaded a whole tile ahead (held in registers under the products): their HBM latency was the block's chain

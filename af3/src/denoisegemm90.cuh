@@ -450,59 +450,59 @@ __device__ __forceinline__ void stepFp8(float (&acc)[BN / 2], uint32_t a0, uint3
   wgmma_fence();
   if constexpr (BN == 32) {
     wgmma_fp8_n32<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n32<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n32<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n32<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n32<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n32<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n32<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 56) {
     wgmma_fp8_n56<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n56<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n56<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n56<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n56<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n56<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n56<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 64) {
     wgmma_fp8_n64<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n64<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n64<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n64<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n64<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n64<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n64<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 72) {
     wgmma_fp8_n72<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n72<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n72<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n72<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n72<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n72<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n72<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 96) {
     wgmma_fp8_n96<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n96<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n96<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n96<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n96<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n96<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n96<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 104) {
     wgmma_fp8_n104<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n104<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n104<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n104<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n104<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n104<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n104<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 128) {
     wgmma_fp8_n128<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n128<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n128<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n128<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 144) {
     wgmma_fp8_n144<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n144<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n144<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n144<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n144<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n144<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n144<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 152) {
     wgmma_fp8_n152<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n152<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n152<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n152<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n152<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n152<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n152<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 192) {
     wgmma_fp8_n192<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n192<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n192<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n192<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n192<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n192<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n192<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else {
     wgmma_fp8_n224<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_fp8_n224<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_fp8_n224<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_fp8_n224<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_fp8_n224<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n224<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n224<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   }
   wgmma_commit();
 }
@@ -512,59 +512,59 @@ __device__ __forceinline__ void stepF16(float (&acc)[BM / 2], uint32_t a0, uint3
   wgmma_fence();
   if constexpr (BM == 64) {
     wgmma_f16_n64<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n64<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n64<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n64<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n64<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n64<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n64<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 96) {
     wgmma_f16_n96<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n96<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n96<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n96<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n96<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n96<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n96<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 104) {
     wgmma_f16_n104<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n104<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n104<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n104<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n104<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n104<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n104<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 152) {
     wgmma_f16_n152<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n152<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n152<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n152<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n152<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n152<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n152<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 168) {
     wgmma_f16_n168<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n168<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n168<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n168<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n168<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n168<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n168<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 128) {
     wgmma_f16_n128<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n128<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n128<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n128<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n128<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n128<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n128<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 136) {
     wgmma_f16_n136<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n136<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n136<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n136<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n136<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n136<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n136<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 144) {
     wgmma_f16_n144<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n144<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n144<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n144<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n144<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n144<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n144<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 192) {
     wgmma_f16_n192<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n192<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n192<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n192<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n192<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n192<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n192<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 224) {
     wgmma_f16_n224<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n224<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n224<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n224<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n224<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n224<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n224<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else {
     wgmma_f16_n256<SD>(acc, desc_sw128(a0), desc_sw128(b0));
-    wgmma_f16_n256<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
-    wgmma_f16_n256<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
-    wgmma_f16_n256<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    wgmma_f16_n256<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n256<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n256<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   }
   wgmma_commit();
 }
@@ -581,7 +581,7 @@ __device__ __forceinline__ void fp8TilePhase(uint8_t* sm, const Fp8P& p, int m0,
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int nch = p.K >> 7;
 
   if (tid == 0) {
@@ -808,7 +808,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
   uint8_t* sW = sm;
   uint8_t* sX = sm + ST * WB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX / BK) : (p.K / BK);
 
   if (tid == 0) {
@@ -972,7 +972,7 @@ fp8WsCtK(const __grid_constant__ CtP p) {
   uint64_t* fullB = reinterpret_cast<uint64_t*>(sm + ST * SB);
   uint64_t* emptyB = fullB + ST;
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM;
   const int nch = p.K / BK, pre = nch < ST ? nch : ST;
 
@@ -1074,7 +1074,7 @@ fp8NoPwCtK(const __grid_constant__ CtP p) {
   uint8_t* sW = sm;
   uint8_t* sX = sm + ST * WB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM;
   const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
   if (tid == 0) {
@@ -1190,7 +1190,7 @@ f16WsCtK(const __grid_constant__ CtP p) {
   uint64_t* fullB = reinterpret_cast<uint64_t*>(sm + ST * SB);
   uint64_t* emptyB = fullB + ST;
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM;
   const int nch = p.K / BK, pre = nch < ST ? nch : ST;
 
@@ -1548,7 +1548,7 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert((BM_QK == 168 || BM_QK == 192) && (BM_VG == 192 || BM_VG == 224));
   extern __shared__ __align__(1024) uint8_t sm[];
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int bid = (int)blockIdx.x;
 
   if (bid < p.nQkBlocks) {
@@ -1845,7 +1845,7 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
 

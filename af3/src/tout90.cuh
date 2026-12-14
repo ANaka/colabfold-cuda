@@ -37,7 +37,7 @@ __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Pa
   float* sB = sG + tout90::C;
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + LY::BAR_O);
   uint64_t* wBar = full + R * NST;
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   for (int i = tid; i < tout90::C; i += LY::NTHR) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
   if (tid == 0) {
     for (int s = 0; s < R * NST; ++s) barInit(full + s, 1);
@@ -252,6 +252,11 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
 #if LF_GIN90
   using namespace tr90;
   using LY = LayG<R, NST>;
+#if (!defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST) && (!defined(AF3_TOUT_RSM) || AF3_TOUT_RSM) && (!defined(AF3_TOUT_BFG) || AF3_TOUT_BFG)
+  constexpr bool BFG = FOLD;     // the gate in bf16x2 and the residual one fma.rn.bf16x2 a pair (folded form only)
+#else
+  constexpr bool BFG = false;
+#endif
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sWo = smem + LY::WO_O;
   uint8_t* sWg = smem + LY::WG_O;
@@ -259,9 +264,11 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
   float* sBc = sGc + tout90::C; float* sGi = sBc + tout90::C; float* sBi = sGi + tout90::C;
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + LY::BAR_O);
   uint64_t* wBar = full + R * NST;
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   if constexpr (FOLD) {
     for (int i = tid; i < tout90::C; i += LY::NTHR) { sGc[i] = p.ob[i]; sGi[i] = p.gb[i]; }   // (the folded biases)
+    if constexpr (BFG)                                                                         // (sBc: 0.5 x the gate's, bf16x2)
+      for (int i = tid; i < tout90::C / 2; i += LY::NTHR) reinterpret_cast<uint32_t*>(sBc)[i] = packB(0.5f * p.gb[2 * i], 0.5f * p.gb[2 * i + 1]);
   } else {
     for (int i = tid; i < tout90::C; i += LY::NTHR) { sGc[i] = p.gc[i]; sBc[i] = p.bc[i]; sGi[i] = p.gi[i]; sBi[i] = p.bi[i]; }
   }
@@ -482,13 +489,18 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     uint32_t g16[32];
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      float2 bg = make_float2(0.f, 0.f);
-      if constexpr (FOLD) bg = *reinterpret_cast<const float2*>(sGi + 8 * nb + 2 * q);
-      else if (p.gb) bg = __ldg(reinterpret_cast<const float2*>(p.gb + 8 * nb + 2 * q));
-      g16[2 * nb] = packH(acc[4 * nb] + bg.x, acc[4 * nb + 1] + bg.y);
-      g16[2 * nb + 1] = packH(acc[4 * nb + 2] + bg.x, acc[4 * nb + 3] + bg.y);
+      if constexpr (BFG) {                                               // (the bias joins in the sigmoid's first fma)
+        g16[2 * nb] = packB(acc[4 * nb], acc[4 * nb + 1]);
+        g16[2 * nb + 1] = packB(acc[4 * nb + 2], acc[4 * nb + 3]);
+      } else {
+        float2 bg = make_float2(0.f, 0.f);
+        if constexpr (FOLD) bg = *reinterpret_cast<const float2*>(sGi + 8 * nb + 2 * q);
+        else if (p.gb) bg = __ldg(reinterpret_cast<const float2*>(p.gb + 8 * nb + 2 * q));
+        g16[2 * nb] = packH(acc[4 * nb] + bg.x, acc[4 * nb + 1] + bg.y);
+        g16[2 * nb + 1] = packH(acc[4 * nb + 2] + bg.x, acc[4 * nb + 3] + bg.y);
+      }
     }
-    // 3) Wout WGMMA (overlap sigmoid(g16) in f16x2 while Wout runs on Tensor Cores!)
+    // 3) Wout WGMMA (overlap sigmoid(g16) in f16x2/bf16x2 while Wout runs on Tensor Cores!)
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
     wgFence();
@@ -499,9 +511,15 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
 #pragma unroll
     for (int gi = 0; gi < 32; ++gi) {
       uint32_t h, t;
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x38003800u));
-      asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
-      asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(g16[gi]) : "r"(t), "r"(0x38003800u));
+      if constexpr (BFG) {                                               // sigmoid(v + b) = 0.5 tanh(0.5 v + 0.5 b) + 0.5, bf16x2
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x3F003F00u), "r"(reinterpret_cast<const uint32_t*>(sBc)[4 * (gi >> 1) + q]));
+        asm("tanh.approx.bf16x2 %0, %1;\n" : "=r"(t) : "r"(h));
+        asm("fma.rn.bf16x2 %0, %1, %2, %2;\n" : "=r"(g16[gi]) : "r"(t), "r"(0x3F003F00u));
+      } else {
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x38003800u));
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
+        asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(g16[gi]) : "r"(t), "r"(0x38003800u));
+      }
     }
 #endif
     wgWait0();
@@ -509,6 +527,36 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
     // 4) residual in sP, then TMA store
+#if (!defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST) && (!defined(AF3_TOUT_RSM) || AF3_TOUT_RSM)
+#pragma unroll
+    for (int np = 0; np < 8; ++np) {
+      const uint32_t mm = (uint32_t)lane >> 3, nbm = 2u * np + (mm >> 1), row = 16u * wiw + 8u * (mm & 1u) + (lane & 7u);
+      const uint32_t addr = su(sP) + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4);
+      uint32_t x[4], y[4];
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "r"(addr) : "memory");
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int nb = 2 * np + h;
+        if constexpr (BFG) {                                             // x + bf16(acc + bo) g: one bf16x2 fma a pair
+          const float2 bo = *reinterpret_cast<const float2*>(sGc + 8 * nb + 2 * q);
+          const uint32_t u0 = packB(acc[4 * nb] + bo.x, acc[4 * nb + 1] + bo.y), u1 = packB(acc[4 * nb + 2] + bo.x, acc[4 * nb + 3] + bo.y);
+          asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(y[2 * h]) : "r"(u0), "r"(g16[2 * nb]), "r"(x[2 * h]));
+          asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(y[2 * h + 1]) : "r"(u1), "r"(g16[2 * nb + 1]), "r"(x[2 * h + 1]));
+          continue;
+        }
+        const float2 ga = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb]));
+        const float2 gb = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb + 1]));
+        float2 bo = make_float2(0.f, 0.f);
+        if constexpr (FOLD) bo = *reinterpret_cast<const float2*>(sGc + 8 * nb + 2 * q);
+        else if (p.ob) bo = __ldg(reinterpret_cast<const float2*>(p.ob + 8 * nb + 2 * q));
+        y[2 * h] = packB(fmaf(acc[4 * nb] + bo.x, ga.x, bflo(x[2 * h])), fmaf(acc[4 * nb + 1] + bo.y, ga.y, bfhi(x[2 * h])));
+        y[2 * h + 1] = packB(fmaf(acc[4 * nb + 2] + bo.x, gb.x, bflo(x[2 * h + 1])), fmaf(acc[4 * nb + 3] + bo.y, gb.y, bfhi(x[2 * h + 1])));
+      }
+      asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                   :: "r"(addr), "r"(y[0]), "r"(y[1]), "r"(y[2]), "r"(y[3]) : "memory");
+    }
+#else
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       const uint32_t off = (uint32_t)(nb >> 3) * 8192u + swz(rl, (uint32_t)((nb & 7) * 16)) + 4u * q;
@@ -528,6 +576,7 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
       *r1 = packB(bflo(x1) + (acc[4 * nb + 2] + bo.x) * sg(gb.x), bfhi(x1) + (acc[4 * nb + 3] + bo.y) * sg(gb.y));
 #endif
     }
+#endif
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + wg);
     if (issuer) {
@@ -573,7 +622,8 @@ struct LayTG {
   static constexpr int WQKV_O = WG_O + 32768;       // 131,072 (96 KB = 2 k-chunks x 3 x 16 KB)
   static constexpr int WB_O = WQKV_O + 98304;       // 229,376 (2 KB = 2 k-chunks x 1 KB, m64n8k16)
   static constexpr int BAR_O = WB_O + 2048;         // 231,424
-  static constexpr int SMEM = BAR_O + 64;           // 231,488 <= 232,448
+  static constexpr int FB_O = BAR_O + 64;           // folded biases: output f32 [128] + gate 0.5*bias f16x2 [64]
+  static constexpr int SMEM = FB_O + 768;           // 232,256 <= 232,448
   static constexpr int NTHR = R * 128;
 };
 static_assert(LayTG::SMEM <= 232448, "toutGin90 shared memory");
@@ -628,7 +678,7 @@ __device__ __forceinline__ void chainRS8(float (&ab)[4], const uint32_t (&ax)[KS
 }
 #endif
 
-template <bool K8, bool Q8>
+template <bool K8, bool Q8, int LM = 0>
 __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
   using namespace tr90;
@@ -643,7 +693,13 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
   uint64_t* wBarG = fullProd + R;
   uint64_t* wBarO = wBarG + 1;
   uint64_t* wBarQ = wBarO + 1;
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
+  float* sOb = reinterpret_cast<float*>(smem + LayTG::FB_O);
+  uint32_t* sGb = reinterpret_cast<uint32_t*>(smem + LayTG::FB_O + 512);
+  if constexpr (LM == 2) {
+    if (tid < tout90::C) sOb[tid] = p.bc[tid];
+    else if (tid < tout90::C + 64) { const int c = 2 * (tid - tout90::C); sGb[c / 2] = packH(0.5f * p.bi[c], 0.5f * p.bi[c + 1]); }
+  }
   if (tid == 0) {
     for (int s = 0; s < R; ++s) { barInit(fullP + s, 1); barInit(fullProd + s, 1); }
     barInit(wBarG, 1); barInit(wBarO, 1); barInit(wBarQ, 1);
@@ -728,36 +784,62 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
                      : "=r"(af[ks][0]), "=r"(af[ks][1]), "=r"(af[ks][2]), "=r"(af[ks][3])
                      : "r"(st + 16384 + (ks >> 2) * 8192 + row * 128 + ((chunk ^ (row & 7)) << 4)) : "memory");
       }
-      float sa = 0.f, sb = 0.f;
+      if constexpr (LM == 2) {
+        float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        sa += (bflo(af[ks][0]) + bfhi(af[ks][0])) + (bflo(af[ks][2]) + bfhi(af[ks][2]));
-        sb += (bflo(af[ks][1]) + bfhi(af[ks][1])) + (bflo(af[ks][3]) + bfhi(af[ks][3]));
-      }
-      sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
-      sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
-      const float mA = sa * (1.f / tout90::C), mB = sb * (1.f / tout90::C);
-      float va = 0.f, vb = 0.f;
+        for (int ks = 0; ks < KS; ++ks) {
+          const float a0 = bflo(af[ks][0]), a1 = bfhi(af[ks][0]), a2 = bflo(af[ks][2]), a3 = bfhi(af[ks][2]);
+          const float b0 = bflo(af[ks][1]), b1 = bfhi(af[ks][1]), b2 = bflo(af[ks][3]), b3 = bfhi(af[ks][3]);
+          sa += (a0 + a1) + (a2 + a3); va = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, va))));
+          sb += (b0 + b1) + (b2 + b3); vb = fmaf(b0, b0, fmaf(b1, b1, fmaf(b2, b2, fmaf(b3, b3, vb))));
+        }
+        sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
+        sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
+        va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
+        vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
+        const float mA = sa * (1.f / tout90::C), mB = sb * (1.f / tout90::C);
+        const float rA = rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + 1e-5f);
+        const float rB = rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + 1e-5f);
+        const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        float d;
-        d = bflo(af[ks][0]) - mA; va = fmaf(d, d, va); d = bfhi(af[ks][0]) - mA; va = fmaf(d, d, va);
-        d = bflo(af[ks][2]) - mA; va = fmaf(d, d, va); d = bfhi(af[ks][2]) - mA; va = fmaf(d, d, va);
-        d = bflo(af[ks][1]) - mB; vb = fmaf(d, d, vb); d = bfhi(af[ks][1]) - mB; vb = fmaf(d, d, vb);
-        d = bflo(af[ks][3]) - mB; vb = fmaf(d, d, vb); d = bfhi(af[ks][3]) - mB; vb = fmaf(d, d, vb);
-      }
-      va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
-      vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
-      const float rA = rsqrtf(va * (1.f / tout90::C) + 1e-5f), rB = rsqrtf(vb * (1.f / tout90::C) + 1e-5f);
+        for (int ks = 0; ks < KS; ++ks) {
+          af[ks][0] = packH(fmaf(bflo(af[ks][0]), rA, mArA), fmaf(bfhi(af[ks][0]), rA, mArA));
+          af[ks][1] = packH(fmaf(bflo(af[ks][1]), rB, mBrB), fmaf(bfhi(af[ks][1]), rB, mBrB));
+          af[ks][2] = packH(fmaf(bflo(af[ks][2]), rA, mArA), fmaf(bfhi(af[ks][2]), rA, mArA));
+          af[ks][3] = packH(fmaf(bflo(af[ks][3]), rB, mBrB), fmaf(bfhi(af[ks][3]), rB, mBrB));
+        }
+      } else {
+        float sa = 0.f, sb = 0.f;
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        const int k0 = 16 * ks + 2 * q;
-        const float2 g0 = __ldg(reinterpret_cast<const float2*>(p.gi + k0)), c0 = __ldg(reinterpret_cast<const float2*>(p.bi + k0));
-        const float2 g1 = __ldg(reinterpret_cast<const float2*>(p.gi + k0 + 8)), c1 = __ldg(reinterpret_cast<const float2*>(p.bi + k0 + 8));
-        af[ks][0] = packH(fmaf((bflo(af[ks][0]) - mA) * rA, g0.x, c0.x), fmaf((bfhi(af[ks][0]) - mA) * rA, g0.y, c0.y));
-        af[ks][1] = packH(fmaf((bflo(af[ks][1]) - mB) * rB, g0.x, c0.x), fmaf((bfhi(af[ks][1]) - mB) * rB, g0.y, c0.y));
-        af[ks][2] = packH(fmaf((bflo(af[ks][2]) - mA) * rA, g1.x, c1.x), fmaf((bfhi(af[ks][2]) - mA) * rA, g1.y, c1.y));
-        af[ks][3] = packH(fmaf((bflo(af[ks][3]) - mB) * rB, g1.x, c1.x), fmaf((bfhi(af[ks][3]) - mB) * rB, g1.y, c1.y));
+        for (int ks = 0; ks < KS; ++ks) {
+          sa += (bflo(af[ks][0]) + bfhi(af[ks][0])) + (bflo(af[ks][2]) + bfhi(af[ks][2]));
+          sb += (bflo(af[ks][1]) + bfhi(af[ks][1])) + (bflo(af[ks][3]) + bfhi(af[ks][3]));
+        }
+        sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
+        sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
+        const float mA = sa * (1.f / tout90::C), mB = sb * (1.f / tout90::C);
+        float va = 0.f, vb = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+          float d;
+          d = bflo(af[ks][0]) - mA; va = fmaf(d, d, va); d = bfhi(af[ks][0]) - mA; va = fmaf(d, d, va);
+          d = bflo(af[ks][2]) - mA; va = fmaf(d, d, va); d = bfhi(af[ks][2]) - mA; va = fmaf(d, d, va);
+          d = bflo(af[ks][1]) - mB; vb = fmaf(d, d, vb); d = bfhi(af[ks][1]) - mB; vb = fmaf(d, d, vb);
+          d = bflo(af[ks][3]) - mB; vb = fmaf(d, d, vb); d = bfhi(af[ks][3]) - mB; vb = fmaf(d, d, vb);
+        }
+        va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
+        vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
+        const float rA = rsqrtf(va * (1.f / tout90::C) + 1e-5f), rB = rsqrtf(vb * (1.f / tout90::C) + 1e-5f);
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+          const int k0 = 16 * ks + 2 * q;
+          const float2 g0 = __ldg(reinterpret_cast<const float2*>(p.gi + k0)), c0 = __ldg(reinterpret_cast<const float2*>(p.bi + k0));
+          const float2 g1 = __ldg(reinterpret_cast<const float2*>(p.gi + k0 + 8)), c1 = __ldg(reinterpret_cast<const float2*>(p.bi + k0 + 8));
+          af[ks][0] = packH(fmaf((bflo(af[ks][0]) - mA) * rA, g0.x, c0.x), fmaf((bfhi(af[ks][0]) - mA) * rA, g0.y, c0.y));
+          af[ks][1] = packH(fmaf((bflo(af[ks][1]) - mB) * rB, g0.x, c0.x), fmaf((bfhi(af[ks][1]) - mB) * rB, g0.y, c0.y));
+          af[ks][2] = packH(fmaf((bflo(af[ks][2]) - mA) * rA, g1.x, c1.x), fmaf((bfhi(af[ks][2]) - mA) * rA, g1.y, c1.y));
+          af[ks][3] = packH(fmaf((bflo(af[ks][3]) - mB) * rB, g1.x, c1.x), fmaf((bfhi(af[ks][3]) - mB) * rB, g1.y, c1.y));
+        }
       }
     }
     float accA[64];
@@ -791,36 +873,62 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
                        : "r"(st + ch * 128 + ((chunk ^ (ch & 7)) << 4)) : "memory");
         }
       }
-      float sa = 0.f, sb = 0.f;
+      if constexpr (LM == 2) {
+        float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        sa += (bflo(fa[ks][0]) + bfhi(fa[ks][0])) + (bflo(fa[ks][2]) + bfhi(fa[ks][2]));
-        sb += (bflo(fa[ks][1]) + bfhi(fa[ks][1])) + (bflo(fa[ks][3]) + bfhi(fa[ks][3]));
-      }
-      sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
-      sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
-      const float mA = sa * (1.f / tout90::C), mB = sb * (1.f / tout90::C);
-      float va = 0.f, vb = 0.f;
+        for (int ks = 0; ks < KS; ++ks) {
+          const float a0 = bflo(fa[ks][0]), a1 = bfhi(fa[ks][0]), a2 = bflo(fa[ks][2]), a3 = bfhi(fa[ks][2]);
+          const float b0 = bflo(fa[ks][1]), b1 = bfhi(fa[ks][1]), b2 = bflo(fa[ks][3]), b3 = bfhi(fa[ks][3]);
+          sa += (a0 + a1) + (a2 + a3); va = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, va))));
+          sb += (b0 + b1) + (b2 + b3); vb = fmaf(b0, b0, fmaf(b1, b1, fmaf(b2, b2, fmaf(b3, b3, vb))));
+        }
+        sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
+        sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
+        va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
+        vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
+        const float mA = sa * (1.f / tout90::C), mB = sb * (1.f / tout90::C);
+        const float rA = rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + 1e-5f);
+        const float rB = rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + 1e-5f);
+        const float mArA = -mA * rA, mBrB = -mB * rB;
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        float d;
-        d = bflo(fa[ks][0]) - mA; va = fmaf(d, d, va); d = bfhi(fa[ks][0]) - mA; va = fmaf(d, d, va);
-        d = bflo(fa[ks][2]) - mA; va = fmaf(d, d, va); d = bfhi(fa[ks][2]) - mA; va = fmaf(d, d, va);
-        d = bflo(fa[ks][1]) - mB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][1]) - mB; vb = fmaf(d, d, vb);
-        d = bflo(fa[ks][3]) - mB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][3]) - mB; vb = fmaf(d, d, vb);
-      }
-      va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
-      vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
-      const float rA = rsqrtf(va * (1.f / tout90::C) + 1e-5f), rB = rsqrtf(vb * (1.f / tout90::C) + 1e-5f);
+        for (int ks = 0; ks < KS; ++ks) {
+          fa[ks][0] = packH(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
+          fa[ks][1] = packH(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
+          fa[ks][2] = packH(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
+          fa[ks][3] = packH(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+        }
+      } else {
+        float sa = 0.f, sb = 0.f;
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        const int k0 = 16 * ks + 2 * q;
-        const float2 g0 = __ldg(reinterpret_cast<const float2*>(p.gc + k0)), c0 = __ldg(reinterpret_cast<const float2*>(p.bc + k0));
-        const float2 g1 = __ldg(reinterpret_cast<const float2*>(p.gc + k0 + 8)), c1 = __ldg(reinterpret_cast<const float2*>(p.bc + k0 + 8));
-        fa[ks][0] = packH(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, c0.y));
-        fa[ks][1] = packH(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, c0.y));
-        fa[ks][2] = packH(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, c1.y));
-        fa[ks][3] = packH(fmaf((bflo(fa[ks][3]) - mB) * rB, g1.x, c1.x), fmaf((bfhi(fa[ks][3]) - mB) * rB, g1.y, c1.y));
+        for (int ks = 0; ks < KS; ++ks) {
+          sa += (bflo(fa[ks][0]) + bfhi(fa[ks][0])) + (bflo(fa[ks][2]) + bfhi(fa[ks][2]));
+          sb += (bflo(fa[ks][1]) + bfhi(fa[ks][1])) + (bflo(fa[ks][3]) + bfhi(fa[ks][3]));
+        }
+        sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
+        sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
+        const float mA = sa * (1.f / tout90::C), mB = sb * (1.f / tout90::C);
+        float va = 0.f, vb = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+          float d;
+          d = bflo(fa[ks][0]) - mA; va = fmaf(d, d, va); d = bfhi(fa[ks][0]) - mA; va = fmaf(d, d, va);
+          d = bflo(fa[ks][2]) - mA; va = fmaf(d, d, va); d = bfhi(fa[ks][2]) - mA; va = fmaf(d, d, va);
+          d = bflo(fa[ks][1]) - mB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][1]) - mB; vb = fmaf(d, d, vb);
+          d = bflo(fa[ks][3]) - mB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][3]) - mB; vb = fmaf(d, d, vb);
+        }
+        va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
+        vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
+        const float rA = rsqrtf(va * (1.f / tout90::C) + 1e-5f), rB = rsqrtf(vb * (1.f / tout90::C) + 1e-5f);
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+          const int k0 = 16 * ks + 2 * q;
+          const float2 g0 = __ldg(reinterpret_cast<const float2*>(p.gc + k0)), c0 = __ldg(reinterpret_cast<const float2*>(p.bc + k0));
+          const float2 g1 = __ldg(reinterpret_cast<const float2*>(p.gc + k0 + 8)), c1 = __ldg(reinterpret_cast<const float2*>(p.bc + k0 + 8));
+          fa[ks][0] = packH(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, c0.y));
+          fa[ks][1] = packH(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, c0.y));
+          fa[ks][2] = packH(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, c1.y));
+          fa[ks][3] = packH(fmaf((bflo(fa[ks][3]) - mB) * rB, g1.x, c1.x), fmaf((bfhi(fa[ks][3]) - mB) * rB, g1.y, c1.y));
+        }
       }
     }
     // 3) Finish Wg -> g16; run Wo WGMMA
@@ -845,7 +953,8 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
 #pragma unroll
     for (int gi = 0; gi < 32; ++gi) {
       uint32_t h, t;
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x38003800u));
+      if constexpr (LM == 2) asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x38003800u), "r"(sGb[4 * (gi >> 1) + q]));
+      else asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x38003800u));
       asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
       asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(g16[gi]) : "r"(t), "r"(0x38003800u));
     }
@@ -854,33 +963,36 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     fenceF(accA);
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
-    // 4) Residual into sP AND keep rounded bf16 pair_new directly in ax[KS][4] for LN_gin
+    // 4) Residual into sP via ldmatrix/stmatrix x4 AND keep rounded bf16 pair_new directly in ax[KS][4] for LN_gin
     uint32_t ax[KS][4];
     float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {
       const int nb0 = 2 * ks, nb1 = nb0 + 1;
-      const uint32_t off0 = (uint32_t)(nb0 >> 3) * 8192u + swz(rl, (uint32_t)((nb0 & 7) * 16)) + 4u * q;
-      const uint32_t off1 = (uint32_t)(nb1 >> 3) * 8192u + swz(rl, (uint32_t)((nb1 & 7) * 16)) + 4u * q;
-      uint32_t* p0a = reinterpret_cast<uint32_t*>(sP + off0); uint32_t* p0b = p0a + 256;
-      uint32_t* p1a = reinterpret_cast<uint32_t*>(sP + off1); uint32_t* p1b = p1a + 256;
-      const uint32_t x0a = *p0a, x0b = *p0b, x1a = *p1a, x1b = *p1b;
+      const uint32_t mm = (uint32_t)lane >> 3, nbm = 2u * ks + (mm >> 1), row = 16u * wiw + 8u * (mm & 1u) + (lane & 7u);
+      const uint32_t addr = su(sP) + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4);
+      uint32_t x0a, x0b, x1a, x1b;
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(x0a), "=r"(x0b), "=r"(x1a), "=r"(x1b) : "r"(addr) : "memory");
       const float2 g0a = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb0]));
       const float2 g0b = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb0 + 1]));
       const float2 g1a = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb1]));
       const float2 g1b = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb1 + 1]));
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
-      const uint32_t n0 = packB(fmaf(accA[4 * nb0], g0a.x, bflo(x0a)), fmaf(accA[4 * nb0 + 1], g0a.y, bfhi(x0a)));
-      const uint32_t n1 = packB(fmaf(accA[4 * nb0 + 2], g0b.x, bflo(x0b)), fmaf(accA[4 * nb0 + 3], g0b.y, bfhi(x0b)));
-      const uint32_t n2 = packB(fmaf(accA[4 * nb1], g1a.x, bflo(x1a)), fmaf(accA[4 * nb1 + 1], g1a.y, bfhi(x1a)));
-      const uint32_t n3 = packB(fmaf(accA[4 * nb1 + 2], g1b.x, bflo(x1b)), fmaf(accA[4 * nb1 + 3], g1b.y, bfhi(x1b)));
+      float2 o0 = make_float2(0.f, 0.f), o1 = o0;
+      if constexpr (LM == 2) { o0 = *reinterpret_cast<const float2*>(sOb + 8 * nb0 + 2 * q); o1 = *reinterpret_cast<const float2*>(sOb + 8 * nb1 + 2 * q); }
+      const uint32_t n0 = packB(fmaf(accA[4 * nb0] + o0.x, g0a.x, bflo(x0a)), fmaf(accA[4 * nb0 + 1] + o0.y, g0a.y, bfhi(x0a)));
+      const uint32_t n1 = packB(fmaf(accA[4 * nb0 + 2] + o0.x, g0b.x, bflo(x0b)), fmaf(accA[4 * nb0 + 3] + o0.y, g0b.y, bfhi(x0b)));
+      const uint32_t n2 = packB(fmaf(accA[4 * nb1] + o1.x, g1a.x, bflo(x1a)), fmaf(accA[4 * nb1 + 1] + o1.y, g1a.y, bfhi(x1a)));
+      const uint32_t n3 = packB(fmaf(accA[4 * nb1 + 2] + o1.x, g1b.x, bflo(x1b)), fmaf(accA[4 * nb1 + 3] + o1.y, g1b.y, bfhi(x1b)));
 #else
       const uint32_t n0 = packB(bflo(x0a) + accA[4 * nb0] * sg(g0a.x), bfhi(x0a) + accA[4 * nb0 + 1] * sg(g0a.y));
       const uint32_t n1 = packB(bflo(x0b) + accA[4 * nb0 + 2] * sg(g0b.x), bfhi(x0b) + accA[4 * nb0 + 3] * sg(g0b.y));
       const uint32_t n2 = packB(bflo(x1a) + accA[4 * nb1] * sg(g1a.x), bfhi(x1a) + accA[4 * nb1 + 1] * sg(g1a.y));
       const uint32_t n3 = packB(bflo(x1b) + accA[4 * nb1 + 2] * sg(g1b.x), bfhi(x1b) + accA[4 * nb1 + 3] * sg(g1b.y));
 #endif
-      *p0a = n0; *p0b = n1; *p1a = n2; *p1b = n3;
+      asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                   :: "r"(addr), "r"(n0), "r"(n1), "r"(n2), "r"(n3) : "memory");
       ax[ks][0] = n0; ax[ks][1] = n1; ax[ks][2] = n2; ax[ks][3] = n3;
       const float a0 = bflo(n0), a1 = bfhi(n0), a2 = bflo(n2), a3 = bfhi(n2);
       const float b0 = bflo(n1), b1 = bfhi(n1), b2 = bflo(n3), b3 = bfhi(n3);
@@ -991,10 +1103,16 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         return;
       }
 #pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-        *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = packH(acc[4 * nb], acc[4 * nb + 1]);
-        *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(acc[4 * nb + 2], acc[4 * nb + 3]);
+      for (int np = 0; np < 8; ++np) {
+        const int nb0 = 2 * np, nb1 = nb0 + 1;
+        const uint32_t mm = (uint32_t)lane >> 3, nbm = 2u * np + (mm >> 1), row = 16u * wiw + 8u * (mm & 1u) + (lane & 7u);
+        const uint32_t addr = su(Ys) + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4);
+        const uint32_t r0 = packH(acc[4 * nb0], acc[4 * nb0 + 1]);
+        const uint32_t r1 = packH(acc[4 * nb0 + 2], acc[4 * nb0 + 3]);
+        const uint32_t r2 = packH(acc[4 * nb1], acc[4 * nb1 + 1]);
+        const uint32_t r3 = packH(acc[4 * nb1 + 2], acc[4 * nb1 + 3]);
+        asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                     :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
@@ -1082,9 +1200,17 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
                     { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mpE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                      { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mwo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
+  // AF3_TOUTGIN_LM: 0 two-pass LN (bit-exact fallback), 2 one-pass LN + folded scale/offset (default)
+#if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
+  static const int lm = getenv("AF3_TOUTGIN_LM") ? atoi(getenv("AF3_TOUTGIN_LM")) : 2;
+#else
+  constexpr int lm = 0;
+#endif
+  Folded fo{ nullptr, nullptr }, fg{ nullptr, nullptr };
+  if (lm == 2) { fo = foldLn(Wout, gc, bc, nullptr); fg = foldLn(Wg, gi, bi, nullptr); }
+  p.mwo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, lm == 2 ? fo.w : ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
+  p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, lm == 2 ? fg.w : ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(FUSE_GIN.Wq, C, gin90::NQ), { (uint64_t)C, (uint64_t)gin90::NQ, 1 },
                        { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1100,7 +1226,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     p.mo8E = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { (uint64_t)gin90::NQ * 2, (uint64_t)L, (uint64_t)L },
                         { (uint64_t)gin90::NQ * 2, (uint64_t)L * gin90::NQ * 2 }, { 128, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   }
-  p.gc = gc; p.bc = bc; p.gi = gi; p.bi = bi; p.g_gin = FUSE_GIN.g_gin; p.b_gin = FUSE_GIN.b_gin;
+  p.gc = gc; p.bc = lm == 2 ? fo.bias : bc; p.gi = gi; p.bi = lm == 2 ? fg.bias : bi; p.g_gin = FUSE_GIN.g_gin; p.b_gin = FUSE_GIN.b_gin;
   p.bias = FUSE_GIN.bias; p.L = L; p.Lp = Lp;
   p.bodyCols = useEdge ? (L / 64) : ((L + 63) / 64);
   p.bodyTiles = L * p.bodyCols;
@@ -1112,12 +1238,16 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);
   if (FUSE_GIN.k8 && FUSE_GIN.q8) {
     static LF_TLS bool attr8 = false;
-    if (!attr8) { smemAttrNamed((toutGin90K<true, true>), (size_t)LayTG::SMEM, "tout90::toutGin90K8"); attr8 = true; }
-    trunkPdlLaunch<1>(toutGin90K<true, true>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+    if (!attr8) { smemAttrNamed((toutGin90K<true, true, 0>), (size_t)LayTG::SMEM, "tout90::toutGin90K8");
+                  smemAttrNamed((toutGin90K<true, true, 2>), (size_t)LayTG::SMEM, "tout90::toutGin90K8"); attr8 = true; }
+    if (lm == 2) trunkPdlLaunch<1>(toutGin90K<true, true, 2>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+    else         trunkPdlLaunch<1>(toutGin90K<true, true, 0>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
   } else {
     static LF_TLS bool attr16 = false;
-    if (!attr16) { smemAttrNamed((toutGin90K<false, false>), (size_t)LayTG::SMEM, "tout90::toutGin90K16"); attr16 = true; }
-    trunkPdlLaunch<1>(toutGin90K<false, false>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+    if (!attr16) { smemAttrNamed((toutGin90K<false, false, 0>), (size_t)LayTG::SMEM, "tout90::toutGin90K16");
+                   smemAttrNamed((toutGin90K<false, false, 2>), (size_t)LayTG::SMEM, "tout90::toutGin90K16"); attr16 = true; }
+    if (lm == 2) trunkPdlLaunch<1>(toutGin90K<false, false, 2>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+    else         trunkPdlLaunch<1>(toutGin90K<false, false, 0>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
   }
   FUSE_GIN.done = true;
   return true;
@@ -1142,8 +1272,9 @@ struct LayTT16 {
   static constexpr int SP_O    = 32768;        // 32,768 (WG0: 32K..48K, WG1: 48K..64K)
   static constexpr int WO_O    = 65536;        // 32,768 (resident)
   static constexpr int WIN_O   = 98304;        // 131,072 (resident interleaved [512][128])
-  static constexpr int BAR_O   = 229376;       // barriers
-  static constexpr int SMEM    = 229504;       // <= 232,448
+  static constexpr int BAR_O   = 229376;       // barriers (7 * 8 = 56 B, padded to 64 B)
+  static constexpr int AF_O    = BAR_O + 64;   // 229,440: sOb (512) + sGb (256) + sGin (512) + sBin (512) = 1,792 B
+  static constexpr int SMEM    = AF_O + 1792;  // 231,232 <= 232,448
   static constexpr int NTHR    = R * 128;
 };
 static_assert(LayTT16::SMEM <= 232448, "toutgTin90K16 shared memory");
@@ -1156,7 +1287,7 @@ struct ParamsTT16 {
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles;
 };
 
-template <bool EDGE>
+template <bool EDGE, bool FOLD = false>
 __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ ParamsTT16 p) {
 #if LF_GIN90
   using namespace tr90;
@@ -1170,7 +1301,17 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
   uint64_t* wBarG    = fullProd + R;
   uint64_t* wBarO    = wBarG + 1;
   uint64_t* wBarIn   = wBarO + 1;
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
+  float* sOb   = reinterpret_cast<float*>(smem + LayTT16::AF_O);
+  uint32_t* sGb = reinterpret_cast<uint32_t*>(smem + LayTT16::AF_O + 512);
+  float* sGin  = reinterpret_cast<float*>(smem + LayTT16::AF_O + 768);
+  float* sBin  = sGin + tout90::C;
+  if (tid < tout90::C) {
+    sGin[tid] = p.g_in[tid]; sBin[tid] = p.b_in[tid];
+    if constexpr (FOLD) sOb[tid] = p.bc[tid];
+  } else if constexpr (FOLD) {
+    if (tid < tout90::C + 64) { const int c = 2 * (tid - tout90::C); sGb[c / 2] = packH(0.5f * p.bi[c], 0.5f * p.bi[c + 1]); }
+  }
   if (tid == 0) {
     for (int s = 0; s < R; ++s) { barInit(fullP + s, 1); barInit(fullProd + s, 1); }
     barInit(wBarG, 1); barInit(wBarO, 1); barInit(wBarIn, 1);
@@ -1307,16 +1448,27 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
         const float rA = rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + 1e-5f);
         const float rB = rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + 1e-5f);
         const float mArA = -mA * rA, mBrB = -mB * rB;
+        if constexpr (FOLD) {
 #pragma unroll
-        for (int ks = 0; ks < KS; ++ks) {
-          const int k0 = 16 * ks + 2 * q;
-          const float2 g0 = __ldg(reinterpret_cast<const float2*>(p.gi + k0)), c0 = __ldg(reinterpret_cast<const float2*>(p.bi + k0));
-          const float2 g1 = __ldg(reinterpret_cast<const float2*>(p.gi + k0 + 8)), c1 = __ldg(reinterpret_cast<const float2*>(p.bi + k0 + 8));
-          af[ks][0] = packH(fmaf(fmaf(bflo(af[ks][0]), rA, mArA), g0.x, c0.x), fmaf(fmaf(bfhi(af[ks][0]), rA, mArA), g0.y, c0.y));
-          af[ks][1] = packH(fmaf(fmaf(bflo(af[ks][1]), rB, mBrB), g0.x, c0.x), fmaf(fmaf(bfhi(af[ks][1]), rB, mBrB), g0.y, c0.y));
-          af[ks][2] = packH(fmaf(fmaf(bflo(af[ks][2]), rA, mArA), g1.x, c1.x), fmaf(fmaf(bfhi(af[ks][2]), rA, mArA), g1.y, c1.y));
-          af[ks][3] = packH(fmaf(fmaf(bflo(af[ks][3]), rB, mBrB), g1.x, c1.x), fmaf(fmaf(bfhi(af[ks][3]), rB, mBrB), g1.y, c1.y));
-          fenceR4(af[ks]);
+          for (int ks = 0; ks < KS; ++ks) {
+            af[ks][0] = packH(fmaf(bflo(af[ks][0]), rA, mArA), fmaf(bfhi(af[ks][0]), rA, mArA));
+            af[ks][1] = packH(fmaf(bflo(af[ks][1]), rB, mBrB), fmaf(bfhi(af[ks][1]), rB, mBrB));
+            af[ks][2] = packH(fmaf(bflo(af[ks][2]), rA, mArA), fmaf(bfhi(af[ks][2]), rA, mArA));
+            af[ks][3] = packH(fmaf(bflo(af[ks][3]), rB, mBrB), fmaf(bfhi(af[ks][3]), rB, mBrB));
+            fenceR4(af[ks]);
+          }
+        } else {
+#pragma unroll
+          for (int ks = 0; ks < KS; ++ks) {
+            const int k0 = 16 * ks + 2 * q;
+            const float2 g0 = __ldg(reinterpret_cast<const float2*>(p.gi + k0)), c0 = __ldg(reinterpret_cast<const float2*>(p.bi + k0));
+            const float2 g1 = __ldg(reinterpret_cast<const float2*>(p.gi + k0 + 8)), c1 = __ldg(reinterpret_cast<const float2*>(p.bi + k0 + 8));
+            af[ks][0] = packH(fmaf(fmaf(bflo(af[ks][0]), rA, mArA), g0.x, c0.x), fmaf(fmaf(bfhi(af[ks][0]), rA, mArA), g0.y, c0.y));
+            af[ks][1] = packH(fmaf(fmaf(bflo(af[ks][1]), rB, mBrB), g0.x, c0.x), fmaf(fmaf(bfhi(af[ks][1]), rB, mBrB), g0.y, c0.y));
+            af[ks][2] = packH(fmaf(fmaf(bflo(af[ks][2]), rA, mArA), g1.x, c1.x), fmaf(fmaf(bfhi(af[ks][2]), rA, mArA), g1.y, c1.y));
+            af[ks][3] = packH(fmaf(fmaf(bflo(af[ks][3]), rB, mBrB), g1.x, c1.x), fmaf(fmaf(bfhi(af[ks][3]), rB, mBrB), g1.y, c1.y));
+            fenceR4(af[ks]);
+          }
         }
 #else
 #pragma unroll
@@ -1409,16 +1561,27 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
       const float rA = rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + 1e-5f);
       const float rB = rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + 1e-5f);
       const float mArA = -mA * rA, mBrB = -mB * rB;
+      if constexpr (FOLD) {
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        const int k0 = 16 * ks + 2 * q;
-        const float2 g0 = __ldg(reinterpret_cast<const float2*>(p.gc + k0)), c0 = __ldg(reinterpret_cast<const float2*>(p.bc + k0));
-        const float2 g1 = __ldg(reinterpret_cast<const float2*>(p.gc + k0 + 8)), c1 = __ldg(reinterpret_cast<const float2*>(p.bc + k0 + 8));
-        fa[ks][0] = packH(fmaf(fmaf(bflo(fa[ks][0]), rA, mArA), g0.x, c0.x), fmaf(fmaf(bfhi(fa[ks][0]), rA, mArA), g0.y, c0.y));
-        fa[ks][1] = packH(fmaf(fmaf(bflo(fa[ks][1]), rB, mBrB), g0.x, c0.x), fmaf(fmaf(bfhi(fa[ks][1]), rB, mBrB), g0.y, c0.y));
-        fa[ks][2] = packH(fmaf(fmaf(bflo(fa[ks][2]), rA, mArA), g1.x, c1.x), fmaf(fmaf(bfhi(fa[ks][2]), rA, mArA), g1.y, c1.y));
-        fa[ks][3] = packH(fmaf(fmaf(bflo(fa[ks][3]), rB, mBrB), g1.x, c1.x), fmaf(fmaf(bfhi(fa[ks][3]), rB, mBrB), g1.y, c1.y));
-        fenceR4(fa[ks]);
+        for (int ks = 0; ks < KS; ++ks) {
+          fa[ks][0] = packH(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
+          fa[ks][1] = packH(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
+          fa[ks][2] = packH(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
+          fa[ks][3] = packH(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+          fenceR4(fa[ks]);
+        }
+      } else {
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+          const int k0 = 16 * ks + 2 * q;
+          const float2 g0 = __ldg(reinterpret_cast<const float2*>(p.gc + k0)), c0 = __ldg(reinterpret_cast<const float2*>(p.bc + k0));
+          const float2 g1 = __ldg(reinterpret_cast<const float2*>(p.gc + k0 + 8)), c1 = __ldg(reinterpret_cast<const float2*>(p.bc + k0 + 8));
+          fa[ks][0] = packH(fmaf(fmaf(bflo(fa[ks][0]), rA, mArA), g0.x, c0.x), fmaf(fmaf(bfhi(fa[ks][0]), rA, mArA), g0.y, c0.y));
+          fa[ks][1] = packH(fmaf(fmaf(bflo(fa[ks][1]), rB, mBrB), g0.x, c0.x), fmaf(fmaf(bfhi(fa[ks][1]), rB, mBrB), g0.y, c0.y));
+          fa[ks][2] = packH(fmaf(fmaf(bflo(fa[ks][2]), rA, mArA), g1.x, c1.x), fmaf(fmaf(bfhi(fa[ks][2]), rA, mArA), g1.y, c1.y));
+          fa[ks][3] = packH(fmaf(fmaf(bflo(fa[ks][3]), rB, mBrB), g1.x, c1.x), fmaf(fmaf(bfhi(fa[ks][3]), rB, mBrB), g1.y, c1.y));
+          fenceR4(fa[ks]);
+        }
       }
 #else
 #pragma unroll
@@ -1461,7 +1624,8 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
 #pragma unroll
     for (int gi = 0; gi < 32; ++gi) {
       uint32_t h, t;
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x38003800u));
+      if constexpr (FOLD) asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x38003800u), "r"(sGb[4 * (gi >> 1) + q]));
+      else asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x38003800u));
       asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
       asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(g16[gi]) : "r"(t), "r"(0x38003800u));
     }
@@ -1475,27 +1639,30 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {
       const int nb0 = 2 * ks, nb1 = nb0 + 1;
-      const uint32_t off0 = (uint32_t)(nb0 >> 3) * 8192u + swz(rl, (uint32_t)((nb0 & 7) * 16)) + 4u * q;
-      const uint32_t off1 = (uint32_t)(nb1 >> 3) * 8192u + swz(rl, (uint32_t)((nb1 & 7) * 16)) + 4u * q;
-      uint32_t* p0a = reinterpret_cast<uint32_t*>(sP + off0); uint32_t* p0b = p0a + 256;
-      uint32_t* p1a = reinterpret_cast<uint32_t*>(sP + off1); uint32_t* p1b = p1a + 256;
-      const uint32_t x0a = *p0a, x0b = *p0b, x1a = *p1a, x1b = *p1b;
+      const uint32_t mm = (uint32_t)lane >> 3, nbm = 2u * ks + (mm >> 1), row = 16u * wiw + 8u * (mm & 1u) + (lane & 7u);
+      const uint32_t addr = sPu + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4);
+      uint32_t x0a, x0b, x1a, x1b;
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(x0a), "=r"(x0b), "=r"(x1a), "=r"(x1b) : "r"(addr) : "memory");
       const float2 g0a = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb0]));
       const float2 g0b = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb0 + 1]));
       const float2 g1a = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb1]));
       const float2 g1b = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb1 + 1]));
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
-      const uint32_t n0 = packB(fmaf(accA[4 * nb0], g0a.x, bflo(x0a)), fmaf(accA[4 * nb0 + 1], g0a.y, bfhi(x0a)));
-      const uint32_t n1 = packB(fmaf(accA[4 * nb0 + 2], g0b.x, bflo(x0b)), fmaf(accA[4 * nb0 + 3], g0b.y, bfhi(x0b)));
-      const uint32_t n2 = packB(fmaf(accA[4 * nb1], g1a.x, bflo(x1a)), fmaf(accA[4 * nb1 + 1], g1a.y, bfhi(x1a)));
-      const uint32_t n3 = packB(fmaf(accA[4 * nb1 + 2], g1b.x, bflo(x1b)), fmaf(accA[4 * nb1 + 3], g1b.y, bfhi(x1b)));
+      float2 o0 = make_float2(0.f, 0.f), o1 = o0;
+      if constexpr (FOLD) { o0 = *reinterpret_cast<const float2*>(sOb + 8 * nb0 + 2 * q); o1 = *reinterpret_cast<const float2*>(sOb + 8 * nb1 + 2 * q); }
+      const uint32_t n0 = packB(fmaf(accA[4 * nb0] + o0.x, g0a.x, bflo(x0a)), fmaf(accA[4 * nb0 + 1] + o0.y, g0a.y, bfhi(x0a)));
+      const uint32_t n1 = packB(fmaf(accA[4 * nb0 + 2] + o0.x, g0b.x, bflo(x0b)), fmaf(accA[4 * nb0 + 3] + o0.y, g0b.y, bfhi(x0b)));
+      const uint32_t n2 = packB(fmaf(accA[4 * nb1] + o1.x, g1a.x, bflo(x1a)), fmaf(accA[4 * nb1 + 1] + o1.y, g1a.y, bfhi(x1a)));
+      const uint32_t n3 = packB(fmaf(accA[4 * nb1 + 2] + o1.x, g1b.x, bflo(x1b)), fmaf(accA[4 * nb1 + 3] + o1.y, g1b.y, bfhi(x1b)));
 #else
       const uint32_t n0 = packB(bflo(x0a) + accA[4 * nb0] * sg(g0a.x), bfhi(x0a) + accA[4 * nb0 + 1] * sg(g0a.y));
       const uint32_t n1 = packB(bflo(x0b) + accA[4 * nb0 + 2] * sg(g0b.x), bfhi(x0b) + accA[4 * nb0 + 3] * sg(g0b.y));
       const uint32_t n2 = packB(bflo(x1a) + accA[4 * nb1] * sg(g1a.x), bfhi(x1a) + accA[4 * nb1 + 1] * sg(g1a.y));
       const uint32_t n3 = packB(bflo(x1b) + accA[4 * nb1 + 2] * sg(g1b.x), bfhi(x1b) + accA[4 * nb1 + 3] * sg(g1b.y));
 #endif
-      *p0a = n0; *p0b = n1; *p1a = n2; *p1b = n3;
+      asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                   :: "r"(addr), "r"(n0), "r"(n1), "r"(n2), "r"(n3) : "memory");
       fa[ks][0] = n0; fa[ks][1] = n1; fa[ks][2] = n2; fa[ks][3] = n3;
       const float a0 = bflo(n0), a1 = bfhi(n0), a2 = bflo(n2), a3 = bfhi(n2);
       const float b0 = bflo(n1), b1 = bfhi(n1), b2 = bflo(n3), b3 = bfhi(n3);
@@ -1526,8 +1693,8 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {
       const int k0 = 16 * ks + 2 * q;
-      const float2 g0 = __ldg(reinterpret_cast<const float2*>(p.g_in + k0)), c0 = __ldg(reinterpret_cast<const float2*>(p.b_in + k0));
-      const float2 g1 = __ldg(reinterpret_cast<const float2*>(p.g_in + k0 + 8)), c1 = __ldg(reinterpret_cast<const float2*>(p.b_in + k0 + 8));
+      const float2 g0 = *reinterpret_cast<const float2*>(sGin + k0), c0 = *reinterpret_cast<const float2*>(sBin + k0);
+      const float2 g1 = *reinterpret_cast<const float2*>(sGin + k0 + 8), c1 = *reinterpret_cast<const float2*>(sBin + k0 + 8);
       fa[ks][0] = packH(fmaf(fmaf(bflo(fa[ks][0]), rA, mArA), g0.x, c0.x), fmaf(fmaf(bfhi(fa[ks][0]), rA, mArA), g0.y, c0.y));
       fa[ks][1] = packH(fmaf(fmaf(bflo(fa[ks][1]), rB, mBrB), g0.x, c0.x), fmaf(fmaf(bfhi(fa[ks][1]), rB, mBrB), g0.y, c0.y));
       fa[ks][2] = packH(fmaf(fmaf(bflo(fa[ks][2]), rA, mArA), g1.x, c1.x), fmaf(fmaf(bfhi(fa[ks][2]), rA, mArA), g1.y, c1.y));
@@ -1549,8 +1716,8 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {
       const int k0 = 16 * ks + 2 * q;
-      const float2 g0 = __ldg(reinterpret_cast<const float2*>(p.g_in + k0)), c0 = __ldg(reinterpret_cast<const float2*>(p.b_in + k0));
-      const float2 g1 = __ldg(reinterpret_cast<const float2*>(p.g_in + k0 + 8)), c1 = __ldg(reinterpret_cast<const float2*>(p.b_in + k0 + 8));
+      const float2 g0 = *reinterpret_cast<const float2*>(sGin + k0), c0 = *reinterpret_cast<const float2*>(sBin + k0);
+      const float2 g1 = *reinterpret_cast<const float2*>(sGin + k0 + 8), c1 = *reinterpret_cast<const float2*>(sBin + k0 + 8);
       fa[ks][0] = packH(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, c0.y));
       fa[ks][1] = packH(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, c0.y));
       fa[ks][2] = packH(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, c1.y));
@@ -1590,7 +1757,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
         uint32_t pA[4], pB[4];
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
-          const int nb = n4 + m;
+          const int nb = n4 + m, nbb = nb ^ 1;
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
           auto gate2 = [](float p0, float p1, float g0, float g1, uint32_t hm) {
             uint32_t t, r;
@@ -1599,17 +1766,19 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
             asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(r) : "r"(packB(p0, p1)), "r"(t));
             return r;
           };
-          pA[m] = (mkA != 0.f) ? gate2(acc[4 * nb], acc[4 * nb + 1], gates[4 * nb], gates[4 * nb + 1], hmA) : 0u;
-          pB[m] = (mkB != 0.f) ? gate2(acc[4 * nb + 2], acc[4 * nb + 3], gates[4 * nb + 2], gates[4 * nb + 3], hmB) : 0u;
+          pA[m] = (mkA != 0.f) ? gate2(acc[4 * nb], acc[4 * nbb + 1], gates[4 * nb], gates[4 * nbb + 1], hmA) : 0u;
+          pB[m] = (mkB != 0.f) ? gate2(acc[4 * nb + 2], acc[4 * nbb + 3], gates[4 * nb + 2], gates[4 * nbb + 3], hmB) : 0u;
 #else
-          pA[m] = (mkA != 0.f) ? packB(acc[4 * nb] * sg(gates[4 * nb]) * mkA, acc[4 * nb + 1] * sg(gates[4 * nb + 1]) * mkA) : 0u;
-          pB[m] = (mkB != 0.f) ? packB(acc[4 * nb + 2] * sg(gates[4 * nb + 2]) * mkB, acc[4 * nb + 3] * sg(gates[4 * nb + 3]) * mkB) : 0u;
+          pA[m] = (mkA != 0.f) ? packB(acc[4 * nb] * sg(gates[4 * nb]) * mkA, acc[4 * nbb + 1] * sg(gates[4 * nbb + 1]) * mkA) : 0u;
+          pB[m] = (mkB != 0.f) ? packB(acc[4 * nb + 2] * sg(gates[4 * nb + 2]) * mkB, acc[4 * nbb + 3] * sg(gates[4 * nbb + 3]) * mkB) : 0u;
 #endif
         }
-        const uint32_t ch = 4u * (uint32_t)(off + n4 + (lane >> 3)) + mch;
-        const uint32_t at = sYu + ((mrow & 1) ? 8192u : 0u) + ch * 128u + 32u * wiw;
-        asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(at), "r"(pA[0]), "r"(pA[1]), "r"(pA[2]), "r"(pA[3]) : "memory");
-        asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(at + 16u), "r"(pB[0]), "r"(pB[1]), "r"(pB[2]), "r"(pB[3]) : "memory");
+        const uint32_t chLoc = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
+        const uint32_t ch = 4u * (uint32_t)(off + n4) + chLoc;
+        const uint32_t rowBase = sYu + ((mrow & 1) ? 8192u : 0u) + ch * 128u;
+        const uint32_t colA = (2u * wiw) ^ (isEdge ? 0u : (chLoc & 7u));
+        asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(rowBase + 16u * colA), "r"(pA[0]), "r"(pA[1]), "r"(pA[2]), "r"(pA[3]) : "memory");
+        asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(rowBase + 16u * (colA ^ 1u)), "r"(pB[0]), "r"(pB[1]), "r"(pB[2]), "r"(pB[3]) : "memory");
       }
       if constexpr (doStore) {
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -1665,21 +1834,28 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   const uint64_t fast = C * 2, slow = fast * (uint64_t)L;
   p.mpE    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { slow, fast },
                         { 64, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mwo    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
+#if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
+  static const bool fold = !getenv("AF3_TOUT_FOLD") || atoi(getenv("AF3_TOUT_FOLD"));
+#else
+  constexpr bool fold = false;
+#endif
+  Folded fo{ nullptr, nullptr }, fg{ nullptr, nullptr };
+  if (fold) { fo = foldLn(Wout, gc, bc, nullptr); fg = foldLn(Wg, gi, bi, nullptr); }
+  p.mwo    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fold ? fo.w : ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                         { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mwg    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
+  p.mwg    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fold ? fg.w : ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                         { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mwin   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_TIN16.packedWin, { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                         { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ma     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.a16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
-                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mb     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.b16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
-                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.maE    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.a16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
                         { 16, 4, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   p.mbE    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.b16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
                         { 16, 4, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-  p.gc = gc; p.bc = bc; p.gi = gi; p.bi = bi; p.g_in = FUSE_TIN16.g_in; p.b_in = FUSE_TIN16.b_in; p.mask = FUSE_TIN16.mask;
+  p.gc = gc; p.bc = fold ? fo.bias : bc; p.gi = gi; p.bi = fold ? fg.bias : bi; p.g_in = FUSE_TIN16.g_in; p.b_in = FUSE_TIN16.b_in; p.mask = FUSE_TIN16.mask;
   p.prodPtr = reinterpret_cast<const uint8_t*>(prodT);
   p.a = reinterpret_cast<uint16_t*>(FUSE_TIN16.a16); p.b = reinterpret_cast<uint16_t*>(FUSE_TIN16.b16);
   p.L = L; p.Lp = Lp;
@@ -1691,12 +1867,16 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT16::R - 1) / LayTT16::R, sms);
   if (useEdge) {
     static LF_TLS bool attrE = false;
-    if (!attrE) { smemAttrNamed((toutgTin90K16<true>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E>"); attrE = true; }
-    trunkPdlLaunch<1>(toutgTin90K16<true>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+    if (!attrE) { smemAttrNamed((toutgTin90K16<true, false>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E>");
+                  smemAttrNamed((toutgTin90K16<true, true>),  (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E,F>"); attrE = true; }
+    if (fold) trunkPdlLaunch<1>(toutgTin90K16<true, true>,  dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+    else      trunkPdlLaunch<1>(toutgTin90K16<true, false>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
   } else {
     static LF_TLS bool attr = false;
-    if (!attr) { smemAttrNamed((toutgTin90K16<false>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16"); attr = true; }
-    trunkPdlLaunch<1>(toutgTin90K16<false>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+    if (!attr) { smemAttrNamed((toutgTin90K16<false, false>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16");
+                 smemAttrNamed((toutgTin90K16<false, true>),  (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<F>"); attr = true; }
+    if (fold) trunkPdlLaunch<1>(toutgTin90K16<false, true>,  dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+    else      trunkPdlLaunch<1>(toutgTin90K16<false, false>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
   }
   FUSE_TIN16.done = true;
   return true;

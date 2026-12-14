@@ -1136,10 +1136,18 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
 inline int trianglePlaneSize(int n) {
   int np8 = (n + 15) / 16 * 16;
   {
-    static const bool lp32 = !(getenv("AF3_LP32") && !atoi(getenv("AF3_LP32")));
+    // Bump odd multiples of 16 to 32 only where cuBLASLt runs (skip <=384 when tc8::contractK runs and 400..528 when tc8::contract528K runs).
+    // AF3_LP32=0: never bump; AF3_LP32=2: legacy bump including tc8 sizes.
+    static const int lp32 = getenv("AF3_LP32") ? atoi(getenv("AF3_LP32")) : 1;
+    static const bool tc8On = !(getenv("AF3_TC8") && !atoi(getenv("AF3_TC8")));
+    static const bool tc8_528On = tc8On && !(getenv("AF3_TC8_528") && !atoi(getenv("AF3_TC8_528")));
     static const int faster32[] = { 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
-    if (lp32 && fp8TriHopper())
-      for (int v : faster32) if (v == np8) { np8 += 16; break; }
+    if (lp32 && fp8TriHopper()) {
+      const bool handTc8 = (lp32 == 1) && ((tc8On && np8 >= 160 && np8 <= 384) || (tc8_528On && np8 > 384 && np8 <= 528));
+      if (!handTc8) {
+        for (int v : faster32) { if (v == np8) { np8 += 16; break; } }
+      }
+    }
   }
   return np8;
 }
