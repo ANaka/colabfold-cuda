@@ -227,6 +227,8 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     tma3(su(sWg), &p.mwg, wBar, 0, 0); tma3(su(sWg) + 16384, &p.mwg, wBar, 64, 0);
   }
   __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
   const int stride = (int)gridDim.x * R, first = (int)blockIdx.x + wg * (int)gridDim.x;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
   const bool issuer = wiw == 0 && lane == 0;
@@ -300,12 +302,9 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     }
     float acc[64];
 #pragma unroll
-    for (int e = 0; e < 64; ++e) acc[e] = 0.f;
-    fenceF(acc);
-#pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(af[ks]);
     wgFence();
-    mmaRS<0>(acc, af[0], wglo, wghi); mmaRS<32>(acc, af[1], wglo, wghi); mmaRS<64>(acc, af[2], wglo, wghi); mmaRS<96>(acc, af[3], wglo, wghi);
+    mmaRS0<0>(acc, af[0], wglo, wghi); mmaRS<32>(acc, af[1], wglo, wghi); mmaRS<64>(acc, af[2], wglo, wghi); mmaRS<96>(acc, af[3], wglo, wghi);
     mmaRS<16384>(acc, af[4], wglo, wghi); mmaRS<16384 + 32>(acc, af[5], wglo, wghi); mmaRS<16384 + 64>(acc, af[6], wglo, wghi); mmaRS<16384 + 96>(acc, af[7], wglo, wghi);
     wgCommit();
     // 2) while Wg WGMMA runs, load sProd and run LN_c(prod) into fa[8][4]
@@ -365,12 +364,9 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     }
     // 3) Wout WGMMA
 #pragma unroll
-    for (int e = 0; e < 64; ++e) acc[e] = 0.f;
-    fenceF(acc);
-#pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
     wgFence();
-    mmaRS<0>(acc, fa[0], wolo, wohi); mmaRS<32>(acc, fa[1], wolo, wohi); mmaRS<64>(acc, fa[2], wolo, wohi); mmaRS<96>(acc, fa[3], wolo, wohi);
+    mmaRS0<0>(acc, fa[0], wolo, wohi); mmaRS<32>(acc, fa[1], wolo, wohi); mmaRS<64>(acc, fa[2], wolo, wohi); mmaRS<96>(acc, fa[3], wolo, wohi);
     mmaRS<16384>(acc, fa[4], wolo, wohi); mmaRS<16384 + 32>(acc, fa[5], wolo, wohi); mmaRS<16384 + 64>(acc, fa[6], wolo, wohi); mmaRS<16384 + 96>(acc, fa[7], wolo, wohi);
     wgCommit();
     wgWait0();
@@ -405,7 +401,7 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
       }
     }
   }
-  if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+  if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
 
@@ -427,7 +423,7 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((toutg90K<R, NST>), (size_t)LY::SMEM, "tout90::toutg90K"); attr = true; }
-  toutg90K<R, NST><<<(unsigned)std::min(p.tiles, sms), LY::NTHR, LY::SMEM, STREAM>>>(p);
+  trunkPdlLaunch<1>(toutg90K<R, NST>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
   return true;
 }
 }  // namespace tout90

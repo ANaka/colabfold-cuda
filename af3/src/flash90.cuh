@@ -269,6 +269,8 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
     for (int i = tid; i < 512; i += L::THREADS) o[i] = 0x3C003C00u;
   }
   __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
   // the block's k-th work item: (query tile or pair, first row, head)
   const int NC = RB ? p.heads * QT : 1, cmb0 = RB ? (int)(blockIdx.x % NC) : 0, jj0 = RB ? (int)(blockIdx.x / NC) : 0;
   const int JJ0 = RB ? ((int)gridDim.x - cmb0 + NC - 1) / NC : 1;
@@ -818,7 +820,7 @@ inline void streamRows8(const Params& p, int sms) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
     ready = true;
   }
-  kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+  trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
 // Pair adjacent query tiles over two rows and give four rows to the singleton odd tile (H100A 0a86c84 / 782c29d).
 // Uses 132 blocks (104+28 / 108+24 / 112+20) on >=132-SM GPUs (AF3_FL_M132=0 for 112) and 112 blocks on 114-SM GPUs.
@@ -834,7 +836,7 @@ inline void mixedQueries(const Params& p, int sms) {
   }
   static const bool m132 = !(getenv("AF3_FL_M132") && !atoi(getenv("AF3_FL_M132")));
   const unsigned blocks = (sms >= 132 && m132) ? 132u : 112u;
-  kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+  trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
 template <bool E8>
 inline void oddQueries(const Params& p, int tiles, int sms) {
@@ -858,7 +860,7 @@ inline void longBias(const Params& p, int sms) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
     ready = true;
   }
-  kernel<<<(unsigned)sms, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+  trunkPdlLaunch<3>(kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
 // Four query tiles per round. Keep the keys and values from the first
 // round in shared memory and stream only the bias for later rounds (H100A 37ba35e).
@@ -873,7 +875,7 @@ inline void keepKV(const Params& p) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
     ready = true;
   }
-  kernel<<<(unsigned)(4 * p.rows), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+  trunkPdlLaunch<3>(kernel, dim3((unsigned)(4 * p.rows)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
 // The output projection owns the gate. Removing its shared memory
 // reservation from both query buffers makes room for a fourth stage (H100A 663f837).
@@ -887,7 +889,7 @@ inline void streamRows16(const Params& p, int sms) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
     ready = true;
   }
-  kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+  trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
@@ -973,7 +975,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
                     ready = true;
                   }
-                  kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+                  trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
                 };
                 if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
                 else launch(std::false_type{});

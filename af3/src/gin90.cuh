@@ -111,6 +111,8 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
     }
   }
   __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
   const uint32_t sXu = su(sX);
   const uint64_t dxa = desc(sXu + (uint32_t)(cw * 8192)), dw = desc(su(sW)), dwb = desc(su(sWb));
   const int l16 = lane & 15, half_ = lane >> 4;
@@ -290,7 +292,7 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
       storeBias();
     }
   }
-  if (wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+  if (wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
 
@@ -331,20 +333,20 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
         using LQ = Lay<2, 3, true, true>;
         static LF_TLS bool attrq = false;
         if (!attrq) { CK(cudaFuncSetAttribute((gin90K<2, 3, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LQ::SMEM)); attrq = true; }
-        gin90K<2, 3, true, true><<<(unsigned)std::min(p.tiles, sms), LQ::NTHR, LQ::SMEM, STREAM>>>(p);
+        trunkPdlLaunch<2>(gin90K<2, 3, true, true>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LQ::NTHR), (size_t)LQ::SMEM, p);
         return true;
       }
-      gin90K<2, 3, true><<<(unsigned)std::min(p.tiles, sms), L::NTHR, Lay<2, 3, true>::SMEM, STREAM>>>(p);
+      trunkPdlLaunch<2>(gin90K<2, 3, true>, dim3((unsigned)std::min(p.tiles, sms)), dim3(L::NTHR), (size_t)Lay<2, 3, true>::SMEM, p);
       return true;
     }
-    gin90K<2, 3><<<(unsigned)std::min(p.tiles, sms), L::NTHR, L::SMEM, STREAM>>>(p);
+    trunkPdlLaunch<2>(gin90K<2, 3>, dim3((unsigned)std::min(p.tiles, sms)), dim3(L::NTHR), (size_t)L::SMEM, p);
     return true;
   }
   using L = Lay<2, 4>;
   p.tiles = (int)((rows + L::BM - 1) / L::BM);
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute((gin90K<2, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::SMEM)); attr = true; }
-  gin90K<2, 4><<<(unsigned)std::min(p.tiles, sms), L::NTHR, L::SMEM, STREAM>>>(p);
+  trunkPdlLaunch<2>(gin90K<2, 4>, dim3((unsigned)std::min(p.tiles, sms)), dim3(L::NTHR), (size_t)L::SMEM, p);
   return true;
 }
 }  // namespace gin90
