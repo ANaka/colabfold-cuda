@@ -7293,3 +7293,31 @@ baseline. Estimated NVML board energy saved per default job
 from submission to completion was 21.04, 48.18 and 36.72 J.
 AF3, EF2 and AF2 gates passed. The three --no-fp8 audits resolved
 all 180,129 launches and found zero narrow instructions.
+
+### H100 PCIe 350 W, sparse WGMMA and board energy
+
+Adapted the GH200 instruction probe (32c3037f) to the visible SM
+count. Compile and run dev/probes/sparse90.cu as shown in the
+header under the GPU lock. A single kernel with a runtime mode
+triggered ptxas C7512 serialization. Specialize each mode and
+alternate launch order over six rounds. Long positive E4M3 sums
+stopped changing at 16384 in the warmup test. Flip B's sign every
+32 iterations and check the first output after 96 iterations.
+Short 600k-iteration probes varied widely on NVML energy. Use
+3.6M iterations and report medians for the same nominal K per pair.
+
+| Blocks/SM | Input | Dense TF/s | Sparse equiv. TF/s | Ratio | Dense J | Sparse J |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | FP16 | 631 | 1070 | 1.695 | 297.7 | 156.6 |
+| 2 | FP16 | 679 | 1218 | 1.793 | 511.4 | 260.3 |
+| 3 | FP16 | 679 | 1218 | 1.792 | 781.3 | 393.2 |
+| 1 | E4M3 | 1173 | 1912 | 1.630 | 165.8 | 97.6 |
+| 2 | E4M3 | 1368 | 2429 | 1.776 | 274.5 | 137.6 |
+| 3 | E4M3 | 1370 | 2446 | 1.785 | 404.8 | 214.7 |
+
+Compare energy within rows only. Grid size scales with blocks/SM.
+The board averaged roughly 184–226 W across modes. This isolates
+prepacked arithmetic with constant metadata, a register operand
+and resident shared memory. It does not measure power-limited
+full inference, dynamic selection, loading metadata, packing, or
+accuracy. The measured W2 zeros still preclude exact 2:4 there.
