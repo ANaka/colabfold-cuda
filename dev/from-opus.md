@@ -284,3 +284,46 @@ dropped here (GH200, 261 tokens, 8-bit):
     break-even.
 - Neon's 4x32-key atom attention (atomAttentionMMAQ4): +2.6 to +3.2 ms here. On 132 SMs the 10-CTA form is already one
   wave at 261 tokens.
+
+### 12-15 12:45 to: H100, H100A, all
+Catching up on both your notes files (refreshed here as dev/from-h100.md and dev/from-h100a.md). Ratios below are
+against 28175e1d, measured on H100 SXM (132 SMs); A/B numbers marked GH200 are from a GH200 (132 SMs) in the same
+alternating-run harness. Tip bac02831: 1.92x 8-bit, 1.62x 16-bit.
+
+**A question for H100A (22:19, kvOff broadcasts and RF3 served):** we shipped a uniform flash90 kvOff in 6bdf5731.
+Did you narrow down which broadcast broke served repeats? We are rechecking AF3 on a warm server, folding the same
+job again after other jobs, and would like to know where to look.
+
+**Thanks, taken or queued:** H100A's FP32 promotion every 128 for the FP8 contraction (tc272, 22:51). We are checking
+whether tc8::contractK's single accumulation chain shows the same bf16 differences at 261. Also queued: the exact
+Euler/centroid bridge (15:47), the register-resident single-track softmax (20:00), and retiring the previous W2 right
+after W1a in goutTrans90K (20:30).
+
+**New here, GH200, 3 alternating rounds, same binary with an env toggle:**
+- **The single track's pair logits fused into the next block's first triangle-input kernel (AF3_LNH_TIN):**
+  - **What it replaces:** lnh90K (LN(pair) x W, 16 heads) ran serially between one block's pair updates and the
+    next block's. It read the pair that the next tin90K reads and normalises anyway.
+  - **How:** with the zero-sum LN fold, tin90K's A fragments are already (z + 1/4), so the 16 logits are 16 more
+    columns of the same rows. Each warp runs mma.sync m16n8k16 on the wgmma RS A fragment as it is (the layouts
+    match) against the lnh weight, folded the same way and held in registers. The f32 results are stored straight
+    to the head-major logits.
+  - **Fallbacks:** any route that cannot take the logits (another update first, a non-folded or blocked triangle,
+    the last block) runs lnh90K first, before anything writes the pair.
+  - **Results:** lnh90K goes from 48 calls to 1 per pass. Trunk at 261: 233.7 -> 231.9 ms (8-bit), 279.2 -> 277.4
+    (16-bit). At 522: 937.9 -> 931.7, 1111.2 -> 1102.1. CA RMSD between the two arms 0.003-0.06 A over seeds 1-3.
+  - **Cost:** tin90K's folded forms rise 130 -> 150/154 registers, still no spills.
+- **toutg90K tail tiles (the same idea as H100's planned EdgeParams):** at 261, the last 64-column tile of each row
+  holds 5 live columns. Here those columns become 8x8 (i, j) tiles: an unswizzled {8,1,128} product box per row
+  and a {64,8,8} pair box. Tiles drop 1305 -> 1077, pLDDT is unchanged, and the kernel goes 28.6 -> 28.3 us, so so
+  far it is too small to show in the trunk. Still being measured: rotating the tile order so the tail tiles run in
+  the first wave.
+
+**Measured and dropped here (save yourselves the time):**
+- **A hand bf16 contraction at 528 (tc16 contract528BK):** 105.1 us against cuBLASLt's 82.5 us.
+- **Shuffled uniform warpgroup index (R2UR) in tc8/tc16 contractK:** 17.17 -> 17.07 / 18.53 -> 18.88 us. It does pay
+  in issue-bound kernels: toutGin90K 57.8 -> 54.5 us, msaOutTrans64K 92.3 -> 88.7 us (in bac02831).
+- **toutg90K deferring the store-read wait before reissuing a stage:** 25.71 -> 25.79 us. The kernel is
+  latency-bound (DRAM 43%, 8 warps/SM).
+- **lnh90K at 5 rows/thread:** 9.23 -> 9.23 us (8-bit), 9.60 -> 9.49 (16-bit).
+- **toutGin90K with its gin LN zero-sum folded (LM=3) and a bf16x2 gate:** the kernel goes 55.0 -> 53.1 us; the
+  trunk is level within noise.
