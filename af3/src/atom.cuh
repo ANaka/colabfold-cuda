@@ -590,6 +590,7 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   int s = blockIdx.x, h = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned su = (unsigned)s, subu = (unsigned)subsets, sample = su < subu ? 0u : su / subu, ss = su - sample * subu;
   PDL_WAIT();       // (a no-op launched the ordinary way)
+  // Keep PDL_TRIGGER() strictly AFTER PDL_WAIT(): downstream atomFfn90LnTK preloads p.act before its own PDL_WAIT().
   PDL_TRIGGER();
   const int Wd = heads * D, W2 = 2 * Wd;
   // every load issued before anything waits: K and V gathered asynchronously from kvAtomAll (XOR-swizzled at LD = 32
@@ -701,6 +702,208 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   }
 }
 
+// 1-wave Hopper form of atomAttentionMMA<32, 128> (AF3_ATOM_ATT1W=0/1):
+// Splits the 128 keys into two 64-key online-softmax halves (sv[8][4] = 32 regs vs 64 regs) and defers gate loads,
+// fitting <= 96 regs/thread -> 10 CTAs/SM (1 wave at 261 tok, 2 waves at 522 tok vs 2 / 3 waves at REG:128).
+// Also hoists step-invariant q2kMask/q2kIdx and initial pairLogits loads before PDL_WAIT(), and splits cp.async into
+// two 64-key commits so keys 64..127 transfer while Half 0 runs on tensor cores.
+template <int D, int KEYS>
+#if LF_REG_STAGES
+__global__ void __launch_bounds__(64, 4)
+#else
+__global__ void __launch_bounds__(64, 10)
+#endif
+atomAttentionMMA1W(const half* __restrict__ qg, const float* __restrict__ qBias,
+    const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
+    const float* __restrict__ qMask, const float* __restrict__ kMask,
+    const float* __restrict__ pairLogits, half* __restrict__ out, int queries, int heads, bool keyMasked, float scale, int subsets,
+    float outScale = 1.f) {
+  static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
+  constexpr int LD = 32, HALF_K = KEYS / 2;
+  __shared__ __align__(16) half Ks[KEYS * LD];
+  __shared__ __align__(16) half Vs[KEYS * LD];
+  const int s = blockIdx.x, h = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const unsigned su = (unsigned)s, subu = (unsigned)subsets, sample = su < subu ? 0u : su / subu, ss = su - sample * subu;
+  // Step-invariant index/mask and initial pair-logit loads hoisted before PDL_WAIT()
+  int kIdx[KEYS / 16];
+#pragma unroll
+  for (int i = 0; i < KEYS / 16; ++i) {
+    const int key = i * 16 + (threadIdx.x >> 2);
+    const size_t gk = (size_t)ss * KEYS + key;
+    kIdx[i] = (__ldg(q2kMask + gk) != 0.f) ? __ldg(q2kIdx + gk) : -1;
+  }
+  const float4* pl4 = reinterpret_cast<const float4*>(pairLogits) + (((size_t)ss * heads + h) * 32 + warp * 16) * 32 + lane;
+  float4 b4 = __ldg(pl4);
+  // Keep PDL_TRIGGER() strictly AFTER PDL_WAIT(): downstream atomFfn90LnTK preloads p.act before its own PDL_WAIT().
+  PDL_WAIT();
+  PDL_TRIGGER();
+  const int Wd = heads * D, W2 = 2 * Wd;
+  const int c = (threadIdx.x & 3) * 8;
+  const size_t sampOff = (size_t)sample * q1;
+#pragma unroll
+  for (int i = 0; i < HALF_K / 16; ++i) {
+    const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ ((key & 3) * 8);
+    const bool live = kIdx[i] >= 0;
+    const half* src = kvAtomAll + (live ? (size_t)kIdx[i] + sampOff : 0) * W2 + h * D + c;
+    cpAsync16(Ks + key * LD + cs, src, live);
+    cpAsync16(Vs + key * LD + cs, src + Wd, live);
+  }
+  cpCommit();
+#pragma unroll
+  for (int i = HALF_K / 16; i < KEYS / 16; ++i) {
+    const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ ((key & 3) * 8);
+    const bool live = kIdx[i] >= 0;
+    const half* src = kvAtomAll + (live ? (size_t)kIdx[i] + sampOff : 0) * W2 + h * D + c;
+    cpAsync16(Ks + key * LD + cs, src, live);
+    cpAsync16(Vs + key * LD + cs, src + Wd, live);
+  }
+  cpCommit();
+  const int q0 = warp * 16, r0 = q0 + g, r1 = r0 + 8;
+  const size_t i0 = (size_t)s * queries + r0, i1 = (size_t)s * queries + r1;
+  const float qs = scale * LOG2E;
+  auto q2 = [&](size_t i, int e, float2 qb) -> uint32_t {
+    float2 f = __half22float2(__ldg(reinterpret_cast<const half2*>(qg + i * W2 + h * D + e)));
+    return pack2((f.x + qb.x) * qs, (f.y + qb.y) * qs);
+  };
+  uint32_t qa[D / 16][4];
+#pragma unroll
+  for (int ks = 0; ks < D / 16; ++ks) {
+    const int e = ks * 16 + tig * 2;
+    const float2 qb0 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e)) : make_float2(0.f, 0.f);
+    const float2 qb1 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e + 8)) : make_float2(0.f, 0.f);
+    qa[ks][0] = q2(i0, e, qb0); qa[ks][1] = q2(i1, e, qb0); qa[ks][2] = q2(i0, e + 8, qb1); qa[ks][3] = q2(i1, e + 8, qb1);
+  }
+
+  float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
+  float o[D / 8][4] = {};
+
+  // ---- Half 0: keys 0..63 (while keys 64..127 cp.async is still in flight)
+  cpWait<1>();
+  __syncthreads();
+  {
+    float sv[HALF_K / 8][4];
+    uint32_t kb[4];
+#pragma unroll
+    for (int nt = 0; nt < HALF_K / 8; ++nt) {
+      ldsm4(kb, Ks + (nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+      sv[nt][0] = b4.x; sv[nt][1] = b4.y;
+      sv[nt][2] = b4.z; sv[nt][3] = b4.w;
+      b4 = __ldg(pl4 + (nt + 1) * 32);
+      mma16816(sv[nt], qa[0], kb[0], kb[1]);
+      mma16816(sv[nt], qa[1], kb[2], kb[3]);
+      m0 = fmaxf(m0, fmaxf(sv[nt][0], sv[nt][1]));
+      m1 = fmaxf(m1, fmaxf(sv[nt][2], sv[nt][3]));
+    }
+    m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 2));
+    m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 2));
+#pragma unroll
+    for (int t = 0; t < HALF_K / 16; ++t) {
+#pragma unroll
+      for (int s2 = 0; s2 < 2; ++s2) {
+        const int nt = 2 * t + s2;
+        sv[nt][0] = exp2f(sv[nt][0] - m0); sv[nt][1] = exp2f(sv[nt][1] - m0);
+        sv[nt][2] = exp2f(sv[nt][2] - m1); sv[nt][3] = exp2f(sv[nt][3] - m1);
+        l0 += sv[nt][0] + sv[nt][1]; l1 += sv[nt][2] + sv[nt][3];
+      }
+      const uint32_t p0 = pack2(sv[2 * t][0], sv[2 * t][1]), p1 = pack2(sv[2 * t][2], sv[2 * t][3]);
+      const uint32_t p2 = pack2(sv[2 * t + 1][0], sv[2 * t + 1][1]), p3 = pack2(sv[2 * t + 1][2], sv[2 * t + 1][3]);
+      uint32_t* pa = reinterpret_cast<uint32_t*>(sv[t]);
+      pa[0] = p0; pa[1] = p1; pa[2] = p2; pa[3] = p3;
+    }
+    uint32_t vb0[4], vb1[4];
+#pragma unroll
+    for (int t = 0; t < HALF_K / 16; ++t) {
+      ldsm4t(vb0, Vs + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
+      ldsm4t(vb1, Vs + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      const uint32_t* pa = reinterpret_cast<const uint32_t*>(sv[t]);
+      mma16816(o[0], pa, vb0[0], vb0[1]);
+      mma16816(o[1], pa, vb0[2], vb0[3]);
+      mma16816(o[2], pa, vb1[0], vb1[1]);
+      mma16816(o[3], pa, vb1[2], vb1[3]);
+    }
+  }
+
+  // ---- Half 1: keys 64..127 (online softmax merge)
+  cpWait<0>();
+  __syncthreads();
+  half2 ga[D / 8], gb[D / 8];
+  {
+    float sv[HALF_K / 8][4];
+    float m0_1 = -1e30f, m1_1 = -1e30f;
+    uint32_t kb[4];
+#pragma unroll
+    for (int nt = 0; nt < HALF_K / 8; ++nt) {
+      ldsm4(kb, Ks + (HALF_K + nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+      sv[nt][0] = b4.x; sv[nt][1] = b4.y;
+      sv[nt][2] = b4.z; sv[nt][3] = b4.w;
+      if (nt + 1 < HALF_K / 8) b4 = __ldg(pl4 + (HALF_K / 8 + nt + 1) * 32);
+      mma16816(sv[nt], qa[0], kb[0], kb[1]);
+      mma16816(sv[nt], qa[1], kb[2], kb[3]);
+      m0_1 = fmaxf(m0_1, fmaxf(sv[nt][0], sv[nt][1]));
+      m1_1 = fmaxf(m1_1, fmaxf(sv[nt][2], sv[nt][3]));
+    }
+    m0_1 = fmaxf(m0_1, __shfl_xor_sync(~0u, m0_1, 1)); m0_1 = fmaxf(m0_1, __shfl_xor_sync(~0u, m0_1, 2));
+    m1_1 = fmaxf(m1_1, __shfl_xor_sync(~0u, m1_1, 1)); m1_1 = fmaxf(m1_1, __shfl_xor_sync(~0u, m1_1, 2));
+    const float m0_new = fmaxf(m0, m0_1), m1_new = fmaxf(m1, m1_1);
+    const float alpha0 = exp2f(m0 - m0_new), alpha1 = exp2f(m1 - m1_new);
+    l0 *= alpha0; l1 *= alpha1;
+#pragma unroll
+    for (int et = 0; et < D / 8; ++et) {
+      o[et][0] *= alpha0; o[et][1] *= alpha0;
+      o[et][2] *= alpha1; o[et][3] *= alpha1;
+    }
+#pragma unroll
+    for (int t = 0; t < HALF_K / 16; ++t) {
+#pragma unroll
+      for (int s2 = 0; s2 < 2; ++s2) {
+        const int nt = 2 * t + s2;
+        sv[nt][0] = exp2f(sv[nt][0] - m0_new); sv[nt][1] = exp2f(sv[nt][1] - m0_new);
+        sv[nt][2] = exp2f(sv[nt][2] - m1_new); sv[nt][3] = exp2f(sv[nt][3] - m1_new);
+        l0 += sv[nt][0] + sv[nt][1]; l1 += sv[nt][2] + sv[nt][3];
+      }
+      const uint32_t p0 = pack2(sv[2 * t][0], sv[2 * t][1]), p1 = pack2(sv[2 * t][2], sv[2 * t][3]);
+      const uint32_t p2 = pack2(sv[2 * t + 1][0], sv[2 * t + 1][1]), p3 = pack2(sv[2 * t + 1][2], sv[2 * t + 1][3]);
+      uint32_t* pa = reinterpret_cast<uint32_t*>(sv[t]);
+      pa[0] = p0; pa[1] = p1; pa[2] = p2; pa[3] = p3;
+    }
+    // Issue gate loads here (qa is dead, sv shrunk to 16 regs) so they hide behind Half 1's P1*V1 MMAs
+#pragma unroll
+    for (int et = 0; et < D / 8; ++et) {
+      const int e = et * 8 + tig * 2;
+      ga[et] = __ldg(reinterpret_cast<const half2*>(qg + i0 * W2 + Wd + h * D + e));
+      gb[et] = __ldg(reinterpret_cast<const half2*>(qg + i1 * W2 + Wd + h * D + e));
+    }
+    uint32_t vb0[4], vb1[4];
+#pragma unroll
+    for (int t = 0; t < HALF_K / 16; ++t) {
+      ldsm4t(vb0, Vs + (HALF_K + t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
+      ldsm4t(vb1, Vs + (HALF_K + t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      const uint32_t* pa = reinterpret_cast<const uint32_t*>(sv[t]);
+      mma16816(o[0], pa, vb0[0], vb0[1]);
+      mma16816(o[1], pa, vb0[2], vb0[3]);
+      mma16816(o[2], pa, vb1[0], vb1[1]);
+      mma16816(o[3], pa, vb1[2], vb1[3]);
+    }
+  }
+  l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+  l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+  const float inv0 = fdividef(1.f, l0), inv1 = fdividef(1.f, l1);
+#pragma unroll
+  for (int et = 0; et < D / 8; ++et) {
+    const int e = et * 8 + tig * 2;
+    const float2 fa = __half22float2(ga[et]), fb = __half22float2(gb[et]);
+    half2 h0 = __floats2half2_rn((o[et][0] * inv0) * sigmH(fa.x), (o[et][1] * inv0) * sigmH(fa.y));
+    half2 h1 = __floats2half2_rn((o[et][2] * inv1) * sigmH(fb.x), (o[et][3] * inv1) * sigmH(fb.y));
+    if (outScale != 1.f) {
+      const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+      h0 = __floats2half2_rn(outScale * f0.x, outScale * f0.y);
+      h1 = __floats2half2_rn(outScale * f1.x, outScale * f1.y);
+    }
+    *reinterpret_cast<half2*>(out + i0 * Wd + h * D + e) = h0;
+    *reinterpret_cast<half2*>(out + i1 * Wd + h * D + e) = h1;
+  }
+}
+
 // rf3's q/k LayerNorm in an atom block: per atom row, q (with its bias, which the attention then
 // does not add again) and k each normalised over heads x dimension, scale and offset; a warp a row.
 // Keys are normalised per atom before the gather - the same arithmetic on every real key (a padded
@@ -760,7 +963,9 @@ template <class T>
 void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCache& bc, const AtomShape& sh,
                           int C, int heads, int D, const std::string& B, const float* prevGateAll = nullptr,
                           const float* prevMaskAll = nullptr, bool deferAdd = false, const float* postMaskAll = nullptr,
-                          const float* prevAttGateAll = nullptr, bool preNormed = false) {
+                          const float* prevAttGateAll = nullptr, bool preNormed = false,
+                          const float* foldMaskAll = nullptr, bool* didFold = nullptr) {
+  if (didFold) *didFold = false;
   size_t q1 = (size_t)sh.subsets * sh.queries;                  // one sample's query rows
   size_t qRows = q1 * NS;
   int Wd = heads * D;
@@ -779,7 +984,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   const float *prevGate = at(prevGateAll, r0 * C); const T *prevY = prevGate ? projected : nullptr;
   const float *prevAttGate = at(prevAttGateAll, r0 * C);
   const T *prevAtt = prevAttGate ? (hasTr2 ? scratch<T>("ab.attention", qRows * C) + r0 * C : scratch<T>("ab.gathered", qRows * Wd) + r0 * Wd) : nullptr;
-  const float *prevMask = at(prevMaskAll, r0), *postMask = at(postMaskAll, r0);
+  const float *prevMask = at(prevMaskAll, r0), *postMask = at(postMaskAll, r0), *foldMask = at(foldMaskAll, r0);
   const float* pairLogits = at(bc.pairLogits, (size_t)(part ? ATOM_S0 : 0) * heads * sh.queries * sh.keys);
   const float *qMask = at(st.qMask, r0), *kMask = at(st.kMask, k0);
   // rf3's wiring: the transition reads the block's INPUT, both terms added to act
@@ -851,10 +1056,12 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     {
       // (Hopper: launched dependent on atomQkv90LnTK, so its blocks are resident when the projection drains; AF3_ATOM_PDL=0)
       static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
-      if (pdl && fusedQkv) pdlLaunch(atomAttentionMMA<32, 128>, grid, dim3(64), (size_t)0,
+      static const bool att1w = !(getenv("AF3_ATOM_ATT1W") && !atoi(getenv("AF3_ATOM_ATT1W")));
+      auto k = att1w ? atomAttentionMMA1W<32, 128> : atomAttentionMMA<32, 128>;
+      if (pdl && fusedQkv) pdlLaunch(k, grid, dim3(64), (size_t)0,
         (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
         qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
-      else atomAttentionMMA<32, 128><<<grid, 64, 0, STREAM>>>(
+      else k<<<grid, 64, 0, STREAM>>>(
         qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
         qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
     }
@@ -875,10 +1082,13 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   bool fusedFfn = false;
   if constexpr (std::is_same_v<T, half>) {
     static const bool upOn = !(getenv("AF3_AFFN90_UP") && !atoi(getenv("AF3_AFFN90_UP")));
+    static const bool foldOn = !(getenv("AF3_ATOM_FOLD") && !atoi(getenv("AF3_ATOM_FOLD")));
     if (!st.noResidual && (!up || upOn) && !part && Wd == 128 && affn90::useLn(C, I, R)) {
-      affn90::runLn(act, gathered, zg, ffwScale, ffwShift, deferAdd ? projected : nullptr,
+      const bool doFold = deferAdd && foldOn && didFold != nullptr && !up;
+      affn90::runLn(act, gathered, zg, ffwScale, ffwShift, (deferAdd && !doFold) ? projected : nullptr,
                     hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
-                    tg, postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up);
+                    tg, doFold ? foldMask : postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, doFold);
+      if (doFold) *didFold = true;
       fusedFfn = true;
     }
   }
@@ -908,9 +1118,10 @@ inline LF_TLS bool ATOM_HALF = false;        // the atom blocks' GEMMs in f16 (s
 inline void crossAttentionBlock(float* act, const AtomStep& st, const AtomBlockCache& bc, const AtomShape& sh,
                                 int C, int heads, int D, const std::string& B, const float* prevGate = nullptr,
                                 const float* prevMask = nullptr, bool deferAdd = false, const float* postMask = nullptr,
-                                const float* prevAttGate = nullptr, bool preNormed = false) {
-  if (ATOM_HALF) crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed);
-  else crossAttentionBlockT<float>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed);
+                                const float* prevAttGate = nullptr, bool preNormed = false,
+                                const float* foldMask = nullptr, bool* didFold = nullptr) {
+  if (ATOM_HALF) crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold);
+  else crossAttentionBlockT<float>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold);
 }
 
 // pair[q][k] = row[q] + col[k] + valid * (offsets W + dist / (1 + |d|^2) + Wvalid)
@@ -1627,13 +1838,18 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
       CK(cudaMemcpyAsync(act + k * q1 * C, o.qStart, q1 * C * 4, cudaMemcpyDeviceToDevice, STREAM));
   }
   AtomStep st{ gatherOf("batch.queriesToKeys"), o.qMask, o.kMask, o.keyMasked, o.noResidual };
+  bool prevFolded = false;
   for (size_t b = 0; b < o.blocks.size(); ++b) {
     bool last = b + 1 == o.blocks.size();
-    const float* prevGate = b > 0 ? o.blocks[b - 1].tg : nullptr;
+    const float* prevGate = (b > 0 && !prevFolded) ? o.blocks[b - 1].tg : nullptr;
     const float* prevAttGate = (b > 0 && o.noResidual) ? o.blocks[b - 1].zg : nullptr;
+    const float* prevMask = (b > 0 && !prevFolded && maskPerBlock) ? o.qMask : nullptr;
+    bool folded = false;
     crossAttentionBlock(act, st, o.blocks[b], sh, C, o.heads, o.D, E + ".blocks." + std::to_string(b),
-                        prevGate, maskPerBlock ? o.qMask : nullptr, !last, last ? o.qMask : nullptr,
-                        prevAttGate, b == 0 && preNorm0);
+                        prevGate, prevMask, !last, last ? o.qMask : nullptr,
+                        prevAttGate, b == 0 && preNorm0,
+                        (!last && maskPerBlock) ? o.qMask : nullptr, !last ? &folded : nullptr);
+    prevFolded = folded;
   }
   o.skip = act;
   static const bool aggr16 = !(getenv("AF3_AGGR16") && !atoi(getenv("AF3_AGGR16")));

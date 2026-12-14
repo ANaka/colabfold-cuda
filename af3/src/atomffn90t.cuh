@@ -27,26 +27,31 @@ AFT_DEVI void stmT4(uint32_t addr, uint32_t r0, uint32_t r1, uint32_t r2, uint32
 }
 #endif
 
-template <int NA, bool HAS_TR2> struct TLay {
+template <int NA, bool HAS_TR2, bool SACT = false> struct TLay {
   static constexpr int NST = 3;
   static constexpr int XS = NA * 128;                         // one 64-channel k-slab of [NA atoms][128 ch] f16
   static constexpr int O_X = NST * STG_B;                      // 147,456
-  static constexpr int O_H = O_X + 2 * XS;                     // h^T [NA][64 hidden] f16, one a consumer warpgroup
+  static constexpr int ACT_B = SACT ? (NA * 128 * 4) : 0;      // 40,960 B f32 sAct[NA][128] cached in SMEM
+  static constexpr int O_ACT = O_X + 2 * XS;                   // 167,936
+  static constexpr int O_H = O_ACT + ACT_B;                    // h^T [NA][64 hidden] f16, one a consumer warpgroup (208,896 % 1024 == 0)
   static constexpr int ATT_STR = 272;                          // bytes a row of att [NA][128 ch] f16 (+16 B pad)
-  static constexpr int O_ATT = O_H + 2 * XS;
-  static constexpr int O_BARS = O_ATT + (HAS_TR2 ? NA * ATT_STR : 0);
+  // When SACT=true, sAtt overlays sH: sAtt dies before bar.sync 1,256 at the end of prologue, sH begins after.
+  static constexpr int O_ATT = SACT ? O_H : (O_H + 2 * XS);
+  static constexpr int H_ATT_B = SACT ? ((HAS_TR2 && NA * ATT_STR > 2 * XS) ? (NA * ATT_STR) : (2 * XS))
+                                      : (2 * XS + (HAS_TR2 ? NA * ATT_STR : 0));
+  static constexpr int O_BARS = O_H + H_ATT_B;
   static constexpr int SMEM = O_BARS + 256;
   static constexpr int OSTR = 132;                             // epilogue f32 [NA][132] a warpgroup, over the stages
-  static_assert(NA % 16 == 0 && XS % 1024 == 0 && O_X % 1024 == 0, "atomFfn90LnTK tiles");
-  static_assert(SMEM <= 232448, "atomFfn90LnTK shared memory");
+  static_assert(NA % 16 == 0 && XS % 1024 == 0 && O_X % 1024 == 0 && O_H % 1024 == 0, "atomFfn90LnTK tiles");
+  static_assert(SMEM + 1024 <= 232448, "atomFfn90LnTK shared memory + 1KB align");
   static_assert(2 * NA * OSTR * 4 <= O_X, "atomFfn90LnTK epilogue scratch");
 };
 
-template <bool HAS_TR2, int NA>
+template <bool HAS_TR2, int NA, bool SACT = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   static_assert(NA == 80, "mmaSST80 only");
-  using L = TLay<NA, HAS_TR2>;
+  using L = TLay<NA, HAS_TR2, SACT>;
   constexpr int NST = L::NST, XS = L::XS, RW = NA / 8;   // RW: atom rows a consumer warp in the prologue / epilogue
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sStg = smem;
@@ -83,10 +88,26 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     return;
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
-  PDL_WAIT();       // (pdlLaunch: the producer's weight loads - constants - already under way)
-  PDL_TRIGGER();
   const int wg = wg_all - 1, cwarp = warp - 4, w4 = cwarp & 3;
   const int a0 = (int)blockIdx.x * NA;
+  float* sAct = reinterpret_cast<float*>(smem + L::O_ACT);
+  // Preload p.act -> sAct before PDL_WAIT(): preceding atomAttentionMMA never writes p.act and issues PDL_TRIGGER()
+  // strictly after its own PDL_WAIT(), ordering this read after any earlier writer of p.act.
+  if constexpr (SACT) {
+    float4 a10[RW];
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+      const int row = a0 + cwarp * RW + r;
+      a10[r] = (row < p.A) ? reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+      const int srow = cwarp * RW + r;
+      reinterpret_cast<float4*>(sAct + srow * 128)[lane] = a10[r];
+    }
+  }
+  PDL_WAIT();       // (pdlLaunch: the producer's weight loads - constants - and consumer sAct preload already under way)
+  PDL_TRIGGER();
   const uint32_t sX_u = su(sX);
   const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
   const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
@@ -105,11 +126,24 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   // ---- the residual, the adaptive LayerNorm -> sX (and, HAS_TR2, the attention's output projection first)
   if constexpr (HAS_TR2) {
     uint8_t* sAtt = smem + L::O_ATT;
+    if constexpr (SACT) {
+      uint2 y10[RW];
 #pragma unroll
-    for (int r = 0; r < RW; ++r) {
-      const int srow = cwarp * RW + r, row = a0 + srow;
-      const uint2 y = (row < p.A) ? __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
-      *reinterpret_cast<uint2*>(sX + xoff(srow)) = y;
+      for (int r = 0; r < RW; ++r) {
+        const int row = a0 + cwarp * RW + r;
+        y10[r] = (row < p.A) ? __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
+      }
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        *reinterpret_cast<uint2*>(sX + xoff(cwarp * RW + r)) = y10[r];
+      }
+    } else {
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int srow = cwarp * RW + r, row = a0 + srow;
+        const uint2 y = (row < p.A) ? __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
+        *reinterpret_cast<uint2*>(sX + xoff(srow)) = y;
+      }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
@@ -127,72 +161,167 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     mmaSST80<1>(att, desc128(st + 16384u + 64u),desc128(sX_u + XS + 64u));
     mmaSST80<1>(att, desc128(st + 16384u + 96u),desc128(sX_u + XS + 96u));
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-    fenceF(att);
-    const uint32_t sAtt_u = su(sAtt);
+    if constexpr (SACT) {
+      float4 g10[RW], sc10[RW], sh10[RW];
 #pragma unroll
-    for (int j = 0; j < NA / 16; ++j) {
-      rowsT(att, j, [&](int atom, int row0, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
-        stmT4(sAtt_u + (uint32_t)(atom * L::ATT_STR + (64 * wg + row0) * 2), r0, r1, r2, r3);
-      });
-    }
-    asm volatile("bar.sync 1, 256;\n" ::: "memory");                 // (both halves of att; both warpgroups done with stage 0 and sX)
-    if (wg == 0 && lane == 0) barArrive(empty);
-#pragma unroll 2
-    for (int r = 0; r < RW; ++r) {
-      const int srow = cwarp * RW + r, row = a0 + srow;
-      uint2 h2 = make_uint2(0u, 0u);
-      if (row < p.A) {
-        const int pr = (row < p.q1) ? row : (row % p.q1);
-        float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
-        const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
-        const float4 sc = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
-        const float4 sh = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
-        const float4 dv = u2f4(*reinterpret_cast<const uint2*>(sAtt + srow * L::ATT_STR + lane * 8));
-        v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
-        reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
-        float sum = (v.x + v.y) + (v.z + v.w);
-#pragma unroll
-        for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
-        const float mean = sum * (1.f / 128.f);
-        v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
-        float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
-#pragma unroll
-        for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
-        const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
-        h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
-                        pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
+      for (int r = 0; r < RW; ++r) {
+        const int row = a0 + cwarp * RW + r;
+        if (row < p.A) {
+          const int pr = (row < p.q1) ? row : (row % p.q1);
+          g10[r]  = __ldg(reinterpret_cast<const float4*>(p.gate  + (size_t)pr * 128) + lane);
+          sc10[r] = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
+          sh10[r] = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
+        } else {
+          g10[r] = sc10[r] = sh10[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
       }
-      *reinterpret_cast<uint2*>(sX + xoff(srow)) = h2;
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+      fenceF(att);
+      const uint32_t sAtt_u = su(sAtt);
+#pragma unroll
+      for (int j = 0; j < NA / 16; ++j) {
+        rowsT(att, j, [&](int atom, int row0, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+          stmT4(sAtt_u + (uint32_t)(atom * L::ATT_STR + (64 * wg + row0) * 2), r0, r1, r2, r3);
+        });
+      }
+      asm volatile("bar.sync 1, 256;\n" ::: "memory");
+      if (wg == 0 && lane == 0) barArrive(empty);
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int srow = cwarp * RW + r, row = a0 + srow;
+        uint2 h2 = make_uint2(0u, 0u);
+        if (row < p.A) {
+          float4 v = reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
+          const float4 dv = u2f4(*reinterpret_cast<const uint2*>(sAtt + srow * L::ATT_STR + lane * 8));
+          const float4 gv = g10[r], sc = sc10[r], sh = sh10[r];
+          v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
+          if (p.out) reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
+          else       reinterpret_cast<float4*>(sAct + srow * 128)[lane] = v;
+          float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
+          const float mean = sum * (1.f / 128.f);
+          v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+          float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
+          const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
+          h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
+                          pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
+        }
+        *reinterpret_cast<uint2*>(sX + xoff(srow)) = h2;
+      }
+    } else {
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+      fenceF(att);
+      const uint32_t sAtt_u = su(sAtt);
+#pragma unroll
+      for (int j = 0; j < NA / 16; ++j) {
+        rowsT(att, j, [&](int atom, int row0, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+          stmT4(sAtt_u + (uint32_t)(atom * L::ATT_STR + (64 * wg + row0) * 2), r0, r1, r2, r3);
+        });
+      }
+      asm volatile("bar.sync 1, 256;\n" ::: "memory");                 // (both halves of att; both warpgroups done with stage 0 and sX)
+      if (wg == 0 && lane == 0) barArrive(empty);
+#pragma unroll 2
+      for (int r = 0; r < RW; ++r) {
+        const int srow = cwarp * RW + r, row = a0 + srow;
+        uint2 h2 = make_uint2(0u, 0u);
+        if (row < p.A) {
+          const int pr = (row < p.q1) ? row : (row % p.q1);
+          float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
+          const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
+          const float4 sc = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
+          const float4 sh = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
+          const float4 dv = u2f4(*reinterpret_cast<const uint2*>(sAtt + srow * L::ATT_STR + lane * 8));
+          v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
+          reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
+          float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
+          const float mean = sum * (1.f / 128.f);
+          v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+          float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
+          const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
+          h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
+                          pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
+        }
+        *reinterpret_cast<uint2*>(sX + xoff(srow)) = h2;
+      }
     }
   } else {
-#pragma unroll 2
-    for (int r = 0; r < RW; ++r) {
-      const int srow = cwarp * RW + r, row = a0 + srow;
-      uint2 h2 = make_uint2(0u, 0u);
-      if (row < p.A) {
-        const int pr = (row < p.q1) ? row : (row % p.q1);
-        float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
-        const uint2 y = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane);
-        const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
-        const float4 sc = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
-        const float4 sh = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
-        const float4 dv = u2f4(y);
-        v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
-        reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
-        float sum = (v.x + v.y) + (v.z + v.w);
+    if constexpr (SACT) {
+      uint2 y10[RW];
+      float4 g10[RW], sc10[RW], sh10[RW];
 #pragma unroll
-        for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
-        const float mean = sum * (1.f / 128.f);
-        v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
-        float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
-#pragma unroll
-        for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
-        const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
-        h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
-                        pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
+      for (int r = 0; r < RW; ++r) {
+        const int row = a0 + cwarp * RW + r;
+        if (row < p.A) {
+          const int pr = (row < p.q1) ? row : (row % p.q1);
+          y10[r]  = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane);
+          g10[r]  = __ldg(reinterpret_cast<const float4*>(p.gate  + (size_t)pr * 128) + lane);
+          sc10[r] = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
+          sh10[r] = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
+        } else {
+          y10[r] = make_uint2(0u, 0u);
+          g10[r] = sc10[r] = sh10[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
       }
-      *reinterpret_cast<uint2*>(sX + xoff(srow)) = h2;
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int srow = cwarp * RW + r, row = a0 + srow;
+        uint2 h2 = make_uint2(0u, 0u);
+        if (row < p.A) {
+          float4 v = reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
+          const float4 dv = u2f4(y10[r]), gv = g10[r], sc = sc10[r], sh = sh10[r];
+          v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
+          if (p.out) reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
+          else       reinterpret_cast<float4*>(sAct + srow * 128)[lane] = v;
+          float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
+          const float mean = sum * (1.f / 128.f);
+          v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+          float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
+          const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
+          h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
+                          pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
+        }
+        *reinterpret_cast<uint2*>(sX + xoff(srow)) = h2;
+      }
+    } else {
+#pragma unroll 2
+      for (int r = 0; r < RW; ++r) {
+        const int srow = cwarp * RW + r, row = a0 + srow;
+        uint2 h2 = make_uint2(0u, 0u);
+        if (row < p.A) {
+          const int pr = (row < p.q1) ? row : (row % p.q1);
+          float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
+          const uint2 y = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane);
+          const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
+          const float4 sc = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
+          const float4 sh = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
+          const float4 dv = u2f4(y);
+          v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
+          reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
+          float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
+          const float mean = sum * (1.f / 128.f);
+          v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+          float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
+          const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
+          h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
+                          pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
+        }
+        *reinterpret_cast<uint2*>(sX + xoff(srow)) = h2;
+      }
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -272,27 +401,86 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     }
   }
   asm volatile("bar.sync 1, 256;\n" ::: "memory");
-#pragma unroll 2
-  for (int r = 0; r < RW; ++r) {
-    const int srow = cwarp * RW + r, row = a0 + srow;
-    if (row < p.A) {
-      const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
-      const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
-      if (p.out) {
-        const __half2 q0 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y), q1 = __floats2half2_rn(v0.z + v1.z, v0.w + v1.w);
-        reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
-            make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
-      } else {
-        const int pr = (row < p.q1) ? row : (row % p.q1);
-        float4 xv = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
-        const float4 tgv = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
-        xv.x += (v0.x + v1.x) * tgv.x; xv.y += (v0.y + v1.y) * tgv.y;
-        xv.z += (v0.z + v1.z) * tgv.z; xv.w += (v0.w + v1.w) * tgv.w;
-        if (p.postMask) {
-          const float m = __ldg(p.postMask + pr);
-          xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
+  if constexpr (SACT) {
+    if (!p.out) {
+      float4 tg10[RW];
+      float pm10[RW];
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int row = a0 + cwarp * RW + r;
+        if (row < p.A) {
+          const int pr = (row < p.q1) ? row : (row % p.q1);
+          tg10[r] = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
+          pm10[r] = p.postMask ? __ldg(p.postMask + pr) : 1.f;
+        } else {
+          tg10[r] = make_float4(0.f, 0.f, 0.f, 0.f); pm10[r] = 1.f;
         }
-        reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+      }
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int srow = cwarp * RW + r, row = a0 + srow;
+        if (row < p.A) {
+          const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
+          const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
+          float4 xv = reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
+          const float4 tgv = tg10[r];
+          if (p.roundOut) {
+            const __half2 q0 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y), q1 = __floats2half2_rn(v0.z + v1.z, v0.w + v1.w);
+            const float2 f0 = __half22float2(q0), f1 = __half22float2(q1);
+            xv.x += f0.x * tgv.x; xv.y += f0.y * tgv.y; xv.z += f1.x * tgv.z; xv.w += f1.y * tgv.w;
+          } else {
+            xv.x += (v0.x + v1.x) * tgv.x; xv.y += (v0.y + v1.y) * tgv.y;
+            xv.z += (v0.z + v1.z) * tgv.z; xv.w += (v0.w + v1.w) * tgv.w;
+          }
+          if (p.postMask) {
+            const float m = pm10[r];
+            xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
+          }
+          reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+        }
+      }
+    } else {
+#pragma unroll 2
+      for (int r = 0; r < RW; ++r) {
+        const int srow = cwarp * RW + r, row = a0 + srow;
+        if (row < p.A) {
+          const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
+          const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
+          const __half2 q0 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y), q1 = __floats2half2_rn(v0.z + v1.z, v0.w + v1.w);
+          reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
+              make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
+        }
+      }
+    }
+  } else {
+#pragma unroll 2
+    for (int r = 0; r < RW; ++r) {
+      const int srow = cwarp * RW + r, row = a0 + srow;
+      if (row < p.A) {
+        const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
+        const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
+        if (p.out) {
+          const __half2 q0 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y), q1 = __floats2half2_rn(v0.z + v1.z, v0.w + v1.w);
+          reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
+              make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
+        } else {
+          const int pr = (row < p.q1) ? row : (row % p.q1);
+          float4 xv = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
+          const float4 tgv = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
+          if (p.roundOut) {
+            const __half2 q0 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y), q1 = __floats2half2_rn(v0.z + v1.z, v0.w + v1.w);
+            const float2 f0 = __half22float2(q0), f1 = __half22float2(q1);
+            xv.x += f0.x * tgv.x; xv.y += f0.y * tgv.y; xv.z += f1.x * tgv.z; xv.w += f1.y * tgv.w;
+          } else {
+            xv.x += (v0.x + v1.x) * tgv.x; xv.y += (v0.y + v1.y) * tgv.y;
+            xv.z += (v0.z + v1.z) * tgv.z; xv.w += (v0.w + v1.w) * tgv.w;
+          }
+          if (p.postMask) {
+            const float m = __ldg(p.postMask + pr);
+            xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
+          }
+          reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+        }
       }
     }
   }
@@ -303,7 +491,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 
 // atomQkv90LnK transposed the same way: q|g from the q-normed atoms, k|v from the k-normed, each warpgroup one 128-channel
 // slice as two m64nNA products (channels 0-63 / 64-127 of W^T), stmatrix .trans back to [atom][channel], 80-atom tiles.
-template <bool PRE_NORMED, int NA>
+template <bool PRE_NORMED, int NA, bool QKV_PRE = false>
 __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
   static_assert(NA == 80, "mmaSST80 only");
@@ -326,9 +514,121 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
       tma3(st + 16384u, &p.tm_w, full + s, 64, 0, s);
     }
   }
+  const int a0 = (int)blockIdx.x * NA;
+  if constexpr (QKV_PRE) {
+    const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
+    const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
+    if constexpr (PRE_NORMED) {
+      PDL_WAIT();
+      PDL_TRIGGER();
+      uint2 xq5[RW], xk5[RW];
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int row = a0 + warp * RW + r;
+        if (row < p.A) {
+          xq5[r] = __ldg(reinterpret_cast<const uint2*>(p.xqIn + (size_t)row * 128) + lane);
+          xk5[r] = __ldg(reinterpret_cast<const uint2*>(p.xkIn + (size_t)row * 128) + lane);
+        } else {
+          xq5[r] = make_uint2(0u, 0u); xk5[r] = make_uint2(0u, 0u);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int srow = warp * RW + r;
+        const uint32_t off = slab * (uint32_t)XS + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+        *reinterpret_cast<uint2*>(sXq + off) = xq5[r];
+        *reinterpret_cast<uint2*>(sXk + off) = xk5[r];
+      }
+    } else {
+      // qScale/qShift/kScale/kShift are step-invariant: preload all RW=5 rows (80 regs, disjoint from acc0/acc1) before PDL_WAIT().
+      float4 qs5[RW], qh5[RW], ks5[RW], kh5[RW];
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int row = a0 + warp * RW + r;
+        if (row < p.A) {
+          const int pr = (row < p.q1) ? row : (row % p.q1);
+          qs5[r] = __ldg(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
+          qh5[r] = __ldg(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
+          ks5[r] = __ldg(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
+          kh5[r] = __ldg(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
+        } else {
+          qs5[r] = qh5[r] = ks5[r] = kh5[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+      }
+      PDL_WAIT();
+      PDL_TRIGGER();
+      if (!p.prevY) {
+        float4 v5[RW];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const int row = a0 + warp * RW + r;
+          v5[r] = (row < p.A) ? reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const int srow = warp * RW + r, row = a0 + srow;
+          uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
+          if (row < p.A) {
+            float4 v = v5[r];
+            float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+            for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
+            const float mean = sum * (1.f / 128.f);
+            v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+            float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+#pragma unroll
+            for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
+            const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
+            v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+            hq = make_uint2(pack2h(qs5[r].x * v.x + qh5[r].x, qs5[r].y * v.y + qh5[r].y),
+                            pack2h(qs5[r].z * v.z + qh5[r].z, qs5[r].w * v.w + qh5[r].w));
+            hk = make_uint2(pack2h(ks5[r].x * v.x + kh5[r].x, ks5[r].y * v.y + kh5[r].y),
+                            pack2h(ks5[r].z * v.z + kh5[r].z, ks5[r].w * v.w + kh5[r].w));
+          }
+          const uint32_t off = slab * (uint32_t)XS + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+          *reinterpret_cast<uint2*>(sXq + off) = hq;
+          *reinterpret_cast<uint2*>(sXk + off) = hk;
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const int srow = warp * RW + r, row = a0 + srow;
+          uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
+          if (row < p.A) {
+            const int pr = (row < p.q1) ? row : (row % p.q1);
+            float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
+            const float4 yy = u2f4(__ldg(reinterpret_cast<const uint2*>(p.prevY + (size_t)row * 128) + lane));
+            const float4 pg = __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr * 128) + lane);
+            v.x += yy.x * pg.x; v.y += yy.y * pg.y; v.z += yy.z * pg.z; v.w += yy.w * pg.w;
+            if (p.prevMask) {
+              const float pm = __ldg(p.prevMask + pr);
+              v.x *= pm; v.y *= pm; v.z *= pm; v.w *= pm;
+            }
+            reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
+            float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+            for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
+            const float mean = sum * (1.f / 128.f);
+            v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+            float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+#pragma unroll
+            for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
+            const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
+            v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+            hq = make_uint2(pack2h(qs5[r].x * v.x + qh5[r].x, qs5[r].y * v.y + qh5[r].y),
+                            pack2h(qs5[r].z * v.z + qh5[r].z, qs5[r].w * v.w + qh5[r].w));
+            hk = make_uint2(pack2h(ks5[r].x * v.x + kh5[r].x, ks5[r].y * v.y + kh5[r].y),
+                            pack2h(ks5[r].z * v.z + kh5[r].z, ks5[r].w * v.w + kh5[r].w));
+          }
+          const uint32_t off = slab * (uint32_t)XS + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+          *reinterpret_cast<uint2*>(sXq + off) = hq;
+          *reinterpret_cast<uint2*>(sXk + off) = hk;
+        }
+      }
+    }
+  } else {
   PDL_WAIT();       // (pdlLaunch: the weight loads - constants - already under way)
   PDL_TRIGGER();
-  const int a0 = (int)blockIdx.x * NA;
   {
     const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
     const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
@@ -375,6 +675,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
       *reinterpret_cast<uint2*>(sXq + off) = hq;
       *reinterpret_cast<uint2*>(sXk + off) = hk;
     }
+  }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();

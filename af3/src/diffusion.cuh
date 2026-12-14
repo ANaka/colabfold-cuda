@@ -2240,21 +2240,26 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   };
   if (ATOM_HALF) launchSkip(half{}); else launchSkip(0.f);
   bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
+  bool prevFolded = false;
   for (size_t b = 0; b < d.blocks.size(); ++b) {
-    const float* prevGate = b > 0 ? d.blocks[b - 1].tg : nullptr;
+    const float* prevGate = (b > 0 && !prevFolded) ? d.blocks[b - 1].tg : nullptr;
     const float* prevAttGate = (b > 0 && st.noResidual) ? d.blocks[b - 1].zg : nullptr;
+    const float* prevMask = (b > 0 && !prevFolded && maskPerBlock) ? enc.qMask : nullptr;
+    bool folded = false;
     crossAttentionBlock(act, st, d.blocks[b], sh, C, d.heads, d.D, Dd + ".blocks." + std::to_string(b),
-                        prevGate, maskPerBlock ? enc.qMask : nullptr, true, nullptr,
-                        prevAttGate, b == 0 && preNorm0);
+                        prevGate, prevMask, true, nullptr,
+                        prevAttGate, b == 0 && preNorm0,
+                        maskPerBlock ? enc.qMask : nullptr, &folded);
+    prevFolded = folded;
   }
   float* upd = scratch<float>("dec.upd", qRows * 3);
   if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }
   const bool hasTr2Last = !d.blocks.empty() && hasW(Dd + ".blocks." + std::to_string(d.blocks.size() - 1) + ".Transition2");
-  const float* prevGate = d.blocks.empty() ? nullptr : d.blocks.back().tg + r0 * C;
+  const float* prevGate = (d.blocks.empty() || prevFolded) ? nullptr : d.blocks.back().tg + r0 * C;
   const float* prevAttGate = (!d.blocks.empty() && st.noResidual) ? d.blocks.back().zg + r0 * C : nullptr;
   int Wd = d.heads * d.D;
   if (ATOM_HALF) {
-    const half* prevProj = d.blocks.empty() ? nullptr : scratch<half>("ab.projected", qRows * C) + r0 * C;
+    const half* prevProj = (d.blocks.empty() || prevFolded) ? nullptr : scratch<half>("ab.projected", qRows * C) + r0 * C;
     const half* prevAtt = prevAttGate ? (hasTr2Last ? scratch<half>("ab.attention", qRows * C) + r0 * C : scratch<half>("ab.gathered", qRows * Wd) + r0 * Wd) : nullptr;
     maskLnProject3K<half><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act + r0 * C, enc.qMask + r0, q1, R, C,
       W(Dd + ".atomFeaturesLayerNormScale"), Wopt(Dd + ".atomFeaturesLayerNormOffset"), W(Dd + ".atomFeaturesToPositionUpdate"), upd + r0 * 3,
