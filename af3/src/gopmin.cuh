@@ -86,6 +86,145 @@ inline void runPlain(const float* msa, const float* lnS, const float* lnO, const
   CK(cudaGetLastError());
 }
 
+// Fused linear row-major f16 OPM front-end (OPUS e5b713e; CM=64, O=32):
+// Each CTA processes NT*64 contiguous rows (NT=4 => 256 rows, 4x weight reuse in Bs),
+// computes LayerNorm once in 16-lane coalesced float4 bursts, optionally emits lnAtt (WRITE_ATT=true,
+// eliminating the entire lnOpm HBM round-trip on MSA blocks 0..2), runs wl/wr mma16816, applies mask,
+// and writes L/R in coalesced 16B uint4 bursts with PDL overlap.
+constexpr size_t SMEM16_DUAL = (size_t)3 * R * (CM * 2 + 16);  // Bs + As + sOut = 27,648 B
+template <bool WRITE_ATT>
+__global__ void __launch_bounds__(128, 6)
+inK16Dual(const float* __restrict__ msa,
+          const float* __restrict__ lnS0, const float* __restrict__ lnO0,
+          half* __restrict__ lnAtt, const float* __restrict__ lnS1, const float* __restrict__ lnO1,
+          const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
+          half* __restrict__ L, half* __restrict__ Rr, size_t rows) {
+  constexpr int O = 32, NC = 64, LDB = NC * 2 + 16, NT = 4;
+  extern __shared__ __align__(16) unsigned char sm[];
+  unsigned char* Bs   = sm;
+  unsigned char* As   = Bs + (size_t)CM * LDB;
+  unsigned char* sOut = As + (size_t)R * LDA;
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  const int lane16 = tid & 15, rBase8 = tid >> 4;
+  const int q4 = tid & 3, rBase32 = tid >> 2;
+  const int c0 = lane16 * 4;
+
+#pragma unroll
+  for (int p = tid; p < CM * NC / 8; p += 128) {
+    const int k = p >> 3, q = p & 7;
+    cpAsync16(Bs + k * LDB + q * 16, (q < 4 ? wl : wr) + (size_t)k * O + (q & 3) * 8, true);
+  }
+  cpCommit();
+
+  const float s0_0 = __ldg(lnS0 + c0),     s0_1 = __ldg(lnS0 + c0 + 1),
+              s0_2 = __ldg(lnS0 + c0 + 2), s0_3 = __ldg(lnS0 + c0 + 3);
+  const float o0_0 = __ldg(lnO0 + c0),     o0_1 = __ldg(lnO0 + c0 + 1),
+              o0_2 = __ldg(lnO0 + c0 + 2), o0_3 = __ldg(lnO0 + c0 + 3);
+  float s1_0 = 0.f, s1_1 = 0.f, s1_2 = 0.f, s1_3 = 0.f;
+  float o1_0 = 0.f, o1_1 = 0.f, o1_2 = 0.f, o1_3 = 0.f;
+  if constexpr (WRITE_ATT) {
+    s1_0 = __ldg(lnS1 + c0);     s1_1 = __ldg(lnS1 + c0 + 1);
+    s1_2 = __ldg(lnS1 + c0 + 2); s1_3 = __ldg(lnS1 + c0 + 3);
+    o1_0 = __ldg(lnO1 + c0);     o1_1 = __ldg(lnO1 + c0 + 1);
+    o1_2 = __ldg(lnO1 + c0 + 2); o1_3 = __ldg(lnO1 + c0 + 3);
+  }
+
+  PDL_WAIT();
+  const size_t ctaRow0 = (size_t)blockIdx.x * (NT * R);
+  if (ctaRow0 >= rows) { PDL_TRIGGER(); return; }
+
+  for (int it = 0; it < NT; ++it) {
+    const size_t row0 = ctaRow0 + (size_t)it * R;
+    if (row0 >= rows) break;
+
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const int lr0 = b * 16 + rBase8, lr1 = lr0 + 8;
+      const size_t r0 = row0 + lr0, r1 = row0 + lr1;
+      const bool ok0 = r0 < rows, ok1 = r1 < rows;
+      const float4 v0 = ok0 ? *reinterpret_cast<const float4*>(msa + r0 * CM + c0) : make_float4(0.f, 0.f, 0.f, 0.f);
+      const float4 v1 = ok1 ? *reinterpret_cast<const float4*>(msa + r1 * CM + c0) : make_float4(0.f, 0.f, 0.f, 0.f);
+      auto doRow = [&](int lr, size_t r, bool ok, const float4& v) {
+        float s = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+        for (int off = 8; off; off >>= 1) { s += __shfl_xor_sync(0xffffffffu, s, off); }
+        const float mean = s * (1.f / (float)CM);
+        const float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+        float ss = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)));
+#pragma unroll
+        for (int off = 8; off; off >>= 1) { ss += __shfl_xor_sync(0xffffffffu, ss, off); }
+        const float inv = ok ? rsqrtf(ss * (1.f / (float)CM) + 1e-5f) : 0.f;
+        const float n0 = d0 * inv, n1 = d1 * inv, n2 = d2 * inv, n3 = d3 * inv;
+        union { half2 h2[2]; uint2 u2; } p0;
+        p0.h2[0] = ok ? __floats2half2_rn(fmaf(n0, s0_0, o0_0), fmaf(n1, s0_1, o0_1)) : __floats2half2_rn(0.f, 0.f);
+        p0.h2[1] = ok ? __floats2half2_rn(fmaf(n2, s0_2, o0_2), fmaf(n3, s0_3, o0_3)) : __floats2half2_rn(0.f, 0.f);
+        *reinterpret_cast<uint2*>(As + lr * LDA + lane16 * 8) = p0.u2;
+        if constexpr (WRITE_ATT) {
+          if (ok) {
+            union { half2 h2[2]; uint2 u2; } p1;
+            p1.h2[0] = __floats2half2_rn(fmaf(n0, s1_0, o1_0), fmaf(n1, s1_1, o1_1));
+            p1.h2[1] = __floats2half2_rn(fmaf(n2, s1_2, o1_2), fmaf(n3, s1_3, o1_3));
+            *reinterpret_cast<uint2*>(lnAtt + r * CM + c0) = p1.u2;
+          }
+        }
+      };
+      doRow(lr0, r0, ok0, v0);
+      doRow(lr1, r1, ok1, v1);
+    }
+    if (it == 0) cpWait<0>();
+    __syncthreads();
+
+    float acc[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) { acc[nt][0] = 0.f; acc[nt][1] = 0.f; acc[nt][2] = 0.f; acc[nt][3] = 0.f; }
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      uint32_t a[4];
+      ldsm4(a, As + (warp * 16 + (lane & 15)) * LDA + ks * 32 + (lane >> 4) * 16);
+#pragma unroll
+      for (int nt = 0; nt < 8; nt += 2) {
+        uint32_t vb[4];
+        ldsm4t(vb, Bs + (ks * 16 + kl) * LDB + (nt * 8 + cl) * 2);
+        mma16816(acc[nt], a, vb[0], vb[1]); mma16816(acc[nt + 1], a, vb[2], vb[3]);
+      }
+    }
+
+    const int sa = warp * 16 + g, sb = sa + 8;
+    const size_t ra = row0 + sa, rb = row0 + sb;
+    const float ma = ra < rows ? __ldg(mask + ra) : 0.f;
+    const float mb = rb < rows ? __ldg(mask + rb) : 0.f;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int c = nt * 8 + tig * 2;
+      *reinterpret_cast<half2*>(sOut + sa * LDB + c * 2) = __floats2half2_rn(acc[nt][0] * ma, acc[nt][1] * ma);
+      *reinterpret_cast<half2*>(sOut + sb * LDB + c * 2) = __floats2half2_rn(acc[nt][2] * mb, acc[nt][3] * mb);
+    }
+    __syncthreads();
+    if (it + 1 == NT || row0 + R >= rows) PDL_TRIGGER();
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const int r = p * 32 + rBase32;
+      const size_t gr = row0 + r;
+      if (gr < rows) {
+        *reinterpret_cast<uint4*>(L  + gr * O + q4 * 8) = *reinterpret_cast<const uint4*>(sOut + r * LDB + q4 * 16);
+        *reinterpret_cast<uint4*>(Rr + gr * O + q4 * 8) = *reinterpret_cast<const uint4*>(sOut + r * LDB + 64 + q4 * 16);
+      }
+    }
+  }
+}
+
+inline void runPlainDual(const float* msa, const float* lnS0, const float* lnO0,
+                         half* lnAtt, const float* lnS1, const float* lnO1,
+                         const half* wl, const half* wr, const float* mask,
+                         half* L, half* Rr, size_t rows) {
+  const dim3 grid((unsigned)((rows + 4 * R - 1) / (4 * R)));
+  if (lnAtt) pdlLaunch(inK16Dual<true>,  grid, dim3(128), SMEM16_DUAL, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, L, Rr, rows);
+  else       pdlLaunch(inK16Dual<false>, grid, dim3(128), SMEM16_DUAL, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, L, Rr, rows);
+  CK(cudaGetLastError());
+}
+
 // Transposed FP8 e4m3 front-end for outerProductMean & groupedOuterProduct:
 // GROUP_K == 0: produces Lt8[n*O][Sp] and Rt8[n*O][Sp] directly.
 // GROUP_K > 0 (Chai-1 grouped OPM, O=64, GROUP_K=8): produces Lt8[G][n*GROUP_K][Sp] and Rt8[G][n*GROUP_K][Sp].

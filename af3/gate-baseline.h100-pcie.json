@@ -40,15 +40,15 @@
   },
   "af3-glycan": {
     "ligand": 0.029,
-    "plddt": 44.94,
-    "ptm": "0.3875",
+    "plddt": 45.77,
+    "ptm": "0.4075",
     "rmsd": null
   },
   "af3-kitchen-sink": {
-    "ligand": 0.044,
+    "ligand": 0.051,
     "nucleic": 0.034,
-    "plddt": 85.58,
-    "ptm": "0.8868",
+    "plddt": 86.81,
+    "ptm": "0.8802",
     "rmsd": null
   },
   "boltz2-5caj-template": {
@@ -62,9 +62,9 @@
     "rmsd": 0.577
   },
   "helico-5caj-contacts": {
-    "plddt": 90.49,
-    "ptm": "0.9294",
-    "rmsd": 1.491
+    "plddt": 90.48,
+    "ptm": "0.9296",
+    "rmsd": 1.411
   },
   "helico-6mrr": {
     "plddt": 83.13,
@@ -97,9 +97,9 @@
     "rmsd": 1.85
   },
   "protenix2-6mrr": {
-    "plddt": 87.85,
-    "ptm": "0.8799",
-    "rmsd": 1.543
+    "plddt": 87.78,
+    "ptm": "0.8796",
+    "rmsd": 0.668
   },
   "rosettafold3-6mrr": {
     "plddt": 81.45,

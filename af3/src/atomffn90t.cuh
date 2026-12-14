@@ -59,6 +59,22 @@ template <int NA, bool HAS_TR2, bool SACT = false> struct TLay {
   static_assert(2 * NA * OSTR * 4 <= O_ACT, "atomFfn90LnTK epilogue scratch");
 };
 
+// H100A b9a91f9: replace integer division row % q1 with 3 comparisons for <=5 samples and
+// interleave 5 near-equal tile runs to share conditioning across samples in L2.
+__device__ __forceinline__ int atomLocalRow(int row, int stride) {
+  if (row < stride) return row;
+  if (row < 5 * stride) {
+    const int lo = row >= 2 * stride ? row - 2 * stride : row;
+    return row >= 4 * stride ? row - 4 * stride : (lo >= stride ? lo - stride : lo);
+  }
+  return row % stride;
+}
+__device__ __forceinline__ int atomTileIdx5(int A, int q1) {
+  if (A != 5 * q1) return (int)blockIdx.x;
+  const unsigned s = blockIdx.x % 5u;
+  return (int)(s * (gridDim.x / 5u) + min(s, gridDim.x % 5u) + blockIdx.x / 5u);
+}
+
 template <bool HAS_TR2, int NA, bool NO_RES = false, bool SACT = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
@@ -102,7 +118,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
   const int wg = wg_all - 1, cwarp = warp - 4, w4 = cwarp & 3;
-  const int a0 = (int)blockIdx.x * NA;
+  const int a0 = ((NA == 80) ? atomTileIdx5(p.A, p.q1) : (int)blockIdx.x) * NA;
   float* sAct = reinterpret_cast<float*>(smem + L::O_ACT);
   if constexpr (SACT) {
     float4 a10[RW];
@@ -179,7 +195,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       for (int r = 0; r < RW; ++r) {
         const int row = a0 + cwarp * RW + r;
         if (row < p.A) {
-          const int pr = (row < p.q1) ? row : (row % p.q1);
+          const int pr = atomLocalRow(row, p.q1);
           g10[r]  = __ldg(reinterpret_cast<const float4*>(p.gate  + (size_t)pr * 128) + lane);
           sc10[r] = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
           sh10[r] = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
@@ -240,7 +256,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         const int srow = cwarp * RW + r, row = a0 + srow;
         uint2 h2 = make_uint2(0u, 0u);
         if (row < p.A) {
-          const int pr = (row < p.q1) ? row : (row % p.q1);
+          const int pr = atomLocalRow(row, p.q1);
           float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
           const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
           const float4 sc = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
@@ -271,7 +287,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       for (int r = 0; r < RW; ++r) {
         const int row = a0 + cwarp * RW + r;
         if (row < p.A) {
-          const int pr = (row < p.q1) ? row : (row % p.q1);
+          const int pr = atomLocalRow(row, p.q1);
           y10[r]  = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane);
           g10[r]  = __ldg(reinterpret_cast<const float4*>(p.gate  + (size_t)pr * 128) + lane);
           sc10[r] = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
@@ -311,7 +327,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         const int srow = cwarp * RW + r, row = a0 + srow;
         uint2 h2 = make_uint2(0u, 0u);
         if (row < p.A) {
-          const int pr = (row < p.q1) ? row : (row % p.q1);
+          const int pr = atomLocalRow(row, p.q1);
           float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
           if constexpr (!NO_RES) {
             const uint2 y = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane);
@@ -462,7 +478,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       for (int r = 0; r < RW; ++r) {
         const int row = a0 + cwarp * RW + r;
         if (row < p.A) {
-          const int pr = (row < p.q1) ? row : (row % p.q1);
+          const int pr = atomLocalRow(row, p.q1);
           tg10[r] = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
           pm10[r] = p.postMask ? __ldg(p.postMask + pr) : 1.f;
         } else {
@@ -501,7 +517,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       for (int r = 0; r < RW; ++r) {
         const int row = a0 + cwarp * RW + r;
         if (row < p.A) {
-          const int pr = (row < p.q1) ? row : (row % p.q1);
+          const int pr = atomLocalRow(row, p.q1);
           tg10[r] = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
           pm10[r] = p.postMask ? __ldg(p.postMask + pr) : 1.f;
         } else {
@@ -562,7 +578,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
           reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
               make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
         } else {
-          const int pr = (row < p.q1) ? row : (row % p.q1);
+          const int pr = atomLocalRow(row, p.q1);
           float4 xv = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
           if constexpr (NO_RES) {
             const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
@@ -622,7 +638,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
       tma3(st + 16384u, &p.tm_w, full + s, 64, 0, s);
     }
   }
-  const int a0 = (int)blockIdx.x * NA;
+  const int a0 = atomTileIdx5(p.A, p.q1) * NA;
   if constexpr (QKV_PRE) {
     const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
     const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
@@ -653,7 +669,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
       for (int r = 0; r < RW; ++r) {
         const int row = a0 + warp * RW + r;
         if (row < p.A) {
-          const int pr = (row < p.q1) ? row : (row % p.q1);
+          const int pr = atomLocalRow(row, p.q1);
           qs5[r] = __ldg(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
           qh5[r] = __ldg(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
           ks5[r] = __ldg(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
@@ -717,7 +733,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
           const int srow = warp * RW + r, row = a0 + srow;
           uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
           if (row < p.A) {
-            const int pr = (row < p.q1) ? row : (row % p.q1);
+            const int pr = atomLocalRow(row, p.q1);
             float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
             if (p.prevAtt) {
               const float4 ya = u2f4(__ldg(reinterpret_cast<const uint2*>(p.prevAtt + (size_t)row * 128) + lane));
@@ -770,7 +786,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
           hq = __ldg(reinterpret_cast<const uint2*>(p.xqIn + (size_t)row * 128) + lane);
           hk = __ldg(reinterpret_cast<const uint2*>(p.xkIn + (size_t)row * 128) + lane);
         } else {
-          const int pr = (row < p.q1) ? row : (row % p.q1);
+          const int pr = atomLocalRow(row, p.q1);
           float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
           if (p.prevY || p.prevAtt) {
             if (p.prevAtt) {

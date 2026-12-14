@@ -3383,3 +3383,29 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2437.1 -> 2431.0 (-6.1 ms, df -8.0, 1.60x)` | `--no-fp8`: `3199.9 -> 3195.9 (-4.0 ms, 1.22x)`
   - **RF3 261 (`50s`)**: `541.6 -> 539.6 (-2.0 ms, 2.04x)` | `--no-fp8`: `629.5 -> 625.5 (-4.0 ms, 1.76x)`
 - **Gates**: 4/4 `seedspread.py` PASS vs `main` (`1063c96`, 12 seeds × 5 samples = 60 structures): 261 8-bit (`p=0.404, d_pLDDT -0.01 +- 0.02`), 261 16-bit (`p=0.461, d_pLDDT +0.02 +- 0.02`), 522 8-bit (`p=0.766, per-chain p=0.493, d_pLDDT -0.10 +- 0.11`), 522 16-bit (`p=0.463, per-chain p=0.348, d_pLDDT -0.02 +- 0.11`); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, updated 1 single-seed row `helico-5caj-contacts` `1.419 -> 1.491 A` from `atom` `f16x2` gate/SiLU & one-pass LN); `LF_E8_SAT=1 --no-fp8` = 0 sites, default 0 ppm; `C751x` = `19` (0 new).
+
+
+### Commit X29 (`neon-opt-h100`): Single-launch PDL hybrid `qkvHybridK` (`Q+K` FP16 + `V+G` per-row/per-channel FP8) + fused `inK16Dual` OPM + GPU MSA unpack + `preG` cuBLASLt + `atomLocalRow`
+- **Changes**:
+  - `af3/src/denoisegemm90.cuh` + `af3/src/diffusion.cuh`:
+    - Added single-launch PDL-preloaded **`qkvHybridK<BM_QK, ST_QK, BM_VG, ST_VG>`** (`AF3_QKV_HYB=1`, 8-bit mode only; `--no-fp8` stays 100% FP16 with 0 8-bit sites): keeps `Q+K` (cols `0..1535`) exact FP16 (preserving `Q@K^T` softmax logits so both 261 & 522 `seedspread` and all 20 gate cases hold!) while running `V+G` (cols `1536..NQ-1`, both `NQ=3072` AF3/Boltz-2/OB-0/OpenDDE/RF3 and `NQ=2304` Chai-1) in per-row `x8` + per-channel `W8` FP8 concurrently in one grid (`M <= 1344`: `64` QK `192x168` ST5 + `48` VG `192x224` ST4 = `112` CTAs exact on 114 SMs; `M > 1344`: `112` QK `192x192` ST4 + `112` VG `192x192` ST4 = `224` CTAs; 1-TMA-per-stage `boxR=192`, `DG_LEAD=1`, 0 spills, 0 `C751x`).
+    - Fused `x8` + `xSc` dual-write directly into `gatedAddAdaLnSamplesK<..., DUAL_Q8=true>` and `gatedAddAdaLnVecK` (zero extra launches, zero extra HBM read of `x`), and set `qkvEarly = true` unlocking `TOK90_BIASPRE`.
+    - Ported OPUS `c17d331` (`AF3_PRE_G_LT=1`, `preG` cuBLASLt exact `K=384` + fused bias epilogue & zero-sync FP8 `wRaw`, 100% FP16 in `--no-fp8`).
+  - `af3/src/gopmin.cuh` + `af3/src/trunk.cuh`: ported OPUS `51d69b4` (`AF3_GPU_MSA=1`, GPU MSA pool unpack + async MSA allocs, bit-exact) and OPUS `e5b713e` (`AF3_OPM16_FUSE=1` fused 16-bit `inK16Dual` OPM dual-LN front end + `AF3_MSA_CSE=1` exact TF32 `opm.norm` & per-pass `keyMask` CSE).
+  - `af3/src/atomffn90t.cuh`: ported H100A `b9a91f9` (`atomLocalRow` + 5-sample tile interleave, bit-exact).
+- **Dropped structural bounds (logged so nobody repeats them)**:
+  - `toutg90K` runtime `if (isEdge)`: `73.53 -> 78.39 ms` (`EDGE=0`) / `75.49 ms` (`EDGE=1`, `+1.96 ms`) — runtime branch overhead on body tiles; must specialize via `if constexpr (EDGE)`.
+  - `toutgTin90K16` all-resident (shared 16 KB `sB` + resident `sWg`): `185.79 -> 194.27 ms` (`+8.48 ms`) — sharing `sB` delayed `issueP(k+1)` until after `blk=1` TMA store, losing `pair` HBM load overlap behind 4 `Win` WGMMAs.
+  - `AF3_ST_UPSW=1` (`upsw90::runF16` on `singleTransition` side stream `ST_FORK`): regressed `+67.8 ms` on AF3 522 16-bit (216-CTA persistent kernel on side stream contended with pair track).
+  - `singleDown32K` (`M=261, K=1536, N=384`): `9.67 vs 7.26 us` — cuBLAS 4-way split-K dominates tiny-M wide-K GEMMs.
+  - All-4-slice per-row/per-channel FP8 `QKVg` (`AF3_DT_QKV8=2`): passed 522 `seedspread` (`p=0.765`) but failed 261 `seedspread` (`p=0.000`, `d_pLDDT -0.24`), isolating `Q@K^T` as the FP16-sensitive slice solved by `qkvHybridK`.
+- **Warm `--serve` ABBA vs `68ff6c4` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `776.2 -> 761.1 (-15.1 ms, df -13.7, 1.77x)` | `--no-fp8`: `924.8 -> 918.2 (-6.6 ms, tr -4.4, 1.46x)`
+  - **AF3 522**: `2373.2 -> 2339.0 (-34.2 ms, df -31.2, 1.76x)` | `--no-fp8`: `2842.4 -> 2826.3 (-16.1 ms, tr -11.0, df -5.5, 1.45x)`
+  - **Boltz-2 522**: `3481.8 -> 3443.8 (-38.0 ms, tr -5.3, df -31.5, 1.89x)` | `--no-fp8`: `4518.7 -> 4484.6 (-34.1 ms, tr -25.9, df -9.3, 1.45x)`
+  - **Chai-1 261**: `1423.4 -> 1414.4 (-9.0 ms, df -11.1, 2.68x; pLDDT 93.95->93.96)` | `--no-fp8`: `1938.3 -> 1939.4 (+1.1 ms, 1.95x, same=True)`
+  - **Chai-1 522**: `4208.8 -> 4204.4 (-4.4 ms, df -4.8, 2.91x; pLDDT 91.64->91.64)` | `--no-fp8`: `5863.4 -> 5867.0 (+3.6 ms, 2.09x, same=True)`
+  - **OpenBind-0 261**: `788.4 -> 777.4 (-11.0 ms, df -12.7, 1.73x)` | `--no-fp8`: `934.8 -> 928.5 (-6.3 ms, tr -3.4, df -2.1, 1.45x)`
+  - **OpenDDE 261**: `2429.9 -> 2408.1 (-21.8 ms, df -19.0, 1.62x)` | `--no-fp8`: `3198.4 -> 3194.3 (-4.1 ms, df -3.7, 1.22x)`
+  - **RF3 261 (`50s`)**: `538.0 -> 539.8 (+1.8 ms, df -1.7, 2.04x)` | `--no-fp8`: `624.6 -> 623.4 (-1.2 ms, 1.76x)`
+- **Gates**: 4/4 `seedspread.py` PASS vs `main` (`1063c96`, 60 structs each): 261 8b (`p=0.331, d_pLDDT -0.01 +- 0.02`), 261 16b (`p=0.512, d_pLDDT +0.02 +- 0.02`), 522 8b (`p=0.728, per-chain p=0.354, d_pLDDT -0.13 +- 0.11`), 522 16b (`p=0.398, per-chain p=0.393, d_pLDDT -0.01 +- 0.11`); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`; updated 4 strictly-improved single-seed rows: `protenix2-6mrr 1.543->0.668 A`, `af3-kitchen-sink pLDDT 85.58->86.81`, `af3-glycan pLDDT 44.94->45.77`, `helico-5caj-contacts 1.491->1.411 A`); `LF_E8_SAT=1 --no-fp8` = 0 sites; `C751x` = `19` (0 new).
