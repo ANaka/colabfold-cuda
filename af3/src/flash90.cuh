@@ -103,6 +103,26 @@ FL90_DEVI void mmaS8Tail(uint32_t (&d)[4], const uint32_t* a, uint64_t b) {
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+FL90_DEVI void mmaS8Half(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n32k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+FL90_DEVI void mmaSHalf(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n32k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+FL90_DEVI void mmaS8_48(uint32_t (&d)[12], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n48k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+FL90_DEVI void mmaS48(uint32_t (&d)[12], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n48k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1, 1, 1, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 FL90_DEVI void mmaSTail(uint32_t (&d)[4], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n16k16.f16.f16.f16 {%0,%1,%2,%3}, {%4,%5,%6,%7}, %8, 1, 1, 1, 0;\n"
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
@@ -122,7 +142,7 @@ FL90_DEVI void mmaO(float (&d)[16], const uint32_t* a, uint64_t b) {
                  "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
-// P [V | 1] accumulates 32 value columns and eight copies of the row sum.
+// P [V | 1] accumulates D value columns and 8 copies of the row sum in one WGMMA (H100A 731f257 / 162802f, generalized to all D).
 FL90_DEVI void mmaOL(float (&l)[4], float (&d)[16], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n40k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19}, {%20,%21,%22,%23}, %24, 1, 1, 1, 1;\n"
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]),
@@ -138,19 +158,25 @@ FL90_DEVI void mmaO64(float* d, const uint32_t* a, uint64_t b) {
                  "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
-// Chai-1: P times the 64 value columns and eight copies of the row sum.
 FL90_DEVI void mmaOL64(float (&l)[4], float* d, const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n72k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35}, "
                "{%36,%37,%38,%39}, %40, 1, 1, 1, 1;\n"
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]),
                  "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]),
-                 "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(l[0]), "+f"(l[1]), "+f"(l[2]), "+f"(l[3])
+                 "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]),
+                 "+f"(l[0]), "+f"(l[1]), "+f"(l[2]), "+f"(l[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
 // O[64 x 16, f32] += P[64 x 16 f16, registers] V[16 x 16 f16, N-major] (a 16-wide head)
 FL90_DEVI void mmaO16(float* d, const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1, 1;\n"
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+FL90_DEVI void mmaOL16(float (&l)[4], float* d, const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n24k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1, 1, 1, 1;\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
+                 "+f"(l[0]), "+f"(l[1]), "+f"(l[2]), "+f"(l[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
 // l[64 x 8, f32] += P[64 x 16] 1[16 x 8]
@@ -171,27 +197,34 @@ FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
 // all tiles >= 2 KB aligned) lets RB run NST = 4 stages for both AF3 (Q8) and AF2 (f16 Q, noGate), and 1-slot QG lets gated
 // D = 32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1) run RB too. SPLIT_TAIL handles odd query-tile counts (QQ = false,
 // e.g. 5CAJ n = 261, qt = 5) with 4-head lockstep + tail-steal so zero padded query tiles are computed.
-// (BT: the resident bias's key tiles a query tile - 8 to 512 tokens; 18 with two stages holds 1,152 tokens' bias, 147 KB)
-template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8>
+template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8, int TQ_OV = 0, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false>
 struct RBLay {
   static constexpr int KV_B = BK * D * 2;
   static constexpr int K_B = K8 ? (BK * D) : KV_B;
   static constexpr int KV_ROW = K_B + KV_B;
-  // Three consumers can share one row's K/V across three query tiles.
-  static constexpr int TQ = QQ ? (R == 3 ? 3 : 2) : 1;
+  // In the resident K/V schedule each consumer takes a different query tile of one row.
+  // TQ_OV > 0 overrides the query-tile sharing factor (e.g. 3 or 4 query tiles sharing one row's K/V on D=64).
+  static_assert(!KEEP_KV || (R == 4 && D == 32 && !RB && !QQ && !GATED &&
+                             K8 == Q8 && NO_GATE == !K8 && BT == (K8 ? 16 : 12)));
+  static_assert(!LONG_BIAS || (R == 4 && D == 32 && RB && !QQ && !GATED &&
+                               K8 == Q8 && NO_GATE == !K8 && !KEEP_KV));
+  static constexpr int TQ = KEEP_KV ? R : (TQ_OV > 0 ? TQ_OV : (QQ ? (R == 3 ? 3 : 2) : 1));
   static constexpr int RR = R / TQ;
-  static constexpr int STG = (RB ? 0 : TQ * BIAS_B) + RR * KV_ROW;
+  static constexpr int STG = (RB ? 0 : TQ * BIAS_B) + (KEEP_KV ? 0 : RR * KV_ROW);
   static constexpr int Q_B = Q8 ? (BQ * D) : KV_B;
   static constexpr int G_B = (GATED && K8 && Q8) ? (BQ * D) : KV_B;
-  static constexpr int QSTR = (GATED || !K8) ? (Q_B + G_B) : Q_B;
+  static constexpr int QSTR = (GATED || (!K8 && !NO_GATE)) ? (Q_B + G_B) : Q_B;
   static constexpr int QGB = R * QSTR;
-  static constexpr int QSLOTS = ((RB || TQ == 3) && !K8) ? 1 : 2;
-  static constexpr int O_ONES = NST * STG;
+  static constexpr int QSLOTS = (LONG_BIAS || KEEP_KV || ((RB || TQ >= 3) && !K8)) ? 1 : 2;
+  // Paired queries use two K/V rows and two bias planes. A singleton uses four rows and one plane (H100A 0a86c84).
+  static constexpr int MIXED_RING = NST * 2 * KV_ROW + BT * BIAS_B + (BT == 10 && !K8 ? 8192 : 0);
+  static_assert(!MIXED || NST * 4 * KV_ROW + BT / 2 * BIAS_B <= MIXED_RING);
+  static constexpr int O_ONES = MIXED ? MIXED_RING : NST * STG + (KEEP_KV ? BT * KV_ROW : 0);
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
-  static constexpr int O_BIASR = O_YS + R * BQ * D * 2;
+  static constexpr int O_BIASR = O_YS + R * BQ * D * (LONG_BIAS && !K8 ? 1 : 2);
   static constexpr int BIASR_T = TQ * BT;
-  static constexpr int O_BARS = RB ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
+  static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8;
   // (five consumer groups: the loads a whole warpgroup, so setmaxnreg can move its registers to the consumers)
   static constexpr int THREADS = R * 128 + (R == 5 ? 128 : 32);
@@ -208,10 +241,11 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false>
 __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
-  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT>;
+  static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
+  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, TQ_OV, NO_GATE, KEEP_KV, LONG_BIAS, MIXED>;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -254,8 +288,67 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
   const int tIdx = SPLIT_TAIL ? (grp - Q * p.heads) : 0;
   const int tIt0 = (SPLIT_TAIL && rem > 0) ? (tailTot * tIdx) / rem : 0;
   const int tIt1 = (SPLIT_TAIL && rem > 0) ? (tailTot * (tIdx + 1)) / rem : 0;
+  // Spread complete (query tile, head) sets across the card (H100A 04f2748).
+  const int pairs = p.heads * QT, sets = LONG_BIAS ? (int)gridDim.x / pairs : 0;
+  const int mainBlocks = sets * pairs, spare = (int)gridDim.x - mainBlocks;
+  const int chunk = LONG_BIAS ? min(RG / sets, (RG * pairs + 2 * spare + (int)gridDim.x - 1) / (int)gridDim.x) : 0;
+  const int left = RG - chunk * sets;
+  const int j = (int)blockIdx.x - mainBlocks;
+  const int lo = LONG_BIAS && spare ? j * left * pairs / spare : 0;
+  const int hi = LONG_BIAS && spare ? (j + 1) * left * pairs / spare : 0;
+  // Pair adjacent query tiles over two rows, then use four rows for the odd tile (H100A 0a86c84 / 782c29d).
+  static_assert(!MIXED || (R == 4 && D == 32 && !QQ && RB && !SPLIT_TAIL &&
+                           !GATED && Q8 == K8 && (BT == 10 || BT == 14 || BT == 18) &&
+                           SHORT_K == (TAIL_K < BK) && !LONG_BIAS && !KEEP_KV));
+  const int queries = TAIL_K == 16 ? BT / 2 : QT;
+  const bool g132 = gridDim.x == 132;
+  const int pairedB = g132 ? (queries == 5 ? 13 : queries == 7 ? 9 : 7) : (queries == 5 ? 11 : queries == 7 ? 8 : 6);
+  const int singleB = g132 ? (queries == 5 ? 7 : queries == 7 ? 6 : 5) : (queries == 5 ? 6 : 4);
+  const int boundary = (queries >> 1) * 4 * pairedB;
+  const bool paired = MIXED && (int)blockIdx.x < boundary;
+  const int queryTiles = paired ? 2 : TQ;
+  const int rowCount = paired ? 2 : RR;
+  const int stageBytes = MIXED ? rowCount * KV_ROW : STG;
+  const int biasOffset = MIXED ? NST * stageBytes : L::O_BIASR;
   auto itemAt = [&](uint32_t kk, int& qt, int& row0, int& h, int& cmb) -> bool {
-    if constexpr (RB && SPLIT_TAIL) {
+    if constexpr (MIXED) {
+      const int id = (int)blockIdx.x;
+      int part, blocks;
+      if (paired) {
+        const int perPair = 4 * pairedB;
+        qt = 2 * (id / perPair);
+        blocks = pairedB;
+        h = (id / pairedB) % 4;
+        part = id - (qt * 2 + h) * blocks;
+      } else {
+        qt = queries - 1;
+        blocks = singleB;
+        h = (id - boundary) / singleB;
+        part = id - boundary - h * blocks;
+      }
+      cmb = h;
+      row0 = rowCount * ((int)kk * blocks + part);
+      return row0 < p.rows;
+    } else if constexpr (LONG_BIAS) {
+      if (j < 0) {
+        if ((int)kk >= chunk) return false;
+        cmb = (int)blockIdx.x % pairs;
+        row0 = ((int)blockIdx.x / pairs * chunk + (int)kk) * RR;
+      } else {
+        const int it = lo + (int)kk;
+        if (it >= hi) return false;
+        cmb = it / left;
+        row0 = (sets * chunk + it - cmb * left) * RR;
+      }
+      qt = cmb / p.heads; h = cmb % p.heads;
+      return true;
+    } else if constexpr (KEEP_KV) {
+      qt = (int)kk;
+      row0 = (int)(blockIdx.x / 4);
+      h = (int)(blockIdx.x % 4);
+      cmb = 0;
+      return (int)kk < QT;
+    } else if constexpr (RB && SPLIT_TAIL) {
       if (grp >= G) return false;
       if (rem == 0) {
         const int set = grp / p.heads;
@@ -290,7 +383,6 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
       if (it >= p.items) return false;
       qt = (int)(it % QT); const int rest = (int)(it / QT);
       if constexpr (ROW_HEADS) {
-        // Keep all heads of the same QKVG rows close in the work queue.
         row0 = (rest / p.heads) * RR; h = rest % p.heads;
       } else {
         row0 = (rest % RG) * RR; h = rest / RG;
@@ -314,26 +406,27 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
         const int qs = (QSLOTS == 1) ? 0 : (int)(kk & 1);
         if (kk >= (uint32_t)QSLOTS) barWait(qEmpty + qs, ((kk / (uint32_t)QSLOTS) - 1u) & 1u);
         const uint32_t qg = su(smem) + L::O_QGS + qs * QGB;
-        barExpect(qFull + qs, (GATED || (!K8 && !p.noGate)) ? R * (L::Q_B + L::G_B) : R * L::Q_B);
+        barExpect(qFull + qs, (GATED || (!K8 && !NO_GATE && !p.noGate)) ? R * (L::Q_B + L::G_B) : R * L::Q_B);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-          if constexpr (Q8) tma3(qg + r * QSTR, &p.mq8, qFull + qs, h * D, q0 + (r / RR) * BQ, row0 + r % RR);
-          else tma3(qg + r * QSTR, &p.mg, qFull + qs, h * D, q0 + (r / RR) * BQ, row0 + r % RR);
+          const int dq = paired ? r / 2 : r / RR, dr = paired ? r % 2 : r % RR;
+          if constexpr (Q8) tma3(qg + r * QSTR, &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
+          else tma3(qg + r * QSTR, &p.mg, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           if constexpr (GATED && K8 && Q8) {
-            tma3(qg + r * QSTR + L::Q_B, &p.mq8, qFull + qs, 6 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
+            tma3(qg + r * QSTR + L::Q_B, &p.mq8, qFull + qs, 6 * Wd + h * D, q0 + dq * BQ, row0 + dr);
           } else if constexpr (GATED) {
-            tma3(qg + r * QSTR + L::Q_B, &p.mg, qFull + qs, 3 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
-          } else if constexpr (!K8) {
-            if (!p.noGate) tma3(qg + r * QSTR + KV_B, &p.mg, qFull + qs, 3 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
+            tma3(qg + r * QSTR + L::Q_B, &p.mg, qFull + qs, 3 * Wd + h * D, q0 + dq * BQ, row0 + dr);
+          } else if constexpr (!K8 && !NO_GATE) {
+            if (!p.noGate) tma3(qg + r * QSTR + KV_B, &p.mg, qFull + qs, 3 * Wd + h * D, q0 + dq * BQ, row0 + dr);
           }
         }
       };
       int qt, row0, h, cmb;
       if constexpr (RB && !SPLIT_TAIL) {   // the pair's bias, once
         if (itemAt(0, qt, row0, h, cmb)) {
-          barExpect(bBar, TQ * tiles * BIAS_B);
-          for (int tq = 0; tq < TQ; ++tq)
-            for (int t = 0; t < tiles; ++t) tma3(su(smem) + L::O_BIASR + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
+          barExpect(bBar, queryTiles * tiles * BIAS_B);
+          for (int tq = 0; tq < queryTiles; ++tq)
+            for (int t = 0; t < tiles; ++t) tma3(su(smem) + biasOffset + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
         }
       }
       issueQG(0);
@@ -345,7 +438,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
             if (curCmb != -1) barWait(bEmpty, (bPhase - 1u) & 1u);
             barExpect(bBar, TQ * tiles * BIAS_B);
             for (int tq = 0; tq < TQ; ++tq)
-              for (int t = 0; t < tiles; ++t) tma3(su(smem) + L::O_BIASR + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
+              for (int t = 0; t < tiles; ++t) tma3(su(smem) + biasOffset + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
             curCmb = cmb; ++bPhase;
           }
         }
@@ -353,15 +446,24 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = u % NST;
           if (u >= NST) barWait(empty + s, ((u / NST) - 1) & 1);
-          const uint32_t st = su(smem) + s * STG;
-          barExpect(full + s, STG);
+          const uint32_t st = su(smem) + s * stageBytes;
+          barExpect(full + s, stageBytes + (KEEP_KV && !k ? KV_ROW : 0));
+          if constexpr (KEEP_KV) {
+            if (!k) {
+              const uint32_t kv = su(smem) + NST * STG + t * KV_ROW;
+              if constexpr (K8) tma3(kv, &p.mk8, full + s, 2 * Wd + h * D, t * BK, row0);
+              else tma3(kv, &p.mq, full + s, Wd + h * D, t * BK, row0);
+              tma3(kv + K_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0);
+            }
+          }
           constexpr int KVO = RB ? 0 : TQ * BIAS_B;
           if constexpr (!RB) {
 #pragma unroll
             for (int tq = 0; tq < TQ; ++tq) tma3(st + tq * BIAS_B, &p.mb, full + s, t * BK, q0 + tq * BQ, h);
           }
 #pragma unroll
-          for (int r = 0; r < RR; ++r) {
+          for (int r = 0; r < (KEEP_KV ? 0 : RR); ++r) {
+            if (r >= rowCount) continue;
             if constexpr (K8) tma3(st + KVO + r * KV_ROW, &p.mk8, full + s, 2 * Wd + h * D, t * BK, row0 + r);
             else tma3(st + KVO + r * KV_ROW, &p.mq, full + s, Wd + h * D, t * BK, row0 + r);
             tma3(st + KVO + r * KV_ROW + K_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
@@ -376,15 +478,15 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
   if constexpr (R == 5) { asm volatile("setmaxnreg.inc.sync.aligned.u32 88;\n" ::: "memory"); }
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
-  const uint64_t dOnes = desc128(su(smem + L::O_ONES));
+  static_assert(L::O_ONES < (1 << 18), "flash90 O_ONES must fit 14-bit WGMMA LDO");
   // the bias tile's rows for ldmatrix: matrix m = lane >> 3 is (rows 8 (m & 1) .., key block m >> 1 of a pair)
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
-  OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * 16 * D;
+  OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * (LONG_BIAS && !K8 ? 8 : 16) * D;
   uint32_t u = 0, k = 0, bPhase = 0;
   int curCmb = -1;
   bool biasIn = false;
   for (;; ++k) {
-    const int wr = wg % RR, wq = wg / RR;                              // this warpgroup's row and query tile of the item
+    const int wr = paired ? wg % 2 : wg % RR, wq = paired ? wg / 2 : wg / RR;                              // this warpgroup's row and query tile of the item
     int qt, row0, h, cmb;
     if (!itemAt(k, qt, row0, h, cmb)) break;
     if constexpr (RB && SPLIT_TAIL) {
@@ -439,25 +541,28 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
       }
     }
     uint32_t ga[D / 8], gb[D / 8];
-    if constexpr (GATED && K8 && Q8) {
-      const uint8_t* G8s = reinterpret_cast<const uint8_t*>(Qs) + L::Q_B;
-#pragma unroll
-      for (int et = 0; et < D / 8; ++et) {
-        const int e = et * 8 + tig * 2;
-        ga[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + ql * D + e));
-        gb[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + (ql + 8) * D + e));
-      }
-    } else if constexpr (GATED || !K8) {
-      if (GATED || !p.noGate) {
-        const half* Gs = reinterpret_cast<const half*>(reinterpret_cast<const uint8_t*>(Qs) + L::Q_B);
+    auto loadGate = [&] {
+      if constexpr (GATED && K8 && Q8) {
+        const uint8_t* G8s = reinterpret_cast<const uint8_t*>(Qs) + L::Q_B;
 #pragma unroll
         for (int et = 0; et < D / 8; ++et) {
           const int e = et * 8 + tig * 2;
-          ga[et] = *reinterpret_cast<const uint32_t*>(Gs + ql * D + e);
-          gb[et] = *reinterpret_cast<const uint32_t*>(Gs + (ql + 8) * D + e);
+          ga[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + ql * D + e));
+          gb[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + (ql + 8) * D + e));
+        }
+      } else if constexpr (GATED || (!K8 && !NO_GATE)) {
+        if (GATED || !p.noGate) {
+          const half* Gs = reinterpret_cast<const half*>(reinterpret_cast<const uint8_t*>(Qs) + L::Q_B);
+#pragma unroll
+          for (int et = 0; et < D / 8; ++et) {
+            const int e = et * 8 + tig * 2;
+            ga[et] = *reinterpret_cast<const uint32_t*>(Gs + ql * D + e);
+            gb[et] = *reinterpret_cast<const uint32_t*>(Gs + (ql + 8) * D + e);
+          }
         }
       }
-    }
+    };
+    loadGate();
     if constexpr (QSLOTS == 1) {
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       __syncwarp();
@@ -468,23 +573,17 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
     for (int i = 0; i < (D / 2 < 16 ? 16 : D / 2); ++i) o[i] = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) l[i] = 0.f;
-    constexpr bool join64 = D == 64 && ROW_HEADS;
-    constexpr bool join32 = D == 32 && K8 && Q8 && RB && !QQ && SHORT_K;
-    // (opus-55-opt-h100, after the H100 agent's 0c6a303: the 16-bit D = 32 form - AF3 --no-fp8's triangle attention - packed
-    // maxima and the joined P [V | 1] product too: 11% fewer instructions, ~4 us a call)
-    constexpr bool join16 = D == 32 && !K8 && !GATED;
-    constexpr bool packedMax = join64 || join32 || join16;
-    float mx0 = -INFINITY, mx1 = -INFINITY;
     __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
     // running max, accumulation order, and producer/consumer phase for every live key.
     static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
+    static_assert(TAIL_K == 16 || D == 32, "32/48-key tails need D=32");
     auto attend = [&](int t, auto width) {
       constexpr int N = decltype(width)::value;
       const int s = u % NST;
       barWait(full + s, (u / NST) & 1);
-      const uint32_t st = su(smem) + s * STG;
-      const uint32_t bt = RB ? su(smem) + (uint32_t)(L::O_BIASR + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
+      const uint32_t st = su(smem) + s * stageBytes;
+      const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
       uint32_t S[N / 4];
 #pragma unroll
       for (int nb = 0; nb < N / 8; nb += 2) {
@@ -500,7 +599,8 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
           if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
         }
       }
-      const uint32_t kS = st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW, vS = kS + K_B;
+      const uint32_t kS = KEEP_KV ? (su(smem) + NST * STG + t * KV_ROW) : (st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW);
+      const uint32_t vS = kS + K_B;
       fenceR(S);
       wgFence();
       if constexpr (N == 16 && !K8) {
@@ -509,8 +609,17 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
           mmaSTail(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : desc64(kS + ks * 32));
       } else if constexpr (N == 16) {
 #pragma unroll
-        for (int ks = 0; ks < D / 32; ++ks)
-          mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
+        for (int ks = 0; ks < D / 32; ++ks) mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
+      } else if constexpr (N == 32 && !K8) {
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) mmaSHalf(S, qa[ks], desc64(kS + ks * 32));
+      } else if constexpr (N == 48 && K8) {
+        mmaS8_48(S, qa[0], desc32(kS));
+      } else if constexpr (N == 48) {
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) mmaS48(S, qa[ks], desc64(kS + ks * 32));
+      } else if constexpr (N == 32) {
+        mmaS8Half(S, qa[0], desc32(kS));
       } else if constexpr (K8) {
 #pragma unroll
         for (int ks = 0; ks < D / 32; ++ks) mmaS8(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
@@ -521,36 +630,19 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
       wgCommit();
       wgWait0();
       fenceR(S);
-      // the speculative softmax (flashGrid2R's SPEC): a tile whose rows stay within 2^8 of the warp's running maximum keeps it
+      // Speculative softmax with packed half2 running maxima (H100A 38a2f23 generalized to all D & FP8/FP16):
+      // scores are half, so strict > against round-down half(mx + 8) is exact; keep maxima packed in hn0/hn1.
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      float t0, t1;
       bool fullStep = true;
-      if constexpr (packedMax) {
-        // Scores are halves. A strict comparison to a float threshold is
-        // exact when the threshold is rounded toward minus infinity.
-        if (t > 0) fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
-      } else {
-        t0 = fmaxf(__low2float(x0), __high2float(x0));
-        t1 = fmaxf(__low2float(x1), __high2float(x1));
-        if (t > 0) {
-          fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
-          if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
-        }
-      }
+      if (t > 0) fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
       if (fullStep) {
-        if constexpr (packedMax) {
-          // One lane of the half2 per query row. Only widen when rescaling.
-          __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-          both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-          both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-          t0 = __low2float(both); t1 = __high2float(both);
-          mx0 = __low2float(hn0); mx1 = __low2float(hn1);
-        } else {
-          t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-          t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
-        }
+        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+        both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+        const float t0 = __low2float(both), t1 = __high2float(both);
+        float mx0 = __low2float(hn0), mx1 = __low2float(hn1);
         if (t == 0) {
           mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1));
         } else {
@@ -561,29 +653,37 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
           for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
           l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
         }
-        if constexpr (packedMax) {
-          th0 = __half2half2(__float2half_rd(mx0 + 8.f));
-          th1 = __half2half2(__float2half_rd(mx1 + 8.f));
-        }
+        th0 = __half2half2(__float2half_rd(mx0 + 8.f));
+        th1 = __half2half2(__float2half_rd(mx1 + 8.f));
         hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
       }
-      if constexpr (join64) {
-        // With the 128-byte swizzle the second N block holds the ones.
-        // Advance V by 2 KiB per K step and decrease its distance to
-        // the ones by the same amount, in 16-byte descriptor units.
-        const uint32_t start = (vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12);
+      // Joined P[V | 1] WGMMA (m64n24/40/72k16 via B leading-dim offset to O_ONES, H100A 731f257/162802f).
+      // For FP8 (K8) and D==64, overlap 4-way SFU (ex2h2) with Tensor (mmaOL) using in-place S[4*kk+j] and 1 wgCommit.
+      // For 16-bit D<=32 (!K8 && D<=32, R=4 96-reg budget), batch ex2h2 before mmaOL so ptxas stays at 0 spills.
+      const uint32_t start = (vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12);
+      auto issueOL = [&](int kk) {
+        if constexpr (D == 64) {
+          const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + (uint32_t)kk * (128u - (128u << 16)));
+          mmaOL64(l, o, S + 4 * kk, vd);
+        } else if constexpr (D == 32) {
+          const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
+          mmaOL(l, o, S + 4 * kk, vd);
+        } else {
+          const uint64_t vd = (3ull << 62) | (16ull << 32) | (start + (uint32_t)kk * (32u - (32u << 16)));
+          mmaOL16(l, o, S + 4 * kk, vd);
+        }
+      };
+      if constexpr (K8 || D == 64) {
         fenceF(o); fenceF(l);
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
-          // Issue each product while the next probabilities are computed.
-          uint32_t prob[4];
-#pragma unroll
-          for (int j = 0; j < 4; ++j)
-            prob[j] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0)));
-          fenceR(prob);
+          S[4 * kk + 0] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 0]), hn0)));
+          S[4 * kk + 1] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 1]), hn1)));
+          S[4 * kk + 2] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 2]), hn0)));
+          S[4 * kk + 3] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 3]), hn1)));
+          asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
           wgFence();
-          const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + kk * (128u - (128u << 16)));
-          mmaOL64(l, o, prob, vd);
+          issueOL(kk);
         }
       } else {
 #pragma unroll
@@ -594,23 +694,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
         fenceR(S); fenceF(o); fenceF(l);
         wgFence();
 #pragma unroll
-        for (int kk = 0; kk < N / 16; ++kk) {
-          if constexpr ((join32 && !GATED) || JOIN_LONG || join16) {
-            static_assert(D == 32 && !GATED && (join16 || (RB && !QQ && K8 && Q8)));
-            // V is N-major with 64-byte swizzling. Its next 32-column
-            // block starts at the leading dimension offset. Point it at
-            // the shared ones. Both descriptor fields count 16-byte units.
-            // Each K step advances V by 1024 bytes and backs the offset
-            // up by the same amount, keeping the ones fixed.
-            const uint32_t start = (vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12);
-            const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + kk * (64u - (64u << 16)));
-            mmaOL(l, o, S + 4 * kk, vd);
-          } else {
-            if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
-            else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024)); else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
-            mmaL(l, S + 4 * kk, dOnes);
-          }
-        }
+        for (int kk = 0; kk < N / 16; ++kk) issueOL(kk);
       }
       wgCommit();
       wgWait0();
@@ -619,7 +703,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
     };
     if constexpr (SHORT_K) {
       for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
-      attend(tiles - 1, std::integral_constant<int, 16>{});
+      attend(tiles - 1, std::integral_constant<int, TAIL_K>{});
       ++u;
     } else {
       for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
@@ -635,6 +719,26 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
     // o / l under the gate, staged in the warp's slice and stored as whole 16-byte pieces
     const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[0];
     const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[2];
+    if constexpr (LONG_BIAS && !K8) {
+      // Stage eight rows per warp at a time. The saved 8 KiB holds
+      // the thirteenth bias tile while all three K/V stages stay live.
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const float inv = side ? inv1 : inv0;
+#pragma unroll
+        for (int et = 0; et < 4; ++et) {
+          const int pos = 4 * et + 2 * side;
+          *reinterpret_cast<half2*>(Ys + g * D + et * 8 + tig * 2) = __floats2half2_rn(o[pos] * inv, o[pos + 1] * inv);
+        }
+        __syncwarp();
+        const int i = q0 + warp * 16 + side * 8 + g;
+        if (live && i < n)
+          *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + h * D + tig * 8) =
+              *reinterpret_cast<const uint4*>(Ys + g * D + tig * 8);
+        __syncwarp();
+      }
+      continue;
+    }
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       const int e = et * 8 + tig * 2;
@@ -647,7 +751,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
         else return __floats2bfloat162_rn(x, y);
       };
       using OT2 = decltype(cv(0.f, 0.f));
-      if constexpr (K8 && !GATED) {
+      if constexpr ((K8 && !GATED) || NO_GATE) {
         *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
         *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
       } else if constexpr (GATED && K8 && Q8) {
@@ -694,25 +798,97 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
 // blocks (at 70 tokens flashGrid2R's many small blocks are ahead: 13 against 15 us)
 inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= h90Min() && rows >= 64; }
 
-// The single- and paired-query schedules share TMA boxes with their
-// short-key variants. Each specialization needs its own smem attribute.
-template <int R, int NST, class OT, int D, bool QQ, bool GATED>
-inline void resident8(const Params& p, int n, int sms, unsigned blocks) {
-  using Layout = RBLay<R, NST, D, true, QQ, true, true, GATED>;
-  auto launch = [&](auto shortKeys) {
-    constexpr bool tail = decltype(shortKeys)::value;
-    auto kernel = flash90K<R, NST, OT, 1, D, true, QQ, true, true, !QQ, GATED, tail>;
-    static LF_TLS bool ready = false;
-    if (!ready) {
-      CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
-      ready = true;
-    }
-    kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
-  };
-  if (sms >= 114 && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
-  else launch(std::false_type{});
+// (the H100A agent's shortened last key tile - 1 to 16 live keys on m64n16k32 - where it was measured: its H100 PCIe's 114 SMs,
+// and a GH200's 132. AF3_FLASH_TAIL=0 / 1 forces it off / on)
+inline bool shortTail(int sms) {
+  static const int forced = getenv("AF3_FLASH_TAIL") ? atoi(getenv("AF3_FLASH_TAIL")) : -1;
+  return forced >= 0 ? forced != 0 : (sms == 114 || sms == 132);
 }
-
+// Above the resident bias limit (833..1400 tokens on 114 SMs, H100A 82bbbee), share one streamed
+// bias tile over four rows with 16- or 32-key tail trimming.
+template <bool GATED, int LAST>
+inline void streamRows8(const Params& p, int sms) {
+  constexpr int stages = GATED ? 4 : 5;
+  using OT = std::conditional_t<GATED, uint8_t, half>;
+  using Layout = RBLay<4, stages, 32, true, false, true, false, GATED>;
+  static_assert(Layout::BYTES <= 232448, "flash90 streamRows8 smem");
+  auto kernel = flash90K<4, stages, OT, 1, 32, true, false, true, false, false, GATED, LAST < BK, 8, false, 0, LAST>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+    ready = true;
+  }
+  kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+}
+// Pair adjacent query tiles over two rows and give four rows to the singleton odd tile (H100A 0a86c84 / 782c29d).
+// Uses 132 blocks (104+28 / 108+24 / 112+20) on >=132-SM GPUs (AF3_FL_M132=0 for 112) and 112 blocks on 114-SM GPUs.
+template <bool E8, int TILES, int LAST = 16>
+inline void mixedQueries(const Params& p, int sms) {
+  using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true>;
+  static_assert(Layout::BYTES <= 232448, "flash90 mixedQueries smem");
+  auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+    ready = true;
+  }
+  static const bool m132 = !(getenv("AF3_FL_M132") && !atoi(getenv("AF3_FL_M132")));
+  const unsigned blocks = (sms >= 132 && m132) ? 132u : 112u;
+  kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+}
+template <bool E8>
+inline void oddQueries(const Params& p, int tiles, int sms) {
+  const int last = (p.n - 1) % BK + 1;
+  if (last > 48) mixedQueries<E8, 9, BK>(p, sms);
+  else if (last > 32) mixedQueries<E8, 9, 48>(p, sms);
+  else if (last > 16) mixedQueries<E8, 9, 32>(p, sms);
+  else if (tiles == 5) mixedQueries<E8, 5>(p, sms);
+  else if (tiles == 7) mixedQueries<E8, 7>(p, sms);
+  else mixedQueries<E8, 9>(p, sms);
+}
+// Resident bias for 769..832 (13 half tiles) and 833..896 (14 E4M3 tiles) on 114 SMs (H100A 04f2748).
+template <bool E8, int LAST>
+inline void longBias(const Params& p, int sms) {
+  constexpr int tiles = E8 ? 14 : 13;
+  using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, tiles, 0, !E8, false, true>;
+  static_assert(Layout::BYTES <= 232448, "flash90 longBias smem");
+  auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, true, false, LAST < BK, tiles, false, 0, LAST, !E8, false, true>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+    ready = true;
+  }
+  kernel<<<(unsigned)sms, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+}
+// Four query tiles per round. Keep the keys and values from the first
+// round in shared memory and stream only the bias for later rounds (H100A 37ba35e).
+template <bool E8, int LAST>
+inline void keepKV(const Params& p) {
+  constexpr int tiles = E8 ? 16 : 12;
+  using Layout = RBLay<4, 3, 32, E8, false, E8, false, false, tiles, 0, !E8, true>;
+  static_assert(Layout::BYTES <= 232448, "flash90 keepKV smem");
+  auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, false, false, false, LAST < BK, tiles, false, 0, LAST, !E8, true>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+    ready = true;
+  }
+  kernel<<<(unsigned)(4 * p.rows), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+}
+// The output projection owns the gate. Removing its shared memory
+// reservation from both query buffers makes room for a fourth stage (H100A 663f837).
+template <int LAST>
+inline void streamRows16(const Params& p, int sms) {
+  using Layout = RBLay<4, 4, 32, false, false, false, false, false, 8, 0, true>;
+  static_assert(Layout::BYTES <= 232448, "flash90 streamRows16 smem");
+  auto kernel = flash90K<4, 4, half, 1, 32, false, false, false, false, false, false, LAST < BK, 8, false, 0, LAST, true>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+    ready = true;
+  }
+  kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+}
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
           size_t ors, size_t ops) {
@@ -742,6 +918,35 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
       const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
       if constexpr (std::is_same_v<OT, half>) {
+        static const bool mixedOn = !(getenv("AF3_FL_MIXED") && !atoi(getenv("AF3_FL_MIXED")));
+        const bool mixed = mixedOn && rb && sms >= 114 && heads == 4 && r == (size_t)n &&
+                           (qt1 == 5 || qt1 == 7 || qt1 == 9);
+        if (mixed && p.noGate && !GATE_OUT.k8) {
+          oddQueries<false>(p, qt1, sms);
+          continue;
+        }
+        if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
+          const int last = (n - 1) % BK + 1;
+          if (n >= 769 && n <= 832) {
+            if (last <= 16) longBias<false, 16>(p, sms);
+            else if (last <= 32) longBias<false, 32>(p, sms);
+            else if (last <= 48) longBias<false, 48>(p, sms);
+            else longBias<false, BK>(p, sms);
+            continue;
+          }
+          if (n >= 705 && n <= 768) {
+            if (last <= 16) keepKV<false, 16>(p);
+            else if (last <= 32) keepKV<false, 32>(p);
+            else if (last <= 48) keepKV<false, 48>(p);
+            else keepKV<false, BK>(p);
+            continue;
+          }
+          if (last <= 16) streamRows16<16>(p, sms);
+          else if (last <= 32) streamRows16<32>(p, sms);
+          else if (last <= 48) streamRows16<48>(p, sms);
+          else streamRows16<BK>(p, sms);
+          continue;
+        }
         if (p.noGate && GATE_OUT.k8) {       // (the keys e4m3: their bytes at the head of the k quarter)
           const std::array<uint64_t, 3> dims8 = { (uint64_t)8 * W, (uint64_t)n, r };
           const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };
@@ -749,47 +954,91 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (GATE_OUT.q8) {             // (the queries e4m3 at this scale over four: no bias, and the scale gin90 was told)
             if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+            if (mixed) {
+              oddQueries<true>(p, qt1, sms);
+              continue;
+            }
             if (rb && n <= 512) {
+              // Measured on H100 PCIe. Both schedules use the same TMA boxes for a short final
+              // key tile. Keep a separate dynamic shared-memory attribute for each specialization.
+              auto resident = [&](auto paired, unsigned blocks) {
+                constexpr bool two = decltype(paired)::value;
+                constexpr int stages = two ? 4 : 3;
+                using Layout = RBLay<4, stages, 32, true, two, true, true>;
+                auto launch = [&](auto shortKeys) {
+                  constexpr bool tail = decltype(shortKeys)::value;
+                  auto kernel = flash90K<4, stages, OT, 1, 32, true, two, true, true, !two, false, tail>;
+                  static LF_TLS bool ready = false;
+                  if (!ready) {
+                    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+                    ready = true;
+                  }
+                  kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+                };
+                if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
+                else launch(std::false_type{});
+              };
               // odd query-tile counts (e.g. 261 -> qt=5): 1Q RB eliminates the 20% padded tile (SPLIT_TAIL balances SMs)
               const int g1 = std::min(heads * rg4, sms / qt1);
               if ((qt1 & 1) && qt1 >= 3 && g1 >= heads && heads * rg4 >= g1) {
-                resident8<4, 3, OT, 32, false, false>(p, n, sms, (unsigned)(g1 * qt1));
+                resident(std::false_type{}, (unsigned)(g1 * qt1));
                 continue;
               }
               if (nc <= sms && rg2 >= 1) {
-                resident8<4, 4, OT, 32, true, false>(p, n, sms, (unsigned)std::min((long long)nc * rg2, (long long)sms));
+                resident(std::true_type{}, (unsigned)std::min((long long)nc * rg2, (long long)sms));
                 continue;
               }
             }
-            // (THE BIAS RESIDENT PAST 512 TOKENS. The streamed form delivers two 8 KB bias tiles with every 12 KB of keys and
-            // values - at 1,044 tokens 9 GB of bias a call against 7 GB of keys and values, and the call (1.26 ms) is what
-            // 16 GB cost through 132 TMA ports. A (head, query tile)'s bias is the same for every row: four rows x one
-            // query tile a block with two stages leaves 147 KB, 18 key tiles = 1,152 tokens. AF3_FL_RBL=0 for the streamed)
+            // Resident bias past 512 tokens to 832 (GH200 a46c225 / H100A 72d8ae5; AF3_FL_RBL=0 off)
             static const bool rbLong = !(getenv("AF3_FL_RBL") && !atoi(getenv("AF3_FL_RBL")));
             if (rb && rbLong && n > 512 && n <= 13 * BK) {
               const int g1 = std::min(heads * rg4, sms / qt1);
               if (g1 >= heads && heads * rg4 >= g1) {
                 using LL = RBLay<4, 3, 32, true, false, true, true, false, 13>;
                 static_assert(LL::BYTES <= 232448, "flash90 RB long smem");
-                auto launch = [&](auto shortKeys, auto joinLong) {
+                auto launch = [&](auto shortKeys) {
                   constexpr bool tail = decltype(shortKeys)::value;
-                  auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, false, tail, 13, false, decltype(joinLong)::value>;
+                  auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, false, tail, 13>;
                   static LF_TLS bool ready = false;
                   if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
                   kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
                 };
-                if (sms >= 114 && (n - 1) % BK < 16) launch(std::true_type{}, std::false_type{});
-                else if (sms >= 114) launch(std::false_type{}, std::true_type{});
-                else launch(std::false_type{}, std::false_type{});
+                if (shortTail(sms) && (n - 1) % BK < 16) launch(std::true_type{});
+                else launch(std::false_type{});
                 continue;
               }
             }
-            // n > 512 (or AF3_FL_RB=0): 2 rows x 2 qt, 4 stages (tightened K8 slot + 0 dead gate regs)
+            if (sms >= 114 && heads == 4 && n > 13 * BK && n <= 1400) {
+              const int last = (n - 1) % BK + 1;
+              if (n >= 833 && n <= 896) {
+                if (last <= 16) longBias<true, 16>(p, sms);
+                else if (last <= 32) longBias<true, 32>(p, sms);
+                else longBias<true, BK>(p, sms);
+                continue;
+              }
+              if (n >= 961 && n <= 1024) {
+                if (last <= 16) keepKV<true, 16>(p);
+                else if (last <= 32) keepKV<true, 32>(p);
+                else keepKV<true, BK>(p);
+                continue;
+              }
+              if (last <= 16) streamRows8<false, 16>(p, sms);
+              else if (last <= 32) streamRows8<false, 32>(p, sms);
+              else streamRows8<false, BK>(p, sms);
+              continue;
+            }
+            // n > 512 (or AF3_FL_RB=0): 2 rows x 2 qt, 4 stages, ROW_HEADS=true + shortTail (bit-exact)
             p.items = qtp * rg2 * heads;
             using LS = RBLay<4, 4, 32, true, true, true, false>;
-            static LF_TLS bool attrQ8S = false;
-            if (!attrQ8S) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, true, true, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LS::BYTES)); attrQ8S = true; }
-            flash90K<4, 4, OT, 1, 32, true, true, true, false, false><<<(unsigned)std::min(p.items, sms), LS::THREADS, LS::BYTES, STREAM>>>(p);
+            auto launchS = [&](auto shortKeys) {
+              constexpr bool tail = decltype(shortKeys)::value;
+              auto kernel = flash90K<4, 4, OT, 1, 32, true, true, true, false, false, false, tail, 8, true>;
+              static LF_TLS bool ready = false;
+              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LS::BYTES)); ready = true; }
+              kernel<<<(unsigned)std::min(p.items, sms), LS::THREADS, LS::BYTES, STREAM>>>(p);
+            };
+            if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) launchS(std::true_type{});
+            else launchS(std::false_type{});
             continue;
           }
           // K8 with f16 queries (AF2, or AF3_Q8=0): RB 4-stage to 512 tokens at even query-tile counts, else 2 rows x 2 qt 4-stage
@@ -817,21 +1066,58 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
         p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
         if (rb && n <= 512) {
+          auto residentG = [&](auto paired, unsigned blocks) {
+            constexpr bool two = decltype(paired)::value;
+            using Layout = RBLay<4, 4, 32, true, two, true, true, true>;
+            auto launch = [&](auto shortKeys) {
+              constexpr bool tail = decltype(shortKeys)::value;
+              auto kernel = flash90K<4, 4, OT, 1, 32, true, two, true, true, !two, true, tail>;
+              static LF_TLS bool ready = false;
+              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES)); ready = true; }
+              kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+            };
+            if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
+            else launch(std::false_type{});
+          };
           const int g1 = std::min(heads * rg4, sms / qt1);
           if ((qt1 & 1) && qt1 >= 3 && g1 >= heads && heads * rg4 >= g1) {
-            resident8<4, 4, OT, 32, false, true>(p, n, sms, (unsigned)(g1 * qt1));
+            residentG(std::false_type{}, (unsigned)(g1 * qt1));
             continue;
           }
           if (nc <= sms && rg2 >= 1) {
-            resident8<4, 4, OT, 32, true, true>(p, n, sms, (unsigned)std::min((long long)nc * rg2, (long long)sms));
+            residentG(std::true_type{}, (unsigned)std::min((long long)nc * rg2, (long long)sms));
+            continue;
+          }
+        }
+        static const bool rbLongG = !(getenv("AF3_FL_RBL") && !atoi(getenv("AF3_FL_RBL")));
+        if (rb && rbLongG && n > 512 && n <= 13 * BK) {
+          const int g1 = std::min(heads * rg4, sms / qt1);
+          if (g1 >= heads && heads * rg4 >= g1) {
+            using LLG = RBLay<4, 3, 32, true, false, true, true, true, 13>;
+            static_assert(LLG::BYTES <= 232448, "flash90 RB long gated smem");
+            auto launch = [&](auto shortKeys) {
+              constexpr bool tail = decltype(shortKeys)::value;
+              auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, true, tail, 13>;
+              static LF_TLS bool ready = false;
+              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LLG::BYTES)); ready = true; }
+              kernel<<<(unsigned)(g1 * qt1), LLG::THREADS, LLG::BYTES, STREAM>>>(p);
+            };
+            if (shortTail(sms) && (n - 1) % BK < 16) launch(std::true_type{});
+            else launch(std::false_type{});
             continue;
           }
         }
         p.items = qtp * rg2 * heads;
         using LGS = RBLay<4, 4, 32, true, true, true, false, true>;
-        static LF_TLS bool attrGS = false;
-        if (!attrGS) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, true, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LGS::BYTES)); attrGS = true; }
-        flash90K<4, 4, OT, 1, 32, true, true, true, false, false, true><<<(unsigned)std::min(p.items, sms), LGS::THREADS, LGS::BYTES, STREAM>>>(p);
+        auto launchGS = [&](auto shortKeys) {
+          constexpr bool tail = decltype(shortKeys)::value;
+          auto kernel = flash90K<4, 4, OT, 1, 32, true, true, true, false, false, true, tail, 8, true>;
+          static LF_TLS bool ready = false;
+          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LGS::BYTES)); ready = true; }
+          kernel<<<(unsigned)std::min(p.items, sms), LGS::THREADS, LGS::BYTES, STREAM>>>(p);
+        };
+        if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) launchGS(std::true_type{});
+        else launchGS(std::false_type{});
         continue;
       }
       // Gated f16 D=32 models (OpenDDE / Mol-1 / etc., both half and bf16 out): resident bias to 512 tokens at EVEN query-tile counts (GH200 f2d33b1)
@@ -845,6 +1131,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     }
     if constexpr (D == 64 && R == 2 && NST == 3 && MB == 1) {
       static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
+      static const bool group64 = !(getenv("AF3_FL_GROUP64") && !atoi(getenv("AF3_FL_GROUP64")));
       const int qt1 = (n + BQ - 1) / BQ, rg2 = (int)((r + 1) / 2);
       if (!p.noGate && GATE_OUT.k8 && GATE_OUT.q8) {
         if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: gated D=64 e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
@@ -853,10 +1140,49 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };
         p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
         p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+        const bool useShort = shortTail(sms) && n >= 128 && (n - 1) % BK < 16;
+        // Share K8+V16 across 3 query tiles (qt=5,6,8,9,12,...) or 2 rows x 2 query tiles (qt=4,7,10,13,17,...) with ROW_HEADS=true.
+        if (sms >= 114 && group64 && qt1 >= 4) {
+          const bool use3Q = (qt1 % 3 == 0) || (qt1 == 5) || (qt1 == 8);
+          if (use3Q) {
+            p.items = ((qt1 + 2) / 3) * (int)r * heads;
+            using L3 = RBLay<3, 4, 64, true, true, true, false, true, 8, 3>;
+            static_assert(L3::BYTES <= 232448, "flash90 D=64 FP8 3Q smem");
+            auto launch = [&](auto shortKeys) {
+              constexpr bool tail = decltype(shortKeys)::value;
+              auto kernel = flash90K<3, 4, OT, 1, 64, true, true, true, false, false, true, tail, 8, true, 3>;
+              static LF_TLS bool ready = false;
+              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L3::BYTES)); ready = true; }
+              kernel<<<(unsigned)std::min(p.items, sms), L3::THREADS, L3::BYTES, STREAM>>>(p);
+            };
+            if (useShort) launch(std::true_type{}); else launch(std::false_type{});
+          } else {
+            p.items = ((qt1 + 1) / 2) * rg2 * heads;
+            using L2 = RBLay<4, 3, 64, true, true, true, false, true, 8, 2>;
+            static_assert(L2::BYTES <= 232448, "flash90 D=64 FP8 2x2 smem");
+            auto launch = [&](auto shortKeys) {
+              constexpr bool tail = decltype(shortKeys)::value;
+              auto kernel = flash90K<4, 3, OT, 1, 64, true, true, true, false, false, true, tail, 8, true, 2>;
+              static LF_TLS bool ready = false;
+              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L2::BYTES)); ready = true; }
+              kernel<<<(unsigned)std::min(p.items, sms), L2::THREADS, L2::BYTES, STREAM>>>(p);
+            };
+            if (useShort) launch(std::true_type{}); else launch(std::false_type{});
+          }
+          continue;
+        }
         if (rb && n <= 512) {
           const int g1 = std::min(heads * rg2, sms / qt1);
           if (g1 >= heads && heads * rg2 >= g1) {
-            resident8<2, 4, OT, 64, false, true>(p, n, sms, (unsigned)(g1 * qt1));
+            using L64R = RBLay<2, 4, 64, true, false, true, true, true>;
+            auto launch = [&](auto shortKeys) {
+              constexpr bool tail = decltype(shortKeys)::value;
+              auto kernel = flash90K<2, 4, OT, 1, 64, true, false, true, true, true, true, tail>;
+              static LF_TLS bool ready = false;
+              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64R::BYTES)); ready = true; }
+              kernel<<<(unsigned)(g1 * qt1), L64R::THREADS, L64R::BYTES, STREAM>>>(p);
+            };
+            if (useShort) launch(std::true_type{}); else launch(std::false_type{});
             continue;
           }
         }
@@ -866,49 +1192,44 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true><<<(unsigned)std::min(p.items, sms), L64S::THREADS, L64S::BYTES, STREAM>>>(p);
         continue;
       }
-    }
-    if constexpr (D == 64 && R == 2 && NST == 3 && MB == 1 && std::is_same_v<OT, __nv_bfloat16>) {
-      static const bool grouped = !(getenv("AF3_FL_GROUP64") && !atoi(getenv("AF3_FL_GROUP64")));
-      if (grouped && sms >= 114 && r >= 96 && n >= 193 && heads == 4) {
-        const int qt = (n + BQ - 1) / BQ;
-        // A triple shares K/V but rounds up to three query tiles. Keep the
-        // two-row schedule when the unused queries cost more than the loads.
-        const bool triple = qt >= 6 && (qt % 3 != 1 || qt >= 12);
-        auto launch = [&](auto groupedQueries, auto tail) {
-          constexpr bool share = decltype(groupedQueries)::value;
-          constexpr int groups = share ? 3 : 2;
-          using Layout = RBLay<groups, 3, 64, false, share, false, false>;
-          static_assert(Layout::BYTES <= 232448, "flash90 grouped FP16 shared memory");
-          auto kernel = flash90K<groups, 3, OT, 1, 64, false, share, false, false, false, false, decltype(tail)::value, 8, true>;
-          static LF_TLS bool ready = false;
-          if (!ready) {
-            CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
-            ready = true;
-          }
-          if constexpr (share) p.items = ((qt + 2) / 3) * p.rows * heads;
-          kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
-        };
-        auto run = [&](auto mode) {
-          if ((n - 1) % BK < 16) launch(mode, std::true_type{});
-          else launch(mode, std::false_type{});
-        };
-        if (triple) run(std::true_type{});
-        else run(std::false_type{});
+      // D=64 FP16 (--no-fp8 Chai-1, H100A f074383): share K/V across 3 query tiles when qt >= 6 (else 2R) with ROW_HEADS=true.
+      if (sms >= 114 && group64 && n >= 193) {
+        const bool shortKeys = (n - 1) % BK < 16;
+        const bool triple = qt1 >= 6 && (qt1 % 3 != 1 || qt1 >= 12);
+        if (triple) {
+          p.items = ((qt1 + 2) / 3) * (int)r * heads;
+          using L3F = RBLay<3, 3, 64, false, true, false, false, false, 8, 3>;
+          static_assert(L3F::BYTES <= 232448, "flash90 D=64 FP16 3Q smem");
+          auto launch = [&](auto shortTailTag) {
+            constexpr bool tail = decltype(shortTailTag)::value;
+            auto kernel = flash90K<3, 3, OT, 1, 64, false, true, false, false, false, false, tail, 8, true, 3>;
+            static LF_TLS bool ready = false;
+            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L3F::BYTES)); ready = true; }
+            kernel<<<(unsigned)std::min(p.items, sms), L3F::THREADS, L3F::BYTES, STREAM>>>(p);
+          };
+          if (shortKeys) launch(std::true_type{}); else launch(std::false_type{});
+        } else {
+          using L2F = RBLay<2, 3, 64, false, false, false, false, false, 8>;
+          auto launch = [&](auto shortTailTag) {
+            constexpr bool tail = decltype(shortTailTag)::value;
+            auto kernel = flash90K<2, 3, OT, 1, 64, false, false, false, false, false, false, tail, 8, true>;
+            static LF_TLS bool ready = false;
+            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L2F::BYTES)); ready = true; }
+            kernel<<<(unsigned)std::min(p.items, sms), L2F::THREADS, L2F::BYTES, STREAM>>>(p);
+          };
+          if (shortKeys) launch(std::true_type{}); else launch(std::false_type{});
+        }
         continue;
       }
     }
-    // (opus-55-opt-h100) the 16-bit D = 32 resident form at five warpgroups a block where five key tiles hold the bias (<= 320
-    // tokens): 21 warps an SM for 17 - the kernel is bound by short dependency waits at four warps a scheduler. The bias's
-    // capacity, ten tiles for 640 tokens, is what kept the fifth out of shared memory. AF3_FL_R5=0 for the four-group form.
+    // (opus-55-opt-h100 ce54290) 16-bit D=32 resident bias at R=5 where 5 key tiles hold the bias (<= 320 tokens):
+    // 21 warps/SM for 17 via setmaxnreg producer group (24 / 88 regs). AF3_FL_R5=0 for the 4-group form.
     if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1 && !std::is_same_v<OT, uint8_t>) {
-      // (an H100 SXM, 132 SMs at 700 W: the four-group form is ahead - trunk 339 vs 346-350 ms a fold at 261 tokens; the five
-      // groups were measured on the power-capped 114-SM PCIe card. AF3_FL_R5=0/1 forces either)
-      static const int r5env = getenv("AF3_FL_R5") ? atoi(getenv("AF3_FL_R5")) : -1;
-      const bool r5 = r5env >= 0 ? r5env != 0 : sms <= 114;
+      static const bool r5 = !(getenv("AF3_FL_R5") && !atoi(getenv("AF3_FL_R5")));
       static const bool rb5 = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
       const int qt = (n + BK - 1) / BK;
       const int groups = std::min(heads * (int)((r + 4) / 5), sms / qt);
-      if (r5 && rb5 && sms >= 114 && r == (size_t)n && n >= 193 && qt <= 5 && groups >= heads) {
+      if (r5 && rb5 && sms == 114 && r == (size_t)n && n >= 193 && qt <= 5 && groups >= heads) {
         p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + 4) / 5) * heads);
         auto launch = [&](auto tail) {
           using Layout = RBLay<5, 3, 32, false, false, false, true, false, 5>;
@@ -927,11 +1248,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       }
     }
     if constexpr ((D == 32 || D == 64) && R * D == 128 && NST == 3 && MB == 1) {
-      // The even D32 query counts through 512 already use the two-query
-      // schedule above. For odd counts, pin one query tile's bias across
-      // rows. A single query buffer leaves room for ten 8 KiB bias tiles.
-      // Partial row chunks can leave too few reuses to cover the preload.
-      // D64 shares less bias per load, so only shorten its final product.
+      // H100A 9f03227: pin up to 10 FP16 bias tiles for odd D=32 query counts and shorten
+      // 1-16 key tails via m64n16k16 on D=32 & D=64 FP16 grid attention.
       constexpr bool resident = D == 32;
       constexpr int capacity = 10;
       static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
@@ -1004,7 +1322,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
     const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
     const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
-    const bool useShort = sms >= 114 && n >= 128 && (n - 1) % BK < 16;
+    const bool useShort = shortTail(sms) && n >= 128 && (n - 1) % BK < 16;
     if constexpr (D == 32) {
       if (rb && n <= 512) {
         auto residentG8 = [&](auto paired, unsigned blocks) {
@@ -1029,7 +1347,6 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
           continue;
         }
       }
-      // (the bias resident past 512 tokens, as the ungated form's: four rows x one query tile, three stages, 13 key tiles)
       static const bool rbLongG = !(getenv("AF3_FL_RBL") && !atoi(getenv("AF3_FL_RBL")));
       if (rb && rbLongG && n > 512 && n <= 13 * BK) {
         const int g1 = std::min(heads * rg4, sms / qt1);
@@ -1047,35 +1364,49 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
           continue;
         }
       }
+      if (sms >= 114 && heads == 12 && n > 13 * BK && n <= 1400 && (n - 1) % BK / 16 == 1) {
+        streamRows8<true, 32>(p, sms);
+        continue;
+      }
       p.items = qtp * rg2 * heads;
       using LGS = RBLay<4, 4, 32, true, true, true, false, true>;
       auto launchS = [&](auto shortKeys) {
         constexpr bool tail = decltype(shortKeys)::value;
-        auto kernel = flash90K<4, 4, uint8_t, 1, 32, true, true, true, false, false, true, tail>;
+        auto kernel = flash90K<4, 4, uint8_t, 1, 32, true, true, true, false, false, true, tail, 8, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LGS::BYTES)); ready = true; }
         kernel<<<(unsigned)std::min(p.items, sms), LGS::THREADS, LGS::BYTES, STREAM>>>(p);
       };
       if (useShort) launchS(std::true_type{}); else launchS(std::false_type{});
     } else {
-      // Three adjacent query tiles share one row's K/V. Issue the heads
-      // together so neighboring bytes of the QKVG buffer stay hot in L2.
-      // Seven tiles would leave two of nine consumers idle.
-      static const bool grouped = !(getenv("AF3_FL_GROUP64") && !atoi(getenv("AF3_FL_GROUP64")));
-      if (grouped && sms >= 114 && heads == 4 && r >= 96 && qt1 >= 5 && qt1 != 7) {
-        using Layout = RBLay<3, 4, 64, true, true, true, false, true>;
-        static_assert(Layout::BYTES <= 232448, "flash90 grouped gated shared memory");
-        p.items = ((qt1 + 2) / 3) * p.rows * heads;
-        auto launch = [&](auto shortKeys) {
-          auto kernel = flash90K<3, 4, uint8_t, 1, 64, true, true, true, false, false, true, decltype(shortKeys)::value, 8, true>;
-          static LF_TLS bool ready = false;
-          if (!ready) {
-            CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
-            ready = true;
-          }
-          kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
-        };
-        if (useShort) launch(std::true_type{}); else launch(std::false_type{});
+      static const bool group64 = !(getenv("AF3_FL_GROUP64") && !atoi(getenv("AF3_FL_GROUP64")));
+      if (sms >= 114 && group64 && qt1 >= 4) {
+        const bool use3Q = (qt1 % 3 == 0) || (qt1 == 5) || (qt1 == 8);
+        if (use3Q) {
+          p.items = ((qt1 + 2) / 3) * (int)r * heads;
+          using L3 = RBLay<3, 4, 64, true, true, true, false, true, 8, 3>;
+          static_assert(L3::BYTES <= 232448, "flash90 D=64 FP8 3Q smem");
+          auto launch = [&](auto shortKeys) {
+            constexpr bool tail = decltype(shortKeys)::value;
+            auto kernel = flash90K<3, 4, uint8_t, 1, 64, true, true, true, false, false, true, tail, 8, true, 3>;
+            static LF_TLS bool ready = false;
+            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L3::BYTES)); ready = true; }
+            kernel<<<(unsigned)std::min(p.items, sms), L3::THREADS, L3::BYTES, STREAM>>>(p);
+          };
+          if (useShort) launch(std::true_type{}); else launch(std::false_type{});
+        } else {
+          p.items = ((qt1 + 1) / 2) * rg2 * heads;
+          using L2 = RBLay<4, 3, 64, true, true, true, false, true, 8, 2>;
+          static_assert(L2::BYTES <= 232448, "flash90 D=64 FP8 2x2 smem");
+          auto launch = [&](auto shortKeys) {
+            constexpr bool tail = decltype(shortKeys)::value;
+            auto kernel = flash90K<4, 3, uint8_t, 1, 64, true, true, true, false, false, true, tail, 8, true, 2>;
+            static LF_TLS bool ready = false;
+            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L2::BYTES)); ready = true; }
+            kernel<<<(unsigned)std::min(p.items, sms), L2::THREADS, L2::BYTES, STREAM>>>(p);
+          };
+          if (useShort) launch(std::true_type{}); else launch(std::false_type{});
+        }
         continue;
       }
       if (rb && n <= 512) {
@@ -1093,8 +1424,6 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
           continue;
         }
       }
-      // (the same past 512 tokens for the 64-wide heads, two rows x one query tile, was SLOWER: Chai-1's trunk +1.9% at 522
-      // tokens, IntelliFold-2's +1.3% - half the warps a block for the same bias)
       using L64S = RBLay<2, 4, 64, true, false, true, false, true>;
       auto launchS = [&](auto shortKeys) {
         constexpr bool tail = decltype(shortKeys)::value;
