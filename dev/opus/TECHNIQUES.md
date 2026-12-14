@@ -25,6 +25,10 @@ pLDDT/pTM must stay put, and bit-equal is best.
   - lnh90K is exposed on the main stream.
   - A "fused" path was silently not taken: the GEMM ran on padded rows (1312), the LN on 1305.
 - PDL smears in-graph durations onto the neighbouring kernels. Read spans between kernel ends, not per-kernel durations.
+  It can be extreme: the first hand contraction (tc8) showed 1.0 µs while toutg90K after it showed 51 µs instead of 24.
+  Only back-to-back cudaEvent timing of the kernel alone, or the fold A/B, told the truth (27 µs: slower than cuBLASLt).
+- A standalone time can also mislead the other way: tc16 only tied cuBLAS back-to-back (24.3 vs 23.3 µs) and still won
+  −5 ms of trunk in the fold, from PDL overlap and the planes the previous kernel had just left in L2. Decide on the fold.
 
 **In-kernel timer probes, for the inside of a kernel.**
 - Record `%globaltimer` or `clock64` at phase boundaries, sum per CTA with atomics, and print every N launches with
@@ -37,6 +41,11 @@ pLDDT/pTM must stay put, and bit-equal is best.
 **Ceiling probes before building.** Skip the work (wrong numbers allowed, timing only) to price a fusion before writing
 it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_SKIP` showed the forked single track costs
 6.6 ms. A fusion whose ceiling is small, or whose cost structure is unknown, is a bad bet.
+
+**Price the phases of a new kernel with skip switches.** A debug flag that skips the MMAs, or the stores, or both (wrong
+numbers, timing only) splits the time into loads / compute / stores in four runs. tc8 v1: loads 8.0 µs, +MMA 12.5, +stores
+12.0, all 16.5, so compute and stores were serialised on top of the loads. tc16: stores alone added 12 µs, which pointed
+at the sector-sharing bug (§2.11).
 
 **Check the compiler after every build.**
 - `grep C7512` in the ptxas log: wgmma serialised for lack of registers.
@@ -91,6 +100,12 @@ it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_
    - Three interleaved warpgroups in tin90K (8affff89).
    - Re-check on every card: what won on 114 SMs (toutgTin16) loses on 132.
 
+   - The MSA attention's gated out-projection + residual and the MSA transition in one kernel (msaOutTrans64K, 6d3e87b5):
+     a tile is 64 alignment rows of ONE token, because the heads' output is s-contiguous there, so the f32 msa rows
+     never leave shared memory. 143 → 107 µs a call; −1.5 ms (8-bit) and −4.1 ms at 522 tokens. Its first version was
+     126 µs, latency-bound; issuing the NEXT tile's gate and head loads as soon as this tile's A tile is built gave the
+     rest, with no extra shared memory.
+
 8. **Deeper rings where shared memory is spare.** flash90K MIXED NST=4: −1.34 ms per fold (Gemini's, e4ca46ca).
 
 9. **Share L2 between samples.** Swizzle the five samples' CTAs onto adjacent IDs so their shared operand is read once:
@@ -102,6 +117,22 @@ it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_
     - Confidence, scoring and PDB writing overlapped (9b9830bf, 1ca90f20).
     - The MSA unpacked on the GPU with asynchronous allocations (51d69b44).
     - The preconditioning GEMMs on cuBLASLt with a bias epilogue and exact K (c17d3311).
+
+11. **Replace a library batched GEMM when its tiling re-reads operands.** The triangle contraction (128 channels of a
+    288×288×288 GEMM) ran at 2.5 TB/s in cuBLASLt, whose 288×64 tiles re-read the operands for each column tile.
+    - Hand kernels with one CTA per channel and b's whole plane resident in shared memory read every byte once:
+      tc8 (e4m3, 9abdfce0) went 16.8 → 10.7 µs and −3.8..−5.3 ms of trunk; tc16 (bf16) gave −5 ms in 16-bit,
+      bit-identical.
+    - Exact K: a 32-byte, 32B-swizzle tail tile (K = 288 is 128 + 128 + 32) instead of padding the MMAs to 384.
+    - Split a block's columns across warpgroups (4 × m64n144 for e4m3, 96 | 96 | 80 for bf16), so the critical path is
+      a fraction of a row block, not three row blocks on one warpgroup.
+    - Stage the product in shared memory and store it by TMA. Scattered 4-byte `st.global` from the accumulators made
+      tc8 v1 27 µs.
+    - Keep every store box's rows on 32-byte sectors. With 136 | 136 halves of a 544-byte row, two warpgroups' stores
+      half-wrote one sector per row, and the stores cost +12 µs.
+    - Mind the register cap: 640 threads cap at 96 registers (ptxas fails on a 72-accumulator wgmma), 512 at 128
+      (N = 144 spills). A `template <int N>` device function keeps accumulators in registers; a lambda handed
+      `float (&)[N]` put them on the stack (STACK 512).
 
 ## 3. Patterns that kept losing (do not repeat without a new reason)
 
@@ -127,6 +158,12 @@ it. `AF3_LNH_PROBE` showed lnh90K's ceiling was −3.9 ms of trunk, and `AF3_ST_
     wherever they go.
 - **Row-chunking for L2 residency at 261 tokens:** +34 ms. These kernels are not HBM-bound at this size.
 - **e4m3 QKV input:** faster, but 0.25 Å and −0.7 pLDDT. Declined on accuracy.
+- **Another branch's fused C=128 triangle attention** (rtxpro6000-fused-glu256's triattn128_tma, an sm_90 kernel measured
+  there against the old split path on an RTX PRO 6000): +28 ms of 16-bit trunk against this branch's
+  gin / flash90 / gout chain with its fusions, and NaN on AF3, which its gates did not cover. Measure a port against the
+  current path, not against the one its author replaced.
+- **Smaller contraction planes for the hand kernel** (np 272 instead of 288 with tc8, AF3_LP32=0): level, though the planes
+  are 11% smaller.
 
 ## 4. Working habits that paid
 
