@@ -102,6 +102,45 @@ __global__ void tmChainK(const float* logits, float* out, size_t rows, size_t r0
   for (int k = 0; k < bins; ++k) { const float e = expf(l[k] - mx); total += e; w += e * t[k]; }
   out[r] = w / total;
 }
+// Fused PAE expectation + global TM term + per-chain interface TM term for 64-bin non-symmetric logits:
+// one pass over [rows, 64] logits with float4 loads (exact same arithmetic as expectationK + tmChainK).
+__global__ void expectationTmChain64K(const float* __restrict__ logits, float* __restrict__ paeOut,
+                                      const float* __restrict__ mask, size_t rows, size_t r0, int n,
+                                      const float* __restrict__ centres, float* __restrict__ tmOut,
+                                      const float* __restrict__ perBin, float* __restrict__ tmChainOut,
+                                      const int* __restrict__ chainOf, int nc, const float* __restrict__ tables) {
+  const size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= rows) return;
+  const float4* l0 = reinterpret_cast<const float4*>(logits + r * 64);
+  float mx = -INFINITY;
+#pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    float4 a = l0[k];
+    mx = fmaxf(mx, a.x); mx = fmaxf(mx, a.y); mx = fmaxf(mx, a.z); mx = fmaxf(mx, a.w);
+  }
+  const size_t p = r0 + r;
+  const int ca = chainOf[p / n], cb = chainOf[p % n];
+  const bool hasChain = (ca >= 0 && cb >= 0);
+  const float4* c1 = reinterpret_cast<const float4*>(centres);
+  const float4* c2 = reinterpret_cast<const float4*>(perBin);
+  const float4* ct = hasChain ? reinterpret_cast<const float4*>(tables + ((size_t)ca * nc + cb) * 64) : nullptr;
+  float total = 0.f, weighted = 0.f, weighted2 = 0.f, wChain = 0.f;
+#pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    float4 a = l0[k], c = c1[k], d = c2[k];
+    float p0 = expf(a.x - mx); total += p0; weighted += p0 * c.x; weighted2 += p0 * d.x;
+    float p1 = expf(a.y - mx); total += p1; weighted += p1 * c.y; weighted2 += p1 * d.y;
+    float p2 = expf(a.z - mx); total += p2; weighted += p2 * c.z; weighted2 += p2 * d.z;
+    float p3 = expf(a.w - mx); total += p3; weighted += p3 * c.w; weighted2 += p3 * d.w;
+    if (ct) {
+      float4 t = ct[k];
+      wChain += p0 * t.x; wChain += p1 * t.y; wChain += p2 * t.z; wChain += p3 * t.w;
+    }
+  }
+  paeOut[r] = weighted / total * (mask ? mask[r] : 1.f);
+  tmOut[r] = weighted2 / total;
+  tmChainOut[r] = hasChain ? (wChain / total) : 0.f;
+}
 // expectation over bins of softmax(logits) . centres, optionally symmetrised (logits[ij] + logits[ji])
 __global__ void expectationK(const float* logits, float* out, const float* mask, size_t rows, int bins,
                              const float* centres, int symmetricN, float scale,
@@ -603,10 +642,31 @@ inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int 
   const std::string P = "confidence";
   const int dense = std::min((int)M.meta("batch.dense"), 24);     // (the head's slots; a wider token: finishConfidencePlddt)
   const int PB = 50;
-  float pc[50];
-  for (int b = 0; b < PB; ++b) pc[b] = 0.5f / PB + (float)b / PB;
   float* dpc = scratch<float>("conf.dpc", PB);
-  CK(cudaMemcpyAsync(dpc, pc, PB * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  static const bool confOptOn = !(getenv("AF3_CONF_OPT") && !atoi(getenv("AF3_CONF_OPT")));
+  if (confOptOn) {
+    struct PlddtBinCache {
+      float* pin = nullptr; uint64_t atomGen = ~0ull, scratchRel = ~0ull; float* dev = nullptr;
+    };
+    static LF_TLS PlddtBinCache pbc;
+    static LF_TLS bool pbcHooked = false;
+    if (!pbcHooked) {
+      FORGET_HOOKS.push_back([] { if (pbc.pin) { CK(cudaFreeHost(pbc.pin)); pbc.pin = nullptr; } pbc.dev = nullptr; });
+      pbcHooked = true;
+    }
+    if (!pbc.pin) {
+      CK(cudaMallocHost(&pbc.pin, PB * sizeof(float)));
+      for (int b = 0; b < PB; ++b) pbc.pin[b] = 0.5f / PB + (float)b / PB;
+    }
+    if (pbc.atomGen != (uint64_t)SCORE_ATOMS_GEN || pbc.scratchRel != SCRATCH_RELEASES || pbc.dev != dpc) {
+      CK(cudaMemcpyAsync(dpc, pbc.pin, PB * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+      pbc.atomGen = (uint64_t)SCORE_ATOMS_GEN; pbc.scratchRel = SCRATCH_RELEASES; pbc.dev = dpc;
+    }
+  } else {
+    float pc[50];
+    for (int b = 0; b < PB; ++b) pc[b] = 0.5f / PB + (float)b / PB;
+    CK(cudaMemcpyAsync(dpc, pc, PB * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  }
   float* slnBuf = scratch<float>("conf.sln", (size_t)n * Cs);
   const float* sln = headNorm(single, slnBuf, n, Cs, "plddtLn");
   float* pl = scratch<float>("conf.plddtLogits", (size_t)n * dense * PB);
@@ -690,7 +750,22 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     targetFeat = tf;
   }
   float* lr = scratch<float>("conf.lr", 2 * (size_t)n * C); float *left = lr, *right = lr + (size_t)n * C;
-  {
+  static const bool confOptOn = !(getenv("AF3_CONF_OPT") && !atoi(getenv("AF3_CONF_OPT")));
+  bool lrCached = false;
+  if (confOptOn && !M.flag("trunk.dialect.confidenceGlobalNorm") && SHARED_SLOT.find("conf.lr") == SHARED_SLOT.end()) {
+    struct LrCache {
+      uint64_t atomGen = ~0ull, scratchRel = ~0ull; int n = 0, C = 0, F = 0;
+      const float* tf = nullptr; float* dev = nullptr;
+    };
+    static LF_TLS LrCache lrc;
+    if (lrc.atomGen == (uint64_t)SCORE_ATOMS_GEN && lrc.scratchRel == SCRATCH_RELEASES &&
+        lrc.n == n && lrc.C == C && lrc.F == F && lrc.tf == targetFeat && lrc.dev == lr) {
+      lrCached = true;
+    } else {
+      lrc = { (uint64_t)SCORE_ATOMS_GEN, SCRATCH_RELEASES, n, C, F, targetFeat, lr };
+    }
+  }
+  if (!lrCached) {
     std::string w2 = concatColumns(P + ".lrTargetFeat~stack", 1, {{P + ".leftTargetFeatProject", F * C, false},
                                                                   {P + ".rightTargetFeatProject", F * C, false}});
     const float one = 1.f, zero = 0.f;
@@ -741,20 +816,47 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   if (shortPair(pairs, C)) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." });
   memReport("confidence: blocks done");
   // the error bins: 64 of them up to 31 A, the last one step past the second-to-last
+  static const bool confOptOn = !(getenv("AF3_CONF_OPT") && !atoi(getenv("AF3_CONF_OPT")));
   const int NB = 64; double step = 31.0 / (NB - 2);
   float dCentresBuf[128];
   for (int b = 0; b < NB - 1; ++b) dCentresBuf[b] = (float)(b * step + step / 2);
   dCentresBuf[NB - 1] = (float)(dCentresBuf[NB - 2] + step);
-  double d0 = 0;
-  {
-    std::vector<float> seqBuf;
-    const float* seq = hostSeqMask(seqMask, n, seqBuf);
-    int real = 0; for (int i = 0; i < n; ++i) real += seq[i] > 0;
-    d0 = 1.24 * std::cbrt(std::max(real, 19) - 15.0) - 1.8;
-    for (int b = 0; b < NB; ++b) dCentresBuf[NB + b] = (float)(1 / (1 + (double)dCentresBuf[b] * dCentresBuf[b] / (d0 * d0)));
-  }
   float* dTables = scratch<float>("conf.centres", 2 * NB);
-  CK(cudaMemcpyAsync(dTables, dCentresBuf, 2 * NB * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  if (confOptOn) {
+    struct CentreCache {
+      float* pin = nullptr; uint64_t atomGen = ~0ull, scratchRel = ~0ull; int n = 0;
+      const float* seqMask = nullptr; float* dev = nullptr;
+    };
+    static LF_TLS CentreCache cc;
+    static LF_TLS bool ccHooked = false;
+    if (!ccHooked) {
+      FORGET_HOOKS.push_back([] { if (cc.pin) { CK(cudaFreeHost(cc.pin)); cc.pin = nullptr; } cc.dev = nullptr; });
+      ccHooked = true;
+    }
+    if (cc.atomGen != (uint64_t)SCORE_ATOMS_GEN || cc.scratchRel != SCRATCH_RELEASES ||
+        cc.n != n || cc.seqMask != seqMask || cc.dev != dTables) {
+      std::vector<float> seqBuf;
+      const float* seq = hostSeqMask(seqMask, n, seqBuf);
+      int real = 0; for (int i = 0; i < n; ++i) real += seq[i] > 0;
+      double d0 = 1.24 * std::cbrt(std::max(real, 19) - 15.0) - 1.8;
+      for (int b = 0; b < NB; ++b) dCentresBuf[NB + b] = (float)(1 / (1 + (double)dCentresBuf[b] * dCentresBuf[b] / (d0 * d0)));
+      if (!cc.pin) CK(cudaMallocHost(&cc.pin, 2 * NB * sizeof(float)));
+      memcpy(cc.pin, dCentresBuf, 2 * NB * sizeof(float));
+      CK(cudaMemcpyAsync(dTables, cc.pin, 2 * NB * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+      cc.atomGen = (uint64_t)SCORE_ATOMS_GEN; cc.scratchRel = SCRATCH_RELEASES;
+      cc.n = n; cc.seqMask = seqMask; cc.dev = dTables;
+    }
+  } else {
+    double d0 = 0;
+    {
+      std::vector<float> seqBuf;
+      const float* seq = hostSeqMask(seqMask, n, seqBuf);
+      int real = 0; for (int i = 0; i < n; ++i) real += seq[i] > 0;
+      d0 = 1.24 * std::cbrt(std::max(real, 19) - 15.0) - 1.8;
+      for (int b = 0; b < NB; ++b) dCentresBuf[NB + b] = (float)(1 / (1 + (double)dCentresBuf[b] * dCentresBuf[b] / (d0 * d0)));
+    }
+    CK(cudaMemcpyAsync(dTables, dCentresBuf, 2 * NB * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  }
   const float* dCentres = dTables;
   const float* dPerBin = dTables + NB;
   ChainTm ct;
@@ -845,9 +947,22 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     }
     for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
-      chunkLogits(headNorm(ownRows(r0, cnt), ln, cnt, C, "paeLogitsLn"), r0, cnt, "paeLogits", "paeInterLogits");
-      expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f, tmTerm + r0, dPerBin);
-      tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmChain + r0, cnt, r0, n, NB, ct.chainOf, ct.nc, ct.tables);
+      const float* xn = nullptr;
+      if (confOptOn && p16 && hasW(P + ".paeLogitsLnScale")) {
+        layerNorm2<__nv_bfloat16, float>(reinterpret_cast<const __nv_bfloat16*>(pair) + r0 * C, ln, cnt, C,
+                                         P + ".paeLogitsLnScale", P + ".paeLogitsLnOffset");
+        xn = ln;
+      } else {
+        xn = headNorm(ownRows(r0, cnt), ln, cnt, C, "paeLogitsLn");
+      }
+      chunkLogits(xn, r0, cnt, "paeLogits", "paeInterLogits");
+      if (confOptOn && NB == 64) {
+        expectationTmChain64K<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, r0, n,
+          dCentres, tmTerm + r0, dPerBin, tmChain + r0, ct.chainOf, ct.nc, ct.tables);
+      } else {
+        expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f, tmTerm + r0, dPerBin);
+        tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmChain + r0, cnt, r0, n, NB, ct.chainOf, ct.nc, ct.tables);
+      }
       if (tmOthers) tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmOthers + r0, cnt, r0, n, NB, co.chainOf, co.nc, co.tables);
     }
   } else {
@@ -863,8 +978,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pde, pairMask, pairs, NB, dCentres, preSym ? 0 : n, 1.f);
     }
     project(headNorm(pair, ln, pairs, C, "paeLogitsLn"), "paeLogits", "paeInterLogits");
-    expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, NB, dCentres, 0, 1.f, tmTerm, dPerBin);
-    tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmChain, pairs, 0, n, NB, ct.chainOf, ct.nc, ct.tables);
+    if (confOptOn && NB == 64) {
+      expectationTmChain64K<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, 0, n,
+        dCentres, tmTerm, dPerBin, tmChain, ct.chainOf, ct.nc, ct.tables);
+    } else {
+      expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, NB, dCentres, 0, 1.f, tmTerm, dPerBin);
+      tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmChain, pairs, 0, n, NB, ct.chainOf, ct.nc, ct.tables);
+    }
     if (tmOthers) tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmOthers, pairs, 0, n, NB, co.chainOf, co.nc, co.tables);
   }
   // pTM and ipTM off the PAE logits: per pair the expected TM term, then the best anchor's
@@ -948,7 +1068,22 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   if (hp && !consume) CK(cudaMemcpyAsync(pair, trunkZ.local, hp * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   CK(cudaMemcpyAsync(single, trunkSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
   float* lr = scratch<float>("conf.lr", 2 * (size_t)n * C); float *left = lr, *right = lr + (size_t)n * C;
-  {
+  static const bool confOptOn = !(getenv("AF3_CONF_OPT") && !atoi(getenv("AF3_CONF_OPT")));
+  bool lrCached = false;
+  if (confOptOn && !M.flag("trunk.dialect.confidenceGlobalNorm") && SHARED_SLOT.find("conf.lr") == SHARED_SLOT.end()) {
+    struct LrCache {
+      uint64_t atomGen = ~0ull, scratchRel = ~0ull; int n = 0, C = 0, F = 0;
+      const float* tf = nullptr; float* dev = nullptr;
+    };
+    static LF_TLS LrCache lrc;
+    if (lrc.atomGen == (uint64_t)SCORE_ATOMS_GEN && lrc.scratchRel == SCRATCH_RELEASES &&
+        lrc.n == n && lrc.C == C && lrc.F == F && lrc.tf == targetFeat && lrc.dev == lr) {
+      lrCached = true;
+    } else {
+      lrc = { (uint64_t)SCORE_ATOMS_GEN, SCRATCH_RELEASES, n, C, F, targetFeat, lr };
+    }
+  }
+  if (!lrCached) {
     std::string w2 = concatColumns(P + ".lrTargetFeat~stack", 1, {{P + ".leftTargetFeatProject", F * C, false},
                                                                   {P + ".rightTargetFeatProject", F * C, false}});
     const float one = 1.f, zero = 0.f;

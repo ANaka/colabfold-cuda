@@ -812,29 +812,80 @@ inline size_t templateSpill(const std::string& line) {
   while (at < line.size() && (isdigit((unsigned char)line[at]) || line[at] == '.')) ++at;
   return at > 38 ? at - 38 : 0;
 }
-// Returns the dense slot of every ATOM/HETATM record, in file order.
-inline std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& x, const float* bfactors = nullptr) {
+// Cached template.pdb parsed once per fold (keyed by PDB_TPL_GEN + DATA_DIR) so multi-sample folds
+// do not reopen/reparse template.pdb 6 times per fold. Must be built on main thread before parallel writers.
+inline LF_TLS int PDB_TPL_GEN = 0;
+struct PdbTemplateLine {
+  bool isAtom = false;
+  size_t slot = 0;
+  std::string pre, suf;
+};
+struct PdbTemplate {
+  bool has = false;
+  std::vector<PdbTemplateLine> lines;
   std::vector<size_t> order;
+};
+inline const PdbTemplate& pdbTemplate() {
+  static LF_TLS PdbTemplate cached;
+  static LF_TLS int gen = -1;
+  static LF_TLS std::string dir;
+  if (gen == PDB_TPL_GEN && dir == DATA_DIR) return cached;
+  cached = PdbTemplate{};
   std::ifstream tf(DATA_DIR + "/template.pdb");
   if (tf) {
-    FILE* f = openOut(path, "w");
-    if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+    cached.has = true;
     std::string line;
     while (std::getline(tf, line)) {
       if (line.size() >= 66 && (!line.compare(0, 4, "ATOM") || !line.compare(0, 6, "HETATM"))) {
         const size_t spill = templateSpill(line);
         size_t slot = (size_t)std::lround(std::stod(line.substr(30, 8 + spill)));
-        order.push_back(slot);
-        char coords[64];
-        snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f%6.2f%6.2f", x[slot * 3], x[slot * 3 + 1], x[slot * 3 + 2],
-                 1.0, bfactors ? bfactors[slot] : 0.0);
-        line = line.substr(0, 30) + coords + (line.size() > 66 + spill ? line.substr(66 + spill) : std::string());
+        cached.order.push_back(slot);
+        PdbTemplateLine tl;
+        tl.isAtom = true;
+        tl.slot = slot;
+        tl.pre = line.substr(0, 30);
+        if (line.size() > 66 + spill) tl.suf = line.substr(66 + spill);
+        tl.suf += '\n';
+        cached.lines.push_back(std::move(tl));
+      } else {
+        PdbTemplateLine tl;
+        tl.pre = std::move(line);
+        tl.pre += '\n';
+        cached.lines.push_back(std::move(tl));
       }
-      fprintf(f, "%s\n", line.c_str());
     }
-    fclose(f);
-    return order;
   }
+  gen = PDB_TPL_GEN;
+  dir = DATA_DIR;
+  return cached;
+}
+
+// Returns the dense slot of every ATOM/HETATM record, in file order.
+inline std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& x, const float* bfactors = nullptr) {
+  const PdbTemplate& tpl = pdbTemplate();
+  if (tpl.has) {
+    FILE* f = openOut(path, "w");
+    if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+    std::string out;
+    out.reserve(tpl.lines.size() * 82);
+    char coords[64];
+    for (const auto& tl : tpl.lines) {
+      if (tl.isAtom) {
+        out += tl.pre;
+        int nch = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f%6.2f%6.2f",
+                           x[tl.slot * 3], x[tl.slot * 3 + 1], x[tl.slot * 3 + 2],
+                           1.0, bfactors ? bfactors[tl.slot] : 0.0);
+        out.append(coords, nch > 0 ? (size_t)nch : 0);
+        out += tl.suf;
+      } else {
+        out += tl.pre;
+      }
+    }
+    fwrite(out.data(), 1, out.size(), f);
+    fclose(f);
+    return tpl.order;
+  }
+  std::vector<size_t> order;
   static const char* RES[20] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
                                 "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"};
   static const char* ELEM[] = {"X", "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si",
@@ -958,7 +1009,8 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
                              const std::vector<float>& plddt, const std::vector<float>& pae,
                              const std::vector<float>& tmTerm, const std::vector<float>& contact,
                              double ptm, double iptm, double ranking, double meanPlddt,
-                             bool hasClash, double fractionDisordered, const std::string* contactText = nullptr) {
+                             bool hasClash, double fractionDisordered, const std::string* contactText = nullptr,
+                             const std::vector<double>* maxContactPre = nullptr) {
   // contactText: the contact matrix already rendered (renderMatrix2 below) - the distogram's, the same for every sample
   // of a trunk, so af3.cu renders it once a fold rather than once a sample (opus-55-opt-h100: the same bytes)
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" ||
@@ -971,13 +1023,29 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
     std::string id; for (a = a - 1; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; }
     return id;
   };
+  std::vector<std::string> tokChainQuoted(n);
+  for (int i = 0; i < n; ++i) {
+    if (i > 0 && asym[i] == asym[i - 1]) tokChainQuoted[i] = tokChainQuoted[i - 1];
+    else tokChainQuoted[i] = "\"" + chainId(asym[i]) + "\"";
+  }
   // into one buffer and out in one write: a fprintf a number was 27 ms of every sample's file (two 261 x 261
   // matrices); std::to_chars's fixed precision rounds exactly as "%.2f" does, so the bytes are the same
   std::string j;
   j.reserve((size_t)n * n * 14 + order.size() * 16 + 4096);
-  auto fixed2 = [&](float v) { char b[64]; auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::fixed, 2); j.append(b, r.ptr); };
+  static const matrixjson::Fields flds;
+  auto fixed2 = [&](float v) {
+    if (v >= 0 && v < 99.99f && !std::signbit(v)) {
+      double x = (double)v * 100;
+      unsigned q = (unsigned)(x + 0.5);
+      q -= (q - x == 0.5) & (q & 1);
+      unsigned skip = q < 1000;
+      j.append(flds.text[q] + skip, 5 - skip);
+    } else {
+      char b[64]; auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::fixed, 2); j.append(b, r.ptr);
+    }
+  };
   j += "{\"atom_chain_ids\": [";
-  for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; j += "\"" + chainId(asym[order[k] / dense]) + "\""; }
+  for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; j += tokChainQuoted[order[k] / dense]; }
   j += "],\n \"atom_plddts\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; fixed2(plddt[order[k]]); }
   j += "],\n";
@@ -989,7 +1057,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   }
   j += " \"pae\": "; matrixjson::append(j, pae, n);
   j += ",\n \"token_chain_ids\": [";
-  for (int i = 0; i < n; ++i) { if (i) j += ", "; j += "\"" + chainId(asym[i]) + "\""; }
+  for (int i = 0; i < n; ++i) { if (i) j += ", "; j += tokChainQuoted[i]; }
   j += "],\n \"token_res_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += std::to_string(res[i]); }
   j += "]}\n";
@@ -1027,13 +1095,19 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
     fprintf(f, "],\n");
   }
   if (!contact.empty()) {      // the strongest predicted contact within and between chains, sequence neighbours out
-    std::vector<double> mx((size_t)nc * nc, -1);
-    for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) {
-      int a = chainOf[i], b = chainOf[j];
-      if (a < 0 || b < 0 || (a == b && std::abs(res[i] - res[j]) <= 6)) continue;
-      double v = contact[(size_t)i * n + j];
-      if (v > mx[(size_t)a * nc + b]) mx[(size_t)a * nc + b] = mx[(size_t)b * nc + a] = v;
+    std::vector<double> mxLocal;
+    const std::vector<double>* mxPtr = maxContactPre && maxContactPre->size() == (size_t)nc * nc ? maxContactPre : nullptr;
+    if (!mxPtr) {
+      mxLocal.assign((size_t)nc * nc, -1);
+      for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) {
+        int a = chainOf[i], b = chainOf[j];
+        if (a < 0 || b < 0 || (a == b && std::abs(res[i] - res[j]) <= 6)) continue;
+        double v = contact[(size_t)i * n + j];
+        if (v > mxLocal[(size_t)a * nc + b]) mxLocal[(size_t)a * nc + b] = mxLocal[(size_t)b * nc + a] = v;
+      }
+      mxPtr = &mxLocal;
     }
+    const std::vector<double>& mx = *mxPtr;
     fprintf(f, "  \"chain_pair_max_contact\": [");
     for (int a = 0; a < nc; ++a) {
       fprintf(f, "%s[", a ? ", " : "");
@@ -1043,9 +1117,12 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
     fprintf(f, "],\n");
   }
   {   // mean atom pLDDT per chain, over the structure's atoms
+    std::vector<int> asymToChain(n, nc);
+    for (int i = 0; i < n; ++i)
+      asymToChain[i] = (int)(std::find(chains.begin(), chains.end(), asym[i]) - chains.begin());
     std::vector<double> sum(nc, 0), cnt(nc, 0);
     for (size_t k = 0; k < order.size(); ++k) {
-      int a = (int)(std::find(chains.begin(), chains.end(), asym[order[k] / dense]) - chains.begin());
+      int a = asymToChain[order[k] / dense];
       float v = plddt[order[k]];
       if (a < nc) { sum[a] += v; cnt[a] += 1; }
     }
@@ -1064,10 +1141,16 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
     }
     // the minimum PAE over ordered pairs, row in one chain and column in the other; only a token with a frame has a row
     std::vector<double> mn((size_t)nc * nc, INFINITY);
-    for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) {
-      int a = (int)(std::find(chains.begin(), chains.end(), asym[i]) - chains.begin());
-      int b = (int)(std::find(chains.begin(), chains.end(), asym[j]) - chains.begin());
-      if (frame[i] && a < nc && b < nc) mn[(size_t)a * nc + b] = std::min(mn[(size_t)a * nc + b], (double)pae[(size_t)i * n + j]);
+    for (int i = 0; i < n; ++i) {
+      if (!frame[i]) continue;
+      int a = asymToChain[i];
+      if (a >= nc) continue;
+      const float* row = pae.data() + (size_t)i * n;
+      double* mrow = mn.data() + (size_t)a * nc;
+      for (int j = 0; j < n; ++j) {
+        int b = asymToChain[j];
+        if (b < nc) { double v = (double)row[j]; if (v < mrow[b]) mrow[b] = v; }
+      }
     }
     fprintf(f, "  \"chain_pair_pae_min\": [");
     for (int a = 0; a < nc; ++a) {

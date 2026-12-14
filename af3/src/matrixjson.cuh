@@ -19,6 +19,9 @@ struct Fields {
   }
 };
 
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
 inline void append(std::string& json, const std::vector<float>& values, int n) {
   static const Fields fields;
   char buf[8192];
