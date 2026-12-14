@@ -1354,15 +1354,24 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       if (C == 128 && PAIR16 && bf16Tensor() && into(pair) == pair && hopperKernels() && n >= h90TriMin()) {
         __nv_bfloat16* a16 = scratch<__nv_bfloat16>("tri.abf16", cs8 * C);
         __nv_bfloat16* b16 = scratch<__nv_bfloat16>("tri.bbf16", cs8 * C);
-        if (tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                         Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing)) {
+        const bool skipTin = !outgoing && tout90::FUSE_TIN16.done && tout90::FUSE_TIN16.a16 == a16 && tout90::FUSE_TIN16.b16 == b16;
+        if (skipTin) tout90::FUSE_TIN16 = {};
+        if (skipTin || tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                    Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing)) {
           __nv_bfloat16* pb16 = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
-          if (outgoing) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
+          const bool fuseTin = outgoing && tout90::canFuseTin16(n, np8);
+          if (outgoing && !fuseTin) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
           else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false);
+          if (fuseTin) {
+            tout90::FUSE_TIN16.a16 = a16; tout90::FUSE_TIN16.b16 = b16;
+          }
           if (!tout90::runGated(true, pb16, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                 W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                 Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8)) {
             fprintf(stderr, "tin90::run16 ran and tout90::runGated did not\n"); lfExit(1);
+          }
+          if (fuseTin && !tout90::FUSE_TIN16.done) {
+            fprintf(stderr, "tout90::FUSE_TIN16 armed with transposed contraction but did not run\n"); lfExit(1);
           }
           return;
         }
@@ -2018,7 +2027,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     // the pair (RoseTTAFold3 on 5CAJ: trunk 385.5 -> 295.2 ms warm / 428.4 -> 344.3 ms cold, -90.3 ms / -23.4%)
     if (C == 128 && Wd == 128 && heads <= 16 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED) {
       int stride = (n + 7) / 8 * 8;
-      half* bias = scratch<half>("grid.bias", (size_t)heads * n * stride);
+      const bool fusedRowGin = !tr && tout90::FUSE_GIN.done && tout90::FUSE_GIN.stride == stride && tout90::FUSE_GIN.heads == heads;
+      const bool fusedColGin = tr && gout90::FUSE_GIN.done;
+      const bool fusedGin = fusedRowGin || fusedColGin;
+      half* bias = fusedRowGin ? tout90::FUSE_GIN.bias
+                 : fusedColGin ? gout90::FUSE_GIN.bias
+                 : scratch<half>("grid.bias", (size_t)heads * n * stride);
       std::string qkvg = qkvgWeight(pre, C, Wd, true);
       std::string wb = paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
       const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
@@ -2036,8 +2050,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // GH200 1.3% and 1.0% for 11 and 15 GB (and on a 40 GB A100 at 3,072 the 24 GB that crowded the card: 168 s
       // against 117)
       const bool lean = shortPair(pairs, C) || mg::splitting(pair);
-      const bool ginFused = tr && gout90::FUSE_GIN.done;
-      if (lean) {
+      if (fusedGin) {
+        // toutGin90K / goutgGin90K already wrote bias with inline zero-padding to stride
+      } else if (lean) {
         // on a card short of room the 16-column projection in chunks of pairs, each laid into the bias
         size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / 16));
         float* raw = scratch<float>("grid.raw16", per * 16);
@@ -2048,7 +2063,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           biasFromRawRowsK<half><<<blocks((size_t)heads * r), 256, 0, STREAM>>>(raw, bias, r0, r, n, stride, heads,
                                                                               tr && swapBias, LOG2E);
         }
-      } else if (!ginFused) CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));    // (the padding columns)
+      } else CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));    // (the padding columns)
       size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
       // as many rows a chunk (up to 256) as what is free allows, where 64M elements is ~18 rows at 6,916 tokens: 43,120
       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
@@ -2071,7 +2086,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
-        half* qkvgOut = scratch<half>("grid.qkvg", (std::min(R, (size_t)n) * n + 128) * 4 * Wd);   // padding: the last query block
+        half* qkvgOut = (fusedRowGin && r0 == 0 && prs == pairs) ? tout90::FUSE_GIN.out
+                      : (fusedColGin && r0 == 0 && prs == pairs) ? gout90::FUSE_GIN.out
+                      : scratch<half>("grid.qkvg", (std::min(R, (size_t)n) * n + 128) * 4 * Wd);   // padding: the last query block
         uint8_t* kv8 = f8 ? scratch<uint8_t>("grid.kv8", std::min(R, (size_t)n) * n * 2 * Wd) : nullptr;
         // (the projection on e4m3 MMAs - fp8host.cuh's gridIn8, gridInK's form - is built and NOT called: measured on a Colab
         // RTX PRO 6000 it is the largest of the three e4m3 forms' deviations from the f16 trunk for the smallest gain,
@@ -2086,7 +2103,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
         if (fl90::GATE_OUT.want && q8on) fl90::GATE_OUT.qs = 1.f / sqrtf((float)D) * LOG2E;
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
-        if (ginFused) {
+        if (fusedRowGin && whole) {
+          fl90::GATE_OUT.in = true;
+          fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
+          fl90::GATE_OUT.q8 = tout90::FUSE_GIN.q8;
+          fl90::GATE_OUT.Wq = tout90::FUSE_GIN.Wq;
+          fl90::GATE_OUT.gamma = tout90::FUSE_GIN.g_gin;
+          fl90::GATE_OUT.beta = tout90::FUSE_GIN.b_gin;
+          fl90::GATE_OUT.qb = gateBias ? gateBias - 3 * C : nullptr;
+          tout90::FUSE_GIN = {};
+        } else if (fusedColGin) {
           if (!whole || qkvgOut != gout90::FUSE_GIN.out || bias != gout90::FUSE_GIN.bias || !fl90::GATE_OUT.want) {
             fprintf(stderr, "grid attention: goutgGin90 handoff mismatch\n"); lfExit(1);
           }
@@ -2385,8 +2411,73 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
 template <class T>
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
                  bool divide, int transitionFactor, bool releaseBetween = false) {
+  if constexpr (std::is_same_v<T, half>) {
+    static const int toutTin16Env = getenv("AF3_TOUT_TIN16") ? atoi(getenv("AF3_TOUT_TIN16")) : -1;
+    // toutgTin90K16 (2-WG) wins on 114-SM PCIe but loses to 3-WG tin90K + AF3_TIN_PK on >=132-SM H100 SXM (-1.3 ms at 261, -9.1 ms at 522).
+    const bool toutTin16On = (toutTin16Env >= 0 ? toutTin16Env != 0 : (tri90::smCount() < 132)) &&
+                             !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
+    const size_t pairs = (size_t)n * n;
+    if (toutTin16On && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
+        C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
+        !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
+      const std::string inPre = pre + ".triangleMultiplicationIncoming";
+      const int np8 = trianglePlaneSize(n);
+      if ((np8 % 16) == 0 && lenW(inPre + ".projection") == (size_t)2 * C * C) {
+        tout90::FUSE_TIN16 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
+                               MASK_ALL_ONES ? nullptr : mask,
+                               tin90::packed4i(Wh(inPre + ".projection"), Wh(inPre + ".gate")),
+                               nullptr, nullptr, n, np8 };
+      }
+    }
+  }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide); stage("tri.out");
+  if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
+  if constexpr (std::is_same_v<T, half>) {
+    static const int toutGinMode = getenv("AF3_TOUT_GIN") ? atoi(getenv("AF3_TOUT_GIN")) : 1;
+    const size_t pairs = (size_t)n * n;
+    if (toutGinMode > 0 && hopperKernels() && PAIR16 && C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO &&
+        !RESIDUAL_UNTRANSPOSED && !releaseBetween && !TIGHT_STACK && !shortPair(pairs, C) && gridFusedFits() &&
+        MASK_ALL_ONES && n >= h90TriMin() && n >= h90Min() && M.has(pre + ".pairAttention1.heads")) {
+      const int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
+      const int Wd = heads * D;
+      const bool f8 = D == 32 && fp8Attn();
+      if (heads == 4 && Wd == 128 && !f8) {
+        size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
+        const size_t perRow = (size_t)n * (5 * Wd * 2);
+        const size_t maxR = std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
+        R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+        const bool k8 = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
+        static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
+        const bool q8 = k8 && q8on;
+        static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
+        const bool extend = k8 ? q8 && n <= 13 * fl90::BK : n <= 1400;
+        if (chain && extend && R == maxR && R < (size_t)n) {
+          const size_t last = n % R ? n % R : R;
+          const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
+                               (size_t)heads * n * ((n + 7) / 8 * 8) * sizeof(half);
+          if (last >= 64 && last * n >= (size_t)h90Min() * h90Min() &&
+              !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
+              !hasW(pre + ".pairAttention2.gatingQueryBias") &&
+              lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))
+            R = n;
+        }
+        if (R == (size_t)n && (!k8 || (q8 && (toutGinMode >= 2 || n >= 320)))) {
+          const int stride = (n + 7) / 8 * 8;
+          const std::string gPre = pre + ".pairAttention1";
+          const std::string qkvg = qkvgWeight(gPre, C, Wd, true);
+          const std::string wb = paddedColumns(gPre + ".pairBiasProjection", C, heads, 16);
+          half* tgBias = scratch<half>("tg.bias", (size_t)heads * n * stride);
+          half* tgQkvg = scratch<half>("tg.qkvg", (pairs + 128) * 4 * Wd);
+          const float qs = q8 ? (1.f / sqrtf((float)D) * LOG2E) : 0.f;
+          tout90::FUSE_GIN = { true, false, k8, q8, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
+                               Wh(qkvg), Wh(wb), tgQkvg, tgBias, heads, stride, qs };
+        }
+      }
+    }
+  }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
+  tout90::FUSE_TIN16 = {};
+  if (!tout90::FUSE_GIN.done) tout90::FUSE_GIN = {};
   if (releaseBetween) releaseScratch({ "tri.", "trib." });
   // (Mol-1's PairMixer blocks carry no triangle attention, and run without it)
   bool transDone = false;
@@ -2409,6 +2500,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap); stage("grid.row");
+    tout90::FUSE_GIN = {};
     gout90::FUSE_GIN.want = false;
     if constexpr (std::is_same_v<T, half>) {
       const std::string trP = pre + ".pairTransition";

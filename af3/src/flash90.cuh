@@ -187,6 +187,29 @@ FL90_DEVI void mmaL(float (&d)[4], const uint32_t* a, uint64_t b) {
 FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
+// H100A 87f3d05 / neon 777ba7d: one warp computes 16 rows of P [V | 1] for the 1..16-live-query tail tile, keeping mmaOL FP32 order.
+template <int N>
+FL90_DEVI void warpPV16(float* o, float* l, const uint32_t* p, uint32_t vS, int lane) {
+  auto mma = [](float* c, const uint32_t* q, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(q[0]), "r"(q[1]), "r"(q[2]), "r"(q[3]), "r"(b0), "r"(b1));
+  };
+#pragma unroll
+  for (int kk = 0; kk < N / 16; ++kk) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      uint32_t v[4];
+      const int row = lane % 16, col = 2 * j + lane / 16;
+      const uint32_t addr = vS + kk * 1024 + row * 64 + 16 * (col ^ ((row >> 1) & 3));
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(addr) : "memory");
+      mma(o + 8 * j, p + 4 * kk, v[0], v[1]);
+      mma(o + 8 * j + 4, p + 4 * kk, v[2], v[3]);
+    }
+    mma(l, p + 4 * kk, 0x3c003c00, 0x3c003c00);
+  }
+}
 #endif
 
 // K8 (D 32, no gate): the keys e4m3 from gin90's K8 - a 2 KB tile, one k32 product for the scores, Q e4m3 x1/4 in registers
@@ -484,6 +507,8 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
   // the bias tile's rows for ldmatrix: matrix m = lane >> 3 is (rows 8 (m & 1) .., key block m >> 1 of a pair)
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
   OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * (LONG_BIAS && !K8 ? 8 : 16) * D;
+  auto runConsumer = [&](auto shortTag) {
+  constexpr bool shortQuery = decltype(shortTag)::value;
   uint32_t u = 0, k = 0, bPhase = 0;
   int curCmb = -1;
   bool biasIn = false;
@@ -632,6 +657,12 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
       wgCommit();
       wgWait0();
       fenceR(S);
+      if constexpr (shortQuery) {
+        if (warp != 0) {
+          if (lane == 0) barArrive(empty + s);
+          return;
+        }
+      }
       // Speculative softmax with packed half2 running maxima (H100A 38a2f23 generalized to all D & FP8/FP16):
       // scores are half, so strict > against round-down half(mx + 8) is exact; keep maxima packed in hn0/hn1.
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -675,6 +706,18 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
           mmaOL16(l, o, S + 4 * kk, vd);
         }
       };
+      if constexpr (shortQuery) {
+#pragma unroll
+        for (int nb = 0; nb < N / 8; ++nb) {
+          S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
+          S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
+        }
+        warpPV16<N>(o, l, S, vS, lane);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        __syncwarp();
+        if (lane == 0) barArrive(empty + s);
+        return;
+      }
       if constexpr (K8 || D == 64) {
         fenceF(o); fenceF(l);
 #pragma unroll
@@ -718,6 +761,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
         if (lane == 0) barArrive(bEmpty);
       }
     }
+    if constexpr (shortQuery) { if (warp != 0) continue; }
     // o / l under the gate, staged in the warp's slice and stored as whole 16-byte pieces
     const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[0];
     const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[2];
@@ -792,6 +836,13 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
             *reinterpret_cast<const uint4*>(Ys + r * D + c);
     }
     __syncwarp();
+  }
+  };
+  if constexpr (MIXED && RB && SHORT_K && TAIL_K == 16) {
+    if (!paired) runConsumer(std::true_type{});
+    else runConsumer(std::false_type{});
+  } else {
+    runConsumer(std::false_type{});
   }
 #endif
 }
