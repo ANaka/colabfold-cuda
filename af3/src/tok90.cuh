@@ -553,6 +553,11 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
   const int q0 = (qg0 + wg) * BQ;
+  float2 qbb[6];
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    qbb[i] = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + tig * 2) + i * 4) : make_float2(0.f, 0.f);
+  }
   barWait(qFull, 0);
   const half* Qs = reinterpret_cast<const half*>(smem + L::QGS + wg * QG_STRIDE);
   const int ql = warp * 16 + g;
@@ -560,8 +565,7 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
 #pragma unroll
   for (int ks = 0; ks < 3; ++ks) {
     const int e = ks * 16 + tig * 2;
-    const float2 qb0 = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + e)) : make_float2(0.f, 0.f);
-    const float2 qb1 = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + e + 8)) : make_float2(0.f, 0.f);
+    const float2 qb0 = qbb[2 * ks], qb1 = qbb[2 * ks + 1];
     auto q2 = [&](int r, int ee, float2 qb) -> uint32_t {
       float2 f = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + ee));
       return pack2((f.x + qb.x) * qs, (f.y + qb.y) * qs);
@@ -569,7 +573,9 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
     qa[ks][0] = q2(ql, e, qb0); qa[ks][1] = q2(ql + 8, e, qb0);
     qa[ks][2] = q2(ql, e + 8, qb1); qa[ks][3] = q2(ql + 8, e + 8, qb1);
   }
-  float o0[16] = {}, o1[8] = {}, l0 = 0.f, l1 = 0.f, mx0 = -1e30f, mx1 = -1e30f;
+  float o0[16] = {}, o1[8] = {}, l0 = 0.f, l1 = 0.f;
+  __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0;
+  uint32_t threshold = 0u;
   auto loadAndQK = [&](auto& S, uint32_t st, int t) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     const uint32_t bS = st + wg * BIAS_B, kS = st + R * BIAS_B;
@@ -601,16 +607,12 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
     for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-    float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
-    bool fullStep = true;
-    __half2 hn0, hn1;
-    if (t > 0) {
-      fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
-      if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
-    }
-    if (fullStep) {
-      t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-      t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+    __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+    if (t == 0 || __any_sync(~0u, __hgt2_mask(both, asH2(threshold)))) {
+      both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+      both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+      const float t0 = __low2float(both), t1 = __high2float(both);
+      float mx0 = __low2float(hn0), mx1 = __low2float(hn1);
       if (t == 0) { mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1)); }
       else {
         const float n0 = __half2float(__float2half(fmaxf(mx0, t0))), n1 = __half2float(__float2half(fmaxf(mx1, t1)));
@@ -622,6 +624,7 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
         for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
         l0 *= c0; l1 *= c1;
       }
+      threshold = asU32(__halves2half2(__float2half_rd(mx0 + 8.f), __float2half_rd(mx1 + 8.f)));
       hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
     }
 #pragma unroll

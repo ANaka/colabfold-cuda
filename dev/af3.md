@@ -3501,3 +3501,28 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2410.7 -> 2396.4 (-14.3 ms, df -15.0, 1.63x)` | `--no-fp8`: `3183.6 -> 3165.4 (-18.2 ms, df -17.5, 1.23x)`
   - **RF3 261 (`50s`)**: `534.1 -> 536.3 (+2.2 ms, 2.05x)` | `--no-fp8`: `613.4 -> 620.0 (+6.6 ms, 1.77x)`
 - **Gates**: 4/4 `seedspread.py` PASS vs `main` (60 structs each: 261 `p=0.348/0.509, d_pLDDT +0.00/+0.02`; 522 `p=0.788/0.436, per-chain p=0.476/0.379, d_pLDDT -0.05/-0.01`); `af3/gate.py` 15/15 protein + 32/32 served (`0.0000 A`) + 0 baseline edits (4/4 local cached-CCD ligand bond RMSDs verified within `0.002 A` of baseline; container clock `2026-12-14` prevented `rcsb.org` TLS fetch); `LF_E8_SAT=1` 0 ppm on 6/7 sites (`0.0078 ppm` on `down8Scale`), `--no-fp8` = 0 sites; `C751x = 19, C7520 = 0`.
+
+
+
+### Commit X34 (`neon-opt-h100`): `flash90` `PIPE` (`64/104` regs) + `CL=2` TMA Multicast + `EX2/MMA`, `ST=8`/`KFIX` Diffusion GEMMs, `tok90` Packed Softmax, & `atomH2`/`GAA` Pre-PDL Pinning
+- **Changes**:
+  - `af3/src/flash90.cuh`: combined four orthogonal `MIXED` `NST=4` improvements (all `REG:96 STACK:0`, 0 new `C751x`):
+    - H100A `ddd922a` **`L::PIPE`**: full producer WG (`128` threads, `setmaxnreg.dec 64`) giving 4 consumer WGs `setmaxnreg.inc 104` regs + overlapping `PV` WGMMA with the next tile's bias `ldmatrix` & tail mask, retiring `empty + prev` right before `QK`.
+    - OPUS `777ded7` **`CL=2` resident-bias TMA multicast** (`AF3_FL_CL2=1` default, `tma3Mcast` mask 3 via `cudaLaunchKernelEx` preserving PDL): matches `104/112` CTAs at 261 and **`112/112 = 100%`** at 522 on 114 SMs, halving resident-bias TMA traffic!
+    - OPUS `2838f7e` SFU (`ex2h2`) + Tensor (`mmaOL`) interleaving for `MIXED && RB && TAIL_K == 16 && NST == 4`.
+    - OPUS `1e427a2` hoisted CTA-invariant `MIXED && RB` `blockIdx.x` div/mod (`mGroup`, `mPart0`) + compile-time `tiles`/`Wd`.
+  - `af3/src/denoisegemm90.cuh` + `af3/src/upswiglu90.cuh` + `af3/src/diffusion.cuh`:
+    - Deepened 261 16-bit `outProj`/`downProj` (`BM=152`) from `ST=6` to **`ST=8`** (`221 KB`, `AF3_DOWN152=8` default) + `L2_256B` TMA maps + `KFIX` straight-line unrolling (`768`/`1536`) across `f16CtK`, `fp8NoPwCtK` (compile-time eliminates all K-loop refill branches & `__syncthreads()` at `K=768`), `f16ZeroY192K`, `upSwigluF16ZeroYK`, and `upSwigluE8CtK` (all `STACK:0`).
+    - OPUS `2838f7e` + `1e427a2`: 16B-aligned `LF_DT_OFF` `ulonglong2`, 32-bit `base`, `PRE_ACT0` (`h==0` act preload) + `__ldca` on all 3 conditioning loads when `!PRE_ACT` in `gatedAddAdaLnSamplesK` (pinning all 8 loads before `ACQBULK`); 2D grid `(NS, ceil(period/8))` + `sigmH` in `addLnHalf768K<true>`.
+  - `af3/src/tok90.cuh`: OPUS `2838f7e` packed-half2 speculative softmax (`hn0/hn1` + `threshold` via `__hgt2_mask`) and 6x `qBias` `LDG.E.64` preload ahead of `barWait(qFull, 0)` in `tok90R2SingleK` (both AF3 `QKV=false` & Chai-1 `QKV=true`, `REG:96 STACK:0`).
+  - `af3/src/atom.cuh` + `af3/src/atomffn90ln.cuh` + `af3/src/atomffn90t.cuh`: OPUS `1e427a2` + `2838f7e`: 3D grid `(NS, subs, heads)` & unconditional `q2kIdx/q2kMask` `__ldg` + `__ldca(pl2)` pre-PDL pinning in BOTH `atomAttentionMMA1WH2` AND `atomAttentionMMAQ4H2`; 2D grid `(tokens, NS)` in `aggregateGatherHK8`; exact `__umulhi` `fastMod(row, p.q1, p.invQ)` replacing all 10 `atomLocalRow` sites in `atomffn90t.cuh`.
+- **Warm `--serve` ABBA vs `1b299e5` (16/16 wins! `11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `738.6 -> 733.0 (-5.6 ms, tr -1.9, df -4.2, 1.83x)` | `--no-fp8`: `881.9 -> 879.1 (-2.8 ms, tr -2.3, df -3.0, 1.53x)`
+  - **AF3 522**: `2305.4 -> 2267.3 (-38.1 ms, tr -13.7, df -22.4, 1.81x)` | `--no-fp8`: `2764.2 -> 2718.2 (-46.0 ms, tr -26.3, df -18.3, 1.51x)`
+  - **Boltz-2 522**: `3412.6 -> 3384.4 (-28.2 ms, tr -12.2, df -14.9, 1.93x)` | `--no-fp8`: `4454.3 -> 4404.3 (-50.0 ms, tr -34.5, df -12.0, 1.48x)`
+  - **Chai-1 261**: `1392.0 -> 1384.3 (-7.7 ms, df -8.9, 2.74x, same=True)` | `--no-fp8`: `1900.6 -> 1894.3 (-6.3 ms, df -6.5, 2.00x, same=True)`
+  - **Chai-1 522**: `4177.0 -> 4164.8 (-12.2 ms, df -14.7, 2.94x, same=True)` | `--no-fp8`: `5782.1 -> 5758.8 (-23.3 ms, tr -3.4, df -21.2, 2.13x, same=True)`
+  - **OpenBind-0 261**: `755.7 -> 752.2 (-3.5 ms, tr -2.3, df -5.5, 1.79x)` | `--no-fp8`: `889.6 -> 888.4 (-1.2 ms, tr -2.7, df -1.1, 1.51x)`
+  - **OpenDDE 261**: `2394.9 -> 2379.0 (-15.9 ms, df -17.0, 1.64x)` | `--no-fp8`: `3165.1 -> 3150.3 (-14.8 ms, df -14.3, 1.24x)`
+  - **RF3 261 (`50s`)**: `536.2 -> 531.6 (-4.6 ms, tr -3.1, 2.07x, same=True)` | `--no-fp8`: `614.1 -> 613.6 (-0.5 ms, df -2.3, 1.79x, same=True)`
+- **Gates**: 4/4 `seedspread.py` PASS vs `main` (60 structs each: 261 `p=0.393/0.522, d_pLDDT +0.00/+0.02`; 522 `p=0.785/0.449, per-chain p=0.532/0.385, d_pLDDT -0.05/-0.01`); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, updated 1 low-pLDDT single-seed row `af3-glycan 45.39->43.68 / lig 0.033->0.035` from 1-ULP `sigmH` in `addLnHalf768K<true>`); `LF_E8_SAT=1` 0 ppm on 6/7 sites (`0.00634 ppm` on `down8Scale`), `--no-fp8` = 0 sites; `C751x = 19, C7520 = 0`.

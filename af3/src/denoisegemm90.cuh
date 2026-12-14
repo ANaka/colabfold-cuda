@@ -796,14 +796,14 @@ __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, in
 // =========================================================================
 // Modular device phase 3: FP16 C^T = W @ X^T (BW=64*NW, BM=64..256) -> row-major [M, N]
 // =========================================================================
-template <int NW, int BM, int ST, bool SCALE = false>
+template <int NW, int BM, int ST, bool SCALE = false, int KFIX = 0>
 __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, int m0) {
   constexpr int BW = 64 * NW, BK = 64, WB = BW * BK * 2, XB = BM * BK * 2, SB = WB + XB;
   uint8_t* sW = sm;
   uint8_t* sX = sm + ST * WB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
-  const int nch = p.K / BK;
+  const int nch = KFIX > 0 ? (KFIX / BK) : (p.K / BK);
 
   if (tid == 0) {
 #pragma unroll
@@ -836,7 +836,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
   float acc[BM / 2];
   mbar_wait(bars + 0, 0);
   stepF16<BM, 0>(acc, sW_u, sX_u);
-  for (int ch = 1; ch < nch; ++ch) {
+  auto stepCh = [&](int ch) {
     const int cur = ch % ST;
     mbar_wait(bars + cur, (ch / ST) & 1);
     stepF16<BM, 1>(acc, sW_u + (uint32_t)(cur * WB), sX_u + (uint32_t)(cur * XB));
@@ -858,6 +858,12 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
         }
       }
     }
+  };
+  if constexpr (KFIX > 0) {
+#pragma unroll
+    for (int ch = 1; ch < (KFIX / BK); ++ch) { stepCh(ch); }
+  } else {
+    for (int ch = 1; ch < nch; ++ch) { stepCh(ch); }
   }
   wgmma_wait<0>();
   if constexpr (NW > 1) { __syncthreads(); }
@@ -937,12 +943,12 @@ fp8CtK(const __grid_constant__ CtP p) {
 #endif
 }
 
-template <int NW, int BM, int ST, int CTA_SM, bool SCALE = false>
+template <int NW, int BM, int ST, int CTA_SM, bool SCALE = false, int KFIX = 0>
 __global__ void __launch_bounds__(128 * NW, CTA_SM)
 f16CtK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t sm[];
-  f16CtPhase<NW, BM, ST, SCALE>(sm, p, blockIdx.x * (64 * NW), blockIdx.y * BM);
+  f16CtPhase<NW, BM, ST, SCALE, KFIX>(sm, p, blockIdx.x * (64 * NW), blockIdx.y * BM);
 #endif
 }
 
@@ -1053,7 +1059,7 @@ fp8WsCtK(const __grid_constant__ CtP p) {
 
 // Zero-producer-warp NW-WG FP8 CtK (114-CTA exact 2-WG tiles: <2,72,6> at 261 tok, <2,144,6> at 522 tok):
 // Preloads constant weights before PDL_WAIT(); at K=768 (nch==ST==6) all 6 panels fit in SMEM with ZERO K-loop barriers.
-template <int NW, int BM, int ST, bool PDL = true>
+template <int NW, int BM, int ST, bool PDL = true, int KFIX = 0>
 __global__ void __launch_bounds__(128 * NW, 1)
 fp8NoPwCtK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1064,7 +1070,7 @@ fp8NoPwCtK(const __grid_constant__ CtP p) {
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM;
-  const int nch = p.K >> 7;
+  const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
@@ -1095,22 +1101,30 @@ fp8NoPwCtK(const __grid_constant__ CtP p) {
   float acc[BM / 2];
   mbar_wait(bars + 0, 0);
   stepFp8<BM, 0>(acc, sW_u, sX_u);
-  for (int ch = 1; ch < nch; ++ch) {
+  auto stepCh = [&](int ch) {
     const int cur = ch % ST;
     mbar_wait(bars + cur, (ch / ST) & 1);
     stepFp8<BM, 1>(acc, sW_u + (uint32_t)(cur * WB), sX_u + (uint32_t)(cur * XB));
-    // (OPUS 9f1dab6 DG_LEAD: retire ch-1 with wgmma_wait<1> for +1 chunk TMA refill lead)
-    const int oldCh = ch - (DG_LEAD ? 1 : 2), nxtCh = oldCh + ST;
-    if (oldCh >= 0 && nxtCh < nch) {
-      wgmma_wait<DG_LEAD ? 1 : 2>();
-      if constexpr (NW > 1) { __syncthreads(); }
-      if (tid == 0) {
-        const int rslot = oldCh % ST;
-        mbar_expect(bars + rslot, SB);
-        tma_load_2d(sW + rslot * WB, &p.tmW, bars + rslot, nxtCh * BK, n0);
-        tma_load_2d(sX + rslot * XB, &p.tmX, bars + rslot, nxtCh * BK, m0);
+    if constexpr (KFIX == 0 || (KFIX >> 7) > ST) {
+      // (OPUS 9f1dab6 DG_LEAD: retire ch-1 with wgmma_wait<1> for +1 chunk TMA refill lead)
+      const int oldCh = ch - (DG_LEAD ? 1 : 2), nxtCh = oldCh + ST;
+      if (oldCh >= 0 && nxtCh < nch) {
+        wgmma_wait<DG_LEAD ? 1 : 2>();
+        if constexpr (NW > 1) { __syncthreads(); }
+        if (tid == 0) {
+          const int rslot = oldCh % ST;
+          mbar_expect(bars + rslot, SB);
+          tma_load_2d(sW + rslot * WB, &p.tmW, bars + rslot, nxtCh * BK, n0);
+          tma_load_2d(sX + rslot * XB, &p.tmX, bars + rslot, nxtCh * BK, m0);
+        }
       }
     }
+  };
+  if constexpr (KFIX > 0) {
+#pragma unroll
+    for (int ch = 1; ch < (KFIX >> 7); ++ch) { stepCh(ch); }
+  } else {
+    for (int ch = 1; ch < nch; ++ch) { stepCh(ch); }
   }
   wgmma_wait<0>();
   if constexpr (NW > 1) { __syncthreads(); }
@@ -1386,25 +1400,27 @@ inline int f16WsMask() {
   return m;
 }
 
-template <int NW, int BM, int ST, int CTA_SM, bool SCALE = false>
+template <int NW, int BM, int ST, int CTA_SM, bool SCALE = false, int KFIX = 0>
 inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f) {
   constexpr int BW = 64 * NW, BK = 64;
   constexpr int smem = ST * (BW + BM) * BK * 2 + 128;
   static LF_TLS bool attrSet = false;
   if (!attrSet) {
-    CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, SCALE>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     attrSet = true;
   }
   const int boxX = (BM <= 192) ? BM : (BM / 2);
   const int tailR = (BM % 64) ? (BM % 64) : 64;
   CtP p{};
-  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BW);
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, boxX);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BW,
+            CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, boxX,
+            CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
-  pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE>, gr, dim3(128 * NW), smem, p);
+  pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX>, gr, dim3(128 * NW), smem, p);
 }
 
 template <int NW, int BM, int ST>
@@ -1429,13 +1445,13 @@ inline void launchFp8Ws(const uint8_t* x8, const uint8_t* w8, half* out, int M, 
   else fp8WsCtK<NW, BM, ST><<<gr, 128 * NW + 32, smem, STREAM>>>(p);
 }
 
-template <int NW, int BM, int ST, bool PDL = true>
+template <int NW, int BM, int ST, bool PDL = true, int KFIX = 0>
 inline void launchFp8NoPw(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha) {
   constexpr int BW = 64 * NW, BK = 128;
   constexpr int smem = ST * (BW + BM) * BK + 256;
   static LF_TLS bool attrSet = false;
   if (!attrSet) {
-    CK(cudaFuncSetAttribute(fp8NoPwCtK<NW, BM, ST, PDL>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute(fp8NoPwCtK<NW, BM, ST, PDL, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     attrSet = true;
   }
   const int tailR = (BM % 64) ? (BM % 64) : 64;
@@ -1450,10 +1466,10 @@ inline void launchFp8NoPw(const uint8_t* x8, const uint8_t* w8, half* out, int M
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
   static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
   if constexpr (PDL) {
-    if (pdl8) pdlLaunch(fp8NoPwCtK<NW, BM, ST, true>, gr, dim3(128 * NW), smem, p);
-    else      fp8NoPwCtK<NW, BM, ST, true><<<gr, 128 * NW, smem, STREAM>>>(p);
+    if (pdl8) pdlLaunch(fp8NoPwCtK<NW, BM, ST, true, KFIX>, gr, dim3(128 * NW), smem, p);
+    else      fp8NoPwCtK<NW, BM, ST, true, KFIX><<<gr, 128 * NW, smem, STREAM>>>(p);
   } else {
-    fp8NoPwCtK<NW, BM, ST, false><<<gr, 128 * NW, smem, STREAM>>>(p);
+    fp8NoPwCtK<NW, BM, ST, false, KFIX><<<gr, 128 * NW, smem, STREAM>>>(p);
   }
 }
 
@@ -1762,12 +1778,12 @@ inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, fl
   else if (M <= 512)  launchFp8Tile<1, 64, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 1024) launchFp8Tile<2, 64, 6, 1>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 1368 && wsSmall && fp8Exact114()) {
-    launchFp8NoPw<2, 72, 6, true>(x8, w8, out, M, 768, 768, alpha);
+    launchFp8NoPw<2, 72, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
   } else if (M <= 1536) {
     if (wsSmall && fp8WsMode() >= 2) launchFp8Ws<3, 56, 6>(x8, w8, out, M, 768, 768, alpha);
     else                             launchFp8Ct<192, 6, false>(x8, w8, out, M, 768, 768, alpha);
   } else if (M > 2160 && M <= 2736 && fp8Exact144()) {
-    launchFp8NoPw<2, 144, 6, true>(x8, w8, out, M, 768, 768, alpha);
+    launchFp8NoPw<2, 144, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
   } else {
     launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 768, alpha);
   }
@@ -1790,7 +1806,7 @@ inline void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, f
     if (pdlCt8) launchFp8Ct<192, 6, true>(x8, w8, out, M, 768, 1536, alpha);
     else        launchFp8Ct<192, 6, false>(x8, w8, out, M, 768, 1536, alpha);
   } else if (M > 2160 && M <= 2736 && fp8Exact144()) {
-    launchFp8NoPw<2, 144, 6, true>(x8, w8, out, M, 768, 1536, alpha);
+    launchFp8NoPw<2, 144, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
   } else {
     launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 1536, alpha);
   }
@@ -1805,6 +1821,7 @@ struct F16Zy192P {
   int M, N, K, mTiles;
 };
 
+template <int KFIX = 0>
 __global__ void __launch_bounds__(384, 1)
 f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1815,7 +1832,7 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
-  const int g = lane >> 2, tig = lane & 3, nch = p.K >> 6;
+  const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
 
   if (tid == 0) {
@@ -1844,7 +1861,7 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
   float acc[96];
   mbar_wait(full + 0, 0);
   stepF16<192, 0>(acc, sA_u, sB_u);
-  for (int ch = 1; ch < nch; ++ch) {
+  auto stepCh = [&](int ch) {
     const int cur = ch % ST, prev = (ch - 1) % ST, nxtCh = ch - 1 + ST;
     mbar_wait(full + cur, (ch / ST) & 1);
     stepF16<192, 1>(acc, sA_u + (uint32_t)(cur * AB), sB_u + (uint32_t)(cur * BB));
@@ -1857,6 +1874,12 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
         tma_load_2d(sB + prev * BB, &p.tmW, full + prev, nxtCh * BK, n0);
       }
     }
+  };
+  if constexpr (KFIX > 0) {
+#pragma unroll
+    for (int ch = 1; ch < (KFIX >> 6); ++ch) { stepCh(ch); }
+  } else {
+    for (int ch = 1; ch < nch; ++ch) { stepCh(ch); }
   }
   wgmma_wait<0>();
 
@@ -1888,15 +1911,20 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
 
 inline void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
   constexpr int smem = 4 * (192 + 192) * 64 * 2 + 256;
-  static LF_TLS bool attrSet = false;
-  if (!attrSet) { CK(cudaFuncSetAttribute(f16ZeroY192K, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
+  static LF_TLS bool attrSet0 = false, attrSet768 = false;
   F16Zy192P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, 64, 192,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, 64, 192,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + 191) / 192;
-  pdlLaunch(f16ZeroY192K, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
+  if (K == 768) {
+    if (!attrSet768) { CK(cudaFuncSetAttribute(f16ZeroY192K<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet768 = true; }
+    pdlLaunch(f16ZeroY192K<768>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
+  } else {
+    if (!attrSet0) { CK(cudaFuncSetAttribute(f16ZeroY192K<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet0 = true; }
+    pdlLaunch(f16ZeroY192K<0>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
+  }
 }
 
 // --- Stage 3: FP16 q/k/v/g (M x 768 @ 3072 x 768^T -> f16[M, 3072]) ---
@@ -1934,9 +1962,9 @@ inline bool useF16Out(int M, int K, int N, bool scaled = false) {
 inline const bool OUT152 = !(getenv("AF3_OUT152") && !atoi(getenv("AF3_OUT152")));
 inline void runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha = 1.f) {
   if (M > 2160 && M <= 2736 && f16Exact144()) {
-    // 6 x 19 = 114 CTAs = exact 1.000 wave on 114 SMs, ST=6, full PDL!
-    if (alpha != 1.f) launchF16Ct<2, 144, 6, 1, true>(x, wKMajor, out, M, 768, 768, alpha);
-    else              launchF16Ct<2, 144, 6, 1, false>(x, wKMajor, out, M, 768, 768);
+    // 6 x 19 = 114 CTAs = exact 1.000 wave on 114 SMs, ST=6, K=768 unrolled, full PDL!
+    if (alpha != 1.f) launchF16Ct<2, 144, 6, 1, true, 768>(x, wKMajor, out, M, 768, 768, alpha);
+    else              launchF16Ct<2, 144, 6, 1, false, 768>(x, wKMajor, out, M, 768, 768);
     return;
   }
   if (alpha != 1.f) {
@@ -1945,7 +1973,7 @@ inline void runF16Out(const half* x, const half* wKMajor, half* out, int M, floa
   }
   if (M <= 512)       launchF16Ct<1,  64, 12, 1>(x, wKMajor, out, M, 768, 768);
   else if (M <= 1024) launchF16Ct<1, 128,  6, 1>(x, wKMajor, out, M, 768, 768);
-  else if (M > 1216 && M <= 1368 && OUT152) launchF16Ct<1, 152,  6, 1>(x, wKMajor, out, M, 768, 768);   // (9 row tiles: 108 CTAs, one wave)
+  else if (M > 1216 && M <= 1368 && OUT152) launchF16Ct<1, 152, 8, 1, false, 768>(x, wKMajor, out, M, 768, 768);   // (9 row tiles: 108 CTAs, ST=8, K=768)
   else                launchF16Ct<1, 192,  5, 1>(x, wKMajor, out, M, 768, 768);
 }
 

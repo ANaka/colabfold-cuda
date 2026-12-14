@@ -664,6 +664,7 @@ struct CtParams {
 // ZeroY 3-WG FP16 C = X @ W^T fused SwiGLU (BM=192, BN=192 -> 96 cols, BK=64, ST=4, 192 KB SMEM, REG:128 STACK:0):
 // Reuses packUpW16Ct's 16-row [8 gate, 8 val] interleave so gate & val pairs sit in registers, with 1+1 boxR=192 TMA,
 // PDL weight preload, exact F32 SwiGLU, and 4-shuffle ZeroY direct STG.128 (eliminating sOut SMEM + TMA stores).
+template <int KFIX = 0>
 __global__ void __launch_bounds__(384, 1)
 upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -674,7 +675,7 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
-  const int g = lane >> 2, tig = lane & 3, nch = p.K >> 6;
+  const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
   if (tid == 0) {
 #pragma unroll
@@ -706,7 +707,7 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
   wgmma_ss_n192k16_f16<1>(acc, desc_sw128(sA_u + 64), desc_sw128(sB_u + 64));
   wgmma_ss_n192k16_f16<1>(acc, desc_sw128(sA_u + 96), desc_sw128(sB_u + 96));
   wgmma_commit();
-  for (int ch = 1; ch < nch; ++ch) {
+  auto stepCh = [&](int ch) {
     const int cur = ch % ST;
     mbar_wait(bars + cur, (ch / ST) & 1);
     const uint32_t aU = sA_u + (uint32_t)(cur * AB), bU = sB_u + (uint32_t)(cur * BB);
@@ -727,6 +728,12 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
         tma_load_2d(sB + rs * BB, &p.tmW, bars + rs, ref * BK, n0);
       }
     }
+  };
+  if constexpr (KFIX > 0) {
+#pragma unroll
+    for (int ch = 1; ch < (KFIX >> 6); ++ch) { stepCh(ch); }
+  } else {
+    for (int ch = 1; ch < nch; ++ch) { stepCh(ch); }
   }
   wgmma_wait0();
 
@@ -850,6 +857,7 @@ upSwigluF16CtK(const __grid_constant__ CtParams p) {
 #endif
 }
 
+template <int KFIX = 0>
 __global__ void __launch_bounds__(384, 1)
 upSwigluE8CtK(const __grid_constant__ CtParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -860,7 +868,7 @@ upSwigluE8CtK(const __grid_constant__ CtParams p) {
   uint8_t* sX = sW + ST * WB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sX + ST * XB);
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
-  const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM, nch = p.K >> 7;
+  const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM, nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
@@ -891,7 +899,7 @@ upSwigluE8CtK(const __grid_constant__ CtParams p) {
   wgmma_ss_n192k32_e4m3<1>(acc, desc_sw128(sW_u + 64), desc_sw128(sX_u + 64));
   wgmma_ss_n192k32_e4m3<1>(acc, desc_sw128(sW_u + 96), desc_sw128(sX_u + 96));
   wgmma_commit();
-  for (int ch = 1; ch < nch; ++ch) {
+  auto stepCh = [&](int ch) {
     const int cur = ch % ST;
     mbar_wait(bars + cur, (ch / ST) & 1);
     const uint32_t wU = sW_u + (uint32_t)(cur * WB), xU = sX_u + (uint32_t)(cur * XB);
@@ -912,6 +920,12 @@ upSwigluE8CtK(const __grid_constant__ CtParams p) {
         tma_load_2d(sX + rs * XB, &p.tmX, bars + rs, ref * BK, m0);
       }
     }
+  };
+  if constexpr (KFIX > 0) {
+#pragma unroll
+    for (int ch = 1; ch < (KFIX >> 7); ++ch) { stepCh(ch); }
+  } else {
+    for (int ch = 1; ch < nch; ++ch) { stepCh(ch); }
   }
   wgmma_wait0();
   __syncthreads();
@@ -1178,15 +1192,21 @@ inline void runCtF16(const half* x, const half* w, half* out, int T, int K, int 
   static const int ctPdl = getenv("AF3_UPSW_CT_PDL") ? atoi(getenv("AF3_UPSW_CT_PDL")) : 1;
   const bool usePdl = allowPdl && (ctPdl == 1 || (ctPdl == 2 && T <= 1536));
   if (zyOn && (((uintptr_t)out & 15) == 0)) {
-    static LF_TLS bool attrZy = false;
-    if (!attrZy) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrZy = true; }
+    static LF_TLS bool attrZy0 = false, attrZy768 = false;
     CtParams p{};
     makeMap2D128F16(&p.tmW, w, 2 * Hd, K, 192, 64);
     makeMap2D128F16(&p.tmX, x, T, K, 192, 64);
     p.out = out; p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 191) / 192; p.scIn = 1.f; p.scOut = 1.f;
     const dim3 gr((unsigned)p.mTiles, (unsigned)(Hd / 96));
-    if (usePdl) pdlLaunch(upSwigluF16ZeroYK, gr, dim3(384), smem, p);
-    else upSwigluF16ZeroYK<<<gr, 384, smem, STREAM>>>(p);
+    if (K == 768) {
+      if (!attrZy768) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYK<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrZy768 = true; }
+      if (usePdl) pdlLaunch(upSwigluF16ZeroYK<768>, gr, dim3(384), smem, p);
+      else upSwigluF16ZeroYK<768><<<gr, 384, smem, STREAM>>>(p);
+    } else {
+      if (!attrZy0) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYK<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrZy0 = true; }
+      if (usePdl) pdlLaunch(upSwigluF16ZeroYK<0>, gr, dim3(384), smem, p);
+      else upSwigluF16ZeroYK<0><<<gr, 384, smem, STREAM>>>(p);
+    }
     return;
   }
   static LF_TLS bool attrSet = false;
@@ -1209,8 +1229,7 @@ inline void runCtF16(const half* x, const half* w, half* out, int T, int K, int 
 }
 inline void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl = true) {
   constexpr int smem = 4 * (192 + 192) * 128 + 256;
-  static LF_TLS bool attrSet = false;
-  if (!attrSet) { CK(cudaFuncSetAttribute(upSwigluE8CtK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
+  static LF_TLS bool attrSet0 = false, attrSet768 = false;
   CtParams p{};
   makeMap2D128(&p.tmW, w8, 2 * Hd, K, 192, 128);
   makeMap2D128(&p.tmX, x8, T, K, 192, 128);
@@ -1225,8 +1244,16 @@ inline void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, 
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = scIn; p.scOut = scOut;
   dim3 gr((unsigned)(Hd / 96), (unsigned)((T + 191) / 192));
   static const int ctPdl = getenv("AF3_UPSW_CT_PDL") ? atoi(getenv("AF3_UPSW_CT_PDL")) : 1;
-  if (allowPdl && (ctPdl == 1 || (ctPdl == 2 && T <= 1536))) pdlLaunch(upSwigluE8CtK, gr, dim3(384), smem, p);
-  else upSwigluE8CtK<<<gr, 384, smem, STREAM>>>(p);
+  const bool usePdl = allowPdl && (ctPdl == 1 || (ctPdl == 2 && T <= 1536));
+  if (K == 768) {
+    if (!attrSet768) { CK(cudaFuncSetAttribute(upSwigluE8CtK<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet768 = true; }
+    if (usePdl) pdlLaunch(upSwigluE8CtK<768>, gr, dim3(384), smem, p);
+    else upSwigluE8CtK<768><<<gr, 384, smem, STREAM>>>(p);
+  } else {
+    if (!attrSet0) { CK(cudaFuncSetAttribute(upSwigluE8CtK<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet0 = true; }
+    if (usePdl) pdlLaunch(upSwigluE8CtK<0>, gr, dim3(384), smem, p);
+    else upSwigluE8CtK<0><<<gr, 384, smem, STREAM>>>(p);
+  }
 }
 
 } // namespace upsw90

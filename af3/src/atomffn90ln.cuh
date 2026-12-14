@@ -25,7 +25,7 @@ struct QkvLnParams {
   const float *kScale, *kShift;     // [q1][128] f32
   const half *xqIn, *xkIn;          // [A][128] f16 (used when PRE_NORMED == true)
   half *qg, *kv;                    // [A][256] f16
-  int A, q1; float eps;
+  int A, q1; unsigned invQ; float eps;
 };
 
 struct LnParams {
@@ -38,7 +38,7 @@ struct LnParams {
   half* attOut;                     // [A][128] f16 (non-null: NO_RES && HAS_TR2 && deferAdd: write Transition2 output)
   const float* tg;                  // [q1][128] f32 (used when out == nullptr)
   const float* postMask;            // [q1] f32 (optional, used when out == nullptr)
-  int A, q1, nChunks; float eps;
+  int A, q1, nChunks; unsigned invQ; float eps;
   bool roundOut;                    // round FFN sum via f16 before adding to act (bit-identical to deferAdd)
   half* act16Out;                   // optional [A][128] f16 copy of updated act (AF3_FUSE_HALVE=1)
 };
@@ -656,7 +656,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw, {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.act = act; p.prevY = prevY; p.prevGate = prevGate; p.prevAtt = prevAtt; p.prevAttGate = prevAttGate; p.prevMask = prevMask;
   p.qScale = qScale; p.qShift = qShift; p.kScale = kScale; p.kShift = kShift;
-  p.xqIn = xqIn; p.xkIn = xkIn; p.qg = qg; p.kv = kv; p.A = A; p.q1 = q1; p.eps = eps;
+  p.xqIn = xqIn; p.xkIn = xkIn; p.qg = qg; p.kv = kv; p.A = A; p.q1 = q1; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps;
   // Atoms-as-N transposed kernel (NA=80 on 132 SMs, NA=96 on 114 SMs; AF3_AQKVT=0 off, 80/96 force).
   static const int tOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
   static const bool qkvPre = !(getenv("AF3_ATOM_QKVPRE") && !atoi(getenv("AF3_ATOM_QKVPRE")));
@@ -753,7 +753,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   p.tm_u = up ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.u, {128, 64, (uint64_t)nChunks}, {256, 16384}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B) : p.tm_dn;
   p.act = act; p.y = y; p.gate = gate; p.scale = scale; p.shift = shift;
   p.out = out; p.attOut = attOut; p.tg = tg; p.postMask = postMask;
-  p.A = A; p.q1 = q1; p.nChunks = nChunks; p.eps = eps; p.roundOut = roundOut; p.act16Out = act16Out;
+  p.A = A; p.q1 = q1; p.nChunks = nChunks; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps; p.roundOut = roundOut; p.act16Out = act16Out;
   // Atoms-as-N transposed kernel (NA=80 on 132 SMs, NA=96 on 114 SMs; AF3_AFFNT=0 off, 80/96 force).
   static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
   static const int sactMode = getenv("AF3_ATOM_SACT") ? atoi(getenv("AF3_ATOM_SACT")) : 1; // 0=off, 1=NA80+NA96, 2=NA80 only

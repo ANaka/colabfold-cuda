@@ -567,7 +567,7 @@ __global__ void gatedAddAdaLnWarpK(float* act, const float* y, const float* gate
 // coordinates - so they are made for all the schedule's levels in one batch before sampling (precomputeNow), the same products
 // in the same precision, and a step's kernels read their slice at these element offsets, which the step's pre-copy writes
 // ([0]: into gNorm - scale / shift; [1]: into gRaw - gates). Zero unless that path runs. AF3_PRE_G=0: the per-step GEMMs.
-__device__ unsigned long long LF_DT_OFF[2];
+__device__ __align__(16) unsigned long long LF_DT_OFF[2];
 struct DtLastRes { const half* y; const half* g; int ld; int period; bool pending; };
 inline LF_TLS DtLastRes DT_LAST_RES{};
 inline LF_TLS bool DT_DEFER_LAST = false;
@@ -830,24 +830,28 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   if (!PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
   // (opus-55-opt-h100) hoist step-invariant conditioning (gate, scale, shift) and optional FP32 residual + sigmoids
   // before PDL_WAIT so they hide under the preceding GEMM's tail.
-  { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
-    if (oN | oR) { scale += oN; shift += oN; if (scale2) { scale2 += oN; shift2 += oN; } if (gate) gate += oR; if (gate2) gate2 += oR; } }
+  { const ulonglong2 dtOff = *reinterpret_cast<const ulonglong2*>(LF_DT_OFF);
+    scale += dtOff.x; shift += dtOff.x; gate += dtOff.y;
+    if constexpr (Dual) { scale2 += dtOff.x; shift2 += dtOff.x; gate2 += dtOff.y; } }
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int c = warp * 256 + lane * 4;
-  const size_t token = blockIdx.y, base = (blockIdx.x * (size_t)period + token) * 768 + c;
+  const size_t token = blockIdx.y;
+  const unsigned base = (blockIdx.x * (unsigned)period + (unsigned)blockIdx.y) * 768u + (unsigned)c;
+  constexpr bool PRE_ACT0 = !PRE_ACT && PRE_COND && !RAW && !Dual && !DUAL_Q8;
   float4 v[2];
   uint2 update[B][2], cond[B][3][2];
   float4 preG[B][2], preSc[B][2];
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     if constexpr (PRE_ACT) v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
+    else if (PRE_ACT0 && h == 0) v[0] = *reinterpret_cast<const float4*>(act + base);
 #pragma unroll
     for (int b = 0; b < B; ++b) {
       const int col = c + h * 128;
-      cond[b][0][h] = __ldg(reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col));
-      cond[b][1][h] = __ldg(reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col));
-      cond[b][2][h] = __ldg(reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * lds + col));
       if constexpr (PRE_ACT) {
+        cond[b][0][h] = __ldg(reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col));
+        cond[b][1][h] = __ldg(reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col));
+        cond[b][2][h] = __ldg(reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * lds + col));
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const float gv = __half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]);
@@ -855,13 +859,19 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
           reinterpret_cast<float*>(&preG[b][h])[j] = RAW ? sigm(gv) : sigmH(gv);
           reinterpret_cast<float*>(&preSc[b][h])[j] = RAW ? sv : sigmH(sv);
         }
+      } else {
+        cond[b][0][h] = __ldca(reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col));
+        cond[b][1][h] = __ldca(reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col));
+        cond[b][2][h] = __ldca(reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * lds + col));
       }
     }
   }
   if (PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    if constexpr (!PRE_ACT) v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
+    if constexpr (!PRE_ACT) {
+      if (!(PRE_ACT0 && h == 0)) { v[h] = *reinterpret_cast<const float4*>(act + base + h * 128); }
+    }
 #pragma unroll
     for (int b = 0; b < B; ++b) update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
   }
@@ -2280,14 +2290,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if constexpr (std::is_same_v<T, half>) {
           // (opus-55-opt-h100) the down projection on the hand f16 kernel at 152-row tiles: 9 x 12 = 108 CTAs, one wave
           // (cuBLAS's 128x80 tiles: 11 x 10 = 110). AF3_DOWN152=0: cuBLAS
-          static const int down152 = getenv("AF3_DOWN152") ? atoi(getenv("AF3_DOWN152")) : 6;
+          static const int down152 = getenv("AF3_DOWN152") ? atoi(getenv("AF3_DOWN152")) : 8;
           if (down152 && !tok && hopperKernels() && grows > 1216 && grows <= 1368 && C == 768 && I % 64 == 0) {
-            if (down152 == 6) dgemm90::launchF16Ct<1, 152, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            if (down152 == 8 && I == 1536) dgemm90::launchF16Ct<1, 152, 8, 1, false, 1536>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            else if (down152 == 8) dgemm90::launchF16Ct<1, 152, 8, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            else if (down152 == 6) dgemm90::launchF16Ct<1, 152, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
             else dgemm90::launchF16Ct<1, 152, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
             dDone = true;
           } else if (dgemm90::f16Exact144() && !tok && hopperKernels() && grows > 2160 && grows <= 2736 && C == 768 && I % 64 == 0) {
-            // 6 x 19 = 114 CTAs = exact 1.000 wave on 114 SMs, ST=6, full PDL!
-            dgemm90::launchF16Ct<2, 144, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            // 6 x 19 = 114 CTAs = exact 1.000 wave on 114 SMs, ST=6, K=1536 unrolled, full PDL!
+            if (I == 1536) dgemm90::launchF16Ct<2, 144, 6, 1, false, 1536>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            else dgemm90::launchF16Ct<2, 144, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
             dDone = true;
           }
         }
@@ -2330,9 +2343,17 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
                                                      const float* __restrict__ offset, half* __restrict__ out) {
   if (ADD) { const unsigned long long oR = LF_DT_OFF[1]; if (oR) gate += oR; }
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const size_t r = (size_t)blockIdx.x * 8 + warp;
-  if (r >= rows) return;
-  const size_t pr = r % (size_t)period;
+  size_t r, pr;
+  if constexpr (ADD) {
+    pr = (size_t)blockIdx.y * 8 + warp;
+    if (pr >= (size_t)period) return;
+    r = (size_t)blockIdx.x * (size_t)period + pr;
+    if (r >= rows) return;
+  } else {
+    r = (size_t)blockIdx.x * 8 + warp;
+    if (r >= rows) return;
+    pr = 0;
+  }
   float4 v[6];
   float s = 0.f;
 #pragma unroll
@@ -2341,7 +2362,7 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
     v[i] = *reinterpret_cast<const float4*>(x + r * 768 + c);
     if (ADD) {
       const float4 yv = load4(y + r * 768 + c), gv = load4(gate + pr * ld + c);
-      v[i].x += yv.x * sigm(gv.x); v[i].y += yv.y * sigm(gv.y); v[i].z += yv.z * sigm(gv.z); v[i].w += yv.w * sigm(gv.w);
+      v[i].x += yv.x * sigmH(gv.x); v[i].y += yv.y * sigmH(gv.y); v[i].z += yv.z * sigmH(gv.z); v[i].w += yv.w * sigmH(gv.w);
     }
     s += (v[i].x + v[i].y) + (v[i].z + v[i].w);
   }
@@ -3154,7 +3175,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   if (dec16) {
     actH = scratch<half>("dn.actH", rows * perToken);
     const DtLastRes lr = DT_LAST_RES;
-    if (lr.pending) addLnHalf768K<true><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
+    if (lr.pending) addLnHalf768K<true><<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
         W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
     else addLnHalf768K<false><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, nullptr, nullptr, 0, 1, rows,
         W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);

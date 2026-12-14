@@ -73,6 +73,10 @@ FL90_DEVI void tma3(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, i
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
                :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
 }
+FL90_DEVI void tma3Mcast(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint16_t mask) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+               :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2), "h"(mask) : "memory");
+}
 FL90_DEVI void wgFence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 FL90_DEVI void wgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 FL90_DEVI void wgWait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
@@ -220,7 +224,7 @@ FL90_DEVI void warpPV16(float* o, float* l, const uint32_t* p, uint32_t vS, int 
 // all tiles >= 2 KB aligned) lets RB run NST = 4 stages for both AF3 (Q8) and AF2 (f16 Q, noGate), and 1-slot QG lets gated
 // D = 32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1) run RB too. SPLIT_TAIL handles odd query-tile counts (QQ = false,
 // e.g. 5CAJ n = 261, qt = 5) with 4-head lockstep + tail-steal so zero padded query tiles are computed.
-template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8, int TQ_OV = 0, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, int YB = 2>
+template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8, int TQ_OV = 0, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, int YB = 2, int LAST = BK>
 struct RBLay {
   static constexpr int KV_B = BK * D * 2;
   static constexpr int K_B = K8 ? (BK * D) : KV_B;
@@ -255,8 +259,10 @@ struct RBLay {
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8;
-  // (five consumer groups or R=4 D=64: the loads a whole warpgroup, so setmaxnreg moves registers to the consumers)
-  static constexpr int THREADS = R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 128 : 32);
+  // H100A ddd922a: 4-stage mixed grids overlap PV with the next bias load & mask; full producer WG (64 regs) gives 4 consumers 104 regs.
+  static constexpr bool PIPE = MIXED && RB && NST == 4 && LAST < BK && (K8 || LAST == 16);
+  // (five consumer groups, R=4 D=64, or PIPE: the loads a whole warpgroup, so setmaxnreg moves registers to the consumers)
+  static constexpr int THREADS = R * 128 + ((R == 5 || (R == 4 && D == 64) || PIPE) ? 128 : 32);
 };
 static_assert(RBLay<4, 4, 32, true, true, true, true>::BYTES <= 232448, "flash90 RB 4s (Q8) smem");
 static_assert(RBLay<4, 3, 32, true, false, true, true>::BYTES <= 232448, "flash90 RB 1Q (Q8) smem");
@@ -270,11 +276,12 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false>
-__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false>
+__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (MIXED && RB && NST == 4 && TAIL_K < BK && (K8 || TAIL_K == 16))) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
-  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, TQ_OV, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, (int)sizeof(OT)>;
+  static_assert(!CL2 || (MIXED && RB), "flash90 CL2 requires MIXED RB");
+  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, TQ_OV, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, (int)sizeof(OT), TAIL_K>;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -286,18 +293,30 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
   uint64_t* bEmpty = bBar + 1;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
   const int QT = ((n + BQ - 1) / BQ + TQ - 1) / TQ, RG = (p.rows + RR - 1) / RR;
-  const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
+  const int tiles = (MIXED && RB && TAIL_K == 16) ? (BT / 2) : ((n + BK - 1) / BK);
+  const int Wd = (MIXED && RB ? 4 : p.heads) * D;
+  const int qt1All = (n + BQ - 1) / BQ;
+  const int queries = (MIXED && RB && TAIL_K == 16) ? (BT / 2) : QT;
+  const int pairedB = BT == 22 ? 5 : (queries == 5 ? 11 : queries == 7 ? 8 : 6);
+  const int singleB = BT == 22 ? 3 : (queries == 5 ? 6 : 4);
+  const int boundary = (MIXED && !RB) ? (p.items > 0 ? p.items : (int)gridDim.x) : ((queries >> 1) * 4 * pairedB);
+  const bool paired = MIXED && (int)blockIdx.x < boundary;
+  const int queryTiles = paired ? 2 : TQ;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
     if constexpr (RB) { barInit(bBar, 1); if constexpr (SPLIT_TAIL) barInit(bEmpty, 4 * R); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    if constexpr (CL2) barExpect(bBar, queryTiles * tiles * BIAS_B);
   }
   {   // the ones operand (any layout: every element is 1)
     uint32_t* o = reinterpret_cast<uint32_t*>(smem + L::O_ONES);
     for (int i = tid; i < 512; i += L::THREADS) o[i] = 0x3C003C00u;
   }
   __syncthreads();
+  if constexpr (CL2) {
+    asm volatile("barrier.cluster.arrive.release.aligned;\n barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+  }
   PDL_WAIT();
   PDL_TRIGGER();
   // the block's k-th work item: (query tile or pair, first row, head)
@@ -334,14 +353,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
                                  SHORT_K == (TAIL_K < BK) && !LONG_BIAS && !KEEP_KV)
                               : (R == 4 && D == 64 && !QQ && !SPLIT_TAIL &&
                                  Q8 == K8 && GATED == K8 && !LONG_BIAS && !KEEP_KV)));
-  const int qt1All = (n + BQ - 1) / BQ;
-  const int queries = TAIL_K == 16 ? BT / 2 : QT;
-  const int boundary = (MIXED && !RB) ? (p.items > 0 ? p.items : (int)gridDim.x) : (BT == 22 ? 100 : queries == 5 ? 88 : 96);
-  const bool paired = MIXED && (int)blockIdx.x < boundary;
-  const int queryTiles = paired ? 2 : TQ;
   const int rowCount = paired ? 2 : ((MIXED && !RB) ? R : RR);
   const int stageBytes = MIXED ? ((RB ? 0 : queryTiles * BIAS_B) + rowCount * KV_ROW) : STG;
   const int biasOffset = MIXED ? NST * stageBytes : L::O_BIASR;
+  const unsigned mId = (unsigned)blockIdx.x - (paired ? 0u : (unsigned)boundary);
+  const unsigned mBlk = (unsigned)(paired ? pairedB : singleB);
+  const unsigned mGroup = (MIXED && RB) ? (mId / mBlk) : 0u;
+  const int mPart0 = (MIXED && RB) ? (int)(mId - mGroup * mBlk) : 0;
   auto itemAt = [&](uint32_t kk, int& qt, int& row0, int& h, int& cmb) -> bool {
     if constexpr (MIXED && !RB) {
       if (paired) {
@@ -367,27 +385,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
         return true;
       }
     } else if constexpr (MIXED) {
-      const int id = (int)blockIdx.x;
-      int part, blocks;
-      if constexpr (BT == 22) {
-        const int offset = paired ? id : id - boundary;
-        blocks = paired ? 5 : 3;
-        qt = paired ? 2 * (id / 20) : 10;
-        h = (offset / blocks) % 4;
-        part = offset % blocks;
-      } else if (paired) {
-        qt = 2 * (queries == 5 ? id / 44 : queries == 7 ? id / 32 : id / 24);
-        blocks = queries == 5 ? 11 : queries == 7 ? 8 : 6;
-        h = (queries == 5 ? id / 11 : queries == 7 ? id / 8 : id / 6) % 4;
-        part = id - (qt * 2 + h) * blocks;
-      } else {
-        qt = queries - 1;
-        blocks = queries == 5 ? 6 : 4;
-        h = queries == 5 ? (id - 88) / 6 : (id - 96) / 4;
-        part = id - boundary - h * blocks;
-      }
+      qt = paired ? ((int)(mGroup >> 2) * 2) : (BT == 22 ? 10 : (queries - 1));
+      h = (int)(mGroup & 3u);
       cmb = h;
-      row0 = rowCount * ((int)kk * blocks + part);
+      row0 = rowCount * ((int)kk * (int)mBlk + mPart0);
       return row0 < p.rows;
     } else if constexpr (LONG_BIAS) {
       if (j < 0) {
@@ -457,6 +458,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
   if (wg == R) {                          // ---- the loads
     if constexpr (R == 5) { asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory"); }
     if constexpr (R == 4 && D == 64) { asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory"); }
+    if constexpr (L::PIPE) { asm volatile("setmaxnreg.dec.sync.aligned.u32 64;\n" ::: "memory"); }
     if ((tid & 127) == 0) {
       auto runProd = [&](auto msMode) {
       constexpr int MS = decltype(msMode)::value;
@@ -514,9 +516,23 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
       int qt, row0, h, cmb;
       if constexpr (RB && !SPLIT_TAIL) {   // the pair's bias, once
         if (pItemAt(0, qt, row0, h, cmb)) {
-          barExpect(bBar, queryTiles * tiles * BIAS_B);
-          for (int tq = 0; tq < queryTiles; ++tq)
-            for (int t = 0; t < tiles; ++t) tma3(su(smem) + biasOffset + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
+          if constexpr (CL2) {
+            const int rank = (int)(blockIdx.x & 1u);
+            const bool pairOk = (unsigned)(mPart0 + (rank ? -1 : 1)) < mBlk;
+            if (pairOk) {
+              for (int tq = 0; tq < queryTiles; ++tq)
+                for (int t = ((rank + tq * tiles) & 1); t < tiles; t += 2)
+                  tma3Mcast(su(smem) + biasOffset + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h, 3u);
+            } else {
+              for (int tq = 0; tq < queryTiles; ++tq)
+                for (int t = 0; t < tiles; ++t)
+                  tma3(su(smem) + biasOffset + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
+            }
+          } else {
+            barExpect(bBar, queryTiles * tiles * BIAS_B);
+            for (int tq = 0; tq < queryTiles; ++tq)
+              for (int t = 0; t < tiles; ++t) tma3(su(smem) + biasOffset + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
+          }
         }
       }
       issueQG(0);
@@ -575,6 +591,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
   // ---- row wg's softmax: this thread rows g and g + 8 of the warp's 16 queries, columns 2 tig (+1) of each 8-key block
   if constexpr (R == 5) { asm volatile("setmaxnreg.inc.sync.aligned.u32 88;\n" ::: "memory"); }
   if constexpr (R == 4 && D == 64) { asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory"); }
+  if constexpr (L::PIPE) { asm volatile("setmaxnreg.inc.sync.aligned.u32 104;\n" ::: "memory"); }
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
   static_assert(L::O_ONES < (1 << 18), "flash90 O_ONES must fit 14-bit WGMMA LDO");
@@ -704,6 +721,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
     // running max, accumulation order, and producer/consumer phase for every live key.
     static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
     static_assert(TAIL_K == 16 || D == 32 || D == 64, "32/48-key tails need D=32 or D=64");
+    constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
     auto attend = [&](int t, auto width) {
       constexpr int N = decltype(width)::value;
       const int s = (int)(u % CNST);
@@ -729,6 +747,12 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
       }
       const uint32_t kS = KEEP_KV ? (su(smem) + NST * STG + t * KV_ROW) : (st + (RB ? 0 : CQT * BIAS_B) + wr * KV_ROW);
       const uint32_t vS = kS + K_B;
+      // H100A ddd922a: overlap PV with next tile's bias ldmatrix & mask; drain PV and retire prev K/V before QK.
+      if constexpr (overlap) {
+        wgWait0();
+        fenceF(o); fenceF(l);
+        if (t && lane == 0) barArrive(empty + (s ? s - 1 : CNST - 1));
+      }
       fenceR(S);
       wgFence();
       if constexpr (N == 16 && !K8) {
@@ -820,7 +844,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
         if (lane == 0) barArrive(empty + s);
         return;
       }
-      if constexpr (K8 || D == 64) {
+      if constexpr (K8 || D == 64 || (MIXED && RB && TAIL_K == 16 && NST == 4)) {
         fenceF(o); fenceF(l);
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
@@ -844,9 +868,11 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64)) ? 1
         for (int kk = 0; kk < N / 16; ++kk) issueOL(kk);
       }
       wgCommit();
-      wgWait0();
-      fenceF(o); fenceF(l);
-      if (lane == 0) barArrive(empty + s);
+      if constexpr (!overlap || N < BK) {
+        wgWait0();
+        fenceF(o); fenceF(l);
+        if (lane == 0) barArrive(empty + s);
+      }
     };
     if constexpr (SHORT_K) {
       for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
@@ -1067,14 +1093,53 @@ inline void streamRows8(const Params& p, int sms) {
   }
   trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
-// Pair adjacent query tiles over two rows and give four rows to the singleton odd tile (H100A 0a86c84 / 782c29d / e7792a9; OPUS e4ca46c NST=4).
+// Pair adjacent query tiles over two rows and give four rows to the singleton odd tile (H100A 0a86c84 / ddd922a; OPUS 777ded7 CL2).
 template <bool E8, int TILES, int LAST = 16>
 inline void mixedQueries(const Params& p) {
-  constexpr bool fits4 = TILES != 11 && RBLay<4, 4, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true>::BYTES <= 232448;
+  constexpr bool fits4 = TILES != 11 && RBLay<4, 4, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true, 2, LAST>::BYTES <= 232448;
   constexpr int stages = TILES == 11 ? 2 : (fits4 ? 4 : 3);
-  using Layout = RBLay<4, stages, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true>;
+  using Layout = RBLay<4, stages, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true, 2, LAST>;
   static_assert(Layout::BYTES <= 232448, "flash90 mixedQueries smem");
-  auto kernel = flash90K<4, stages, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true>;
+  auto kernel = flash90K<4, stages, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, false>;
+  if constexpr (stages == 4) {
+    static const bool cl2Env = !(getenv("AF3_FL_CL2") && !atoi(getenv("AF3_FL_CL2")));
+    if (cl2Env) {
+      auto kCl2 = flash90K<4, stages, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, true>;
+      static LF_TLS int cl2Ok = -1;
+      if (cl2Ok < 0) {
+        int dev = 0, clSup = 0; CK(cudaGetDevice(&dev));
+        CK(cudaDeviceGetAttribute(&clSup, cudaDevAttrClusterLaunch, dev));
+        cl2Ok = 0;
+        if (clSup) {
+          CK(cudaFuncSetAttribute(kCl2, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+          cudaLaunchConfig_t ocfg{};
+          ocfg.gridDim = dim3(112u); ocfg.blockDim = dim3(Layout::THREADS);
+          ocfg.dynamicSmemBytes = Layout::BYTES; ocfg.stream = STREAM;
+          cudaLaunchAttribute oa[1]{};
+          oa[0].id = cudaLaunchAttributeClusterDimension;
+          oa[0].val.clusterDim.x = 2; oa[0].val.clusterDim.y = 1; oa[0].val.clusterDim.z = 1;
+          ocfg.attrs = oa; ocfg.numAttrs = 1;
+          int active = 0;
+          if (cudaOccupancyMaxActiveClusters(&active, kCl2, &ocfg) == cudaSuccess && active >= 56)
+            cl2Ok = 1;
+        }
+      }
+      if (cl2Ok == 1) {
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(112u); cfg.blockDim = dim3(Layout::THREADS);
+        cfg.dynamicSmemBytes = Layout::BYTES; cfg.stream = STREAM;
+        cudaLaunchAttribute at[2]{};
+        at[0].id = cudaLaunchAttributeClusterDimension;
+        at[0].val.clusterDim.x = 2; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+        at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        at[1].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = at;
+        cfg.numAttrs = (trunkPdlMask() & (1 << 3)) ? 2 : 1;
+        CK(cudaLaunchKernelEx(&cfg, kCl2, p));
+        return;
+      }
+    }
+  }
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
