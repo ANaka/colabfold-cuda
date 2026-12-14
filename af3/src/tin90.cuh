@@ -57,7 +57,7 @@ struct EdgeParams : Params {
   int body;
 };
 
-template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R>
+template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
@@ -303,12 +303,20 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
               return e;
             };
             const uint16_t ea = gateE8(accP[4 * nb], accP[4 * nb + 2], gates[4 * nb], gates[4 * nb + 2], hmAB);
-            const uint16_t eb = gateE8(accP[4 * nb + 1], accP[4 * nb + 3], gates[4 * nb + 1], gates[4 * nb + 3], hmAB);
+            const int nbb = SWZ ? (nb ^ 1) : nb;
+            const uint16_t eb = gateE8(accP[4 * nbb + 1], accP[4 * nbb + 3], gates[4 * nbb + 1], gates[4 * nbb + 3], hmAB);
             pk[m] = (uint32_t)ea | ((uint32_t)eb << 16);
           }
-          const uint32_t ch = 4u * (uint32_t)(off + n4 + (lane >> 3)) + mch;
-          asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
-                       :: "r"(su(sA) + ((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * wiw), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+          if constexpr (SWZ) {
+            const uint32_t ch = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
+            const uint32_t at = ((mrow & 1) ? 4096u : 0u) + 64u * ch + 16u * (wiw ^ (tail ? 0u : ((ch >> 1) & 3u)));
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(su(sA) + at + 256u * (uint32_t)(off + n4)), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+          } else {
+            const uint32_t ch = 4u * (uint32_t)(off + n4 + (lane >> 3)) + mch;
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(su(sA) + ((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * wiw), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+          }
         }
       } else
 #endif
@@ -326,8 +334,9 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             pk[m] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&ea)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&eb)) << 16);
           }
           const uint32_t ch = 4u * (uint32_t)(off + n4 + (lane >> 3)) + mch;
+          const uint32_t colW = SWZ ? (wiw ^ (tail ? 0u : ((ch >> 1) & 3u))) : wiw;
           asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
-                       :: "r"(su(sA) + ((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * wiw), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+                       :: "r"(su(sA) + ((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * colW), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
         }
       }
       if constexpr (!store) return;
@@ -461,15 +470,15 @@ inline bool threeGroups() {
   static const bool on = !getenv("AF3_TIN3") || atoi(getenv("AF3_TIN3"));
   return on;
 }
-template <bool P16, class P>
+template <bool P16, bool SWZ = false, class P>
 inline bool launchThree(const P& p, int sms) {
   constexpr int bytes = Lay<false, 2, false, 3>::SMEM;
   static LF_TLS bool ready = false;
   if (!ready) {
-    smemAttrNamed((tin90K<false, 2, P, P16, 3>), bytes, "tin90K<3wg>");
+    smemAttrNamed((tin90K<false, 2, P, P16, 3, SWZ>), bytes, SWZ ? "tin90K<3wg,swz>" : "tin90K<3wg>");
     ready = true;
   }
-  trunkPdlLaunch<0>(tin90K<false, 2, P, P16, 3>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes, p);
+  trunkPdlLaunch<0>(tin90K<false, 2, P, P16, 3, SWZ>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes, p);
   return true;
 }
 
@@ -518,11 +527,15 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   static const bool hopper = hopperKernels();
   if (!hopper || !pair16 || L < h90TriMin() || Lp % 16) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
+  static const bool tinSwzEnv = !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ")));
+  const bool tin3 = !t2 && threeGroups() && !packedW && !bias;
+  const bool tinSwz = tin3 && tinSwzEnv;
+  const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE;
   Params p;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-  p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);
+  p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
   static const bool tinFast = !(getenv("AF3_TIN_FAST") && !atoi(getenv("AF3_TIN_FAST")));
   p.pk = tinFast;
@@ -539,7 +552,6 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   } else {
     // Prepacked weights have a different column order. Keep the
     // biased epilogue in the two-group kernel to limit registers.
-    const bool tin3 = threeGroups() && !packedW && !bias;
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, packedW ? packedW : tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate), { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                       { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     static LF_TLS bool attr = false;
@@ -577,13 +589,13 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
                            {(uint64_t)Lp, plane}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
       };
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
-      if (tin3) return launchThree<false>(e, sms);
+      if (tin3) return tinSwz ? launchThree<false, true>(e, sms) : launchThree<false, false>(e, sms);
       static LF_TLS bool attrE = false;
       if (!attrE) { smemAttrNamed((tin90K<false, 3, EdgeParams>), (size_t)SM, "tin90K<edge>"); attrE = true; }
       trunkPdlLaunch<0>(tin90K<false, 3, EdgeParams>, dim3((unsigned)sms), dim3(NTHR), (size_t)SM, e);
       return true;
     }
-    if (tin3) return launchThree<false>(p, sms);
+    if (tin3) return tinSwz ? launchThree<false, true>(p, sms) : launchThree<false, false>(p, sms);
     trunkPdlLaunch<0>(tin90K<false, 3>, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SM, p);
   }
   return true;

@@ -195,13 +195,59 @@ template <int R, int NST> struct LayG {
 };
 static_assert(LayG<2, 2>::SMEM <= 232448, "toutg90 shared memory");
 
+// LN(x) W = n(x) (diag(g) W) + (b W): a LayerNorm's scale folded into the weight after it, its offset into a bias (f32), so
+// the kernel normalises with one FMA an element and no scale/offset loads. (AF3_TOUT_FOLD=0: the scale and offset in the kernel)
+__global__ void foldLnK(const half* __restrict__ w, const float* __restrict__ g, const float* __restrict__ b, const float* __restrict__ bias0,
+                        half* __restrict__ t, float* __restrict__ bias) {
+  const int n = blockIdx.x, k = threadIdx.x;                         // a block an output column, a thread an input channel
+  const float wk = __half2float(w[(size_t)k * C + n]);
+  t[(size_t)n * C + k] = __float2half_rn(g[k] * wk);                  // K-major: [n][k]
+  float v = b[k] * wk;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  __shared__ float part[C / 32];
+  if ((k & 31) == 0) part[k >> 5] = v;
+  __syncthreads();
+  if (k == 0) bias[n] = part[0] + part[1] + part[2] + part[3] + (bias0 ? bias0[n] : 0.f);
+}
+struct Folded { const half* w; const float* bias; };
+// made once a (weight, scale) pair and forgotten with the other derived weights (the weights are the model's, never a job's)
+inline Folded foldLn(const half* w, const float* g, const float* b, const float* bias0) {
+  struct Key { const half* w; const float* g; const float* b; const float* z; bool operator<(const Key& o) const {
+    return std::tie(w, g, b, z) < std::tie(o.w, o.g, o.b, o.z); } };
+  static LF_TLS std::map<Key, std::pair<half*, float*>> made;       // (one allocation a pair: the weight, then its bias)
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second.first, STREAM)); made.clear(); });
+    hooked = true;
+  }
+  const Key key{ w, g, b, bias0 };
+  auto it = made.find(key);
+  if (it != made.end()) return { it->second.first, it->second.second };
+  half* t;
+  CK(cudaMalloc(&t, (size_t)C * C * 2 + (size_t)C * 4));
+  float* bias = reinterpret_cast<float*>(t + C * C);
+  // (outside a capture on the fold's stream, else on a stream of its own, waited for: ptc::kMajor's rule)
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap == cudaStreamCaptureStatusNone) foldLnK<<<C, C, 0, STREAM>>>(w, g, b, bias0, t, bias);
+  else {
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreate(&side));
+    foldLnK<<<C, C, 0, side>>>(w, g, b, bias0, t, bias);
+    CK(cudaStreamSynchronize(side));
+  }
+  made[key] = { t, bias };
+  return { t, bias };
+}
+
 struct ParamsG {
   CUtensorMap mprod, mp, mwo, mwg;
   const float *gc, *bc, *gi, *bi, *ob, *gb;
   int L, Lp, tilesRow, tiles;
 };
 
-template <int R, int NST>
+template <int R, int NST, bool FOLD = false>
 __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ ParamsG p) {
 #if LF_GIN90
   using namespace tr90;
@@ -214,7 +260,11 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + LY::BAR_O);
   uint64_t* wBar = full + R * NST;
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
-  for (int i = tid; i < tout90::C; i += LY::NTHR) { sGc[i] = p.gc[i]; sBc[i] = p.bc[i]; sGi[i] = p.gi[i]; sBi[i] = p.bi[i]; }
+  if constexpr (FOLD) {
+    for (int i = tid; i < tout90::C; i += LY::NTHR) { sGc[i] = p.ob[i]; sGi[i] = p.gb[i]; }   // (the folded biases)
+  } else {
+    for (int i = tid; i < tout90::C; i += LY::NTHR) { sGc[i] = p.gc[i]; sBc[i] = p.bc[i]; sGi[i] = p.gi[i]; sBi[i] = p.bi[i]; }
+  }
   if (tid == 0) {
     for (int s = 0; s < R * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
@@ -284,15 +334,25 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
       const float rA = rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + 1e-5f);
       const float rB = rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + 1e-5f);
       const float mArA = -mA * rA, mBrB = -mB * rB;
+      if constexpr (FOLD) {
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        const int k0 = 16 * ks + 2 * q;
-        const float2 g0 = *reinterpret_cast<const float2*>(sGi + k0), c0 = *reinterpret_cast<const float2*>(sBi + k0);
-        const float2 g1 = *reinterpret_cast<const float2*>(sGi + k0 + 8), c1 = *reinterpret_cast<const float2*>(sBi + k0 + 8);
-        af[ks][0] = packH(fmaf(fmaf(bflo(af[ks][0]), rA, mArA), g0.x, c0.x), fmaf(fmaf(bfhi(af[ks][0]), rA, mArA), g0.y, c0.y));
-        af[ks][1] = packH(fmaf(fmaf(bflo(af[ks][1]), rB, mBrB), g0.x, c0.x), fmaf(fmaf(bfhi(af[ks][1]), rB, mBrB), g0.y, c0.y));
-        af[ks][2] = packH(fmaf(fmaf(bflo(af[ks][2]), rA, mArA), g1.x, c1.x), fmaf(fmaf(bfhi(af[ks][2]), rA, mArA), g1.y, c1.y));
-        af[ks][3] = packH(fmaf(fmaf(bflo(af[ks][3]), rB, mBrB), g1.x, c1.x), fmaf(fmaf(bfhi(af[ks][3]), rB, mBrB), g1.y, c1.y));
+        for (int ks = 0; ks < KS; ++ks) {
+          af[ks][0] = packH(fmaf(bflo(af[ks][0]), rA, mArA), fmaf(bfhi(af[ks][0]), rA, mArA));
+          af[ks][1] = packH(fmaf(bflo(af[ks][1]), rB, mBrB), fmaf(bfhi(af[ks][1]), rB, mBrB));
+          af[ks][2] = packH(fmaf(bflo(af[ks][2]), rA, mArA), fmaf(bfhi(af[ks][2]), rA, mArA));
+          af[ks][3] = packH(fmaf(bflo(af[ks][3]), rB, mBrB), fmaf(bfhi(af[ks][3]), rB, mBrB));
+        }
+      } else {
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+          const int k0 = 16 * ks + 2 * q;
+          const float2 g0 = *reinterpret_cast<const float2*>(sGi + k0), c0 = *reinterpret_cast<const float2*>(sBi + k0);
+          const float2 g1 = *reinterpret_cast<const float2*>(sGi + k0 + 8), c1 = *reinterpret_cast<const float2*>(sBi + k0 + 8);
+          af[ks][0] = packH(fmaf(fmaf(bflo(af[ks][0]), rA, mArA), g0.x, c0.x), fmaf(fmaf(bfhi(af[ks][0]), rA, mArA), g0.y, c0.y));
+          af[ks][1] = packH(fmaf(fmaf(bflo(af[ks][1]), rB, mBrB), g0.x, c0.x), fmaf(fmaf(bfhi(af[ks][1]), rB, mBrB), g0.y, c0.y));
+          af[ks][2] = packH(fmaf(fmaf(bflo(af[ks][2]), rA, mArA), g1.x, c1.x), fmaf(fmaf(bfhi(af[ks][2]), rA, mArA), g1.y, c1.y));
+          af[ks][3] = packH(fmaf(fmaf(bflo(af[ks][3]), rB, mBrB), g1.x, c1.x), fmaf(fmaf(bfhi(af[ks][3]), rB, mBrB), g1.y, c1.y));
+        }
       }
 #else
 #pragma unroll
@@ -363,15 +423,25 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
       const float rA = rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + 1e-5f);
       const float rB = rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + 1e-5f);
       const float mArA = -mA * rA, mBrB = -mB * rB;
+      if constexpr (FOLD) {
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        const int k0 = 16 * ks + 2 * q;
-        const float2 g0 = *reinterpret_cast<const float2*>(sGc + k0), c0 = *reinterpret_cast<const float2*>(sBc + k0);
-        const float2 g1 = *reinterpret_cast<const float2*>(sGc + k0 + 8), c1 = *reinterpret_cast<const float2*>(sBc + k0 + 8);
-        fa[ks][0] = packH(fmaf(fmaf(bflo(fa[ks][0]), rA, mArA), g0.x, c0.x), fmaf(fmaf(bfhi(fa[ks][0]), rA, mArA), g0.y, c0.y));
-        fa[ks][1] = packH(fmaf(fmaf(bflo(fa[ks][1]), rB, mBrB), g0.x, c0.x), fmaf(fmaf(bfhi(fa[ks][1]), rB, mBrB), g0.y, c0.y));
-        fa[ks][2] = packH(fmaf(fmaf(bflo(fa[ks][2]), rA, mArA), g1.x, c1.x), fmaf(fmaf(bfhi(fa[ks][2]), rA, mArA), g1.y, c1.y));
-        fa[ks][3] = packH(fmaf(fmaf(bflo(fa[ks][3]), rB, mBrB), g1.x, c1.x), fmaf(fmaf(bfhi(fa[ks][3]), rB, mBrB), g1.y, c1.y));
+        for (int ks = 0; ks < KS; ++ks) {
+          fa[ks][0] = packH(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
+          fa[ks][1] = packH(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
+          fa[ks][2] = packH(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
+          fa[ks][3] = packH(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+        }
+      } else {
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+          const int k0 = 16 * ks + 2 * q;
+          const float2 g0 = *reinterpret_cast<const float2*>(sGc + k0), c0 = *reinterpret_cast<const float2*>(sBc + k0);
+          const float2 g1 = *reinterpret_cast<const float2*>(sGc + k0 + 8), c1 = *reinterpret_cast<const float2*>(sBc + k0 + 8);
+          fa[ks][0] = packH(fmaf(fmaf(bflo(fa[ks][0]), rA, mArA), g0.x, c0.x), fmaf(fmaf(bfhi(fa[ks][0]), rA, mArA), g0.y, c0.y));
+          fa[ks][1] = packH(fmaf(fmaf(bflo(fa[ks][1]), rB, mBrB), g0.x, c0.x), fmaf(fmaf(bfhi(fa[ks][1]), rB, mBrB), g0.y, c0.y));
+          fa[ks][2] = packH(fmaf(fmaf(bflo(fa[ks][2]), rA, mArA), g1.x, c1.x), fmaf(fmaf(bfhi(fa[ks][2]), rA, mArA), g1.y, c1.y));
+          fa[ks][3] = packH(fmaf(fmaf(bflo(fa[ks][3]), rB, mBrB), g1.x, c1.x), fmaf(fmaf(bfhi(fa[ks][3]), rB, mBrB), g1.y, c1.y));
+        }
       }
 #else
 #pragma unroll
@@ -413,7 +483,8 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       float2 bg = make_float2(0.f, 0.f);
-      if (p.gb) bg = __ldg(reinterpret_cast<const float2*>(p.gb + 8 * nb + 2 * q));
+      if constexpr (FOLD) bg = *reinterpret_cast<const float2*>(sGi + 8 * nb + 2 * q);
+      else if (p.gb) bg = __ldg(reinterpret_cast<const float2*>(p.gb + 8 * nb + 2 * q));
       g16[2 * nb] = packH(acc[4 * nb] + bg.x, acc[4 * nb + 1] + bg.y);
       g16[2 * nb + 1] = packH(acc[4 * nb + 2] + bg.x, acc[4 * nb + 3] + bg.y);
     }
@@ -447,7 +518,8 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
       const float2 ga = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb]));
       const float2 gb = __half22float2(*reinterpret_cast<const __half2*>(&g16[2 * nb + 1]));
       float2 bo = make_float2(0.f, 0.f);
-      if (p.ob) bo = __ldg(reinterpret_cast<const float2*>(p.ob + 8 * nb + 2 * q));
+      if constexpr (FOLD) bo = *reinterpret_cast<const float2*>(sGc + 8 * nb + 2 * q);
+      else if (p.ob) bo = __ldg(reinterpret_cast<const float2*>(p.ob + 8 * nb + 2 * q));
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
       *r0 = packB(fmaf(acc[4 * nb] + bo.x, ga.x, bflo(x0)), fmaf(acc[4 * nb + 1] + bo.y, ga.y, bfhi(x0)));
       *r1 = packB(fmaf(acc[4 * nb + 2] + bo.x, gb.x, bflo(x1)), fmaf(acc[4 * nb + 3] + bo.y, gb.y, bfhi(x1)));
@@ -1642,15 +1714,23 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
   ParamsG p;
   p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mwo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
+#if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
+  static const bool fold = !getenv("AF3_TOUT_FOLD") || atoi(getenv("AF3_TOUT_FOLD"));
+#else
+  constexpr bool fold = false;
+#endif
+  Folded fo{ nullptr, nullptr }, fg{ nullptr, nullptr };
+  if (fold) { fo = foldLn(Wout, gc, bc, ob); fg = foldLn(Wg, gi, bi, gb); }
+  p.mwo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fold ? fo.w : ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
+  p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fold ? fg.w : ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.gc = gc; p.bc = bc; p.gi = gi; p.bi = bi; p.ob = ob; p.gb = gb; p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
+  p.gc = gc; p.bc = bc; p.gi = gi; p.bi = bi; p.ob = fold ? fo.bias : ob; p.gb = fold ? fg.bias : gb; p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed((toutg90K<R, NST>), (size_t)LY::SMEM, "tout90::toutg90K"); attr = true; }
-  trunkPdlLaunch<1>(toutg90K<R, NST>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
+  if (!attr) { smemAttrNamed((toutg90K<R, NST, false>), (size_t)LY::SMEM, "tout90::toutg90K"); smemAttrNamed((toutg90K<R, NST, true>), (size_t)LY::SMEM, "tout90::toutg90K"); attr = true; }
+  if (fold) trunkPdlLaunch<1>(toutg90K<R, NST, true>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
+  else trunkPdlLaunch<1>(toutg90K<R, NST, false>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
   return true;
 }
 }  // namespace tout90
