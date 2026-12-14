@@ -2574,7 +2574,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
       half* cn = scratch<half>("pre.cn", rows * Ca);
       half* condT = scratch<half>("pre.condT", rows * Ca);
       layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Ca);
-      const size_t per = (size_t)std::max(1, 4096 / n) * n;
+      static const int preGChunkEnv = getenv("AF3_PRE_G_CHUNK") ? atoi(getenv("AF3_PRE_G_CHUNK")) : 16384;
+      const size_t maxSafe = std::max<size_t>(n, (size_t)((1ull << 30) / std::max(ldn, 1)) / n * n);
+      const size_t wantPer = preGChunkEnv <= 0 ? maxSafe : std::min(maxSafe, (size_t)std::max(1, preGChunkEnv / n) * n);
+      const size_t per = std::max<size_t>(n, wantPer);
       for (size_t r0 = 0; r0 < rows; r0 += per) {
         const size_t r = std::min(per, rows - r0);
         linear<half, half>(cn + r0 * Ca, DT_PRE_GN + r0 * ldn, r, Ca, ldn, tc.wNorm);

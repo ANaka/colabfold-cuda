@@ -900,6 +900,12 @@ static int foldMain(int argc, char** argv) {
     };
     prepare();
     releaseConcatCopies(); memReport("diffusion prepared");
+    // Pre-parse foldAtoms() + pdbTemplate() on a background thread behind the 300+ ms diffusion so
+    // post-diffusion host scoring & PDB writing can start immediately after Sample 0's confidence launch.
+    std::future<void> atomsPreFuture;
+    if (!structural) {
+      atomsPreFuture = std::async(std::launch::async, [] { foldAtoms(); pdbTemplate(); });
+    }
     // --samples=N: N diffusion samples off one trunk (AF3 runs five) for every seed, each through the
     // confidence head and ranked by AF3's ranking score (src/scores.cuh). A seed's samples run as one
     // batch through the denoiser, sample k of seed s seeded sampleSeed(s, k); the best of them all is
@@ -997,9 +1003,11 @@ static int foldMain(int argc, char** argv) {
     // the steps' precomputed conditioning (steps x tokens rows, 5 GB at 100 steps and 10761 tokens) is read by
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
-    if (df.preSingle) {
+    if (df.preSingle && (sharded(t) || repl || SHARE_PARKED || shortPair((size_t)t.n * t.n, t.C))) {
       releaseScratch({ "pre." });
       df.preSingle = df.preSnProj = nullptr;
+    } else if (df.preSingle) {
+      df.preSingle = df.preSnProj = nullptr;   // (freed immediately below by releaseScratch() before confidence)
     }
     if (SHARE_PARKED) { releaseScratch(); unparkShare(t); }     // (the share home, for the heads)
     FRAME_HOOK = nullptr;      // (the writer finishes the last frames while the confidence head runs)
@@ -1168,6 +1176,51 @@ static int foldMain(int argc, char** argv) {
                                  !(M.flag("trunk.dialect.chaiConfidence")) && cn > 0;
     if (fastLaunchFirst) {
       if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
+      std::vector<std::unique_ptr<SampleDone>> samplesFast(cn);
+      const std::string* contactTextPtr = nullptr;
+      const std::vector<double>* maxContactPtr = nullptr;
+      auto startAllScoring = [&] {
+        if (atomsPreFuture.valid()) atomsPreFuture.get();
+        const FoldAtoms& fa = foldAtoms();
+        pdbTemplate();
+        if (contactAsyncStarted) contact = contactFuture.get().contact;
+        if (!contactAsyncStarted && contactOnce && many && !contact.empty() && !contactText.valid())
+          contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
+        contactTextPtr = contactAsyncStarted && !contactFuture.get().text.empty() ? &contactFuture.get().text : nullptr;
+        maxContactPtr = contactAsyncStarted && !contactFuture.get().maxContact.empty() ? &contactFuture.get().maxContact : nullptr;
+        for (int j = 0; j < (int)cn; ++j) {
+          auto d = std::make_unique<SampleDone>();
+          d->sd = runs[c0 + j].first; d->sk = runs[c0 + j].second; d->k = j;
+          if (many) {
+            std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(d->sd) : std::string()) + "_sample" + std::to_string(d->sk);
+            d->path = out == "/dev/null" ? out : stem + tag + ext;
+          }
+          SampleDone* dp = d.get();
+          dp->scoring = std::async(std::launch::async, [dp, &xs, atoms3, &fa, cn] {
+            dp->xk.assign(xs.begin() + (size_t)dp->k * atoms3, xs.begin() + (size_t)(dp->k + 1) * atoms3);
+            return scoresfast::structureScoresFast(dp->xk, fa, (int)cn);
+          });
+          samplesFast[j] = std::move(d);
+        }
+      };
+      auto finishSampleHost = [&](int k) {
+        SampleDone* dp = samplesFast[k].get();
+        done.push_back(std::move(samplesFast[k]));
+        ConfDeferred* slot = &confSlots[k];
+        hostWork.push_back(std::async(std::launch::async, [dp, slot, many, n = t.n, dense, &contact, contactText, contactTextPtr, maxContactPtr] {
+          dp->ck = confidenceFinish(*slot);
+          dp->ss = dp->scoring.get();
+          dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
+          if (!many) return;
+          auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+          if (dp->path != "/dev/null") {
+            const std::string* ctPtr = contactTextPtr ? contactTextPtr : (contactText.valid() ? &contactText.get() : nullptr);
+            writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
+                             dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
+                             ctPtr, maxContactPtr);
+          }
+        }));
+      };
       auto confStart = clock();
       for (int k = 0; k < (int)cn; ++k) {
         const float* xkSrc = xs.data() + (size_t)k * atoms3;
@@ -1188,43 +1241,13 @@ static int foldMain(int argc, char** argv) {
         confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, consumeHere, {}, /*needPde=*/false);
         CONF_DEFER = nullptr;
         releaseConcatCopies(); memReport("confidence");
-      }
-      // GPU now holds all cn confidence heads back-to-back (~10.5 ms); build foldAtoms + PDB template once on main
-      // thread and run fast structureScores + deferred writeStructure/writeConfidences behind the GPU queue.
-      const FoldAtoms& fa = foldAtoms();
-      pdbTemplate();
-      if (contactAsyncStarted) contact = contactFuture.get().contact;
-      if (!contactAsyncStarted && contactOnce && many && !contact.empty() && !contactText.valid())
-        contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
-      const std::string* contactTextPtr = contactAsyncStarted && !contactFuture.get().text.empty() ? &contactFuture.get().text : nullptr;
-      const std::vector<double>* maxContactPtr = contactAsyncStarted && !contactFuture.get().maxContact.empty() ? &contactFuture.get().maxContact : nullptr;
-      for (int k = 0; k < (int)cn; ++k) {
-        auto d = std::make_unique<SampleDone>();
-        d->sd = runs[c0 + k].first; d->sk = runs[c0 + k].second; d->k = k;
-        if (many) {
-          std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(d->sd) : std::string()) + "_sample" + std::to_string(d->sk);
-          d->path = out == "/dev/null" ? out : stem + tag + ext;
-        }
-        SampleDone* dp = d.get(); done.push_back(std::move(d));
-        ConfDeferred* slot = &confSlots[k];
-        hostWork.push_back(std::async(std::launch::async, [dp, slot, &xs, atoms3, &fa, cn, many, n = t.n, dense, &contact, contactText, contactTextPtr, maxContactPtr] {
-          dp->xk.assign(xs.begin() + (size_t)dp->k * atoms3, xs.begin() + (size_t)(dp->k + 1) * atoms3);
-          dp->ss = scoresfast::structureScoresFast(dp->xk, fa, (int)cn);
-          dp->ck = confidenceFinish(*slot);
-          dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
-          if (!many) return;
-          auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-          if (dp->path != "/dev/null") {
-            const std::string* ctPtr = contactTextPtr ? contactTextPtr : (contactText.valid() ? &contactText.get() : nullptr);
-            writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                             dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                             ctPtr, maxContactPtr);
-          }
-        }));
+        if (k == 0) startAllScoring();
+        finishSampleHost(k);
       }
       CK(cudaEventSynchronize(confSlots[cn - 1].ev));
       confMs += ms(confStart, clock());
     } else {
+    if (atomsPreFuture.valid()) atomsPreFuture.get();
     const FoldAtoms& fa = foldAtoms();                     // (built here, before any thread reads it)
     pdbTemplate();
     if (contactAsyncStarted) contact = contactFuture.get().contact;
