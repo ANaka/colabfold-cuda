@@ -143,7 +143,7 @@ at the sector-sharing bug (§2.11).
     between wgmmas makes ptxas serialise them (C7520). tc16: waiting on all five b barriers ahead of the row-block loop
     gave −1.6 ms of 16-bit trunk, bit-identical.
 14. **Under the register cap, split a wide wgmma in two.** 512 threads cap at 128 registers, and one m64n256k32 needs
-    ≥154. Two m64n128k32 per call (the second descriptor +512 B) compile at 128, and setmaxnreg then moves registers
+    ≥154. Two m64n128k32 per call (the second descriptor +512 units of 16 B: 8 KB, 128 rows × 64 B on) compile at 128, and setmaxnreg then moves registers
     between warpgroups.
 
 15. **Run an ncu bank-conflict sweep, then fix the conflicts that sit on the per-tile chain.** `ncu --kernel-id :::2` with
