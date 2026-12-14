@@ -39,9 +39,9 @@
     "rmsd": null
   },
   "af3-glycan": {
-    "ligand": 0.021,
-    "plddt": 50.21,
-    "ptm": "0.4109",
+    "ligand": 0.029,
+    "plddt": 44.94,
+    "ptm": "0.3875",
     "rmsd": null
   },
   "af3-kitchen-sink": {
@@ -67,9 +67,9 @@
     "rmsd": 1.419
   },
   "helico-6mrr": {
-    "plddt": 83.69,
-    "ptm": "0.7407",
-    "rmsd": 1.109
+    "plddt": 83.13,
+    "ptm": "0.7324",
+    "rmsd": 1.103
   },
   "intellifold2-6mrr": {
     "plddt": 85.41,
@@ -82,9 +82,9 @@
     "rmsd": 1.489
   },
   "openbind0-6mrr": {
-    "plddt": 83.36,
-    "ptm": "0.7939",
-    "rmsd": 1.656
+    "plddt": 83.68,
+    "ptm": "0.7949",
+    "rmsd": 1.728
   },
   "opendde-6mrr": {
     "plddt": 89.57,
@@ -97,9 +97,9 @@
     "rmsd": 1.85
   },
   "protenix2-6mrr": {
-    "plddt": 87.82,
-    "ptm": "0.8796",
-    "rmsd": 0.666
+    "plddt": 87.85,
+    "ptm": "0.8799",
+    "rmsd": 1.543
   },
   "rosettafold3-6mrr": {
     "plddt": 81.45,

@@ -295,6 +295,14 @@ inline void runGate(const half* gathered, const half* Wout, const float* ob, flo
 //   Phase 1: ping-pong 2*sP (64 KB), sX gathered (32 KB), resident Wout (32 KB) + Wg (32 KB); register-gated mmaRS -> updates sP
 //   Phase 2: quad-lane LN2 straight from updated pair registers into af[8][4] -> mmaRS64 against 4-slot W1/W2 ring (64 KB) -> TMA store sP.
 //   0 spills, 168 regs, SMEM 231,560 <= 232,448. RELU=false: AF3 SwiGLU; RELU=true: AF2 ReLU + biases.
+// (GT_ALU=1: goutTrans90K's tensor-idle phases on fewer instructions - one-pass LayerNorm statistics, the normalise as two
+// FMAs, E8's x16 in the affine, the gate in f16x2; -DGT_ALU=0 for the earlier forms)
+#ifndef GT_ALU
+#define GT_ALU 1
+#endif
+#ifndef GT_HALF
+#define GT_HALF 1
+#endif
 struct FuseTrans {
   bool want = false, active = false, relu = false;
   size_t doneRows = 0;
@@ -405,6 +413,15 @@ TR90_DEVI void mma64e8(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint
     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
 }
+template <int OFF>
+TR90_DEVI void mma64e8z(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+    "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 0, 1, 1;\n}\n"
+    : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
 template <int OFF, int SD = 1>
 TR90_DEVI void mma128e8(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
   if constexpr (SD == 0) {
@@ -471,7 +488,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
   const int nIter = first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0;
 
   for (int i = tid; i < gout90::C; i += L::NTHR) {
-    sGmG[i] = p.gmG[i]; sBtG[i] = p.btG[i]; sGmT[i] = p.gmT[i]; sBtT[i] = p.btT[i];
+    // (GT_ALU: E8's x16 into the transition LayerNorm's affine - exact)
+    const float t16 = (GT_ALU && E8) ? 16.f : 1.f;
+    sGmG[i] = p.gmG[i]; sBtG[i] = p.btG[i]; sGmT[i] = t16 * p.gmT[i]; sBtT[i] = t16 * p.btT[i];
   }
   if (tid == 0) {
     barInit(xFull, 1); barInit(xEmpty, 4 * L::NCWG);
@@ -619,7 +638,32 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 
     // ---- Phase 1a: LN(pair) -> gate = LN(pair) @ Wg
     uint32_t af[8][4];
-    {
+    if constexpr (GT_ALU) {
+      // (one pass: the sums and the squares together, the normalise as two FMAs)
+      uint32_t x0[16], x1[16];
+      float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sPw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+        x0[nb] = r0[0]; x1[nb] = r0[8 * 128 / 4];
+        const float a = bflo(x0[nb]), b = bfhi(x0[nb]), c = bflo(x1[nb]), d = bfhi(x1[nb]);
+        s0 += a + b; s1 += c + d;
+        q0 = fmaf(a, a, q0); q0 = fmaf(b, b, q0); q1 = fmaf(c, c, q1); q1 = fmaf(d, d, q1);
+      }
+      s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+      s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+      q0 += __shfl_xor_sync(0xffffffffu, q0, 1); q0 += __shfl_xor_sync(0xffffffffu, q0, 2);
+      q1 += __shfl_xor_sync(0xffffffffu, q1, 1); q1 += __shfl_xor_sync(0xffffffffu, q1, 2);
+      const float m0 = s0 * (1.f / gout90::C), m1 = s1 * (1.f / gout90::C);
+      const float i0 = rsqrtf(fmaxf(fmaf(q0, 1.f / gout90::C, -m0 * m0), 0.f) + p.eps), i1 = rsqrtf(fmaxf(fmaf(q1, 1.f / gout90::C, -m1 * m1), 0.f) + p.eps);
+      const float n0 = -m0 * i0, n1 = -m1 * i1;
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const float2 gm = *reinterpret_cast<const float2*>(sGmG + 8 * nb + 2 * q), bt = *reinterpret_cast<const float2*>(sBtG + 8 * nb + 2 * q);
+        af[nb >> 1][(nb & 1) * 2] = packH(fmaf(fmaf(bflo(x0[nb]), i0, n0), gm.x, bt.x), fmaf(fmaf(bfhi(x0[nb]), i0, n0), gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(fmaf(bflo(x1[nb]), i1, n1), gm.x, bt.x), fmaf(fmaf(bfhi(x1[nb]), i1, n1), gm.y, bt.y));
+      }
+    } else {
       uint32_t x0[16], x1[16];
       float s0 = 0.f, s1 = 0.f;
 #pragma unroll
@@ -666,6 +710,25 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     // ---- Phase 1b: gate sX into af[8][4], release xEmpty immediately, mmaRS with Wout
     barWait(xFull, it & 1);
     auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+    if constexpr (GT_ALU) {
+      // (the gate in f16x2: a * sigmoid(v) = h + h * tanh(v / 2), h = a / 2)
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        float2 qh = p.qb ? __ldg(reinterpret_cast<const float2*>(p.qb + 384 + 8 * nb + 2 * q)) : make_float2(0.f, 0.f);
+        qh.x *= 0.5f; qh.y *= 0.5f;
+        const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+        const uint32_t v0 = packH(fmaf(0.5f, acc[4 * nb], qh.x), fmaf(0.5f, acc[4 * nb + 1], qh.y));
+        const uint32_t v1 = packH(fmaf(0.5f, acc[4 * nb + 2], qh.x), fmaf(0.5f, acc[4 * nb + 3], qh.y));
+        uint32_t t0, t1;
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
+        const __half2 hh = __float2half2_rn(0.5f);
+        const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(r0), hh), h1 = __hmul2(*reinterpret_cast<const __half2*>(r0 + 8 * 128 / 4), hh);
+        const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&t0), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&t1), h1);
+        af[nb >> 1][(nb & 1) * 2] = *reinterpret_cast<const uint32_t*>(&g0);
+        af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
+      }
+    } else {
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       const float2 qb = p.qb ? __ldg(reinterpret_cast<const float2*>(p.qb + 384 + 8 * nb + 2 * q)) : make_float2(0.f, 0.f);
@@ -674,6 +737,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       const float2 b = __half22float2(*reinterpret_cast<const __half2*>(r0 + 8 * 128 / 4));
       af[nb >> 1][(nb & 1) * 2] = packH(a.x * sg(acc[4 * nb] + qb.x), a.y * sg(acc[4 * nb + 1] + qb.y));
       af[nb >> 1][(nb & 1) * 2 + 1] = packH(b.x * sg(acc[4 * nb + 2] + qb.x), b.y * sg(acc[4 * nb + 3] + qb.y));
+    }
     }
     __syncwarp();
     if (lane == 0) barArrive(xEmpty);
@@ -696,7 +760,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     uint32_t af8[4][4] = {};
     {
       uint32_t y0[16], y1[16];
-      float s0 = 0.f, s1 = 0.f;
+      float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float2 b = p.ob ? __ldg(reinterpret_cast<const float2*>(p.ob + 8 * nb + 2 * q)) : make_float2(0.f, 0.f);
@@ -708,10 +772,34 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         *r0 = v0; *r1 = v1;
         y0[nb] = v0; y1[nb] = v1;
         s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
+        if constexpr (GT_ALU) {
+          q0 = fmaf(bflo(v0), bflo(v0), q0); q0 = fmaf(bfhi(v0), bfhi(v0), q0);
+          q1 = fmaf(bflo(v1), bflo(v1), q1); q1 = fmaf(bfhi(v1), bfhi(v1), q1);
+        }
       }
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
       const float m0 = s0 * (1.f / gout90::C), m1 = s1 * (1.f / gout90::C);
+      if constexpr (GT_ALU) {
+        q0 += __shfl_xor_sync(0xffffffffu, q0, 1); q0 += __shfl_xor_sync(0xffffffffu, q0, 2);
+        q1 += __shfl_xor_sync(0xffffffffu, q1, 1); q1 += __shfl_xor_sync(0xffffffffu, q1, 2);
+        const float i0 = rsqrtf(fmaxf(fmaf(q0, 1.f / gout90::C, -m0 * m0), 0.f) + p.eps), i1 = rsqrtf(fmaxf(fmaf(q1, 1.f / gout90::C, -m1 * m1), 0.f) + p.eps);
+        const float n0 = -m0 * i0, n1 = -m1 * i1;
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const float2 gm = *reinterpret_cast<const float2*>(sGmT + 8 * nb + 2 * q), bt = *reinterpret_cast<const float2*>(sBtT + 8 * nb + 2 * q);
+          const float a0 = fmaf(fmaf(bflo(y0[nb]), i0, n0), gm.x, bt.x), a1 = fmaf(fmaf(bfhi(y0[nb]), i0, n0), gm.y, bt.y);
+          const float c0 = fmaf(fmaf(bflo(y1[nb]), i1, n1), gm.x, bt.x), c1 = fmaf(fmaf(bfhi(y1[nb]), i1, n1), gm.y, bt.y);
+          if constexpr (E8) {
+            const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
+            af8[st][2 * hh] |= e8x2(a0, a1) << sh;
+            af8[st][2 * hh + 1] |= e8x2(c0, c1) << sh;
+          } else {
+            af[nb >> 1][(nb & 1) * 2] = packH(a0, a1);
+            af[nb >> 1][(nb & 1) * 2 + 1] = packH(c0, c1);
+          }
+        }
+      } else {
       float v0 = 0.f, v1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
@@ -733,14 +821,17 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((bflo(y1[nb]) - m1) * i1, gm.x, bt.x), fmaf((bfhi(y1[nb]) - m1) * i1, gm.y, bt.y));
         }
       }
+      }
     }
 
     GT_CLK_MARK(3);
     // ---- Phase 2: pairTransition off register A (af[8][4])
     float a[32], b[32];
     fenceF(acc);
-#pragma unroll
-    for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+    if constexpr (!E8) {                // (E8 never reads af again: fenced here and after the transition it held 32 dead
+#pragma unroll                          // registers live through it - ptxas C7512, the wgmma chains serialised)
+      for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+    }
     uint32_t w = (uint32_t)(it * (E8 ? (NHC / 2) : NHC) * PER);
     if constexpr (E8) {
       static_assert(!RELU, "the e4m3 transition is the SwiGLU form's");
@@ -754,7 +845,56 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
       for (int e = 0; e < 4; ++e) fenceR4(af8[e]);
 #pragma unroll 1
-      for (int j = 0; j < NHC / 2; ++j, w += 3) {
+      for (int j = 0; GT_HALF && j < NHC / 2; ++j, w += 3) {
+        // (GT_HALF: each 128-wide hidden step as two 64-wide halves, m64n64k32 - a2/b2 at 32 registers each, so the step's
+        // live set fits under setmaxnreg's 240 and ptxas stops serialising every wgmma of the kernel (C7512))
+        const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT, s3 = (w + 2) % L::NSLOT;
+        uint32_t hf8[4][4];
+        barWait(wFull + s1, (w / L::NSLOT) & 1);
+        barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
+        const uint64_t d1 = desc(sWu + s1 * 16384), d2 = desc(sWu + s2 * 16384);
+        const uint32_t lo1 = (uint32_t)d1, hi1 = (uint32_t)(d1 >> 32), lo2 = (uint32_t)d2, hi2 = (uint32_t)(d2 >> 32);
+        auto half = [&](auto HF) {
+          constexpr int H = decltype(HF)::value, O = H * 8192;
+          float a2[32], b2[32];
+          wgFence();
+          mma64e8z<O>(a2, af8[0], lo1, hi1); mma64e8<O + 32>(a2, af8[1], lo1, hi1); mma64e8<O + 64>(a2, af8[2], lo1, hi1); mma64e8<O + 96>(a2, af8[3], lo1, hi1);
+          wgCommit();
+          wgFence();
+          mma64e8z<O>(b2, af8[0], lo2, hi2); mma64e8<O + 32>(b2, af8[1], lo2, hi2); mma64e8<O + 64>(b2, af8[2], lo2, hi2); mma64e8<O + 96>(b2, af8[3], lo2, hi2);
+          wgCommit();
+          wgWait1();
+          fenceF(a2);
+          if constexpr (H == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
+#pragma unroll
+          for (int e = 0; e < 32; ++e) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(a2[e] * hinv1)); a2[e] = a2[e] * fmaf(hsi1, th, hsi1); }
+          wgWait0();
+          fenceF(b2);
+          if constexpr (H == 1) { __syncwarp(); if (lane == 0) { barArrive(wEmpty + s1); barArrive(wEmpty + s2); } }
+#pragma unroll
+          for (int sl = 0; sl < 2; ++sl) {
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+              const int c0 = 4 * sl + 2 * hh, c1 = c0 + 1;
+              hf8[2 * H + sl][2 * hh] = e8x2(a2[4 * c0 + 0] * b2[4 * c0 + 0], a2[4 * c0 + 1] * b2[4 * c0 + 1]) |
+                                        (e8x2(a2[4 * c1 + 0] * b2[4 * c1 + 0], a2[4 * c1 + 1] * b2[4 * c1 + 1]) << 16);
+              hf8[2 * H + sl][2 * hh + 1] = e8x2(a2[4 * c0 + 2] * b2[4 * c0 + 2], a2[4 * c0 + 3] * b2[4 * c0 + 3]) |
+                                            (e8x2(a2[4 * c1 + 2] * b2[4 * c1 + 2], a2[4 * c1 + 3] * b2[4 * c1 + 3]) << 16);
+            }
+          }
+        };
+        half(std::integral_constant<int, 0>{});
+        half(std::integral_constant<int, 1>{});
+        barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
+        wgFence();
+        { const uint64_t d3 = desc(sWu + s3 * 16384); const uint32_t lo = (uint32_t)d3, hi = (uint32_t)(d3 >> 32);
+          downFirstE8<0>(acc, hf8[0], lo, hi, j); mma128e8<32, 1>(acc, hf8[1], lo, hi); mma128e8<64, 1>(acc, hf8[2], lo, hi); mma128e8<96, 1>(acc, hf8[3], lo, hi); }
+        wgCommit();
+#pragma unroll
+        for (int st = 0; st < 4; ++st) fenceR4(hf8[st]);
+      }
+#pragma unroll 1
+      for (int j = 0; !GT_HALF && j < NHC / 2; ++j, w += 3) {
         const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT, s3 = (w + 2) % L::NSLOT;
         float a2[64], b2[64];
         barWait(wFull + s1, (w / L::NSLOT) & 1);
@@ -762,6 +902,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         { const uint64_t d1 = desc(sWu + s1 * 16384); const uint32_t lo = (uint32_t)d1, hi = (uint32_t)(d1 >> 32);
           mma128e8<0, 0>(a2, af8[0], lo, hi); mma128e8<32, 1>(a2, af8[1], lo, hi); mma128e8<64, 1>(a2, af8[2], lo, hi); mma128e8<96, 1>(a2, af8[3], lo, hi); }
         wgCommit();
+        wgWait1();                      // (the last step's down chain retired: its hf8 registers free before b2's 64 land)
         barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
         wgFence();
         { const uint64_t d2 = desc(sWu + s2 * 16384); const uint32_t lo = (uint32_t)d2, hi = (uint32_t)(d2 >> 32);
@@ -907,8 +1048,10 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     }
     wgWait0();
     fenceF(acc);
+    if constexpr (!E8) {
 #pragma unroll
-    for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+      for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+    }
     __syncwarp();
     if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT);
     GT_CLK_MARK(4);

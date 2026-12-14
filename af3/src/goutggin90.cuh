@@ -168,7 +168,32 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     uint32_t af[8][4];
     {
       uint32_t x0[16], x1[16];
-      float s0 = 0.f, s1 = 0.f;
+      float s0 = 0.f, s1 = 0.f, v0 = 0.f, v1 = 0.f;
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+        x0[nb] = r0[0]; x1[nb] = r0[8 * 128 / 4];
+        const float a0 = bflo(x0[nb]), a1 = bfhi(x0[nb]), b0 = bflo(x1[nb]), b1 = bfhi(x1[nb]);
+        s0 += a0 + a1; v0 = fmaf(a0, a0, fmaf(a1, a1, v0));
+        s1 += b0 + b1; v1 = fmaf(b0, b0, fmaf(b1, b1, v1));
+      }
+      s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+      s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+      v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
+      v1 += __shfl_xor_sync(0xffffffffu, v1, 1); v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
+      const float m0 = s0 * (1.f / 128.f), m1 = s1 * (1.f / 128.f);
+      const float i0 = rsqrtf(fmaxf(fmaf(-m0, m0, v0 * (1.f / 128.f)), 0.f) + 1e-5f);
+      const float i1 = rsqrtf(fmaxf(fmaf(-m1, m1, v1 * (1.f / 128.f)), 0.f) + 1e-5f);
+      const float mi0 = -m0 * i0, mi1 = -m1 * i1;
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const float2 gm = __ldg(reinterpret_cast<const float2*>(p.gmG + 8 * nb + 2 * q));
+        const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btG + 8 * nb + 2 * q));
+        af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(fmaf(bflo(x0[nb]), i0, mi0), gm.x, bt.x), fmaf(fmaf(bfhi(x0[nb]), i0, mi0), gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(fmaf(bflo(x1[nb]), i1, mi1), gm.x, bt.x), fmaf(fmaf(bfhi(x1[nb]), i1, mi1), gm.y, bt.y));
+      }
+#else
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
@@ -178,7 +203,6 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
       const float m0 = s0 * (1.f / 128.f), m1 = s1 * (1.f / 128.f);
-      float v0 = 0.f, v1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float a = bflo(x0[nb]) - m0, b = bfhi(x0[nb]) - m0, c = bflo(x1[nb]) - m1, d = bfhi(x1[nb]) - m1;
@@ -194,6 +218,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         af[nb >> 1][(nb & 1) * 2]     = packH(fmaf((bflo(x0[nb]) - m0) * i0, gm.x, bt.x), fmaf((bfhi(x0[nb]) - m0) * i0, gm.y, bt.y));
         af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((bflo(x1[nb]) - m1) * i1, gm.x, bt.x), fmaf((bfhi(x1[nb]) - m1) * i1, gm.y, bt.y));
       }
+#endif
     }
     float accA[64];
 #pragma unroll
@@ -209,6 +234,23 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 
     // ---- Phase 1b: wait for sX (gathered), gate into af[8][4], run Wout WGMMA
     barWait(xFull + cw, ph);
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+#pragma unroll
+    for (int nb = 0; nb < 16; ++nb) {
+      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+      uint32_t ha, hb, ga, gb, ta, tb, outA, outB;
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ga) : "r"(packH(accA[4 * nb], accA[4 * nb + 1])), "r"(0x38003800u));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(gb) : "r"(packH(accA[4 * nb + 2], accA[4 * nb + 3])), "r"(0x38003800u));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ha) : "r"(r0[0]), "r"(0x38003800u));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hb) : "r"(r0[8 * 128 / 4]), "r"(0x38003800u));
+      asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(ta) : "r"(ga));
+      asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tb) : "r"(gb));
+      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outA) : "r"(ha), "r"(ta));
+      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outB) : "r"(hb), "r"(tb));
+      af[nb >> 1][(nb & 1) * 2]     = outA;
+      af[nb >> 1][(nb & 1) * 2 + 1] = outB;
+    }
+#else
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
@@ -217,6 +259,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       af[nb >> 1][(nb & 1) * 2]     = packH(a.x * sg(accA[4 * nb]),     a.y * sg(accA[4 * nb + 1]));
       af[nb >> 1][(nb & 1) * 2 + 1] = packH(b.x * sg(accA[4 * nb + 2]), b.y * sg(accA[4 * nb + 3]));
     }
+#endif
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     wgFence();
@@ -229,7 +272,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 
     // ---- Update pair in sP + keep exact bf16-rounded values in p0/p1 for col LN2
     uint32_t p0[16], p1[16];
-    float s0 = 0.f, s1 = 0.f;
+    float s0 = 0.f, s1 = 0.f, v0 = 0.f, v1 = 0.f;
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       uint32_t* r0 = reinterpret_cast<uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
@@ -239,7 +282,12 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       const uint32_t n1 = packB(bflo(x1) + accA[4 * nb + 2], bfhi(x1) + accA[4 * nb + 3]);
       *r0 = n0; *r1 = n1;
       p0[nb] = n0; p1[nb] = n1;
-      s0 += bflo(n0) + bfhi(n0); s1 += bflo(n1) + bfhi(n1);
+      const float a0 = bflo(n0), a1 = bfhi(n0), b0v = bflo(n1), b1v = bfhi(n1);
+      s0 += a0 + a1; s1 += b0v + b1v;
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+      v0 = fmaf(a0, a0, fmaf(a1, a1, v0));
+      v1 = fmaf(b0v, b0v, fmaf(b1v, b1v, v1));
+#endif
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
@@ -253,12 +301,40 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
 
-    // ---- Phase 2a: col LN2 straight from bf16-rounded p0/p1 -> af[8][4] + 4-head bias dot & store
+    // ---- Phase 2a: col LN2 straight from bf16-rounded p0/p1 -> af[8][4] + 4-head bias dot (store overlapped behind Q/K!)
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+    uint32_t bA2[4] = {}, bB2[4] = {};
+    {
+      s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+      s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+      v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
+      v1 += __shfl_xor_sync(0xffffffffu, v1, 1); v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
+      const float m0 = s0 * (1.f / 128.f), m1 = s1 * (1.f / 128.f);
+      const float i0 = rsqrtf(fmaxf(fmaf(-m0, m0, v0 * (1.f / 128.f)), 0.f) + 1e-5f);
+      const float i1 = rsqrtf(fmaxf(fmaf(-m1, m1, v1 * (1.f / 128.f)), 0.f) + 1e-5f);
+      const float mi0 = -m0 * i0, mi1 = -m1 * i1;
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const int c = 8 * nb + 2 * q;
+        const float2 gm = __ldg(reinterpret_cast<const float2*>(p.gmQ + c));
+        const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btQ + c));
+        const uint32_t h0 = packH(fmaf(fmaf(bflo(p0[nb]), i0, mi0), gm.x, bt.x), fmaf(fmaf(bfhi(p0[nb]), i0, mi0), gm.y, bt.y));
+        const uint32_t h1 = packH(fmaf(fmaf(bflo(p1[nb]), i1, mi1), gm.x, bt.x), fmaf(fmaf(bfhi(p1[nb]), i1, mi1), gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2]     = h0;
+        af[nb >> 1][(nb & 1) * 2 + 1] = h1;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+          const uint32_t w2 = *reinterpret_cast<const uint32_t*>(sWb + h * 128 + c);
+          asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bA2[h]) : "r"(h0), "r"(w2));
+          asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bB2[h]) : "r"(h1), "r"(w2));
+        }
+      }
+    }
+#else
     {
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
       const float m0 = s0 * (1.f / 128.f), m1 = s1 * (1.f / 128.f);
-      float v0 = 0.f, v1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float a = bflo(p0[nb]) - m0, b = bfhi(p0[nb]) - m0, c = bflo(p1[nb]) - m1, d = bfhi(p1[nb]) - m1;
@@ -307,6 +383,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         }
       }
     }
+#endif
 
     // ---- Phase 2b: col Q, K, V WGMMAs (2 in flight), 3D TMA transposed scatter into col qkvgOut
     float accB[64];
@@ -315,6 +392,36 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     wgFence();
     chainRS128(accA, af, dwQ); wgCommit();
     chainRS128(accB, af, dwK); wgCommit();
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+    {
+      // Overlap bias shuffle + global scatter behind Q + K WGMMAs!
+      float bA[4], bB[4];
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        const float2 fa2 = __half22float2(*reinterpret_cast<const __half2*>(&bA2[h]));
+        const float2 fb2 = __half22float2(*reinterpret_cast<const __half2*>(&bB2[h]));
+        float sA = fa2.x + fa2.y, sB = fb2.x + fb2.y;
+        sA += __shfl_xor_sync(0xffffffffu, sA, 1); sA += __shfl_xor_sync(0xffffffffu, sA, 2);
+        sB += __shfl_xor_sync(0xffffffffu, sB, 1); sB += __shfl_xor_sync(0xffffffffu, sB, 2);
+        bA[h] = sA; bB[h] = sB;
+      }
+      const float myA = (q == 0) ? bA[0] : (q == 1) ? bA[1] : (q == 2) ? bA[2] : bA[3];
+      const float myB = (q == 0) ? bB[0] : (q == 1) ? bB[1] : (q == 2) ? bB[2] : bB[3];
+      const int rowA = (EDGE && isEdge) ? (ar + wiw) : ar;
+      const int bbA  = b0 + ((EDGE && isEdge) ? g : (int)rl);
+      const int bbB  = bbA + 8;
+      if (rowA < p.n) {
+        if (bbA < p.n) {
+          const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
+          p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * myA);
+        }
+        if (bbB < p.n) {
+          const size_t ii = p.swap ? (size_t)bbB : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbB;
+          p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * myB);
+        }
+      }
+    }
+#endif
 
     auto epiStore = [&](int blk, float (&acc)[64], bool needWait, bool startNextP) {
       fenceF(acc);

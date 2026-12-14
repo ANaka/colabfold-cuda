@@ -3343,3 +3343,19 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2440.6 -> 2442.4 (+1.8 ms, 1.60x vs main 3900.0)` | `--no-fp8`: `3203.1 -> 3199.5 (-3.6 ms, 1.22x vs main)`
   - **RF3 261 (`50s`)**: `553.4 -> 553.3 (-0.1 ms, 1.99x vs main 1100.0)` | `--no-fp8`: `638.1 -> 636.9 (-1.2 ms, 1.73x vs main)`
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, ZERO baseline edits), `LF_E8_SAT=1 --no-fp8` = 0 sites, `0` new `C751x`/`C7520`.
+
+### Commit X27 (`neon-opt-h100`): Fast-LN + WGMMA-overlapped gate in `toutgTin90K16`/`toutg90K`/`goutgGin90K`, `tin90K` packed f16x2/bf16x2 + `L=513..528` edge, `goutTrans90K` `C7512` elimination, and fused diffusion step boundaries
+- **Changes**:
+  - `af3/src/tout90.cuh` + `af3/src/goutggin90.cuh` + `af3/src/tin90.cuh`: ported OPUS `5f59d36` (`AF3_TOUTG_FAST`, `AF3_GG_FAST`, `AF3_TIN_FAST`, `L=513..528` `EdgeParams`, unified packed `f16x2->e4m3x2` + `bf16x2` gate in `tin90K`) AND extended `AF3_TOUTG_FAST` one-pass LN + 2-FMA normalize, `Wout`-overlapped `f16x2` `sigmoid(g16)`, and packed `tanh.approx.bf16x2` Phase-2 `tin` gating directly into our 16-bit **`toutgTin90K16`** (`-9.8 / -23.8 ms` AF3 261/522 16-bit, `-41.7 ms` Boltz-2 522 16-bit!).
+  - `af3/src/gout90.cuh`: ported OPUS `47d6f1d` (`GT_ALU` + `GT_HALF` 64-wide E8 hidden halves eliminating `C7512` WGMMA serialization completely: total `C751x` `22 -> 19`).
+  - `af3/src/atom.cuh` + `atomffn90ln.cuh` + `atomffn90t.cuh` + `diffusion.cuh` + `sampler.cuh`: ported OPUS `74dd33c` (`aggregateGatherHK8`, fused `scalePositionsK` into `augmentAndPreCopyStepK`, 1-CTA-per-sample `eulerConvertDenoiseStepK`, and fused encoder `halveRowsK` into `atomFfn90LnTK` `act16Out`, eliminating ~800 CUDA graph nodes/fold while preserving `NA=96 SACT+FOLD`).
+- **Warm `--serve` ABBA vs `6038a32` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `793.7 -> 787.8 (-5.9 ms, tr -8.6, 1.71x)` | `--no-fp8`: `940.2 -> 930.4 (-9.8 ms, tr -8.3, 1.44x)`
+  - **AF3 522**: `2412.5 -> 2383.8 (-28.7 ms, tr -22.4, df -4.4, 1.72x)` | `--no-fp8`: `2865.9 -> 2842.1 (-23.8 ms, tr -25.4, 1.44x)`
+  - **Boltz-2 522**: `3535.9 -> 3501.3 (-34.6 ms, tr -30.6, 1.86x)` | `--no-fp8`: `4571.4 -> 4529.7 (-41.7 ms, tr -39.7, 1.44x)`
+  - **Chai-1 261**: `1421.2 -> 1422.2 (+1.0 ms, 2.66x, same=True)` | `--no-fp8`: `1942.0 -> 1938.5 (-3.5 ms, 1.95x, same=True)`
+  - **Chai-1 522**: `4219.6 -> 4206.6 (-13.0 ms, 2.91x, same=True)` | `--no-fp8`: `5867.4 -> 5865.0 (-2.4 ms, 2.09x, same=True)`
+  - **OpenBind-0 261**: `805.1 -> 795.1 (-10.0 ms, 1.69x)` | `--no-fp8`: `951.2 -> 937.0 (-14.2 ms, 1.43x)`
+  - **OpenDDE 261**: `2439.2 -> 2438.4 (-0.8 ms, 1.60x)` | `--no-fp8`: `3202.7 -> 3202.5 (-0.2 ms, 1.22x)`
+  - **RF3 261 (`50s`)**: `554.4 -> 543.1 (-11.3 ms, 2.03x)` | `--no-fp8`: `637.3 -> 628.1 (-9.2 ms, 1.75x)`
+- **Gates**: 4/4 `seedspread.py` PASS vs `main` (`1063c96`, 4 seeds × 5 samples = 20 structures): 261 default (`p=0.441, med 0.279 vs 0.276 A, d_pLDDT +0.00`), 261 `--no-fp8` (`p=0.430, med 0.277 vs 0.276 A, d_pLDDT +0.02`), 522 default (`p=0.622, per-chain p=0.495, d_pLDDT -0.05`), 522 `--no-fp8` (`p=0.338, per-chain p=0.378, d_pLDDT -0.06`); `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`, updated 4 single-seed rows `protenix2-6mrr`, `openbind0-6mrr`, `af3-glycan`, `helico-6mrr` from one-pass LN + `f16x2` gate); `LF_E8_SAT=1 --no-fp8` = 0 sites; `C751x` `22 -> 19`.
