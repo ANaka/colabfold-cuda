@@ -798,7 +798,7 @@ preCondQuant8K(const float* __restrict__ in, uint8_t* __restrict__ out8,
 // residual uses full sectors on both reads and writes.
 template <bool RAW, bool Dual, bool PRE_COND = true, bool E8 = false, bool PRE_ACT = false>
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-__global__ void __launch_bounds__(96, (!RAW && !Dual && PRE_COND && E8 && !PRE_ACT) ? 20 : 0)
+__global__ void __launch_bounds__(96, (!RAW && !Dual && PRE_COND && !PRE_ACT) ? 20 : 0)
 #else
 __global__ void __launch_bounds__(96)
 #endif
@@ -809,49 +809,34 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   constexpr int B = Dual ? 2 : 1;
   if (!PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
   // (opus-55-opt-h100) the conditioning - gate, scale, shift: the step's, written before the sampler - read BEFORE the
-  // programmatic wait, under the previous kernel's tail; PRE_ACT also hoists the FP32 residual read + gate/scale sigmoids
-  // (act is written 3-4 kernels earlier, never by the preceding GEMM).
+  // programmatic wait, under the previous kernel's tail; PRE_ACT/PRE_ACT0 also hoist both FP32 residual reads (act is
+  // written 3-4 kernels earlier, never by the preceding GEMM). Avoid precomputing sigmH before PDL_WAIT so ptxas does
+  // not sink 12 MUFU.TANH instructions ahead of the critical post-PDL y LDGs.
   { const ulonglong2 dtOff = *reinterpret_cast<const ulonglong2*>(LF_DT_OFF);
     scale += dtOff.x; shift += dtOff.x; gate += dtOff.y;
     if constexpr (Dual) { scale2 += dtOff.x; shift2 += dtOff.x; gate2 += dtOff.y; } }
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const int c = warp * 256 + lane * 4;
+  const unsigned c = (unsigned)(warp * 256 + lane * 4);
   const size_t token = blockIdx.y;
-  const unsigned base = (blockIdx.x * (unsigned)period + (unsigned)blockIdx.y) * 768u + (unsigned)c;
+  const unsigned base = (blockIdx.x * (unsigned)period + (unsigned)blockIdx.y) * 768u + c;
   constexpr bool PRE_ACT0 = !PRE_ACT && PRE_COND && !RAW && !Dual;
   float4 v[2];
   uint2 update[B][2], cond[B][3][2];
-  float4 preG[B][2], preSc[B][2];
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    if constexpr (PRE_ACT) v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
-    else if (PRE_ACT0 && h == 0) v[0] = *reinterpret_cast<const float4*>(act + base);
+    if constexpr (PRE_ACT || PRE_ACT0) v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
 #pragma unroll
     for (int b = 0; b < B; ++b) {
-      const int col = c + h * 128;
-      if constexpr (PRE_ACT) {
-        cond[b][0][h] = __ldg(reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col));
-        cond[b][1][h] = __ldg(reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col));
-        cond[b][2][h] = __ldg(reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * lds + col));
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const float gv = __half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]);
-          const float sv = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
-          reinterpret_cast<float*>(&preG[b][h])[j] = RAW ? sigm(gv) : sigmH(gv);
-          reinterpret_cast<float*>(&preSc[b][h])[j] = RAW ? sv : sigmH(sv);
-        }
-      } else {
-        cond[b][0][h] = __ldca(reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col));
-        cond[b][1][h] = __ldca(reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col));
-        cond[b][2][h] = __ldca(reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * lds + col));
-      }
+      cond[b][0][h] = __ldca(reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * (unsigned)ldg + c + h * 128));
+      cond[b][1][h] = __ldca(reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * (unsigned)lds + c + h * 128));
+      cond[b][2][h] = __ldca(reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * (unsigned)lds + c + h * 128));
     }
   }
   if (PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    if constexpr (!PRE_ACT) {
-      if (!(PRE_ACT0 && h == 0)) v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
+    if constexpr (!PRE_ACT && !PRE_ACT0) {
+      v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
     }
 #pragma unroll
     for (int b = 0; b < B; ++b) update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
@@ -862,9 +847,8 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
     for (int b = 0; b < B; ++b) {
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const float sgv = PRE_ACT ? reinterpret_cast<const float*>(&preG[b][h])[j]
-                                  : (RAW ? sigm(__half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]))
-                                         : sigmH(__half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j])));
+        const float sgv = RAW ? sigm(__half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]))
+                              : sigmH(__half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]));
         reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&update[b][h])[j]) * sgv;
       }
     }
@@ -892,9 +876,8 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
-          float scv = PRE_ACT ? reinterpret_cast<const float*>(&preSc[b][h])[j]
-                              : (RAW ? __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j])
-                                     : sigmH(__half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j])));
+          float scv = RAW ? __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j])
+                          : sigmH(__half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]));
           float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
           ov[j] = (scv * norm + sh) * e8;
         }
@@ -907,9 +890,8 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
-          float scv = PRE_ACT ? reinterpret_cast<const float*>(&preSc[b][h])[j]
-                              : (RAW ? __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j])
-                                     : sigmH(__half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j])));
+          float scv = RAW ? __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j])
+                          : sigmH(__half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]));
           float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
           reinterpret_cast<half*>(&packed)[j] = __float2half(scv * norm + sh);
         }

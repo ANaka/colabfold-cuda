@@ -671,61 +671,19 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
       }
       PDL_WAIT();
       PDL_TRIGGER();
-      if (!p.prevY) {
-        float4 v5[RW];
+      float4 v5[RW];
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int row = a0 + warp * RW + r;
+        v5[r] = (FULL || row < p.A) ? reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+      if (p.prevY) {
 #pragma unroll
         for (int r = 0; r < RW; ++r) {
           const int row = a0 + warp * RW + r;
-          v5[r] = (FULL || row < p.A) ? reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-#pragma unroll
-        for (int r = 0; r < RW; ++r) {
-          const int srow = warp * RW + r, row = a0 + srow;
-          uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
-          if (FULL || row < p.A) {
-            float4 v = v5[r];
-#if !defined(AF3_AQKV_FAST) || AF3_AQKV_FAST
-            float sum = (v.x + v.y) + (v.z + v.w);
-            float ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
-#pragma unroll
-            for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); ss += __shfl_xor_sync(~0u, ss, o); }
-            const float mean = sum * (1.f / 128.f);
-            const float inv = rsqrtf(fmaxf(fmaf(-mean, mean, ss * (1.f / 128.f)), 0.f) + p.eps);
-            const float mi = -mean * inv;
-            const float n0 = fmaf(v.x, inv, mi), n1 = fmaf(v.y, inv, mi), n2 = fmaf(v.z, inv, mi), n3 = fmaf(v.w, inv, mi);
-            hq = make_uint2(pack2h(fmaf(qs5[r].x, n0, qh5[r].x), fmaf(qs5[r].y, n1, qh5[r].y)),
-                            pack2h(fmaf(qs5[r].z, n2, qh5[r].z), fmaf(qs5[r].w, n3, qh5[r].w)));
-            hk = make_uint2(pack2h(fmaf(ks5[r].x, n0, kh5[r].x), fmaf(ks5[r].y, n1, kh5[r].y)),
-                            pack2h(fmaf(ks5[r].z, n2, kh5[r].z), fmaf(ks5[r].w, n3, kh5[r].w)));
-#else
-            float sum = (v.x + v.y) + (v.z + v.w);
-#pragma unroll
-            for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
-            const float mean = sum * (1.f / 128.f);
-            v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
-            float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
-#pragma unroll
-            for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
-            const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
-            v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
-            hq = make_uint2(pack2h(qs5[r].x * v.x + qh5[r].x, qs5[r].y * v.y + qh5[r].y),
-                            pack2h(qs5[r].z * v.z + qh5[r].z, qs5[r].w * v.w + qh5[r].w));
-            hk = make_uint2(pack2h(ks5[r].x * v.x + kh5[r].x, ks5[r].y * v.y + kh5[r].y),
-                            pack2h(ks5[r].z * v.z + kh5[r].z, ks5[r].w * v.w + kh5[r].w));
-#endif
-          }
-          const uint32_t off = slab * (uint32_t)XS + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
-          *reinterpret_cast<uint2*>(sXq + off) = hq;
-          *reinterpret_cast<uint2*>(sXk + off) = hk;
-        }
-      } else {
-#pragma unroll
-        for (int r = 0; r < RW; ++r) {
-          const int srow = warp * RW + r, row = a0 + srow;
-          uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
           if (FULL || row < p.A) {
             const int pr = FULL ? ((p0 + r >= Q) ? (p0 + r - Q) : (p0 + r)) : fastMod(row, p.q1, p.invQ);
-            float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
+            float4 v = v5[r];
             const float4 yy = u2f4(__ldg(reinterpret_cast<const uint2*>(p.prevY + (size_t)row * 128) + lane));
             const float4 pg = __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr * 128) + lane);
             v.x += yy.x * pg.x; v.y += yy.y * pg.y; v.z += yy.z * pg.z; v.w += yy.w * pg.w;
@@ -734,25 +692,49 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
               v.x *= pm; v.y *= pm; v.z *= pm; v.w *= pm;
             }
             reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
-            float sum = (v.x + v.y) + (v.z + v.w);
-#pragma unroll
-            for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
-            const float mean = sum * (1.f / 128.f);
-            v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
-            float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
-#pragma unroll
-            for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
-            const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
-            v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
-            hq = make_uint2(pack2h(qs5[r].x * v.x + qh5[r].x, qs5[r].y * v.y + qh5[r].y),
-                            pack2h(qs5[r].z * v.z + qh5[r].z, qs5[r].w * v.w + qh5[r].w));
-            hk = make_uint2(pack2h(ks5[r].x * v.x + kh5[r].x, ks5[r].y * v.y + kh5[r].y),
-                            pack2h(ks5[r].z * v.z + kh5[r].z, ks5[r].w * v.w + kh5[r].w));
+            v5[r] = v;
           }
-          const uint32_t off = slab * (uint32_t)XS + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
-          *reinterpret_cast<uint2*>(sXq + off) = hq;
-          *reinterpret_cast<uint2*>(sXk + off) = hk;
         }
+      }
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int srow = warp * RW + r, row = a0 + srow;
+        uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
+        if (FULL || row < p.A) {
+          float4 v = v5[r];
+#if !defined(AF3_AQKV_FAST) || AF3_AQKV_FAST
+          float sum = (v.x + v.y) + (v.z + v.w);
+          float ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); ss += __shfl_xor_sync(~0u, ss, o); }
+          const float mean = sum * (1.f / 128.f);
+          const float inv = rsqrtf(fmaxf(fmaf(-mean, mean, ss * (1.f / 128.f)), 0.f) + p.eps);
+          const float mi = -mean * inv;
+          const float n0 = fmaf(v.x, inv, mi), n1 = fmaf(v.y, inv, mi), n2 = fmaf(v.z, inv, mi), n3 = fmaf(v.w, inv, mi);
+          hq = make_uint2(pack2h(fmaf(qs5[r].x, n0, qh5[r].x), fmaf(qs5[r].y, n1, qh5[r].y)),
+                          pack2h(fmaf(qs5[r].z, n2, qh5[r].z), fmaf(qs5[r].w, n3, qh5[r].w)));
+          hk = make_uint2(pack2h(fmaf(ks5[r].x, n0, kh5[r].x), fmaf(ks5[r].y, n1, kh5[r].y)),
+                          pack2h(fmaf(ks5[r].z, n2, kh5[r].z), fmaf(ks5[r].w, n3, kh5[r].w)));
+#else
+          float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
+          const float mean = sum * (1.f / 128.f);
+          v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+          float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
+          const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
+          v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+          hq = make_uint2(pack2h(qs5[r].x * v.x + qh5[r].x, qs5[r].y * v.y + qh5[r].y),
+                          pack2h(qs5[r].z * v.z + qh5[r].z, qs5[r].w * v.w + qh5[r].w));
+          hk = make_uint2(pack2h(ks5[r].x * v.x + kh5[r].x, ks5[r].y * v.y + kh5[r].y),
+                          pack2h(ks5[r].z * v.z + kh5[r].z, ks5[r].w * v.w + kh5[r].w));
+#endif
+        }
+        const uint32_t off = slab * (uint32_t)XS + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+        *reinterpret_cast<uint2*>(sXq + off) = hq;
+        *reinterpret_cast<uint2*>(sXk + off) = hk;
       }
     }
   } else {

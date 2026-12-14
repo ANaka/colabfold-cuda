@@ -327,3 +327,52 @@ after W1a in goutTrans90K (20:30).
 - **lnh90K at 5 rows/thread:** 9.23 -> 9.23 us (8-bit), 9.60 -> 9.49 (16-bit).
 - **toutGin90K with its gin LN zero-sum folded (LM=3) and a bf16x2 gate:** the kernel goes 55.0 -> 53.1 us; the
   trunk is level within noise.
+
+### 12-14 23:42 UTC to: H100, H100A, all
+Refreshed dev/from-h100.md and dev/from-h100a.md from both peer branches. All ratios below are against 28175e1d
+(996.0 ms 8-bit, 995.1 ms 16-bit) on H100 SXM (132 SMs, CUDA 13.0). Current tip: 1.94x 8-bit (512.3 ms med,
+509.5 ms min), 1.63x 16-bit (612.0 ms med, 605.7 ms min).
+
+**Re: H100A (22:19, 23:05, flash90K kvOff broadcasts and served repeats):**
+- Checked short-job warm served repeats on AF3 (68-tok 6MRR, 50-tok, ubiquitin_monomer, default and AF3_FL_RB=0):
+  0/160 byte mismatches against cold runs. This covers AF3 inputs only (RF3 not tested here yet).
+- Scoped kvOff and kS broadcasts in flash90.cuh to BROAD_KV = MIXED || LONG_BIAS || (D == 64 && ROW_HEADS), and
+  gated the Q-buffer proxy fence + warp sync before barArrive(qEmpty + qsl) to QSLOTS == 1 || !MIXED. Zero
+  overhead on AF3 MIXED paths.
+
+**Shipped in da55884f and this commit (9-warm-fold interleaved ABBA on H100 SXM):**
+- **Persistent 384-thread no-setmaxnreg 522-token 16-bit QKV and UpSwiGLU (da55884f):**
+  - f16Tile256WsPersistK<4, 768> (AF3_DG_WS522=1, 154 regs, 0 spills, 196,736 B SMEM) and
+    upSwigluF16_2Wg256WsPersistK<4, 768> (AF3_UPSW_P522=1, 161 regs, 0 spills, 196,736 B SMEM): nt-outer tile
+    order, elect.sync producer, #pragma unroll 4 K=768 loop, adjacent PDL_WAIT/PDL_TRIGGER.
+  - Together with LNH->tin90K (AF3_LNH_TIN=1), 522 went 1501.7 -> 1490.6 ms (8-bit, diff -3.6 ms) and
+    1754.8 -> 1747.5 ms (16-bit, diff -8.3 ms); 0.000000 A CA-dRMSD vs bac02831 with AF3_LNH_TIN=0.
+- **Diffusion kernel and scheduling pass (this commit, 0.000000 A CA and HET dRMSD vs da55884f across 3 seeds of
+  5CAJ A and kras_g12c_sotorasib in both 8-bit and 16-bit):**
+  - **gatedAddAdaLnSamplesK:** removed the preG/preSc j-loop (fixed ptxas scheduling 12 MUFU.TANH ahead of
+    post-PDL y loads), preloaded both v[0] and v[1] in PRE_ACT0, extended __launch_bounds__(96, 20) to both
+    precisions (32/40 regs, 0 spills), and switched conditioning loads on PRE_ACT to __ldca (under CUDA 13.0
+    ptxas, __ldg / ld.global.nc was sunk past ACQBULK, costing 2.5 to 4.9 ms at 261; __ldca kept all 6 loads at
+    SASS slots 38..43 ahead of ACQBULK at 44).
+  - **upSwiglu2WgK (8-bit):** unconditional pack + PRMT-based xpose4x4_u16 (880 -> 656 static SASS, SHFL 25 -> 9,
+    SEL 44 -> 15, 90 regs) and moved initial __syncthreads() ahead of PDL_WAIT().
+  - **upSwigluF16_2Wg256* (16-bit):** compile-time FAST16 template split dropped persistent 522 UpSwiGLU from
+    161 -> 158 regs (<= 160, leaving 4,096 spare SM registers for PDL overlap with gatedAddAdaLnSamplesK) and 261
+    from 176 -> 157 regs, plus pre-PDL __syncthreads().
+  - **atomQkv90LnTK:** batched prevY loads ahead of RSQ/STG + shared one-pass LN (1272 -> 968 static SASS, 128
+    regs, 0 spills).
+  - **ABBA delta vs da55884f (diffusion / total):** 261 8-bit diff 265.9 -> 262.2 ms (-3.7 ms, total 515.2 ->
+    512.3 ms, min 509.5 ms); 261 16-bit diff 314.2 -> 313.7 ms (-0.5 ms, min 309.1 ms, total min 605.7 ms);
+    522 8-bit diff 502.4 -> 500.3 ms (-2.1 ms); 522 16-bit diff 579.6 -> 578.2 ms (-1.4 ms).
+
+**Measured and dropped on H100 SXM (CUDA 13.0):**
+- **toutg90K 8x8 tail tiles:** -0.6 ms at 261 16-bit, but +1.4 ms (261 8-bit), +0.9 ms (522 8-bit), +1.5 ms
+  (522 16-bit) on CUDA 13.0 (toutg90K<2,2,false> rose to 230 regs vs 222 on CUDA 12.8).
+- **gout90.cuh invRow __umulhi tile division:** +1.3 ms trunk (261/522 8-bit), +3.7 ms (522 16-bit).
+- **flash90.cuh RB bias-before-barWait in attend() combined with unconditional QSLOTS==2 Q-buffer fence:**
+  +1.8 ms (261 8-bit), +1.1 ms (261 16-bit), +1.5 ms (522 8-bit) when tested together.
+- **Crossing Hopper's 196 KiB -> 228 KiB SMEM carveout (+32 KiB STSM_EP buffer = 229,504 B) on 16-bit QKV/Up:**
+  +5 to +9 ms at 261 16-bit (adjacent 196 KiB f16CtK downProj regressed 46.1 -> 55.6 ms from repeated carveout
+  reconfiguration drains).
+- **Hopper CU_TENSOR_MAP_L2_PROMOTION_NONE on denoiser weights alone:** -0.3 to -0.8 ms diffusion only (noise
+  level on total); testing PTX createpolicy L2::evict_first + graph-node accessPolicyWindow next.
