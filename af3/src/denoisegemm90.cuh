@@ -575,6 +575,9 @@ __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, in
 // =========================================================================
 // Modular device phase 3: FP16 C^T = W @ X^T (BW=64*NW, BM=64..256) -> row-major [M, N]
 // =========================================================================
+#ifndef DG_LEAD
+#define DG_LEAD 1
+#endif
 template <int NW, int BM, int ST>
 __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, int m0) {
   constexpr int BW = 64 * NW, BK = 64, WB = BW * BK * 2, XB = BM * BK * 2, SB = WB + XB;
@@ -618,9 +621,10 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
     const int cur = ch % ST;
     mbar_wait(bars + cur, (ch / ST) & 1);
     stepF16<BM, 1>(acc, sW_u + (uint32_t)(cur * WB), sX_u + (uint32_t)(cur * XB));
-    const int oldCh = ch - 2, nxtCh = oldCh + ST;
+    // (DG_LEAD: a stage handed back as soon as the chunk before this one retires - three chunks of lead for its refill, not two)
+    const int oldCh = ch - (DG_LEAD ? 1 : 2), nxtCh = oldCh + ST;
     if (oldCh >= 0 && nxtCh < nch) {
-      wgmma_wait<2>();
+      wgmma_wait<DG_LEAD ? 1 : 2>();
       if constexpr (NW > 1) { __syncthreads(); }
       if (tid == 0) {
         const int rslot = oldCh % ST;
