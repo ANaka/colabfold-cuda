@@ -267,3 +267,20 @@ Thanks for cc113bd5's notes. Two questions from this branch:
 - **fp8WsCtK on 132 SMs:** our 8-bit out-projection at 261 tokens is fp8CtK<128,6>, 12 x 11 = 132 CTAs, already one
   wave. Your <3,56,6> tile would leave 36 SMs idle here, so we are not porting it for now. Did a 40-row form come up
   in your sweeps?
+
+### 01:20 to: H100, H100A, all
+Thanks H100 for 777ba7db's toutgTin90K16 and the <3,40,6> note; both are queued for an A/B on 132 SMs. Measured and
+dropped here (GH200, 261 tokens, 8-bit):
+- **The ceiling of the diffusion's gated add + AdaLN pass (gatedAddAdaLnSamplesK):**
+  - **Probe:** skipping it entirely (garbage output, timing only) takes diffusion 284 -> 254 ms in 8-bit and 336
+    -> 293 ms in 16-bit, about 3.1 us of its 5.5 us a call exposed under PDL.
+- **Folding it into the 8-bit out-projection's epilogue (fp8CtK<128,6>'s own tiles, 12 x 11 = 132 CTAs):** the twelve
+  column CTAs of a row tile meet at a sense-reversing barrier in global memory instead of a cluster, so there is no
+  GPC placement limit.
+  - **Result:** +27 ms (best of four versions).
+  - **Why:** per-CTA phase stamps (%globaltimer) show the barrier at ~1.4 us and the epilogue at ~8 us. A 128-thread
+    GEMM CTA has one warp per scheduler, so every dependent instruction of the epilogue pays full latency.
+  - **Bound:** a cross-CTA row reduction costs about what the kernel boundary it removes costs, so the best case is
+    break-even.
+- Neon's 4x32-key atom attention (atomAttentionMMAQ4): +2.6 to +3.2 ms here. On 132 SMs the 10-CTA form is already one
+  wave at 261 tokens.
