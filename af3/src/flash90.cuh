@@ -240,7 +240,9 @@ struct RBLay {
   static constexpr int QGB = R * QSTR;
   static constexpr int QSLOTS = (LONG_BIAS || KEEP_KV || ((RB || TQ >= 3) && !K8)) ? 1 : 2;
   // Paired queries use two K/V rows and two bias planes. A singleton uses four rows and one plane (H100A 0a86c84).
-  static constexpr int MIXED_RING = NST * 2 * KV_ROW + BT * BIAS_B + (BT == 10 && !K8 ? 8192 : 0);
+  static constexpr int MIXED_P = NST * 2 * KV_ROW + BT * BIAS_B + (BT == 10 && !K8 ? 8192 : 0);
+  static constexpr int MIXED_S = NST * 4 * KV_ROW + (BT / 2) * BIAS_B;
+  static constexpr int MIXED_RING = MIXED_P >= MIXED_S ? MIXED_P : MIXED_S;
   static_assert(!MIXED || NST * 4 * KV_ROW + BT / 2 * BIAS_B <= MIXED_RING);
   static constexpr int O_ONES = MIXED ? MIXED_RING : NST * STG + (KEEP_KV ? BT * KV_ROW : 0);
   static constexpr int O_QGS = O_ONES + 2048;
@@ -612,18 +614,20 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
       const uint32_t st = su(smem) + s * stageBytes;
       const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
       uint32_t S[N / 4];
+      if (!shortQuery || warp == 0) {
 #pragma unroll
-      for (int nb = 0; nb < N / 8; nb += 2) {
-        uint32_t r4[4];
-        ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
-        S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
-      }
-      if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
+        for (int nb = 0; nb < N / 8; nb += 2) {
+          uint32_t r4[4];
+          ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+          S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
+        }
+        if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
 #pragma unroll
-        for (int nb = 0; nb < N / 8; ++nb) {
-          const int jg = t * BK + nb * 8 + tig * 2;
-          if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
-          if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+          for (int nb = 0; nb < N / 8; ++nb) {
+            const int jg = t * BK + nb * 8 + tig * 2;
+            if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
+            if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+          }
         }
       }
       const uint32_t kS = KEEP_KV ? (su(smem) + NST * STG + t * KV_ROW) : (st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW);
@@ -713,7 +717,6 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
           S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
         }
         warpPV16<N>(o, l, S, vS, lane);
-        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncwarp();
         if (lane == 0) barArrive(empty + s);
         return;
@@ -875,11 +878,11 @@ inline void streamRows8(const Params& p, int sms) {
 }
 // Pair adjacent query tiles over two rows and give four rows to the singleton odd tile (H100A 0a86c84 / 782c29d).
 // Uses 132 blocks (104+28 / 108+24 / 112+20) on >=132-SM GPUs (AF3_FL_M132=0 for 112) and 112 blocks on 114-SM GPUs.
-template <bool E8, int TILES, int LAST = 16>
-inline void mixedQueries(const Params& p, int sms) {
-  using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true>;
+template <bool E8, int TILES, int LAST = 16, int NST = 3>
+inline void mixedQueriesN(const Params& p, int sms) {
+  using Layout = RBLay<4, NST, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true>;
   static_assert(Layout::BYTES <= 232448, "flash90 mixedQueries smem");
-  auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true>;
+  auto kernel = flash90K<4, NST, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -888,6 +891,16 @@ inline void mixedQueries(const Params& p, int sms) {
   static const bool m132 = !(getenv("AF3_FL_M132") && !atoi(getenv("AF3_FL_M132")));
   const unsigned blocks = (sms >= 132 && m132) ? 132u : 112u;
   trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+}
+template <bool E8, int TILES, int LAST = 16>
+inline void mixedQueries(const Params& p, int sms) {
+  // 4 K/V ring stages wherever SMEM allows (TILES=5/7 both 8-bit & 16-bit, TILES=9 8-bit; AF3_FL_NST4=0 for 3 stages)
+  constexpr bool fits4 = RBLay<4, 4, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true>::BYTES <= 232448;
+  if constexpr (fits4) {
+    static const bool nst4 = !(getenv("AF3_FL_NST4") && !atoi(getenv("AF3_FL_NST4")));
+    if (nst4) { mixedQueriesN<E8, TILES, LAST, 4>(p, sms); return; }
+  }
+  mixedQueriesN<E8, TILES, LAST, 3>(p, sms);
 }
 template <bool E8>
 inline void oddQueries(const Params& p, int tiles, int sms) {

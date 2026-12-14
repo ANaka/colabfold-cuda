@@ -651,6 +651,20 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
           uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
           if (row < p.A) {
             float4 v = v5[r];
+#if !defined(AF3_AQKV_FAST) || AF3_AQKV_FAST
+            float sum = (v.x + v.y) + (v.z + v.w);
+            float ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+#pragma unroll
+            for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); ss += __shfl_xor_sync(~0u, ss, o); }
+            const float mean = sum * (1.f / 128.f);
+            const float inv = rsqrtf(fmaxf(fmaf(-mean, mean, ss * (1.f / 128.f)), 0.f) + p.eps);
+            const float mi = -mean * inv;
+            const float n0 = fmaf(v.x, inv, mi), n1 = fmaf(v.y, inv, mi), n2 = fmaf(v.z, inv, mi), n3 = fmaf(v.w, inv, mi);
+            hq = make_uint2(pack2h(fmaf(qs5[r].x, n0, qh5[r].x), fmaf(qs5[r].y, n1, qh5[r].y)),
+                            pack2h(fmaf(qs5[r].z, n2, qh5[r].z), fmaf(qs5[r].w, n3, qh5[r].w)));
+            hk = make_uint2(pack2h(fmaf(ks5[r].x, n0, kh5[r].x), fmaf(ks5[r].y, n1, kh5[r].y)),
+                            pack2h(fmaf(ks5[r].z, n2, kh5[r].z), fmaf(ks5[r].w, n3, kh5[r].w)));
+#else
             float sum = (v.x + v.y) + (v.z + v.w);
 #pragma unroll
             for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
@@ -665,6 +679,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
                             pack2h(qs5[r].z * v.z + qh5[r].z, qs5[r].w * v.w + qh5[r].w));
             hk = make_uint2(pack2h(ks5[r].x * v.x + kh5[r].x, ks5[r].y * v.y + kh5[r].y),
                             pack2h(ks5[r].z * v.z + kh5[r].z, ks5[r].w * v.w + kh5[r].w));
+#endif
           }
           const uint32_t off = slab * (uint32_t)XS + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
           *reinterpret_cast<uint2*>(sXq + off) = hq;
@@ -784,10 +799,17 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
   asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
   asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
   fenceF(acc0); fenceF(acc1);
+#if !defined(AF3_AQKV_FAST) || AF3_AQKV_FAST
+  // Each warpgroup stages output into its own WUP_B (32 KB >= NA*OST = 21,760 B) slice: warpgroup-local barrier only!
+  asm volatile("bar.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+  const int w4 = warp & 3, mi = lane >> 3, mj = lane & 7;
+  const uint32_t sO_u = su(sW) + (uint32_t)(wg * WUP_B);
+#else
   __syncthreads();  // every warpgroup done with sW: it becomes the [atom][channel] staging
 
   const int w4 = warp & 3, mi = lane >> 3, mj = lane & 7;
   const uint32_t sO_u = su(sW) + (uint32_t)(wg * NA * OST);
+#endif
 #pragma unroll
   for (int j = 0; j < NA / 16; ++j) {
     const int c0 = 2 * j;
@@ -800,7 +822,11 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
           pack2h(acc1[4 * c0 + 4], acc1[4 * c0 + 5]), pack2h(acc1[4 * c0 + 6], acc1[4 * c0 + 7]));
   }
   asm volatile("bar.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+#if !defined(AF3_AQKV_FAST) || AF3_AQKV_FAST
+  const uint8_t* sO = sW + wg * WUP_B;
+#else
   const uint8_t* sO = sW + wg * NA * OST;
+#endif
   half* dstBase = (wg < 2) ? p.qg : p.kv;
   const int colOff = (wg & 1) * 128;
 #pragma unroll 4
