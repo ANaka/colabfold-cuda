@@ -339,6 +339,56 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     barWait(full + s, (hi / NST) & 1);
     const uint32_t st = su(sStg + s * STG_B);
     float gv[NA / 2], vv[NA / 2];
+#if !defined(AF3_AFFNT_FAST) || AF3_AFFNT_FAST
+    // Split gv and vv into separate WGMMA groups so f16x2 SiLU(gv) overlaps 100% behind vv WGMMA!
+    fenceF(gv);
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) {
+        const uint32_t wa = st + (uint32_t)(ks * 16384 + kk * 32), xb = sX_u + (uint32_t)(ks * XS + kk * 32);
+        if (ks == 0 && kk == 0) mmaSST80<0>(gv, desc128(wa), desc128(xb));
+        else                    mmaSST80<1>(gv, desc128(wa), desc128(xb));
+      }
+    }
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    fenceF(vv);
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) {
+        const uint32_t wa = st + (uint32_t)(ks * 16384 + kk * 32), xb = sX_u + (uint32_t)(ks * XS + kk * 32);
+        if (ks == 0 && kk == 0) mmaSST80<0>(vv, desc128(wa + 8192u), desc128(xb));
+        else                    mmaSST80<1>(vv, desc128(wa + 8192u), desc128(xb));
+      }
+    }
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");   // retires prev down + gv while vv executes!
+    fenceF(gv); fenceF(o0); fenceF(o1);
+    if (prevS >= 0 && lane == 0) barArrive(empty + prevS);
+    uint32_t sl[NA / 4];
+#pragma unroll
+    for (int i = 0; i < NA / 4; ++i) {
+      uint32_t g2 = pack2h(0.5f * gv[2 * i], 0.5f * gv[2 * i + 1]), th;
+      asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(g2));
+      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl[i]) : "r"(g2), "r"(th));
+    }
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+    fenceF(vv);
+#pragma unroll
+    for (int j = 0; j < NA / 16; ++j) {
+      const int c0 = 2 * j;
+      uint32_t r0, r1, r2, r3;
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(sl[2 * c0 + 0]), "r"(pack2h(vv[4 * c0 + 0], vv[4 * c0 + 1])));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(sl[2 * c0 + 1]), "r"(pack2h(vv[4 * c0 + 2], vv[4 * c0 + 3])));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl[2 * c0 + 2]), "r"(pack2h(vv[4 * c0 + 4], vv[4 * c0 + 5])));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r3) : "r"(sl[2 * c0 + 3]), "r"(pack2h(vv[4 * c0 + 6], vv[4 * c0 + 7])));
+      const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
+      stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
+    }
+#else
     fenceF(gv); fenceF(vv);
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 #pragma unroll
@@ -367,6 +417,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
       });
     }
+#endif
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     asm volatile("bar.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
     const uint32_t wd = st + (uint32_t)WUP_B;
@@ -379,6 +430,26 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     prevS = s;
   }
+  // Overlap epilogue tg + postMask global loads behind the final W_dn WGMMA!
+  float4 tg10[RW];
+  float pm10[RW];
+#if !defined(AF3_AFFNT_FAST) || AF3_AFFNT_FAST
+  if constexpr (SACT) {
+    if (!p.out) {
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int row = a0 + cwarp * RW + r;
+        if (row < p.A) {
+          const int pr = (row < p.q1) ? row : (row % p.q1);
+          tg10[r] = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
+          pm10[r] = p.postMask ? __ldg(p.postMask + pr) : 1.f;
+        } else {
+          tg10[r] = make_float4(0.f, 0.f, 0.f, 0.f); pm10[r] = 1.f;
+        }
+      }
+    }
+  }
+#endif
   asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
   fenceF(o0); fenceF(o1);
   if (prevS >= 0 && lane == 0) barArrive(empty + prevS);
@@ -403,8 +474,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   asm volatile("bar.sync 1, 256;\n" ::: "memory");
   if constexpr (SACT) {
     if (!p.out) {
-      float4 tg10[RW];
-      float pm10[RW];
+#if defined(AF3_AFFNT_FAST) && !AF3_AFFNT_FAST
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
         const int row = a0 + cwarp * RW + r;
@@ -416,6 +486,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
           tg10[r] = make_float4(0.f, 0.f, 0.f, 0.f); pm10[r] = 1.f;
         }
       }
+#endif
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
         const int srow = cwarp * RW + r, row = a0 + srow;

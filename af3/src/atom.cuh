@@ -707,7 +707,7 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
 // fitting <= 96 regs/thread -> 10 CTAs/SM (1 wave at 261 tok, 2 waves at 522 tok vs 2 / 3 waves at REG:128).
 // Also hoists step-invariant q2kMask/q2kIdx and initial pairLogits loads before PDL_WAIT(), and splits cp.async into
 // two 64-key commits so keys 64..127 transfer while Half 0 runs on tensor cores.
-template <int D, int KEYS>
+template <int D, int KEYS, bool SWZ = true>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(64, 4)
 #else
@@ -722,8 +722,20 @@ atomAttentionMMA1W(const half* __restrict__ qg, const float* __restrict__ qBias,
   constexpr int LD = 32, HALF_K = KEYS / 2;
   __shared__ __align__(16) half Ks[KEYS * LD];
   __shared__ __align__(16) half Vs[KEYS * LD];
-  const int s = blockIdx.x, h = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
-  const unsigned su = (unsigned)s, subu = (unsigned)subsets, sample = su < subu ? 0u : su / subu, ss = su - sample * subu;
+  const int h = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const unsigned bx = (unsigned)blockIdx.x, subu = (unsigned)subsets;
+  unsigned sample, ss;
+  if constexpr (SWZ) {
+    if (gridDim.x > subu) {
+      const unsigned ns = (unsigned)gridDim.x / subu;
+      ss = bx / ns; sample = bx - ss * ns;
+    } else {
+      sample = 0u; ss = bx;
+    }
+  } else {
+    sample = bx < subu ? 0u : bx / subu; ss = bx - sample * subu;
+  }
+  const int s = (int)(sample * subu + ss);
   // Step-invariant index/mask and initial pair-logit loads hoisted before PDL_WAIT()
   int kIdx[KEYS / 16];
 #pragma unroll
@@ -758,11 +770,11 @@ atomAttentionMMA1W(const half* __restrict__ qg, const float* __restrict__ qBias,
     cpAsync16(Vs + key * LD + cs, src + Wd, live);
   }
   cpCommit();
-  const int q0 = warp * 16, r0 = q0 + g, r1 = r0 + 8;
-  const size_t i0 = (size_t)s * queries + r0, i1 = (size_t)s * queries + r1;
+  const int q0 = warp * 16, r0 = q0 + g;
+  const uint32_t i0 = (uint32_t)s * (uint32_t)queries + (uint32_t)r0;
   const float qs = scale * LOG2E;
-  auto q2 = [&](size_t i, int e, float2 qb) -> uint32_t {
-    float2 f = __half22float2(__ldg(reinterpret_cast<const half2*>(qg + i * W2 + h * D + e)));
+  auto q2 = [&](uint32_t row, int e, float2 qb) -> uint32_t {
+    float2 f = __half22float2(__ldg(reinterpret_cast<const half2*>(qg + (size_t)row * W2 + h * D + e)));
     return pack2((f.x + qb.x) * qs, (f.y + qb.y) * qs);
   };
   uint32_t qa[D / 16][4];
@@ -771,7 +783,7 @@ atomAttentionMMA1W(const half* __restrict__ qg, const float* __restrict__ qBias,
     const int e = ks * 16 + tig * 2;
     const float2 qb0 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e)) : make_float2(0.f, 0.f);
     const float2 qb1 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e + 8)) : make_float2(0.f, 0.f);
-    qa[ks][0] = q2(i0, e, qb0); qa[ks][1] = q2(i1, e, qb0); qa[ks][2] = q2(i0, e + 8, qb1); qa[ks][3] = q2(i1, e + 8, qb1);
+    qa[ks][0] = q2(i0, e, qb0); qa[ks][1] = q2(i0 + 8u, e, qb0); qa[ks][2] = q2(i0, e + 8, qb1); qa[ks][3] = q2(i0 + 8u, e + 8, qb1);
   }
 
   float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
@@ -870,8 +882,8 @@ atomAttentionMMA1W(const half* __restrict__ qg, const float* __restrict__ qBias,
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       const int e = et * 8 + tig * 2;
-      ga[et] = __ldg(reinterpret_cast<const half2*>(qg + i0 * W2 + Wd + h * D + e));
-      gb[et] = __ldg(reinterpret_cast<const half2*>(qg + i1 * W2 + Wd + h * D + e));
+      ga[et] = __ldg(reinterpret_cast<const half2*>(qg + (size_t)i0 * W2 + Wd + h * D + e));
+      gb[et] = __ldg(reinterpret_cast<const half2*>(qg + (size_t)(i0 + 8u) * W2 + Wd + h * D + e));
     }
     uint32_t vb0[4], vb1[4];
 #pragma unroll
@@ -887,20 +899,22 @@ atomAttentionMMA1W(const half* __restrict__ qg, const float* __restrict__ qBias,
   }
   l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
-  const float inv0 = fdividef(1.f, l0), inv1 = fdividef(1.f, l1);
+  const float inv0 = fdividef(outScale, l0), inv1 = fdividef(outScale, l1);
+  auto sg2 = [](half2 x) -> uint32_t {
+    uint32_t u = *reinterpret_cast<const uint32_t*>(&x), h, t, r;
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(u), "r"(0x38003800u));
+    asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
+    asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
+    return r;
+  };
 #pragma unroll
   for (int et = 0; et < D / 8; ++et) {
     const int e = et * 8 + tig * 2;
-    const float2 fa = __half22float2(ga[et]), fb = __half22float2(gb[et]);
-    half2 h0 = __floats2half2_rn((o[et][0] * inv0) * sigmH(fa.x), (o[et][1] * inv0) * sigmH(fa.y));
-    half2 h1 = __floats2half2_rn((o[et][2] * inv1) * sigmH(fb.x), (o[et][3] * inv1) * sigmH(fb.y));
-    if (outScale != 1.f) {
-      const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
-      h0 = __floats2half2_rn(outScale * f0.x, outScale * f0.y);
-      h1 = __floats2half2_rn(outScale * f1.x, outScale * f1.y);
-    }
-    *reinterpret_cast<half2*>(out + i0 * Wd + h * D + e) = h0;
-    *reinterpret_cast<half2*>(out + i1 * Wd + h * D + e) = h1;
+    uint32_t r0, r1;
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(pack2(o[et][0] * inv0, o[et][1] * inv0)), "r"(sg2(ga[et])));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(pack2(o[et][2] * inv1, o[et][3] * inv1)), "r"(sg2(gb[et])));
+    *reinterpret_cast<uint32_t*>(out + (size_t)i0 * Wd + h * D + e) = r0;
+    *reinterpret_cast<uint32_t*>(out + (size_t)(i0 + 8u) * Wd + h * D + e) = r1;
   }
 }
 
@@ -1059,7 +1073,9 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       // (Hopper: launched dependent on atomQkv90LnTK, so its blocks are resident when the projection drains; AF3_ATOM_PDL=0)
       static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
       static const bool att1w = !(getenv("AF3_ATOM_ATT1W") && !atoi(getenv("AF3_ATOM_ATT1W")));
-      auto k = att1w ? atomAttentionMMA1W<32, 128> : atomAttentionMMA<32, 128>;
+      static const bool attSwz = !(getenv("AF3_ATOM_SWZ") && !atoi(getenv("AF3_ATOM_SWZ")));
+      auto k = att1w ? (attSwz ? atomAttentionMMA1W<32, 128, true> : atomAttentionMMA1W<32, 128, false>)
+                     : atomAttentionMMA<32, 128>;
       if (pdl && fusedQkv) pdlLaunch(k, grid, dim3(64), (size_t)0,
         (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
         qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);

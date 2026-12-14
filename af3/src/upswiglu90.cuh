@@ -635,10 +635,30 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
 // Non-persistent 2-consumer-WG FP8 SwiGLU (BM=128, BN=128, BK=128, ST=3, CTA_SM=2 -> 264 CTAs = exact 2*132 SMs at 261 tok).
 // Both WGs compute WGMMA sharing sB (4 WGMMA WGs/SM, 2x less weight traffic than BM=64), with PDL weight preload,
 // non-blocking per-warp mbarrier empty-tracking (zero __syncthreads in K-loop), and TMA 2D output stores reusing sm.
+#ifndef UPSW_OPT
+#define UPSW_OPT 1
+#endif
+#ifndef UPSW_STAG
+#define UPSW_STAG 0
+#endif
+#ifdef UPSW_TIME
+__device__ unsigned long long UT_SUM[8], UT_CALLS;
+__device__ __forceinline__ unsigned long long utNow() { unsigned long long t; asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t)); return t; }
+#define UT_DECL const unsigned long long ut0 = utNow(); unsigned long long utL = ut0
+#define UT_MARK(i) do { if (threadIdx.x == 0) { const unsigned long long n = utNow(); atomicAdd(&UT_SUM[i], n - utL); utL = n; } } while (0)
+#define UT_END do { if (threadIdx.x == 0 && blockIdx.x == 0) { const unsigned long long c = atomicAdd(&UT_CALLS, 1ull) + 1; \
+  if (c % 2000 == 0) { const double d = 2000.0 * gridDim.x; printf("UPSW ns/CTA: launch->pdlwait %.0f ->firstX %.0f ->mainloop %.0f ->end %.0f\n", \
+    UT_SUM[0] / d, UT_SUM[1] / d, UT_SUM[2] / d, UT_SUM[3] / d); for (int i = 0; i < 4; ++i) UT_SUM[i] = 0; } } } while (0)
+#else
+#define UT_DECL
+#define UT_MARK(i)
+#define UT_END
+#endif
 template <int BN, int ST>
 __global__ void __launch_bounds__(256, 2)
 upSwiglu2WgK(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  UT_DECL;
   PDL_TRIGGER();
   constexpr int BM = 128, BK = 128, HALF = BN / 2;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
@@ -667,9 +687,10 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
     }
   }
   PDL_WAIT();
+  UT_MARK(0);
   if (tid == 0) {
 #pragma unroll
-    for (int s = 0; s < ST; ++s) {
+    for (int s = 0; s < (UPSW_STAG ? 1 : ST); ++s) {   // (UPSW_STAG: the first stage's activations alone, ahead of the burst - a wash)
       if (s < nch) tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0);
     }
   }
@@ -690,6 +711,13 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
     wgmma_commit();
   };
   mbar_wait(full + 0, 0);
+  UT_MARK(1);
+  if (UPSW_STAG && tid == 0) {
+#pragma unroll
+    for (int s = 1; s < ST; ++s) {
+      if (s < nch) tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0);
+    }
+  }
   issue(0, std::integral_constant<int, 0>{});
   for (int ch = 1; ch < nch; ++ch) {
     const int cur = ch % ST, prev = (ch - 1) % ST, nxtCh = ch - 1 + ST;
@@ -706,8 +734,38 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
     }
   }
   wgmma_wait0();
+  UT_MARK(2);
 
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+  if constexpr (UPSW_OPT) {
+    // (silu(x si) v si so = xc (1 + tanh(x si / 2)) v, xc = x si^2 so / 2: four ALU operations and a MUFU an output, not six)
+    const float hs = 0.5f * p.scIn, cc = 0.5f * p.scIn * p.scIn * p.scOut;
+    auto sw = [&](float x, float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(x * hs)); const float xc = x * cc; return fmaf(th, xc, xc) * v; };
+    constexpr int NG32o = HALF / 32;
+#pragma unroll
+    for (int gg = 0; gg < NG32o; ++gg) {
+      const int b = gg * 32, v = b + 16;
+      if (r0 < p.T) {
+        uint16_t p0 = pack_e4m3x2(sw(acc[b+0], acc[v+0]),   sw(acc[b+1], acc[v+1]));
+        uint16_t p1 = pack_e4m3x2(sw(acc[b+4], acc[v+4]),   sw(acc[b+5], acc[v+5]));
+        uint16_t p2 = pack_e4m3x2(sw(acc[b+8], acc[v+8]),   sw(acc[b+9], acc[v+9]));
+        uint16_t p3 = pack_e4m3x2(sw(acc[b+12], acc[v+12]), sw(acc[b+13], acc[v+13]));
+        uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
+        *reinterpret_cast<uint2*>(p.out8 + (size_t)r0 * p.Hd + c0 + gg * 32 + tig * 8) = out;
+      }
+      if (r1 < p.T) {
+        uint16_t p0 = pack_e4m3x2(sw(acc[b+2], acc[v+2]),   sw(acc[b+3], acc[v+3]));
+        uint16_t p1 = pack_e4m3x2(sw(acc[b+6], acc[v+6]),   sw(acc[b+7], acc[v+7]));
+        uint16_t p2 = pack_e4m3x2(sw(acc[b+10], acc[v+10]), sw(acc[b+11], acc[v+11]));
+        uint16_t p3 = pack_e4m3x2(sw(acc[b+14], acc[v+14]), sw(acc[b+15], acc[v+15]));
+        uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
+        *reinterpret_cast<uint2*>(p.out8 + (size_t)r1 * p.Hd + c0 + gg * 32 + tig * 8) = out;
+      }
+    }
+    UT_MARK(3);
+    UT_END;
+    return;
+  }
   const float si = p.scIn, so = p.scOut * si;
   constexpr int NG32 = HALF / 32;
 #pragma unroll
@@ -730,6 +788,8 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
       *reinterpret_cast<uint2*>(p.out8 + (size_t)r1 * p.Hd + c0 + gg * 32 + tig * 8) = out;
     }
   }
+  UT_MARK(3);
+  UT_END;
 #endif
 }
 
@@ -810,18 +870,20 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
   const int rBase = wiw * 16 + g;
   constexpr int NG32 = HALF / 32;
   auto swz128 = [](int r, int colHalf) -> int { return r * 128 + ((colHalf * 2) ^ ((r & 7) << 4)); };
+  // (UPSW_OPT: silu(x) v = (h + h tanh(h)) v, h = x / 2 - three ALU operations an output, not four)
+  auto sv16 = [](float x, float v) { if constexpr (UPSW_OPT) { const float h = 0.5f * x; return fmaf(h, tanhf_(h), h) * v; } else { return silu_(x) * v; } };
 #pragma unroll
   for (int gg = 0; gg < NG32; ++gg) {
     const int b = gg * 32, v = b + 16;
     const int col0 = gg * 32 + tig * 2;
-    *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 0))  = pack_f16x2(silu_(acc[b+0])*acc[v+0],   silu_(acc[b+1])*acc[v+1]);
-    *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 8))  = pack_f16x2(silu_(acc[b+4])*acc[v+4],   silu_(acc[b+5])*acc[v+5]);
-    *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 16)) = pack_f16x2(silu_(acc[b+8])*acc[v+8],   silu_(acc[b+9])*acc[v+9]);
-    *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 24)) = pack_f16x2(silu_(acc[b+12])*acc[v+12], silu_(acc[b+13])*acc[v+13]);
-    *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 0))  = pack_f16x2(silu_(acc[b+2])*acc[v+2],   silu_(acc[b+3])*acc[v+3]);
-    *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 8))  = pack_f16x2(silu_(acc[b+6])*acc[v+6],   silu_(acc[b+7])*acc[v+7]);
-    *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 16)) = pack_f16x2(silu_(acc[b+10])*acc[v+10], silu_(acc[b+11])*acc[v+11]);
-    *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 24)) = pack_f16x2(silu_(acc[b+14])*acc[v+14], silu_(acc[b+15])*acc[v+15]);
+    *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 0))  = pack_f16x2(sv16(acc[b+0], acc[v+0]),   sv16(acc[b+1], acc[v+1]));
+    *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 8))  = pack_f16x2(sv16(acc[b+4], acc[v+4]),   sv16(acc[b+5], acc[v+5]));
+    *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 16)) = pack_f16x2(sv16(acc[b+8], acc[v+8]),   sv16(acc[b+9], acc[v+9]));
+    *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 24)) = pack_f16x2(sv16(acc[b+12], acc[v+12]), sv16(acc[b+13], acc[v+13]));
+    *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 0))  = pack_f16x2(sv16(acc[b+2], acc[v+2]),   sv16(acc[b+3], acc[v+3]));
+    *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 8))  = pack_f16x2(sv16(acc[b+6], acc[v+6]),   sv16(acc[b+7], acc[v+7]));
+    *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 16)) = pack_f16x2(sv16(acc[b+10], acc[v+10]), sv16(acc[b+11], acc[v+11]));
+    *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 24)) = pack_f16x2(sv16(acc[b+14], acc[v+14]), sv16(acc[b+15], acc[v+15]));
   }
   fence_proxy_async();
   named_bar_sync(1 + wg, 128);
