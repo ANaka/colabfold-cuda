@@ -248,6 +248,10 @@ inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
     const int k = p / (NC / 8), q = p % (NC / 8);
     cpAsync16(Bs + k * LDB + q * 16, (q < O / 8 ? wl : wr) + (size_t)k * O + (q & (O / 8 - 1)) * 8, true);
   }
+  if constexpr (!LN_GIVEN) {
+    if (tid < CM8) { sLnS[tid] = lnS[tid]; sLnO[tid] = lnO[tid]; }
+  }
+  PDL_WAIT();
   auto loadAs = [&](unsigned char* dstAs, int it) {
     const int tok = tok0 + (it >> 1);
     const int sb = s0 + (it & 1) * R;
@@ -264,7 +268,6 @@ inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
     cpCommit();
   } else {
     cpCommit();
-    if (tid < CM8) { sLnS[tid] = lnS[tid]; sLnO[tid] = lnO[tid]; }
   }
 #pragma unroll
   for (int r0 = 0; r0 < RS; r0 += 32) {
@@ -351,6 +354,7 @@ inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
 
     if (h == 1) {
       __syncthreads();
+      if (it + 1 == nIter) PDL_TRIGGER();
       if (s0 + seg < Sp) {
 #pragma unroll
         for (int col = colBase; col < O; col += 16) {
@@ -372,8 +376,8 @@ inline void runPlain8(const float* msa, const half* lnIn, const float* lnS, cons
   static const bool tiled = !(getenv("AF3_OPM8_TILED") && !atoi(getenv("AF3_OPM8_TILED")));
   if (tiled && Cm == 64 && Sp >= 128) {
     const dim3 grid((unsigned)((n + 3) / 4), (unsigned)((Sp + 127) / 128));
-    if (lnIn) inK8Tiled<64, 32, true><<<grid, 128, SMEM8_TILED<64, 32, true>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
-    else      inK8Tiled<64, 32, false><<<grid, 128, SMEM8_TILED<64, 32, false>, STREAM>>>(msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
+    if (lnIn) pdlLaunch(inK8Tiled<64, 32, true>, grid, dim3(128), SMEM8_TILED<64, 32, true>, msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
+    else      pdlLaunch(inK8Tiled<64, 32, false>, grid, dim3(128), SMEM8_TILED<64, 32, false>, msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
     CK(cudaGetLastError());
     return;
   }
