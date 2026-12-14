@@ -660,6 +660,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   // Atoms-as-N transposed kernel (NA=80 on 132 SMs, NA=96 on 114 SMs; AF3_AQKVT=0 off, 80/96 force).
   static const int tOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
   static const bool qkvPre = !(getenv("AF3_ATOM_QKVPRE") && !atoi(getenv("AF3_ATOM_QKVPRE")));
+  static const bool fullEnv = !(getenv("AF3_ATOM_FULL") && !atoi(getenv("AF3_ATOM_FULL")));
   if (tOn) {
     static const bool strict = getenv("AF3_AFFNT_STRICT") && atoi(getenv("AF3_AFFNT_STRICT"));
     const int na = (tOn == 80 || tOn == 96) ? tOn : atomsTileN((size_t)A, strict && prevAtt != nullptr);
@@ -668,16 +669,29 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
         constexpr int NA = decltype(tag)::value;
         static LF_TLS bool attrT = false;
         if (!attrT) {
-          CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
-          CK(cudaFuncSetAttribute((atomQkv90LnTK<true,  NA, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
-          CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
-          CK(cudaFuncSetAttribute((atomQkv90LnTK<true,  NA, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
+          CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
+          CK(cudaFuncSetAttribute((atomQkv90LnTK<true,  NA, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
+          CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
+          CK(cudaFuncSetAttribute((atomQkv90LnTK<true,  NA, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
+          if constexpr (NA == 80) {
+            CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
+            CK(cudaFuncSetAttribute((atomQkv90LnTK<true,  NA, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
+          }
           attrT = true;
         }
         const unsigned gridT = (unsigned)((A + NA - 1) / NA);
         static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
-        auto k = qkvPre ? (preNormed ? atomQkv90LnTK<true, NA, true>  : atomQkv90LnTK<false, NA, true>)
-                        : (preNormed ? atomQkv90LnTK<true, NA, false> : atomQkv90LnTK<false, NA, false>);
+        if constexpr (NA == 80) {
+          const bool useFull = fullEnv && qkvPre && ((A % NA) == 0) && (q1 >= NA / 16) && (((uintptr_t)qg & 15) == 0) && (((uintptr_t)kv & 15) == 0);
+          if (useFull) {
+            auto kf = preNormed ? atomQkv90LnTK<true, NA, true, true> : atomQkv90LnTK<false, NA, true, true>;
+            if (pdl && !fresh) pdlLaunch(kf, dim3(gridT), dim3(512), (size_t)Q4LNT_SMEM_V<NA>, p);
+            else kf<<<gridT, 512, Q4LNT_SMEM_V<NA>, STREAM>>>(p);
+            return;
+          }
+        }
+        auto k = qkvPre ? (preNormed ? atomQkv90LnTK<true, NA, true, false> : atomQkv90LnTK<false, NA, true, false>)
+                        : (preNormed ? atomQkv90LnTK<true, NA, false, false> : atomQkv90LnTK<false, NA, false, false>);
         if (pdl && !fresh) pdlLaunch(k, dim3(gridT), dim3(512), (size_t)Q4LNT_SMEM_V<NA>, p);
         else k<<<gridT, 512, Q4LNT_SMEM_V<NA>, STREAM>>>(p);
       };
@@ -757,6 +771,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   // Atoms-as-N transposed kernel (NA=80 on 132 SMs, NA=96 on 114 SMs; AF3_AFFNT=0 off, 80/96 force).
   static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
   static const int sactMode = getenv("AF3_ATOM_SACT") ? atoi(getenv("AF3_ATOM_SACT")) : 1; // 0=off, 1=NA80+NA96, 2=NA80 only
+  static const bool fullEnv = !(getenv("AF3_ATOM_FULL") && !atoi(getenv("AF3_ATOM_FULL")));
   if (!up && !attOut && (!noResidual || !hasTr2) && tOn) {
     static const bool strict = getenv("AF3_AFFNT_STRICT") && atoi(getenv("AF3_AFFNT_STRICT"));
     const int na = (tOn == 80 || tOn == 96) ? tOn : atomsTileN((size_t)A, strict && noResidual);
@@ -767,25 +782,38 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
         using L0S = TLay<NA, false, true>; using L1S = TLay<NA, true, true>;
         static LF_TLS bool attrT = false;
         if (!attrT) {
-          CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
-          CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
-          CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1::SMEM));
-          CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
-          CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+          CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
+          CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, true,  false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
+          CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1::SMEM));
+          CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
+          CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+          if constexpr (NA == 80) {
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+          }
           attrT = true;
         }
         const unsigned gridT = (unsigned)((A + NA - 1) / NA);
         static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
         const bool useSact = !noResidual && (sactMode == 1 || (sactMode == 2 && NA == 80));
         if (useSact) {
-          auto k = hasTr2 ? atomFfn90LnTK<true, NA, false, true> : atomFfn90LnTK<false, NA, false, true>;
           const size_t sm = hasTr2 ? L1S::SMEM : L0S::SMEM;
+          if constexpr (NA == 80) {
+            const bool useFull = fullEnv && ((A % NA) == 0) && (q1 >= NA / 8);
+            if (useFull) {
+              auto kf = hasTr2 ? atomFfn90LnTK<true, NA, false, true, true> : atomFfn90LnTK<false, NA, false, true, true>;
+              if (pdl && !fresh) pdlLaunch(kf, dim3(gridT), dim3(384), sm, p);
+              else kf<<<gridT, 384, sm, STREAM>>>(p);
+              return;
+            }
+          }
+          auto k = hasTr2 ? atomFfn90LnTK<true, NA, false, true, false> : atomFfn90LnTK<false, NA, false, true, false>;
           if (pdl && !fresh) pdlLaunch(k, dim3(gridT), dim3(384), sm, p);
           else k<<<gridT, 384, sm, STREAM>>>(p);
           return;
         }
-        auto k = hasTr2 ? atomFfn90LnTK<true, NA, false, false>
-               : (noResidual ? atomFfn90LnTK<false, NA, true, false> : atomFfn90LnTK<false, NA, false, false>);
+        auto k = hasTr2 ? atomFfn90LnTK<true, NA, false, false, false>
+               : (noResidual ? atomFfn90LnTK<false, NA, true, false, false> : atomFfn90LnTK<false, NA, false, false, false>);
         const size_t sm = hasTr2 ? L1::SMEM : L0::SMEM;
         if (pdl && !fresh) pdlLaunch(k, dim3(gridT), dim3(384), sm, p);
         else k<<<gridT, 384, sm, STREAM>>>(p);

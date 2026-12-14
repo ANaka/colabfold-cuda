@@ -673,14 +673,14 @@ __device__ __forceinline__ void fp8TilePhase(uint8_t* sm, const Fp8P& p, int m0,
 // =========================================================================
 // Modular device phase 2: FP8 C^T = W @ X^T (BW=64, BM=96/128/192) -> row-major [M, N]
 // =========================================================================
-template <int BM, int ST, bool PDL = false>
+template <int BM, int ST, bool PDL = false, int KFIX = 0>
 __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, int m0) {
   constexpr int BW = 64, BK = 128, WB = BW * BK, XB = BM * BK, SB = WB + XB;
   uint8_t* sW = sm;
   uint8_t* sX = sm + ST * WB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wiw = (tid >> 5) & 3, lane = tid & 31;
-  const int nch = p.K >> 7;
+  const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
 
   if (tid == 0) {
 #pragma unroll
@@ -726,7 +726,7 @@ __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, in
   float acc[BM / 2];
   mbar_wait(bars + 0, 0);
   stepFp8<BM, 0>(acc, sW_u, sX_u);
-  for (int ch = 1; ch < nch; ++ch) {
+  auto stepCh = [&](int ch) {
     const int cur = ch % ST;
     mbar_wait(bars + cur, (ch / ST) & 1);
     stepFp8<BM, 1>(acc, sW_u + (uint32_t)(cur * WB), sX_u + (uint32_t)(cur * XB));
@@ -747,6 +747,12 @@ __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, in
         }
       }
     }
+  };
+  if constexpr (KFIX > 0) {
+#pragma unroll
+    for (int ch = 1; ch < (KFIX >> 7); ++ch) { stepCh(ch); }
+  } else {
+    for (int ch = 1; ch < nch; ++ch) { stepCh(ch); }
   }
   wgmma_wait<0>();
 
@@ -934,12 +940,12 @@ fp8TileK(const __grid_constant__ Fp8P p) {
 #endif
 }
 
-template <int BM, int ST, bool PDL = false>
+template <int BM, int ST, bool PDL = false, int KFIX = 0>
 __global__ void __launch_bounds__(128, 1)
 fp8CtK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t sm[];
-  fp8CtPhase<BM, ST, PDL>(sm, p, blockIdx.x * 64, blockIdx.y * BM);
+  fp8CtPhase<BM, ST, PDL, KFIX>(sm, p, blockIdx.x * 64, blockIdx.y * BM);
 #endif
 }
 
@@ -1345,13 +1351,13 @@ inline void launchFp8Tile(const uint8_t* x8, const uint8_t* w8, half* out, int M
   fp8TileK<NW, BN, ST, CTA_SM><<<grid, 128 * NW, smem, STREAM>>>(p);
 }
 
-template <int BM, int ST, bool PDL = false>
+template <int BM, int ST, bool PDL = false, int KFIX = 0>
 inline void launchFp8Ct(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha) {
   constexpr int BW = 64, BK = 128;
   constexpr int smem = ST * (BW + BM) * BK + 128;
   static LF_TLS bool attrSet = false;
   if (!attrSet) {
-    CK(cudaFuncSetAttribute(fp8CtK<BM, ST, PDL>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute(fp8CtK<BM, ST, PDL, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     attrSet = true;
   }
   const int boxX = (BM <= 160) ? BM : (BM / 2);
@@ -1366,9 +1372,9 @@ inline void launchFp8Ct(const uint8_t* x8, const uint8_t* w8, half* out, int M, 
   p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
   if constexpr (PDL) {
-    pdlLaunch(fp8CtK<BM, ST, true>, gr, dim3(128), smem, p);
+    pdlLaunch(fp8CtK<BM, ST, true, KFIX>, gr, dim3(128), smem, p);
   } else {
-    fp8CtK<BM, ST, false><<<gr, 128, smem, STREAM>>>(p);
+    fp8CtK<BM, ST, false, KFIX><<<gr, 128, smem, STREAM>>>(p);
   }
 }
 
@@ -1567,7 +1573,6 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
 #pragma unroll
       for (int s = 0; s < ST; ++s) {
         tma_load_2d(sX + s * XB, &p.tmX16, bars + s, s * BK, m0);
-        tma_load_2d(sX + s * XB + HBM * BK * 2, &p.tmX16, bars + s, s * BK, m0 + HBM);
       }
     }
     __syncthreads();
@@ -1575,6 +1580,7 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
     float acc[BM / 2];
     mbar_wait(bars + 0, 0);
     stepF16<BM, 0>(acc, sW_u, sX_u);
+#pragma unroll
     for (int ch = 1; ch < nch; ++ch) {
       const int cur = ch % ST;
       mbar_wait(bars + cur, (ch / ST) & 1);
@@ -1588,7 +1594,6 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
           mbar_expect(bars + rslot, SB);
           tma_load_2d(sW + rslot * WB, &p.tmW16, bars + rslot, nxtCh * BK, n0);
           tma_load_2d(sX + rslot * XB, &p.tmX16, bars + rslot, nxtCh * BK, m0);
-          tma_load_2d(sX + rslot * XB + HBM * BK * 2, &p.tmX16, bars + rslot, nxtCh * BK, m0 + HBM);
         }
       }
     }
@@ -1651,8 +1656,12 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      tma_load_2d(sX + s * XB, &p.tmX8, bars + s, s * BK, m0);
-      tma_load_2d(sX + s * XB + HBM * BK, &p.tmX8, bars + s, s * BK, m0 + HBM);
+      if constexpr (BM <= 192) {
+        tma_load_2d(sX + s * XB, &p.tmX8, bars + s, s * BK, m0);
+      } else {
+        tma_load_2d(sX + s * XB, &p.tmX8, bars + s, s * BK, m0);
+        tma_load_2d(sX + s * XB + HBM * BK, &p.tmX8, bars + s, s * BK, m0 + HBM);
+      }
     }
   }
   __syncthreads();
@@ -1660,6 +1669,7 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
   float acc[BM / 2];
   mbar_wait(bars + 0, 0);
   stepFp8<BM, 0>(acc, sW_u, sX_u);
+#pragma unroll
   for (int ch = 1; ch < nch; ++ch) {
     const int cur = ch % ST;
     mbar_wait(bars + cur, (ch / ST) & 1);
@@ -1672,8 +1682,12 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
         const int rslot = oldCh % ST;
         mbar_expect(bars + rslot, SB);
         tma_load_2d(sW + rslot * WB, &p.tmW8, bars + rslot, nxtCh * BK, n0);
-        tma_load_2d(sX + rslot * XB, &p.tmX8, bars + rslot, nxtCh * BK, m0);
-        tma_load_2d(sX + rslot * XB + HBM * BK, &p.tmX8, bars + rslot, nxtCh * BK, m0 + HBM);
+        if constexpr (BM <= 192) {
+          tma_load_2d(sX + rslot * XB, &p.tmX8, bars + rslot, nxtCh * BK, m0);
+        } else {
+          tma_load_2d(sX + rslot * XB, &p.tmX8, bars + rslot, nxtCh * BK, m0);
+          tma_load_2d(sX + rslot * XB + HBM * BK, &p.tmX8, bars + rslot, nxtCh * BK, m0 + HBM);
+        }
       }
     }
   }
@@ -1734,11 +1748,11 @@ inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* 
   QkvHybridP p{};
   makeMap2D(&p.tmW16, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16KM, 768, 1536, 768 * 2, 64, 192,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-  makeMap2D(&p.tmX16, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x16, 768, M, 768 * 2, 64, BM_QK / 2,
+  makeMap2D(&p.tmX16, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x16, 768, M, 768 * 2, 64, BM_QK,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmW8, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, 768, nVg, 768, 128, 192,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-  makeMap2D(&p.tmX8, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, 768, M, 768, 128, BM_VG / 2,
+  makeMap2D(&p.tmX8, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, 768, M, 768, 128, BM_VG <= 192 ? BM_VG : (BM_VG / 2),
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, NQ, M, (size_t)NQ * 2, 64, 64);
   if constexpr (BM_QK == 168)
@@ -1800,8 +1814,8 @@ inline void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, f
   else if (M <= 768)  launchFp8Ct<96, 9, false>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 1024) launchFp8Ct<128, 8, false>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 1368 && fp8Exact114()) {
-    if (pdlCt8) launchFp8Ct<152, 6, true>(x8, w8, out, M, 768, 1536, alpha);
-    else        launchFp8Ct<152, 6, false>(x8, w8, out, M, 768, 1536, alpha);
+    if (pdlCt8) launchFp8Ct<152, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+    else        launchFp8Ct<152, 6, false, 1536>(x8, w8, out, M, 768, 1536, alpha);
   } else if (M <= 1536) {
     if (pdlCt8) launchFp8Ct<192, 6, true>(x8, w8, out, M, 768, 1536, alpha);
     else        launchFp8Ct<192, 6, false>(x8, w8, out, M, 768, 1536, alpha);

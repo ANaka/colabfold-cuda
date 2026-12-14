@@ -749,6 +749,13 @@ TR90_DEVI void pf3(const CUtensorMap* m, int c0, int c1, int c2) {
 #ifndef MOT_PF
 #define MOT_PF 1
 #endif
+#ifndef MOT_BANK
+#define MOT_BANK 2
+#endif
+// (MOT_BANK 2: the A tile's row r at row P(r), row bits 0 and 2 exchanged - self-inverse, keeps +8 - so the products'
+// fragment row g is logical row P(g), and the residual's half-warp g = 0..3 lands on rows 0, 4, 2, 6: eight distinct chunks
+// with nb as it was, no selects)
+TR90_DEVI uint32_t motP(uint32_t r) { return MOT_BANK == 2 ? ((r & ~5u) | ((r & 1u) << 2) | ((r & 4u) >> 2)) : r; }
 template <int NW>
 __global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_constant__ MotP p) {
 #if LF_TR90
@@ -820,7 +827,9 @@ __global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_const
     // oh sigmoid(gate) -> the A tile (rounded f16, as fromHeadsOutK)
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
-      const int it = wt + 128 * u, row = it >> 3, h = it & 7;
+      // (MOT_BANK: a quarter-warp's eight lanes on eight rows of one head - 128 contiguous bytes of oh, eight distinct
+      // swizzled chunks of gate and A; one row's eight heads, 1024 bytes apart, were an 8-way conflict on oh)
+      const int it = wt + 128 * u, row = MOT_BANK ? (it & 63) : (it >> 3), h = MOT_BANK ? (it >> 6) : (it & 7);
       const uint4 ov = *reinterpret_cast<const uint4*>(sOh + h * 1024 + row * 16);
       const uint4 gv = *reinterpret_cast<const uint4*>(sGt + swz((uint32_t)row, (uint32_t)(h * 16)));
       const half2* o2 = reinterpret_cast<const half2*>(&ov);
@@ -831,7 +840,7 @@ __global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_const
         const float2 of = __half22float2(o2[e]), gf = __half22float2(g2[e]);
         r2[e] = __floats2half2_rn(of.x * sigmH(gf.x), of.y * sigmH(gf.y));
       }
-      *reinterpret_cast<uint4*>(sX + swz((uint32_t)row, (uint32_t)(h * 16))) = rv;
+      *reinterpret_cast<uint4*>(sX + swz(motP((uint32_t)row), (uint32_t)(h * 16))) = rv;
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
@@ -846,12 +855,16 @@ __global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_const
       fenceF(o);
 #pragma unroll
       for (int nb = 0; nb < 8; ++nb) {
-        const uint32_t trow = 16 * wiw + g;
-        float2* r0 = reinterpret_cast<float2*>(sM + (nb >> 2) * 8192 + swz(trow, (uint32_t)((nb & 3) * 32 + 8 * q)));
+        const bool od = MOT_BANK == 1 && (g & 1);
+        const int nx = od ? (nb ^ 2) : nb;
+        const uint32_t trow = 16 * wiw + motP((uint32_t)g);
+        float2* r0 = reinterpret_cast<float2*>(sM + (nx >> 2) * 8192 + swz(trow, (uint32_t)((nx & 3) * 32 + 8 * q)));
         float2* r1 = r0 + 8 * 128 / 8;
         const float2 x0 = *r0, x1 = *r1;
-        *r0 = make_float2(x0.x + o[4 * nb],     x0.y + o[4 * nb + 1]);
-        *r1 = make_float2(x1.x + o[4 * nb + 2], x1.y + o[4 * nb + 3]);
+        const float v0 = od ? o[4 * (nb ^ 2)] : o[4 * nb], v1 = od ? o[4 * (nb ^ 2) + 1] : o[4 * nb + 1];
+        const float v2 = od ? o[4 * (nb ^ 2) + 2] : o[4 * nb + 2], v3 = od ? o[4 * (nb ^ 2) + 3] : o[4 * nb + 3];
+        *r0 = make_float2(x0.x + v0, x0.y + v1);
+        *r1 = make_float2(x1.x + v2, x1.y + v3);
       }
     }
     barSync(1 + cw);
@@ -865,8 +878,10 @@ __global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_const
       for (int u = 0; u < 4; ++u) {
         const uint32_t trow = 16 * wiw + 4 * u + r4;
         const uint32_t sl = (uint32_t)(l8 >> 2), cb = (uint32_t)((l8 & 3) * 32);
-        const float4 a0 = *reinterpret_cast<const float4*>(sM + sl * 8192 + swz(trow, cb));
-        const float4 a1 = *reinterpret_cast<const float4*>(sM + sl * 8192 + swz(trow, cb + 16u));
+        const bool sw = MOT_BANK && sl;
+        const float4 x0 = *reinterpret_cast<const float4*>(sM + sl * 8192 + swz(trow, sw ? cb + 16u : cb));
+        const float4 x1 = *reinterpret_cast<const float4*>(sM + sl * 8192 + swz(trow, sw ? cb : cb + 16u));
+        const float4 a0 = sw ? x1 : x0, a1 = sw ? x0 : x1;
         const float v[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
         float s = 0.f;
 #pragma unroll
@@ -885,7 +900,7 @@ __global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_const
         hq.y = packH(fmaf((v[2] - mean) * r, gm0.z, bt0.z), fmaf((v[3] - mean) * r, gm0.w, bt0.w));
         hq.z = packH(fmaf((v[4] - mean) * r, gm1.x, bt1.x), fmaf((v[5] - mean) * r, gm1.y, bt1.y));
         hq.w = packH(fmaf((v[6] - mean) * r, gm1.z, bt1.z), fmaf((v[7] - mean) * r, gm1.w, bt1.w));
-        *reinterpret_cast<uint4*>(sX + swz(trow, (uint32_t)(l8 * 16))) = hq;
+        *reinterpret_cast<uint4*>(sX + swz(motP(trow), (uint32_t)(l8 * 16))) = hq;
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -932,12 +947,16 @@ __global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_const
     fenceF(out);
 #pragma unroll
     for (int nb = 0; nb < 8; ++nb) {
-      const uint32_t trow = 16 * wiw + g;
-      float2* r0 = reinterpret_cast<float2*>(sM + (nb >> 2) * 8192 + swz(trow, (uint32_t)((nb & 3) * 32 + 8 * q)));
+      const bool od = MOT_BANK == 1 && (g & 1);
+      const int nx = od ? (nb ^ 2) : nb;
+      const uint32_t trow = 16 * wiw + motP((uint32_t)g);
+      float2* r0 = reinterpret_cast<float2*>(sM + (nx >> 2) * 8192 + swz(trow, (uint32_t)((nx & 3) * 32 + 8 * q)));
       float2* r1 = r0 + 8 * 128 / 8;
       const float2 x0 = *r0, x1 = *r1;
-      *r0 = make_float2(x0.x + out[4 * nb],     x0.y + out[4 * nb + 1]);
-      *r1 = make_float2(x1.x + out[4 * nb + 2], x1.y + out[4 * nb + 3]);
+      const float v0 = od ? out[4 * (nb ^ 2)] : out[4 * nb], v1 = od ? out[4 * (nb ^ 2) + 1] : out[4 * nb + 1];
+      const float v2 = od ? out[4 * (nb ^ 2) + 2] : out[4 * nb + 2], v3 = od ? out[4 * (nb ^ 2) + 3] : out[4 * nb + 3];
+      *r0 = make_float2(x0.x + v0, x0.y + v1);
+      *r1 = make_float2(x1.x + v2, x1.y + v3);
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);

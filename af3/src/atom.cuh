@@ -621,7 +621,7 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   // so both cp.async writes and ldmatrix reads are conflict-free), then Q and S's starting value while they land
 #pragma unroll
   for (int i = 0; i < KEYS / 16; ++i) {
-    const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ ((key & 3) * 8);
+    const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ (((key >> 1) & 3) * 8);
     const bool live = kIdx[i] >= 0;
     const half* src = kvAtomAll + (live ? (size_t)kIdx[i] + sampOff : 0) * W2 + h * D + c;
     cpAsync16(Ks + key * LD + cs, src, live);
@@ -648,14 +648,14 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   float sv[KEYS / 8][4];
   float m0 = -1e30f, m1 = -1e30f;
   uint32_t kb[2][4];
-  ldsm4(kb[0], Ks + (lane & 7) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+  ldsm4(kb[0], Ks + (lane & 7) * LD + ((lane >> 3) ^ ((lane >> 1) & 3)) * 8);
 #pragma unroll
   for (int nt = 0; nt < KEYS / 8; ++nt) {
     const int cur = nt & 1;
     sv[nt][0] = b4.x; sv[nt][1] = b4.y;
     sv[nt][2] = b4.z; sv[nt][3] = b4.w;
     if (nt + 1 < KEYS / 8) {
-      ldsm4(kb[cur ^ 1], Ks + ((nt + 1) * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+      ldsm4(kb[cur ^ 1], Ks + ((nt + 1) * 8 + (lane & 7)) * LD + ((lane >> 3) ^ ((lane >> 1) & 3)) * 8);
       b4 = __ldg(pl4 + (nt + 1) * 32);
     }
     mma16816(sv[nt], qa[0], kb[cur][0], kb[cur][1]);
@@ -691,14 +691,14 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
   float o[D / 8][4] = {};
   uint32_t vb0[2][4], vb1[2][4];
-  ldsm4t(vb0[0], Vs + (((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
-  ldsm4t(vb1[0], Vs + (((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+  ldsm4t(vb0[0], Vs + (((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ ((lane >> 1) & 3)) * 8);
+  ldsm4t(vb1[0], Vs + (((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ ((lane >> 1) & 3)) * 8);
 #pragma unroll
   for (int t = 0; t < KEYS / 16; ++t) {
     const int cur = t & 1;
     if (t + 1 < KEYS / 16) {
-      ldsm4t(vb0[cur ^ 1], Vs + ((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
-      ldsm4t(vb1[cur ^ 1], Vs + ((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      ldsm4t(vb0[cur ^ 1], Vs + ((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ ((lane >> 1) & 3)) * 8);
+      ldsm4t(vb1[cur ^ 1], Vs + ((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ ((lane >> 1) & 3)) * 8);
     }
     const uint32_t* pa = reinterpret_cast<const uint32_t*>(sv[t]);
     mma16816(o[0], pa, vb0[cur][0], vb0[cur][1]);
@@ -775,7 +775,7 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
   const size_t sampOff = (size_t)sample * q1;
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
-    const int lkey = i * 16 + (threadIdx.x >> 2), cs = c ^ ((lkey & 3) * 8);
+    const int lkey = i * 16 + (threadIdx.x >> 2), cs = c ^ (((lkey >> 1) & 3) * 8);
     const bool live = kIdx0[i] >= 0;
     const half* src = kvAtomAll + (live ? (size_t)kIdx0[i] + sampOff : 0) * W2 + h * D + c;
     cpAsync16(Ks[0] + lkey * LD + cs, src, live);
@@ -784,7 +784,7 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
   cpCommit();
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
-    const int lkey = i * 16 + (threadIdx.x >> 2), cs = c ^ ((lkey & 3) * 8);
+    const int lkey = i * 16 + (threadIdx.x >> 2), cs = c ^ (((lkey >> 1) & 3) * 8);
     const bool live = kIdx0[2 + i] >= 0;
     const half* src = kvAtomAll + (live ? (size_t)kIdx0[2 + i] + sampOff : 0) * W2 + h * D + c;
     cpAsync16(Ks[1] + lkey * LD + cs, src, live);
@@ -796,7 +796,7 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int lkey = i * 16 + (threadIdx.x >> 2);
-      const int key = qtr * QK + lkey, cs = c ^ ((lkey & 3) * 8);
+      const int key = qtr * QK + lkey, cs = c ^ (((lkey >> 1) & 3) * 8);
       const size_t gk = (size_t)ss * KEYS + key;
       const bool live = __ldg(q2kMask + gk) != 0.f;
       const int k = live ? __ldg(q2kIdx + gk) : 0;
@@ -836,7 +836,7 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
     uint32_t kb[4];
 #pragma unroll
     for (int nt = 0; nt < QK / 8; ++nt) {
-      ldsm4(kb, Ks[slot] + (nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+      ldsm4(kb, Ks[slot] + (nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ ((lane >> 1) & 3)) * 8);
       sv[nt][0] = b4.x; sv[nt][1] = b4.y; sv[nt][2] = b4.z; sv[nt][3] = b4.w;
       const int gnt = qtr * (QK / 8) + nt + 1;
       if (gnt < KEYS / 8) { b4 = __ldg(pl4 + gnt * 32); }
@@ -878,10 +878,10 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
 #pragma unroll
     for (int t = 0; t < QK / 16; ++t) {
       const uint32_t* pa = reinterpret_cast<const uint32_t*>(sv[t]);
-      ldsm4t(vb, Vs[slot] + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
+      ldsm4t(vb, Vs[slot] + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ ((lane >> 1) & 3)) * 8);
       mma16816(o[0], pa, vb[0], vb[1]);
       mma16816(o[1], pa, vb[2], vb[3]);
-      ldsm4t(vb, Vs[slot] + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      ldsm4t(vb, Vs[slot] + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ ((lane >> 1) & 3)) * 8);
       mma16816(o[2], pa, vb[0], vb[1]);
       mma16816(o[3], pa, vb[2], vb[3]);
     }
@@ -959,7 +959,7 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   const size_t sampOff = (size_t)sample * q1;
 #pragma unroll
   for (int i = 0; i < HALF_K / 16; ++i) {
-    const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ ((key & 3) * 8);
+    const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ (((key >> 1) & 3) * 8);
     const bool live = kIdx[i] >= 0;
     const half* src = kvAtomAll + (live ? (size_t)kIdx[i] + sampOff : 0) * W2 + h * D + c;
     cpAsync16(Ks + key * LD + cs, src, live);
@@ -968,7 +968,7 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   cpCommit();
 #pragma unroll
   for (int i = HALF_K / 16; i < KEYS / 16; ++i) {
-    const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ ((key & 3) * 8);
+    const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ (((key >> 1) & 3) * 8);
     const bool live = kIdx[i] >= 0;
     const half* src = kvAtomAll + (live ? (size_t)kIdx[i] + sampOff : 0) * W2 + h * D + c;
     cpAsync16(Ks + key * LD + cs, src, live);
@@ -1005,7 +1005,7 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
     uint32_t kb[4];
 #pragma unroll
     for (int nt = 0; nt < HALF_K / 8; ++nt) {
-      ldsm4(kb, Ks + (nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+      ldsm4(kb, Ks + (nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ ((lane >> 1) & 3)) * 8);
       const float2 f0 = __half22float2(toH2(b2.x)), f1 = __half22float2(toH2(b2.y));
       sv[nt][0] = f0.x; sv[nt][1] = f0.y; sv[nt][2] = f1.x; sv[nt][3] = f1.y;
       b2 = __ldg(pl2 + (nt + 1) * 32);
@@ -1027,8 +1027,8 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
       const float2 f0 = __half22float2(__hadd2(toH2(pa[0]), toH2(pa[2])));
       const float2 f1 = __half22float2(__hadd2(toH2(pa[1]), toH2(pa[3])));
       l0 += f0.x + f0.y; l1 += f1.x + f1.y;
-      ldsm4t(vb0, Vs + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
-      ldsm4t(vb1, Vs + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      ldsm4t(vb0, Vs + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ ((lane >> 1) & 3)) * 8);
+      ldsm4t(vb1, Vs + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ ((lane >> 1) & 3)) * 8);
       mma16816(o[0], pa, vb0[0], vb0[1]);
       mma16816(o[1], pa, vb0[2], vb0[3]);
       mma16816(o[2], pa, vb1[0], vb1[1]);
@@ -1043,7 +1043,7 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
     uint32_t kb[4];
 #pragma unroll
     for (int nt = 0; nt < HALF_K / 8; ++nt) {
-      ldsm4(kb, Ks + (HALF_K + nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+      ldsm4(kb, Ks + (HALF_K + nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ ((lane >> 1) & 3)) * 8);
       const float2 f0 = __half22float2(toH2(b2.x)), f1 = __half22float2(toH2(b2.y));
       sv[nt][0] = f0.x; sv[nt][1] = f0.y; sv[nt][2] = f1.x; sv[nt][3] = f1.y;
       if (nt + 1 < HALF_K / 8) { b2 = __ldg(pl2 + (HALF_K / 8 + nt + 1) * 32); }
@@ -1073,8 +1073,8 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
       const float2 f0 = __half22float2(__hadd2(toH2(pa[0]), toH2(pa[2])));
       const float2 f1 = __half22float2(__hadd2(toH2(pa[1]), toH2(pa[3])));
       l0 += f0.x + f0.y; l1 += f1.x + f1.y;
-      ldsm4t(vb0, Vs + (HALF_K + t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
-      ldsm4t(vb1, Vs + (HALF_K + t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      ldsm4t(vb0, Vs + (HALF_K + t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ ((lane >> 1) & 3)) * 8);
+      ldsm4t(vb1, Vs + (HALF_K + t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ ((lane >> 1) & 3)) * 8);
       mma16816(o[0], pa, vb0[0], vb0[1]);
       mma16816(o[1], pa, vb0[2], vb0[3]);
       mma16816(o[2], pa, vb1[0], vb1[1]);
@@ -1146,7 +1146,7 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
   const size_t sampOff = (size_t)sample * q1;
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
-    const int lkey = i * 16 + (threadIdx.x >> 2), cs = c ^ ((lkey & 3) * 8);
+    const int lkey = i * 16 + (threadIdx.x >> 2), cs = c ^ (((lkey >> 1) & 3) * 8);
     const bool live = kIdx0[i] >= 0;
     const half* src = kvAtomAll + (live ? (size_t)kIdx0[i] + sampOff : 0) * W2 + h * D + c;
     cpAsync16(Ks[0] + lkey * LD + cs, src, live);
@@ -1155,7 +1155,7 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
   cpCommit();
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
-    const int lkey = i * 16 + (threadIdx.x >> 2), cs = c ^ ((lkey & 3) * 8);
+    const int lkey = i * 16 + (threadIdx.x >> 2), cs = c ^ (((lkey >> 1) & 3) * 8);
     const bool live = kIdx0[2 + i] >= 0;
     const half* src = kvAtomAll + (live ? (size_t)kIdx0[2 + i] + sampOff : 0) * W2 + h * D + c;
     cpAsync16(Ks[1] + lkey * LD + cs, src, live);
@@ -1166,7 +1166,7 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int lkey = i * 16 + (threadIdx.x >> 2);
-      const int key = qtr * QK + lkey, cs = c ^ ((lkey & 3) * 8);
+      const int key = qtr * QK + lkey, cs = c ^ (((lkey >> 1) & 3) * 8);
       const size_t gk = (size_t)ss * KEYS + key;
       const bool live = __ldg(q2kMask + gk) != 0.f;
       const int k = live ? __ldg(q2kIdx + gk) : 0;
@@ -1209,7 +1209,7 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
     uint32_t kb[4];
 #pragma unroll
     for (int nt = 0; nt < QK / 8; ++nt) {
-      ldsm4(kb, Ks[slot] + (nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+      ldsm4(kb, Ks[slot] + (nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ ((lane >> 1) & 3)) * 8);
       const float2 f0 = __half22float2(toH2(b2.x)), f1 = __half22float2(toH2(b2.y));
       sv[nt][0] = f0.x; sv[nt][1] = f0.y; sv[nt][2] = f1.x; sv[nt][3] = f1.y;
       const int gnt = qtr * (QK / 8) + nt + 1;
@@ -1245,10 +1245,10 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
       const float2 f0 = __half22float2(__hadd2(toH2(pa[0]), toH2(pa[2])));
       const float2 f1 = __half22float2(__hadd2(toH2(pa[1]), toH2(pa[3])));
       l0 += f0.x + f0.y; l1 += f1.x + f1.y;
-      ldsm4t(vb, Vs[slot] + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
+      ldsm4t(vb, Vs[slot] + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ ((lane >> 1) & 3)) * 8);
       mma16816(o[0], pa, vb[0], vb[1]);
       mma16816(o[1], pa, vb[2], vb[3]);
-      ldsm4t(vb, Vs[slot] + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      ldsm4t(vb, Vs[slot] + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ ((lane >> 1) & 3)) * 8);
       mma16816(o[2], pa, vb[0], vb[1]);
       mma16816(o[3], pa, vb[2], vb[3]);
     }

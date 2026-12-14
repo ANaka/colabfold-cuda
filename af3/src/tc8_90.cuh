@@ -55,6 +55,29 @@ TC8_DEVI void mma1(float (&d)[72], uint64_t da, uint64_t db) {
     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63]), "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71])
     : "l"(da), "l"(db));
 }
+template <int SD>
+TC8_DEVI void mma176(float (&d)[88], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n176k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,"
+    "%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75,%76,%77,%78,%79,"
+    "%80,%81,%82,%83,%84,%85,%86,%87}, %88, %89, %90, 1, 1;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),
+      "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),
+      "+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67]),"+f"(d[68]),"+f"(d[69]),"+f"(d[70]),"+f"(d[71]),
+      "+f"(d[72]),"+f"(d[73]),"+f"(d[74]),"+f"(d[75]),"+f"(d[76]),"+f"(d[77]),"+f"(d[78]),"+f"(d[79]),
+      "+f"(d[80]),"+f"(d[81]),"+f"(d[82]),"+f"(d[83]),"+f"(d[84]),"+f"(d[85]),"+f"(d[86]),"+f"(d[87])
+    : "l"(da), "l"(db), "n"(SD));
+}
 #endif
 
 __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Params p) {
@@ -145,12 +168,205 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
 #endif
 }
 
+// Wave-balanced split-tail resident-B Hopper e4m3 triangle contraction for np in (384, 528]:
+// BN=176 (3 x 176 = 528), BM=192 (3 consumer WGs + 1 producer WG = 512 thr, setmaxnreg 40/152, REG:128 STACK:0),
+// B[kt] combined onto aFull[slot] on rb==rb0 so WGMMA starts after chunk 0 (46 KB), ZeroY direct STG.128/STG.64 BF16,
+// fullItems = ((3*C)/sms)*sms run rb=0..2 (0 idle SMs in main waves) while remainder splits 3-way into 1-rb CTAs, PDL both sides.
+struct Params528 {
+  CUtensorMap ma128, ma32, mb128, mb32;
+  __nv_bfloat16* out;
+  int np, ldC, fullItems;
+  size_t csC;
+  float alpha;
+};
+constexpr int BN528 = 176, BM528 = 192, ST528 = 4;
+constexpr int BT128_5 = BN528 * 128, BT32_5 = BN528 * 32, B_ALL5 = 4 * BT128_5 + BT32_5;
+constexpr int AT128_5 = BM528 * 128, AT32_5 = BM528 * 32;
+constexpr int SMEM528 = B_ALL5 + ST528 * AT128_5 + 16 * 8 + 1024;
+static_assert(SMEM528 <= 232448, "tc8::contract528K shared memory");
+
+template <bool K5>
+__global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ Params528 p) {
+#if LF_TC8
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
+  uint8_t* sB = smem;
+  uint8_t* sA = sB + B_ALL5;
+  uint64_t* aFull = reinterpret_cast<uint64_t*>(sA + ST528 * AT128_5);
+  uint64_t* aEmpty = aFull + ST528;
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const int bid = (int)blockIdx.x;
+  int item, rb0, rbEnd;
+  if (bid < p.fullItems) {
+    item = bid; rb0 = 0; rbEnd = 3;
+  } else {
+    const int sid = bid - p.fullItems;
+    item = p.fullItems + sid / 3;
+    rb0 = sid % 3; rbEnd = rb0 + 1;
+  }
+  const int c = item / 3, nb = item - c * 3;
+  const int n0 = nb * BN528;
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST528; ++s) { barInit(aFull + s, 1); barInit(aEmpty + s, 3); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
+
+  constexpr int NKT = K5 ? 5 : 4;
+  if (wg == 3) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+    if (tid == 384) {
+      int seq = 0;
+      for (int rb = rb0; rb < rbEnd; ++rb) {
+        const bool firstRb = (rb == rb0);
+#pragma unroll
+        for (int kt = 0; kt < NKT; ++kt, ++seq) {
+          const int slot = seq & 3;
+          if (seq >= ST528) { barWait(aEmpty + slot, ((seq - ST528) >> 2) & 1); }
+          if (kt < 4) {
+            barExpect(aFull + slot, (uint32_t)(AT128_5 + (firstRb ? BT128_5 : 0)));
+            tma3(su(sA) + (uint32_t)(slot * AT128_5), &p.ma128, aFull + slot, kt * 128, rb * BM528, c);
+            if (firstRb) { tma3(su(sB) + (uint32_t)(kt * BT128_5), &p.mb128, aFull + slot, kt * 128, n0, c); }
+          } else {
+            barExpect(aFull + slot, (uint32_t)(AT32_5 + (firstRb ? BT32_5 : 0)));
+            tma3(su(sA) + (uint32_t)(slot * AT128_5), &p.ma32, aFull + slot, 512, rb * BM528, c);
+            if (firstRb) { tma3(su(sB) + (uint32_t)(4 * BT128_5), &p.mb32, aFull + slot, 512, n0, c); }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 152;\n" ::: "memory");
+  const uint32_t sA_wg = su(sA) + (uint32_t)(wg * 64 * 128);
+  const uint32_t sA_wg32 = su(sA) + (uint32_t)(wg * 64 * 32);
+  const uint32_t sB_u = su(sB);
+  const float al = p.alpha;
+  const bool wgLead = (wiw == 0 && lane == 0);
+  const bool fullN = (n0 + BN528 <= p.np);
+  __nv_bfloat16* cBase = p.out + (size_t)c * p.csC + n0;
+
+  int seq = 0;
+  for (int rb = rb0; rb < rbEnd; ++rb) {
+    float acc[88];
+#pragma unroll
+    for (int kt = 0; kt < NKT; ++kt, ++seq) {
+      const int slot = seq & 3, ph = (seq >> 2) & 1;
+      barWait(aFull + slot, ph);
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+      if (kt < 4) {
+        const uint32_t a0 = sA_wg + (uint32_t)(slot * AT128_5);
+        const uint32_t b0 = sB_u + (uint32_t)(kt * BT128_5);
+        if (kt == 0) { mma176<0>(acc, desc128(a0), desc128(b0)); }
+        else         { mma176<1>(acc, desc128(a0), desc128(b0)); }
+        mma176<1>(acc, desc128(a0 + 32), desc128(b0 + 32));
+        mma176<1>(acc, desc128(a0 + 64), desc128(b0 + 64));
+        mma176<1>(acc, desc128(a0 + 96), desc128(b0 + 96));
+      } else {
+        const uint32_t a0 = sA_wg32 + (uint32_t)(slot * AT128_5);
+        const uint32_t b0 = sB_u + (uint32_t)(4 * BT128_5);
+        mma176<1>(acc, desc32(a0), desc32(b0));
+      }
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      if (kt >= 1) {
+        asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+        if (wgLead) { barArrive(aEmpty + ((seq - 1) & 3)); }
+      }
+    }
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+    if (wgLead) { barArrive(aEmpty + ((seq - 1) & 3)); }
+    const int r0 = rb * BM528 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+    for (int gg = 0; gg < 5; ++gg) {
+      const int b = gg * 16;
+      const int cOff = gg * 32 + tig * 8;
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const int row = side ? r1 : r0, o = side ? 2 : 0;
+        const uint32_t w0 = packB(acc[b+o+0]*al,  acc[b+o+1]*al);
+        const uint32_t w1 = packB(acc[b+o+4]*al,  acc[b+o+5]*al);
+        const uint32_t w2 = packB(acc[b+o+8]*al,  acc[b+o+9]*al);
+        const uint32_t w3 = packB(acc[b+o+12]*al, acc[b+o+13]*al);
+        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
+        const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
+        const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
+        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
+        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
+        if (row < p.np && (fullN || n0 + cOff < p.np)) {
+          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
+          *reinterpret_cast<uint4*>(cBase + (size_t)row * p.ldC + cOff) = out4;
+        }
+      }
+    }
+    {
+      const int b = 80;
+      const int cOff = 160 + (tig & 1) * 8 + (tig >> 1) * 4;
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const int row = side ? r1 : r0, o = side ? 2 : 0;
+        const uint32_t w0 = packB(acc[b+o+0]*al, acc[b+o+1]*al);
+        const uint32_t w1 = packB(acc[b+o+4]*al, acc[b+o+5]*al);
+        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+        const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
+        if (row < p.np && (fullN || n0 + cOff < p.np)) {
+          *reinterpret_cast<uint2*>(cBase + (size_t)row * p.ldC + cOff) = make_uint2(p0, p1);
+        }
+      }
+    }
+  }
+#endif
+}
+
+inline CUtensorMap map3L256(const void* ptr, int np, int ldA, size_t csA, int C,
+                            uint32_t boxC, uint32_t boxR, CUtensorMapSwizzle sw) {
+  return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ptr,
+                    { (uint64_t)np, (uint64_t)np, (uint64_t)C },
+                    { (uint64_t)ldA, (uint64_t)csA },
+                    { boxC, boxR, 1u }, sw);
+}
+
 inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                      const void* a, const void* b, __nv_bfloat16* p) {
   static const int env = getenv("AF3_TC8") ? atoi(getenv("AF3_TC8")) : 1;
+  static const int env528 = getenv("AF3_TC8_528") ? atoi(getenv("AF3_TC8_528")) : 1;
   static const bool hopper = hopperKernels();
-  if (!env || !hopper || np > NPMAX || np < 160 || (np & 15) || (ldA & 15) || (ldC & 7) || (csA & 15) || (csC & 7) || ldA < np || ldC < np) return false;
+  if (!env || !hopper || (np & 15) || (ldA & 15) || (ldC & 7) || (csA & 15) || (csC & 7) || ldA < np || ldC < np) return false;
   if (env == 3 && C > 128) return false;
+  if (np > NPMAX) {
+    if (!env528 || np <= 384 || np > 528 || (((uintptr_t)p & 15) != 0)) return false;
+    static const int sms = [] {
+      int dev = 0, s = 114;
+      CK(cudaGetDevice(&dev));
+      CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev));
+      return s;
+    }();
+    Params528 pr{};
+    pr.ma128 = map3L256(a, np, ldA, csA, C, 128u, (uint32_t)BM528, CU_TENSOR_MAP_SWIZZLE_128B);
+    pr.ma32  = map3L256(a, np, ldA, csA, C, 32u,  (uint32_t)BM528, CU_TENSOR_MAP_SWIZZLE_32B);
+    pr.mb128 = map3L256(b, np, ldA, csA, C, 128u, (uint32_t)BN528, CU_TENSOR_MAP_SWIZZLE_128B);
+    pr.mb32  = map3L256(b, np, ldA, csA, C, 32u,  (uint32_t)BN528, CU_TENSOR_MAP_SWIZZLE_32B);
+    pr.out = p; pr.np = np; pr.ldC = ldC; pr.csC = csC; pr.alpha = alpha;
+    const int totalItems = C * 3;
+    pr.fullItems = (totalItems / sms) * sms;
+    const unsigned grid = (unsigned)(pr.fullItems + (totalItems - pr.fullItems) * 3);
+    static LF_TLS bool attr5 = false;
+    if (!attr5) {
+      smemAttrNamed(contract528K<true>,  (size_t)SMEM528, "tc8::contract528K<true>");
+      smemAttrNamed(contract528K<false>, (size_t)SMEM528, "tc8::contract528K<false>");
+      attr5 = true;
+    }
+    auto k = (np > 512) ? contract528K<true> : contract528K<false>;
+    if (env == 2 || env528 == 2) k<<<grid, 512, (size_t)SMEM528, STREAM>>>(pr);
+    else pdlLaunch(k, dim3(grid), dim3(512), (size_t)SMEM528, pr);
+    return true;
+  }
+  if (np < 160) return false;
   Params pr;
   const std::array<uint64_t, 3> dims = { (uint64_t)np, (uint64_t)np, (uint64_t)C };
   const std::array<uint64_t, 2> strA = { (uint64_t)ldA, (uint64_t)csA };
