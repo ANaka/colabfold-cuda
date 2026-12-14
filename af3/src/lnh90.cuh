@@ -144,12 +144,15 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
 }
 
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, enough rows to fill the persistent blocks
-inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias) {
+// outStride: per-head float stride in `out` (0 -> rows); only needs to be a multiple of 4 floats (16 B TMA stride alignment).
+inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias, size_t outStride) {
   static const bool hopper = hopperKernels();
-  if (!hopper || !pair16 || rows < (size_t)h90Min() * h90Min() || rows % 16 || (rows >> 31)) return false;
+  static const bool on = !(getenv("AF3_LNH90") && !atoi(getenv("AF3_LNH90")));
+  const size_t stride = outStride ? outStride : rows;
+  if (!on || !hopper || !pair16 || rows < (size_t)h90Min() * h90Min() || (stride & 3) || (rows >> 31)) return false;
   Params p;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT32, out, { rows, (uint64_t)N, 1 }, { rows * 4, rows * N * 4 }, { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT32, out, { rows, (uint64_t)N, 1 }, { stride * 4, stride * N * 4 }, { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W, C, N), { (uint64_t)C, (uint64_t)N, 1 }, { (uint64_t)C * 2, (uint64_t)N * C * 2 },
                     { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = scale; p.beta = offset; p.rowBias = rowBias; p.rows = (long long)rows; p.tiles = (int)((rows + 63) / 64);
@@ -158,5 +161,8 @@ inline bool run(bool pair16, const float* x, const float* scale, const float* of
   if (!attr) { smemAttrNamed(lnh90K, (size_t)SMEM, "lnh90::lnh90K"); attr = true; }
   lnh90K<<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SMEM, STREAM>>>(p);
   return true;
+}
+inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias) {
+  return run(pair16, x, scale, offset, W, out, rows, rowBias, 0);
 }
 }  // namespace lnh90

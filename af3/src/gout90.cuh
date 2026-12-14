@@ -589,7 +589,6 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
   const bool elect = wiw == 0 && lane == 0;
 
   barWait(wRes, 0);
-  uint32_t w = 0;
   GT_CLK_DECL;
   for (int it = 0; it < nIter; ++it) {
     GT_CLK_START;
@@ -737,6 +736,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     fenceF(acc);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+    uint32_t w = (uint32_t)(it * (E8 ? (NHC / 2) : NHC) * PER);
     if constexpr (E8) {
       static_assert(!RELU, "the e4m3 transition is the SwiGLU form's");
       // Two hidden slices a step (128 wide): W1's halves are m64n128k32 chains off the LayerNormed pair's e4m3 registers,
@@ -834,7 +834,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         for (int s = 0; s < 4; ++s) fenceR4(hf[s]);
       }
     } else {
-#pragma unroll 1
+      // Four hidden slices consume twelve weight tiles, exactly three
+      // turns of the ring. Each unrolled step has a fixed slot (H100A 7615d8e).
+#pragma unroll 4
       for (int j = 0; j < NHC; ++j, w += 3) {
         const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT, s3 = (w + 2) % L::NSLOT;
         barWait(wFull + s1, (w / L::NSLOT) & 1);

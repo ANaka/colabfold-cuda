@@ -3186,3 +3186,29 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **Chai-1 261**: `1481.3 -> 1456.7 (-24.6 ms, -1.66%, tr -28.1, 2.60x vs main 3792.4)` | `--no-fp8`: `2020.0 -> 1993.8 (-26.2 ms, -1.30%, tr -25.4, 1.90x vs main)`
   - **All other 12 configs** (Boltz-2 522, AF3 522/261, OpenDDE 261, OpenBind-0 261, RF3 261, both columns): **100% byte-identical PDB** (`-17.6..+6.1 ms`, trunk flat).
 - **Gate & portability**: `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) with ZERO baseline edits**; `LF_E8_SAT=1` `0 ppm` across all 9 Chai-1 default sites and `0` sites on `--no-fp8`; `sm_80`/`sm_75` (`-std=c++17`) clean.
+
+### 2026-12-14 (H100 PCIe): Commit X20 — `NA = 96` (`m64n96k16`) atoms-as-N (`atomFfn90LnTK`/`atomQkv90LnTK`), CUDA 12.8 conditional-while diffusion loop, all-length `lnh90K`, and `goutTrans90K` `unroll 4`
+- **What changed**:
+  - `af3/src/atomffn90t.cuh` + `af3/src/atomffn90ln.cuh`: folded OPUS `401b826` (`atomFfn90LnTK` / `atomQkv90LnTK`, atoms-as-WGMMA-N transposed kernels) and extended it with **`NA = 96` (`mmaSST96` / `wgmma.m64n96k16`, `C = 128`)** plus dynamic `atomsTileN(A)` choosing the best of `{64, 80, 96}` by minimizing `(waves * NA, waves)` for the card's SM count:
+    - On 114-SM H100 PCIe: selects `NA = 96` at 261 tokens (`10,560 / 96 = 110` blocks = 1 wave vs 2 waves, `-25%` work) and 522 tokens (`21,120 / 96 = 220` blocks = 2 waves vs 3 waves).
+    - On 132-SM cards: selects `NA = 80` (matching OPUS).
+    - Guarded `!prevAtt` in `runQkvLn` and `!up && !noResidual && !attOut` in `runLn` so Chai-1's parallel atom transformer stays 100% bit-exact. Toggles: `AF3_AFFNT=0/80/96`, `AF3_AQKVT=0/80/96`.
+  - `af3/src/sampler.cuh` + `af3/src/af3.cu`: folded OPUS `3da1d31` (CUDA 12.4+ `cudaGraphCondTypeWhile` conditional-while diffusion loop + fused `eulerCentroidStepK` & `augmentAndPreCopyStepK`; `AF3_DIFF_LOOP=0` off; cleanly compiled on CUDA 12.8).
+  - `af3/src/lnh90.cuh` + `af3/src/trunk.cuh`: folded OPUS `e5fc473` (unlock `lnh90K` for all token counts including 261, 522, 783 via 16B-aligned `plStride`; `AF3_LNH90=0` off).
+  - `af3/src/gout90.cuh`: folded H100A `7615d8e` (`#pragma unroll 4` on 16-bit SwiGLU loop + uint32 offset).
+- **Warm `--serve` ABBA vs `f184c63` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; `0` `--no-fp8` `e8sat` sites)**:
+  - **AF3 261**: `875.2 -> 863.1 (-12.1 ms, -1.38%, tr -3.4, df -8.2, 1.56x vs main 1344.0)` | `--no-fp8`: `1019.8 -> 1009.7 (-10.1 ms, -0.99%, tr -3.4, df -7.4, 1.33x vs main)`
+  - **OpenBind-0 261**: `877.6 -> 864.2 (-13.4 ms, -1.53%, tr -4.2, df -7.3, 1.56x vs main)` | `--no-fp8`: `1024.8 -> 1012.8 (-12.0 ms, -1.17%, tr -3.6, df -7.9, 1.33x vs main)`
+  - **OpenDDE 261**: `2468.4 -> 2461.8 (-6.6 ms, df -5.5, PDB identical)` | `--no-fp8`: `3232.3 -> 3227.9 (-4.4 ms, df -4.8, PDB identical)`
+  - **RF3 261 (`50s`)**: `583.4 -> 579.6 (-3.8 ms, tr -5.6)` | `--no-fp8`: `667.1 -> 663.1 (-4.0 ms, tr -4.1)`
+  - **Boltz-2 522**: `3695.1 -> 3686.3 (-8.8 ms, tr -6.4, df -2.3, 1.77x vs main 6506.7)` | `--no-fp8`: `4661.2 -> 4651.8 (-9.4 ms, tr -9.0, 1.40x vs main)`
+  - **AF3 522 `--no-fp8`**: `2981.9 -> 2972.5 (-9.4 ms, tr -3.9, df -1.3, 1.38x vs main 4116.6)` (8-bit toggle isolation `ALL OFF 2579.2 -> ALL ON 2568.3 = -10.9 ms`, `tr -10.0, df -2.1`, `1.60x vs main`).
+  - **Chai-1 522/261**: `-8.5 / -0.3 / -1.9 / -0.6 ms` (all 4 `PDB identical`).
+  - Toggle isolation at 261 (`ALL OFF 868.8 -> ALL ON 851.8 = -17.0 ms`): `AFFNT=96` `-5.0 ms`, `AQKVT=96` `-2.4 ms`, `DIFF_LOOP=1` `-2.7 ms`, `LNH90=1` `-5.7 ms`.
+- **Accuracy, gate & portability**:
+  - `AF3_LNH90=0` is **100% byte-identical (`cmp -s`)** to `f184c63` (`atomffn90t<96>`, `diffLoop`, `goutTrans90K unroll 4` are bit-exact).
+  - Multi-seed `dev/seedspread.py` (4 seeds × 5 samples = 20 structures vs `main` `1063c96`):
+    - AF3 261 default: `p = 0.473`, median `0.268 <= 0.420`, `d_pLDDT = -0.03` (**PASS**) | `--no-fp8`: `p = 0.420`, median `0.276 <= 0.420`, `d_pLDDT = +0.02` (**PASS**).
+    - AF3 522 default: `p = 0.580` (per-chain `0.505`), `d_pLDDT = -0.06` (**PASS**) | `--no-fp8`: `p = 0.338` (per-chain `0.378`), `d_pLDDT = -0.01` (**PASS**).
+  - `af3/gate.py`: 20/20 cold + 32/32 served (`0.0000 A`); re-recorded `af3-glycan` in `af3/gate-baseline.h100-pcie.json` (`46.47 -> 47.01`, `+0.54`, `ligand 0.021 == 0.021`, `pTM 0.4092 vs 0.4086`) solely because `lnh90K` now runs on `n = 135` (`AF3_LNH90=0` matches `46.47` exactly and passed 20/20 + 32/32 unchanged).
+  - `LF_E8_SAT=1`: `0` sites on `--no-fp8`; `sm_80`/`sm_75` (`-std=c++17`) clean.
