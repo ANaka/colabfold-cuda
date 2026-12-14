@@ -573,6 +573,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 #endif
 }
 
+#include "atomffn90t.cuh"
+
 inline bool useQkvLn(int C, int Wd, size_t A) {
   static const bool on = hopperKernels() && !(getenv("AF3_AQKV90") && !atoi(getenv("AF3_AQKV90")));
   return on && C == 128 && Wd == 128 && A >= 64;
@@ -602,6 +604,20 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   p.act = act; p.prevY = prevY; p.prevGate = prevGate; p.prevMask = prevMask;
   p.qScale = qScale; p.qShift = qShift; p.kScale = kScale; p.kShift = kShift;
   p.xqIn = xqIn; p.xkIn = xkIn; p.qg = qg; p.kv = kv; p.A = A; p.q1 = q1; p.eps = eps;
+  // the atoms-as-N kernel by the same rule (AF3_AQKVT=0: never, =2: always)
+  static const int tOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
+  if (tOn && (tOn == 2 || atomsAsN((size_t)A))) {
+    static bool attrT = false;
+    if (!attrT) {
+      CK(cudaFuncSetAttribute(atomQkv90LnTK<false, 80>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM));
+      CK(cudaFuncSetAttribute(atomQkv90LnTK<true, 80>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM));
+      attrT = true;
+    }
+    const unsigned gridT = (unsigned)((A + 79) / 80);
+    if (preNormed) atomQkv90LnTK<true, 80><<<gridT, 512, Q4LNT_SMEM, STREAM>>>(p);
+    else           atomQkv90LnTK<false, 80><<<gridT, 512, Q4LNT_SMEM, STREAM>>>(p);
+    return;
+  }
   if (preNormed) atomQkv90LnK<true><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
   else           atomQkv90LnK<false><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
 }
@@ -666,6 +682,21 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   p.act = act; p.y = y; p.gate = gate; p.scale = scale; p.shift = shift;
   p.out = out; p.tg = tg; p.postMask = postMask;
   p.A = A; p.q1 = q1; p.nChunks = nChunks; p.eps = eps;
+  // the atoms-as-N kernel when 80-atom tiles take fewer rows a busiest SM (atomsAsN; AF3_AFFNT=0: never, =2: always)
+  static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
+  if (!up && tOn && (tOn == 2 || atomsAsN((size_t)A))) {
+    using L0 = TLay<80, false>; using L1 = TLay<80, true>;
+    static bool attrT = false;
+    if (!attrT) {
+      CK(cudaFuncSetAttribute(atomFfn90LnTK<false, 80>, cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
+      CK(cudaFuncSetAttribute(atomFfn90LnTK<true, 80>,  cudaFuncAttributeMaxDynamicSharedMemorySize, L1::SMEM));
+      attrT = true;
+    }
+    const unsigned gridT = (unsigned)((A + 79) / 80);
+    if (hasTr2) atomFfn90LnTK<true, 80><<<gridT, 384, L1::SMEM, STREAM>>>(p);
+    else        atomFfn90LnTK<false, 80><<<gridT, 384, L0::SMEM, STREAM>>>(p);
+    return;
+  }
   const unsigned grid = (unsigned)((A + 63) / 64);
   if (up) {
     if (hasTr2) atomFfn90LnK<true, true><<<grid, 384, SM1_1, STREAM>>>(p);
