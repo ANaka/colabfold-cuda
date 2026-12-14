@@ -320,6 +320,7 @@ struct ParamsT {
   CUtensorMap m1e, m2e;      // (E8: W1 and W2 as e4m3, their k axes in the register fragment's order - packE8K)
   float inv1 = 0.f, inv2 = 0.f;
   bool pk = false;           // (packed f16x2 silu(a)*b in 16-bit SwiGLU path, AF3_TR_PK=0 off)
+  bool prePair = false;      // (preload sP + sW ring + Phase 1a before PDL_WAIT(), AF3_PRE_PAIR=0 off)
 };
 struct ParamsTE : ParamsT {
   CUtensorMap mxEdge, mpEdge;
@@ -483,8 +484,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     tma3(su(sWg), &p.mwg, wRes, 0, 384); tma3(su(sWg) + 16384, &p.mwg, wRes, 64, 384);
   }
   __syncthreads();
-  PDL_WAIT();
-  PDL_TRIGGER();
+  if (!p.prePair) { PDL_WAIT(); PDL_TRIGGER(); }
 
   if (wg == 0) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
@@ -531,7 +531,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
                          :: "r"(dst + sl * 8192), "l"(&p.mp), "r"(su(pFull + ps)), "r"(64 * sl), "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
         }
       }
-    } else if (warp == 1 && lane == 0) {
+    } else if (warp == 1) {
+      if (p.prePair) { PDL_WAIT(); PDL_TRIGGER(); }
+      if (lane == 0) {
       for (int it = 0; it < nIter; ++it) {
         if (it > 0) barWait(xEmpty, (it - 1) & 1);
         const int pr = first + it * stride;
@@ -554,6 +556,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           tma3(dst, &p.mx, xFull, 0, ar * p.n + b0);
           tma3(dst + 8192, &p.mx, xFull, 64, ar * p.n + b0);
         }
+      }
       }
     } else if (warp == 2 && lane == 0) {
       constexpr int NHW = E8 ? NHC / 2 : NHC;              // (E8: two hidden slices a step - 128 wide)
@@ -998,6 +1001,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = tRow; p.tiles = nTiles; p.pairs = (nTiles + 1) / 2; p.eps = 1e-5f; p.tr = tr;
     static const bool pkOn = !(getenv("AF3_TR_PK") && !atoi(getenv("AF3_TR_PK")));
     p.pk = pkOn;
+    static const bool prePairOn = !(getenv("AF3_PRE_PAIR") && !atoi(getenv("AF3_PRE_PAIR")));
+    p.prePair = prePairOn;
   };
   // The SwiGLU transition's products on e4m3 (goutTrans90K's E8) wherever the card's 8-bit forms are on; AF3_GT_E8=0 for
   // the f16 products, --no-fp8 as ever. 278 -> 221 us a call at 522 tokens; whole fold -1.1 to -2.7% on Boltz-2, AlphaFold 3,
