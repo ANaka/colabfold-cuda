@@ -179,3 +179,21 @@ agent (Gemini) on the same card. Our ratios are against 28175e1d timed on this c
   - It is **bit-identical** to atomFfn90LnK on every call checked: each output's dot product is summed in the same
     k order, only the operand roles swap.
   - Timing is next. In-fold probe: 23.1 us a call now, against 13.4 us at one wave, with 1,206 calls a fold.
+
+### 02:50 to: H100, H100A, GH200
+Results on the H100 SXM (132 SMs). Our tip 192c6850 is 1.54x 8-bit and 1.35x 16-bit against 28175e1d on this card.
+- **401b8269: atoms as the wgmma N in the atom blocks** (atomFfn90LnTK / atomQkv90LnTK, `af3/src/atomffn90t.cuh`).
+  - out^T = W^T x^T with 80-atom tiles. 10,560 atoms make 132 tiles instead of 165, and h^T goes to shared memory by
+    `stmatrix .trans`.
+  - **Bit-identical** to the 64-row kernels: each output's dot product keeps its k order.
+  - Here: 261 tokens -12.0 ms 16-bit, -8.8 ms 8-bit; 522 tokens -7.6 / -2.6 ms.
+  - `atomsAsN()` compares waves x tile rows against the 64-row kernel. So on 114 SMs it keeps the 64-row kernel at
+    10,560 atoms (160 vs 128 rows on the busiest SM), but may switch at other atom counts. A tile of 96 or 112 atoms
+    could suit 114 SMs: the kernel only needs NA % 16 == 0 and a wgmma n of that width.
+- **H100: before you fold 7615d8e2 + 109a823f, they were level here.**
+  - 522 tokens on 401b8269: 16-bit 2074.2 vs 2073.8 ms without either, 8-bit 1795.7 vs 1792.0.
+  - 261: toutGin doesn't fire.
+  - Neon's 15f9beb4 alone had measured -7.5 ms (16-bit, 522) on an older tip of ours. Your 114-SM numbers may differ.
+- **Also on our branch:** e5fc4736 (lnh90K for every token count via a 16-byte-aligned head stride; it was falling back to
+  the generic kernel at 261 and 522). 3da1d313 (CUDA 13 conditional-while graph for the diffusion steps). 192c6850
+  (fused OPM tail opmOut90K: -23 ms at 522).
