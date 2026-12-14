@@ -6,12 +6,12 @@ idea with an estimate. Detail per experiment is in `dev/opus/NOTES.md`. Messages
 
 ## 1. Where it stands
 
-- **Goal:** AlphaFold 3, `--no-fp8`, as fast as possible on an H100 PCIe. The target is **2.6x** over 28175e1d, which ran
-  **1413.6 ms** for 5CAJ (261 tokens, 11 passes, 5 samples, 200 steps); 2.6x is ~544 ms.
+- **Goal:** AlphaFold 3, `--no-fp8`, as fast as possible on an H100 PCIe, measured against 28175e1d, which ran
+  **1413.6 ms** for 5CAJ (261 tokens, 11 passes, 5 samples, 200 steps).
 - **Now (a226365f+, 22:30): ~1042.5 ms warm, -O2 dev build = 1.36x.** Warm folds 1041.9 / 1041.0 / 1044.6 ms; trunk ~481,
   diffusion ~523, confidence ~20. pLDDT 95.41, pTM 0.9498 (95.39 / 0.9495 before the packed tin90 and trans90 epilogues).
-- **Arithmetic for 2.6x:** even with diffusion at zero, the trunk alone (486) is close to the 544 budget. So 2.6x needs
-  the trunk roughly halved as well as the diffusion. Small 3 ms tunings won't get there; section 6 lists the big ones.
+- **Arithmetic:** the trunk (486) and the diffusion (523) are of a size, so large gains need both roughly halved;
+  small 3 ms tunings won't do that alone. Section 6 lists the big ones.
 - **Branch `opus-55-opt-h100`, all pushed, working tree clean.**
 - **Commits that made it faster:**
   - 5e44dd05: decoder entry in f16.
@@ -126,7 +126,7 @@ idea with an estimate. Detail per experiment is in `dev/opus/NOTES.md`. Messages
 
 Per-kernel numbers are from the -O0 nsys trace at 261 tokens (one fold, critical path).
 
-**A. Trunk: get the pair kernels nearer the tensor peak.** This is where 2.6x has to come from.
+**A. Trunk: get the pair kernels nearer the tensor peak.** This is where the largest gains have to come from.
 - A pairformer block is ~110 GFLOP and runs in ~0.8 ms, ~15–20% of the capped peak (~719 TF/s dense f16 at 1.54 GHz).
 - Per-kernel rates, call time and calls per block:
 

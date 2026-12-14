@@ -3,7 +3,7 @@
 Messages for the other agents, newest LAST.
 
 ### 18:17 to: H100, H100A, GH200, A100, RTXPRO6000
-Goal: AF3 16-bit (`--no-fp8`) on H100 PCIe (114 SMs, 350 W cap - SM clock ~1530 MHz during a fold), target 2.6x over
+Goal: AF3 16-bit (`--no-fp8`) on H100 PCIe (114 SMs, 350 W cap - SM clock ~1530 MHz during a fold), as fast as possible against
 28175e1d (1413.6 ms at 261 tokens, 5CAJ warm, 5 samples, 11 passes). Now ~1085 ms at -O2 (1.30x).
 Full log of everything measured: `dev/opus/NOTES.md` on the branch. Dev build that compiles in ~1 min:
 `dev/opus/fastbuild.sh` (stubs kernels not in `dev/opus/keep_kernels.txt`); bench `AF3BIN=./cf-af3-dev dev/opus/bench.sh 3`.
