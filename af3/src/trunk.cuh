@@ -2223,6 +2223,9 @@ void msaAttentionSharded(Trunk& t, const std::string& pre) {
 // `parallelTransition`: chai-1's MSA transition, which reads the same MSA as the weighted averaging (chai-lab's
 // msa + transition(msa) + pwa(msa); af3-any-model 7cc3165) - run in place once the whole MSA's LayerNorm is taken,
 // before any of the averaging is added
+// (msaBlock -> msaAttention: the block's MSA transition prefix where the attention's output kernel may take it too, and whether it did)
+inline LF_TLS std::string MSA_OT_PRE;
+inline LF_TLS bool MSA_OT_DONE = false;
 template <class T>
 void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelTransition = "", T* lnGiven = nullptr) {
   if (sharded(t)) {
@@ -2366,6 +2369,13 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
        CUBLAS_COMPUTE_32F, algo));
     if constexpr (std::is_same_v<T, half>) {
       if (fuseOut8) {
+        // (one chunk and the transition next: both in one kernel, the f32 rows between them kept on chip - msaBlock skips its call)
+        const std::string tp = MSA_OT_PRE;
+        if (!tp.empty() && sc == S && hasW(tp + ".transition1") &&
+            tr90::runMsaOutTrans64(oh, gate, Wh(pre + ".outputProjection"), t.msa, S, n, W(tp + ".inputLayerNormScale"),
+                                   W(tp + ".inputLayerNormOffset"), Wh(tp + ".transition1"), Wh(tp + ".transition2"))) {
+          MSA_OT_DONE = true;
+        } else
         msa8::runFromHeadsOut(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
       } else {
         msaFromHeads<T>(oh, gate, gated, sc, n, heads, d);
@@ -2455,9 +2465,13 @@ void msaBlock(Trunk& t, int k, bool last) {
   // Preserve the outer product's input and normalization path. In
   // update-first models the last outer product still reads the update.
   if (!last || updateFirst) {
+    MSA_OT_PRE = (t.Cm == 64 && !sharded(t)) ? B + ".msaTransition" : std::string(); MSA_OT_DONE = false;
     msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
+    MSA_OT_PRE.clear();
+    if (!MSA_OT_DONE)
     transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
                   t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
+    MSA_OT_DONE = false;
   }
   if (updateFirst) { outerProductMean<T>(t, B + ".outerProductMean"); stage("msa.opm"); }
   LEVER_FLOOR -= pairRoom;
