@@ -86,6 +86,10 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
     - In **8-bit FP8** `upSwiglu` (`BK=128`, only 6 chunks, HBM/TMA-latency-bound at 1979 TFLOPS FP8, and already using direct `xpose4x4_u16` `STG.64`), `CTA_SM=2` `128x128 ST=3` (`8.54 us`) beat `128x256 ST=4` (`8.71 us`) because 2 CTAs/SM hides cold-weight TMA latency better.
     - Shipping `BN=256 ST=4` on 16-bit only (`AF3_UPSW_N256=1`, bit-exact `0.000000 Å`) cut **`-7.1 ms` diffusion (`-5.9 ms` total -> `646.6 ms` med / `643.0 ms` min, `1.54x`/`1.55x`)** at 261-tok and **`-10.7 ms` diffusion (`-9.1 ms` total -> `1894.9 ms` med / `1888.3 ms` min)** at 522-tok.
 
+12. **PDL-overlapped 1-wave 2-WG `m64n256k16` QKV+G GEMM (`f16Tile256ZeroYK<4>`):**
+    - `nvjet` `tile=20` beat 4-WG transposed `f16CtK<4,128,4,1>` on QKV+G (`M=1305, K=768, N=3072`), but being a cuBLASLt kernel it had zero PDL weight preload under `gatedAddAdaLnSamplesK` and could not set `qkvEarly=true` for `tok90R2SingleK` `pairBias` preload.
+    - Moving to 2-WG `C = X @ W^T` (`BM=128, BN=256, BK=64, ST=4, CTA_SM=1`, `132 CTAs` = 1 exact wave on 132-SM SXM, `ZeroY` 4-shuffle `STG.128`, `REG:154 STACK:0`, `0.000000 Å` bit-exact) closed the isolated gap to `+0.30 us` (`12.20` vs `11.90 us`) while recovering full PDL overlap on both sides (`AF3_QKV_256=1`): **8-bit 261 `-3.0 ms` diff / `-2.1 ms` total (`549.2 ms` med, `546.6 ms` min)** and **16-bit 261 `-1.5 ms` diff / `-1.0 ms` total (`647.9 ms` med, `642.8 ms` min)**.
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)
@@ -105,6 +109,9 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
 | `f16`-accumulate `mma16816` for `Q@K^T` in `atomAttentionMMA1WH2` | `pLDDT 95.4 -> 31.8`, `pTM 0.947 -> 0.224` (102k NaNs in block 0) | Standalone random tests passed (`0.000488`), but real `targetFeat.encoder.blocks.0` activations reach `qg ∈ [-1697, +2110]` and `kv ∈ [-454, +445]`: `Q·K / sqrt(32) * log2(e)` overflows FP16 `65504` -> `+inf - (+inf) = NaN`. Keeping `f32` accumulation for `Q@K^T` while keeping `half` `pairLogits` (`uint2`) + `ex2.approx.f16x2` fixed it completely (`dRMSD 0.005–0.014 Å`) AND eliminated spill (`STACK:8 -> STACK:0`). |
 | `tok90` `PIPE_TAIL` (overlap `PV(fullTiles-1)` with `SHORT_K` tail `QK`) | `+0.2..+0.3 us/call`, `STACK:8/16` | Extra live tail stage registers overflow the 96-reg budget (`MB=4` / `MB=2`). Keep `PIPE_TAIL=false` (`STACK:0`). |
 | `W`-resident / `X`-resident `ST=2` `CTA_SM=1` & 288-thr dedicated TMA warp (`n256WsK`) in 16-bit `upSwiglu` | `22.6–27.8 us` (`WRes`/`XRes`) and `12.09 us` (`Ws`) vs `11.81 us` (`n256K<4>`) | `ST=2` with `wgmma_wait1` leaves only 1 stage in flight; adding a 9th TMA warp (`288` thr) costs mbarrier overhead that outweighs removing K-loop `__syncthreads()` on a 12-chunk loop. |
+| `AF3_TOK_R2_SWZ=1` at 261 tok (`qgi` outermost) | `+3.0 ms` 8-bit diff | Grouping `qg=0,1,2` of the same `(sample, head)` together (`SWZ=0`) preserves L2 K/V sharing, which outweighs the `132 % 3 == 0` wave-2 pairing imbalance. |
+| `cudaSharedmemCarveoutMaxShared` on `gatedAddAdaLnSamplesK` | `+2.7 ms` 8-bit diff | Shrinking L1 cache on `gatedAddAdaLnSamplesK` hurts its `act`/`gate`/`scale`/`shift` L1 hit rate more than any carveout-switch savings. |
+| Half-shuffle `uint2` epilogue in `f16Tile256ZeroYK` | `12.89 us` vs `12.20 us` (`uint4`) | Doubling the number of global store instructions (`STG.64` x2 vs `STG.128`) costs `+0.70 us`, outweighing saving 2 warp shuffles. |
 
 ---
 
