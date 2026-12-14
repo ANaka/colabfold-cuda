@@ -711,8 +711,8 @@ __device__ unsigned long long UT_SUM[8], UT_CALLS;
 __device__ __forceinline__ unsigned long long utNow() { unsigned long long t; asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t)); return t; }
 #define UT_DECL const unsigned long long ut0 = utNow(); unsigned long long utL = ut0
 #define UT_MARK(i) do { if (threadIdx.x == 0) { const unsigned long long n = utNow(); atomicAdd(&UT_SUM[i], n - utL); utL = n; } } while (0)
-#define UT_END do { if (threadIdx.x == 0 && blockIdx.x == 0) { const unsigned long long c = atomicAdd(&UT_CALLS, 1ull) + 1; \
-  if (c % 2000 == 0) { const double d = 2000.0 * gridDim.x; printf("UPSW ns/CTA: launch->pdlwait %.0f ->firstX %.0f ->mainloop %.0f ->end %.0f\n", \
+#define UT_END do { if (threadIdx.x == 0 && blockIdx.x == 0 && blockIdx.y == 0) { const unsigned long long c = atomicAdd(&UT_CALLS, 1ull) + 1; \
+  if (c % 2000 == 0) { const double d = 2000.0 * gridDim.x * gridDim.y; printf("UPSW ns/CTA: launch->pdlwait %.0f ->firstX %.0f ->mainloop %.0f ->end %.0f\n", \
     UT_SUM[0] / d, UT_SUM[1] / d, UT_SUM[2] / d, UT_SUM[3] / d); for (int i = 0; i < 4; ++i) UT_SUM[i] = 0; } } } while (0)
 #else
 #define UT_DECL
@@ -736,7 +736,7 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
   const int g = lane >> 2, tig = lane & 3;
   const uint32_t gmask = 0xfu << (g * 4);
   const int nch = p.K >> 7;
-  const int mt = (int)blockIdx.x % p.mTiles, nt = (int)blockIdx.x / p.mTiles;
+  const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
   const int m0 = mt * BM, n0 = nt * BN, c0 = nt * HALF;
 
   if (tid == 0) {
@@ -874,7 +874,7 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int nch = p.K >> 6;
-  const int mt = (int)blockIdx.x % p.mTiles, nt = (int)blockIdx.x / p.mTiles;
+  const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
   const int m0 = mt * BM, n0 = nt * BN, c0 = nt * HALF;
 
   if (tid == 0) {
@@ -1005,7 +1005,7 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int nch = p.K >> 6;
-  const int mt = (int)blockIdx.x % p.mTiles, nt = (int)blockIdx.x / p.mTiles;
+  const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
   const int m0 = mt * BM, n0 = nt * BN, c0 = nt * HALF;
 
   if (tid == 0) {
@@ -1227,9 +1227,9 @@ inline void launch2Wg(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T
   p.out8 = out8;
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = scIn; p.scOut = scOut;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
-  const unsigned grid = (unsigned)p.numTiles;
+  const dim3 grid((unsigned)p.mTiles, (unsigned)p.nTiles);
   static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
-  if (pdl8) pdlLaunch(upSwiglu2WgK<BN, ST>, dim3(grid), dim3(256), smem, p);
+  if (pdl8) pdlLaunch(upSwiglu2WgK<BN, ST>, grid, dim3(256), smem, p);
   else upSwiglu2WgK<BN, ST><<<grid, 256, smem, STREAM>>>(p);
 }
 
@@ -1310,8 +1310,8 @@ inline void launch2WgF16(const half* x, const half* w, half* out, int T, int K, 
   static const int fast16 = !(getenv("AF3_UPSW_F16X2") && !atoi(getenv("AF3_UPSW_F16X2")));
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f; p.fast16 = fast16;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
-  const unsigned grid = (unsigned)p.numTiles;
-  pdlLaunch(upSwigluF16_2WgK<BN, ST>, dim3(grid), dim3(256), smem, p);
+  const dim3 grid((unsigned)p.mTiles, (unsigned)p.nTiles);
+  pdlLaunch(upSwigluF16_2WgK<BN, ST>, grid, dim3(256), smem, p);
 }
 template <int ST>
 inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int K, int Hd) {
@@ -1329,8 +1329,8 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
   static const int fast16 = !(getenv("AF3_UPSW_F16X2") && !atoi(getenv("AF3_UPSW_F16X2")));
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f; p.fast16 = fast16;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
-  const unsigned grid = (unsigned)p.numTiles;
-  pdlLaunch(upSwigluF16_2Wg256K<ST>, dim3(grid), dim3(256), smem, p);
+  const dim3 grid((unsigned)p.mTiles, (unsigned)p.nTiles);
+  pdlLaunch(upSwigluF16_2Wg256K<ST>, grid, dim3(256), smem, p);
 }
 inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
   static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));

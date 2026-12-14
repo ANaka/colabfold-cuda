@@ -826,7 +826,7 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int nch = p.K >> 6;
-  const int mt = (int)blockIdx.x % p.mTiles, nt = (int)blockIdx.x / p.mTiles;
+  const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
   const int m0 = mt * BM, n0 = nt * BN;
 
   if (tid == 0) {
@@ -1020,8 +1020,8 @@ inline void launchF16Tile256(const half* x, const half* wKMajor, half* out, int 
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, 128);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
-  const unsigned grid = (unsigned)(p.mTiles * (N / BN));
-  pdlLaunch(f16Tile256ZeroYK<ST>, dim3(grid), dim3(256), smem, p);
+  const dim3 grid((unsigned)p.mTiles, (unsigned)(N / BN));
+  pdlLaunch(f16Tile256ZeroYK<ST>, grid, dim3(256), smem, p);
 }
 
 inline int smCount() {

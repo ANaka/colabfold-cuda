@@ -405,21 +405,10 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
   uint64_t* empty = full + NST;
   uint64_t* qFull = empty + NST;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
-  const int QT = (n + BQ - 1) / BQ, QGN = (QT + R - 1) / R;
   const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
-  const int item = (int)blockIdx.x;
-  if (item >= p.items) return;
-  int qg0, h, row;
-  if constexpr (SWZ) {
-    const int hr = p.heads * p.rows;
-    qg0 = (item / hr) * R;
-    const int rem = item % hr;
-    h = rem % p.heads; row = rem / p.heads;
-  } else {
-    qg0 = (item % QGN) * R;
-    const int rest = item / QGN;
-    h = rest % p.heads; row = rest / p.heads;
-  }
+  const int qg0 = 2 * (int)(SWZ ? blockIdx.z : blockIdx.x);
+  const int h   = (int)(SWZ ? blockIdx.x : blockIdx.y);
+  const int row = (int)(SWZ ? blockIdx.y : blockIdx.z);
   const bool live1 = (qg0 + 1) * BQ < n;
   const int nWg = live1 ? 2 : 1;
   const uint32_t stageBytes = (uint32_t)(nWg * BIAS_B + 2 * KV_B);
@@ -688,15 +677,17 @@ inline void runR2Single(const half* qkvg, const half* bias, int stride, half* ou
   p.splitRel = false;
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   p.biasPre = biasPre && TOK90_BIASPRE;
-  const int QT = (n + BQ - 1) / BQ;
-  p.items = (int)((size_t)((QT + 1) / 2) * heads * rows);
+  const int QT = (n + BQ - 1) / BQ, QGN = (QT + 1) / 2;
+  p.items = (int)((size_t)QGN * heads * rows);
+  const dim3 grid = SWZ ? dim3((unsigned)heads, (unsigned)rows, (unsigned)QGN)
+                        : dim3((unsigned)QGN, (unsigned)heads, (unsigned)rows);
   auto launch = [&](auto e8Tag) {
     constexpr bool E8 = decltype(e8Tag)::value;
     auto go = [&](auto tail) {
       auto kernel = tok90R2SingleK<NST, E8, decltype(tail)::value, SWZ>;
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
-      pdlLaunch(kernel, dim3((unsigned)p.items), dim3(L::THREADS), (size_t)L::BYTES, p);
+      pdlLaunch(kernel, grid, dim3(L::THREADS), (size_t)L::BYTES, p);
     };
     if (n >= 128 && (n - 1) % BK < 16) go(std::true_type{});
     else go(std::false_type{});

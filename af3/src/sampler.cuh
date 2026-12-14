@@ -307,6 +307,7 @@ eulerCentroidStepK(float* __restrict__ x, const float* __restrict__ noisy, const
 //   - Pre-PDL: loads step-invariant lnScale/lnOffset/Wp + compacts active (q2tMask!=0) slots in SMEM (~42/128 active).
 //   - Post-PDL: 8 warps process ONLY active slots (~5 iters/warp, 128B coalesced float4 loads of act) -> sU[128][3],
 //     then warps 0..3 execute Euler update + centroid at 1 thread/slot (0 loops), followed by warp-parallel __ldcg reduction.
+template <bool BRIDGE = false>
 __global__ void __launch_bounds__(256, 4)
 eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
                  const float* __restrict__ act, const float* __restrict__ qMask,
@@ -347,7 +348,7 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
     wp1[j] = __ldg(Wp + ch * 3 + 1);
     wp2[j] = __ldg(Wp + ch * 3 + 2);
   }
-  const int sIdx = *dStepIdx;
+  const int sIdx = BRIDGE ? dStepIdx[2] : *dStepIdx;
   const float scale = stepTab[sIdx].coef;
   float skip, outS, inS;
   scalings(noiseParams, skip, outS, inS);
@@ -457,34 +458,47 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
     const float p2 = sRed[0][2] + sRed[1][2] + sRed[2][2] + sRed[3][2];
     const float p3 = sRed[0][3] + sRed[1][3] + sRed[2][3] + sRed[3][3];
     partial[(size_t)k * gridDim.x + b] = make_float4(p0, p1, p2, p3);
-    __threadfence();
-    sIsLast = (atomicAdd(dDoneSample + k, 1) == (int)gridDim.x - 1) ? 1 : 0;
-  }
-  __syncthreads();
-  if (sIsLast && warp == 0) {
-    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
-    for (unsigned j = (unsigned)lane; j < gridDim.x; j += 32u) {
-      const float4 pv = __ldcg(partial + (size_t)k * gridDim.x + j);
-      s0 += pv.x; s1 += pv.y; s2 += pv.z; s3 += pv.w;
-    }
-#pragma unroll
-    for (int o = 16; o; o >>= 1) {
-      s0 += __shfl_xor_sync(0xffffffffu, s0, o);
-      s1 += __shfl_xor_sync(0xffffffffu, s1, o);
-      s2 += __shfl_xor_sync(0xffffffffu, s2, o);
-      s3 += __shfl_xor_sync(0xffffffffu, s3, o);
-    }
-    if (lane == 0) {
-      dDoneSample[k] = 0;
-      const float invC = 1.f / (s3 + 1e-6f);
-      c[k * 3] = s0 * invC; c[k * 3 + 1] = s1 * invC; c[k * 3 + 2] = s2 * invC;
-      if (atomicAdd(dDone, 1) == (int)gridDim.y - 1) {
-        *dDone = 0;
+    if constexpr (BRIDGE) {
+      if (b == 0 && k == 0) {
         const int next = sIdx + 1;
-        *dStepIdx = next;
+        dStepIdx[0] = next;
+        dStepIdx[3] = 1;
 #if CUDART_VERSION >= 12040
         cudaGraphSetConditional(condH, next < steps ? 1u : 0u);
 #endif
+      }
+    } else {
+      __threadfence();
+      sIsLast = (atomicAdd(dDoneSample + k, 1) == (int)gridDim.x - 1) ? 1 : 0;
+    }
+  }
+  if constexpr (!BRIDGE) {
+    __syncthreads();
+    if (sIsLast && warp == 0) {
+      float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+      for (unsigned j = (unsigned)lane; j < gridDim.x; j += 32u) {
+        const float4 pv = __ldcg(partial + (size_t)k * gridDim.x + j);
+        s0 += pv.x; s1 += pv.y; s2 += pv.z; s3 += pv.w;
+      }
+#pragma unroll
+      for (int o = 16; o; o >>= 1) {
+        s0 += __shfl_xor_sync(0xffffffffu, s0, o);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+        s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+        s3 += __shfl_xor_sync(0xffffffffu, s3, o);
+      }
+      if (lane == 0) {
+        dDoneSample[k] = 0;
+        const float invC = 1.f / (s3 + 1e-6f);
+        c[k * 3] = s0 * invC; c[k * 3 + 1] = s1 * invC; c[k * 3 + 2] = s2 * invC;
+        if (atomicAdd(dDone, 1) == (int)gridDim.y - 1) {
+          *dDone = 0;
+          const int next = sIdx + 1;
+          *dStepIdx = next;
+#if CUDART_VERSION >= 12040
+          cudaGraphSetConditional(condH, next < steps ? 1u : 0u);
+#endif
+        }
       }
     }
   }
@@ -577,14 +591,16 @@ __global__ void __launch_bounds__(256)
 augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, const float* __restrict__ mask,
                        const float* __restrict__ c, const float* __restrict__ rotBase,
                        const uint64_t* __restrict__ seeds, const StepScalar* __restrict__ stepTab,
-                       const int* __restrict__ dStepIdx, int ns, size_t atoms,
+                       int* __restrict__ dStepIdx, int ns, size_t atoms,
                        unsigned augPerSample, unsigned augBlocks,
                        float* __restrict__ dstNoise, const float* __restrict__ srcLevels,
                        float4* __restrict__ dstSingle, const float4* __restrict__ preSingleBase, size_t nSingle4,
                        float4* __restrict__ dstSnProj, const float4* __restrict__ preSnProjBase, size_t nSnProj4,
                        unsigned long long stepOffN, unsigned long long stepOffR,
-                       float* __restrict__ scaled = nullptr, const float* __restrict__ predMask = nullptr) {
-  const int s = *dStepIdx;
+                       float* __restrict__ scaled = nullptr, const float* __restrict__ predMask = nullptr,
+                       const float4* __restrict__ partial = nullptr, unsigned ctasPerSample = 0) {
+  const int s = dStepIdx[0];
+  if (partial && blockIdx.x == 0 && threadIdx.x == 0) dStepIdx[2] = s;
   PDL_TRIGGER();
   if (blockIdx.x >= augBlocks) {
     const size_t t = (size_t)(blockIdx.x - augBlocks) * blockDim.x + threadIdx.x;
@@ -596,6 +612,30 @@ augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, c
   }
   const size_t k = blockIdx.x / augPerSample;
   const size_t i = (size_t)(blockIdx.x - k * augPerSample) * blockDim.x + threadIdx.x;
+  __shared__ float sC[3];
+  if (partial && dStepIdx[3]) {
+    if (threadIdx.x < 32) {
+      float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+      for (unsigned j = threadIdx.x; j < ctasPerSample; j += 32u) {
+        const float4 pv = __ldg(partial + (size_t)k * ctasPerSample + j);
+        s0 += pv.x; s1 += pv.y; s2 += pv.z; s3 += pv.w;
+      }
+#pragma unroll
+      for (int o = 16; o; o >>= 1) {
+        s0 += __shfl_xor_sync(0xffffffffu, s0, o);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+        s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+        s3 += __shfl_xor_sync(0xffffffffu, s3, o);
+      }
+      if (threadIdx.x == 0) {
+        const float invC = 1.f / (s3 + 1e-6f);
+        sC[0] = s0 * invC; sC[1] = s1 * invC; sC[2] = s2 * invC;
+      }
+    }
+  } else if (threadIdx.x == 0) {
+    sC[0] = __ldg(c + k * 3); sC[1] = __ldg(c + k * 3 + 1); sC[2] = __ldg(c + k * 3 + 2);
+  }
+  __syncthreads();
   if (i >= atoms) return;
   const float* xs = x + k * atoms * 3;
   float* nsPtr = noisy + k * atoms * 3;
@@ -604,7 +644,7 @@ augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, c
   const float r3 = __ldg(r + 3), r4 = __ldg(r + 4), r5 = __ldg(r + 5);
   const float r6 = __ldg(r + 6), r7 = __ldg(r + 7), r8 = __ldg(r + 8);
   const float r9 = __ldg(r + 9), r10 = __ldg(r + 10), r11 = __ldg(r + 11);
-  const float c0 = __ldg(c + k * 3), c1 = __ldg(c + k * 3 + 1), c2 = __ldg(c + k * 3 + 2);
+  const float c0 = sC[0], c1 = sC[1], c2 = sC[2];
   const uint64_t seed = __ldg(seeds + k);
   const float injected = stepTab[s].injected;
   const uint32_t step = (uint32_t)(s + 1);
@@ -993,8 +1033,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       float* dnSnProj = scratch<float>("dn.snProj", nSnProj);
       StepScalar* dStepTab = scratch<StepScalar>("sample.stepTab", steps);
       CK(cudaMemcpyAsync(dStepTab, stepTab.data(), (size_t)steps * sizeof(StepScalar), cudaMemcpyHostToDevice, STREAM));
-      int* dLoopState = scratch<int>("sample.loopState", 2 + (size_t)ns);
-      std::vector<int> initState(2 + (size_t)ns, 0);
+      int* dLoopState = scratch<int>("sample.loopState", 4 + (size_t)ns);
+      std::vector<int> initState(4 + (size_t)ns, 0);
       initState[0] = 1;
       CK(cudaMemcpyAsync(dLoopState, initState.data(), initState.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
       // Finish step 1 Euler update + compute step 2 centroid in one fused pass.
@@ -1040,20 +1080,22 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const size_t q1 = (size_t)atomShape().subsets * atomShape().queries;
       DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
       CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+      static const bool bridgeOn = !(getenv("AF3_CENTROID_BRIDGE") && !atoi(getenv("AF3_CENTROID_BRIDGE")));
+      const float4* bridgePartial = (bridgeOn && fuseStep && diffBndOn) ? dPartial : nullptr;
       if (diffBndOn) {
         pdlLaunch(augmentAndPreCopyStepK, dim3(augBlocks + preBlocks), dim3(256), 0,
             (const float*)dX, dNoisy, dMask, dC, dRot, dSeeds, dStepTab, dLoopState, ns, atoms, augPerSample, augBlocks,
             noiseParams, dLevels,
             reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(dfOpt->preSingle), nS4,
             reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(dfOpt->preSnProj), nP4,
-            stepOffN, stepOffR, dnScaled, predMask);
+            stepOffN, stepOffR, dnScaled, predMask, bridgePartial, ctasPerSample);
       } else {
         augmentAndPreCopyStepK<<<augBlocks + preBlocks, 256, 0, STREAM>>>(
             dX, dNoisy, dMask, dC, dRot, dSeeds, dStepTab, dLoopState, ns, atoms, augPerSample, augBlocks,
             noiseParams, dLevels,
             reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(dfOpt->preSingle), nS4,
             reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(dfOpt->preSnProj), nP4,
-            stepOffN, stepOffR, dnScaled, predMask);
+            stepOffN, stepOffR, dnScaled, predMask, nullptr, 0u);
       }
       DEC_FUSE_LN = DecFuseLnInfo{};
       if (fuseStep) { DN_SCALED_GIVEN = dnScaled; DEC_RAW_UPD = true; DEC_FUSE_LN.request = diffBndOn; }
@@ -1062,10 +1104,17 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const DecFuseLnInfo fuseLn = DEC_FUSE_LN;
       DEC_FUSE_LN = DecFuseLnInfo{};
       if (fuseStep && fuseLn.fused) {
-        pdlLaunch(eulerMaskLnStepK, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
-            dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
-            q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
-            noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 2, steps, atoms, q1, condH);
+        if (bridgeOn) {
+          pdlLaunch(eulerMaskLnStepK<true>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
+              dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
+              q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
+              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, steps, atoms, q1, condH);
+        } else {
+          pdlLaunch(eulerMaskLnStepK<false>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
+              dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
+              q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
+              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, steps, atoms, q1, condH);
+        }
       } else if (fuseStep) {
         eulerConvertDenoiseStepK<<<ns, 1024, 0, STREAM>>>(
             dX, dNoisy, dOut, q2t.idx, q2t.mask, predMask, dMask, dC,

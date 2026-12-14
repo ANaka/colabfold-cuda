@@ -797,7 +797,11 @@ preCondQuant8K(const float* __restrict__ in, uint8_t* __restrict__ out8,
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
 template <bool RAW, bool Dual, bool PRE_COND = true, bool E8 = false, bool PRE_ACT = false>
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+__global__ void __launch_bounds__(96, (!RAW && !Dual && PRE_COND && E8 && !PRE_ACT) ? 20 : 0)
+#else
 __global__ void __launch_bounds__(96)
+#endif
 gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
                       const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2,
@@ -829,7 +833,7 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
         for (int j = 0; j < 4; ++j) {
           const float gv = __half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]);
           const float sv = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
-          reinterpret_cast<float*>(&preG[b][h])[j] = sigm(gv);
+          reinterpret_cast<float*>(&preG[b][h])[j] = RAW ? sigm(gv) : sigmH(gv);
           reinterpret_cast<float*>(&preSc[b][h])[j] = RAW ? sv : sigmH(sv);
         }
       }
@@ -849,7 +853,8 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const float sgv = PRE_ACT ? reinterpret_cast<const float*>(&preG[b][h])[j]
-                                  : sigm(__half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]));
+                                  : (RAW ? sigm(__half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]))
+                                         : sigmH(__half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j])));
         reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&update[b][h])[j]) * sgv;
       }
     }

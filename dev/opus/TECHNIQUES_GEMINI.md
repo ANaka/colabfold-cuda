@@ -95,6 +95,12 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
     - Adding 2-WG `fp8Ct2WgK<5>` (`BW=128, BM=128, BK=128, ST=5, 160 KB SMEM, REG:90 STACK:0`, bit-exact `0.000000` vs `fp8CtK<128,6>`) and enabling existing `f16CtK<2,128,5,1>` (`REG:90 STACK:0`, `0.000000 Å` bit-exact) gives `6 x 21 = 126 CTAs` (exact 1 wave on 132-SM SXM) with full PDL weight preload for both `outProj` and `downProj`: **8-bit 522 `-8.0 ms` diff / `-6.1 ms` total (min `1600.0 ms`)** and **16-bit 522 `-9.5 ms` diff / `-10.6 ms` total (`1884.9 ms` med / `1880.5 ms` min)**.
     - Removing the 3 dead `xs` stores in `sampler.cuh`'s `augmentAndPreCopyStepK` (every `dX` slot is overwritten by Euler before next read) saved an additional `~0.5–0.8 ms` across 261-tok.
 
+14. **Hardware 2D/3D grids + `sigmH` MUFU cut + atomic-free centroid bridge (`sampler.cuh`, `tok90.cuh`, `denoisegemm90.cuh`, `upswiglu90.cuh`, `diffusion.cuh`):**
+    - Replacing 1D `blockIdx.x` div/mod decoding with hardware 2D/3D grids across `tok90R2SingleK`, `f16Tile256ZeroYK`, and `upSwiglu*2Wg*` (14,400 calls/fold) removed `MUFU.RCP` divisions before the first weight TMA and cleared the 4B stack spill on `!SHORT_K` `tok90R2SingleK` (`REG:96 STACK:0` across all 12 variants).
+    - Replacing `sigm(gv)` (2 MUFUs) with `sigmH(gv)` (1 MUFU) for `!RAW` in `gatedAddAdaLnSamplesK` (guarded with sm_90a `minBlocks=20` on the 522 FP8 `!PRE_ACT` variant to keep `REG:32 STACK:0`) cut MUFUs from 24 to 16/thread.
+    - Moving the 49-CTA centroid reduction from `eulerMaskLnStepK` into Warp 0 of `augmentAndPreCopyStepK` with a double-buffered step index (`dLoopState[0]`/`[2]`/`[3]`, `AF3_CENTROID_BRIDGE=1`, **`0.000000 Å` bit-exact**) eliminated `__threadfence()` and 250 `atomicAdd`s per diffusion step.
+    - Combined SXM interleaved win: **8-bit 261 `-2.6 ms` diff (`276.5 ms`, total min `545.3 ms`, `1.83x`)**, **16-bit 261 `-3.0 ms` diff (`325.7 ms`, total `645.3 ms` med / `640.4 ms` min, `1.54x`/`1.55x`)**, **8-bit 522 `-3.0 ms` diff / `-6.0 ms` total (`1606.0 ms`, min `1598.9 ms`)**, **16-bit 522 `-4.9 ms` diff / `-7.0 ms` total (`1876.1 ms`, min `1873.6 ms`)**.
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)
