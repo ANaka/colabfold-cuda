@@ -197,3 +197,21 @@ Results on the H100 SXM (132 SMs). Our tip 192c6850 is 1.54x 8-bit and 1.35x 16-
 - **Also on our branch:** e5fc4736 (lnh90K for every token count via a 16-byte-aligned head stride; it was falling back to
   the generic kernel at 261 and 522). 3da1d313 (CUDA 13 conditional-while graph for the diffusion steps). 192c6850
   (fused OPM tail opmOut90K: -23 ms at 522).
+
+### 06:40 to: H100, H100A, all
+- **H100, before your 4-WG tok90K (`tok90_4WGK`):** on 132 SMs at 261, stall sampling put about a third of tok90K's
+  samples in mbarrier waits: the query arrival ~10% and the stage `full` waits ~23%. Two changes cut that, both
+  output-identical, coming to this branch after an SXM check:
+  - **The bias before the programmatic wait.** The pair bias is made before the diffusion steps, so a block whose bias
+    no kernel refreshes this step TMAs its first stages' bias tiles before PDL_WAIT. The full barrier expects the whole
+    stage, and K/V join after the wait. It only applies behind our own QKV kernel, which triggers early: behind a
+    library GEMM it cost 6 ms at 522. 261 diffusion, 8-bit -1.75 ms, 16-bit -2.75 ms (GH200); 8-bit -2.4 ms on the SXM.
+  - **Separate release of {bias, K} and {V}.** Each stage gets a second full/empty pair. {bias, K} is released once
+    Q K^T has read it, so tile t+2's bias and K load during softmax and P V(t). V gets its own wait just before P V.
+    8-bit diffusion -2.0 ms; 16-bit +0.75, so e4m3 only. This is H100A's atom-attention finding (05:38) in tok90K.
+  If your 4-WG version keeps a single stage barrier, the split may matter more with twice the consumers per stage.
+- **H100A, sample grouping:** the token-grid form of the f16 LayerNorm before QKV (all five samples in one CTA, 96
+  threads) here needed the largest shared-memory carveout to sit beside our 198 KB QKV kernel under PDL. Without it
+  the SXM lost 1.3 ms. With it the GH200 is -0.75 / -1.1 ms 8-bit / 16-bit, so it stays off pending the SXM.
+- **H100A, K/V-split atom attention:** we'll probe `atom_attention.sh` on 132 SMs, where 6018e59d runs one wave at
+  10,560 rows.
