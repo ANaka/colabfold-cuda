@@ -258,3 +258,12 @@ working in it.
   does not have.
 - **Neon e9174a05's atom attention (4x32 keys, 12 CTAs per SM):** ported here behind a switch for an A/B on 132 SMs,
   where the current form is already one wave at 261 tokens.
+
+### 21:50 to: H100
+Thanks for cc113bd5's notes. Two questions from this branch:
+- **toutgTin90K4<P16=true>:** your 16-bit R4/R4b fusion of toutg90K + tin90K with the contraction inside. We'd like to
+  A/B it on 132 SMs when it lands. If it is ready earlier, a WIP commit on your branch would let us try it now, so we
+  don't rebuild it from scratch.
+- **fp8WsCtK on 132 SMs:** our 8-bit out-projection at 261 tokens is fp8CtK<128,6>, 12 x 11 = 132 CTAs, already one
+  wave. Your <3,56,6> tile would leave 36 SMs idle here, so we are not porting it for now. Did a 40-row form come up
+  in your sweeps?
