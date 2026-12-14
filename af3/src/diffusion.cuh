@@ -736,11 +736,12 @@ __global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, f
 // Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
-template <bool RAW, bool Dual, bool PRE_COND = true>
+template <bool RAW, bool Dual, bool PRE_COND = true, bool E8 = false>
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
-                      const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2) {
+                      const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2,
+                      float e8 = 0.f) {
   constexpr int B = Dual ? 2 : 1;
   if (!PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
   // (opus-55-opt-h100) the conditioning - gate, scale, shift: the step's, written before the sampler - read BEFORE the
@@ -798,15 +799,30 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   for (int h = 0; h < 2; ++h) {
 #pragma unroll
     for (int b = 0; b < B; ++b) {
-      uint2 packed;
+      if constexpr (E8) {
+        float ov[4];
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
-        float sc = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
-        float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
-        reinterpret_cast<half*>(&packed)[j] = __float2half((RAW ? sc : sigmH(sc)) * norm + sh);
+        for (int j = 0; j < 4; ++j) {
+          float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
+          float sc = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
+          float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
+          ov[j] = ((RAW ? sc : sigmH(sc)) * norm + sh) * e8;
+        }
+        const __nv_fp8x2_e4m3 e0(make_float2(ov[0], ov[1])), e1(make_float2(ov[2], ov[3]));
+        const uint32_t packed4 = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) |
+                                 ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+        *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b ? out2 : out) + base + h * 128) = packed4;
+      } else {
+        uint2 packed;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
+          float sc = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
+          float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
+          reinterpret_cast<half*>(&packed)[j] = __float2half((RAW ? sc : sigmH(sc)) * norm + sh);
+        }
+        *reinterpret_cast<uint2*>((b ? out2 : out) + base + h * 128) = packed;
       }
-      *reinterpret_cast<uint2*>((b ? out2 : out) + base + h * 128) = packed;
     }
   }
 }
@@ -826,15 +842,33 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
       if (C == 768) {
         constexpr unsigned th = (std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96u : 192u;
         if constexpr (std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
-          if (ADALN_E8 > 0.f) { gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return; }
+          static const bool adalnS8 = !(getenv("AF3_ADALN_S8") && !atoi(getenv("AF3_ADALN_S8")));
+          static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
+          const bool sampleGridOk = y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
+                                    rows == 5 * period && hopperKernels() && tri90::smCount() >= 114;
+          if (ADALN_E8 > 0.f) {
+            if (sampleGridOk && !out2 && adalnS8) {
+              static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
+              auto kernel = preCond ? gatedAddAdaLnSamplesK<R, false, true, true> : gatedAddAdaLnSamplesK<R, false, false, true>;
+              if (pdl8) pdlLaunch(kernel, dim3(5, period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period,
+                                  scale2, shift2, out2, y2, gate2, ADALN_E8);
+              else kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
+                                  scale2, shift2, out2, y2, gate2, ADALN_E8);
+              return;
+            }
+            gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return;
+          }
           if (ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B); return; }
-          if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
-              rows == 5 * period && hopperKernels() && tri90::smCount() >= 114 && !fp8TriHopper()) {
+          if (sampleGridOk && (!fp8TriHopper() || adalnS8)) {
             static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
-            auto kernel = preCond ? (out2 ? gatedAddAdaLnSamplesK<R, true, true> : gatedAddAdaLnSamplesK<R, false, true>)
-                                  : (out2 ? gatedAddAdaLnSamplesK<R, true, false> : gatedAddAdaLnSamplesK<R, false, false>);
-            pdlLaunch(kernel, dim3(5, period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period,
-                      scale2, shift2, out2, y2, gate2);
+            auto kernel = preCond ? (out2 ? gatedAddAdaLnSamplesK<R, true, true, false> : gatedAddAdaLnSamplesK<R, false, true, false>)
+                                  : (out2 ? gatedAddAdaLnSamplesK<R, true, false, false> : gatedAddAdaLnSamplesK<R, false, false, false>);
+            if (!fp8TriHopper() || pdl8)
+              pdlLaunch(kernel, dim3(5, period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period,
+                        scale2, shift2, out2, y2, gate2, 0.f);
+            else
+              kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
+                        scale2, shift2, out2, y2, gate2, 0.f);
             return;
           }
         }
@@ -1646,12 +1680,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
         if constexpr (std::is_same_v<T, half>) {
           // (opus-55-opt-h100: one wave on the hand kernel - AF3_QKV_HAND=3: 192-wide weight tiles x 192 rows, 16 x 7 = 112
-          // CTAs; 4: 256 x 152, 12 x 9 = 108; 0: cuBLAS's 192x192, 84 tiles)
-          static const int qkvHand = getenv("AF3_QKV_HAND") ? atoi(getenv("AF3_QKV_HAND")) : 3;
-          if (!qDone && qkvHand && hopperKernels() && grows > 1216 && grows <= 1368 && C == 768 && Wd == 768) {
-            if (qkvHand == 3) dgemm90::launchF16Ct<3, 192, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
-            else dgemm90::launchF16Ct<4, 152, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
-            qDone = true;
+          // CTAs; 4: 256 x 152, 12 x 9 = 108; 5: 256 x 128, 12 x 11 = 132 CTAs on 132 SMs; 0: cuBLAS)
+          static const int qkvHand = getenv("AF3_QKV_HAND") ? atoi(getenv("AF3_QKV_HAND")) : (tri90::smCount() >= 132 ? 5 : 3);
+          if (!qDone && qkvHand && hopperKernels() && grows > 1024 && grows <= 1408 && C == 768 && Wd == 768) {
+            if (qkvHand == 5) { dgemm90::launchF16Ct<4, 128, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C); qDone = true; }
+            else if (qkvHand == 3 && grows > 1216 && grows <= 1368) { dgemm90::launchF16Ct<3, 192, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C); qDone = true; }
+            else if (qkvHand == 4 && grows > 1216 && grows <= 1368) { dgemm90::launchF16Ct<4, 152, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C); qDone = true; }
           }
         }
         if (!qDone) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
@@ -1878,13 +1912,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
         }
         if constexpr (std::is_same_v<T, half>) {
-          // (opus-55-opt-h100) the down projection on the hand f16 kernel at 152-row tiles: 9 x 12 = 108 CTAs, one wave
-          // (cuBLAS's 128x80 tiles: 11 x 10 = 110). AF3_DOWN152=0: cuBLAS
+          // (opus-55-opt-h100) the down projection on the hand f16 kernel: 128-row tiles (11 x 12 = 132 CTAs on 132 SMs),
+          // or 152-row tiles (9 x 12 = 108 CTAs on 114 SMs). AF3_DOWN152=0: cuBLAS
           static const int down152 = getenv("AF3_DOWN152") ? atoi(getenv("AF3_DOWN152")) : 6;
-          if (!dDone && down152 && hopperKernels() && grows > 1216 && grows <= 1368 && C == 768 && I % 64 == 0) {
-            if (down152 == 6) dgemm90::launchF16Ct<1, 152, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
-            else dgemm90::launchF16Ct<1, 152, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
-            dDone = true;
+          if (!dDone && down152 && hopperKernels() && grows > 1024 && grows <= 1408 && C == 768 && I % 64 == 0) {
+            if (dgemm90::useBm128()) {
+              dgemm90::launchF16Ct<1, 128, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+              dDone = true;
+            } else if (grows > 1216 && grows <= 1368) {
+              if (down152 == 6) dgemm90::launchF16Ct<1, 152, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+              else dgemm90::launchF16Ct<1, 152, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+              dDone = true;
+            }
           }
         }
         if (!dDone) linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");

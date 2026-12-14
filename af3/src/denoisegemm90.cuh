@@ -489,6 +489,14 @@ __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, in
       if (s < nch) {
         mbar_expect(bars + s, SB);
         tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
+      }
+    }
+  }
+  PDL_WAIT(); PDL_TRIGGER();
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) {
         if constexpr (BM <= 128) {
           tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
         } else {
@@ -766,7 +774,9 @@ inline void launchFp8Ct(const uint8_t* x8, const uint8_t* w8, half* out, int M, 
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
-  fp8CtK<BM, ST><<<gr, 128, smem, STREAM>>>(p);
+  static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
+  if (pdl8) pdlLaunch(fp8CtK<BM, ST>, gr, dim3(128), smem, p);
+  else fp8CtK<BM, ST><<<gr, 128, smem, STREAM>>>(p);
 }
 
 template <int NW, int BM, int ST, int CTA_SM>
@@ -790,6 +800,15 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
   pdlLaunch(f16CtK<NW, BM, ST, CTA_SM>, gr, dim3(128 * NW), smem, p);
 }
 
+inline int smCount() {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return sms;
+}
+inline bool useBm128() {
+  static const bool on = getenv("AF3_BM128") ? (atoi(getenv("AF3_BM128")) != 0) : (smCount() >= 132);
+  return on;
+}
+
 // --- Stage 1: FP8 outProj (M x 768 @ 768 x 768^T -> f16[M, 768]) ---
 inline bool useFp8Out(int M, int K, int N) {
   return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && M <= 1536;
@@ -798,6 +817,7 @@ inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, fl
   if (M <= 128)       launchFp8Tile<1, 32, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 512)  launchFp8Tile<1, 64, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 1024) launchFp8Tile<2, 64, 6, 1>(x8, w8, out, M, 768, 768, alpha);
+  else if (M <= 1408 && useBm128()) launchFp8Ct<128, 6>(x8, w8, out, M, 768, 768, alpha);
   else                launchFp8Ct<192, 6>(x8, w8, out, M, 768, 768, alpha);
 }
 
@@ -809,6 +829,7 @@ inline void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, f
   if (M <= 512)       launchFp8Tile<1, 64, 12, 1>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 768)  launchFp8Ct<96, 9>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 1024) launchFp8Ct<128, 8>(x8, w8, out, M, 768, 1536, alpha);
+  else if (M <= 1408 && useBm128()) launchFp8Ct<128, 8>(x8, w8, out, M, 768, 1536, alpha);
   else                launchFp8Ct<192, 6>(x8, w8, out, M, 768, 1536, alpha);
 }
 
@@ -834,7 +855,8 @@ inline const bool OUT152 = !(getenv("AF3_OUT152") && !atoi(getenv("AF3_OUT152"))
 inline void runF16Out(const half* x, const half* wKMajor, half* out, int M) {
   if (M <= 512)       launchF16Ct<1,  64, 12, 1>(x, wKMajor, out, M, 768, 768);
   else if (M <= 1024) launchF16Ct<1, 128,  6, 1>(x, wKMajor, out, M, 768, 768);
-  else if (M > 1216 && M <= 1368 && OUT152) launchF16Ct<1, 152,  5, 1>(x, wKMajor, out, M, 768, 768);   // (9 row tiles: 108 CTAs, one wave)
+  else if (M <= 1408 && useBm128()) launchF16Ct<1, 128,  6, 1>(x, wKMajor, out, M, 768, 768);   // (11 x 12 = 132 CTAs, exact 1 wave on 132 SMs)
+  else if (M > 1216 && M <= 1368 && OUT152) launchF16Ct<1, 152,  5, 1>(x, wKMajor, out, M, 768, 768);   // (9 row tiles: 108 CTAs, one wave on 114 SMs)
   else                launchF16Ct<1, 192,  5, 1>(x, wKMajor, out, M, 768, 768);
 }
 

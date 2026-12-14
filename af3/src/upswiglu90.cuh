@@ -372,6 +372,7 @@ template <int BN, int ST>
 __global__ void __launch_bounds__(256, 2)
 upSwigluPers1K(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  PDL_TRIGGER();
   constexpr int BM = 64, BK = 128, PARTS = (BN == 192 ? 3 : 2), HALF = BN / PARTS;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB, O_WG = 64 * HALF;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -395,6 +396,12 @@ upSwigluPers1K(const __grid_constant__ PParams p) {
   if (wg == 0) {
     setmaxnreg_dec<24>();
     if (tid == 0) {
+      const int pre = nIter > 0 ? (nch < ST ? nch : ST) : 0;
+      for (int ch = 0; ch < pre; ++ch) {
+        mbar_expect(full + ch, SB);
+        tma_load_2d(sB + ch * BB, &p.tmW, full + ch, ch * BK, ((int)blockIdx.x / p.mTiles) * BN);
+      }
+      PDL_WAIT();
       uint32_t st = 0;
       for (int it = 0; it < nIter; ++it) {
         const int tile = (int)blockIdx.x + it * (int)gridDim.x;
@@ -402,15 +409,17 @@ upSwigluPers1K(const __grid_constant__ PParams p) {
         const int m0 = mt * BM, n0 = nt * BN;
         for (int ch = 0; ch < nch; ++ch, ++st) {
           const int s = st % ST; const uint32_t u = st / ST;
+          if (it == 0 && ch < pre) { tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0); continue; }
           if (u > 0) mbar_wait(empty + s, (u - 1) & 1);
           mbar_expect(full + s, SB);
           tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0);
           tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
         }
       }
-    }
+    } else PDL_WAIT();
     return;
   }
+  PDL_WAIT();
 
   setmaxnreg_inc<200>();
   const bool elect = (wiw == 0 && lane == 0);
@@ -723,7 +732,9 @@ inline void launchPers(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = scIn; p.scOut = scOut;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   const unsigned grid = (unsigned)std::min(p.numTiles, sms * 2);
-  upSwigluPers1K<BN, ST><<<grid, 256, smem, STREAM>>>(p);
+  static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
+  if (pdl8) pdlLaunch(upSwigluPers1K<BN, ST>, dim3(grid), dim3(256), smem, p);
+  else upSwigluPers1K<BN, ST><<<grid, 256, smem, STREAM>>>(p);
 }
 
 inline void run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPers = true) {
