@@ -55,8 +55,22 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
    - `opm.norm = msaMask @ msaMask^T` ran an Ampere SIMT SGEMM (`cutlass_80_simt_sgemm`) on a binary `0.f`/`1.f` mask. Since `0.0` and `1.0` are exact in TF32 and Hopper Tensor Cores accumulate in full IEEE FP32 (exact integer sums up to `2^24`), `CUBLAS_COMPUTE_32F_FAST_TF32` is 100% bit-exact at ~5x the speed, and per-pass CSE (invalidated in `fillMsaRows`) avoids recomputing the identical pass-invariant `norm` and `keyMask` across the 4 MSA blocks.
 
 5. **Programmatic Dependent Launch (PDL) & WGMMA/TMA overlap discipline:**
-   - Always check *both* sides of a PDL pair in `nsys`. Pre-PDL loads (`sAct`, weights, biases, residual) pay off dramatically when the predecessor calls `PDL_TRIGGER()` early (e.g., `flash90K -> gout*`, `atomAttentionMMA1W -> atomFfn90LnTK`, `encoderStartK/broadcastSkipK -> atomQkv90LnTK`).
+   - Always check *both* sides of a PDL pair in `nsys`, and compute **PDL-adjusted exclusive time** (`end[i] - max(start[i], prev_end)`), because raw `nsys` kernel duration double-counts the entire `PDL_WAIT()` window (e.g., `fp8CtK<128,6>` looked like `15.3 us` raw vs `5.2 us` exclusive because it sat in `PDL_WAIT()` behind `tok90K`).
+   - Pre-PDL loads (`sAct`, weights, biases, residual, step-invariant index/mask tables) pay off dramatically when the predecessor calls `PDL_TRIGGER()` early (e.g., `flash90K -> gout*`, `atomAttentionMMA1W -> atomFfn90LnTK`, `encoderStart2DK/broadcastSkip2DK -> atomQkv90LnTK`, `atomFfn90LnTK -> eulerMaskLnStepK`).
    - Hide register/ALU work and stage releases (`xEmpty` in `goutTrans90K`, `9c079e0c`) inside in-flight WGMMA windows so the next tile's TMA begins before `wgWait0`.
+
+6. **Multi-CTA PDL boundary fusion + pre-PDL active-slot compaction (`89824e3b`):**
+   - Low-occupancy boundary kernels (like `eulerConvertDenoiseStepK` running 5 CTAs on 132 SMs, or 1D `encoderStartK`/`broadcastSkipK`) leave >90% of the GPU idle between heavy blocks.
+   - Splitting into a 2D sample-swizzled grid (`(NS, tiles)` for 5x L2 sharing across samples) or multi-CTA-per-sample grid (`245` CTAs × 256 threads = 16 warps/SM in `eulerMaskLnStepK`), preloading step-invariant weights and compacting sparse active slots (`~42/128`) in SMEM *before* `PDL_WAIT()`, and using warp-parallel `__ldcg` partial reductions cut `-3.9 ms` on 8-bit 261 (`-3.8 ms` at 522) and `-1.7 ms` on 16-bit 261 (`-3.0 ms` at 522), winning 12/12 rounds.
+
+7. **Audit L2 bandwidth & persistent `cuBLASLt` tiles before writing custom GEMMs (`a06d314a`):**
+   - For `QKV` (`M=1305, N=3072, K=768`, 4800 calls/fold), hand `f16CtK<4,128,4>` (`132` CTAs, 1 wave) moved **86.5 MB/call through L2** (`51.9 MB` W + `26.0 MB` X + `8.6 MB` Out) -> `13.3 us` L2-bound.
+   - A 10-second standalone `cublasLt` heuristic sweep (`0..15`, L2-cold 24 rotating blocks, `ws=0`) uncovered `tile=20` (`nvjet_sm90_hsh_128x128_64x6_2x1_v_bz_TNT` — persistent 132-CTA `gr(2,66,1)` 2x1 cluster with async producer WG, overlapping tile 0 epilogue with tile 1 TMA) running in **`10.27 us`**, reusing the existing `Wh` NN layout directly with zero extra weight copies and zero workspace.
+   - Combined with packed `f16x2` tanh SwiGLU in 16-bit `upSwigluF16_2WgK` (`REG=100, STACK=0`), this delivered **`-7.7 ms` on 8-bit 261 (`0.00000 Å` bit-exact, `1.78x`)** and **`-7.1 ms` on 16-bit 261 (`1.50x`)**.
+
+8. **Halve step-invariant L2 traffic & eliminate register spills in MMA attention (`atomAttentionMMA1WH2`):**
+   - `atomAttentionMMA1W<32, 128, true>` compiled to `REG:96, STACK:16` (spilling live `ga/gb` + `b4` `float4` pair-logit registers) and read `float4` (16 B/thread/tile) step-invariant `pairLogits` from L2 every step.
+   - Packing step-invariant `pairLogits` to clamped `half` (`uint2` = 8 B/thread/tile, cutting `pairLogits` L2 traffic in half), keeping `Q@K^T` and `P@V` in full FP32 accumulation (`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`), computing `P` on-the-fly with `ex2.approx.f16x2` interleaved directly into the `P@V` MMA loop, and deferring gate loads past Half 1 dropped spill to **`REG:96, STACK:0`**, cutting **`-3.1..-3.9 ms`** on diffusion at both 261 and 522 tokens in both 8-bit (`dRMSD 0.014 Å`) and 16-bit (`dRMSD 0.005 Å`).
 
 ---
 
@@ -70,6 +84,11 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
 | `AF3_DIFF_EAGER=1..3` (run eager steps before conditional graph capture) | `+0.2..+1.7 ms` | Outside `nsys`, `cudaGraphInstantiate` already finishes under `preG`; eager steps only pay host launch overhead instead of zero-overhead graph replay. |
 | `AF3_CONF_GRAPH=1` (CUDA graph for confidence head) | Regression | Capture + instantiation cost exceeds launch savings for a one-shot-per-sample head. |
 | `wNorm` FP8 quantization in `preG` | Ligand dRMSD `0.0478 -> 0.0539 Å` | AdaLN scale/shift is precision-sensitive for ligand bond geometry even when protein pLDDT looks unchanged. |
+| Runtime `bool opt` + hoisting `loadGate()` before `wgWait0()` in `tok90K<1,2,4>` | `+9.6 ms` even with `opt=0`! | `tok90K<1,2,4>` sits at its exact 96-reg (`MB=4`) cap; runtime branching kept both arms live AND `S[16]` remains live until `wgWait0()`, colliding with `ga/gb[12]` (`STACK:0 -> STACK:56`). **Never put runtime flags inside 96-reg WGMMA kernels**, and always cross-check `OFF` against the saved previous-commit binary! |
+| Non-persistent TMA cluster multicast with K-loop `barrier.cluster.wait()` (`bench_mcast.cu`) | `+1.2..+8.0 us/call` slower | Even with 0 K-loop cluster barriers (`fp8Ct<128,6>`), Hopper cluster co-scheduling adds ~1.2 us; K-loop `barrier.cluster.wait()` stalls all threads per chunk. Cluster multicast only wins in persistent warp-specialized kernels using async `mbarrier.arrive.shared::cluster` (like `nvjet` `tile=20`). |
+| `AF3_CONF_QUEUE=1` (`releaseScratchStreamAll()` + queuing all 5 confidence heads) | Hang on 8-bit `--batch`, `+2.3 ms` 16-bit | Stream-ordered `cudaFreeAsync` on `STREAM` raced with `SIDE_STREAM` reads across batch folds. |
+| `AF3_UPSW_F16X2` on 8-bit `upSwiglu2WgK` | `+0.9 ms` at 261 | Extra f16x2 scale/pack path hurt 8-bit `upSwiglu2WgK`, whereas 16-bit `upSwigluF16_2WgK` won cleanly (`-0.6 ms` at 261, `-1.4 ms` at 522). Always test 8-bit and 16-bit arms independently. |
+| `f16`-accumulate `mma16816` for `Q@K^T` in `atomAttentionMMA1WH2` | `pLDDT 95.4 -> 31.8`, `pTM 0.947 -> 0.224` (102k NaNs in block 0) | Standalone random tests passed (`0.000488`), but real `targetFeat.encoder.blocks.0` activations reach `qg ∈ [-1697, +2110]` and `kv ∈ [-454, +445]`: `Q·K / sqrt(32) * log2(e)` overflows FP16 `65504` -> `+inf - (+inf) = NaN`. Keeping `f32` accumulation for `Q@K^T` while keeping `half` `pairLogits` (`uint2`) + `ex2.approx.f16x2` fixed it completely (`dRMSD 0.005–0.014 Å`) AND eliminated spill (`STACK:8 -> STACK:0`). |
 
 ---
 

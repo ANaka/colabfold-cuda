@@ -918,6 +918,212 @@ atomAttentionMMA1W(const half* __restrict__ qg, const float* __restrict__ qBias,
   }
 }
 
+// Hopper half-pairLogits + ex2.approx.f16x2 + zero-spill variant of atomAttentionMMA1W<32, 128, true> (AF3_ATOM_ATT_H2=1):
+// Cuts step-invariant pairLogits L2 traffic in half (float4 -> uint2), keeps Q@K^T and P@V in f32 accumulate (Q*K can
+// exceed FP16 max in targetFeat.encoder), halves MUFU.EX2 via ex2.approx.f16x2 interleaved with PV, and hits STACK:0.
+inline bool atomAttH2On() {
+  static const bool on = [] {
+    if (!hopperKernels()) return false;
+    if (getenv("AF3_ATOM_ATT1W") && !atoi(getenv("AF3_ATOM_ATT1W"))) return false;
+    if (getenv("AF3_ATOM_SWZ") && !atoi(getenv("AF3_ATOM_SWZ"))) return false;
+    return !(getenv("AF3_ATOM_ATT_H2") && !atoi(getenv("AF3_ATOM_ATT_H2")));
+  }();
+  return on;
+}
+template <int D, int KEYS>
+#if LF_REG_STAGES
+__global__ void __launch_bounds__(64, 4)
+#else
+__global__ void __launch_bounds__(64, 10)
+#endif
+atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBias,
+    const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
+    const half* __restrict__ pairLogitsH, half* __restrict__ out, int queries, int heads, float scale, int subsets,
+    float outScale = 1.f) {
+  static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
+  constexpr int LD = 32, HALF_K = KEYS / 2;
+  __shared__ __align__(16) half Ks[KEYS * LD];
+  __shared__ __align__(16) half Vs[KEYS * LD];
+  const int h = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const unsigned bx = (unsigned)blockIdx.x, subu = (unsigned)subsets;
+  unsigned sample, ss;
+  if (gridDim.x > subu) {
+    const unsigned ns = (unsigned)gridDim.x / subu;
+    ss = bx / ns; sample = bx - ss * ns;
+  } else {
+    sample = 0u; ss = bx;
+  }
+  const int s = (int)(sample * subu + ss);
+  int kIdx[KEYS / 16];
+#pragma unroll
+  for (int i = 0; i < KEYS / 16; ++i) {
+    const int key = i * 16 + (threadIdx.x >> 2);
+    const size_t gk = (size_t)ss * KEYS + key;
+    kIdx[i] = (__ldg(q2kMask + gk) != 0.f) ? __ldg(q2kIdx + gk) : -1;
+  }
+  const uint2* pl2 = reinterpret_cast<const uint2*>(pairLogitsH) + (((size_t)ss * heads + h) * 32 + warp * 16) * 32 + lane;
+  uint2 b2 = __ldg(pl2);
+  PDL_WAIT();
+  PDL_TRIGGER();
+  const int Wd = heads * D, W2 = 2 * Wd, c = (threadIdx.x & 3) * 8;
+  const size_t sampOff = (size_t)sample * q1;
+#pragma unroll
+  for (int i = 0; i < HALF_K / 16; ++i) {
+    const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ ((key & 3) * 8);
+    const bool live = kIdx[i] >= 0;
+    const half* src = kvAtomAll + (live ? (size_t)kIdx[i] + sampOff : 0) * W2 + h * D + c;
+    cpAsync16(Ks + key * LD + cs, src, live);
+    cpAsync16(Vs + key * LD + cs, src + Wd, live);
+  }
+  cpCommit();
+#pragma unroll
+  for (int i = HALF_K / 16; i < KEYS / 16; ++i) {
+    const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ ((key & 3) * 8);
+    const bool live = kIdx[i] >= 0;
+    const half* src = kvAtomAll + (live ? (size_t)kIdx[i] + sampOff : 0) * W2 + h * D + c;
+    cpAsync16(Ks + key * LD + cs, src, live);
+    cpAsync16(Vs + key * LD + cs, src + Wd, live);
+  }
+  cpCommit();
+  const int q0 = warp * 16, r0 = q0 + g;
+  const uint32_t i0 = (uint32_t)s * (uint32_t)queries + (uint32_t)r0;
+  const float qs = scale * LOG2E;
+  auto q2 = [&](uint32_t row, int e, float2 qb) -> uint32_t {
+    float2 f = __half22float2(__ldg(reinterpret_cast<const half2*>(qg + (size_t)row * W2 + h * D + e)));
+    return pack2((f.x + qb.x) * qs, (f.y + qb.y) * qs);
+  };
+  uint32_t qa[D / 16][4];
+#pragma unroll
+  for (int ks = 0; ks < D / 16; ++ks) {
+    const int e = ks * 16 + tig * 2;
+    const float2 qb0 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e)) : make_float2(0.f, 0.f);
+    const float2 qb1 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e + 8)) : make_float2(0.f, 0.f);
+    qa[ks][0] = q2(i0, e, qb0); qa[ks][1] = q2(i0 + 8u, e, qb0); qa[ks][2] = q2(i0, e + 8, qb1); qa[ks][3] = q2(i0 + 8u, e + 8, qb1);
+  }
+  auto toH2 = [](uint32_t u) -> __half2 { __half2 r; memcpy(&r, &u, 4); return r; };
+  auto ex2_h2 = [](uint32_t x) -> uint32_t {
+    uint32_t r;
+    asm("ex2.approx.f16x2 %0, %1;\n" : "=r"(r) : "r"(x));
+    return r;
+  };
+
+  float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
+  float o[D / 8][4] = {};
+
+  // Half 0: keys 0..63
+  cpWait<1>();
+  __syncthreads();
+  {
+    float sv[HALF_K / 8][4];
+    uint32_t kb[4];
+#pragma unroll
+    for (int nt = 0; nt < HALF_K / 8; ++nt) {
+      ldsm4(kb, Ks + (nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+      const float2 f0 = __half22float2(toH2(b2.x)), f1 = __half22float2(toH2(b2.y));
+      sv[nt][0] = f0.x; sv[nt][1] = f0.y; sv[nt][2] = f1.x; sv[nt][3] = f1.y;
+      b2 = __ldg(pl2 + (nt + 1) * 32);
+      mma16816(sv[nt], qa[0], kb[0], kb[1]);
+      mma16816(sv[nt], qa[1], kb[2], kb[3]);
+      m0 = fmaxf(m0, fmaxf(sv[nt][0], sv[nt][1]));
+      m1 = fmaxf(m1, fmaxf(sv[nt][2], sv[nt][3]));
+    }
+    m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 2));
+    m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 2));
+    uint32_t vb0[4], vb1[4];
+#pragma unroll
+    for (int t = 0; t < HALF_K / 16; ++t) {
+      uint32_t pa[4];
+      pa[0] = ex2_h2(pack2(sv[2 * t][0] - m0, sv[2 * t][1] - m0));
+      pa[1] = ex2_h2(pack2(sv[2 * t][2] - m1, sv[2 * t][3] - m1));
+      pa[2] = ex2_h2(pack2(sv[2 * t + 1][0] - m0, sv[2 * t + 1][1] - m0));
+      pa[3] = ex2_h2(pack2(sv[2 * t + 1][2] - m1, sv[2 * t + 1][3] - m1));
+      const float2 f0 = __half22float2(__hadd2(toH2(pa[0]), toH2(pa[2])));
+      const float2 f1 = __half22float2(__hadd2(toH2(pa[1]), toH2(pa[3])));
+      l0 += f0.x + f0.y; l1 += f1.x + f1.y;
+      ldsm4t(vb0, Vs + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
+      ldsm4t(vb1, Vs + (t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      mma16816(o[0], pa, vb0[0], vb0[1]);
+      mma16816(o[1], pa, vb0[2], vb0[3]);
+      mma16816(o[2], pa, vb1[0], vb1[1]);
+      mma16816(o[3], pa, vb1[2], vb1[3]);
+    }
+  }
+
+  // Half 1: keys 64..127
+  cpWait<0>();
+  __syncthreads();
+  {
+    float sv[HALF_K / 8][4];
+    float m0_1 = -1e30f, m1_1 = -1e30f;
+    uint32_t kb[4];
+#pragma unroll
+    for (int nt = 0; nt < HALF_K / 8; ++nt) {
+      ldsm4(kb, Ks + (HALF_K + nt * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+      const float2 f0 = __half22float2(toH2(b2.x)), f1 = __half22float2(toH2(b2.y));
+      sv[nt][0] = f0.x; sv[nt][1] = f0.y; sv[nt][2] = f1.x; sv[nt][3] = f1.y;
+      if (nt + 1 < HALF_K / 8) b2 = __ldg(pl2 + (HALF_K / 8 + nt + 1) * 32);
+      mma16816(sv[nt], qa[0], kb[0], kb[1]);
+      mma16816(sv[nt], qa[1], kb[2], kb[3]);
+      m0_1 = fmaxf(m0_1, fmaxf(sv[nt][0], sv[nt][1]));
+      m1_1 = fmaxf(m1_1, fmaxf(sv[nt][2], sv[nt][3]));
+    }
+    m0_1 = fmaxf(m0_1, __shfl_xor_sync(~0u, m0_1, 1)); m0_1 = fmaxf(m0_1, __shfl_xor_sync(~0u, m0_1, 2));
+    m1_1 = fmaxf(m1_1, __shfl_xor_sync(~0u, m1_1, 1)); m1_1 = fmaxf(m1_1, __shfl_xor_sync(~0u, m1_1, 2));
+    const float m0_new = fmaxf(m0, m0_1), m1_new = fmaxf(m1, m1_1);
+    const float alpha0 = exp2f(m0 - m0_new), alpha1 = exp2f(m1 - m1_new);
+    l0 *= alpha0; l1 *= alpha1;
+#pragma unroll
+    for (int et = 0; et < D / 8; ++et) {
+      o[et][0] *= alpha0; o[et][1] *= alpha0;
+      o[et][2] *= alpha1; o[et][3] *= alpha1;
+    }
+    uint32_t vb0[4], vb1[4];
+#pragma unroll
+    for (int t = 0; t < HALF_K / 16; ++t) {
+      uint32_t pa[4];
+      pa[0] = ex2_h2(pack2(sv[2 * t][0] - m0_new, sv[2 * t][1] - m0_new));
+      pa[1] = ex2_h2(pack2(sv[2 * t][2] - m1_new, sv[2 * t][3] - m1_new));
+      pa[2] = ex2_h2(pack2(sv[2 * t + 1][0] - m0_new, sv[2 * t + 1][1] - m0_new));
+      pa[3] = ex2_h2(pack2(sv[2 * t + 1][2] - m1_new, sv[2 * t + 1][3] - m1_new));
+      const float2 f0 = __half22float2(__hadd2(toH2(pa[0]), toH2(pa[2])));
+      const float2 f1 = __half22float2(__hadd2(toH2(pa[1]), toH2(pa[3])));
+      l0 += f0.x + f0.y; l1 += f1.x + f1.y;
+      ldsm4t(vb0, Vs + (HALF_K + t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
+      ldsm4t(vb1, Vs + (HALF_K + t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      mma16816(o[0], pa, vb0[0], vb0[1]);
+      mma16816(o[1], pa, vb0[2], vb0[3]);
+      mma16816(o[2], pa, vb1[0], vb1[1]);
+      mma16816(o[3], pa, vb1[2], vb1[3]);
+    }
+  }
+  half2 ga[D / 8], gb[D / 8];
+#pragma unroll
+  for (int et = 0; et < D / 8; ++et) {
+    const int e = et * 8 + tig * 2;
+    ga[et] = __ldg(reinterpret_cast<const half2*>(qg + (size_t)i0 * W2 + Wd + h * D + e));
+    gb[et] = __ldg(reinterpret_cast<const half2*>(qg + (size_t)(i0 + 8u) * W2 + Wd + h * D + e));
+  }
+  l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+  l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+  const float inv0 = fdividef(outScale, l0), inv1 = fdividef(outScale, l1);
+  auto sg2 = [](half2 x) -> uint32_t {
+    uint32_t u = *reinterpret_cast<const uint32_t*>(&x), h, t, r;
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(u), "r"(0x38003800u));
+    asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
+    asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
+    return r;
+  };
+#pragma unroll
+  for (int et = 0; et < D / 8; ++et) {
+    const int e = et * 8 + tig * 2;
+    uint32_t r0, r1;
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(pack2(o[et][0] * inv0, o[et][1] * inv0)), "r"(sg2(ga[et])));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(pack2(o[et][2] * inv1, o[et][3] * inv1)), "r"(sg2(gb[et])));
+    *reinterpret_cast<uint32_t*>(out + (size_t)i0 * Wd + h * D + e) = r0;
+    *reinterpret_cast<uint32_t*>(out + (size_t)(i0 + 8u) * Wd + h * D + e) = r1;
+  }
+}
+
 // rf3's q/k LayerNorm in an atom block: per atom row, q (with its bias, which the attention then
 // does not add again) and k each normalised over heads x dimension, scale and offset; a warp a row.
 // Keys are normalised per atom before the gather - the same arithmetic on every real key (a padded
@@ -1074,14 +1280,24 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
       static const bool att1w = !(getenv("AF3_ATOM_ATT1W") && !atoi(getenv("AF3_ATOM_ATT1W")));
       static const bool attSwz = !(getenv("AF3_ATOM_SWZ") && !atoi(getenv("AF3_ATOM_SWZ")));
-      auto k = att1w ? (attSwz ? atomAttentionMMA1W<32, 128, true> : atomAttentionMMA1W<32, 128, false>)
-                     : atomAttentionMMA<32, 128>;
-      if (pdl && fusedQkv) pdlLaunch(k, grid, dim3(64), (size_t)0,
-        (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
-        qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
-      else k<<<grid, 64, 0, STREAM>>>(
-        qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
-        qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
+      if (atomAttH2On()) {
+        const half* plH = reinterpret_cast<const half*>(bc.pairLogits) + (size_t)(part ? ATOM_S0 : 0) * heads * sh.queries * sh.keys;
+        if (pdl && fusedQkv) pdlLaunch(atomAttentionMMA1WH2<32, 128>, grid, dim3(64), (size_t)0,
+          (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
+          plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale);
+        else atomAttentionMMA1WH2<32, 128><<<grid, 64, 0, STREAM>>>(
+          qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
+          plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale);
+      } else {
+        auto k = att1w ? (attSwz ? atomAttentionMMA1W<32, 128, true> : atomAttentionMMA1W<32, 128, false>)
+                       : atomAttentionMMA<32, 128>;
+        if (pdl && fusedQkv) pdlLaunch(k, grid, dim3(64), (size_t)0,
+          (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
+          qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
+        else k<<<grid, 64, 0, STREAM>>>(
+          qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
+          qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
+      }
     }
     else
       atomAttentionFusedK<T><<<grid, warps * 32, smem, STREAM>>>(
@@ -1673,11 +1889,43 @@ __global__ void packAtomPairLogitsMMAK(const float* __restrict__ pl, const float
   out[idx] = make_float4((b0.x + mb(qm0, km.x)) * LOG2E, (b0.y + mb(qm0, km.y)) * LOG2E,
                          (b1.x + mb(qm1, km.x)) * LOG2E, (b1.y + mb(qm1, km.y)) * LOG2E);
 }
+__global__ void packAtomPairLogitsMMAK_H2(const float* __restrict__ pl, const float* __restrict__ qMask,
+                                          const float* __restrict__ kMask, uint2* __restrict__ out,
+                                          int subsets, int heads, bool keyMasked) {
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t total = (size_t)subsets * heads * 32 * 32;
+  if (idx >= total) return;
+  int lane = (int)(idx & 31), g = lane >> 2, tig = lane & 3;
+  size_t rest = idx >> 5;
+  int nt = (int)(rest & 15); rest >>= 4;
+  int warp = (int)(rest & 1); rest >>= 1;
+  int h = (int)(rest % (unsigned)heads), ss = (int)(rest / (unsigned)heads);
+  int r0 = warp * 16 + g, r1 = r0 + 8, nkey = nt * 8 + tig * 2;
+  const float* pl0 = pl + (((size_t)ss * heads + h) * 32 + r0) * 128 + nkey;
+  const float* pl1 = pl + (((size_t)ss * heads + h) * 32 + r1) * 128 + nkey;
+  float2 b0 = __ldg(reinterpret_cast<const float2*>(pl0)), b1 = __ldg(reinterpret_cast<const float2*>(pl1));
+  float2 km = __ldg(reinterpret_cast<const float2*>(kMask + (size_t)ss * 128 + nkey));
+  float qm0 = __ldg(qMask + (size_t)ss * 32 + r0), qm1 = __ldg(qMask + (size_t)ss * 32 + r1);
+  auto mb = [&](float qm, float k) {
+    return keyMasked ? -1e9f * ((1.f - qm) + (1.f - k)) : 1e9f * (qm - 1.f) * (k - 1.f);
+  };
+  auto cl = [](float v) { return fmaxf(-30000.f, fminf(30000.f, v * LOG2E)); };
+  out[idx] = make_uint2(pack2(cl(b0.x + mb(qm0, km.x)), cl(b0.y + mb(qm0, km.y))),
+                        pack2(cl(b1.x + mb(qm1, km.x)), cl(b1.y + mb(qm1, km.y))));
+}
 inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float* qMask, const float* kMask,
                                   int subsets, int heads, int D, int queries, int keys, bool keyMasked) {
   if (!ATOM_HALF || D != 32 || queries != 32 || keys != 128 || logits.empty()) return;
   size_t per = (size_t)subsets * heads * 32 * 128;
   float* tmp = scratch<float>("apl.flat", per);
+  if (atomAttH2On()) {
+    for (float* pl : logits) {
+      packAtomPairLogitsMMAK_H2<<<blocks(per / 4), 256, 0, STREAM>>>(
+        pl, qMask, kMask, reinterpret_cast<uint2*>(tmp), subsets, heads, keyMasked);
+      CK(cudaMemcpyAsync(pl, tmp, per * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+    }
+    return;
+  }
   for (float* pl : logits) {
     packAtomPairLogitsMMAK<<<blocks(per / 4), 256, 0, STREAM>>>(
       pl, qMask, kMask, reinterpret_cast<float4*>(tmp), subsets, heads, keyMasked);
