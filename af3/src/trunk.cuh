@@ -2283,15 +2283,32 @@ void msaBlock(Trunk& t, int k, bool last) {
   // the outer product off the pre-update MSA (AF3), or off the updated one (OpenDDE, boltz2)
   bool updateFirst = M.flag("trunk.dialect.msaUpdateBeforeOuterProduct");
   T *lnOpm = nullptr, *lnAtt = nullptr;
-  // (the outer product's and the attention's LayerNorms in one pass where both fit whole, at the most rows a pass reads)
+  // (the outer product's and the attention's LayerNorms in one pass where both fit whole, at the most rows a pass reads;
+  // on the last MSA block msaAttention does not run, so skip computing lnAtt: in FP8 let gopm::inK8 fuse LN in-register,
+  // in 16-bit compute only lnOpm via single layerNorm2. AF3_MSA_LAST_LN=0 restores the legacy dual LN.)
+  static const bool msaLastLnOpt = !(getenv("AF3_MSA_LAST_LN") && !atoi(getenv("AF3_MSA_LAST_LN")));
   if (!updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
       && roomFor(2 * (size_t)t.Smax * t.n * t.Cm * sizeof(T), {"opm.ln", "msaatt.ln"})) {
     size_t rows = (size_t)t.S * t.n;
-    lnOpm = scratch<T>("opm.ln", rows * t.Cm);
-    lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
-    layerNormDual2<float, T>(t.msa, lnOpm, lnAtt, rows, t.Cm,
-                             B + ".outerProductMean.layerNormInputScale", B + ".outerProductMean.layerNormInputOffset",
-                             B + ".msaAttention1.actNormScale", B + ".msaAttention1.actNormOffset");
+    bool opm8FuseLast = false;
+    if constexpr (std::is_same_v<T, half>) {
+      static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
+      const int Oopm = (int)M.meta(B + ".outerProductMean.outerChannels", 32);
+      opm8FuseLast = last && msaLastLnOpt && opm8On && t.S > OPM_SHALLOW
+                     && !hasW(B + ".outerProductMean.leftProjectionBias") && gopm::hasPlain8(t.Cm, Oopm, false);
+    }
+    if (!opm8FuseLast) {
+      lnOpm = scratch<T>("opm.ln", rows * t.Cm);
+      if (last && msaLastLnOpt) {
+        layerNorm2<float, T>(t.msa, lnOpm, rows, t.Cm,
+                             B + ".outerProductMean.layerNormInputScale", B + ".outerProductMean.layerNormInputOffset");
+      } else {
+        lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
+        layerNormDual2<float, T>(t.msa, lnOpm, lnAtt, rows, t.Cm,
+                                 B + ".outerProductMean.layerNormInputScale", B + ".outerProductMean.layerNormInputOffset",
+                                 B + ".msaAttention1.actNormScale", B + ".msaAttention1.actNormOffset");
+      }
+    }
   }
   if (!updateFirst) { outerProductMean<T>(t, B + ".outerProductMean", lnOpm); stage("msa.opm"); }
   // Preserve the outer product's input and normalization path. In

@@ -242,7 +242,7 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
   }
-  if (elect) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+  if (elect) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #else
   if (threadIdx.x == 0) __trap();
 #endif

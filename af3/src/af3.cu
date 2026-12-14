@@ -883,7 +883,11 @@ static int foldMain(int argc, char** argv) {
     // ...and the encoder's per-token-pair projection and its pair MLP's temporaries, which only its preparation
     // reads (folded into the atom pairs' conditioning): held through every step they were 8.8 GB of the
     // sampler's peak at 10761 tokens (branch tier2-host-pair)
-    releaseScratch({ "dt.pn", "dt.flat", "enc.tpln", "enc.tp", "enc.h1", "enc.h2" });
+    static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") && atoi(getenv("AF3_PREP_STREAM_ALL"));
+    if (streamAll && mg::WORLD == 1 && sh::DLO < 0)
+      releaseScratchStream({ "dt.pn", "dt.flat", "enc.tpln", "enc.tp", "enc.h1", "enc.h2" });
+    else
+      releaseScratch({ "dt.pn", "dt.flat", "enc.tpln", "enc.tp", "enc.h1", "enc.h2" });
     // ...and on a card short of room the conditioning pair itself: the steps read the precomputed
     // single conditioning, the prepared encoder and the cached logits, never the pair (DCACHE stays
     // ready - its single base is what a later batch's precompute reads)

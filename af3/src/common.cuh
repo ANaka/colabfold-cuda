@@ -1825,6 +1825,34 @@ inline void releaseScratch(std::initializer_list<const char*> names) {
   }
   if (synced) pages::keepCardFree();
 }
+// Stream-ordered release for single-stream scratch (on STREAM only): frees cudaMallocFromPoolAsync buffers via
+// cudaFreeAsync(p, STREAM) without stalling the host on lfDeviceSynchronize(), while preserving exact pool reuse and
+// addresses. Falls back to synchronous releaseScratch() if any matching buffer is in pages::BUFS (SCRATCH_DIRECT).
+inline void releaseScratchStream(std::initializer_list<const char*> names) {
+  static const bool on = !(getenv("AF3_SKIP_PREP_SYNC") && !atoi(getenv("AF3_SKIP_PREP_SYNC")));
+  if (!on) { releaseScratch(names); return; }
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  if (capturing != cudaStreamCaptureStatusNone) return;
+  std::set<std::string> slots, kept;
+  for (auto& [name, k] : SHARED_SLOT) {
+    if (scratchNameMatches(name, names)) slots.insert("slot." + std::to_string(k));
+    else if (SLOT_CAPTURED.count(k)) kept.insert("slot." + std::to_string(k));
+  }
+  for (auto& k : kept) slots.erase(k);
+  for (auto& [name, slot] : SCRATCH) {
+    if (!slot.first) continue;
+    if (!scratchNameMatches(name, names) && !slots.count(name)) continue;
+    if (pages::BUFS.count(slot.first)) { releaseScratch(names); return; }
+  }
+  bool any = false;
+  for (auto& [name, slot] : SCRATCH) {
+    if (!slot.first) continue;
+    if (!scratchNameMatches(name, names) && !slots.count(name)) continue;
+    if (!any) { any = true; ++SCRATCH_RELEASES; ++MEM_GEN; }
+    CK(cudaFreeAsync(slot.first, STREAM));
+    slot = {nullptr, 0};
+  }
+}
 // Whether `bytes` more would fit on the card now with an eighth of it to spare - for the memory levers that
 // cost time (blocked contractions, recomputed biases), which only a short card should pay. Scratch held
 // under any of `held` already counts toward it, since the whole form would reuse it.
