@@ -470,15 +470,41 @@ struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPl
 struct ChainTm { int nc = 0; int* chainOf = nullptr; float* tables = nullptr; };
 inline ChainTm chainTmTables(const int* chainOfToken, const float* seq, int n, const float* centres, int bins, const std::string& tag,
                              bool otherChains = false) {
+  // (opus-55-opt-h100: stage through TLS pinned memory + cache per fold so confidenceHead avoids cudaStreamSynchronize
+  //  in the middle of every sample's head)
+  struct PinSlot {
+    int* of = nullptr; float* tab = nullptr; size_t ofCap = 0, tabCap = 0;
+    uint64_t atomGen = ~0ull, scratchRel = ~0ull; int n = 0, bins = 0, nc = 0; bool other = false;
+    int* devOf = nullptr; float* devTab = nullptr;
+  };
+  static LF_TLS std::map<std::string, PinSlot> pins;
+  static LF_TLS bool pinHooked = false;
+  if (!pinHooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, s] : pins) { if (s.of) CK(cudaFreeHost(s.of)); if (s.tab) CK(cudaFreeHost(s.tab)); }
+      pins.clear();
+    });
+    pinHooked = true;
+  }
+  PinSlot& ps = pins[tag];
   const ptm::Layout L = ptm::layout(chainOfToken, seq, n);   // (cpp/featurise/ptm.h: every port's definition)
   const std::vector<int>& of = L.of;
   const std::vector<float> tab = ptm::tables(L, centres, bins, otherChains);
   ChainTm c; c.nc = L.nc();
   c.chainOf = scratch<int>(tag + ".chainOf", n);
   c.tables = scratch<float>(tag + ".chainTables", tab.size());
-  CK(cudaMemcpyAsync(c.chainOf, of.data(), n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-  CK(cudaMemcpyAsync(c.tables, tab.data(), tab.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
-  CK(cudaStreamSynchronize(STREAM));   // (of, tab are this function's)
+  if (ps.atomGen == SCORE_ATOMS_GEN && ps.scratchRel == SCRATCH_RELEASES && ps.n == n && ps.bins == bins &&
+      ps.other == otherChains && ps.devOf == c.chainOf && ps.devTab == c.tables && ps.nc == c.nc) {
+    return c;
+  }
+  if (ps.ofCap < (size_t)n) { if (ps.of) CK(cudaFreeHost(ps.of)); CK(cudaMallocHost(&ps.of, (size_t)n * sizeof(int))); ps.ofCap = (size_t)n; }
+  if (ps.tabCap < tab.size()) { if (ps.tab) CK(cudaFreeHost(ps.tab)); CK(cudaMallocHost(&ps.tab, tab.size() * sizeof(float))); ps.tabCap = tab.size(); }
+  memcpy(ps.of, of.data(), (size_t)n * sizeof(int));
+  memcpy(ps.tab, tab.data(), tab.size() * sizeof(float));
+  CK(cudaMemcpyAsync(c.chainOf, ps.of, (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  CK(cudaMemcpyAsync(c.tables, ps.tab, tab.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  ps.atomGen = SCORE_ATOMS_GEN; ps.scratchRel = SCRATCH_RELEASES; ps.n = n; ps.bins = bins; ps.nc = c.nc;
+  ps.other = otherChains; ps.devOf = c.chainOf; ps.devTab = c.tables;
   return c;
 }
 
@@ -536,9 +562,10 @@ inline void foldDualOutputs() {
 // pTM and ipTM off the PAE logits' per-pair GLOBAL TM terms: the best anchor's mean over the pairs it selects (ipTM:
 // other chains only), the anchors the tokens with frames (tokenFrameMask; AF3's pae_single_mask). shared/heads/tm-score.js.
 // out.tmTerm takes the INTERFACE terms (chain): what the chain-level scores are reduced from
-inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std::vector<float> chain, const float* seqMask, int n) {
+inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std::vector<float> chain, const float* seqMask, int n,
+                         const float* hostSeq = nullptr) {
   std::vector<float> seqBuf;
-  const float* seq = hostSeqMask(seqMask, n, seqBuf);
+  const float* seq = hostSeq ? hostSeq : hostSeqMask(seqMask, n, seqBuf);
   const int* asym = M.i("batch.asymId");
   const std::vector<char> frame = tokenFrameMask(n);
   auto reduce = [&](bool interOnly) {
@@ -565,6 +592,7 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
 struct ConfDeferred {
   float* pin = nullptr; size_t cap = 0; cudaEvent_t ev = nullptr;
   size_t pairs = 0, plddtN = 0; int n = 0, dense = 0; const float* seqMask = nullptr;
+  std::vector<float> seqBuf; const float* hostSeq = nullptr;
   bool hasPde = true;
 };
 inline LF_TLS ConfDeferred* CONF_DEFER = nullptr;
@@ -854,6 +882,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     CK(cudaMemcpyAsync(d.pin + nMat * pairs, CONF_PLDDT_DEV, pd * 4, cudaMemcpyDeviceToHost, STREAM));
     CK(cudaEventRecord(d.ev, STREAM));
     d.pairs = pairs; d.plddtN = pd; d.n = n; d.dense = dense; d.seqMask = seqMask; d.hasPde = needPde;
+    d.seqBuf.clear(); d.hostSeq = hostSeqMask(seqMask, n, d.seqBuf);
     return out;
   }
   std::vector<float> tmHost(pairs), chainHost(pairs);
@@ -879,7 +908,7 @@ inline ConfidenceOut confidenceFinish(ConfDeferred& d) {
   if (d.hasPde) out.pde.assign(d.pin + 3 * p, d.pin + 4 * p);
   std::vector<float> tmHost(d.pin, d.pin + p), chainHost(d.pin + p, d.pin + 2 * p);
   finishConfidencePlddt(out, d.n, d.dense);
-  confidenceTm(out, tmHost, std::move(chainHost), d.seqMask, d.n);
+  confidenceTm(out, tmHost, std::move(chainHost), d.seqMask, d.n, d.hostSeq);
   return out;
 }
 // Several GPUs on a sharded pair (sharded.cuh): the head on this rank's rows - its pair a copy of the trunk's slab, its

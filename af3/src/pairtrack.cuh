@@ -1324,7 +1324,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       const int np8 = trianglePlaneSize(n);
       const size_t cs8 = (size_t)np8 * np8;
       if (C == tri90::CZ && hopperTriangle16(n)) {
-        triangle256Bf16(pair, mask, n, np8, pre, outgoing, alpha, into(pair));
+        triangle256Bf16(pair, mask, n, n <= 320 ? ((n + 15) & ~15) : np8, pre, outgoing, alpha, into(pair));
         return;
       }
       if (f8) {
@@ -2588,6 +2588,20 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         const bool k8 = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
         static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
         const bool q8 = k8 && q8on;
+        // H100A a19a7e2 / OPUS 4b2385b: keep a single projection grid across incoming triangle,
+        // row attention and column attention when both fusions fit in memory.
+        static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
+        const bool extend = k8 ? q8 && n <= 13 * fl90::BK : n <= 1400;
+        if (chain && extend && R == maxR && R < (size_t)n) {
+          const size_t last = n % R ? n % R : R;
+          const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
+                               (size_t)heads * n * ((n + 7) / 8 * 8) * sizeof(half);
+          if (last >= 64 && last * n >= (size_t)h90Min() * h90Min() &&
+              !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
+              !hasW(pre + ".pairAttention2.gatingQueryBias") &&
+              lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))
+            R = n;
+        }
         if (R == (size_t)n && (!k8 || (q8 && n >= 320))) {
           const int stride = (n + 7) / 8 * 8;
           const std::string gPre = pre + ".pairAttention1";

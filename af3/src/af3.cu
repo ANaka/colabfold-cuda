@@ -734,6 +734,11 @@ static int foldMain(int argc, char** argv) {
     // (out == "/dev/null": no confidences file is written unless many samples write their own)
     const bool needContact = out != "/dev/null";
     std::vector<float> contact = (sharded(t) || !needContact) ? std::vector<float>() : contactProbabilities(t);
+    // (opus-55-opt-h100: render contact_probs JSON right after trunk so it finishes behind the 300+ ms diffusion)
+    static const bool contactOnce = !(getenv("AF3_CONTACT_ONCE") && !atoi(getenv("AF3_CONTACT_ONCE")));
+    std::shared_future<std::string> contactText;
+    if (contactOnce && (seedList.size() > 1 || samples > 1) && !contact.empty())
+      contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
@@ -1087,23 +1092,48 @@ static int foldMain(int argc, char** argv) {
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
     foldAtoms();                     // (built here, before any thread reads it)
-    // the contact matrix's text, the same in every sample's confidences file of this trunk: rendered once, beside the
-    // first head (AF3_CONTACT_ONCE=0: each sample's writer renders its own)
-    static const bool contactOnce = !(getenv("AF3_CONTACT_ONCE") && !atoi(getenv("AF3_CONTACT_ONCE")));
-    std::shared_future<std::string> contactText;
-    if (contactOnce && many && !contact.empty())
+    if (contactOnce && many && !contact.empty() && !contactText.valid())
       contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
     static const bool confDeferOn = !(getenv("AF3_CONF_DEFER") && !atoi(getenv("AF3_CONF_DEFER")));
-    static LF_TLS ConfDeferred confSlots[2];
-    std::unique_ptr<SampleDone> pendD; ConfDeferred* pendSlot = nullptr;
-    auto post = [&](std::unique_ptr<SampleDone> d, ConfidenceOut ck) {
-      d->ck = std::move(ck);
+    // (opus-55-opt-h100: one pinned ConfDeferred slot per sample + pinned beta staging + launch all structureScores in
+    //  parallel right after diffusion so all 5 confidence heads run back-to-back with zero GPU bubbles and all clash/
+    //  disorder scoring finishes before the last head)
+    static LF_TLS std::vector<ConfDeferred> confSlots;
+    static LF_TLS float* pinBeta = nullptr; static LF_TLS size_t pinBetaCap = 0;
+    static LF_TLS bool confSlotsHooked = false;
+    if (!confSlotsHooked) {
+      FORGET_HOOKS.push_back([] {
+        for (auto& s : confSlots) { if (s.pin) CK(cudaFreeHost(s.pin)); if (s.ev) CK(cudaEventDestroy(s.ev)); }
+        confSlots.clear();
+        if (pinBeta) { CK(cudaFreeHost(pinBeta)); pinBeta = nullptr; pinBetaCap = 0; }
+      });
+      confSlotsHooked = true;
+    }
+    if (confSlots.size() < cn) confSlots.resize(cn);
+    const size_t betaNeed = cn * (size_t)nD * 3;
+    if (pinBetaCap < betaNeed) {
+      if (pinBeta) CK(cudaFreeHost(pinBeta));
+      CK(cudaMallocHost(&pinBeta, betaNeed * sizeof(float)));
+      pinBetaCap = betaNeed;
+    }
+    std::vector<std::unique_ptr<SampleDone>> samplesD(cn);
+    for (int k = 0; k < (int)cn; ++k) {
+      auto d = std::make_unique<SampleDone>();
+      d->sd = runs[c0 + k].first; d->sk = runs[c0 + k].second; d->k = k;
+      d->xk.assign(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
+      if (!structural)
+        d->scoring = std::async(std::launch::async, [dp = d.get()] { return structureScores(dp->xk); });
+      samplesD[k] = std::move(d);
+    }
+    auto post = [&](std::unique_ptr<SampleDone> d, ConfidenceOut ck, ConfDeferred* slot = nullptr) {
+      if (!slot) d->ck = std::move(ck);
       if (many) {
         std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(d->sd) : std::string()) + "_sample" + std::to_string(d->sk);
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, contactText] {
+      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, n = t.n, dense, &contact, contactText] {
+        if (slot) dp->ck = confidenceFinish(*slot);
         dp->ss = dp->scoring.get();                    // AF3's clash and disorder terms, this sample's
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
@@ -1114,33 +1144,22 @@ static int foldMain(int argc, char** argv) {
                            contactText.valid() ? &contactText.get() : nullptr);
       }));
     };
-    auto finishPending = [&] {
-      if (!pendD) return;
-      auto c0 = clock();
-      ConfidenceOut pc = confidenceFinish(*pendSlot);
-      confMs += ms(c0, clock());
-      post(std::move(pendD), std::move(pc));
-      pendD = nullptr; pendSlot = nullptr;
-    };
+    ConfDeferred* lastDeferSlot = nullptr;
+    auto confStart = clock();
     for (int k = 0; k < (int)cn; ++k) {
-      const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
-      auto d = std::make_unique<SampleDone>();
-      d->xk.assign(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
+      auto d = std::move(samplesD[k]);
       std::vector<float>& xk = d->xk;
-      // AF3's clash and disorder terms read the coordinates alone, so they start now, beside this sample's confidence
-      // head rather than after it (8.3 ms of host work at 2,106 atoms, the head 6.4: a one-sample fold waited for all of it)
       auto startScoring = [&] { d->scoring = std::async(std::launch::async, [dp = d.get()] { return structureScores(dp->xk); }); };
-      if (!structural) startScoring();
       auto s1 = clock();
       // pseudo-beta off the structure, then the confidence head
-      std::vector<float> beta((size_t)nD * 3);
+      float* beta = pinBeta + (size_t)k * nD * 3;
       // (rf3's head too: its distance embedding reads atomworks' representative atom - CB, CA for glycine, C4/C2 for a
       // nucleotide - which is this pseudo-beta; it read CA here, pae 0.11 / pde 0.16 off stock RF3 on a plain protein,
       // sokrypton/alphafold3 cc727dd. confidenceCaDgram keeps rf3's own binning)
       for (int r = 0; r < nD; ++r) for (int a = 0; a < 3; ++a)
         beta[r * 3 + a] = pbMask[r] ? xk[(size_t)pbIdx[r] * 3 + a] : 0.f;
-      float* dBeta = scratch<float>("conf.beta", beta.size());
-      CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+      float* dBeta = scratch<float>("conf.beta", (size_t)nD * 3);
+      CK(cudaMemcpyAsync(dBeta, beta, (size_t)nD * 3 * sizeof(float), cudaMemcpyHostToDevice, STREAM));
       ConfidenceOut ck;
       bool deferHere = false;
       if (structural) {
@@ -1212,7 +1231,7 @@ static int foldMain(int argc, char** argv) {
         const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
         const size_t trunkPairB = (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4);
         deferHere = confDeferOn && !shortHere && !(M.flag("trunk.dialect.chaiConfidence"));
-        CONF_DEFER = deferHere ? &confSlots[k & 1] : nullptr;
+        CONF_DEFER = deferHere ? &confSlots[k] : nullptr;
         ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, last && shortHere,
                             [&] {     // (only where what the head still makes - its triangle's b, a whole bf16 pair - would not fit
                                       // beside it: parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
@@ -1230,17 +1249,18 @@ static int foldMain(int argc, char** argv) {
         releaseConcatCopies(); memReport("confidence");
         }
       }
-      confMs += ms(s1, clock());
-      d->sd = sd; d->sk = sk; d->k = k;
-      if (deferHere) {                 // (queued: the sample before is finished while this one runs)
-        finishPending();
-        pendD = std::move(d); pendSlot = &confSlots[k & 1];
+      if (deferHere) {                 // (queued: finishes on its own thread once its GPU copy event completes)
+        lastDeferSlot = &confSlots[k];
+        post(std::move(d), ConfidenceOut{}, lastDeferSlot);
         continue;
       }
-      finishPending();
+      confMs += ms(s1, clock());
       post(std::move(d), std::move(ck));
     }
-    finishPending();
+    if (lastDeferSlot) {
+      CK(cudaEventSynchronize(lastDeferSlot->ev));
+      confMs += ms(confStart, clock());
+    }
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
     for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)

@@ -55,7 +55,7 @@ template <int NA, bool HAS_TR2> struct TLay {
   static_assert(2 * NA * OSTR * 4 <= O_X, "atomFfn90LnTK epilogue scratch");
 };
 
-template <bool HAS_TR2, int NA>
+template <bool HAS_TR2, int NA, bool NO_RES = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "mmaSST supports NA=80 or NA=96");
@@ -186,13 +186,15 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       if (row < p.A) {
         const int pr = (row < p.q1) ? row : (row % p.q1);
         float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
-        const uint2 y = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane);
-        const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
+        if constexpr (!NO_RES) {
+          const uint2 y = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane);
+          const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
+          const float4 dv = u2f4(y);
+          v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
+          reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
+        }
         const float4 sc = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
         const float4 sh = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
-        const float4 dv = u2f4(y);
-        v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
-        reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
         float sum = (v.x + v.y) + (v.z + v.w);
 #pragma unroll
         for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
@@ -298,6 +300,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       } else {
         const int pr = (row < p.q1) ? row : (row % p.q1);
         float4 xv = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
+        if constexpr (NO_RES) {
+          const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
+          const float4 av = u2f4(__ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane));
+          xv.x += av.x * gv.x; xv.y += av.y * gv.y; xv.z += av.z * gv.z; xv.w += av.w * gv.w;
+        }
         const float4 tgv = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
         xv.x += (v0.x + v1.x) * tgv.x; xv.y += (v0.y + v1.y) * tgv.y;
         xv.z += (v0.z + v1.z) * tgv.z; xv.w += (v0.w + v1.w) * tgv.w;
@@ -356,10 +363,17 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
         } else {
           const int pr = (row < p.q1) ? row : (row % p.q1);
           float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
-          if (p.prevY) {
-            const float4 yy = u2f4(__ldg(reinterpret_cast<const uint2*>(p.prevY + (size_t)row * 128) + lane));
-            const float4 pg = __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr * 128) + lane);
-            v.x += yy.x * pg.x; v.y += yy.y * pg.y; v.z += yy.z * pg.z; v.w += yy.w * pg.w;
+          if (p.prevY || p.prevAtt) {
+            if (p.prevAtt) {
+              const float4 ya = u2f4(__ldg(reinterpret_cast<const uint2*>(p.prevAtt + (size_t)row * 128) + lane));
+              const float4 pag = __ldg(reinterpret_cast<const float4*>(p.prevAttGate + (size_t)pr * 128) + lane);
+              v.x += ya.x * pag.x; v.y += ya.y * pag.y; v.z += ya.z * pag.z; v.w += ya.w * pag.w;
+            }
+            if (p.prevY) {
+              const float4 yy = u2f4(__ldg(reinterpret_cast<const uint2*>(p.prevY + (size_t)row * 128) + lane));
+              const float4 pg = __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr * 128) + lane);
+              v.x += yy.x * pg.x; v.y += yy.y * pg.y; v.z += yy.z * pg.z; v.w += yy.w * pg.w;
+            }
             if (p.prevMask) {
               const float pm = __ldg(p.prevMask + pr);
               v.x *= pm; v.y *= pm; v.z *= pm; v.w *= pm;
@@ -449,17 +463,18 @@ template <int NA> static constexpr int Q4LNT_SMEM_V = 4 * NA * 128 + 4 * WUP_B +
 static_assert(4 * 80 * 272 <= 4 * WUP_B && Q4LNT_SMEM_V<80> <= 232448, "atomQkv90LnTK<80> staging");
 static_assert(4 * 96 * 272 <= 4 * WUP_B && Q4LNT_SMEM_V<96> <= 232448, "atomQkv90LnTK<96> staging");
 
-// Pick the atom tile N in {64, 80, 96} that minimizes the busiest SM's rows (waves * NA), breaking ties by fewer waves.
-// On 114 SMs: 10,560 atoms -> NA=96 (1x96 vs 2x64); 21,120 atoms -> NA=96 (2x96 vs 3x64).
+// Pick the atom tile N in {64, 80, 96} that minimizes the busiest SM's rows (waves * NA), breaking ties by fewer waves
+// (unless strictRows is set, for noResidual/prevAtt parallel paths where NA=96 only wins when it strictly cuts rows/SM).
+// On 114 SMs: 10,560 atoms -> NA=96 (1x96 vs 2x64); 21,120 atoms -> NA=96 (2x96 vs 3x64; tie -> 64 if strictRows).
 // On 132 SMs: 10,560 atoms -> NA=80 (1x80 vs 2x64); 21,120 atoms -> NA=80 (2x80 vs 3x64).
-inline int atomsTileN(size_t A) {
+inline int atomsTileN(size_t A, bool strictRows = false) {
   static const int sms = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
   const size_t w64 = ((A + 63) / 64 + sms - 1) / sms;
   const size_t w80 = ((A + 79) / 80 + sms - 1) / sms;
   const size_t w96 = ((A + 95) / 96 + sms - 1) / sms;
   const size_t r64 = w64 * 64, r80 = w80 * 80, r96 = w96 * 96;
   int bestN = 64; size_t bestR = r64, bestW = w64;
-  if (r80 < bestR || (r80 == bestR && w80 < bestW)) { bestN = 80; bestR = r80; bestW = w80; }
-  if (r96 < bestR || (r96 == bestR && w96 < bestW)) { bestN = 96; bestR = r96; bestW = w96; }
+  if (r80 < bestR || (!strictRows && r80 == bestR && w80 < bestW)) { bestN = 80; bestR = r80; bestW = w80; }
+  if (r96 < bestR || (!strictRows && r96 == bestR && w96 < bestW)) { bestN = 96; bestR = r96; bestW = w96; }
   return bestN;
 }
