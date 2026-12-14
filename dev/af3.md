@@ -3165,3 +3165,24 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **Chai-1 261**: `1507.7 -> 1486.8 (-20.9 ms, -1.39%, tr -25.0, 2.55x vs main 3792.4)` | `--no-fp8`: `2028.4 -> 2019.8 (-8.6 ms, tr -6.3, 1.88x vs main, PDB identical)`
   - **All other 12 configs** (Boltz-2 522, AF3 522/261, OpenDDE 261, OpenBind-0 261, RF3 261, both columns): **100% byte-identical PDB** (`-2.8..+2.6 ms`).
 - **Accuracy, gate & portability**: 4-seed Chai-1 522 8-bit pLDDT `91.73 -> 91.73` (`+0.00`, `[91.78, 91.85, 91.62, 91.68]` -> `[91.76, 91.84, 91.62, 91.68]`), `AF3_TRI_DUAL_TRANS=0` byte-identical to X17, `LF_E8_SAT=1` `0 ppm` across all 9 Chai-1 8-bit sites and `0` sites on `--no-fp8`; `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) with ZERO baseline edits**; `sm_80`/`sm_75` (`-std=c++17`) clean.
+
+### 2026-12-14 (H100 PCIe): Commit X19 — `D = 64` four-warpgroup `mixedStream64` (`flash90K`, `setmaxnreg 32/112`, both precisions, 0 bit diffs) + H100A `86af215`
+- **What changed**:
+  - `af3/src/flash90.cuh`: new **`fl90::mixedStream64<E8, OT, LAST>`** (`AF3_FL_M64=0` off, `sms >= 114`, `0` `C751x`/`C7520`, `bitDiffs = 0` across all lengths):
+    - Uses `R = 4` consumer warpgroups (`512` compute threads, `+33%` over `R = 3`) with a full 128-thread producer warpgroup and `setmaxnreg.dec 32` / `setmaxnreg.inc 112` (using the full `4*128*112 + 128*32 = 61,440` entry register budget).
+    - Splits the persistent grid dynamically in one launch between `2Q × 2R` paired CTAs (`4s` 8-bit / `3s` 16-bit, halving bias L2 traffic while keeping 2× K/V reuse) and `1Q × 4R` singleton CTAs (`3s` 8-bit / `2s` 16-bit, weighted `oddPct = 100` 8-bit / `115` 16-bit) covering any odd final query tile with zero padded query tiles and L2 K/V sharing across concurrent paired+odd CTAs.
+    - Generalized `HALF_Y` (`8` rows/warp staging, `32 -> 16 KB` `O_YS`) so 16-bit `R = 4, NST = 3` fits in `231,504 B <= 232,448 B` and `OT = uint8_t` uses `YB = sizeof(OT) = 1` (`223,328 B`); packed gated 8-bit `ga/gb` into one `uint32_t ga[D/8]` (freeing 8 registers); generalized `TAIL_K = 16/32/48/64` WGMMA paths to `D = 64`.
+    - Standalone ABBA (`/tmp/test_flash64.cu`, `diffs = 0`):
+      - 8-bit: `261` **`1.193x` (`-18.5 us`)**, `522` **`1.103x` (`-53.1 us`)**, `600` **`1.234x` (`-188.6 us`)**, `783` **`1.181x` (`-297.9 us`)**.
+      - 16-bit: `261` **`1.131x` (`-18.2 us`)**, `522` **`1.059x` (`-41.6 us`)**, `600` **`1.184x` (`-196.3 us`)**, `783` **`1.139x` (`-300.2 us`)**.
+  - **Dropped `D = 64` alternatives (documented bounds)**:
+    - `KEEP_KV` (`R = 3, NST = 3, BT = 9`, persistent & non-persistent): `0.942x -> 1.005x` at 522 8-bit, `0.653x` 16-bit — `3Q_4s_stream` (`ROW_HEADS=true`) already gets L2 K/V hit across 3 concurrent CTAs while bias L2 traffic (`1,353 MB` at 522) remained untouched by `KEEP_KV`.
+    - `RB_1Q` (`RB = true` resident bias at 522): `0.874x` 8-bit, `0.753x` 16-bit — eliminates bias L2 reads but triples K/V HBM traffic (`209 MB` exceeds 50 MB L2).
+    - `LDG_GATE` (reading `G` via `ldg` in epilogue to free SMEM for `QSLOTS = 2`): lost `+50..100 us` from strided `2,048 B`-row global loads vs bulk TMA prefetch.
+    - Two-pass `2Q × 2R` + `1Q` launch: lost `+28..85 us` vs single-launch `mixedStream64` because Pass 2 reloads cold K/V from HBM after Pass 1 evicts it from L2.
+  - `af3/src/flash90.cuh`: folded H100A `86af215` (`tenTiles` `593–624` `32/48`-key tails in both precisions + `balancedQueries` `721–832` 8-bit).
+- **Warm `--serve` ABBA vs `727bdc7` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ALL 16/16 `PDB identical: True`)**:
+  - **Chai-1 522**: `4259.8 -> 4199.1 (-60.7 ms, -1.42%, tr -58.3, 2.92x vs main 12268.4)` | `--no-fp8`: `5922.0 -> 5883.4 (-38.6 ms, -0.65%, tr -36.3, 2.09x vs main)`
+  - **Chai-1 261**: `1481.3 -> 1456.7 (-24.6 ms, -1.66%, tr -28.1, 2.60x vs main 3792.4)` | `--no-fp8`: `2020.0 -> 1993.8 (-26.2 ms, -1.30%, tr -25.4, 1.90x vs main)`
+  - **All other 12 configs** (Boltz-2 522, AF3 522/261, OpenDDE 261, OpenBind-0 261, RF3 261, both columns): **100% byte-identical PDB** (`-17.6..+6.1 ms`, trunk flat).
+- **Gate & portability**: `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) with ZERO baseline edits**; `LF_E8_SAT=1` `0 ppm` across all 9 Chai-1 default sites and `0` sites on `--no-fp8`; `sm_80`/`sm_75` (`-std=c++17`) clean.
