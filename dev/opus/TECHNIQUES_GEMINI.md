@@ -142,6 +142,16 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
       - `EXACT_ALL` (`0.000000 Å` bit-exact all 4 configs): 8-bit 261 **`536.0 -> 530.5 ms` (`1.88x`, min `527.2 ms` = `1.89x`)**, 16-bit 261 trunk `297.6 -> 296.3 ms` (total min **`622.9 ms` = `1.60x`**), 8-bit 522 **`1582.4 -> 1576.6 ms`**, 16-bit 522 **`1840.6 -> 1833.6 ms`**.
       - Full Commit 38 (`+ toutfold`): **8-bit 261 `527.7 ms` med / `526.0 ms` min (`1.89x`!! trunk `244.6 ms` / min `243.0 ms`!)**, **16-bit 261 trunk `295.3 ms` / min `293.0 ms` (total min `622.2 ms` = `1.60x`!)**, **8-bit 522 `1572.8 ms` (`-9.6 ms`, min `1565.3 ms`)**, **16-bit 522 `1831.7 ms` (`-8.9 ms`, min `1828.8 ms`)**!
 
+22. **One-wave `R=3` 522 token attention (`tok90R3OneWaveK`, `-25.7/-23.5 ms` diff!!), `tok90` `LDSM` Q/G + PTX A-reg fix, and `toutGin90K` LN-fold + `toutg90K` `LDSM/STSM` residual:**
+    - **Wave-packing > dedicated producer warp (`tok90R3OneWaveK`, `AF3_TOK_R3=1`, `0.000000 Å` bit-exact):** At 522 tokens (`9` query tiles, `16` heads, `5` samples), `tok90R2SingleK` (`R=2`, 1 producer warp + 2 consumer WGs) launches `5 * 16 * 5 = 400` CTAs across `264` SXM slots (`MB=2`, `132` SMs) — paying a full **2-wave quantization tax** and loading K/V twice per head/sample pair. Switching to `R=3`, `MB=2`, `NST=2` (`384` threads, all 3 WGs live consumers with `tid==0` issuing TMA, `111,648 B` SMEM, `REG:80 STACK:0`) packs `3 * 16 * 5 = 240 <= 264` CTAs into **1 single wave** and cuts K/V TMA traffic by **40%**.
+    - **`tok90R2SingleK` + `tok90K` polish (`0.000000 Å` bit-exact):** Replaced 12 scalar `LDS` on Q & G with `3x ldsm4x`, moved the `S` row-sum `__hadd2` tree strictly ahead of `fenceR(S)` (fixing a PTX WGMMA A-register read-during-flight contract hazard), dropped dead tail `empty` barrier arrivals, and collapsed consecutive `wgWait1(); fenceF; wgWait0();` -> `wgWait0(); fenceF;`.
+    - **Combined with Claude's `claude-toutginfold.patch` (`toutGin90K` one-pass LN + `foldLn`, `255 -> 219/220` regs, `STACK:0`) & `claude-toutrsm.patch` (`toutg90K` `8x LDSM/STSM` residual, `226 -> 223` regs, `0.000000 Å` bit-exact):**
+      - Warm H100 SXM ABBA (`C7512=0, C7514=0, STACK:0`, **`0.000000 Å` bit-exact** all 4 configs with `AF3_TOUTGIN_LM=0`):
+        - **8-bit 261:** trunk `244.6 -> 243.6 ms` (`-1.0 ms`, min `242.2 ms`), diff `267.8 -> 266.9 ms` (`-0.9 ms`), total **`526.8 ms` (`-2.7 ms`, `1.891x` med / `524.5 ms` = `1.899x` min!!)**
+        - **16-bit 261:** trunk `294.9 -> 293.6 ms` (`-1.3 ms`, min **`289.9 ms`**), total **`627.6 ms` (`-3.5 ms`, `1.586x` med / `622.6 ms` = `1.598x` min!!)**
+        - **8-bit 522:** trunk `986.0 -> 981.2 ms` (`-4.8 ms`, min `978.1 ms`), diff **`538.0 -> 512.3 ms` (`-25.7 ms`, min `505.7 ms`!!)**, total **`1541.7 ms` (`-30.7 ms`!! min `1536.5 ms`)**
+        - **16-bit 522:** trunk `1154.7 -> 1149.5 ms` (`-5.2 ms`, min `1148.1 ms`), diff **`617.1 -> 593.5 ms` (`-23.5 ms`, min `591.4 ms`!!)**, total **`1801.6 ms` (`-28.6 ms`!! min `1798.7 ms` — sub-1800 ms!!)**
+
 ---
 
 ## 4. Pitfalls & Dead-Ends (Why They Lost)
@@ -179,6 +189,9 @@ Before writing a single line of CUDA, I anchor every candidate change to three n
 | `192 x 192` 3-WG FP16 QKV & 16-bit UpSwiGLU on 132-SM SXM | `+2.0..+10.1 ms` slower across all 4 configs (`0.000000 Å`) | Launches `112`/`224` CTAs leaving 20/40 SMs idle on 132-SM SXM, while `128x256` launches `132`/`252` CTAs (near-exact 1/2 full waves). |
 | WG-private `bar.sync 1+wg, 128` `STSM+TMA` epilogue on `128x256` (`f16Tile256ZeroYK` + `upSwigluF16_2Wg256K`) | `+0.6 ms` QKV (`13.39 -> 13.52 us`), `+2.8/+4.7 ms` Up (`176 -> 213` regs) | On `128x256`, `ZeroY` direct `STG.128` overlaps stores with epilogue ALU and avoids `bar.sync` + TMA `wait_group.read 0` latency. |
 | Batched `LDSM/STSM` + hoisted `barWait(xFull)` + FP8 1-shuffle `STS.32` in `goutgGin90K` | `+2.13 us/call` 8-bit (`48.90 -> 51.03 us`), `+1.42 us/call` 16-bit (`53.24 -> 54.66 us`) | Batching `LDSM`/`STSM` outside the ALU loops + holding 32 extra live `u0/u1` registers across `wgWait0()` hurt latency hiding compared to interleaved scalar `LDS`/`STS`; standalone SMEM affine staging + `uint4` `sWb` won `-0.75 us/call`. |
+| `flash90K` 261-tok inner-loop `#pragma unroll` (`TAIL_K==16 && BT<=18 && !shortQuery`) | Neutral-to-slower (`+0.9/+2.5 ms` total, `+3.1 ms` min) | Full unrolling inflated I-cache footprint on 261-tok `flash90K` without relieving any real stall. |
+| LN1-only (`Wg`) fold + `fence.proxy` before `xEmpty` in `goutTrans90K` & `goutgGin90K` | `+0.6/+1.2 ms` 8-bit 261, `+3.0 ms` 8-bit 522 | LN-folding wins big on dedicated weights (`toutg90K`/`toutGin90K`), but folding a slice (`go.Wq+384`) out of a shared `ptc::kMajor(go.Wq)` tensor creates a cold separate 32 KB buffer and breaks L2 reuse across kernels (`+` per-tile `MEMBAR.ALL.CTA`). |
+| `LEAD=1` (`wgmma_wait<2>`) & `LEAD=2` (`PAIR2`, 4 CTA barriers) on `128x256` denoiser GEMMs | `+1.7/+3.6 ms` QKV (`f16Tile256ZeroYK`), `+3.2/+8.2 ms` Up (`upSwigluF16_2Wg256K`) | `ncu`'s `barrier = 4.7` stall on cold-weight 12-chunk `ST=4` denoiser GEMMs is waiting on DRAM weight prefetch; delaying refills to `ch-2` cuts prefetch lead from 3 chunks down to 2 and exposes cold-weight DRAM latency. |
 
 ---
 
