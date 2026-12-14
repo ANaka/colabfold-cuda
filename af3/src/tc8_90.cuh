@@ -224,7 +224,6 @@ TC8_DEVI void unit16(const Params& p, uint32_t a0, uint32_t bw, uint32_t bw4, ui
   asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 #pragma unroll
   for (int kt = 0; kt < 4; ++kt) {
-    if (idx == 0) barWait(bFull + kt, 0);
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
       const uint64_t da = desc128(a0 + kt * A_T + ks * 32), db = desc128(bw + kt * B_T + ks * 32);
@@ -233,7 +232,6 @@ TC8_DEVI void unit16(const Params& p, uint32_t a0, uint32_t bw, uint32_t bw4, ui
     }
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
   }
-  if (idx == 0) barWait(bFull + 4, 0);
   if constexpr (N == 96) m96b(d, desc32(a0 + 4 * A_T), desc32(bw4)); else m80b(d, desc32(a0 + 4 * A_T), desc32(bw4));
   asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
   asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
@@ -290,6 +288,9 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
   }
   const int col0 = 96 * wg;
   const uint32_t bw = su(sB) + (uint32_t)(col0 * 128), bw4 = su(sB) + (uint32_t)(4 * B_T + col0 * 32);
+  // (b waited for here, not between the products under rb == 0: that made ptxas serialise every wgmma, C7520 - ChatGPT;
+  // -1.7 ms 16-bit trunk on a GH200. tc8's own hoist lost 0.95 ms 8-bit: its first product waits for less of b)
+  for (int kt = 0; kt < 5; ++kt) barWait(bFull + kt, 0);
   for (int rb = 0; rb < R; ++rb) {
     const int st = rb & 1;
     barWait(aFull + st, (rb >> 1) & 1);
