@@ -1085,18 +1085,14 @@ static int foldMain(int argc, char** argv) {
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
                         StructureScores ss; double score; std::future<StructureScores> scoring; };
     std::vector<std::unique_ptr<SampleDone>> done;
-    // The sample files in this batch share the trunk's contact matrix.
-    // Bound the extra host buffer for large sharded folds.
-    std::shared_future<std::string> contactText;
-    if (cn > 1 && t.n <= 1400 && !contact.empty() && out != "/dev/null")
-      contactText = std::async(std::launch::async, [&contact, n = t.n] {
-        std::string text;
-        text.reserve((size_t)n * n * 7 + 64);
-        matrixjson::append(text, contact, n);
-        return text;
-      }).share();
     std::vector<std::future<void>> hostWork;
     foldAtoms();                     // (built here, before any thread reads it)
+    // the contact matrix's text, the same in every sample's confidences file of this trunk: rendered once, beside the
+    // first head (AF3_CONTACT_ONCE=0: each sample's writer renders its own)
+    static const bool contactOnce = !(getenv("AF3_CONTACT_ONCE") && !atoi(getenv("AF3_CONTACT_ONCE")));
+    std::shared_future<std::string> contactText;
+    if (contactOnce && many && !contact.empty())
+      contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
     static const bool confDeferOn = !(getenv("AF3_CONF_DEFER") && !atoi(getenv("AF3_CONF_DEFER")));
     static LF_TLS ConfDeferred confSlots[2];
     std::unique_ptr<SampleDone> pendD; ConfDeferred* pendSlot = nullptr;
@@ -1223,7 +1219,7 @@ static int foldMain(int argc, char** argv) {
                               if (last || !shortHere) return;
                               size_t f, tt; deviceMemInfo(&f, &tt);
                               if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
-                            }, /*needPde=*/false);
+                            });
         CONF_DEFER = nullptr;
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf

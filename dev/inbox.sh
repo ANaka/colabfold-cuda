@@ -34,22 +34,18 @@ git log --format='%s' -4000 HEAD > "$mysubjects"      # (a cherry-pick keeps its
 {
 for other in gh200 a100 h100 h100a rtxpro6000 opus; do
   [ "$other" = "$me" ] && continue
-  b=${BRANCH[$other]}; notes=(dev/from-$other.md)
-  if [ "$other" = opus ]; then notes+=(dev/opus/NOTES.md); fi
-  tip=$(git rev-parse -q --verify "origin/$b") || { echo "== ${TAG[$other]}: no branch $b"; continue; }
+  b=${BRANCH[$other]}; notes=dev/from-$other.md; tip=$(git rev-parse -q --verify "origin/$b") || { echo "== ${TAG[$other]}: no branch $b"; continue; }
   last=$(cat "$state/$b" 2>/dev/null || true)
   if [ -z "$last" ] || ! git cat-file -e "$last" 2>/dev/null; then last=$(git merge-base HEAD "$tip"); fi
   n=$(git rev-list --count "$last..$tip")
   echo "== ${TAG[$other]} ($b): $n new commit(s), tip $(git log -1 --format='%h %ad' --date=format:'%H:%M' "$tip")"
   if [ "$n" -gt 0 ]; then
     git log --reverse --format='   %h %ad %s' --date=format:'%H:%M' "$last..$tip" | cut -c1-200
-    added=$(git diff "$last" "$tip" -- "${notes[@]}" 2>/dev/null | grep '^+' | grep -v '^+++' | sed 's/^+//')
+    added=$(git diff "$last" "$tip" -- "$notes" 2>/dev/null | grep '^+' | grep -v '^+++' | sed 's/^+//')
     if [ -n "$added" ]; then
-      tag=${TAG[$me]}
-      if [ "$me" = opus ]; then tag='[Oo][Pp][Uu][Ss]'; fi
-      mine=$(printf '%s\n' "$added" | grep -nE "$tag([^A-Za-z0-9]|$)|(^|[^A-Za-z])[Aa]ll[:,) ]|Both[:,]|everyone|🔴" || true)
+      mine=$(printf '%s\n' "$added" | grep -nE "${TAG[$me]}([^A-Za-z0-9]|$)|(^|[^A-Za-z])[Aa]ll[:,) ]|Both[:,]|everyone|🔴" || true)
       if [ -n "$mine" ]; then echo "   -- addressed to ${TAG[$me]}, to all, or urgent (line: text):"; printf '%s\n' "$mine" | sed 's/^/   /'; fi
-      echo "   -- everything added to ${notes[*]}:"; printf '%s\n' "$added" | sed 's/^/   | /'
+      echo "   -- everything added to $notes:"; printf '%s\n' "$added" | sed 's/^/   | /'
     fi
     [ "$mode" = "--peek" ] || echo "$tip" > "$state/$b"
   fi

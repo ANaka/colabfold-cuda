@@ -332,44 +332,17 @@ TR90_DEVI void mmaRS64(float (&d)[32], const uint32_t (&a)[4], uint32_t blo, uin
     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(blo), "r"(bhi), "n"(OFFB >> 4));
 }
-// The output projection has finished using acc. Ignore its value on
-// slice zero of W2, then accumulate all remaining slices in order.
-template <int OFF>
-TR90_DEVI void downFirst(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi, int j) {
-  asm volatile(
-    "{\n.reg .pred keep;\nsetp.ne.s32 keep, %71, 0;\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
-    "wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, keep, 1, 1, 0;\n}\n"
-    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
-    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4), "r"(j));
-}
-// Start a fresh up-projection. The down-projection accumulates across slices.
-template <int OFFB>
-TR90_DEVI void startRS64(float (&d)[32], const uint32_t (&a)[4], uint32_t blo, uint32_t bhi) {
-  asm volatile(
-    "{\n.reg .b32 lb;\n.reg .b64 db;\nadd.u32 lb, %36, %38;\nmov.b64 db, {lb, %37};\n"
-    "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, db, 0, 1, 1, 0;\n}\n"
-    : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31])
-    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(blo), "r"(bhi), "n"(OFFB >> 4));
-}
 TR90_DEVI void chainRS64(float (&acc)[32], const uint32_t (&af)[8][4], uint64_t db) {
   const uint32_t blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
-  startRS64<0>(acc, af[0], blo, bhi);         mmaRS64<32>(acc, af[1], blo, bhi);
+  mmaRS64<0>(acc, af[0], blo, bhi);         mmaRS64<32>(acc, af[1], blo, bhi);
   mmaRS64<64>(acc, af[2], blo, bhi);        mmaRS64<96>(acc, af[3], blo, bhi);
   mmaRS64<8192>(acc, af[4], blo, bhi);      mmaRS64<8192 + 32>(acc, af[5], blo, bhi);
   mmaRS64<8192 + 64>(acc, af[6], blo, bhi); mmaRS64<8192 + 96>(acc, af[7], blo, bhi);
 }
 #endif
 
-// Combine PACK consecutive column tails into one 64-position warpgroup.
-// The gathered map reads them in one box per slab. The transposed pair
-// needs one box per column so the register order is the same for both.
-struct ParamsTE : ParamsT {
-  CUtensorMap mxEdge, mpEdge;
-  int body;
-};
-
-template <bool RELU, int PACK = 1, class PT = ParamsT>
-__global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ PT p) {
+template <bool RELU>
+__global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ ParamsT p) {
 #if LF_GIN90
   using namespace tr90;
   using L = LayT;
@@ -421,26 +394,12 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
         for (int c = 0; c < L::NCWG; ++c) {
           const int t = min(2 * pr + c, p.tiles - 1);
-          const uint32_t dst = su(sP) + (uint32_t)((ps * L::NCWG + c) * L::HTILE);
-          if constexpr (PACK > 1) {
-            if (t >= p.body) {
-              const int row = p.a0 + (t - p.body) * PACK;
-#pragma unroll
-              for (int r = 0; r < PACK; ++r) {
-#pragma unroll
-                for (int sl = 0; sl < 2; ++sl)
-                  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                               :: "r"(dst + sl * 8192 + r * (8192 / PACK)), "l"(&p.mpEdge), "r"(su(pFull + ps)),
-                                  "r"(64 * sl), "r"(row + r), "r"(p.tilesRow * 64) : "memory");
-              }
-              continue;
-            }
-          }
           const int ar = t / p.tilesRow, b0 = (t % p.tilesRow) * 64;
+          const uint32_t dst = su(sP) + (uint32_t)((ps * L::NCWG + c) * L::HTILE);
 #pragma unroll
           for (int sl = 0; sl < 2; ++sl)
             asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                         :: "r"(dst + sl * 8192), "l"(&p.mp), "r"(su(pFull + ps)), "r"(64 * sl), "r"((PACK > 1 || p.tr) ? p.a0 + ar : b0), "r"((PACK > 1 || p.tr) ? b0 : p.a0 + ar) : "memory");
+                         :: "r"(dst + sl * 8192), "l"(&p.mp), "r"(su(pFull + ps)), "r"(64 * sl), "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
         }
       }
     } else if (warp == 1 && lane == 0) {
@@ -451,18 +410,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
         for (int c = 0; c < L::NCWG; ++c) {
           const int t = min(2 * pr + c, p.tiles - 1);
-          const uint32_t dst = su(sX) + (uint32_t)(c * L::HTILE);
-          if constexpr (PACK > 1) {
-            if (t >= p.body) {
-#pragma unroll
-              for (int sl = 0; sl < 2; ++sl)
-                asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                             :: "r"(dst + sl * 8192), "l"(&p.mxEdge), "r"(su(xFull)), "r"(64 * sl),
-                                "r"(p.tilesRow * 64), "r"((t - p.body) * PACK) : "memory");
-              continue;
-            }
-          }
           const int ar = t / p.tilesRow, b0 = (t % p.tilesRow) * 64;
+          const uint32_t dst = su(sX) + (uint32_t)(c * L::HTILE);
           tma3(dst, &p.mx, xFull, 0, ar * p.n + b0);
           tma3(dst + 8192, &p.mx, xFull, 64, ar * p.n + b0);
         }
@@ -501,6 +450,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     const int ps = it & 1, pr = first + it * stride, tIdx = 2 * pr + cw;
     const bool valid = tIdx < p.tiles;
     const int tUse = valid ? tIdx : (p.tiles - 1);
+    const int ar = tUse / p.tilesRow, b0 = (tUse % p.tilesRow) * 64;
     uint8_t* sPw = sP + (ps * L::NCWG + cw) * L::HTILE;
 
     barWait(pFull + ps, (it >> 1) & 1);
@@ -511,9 +461,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 
     // ---- Phase 1a: LN(pair) -> gate = LN(pair) @ Wg
     uint32_t af[8][4];
-    // Reuse the initial BF16 loads for the residual after the output projection.
-    uint32_t x0[16], x1[16];
     {
+      uint32_t x0[16], x1[16];
       float s0 = 0.f, s1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
@@ -542,11 +491,14 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     }
     float acc[64];
 #pragma unroll
+    for (int e = 0; e < 64; ++e) acc[e] = 0.f;
+    fenceF(acc);
+#pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     wgFence();
     {
       const uint32_t lo = (uint32_t)dwg, hi = (uint32_t)(dwg >> 32);
-      mmaRS0<0>(acc, af[0], lo, hi); mmaRS<32>(acc, af[1], lo, hi); mmaRS<64>(acc, af[2], lo, hi); mmaRS<96>(acc, af[3], lo, hi);
+      mmaRS<0>(acc, af[0], lo, hi); mmaRS<32>(acc, af[1], lo, hi); mmaRS<64>(acc, af[2], lo, hi); mmaRS<96>(acc, af[3], lo, hi);
       mmaRS<16384>(acc, af[4], lo, hi); mmaRS<16384 + 32>(acc, af[5], lo, hi); mmaRS<16384 + 64>(acc, af[6], lo, hi); mmaRS<16384 + 96>(acc, af[7], lo, hi);
     }
     wgCommit();
@@ -570,11 +522,14 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     __syncwarp();
     if (lane == 0) barArrive(xEmpty);
 #pragma unroll
+    for (int e = 0; e < 64; ++e) acc[e] = 0.f;
+    fenceF(acc);
+#pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     wgFence();
     {
       const uint32_t lo = (uint32_t)dw, hi = (uint32_t)(dw >> 32);
-      mmaRS0<0>(acc, af[0], lo, hi); mmaRS<32>(acc, af[1], lo, hi); mmaRS<64>(acc, af[2], lo, hi); mmaRS<96>(acc, af[3], lo, hi);
+      mmaRS<0>(acc, af[0], lo, hi); mmaRS<32>(acc, af[1], lo, hi); mmaRS<64>(acc, af[2], lo, hi); mmaRS<96>(acc, af[3], lo, hi);
       mmaRS<16384>(acc, af[4], lo, hi); mmaRS<16384 + 32>(acc, af[5], lo, hi); mmaRS<16384 + 64>(acc, af[6], lo, hi); mmaRS<16384 + 96>(acc, af[7], lo, hi);
     }
     wgCommit();
@@ -592,8 +547,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         const float2 b = p.ob ? __ldg(reinterpret_cast<const float2*>(p.ob + 8 * nb + 2 * q)) : make_float2(0.f, 0.f);
         uint32_t* r0 = reinterpret_cast<uint32_t*>(sPw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
         uint32_t* r1 = r0 + 8 * 128 / 4;
-        const uint32_t v0 = packB(bflo(x0[nb]) + (acc[4 * nb] + b.x), bfhi(x0[nb]) + (acc[4 * nb + 1] + b.y));
-        const uint32_t v1 = packB(bflo(x1[nb]) + (acc[4 * nb + 2] + b.x), bfhi(x1[nb]) + (acc[4 * nb + 3] + b.y));
+        const uint32_t x0 = *r0, x1 = *r1;
+        const uint32_t v0 = packB(bflo(x0) + (acc[4 * nb] + b.x), bfhi(x0) + (acc[4 * nb + 1] + b.y));
+        const uint32_t v1 = packB(bflo(x1) + (acc[4 * nb + 2] + b.x), bfhi(x1) + (acc[4 * nb + 3] + b.y));
         *r0 = v0; *r1 = v1;
         y0[nb] = v0; y1[nb] = v1;
         s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
@@ -620,6 +576,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 
     // ---- Phase 2: pairTransition off register A (af[8][4])
     float a[32], b[32];
+#pragma unroll
+    for (int e = 0; e < 64; ++e) acc[e] = 0.f;
     fenceF(acc);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
@@ -627,6 +585,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll 1
       for (int j = 0; j < NHC; ++j, w += 2) {
         const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT;
+#pragma unroll
+        for (int e = 0; e < 32; ++e) a[e] = 0.f;
+        fenceF(a);
         barWait(wFull + s1, (w / L::NSLOT) & 1);
         wgFence();
         chainRS64(a, af, desc(sWu + s1 * 16384));
@@ -651,7 +612,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         {
           const uint64_t d3 = desc(sWu + s2 * 16384);
           const uint32_t lo = (uint32_t)d3, hi = (uint32_t)(d3 >> 32);
-          downFirst<0>(acc, hf[0], lo, hi, j); mmaRS<32>(acc, hf[1], lo, hi); mmaRS<64>(acc, hf[2], lo, hi); mmaRS<96>(acc, hf[3], lo, hi);
+          mmaRS<0>(acc, hf[0], lo, hi); mmaRS<32>(acc, hf[1], lo, hi); mmaRS<64>(acc, hf[2], lo, hi); mmaRS<96>(acc, hf[3], lo, hi);
         }
         wgCommit();
 #pragma unroll
@@ -661,6 +622,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll 1
       for (int j = 0; j < NHC; ++j, w += 3) {
         const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT, s3 = (w + 2) % L::NSLOT;
+#pragma unroll
+        for (int e = 0; e < 32; ++e) { a[e] = 0.f; b[e] = 0.f; }
+        fenceF(a); fenceF(b);
         barWait(wFull + s1, (w / L::NSLOT) & 1);
         wgFence();
         chainRS64(a, af, desc(sWu + s1 * 16384));
@@ -694,7 +658,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         {
           const uint64_t d3 = desc(sWu + s3 * 16384);
           const uint32_t lo = (uint32_t)d3, hi = (uint32_t)(d3 >> 32);
-          downFirst<0>(acc, hf[0], lo, hi, j); mmaRS<32>(acc, hf[1], lo, hi); mmaRS<64>(acc, hf[2], lo, hi); mmaRS<96>(acc, hf[3], lo, hi);
+          mmaRS<0>(acc, hf[0], lo, hi); mmaRS<32>(acc, hf[1], lo, hi); mmaRS<64>(acc, hf[2], lo, hi); mmaRS<96>(acc, hf[3], lo, hi);
         }
         wgCommit();
 #pragma unroll
@@ -720,25 +684,10 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
     if (elect && valid) {
-      bool edge = false;
-      if constexpr (PACK > 1) edge = tUse >= p.body;
-      if (!edge) {
-        const int ar = tUse / p.tilesRow, b0 = (tUse % p.tilesRow) * 64;
 #pragma unroll
-        for (int sl = 0; sl < 2; ++sl)
-          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                       :: "l"(&p.mp), "r"(su(sPw) + sl * 8192), "r"(64 * sl), "r"((PACK > 1 || p.tr) ? p.a0 + ar : b0), "r"((PACK > 1 || p.tr) ? b0 : p.a0 + ar) : "memory");
-      } else if constexpr (PACK > 1) {
-        const int row = p.a0 + (tUse - p.body) * PACK;
-#pragma unroll
-        for (int r = 0; r < PACK; ++r) {
-#pragma unroll
-          for (int sl = 0; sl < 2; ++sl)
-            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                         :: "l"(&p.mpEdge), "r"(su(sPw) + sl * 8192 + r * (8192 / PACK)),
-                            "r"(64 * sl), "r"(row + r), "r"(p.tilesRow * 64) : "memory");
-        }
-      }
+      for (int sl = 0; sl < 2; ++sl)
+        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                     :: "l"(&p.mp), "r"(su(sPw) + sl * 8192), "r"(64 * sl), "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
   }
@@ -765,7 +714,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   } else if (!FUSE_TRANS.active) return false;
   const fl90::GateOut& go = fl90::GATE_OUT;
   const FuseTrans& ft = FUSE_TRANS;
-  ParamsT p{};
+  ParamsT p;
   p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
                     tr ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -781,34 +730,6 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   p.ob = ob; p.qb = go.qb; p.gmG = go.gamma; p.btG = go.beta;
   p.gmT = ft.gmT; p.btT = ft.btT; p.b1 = ft.b1; p.b2 = ft.b2;
   p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = tilesRow; p.tiles = tiles; p.pairs = pairs; p.eps = 1e-5f; p.tr = tr;
-  // Keep the original fusion decision and LayerNorm reduction order.
-  // Only compact the last tile when doing so saves a wave in this chunk.
-  const int tail = n % 64;
-  if (tr && !ft.relu && tail && tail <= 32) {
-    const int pack = tail <= 16 ? 4 : 2;
-    const int count = (int)(rows / n), body = count * (n / 64);
-    const int compact = body + (count + pack - 1) / pack;
-    const int work = (compact + 1) / 2;
-    if ((work + sms - 1) / sms < (pairs + sms - 1) / sms) {
-      ParamsTE e{};
-      static_cast<ParamsT&>(e) = p;
-      e.tilesRow = n / 64; e.body = body; e.tiles = compact; e.pairs = work;
-      e.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { C, (uint64_t)n, (uint64_t)count },
-                            { C * 2, (uint64_t)n * C * 2 }, { 64, 64u / pack, (uint32_t)pack }, CU_TENSOR_MAP_SWIZZLE_128B);
-      // Clip an incomplete group at the chunk boundary, including non-final chunks.
-      e.mpEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { C, (uint64_t)(p.a0 + count), (uint64_t)n },
-                            { C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64u / pack }, CU_TENSOR_MAP_SWIZZLE_128B);
-      auto edge = [&](auto kern, bool& attr) {
-        if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K"); attr = true; }
-        kern<<<(unsigned)std::min(work, sms), LayT::NTHR, LayT::SMEM, STREAM>>>(e);
-      };
-      static LF_TLS bool attr2 = false, attr4 = false;
-      if (pack == 4) edge(goutTrans90K<false, 4, ParamsTE>, attr4);
-      else edge(goutTrans90K<false, 2, ParamsTE>, attr2);
-      FUSE_TRANS.doneRows += rows;
-      return true;
-    }
-  }
   auto launch = [&](auto kern, bool& attr) {
     if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K"); attr = true; }
     kern<<<(unsigned)std::min(pairs, sms), LayT::NTHR, LayT::SMEM, STREAM>>>(p);
