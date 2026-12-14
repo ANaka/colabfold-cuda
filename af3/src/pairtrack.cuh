@@ -2036,6 +2036,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // GH200 1.3% and 1.0% for 11 and 15 GB (and on a 40 GB A100 at 3,072 the 24 GB that crowded the card: 168 s
       // against 117)
       const bool lean = shortPair(pairs, C) || mg::splitting(pair);
+      const bool ginFused = tr && gout90::FUSE_GIN.done;
       if (lean) {
         // on a card short of room the 16-column projection in chunks of pairs, each laid into the bias
         size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / 16));
@@ -2047,7 +2048,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           biasFromRawRowsK<half><<<blocks((size_t)heads * r), 256, 0, STREAM>>>(raw, bias, r0, r, n, stride, heads,
                                                                               tr && swapBias, LOG2E);
         }
-      } else CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));    // (the padding columns)
+      } else if (!ginFused) CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));    // (the padding columns)
       size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
       // as many rows a chunk (up to 256) as what is free allows, where 64M elements is ~18 rows at 6,916 tokens: 43,120
       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
@@ -2073,7 +2074,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
         if (fl90::GATE_OUT.want && q8on) fl90::GATE_OUT.qs = 1.f / sqrtf((float)D) * LOG2E;
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
-        if (whole &&     // (a small pair, every row in this chunk: the projection in warp sets)
+        if (ginFused) {
+          if (!whole || qkvgOut != gout90::FUSE_GIN.out || bias != gout90::FUSE_GIN.bias || !fl90::GATE_OUT.want) {
+            fprintf(stderr, "grid attention: goutgGin90 handoff mismatch\n"); lfExit(1);
+          }
+          fl90::GATE_OUT.in = true;
+          fl90::GATE_OUT.k8 = gout90::FUSE_GIN.k8;
+          fl90::GATE_OUT.q8 = gout90::FUSE_GIN.q8;
+          fl90::GATE_OUT.Wq = gout90::FUSE_GIN.WqCol;
+          fl90::GATE_OUT.gamma = gout90::FUSE_GIN.gmQ;
+          fl90::GATE_OUT.beta = gout90::FUSE_GIN.btQ;
+          fl90::GATE_OUT.qb = gateBias ? gateBias - 3 * C : nullptr;
+          gout90::FUSE_GIN = {};
+        } else if (whole &&     // (a small pair, every row in this chunk: the projection in warp sets)
             gridInSets(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), gateBias ? gateBias - 3 * C : nullptr,
                        qkvgOut, n, pairs, tr, Wh(wb), bias, heads, stride, kv8, C, 4 * Wd, tr && swapBias)) {}
         else if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
@@ -2083,6 +2096,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+        if (gout90::FUSE_GIN.want) {
+          if (!tr && whole && fl90::GATE_OUT.want && fl90::GATE_OUT.att && !f8 && PAIR16 && !outBias) {
+            gout90::FUSE_GIN.out = qkvgOut;
+            gout90::FUSE_GIN.bias = bias;
+            gout90::FUSE_GIN.stride = stride;
+          } else {
+            gout90::FUSE_GIN.want = false;
+          }
+        }
         if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);
         else if (r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&
                  gridOutSets<128>(gathered, Wh(pre + ".outputProjection"), outBias, into(pair), n, 0, prs, tr)) {}
@@ -2358,7 +2380,24 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   bool transDone = false;
   if (M.has(pre + ".pairAttention1.heads")) {
     int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
+    if constexpr (std::is_same_v<T, half>) {
+      const std::string colPre = pre + ".pairAttention2";
+      if (!mg::splitting(pair) && PAIR16 && C == 128 && heads == 4 && D == 32 && !RESIDUAL_INTO && MASK_ALL_ONES &&
+          !hasW(colPre + ".gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias")) {
+        std::string colQkvg = qkvgWeight(colPre, C, heads * D, true);
+        std::string colWb = paddedColumns(colPre + ".pairBiasProjection", C, heads, 16);
+        gout90::FUSE_GIN = {};
+        gout90::FUSE_GIN.want = true;
+        gout90::FUSE_GIN.swapBias = swap;
+        gout90::FUSE_GIN.gmQ = W(colPre + ".actNormScale");
+        gout90::FUSE_GIN.btQ = W(colPre + ".actNormOffset");
+        gout90::FUSE_GIN.WqCol = Wh(colQkvg);
+        gout90::FUSE_GIN.WbCol = Wh(colWb);
+        gout90::FUSE_GIN.qs = 1.f / sqrtf((float)D) * LOG2E;
+      }
+    }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap); stage("grid.row");
+    gout90::FUSE_GIN.want = false;
     if constexpr (std::is_same_v<T, half>) {
       const std::string trP = pre + ".pairTransition";
       if (!mg::splitting(pair) && PAIR16 && C == 128 && !RESIDUAL_INTO && hasW(trP + ".transition1") &&
@@ -2368,6 +2407,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap); stage("grid.col");
+    gout90::FUSE_GIN = {};
     transDone = gout90::FUSE_TRANS.doneRows == (size_t)n * n;
     if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "pairUpdates: partial goutTrans90 fusion\n"); lfExit(1); }
     gout90::FUSE_TRANS = {};
