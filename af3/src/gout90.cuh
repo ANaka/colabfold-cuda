@@ -300,7 +300,7 @@ struct FuseTrans {
   size_t doneRows = 0;
   const float *gmT = nullptr, *btT = nullptr, *b1 = nullptr, *b2 = nullptr;
   const half *W1 = nullptr, *W2 = nullptr;
-  bool useEdge = false;
+  int edgePack = 1;
 };
 inline LF_TLS FuseTrans FUSE_TRANS;
 
@@ -441,7 +441,7 @@ __global__ void absMaxBitsK(const half* w, size_t n, int* out) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) { const float a = fabsf(__half2float(w[i])); atomicMax(out, __float_as_int(a)); }
 }
-template <bool RELU, typename PT = ParamsT, bool E8 = false>
+template <bool RELU, typename PT = ParamsT, bool E8 = false, int PACK = 4>
 __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
@@ -499,7 +499,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           bool isEdge = false;
           int ar = 0, b0 = 0;
           if constexpr (EDGE) {
-            if (t >= p.bodyTiles) { isEdge = true; ar = (t - p.bodyTiles) * 4; b0 = p.tilesRow * 64; }
+            if (t >= p.bodyTiles) { isEdge = true; ar = (t - p.bodyTiles) * PACK; b0 = p.tilesRow * 64; }
             else { ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64; }
           } else {
             ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
@@ -508,11 +508,11 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
             if (isEdge) {
               if (p.tr) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
+                for (int r = 0; r < PACK; ++r) {
 #pragma unroll
                   for (int sl = 0; sl < 2; ++sl)
                     asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                                 :: "r"(dst + sl * 8192 + r * 2048), "l"(&p.mpEdge), "r"(su(pFull + ps)), "r"(64 * sl), "r"(p.a0 + ar + r), "r"(b0) : "memory");
+                                 :: "r"(dst + sl * 8192 + r * (8192 / PACK)), "l"(&p.mpEdge), "r"(su(pFull + ps)), "r"(64 * sl), "r"(p.a0 + ar + r), "r"(b0) : "memory");
                 }
               } else {
 #pragma unroll
@@ -540,7 +540,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           const uint32_t dst = su(sX) + (uint32_t)(c * L::HTILE);
           if constexpr (EDGE) {
             if (t >= p.bodyTiles) {
-              const int ar = (t - p.bodyTiles) * 4, b0 = p.tilesRow * 64;
+              const int ar = (t - p.bodyTiles) * PACK, b0 = p.tilesRow * 64;
 #pragma unroll
               for (int sl = 0; sl < 2; ++sl)
                 asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
@@ -599,7 +599,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     bool isEdge = false;
     int ar = 0, b0 = 0;
     if constexpr (EDGE) {
-      if (tUse >= p.bodyTiles) { isEdge = true; ar = (tUse - p.bodyTiles) * 4; b0 = p.tilesRow * 64; }
+      if (tUse >= p.bodyTiles) { isEdge = true; ar = (tUse - p.bodyTiles) * PACK; b0 = p.tilesRow * 64; }
       else { ar = tUse / p.tilesRow; b0 = (tUse % p.tilesRow) * 64; }
     } else {
       ar = tUse / p.tilesRow; b0 = (tUse % p.tilesRow) * 64;
@@ -922,11 +922,11 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         if (isEdge) {
           if (p.tr) {
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < PACK; ++r) {
 #pragma unroll
               for (int sl = 0; sl < 2; ++sl)
                 asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                             :: "l"(&p.mpEdge), "r"(su(sPw) + sl * 8192 + r * 2048), "r"(64 * sl), "r"(p.a0 + ar + r), "r"(b0) : "memory");
+                             :: "l"(&p.mpEdge), "r"(su(sPw) + sl * 8192 + r * (8192 / PACK)), "r"(64 * sl), "r"(p.a0 + ar + r), "r"(b0) : "memory");
             }
           } else {
 #pragma unroll
@@ -969,12 +969,13 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     const int fullPairs = (n * tilesRow + 1) / 2;
     const int transTiles = (int)(((size_t)n * n + tr90::BM - 1) / tr90::BM);
     const int fWaves = (fullPairs + sms - 1) / sms, tWaves = (transTiles + sms - 1) / sms;
-    const int fullEdgePairs = (n * bodyTilesRow + (n + 3) / 4 + 1) / 2;
+    const int candPack = (edgeEnabled && n >= 64 && rem > 0 && rem <= 32) ? (rem <= 16 ? 4 : 2) : 1;
+    const int fullEdgePairs = (candPack > 1) ? ((n * bodyTilesRow + (n + candPack - 1) / candPack + 1) / 2) : fullPairs;
     const int edgeWaves = (fullEdgePairs + sms - 1) / sms;
-    const bool useEdge = edgeEnabled && rem > 0 && rem <= 16 && n >= 64 && edgeWaves < fWaves && edgeWaves * 100 <= tWaves * 110;
-    if (!useEdge && fWaves * 100 > tWaves * 110) return false;
+    const int edgePack = (candPack > 1 && edgeWaves < fWaves && edgeWaves * 100 <= tWaves * 110) ? candPack : 1;
+    if (edgePack == 1 && fWaves * 100 > tWaves * 110) return false;
     FUSE_TRANS.active = true;
-    FUSE_TRANS.useEdge = useEdge;
+    FUSE_TRANS.edgePack = edgePack;
   } else if (!FUSE_TRANS.active) return false;
   const fl90::GateOut& go = fl90::GATE_OUT;
   const FuseTrans& ft = FUSE_TRANS;
@@ -1039,27 +1040,37 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     p.m2e = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.w2, { 128, (uint64_t)(NH / 2) * C, 1 }, { 128, (uint64_t)(NH / 2) * C * 128 }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.inv1 = 1.f / (16.f * w8.s1); p.inv2 = 1.f / (4.f * w8.s2);
   };
-  if (ft.useEdge) {
+  if (ft.edgePack > 1) {
+    const int pack = ft.edgePack;
+    const uint32_t col = (uint32_t)(64 / pack);
     ParamsTE p{};
-    const int bodyTiles = rowCount * bodyTilesRow, edgeTiles = (rowCount + 3) / 4;
+    const int bodyTiles = rowCount * bodyTilesRow, edgeTiles = (rowCount + pack - 1) / pack;
     fillBase(p, bodyTilesRow, bodyTiles + edgeTiles);
     fillE8(p);
     p.bodyTiles = bodyTiles;
     p.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered,
                           { (uint64_t)C, (uint64_t)n, (uint64_t)rowCount },
-                          { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                          { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, col, (uint32_t)pack }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.mpEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair,
                           tr ? std::array<uint64_t, 3>{ (uint64_t)C, (uint64_t)(p.a0 + rowCount), (uint64_t)n }
                              : std::array<uint64_t, 3>{ (uint64_t)C, (uint64_t)n, (uint64_t)(p.a0 + rowCount) },
                           { (uint64_t)C * 2, (uint64_t)n * C * 2 },
-                          tr ? std::array<uint32_t, 3>{ 64, 1, 16 } : std::array<uint32_t, 3>{ 64, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                          tr ? std::array<uint32_t, 3>{ 64, 1, col } : std::array<uint32_t, 3>{ 64, col, (uint32_t)pack }, CU_TENSOR_MAP_SWIZZLE_128B);
     auto launchE = [&](auto kern, bool& attr) {
       if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K<edge>"); attr = true; }
       kern<<<(unsigned)std::min(p.pairs, sms), LayT::NTHR, LayT::SMEM, STREAM>>>(p);
     };
-    static LF_TLS bool attrSE = false, attrRE = false, attrE8E = false;
-    if (e8) launchE(goutTrans90K<false, ParamsTE, true>, attrE8E);
-    else if (ft.relu) launchE(goutTrans90K<true, ParamsTE>, attrRE); else launchE(goutTrans90K<false, ParamsTE>, attrSE);
+    if (pack == 4) {
+      static LF_TLS bool attrSE4 = false, attrRE4 = false, attrE8E4 = false;
+      if (e8) launchE(goutTrans90K<false, ParamsTE, true, 4>, attrE8E4);
+      else if (ft.relu) launchE(goutTrans90K<true, ParamsTE, false, 4>, attrRE4);
+      else launchE(goutTrans90K<false, ParamsTE, false, 4>, attrSE4);
+    } else {
+      static LF_TLS bool attrSE2 = false, attrRE2 = false, attrE8E2 = false;
+      if (e8) launchE(goutTrans90K<false, ParamsTE, true, 2>, attrE8E2);
+      else if (ft.relu) launchE(goutTrans90K<true, ParamsTE, false, 2>, attrRE2);
+      else launchE(goutTrans90K<false, ParamsTE, false, 2>, attrSE2);
+    }
     FUSE_TRANS.doneRows += rows;
     return true;
   }

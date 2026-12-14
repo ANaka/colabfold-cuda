@@ -3063,14 +3063,18 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       float* dst = scratch<float>("par.base", pairs * t.C / 2);
       const int np = trianglePlaneSize(t.n);
       static const bool triDualOn = !(getenv("AF3_TRI_DUAL") && !atoi(getenv("AF3_TRI_DUAL")));
+      static const bool triDualTransOn = !(getenv("AF3_TRI_DUAL_TRANS") && !atoi(getenv("AF3_TRI_DUAL_TRANS")));
       for (; k < (blocks_ & ~1); ++k) {
         const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
         scheduleSingleTrack<T>(src, t.single, t.seqMask, t.n, t.C, t.Cs, B, nullptr);
         const bool didDualTri = triDualOn && tri90::smCount() >= 114;
+        bool didDualTriTrans = false;
         if (didDualTri) {
           if (fp8TriHopper()) {
-            triangle256Dual(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
-                            B + ".triangleMultiplicationIncoming", dst);
+            const std::string trPre = B + ".pairTransition";
+            const bool canFuseTr = triDualTransOn && t.n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * t.C;
+            didDualTriTrans = triangle256Dual(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
+                                              B + ".triangleMultiplicationIncoming", dst, canFuseTr ? trPre : "");
           } else {
             triangle256DualBf16(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
                                 B + ".triangleMultiplicationIncoming", t.divide ? 1.f / t.n : 1.f, dst);
@@ -3093,8 +3097,10 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
             runPairUpdate<T>(u, src, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
           }
         }
-        RESIDUAL_UNTRANSPOSED = false;
-        runPairUpdate<T>(PairUpdate::Transition, src, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+        if (!didDualTriTrans) {
+          RESIDUAL_UNTRANSPOSED = false;
+          runPairUpdate<T>(PairUpdate::Transition, src, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+        }
         RESIDUAL_INTO = nullptr;
         std::swap(src, dst);
       }

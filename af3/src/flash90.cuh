@@ -215,7 +215,7 @@ struct RBLay {
   static constexpr int G_B = (GATED && K8 && Q8) ? (BQ * D) : KV_B;
   static constexpr int QSTR = (GATED || (!K8 && !NO_GATE)) ? (Q_B + G_B) : Q_B;
   static constexpr int QGB = R * QSTR;
-  static constexpr int QSLOTS = (LONG_BIAS || KEEP_KV || ((RB || TQ >= 3) && !K8)) ? 1 : 2;
+  static constexpr int QSLOTS = ((MIXED && BT == 22) || LONG_BIAS || KEEP_KV || ((RB || TQ >= 3) && !K8)) ? 1 : 2;
   // Paired queries use two K/V rows and two bias planes. A singleton uses four rows and one plane (H100A 0a86c84).
   static constexpr int MIXED_RING = NST * 2 * KV_ROW + BT * BIAS_B + (BT == 10 && !K8 ? 8192 : 0);
   static_assert(!MIXED || NST * 4 * KV_ROW + BT / 2 * BIAS_B <= MIXED_RING);
@@ -296,12 +296,12 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
   const int j = (int)blockIdx.x - mainBlocks;
   const int lo = LONG_BIAS && spare ? j * left * pairs / spare : 0;
   const int hi = LONG_BIAS && spare ? (j + 1) * left * pairs / spare : 0;
-  // Pair adjacent query tiles over two rows, then use four rows for the odd tile (H100A 0a86c84 / 782c29d).
+  // Pair adjacent query tiles over two rows, then use four rows for the odd tile (H100A 0a86c84 / 782c29d / e7792a9).
   static_assert(!MIXED || (R == 4 && D == 32 && !QQ && RB && !SPLIT_TAIL &&
-                           !GATED && Q8 == K8 && (BT == 10 || BT == 14 || BT == 18) &&
+                           !GATED && Q8 == K8 && (BT == 10 || BT == 14 || BT == 18 || (BT == 22 && K8 && NST == 2)) &&
                            SHORT_K == (TAIL_K < BK) && !LONG_BIAS && !KEEP_KV));
   const int queries = TAIL_K == 16 ? BT / 2 : QT;
-  const int boundary = queries == 5 ? 88 : 96;
+  const int boundary = BT == 22 ? 100 : queries == 5 ? 88 : 96;
   const bool paired = MIXED && (int)blockIdx.x < boundary;
   const int queryTiles = paired ? 2 : TQ;
   const int rowCount = paired ? 2 : RR;
@@ -311,7 +311,13 @@ __global__ void __launch_bounds__(R * 128 + (R == 5 ? 128 : 32), MB) flash90K(co
     if constexpr (MIXED) {
       const int id = (int)blockIdx.x;
       int part, blocks;
-      if (paired) {
+      if constexpr (BT == 22) {
+        const int offset = paired ? id : id - boundary;
+        blocks = paired ? 5 : 3;
+        qt = paired ? 2 * (id / 20) : 10;
+        h = (offset / blocks) % 4;
+        part = offset % blocks;
+      } else if (paired) {
         qt = 2 * (queries == 5 ? id / 44 : queries == 7 ? id / 32 : id / 24);
         blocks = queries == 5 ? 11 : queries == 7 ? 8 : 6;
         h = (queries == 5 ? id / 11 : queries == 7 ? id / 8 : id / 6) % 4;
@@ -816,12 +822,13 @@ inline void streamRows8(const Params& p, int sms) {
   }
   kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
 }
-// Pair adjacent query tiles over two rows and give four rows to the singleton odd tile (H100A 0a86c84 / 782c29d).
+// Pair adjacent query tiles over two rows and give four rows to the singleton odd tile (H100A 0a86c84 / 782c29d / e7792a9).
 template <bool E8, int TILES, int LAST = 16>
 inline void mixedQueries(const Params& p) {
-  using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true>;
+  constexpr int stages = TILES == 11 ? 2 : 3;
+  using Layout = RBLay<4, stages, 32, E8, false, E8, true, false, 2 * TILES, 0, !E8, false, false, true>;
   static_assert(Layout::BYTES <= 232448, "flash90 mixedQueries smem");
-  auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true>;
+  auto kernel = flash90K<4, stages, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -947,6 +954,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (GATE_OUT.q8) {             // (the queries e4m3 at this scale over four: no bias, and the scale gin90 was told)
             if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+            if (mixedOn && rb && sms == 114 && heads == 4 && r == (size_t)n && qt1 == 11 && n <= 688) {
+              if (n <= 656) mixedQueries<true, 11>(p);
+              else if (n <= 672) mixedQueries<true, 11, 32>(p);
+              else mixedQueries<true, 11, 48>(p);
+              continue;
+            }
             if (mixed) {
               oddQueries<true>(p, qt1);
               continue;

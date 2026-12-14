@@ -1210,8 +1210,9 @@ inline void triangle256DualBf16(float* pair, const float* mask, int n, int np,
   contract(false, preIn, prod2);
   tri90::triOutDual(prod1, prod2, pair, output, n, np, preOut + ".", preIn + ".");
 }
-inline void triangle256Dual(float* pair, const float* mask, int n, int np8,
-                            const std::string& preOut, const std::string& preIn, float* output) {
+inline bool triangle256Dual(float* pair, const float* mask, int n, int np8,
+                            const std::string& preOut, const std::string& preIn, float* output,
+                            const std::string& preTrans = "") {
   constexpr int C = tri90::CZ;
   static const bool ldAlign = !(getenv("AF3_PLANE_LD") && !atoi(getenv("AF3_PLANE_LD")));
   const int ld8 = (ldAlign && np8 != n && tri90::smCount() == 114)
@@ -1226,7 +1227,9 @@ inline void triangle256Dual(float* pair, const float* mask, int n, int np8,
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, preIn + ".", ab8, nullptr, n, np8, true, true, ld8);
   e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * csA * C, csA, (size_t)ld8, (size_t)n);
   triContractTN(np8, ld8, csA, np8, csC, C, 1.f, ab8 + csA * C, ab8, pb2, true);
+  if (!preTrans.empty() && tri90::triOutDualTrans(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".", preTrans + ".")) return true;
   tri90::triOutDual(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".");
+  return false;
 }
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,

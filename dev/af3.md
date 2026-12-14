@@ -3148,3 +3148,20 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenBind-0 261 `--no-fp8`**: `1024.7 -> 1022.0 (-2.7 ms, tr -2.2)`
   - **RF3 261 (`50s`)**: `584.2 -> 583.6 (-0.6 ms, tr -1.4, exact)` | `--no-fp8`: `666.2 -> 669.7 (pLDDT 89.14->89.14, 0.0050 A)`
 - **Accuracy, gate & portability**: same-seed CA-RMSD vs X16: `af3_261_def` `0.0000 A`, `rf3_261_def` `0.0000 A`, `rf3_261_nofp8` `0.0050 A`, `af3_261_nofp8` `0.0078 A`, `boltz2_522_nofp8` `0.0866 A`; `AF3_TOUT_GIN=0` bit-exact PDB. `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) with ZERO baseline edits**; `LF_E8_SAT=1 --no-fp8` = 0 sites; `sm_80`/`sm_75` (`-std=c++17`) clean.
+
+### 2026-12-14 (H100 PCIe): Commit X18 — Chai-1 3-in-1 `triOutDualTrans90K` (`triOut(out)+triOut(in)+trans512`), `4×16`/`2×32` right-edge packing on `triOutDual90K`, and H100A `b4b5120` + `e7792a9`
+- **What changed**:
+  - `ef2/src/pair90.cuh`, `af3/src/pairtrack.cuh`, `af3/src/trunk.cuh`: new **`tri90::triOutDualTrans90K`** (`AF3_TRI_DUAL_TRANS=0` off, `smCount() >= 114`, `DT_SMEM = 223,488 B`, `0` `C751x`/`C7520`) fuses Chai-1's 8-bit parallel `triOut(out) + triOut(in) + trans512(src)` into ONE pass over `src`/`dst` (`-241 GB/fold` pair DRAM traffic + 576 launches):
+    - Reuses `sZ (64 KB) + sW (48 KB)` as a 3-slot `32 KB` ring for `trans512` weights with `ph == 1` prefetch overlap, warpgroup ping-pong, and `4×16` (`1..16`) / `2×32` (`17..32`) right-edge tile packing (`bitDiffs = 0` vs `triOutDual90K<1,3> + transIn90SRK<512,true>`).
+    - Standalone ABBA (`/tmp/test_triout_dual_trans.cu`): `261` **`1.127x` (`-30.2 us`)**, `522` **`1.116x–1.157x` (`-102.7..-133.4 us`)**, `600` **`1.092x` (`-108.3 us`)**, `783` **`1.069x` (`-137.4 us`)**, `bitDiffs = 0`.
+  - `ef2/src/pair90.cuh`: added `4×16` (`1..16`) and `2×32` (`17..32`) right-edge packing to **`triOutDual90K<E8M, SLOTS>`** (100% bit-exact, zero extra `tm_o` map).
+  - **Dropped 16-bit 3-in-1 `triOutDualTrans90K_e0` after 4 tuning rounds** (`/tmp/test_triout_dual_trans_f16.cu`, `bitDiffs = 0`, `0` `C751x`):
+    - Round 0 (`208 B` stack frame, `1626.8 us` vs `1238.5 us`, `0.761x`) -> Round 1 (I-cache shrink `135 -> 121 KB`, `1561.4 us`, `0.791x`) -> Round 2 (`SD=0` peeled `j=0`, spills `208 -> 72 B`, `1373.9 us`, `0.914x`) -> Round 3 (`W_p`-first + in-place `sigm`, `1348.2 us`, `0.940x`) -> Round 4 (overlapped `sigm`, `1367.1 us`, `0.931x`).
+    - Bound hit: in 16-bit, `sX (64K) + sZ (64K) + sTrX (64K) + sW (32K) = 229,632 B` leaves only `26 KB` L1D and single-buffered `triOut` `W_g`/`W_p` slots (`32 KB` vs `64 KB`), while the `72 B × 384 = 27.6 KB` stack frame still exceeds `26 KB` L1D -> kept edge-packed `triOutDual90K<0,2>` + `transIn90K<512,true>` for 16-bit instead.
+  - `af3/src/gout90.cuh`: folded H100A `b4b5120` (`PACK = 2` `2×32` column-tail packing alongside `PACK = 4` `4×16` in `goutTrans90K`, byte-identical).
+  - `af3/src/flash90.cuh`: folded H100A `e7792a9` (11-QT paired queries `BT == 22`, 2 K/V stages + 1 Q slot at `641–688` tokens, byte-identical).
+- **Warm `--serve` ABBA vs `15f9beb` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; `0` `--no-fp8` `e8sat` sites)**:
+  - **Chai-1 522**: `4348.2 -> 4253.3 (-94.9 ms, -2.18%, tr -88.0, 2.88x vs main 12268.4)` | `--no-fp8`: `5950.2 -> 5951.8 (+1.6 ms, tr -0.5, PDB identical)`
+  - **Chai-1 261**: `1507.7 -> 1486.8 (-20.9 ms, -1.39%, tr -25.0, 2.55x vs main 3792.4)` | `--no-fp8`: `2028.4 -> 2019.8 (-8.6 ms, tr -6.3, 1.88x vs main, PDB identical)`
+  - **All other 12 configs** (Boltz-2 522, AF3 522/261, OpenDDE 261, OpenBind-0 261, RF3 261, both columns): **100% byte-identical PDB** (`-2.8..+2.6 ms`).
+- **Accuracy, gate & portability**: 4-seed Chai-1 522 8-bit pLDDT `91.73 -> 91.73` (`+0.00`, `[91.78, 91.85, 91.62, 91.68]` -> `[91.76, 91.84, 91.62, 91.68]`), `AF3_TRI_DUAL_TRANS=0` byte-identical to X17, `LF_E8_SAT=1` `0 ppm` across all 9 Chai-1 8-bit sites and `0` sites on `--no-fp8`; `af3/gate.py` **20/20 cold + 32/32 served (`0.0000 A`) with ZERO baseline edits**; `sm_80`/`sm_75` (`-std=c++17`) clean.
