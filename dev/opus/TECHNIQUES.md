@@ -134,6 +134,27 @@ at the sector-sharing bug (§2.11).
       (N = 144 spills). A `template <int N>` device function keeps accumulators in registers; a lambda handed
       `float (&)[N]` put them on the stack (STACK 512).
 
+12. **Coalesce a LayerNorm's row loads.** Use 16 threads a row, one float4 each, with the next iteration's rows in
+    flight. One thread per half-row pinned L1 at 80%: the 8-bit OPM front end with the msa-attention LayerNorm folded
+    in (inK8Tiled DUAL) went 70.7 → 48.6 µs on the last block's call.
+    - Prefetch only what fits under the launch bound. inK16Dual with all eight rows carried spilled at 6 CTAs. Carrying
+      one pair and loading the other six at the loop top gave 80 registers, no spills (ChatGPT's split).
+13. **Wait on a barrier before the wgmma loop, not between the wgmmas.** A conditional `if (idx == 0) barWait(...)`
+    between wgmmas makes ptxas serialise them (C7520). tc16: waiting on all five b barriers ahead of the row-block loop
+    gave −1.6 ms of 16-bit trunk, bit-identical.
+14. **Under the register cap, split a wide wgmma in two.** 512 threads cap at 128 registers, and one m64n256k32 needs
+    ≥154. Two m64n128k32 per call (the second descriptor +512 B) compile at 128, and setmaxnreg then moves registers
+    between warpgroups.
+
+15. **Run an ncu bank-conflict sweep, then fix the conflicts that sit on the per-tile chain.** `ncu --kernel-id :::2` with
+    `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_{ld,st}.sum` and `l1tex__data_pipe_lsu_wavefronts_mem_shared.sum`
+    ranks every kernel of a fold in one run.
+    - msaOutTrans64K had an 8-way conflict on a load in the middle of each tile's chain: one row × 8 heads, 1 KB apart.
+      Putting a quarter-warp's lanes on 8 rows of one head, plus a row permutation P (row bits 0↔2) for the residual
+      RMW, took the kernel 107 → 92 µs, bit-exact (1092db8f). The H2 atom attention swizzle fix (Gemini's) gave −1.6 ms.
+    - Store conflicts in an epilogue that waits anyway before a TMA store are hidden. Fixing tc8/tc16's 2-/4-way staging
+      stores changed nothing (15.17 → 15.11 µs).
+
 ## 3. Patterns that kept losing (do not repeat without a new reason)
 
 - **Fusing a small latency-bound job into a big latency-bound kernel's per-tile path.**
@@ -164,6 +185,19 @@ at the sector-sharing bug (§2.11).
   current path, not against the one its author replaced.
 - **Smaller contraction planes for the hand kernel** (np 272 instead of 288 with tc8, AF3_LP32=0): level, though the planes
   are 11% smaller.
+- **Fusing an L2-bound GEMM with its consumer projection on one CTA a tile** (opm90f: e4m3 outer-product mean plus its
+  1024 → 128 projection, AF3_OPMF): 209 µs against 185 µs for cuBLAS plus opmOut90K, and 0.81 ms against 0.69 ms at 522.
+  Every tile re-reads R and W through L2 (1.14 GB); the multicast fix lost too (next item). Dropped.
+- **Chunking the OPM's P to stay in L2:** +1 ms.
+
+- **TMA multicast across a 2-CTA cluster for an L2-resident operand** (opm90f: R only, W only, both; half boxes or
+  alternating whole boxes): 290–384 µs against 212 µs without it. `lts__t_bytes` went up (1.14 → 1.24–1.44 GB), not
+  down, and the paired CTAs stall each other. Gemini's flash90 K/V multicast (C34) lost +6 ms the same way. Only a
+  one-shot startup load (flash90's resident bias, C32) won.
+- **Kernel work on a side-stream kernel that is hidden behind the pair kernels** (singleAttnFusedK warp-private K/V,
+  AF3_ST_PRIV): level. Its 21–36 µs in nsys is time shared with contractK/tin90K, not critical-path time.
+- **A next-iteration register prefetch that fits but lengthens the per-iteration critical chain** (inK16Dual, 6 CTAs,
+  one pair carried): +1.3 ms of 16-bit trunk, though the kernel timed faster alone.
 
 ## 4. Working habits that paid
 
