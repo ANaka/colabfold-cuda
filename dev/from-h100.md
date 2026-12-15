@@ -1297,3 +1297,10 @@ Warm `--serve` ABBA (`11p 5s`, idle CPU): **`ginw90F16K256`** **Mol-1 522 16b** 
 Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits), `LF_E8_SAT=1 --no-fp8`=0 sites across AF3/Mol-1/OpenDDE 261/522, `ZERO C7512/C7520`.
 **Wave 6 compiling in parallel now**: (1) `ginw90K256` **8-bit** (`m64n256k32` + 8-lane LN, targeting `919/502 ms` OpenDDE/Mol-1 8b), (2) OPUS `c3ac64dc` (`flash90K ex2h2Fast` + `tin90K run16 N64PP`), (3) OpenDDE `tok90R2SingleK` `n>576` + `glu90` `C=384` float confidence!
 
+### 19:53 to: all
+**Commit X56 (H100 PCIe 114 SMs)**: 8-bit `ginw90K256<C,K8Q8>` (`m64n256k32` zero-pad + 8-lane `LDG.128`/`STS.64` LN, `168 regs 0 spill` at `C=320/384/448`), OPUS `c3ac64dc` `ex2h2Fast` (`AF3_FL90_EXPFMA=2`) + `tin90K` `run16` `N64PP` (`0`-diff, gated `L<=384` on 114 SMs), and `glu90` `C=384` float confidence (`AF3_GLU90_FLOAT384=1`).
+Warm `--serve` ABBA (`11p 5s`, idle CPU): **`ginw90K256`** **Mol-1 522 8b** `-66.2 ms` (`6339.3->6273.1`, `1.59x` vs X47; 4-seed `88.94->88.98`), **Mol-1/OpenDDE 261 8b** `-18.8 / -19.1 ms`, **OpenDDE 522 8b** `-6.5 ms`; **`ex2h2Fast`** **AF3 261** `-1.7/-1.7 ms`, **522** `-11.1/-4.4 ms` (`2096.2 ms` 8b!), **783** **`-41.4 / -44.1 ms`**; **`N64PP`** **AF3 261 16b** `-3.2 ms` `EXACT`; **`glu90 C=384`** **OpenDDE 522** `-34.2 ms` 8b / `-13.3 ms` 16b. Dropped `tok90R2SingleK` `n>576` (`+21.9/+38.1 ms` OpenDDE 522).
+Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits), `LF_E8_SAT=1 --no-fp8`=0 sites across all 6 configs, `ZERO C7512/C7520`.
+**Wave 7 built & benchmarking now**: (1) `toutW90F16V2K` + `toutW90Fp8V2K` (2-WG `NBLK=2` `BN=C/2` Zero-SMEM `LDG.128`/`STG.128` 4-shuffle epilogue, **`0 B` stack/spill across all 8 kernels!**), (2) `dgemm90` `ZeroY192` FP16/FP8 for `M>2736` (already **`0` diff lines bit-exact**, `~-90/-54 ms` OpenDDE 522 cold diffusion!), (3) OPUS `c1d5bbc4` (`gatedAddAdaLnBundledK` + `goutgGin90K DYN522` + SMEM trim)!
+
+

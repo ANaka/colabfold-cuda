@@ -469,15 +469,17 @@ __global__ void floatToBf16StatsK(const float* __restrict__ x, __nv_bfloat16* __
 
 inline bool use16Float(int C, int I, size_t rows) {
   static const bool on = hopperKernels() && !fp8TriHopper() && !(getenv("AF3_GLU90_FLOAT16") && !atoi(getenv("AF3_GLU90_FLOAT16")));
-  return on && C == 192 && I % HN == 0 && rows >= 16384;
+  static const bool on384 = !(getenv("AF3_GLU90_FLOAT384") && !atoi(getenv("AF3_GLU90_FLOAT384")));
+  return on && (C == 192 || (on384 && C == 384)) && I % HN == 0 && rows >= 16384;
 }
 
 inline void upDown16Float(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
                           __nv_bfloat16* xbf, __nv_bfloat16* gated) {
   float2* st = scratch<float2>("glu90.stats", rows);
   const unsigned nb = (unsigned)((rows + 15) / 16);
-  if (C == 192) floatToBf16StatsK<192><<<nb, 256, 0, STREAM>>>(x, xbf, st, (long long)rows, 1e-5f);
-  else          floatToBf16StatsK<256><<<nb, 256, 0, STREAM>>>(x, xbf, st, (long long)rows, 1e-5f);
+  if (C == 192)      floatToBf16StatsK<192><<<nb, 256, 0, STREAM>>>(x, xbf, st, (long long)rows, 1e-5f);
+  else if (C == 384) floatToBf16StatsK<384><<<nb, 256, 0, STREAM>>>(x, xbf, st, (long long)rows, 1e-5f);
+  else               floatToBf16StatsK<256><<<nb, 256, 0, STREAM>>>(x, xbf, st, (long long)rows, 1e-5f);
   upFromBf16(xbf, st, rows, C, I, pre, gated);
   linear<__nv_bfloat16, float>(gated, dst, rows, I, C, pre + ".transition2", false, 1.f);
 }
@@ -681,7 +683,7 @@ template <int C>
 __global__ void lnFloatE4K(const float* __restrict__ x, const float* __restrict__ gamma,
                            const float* __restrict__ beta, uint8_t* __restrict__ out, long long rows) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  static_assert(C == 192 || C == 256, "lnFloatE4K width");
+  static_assert(C == 192 || C == 256 || C == 384, "lnFloatE4K width");
   const long long row = (long long)blockIdx.x * 8 + (threadIdx.x >> 5);
   if (row >= rows) return;
   const int l = threadIdx.x & 31;
@@ -693,6 +695,12 @@ __global__ void lnFloatE4K(const float* __restrict__ x, const float* __restrict_
     for (int sl = 0; sl < 3; ++sl) {
       const float2 u = __ldg(reinterpret_cast<const float2*>(rp + sl * 64 + (l << 1)));
       v[2 * sl] = u.x; v[2 * sl + 1] = u.y;
+    }
+  } else if constexpr (C == 384) {
+#pragma unroll
+    for (int sl = 0; sl < 3; ++sl) {
+      const float4 a = __ldg(reinterpret_cast<const float4*>(rp + sl * 128 + (l << 2)));
+      v[4 * sl + 0] = a.x; v[4 * sl + 1] = a.y; v[4 * sl + 2] = a.z; v[4 * sl + 3] = a.w;
     }
   } else {
     const float4 a = __ldg(reinterpret_cast<const float4*>(rp + (l << 3)));
@@ -722,6 +730,17 @@ __global__ void lnFloatE4K(const float* __restrict__ x, const float* __restrict_
       *reinterpret_cast<uint16_t*>(op + ch) = (uint16_t)pack_e4x2(
           fmaf(fmaf(v[2 * sl], r, nmr), g2.x, b2.x) * F8_XSC,
           fmaf(fmaf(v[2 * sl + 1], r, nmr), g2.y, b2.y) * F8_XSC);
+    }
+  } else if constexpr (C == 384) {
+#pragma unroll
+    for (int sl = 0; sl < 3; ++sl) {
+      const int ch = sl * 128 + (l << 2);
+      const float4 g4 = __ldg(reinterpret_cast<const float4*>(gamma + ch));
+      const float4 b4 = __ldg(reinterpret_cast<const float4*>(beta + ch));
+      const float* vp = v + 4 * sl;
+      *reinterpret_cast<uint32_t*>(op + ch) =
+          pack_e4x2(fmaf(fmaf(vp[0], r, nmr), g4.x, b4.x) * F8_XSC, fmaf(fmaf(vp[1], r, nmr), g4.y, b4.y) * F8_XSC) |
+          (pack_e4x2(fmaf(fmaf(vp[2], r, nmr), g4.z, b4.z) * F8_XSC, fmaf(fmaf(vp[3], r, nmr), g4.w, b4.w) * F8_XSC) << 16);
     }
   } else {
     const int c0 = l << 3;
@@ -890,9 +909,10 @@ inline bool use8(int C, int I, size_t rows) {
   return on && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512) && I % HN == 0 && rows >= 16384;
 }
 inline bool use8Float(int C, int I, size_t rows) {
-  // Mode 1 (default): Mol-1 C=192 MSA track; Mode 2: also C=256 (Chai-1 MSA). AF3_GLU90_FLOAT=0 disables.
+  // Mode 1 (default): Mol-1 C=192 MSA track + OpenDDE C=384 confidence; Mode 2: also C=256 (Chai-1 MSA).
   static const int mode = fp8TriHopper() ? (getenv("AF3_GLU90_FLOAT") ? atoi(getenv("AF3_GLU90_FLOAT")) : 1) : 0;
-  return mode > 0 && (C == 192 || (mode >= 2 && C == 256)) && I % HN == 0 && rows >= 16384;
+  static const bool on384 = !(getenv("AF3_GLU90_FLOAT384") && !atoi(getenv("AF3_GLU90_FLOAT384")));
+  return mode > 0 && (C == 192 || (on384 && C == 384) || (mode >= 2 && C == 256)) && I % HN == 0 && rows >= 16384;
 }
 // GH200 0cbd4bb: keep 384-ch (OpenDDE) gated activation bf16 (long tail past 896 loses 0.3-0.9 pLDDT at length in e4m3).
 inline bool down8On(int C) {
@@ -1000,8 +1020,9 @@ inline void upDown8Float(const float* x, float* dst, size_t rows, int C, int I, 
   const float* gamma = W(pre + ".inputLayerNormScale");
   const float* beta = W(pre + ".inputLayerNormOffset");
   const unsigned nb = (unsigned)((rows + 7) / 8);
-  if (C == 192) lnFloatE4K<192><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
-  else lnFloatE4K<256><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+  if (C == 192)      lnFloatE4K<192><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+  else if (C == 384) lnFloatE4K<384><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+  else               lnFloatE4K<256><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
   Params8 p{};
   p.tm_x = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, {(uint64_t)C, rows, 1}, {(uint64_t)C, rows * C},
                       {F8_KC, BM, 1}, CU_TENSOR_MAP_SWIZZLE_128B);

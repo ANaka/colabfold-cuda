@@ -3916,3 +3916,17 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - `singleAttnFusedK` `STREAM_KV`: **AF3 522** `-2.2 ms` 8b / **`-4.5 ms`** 16b; **AF3 783** **`-7.6 ms`** 8b / `-3.9 ms` 16b.
   - Combined Mol-1 522 16-bit improvement: `~-171 ms` (**`1.25x` vs X47**); OpenDDE 522 16-bit: `~-167 ms`.
 
+### Commit X56 (`neon-opt-h100`): `ginw90K256` 8-bit (`m64n256k32` + 8-lane LN), OPUS `c3ac64dc` `ex2h2Fast` + `tin90K` `N64PP` (`L<=384`), and `glu90` `C=384` float confidence
+- **Changes (`ZERO C7512/C7520`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0 sites across all 6 configs)**:
+  - `af3/src/ginw90.cuh`: added 8-bit `ginw90K256<C, K8Q8>` (`AF3_GINW90=2` default, `168 regs, 0 B spill` at `C=320/384/448`, `8 B` at `C=512`) using `m64n256k32` (zero section padding!) + `m64n16k32` bias (`2 KB` TMA) + 8-lane `LDG.128`->`STS.64` fused `bf16`->`e4m3` LN + `SWIZZLE_64B` `tm_o8` (`Q/K/G`). 4-seed Mol-1 accuracy improved (`261` `91.10->91.16`, `522` `88.94->88.98`).
+  - `af3/src/flash90.cuh` + `af3/src/tin90.cuh`: borrowed OPUS `c3ac64dc` single-factor `ex2h2Fast` (`AF3_FL90_EXPFMA=2` default, `peaks -= 6.0`, `thOff=14.f`, 4-seed AF3 261/522 delta `-0.04..+0.01` pLDDT) and `tin90K` `run16` intra-WG `N64PP` (`148-150 regs STACK:0`, 0-diff bit-exact; default gated to `L <= 384` after ABBA showed `-3.2 ms` at 261, `+0.4 ms` at 522, `+9.4 ms` at 783).
+  - `af3/src/glu90.cuh`: added `C=384` float confidence support (`AF3_GLU90_FLOAT384=1` default) in both 8-bit (`lnFloatE4K<384>` + `glu90Fp8K`) and 16-bit (`floatToBf16StatsK<384>` + `glu90KOpt`).
+- **Warm `--serve` ABBA vs X55 (`11p 5s`, idle CPU)**:
+  - `ginw90K256` (`AF3_GINW90=1->2`): **Mol-1 522 8b** `6339.3 -> 6273.1` (**`-66.2 ms`**, tr `-68.9`, **`1.59x` vs X47!**), **Mol-1 261 8b** `1824.3 -> 1805.6` (**`-18.8 ms`**, tr `-17.6`), **OpenDDE 261 8b** `2263.1 -> 2243.9` (**`-19.1 ms`**, tr `-21.7`, pLDDT `96.34` identical), **OpenDDE 522 8b** `8122.6 -> 8116.1` (**`-6.5 ms`**, tr `-4.0`, pLDDT `94.80` identical).
+  - `ex2h2Fast` (`EXPFMA=1->2`): **AF3 261** `-1.7 ms` 8b (`676.6->675.0`) / `-1.7 ms` 16b (`822.1->820.4`); **AF3 522** **`-11.1 ms` 8b (`2107.3->2096.2`, broke 2.1s!)** / `-4.4 ms` 16b (`2526.6->2522.2`); **AF3 783** **`-41.4 ms` 8b (`5166.0->5124.6`)** / **`-44.1 ms` 16b (`6167.8->6123.7`)**.
+  - `tin90K` `N64PP` (`0->1`, `EXACT`): **AF3 261 16b** `828.9 -> 825.6` (**`-3.2 ms`**; gated `L <= 384`).
+  - `glu90` `C=384` float confidence (`0->1`): **OpenDDE 522 8b** `8122.4 -> 8088.2` (**`-34.2 ms`**, cf `-31.9`), **OpenDDE 522 16b** `10725.3 -> 10712.0` (**`-13.3 ms`**, cf `-10.9`).
+- **Measured and dropped on 114-SM H100 PCIe (do not repeat)**:
+  - `tok90R2SingleK` at `n > 576` (`AF3_TOK_R2_LONG=1/2`): regressed `+21.9/+38.1 ms` (`R2_LONG=2` `+60.9 ms`) on OpenDDE 522 (`n=1044`) where `tok90K<2,4,1>`'s 4 K/V pipeline stages beat `R2SingleK`'s 2/3 stages (only `-3.0/-2.0 ms` on AF3 783); dropped.
+
+
