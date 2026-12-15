@@ -461,4 +461,14 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 - **Never Ship Runtime-Branched `L2::cache_hint` (`tin90K` `C59a` Trap):**
   - Just like `C46A` (`+3 ms`) and `toutg90K` (`+2 ms`), adding runtime `createpolicy` + `.L2::cache_hint` to `tin90K` cost `+4.0 ms` on 522 8-bit even when `AF3_TIN_L2=0` (`1436.7 -> 1440.7 ms`), and marking `a+b` (`76/152 MB > 52.4 MB` L2) `evict_last` regressed `+4..+6 ms` trunk. Always test L2 hints as compile-time/template paths against an unhinted binary, and never mark buffers larger than L2 `evict_last`.
 - **SASS Discovery on `flash90K` (`0.82 TB/s`, `331 / 377 ms` excl @ 522):**
-  - `cuobjdump -sass` shows PTX `ex2.approx.f16x2` lowers on `sm_90` to **two scalar `MUFU.EX2.F16` + 1 `PRMT`** (`112 MUFU.EX2.F16` vs `56 HADD2`). At Hopper's 16 SFU ops/SM/cycle, ~582M attention scores at 522 represent a ~150 us/call (~180 ms/fold) pure SFU throughput floor — motivating a dual-pipe SFU + `HFMA2` minimax polynomial `exp2` probe!
+  - `cuobjdump -sass` shows PTX `ex2.approx.f16x2` lowers on `sm_90` to **two scalar `MUFU.EX2.F16` + 1 `PRMT`** (`112 MUFU.EX2.F16` vs `56 HADD2`). Live `ncu` PC-level stall sampling confirmed `flash90K` (`522 8b`, `304.5 us`) is SFU-bound (`pipe_xu 68.6%`, `mio_throttle 18.1%`, `dram 25.2%`, `L2 hit 75.3%`, `34.8% MUFU.EX2.F16 + 3.3% PRMT` of stall samples).
+
+
+---
+
+## 21. Commit 60 Playbook Additions (Token-Row-Bounded TMA Contraction Maps & `ncu` Dual-Pipe SFU/Issue Roofline)
+
+- **Token-Row-Bounded `a`/`b` TMA Maps (`tc8::contract`, Fable, `AF3_TC544_L=1`):**
+  - Bounding `ma128`/`ma32`/`mb128`/`mb32` height to live tokens `L=522` (instead of padded `np=544`, keeping `K=np` so all sums are unchanged and OOB loads zero-fill product padding rows/cols) cut real HBM3 reads by `-2.71 MB/call` (`ncu` `dram__bytes_read.sum`: `75.94 -> 73.23 MB/call`, `-3.2 GB/fold`, `62.34 -> 61.62 us/call`) and delivered `-1.2 ms` trunk / `-2.5 ms` total (`1435.2 -> 1432.7 ms`, `min 1427.6 ms`) in same-binary 9-warm-fold SXM ABBA (`114/114` SHA-256 + `N=0` + `LP32=0` bit-exact).
+- **Live `ncu` Dual-Pipe SFU/Issue Roofline (`flash90K` 50% Poly Overshoot):**
+  - Offloading 50% (`2 SFU + 2 POLY`) of `flash90K` scores to a shifted-by-7 deg-3 minimax `HFMA2` polynomial (`max ULP=1`, `0.000963` normal rel err, `HMUL2.FTZ=0` subnormal-exact, `REG:96 STACK:0`) collapsed `stalled_mio_throttle` (`18.08% -> 0.56%`) and `pipe_xu` (`68.61% -> 34.62%`), yet regressed `+24 ms` (`304.5 -> 320.0 us`) because `+35%` issued instructions (`issue_active 49.0% -> 62.8%`, `math_pipe_throttle 1.89% -> 10.08%`, `not_selected 9.93% -> 19.04%`) overshot Hopper's `~3.4 warp-instr/clk/SM` issue ceiling during the softmax burst while leaving the SFU half-idle. Always balance dual-pipe offload fractions against BOTH `pipe_xu` AND `issue_active`/`math_pipe_throttle`!

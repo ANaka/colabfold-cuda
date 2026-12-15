@@ -1313,8 +1313,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
             tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                        Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing)) {
-          if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true);
-          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true);
+          if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true, n);
+          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true, n);
           tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                            W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                            Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8);

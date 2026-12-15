@@ -490,16 +490,18 @@ __global__ void __launch_bounds__(512, 1) contract544NK(const __grid_constant__ 
 #endif
 }
 
+// (rows: the plane's rows that are read - past them a load is zeros and no traffic. K is np whatever the rows are)
 inline CUtensorMap map3L544(const void* ptr, int np, int ldA, size_t csA, int C,
-                            uint32_t boxC, uint32_t boxR, CUtensorMapSwizzle sw) {
+                            uint32_t boxC, uint32_t boxR, CUtensorMapSwizzle sw, int rows) {
   return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ptr,
-                    { (uint64_t)np, (uint64_t)np, (uint64_t)C },
+                    { (uint64_t)np, (uint64_t)rows, (uint64_t)C },
                     { (uint64_t)ldA, (uint64_t)csA },
                     { boxC, boxR, 1u }, sw);
 }
 
 // p = alpha a b^T per channel, as triContractTN(fp8) - false where it does not apply (then cuBLASLt)
-inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p) {
+// (L: the tokens, where the caller knows that rows of a and b from L up are padding - 0: every row is read)
+inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, int L = 0) {
   static const int env = getenv("AF3_TC8") ? atoi(getenv("AF3_TC8")) : 1;
   static const bool hopper = hopperKernels();
   if (!env || !hopper || np % 16 || cs != (size_t)np * np) return false;
@@ -511,11 +513,16 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
     // (fable) contract544NK, above: 136-column items on persistent blocks. AF3_TC544_N=0: contract544K
     static const int envN = getenv("AF3_TC544_N") ? atoi(getenv("AF3_TC544_N")) : 1;
     const uint32_t bn = envN ? (uint32_t)BN5N : (uint32_t)BN544;
+    // (fable) The planes' rows from L up are padding (np 544 for 522 tokens: 4% of each plane): the maps end at L, so a
+    // load there is zeros without the traffic, and the product's padding rows and columns are zeros. K stays np - every
+    // term of every sum. AF3_TC544_L=0: the rows to np, as before
+    static const int envL = getenv("AF3_TC544_L") ? atoi(getenv("AF3_TC544_L")) : 1;
+    const int rows = (envL && L > 0 && L < np) ? L : np;
     Params544 pr{};
-    pr.ma128 = map3L544(a, np, np, cs, C, 128u, (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_128B);
-    pr.ma32  = map3L544(a, np, np, cs, C, 32u,  (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_32B);
-    pr.mb128 = map3L544(b, np, np, cs, C, 128u, bn, CU_TENSOR_MAP_SWIZZLE_128B);
-    pr.mb32  = map3L544(b, np, np, cs, C, 32u,  bn, CU_TENSOR_MAP_SWIZZLE_32B);
+    pr.ma128 = map3L544(a, np, np, cs, C, 128u, (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_128B, rows);
+    pr.ma32  = map3L544(a, np, np, cs, C, 32u,  (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_32B, rows);
+    pr.mb128 = map3L544(b, np, np, cs, C, 128u, bn, CU_TENSOR_MAP_SWIZZLE_128B, rows);
+    pr.mb32  = map3L544(b, np, np, cs, C, 32u,  bn, CU_TENSOR_MAP_SWIZZLE_32B, rows);
     pr.out = p; pr.np = np; pr.ldC = np; pr.csC = cs; pr.alpha = alpha;
     static const int trig544 = pdlTrigMode("AF3_TC544_TRIG");
     pr.trig = trig544;

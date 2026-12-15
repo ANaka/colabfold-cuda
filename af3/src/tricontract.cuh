@@ -239,7 +239,8 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
   CB(cublasLtMatmul(lt, pl.op, &alpha, b, pl.l, a, pl.l, &zero, p, pl.l, p, pl.l, &pl.algo, nullptr, 0, STREAM));
   return true;
 }
-inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
+// (L: the tokens where the planes' rows from L up are padding the caller never reads the product of - tc8::contract; 0: unknown)
+inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0) {
   if (!fp8) {
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
     if (tc16::contract(np, np, cs, C, alpha, x, y, p)) return;    // (opus: Hopper, np <= 272 - tc8_90.cuh's tc16)
@@ -247,7 +248,7 @@ inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, 
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, (const __nv_bfloat16*)b, np, cs, (const __nv_bfloat16*)a, np, cs, p, np, cs, C);
     return;
   }
-  if (tc8::contract(np, cs, C, alpha, a, b, p)) return;     // (opus: Hopper, np <= 288 - tc8_90.cuh)
+  if (tc8::contract(np, cs, C, alpha, a, b, p, L)) return;  // (opus: Hopper, np <= 288 - tc8_90.cuh)
   fp8GemmTN(np, np, np, alpha, b, np, (long long)cs, a, np, (long long)cs, p, np, (long long)cs, C);
 }
 inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
