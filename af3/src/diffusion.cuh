@@ -998,7 +998,8 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
     const uint2 sh = __ldg(reinterpret_cast<const uint2*>(shift + token * lds + col));
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      preG[h][j] = sigm(__half2float(reinterpret_cast<const half*>(&g)[j]));
+      const float gv = __half2float(reinterpret_cast<const half*>(&g)[j]);
+      preG[h][j] = RAW ? sigm(gv) : sigmH(gv);
       const float sv = __half2float(reinterpret_cast<const half*>(&sc)[j]);
       preSc[h][j] = RAW ? sv : sigmH(sv);
       preSh[h][j] = __half2float(reinterpret_cast<const half*>(&sh)[j]);
@@ -1085,7 +1086,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             if (sampleGridOk && !out2 && adalnS8) {
               static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
               static const int preActEnv = getenv("AF3_PREACT") ? atoi(getenv("AF3_PREACT")) : -1;
-              const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= 16 * tri90::smCount());
+              const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= 32 * tri90::smCount());
               static const int gaaTok = getenv("AF3_GAA_TOK") ? atoi(getenv("AF3_GAA_TOK")) : 0;
               if ((gaaTok & 1) && preCond && preAct && pdl8) {
                 pdlLaunch(gatedAddAdaLnTokK<R, true>, dim3(period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8);
@@ -1110,7 +1111,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if (sampleGridOk && (!fp8TriHopper() || adalnS8)) {
             static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
             static const int preActEnv = getenv("AF3_PREACT") ? atoi(getenv("AF3_PREACT")) : -1;
-            const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= 16 * tri90::smCount());
+            const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= 32 * tri90::smCount());
             if (ADALN_DUAL8 && !out2 && preCond) {
               ADALN_DUAL_DONE = true;
               auto kernel = preAct ? gatedAddAdaLnSamplesK<R, false, true, false, true, true>
@@ -1121,7 +1122,8 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                                   scale2, shift2, out2, y2, gate2, 0.f, ADALN_DUAL8, ADALN_DUALSC);
               return;
             }
-            static const int gaaTok = getenv("AF3_GAA_TOK") ? atoi(getenv("AF3_GAA_TOK")) : 0;
+            static const int gaaTokEnv = getenv("AF3_GAA_TOK") ? atoi(getenv("AF3_GAA_TOK")) : -1;
+            const int gaaTok = gaaTokEnv >= 0 ? gaaTokEnv : (period > 384 ? 2 : 0);
             if ((gaaTok & 2) && preCond && preAct && !out2 && (!fp8TriHopper() || pdl8)) {
               static const bool carve = [] {
                 if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
@@ -2051,7 +2053,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           // CTAs; 4: 256 x 152, 12 x 9 = 108; 0: cuBLAS's 192x192, 84 tiles)
           static const int qkvHand = getenv("AF3_QKV_HAND") ? atoi(getenv("AF3_QKV_HAND")) : 3;
           static const bool qkvZy = !(getenv("AF3_QKV_ZY") && !atoi(getenv("AF3_QKV_ZY")));
-          if (!qDone && qkvHand && !tok && hopperKernels() && grows > 1216 && grows <= 1368 && C == 768 && Wd == 768) {
+          static const bool qkvZy522 = !(getenv("AF3_QKV_ZY522") && !atoi(getenv("AF3_QKV_ZY522")));
+          if (!qDone && qkvHand && !tok && hopperKernels() && grows > 1216 &&
+              (grows <= 1368 || (qkvZy522 && qkvHand == 3 && qkvZy && grows <= 2688 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0))) &&
+              C == 768 && Wd == 768) {
             if (qkvHand == 3 && qkvZy && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0))
               dgemm90::launchF16ZeroY192(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
             else if (qkvHand == 3)

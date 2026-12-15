@@ -57,6 +57,7 @@ template <class T>
 void runPairUpdate(PairUpdate u, float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
                    bool divide, int transitionFactor) {
   int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
+  if (u != PairUpdate::TriOut && tin90::LNH.want) tin90::lnhStandalone();
   switch (u) {
     case PairUpdate::TriOut: triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide); break;
     case PairUpdate::TriIn: triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); break;
@@ -2982,6 +2983,10 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   static LF_TLS size_t stPlStride = 0;
   const size_t plStride = (pairs + 3) & ~size_t(3);
   float* pl = phase == 2 ? plGiven : scratch<float>("st.pl", plStride * heads);
+  if (phase == 3) {
+    stPlStride = plStride == pairs ? 0 : plStride;
+    return pl;
+  }
   bool fused = false, extraFused = false;
   if (phase != 2) {
   stPlStride = 0;
@@ -3080,6 +3085,10 @@ inline cudaEvent_t stEvent(int k) {
   if (!ev[k]) CK(cudaEventCreateWithFlags(&ev[k], cudaEventDisableTiming));
   return ev[k];
 }
+inline bool lnhTinWanted(int C, const float* extraBias, const std::string& B) {
+  static const bool on = hopperKernels() && !(getenv("AF3_LNH_TIN") && !atoi(getenv("AF3_LNH_TIN")));
+  return on && C == 128 && !extraBias && PAIR16 && M.meta(B + ".singleAttention.heads") == 16 && !M.flag("trunk.dialect.parallelPairformer");
+}
 inline void singleTrackJoin() {
   if (ST_PENDING) CK(cudaStreamWaitEvent(STREAM, stEvent(1), 0));
   ST_PENDING = false;
@@ -3087,15 +3096,12 @@ inline void singleTrackJoin() {
 template <class T>
 void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
                          const std::string& B, const float* extraBias) {
-  // (on a Hopper card only inside a CAPTURED pass: a kernel launched eagerly on the second stream - any kernel, one is enough -
-  // makes every later graph-replayed diffusion step of the fold 83 us longer there (AlphaFold 3 at 256 tokens: 198 -> 214.5 ms),
-  // while the same launches recorded into a graph do not. The eager pass makes the stream and its handle and runs unforked)
   static const bool stCaptureOnly = hopperKernels() && !(getenv("AF3_ST_EAGER") && atoi(getenv("AF3_ST_EAGER")));
   if (ST_FORK && stCaptureOnly && !capturingNow() && !shortPair((size_t)n * n, C) && !STAGES &&
       (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
-    // (the eager pass: the same two halves on the main stream, the second under the second stream's scratch names - a capture
-    // can neither make a stream nor grow a buffer, so both exist before one starts)
     sideStream();
+    if (std::is_same_v<T, half> && lnhTinWanted(C, extraBias, B))
+      tin90::lnhPacked(Wh(B + ".singlePairLogitsProjection"), W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"));
     float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1);
     SCRATCH_NS = "@side";
     singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
@@ -3104,17 +3110,33 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
   }
   if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES &&
       (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
-    singleTrackJoin();                       // (the block before's track still reads the logits this one writes)
-    float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1);
-    CK(cudaEventRecord(stEvent(0), STREAM));
-    {
-      Side side(stEvent(0), stEvent(1));
-      SCRATCH_NS = "@side";
-      singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
-      SCRATCH_NS = nullptr;
-      side.join(false);
+    if (tin90::LNH.want) { fprintf(stderr, "LNH: a block's pair logits were armed and not taken\n"); lfExit(1); }
+    singleTrackJoin();
+    auto forkRest = [=](float* pl) {
+      CK(cudaEventRecord(stEvent(0), STREAM));
+      {
+        Side side(stEvent(0), stEvent(1));
+        SCRATCH_NS = "@side";
+        singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
+        SCRATCH_NS = nullptr;
+        side.join(false);
+      }
+      ST_PENDING = true;
+    };
+    if constexpr (std::is_same_v<T, half>) {
+      if (lnhTinWanted(C, extraBias, B)) {
+        float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 3);
+        const size_t pairs = (size_t)n * n;
+        tin90::LNH.want = true;
+        tin90::LNH.W = Wh(B + ".singlePairLogitsProjection");
+        tin90::LNH.g = W(B + ".singlePairLogitsNormScale"); tin90::LNH.b = W(B + ".singlePairLogitsNormOffset");
+        tin90::LNH.out = pl; tin90::LNH.stride = (pairs + 3) & ~size_t(3);
+        tin90::LNH.fork = [=]() { forkRest(pl); };
+        tin90::LNH.standalone = [=]() { forkRest(singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1)); };
+        return;
+      }
     }
-    ST_PENDING = true;
+    forkRest(singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1));
     return;
   }
   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
@@ -3597,6 +3619,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     }
   }
   for (; k < blocks_; ++k) pairformerBlock<T>(t, k);
+  if (tin90::LNH.want) tin90::lnhStandalone();
   ST_FORK = false; singleTrackJoin();
   PAIR16 = false;
   memReport("  trunk: pairformer");

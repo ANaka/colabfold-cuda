@@ -3642,3 +3642,31 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2343.4 -> 2342.1 (-1.3 ms, same=True, 1.66x)` | `--no-fp8`: `3129.9 -> 3126.9 (-3.0 ms, same=True, 1.24x)`
   - **RF3 261 (`50s`)**: `513.4 -> 511.8 (-1.6 ms, tr -4.4, 2.15x)` | `--no-fp8`: `597.4 -> 599.1 (+1.7 ms, 1.83x)`
 - **Gates**: 4/4 `dev/seedspread.py` PASS vs `main` (`261 8b p=0.276 d_pLDDT=-0.01`, `261 16b p=0.472 +0.02`, `522 8b p=0.932 +0.09 chain 0.418`, `522 16b p=0.478 -0.02 chain 0.404`); `LF_E8_SAT=1 --no-fp8` = 0 sites; `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (1 single-seed baseline updated: `af3-kitchen-sink` improved `83.71 -> 86.54`, `pTM 0.8628 -> 0.8833` due to `toutGin90K` `LM=3`/`BFG` 1-ULP rounding).
+
+
+### Commit X40 (`neon-opt-h100`): `LNH->tin90K` Fusion, `goutgGin90K` Overlapped 4-Head Bias Dot, `AF3_TOK_R2_NST8=3`, `AF3_PREACT` + Bit-Exact `gatedAddAdaLnTokK` & 522 `f16ZeroY192K` QKV+G
+- **Changes (`C751x = 19`, `C7520 = 0`, `STACK:0` on all modified kernels; 100% bit-exact with `AF3_LNH_TIN=0`)**:
+  - `af3/src/tin90.cuh` + `af3/src/pairtrack.cuh` + `af3/src/trunk.cuh`: OPUS `da55884f` **`LNH -> tin90K` fusion (`AF3_LNH_TIN=1`, `REG:147..158 STACK:0`)**, eliminating 47/48 serial `lnh90K` launches/pass via `mma.sync m16n8k16` reusing `tin90K`'s zero-sum `fa` fragments (preserving our `SWZ128` + `AF3_TIN16_EDGE`).
+  - `af3/src/goutggin90.cuh` (`goutgGin90K`, `REG:209..232 STACK:0`): **original overlapped 4-head bias dot** moved past `chainRS128(accA, af, dwQ); wgCommit(); chainRS128(accB, af, dwK); wgCommit();` (reading `af` read-only concurrently with Q+K WGMMAs, freeing 8 live regs across Q+K launch and hiding `128 fma.rn.f16x2` + `16 LDS.128` behind Tensor Core execution; 100% bit-exact, `-4.4 ms` at 522 16-bit).
+  - `af3/src/tc8_90.cuh` (`tc8::contract528K`, `REG:128 STACK:0`): uniform `wg` (`__shfl_sync`) + descriptor add (`da/db + 2/4/6ull`, bit-exact).
+  - `af3/src/tok90.cuh`: **`AF3_TOK_R2_NST8=3`** default (was `2`): cuts 522 8-bit diffusion `-9.0` to `-11.6 ms` (`same=True`, 100% bit-exact).
+  - `af3/src/diffusion.cuh`:
+    - **`preAct` threshold `16 -> 32 * sms`**: enables `PRE_ACT=1` at 522 tokens (`-6.6 ms` 8b, `-6.2 ms` 16b, bit-exact).
+    - **Bit-exact `gatedAddAdaLnTokK` (`RAW ? sigm(gv) : sigmH(gv)`) enabled for 16-bit `period > 384`** (`AF3_GAA_TOK` default `2` for `period > 384`, `0` at `261` where sample grid wins `+4.5 ms`): cuts 522 16-bit diffusion `-13.4` to `-14.8 ms` (`same=True`).
+    - **`AF3_QKV_ZY522=1`**: extends our `f16ZeroY192K<768>` (`224` CTAs = `1.96` waves on 114 SMs) up to `grows <= 2688`, unlocking full PDL weight preload behind `gatedAddAdaLnTokK` and `TOK90_BIASPRE=true` for `tok90R2SingleK` (`-3.4 ms` AF3 522 16b, `-4.0 ms` Boltz-2 522 16b ABBA, `same=True`).
+- **Dropped Hopper Tuning Guide & 132-SM probes on 114-SM H100 PCIe (logged so nobody repeats them)**:
+  - `cudaLimitPersistingL2CacheSize = 28 MB` + `cudaAccessPolicyWindow` (`pair` / diffusion `act`): **regressed `+180–265 ms` (261) and `+745–866 ms` (522)** across trunk & diffusion because locking 28 MB out of 50 MB L2 starves non-persisting kernels (`flash90K`, `goutTrans90K`, weights) in only 22 MB.
+  - PTX `createpolicy.fractional.L2::evict_normal.b64 1.0` + `.L2::cache_hint`: **`+2.76 us/call` slower than plain TMA** (`29.99` vs `27.23 us` on 24-cold-weight `zy192K`). `L2::evict_first.b64 1.0` beat plain TMA isolated (`26.79` vs `27.23 us`) on F16 weights, but **regressed real 522 8-bit diffusion `+10.0–12.5 ms`** (smaller E8 weights rely on L2 reuse across M-tiles) and 261 16-bit `+5.3 ms`; `L2::evict_first` on `qkvgOut` TMA stores regressed trunk `+1.7–3.0 ms`.
+  - TMA `cp.reduce.async.bulk.tensor...add.tile` in `opmOut90K`: `-20%` standalone (`0.121->0.097 ms`), but **regressed `+3.0–4.3 ms` in real folds** (`same=False`, bf16 atomic contention; `opmOut90K` is WGMMA-bound).
+  - Cluster TMA multicast (`CL=2/3/4`) on L2-resident `384 KB` `goutTrans90K` weights: `0.463–0.471 ms` vs `CL=1` `0.450 ms` (L2→SM already sustains 4.0 TB/s without cluster lockstep).
+  - 132-SM-tuned `f16Tile256WsPersistK` (`+14.1 ms` 522 16b df), `upSwigluF16_2Wg256WsPersistK` (`+16.8 ms` 522 16b df), `tc272::contractK` (`+1.0 ms` AF3 261 8b / `+2.9 ms` Chai-1 261 8b vs our `tc8::contractK`), and `tc16::contractK` (`+5.2 ms` unsplit / `+2.3 ms` split-tail vs cuBLAS on 114 SMs).
+- **Warm `--serve` ABBA vs `7388d376` (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `702.4 -> 700.1 (-2.3 ms, tr -3.6, 1.91x)` | `--no-fp8`: `857.1 -> 855.9 (-1.2 ms, 1.57x)`
+  - **AF3 522**: `2228.4 -> 2201.6 (-26.9 ms, tr -14.4, df -13.9, 1.86x)` | `--no-fp8`: `2641.1 -> 2618.0 (-23.1 ms, tr -5.1, df -19.9, 1.57x)`
+  - **Boltz-2 522**: `3316.8 -> 3288.6 (-28.2 ms, tr -15.8, df -15.0, 1.98x)` | `--no-fp8`: `4314.5 -> 4283.1 (-31.4 ms, tr -7.8, df -23.6, 1.52x)`
+  - **Chai-1 261**: `1390.3 -> 1392.6 (+2.3 ms, same=True, 2.72x)` | `--no-fp8`: `1893.3 -> 1890.6 (-2.8 ms, tr -3.3, same=True, 2.01x)`
+  - **Chai-1 522**: `4129.1 -> 4121.2 (-7.8 ms, tr -7.4, same=True, 2.98x)` | `--no-fp8`: `5750.5 -> 5751.2 (+0.8 ms, same=True, 2.14x)`
+  - **OpenBind-0 261**: `714.8 -> 713.2 (-1.5 ms, 1.88x)` | `--no-fp8`: `857.5 -> 860.5 (+3.0 ms, 1.56x)`
+  - **OpenDDE 261**: `2359.2 -> 2351.1 (-8.1 ms, df -9.0, same=True, 1.65x)` | `--no-fp8`: `3136.4 -> 3132.3 (-4.1 ms, same=True, 1.24x)`
+  - **RF3 261 (`50s`)**: `507.2 -> 502.6 (-4.6 ms, tr -2.4, 2.19x)` | `--no-fp8`: `590.7 -> 592.3 (+1.6 ms, 1.86x)`
+- **Gates**: 4/4 `dev/seedspread.py` PASS vs `main` (`261 8b p=0.253 d_pLDDT -0.01`, `261 16b p=0.501 +0.02`, `522 8b p=0.939 +0.10 chain 0.360`, `522 16b p=0.474 -0.03 chain 0.387`); `LF_E8_SAT=1 --no-fp8` = 0 sites at 261 & 522; `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `C751x = 19, C7520 = 0`, `STACK:0`.

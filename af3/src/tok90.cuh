@@ -1252,7 +1252,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
       (tokR2 >= 2 || sms >= 132 || TOK90_E8 > 0.f || n > 384)) {
     const int items = ((n + BQ - 1) / BQ + 1) / 2 * heads * (int)rows;
     const bool swz = (tokR2 == 2) ? false : ((tokR2 == 3) ? true : (items > sms * 2));
-    static const int nst8 = getenv("AF3_TOK_R2_NST8") ? atoi(getenv("AF3_TOK_R2_NST8")) : 2;
+    static const int nst8 = getenv("AF3_TOK_R2_NST8") ? atoi(getenv("AF3_TOK_R2_NST8")) : 3;
     if (!swz) return runR2Single<2, false, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     if (TOK90_E8 > 0.f && nst8 == 2) return runR2Single<2, true, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     return runR2Single<3, true, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);

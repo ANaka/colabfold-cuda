@@ -194,7 +194,7 @@ __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ P
   uint8_t* sA = sB + B_ALL5;
   uint64_t* aFull = reinterpret_cast<uint64_t*>(sA + ST528 * AT128_5);
   uint64_t* aEmpty = aFull + ST528;
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int bid = (int)blockIdx.x;
   int item, rb0, rbEnd;
@@ -262,11 +262,12 @@ __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ P
       if (kt < 4) {
         const uint32_t a0 = sA_wg + (uint32_t)(slot * AT128_5);
         const uint32_t b0 = sB_u + (uint32_t)(kt * BT128_5);
-        if (kt == 0) { mma176<0>(acc, desc128(a0), desc128(b0)); }
-        else         { mma176<1>(acc, desc128(a0), desc128(b0)); }
-        mma176<1>(acc, desc128(a0 + 32), desc128(b0 + 32));
-        mma176<1>(acc, desc128(a0 + 64), desc128(b0 + 64));
-        mma176<1>(acc, desc128(a0 + 96), desc128(b0 + 96));
+        const uint64_t da = desc128(a0), db = desc128(b0);
+        if (kt == 0) { mma176<0>(acc, da, db); }
+        else         { mma176<1>(acc, da, db); }
+        mma176<1>(acc, da + 2ull, db + 2ull);
+        mma176<1>(acc, da + 4ull, db + 4ull);
+        mma176<1>(acc, da + 6ull, db + 6ull);
       } else {
         const uint32_t a0 = sA_wg32 + (uint32_t)(slot * AT128_5);
         const uint32_t b0 = sB_u + (uint32_t)(4 * BT128_5);

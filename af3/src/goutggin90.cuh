@@ -349,9 +349,8 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
 
-    // ---- Phase 2a: col LN2 straight from bf16-rounded p0/p1 -> af[8][4] + 4-head bias dot (store overlapped behind Q/K!)
+    // ---- Phase 2a: col LN2 straight from bf16-rounded p0/p1 -> af[8][4] (4-head bias dot overlapped behind Q+K!)
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
-    uint32_t bA2[4] = {}, bB2[4] = {};
     {
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
@@ -376,22 +375,6 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         }
         af[nb >> 1][(nb & 1) * 2]     = h0;
         af[nb >> 1][(nb & 1) * 2 + 1] = h1;
-        if constexpr (SM) {
-          const uint4 wv = reinterpret_cast<const uint4*>(sWb)[c >> 1];
-          const uint32_t ws[4] = { wv.x, wv.y, wv.z, wv.w };
-#pragma unroll
-          for (int h = 0; h < 4; ++h) {
-            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bA2[h]) : "r"(h0), "r"(ws[h]));
-            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bB2[h]) : "r"(h1), "r"(ws[h]));
-          }
-        } else {
-#pragma unroll
-          for (int h = 0; h < 4; ++h) {
-            const uint32_t w2 = *reinterpret_cast<const uint32_t*>(sWb + h * 128 + c);
-            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bA2[h]) : "r"(h0), "r"(w2));
-            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bB2[h]) : "r"(h1), "r"(w2));
-          }
-        }
       }
     }
 #else
@@ -458,7 +441,30 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     chainRS128(accB, af, dwK); wgCommit();
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
     {
-      // Overlap bias shuffle + global scatter behind Q + K WGMMAs!
+      // Overlap full 4-head bias dot (128 fma.rn.f16x2 + 16 LDS.128) + shuffle + global scatter behind Q + K WGMMAs!
+      // Reading af read-only while Q/K WGMMAs are in flight is legal in Hopper PTX and frees 8 regs across Q/K launch.
+      uint32_t bA2[4] = {}, bB2[4] = {};
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const int c = 8 * nb + 2 * q;
+        const uint32_t h0 = af[nb >> 1][(nb & 1) * 2], h1 = af[nb >> 1][(nb & 1) * 2 + 1];
+        if constexpr (SM) {
+          const uint4 wv = reinterpret_cast<const uint4*>(sWb)[c >> 1];
+          const uint32_t ws[4] = { wv.x, wv.y, wv.z, wv.w };
+#pragma unroll
+          for (int h = 0; h < 4; ++h) {
+            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bA2[h]) : "r"(h0), "r"(ws[h]));
+            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bB2[h]) : "r"(h1), "r"(ws[h]));
+          }
+        } else {
+#pragma unroll
+          for (int h = 0; h < 4; ++h) {
+            const uint32_t w2 = *reinterpret_cast<const uint32_t*>(sWb + h * 128 + c);
+            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bA2[h]) : "r"(h0), "r"(w2));
+            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bB2[h]) : "r"(h1), "r"(w2));
+          }
+        }
+      }
       float bA[4], bB[4];
 #pragma unroll
       for (int h = 0; h < 4; ++h) {
@@ -512,9 +518,10 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
             if (isEdge) {
 #pragma unroll
               for (int r = 0; r < 4; ++r) {
-                if (ar + r < p.n)
+                if (ar + r < p.n) {
                   asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                                :: "l"(&p.mo8Edge), "r"(su(Ys) + (uint32_t)(r * 2048)), "r"(256 * blk), "r"(ar + r), "r"(b0) : "memory");
+                }
               }
             } else {
               asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"

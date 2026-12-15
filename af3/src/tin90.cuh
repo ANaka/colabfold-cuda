@@ -36,6 +36,7 @@ struct Params {
   const float* bias;         // (AlphaFold 2's: the projection's [2 C], the gate's [2 C], the gating linear's [C], in the weights' column order; or null)
   int L, Lp, tilesRow, tiles; bool T;
   bool pk = false;
+  const uint4* lnhW = nullptr; float* lnhOut = nullptr; long long lnhStride = 0;
 };
 
 #if LF_GIN90
@@ -127,6 +128,16 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   const uint64_t dw = desc(su(sW));
   const uint32_t wlo = (uint32_t)dw, whi = (uint32_t)(dw >> 32);
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+  [[maybe_unused]] uint4 wln[2][4];
+  if constexpr (FOLD && RR == 3) {
+    if (p.lnhW) {
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) { wln[nb][u] = __ldg(p.lnhW + ((nb * 8 + g) * 4 + q) * 4 + u); }
+      }
+    }
+  }
   auto step = [&](int k, bool tail) {
     const int t = first + k * stride, s = wg * NST + (k % NST);
     const int i = tail ? 4 * (t - body) : t / p.tilesRow;
@@ -382,6 +393,33 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       wgWait0();
       planes(tag);
     };
+    // (OPUS da55884f, LNH -> tin90K: pair logits off the zero-sum folded fa fragments via mma.sync m16n8k16 before WGMMA)
+    if constexpr (FOLD && RR == 3) {
+      if (p.lnhW) {
+        float la[2][4];
+#pragma unroll
+        for (int nb = 0; nb < 2; ++nb) {
+          const uint32_t* w = reinterpret_cast<const uint32_t*>(wln[nb]);
+          la[nb][0] = la[nb][1] = la[nb][2] = la[nb][3] = 0.f;
+#pragma unroll
+          for (int ks = 0; ks < KS; ++ks) {
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(la[nb][0]), "+f"(la[nb][1]), "+f"(la[nb][2]), "+f"(la[nb][3])
+                         : "r"(fa[ks][0]), "r"(fa[ks][1]), "r"(fa[ks][2]), "r"(fa[ks][3]), "r"(w[2 * ks]), "r"(w[2 * ks + 1]));
+          }
+        }
+        if (row < p.L) {
+          const size_t posA = p.T ? (size_t)jA * p.L + row : (size_t)row * p.L + jA;
+          const size_t posB = p.T ? (size_t)jB * p.L + row : (size_t)row * p.L + jB;
+#pragma unroll
+          for (int nb = 0; nb < 2; ++nb) {
+            float* o = p.lnhOut + (size_t)(8 * nb + 2 * q) * (size_t)p.lnhStride;
+            if (jA < p.L) { o[posA] = la[nb][0]; o[(size_t)p.lnhStride + posA] = la[nb][1]; }
+            if (jB < p.L) { o[posB] = la[nb][2]; o[(size_t)p.lnhStride + posB] = la[nb][3]; }
+          }
+        }
+      }
+    }
     project(std::integral_constant<int, 0>{});
     project(std::integral_constant<int, 1>{});
     if constexpr (interleaved) {
@@ -555,6 +593,59 @@ inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold) {
   return launchThree<P16, false, false>(p, sms);
 }
 
+// ---- LNH (OPUS da55884f): single-track pair logits fused into the next block's first tin90K (trunk.cuh, scheduleSingleTrack)
+__global__ void lnhFoldK(const half* __restrict__ W, const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
+  const int n = (int)blockIdx.x, k = (int)threadIdx.x;
+  const float w = __half2float(W[(size_t)k * 16 + n]);
+  const float a = g[k] * w;
+  float sA = a, sB = b[k] * w;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) { sA += __shfl_xor_sync(~0u, sA, o); sB += __shfl_xor_sync(~0u, sB, o); }
+  __shared__ float pA[4], pB[4];
+  if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
+  __syncthreads();
+  const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
+  const int nb = n >> 3, gg = n & 7, ks = k >> 4, kk = k & 15, hf = kk >> 3, qq = (kk & 7) >> 1, e = kk & 1;
+  dst[(size_t)((((nb * 8 + gg) * 4 + qq) * 8 + ks) * 2 + hf) * 2 + e] = __float2half_rn(a + delta);
+}
+inline const uint4* lnhPacked(const half* W, const float* g, const float* b) {
+  struct Key {
+    const half* w; const float *g, *b;
+    bool operator<(const Key& o) const { return std::tie(w, g, b) < std::tie(o.w, o.g, o.b); }
+  };
+  static LF_TLS std::map<Key, half*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
+  const Key key{ W, g, b };
+  auto it = made.find(key);
+  if (it != made.end()) return reinterpret_cast<const uint4*>(it->second);
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap != cudaStreamCaptureStatusNone) return nullptr;
+  half* d; CK(cudaMalloc(&d, (size_t)16 * C * 2));
+  lnhFoldK<<<16, C, 0, STREAM>>>(W, g, b, d);
+  return reinterpret_cast<const uint4*>(made[key] = d);
+}
+struct LnhFuse {
+  bool want = false;
+  const half* W = nullptr; const float *g = nullptr, *b = nullptr;
+  float* out = nullptr; size_t stride = 0;
+  std::function<void()> fork, standalone;
+};
+inline LF_TLS LnhFuse LNH;
+inline void lnhStandalone() { auto f = std::move(LNH.standalone); LNH = {}; f(); }
+inline bool lnhTake(bool fuses, Params& p) {
+  if (!LNH.want) return false;
+  const uint4* w = fuses ? lnhPacked(LNH.W, LNH.g, LNH.b) : nullptr;
+  if (!w) { lnhStandalone(); return false; }
+  p.lnhW = w; p.lnhOut = LNH.out; p.lnhStride = (long long)LNH.stride;
+  return true;
+}
+struct LnhForkAfter {
+  bool on;
+  ~LnhForkAfter() { if (on) { auto f = std::move(LNH.fork); LNH = {}; f(); } }
+};
+
 // The bf16-plane form (the path without the 8-bit forms: --no-fp8, where this card's fold fell back to triIn256K): the planes in
 // the OUTGOING layout for either direction, as the e4m3 form's (T: the pair read transposed) - the contraction then sums over the
 // contiguous index alone, so the padding rows, zeroed once and never run, are never summed. The gate is tout90::runGated's.
@@ -562,15 +653,17 @@ inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold) {
 inline bool run16(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
                   __nv_bfloat16* a, __nv_bfloat16* b, int L, int Lp, bool T) {
   static const bool on = hopperKernels() && !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
-  if (!on || !pair16 || L < h90TriMin() || Lp % 16) return false;
-  const uint64_t plane = (uint64_t)Lp * Lp;
   const bool tin3 = threeGroups();
   static const bool tinSwzEnv = !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ")));
   static const bool tinFoldEnv = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
+  const bool launches = on && pair16 && L >= h90TriMin() && Lp % 16 == 0;
+  Params p;
+  const LnhForkAfter lnhAfter{ lnhTake(launches && tin3 && tinFoldEnv, p) };
+  if (!launches) return false;
+  const uint64_t plane = (uint64_t)Lp * Lp;
   const bool tinSwz = tin3 && tinSwzEnv;
   const bool tinFold = tin3 && tinFoldEnv;
   const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE;
-  Params p;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, abSw);
@@ -628,15 +721,17 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
 inline bool run(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
                 const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr) {
   static const bool hopper = hopperKernels();
-  if (!hopper || !pair16 || L < h90TriMin() || Lp % 16) return false;
-  const uint64_t plane = (uint64_t)Lp * Lp;
   static const bool tinSwzEnv = !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ")));
   static const bool tinFoldEnv = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
+  const bool launches = hopper && pair16 && L >= h90TriMin() && Lp % 16 == 0;
   const bool tin3 = !t2 && threeGroups() && !packedW && !bias;
   const bool tinSwz = tin3 && tinSwzEnv;
   const bool tinFold = tin3 && tinFoldEnv;
-  const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE;
   Params p;
+  const LnhForkAfter lnhAfter{ lnhTake(launches && tinFold, p) };
+  if (!launches) return false;
+  const uint64_t plane = (uint64_t)Lp * Lp;
+  const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);
