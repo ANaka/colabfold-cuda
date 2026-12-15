@@ -535,3 +535,21 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Extending Commit 65's compact tail slot to `BT == 10, NST == 4, TAIL_K == 16` (`257..272` tokens) with `V`-first 1024B-aligned / `K`-second 512B-aligned layout (`163,968 B <= 164 KiB` carveout in 8-bit, `198,768 B <= 196 KiB` carveout in 16-bit), fixed `s = t`, `phase = k & 1`, unrolled `t = 0..3`, and `Q` proxy fence + `__syncwarp()` stayed `REG:96/94 STACK:0` and cut `flash90K` `12.13 -> 11.91 ms` (8b) and `13.50 -> 13.21 ms` (16b) over 2 passes (`-3.1 / -2.5 ms` combined at 261, breaking **`2.04x` 8-bit** at `488.5 ms` med / `485.9 ms` min and **`1.704x` 16-bit** at `583.9 ms` med / `580.8 ms` min!).
 - **`goutgGin90K` 4-Turn Warpgroup Ping-Pong (`goutggin90.cuh`, `GG_PP` — Dropped):**
   - Even after fixing cross-item lapping hazards (`0/114` bit-exact, `0` hangs, `STACK:0`, `C7512=0`), coupling two warpgroups in TMA/memory-bound `goutgGin90K` was flat (`16.65 -> 16.73 ms` 8b, `19.14 -> 19.00 ms` 16b) and mixed in ABBAAB (`-0.5 / +3.2 / -0.9 / +1.3 ms`). Rule: warpgroup ping-pong wins on compute/SFU-heavy loops (`goutTrans90K`), not TMA-bound loops where barriers couple the faster WG to the slower WG's L2 misses.
+
+
+
+---
+
+## 27. Commit 67 Playbook Additions (`2.05x` 8-bit / `1.71x` 16-bit / Sub-1400 ms Min 522 8-bit: Uncoalesced Zero-Loop Removal & Wave-Tie Edge Packing)
+
+- **`tin90K` `{32, 4, 64}` Wide Edge TMA Store (`af3/src/tin90.cuh`, `AF3_TIN_WE=1`, Fable + Gemini, 100% bit-exact):**
+  - On 8-bit `EdgeParams` when `Lp == (L/64)*64 + 32` (`261 -> 288`, `522 -> 544`), `tin90K` previously ran a per-launch scalar `uint4` zeroing loop (`((k / C) + (k % C) * p.Lp) * p.Lp + pad`) across `1.07 / 2.14 MB` of trailing columns before storing `{16, 4, 64}` via TMA.
+  - Because `k % C` jumped by **`Lp * Lp` (`295 KB` at 522)** between adjacent threads in a warp, every `STG.128` touched **32 separate L2 sectors** (`4.28 MB` of L2 sector writes per launch * 1,056 calls/fold) AND every trailing 32B sector had two separate writers (scalar `uint4` + TMA)!
+  - Widening `aEdge`/`bEdge` to `{32, 4, 64}` (rows bounded at `L`), zeroing the upper-16B halves of the 16 KiB `stp` stage once at `Gp == 0` (4 `STS.128`/thread on the single trailing edge tile), reusing `stp` for `blk == 1` after `wait_group.read 0` + `barSync(1+wg)` at `Gp == 2`, and making `tailTag` `constexpr` stayed `REG:154 STACK:0` and delivered **`-14.7%` on `tin90K` (`15.62 -> 13.33 ms` / 2 passes)**, **`-12.0 ms` total / `-11.4 ms` trunk at 522 8-bit (`1403.0 ms` med, `1399.6 ms` min!)**, and **`-2.7 ms` total / `-1.1 ms` trunk at 261 8-bit**!
+- **`goutTrans90K` Wave-Tie Edge Packing (`af3/src/gout90.cuh`, `n >= 256`, Claude + ChatGPT, 100% bit-exact):**
+  - Switching `edgeWaves < fWaves` -> `edgeWaves < fWaves || (edgeWaves == fWaves && n >= 256)` drops `1,305 -> 1,110` tiles at `261` (5th wave `125 -> 27` CTAs, `~19 MB` fewer MLP weight passes, `SPLIT_W2` enabled), cutting `goutTrans90K` `6.02 -> 5.77 ms` (`-4.2%`) and pushing combined Commit 67 to **`484.9 ms` (`2.054x`, `min 482.7 ms`, trunk `-5.0 ms`)** and **`582.5 ms` (`1.708x`, `min 578.8 ms`, trunk `-3.6 ms`)**!
+  - **Negative lessons (measured & dropped):**
+    - `goutgGin90K` `wavesEdge <= wavesPlain` (`+1.2 / +0.8 ms` SXM, flat/worse GH200): unlike compute/weight-heavy `goutTrans90K`, lightweight TMA-bound `goutgGin90K` loses more from 4-row `{16,4}` edge stores than it saves from dropping 195 clipped tiles on a wave tie.
+    - `f16Tile256WsPersistK` & `upSwigluF16_2Wg256WsPersistK` at `261` (`132` tiles = 1 tile/SM): 384-thr warp-specialization lost `+1.4 / +2.8 ms` vs 256-thr non-persistent `ZeroYK` — warp-specialization only amortizes on multi-tile persistent waves (`522`).
+    - `flash90K` `FIXED8` `QSLOTS=1` + `mbT` (`sizeof(CUtensorMap) == 128 B` grew `Params` `768 -> 896 B`, costing `+0.72 ms` on 522 16b and `+1.5 ms` trunk on 522 8b) and 4D K+V TMA on SXM `PIPE` (`STACK:0 -> STACK:8`, `+1.94 ms` / 2 passes).
+  - **Hopper SXM TMA Bandwidth Ceilings (`fable-tmabw`/`fable-tmald`):** L2 store `3.85 TB/s` (all primitives/depths), HBM3 store `3.25 TB/s`, L2 load `7.48 TB/s` (`32KB x 4`), HBM3 load `3.23 TB/s`, single-block TMA load fixed latency `~0.2 us`.

@@ -1376,7 +1376,10 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     const int fWaves = (fullPairs + sms - 1) / sms, tWaves = (transTiles + sms - 1) / sms;
     const int fullEdgePairs = (n * bodyTilesRow + (n + 3) / 4 + 1) / 2;
     const int edgeWaves = (fullEdgePairs + sms - 1) / sms;
-    const bool useEdge = edgeEnabled && rem > 0 && rem <= 16 && n >= 64 && edgeWaves < fWaves && edgeWaves * 100 <= tWaves * 110;
+    // (on a tie in waves at n >= 256 the edge form still wins: fewer tiles a block - 1110 against 1305 at 261 - so fewer weight
+    // passes, fewer blocks in the last wave, and split W2; at smaller n such as 196 the tie regresses +0.8 ms on both SXM & GH200)
+    const bool useEdge = edgeEnabled && rem > 0 && rem <= 16 && n >= 64 &&
+                         (edgeWaves < fWaves || (edgeWaves == fWaves && n >= 256)) && edgeWaves * 100 <= tWaves * 110;
     if (!useEdge && fWaves * 100 > tWaves * 110) return false;
     FUSE_TRANS.active = true;
     FUSE_TRANS.useEdge = useEdge;
