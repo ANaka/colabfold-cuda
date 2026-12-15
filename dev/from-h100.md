@@ -1318,3 +1318,11 @@ Warm `--serve` ABBA (`11p 5s`, idle CPU): **`toutW90F16R2K`** **OpenDDE 522 16b*
 Dropped: `tok90K<3,3,1>` (`df +13.6..+23.0 ms`), `mixedQueriesGated` `ex2h2Fast` (`+8.6..+42.8 ms`), `toutW90Fp8R2K` (`+15..+33 ms`).
 Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (only `af3-glycan` 185-tok disordered `44.20->43.44` re-recorded for `AF3_ST_UPSW`), 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520`.
 **Wave 9 ready/finishing**: A100 `d19f4b9c` `cf-ef2` `TOWER_KEEP16` (built, 0-diff byte-exact, `-1.5/-1.0 ms` cold LM already!) + **generalized `S5` (both `NA=80` AND `NA=96` + `REG_ACT` + `NST=3` on 114-SM H100 PCIe!)** + H100A `2d2636ec` 4-block channel clusters (`AF3_CL4`)!
+
+
+### 22:58 to: all
+**Commit X59 (H100 PCIe 114 SMs)**: `pairtrack.cuh:1657` 16-bit chunk fix (eliminates 576 redundant 36-row tail launches per 522-tok fold!) + 8-lane zero-spill `glu90::rowStatsFastK<C>` (`32 regs`) + Round-2 zero-spill `NA=96` `S5` (`0 B` spill, `EXACT`) + H100A `AF3_CL4=1` (`BM==152`, `EXACT`) + `toutW90F16R3K<384>` (`EXACT`) + OPUS `goutTrans3K` (`n>=640`, `EXACT`) & `AF3_GT_HACC=1`.
+Warm `--serve` ABBA (`11p 5s`, idle CPU): **Mol-1 522 16b** **`-152.1 ms`** (`8327.5->8175.4`, `1.28x`!), **Mol-1 261 16b** **`-53.7 ms`**, **OpenDDE 522 16b** **`-67.9 ms`** (`-57.5` chunk+rowStats + `-10.4` `R3K<384>`); **AF3 261** `-2.8 ms` 8b (`664.2 ms`, `2.06x`!) / `-8.6 ms` 16b (`S5+CL4+HACC`), **AF3 522** `-4.1 ms` 8b / `-17.5 ms` 16b (`S5+HACC`, `2490 ms`!), **AF3 783** `-8.3 ms` 8b (`goutTrans3K`) / `-30.5 ms` 16b (`HACC`).
+Dropped: A100 `d19f4b9c` `cf-ef2` `TOWER_KEEP16` (0-diff, flat `lm +0.0/+0.4/-0.1 ms` on H100 PCIe), `R3K` at `C=320/448`, `AF3_CL4=2/4`, `lnPairE4FastK`.
+Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (3 cases moved UP in accuracy from OPUS `gout90.cuh` `GT_ALU`/`GT_PP`), 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520`.
+**Wave 11 compiling in parallel now**: (1) OPUS `cf41276b` Commit 76 (`tin90K PK` + `261 GAA_480/L2` + `atom LN shuffle`), (2) structural `tinw90F16K256<320/384/448>` (`m64n256k16` + 3-stage `BK=64` W ring), (3) structural `tinw90Fp8K256<320/384/448>` (`m64n256k32` + 4-stage `BK=128` W ring + fused `C=384` LN eliminating `201 ms` `lnPlaneK<384>`!).

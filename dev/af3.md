@@ -3958,3 +3958,23 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - `tok90K<3, 3, 1>` (`R=3, NST=3, MB=1`): regressed `df +13.6..+23.0 ms` on OpenDDE 522 and `+3.9/+0.9 ms` on AF3 783 (losing the 4th K/V stage hurts more than 3-WG helps).
   - `mixedQueriesGated` `ex2h2Fast` (`EXP_FMA=2`): regressed `+8.6..+42.8 ms` across OpenDDE/Mol-1 522 8b & 16b (gated attention is FMA/register-bound, unlike ungated AF3 `flash90K`).
   - `toutW90Fp8R2K`: regressed `+15..+33 ms` vs legacy `toutW90Fp8K` (which already overlaps 128-col TMA `sT2+sP` behind WGMMA).
+
+
+### Commit X59 (`neon-opt-h100`): `pairtrack.cuh:1657` 16-bit chunk fix + `glu90::rowStatsFastK<C>` + zero-spill `NA=96` `S5` + H100A `AF3_CL4=1` + `toutW90F16R3K<384>` + OPUS `goutTrans3K` paired AB & `AF3_GT_HACC=1`
+- **Changes (`ZERO C7512/C7520`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites across AF3 261/522, Mol-1 522, OpenDDE 522)**:
+  - `af3/src/pairtrack.cuh:1657` + `af3/src/glu90.cuh`: fixed `std::min(rows,...)/BM*BM` tail truncation that rounded `272,484 -> 272,448` on 522-token 16-bit folds and spawned 576 redundant 36-row tail launches of `rowStatsK`/`glu90K`/`cuBLASLt`, and replaced spilling `rowStatsK` with 8-lane `LDG.128` `rowStatsFastK<C>` (`32 regs, 0 B spill`; kept `lnPairE4K` untouched since 8-bit `lnPairE4FastK` was flat `-0.2/-0.4 ms`).
+  - `af3/src/toutw90.cuh`: `toutW90F16R3K<384>` (`230 regs, 0 B spill, 0`-diff BIT-EXACT; preloads `sW[0]` behind Pass 2 with `sG/sB` at `sTail+W_STG`, `L2_256B` on `Wout`, `createpolicy.fractional.L2::evict_first.b64` + `L2::cache_hint` on `t2`/`pair`, hoisted `r0` preload; gated to `C == 384`, keeping `C=320/448` on `R2K`).
+  - `af3/src/atomffn90t.cuh` + `af3/src/atomffn90ln.cuh`: Round-2 zero-spill generalized `S5` (`NA=96` `SACT=true, REG_ACT=false` + ternary `selectF4`/`selectF1`, `NA=80` `REG_ACT=true`; `0 B` stack/spill across all `NA=80` & `NA=96` FFN/QKV kernels, `0`-diff BIT-EXACT).
+  - `af3/src/denoisegemm90.cuh`: H100A `2d2636ec` `AF3_CL4=1` (`clusterDim=(4,1,1)` on `BM==152` `12x9` short diffusion projections, `0`-diff BIT-EXACT).
+  - `af3/src/gout90.cuh`: OPUS `goutTrans3K` paired AB (`128 regs, 0 B spill, 0`-diff BIT-EXACT, gated `tiles >= 6400` / `n >= 640` on `sms <= 114`) + `AF3_GT_HACC=1` (16-bit FP16 accum in `goutTrans90K` widening; 4-seed `5caj_261` `95.305->95.300`, `5caj_522` `92.820->92.825`, `LF_E8_SAT=1 --no-fp8`=0 sites).
+  - `af3/gate-baseline.h100-pcie.json`: updated `openbind0-6mrr` (`82.69->83.59`, RMSD `1.808->1.766 A`), `af3-kitchen-sink` (`83.32->85.03`, ligand `0.051->0.048`, nucleic `0.035->0.034`), and `af3-glycan` (`43.44->48.54`, pTM `0.3766->0.4112`) — all three improved in accuracy from adopting OPUS `gout90.cuh` `GT_ALU` affine fold (`16.f` into `sGmT`/`sBtT`) + `GT_PP`.
+- **Warm `--serve` ABBA vs X58 (`11p 5s`, idle CPU)**:
+  - `CHUNK16 + rowStatsFastK`: **Mol-1 522 16b** `8327.5 -> 8175.4` (**`-152.1 ms`**, tr `-141.3`, **`1.28x` Mol-1 16-bit**), **Mol-1 261 16b** `2413.7 -> 2360.0` (**`-53.7 ms`**), **OpenDDE 522 16b** `-57.5 ms` (`tr -76.3 ms`, `CHUNK16` `-7.0` + `rowStatsFastK` `-50.5`).
+  - `toutW90F16R3K<384>` (`EXACT`): **OpenDDE 522 16b** `10502.0 -> 10491.5` (**`-10.4 ms`**, tr `-9.4`).
+  - Zero-spill `S5` (`EXACT`): **AF3 522 8b** `2074.7 -> 2070.6` (**`-4.1 ms`**), **AF3 522 16b** `2500.8 -> 2498.4` (**`-2.3 ms`**), **AF3 261 16b** `815.2 -> 813.5` (**`-1.7 ms`**).
+  - `AF3_CL4=1` (`EXACT`): **AF3 261 8b** `667.0 -> 664.2` (**`-2.8 ms`**, **`2.06x` AF3 8-bit!**), **AF3 261 16b** `815.0 -> 811.5` (**`-3.5 ms`**; combined `S5+CL4` `-5.6 ms`).
+  - `goutTrans3K` paired AB (`n>=640`, `EXACT`): **AF3 783 8b** `5053.8 -> 5045.5` (**`-8.3 ms`**).
+  - `AF3_GT_HACC=1`: **AF3 261 16b** `818.5 -> 815.2` (**`-3.4 ms`**), **AF3 522 16b** `2505.9 -> 2490.8` (**`-15.2 ms`**), **AF3 783 16b** `6066.9 -> 6036.4` (**`-30.5 ms`**).
+- **Measured and dropped on 114-SM H100 PCIe (do not repeat)**:
+  - A100 `d19f4b9c` `cf-ef2` `TOWER_KEEP16`: 0-diff byte-exact, flat on H100 PCIe (`lm +0.0/+0.4/-0.1 ms` on `ef2-full`/`ef2-fast` 261/522 16b/8b).
+  - `AF3_CL4=2/4` (`clusterX=2/3` at 522: `+4.0 / +35.9..+53.4 ms`), `toutW90F16R3K` at `C=320/448` (`+30.8/+7.3 ms`, 255 regs + 12 B spill at `C=448`), `goutTrans3K` at `n<640` (`+1.5/+1.1 ms`), `glu90::lnPairE4FastK` (`-0.2/-0.4 ms`, HBM-bound).

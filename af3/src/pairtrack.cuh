@@ -1654,7 +1654,10 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // Hopper, a bf16 pair: the widening as a wgmma GEMM with the LayerNorm folded into it (glu90.cuh), then the second GEMM into the
     // pair as below. Rows a chunk within the same 512M-element budget for the [rows, I] gated activation
     using B16 = __nv_bfloat16;
-    const size_t rowsPer = std::max<size_t>(glu90::BM, std::min<size_t>(rows, ((size_t)1 << 29) / I) / glu90::BM * glu90::BM);
+    static const bool chunkFix = !(getenv("AF3_GLU90_CHUNK16") && !atoi(getenv("AF3_GLU90_CHUNK16")));
+    const size_t rowsPer = chunkFix
+        ? std::max<size_t>(glu90::BM, ((size_t)1 << 29) / I / glu90::BM * glu90::BM)
+        : std::max<size_t>(glu90::BM, std::min<size_t>(rows, ((size_t)1 << 29) / I) / glu90::BM * glu90::BM);
     B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
     for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
       size_t r = std::min(rowsPer, rows - r0);

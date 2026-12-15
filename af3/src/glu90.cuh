@@ -320,6 +320,41 @@ __global__ void __launch_bounds__(NTHR, 1) glu90KOpt(const __grid_constant__ Par
 #endif
 }
 
+// Fast templated LayerNorm stats: 8 lanes/row (4 rows/warp, 32 rows/CTA), coalesced LDG.128, 1-pass sum+sumsq, 0 spill.
+template <int C>
+__global__ void rowStatsFastK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, float eps) {
+  static_assert(C % 64 == 0, "C multiple of 64");
+  constexpr int SL = C / 64;
+  const int sub = threadIdx.x >> 3, lane8 = threadIdx.x & 7;
+  const long long row = (long long)blockIdx.x * 32 + sub;
+  if (row >= rows) return;
+  const __nv_bfloat16* rp = x + row * C;
+  float sum = 0.f, ss = 0.f;
+#pragma unroll
+  for (int sl = 0; sl < SL; ++sl) {
+    const uint4 u = __ldg(reinterpret_cast<const uint4*>(rp + sl * 64 + (lane8 << 3)));
+    const float a0 = __uint_as_float(u.x << 16), a1 = __uint_as_float(u.x & 0xffff0000u);
+    const float a2 = __uint_as_float(u.y << 16), a3 = __uint_as_float(u.y & 0xffff0000u);
+    const float a4 = __uint_as_float(u.z << 16), a5 = __uint_as_float(u.z & 0xffff0000u);
+    const float a6 = __uint_as_float(u.w << 16), a7 = __uint_as_float(u.w & 0xffff0000u);
+    sum += ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    ss = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3,
+         fmaf(a4, a4, fmaf(a5, a5, fmaf(a6, a6, fmaf(a7, a7, ss))))))));
+  }
+  sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+  sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+  sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+  ss  += __shfl_xor_sync(0xffffffffu, ss,  4);
+  ss  += __shfl_xor_sync(0xffffffffu, ss,  2);
+  ss  += __shfl_xor_sync(0xffffffffu, ss,  1);
+  if (lane8 == 0) {
+    const float invC = 1.f / (float)C;
+    const float mean = sum * invC;
+    const float var  = fmaxf(fmaf(-mean, mean, ss * invC), 0.f);
+    st[row] = make_float2(mean, rsqrtf(var + eps));
+  }
+}
+
 // the rows' LayerNorm statistics: a warp a row, (mean, rstd)
 __global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps) {
   const long long row = (long long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -424,7 +459,14 @@ inline void upFromBf16(const __nv_bfloat16* x, const float2* st, size_t rows, in
 
 inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::string& pre, __nv_bfloat16* gated) {
   float2* st = scratch<float2>("glu90.stats", rows);
-  rowStatsK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(x, st, (long long)rows, C, 1e-5f);
+  static const bool fastLn = !(getenv("AF3_GLU90_FASTLN") && !atoi(getenv("AF3_GLU90_FASTLN")));
+  const unsigned nb32 = (unsigned)((rows + 31) / 32);
+  if (fastLn && C == 256)      rowStatsFastK<256><<<nb32, 256, 0, STREAM>>>(x, st, (long long)rows, 1e-5f);
+  else if (fastLn && C == 320) rowStatsFastK<320><<<nb32, 256, 0, STREAM>>>(x, st, (long long)rows, 1e-5f);
+  else if (fastLn && C == 384) rowStatsFastK<384><<<nb32, 256, 0, STREAM>>>(x, st, (long long)rows, 1e-5f);
+  else if (fastLn && C == 448) rowStatsFastK<448><<<nb32, 256, 0, STREAM>>>(x, st, (long long)rows, 1e-5f);
+  else if (fastLn && C == 512) rowStatsFastK<512><<<nb32, 256, 0, STREAM>>>(x, st, (long long)rows, 1e-5f);
+  else                         rowStatsK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(x, st, (long long)rows, C, 1e-5f);
   upFromBf16(x, st, rows, C, I, pre, gated);
 }
 

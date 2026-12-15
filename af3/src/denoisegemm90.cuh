@@ -1353,6 +1353,33 @@ inline void launchFp8Tile(const uint8_t* x8, const uint8_t* w8, half* out, int M
   fp8TileK<NW, BN, ST, CTA_SM><<<grid, 128 * NW, smem, STREAM>>>(p);
 }
 
+inline int cl4Mask() {
+  static const int m = getenv("AF3_CL4") ? atoi(getenv("AF3_CL4")) : 1;
+  return m;
+}
+template <class... KA, class... A>
+inline void clusterLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, int clX, bool usePdl, A&&... args) {
+  cudaLaunchAttribute at[2]{};
+  int nAt = 0;
+  if (clX > 1 && (grid.x % (unsigned)clX) == 0) {
+    at[nAt].id = cudaLaunchAttributeClusterDimension;
+    at[nAt].val.clusterDim.x = (unsigned)clX;
+    at[nAt].val.clusterDim.y = 1;
+    at[nAt].val.clusterDim.z = 1;
+    ++nAt;
+  }
+  if (usePdl && pdlOn()) {
+    at[nAt].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[nAt].val.programmaticStreamSerializationAllowed = 1;
+    ++nAt;
+  }
+  if (nAt == 0) { k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...); return; }
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = STREAM;
+  cfg.attrs = at; cfg.numAttrs = nAt;
+  CK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
+}
+
 template <int BM, int ST, bool PDL = false, int KFIX = 0>
 inline void launchFp8Ct(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha) {
   constexpr int BW = 64, BK = 128;
@@ -1373,7 +1400,10 @@ inline void launchFp8Ct(const uint8_t* x8, const uint8_t* w8, half* out, int M, 
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
-  if constexpr (PDL) {
+  if constexpr (BM == 152) {
+    const int clX = (cl4Mask() & 1) ? 4 : 1;
+    clusterLaunch(fp8CtK<BM, ST, PDL, KFIX>, gr, dim3(128), smem, clX, PDL, p);
+  } else if constexpr (PDL) {
     pdlLaunch(fp8CtK<BM, ST, true, KFIX>, gr, dim3(128), smem, p);
   } else {
     fp8CtK<BM, ST, false, KFIX><<<gr, 128, smem, STREAM>>>(p);
@@ -1400,7 +1430,12 @@ inline void launchF16Ws(const half* x, const half* wKMajor, half* out, int M, in
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
-  pdlLaunch(f16WsCtK<NW, BM, ST, SCALE>, gr, dim3(128 * NW + 32), smem, p);
+  if constexpr (NW == 1 && BM == 152) {
+    const int clX = (cl4Mask() & 1) ? 4 : 1;
+    clusterLaunch(f16WsCtK<NW, BM, ST, SCALE>, gr, dim3(128 * NW + 32), smem, clX, true, p);
+  } else {
+    pdlLaunch(f16WsCtK<NW, BM, ST, SCALE>, gr, dim3(128 * NW + 32), smem, p);
+  }
 }
 
 inline int f16WsMask() {
@@ -1428,7 +1463,12 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
-  pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX>, gr, dim3(128 * NW), smem, p);
+  if constexpr (NW == 1 && BM == 152) {
+    const int clX = (cl4Mask() & 1) ? 4 : 1;
+    clusterLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX>, gr, dim3(128 * NW), smem, clX, true, p);
+  } else {
+    pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX>, gr, dim3(128 * NW), smem, p);
+  }
 }
 
 template <int NW, int BM, int ST>
