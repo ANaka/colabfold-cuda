@@ -191,7 +191,7 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
 struct Params528 {
   CUtensorMap ma128, ma32, mb128, mb32;
   __nv_bfloat16* out;
-  int np, ldC, fullItems;
+  int np, rowLim, colLim, ldC, fullItems;
   size_t csC;
   float alpha;
   bool pdlTrig = false;
@@ -271,7 +271,7 @@ __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ P
   const uint32_t sB_u = su(sB);
   const float al = p.alpha;
   const bool wgLead = (wiw == 0 && lane == 0);
-  const bool fullN = (n0 + BN528 <= p.np);
+  const bool fullN = (n0 + BN528 <= p.colLim);
   __nv_bfloat16* cBase = p.out + (size_t)c * p.csC + n0;
 
   int seq = 0;
@@ -322,7 +322,7 @@ __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ P
         const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
         const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
         const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
-        if (row < p.np && (fullN || n0 + cOff < p.np)) {
+        if (row < p.rowLim && (fullN || n0 + cOff < p.colLim)) {
           const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
           *reinterpret_cast<uint4*>(cBase + (size_t)row * p.ldC + cOff) = out4;
         }
@@ -338,7 +338,7 @@ __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ P
         const uint32_t w1 = packB(acc[b+o+4]*al, acc[b+o+5]*al);
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
         const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
-        if (row < p.np && (fullN || n0 + cOff < p.np)) {
+        if (row < p.rowLim && (fullN || n0 + cOff < p.colLim)) {
           *reinterpret_cast<uint2*>(cBase + (size_t)row * p.ldC + cOff) = make_uint2(p0, p1);
         }
       }
@@ -504,19 +504,21 @@ inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, fl
     return s;
   }();
   static const int envL = getenv("AF3_TC544_L") ? atoi(getenv("AF3_TC544_L")) : 1;
-  const int rows = (envL && L > 0 && L < np) ? L : np;
   if (np > NPMAX) {
     // contract544NK (4 x 136 = 544) wins when np > 528 (e.g. np=544); at np == 528 on 114-SM PCIe, wave-balanced
     // contract528K (3 x 176 = 528) is 21 ms faster (3 vs 4 A-plane reads and no 58-SM idle tail wave).
     static const int envN = getenv("AF3_TC544_N") ? atoi(getenv("AF3_TC544_N")) : -1;
     const bool use544N = (envN >= 0) ? (envN != 0) : (np > 528);
     if (use544N && env528 && np > 512 && np <= 544 && (((uintptr_t)p & 15) == 0)) {
+      const int rows544 = (envL && L > 512 && L < np) ? L : np;
+      static const int envLS5 = getenv("AF3_TC544_LS") ? atoi(getenv("AF3_TC544_LS")) : 1;
+      const int pdr5 = (envLS5 && rows544 < np) ? rows544 : np, pdc5 = std::min(np, (pdr5 + 15) / 16 * 16);
       Params544N pr{};
-      pr.ma128 = map3L256(a, np, ldA, csA, C, 128u, (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_128B, rows);
-      pr.ma32  = map3L256(a, np, ldA, csA, C, 32u,  (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_32B, rows);
-      pr.mb128 = map3L256(b, np, ldA, csA, C, 128u, (uint32_t)BN5N,  CU_TENSOR_MAP_SWIZZLE_128B, rows);
-      pr.mb32  = map3L256(b, np, ldA, csA, C, 32u,  (uint32_t)BN5N,  CU_TENSOR_MAP_SWIZZLE_32B, rows);
-      pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)np, (uint64_t)np, (uint64_t)C },
+      pr.ma128 = map3L256(a, np, ldA, csA, C, 128u, (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_128B, rows544);
+      pr.ma32  = map3L256(a, np, ldA, csA, C, 32u,  (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_32B, rows544);
+      pr.mb128 = map3L256(b, np, ldA, csA, C, 128u, (uint32_t)BN5N,  CU_TENSOR_MAP_SWIZZLE_128B, rows544);
+      pr.mb32  = map3L256(b, np, ldA, csA, C, 32u,  (uint32_t)BN5N,  CU_TENSOR_MAP_SWIZZLE_32B, rows544);
+      pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)pdc5, (uint64_t)pdr5, (uint64_t)C },
                          { (uint64_t)ldC * 2, (uint64_t)csC * 2 }, { (uint32_t)BN5N, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
       pr.np = np; pr.items = 4 * C; pr.alpha = alpha;
       static const int trig544 = pdlTrigMode("AF3_TC544_TRIG", 0);
@@ -529,12 +531,17 @@ inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, fl
       return true;
     }
     if (!env528 || np <= 384 || np > 528 || (((uintptr_t)p & 15) != 0)) return false;
+    static const int envL528 = getenv("AF3_TC528_L") ? atoi(getenv("AF3_TC528_L")) : 1;
+    const int rows528 = (envL528 && L > 384 && L < np) ? L : np;
+    static const int envLS528 = getenv("AF3_TC528_LS") ? atoi(getenv("AF3_TC528_LS")) : 1;
+    const int pdr528 = (envLS528 && rows528 < np) ? rows528 : np;
+    const int pdc528 = std::min(np, (pdr528 + 7) / 8 * 8);
     Params528 pr{};
-    pr.ma128 = map3L256(a, np, ldA, csA, C, 128u, (uint32_t)BM528, CU_TENSOR_MAP_SWIZZLE_128B);
-    pr.ma32  = map3L256(a, np, ldA, csA, C, 32u,  (uint32_t)BM528, CU_TENSOR_MAP_SWIZZLE_32B);
-    pr.mb128 = map3L256(b, np, ldA, csA, C, 128u, (uint32_t)BN528, CU_TENSOR_MAP_SWIZZLE_128B);
-    pr.mb32  = map3L256(b, np, ldA, csA, C, 32u,  (uint32_t)BN528, CU_TENSOR_MAP_SWIZZLE_32B);
-    pr.out = p; pr.np = np; pr.ldC = ldC; pr.csC = csC; pr.alpha = alpha;
+    pr.ma128 = map3L256(a, np, ldA, csA, C, 128u, (uint32_t)BM528, CU_TENSOR_MAP_SWIZZLE_128B, rows528);
+    pr.ma32  = map3L256(a, np, ldA, csA, C, 32u,  (uint32_t)BM528, CU_TENSOR_MAP_SWIZZLE_32B, rows528);
+    pr.mb128 = map3L256(b, np, ldA, csA, C, 128u, (uint32_t)BN528, CU_TENSOR_MAP_SWIZZLE_128B, rows528);
+    pr.mb32  = map3L256(b, np, ldA, csA, C, 32u,  (uint32_t)BN528, CU_TENSOR_MAP_SWIZZLE_32B, rows528);
+    pr.out = p; pr.np = np; pr.rowLim = pdr528; pr.colLim = pdc528; pr.ldC = ldC; pr.csC = csC; pr.alpha = alpha;
     static const bool trig528 = getenv("AF3_TC528_PDL_TRIG") && atoi(getenv("AF3_TC528_PDL_TRIG"));
     pr.pdlTrig = trig528;
     const int totalItems = C * 3;
@@ -553,8 +560,12 @@ inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, fl
   }
   if (np < 160) return false;
   Params pr;
+  static const int envL8 = getenv("AF3_TC8_L") ? atoi(getenv("AF3_TC8_L")) : 1;
+  const int rows = (envL8 && L < np && L > BROWS && L > 64 * ((np + 63) / 64 - 1)) ? L : np;
+  static const int envLS = getenv("AF3_TC8_LS") ? atoi(getenv("AF3_TC8_LS")) : 1;
+  const int pdr = (envLS && rows < np) ? rows : np, pdc = std::min(np, (pdr + 15) / 16 * 16);
   const std::array<uint64_t, 3> dimsA = { (uint64_t)np, (uint64_t)rows, (uint64_t)C };
-  const std::array<uint64_t, 3> dimsC = { (uint64_t)np, (uint64_t)np, (uint64_t)C };
+  const std::array<uint64_t, 3> dimsC = { (uint64_t)pdc, (uint64_t)pdr, (uint64_t)C };
   const std::array<uint64_t, 2> strA = { (uint64_t)ldA, (uint64_t)csA };
   const std::array<uint64_t, 2> strC = { (uint64_t)ldC * 2, (uint64_t)csC * 2 };
   pr.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dimsA, strA, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

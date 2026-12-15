@@ -92,6 +92,44 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
     }
     return;
   }
+  if constexpr (K % 2 == 0 && !std::is_same_v<PT, float>) {
+    constexpr int KK = K / 2;
+    float v[K], s = 0.f;
+    if (real) {
+      const PT* xp = reinterpret_cast<const PT*>(pair) + pr * C;
+#pragma unroll
+      for (int kk = 0; kk < KK; ++kk) {
+        const uint32_t u2 = __ldg(reinterpret_cast<const uint32_t*>(xp + (lane + 32 * kk) * 2));
+        const float2 f = ld2f(reinterpret_cast<const PT*>(&u2));
+        v[kk * 2 + 0] = f.x; v[kk * 2 + 1] = f.y;
+        s += f.x + f.y;
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < K; ++k) v[k] = 0.f;
+    }
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    float mean = s / C, qd = 0.f;
+#pragma unroll
+    for (int k = 0; k < K; ++k) { float d = v[k] - mean; qd += d * d; }
+    for (int o = 16; o; o >>= 1) qd += __shfl_xor_sync(~0u, qd, o);
+    float inv = rsqrtf(qd / C + 1e-5f);
+#pragma unroll
+    for (int kk = 0; kk < KK; ++kk) {
+      const int ch = (lane + 32 * kk) * 2;
+      const float2 sc2 = __ldg(reinterpret_cast<const float2*>(sc + ch));
+      const float2 of2 = __ldg(reinterpret_cast<const float2*>(of + ch));
+      const float y0 = (v[kk * 2 + 0] - mean) * inv * sc2.x + of2.x;
+      const float y1 = (v[kk * 2 + 1] - mean) * inv * sc2.y + of2.y;
+      if constexpr (E8) {
+        const __nv_fp8x2_e4m3 q0(make_float2(y0 * 16.f, y1 * 16.f));
+        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out) + q * C + ch) = *reinterpret_cast<const uint16_t*>(&q0);
+      } else {
+        *reinterpret_cast<half2*>(out + q * C + ch) = __floats2half2_rn(y0, y1);
+      }
+    }
+    return;
+  }
   float v[K], s = 0.f;
 #pragma unroll
   for (int k = 0; k < K; ++k) { v[k] = real ? pairLd<PT>(pair, pr * C + lane + 32 * k) : 0.f; s += v[k]; }

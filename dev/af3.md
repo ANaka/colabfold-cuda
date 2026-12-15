@@ -3791,3 +3791,17 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenBind-0 261**: `682.0 -> 683.8 (+1.8 ms, tr 0.0, 1.96x)` | `--no-fp8`: `836.0 -> 831.5 (-4.4 ms, tr -4.5, 1.61x)`
   - **RF3 261 (`50s`)**: `491.0 -> 488.9 (-2.1 ms, tr -1.7, 2.25x)` | `--no-fp8`: `584.9 -> 579.0 (-5.9 ms, tr -5.2, 1.90x)`
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites at 261 & 522; `ZERO C7512/C7520`, `STACK:0`.
+
+### Commit X47 (`neon-opt-h100`): Mol-1 `C=192` FP8 MSA Transition, `flash90` `FIXED5`/`FIXED16` & Clipped `tout90`/`tc8` TMA Maps
+- **Changes (`ZERO C7512/C7520`, `STACK:0` on new kernels; 0/6 AF3 SHA-256 mismatches across `522->261->522->261` in both 8-bit and 16-bit)**:
+  - `af3/src/glu90.cuh` + `af3/src/pairtrack.cuh`: added `lnFloatE4K<192/256>` + `glu90::upDown8Float` (`AF3_GLU90_FLOAT=1` default for `C=192` Mol-1 float MSA transition, `AF3_GLU90_FHSC=1.0` avoiding `tr.gated8` clipping at `2.0` — `2.32 ppm` saturation, 4-seed mean pLDDT `91.61` vs X46 `91.49` and 16-bit `91.29`) + `layerNormK<192>` for `--no-fp8`.
+  - `af3/src/triingemm.cuh`: vectorized `lnPlaneK` (`uint32_t` BF16 loads + `uint16_t` `e4m3x2` stores) for `K % 2 == 0` (`C=320` `K=10` and `C=448` `K=14`).
+  - `af3/src/flash90.cuh`: `FIXED5` (257–272 8-bit & 16-bit, `145,408 B` / `180,224 B` ring, `V`-first 1024B-aligned compact 16-key tail K/V + fenced Q release) and `FIXED16` (513–528 16-bit compact tail K/V & bias) from OPUS `765f0560`/`5dc727b0`. (Note: replacing our `04b3289e` 4D K+V load with two 3D loads on `FIXED16` broke even at 522 16-bit; X48 will combine `FIXED16` with H100A `615b126f`'s 4D K/V load.)
+  - `af3/src/tout90.cuh`, `af3/src/toutw90.cuh`, `af3/src/pair_tc5.cuh`, `af3/src/tc8_90.cuh`: bounded all 10 Hopper product TMA readers at logical `{L, L, C}` (physical strides stay `Lp`), tightened `tc8` row-bound guards (`L > 512` for `contract544NK`, `L > BROWS && L > 64*((np+63)/64-1)` for `contractK`, `L > 384` for `contract528K`), and clipped contraction stores at `{ceil(L/16)*16, L, C}` (`AF3_TC8_LS=1`, `AF3_TC544_LS=1`, `AF3_TC528_LS=1`).
+- **Warm `--serve` ABBA vs X46 (`11p 5s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `676.6 -> 672.1 ms (-4.5 ms, tr -4.7, min 669.3, 2.00x)` | `--no-fp8`: `827.1 -> 826.4 ms (-0.7 ms, min 821.1, 1.63x)` (`EXACT`)
+  - **AF3 522**: `2106.5 -> 2097.8 ms (-8.7 ms, tr -3.7, 1.96x)` | `--no-fp8`: `2539.7 -> 2542.6 ms (+2.9 ms, 1.61x)` (`EXACT`)
+  - **Mol-1 261**: `2283.0 -> 2099.4 ms (-183.6 ms, tr -184.2, 1.087x vs X46)` | `--no-fp8`: `3071.9 -> 3064.0 ms (-7.9 ms)`
+  - **Mol-1 522**: `7420.9 -> 7042.0 ms (-378.9 ms, tr -377.7, 1.054x vs X46)` | `--no-fp8`: `10368.8 -> 10349.3 ms (-19.5 ms)`
+  - **Mol-1 783 (513-row A3M)**: `14911.8 -> 14836.9 ms (-74.9 ms)` | `--no-fp8`: `21803.1 -> 21785.0 ms (-18.1 ms)`
+- **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites (AF3 261/522 & Mol-1 261); `ZERO C7512/C7520`.

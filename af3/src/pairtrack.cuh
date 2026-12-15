@@ -60,6 +60,7 @@ inline void launchLayerNorm(const TI* in, TO* out, size_t rows, int C, const flo
   switch (C) {
     case 64: layerNormK<TI, TO, 64><<<nb, 256, 0, STREAM>>>(in, out, rows, 64, scale, offset); return;
     case 128: layerNormK<TI, TO, 128><<<nb, 256, 0, STREAM>>>(in, out, rows, 128, scale, offset); return;
+    case 192: layerNormK<TI, TO, 192><<<nb, 256, 0, STREAM>>>(in, out, rows, 192, scale, offset); return;   // (Mol-1 MSA width)
     case 256: layerNormK<TI, TO, 256><<<nb, 256, 0, STREAM>>>(in, out, rows, 256, scale, offset); return;
     case 320: layerNormK<TI, TO, 320><<<nb, 256, 0, STREAM>>>(in, out, rows, 320, scale, offset); return;   // (Mol-1's two widths)
     case 384: layerNormK<TI, TO, 384><<<nb, 256, 0, STREAM>>>(in, out, rows, 384, scale, offset); return;
@@ -1590,6 +1591,21 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // 94.87 f16, 95.02 e4m3, each within 0.03 A of the first. A GH200, warm trunk: 245 -> 225 (f16) -> 214 ms at 256 tokens,
     // 1,020 -> 944 -> 907 at 512. Chai-1's parallel updates come this way since the kernels took a residual of their own (dst).)
     tri90::transition(x, rows, pre + ".", true, into(x), I);  // (chai-1's parallel update: the residual into(x); its hidden width 512)
+    return;
+  }
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !PAIR16 && glu90::use8Float(C, I, rows)) {
+    // Hopper float MSA track (Mol-1 C=192 I=768, optional Chai-1 C=256): LN->e4m3 + glu90Fp8K + FP8->FP32 residual down-proj.
+    const size_t rowsPer = std::max<size_t>(glu90::BM, std::min<size_t>((size_t)65536, ((size_t)1 << 29) / I / glu90::BM * glu90::BM));
+    const size_t chunk = std::min(rowsPer, rows);
+    uint8_t* x8 = scratch<uint8_t>("tr.x8", chunk * C);
+    uint8_t* gated8 = scratch<uint8_t>("tr.gated8", chunk * I);
+    float* dst = into(x);
+    for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+      size_t r = std::min(rowsPer, rows - r0);
+      glu90::upDown8Float(x + r0 * C, dst + r0 * C, r, C, I, pre, x8, gated8);
+      e8Sat("trunk: msa transition LN (tr.x8)", x8, r * C);
+      e8Sat("trunk: msa transition gated (tr.gated8)", gated8, r * I);
+    }
     return;
   }
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use8(C, I, rows)) {

@@ -473,6 +473,70 @@ __global__ void lnPairE4K(const __nv_bfloat16* __restrict__ x, const float* __re
 #endif
 }
 
+// Float32 input -> e4m3 LayerNorm for wide float MSA tracks (Mol-1 C=192, Chai-1 C=256).
+template <int C>
+__global__ void lnFloatE4K(const float* __restrict__ x, const float* __restrict__ gamma,
+                           const float* __restrict__ beta, uint8_t* __restrict__ out, long long rows) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  static_assert(C == 192 || C == 256, "lnFloatE4K width");
+  const long long row = (long long)blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const int l = threadIdx.x & 31;
+  const float* rp = x + row * C;
+  constexpr int K = C / 32;
+  float v[K];
+  if constexpr (C == 192) {
+#pragma unroll
+    for (int sl = 0; sl < 3; ++sl) {
+      const float2 u = __ldg(reinterpret_cast<const float2*>(rp + sl * 64 + (l << 1)));
+      v[2 * sl] = u.x; v[2 * sl + 1] = u.y;
+    }
+  } else {
+    const float4 a = __ldg(reinterpret_cast<const float4*>(rp + (l << 3)));
+    const float4 b = __ldg(reinterpret_cast<const float4*>(rp + (l << 3) + 4));
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+  }
+  float s = 0.f, ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < K; ++i) { s += v[i]; ss = fmaf(v[i], v[i], ss); }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    s += __shfl_xor_sync(0xffffffffu, s, o);
+    ss += __shfl_xor_sync(0xffffffffu, ss, o);
+  }
+  constexpr float invC = 1.f / (float)C;
+  const float m = s * invC;
+  const float r = rsqrtf(fmaxf(ss * invC - m * m, 0.f) + 1e-5f);
+  const float nmr = -m * r;
+  uint8_t* op = out + row * C;
+  if constexpr (C == 192) {
+#pragma unroll
+    for (int sl = 0; sl < 3; ++sl) {
+      const int ch = sl * 64 + (l << 1);
+      const float2 g2 = __ldg(reinterpret_cast<const float2*>(gamma + ch));
+      const float2 b2 = __ldg(reinterpret_cast<const float2*>(beta + ch));
+      *reinterpret_cast<uint16_t*>(op + ch) = (uint16_t)pack_e4x2(
+          fmaf(fmaf(v[2 * sl], r, nmr), g2.x, b2.x) * F8_XSC,
+          fmaf(fmaf(v[2 * sl + 1], r, nmr), g2.y, b2.y) * F8_XSC);
+    }
+  } else {
+    const int c0 = l << 3;
+    uint32_t w[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int ch = c0 + i * 4;
+      const float4 g4 = __ldg(reinterpret_cast<const float4*>(gamma + ch));
+      const float4 b4 = __ldg(reinterpret_cast<const float4*>(beta + ch));
+      const float* vp = v + i * 4;
+      w[i] = pack_e4x2(fmaf(fmaf(vp[0], r, nmr), g4.x, b4.x) * F8_XSC, fmaf(fmaf(vp[1], r, nmr), g4.y, b4.y) * F8_XSC) |
+             (pack_e4x2(fmaf(fmaf(vp[2], r, nmr), g4.z, b4.z) * F8_XSC, fmaf(fmaf(vp[3], r, nmr), g4.w, b4.w) * F8_XSC) << 16);
+    }
+    *reinterpret_cast<uint2*>(op + c0) = make_uint2(w[0], w[1]);
+  }
+#endif
+}
+
 template <bool OUT8>
 __global__ void __launch_bounds__(NTHR, 1) glu90Fp8K(const __grid_constant__ Params8 p) {
 #if LF_GLU90
@@ -622,6 +686,11 @@ inline bool use8(int C, int I, size_t rows) {
   static const bool on = fp8TriHopper() && !(getenv("AF3_GLU90_FP8") && !atoi(getenv("AF3_GLU90_FP8")));
   return on && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512) && I % HN == 0 && rows >= 16384;
 }
+inline bool use8Float(int C, int I, size_t rows) {
+  // Mode 1 (default): Mol-1 C=192 MSA track; Mode 2: also C=256 (Chai-1 MSA). AF3_GLU90_FLOAT=0 disables.
+  static const int mode = fp8TriHopper() ? (getenv("AF3_GLU90_FLOAT") ? atoi(getenv("AF3_GLU90_FLOAT")) : 1) : 0;
+  return mode > 0 && (C == 192 || (mode >= 2 && C == 256)) && I % HN == 0 && rows >= 16384;
+}
 // GH200 0cbd4bb: keep 384-ch (OpenDDE) gated activation bf16 (long tail past 896 loses 0.3-0.9 pLDDT at length in e4m3).
 inline bool down8On(int C) {
   static const int forced = getenv("AF3_GLU90_DOWN8") ? atoi(getenv("AF3_GLU90_DOWN8")) : -1;
@@ -719,5 +788,32 @@ inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int
   if (!attr8) { smemAttrNamed((glu90Fp8K<true>), (size_t)F8_SMEM8, "glu90::glu90Fp8K<e4m3>"); attr8 = true; }
   glu90Fp8K<true><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F8_SMEM8, STREAM>>>(p);
   fp8GemmTN(C, (int)rows, I, 1.f / (hsc * w.s2), w.w2, I, 0, gated8, I, 0, dst, C, 0, 1, CUDA_R_16BF, 1.f);
+}
+
+inline void upDown8Float(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
+                         uint8_t* x8, uint8_t* gated8) {
+  static const float hsc = getenv("AF3_GLU90_FHSC") ? (float)atof(getenv("AF3_GLU90_FHSC")) : 1.f;
+  const Packed8 w = packed8(pre, C, I, true);
+  const float* gamma = W(pre + ".inputLayerNormScale");
+  const float* beta = W(pre + ".inputLayerNormOffset");
+  const unsigned nb = (unsigned)((rows + 7) / 8);
+  if (C == 192) lnFloatE4K<192><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+  else lnFloatE4K<256><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+  Params8 p{};
+  p.tm_x = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, {(uint64_t)C, rows, 1}, {(uint64_t)C, rows * C},
+                      {F8_KC, BM, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w.w1, {(uint64_t)C, (uint64_t)2 * I, 1},
+                      {(uint64_t)C, (uint64_t)2 * I * C}, {F8_KC, BN, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gated8, {(uint64_t)I, rows, 1}, {(uint64_t)I, rows * I},
+                      {HN, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.inv1 = 1.f / (F8_XSC * w.s1); p.hsc = hsc;
+  p.rows = (long long)rows; p.I = I; p.kc = (C + F8_KC - 1) / F8_KC;
+  p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM - 1) / BM);
+  p.num_tiles = p.tiles_m * p.tiles_n;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  static LF_TLS bool attr8 = false;
+  if (!attr8) { smemAttrNamed((glu90Fp8K<true>), (size_t)F8_SMEM8, "glu90::glu90Fp8K<e4m3>"); attr8 = true; }
+  glu90Fp8K<true><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F8_SMEM8, STREAM>>>(p);
+  fp8GemmTN(C, (int)rows, I, 1.f / (hsc * w.s2), w.w2, I, 0, gated8, I, 0, dst, C, 0, 1, CUDA_R_32F, 1.f);
 }
 }  // namespace glu90

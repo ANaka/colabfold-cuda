@@ -581,7 +581,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
   const uint64_t plane = (uint64_t)Lp * (uint64_t)Lp;
   Params p{};
   p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod,
-                       { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C },
+                       { (uint64_t)L, (uint64_t)L, (uint64_t)C },
                        { (uint64_t)Lp * 2, plane * 2 },
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mt2   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2,

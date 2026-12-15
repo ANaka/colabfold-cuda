@@ -1180,7 +1180,7 @@ inline bool triOutTcRun(bool pair16, const __nv_bfloat16* prod, const float* cnS
   if (!ready() || !pair16) return false;
   const half* WoT = kMajor(Wout, C, C);
   const uint64_t NL = (uint64_t)L, NP = (uint64_t)Lp;
-  const CUtensorMap mprod = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { NP, NP, (uint64_t)C }, { NP * 2, NP * NP * 2 }, { 128, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  const CUtensorMap mprod = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { NL, NL, (uint64_t)C }, { NP * 2, NP * NP * 2 }, { 128, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   const CUtensorMap mt2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, { (uint64_t)C, NP, NP }, { (uint64_t)C * 2, NP * C * 2 }, { 64, TM, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   const CUtensorMap mp = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, NL, NL }, { (uint64_t)C * 2, NL * C * 2 }, { 64, TM, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   static LF_TLS int sms = 0;
