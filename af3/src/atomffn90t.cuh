@@ -53,12 +53,18 @@ template <int NA, bool HAS_TR2, bool SACT = false, bool REG_ACT = false> struct 
   static_assert(2 * NA * OSTR * 4 <= O_X, "atomFfn90LnTK epilogue scratch");
 };
 
-template <bool HAS_TR2, int NA, bool SACT = false, bool FULL = false, bool REG_ACT = false>
+// S5 (fable, 2026-12-15): five samples of q1 = 16 x grid atoms. A block's 80 rows are then 16 atom POSITIONS in all five samples
+// rather than 80 consecutive rows - consumer warp w's row r is sample r >> 1 at position 16 b + 2 w + (r & 1) - so its ten rows
+// share two rows of each step-invariant conditioning (gate, scale, shift, tg, postMask): 8 loads a warp where FULL makes 40, and
+// 24 conditioning registers a thread for 120. Every row sees the same instructions on the same operands (an atom is a column of
+// the wgmma N, and columns do not mix), so the same bytes. AF3_ATOM_S5=0: off
+template <bool HAS_TR2, int NA, bool SACT = false, bool FULL = false, bool REG_ACT = false, bool S5 = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   static_assert(NA == 80, "mmaSST80 only");
   static_assert(!FULL || SACT, "atomFfn90LnTK FULL requires SACT");
   static_assert(!REG_ACT || FULL, "atomFfn90LnTK REG_ACT requires FULL");
+  static_assert(!S5 || REG_ACT, "atomFfn90LnTK S5 requires REG_ACT");
   using L = TLay<NA, HAS_TR2, SACT, REG_ACT>;
   constexpr int NST = L::NST, XS = L::XS, RW = NA / 8;   // RW: atom rows a consumer warp in the prologue / epilogue
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -103,14 +109,18 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   // Preload p.act -> sAct before PDL_WAIT(): preceding atomAttentionMMA never writes p.act and issues PDL_TRIGGER()
   // strictly after its own PDL_WAIT(), ordering this read after any earlier writer of p.act.
   // When FULL (A % 80 == 0 && q1 >= 10), also preload step-invariant gate/scale/shift via __ldca before PDL_WAIT().
-  float4 gPre[RW], scPre[RW], shPre[RW];
+  constexpr int NC = S5 ? 2 : RW;                    // distinct conditioning rows a consumer warp
+  const int pos5 = 16 * (int)blockIdx.x + 2 * cwarp;      // (S5) the warp's first atom position
+  auto rowOf = [&](int r) { return S5 ? (r >> 1) * p.q1 + pos5 + (r & 1) : a0 + cwarp * RW + r; };   // the global row of its row r
+  auto ci = [](int r) { return S5 ? (r & 1) : r; };
+  float4 gPre[NC], scPre[NC], shPre[NC];
   float4 aReg[REG_ACT ? RW : 1];
   const int p0 = FULL ? fastMod(a0 + cwarp * RW, p.q1, p.invQ) : 0;
   if constexpr (SACT) {
     if constexpr (REG_ACT) {
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
-        const int row = a0 + cwarp * RW + r;
+        const int row = rowOf(r);
         aReg[r] = __ldca(reinterpret_cast<const float4*>(p.act + (size_t)row * 128) + lane);
       }
     } else {
@@ -129,8 +139,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     if constexpr (FULL) {
       const int Q = p.q1;
 #pragma unroll
-      for (int r = 0; r < RW; ++r) {
-        const int pr = (p0 + r >= Q) ? (p0 + r - Q) : (p0 + r);
+      for (int r = 0; r < NC; ++r) {
+        const int pr = S5 ? pos5 + r : ((p0 + r >= Q) ? (p0 + r - Q) : (p0 + r));
         gPre[r]  = __ldca(reinterpret_cast<const float4*>(p.gate  + (size_t)pr * 128) + lane);
         scPre[r] = __ldca(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
         shPre[r] = __ldca(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
@@ -161,7 +171,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       uint2 y10[RW];
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
-        const int row = a0 + cwarp * RW + r;
+        const int row = rowOf(r);
         y10[r] = (FULL || row < p.A) ? __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
       }
 #pragma unroll
@@ -221,12 +231,12 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       if (wg == 0 && lane == 0) barArrive(empty);
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
-        const int srow = cwarp * RW + r, row = a0 + srow;
+        const int srow = cwarp * RW + r, row = rowOf(r);
         uint2 h2 = make_uint2(0u, 0u);
         if (FULL || row < p.A) {
           float4 v = REG_ACT ? aReg[r] : reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
           const float4 dv = u2f4(*reinterpret_cast<const uint2*>(sAtt + srow * L::ATT_STR + lane * 8));
-          const float4 gv = gPre[r], sc = scPre[r], sh = shPre[r];
+          const float4 gv = gPre[ci(r)], sc = scPre[ci(r)], sh = shPre[ci(r)];
           v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
           if (p.out) reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
           else if constexpr (REG_ACT) aReg[r] = v;
@@ -290,7 +300,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       uint2 y10[RW];
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
-        const int row = a0 + cwarp * RW + r;
+        const int row = rowOf(r);
         if (FULL || row < p.A) {
           y10[r]  = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane);
           if constexpr (!FULL) {
@@ -306,11 +316,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       }
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
-        const int srow = cwarp * RW + r, row = a0 + srow;
+        const int srow = cwarp * RW + r, row = rowOf(r);
         uint2 h2 = make_uint2(0u, 0u);
         if (FULL || row < p.A) {
           float4 v = REG_ACT ? aReg[r] : reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
-          const float4 dv = u2f4(y10[r]), gv = gPre[r], sc = scPre[r], sh = shPre[r];
+          const float4 dv = u2f4(y10[r]), gv = gPre[ci(r)], sc = scPre[ci(r)], sh = shPre[ci(r)];
           v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
           if (p.out) reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
           else if constexpr (REG_ACT) aReg[r] = v;
@@ -485,17 +495,17 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     prevS = s;
   }
   // Overlap epilogue tg + postMask global loads behind the final W_dn WGMMA!
-  float4 tg10[RW];
-  float pm10[RW];
+  float4 tg10[NC];
+  float pm10[NC];
 #if !defined(AF3_AFFNT_FAST) || AF3_AFFNT_FAST
   if constexpr (SACT) {
     if (!p.out) {
       const int Q = p.q1;
 #pragma unroll
-      for (int r = 0; r < RW; ++r) {
-        const int row = a0 + cwarp * RW + r;
+      for (int r = 0; r < NC; ++r) {
+        const int row = S5 ? pos5 + r : a0 + cwarp * RW + r;
         if (FULL || row < p.A) {
-          const int pr = FULL ? ((p0 + r >= Q) ? (p0 + r - Q) : (p0 + r)) : fastMod(row, p.q1, p.invQ);
+          const int pr = S5 ? pos5 + r : FULL ? ((p0 + r >= Q) ? (p0 + r - Q) : (p0 + r)) : fastMod(row, p.q1, p.invQ);
           tg10[r] = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
           pm10[r] = p.postMask ? __ldg(p.postMask + pr) : 1.f;
         } else {
@@ -531,10 +541,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     if (!p.out) {
 #if defined(AF3_AFFNT_FAST) && !AF3_AFFNT_FAST
 #pragma unroll
-      for (int r = 0; r < RW; ++r) {
-        const int row = a0 + cwarp * RW + r;
+      for (int r = 0; r < NC; ++r) {
+        const int row = S5 ? pos5 + r : a0 + cwarp * RW + r;
         if (row < p.A) {
-          const int pr = fastMod(row, p.q1, p.invQ);
+          const int pr = S5 ? pos5 + r : fastMod(row, p.q1, p.invQ);
           tg10[r] = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
           pm10[r] = p.postMask ? __ldg(p.postMask + pr) : 1.f;
         } else {
@@ -544,12 +554,12 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 #endif
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
-        const int srow = cwarp * RW + r, row = a0 + srow;
+        const int srow = cwarp * RW + r, row = rowOf(r);
         if (FULL || row < p.A) {
           const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
           const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
           float4 xv = REG_ACT ? aReg[r] : reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
-          const float4 tgv = tg10[r];
+          const float4 tgv = tg10[ci(r)];
           if (p.roundOut) {
             const __half2 q0 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y), q1 = __floats2half2_rn(v0.z + v1.z, v0.w + v1.w);
             const float2 f0 = __half22float2(q0), f1 = __half22float2(q1);
@@ -559,7 +569,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
             xv.z += (v0.z + v1.z) * tgv.z; xv.w += (v0.w + v1.w) * tgv.w;
           }
           if (p.postMask) {
-            const float m = pm10[r];
+            const float m = pm10[ci(r)];
             xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
           }
           reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
@@ -573,7 +583,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     } else {
 #pragma unroll 2
       for (int r = 0; r < RW; ++r) {
-        const int srow = cwarp * RW + r, row = a0 + srow;
+        const int srow = cwarp * RW + r, row = rowOf(r);
         if (FULL || row < p.A) {
           const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
           const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
@@ -627,11 +637,14 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 
 // atomQkv90LnK transposed the same way: q|g from the q-normed atoms, k|v from the k-normed, each warpgroup one 128-channel
 // slice as two m64nNA products (channels 0-63 / 64-127 of W^T), stmatrix .trans back to [atom][channel], 80-atom tiles.
-template <bool PRE_NORMED, int NA, bool QKV_PRE = false, bool FULL = false>
+// S5 (as atomFfn90LnTK's): warp w's five rows are atom position 16 b + w in the five samples, so one row of each conditioning
+// (the q and k scales and shifts, the previous block's gate and mask) serves all five - 4 loads a warp for 20
+template <bool PRE_NORMED, int NA, bool QKV_PRE = false, bool FULL = false, bool S5 = false>
 __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
   static_assert(NA == 80, "mmaSST80 only");
   static_assert(!FULL || QKV_PRE, "atomQkv90LnTK FULL requires QKV_PRE");
+  static_assert(!S5 || (FULL && !PRE_NORMED), "atomQkv90LnTK S5 requires FULL and its own LayerNorm");
   constexpr int XS = NA * 128, RW = NA / 16, OST = 272;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sXq = smem;
@@ -680,14 +693,18 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
     } else {
       // qScale/qShift/kScale/kShift are step-invariant: preload all RW=5 rows (80 regs, disjoint from acc0/acc1) before PDL_WAIT().
       // Under FULL, use __ldca so ptxas does not sink unpredicated loads past ACQBULK.
-      float4 qs5[RW], qh5[RW], ks5[RW], kh5[RW];
+      constexpr int NC = S5 ? 1 : RW;                     // distinct conditioning rows a warp
+      const int pos5 = 16 * (int)blockIdx.x + warp;       // (S5) the warp's atom position
+      auto rowOf = [&](int r) { return S5 ? r * p.q1 + pos5 : a0 + warp * RW + r; };
+      auto ci = [](int r) { return S5 ? 0 : r; };
+      float4 qs5[NC], qh5[NC], ks5[NC], kh5[NC];
       const int p0 = FULL ? fastMod(a0 + warp * RW, p.q1, p.invQ) : 0;
       const int Q = p.q1;
 #pragma unroll
-      for (int r = 0; r < RW; ++r) {
-        const int row = a0 + warp * RW + r;
+      for (int r = 0; r < NC; ++r) {
+        const int row = S5 ? pos5 : a0 + warp * RW + r;
         if (FULL || row < p.A) {
-          const int pr = FULL ? ((p0 + r >= Q) ? (p0 + r - Q) : (p0 + r)) : fastMod(row, p.q1, p.invQ);
+          const int pr = S5 ? pos5 : FULL ? ((p0 + r >= Q) ? (p0 + r - Q) : (p0 + r)) : fastMod(row, p.q1, p.invQ);
           if constexpr (FULL) {
             qs5[r] = __ldca(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
             qh5[r] = __ldca(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
@@ -708,21 +725,27 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
       float4 v5[RW];
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
-        const int row = a0 + warp * RW + r;
+        const int row = rowOf(r);
         v5[r] = (FULL || row < p.A) ? reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
       }
       if (p.prevY) {
+        // (S5: the gate and mask of the warp's one position, read once - the stores to act below would have each row re-read them)
+        float4 pg1 = make_float4(0.f, 0.f, 0.f, 0.f); float pm1 = 1.f;
+        if constexpr (S5) {
+          pg1 = __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pos5 * 128) + lane);
+          if (p.prevMask) { pm1 = __ldg(p.prevMask + pos5); }
+        }
 #pragma unroll
         for (int r = 0; r < RW; ++r) {
-          const int row = a0 + warp * RW + r;
+          const int row = rowOf(r);
           if (FULL || row < p.A) {
-            const int pr = FULL ? ((p0 + r >= Q) ? (p0 + r - Q) : (p0 + r)) : fastMod(row, p.q1, p.invQ);
+            const int pr = S5 ? pos5 : FULL ? ((p0 + r >= Q) ? (p0 + r - Q) : (p0 + r)) : fastMod(row, p.q1, p.invQ);
             float4 v = v5[r];
             const float4 yy = u2f4(__ldg(reinterpret_cast<const uint2*>(p.prevY + (size_t)row * 128) + lane));
-            const float4 pg = __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr * 128) + lane);
+            const float4 pg = S5 ? pg1 : __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr * 128) + lane);
             v.x += yy.x * pg.x; v.y += yy.y * pg.y; v.z += yy.z * pg.z; v.w += yy.w * pg.w;
             if (p.prevMask) {
-              const float pm = __ldg(p.prevMask + pr);
+              const float pm = S5 ? pm1 : __ldg(p.prevMask + pr);
               v.x *= pm; v.y *= pm; v.z *= pm; v.w *= pm;
             }
             reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
@@ -732,7 +755,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
       }
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
-        const int srow = warp * RW + r, row = a0 + srow;
+        const int srow = warp * RW + r, row = rowOf(r);
         uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
         if (FULL || row < p.A) {
           float4 v = v5[r];
@@ -745,10 +768,10 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
           const float inv = rsqrtf(fmaxf(fmaf(-mean, mean, ss * (1.f / 128.f)), 0.f) + p.eps);
           const float mi = -mean * inv;
           const float n0 = fmaf(v.x, inv, mi), n1 = fmaf(v.y, inv, mi), n2 = fmaf(v.z, inv, mi), n3 = fmaf(v.w, inv, mi);
-          hq = make_uint2(pack2h(fmaf(qs5[r].x, n0, qh5[r].x), fmaf(qs5[r].y, n1, qh5[r].y)),
-                          pack2h(fmaf(qs5[r].z, n2, qh5[r].z), fmaf(qs5[r].w, n3, qh5[r].w)));
-          hk = make_uint2(pack2h(fmaf(ks5[r].x, n0, kh5[r].x), fmaf(ks5[r].y, n1, kh5[r].y)),
-                          pack2h(fmaf(ks5[r].z, n2, kh5[r].z), fmaf(ks5[r].w, n3, kh5[r].w)));
+          hq = make_uint2(pack2h(fmaf(qs5[ci(r)].x, n0, qh5[ci(r)].x), fmaf(qs5[ci(r)].y, n1, qh5[ci(r)].y)),
+                          pack2h(fmaf(qs5[ci(r)].z, n2, qh5[ci(r)].z), fmaf(qs5[ci(r)].w, n3, qh5[ci(r)].w)));
+          hk = make_uint2(pack2h(fmaf(ks5[ci(r)].x, n0, kh5[ci(r)].x), fmaf(ks5[ci(r)].y, n1, kh5[ci(r)].y)),
+                          pack2h(fmaf(ks5[ci(r)].z, n2, kh5[ci(r)].z), fmaf(ks5[ci(r)].w, n3, kh5[ci(r)].w)));
 #else
           float sum = (v.x + v.y) + (v.z + v.w);
 #pragma unroll
@@ -760,10 +783,10 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
           for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
           const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
           v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
-          hq = make_uint2(pack2h(qs5[r].x * v.x + qh5[r].x, qs5[r].y * v.y + qh5[r].y),
-                          pack2h(qs5[r].z * v.z + qh5[r].z, qs5[r].w * v.w + qh5[r].w));
-          hk = make_uint2(pack2h(ks5[r].x * v.x + kh5[r].x, ks5[r].y * v.y + kh5[r].y),
-                          pack2h(ks5[r].z * v.z + kh5[r].z, ks5[r].w * v.w + kh5[r].w));
+          hq = make_uint2(pack2h(qs5[ci(r)].x * v.x + qh5[ci(r)].x, qs5[ci(r)].y * v.y + qh5[ci(r)].y),
+                          pack2h(qs5[ci(r)].z * v.z + qh5[ci(r)].z, qs5[ci(r)].w * v.w + qh5[ci(r)].w));
+          hk = make_uint2(pack2h(ks5[ci(r)].x * v.x + kh5[ci(r)].x, ks5[ci(r)].y * v.y + kh5[ci(r)].y),
+                          pack2h(ks5[ci(r)].z * v.z + kh5[ci(r)].z, ks5[ci(r)].w * v.w + kh5[ci(r)].w));
 #endif
         }
         const uint32_t off = slab * (uint32_t)XS + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
@@ -886,7 +909,8 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
 #pragma unroll
     for (int j = 0; j < NA / 8; ++j) {
       const int srow = w4 * (NA / 4) + 2 * j + sub;
-      const int row = a0 + srow;
+      // (S5: staging row 5 w + r is sample r at position 16 b + w, as the prologue filled it)
+      const int row = S5 ? (srow % 5) * p.q1 + 16 * (int)blockIdx.x + srow / 5 : a0 + srow;
       *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col8) =
           *reinterpret_cast<const uint4*>(sO + srow * OST + col16);
     }

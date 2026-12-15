@@ -700,3 +700,29 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   2. **Explicit Multicast Without a Dedicated Producer Warp Stalls Compute Warps:**
      - Adding `mbar_wait(empty)` multicast on `tid == 0` inside a compute WG (`f16Tile256ZeroYK`, `upSwigluF16_2Wg256K`) stalled all 256 compute threads of rank 0 behind rank 1 on every refill and broke PDL overlap (`+22.85 ms`), whereas zero-barrier `clusterDim=(1, 2, 1)` on `(21, 6)` `outProj` won `-1.06 ms` mean diffusion.
   3. **Whole-Row `flash90Row5K` (`+5.93 ms`):** Flat-96 regs (`222,272 B` SMEM, `pLDDT 95.44`, `pTM 0.9508`) lost to `flash90K` due to `148 KB` non-multicast bias per CTA, warp-1 HMMA contention, and `STACK:8`.
+
+
+---
+
+### Commit 75 (S5 5-Sample Conditioning Reuse on Atom FFN/QKV and Opt-In `goutTrans90K` 16-Bit HACC)
+- **S5 5-Sample Conditioning Reuse (`af3/src/atomffn90t.cuh`, `af3/src/atomffn90ln.cuh`, `AF3_ATOM_S5=0` fallback, `0` diff lines):**
+  - Assigns each 80-row CTA to `16` atom positions across all `5` samples (`A == 5 * q1 && q1 % 16 == 0`) so each warp loads atom/token conditioning once per position instead of once per sample row (`5x` reuse, cutting `~17.3 MB` of L2 reads).
+  - Clean 4-mode idle-CPU SXM warm ABBA vs Commit 74 (`n=20`/arm, `76/76` byte-identical saved files):
+    - `261 8b`: `474.45 -> 470.80 ms` (`-3.65 ms`, diff `-3.50 ms`, `2.12x` vs `28175e1d`)
+    - `261 16b`: `567.45 -> 563.60 ms` (`-3.85 ms`, diff `-3.45 ms`, `1.77x` vs `28175e1d`)
+    - `522 8b`: `1324.45 -> 1316.95 ms` (`-7.50 ms`, diff `-6.00 ms`)
+    - `522 16b`: `1567.20 -> 1558.85 ms` (`-8.35 ms`, diff `-7.15 ms`)
+- **Opt-In `goutTrans90K` `K=128` 16-Bit HACC (`af3/src/gout90.cuh`, `AF3_GT_HACC=1` enables, default OFF):**
+  - Uses FP16 WGMMA accumulators for the `8 x k16` widening `W1` only (`W2` stays FP32). SXM warm ABBA (`ON` vs `OFF`, `n=20`/arm): `261 16b` trunk `-0.75 ms` / total `-2.80 ms`; `522 16b` trunk `-9.55 ms` / total `-7.40 ms`. Kept default OFF pending explicit precision approval.
+- **New Hopper Architectural Laws & Pruned Experiments (Commit 75):**
+  1. **Total L2 Request Volume Screens All Diffusion Fusions (`KV` + PDL Co-Resident `QG/tok`):**
+     - `f16ZeroY2WgK<3, 768, true>` (`REG:90 STACK:0`, `fence.acq_rel.gpu` between `PDL_WAIT` and `PDL_TRIGGER` for transitive `X` visibility) + `tok90QgFusedK` (`REG:96 STACK:0`, `0` ATOM diffs) achieved `11.01 us` PDL co-resident overlap in `nsys`, yet ran `11.65 + 14.02 = 25.66 us` vs C74 `20.67 us` (`+5.00 us/block`) strictly because splitting `QG` across 240 attention CTAs increased total L2 reads `103.1 -> 140.6 MB`. Screen any restructuring by total L2 reads + writes before coding.
+  2. **CUDA 13.0 `ptxas` Lowers `.release.cluster` to Full `MEMBAR.ALL.GPU + ERRBAR + CGAERRBAR`:**
+     - Using `mbarrier.arrive.release.cluster.shared::cluster` or `barrier.cluster.arrive.release.aligned` inside a GEMM mainloop injects `18` full GPU-wide fences (`+50 ms` across 16b `outProj`/`downProj`!). Exact CUTLASS `mbarrier.arrive.shared::cluster.b64 _, [%0];` (implicit `.release.cta`, `SYNCS.ARRIVE.TRANS64.RED.A1T0`) or PTX 8.6+ `fence.release.sync_restrict::shared::cta.cluster;` + `.relaxed.cluster` (`MEMBAR.ALL.CTA + FENCE.VIEW.ASYNC.S + SYNCS.ARRIVE.TRANS64.RED.A1T0`) emits **zero `MEMBAR.ALL.GPU`**.
+  3. **Explicit TMA Multicast vs Zero-Barrier Cluster Locality on 132-SM SXM:**
+     - Hardware probe via `cudaOccupancyMaxActiveClusters` at `197 KiB` SMEM on 132-SM SXM: `cl=2 -> 66` (`132` CTAs), `cl=3 -> 39` (`117`), `cl=4 -> 30` (`120`), `cl=6 -> 17` (`102`), `cl=8 -> 15` (`120`).
+     - Even with zero `MEMBAR.ALL.GPU`, dedicated producer warps, and local `expect_tx`, explicit `2x1` multicast on `outProj`/`downProj` (`+2.65/+5.90 ms`, `0` diffs) and `1x4` multicast-X `192x192` (`7x16=112` CTAs, `REG:122 STACK:0`, `0` diffs, `+2.20/+3.45 ms`) both lost to non-multicast GEMMs: `1.18–4.72 MB` weights already broadcast through L2 at `~10 TB/s`, exit `cluster_sync()` delays PDL SM release (`+0.70 us` on `GAA`), and dropping `132 -> 112` SMs raises the dense TC floor `+0.84 us`. Prefer **zero-barrier `clusterDim=(1, 2, 1)`** (locality-only, no `cluster_sync()`, full `132` SMs).
+  4. **Never Overload a Dedicated TMA Producer Warp with Serial MMA (`tok90R2Q16TailK`):**
+     - Folding the `5` tail query rows (`256..260`) into `blockIdx.x==1`'s producer warp via single-warp `m16n8k16` dropped `240 -> 160` CTAs with `0` ATOM diffs on both 8-bit and 16-bit, but regressed `+6.85 / +8.15 ms` (`12.13 -> 13.44 us`) because serial MMA on Warp 8 delayed tile `2, 3` TMA refills and pushed SMEM into the `196 KiB` carveout (`84,032 B`).
+  5. **`.f16.f16.f16` WGMMA Accumulators Only Help Compute/Reg-Bound Short-`K` Kernels:**
+     - On Hopper, `.f16.f16.f16` runs at the same dense TC rate as `.f32.f16.f16` (`989 TF`), so it helps reg/compute-bound `K=128` `goutTrans90K` (`-9.55 ms` at `522`), is flat on L2-BW-bound `K=768` diffusion `upSwiglu`/`QKVG` (`-0.85/+0.65 ms`), and diverges (`6.73 A` CA RMSD) on `522` `goutgGin90K`.

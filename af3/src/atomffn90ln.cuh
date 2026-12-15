@@ -631,12 +631,17 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
       CK(cudaFuncSetAttribute(atomQkv90LnTK<true, 80, true, false>,   cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM));
       CK(cudaFuncSetAttribute(atomQkv90LnTK<false, 80, true, true>,   cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM));
       CK(cudaFuncSetAttribute(atomQkv90LnTK<true, 80, true, true>,    cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM));
+      CK(cudaFuncSetAttribute(atomQkv90LnTK<false, 80, true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM));
       attrT = true;
     }
     const unsigned gridT = (unsigned)((A + 79) / 80);
     static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
     const bool useFull = fullEnv && qkvPre && ((A % 80) == 0) && (q1 >= 5) && (((uintptr_t)qg & 15) == 0) && (((uintptr_t)kv & 15) == 0);
-    auto k = useFull ? (preNormed ? atomQkv90LnTK<true, 80, true, true>  : atomQkv90LnTK<false, 80, true, true>)
+    // (S5: five samples of 16 x grid atoms - a block takes 16 positions in all five; atomffn90t.cuh. AF3_ATOM_S5=0: off)
+    static const bool s5Env = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
+    const bool useS5 = s5Env && useFull && !preNormed && q1 > 0 && A == 5 * q1 && (q1 % 16) == 0;
+    auto k = useS5   ? atomQkv90LnTK<false, 80, true, true, true>
+           : useFull ? (preNormed ? atomQkv90LnTK<true, 80, true, true>  : atomQkv90LnTK<false, 80, true, true>)
            : qkvPre  ? (preNormed ? atomQkv90LnTK<true, 80, true, false> : atomQkv90LnTK<false, 80, true, false>)
                      : (preNormed ? atomQkv90LnTK<true, 80, false, false> : atomQkv90LnTK<false, 80, false, false>);
     if (pdl && !fresh) pdlLaunch(k, dim3(gridT), dim3(512), (size_t)Q4LNT_SMEM, p);
@@ -727,13 +732,19 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
       CK(cudaFuncSetAttribute(atomFfn90LnTK<true, 80, true, true>,    cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
       CK(cudaFuncSetAttribute(atomFfn90LnTK<false, 80, true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
       CK(cudaFuncSetAttribute(atomFfn90LnTK<true, 80, true, true, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
+      CK(cudaFuncSetAttribute((atomFfn90LnTK<false, 80, true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
+      CK(cudaFuncSetAttribute((atomFfn90LnTK<true, 80, true, true, true, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
       attrT = true;
     }
     const unsigned gridT = (unsigned)((A + 79) / 80);
     static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
     const bool useFull = fullEnv && sactOn && ((A % 80) == 0) && (q1 >= 10);
     const bool useRegAct = useFull && regActEnv;
-    auto k = useRegAct ? (hasTr2 ? atomFfn90LnTK<true, 80, true, true, true>  : atomFfn90LnTK<false, 80, true, true, true>)
+    // (S5: five samples of 16 x grid atoms - a block takes 16 positions in all five; atomffn90t.cuh. AF3_ATOM_S5=0: off)
+    static const bool s5Env = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
+    const bool useS5 = s5Env && useRegAct && q1 > 0 && A == 5 * q1 && (q1 % 16) == 0;
+    auto k = useS5     ? (hasTr2 ? atomFfn90LnTK<true, 80, true, true, true, true> : atomFfn90LnTK<false, 80, true, true, true, true>)
+           : useRegAct ? (hasTr2 ? atomFfn90LnTK<true, 80, true, true, true>  : atomFfn90LnTK<false, 80, true, true, true>)
            : useFull   ? (hasTr2 ? atomFfn90LnTK<true, 80, true, true>        : atomFfn90LnTK<false, 80, true, true>)
            : sactOn    ? (hasTr2 ? atomFfn90LnTK<true, 80, true, false>       : atomFfn90LnTK<false, 80, true, false>)
                        : (hasTr2 ? atomFfn90LnTK<true, 80, false, false>      : atomFfn90LnTK<false, 80, false, false>);
