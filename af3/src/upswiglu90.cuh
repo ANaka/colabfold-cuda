@@ -1196,7 +1196,7 @@ upSwigluE8ZeroYK(const __grid_constant__ CtParams p) {
 }
 
 // Persistent 4-stage 192x192 FP8 ZeroY SwiGLU (512 thr, setmaxnreg 32/160, REG:128 BAR:1 STACK:0, PERM64+32 STG.128+64, MT_INNER).
-template <int KFIX = 0>
+template <int KFIX = 0, bool PP = false>
 __global__ void __launch_bounds__(512, 1)
 upSwigluE8ZeroYPersistK(const __grid_constant__ CtParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1267,6 +1267,80 @@ upSwigluE8ZeroYPersistK(const __grid_constant__ CtParams p) {
   auto sv = [&](float x, float v) -> float { return fmaf(x, tanhf_(x * hSc), x) * v * sc2; };
   uint8_t* out8 = reinterpret_cast<uint8_t*>(p.out);
   uint32_t u = 0;
+  if constexpr (PP && KFIX == 768) {
+    if ((int)blockIdx.x >= count) return;
+    auto ppBarSync = [](int id) { __syncwarp(); asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(id) : "memory"); };
+    auto ppBarArr  = [](int id) { __syncwarp(); asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(id) : "memory"); };
+    const int myBar = 1 + wg, nxtBar = 1 + (wg == 2 ? 0 : wg + 1);
+    if (wg != 0) ppBarSync(myBar);
+    for (int tile = (int)blockIdx.x; tile < count; tile += (int)gridDim.x) {
+      const bool hasNext = (tile + (int)gridDim.x) < count;
+      const int m0 = BM * (tile % mTiles), n0 = BN * (tile / mTiles);
+      float acc[96];
+      auto runChunk = [&](int sd) {
+        const int s = (int)(u & 3u);
+        mbar_wait(full + s, (u >> 2) & 1u);
+        const uint64_t da = desc_sw128(sA_u + (uint32_t)(s * AB)), db = desc_sw128(sB_u + (uint32_t)(s * BB));
+        wgmma_fence();
+        if (sd == 0) wgmma_ss_n192k32_e4m3<0>(acc, da, db);
+        else         wgmma_ss_n192k32_e4m3<1>(acc, da, db);
+        wgmma_ss_n192k32_e4m3<1>(acc, da + 2ull, db + 2ull);
+        wgmma_ss_n192k32_e4m3<1>(acc, da + 4ull, db + 4ull);
+        wgmma_ss_n192k32_e4m3<1>(acc, da + 6ull, db + 6ull);
+        wgmma_commit();
+        ++u;
+      };
+      // Pair 0 (ch 0, 1)
+      runChunk(0); runChunk(1);
+      wgmma_wait1();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 2u) & 3u));
+      ppBarArr(nxtBar);
+      wgmma_wait0();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 1u) & 3u));
+      ppBarSync(myBar);
+      // Pair 1 (ch 2, 3)
+      runChunk(1); runChunk(1);
+      wgmma_wait1();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 2u) & 3u));
+      ppBarArr(nxtBar);
+      wgmma_wait0();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 1u) & 3u));
+      ppBarSync(myBar);
+      // Pair 2 (ch 4, 5) + overlap storeRow (48 tanhs/thr) with other WGs' WGMMA
+      runChunk(1); runChunk(1);
+      wgmma_wait1();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 2u) & 3u));
+      if (wg < 2 || hasNext) ppBarArr(nxtBar);
+      wgmma_wait0();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 1u) & 3u));
+      const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8, outN0 = n0 >> 1;
+      auto storeRow = [&](int row, int o) {
+        if (row >= p.T) return;
+        uint8_t* dst = out8 + (size_t)row * p.Hd + outN0;
+        uint16_t p0 = pack_e4m3x2(sv(acc[0+o],  acc[4+o]),  sv(acc[0+o+1],  acc[4+o+1]));
+        uint16_t p1 = pack_e4m3x2(sv(acc[8+o],  acc[12+o]), sv(acc[8+o+1],  acc[12+o+1]));
+        uint16_t p2 = pack_e4m3x2(sv(acc[16+o], acc[20+o]), sv(acc[16+o+1], acc[20+o+1]));
+        uint16_t p3 = pack_e4m3x2(sv(acc[24+o], acc[28+o]), sv(acc[24+o+1], acc[28+o+1]));
+        uint16_t q0 = pack_e4m3x2(sv(acc[32+o], acc[36+o]), sv(acc[32+o+1], acc[36+o+1]));
+        uint16_t q1 = pack_e4m3x2(sv(acc[40+o], acc[44+o]), sv(acc[40+o+1], acc[44+o+1]));
+        uint16_t q2 = pack_e4m3x2(sv(acc[48+o], acc[52+o]), sv(acc[48+o+1], acc[52+o+1]));
+        uint16_t q3 = pack_e4m3x2(sv(acc[56+o], acc[60+o]), sv(acc[56+o+1], acc[60+o+1]));
+        *reinterpret_cast<uint4*>(dst + tig * 16) = make_uint4(
+            (uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16),
+            (uint32_t)q0 | ((uint32_t)q1 << 16), (uint32_t)q2 | ((uint32_t)q3 << 16));
+        uint16_t t0 = pack_e4m3x2(sv(acc[64+o], acc[68+o]), sv(acc[64+o+1], acc[68+o+1]));
+        uint16_t t1 = pack_e4m3x2(sv(acc[72+o], acc[76+o]), sv(acc[72+o+1], acc[76+o+1]));
+        uint16_t t2 = pack_e4m3x2(sv(acc[80+o], acc[84+o]), sv(acc[80+o+1], acc[84+o+1]));
+        uint16_t t3 = pack_e4m3x2(sv(acc[88+o], acc[92+o]), sv(acc[88+o+1], acc[92+o+1]));
+        *reinterpret_cast<uint2*>(dst + 64 + tig * 8) = make_uint2(
+            (uint32_t)t0 | ((uint32_t)t1 << 16), (uint32_t)t2 | ((uint32_t)t3 << 16));
+      };
+      storeRow(r0, 0);
+      storeRow(r1, 2);
+      if (hasNext) ppBarSync(myBar);
+    }
+    return;
+  }
   for (int tile = (int)blockIdx.x; tile < count; tile += (int)gridDim.x) {
     const int m0 = BM * (tile % mTiles), n0 = BN * (tile / mTiles);
     float acc[96];
@@ -1666,9 +1740,17 @@ inline void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, 
     const int tiles = p.mTiles * (Hd / 96);
     if (persOn && tiles > sms) {
       if (K == 768) {
-        if (!attrP768) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768 = true; }
-        if (usePdl) pdlLaunch(upSwigluE8ZeroYPersistK<768>, dim3((unsigned)sms), dim3(512), smem, p);
-        else upSwigluE8ZeroYPersistK<768><<<(unsigned)sms, 512, smem, STREAM>>>(p);
+        static const bool upPp = !(getenv("AF3_UP_PP") && !atoi(getenv("AF3_UP_PP")));
+        if (upPp) {
+          static LF_TLS bool attrP768Pp = false;
+          if (!attrP768Pp) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768Pp = true; }
+          if (usePdl) pdlLaunch(upSwigluE8ZeroYPersistK<768, true>, dim3((unsigned)sms), dim3(512), smem, p);
+          else upSwigluE8ZeroYPersistK<768, true><<<(unsigned)sms, 512, smem, STREAM>>>(p);
+        } else {
+          if (!attrP768) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<768, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768 = true; }
+          if (usePdl) pdlLaunch(upSwigluE8ZeroYPersistK<768, false>, dim3((unsigned)sms), dim3(512), smem, p);
+          else upSwigluE8ZeroYPersistK<768, false><<<(unsigned)sms, 512, smem, STREAM>>>(p);
+        }
       } else {
         if (!attrP0) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP0 = true; }
         if (usePdl) pdlLaunch(upSwigluE8ZeroYPersistK<0>, dim3((unsigned)sms), dim3(512), smem, p);

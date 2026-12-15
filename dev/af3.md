@@ -3848,3 +3848,17 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **Mol-1 522 16-bit**: trunk `8286.5 -> 7608.9 (-677.6 ms)`, total `9482.5 -> 8776.9 (-705.7 ms, 1.080x, 1.18x vs X44)`, pLDDT `88.86 -> 88.87`.
   - **OpenDDE 261 / 522 16-bit**: `3035.3 -> 3030.8 (-4.6 ms)` / `10916.3 -> 10911.5 (-4.8 ms)` (pLDDT `96.36 / 94.90` identical).
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); 4-seed Mol-1 261 16-bit `91.23` (vs `91.28`); `LF_E8_SAT=1 --no-fp8` = 0 sites (Mol-1 261, OpenDDE 261); `ZERO C7512/C7520`.
+
+### Commit X51 (`neon-opt-h100`): Pure 16-bit `ginw90F16K`, 783-tok `THIRTEEN` `flash90`, `ex2h2Fma`, `upSwiglu` 3-WG Ping-Pong, and Clean `DUAL8` SASS
+- **Changes (`ZERO C7512/C7520`, `STACK:0` on all new/modified kernels)**:
+  - `af3/src/ginw90.cuh`: added pure 16-bit Hopper WGMMA `ginw90::ginw90F16K<C>` (`m64n128k16.f32.f16.f16`, `AF3_GINW90_16=1`, zero 8-bit ops, 2-row batched LN) gated to `C == 320 || C == 448 || (C == 384 && rows <= 100000)` (avoiding `C=384` large-row `+13.3 ms` and `C=512` `72 B` stack spill).
+  - `af3/src/flash90.cuh`: integrated H100A `115d4ef6` `THIRTEEN` (`LONG_BIAS && BT == 13 && LAST == 16`, 4th dedicated K/V slot + 4D combined K+V for 16-bit + `Q_LDSM` + `PEAKS`, `79/89 regs STACK:0`) and OPUS `8ddb0da9` `ex2h2Fma` 25% XU->FMA offload (`AF3_FL90_EXPFMA=1`) on `mixedQueries` (`TILES >= 7`) & `longBias` `THIRTEEN` (disabled in `mixedQueriesGated`, where it regressed Mol-1 522 8-bit `+32.1 ms`).
+  - `af3/src/upswiglu90.cuh`: integrated OPUS `8ddb0da9` 3-WG `barrier.cta.sync/arrive` ping-pong in `upSwigluE8ZeroYPersistK<768, true>` (`AF3_UP_PP=1`, `128 regs STACK:0`, SHA-256 `EXACT`).
+  - `af3/src/diffusion.cuh`: templated `gatedAddAdaLnVecK<..., bool DUAL8 = false>` so `--no-fp8` instantiations contain **0** `E4M3`/`FP8` SASS instructions (verified via `cuobjdump --dump-sass`).
+- **Warm `--serve` ABBA vs X50a (`11p 5s`, idle CPU)**:
+  - **AF3 783**: 8-bit `5234.6 -> 5127.2 (-107.4 ms)` | 16-bit `6282.6 -> 6147.8 (-134.8 ms)`
+  - **AF3 522**: 8-bit `ex2h2Fma` `-11.3 ms` (4-seed pLDDT `92.75 -> 92.75`) + `upSwiglu` PP `-7.9 ms` (`diff -4.1 ms`, SHA-256 `EXACT`); 16-bit `ex2h2Fma` `-2.8 ms` (4-seed pLDDT `92.83 -> 92.81`)
+  - **Mol-1 261 / 522 16-bit**: `2485.3 -> 2460.8 (-24.6 ms)` (4-seed pLDDT `91.32` vs `91.23`) / `8703.0 -> 8600.5 (-102.6 ms, 1.20x vs X47)` (8-bit SHA-256 `EXACT`)
+  - **OpenDDE 261 16-bit**: `3016.2 -> 2996.2 (-19.9 ms)`, pLDDT identical
+- **Dropped on 114-SM PCIe**: Fable/OPUS `tc16::contractRK` (`+0.9 ms` at AF3 261 16-bit).
+- **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites across AF3 261/522/783, Mol-1 261, OpenDDE 261; `ZERO C7512/C7520`.

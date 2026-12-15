@@ -578,7 +578,7 @@ inline void dtCondOffZero() {
   static const unsigned long long z[2] = {0, 0};
   CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, z, sizeof z, 0, cudaMemcpyHostToDevice, STREAM));
 }
-template <class TO, class TI, bool RAW = false, int NW = 0, bool E8 = false, bool E8B = false>
+template <class TO, class TI, bool RAW = false, int NW = 0, bool E8 = false, bool E8B = false, bool DUAL8 = false>
 __global__ void __launch_bounds__((NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96 : (NW ? NW * 32 : 1024),
                                   (NW == 6 || NW == 3) ? 8 : 1)
 gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* __restrict__ gate, int ldg,
@@ -647,7 +647,7 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
       *(uint2*)((uint8_t*)out + (size_t)r * 768 + c) = make_uint2(lo, hi);
     } else {
       *(uint4*)(out + (size_t)r * 768 + c) = o8;
-      if (dual8) {
+      if constexpr (DUAL8) {
         const float y0 = sc0.x * n0x + sh0.x, y1 = sc0.y * n0y + sh0.y, y2v = sc1.x * n0z + sh1.x, y3 = sc1.y * n0w + sh1.y;
         const float y4 = sc2_.x * n1x + sh2_.x, y5 = sc2_.y * n1y + sh2_.y, y6 = sc3.x * n1z + sh3.x, y7 = sc3.y * n1w + sh3.y;
         float mx = fmaxf(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2v), fabsf(y3))),
@@ -1132,8 +1132,12 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return;
           }
           if (ADALN_E8B > 0.f && out2) {
-            if (ADALN_DUAL8) ADALN_DUAL_DONE = true;
-            gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B, 0.f, ADALN_DUAL8, ADALN_DUALSC);
+            if (ADALN_DUAL8) {
+              ADALN_DUAL_DONE = true;
+              gatedAddAdaLnVecK<TO, TI, R, 6, false, true, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B, 0.f, ADALN_DUAL8, ADALN_DUALSC);
+            } else {
+              gatedAddAdaLnVecK<TO, TI, R, 6, false, true, false><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B, 0.f, nullptr, nullptr);
+            }
             return;
           }
           if (sampleGridOk && (!fp8TriHopper() || adalnS8)) {
@@ -1179,7 +1183,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           }
           if (ADALN_DUAL8) {
             ADALN_DUAL_DONE = true;
-            gatedAddAdaLnVecK<TO, TI, R, 6><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, 0.f, 0.f, ADALN_DUAL8, ADALN_DUALSC);
+            gatedAddAdaLnVecK<TO, TI, R, 6, false, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, 0.f, 0.f, ADALN_DUAL8, ADALN_DUALSC);
             return;
           }
         }
