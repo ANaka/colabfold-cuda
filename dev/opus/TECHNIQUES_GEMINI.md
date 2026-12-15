@@ -482,3 +482,14 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Inspecting saved CUPTI traces (`sharedMemoryExecuted`) showed 522 diffusion was running `196 -> 228 -> 164 KiB` (`f16Tile256WsPersistK -> tok90R3OneWaveK -> fp8ZeroY2WgK`) across the 4,776 graphed calls/fold (+24 initial calls on other streams) because `tok90R3OneWaveK` allocated separate `Q` and `Gate` SMEM slabs (`111.65 KB/CTA`, `2 CTAs = 223 KB -> 228 KiB` carveout) even though `Q` is dead before `t=0` and `Gate` isn't loaded until after 7 `__syncthreads()`.
   - Reusing a single `R * KV_B` slab for `Q -> Gate -> Ys` (with `fence.proxy.async.shared::cta` + `qEmpty` mbarrier in `tok90R2SingleK`, `fence.proxy.async.shared::cta` after `Q` `ldsm4x` in `tok90R3OneWaveK`, and `__syncwarp()` before per-warp `Ys` writes) + `extern __shared__ __align__(1024) uint8_t smem[]` dropped `tok90R3OneWaveK` to `92.19 KB/CTA` (`196 KiB` carveout matching `f16Tile256WsPersistK`, `REG:80 STACK:0`) and `tok90R2SingleK<2>` to `69.69 KB/CTA` (`164 KiB` carveout matching `fp8CtK`, `REG:96 STACK:0`), plus pre-PDL `qBias` preload.
   - Delivered 4/4 diffusion wins in 9-warm-fold SXM ABBA (`0/114` SHA-256 diffs): 261 8b diff `-2.0 ms` (total `-1.6 ms`, `min 488.3 ms`), 261 16b diff `-0.5 ms`, 522 8b diff `-1.3 ms` (total `-1.1 ms`, `min 1425.6 ms`), 522 16b diff `-1.0 ms` (`min 1669.2 ms`).
+
+
+---
+
+## 23. Commit 62 Playbook Additions (Fixed-Slot 9-Tile Ring + Unroll Folding in `flash90K`)
+
+- **Dedicated 5th K/V Slot + Unrolled 9-Tile Ring (`af3/src/flash90.cuh`, H100A `ebe663a8` adapted to `PIPE`, 100% bit-exact):**
+  - When `TILES = 9` (`513..528` tokens) cycles over `NST = 4` stages, `s = (9*k + t) % 4` shifts by `1 mod 4` on every item `k`, forcing runtime modulo, phase, and descriptor math in every tile.
+  - Giving tile 8 its own 5th slot (`FIXED = MIXED && K8 && NST == 4 && BT == 18 && TAIL_K == 16`, `SLOTS = 5`, `227,456 B <= 232,448 B`) and placing singleton rows 2..3 in a second 5-slot bank gives every slot a constant `2 * KV_ROW` stride (`startBaseFixed + s * delta`), fixed phases `0` (`t=0..3`), `1` (`t=4..7`), `k & 1` (`t=8`), and zero tile-8/tile-4 wait stalls.
+  - **Critical unroll lesson:** Keeping `#pragma unroll 1` on Opus's `stepPipe` loop left `s`, `phase`, `bt`, `start`, and `t==0`/`t>0` dynamic and yielded only `-0.1 ms` trunk (`-0.35 ms / 2 passes` in `--profile`). Switching both `prodTile` and `stepPipe` / `!shortQuery` `attend` to `#pragma unroll` when `fixed == true` stayed `REG:96 STACK:0` and delivered **`-7.6 ms` total / `-4.5 ms` trunk in ABBAAB and `-7.3 ms` total / `-7.2 ms` trunk in reversed BAABBA at 522 8-bit (`1418.8 ms` med, `min 1414.1 ms`!)**, 114/114 + 19/19 `AF3_FL_PIPE=0` SHA-256 bit-exact.
+  - Also added explicit `fence.proxy.async.shared::cta` once per block after `O_ONES` initialization before `__syncthreads()` and zero-initialized `S` on inactive warps (`warp != 0`) for `shortQuery` before collective QK WGMMA.
