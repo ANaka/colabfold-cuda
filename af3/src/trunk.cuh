@@ -2,6 +2,7 @@
 // Transcribed from src/af3/trunk/{embedder,template,msa,pairformer,trunk}-reference.js.
 #pragma once
 #include "pairtrack.cuh"
+#include "upswiglu90.cuh"
 #include "msapwa90.cuh"
 #include "sharded.cuh"
 #include "constraints.cuh"
@@ -2914,6 +2915,29 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   auto singleTransition = [&]() {
     // (Mol-1's single outgrows f16 - 3e5 on 6MRR - and its transition's f16 widening overflows: dialect.js)
     if (!trn && M.flag("trunk.dialect.singleTransitionF32")) { transition<float>(single, n, Cs, 4, B + ".singleTransition"); return; }
+    // Hopper, f16, AlphaFold 3's widths (384 -> 2 x 1536), up to 448 tokens: the widening and its SwiGLU in one wgmma kernel -
+    // upswiglu90.cuh's persistent f16 form, as the diffusion transformer's transition takes it. The [n, 2I] widening is never
+    // written and the track is one launch shorter beside the pair chain, whose blocks it holds up for as long as it is alive
+    // (a GH200 at 261 tokens: trunk 206.8 -> 204.4 ms 8-bit, 245.7 -> 244.7 16-bit). Not byte-identical to the two passes: the
+    // same f16 input and weights, but the SiLU and the product are formed on the f32 accumulators and rounded to f16 once at
+    // the store (the two passes round the widening to f16 first), and the products are summed in wgmma's order, not
+    // cuBLASLt's. Past 448 tokens it measured level (522: 859.9 -> 860.4, 1036.9 -> 1038.2) and the two passes stay.
+    // AF3_ST_UPSW=0: the two passes at every length
+    if constexpr (std::is_same_v<T, half>) {
+      static const bool stUpSw = !(getenv("AF3_ST_UPSW") && !atoi(getenv("AF3_ST_UPSW")));
+      const std::string pre = B + ".singleTransition";
+      const size_t w1 = lenW(pre + ".transition1");
+      const int I = (int)(w1 / (2 * (size_t)Cs));
+      if (!trn && stUpSw && !RESIDUAL_INTO && n <= 448 && Cs == 384 && I == 1536 && w1 == (size_t)2 * I * Cs &&
+          upsw90::useF16(n, Cs, I)) {
+        T* xn = scratch<T>("tr.x", (size_t)n * Cs);
+        T* gated = scratch<T>("tr.gated", (size_t)n * I);
+        lnPairRows<T>(single, 0, xn, n, Cs, pre + ".inputLayerNormScale", pre + ".inputLayerNormOffset");
+        upsw90::launchPersF16<128, 4>(xn, upsw90::packUpW16(Wh(pre + ".transition1"), Cs, I), gated, n, Cs, I);
+        linearIntoPairRows<T>(gated, single, 0, n, I, Cs, pre + ".transition2", "tr.x");
+        return;
+      }
+    }
     transition<T>(single, n, Cs, 4, B + ".singleTransition", trn);
   };
   size_t pairs = (size_t)n * n;

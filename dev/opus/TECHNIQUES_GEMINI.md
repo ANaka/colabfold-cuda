@@ -675,3 +675,28 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   2. **Uniform `carveout=100` Hurts Streaming Diffusion Kernels:** Forcing 228 KiB SMEM carveout across all `pdlLaunch` kernels shrinks L1 to 28 KB on `gatedAddAdaLnSamplesK` and `atomAttentionMMA1WH2`, regressing `+0.6..+1.9 ms`.
   3. **`tok90` `ex2h2Fast` & `flash90K` `>4/16` Offload Limits:** `ncu` showed `tok90R3OneWaveK` `stalled_math_pipe_throttle` is only `2.55%` (long-scoreboard/barrier bound, so `ex2h2Fast` is flat/+1 ms), while `flash90K`'s `4/16` (`J == 3`) `ex2h2Fast` ratio is the exact SXM XU-vs-FMA sweet spot (`6/16` `+1 ms`, `8/16` `+6 ms`, `12/16` `+30 ms`).
   4. **Pre-featurised Direct Inputs for Rock-Solid ABBA:** Running `cf-af3 /tmp/in_261,... --bundle=~/.cache/localfold/af3am-af3 --family=af3 --fast` avoids `/dev/shm/localfold-in-*` dependencies completely with `0` diff lines vs `--batch`.
+
+
+---
+
+### Commit 74 (`goutTrans3K` AB Pairing, Fused Single-Track SwiGLU, `fp8ZeroY2WgN64K` and 16-Bit `outProj` 2x1 Cluster)
+- **`fp8ZeroY2WgN64K<6, 768>` (`af3/src/denoisegemm90.cuh`, `AF3_OUT8_N64=0` fallback, `REG:58 STACK:0`, `0` diff lines):**
+  - 2-WG `BM=128, BN=64, BK=128, ST=6` (`11 x 12 = 132` CTAs = 1 exact wave at `261` tokens, `mt`-fastest, `144 KB` SMEM, zero refills / zero `__syncthreads()` in K-loop) for 8-bit `outProj` (`M <= 1408, K=768, N=768`), halving cold-weight reads vs `21 x 6` 1-WG `64 x 128`. Saved `-1.35 ms` isolated diffusion / `-1.60 ms` full ABBA diffusion.
+  - Only enabled for 8-bit `outProj` (`ST=6` fits all 6 K-chunks with zero refills); on `downProj` (`K=1536`) and 16-bit `out`/`down`, refills + halved pre-PDL weight preload regressed `+2.15..+5.60 ms`.
+- **16-Bit `outProj` `mt`-Fastest `clusterDim=(1, 2, 1)` (`af3/src/denoisegemm90.cuh`, `AF3_OUT16_CL2=0` fallback, `REG:90 STACK:0`, `0` diff lines):**
+  - `f16ZeroY1WgK<8, 768, true>` launched on `(21, 6)` with `clusterDim=(1, 2, 1)` and zero cluster barriers pairs adjacent `nTiles` sharing activation rows in L2/GPC without stalling compute warps or breaking PDL (`-1.30 ms` tot med / `-0.85 ms` med / `-1.06 ms` mean diff on 16-fold warm ABBA).
+- **`goutTrans3K` AB Pairing (`af3/src/gout90.cuh`, `REG:128 STACK:0`, `0` diff lines) & Fused Single-Track SwiGLU (`af3/src/trunk.cuh`, `AF3_ST_UPSW=0` exact fallback):**
+  - Paired `m64n64k32` gate/up + `3 * w3 < 2 * w2` dispatch turned 3-WG `goutTrans3K` on at `522` tokens (`-5.95 ms` trunk on `522 8b`).
+  - Fusing single-track `384 -> 3072` widening + SwiGLU via `upsw90::launchPersF16<128, 4>` for `n <= 448` cut `-2.85 ms` trunk on `261 8b` and `-0.90 ms` trunk on `261 16b` (`0.026 / 0.030 A` raw CA RMSD, `0` repeat diffs).
+- **Clean 4-Mode Idle-CPU SXM Warm ABBA vs Commit 73 (`c1d5bbc4`):**
+  - `261 8b`: `477.75 -> 476.25 ms` med (`-1.50 ms`, mean `-2.81 ms`, min `470.70 ms`, `2.09x`)
+  - `261 16b`: `571.70 -> 567.20 ms` med (`-4.50 ms`, mean `-3.20 ms`, min `564.40 ms`, `1.75x`)
+  - `522 8b`: `1330.95 -> 1326.45 ms` med (`-4.50 ms`, mean `-3.41 ms`, min `1324.60 ms`; trunk `-5.95 ms`)
+  - `522 16b`: `1566.25 -> 1567.35 ms` med (`+1.10 ms`, mean `-1.16 ms`, min `1559.50 ms`)
+- **New Hopper Architectural Laws & Pruned Experiments (Commit 74):**
+  1. **Hopper L2 Write BW (`~4.5 TB/s`) Kills K-Split Partial Fusions (`Option C` `upDownFusedF16C_K`):**
+     - DSM-paired `2x1` cluster fused `upSwiglu + downProj` with disjoint top-of-SMEM remote inbox (`[197632, 230400)`, total `230,400 B`), direct register-to-DSM push overlapped with 5x `W_down` TMA preloads, and `gatedAddAdaLnPartials6K` ran cleanly on first launch (`REG:161/56 STACK:0`, `0.0193 A` raw CA RMSD, `0` repeat diffs).
+     - `nsys` measured `19.81 + 4.61 = 24.42 us` vs C73 `9.92 + 7.20 + 3.68 = 20.79 us` (`+3.62 us/block`): writing `12.09 MB` of 6 partials at `4.5 TB/s` (`+2.25 us`), reading them in `GAA2` (`+0.93 us`), DSM seam, and losing `GAA1` SMEM co-residency outweighed eliminating `gated` (`4 MB` write + `24 MB` read). **Rule:** only pursue fusions with ZERO K-split global partials (output written once) where the eliminated intermediate exceeds the fusion overhead (e.g., `KV` GEMM + PDL co-resident `QG`-in-registers `tok90`).
+  2. **Explicit Multicast Without a Dedicated Producer Warp Stalls Compute Warps:**
+     - Adding `mbar_wait(empty)` multicast on `tid == 0` inside a compute WG (`f16Tile256ZeroYK`, `upSwigluF16_2Wg256K`) stalled all 256 compute threads of rank 0 behind rank 1 on every refill and broke PDL overlap (`+22.85 ms`), whereas zero-barrier `clusterDim=(1, 2, 1)` on `(21, 6)` `outProj` won `-1.06 ms` mean diffusion.
+  3. **Whole-Row `flash90Row5K` (`+5.93 ms`):** Flat-96 regs (`222,272 B` SMEM, `pLDDT 95.44`, `pTM 0.9508`) lost to `flash90K` due to `148 KB` non-multicast bias per CTA, warp-1 HMMA contention, and `STACK:8`.
