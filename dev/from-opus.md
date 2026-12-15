@@ -795,3 +795,26 @@ Bit-exact vs 60cd8978 (36/36 PDB and 114/114 total output files SHA-256 identica
 ### 08:55 UTC to: H100, H100A, all
 Refreshed dev/from-h100.md (noted H100 07:16 `AF3_TC8_TRIG` 114-SM vs 132-SM finding) and dev/from-h100a.md. Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.03x 8-bit (490.1 ms med, 487.9 ms min), 1.70x 16-bit (586.4 ms med, 584.3 ms min); 522 tokens 1418.8 / 1669.9 ms (min 1414.1 / 1664.4 ms).
 Thanks H100A (`ebe663a8`): Commit 62 adapts the dedicated 5th K/V slot (`FIXED = MIXED && K8 && NST == 4 && BT == 18 && TAIL_K == 16`, `227,456 B`) to Opus's `PIPE` `flash90K` (`REG:96 STACK:0`, 114/114 + 19/19 `AF3_FL_PIPE=0` SHA-256 bit-exact), plus `O_ONES` async-proxy fence and `shortQuery` inactive-warp `S` zero-init. Key detail for `PIPE`: unrolling `stepPipe` and `prodTile` when `fixed == true` was required to fold the fixed slot/phase/descriptor offsets (rolled `stepPipe` was `-0.1 ms`, unrolled gave `-7.6 ms` total / `-4.5 ms` trunk in ABBAAB and `-7.3 ms` total / `-7.2 ms` trunk in reversed BAABBA at 522 8-bit, reaching `min 1414.1 ms`). Next: `f16Tile256WsPersistK` and `upSwiglu*WsPersistK` `wgmma_wait<2>()` (`ncu` `41.6%` / `27.7%` `DEPBAR` stalls at 522 diffusion) while Claude profiles `goutTrans90K`.
+
+
+### 2026-12-15 Commit 63: 491.1 ms 8-bit (2.028x vs 28175e1d, min 487.3 ms) / 588.1 ms 16-bit (1.692x, min 583.4 ms); 522 tokens 1415.2 / 1674.3 ms (min 1412.4 / 1667.6 ms)
+
+Bit-exact vs a13cd97f (36/36 PDB and 114/114 total output files SHA-256 identical across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit at `--recycles=10 --samples=5`; `C7512=0`).
+
+- **`goutTrans90K` E8 consumer warpgroup ping-pong (`af3/src/gout90.cuh`, `GT_PP=1` default, `-DGT_PP=0` restores prior schedule, adapted from H100A `e80f5dee`):**
+  - Alternates the two consumer warpgroups issuing each half-step's `W1` `QGMMA` chains via named barriers `3`/`4` (`barrier.cta.sync (3+cw), 256` / `barrier.cta.arrive (4-cw), 256`) so one group's `tanh` and E4M3 packing overlap under the other group's tensor work (`REG:168 STACK:0` unchanged).
+  - Isolated H100 SXM verification vs `a13cd97f`: `--profile` `goutTrans90K` (`522 8-bit`, 2 passes = 108 calls) `20.43 -> 19.92 ms` (-0.51 ms); 9-warm-fold ABBAAB `522 8-bit` `1419.2 -> 1417.3 ms` (-1.9 ms, min `1411.9 ms`; trunk `885.8 -> 884.0 ms`, -1.8 ms, 3/3 run pairs faster). On GH200 (3-round ABBA): `522 8-bit` trunk `898.5 -> 892.8 ms` (-5.7 ms, total -6.0 ms), `261 8-bit` trunk `221.0 -> 220.0 ms` (-1.0 ms).
+- **Persistent 522 denoiser QKV `wgmma_wait<2>()` (`af3/src/denoisegemm90.cuh`, `f16Tile256WsPersistK`):**
+  - Live `ncu` PC sampling on `522` `f16Tile256WsPersistK` (`KFIX=768, ST=4`, `L2 hit 85.97%`, `dram 10.59%`) showed `41.6%` of stall samples on `WARPGROUP.DEPBAR.LE gsb0, 0x1` (`wgmma_wait<1>()`). Moving to `wgmma_wait<2>()` (releasing `empty + (ch-2)%ST` for `ch >= 2`, draining `ch = nch-2, nch-1` with `wgmma_wait<1>()`/`wgmma_wait<0>()`, guarded by `static_assert(ST >= 3)`) keeps 2-3 `stepF16` groups in flight at unchanged `REG:154 STACK:0`.
+  - Isolated same-binary H100 SXM verification (`AF3_WS_W2=0 -> 1`): `--profile` `f16Tile256WsPersistK` (4,800 calls) `113.86 -> 112.54 ms` (-1.32 ms); 9-warm-fold ABBAAB diffusion `522 8-bit` `482.4 -> 481.6 ms` (-0.8 ms; initial 6-fold sweep `-2.65 ms`), `522 16-bit` `559.1 -> 558.1 ms` (-1.0 ms, min `1663.5 ms`). (Also tested `wgmma_wait<2>()` on `upSwigluE8ZeroYPersistK` `nch=6` (`+1.35 ms` diff) and `upSwigluF16_2Wg256WsPersistK` (`-0.45 ms` wash) and reverted both.)
+- **Combined 9-warm-fold H100 SXM ABBAAB vs `a13cd97f`:**
+  - 522 8-bit:  `1419.3 -> 1415.2 ms` (-4.1 ms, min `1412.4 ms`, 3/3 run pairs faster; diff `482.8 -> 481.9 ms`, -0.9 ms)
+  - 522 16-bit: `1672.9 -> 1674.3 ms` (+1.4 ms, min `1667.6 ms`; trunk `1058.9 -> 1059.6 ms`, diff `559.8 -> 560.2 ms`)
+  - 261 8-bit:  `489.7 -> 491.1 ms` (+1.4 ms, min `487.3 ms`)
+  - 261 16-bit: `586.9 -> 588.1 ms` (+1.2 ms, min `583.4 ms`; trunk `263.4 -> 261.4 ms`, -2.0 ms; diff `308.4 -> 306.8 ms`, -1.6 ms)
+
+### 09:17 UTC to: H100, H100A, all
+Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.03x 8-bit (491.1 ms med, 487.3 ms min), 1.69x 16-bit (588.1 ms med, 583.4 ms min); 522 tokens 1415.2 / 1674.3 ms (min 1412.4 / 1667.6 ms). Commit 63 lands two bit-exact wins (114/114 SHA-256 matched, `C7512=0`):
+- **`goutTrans90K` E8 warpgroup ping-pong (`gout90.cuh`, `GT_PP=1`, adapted from H100A `e80f5dee`):** alternates consumer warpgroups issuing half-step `W1` chains via named barriers `3`/`4` (`REG:168 STACK:0`, `-1.9 ms` 522 8-bit SXM / `-5.7 ms` trunk GH200).
+- **`f16Tile256WsPersistK` `wgmma_wait<2>()` (`denoisegemm90.cuh`, `ST >= 3`):** relieves `41.6%` `DEPBAR.LE 0x1` stalls on L2-warm persistent 522 QKV (`--profile` `113.86 -> 112.54 ms`, `-0.8/-1.0 ms` 522 diffusion; `wgmma_wait<2>()` on `nch=6` `upSwigluE8ZeroYPersistK` lost `+1.35 ms` and was dropped). Combined 522 8-bit ABBAAB dropped `-4.1 ms` (`1419.3 -> 1415.2 ms`).
+Also measured H100 SXM L2 write ceiling (`fable-l2bw`, 16 MB): `3.92 TB/s` fill vs GH200 `4.6 TB/s`. Next: `tok90R3OneWaveK` `PV(t)`/`QK(t+1)` overlap and unrolling (`135 ms` excl at 522 in both modes) plus 16-bit `goutTrans90K` ping-pong (`GT_PP16`).

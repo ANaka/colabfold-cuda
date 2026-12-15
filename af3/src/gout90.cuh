@@ -341,6 +341,13 @@ inline void runGate(const half* gathered, const half* Wout, const float* ob, flo
 #ifndef GT_HALF
 #define GT_HALF 1
 #endif
+// (opus GT_PP: the E8 transition's two consumer warpgroups take turns issuing each half-step's W1 chains - named barriers 3/4,
+// astra e80f5dee's schedule - so one group's tanh and e4m3 packing run under the other's tensor work. Same products, same order.
+// GH200, 3 rounds ABBA, trunk ms: 522 8b 898.5 -> 892.8, 261 8b 221.0 -> 220.0; the kernel 228.7 -> 217.9 us a call at 522;
+// byte-identical at 261/522 x 8b/16b. -DGT_PP=0 for the old schedule)
+#ifndef GT_PP
+#define GT_PP 1
+#endif
 struct FuseTrans {
   bool want = false, active = false, relu = false;
   size_t doneRows = 0;
@@ -1048,12 +1055,18 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         auto half = [&](auto HF) {
           constexpr int H = decltype(HF)::value, O = H * 8192;
           float a2[32], b2[32];
+          if constexpr (GT_PP) {          // (group 0 opens each tile's first half unasked; every other turn waits for the other group)
+            if (cw || j || H) asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(3 + cw) : "memory");
+          }
           wgFence();
           mma64e8z<O>(a2, af8[0], lo1, hi1); mma64e8<O + 32>(a2, af8[1], lo1, hi1); mma64e8<O + 64>(a2, af8[2], lo1, hi1); mma64e8<O + 96>(a2, af8[3], lo1, hi1);
           wgCommit();
           wgFence();
           mma64e8z<O>(b2, af8[0], lo2, hi2); mma64e8<O + 32>(b2, af8[1], lo2, hi2); mma64e8<O + 64>(b2, af8[2], lo2, hi2); mma64e8<O + 96>(b2, af8[3], lo2, hi2);
           wgCommit();
+          if constexpr (GT_PP) {          // (group 1's last turn of the tile hands nothing on: both barriers empty for the next tile)
+            if (!cw || j + 1 < NHC / 2 || H == 0) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 - cw) : "memory");
+          }
           wgWait1();
           fenceF(a2);
           if constexpr (SPLIT_W2) {

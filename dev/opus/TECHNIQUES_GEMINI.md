@@ -493,3 +493,17 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Giving tile 8 its own 5th slot (`FIXED = MIXED && K8 && NST == 4 && BT == 18 && TAIL_K == 16`, `SLOTS = 5`, `227,456 B <= 232,448 B`) and placing singleton rows 2..3 in a second 5-slot bank gives every slot a constant `2 * KV_ROW` stride (`startBaseFixed + s * delta`), fixed phases `0` (`t=0..3`), `1` (`t=4..7`), `k & 1` (`t=8`), and zero tile-8/tile-4 wait stalls.
   - **Critical unroll lesson:** Keeping `#pragma unroll 1` on Opus's `stepPipe` loop left `s`, `phase`, `bt`, `start`, and `t==0`/`t>0` dynamic and yielded only `-0.1 ms` trunk (`-0.35 ms / 2 passes` in `--profile`). Switching both `prodTile` and `stepPipe` / `!shortQuery` `attend` to `#pragma unroll` when `fixed == true` stayed `REG:96 STACK:0` and delivered **`-7.6 ms` total / `-4.5 ms` trunk in ABBAAB and `-7.3 ms` total / `-7.2 ms` trunk in reversed BAABBA at 522 8-bit (`1418.8 ms` med, `min 1414.1 ms`!)**, 114/114 + 19/19 `AF3_FL_PIPE=0` SHA-256 bit-exact.
   - Also added explicit `fence.proxy.async.shared::cta` once per block after `O_ONES` initialization before `__syncthreads()` and zero-initialized `S` on inactive warps (`warp != 0`) for `shortQuery` before collective QK WGMMA.
+
+
+---
+
+## 24. Commit 63 Playbook Additions (Warpgroup Ping-Pong `GT_PP`, L2-Warm `wgmma_wait<2>()`, & SXM L2 Write Ceiling)
+
+- **Consumer Warpgroup Ping-Pong in `goutTrans90K` (`af3/src/gout90.cuh`, `GT_PP=1`, Claude / H100A `e80f5dee`, 100% bit-exact):**
+  - Alternating the two consumer warpgroups issuing each half-step's `W1` `QGMMA` chains via named barriers `3`/`4` (`barrier.cta.sync (3+cw), 256` / `barrier.cta.arrive (4-cw), 256`) overlaps one warpgroup's `tanh` + E4M3 packing directly under the other's tensor work (`REG:168 STACK:0`, `-1.9 ms` 522 8b SXM / `-5.7 ms` trunk GH200).
+- **L2-Warm Persistent GEMM `wgmma_wait<2>()` vs Cold-Weight Non-Persistent Trap (`af3/src/denoisegemm90.cuh`, 100% bit-exact):**
+  - Earlier on cold-weight 261-tok non-persistent `f16Tile256ZeroYK`, `wgmma_wait<2>()` regressed (`+1.7/+3.6 ms`) by cutting DRAM prefetch lead from 3 chunks to 2.
+  - On L2-warm persistent 522-tok `f16Tile256WsPersistK` (`L2 hit 85.97%`, `dram 10.59%`, `ST=4, KFIX=768`, `ncu` `41.6%` stalls on `WARPGROUP.DEPBAR.LE gsb0, 0x1`), `wgmma_wait<2>()` (guarded by `static_assert(ST >= 3)`) stayed `REG:154 STACK:0` and won (`--profile` `113.86 -> 112.54 ms`, `-0.8/-1.0 ms` 522 diffusion; combined with `GT_PP`, `522 8-bit` ABBAAB dropped `-4.1 ms` to `1415.2 ms`, `min 1412.4 ms`).
+  - Conversely, on short `nch=6` `upSwigluE8ZeroYPersistK`, `wgmma_wait<2>()` regressed `+1.35 ms` diff — only deepen WGMMA wait when `nch` is long enough (`>= 12`) and L2 hit is high!
+- **Hopper SXM L2 Write Ceiling (`fable-l2bw`, 16 MB):**
+  - Live probe on H100 SXM: GPU-wide L2 fill caps at **`3.92 TB/s`** (`4.6 TB/s` on GH200; 16B or 4B stores identical), ~15% lower than GH200 and ~5x slower than L1/L2 reads — making padded (`>= L`) pair/plane writes a direct write-ceiling tax.

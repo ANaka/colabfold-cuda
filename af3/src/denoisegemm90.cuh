@@ -1268,7 +1268,8 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
   };
 
   if constexpr (KFIX > 0 && ((KFIX >> 6) % ST == 0) && (((KFIX >> 6) / ST) & 1) == 1) {
-    // Specialized KFIX=768, ST=4 (12 chunks -> phase flips each tile): unroll 4 with zero modulo/div in inner loop!
+    static_assert(ST >= 3, "f16Tile256WsPersistK wgmma_wait<2> requires ST >= 3");
+    // Specialized KFIX=768, ST=4 (12 chunks -> phase flips each tile): unroll 4 with wgmma_wait<2> keeping 2-3 groups in flight.
     int phase = 0;
     for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
       const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
@@ -1276,20 +1277,25 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
       float acc[128];
       mbar_wait(full + 0, phase);
       stepF16<256, 0>(acc, sA_u, sB_u);
+      mbar_wait(full + 1, phase);
+      stepF16<256, 1>(acc, sA_u + (uint32_t)AB, sB_u + (uint32_t)BB);
 #pragma unroll 4
-      for (int ch = 1; ch < (KFIX >> 6); ++ch) {
-        const int cur = ch % ST, prev = (ch - 1) % ST;
+      for (int ch = 2; ch < (KFIX >> 6); ++ch) {
+        const int cur = ch % ST, prev2 = (ch - 2) % ST;
         mbar_wait(full + cur, phase ^ ((ch / ST) & 1));
         stepF16<256, 1>(acc, sA_u + (uint32_t)(cur * AB), sB_u + (uint32_t)(cur * BB));
-        wgmma_wait<1>();
-        if (lane == 0) mbar_arrive(empty + prev);
+        wgmma_wait<2>();
+        if (lane == 0) mbar_arrive(empty + prev2);
       }
+      wgmma_wait<1>();
+      if (lane == 0) mbar_arrive(empty + (ST - 2));
       wgmma_wait<0>();
       if (lane == 0) mbar_arrive(empty + (ST - 1));
       phase ^= 1;
       storeZeroY(acc, m0, n0);
     }
   } else {
+    static_assert(ST >= 3, "f16Tile256WsPersistK wgmma_wait<2> requires ST >= 3");
     int u = 0;
     for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
       const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
@@ -1302,11 +1308,17 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
         ++u;
       }
       for (int ch = 1; ch < nch; ++ch, ++u) {
-        const int cur = u % ST, prev = (u - 1) % ST;
+        const int cur = u % ST;
         mbar_wait(full + cur, (u / ST) & 1);
         stepF16<256, 1>(acc, sA_u + (uint32_t)(cur * AB), sB_u + (uint32_t)(cur * BB));
+        if (ch >= 2) {
+          wgmma_wait<2>();
+          if (lane == 0) mbar_arrive(empty + ((u - 2) % ST));
+        }
+      }
+      if (nch >= 2) {
         wgmma_wait<1>();
-        if (lane == 0) mbar_arrive(empty + prev);
+        if (lane == 0) mbar_arrive(empty + ((u - 2) % ST));
       }
       wgmma_wait<0>();
       if (lane == 0) mbar_arrive(empty + ((u - 1) % ST));
