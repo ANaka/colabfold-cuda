@@ -93,6 +93,8 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
   const int tid = threadIdx.x, wg = tid >> 7, c = blockIdx.x;
   const int R = (p.np + 63) / 64;
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n prefetch.tensormap [%4];\n"
+                 :: "l"(&p.ma), "l"(&p.ma2), "l"(&p.mb), "l"(&p.mb2), "l"(&p.mp));
     barInit(bFull, 1);
     for (int i = 0; i < 4; ++i) { barInit(aFull + i, 1); barInit(aEmpty + i, 2); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");

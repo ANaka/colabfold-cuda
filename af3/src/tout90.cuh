@@ -40,6 +40,8 @@ __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Pa
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   for (int i = tid; i < tout90::C; i += LY::NTHR) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
+                 :: "l"(&p.mprod), "l"(&p.mt2), "l"(&p.mp), "l"(&p.mw));
     for (int s = 0; s < R * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -273,6 +275,8 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     for (int i = tid; i < tout90::C; i += LY::NTHR) { sGc[i] = p.gc[i]; sBc[i] = p.bc[i]; sGi[i] = p.gi[i]; sBi[i] = p.bi[i]; }
   }
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
+                 :: "l"(&p.mprod), "l"(&p.mp), "l"(&p.mwo), "l"(&p.mwg));
     for (int s = 0; s < R * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -710,6 +714,8 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     }
   }
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n prefetch.tensormap [%4];\n prefetch.tensormap [%5];\n"
+                 :: "l"(&p.mprod), "l"(&p.mp), "l"(&p.mwo), "l"(&p.mwg), "l"(&p.mwqkv), "l"(&p.mo));
     for (int s = 0; s < R; ++s) { barInit(fullP + s, 1); barInit(fullProd + s, 1); }
     barInit(wBarG, 1); barInit(wBarO, 1); barInit(wBarQ, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -1401,6 +1407,8 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
     }
   }
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n prefetch.tensormap [%4];\n prefetch.tensormap [%5];\n prefetch.tensormap [%6];\n"
+                 :: "l"(&p.mprod), "l"(&p.mprodE), "l"(&p.mp), "l"(&p.mpE), "l"(&p.mwo), "l"(&p.mwg), "l"(&p.mwin));
     for (int s = 0; s < R; ++s) { barInit(fullP + s, 1); barInit(fullProd + s, 1); }
     barInit(wBarG, 1); barInit(wBarO, 1); barInit(wBarIn, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");

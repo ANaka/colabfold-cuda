@@ -562,6 +562,8 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
   const int nWg = live1 ? 2 : 1;
   const uint32_t stageBytes = (uint32_t)(nWg * BIAS_B + 2 * KV_B);
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
+                 :: "l"(&p.mb), "l"(&p.mg), "l"(&p.mq32), "l"(&p.mq));
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * nWg); }
     barInit(qFull, 1); barInit(qFull + 1, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -684,37 +686,36 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
       threshold = asU32(__halves2half2(__float2half_rd(mx0 + 8.f), __float2half_rd(mx1 + 8.f)));
       hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
     }
-#pragma unroll
-    for (int nb = 0; nb < keys / 8; ++nb) {
-      S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
-      S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
-    }
   };
   auto issuePVAndSumL = [&](auto& S, uint32_t st) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     const uint32_t vS = st + R * BIAS_B + KV_B;
     float p0, p1;
-    if constexpr (keys == 16) {
-      const float2 a = __half22float2(__hadd2(asH2(S[0]), asH2(S[2])));
-      const float2 b = __half22float2(__hadd2(asH2(S[1]), asH2(S[3])));
-      p0 = a.x + a.y; p1 = b.x + b.y;
-    } else {
-      __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
-      __half2 a2 = __hadd2(asH2(S[8]), asH2(S[10])), a3 = __hadd2(asH2(S[12]), asH2(S[14]));
-      __half2 b0 = __hadd2(asH2(S[1]), asH2(S[3])), b1 = __hadd2(asH2(S[5]), asH2(S[7]));
-      __half2 b2 = __hadd2(asH2(S[9]), asH2(S[11])), b3 = __hadd2(asH2(S[13]), asH2(S[15]));
-      float2 fa0 = __half22float2(__hadd2(a0, a1)), fa1 = __half22float2(__hadd2(a2, a3));
-      float2 fb0 = __half22float2(__hadd2(b0, b1)), fb1 = __half22float2(__hadd2(b2, b3));
-      p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
-    }
-    fenceR(S); fenceF(o0); fenceF(o1); wgFence();
+    __half2 a[keys / 16], b[keys / 16];
     const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + PL32);
+    fenceF(o0); fenceF(o1);
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
-      mmaO(o0,   S + 4 * kk, dv64 + (uint64_t)(kk * 64));
-      mmaO16(o1, S + 4 * kk, dv32 + (uint64_t)(kk * 32));
+      auto z = S + kk * 4;
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        z[j] = ex2h2(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
+      a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
+      b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
+      asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
+      wgFence();
+      mmaO(o0, z, dv64 + (uint64_t)(kk * 64));
+      mmaO16(o1, z, dv32 + (uint64_t)(kk * 32));
     }
     wgCommit();
+    if constexpr (keys == 16) {
+      const float2 fa = __half22float2(a[0]), fb = __half22float2(b[0]);
+      p0 = fa.x + fa.y; p1 = fb.x + fb.y;
+    } else {
+      float2 fa0 = __half22float2(__hadd2(a[0], a[1])), fa1 = __half22float2(__hadd2(a[2], a[3]));
+      float2 fb0 = __half22float2(__hadd2(b[0], b[1])), fb1 = __half22float2(__hadd2(b[2], b[3]));
+      p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
+    }
     l0 += p0; l1 += p1;
   };
   const int fullTiles = tiles - int(SHORT_K);
@@ -863,6 +864,8 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
   };
 
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
+                 :: "l"(&p.mb), "l"(&p.mg), "l"(&p.mq32), "l"(&p.mq));
     barInit(full, 1); barInit(full + 1, 1);
     barInit(qFull, 1); barInit(qFull + 1, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -971,37 +974,36 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       threshold = asU32(__halves2half2(__float2half_rd(mx0 + 8.f), __float2half_rd(mx1 + 8.f)));
       hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
     }
-#pragma unroll
-    for (int nb = 0; nb < keys / 8; ++nb) {
-      S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
-      S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
-    }
   };
   auto issuePVAndSumL = [&](auto& S, uint32_t st) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     const uint32_t vS = st + R * BIAS_B + KV_B;
     float p0, p1;
-    if constexpr (keys == 16) {
-      const float2 a = __half22float2(__hadd2(asH2(S[0]), asH2(S[2])));
-      const float2 b = __half22float2(__hadd2(asH2(S[1]), asH2(S[3])));
-      p0 = a.x + a.y; p1 = b.x + b.y;
-    } else {
-      __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
-      __half2 a2 = __hadd2(asH2(S[8]), asH2(S[10])), a3 = __hadd2(asH2(S[12]), asH2(S[14]));
-      __half2 b0 = __hadd2(asH2(S[1]), asH2(S[3])), b1 = __hadd2(asH2(S[5]), asH2(S[7]));
-      __half2 b2 = __hadd2(asH2(S[9]), asH2(S[11])), b3 = __hadd2(asH2(S[13]), asH2(S[15]));
-      float2 fa0 = __half22float2(__hadd2(a0, a1)), fa1 = __half22float2(__hadd2(a2, a3));
-      float2 fb0 = __half22float2(__hadd2(b0, b1)), fb1 = __half22float2(__hadd2(b2, b3));
-      p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
-    }
-    fenceR(S); fenceF(o0); fenceF(o1); wgFence();
+    __half2 a[keys / 16], b[keys / 16];
     const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + PL32);
+    fenceF(o0); fenceF(o1);
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
-      mmaO(o0,   S + 4 * kk, dv64 + (uint64_t)(kk * 64));
-      mmaO16(o1, S + 4 * kk, dv32 + (uint64_t)(kk * 32));
+      auto z = S + kk * 4;
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        z[j] = ex2h2(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
+      a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
+      b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
+      asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
+      wgFence();
+      mmaO(o0, z, dv64 + (uint64_t)(kk * 64));
+      mmaO16(o1, z, dv32 + (uint64_t)(kk * 32));
     }
     wgCommit();
+    if constexpr (keys == 16) {
+      const float2 fa = __half22float2(a[0]), fb = __half22float2(b[0]);
+      p0 = fa.x + fa.y; p1 = fb.x + fb.y;
+    } else {
+      float2 fa0 = __half22float2(__hadd2(a[0], a[1])), fa1 = __half22float2(__hadd2(a[2], a[3]));
+      float2 fb0 = __half22float2(__hadd2(b[0], b[1])), fb1 = __half22float2(__hadd2(b[2], b[3]));
+      p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
+    }
     l0 += p0; l1 += p1;
   };
 

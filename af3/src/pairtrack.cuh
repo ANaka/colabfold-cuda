@@ -2675,7 +2675,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
               lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))
             R = n;
         }
-        static const int tgMin8 = getenv("AF3_TOUTGIN_MIN") ? atoi(getenv("AF3_TOUTGIN_MIN")) : 192;
+        static const int tgMin8 = getenv("AF3_TOUTGIN_MIN") ? atoi(getenv("AF3_TOUTGIN_MIN")) : 80;
         if (R == (size_t)n && (!k8 || (q8 && n >= tgMin8))) {
           const int stride = (n + 7) / 8 * 8;
           const std::string gPre = pre + ".pairAttention1";

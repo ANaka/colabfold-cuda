@@ -77,6 +77,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     if (tid < tin90::C) { sG[tid] = p.gamma[tid]; sB[tid] = p.beta[tid]; }
   }
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
+                 :: "l"(&p.mp), "l"(&p.ma), "l"(&p.mb), "l"(&p.mw));
+    if constexpr (GATE || EDGE) { asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.mt)); }
+    if constexpr (EDGE) { asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.aEdge), "l"(&p.bEdge)); }
     for (int s = 0; s < RR * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");

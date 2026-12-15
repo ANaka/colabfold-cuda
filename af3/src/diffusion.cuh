@@ -2086,10 +2086,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           static const bool qkvZy = !(getenv("AF3_QKV_ZY") && !atoi(getenv("AF3_QKV_ZY")));
           static const bool qkvZy522 = !(getenv("AF3_QKV_ZY522") && !atoi(getenv("AF3_QKV_ZY522")));
           if (!qDone && qkvHand && !tok && hopperKernels() && grows > 1216 &&
-              (grows <= 1368 || (qkvZy522 && qkvHand == 3 && qkvZy && grows <= 2688 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0))) &&
+              (grows <= 1368 || (qkvZy522 && qkvHand == 3 && qkvZy && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0))) &&
               C == 768 && Wd == 768) {
             if (qkvHand == 3 && qkvZy && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0))
-              dgemm90::launchF16ZeroY192(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+              dgemm90::launchF16ZeroY192(at(x, C), ptc::kMajor<true>(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
             else if (qkvHand == 3)
               dgemm90::launchF16Ct<3, 192, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
             else dgemm90::launchF16Ct<4, 152, 4, 1>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
