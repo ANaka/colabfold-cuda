@@ -37,6 +37,7 @@ struct Params {
   int L, Lp, tilesRow, tiles; bool T;
   bool pk = false;
   const uint4* lnhW = nullptr; float* lnhOut = nullptr; long long lnhStride = 0;
+  int pdlTrig = 0;
 };
 
 #if LF_GIN90
@@ -98,7 +99,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   }
   __syncthreads();
   PDL_WAIT();
-  PDL_TRIGGER();
+  if (p.pdlTrig == 1) PDL_TRIGGER();
   if constexpr (EDGE && !P16) {
     // At Lp=288, the contraction reads 16 more columns than the short
     // tiles write. Scratch may be shared between captured passes.
@@ -483,6 +484,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   if constexpr (EDGE) nFull = first < body ? (body - first + stride - 1) / stride : 0;
   for (int k = 0; k < nFull; ++k) step(k, false);
   if constexpr (EDGE) if (nFull < nIter) step(nFull, true);
+  if (p.pdlTrig == 2) PDL_TRIGGER();
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
@@ -695,6 +697,8 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
     }
     p.tiles = L * p.tilesRow;
   }
+  static const int trig = getenv("AF3_TIN_TRIG") ? atoi(getenv("AF3_TIN_TRIG")) : 0;
+  p.pdlTrig = trig;
   if (tin3) {
     static const bool tinEdge16 = !(getenv("AF3_TIN16_EDGE") && !atoi(getenv("AF3_TIN16_EDGE")));
     const int rem = L & 63;
@@ -748,6 +752,8 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
   static const bool tinFast = !(getenv("AF3_TIN_FAST") && !atoi(getenv("AF3_TIN_FAST")));
   p.pk = tinFast;
+  static const int trig = getenv("AF3_TIN_TRIG") ? atoi(getenv("AF3_TIN_TRIG")) : 0;
+  p.pdlTrig = trig;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (t2) {
     p.mt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, { (uint64_t)C, (uint64_t)Lp, (uint64_t)Lp }, { (uint64_t)C * 2, (uint64_t)Lp * C * 2 },

@@ -301,8 +301,18 @@ template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01
 }
 // TP: the product's type in memory - f32, or bf16 (ESMFold2's: the contraction writes half the bytes and
 // this reads half; the tile is bf16 either way)
+// (opus: the 64-channel template stack's fused triangle kernels held to more 4-warp blocks an SM - at 109-120 registers they ran
+// 4: occupancy 25%, DRAM 33-52% on a GH200 at 522 tokens. Swept 4/6/8, GH200 us a call at 522 / 261: the input kernel 106.6 /
+// 34.0 -> 99.0 / 28.7 at 6 (8 spills: 164 / 51); the output kernel 99.4 / 30.8 -> 77.9 / 25.4 at 8. fusedTransitionK<64> kept
+// at its own 3: 6 and 8 were level and +60%. Not the BIAS forms - AF2's - unmeasured)
+#ifndef OPUS_C64_MINB_IN
+#define OPUS_C64_MINB_IN 6
+#endif
+#ifndef OPUS_C64_MINB_OUT
+#define OPUS_C64_MINB_OUT 8
+#endif
 template <int C, int WARPS, class TT = float, int NC = 32, class TP = float, bool BIAS = false, class PT = float,
-          int MINB = (C <= 128 && WARPS == 4 && NC == 16) ? 4 : (C == 256 && WARPS == 4 && NC == 16) ? 3 : (C <= 128 && WARPS == 4) ? 2 : 1,
+          int MINB = (C == 64 && WARPS == 4 && NC == 16 && !BIAS) ? OPUS_C64_MINB_OUT : (C <= 128 && WARPS == 4 && NC == 16) ? 4 : (C == 256 && WARPS == 4 && NC == 16) ? 3 : (C <= 128 && WARPS == 4) ? 2 : 1,
           class T2 = half>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, (C <= 128 && WARPS == 4) ? 2 : 1)
@@ -599,7 +609,7 @@ template <int C, int WARPS, class TA = half, int XROUNDS = 1, bool BIAS = false,
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, fitBlocks((C == 128 && WARPS == 4 && MT == 2) ? 2 : 1, triIn256Smem<TA>(C, WARPS, XROUNDS, MT)))
 #else
-__global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, triIn256Smem<TA>(C, WARPS, XROUNDS, MT)))
+__global__ void __launch_bounds__(WARPS * 32, fitBlocks((C == 64 && WARPS == 4 && MT == 2 && XROUNDS == 1 && !BIAS) ? OPUS_C64_MINB_IN : MINB, triIn256Smem<TA>(C, WARPS, XROUNDS, MT)))
 #endif
 triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
@@ -1203,7 +1213,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   {
     constexpr size_t smem = triangleOutSmem<C, WARPS, __nv_bfloat16, NCO, TP>();
     constexpr bool vec = sizeof(TP) == 2;                       // the padded rows (triangleOutK's VEC)
-    constexpr int MB = NCO != 16 ? (C == 256 && WARPS == 4 ? 2 : 1) : (C <= 128 && WARPS == 4) ? 4 : (C == 256 && WARPS == 4) ? 3 : 1;   // (the kernel's own default at NC 16)
+    constexpr int MB = NCO != 16 ? (C == 256 && WARPS == 4 ? 2 : 1) : (C == 64 && WARPS == 4) ? OPUS_C64_MINB_OUT : (C <= 128 && WARPS == 4) ? 4 : (C == 256 && WARPS == 4) ? 3 : 1;   // (the kernel's own default at NC 16)
     const half* wtG = NCO == 16 ? wt : triangleOutTiles(Wout, C, NCO);
     size_t rows = rm.J ? rm.size : vec ? (size_t)Lp * Lp : P;
     WITH_PAIR_T(

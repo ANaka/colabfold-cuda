@@ -338,6 +338,13 @@ inline void runGate(const half* gathered, const half* Wout, const float* ob, flo
 #ifndef GT_HALF
 #define GT_HALF 1
 #endif
+// OPUS 442ee0d4 / 8c0b26c6: consumer warpgroup ping-pong (named barriers 3/4) so one WG's tanh/e4m3 pack overlaps the other's WGMMA.
+#ifndef GT_PP
+#define GT_PP 1
+#endif
+#ifndef GT_PP16
+#define GT_PP16 1
+#endif
 struct FuseTrans {
   bool want = false, active = false, relu = false;
   size_t doneRows = 0;
@@ -1068,12 +1075,18 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         auto half = [&](auto HF) {
           constexpr int H = decltype(HF)::value, O = H * 8192;
           float a2[32], b2[32];
+          if constexpr (GT_PP) {
+            if (cw || j || H) { asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(3 + cw) : "memory"); }
+          }
           wgFence();
           mma64e8z<O>(a2, af8[0], lo1, hi1); mma64e8<O + 32>(a2, af8[1], lo1, hi1); mma64e8<O + 64>(a2, af8[2], lo1, hi1); mma64e8<O + 96>(a2, af8[3], lo1, hi1);
           wgCommit();
           wgFence();
           mma64e8z<O>(b2, af8[0], lo2, hi2); mma64e8<O + 32>(b2, af8[1], lo2, hi2); mma64e8<O + 64>(b2, af8[2], lo2, hi2); mma64e8<O + 96>(b2, af8[3], lo2, hi2);
           wgCommit();
+          if constexpr (GT_PP) {
+            if (!cw || j + 1 < NHC / 2 || H == 0) { asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 - cw) : "memory"); }
+          }
           wgWait1();
           fenceF(a2);
           if constexpr (SPLIT_W2) {
@@ -1246,6 +1259,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       for (int j = 0; j < NHC; ++j, w += 3) {
         const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT, s3 = (w + 2) % L::NSLOT;
         barWait(wFull + s1, (w / L::NSLOT) & 1);
+        if constexpr (GT_PP16 && !RELU) {
+          if (cw || j) { asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(3 + cw) : "memory"); }
+        }
         wgFence();
         chainRS64(a, af, desc(sWu + s1 * 16384));
         wgCommit();
@@ -1260,6 +1276,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         wgFence();
         chainRS64(b, af, desc(sWu + s2 * 16384));
         wgCommit();
+        if constexpr (GT_PP16 && !RELU) {
+          if (!cw || j + 1 < NHC) { asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 - cw) : "memory"); }
+        }
         wgWait1();
         fenceF(a);
         __syncwarp();

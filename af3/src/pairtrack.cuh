@@ -1370,8 +1370,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           e8Sat("trunk: triangle planes x1, 128 channels", a8, cs8 * C, cs8, (size_t)np8, (size_t)n);
           e8Sat("trunk: triangle planes x1, 128 channels", b8, cs8 * C, cs8, (size_t)np8, (size_t)n);
           const bool fuseTin8 = outgoing && tout90::canFuseTin8(n, np8);
-          if (outgoing && !fuseTin8) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true);
-          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true);
+          if (outgoing && !fuseTin8) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true, n);
+          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true, n);
           if (fuseTin8) {
             tout90::FUSE_TIN8.a8 = (uint8_t*)a8; tout90::FUSE_TIN8.b8 = (uint8_t*)b8;
           }

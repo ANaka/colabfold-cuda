@@ -162,18 +162,18 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   const void* cPtr = (beta == 0.f) ? nullptr : Cm;
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
-inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
+inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0) {
   if (!fp8) {
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
     if (tc16::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, y, ldA, csA, x, ldA, csA, p, ldC, csC, C);
     return;
   }
-  if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p)) return;
+  if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p, L)) return;
   fp8GemmTN(np, np, np, alpha, b, ldA, (long long)csA, a, ldA, (long long)csA, p, ldC, (long long)csC, C);
 }
-inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
-  triContractTN(np, np, cs, np, cs, C, alpha, a, b, p, fp8);
+inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0) {
+  triContractTN(np, np, cs, np, cs, C, alpha, a, b, p, fp8, L);
 }
 inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p, cudaDataType ct = CUDA_R_8F_E4M3) {
   fp8GemmTN(np, np, np, alpha, b, ld, (long long)cs, a, ld, (long long)cs, p, ld, (long long)cs, C, ct);

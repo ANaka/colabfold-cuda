@@ -246,19 +246,24 @@ struct RBLay {
   static constexpr bool ZERO_Y = (YB == 2 && (D == 32 || D == 64));
   static constexpr bool MIXED_S2 = (MIXED && !RB && D == 64 && !K8);
   static constexpr int QSLOTS = ((MIXED && (BT == 22 || (!RB && D == 64))) || LONG_BIAS || KEEP_KV || ((RB || TQ >= 3) && !K8) || (D == 64 && R == 4 && (!K8 || NST >= 4))) ? 1 : 2;
+  // Nine tiles (513..528 tokens, E8) use two laps of four full slots and a dedicated fifth tail slot (H100A ebe663a8, OPUS a13cd97f).
+  // Rows 2 and 3 of a singleton use a second bank of five slots so every slot advances by a constant 2*KV_ROW stride.
+  static constexpr bool FIXED = MIXED && RB && K8 && NST == 4 && BT == 18 && LAST == 16;
+  static constexpr int SLOTS = NST + (FIXED ? 1 : 0);
   // Paired queries use two K/V rows and two bias planes. A singleton uses four rows and one plane (H100A 0a86c84).
   // For D=64 streaming MIXED (!RB), paired CTAs run 2Q x 2R (NST stages) and singleton CTAs run 1Q x 4R (3s 8-bit / 2s 16-bit).
-  static constexpr int MIXED_P = NST * 2 * KV_ROW + (RB ? BT * BIAS_B + (BT == 10 && !K8 ? 8192 : 0) : NST * 2 * BIAS_B);
-  static constexpr int MIXED_S = (RB ? NST : (MIXED_S2 ? 2 : 3)) * 4 * KV_ROW + (RB ? BT / 2 * BIAS_B : (MIXED_S2 ? 2 : 3) * BIAS_B);
+  static constexpr int MIXED_P = SLOTS * 2 * KV_ROW + (RB ? BT * BIAS_B + (BT == 10 && !K8 ? 8192 : 0) : NST * 2 * BIAS_B);
+  static constexpr int MIXED_S = (RB ? SLOTS : (MIXED_S2 ? 2 : 3)) * 4 * KV_ROW + (RB ? BT / 2 * BIAS_B : (MIXED_S2 ? 2 : 3) * BIAS_B);
   static constexpr int MIXED_RING = (MIXED_P > MIXED_S ? MIXED_P : MIXED_S);
-  static_assert(!MIXED || !RB || NST * 4 * KV_ROW + BT / 2 * BIAS_B <= MIXED_RING);
+  static_assert(!MIXED || !RB || SLOTS * 4 * KV_ROW + (BT / 2) * BIAS_B <= MIXED_RING);
+  static_assert(!FIXED || MIXED_S <= MIXED_P);
   static constexpr int O_ONES = MIXED ? MIXED_RING : NST * STG + (KEEP_KV ? BT * KV_ROW : 0);
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
   static constexpr int O_BIASR = O_YS + (ZERO_Y ? 0 : R * BQ * D * (HALF_Y ? (YB / 2) : YB));
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
-  static constexpr int BYTES = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8;
+  static constexpr int BYTES = O_BARS + (2 * SLOTS + 2 * QSLOTS + 2) * 8;
   // H100A ddd922a + OPUS 8d6a55f4: 4-stage mixed grids overlap PV with next bias load & mask; full producer WG (32 regs) gives 4 consumers 112 regs.
   static constexpr bool PIPE = MIXED && RB && NST == 4 && LAST < BK && (K8 || LAST == 16);
   // (five consumer groups, R=4 D=64, or PIPE: the loads a whole warpgroup, so setmaxnreg moves registers to the consumers)
@@ -282,12 +287,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   static_assert(!CL2 || (MIXED && RB), "flash90 CL2 requires MIXED RB");
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, TQ_OV, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, (int)sizeof(OT), TAIL_K>;
+  constexpr bool fixed = L::FIXED;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::O_BARS);
-  uint64_t* empty = full + NST;
-  uint64_t* qFull = empty + NST;
+  uint64_t* empty = full + L::SLOTS;
+  uint64_t* qFull = empty + L::SLOTS;
   uint64_t* qEmpty = qFull + QSLOTS;
   uint64_t* bBar = qEmpty + QSLOTS;
   uint64_t* bEmpty = bBar + 1;
@@ -303,7 +309,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   const bool paired = MIXED && (int)blockIdx.x < boundary;
   const int queryTiles = paired ? 2 : TQ;
   if (tid == 0) {
-    for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
+    for (int s = 0; s < L::SLOTS; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
     if constexpr (RB) { barInit(bBar, 1); if constexpr (SPLIT_TAIL) barInit(bEmpty, 4 * R); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -312,6 +318,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   {   // the ones operand (any layout: every element is 1)
     uint32_t* o = reinterpret_cast<uint32_t*>(smem + L::O_ONES);
     for (int i = tid; i < 512; i += L::THREADS) o[i] = 0x3C003C00u;
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   }
   __syncthreads();
   if constexpr (CL2) {
@@ -355,7 +362,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
                                  Q8 == K8 && GATED == K8 && !LONG_BIAS && !KEEP_KV)));
   const int rowCount = paired ? 2 : ((MIXED && !RB) ? R : RR);
   const int stageBytes = MIXED ? ((RB ? 0 : queryTiles * BIAS_B) + rowCount * KV_ROW) : STG;
-  const int biasOffset = MIXED ? NST * stageBytes : L::O_BIASR;
+  const int biasOffset = MIXED ? L::SLOTS * stageBytes : L::O_BIASR;
   const unsigned mId = (unsigned)blockIdx.x - (paired ? 0u : (unsigned)boundary);
   const unsigned mBlk = (unsigned)(paired ? pairedB : singleB);
   const unsigned mGroup = (MIXED && RB) ? (mId / mBlk) : 0u;
@@ -550,12 +557,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           }
         }
         if constexpr (QSLOTS == 2) issueQG(k + 1);
-#pragma unroll 1
-        for (int t = 0; t < tiles; ++t, ++u) {
-          const int s = (int)(u % PNST);
-          if (u >= (uint32_t)PNST) barWait(empty + s, ((u / PNST) - 1u) & 1u);
+        auto prodTile = [&](int t) {
+          const int s = fixed ? (t == 8 ? 4 : (t & 3)) : (int)(u % PNST);
+          if (fixed ? (k > 0 || (t >= 4 && t < 8)) : (u >= (uint32_t)PNST)) {
+            barWait(empty + s, (fixed ? (t == 8 ? (k - 1u) : (uint32_t)(t < 4)) : ((u / PNST) - 1u)) & 1u);
+          }
           const int sb = (MS > 0) ? PSTG : stageBytes;
-          const uint32_t st = su(smem) + s * sb;
+          const uint32_t st = su(smem) + s * (fixed ? 2 * KV_ROW : sb);
           barExpect(full + s, sb + (KEEP_KV && !k ? KV_ROW : 0));
           if constexpr (KEEP_KV) {
             if (!k) {
@@ -573,19 +581,27 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
 #pragma unroll
           for (int r = 0; r < (KEEP_KV ? 0 : PRR); ++r) {
             if constexpr (MS == 0 && MIXED) { if (r >= rowCount) continue; }
+            const int row = (fixed && r >= 2) ? (r - 2 + 2 * L::SLOTS) : r;
             if constexpr (MIXED && !K8 && TAIL_K == 16 && (BT == 14 || BT == 18)) {
               // H100A 04b3289e: one head's half K and V are adjacent 4 KiB panels in SMEM; load both via rank-4 TMA in idle mk8 slot.
               asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
                            "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
-                           :: "r"(st + KVO + r * KV_ROW), "l"(&p.mk8), "r"(su(full + s)),
+                           :: "r"(st + KVO + row * KV_ROW), "l"(&p.mk8), "r"(su(full + s)),
                               "r"(h * D), "r"(t * BK), "r"(1), "r"(row0 + r) : "memory");
             } else {
-              if constexpr (K8) tma3(st + KVO + r * KV_ROW, &p.mk8, full + s, 2 * Wd + h * D, t * BK, row0 + r);
-              else tma3(st + KVO + r * KV_ROW, &p.mq, full + s, Wd + h * D, t * BK, row0 + r);
-              tma3(st + KVO + r * KV_ROW + K_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+              if constexpr (K8) tma3(st + KVO + row * KV_ROW, &p.mk8, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+              else tma3(st + KVO + row * KV_ROW, &p.mq, full + s, Wd + h * D, t * BK, row0 + r);
+              tma3(st + KVO + row * KV_ROW + K_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
             }
           }
           if constexpr (QSLOTS == 1) { if (t == tIssueQ) issueQG(k + 1); }
+        };
+        if constexpr (fixed) {
+#pragma unroll
+          for (int t = 0; t < BT / 2; ++t, ++u) prodTile(t);
+        } else {
+#pragma unroll 1
+          for (int t = 0; t < tiles; ++t, ++u) prodTile(t);
         }
       }
       };
@@ -616,8 +632,12 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   constexpr int CRR = (MS == 1) ? 2 : ((MS == 2) ? R : RR);
   constexpr int CSTG = (MS > 0) ? (CQT * BIAS_B + CRR * KV_ROW) : STG;
   constexpr bool BROAD_KV = MIXED || LONG_BIAS || (D == 64 && ROW_HEADS);
-  const uint32_t kvOff = BROAD_KV ? __shfl_sync(~0u, (uint32_t)(((MS > 0) ? (wg % CRR) : (paired ? wg % 2 : wg % RR)) * KV_ROW), 0)
-                                  : (uint32_t)(((MS > 0) ? (wg % CRR) : (paired ? wg % 2 : wg % RR)) * KV_ROW);
+  const int bankRow = (wg & 1) + (!paired && wg >= 2 ? 2 * L::SLOTS : 0);
+  const uint32_t kvOff = fixed ? __shfl_sync(~0u, (uint32_t)(bankRow * KV_ROW), 0)
+                               : BROAD_KV ? __shfl_sync(~0u, (uint32_t)(((MS > 0) ? (wg % CRR) : (paired ? wg % 2 : wg % RR)) * KV_ROW), 0)
+                                          : (uint32_t)(((MS > 0) ? (wg % CRR) : (paired ? wg % 2 : wg % RR)) * KV_ROW);
+  const uint32_t v0Fixed = fixed ? (su(smem) + kvOff + K_B) : 0u;
+  const uint32_t startBaseFixed = fixed ? ((v0Fixed >> 4) + ((su(smem + L::O_ONES) - v0Fixed) << 12)) : 0u;
   uint32_t u = 0, k = 0;
   uint32_t bPhase = 0; (void)bPhase;
   int curCmb = -1; (void)curCmb;
@@ -790,9 +810,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     constexpr bool lateWait = RB && (MIXED || LONG_BIAS);
     auto attend = [&](int t, auto width) {
       constexpr int N = decltype(width)::value;
-      const int s = (int)(u % CNST);
-      if constexpr (!lateWait) barWait(full + s, (u / CNST) & 1u);
-      const uint32_t st = su(smem) + s * (MS > 0 ? CSTG : stageBytes);
+      const int s = fixed ? (t == 8 ? 4 : (t & 3)) : (int)(u % CNST);
+      if constexpr (!lateWait) barWait(full + s, (fixed ? (t == 8 ? k : (uint32_t)(t >> 2)) : (u / CNST)) & 1u);
+      const uint32_t st = su(smem) + s * (fixed ? 2 * KV_ROW : (MS > 0 ? CSTG : stageBytes));
       const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
       uint32_t S[N / 4];
       if (!shortQuery || warp == 0) {
@@ -812,20 +832,23 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
             }
           }
         }
+      } else {
+#pragma unroll
+        for (int j = 0; j < N / 4; ++j) { S[j] = 0u; }
       }
+      const uint32_t addr = fixed ? (su(smem) + kvOff + s * (2 * KV_ROW)) : (st + (RB ? 0 : CQT * BIAS_B) + kvOff);
       const uint32_t kS = KEEP_KV ? (su(smem) + NST * STG + t * KV_ROW)
-                                  : (BROAD_KV ? __shfl_sync(~0u, st + (RB ? 0 : CQT * BIAS_B) + kvOff, 0)
-                                              : (st + (RB ? 0 : CQT * BIAS_B) + kvOff));
-      const uint32_t vS = kS + K_B;
+                                  : ((BROAD_KV && !fixed) ? __shfl_sync(~0u, addr, 0) : addr);
+      const uint32_t vS = fixed ? (v0Fixed + (uint32_t)s * (2u * KV_ROW)) : (kS + K_B);
       // H100A ddd922a: overlap PV with next tile's bias ldmatrix & mask; drain PV and retire prev K/V before QK.
       if constexpr (overlap) {
         if (t > 0) {
           wgWait0();
           fenceF(o); fenceF(l);
-          if (lane == 0) barArrive(empty + (s ? s - 1 : CNST - 1));
+          if (lane == 0) barArrive(empty + (fixed ? ((t - 1) & 3) : (s ? s - 1 : CNST - 1)));
         }
       }
-      if constexpr (lateWait) barWait(full + s, (u / CNST) & 1u);
+      if constexpr (lateWait) barWait(full + s, (fixed ? (t == 8 ? k : (uint32_t)(t >> 2)) : (u / CNST)) & 1u);
       fenceR(S);
       wgFence();
       if constexpr (N == 16 && !K8) {
@@ -914,7 +937,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       // Joined P[V | 1] WGMMA (m64n24/40/72k16 via B leading-dim offset to O_ONES, H100A 731f257/162802f).
       // For FP8 (K8) and D==64, overlap 4-way SFU (ex2h2) with Tensor (mmaOL) using in-place S[4*kk+j] and 1 wgCommit.
       // For 16-bit D<=32 (!K8 && D<=32, R=4 96-reg budget), batch ex2h2 before mmaOL so ptxas stays at 0 spills.
-      const uint32_t start = (vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12);
+      const uint32_t start = fixed
+          ? (startBaseFixed + (uint32_t)s * ((2u * KV_ROW >> 4) - (2u * KV_ROW << 12)))
+          : ((vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12));
       auto issueOL = [&](int kk) {
         if constexpr (D == 64) {
           const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + (uint32_t)kk * (128u - (128u << 16)));

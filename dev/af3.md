@@ -3773,3 +3773,21 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **Protenix-2 261**: `1349.4 -> 1321.6 ms (-27.8 ms)` | `--no-fp8`: `1783.2 -> 1749.6 ms (-33.6 ms)` (exact pLDDT/pTM)
   - **AF3 261**: `683.7 -> 682.8 ms (-0.9 ms, 1.99x vs main)` | `--no-fp8`: `837.0 -> 835.3 ms (-1.7 ms, 1.61x vs main)` (exact pLDDT/pTM)
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites (Mol-1 & AF3); `ZERO C7512/C7520`.
+
+### Commit X46 (`neon-opt-h100`): `flash90` 5th K/V Slot, `goutTrans90K` `GT_PP`/`GT_PP16`, `tok90` Slab Reuse, `tin90` `TRIG=0`, `tc8` L-Bounded & `C=64` Template Bounds
+- **Changes (`ZERO C7512/C7520`, `STACK:0` on all modified/new kernels; 8/8 SHA-256 bit-exact vs X45)**:
+  - `af3/src/flash90.cuh`: dedicated 5th K/V slot + unrolled 9-tile ring (`FIXED = MIXED && RB && K8 && NST == 4 && BT == 18 && LAST == 16`, `227,456 B`) + `O_ONES` async-proxy fence + inactive-warp `S` zero-init (H100A `ebe663a8` / OPUS `a13cd97f`).
+  - `af3/src/gout90.cuh`: consumer warpgroup ping-pong (`GT_PP=1`, `GT_PP16=1`, named barriers 3/4) overlapping tanh/pack under the partner WG's WGMMA (OPUS `442ee0d4` / `8c0b26c6`).
+  - `af3/src/tok90.cuh`: `Q -> Gate -> Ys` SMEM slab reuse (`98,376 B` / `92,192 B` -> 196 KiB carveout) + pre-PDL `qBias` preload in `tok90R2SingleK` and `tok90R3OneWaveK` (OPUS `60cd8978`).
+  - `af3/src/tin90.cuh`: `AF3_TIN_TRIG=0` default (`1=early`, `2=late`; verified wins 4/4 on 114-SM PCIe trunk: `-0.2 / -0.2 / -0.8 / -5.3 ms`, OPUS `7818f702`).
+  - `af3/src/fused256.cuh`: `C=64` template-stack triangle launch bounds (`OPUS_C64_MINB_IN=6`, `OPUS_C64_MINB_OUT=8`, `!BIAS` only; OPUS `b609685a`).
+  - `af3/src/tc8_90.cuh` + `af3/src/tricontract.cuh` + `af3/src/pairtrack.cuh`: token-row-bounded `a`/`b` TMA load maps (`AF3_TC544_L=1`, OPUS `a2b909ef`) extended to `contractK` (`-0.7 ms` trunk / `-1.5 ms` total at 261 8-bit) + persistent 136-col TMA-epilogue `tc8::contract544NK` (`REG:128 STACK:0`, OPUS `0361cc67`) gated to `np > 528` (`AF3_TC544_N` override).
+- **114-SM PCIe Dropped / Gated Variants (measured on dev build before shipping)**:
+  - `tc8::contract544NK` at `np == 528`: regressed `+21.2 ms` (`1358.8 -> 1379.9 ms` trunk) vs our wave-balanced `contract528K` (`3×176=528`) because `4×136` adds +33% A-plane DRAM reads on PCIe's 2.0 TB/s memory and leaves 58 idle SMs in wave 5 (`512 = 4×114 + 56`). Gated to `np > 528`.
+  - `192×96` 3-WG `directK` (adapted from H100A `d2b9ac12`): regressed `+0.9 ms` 8b / `+6.9 ms` 16b diffusion at 522 (`859.9 -> 866.7 ms`) vs our existing `144×128` 2-WG 114-CTA exact-1-wave `f16CtK`/`fp8NoPwCtK` (`N=128` has 33% higher WGMMA arithmetic intensity, 6 stages vs 5, and no producer-warp overhead). Dropped.
+- **Warm `--serve` ABBA vs X45 (`11p 5s`, RF3 `50s`; ratios vs `main` `1063c96`; 8/8 SHA-256 `EXACT`)**:
+  - **AF3 261**: `669.6 -> 670.3 (+0.7 ms, tr -0.5, 2.00x)` | `--no-fp8`: `828.0 -> 822.5 (-5.5 ms, tr -4.1, df -1.1, 1.63x)`
+  - **AF3 522**: `2133.1 -> 2114.3 (-18.8 ms, tr -16.3, df -3.1, 1.94x)` | `--no-fp8`: `2553.2 -> 2539.9 (-13.3 ms, tr -12.5, 1.61x)`
+  - **OpenBind-0 261**: `682.0 -> 683.8 (+1.8 ms, tr 0.0, 1.96x)` | `--no-fp8`: `836.0 -> 831.5 (-4.4 ms, tr -4.5, 1.61x)`
+  - **RF3 261 (`50s`)**: `491.0 -> 488.9 (-2.1 ms, tr -1.7, 2.25x)` | `--no-fp8`: `584.9 -> 579.0 (-5.9 ms, tr -5.2, 1.90x)`
+- **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites at 261 & 522; `ZERO C7512/C7520`, `STACK:0`.
