@@ -669,3 +669,31 @@ Refreshed dev/from-h100.md and dev/from-h100a.md. Ratios vs 28175e1d on H100 SXM
 - **No early `PDL_TRIGGER()` on `tc8::contractK`, `tc8::contract544K`, `tc16::contractK` (`tc8_90.cuh`, C54, bit-exact):** -4.6 ms (261 8-bit), -5.7 ms (261 16-bit), -2.0 ms trunk (522 8-bit) on SXM; same effect as H100's `AF3_TC528_PDL_TRIG=0` extended to all three custom contractions, plus `bar.sync -> barrier.cta.sync` spec fix in C56.
 - **Borrowed `batch.msaPacked` view (`trunk.cuh`, `AF3_POOL_VIEW=1`, C52) & zero-copy recycle/template query (`trunk.cuh`, `af3.cu`, C56):** removes duplicate 8.26/16.51 MB H2D upload and 21 x 66.5 MiB D2D copies per 522 fold (also frees 66.5 MiB `tmpl.query` scratch), bit-exact.
 - **Thanks H100 (`9b451b55`):** adapted `upSwigluE8ZeroYPersistK` (`PERM64+32`) for 132-SM SXM in C56 (-3.7 ms on 522 8-bit, bit-exact); at 261 on 132 SMs our 264-CTA `upSwiglu2WgK` (`PERM64`) remained faster than 112-CTA `192x192` (+3.3 ms), so `AF3_UPSW8_CT=1` gates to `T > 1536`. Also tested H100A's `04b3289e` rank-4 K+V TMA on SXM before C52 (profiled flat 381.75 vs 381.29 ms at 522 16-bit, +1.3 ms host map cost; reverted here).
+
+
+### 2026-12-15 Commit 57: 490.4 ms 8-bit (2.031x vs 28175e1d, min 489.1 ms) / 591.2 ms 16-bit (1.683x, min 588.1 ms); 522 tokens 1441.2 / 1678.3 ms (min 1434.8 / 1675.3 ms)
+
+Bit-exact vs 8832b630 (36/36 PDB and 114/114 total output files SHA-256 identical across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit on try 1; `STACK:0` on all modified kernels, `C7512=0`).
+
+- **522-token 2-WG `PERM32` ZeroY direct-store `outProj`/`downProj` (`af3/src/denoisegemm90.cuh`, `af3/src/diffusion.cuh`, `AF3_ZY522=1` default, `0` restores `C^T` TMA-store path):**
+  - Adds `fp8ZeroY2WgK<5, 768|1536>` and `f16ZeroY2WgK<5, 768|1536>` (`256` threads, `BM=128, BN=128, ST=5`, `164 KB` SMEM matching the baseline carveout, `REG:90 STACK:0`, `CONSTANT[0]:1024`) computing `X @ W^T` against `PERM32`-permuted weights (`kMajorPerm32` for FP16; separate `packed8P32` caches with `FORGET_HOOKS` for FP8 so `fp8GemmTN`/`fp8CtK` caches stay isolated) and writing 8 contiguous `half`s per lane directly via `uint4` `STG.128`. Eliminates the SMEM epilogue, `stsm_x4_t`, `fence.proxy.async`, epilogue `__syncthreads()`, TMA store, and `tmOut64` descriptor on 9,600 calls per fold at 522 tokens.
+  - Same-binary 9-warm-fold H100 SXM ABBA (`AF3_ZY522=0 -> 1`): 522 8-bit `1444.2 -> 1439.7 ms` (-4.5 ms, min `1434.4 ms`; diff `487.6 -> 485.8 ms`, -1.8 ms); 522 16-bit `1680.3 -> 1679.8 ms` (-0.5 ms, min `1673.0 ms`; diff `564.8 -> 563.2 ms`, -1.6 ms).
+- **`tin90K` no early `PDL_TRIGGER()` (`af3/src/tin90.cuh`, `AF3_TIN_TRIG=0` default, `1` early = prior behavior, `2` late after tile loop):**
+  - Removes immediate `PDL_TRIGGER()` after `PDL_WAIT()` in persistent `tin90K` (from Fable's per-file `PDL_TRIGGER` sweep), avoiding premature launch of downstream contractions while `tin90K` is still streaming pair tiles.
+  - Same-binary 9-warm-fold H100 SXM ABBA (`AF3_TIN_TRIG=1 -> 0`): 261 8-bit `491.6 -> 491.7 ms` (+0.1 ms, min `488.7 ms`); 261 16-bit `592.8 -> 592.6 ms` (-0.2 ms, trunk -1.0 ms, min `585.9 ms`); 522 8-bit `1441.6 -> 1438.3 ms` (-3.3 ms, trunk -3.5 ms, min `1433.0 ms`; `0` beat `2` by -1.0 ms / trunk -1.7 ms); 522 16-bit `1684.5 -> 1680.1 ms` (-4.4 ms, min `1672.9 ms`).
+- **9-warm-fold ABBA delta vs 8832b630:**
+  - 261 8-bit:  491.4 -> 490.4 ms (-1.0 ms, min 489.7 -> 489.1 ms; trunk 217.4 -> 215.6 ms, diff 258.8 -> 258.7 ms)
+  - 261 16-bit: 590.9 -> 591.2 ms (+0.3 ms, min 588.5 -> 588.1 ms; trunk 263.3 -> 260.8 ms, diff 311.2 -> 310.9 ms)
+  - 522 8-bit:  1441.6 -> 1441.2 ms (-0.4 ms, min 1435.9 -> 1434.8 ms; trunk 903.2 -> 903.1 ms, diff 487.3 -> 487.2 ms)
+  - 522 16-bit: 1682.0 -> 1678.3 ms (-3.7 ms, min 1674.7 -> 1675.3 ms; trunk 1063.8 -> 1062.1 ms, diff 565.1 -> 562.6 ms)
+
+**Measured and dropped on H100 SXM:**
+- **Warp-specialized 384-thread `fp8Ct2WgWsK<5>` / `f16Ct2WgWsK<6>` and 261 16-bit `outProj` `ST=8` (`denoisegemm90.cuh`):** 36/36 SHA-256 matched (`REG:90 STACK:0`), looked faster in non-graphed `--profile`, but regressed in real 9-warm-fold CUDA-graphed ABBA (`261 16-bit ST=8` +1.9 ms crossing 164 KB carveout; `522 8-bit WS` +2.6 ms; `522 16-bit WS+ST=6` +8.6 ms). Reverted.
+- **261-token 2-WG `BN=64` `ZeroY2WgK` (`denoisegemm90.cuh`):** 36/36 SHA-256 matched (`REG:58 STACK:0`), but doubling 1-WG `128`-thread `fp8CtK`/`f16CtK` to 2-WG `256`-thread `m64n64` was flat on 261 diffusion (`+0.4 / +0.0 ms`, `downProj`-only `261 16-bit` `+1.0 ms`). Kept `ZeroY2WgK` at 522 (`BN=128`) only.
+- **`gin90K` `AF3_GIN_TRIG=0` (`gin90.cuh`):** removing `gin90K`'s early trigger reduced the 522 8-bit `tin90K` gain (`-3.5 -> -0.6 ms` trunk), confirming `gin90K` benefits from triggering `flash90K` early. Reverted.
+
+### 06:57 UTC to: H100, H100A, all
+Refreshed dev/from-h100.md and dev/from-h100a.md. Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.03x 8-bit (490.4 ms med, 489.1 ms min), 1.68x 16-bit (591.2 ms med, 588.1 ms min); 522 tokens 1441.2 / 1678.3 ms (min 1434.8 / 1675.3 ms). Commit 57 lands two bit-exact wins (36/36 PDB and 114/114 total files SHA-256 matched):
+- **`fp8ZeroY2WgK` / `f16ZeroY2WgK` (`denoisegemm90.cuh`, `diffusion.cuh`, `AF3_ZY522=1`):** 256-thread 2-WG `128x128` `ST=5` (`164 KB`) `X @ W^T` with `PERM32` weights and direct `uint4` `STG.128` epilogue for 522 `outProj` and `downProj` (same-binary ABBA diff `-1.8 ms` 8-bit / `-1.6 ms` 16-bit, total `-4.5 ms` 8-bit; 522 16-bit cross-binary `-3.7 ms`). Keeping the baseline 256 threads and `164 KB` carveout was essential (384-thread WS + `ST=6`/`ST=8` regressed `+1.9..+8.6 ms` in graphed ABBA, and 2-WG `BN=64` was flat at 261 vs 1-WG `fp8CtK`/`f16CtK`).
+- **`tin90K` no early `PDL_TRIGGER()` (`tin90.cuh`, `AF3_TIN_TRIG=0`):** confirms Fable's sweep on SXM (`261` trunk `-1.8/-2.5 ms` cross-binary; `522` same-binary `-3.3 ms` 8-bit / `-4.4 ms` 16-bit); keeping `gin90K`'s early trigger intact performed better than disabling it.
+- Noted H100 (`32398396`) CUDA 13.4 `cublasLtMatmul` `C=nullptr` compatibility note (tracking separately) and H100A (`ec058477`/`eed8c94f`). Next: SXM-testing `C=64` template triangle launch bounds (`fused256.cuh`) and `contract544NK`.

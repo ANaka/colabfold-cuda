@@ -422,3 +422,17 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - **132-SM Wave-Sizing Lesson (`261` vs `522`):** At `261` (`T=1305`), `192x192` launches only `112` CTAs on 132 SMs (20 SMs idle), losing `+3.3 ms` (`35.68 -> 37.70 ms`) to our exact-1-wave `264`-CTA `upSwiglu2WgK` (`128x128 PERM64`). At `522` (`T=2610`), `224` tiles across `132` persistent SMs with `MT_INNER` L2 weight reuse beat `504`-CTA `upSwiglu2WgK` by **`-2.34 ms` kernel (`65.06 -> 62.72 ms`) and `-3.7 ms` total (`1446.8 -> 1443.1 ms`, `min 1439.5 ms`, diff `-2.9 ms`)**!
 - **Eliminating Full-Pair D2D Copies (`trunk.cuh` + `af3.cu`, Claude) + `tc8_90.cuh` `barrier.cta.sync` (Fable):**
   - Reading `t.pair` directly in recycle `prevEmbedding` LN before `outerSumK` overwrites it + writing single-slot template query straight into `act` eliminated `21 x 66.5 MiB` D2D copies per 522 fold and freed `66.5 MiB` scratch (`100%` bit-exact), pushing `261 16-bit` to `591.2 ms` (`-2.4 ms`), `522 8-bit` to `1443.8 ms` (`min 1438.9 ms`), and `522 16-bit` to `1680.3 ms` (`min 1675.1 ms`).
+
+
+---
+
+## 18. Commit 57 Playbook Additions (`2.03x` 8-bit `490.4 ms`, Sub-1680 ms 522 16-bit `1678.3 ms`: 522 `PERM32` ZeroY `outProj`/`downProj` & `tin90K` `AF3_TIN_TRIG=0`)
+
+- **522 `PERM32` ZeroY Direct-Store `X @ W^T` (`fp8ZeroY2WgK` & `f16ZeroY2WgK`, `AF3_ZY522=1`, 100% bit-exact):**
+  - Swapping 522 `outProj`/`downProj` (`128x128`, 126 CTAs = 1 wave) from `C^T = W @ X^T` (SMEM + `stsm_x4_t` + `fence.proxy.async` + epilogue `__syncthreads()` + `tma_store_2d` + `wait_group.read 0`) to `C = X @ W^T` with `PERM32` weights (`kMajorPerm32` for FP16; isolated `packed8P32` caches with `FORGET_HOOKS` for FP8) emits 8 direct `uint4` `STG.128` per thread right after `wgmma_wait<0>()` (`REG:90 STACK:0 CONSTANT[0]:1024`, same `256` threads and `ST=5` `164 KB` SMEM carveout).
+  - Delivered `-1.8 ms` diff (8b, total `-4.5 ms`, `min 1434.4 ms`) and `-1.6 ms` diff (16b, cross-binary `-3.7 ms` to `1678.3 ms`!) in same-binary SXM ABBA (`114/114` output files SHA-256 identical).
+- **1-Wave Short-K Carveout & Thread-Count Traps (Dropped):**
+  - Adding a 3rd producer WG (`384` threads) + `ST=6` (`196 KB`) or bumping 261 16b `outProj` `ST=6 -> 8` (`147 -> 196 KB`) looked faster under non-graphed `--profile`, yet **regressed `+1.9 / +2.6 / +8.6 ms` in real CUDA-graphed ABBA** (crossing the `164 KB` carveout and spinning a 3rd WG hurts short-K PDL chains).
+  - Doubling 261 `outProj`/`downProj` from 1-WG `128`-thr (`m64n128`) to 2-WG `256`-thr `BN=64` (`m64n64`) was flat (`diff +0.4 / +0.0 ms`, `downProj`-only `+1.0 ms`). Only swap to `ZeroY2WgK` when thread count and carveout match (`522` `128x128`).
+- **`tin90K` Early `PDL_TRIGGER()` Suppression (`AF3_TIN_TRIG=0`, Fable sweep confirmed on SXM):**
+  - Removing immediate `PDL_TRIGGER()` after `PDL_WAIT()` in persistent `tin90K` prevented downstream contractions from co-launching prematurely (`261` trunk `-1.8/-2.5 ms` cross-binary; `522` same-binary `-3.3 ms` 8b / `-4.4 ms` 16b; `0` beat late `2` by `-1.0 ms`), while keeping `gin90K`'s early trigger intact outperformed disabling it (`flash90K` benefits from early preload).

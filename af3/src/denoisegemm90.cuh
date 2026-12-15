@@ -31,6 +31,13 @@ struct F16N256P {
   int M, N, K, mTiles;
 };
 
+struct ZeroYP {
+  CUtensorMap tmX, tmW;
+  half* out;
+  int M, N, K;
+  float alpha;
+};
+
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t c) {
@@ -844,6 +851,201 @@ f16CtK(const __grid_constant__ CtP p) {
 #endif
 }
 
+// 2-WG FP8 X @ W^T (BM=128, BN=128, BK=128, ST=5, 164 KB SMEM, 256 thr) with PERM32 weights -> ZeroY direct uint4 STG.128.
+// Eliminates SMEM epilogue, stsm_x4_t, fence.proxy.async, epilogue __syncthreads(), TMA store, and tmOut64 descriptor at 522.
+template <int ST, int KFIX = 0>
+__global__ void __launch_bounds__(256, 1)
+fp8ZeroY2WgK(const __grid_constant__ ZeroYP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 128, BN = 128, BK = 128, AB = BM * BK, BB = BN * BK, SB = AB + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int n0 = (int)blockIdx.x * BN, m0 = (int)blockIdx.y * BM;
+  const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
+    fence_barrier_init();
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, bars + s, s * BK, n0);
+      }
+    }
+  }
+  PDL_WAIT();
+  PDL_TRIGGER();
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0);
+    }
+  }
+  __syncthreads();
+
+  const uint64_t dA0 = desc_sw128(smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK));
+  const uint64_t dB0 = desc_sw128(smem_u32(sB));
+  float acc[64];
+  auto mma4 = [&](auto sdTag, uint64_t dA, uint64_t dB) {
+    constexpr int SD = decltype(sdTag)::value;
+    wgmma_fence();
+    wgmma_fp8_n128<SD>(acc, dA,        dB);
+    wgmma_fp8_n128<1> (acc, dA + 2ull, dB + 2ull);
+    wgmma_fp8_n128<1> (acc, dA + 4ull, dB + 4ull);
+    wgmma_fp8_n128<1> (acc, dA + 6ull, dB + 6ull);
+    wgmma_commit();
+  };
+  mbar_wait(bars + 0, 0);
+  mma4(std::integral_constant<int, 0>{}, dA0, dB0);
+  auto stepCh = [&](int ch) {
+    const int cur = ch % ST, oldCh = ch - 1, nxtCh = oldCh + ST;
+    mbar_wait(bars + cur, (ch / ST) & 1);
+    mma4(std::integral_constant<int, 1>{},
+         dA0 + (uint64_t)(cur * (AB >> 4)),
+         dB0 + (uint64_t)(cur * (BB >> 4)));
+    if (nxtCh < nch) {
+      wgmma_wait<1>();
+      __syncthreads();
+      if (tid == 0) {
+        const int rs = oldCh % ST;
+        mbar_expect(bars + rs, SB);
+        tma_load_2d(sB + rs * BB, &p.tmW, bars + rs, nxtCh * BK, n0);
+        tma_load_2d(sA + rs * AB, &p.tmX, bars + rs, nxtCh * BK, m0);
+      }
+    }
+  };
+  if constexpr (KFIX == 768) {
+#pragma unroll
+    for (int ch = 1; ch < 6; ++ch) stepCh(ch);
+  } else if constexpr (KFIX > 0) {
+#pragma unroll 4
+    for (int ch = 1; ch < (KFIX >> 7); ++ch) stepCh(ch);
+  } else {
+    for (int ch = 1; ch < nch; ++ch) stepCh(ch);
+  }
+  wgmma_wait<0>();
+
+  const float alpha = p.alpha;
+  const int g = lane >> 2, tig = lane & 3;
+  const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+  for (int gg = 0; gg < 4; ++gg) {
+    const int b = gg * 16;
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int row = side ? r1 : r0, o = side ? 2 : 0;
+      if (row < p.M) {
+        const uint32_t w0 = pack_h2(acc[b+o+0]  * alpha, acc[b+o+1]  * alpha);
+        const uint32_t w1 = pack_h2(acc[b+o+4]  * alpha, acc[b+o+5]  * alpha);
+        const uint32_t w2 = pack_h2(acc[b+o+8]  * alpha, acc[b+o+9]  * alpha);
+        const uint32_t w3 = pack_h2(acc[b+o+12] * alpha, acc[b+o+13] * alpha);
+        *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = make_uint4(w0, w1, w2, w3);
+      }
+    }
+  }
+#endif
+}
+
+// 2-WG FP16 X @ W^T (BM=128, BN=128, BK=64, ST=5, 164 KB SMEM, 256 thr) with PERM32 weights -> ZeroY direct uint4 STG.128.
+template <int ST, int KFIX = 0>
+__global__ void __launch_bounds__(256, 1)
+f16ZeroY2WgK(const __grid_constant__ ZeroYP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 128, BN = 128, BK = 64, AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int n0 = (int)blockIdx.x * BN, m0 = (int)blockIdx.y * BM;
+  const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
+    fence_barrier_init();
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, bars + s, s * BK, n0);
+      }
+    }
+  }
+  PDL_WAIT();
+  PDL_TRIGGER();
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0);
+    }
+  }
+  __syncthreads();
+
+  const uint64_t dA0 = desc_sw128(smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK * 2));
+  const uint64_t dB0 = desc_sw128(smem_u32(sB));
+  float acc[64];
+  auto mma4 = [&](auto sdTag, uint64_t dA, uint64_t dB) {
+    constexpr int SD = decltype(sdTag)::value;
+    wgmma_fence();
+    wgmma_f16_n128<SD>(acc, dA,        dB);
+    wgmma_f16_n128<1> (acc, dA + 2ull, dB + 2ull);
+    wgmma_f16_n128<1> (acc, dA + 4ull, dB + 4ull);
+    wgmma_f16_n128<1> (acc, dA + 6ull, dB + 6ull);
+    wgmma_commit();
+  };
+  mbar_wait(bars + 0, 0);
+  mma4(std::integral_constant<int, 0>{}, dA0, dB0);
+  auto stepCh = [&](int ch) {
+    const int cur = ch % ST, oldCh = ch - 1, nxtCh = oldCh + ST;
+    mbar_wait(bars + cur, (ch / ST) & 1);
+    mma4(std::integral_constant<int, 1>{},
+         dA0 + (uint64_t)(cur * (AB >> 4)),
+         dB0 + (uint64_t)(cur * (BB >> 4)));
+    if (nxtCh < nch) {
+      wgmma_wait<1>();
+      __syncthreads();
+      if (tid == 0) {
+        const int rs = oldCh % ST;
+        mbar_expect(bars + rs, SB);
+        tma_load_2d(sB + rs * BB, &p.tmW, bars + rs, nxtCh * BK, n0);
+        tma_load_2d(sA + rs * AB, &p.tmX, bars + rs, nxtCh * BK, m0);
+      }
+    }
+  };
+  if constexpr (KFIX > 0) {
+#pragma unroll 4
+    for (int ch = 1; ch < (KFIX >> 6); ++ch) stepCh(ch);
+  } else {
+    for (int ch = 1; ch < nch; ++ch) stepCh(ch);
+  }
+  wgmma_wait<0>();
+
+  const int g = lane >> 2, tig = lane & 3;
+  const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+  for (int gg = 0; gg < 4; ++gg) {
+    const int b = gg * 16;
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int row = side ? r1 : r0, o = side ? 2 : 0;
+      if (row < p.M) {
+        const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
+        const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
+        const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
+        const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
+        *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = make_uint4(w0, w1, w2, w3);
+      }
+    }
+  }
+#endif
+}
+
 // Wide-N 2-WG FP16 C = X @ W^T (BM=128, BN=256, BK=64, ST=4, CTA_SM=1, 192 KB SMEM) with PDL weight preload,
 // early PDL_TRIGGER() for downstream attention, and ZeroY direct STG.128 epilogue (zero-shuffle when PERM32=true).
 template <int ST, int KFIX = 0, bool PERM32 = false>
@@ -1317,6 +1519,71 @@ inline bool useBm128() {
 inline bool use522Ct(int M) {
   static const bool on = !(getenv("AF3_522_CT") && !atoi(getenv("AF3_522_CT")));
   return on && M > 1536 && ((M + 127) / 128) * 6 <= smCount();
+}
+
+template <int ST, int KFIX = 0>
+inline void launchFp8ZeroY2Wg(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, int N, int K, float alpha) {
+  constexpr int BM = 128, BN = 128, BK = 128;
+  constexpr int smem = ST * (BM + BN) * BK + 128;
+  static LF_TLS bool attrSet = false;
+  if (!attrSet) {
+    CK(cudaFuncSetAttribute(fp8ZeroY2WgK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    attrSet = true;
+  }
+  ZeroYP p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, BM);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN);
+  p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alpha;
+  dim3 gr((unsigned)(N / BN), (unsigned)((M + BM - 1) / BM));
+  static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
+  if (pdl8) pdlLaunch(fp8ZeroY2WgK<ST, KFIX>, gr, dim3(256), smem, p);
+  else fp8ZeroY2WgK<ST, KFIX><<<gr, 256, smem, STREAM>>>(p);
+}
+
+template <int ST, int KFIX = 0>
+inline void launchF16ZeroY2Wg(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K) {
+  constexpr int BM = 128, BN = 128, BK = 64;
+  constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
+  static LF_TLS bool attrSet = false;
+  if (!attrSet) {
+    CK(cudaFuncSetAttribute(f16ZeroY2WgK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    attrSet = true;
+  }
+  ZeroYP p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, BN);
+  p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = 1.f;
+  dim3 gr((unsigned)(N / BN), (unsigned)((M + BM - 1) / BM));
+  pdlLaunch(f16ZeroY2WgK<ST, KFIX>, gr, dim3(256), smem, p);
+}
+
+inline bool zy522On() {
+  static const bool on = !(getenv("AF3_ZY522") && !atoi(getenv("AF3_ZY522")));
+  return on && perm32On();
+}
+inline bool useFp8OutZy(int M, int K, int N, const half* out) {
+  return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && (((uintptr_t)out & 15) == 0) && use522Ct(M) && zy522On();
+}
+inline void runFp8OutZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha) {
+  launchFp8ZeroY2Wg<5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+}
+inline bool useFp8DownZy(int M, int K, int N, const half* out) {
+  return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && (((uintptr_t)out & 15) == 0) && use522Ct(M) && zy522On();
+}
+inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha) {
+  launchFp8ZeroY2Wg<5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+}
+inline bool useF16OutZy(int M, int K, int N, const half* out) {
+  return (stageMask() & 8) && K == 768 && N == 768 && (((uintptr_t)out & 15) == 0) && use522Ct(M) && zy522On();
+}
+inline void runF16OutZy(const half* x, const half* wPerm32, half* out, int M) {
+  launchF16ZeroY2Wg<5, 768>(x, wPerm32, out, M, 768, 768);
+}
+inline bool useF16DownZy(int M, int K, int N, const half* out) {
+  return K == 1536 && N == 768 && (((uintptr_t)out & 15) == 0) && use522Ct(M) && zy522On();
+}
+inline void runF16DownZy(const half* x, const half* wPerm32, half* out, int M) {
+  launchF16ZeroY2Wg<5, 1536>(x, wPerm32, out, M, 768, 1536);
 }
 
 // --- Stage 1: FP8 outProj (M x 768 @ 768 x 768^T -> f16[M, 768]) ---

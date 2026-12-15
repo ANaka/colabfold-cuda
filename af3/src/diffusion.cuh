@@ -2015,24 +2015,41 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool attLnDone = false;
     if (grows && o8) {
       if constexpr (std::is_same_v<T, half>) {
-        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
-        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-        (void)hook;
         const half* wo = Wh(B + ".Transition2");
-        auto& w8 = packed8[wo];
-        if (!w8.first) {                                   // [C (n)][Wd (k)] e4m3 at a power of two
-          const half* km = ptc::kMajor(wo, Wd, C);
-          const size_t e = (size_t)Wd * C;
-          const float mx = tri90::absMaxH(km, e);
-          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-          w8.first = tri90_wpool8(e);
-          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+        if (dgemm90::useFp8OutZy((int)grows, Wd, C, att)) {
+          static std::map<const half*, std::pair<uint8_t*, float>> packed8P32;
+          static const bool hookP32 = (FORGET_HOOKS.push_back([] { packed8P32.clear(); }), true);
+          (void)hookP32;
+          auto& w8 = packed8P32[wo];
+          if (!w8.first) {
+            const half* km = dgemm90::kMajorPerm32(wo, Wd, C);
+            const size_t e = (size_t)Wd * C;
+            const float mx = tri90::absMaxH(km, e);
+            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            w8.first = tri90_wpool8(e);
+            tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+          }
+          const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
+          dgemm90::runFp8OutZy(o8, w8.first, att, (int)grows, outAlpha);
+        } else {
+          static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+          static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+          (void)hook;
+          auto& w8 = packed8[wo];
+          if (!w8.first) {                                   // [C (n)][Wd (k)] e4m3 at a power of two
+            const half* km = ptc::kMajor(wo, Wd, C);
+            const size_t e = (size_t)Wd * C;
+            const float mx = tri90::absMaxH(km, e);
+            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            w8.first = tri90_wpool8(e);
+            tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+          }
+          const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
+          if (dgemm90::useFp8Out((int)grows, Wd, C))
+            dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha);
+          else
+            fp8GemmTN(C, (int)grows, Wd, outAlpha, w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
         }
-        const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
-        if (dgemm90::useFp8Out((int)grows, Wd, C))
-          dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha);
-        else
-          fp8GemmTN(C, (int)grows, Wd, outAlpha, w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
       }
     } else if (grows) {
       bool oDone = false;
@@ -2041,6 +2058,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           ctln90::run(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), krows, Wd, at(act, C), at(z, ldr), ldr,
                       at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), n);
           oDone = attLnDone = true;
+        }
+        if (!oDone && !tok && !ADA_RAW && dgemm90::useF16OutZy((int)grows, Wd, C, at(att, C))) {
+          dgemm90::runF16OutZy(at(o, Wd), dgemm90::kMajorPerm32(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows);
+          oDone = true;
         }
         if (!oDone && !tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
           dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows);
@@ -2128,29 +2149,46 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         static const bool on = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
         if (on && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
-          static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
-          static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-          (void)hook;
-          const half* w2 = Wh(B + ".ffwTransition2");
-          auto& w8 = packed8[w2];
-          if (!w8.first) {                                   // [C (n)][I (k)] e4m3 at a power of two
-            const half* km = ptc::kMajor(w2, I, C);
-            const size_t e = (size_t)I * C;
-            const float mx = tri90::absMaxH(km, e);
-            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-            w8.first = tri90_wpool8(e);
-            tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-          }
           if (!upSw90Done) {
             SWIGLU_E8 = downScale;
             swiglu<T>(wide, gated, krows, I, up);
             SWIGLU_E8 = 0.f;
           }
-          const float downAlpha = 1.f / (downScale * w8.second);
-          if (dgemm90::useFp8Down((int)grows, I, C))
-            dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
-          else
-            fp8GemmTN(C, (int)grows, I, downAlpha, w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
+          const half* w2 = Wh(B + ".ffwTransition2");
+          if (dgemm90::useFp8DownZy((int)grows, I, C, proj)) {
+            static std::map<const half*, std::pair<uint8_t*, float>> packed8P32;
+            static const bool hookP32 = (FORGET_HOOKS.push_back([] { packed8P32.clear(); }), true);
+            (void)hookP32;
+            auto& w8 = packed8P32[w2];
+            if (!w8.first) {
+              const half* km = dgemm90::kMajorPerm32(w2, I, C);
+              const size_t e = (size_t)I * C;
+              const float mx = tri90::absMaxH(km, e);
+              w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+              w8.first = tri90_wpool8(e);
+              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+            }
+            const float downAlpha = 1.f / (downScale * w8.second);
+            dgemm90::runFp8DownZy(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+          } else {
+            static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+            static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+            (void)hook;
+            auto& w8 = packed8[w2];
+            if (!w8.first) {                                   // [C (n)][I (k)] e4m3 at a power of two
+              const half* km = ptc::kMajor(w2, I, C);
+              const size_t e = (size_t)I * C;
+              const float mx = tri90::absMaxH(km, e);
+              w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+              w8.first = tri90_wpool8(e);
+              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+            }
+            const float downAlpha = 1.f / (downScale * w8.second);
+            if (dgemm90::useFp8Down((int)grows, I, C))
+              dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+            else
+              fp8GemmTN(C, (int)grows, I, downAlpha, w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
+          }
           down8 = true;
         }
       }
@@ -2172,6 +2210,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           // (opus-55-opt-h100) the down projection on the hand f16 kernel: 128-row tiles (11 x 12 = 132 CTAs on 132 SMs),
           // or 152-row tiles (9 x 12 = 108 CTAs on 114 SMs). AF3_DOWN152=0: cuBLAS
           static const int down152 = getenv("AF3_DOWN152") ? atoi(getenv("AF3_DOWN152")) : 6;
+          if (!dDone && down152 && hopperKernels() && dgemm90::useF16DownZy((int)grows, I, C, at(proj, C))) {
+            dgemm90::runF16DownZy(at(gated, I), dgemm90::kMajorPerm32(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows);
+            dDone = true;
+          }
           if (!dDone && down152 && hopperKernels() && grows > 1024 && grows <= 1408 && C == 768 && I % 64 == 0) {
             if (dgemm90::useBm128()) {
               static const int downSt = getenv("AF3_DOWN_ST") ? atoi(getenv("AF3_DOWN_ST")) : 8;

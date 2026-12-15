@@ -51,7 +51,7 @@ struct Params {
   // this kernel's own normalised rows: the zero-sum fold's (z + 1/4) fragments against the lnh weight folded the same way, lnhPacked.
   // The three-warpgroup folded forms only; null: none)
   const uint4* lnhW = nullptr; float* lnhOut = nullptr; long long lnhStride = 0;
-
+  int pdlTrig = 0;
 };
 
 #if LF_GIN90
@@ -112,7 +112,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   }
   __syncthreads();
   PDL_WAIT();
-  PDL_TRIGGER();
+  if (p.pdlTrig == 1) PDL_TRIGGER();
   if constexpr (EDGE && !P16) {
     // At Lp=288, the contraction reads 16 more columns than the short
     // tiles write. Scratch may be shared between captured passes.
@@ -569,6 +569,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   if constexpr (EDGE) nFull = first < body ? (body - first + stride - 1) / stride : 0;
   for (int k = 0; k < nFull; ++k) step(k, false);
   if constexpr (EDGE) if (nFull < nIter) step(nFull, true);
+  if (p.pdlTrig == 2) PDL_TRIGGER();
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
@@ -781,6 +782,8 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   }
   static const bool pk = !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK")));
   p.pk = pk;
+  static const int trig = getenv("AF3_TIN_TRIG") ? atoi(getenv("AF3_TIN_TRIG")) : 0;
+  p.pdlTrig = trig;
   if (tin3) {
     constexpr int SM3 = Lay<false, 2, false, 3>::SMEM;
     static const bool tinEdge16 = !(getenv("AF3_TIN16_EDGE") && !atoi(getenv("AF3_TIN16_EDGE")));
@@ -851,6 +854,8 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   constexpr bool tinFoldEnv = false;
 #endif
   const bool tin3 = !t2 && tin3env && !packedW;
+  static const int trig = getenv("AF3_TIN_TRIG") ? atoi(getenv("AF3_TIN_TRIG")) : 0;
+  p.pdlTrig = trig;
   const bool tinSwz = tin3 && tinSwzEnv;
   const bool tinFold = tin3 && tinFoldEnv && !bias;
   const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE;
