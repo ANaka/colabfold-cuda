@@ -953,13 +953,15 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   const unsigned sample = (unsigned)blockIdx.x, ss = (unsigned)blockIdx.y, subu = (unsigned)subsets;
   const int s = (int)(sample * subu + ss);
   int kIdx[KEYS / 16];
+  bool ok[KEYS / 16];
 #pragma unroll
   for (int i = 0; i < KEYS / 16; ++i) {
     const int key = i * 16 + (threadIdx.x >> 2);
     const unsigned gk = ss * KEYS + (unsigned)key;
     const int idx = __ldg(q2kIdx + gk);
     const float mask = __ldg(q2kMask + gk);
-    kIdx[i] = (mask != 0.f) ? idx : -1;
+    ok[i] = (mask != 0.f && idx >= 0);
+    kIdx[i] = ok[i] ? idx : 0;
   }
   const uint2* pl2 = reinterpret_cast<const uint2*>(pairLogitsH) + (((size_t)ss * heads + h) * 32 + warp * 16) * 32 + lane;
   uint2 b2 = __ldca(pl2);
@@ -967,11 +969,12 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   PDL_TRIGGER();
   const int Wd = heads * D, W2 = 2 * Wd, c = (threadIdx.x & 3) * 8;
   const size_t sampOff = (size_t)sample * q1;
+  const half* kvBase = kvAtomAll + sampOff * (unsigned)W2 + h * D + c;
 #pragma unroll
   for (int i = 0; i < HALF_K / 16; ++i) {
     const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ (((key >> 1) & 3) * 8);
-    const bool live = kIdx[i] >= 0;
-    const half* src = kvAtomAll + (live ? (size_t)kIdx[i] + sampOff : 0) * W2 + h * D + c;
+    const bool live = ok[i];
+    const half* src = kvBase + (size_t)(unsigned)kIdx[i] * (unsigned)W2;
     cpAsync16(Ks + key * LD + cs, src, live);
     cpAsync16(Vs + key * LD + cs, src + Wd, live);
   }
@@ -979,8 +982,8 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
 #pragma unroll
   for (int i = HALF_K / 16; i < KEYS / 16; ++i) {
     const int key = i * 16 + (threadIdx.x >> 2), cs = c ^ (((key >> 1) & 3) * 8);
-    const bool live = kIdx[i] >= 0;
-    const half* src = kvAtomAll + (live ? (size_t)kIdx[i] + sampOff : 0) * W2 + h * D + c;
+    const bool live = ok[i];
+    const half* src = kvBase + (size_t)(unsigned)kIdx[i] * (unsigned)W2;
     cpAsync16(Ks + key * LD + cs, src, live);
     cpAsync16(Vs + key * LD + cs, src + Wd, live);
   }

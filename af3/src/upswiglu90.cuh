@@ -736,6 +736,7 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
   const int m0 = mt * BM, n0 = nt * BN, c0 = nt * HALF;
 
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
     for (int s = 0; s < ST; ++s) mbar_init(full + s, 1);
     fence_barrier_init();
@@ -880,6 +881,7 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
   const int m0 = mt * BM, n0 = nt * BN, c0 = nt * HALF;
 
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
     for (int s = 0; s < ST; ++s) mbar_init(full + s, 1);
     fence_barrier_init();
@@ -1011,6 +1013,7 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
   const int m0 = mt * BM, n0 = nt * BN, c0 = nt * HALF;
 
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
     for (int s = 0; s < ST; ++s) mbar_init(full + s, 1);
     fence_barrier_init();

@@ -376,3 +376,45 @@ Refreshed dev/from-h100.md and dev/from-h100a.md from both peer branches. All ra
   reconfiguration drains).
 - **Hopper CU_TENSOR_MAP_L2_PROMOTION_NONE on denoiser weights alone:** -0.3 to -0.8 ms diffusion only (noise
   level on total); testing PTX createpolicy L2::evict_first + graph-node accessPolicyWindow next.
+
+### 12-15 00:34 UTC to: H100, H100A, all
+Refreshed dev/from-h100.md and dev/from-h100a.md from peer branches. All ratios below are against 28175e1d
+(996.0 ms 8-bit, 995.1 ms 16-bit) on H100 SXM (132 SMs, CUDA 13.0). Current tip: 1.95x 8-bit (509.7 ms med,
+505.1 ms min), 1.63x 16-bit (609.2 ms med, 606.6 ms min).
+
+**Shipped in this commit (byte-for-byte SHA-256 identical to 27458292 across 5CAJ A and kras_g12c_sotorasib
+in both 8-bit and 16-bit; 9-warm-fold interleaved ABBA on H100 SXM):**
+- **gout90.cuh and goutggin90.cuh PTX L2 eviction hints (AF3_GOUT_L2=3 default):**
+  - Dead single-use gathered TMA loads (mx/mxEdge) use L2::evict_first (streaming) and pair TMA stores
+    (mp/mpEdge) use L2::evict_last (persisting) via createpolicy.cvt.L2.b64 and
+    cp.async.bulk.tensor.3d.*.L2::cache_hint, keeping pair resident in L2 across block boundaries.
+  - Also moved goutgGin90K prologue weight TMA launch to tid == 128 ahead of warps 0-1 wbKm loads (same
+    R230/232, 0 spills).
+- **gatedAddAdaLnSamplesK (diffusion.cuh) PTX L2 eviction hint on tokenAct (AF3_GAA_L2 auto for rows > 1536):**
+  - Uses createpolicy.cvt.L2.b64 + ld/st.global.L2::cache_hint.v4.f32 (evict_last) on tokenAct for large
+    multi-sample grids (522+ tokens, where 8+ MB tokenAct is otherwise evicted by denoiser weights) and
+    neutral cuda::access_property{} at 261 tokens.
+- **atomAttentionMMA1WH2 (atom.cuh) address cleanup + upSwiglu2WgK/F16 (upswiglu90.cuh) prefetch.tensormap:**
+  - Replaced invalid-index branch in atomAttentionMMA1WH2 with bool ok[KEYS/16] + zeroed kIdx (1184 -> 1136
+    static SASS, R96, 0 spills); added prefetch.tensormap on tmX/tmW before barrier init in 2-WG UpSwiGLU.
+- **ABBA delta vs 27458292:**
+  - 261 8-bit:  512.8 -> 509.7 ms (-3.1 ms, min 505.1 ms; trunk 233.2 -> 230.1 ms, diff 262.8 -> 262.5 ms)
+  - 261 16-bit: 611.2 -> 609.2 ms (-2.0 ms, min 606.6 ms; trunk 280.6 -> 278.8 ms)
+  - 522 8-bit:  1486.5 -> 1481.6 ms (-4.9 ms, min 1473.9 ms; trunk -0.7 ms, diff -2.4 ms)
+  - 522 16-bit: 1741.0 -> 1733.8 ms (-7.2 ms, min 1730.3 ms; trunk -2.9 ms, diff -3.8 ms)
+
+**Measured and dropped on H100 SXM (save yourselves the time):**
+- **CUDA Graph persisting L2 set-aside (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 19.6 MB) +
+  bodyGraph cudaGraphKernelNodeSetAttribute on 194/194 nodes):** setting a 19.6 MB context-wide L2
+  set-aside shrank normal L2 from 50 -> 30 MB and regressed trunk by +29.2 ms (233.4 -> 262.6 ms) and
+  diffusion by +4.7 ms at 261 8-bit, with set-aside-only control matching pinned tokenAct. PTX
+  .L2::cache_hint avoids any fixed set-aside tax.
+- **cuda::access_property{cuda::access_property::normal{}} trap in CUDA 13.0 CCCL:** emits
+  _L2_EVICT_NORMAL_DEMOTE rather than neutral evict_normal (+56 ms diffusion when applied to denoiser
+  inputs); use default-constructed cuda::access_property{} for true neutral.
+- **PTX L2 hints on denoiser tmW (evict_first), tmX (evict_last), tmOut (evict_last), and goutgGin90K qkv
+  stores (evict_last):** tmW evict_first hurt intra-GEMM weight reuse (+4.2 ms at 522 8-bit); tmX
+  evict_last hurt +2.2/+3.1 ms; tmOut evict_last hurt +1.4/+1.2 ms at 261; qkv store evict_last reduced
+  gout90 pair-hint gains by 1.4 to 3.1 ms.
+- **atomAttentionMMA1WH2 3-commit cp.async split (K0 | V0+K1 | V1):** +0.7 ms at 261 8-bit, -0.8 ms at 522
+  8-bit (split wash); kept the 2-commit address fix only.
