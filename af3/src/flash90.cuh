@@ -343,8 +343,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
   const int Wd = (MIXED ? 4 : p.heads) * D;
   const int queries = TAIL_K == 16 ? BT / 2 : QT;
   const bool g132 = gridDim.x == 132;
-  const int pairedB = g132 ? (queries == 5 ? 13 : queries == 7 ? 9 : 7) : (queries == 5 ? 11 : queries == 7 ? 8 : 6);
-  const int singleB = g132 ? (queries == 5 ? 7 : queries == 7 ? 6 : 5) : (queries == 5 ? 6 : 4);
+  // (gemini, GH200-confirmed by Fable: at queries == 5 on 132 SMs, 12/9 (96 paired + 36 singleton CTAs) balances
+  // singleton critical path 88.8K -> 77.1K cycles (83.9% -> 92.9% SM balance) vs 13/7; -1.5 ms 8b / -4.3 ms 16b SXM)
+  const int pairedB = g132 ? (queries == 5 ? 12 : queries == 7 ? 9 : 7) : (queries == 5 ? 11 : queries == 7 ? 8 : 6);
+  const int singleB = g132 ? (queries == 5 ? 9 : queries == 7 ? 6 : 5) : (queries == 5 ? 6 : 4);
   const int boundary = (queries >> 1) * 4 * pairedB;
   const bool paired = MIXED && (int)blockIdx.x < boundary;
   const int queryTiles = paired ? 2 : TQ;
@@ -1350,7 +1352,7 @@ inline void streamRows8(const Params& p, int sms) {
   trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
 // Pair adjacent query tiles over two rows and give four rows to the singleton odd tile (H100A 0a86c84 / 782c29d).
-// Uses 132 blocks (104+28 / 108+24 / 112+20) on >=132-SM GPUs (AF3_FL_M132=0 for 112) and 112 blocks on 114-SM GPUs.
+// Uses 132 blocks (96+36 / 108+24 / 112+20) on >=132-SM GPUs (AF3_FL_M132=0 for 112) and 112 blocks on 114-SM GPUs.
 template <bool E8, int TILES, int LAST = 16, int NST = 3>
 inline void mixedQueriesN(const Params& p, int sms) {
   static const bool m132 = !(getenv("AF3_FL_M132") && !atoi(getenv("AF3_FL_M132")));
@@ -1365,10 +1367,10 @@ inline void mixedQueriesN(const Params& p, int sms) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
       ready = true;
     }
+    static const bool peaksEnv = !(getenv("AF3_FL_PEAKS") && !atoi(getenv("AF3_FL_PEAKS")));
+    static const bool expFmaEnv = getenv("AF3_FL90_EXPFMA") ? (atoi(getenv("AF3_FL90_EXPFMA")) != 0) : (TILES >= 7);
     if constexpr (NST == 4) {
       static const bool cl2Env = !(getenv("AF3_FL_CL2") && !atoi(getenv("AF3_FL_CL2")));
-      static const bool peaksEnv = !(getenv("AF3_FL_PEAKS") && !atoi(getenv("AF3_FL_PEAKS")));
-      static const bool expFmaEnv = !(getenv("AF3_FL90_EXPFMA") && !atoi(getenv("AF3_FL90_EXPFMA")));
       if (cl2Env && (blocks & 1u) == 0u) {
         auto launchCl2 = [&](auto peaksTag, auto expTag) -> bool {
           constexpr bool usePeaks = decltype(peaksTag)::value;
@@ -1420,8 +1422,9 @@ inline void mixedQueriesN(const Params& p, int sms) {
     }
     trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
-  if constexpr (NST == 4 && LAST == 16 && TILES >= 7) {
-    static const bool pipeEnv = !(getenv("AF3_FL_PIPE") && !atoi(getenv("AF3_FL_PIPE")));
+  if constexpr (NST == 4 && LAST == 16 && TILES >= 5) {
+    static const bool pipeEnv = (TILES >= 7) ? !(getenv("AF3_FL_PIPE") && !atoi(getenv("AF3_FL_PIPE")))
+                                             : !(getenv("AF3_FL_PIPE5") && !atoi(getenv("AF3_FL_PIPE5")));
     if (pipeEnv) { launchMode(std::true_type{}); return; }
   }
   launchMode(std::false_type{});
