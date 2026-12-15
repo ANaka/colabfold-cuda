@@ -553,3 +553,25 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
     - `f16Tile256WsPersistK` & `upSwigluF16_2Wg256WsPersistK` at `261` (`132` tiles = 1 tile/SM): 384-thr warp-specialization lost `+1.4 / +2.8 ms` vs 256-thr non-persistent `ZeroYK` — warp-specialization only amortizes on multi-tile persistent waves (`522`).
     - `flash90K` `FIXED8` `QSLOTS=1` + `mbT` (`sizeof(CUtensorMap) == 128 B` grew `Params` `768 -> 896 B`, costing `+0.72 ms` on 522 16b and `+1.5 ms` trunk on 522 8b) and 4D K+V TMA on SXM `PIPE` (`STACK:0 -> STACK:8`, `+1.94 ms` / 2 passes).
   - **Hopper SXM TMA Bandwidth Ceilings (`fable-tmabw`/`fable-tmald`):** L2 store `3.85 TB/s` (all primitives/depths), HBM3 store `3.25 TB/s`, L2 load `7.48 TB/s` (`32KB x 4`), HBM3 load `3.23 TB/s`, single-block TMA load fixed latency `~0.2 us`.
+
+
+
+---
+
+## 28. Commit 68 Playbook Additions (Shared Atom Stack `196 KiB` Carveout Alignment, Exact Hopper Carveout Steps & `ex2` Zero-Threshold Map)
+
+- **Shared Atom Stack `REG_ACT` `228 -> 196 KiB` Carveout Alignment (`af3/src/atomffn90t.cuh`, `af3/src/atomffn90ln.cuh`, `AF3_ATOM_REGACT=1`, 100% bit-exact):**
+  - `ncu` showed `atomQkv90LnTK` (`173.3 KB`) and `atomAttentionMMA1WH2` (`19.5 KB x 10`) already shared Hopper's **`196 KiB` (`200.70 KB`)** carveout while `atomFfn90LnTK` (`231.9 KB`) stood alone in **`228 KiB` (`233.47 KB`)**.
+  - Plain `NST=2` deadlocks because `barArrive(empty + prevS)` happens after `barWait(full + s)` for `h2`. Instead, keeping `aReg[10]` (40 regs/thread) in registers on `FULL` (`A % 80 == 0 && q1 >= 10`) eliminates `sAct[40,960 B]` while keeping `NST=3` intact, dropping SMEM from `230,912 -> 189,952 B` (`launch__shared_mem_config_size` `233.47 -> 200.70 KB`, `REG:168 STACK:0`, `short_scoreboard` `17.41% -> 11.78%`, `mio_throttle` `7.70% -> 4.30%`, L2 hit `63.79% -> 68.32%`).
+  - **Key lesson:** Standalone `ncu` (no PDL) was slightly slower (`19.1 -> 19.7 us`), yet end-to-end CUDA-graphed ABBAAB won cleanly across all 4 modes (`-1.0 / -1.6 ms` diffusion in isolated `ABC CBA`, `-0.6 / -0.7 / -3.6 / -1.6 ms` total in 9-fold ABBAAB) because matching the `196 KiB` carveout unlocked PDL overlap across `atomAttentionMMA1WH2 -> atomFfn90LnTK -> atomQkv90LnTK`.
+- **`atomAttentionMMA1WH2` Pre-PDL `qBias` + `__syncwarp()` + `cpAsync16` Gate Overlap (`af3/src/atom.cuh`, 100% bit-exact):**
+  - Hoisting `qBias` before `PDL_WAIT()`, demoting the warp-private `Qtile` `__syncthreads()` after `cpWait<2>()` to `__syncwarp()`, and launching `VEC` gate `cpAsync16` into dead `Vs[0..31]` (`Vs + warp * 512`) immediately after Half 0's `cpWait<0>(); __syncthreads();` overlapped gate loads behind Half 1 (`-0.2 ms` diff across both 261 & 522).
+- **Exact Hopper Hardware Maps Measured This Round:**
+  - **`cudaFuncAttributePreferredSharedMemoryCarveout` on H100 (`sm_90a`):** `0 -> 32 KiB`, `25 -> 64 KiB`, `50 -> 132 KiB`, **`75..85 -> 196 KiB` (`200.70 KB`)**, **`86..100 -> 228 KiB` (`233.47 KB`)** (use `80` for `196 KiB`). Note: forcing `gatedAddAdaLnSamplesK` (`64 KiB`) up to `196 KiB` was a wash (`+0.3 / -0.3 / -1.2 / +0.6 ms` diff) because shrinking its L1 offsets carveout gains.
+  - **Graph Launch Overhead (`fable-launchbw` on SXM):** no-PDL `0.89–1.10 us`, PDL exit-trigger `0.62–0.83 us`, PDL early-trigger **`0.62–0.68 us`** (`0.30–0.44 us` saved per launch).
+  - **Exhaustive H100 `ex2.approx.f16x2` Zero Threshold (all 65,536 FP16 patterns):** `0xce00 (-24.0) -> 0x0001` (smallest subnormal); `<= 0xce01 (-24.015625) -> 0x0000` (`negZeroCount = 0`). Real AF3 `--recycles=10` `flash90K` hit rates (`22B+` insts, `0` false positives): only `1.58%` 64-key tile / `2.14%` 16-key / `2.55%` single-inst at 522 (`1.27%` / `2.09%` / `2.53%` at 261) — too low for warp-skipping.
+- **Four Clean Scheduling Drops (All Bit-Exact, `STACK:0`, Reverted):**
+  - `flash90K` FA3 two-pair warpgroup ping-pong stagger (`IDs 4/5/6`, count `512`): `+5.70 ms` / 2 passes (`54.70 -> 60.40 ms` at 522 8b) — halving ready warps per sub-partition during `ex2` starved XU while `stepPipe` already hides QK behind PV.
+  - `f16Tile256Ws1WZeroYK` (288-thr 1-warp producer): `+1.4 / +0.9 ms` diff at 261 — extra producer warp + `empty` mbarrier round-trip loses on a 14 us 1-tile-per-SM kernel.
+  - 256-thr one-way `barrier.cta.arrive`/`sync` across 2-WG ZeroY GEMMs: `+0.7 / -0.5 / -0.3 / +5.6 ms` diff (regressed `f16ZeroY2WgK` at 522 16b).
+  - `tok90R3OneWaveK` `R3PIPE` QK/PV overlap (`REG:79 STACK:0`): `+7.9 / +9.5 ms` diff at 522 — delaying `issueTile(t+2)` behind `barWait(t+1) + loadAndQK(t+1)` starved TMA.

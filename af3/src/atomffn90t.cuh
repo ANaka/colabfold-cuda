@@ -32,13 +32,13 @@ AFT_DEVI void stmT4(uint32_t addr, uint32_t r0, uint32_t r1, uint32_t r2, uint32
 }
 #endif
 
-template <int NA, bool HAS_TR2, bool SACT = false> struct TLay {
+template <int NA, bool HAS_TR2, bool SACT = false, bool REG_ACT = false> struct TLay {
   static constexpr int NST = 3;
   static constexpr int XS = NA * 128;                         // one 64-channel k-slab of [NA atoms][128 ch] f16
   static constexpr int O_X = NST * STG_B;                      // 147,456
-  static constexpr int ACT_B = SACT ? (NA * 128 * 4) : 0;      // 40,960 B f32 sAct[NA][128] cached in SMEM
+  static constexpr int ACT_B = (SACT && !REG_ACT) ? (NA * 128 * 4) : 0;  // 40,960 B f32 sAct[NA][128] (0 when REG_ACT keeps a10 in regs -> <=196 KiB)
   static constexpr int O_ACT = O_X + 2 * XS;                   // 167,936
-  static constexpr int O_H = O_ACT + ACT_B;                    // h^T [NA][64 hidden] f16, one a consumer warpgroup (208,896 % 1024 == 0)
+  static constexpr int O_H = O_ACT + ACT_B;                    // h^T [NA][64 hidden] f16, one a consumer warpgroup (% 1024 == 0)
   static constexpr int ATT_STR = 272;                          // bytes a row of att [NA][128 ch] f16 (+16 B pad)
   // When SACT=true, sAtt overlays sH: sAtt dies before bar.sync 1,256 at the end of prologue, sH begins after.
   static constexpr int O_ATT = SACT ? O_H : (O_H + 2 * XS);
@@ -49,15 +49,17 @@ template <int NA, bool HAS_TR2, bool SACT = false> struct TLay {
   static constexpr int OSTR = 132;                             // epilogue f32 [NA][132] a warpgroup, over the stages
   static_assert(NA % 16 == 0 && XS % 1024 == 0 && O_X % 1024 == 0 && O_H % 1024 == 0, "atomFfn90LnTK tiles");
   static_assert(SMEM + 1024 <= 232448, "atomFfn90LnTK shared memory + 1KB align");
+  static_assert(!REG_ACT || SMEM + 1024 <= 200704, "atomFfn90LnTK REG_ACT fits 196 KiB carveout");
   static_assert(2 * NA * OSTR * 4 <= O_X, "atomFfn90LnTK epilogue scratch");
 };
 
-template <bool HAS_TR2, int NA, bool SACT = false, bool FULL = false>
+template <bool HAS_TR2, int NA, bool SACT = false, bool FULL = false, bool REG_ACT = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   static_assert(NA == 80, "mmaSST80 only");
   static_assert(!FULL || SACT, "atomFfn90LnTK FULL requires SACT");
-  using L = TLay<NA, HAS_TR2, SACT>;
+  static_assert(!REG_ACT || FULL, "atomFfn90LnTK REG_ACT requires FULL");
+  using L = TLay<NA, HAS_TR2, SACT, REG_ACT>;
   constexpr int NST = L::NST, XS = L::XS, RW = NA / 8;   // RW: atom rows a consumer warp in the prologue / epilogue
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sStg = smem;
@@ -102,18 +104,27 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   // strictly after its own PDL_WAIT(), ordering this read after any earlier writer of p.act.
   // When FULL (A % 80 == 0 && q1 >= 10), also preload step-invariant gate/scale/shift via __ldca before PDL_WAIT().
   float4 gPre[RW], scPre[RW], shPre[RW];
+  float4 aReg[REG_ACT ? RW : 1];
   const int p0 = FULL ? fastMod(a0 + cwarp * RW, p.q1, p.invQ) : 0;
   if constexpr (SACT) {
-    float4 a10[RW];
+    if constexpr (REG_ACT) {
 #pragma unroll
-    for (int r = 0; r < RW; ++r) {
-      const int row = a0 + cwarp * RW + r;
-      a10[r] = (FULL || row < p.A) ? __ldca(reinterpret_cast<const float4*>(p.act + (size_t)row * 128) + lane) : make_float4(0.f, 0.f, 0.f, 0.f);
-    }
+      for (int r = 0; r < RW; ++r) {
+        const int row = a0 + cwarp * RW + r;
+        aReg[r] = __ldca(reinterpret_cast<const float4*>(p.act + (size_t)row * 128) + lane);
+      }
+    } else {
+      float4 a10[RW];
 #pragma unroll
-    for (int r = 0; r < RW; ++r) {
-      const int srow = cwarp * RW + r;
-      reinterpret_cast<float4*>(sAct + srow * 128)[lane] = a10[r];
+      for (int r = 0; r < RW; ++r) {
+        const int row = a0 + cwarp * RW + r;
+        a10[r] = (FULL || row < p.A) ? __ldca(reinterpret_cast<const float4*>(p.act + (size_t)row * 128) + lane) : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int srow = cwarp * RW + r;
+        reinterpret_cast<float4*>(sAct + srow * 128)[lane] = a10[r];
+      }
     }
     if constexpr (FULL) {
       const int Q = p.q1;
@@ -213,11 +224,12 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         const int srow = cwarp * RW + r, row = a0 + srow;
         uint2 h2 = make_uint2(0u, 0u);
         if (FULL || row < p.A) {
-          float4 v = reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
+          float4 v = REG_ACT ? aReg[r] : reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
           const float4 dv = u2f4(*reinterpret_cast<const uint2*>(sAtt + srow * L::ATT_STR + lane * 8));
           const float4 gv = gPre[r], sc = scPre[r], sh = shPre[r];
           v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
           if (p.out) reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
+          else if constexpr (REG_ACT) aReg[r] = v;
           else       reinterpret_cast<float4*>(sAct + srow * 128)[lane] = v;
           float sum = (v.x + v.y) + (v.z + v.w);
 #pragma unroll
@@ -297,10 +309,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         const int srow = cwarp * RW + r, row = a0 + srow;
         uint2 h2 = make_uint2(0u, 0u);
         if (FULL || row < p.A) {
-          float4 v = reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
+          float4 v = REG_ACT ? aReg[r] : reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
           const float4 dv = u2f4(y10[r]), gv = gPre[r], sc = scPre[r], sh = shPre[r];
           v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
           if (p.out) reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
+          else if constexpr (REG_ACT) aReg[r] = v;
           else       reinterpret_cast<float4*>(sAct + srow * 128)[lane] = v;
           float sum = (v.x + v.y) + (v.z + v.w);
 #pragma unroll
@@ -535,7 +548,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         if (FULL || row < p.A) {
           const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
           const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
-          float4 xv = reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
+          float4 xv = REG_ACT ? aReg[r] : reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
           const float4 tgv = tg10[r];
           if (p.roundOut) {
             const __half2 q0 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y), q1 = __floats2half2_rn(v0.z + v1.z, v0.w + v1.w);
