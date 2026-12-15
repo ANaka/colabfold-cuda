@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
     barWait(full, 0);
     const uint32_t st = su(sStg) + (uint32_t)wg * 8192u;              // W_tr2^T rows 64 wg .. 64 wg + 63 (output channels)
     float att[NA / 2];
@@ -204,7 +204,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
           stmT4(sAtt_u + (uint32_t)(atom * L::ATT_STR + (64 * wg + row0) * 2), r0, r1, r2, r3);
         });
       }
-      asm volatile("bar.sync 1, 256;\n" ::: "memory");
+      asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
       if (wg == 0 && lane == 0) barArrive(empty);
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
@@ -241,7 +241,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
           stmT4(sAtt_u + (uint32_t)(atom * L::ATT_STR + (64 * wg + row0) * 2), r0, r1, r2, r3);
         });
       }
-      asm volatile("bar.sync 1, 256;\n" ::: "memory");                 // (both halves of att; both warpgroups done with stage 0 and sX)
+      asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");                 // (both halves of att; both warpgroups done with stage 0 and sX)
       if (wg == 0 && lane == 0) barArrive(empty);
 #pragma unroll 2
       for (int r = 0; r < RW; ++r) {
@@ -346,7 +346,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  asm volatile("bar.sync 1, 256;\n" ::: "memory");
+  asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
 
   // ---- the hidden chunks, alternating between the two consumer warpgroups: g^T, v^T [64 hidden][NA] -> h^T -> o^T += W_dn^T h^T
   float o0[NA / 2], o1[NA / 2];
@@ -440,7 +440,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     }
 #endif
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    asm volatile("bar.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
     const uint32_t wd = st + (uint32_t)WUP_B;
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 #pragma unroll
@@ -477,7 +477,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   if (prevS >= 0 && lane == 0) barArrive(empty + prevS);
 
   // ---- epilogue: both warpgroups' o^T -> f32 [NA][OSTR] over the stages, summed a row at a time
-  asm volatile("bar.sync 1, 256;\n" ::: "memory");
+  asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
   constexpr int OSTR = L::OSTR;
   float* sO0 = reinterpret_cast<float*>(smem);
   float* sO1 = sO0 + NA * OSTR;
@@ -493,7 +493,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       myO[at * OSTR + ch + 72] = o1[4 * c + 2];       myO[(at + 1) * OSTR + ch + 72] = o1[4 * c + 3];
     }
   }
-  asm volatile("bar.sync 1, 256;\n" ::: "memory");
+  asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
   if constexpr (SACT) {
     if (!p.out) {
 #if defined(AF3_AFFNT_FAST) && !AF3_AFFNT_FAST
@@ -816,7 +816,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
   fenceF(acc0); fenceF(acc1);
 #if !defined(AF3_AQKV_FAST) || AF3_AQKV_FAST
   // Each warpgroup stages output into its own WUP_B (32 KB >= NA*OST = 21,760 B) slice: warpgroup-local barrier only!
-  asm volatile("bar.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+  asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
   const int w4 = warp & 3, mi = lane >> 3, mj = lane & 7;
   const uint32_t sO_u = su(sW) + (uint32_t)(wg * WUP_B);
 #else
@@ -836,7 +836,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
           pack2h(acc1[4 * c0 + 0], acc1[4 * c0 + 1]), pack2h(acc1[4 * c0 + 2], acc1[4 * c0 + 3]),
           pack2h(acc1[4 * c0 + 4], acc1[4 * c0 + 5]), pack2h(acc1[4 * c0 + 6], acc1[4 * c0 + 7]));
   }
-  asm volatile("bar.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+  asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
 #if !defined(AF3_AQKV_FAST) || AF3_AQKV_FAST
   const uint8_t* sO = sW + wg * WUP_B;
 #else

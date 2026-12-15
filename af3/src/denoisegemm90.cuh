@@ -838,8 +838,8 @@ f16CtK(const __grid_constant__ CtP p) {
 }
 
 // Wide-N 2-WG FP16 C = X @ W^T (BM=128, BN=256, BK=64, ST=4, CTA_SM=1, 192 KB SMEM) with PDL weight preload,
-// early PDL_TRIGGER() for downstream attention, and 4-shuffle ZeroY direct STG.128 epilogue.
-template <int ST, int KFIX = 0>
+// early PDL_TRIGGER() for downstream attention, and ZeroY direct STG.128 epilogue (zero-shuffle when PERM32=true).
+template <int ST, int KFIX = 0, bool PERM32 = false>
 __global__ void __launch_bounds__(256, 1)
 f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -857,6 +857,7 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
   const int m0 = mt * BM, n0 = nt * BN;
 
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); }
     fence_barrier_init();
@@ -915,19 +916,29 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
 #pragma unroll
     for (int side = 0; side < 2; ++side) {
       const int row = side ? r1 : r0, o = side ? 2 : 0;
-      const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
-      const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
-      const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
-      const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
-      const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
-      const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
-      const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
-      const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
-      const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
-      const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
-      if (row < p.M) {
-        const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
-        *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = out4;
+      if constexpr (PERM32) {
+        if (row < p.M) {
+          const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
+          const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
+          const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
+          const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
+          *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = make_uint4(w0, w1, w2, w3);
+        }
+      } else {
+        const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
+        const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
+        const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
+        const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
+        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
+        const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
+        const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
+        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
+        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
+        if (row < p.M) {
+          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
+          *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = out4;
+        }
       }
     }
   }
@@ -936,7 +947,7 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
 
 // Persistent warp-specialized 384-thread (no setmaxnreg, 154-reg static budget -> 0 spills, 192 KB SMEM <= 196 KiB carveout)
 // FP16 128x256 ZeroY GEMM for multi-wave (522 tok) with PDL weight preload, elect.sync producer, and nt-outer tile order.
-template <int ST, int KFIX = 0>
+template <int ST, int KFIX = 0, bool PERM32 = false>
 __global__ void __launch_bounds__(384, 1)
 f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -954,6 +965,7 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
   const int totalTiles = p.mTiles * nTilesN;
 
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 8); }
     fence_barrier_init();
@@ -1023,19 +1035,29 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const int row = side ? r1 : r0, o = side ? 2 : 0;
-        const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
-        const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
-        const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
-        const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
-        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
-        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
-        const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
-        const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
-        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
-        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
-        if (row < p.M) {
-          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
-          *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = out4;
+        if constexpr (PERM32) {
+          if (row < p.M) {
+            const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
+            const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
+            const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
+            const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
+            *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = make_uint4(w0, w1, w2, w3);
+          }
+        } else {
+          const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
+          const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
+          const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
+          const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
+          const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+          const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
+          const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
+          const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
+          const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
+          const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
+          if (row < p.M) {
+            const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
+            *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = out4;
+          }
         }
       }
     }
@@ -1196,39 +1218,90 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
   pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, KFIX>, gr, dim3(128 * NW), smem, p);
 }
 
+// Output-channel 32-row permutation (j*8 + 2*q + b -> 8*q + 2*j + b): K-order exact, lets each lane
+// emit 8 contiguous output halves directly via uint4 STG.128 with zero shuffles in f16Tile256* kernels.
+__global__ void kMajorPerm32K(const half* __restrict__ w, half* __restrict__ t, int K, int N) {
+  const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= (unsigned)K * (unsigned)N) return;
+  const unsigned row = e / (unsigned)K, k = e - row * (unsigned)K;
+  const unsigned r32 = row & 31u;
+  const unsigned src = (row & ~31u) | (((r32 & 6u) << 2) | ((r32 >> 3) << 1) | (r32 & 1u));
+  t[e] = w[(size_t)k * N + src];
+}
+inline bool perm32On() {
+  static const bool on = !(getenv("AF3_PERM32") && !atoi(getenv("AF3_PERM32")));
+  return on;
+}
+inline const half* kMajorPerm32(const half* w, int K, int N) {
+  static LF_TLS std::map<const half*, half*> made;
+  static LF_TLS std::vector<half*> slabs;
+  static LF_TLS size_t slabUsed = 0, slabSize = 0;
+  static LF_TLS cudaStream_t side = nullptr;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (half* p : slabs) CK(cudaFreeAsync(p, STREAM)); slabs.clear(); slabUsed = slabSize = 0; made.clear(); });
+    hooked = true;
+  }
+  auto it = made.find(w);
+  if (it != made.end()) return it->second;
+  const size_t need = ((size_t)K * N + 127) / 128 * 128;
+  if (slabs.empty() || slabUsed + need > slabSize) {
+    half* sl; slabSize = std::max(need, (size_t)1 << 20);
+    CK(cudaMalloc(&sl, slabSize * 2)); slabs.push_back(sl); slabUsed = 0;
+  }
+  half* d = slabs.back() + slabUsed; slabUsed += need;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
+  if (cap == cudaStreamCaptureStatusNone) kMajorPerm32K<<<blocksN, 256, 0, STREAM>>>(w, d, K, N);
+  else {
+    if (!side) CK(cudaStreamCreate(&side));
+    kMajorPerm32K<<<blocksN, 256, 0, side>>>(w, d, K, N);
+    CK(cudaStreamSynchronize(side));
+  }
+  made[w] = d;
+  return d;
+}
+
 template <int ST, int KFIX = 0>
-inline void launchF16Tile256(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
+inline void launchF16Tile256(const half* x, const half* wKMajor, half* out, int M, int N, int K, bool perm32 = false) {
   constexpr int BM = 128, BN = 256, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
-  static LF_TLS bool attrSet = false;
-  if (!attrSet) {
-    CK(cudaFuncSetAttribute(f16Tile256ZeroYK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    attrSet = true;
-  }
   F16N256P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, 128);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
   const dim3 grid((unsigned)p.mTiles, (unsigned)(N / BN));
-  pdlLaunch(f16Tile256ZeroYK<ST, KFIX>, grid, dim3(256), smem, p);
+  if (perm32) {
+    static LF_TLS bool attrP = false;
+    if (!attrP) { CK(cudaFuncSetAttribute(f16Tile256ZeroYK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP = true; }
+    pdlLaunch(f16Tile256ZeroYK<ST, KFIX, true>, grid, dim3(256), smem, p);
+  } else {
+    static LF_TLS bool attrSet = false;
+    if (!attrSet) { CK(cudaFuncSetAttribute(f16Tile256ZeroYK<ST, KFIX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
+    pdlLaunch(f16Tile256ZeroYK<ST, KFIX, false>, grid, dim3(256), smem, p);
+  }
 }
 
 template <int ST, int KFIX = 0>
-inline void launchF16Tile256Persist(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
+inline void launchF16Tile256Persist(const half* x, const half* wKMajor, half* out, int M, int N, int K, bool perm32 = false) {
   constexpr int BM = 128, BN = 256, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  static LF_TLS bool attrSet = false;
-  if (!attrSet) {
-    CK(cudaFuncSetAttribute(f16Tile256WsPersistK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    attrSet = true;
-  }
   F16N256P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, 128);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
   const int total = p.mTiles * (N / BN);
-  pdlLaunch(f16Tile256WsPersistK<ST, KFIX>, dim3((unsigned)std::min(total, sms)), dim3(384), smem, p);
+  if (perm32) {
+    static LF_TLS bool attrP = false;
+    if (!attrP) { CK(cudaFuncSetAttribute(f16Tile256WsPersistK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP = true; }
+    pdlLaunch(f16Tile256WsPersistK<ST, KFIX, true>, dim3((unsigned)std::min(total, sms)), dim3(384), smem, p);
+  } else {
+    static LF_TLS bool attrSet = false;
+    if (!attrSet) { CK(cudaFuncSetAttribute(f16Tile256WsPersistK<ST, KFIX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
+    pdlLaunch(f16Tile256WsPersistK<ST, KFIX, false>, dim3((unsigned)std::min(total, sms)), dim3(384), smem, p);
+  }
 }
 
 inline int smCount() {

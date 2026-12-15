@@ -1905,13 +1905,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (!qDone && !getenv("AF3_QKV_HAND") && qkv256 && hopperKernels() && dgemm90::useBm128() &&
               C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
               grows > 1024 && grows <= 1408) {
-            dgemm90::launchF16Tile256<4, 768>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            const bool p32 = dgemm90::perm32On();
+            const half* wkm = p32 ? dgemm90::kMajorPerm32(Wh(wq), C, 4 * Wd) : ptc::kMajor(Wh(wq), C, 4 * Wd);
+            dgemm90::launchF16Tile256<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32);
             qDone = qkvEarly = true;
           }
           if (!qDone && qkvWs522 && hopperKernels() && dgemm90::useBm128() &&
               C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
               grows > 1408) {
-            dgemm90::launchF16Tile256Persist<4, 768>(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            const bool p32 = dgemm90::perm32On();
+            const half* wkm = p32 ? dgemm90::kMajorPerm32(Wh(wq), C, 4 * Wd) : ptc::kMajor(Wh(wq), C, 4 * Wd);
+            dgemm90::launchF16Tile256Persist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32);
             qDone = qkvEarly = true;
           }
           // (opus-55-opt-h100: AF3_DIFF_LT=1 uses cuBLASLt tile=20 persistent 128x128 2x1 cluster on 132-SM Hopper when AF3_QKV_HAND is unset)
@@ -2066,8 +2070,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
         ADALN_E8 = 0.f;
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I);
-          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale);
+          const bool p32 = upsw90::use2Wg8((int)krows, true);
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, p32);
+          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, true, p32);
           upSw90Done = true;
         } else if (up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 3);
@@ -2101,15 +2106,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool upSwF16Done = false;
       if constexpr (std::is_same_v<T, half>) {
         if (nr8) {
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I);
-          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork);
+          const bool p32 = upsw90::use2Wg8((int)krows, !bfork);
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, p32);
+          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork, p32);
           up8 = upSw90Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
                    upsw90::useF16((int)grows, C, I)) {
-          const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2);
+          const bool p32 = !up && upsw90::use256F16((int)grows, I, at(gated, I));
+          const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, p32);
           if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
-          else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
+          else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I, p32);
           upSwF16Done = true;
         }
       }

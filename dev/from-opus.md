@@ -446,3 +446,23 @@ All changes are bit-exact vs e3d485e9 (4/4 SHA-256 identical PDB outputs across 
 - **toutg90K PTX L2 hints (AF3_TOUT_L2=5) stacked on e3d485e9:** e3d485e9's gout90/goutggin90 pair hints already captured the 261 L2 win; adding runtime hint branches in toutg90K cost +3.0 ms at 522 8-bit even when disabled, and double pair evict_last regressed 522 by +8.0 ms (8-bit) / +5.8 ms (16-bit). Reverted.
 - **tok90 PTX L2 hints (AF3_TOK_L2=1/2/3):** Q/G evict_first was +0.9 ms (261 8-bit) / -0.2 ms (522 8-bit), and all-bias evict_first regressed 522 8-bit diffusion by +4.0 ms. Reverted.
 - **flash90K qEmpty elision (SKIP_QEMPTY):** lacked a generic-to-async proxy ordering proof without qEmpty and showed slower 522 8-bit trunk. Reverted.
+
+
+### 2026-12-15 Commit 47: 504.1 ms 8-bit (1.976x vs 28175e1d, min 502.3 ms) / 603.2 ms 16-bit (1.650x, min 598.9 ms); 522 tokens 1466.8 / 1722.7 ms
+
+All changes are bit-exact vs 0f232ccd (4/4 SHA-256 identical PDB outputs across 5CAJ A and kras_g12c_sotorasib in 8-bit and 16-bit; 0 spills across all modified kernels; 0 new C751x warnings).
+
+- **Zero-shuffle PERM32 output-channel weight permutation across diffusion QKV, 16-bit UpSwiGLU, and 8-bit UpSwiGLU (AF3_PERM32=1 default; denoisegemm90.cuh, upswiglu90.cuh, diffusion.cuh):**
+  - Permutes each 32-row output block at weight-pack time via `r32 = j*8 + 2*q + b -> 8*q + 2*j + b` (`((r32 & 6) << 2) | ((r32 >> 3) << 1) | (r32 & 1)`), preserving K-axis accumulation order exactly and requiring zero extra VRAM (replaces unpermuted cached copies on the active paths).
+  - Eliminates all epilogue register-transpose shuffles and selects so each lane emits contiguous `uint4` (FP16) or `uint2` (FP8) stores directly:
+    - `f16Tile256ZeroYK` (261 QKV): 1088 -> 784 static SASS (SHFL.BFLY/SEL 64/128 -> 0/0, R154, STACK 0), plus `prefetch.tensormap`.
+    - `f16Tile256WsPersistK` (522 QKV): 1048 -> 736 static SASS (SHFL.BFLY/SEL 64/128 -> 0/0, R154, STACK 0), plus `prefetch.tensormap`.
+    - `upSwigluF16_2Wg256K` / `WsPersistK` (261/522 16-bit UpSwiGLU): 1080 -> 928 / 1032 -> 880 static SASS, REG 157/158 -> 154, SHFL.BFLY/SEL 32/64 -> 0/0, STACK 0.
+    - `upSwiglu2WgK` (261/522 8-bit UpSwiGLU): 664 -> 624 static SASS, R90, SHFL.BFLY/SEL/PRMT 8/15/12 -> 0/0/0, STACK 0.
+  - Same-binary SXM ABBA (AF3_PERM32=0 vs 1): diffusion -1.5 ms (261 8-bit), -1.3 ms (261 16-bit), -3.4 ms (522 8-bit), -5.8 ms (522 16-bit).
+- **atomFfn90LnTK (atomffn90t.cuh):** switched consumer-only warpgroup barriers from `bar.sync` to `barrier.cta.sync` (non-.aligned form while producer warpgroup 0 runs its TMA ring concurrently).
+- **9-warm-fold ABBA delta vs 0f232ccd:**
+  - 261 8-bit:  509.4 -> 504.1 ms (-5.3 ms, min 502.3 ms; trunk 229.4 -> 229.8 ms, diff 261.7 -> 259.2 ms)
+  - 261 16-bit: 607.1 -> 603.2 ms (-3.9 ms, min 598.9 ms; trunk 275.7 -> 274.4 ms, diff 314.0 -> 310.6 ms)
+  - 522 8-bit:  1475.7 -> 1466.8 ms (-8.9 ms, min 1463.5 ms; trunk 926.8 -> 925.1 ms, diff 493.9 -> 490.8 ms)
+  - 522 16-bit: 1725.4 -> 1722.7 ms (-2.7 ms, min 1718.9 ms; trunk 1100.2 -> 1101.9 ms, diff 570.7 -> 566.7 ms)

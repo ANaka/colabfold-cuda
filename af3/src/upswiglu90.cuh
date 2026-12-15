@@ -715,7 +715,7 @@ __device__ __forceinline__ unsigned long long utNow() { unsigned long long t; as
 #define UT_MARK(i)
 #define UT_END
 #endif
-template <int BN, int ST, int KFIX = 0>
+template <int BN, int ST, int KFIX = 0, bool PERM32 = false>
 __global__ void __launch_bounds__(256, 2)
 upSwiglu2WgK(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -813,21 +813,40 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
 #pragma unroll
     for (int gg = 0; gg < NG32o; ++gg) {
       const int b = gg * 32, v = b + 16;
-      {
-        uint16_t p0 = pack_e4m3x2(sw(acc[b+0], acc[v+0]),   sw(acc[b+1], acc[v+1]));
-        uint16_t p1 = pack_e4m3x2(sw(acc[b+4], acc[v+4]),   sw(acc[b+5], acc[v+5]));
-        uint16_t p2 = pack_e4m3x2(sw(acc[b+8], acc[v+8]),   sw(acc[b+9], acc[v+9]));
-        uint16_t p3 = pack_e4m3x2(sw(acc[b+12], acc[v+12]), sw(acc[b+13], acc[v+13]));
-        uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, 0xffffffffu);
-        if (r0 < p.T) *reinterpret_cast<uint2*>(p.out8 + (size_t)r0 * p.Hd + c0 + gg * 32 + tig * 8) = out;
-      }
-      {
-        uint16_t p0 = pack_e4m3x2(sw(acc[b+2], acc[v+2]),   sw(acc[b+3], acc[v+3]));
-        uint16_t p1 = pack_e4m3x2(sw(acc[b+6], acc[v+6]),   sw(acc[b+7], acc[v+7]));
-        uint16_t p2 = pack_e4m3x2(sw(acc[b+10], acc[v+10]), sw(acc[b+11], acc[v+11]));
-        uint16_t p3 = pack_e4m3x2(sw(acc[b+14], acc[v+14]), sw(acc[b+15], acc[v+15]));
-        uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, 0xffffffffu);
-        if (r1 < p.T) *reinterpret_cast<uint2*>(p.out8 + (size_t)r1 * p.Hd + c0 + gg * 32 + tig * 8) = out;
+      if constexpr (PERM32) {
+        if (r0 < p.T) {
+          uint16_t p0 = pack_e4m3x2(sw(acc[b+0], acc[v+0]),   sw(acc[b+1], acc[v+1]));
+          uint16_t p1 = pack_e4m3x2(sw(acc[b+4], acc[v+4]),   sw(acc[b+5], acc[v+5]));
+          uint16_t p2 = pack_e4m3x2(sw(acc[b+8], acc[v+8]),   sw(acc[b+9], acc[v+9]));
+          uint16_t p3 = pack_e4m3x2(sw(acc[b+12], acc[v+12]), sw(acc[b+13], acc[v+13]));
+          *reinterpret_cast<uint2*>(p.out8 + (size_t)r0 * p.Hd + c0 + gg * 32 + tig * 8) =
+              make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
+        }
+        if (r1 < p.T) {
+          uint16_t p0 = pack_e4m3x2(sw(acc[b+2], acc[v+2]),   sw(acc[b+3], acc[v+3]));
+          uint16_t p1 = pack_e4m3x2(sw(acc[b+6], acc[v+6]),   sw(acc[b+7], acc[v+7]));
+          uint16_t p2 = pack_e4m3x2(sw(acc[b+10], acc[v+10]), sw(acc[b+11], acc[v+11]));
+          uint16_t p3 = pack_e4m3x2(sw(acc[b+14], acc[v+14]), sw(acc[b+15], acc[v+15]));
+          *reinterpret_cast<uint2*>(p.out8 + (size_t)r1 * p.Hd + c0 + gg * 32 + tig * 8) =
+              make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
+        }
+      } else {
+        {
+          uint16_t p0 = pack_e4m3x2(sw(acc[b+0], acc[v+0]),   sw(acc[b+1], acc[v+1]));
+          uint16_t p1 = pack_e4m3x2(sw(acc[b+4], acc[v+4]),   sw(acc[b+5], acc[v+5]));
+          uint16_t p2 = pack_e4m3x2(sw(acc[b+8], acc[v+8]),   sw(acc[b+9], acc[v+9]));
+          uint16_t p3 = pack_e4m3x2(sw(acc[b+12], acc[v+12]), sw(acc[b+13], acc[v+13]));
+          uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, 0xffffffffu);
+          if (r0 < p.T) *reinterpret_cast<uint2*>(p.out8 + (size_t)r0 * p.Hd + c0 + gg * 32 + tig * 8) = out;
+        }
+        {
+          uint16_t p0 = pack_e4m3x2(sw(acc[b+2], acc[v+2]),   sw(acc[b+3], acc[v+3]));
+          uint16_t p1 = pack_e4m3x2(sw(acc[b+6], acc[v+6]),   sw(acc[b+7], acc[v+7]));
+          uint16_t p2 = pack_e4m3x2(sw(acc[b+10], acc[v+10]), sw(acc[b+11], acc[v+11]));
+          uint16_t p3 = pack_e4m3x2(sw(acc[b+14], acc[v+14]), sw(acc[b+15], acc[v+15]));
+          uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, 0xffffffffu);
+          if (r1 < p.T) *reinterpret_cast<uint2*>(p.out8 + (size_t)r1 * p.Hd + c0 + gg * 32 + tig * 8) = out;
+        }
       }
     }
     UT_MARK(3);
@@ -994,7 +1013,7 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
 // Wide-N 2-consumer-WG 100% FP16 SwiGLU (BM=128, BN=256, BK=64, ST=4, CTA_SM=1, 192 KB SMEM):
 // doubles WGMMA width (m64n256k16 -> 2x fewer WGMMA issues and 2x less activation traffic), fills 1 exact wave (132 CTAs)
 // at 261-tok (252 CTAs at 522-tok), and writes outputs via 4-shuffle register-to-global STG.128 (zero output SMEM / TMA store).
-template <int ST, int KFIX = 0, bool FAST16 = true>
+template <int ST, int KFIX = 0, bool FAST16 = true, bool PERM32 = false>
 __global__ void __launch_bounds__(256, 1)
 upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1083,19 +1102,29 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const int row = side ? r1 : r0, o = side ? 2 : 0;
-        const uint32_t w0 = pairFn(acc[b+o+0],  acc[b+o+1],  acc[v+o+0],  acc[v+o+1]);
-        const uint32_t w1 = pairFn(acc[b+o+4],  acc[b+o+5],  acc[v+o+4],  acc[v+o+5]);
-        const uint32_t w2 = pairFn(acc[b+o+8],  acc[b+o+9],  acc[v+o+8],  acc[v+o+9]);
-        const uint32_t w3 = pairFn(acc[b+o+12], acc[b+o+13], acc[v+o+12], acc[v+o+13]);
-        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
-        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
-        const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
-        const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
-        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
-        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
-        if (row < p.T) {
-          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
-          *reinterpret_cast<uint4*>(out + (size_t)row * p.Hd + c0 + gg * 32 + tig * 8) = out4;
+        if constexpr (PERM32) {
+          if (row < p.T) {
+            const uint32_t w0 = pairFn(acc[b+o+0],  acc[b+o+1],  acc[v+o+0],  acc[v+o+1]);
+            const uint32_t w1 = pairFn(acc[b+o+4],  acc[b+o+5],  acc[v+o+4],  acc[v+o+5]);
+            const uint32_t w2 = pairFn(acc[b+o+8],  acc[b+o+9],  acc[v+o+8],  acc[v+o+9]);
+            const uint32_t w3 = pairFn(acc[b+o+12], acc[b+o+13], acc[v+o+12], acc[v+o+13]);
+            *reinterpret_cast<uint4*>(out + (size_t)row * p.Hd + c0 + gg * 32 + tig * 8) = make_uint4(w0, w1, w2, w3);
+          }
+        } else {
+          const uint32_t w0 = pairFn(acc[b+o+0],  acc[b+o+1],  acc[v+o+0],  acc[v+o+1]);
+          const uint32_t w1 = pairFn(acc[b+o+4],  acc[b+o+5],  acc[v+o+4],  acc[v+o+5]);
+          const uint32_t w2 = pairFn(acc[b+o+8],  acc[b+o+9],  acc[v+o+8],  acc[v+o+9]);
+          const uint32_t w3 = pairFn(acc[b+o+12], acc[b+o+13], acc[v+o+12], acc[v+o+13]);
+          const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+          const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
+          const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
+          const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
+          const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
+          const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
+          if (row < p.T) {
+            const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
+            *reinterpret_cast<uint4*>(out + (size_t)row * p.Hd + c0 + gg * 32 + tig * 8) = out4;
+          }
         }
       }
     }
@@ -1119,7 +1148,7 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
 
 // Persistent warp-specialized 384-thread (no setmaxnreg, FAST16=true <=160-reg static budget -> 0 spills & leaves 4,096 regs for GAA PDL co-residency,
 // 192 KB SMEM <= 196 KiB carveout) 100% FP16 SwiGLU 128x256 for multi-wave (522 tok) with elect.sync producer and nt-outer tile order.
-template <int ST, int KFIX = 0, bool FAST16 = true>
+template <int ST, int KFIX = 0, bool FAST16 = true, bool PERM32 = false>
 __global__ void __launch_bounds__(384, 1)
 upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1136,6 +1165,7 @@ upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
   const int nTilesN = p.nTiles, totalTiles = p.numTiles;
 
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 8); }
     fence_barrier_init();
@@ -1206,19 +1236,29 @@ upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
 #pragma unroll
         for (int side = 0; side < 2; ++side) {
           const int row = side ? r1 : r0, o = side ? 2 : 0;
-          const uint32_t w0 = pairFn(acc[b+o+0],  acc[b+o+1],  acc[v+o+0],  acc[v+o+1]);
-          const uint32_t w1 = pairFn(acc[b+o+4],  acc[b+o+5],  acc[v+o+4],  acc[v+o+5]);
-          const uint32_t w2 = pairFn(acc[b+o+8],  acc[b+o+9],  acc[v+o+8],  acc[v+o+9]);
-          const uint32_t w3 = pairFn(acc[b+o+12], acc[b+o+13], acc[v+o+12], acc[v+o+13]);
-          const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
-          const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
-          const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
-          const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
-          const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
-          const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
-          if (row < p.T) {
-            const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
-            *reinterpret_cast<uint4*>(out + (size_t)row * p.Hd + c0 + gg * 32 + tig * 8) = out4;
+          if constexpr (PERM32) {
+            if (row < p.T) {
+              const uint32_t w0 = pairFn(acc[b+o+0],  acc[b+o+1],  acc[v+o+0],  acc[v+o+1]);
+              const uint32_t w1 = pairFn(acc[b+o+4],  acc[b+o+5],  acc[v+o+4],  acc[v+o+5]);
+              const uint32_t w2 = pairFn(acc[b+o+8],  acc[b+o+9],  acc[v+o+8],  acc[v+o+9]);
+              const uint32_t w3 = pairFn(acc[b+o+12], acc[b+o+13], acc[v+o+12], acc[v+o+13]);
+              *reinterpret_cast<uint4*>(out + (size_t)row * p.Hd + c0 + gg * 32 + tig * 8) = make_uint4(w0, w1, w2, w3);
+            }
+          } else {
+            const uint32_t w0 = pairFn(acc[b+o+0],  acc[b+o+1],  acc[v+o+0],  acc[v+o+1]);
+            const uint32_t w1 = pairFn(acc[b+o+4],  acc[b+o+5],  acc[v+o+4],  acc[v+o+5]);
+            const uint32_t w2 = pairFn(acc[b+o+8],  acc[b+o+9],  acc[v+o+8],  acc[v+o+9]);
+            const uint32_t w3 = pairFn(acc[b+o+12], acc[b+o+13], acc[v+o+12], acc[v+o+13]);
+            const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+            const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
+            const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
+            const uint32_t q0 = (tig & 1) ? s23 : w2, q1 = (tig & 1) ? w3 : s23;
+            const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
+            const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
+            if (row < p.T) {
+              const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
+              *reinterpret_cast<uint4*>(out + (size_t)row * p.Hd + c0 + gg * 32 + tig * 8) = out4;
+            }
           }
         }
       }
@@ -1300,28 +1340,48 @@ upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
 }
 
 // Transpose [K][parts*Hd] half -> [parts*Hd][K] half interleaved in 32*parts-row tiles (exact, zero quantization)
-__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2) {
+__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2, bool perm32 = false) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
   const int row = (int)(e / (size_t)K);
   const int k   = (int)(e - (size_t)row * K);
   const int t = row / (32 * parts), sub = row - t * (32 * parts);
-  const int col = (sub >> 5) * Hd + t * 32 + (sub & 31);
+  const int r32 = sub & 31;
+  const int p32 = perm32 ? (((r32 & 6) << 2) | ((r32 >> 3) << 1) | (r32 & 1)) : r32;
+  const int col = (sub >> 5) * Hd + t * 32 + p32;
   dst[e] = w[(size_t)k * (parts * Hd) + col];
 }
 
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 64-row blocks ([32 gate, 32 val])
-__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2) {
+__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2, bool perm32 = false) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
   const int row = (int)(e / (size_t)K);
   const int k   = (int)(e - (size_t)row * K);
   const int t = row / (32 * parts), sub = row - t * (32 * parts);
-  const int col = (sub >> 5) * Hd + t * 32 + (sub & 31);       // (parts 2: [32 swish, 32 gate] a tile; 3: and 32 up-gate)
+  const int r32 = sub & 31;
+  const int p32 = perm32 ? (((r32 & 6) << 2) | ((r32 >> 3) << 1) | (r32 & 1)) : r32;
+  const int col = (sub >> 5) * Hd + t * 32 + p32;       // (parts 2: [32 swish, 32 gate] a tile; 3: and 32 up-gate)
   const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (parts * Hd) + col]) * sc);
   dst[e] = *reinterpret_cast<const uint8_t*>(&v);
+}
+
+inline bool perm32On() {
+  static const bool on = !(getenv("AF3_PERM32") && !atoi(getenv("AF3_PERM32")));
+  return on;
+}
+inline bool use2Wg8(int T, bool allowPers = true) {
+  static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
+  return UPSW_OPT && perm32On() && T > 448 && use2Wg && allowPers;
+}
+inline bool use256F16(int T, int Hd, const void* out) {
+  static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
+  static const bool use256 = !(getenv("AF3_UPSW_N256") && !atoi(getenv("AF3_UPSW_N256")));
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return perm32On() && use2Wg && use256 && T > 448 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
+         ((T + 127) / 128) * (Hd / 128) >= (sms * 3) / 4;
 }
 
 inline bool use(int T, int K, int Hd) {
@@ -1329,17 +1389,17 @@ inline bool use(int T, int K, int Hd) {
   return on && T >= 64 && K >= 128 && (K & 127) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
 
-inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2) {
+inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, bool perm32 = false) {
   static LF_TLS std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  auto& w8 = cache[std::make_pair(w, parts)];
+  auto& w8 = cache[std::make_pair(w, parts * 2 + (perm32 ? 1 : 0))];
   if (!w8.first) {
     const size_t tot = (size_t)parts * Hd * K;
     const float mx = tri90::absMaxH(w, tot);
     w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
     w8.first = wpool<uint8_t>(tot);
-    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts);
+    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts, perm32);
   }
   return w8;
 }
@@ -1406,14 +1466,9 @@ inline void launchPers(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
 }
 
 template <int BN, int ST, int KFIX = 0>
-inline void launch2Wg(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut) {
+inline void launch2Wg(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool perm32 = false) {
   constexpr int BM = 128, BK = 128, HALF = BN / 2;
   constexpr int smem = ST * (BM * BK + BN * BK) + 2 * ST * 8 + 128;
-  static LF_TLS bool attrSet = false;
-  if (!attrSet) {
-    CK(cudaFuncSetAttribute(upSwiglu2WgK<BN, ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    attrSet = true;
-  }
   PParams p{};
   makeMap2D128(&p.tmX, x8, T, K, BM, BK);
   makeMap2D128(&p.tmW, w8, 2 * Hd, K, BN, BK);
@@ -1422,18 +1477,27 @@ inline void launch2Wg(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   const dim3 grid((unsigned)p.mTiles, (unsigned)p.nTiles);
   static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
-  if (pdl8) pdlLaunch(upSwiglu2WgK<BN, ST, KFIX>, grid, dim3(256), smem, p);
-  else upSwiglu2WgK<BN, ST, KFIX><<<grid, 256, smem, STREAM>>>(p);
+  if (perm32) {
+    static LF_TLS bool attrP = false;
+    if (!attrP) { CK(cudaFuncSetAttribute(upSwiglu2WgK<BN, ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP = true; }
+    if (pdl8) pdlLaunch(upSwiglu2WgK<BN, ST, KFIX, true>, grid, dim3(256), smem, p);
+    else upSwiglu2WgK<BN, ST, KFIX, true><<<grid, 256, smem, STREAM>>>(p);
+  } else {
+    static LF_TLS bool attrSet = false;
+    if (!attrSet) { CK(cudaFuncSetAttribute(upSwiglu2WgK<BN, ST, KFIX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
+    if (pdl8) pdlLaunch(upSwiglu2WgK<BN, ST, KFIX, false>, grid, dim3(256), smem, p);
+    else upSwiglu2WgK<BN, ST, KFIX, false><<<grid, 256, smem, STREAM>>>(p);
+  }
 }
 
-inline void run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPers = true) {
+inline void run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPers = true, bool perm32 = false) {
   static const bool pers = !(getenv("LF_UPSW90_PERS") && !atoi(getenv("LF_UPSW90_PERS")));
   static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
   static const bool k768 = !(getenv("AF3_UPSW_K768") && !atoi(getenv("AF3_UPSW_K768")));
   if (T <= 448)               launch<1, 64, 3, 4>(x8, w8, out8, T, K, Hd, scIn, scOut);
   else if (use2Wg && allowPers) {
-    if (k768 && K == 768) launch2Wg<128, 3, 768>(x8, w8, out8, T, K, Hd, scIn, scOut);
-    else                  launch2Wg<128, 3, 0>(x8, w8, out8, T, K, Hd, scIn, scOut);
+    if (k768 && K == 768) launch2Wg<128, 3, 768>(x8, w8, out8, T, K, Hd, scIn, scOut, perm32);
+    else                  launch2Wg<128, 3, 0>(x8, w8, out8, T, K, Hd, scIn, scOut, perm32);
   }
   else if (pers && allowPers) launchPers<128, 4>(x8, w8, out8, T, K, Hd, scIn, scOut);
   else                        launch<2, 128, 3, 2>(x8, w8, out8, T, K, Hd, scIn, scOut);
@@ -1449,15 +1513,15 @@ inline bool useF16(int T, int K, int Hd) {
   static const bool on = hopperKernels() && !(getenv("LF_UPSW90_F16") && !atoi(getenv("LF_UPSW90_F16")));
   return on && T >= 64 && K >= 64 && (K & 63) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
-inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2) {
+inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool perm32 = false) {
   static LF_TLS std::map<std::pair<const half*, int>, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  auto& dst = cache[std::make_pair(w, parts)];
+  auto& dst = cache[std::make_pair(w, parts * 2 + (perm32 ? 1 : 0))];
   if (!dst) {
     const size_t tot = (size_t)parts * Hd * K;
     dst = wpool<half>(tot);
-    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts);
+    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts, perm32);
   }
   return dst;
 }
@@ -1511,7 +1575,7 @@ inline void launch2WgF16(const half* x, const half* w, half* out, int T, int K, 
   pdlLaunch(upSwigluF16_2WgK<BN, ST>, grid, dim3(256), smem, p);
 }
 template <int ST, int KFIX = 0>
-inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int K, int Hd) {
+inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int K, int Hd, bool perm32 = false) {
   constexpr int BM = 128, BN = 256, BK = 64, HALF = 128;
   constexpr int smem = ST * (BM * BK * 2 + BN * BK * 2) + 128;
   static const bool useP522 = !(getenv("AF3_UPSW_P522") && !atoi(getenv("AF3_UPSW_P522")));
@@ -1525,38 +1589,59 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   if (useP522 && p.numTiles > sms) {
     if (fast16) {
-      static LF_TLS bool attrPf = false;
-      if (!attrPf) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256WsPersistK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrPf = true; }
-      pdlLaunch(upSwigluF16_2Wg256WsPersistK<ST, KFIX, true>, dim3((unsigned)sms), dim3(384), smem, p);
+      if (perm32) {
+        static LF_TLS bool attrP = false;
+        if (!attrP) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256WsPersistK<ST, KFIX, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP = true; }
+        pdlLaunch(upSwigluF16_2Wg256WsPersistK<ST, KFIX, true, true>, dim3((unsigned)sms), dim3(384), smem, p);
+      } else {
+        static LF_TLS bool attrPf = false;
+        if (!attrPf) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256WsPersistK<ST, KFIX, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrPf = true; }
+        pdlLaunch(upSwigluF16_2Wg256WsPersistK<ST, KFIX, true, false>, dim3((unsigned)sms), dim3(384), smem, p);
+      }
     } else {
-      static LF_TLS bool attrPs = false;
-      if (!attrPs) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256WsPersistK<ST, KFIX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrPs = true; }
-      pdlLaunch(upSwigluF16_2Wg256WsPersistK<ST, KFIX, false>, dim3((unsigned)sms), dim3(384), smem, p);
+      if (perm32) {
+        static LF_TLS bool attrPp = false;
+        if (!attrPp) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256WsPersistK<ST, KFIX, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrPp = true; }
+        pdlLaunch(upSwigluF16_2Wg256WsPersistK<ST, KFIX, false, true>, dim3((unsigned)sms), dim3(384), smem, p);
+      } else {
+        static LF_TLS bool attrPs = false;
+        if (!attrPs) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256WsPersistK<ST, KFIX, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrPs = true; }
+        pdlLaunch(upSwigluF16_2Wg256WsPersistK<ST, KFIX, false, false>, dim3((unsigned)sms), dim3(384), smem, p);
+      }
     }
     return;
   }
   const dim3 grid((unsigned)p.mTiles, (unsigned)p.nTiles);
   if (fast16) {
-    static LF_TLS bool attrF = false;
-    if (!attrF) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrF = true; }
-    pdlLaunch(upSwigluF16_2Wg256K<ST, KFIX, true>, grid, dim3(256), smem, p);
+    if (perm32) {
+      static LF_TLS bool attrFp = false;
+      if (!attrFp) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrFp = true; }
+      pdlLaunch(upSwigluF16_2Wg256K<ST, KFIX, true, true>, grid, dim3(256), smem, p);
+    } else {
+      static LF_TLS bool attrF = false;
+      if (!attrF) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrF = true; }
+      pdlLaunch(upSwigluF16_2Wg256K<ST, KFIX, true, false>, grid, dim3(256), smem, p);
+    }
     return;
   }
-  static LF_TLS bool attrSet = false;
-  if (!attrSet) {
-    CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    attrSet = true;
+  if (perm32) {
+    static LF_TLS bool attrSp = false;
+    if (!attrSp) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSp = true; }
+    pdlLaunch(upSwigluF16_2Wg256K<ST, KFIX, false, true>, grid, dim3(256), smem, p);
+  } else {
+    static LF_TLS bool attrSet = false;
+    if (!attrSet) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
+    pdlLaunch(upSwigluF16_2Wg256K<ST, KFIX, false, false>, grid, dim3(256), smem, p);
   }
-  pdlLaunch(upSwigluF16_2Wg256K<ST, KFIX, false>, grid, dim3(256), smem, p);
 }
-inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
+inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool perm32 = false) {
   static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
   static const bool use256 = !(getenv("AF3_UPSW_N256") && !atoi(getenv("AF3_UPSW_N256")));
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (use2Wg && use256 && T > 448 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
       ((T + 127) / 128) * (Hd / 128) >= (sms * 3) / 4) {
-    if (K == 768) launch2Wg256F16<4, 768>(x, w, out, T, K, Hd);
-    else          launch2Wg256F16<4, 0>(x, w, out, T, K, Hd);
+    if (K == 768) launch2Wg256F16<4, 768>(x, w, out, T, K, Hd, perm32);
+    else          launch2Wg256F16<4, 0>(x, w, out, T, K, Hd, perm32);
   }
   else if (use2Wg && T > 448) launch2WgF16<128, 3>(x, w, out, T, K, Hd);
   else                        launchPersF16<128, 4>(x, w, out, T, K, Hd);

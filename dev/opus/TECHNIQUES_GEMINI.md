@@ -290,3 +290,16 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - `bar.sync` is an alias for `barrier.cta.sync.aligned`, which requires all threads in the CTA to execute the exact same static instruction; for warpgroup-subset barriers inside warp-specialized or divergent persistent loops (`tr90::barSync`, `atomFfn90LnTK`), spell `barrier.cta.sync` explicitly.
 - **FP8 Precision Gate Rule (Always Test Ligand `HET pLDDT`!):**
   - Folding LN gamma into per-tensor FP8 weights (`goutTrans90K` `W1`) passed 5CAJ protein pLDDT (`97.14 -> 97.16`) while degrading 4-seed `kras_g12c_sotorasib` ligand `HET pLDDT` across all 4 seeds (`57.10 -> 51.51`). Always check multi-seed ligand `HET pLDDT` on any quantization or scale-affecting change!
+
+
+---
+
+## 8. Commit 47 Playbook Additions (Zero-Shuffle `PERM32` & WGMMA PTX Hazards)
+
+- **Zero-Shuffle `PERM32` Output-Channel Weight Permutation (`((r32 & 6) << 2) | ((r32 >> 3) << 1) | (r32 & 1)`):**
+  - `wgmma.m64n{128,256}` delivers 4 pairs of columns per thread at stride 8 (`j*8 + 2*tig + b`, `j=0..3`), normally requiring 4 `SHFL.SYNC.BFLY` + 6 `SEL` per row-pair (or `xpose4x4_u16` PRMTs) to emit coalesced `uint4`/`uint2` stores.
+  - Applying the 32-row involution `j*8 + 2*q + b <-> 8*q + 2*j + b` at weight-pack time (`kMajorPerm32K`, `packUpW16K`, `packUpW8K`) preserves K-axis reduction order identically (100% SHA-256 bit-exact), uses zero extra VRAM (replaces the unpermuted cache entry on active paths, keyed by `parts*2 + perm32`), drops static SASS by `-304/-312` insns in QKV (`SHFL 65 -> 1`) and `-152` in 16b UpSwiGLU (`REG 158 -> 154`), and delivered `-1.5 / -1.3 / -3.4 / -5.8 ms` diffusion savings across all 4 configs!
+- **PTX ISA `wgmma` Register-Operand-A Hazard:**
+  - Never read (even read-only!) input register operand `A` of an in-flight `wgmma.mma_async` before the `wgmma.wait_group` covering its last use — the PTX ISA explicitly specifies *any* access to matrix-A input registers before wait completion is undefined! (To overlap independent work behind `wgmma`, only use disjoint registers not referenced by any in-flight `wgmma`.)
+- **Sweep-Line `nsys` Partitioning (`share | excl | incl`):**
+  - On heavily PDL-overlapped and dual-stream graphs, inclusive `nsys` kernel time is misleading (e.g., `swigluK` showed `76.4 ms` incl on `522_8b` but only `0.26 ms` exclusive behind `pairStream`). Always run a sweep-line partition over `CUPTI_ACTIVITY_KIND_KERNEL` intervals to compute `share` (sums to exact GPU busy time) and `excl` (solo critical-path time) before picking targets!
