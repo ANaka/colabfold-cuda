@@ -1154,7 +1154,7 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
 
 // Persistent warp-specialized 384-thread (no setmaxnreg, 154-reg static budget -> 0 spills, 192 KB SMEM <= 196 KiB carveout)
 // FP16 128x256 ZeroY GEMM for multi-wave (522 tok) with PDL weight preload, elect.sync producer, and nt-outer tile order.
-template <int ST, int KFIX = 0, bool PERM32 = false>
+template <int ST, int KFIX = 0, bool PERM32 = false, bool PP = false>
 __global__ void __launch_bounds__(384, 1)
 f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1267,6 +1267,45 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
     }
   };
 
+  if constexpr (PP && ST >= 4) {
+    if ((int)blockIdx.x >= totalTiles) return;
+    const int myBar = 1 + wg, nxtBar = 1 + (wg ^ 1);
+    auto barSync256 = [](int id) { __syncwarp(); asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(id) : "memory"); };
+    auto barArr256 = [](int id) { __syncwarp(); asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(id) : "memory"); };
+    if (wg == 1) barSync256(myBar);
+    int u = 0;
+    const int nPairs = nch >> 1;
+    for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+      const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
+      const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+      const int m0 = mt * BM, n0 = nt * BN;
+      float acc[128];
+      for (int pr = 0; pr < nPairs; ++pr) {
+        const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
+        mbar_wait(full + s0, p0);
+        if (pr == 0) stepF16<256, 0>(acc, sA_u + (uint32_t)(s0 * AB), sB_u + (uint32_t)(s0 * BB));
+        else         stepF16<256, 1>(acc, sA_u + (uint32_t)(s0 * AB), sB_u + (uint32_t)(s0 * BB));
+        const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
+        mbar_wait(full + s1, p1);
+        stepF16<256, 1>(acc, sA_u + (uint32_t)(s1 * AB), sB_u + (uint32_t)(s1 * BB));
+        wgmma_wait<1>();
+        if (lane == 0) mbar_arrive(empty + s0);
+        if (pr + 1 < nPairs) {
+          barArr256(nxtBar);
+          wgmma_wait<0>();
+          if (lane == 0) mbar_arrive(empty + s1);
+          barSync256(myBar);
+        } else {
+          if (wg == 0 || hasNext) barArr256(nxtBar);
+          wgmma_wait<0>();
+          if (lane == 0) mbar_arrive(empty + s1);
+          storeZeroY(acc, m0, n0);
+          if (hasNext) barSync256(myBar);
+        }
+      }
+    }
+    return;
+  }
   if constexpr (KFIX > 0 && ((KFIX >> 6) % ST == 0) && (((KFIX >> 6) / ST) & 1) == 1) {
     static_assert(ST >= 3, "f16Tile256WsPersistK wgmma_wait<2> requires ST >= 3");
     // Specialized KFIX=768, ST=4 (12 chunks -> phase flips each tile): unroll 4 with wgmma_wait<2> keeping 2-3 groups in flight.
@@ -1509,14 +1548,19 @@ inline void launchF16Tile256Persist(const half* x, const half* wKMajor, half* ou
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BN);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
   const int total = p.mTiles * (N / BN);
-  if (perm32) {
-    static LF_TLS bool attrP = false;
-    if (!attrP) { CK(cudaFuncSetAttribute(f16Tile256WsPersistK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP = true; }
-    pdlLaunch(f16Tile256WsPersistK<ST, KFIX, true>, dim3((unsigned)std::min(total, sms)), dim3(384), smem, p);
-  } else {
+  static const bool f16Pp = !(getenv("AF3_F16_PP") && !atoi(getenv("AF3_F16_PP")));
+  auto goWs = [&](auto permTag, auto ppTag) {
+    constexpr bool PM = decltype(permTag)::value, PP = decltype(ppTag)::value;
     static LF_TLS bool attrSet = false;
-    if (!attrSet) { CK(cudaFuncSetAttribute(f16Tile256WsPersistK<ST, KFIX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
-    pdlLaunch(f16Tile256WsPersistK<ST, KFIX, false>, dim3((unsigned)std::min(total, sms)), dim3(384), smem, p);
+    if (!attrSet) { CK(cudaFuncSetAttribute(f16Tile256WsPersistK<ST, KFIX, PM, PP>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
+    pdlLaunch(f16Tile256WsPersistK<ST, KFIX, PM, PP>, dim3((unsigned)std::min(total, sms)), dim3(384), smem, p);
+  };
+  if (f16Pp && ST >= 4 && ((K >> 6) & 1) == 0) {
+    if (perm32) goWs(std::true_type{}, std::true_type{});
+    else        goWs(std::false_type{}, std::true_type{});
+  } else {
+    if (perm32) goWs(std::true_type{}, std::false_type{});
+    else        goWs(std::false_type{}, std::false_type{});
   }
 }
 

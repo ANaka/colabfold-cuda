@@ -50,6 +50,8 @@ __device__ __forceinline__ void tma_wait_read0() { asm volatile("cp.async.bulk.w
 __device__ __forceinline__ void tma_wait_all() { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 __device__ __forceinline__ void fence_proxy_async() { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
 __device__ __forceinline__ void named_bar_sync(int id, int n) { __syncwarp(); asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(n) : "memory"); }
+__device__ __forceinline__ void pp_bar_sync(int id, int n) { __syncwarp(); asm volatile("barrier.cta.sync %0, %1;\n" :: "r"(id), "r"(n) : "memory"); }
+__device__ __forceinline__ void pp_bar_arrive(int id, int n) { __syncwarp(); asm volatile("barrier.cta.arrive %0, %1;\n" :: "r"(id), "r"(n) : "memory"); }
 template <int N> __device__ __forceinline__ void setmaxnreg_inc() { asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" :: "n"(N)); }
 template <int N> __device__ __forceinline__ void setmaxnreg_dec() { asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" :: "n"(N)); }
 __device__ __forceinline__ uint64_t desc_sw128(uint32_t a) {
@@ -1000,7 +1002,7 @@ upSwigluE8ZeroYK(const __grid_constant__ PParams p) {
 }
 
 // Persistent 4-stage 192x192 FP8 ZeroY SwiGLU (512 thr, setmaxnreg 32/160, REG:128 BAR:1 STACK:0, PERM64+32 STG.128+64, MT_INNER).
-template <int KFIX = 0>
+template <int KFIX = 0, bool PP = false>
 __global__ void __launch_bounds__(512, 1)
 upSwigluE8ZeroYPersistK(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1070,6 +1072,81 @@ upSwigluE8ZeroYPersistK(const __grid_constant__ PParams p) {
   const float hs = 0.5f * p.scIn, cc = 0.5f * p.scIn * p.scIn * p.scOut;
   auto sv = [&](float x, float v) -> float { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(x * hs)); const float xc = x * cc; return fmaf(th, xc, xc) * v; };
   uint32_t u = 0;
+  if constexpr (PP && KFIX == 768) {
+    if ((int)blockIdx.x >= count) return;
+    const int myBar = 1 + wg, nxtBar = 1 + (wg == 2 ? 0 : wg + 1);
+    if (wg != 0) pp_bar_sync(myBar, 256);
+    for (int tile = (int)blockIdx.x; tile < count; tile += (int)gridDim.x) {
+      const bool hasNext = (tile + (int)gridDim.x) < count;
+      const int m0 = BM * (tile % mTiles), n0 = BN * (tile / mTiles);
+      float acc[96];
+      auto runChunk = [&](int sd) {
+        const int s = (int)(u & 3u);
+        mbar_wait(full + s, (u >> 2) & 1u);
+        const uint64_t da = desc_sw128(sA_u + (uint32_t)(s * AB)), db = desc_sw128(sB_u + (uint32_t)(s * BB));
+        wgmma_fence();
+        if (sd == 0) wgmma_ss_n192k32_e4m3<0>(acc, da, db);
+        else         wgmma_ss_n192k32_e4m3<1>(acc, da, db);
+        wgmma_ss_n192k32_e4m3<1>(acc, da + 2ull, db + 2ull);
+        wgmma_ss_n192k32_e4m3<1>(acc, da + 4ull, db + 4ull);
+        wgmma_ss_n192k32_e4m3<1>(acc, da + 6ull, db + 6ull);
+        wgmma_commit();
+        ++u;
+      };
+      // Pair 0 (ch 0, 1)
+      runChunk(0);
+      runChunk(1);
+      wgmma_wait1();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 2u) & 3u));
+      pp_bar_arrive(nxtBar, 256);
+      wgmma_wait0();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 1u) & 3u));
+      pp_bar_sync(myBar, 256);
+      // Pair 1 (ch 2, 3)
+      runChunk(1);
+      runChunk(1);
+      wgmma_wait1();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 2u) & 3u));
+      pp_bar_arrive(nxtBar, 256);
+      wgmma_wait0();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 1u) & 3u));
+      pp_bar_sync(myBar, 256);
+      // Pair 2 (ch 4, 5) + overlap storeRow (48 tanhs/thr) with other WGs' WGMMA
+      runChunk(1);
+      runChunk(1);
+      wgmma_wait1();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 2u) & 3u));
+      if (wg < 2 || hasNext) pp_bar_arrive(nxtBar, 256);
+      wgmma_wait0();
+      if (wiw == 0 && lane == 0) mbar_arrive(empty + ((u - 1u) & 3u));
+      const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8, outN0 = n0 >> 1;
+      auto storeRow = [&](int row, int o) {
+        if (row >= p.T) return;
+        uint8_t* dst = p.out8 + (size_t)row * p.Hd + outN0;
+        uint16_t p0 = pack_e4m3x2(sv(acc[0+o],  acc[4+o]),  sv(acc[0+o+1],  acc[4+o+1]));
+        uint16_t p1 = pack_e4m3x2(sv(acc[8+o],  acc[12+o]), sv(acc[8+o+1],  acc[12+o+1]));
+        uint16_t p2 = pack_e4m3x2(sv(acc[16+o], acc[20+o]), sv(acc[16+o+1], acc[20+o+1]));
+        uint16_t p3 = pack_e4m3x2(sv(acc[24+o], acc[28+o]), sv(acc[24+o+1], acc[28+o+1]));
+        uint16_t q0 = pack_e4m3x2(sv(acc[32+o], acc[36+o]), sv(acc[32+o+1], acc[36+o+1]));
+        uint16_t q1 = pack_e4m3x2(sv(acc[40+o], acc[44+o]), sv(acc[40+o+1], acc[44+o+1]));
+        uint16_t q2 = pack_e4m3x2(sv(acc[48+o], acc[52+o]), sv(acc[48+o+1], acc[52+o+1]));
+        uint16_t q3 = pack_e4m3x2(sv(acc[56+o], acc[60+o]), sv(acc[56+o+1], acc[60+o+1]));
+        *reinterpret_cast<uint4*>(dst + tig * 16) = make_uint4(
+            (uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16),
+            (uint32_t)q0 | ((uint32_t)q1 << 16), (uint32_t)q2 | ((uint32_t)q3 << 16));
+        uint16_t t0 = pack_e4m3x2(sv(acc[64+o], acc[68+o]), sv(acc[64+o+1], acc[68+o+1]));
+        uint16_t t1 = pack_e4m3x2(sv(acc[72+o], acc[76+o]), sv(acc[72+o+1], acc[76+o+1]));
+        uint16_t t2 = pack_e4m3x2(sv(acc[80+o], acc[84+o]), sv(acc[80+o+1], acc[84+o+1]));
+        uint16_t t3 = pack_e4m3x2(sv(acc[88+o], acc[92+o]), sv(acc[88+o+1], acc[92+o+1]));
+        *reinterpret_cast<uint2*>(dst + 64 + tig * 8) = make_uint2(
+            (uint32_t)t0 | ((uint32_t)t1 << 16), (uint32_t)t2 | ((uint32_t)t3 << 16));
+      };
+      storeRow(r0, 0);
+      storeRow(r1, 2);
+      if (hasNext) pp_bar_sync(myBar, 256);
+    }
+    return;
+  }
   for (int tile = (int)blockIdx.x; tile < count; tile += (int)gridDim.x) {
     const int m0 = BM * (tile % mTiles), n0 = BN * (tile / mTiles);
     float acc[96];
@@ -1401,7 +1478,7 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
 
 // Persistent warp-specialized 384-thread (no setmaxnreg, FAST16=true <=160-reg static budget -> 0 spills & leaves 4,096 regs for GAA PDL co-residency,
 // 192 KB SMEM <= 196 KiB carveout) 100% FP16 SwiGLU 128x256 for multi-wave (522 tok) with elect.sync producer and nt-outer tile order.
-template <int ST, int KFIX = 0, bool FAST16 = true, bool PERM32 = false>
+template <int ST, int KFIX = 0, bool FAST16 = true, bool PERM32 = false, bool PP = false>
 __global__ void __launch_bounds__(384, 1)
 upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1541,6 +1618,43 @@ upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
     wgmma_commit();
   };
 
+  if constexpr (PP && ST >= 4) {
+    if ((int)blockIdx.x >= totalTiles) return;
+    const int myBar = 1 + wg, nxtBar = 1 + (wg ^ 1);
+    if (wg == 1) pp_bar_sync(myBar, 256);
+    int u = 0;
+    const int nPairs = nch >> 1;
+    for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+      const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
+      const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+      const int m0 = mt * BM, c0 = nt * HALF;
+      float acc[128];
+      for (int pr = 0; pr < nPairs; ++pr) {
+        const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
+        mbar_wait(full + s0, p0);
+        if (pr == 0) issue(acc, s0, std::integral_constant<int, 0>{});
+        else         issue(acc, s0, std::integral_constant<int, 1>{});
+        const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
+        mbar_wait(full + s1, p1);
+        issue(acc, s1, std::integral_constant<int, 1>{});
+        wgmma_wait1();
+        if (lane == 0) mbar_arrive(empty + s0);
+        if (pr + 1 < nPairs) {
+          pp_bar_arrive(nxtBar, 256);
+          wgmma_wait0();
+          if (lane == 0) mbar_arrive(empty + s1);
+          pp_bar_sync(myBar, 256);
+        } else {
+          if (wg == 0 || hasNext) pp_bar_arrive(nxtBar, 256);
+          wgmma_wait0();
+          if (lane == 0) mbar_arrive(empty + s1);
+          storeTile(acc, m0, c0);
+          if (hasNext) pp_bar_sync(myBar, 256);
+        }
+      }
+    }
+    return;
+  }
   if constexpr (KFIX > 0 && ((KFIX >> 6) % ST == 0) && (((KFIX >> 6) / ST) & 1) == 1) {
     int phase = 0;
     for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
@@ -1781,9 +1895,17 @@ inline void launchCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
   if (p.numTiles > sms) {
     if (K == 768) {
       static LF_TLS bool attrP768 = false;
-      if (!attrP768) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768 = true; }
-      if (pdl8) pdlLaunch(upSwigluE8ZeroYPersistK<768>, dim3((unsigned)sms), dim3(512), smem, p);
-      else upSwigluE8ZeroYPersistK<768><<<(unsigned)sms, 512, smem, STREAM>>>(p);
+      static const bool upPp = !(getenv("AF3_UP_PP") && !atoi(getenv("AF3_UP_PP")));
+      if (upPp) {
+        static LF_TLS bool attrP768Pp = false;
+        if (!attrP768Pp) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768Pp = true; }
+        if (pdl8) pdlLaunch(upSwigluE8ZeroYPersistK<768, true>, dim3((unsigned)sms), dim3(512), smem, p);
+        else upSwigluE8ZeroYPersistK<768, true><<<(unsigned)sms, 512, smem, STREAM>>>(p);
+      } else {
+        if (!attrP768) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<768, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768 = true; }
+        if (pdl8) pdlLaunch(upSwigluE8ZeroYPersistK<768, false>, dim3((unsigned)sms), dim3(512), smem, p);
+        else upSwigluE8ZeroYPersistK<768, false><<<(unsigned)sms, 512, smem, STREAM>>>(p);
+      }
     } else {
       static LF_TLS bool attrP0 = false;
       if (!attrP0) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP0 = true; }
@@ -1910,26 +2032,23 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f; p.fast16 = fast16;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   if (useP522 && p.numTiles > sms) {
+    static const bool up16Pp = !(getenv("AF3_UP16_PP") && !atoi(getenv("AF3_UP16_PP")));
+    auto goUp16Ws = [&](auto fastTag, auto permTag, auto ppTag) {
+      constexpr bool F16 = decltype(fastTag)::value, PM = decltype(permTag)::value, PP = decltype(ppTag)::value;
+      static LF_TLS bool attr = false;
+      if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256WsPersistK<ST, KFIX, F16, PM, PP>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+      pdlLaunch(upSwigluF16_2Wg256WsPersistK<ST, KFIX, F16, PM, PP>, dim3((unsigned)sms), dim3(384), smem, p);
+    };
+    auto goUp16Mode = [&](auto fastTag, auto permTag) {
+      if (up16Pp && ST >= 4 && ((K >> 6) & 1) == 0) goUp16Ws(fastTag, permTag, std::true_type{});
+      else goUp16Ws(fastTag, permTag, std::false_type{});
+    };
     if (fast16) {
-      if (perm32) {
-        static LF_TLS bool attrP = false;
-        if (!attrP) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256WsPersistK<ST, KFIX, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP = true; }
-        pdlLaunch(upSwigluF16_2Wg256WsPersistK<ST, KFIX, true, true>, dim3((unsigned)sms), dim3(384), smem, p);
-      } else {
-        static LF_TLS bool attrPf = false;
-        if (!attrPf) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256WsPersistK<ST, KFIX, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrPf = true; }
-        pdlLaunch(upSwigluF16_2Wg256WsPersistK<ST, KFIX, true, false>, dim3((unsigned)sms), dim3(384), smem, p);
-      }
+      if (perm32) goUp16Mode(std::true_type{}, std::true_type{});
+      else        goUp16Mode(std::true_type{}, std::false_type{});
     } else {
-      if (perm32) {
-        static LF_TLS bool attrPp = false;
-        if (!attrPp) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256WsPersistK<ST, KFIX, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrPp = true; }
-        pdlLaunch(upSwigluF16_2Wg256WsPersistK<ST, KFIX, false, true>, dim3((unsigned)sms), dim3(384), smem, p);
-      } else {
-        static LF_TLS bool attrPs = false;
-        if (!attrPs) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256WsPersistK<ST, KFIX, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrPs = true; }
-        pdlLaunch(upSwigluF16_2Wg256WsPersistK<ST, KFIX, false, false>, dim3((unsigned)sms), dim3(384), smem, p);
-      }
+      if (perm32) goUp16Mode(std::false_type{}, std::true_type{});
+      else        goUp16Mode(std::false_type{}, std::false_type{});
     }
     return;
   }

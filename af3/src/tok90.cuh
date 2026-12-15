@@ -38,6 +38,11 @@ struct Params {
   bool biasPre = false;      // (opus, after Gemini: the bias is no kernel's output this step - made before the steps - so a
                              // one-item block's first stages ask for their bias tiles before the programmatic wait)
 };
+struct R2TailParams : Params {
+  CUtensorMap mq32T;         // qkvg f16 box {32, 16, 1}, 64B swizzle (1,024 B)
+  CUtensorMap mqT;           // qkvg f16 box {16, 16, 1}, 32B swizzle (512 B)
+  CUtensorMap mbT;           // bias f16 box {16, 64, 1}, 32B swizzle (2,048 B)
+};
 inline LF_TLS bool TOK90_BIASPRE = false;   // (set around a call by a caller whose bias is not rewritten in the step)
 // (set around a call by the caller that wants e4m3 out; RAN says the kernel took it)
 inline LF_TLS float TOK90_E8 = 0.f;
@@ -388,26 +393,35 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
 // (halving K/V L2 traffic vs R=1), splits Q (qFull+0) from G (qFull+1, overlapped behind the K-loop), skips
 // all OOB r=1 TMA loads and exits wg=1 early when (qg0+1)*BQ >= n, aliases Ys onto dead Q SMEM, and swizzles
 // query groups outermost when multi-wave (SWZ=1) so tail 1-WG blocks pack cleanly into the final wave.
-template <int NST> struct LayR2S {
+template <int NST, bool TAIL_SLOT = false> struct LayR2S {
   static constexpr int R = 2;
   static constexpr int STAGE = R * BIAS_B + 2 * KV_B;
+  static constexpr int BIAS_T = BQ * 16 * 2;               // 2,048 B
+  static constexpr int PL32_T = 16 * 32 * 2;               // 1,024 B
+  static constexpr int PL_T   = 16 * 16 * 2;               //   512 B
+  static constexpr int KV_T   = PL32_T + PL_T;             // 1,536 B
+  static constexpr int TAIL_STAGE = TAIL_SLOT ? (R * BIAS_T + 2 * KV_T) : 0; // 7,168 B (1024B aligned)
+  static constexpr int TAIL_O = NST * STAGE;
   static constexpr int QG = R * KV_B;                      // Q then Gate then Ys reuse the same R*KV_B slab -> 2 CTAs fit 196 KiB carveout!
-  static constexpr int QGS = NST * STAGE;
+  static constexpr int QGS = TAIL_O + TAIL_STAGE;
   static constexpr int BARS = QGS + QG;
-  static constexpr int BYTES = BARS + (2 * NST + 3) * 8;   // 98,376 B at NST=3 (2 CTAs + 2 KB resv = 198,800 <= 200,704 B = 196 KiB)
+  static constexpr int BYTES = BARS + (2 * NST + (TAIL_SLOT ? 4 : 3)) * 8; // 76,864 B at NST=2 TAIL_SLOT=1 (x2 + 2KB <= 164 KiB!)
   static constexpr int THREADS = R * 128 + 32;
 };
 
-template <int NST, bool E8, bool SHORT_K, bool SWZ>
-__global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_constant__ Params p) {
+template <int NST, bool E8, bool SHORT_K, bool SWZ, class P = Params>
+__global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_constant__ P p) {
 #if LF_FL90
-  using L = LayR2S<NST>;
+  constexpr bool TAIL_SLOT = std::is_same_v<P, R2TailParams>;
+  static_assert(!TAIL_SLOT || SHORT_K, "tok90R2SingleK TAIL_SLOT requires SHORT_K");
+  using L = LayR2S<NST, TAIL_SLOT>;
   constexpr int R = L::R;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* empty = full + NST;
   uint64_t* qFull = empty + NST;
   uint64_t* qEmpty = qFull + 2;
+  uint64_t* fullTail = qEmpty + 1;
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31, n = p.n;
   const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   const int qg0 = 2 * (int)(SWZ ? blockIdx.z : blockIdx.x);
@@ -416,22 +430,7 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
   const bool live1 = (qg0 + 1) * BQ < n;
   const int nWg = live1 ? 2 : 1;
   const uint32_t stageBytes = (uint32_t)(nWg * BIAS_B + 2 * KV_B);
-  if (tid == 0) {
-    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
-                 :: "l"(&p.mb), "l"(&p.mg), "l"(&p.mq32), "l"(&p.mq));
-    for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * nWg); }
-    barInit(qFull, 1); barInit(qFull + 1, 1); barInit(qEmpty, 4 * nWg);
-    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-  }
-  __syncthreads();
-  const bool bPre = p.biasPre;
-  if (bPre && wg == R && lane == 0) {
-    for (int t = 0; t < NST && t < tiles; ++t) {
-      barExpect(full + t, stageBytes);
-      tma3(su(smem) + t * L::STAGE, &p.mb, full + t, t * BK, qg0 * BQ, h);
-      if (live1) tma3(su(smem) + t * L::STAGE + BIAS_B, &p.mb, full + t, t * BK, (qg0 + 1) * BQ, h);
-    }
-  }
+  const uint32_t tailBytes = (uint32_t)(nWg * L::BIAS_T + 2 * L::KV_T);
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   float2 qbb[6];
   if (wg < R && !(wg == 1 && !live1)) {
@@ -439,14 +438,43 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
     for (int i = 0; i < 6; ++i)
       qbb[i] = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + tig * 2) + i * 4) : make_float2(0.f, 0.f);
   }
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
+                 :: "l"(&p.mb), "l"(&p.mg), "l"(&p.mq32), "l"(&p.mq));
+    if constexpr (TAIL_SLOT) {
+      asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n"
+                   :: "l"(&p.mbT), "l"(&p.mq32T), "l"(&p.mqT));
+    }
+    for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * nWg); }
+    barInit(qFull, 1); barInit(qFull + 1, 1); barInit(qEmpty, 4 * nWg);
+    if constexpr (TAIL_SLOT) barInit(fullTail, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  const int fullTiles = tiles - int(SHORT_K);
+  const bool bPre = p.biasPre;
+  if (bPre && wg == R && lane == 0) {
+    for (int t = 0; t < NST && t < fullTiles; ++t) {
+      barExpect(full + t, stageBytes);
+      tma3(su(smem) + t * L::STAGE, &p.mb, full + t, t * BK, qg0 * BQ, h);
+      if (live1) tma3(su(smem) + t * L::STAGE + BIAS_B, &p.mb, full + t, t * BK, (qg0 + 1) * BQ, h);
+    }
+    if constexpr (TAIL_SLOT) {
+      const uint32_t stT = su(smem) + L::TAIL_O;
+      barExpect(fullTail, tailBytes);
+      tma3(stT, &p.mbT, fullTail, fullTiles * BK, qg0 * BQ, h);
+      if (live1) tma3(stT + L::BIAS_T, &p.mbT, fullTail, fullTiles * BK, (qg0 + 1) * BQ, h);
+    }
+  }
   PDL_WAIT(); PDL_TRIGGER();
   if (wg == R) {
     if (lane == 0) {
       barExpect(qFull, (uint32_t)(nWg * KV_B));
       tma3(su(smem) + L::QGS, &p.mg, qFull, h * D, qg0 * BQ, row);
       if (live1) tma3(su(smem) + L::QGS + KV_B, &p.mg, qFull, h * D, (qg0 + 1) * BQ, row);
-      const int gateAt = tiles > NST ? (NST - 1) : (tiles - 1);
-      for (int t = 0; t < tiles; ++t) {
+      const int prodTiles = TAIL_SLOT ? fullTiles : tiles;
+      const int gateAt = prodTiles > NST ? (NST - 1) : (prodTiles - 1);
+      for (int t = 0; t < prodTiles; ++t) {
         const int s = t % NST;
         if (t >= NST) barWait(empty + s, ((t / NST) - 1) & 1);
         const uint32_t st = su(smem) + s * L::STAGE;
@@ -464,6 +492,18 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
           barExpect(qFull + 1, (uint32_t)(nWg * KV_B));
           tma3(su(smem) + L::QGS, &p.mg, qFull + 1, 3 * Wd + h * D, qg0 * BQ, row);
           if (live1) tma3(su(smem) + L::QGS + KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 1) * BQ, row);
+          if constexpr (TAIL_SLOT) {
+            const uint32_t stT = su(smem) + L::TAIL_O;
+            if (!bPre) {
+              barExpect(fullTail, tailBytes);
+              tma3(stT, &p.mbT, fullTail, fullTiles * BK, qg0 * BQ, h);
+              if (live1) tma3(stT + L::BIAS_T, &p.mbT, fullTail, fullTiles * BK, (qg0 + 1) * BQ, h);
+            }
+            tma3(stT + R * L::BIAS_T,                      &p.mq32T, fullTail, Wd + h * D,          fullTiles * BK, row);
+            tma3(stT + R * L::BIAS_T + L::PL32_T,          &p.mqT,   fullTail, Wd + h * D + 32,     fullTiles * BK, row);
+            tma3(stT + R * L::BIAS_T + L::KV_T,            &p.mq32T, fullTail, 2 * Wd + h * D,      fullTiles * BK, row);
+            tma3(stT + R * L::BIAS_T + L::KV_T + L::PL32_T,&p.mqT,   fullTail, 2 * Wd + h * D + 32, fullTiles * BK, row);
+          }
         }
       }
     }
@@ -503,12 +543,20 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
 
   auto loadAndQK = [&](auto& S, uint32_t st, int t) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
-    const uint32_t bS = st + wg * BIAS_B, kS = st + R * BIAS_B;
-#pragma unroll
-    for (int nb = 0; nb < keys / 8; nb += 2) {
+    constexpr bool compactT = TAIL_SLOT && (keys == 16);
+    const uint32_t bS = st + wg * (compactT ? L::BIAS_T : BIAS_B);
+    const uint32_t kS = st + R * (compactT ? L::BIAS_T : BIAS_B);
+    if constexpr (compactT) {
       uint32_t r4[4];
-      ldsm4x(r4, bS + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
-      S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
+      ldsm4x(r4, bS + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
+      S[0] = r4[0]; S[1] = r4[1]; S[2] = r4[2]; S[3] = r4[3];
+    } else {
+#pragma unroll
+      for (int nb = 0; nb < keys / 8; nb += 2) {
+        uint32_t r4[4];
+        ldsm4x(r4, bS + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+        S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
+      }
     }
     if (keys < BK || (!SHORT_K && t == tiles - 1)) {
 #pragma unroll
@@ -521,7 +569,7 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
     fenceR(S); wgFence();
     const uint64_t dk64 = desc64(kS);
     if constexpr (keys == 16) {
-      mmaSTail(S, qa[0], dk64); mmaSTail(S, qa[1], dk64 + 2ull); mmaSTail(S, qa[2], desc32(kS + PL32));
+      mmaSTail(S, qa[0], dk64); mmaSTail(S, qa[1], dk64 + 2ull); mmaSTail(S, qa[2], desc32(kS + (compactT ? L::PL32_T : PL32)));
     } else {
       mmaS(S, qa[0], dk64); mmaS(S, qa[1], dk64 + 2ull); mmaS(S, qa[2], desc32(kS + PL32));
     }
@@ -556,10 +604,11 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
   };
   auto issuePVAndSumL = [&](auto& S, uint32_t st) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
-    const uint32_t vS = st + R * BIAS_B + KV_B;
+    constexpr bool compactT = TAIL_SLOT && (keys == 16);
+    const uint32_t vS = st + R * (compactT ? L::BIAS_T : BIAS_B) + (compactT ? L::KV_T : KV_B);
     float p0, p1;
     __half2 a[keys / 16], b[keys / 16];
-    const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + PL32);
+    const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + (compactT ? L::PL32_T : PL32));
     fenceF(o0); fenceF(o1);
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
@@ -586,7 +635,6 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
     l0 += p0; l1 += p1;
   };
 
-  const int fullTiles = tiles - int(SHORT_K);
   int sCur = 0;
   barWait(full, 0);
   uint32_t stCur = su(smem);
@@ -612,9 +660,15 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
   }
   issuePVAndSumL(Scur, stCur);
   if constexpr (SHORT_K) {
-    const int s = fullTiles % NST;
-    barWait(full + s, (fullTiles / NST) & 1);
-    const uint32_t st = su(smem) + s * L::STAGE;
+    uint32_t st;
+    if constexpr (TAIL_SLOT) {
+      barWait(fullTail, 0);
+      st = su(smem) + L::TAIL_O;
+    } else {
+      const int s = fullTiles % NST;
+      barWait(full + s, (fullTiles / NST) & 1);
+      st = su(smem) + s * L::STAGE;
+    }
     uint32_t S[4];
     loadAndQK(S, st, fullTiles);
     wgWait0();
@@ -677,20 +731,26 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
 
 // One-wave R=3, MB=2 Hopper token attention for 513..528 tokens (AF3_TOK_R3=1): all 3 WGs (384 threads)
 // are live consumers with no dedicated producer warp, giving 16 * 5 * 3 = 240 CTAs <= 264 slots (1 wave on 132 SMs)
-// and cutting K/V TMA traffic by 40% vs R=2 (400 CTAs, 2 waves). 80 regs, 0 spills, 111,664 B SMEM.
+// and cutting K/V TMA traffic by 40% vs R=2 (400 CTAs, 2 waves). 80 regs, 0 spills, 92,192 B SMEM.
 struct LayR3W {
   static constexpr int R = 3, NST = 2;
   static constexpr int STAGE = R * BIAS_B + 2 * KV_B;      // 36,864 B
-  static constexpr int QG = R * KV_B;                      // 18,432 B (Q, then Gate after 7 __syncthreads, then Ys per-warp)
+  static constexpr int BIAS_T = BQ * 16 * 2;               // 2,048 B
+  static constexpr int PL32_T = 16 * 32 * 2;               // 1,024 B
+  static constexpr int PL_T   = 16 * 16 * 2;               //   512 B
+  static constexpr int KV_T   = PL32_T + PL_T;             // 1,536 B
+  static constexpr int TAIL_BYTES = R * BIAS_T + 2 * KV_T; // 9,216 B (fits inside tile 6's dead bias [0,24576), disjoint from V6 [30720,36864))
+  static constexpr int QG = R * KV_B;                      // 18,432 B (Q, then Gate, then Ys per-warp)
   static constexpr int QGS = NST * STAGE;                  // 73,728 B
   static constexpr int BARS = QGS + QG;                    // 92,160 B
   static constexpr int BYTES = BARS + 4 * 8;               // 92,192 B (x2 + 2 KB resv = 186,432 <= 200,704 B = 196 KiB carveout!)
   static constexpr int THREADS = R * 128;                  // 384
 };
 
-template <bool E8>
-__global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant__ Params p) {
+template <bool E8, class P = Params>
+__global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant__ P p) {
 #if LF_FL90
+  constexpr bool TAIL_SLOT = std::is_same_v<P, R2TailParams>;
   using L = LayR3W;
   constexpr int R = L::R, NST = L::NST, Wd = 16 * D;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -700,6 +760,11 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
   const int n = p.n, h = (int)blockIdx.x, row = (int)blockIdx.y, qg0 = 3 * (int)blockIdx.z;
   const int q0 = (qg0 + wg) * BQ;
   const bool bPre = p.biasPre;
+
+  float2 qbb[6];
+#pragma unroll
+  for (int i = 0; i < 6; ++i)
+    qbb[i] = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + tig * 2) + i * 4) : make_float2(0.f, 0.f);
 
   auto issueTile = [&](int t, bool needBias) {
     const int s = t & 1;
@@ -719,6 +784,10 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
                  :: "l"(&p.mb), "l"(&p.mg), "l"(&p.mq32), "l"(&p.mq));
+    if constexpr (TAIL_SLOT) {
+      asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n"
+                   :: "l"(&p.mbT), "l"(&p.mq32T), "l"(&p.mqT));
+    }
     barInit(full, 1); barInit(full + 1, 1);
     barInit(qFull, 1); barInit(qFull + 1, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -734,10 +803,6 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
     }
   }
   __syncthreads();
-  float2 qbb[6];
-#pragma unroll
-  for (int i = 0; i < 6; ++i)
-    qbb[i] = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + tig * 2) + i * 4) : make_float2(0.f, 0.f);
   PDL_WAIT(); PDL_TRIGGER();
   if (tid == 0) {
     barExpect(qFull, (uint32_t)(R * KV_B));
@@ -778,12 +843,20 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
 
   auto loadAndQK = [&](auto& S, uint32_t st, int t) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
-    const uint32_t bS = st + wg * BIAS_B, kS = st + R * BIAS_B;
-#pragma unroll
-    for (int nb = 0; nb < keys / 8; nb += 2) {
+    constexpr bool compactT = TAIL_SLOT && (keys == 16);
+    const uint32_t bS = st + wg * (compactT ? L::BIAS_T : BIAS_B);
+    const uint32_t kS = st + R * (compactT ? L::BIAS_T : BIAS_B);
+    if constexpr (compactT) {
       uint32_t r4[4];
-      ldsm4x(r4, bS + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
-      S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
+      ldsm4x(r4, bS + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
+      S[0] = r4[0]; S[1] = r4[1]; S[2] = r4[2]; S[3] = r4[3];
+    } else {
+#pragma unroll
+      for (int nb = 0; nb < keys / 8; nb += 2) {
+        uint32_t r4[4];
+        ldsm4x(r4, bS + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+        S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
+      }
     }
     if constexpr (keys < BK) {
 #pragma unroll
@@ -796,7 +869,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
     fenceR(S); wgFence();
     const uint64_t dk64 = desc64(kS);
     if constexpr (keys == 16) {
-      mmaSTail(S, qa[0], dk64); mmaSTail(S, qa[1], dk64 + 2ull); mmaSTail(S, qa[2], desc32(kS + PL32));
+      mmaSTail(S, qa[0], dk64); mmaSTail(S, qa[1], dk64 + 2ull); mmaSTail(S, qa[2], desc32(kS + (compactT ? L::PL32_T : PL32)));
     } else {
       mmaS(S, qa[0], dk64); mmaS(S, qa[1], dk64 + 2ull); mmaS(S, qa[2], desc32(kS + PL32));
     }
@@ -831,10 +904,11 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
   };
   auto issuePVAndSumL = [&](auto& S, uint32_t st) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
-    const uint32_t vS = st + R * BIAS_B + KV_B;
+    constexpr bool compactT = TAIL_SLOT && (keys == 16);
+    const uint32_t vS = st + R * (compactT ? L::BIAS_T : BIAS_B) + (compactT ? L::KV_T : KV_B);
     float p0, p1;
     __half2 a[keys / 16], b[keys / 16];
-    const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + PL32);
+    const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + (compactT ? L::PL32_T : PL32));
     fenceF(o0); fenceF(o1);
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
@@ -867,29 +941,76 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
   wgWait0();
   softmaxAndScale(Scur, 0);
   uint32_t stCur = su(smem);
+  if constexpr (TAIL_SLOT) {
 #pragma unroll 1
-  for (int t = 0; t < 7; ++t) {
+    for (int t = 0; t < 6; ++t) {
+      issuePVAndSumL(Scur, stCur);
+      wgWait0();
+      fenceF(o0); fenceF(o1);
+      __syncthreads();
+      if (tid == 0) issueTile(t + 2, true);
+      const int sNxt = (t + 1) & 1;
+      barWait(full + sNxt, ((t + 1) >> 1) & 1);
+      stCur = su(smem) + sNxt * L::STAGE;
+      loadAndQK(Scur, stCur, t + 1);
+      wgWait0();
+      softmaxAndScale(Scur, t + 1);
+    }
+    // Tile 6 QK is done (bias [0,24576) dead) and Q is dead; compact tile 8 occupies only [0,9216),
+    // completely disjoint from V6 [30720,36864), so issue both Gate and compact tile 8 BEFORE PV6!
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    __syncthreads();
+    if (tid == 0) {
+      barExpect(qFull + 1, (uint32_t)(R * KV_B));
+      tma3(su(smem) + L::QGS,            &p.mg, qFull + 1, 3 * Wd + h * D, qg0 * BQ,       row);
+      tma3(su(smem) + L::QGS + KV_B,     &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 1) * BQ, row);
+      tma3(su(smem) + L::QGS + 2 * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 2) * BQ, row);
+      const uint32_t stT = su(smem);
+      barExpect(full, L::TAIL_BYTES);
+      tma3(stT,                                      &p.mbT,   full, 8 * BK,            qg0 * BQ,       h);
+      tma3(stT + L::BIAS_T,                          &p.mbT,   full, 8 * BK,            (qg0 + 1) * BQ, h);
+      tma3(stT + 2 * L::BIAS_T,                      &p.mbT,   full, 8 * BK,            (qg0 + 2) * BQ, h);
+      tma3(stT + R * L::BIAS_T,                      &p.mq32T, full, Wd + h * D,        8 * BK,         row);
+      tma3(stT + R * L::BIAS_T + L::PL32_T,          &p.mqT,   full, Wd + h * D + 32,   8 * BK,         row);
+      tma3(stT + R * L::BIAS_T + L::KV_T,            &p.mq32T, full, 2 * Wd + h * D,    8 * BK,         row);
+      tma3(stT + R * L::BIAS_T + L::KV_T + L::PL32_T,&p.mqT,   full, 2 * Wd + h * D + 32, 8 * BK,       row);
+    }
     issuePVAndSumL(Scur, stCur);
     wgWait0();
     fenceF(o0); fenceF(o1);
-    __syncthreads();
-    if (tid == 0) issueTile(t + 2, true);
-    const int sNxt = (t + 1) & 1;
-    barWait(full + sNxt, ((t + 1) >> 1) & 1);
-    stCur = su(smem) + sNxt * L::STAGE;
-    loadAndQK(Scur, stCur, t + 1);
+    barWait(full + 1, 1);
+    stCur = su(smem) + L::STAGE;
+    loadAndQK(Scur, stCur, 7);
     wgWait0();
-    softmaxAndScale(Scur, t + 1);
+    softmaxAndScale(Scur, 7);
+    issuePVAndSumL(Scur, stCur);
+    wgWait0();
+    fenceF(o0); fenceF(o1);
+  } else {
+#pragma unroll 1
+    for (int t = 0; t < 7; ++t) {
+      issuePVAndSumL(Scur, stCur);
+      wgWait0();
+      fenceF(o0); fenceF(o1);
+      __syncthreads();
+      if (tid == 0) issueTile(t + 2, true);
+      const int sNxt = (t + 1) & 1;
+      barWait(full + sNxt, ((t + 1) >> 1) & 1);
+      stCur = su(smem) + sNxt * L::STAGE;
+      loadAndQK(Scur, stCur, t + 1);
+      wgWait0();
+      softmaxAndScale(Scur, t + 1);
+    }
+    if (tid == 0) {
+      barExpect(qFull + 1, (uint32_t)(R * KV_B));
+      tma3(su(smem) + L::QGS,            &p.mg, qFull + 1, 3 * Wd + h * D, qg0 * BQ,       row);
+      tma3(su(smem) + L::QGS + KV_B,     &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 1) * BQ, row);
+      tma3(su(smem) + L::QGS + 2 * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 2) * BQ, row);
+    }
+    issuePVAndSumL(Scur, stCur);
+    wgWait0();
+    fenceF(o0); fenceF(o1);
   }
-  if (tid == 0) {
-    barExpect(qFull + 1, (uint32_t)(R * KV_B));
-    tma3(su(smem) + L::QGS,            &p.mg, qFull + 1, 3 * Wd + h * D, qg0 * BQ,       row);
-    tma3(su(smem) + L::QGS + KV_B,     &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 1) * BQ, row);
-    tma3(su(smem) + L::QGS + 2 * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 2) * BQ, row);
-  }
-  issuePVAndSumL(Scur, stCur);
-  wgWait0();
-  fenceF(o0); fenceF(o1);
   barWait(full, 0);
   {
     uint32_t S[4];
@@ -953,7 +1074,7 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
   static_assert(L::BYTES * 2 <= 232448, "tok90R3OneWave shared memory");
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "tok90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
-  Params p;
+  Params p{};
   const uint64_t pitch = 4 * W;
   const std::array<uint64_t, 3> dims = { pitch, (uint64_t)n, rows };
   const std::array<uint64_t, 2> strides = { pitch * 2, n * pitch * 2 };
@@ -968,6 +1089,25 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   p.biasPre = biasPre && TOK90_BIASPRE;
   const dim3 grid((unsigned)heads, (unsigned)rows, 3u);
+  static const bool r3t = !(getenv("AF3_TOK_R3T") && !atoi(getenv("AF3_TOK_R3T")));
+  if (r3t) {
+    R2TailParams pt{};
+    static_cast<Params&>(pt) = p;
+    pt.mq32T = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+    pt.mqT   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+    pt.mbT   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                          { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+    if (p.e8 > 0.f) {
+      static LF_TLS bool readyT = false;
+      if (!readyT) { CK(cudaFuncSetAttribute(tok90R3OneWaveK<true, R2TailParams>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); readyT = true; }
+      pdlLaunch(tok90R3OneWaveK<true, R2TailParams>, grid, dim3(L::THREADS), (size_t)L::BYTES, pt);
+    } else {
+      static LF_TLS bool readyT = false;
+      if (!readyT) { CK(cudaFuncSetAttribute(tok90R3OneWaveK<false, R2TailParams>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); readyT = true; }
+      pdlLaunch(tok90R3OneWaveK<false, R2TailParams>, grid, dim3(L::THREADS), (size_t)L::BYTES, pt);
+    }
+    return;
+  }
   if (p.e8 > 0.f) {
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(tok90R3OneWaveK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
@@ -985,7 +1125,7 @@ inline void runR2Single(const half* qkvg, const half* bias, int stride, half* ou
   static_assert(L::BYTES * 2 <= 232448, "tok90R2Single shared memory");
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "tok90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
-  Params p;
+  Params p{};
   const uint64_t pitch = 4 * W;
   const std::array<uint64_t, 3> dims = { pitch, (uint64_t)n, rows };
   const std::array<uint64_t, 2> strides = { pitch * 2, n * pitch * 2 };
@@ -1006,7 +1146,26 @@ inline void runR2Single(const half* qkvg, const half* bias, int stride, half* ou
   auto launch = [&](auto e8Tag) {
     constexpr bool E8 = decltype(e8Tag)::value;
     auto go = [&](auto tail) {
-      auto kernel = tok90R2SingleK<NST, E8, decltype(tail)::value, SWZ>;
+      constexpr bool SK = decltype(tail)::value;
+      if constexpr (NST == 2 && !SWZ && SK) {
+        static const bool r2t = !(getenv("AF3_TOK_R2T") && !atoi(getenv("AF3_TOK_R2T")));
+        if (r2t) {
+          using LT = LayR2S<2, true>;
+          static_assert(LT::BYTES * 2 <= 167936 - 2048, "tok90R2SingleK TAIL_SLOT fits 2 CTAs in 164 KiB");
+          R2TailParams pt{};
+          static_cast<Params&>(pt) = p;
+          pt.mq32T = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+          pt.mqT   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+          pt.mbT   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                                { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+          auto kt = tok90R2SingleK<NST, E8, true, SWZ, R2TailParams>;
+          static LF_TLS bool readyT = false;
+          if (!readyT) { CK(cudaFuncSetAttribute(kt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LT::BYTES)); readyT = true; }
+          pdlLaunch(kt, grid, dim3(LT::THREADS), (size_t)LT::BYTES, pt);
+          return;
+        }
+      }
+      auto kernel = tok90R2SingleK<NST, E8, SK, SWZ>;
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
       pdlLaunch(kernel, grid, dim3(L::THREADS), (size_t)L::BYTES, p);

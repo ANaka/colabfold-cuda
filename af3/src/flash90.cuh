@@ -191,6 +191,31 @@ FL90_DEVI void mmaL(float (&d)[4], const uint32_t* a, uint64_t b) {
 FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
+// FA4-style pure-FP16x2 (HFMA2+ALU) exp2(x) for offloading saturated XU pipe (MUFU.EX2.F16) onto idle HFMA2+ALU pipes.
+// Domain [-inf, +15.0]: clamps <=-26 -> n=-26 -> exact +0.0 for -inf & x<=-25.
+// Magic 1566.0f (0x661e, ChatGPT) has +30 built into the low mantissa bits for the two-normal-factor subnormal split
+// (floor((n+30)/2), floor((n+31)/2)); first scale uses exact ALU IADD3 (p + e1 - 0x3C003C00), degree-3 Taylor on [-0.5, 0.5]:
+// max 1 ULP vs MUFU.EX2.F16 across all [-inf,+8], subnormal maxAbsErr 5.54e-8 (< hw 5.95e-8).
+FL90_DEVI uint32_t ex2h2Fma(uint32_t x) {
+  const __half2 hx = __hmax2(asH2(x), __float2half2_rn(-26.0f));
+  const __half2 magic = __float2half2_rn(1566.0f);
+  const __half2 z = __hadd2(hx, magic);
+  const __half2 n = __hsub2(z, magic);
+  const __half2 f = __hsub2(hx, n);
+  const uint32_t zu = asU32(z);
+  const uint32_t e1 = (zu << 9) & 0x7C007C00u;
+  const uint32_t e2 = ((zu + 0x00010001u) << 9) & 0x7C007C00u;
+  __half2 p = __hfma2(f, __float2half2_rn(0.05550411f), __float2half2_rn(0.24022651f));
+  p = __hfma2(f, p, __float2half2_rn(0.69314718f));
+  p = __hfma2(f, p, __float2half2_rn(1.0f));
+  const uint32_t r1 = asU32(p) + e1 - 0x3C003C00u;
+  return asU32(__hmul2(asH2(r1), asH2(e2)));
+}
+template <int EXP_FMA, int KK, int J>
+FL90_DEVI constexpr bool useExpFma() {
+  if constexpr (EXP_FMA == 0) return false;
+  return J == 3;  // 4/16 (25%) XU->FMAheavy offload
+}
 // H100A 87f3d05 / neon 777ba7d: one warp computes 16 rows of P [V | 1] for the 1..16-live-query tail tile, keeping mmaOL FP32 order.
 template <int N>
 FL90_DEVI void warpPV16(float* o, float* l, const uint32_t* p, uint32_t vS, int lane) {
@@ -293,7 +318,7 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PIPE = false, bool PEAKS = false>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PIPE = false, bool PEAKS = false, int EXP_FMA = 0>
 __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
@@ -925,16 +950,24 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
       }
       if constexpr (K8 || D == 64 || (D == 16 && RB) || (MIXED && TAIL_K == 16 && NST == 4)) {
         fenceF(o); fenceF(l);
-#pragma unroll
-        for (int kk = 0; kk < N / 16; ++kk) {
-          S[4 * kk + 0] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 0]), p0)));
-          S[4 * kk + 1] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 1]), p1)));
-          S[4 * kk + 2] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 2]), p0)));
-          S[4 * kk + 3] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 3]), p1)));
+        auto doKk = [&](auto kkTag) {
+          constexpr int kk = decltype(kkTag)::value;
+          const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
+          const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
+          const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
+          const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
+          S[4 * kk + 0] = useExpFma<EXP_FMA, kk, 0>() ? ex2h2Fma(d0) : ex2h2(d0);
+          S[4 * kk + 2] = useExpFma<EXP_FMA, kk, 2>() ? ex2h2Fma(d2) : ex2h2(d2);
+          S[4 * kk + 1] = useExpFma<EXP_FMA, kk, 1>() ? ex2h2Fma(d1) : ex2h2(d1);
+          S[4 * kk + 3] = useExpFma<EXP_FMA, kk, 3>() ? ex2h2Fma(d3) : ex2h2(d3);
           asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
           wgFence();
           issueOL(kk);
-        }
+        };
+        doKk(std::integral_constant<int, 0>{});
+        if constexpr (N >= 32) doKk(std::integral_constant<int, 1>{});
+        if constexpr (N >= 48) doKk(std::integral_constant<int, 2>{});
+        if constexpr (N >= 64) doKk(std::integral_constant<int, 3>{});
       } else {
 #pragma unroll
         for (int nb = 0; nb < N / 8; ++nb) {
@@ -1080,17 +1113,25 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
             ? (startBaseFixed + (uint32_t)s * ((2u * KV_ROW >> 4) - (2u * KV_ROW << 12)))
             : ((vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12));
         fenceF(o); fenceF(l);
-#pragma unroll
-        for (int kk = 0; kk < N / 16; ++kk) {
-          S[4 * kk + 0] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 0]), p0)));
-          S[4 * kk + 1] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 1]), p1)));
-          S[4 * kk + 2] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 2]), p0)));
-          S[4 * kk + 3] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 3]), p1)));
+        auto doKkPipe = [&](auto kkTag) {
+          constexpr int kk = decltype(kkTag)::value;
+          const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
+          const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
+          const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
+          const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
+          S[4 * kk + 0] = useExpFma<EXP_FMA, kk, 0>() ? ex2h2Fma(d0) : ex2h2(d0);
+          S[4 * kk + 2] = useExpFma<EXP_FMA, kk, 2>() ? ex2h2Fma(d2) : ex2h2(d2);
+          S[4 * kk + 1] = useExpFma<EXP_FMA, kk, 1>() ? ex2h2Fma(d1) : ex2h2(d1);
+          S[4 * kk + 3] = useExpFma<EXP_FMA, kk, 3>() ? ex2h2Fma(d3) : ex2h2(d3);
           asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
           wgFence();
           const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
           mmaOL(l, o, S + 4 * kk, vd);
-        }
+        };
+        doKkPipe(std::integral_constant<int, 0>{});
+        if constexpr (N >= 32) doKkPipe(std::integral_constant<int, 1>{});
+        if constexpr (N >= 48) doKkPipe(std::integral_constant<int, 2>{});
+        if constexpr (N >= 64) doKkPipe(std::integral_constant<int, 3>{});
         wgCommit();
         if constexpr (N2 > 0) {
           uint32_t next[N2 / 4];
@@ -1327,10 +1368,12 @@ inline void mixedQueriesN(const Params& p, int sms) {
     if constexpr (NST == 4) {
       static const bool cl2Env = !(getenv("AF3_FL_CL2") && !atoi(getenv("AF3_FL_CL2")));
       static const bool peaksEnv = !(getenv("AF3_FL_PEAKS") && !atoi(getenv("AF3_FL_PEAKS")));
+      static const bool expFmaEnv = !(getenv("AF3_FL90_EXPFMA") && !atoi(getenv("AF3_FL90_EXPFMA")));
       if (cl2Env && (blocks & 1u) == 0u) {
-        auto launchCl2 = [&](auto peaksTag) -> bool {
+        auto launchCl2 = [&](auto peaksTag, auto expTag) -> bool {
           constexpr bool usePeaks = decltype(peaksTag)::value;
-          auto kCl2 = flash90K<4, NST, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, true, usePipe, usePeaks>;
+          constexpr int expFma = decltype(expTag)::value;
+          auto kCl2 = flash90K<4, NST, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, true, usePipe, usePeaks, expFma>;
           static LF_TLS int cl2Ok = -1;
           if (cl2Ok < 0) {
             int dev = 0, clSup = 0; CK(cudaGetDevice(&dev));
@@ -1364,10 +1407,14 @@ inline void mixedQueriesN(const Params& p, int sms) {
           CK(cudaLaunchKernelEx(&cfg, kCl2, p));
           return true;
         };
+        auto dispatchExp = [&](auto peaksTag) -> bool {
+          if (expFmaEnv) return launchCl2(peaksTag, std::integral_constant<int, 1>{});
+          return launchCl2(peaksTag, std::integral_constant<int, 0>{});
+        };
         if constexpr (LAST == 16 && usePipe) {
-          if (peaksEnv ? launchCl2(std::true_type{}) : launchCl2(std::false_type{})) return;
+          if (peaksEnv ? dispatchExp(std::true_type{}) : launchCl2(std::false_type{}, std::integral_constant<int, 0>{})) return;
         } else {
-          if (launchCl2(std::false_type{})) return;
+          if (launchCl2(std::false_type{}, std::integral_constant<int, 0>{})) return;
         }
       }
     }
