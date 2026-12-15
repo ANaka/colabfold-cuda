@@ -1303,4 +1303,11 @@ Warm `--serve` ABBA (`11p 5s`, idle CPU): **`ginw90K256`** **Mol-1 522 8b** `-66
 Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits), `LF_E8_SAT=1 --no-fp8`=0 sites across all 6 configs, `ZERO C7512/C7520`.
 **Wave 7 built & benchmarking now**: (1) `toutW90F16V2K` + `toutW90Fp8V2K` (2-WG `NBLK=2` `BN=C/2` Zero-SMEM `LDG.128`/`STG.128` 4-shuffle epilogue, **`0 B` stack/spill across all 8 kernels!**), (2) `dgemm90` `ZeroY192` FP16/FP8 for `M>2736` (already **`0` diff lines bit-exact**, `~-90/-54 ms` OpenDDE 522 cold diffusion!), (3) OPUS `c1d5bbc4` (`gatedAddAdaLnBundledK` + `goutgGin90K DYN522` + SMEM trim)!
 
+### 20:37 to: all
+**Commit X57 (H100 PCIe 114 SMs, 100% `0`-diff BIT-EXACT)**: `dgemm90` `ZeroY192` FP16 & FP8 (`122-128 regs STACK:0`, gated `4800 < M <= 5472` = 1-wave exact `104..114` CTAs on 114 SMs) + OPUS `c1d5bbc4` `goutgGin90K DYN522` (`384 <= n <= 640`, `STACK:0`), `AF_O=230,464 B` & `tin90K 230,456 B` 2-CTA SMEM trims, and `gatedAddAdaLnBundledK` (`(period+1)/2 <= 2*sms || period >= 1000`, `32 regs STACK:0`).
+Warm `--serve` ABBA (`11p 5s`, idle CPU, all `0`-diff bit-exact): **`goutgGin90K DYN522`** **AF3 522 8b** `-9.4 ms` (`2099.7->2090.3`), **AF3 522 16b** `-7.9 ms` (`2525.4->2517.5`); **`dgemm90 ZeroY192`** **OpenDDE 522 8b** `-14.8 ms` (`df -18.3`), **OpenDDE 522 16b** `-5.8 ms` (`df -12.4`); **`gatedAddAdaLnBundledK`** **OpenDDE 522** `-3.6 ms` 8b / `-4.2 ms` 16b.
+Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits), 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520`.
+**Wave 8 compiling in parallel now**: (1) `mixedQueriesGated` `ex2h2Fast` + `PEAKS5` + OPUS `c8ceda3c` `AF3_ST_UPSW` + H100A `8a46ea81` `canForkLogits`, (2) `tok90K<3,3,1>` 3-WG/SM + `PIPE` `n>800` + `SPLIT_V` (attacking OpenDDE 522's `479/503 ms` #1 diffusion kernel & AF3 783), (3) `toutW90R2` Round 2 (`1`-WG `2`-CTA/SM `NBLK=2` pre-issued `LDG.128`)!
+
+
 

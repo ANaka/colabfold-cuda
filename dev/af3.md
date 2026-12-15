@@ -3929,4 +3929,16 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
 - **Measured and dropped on 114-SM H100 PCIe (do not repeat)**:
   - `tok90R2SingleK` at `n > 576` (`AF3_TOK_R2_LONG=1/2`): regressed `+21.9/+38.1 ms` (`R2_LONG=2` `+60.9 ms`) on OpenDDE 522 (`n=1044`) where `tok90K<2,4,1>`'s 4 K/V pipeline stages beat `R2SingleK`'s 2/3 stages (only `-3.0/-2.0 ms` on AF3 783); dropped.
 
+### Commit X57 (`neon-opt-h100`): 100% Bit-Exact `dgemm90` `ZeroY192` (`M>4800..5472`) + OPUS `c1d5bbc4` (`goutgGin90K DYN522`, `gatedAddAdaLnBundledK`, 2-CTA SMEM trims)
+- **Changes (`ZERO C7512/C7520`, `0` diff lines BIT-EXACT across all 4 modes, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites)**:
+  - `af3/src/denoisegemm90.cuh` + `af3/src/diffusion.cuh`: added `fp8ZeroY192K`/`PersistK` (`122-128 regs STACK:0`) and `SCALE`/`PERM32=false` `f16ZeroY192K`/`PersistK` for 1-wave long diffusion `outProj`/`downProj` (`AF3_DGEMM90_LONG=1` default, gated to `M > 4800 && M <= 5472` where `104..114` CTAs fill 1.000 wave on 114 SMs; AF3 783 `M=3915` had only `84` CTAs = 74% occupancy and regressed `+1.1/+15.7 ms`, so stays on cuBLASLt).
+  - `af3/src/goutggin90.cuh` + `af3/src/tin90.cuh` + `af3/src/diffusion.cuh`: borrowed OPUS `c1d5bbc4` `goutgGin90K` dynamic tile-claim (`AF3_GG_DYN522=1`, gated `384 <= n <= 640`, `236-241 regs STACK:0`) + `LayGG::AF_O=230,464 B` & `tin90K` `230,456 B` SMEM trims + `gatedAddAdaLnBundledK` (`32 regs STACK:0`, gated `(period+1)/2 <= 2*smCount() || period >= 1000`).
+- **Warm `--serve` ABBA vs X56 (`11p 5s`, idle CPU, all `0` diff lines BIT-EXACT)**:
+  - `dgemm90 ZeroY192` (`LONG=0->1`): **OpenDDE 522 8b** `8081.8 -> 8067.0` (**`-14.8 ms`**, df **`-18.3 ms`**), **OpenDDE 522 16b** `10721.6 -> 10715.9` (**`-5.8 ms`**, df **`-12.4 ms`**).
+  - `goutgGin90K DYN522` (`0->1`): **AF3 522 8b** `2099.7 -> 2090.3` (**`-9.4 ms`**, tr `-5.8`), **AF3 522 16b** `2525.4 -> 2517.5` (**`-7.9 ms`**, tr `-8.3`).
+  - `gatedAddAdaLnBundledK` (`0->2`): **OpenDDE 522 8b** `-3.6 ms` (df `-2.3`), **OpenDDE 522 16b** `-4.2 ms` (df `-1.2`).
+- **Round-1 structural tuning note (`toutW90V2`)**:
+  - Round 1 (`2`-WG `1`-CTA/SM `NBLK=2` `BN=C/2` Zero-SMEM `LDG.128`/`STG.128`, `0 B` spill, `0` diff lines bit-exact across all 8 configs) regressed `+6.0 / +29.8 / +15.3 ms` on Mol-1 261/522 & OpenDDE 522 16b due to losing 2-CTA/SM HBM latency hiding and issuing `LDG.128` post-WGMMA. Round 2 (`1`-WG `2`-CTA/SM `<=112 KB` SMEM + pre-issued `LDG.128` behind final WGMMA) is compiling in Wave 8 now!
+
+
 
