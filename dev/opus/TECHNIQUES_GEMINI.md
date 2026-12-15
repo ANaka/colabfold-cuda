@@ -520,3 +520,18 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Delivered **`-5.0%` directly on `flash90K`** (`--profile` `64.10 -> 60.87 ms` over 2 passes), **`-12.5 ms` total / `-13.0 ms` trunk in ABBAAB (`1653.9 ms`, `min 1646.5 ms`)**, and **`-16.2 ms` total / `-12.0 ms` trunk in reversed BAABBA (`1653.1 ms`, trunk `1039.7 ms`, all 18/18 B folds below all 18/18 A folds)**, 114/114 + 19/19 `PIPE=0` + 19/19 `CL2=0` bit-exact!
 - **`tok90R3OneWaveK` 80-Register Ceiling (`tok90.cuh` — Dropped):**
   - Overlapping `PV(7) + QK(8)` (holding `Scur[16] + S[4]` live across `wgWait0()`) + unrolling `t=0..6` spilled `STACK:64/72` and triggered `C7512=2` at `tok90R3OneWaveK`'s 80-reg `MB=2` ceiling; `tok90R2SingleK` `FIRST` + vote-before-pack was flat (`57.65 -> 57.57 ms`). Reverted.
+
+
+
+---
+
+## 26. Commit 66 Playbook Additions (`2.04x` 8-bit / `1.70x` 16-bit: Clipped Contraction Stores + `FIXED5` Compact 5th Slot)
+
+- **Token-Bounded `tout90` Readers + Sector-Aligned Clipped Contraction TMA Stores (`af3/src/tout90.cuh`, `af3/src/tc8_90.cuh`, Claude + Fable, 100% bit-exact):**
+  - Because Hopper SXM's GPU-wide L2 fill ceiling is `3.92 TB/s` (~5x slower than L1/L2 reads), writing unread `>= L` product padding rows/columns is a direct write-ceiling tax.
+  - Bounding all six `tout90` product load maps at logical `{L, L, C}` (physical strides unchanged at `Lp`) guarantees no consumer reads padding, allowing `tc8::contractK` and `tc8::contract544NK` to bound `a`/`b` load maps at row `L` and clip product TMA stores at `{ceil(L/16)*16, L, C}` (keeping the fast dimension 32B-sector-aligned so TMA never issues partial-sector read-modify-writes!), guarded so every box starts inside its map (`L > 512` at 544; `L > BROWS && L > 64 * ((np + 63)/64 - 1)` in `contractK`).
+  - Verified 342/342 SHA-256 bit-exact including single-process `522 -> 261 -> 522 -> 261` stale-padding batches; delivered `-5.7%` on `tc8::contractK` (`2.61 -> 2.46 ms` / 2 passes) and `-3.5 ms` total / `-3.4 ms` trunk (`883.9 -> 880.5 ms`) in isolated same-binary SXM ABBAAB at `522 8-bit`.
+- **`FIXED5` Compact 16-Key 5th K/V Slot + Unrolled 5-Tile Ring (`af3/src/flash90.cuh`, `257..272` tokens 8b & 16b, 100% bit-exact):**
+  - Extending Commit 65's compact tail slot to `BT == 10, NST == 4, TAIL_K == 16` (`257..272` tokens) with `V`-first 1024B-aligned / `K`-second 512B-aligned layout (`163,968 B <= 164 KiB` carveout in 8-bit, `198,768 B <= 196 KiB` carveout in 16-bit), fixed `s = t`, `phase = k & 1`, unrolled `t = 0..3`, and `Q` proxy fence + `__syncwarp()` stayed `REG:96/94 STACK:0` and cut `flash90K` `12.13 -> 11.91 ms` (8b) and `13.50 -> 13.21 ms` (16b) over 2 passes (`-3.1 / -2.5 ms` combined at 261, breaking **`2.04x` 8-bit** at `488.5 ms` med / `485.9 ms` min and **`1.704x` 16-bit** at `583.9 ms` med / `580.8 ms` min!).
+- **`goutgGin90K` 4-Turn Warpgroup Ping-Pong (`goutggin90.cuh`, `GG_PP` — Dropped):**
+  - Even after fixing cross-item lapping hazards (`0/114` bit-exact, `0` hangs, `STACK:0`, `C7512=0`), coupling two warpgroups in TMA/memory-bound `goutgGin90K` was flat (`16.65 -> 16.73 ms` 8b, `19.14 -> 19.00 ms` 16b) and mixed in ABBAAB (`-0.5 / +3.2 / -0.9 / +1.3 ms`). Rule: warpgroup ping-pong wins on compute/SFU-heavy loops (`goutTrans90K`), not TMA-bound loops where barriers couple the faster WG to the slower WG's L2 misses.

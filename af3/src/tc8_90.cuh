@@ -517,7 +517,7 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
     // load there is zeros without the traffic, and the product's padding rows and columns are zeros. K stays np - every
     // term of every sum. AF3_TC544_L=0: the rows to np, as before
     static const int envL = getenv("AF3_TC544_L") ? atoi(getenv("AF3_TC544_L")) : 1;
-    const int rows = (envL && L > 0 && L < np) ? L : np;
+    const int rows = (envL && L > 512 && L < np) ? L : np;    // (L > 512: every load and store box starts inside the map)
     Params544 pr{};
     pr.ma128 = map3L544(a, np, np, cs, C, 128u, (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_128B, rows);
     pr.ma32  = map3L544(a, np, np, cs, C, 32u,  (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_32B, rows);
@@ -528,7 +528,10 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
     pr.trig = trig544;
     if (envN) {
       // (np > 512: each of the 64-row stores has rows inside the plane, each item columns)
-      pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)np, (uint64_t)np, (uint64_t)C }, { (uint64_t)np * 2, (uint64_t)cs * 2 },
+      // (AF3_TC544_LS=1: the product's rows from L up and columns from L's sector up - zeros - are not stored: as AF3_TC8_LS below)
+      static const int envLS5 = getenv("AF3_TC544_LS") ? atoi(getenv("AF3_TC544_LS")) : 1;
+      const int pdr = (envLS5 && rows < np) ? rows : np, pdc = std::min(np, (pdr + 15) / 16 * 16);
+      pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)pdc, (uint64_t)pdr, (uint64_t)C }, { (uint64_t)np * 2, (uint64_t)cs * 2 },
                          { (uint32_t)BN5N, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
       pr.items = 4 * C;
       const unsigned gridN = (unsigned)std::min(pr.items, sms);
@@ -553,13 +556,24 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
   }
   if (np < 160) return false;
   Params pr;
-  const std::array<uint64_t, 3> dims = { (uint64_t)np, (uint64_t)np, (uint64_t)C };
+  // (fable) As at 544: the planes' rows from L up are padding (np 288 for 261 tokens: 9% of each plane), so the load maps
+  // end at L - a load there is zeros without the traffic - and K stays np. AF3_TC8_L=0: the rows to np, as before
+  static const int envL8 = getenv("AF3_TC8_L") ? atoi(getenv("AF3_TC8_L")) : 1;
+  // (only where every box of a's and b's rows and of the product still starts inside its map: b's second half at row
+  // BROWS, the last 64-row block of a. The K boxes are as they were)
+  const int rows = (envL8 && L < np && L > BROWS && L > 64 * ((np + 63) / 64 - 1)) ? L : np;
+  // (fable) AF3_TC8_LS=1: the product's rows from L up and its columns from L's 32-byte sector up (zeros, by the above) are
+  // not stored either - 14% of the product at 261 tokens, and a write is the dear half of the traffic (a row cut inside a
+  // sector costs what it saves: measured). Only where no reader of the product goes past L
+  static const int envLS = getenv("AF3_TC8_LS") ? atoi(getenv("AF3_TC8_LS")) : 1;
+  const int pdr = (envLS && rows < np) ? rows : np, pdc = std::min(np, (pdr + 15) / 16 * 16);
+  const std::array<uint64_t, 3> dims = { (uint64_t)np, (uint64_t)rows, (uint64_t)C };
   const std::array<uint64_t, 2> str = { (uint64_t)np, (uint64_t)cs };
   pr.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, str, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   pr.ma2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, str, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
   pr.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dims, str, { 128, (uint32_t)BROWS, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   pr.mb2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dims, str, { 32, (uint32_t)BROWS, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
-  pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dims, { (uint64_t)np * 2, (uint64_t)cs * 2 },
+  pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)pdc, (uint64_t)pdr, (uint64_t)C }, { (uint64_t)np * 2, (uint64_t)cs * 2 },
                      { (uint32_t)BROWS, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   pr.np = np; pr.alpha = alpha;
   static const int trigEnv = pdlTrigMode("AF3_TC8_TRIG");

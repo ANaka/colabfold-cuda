@@ -244,27 +244,33 @@ struct RBLay {
   static constexpr int QGB = R * QSTR;
   static constexpr bool ZERO_Y = (YB == 2 && (D == 32 || D == 64));
   static constexpr int QSLOTS = (LONG_BIAS || KEEP_KV || ((RB || TQ >= 3) && !K8)) ? 1 : 2;
-  // Nine tiles (513..528 tokens): two laps of four full slots plus a dedicated fifth tail slot (H100A ebe663a8).
-  // E8 (FIXED8) uses 5 full slots; 16-bit (FIXED16) uses 4 full slots + a compact 16-key tail K/V & bias slot (225,392 B).
-  static constexpr bool FIXED8  = MIXED &&  K8 && NST == 4 && BT == 18 && TAIL_K == 16;
-  static constexpr bool FIXED16 = MIXED && !K8 && NST == 4 && BT == 18 && TAIL_K == 16;
-  static constexpr bool FIXED   = FIXED8 || FIXED16;
+  // Nine tiles (513..528) and five tiles (257..272) use fixed ring slots plus a dedicated fifth tail slot (H100A ebe663a8 / FIXED16 / FIXED5).
+  // E8 9-tile (FIXED8) uses 5 full slots; 16-bit 9-tile (FIXED16) uses 4 full slots + compact 16-key tail K/V & bias;
+  // 5-tile (FIXED5, 8-bit & 16-bit) uses 4 full slots + compact 16-key tail K/V with full bias (stays in 164/196 KiB carveouts).
+  static constexpr bool FIXED8       = MIXED &&  K8 && NST == 4 && BT == 18 && TAIL_K == 16;
+  static constexpr bool FIXED16      = MIXED && !K8 && NST == 4 && BT == 18 && TAIL_K == 16;
+  static constexpr bool FIXED5       = MIXED &&        NST == 4 && BT == 10 && TAIL_K == 16;
+  static constexpr bool FIXED        = FIXED8 || FIXED16 || FIXED5;
+  static constexpr bool COMPACT_KV   = FIXED16 || FIXED5;
+  static constexpr bool COMPACT_BIAS = FIXED16;
   static constexpr int SLOTS = NST + (FIXED ? 1 : 0);
-  static constexpr int K_B_T = 16 * D * 2;
-  static constexpr int KV_ROW_T = 2 * K_B_T;
+  static constexpr int K_B_T = K8 ? (16 * D) : (16 * D * 2);
+  static constexpr int V_B_T = 16 * D * 2;
+  static constexpr int KV_ROW_T = K_B_T + V_B_T;
   static constexpr int BIAS_T = BQ * 16 * 2;
-  static constexpr int BIAS_PLANE = FIXED16 ? (8 * BIAS_B + BIAS_T) : ((BT / 2) * BIAS_B);
+  static constexpr int BIAS_PLANE = COMPACT_BIAS ? (8 * BIAS_B + BIAS_T) : ((BT / 2) * BIAS_B);
   // Paired queries use two K/V rows and two bias planes. A singleton uses four rows and one plane (H100A 0a86c84).
-  static constexpr int MIXED_P = FIXED16
+  static constexpr int MIXED_P = COMPACT_KV
       ? (NST * 2 * KV_ROW + 2 * KV_ROW_T + 2 * BIAS_PLANE)
       : (SLOTS * 2 * KV_ROW + BT * BIAS_B + (BT == 10 && !K8 ? 8192 : 0));
-  static constexpr int MIXED_S = FIXED16
+  static constexpr int MIXED_S = COMPACT_KV
       ? (NST * 4 * KV_ROW + 4 * KV_ROW_T + BIAS_PLANE)
       : (SLOTS * 4 * KV_ROW + (BT / 2) * BIAS_B);
   static constexpr int MIXED_RING = MIXED_P >= MIXED_S ? MIXED_P : MIXED_S;
   static_assert(!MIXED || MIXED_S <= MIXED_RING);
   static_assert(!FIXED8  || MIXED_S <= MIXED_P);
   static_assert(!FIXED16 || MIXED_RING == 206848);
+  static_assert(!FIXED5  || (K8 ? MIXED_RING == 145408 : MIXED_RING == 180224));
   static constexpr int O_ONES = MIXED ? MIXED_RING : NST * STG + (KEEP_KV ? BT * KV_ROW : 0);
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
@@ -295,7 +301,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
   static_assert(!PIPE || (MIXED && NST == 4 && SHORT_K && TAIL_K == 16 && R == 4 && D == 32),
                 "flash90 PIPE requires MIXED NST=4 SHORT_K TAIL_K=16");
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, TQ_OV, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, (int)sizeof(OT), PIPE, TAIL_K>;
-  constexpr bool fixed = L::FIXED, fixed16 = L::FIXED16;
+  constexpr bool fixed = L::FIXED, fixed5 = L::FIXED5, compactKV = L::COMPACT_KV, compactBias = L::COMPACT_BIAS;
+  constexpr int tailT = fixed5 ? 4 : 8;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -316,7 +323,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
   const int boundary = (queries >> 1) * 4 * pairedB;
   const bool paired = MIXED && (int)blockIdx.x < boundary;
   const int queryTiles = paired ? 2 : TQ;
-  const int biasPlaneBytes = fixed16 ? L::BIAS_PLANE : (tiles * BIAS_B);
+  const int biasPlaneBytes = compactBias ? L::BIAS_PLANE : (tiles * BIAS_B);
   if (tid == 0) {
     for (int s = 0; s < L::SLOTS; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
@@ -368,8 +375,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
                            SHORT_K == (TAIL_K < BK) && !LONG_BIAS && !KEEP_KV));
   const int rowCount = paired ? 2 : RR;
   const int stageBytes = MIXED ? rowCount * KV_ROW : STG;
-  const int tailOff = fixed16 ? (NST * stageBytes) : 0;
-  const int biasOffset = fixed16 ? (tailOff + rowCount * L::KV_ROW_T) : (MIXED ? L::SLOTS * stageBytes : L::O_BIASR);
+  const int tailOff = compactKV ? (NST * stageBytes) : 0;
+  const int biasOffset = compactKV ? (tailOff + rowCount * L::KV_ROW_T) : (MIXED ? L::SLOTS * stageBytes : L::O_BIASR);
   const unsigned mId = (unsigned)blockIdx.x - (paired ? 0u : (unsigned)boundary);
   const unsigned mBlk = (unsigned)(paired ? pairedB : singleB);
   const unsigned mGroup = MIXED ? (mId / mBlk) : 0u;
@@ -484,19 +491,19 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
               for (int tq = 0; tq < queryTiles; ++tq)
                 for (int t = ((rank + tq * tiles) & 1); t < tiles; t += 2)
                   tma3Mcast(su(smem) + biasOffset + tq * biasPlaneBytes + t * BIAS_B,
-                            (fixed16 && t == 8) ? &p.mq8 : &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h, 3u);
+                            (compactBias && t == 8) ? &p.mq8 : &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h, 3u);
             } else {
               for (int tq = 0; tq < queryTiles; ++tq)
                 for (int t = 0; t < tiles; ++t)
                   tma3(su(smem) + biasOffset + tq * biasPlaneBytes + t * BIAS_B,
-                       (fixed16 && t == 8) ? &p.mq8 : &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
+                       (compactBias && t == 8) ? &p.mq8 : &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
             }
           } else {
             barExpect(bBar, queryTiles * biasPlaneBytes);
             for (int tq = 0; tq < queryTiles; ++tq)
               for (int t = 0; t < tiles; ++t)
                 tma3(su(smem) + biasOffset + tq * biasPlaneBytes + t * BIAS_B,
-                     (fixed16 && t == 8) ? &p.mq8 : &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
+                     (compactBias && t == 8) ? &p.mq8 : &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
           }
         }
       }
@@ -515,18 +522,24 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
         }
         if constexpr (QSLOTS == 2) issueQG(k + 1);
         auto prodTile = [&](int t) {
-          const int s = fixed ? (t == 8 ? 4 : (t & 3)) : (int)(u % NST);
-          if (fixed ? (k > 0 || (t >= 4 && t < 8)) : (u >= NST))
-            barWait(empty + s, (fixed ? (t == 8 ? (k - 1u) : (uint32_t)(t < 4)) : ((u / NST) - 1u)) & 1u);
-          if constexpr (fixed16) {
-            if (t == 8) {
+          const int s = fixed ? (t == tailT ? 4 : (t & 3)) : (int)(u % NST);
+          if (fixed5 ? (k > 0) : fixed ? (k > 0 || (t >= 4 && t < 8)) : (u >= NST))
+            barWait(empty + s, (fixed5 ? (k - 1u) : fixed ? (t == 8 ? (k - 1u) : (uint32_t)(t < 4)) : ((u / NST) - 1u)) & 1u);
+          if constexpr (compactKV) {
+            if (t == tailT) {
               barExpect(full + 4, rowCount * L::KV_ROW_T);
 #pragma unroll
               for (int r = 0; r < RR; ++r) {
                 if (r >= rowCount) continue;
-                const uint32_t dst = su(smem) + (uint32_t)(tailOff + r * L::KV_ROW_T);
-                tma3(dst,            &p.mk8, full + 4, Wd + h * D,     8 * BK, row0 + r);
-                tma3(dst + L::K_B_T, &p.mk8, full + 4, 2 * Wd + h * D, 8 * BK, row0 + r);
+                const uint32_t dstV = su(smem) + (uint32_t)(tailOff + r * L::V_B_T);
+                const uint32_t dstK = su(smem) + (uint32_t)(tailOff + rowCount * L::V_B_T + r * L::K_B_T);
+                if constexpr (K8) {
+                  tma3(dstK, &p.mq8, full + 4, 2 * Wd + h * D, tailT * BK, row0 + r);
+                  tma3(dstV, &p.mg,  full + 4, 2 * Wd + h * D, tailT * BK, row0 + r);
+                } else {
+                  tma3(dstK, &p.mk8, full + 4, Wd + h * D,     tailT * BK, row0 + r);
+                  tma3(dstV, &p.mk8, full + 4, 2 * Wd + h * D, tailT * BK, row0 + r);
+                }
               }
             } else {
               const uint32_t st = su(smem) + s * (2 * KV_ROW);
@@ -535,7 +548,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
               for (int r = 0; r < RR; ++r) {
                 if (r >= rowCount) continue;
                 const int row = (r >= 2) ? (r - 2 + 2 * NST) : r;
-                tma3(st + row * KV_ROW,       &p.mq, full + s, Wd + h * D,     t * BK, row0 + r);
+                if constexpr (K8) tma3(st + row * KV_ROW, &p.mk8, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+                else              tma3(st + row * KV_ROW, &p.mq,  full + s, Wd + h * D,     t * BK, row0 + r);
                 tma3(st + row * KV_ROW + K_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
               }
             }
@@ -588,7 +602,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
   OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * (LONG_BIAS && !K8 ? 8 : 16) * D;
   constexpr bool BROAD_KV = MIXED || LONG_BIAS || (D == 64 && ROW_HEADS);
-  constexpr int bankStride = fixed16 ? (2 * NST) : (2 * L::SLOTS);
+  constexpr int bankStride = compactKV ? (2 * NST) : (2 * L::SLOTS);
   const int bankRow = (wg & 1) + (!paired && wg >= 2 ? bankStride : 0);
   const uint32_t kvOff = fixed ? __shfl_sync(~0u, (uint32_t)(bankRow * KV_ROW), 0)
                                : BROAD_KV ? __shfl_sync(~0u, (uint32_t)((paired ? wg % 2 : wg % RR) * KV_ROW), 0)
@@ -720,7 +734,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
       }
     };
     loadGate();
-    if constexpr (QSLOTS == 1 || !MIXED) {
+    if constexpr (QSLOTS == 1 || !MIXED || fixed5) {
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       __syncwarp();
     }
@@ -738,13 +752,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
     static_assert(TAIL_K == 16 || D == 32, "32/48-key tails need D=32");
     auto attend = [&](int t, auto width) {
       constexpr int N = decltype(width)::value;
-      const int s = fixed ? (t == 8 ? 4 : (t & 3)) : (int)(u % NST);
-      barWait(full + s, (fixed ? (t == 8 ? k : (uint32_t)(t >> 2)) : (u / NST)) & 1u);
+      const int s = fixed ? (t == tailT ? 4 : (t & 3)) : (int)(u % NST);
+      barWait(full + s, (fixed5 ? k : fixed ? (t == 8 ? k : (uint32_t)(t >> 2)) : (u / NST)) & 1u);
       const uint32_t st = su(smem) + s * (fixed ? 2 * KV_ROW : stageBytes);
       const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + wq * biasPlaneBytes + t * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
       uint32_t S[N / 4];
       if (!shortQuery || warp == 0) {
-        if constexpr (fixed16 && N == 16) {
+        if constexpr (compactBias && N == 16) {
           uint32_t r4[4];
           ldsm4x(r4, bt + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
           S[0] = r4[0]; S[1] = r4[1]; S[2] = r4[2]; S[3] = r4[3];
@@ -770,13 +784,15 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
 #pragma unroll
         for (int j = 0; j < N / 4; ++j) S[j] = 0u;
       }
-      const uint32_t addr = (fixed16 && N == 16)
-          ? (su(smem) + (uint32_t)(tailOff + wr * L::KV_ROW_T))
+      const uint32_t addr = (compactKV && N == 16)
+          ? (su(smem) + (uint32_t)(tailOff + rowCount * L::V_B_T + wr * L::K_B_T))
           : fixed ? (su(smem) + kvOff + s * (2 * KV_ROW))
                   : (st + (RB ? 0 : TQ * BIAS_B) + kvOff);
       const uint32_t kS = KEEP_KV ? (su(smem) + NST * STG + t * KV_ROW)
                                   : (BROAD_KV ? __shfl_sync(~0u, addr, 0) : addr);
-      const uint32_t vS = kS + ((fixed16 && N == 16) ? L::K_B_T : K_B);
+      const uint32_t vS = (compactKV && N == 16)
+          ? __shfl_sync(~0u, su(smem) + (uint32_t)(tailOff + wr * L::V_B_T), 0)
+          : (kS + K_B);
       fenceR(S);
       wgFence();
       if constexpr (N == 16 && !K8) {
@@ -881,7 +897,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
       // Joined P[V | 1] WGMMA (m64n24/40/72k16 via B leading-dim offset to O_ONES, H100A 731f257/162802f).
       // For FP8 (K8) and D==64, overlap 4-way SFU (ex2h2) with Tensor (mmaOL) using in-place S[4*kk+j] and 1 wgCommit.
       // For 16-bit D<=32 (!K8 && D<=32, R=4 96-reg budget), batch ex2h2 before mmaOL so ptxas stays at 0 spills.
-      const uint32_t start = (fixed && !(fixed16 && N == 16))
+      const uint32_t start = (fixed && !(compactKV && N == 16))
           ? (startBaseFixed + (uint32_t)s * ((2u * KV_ROW >> 4) - (2u * KV_ROW << 12)))
           : ((vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12));
       auto issueOL = [&](int kk) {
@@ -939,7 +955,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
       auto loadQK = [&](int t, uint32_t uu, auto& S, auto width) {
         constexpr int N = decltype(width)::value;
         const uint32_t bt = su(smem) + (uint32_t)(biasOffset + wq * biasPlaneBytes + t * BIAS_B);
-        if constexpr (fixed16 && N == 16) {
+        if constexpr (compactBias && N == 16) {
           uint32_t r4[4];
           ldsm4x(r4, bt + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
           S[0] = r4[0]; S[1] = r4[1]; S[2] = r4[2]; S[3] = r4[3];
@@ -960,10 +976,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
             if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
           }
         }
-        const int s = fixed ? (t == 8 ? 4 : (t & 3)) : (int)(uu % NST);
-        barWait(full + s, (fixed ? (t == 8 ? k : (uint32_t)(t >> 2)) : (uu / NST)) & 1u);
-        const uint32_t kS = (fixed16 && N == 16)
-            ? __shfl_sync(~0u, su(smem) + (uint32_t)(tailOff + wr * L::KV_ROW_T), 0)
+        const int s = fixed ? (t == tailT ? 4 : (t & 3)) : (int)(uu % NST);
+        barWait(full + s, (fixed5 ? k : fixed ? (t == 8 ? k : (uint32_t)(t >> 2)) : (uu / NST)) & 1u);
+        const uint32_t kS = (compactKV && N == 16)
+            ? __shfl_sync(~0u, su(smem) + (uint32_t)(tailOff + rowCount * L::V_B_T + wr * L::K_B_T), 0)
             : fixed ? (su(smem) + kvOff + s * (2 * KV_ROW))
                     : (su(smem) + s * stageBytes + kvOff);
         fenceR(S);
@@ -991,9 +1007,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
         uint32_t S[N / 4];
 #pragma unroll
         for (int i = 0; i < N / 4; ++i) S[i] = carry[i];
-        const int s = fixed ? (t == 8 ? 4 : (t & 3)) : (int)(u % NST);
-        const uint32_t vS = (fixed16 && N == 16)
-            ? (__shfl_sync(~0u, su(smem) + (uint32_t)(tailOff + wr * L::KV_ROW_T), 0) + L::K_B_T)
+        const int s = fixed ? (t == tailT ? 4 : (t & 3)) : (int)(u % NST);
+        const uint32_t vS = (compactKV && N == 16)
+            ? __shfl_sync(~0u, su(smem) + (uint32_t)(tailOff + wr * L::V_B_T), 0)
             : fixed ? (v0Fixed + (uint32_t)s * (2u * KV_ROW))
                     : (su(smem) + s * stageBytes + kvOff + K_B);
         __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -1060,7 +1076,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
           }
         }
         const __half2 p0 = PEAKS ? __low2half2(peaks) : hn0, p1 = PEAKS ? __high2half2(peaks) : hn1;
-        const uint32_t start = (fixed && !(fixed16 && N == 16))
+        const uint32_t start = (fixed && !(compactKV && N == 16))
             ? (startBaseFixed + (uint32_t)s * ((2u * KV_ROW >> 4) - (2u * KV_ROW << 12)))
             : ((vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12));
         fenceF(o); fenceF(l);
@@ -1459,11 +1475,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         const bool mixed = mixedOn && rb && sms >= 114 && heads == 4 && r == (size_t)n &&
                            (qt1 == 5 || qt1 == 7 || qt1 == 9);
         if (mixed && p.noGate && !GATE_OUT.k8) {
-          if (qt1 == 9 && (n - 1) % BK < 16) {
-            // FIXED16 (!K8 && !Q8): reuse unused mk8/mq8 map slots for compact 16-key tail K/V ({32,16,1} SW64) and bias ({16,64,1} SW32).
+          if ((qt1 == 9 || qt1 == 5) && (n - 1) % BK < 16) {
+            // FIXED16 / FIXED5 (!K8 && !Q8): reuse unused mk8 (tail K/V {32,16,1} SW64) and mq8 (qt1==9 tail bias {16,64,1} SW32).
             p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
-            p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
-                               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+            if (qt1 == 9)
+              p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                                 { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
           }
           oddQueries<false>(p, qt1, sms);
           continue;
@@ -1496,11 +1513,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
           if (GATE_OUT.q8) {             // (the queries e4m3 at this scale over four: no bias, and the scale gin90 was told)
             if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
-            p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
             if (mixed) {
+              if (qt1 == 5 && (n - 1) % BK < 16) {
+                // FIXED5 (K8 && Q8): MIXED Q uses p.mk8, so reuse unused p.mq8 (tail K {32,16,1} SW32) and p.mg (tail V {32,16,1} SW64).
+                p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+                p.mg  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims,  strides,  { (uint32_t)D, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+              }
               oddQueries<true>(p, qt1, sms);
               continue;
             }
+            p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
             if (rb && n <= 512) {
               // Measured on H100 PCIe. Both schedules use the same TMA boxes for a short final
               // key tile. Keep a separate dynamic shared-memory attribute for each specialization.
