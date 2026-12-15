@@ -601,3 +601,20 @@ Bit-exact vs a127b77f (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 52
 
 **Measured and dropped on H100 SXM:**
 - **`tok90R3OneWaveK` `{64, 192, 1}` coalesced bias TMA (`tok90.cuh`):** merged 3 adjacent 8 KiB bias loads into one 24 KiB box (`REG:80 STACK:0`, 36/36 SHA-256 matched), but profiled flat on 4,800 calls (`153.81 -> 153.68 ms` 522 8-bit, `153.65 -> 153.97 ms` 522 16-bit; ABBA +1.6 ms 8-bit / -1.2 ms 16-bit). Reverted.
+
+
+### 2026-12-15 Commit 54: 495.3 ms 8-bit (2.011x vs 28175e1d, min 494.3 ms, isolated min 490.5 ms) / 593.3 ms 16-bit (1.677x, min 590.9 ms); 522 tokens 1451.5 / 1689.9 ms (min 1447.1 / 1681.6 ms)
+
+Bit-exact scheduling-only change vs ea85df07 (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit on try 1 for default mode 0, plus 18/18 SHA-256 matches for mode 2 on 261 8-bit, 261 16-bit, and 522 8-bit; 0 spills, `C7512=0`).
+
+- **Triangle contractions no longer trigger dependents early (`af3/src/tc8_90.cuh`, `AF3_TC8_TRIG` / `AF3_TC544_TRIG` / `AF3_TC16_TRIG`: `0` never = default, `1` immediate = prior behavior, `2` late — at final row-block stores for `tc8`/`tc544` and at final row-block start for `tc16`):**
+  - Removes immediate `PDL_TRIGGER()` after `PDL_WAIT()` in `tc8::contractK` (`REG:110 STACK:0`), `tc8::contract544K` (`REG:128 STACK:0`), and `tc16::contractK` (`REG:106 STACK:0`) so downstream output kernels do not launch and evict L2 while contraction CTAs are still streaming planes and storing products.
+  - Same-binary 9-warm-fold H100 SXM ABBA:
+    - 261 8-bit (`AF3_TC8_TRIG`): `1 -> 0` `498.1 -> 495.3 ms` (-2.8 ms, min `491.1 ms`; trunk `223.9 -> 219.0 ms`, -4.9 ms); `0 -> 2` `494.4 -> 494.8 ms` (+0.4 ms, min `490.5 -> 492.9 ms`; trunk `218.0 -> 219.0 ms`).
+    - 261 16-bit (`AF3_TC16_TRIG`): `1 -> 0` `598.4 -> 594.2 ms` (-4.2 ms, min `590.3 ms`; trunk `271.4 -> 265.9 ms`, -5.5 ms); `0 -> 2` `594.2 -> 594.5 ms` (+0.3 ms; trunk `265.2 -> 266.9 ms`).
+    - 522 8-bit (`AF3_TC544_TRIG`): `1 -> 0` trunk `914.1 -> 913.3 ms` (-0.8 ms; cross-binary trunk `914.3 -> 912.3 ms`, -2.0 ms); `0 -> 2` `1452.8 -> 1451.6 ms` (-1.2 ms, min `1444.1 ms`; trunk `913.1 -> 910.5 ms`, -2.6 ms).
+- **9-warm-fold ABBA delta vs ea85df07 (mode 0 default):**
+  - 261 8-bit:  499.9 -> 495.3 ms (-4.6 ms, min 497.9 -> 494.3 ms; trunk 224.3 -> 219.0 ms, diff 258.4 -> 259.3 ms)
+  - 261 16-bit: 599.0 -> 593.3 ms (-5.7 ms, min 595.2 -> 590.9 ms; trunk 271.3 -> 266.5 ms, diff 310.9 -> 311.8 ms)
+  - 522 8-bit:  1451.7 -> 1451.5 ms (-0.2 ms, min 1446.5 -> 1447.1 ms; trunk 914.3 -> 912.3 ms, diff 487.7 -> 489.1 ms)
+  - 522 16-bit (untouched cuBLASLt control): 1688.3 -> 1689.9 ms (+1.6 ms, min 1681.7 -> 1681.6 ms; trunk 1067.1 -> 1069.8 ms, diff 564.5 -> 565.6 ms)

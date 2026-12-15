@@ -22,6 +22,16 @@ template <class... M> __device__ __forceinline__ void pfTmaps(const M*... m) {
 #endif
 }
 #endif
+// (fable) WHEN THE CONTRACTIONS LET THE NEXT KERNEL IN (griddepcontrol.launch_dependents). They triggered at once, so the output
+// kernel's blocks were launched as soon as every block of the contraction was running: they take each SM a contraction block
+// leaves, load their weights and then sit in griddepcontrol.wait while the contraction's last blocks still stream their planes
+// and store their products. Not triggering - the dependents launched when the contraction's grid is done - is faster on a GH200
+// (132 SMs): trunk -4.7 ms at 261 tokens 8-bit (tc8::contractK), -3.9 ms at 522 8-bit (contract544K), -3.9 ms at 261 16-bit
+// (tc16::contractK), four alternating rounds each. Scheduling only: the bytes are the same. neon-opt-h100 found it first, on its
+// split-tail contract528K. (It is these kernels' own: with EVERY kernel's trigger compiled out the trunk is 4 ms slower at 261
+// tokens 8-bit and the diffusion 10 ms.)
+// AF3_TC8_TRIG / AF3_TC544_TRIG / AF3_TC16_TRIG: 0 never (the default), 1 at once (as before), 2 at the last row block's stores.
+inline int pdlTrigMode(const char* name) { const char* e = getenv(name); return e ? atoi(e) : 0; }
 namespace tc8 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define LF_TC8 1
@@ -34,7 +44,7 @@ constexpr int A_T = 64 * 128, A_T2 = 64 * 32, A_STAGE = 2 * A_T + A_T2;         
 constexpr int C_BUF = 64 * BROWS * 2;                                              // a warpgroup's staged product
 constexpr int SMEM = B_ALL + 4 * A_STAGE + NWG * C_BUF + 16 * 8 + 1024;
 static_assert(SMEM <= 232448, "tc8 shared memory");
-struct Params { CUtensorMap ma, ma2, mb, mb2, mp; int np; float alpha; };
+struct Params { CUtensorMap ma, ma2, mb, mb2, mp; int np; float alpha; int trig; };
 #define TC8_DEVI __device__ __forceinline__
 #if LF_TC8
 TC8_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
@@ -98,7 +108,7 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
   }
   __syncthreads();
   PDL_WAIT();
-  PDL_TRIGGER();
+  if (p.trig == 1) { PDL_TRIGGER(); }
   // (thread 0 the producer as well: every block of a whose stage is free at the start, b, then - after warpgroup 0's first
   // block - the fifth block into the stage the first one freed)
   auto issueA = [&](int rb) {
@@ -154,6 +164,7 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
     for (int i = 0; i < 72; ++i) { asm volatile("" : "+f"(d[i]) :: "memory"); }
     asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");    // (the stage read by every warp's products; the staging free)
     if (issuer) barArrive(aEmpty + 2 * pr + st);
+    if (p.trig == 2 && rb + 1 == R) { PDL_TRIGGER(); }       // (the pair that has the last row block: the first call counts)
     if (tid == 0 && idx == 0 && R > 4) issueA(4);
     const uint32_t rr = (uint32_t)(16 * wiw + g);
 #pragma unroll
@@ -185,6 +196,7 @@ struct Params544 {
   int np, ldC, fullItems;
   size_t csC;
   float alpha;
+  int trig;
 };
 constexpr int BN544 = 192, BM544 = 192, ST544 = 4;
 constexpr int BT128_6 = BN544 * 128, BT32_6 = BN544 * 32, B_ALL6 = (4 * BT128_6 + BT32_6 + 1023) & ~1023;
@@ -221,7 +233,7 @@ __global__ void __launch_bounds__(512, 1) contract544K(const __grid_constant__ P
   }
   __syncthreads();
   PDL_WAIT();
-  PDL_TRIGGER();
+  if (p.trig == 1) { PDL_TRIGGER(); }
 
   constexpr int NKT = 5;
   if (wg == 3) {
@@ -287,6 +299,7 @@ __global__ void __launch_bounds__(512, 1) contract544K(const __grid_constant__ P
     }
     asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
     if (wgLead) { barArrive(aEmpty + ((seq - 1) & 3)); }
+    if (p.trig == 2 && rb + 1 == rbEnd) { PDL_TRIGGER(); }
     const int r0 = rb * BM544 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
 #pragma unroll
     for (int gg = 0; gg < 6; ++gg) {
@@ -339,6 +352,8 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
     pr.mb128 = map3L544(b, np, np, cs, C, 128u, (uint32_t)BN544, CU_TENSOR_MAP_SWIZZLE_128B);
     pr.mb32  = map3L544(b, np, np, cs, C, 32u,  (uint32_t)BN544, CU_TENSOR_MAP_SWIZZLE_32B);
     pr.out = p; pr.np = np; pr.ldC = np; pr.csC = cs; pr.alpha = alpha;
+    static const int trig544 = pdlTrigMode("AF3_TC544_TRIG");
+    pr.trig = trig544;
     const int totalItems = C * 3;
     // (the remainder split three ways only where that saves a row-block wave - not at 128 channels on 132 SMs; AF3_TC8_544_SPLIT=1: always)
     static const int splitEnv = getenv("AF3_TC8_544_SPLIT") ? atoi(getenv("AF3_TC8_544_SPLIT")) : 0;
@@ -363,6 +378,8 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
   pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dims, { (uint64_t)np * 2, (uint64_t)cs * 2 },
                      { (uint32_t)BROWS, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   pr.np = np; pr.alpha = alpha;
+  static const int trigEnv = pdlTrigMode("AF3_TC8_TRIG");
+  pr.trig = trigEnv;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed(contractK, (size_t)SMEM, "tc8::contractK"); attr = true; }
   if (env == 2) contractK<<<(unsigned)C, NTHR, (size_t)SMEM, STREAM>>>(pr);
@@ -383,7 +400,7 @@ constexpr int B_T = BRP * 128, B_T4 = BRP * 32, B_ALL = 4 * B_T + B_T4;
 constexpr int A_T = 64 * 128, A_T4 = 64 * 32, A_STAGE = 4 * A_T + A_T4;
 constexpr int SMEM = B_ALL + 2 * A_STAGE + 8 * 8 + 1024;
 static_assert(SMEM <= 232448 && 64 * (96 + 96 + 80) * 2 == A_STAGE, "tc16 shared memory");
-struct Params { CUtensorMap ma, ma4, mb, mb4, mp96, mp80; int ne; float alpha; };
+struct Params { CUtensorMap ma, ma4, mb, mb4, mp96, mp80; int ne; float alpha; int trig; };
 #if LF_TC8
 TC8_DEVI void m96a(float (&d)[48], uint64_t da, uint64_t db) {
   asm volatile(
@@ -460,7 +477,7 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
   }
   __syncthreads();
   PDL_WAIT();
-  PDL_TRIGGER();
+  if (p.trig == 1) { PDL_TRIGGER(); }
   const int lane = tid & 31, wiw = (tid >> 5) & 3, g = lane >> 2, q = lane & 3;
   const bool issuer = (tid & 127) == 0;
   auto issueA = [&](int rb) {
@@ -489,6 +506,7 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
   for (int rb = 0; rb < R; ++rb) {
     const int st = rb & 1;
     barWait(aFull + st, (rb >> 1) & 1);
+    if (p.trig == 2 && rb + 1 == R) { PDL_TRIGGER(); }
     uint8_t* stg = sA + st * A_STAGE;
     uint8_t* myC = stg + 64 * col0 * 2;
     if (wg < 2) unit16<96>(p, su(stg), bw, bw4, bFull, rb, myC, wiw, g, q);
@@ -529,6 +547,8 @@ inline bool contract(int ne, int ld, size_t cs, int C, float alpha, const __nv_b
   pr.mp96 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dims, str, { 96, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   pr.mp80 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dims, str, { 80, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   pr.ne = ne; pr.alpha = alpha;
+  static const int trigEnv = pdlTrigMode("AF3_TC16_TRIG");
+  pr.trig = trigEnv;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed(contractK, (size_t)SMEM, "tc16::contractK"); attr = true; }
   pdlLaunch(contractK, dim3((unsigned)C), dim3(NTHR), (size_t)SMEM, pr);

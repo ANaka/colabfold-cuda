@@ -391,3 +391,13 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Computing `dBase = desc128(base)` once and adding `(off >> 4)` (safe because all SMEM offsets `< 256 KiB` stay within the 14-bit `0x3fff` descriptor address field) + using `mmaSST80<0>` on the first `W_dn` chunk (`prevS < 0`, preserving explicit zero-init when `p.nChunks <= wg` and guarding `if (prevS >= 0)` on `fenceF(o0/o1)`) + `prefetch.tensormap [&p.tm_w]` in `atomQkv90LnTK` cut `-144` SASS instructions in `atomFfn90LnTK` (`2360 -> 2216`) and `-80` in `atomQkv90LnTK` (`968 -> 888`), saving `-0.66 ms` combined on 522 atom kernels (`STACK:0`).
 - **Coalesced `{64, 192, 1}` Bias TMA in `tok90R3OneWaveK` — Dropped:**
   - Collapsing 3 adjacent 8 KiB bias TMA loads into one 24 KiB box (`{64, 192, 1}`, 36/36 SHA-256 bit-exact, `REG:80 STACK:0`) profiled dead flat (`153.81 -> 153.68 ms` 8b, `153.65 -> 153.97 ms` 16b) and was a wash in ABBA (`+1.6 ms` 8b / `-1.2 ms` 16b). Reverted.
+
+
+---
+
+## 15. Commit 54 Playbook Additions (Breaking `2.01x` 8-bit `495.3 ms` & `1.68x` 16-bit `593.3 ms`: Selective `PDL_TRIGGER` Suppression on L2-Heavy Contractions)
+
+- **Suppressing Early `PDL_TRIGGER()` on Triangle Contractions (`af3/src/tc8_90.cuh`, Fable):**
+  - Calling `griddepcontrol.launch_dependents` immediately after `griddepcontrol.wait` inside `tc8::contractK`, `tc8::contract544K`, and `tc16::contractK` let downstream output kernels (`toutg90K` / `toutGin90K`) co-launch onto finishing SMs and load weights into L2 while the contraction's remaining CTAs were still streaming planes and writing products.
+  - Leaving out the early trigger (`mode 0` default; `AF3_TC8_TRIG` / `AF3_TC544_TRIG` / `AF3_TC16_TRIG` = `0/1/2`) is **100% bit-exact scheduling-only** (`54/54` PDB SHA-256 matches, `STACK:0`, `C7512=0`) and delivered **`-5.3 ms` trunk (`499.9 -> 495.3 ms`, `2.011x`, isolated `min 490.5 ms`!) on 261 8-bit**, **`-4.8 ms` trunk (`599.0 -> 593.3 ms`, `1.677x`, `min 590.9 ms`!) on 261 16-bit**, and **`-2.0 ms` trunk on 522 8-bit** (with `mode 2` late trigger at final row-block stores reaching `910.5 ms` trunk / `min 1444.1 ms` on 522 8-bit!).
+  - **Key rule (do NOT blindly disable PDL everywhere!):** As Fable proved on GH200, compiling out *every* kernel's `PDL_TRIGGER()` regresses trunk `+4.1 ms` and diffusion `+9.7 ms` — early triggering is a big win on small/latency-bound kernels, and only hurts on heavy L2-streaming contractions where co-launched dependents thrash L2!
