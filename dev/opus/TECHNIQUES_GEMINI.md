@@ -345,3 +345,17 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Once `toutGin90K` gained next-tile lookahead prefetch (`Commit 46`), lowering its 8-bit floor from `320` -> `80` tokens unlocked `-3.5 ms` trunk on `261 8-bit` while *improving* 4-seed `kras_g12c_sotorasib` ligand `HET pLDDT` (`58.06 -> 64.73`, `+6.68`) by avoiding BF16 global round-trips between `toutg` and `gin`!
 - **`prefetch.tensormap` Queue Saturation Rule:**
   - Prefetching 7–10 tensor maps directly ahead of immediate weight TMA loads (`goutTrans90K`, `goutgGin90K`) regressed `522 16-bit` trunk by `+3.5 ms`, whereas prefetching fewer maps ahead of longer `barInit` + `PDL_WAIT` gaps (`tok90`, `atomFfn`, `tin90`, `tc8`/`tout90`) won cleanly.
+
+
+---
+
+## 12. Commit 51 Playbook Additions (Template-Stack `D=16` Resident Bias & Pre-PDL `__syncthreads()` Spin-Poll Trap)
+
+- **Template-Stack `D=16` `flash90K` Resident Bias (`R=4, NST=4, BT=10, STACK:0`):**
+  - Even though `D=16` only runs 4 calls/recycle (44/fold), its legacy non-RB `R=4, NST=3` path re-read pair bias on every query tile (`15.83 ms/fold` at 522, `2.79 ms/fold` at 261).
+  - Enabling `RB=true, SPLIT_TAIL=true, BT=10` (covering `n <= 640` with zero `O_BARS` aliasing), compile-time `SHORT_K`, `PEAKS=true`, `MASK_BIAS=true`, and `ex2h2`/`mmaOL16` overlap at `R=4, NST=4` stays completely spill-free (`REG:80/84 STACK:0`, 36/36 SHA-256 identical) and cuts `-18%` at 261 (`2.79 -> 2.29 ms`), `-2.79 ms` at 522 (`15.83 -> 13.04 ms`, trunk `-2.5/-3.0 ms`), and `-20%` at `n=640` (`0.509 -> 0.409 ms`).
+  - Testing `R=5, NST=3` spilled `STACK:16` and lost at 261 (`2.58 vs 2.29 ms`) — always keep `STACK:0` `R=4, NST=4`.
+- **Pre-PDL `__syncthreads()` Consumer Spin-Poll Trap (`C51a`):**
+  - Moving `__syncthreads()` before `PDL_WAIT()` in `f16Tile256ZeroYK` + hoisting `side` outer in the epilogue cut `-120` SASS instructions (`712 -> 592`, 36/36 bit-exact) yet regressed diffusion across all 4 configs (`+0.8 / +3.5 / +0.4 / +1.2 ms`) because `f16Tile256*` registers rose `154 -> 158/162` AND placing `__syncthreads()` before `PDL_WAIT()` released all 255 non-zero threads into `mbar_wait` spin-polling while `tid == 0` was still issuing `sX` TMAs. Keep `__syncthreads()` *after* `sX` issue!
+- **Audit `CUPTI_ACTIVITY_KIND_MEMCPY` Around `foldStart`:**
+  - Checking `nsys` memcpy records revealed that untouched `Model::copyUp()` already uploads `batch.msaPacked` (`8.26 MB` @ 261 / `16.51 MB` @ 522) before `foldStart`, so `fillMsaRows` (`AF3_GPU_MSA=1`) was allocating and uploading a duplicate copy (`0.81 ms` @ 261, `1.34 ms` @ 522) inside every warm fold. Always verify whether a batch tensor is already device-resident in `M` before adding custom H2D staging.

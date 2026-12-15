@@ -535,3 +535,22 @@ All bit-exact changes match 7a2049cf identically under `AF3_TOUTGIN8_MIN=320` (3
 **Measured and dropped on H100 SXM:**
 - **prefetch.tensormap in gout90.cuh, goutggin90.cuh, gin90.cuh:** issuing 7-10 `prefetch.tensormap` hints directly ahead of immediate weight TMA loads in `goutTrans90K` and `goutgGin90K` regressed 522 16-bit trunk by +3.5 ms across two 9-fold runs. Reverted.
 - **flash90.cuh maskBias / vote-before-pack PEAKS on 16-bit (`K8 == false`):** variable division in `maskBias` added an 8-byte stack frame on 16-bit `MIXED` kernels (+2.1/+5.5 ms), and even spill-free zero-division `maskBias` + vote-before-pack regressed 16-bit `flash90K` by +3.1/+4.0 ms at the 96-register ceiling. Scoped strictly to `K8 == true`.
+
+### 2026-12-15 Commit 51: 500.3 ms 8-bit (1.991x vs 28175e1d, min 498.3 ms) / 602.7 ms 16-bit (1.651x, min 598.3 ms); 522 tokens 1458.6 / 1702.0 ms (min 1451.6 / 1695.5 ms)
+
+Bit-exact vs 2c9bd009 (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit; `test_flash90` D=16 boundary check on `n = 261, 522, 528, 529, 640, 641` with `rows = n` shows `non-finite 0` and identical 4-digit `relRMS` vs `AF3_FL_D16_RB=0`; 0 spills).
+
+- **Template-stack `D=16` `flash90K` resident bias (`af3/src/flash90.cuh`, `AF3_FL_D16_RB=1` default, `0` restores legacy non-RB path):**
+  - Routes `D == 16` (`4` template-stack attention calls per pass, 44 per fold) for `n <= 640` through `R=4, NST=4, RB=true, SPLIT_TAIL=true, BT=10, PEAKS=true, MASK_BIAS=true` with compile-time `SHORT_K` (`tail <= 32`) and `ex2h2`/`mmaOL16` SFU/Tensor overlap (`REG:80/84, STACK:0`).
+  - Uses `BT = 10` (covering up to 640 keys without `O_BARS` aliasing) and keeps `MASK_BIAS` scoped to `RB && (K8 || D == 16)` so 16-bit `D=32` `flash90K` SASS is untouched.
+  - Isolated `D=16` `flash90K` (44 calls): `261` `2.79 -> 2.29 ms` (-18%), `522` `15.83 -> 13.04 ms` (-2.79 ms); `test_flash90` at `n = 640, rows = 640`: `0.509 -> 0.409 ms` (-20%).
+- **9-warm-fold ABBA delta vs 2c9bd009:**
+  - 261 8-bit:  499.5 -> 500.3 ms (+0.8 ms, min 498.1 -> 498.3 ms; trunk 225.4 -> 225.0 ms, diff 258.2 -> 258.0 ms)
+  - 261 16-bit: 602.4 -> 602.7 ms (+0.3 ms, min 599.8 -> 598.3 ms; trunk 276.0 -> 275.4 ms, diff 311.3 -> 310.8 ms)
+  - 522 8-bit:  1461.3 -> 1458.6 ms (-2.7 ms, min 1458.4 -> 1451.6 ms; trunk 920.8 -> 918.3 ms, diff 489.2 -> 488.1 ms)
+  - 522 16-bit: 1702.2 -> 1702.0 ms (-0.2 ms, min 1697.6 -> 1695.5 ms; trunk 1083.7 -> 1080.7 ms, diff 562.8 -> 564.7 ms)
+
+**Measured and dropped on H100 SXM:**
+- **Denoiser `side`-outer epilogue + separate `out` ptr + pre-PDL `__syncthreads()` (`denoisegemm90.cuh`, `upswiglu90.cuh`):** cut 120 static SASS instructions (`712 -> 592` / `928 -> 808`, 36/36 bit-exact) but raised `f16Tile256*` registers (`154 -> 158/162`) and let consumer warps spin-poll `mbar_wait` behind `sX` issue, regressing diffusion +0.8/+3.5/+0.4/+1.2 ms across all 4 configs. Reverted.
+- **`AF3_PREACT=0` at 261 tokens (`gatedAddAdaLnSamplesK`):** reduced registers `40 -> 32` but regressed diffusion +3.1/+2.2 ms on 261 8-bit/16-bit. Kept `AF3_PREACT=1`.
+- **`D=16` `flash90K` `R=5, NST=3` variant:** spilled `STACK:16` and was slower at 261 (`2.58 vs 2.29 ms`) and noisier at 522 8-bit (+0.8 ms) than `R=4, NST=4` (`STACK:0`). Dropped.

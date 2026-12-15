@@ -536,7 +536,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
                                   : (uint32_t)((paired ? wg % 2 : wg % RR) * KV_ROW);
   auto runConsumer = [&](auto shortTag) {
   constexpr bool shortQuery = decltype(shortTag)::value;
-  constexpr bool MASK_BIAS = RB && K8;
+  constexpr bool MASK_BIAS = RB && (K8 || D == 16);
   auto maskBias = [&] {
     if constexpr (MASK_BIAS) {
       constexpr int cMax = SHORT_K ? TAIL_K : BK;
@@ -673,7 +673,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
     __half2 peaks = __float2half2_rn(-INFINITY), threshold{};
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
     // running max, accumulation order, and producer/consumer phase for every live key.
-    static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
+    static_assert(!SHORT_K || D == 16 || D == 32 || D == 64, "short keys need 16-, 32-, or 64-wide heads");
     static_assert(TAIL_K == 16 || D == 32, "32/48-key tails need D=32");
     auto attend = [&](int t, auto width) {
       constexpr int N = decltype(width)::value;
@@ -709,7 +709,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
       if constexpr (N == 16 && !K8) {
 #pragma unroll
         for (int ks = 0; ks < D / 16; ++ks)
-          mmaSTail(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : desc64(kS + ks * 32));
+          mmaSTail(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
       } else if constexpr (N == 16) {
 #pragma unroll
         for (int ks = 0; ks < D / 32; ++ks) mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
@@ -745,7 +745,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
       if constexpr (PEAKS) {
-        if constexpr (K8) {
+        if constexpr (K8 || D == 16) {
           if (t == 0 || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
             __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
             both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
@@ -832,7 +832,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
         if (lane == 0) barArrive(empty + s);
         return;
       }
-      if constexpr (K8 || D == 64 || (MIXED && TAIL_K == 16 && NST == 4)) {
+      if constexpr (K8 || D == 64 || (D == 16 && RB) || (MIXED && TAIL_K == 16 && NST == 4)) {
         fenceF(o); fenceF(l);
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
@@ -1711,6 +1711,32 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         };
         if (shortKeys) launch(std::true_type{});
         else if constexpr (resident) launch(std::false_type{});
+        continue;
+      }
+    }
+    if constexpr (D == 16 && R == 4 && NST == 3 && MB == 1) {
+      // Template-stack D=16 attention: resident bias (BT=10, up to 640 tokens, R=4 NST=4, REG:80-84 STACK:0) + SPLIT_TAIL + SHORT_K + PEAKS + MASK_BIAS.
+      // AF3_FL_D16_RB=0 restores the legacy streaming kernel.
+      static const bool d16Rb = !(getenv("AF3_FL_D16_RB") && !atoi(getenv("AF3_FL_D16_RB")));
+      static const bool rb16 = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
+      constexpr int capacity = 10;
+      const int qt = (n + BK - 1) / BK;
+      const int groups = std::min(heads * (int)((r + 3) / 4), sms / qt);
+      if (rb16 && d16Rb && sms >= 114 && n >= 128 && qt <= capacity && groups >= heads) {
+        const bool shortKeys = (n - 1) % BK < 16;
+        auto go = [&](auto tailTag) {
+          constexpr bool tail = decltype(tailTag)::value;
+          using Layout = RBLay<4, 4, 16, false, false, false, true, false, capacity>;
+          static_assert(Layout::BYTES <= 232448, "flash90 D=16 RB shared memory");
+          auto kernel = flash90K<4, 4, OT, 1, 16, false, false, false, true, true, false, tail, capacity, false, 0, 16, false, false, false, false, false, false, true>;
+          static LF_TLS bool ready = false;
+          if (!ready) {
+            CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+            ready = true;
+          }
+          kernel<<<(unsigned)(groups * qt), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+        };
+        if (shortKeys) go(std::true_type{}); else go(std::false_type{});
         continue;
       }
     }
