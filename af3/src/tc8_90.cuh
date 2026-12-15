@@ -178,6 +178,7 @@ struct Params528 {
   int np, ldC, fullItems;
   size_t csC;
   float alpha;
+  bool pdlTrig = false;
 };
 constexpr int BN528 = 176, BM528 = 192, ST528 = 4;
 constexpr int BT128_5 = BN528 * 128, BT32_5 = BN528 * 32, B_ALL5 = 4 * BT128_5 + BT32_5;
@@ -208,13 +209,19 @@ __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ P
   const int c = item / 3, nb = item - c * 3;
   const int n0 = nb * BN528;
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.ma128));
+    asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.mb128));
+    if constexpr (K5) {
+      asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.ma32));
+      asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.mb32));
+    }
 #pragma unroll
     for (int s = 0; s < ST528; ++s) { barInit(aFull + s, 1); barInit(aEmpty + s, 3); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
   PDL_WAIT();
-  PDL_TRIGGER();
+  if (p.pdlTrig) PDL_TRIGGER();
 
   constexpr int NKT = K5 ? 5 : 4;
   if (wg == 3) {
@@ -353,6 +360,8 @@ inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, fl
     pr.mb128 = map3L256(b, np, ldA, csA, C, 128u, (uint32_t)BN528, CU_TENSOR_MAP_SWIZZLE_128B);
     pr.mb32  = map3L256(b, np, ldA, csA, C, 32u,  (uint32_t)BN528, CU_TENSOR_MAP_SWIZZLE_32B);
     pr.out = p; pr.np = np; pr.ldC = ldC; pr.csC = csC; pr.alpha = alpha;
+    static const bool trig528 = getenv("AF3_TC528_PDL_TRIG") && atoi(getenv("AF3_TC528_PDL_TRIG"));
+    pr.pdlTrig = trig528;
     const int totalItems = C * 3;
     pr.fullItems = (totalItems / sms) * sms;
     const unsigned grid = (unsigned)(pr.fullItems + (totalItems - pr.fullItems) * 3);

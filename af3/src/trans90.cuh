@@ -69,7 +69,7 @@ TR90_DEVI void wgFence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memor
 TR90_DEVI void wgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 TR90_DEVI void wgWait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
 TR90_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
-TR90_DEVI void barSync(int id) { __syncwarp(); asm volatile("bar.sync %0, 128;\n" :: "r"(id) : "memory"); }
+TR90_DEVI void barSync(int id) { __syncwarp(); asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(id) : "memory"); }
 template <int N> TR90_DEVI void fenceF(float (&a)[N]) {
 #pragma unroll
   for (int i = 0; i < N; ++i) asm volatile("" : "+f"(a[i]) :: "memory");

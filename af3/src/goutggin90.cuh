@@ -48,6 +48,7 @@ struct ParamsGG {
   bool prePair = false;
   uint64_t xProp = 0, pOutProp = 0, qkvProp = 0;
   float pOutFrac = 0.f;
+  int pf = 0;
 };
 
 struct ParamsGGE : ParamsGG {
@@ -181,6 +182,20 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
   const uint32_t rl = 16 * wiw + g;
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
 
+  uint32_t g0[16], g1[16];
+  auto loadX = [&] {
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const uint32_t row = 16 * wiw + (lane & 15);
+      const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+      const uint32_t ptr = sXYu + (u >> 2) * 8192 + swz(row, col);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(g0[2 * u]), "=r"(g1[2 * u]), "=r"(g0[2 * u + 1]), "=r"(g1[2 * u + 1])
+                   : "r"(ptr) : "memory");
+    }
+  };
+  const bool pf = p.pf != 0;
+
   for (int k = 0; k < nIter; ++k) {
     int ar, b0; bool isEdge;
     tileCoords(k, ar, b0, isEdge);
@@ -266,16 +281,19 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     wgCommit();
     if (p.prePair && k == 0) { PDL_WAIT(); PDL_TRIGGER(); if (issuer) issueX(0); }
     // Overlap xFull wait + conflict-free ldmatrix.x4 load of sXY behind Wg WGMMA!
-    barWait(xFull + cw, ph);
-    uint32_t g0[16], g1[16];
-#pragma unroll
-    for (int u = 0; u < 8; ++u) {
-      const uint32_t row = 16 * wiw + (lane & 15);
-      const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
-      const uint32_t ptr = sXYu + (u >> 2) * 8192 + swz(row, col);
-      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                   : "=r"(g0[2 * u]), "=r"(g1[2 * u]), "=r"(g0[2 * u + 1]), "=r"(g1[2 * u + 1])
-                   : "r"(ptr) : "memory");
+    if (!pf || k == 0) {
+      barWait(xFull + cw, ph);
+      loadX();
+    }
+    if (pf && k + 1 < nIter) {
+      if (k == 0) {
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + cw);
+      }
+      if (issuer) {
+        asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        issueX(k + 1);
+      }
     }
     wgWait0();
     fenceF(accA);
@@ -579,8 +597,13 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       }
     };
 
+    if (pf && k + 1 < nIter) {
+      barWait(xFull + cw, (k + 1) & 1);
+      loadX();
+      barSync(1 + cw);
+    }
     wgWait1();
-    epiStore(0, accA, false, true);
+    epiStore(0, accA, pf && k > 0 && k + 1 == nIter, true);
 
     wgFence();
     chainRS128(accA, af, dwV); wgCommit();
@@ -593,7 +616,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
-    if (issuer && k + 1 < nIter) {
+    if (!pf && issuer && k + 1 < nIter) {
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       issueX(k + 1);
     }
@@ -666,6 +689,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.pOutProp = goutL2Prop(0);
     p.qkvProp = goutL2Prop((goutL2Mask() & 8) ? 2 : 0);
     p.pOutFrac = goutPairOutFrac();
+    static const int pf = getenv("AF3_GG_PF") ? atoi(getenv("AF3_GG_PF")) : 1;
+    p.pf = pf;
   };
 
   if (useEdge) {

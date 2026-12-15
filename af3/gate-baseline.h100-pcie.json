@@ -26,10 +26,10 @@
   "rmsd": 1.519
  },
  "af3-dna-5cm": {
-  "ligand": 0.045,
-  "nucleic": 0.046,
-  "plddt": 93.83,
-  "ptm": "0.8140",
+  "ligand": 0.044,
+  "nucleic": 0.041,
+  "plddt": 93.26,
+  "ptm": "0.7871",
   "rmsd": null
  },
  "af3-dna-duplex": {
@@ -46,9 +46,9 @@
  },
  "af3-kitchen-sink": {
   "ligand": 0.051,
-  "nucleic": 0.034,
-  "plddt": 86.54,
-  "ptm": "0.8833",
+  "nucleic": 0.035,
+  "plddt": 83.32,
+  "ptm": "0.8750",
   "rmsd": null
  },
  "boltz2-5caj-template": {
