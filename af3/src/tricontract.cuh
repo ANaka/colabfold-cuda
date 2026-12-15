@@ -146,7 +146,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   }
   const Plan& pl = it->second;
   void* ws = pl.ws ? scratch<unsigned char>("tri.fp8ws", pl.ws) : nullptr;
-  CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
+  // (C is not read at beta 0: pass none where the layouts differ - an 8-bit output. With an 8-bit D aliasing C under C's 16-bit layout, a CUDA 13.4 cuBLASLt rejects the
+  // call as INVALID_VALUE - neon found it)
+  CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, (beta == 0.f && pl.lc != pl.ld) ? nullptr : Cm, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
 // Cached FP16 NN cuBLASLt GEMM with deterministic Hopper tile selection (e.g. tile=20 -> persistent 128x128 2x1 cluster).
 // Row-major: out[rows, N] = x[rows, K] @ w[K, N] (reuses existing Wh(name) layout directly, zero workspace for splitk=1).

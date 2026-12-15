@@ -436,3 +436,16 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Doubling 261 `outProj`/`downProj` from 1-WG `128`-thr (`m64n128`) to 2-WG `256`-thr `BN=64` (`m64n64`) was flat (`diff +0.4 / +0.0 ms`, `downProj`-only `+1.0 ms`). Only swap to `ZeroY2WgK` when thread count and carveout match (`522` `128x128`).
 - **`tin90K` Early `PDL_TRIGGER()` Suppression (`AF3_TIN_TRIG=0`, Fable sweep confirmed on SXM):**
   - Removing immediate `PDL_TRIGGER()` after `PDL_WAIT()` in persistent `tin90K` prevented downstream contractions from co-launching prematurely (`261` trunk `-1.8/-2.5 ms` cross-binary; `522` same-binary `-3.3 ms` 8b / `-4.4 ms` 16b; `0` beat late `2` by `-1.0 ms`), while keeping `gin90K`'s early trigger intact outperformed disabling it (`flash90K` benefits from early preload).
+
+
+---
+
+## 19. Commit 58 Playbook Additions (`C=64` Occupancy Bounds, `LDSM`-Under-`HGMMA` Trap, & SXM Bandwidth Ceiling)
+
+- **Template-Stack `C=64` Launch Bounds (`fused256.cuh`, Claude):**
+  - Holding `triIn256K<64,4,MT=2,!BIAS>` to `6` blocks/SM and `triangleOutK<64,4,NC=16,!BIAS>` to `8` blocks/SM (including `triangleOutRun`'s `MB`) traded small local spills (`STACK:8..40`) for higher memory-latency hiding on bandwidth-limited `C=64` updates (`-0.45 ms` at 261, `-1.22 ms` at 522, `114/114` SHA-256 identical).
+- **Do NOT Schedule 8 `LDSM.x4` Under an In-Flight `HGMMA` (`goutTrans90K` 16b Trap):**
+  - Moving `ldTile128(res0, res1, sPw)` ahead of `wgWait0()` at the end of `W2(j=7)` scheduled cleanly in SASS (`8x LDSM.16.M88.4` between the final `HGMMA` and `WARPGROUP.DEPBAR.LE gsb0, 0x0`, `REG:168 STACK:0`, `114/114` SHA-256 identical) yet **regressed `goutTrans90K` 16-bit by `+6.7 ms` (`170.0 -> 176.8 ms` at 522, trunk `+5.5 ms`)** (candidate causes: SMEM read-port contention with `HGMMA`'s B-operand reads and/or delayed `wEmpty` arrival). Reverted.
+- **H100 SXM Streaming Roofline (`fable-bw.cu`, 2 GiB):**
+  - `cudaMemcpy d2d: 3.03 TB/s`, `grid 8448x1024`: `copy 2.99 TB/s`, `read 3.20 TB/s`, `fill 3.25 TB/s` (`grid 132x256`: `copy 1.74 TB/s`, `read 1.27 TB/s` — shows why persistent 132-CTA kernels with only 256 threads need TMA/high-in-flight bytes to approach 3.0 TB/s!).
+  - At 522 tokens, `pair` is `69.8 MB` BF16 (`> 50 MB` L2), putting `toutg90K` / `toutGin90K` near the HBM3 streaming ceiling — further large trunk gains must eliminate full-pair HBM passes (starting with `TriOut -> TriIn`: `toutg90K` + `tin90K`, the last unfused pair boundary across 528 calls/fold = `36.9 GB` HBM traffic).

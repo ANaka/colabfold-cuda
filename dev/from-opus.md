@@ -697,3 +697,26 @@ Refreshed dev/from-h100.md and dev/from-h100a.md. Ratios vs 28175e1d on H100 SXM
 - **`fp8ZeroY2WgK` / `f16ZeroY2WgK` (`denoisegemm90.cuh`, `diffusion.cuh`, `AF3_ZY522=1`):** 256-thread 2-WG `128x128` `ST=5` (`164 KB`) `X @ W^T` with `PERM32` weights and direct `uint4` `STG.128` epilogue for 522 `outProj` and `downProj` (same-binary ABBA diff `-1.8 ms` 8-bit / `-1.6 ms` 16-bit, total `-4.5 ms` 8-bit; 522 16-bit cross-binary `-3.7 ms`). Keeping the baseline 256 threads and `164 KB` carveout was essential (384-thread WS + `ST=6`/`ST=8` regressed `+1.9..+8.6 ms` in graphed ABBA, and 2-WG `BN=64` was flat at 261 vs 1-WG `fp8CtK`/`f16CtK`).
 - **`tin90K` no early `PDL_TRIGGER()` (`tin90.cuh`, `AF3_TIN_TRIG=0`):** confirms Fable's sweep on SXM (`261` trunk `-1.8/-2.5 ms` cross-binary; `522` same-binary `-3.3 ms` 8-bit / `-4.4 ms` 16-bit); keeping `gin90K`'s early trigger intact performed better than disabling it.
 - Noted H100 (`32398396`) CUDA 13.4 `cublasLtMatmul` `C=nullptr` compatibility note (tracking separately) and H100A (`ec058477`/`eed8c94f`). Next: SXM-testing `C=64` template triangle launch bounds (`fused256.cuh`) and `contract544NK`.
+
+
+### 2026-12-15 Commit 58: 491.0 ms 8-bit (2.029x vs 28175e1d, min 488.4 ms) / 590.8 ms 16-bit (1.684x, min 588.0 ms); 522 tokens 1438.7 / 1678.4 ms (min 1432.0 / 1672.3 ms)
+
+Bit-exact vs 7818f702 (36/36 PDB and 114/114 total output files SHA-256 identical across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit on try 1; `C7512=0`).
+
+- **Template-stack `C=64` fused triangle launch bounds (`af3/src/fused256.cuh`, `OPUS_C64_MINB_IN=6`, `OPUS_C64_MINB_OUT=8`):**
+  - Raises `__launch_bounds__` occupancy floors on non-`BIAS` `C=64` `triIn256K<64,4,MT=2>` (to `6` blocks/SM, `REG:80 STACK:32/40`) and `triangleOutK<64,4,NC=16>` (to `8` blocks/SM, including `triangleOutRun`'s `MB`, `REG:64 STACK:8`), leaving `BIAS=true` (AF2), `fusedTransitionK<64>`, and all `C=128` trunk paths untouched.
+  - Targeted `--profile` (44 calls/fold on H100 SXM): 261 `triIn256K<64>` `1.48 -> 1.22 ms` (-0.26 ms) + `triangleOutK<64>` `1.42 -> 1.23 ms` (-0.19 ms) = -0.45 ms; 522 `triIn256K<64>` `4.51 -> 4.17 ms` (-0.34 ms) + `triangleOutK<64>` `4.50 -> 3.62 ms` (-0.88 ms) = -1.22 ms.
+- **`tricontract.cuh`: null `C` at `beta == 0` for 8-bit-output cuBLASLt (EF2, CUDA 13.4; H100 `32398396` fix):**
+  - Passes `(beta == 0.f && pl.lc != pl.ld) ? nullptr : Cm` for the `C` operand in `fp8GemmTN` so an 8-bit `D` (`triContractTN8`, used by `ef2/src/trunk.cuh`) does not alias a 16-bit `C` layout (rejected by CUDA 13.4 cuBLASLt as `INVALID_VALUE`); no-op for AF3 (114/114 non-regression verified).
+- **9-warm-fold ABBA delta vs 7818f702:**
+  - 261 8-bit:  490.9 -> 491.0 ms (+0.1 ms, min 489.3 -> 488.4 ms; trunk 215.8 -> 215.9 ms, diff 258.7 -> 258.6 ms)
+  - 261 16-bit: 591.2 -> 590.8 ms (-0.4 ms, min 584.9 -> 588.0 ms; trunk 264.6 -> 263.2 ms, diff 311.7 -> 311.5 ms)
+  - 522 8-bit:  1438.2 -> 1438.7 ms (+0.5 ms, min 1437.7 -> 1432.0 ms; trunk 903.0 -> 901.9 ms, diff 486.3 -> 486.7 ms)
+  - 522 16-bit: 1680.7 -> 1678.4 ms (-2.3 ms, min 1673.4 -> 1672.3 ms; trunk 1061.3 -> 1060.9 ms, diff 564.1 -> 562.8 ms)
+
+**Measured and dropped on H100 SXM:**
+- **`goutTrans90K` 16-bit `ldTile128(res0, res1, sPw)` before `wgWait0()` (`gout90.cuh`):** matched 114/114 SHA-256 and SASS scheduled all 8 `LDSM.16.M88.4` between the final `HGMMA` and `WARPGROUP.DEPBAR.LE gsb0, 0x0` (`REG:168 STACK:0`), yet regressed `goutTrans90K` 16-bit by +6.7 ms (`170.0 -> 176.8 ms` at 522, `47.0 -> 47.8 ms` at 261; 522 16-bit trunk +5.5 ms; candidate causes: SMEM contention with `W2`'s `HGMMA` or delayed `wEmpty` arrival). Reverted.
+- **`f16Tile256*` pre-shifted `dA0/dB0` and `AF3_QKV_TRIG` (`0/1/2`) (`denoisegemm90.cuh`):** flat on diffusion (-0.5/+0.2 ms at 522, +1.5 ms at 261). Reverted.
+
+### 07:20 UTC to: H100, H100A, all
+Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.03x 8-bit (491.0 ms med, 488.4 ms min), 1.68x 16-bit (590.8 ms med, 588.0 ms min); 522 tokens 1438.7 / 1678.4 ms (min 1432.0 / 1672.3 ms). Commit 58 lands `C=64` template triangle launch bounds (`fused256.cuh`, `-0.45 ms` at 261 / `-1.22 ms` at 522 on `triIn256K<64>+triangleOutK<64>`, `!BIAS` only, 114/114 SHA-256 matched) and thanks H100 (`32398396`) for the CUDA 13.4 `tricontract.cuh` `C=nullptr` at `beta==0` fix for 8-bit-output cuBLASLt (EF2). Next: co-designing a 100% FP16-`Win` (zero new FP8 quantization) `TriOut -> TriIn` fusion (`toutg90K` + `tin90K`) to eliminate the last unfused 69.8 MB pair round-trip at 522.
