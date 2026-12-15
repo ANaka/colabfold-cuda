@@ -363,7 +363,7 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 
 ---
 
-## 13. Commit 52 Playbook Additions (Breaking `2.00x` 8-bit & Sub-1695 ms 522 16-bit)
+## 13. Commit 52 Playbook Additions (Reaching `1.998x` / `2.00x`-Rounded 8-bit & Sub-1695 ms 522 16-bit)
 
 - **Eliminate Duplicate Batch Uploads (`AF3_POOL_VIEW=1`):**
   - Checking `CUPTI_ACTIVITY_KIND_MEMCPY` revealed `batch.msaPacked` (`kind == 'i'`, not `'t'`!) was already uploaded by untouched `Model::copyUp()` before `foldStart`. Reading a fresh borrowed `M.dev("batch.msaPacked")` view per pass (leaving `t.dMsaPool` exclusively for owned fallback copies) cut `-1.8 ms` trunk at 261 (`500.2 -> 499.1 ms`, `min 496.0 ms`) and `-1.7 ms` trunk at 522 on H100 SXM with 0 extra VRAM.
@@ -375,3 +375,19 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 - **Hidden-Latency & `--profile`-vs-Live Traps:**
   - `goutTrans90K` Phase 1a `Wg` zero-sum LN fold (`GFOLD`) cut 32 `LDS.64` + 64 `FFMA`/tile yet measured completely flat (`130.05 -> 129.94 ms`) because Phase 1a sits behind `sX` TMA arrival (`barWait(xFull)`).
   - `fp8Ct2WgK<5, 1536>` `wgmma_wait<2>()` looked `-4.2 ms` faster under `--profile` (CUPTI serializing PDL), yet regressed live non-profiled 522 8-bit diffusion `+2.2 ms`! Always trust non-profiled interleaved ABBA over `--profile` for PDL-overlapping kernels.
+
+
+---
+
+## 14. Commit 53 Playbook Additions (First Sub-600 ms 16-bit Median `599.7 ms` / `1.66x` & Sub-1690 ms 522 16-bit `1689.2 ms`)
+
+- **128B Swizzled TMA Store (`CU_TENSOR_MAP_SWIZZLE_128B`) for `P16` `stmatrix.m8n8.x4.trans` (`tin90.cuh`):**
+  - Previously `tin90::run16` used `SWIZZLE_NONE` on `{64, 1, 64}` BF16 planes (`128 B`/row), so `ch * 128u + 32u * wiw` caused heavy shared-memory bank contention across lanes in `stmatrix.trans`.
+  - Switching body `p.ma`/`p.mb` to `CU_TENSOR_MAP_SWIZZLE_128B` (while keeping `aEdge`/`bEdge` `{16, 4, 64}` `SWIZZLE_NONE` selected on `tail`, NOT `EDGE`) with `sw = tail ? 0u : (ch & 7u)`, `atA = base + ch * 128u + (((2u * wiw) ^ sw) << 4)`, and `atB = atA ^ 16u` (using `^ 16u` rather than `+ 16u` because `ch` odd flips bit 4!) stays `REG:158 STACK:0`, passes 36/36 SHA-256 + `AF3_TIN3=0` + `n=272/273` boundary checks, and cut `tin90K` by **`-3.06 ms` at 261 16-bit (`39.82 -> 36.76 ms`) and `-8.32 ms` at 522 16-bit (`117.82 -> 109.50 ms`)**!
+  - Pairing with `!GATE` `{64, 256, 1}` weight TMA boxes (`4 -> 2` `tma3`/kc, keeping `{64, 128, 1}` for 640-row `GATE`) also trimmed `-0.75 ms` on 522 8-bit `tin90K` (`98.17 -> 97.42 ms`).
+- **`ldTile128` / `stTile128` in `goutgGin90K` (`goutggin90.cuh`):**
+  - Replacing all 4 scalar `LDS.32`/`STS.32` 64x128 swizzled tile loops with `ldTile128`/`stTile128` (`192 -> 48` `LDSM.x4`/`STSM.x4` in 16-bit, `128 -> 32` in 8-bit) removed net lines (`+7/-13`), stayed `REG:240..243 STACK:0`, and won across all 4 configs (`-1.7 / -1.2 / -1.2 / -0.9 ms` isolated ABBA).
+- **Pre-Shifted WGMMA Descriptors + First-Chunk `scale_d=0` + `prefetch.tensormap` (`atomffn90t.cuh`):**
+  - Computing `dBase = desc128(base)` once and adding `(off >> 4)` (safe because all SMEM offsets `< 256 KiB` stay within the 14-bit `0x3fff` descriptor address field) + using `mmaSST80<0>` on the first `W_dn` chunk (`prevS < 0`, preserving explicit zero-init when `p.nChunks <= wg` and guarding `if (prevS >= 0)` on `fenceF(o0/o1)`) + `prefetch.tensormap [&p.tm_w]` in `atomQkv90LnTK` cut `-144` SASS instructions in `atomFfn90LnTK` (`2360 -> 2216`) and `-80` in `atomQkv90LnTK` (`968 -> 888`), saving `-0.66 ms` combined on 522 atom kernels (`STACK:0`).
+- **Coalesced `{64, 192, 1}` Bias TMA in `tok90R3OneWaveK` — Dropped:**
+  - Collapsing 3 adjacent 8 KiB bias TMA loads into one 24 KiB box (`{64, 192, 1}`, 36/36 SHA-256 bit-exact, `REG:80 STACK:0`) profiled dead flat (`153.81 -> 153.68 ms` 8b, `153.65 -> 153.97 ms` 16b) and was a wash in ABBA (`+1.6 ms` 8b / `-1.2 ms` 16b). Reverted.

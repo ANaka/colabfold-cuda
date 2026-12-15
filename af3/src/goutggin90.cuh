@@ -184,11 +184,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 
   uint32_t xr0[16], xr1[16];   // the gathered tile's words, as phase 1b reads them
   auto loadX = [&] {
-#pragma unroll
-    for (int nb = 0; nb < 16; ++nb) {
-      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      xr0[nb] = r0[0]; xr1[nb] = r0[8 * 128 / 4];
-    }
+    ldTile128(xr0, xr1, sXYu, wiw, lane);
   };
   const bool pf = p.pf != 0;
   for (int k = 0; k < nIter; ++k) {
@@ -203,10 +199,9 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     {
       float s0 = 0.f, s1 = 0.f, v0 = 0.f, v1 = 0.f;
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
+      ldTile128(x0, x1, sPu, wiw, lane);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-        x0[nb] = r0[0]; x1[nb] = r0[8 * 128 / 4];
         const float a0 = bflo(x0[nb]), a1 = bfhi(x0[nb]), b0 = bflo(x1[nb]), b1 = bfhi(x1[nb]);
         s0 += a0 + a1; v0 = fmaf(a0, a0, fmaf(a1, a1, v0));
         s1 += b0 + b1; v1 = fmaf(b0, b0, fmaf(b1, b1, v1));
@@ -329,11 +324,8 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     float s0 = 0.f, s1 = 0.f, v0 = 0.f, v1 = 0.f;
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      uint32_t* r0 = reinterpret_cast<uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      uint32_t* r1 = r0 + 8 * 128 / 4;
       const uint32_t n0 = packB(bflo(x0[nb]) + accA[4 * nb],     bfhi(x0[nb]) + accA[4 * nb + 1]);
       const uint32_t n1 = packB(bflo(x1[nb]) + accA[4 * nb + 2], bfhi(x1[nb]) + accA[4 * nb + 3]);
-      *r0 = n0; *r1 = n1;
       p0[nb] = n0; p1[nb] = n1;
       const float a0 = bflo(n0), a1 = bfhi(n0), b0v = bflo(n1), b1v = bfhi(n1);
       s0 += a0 + a1; s1 += b0v + b1v;
@@ -342,6 +334,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       v1 = fmaf(b0v, b0v, fmaf(b1v, b1v, v1));
 #endif
     }
+    stTile128(sPu, p0, p1, wiw, lane);
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
     if (issuer) {
@@ -533,12 +526,13 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         }
         return;
       }
+      uint32_t e0[16], e1[16];
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-        *reinterpret_cast<uint32_t*>(Ys + off + rl * 128)       = packH(acc[4 * nb],     acc[4 * nb + 1]);
-        *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(acc[4 * nb + 2], acc[4 * nb + 3]);
+        e0[nb] = packH(acc[4 * nb],     acc[4 * nb + 1]);
+        e1[nb] = packH(acc[4 * nb + 2], acc[4 * nb + 3]);
       }
+      stTile128(su(Ys), e0, e1, wiw, lane);
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + cw);
       if (issuer) {

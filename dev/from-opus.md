@@ -577,3 +577,27 @@ Bit-exact vs 95cf10ad (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 52
 - **Rank-4 combined K+V TMA in 16-bit `MIXED` `flash90K` (`AF3_FL_KV4D`):** profiled flat on H100 SXM (`78.73 vs 78.79 ms` at 261 16-bit, `381.75 vs 381.29 ms` at 522 16-bit) while adding host tensor-map encoding overhead (+1.3 ms net on 522 16-bit ABBA). Reverted.
 - **`goutTrans90K` Phase 1a `Wg` zero-sum fold (`AF3_GT_GFOLD`) and 16-bit `y0/y1` register retention:** `y0/y1` retention spilled `STACK:32..48` across 16-bit Phase 2; E8 `GFOLD` compiled `STACK:0` but profiled flat (`130.05 -> 129.94 ms`, ABBA +0.8/+0.6 ms) because Phase 1a runs hidden behind `sX` TMA arrival. Reverted.
 - **`wgmma_wait<2>()` with `ch-2` refill in `upSwiglu2WgK` (`ST=3`), `f16Tile256ZeroYK`/`upSwigluF16_2Wg256K` (`ST=4`), and `fp8Ct2WgK` (`ST=5`):** regressed `ST=3` (+3.5/+6.8 ms) and `ST=4` (+0.7..+1.6 ms) due to shorter TMA lead time; on `fp8Ct2WgK<5,1536>`, `--profile` showed -4.2 ms (`57.46 -> 53.30 ms`) while live non-profiled 522 8-bit diffusion regressed +2.2 ms (`489.3 -> 491.5 ms`). Reverted.
+
+
+### 2026-12-15 Commit 53: 500.0 ms 8-bit (1.992x vs 28175e1d, min 497.5 ms) / 599.7 ms 16-bit (1.659x, min 595.5 ms); 522 tokens 1453.9 / 1689.2 ms (min 1449.4 / 1680.0 ms)
+
+Bit-exact vs a127b77f (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit on try 1, plus `AF3_TIN3=0` 16-bit 6/6 and `n=272`/`n=273` 16-bit edge-boundary matches; 0 spills across all modified kernels, `C7512=0`).
+
+- **`tin90.cuh` 16-bit `P16` `CU_TENSOR_MAP_SWIZZLE_128B` and `!GATE` `{64, 256, 1}` weight TMA boxes:**
+  - Switches `run16` body plane descriptors `p.ma`/`p.mb` (`{64, 1, 64}` BF16 = 128 B/channel) from `SWIZZLE_NONE` to `CU_TENSOR_MAP_SWIZZLE_128B` (keeping `aEdge`/`bEdge` `{16, 4, 64}` `SWIZZLE_NONE` when `tail == true`), updating `stmatrix.m8n8.x4.trans` addressing in both `RR == 2` and `RR == 3` (`sw = tail ? 0u : (ch & 7u)`, `atA = base + ch * 128u + (((2u * wiw) ^ sw) << 4)`, `atB = atA ^ 16u`, `REG:158 STACK:0`).
+  - Merges paired `{64, 128, 1}` weight TMA loads into `{64, 256, 1}` (`4 -> 2` `tma3` per `kc`) on `!GATE` paths (`run16` and `run` when `!t2`), keeping `{64, 128, 1}` on `GATE` (640 rows).
+  - Targeted `--profile tin90K` (`C53a -> C53b`): 261 16-bit `39.82 -> 36.76 ms` (-3.06 ms), 522 16-bit `117.82 -> 109.50 ms` (-8.32 ms), 522 8-bit `98.17 -> 97.42 ms` (-0.75 ms).
+- **`goutggin90.cuh` `ldTile128` / `stTile128` tile helpers:**
+  - Replaces the 4 scalar `LDS.32`/`STS.32` 64x128 swizzled tile loops (`loadX`, Phase 1a `sP` load, Phase 1b `sP` residual store, and 16-bit `epiStore` Q/K/V) with `ldTile128`/`stTile128` (`192 -> 48` `LDSM.x4`/`STSM.x4` in 16-bit, `128 -> 32` in 8-bit; `REG:240..243 STACK:0`).
+  - Isolated 9-warm-fold SXM ABBA (`a127b77f -> C53a`): -1.7 ms (261 8-bit), -1.2 ms (261 16-bit), -1.2 ms (522 8-bit, `goutgGin90K` `103.74 -> 103.11 ms`), -0.9 ms (522 16-bit).
+- **`atomffn90t.cuh` tensormap prefetch, first-chunk `mmaSST80<0>`, and pre-shifted `desc128`:**
+  - Adds `prefetch.tensormap` on `p.tm_w` ahead of `barInit` in `atomQkv90LnTK`, uses `mmaSST80<0>` on the first `W_dn` chunk (`prevS < 0`, keeping explicit zero-init when `p.nChunks <= wg`) in `atomFfn90LnTK`, and replaces repeated `desc128(base + off)` calls with pre-shifted `desc128(base) + (off >> 4)` (`atomFfn90LnTK<1,80,1,1>` `2360 -> 2216` SASS, `REG:168 STACK:0`; `atomQkv90LnTK<0,80,1,1>` `968 -> 888` SASS, `REG:106..128 STACK:0`).
+  - Targeted `--profile` (522 8-bit): `atomFfn90LnTK` `39.35 -> 39.11 ms`, `atomQkv90LnTK<false>` `18.85 -> 18.59 ms`, `atomQkv90LnTK<true>` `6.40 -> 6.24 ms`.
+- **9-warm-fold ABBA delta vs a127b77f:**
+  - 261 8-bit:  498.8 -> 500.0 ms (+1.2 ms, min 496.4 -> 497.5 ms; trunk 223.6 -> 224.9 ms, diff 258.2 -> 258.4 ms)
+  - 261 16-bit: 602.2 -> 599.7 ms (-2.5 ms, min 597.8 -> 595.5 ms; trunk 274.1 -> 271.5 ms, diff 312.1 -> 311.4 ms)
+  - 522 8-bit:  1456.2 -> 1453.9 ms (-2.3 ms, min 1451.2 -> 1449.4 ms; trunk 916.5 -> 915.3 ms, diff 488.8 -> 488.7 ms)
+  - 522 16-bit: 1695.0 -> 1689.2 ms (-5.8 ms, min 1691.6 -> 1680.0 ms; trunk 1075.5 -> 1069.0 ms, diff 565.6 -> 565.6 ms)
+
+**Measured and dropped on H100 SXM:**
+- **`tok90R3OneWaveK` `{64, 192, 1}` coalesced bias TMA (`tok90.cuh`):** merged 3 adjacent 8 KiB bias loads into one 24 KiB box (`REG:80 STACK:0`, 36/36 SHA-256 matched), but profiled flat on 4,800 calls (`153.81 -> 153.68 ms` 522 8-bit, `153.65 -> 153.97 ms` 522 16-bit; ABBA +1.6 ms 8-bit / -1.2 ms 16-bit). Reverted.
