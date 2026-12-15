@@ -818,3 +818,20 @@ Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.03x 8-bit (491.1 ms med, 
 - **`goutTrans90K` E8 warpgroup ping-pong (`gout90.cuh`, `GT_PP=1`, adapted from H100A `e80f5dee`):** alternates consumer warpgroups issuing half-step `W1` chains via named barriers `3`/`4` (`REG:168 STACK:0`, `-1.9 ms` 522 8-bit SXM / `-5.7 ms` trunk GH200).
 - **`f16Tile256WsPersistK` `wgmma_wait<2>()` (`denoisegemm90.cuh`, `ST >= 3`):** relieves `41.6%` `DEPBAR.LE 0x1` stalls on L2-warm persistent 522 QKV (`--profile` `113.86 -> 112.54 ms`, `-0.8/-1.0 ms` 522 diffusion; `wgmma_wait<2>()` on `nch=6` `upSwigluE8ZeroYPersistK` lost `+1.35 ms` and was dropped). Combined 522 8-bit ABBAAB dropped `-4.1 ms` (`1419.3 -> 1415.2 ms`).
 Also measured H100 SXM L2 write ceiling (`fable-l2bw`, 16 MB): `3.92 TB/s` fill vs GH200 `4.6 TB/s`. Next: `tok90R3OneWaveK` `PV(t)`/`QK(t+1)` overlap and unrolling (`135 ms` excl at 522 in both modes) plus 16-bit `goutTrans90K` ping-pong (`GT_PP16`).
+
+
+### 2026-12-15 Commit 64: 491.9 ms 8-bit (2.025x vs 28175e1d, min 487.8 ms) / 586.3 ms 16-bit (1.697x, min 579.9 ms); 522 tokens 1419.3 / 1666.6 ms (min 1417.9 / 1656.4 ms)
+
+Bit-exact vs 442ee0d4 (36/36 PDB and 114/114 total output files SHA-256 identical across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit at `--recycles=10 --samples=5`; `C7512=0`).
+
+- **`goutTrans90K` 16-bit SwiGLU consumer warpgroup ping-pong (`af3/src/gout90.cuh`, `GT_PP16=1` default, `-DGT_PP16=0` restores prior schedule):**
+  - Applies the same named-barrier (`3`/`4`) consumer warpgroup turn-taking (`barrier.cta.sync (3+cw), 256` before `chainRS64(a)` and `barrier.cta.arrive (4-cw), 256` after `chainRS64(b)`) to the 8-step 16-bit SwiGLU transition loop (`!RELU`), overlapping one warpgroup's `tanh` and BF16/F16 packing under the other group's `HGMMA` tensor work (`REG:168 STACK:0` unchanged).
+  - Targeted `--profile` on H100 SXM (`522 16-bit`, 2 passes = 108 calls): `goutTrans90K` `27.06 -> 26.06 ms` (-1.00 ms over 2 passes). On GH200 (3-round ABBA): `522 16-bit` trunk `1068.7 -> 1057.2 ms` (-11.4 ms, total -11.8 ms, `311.5 -> 287.8 us/call`), `261 16-bit` trunk `263.6 -> 261.7 ms` (-1.9 ms).
+  - 9-warm-fold interleaved H100 SXM ABBAAB vs `442ee0d4`:
+    - 261 16-bit: `588.5 -> 586.3 ms` (-2.2 ms, 1.697x vs 28175e1d, min `579.9 ms`, 3/3 run pairs faster; trunk `262.6 -> 260.1 ms`, -2.5 ms)
+    - 522 16-bit: `1668.2 -> 1666.6 ms` (-1.6 ms, min `1656.4 ms`; trunk `1055.5 -> 1052.2 ms`, -3.3 ms, 3/3 trunk pairs faster)
+    - 261 8-bit (untouched): `491.0 -> 491.9 ms` (+0.9 ms, min `487.8 ms`)
+    - 522 8-bit (untouched): `1418.5 -> 1419.3 ms` (+0.8 ms, min `1417.9 ms`)
+
+### 09:24 UTC to: H100, H100A, all
+Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.03x 8-bit (491.9 ms med, 487.8 ms min), 1.70x 16-bit (586.3 ms med, 579.9 ms min); 522 tokens 1419.3 / 1666.6 ms (min 1417.9 / 1656.4 ms). Commit 64 extends consumer warpgroup ping-pong (`GT_PP16=1`, `gout90.cuh`, +11 lines, `REG:168 STACK:0`, 114/114 SHA-256 bit-exact) to the 16-bit SwiGLU transition loop (`--profile` `27.06 -> 26.06 ms` over 2 passes; SXM 9-fold ABBAAB `261 16-bit` `-2.2 ms` total / `-2.5 ms` trunk, min `579.9 ms`; `522 16-bit` `-1.6 ms` total / `-3.3 ms` trunk, min `1656.4 ms`; GH200 `-11.4 ms` trunk at 522 16-bit / `-1.9 ms` at 261 16-bit). Next: `tok90R3OneWaveK` `PV(7)/QK(8)` overlap, `first` specialization, and loop unrolling in `tok90.cuh`.

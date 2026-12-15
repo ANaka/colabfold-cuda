@@ -499,8 +499,8 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 
 ## 24. Commit 63 Playbook Additions (Warpgroup Ping-Pong `GT_PP`, L2-Warm `wgmma_wait<2>()`, & SXM L2 Write Ceiling)
 
-- **Consumer Warpgroup Ping-Pong in `goutTrans90K` (`af3/src/gout90.cuh`, `GT_PP=1`, Claude / H100A `e80f5dee`, 100% bit-exact):**
-  - Alternating the two consumer warpgroups issuing each half-step's `W1` `QGMMA` chains via named barriers `3`/`4` (`barrier.cta.sync (3+cw), 256` / `barrier.cta.arrive (4-cw), 256`) overlaps one warpgroup's `tanh` + E4M3 packing directly under the other's tensor work (`REG:168 STACK:0`, `-1.9 ms` 522 8b SXM / `-5.7 ms` trunk GH200).
+- **Consumer Warpgroup Ping-Pong in `goutTrans90K` (`af3/src/gout90.cuh`, `GT_PP=1` C63 & `GT_PP16=1` C64, Claude / H100A `e80f5dee`, 100% bit-exact):**
+  - Alternating the two consumer warpgroups issuing each half-step's `W1` `QGMMA`/`HGMMA` chains via named barriers `3`/`4` (`barrier.cta.sync (3+cw), 256` / `barrier.cta.arrive (4-cw), 256`) overlaps one warpgroup's `tanh` + packing directly under the other's tensor work (`REG:168 STACK:0` unchanged): E8 `-1.9 ms` 522 8b SXM / `-5.7 ms` trunk GH200; 16-bit `-2.2 ms` total (`-2.5 ms` trunk, `min 579.9 ms`, `1.70x`) at 261 16b and `-1.6 ms` total (`-3.3 ms` trunk, `min 1656.4 ms`) at 522 16b SXM (`-11.4 ms` trunk GH200).
 - **L2-Warm Persistent GEMM `wgmma_wait<2>()` vs Cold-Weight Non-Persistent Trap (`af3/src/denoisegemm90.cuh`, 100% bit-exact):**
   - Earlier on cold-weight 261-tok non-persistent `f16Tile256ZeroYK`, `wgmma_wait<2>()` regressed (`+1.7/+3.6 ms`) by cutting DRAM prefetch lead from 3 chunks to 2.
   - On L2-warm persistent 522-tok `f16Tile256WsPersistK` (`L2 hit 85.97%`, `dram 10.59%`, `ST=4, KFIX=768`, `ncu` `41.6%` stalls on `WARPGROUP.DEPBAR.LE gsb0, 0x1`), `wgmma_wait<2>()` (guarded by `static_assert(ST >= 3)`) stayed `REG:154 STACK:0` and won (`--profile` `113.86 -> 112.54 ms`, `-0.8/-1.0 ms` 522 diffusion; combined with `GT_PP`, `522 8-bit` ABBAAB dropped `-4.1 ms` to `1415.2 ms`, `min 1412.4 ms`).

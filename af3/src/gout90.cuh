@@ -348,6 +348,11 @@ inline void runGate(const half* gathered, const half* Wout, const float* ob, flo
 #ifndef GT_PP
 #define GT_PP 1
 #endif
+// (GT_PP16: the same for the 16-bit SwiGLU transition's a and b chains, a step at a time. GH200, 3 rounds ABBA, trunk ms: 522 16b
+// 1068.7 -> 1057.2, 261 16b 263.6 -> 261.7; the kernel 311.5 -> 287.8 us a call at 522; byte-identical. -DGT_PP16=0 for the old)
+#ifndef GT_PP16
+#define GT_PP16 1
+#endif
 struct FuseTrans {
   bool want = false, active = false, relu = false;
   size_t doneRows = 0;
@@ -1209,6 +1214,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       for (int j = 0; j < NHC; ++j, w += 3) {
         const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT, s3 = (w + 2) % L::NSLOT;
         barWait(wFull + s1, (w / L::NSLOT) & 1);
+        if constexpr (GT_PP16 && !RELU) {   // (group 0 opens each tile unasked; group 1's last step hands nothing on)
+          if (cw || j) asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(3 + cw) : "memory");
+        }
         wgFence();
         chainRS64(a, af, desc(sWu + s1 * 16384));
         wgCommit();
@@ -1223,6 +1231,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         wgFence();
         chainRS64(b, af, desc(sWu + s2 * 16384));
         wgCommit();
+        if constexpr (GT_PP16 && !RELU) {
+          if (!cw || j + 1 < NHC) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 - cw) : "memory");
+        }
         wgWait1();
         fenceF(a);
         __syncwarp();
