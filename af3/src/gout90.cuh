@@ -5,9 +5,44 @@
 // direction's 64 pair rows come and go as one box), the weight resident (K-major, 32 KB), one m64n128 product a tile, the residual
 // formed in the pair tile in shared memory and stored by TMA.
 #pragma once
+#include <cuda/annotated_ptr>
 #include "gin90.cuh"
 
 namespace gout90 {
+inline int goutL2Mask() {
+  static const int m = getenv("AF3_GOUT_L2") ? atoi(getenv("AF3_GOUT_L2")) : 2;
+  return m;
+}
+inline uint64_t goutL2Prop(int mode) {
+  using A = cuda::access_property;
+  if (mode == 1) return static_cast<uint64_t>(A{A::streaming{}});
+  if (mode == 2) return static_cast<uint64_t>(A{A::persisting{}});
+  return static_cast<uint64_t>(A{});
+}
+inline float goutPairOutFrac() {
+  const int f = (goutL2Mask() >> 1) & 3;
+  return f == 1 ? 1.f : (f == 2 ? 0.5f : (f == 3 ? 0.25f : 0.f));
+}
+#if LF_GIN90
+TR90_DEVI uint64_t goutL2Pol(uint64_t prop) {
+  uint64_t pol;
+  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(pol) : "l"(prop));
+  return pol;
+}
+TR90_DEVI uint64_t goutPairOutPol(uint64_t prop, float frac) {
+  uint64_t pol = goutL2Pol(prop);
+  if (frac > 0.f) asm("createpolicy.fractional.L2::evict_last.b64 %0, %1;\n" : "=l"(pol) : "f"(frac));
+  return pol;
+}
+TR90_DEVI void tma3LoadHint(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+               :: "r"(dst), "l"(m), "r"(tr90::su(bar)), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
+}
+TR90_DEVI void tma3StoreHint(const CUtensorMap* m, uint32_t src, int c0, int c1, int c2, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n"
+               :: "l"(m), "r"(src), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
+}
+#endif
 constexpr int C = 128, R = 3, NTHR = R * 128, TILE = 32768;           // a stage: the gathered tile (2 slabs of 8 KB), the pair tile likewise
 constexpr int W_O = R * 2 * TILE, OB_O = W_O + 32768, BAR_O = OB_O + C * 4, SMEM = BAR_O + (R * 2 + 1) * 8 + 1024;
 static_assert(SMEM <= 232448, "gout90 shared memory");
@@ -329,6 +364,8 @@ struct ParamsT {
   float inv1 = 0.f, inv2 = 0.f;
   bool pk = false;           // (packed f16x2 silu(a)*b in 16-bit SwiGLU path, AF3_TR_PK=0 off)
   bool prePair = false;      // (preload sP + sW ring + Phase 1a before PDL_WAIT(), AF3_PRE_PAIR=0 off)
+  uint64_t xProp = 0, pOutProp = 0;
+  float pOutFrac = 0.f;
 };
 struct ParamsTE : ParamsT {
   CUtensorMap mxEdge, mpEdge;
@@ -650,6 +687,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     } else if (warp == 1) {
       if (p.prePair) { PDL_WAIT(); PDL_TRIGGER(); }
       if (lane == 0) {
+      const uint64_t xPol = goutL2Pol(p.xProp);
       for (int it = 0; it < nIter; ++it) {
         if (it > 0) barWait(xEmpty, (it - 1) & 1);
         const int pr = first + it * stride;
@@ -662,15 +700,15 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
             if (t >= p.bodyTiles) {
               const int ar = (t - p.bodyTiles) * PACK, b0 = p.tilesRow * 64;
 #pragma unroll
-              for (int sl = 0; sl < 2; ++sl)
-                asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                             :: "r"(dst + sl * 8192), "l"(&p.mxEdge), "r"(su(xFull)), "r"(64 * sl), "r"(b0), "r"(ar) : "memory");
+              for (int sl = 0; sl < 2; ++sl) {
+                tma3LoadHint(dst + sl * 8192, &p.mxEdge, xFull, 64 * sl, b0, ar, xPol);
+              }
               continue;
             }
           }
           const int ar = t / p.tilesRow, b0 = (t % p.tilesRow) * 64;
-          tma3(dst, &p.mx, xFull, 0, ar * p.n + b0);
-          tma3(dst + 8192, &p.mx, xFull, 64, ar * p.n + b0);
+          tma3LoadHint(dst, &p.mx, xFull, 0, ar * p.n + b0, 0, xPol);
+          tma3LoadHint(dst + 8192, &p.mx, xFull, 64, ar * p.n + b0, 0, xPol);
         }
       }
       }
@@ -714,6 +752,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
   const uint32_t sWu = su(sW);
   const bool elect = wiw == 0 && lane == 0;
 
+  const uint64_t pOutPol = goutPairOutPol(p.pOutProp, p.pOutFrac);
   barWait(wRes, 0);
   GT_CLK_DECL;
   for (int it = 0; it < nIter; ++it) {
@@ -1299,27 +1338,27 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
             for (int r = 0; r < PACK; ++r) {
 #pragma unroll
-              for (int sl = 0; sl < 2; ++sl)
-                asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                             :: "l"(&p.mpEdge), "r"(su(sPw) + sl * 8192 + r * (8192 / PACK)), "r"(64 * sl), "r"(p.a0 + ar + r), "r"(b0) : "memory");
+              for (int sl = 0; sl < 2; ++sl) {
+                tma3StoreHint(&p.mpEdge, su(sPw) + sl * 8192 + r * (8192 / PACK), 64 * sl, p.a0 + ar + r, b0, pOutPol);
+              }
             }
           } else {
 #pragma unroll
-            for (int sl = 0; sl < 2; ++sl)
-              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                           :: "l"(&p.mpEdge), "r"(su(sPw) + sl * 8192), "r"(64 * sl), "r"(b0), "r"(p.a0 + ar) : "memory");
+            for (int sl = 0; sl < 2; ++sl) {
+              tma3StoreHint(&p.mpEdge, su(sPw) + sl * 8192, 64 * sl, b0, p.a0 + ar, pOutPol);
+            }
           }
         } else {
 #pragma unroll
-          for (int sl = 0; sl < 2; ++sl)
-            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                         :: "l"(&p.mp), "r"(su(sPw) + sl * 8192), "r"(64 * sl), "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
+          for (int sl = 0; sl < 2; ++sl) {
+            tma3StoreHint(&p.mp, su(sPw) + sl * 8192, 64 * sl, p.tr ? p.a0 + ar : b0, p.tr ? b0 : p.a0 + ar, pOutPol);
+          }
         }
       } else {
 #pragma unroll
-        for (int sl = 0; sl < 2; ++sl)
-          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                       :: "l"(&p.mp), "r"(su(sPw) + sl * 8192), "r"(64 * sl), "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
+        for (int sl = 0; sl < 2; ++sl) {
+          tma3StoreHint(&p.mp, su(sPw) + sl * 8192, 64 * sl, p.tr ? p.a0 + ar : b0, p.tr ? b0 : p.a0 + ar, pOutPol);
+        }
       }
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
@@ -1421,6 +1460,9 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     p.pk = pkOn;
     static const bool prePairOn = !(getenv("AF3_PRE_PAIR") && !atoi(getenv("AF3_PRE_PAIR")));
     p.prePair = prePairOn;
+    p.xProp = goutL2Prop((goutL2Mask() & 1) ? 1 : 0);
+    p.pOutProp = goutL2Prop(0);
+    p.pOutFrac = goutPairOutFrac();
   };
   struct W8 { uint8_t* w1 = nullptr; uint8_t* w2 = nullptr; float s1 = 1.f, s2 = 1.f; };
   static LF_TLS std::map<std::tuple<const half*, const float*, const float*, bool>, W8> w8made;

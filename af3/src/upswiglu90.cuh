@@ -678,6 +678,7 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
   const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
     fence_barrier_init();
@@ -689,6 +690,7 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
       }
     }
   }
+  __syncthreads();
   PDL_WAIT(); PDL_TRIGGER();
   if (tid == 0) {
 #pragma unroll
@@ -696,7 +698,6 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
       if (s < nch) { tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0); }
     }
   }
-  __syncthreads();
 
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2), sB_u = smem_u32(sB);
   float acc[96];
@@ -776,6 +777,7 @@ upSwigluF16CtK(const __grid_constant__ CtParams p) {
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM, nch = p.K >> 6;
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n" :: "l"(&p.tmX), "l"(&p.tmW), "l"(&p.tmO));
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
     fence_barrier_init();
@@ -787,6 +789,7 @@ upSwigluF16CtK(const __grid_constant__ CtParams p) {
       }
     }
   }
+  __syncthreads();
   PDL_WAIT(); PDL_TRIGGER();
   if (tid == 0) {
 #pragma unroll
@@ -794,7 +797,6 @@ upSwigluF16CtK(const __grid_constant__ CtParams p) {
       if (s < nch) { tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0); }
     }
   }
-  __syncthreads();
 
   const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK * 2), sX_u = smem_u32(sX);
   float acc[96];
@@ -870,6 +872,7 @@ upSwigluE8CtK(const __grid_constant__ CtParams p) {
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM, nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n" :: "l"(&p.tmX), "l"(&p.tmW), "l"(&p.tmO));
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
     fence_barrier_init();
@@ -881,6 +884,7 @@ upSwigluE8CtK(const __grid_constant__ CtParams p) {
       }
     }
   }
+  __syncthreads();
   PDL_WAIT(); PDL_TRIGGER();
   if (tid == 0) {
 #pragma unroll
@@ -888,7 +892,6 @@ upSwigluE8CtK(const __grid_constant__ CtParams p) {
       if (s < nch) { tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0); }
     }
   }
-  __syncthreads();
 
   const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK), sX_u = smem_u32(sX);
   float acc[96];

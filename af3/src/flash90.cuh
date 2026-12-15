@@ -607,7 +607,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   constexpr int CQT = (MS == 1) ? 2 : ((MS == 2) ? 1 : TQ);
   constexpr int CRR = (MS == 1) ? 2 : ((MS == 2) ? R : RR);
   constexpr int CSTG = (MS > 0) ? (CQT * BIAS_B + CRR * KV_ROW) : STG;
-  const uint32_t kvOff = __shfl_sync(~0u, (uint32_t)(((MS > 0) ? (wg % CRR) : (paired ? wg % 2 : wg % RR)) * KV_ROW), 0);
+  constexpr bool BROAD_KV = MIXED || LONG_BIAS || (D == 64 && ROW_HEADS);
+  const uint32_t kvOff = BROAD_KV ? __shfl_sync(~0u, (uint32_t)(((MS > 0) ? (wg % CRR) : (paired ? wg % 2 : wg % RR)) * KV_ROW), 0)
+                                  : (uint32_t)(((MS > 0) ? (wg % CRR) : (paired ? wg % 2 : wg % RR)) * KV_ROW);
   uint32_t u = 0, k = 0;
   uint32_t bPhase = 0; (void)bPhase;
   int curCmb = -1; (void)curCmb;
@@ -759,7 +761,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       }
     };
     loadGate();
-    if constexpr (QSLOTS == 1) {
+    if constexpr (QSLOTS == 1 || !MIXED) {
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       __syncwarp();
     }
@@ -804,7 +806,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         }
       }
       const uint32_t kS = KEEP_KV ? (su(smem) + NST * STG + t * KV_ROW)
-                                  : __shfl_sync(~0u, st + (RB ? 0 : CQT * BIAS_B) + kvOff, 0);
+                                  : (BROAD_KV ? __shfl_sync(~0u, st + (RB ? 0 : CQT * BIAS_B) + kvOff, 0)
+                                              : (st + (RB ? 0 : CQT * BIAS_B) + kvOff));
       const uint32_t vS = kS + K_B;
       // H100A ddd922a: overlap PV with next tile's bias ldmatrix & mask; drain PV and retire prev K/V before QK.
       if constexpr (overlap) {
@@ -858,8 +861,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
       if constexpr (PEAKS) {
-        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-        if (t == 0 || __any_sync(~0u, __hgt2_mask(both, threshold))) {
+        // H100A 22143724: vote on x0/x1 against threshold halves BEFORE packing both rows into one half2.
+        if (t == 0 || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
+          __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
           both = __hmax2(both, peaks);

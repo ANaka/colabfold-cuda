@@ -812,6 +812,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
   const int nch = KFIX > 0 ? (KFIX / BK) : (p.K / BK);
 
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
     fence_barrier_init();
@@ -821,6 +822,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
       if (s < nch) { mbar_expect(bars + s, SB); tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0); }
     }
   }
+  __syncthreads();
   PDL_WAIT(); PDL_TRIGGER();
   if (tid == 0) {
 #pragma unroll
@@ -836,7 +838,6 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
       }
     }
   }
-  __syncthreads();
 
   const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK * 2), sX_u = smem_u32(sX);
   float acc[BM / 2];
@@ -1078,6 +1079,7 @@ fp8NoPwCtK(const __grid_constant__ CtP p) {
   const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM;
   const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
     fence_barrier_init();
@@ -1092,6 +1094,7 @@ fp8NoPwCtK(const __grid_constant__ CtP p) {
       }
     }
   }
+  __syncthreads();
   if constexpr (PDL) {
     PDL_WAIT(); PDL_TRIGGER();
     if (tid == 0) {
@@ -1101,7 +1104,6 @@ fp8NoPwCtK(const __grid_constant__ CtP p) {
       }
     }
   }
-  __syncthreads();
 
   const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK), sX_u = smem_u32(sX);
   float acc[BM / 2];
@@ -1559,6 +1561,7 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
     uint8_t* sX = sm + ST * WB;
     uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
     if (tid == 0) {
+      asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX16), "l"(&p.tmW16));
 #pragma unroll
       for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
       fence_barrier_init();
@@ -1568,6 +1571,7 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
         tma_load_2d(sW + s * WB, &p.tmW16, bars + s, s * BK, n0);
       }
     }
+    __syncthreads();
     PDL_WAIT(); PDL_TRIGGER();
     if (tid == 0) {
 #pragma unroll
@@ -1575,7 +1579,6 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
         tma_load_2d(sX + s * XB, &p.tmX16, bars + s, s * BK, m0);
       }
     }
-    __syncthreads();
     const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK * 2), sX_u = smem_u32(sX);
     float acc[BM / 2];
     mbar_wait(bars + 0, 0);
@@ -1643,6 +1646,7 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
   uint8_t* sX = sm + ST * WB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX8), "l"(&p.tmW8));
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
     fence_barrier_init();
@@ -1652,6 +1656,7 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
       tma_load_2d(sW + s * WB, &p.tmW8, bars + s, s * BK, n0);
     }
   }
+  __syncthreads();
   PDL_WAIT(); PDL_TRIGGER();
   if (tid == 0) {
 #pragma unroll
@@ -1664,7 +1669,6 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
       }
     }
   }
-  __syncthreads();
   const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK), sX_u = smem_u32(sX);
   float acc[BM / 2];
   mbar_wait(bars + 0, 0);
@@ -1850,6 +1854,7 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
 
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); }
     fence_barrier_init();
@@ -1861,6 +1866,7 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
       }
     }
   }
+  __syncthreads();
   PDL_WAIT(); PDL_TRIGGER();
   if (tid == 0) {
 #pragma unroll
@@ -1868,7 +1874,6 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
       if (s < nch) { tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0); }
     }
   }
-  __syncthreads();
 
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2);
   const uint32_t sB_u = smem_u32(sB);
