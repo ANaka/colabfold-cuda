@@ -312,9 +312,19 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 - **`PERM64` Multi-Group Weight Permutation (`upSwiglu2WgK` `STG.E.64 -> STG.E.128`):**
   - Extending `PERM32` across two adjacent 32-output groups (`gg=0,1` inside a `BN=128` tile -> `col = isVal*Hd + t64*64 + 16*q + 8*gg + 2*j + b`) packs 16 contiguous FP8 bytes per lane (`8` from `gg=0` + `8` from `gg=1`), collapsing `4x STG.E.64` to `2x STG.E.128` (`624 -> 600` SASS, `R90 STACK:0`, zero extra VRAM, `-0.7 / -0.5 ms` isolated diffusion win).
 - **SFU / Tensor-Core Interleave (`tok90` `R2INTER + R3INTER`):**
-  - Interleaving `EX2` + row-sum + `PV` WGMMA (`m64n48k16`) inside `issuePVAndSumL` with a single `wgCommit` overlaps SFU (`MUFU.EX2`) latency with Tensor Core `PV` execution (`REG:96/80 STACK:0`, `-2.0..-3.4 ms` 522 diffusion combined with `prefetch.tensormap`).
+  - Interleaving `EX2` + row-sum + `PV` WGMMA (`m64n32k16` + `m64n16k16` per K=16 slice) inside `issuePVAndSumL` with a single `wgCommit` overlaps SFU (`MUFU.EX2`) latency with Tensor Core `PV` execution (`REG:96/80 STACK:0`, `-2.0..-3.4 ms` 522 diffusion combined with `prefetch.tensormap`).
 - **`prefetch.tensormap` Placement Rule:**
   - **Win:** High-launch-count kernels where `prefetch.tensormap` runs in thread 0 *before* `barInit` + `PDL_WAIT()` / `__syncthreads()` (`tok90R2/R3`, `atomFfn90LnTK`, `f16Tile256ZeroYK`, `upSwigluF16_2Wg256K`), giving the TMA descriptor cache dozens of cycles to warm up before the first `cp.async.bulk.tensor`.
-  - **Loss:** Tiny kernels where `prefetch.tensormap` sits directly in front of `tma_load_2d` with no intervening latency (`fp8CtPhase`, `f16CtPhase`, `fp8Ct2WgK`: `+0.5..+0.9 ms` regression at 261 tokens).
+  - **Loss:** Tiny kernels where `prefetch.tensormap` sits directly in front of `tma_load_2d` with no intervening latency (`fp8CtPhase`, `f16CtPhase`, `fp8Ct2WgK`: `+0.5..+0.9 ms` in a combined C48+CtPF vs C47 comparison at 261 tokens; removing CtPF restored the win).
 - **SFU-Bound Epilogue Trap (`AF3_UP16_HALF` `-64 FMUL.FTZ` Regression):**
   - Deleting 64 `FMUL.FTZ` instructions (`0.5f * x`) in `upSwigluF16_2Wg256*` by folding `0.5f` into packed weights *regressed* diffusion by `+2.5 / +2.1 ms` on `261 / 522 16-bit`! In an epilogue dominated by 64 `MUFU.TANH` ops per thread, FMA instructions dual-issue behind SFU latency and act as scheduling spacers; never keep an instruction-count reduction without same-binary ABBA proof!
+
+
+---
+
+## 10. Commit 49 Playbook Additions (32B Sector Stride Alignment & Deterministic cuBLASLt Heuristic Plans)
+
+- **32-Byte Sector Alignment on FP8 TMA Planes (`544` vs `528` SXM vs GH200 Trap):**
+  - Keeping `np=528` (`BN=176`, `3 x 176 = 528`) saved `-4.7 ms` on GH200 522 8-bit trunk, but **regressed `+12.7 ms` (`+13.7 ms` trunk)** on H100 SXM (`tin90K` `96.8 -> 113.5 ms`, `contract544K` `101.5 -> 116.3 ms`) because an FP8 row stride of `528` (`16 * 33`) puts every odd row at `+16 mod 32`, causing every 64-byte slice to touch three 32-byte sectors instead of two. Always keep FP8 TMA plane pitches 32-byte aligned (`faster32[]`) on H100 SXM, and cross-confirm every layout change across SXM and GH200!
+- **Deterministic Zero-Workspace cuBLASLt Heuristic Plans (`bf16ContractLt`):**
+  - Past custom `tc16` (`np > 272`), `cublasGemmStridedBatchedEx` falls back to a generic batched kernel; querying `cublasLtMatmulAlgoGetHeuristic` per `(np, cs, C)` shape (first zero-workspace, `splitk <= 1` candidate — heuristic-only, never timed, so CUDA-graph-capturable and 100% deterministic/bit-exact across runs) delivered **`-14.8 ms` trunk (`-16.6 ms` total, `min 1696.4 ms`)** on H100 SXM `522 16-bit`!

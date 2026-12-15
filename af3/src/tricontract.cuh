@@ -193,10 +193,55 @@ inline bool diffLtF16NN(const half* x, const half* w, half* out, int rows, int N
   CB(cublasLtMatmul(lt, pl.op, &one, w, pl.la, x, pl.lb, &zero, out, pl.lc, out, pl.lc, &pl.algo, ws, pl.ws, STREAM));
   return true;
 }
+// (opus: the 16-bit contraction past tc16's 272 on Hopper: cuBLASLt's first zero-workspace pick for the BATCHED shape - against
+// cublasGemmStridedBatchedEx's default 72.7-75 against 80.9 us at 528 x 128 channels on a GH200, 45 against 52 at 416, 101-110
+// against 136 at 640. Chosen by the heuristic, never by timing, so a shape's algorithm (and its bits) is the same every run;
+// a plan a shape (no address in the key). AF3_TC16_LT=0: the default)
+inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p) {
+  static const bool on = !(getenv("AF3_TC16_LT") && !atoi(getenv("AF3_TC16_LT"))) && hopperKernels();
+  if (!on || np <= 272 || (double)np * np * np >= 1e10) return false;
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<int, size_t, int>, Plan> plans;
+  if (!lt) CB(cublasLtCreate(&lt));
+  auto it = plans.find({np, cs, C});
+  if (it == plans.end()) {
+    Plan pl{};
+    CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    CB(cublasLtMatrixLayoutCreate(&pl.l, CUDA_R_16BF, np, np, np));
+    int batch = C; long long stride = (long long)cs;
+    CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+    CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws = 0;     // no workspace: captured in the trunk's CUDA graph as it is
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    cublasLtMatmulHeuristicResult_t res[8]; int got = 0;
+    // (no heuristic for the shape - NOT_SUPPORTED - is a plan that falls back, not an error; a split-K pick is passed over)
+    const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, 8, res, &got);
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    if (hs == CUBLAS_STATUS_NOT_SUPPORTED) got = 0; else CB(hs);
+    for (int i = 0; i < got && !pl.ok; ++i) {
+      if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+      uint32_t splitk = 0; size_t sz = 0;
+      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
+          splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
+    }
+    it = plans.emplace(std::make_tuple(np, cs, C), pl).first;
+  }
+  if (!it->second.ok) return false;
+  const Plan& pl = it->second;
+  const float zero = 0.f;
+  CB(cublasLtMatmul(lt, pl.op, &alpha, b, pl.l, a, pl.l, &zero, p, pl.l, p, pl.l, &pl.algo, nullptr, 0, STREAM));
+  return true;
+}
 inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
   if (!fp8) {
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
     if (tc16::contract(np, np, cs, C, alpha, x, y, p)) return;    // (opus: Hopper, np <= 272 - tc8_90.cuh's tc16)
+    if (bf16ContractLt(np, cs, C, alpha, x, y, p)) return;
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, (const __nv_bfloat16*)b, np, cs, (const __nv_bfloat16*)a, np, cs, p, np, cs, C);
     return;
   }

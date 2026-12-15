@@ -8,6 +8,18 @@
 #pragma once
 #include "gin90.cuh"
 
+// (opus: the kernel's tensor maps fetched into the TMA unit's descriptor cache while the barriers are made - the first copy
+// then no longer waits on the descriptor's load. A hint: sm_90 only)
+#ifndef OPUS_PF_TMAPS
+#define OPUS_PF_TMAPS
+template <class... M> __device__ __forceinline__ void pfTmaps(const M*... m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const void* const ms[] = { static_cast<const void*>(m)... };
+#pragma unroll
+  for (const void* x : ms) { asm volatile("prefetch.tensormap [%0];\n" :: "l"(x) : "memory"); }
+#endif
+}
+#endif
 namespace tout90 {
 constexpr int C = 128, KS = C / 16, STG = 49152;                    // a stage: the product tile 16 KB, the gate tile 16 KB, the pair tile 16 KB
 template <int R, int NST> struct Lay {
@@ -40,6 +52,7 @@ __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Pa
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   for (int i = tid; i < tout90::C; i += LY::NTHR) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
   if (tid == 0) {
+    pfTmaps(&p.mprod, &p.mt2, &p.mp, &p.mw);
     for (int s = 0; s < R * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -273,6 +286,7 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     for (int i = tid; i < tout90::C; i += LY::NTHR) { sGc[i] = p.gc[i]; sBc[i] = p.bc[i]; sGi[i] = p.gi[i]; sBi[i] = p.bi[i]; }
   }
   if (tid == 0) {
+    pfTmaps(&p.mprod, &p.mp, &p.mwo, &p.mwg);
     for (int s = 0; s < R * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -713,6 +727,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     }
   }
   if (tid == 0) {
+    pfTmaps(&p.mprod, &p.mprodE, &p.mp, &p.mpE, &p.mwo, &p.mwg);
     for (int s = 0; s < R; ++s) { barInit(fullP + s, 1); barInit(fullProd + s, 1); }
     barInit(wBarG, 1); barInit(wBarO, 1); barInit(wBarQ, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -1411,6 +1426,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
   uint64_t* wBarIn   = wBarO + 1;
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   if (tid == 0) {
+    pfTmaps(&p.mprod, &p.mprodE, &p.mp, &p.mpE, &p.mwo, &p.mwg, &p.mwin);
     for (int s = 0; s < R; ++s) { barInit(fullP + s, 1); barInit(fullProd + s, 1); }
     barInit(wBarG, 1); barInit(wBarO, 1); barInit(wBarIn, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");

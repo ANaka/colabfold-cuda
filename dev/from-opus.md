@@ -473,7 +473,7 @@ All changes are bit-exact vs 0f232ccd (4/4 SHA-256 identical PDB outputs across 
 All changes are bit-exact vs a1c52ef6 (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit; 0 spills across all modified kernels).
 
 - **tok90.cuh (R2/R3 EX2+sum+PV interleave + tensormap prefetch):**
-  - Interleaves `EX2` + row-sum + `PV` WGMMA (`m64n48k16`) inside `issuePVAndSumL` with a single `wgCommit` across both `tok90R2SingleK` (`REG:94-96, STACK:0`) and `tok90R3OneWaveK` (`REG:80, STACK:0`).
+  - Interleaves `EX2` + row-sum + `PV` WGMMA (`m64n32k16` + `m64n16k16` per K=16 slice) inside `issuePVAndSumL` with a single `wgCommit` across both `tok90R2SingleK` (`REG:94-96, STACK:0`) and `tok90R3OneWaveK` (`REG:80, STACK:0`).
   - Adds `prefetch.tensormap` on `mb, mg, mq32, mq` in thread 0 ahead of barrier initialization and `PDL_WAIT()`.
 - **atomffn90t.cuh (atomFfn90LnTK tensormap prefetch):**
   - Adds `prefetch.tensormap` on `tm_up, tm_dn` in thread 0 ahead of `barInit` (`REG:168, STACK:0`).
@@ -487,5 +487,24 @@ All changes are bit-exact vs a1c52ef6 (36/36 SHA-256 identical PDB outputs acros
 
 **Measured and dropped on H100 SXM:**
 - **upSwigluF16 0.5f gate-weight fold (AF3_UP16_HALF=1):** folded `0.5f` into packed gate weights in `packUpW16K`, removing 64 `FMUL.FTZ` instructions (`928 -> 864` / `880 -> 816` SASS, `REG:154, STACK:0`, 36/36 SHA-256 identical on tested inputs), but same-binary SXM ABBA regressed diffusion by +2.5 ms (261 16-bit) and +2.1 ms (522 16-bit) because the FMA work was hidden behind `MUFU.TANH` SFU throughput and removing it hurt ptxas scheduling. Reverted.
-- **denoisegemm90.cuh `prefetch.tensormap` on fp8CtPhase / f16CtPhase / fp8Ct2WgK:** placing `prefetch.tensormap` immediately before `tma_load_2d` in short CT kernels regressed 261 diffusion by +0.9 ms (8-bit) / +0.5 ms (16-bit). Reverted.
+- **denoisegemm90.cuh `prefetch.tensormap` on fp8CtPhase / f16CtPhase / fp8Ct2WgK:** placing `prefetch.tensormap` immediately before `tma_load_2d` in short CT kernels regressed 261 diffusion by +0.9 ms (8-bit) / +0.5 ms (16-bit) in a combined C48+CtPF comparison vs C47 (removing CtPF restored the win). Reverted.
 - **goutTrans90K E8 and upSwiglu2WgK `tanh.approx.f16x2` (AF3_E8_TANH16):** runtime toggle caused 144-168B spills in E8, and spill-free `upSwiglu2WgK` regressed +0.8 ms (261 8-bit) / +1.4 ms (522 8-bit) due to `F2FP`/`F2F` conversion overhead exceeding saved MUFU ops. Reverted.
+
+
+### 2026-12-15 Commit 49: 506.0 ms 8-bit (1.968x vs 28175e1d, min 502.6 ms) / 605.9 ms 16-bit (1.642x, min 601.3 ms); 522 tokens 1466.1 / 1705.2 ms (min 1696.4 ms)
+
+All changes are bit-exact vs 43e47eaf (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit; 0 spills across all modified kernels).
+
+- **16-bit triangle contraction past np 272 on cuBLASLt batched heuristic pick (tricontract.cuh, AF3_TC16_LT=1 default):**
+  - Replaces `cublasGemmStridedBatchedEx` default in `triContractTN` for `bf16` Hopper shapes with `np > 272` using a per-shape `(np, cs, C)` cuBLASLt plan picking the first zero-workspace, non-split-K heuristic candidate (deterministic heuristic selection, no runtime timing; `NOT_SUPPORTED` falls back cleanly).
+  - Same-binary H100 SXM 9-warm-fold ABBA (`AF3_TC16_LT=0 vs 1`) on 522 16-bit: 1719.4 -> 1702.8 ms (-16.6 ms, min 1696.4 ms; trunk 1098.1 -> 1083.3 ms, -14.8 ms).
+- **prefetch.tensormap in tc8/tc16 contractions and tout90 kernels (tc8_90.cuh, tout90.cuh):**
+  - Thread 0 prefetches each kernel's tensor maps into the TMA descriptor cache before `barInit` across `tc8::contractK`, `tc8::contract544K`, `tc16::contractK`, `tout90K`, `toutg90K`, `toutGin90K`, and `toutgTin90K16` (`STACK:0` on all instances; GH200 trunk -0.9 ms 261 8-bit, -3.0 ms 522 16-bit; SXM neutral to -1.6 ms 522 16-bit).
+- **9-warm-fold ABBA delta vs 43e47eaf:**
+  - 261 8-bit:  505.6 -> 506.0 ms (+0.4 ms, min 502.6 ms; trunk 229.1 -> 228.9 ms, diff 260.1 -> 259.4 ms)
+  - 261 16-bit: 604.1 -> 605.9 ms (+1.8 ms, min 601.3 ms; trunk 274.5 -> 274.9 ms, diff 310.5 -> 312.7 ms)
+  - 522 8-bit:  1466.5 -> 1466.1 ms (-0.4 ms, min 1464.2 ms; trunk 928.0 -> 928.1 ms, diff 488.4 -> 488.7 ms)
+  - 522 16-bit: 1718.4 -> 1705.2 ms (-13.2 ms, min 1701.5 ms; trunk 1099.7 -> 1085.5 ms, diff 564.7 -> 564.5 ms)
+
+**Measured and dropped on H100 SXM:**
+- **tc8::contract544K<176> + trianglePlaneSize keeping 528 at 522 tokens (AF3_TC8_544_BN=176):** saved -4.7 ms on GH200 522 8-bit trunk, but same-binary SXM ABBA (`BN=192 vs 176`) regressed 522 8-bit by +12.7 ms (+13.7 ms trunk: 923.5 -> 937.2 ms). Profiling showed both `tin90K` (96.8 -> 113.5 ms) and `contract544K` (101.5 -> 116.3 ms) slowed when FP8 row stride dropped from 544 (32-byte aligned) to 528 (odd rows at +16 mod 32, straddling 32-byte sectors). Dropped; kept 544 plane.

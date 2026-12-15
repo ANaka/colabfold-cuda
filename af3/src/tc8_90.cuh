@@ -10,6 +10,18 @@
 #include <cuda_bf16.h>
 #include "flash_tc5.cuh"   // tc5a::map3
 
+// (opus: the kernel's tensor maps fetched into the TMA unit's descriptor cache while the barriers are made - the first copy
+// then no longer waits on the descriptor's load. A hint: sm_90 only)
+#ifndef OPUS_PF_TMAPS
+#define OPUS_PF_TMAPS
+template <class... M> __device__ __forceinline__ void pfTmaps(const M*... m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const void* const ms[] = { static_cast<const void*>(m)... };
+#pragma unroll
+  for (const void* x : ms) { asm volatile("prefetch.tensormap [%0];\n" :: "l"(x) : "memory"); }
+#endif
+}
+#endif
 namespace tc8 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define LF_TC8 1
@@ -79,6 +91,7 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
   const int tid = threadIdx.x, wg = tid >> 7, c = blockIdx.x;
   const int R = (p.np + 63) / 64;
   if (tid == 0) {
+    pfTmaps(&p.ma, &p.ma2, &p.mb, &p.mb2, &p.mp);
     for (int i = 0; i < 3; ++i) barInit(bFull + i, 1);
     for (int i = 0; i < 4; ++i) { barInit(aFull + i, 1); barInit(aEmpty + i, 2); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -201,6 +214,7 @@ __global__ void __launch_bounds__(512, 1) contract544K(const __grid_constant__ P
   const int c = item / 3, nb = item - c * 3;
   const int n0 = nb * BN544;
   if (tid == 0) {
+    pfTmaps(&p.ma128, &p.ma32, &p.mb128, &p.mb32);
 #pragma unroll
     for (int s = 0; s < ST544; ++s) { barInit(aFull + s, 1); barInit(aEmpty + s, 3); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -438,6 +452,7 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
   const int tid = threadIdx.x, wg = tid >> 7, c = blockIdx.x;
   const int R = (p.ne + 63) / 64;
   if (tid == 0) {
+    pfTmaps(&p.ma, &p.ma4, &p.mb, &p.mb4, &p.mp96, &p.mp80);
     for (int i = 0; i < 5; ++i) barInit(bFull + i, 1);
     for (int i = 0; i < 2; ++i) barInit(aFull + i, 1);
     barInit(aEmpty, NWG);
