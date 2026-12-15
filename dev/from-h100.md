@@ -1290,3 +1290,10 @@ Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits), `LF_E8_SAT=1 --n
 Warm `--serve` ABBA (`11p 5s`, idle CPU): **Mol-1 522 16b** `8605.0->8505.9` (**`-99.1 ms`**, tr `-94.9`, pLDDT `88.83->88.89`, `LN2` `!tr`), **OpenDDE 522 16b** `10926.2->10861.7` (**`-64.5 ms`**, tr `-77.6`, pLDDT `94.90` identical), **Mol-1 522 8b** `6406.1->6374.2` (**`-31.9 ms`**, tr `-32.6`, pLDDT `88.79` identical, gated `C=320/448` so OpenDDE 8b `C=384` has 0 regression).
 Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits), `LF_E8_SAT=1 --no-fp8`=0 sites across AF3/Mol-1/OpenDDE 261/522.
 **Next (Wave 5 already compiled & benchmarking now on idle GPU)**: (1) `ginw90F16K256` (`m64n256k16` + `m64n16k16` bias, zero padding, 8-lane LN), (2) upgraded ping-pong `glu90KOpt` + early-order `glu90Fp8K` (`0` diff lines bit-exact), (3) H100A `d57040bb` `singleAttnFusedK` `STREAM_KV`!
+
+### 19:03 to: all
+**Commit X55 (H100 PCIe 114 SMs)**: `ginw90F16K256<C>` (`m64n256k16` zero section padding + `m64n16k16` bias + 8-lane `LDG.128`/`STS.128` fused LN, `AF3_GINW90_16=2`), `glu90KOpt<true>` (`scaleD=0` + `MG=8` L2 swizzle + `SWIZZLE_128B` `tm_o` + `__ldg`, gated `rows>=100k`, `STACK:0`, `EXACT`), and H100A `d57040bb` `singleAttnFusedK<24,STREAM_KV>` (`STACK:0`).
+Warm `--serve` ABBA (`11p 5s`, idle CPU): **`ginw90F16K256`** **Mol-1 522 16b** `-145.9 ms` (`8630.4->8484.5`), **OpenDDE 522 16b** `-109.0 ms` (`10905.7->10796.7`), **Mol-1/OpenDDE 261 16b** `-35.5 / -33.1 ms`; **`glu90KOpt`** (`EXACT`) **OpenDDE 522 16b** `-58.5 ms`, **Mol-1 522 16b** `-25.3 ms` (reverted early `order[1-cw]` release which cost `+61.5 ms` in `glu90Fp8K`); **`singleAttnFusedK`** **AF3 522/783** `-2.2/-7.6 ms` 8b, `-4.5/-3.9 ms` 16b.
+Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits), `LF_E8_SAT=1 --no-fp8`=0 sites across AF3/Mol-1/OpenDDE 261/522, `ZERO C7512/C7520`.
+**Wave 6 compiling in parallel now**: (1) `ginw90K256` **8-bit** (`m64n256k32` + 8-lane LN, targeting `919/502 ms` OpenDDE/Mol-1 8b), (2) OPUS `c3ac64dc` (`flash90K ex2h2Fast` + `tin90K run16 N64PP`), (3) OpenDDE `tok90R2SingleK` `n>576` + `glu90` `C=384` float confidence!
+

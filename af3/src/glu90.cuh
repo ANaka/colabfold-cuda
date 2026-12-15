@@ -41,7 +41,7 @@ struct Params {
   const float* colsum;       // [2I] sum_k (gamma W1)[k][n], of the bf16 values the GEMM reads
   const float* bias;         // [2I] beta W1
   __nv_bfloat16* out;        // [rows][I]
-  long long rows; int I, kc, tiles_n, num_tiles;
+  long long rows; int I, kc, tiles_n, tiles_m, num_tiles;
 };
 
 #define G90_DEVI __device__ __forceinline__
@@ -72,12 +72,21 @@ G90_DEVI void fence_regs(float (&a)[128]) {
 G90_DEVI float sigm(float g) { float t; asm("tanh.approx.f32 %0, %1;\n" : "=f"(t) : "f"(0.5f * g)); return fmaf(0.5f, t, 0.5f); }
 G90_DEVI uint32_t pack_bf16(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 // D[64x256 f32] += A[64x16 bf16] B[16x256 bf16], both from shared memory descriptors
+template <int SD = 1>
 G90_DEVI void mma256(float (&d)[128], uint64_t da, uint64_t db) {
-  asm volatile(
-    "{\nwgmma.mma_async.sync.aligned.m64n256k16.f32.bf16.bf16 "
-    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63, %64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127}, %128, %129, 1, 1, 1, 0, 0;\n}\n"
-    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63]), "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79]), "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87]), "+f"(d[88]), "+f"(d[89]), "+f"(d[90]), "+f"(d[91]), "+f"(d[92]), "+f"(d[93]), "+f"(d[94]), "+f"(d[95]), "+f"(d[96]), "+f"(d[97]), "+f"(d[98]), "+f"(d[99]), "+f"(d[100]), "+f"(d[101]), "+f"(d[102]), "+f"(d[103]), "+f"(d[104]), "+f"(d[105]), "+f"(d[106]), "+f"(d[107]), "+f"(d[108]), "+f"(d[109]), "+f"(d[110]), "+f"(d[111]), "+f"(d[112]), "+f"(d[113]), "+f"(d[114]), "+f"(d[115]), "+f"(d[116]), "+f"(d[117]), "+f"(d[118]), "+f"(d[119]), "+f"(d[120]), "+f"(d[121]), "+f"(d[122]), "+f"(d[123]), "+f"(d[124]), "+f"(d[125]), "+f"(d[126]), "+f"(d[127])
-    : "l"(da), "l"(db));
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\nwgmma.mma_async.sync.aligned.m64n256k16.f32.bf16.bf16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63, %64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127}, %128, %129, 0, 1, 1, 0, 0;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]), "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47]), "=f"(d[48]), "=f"(d[49]), "=f"(d[50]), "=f"(d[51]), "=f"(d[52]), "=f"(d[53]), "=f"(d[54]), "=f"(d[55]), "=f"(d[56]), "=f"(d[57]), "=f"(d[58]), "=f"(d[59]), "=f"(d[60]), "=f"(d[61]), "=f"(d[62]), "=f"(d[63]), "=f"(d[64]), "=f"(d[65]), "=f"(d[66]), "=f"(d[67]), "=f"(d[68]), "=f"(d[69]), "=f"(d[70]), "=f"(d[71]), "=f"(d[72]), "=f"(d[73]), "=f"(d[74]), "=f"(d[75]), "=f"(d[76]), "=f"(d[77]), "=f"(d[78]), "=f"(d[79]), "=f"(d[80]), "=f"(d[81]), "=f"(d[82]), "=f"(d[83]), "=f"(d[84]), "=f"(d[85]), "=f"(d[86]), "=f"(d[87]), "=f"(d[88]), "=f"(d[89]), "=f"(d[90]), "=f"(d[91]), "=f"(d[92]), "=f"(d[93]), "=f"(d[94]), "=f"(d[95]), "=f"(d[96]), "=f"(d[97]), "=f"(d[98]), "=f"(d[99]), "=f"(d[100]), "=f"(d[101]), "=f"(d[102]), "=f"(d[103]), "=f"(d[104]), "=f"(d[105]), "=f"(d[106]), "=f"(d[107]), "=f"(d[108]), "=f"(d[109]), "=f"(d[110]), "=f"(d[111]), "=f"(d[112]), "=f"(d[113]), "=f"(d[114]), "=f"(d[115]), "=f"(d[116]), "=f"(d[117]), "=f"(d[118]), "=f"(d[119]), "=f"(d[120]), "=f"(d[121]), "=f"(d[122]), "=f"(d[123]), "=f"(d[124]), "=f"(d[125]), "=f"(d[126]), "=f"(d[127])
+      : "l"(da), "l"(db));
+  } else {
+    asm volatile(
+      "{\nwgmma.mma_async.sync.aligned.m64n256k16.f32.bf16.bf16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63, %64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127}, %128, %129, 1, 1, 1, 0, 0;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63]), "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79]), "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87]), "+f"(d[88]), "+f"(d[89]), "+f"(d[90]), "+f"(d[91]), "+f"(d[92]), "+f"(d[93]), "+f"(d[94]), "+f"(d[95]), "+f"(d[96]), "+f"(d[97]), "+f"(d[98]), "+f"(d[99]), "+f"(d[100]), "+f"(d[101]), "+f"(d[102]), "+f"(d[103]), "+f"(d[104]), "+f"(d[105]), "+f"(d[106]), "+f"(d[107]), "+f"(d[108]), "+f"(d[109]), "+f"(d[110]), "+f"(d[111]), "+f"(d[112]), "+f"(d[113]), "+f"(d[114]), "+f"(d[115]), "+f"(d[116]), "+f"(d[117]), "+f"(d[118]), "+f"(d[119]), "+f"(d[120]), "+f"(d[121]), "+f"(d[122]), "+f"(d[123]), "+f"(d[124]), "+f"(d[125]), "+f"(d[126]), "+f"(d[127])
+      : "l"(da), "l"(db));
+  }
 }
 G90_DEVI void tma_store3(const CUtensorMap* m, const void* src, int c0, int c1) {
   asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
@@ -188,6 +197,129 @@ __global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params
 #endif
 }
 
+// Upgraded 3-WG ping-pong BM=64 BN=256 glu90K: scaleD=0, MG=8 L2 swizzle, SWIZZLE_128B tm_o, early order[] release, __ldg.
+template <bool SWZ = true>
+__global__ void __launch_bounds__(NTHR, 1) glu90KOpt(const __grid_constant__ Params p) {
+#if LF_GLU90
+  extern __shared__ uint8_t smem_raw[];
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + NST * STAGE + 2 * OUTB);
+  uint64_t* empty = full + NST;
+  uint64_t* order = empty + NST;
+  const int wg = threadIdx.x / 128, t = threadIdx.x % 128;
+  auto decodeTile = [&](int tile, int& m0, int& n0) {
+    if constexpr (SWZ) {
+      constexpr int MG = 8;
+      const int grpTiles = MG * p.tiles_n;
+      const int g = tile / grpTiles, rem = tile - g * grpTiles;
+      const int mBase = g * MG;
+      const int mRem = min(MG, p.tiles_m - mBase);
+      m0 = (mBase + (rem % mRem)) * BM;
+      n0 = (rem / mRem) * BN;
+    } else {
+      m0 = (tile / p.tiles_n) * BM;
+      n0 = (tile % p.tiles_n) * BN;
+    }
+  };
+  if (threadIdx.x == 0) {
+    for (int i = 0; i < NST; ++i) { mbar_init(&full[i], 1); mbar_init(&empty[i], 1); }
+    mbar_init(&order[0], 1); mbar_init(&order[1], 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  if (wg == 0) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    if (t == 0) {
+      int s = 0; uint32_t ph = 0;
+      for (int tile = blockIdx.x; tile < p.num_tiles; tile += gridDim.x) {
+        int m0, n0; decodeTile(tile, m0, n0);
+        for (int k = 0; k < p.kc; ++k) {
+          mbar_wait(&empty[s], ph ^ 1);
+          uint8_t* st = smem + s * STAGE;
+          mbar_expect(&full[s], STAGE);
+          tma3(st, &p.tm_x, &full[s], k * KC, m0);
+          tma3(st + BM * KC * 2, &p.tm_w, &full[s], k * KC, n0);
+          if (++s == NST) { s = 0; ph ^= 1; }
+        }
+      }
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  const int cw = wg - 1, w = t / 32, l = t % 32;
+  __nv_bfloat16* outs = reinterpret_cast<__nv_bfloat16*>(smem + NST * STAGE + cw * OUTB);
+  uint32_t tl = 0, mine = 0;
+  for (int tile = blockIdx.x; tile < p.num_tiles; tile += gridDim.x, ++tl) {
+    if ((int)(tl & 1) != cw) continue;
+    int m0, n0; decodeTile(tile, m0, n0);
+    float acc[128];
+    mbar_wait(&order[cw], (mine & 1) ^ (cw == 0 ? 1u : 0u));
+    const uint32_t seq0 = tl * p.kc, s0 = seq0 % NST;
+    mbar_wait(&full[s0], (seq0 / NST) & 1);
+    const uint32_t a0 = su32(smem + s0 * STAGE), b0 = su32(smem + s0 * STAGE + BM * KC * 2);
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+    mma256<0>(acc, desc(a0), desc(b0));
+    mma256<1>(acc, desc(a0 + 32), desc(b0 + 32));
+    mma256<1>(acc, desc(a0 + 64), desc(b0 + 64));
+    mma256<1>(acc, desc(a0 + 96), desc(b0 + 96));
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    int prev = (int)s0;
+    for (int k = 1; k < p.kc; ++k) {
+      const uint32_t seq = seq0 + k, s = seq % NST;
+      mbar_wait(&full[s], (seq / NST) & 1);
+      const uint32_t a = su32(smem + s * STAGE), b = su32(smem + s * STAGE + BM * KC * 2);
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+#pragma unroll
+      for (int kk = 0; kk < KC / 16; ++kk) mma256<1>(acc, desc(a + kk * 32), desc(b + kk * 32));
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+      if (t == 0) mbar_arrive(&empty[prev]);
+      prev = (int)s;
+    }
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+    if (t == 0) { mbar_arrive(&empty[prev]); mbar_arrive(&order[1 - cw]); }
+    ++mine;
+    fence_regs(acc);
+    const int rl = w * 16 + l / 4;
+    const long long r = m0 + rl;
+    const float2 s0v = r < p.rows ? __ldg(p.stats + r) : make_float2(0.f, 0.f);
+    const float2 s1v = r + 8 < p.rows ? __ldg(p.stats + r + 8) : make_float2(0.f, 0.f);
+    const uint32_t sw0 = (uint32_t)(rl & 7) << 3;
+    const uint32_t sw1 = (uint32_t)((rl + 8) & 7) << 3;
+    if (t == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+#pragma unroll
+    for (int j = 0; j < HN / 8; ++j) {
+      const int c = 8 * j + 2 * (l % 4);
+      const float2 ca = __ldg(reinterpret_cast<const float2*>(p.colsum + n0 + c));
+      const float2 cb = __ldg(reinterpret_cast<const float2*>(p.colsum + n0 + HN + c));
+      const float2 ba = __ldg(reinterpret_cast<const float2*>(p.bias + n0 + c));
+      const float2 bb = __ldg(reinterpret_cast<const float2*>(p.bias + n0 + HN + c));
+      float h[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float2 st = e < 2 ? s0v : s1v;
+        const float csa = (e & 1) ? ca.y : ca.x, csb = (e & 1) ? cb.y : cb.x, bia = (e & 1) ? ba.y : ba.x, bib = (e & 1) ? bb.y : bb.x;
+        const float ya = fmaf(st.y, acc[4 * j + e] - st.x * csa, bia), yb = fmaf(st.y, acc[4 * (j + HN / 8) + e] - st.x * csb, bib);
+        h[e] = ya * sigm(ya) * yb;
+      }
+      __nv_bfloat16* half_ = outs + (c / 64) * 64 * 64;
+      *reinterpret_cast<uint32_t*>(half_ + rl * 64 + ((uint32_t)(c & 63) ^ sw0)) = pack_bf16(h[0], h[1]);
+      *reinterpret_cast<uint32_t*>(half_ + (rl + 8) * 64 + ((uint32_t)(c & 63) ^ sw1)) = pack_bf16(h[2], h[3]);
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+    if (t == 0) {
+      const int hcol = (n0 / BN) * HN, row = m0;
+      tma_store3(&p.tm_o, outs, hcol, row);
+      tma_store3(&p.tm_o, outs + 64 * 64, hcol + 64, row);
+      asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+    }
+  }
+  if (t == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+#endif
+}
+
 // the rows' LayerNorm statistics: a warp a row, (mean, rstd)
 __global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps) {
   const long long row = (long long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -261,20 +393,33 @@ inline Folded folded(const std::string& pre, int C, int I) {
 // gated [rows][I] bf16 = silu(LN(x) W1a) * (LN(x) W1b), x the bf16 pair rows [rows][C]
 inline void upFromBf16(const __nv_bfloat16* x, const float2* st, size_t rows, int C, int I, const std::string& pre, __nv_bfloat16* gated) {
   const Folded f = folded(pre, C, I);
+  static const int optEnv = getenv("AF3_GLU90_OPT") ? atoi(getenv("AF3_GLU90_OPT")) : -1;
+  const int opt = optEnv >= 0 ? optEnv : (rows >= 100000 ? 1 : 0);
   Params p;
   p.tm_x = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, {(uint64_t)C, rows, 1}, {(uint64_t)C * 2, rows * C * 2}, {KC, BM, 1},
                       CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, f.w, {(uint64_t)C, (uint64_t)2 * I, 1}, {(uint64_t)C * 2, (uint64_t)2 * I * C * 2},
                       {KC, BN, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, gated, {(uint64_t)I, rows, 1}, {(uint64_t)I * 2, rows * I * 2}, {64, 64, 1},
-                      CU_TENSOR_MAP_SWIZZLE_NONE);
+                      opt > 0 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE);
   p.stats = st; p.colsum = f.colsum; p.bias = f.bias; p.out = gated;
   p.rows = (long long)rows; p.I = I; p.kc = C / KC; p.tiles_n = 2 * I / BN;
-  p.num_tiles = (int)((rows + BM - 1) / BM) * p.tiles_n;
+  p.tiles_m = (int)((rows + BM - 1) / BM);
+  p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(glu90K, (size_t)SMEM, "glu90::glu90K"); attr = true; }
-  glu90K<<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM, STREAM>>>(p);
+  if (opt == 1) {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed((glu90KOpt<true>), (size_t)SMEM, "glu90::glu90KOpt<swz>"); attr = true; }
+    glu90KOpt<true><<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM, STREAM>>>(p);
+  } else if (opt >= 2) {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed((glu90KOpt<false>), (size_t)SMEM, "glu90::glu90KOpt<plain>"); attr = true; }
+    glu90KOpt<false><<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM, STREAM>>>(p);
+  } else {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed(glu90K, (size_t)SMEM, "glu90::glu90K"); attr = true; }
+    glu90K<<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM, STREAM>>>(p);
+  }
 }
 
 inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::string& pre, __nv_bfloat16* gated) {

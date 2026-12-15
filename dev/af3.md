@@ -3904,3 +3904,15 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 522 16-bit**: `10926.2 -> 10861.7` (**`-64.5 ms`**, tr `-77.6`, pLDDT `94.90` identical; `LN1` `-59.5 ms`)
   - **Mol-1 522 8-bit**: `6406.1 -> 6374.2` (**`-31.9 ms`**, tr `-32.6`, pLDDT `88.79` identical, **`1.57x` vs X47!**)
   - **OpenDDE 522 8-bit**: untouched (`C=384` stays on `lnPlaneK`, 0 regression).
+
+### Commit X55 (`neon-opt-h100`): `ginw90F16K256` (`m64n256k16` zero-pad + 8-lane LN), `glu90KOpt<true>` (`rows>=100k`), and H100A `d57040bb` `singleAttnFusedK` `STREAM_KV`
+- **Changes (`ZERO C7512/C7520`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0 sites)**:
+  - `af3/src/ginw90.cuh`: added `ginw90F16K256<C>` (`AF3_GINW90_16=2` default, `168 regs, 0-24 B spill`) using `m64n256k16` (`NB=5/6/7` zero section padding!) + `m64n16k16` bias + 8-lane `LDG.128`->`STS.128` fused `bf16` LN, outperforming cuBLASLt + `lnNormHeadsK` at all wide widths (`C=320, 384, 448`).
+  - `af3/src/glu90.cuh`: added `glu90KOpt<true>` (`AF3_GLU90_OPT=2` default, gated `rows >= 100000`, `168 regs STACK:0`, 0-diff bit-exact) with `scaleD=0`, `MG=8` L2 swizzle, `SWIZZLE_128B` `tm_o`, and `__ldg`; kept normal `order[]` release (early `order[1-cw]` release before `wgmma_wait0` regressed `+61.5 ms` Mol-1 522 8b & `+8.3 ms` tr Mol-1 261 16b due to dual-WG WGMMA contention).
+  - `af3/src/trunk.cuh`: borrowed H100A `d57040bb` `singleAttnFusedK<24, STREAM_KV>` (`96 regs STACK:0`, `AF3_SINGLE_STREAM_KV=1`).
+- **Warm `--serve` ABBA vs X54 (`11p 5s`, idle CPU)**:
+  - `ginw90F16K256` (`AF3_GINW90_16=1->2`): **Mol-1 522 16b** `8630.4 -> 8484.5` (**`-145.9 ms`**, tr `-145.6`), **OpenDDE 522 16b** `10905.7 -> 10796.7` (**`-109.0 ms`**, tr `-106.2`, pLDDT `94.90` identical), **Mol-1 261 16b** `2468.5 -> 2433.0` (**`-35.5 ms`**, tr `-28.9`), **OpenDDE 261 16b** `3014.8 -> 2981.7` (**`-33.1 ms`**, tr `-28.2`, pLDDT `96.36` identical).
+  - `glu90KOpt<true>` (`rows>=100k`, `EXACT`): **OpenDDE 522 16b** `10876.8 -> 10818.3` (**`-58.5 ms`**, tr `-54.3`), **Mol-1 522 16b** `8554.0 -> 8528.7` (**`-25.3 ms`**, tr `-13.5`).
+  - `singleAttnFusedK` `STREAM_KV`: **AF3 522** `-2.2 ms` 8b / **`-4.5 ms`** 16b; **AF3 783** **`-7.6 ms`** 8b / `-3.9 ms` 16b.
+  - Combined Mol-1 522 16-bit improvement: `~-171 ms` (**`1.25x` vs X47**); OpenDDE 522 16-bit: `~-167 ms`.
+

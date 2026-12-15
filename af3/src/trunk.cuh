@@ -2775,8 +2775,8 @@ __device__ __forceinline__ void stLdsmT2(uint32_t& b0, uint32_t& b1, const half*
 __device__ __forceinline__ uint32_t stPack(float a, float b) {
   __half2 h = __floats2half2_rn(a, b); return *reinterpret_cast<uint32_t*>(&h);
 }
-template <int D>
-__global__ void __launch_bounds__(256) singleAttnFusedK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
+template <int D, bool STREAM_KV = false>
+__global__ void __launch_bounds__(STREAM_KV ? 128 : 256, STREAM_KV ? 5 : 1) singleAttnFusedK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
     const float* __restrict__ pl, size_t plHead, const float* __restrict__ seqMask, half* __restrict__ o,
     int n, int heads, float scale, float gateBias) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -2784,20 +2784,24 @@ __global__ void __launch_bounds__(256) singleAttnFusedK(const half* __restrict__
   const int Wd = heads * D, ld = 4 * Wd, h = blockIdx.y, NW = blockDim.x >> 5;
   const int NP = (n + 63) & ~63;
   extern __shared__ __align__(16) uint8_t stSm[];
-  half* Ks = reinterpret_cast<half*>(stSm);
-  half* Vs = Ks + (size_t)NP * KS;
-  float* Mw = reinterpret_cast<float*>(Vs + (size_t)NP * KS);
+  const int span = STREAM_KV ? 64 : NP;
+  half* Ks = reinterpret_cast<half*>(stSm) + (STREAM_KV ? (size_t)(threadIdx.x >> 5) * 128 * KS : 0);
+  half* Vs = Ks + (size_t)span * KS;
+  float* Mw = reinterpret_cast<float*>(stSm + (size_t)(STREAM_KV ? NW * 64 : NP) * 2 * KS * sizeof(half));
   float* Lw = Mw + NW * 16;
   float* Aw = Lw + NW * 16;
-  for (int idx = threadIdx.x; idx < NP * (D / 8); idx += blockDim.x) {
-    const int j = idx / (D / 8), c = (idx % (D / 8)) * 8;
+  auto loadTile = [&](int start, int idx) {
+    const int row = idx / (D / 8), j = start + row, c = (idx % (D / 8)) * 8;
     uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
     if (j < n) {
       kv = *reinterpret_cast<const uint4*>(qkvg + (size_t)j * ld + Wd + h * D + c);
       vv = *reinterpret_cast<const uint4*>(qkvg + (size_t)j * ld + 2 * Wd + h * D + c);
     }
-    *reinterpret_cast<uint4*>(Ks + (size_t)j * KS + c) = kv;
-    *reinterpret_cast<uint4*>(Vs + (size_t)j * KS + c) = vv;
+    *reinterpret_cast<uint4*>(Ks + (size_t)row * KS + c) = kv;
+    *reinterpret_cast<uint4*>(Vs + (size_t)row * KS + c) = vv;
+  };
+  if constexpr (!STREAM_KV) {
+    for (int idx = threadIdx.x; idx < NP * (D / 8); idx += blockDim.x) loadTile(0, idx);
   }
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int i0 = blockIdx.x * 16, r0 = i0 + g, r1 = i0 + g + 8;
@@ -2814,12 +2818,18 @@ __global__ void __launch_bounds__(256) singleAttnFusedK(const half* __restrict__
   }
   const float* pl0 = pl + (size_t)h * plHead + (size_t)min(r0, n - 1) * n;
   const float* pl1 = pl + (size_t)h * plHead + (size_t)min(r1, n - 1) * n;
-  __syncthreads();
+  if constexpr (!STREAM_KV) __syncthreads();
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
   float acc[D / 8][4];
 #pragma unroll
   for (int dt = 0; dt < D / 8; ++dt) acc[dt][0] = acc[dt][1] = acc[dt][2] = acc[dt][3] = 0.f;
   for (int kt = warp * 64; kt < NP; kt += NW * 64) {
+    if constexpr (STREAM_KV) {
+      __syncwarp();
+      for (int idx = lane; idx < 64 * (D / 8); idx += 32) loadTile(kt, idx);
+      __syncwarp();
+    }
+    const int base = STREAM_KV ? 0 : kt;
     float bz[8][4];
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
@@ -2838,7 +2848,7 @@ __global__ void __launch_bounds__(256) singleAttnFusedK(const half* __restrict__
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
       S[nt][0] = S[nt][1] = S[nt][2] = S[nt][3] = 0.f;
-      const half* kr = Ks + (size_t)(kt + nt * 8 + g) * KS;
+      const half* kr = Ks + (size_t)(base + nt * 8 + g) * KS;
 #pragma unroll
       for (int ks = 0; ks < 2; ++ks) {
         const int c = ks * 16 + 2 * t;
@@ -2876,7 +2886,7 @@ __global__ void __launch_bounds__(256) singleAttnFusedK(const half* __restrict__
 #pragma unroll
       for (int dt = 0; dt < D / 8; ++dt) {
         uint32_t b0, b1;
-        stLdsmT2(b0, b1, Vs + (size_t)(kt + kk * 16 + (lane & 15)) * KS + dt * 8);
+        stLdsmT2(b0, b1, Vs + (size_t)(base + kk * 16 + (lane & 15)) * KS + dt * 8);
         stMma(acc[dt], pa[2 * kk][0], pa[2 * kk][1], pa[2 * kk + 1][0], pa[2 * kk + 1][1], b0, b1);
       }
     }
@@ -3092,14 +3102,21 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   const size_t qbElems = vecQ ? (size_t)n * (Wd >> 3) : (size_t)n * Wd;
   if constexpr (std::is_same_v<T, half>) {
     static const bool stFused = !(getenv("AF3_ST_FUSED") && !atoi(getenv("AF3_ST_FUSED")));
-    const int NP = (n + 63) & ~63, NW = std::min(8, NP / 64);
-    const size_t smem = (size_t)2 * NP * d * sizeof(half) + (size_t)NW * 16 * (2 + d) * sizeof(float);
-    if (stFused && d == 24 && n <= 1024 && ccMajor() >= 8 && fitsSmem(smem)) {
+    static const bool stStream = !(getenv("AF3_ST_STREAM") && !atoi(getenv("AF3_ST_STREAM")));
+    const bool streamKV = stStream && n > 320;
+    const int NP = (n + 63) & ~63, NW = streamKV ? 4 : std::min(8, NP / 64);
+    const size_t smem = (size_t)2 * (streamKV ? NW * 64 : NP) * d * sizeof(half) + (size_t)NW * 16 * (2 + d) * sizeof(float);
+    if (stFused && d == 24 && (streamKV ? (n <= 4096) : (n <= 1024)) && ccMajor() >= 8 && fitsSmem(smem)) {
       T* o = scratch<T>("st.o", (size_t)n * Wd);
-      static LF_TLS size_t granted = 0;
-      if (smem > 48 * 1024 && smem > granted) { smemAttrNamed(singleAttnFusedK<24>, smem, "singleAttnFusedK<24>"); granted = smem; }
-      singleAttnFusedK<24><<<dim3((unsigned)((n + 15) / 16), (unsigned)heads), 32 * NW, smem, STREAM>>>(
-          qkvg, W(A + ".qBias"), pl, stPlStride ? stPlStride : pairs, seqMask, o, n, heads, 1.f / sqrtf((float)d), gateBias);
+      if (streamKV) {
+        singleAttnFusedK<24, true><<<dim3((unsigned)((n + 15) / 16), (unsigned)heads), 32 * NW, smem, STREAM>>>(
+            qkvg, W(A + ".qBias"), pl, stPlStride ? stPlStride : pairs, seqMask, o, n, heads, 1.f / sqrtf((float)d), gateBias);
+      } else {
+        static LF_TLS size_t granted = 0;
+        if (smem > 48 * 1024 && smem > granted) { smemAttrNamed((singleAttnFusedK<24, false>), smem, "singleAttnFusedK<24>"); granted = smem; }
+        singleAttnFusedK<24, false><<<dim3((unsigned)((n + 15) / 16), (unsigned)heads), 32 * NW, smem, STREAM>>>(
+            qkvg, W(A + ".qBias"), pl, stPlStride ? stPlStride : pairs, seqMask, o, n, heads, 1.f / sqrtf((float)d), gateBias);
+      }
       linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
       singleTransition();
       return nullptr;
