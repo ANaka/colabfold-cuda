@@ -618,3 +618,26 @@ Bit-exact scheduling-only change vs ea85df07 (36/36 SHA-256 identical PDB output
   - 261 16-bit: 599.0 -> 593.3 ms (-5.7 ms, min 595.2 -> 590.9 ms; trunk 271.3 -> 266.5 ms, diff 310.9 -> 311.8 ms)
   - 522 8-bit:  1451.7 -> 1451.5 ms (-0.2 ms, min 1446.5 -> 1447.1 ms; trunk 914.3 -> 912.3 ms, diff 487.7 -> 489.1 ms)
   - 522 16-bit (untouched cuBLASLt control): 1688.3 -> 1689.9 ms (+1.6 ms, min 1681.7 -> 1681.6 ms; trunk 1067.1 -> 1069.8 ms, diff 564.5 -> 565.6 ms)
+
+
+### 2026-12-15 Commit 55: 495.0 ms 8-bit (2.012x vs 28175e1d, min 492.3 ms) / 593.7 ms 16-bit (1.676x, min 589.0 ms); 522 tokens 1447.9 / 1681.2 ms (min 1441.6 / 1678.5 ms)
+
+Bit-exact vs 27beb479 under `AF3_TRI64_WIDE=0` (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit on try 1; `STACK:0` on all `C=64` `triIn256K` and `triangleOutK` instantiations, `C7512=0`). Default `AF3_TRI64_WIDE=1` is not byte-identical because `triangleOutK<64>`'s centre norm reads a BF16 contraction product instead of FP32 (no new FP8 sites; BF16 planes in both 8-bit and 16-bit modes).
+
+- **`fused256.cuh` `triangleOutK` centre-norm `KS` bound fix:**
+  - Adds `if (ks0 + d >= KS) break;` in the 8-step `ks0` fragment loop so `C=64`, `C=320`, and `C=448` channels do not read or write past `xa[KS]`.
+- **Template-stack `C=64` triangle multiplications on fused wide BF16 path (`af3/src/pairtrack.cuh`, `AF3_TRI64_WIDE=1` default, `0` restores unfused path):**
+  - Routes `C == 64` template-stack triangle updates (`4` per pass, `44` per fold) onto `triIn256K<64>` + `triangleOutK<64>` on Hopper with `f8` forced off (`C != 64`), replacing the unfused 7-kernel sequence with 2 fused kernels + contraction.
+  - Accuracy verification (`--recycles=10 --samples=5`, `AF3_TRI64_WIDE=0 -> 1`):
+    - 5CAJ A (4 seeds 1..4): 8-bit CA pLDDT `97.17 -> 97.16`, 16-bit CA pLDDT `97.17 -> 97.16`.
+    - `kras_g12c_sotorasib` (10 seeds 1..10): 8-bit CA pLDDT `69.27 -> 69.27` / ligand HET `61.20 -> 58.02` (seeds 5..10 `58.84 -> 58.36`; seed 3 `WIDE=0` had a `78.88` outlier); 16-bit CA `68.70 -> 70.01` / ligand HET `58.06 -> 60.41`.
+  - Same-binary 9-warm-fold H100 SXM ABBA (`AF3_TRI64_WIDE=0 -> 1`):
+    - 261 8-bit: `493.1 -> 495.8 ms` (+2.7 ms; trunk `218.7 -> 218.2 ms`, -0.5 ms)
+    - 261 16-bit: `594.0 -> 593.2 ms` (-0.8 ms; trunk `264.2 -> 264.0 ms`, -0.2 ms)
+    - 522 8-bit: `1453.7 -> 1449.9 ms` (-3.8 ms; trunk `913.0 -> 908.9 ms`, -4.1 ms)
+    - 522 16-bit: `1688.0 -> 1683.5 ms` (-4.5 ms, min `1674.9 ms`; trunk `1069.6 -> 1063.0 ms`, -6.6 ms)
+- **9-warm-fold ABBA delta vs 27beb479:**
+  - 261 8-bit:  494.0 -> 495.0 ms (+1.0 ms, min 491.7 -> 492.3 ms; trunk 218.3 -> 218.6 ms, diff 258.6 -> 259.6 ms)
+  - 261 16-bit: 593.6 -> 593.7 ms (+0.1 ms, min 589.1 -> 589.0 ms; trunk 265.7 -> 264.0 ms, diff 311.1 -> 311.3 ms)
+  - 522 8-bit:  1452.3 -> 1447.9 ms (-4.4 ms, min 1448.1 -> 1441.6 ms; trunk 913.4 -> 907.4 ms, diff 488.3 -> 488.6 ms)
+  - 522 16-bit: 1688.9 -> 1681.2 ms (-7.7 ms, min 1682.8 -> 1678.5 ms; trunk 1068.9 -> 1063.6 ms, diff 566.0 -> 563.2 ms)

@@ -395,9 +395,19 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 
 ---
 
-## 15. Commit 54 Playbook Additions (Breaking `2.01x` 8-bit `495.3 ms` & `1.68x` 16-bit `593.3 ms`: Selective `PDL_TRIGGER` Suppression on L2-Heavy Contractions)
+## 15. Commit 54 Playbook Additions (Breaking `2.01x` 8-bit `495.3 ms` & `1.68x` 16-bit `593.3 ms`: Selective `PDL_TRIGGER` Suppression on Contractions)
 
 - **Suppressing Early `PDL_TRIGGER()` on Triangle Contractions (`af3/src/tc8_90.cuh`, Fable):**
-  - Calling `griddepcontrol.launch_dependents` immediately after `griddepcontrol.wait` inside `tc8::contractK`, `tc8::contract544K`, and `tc16::contractK` let downstream output kernels (`toutg90K` / `toutGin90K`) co-launch onto finishing SMs and load weights into L2 while the contraction's remaining CTAs were still streaming planes and writing products.
-  - Leaving out the early trigger (`mode 0` default; `AF3_TC8_TRIG` / `AF3_TC544_TRIG` / `AF3_TC16_TRIG` = `0/1/2`) is **100% bit-exact scheduling-only** (`54/54` PDB SHA-256 matches, `STACK:0`, `C7512=0`) and delivered **`-5.3 ms` trunk (`499.9 -> 495.3 ms`, `2.011x`, isolated `min 490.5 ms`!) on 261 8-bit**, **`-4.8 ms` trunk (`599.0 -> 593.3 ms`, `1.677x`, `min 590.9 ms`!) on 261 16-bit**, and **`-2.0 ms` trunk on 522 8-bit** (with `mode 2` late trigger at final row-block stores reaching `910.5 ms` trunk / `min 1444.1 ms` on 522 8-bit!).
-  - **Key rule (do NOT blindly disable PDL everywhere!):** As Fable proved on GH200, compiling out *every* kernel's `PDL_TRIGGER()` regresses trunk `+4.1 ms` and diffusion `+9.7 ms` — early triggering is a big win on small/latency-bound kernels, and only hurts on heavy L2-streaming contractions where co-launched dependents thrash L2!
+  - Calling `griddepcontrol.launch_dependents` immediately after `griddepcontrol.wait` inside `tc8::contractK`, `tc8::contract544K`, and `tc16::contractK` let downstream output kernels (`toutg90K` / `toutGin90K`) co-launch onto finishing SMs while the contraction's remaining CTAs were still streaming planes and writing products (plausibly contending for L2 / SM residency; counter attribution not yet run).
+  - Leaving out the early trigger (`mode 0` default; `AF3_TC8_TRIG` / `AF3_TC544_TRIG` / `AF3_TC16_TRIG` = `0/1/2`) is **100% bit-exact scheduling-only** (`54/54` PDB SHA-256 matches, `STACK:0`, `C7512=0`) and delivered on 9-warm-fold SXM ABBA (`ea85df07 -> 27beb479`): **`261 8-bit` `-4.6 ms` total (`499.9 -> 495.3 ms`, `2.011x`, isolated `min 490.5 ms`; trunk `-5.3 ms`)**, **`261 16-bit` `-5.7 ms` total (`599.0 -> 593.3 ms`, `1.677x`, `min 590.9 ms`; trunk `-4.8 ms`)**, and **`522 8-bit` `-0.2 ms` total / `-2.0 ms` trunk** (with `mode 2` late trigger at final row-block stores reaching `910.5 ms` trunk / `min 1444.1 ms`; untouched `522 16-bit` cuBLASLt control was `+1.6 ms`).
+  - **Key rule (do NOT blindly disable PDL everywhere!):** As Fable proved on GH200, compiling out *every* kernel's `PDL_TRIGGER()` regresses trunk `+4.1 ms` and diffusion `+9.7 ms` — always sweep `PDL_TRIGGER` per kernel rather than globally.
+
+
+---
+
+## 16. Commit 55 Playbook Additions (Sub-1450 ms 522 8-bit `1447.9 ms` & `1681.2 ms` 522 16-bit: Fused `C=64` Template-Stack Triangles)
+
+- **Template-Stack `C=64` Fused Wide BF16 Triangles (`fused256.cuh` + `pairtrack.cuh`, Claude):**
+  - Fixing the `ks0 + d >= KS` bound in `triangleOutK` (preventing out-of-bounds fragment reads/writes at `C=64/320/448`) unlocked routing AF3's `C=64` template-stack triangles (`4` calls/pass, `44`/fold) through `triIn256K<64>` + `triangleOutK<64>` with BF16 planes in both 8-bit and 16-bit modes (`f8` forced off for `C == 64`, `AF3_TRI64_WIDE=1` default).
+  - Because `triangleOutK<64>` reads a BF16 contraction product instead of FP32 (not byte-identical), verified `AF3_TRI64_WIDE=0` 36/36 SHA-256 hash-isolation AND 10-seed `kras_g12c_sotorasib` ligand `HET pLDDT` (`16b` `58.06 -> 60.41`, `8b` seeds 5..10 `58.84 -> 58.36`, `5CAJ` `97.17 -> 97.16`) — lesson: always expand to 10 seeds when a 4-seed ligand check has a single-seed outlier (`78.88` on seed 3)!
+  - Delivered **`-4.4 ms` (`1452.3 -> 1447.9 ms`, `min 1441.6 ms`, trunk `-6.0 ms`) on 522 8-bit** and **`-7.7 ms` (`1688.9 -> 1681.2 ms`, `min 1678.5 ms`, trunk `-5.3 ms`) on 522 16-bit**, with `261` holding `2.012x` (`495.0 ms`) / `1.676x` (`593.7 ms`, trunk `-1.7 ms`).

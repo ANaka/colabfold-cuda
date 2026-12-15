@@ -766,6 +766,7 @@ inline size_t wideTriOutSmemReal(int C) {
     return std::max(triangleOutSmem<CC, 4, __nv_bfloat16, 16, __nv_bfloat16>(), triangleOutSmem<CC, 4, __nv_bfloat16, 16, float>());
   };
   switch (C) {
+    case 64: return at(std::integral_constant<int, 64>{});
     case 128: return at(std::integral_constant<int, 128>{});
     case 320: return at(std::integral_constant<int, 320>{});
     case 384: return at(std::integral_constant<int, 384>{});
@@ -781,6 +782,7 @@ template <class F> void wideWidth256(int C, F f) {
 }
 template <class F> void wideWidth(int C, F f) {
   switch (C) {
+    case 64: f(std::integral_constant<int, 64>{}); break;
     case 128: f(std::integral_constant<int, 128>{}); break;
     case 320: f(std::integral_constant<int, 320>{}); break;
     case 384: f(std::integral_constant<int, 384>{}); break;
@@ -1268,7 +1270,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     bool narrowFused = C == 128 && !wide128 && triFusedFits<__nv_bfloat16>();
     // (384 and 512 channels - OpenDDE, IntelliFold-2 - too: their unfused triangle was the LN, a [C, 4C] GEMM, the gate,
     // the centre norm, two GEMMs and a gated add)
-    bool wide = HW == C && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512 || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
+    // (opus: and the template stack's 64-channel triangle on Hopper - its LN, projection, gate and gating linear one kernel and the
+    // centre norm, output projection, gate and residual another, against the LN, a GEMM, the gate kernel, the centre norm, two GEMMs
+    // and the gated add. Its planes bf16 in both modes (no new 8-bit site). GH200 trunk ms, 2 rounds: 261 8b -0.8/-1.4, 16b -1.4/-1.2;
+    // 522 8b -2.2/-6.9, 16b -11.6/-2.8; 5CAJ pLDDT 95.39 -> 95.49 (8b), 95.40 -> 95.41 (16b). AF3_TRI64_WIDE=0: the unfused path)
+    static const bool tri64Wide = !(getenv("AF3_TRI64_WIDE") && !atoi(getenv("AF3_TRI64_WIDE")));
+    bool wide = HW == C && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512 || (C == 128 && !narrowFused) ||
+                            (C == 64 && tri64Wide && hopperKernels())) && fitsSmem(wideTriFitsSmem(C));
     if (n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
       // contraction into f32, then the centre norm, the output projection, the gate and the residual
@@ -1278,7 +1286,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // (a Hopper card past 256 channels - OpenDDE's 384, IntelliFold-2's and OpenDDE-v2's 512: the e4m3 planes cost triInGemmK
       // more than the FP8 contraction gives back, so the bf16 planes and f16 contraction there; AF3_WIDE_FP8=1 restores FP8)
       static const bool wideFp8 = getenv("AF3_WIDE_FP8") && atoi(getenv("AF3_WIDE_FP8"));
-      const bool f8 = bf16Tensor() && (fp8Tensor() || fp8TriHopper()) && !(fp8TriHopper() && C > 256 && !wideFp8);
+      const bool f8 = C != 64 && bf16Tensor() && (fp8Tensor() || fp8TriHopper()) && !(fp8TriHopper() && C > 256 && !wideFp8);
       // (...a Hopper card: to the next 32 at the padded sizes where cuBLASLt's FP8 contraction is 7%+ faster there than on the
       // odd 16 below - ef2/src/trunk.cuh's table, the same sizes at 128 planes as at 256 (us a call, 128: 272 20 / 288 18, 304
       // 25 / 320 21, 528 81 / 544 65, 688 151 / 704 105). AF3_LP32=0 for 16)
