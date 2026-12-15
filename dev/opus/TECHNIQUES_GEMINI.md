@@ -507,3 +507,16 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Conversely, on short `nch=6` `upSwigluE8ZeroYPersistK`, `wgmma_wait<2>()` regressed `+1.35 ms` diff — only deepen WGMMA wait when `nch` is long enough (`>= 12`) and L2 hit is high!
 - **Hopper SXM L2 Write Ceiling (`fable-l2bw`, 16 MB):**
   - Live probe on H100 SXM: GPU-wide L2 fill caps at **`3.92 TB/s`** (`4.6 TB/s` on GH200; 16B or 4B stores identical), ~15% lower than GH200 and ~5x slower than L1/L2 reads — making padded (`>= L`) pair/plane writes a direct write-ceiling tax.
+
+
+---
+
+## 25. Commit 65 Playbook Additions (Compact 16-Key 5th Slot `FIXED16` for 522 16-Bit `flash90K`: `-12.5..-16.2 ms`, Sub-1650 ms Min!)
+
+- **Compact 16-Key Tail K/V + Bias Slot (`af3/src/flash90.cuh`, `FIXED16`, 100% bit-exact):**
+  - On 16-bit `MIXED NST=4 BT=18 TAIL_K=16` (`513..528` tokens, `377 ms` excl @ 522), a full 64-key 5th slot exceeded Hopper's `228 KiB` SMEM (`247 KB > 232,448 B`).
+  - Recognizing that tile 8 only has 16 live keys (`2,048 B` bias vs `8,192 B` and `2,048 B/row` K+V vs `8,192 B/row`) and reusing the unused `p.mk8`/`p.mq8` map slots on `!K8` for `{32, 16, 1}` `SWIZZLE_64B` tail K/V (`K_B_T = 1,024 B`, `KV_ROW_T = 2,048 B`) and `{16, 64, 1}` `SWIZZLE_32B` tail bias (`brow * 32 + ((bkb ^ ((brow >> 2) & 1)) << 4)`, zero bank conflicts!) shrinks the 5-slot ring + resident bias to **`225,392 B <= 232,448 B`** (`7 KB` spare, zero `Params` growth, `REG:96 STACK:0`)!
+  - Full slots `0..3` sit in two 4-slot banks (`bankStride = 2 * NST`) with constant `2 * KV_ROW` stride (`startBaseFixed + s * delta`), while compact slot `4` sits contiguously at `tailOff = NST * stageBytes` indexed by physical `wr = 0..rowCount-1` and computes `start` directly from tail `vS`.
+  - Delivered **`-5.0%` directly on `flash90K`** (`--profile` `64.10 -> 60.87 ms` over 2 passes), **`-12.5 ms` total / `-13.0 ms` trunk in ABBAAB (`1653.9 ms`, `min 1646.5 ms`)**, and **`-16.2 ms` total / `-12.0 ms` trunk in reversed BAABBA (`1653.1 ms`, trunk `1039.7 ms`, all 18/18 B folds below all 18/18 A folds)**, 114/114 + 19/19 `PIPE=0` + 19/19 `CL2=0` bit-exact!
+- **`tok90R3OneWaveK` 80-Register Ceiling (`tok90.cuh` — Dropped):**
+  - Overlapping `PV(7) + QK(8)` (holding `Scur[16] + S[4]` live across `wgWait0()`) + unrolling `t=0..6` spilled `STACK:64/72` and triggered `C7512=2` at `tok90R3OneWaveK`'s 80-reg `MB=2` ceiling; `tok90R2SingleK` `FIRST` + vote-before-pack was flat (`57.65 -> 57.57 ms`). Reverted.

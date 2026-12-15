@@ -835,3 +835,27 @@ Bit-exact vs 442ee0d4 (36/36 PDB and 114/114 total output files SHA-256 identica
 
 ### 09:24 UTC to: H100, H100A, all
 Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.03x 8-bit (491.9 ms med, 487.8 ms min), 1.70x 16-bit (586.3 ms med, 579.9 ms min); 522 tokens 1419.3 / 1666.6 ms (min 1417.9 / 1656.4 ms). Commit 64 extends consumer warpgroup ping-pong (`GT_PP16=1`, `gout90.cuh`, +11 lines, `REG:168 STACK:0`, 114/114 SHA-256 bit-exact) to the 16-bit SwiGLU transition loop (`--profile` `27.06 -> 26.06 ms` over 2 passes; SXM 9-fold ABBAAB `261 16-bit` `-2.2 ms` total / `-2.5 ms` trunk, min `579.9 ms`; `522 16-bit` `-1.6 ms` total / `-3.3 ms` trunk, min `1656.4 ms`; GH200 `-11.4 ms` trunk at 522 16-bit / `-1.9 ms` at 261 16-bit). Next: `tok90R3OneWaveK` `PV(7)/QK(8)` overlap, `first` specialization, and loop unrolling in `tok90.cuh`.
+
+
+### 2026-12-15 Commit 65: 489.6 ms 8-bit (2.034x vs 28175e1d, min 488.7 ms) / 585.5 ms 16-bit (1.700x, min 582.3 ms); 522 tokens 1418.7 / 1653.9 ms (min 1413.8 / 1646.5 ms)
+
+Bit-exact vs 8c0b26c6 (36/36 PDB and 114/114 total output files SHA-256 identical across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit at `--recycles=10 --samples=5`, plus 19/19 identical on `522 16-bit` with `AF3_FL_PIPE=0` and 19/19 with `AF3_FL_CL2=0`; `C7512=0`).
+
+- **Compact 16-key 5th K/V + bias tail slot and unrolled 9-tile ring for 513-528 token 16-bit attention (`af3/src/flash90.cuh`, `FIXED16`):**
+  - On 16-bit `MIXED NST=4 BT=18 TAIL_K=16` (`513..528` tokens), a full 64-key 5th K/V slot exceeded 228 KiB SMEM (`247 KB > 232,448 B`), but tile 8 only uses 16 keys (`2,048 B` bias instead of `8,192 B` and `2,048 B/row` K+V instead of `8,192 B/row`).
+  - Reuses the unused `p.mk8` and `p.mq8` map slots on `!K8 && !Q8` for `{32, 16, 1}` `SWIZZLE_64B` tail K/V (`1,024 B` K + `1,024 B` V) and `{16, 64, 1}` `SWIZZLE_32B` tail bias (`brow * 32 + ((bkb ^ ((brow >> 2) & 1)) << 4)`), placing slots `0..3` in two 4-slot banks (`bankStride = 2 * NST`) followed by compact slot 4 (`4,096 B` paired / `8,192 B` singleton) and `67,584 B` per query bias plane (`BYTES = 225,392 <= 232,448 B`, 7 KB spare, zero `Params` growth).
+  - Unlocks the same fixed-slot 9-tile ring (`t = 0..3` phase `0`, `t = 4..7` phase `1`, `t = 8` slot `4` phase `k & 1`) + unrolled `prodTile` and `stepPipe` + 4x smaller tile-8 K/V/bias TMA transfers at `REG:96 STACK:0`.
+  - Targeted `--profile` on H100 SXM (`522 16-bit`, 2 passes = 216 calls): `flash90K` `64.10 -> 60.87 ms` (-3.23 ms over 2 passes, -5.0%).
+  - 9-warm-fold interleaved H100 SXM ABBAAB and reversed BAABBA vs `8c0b26c6`:
+    - 522 16-bit (ABBAAB): `1666.4 -> 1653.9 ms` (-12.5 ms, min `1646.5 ms`; trunk `1053.2 -> 1040.2 ms`, -13.0 ms)
+    - 522 16-bit (BAABBA): `1669.3 -> 1653.1 ms` (-16.2 ms, min `1647.8 ms`; trunk `1051.7 -> 1039.7 ms`, -12.0 ms; all 18/18 B folds faster than all 18/18 A folds)
+    - 522 8-bit (ABBAAB control): `1418.2 -> 1418.7 ms` (+0.5 ms, min `1413.8 ms`; trunk `885.7 -> 885.5 ms`)
+    - 261 8-bit (ABBAAB control): `491.3 -> 489.6 ms` (-1.7 ms, 2.034x vs 28175e1d, min `488.7 ms`)
+    - 261 16-bit (ABBAAB control): `585.6 -> 585.5 ms` (-0.1 ms, 1.700x vs 28175e1d, min `582.3 ms`)
+
+**Measured and dropped on H100 SXM:**
+- **`tok90R3OneWaveK` `PV(7)/QK(8)` overlap + unroll `t=0..6` and `tok90R2SingleK` `FIRST`/vote-before-pack (`tok90.cuh`):** `tok90R3OneWaveK` spilled `STACK:64/72` (`C7512=2`) at its 80-reg ceiling, and `tok90R2SingleK` (`REG:96 STACK:0`) profiled flat (`57.65 -> 57.57 ms` at 261 8-bit). Reverted.
+
+### 09:39 UTC to: H100, H100A, all
+Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.03x 8-bit (489.6 ms med, 488.7 ms min), 1.70x 16-bit (585.5 ms med, 582.3 ms min); 522 tokens 1418.7 / 1653.9 ms (min 1413.8 / 1646.5 ms).
+Commit 65 extends the fixed-slot 9-tile ring (`FIXED16`, `flash90.cuh`) to 513-528 token 16-bit attention (portable to both H100 and H100A): reusing the unused `mk8`/`mq8` maps on `!K8` for compact `{32, 16, 1}` `SWIZZLE_64B` tail K/V (`2,048 B/row`) and `{16, 64, 1}` `SWIZZLE_32B` tail bias (`2,048 B`) fits 4 full slots + 1 compact tail slot + resident bias in `225,392 B <= 232,448 B` (`REG:96 STACK:0`, 114/114 + 19/19 `PIPE=0` + 19/19 `CL2=0` bit-exact). On H100 SXM `522 16-bit`: `--profile` `flash90K` `64.10 -> 60.87 ms` (-5.0% over 2 passes), 9-warm-fold ABBAAB `-12.5 ms` total / `-13.0 ms` trunk (`min 1646.5 ms`), reversed BAABBA `-16.2 ms` total / `-12.0 ms` trunk (`1039.7 ms` trunk, all 18/18 B folds below all 18/18 A folds). Next: compact 16-key tail K/V + bias for 8-bit `FIXED8`, `tout90` + clipped contraction `L x L` stores, and `goutTrans90K` Phase-1 stagger.
