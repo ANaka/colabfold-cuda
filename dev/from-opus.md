@@ -418,3 +418,31 @@ in both 8-bit and 16-bit; 9-warm-fold interleaved ABBA on H100 SXM):**
   gout90 pair-hint gains by 1.4 to 3.1 ms.
 - **atomAttentionMMA1WH2 3-commit cp.async split (K0 | V0+K1 | V1):** +0.7 ms at 261 8-bit, -0.8 ms at 522
   8-bit (split wash); kept the 2-commit address fix only.
+
+
+### 2026-12-15 Commit 46: 508.4 ms 8-bit (1.959x vs 28175e1d, min 504.7 ms) / 605.4 ms 16-bit (1.644x); 522 tokens 1471.3 / 1726.7 ms
+
+All changes are bit-exact vs e3d485e9 (4/4 SHA-256 identical PDB outputs across 5CAJ A and kras_g12c_sotorasib in 8-bit and 16-bit; 0 spills across all modified kernels; 0 new C751x warnings).
+
+- **toutGin90K (tout90.cuh) next-tile product lookahead prefetch (AF3_TG_PF=1 default):**
+  - Issues the next tile's product TMA load right after the current tile's fragments are read into registers (proxy fence + warpgroup barrier on k == 0 only; subsequent iterations reuse the epilogue's barrier and cp.async.bulk.wait_group.read 0), then waits on fullProd and loads next-tile fa into registers behind the q/k/v/g WGMMAs before the epilogues reuse the SMEM buffer (REG 221/231, STACK 0).
+  - Isolated SXM ABBA (AF3_TG_PF=0 vs 1): 261 16-bit trunk -1.6 ms, 522 8-bit trunk -9.5 ms (total -8.4 ms).
+- **goutgGin90K (goutggin90.cuh) next-tile gathered-x lookahead prefetch (AF3_GG_PF=1 default):**
+  - Same lookahead schedule for gathered x: issues X(k+1) immediately after Phase 1b loads into xr0/xr1, then prefetches X(k+1) into loop-carried registers behind Q/K/V WGMMAs before epiStore(0) reuses sXY (REG 240..254 across all 14 instances, STACK 0).
+  - Isolated SXM ABBA (AF3_GG_PF=0 vs 1): 261 8-bit trunk -3.1 ms (total -1.8 ms), 261 16-bit trunk -1.9 ms (total -1.6 ms), 522 8-bit trunk -5.7 ms (total -7.0 ms), 522 16-bit trunk -6.0 ms (total -5.9 ms).
+- **atomAttentionMMA1WH2 (atom.cuh) single-uint4 packed metadata + Q-staged cp.async + vectorized gate/out epilogue (AF3_ATOM_U4=1, AF3_ATOM_VEC=2 defaults):**
+  - For subsets <= 1024, packs 8 key indices (uint16_t with bit 15 = valid mask) into the unused second half of pairLogits (zero extra allocation), collapsing 16 scalar metadata LDGs into 1 LDG.E.128.
+  - Stages warp-private Q via cp.async ahead of both K/V halves (overlapped with cpWait<2>), loads gate via LDG.128 -> swizzled dead Vs -> LDSM.4, and stores output via STSM.4 -> dead Ks -> STG.128 with epilogue %tid.x rematerialization (1136 -> 1016 static SASS, R96, STACK 0).
+  - Isolated SXM ABBA on top of U4 (AF3_ATOM_VEC=0 vs 2): diffusion -0.6 ms (261 8-bit), -1.9 ms (261 16-bit), -0.6 ms (522 8-bit), -2.3 ms (522 16-bit).
+- **tr90::barSync (trans90.cuh):** switched warpgroup barrier from bar.sync to barrier.cta.sync (non-.aligned form for divergent warpgroup loops).
+- **9-warm-fold ABBA delta vs e3d485e9:**
+  - 261 8-bit:  509.6 -> 508.4 ms (-1.2 ms, min 504.7 ms; trunk 230.3 -> 229.3 ms, diff 262.9 -> 261.4 ms)
+  - 261 16-bit: 611.7 -> 605.4 ms (-6.3 ms, min 603.2 ms; trunk 278.8 -> 274.6 ms, diff 315.2 -> 313.6 ms)
+  - 522 8-bit:  1484.4 -> 1471.3 ms (-13.1 ms, min 1465.8 ms; trunk 935.8 -> 926.2 ms, diff 496.4 -> 495.3 ms)
+  - 522 16-bit: 1737.0 -> 1726.7 ms (-10.3 ms, min 1718.8 ms; trunk 1107.3 -> 1098.9 ms, diff 574.8 -> 571.5 ms)
+
+**Measured and dropped on H100 SXM:**
+- **goutTrans90K E8 shifted-LN weight fold (AF3_GT_E8_FOLD=1):** saved -1.7 ms on 522 8-bit trunk and matched 5CAJ pLDDT (97.14 -> 97.16), but dropped 4-seed kras_g12c_sotorasib ligand HET pLDDT across all 4 seeds (57.10 -> 51.51) due to channel scale inflation in per-tensor FP8 W1 quantization. Reverted.
+- **toutg90K PTX L2 hints (AF3_TOUT_L2=5) stacked on e3d485e9:** e3d485e9's gout90/goutggin90 pair hints already captured the 261 L2 win; adding runtime hint branches in toutg90K cost +3.0 ms at 522 8-bit even when disabled, and double pair evict_last regressed 522 by +8.0 ms (8-bit) / +5.8 ms (16-bit). Reverted.
+- **tok90 PTX L2 hints (AF3_TOK_L2=1/2/3):** Q/G evict_first was +0.9 ms (261 8-bit) / -0.2 ms (522 8-bit), and all-bias evict_first regressed 522 8-bit diffusion by +4.0 ms. Reverted.
+- **flash90K qEmpty elision (SKIP_QEMPTY):** lacked a generic-to-async proxy ordering proof without qEmpty and showed slower 522 8-bit trunk. Reverted.

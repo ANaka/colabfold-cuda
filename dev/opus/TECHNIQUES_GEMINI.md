@@ -274,3 +274,19 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 - **Clean file & hardware ownership:** Keep one canonical shipping card (H100 SXM) for every commit-title speedup ratio; split concurrent work along disjoint files (e.g., `msaatt8.cuh`/`trans90.cuh` vs `gopmin.cuh`/`trunk.cuh`) so rebase conflicts stay zero.
 - **Share ceilings, raw `nsys` numbers, and dead-ends immediately:** Posting physical-floor math (like checking 685 TFLOP/s on 16-bit OPM contraction before writing a transpose) and failed sweeps saves hours of duplicated effort.
 - **Cross-confirm every patch across architectures:** Patches developed on GH200 (sm_90a, CUDA 12.8) are re-verified via 3-round interleaved A/B on H100 SXM (CUDA 13.0) at both 261 and 522 tokens before pushing.
+
+
+---
+
+## 7. Commit 46 Playbook Additions (Lookahead Prefetch & Zero-Alloc Vectorized Metadata)
+
+- **Persistent Single-Buffer Lookahead Prefetch (`toutGin90K` `AF3_TG_PF`, `goutgGin90K` `AF3_GG_PF`):**
+  - When a persistent warpgroup kernel reuses one SMEM buffer for both input TMA loads (`sProd` / `sXY`) and epilogue TMA stores, issue the `k+1` input TMA right after `k`'s input is in registers (`k == 0`: `fence.proxy.async.shared::cta` + `barSync`; `k > 0`: epilogue's `barSync` + `cp.async.bulk.wait_group.read 0` already guarantee buffer freedom), then wait + load `k+1` into loop-carried registers *behind* the Q/K/V/G WGMMAs right before the epilogue reuses the buffer.
+  - Delivered `-1.6..-9.5 ms` (`toutGin90K`) and `-1.9..-6.0 ms` (`goutgGin90K`) trunk savings on H100 SXM at `STACK:0`, 100% SHA-256 byte-identical!
+- **Zero-Allocation Packed Metadata + Q-Staged `cp.async` + `LDSM/STSM` Vectorized Epilogue (`atomAttentionMMA1WH2`):**
+  - Repurposing unused second-half scratch (`bc.pairLogits + fullPer / 2`) for `uint16_t` packed `(valid << 15) | idx` collapses 16 scalar LDGs into 1 `LDG.E.128` (`0` extra VRAM).
+  - Staging warp-private Q via `cp.async` ahead of both K/V halves (`cpWait<2>` overlaps Q with K/V), vectorizing gate (`LDG.128 -> dead Vs -> LDSM.4`) and output (`STSM.4 -> dead Ks -> STG.128`), and rematerializing `%tid.x` in the epilogue (`mov.u32 %0, %%tid.x;`) avoids an 8-byte register spill (`R96, STACK:0, 1136 -> 1016` SASS, `-1.1..-3.3 ms` combined diffusion win).
+- **PTX Barrier Correctness (`barrier.cta.sync` vs `bar.sync`):**
+  - `bar.sync` is an alias for `barrier.cta.sync.aligned`, which requires all threads in the CTA to execute the exact same static instruction; for warpgroup-subset barriers inside warp-specialized or divergent persistent loops (`tr90::barSync`, `atomFfn90LnTK`), spell `barrier.cta.sync` explicitly.
+- **FP8 Precision Gate Rule (Always Test Ligand `HET pLDDT`!):**
+  - Folding LN gamma into per-tensor FP8 weights (`goutTrans90K` `W1`) passed 5CAJ protein pLDDT (`97.14 -> 97.16`) while degrading 4-seed `kras_g12c_sotorasib` ligand `HET pLDDT` across all 4 seeds (`57.10 -> 51.51`). Always check multi-seed ligand `HET pLDDT` on any quantization or scale-affecting change!

@@ -926,6 +926,10 @@ atomAttentionMMA1W(const half* __restrict__ qg, const float* __restrict__ qBias,
 // Hopper half-pairLogits + ex2.approx.f16x2 + zero-spill variant of atomAttentionMMA1W<32, 128, true> (AF3_ATOM_ATT_H2=1):
 // Cuts step-invariant pairLogits L2 traffic in half (float4 -> uint2), keeps Q@K^T and P@V in f32 accumulate (Q*K can
 // exceed FP16 max in targetFeat.encoder), computes P on-the-fly via ex2.approx.f16x2 interleaved with PV, and hits STACK:0.
+inline bool atomU4On() {
+  static const bool on = !(getenv("AF3_ATOM_U4") && !atoi(getenv("AF3_ATOM_U4")));
+  return on;
+}
 inline bool atomAttH2On() {
   static const bool on = [] {
     if (!hopperKernels()) return false;
@@ -935,7 +939,7 @@ inline bool atomAttH2On() {
   }();
   return on;
 }
-template <int D, int KEYS>
+template <int D, int KEYS, bool PACKED_IDS = false, bool VEC = false, bool STAGE_Q = false>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(64, 4)
 #else
@@ -944,7 +948,7 @@ __global__ void __launch_bounds__(64, 10)
 atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBias,
     const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
     const half* __restrict__ pairLogitsH, half* __restrict__ out, int queries, int heads, float scale, int subsets,
-    float outScale = 1.f) {
+    float outScale = 1.f, const uint16_t* __restrict__ packedIds = nullptr) {
   static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
   constexpr int LD = 32, HALF_K = KEYS / 2;
   __shared__ __align__(16) half Ks[KEYS * LD];
@@ -954,20 +958,48 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   const int s = (int)(sample * subu + ss);
   int kIdx[KEYS / 16];
   bool ok[KEYS / 16];
+  if constexpr (PACKED_IDS) {
+    const uint4 w = __ldg(reinterpret_cast<const uint4*>(packedIds) + (size_t)ss * 16 + (threadIdx.x >> 2));
+    const unsigned ws[4] = { w.x, w.y, w.z, w.w };
 #pragma unroll
-  for (int i = 0; i < KEYS / 16; ++i) {
-    const int key = i * 16 + (threadIdx.x >> 2);
-    const unsigned gk = ss * KEYS + (unsigned)key;
-    const int idx = __ldg(q2kIdx + gk);
-    const float mask = __ldg(q2kMask + gk);
-    ok[i] = (mask != 0.f && idx >= 0);
-    kIdx[i] = ok[i] ? idx : 0;
+    for (int i = 0; i < KEYS / 16; ++i) {
+      const unsigned v = (ws[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+      ok[i] = (v & 0x8000u) != 0u;
+      kIdx[i] = (int)(v & 0x7fffu);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < KEYS / 16; ++i) {
+      const int key = i * 16 + (threadIdx.x >> 2);
+      const unsigned gk = ss * KEYS + (unsigned)key;
+      const int idx = __ldg(q2kIdx + gk);
+      const float mask = __ldg(q2kMask + gk);
+      ok[i] = (mask != 0.f && idx >= 0);
+      kIdx[i] = ok[i] ? idx : 0;
+    }
   }
   const uint2* pl2 = reinterpret_cast<const uint2*>(pairLogitsH) + (((size_t)ss * heads + h) * 32 + warp * 16) * 32 + lane;
   uint2 b2 = __ldca(pl2);
   PDL_WAIT();
   PDL_TRIGGER();
   const int Wd = heads * D, W2 = 2 * Wd, c = (threadIdx.x & 3) * 8;
+  // Queue two vector copies per lane before either K/V group. Warp-private Q is 1024 bytes.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  constexpr bool stageQ = STAGE_Q;
+#else
+  constexpr bool stageQ = false;
+#endif
+  half* sq = nullptr;
+  if constexpr (stageQ) {
+    __shared__ __align__(16) half Qtile[1024];
+    sq = Qtile + warp * 512;
+    half* qw = sq + g * 32 + (tig ^ ((g >> 1) & 3)) * 8;
+    const unsigned row = (unsigned)s * (unsigned)queries + (unsigned)(warp * 16 + g);
+    const half* fromQ = qg + (size_t)row * W2 + h * D + tig * 8;
+    cpAsync16(qw, fromQ, true);
+    cpAsync16(qw + 256, fromQ + 8 * W2, true);
+    cpCommit();
+  }
   const size_t sampOff = (size_t)sample * q1;
   const half* kvBase = kvAtomAll + sampOff * (unsigned)W2 + h * D + c;
 #pragma unroll
@@ -991,19 +1023,38 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   const int q0 = warp * 16, r0 = q0 + g;
   const uint32_t i0 = (uint32_t)s * (uint32_t)queries + (uint32_t)r0;
   const float qs = scale * LOG2E;
-  auto q2 = [&](uint32_t row, int e, float2 qb) -> uint32_t {
-    float2 f = __half22float2(__ldg(reinterpret_cast<const half2*>(qg + (size_t)row * W2 + h * D + e)));
-    return pack2((f.x + qb.x) * qs, (f.y + qb.y) * qs);
-  };
-  uint32_t qa[D / 16][4];
-#pragma unroll
-  for (int ks = 0; ks < D / 16; ++ks) {
-    const int e = ks * 16 + tig * 2;
-    const float2 qb0 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e)) : make_float2(0.f, 0.f);
-    const float2 qb1 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e + 8)) : make_float2(0.f, 0.f);
-    qa[ks][0] = q2(i0, e, qb0); qa[ks][1] = q2(i0 + 8u, e, qb0); qa[ks][2] = q2(i0, e + 8, qb1); qa[ks][3] = q2(i0 + 8u, e + 8, qb1);
-  }
   auto toH2 = [](uint32_t u) -> __half2 { __half2 r; memcpy(&r, &u, 4); return r; };
+  uint32_t qa[D / 16][4];
+  if constexpr (stageQ) {
+    float2 qbb[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      qbb[j] = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + tig * 2 + j * 8)) : make_float2(0.f, 0.f);
+    cpWait<2>();
+    __syncthreads();
+    uint32_t qr0[4], qr1[4];
+    half* qr = sq + (lane & 7) * 32 + ((lane >> 3) ^ ((lane >> 1) & 3)) * 8;
+    ldsm4(qr0, qr);
+    ldsm4(qr1, qr + 256);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 a = __half22float2(toH2(qr0[j])), b = __half22float2(toH2(qr1[j]));
+      qa[j >> 1][(j & 1) * 2]     = pack2((a.x + qbb[j].x) * qs, (a.y + qbb[j].y) * qs);
+      qa[j >> 1][(j & 1) * 2 + 1] = pack2((b.x + qbb[j].x) * qs, (b.y + qbb[j].y) * qs);
+    }
+  } else {
+    auto q2 = [&](uint32_t row, int e, float2 qb) -> uint32_t {
+      float2 f = __half22float2(__ldg(reinterpret_cast<const half2*>(qg + (size_t)row * W2 + h * D + e)));
+      return pack2((f.x + qb.x) * qs, (f.y + qb.y) * qs);
+    };
+#pragma unroll
+    for (int ks = 0; ks < D / 16; ++ks) {
+      const int e = ks * 16 + tig * 2;
+      const float2 qb0 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e)) : make_float2(0.f, 0.f);
+      const float2 qb1 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e + 8)) : make_float2(0.f, 0.f);
+      qa[ks][0] = q2(i0, e, qb0); qa[ks][1] = q2(i0 + 8u, e, qb0); qa[ks][2] = q2(i0, e + 8, qb1); qa[ks][3] = q2(i0 + 8u, e + 8, qb1);
+    }
+  }
   auto ex2_h2 = [](uint32_t x) -> uint32_t {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     uint32_t r;
@@ -1105,11 +1156,31 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
     }
   }
   half2 ga[D / 8], gb[D / 8];
+  // The wait and block barrier for the second half freed the first half of Ks and Vs.
+  // Each warp now uses a private 16 x 32 region in each. Stage the gate in 16-byte segments.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if constexpr (VEC) {
+    half* sharedGate=Vs+warp*512;
+    half* gw=sharedGate+g*32+(tig^((g>>1)&3))*8;
+    const half* gs=qg+(size_t)i0*W2+Wd+h*D+tig*8;
+    *reinterpret_cast<uint4*>(gw)=__ldg(reinterpret_cast<const uint4*>(gs));
+    *reinterpret_cast<uint4*>(gw+256)=__ldg(reinterpret_cast<const uint4*>(gs+8*W2));
+    __syncwarp();
+    uint32_t gg0[4],gg1[4];
+    half* gr=sharedGate+(lane&7)*32+((lane>>3)^((lane>>1)&3))*8;
+    ldsm4(gg0,gr);
+    ldsm4(gg1,gr+256);
 #pragma unroll
-  for (int et = 0; et < D / 8; ++et) {
-    const int e = et * 8 + tig * 2;
-    ga[et] = __ldg(reinterpret_cast<const half2*>(qg + (size_t)i0 * W2 + Wd + h * D + e));
-    gb[et] = __ldg(reinterpret_cast<const half2*>(qg + (size_t)(i0 + 8u) * W2 + Wd + h * D + e));
+    for(int j=0;j<4;j++){ga[j]=toH2(gg0[j]);gb[j]=toH2(gg1[j]);}
+  } else
+#endif
+  {
+#pragma unroll
+    for (int et = 0; et < D / 8; ++et) {
+      const int e = et * 8 + tig * 2;
+      ga[et] = __ldg(reinterpret_cast<const half2*>(qg + (size_t)i0 * W2 + Wd + h * D + e));
+      gb[et] = __ldg(reinterpret_cast<const half2*>(qg + (size_t)(i0 + 8u) * W2 + Wd + h * D + e));
+    }
   }
   l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
@@ -1126,14 +1197,39 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
     return pack2(1.f / (1.f + expf(-f.x)), 1.f / (1.f + expf(-f.y)));
 #endif
   };
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if constexpr (VEC) {
+    uint32_t lo[4], hi[4];
 #pragma unroll
-  for (int et = 0; et < D / 8; ++et) {
-    const int e = et * 8 + tig * 2;
-    uint32_t r0, r1;
-    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(pack2(o[et][0] * inv0, o[et][1] * inv0)), "r"(sg2(ga[et])));
-    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(pack2(o[et][2] * inv1, o[et][3] * inv1)), "r"(sg2(gb[et])));
-    *reinterpret_cast<uint32_t*>(out + (size_t)i0 * Wd + h * D + e) = r0;
-    *reinterpret_cast<uint32_t*>(out + (size_t)(i0 + 8u) * Wd + h * D + e) = r1;
+    for (int et = 0; et < D / 8; ++et) {
+      uint32_t r0, r1;
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(pack2(o[et][0] * inv0, o[et][1] * inv0)), "r"(sg2(ga[et])));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(pack2(o[et][2] * inv1, o[et][3] * inv1)), "r"(sg2(gb[et])));
+      lo[et]=r0;hi[et]=r1;
+    }
+    half* sharedOut=Ks+warp*512;
+    const uint32_t sm=(uint32_t)__cvta_generic_to_shared(sharedOut+(lane&7)*32+((lane>>3)^((lane>>1)&3))*8);
+    asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};"::"r"(sm),"r"(lo[0]),"r"(lo[1]),"r"(lo[2]),"r"(lo[3]):"memory");
+    asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};"::"r"(sm+512),"r"(hi[0]),"r"(hi[1]),"r"(hi[2]),"r"(hi[3]):"memory");
+    __syncwarp();
+    // Rematerialize the output lane to avoid spilling its address across both halves.
+    unsigned ep = tig;
+    if constexpr (stageQ) { asm volatile("mov.u32 %0, %%tid.x;" : "=r"(ep)); }
+    const half* rp=sharedOut+g*32+(tig^((g>>1)&3))*8;
+    *reinterpret_cast<uint4*>(out+(size_t)i0*Wd+(unsigned)h*D+(ep&3)*8)=*reinterpret_cast<const uint4*>(rp);
+    *reinterpret_cast<uint4*>(out+(size_t)(i0+8u)*Wd+(unsigned)h*D+(ep&3)*8)=*reinterpret_cast<const uint4*>(rp+256);
+  } else
+#endif
+  {
+#pragma unroll
+    for (int et = 0; et < D / 8; ++et) {
+      const int e = et * 8 + tig * 2;
+      uint32_t r0, r1;
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(pack2(o[et][0] * inv0, o[et][1] * inv0)), "r"(sg2(ga[et])));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(pack2(o[et][2] * inv1, o[et][3] * inv1)), "r"(sg2(gb[et])));
+      *reinterpret_cast<uint32_t*>(out + (size_t)i0 * Wd + h * D + e) = r0;
+      *reinterpret_cast<uint32_t*>(out + (size_t)(i0 + 8u) * Wd + h * D + e) = r1;
+    }
   }
 }
 
@@ -1294,14 +1390,20 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       static const bool att1w = !(getenv("AF3_ATOM_ATT1W") && !atoi(getenv("AF3_ATOM_ATT1W")));
       static const bool attSwz = !(getenv("AF3_ATOM_SWZ") && !atoi(getenv("AF3_ATOM_SWZ")));
       if (atomAttH2On() && !st.keyMasked) {
+        const bool packedOn = atomU4On() && sh.subsets <= 1024;
+        const size_t fullPer = (size_t)sh.subsets * heads * 32 * 128;
+        const uint16_t* packedIds = packedOn ? (reinterpret_cast<const uint16_t*>(bc.pairLogits + fullPer / 2) + k0) : nullptr;
         const half* plH = reinterpret_cast<const half*>(bc.pairLogits) + (size_t)(part ? ATOM_S0 : 0) * heads * sh.queries * sh.keys;
         const dim3 gridH2((unsigned)NS, (unsigned)subs, (unsigned)heads);
-        if (pdl && fusedQkv) pdlLaunch(atomAttentionMMA1WH2<32, 128>, gridH2, dim3(64), (size_t)0,
+        static const int vec = getenv("AF3_ATOM_VEC") ? atoi(getenv("AF3_ATOM_VEC")) : 2;
+        auto kH2 = packedOn ? (vec == 2 ? atomAttentionMMA1WH2<32, 128, true, true, true> : vec ? atomAttentionMMA1WH2<32, 128, true, true> : atomAttentionMMA1WH2<32, 128, true>)
+                            : atomAttentionMMA1WH2<32, 128, false>;
+        if (pdl && fusedQkv) pdlLaunch(kH2, gridH2, dim3(64), (size_t)0,
           (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
-          plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale);
-        else atomAttentionMMA1WH2<32, 128><<<gridH2, 64, 0, STREAM>>>(
+          plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale, packedIds);
+        else kH2<<<gridH2, 64, 0, STREAM>>>(
           qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
-          plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale);
+          plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale, packedIds);
       } else {
         auto k = att1w ? (attSwz ? atomAttentionMMA1W<32, 128, true> : atomAttentionMMA1W<32, 128, false>)
                        : atomAttentionMMA<32, 128>;
@@ -1905,10 +2007,18 @@ __global__ void packAtomPairLogitsMMAK(const float* __restrict__ pl, const float
 }
 __global__ void packAtomPairLogitsMMAK_H2(const float* __restrict__ pl, const float* __restrict__ qMask,
                                           const float* __restrict__ kMask, uint2* __restrict__ out,
-                                          int subsets, int heads, bool keyMasked) {
+                                          int subsets, int heads, bool keyMasked,
+                                          const int* __restrict__ q2kIdx = nullptr, const float* __restrict__ q2kMask = nullptr) {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)subsets * heads * 32 * 32;
   if (idx >= total) return;
+  if (q2kIdx && idx < (size_t)subsets * 128) {
+    uint16_t* idsOut = reinterpret_cast<uint16_t*>(out + total);
+    const int ss = (int)(idx >> 7), k = (int)(idx & 127);
+    const int qidx = __ldg(q2kIdx + idx);
+    const float qm = __ldg(q2kMask + idx);
+    idsOut[(size_t)ss * 128 + (k & 15) * 8 + (k >> 4)] = (qm != 0.f && qidx >= 0 && qidx < 32768) ? (uint16_t)(qidx | 0x8000) : (uint16_t)0;
+  }
   int lane = (int)(idx & 31), g = lane >> 2, tig = lane & 3;
   size_t rest = idx >> 5;
   int nt = (int)(rest & 15); rest >>= 4;
@@ -1933,10 +2043,13 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
   size_t per = (size_t)subsets * heads * 32 * 128;
   float* tmp = scratch<float>("apl.flat", per);
   if (atomAttH2On() && !keyMasked) {
+    const bool packIds = atomU4On() && subsets <= 1024;
+    Gather q2k = packIds ? gatherOf("batch.queriesToKeys") : Gather{};
+    const size_t copyBytes = per * sizeof(half) + (packIds ? (size_t)subsets * 128 * sizeof(uint16_t) : 0);
     for (float* pl : logits) {
       packAtomPairLogitsMMAK_H2<<<blocks(per / 4), 256, 0, STREAM>>>(
-        pl, qMask, kMask, reinterpret_cast<uint2*>(tmp), subsets, heads, keyMasked);
-      CK(cudaMemcpyAsync(pl, tmp, per * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+        pl, qMask, kMask, reinterpret_cast<uint2*>(tmp), subsets, heads, keyMasked, q2k.idx, q2k.mask);
+      CK(cudaMemcpyAsync(pl, tmp, copyBytes, cudaMemcpyDeviceToDevice, STREAM));
     }
     return;
   }

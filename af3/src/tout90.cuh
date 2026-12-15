@@ -636,6 +636,8 @@ struct ParamsTG {
   half* bias;
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles, heads, stride;
   float q8s;
+  int pf = 0;   // (AF3_TG_PF: the next tile's product loaded as soon as this one is in registers, and into registers before the
+                // q / k / v / g epilogues take its buffer - its latency was 16% of the kernel's stall samples)
 };
 
 #if LF_GIN90
@@ -776,6 +778,29 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
   const uint32_t rl = 16 * wiw + g;
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
 
+  uint32_t fa[KS][4];
+  auto loadFa = [&](bool edge) {
+    const int m = lane >> 3, r8 = lane & 7;
+    if (edge) {
+      const uint32_t baseE = st + wiw * 4096u + ((uint32_t)(m & 1) << 4);
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) {
+        const uint32_t ch = 16 * ks + 8 * (m >> 1) + r8;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(fa[ks][0]), "=r"(fa[ks][1]), "=r"(fa[ks][2]), "=r"(fa[ks][3])
+                     : "r"(baseE + ch * 32u) : "memory");
+      }
+    } else {
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) {
+        const uint32_t ch = 16 * ks + 8 * (m >> 1) + r8, chunk = 2 * wiw + (m & 1);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(fa[ks][0]), "=r"(fa[ks][1]), "=r"(fa[ks][2]), "=r"(fa[ks][3])
+                     : "r"(st + ch * 128 + ((chunk ^ (ch & 7)) << 4)) : "memory");
+      }
+    }
+  };
+  const bool pf = p.pf != 0;
   for (int k = 0; k < nIter; ++k) {
     const int t = first + k * stride;
     const bool isEdge = (t >= p.bodyTiles);
@@ -876,28 +901,21 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     mmaRS<16384>(accA, af[4], wglo, wghi); mmaRS<16384 + 32>(accA, af[5], wglo, wghi); mmaRS<16384 + 64>(accA, af[6], wglo, wghi); mmaRS<16384 + 96>(accA, af[7], wglo, wghi);
     wgCommit();
     // 2) Wait sProd (overlapped with LN_in + Wg!), load sProd -> LN_c(prod) -> fa
-    barWait(fullProd + wg, k & 1);
-    uint32_t fa[KS][4];
-    {
-      const int m = lane >> 3, r8 = lane & 7;
-      if (isEdge) {
-        const uint32_t baseE = st + wiw * 4096u + ((uint32_t)(m & 1) << 4);
-#pragma unroll
-        for (int ks = 0; ks < KS; ++ks) {
-          const uint32_t ch = 16 * ks + 8 * (m >> 1) + r8;
-          asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                       : "=r"(fa[ks][0]), "=r"(fa[ks][1]), "=r"(fa[ks][2]), "=r"(fa[ks][3])
-                       : "r"(baseE + ch * 32u) : "memory");
-        }
-      } else {
-#pragma unroll
-        for (int ks = 0; ks < KS; ++ks) {
-          const uint32_t ch = 16 * ks + 8 * (m >> 1) + r8, chunk = 2 * wiw + (m & 1);
-          asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                       : "=r"(fa[ks][0]), "=r"(fa[ks][1]), "=r"(fa[ks][2]), "=r"(fa[ks][3])
-                       : "r"(st + ch * 128 + ((chunk ^ (ch & 7)) << 4)) : "memory");
-        }
+    if (!pf || k == 0) {
+      barWait(fullProd + wg, k & 1);
+      loadFa(isEdge);
+    }
+    if (pf && k + 1 < nIter) {
+      if (k == 0) {                                                           // (the buffer free: every warp's fragments read, and
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");      // those generic reads ordered before the TMA's write -
+        barSync(1 + wg);                                                      // later the epilogues' last barrier and the issuer's
+      }                                                                       // read wait do both)
+      if (issuer) {
+        asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        issueProd(k + 1);
       }
+    }
+    {
       if constexpr (LM >= 1) {                                                // one pass: sum and sum of squares together (toutg90K's)
       float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
@@ -1207,6 +1225,13 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     wgFence();
     chainRS<0, WS>(accA, ax, wqlo, wqhi); wgCommit();
     chainRS<1, WS>(accB, ax, wqlo, wqhi); wgCommit();
+    if (pf && k + 1 < nIter) {                                                // (the next tile's product into registers, its buffer then the epilogues')
+      barWait(fullProd + wg, (k + 1) & 1);
+      loadFa(first + (k + 1) * stride >= p.bodyTiles);
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
+      barSync(1 + wg);
+    }
     wgWait1();
     epi(0, accA, false);
     if (issuer && k + 1 < nIter) {
@@ -1244,7 +1269,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         }
       }
     }
-    if (issuer && k + 1 < nIter) {
+    if (!pf && issuer && k + 1 < nIter) {
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       issueProd(k + 1);
     }
@@ -1311,6 +1336,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   p.tiles = p.bodyTiles + p.edgeTiles;
   p.heads = FUSE_GIN.heads; p.stride = FUSE_GIN.stride;
   p.q8s = 0.25f * FUSE_GIN.qs;
+  { static const int pf = getenv("AF3_TG_PF") ? atoi(getenv("AF3_TG_PF")) : 1; p.pf = pf; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);
   if (FUSE_GIN.k8 && FUSE_GIN.q8) {

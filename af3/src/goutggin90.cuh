@@ -48,6 +48,8 @@ struct ParamsGG {
   bool prePair = false;
   uint64_t xProp = 0, pOutProp = 0, qkvProp = 0;
   float pOutFrac = 0.f;
+  int pf = 0;   // (AF3_GG_PF: the next tile's gathered x loaded as soon as this one's is in registers, and into registers before the
+                // q / k / v epilogues take its buffer - as toutGin90K's product)
 };
 
 struct ParamsGGE : ParamsGG {
@@ -180,6 +182,15 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
   const uint32_t rl = 16 * wiw + g;
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
 
+  uint32_t xr0[16], xr1[16];   // the gathered tile's words, as phase 1b reads them
+  auto loadX = [&] {
+#pragma unroll
+    for (int nb = 0; nb < 16; ++nb) {
+      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+      xr0[nb] = r0[0]; xr1[nb] = r0[8 * 128 / 4];
+    }
+  };
+  const bool pf = p.pf != 0;
   for (int k = 0; k < nIter; ++k) {
     int ar, b0; bool isEdge;
     tileCoords(k, ar, b0, isEdge);
@@ -264,16 +275,28 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
     // ---- Phase 1b: wait for sX (gathered), gate into af[8][4], run Wout WGMMA
-    barWait(xFull + cw, ph);
+    if (!pf || k == 0) {
+      barWait(xFull + cw, ph);
+      loadX();
+    }
+    if (pf && k + 1 < nIter) {
+      if (k == 0) {                                                           // (the buffer free: every warp's words read, and those
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");      // generic reads ordered before the TMA's write - later
+        barSync(1 + cw);                                                      // the epilogues' last barrier and the issuer's read
+      }                                                                       // wait do both)
+      if (issuer) {
+        asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        issueX(k + 1);
+      }
+    }
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
       uint32_t ha, hb, ga, gb, ta, tb, outA, outB;
       asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ga) : "r"(packH(accA[4 * nb], accA[4 * nb + 1])), "r"(0x38003800u));
       asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(gb) : "r"(packH(accA[4 * nb + 2], accA[4 * nb + 3])), "r"(0x38003800u));
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ha) : "r"(r0[0]), "r"(0x38003800u));
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hb) : "r"(r0[8 * 128 / 4]), "r"(0x38003800u));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ha) : "r"(xr0[nb]), "r"(0x38003800u));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hb) : "r"(xr1[nb]), "r"(0x38003800u));
       asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(ta) : "r"(ga));
       asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tb) : "r"(gb));
       asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outA) : "r"(ha), "r"(ta));
@@ -284,9 +307,8 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #else
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(r0));
-      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(r0 + 8 * 128 / 4));
+      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&xr0[nb]));
+      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&xr1[nb]));
       af[nb >> 1][(nb & 1) * 2]     = packH(a.x * sg(accA[4 * nb]),     a.y * sg(accA[4 * nb + 1]));
       af[nb >> 1][(nb & 1) * 2 + 1] = packH(b.x * sg(accA[4 * nb + 2]), b.y * sg(accA[4 * nb + 3]));
     }
@@ -544,6 +566,11 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       }
     };
 
+    if (pf && k + 1 < nIter) {                                                // (the next tile's x into registers, its buffer then the epilogues')
+      barWait(xFull + cw, (k + 1) & 1);
+      loadX();
+      barSync(1 + cw);
+    }
     wgWait1();
     epiStore(0, accA, false, true);
 
@@ -558,7 +585,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
-    if (issuer && k + 1 < nIter) {
+    if (!pf && issuer && k + 1 < nIter) {
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       issueX(k + 1);
     }
@@ -670,6 +697,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.pOutProp = goutL2Prop(0);
     p.qkvProp = goutL2Prop((goutL2Mask() & 8) ? 2 : 0);
     p.pOutFrac = goutPairOutFrac();
+    static const int pf = getenv("AF3_GG_PF") ? atoi(getenv("AF3_GG_PF")) : 1;
+    p.pf = pf;
   };
 
   if (useEdge) {
