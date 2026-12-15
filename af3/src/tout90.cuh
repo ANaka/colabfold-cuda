@@ -654,6 +654,7 @@ struct ParamsTG {
   float q8s;
   int pf = 0;   // (AF3_TG_PF: the next tile's product loaded as soon as this one is in registers, and into registers before the
                 // q / k / v / g epilogues take its buffer - its latency was 16% of the kernel's stall samples)
+  bool edgeFirst = false;   // (AF3_TG_EDGE: tiles in reverse, the edge tiles first - H100A bd77ccd3 via neon 95d11b3a)
 };
 
 #if LF_GIN90
@@ -750,6 +751,10 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
   PDL_TRIGGER();
   const int stride = (int)gridDim.x * R, first = (int)blockIdx.x + wg * (int)gridDim.x;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
+  auto tileOf = [&](int k) {
+    const int t = first + k * stride;
+    return p.edgeFirst ? (p.tiles - 1 - t) : t;
+  };
   const bool issuer = wiw == 0 && lane == 0;
   const uint32_t st = su(smem) + wg * LayTG::STG;
   uint8_t* sY = smem + wg * LayTG::STG;
@@ -759,7 +764,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
                  :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
   };
   auto issueP = [&](int k) {
-    const int t = first + k * stride;
+    const int t = tileOf(k);
     barExpect(fullP + wg, 16384);
     if (t >= p.bodyTiles) {
       const int i0 = (t - p.bodyTiles) * 4, j0 = p.bodyCols * 64;
@@ -775,7 +780,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     load3(st + 16384 + 8192, &p.mp, fullP + wg, 64, j0, i);
   };
   auto issueProd = [&](int k) {
-    const int t = first + k * stride;
+    const int t = tileOf(k);
     barExpect(fullProd + wg, 16384);
     if (t >= p.bodyTiles) {
       const int i0 = (t - p.bodyTiles) * 4, j0 = p.bodyCols * 64;
@@ -819,7 +824,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
   };
   const bool pf = p.pf != 0;
   for (int k = 0; k < nIter; ++k) {
-    const int t = first + k * stride;
+    const int t = tileOf(k);
     const bool isEdge = (t >= p.bodyTiles);
     const int i = isEdge ? ((t - p.bodyTiles) * 4) : (t / p.bodyCols);
     const int j0 = isEdge ? (p.bodyCols * 64) : ((t % p.bodyCols) * 64);
@@ -1247,7 +1252,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     chainRS<1, WS>(accB, ax, wqlo, wqhi); wgCommit();
     if (pf && k + 1 < nIter) {                                                // (the next tile's product into registers, its buffer then the epilogues')
       barWait(fullProd + wg, (k + 1) & 1);
-      loadFa(first + (k + 1) * stride >= p.bodyTiles);
+      loadFa(tileOf(k + 1) >= p.bodyTiles);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
       barSync(1 + wg);
@@ -1358,6 +1363,9 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   p.q8s = 0.25f * FUSE_GIN.qs;
   { static const int pf = getenv("AF3_TG_PF") ? atoi(getenv("AF3_TG_PF")) : 1; p.pf = pf; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  { static const int ef = getenv("AF3_TG_EDGE") ? atoi(getenv("AF3_TG_EDGE")) : -1;
+    p.edgeFirst = ef >= 0 ? (ef != 0) : (sms == 114 ? (L >= 257 && L <= 272) : true); }
+  // (132 SMs, GH200 ABBA trunk ms: 261 8b -1.65, 261 16b -2.7, 257 -1.7, 522 -1.9, 387 -0.8 - no size lost; 114 SMs: neon's range)
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);
   if (FUSE_GIN.k8 && FUSE_GIN.q8) {
     static LF_TLS bool attr8 = false;

@@ -211,10 +211,30 @@ FL90_DEVI uint32_t ex2h2Fma(uint32_t x) {
   const uint32_t r1 = asU32(p) + e1 - 0x3C003C00u;
   return asU32(__hmul2(asH2(r1), asH2(e2)));
 }
+// Single-factor pure-FP16x2 exp2(x) for common-shifted stepPipe (peaks stored as max - 6.0, so d = S - peaks <= +14.0):
+// drops subnormal e2+HMUL2 split via magic=1039.0 (1024+15, 0x640F), clamp -15.0 (orig -21.0 -> exact +0.0), Chebyshev deg-2
+// with exact p(0)=1 (0x3C00): normal-range [-14,+14] max rel err 0.00285 (2.92 x 2^-10), tail max abs err / 64 = 2^-21 (4.77e-7).
+FL90_DEVI uint32_t ex2h2Fast(uint32_t x) {
+  const __half2 hx = __hmax2(asH2(x), __float2half2_rn(-15.0f));
+  const __half2 magic = __float2half2_rn(1039.0f);
+  const __half2 z = __hadd2(hx, magic);
+  const __half2 n = __hsub2(z, magic);
+  const __half2 f = __hsub2(hx, n);
+  const uint32_t e = (asU32(z) << 10) & 0x7C007C00u;
+  __half2 p = __hfma2(f, __float2half2_rn(0.242641f), __float2half2_rn(0.703554f));
+  p = __hfma2(f, p, __float2half2_rn(1.0f));
+  return asU32(p) + e - 0x3C003C00u;
+}
 template <int EXP_FMA, int KK, int J>
 FL90_DEVI constexpr bool useExpFma() {
   if constexpr (EXP_FMA == 0) return false;
-  return J == 3;  // 4/16 (25%) XU->FMAheavy offload
+  return J == 3;  // 4/16 (25%) XU->FMA offload
+}
+template <int EXP_FMA, int KK, int J>
+FL90_DEVI uint32_t evalExpH2(uint32_t d) {
+  if constexpr (!useExpFma<EXP_FMA, KK, J>()) return ex2h2(d);
+  else if constexpr (EXP_FMA == 1) return ex2h2Fma(d);
+  else return ex2h2Fast(d);
 }
 // H100A 87f3d05 / neon 777ba7d: one warp computes 16 rows of P [V | 1] for the 1..16-live-query tail tile, keeping mmaOL FP32 order.
 template <int N>
@@ -1051,11 +1071,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
 #pragma unroll
         for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
         if constexpr (PEAKS) {
+          constexpr bool shift6 = (EXP_FMA >= 2);
           if constexpr (K8) {
             if (t == 0 || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
               __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
               both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
               both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+              if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
               both = __hmax2(both, peaks);
               const float2 nf = __half22float2(both);
               if (t > 0) {
@@ -1065,7 +1087,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
                 for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
                 l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
               }
-              threshold = __halves2half2(__float2half_rd(nf.x + 8.f), __float2half_rd(nf.y + 8.f));
+              constexpr float thOff = shift6 ? 14.f : 8.f;
+              threshold = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
               peaks = both;
             }
           } else {
@@ -1073,6 +1096,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
             if (t == 0 || __any_sync(~0u, __hgt2_mask(both, threshold))) {
               both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
               both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+              if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
               both = __hmax2(both, peaks);
               const float2 nf = __half22float2(both);
               if (t > 0) {
@@ -1082,7 +1106,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
                 for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
                 l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
               }
-              threshold = __halves2half2(__float2half_rd(nf.x + 8.f), __float2half_rd(nf.y + 8.f));
+              constexpr float thOff = shift6 ? 14.f : 8.f;
+              threshold = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
               peaks = both;
             }
           }
@@ -1121,10 +1146,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
           const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
           const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
           const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-          S[4 * kk + 0] = useExpFma<EXP_FMA, kk, 0>() ? ex2h2Fma(d0) : ex2h2(d0);
-          S[4 * kk + 2] = useExpFma<EXP_FMA, kk, 2>() ? ex2h2Fma(d2) : ex2h2(d2);
-          S[4 * kk + 1] = useExpFma<EXP_FMA, kk, 1>() ? ex2h2Fma(d1) : ex2h2(d1);
-          S[4 * kk + 3] = useExpFma<EXP_FMA, kk, 3>() ? ex2h2Fma(d3) : ex2h2(d3);
+          S[4 * kk + 0] = evalExpH2<EXP_FMA, kk, 0>(d0);
+          S[4 * kk + 2] = evalExpH2<EXP_FMA, kk, 2>(d2);
+          S[4 * kk + 1] = evalExpH2<EXP_FMA, kk, 1>(d1);
+          S[4 * kk + 3] = evalExpH2<EXP_FMA, kk, 3>(d3);
           asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
           wgFence();
           const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
@@ -1368,7 +1393,7 @@ inline void mixedQueriesN(const Params& p, int sms) {
       ready = true;
     }
     static const bool peaksEnv = !(getenv("AF3_FL_PEAKS") && !atoi(getenv("AF3_FL_PEAKS")));
-    static const bool expFmaEnv = getenv("AF3_FL90_EXPFMA") ? (atoi(getenv("AF3_FL90_EXPFMA")) != 0) : (TILES >= 7);
+    static const int expFmaEnv = getenv("AF3_FL90_EXPFMA") ? atoi(getenv("AF3_FL90_EXPFMA")) : 2;
     if constexpr (NST == 4) {
       static const bool cl2Env = !(getenv("AF3_FL_CL2") && !atoi(getenv("AF3_FL_CL2")));
       if (cl2Env && (blocks & 1u) == 0u) {
@@ -1410,7 +1435,8 @@ inline void mixedQueriesN(const Params& p, int sms) {
           return true;
         };
         auto dispatchExp = [&](auto peaksTag) -> bool {
-          if (expFmaEnv) return launchCl2(peaksTag, std::integral_constant<int, 1>{});
+          if (expFmaEnv >= 2) return launchCl2(peaksTag, std::integral_constant<int, 2>{});
+          if (expFmaEnv == 1) return launchCl2(peaksTag, std::integral_constant<int, 1>{});
           return launchCl2(peaksTag, std::integral_constant<int, 0>{});
         };
         if constexpr (LAST == 16 && usePipe) {
