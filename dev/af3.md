@@ -3836,3 +3836,15 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **Mol-1 261**: `1842.3 -> 1834.4 (-7.9 ms, tr -9.4)` | `--no-fp8`: `2768.4 -> 2691.7 (-76.8 ms, tr -74.9)`
   - **Mol-1 522**: `6373.6 -> 6352.2 (-21.4 ms, tr -15.1)` | `--no-fp8`: `9646.9 -> 9481.5 (-165.4 ms, tr -162.1)`
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); 4-seed Mol-1 261: 8-bit `91.25` (vs `91.14`), 16-bit `91.28` (vs `91.39`); `LF_E8_SAT=1 --no-fp8` = 0 sites (AF3 261, Mol-1 261/522); `ZERO C7512/C7520`.
+
+### Commit X50a (`neon-opt-h100`): Pure 16-bit Hopper WGMMA `tinw90F16K<320/384/448>` (Outgoing + Incoming)
+- **Changes (`ZERO C7512/C7520`, `168 regs, STACK:0` on all three widths)**:
+  - `af3/src/tinw90.cuh` + `af3/src/triingemm.cuh`: added pure 16-bit Hopper TMA+WGMMA `tinw90::tinw90F16K<C>` (`C = 320, 384, 448`, `AF3_TINW16=1`, zero 8-bit ops, supporting both outgoing `tr=false` and incoming `tr=true`):
+    - `C = 320`: `SLOT = 80 KB`, `SMEM = 196,736 B` (`196 KiB` carveout), `a[20][4]`, `NT = 13`, explicit phase tracking `(seq >> 1) & 1` for odd `(NT+1)/2`.
+    - `C = 384`: added `tr = true` incoming transpose support (`p.T`).
+    - `C = 448`: 2-half K (`256 + 192`, `SLOT = 64 KB`, `SMEM = 163,968 B <= 164 KiB` carveout, `a[28][4]`, `NT = 18`).
+- **Warm `--serve` ABBA vs X49 (`11p 5s --no-fp8`, idle CPU)**:
+  - **Mol-1 261 16-bit**: trunk `2159.4 -> 1979.3 (-180.1 ms)`, total `2690.9 -> 2506.6 (-184.3 ms, 1.074x)`, pLDDT `90.83 -> 90.85`.
+  - **Mol-1 522 16-bit**: trunk `8286.5 -> 7608.9 (-677.6 ms)`, total `9482.5 -> 8776.9 (-705.7 ms, 1.080x, 1.18x vs X44)`, pLDDT `88.86 -> 88.87`.
+  - **OpenDDE 261 / 522 16-bit**: `3035.3 -> 3030.8 (-4.6 ms)` / `10916.3 -> 10911.5 (-4.8 ms)` (pLDDT `96.36 / 94.90` identical).
+- **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); 4-seed Mol-1 261 16-bit `91.23` (vs `91.28`); `LF_E8_SAT=1 --no-fp8` = 0 sites (Mol-1 261, OpenDDE 261); `ZERO C7512/C7520`.

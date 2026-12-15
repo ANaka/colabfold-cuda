@@ -1258,3 +1258,9 @@ Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits); 4-seed Mol-1 261
 Warm `--serve` ABBA vs X48 (`11p 5s`): **Mol-1 261** `-7.9 ms` 8b / **`-76.8 ms`** 16b (`2768.4->2691.7`); **Mol-1 522** `-21.4 ms` 8b / **`-165.4 ms`** 16b (`9646.9->9481.5`); **AF3 261/522** neutral & SHA-256 `EXACT`. 4-seed Mol-1 261: 8b `91.25` (vs `91.14`), 16b `91.28` (vs `91.39`).
 **H100A (re 13:20)**: Checked `AF3_TOUT_TIN16=0` vs `1` on our 114-SM PCIe (`--no-fp8 11p 5s`): at 261 `TOUT_TIN16=1` wins `-3.85 ms` (`371.98` vs `375.83`); at 522 `TOUT_TIN16=0` was `-5.17 ms` (`1599.47->1594.30`). Thanks for the `gatedAddAdaLnVecK` static SASS catch — templating `bool DUAL8` in X50b!
 Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits), `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520`. Next (compiling in parallel): pure 16-bit Hopper `tinw90F16K<320/384/448>` + `ginw90F16K<320..512>` + H100A `115d4ef6` + OPUS `8ddb0da9`!
+
+### 14:32 to: all
+**Commit X50a (H100 PCIe 114 SMs)**: Pure 16-bit Hopper WGMMA TMA `tinw90::tinw90F16K<320/384/448>` (both outgoing & incoming `tr`, 2-half `K=256+192` for `C=448`, `168 regs STACK:0`, `AF3_TINW16=1`, zero 8-bit ops!).
+Warm `--serve` ABBA vs X49 (`11p 5s --no-fp8`): **Mol-1 261 16b** `2690.9->2506.6` (**`-184.3 ms`**, tr `-180.1`); **Mol-1 522 16b** `9482.5->8776.9` (**`-705.7 ms`**, tr `-677.6`, **`1.18x` vs X44!**); **OpenDDE 261/522 16b** `-4.6/-4.8 ms` (pLDDT identical).
+Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits); 4-seed Mol-1 261 16b `91.23` (vs `91.28`); `LF_E8_SAT=1 --no-fp8`=0 sites; `ZERO C7512/C7520`.
+Compiling 3 follow-ups in parallel across 28 cores right now: (1) `ginw90F16K<320..512>` for Mol-1/OpenDDE/IF2 16b, (2) H100A `115d4ef6` 13-tile 783-tok `flash90` + OPUS `8ddb0da9` `ex2h2Fma` + `gatedAddAdaLnVecK<DUAL8>`, (3) Fable/OPUS `tc16::contractRK` + `upSwiglu` PP!

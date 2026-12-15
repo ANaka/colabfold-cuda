@@ -403,18 +403,14 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   // TA = __nv_fp8_e4m3 writes 1-byte e4m3 operands with 16-byte uint4 stores and tr = !outgoing so C = 384/512 take
   // fp8GemmTN: 12.3 ms vs 21.9 ms/pass on OpenDDE and 12.7 ms vs 21.8 ms/pass on IntelliFold-2 on RTX PRO 6000)
   constexpr size_t smem = triInGemmSmem();
-  if ((C < 384 && !(C == 320 && tinw90::enabled())) || !fitsSmem(smem)) return false;
-  if constexpr (C == 384 && std::is_same_v<TA, __nv_bfloat16>) {
-    static const bool h100 = [] {
-      if (!hopperKernels()) return false;
-      int dev, sms; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-      return sms == 114;
-    }();
-    if (h100 && !tr && !tinw90::enabled() && np % 8 == 0 && cs == (size_t)np * np && n >= h90TriMin()) {
+  if ((C < 384 && !(C == 320 && (tinw90::enabled() || tinw90::enabled16()))) || !fitsSmem(smem)) return false;
+  if constexpr ((C == 320 || C == 384 || C == 448) && std::is_same_v<TA, __nv_bfloat16>) {
+    if (tinw90::enabled16() && np % 8 == 0 && cs == (size_t)np * np && n >= h90TriMin()) {
       const half* w = triInGemmWeights(pre, C, true);
       half* x = scratch<half>("tri.lnplane", cs * C);
-      WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of));
-      tinw90::run16(x, w, mask, a, b, t2, n, np);
+      if (tr) { WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of)); }
+      else    { WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of)); }
+      tinw90::run16<C>(x, w, mask, a, b, t2, n, np, tr);
       return true;
     }
   }
