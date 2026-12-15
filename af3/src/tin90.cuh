@@ -58,6 +58,8 @@ struct EdgeParams : Params {
   uint8_t *a, *b;
   int body;
 };
+__device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
+__device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
 template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
@@ -101,14 +103,16 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   PDL_WAIT();
   if (p.pdlTrig == 1) PDL_TRIGGER();
   if constexpr (EDGE && !P16) {
-    // At Lp=288, the contraction reads 16 more columns than the short
-    // tiles write. Scratch may be shared between captured passes.
-    const int pad = p.tilesRow * 64 + 16;
-    if (pad < p.Lp) {
-      for (int k = blockIdx.x * RR * 128 + tid; k < C * p.L; k += gridDim.x * RR * 128) {
-        const int offset = ((k / C) + (k % C) * p.Lp) * p.Lp + pad;
-        *reinterpret_cast<uint4*>(p.a + offset) = make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(p.b + offset) = make_uint4(0, 0, 0, 0);
+    // At Lp=288/544 with 16-wide edge stores (AF3_TIN_WE=0), zero the trailing 16 columns.
+    // With 32-wide edge stores (p.a == nullptr, OPUS 52adb320), TMA writes the full 32B sector in one shot.
+    if (p.a) {
+      const int pad = p.tilesRow * 64 + 16;
+      if (pad < p.Lp) {
+        for (int k = blockIdx.x * RR * 128 + tid; k < C * p.L; k += gridDim.x * RR * 128) {
+          const int offset = ((k / C) + (k % C) * p.Lp) * p.Lp + pad;
+          *reinterpret_cast<uint4*>(p.a + offset) = make_uint4(0, 0, 0, 0);
+          *reinterpret_cast<uint4*>(p.b + offset) = make_uint4(0, 0, 0, 0);
+        }
       }
     }
   }
@@ -148,7 +152,8 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       }
     }
   }
-  auto step = [&](int k, bool tail) {
+  auto step = [&](int k, auto tailTag) {
+    constexpr bool tail = decltype(tailTag)::value;
     const int t = first + k * stride, s = wg * NST + (k % NST);
     const int i = tail ? 4 * (t - body) : t / p.tilesRow;
     const int j0 = tail ? p.tilesRow * 64 : (t % p.tilesRow) * 64;
@@ -323,7 +328,23 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
         }
         return;
       }
-      uint8_t* sA = stp + blk * 8192;      // [64 channels][64 positions] a, then b
+      bool wideEdge = false;
+      if constexpr (EDGE && tail && !P16 && interleaved) {
+        wideEdge = isWideEdge(p);
+        if (wideEdge) {
+          if constexpr (piece == 0) {
+            const int tidW = (wiw << 5) | lane;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+              *reinterpret_cast<uint4*>(stp + ((u * 128 + tidW) << 5) + 16) = make_uint4(0, 0, 0, 0);
+            }
+          } else if constexpr (piece == 2) {
+            if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+            barSync(1 + wg);
+          }
+        }
+      }
+      uint8_t* sA = wideEdge ? stp : (stp + blk * 8192);      // [64 channels][64 positions] a, then b
       // a 16-bit element is one channel's two tokens (rows g and g + 8), so stmatrix.trans lays the warp's 16 tokens of a channel
       // down at once, in the order (0, 8, 1, 9, ...): the planes' token axis is the one the contraction sums over and a and b take
       // the same order, so the product is what it was. A matrix is one 8-column block - four a channels and their four b's - and
@@ -355,13 +376,18 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           }
           if constexpr (SWZ) {
             const uint32_t ch = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
-            const uint32_t at = ((mrow & 1) ? 4096u : 0u) + 64u * ch + 16u * (wiw ^ (tail ? 0u : ((ch >> 1) & 3u)));
+            const uint32_t at = wideEdge
+                ? (((mrow & 1) ? 8192u : 0u) + 128u * ch + 32u * wiw + 512u * (uint32_t)(off + n4))
+                : (((mrow & 1) ? 4096u : 0u) + 64u * ch + 16u * (wiw ^ (tail ? 0u : ((ch >> 1) & 3u))) + 256u * (uint32_t)(off + n4));
             asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
-                         :: "r"(su(sA) + at + 256u * (uint32_t)(off + n4)), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+                         :: "r"(su(sA) + at), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
           } else {
             const uint32_t ch = 4u * (uint32_t)(off + n4 + (lane >> 3)) + mch;
+            const uint32_t at = wideEdge
+                ? (((mrow & 1) ? 8192u : 0u) + ch * 128u + 32u * wiw)
+                : (((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * wiw);
             asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
-                         :: "r"(su(sA) + ((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * wiw), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+                         :: "r"(su(sA) + at), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
           }
         }
       } else
@@ -381,8 +407,11 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           }
           const uint32_t ch = 4u * (uint32_t)(off + n4 + (lane >> 3)) + mch;
           const uint32_t colW = SWZ ? (wiw ^ (tail ? 0u : ((ch >> 1) & 3u))) : wiw;
+          const uint32_t at = wideEdge
+              ? (((mrow & 1) ? 8192u : 0u) + ch * 128u + 32u * wiw)
+              : (((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * colW);
           asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
-                       :: "r"(su(sA) + ((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * colW), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+                       :: "r"(su(sA) + at), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
         }
       }
       if constexpr (!store) return;
@@ -390,7 +419,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       barSync(1 + wg);
       if (issuer) {
         store3(tail ? maEdge : &p.ma, su(sA), j0, i, 64 * blk);
-        store3(tail ? mbEdge : &p.mb, su(sA) + 4096, j0, i, 64 * blk);
+        store3(tail ? mbEdge : &p.mb, su(sA) + (wideEdge ? 8192u : 4096u), j0, i, 64 * blk);
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       }
     };
@@ -482,8 +511,8 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   // Each worker handles at most one 4x16 tile. Keep its indexing out of the full-tile loop.
   int nFull = nIter;
   if constexpr (EDGE) nFull = first < body ? (body - first + stride - 1) / stride : 0;
-  for (int k = 0; k < nFull; ++k) step(k, false);
-  if constexpr (EDGE) if (nFull < nIter) step(nFull, true);
+  for (int k = 0; k < nFull; ++k) step(k, std::false_type{});
+  if constexpr (EDGE) if (nFull < nIter) step(nFull, std::true_type{});
   if (p.pdlTrig == 2) PDL_TRIGGER();
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
@@ -794,7 +823,9 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
         ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528))) {
       EdgeParams e{};
       static_cast<Params&>(e) = p;
-      e.a = a; e.b = b;
+      static const bool tinWideEdge = !(getenv("AF3_TIN_WE") && !atoi(getenv("AF3_TIN_WE")));
+      const bool wideE = tin3 && tinWideEdge && Lp == (L / 64) * 64 + 32;
+      e.a = wideE ? nullptr : a; e.b = wideE ? nullptr : b;
       e.tilesRow = L / 64;
       e.body = L * e.tilesRow;
       e.tiles = e.body + (L + 3) / 4;
@@ -802,8 +833,8 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       e.mt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {C, (uint64_t)L, (uint64_t)L},
                          {T ? slow : fast, T ? fast : slow}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
       auto edgeMap = [&](uint8_t* v) {
-        return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, v, {(uint64_t)Lp, (uint64_t)Lp, C},
-                           {(uint64_t)Lp, plane}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+        return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, v, {(uint64_t)Lp, (uint64_t)(wideE ? L : Lp), C},
+                           {(uint64_t)Lp, plane}, {wideE ? 32u : 16u, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
       };
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
       if (tin3) return launchThreeSwzFold<false>(e, sms, tinSwz, tinFold);

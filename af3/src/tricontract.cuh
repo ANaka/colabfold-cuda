@@ -78,7 +78,7 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 // (TN) an FP8 GEMM takes, batched over `batch` at the given strides; f32 accumulation. A plan a shape, cached
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f,
-                      bool fastAccum = true) {
+                      bool fastAccum = true, bool pickAlgo = true) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS float* dScale1 = nullptr;
@@ -119,12 +119,12 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(STREAM, &cap);
-    const bool canTime = pickOn && beta == 0.f && cap == cudaStreamCaptureStatusNone;
+    const bool canTime = pickOn && pickAlgo && beta == 0.f && cap == cudaStreamCaptureStatusNone;
     cublasLtMatmulHeuristicResult_t res[8]; int got = 0;
-    if (canTime) {
+    if (canTime || !pickAlgo) {
       size_t wsLim = 32 << 20;
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
-      cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 8, res, &got);
+      cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, canTime ? 8 : 1, res, &got);
     }
     if (!got) {
       for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {

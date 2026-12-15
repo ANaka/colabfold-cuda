@@ -3805,3 +3805,22 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **Mol-1 522**: `7420.9 -> 7042.0 ms (-378.9 ms, tr -377.7, 1.054x vs X46)` | `--no-fp8`: `10368.8 -> 10349.3 ms (-19.5 ms)`
   - **Mol-1 783 (513-row A3M)**: `14911.8 -> 14836.9 ms (-74.9 ms)` | `--no-fp8`: `21803.1 -> 21785.0 ms (-18.1 ms)`
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites (AF3 261/522 & Mol-1 261); `ZERO C7512/C7520`.
+
+### Commit X48 (`neon-opt-h100`): Gated D=32 `flash90` `MIXED_G`, Mol-1 FP8 OPM + Wide `opmOut90` + `fp8GemmTN` `pickAlgo` Fix, `tin90` WE & 4D K/V `FIXED16`
+- **Changes (`ZERO C7512/C7520`, `STACK:0` on modified/new kernels; 0/6 AF3 SHA-256 mismatches across `522->261->522->261` in both 8-bit and 16-bit)**:
+  - `af3/src/flash90.cuh`:
+    - Restored H100A `615b126f` combined 4D K+V TMA transfer (`p.mk8` `{32, 64, 2, 1}` + `p.mg` `{32, 16, 2, 1}` SW64) on `FIXED16` (513–528 16-bit) and `FIXED5` 16-bit (257–272 16-bit).
+    - Added general-heads gated D=32 **`MIXED_G`** (`!p.noGate`, `qt1 = 5, 7, 9`, `TAIL_K = 16`, `NST=4` 8-bit / `NST=3..4` 16-bit, `PEAKS`, `PRE_MASK`, `Q_LDSM`, 114-SM spare-CTA balanced resident bias with exact `(mgRG * s) / mgSets` partition when `mgSpare == 0`, wired into both `runGated8` `uint8_t` and `runR` `bf16`/`half`; env toggle `AF3_FL_MIXED_G`).
+  - `af3/src/tin90.cuh` & `af3/src/gout90.cuh`: OPUS `52adb320` `{32, 4, 64}` wide edge TMA store (`AF3_TIN_WE=1`, eliminating strided trailing-column zero stores when `Lp == (L/64)*64 + 32`) + `goutTrans90K` `ParamsTE` edge form on wave-count ties for `n >= 256`.
+  - `af3/src/pairtrack.cuh`: specialized `layerNormDualK<TI, TO, 192>` (eliminated `19.6 ms`/2p generic `C=0` loop in Mol-1).
+  - `af3/src/gopmin.cuh`: Hopper FP8 `gopm::inK8Tiled<192, 32, true>` (`90,112 B` SMEM, `AF3_OPM8_192=1`, `0 ppm` saturation across `1.93B` bytes) + `inK8Tiled<128, 32, true>` + `inK8<192, 32, true>`.
+  - `af3/src/opmout90.cuh` + `af3/src/trunk.cuh`: extended `opmOut90K<Channels>` to `C = 128, 256, 320, 384, 448, 512` (supporting `HALF_LAST` for `320`/`448` where `C % 128 == 64` -> Mol-1 522 16-bit `msa.opm` `148.5 -> 130.3 ms`/2p bit-exact).
+  - `af3/src/tricontract.cuh` + `af3/src/trunk.cuh`: added `bool pickAlgo = true` to `fp8GemmTN` and passed `!(t.native && t.drawn)` from `outerProductMean` (skipping the 8-algo 16-GEMM online autotune storm on variable-row MSA draws while keeping 32 MiB workspace on heuristic #0 -> Mol-1 522 8-bit `msa.opm` dropped **`144.2 -> 80.0 ms`/2p = `-353 ms`/11p**!).
+- **Warm `--serve` ABBA vs X47 (`11p 5s`; ratios vs `main` `1063c96` for AF3, vs X44 for Mol-1)**:
+  - **AF3 261**: `672.2 -> 673.8 (tr 308.7->308.2, -0.5 ms, 2.00x)` | `--no-fp8`: `824.6 -> 825.5 (tr 376.0->375.9, 1.63x)` (`EXACT`)
+  - **AF3 522**: `2099.4 -> 2099.3 (tr 1343.1->1336.8, -6.3 ms, 1.96x)` | `--no-fp8`: `2550.6 -> 2542.6 (-8.0 ms, tr -5.7, 1.61x)` (`EXACT`)
+  - **Mol-1 261**: `2096.6 -> 1990.1 ms (-106.5 ms, tr -104.7, 1.054x vs X47, 1.51x vs X44)` | `--no-fp8`: `3061.6 -> 3003.0 ms (-58.6 ms, tr -55.6)`
+  - **Mol-1 522**: `7031.8 -> 6667.1 ms (-364.7 ms, tr -374.9, 1.055x vs X47, 1.55x vs X44)` | `--no-fp8`: `10338.0 -> 10164.0 ms (-174.0 ms, tr -168.7)`
+  - **Protenix-2 261**: `1349.1 -> 1308.5 ms (-40.6 ms, tr -43.4, 1.031x)` | **522**: `4420.1 -> 4265.4 ms (-154.7 ms, tr -152.8, 1.036x)`
+  - **OpenDDE 261**: `2298.2 -> 2260.3 ms (-37.9 ms, tr -34.2, 1.017x)`
+- **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); 4-seed Mol-1 261 16-bit `91.39` (`pTM 0.9549`, identical to 4 decimals), 8-bit `91.14` vs `91.16` (`pTM 0.9501`); `LF_E8_SAT=1 --no-fp8` = 0 sites across AF3 261/522, Mol-1 261/522, Protenix-2 261; `ZERO C7512/C7520`.

@@ -1700,7 +1700,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     // row-major P (bi*O x n*O) = L_blk^T R where L_blk is [S][bi*O] with row stride n*O.
     // col-major: P^T (n*O x bi*O) = R^T(op N on R as (n*O x S), ld n*O) * L_blk (op T)
     if (opm8) {
-      fp8GemmTN(n * O, bi * O, Sp8, down / (opm8Sc * opm8Sc), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F);
+      // Variable-row MSA draws (Protenix-2 / OpenDDE / Mol-1) change K = Sp8 every pass: skip the 8-algo
+      // online timing loop so cuBLASLt picks its #1 32 MiB workspace kernel directly without 16 benchmark GEMMs.
+      const bool opmPick = !(t.native && t.drawn);
+      fp8GemmTN(n * O, bi * O, Sp8, down / (opm8Sc * opm8Sc), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F, 0.f, true, opmPick);
     } else {
       CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
                       L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
@@ -1709,8 +1712,12 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       if (fusedOut90) {
         const half* weight = Wh(pre + ".outputW");
         const float* bias = W(pre + ".outputB");
-        if (C == 384) opmOut90::run<3>(P, weight, bias, norm, pairBase(t), i0, bi, n, up, after);
-        else          opmOut90::run<1>(P, weight, bias, norm, pairBase(t), i0, bi, n, up, after);
+        if (C == 512)      opmOut90::run<512>(P, weight, bias, norm, pairBase(t), i0, bi, n, up, after);
+        else if (C == 448) opmOut90::run<448>(P, weight, bias, norm, pairBase(t), i0, bi, n, up, after);
+        else if (C == 384) opmOut90::run<384>(P, weight, bias, norm, pairBase(t), i0, bi, n, up, after);
+        else if (C == 320) opmOut90::run<320>(P, weight, bias, norm, pairBase(t), i0, bi, n, up, after);
+        else if (C == 256) opmOut90::run<256>(P, weight, bias, norm, pairBase(t), i0, bi, n, up, after);
+        else               opmOut90::run<128>(P, weight, bias, norm, pairBase(t), i0, bi, n, up, after);
         continue;
       }
     }

@@ -345,7 +345,8 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
   }
 }
 inline bool hasPlain8(int Cm, int o, bool lnGiven) {
-  return ccMajor() >= 9 && o == 32 && (Cm == 64 || (Cm == 128 && lnGiven));
+  static const bool cm192 = !(getenv("AF3_OPM8_192") && !atoi(getenv("AF3_OPM8_192")));
+  return ccMajor() >= 9 && o == 32 && (Cm == 64 || ((Cm == 128 || (cm192 && Cm == 192)) && lnGiven));
 }
 inline bool hasGrouped8(int Cm, int o, int k) {
   return ccMajor() >= 9 && Cm == CM && o == 64 && k == K;
@@ -364,7 +365,7 @@ constexpr size_t SMEM8_TILED =
 // (DUAL: the msa attention's LayerNorm of the same rows written beside, lnAtt - layerNormDualK's second output, so the
 // non-last MSA blocks of the 8-bit path read the f32 MSA once: opus-55-opt-h100)
 template <int CM8, int O, bool LN_GIVEN, bool DUAL = false>
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(128, CM8 <= 64 ? 4 : 2)
 inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
           const float* __restrict__ lnS, const float* __restrict__ lnO,
           const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
@@ -558,6 +559,9 @@ inline void runPlain8(const float* msa, const half* lnIn, const float* lnS, cons
   static const bool carve = [] {
     cudaFuncSetAttribute(inK8Tiled<64, 32, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(inK8Tiled<64, 32, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(inK8Tiled<128, 32, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8_TILED<128, 32, true>);
+    cudaFuncSetAttribute(inK8Tiled<192, 32, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8_TILED<192, 32, true>);
+    cudaFuncSetAttribute(inK8<192, 32, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8<192, 32>);
     return true;
   }();
   (void)carve;
@@ -568,15 +572,19 @@ inline void runPlain8(const float* msa, const half* lnIn, const float* lnS, cons
     CK(cudaGetLastError());
     return;
   }
-  if (tiled && Cm == 64 && Sp >= 128) {
+  if (tiled && Sp >= 128 && (Cm == 64 || (lnIn && (Cm == 128 || Cm == 192)))) {
     const dim3 grid((unsigned)((n + 3) / 4), (unsigned)((Sp + 127) / 128));
-    if (lnIn) pdlLaunch(inK8Tiled<64, 32, true>, grid, dim3(128), SMEM8_TILED<64, 32, true>, msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8, nullptr, nullptr, nullptr);
-    else      pdlLaunch(inK8Tiled<64, 32, false>, grid, dim3(128), SMEM8_TILED<64, 32, false>, msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8, nullptr, nullptr, nullptr);
+    if (Cm == 192)     pdlLaunch(inK8Tiled<192, 32, true>, grid, dim3(128), SMEM8_TILED<192, 32, true>, msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8, nullptr, nullptr, nullptr);
+    else if (Cm == 128) pdlLaunch(inK8Tiled<128, 32, true>, grid, dim3(128), SMEM8_TILED<128, 32, true>, msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8, nullptr, nullptr, nullptr);
+    else if (lnIn)     pdlLaunch(inK8Tiled<64, 32, true>, grid, dim3(128), SMEM8_TILED<64, 32, true>, msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8, nullptr, nullptr, nullptr);
+    else               pdlLaunch(inK8Tiled<64, 32, false>, grid, dim3(128), SMEM8_TILED<64, 32, false>, msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8, nullptr, nullptr, nullptr);
     CK(cudaGetLastError());
     return;
   }
   const dim3 grid((unsigned)n, (unsigned)((Sp + R - 1) / R));
-  if (Cm == 128) {
+  if (Cm == 192) {
+    inK8<192, 32, true><<<grid, 128, SMEM8<192, 32>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
+  } else if (Cm == 128) {
     inK8<128, 32, true><<<grid, 128, SMEM8<128, 32>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
   } else if (lnIn) {
     inK8<64, 32, true><<<grid, 128, SMEM8<64, 32>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);

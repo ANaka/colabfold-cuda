@@ -76,11 +76,12 @@ TR90_DEVI void mmaSS128(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo
 }
 #endif
 
-// Assign one block row per 128 output channels. At 384 channels
-// the three rows walk the same input tiles in parallel via L2.
-template <int Groups>
+// Assign one block row per 128 output channels (last row writes 64 cols when Channels % 128 == 64, e.g. 320 / 448).
+template <int Channels>
 __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Params p) {
 #if LF_GIN90
+  constexpr int Groups = (Channels + C - 1) / C;
+  constexpr bool HALF_LAST = (Channels % C) != 0;
   using namespace tr90;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sW = smem + Lay::W_O;
@@ -95,10 +96,11 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int ch = Groups == 1 ? 0 : opmOut90::C * (int)blockIdx.y;
+  const bool halfLast = HALF_LAST && ((int)blockIdx.y == Groups - 1);
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
   const int nIter = first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0;
 
-  for (int i = tid; i < opmOut90::C; i += NTHR) sBias[i] = p.bias[ch + i];
+  for (int i = tid; i < opmOut90::C; i += NTHR) sBias[i] = (ch + i < Channels) ? p.bias[ch + i] : 0.f;
   if (tid == 0) {
     for (int s = 0; s < 2; ++s) {
       barInit(pFull + s, 1); barInit(pEmpty + s, NCWG);
@@ -118,7 +120,7 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
         const int ps = it & 1;
         if (it >= 2) barWait(pEmpty + ps, ((it - 2) >> 1) & 1);
         const int pr = first + it * stride;
-        barExpect(pFull + ps, NCWG * 16384);
+        barExpect(pFull + ps, NCWG * (halfLast ? 8192 : 16384));
 #pragma unroll
         for (int c = 0; c < NCWG; ++c) {
           const int t = min(2 * pr + c, p.tiles - 1);
@@ -126,8 +128,10 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
           const uint32_t dst = su(sP) + (uint32_t)((ps * NCWG + c) * 16384);
           asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
                        :: "r"(dst), "l"(&p.mp), "r"(su(pFull + ps)), "r"(ch), "r"(j0), "r"(gi) : "memory");
-          asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                       :: "r"(dst + 8192), "l"(&p.mp), "r"(su(pFull + ps)), "r"(ch + 64), "r"(j0), "r"(gi) : "memory");
+          if (!halfLast) {
+            asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+                         :: "r"(dst + 8192), "l"(&p.mp), "r"(su(pFull + ps)), "r"(ch + 64), "r"(j0), "r"(gi) : "memory");
+          }
         }
       }
     } else if (warp == 1 && lane == 0) {
@@ -241,8 +245,10 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
     if (elect && valid) {
       asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                    :: "l"(&p.mp), "r"(su(sPw)), "r"(ch), "r"(j0), "r"(gi) : "memory");
-      asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                   :: "l"(&p.mp), "r"(su(sPw) + 8192), "r"(ch + 64), "r"(j0), "r"(gi) : "memory");
+      if (!halfLast) {
+        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                     :: "l"(&p.mp), "r"(su(sPw) + 8192), "r"(ch + 64), "r"(j0), "r"(gi) : "memory");
+      }
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
   }
@@ -255,20 +261,21 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
 inline bool canRun(bool pair16, int n, int oCh, int cCh) {
   static const bool hopper = hopperKernels();
   static const bool on = !(getenv("AF3_OPM_OUT90") && !atoi(getenv("AF3_OPM_OUT90")));
-  return on && hopper && pair16 && n >= 64 && oCh == O && (cCh == C || cCh == 3 * C);
+  return on && hopper && pair16 && n >= 64 && oCh == O &&
+         (cCh == 128 || cCh == 256 || cCh == 320 || cCh == 384 || cCh == 448 || cCh == 512);
 }
 
-template <int Groups = 1>
+template <int Channels = 128>
 inline void run(const half* P, const half* Wout, const float* bias, const float* norm, float* pair,
                 int i0, int bi, int n, float up, bool after) {
+  constexpr int Groups = (Channels + C - 1) / C;
   Params p{};
   p.mpIn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, P, { (uint64_t)O, (uint64_t)n, (uint64_t)(bi * O) },
                       { (uint64_t)O * 2, (uint64_t)n * O * 2 }, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  constexpr int channels = Groups * C;
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, O * O, channels), { (uint64_t)(O * O), (uint64_t)channels, 1 },
-                    { (uint64_t)(O * O) * 2, (uint64_t)channels * O * O * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)channels, (uint64_t)n, (uint64_t)n },
-                    { (uint64_t)channels * 2, (uint64_t)n * channels * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, O * O, Channels), { (uint64_t)(O * O), (uint64_t)Channels, 1 },
+                    { (uint64_t)(O * O) * 2, (uint64_t)Channels * O * O * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)Channels, (uint64_t)n, (uint64_t)n },
+                    { (uint64_t)Channels * 2, (uint64_t)n * Channels * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.bias = bias; p.norm = norm;
   p.i0 = i0; p.bi = bi; p.n = n;
   p.tilesRow = (n + 63) / 64;
@@ -277,8 +284,8 @@ inline void run(const half* P, const half* Wout, const float* bias, const float*
   p.up = up; p.after = after;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(opmOut90K<Groups>, (size_t)Lay::SMEM, "opmOut90::opmOut90K"); attr = true; }
+  if (!attr) { smemAttrNamed(opmOut90K<Channels>, (size_t)Lay::SMEM, "opmOut90::opmOut90K"); attr = true; }
   const dim3 grid(std::min(p.pairs, std::max(1, sms / Groups)), Groups);
-  opmOut90K<Groups><<<grid, NTHR, Lay::SMEM, STREAM>>>(p);
+  opmOut90K<Channels><<<grid, NTHR, Lay::SMEM, STREAM>>>(p);
 }
 }  // namespace opmOut90
