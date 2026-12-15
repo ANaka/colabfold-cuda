@@ -578,11 +578,15 @@ __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, in
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   if (wiw == 0 && lane == 0) {
+    if constexpr (BM == 128) {
+      tma_store_2d(&p.tmOut64, sm, n0, m0);
+    } else {
 #pragma unroll
-    for (int rb = 0; rb < NBLK; ++rb) {
-      const int rOff = rb * 64;
-      const int rLim = (BM - rOff) < 64 ? (BM - rOff) : 64;
-      tma_store_2d(rLim == 64 ? &p.tmOut64 : &p.tmOutTail, sm + rb * 8192, n0, m0 + rOff);
+      for (int rb = 0; rb < NBLK; ++rb) {
+        const int rOff = rb * 64;
+        const int rLim = (BM - rOff) < 64 ? (BM - rOff) : 64;
+        tma_store_2d(rLim == 64 ? &p.tmOut64 : &p.tmOutTail, sm + rb * 8192, n0, m0 + rOff);
+      }
     }
     asm volatile("cp.async.bulk.commit_group;\n cp.async.bulk.wait_group.read 0;\n" ::: "memory");
   }
@@ -700,11 +704,15 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   if (wiw == 0 && lane == 0) {
+    if constexpr (BM == 128) {
+      tma_store_2d(&p.tmOut64, sOutBase, n0 + wg * 64, m0);
+    } else {
 #pragma unroll
-    for (int rb = 0; rb < NBLK; ++rb) {
-      const int rOff = rb * 64;
-      const int rLim = (BM - rOff) < 64 ? (BM - rOff) : 64;
-      tma_store_2d(rLim == 64 ? &p.tmOut64 : &p.tmOutTail, sOutBase + rb * 8192, n0 + wg * 64, m0 + rOff);
+      for (int rb = 0; rb < NBLK; ++rb) {
+        const int rOff = rb * 64;
+        const int rLim = (BM - rOff) < 64 ? (BM - rOff) : 64;
+        tma_store_2d(rLim == 64 ? &p.tmOut64 : &p.tmOutTail, sOutBase + rb * 8192, n0 + wg * 64, m0 + rOff);
+      }
     }
     asm volatile("cp.async.bulk.commit_group;\n cp.async.bulk.wait_group.read 0;\n" ::: "memory");
   }
@@ -821,8 +829,7 @@ fp8Ct2WgK(const __grid_constant__ CtP p) {
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   if (wiw == 0 && lane == 0) {
-    tma_store_2d(&p.tmOut64, sOutBase,        n0 + wg * 64, m0);
-    tma_store_2d(&p.tmOut64, sOutBase + 8192, n0 + wg * 64, m0 + 64);
+    tma_store_2d(&p.tmOut64, sOutBase, n0 + wg * 64, m0);
     asm volatile("cp.async.bulk.commit_group;\n cp.async.bulk.wait_group.read 0;\n" ::: "memory");
   }
 #endif
@@ -865,8 +872,7 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
     for (int s = 0; s < ST; ++s) {
       if (s < nch) {
         mbar_expect(full + s, SB);
-        tma_load_2d(sB + s * BB,          &p.tmW, full + s, s * BK, n0);
-        tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, s * BK, n0 + 128);
+        tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
       }
     }
   }
@@ -895,9 +901,8 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
       __syncthreads();
       if (tid == 0) {
         mbar_expect(full + prev, SB);
-        tma_load_2d(sA + prev * AB,          &p.tmX, full + prev, nxtCh * BK, m0);
-        tma_load_2d(sB + prev * BB,          &p.tmW, full + prev, nxtCh * BK, n0);
-        tma_load_2d(sB + prev * BB + BB / 2, &p.tmW, full + prev, nxtCh * BK, n0 + 128);
+        tma_load_2d(sA + prev * AB, &p.tmX, full + prev, nxtCh * BK, m0);
+        tma_load_2d(sB + prev * BB, &p.tmW, full + prev, nxtCh * BK, n0);
       }
     }
   };
@@ -987,8 +992,7 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
           for (int s = 0; s < ST; ++s) {
             if (s < nch) {
               mbar_expect(full + s, SB);
-              tma_load_2d(sB + s * BB,          &p.tmW, full + s, s * BK, n0);
-              tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, s * BK, n0 + 128);
+              tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
             }
           }
           PDL_WAIT();
@@ -1002,9 +1006,8 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
             const int s = u % ST;
             mbar_wait(empty + s, ((u / ST) - 1) & 1);
             mbar_expect(full + s, SB);
-            tma_load_2d(sA + s * AB,          &p.tmX, full + s, ch * BK, m0);
-            tma_load_2d(sB + s * BB,          &p.tmW, full + s, ch * BK, n0);
-            tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, ch * BK, n0 + 128);
+            tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0);
+            tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
           }
         } else {
 #pragma unroll 1
@@ -1012,9 +1015,8 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
             const int s = u % ST;
             if (u >= ST) mbar_wait(empty + s, ((u / ST) - 1) & 1);
             mbar_expect(full + s, SB);
-            tma_load_2d(sA + s * AB,          &p.tmX, full + s, ch * BK, m0);
-            tma_load_2d(sB + s * BB,          &p.tmW, full + s, ch * BK, n0);
-            tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, ch * BK, n0 + 128);
+            tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0);
+            tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
           }
         }
       }
@@ -1168,7 +1170,7 @@ inline void launchFp8Ct(const uint8_t* x8, const uint8_t* w8, half* out, int M, 
   CtP p{};
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, N, (size_t)K, BK, BW);
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, boxX);
-  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
+  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, BM == 128 ? 128 : 64);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
@@ -1189,7 +1191,7 @@ inline void launchFp8Ct2Wg(const uint8_t* x8, const uint8_t* w8, half* out, int 
   CtP p{};
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, N, (size_t)K, BK, BW);
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, BM);
-  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
+  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 128);
   p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
   static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
@@ -1211,7 +1213,7 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
   CtP p{};
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BW);
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, boxX);
-  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
+  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, BM == 128 ? 128 : 64);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = 1.f;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
@@ -1269,7 +1271,7 @@ inline void launchF16Tile256(const half* x, const half* wKMajor, half* out, int 
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
   F16N256P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
-  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, 128);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BN);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
   const dim3 grid((unsigned)p.mTiles, (unsigned)(N / BN));
   if (perm32) {
@@ -1290,7 +1292,7 @@ inline void launchF16Tile256Persist(const half* x, const half* wKMajor, half* ou
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   F16N256P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
-  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, 128);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BN);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
   const int total = p.mTiles * (N / BN);
   if (perm32) {

@@ -12,6 +12,17 @@
 #include "gin90.cuh"
 #include <cuda_fp8.h>
 
+#ifndef OPUS_PF_TMAPS
+#define OPUS_PF_TMAPS
+template <class... M> __device__ __forceinline__ void pfTmaps(const M*... m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const void* const ms[] = { static_cast<const void*>(m)... };
+#pragma unroll
+  for (const void* x : ms) { asm volatile("prefetch.tensormap [%0];\n" :: "l"(x) : "memory"); }
+#endif
+}
+#endif
+
 namespace tin90 {
 __device__ __forceinline__ uint32_t packB2(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 constexpr int C = 128, KS = C / 16, R = 2, NTHR = R * 128, STG = 16384;
@@ -81,6 +92,9 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     if (tid < tin90::C) { sG[tid] = p.gamma[tid]; sB[tid] = p.beta[tid]; }
   }
   if (tid == 0) {
+    pfTmaps(&p.mp, &p.ma, &p.mb, &p.mw);
+    if constexpr (GATE || EDGE) pfTmaps(&p.mt);
+    if constexpr (EDGE) pfTmaps(&p.aEdge, &p.bEdge);
     for (int s = 0; s < RR * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");

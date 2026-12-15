@@ -328,3 +328,20 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Keeping `np=528` (`BN=176`, `3 x 176 = 528`) saved `-4.7 ms` on GH200 522 8-bit trunk, but **regressed `+12.7 ms` (`+13.7 ms` trunk)** on H100 SXM (`tin90K` `96.8 -> 113.5 ms`, `contract544K` `101.5 -> 116.3 ms`) because an FP8 row stride of `528` (`16 * 33`) puts every odd row at `+16 mod 32`, causing every 64-byte slice to touch three 32-byte sectors instead of two. Always keep FP8 TMA plane pitches 32-byte aligned (`faster32[]`) on H100 SXM, and cross-confirm every layout change across SXM and GH200!
 - **Deterministic Zero-Workspace cuBLASLt Heuristic Plans (`bf16ContractLt`):**
   - Past custom `tc16` (`np > 272`), `cublasGemmStridedBatchedEx` falls back to a generic batched kernel; querying `cublasLtMatmulAlgoGetHeuristic` per `(np, cs, C)` shape (first zero-workspace, `splitk <= 1` candidate — heuristic-only, never timed, so CUDA-graph-capturable and 100% deterministic/bit-exact across runs) delivered **`-14.8 ms` trunk (`-16.6 ms` total, `min 1696.4 ms`)** on H100 SXM `522 16-bit`!
+
+
+---
+
+## 11. Commit 50 Playbook Additions (One-Shot SMEM Tail Masking, Vote-Before-Pack `PEAKS`, & Register-Ceiling Scoping)
+
+- **One-Shot Resident SMEM Tail Masking (`flash90.cuh:maskBias`):**
+  - When a persistent attention kernel keeps bias tiles resident in SMEM (`RB`) across 65–130 row groups, masking `[tailLive, cMax)` to `-inf` (`0xFC00u` `uint16_t` writes preserving live odd tail keys like key 4 at `n=261`) ONCE on every `bBar` arrival (including `SPLIT_TAIL` `cmb` reloads) with a consumer-only `barrier.cta.sync` eliminates per-row register masking in every `attend`/`loadQK` tail tile.
+  - **CRITICAL:** Never use runtime integer division (`idx / nMasked`) inside `maskBias`! Use a compile-time `cMax` (`16/32/48/64`) loop with `#pragma unroll 1` so `idx / cMax` compiles to pure shift/mask with zero extra registers.
+- **Vote-Before-Pack `PEAKS` (`flash90.cuh`):**
+  - Voting `__hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold))` before packing `both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1))` lets Hopper `HSET2` use hardware `.H0_H0`/`.H1_H1` half broadcasts and skips 2 `PRMT` + 1 `HMAX2` on the ~90% fast-path key tiles where no rescale is needed.
+- **Scope Register-Sensitive Optimizations by Template Path (`if constexpr (K8)`):**
+  - `flash90K` 8-bit (`K8 == true`, `REG:80-88`) won `-3.7..-5.8 ms` on 522 trunk from `maskBias` + vote-before-pack `PEAKS`, while `flash90K` 16-bit (`K8 == false`, already pinned at `REG:95-96`) regressed `+3.1..+4.0 ms` from scheduler pressure. Guarding with `if constexpr (K8)` preserves exact C49 SASS on 16-bit while capturing 100% of the 8-bit win.
+- **Re-Test Fusion Floors After Adding Prefetch (`AF3_TOUTGIN8_MIN`):**
+  - Once `toutGin90K` gained next-tile lookahead prefetch (`Commit 46`), lowering its 8-bit floor from `320` -> `80` tokens unlocked `-3.5 ms` trunk on `261 8-bit` while *improving* 4-seed `kras_g12c_sotorasib` ligand `HET pLDDT` (`58.06 -> 64.73`, `+6.68`) by avoiding BF16 global round-trips between `toutg` and `gin`!
+- **`prefetch.tensormap` Queue Saturation Rule:**
+  - Prefetching 7–10 tensor maps directly ahead of immediate weight TMA loads (`goutTrans90K`, `goutgGin90K`) regressed `522 16-bit` trunk by `+3.5 ms`, whereas prefetching fewer maps ahead of longer `barInit` + `PDL_WAIT` gaps (`tok90`, `atomFfn`, `tin90`, `tc8`/`tout90`) won cleanly.

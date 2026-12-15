@@ -2469,7 +2469,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
               lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))
             R = n;
         }
-        if (R == (size_t)n && (!k8 || (q8 && (toutGinMode >= 2 || n >= 320)))) {
+        // (8-bit from any size: the 320-token floor predates toutGin90K's next-tile prefetch - since, fused wins at 128-261 tokens
+        // on a GH200, -2.0 to -5.6 ms of trunk; never under the fused triangle path's own 80. AF3_TOUTGIN8_MIN=320: the old floor)
+        static const int tg8Min = getenv("AF3_TOUTGIN8_MIN") ? atoi(getenv("AF3_TOUTGIN8_MIN")) : 0;
+        if (R == (size_t)n && (!k8 || (q8 && (toutGinMode >= 2 || n >= std::max(tg8Min, FUSED_WIDE_MIN_TOKENS))))) {
           const int stride = (n + 7) / 8 * 8;
           const std::string gPre = pre + ".pairAttention1";
           const std::string qkvg = qkvgWeight(gPre, C, Wd, true);

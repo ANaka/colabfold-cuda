@@ -508,3 +508,30 @@ All changes are bit-exact vs 43e47eaf (36/36 SHA-256 identical PDB outputs acros
 
 **Measured and dropped on H100 SXM:**
 - **tc8::contract544K<176> + trianglePlaneSize keeping 528 at 522 tokens (AF3_TC8_544_BN=176):** saved -4.7 ms on GH200 522 8-bit trunk, but same-binary SXM ABBA (`BN=192 vs 176`) regressed 522 8-bit by +12.7 ms (+13.7 ms trunk: 923.5 -> 937.2 ms). Profiling showed both `tin90K` (96.8 -> 113.5 ms) and `contract544K` (101.5 -> 116.3 ms) slowed when FP8 row stride dropped from 544 (32-byte aligned) to 528 (odd rows at +16 mod 32, straddling 32-byte sectors). Dropped; kept 544 plane.
+
+
+### 2026-12-15 Commit 50: 502.7 ms 8-bit (1.981x vs 28175e1d, min 500.1 ms) / 604.5 ms 16-bit (1.646x, min 600.5 ms); 522 tokens 1459.4 / 1704.8 ms (min 1454.5 / 1698.0 ms)
+
+All bit-exact changes match 7a2049cf identically under `AF3_TOUTGIN8_MIN=320` (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit; 0 new spills across all modified kernels). Lowering the 8-bit `toutGin90K` floor to 80 tokens uses the existing fused 8-bit path (previously active from 320 tokens) and was verified on 4 seeds (1..4) of 5CAJ A and kras_g12c_sotorasib (`5caj` ATOM pLDDT 95.35 -> 95.35; `kras` ATOM 63.71 -> 65.17; `kras` ligand HET pLDDT 58.06 -> 64.73, higher on all 4 seeds).
+
+- **toutGin90K in 8-bit from 80 tokens (pairtrack.cuh, AF3_TOUTGIN8_MIN=320 restores old floor):**
+  - Lowers the 8-bit `toutGin90K` floor from 320 tokens to `FUSED_WIDE_MIN_TOKENS` (80) now that `toutGin90K` has next-tile product prefetch (`AF3_TG_PF=1`).
+  - Isolated SXM 261 8-bit trunk gain: -3.1 ms (combined 261 8-bit trunk 229.0 -> 225.5 ms, -3.5 ms).
+- **flash90.cuh (FP8 K8-only one-shot resident bias tail mask + vote-before-pack PEAKS):**
+  - `MASK_BIAS = RB && K8`: masks keys `[tailLive, cMax)` in resident SMEM bias tail tiles once on each `bBar` arrival (both initial load and `SPLIT_TAIL` `cmb` reloads) using a compile-time `cMax` shift/mask loop (`uint16_t 0xFC00u` writes preserving live tail keys, consumer-only `barrier.cta.sync 3, R * 128`), eliminating per-row register masking in `attend` and `PIPE` `loadQK`.
+  - `PEAKS && K8`: votes on `x0` and `x1` separately against `__low2half2(threshold)` / `__high2half2(threshold)` before packing `both` in both non-`PIPE` and `PIPE` loops.
+  - Scoped to `K8 == true` (REG:80-88) because 16-bit `flash90K` (`K8 == false`) sits at the 96-register limit and slowed +2.1/+4.0 ms when modified.
+  - Combined 522 8-bit trunk gain: 924.9 -> 921.2 ms (-3.7 ms, min 1454.5 ms).
+- **tin90.cuh (tensormap prefetch):**
+  - Adds guarded `pfTmaps` on guaranteed-initialized tensor maps ahead of `barInit` (`STACK:0`).
+- **denoisegemm90.cuh, upswiglu90.cuh (merged TMA box dimensions):**
+  - Combines paired `64x128` weight TMA loads into one `64x256` (`32 KiB`) box in `f16Tile256ZeroYK` (784 -> 712 SASS), `f16Tile256WsPersistK` (736 -> 712 SASS), `upSwigluF16_2Wg256K`, and `upSwigluF16_2Wg256WsPersistK`, and combines paired `64x64` TMA output stores into one `64x128` box at `BM=128` in `fp8CtPhase`, `fp8Ct2WgK`, and `f16CtPhase`. Removes unused `packUpW8K` mode-1 branch.
+- **9-warm-fold ABBA delta vs 7a2049cf:**
+  - 261 8-bit:  505.7 -> 502.7 ms (-3.0 ms, min 500.1 ms; trunk 229.0 -> 225.5 ms, diff 259.4 -> 259.1 ms)
+  - 261 16-bit: 602.3 -> 604.5 ms (+2.2 ms, min 600.5 ms; trunk 275.8 -> 275.4 ms, diff 311.2 -> 312.1 ms)
+  - 522 8-bit:  1463.1 -> 1459.4 ms (-3.7 ms, min 1454.5 ms; trunk 924.9 -> 921.2 ms, diff 488.2 -> 488.8 ms)
+  - 522 16-bit: 1702.9 -> 1704.8 ms (+1.9 ms, min 1698.0 ms; trunk 1083.1 -> 1084.8 ms, diff 564.6 -> 565.6 ms)
+
+**Measured and dropped on H100 SXM:**
+- **prefetch.tensormap in gout90.cuh, goutggin90.cuh, gin90.cuh:** issuing 7-10 `prefetch.tensormap` hints directly ahead of immediate weight TMA loads in `goutTrans90K` and `goutgGin90K` regressed 522 16-bit trunk by +3.5 ms across two 9-fold runs. Reverted.
+- **flash90.cuh maskBias / vote-before-pack PEAKS on 16-bit (`K8 == false`):** variable division in `maskBias` added an 8-byte stack frame on 16-bit `MIXED` kernels (+2.1/+5.5 ms), and even spill-free zero-division `maskBias` + vote-before-pack regressed 16-bit `flash90K` by +3.1/+4.0 ms at the 96-register ceiling. Scoped strictly to `K8 == true`.

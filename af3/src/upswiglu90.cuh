@@ -1051,8 +1051,7 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
     for (int s = 0; s < ST; ++s) {
       if (s < nch) {
         mbar_expect(full + s, SB);
-        tma_load_2d(sB + s * BB,          &p.tmW, full + s, s * BK, n0);
-        tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, s * BK, n0 + 128);
+        tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
       }
     }
   }
@@ -1090,9 +1089,8 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
       __syncthreads();
       if (tid == 0) {
         mbar_expect(full + prev, SB);
-        tma_load_2d(sA + prev * AB,          &p.tmX, full + prev, nxtCh * BK, m0);
-        tma_load_2d(sB + prev * BB,          &p.tmW, full + prev, nxtCh * BK, n0);
-        tma_load_2d(sB + prev * BB + BB / 2, &p.tmW, full + prev, nxtCh * BK, n0 + 128);
+        tma_load_2d(sA + prev * AB, &p.tmX, full + prev, nxtCh * BK, m0);
+        tma_load_2d(sB + prev * BB, &p.tmW, full + prev, nxtCh * BK, n0);
       }
     }
   };
@@ -1197,8 +1195,7 @@ upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
           for (int s = 0; s < ST; ++s) {
             if (s < nch) {
               mbar_expect(full + s, SB);
-              tma_load_2d(sB + s * BB,          &p.tmW, full + s, s * BK, n0);
-              tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, s * BK, n0 + 128);
+              tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
             }
           }
           PDL_WAIT();
@@ -1212,9 +1209,8 @@ upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
             const int s = u % ST;
             mbar_wait(empty + s, ((u / ST) - 1) & 1);
             mbar_expect(full + s, SB);
-            tma_load_2d(sA + s * AB,          &p.tmX, full + s, ch * BK, m0);
-            tma_load_2d(sB + s * BB,          &p.tmW, full + s, ch * BK, n0);
-            tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, ch * BK, n0 + 128);
+            tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0);
+            tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
           }
         } else {
 #pragma unroll 1
@@ -1222,9 +1218,8 @@ upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
             const int s = u % ST;
             if (u >= ST) mbar_wait(empty + s, ((u / ST) - 1) & 1);
             mbar_expect(full + s, SB);
-            tma_load_2d(sA + s * AB,          &p.tmX, full + s, ch * BK, m0);
-            tma_load_2d(sB + s * BB,          &p.tmW, full + s, ch * BK, n0);
-            tma_load_2d(sB + s * BB + BB / 2, &p.tmW, full + s, ch * BK, n0 + 128);
+            tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0);
+            tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
           }
         }
       }
@@ -1365,7 +1360,7 @@ __global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, i
 }
 
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 64-row blocks ([32 gate, 32 val])
-// permMode: 0=standard, 1=PERM32, 2=PERM64 (128-row [32g0,32v0,32g1,32v1] -> 16*q + 8*gg + 2*j + b for 2x STG.E.128)
+// permMode: 0=standard, 2=PERM64 (128-row [32g0,32v0,32g1,32v1] -> 16*q + 8*gg + 2*j + b for 2x STG.E.128)
 __global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2, int permMode = 0) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
@@ -1380,9 +1375,7 @@ __global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst,
     col = isVal * Hd + t64 * 64 + 16 * q + 8 * gg + 2 * j + b;
   } else {
     const int t = row / (32 * parts), sub = row - t * (32 * parts);
-    const int r32 = sub & 31;
-    const int p32 = (permMode == 1) ? (((r32 & 6) << 2) | ((r32 >> 3) << 1) | (r32 & 1)) : r32;
-    col = (sub >> 5) * Hd + t * 32 + p32;
+    col = (sub >> 5) * Hd + t * 32 + (sub & 31);
   }
   const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (parts * Hd) + col]) * sc);
   dst[e] = *reinterpret_cast<const uint8_t*>(&v);
@@ -1604,7 +1597,7 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   PParams p{};
   makeMap2D128F16(&p.tmX, x, T, K, BM, BK);
-  makeMap2D128F16(&p.tmW, w, 2 * Hd, K, 128, BK);
+  makeMap2D128F16(&p.tmW, w, 2 * Hd, K, BN, BK);
   p.out8 = reinterpret_cast<uint8_t*>(out);
   static const int fast16 = !(getenv("AF3_UPSW_F16X2") && !atoi(getenv("AF3_UPSW_F16X2")));
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f; p.fast16 = fast16;

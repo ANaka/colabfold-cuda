@@ -536,6 +536,29 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
                                   : (uint32_t)((paired ? wg % 2 : wg % RR) * KV_ROW);
   auto runConsumer = [&](auto shortTag) {
   constexpr bool shortQuery = decltype(shortTag)::value;
+  constexpr bool MASK_BIAS = RB && K8;
+  auto maskBias = [&] {
+    if constexpr (MASK_BIAS) {
+      constexpr int cMax = SHORT_K ? TAIL_K : BK;
+      const int tailLive = n - (tiles - 1) * BK;
+      if (tailLive < cMax) {
+        const int nTq = SPLIT_TAIL ? TQ : queryTiles;
+#pragma unroll 1
+        for (int tq = 0; tq < nTq; ++tq) {
+          uint8_t* bt = smem + biasOffset + (tq * tiles + (tiles - 1)) * BIAS_B;
+#pragma unroll 1
+          for (int idx = tid; idx < BQ * cMax; idx += R * 128) {
+            const int r = idx / cMax, c = idx - r * cMax;
+            if (c >= tailLive) {
+              const int sw = ((c >> 3) ^ (r & 7)) << 4;
+              *reinterpret_cast<uint16_t*>(bt + r * 128 + sw + (c & 7) * 2) = 0xFC00u;
+            }
+          }
+        }
+        asm volatile("barrier.cta.sync 3, %0;\n" :: "n"(R * 128) : "memory");
+      }
+    }
+  };
   uint32_t u = 0, k = 0, bPhase = 0;
   int curCmb = -1;
   bool biasIn = false;
@@ -544,9 +567,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
     int qt, row0, h, cmb;
     if (!itemAt(k, qt, row0, h, cmb)) break;
     if constexpr (RB && SPLIT_TAIL) {
-      if (cmb != curCmb) { barWait(bBar, bPhase & 1u); curCmb = cmb; ++bPhase; }
+      if (cmb != curCmb) { barWait(bBar, bPhase & 1u); maskBias(); curCmb = cmb; ++bPhase; }
     } else if constexpr (RB) {
-      if (!biasIn) { barWait(bBar, 0); biasIn = true; }
+      if (!biasIn) { barWait(bBar, 0); maskBias(); biasIn = true; }
     }
     const int q0 = (qt * TQ + wq) * BQ;
     const bool live = row0 + wr < p.rows;
@@ -666,12 +689,14 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
           ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
           S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
         }
-        if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
+        if constexpr (!MASK_BIAS) {
+          if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
 #pragma unroll
-          for (int nb = 0; nb < N / 8; ++nb) {
-            const int jg = t * BK + nb * 8 + tig * 2;
-            if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
-            if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+            for (int nb = 0; nb < N / 8; ++nb) {
+              const int jg = t * BK + nb * 8 + tig * 2;
+              if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
+              if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+            }
           }
         }
       }
@@ -720,21 +745,40 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
       if constexpr (PEAKS) {
-        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-        if (t == 0 || __any_sync(~0u, __hgt2_mask(both, threshold))) {
-          both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-          both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-          both = __hmax2(both, peaks);
-          const float2 nf = __half22float2(both);
-          if (t > 0) {
-            const float2 of = __half22float2(peaks);
-            const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
+        if constexpr (K8) {
+          if (t == 0 || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
+            __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+            both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+            both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+            both = __hmax2(both, peaks);
+            const float2 nf = __half22float2(both);
+            if (t > 0) {
+              const float2 of = __half22float2(peaks);
+              const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
 #pragma unroll
-            for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
-            l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+              for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
+              l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+            }
+            threshold = __halves2half2(__float2half_rd(nf.x + 8.f), __float2half_rd(nf.y + 8.f));
+            peaks = both;
           }
-          threshold = __halves2half2(__float2half_rd(nf.x + 8.f), __float2half_rd(nf.y + 8.f));
-          peaks = both;
+        } else {
+          __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+          if (t == 0 || __any_sync(~0u, __hgt2_mask(both, threshold))) {
+            both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+            both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+            both = __hmax2(both, peaks);
+            const float2 nf = __half22float2(both);
+            if (t > 0) {
+              const float2 of = __half22float2(peaks);
+              const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
+#pragma unroll
+              for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
+              l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+            }
+            threshold = __halves2half2(__float2half_rd(nf.x + 8.f), __float2half_rd(nf.y + 8.f));
+            peaks = both;
+          }
         }
       } else {
         bool fullStep = true;
@@ -826,7 +870,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
           ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
           S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
         }
-        if constexpr (N < BK) {
+        // Resident bias tail tile is pre-masked once in SMEM on bBar arrival (maskBias) when MASK_BIAS is true.
+        if constexpr (!MASK_BIAS && N < BK) {
 #pragma unroll
           for (int nb = 0; nb < N / 8; ++nb) {
             const int jg = t * BK + nb * 8 + tig * 2;
@@ -870,21 +915,40 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
 #pragma unroll
         for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
         if constexpr (PEAKS) {
-          __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-          if (t == 0 || __any_sync(~0u, __hgt2_mask(both, threshold))) {
-            both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-            both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-            both = __hmax2(both, peaks);
-            const float2 nf = __half22float2(both);
-            if (t > 0) {
-              const float2 of = __half22float2(peaks);
-              const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
+          if constexpr (K8) {
+            if (t == 0 || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
+              __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+              both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+              both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+              both = __hmax2(both, peaks);
+              const float2 nf = __half22float2(both);
+              if (t > 0) {
+                const float2 of = __half22float2(peaks);
+                const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
 #pragma unroll
-              for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
-              l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+                for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
+                l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+              }
+              threshold = __halves2half2(__float2half_rd(nf.x + 8.f), __float2half_rd(nf.y + 8.f));
+              peaks = both;
             }
-            threshold = __halves2half2(__float2half_rd(nf.x + 8.f), __float2half_rd(nf.y + 8.f));
-            peaks = both;
+          } else {
+            __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+            if (t == 0 || __any_sync(~0u, __hgt2_mask(both, threshold))) {
+              both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+              both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+              both = __hmax2(both, peaks);
+              const float2 nf = __half22float2(both);
+              if (t > 0) {
+                const float2 of = __half22float2(peaks);
+                const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
+#pragma unroll
+                for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
+                l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+              }
+              threshold = __halves2half2(__float2half_rd(nf.x + 8.f), __float2half_rd(nf.y + 8.f));
+              peaks = both;
+            }
           }
         } else {
           bool fullStep = true;
