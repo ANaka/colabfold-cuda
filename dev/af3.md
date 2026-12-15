@@ -3757,3 +3757,19 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2334.0 -> 2322.1 (-11.9 ms, tr -13.3, 1.67x)` | `--no-fp8`: `3106.2 -> 3104.8 (-1.3 ms, tr -3.7, 1.25x)`
   - **RF3 261 (`50s`)**: `492.5 -> 489.5 (-3.0 ms, 2.25x)` | `--no-fp8`: `584.9 -> 584.1 (-0.8 ms, tr -1.1, 1.88x)`
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites; `ZERO C7512/C7520`.
+
+### Commit X45 (`neon-opt-h100`): Full Hopper `C=320/448` Wide-Pair Stack for Mol-1 + Zero-Output-Weight Skip (`0ee8c13f`)
+- **Changes (`ZERO C7512/C7520`, `STACK:0` on `tinw90RK`, `toutW90Fp8K`, `toutW90F16K`, `lnPairE4K`)**:
+  - `af3/src/glu90.cuh`: extended `lnPairE4K<320/448>` (64-ch slabs), `use8`, and `p.kc = (C + 127) / 128` (TMA OOB zero-fill `[C, p.kc*128)`) to Mol-1 widths.
+  - `af3/src/toutw90.cuh` + `af3/src/fused256.cuh`: extended `toutW90Fp8K<320/448>` (`NSL8 = NBLK = (C+127)/128`, trailing 64-col `fullBlk` guard, `scA = 1.f` for `C=320/448` to avoid clipping Mol-1 `center_norm` activations past 28 at `16x` — recovers 4-seed mean pLDDT `91.26` vs `91.27`!) and exact FP16 `toutW90F16K<320/448>`.
+  - `af3/src/ginw90.cuh`: extended `ginw90K<320/448, K8Q8>` (`CP = (C+127)&~127`, `Q_NB = CP/128`, 64-ch slab Phase A LN + `[C, CP)` zero-fill, `packTransposeE4K` padded to `CP`, `epilogue8` into `[C,2C)`/`[3C,4C)`/`[7C,8C)` byte gaps, `epilogue16` col guard) — unlocks Hopper `ginw90K` + FP8 `flash90::runGated8<32>` + FP8 `fp8GemmTN` output projection on Mol-1.
+  - `af3/src/tinw90.cuh` + `af3/src/triingemm.cuh`: extended `Lay<C>`/`LayR<C>` (`KC = (C+127)/128`, `CP = KC*128`), `slabs`, `issue*`, and `t2` stores (`c0 + j*8 < C`) to `C=320/448`; enabled `E8` in `lnPlaneK` non-`K%4` branch and `C=320` in `triInGemm` when `tinw90::enabled()`.
+  - `af3/src/common.cuh` + `af3/src/af3.cu` + `af3/src/pairtrack.cuh` + `af3/src/trunk.cuh`: ported A100 `0ee8c13f` bit-exact zero-output-weight module skip (skips 77 dead single-track modules + confidence head in Mol-1, plus Protenix-2/OpenDDE/Helico).
+- **Warm `--serve` vs X44 (`11p 5s`)**:
+  - **Mol-1 261**: `3002.4 -> 2177.6 ms (1.379x, -824.8 ms, tr 2529.6->1758.4, cf 105.7->46.6, pLDDT 92.49->92.06)` | `--no-fp8`: `3143.2 -> 2994.0 ms (1.050x, -149.2 ms, pLDDT 92.29->92.31)`
+  - **Mol-1 522**: `10305.6 -> 7203.1 ms (1.431x, -3102.5 ms, tr 9137.8->6286.2, cf 419.4->170.1, pLDDT 88.98->88.88)` | `--no-fp8`: `10751.7 -> 10202.6 ms (1.054x, -549.1 ms, pLDDT 89.06->89.02)`
+  - **Mol-1 783**: `22420.0 -> 14825.3 ms (1.512x, -7594.8 ms, tr 20142.0->13143.7, cf 1013.6->407.0, pLDDT 90.09->89.40)` | `--no-fp8`: `23165.8 -> 21772.8 ms (1.064x, -1393.0 ms, pLDDT 90.19->90.14)`
+  - **OpenDDE 261**: `2340.1 -> 2296.6 ms (-43.5 ms, 1.70x vs main)` | `--no-fp8`: `3128.1 -> 3088.4 ms (-39.7 ms, 1.27x vs main)` (exact pLDDT/pTM)
+  - **Protenix-2 261**: `1349.4 -> 1321.6 ms (-27.8 ms)` | `--no-fp8`: `1783.2 -> 1749.6 ms (-33.6 ms)` (exact pLDDT/pTM)
+  - **AF3 261**: `683.7 -> 682.8 ms (-0.9 ms, 1.99x vs main)` | `--no-fp8`: `837.0 -> 835.3 ms (-1.7 ms, 1.61x vs main)` (exact pLDDT/pTM)
+- **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites (Mol-1 & AF3); `ZERO C7512/C7520`.

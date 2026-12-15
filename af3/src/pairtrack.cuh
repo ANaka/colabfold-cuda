@@ -1244,6 +1244,7 @@ inline bool triangle256Dual(float* pair, const float* mask, int n, int np8,
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {
+  if (isDeadTriangle(pre)) return;
   if (MASK_ALL_ONES) mask = nullptr;     // every token real: the mask multiplies by one - skipped, in both paths
   size_t pairs = (size_t)n * n;
   // the hidden width H: the projection's 2H columns over two - C in every model but one, Protenix v1's (Helico's) template
@@ -1570,6 +1571,7 @@ template <class T>
 // decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
 // for a call site that always takes its rows in chunks
 void transition(float* x, size_t rows, int C, int factor, const std::string& pre, T* xnGiven = nullptr, size_t rowsMost = 0) {
+  if (isDeadTransition(pre)) return;
   const bool neverWhole = rowsMost == NEVER_WHOLE;
   if (neverWhole) rowsMost = rows;
   // the width is the weight's (OpenDDE's refiner is factor 2 where its trunk is 4)
@@ -2120,6 +2122,7 @@ inline LF_TLS GridJoinState GRID_JOIN;
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias) {
+  if (isDeadGridAttention(pre)) return;
   size_t pairs = (size_t)n * n; int Wd = heads * D;
   if constexpr (std::is_same_v<T, half>) {
     // three fused kernels (fusedtriangle.cuh): LN + the bias projection (head-major), then per
@@ -2615,6 +2618,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                     !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
     const size_t pairs = (size_t)n * n;
     if (toutTin16On && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
+        !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
         C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
         !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
       const std::string inPre = pre + ".triangleMultiplicationIncoming";
@@ -2634,6 +2638,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
     static const bool toutTin8On = !(getenv("AF3_TOUT_TIN8") && !atoi(getenv("AF3_TOUT_TIN8")));
     if (toutTin8On && hopperKernels() && PAIR16 && bf16Tensor() && fp8TriHopper() && !hasW("trunk.embedder.helicoContact") &&
+        !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
         C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
         !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
       const std::string inPre = pre + ".triangleMultiplicationIncoming";
@@ -2652,6 +2657,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     static const bool toutGinOn = !(getenv("AF3_TOUT_GIN") && !atoi(getenv("AF3_TOUT_GIN")));
     const size_t pairs = (size_t)n * n;
     if (toutGinOn && hopperKernels() && PAIR16 && C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO &&
+        !isDeadTriangle(pre + ".triangleMultiplicationIncoming") && !isDeadGridAttention(pre + ".pairAttention1") &&
         !RESIDUAL_UNTRANSPOSED && !releaseBetween && !TIGHT_STACK && !shortPair(pairs, C) && gridFusedFits() &&
         MASK_ALL_ONES && n >= h90TriMin() && n >= h90Min() && M.has(pre + ".pairAttention1.heads")) {
       const int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
@@ -2705,7 +2711,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
     if constexpr (std::is_same_v<T, half>) {
       const std::string colPre = pre + ".pairAttention2";
-      if (!mg::splitting(pair) && PAIR16 && C == 128 && heads == 4 && D == 32 && !RESIDUAL_INTO && MASK_ALL_ONES &&
+      if (!isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
+          !mg::splitting(pair) && PAIR16 && C == 128 && heads == 4 && D == 32 && !RESIDUAL_INTO && MASK_ALL_ONES &&
           !hasW(colPre + ".gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias")) {
         std::string colQkvg = qkvgWeight(colPre, C, heads * D, true);
         std::string colWb = paddedColumns(colPre + ".pairBiasProjection", C, heads, 16);
@@ -2724,7 +2731,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     gout90::FUSE_GIN.want = false;
     if constexpr (std::is_same_v<T, half>) {
       const std::string trP = pre + ".pairTransition";
-      if (!mg::splitting(pair) && PAIR16 && C == 128 && !RESIDUAL_INTO && hasW(trP + ".transition1") &&
+      if (!isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) &&
+          !mg::splitting(pair) && PAIR16 && C == 128 && !RESIDUAL_INTO && hasW(trP + ".transition1") &&
           lenW(trP + ".transition1") == (size_t)2 * 128 * 512) {
         gout90::FUSE_TRANS = { true, false, false, 0, W(trP + ".inputLayerNormScale"), W(trP + ".inputLayerNormOffset"),
                                nullptr, nullptr, Wh(trP + ".transition1"), Wh(trP + ".transition2") };

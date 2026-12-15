@@ -12,11 +12,13 @@
 namespace tinw90 {
 constexpr int R = 2, ST = 2, NTHR = R * 128;      // two warpgroups a block, each its own two-stage ring: one in its products while the other stores
 template <int C> struct Lay {
-  static constexpr int STG = C * 64, W_B = C * 128, OUT_B = 2 * 32 * 64 * 2;          // a stage, the weight tile, a warpgroup's a and b staging
+  static constexpr int KC = (C + 127) / 128, CP = KC * 128;
+  static constexpr int STG = CP * 64, W_B = CP * 128, OUT_B = 2 * 32 * 64 * 2;          // a stage, the weight tile, a warpgroup's a and b staging
   static constexpr int W_O = R * ST * STG, OUT_O = W_O + W_B, BAR_O = OUT_O + R * OUT_B, SMEM = BAR_O + 128 + 1024;
-  static constexpr int NAB = C / 32, NT = NAB + C / 128;
+  static constexpr int NAB = C / 32, NT = NAB + KC;
 };
-static_assert(Lay<512>::SMEM <= 232448 && Lay<384>::SMEM <= 232448, "tinw90 shared memory");
+static_assert(Lay<320>::SMEM <= 232448 && Lay<384>::SMEM <= 232448 &&
+              Lay<448>::SMEM <= 232448 && Lay<512>::SMEM <= 232448, "tinw90 shared memory");
 
 struct Params {
   CUtensorMap mx;            // X e4m3 [ppAlloc][C]: dims {C, ppAlloc, 1}, box {128, 64, 1}, 128B swizzle
@@ -71,7 +73,7 @@ template <bool FIRST, int... Ks> __device__ __forceinline__ void slab(float (&ac
   }(), ...);
 }
 template <int C, int S> __device__ __forceinline__ void slabs(float (&acc)[64], uint32_t aU, uint32_t wU) {
-  if constexpr (S < C / 128) {
+  if constexpr (S < (C + 127) / 128) {
     const uint64_t da = tr90::desc(aU + S * 8192), db = tr90::desc(wU + S * 16384);
     slab<S == 0, 0, 1, 2, 3>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
     slabs<C, S + 1>(acc, aU, wU);
@@ -109,12 +111,12 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
     const int st = it % ST;
     barExpect(full + st, LY::STG);
 #pragma unroll
-    for (int s = 0; s < C / 128; ++s) tma3(su(sS) + st * LY::STG + s * 8192, &p.mx, full + st, 128 * s, (grp + (it * R + wg) * G) * 64);
+    for (int s = 0; s < LY::KC; ++s) tma3(su(sS) + st * LY::STG + s * 8192, &p.mx, full + st, 128 * s, (grp + (it * R + wg) * G) * 64);
   };
   if (tid == 0) {
     barExpect(wBar, LY::W_B);
 #pragma unroll
-    for (int s = 0; s < C / 128; ++s) tma3(su(sW) + s * 16384, &p.mw, wBar, 128 * s, t * 128);
+    for (int s = 0; s < LY::KC; ++s) tma3(su(sW) + s * 16384, &p.mw, wBar, 128 * s, t * 128);
   }
   if (wt == 0) { for (int it = 0; it < ST && it < nIt; ++it) issue(it); }
   barWait(wBar, 0);
@@ -204,8 +206,10 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
       const size_t ra = rowOf(qa), rb = rowOf(qb);
 #pragma unroll
       for (int j = 0; j < 16; ++j) {
-        if (qa < p.pp) *reinterpret_cast<half2*>(p.t2 + ra * C + c0 + j * 8) = __floats2half2_rn(acc[4 * j] * inv, acc[4 * j + 1] * inv);
-        if (qb < p.pp) *reinterpret_cast<half2*>(p.t2 + rb * C + c0 + j * 8) = __floats2half2_rn(acc[4 * j + 2] * inv, acc[4 * j + 3] * inv);
+        if (c0 + j * 8 < C) {
+          if (qa < p.pp) *reinterpret_cast<half2*>(p.t2 + ra * C + c0 + j * 8) = __floats2half2_rn(acc[4 * j] * inv, acc[4 * j + 1] * inv);
+          if (qb < p.pp) *reinterpret_cast<half2*>(p.t2 + rb * C + c0 + j * 8) = __floats2half2_rn(acc[4 * j + 2] * inv, acc[4 * j + 3] * inv);
+        }
       }
     }
   }
@@ -220,11 +224,13 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
 // two warpgroups SHARE - the first uses a stage, then the second, which refills it - so one is in its products while the other
 // is in its epilogue. The plane is read once a call.
 template <int C> struct LayR {
-  static constexpr int W_B = C * 128, A_B = C * 64, OUT_B = 2 * 32 * 64 * 2;
+  static constexpr int KC = (C + 127) / 128, CP = KC * 128;
+  static constexpr int W_B = CP * 128, A_B = CP * 64, OUT_B = 2 * 32 * 64 * 2;
   static constexpr int A_O = 2 * W_B, OUT_O = A_O + 2 * A_B, BAR_O = OUT_O + 2 * OUT_B, SMEM = BAR_O + 128 + 1024;
-  static constexpr int NAB = C / 32, NT = NAB + C / 128;
+  static constexpr int NAB = C / 32, NT = NAB + KC;
 };
-static_assert(LayR<512>::SMEM <= 232448 && LayR<384>::SMEM <= 232448, "tinw90R shared memory");
+static_assert(LayR<320>::SMEM <= 232448 && LayR<384>::SMEM <= 232448 &&
+              LayR<448>::SMEM <= 232448 && LayR<512>::SMEM <= 232448, "tinw90R shared memory");
 
 struct PlaneParams : Params { CUtensorMap ma, mb; };
 #if LF_GIN90
@@ -429,12 +435,12 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
     const int st = w & 1, t = w % LY::NT;
     barExpect(wFull + st, LY::W_B);
 #pragma unroll
-    for (int s = 0; s < C / 128; ++s) tma3(su(smem) + st * LY::W_B + s * 16384, &p.mw, wFull + st, 128 * s, t * 128);
+    for (int s = 0; s < LY::KC; ++s) tma3(su(smem) + st * LY::W_B + s * 16384, &p.mw, wFull + st, 128 * s, t * 128);
   };
   auto issueA = [&](int it) {
     barExpect(aFull, LY::A_B);
 #pragma unroll
-    for (int s = 0; s < C / 128; ++s) tma3(su(sA) + s * 8192, &p.mx, aFull, 128 * s, (me + G * (2 * it + wg)) * 64);
+    for (int s = 0; s < LY::KC; ++s) tma3(su(sA) + s * 8192, &p.mx, aFull, 128 * s, (me + G * (2 * it + wg)) * 64);
   };
   if (tid == 0) { for (int w = 0; w < 2 && w < L; ++w) issueW(w); }
   if (wt == 0 && nItMe > 0) issueA(0);
@@ -524,8 +530,10 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
               reinterpret_cast<half2*>(&va)[i] = __floats2half2_rn(acc[u] * inv, acc[u+1] * inv);
               reinterpret_cast<half2*>(&vb)[i] = __floats2half2_rn(acc[u+2] * inv, acc[u+3] * inv);
             }
-            if (qa < p.pp) *reinterpret_cast<uint4*>(p.t2 + ra * C + c0 + j * 32) = va;
-            if (qb < p.pp) *reinterpret_cast<uint4*>(p.t2 + rb * C + c0 + j * 32) = vb;
+            if (c0 + j * 32 < C) {
+              if (qa < p.pp) *reinterpret_cast<uint4*>(p.t2 + ra * C + c0 + j * 32) = va;
+              if (qb < p.pp) *reinterpret_cast<uint4*>(p.t2 + rb * C + c0 + j * 32) = vb;
+            }
           }
         }
       } else if (!gateTile) {
@@ -604,8 +612,10 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
         const size_t ra = rowOf(qa), rb = rowOf(qb);
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-          if (qa < p.pp) *reinterpret_cast<half2*>(p.t2 + ra * C + c0 + j * 8) = __floats2half2_rn(acc[4 * j] * inv, acc[4 * j + 1] * inv);
-          if (qb < p.pp) *reinterpret_cast<half2*>(p.t2 + rb * C + c0 + j * 8) = __floats2half2_rn(acc[4 * j + 2] * inv, acc[4 * j + 3] * inv);
+          if (c0 + j * 8 < C) {
+            if (qa < p.pp) *reinterpret_cast<half2*>(p.t2 + ra * C + c0 + j * 8) = __floats2half2_rn(acc[4 * j] * inv, acc[4 * j + 1] * inv);
+            if (qb < p.pp) *reinterpret_cast<half2*>(p.t2 + rb * C + c0 + j * 8) = __floats2half2_rn(acc[4 * j + 2] * inv, acc[4 * j + 3] * inv);
+          }
         }
       }
     }
@@ -621,7 +631,7 @@ inline bool enabled() { static const bool on = fp8TriHopper() && !(getenv("AF3_T
 // the plane's buffer where the kernel will run ([rowTiles x 64][C] bytes, the rows past pp zero), else null
 template <int C>
 inline uint8_t* plane(size_t pp) {
-  if (!enabled() || (C != 384 && C != 512)) return nullptr;
+  if (!enabled() || (C != 320 && C != 384 && C != 448 && C != 512)) return nullptr;
   const size_t ppAlloc = (pp + 63) / 64 * 64;
   uint8_t* x8 = scratch<uint8_t>("tinw90.x8", ppAlloc * C);
   if (ppAlloc > pp) CK(cudaMemsetAsync(x8 + pp * C, 0, (ppAlloc - pp) * C, STREAM));
@@ -632,7 +642,7 @@ inline uint8_t* plane(size_t pp) {
 template <int C>
 inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const float* mask, void* a, void* b, half* t2,
                 int n, int np, size_t cs, bool tr, bool e8) {
-  if (!enabled() || (C != 384 && C != 512)) return false;
+  if (!enabled() || (C != 320 && C != 384 && C != 448 && C != 512)) return false;
   using LY = Lay<C>;
   const size_t pp = (size_t)np * np, rowTiles = (pp + 63) / 64, ppAlloc = rowTiles * 64;
   static LF_TLS std::map<std::string, std::pair<uint8_t*, unsigned*>> packed;   // (a derived weight: forgotten with the others)

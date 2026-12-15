@@ -167,7 +167,7 @@ template <int C>
 __global__ void __launch_bounds__(128, 2)
 toutW90Fp8K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int NSL = C / 64, NSL8 = C / 128, NBLK = C / 128, W_RING = 3;
+  constexpr int NSL = C / 64, NSL8 = (C + 127) / 128, NBLK = (C + 127) / 128, W_RING = 3;
   constexpr int A_BYTES = NSL * 8192, A8_BYTES = NSL8 * 8192;
   constexpr int PHASE_A = A_BYTES + 16384 + 2 * C * 4;
   constexpr int PHASE_C = A8_BYTES + W_RING * 16384 + 32768;
@@ -252,21 +252,26 @@ toutW90Fp8K(const __grid_constant__ Params p) {
 #pragma unroll
     for (int half2 = 0; half2 < 2; ++half2) {
       const int sl = sl8 * 2 + half2;
-      const uint32_t slabA = sA_u + (uint32_t)(sl * 8192);
+      if (sl < NSL) {
+        const uint32_t slabA = sA_u + (uint32_t)(sl * 8192);
 #pragma unroll
-      for (int ks = 0; ks < 4; ++ks) {
-        const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
-        uint32_t r0, r1, r2, r3;
-        ldsm_x4(r0, r1, r2, r3, slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4));
-        const int k0 = sl * 64 + ks * 16 + 2 * q;
-        const float2 g0 = *reinterpret_cast<const float2*>(sG + k0), c0 = *reinterpret_cast<const float2*>(sB + k0);
-        const float2 g1 = *reinterpret_cast<const float2*>(sG + k0 + 8), c1 = *reinterpret_cast<const float2*>(sB + k0 + 8);
-        uint16_t a0 = packE8x2(fmaf((bflo(r0) - mA) * rA, g0.x, c0.x * scA), fmaf((bfhi(r0) - mA) * rA, g0.y, c0.y * scA));
-        uint16_t a1 = packE8x2(fmaf((bflo(r2) - mA) * rA, g1.x, c1.x * scA), fmaf((bfhi(r2) - mA) * rA, g1.y, c1.y * scA));
-        uint16_t b0 = packE8x2(fmaf((bflo(r1) - mB) * rB, g0.x, c0.x * scA), fmaf((bfhi(r1) - mB) * rB, g0.y, c0.y * scA));
-        uint16_t b1 = packE8x2(fmaf((bflo(r3) - mB) * rB, g1.x, c1.x * scA), fmaf((bfhi(r3) - mB) * rB, g1.y, c1.y * scA));
-        e0[ks] = (uint32_t)a0 | ((uint32_t)a1 << 16);
-        e1[ks] = (uint32_t)b0 | ((uint32_t)b1 << 16);
+        for (int ks = 0; ks < 4; ++ks) {
+          const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
+          uint32_t r0, r1, r2, r3;
+          ldsm_x4(r0, r1, r2, r3, slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4));
+          const int k0 = sl * 64 + ks * 16 + 2 * q;
+          const float2 g0 = *reinterpret_cast<const float2*>(sG + k0), c0 = *reinterpret_cast<const float2*>(sB + k0);
+          const float2 g1 = *reinterpret_cast<const float2*>(sG + k0 + 8), c1 = *reinterpret_cast<const float2*>(sB + k0 + 8);
+          uint16_t a0 = packE8x2(fmaf((bflo(r0) - mA) * rA, g0.x, c0.x * scA), fmaf((bfhi(r0) - mA) * rA, g0.y, c0.y * scA));
+          uint16_t a1 = packE8x2(fmaf((bflo(r2) - mA) * rA, g1.x, c1.x * scA), fmaf((bfhi(r2) - mA) * rA, g1.y, c1.y * scA));
+          uint16_t b0 = packE8x2(fmaf((bflo(r1) - mB) * rB, g0.x, c0.x * scA), fmaf((bfhi(r1) - mB) * rB, g0.y, c0.y * scA));
+          uint16_t b1 = packE8x2(fmaf((bflo(r3) - mB) * rB, g1.x, c1.x * scA), fmaf((bfhi(r3) - mB) * rB, g1.y, c1.y * scA));
+          e0[ks] = (uint32_t)a0 | ((uint32_t)a1 << 16);
+          e1[ks] = (uint32_t)b0 | ((uint32_t)b1 << 16);
+        }
+      } else {
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) { e0[ks] = 0u; e1[ks] = 0u; }
       }
       if (sl8 == 0 && half2 == 0) { __syncthreads(); }
       uint8_t* dst = sA + sl8 * 8192;
@@ -296,13 +301,14 @@ toutW90Fp8K(const __grid_constant__ Params p) {
     }
   }
   for (int nb = 0; nb < NBLK; ++nb) {
+    const bool fullBlk = (nb * 128 + 64 < C);
     if (tid == 0) {
       if (nb > 0) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
-      mbar_expect(bTP, 32768);
+      mbar_expect(bTP, fullBlk ? 32768u : 16384u);
       tma_load_3d(sT2,        &p.mt2, bTP, nb * 128,      myJ0, myI);
-      tma_load_3d(sT2 + 8192, &p.mt2, bTP, nb * 128 + 64, myJ0, myI);
+      if (fullBlk) { tma_load_3d(sT2 + 8192, &p.mt2, bTP, nb * 128 + 64, myJ0, myI); }
       tma_load_3d(sP,         &p.mp,  bTP, nb * 128,      myJ0, myI);
-      tma_load_3d(sP + 8192,  &p.mp,  bTP, nb * 128 + 64, myJ0, myI);
+      if (fullBlk) { tma_load_3d(sP + 8192,  &p.mp,  bTP, nb * 128 + 64, myJ0, myI); }
     }
     float acc[64];
     {
@@ -341,6 +347,7 @@ toutW90Fp8K(const __grid_constant__ Params p) {
     mbar_wait(bTP, nb & 1);
 #pragma unroll
     for (int c8 = 0; c8 < 16; ++c8) {
+      if (!fullBlk && c8 >= 8) break;
       const uint32_t off = (uint32_t)(c8 >> 3) * 8192u + swz128(rl, (uint32_t)((c8 & 7) * 16)) + 4u * q;
       const float2 ga = __half22float2(*reinterpret_cast<const __half2*>(sT2 + off));
       const float2 gb = __half22float2(*reinterpret_cast<const __half2*>(sT2 + off + 1024));
@@ -354,7 +361,7 @@ toutW90Fp8K(const __grid_constant__ Params p) {
     __syncthreads();
     if (tid == 0) {
       tma_store_3d(&p.mp, sP,        nb * 128,      myJ0, myI);
-      tma_store_3d(&p.mp, sP + 8192, nb * 128 + 64, myJ0, myI);
+      if (fullBlk) { tma_store_3d(&p.mp, sP + 8192, nb * 128 + 64, myJ0, myI); }
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
   }
@@ -369,7 +376,7 @@ template <int C>
 __global__ void __launch_bounds__(128, 2)
 toutW90F16K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int NSL = C / 64, NBLK = C / 128, W_RING = 2;
+  constexpr int NSL = C / 64, NBLK = (C + 127) / 128, W_RING = 2;
   constexpr int A_BYTES = NSL * 8192, W_STG = 16384;
   constexpr int PHASE_A = 16384 + 2 * C * 4;
   constexpr int PHASE_C = W_RING * W_STG + 16384;
@@ -515,6 +522,7 @@ toutW90F16K(const __grid_constant__ Params p) {
     }
 #pragma unroll
     for (int sub = 0; sub < 2; ++sub) {
+      if (nb * 128 + sub * 64 >= C) break;
       if (sub > 0 && tid == 0) {
         asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         mbar_expect(bTP, 16384);
@@ -568,7 +576,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
     if (const char* e = getenv("AF3_TOUTW90")) return atoi(e);
     return fp8TriHopper() ? 1 : 2;
   }();
-  if (!mode || !pair16 || (C != 384 && C != 512) || L < h90TriMin() || (Lp % 8)) return false;
+  if (!mode || !pair16 || (C != 320 && C != 384 && C != 448 && C != 512) || L < h90TriMin() || (Lp % 8)) return false;
 
   const uint64_t plane = (uint64_t)Lp * (uint64_t)Lp;
   Params p{};
@@ -598,7 +606,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
 
   static const float scA = [] {
     if (const char* e = getenv("AF3_TOUTW90_SC")) return (float)atof(e);
-    return 16.f;
+    return (C == 320 || C == 448) ? 1.f : 16.f;  // Mol-1 center_norm activations exceed 28 (448/16); 1x avoids E4M3 clipping
   }();
   static LF_TLS std::map<const half*, std::pair<uint8_t*, unsigned*>> packed;
   static LF_TLS bool hooked = false;
@@ -622,7 +630,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
   p.mxBits = w8.second;
   p.scA = scA;
   constexpr int phaseA = (C / 64) * 8192 + 16384 + 2 * C * 4;
-  constexpr int phaseC = (C / 128) * 8192 + 3 * 16384 + 32768;
+  constexpr int phaseC = ((C + 127) / 128) * 8192 + 3 * 16384 + 32768;
   constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((toutW90Fp8K<C>), (size_t)sm, "toutw90::toutW90Fp8K"); attr = true; }

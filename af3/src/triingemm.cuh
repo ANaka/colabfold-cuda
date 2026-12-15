@@ -102,7 +102,15 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
   for (int o = 16; o; o >>= 1) qd += __shfl_xor_sync(~0u, qd, o);
   float inv = rsqrtf(qd / C + 1e-5f);
 #pragma unroll
-  for (int k = 0; k < K; ++k) out[q * C + lane + 32 * k] = __float2half((v[k] - mean) * inv * sc[lane + 32 * k] + of[lane + 32 * k]);
+  for (int k = 0; k < K; ++k) {
+    const float y = (v[k] - mean) * inv * sc[lane + 32 * k] + of[lane + 32 * k];
+    if constexpr (E8) {
+      const __nv_fp8_e4m3 q8(y * 16.f);
+      reinterpret_cast<uint8_t*>(out)[q * C + lane + 32 * k] = *reinterpret_cast<const uint8_t*>(&q8);
+    } else {
+      out[q * C + lane + 32 * k] = __float2half(y);
+    }
+  }
 }
 
 // shared layouts: the A stage [128 rows][32 k] halves, 64-byte rows, chunk ^ ((row >> 1) & 3); the B stage
@@ -357,7 +365,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   // TA = __nv_fp8_e4m3 writes 1-byte e4m3 operands with 16-byte uint4 stores and tr = !outgoing so C = 384/512 take
   // fp8GemmTN: 12.3 ms vs 21.9 ms/pass on OpenDDE and 12.7 ms vs 21.8 ms/pass on IntelliFold-2 on RTX PRO 6000)
   constexpr size_t smem = triInGemmSmem();
-  if (C < 384 || !fitsSmem(smem)) return false;
+  if ((C < 384 && !(C == 320 && tinw90::enabled())) || !fitsSmem(smem)) return false;
   if constexpr (C == 384 && std::is_same_v<TA, __nv_bfloat16>) {
     static const bool h100 = [] {
       if (!hopperKernels()) return false;
@@ -378,7 +386,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   half* X = scratch<half>("tri.lnplane", pp * C);
   dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
   if (tr) {
-    if constexpr (C == 384 || C == 512) {
+    if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
       if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
         WITH_PAIR_T(lnPlaneK<C, PT, true, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
         tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1);
@@ -390,7 +398,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
     if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
     triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
   } else {
-    if constexpr (C == 384 || C == 512) {
+    if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
       if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
         WITH_PAIR_T(lnPlaneK<C, PT, false, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
         tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1);

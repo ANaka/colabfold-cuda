@@ -395,6 +395,13 @@ __global__ void lnPairE4K(const __nv_bfloat16* __restrict__ x, const float* __re
     v[0] = bflo(x0.x); v[1] = bfhi(x0.x); v[2] = bflo(x0.y); v[3] = bfhi(x0.y);
     v[4] = bflo(x1.x); v[5] = bfhi(x1.x); v[6] = bflo(x1.y); v[7] = bfhi(x1.y);
     v[8] = bflo(x2.x); v[9] = bfhi(x2.x); v[10] = bflo(x2.y); v[11] = bfhi(x2.y);
+  } else if constexpr (C == 320 || C == 448) {
+    constexpr int NSL64 = C / 64;
+#pragma unroll
+    for (int sl = 0; sl < NSL64; ++sl) {
+      const uint32_t u = __ldg(reinterpret_cast<const uint32_t*>(rp + sl * 64 + (l << 1)));
+      v[2 * sl] = bflo(u); v[2 * sl + 1] = bfhi(u);
+    }
   } else {
     const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(rp + (l << 3)));
     v[0] = bflo(x0.x); v[1] = bfhi(x0.x); v[2] = bflo(x0.y); v[3] = bfhi(x0.y);
@@ -437,6 +444,17 @@ __global__ void lnPairE4K(const __nv_bfloat16* __restrict__ x, const float* __re
           pack_e4x2(fmaf(fmaf(vp[0], r, nmr), g4.x, b4.x) * F8_XSC, fmaf(fmaf(vp[1], r, nmr), g4.y, b4.y) * F8_XSC) |
           (pack_e4x2(fmaf(fmaf(vp[2], r, nmr), g4.z, b4.z) * F8_XSC, fmaf(fmaf(vp[3], r, nmr), g4.w, b4.w) * F8_XSC) << 16);
       *reinterpret_cast<uint32_t*>(op + ch) = wv;
+    }
+  } else if constexpr (C == 320 || C == 448) {
+    constexpr int NSL64 = C / 64;
+#pragma unroll
+    for (int sl = 0; sl < NSL64; ++sl) {
+      const int ch = sl * 64 + (l << 1);
+      const float2 g2 = __ldg(reinterpret_cast<const float2*>(gamma + ch));
+      const float2 b2 = __ldg(reinterpret_cast<const float2*>(beta + ch));
+      *reinterpret_cast<uint16_t*>(op + ch) = (uint16_t)pack_e4x2(
+          fmaf(fmaf(v[2 * sl], r, nmr), g2.x, b2.x) * F8_XSC,
+          fmaf(fmaf(v[2 * sl + 1], r, nmr), g2.y, b2.y) * F8_XSC);
     }
   } else {
     const int c0 = l << 3;
@@ -602,7 +620,7 @@ __global__ void packW2e4K(const half* __restrict__ W2, uint8_t* __restrict__ out
 
 inline bool use8(int C, int I, size_t rows) {
   static const bool on = fp8TriHopper() && !(getenv("AF3_GLU90_FP8") && !atoi(getenv("AF3_GLU90_FP8")));
-  return on && (C == 256 || C == 384 || C == 512) && I % HN == 0 && rows >= 16384;
+  return on && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512) && I % HN == 0 && rows >= 16384;
 }
 // GH200 0cbd4bb: keep 384-ch (OpenDDE) gated activation bf16 (long tail past 896 loses 0.3-0.9 pLDDT at length in e4m3).
 inline bool down8On(int C) {
@@ -652,7 +670,9 @@ inline void up8Bf16(const __nv_bfloat16* x, size_t rows, int C, int I, const std
   const float* beta = W(pre + ".inputLayerNormOffset");
   const unsigned nb = (unsigned)((rows + 7) / 8);
   if (C == 512) lnPairE4K<512><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+  else if (C == 448) lnPairE4K<448><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
   else if (C == 384) lnPairE4K<384><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+  else if (C == 320) lnPairE4K<320><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
   else lnPairE4K<256><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
   Params8 p{};
   p.tm_x = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, {(uint64_t)C, rows, 1}, {(uint64_t)C, rows * C},
@@ -662,7 +682,7 @@ inline void up8Bf16(const __nv_bfloat16* x, size_t rows, int C, int I, const std
   p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, gated, {(uint64_t)I, rows, 1}, {(uint64_t)I * 2, rows * I * 2},
                       {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.inv1 = 1.f / (F8_XSC * w.s1); p.hsc = 0.f;
-  p.rows = (long long)rows; p.I = I; p.kc = C / F8_KC;
+  p.rows = (long long)rows; p.I = I; p.kc = (C + F8_KC - 1) / F8_KC;
   p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM - 1) / BM);
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -679,7 +699,9 @@ inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int
   const float* beta = W(pre + ".inputLayerNormOffset");
   const unsigned nb = (unsigned)((rows + 7) / 8);
   if (C == 512) lnPairE4K<512><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+  else if (C == 448) lnPairE4K<448><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
   else if (C == 384) lnPairE4K<384><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
+  else if (C == 320) lnPairE4K<320><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
   else lnPairE4K<256><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
   Params8 p{};
   p.tm_x = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, {(uint64_t)C, rows, 1}, {(uint64_t)C, rows * C},
@@ -689,7 +711,7 @@ inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int
   p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gated8, {(uint64_t)I, rows, 1}, {(uint64_t)I, rows * I},
                       {HN, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.inv1 = 1.f / (F8_XSC * w.s1); p.hsc = hsc;
-  p.rows = (long long)rows; p.I = I; p.kc = C / F8_KC;
+  p.rows = (long long)rows; p.I = I; p.kc = (C + F8_KC - 1) / F8_KC;
   p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM - 1) / BM);
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
