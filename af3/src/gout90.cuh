@@ -1427,8 +1427,12 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     const int candPack = (edgeEnabled && n >= 64 && rem > 0 && rem <= 32) ? (rem <= 16 ? 4 : 2) : 1;
     const int fullEdgePairs = (candPack > 1) ? ((n * bodyTilesRow + (n + candPack - 1) / candPack + 1) / 2) : fullPairs;
     const int edgeWaves = (fullEdgePairs + sms - 1) / sms;
-    // OPUS 52adb320: on wave-count ties at n >= 256 the edge form still wins (1,110 vs 1,305 tiles at 261 -> fewer weight passes & SPLIT_W2).
-    const int edgePack = (candPack > 1 && (edgeWaves < fWaves || (edgeWaves == fWaves && n >= 256)) && edgeWaves * 100 <= tWaves * 110) ? candPack : 1;
+    // OPUS 52adb320 & 43b1c71b: on wave-count ties at n >= 256 the edge form still wins (1,110 vs 1,305 tiles at 261),
+    // and where the 110% wave test would otherwise fall back to the unfused two-kernel path (e.g. 129, 257-259, 385-389),
+    // take the edge form instead of incurring a full pair round trip (AF3_GT_EDGE_UNF=0: wave ratio alone).
+    static const bool edgeOverUnfused = !(getenv("AF3_GT_EDGE_UNF") && !atoi(getenv("AF3_GT_EDGE_UNF")));
+    const int edgePack = (candPack > 1 && (((edgeWaves < fWaves || (edgeWaves == fWaves && n >= 256)) && edgeWaves * 100 <= tWaves * 110) ||
+                                           (edgeOverUnfused && fWaves * 100 > tWaves * 110))) ? candPack : 1;
     if (edgePack == 1 && fWaves * 100 > tWaves * 110) return false;
     FUSE_TRANS.active = true;
     FUSE_TRANS.edgePack = edgePack;

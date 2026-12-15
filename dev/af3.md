@@ -3876,3 +3876,19 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - `gopm::inK8Tiled<192, 32, false>` (`opm8NoDual` in Mol-1 522 8-bit): `+1.2 ms` (`layerNormDualK<192>` `15.0 ms` eliminated, but reading `float` `t.msa` twice in `vgToHeadsK<192,true>` `+9.6 ms` + `inK8Tiled<192,false>` `+10.1 ms` cost `+4.7 ms`/2p). Dropped.
   - Round 1 fused `bf16` LN in `tinw90F16K` (`544–1424 B` stack spills, `+116..+620 ms`) and `tinw90RK` (`40–80 B` stack spills, `+6.8..+25.8 ms`): moving to zero-spill Round 2 (staging LN through free SMEM slot `s0` for `tinw90F16K` and 1-row `__ldg` LN for `tinw90RK`).
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites (AF3 261/522); `ZERO C7512/C7520`.
+
+### Commit X53 (`neon-opt-h100`): `mixedQueriesGated` 16-bit `JOIN_KV`+`PIPE` (`TILES>=7`), `goutTrans90K` `edgeOverUnfused`, `PEAKS5`, and zero-spill `tinw90F16K` fused LN
+- **Changes (`ZERO C7512/C7520`, `STACK:0`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0 sites)**:
+  - `af3/src/flash90.cuh`: enabled 4D combined K+V TMA + `RBLay::PIPE` (`setmaxnreg 32/112`) + interleaved `ex2h2`/`mmaOL` in 16-bit `mixedQueriesGated` (`AF3_FL16G=1`, gated to `TILES >= 7` to avoid `TILES==5` `16 B` spill `+8.9 ms` on Mol-1 261 16-bit; `EXP_FMA=0` since `ex2h2Fma` regressed `+23.7/+40.2 ms` on Mol-1/OpenDDE 522 16-bit); enabled `PEAKS` at `TILES==5` (`11/6` split on 114 SMs).
+  - `af3/src/gout90.cuh`: borrowed OPUS `43b1c71b` `edgeOverUnfused` guard (`AF3_GT_EDGE_UNF=1`) in `goutTrans90K`.
+  - `af3/src/tinw90.cuh` + `af3/src/triingemm.cuh`: zero-spill SMEM-staged 1-row fused `bf16` LayerNorm in `tinw90F16K<C, true>` (`168 regs, STACK:0`, `AF3_TINW16_LN`, gated to `C == 384 && !tr` here; upgraded to 8-lane `LDG.128`/`STS.128` across `C=320/384/448` in X54!).
+- **Warm `--serve` ABBA vs X52 (`11p 5s`, idle CPU)**:
+  - **OpenDDE 522 16-bit**: `10942.5 -> 10894.0 (-48.5 ms, tr -55.8, pLDDT 94.90 identical)` (isolated: `fl16g` `-63.5 ms` `EXACT`, `tinw16LN` `C=384 !tr` `-31.5 ms`)
+  - **Mol-1 522 16-bit**: `-27.3 ms` (`tr -27.8`, `EXACT` from `fl16g` `TILES>=7`)
+  - **Mol-1 261 16-bit**: `2469.1 -> 2462.7 (-6.4 ms, tr -0.2, pLDDT 90.83 EXACT)` (0 regression with `TILES>=7` gate!)
+  - **AF3 261 / 522**: 261 8b `675.0 -> 674.4 (-0.6 ms)`, 261 16b `821.6 -> 821.9 (+0.3 ms)`, 522 16b `2533.5 -> 2531.1 (-2.4 ms)` (all `EXACT`).
+- **Measured and dropped on 114-SM H100 PCIe (do not repeat)**:
+  - OPUS `43b1c71b` `10/8` & `10/7` `flash90` `TILES==5` splits (`+2.3/+8.9 ms` & `+1.9 ms` vs `11/6` on 114 SMs) and `126`-CTA `ZeroY1Wg`/`ZeroY2Wg` (`+18.5..+124.4 ms`, 2-wave spill on 114 SMs; 66-CTA `ZeroY2Wg` at 261 `+4.1 ms`).
+  - Cooperative shared-`sW` `BM=128, BN=256` `glu90K128` (`168 regs STACK:0`, 100% bit-exact): regressed `+15.7..+85.4 ms` across Mol-1/OpenDDE 261/522 16-bit because removing `order[]` ping-pong lost WGMMA-vs-SwiGLU SFU epilogue overlap while `W1` (`~2.3 MB`) is already L2-resident.
+  - `tok90R2SingleK` compact `R2TailParams` (`df +5.1/+7.0 ms` at AF3 522 8b/16b) and `ex2h2Fma` (`df +5.0/+10.9 ms` 522 8b, `+2.0/+11.9 ms` 522 16b) on 114 SMs.
+  - Scalar 1-row `uint32_t` fused LN in `tinw90RK` (`+28.4 ms`/2p, low MLP; fixed by 8-lane `LDG.128`/`STS.64` in X54!).

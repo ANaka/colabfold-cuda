@@ -407,6 +407,12 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   if constexpr ((C == 320 || C == 384 || C == 448) && std::is_same_v<TA, __nv_bfloat16>) {
     if (tinw90::enabled16() && np % 8 == 0 && cs == (size_t)np * np && n >= h90TriMin()) {
       const half* w = triInGemmWeights(pre, C, true);
+      static const int lnMode = getenv("AF3_TINW16_LN") ? atoi(getenv("AF3_TINW16_LN")) : -1;
+      const bool fuseLn = PAIR16 && (lnMode == 1 || (lnMode == 2 && !tr) || (lnMode < 0 && C == 384 && !tr));
+      if (fuseLn) {
+        tinw90::run16<C>(nullptr, w, mask, a, b, t2, n, np, tr, reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
+        return true;
+      }
       half* x = scratch<half>("tri.lnplane", cs * C);
       if (tr) { WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of)); }
       else    { WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of)); }

@@ -232,7 +232,12 @@ template <int C> struct LayR {
 static_assert(LayR<320>::SMEM <= 232448 && LayR<384>::SMEM <= 232448 &&
               LayR<448>::SMEM <= 232448 && LayR<512>::SMEM <= 232448, "tinw90R shared memory");
 
-struct PlaneParams : Params { CUtensorMap ma, mb; };
+struct PlaneParams : Params {
+  CUtensorMap ma, mb;
+  const __nv_bfloat16* pair;
+  const float* lnSc;
+  const float* lnOf;
+};
 #if LF_GIN90
 // A projection tile yields 32 channels per plane. The trailing
 // tiles instead write the raw gate in contiguous groups of eight.
@@ -323,7 +328,7 @@ template <int C> struct Lay16 {
   static_assert(SMEM <= 232448, "tinw90F16K shared memory");
 };
 
-template <int C>
+template <int C, bool FUSE_LN = false>
 __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ PlaneParams p) {
 #if LF_GIN90
   using namespace tr90;
@@ -352,6 +357,12 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
         const int k0 = h * 4;
         const int nsl = SPLIT_K ? (h ? (KS - 4) : 4) : KS;
         if (i >= 2) barWait(empty + s, ((i >> 1) - 1) & 1);
+        if constexpr (FUSE_LN) {
+          if (col == 0) {
+            barArrive(full + s);
+            continue;
+          }
+        }
         barExpect(full + s, (uint32_t)(nsl * 16384));
         int row = col ? (col - 1) : ((int)blockIdx.x + it * (int)gridDim.x);
 #pragma unroll
@@ -366,6 +377,61 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
   const int wg = group - 1, wt = tid & 127, warp = wt >> 5, lane = wt & 31;
+  auto lnToSmem = [&](int row0, int s0, int s1) {
+    if constexpr (FUSE_LN) {
+      constexpr int E_PER_LANE = 2 * KS;
+      auto bflo = [](uint32_t u) { return __uint_as_float((u & 0xffffu) << 16); };
+      auto bfhi = [](uint32_t u) { return __uint_as_float(u & 0xffff0000u); };
+      const uint32_t base0 = su(smem) + (uint32_t)(s0 * SLOT);
+      const uint32_t base1 = su(smem) + (uint32_t)(s1 * SLOT);
+#pragma unroll 1
+      for (int r16 = 0; r16 < 16; ++r16) {
+        const int rr = 16 * warp + r16;
+        const int srow = wg * 64 + rr;
+        const long long qq = (long long)row0 + rr;
+        const unsigned u = (unsigned)qq, qi = u / (unsigned)p.np, qj = u - qi * (unsigned)p.np;
+        const bool ok = qq < p.pp && qi < (unsigned)p.n && qj < (unsigned)p.n;
+        const size_t src = p.T ? ((size_t)qj * p.n + qi) : ((size_t)qi * p.n + qj);
+        const __nv_bfloat16* rp = p.pair + src * C;
+        float v[E_PER_LANE];
+        float sm1 = 0.f, ss = 0.f;
+#pragma unroll
+        for (int sl = 0; sl < KS; ++sl) {
+          const uint32_t uv = ok ? __ldg(reinterpret_cast<const uint32_t*>(rp + sl * 64 + (lane << 1))) : 0u;
+          const float v0 = bflo(uv), v1 = bfhi(uv);
+          v[2 * sl + 0] = v0; v[2 * sl + 1] = v1;
+          sm1 += v0 + v1;
+          ss = fmaf(v0, v0, fmaf(v1, v1, ss));
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+          sm1 += __shfl_xor_sync(0xffffffffu, sm1, o);
+          ss  += __shfl_xor_sync(0xffffffffu, ss, o);
+        }
+        const float mean = sm1 * (1.f / (float)C);
+        const float rstd = ok ? rsqrtf(fmaxf(ss * (1.f / (float)C) - mean * mean, 0.f) + 1e-5f) : 0.f;
+        const float nmr = -mean * rstd;
+        const uint32_t rowOff = (uint32_t)srow * 128u + ((((uint32_t)(lane >> 2)) ^ ((uint32_t)srow & 7u)) << 4) + ((uint32_t)(lane & 3) << 2);
+#pragma unroll
+        for (int sl = 0; sl < KS; ++sl) {
+          uint32_t h2 = 0u;
+          if (ok) {
+            const int ch = sl * 64 + (lane << 1);
+            const float2 g2 = __ldg(reinterpret_cast<const float2*>(p.lnSc + ch));
+            const float2 b2 = __ldg(reinterpret_cast<const float2*>(p.lnOf + ch));
+            const float y0 = fmaf(fmaf(v[2 * sl + 0], rstd, nmr), g2.x, b2.x);
+            const float y1 = fmaf(fmaf(v[2 * sl + 1], rstd, nmr), g2.y, b2.y);
+            const half2 hh = __floats2half2_rn(y0, y1);
+            h2 = *reinterpret_cast<const uint32_t*>(&hh);
+          }
+          const uint32_t dst = (SPLIT_K && sl >= 4)
+              ? (base1 + (uint32_t)((sl - 4) * 16384) + rowOff)
+              : (base0 + (uint32_t)(sl * 16384) + rowOff);
+          asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(dst), "r"(h2) : "memory");
+        }
+      }
+    }
+  };
   for (int it = 0; it < count; ++it) {
     const int seq = it * SLOTS_PER_IT;
     const int row0 = ((int)blockIdx.x + it * (int)gridDim.x) * 128 + wg * 64;
@@ -379,6 +445,10 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
     if constexpr (!SPLIT_K) {
       const int s0 = seq & 1;
       barWait(full + s0, (seq >> 1) & 1);
+      if constexpr (FUSE_LN) {
+        lnToSmem(row0, s0, s0);
+        barSync(1 + wg);
+      }
 #pragma unroll
       for (int k = 0; k < K16; ++k) {
         uint32_t chunk = 2 * (k & 3) + (lane >> 4);
@@ -409,6 +479,30 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
       }
     } else {
       constexpr int K0 = 16, K1 = K16 - 16;
+      if constexpr (FUSE_LN) {
+        const int s0 = seq & 1, s1 = (seq + 1) & 1;
+        barWait(full + s0, (seq >> 1) & 1);
+        barWait(full + s1, ((seq + 1) >> 1) & 1);
+        lnToSmem(row0, s0, s1);
+        barSync(1 + wg);
+#pragma unroll
+        for (int k = 0; k < K0; ++k) {
+          uint32_t chunk = 2 * (k & 3) + (lane >> 4);
+          uint32_t addr = su(smem) + s0 * SLOT + (k >> 2) * 16384 + row * 128 + ((chunk ^ (row & 7)) << 4);
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                       : "=r"(a[k][0]), "=r"(a[k][1]), "=r"(a[k][2]), "=r"(a[k][3]) : "r"(addr) : "memory");
+        }
+#pragma unroll
+        for (int k = 0; k < K1; ++k) {
+          uint32_t chunk = 2 * (k & 3) + (lane >> 4);
+          uint32_t addr = su(smem) + s1 * SLOT + (k >> 2) * 16384 + row * 128 + ((chunk ^ (row & 7)) << 4);
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                       : "=r"(a[K0 + k][0]), "=r"(a[K0 + k][1]), "=r"(a[K0 + k][2]), "=r"(a[K0 + k][3]) : "r"(addr) : "memory");
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + wg);
+        if (lane == 0) { barArrive(empty + s0); barArrive(empty + s1); }
+      } else {
       {
         const int s0 = seq & 1;
         barWait(full + s0, (seq >> 1) & 1);
@@ -436,6 +530,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
         if (lane == 0) barArrive(empty + s1);
+      }
       }
 #pragma unroll 1
       for (int t = 0; t < NT; ++t) {
@@ -481,7 +576,8 @@ inline bool enabled16() {
 }
 
 template <int C>
-inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false) {
+inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
+                  const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr) {
   static_assert(C == 320 || C == 384 || C == 448, "tinw90::run16 supports C=320/384/448");
   using L = Lay16<C>;
   const size_t pp = (size_t)np * np;
@@ -494,13 +590,21 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
     return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dst, {pp, (uint64_t)C, 1}, {pp * 2, pp * C * 2},
                       {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   };
-  d.mx = input(x, pp); d.mw = input(w, (size_t)L::NT * 128);
+  if (x) d.mx = input(x, pp);
+  d.mw = input(w, (size_t)L::NT * 128);
   d.ma = plane(a); d.mb = plane(b);
+  d.pair = pairBf; d.lnSc = lnSc; d.lnOf = lnOf;
   d.mask = mask; d.t2 = t2; d.n = n; d.np = np; d.pp = pp; d.T = tr; d.rowTiles = (int)((pp + 127) / 128);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(tinw90F16K<C>, L::SMEM, "tinw90F16K"); attr = true; }
-  tinw90F16K<C><<<std::min(d.rowTiles, sms), 384, L::SMEM, STREAM>>>(d);
+  if (pairBf) {
+    static LF_TLS bool attrLn = false;
+    if (!attrLn) { smemAttrNamed((tinw90F16K<C, true>), L::SMEM, "tinw90F16K_LN"); attrLn = true; }
+    tinw90F16K<C, true><<<std::min(d.rowTiles, sms), 384, L::SMEM, STREAM>>>(d);
+  } else {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed((tinw90F16K<C, false>), L::SMEM, "tinw90F16K"); attr = true; }
+    tinw90F16K<C, false><<<std::min(d.rowTiles, sms), 384, L::SMEM, STREAM>>>(d);
+  }
 }
 
 template <int C, bool E8 = false, class P = Params>

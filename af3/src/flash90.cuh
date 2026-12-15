@@ -312,8 +312,8 @@ struct RBLay {
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * SLOTS + 2 * QSLOTS + 2) * 8;
-  // H100A ddd922a + OPUS 8d6a55f4: 4-stage mixed grids overlap PV with next bias load & mask; full producer WG (32 regs) gives 4 consumers 112 regs.
-  static constexpr bool PIPE = MIXED && RB && NST == 4 && LAST < BK && (K8 || LAST == 16);
+  // H100A ddd922a + OPUS 8d6a55f4: 4-stage mixed grids (and 3-stage 16-bit gated MG) overlap PV with next bias load & mask; full producer WG (32 regs) gives 4 consumers 112 regs.
+  static constexpr bool PIPE = MIXED && RB && ((NST == 4 && LAST < BK && (K8 || LAST == 16)) || (MG && !K8 && NST == 3 && LAST == 16));
   // (five consumer groups, R=4 D=64, or PIPE: the loads a whole warpgroup, so setmaxnreg moves registers to the consumers)
   static constexpr int THREADS = R * 128 + ((R == 5 || (R == 4 && D == 64) || PIPE) ? 128 : 32);
 };
@@ -330,7 +330,7 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PEAKS = false, int EXP_FMA = 0>
-__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (MIXED && RB && NST == 4 && TAIL_K < BK && (K8 || TAIL_K == 16))) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (MIXED && RB && ((NST == 4 && TAIL_K < BK && (K8 || TAIL_K == 16)) || (!K8 && !NO_GATE && NST == 3 && TAIL_K == 16)))) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   static_assert(!CL2 || (MIXED && RB), "flash90 CL2 requires MIXED RB");
@@ -736,7 +736,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           for (int r = 0; r < (KEEP_KV ? 0 : PRR); ++r) {
             if constexpr (MS == 0 && MIXED) { if (r >= rowCount) continue; }
             const int row = (fixed && r >= 2) ? (r - 2 + 2 * L::SLOTS) : r;
-            if constexpr (long13Tail16 || (MIXED && !mg && !K8 && TAIL_K == 16 && BT == 14)) {
+            if constexpr (long13Tail16 || (MIXED && !K8 && TAIL_K == 16 && (BT == 14 || (mg && BT >= 14)))) {
               // H100A 04b3289e / 115d4ef6: one head's half K and V are adjacent 4 KiB panels in SMEM; load both via rank-4 TMA in idle mk8 slot.
               asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
                            "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
@@ -1148,7 +1148,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if (lane == 0) barArrive(empty + s);
         return;
       }
-      if constexpr (K8 || D == 64 || (D == 16 && RB) || (MIXED && RB && TAIL_K == 16 && NST == 4) || long13) {
+      if constexpr (K8 || D == 64 || (D == 16 && RB) || (MIXED && RB && TAIL_K == 16 && (NST == 4 || (mg && BT >= 14))) || long13) {
         fenceF(o); fenceF(l);
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
@@ -1421,6 +1421,7 @@ inline void mixedQueries(const Params& p) {
   if constexpr (stages == 4) {
     static const bool cl2Env = !(getenv("AF3_FL_CL2") && !atoi(getenv("AF3_FL_CL2")));
     static const bool peaksEnv = !(getenv("AF3_FL_PEAKS") && !atoi(getenv("AF3_FL_PEAKS")));
+    static const bool peaks5Env = !(getenv("AF3_FL_PEAKS5") && !atoi(getenv("AF3_FL_PEAKS5")));
     static const bool expFmaEnv = !(getenv("AF3_FL90_EXPFMA") && !atoi(getenv("AF3_FL90_EXPFMA")));
     if (cl2Env) {
       auto launchCl2 = [&](auto peaksTag, auto expTag) -> bool {
@@ -1464,6 +1465,9 @@ inline void mixedQueries(const Params& p) {
         if (peaksEnv ? (expFmaEnv ? launchCl2(std::true_type{}, std::integral_constant<int, 1>{})
                                   : launchCl2(std::true_type{}, std::integral_constant<int, 0>{}))
                      : launchCl2(std::false_type{}, std::integral_constant<int, 0>{})) return;
+      } else if constexpr (TILES == 5 && LAST == 16) {
+        if ((peaksEnv && peaks5Env) ? launchCl2(std::true_type{}, std::integral_constant<int, 0>{})
+                                    : launchCl2(std::false_type{}, std::integral_constant<int, 0>{})) return;
       } else {
         if (launchCl2(std::false_type{}, std::integral_constant<int, 0>{})) return;
       }
@@ -1916,6 +1920,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       if constexpr (!std::is_same_v<OT, uint8_t>) {
         static const bool mixedGOn16 = !(getenv("AF3_FL_MIXED_G") && !atoi(getenv("AF3_FL_MIXED_G")));
         if (mixedGOn16 && rb && sms >= 114 && !p.noGate && !GATE_OUT.k8 && (n - 1) % BK < 16 && (qt1 == 5 || qt1 == 7 || qt1 == 9)) {
+          if (qt1 >= 7) {
+            const cuuint64_t shape[] = {(uint64_t)W, (uint64_t)n, 4, r};
+            const cuuint64_t pitch[] = {(uint64_t)4 * W * 2, (uint64_t)W * 2, (uint64_t)n * 4 * W * 2};
+            const cuuint32_t box[] = {32, BK, 2, 1}, step[] = {1, 1, 1, 1};
+            const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+                const_cast<half*>(qkvg + at * n * 4 * W), shape, pitch, box, step,
+                CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 MG K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
+          }
           if (qt1 == 9) {
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                                { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
