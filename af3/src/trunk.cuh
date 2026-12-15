@@ -2,6 +2,7 @@
 // Transcribed from src/af3/trunk/{embedder,template,msa,pairformer,trunk}-reference.js.
 #pragma once
 #include "pairtrack.cuh"
+#include "upswiglu90.cuh"
 #include "msapwa90.cuh"
 #include "sharded.cuh"
 #include "constraints.cuh"
@@ -2966,6 +2967,21 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     if (deadTr) return;
     // (Mol-1's single outgrows f16 - 3e5 on 6MRR - and its transition's f16 widening overflows: dialect.js)
     if (!trn && M.flag("trunk.dialect.singleTransitionF32")) { transition<float>(single, n, Cs, 4, B + ".singleTransition"); return; }
+    if constexpr (std::is_same_v<T, half>) {
+      static const bool stUpSw = !(getenv("AF3_ST_UPSW") && !atoi(getenv("AF3_ST_UPSW")));
+      const std::string pre = B + ".singleTransition";
+      const size_t w1 = lenW(pre + ".transition1");
+      const int I = (int)(w1 / (2 * (size_t)Cs));
+      if (!trn && stUpSw && !RESIDUAL_INTO && n <= 448 && Cs == 384 && I == 1536 && w1 == (size_t)2 * I * Cs &&
+          upsw90::useF16(n, Cs, I)) {
+        T* xn = scratch<T>("tr.x", (size_t)n * Cs);
+        T* gated = scratch<T>("tr.gated", (size_t)n * I);
+        lnPairRows<T>(single, 0, xn, n, Cs, pre + ".inputLayerNormScale", pre + ".inputLayerNormOffset");
+        upsw90::launchPersF16<128, 4>(xn, upsw90::packUpW16(Wh(pre + ".transition1"), Cs, I), gated, n, Cs, I);
+        linearIntoPairRows<T>(gated, single, 0, n, I, Cs, pre + ".transition2", "tr.x");
+        return;
+      }
+    }
     transition<T>(single, n, Cs, 4, B + ".singleTransition", trn);
   };
   size_t pairs = (size_t)n * n;
@@ -3043,7 +3059,10 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   }
   static LF_TLS size_t stPlStride = 0;
   const size_t plStride = (pairs + 3) & ~size_t(3);
-  float* pl = phase == 2 ? plGiven : scratch<float>("st.pl", plStride * heads);
+  static const bool stForkLong = !(getenv("AF3_ST_FORK_LONG") && !atoi(getenv("AF3_ST_FORK_LONG")));
+  const bool ownLogits = stForkLong && (phase == 1 || phase == 3) && sharedFamily("st.pl", plStride * heads * sizeof(float));
+  float* pl = phase == 2 ? plGiven : ownLogits ? scratchNamed<float>("st.pl.side", plStride * heads)
+                                               : scratch<float>("st.pl", plStride * heads);
   if (phase == 3) {
     stPlStride = plStride == pairs ? 0 : plStride;
     return pl;
@@ -3165,8 +3184,14 @@ template <class T>
 void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
                          const std::string& B, const float* extraBias) {
   static const bool stCaptureOnly = hopperKernels() && !(getenv("AF3_ST_EAGER") && atoi(getenv("AF3_ST_EAGER")));
+  static const bool stForkLong = !(getenv("AF3_ST_FORK_LONG") && !atoi(getenv("AF3_ST_FORK_LONG")));
+  auto canForkLogits = [&]() {
+    if ((size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) return true;
+    return stForkLong && std::is_same_v<T, half> && !TIGHT_STACK && lnhTinWanted(C, extraBias, B) &&
+           M.meta(B + ".singleAttention.dimension") == 24;
+  };
   if (ST_FORK && stCaptureOnly && !capturingNow() && !shortPair((size_t)n * n, C) && !STAGES &&
-      (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
+      canForkLogits()) {
     sideStream();
     if (std::is_same_v<T, half> && lnhTinWanted(C, extraBias, B))
       tin90::lnhPacked(Wh(B + ".singlePairLogitsProjection"), W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"));
@@ -3177,7 +3202,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
     return;
   }
   if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES &&
-      (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
+      canForkLogits()) {
     if (tin90::LNH.want) { fprintf(stderr, "LNH: a block's pair logits were armed and not taken\n"); lfExit(1); }
     singleTrackJoin();
     auto forkRest = [=](float* pl) {

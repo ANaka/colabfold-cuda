@@ -1237,13 +1237,13 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   if (SINGLE && p.e8 > 0.f) { launch(std::true_type{}, std::false_type{}, (unsigned)p.items); return; }
   if (!SINGLE && p.e8 > 0.f) {
     if constexpr (R == 2 && !QKV) {
-      if (sms == 114 && rows == 5 && n >= 321 && n <= 800) { launch(std::true_type{}, std::true_type{}, (unsigned)std::min(p.items, sms * MB)); return; }
+      if (sms == 114 && rows == 5 && n >= 321) { launch(std::true_type{}, std::true_type{}, (unsigned)std::min(p.items, sms * MB)); return; }
     }
     launch(std::true_type{}, std::false_type{}, (unsigned)std::min(p.items, sms * MB));
     return;
   }
   if constexpr (R == 2 && !QKV) {
-    if (sms == 114 && rows == 5 && heads == 16 && n >= 385 && n <= 800) { launch(std::false_type{}, std::true_type{}, (unsigned)std::min(p.items, sms * MB)); return; }
+    if (sms == 114 && rows == 5 && heads == 16 && n >= 385) { launch(std::false_type{}, std::true_type{}, (unsigned)std::min(p.items, sms * MB)); return; }
   }
   launch(std::false_type{}, std::false_type{}, (unsigned)(SINGLE ? p.items : std::min(p.items, sms * MB)));
 }

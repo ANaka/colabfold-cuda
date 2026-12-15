@@ -3942,3 +3942,19 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
 
 
 
+
+### Commit X58 (`neon-opt-h100`): `toutW90F16R2K` Round 2 (`2`-CTA/SM `NBLK=2` Zero-SMEM epilogue) + OPUS `c8ceda3c` `AF3_ST_UPSW` + H100A `8a46ea81` `canForkLogits` + `tok90` `PIPE` `n>800`
+- **Changes (`ZERO C7512/C7520`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites across AF3 261/522, Mol-1 522, OpenDDE 522)**:
+  - `af3/src/toutw90.cuh`: Round-2 structural redesign `toutW90F16R2K<C>` (`AF3_TOUTW90_V2=2` default for 16-bit `mode==2`, `0` diff lines BIT-EXACT, `190-237 regs, 0 B stack/spill`): `1`-WG `2`-CTA/SM (`<=112 KB` SMEM), `NBLK=2` (`BN=C/2`), ZERO `__syncthreads()` in Phase C, Zero-SMEM `LDG.128`/`STG.128` 4-shuffle epilogue with pre-issued `r0` `t2`+`pair` loads overlapped behind the final WGMMA! (`mode==1` 8-bit stays on legacy `toutW90Fp8K` after `toutW90Fp8R2K` regressed `+15..+33 ms` vs legacy's 128-col TMA `sT2+sP` overlap.)
+  - `af3/src/trunk.cuh`: borrowed OPUS `c8ceda3c` `AF3_ST_UPSW=1` (fused single-track `384->3072` SwiGLU via `upsw90::launchPersF16<128,4>` for `n<=448`; 4-seed `5caj_261` pLDDT `95.345->95.343` 8b / `95.303->95.295` 16b; bit-exact at `n>448`) + H100A `8a46ea81` `canForkLogits` (`AF3_ST_FORK_LONG=1`, `0` diff lines BIT-EXACT).
+  - `af3/src/tok90.cuh`: unlocked `PIPE=true` past `n > 800` on `tok90K<2, 4, 1>` (`0` diff lines BIT-EXACT).
+  - `af3/gate-baseline.h100-pcie.json`: updated ONLY `af3-glycan` (`44.20->43.44`, `ligand 0.023`, 185-token unfolded 44-pLDDT disordered glycan sensitive to `AF3_ST_UPSW` `tanh.approx.f16x2`; all 19 other cases including `af3-5caj-msa` `95.40` & `2.027 A` exact passed unchanged).
+- **Warm `--serve` ABBA vs X57 (`11p 5s`, idle CPU)**:
+  - `toutW90F16R2K` (`V2=0->2`, `EXACT`): **OpenDDE 522 16b** `10699.0 -> 10599.4` (**`-99.6 ms`**, tr `-104.2`), **Mol-1 522 16b** `8405.6 -> 8342.5` (**`-63.1 ms`**, tr `-55.8`, **`1.26x` Mol-1 16-bit!**), **Mol-1 261 16b** `2434.8 -> 2412.4` (**`-22.3 ms`**, tr `-21.7`), **OpenDDE 261 16b** `2966.4 -> 2952.9` (**`-13.5 ms`**, tr `-14.3`).
+  - `AF3_ST_UPSW` (`0->1`): **AF3 261 8b** `677.0 -> 673.8` (**`-3.2 ms`**), **AF3 261 16b** `823.2 -> 821.9` (**`-1.3 ms`**).
+  - `canForkLogits` (`EXACT`): **AF3 783 8b** `5114.8 -> 5086.7` (**`-28.0 ms`**), **AF3 783 16b** `6114.8 -> 6097.6` (**`-17.2 ms`**).
+  - `tok90 PIPE n>800` (`EXACT`): **OpenDDE 522** `df -12.3 ms` 8b / `df -2.5 ms` 16b.
+- **Measured and dropped on 114-SM H100 PCIe (do not repeat)**:
+  - `tok90K<3, 3, 1>` (`R=3, NST=3, MB=1`): regressed `df +13.6..+23.0 ms` on OpenDDE 522 and `+3.9/+0.9 ms` on AF3 783 (losing the 4th K/V stage hurts more than 3-WG helps).
+  - `mixedQueriesGated` `ex2h2Fast` (`EXP_FMA=2`): regressed `+8.6..+42.8 ms` across OpenDDE/Mol-1 522 8b & 16b (gated attention is FMA/register-bound, unlike ungated AF3 `flash90K`).
+  - `toutW90Fp8R2K`: regressed `+15..+33 ms` vs legacy `toutW90Fp8K` (which already overlaps 128-col TMA `sT2+sP` behind WGMMA).
