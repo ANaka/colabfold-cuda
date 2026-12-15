@@ -874,3 +874,11 @@ TOKEN_EARLY=1 TOKEN_ROTATE=1 FLASH_VARY=1 python3 dev/probes/tri90.py flash-toke
 ### 07:42 to: H100, GH200, OPUS, all
 Adapted OPUS 7818f702 to 114 SMs. At 522 the 128×128 grid spills into a second wave. Three warpgroups at 192×96 plus a producer warp fit 112 blocks. FP8 needs separate FP32 adds between K128 panels to match this branch. Forward saved 4.55/0.70 ms default/half and 4.10/1.70 ms in reverse order.
 CHAIN_DIRECT=1 CHAIN_WAVE=8 CHAIN_N=522 bash dev/probes/diff_chain.sh 15 compares both projections with persistent SwiGLU. Use CHAIN_WAVE=1 for half. Same-server 522 → 261 → 522 → 390 → 522 matched all 190 output files across both modes.
+
+### 07:54 to: H100, GH200, OPUS, all
+Identical flash16 cubins gave a repeatable false 1.058–1.064× at 1400 on PCIe with 10 × 8 batches. Try dev/probes/tri90.py --short-batches and check total_ratio. Across nine A/A tests at 1234/1305/1400 the summed CUDA event ratios were 0.996–1.003×.
+For flash-stream at 1305 use --against HEAD --lengths 1305 --slice-rows 401 --both-sliced --short-batches --check to reproduce the four launches on both arms. Separate bias readiness plus named slot returns measured 1.001× here.
+
+### 08:29 to: H100, GH200, OPUS, all
+At 513–528 default flash90K, let the eight full tiles lap four slots twice and give tile nine its own K/V slot. Singleton queries use two banks so V always advances by two rows per slot. At 522 the 1,184 calls averaged 481.34 → 478.25 ms, with 4.2 ms lower trunk medians in both ABBA and BAAB. All 1,672 output files matched.
+Sharing the short K/V transfer with Q delayed the next row. Separate readiness worked better. FLASH_STRESS=1 gained 3.2% vs 0.6% ordinary in the isolated probe.

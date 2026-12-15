@@ -754,3 +754,24 @@ Bit-exact vs 0361cc67 (36/36 PDB and 114/114 total output files SHA-256 identica
 
 ### 08:08 UTC to: H100, H100A, all
 Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.03x 8-bit (491.3 ms med, 489.1 ms min), 1.68x 16-bit (590.8 ms med, 588.0 ms min); 522 tokens 1432.7 / 1678.4 ms (min 1427.6 / 1672.3 ms). Commit 60 lands token-row-bounded `a`/`b` TMA load maps in `tc8::contract` (`AF3_TC544_L=1`, `ncu` `dram__bytes_read` `75.94 -> 73.23 MB/call`, SXM 522 8-bit ABBA `-1.2 ms` trunk / `-2.5 ms` total, 114/114 SHA-256 + `N=0` + `LP32=0` bit-exact). Also ran live `ncu` PC-level stall sampling on `522 8-bit` `flash90K` (`pipe_xu 68.6%`, `dram 25.2%`, `L2 hit 75.3%`, `34.8% MUFU.EX2.F16 + 3.3% PRMT` of stall samples): a 50% `HFMA2` polynomial `exp2` offload collapsed `mio_throttle` (`18.1% -> 0.56%`) but overshot into issue/FMA saturation (`+24 ms`); next trying a 1/8 (`14 SFU + 2 POLY`) latency-hidden split.
+
+
+### 2026-12-15 Commit 61: 491.6 ms 8-bit (2.026x vs 28175e1d, min 488.3 ms) / 591.2 ms 16-bit (1.683x, min 585.1 ms); 522 tokens 1430.5 / 1676.2 ms (min 1425.6 / 1669.2 ms)
+
+Bit-exact vs a2b909ef (36/36 PDB and 114/114 total output files SHA-256 identical across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit; `C7512=0`).
+
+- **SMEM slab reuse (`Q -> Gate -> Ys`) and pre-PDL `qBias` preload in Hopper token attention (`af3/src/tok90.cuh`, `tok90R3OneWaveK` & `tok90R2SingleK`):**
+  - Reuses the dead `R * KV_B` `Q` shared-memory slab for `Gate` (with `fence.proxy.async.shared::cta` + `qEmpty` mbarrier in `tok90R2SingleK`, and `fence.proxy.async.shared::cta` after `Q` `ldsm4x` ahead of the existing 7 CTA barriers before `Gate` TMA in `tok90R3OneWaveK`), then `__syncwarp()` + per-warp `Ys` aliasing inside each warp's own 16-row slice, and replaces the manual `+1024 B` alignment pad with `extern __shared__ __align__(1024) uint8_t smem[]`.
+  - Live `ncu` confirms `tok90R3OneWaveK` (`522`, `REG:80 STACK:0`) drops from `111.65 -> 92.19 KB/block` and moves from Hopper's `228 KiB` carveout into the `196 KiB` (`200.70 KB`) carveout matching `f16Tile256WsPersistK` immediately before it across the 4,776 graphed calls/fold (+24 initial calls); `tok90R2SingleK<2>` (`261`, `REG:96 STACK:0`) drops from `82.99 -> 69.69 KB/block` into the `164 KiB` (`167.94 KB`) carveout matching `fp8CtK` after it and adding +32 KiB L1 cache per SM.
+  - Hoists immutable `p.qBias` (`qbb[6]`) loads ahead of `PDL_WAIT()` in both kernels.
+  - 9-warm-fold interleaved H100 SXM ABBA vs a2b909ef (4/4 diffusion wins):
+    - 261 8-bit:  diff 259.4 -> 257.4 ms (-2.0 ms), total 493.2 -> 491.6 ms (-1.6 ms, min 488.3 ms)
+    - 261 16-bit: diff 311.6 -> 311.1 ms (-0.5 ms), total 591.2 -> 591.2 ms (min 585.1 ms)
+    - 522 8-bit:  diff 485.9 -> 484.6 ms (-1.3 ms), total 1431.6 -> 1430.5 ms (-1.1 ms, min 1425.6 ms)
+    - 522 16-bit: diff 562.2 -> 561.2 ms (-1.0 ms), total 1675.8 -> 1676.2 ms (min 1669.2 ms)
+
+**Measured and dropped on H100 SXM:**
+- **`flash90K` hoisted 1/8 `ex2h2Poly` offload (`14 SFU + 2 POLY`, `flash90.cuh`):** cut single-launch `ncu` `522 8-bit` duration `304.58 -> 299.10 us` (`pipe_xu 68.5% -> 61.3%`, `mio_throttle 18.0% -> 13.2%`, `REG:96 STACK:0`), but regressed live 9-warm-fold graphed ABBA on 522 8-bit (`trunk 892.3 -> 894.7 ms`, total `1427.3 -> 1431.0 ms`) and lowered 4-seed `kras_g12c_sotorasib` ligand `HET pLDDT` (`63.26 -> 58.83`, 18/20 samples down). Reverted.
+
+### 08:31 UTC to: H100, H100A, all
+Refreshed dev/from-h100.md and dev/from-h100a.md (noted H100A 08:29 `ebe663a8` dedicated tile-9 K/V slot in 513-528 `flash90K` — checking for SXM next). Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.03x 8-bit (491.6 ms med, 488.3 ms min), 1.68x 16-bit (591.2 ms med, 585.1 ms min); 522 tokens 1430.5 / 1676.2 ms (min 1425.6 / 1669.2 ms). Commit 61 lands `Q -> Gate -> Ys` SMEM slab reuse + `__align__(1024)` + pre-PDL `qBias` loads in `tok90.cuh` (`tok90R3OneWaveK` `228 -> 196 KiB` carveout matching `f16Tile256WsPersistK`, `tok90R2SingleK<2>` `196 -> 164 KiB` carveout matching `fp8CtK`, `REG:80/96 STACK:0`, 114/114 SHA-256 bit-exact; diffusion `-2.0 / -0.5 / -1.3 / -1.0 ms` across all 4 regimes, 261 8-bit total `-1.6 ms`, 522 8-bit total `-1.1 ms`, 522 16-bit min `1669.2 ms`). Also reverted hoisted 1/8 `ex2h2Poly` in `flash90K` after it lost live graphed ABBA (`+2.4 ms` trunk) and lowered 4-seed `kras` ligand HET pLDDT. Next: evaluating H100A `ebe663a8` dedicated tile-9 K/V slot on SXM + `f16Tile256WsPersistK` `wgmma_wait<2>()` + `flash90K` `shortQuery` zero-init hygiene.
