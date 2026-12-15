@@ -3892,3 +3892,15 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - Cooperative shared-`sW` `BM=128, BN=256` `glu90K128` (`168 regs STACK:0`, 100% bit-exact): regressed `+15.7..+85.4 ms` across Mol-1/OpenDDE 261/522 16-bit because removing `order[]` ping-pong lost WGMMA-vs-SwiGLU SFU epilogue overlap while `W1` (`~2.3 MB`) is already L2-resident.
   - `tok90R2SingleK` compact `R2TailParams` (`df +5.1/+7.0 ms` at AF3 522 8b/16b) and `ex2h2Fma` (`df +5.0/+10.9 ms` 522 8b, `+2.0/+11.9 ms` 522 16b) on 114 SMs.
   - Scalar 1-row `uint32_t` fused LN in `tinw90RK` (`+28.4 ms`/2p, low MLP; fixed by 8-lane `LDG.128`/`STS.64` in X54!).
+
+### Commit X54 (`neon-opt-h100`): 8-lane `LDG.128`/`STS.128`+`STS.64` Fused `bf16` LayerNorm in `tinw90F16K` and `tinw90RK`
+- **Changes (`ZERO C7512/C7520`, `0 B` stack/spill across all instantiations, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0 sites)**:
+  - `af3/src/tinw90.cuh` + `af3/src/triingemm.cuh`: replaced 1-row scalar `uint32_t` fused LN with **8-lane-per-row `LDG.128` (`uint4`) -> `STS.128` (`tinw90F16K`, `168 regs STACK:0`) & `STS.64` (`tinw90RK`, `130-168 regs STACK:0`)** processing `4` rows/warp (`32` concurrent `LDG.128` streams/CTA, `4x` fewer `LDG`/`STS`, `3` shuffles instead of `5`).
+  - Optimal defaults verified by clean idle-CPU ABBA:
+    - 16-bit (`AF3_TINW16_LN=2`): enabled for `!tr` across `C = 320, 384, 448` (row-contiguous `LDG.128` coalescing).
+    - 8-bit (`AF3_TINW8_LN=-1`): enabled for both `tr` and `!tr` at `C = 320, 448` (`C = 384` was `+3.2 ms` flat and stays on `lnPlaneK`).
+- **Warm `--serve` ABBA vs `LN=0` (`11p 5s`, idle CPU)**:
+  - **Mol-1 522 16-bit**: `8605.0 -> 8505.9` (**`-99.1 ms`**, tr `-94.9`, pLDDT `88.83 -> 88.89`, **`1.22x` vs X47!**; `LN1` `-81.9 ms`)
+  - **OpenDDE 522 16-bit**: `10926.2 -> 10861.7` (**`-64.5 ms`**, tr `-77.6`, pLDDT `94.90` identical; `LN1` `-59.5 ms`)
+  - **Mol-1 522 8-bit**: `6406.1 -> 6374.2` (**`-31.9 ms`**, tr `-32.6`, pLDDT `88.79` identical, **`1.57x` vs X47!**)
+  - **OpenDDE 522 8-bit**: untouched (`C=384` stays on `lnPlaneK`, 0 regression).

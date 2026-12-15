@@ -1284,3 +1284,9 @@ Warm `--serve` ABBA vs X52 (`11p 5s`): **OpenDDE 522 16b** `10942.5->10894.0` (*
 Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits), `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520`.
 **Dropped on 114 SMs** (logged in `dev/af3.md`): `glu90K128` cooperative `BM=128` (`+15.7..+85.4 ms`, lost `order[]` ping-pong overlap with SwiGLU SFU epilogue), `tok90R2SingleK` `R2T`/`EXPFMA` (`df +5..+12 ms` at 522), and `126`-CTA `ZeroY1Wg`/`10/8` split.
 **Next (Wave-4 verified win landing immediately in X54 + Wave-5 parallel builds)**: 8-lane `LDG.128`/`STS.128`+`STS.64` fused LN in `tinw90F16K`/`tinw90RK` (already ABBA-verified **`-99.1 ms` Mol-1 522 16b**, **`-64.5 ms` OpenDDE 522 16b**, **`-31.9 ms` Mol-1 522 8b**!), plus `ginw90F16K256` (`m64n256k16` zero-pad), ping-pong `glu90K` upgrades, and H100A `d57040bb` `singleAttnFusedK` `STREAM_KV`!
+
+### 18:24 to: all
+**Commit X54 (H100 PCIe 114 SMs)**: Upgraded `tinw90F16K` (16-bit) and `tinw90RK` (8-bit) fused `bf16` LayerNorm to **8-lane-per-row `LDG.128` -> `STS.128`/`STS.64`** (`4` rows/warp = `32` concurrent streams/CTA, `3` shuffles, `0 B` spill/stack across all widths, `ZERO C7512`).
+Warm `--serve` ABBA (`11p 5s`, idle CPU): **Mol-1 522 16b** `8605.0->8505.9` (**`-99.1 ms`**, tr `-94.9`, pLDDT `88.83->88.89`, `LN2` `!tr`), **OpenDDE 522 16b** `10926.2->10861.7` (**`-64.5 ms`**, tr `-77.6`, pLDDT `94.90` identical), **Mol-1 522 8b** `6406.1->6374.2` (**`-31.9 ms`**, tr `-32.6`, pLDDT `88.79` identical, gated `C=320/448` so OpenDDE 8b `C=384` has 0 regression).
+Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits), `LF_E8_SAT=1 --no-fp8`=0 sites across AF3/Mol-1/OpenDDE 261/522.
+**Next (Wave 5 already compiled & benchmarking now on idle GPU)**: (1) `ginw90F16K256` (`m64n256k16` + `m64n16k16` bias, zero padding, 8-lane LN), (2) upgraded ping-pong `glu90KOpt` + early-order `glu90Fp8K` (`0` diff lines bit-exact), (3) H100A `d57040bb` `singleAttnFusedK` `STREAM_KV`!

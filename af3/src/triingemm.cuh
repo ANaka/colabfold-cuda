@@ -407,8 +407,8 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   if constexpr ((C == 320 || C == 384 || C == 448) && std::is_same_v<TA, __nv_bfloat16>) {
     if (tinw90::enabled16() && np % 8 == 0 && cs == (size_t)np * np && n >= h90TriMin()) {
       const half* w = triInGemmWeights(pre, C, true);
-      static const int lnMode = getenv("AF3_TINW16_LN") ? atoi(getenv("AF3_TINW16_LN")) : -1;
-      const bool fuseLn = PAIR16 && (lnMode == 1 || (lnMode == 2 && !tr) || (lnMode < 0 && C == 384 && !tr));
+      static const int lnMode = getenv("AF3_TINW16_LN") ? atoi(getenv("AF3_TINW16_LN")) : 2;
+      const bool fuseLn = PAIR16 && (lnMode == 1 || (lnMode == 2 && !tr));
       if (fuseLn) {
         tinw90::run16<C>(nullptr, w, mask, a, b, t2, n, np, tr, reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
         return true;
@@ -427,6 +427,12 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
   if (tr) {
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
+      static const int ln8Mode = getenv("AF3_TINW8_LN") ? atoi(getenv("AF3_TINW8_LN")) : -1;
+      if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || (ln8Mode < 0 && (C == 320 || C == 448)))) {
+        tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1,
+                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
+        return true;
+      }
       if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
         WITH_PAIR_T(lnPlaneK<C, PT, true, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
         tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1);
@@ -439,6 +445,12 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
     triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
   } else {
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
+      static const int ln8Mode = getenv("AF3_TINW8_LN") ? atoi(getenv("AF3_TINW8_LN")) : -1;
+      if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || ln8Mode == 2 || (ln8Mode < 0 && (C == 320 || C == 448)))) {
+        tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1,
+                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
+        return true;
+      }
       if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
         WITH_PAIR_T(lnPlaneK<C, PT, false, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
         tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1);
