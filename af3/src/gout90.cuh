@@ -931,12 +931,10 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           q1 = fmaf(bflo(v1), bflo(v1), q1); q1 = fmaf(bfhi(v1), bfhi(v1), q1);
         }
       } else if constexpr (OPT && !E8 && !RELU) {
-        uint32_t res0[16], res1[16];
-        ldTile128(res0, res1, su(sPw), wiw, lane);
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
-          const uint32_t v0 = packB(bflo(res0[nb]) + acc[4 * nb],     bfhi(res0[nb]) + acc[4 * nb + 1]);
-          const uint32_t v1 = packB(bflo(res1[nb]) + acc[4 * nb + 2], bfhi(res1[nb]) + acc[4 * nb + 3]);
+          const uint32_t v0 = packB(bflo(x0[nb]) + acc[4 * nb],     bfhi(x0[nb]) + acc[4 * nb + 1]);
+          const uint32_t v1 = packB(bflo(x1[nb]) + acc[4 * nb + 2], bfhi(x1[nb]) + acc[4 * nb + 3]);
           y0[nb] = v0; y1[nb] = v1;
           s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
           if constexpr (GT_ALU) {
@@ -1035,16 +1033,18 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #endif
 #pragma unroll
       for (int e = 0; e < 4; ++e) fenceR4(af8[e]);
+      constexpr bool SPLIT_W2 = GT_HALF && EDGE;
+      uint32_t hf8[SPLIT_W2 ? 2 : 4][4];
 #pragma unroll 1
       for (int j = 0; GT_HALF && j < NHC / 2; ++j, w += 3) {
         // (GT_HALF: each 128-wide hidden step as two 64-wide halves, m64n64k32 - a2/b2 at 32 registers each, so the step's
-        // live set fits under setmaxnreg's 240 and ptxas stops serialising every wgmma of the kernel (C7512))
+        // live set fits under setmaxnreg's 240; on the EDGE specialization, split W2 overlaps W2_lo behind half(1)'s W1 + tanh)
         const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT, s3 = (w + 2) % L::NSLOT;
-        uint32_t hf8[4][4];
         barWait(wFull + s1, (w / L::NSLOT) & 1);
         barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
-        const uint64_t d1 = desc(sWu + s1 * 16384), d2 = desc(sWu + s2 * 16384);
+        const uint64_t d1 = desc(sWu + s1 * 16384), d2 = desc(sWu + s2 * 16384), d3 = desc(sWu + s3 * 16384);
         const uint32_t lo1 = (uint32_t)d1, hi1 = (uint32_t)(d1 >> 32), lo2 = (uint32_t)d2, hi2 = (uint32_t)(d2 >> 32);
+        const uint32_t lo3 = (uint32_t)d3, hi3 = (uint32_t)(d3 >> 32);
         auto half = [&](auto HF) {
           constexpr int H = decltype(HF)::value, O = H * 8192;
           float a2[32], b2[32];
@@ -1056,6 +1056,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           wgCommit();
           wgWait1();
           fenceF(a2);
+          if constexpr (SPLIT_W2) {
+            if (H == 1 || j > 0) { fenceR4(hf8[0]); fenceR4(hf8[1]); }
+          }
           if constexpr (H == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
           if constexpr (OPT && H == 1) { __syncwarp(); if (lane == 0) barArrive(wEmpty + s1); }
 #pragma unroll
@@ -1065,25 +1068,41 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           if constexpr (H == 1) { __syncwarp(); if (lane == 0) { if constexpr (!OPT) barArrive(wEmpty + s1); barArrive(wEmpty + s2); } }
 #pragma unroll
           for (int sl = 0; sl < 2; ++sl) {
+            constexpr int dstSl = SPLIT_W2 ? 0 : (2 * H);
 #pragma unroll
             for (int hh = 0; hh < 2; ++hh) {
               const int c0 = 4 * sl + 2 * hh, c1 = c0 + 1;
-              hf8[2 * H + sl][2 * hh] = e8x2(a2[4 * c0 + 0] * b2[4 * c0 + 0], a2[4 * c0 + 1] * b2[4 * c0 + 1]) |
+              hf8[dstSl + sl][2 * hh] = e8x2(a2[4 * c0 + 0] * b2[4 * c0 + 0], a2[4 * c0 + 1] * b2[4 * c0 + 1]) |
                                         (e8x2(a2[4 * c1 + 0] * b2[4 * c1 + 0], a2[4 * c1 + 1] * b2[4 * c1 + 1]) << 16);
-              hf8[2 * H + sl][2 * hh + 1] = e8x2(a2[4 * c0 + 2] * b2[4 * c0 + 2], a2[4 * c0 + 3] * b2[4 * c0 + 3]) |
+              hf8[dstSl + sl][2 * hh + 1] = e8x2(a2[4 * c0 + 2] * b2[4 * c0 + 2], a2[4 * c0 + 3] * b2[4 * c0 + 3]) |
                                             (e8x2(a2[4 * c1 + 2] * b2[4 * c1 + 2], a2[4 * c1 + 3] * b2[4 * c1 + 3]) << 16);
+            }
+          }
+          if constexpr (SPLIT_W2) {
+            fenceR4(hf8[0]); fenceR4(hf8[1]);
+            if constexpr (H == 0) {
+              barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
+              wgFence();
+              downFirstE8<0>(acc, hf8[0], lo3, hi3, j); mma128e8<32, 1>(acc, hf8[1], lo3, hi3);
+              wgCommit();
+            } else {
+              wgFence();
+              mma128e8<64, 1>(acc, hf8[0], lo3, hi3); mma128e8<96, 1>(acc, hf8[1], lo3, hi3);
+              wgCommit();
             }
           }
         };
         half(std::integral_constant<int, 0>{});
         half(std::integral_constant<int, 1>{});
-        barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
-        wgFence();
-        { const uint64_t d3 = desc(sWu + s3 * 16384); const uint32_t lo = (uint32_t)d3, hi = (uint32_t)(d3 >> 32);
-          downFirstE8<0>(acc, hf8[0], lo, hi, j); mma128e8<32, 1>(acc, hf8[1], lo, hi); mma128e8<64, 1>(acc, hf8[2], lo, hi); mma128e8<96, 1>(acc, hf8[3], lo, hi); }
-        wgCommit();
+        if constexpr (!SPLIT_W2) {
+          barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
+          wgFence();
+          downFirstE8<0>(acc, hf8[0], lo3, hi3, j); mma128e8<32, 1>(acc, hf8[1], lo3, hi3);
+          mma128e8<64, 1>(acc, hf8[2], lo3, hi3); mma128e8<96, 1>(acc, hf8[3], lo3, hi3);
+          wgCommit();
 #pragma unroll
-        for (int st = 0; st < 4; ++st) fenceR4(hf8[st]);
+          for (int st = 0; st < 4; ++st) fenceR4(hf8[st]);
+        }
       }
 #pragma unroll 1
       for (int j = 0; !GT_HALF && j < NHC / 2; ++j, w += 3) {
@@ -1135,6 +1154,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       }
       wgWait0();
       fenceF(acc);
+      if constexpr (SPLIT_W2) { fenceR4(hf8[0]); fenceR4(hf8[1]); }
 #pragma unroll
       for (int e = 0; e < 64; ++e) acc[e] *= p.inv2;
     } else if constexpr (RELU) {

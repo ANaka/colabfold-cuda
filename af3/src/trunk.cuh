@@ -840,9 +840,22 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
     const size_t nSlot = slotSrc ? slotSrc->size() : 0;
     const size_t needIdx = nChosen + nSlot;
     if (needIdx <= t.hostDrawIdxStride) {
-      if (!t.dMsaPool) {
-        t.dMsaPool = poolAllocT<int32_t>((size_t)t.P * n);
-        CK(cudaMemcpyAsync(t.dMsaPool, pool.packed, poolBytes, cudaMemcpyHostToDevice, STREAM));
+      // (opus: the input's own device copy of the pool where the batch segment holds one - every input tensor goes up with
+      // its segment, so a fold's copy of it was the same bytes a second time, 17 MB from pageable memory inside the fold.
+      // Looked up afresh each pass, never kept across inputs; t.dMsaPool only for a copy of our own. AF3_POOL_VIEW=0: the copy)
+      static const bool poolViewOn = !(getenv("AF3_POOL_VIEW") && !atoi(getenv("AF3_POOL_VIEW")));
+      const int32_t* poolDev = nullptr;
+      if (poolViewOn && !t.dMsaPool) {
+        const Entry& e = M.at("batch.msaPacked");
+        if ((e.kind == 't' || e.kind == 'i') && e.devOffset != Model::DROPPED && M.segs[e.seg].device && e.length >= (size_t)t.P * n)
+          poolDev = reinterpret_cast<const int32_t*>(M.dev("batch.msaPacked"));
+      }
+      if (!poolDev) {
+        if (!t.dMsaPool) {
+          t.dMsaPool = poolAllocT<int32_t>((size_t)t.P * n);
+          CK(cudaMemcpyAsync(t.dMsaPool, pool.packed, poolBytes, cudaMemcpyHostToDevice, STREAM));
+        }
+        poolDev = t.dMsaPool;
       }
       if (slotSrc && !t.dSlotChain) {
         t.dSlotChain = poolAllocT<int>(n);
@@ -859,7 +872,7 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
       if (nSlot) memcpy(hSlot + nChosen, slotSrc->data(), nSlot * sizeof(int));
       CK(cudaMemcpyAsync(t.dDrawIdx, hSlot, needIdx * sizeof(int), cudaMemcpyHostToDevice, STREAM));
       unpackMsaPoolK<<<blocks((size_t)t.S * n), 256, 0, STREAM>>>(
-          t.dMsaPool, t.dDrawIdx, nSlot ? (t.dDrawIdx + nChosen) : nullptr, t.dSlotChain,
+          poolDev, t.dDrawIdx, nSlot ? (t.dDrawIdx + nChosen) : nullptr, t.dSlotChain,
           t.S, t.n, t.slotChains, t.msaRows, t.deletion, t.msaMask, t.msaPairedRows, t.queryDrawn);
       return;
     }

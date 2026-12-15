@@ -541,7 +541,7 @@ All bit-exact changes match 7a2049cf identically under `AF3_TOUTGIN8_MIN=320` (3
 Bit-exact vs 2c9bd009 (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit; `test_flash90` D=16 boundary check on `n = 261, 522, 528, 529, 640, 641` with `rows = n` shows `non-finite 0` and identical 4-digit `relRMS` vs `AF3_FL_D16_RB=0`; 0 spills).
 
 - **Template-stack `D=16` `flash90K` resident bias (`af3/src/flash90.cuh`, `AF3_FL_D16_RB=1` default, `0` restores legacy non-RB path):**
-  - Routes `D == 16` (`4` template-stack attention calls per pass, 44 per fold) for `n <= 640` through `R=4, NST=4, RB=true, SPLIT_TAIL=true, BT=10, PEAKS=true, MASK_BIAS=true` with compile-time `SHORT_K` (`tail <= 32`) and `ex2h2`/`mmaOL16` SFU/Tensor overlap (`REG:80/84, STACK:0`).
+  - Routes `D == 16` (`4` template-stack attention calls per pass, 44 per fold) for `128 <= n <= 640` (`sms >= 114`) through `R=4, NST=4, RB=true, SPLIT_TAIL=true, BT=10, PEAKS=true, MASK_BIAS=true` with compile-time `SHORT_K` (`tail 1..16`, i.e., `(n - 1) % 64 < 16`) and `ex2h2`/`mmaOL16` SFU/Tensor overlap (`REG:80/84, STACK:0`).
   - Uses `BT = 10` (covering up to 640 keys without `O_BARS` aliasing) and keeps `MASK_BIAS` scoped to `RB && (K8 || D == 16)` so 16-bit `D=32` `flash90K` SASS is untouched.
   - Isolated `D=16` `flash90K` (44 calls): `261` `2.79 -> 2.29 ms` (-18%), `522` `15.83 -> 13.04 ms` (-2.79 ms); `test_flash90` at `n = 640, rows = 640`: `0.509 -> 0.409 ms` (-20%).
 - **9-warm-fold ABBA delta vs 2c9bd009:**
@@ -554,3 +554,26 @@ Bit-exact vs 2c9bd009 (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 52
 - **Denoiser `side`-outer epilogue + separate `out` ptr + pre-PDL `__syncthreads()` (`denoisegemm90.cuh`, `upswiglu90.cuh`):** cut 120 static SASS instructions (`712 -> 592` / `928 -> 808`, 36/36 bit-exact) but raised `f16Tile256*` registers (`154 -> 158/162`) and let consumer warps spin-poll `mbar_wait` behind `sX` issue, regressing diffusion +0.8/+3.5/+0.4/+1.2 ms across all 4 configs. Reverted.
 - **`AF3_PREACT=0` at 261 tokens (`gatedAddAdaLnSamplesK`):** reduced registers `40 -> 32` but regressed diffusion +3.1/+2.2 ms on 261 8-bit/16-bit. Kept `AF3_PREACT=1`.
 - **`D=16` `flash90K` `R=5, NST=3` variant:** spilled `STACK:16` and was slower at 261 (`2.58 vs 2.29 ms`) and noisier at 522 8-bit (+0.8 ms) than `R=4, NST=4` (`STACK:0`). Dropped.
+
+### 2026-12-15 Commit 52: 498.6 ms 8-bit (1.998x vs 28175e1d, min 497.7 ms, isolated min 496.0 ms) / 603.4 ms 16-bit (1.649x, min 600.0 ms); 522 tokens 1459.4 / 1694.7 ms (min 1455.8 / 1691.5 ms)
+
+Bit-exact vs 95cf10ad (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit on try 1; 4/4 identical SHA-256 on repeated `522 16-bit --recycles=10 --seed=42`; 0 spills, `C7512=0`).
+
+- **Borrowed `batch.msaPacked` device view (`af3/src/trunk.cuh`, `AF3_POOL_VIEW=1` default, `0` restores copy):**
+  - `fillMsaRows` reuses the batch segment's existing device copy via a fresh per-pass `M.dev("batch.msaPacked")` lookup when resident (`kind` `'t'` or `'i'`, `devOffset != Model::DROPPED`, `length >= P * n`), keeping `t.dMsaPool` exclusively for owned fallback copies and eliminating a duplicate 8.26 MB (261) / 16.51 MB (522) pageable H2D transfer per fold.
+  - Same-binary 9-warm-fold SXM ABBA (`AF3_POOL_VIEW=0 -> 1`): 261 8-bit `500.2 -> 499.1 ms` (-1.1 ms, min 496.0 ms; trunk `225.6 -> 223.8 ms`, -1.8 ms); 522 8-bit `1455.9 -> 1455.1 ms` (-0.8 ms; trunk `917.9 -> 916.2 ms`, -1.7 ms).
+- **Final-tile TMA store race fix in both fused pair kernels (`af3/src/tout90.cuh`, `af3/src/goutggin90.cuh`):**
+  - In `toutGin90K` and `goutgGin90K` (`pf == true`), the issuer now runs `cp.async.bulk.wait_group.read 0` on the final tile (`k > 0`) as well, ahead of the unconditional pair-store `barSync`, while guarding only the initial `k == 0` sync and next-tile `issueProd`/`issueX` on `k + 1 < nIter`. Prevents final-tile `Q` (`epi(0)`) from overwriting `sY`/`sXY` while the penultimate tile's `V` store is still reading it; restored 4/4 identical SHA-256 on repeated `522 16-bit --recycles=10`.
+- **`goutTrans90K` 16-bit register-resident `x0/x1` and `EDGE` E8 split-`W2` (`af3/src/gout90.cuh`):**
+  - 16-bit (`OPT && !E8 && !RELU`): reuses `x0/x1` from Phase 1a instead of reloading `sPw` (`-8 LDSM.x4`/tile, `REG:168 STACK:0`), cutting `goutTrans90K` on 522 16-bit from `178.5 -> 171.0 ms` (-7.5 ms) and 261 16-bit from `49.0 -> 48.3 ms`.
+  - 8-bit `EDGE` specialization (`SPLIT_W2 = GT_HALF && EDGE`): splits the `W2` WGMMA chain across `half(0)` and `half(1)` (`downFirstE8<0> + mma128e8<32,1>` after `half(0)`, `mma128e8<64,1> + mma128e8<96,1>` after `half(1)`, halving `hf8` from 16 to 8 registers) to overlap `W2_lo` behind `half(1)`'s `W1` and `tanh` (`131.0 -> 129.2 ms` on 522 8-bit, `REG:168 STACK:0`).
+- **9-warm-fold ABBA delta vs 95cf10ad:**
+  - 261 8-bit:  502.0 -> 498.6 ms (-3.4 ms, min 498.5 -> 497.7 ms; trunk 225.7 -> 224.1 ms, diff 259.2 -> 258.3 ms)
+  - 261 16-bit: 604.7 -> 603.4 ms (-1.3 ms, min 601.2 -> 600.0 ms; trunk 275.7 -> 274.4 ms, diff 310.3 -> 312.1 ms)
+  - 522 8-bit:  1460.3 -> 1459.4 ms (-0.9 ms, min 1455.1 -> 1455.8 ms; trunk 920.1 -> 918.3 ms, diff 489.3 -> 490.3 ms)
+  - 522 16-bit: 1699.1 -> 1694.7 ms (-4.4 ms, min 1694.0 -> 1691.5 ms; trunk 1080.6 -> 1074.4 ms, diff 564.4 -> 564.9 ms)
+
+**Measured and dropped on H100 SXM:**
+- **Rank-4 combined K+V TMA in 16-bit `MIXED` `flash90K` (`AF3_FL_KV4D`):** profiled flat on H100 SXM (`78.73 vs 78.79 ms` at 261 16-bit, `381.75 vs 381.29 ms` at 522 16-bit) while adding host tensor-map encoding overhead (+1.3 ms net on 522 16-bit ABBA). Reverted.
+- **`goutTrans90K` Phase 1a `Wg` zero-sum fold (`AF3_GT_GFOLD`) and 16-bit `y0/y1` register retention:** `y0/y1` retention spilled `STACK:32..48` across 16-bit Phase 2; E8 `GFOLD` compiled `STACK:0` but profiled flat (`130.05 -> 129.94 ms`, ABBA +0.8/+0.6 ms) because Phase 1a runs hidden behind `sX` TMA arrival. Reverted.
+- **`wgmma_wait<2>()` with `ch-2` refill in `upSwiglu2WgK` (`ST=3`), `f16Tile256ZeroYK`/`upSwigluF16_2Wg256K` (`ST=4`), and `fp8Ct2WgK` (`ST=5`):** regressed `ST=3` (+3.5/+6.8 ms) and `ST=4` (+0.7..+1.6 ms) due to shorter TMA lead time; on `fp8Ct2WgK<5,1536>`, `--profile` showed -4.2 ms (`57.46 -> 53.30 ms`) while live non-profiled 522 8-bit diffusion regressed +2.2 ms (`489.3 -> 491.5 ms`). Reverted.

@@ -279,14 +279,15 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       barWait(xFull + cw, ph);
       loadX();
     }
-    if (pf && k + 1 < nIter) {
-      if (k == 0) {                                                           // (the buffer free: every warp's words read, and those
-        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");      // generic reads ordered before the TMA's write - later
+    if (pf) {
+      if (k == 0 && k + 1 < nIter) {                                          // (the buffer free: every warp's words read, and those
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");        // generic reads ordered before the TMA's write - later
         barSync(1 + cw);                                                      // the epilogues' last barrier and the issuer's read
       }                                                                       // wait do both)
       if (issuer) {
-        asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-        issueX(k + 1);
+        if (k > 0 || k + 1 < nIter)
+          asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        if (k + 1 < nIter) issueX(k + 1);
       }
     }
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST

@@ -920,14 +920,17 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       barWait(fullProd + wg, k & 1);
       loadFa(isEdge);
     }
-    if (pf && k + 1 < nIter) {
+    // (and on the LAST tile too: the read wait drains the previous tile's V store out of sY (bias goes from registers) before this tile's
+    // Q epilogue (epi(0), no wait of its own) writes it - the pair store's barrier below orders the warps after it.
+    // Skipped there, the last tile's Q could overwrite sY under the previous tile's store; astra b2e85b0c, neon)
+    if (pf && (k > 0 || k + 1 < nIter)) {
       if (k == 0) {                                                           // (the buffer free: every warp's fragments read, and
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");      // those generic reads ordered before the TMA's write -
         barSync(1 + wg);                                                      // later the epilogues' last barrier and the issuer's
       }                                                                       // read wait do both)
       if (issuer) {
         asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-        issueProd(k + 1);
+        if (k + 1 < nIter) issueProd(k + 1);
       }
     }
     {

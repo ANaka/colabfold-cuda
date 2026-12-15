@@ -355,7 +355,23 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Even though `D=16` only runs 4 calls/recycle (44/fold), its legacy non-RB `R=4, NST=3` path re-read pair bias on every query tile (`15.83 ms/fold` at 522, `2.79 ms/fold` at 261).
   - Enabling `RB=true, SPLIT_TAIL=true, BT=10` (covering `n <= 640` with zero `O_BARS` aliasing), compile-time `SHORT_K`, `PEAKS=true`, `MASK_BIAS=true`, and `ex2h2`/`mmaOL16` overlap at `R=4, NST=4` stays completely spill-free (`REG:80/84 STACK:0`, 36/36 SHA-256 identical) and cuts `-18%` at 261 (`2.79 -> 2.29 ms`), `-2.79 ms` at 522 (`15.83 -> 13.04 ms`, trunk `-2.5/-3.0 ms`), and `-20%` at `n=640` (`0.509 -> 0.409 ms`).
   - Testing `R=5, NST=3` spilled `STACK:16` and lost at 261 (`2.58 vs 2.29 ms`) — always keep `STACK:0` `R=4, NST=4`.
-- **Pre-PDL `__syncthreads()` Consumer Spin-Poll Trap (`C51a`):**
-  - Moving `__syncthreads()` before `PDL_WAIT()` in `f16Tile256ZeroYK` + hoisting `side` outer in the epilogue cut `-120` SASS instructions (`712 -> 592`, 36/36 bit-exact) yet regressed diffusion across all 4 configs (`+0.8 / +3.5 / +0.4 / +1.2 ms`) because `f16Tile256*` registers rose `154 -> 158/162` AND placing `__syncthreads()` before `PDL_WAIT()` released all 255 non-zero threads into `mbar_wait` spin-polling while `tid == 0` was still issuing `sX` TMAs. Keep `__syncthreads()` *after* `sX` issue!
+- **Bundled Epilogue/Barrier Refactor Regression (`C51a`):**
+  - Bundling `side`-outer epilogue hoisting, a separate `out` pointer, and moving `__syncthreads()` before `PDL_WAIT()` in `f16Tile256ZeroYK`/`upSwigluF16_2Wg256*` cut `-120` static SASS instructions (`712 -> 592`, 36/36 bit-exact) yet regressed diffusion across all 4 configs (`+0.8 / +3.5 / +0.4 / +1.2 ms`). Plausible contributors include higher register usage (`154 -> 158/162` on `f16Tile256*`) and barrier timing ahead of `PDL_WAIT()`/`sX` issue, though the changes were reverted as a bundle without isolating each factor. Keep `__syncthreads()` after `sX` issue unless proven in isolation.
 - **Audit `CUPTI_ACTIVITY_KIND_MEMCPY` Around `foldStart`:**
   - Checking `nsys` memcpy records revealed that untouched `Model::copyUp()` already uploads `batch.msaPacked` (`8.26 MB` @ 261 / `16.51 MB` @ 522) before `foldStart`, so `fillMsaRows` (`AF3_GPU_MSA=1`) was allocating and uploading a duplicate copy (`0.81 ms` @ 261, `1.34 ms` @ 522) inside every warm fold. Always verify whether a batch tensor is already device-resident in `M` before adding custom H2D staging.
+
+
+---
+
+## 13. Commit 52 Playbook Additions (Breaking `2.00x` 8-bit & Sub-1695 ms 522 16-bit)
+
+- **Eliminate Duplicate Batch Uploads (`AF3_POOL_VIEW=1`):**
+  - Checking `CUPTI_ACTIVITY_KIND_MEMCPY` revealed `batch.msaPacked` (`kind == 'i'`, not `'t'`!) was already uploaded by untouched `Model::copyUp()` before `foldStart`. Reading a fresh borrowed `M.dev("batch.msaPacked")` view per pass (leaving `t.dMsaPool` exclusively for owned fallback copies) cut `-1.8 ms` trunk at 261 (`500.2 -> 499.1 ms`, `min 496.0 ms`) and `-1.7 ms` trunk at 522 on H100 SXM with 0 extra VRAM.
+- **Final-Tile TMA Store Race Pattern (`toutGin90K` & `goutgGin90K`):**
+  - In persistent ping-pong kernels with lookahead prefetch (`pf == true`), guarding `cp.async.bulk.wait_group.read 0;` inside `if (k + 1 < nIter)` leaves the final tile (`k == nIter - 1, k > 0`) without a drain for the penultimate tile's `V` TMA store before `epi(0)` overwrites the shared output buffer with `Q`! Always drain `wait_group.read 0` on `k > 0 || k + 1 < nIter` before an unconditional warpgroup barrier, and guard only `issueNext(k + 1)` with `k + 1 < nIter`. Restored 4/4 identical SHA-256 on repeated `522 16-bit --recycles=10`.
+- **Register-Resident `x0/x1` vs `y0/y1` & Split-`W2` in `goutTrans90K`:**
+  - Reusing `x0/x1` across Phase 1b in 16-bit `goutTrans90K` (`-8 LDSM.x4`/tile) stayed `REG:168 STACK:0` and delivered **`-7.5 ms` kernel / `-6.2..-8.7 ms` trunk on 522 16-bit** (`1694.7 ms` med, `min 1691.5 ms`!). Trying to also hold `y0/y1` across 16-bit Phase 2 exceeded the 240-reg budget (`STACK:32..48`) — always stop right at the `STACK:0` boundary.
+  - On 8-bit `EDGE` `goutTrans90K`, splitting `W2` (`downFirstE8<0> + mma128e8<32,1>` after `half(0)`, `mma128e8<64,1> + mma128e8<96,1>` after `half(1)`) halved `hf8[4][4] -> hf8[2][4]` and overlapped `W2_lo` behind `half(1)`'s `W1` + `tanh` (`-1.8..-2.7 ms` on 522 8-bit trunk).
+- **Hidden-Latency & `--profile`-vs-Live Traps:**
+  - `goutTrans90K` Phase 1a `Wg` zero-sum LN fold (`GFOLD`) cut 32 `LDS.64` + 64 `FFMA`/tile yet measured completely flat (`130.05 -> 129.94 ms`) because Phase 1a sits behind `sX` TMA arrival (`barWait(xFull)`).
+  - `fp8Ct2WgK<5, 1536>` `wgmma_wait<2>()` looked `-4.2 ms` faster under `--profile` (CUPTI serializing PDL), yet regressed live non-profiled 522 8-bit diffusion `+2.2 ms`! Always trust non-profiled interleaved ABBA over `--profile` for PDL-overlapping kernels.
