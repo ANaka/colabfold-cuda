@@ -448,4 +448,17 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Moving `ldTile128(res0, res1, sPw)` ahead of `wgWait0()` at the end of `W2(j=7)` scheduled cleanly in SASS (`8x LDSM.16.M88.4` between the final `HGMMA` and `WARPGROUP.DEPBAR.LE gsb0, 0x0`, `REG:168 STACK:0`, `114/114` SHA-256 identical) yet **regressed `goutTrans90K` 16-bit by `+6.7 ms` (`170.0 -> 176.8 ms` at 522, trunk `+5.5 ms`)** (candidate causes: SMEM read-port contention with `HGMMA`'s B-operand reads and/or delayed `wEmpty` arrival). Reverted.
 - **H100 SXM Streaming Roofline (`fable-bw.cu`, 2 GiB):**
   - `cudaMemcpy d2d: 3.03 TB/s`, `grid 8448x1024`: `copy 2.99 TB/s`, `read 3.20 TB/s`, `fill 3.25 TB/s` (`grid 132x256`: `copy 1.74 TB/s`, `read 1.27 TB/s` — shows why persistent 132-CTA kernels with only 256 threads need TMA/high-in-flight bytes to approach 3.0 TB/s!).
-  - At 522 tokens, `pair` is `69.8 MB` BF16 (`> 50 MB` L2), putting `toutg90K` / `toutGin90K` near the HBM3 streaming ceiling — further large trunk gains must eliminate full-pair HBM passes (starting with `TriOut -> TriIn`: `toutg90K` + `tin90K`, the last unfused pair boundary across 528 calls/fold = `36.9 GB` HBM traffic).
+  - At 522 tokens, `pair` is `69.8 MB` BF16 (`> 50 MB` L2), putting `toutg90K` / `toutGin90K` near the HBM3 streaming ceiling — further large trunk gains must come from compute-bound kernels (`flash90K` at `0.82 TB/s`, `goutTrans90K` at `0.93 TB/s`) or overlapping/cutting wasted work in the contraction chain.
+
+
+---
+
+## 20. Commit 59 Playbook Additions (Persistent `136`-Col `contract544NK`, Runtime Hint Overhead, & `flash90K` `MUFU.EX2.F16` SASS Floor)
+
+- **Persistent `136`-Column `m64n136k32` + TMA Epilogue Overlap (`tc8::contract544NK`, Fable):**
+  - Splitting `np=544` into `4 x 136 = 544` (eliminating `3 x 192 = 576` padding) shrinks resident `sB` from `104 KB` to `74 KB`, freeing `52 KB` for bank-conflict-free `[64][136]` BF16 staging (`sC`) so TMA stores overlap under the next row block's WGMMA on persistent `min(4*C, sms)` CTAs (`REG:128 STACK:0`, 114/114 SHA-256 + `AF3_LP32=0` bit-exact).
+  - Turning off `tin90K`'s early `PDL_TRIGGER()` in Commit 57 cut `contract544K`'s inclusive `nsys` billing from `103.4 -> 82.1 ms` (`69.3 us/call`) and doubled `contract544NK`'s win on GH200 (`-2.85 ms`); on H100 SXM it delivered `-1.5 ms` trunk (`901.3 -> 899.8 ms`, sub-900 ms trunk!) and `-2.29 ms` incl / `-2.03 ms` excl (`69.3 -> 67.4 us/call` incl, `67.5 -> 65.8 us/call` excl).
+- **Never Ship Runtime-Branched `L2::cache_hint` (`tin90K` `C59a` Trap):**
+  - Just like `C46A` (`+3 ms`) and `toutg90K` (`+2 ms`), adding runtime `createpolicy` + `.L2::cache_hint` to `tin90K` cost `+4.0 ms` on 522 8-bit even when `AF3_TIN_L2=0` (`1436.7 -> 1440.7 ms`), and marking `a+b` (`76/152 MB > 52.4 MB` L2) `evict_last` regressed `+4..+6 ms` trunk. Always test L2 hints as compile-time/template paths against an unhinted binary, and never mark buffers larger than L2 `evict_last`.
+- **SASS Discovery on `flash90K` (`0.82 TB/s`, `331 / 377 ms` excl @ 522):**
+  - `cuobjdump -sass` shows PTX `ex2.approx.f16x2` lowers on `sm_90` to **two scalar `MUFU.EX2.F16` + 1 `PRMT`** (`112 MUFU.EX2.F16` vs `56 HADD2`). At Hopper's 16 SFU ops/SM/cycle, ~582M attention scores at 522 represent a ~150 us/call (~180 ms/fold) pure SFU throughput floor — motivating a dual-pipe SFU + `HFMA2` minimax polynomial `exp2` probe!

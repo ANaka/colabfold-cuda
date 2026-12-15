@@ -90,6 +90,13 @@ TC8_DEVI void mma192(float (&d)[96], uint64_t da, uint64_t db) {
     : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),"+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),"+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),"+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),"+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),"+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),"+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),"+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),"+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67]),"+f"(d[68]),"+f"(d[69]),"+f"(d[70]),"+f"(d[71]),"+f"(d[72]),"+f"(d[73]),"+f"(d[74]),"+f"(d[75]),"+f"(d[76]),"+f"(d[77]),"+f"(d[78]),"+f"(d[79]),"+f"(d[80]),"+f"(d[81]),"+f"(d[82]),"+f"(d[83]),"+f"(d[84]),"+f"(d[85]),"+f"(d[86]),"+f"(d[87]),"+f"(d[88]),"+f"(d[89]),"+f"(d[90]),"+f"(d[91]),"+f"(d[92]),"+f"(d[93]),"+f"(d[94]),"+f"(d[95])
     : "l"(da), "l"(db), "n"(SD));
 }
+template <int SD>
+TC8_DEVI void mma136(float (&d)[68], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n136k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,%64,%65,%66,%67}, %68, %69, %70, 1, 1;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),"+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),"+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),"+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),"+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),"+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),"+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),"+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),"+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67])
+    : "l"(da), "l"(db), "n"(SD));
+}
 #endif
 
 __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Params p) {
@@ -196,8 +203,10 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
 // fullItems = ((3*C)/sms)*sms run rb=0..2 (0 idle SMs in main waves) while remainder splits 3-way into 1-rb CTAs, PDL both sides.
 struct Params544 {
   CUtensorMap ma128, ma32, mb128, mb32;
+  CUtensorMap mp;                // (contract544NK: the product bf16 [C][np][np], box {136, 64, 1}, unswizzled)
   __nv_bfloat16* out;
   int np, ldC, fullItems;
+  int items;                     // (contract544NK: 4 C)
   size_t csC;
   float alpha;
   int trig;
@@ -332,6 +341,155 @@ __global__ void __launch_bounds__(512, 1) contract544K(const __grid_constant__ P
 #endif
 }
 
+// (fable) contract544NK: contract544K in items of 136 columns of b - four a channel, 4 x 136 = 544, so none of the columns
+// computed is padding (three of 192 make 576) - on persistent blocks, with the store off the tensor cores' path:
+//  - b's block is 74 KB (104), which leaves room beside the four stages of a for the row block's product staged in shared
+//    memory, [64][136] bf16 a warpgroup, stored by TMA while the next row block's products run (tc8::contractK's epilogue).
+//    contract544K's goes to global memory in 12 16-byte stores a thread behind two rounds of shuffles, some 370
+//    instructions a thread and 1.9 us a row block in which its tensor cores wait. Row-major at 68 words a row a warp's
+//    32 stores land in 32 banks ((4 rr + 4 j + tig) mod 32 over the eight rows and four threads of a store);
+//  - grid = min(items, SMs) and a block takes the items bid, bid + grid, ...: the loads run on across them, so the
+//    next item's planes come in under this one's last products and store, where a block an item starts with ~5 us
+//    of nothing but loads.
+// The sums are the same sums in the same order (a row of a against a row of b over K, four k-32 steps a tile): the same
+// bytes as contract544K. On a 132-SM GH200, 128 channels at np 544: 62.5 -> 56.6 us a call back to back, where every
+// plane comes from DRAM; in the trunk, behind the kernel that wrote the planes, -1.4 ms at 522 tokens in 8-bit (four
+// alternating rounds: -0.9, -0.2, -1.4, -3.0). The kernel moves 151.6 MB a call at ~2.7 TB/s on a card that streams
+// 3.4-3.8: what is left is bytes, not instructions. AF3_TC544_N=0: contract544K.
+constexpr int BN5N = 136, BT128_N = BN5N * 128, BT32_N = BN5N * 32, B_ALLN = (4 * BT128_N + BT32_N + 1023) & ~1023;
+constexpr int CBN = 64 * BN5N * 2;
+constexpr int SMEM544N = B_ALLN + ST544 * AT128_6 + 3 * CBN + 16 * 8 + 1024;
+static_assert(SMEM544N <= 232448 && (BT128_N % 1024) == 0 && (CBN % 128) == 0, "tc8::contract544NK shared memory");
+
+__global__ void __launch_bounds__(512, 1) contract544NK(const __grid_constant__ Params544 p) {
+#if LF_TC8
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
+  uint8_t* sB = smem;                                           // [4 tiles 136 x 128][136 x 32], 128B / 32B swizzle
+  uint8_t* sA = sB + B_ALLN;                                    // [4 stages][192 x 128]
+  uint8_t* sC = sA + ST544 * AT128_6;                           // [3 warpgroups][64][136] bf16
+  uint64_t* aFull = reinterpret_cast<uint64_t*>(sC + 3 * CBN);
+  uint64_t* aEmpty = aFull + ST544;
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const int bid = (int)blockIdx.x, gridN = (int)gridDim.x;
+  const int nItems = (p.items - bid + gridN - 1) / gridN;
+  if (tid == 0) {
+    pfTmaps(&p.ma128, &p.ma32, &p.mb128, &p.mb32, &p.mp);
+#pragma unroll
+    for (int s = 0; s < ST544; ++s) { barInit(aFull + s, 1); barInit(aEmpty + s, 3); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  PDL_WAIT();
+  if (p.trig == 1) { PDL_TRIGGER(); }
+
+  constexpr int NKT = 5;
+  if (wg == 3) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+    if (tid == 384) {
+      // (seq runs on across the items. A stage is refilled once the three warpgroups' products on it are done; with it, on an
+      // item's first row block, goes b's tile kt - four loads after the last products on that tile, tile kt of the item
+      // before's last row block: the stage this load waited for held the tile after it)
+      int seq = 0;
+      for (int it = 0; it < nItems; ++it) {
+        const int item = bid + it * gridN, c = item >> 2, n0 = (item & 3) * BN5N;
+        for (int rb = 0; rb < 3; ++rb) {
+#pragma unroll
+          for (int kt = 0; kt < NKT; ++kt, ++seq) {
+            const int slot = seq & 3;
+            if (seq >= ST544) { barWait(aEmpty + slot, ((seq - ST544) >> 2) & 1); }
+            if (kt < 4) {
+              barExpect(aFull + slot, (uint32_t)(AT128_6 + (rb == 0 ? BT128_N : 0)));
+              tma3(su(sA) + (uint32_t)(slot * AT128_6), &p.ma128, aFull + slot, kt * 128, rb * BM544, c);
+              if (rb == 0) { tma3(su(sB) + (uint32_t)(kt * BT128_N), &p.mb128, aFull + slot, kt * 128, n0, c); }
+            } else {
+              barExpect(aFull + slot, (uint32_t)(AT32_6 + (rb == 0 ? BT32_N : 0)));
+              tma3(su(sA) + (uint32_t)(slot * AT128_6), &p.ma32, aFull + slot, 512, rb * BM544, c);
+              if (rb == 0) { tma3(su(sB) + (uint32_t)(4 * BT128_N), &p.mb32, aFull + slot, 512, n0, c); }
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 152;\n" ::: "memory");
+  const uint32_t sA_wg = su(sA) + (uint32_t)(wg * 64 * 128);
+  const uint32_t sA_wg32 = su(sA) + (uint32_t)(wg * 64 * 32);
+  const uint32_t sB_u = su(sB);
+  const float al = p.alpha;
+  const bool wgLead = (wiw == 0 && lane == 0);
+  uint8_t* myC = sC + wg * CBN;
+  const uint32_t rr = (uint32_t)(16 * wiw + g);
+  bool stored = false;
+
+  int seq = 0;
+  for (int it = 0; it < nItems; ++it) {
+    const int item = bid + it * gridN, c = item >> 2, n0 = (item & 3) * BN5N;
+    for (int rb = 0; rb < 3; ++rb) {
+      float acc[68]{};
+#pragma unroll
+      for (int kt = 0; kt < NKT; ++kt, ++seq) {
+        const int slot = seq & 3, ph = (seq >> 2) & 1;
+        barWait(aFull + slot, ph);
+        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+        if (kt < 4) {
+          const uint32_t a0 = sA_wg + (uint32_t)(slot * AT128_6);
+          const uint32_t b0 = sB_u + (uint32_t)(kt * BT128_N);
+          if (kt == 0) { mma136<0>(acc, desc128(a0), desc128(b0)); }
+          else         { mma136<1>(acc, desc128(a0), desc128(b0)); }
+          mma136<1>(acc, desc128(a0 + 32), desc128(b0 + 32));
+          mma136<1>(acc, desc128(a0 + 64), desc128(b0 + 64));
+          mma136<1>(acc, desc128(a0 + 96), desc128(b0 + 96));
+        } else {
+          const uint32_t a0 = sA_wg32 + (uint32_t)(slot * AT128_6);
+          const uint32_t b0 = sB_u + (uint32_t)(4 * BT128_N);
+          mma136<1>(acc, desc32(a0), desc32(b0));
+        }
+        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+        if (kt >= 1) {
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          if (wgLead) { barArrive(aEmpty + ((seq - 1) & 3)); }
+        }
+      }
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+      if (wgLead) { barArrive(aEmpty + ((seq - 1) & 3)); }
+      if (p.trig == 2 && rb == 2 && it + 1 == nItems) { PDL_TRIGGER(); }
+#pragma unroll
+      for (int i = 0; i < 68; ++i) { asm volatile("" : "+f"(acc[i]) :: "memory"); }
+      // (the row block before's store has read the staging - it had this block's products to do it in; the barrier holds the
+      // warpgroup's other warps to that)
+      if (stored) {
+        if (wgLead) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
+      }
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+      // (alpha 1 - AF3's - is no multiply: x * 1 is x, the same bytes)
+      auto stage = [&](auto sc) {
+#pragma unroll
+        for (int j = 0; j < 17; ++j) {
+          *reinterpret_cast<uint32_t*>(myC + rr * (BN5N * 2) + (8 * j + 2 * tig) * 2) = packB(sc(acc[4 * j]), sc(acc[4 * j + 1]));
+          *reinterpret_cast<uint32_t*>(myC + (rr + 8) * (BN5N * 2) + (8 * j + 2 * tig) * 2) = packB(sc(acc[4 * j + 2]), sc(acc[4 * j + 3]));
+        }
+      };
+      if (al == 1.f) { stage([](float x) { return x; }); }
+      else { stage([al](float x) { return x * al; }); }
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+      // (rows and columns past np: the map clips them)
+      if (wgLead) {
+        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                     :: "l"(&p.mp), "r"(su(myC)), "r"(n0), "r"(rb * BM544 + wg * 64), "r"(c) : "memory");
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+      }
+      stored = true;
+    }
+  }
+  if (wgLead) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
+#endif
+}
+
 inline CUtensorMap map3L544(const void* ptr, int np, int ldA, size_t csA, int C,
                             uint32_t boxC, uint32_t boxR, CUtensorMapSwizzle sw) {
   return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ptr,
@@ -350,14 +508,29 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
   if (np > NPMAX) {
     if (!env544 || np <= 512 || np > 544 || (((uintptr_t)p & 15) != 0)) return false;
     static const int sms = [] { int dev = 0, s = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+    // (fable) contract544NK, above: 136-column items on persistent blocks. AF3_TC544_N=0: contract544K
+    static const int envN = getenv("AF3_TC544_N") ? atoi(getenv("AF3_TC544_N")) : 1;
+    const uint32_t bn = envN ? (uint32_t)BN5N : (uint32_t)BN544;
     Params544 pr{};
     pr.ma128 = map3L544(a, np, np, cs, C, 128u, (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_128B);
     pr.ma32  = map3L544(a, np, np, cs, C, 32u,  (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_32B);
-    pr.mb128 = map3L544(b, np, np, cs, C, 128u, (uint32_t)BN544, CU_TENSOR_MAP_SWIZZLE_128B);
-    pr.mb32  = map3L544(b, np, np, cs, C, 32u,  (uint32_t)BN544, CU_TENSOR_MAP_SWIZZLE_32B);
+    pr.mb128 = map3L544(b, np, np, cs, C, 128u, bn, CU_TENSOR_MAP_SWIZZLE_128B);
+    pr.mb32  = map3L544(b, np, np, cs, C, 32u,  bn, CU_TENSOR_MAP_SWIZZLE_32B);
     pr.out = p; pr.np = np; pr.ldC = np; pr.csC = cs; pr.alpha = alpha;
     static const int trig544 = pdlTrigMode("AF3_TC544_TRIG");
     pr.trig = trig544;
+    if (envN) {
+      // (np > 512: each of the 64-row stores has rows inside the plane, each item columns)
+      pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)np, (uint64_t)np, (uint64_t)C }, { (uint64_t)np * 2, (uint64_t)cs * 2 },
+                         { (uint32_t)BN5N, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+      pr.items = 4 * C;
+      const unsigned gridN = (unsigned)std::min(pr.items, sms);
+      static LF_TLS bool attrN = false;
+      if (!attrN) { smemAttrNamed(contract544NK, (size_t)SMEM544N, "tc8::contract544NK"); attrN = true; }
+      if (env == 2 || env544 == 2) contract544NK<<<gridN, 512, (size_t)SMEM544N, STREAM>>>(pr);
+      else pdlLaunch(contract544NK, dim3(gridN), dim3(512), (size_t)SMEM544N, pr);
+      return true;
+    }
     const int totalItems = C * 3;
     // (the remainder split three ways only where that saves a row-block wave - not at 128 channels on 132 SMs; AF3_TC8_544_SPLIT=1: always)
     static const int splitEnv = getenv("AF3_TC8_544_SPLIT") ? atoi(getenv("AF3_TC8_544_SPLIT")) : 0;
