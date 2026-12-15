@@ -956,10 +956,10 @@ inline bool use8Float(int C, int I, size_t rows) {
   static const bool on384 = !(getenv("AF3_GLU90_FLOAT384") && !atoi(getenv("AF3_GLU90_FLOAT384")));
   return mode > 0 && (C == 192 || (on384 && C == 384) || (mode >= 2 && C == 256)) && I % HN == 0 && rows >= 16384;
 }
-// GH200 0cbd4bb: keep 384-ch (OpenDDE) gated activation bf16 (long tail past 896 loses 0.3-0.9 pLDDT at length in e4m3).
+// Hopper e4m3 pair transition down-projection: C==384 (OpenDDE) uses hsc=0.25 (range +-1792, 0 ppm clipping across 545B+ bytes at 783 tok).
 inline bool down8On(int C) {
   static const int forced = getenv("AF3_GLU90_DOWN8") ? atoi(getenv("AF3_GLU90_DOWN8")) : -1;
-  return forced >= 0 ? forced != 0 : C != 384;
+  return forced >= 0 ? forced != 0 : true;
 }
 
 struct Packed8 { uint8_t* w1; uint8_t* w2; float s1; float s2; };
@@ -1027,7 +1027,8 @@ inline void up8Bf16(const __nv_bfloat16* x, size_t rows, int C, int I, const std
 
 inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I, const std::string& pre,
                     uint8_t* x8, uint8_t* gated8) {
-  static const float hsc = getenv("AF3_GLU90_HSC") ? (float)atof(getenv("AF3_GLU90_HSC")) : 2.f;
+  static const float hscEnv = getenv("AF3_GLU90_HSC") ? (float)atof(getenv("AF3_GLU90_HSC")) : 0.f;
+  const float hsc = hscEnv > 0.f ? hscEnv : ((C == 384) ? 0.25f : 2.f);
   const Packed8 w = packed8(pre, C, I, true);
   const float* gamma = W(pre + ".inputLayerNormScale");
   const float* beta = W(pre + ".inputLayerNormOffset");

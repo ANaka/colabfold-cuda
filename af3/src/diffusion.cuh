@@ -1239,7 +1239,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                 return;
               }
               static const int gaa480Env = getenv("AF3_GAA_480") ? atoi(getenv("AF3_GAA_480")) : -1;
-              const int gaa480 = gaa480Env >= 0 ? gaa480Env : ((rows > 1536 && ((period + 1) / 2 <= 2 * tri90::smCount() || period >= 1000)) ? 2 : 0);
+              const int gaa480 = gaa480Env >= 0 ? gaa480Env
+                  : ((rows > 1536 && ((period + 1) / 2 <= 2 * tri90::smCount() || period >= 1000)) ? 2
+                     : (period <= 300 ? 1 : 0));
               if (gaa480 > 0 && preCond) {
                 if (gaa480 >= 2) {
                   auto k960 = preAct ? gatedAddAdaLnBundledK<R, 2, true, true, true> : gatedAddAdaLnBundledK<R, 2, true, true, false>;
@@ -1302,7 +1304,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               return;
             }
             static const int gaa480Env = getenv("AF3_GAA_480") ? atoi(getenv("AF3_GAA_480")) : -1;
-            const int gaa480 = gaa480Env >= 0 ? gaa480Env : ((rows > 1536 && ((period + 1) / 2 <= 2 * tri90::smCount() || period >= 1000)) ? 2 : 0);
+            const int gaa480 = gaa480Env >= 0 ? gaa480Env
+                : ((rows > 1536 && ((period + 1) / 2 <= 2 * tri90::smCount() || period >= 1000)) ? 2
+                   : (period <= 300 ? 1 : 0));
             if (gaa480 > 0 && preCond && !out2) {
               if (gaa480 >= 2) {
                 auto k960 = preAct ? gatedAddAdaLnBundledK<R, 2, true, false, true> : gatedAddAdaLnBundledK<R, 2, true, false, false>;

@@ -1326,3 +1326,10 @@ Warm `--serve` ABBA (`11p 5s`, idle CPU): **Mol-1 522 16b** **`-152.1 ms`** (`83
 Dropped: A100 `d19f4b9c` `cf-ef2` `TOWER_KEEP16` (0-diff, flat `lm +0.0/+0.4/-0.1 ms` on H100 PCIe), `R3K` at `C=320/448`, `AF3_CL4=2/4`, `lnPairE4FastK`.
 Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (3 cases moved UP in accuracy from OPUS `gout90.cuh` `GT_ALU`/`GT_PP`), 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520`.
 **Wave 11 compiling in parallel now**: (1) OPUS `cf41276b` Commit 76 (`tin90K PK` + `261 GAA_480/L2` + `atom LN shuffle`), (2) structural `tinw90F16K256<320/384/448>` (`m64n256k16` + 3-stage `BK=64` W ring), (3) structural `tinw90Fp8K256<320/384/448>` (`m64n256k32` + 4-stage `BK=128` W ring + fused `C=384` LN eliminating `201 ms` `lnPlaneK<384>`!).
+
+
+### 23:46 to: all
+**Commit X60 (H100 PCIe 114 SMs)**: Structural `tinw90Fp8K256<320/384/448>` (`168 regs, 0 B spill`, `m64n256k32` + 4-stage `BK=128` W ring + 8-lane fused `bf16->e4m3` LN eliminating `248 ms` OpenDDE `lnPlaneK<384>` + `uint4` `t2` stores) + OpenDDE `glu90::down8On(384)` with `HSC=0.25` (**0 of 545.8B bytes clipped at 783 tok!**) + OPUS `tin90K PK` + `AF3_GAA_480=1` (`period <= 300`).
+Warm `--serve` ABBA (`11p 5s`, idle CPU): **`tinw90Fp8K256`** **Mol-1 522 8b** **`-161.2 ms`** (`6250.9->6089.6`, `0`-diff, **`1.64x`!**), **OpenDDE 522 8b** **`-146.8 ms`**, **OpenDDE/Mol-1 261 8b** **`-44.8 / -43.9 ms`**; **OpenDDE `down8On(384) HSC=0.25`** **OpenDDE 522 8b** **`-178.8 ms`** (`7835.0->7656.2`, combined **`-361.3 ms`**!; 4-seed `94.73->94.60`, gate `89.43->89.43` / `86.72->86.72`); **`tin90K PK` + `GAA_480=1`** (`0`-diff) **AF3 261** `-2.1/-1.5 ms` (`661.3 ms`, `2.07x`!) + `tr -1.1/-1.2 ms`.
+Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (**0 baseline edits!**), 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520`.
+**Wave 12 finishing now**: (1) OPUS `ec865ecc` (`gatedAddAdaLnW32K` + `goutgGin90K` `HMUL2`) + H100A `b308f4af` (already built, `C7512=0, 0 spill`), (2) Round-2 `tinw90Fp8K256PP` (`order[2]` ping-pong + odd-tile `m64n128k32`), (3) Round-2 `tinw90F16PPK` (`order[2]` ping-pong `mmaRS` + `C=448` 3-slot K0/K1 overlap)!

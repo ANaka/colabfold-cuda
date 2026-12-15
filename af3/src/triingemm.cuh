@@ -428,7 +428,8 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   if (tr) {
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
       static const int ln8Mode = getenv("AF3_TINW8_LN") ? atoi(getenv("AF3_TINW8_LN")) : -1;
-      if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || (ln8Mode < 0 && (C == 320 || C == 448)))) {
+      static const bool fp8_256 = !(getenv("AF3_TINW8_256") && !atoi(getenv("AF3_TINW8_256")));
+      if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
         tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1,
                        reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
         return true;
@@ -446,7 +447,8 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   } else {
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
       static const int ln8Mode = getenv("AF3_TINW8_LN") ? atoi(getenv("AF3_TINW8_LN")) : -1;
-      if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || ln8Mode == 2 || (ln8Mode < 0 && (C == 320 || C == 448)))) {
+      static const bool fp8_256 = !(getenv("AF3_TINW8_256") && !atoi(getenv("AF3_TINW8_256")));
+      if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || ln8Mode == 2 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
         tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1,
                        reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
         return true;

@@ -3978,3 +3978,18 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
 - **Measured and dropped on 114-SM H100 PCIe (do not repeat)**:
   - A100 `d19f4b9c` `cf-ef2` `TOWER_KEEP16`: 0-diff byte-exact, flat on H100 PCIe (`lm +0.0/+0.4/-0.1 ms` on `ef2-full`/`ef2-fast` 261/522 16b/8b).
   - `AF3_CL4=2/4` (`clusterX=2/3` at 522: `+4.0 / +35.9..+53.4 ms`), `toutW90F16R3K` at `C=320/448` (`+30.8/+7.3 ms`, 255 regs + 12 B spill at `C=448`), `goutTrans3K` at `n<640` (`+1.5/+1.1 ms`), `glu90::lnPairE4FastK` (`-0.2/-0.4 ms`, HBM-bound).
+
+
+### Commit X60 (`neon-opt-h100`): Structural `tinw90Fp8K256<320/384/448>` (`m64n256k32` + fused `C=384` LN) + OpenDDE `glu90::down8On(384)` (`HSC=0.25`) + OPUS `tin90K PK` + `AF3_GAA_480=1`
+- **Changes (`ZERO C7512/C7520`, `af3/gate.py` 20/20 + 32/32 `0.0000 A` with ZERO baseline edits, 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites across AF3 261/522, Mol-1 522, OpenDDE 522)**:
+  - `af3/src/tinw90.cuh` + `af3/src/triingemm.cuh`: structural redesign `tinw90Fp8K256<320/384/448>` (`168 regs, 0 B stack/spill`, `AF3_TINW8_256=1` default): `sA8` in SMEM (`48/48/64 KB`) + 8-lane fused `bf16->e4m3` LN enabled for ALL `C=320/384/448` (eliminating 100% of OpenDDE `lnPlaneK<384>` = `22.6 ms/pass` = `248 ms/fold`!) + `m64n256k32` + 4-stage `BK=128` W ring (`128 KB`) + 384-thread warp-specialized streaming + `vectorGate=true` `uint4 STG.128` for `t2` + `uint4 STG.128` `a`/`b` (`0`-diff bit-exact on Mol-1 261/522, `94.80->94.80` on OpenDDE 522).
+  - `af3/src/glu90.cuh`: enabled `down8On(384)` with `hsc = (C == 384) ? 0.25f : 2.f` (range `+-1792`, **0 of 545.8B bytes clipped (0 ppm)** at 783 tokens; 4-seed OpenDDE 522 `94.733->94.600`, OpenDDE 783 `93.43->93.26`, `opendde-6mrr` `89.43->89.43`, `opendde_v2-6mrr` `86.72->86.72` RMSD `1.888->1.872 A`).
+  - `af3/src/tin90.cuh`: borrowed OPUS `cf41276b` compile-time `PK` specialization on `N64PP` (`0`-diff bit-exact; dropped OPUS `cf41276b`'s `atomFfn90LnTK` `AF3_ATOM_LNI` which injected 3x `C7519` and regressed `df +4.7/+6.7 ms` on our `NA=96 S5`).
+  - `af3/src/diffusion.cuh`: enabled `AF3_GAA_480=1` for `period <= 300` in both 8-bit and 16-bit (`0`-diff bit-exact; OPUS's `period <= 2*smCount()` missed 261 on 114 SMs).
+- **Warm `--serve` ABBA vs X59 (`11p 5s`, idle CPU)**:
+  - `tinw90Fp8K256`: **Mol-1 522 8b** `6250.9 -> 6089.6` (**`-161.2 ms`**, tr `-152.4`, `0`-diff, **`1.64x` Mol-1 8-bit!**), **OpenDDE 522 8b** `8017.5 -> 7870.7` (**`-146.8 ms`**, tr `-145.5`), **OpenDDE 261 8b** `2234.8 -> 2190.0` (**`-44.8 ms`**), **Mol-1 261 8b** `1811.1 -> 1767.2` (**`-43.9 ms`**, `0`-diff).
+  - OpenDDE `glu90::down8On(384)` (`HSC=0.25`) on top of `tinw90Fp8K256`: **OpenDDE 522 8b** `7835.0 -> 7656.2` (**`-178.8 ms`**, tr `-176.8`; combined **`-361.3 ms`**!).
+  - `tin90K PK` (`EXACT`): **AF3 261** `tr -1.1 ms` 8b / `-1.2 ms` 16b.
+  - `AF3_GAA_480=1` (`EXACT`): **AF3 261 8b** `663.4 -> 661.3` (**`-2.1 ms`**, `2.07x` at 261!), **AF3 261 16b** `809.3 -> 807.8` (**`-1.5 ms`**, `df -2.3`).
+- **Round-1 structural tuning note (`tinw90F16K256`)**:
+  - Round 1 (`m64n256k16` SS + 3-stage `BK=64` W ring, `168 regs, 0 B spill, 0`-diff BIT-EXACT across all 4 wide-pair 16b configs) regressed `+135.6/+141.4 ms` on OpenDDE/Mol-1 522 16b due to moving `A` from registers (`mmaRS`) into SMEM (`mmaSS`), wasting 1 odd tile at `C=320/384`, and lacking inter-WG ping-pong. Round 2 (`tinw90F16PPK`: `mmaRS` + `order[2]` ping-pong + 3-slot `C=448` ring + `wgmma_wait<1>` K0/K1 overlap) is compiling in Wave 12 now!
