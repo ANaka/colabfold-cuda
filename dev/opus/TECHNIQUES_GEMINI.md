@@ -774,3 +774,24 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   4. **Never Split Predicated Loads Into Separate Branches Before `LDSM`:** Splitting `if (p.qBias)` out of `flash90K`'s Q-load loop broke `ptxas`'s cross-loop hoisting of 4 score-bias `LDSM`s (`50 -> 7` insn offsets ahead of `HGMMA`), whereas keeping predicated `@P0 LDG.E` restored a `63`-offset lead.
   5. **Single-Thread Ordered TMA Prologue Beats 4-Leader Parallel TMA Issue (`f16ZeroY1WgK`):** Splitting 8-stage TMA prologue across 4 warp leaders shortened static prologue code (`0c90 -> 06b0`) yet regressed `+1.55 ms` because concurrent TMA issue contended with stage `0`.
   6. **1-Wave `126`-CTA Clusters Win (`63/66` Slots), Full `132`-CTA Clusters Lose:** Zero-barrier `cl=(1, 2, 1)` won on `21 x 6 = 126`-CTA `1WG` `outProj` and `downProj` (`6` spare SMs prevent GPC packing stalls), while regressing `+1.95/+2.15 ms` on `11 x 12 = 132`-CTA `2WG` `QKVG`/`upSwiglu`.
+
+---
+
+### Commit 78 (`AF3_GT_HACC`, `AF3_UP_HACC` 261+522, and Byte-Exact `tok90` `prepEpi`)
+- **Selective `.f16.f16.f16` WGMMA Accumulators (`af3/src/gout90.cuh`, `af3/src/upswiglu90.cuh`, `AF3_GT_HACC=0` / `AF3_UP_HACC=0` fallbacks):**
+  - Only keep `.f16.f16.f16` arms that are individually proven both faster and accurate: `goutTrans90K` (`AF3_GT_HACC=1`, `-4.1 ms` `261` / `-6..-7 ms` `522`) and `upSwigluF16_2Wg256K` + `upSwigluF16_2Wg256WsPersistK` (`AF3_UP_HACC=1`, `REG 154->92` / `156->91`, `64->0 F2FP`, first `STG` `67->53` / `44->32` slots past `wait0`, isolated diff `-1.20 ms` `261` / `-5.40 ms` `522`; `0.0046 A` at `261`, `0.025 A` per-chain on real-MSA `5caj_522`).
+  - Drop neutral/slower `.f16.f16.f16` arms (`goutgGin90K`, `f16Tile256ZeroYK`, `f16ZeroY1WgK`/`2WgK` `outProj`/`downProj` — `downProj`/`outProj` are TMA/L2-traffic bound, not tensor-issue or epilogue-pack bound, so halving accumulator registers did not help).
+  - Workaround for `nvcc`/`cudafe++` segfault on `std::conditional_t<HACC, uint32_t, float> (&acc)[ACC_N]` in lambda parameters: split explicit `issueH`/`storeTileH(uint32_t (&acc)[64])` alongside `issue`/`storeTile(float (&acc)[128])`.
+- **Byte-Exact `tok90` `prepEpi` Epilogue Overlap (`af3/src/tok90.cuh`, `REG:96/80 STACK:0`, `0` diff lines):**
+  - Hoist `l0`/`l1` row-sum shuffles, `inv0`/`inv1` reciprocals, `barWait(qFull+1)`, and `ldsm4x(G)` ahead of the final `wgWait0()` reusing dead `qa[3][4]` registers (`R2` first `STG` `+256 -> +201` slots past `wait0`; isolated `-1.50 ms` `261 16b`, `-0.40 ms` `261 8b`).
+- **Clean 4-Mode Idle-CPU SXM Warm ABBA vs Commit 77 (`ec865ecc`, `76/76` byte-exact files on 8b and `HACC=0`):**
+  - `261 8b` (`n=12`/arm): `470.50 -> 469.85 ms` (`-0.65 ms`, min `464.10 ms`, `2.12x` vs `28175e1d`)
+  - `261 16b` (`n=12`/arm): `556.75 -> 553.65 ms` (`-3.10 ms`, mean `-2.97 ms`, min `548.80 ms`, `1.80x` vs `28175e1d`)
+  - `522 8b` (`n=8`/arm): `1311.05 -> 1311.35 ms` (`+0.30 ms`, mean `-0.64 ms`, min `1307.80 ms`)
+  - `522 16b` (`n=8`/arm): `1553.80 -> 1539.15 ms` (`-14.65 ms`, mean `-16.59 ms`, min `1529.40 ms`; trunk `-9.10`, diff `-6.00`)
+- **New Hopper Architectural Laws & Pruned Experiments (Commit 78):**
+  1. **Never Trade 3,960-Warp PDL-Overlapped Bandwidth for 84-Warp Single-Winner Fusion:** Standalone `GAA_480` already preloads `gate`/`scale`/`shift`/`act` under PDL across `261` CTAs (`3,960` warps) in `3.20-3.33 us` exposed; fusing `GAA` into the single winning CTA of `outProj`/`downProj` serialized 16 rows onto `21 SMs x 4 warps = 84 warps` (`21.02 us` exposed, `+40..+62 ms` slower).
+  2. **Avoid `228 KiB` Carveout Transitions Inside the Diffusion Transformer Loop:** Both `f16ZeroY1Wg12x8K` (`229.5 KB`, `+3..+5 ms`) and `tok90_120K` (`202 KiB`, `0` diffs, `+13.1 ms` with neighbor GEMMs slowing down) confirmed a repeatable SXM L1/carveout penalty whenever a diffusion loop kernel exceeds `196 KiB`.
+  3. **Respect the 80-Register Ceiling (`launch_bounds(384, 2)`) on `tok90R3OneWaveK`:** Pipelining `PV(t) + QK(t+1)` stayed at `REG:79..80 STACK:0`, but `ptxas` was forced to reuse accumulator registers across `PV` and next `QK`, serializing all `27 HGMMA` into `27 DEPBAR` (`+5..+7 ms`).
+  4. **Do Not Throttle Stage-0 TMA Behind a Split Prologue (`AF3_ST0`):** Fable's phase clocks confirmed stage-0 wait is already `167-187 ns` while later stages wait `1,176-2,007 ns` (L2/HBM traffic bound); splitting `X` stage-0 ahead of stages `1..ST-1` regressed `+1..+9 ms` across all 4 diffusion GEMMs.
+  5. **SXM `132`-SM Cluster Packing Limits:** `cl=(3, 1, 1)` fits only `39` active clusters (spills `42`-cluster `21x6` grids to wave 2), whereas `cl=(1, 1, 2)` fits `66` pairs (`132` CTAs = 1 exact wave).

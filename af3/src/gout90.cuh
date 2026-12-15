@@ -379,7 +379,7 @@ struct ParamsT {
   CUtensorMap m1p;           // (goutTrans3K AB: W1 again with each 64-row block 32 gate rows then the same 32 hidden's up rows)
   float inv1 = 0.f, inv2 = 0.f;
   bool pk = false;           // (packed f16x2 silu(a)*b in 16-bit SwiGLU path, AF3_TR_PK=0 off)
-  bool hacc = false;         // (AF3_GT_HACC=1, default OFF: the 16-bit widening's two chains with f16 accumulators - the SwiGLU reads them
+  bool hacc = false;         // (AF3_GT_HACC, default on - =0 off: the 16-bit widening's two chains with f16 accumulators - the SwiGLU reads them
                              // as f16x2 pairs, no packs; W2 stays f32. Not byte-identical: 261 CA 0.05-0.16 A raw / 0.005-0.018 superposed, pLDDT -0.01;
                              // 522 per-chain superposed 0.03-0.74 A; hidden absmax < 64)
   bool prePair = false;      // (preload sP + sW ring + Phase 1a before PDL_WAIT(), AF3_PRE_PAIR=0 off)
@@ -1989,7 +1989,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     p.gmT = ft.gmT; p.btT = ft.btT; p.b1 = ft.b1; p.b2 = ft.b2;
     p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = tRow; p.tiles = nTiles; p.pairs = (nTiles + 1) / 2; p.eps = 1e-5f; p.tr = tr;
     p.pk = pkOn;
-    static const bool haccOn = getenv("AF3_GT_HACC") && atoi(getenv("AF3_GT_HACC"));   // (opt-in: a sum held in f16 - awaiting the user's call)
+    static const bool haccOn = !(getenv("AF3_GT_HACC") && !atoi(getenv("AF3_GT_HACC")));   // (default on: minor approximations are fine on the fast path; --exact is the f32 one)
     p.hacc = haccOn;
     static const bool prePairOn = !(getenv("AF3_PRE_PAIR") && !atoi(getenv("AF3_PRE_PAIR")));
     p.prePair = prePairOn;

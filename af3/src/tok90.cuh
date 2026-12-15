@@ -658,6 +658,20 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
     for (int i = 0; i < 16; ++i) Scur[i] = Snxt[i];
     sCur = sNxt; stCur = stNxt;
   }
+  uint32_t ga[6], gb[6];
+  float inv0, inv1;
+  auto prepEpi = [&]() {
+    l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+    l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+    inv0 = (E8 ? p.e8 : 1.f) / l0; inv1 = (E8 ? p.e8 : 1.f) / l1;
+    barWait(qFull + 1, 0);
+#pragma unroll
+    for (int ks = 0; ks < 3; ++ks) {
+      uint32_t r4[4];
+      ldsm4x(r4, qSu + (uint32_t)(brow * 96 + 32 * ks + 16 * bkb));
+      ga[2 * ks] = r4[0]; gb[2 * ks] = r4[1]; ga[2 * ks + 1] = r4[2]; gb[2 * ks + 1] = r4[3];
+    }
+  };
   issuePVAndSumL(Scur, stCur);
   if constexpr (SHORT_K) {
     uint32_t st;
@@ -675,25 +689,16 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
     fenceF(o0); fenceF(o1);
     softmaxAndScale(S, fullTiles);
     issuePVAndSumL(S, st);
+    prepEpi();
     wgWait0();
     fenceF(o0); fenceF(o1);
   } else {
+    prepEpi();
     wgWait0();
     fenceF(o0); fenceF(o1);
   }
-  barWait(qFull + 1, 0);
-  uint32_t ga[6], gb[6];
-#pragma unroll
-  for (int ks = 0; ks < 3; ++ks) {
-    uint32_t r4[4];
-    ldsm4x(r4, qSu + (uint32_t)(brow * 96 + 32 * ks + 16 * bkb));
-    ga[2 * ks] = r4[0]; gb[2 * ks] = r4[1]; ga[2 * ks + 1] = r4[2]; gb[2 * ks + 1] = r4[3];
-  }
   __syncwarp();
   half* Ys = reinterpret_cast<half*>(smem + L::QGS + wg * KV_B) + (size_t)warp * 16 * D;
-  l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
-  l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
-  const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
 #pragma unroll
   for (int et = 0; et < 6; ++et) {
     const int e = et * 8 + tig * 2;
@@ -1077,6 +1082,10 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
     fenceF(o0); fenceF(o1);
   }
   barWait(full + (N3 ? 2 : 0), 0);
+  constexpr int GATE_OFF = N3 ? LayR3W3::GATE_OFF : LayR3W::QGS;
+  const uint32_t gSu = su(smem) + (uint32_t)(GATE_OFF + wg * KV_B);
+  uint32_t ga[6], gb[6];
+  float inv0, inv1;
   {
     const uint32_t st8 = su(smem) + (N3 ? (2 * L::STAGE) : 0);
     uint32_t S[4];
@@ -1084,24 +1093,21 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
     wgWait0();
     softmaxAndScale(S, 8);
     issuePVAndSumL(S, st8);
+    l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+    l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+    inv0 = (E8 ? p.e8 : 1.f) / l0; inv1 = (E8 ? p.e8 : 1.f) / l1;
+    barWait(qFull + 1, 0);
+#pragma unroll
+    for (int ks = 0; ks < 3; ++ks) {
+      uint32_t r4[4];
+      ldsm4x(r4, gSu + (uint32_t)(brow * 96 + 32 * ks + 16 * bkb));
+      ga[2 * ks] = r4[0]; gb[2 * ks] = r4[1]; ga[2 * ks + 1] = r4[2]; gb[2 * ks + 1] = r4[3];
+    }
     wgWait0();
     fenceF(o0); fenceF(o1);
   }
-  barWait(qFull + 1, 0);
-  constexpr int GATE_OFF = N3 ? LayR3W3::GATE_OFF : LayR3W::QGS;
-  const uint32_t gSu = su(smem) + (uint32_t)(GATE_OFF + wg * KV_B);
-  uint32_t ga[6], gb[6];
-#pragma unroll
-  for (int ks = 0; ks < 3; ++ks) {
-    uint32_t r4[4];
-    ldsm4x(r4, gSu + (uint32_t)(brow * 96 + 32 * ks + 16 * bkb));
-    ga[2 * ks] = r4[0]; gb[2 * ks] = r4[1]; ga[2 * ks + 1] = r4[2]; gb[2 * ks + 1] = r4[3];
-  }
   __syncwarp();
   half* Ys = reinterpret_cast<half*>(smem + GATE_OFF + wg * KV_B) + (size_t)warp * 16 * D;
-  l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
-  l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
-  const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
 #pragma unroll
   for (int et = 0; et < 6; ++et) {
     const int e = et * 8 + tig * 2;
