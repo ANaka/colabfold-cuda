@@ -970,14 +970,21 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   }
   const uint2* pl2 = reinterpret_cast<const uint2*>(pairLogitsH) + (((size_t)ss * heads + h) * 32 + warp * 16) * 32 + lane;
   uint2 b2 = __ldca(pl2);
-  PDL_WAIT();
-  PDL_TRIGGER();
-  const int Wd = heads * D, W2 = 2 * Wd, c = (threadIdx.x & 3) * 8;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   constexpr bool stageQ = STAGE_Q;
 #else
   constexpr bool stageQ = false;
 #endif
+  float2 qbb[stageQ ? 4 : 1];
+  if constexpr (stageQ) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      qbb[j] = qBias ? __ldca(reinterpret_cast<const float2*>(qBias + h * D + tig * 2 + j * 8)) : make_float2(0.f, 0.f);
+    }
+  }
+  PDL_WAIT();
+  PDL_TRIGGER();
+  const int Wd = heads * D, W2 = 2 * Wd, c = (threadIdx.x & 3) * 8;
   half* sq = nullptr;
   if constexpr (stageQ) {
     __shared__ __align__(16) half Qtile[1024];
@@ -1015,12 +1022,8 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   auto toH2 = [](uint32_t u) -> __half2 { __half2 r; memcpy(&r, &u, 4); return r; };
   uint32_t qa[D / 16][4];
   if constexpr (stageQ) {
-    float2 qbb[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-      qbb[j] = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + tig * 2 + j * 8)) : make_float2(0.f, 0.f);
     cpWait<2>();
-    __syncthreads();
+    __syncwarp();
     uint32_t qr0[4], qr1[4];
     half* qr = sq + (lane & 7) * 32 + ((lane >> 3) ^ ((lane >> 1) & 3)) * 8;
     ldsm4(qr0, qr);
@@ -1090,6 +1093,16 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   }
   cpWait<0>();
   __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if constexpr (VEC) {
+    half* sharedGate = Vs + warp * 512;
+    half* gw = sharedGate + g * 32 + (tig ^ ((g >> 1) & 3)) * 8;
+    const half* gs = qg + (size_t)i0 * W2 + Wd + h * D + tig * 8;
+    cpAsync16(gw, gs, true);
+    cpAsync16(gw + 256, gs + 8 * W2, true);
+    cpCommit();
+  }
+#endif
   {
     float sv[HALF_K / 8][4];
     float m0_1 = -1e30f, m1_1 = -1e30f;
@@ -1138,10 +1151,7 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   if constexpr (VEC) {
     half* sharedGate = Vs + warp * 512;
-    half* gw = sharedGate + g * 32 + (tig ^ ((g >> 1) & 3)) * 8;
-    const half* gs = qg + (size_t)i0 * W2 + Wd + h * D + tig * 8;
-    *reinterpret_cast<uint4*>(gw) = __ldg(reinterpret_cast<const uint4*>(gs));
-    *reinterpret_cast<uint4*>(gw + 256) = __ldg(reinterpret_cast<const uint4*>(gs + 8 * W2));
+    cpWait<0>();
     __syncwarp();
     uint32_t gg0[4], gg1[4];
     half* gr = sharedGate + (lane & 7) * 32 + ((lane >> 3) ^ ((lane >> 1) & 3)) * 8;

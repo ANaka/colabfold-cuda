@@ -772,6 +772,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
   static const int sactMode = getenv("AF3_ATOM_SACT") ? atoi(getenv("AF3_ATOM_SACT")) : 1; // 0=off, 1=NA80+NA96, 2=NA80 only
   static const bool fullEnv = !(getenv("AF3_ATOM_FULL") && !atoi(getenv("AF3_ATOM_FULL")));
+  static const bool regActEnv = !(getenv("AF3_ATOM_REGACT") && !atoi(getenv("AF3_ATOM_REGACT")));
   if (!up && !attOut && (!noResidual || !hasTr2) && tOn) {
     static const bool strict = getenv("AF3_AFFNT_STRICT") && atoi(getenv("AF3_AFFNT_STRICT"));
     const int na = (tOn == 80 || tOn == 96) ? tOn : atomsTileN((size_t)A, strict && noResidual);
@@ -780,6 +781,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
         constexpr int NA = decltype(tag)::value;
         using L0 = TLay<NA, false, false>; using L1 = TLay<NA, true, false>;
         using L0S = TLay<NA, false, true>; using L1S = TLay<NA, true, true>;
+        using L0R = TLay<NA, false, true, true>; using L1R = TLay<NA, true, true, true>;
         static LF_TLS bool attrT = false;
         if (!attrT) {
           CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
@@ -788,8 +790,10 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
           CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
           CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
           if constexpr (NA == 80) {
-            CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
-            CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  true, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
           }
           attrT = true;
         }
@@ -797,16 +801,24 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
         static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
         const bool useSact = !noResidual && (sactMode == 1 || (sactMode == 2 && NA == 80));
         if (useSact) {
-          const size_t sm = hasTr2 ? L1S::SMEM : L0S::SMEM;
           if constexpr (NA == 80) {
             const bool useFull = fullEnv && ((A % NA) == 0) && (q1 >= NA / 8);
             if (useFull) {
-              auto kf = hasTr2 ? atomFfn90LnTK<true, NA, false, true, true> : atomFfn90LnTK<false, NA, false, true, true>;
+              if (regActEnv) {
+                const size_t smR = hasTr2 ? L1R::SMEM : L0R::SMEM;
+                auto kr = hasTr2 ? atomFfn90LnTK<true, NA, false, true, true, true> : atomFfn90LnTK<false, NA, false, true, true, true>;
+                if (pdl && !fresh) pdlLaunch(kr, dim3(gridT), dim3(384), smR, p);
+                else kr<<<gridT, 384, smR, STREAM>>>(p);
+                return;
+              }
+              const size_t sm = hasTr2 ? L1S::SMEM : L0S::SMEM;
+              auto kf = hasTr2 ? atomFfn90LnTK<true, NA, false, true, true, false> : atomFfn90LnTK<false, NA, false, true, true, false>;
               if (pdl && !fresh) pdlLaunch(kf, dim3(gridT), dim3(384), sm, p);
               else kf<<<gridT, 384, sm, STREAM>>>(p);
               return;
             }
           }
+          const size_t sm = hasTr2 ? L1S::SMEM : L0S::SMEM;
           auto k = hasTr2 ? atomFfn90LnTK<true, NA, false, true, false> : atomFfn90LnTK<false, NA, false, true, false>;
           if (pdl && !fresh) pdlLaunch(k, dim3(gridT), dim3(384), sm, p);
           else k<<<gridT, 384, sm, STREAM>>>(p);

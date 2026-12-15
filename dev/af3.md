@@ -3824,3 +3824,15 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **Protenix-2 261**: `1349.1 -> 1308.5 ms (-40.6 ms, tr -43.4, 1.031x)` | **522**: `4420.1 -> 4265.4 ms (-154.7 ms, tr -152.8, 1.036x)`
   - **OpenDDE 261**: `2298.2 -> 2260.3 ms (-37.9 ms, tr -34.2, 1.017x)`
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); 4-seed Mol-1 261 16-bit `91.39` (`pTM 0.9549`, identical to 4 decimals), 8-bit `91.14` vs `91.16` (`pTM 0.9501`); `LF_E8_SAT=1 --no-fp8` = 0 sites across AF3 261/522, Mol-1 261/522, Protenix-2 261; `ZERO C7512/C7520`.
+
+### Commit X49 (`neon-opt-h100`): Mol-1 Fused `Cm=192` MSA Attention, 16-bit Hopper Float `glu90`, and `atomH2` Gate Overlap
+- **Changes (`ZERO C7512/C7520`, `STACK:0` on all new/modified kernels; AF3 261 SHA-256 bit-exact in 8b & 16b)**:
+  - `af3/src/msaatt8.cuh` + `af3/src/trunk.cuh`: extended `msa8::vgToHeadsK<CM, FUSE_LN>` (`CM=64/192`, `FUSE_LN=true` fuses f32 LayerNorm directly from `t.msa`, `113 regs STACK:0`) and `msa8::fromHeadsOutK<CM>` (`CM=64/192`, `166 regs STACK:0`) for Mol-1 (`Cm=192, heads=8, d=8`, `Wd=64`); added `opm8NoDual` to skip `layerNormDual2` on 8-bit Mol-1 (`vgToHeadsK<192, true>` and `gopm::inK8Tiled<192>` both fuse LN directly from `t.msa`).
+  - `af3/src/glu90.cuh` + `af3/src/pairtrack.cuh`: added `floatToBf16StatsK<C>` (16 lanes/row, coalesced `float4`/`uint2`, half-warp mask, `32 regs STACK:0`) + `glu90::upFromBf16` + `glu90::upDown16Float` (`AF3_GLU90_FLOAT16=1`, zero 8-bit ops) for Mol-1 `--no-fp8` MSA transition.
+  - `af3/src/atom.cuh` + `af3/src/atomffn90t.cuh` + `af3/src/atomffn90ln.cuh`: adapted OPUS `ba47310b` (`atomAttentionMMA1WH2` pre-PDL `qBias` hoist + `__syncwarp` + overlapped `VEC` gate `cpAsync16`; `atomFfn90LnTK` `REG_ACT` `196 KiB` carveout gated to `NA==80` / 132-SM only since `NA==96` on 114-SM PCIe spilled `264 B` and regressed `+2.7/+7.9 ms`).
+- **Warm `--serve` ABBA vs X48 (`11p 5s`, idle CPU)**:
+  - **AF3 261**: `671.6 -> 671.6 (+0.1 ms, EXACT)` | `--no-fp8`: `820.2 -> 821.4 (+1.2 ms, EXACT)`
+  - **AF3 522**: `2101.3 -> 2101.7 (+0.3 ms)` | `--no-fp8`: `2524.6 -> 2525.9 (+1.3 ms)`
+  - **Mol-1 261**: `1842.3 -> 1834.4 (-7.9 ms, tr -9.4)` | `--no-fp8`: `2768.4 -> 2691.7 (-76.8 ms, tr -74.9)`
+  - **Mol-1 522**: `6373.6 -> 6352.2 (-21.4 ms, tr -15.1)` | `--no-fp8`: `9646.9 -> 9481.5 (-165.4 ms, tr -162.1)`
+- **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); 4-seed Mol-1 261: 8-bit `91.25` (vs `91.14`), 16-bit `91.28` (vs `91.39`); `LF_E8_SAT=1 --no-fp8` = 0 sites (AF3 261, Mol-1 261/522); `ZERO C7512/C7520`.

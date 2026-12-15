@@ -2296,7 +2296,11 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const bool defer = use90 && !lnGiven && !parallelTransition.empty() && Cm == 64 &&
                      M.flag("trunk.dialect.chaiMsaFeatures") && tri90::smCount() == 114 &&
                      !blocked && roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"});
-  const bool lnBlocked = (use90 && !lnGiven && parallelTransition.empty())
+  static const int msa8FuseEnv = getenv("AF3_MSA8_FUSE") ? atoi(getenv("AF3_MSA8_FUSE")) : 3;
+  const bool msa8FuseLn = std::is_same_v<T, half> && !lnGiven && parallelTransition.empty() &&
+                          !M.flag("trunk.dialect.chaiMsaFeatures") && Cm == 192 && heads == 8 && d == 8 &&
+                          ccMajor() >= 8 && (msa8FuseEnv & 2) != 0;
+  const bool lnBlocked = ((use90 || msa8FuseLn) && !lnGiven && parallelTransition.empty())
                          || (blocked && !lnGiven && parallelTransition.empty()
                              && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"}));
   T* ln = lnGiven;
@@ -2363,12 +2367,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     msaWeightsK<T><<<(unsigned)(heads * n), (n <= 256 ? 32 : 128), (n > 256 && n <= 4096 ? n * sizeof(float) : 0), STREAM>>>(flat, keyMask, w, n, heads, 0, headMajor, wh, ldw);
     wT = wh;
   }
-  static const int msa8FuseEnv = getenv("AF3_MSA8_FUSE") ? atoi(getenv("AF3_MSA8_FUSE")) : 3;
-  const bool msa8Ok = std::is_same_v<T, half> && !chaiMask && Cm == 64 && heads == 8 && d == 8 && ccMajor() >= 8;
+  const bool msa8Ok = std::is_same_v<T, half> && !chaiMask && (Cm == 64 || Cm == 192) && heads == 8 && d == 8 && ccMajor() >= 8;
   const bool fuseVg8  = msa8Ok && (msa8FuseEnv & 2) != 0;
   const bool fuseOut8 = msa8Ok && (msa8FuseEnv & 1) != 0;
+  const bool fuseVgLn = fuseVg8 && msa8FuseLn;
   int Sc = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * std::max(Wd, Cm)))) : S;
-  T* lnBlock = lnBlocked ? scratch<T>("msaatt.ln", (size_t)Sc * n * Cm) : nullptr;
+  T* lnBlock = (lnBlocked && !fuseVgLn) ? scratch<T>("msaatt.ln", (size_t)Sc * n * Cm) : nullptr;
   T* vg = fuseVg8 ? nullptr : scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
   T* v = vg;
   T* gate = fuseVg8 ? scratch<T>("msaatt.gate", (size_t)Sc * n * Wd) : (vg + (size_t)Sc * n * Wd);
@@ -2382,12 +2386,14 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const void* Wvg; if constexpr (std::is_same_v<T, float>) Wvg = W(wvg); else Wvg = Wh(wvg);
   for (int s0 = 0; s0 < S; s0 += Sc) {
     int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * n;
-    const T* lnc = lnBlocked ? lnBlock : ln + (size_t)s0 * n * Cm;
-    if (lnBlocked) layerNorm2<float, T>(t.msa + (size_t)s0 * n * Cm, lnBlock, cr, Cm, pre + ".actNormScale", pre + ".actNormOffset");
+    const T* lnc = fuseVgLn ? nullptr : (lnBlocked ? lnBlock : ln + (size_t)s0 * n * Cm);
+    if (lnBlocked && !fuseVgLn) layerNorm2<float, T>(t.msa + (size_t)s0 * n * Cm, lnBlock, cr, Cm, pre + ".actNormScale", pre + ".actNormOffset");
     if constexpr (std::is_same_v<T, half>) {
       if (fuseVg8) {
         const half* wv = reinterpret_cast<const half*>(Wvg);
-        msa8::runVgToHeads(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
+        if (fuseVgLn) msa8::runVgToHeadsLn192(t.msa + (size_t)s0 * n * Cm, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                                              wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
+        else          msa8::runVgToHeads(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw, Cm);
       } else {
         CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
            (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
@@ -2416,7 +2422,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
                                    W(tp + ".inputLayerNormOffset"), Wh(tp + ".transition1"), Wh(tp + ".transition2"))) {
           MSA_OT_DONE = true;
         } else
-        msa8::runFromHeadsOut(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
+        msa8::runFromHeadsOut(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n, Cm);
       } else {
         msaFromHeads<T>(oh, gate, gated, sc, n, heads, d);
         linear<T, float>(gated, t.msa + (size_t)s0 * n * Cm, cr, Wd, Cm, pre + ".outputProjection", false, 1.f);
@@ -2468,7 +2474,7 @@ void msaBlock(Trunk& t, int k, bool last) {
       && roomFor(2 * (size_t)t.Smax * t.n * t.Cm * sizeof(T), {"opm.ln", "msaatt.ln"})) {
     size_t rows = (size_t)t.S * t.n;
     bool opm8FuseLast = false;
-    bool opm16Fuse = false, opm8Dual = false;
+    bool opm16Fuse = false, opm8Dual = false, opm8NoDual = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
       static const bool opm16FuseOn = !(getenv("AF3_OPM16_FUSE") && !atoi(getenv("AF3_OPM16_FUSE")));
@@ -2478,13 +2484,18 @@ void msaBlock(Trunk& t, int k, bool last) {
       opm8FuseLast = last && msaLastLnOpt && willOpm8;
       opm16Fuse = opm16FuseOn && !willOpm8 && noBias && gopm::hasPlain(t.Cm, Oopm);
       opm8Dual = !last && willOpm8 && gopm::hasDual8(t.Cm, 128);
+      static const int msa8Env = getenv("AF3_MSA8_FUSE") ? atoi(getenv("AF3_MSA8_FUSE")) : 3;
+      const bool willMsa8Ln = !last && t.Cm == 192 && !M.flag("trunk.dialect.chaiMsaFeatures") && ccMajor() >= 8 &&
+                              (msa8Env & 2) != 0 && (int)M.meta(B + ".msaAttention1.heads", 0) == 8 &&
+                              (int)M.meta(B + ".msaAttention1.dimension", 0) == 8;
+      opm8NoDual = willOpm8 && !opm8Dual && willMsa8Ln;
     }
     if (opm16Fuse || opm8Dual) {
       if (!last) {
         lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
         lnAttFuse = lnAtt;
       }
-    } else if (!opm8FuseLast) {
+    } else if (!opm8FuseLast && !opm8NoDual) {
       lnOpm = scratch<T>("opm.ln", rows * t.Cm);
       if (last && msaLastLnOpt) {
         layerNorm2<float, T>(t.msa, lnOpm, rows, t.Cm,

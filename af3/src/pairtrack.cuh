@@ -1609,6 +1609,20 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
     return;
   }
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !PAIR16 && glu90::use16Float(C, I, rows)) {
+    // 100% 16-bit Hopper float MSA track (--no-fp8 Mol-1 C=192 I=768): floatToBf16StatsK + glu90K + bf16->f32 residual.
+    const size_t rowsPer = std::max<size_t>(glu90::BM, std::min<size_t>((size_t)65536, ((size_t)1 << 28) / I / glu90::BM * glu90::BM));
+    const size_t chunk = std::min(rowsPer, rows);
+    using B16 = __nv_bfloat16;
+    B16* xbf = scratch<B16>("tr.xbf", chunk * C);
+    B16* gated = scratch<B16>("tr.gatedbf", chunk * I);
+    float* dst = into(x);
+    for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+      size_t r = std::min(rowsPer, rows - r0);
+      glu90::upDown16Float(x + r0 * C, dst + r0 * C, r, C, I, pre, xbf, gated);
+    }
+    return;
+  }
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use8(C, I, rows)) {
     // Hopper, a bf16 wide pair with FP8 on: LN->e4m3 + persistent ping-pong wgmma m64n256k32 SwiGLU.
     // Default writes e4m3 gated at x2 (max +-224, no clipping) -> fp8GemmTN; AF3_GLU90_DOWN8=0 keeps bf16 down-projection.

@@ -259,10 +259,8 @@ inline Folded folded(const std::string& pre, int C, int I) {
 }
 
 // gated [rows][I] bf16 = silu(LN(x) W1a) * (LN(x) W1b), x the bf16 pair rows [rows][C]
-inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::string& pre, __nv_bfloat16* gated) {
+inline void upFromBf16(const __nv_bfloat16* x, const float2* st, size_t rows, int C, int I, const std::string& pre, __nv_bfloat16* gated) {
   const Folded f = folded(pre, C, I);
-  float2* st = scratch<float2>("glu90.stats", rows);
-  rowStatsK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(x, st, (long long)rows, C, 1e-5f);
   Params p;
   p.tm_x = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, {(uint64_t)C, rows, 1}, {(uint64_t)C * 2, rows * C * 2}, {KC, BM, 1},
                       CU_TENSOR_MAP_SWIZZLE_128B);
@@ -277,6 +275,66 @@ inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::str
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed(glu90K, (size_t)SMEM, "glu90::glu90K"); attr = true; }
   glu90K<<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM, STREAM>>>(p);
+}
+
+inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::string& pre, __nv_bfloat16* gated) {
+  float2* st = scratch<float2>("glu90.stats", rows);
+  rowStatsK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(x, st, (long long)rows, C, 1e-5f);
+  upFromBf16(x, st, rows, C, I, pre, gated);
+}
+
+// Convert f32 rows [rows][C] -> bf16 rows + exact bf16-rounded (mean, rstd) in one pass (16 lanes/row, coalesced float4/uint2).
+template <int C>
+__global__ void floatToBf16StatsK(const float* __restrict__ x, __nv_bfloat16* __restrict__ xbf,
+                                  float2* __restrict__ st, long long rows, float eps) {
+  static_assert(C % 64 == 0, "C multiple of 64");
+  constexpr int SL = C / 64;
+  const long long row = (long long)blockIdx.x * 16 + (threadIdx.x >> 4);
+  const int l = threadIdx.x & 15;
+  if (row >= rows) return;
+  const unsigned hwMask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+  const float4* xr = reinterpret_cast<const float4*>(x + row * C);
+  uint2* ob = reinterpret_cast<uint2*>(xbf + row * C);
+  float v[SL * 4];
+  float s = 0.f;
+#pragma unroll
+  for (int sl = 0; sl < SL; ++sl) {
+    const float4 f = __ldg(xr + sl * 16 + l);
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(f.x, f.y);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(f.z, f.w);
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&b0);
+    u.y = *reinterpret_cast<const uint32_t*>(&b1);
+    ob[sl * 16 + l] = u;
+    const float v0 = __uint_as_float(u.x << 16), v1 = __uint_as_float(u.x & 0xffff0000u);
+    const float v2 = __uint_as_float(u.y << 16), v3 = __uint_as_float(u.y & 0xffff0000u);
+    v[sl * 4 + 0] = v0; v[sl * 4 + 1] = v1; v[sl * 4 + 2] = v2; v[sl * 4 + 3] = v3;
+    s += (v0 + v1) + (v2 + v3);
+  }
+#pragma unroll
+  for (int o = 8; o; o >>= 1) { s += __shfl_xor_sync(hwMask, s, o); }
+  const float mean = s * (1.f / (float)C);
+  float q = 0.f;
+#pragma unroll
+  for (int i = 0; i < SL * 4; ++i) { const float d = v[i] - mean; q += d * d; }
+#pragma unroll
+  for (int o = 8; o; o >>= 1) { q += __shfl_xor_sync(hwMask, q, o); }
+  if (l == 0) st[row] = make_float2(mean, rsqrtf(q * (1.f / (float)C) + eps));
+}
+
+inline bool use16Float(int C, int I, size_t rows) {
+  static const bool on = hopperKernels() && !fp8TriHopper() && !(getenv("AF3_GLU90_FLOAT16") && !atoi(getenv("AF3_GLU90_FLOAT16")));
+  return on && C == 192 && I % HN == 0 && rows >= 16384;
+}
+
+inline void upDown16Float(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
+                          __nv_bfloat16* xbf, __nv_bfloat16* gated) {
+  float2* st = scratch<float2>("glu90.stats", rows);
+  const unsigned nb = (unsigned)((rows + 15) / 16);
+  if (C == 192) floatToBf16StatsK<192><<<nb, 256, 0, STREAM>>>(x, xbf, st, (long long)rows, 1e-5f);
+  else          floatToBf16StatsK<256><<<nb, 256, 0, STREAM>>>(x, xbf, st, (long long)rows, 1e-5f);
+  upFromBf16(xbf, st, rows, C, I, pre, gated);
+  linear<__nv_bfloat16, float>(gated, dst, rows, I, C, pre + ".transition2", false, 1.f);
 }
 
 // ============================================================================================================================
