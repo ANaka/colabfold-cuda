@@ -1937,7 +1937,7 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
 }
 
 // Persistent 4-stage 192x192 FP16 ZeroY QKVG (512 thr, setmaxnreg 32/160, REG:128 STACK:0, PERM32 direct STG.128, PDL weight preload on tile 0).
-template <int KFIX = 0>
+template <int KFIX = 0, bool PP = false>
 __global__ void __launch_bounds__(512, 1)
 f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -2006,6 +2006,58 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p) {
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2);
   const uint32_t sB_u = smem_u32(sB);
   uint32_t u = 0;
+  if constexpr (PP && KFIX == 768) {
+    if ((int)blockIdx.x >= count) return;
+    auto ppBarSync = [](int id) { __syncwarp(); asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(id) : "memory"); };
+    auto ppBarArr  = [](int id) { __syncwarp(); asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(id) : "memory"); };
+    const int myBar = 1 + wg, nxtBar = 1 + (wg == 2 ? 0 : wg + 1);
+    if (wg != 0) ppBarSync(myBar);
+    for (int tile = (int)blockIdx.x; tile < count; tile += (int)gridDim.x) {
+      const bool hasNext = (tile + (int)gridDim.x) < count;
+      const int m0 = BM * (tile / nTiles), n0 = BN * (tile % nTiles);
+      float acc[96];
+      auto runChunk = [&](int sd) {
+        const int s = (int)(u & 3u);
+        mbar_wait(full + s, (u >> 2) & 1u);
+        if (sd == 0) stepF16<192, 0>(acc, sA_u + (uint32_t)(s * AB), sB_u + (uint32_t)(s * BB));
+        else         stepF16<192, 1>(acc, sA_u + (uint32_t)(s * AB), sB_u + (uint32_t)(s * BB));
+        ++u;
+      };
+#pragma unroll
+      for (int pr = 0; pr < 6; ++pr) {
+        runChunk(pr == 0 ? 0 : 1);
+        runChunk(1);
+        wgmma_wait<1>();
+        if (wiw == 0 && lane == 0) { mbar_arrive_cta(empty + ((u - 2u) & 3u)); }
+        if (pr < 5) {
+          ppBarArr(nxtBar);
+          wgmma_wait<0>();
+          if (wiw == 0 && lane == 0) { mbar_arrive_cta(empty + ((u - 1u) & 3u)); }
+          ppBarSync(myBar);
+        } else {
+          if (wg < 2 || hasNext) { ppBarArr(nxtBar); }
+          wgmma_wait<0>();
+          if (wiw == 0 && lane == 0) { mbar_arrive_cta(empty + ((u - 1u) & 3u)); }
+        }
+      }
+      const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+      for (int gg = 0; gg < 6; ++gg) {
+        const int b = gg * 16;
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const int row = side ? r1 : r0, o = side ? 2 : 0;
+          if (row < p.M) {
+            *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) =
+                make_uint4(pack_h2(acc[b+o+0], acc[b+o+1]), pack_h2(acc[b+o+4], acc[b+o+5]),
+                           pack_h2(acc[b+o+8], acc[b+o+9]), pack_h2(acc[b+o+12], acc[b+o+13]));
+          }
+        }
+      }
+      if (hasNext) { ppBarSync(myBar); }
+    }
+    return;
+  }
   for (int tile = (int)blockIdx.x; tile < count; tile += (int)gridDim.x) {
     const int m0 = BM * (tile / nTiles), n0 = BN * (tile % nTiles);
     float acc[96];
@@ -2063,8 +2115,15 @@ inline void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int
   const int tiles = p.mTiles * (N / 192);
   if (persOn && tiles > sms) {
     if (K == 768) {
-      if (!attrP768) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768 = true; }
-      pdlLaunch(f16ZeroY192PersistK<768>, dim3((unsigned)sms), dim3(512), smem, p);
+      static const bool f16Pp = !(getenv("AF3_F16_PP") && !atoi(getenv("AF3_F16_PP")));
+      if (f16Pp) {
+        static LF_TLS bool attrP768Pp = false;
+        if (!attrP768Pp) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768Pp = true; }
+        pdlLaunch(f16ZeroY192PersistK<768, true>, dim3((unsigned)sms), dim3(512), smem, p);
+      } else {
+        if (!attrP768) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768 = true; }
+        pdlLaunch(f16ZeroY192PersistK<768, false>, dim3((unsigned)sms), dim3(512), smem, p);
+      }
     } else {
       if (!attrP0) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP0 = true; }
       pdlLaunch(f16ZeroY192PersistK<0>, dim3((unsigned)sms), dim3(512), smem, p);

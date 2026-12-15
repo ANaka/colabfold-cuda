@@ -3862,3 +3862,17 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261 16-bit**: `3016.2 -> 2996.2 (-19.9 ms)`, pLDDT identical
 - **Dropped on 114-SM PCIe**: Fable/OPUS `tc16::contractRK` (`+0.9 ms` at AF3 261 16-bit).
 - **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites across AF3 261/522/783, Mol-1 261, OpenDDE 261; `ZERO C7512/C7520`.
+
+### Commit X52 (`neon-opt-h100`): 16-bit 3-WG Diffusion Ping-Pong (`upSwigluF16` + `f16ZeroY192`) and `toutGin90K` `EdgeFirst` (100% Bit-Exact)
+- **Changes (`ZERO C7512/C7520`, `128 regs, STACK:0`, 100% SHA-256 bit-exact across 261/522 8-bit & 16-bit)**:
+  - `af3/src/upswiglu90.cuh`: 3-WG `barrier.cta.sync/arrive` warpgroup ping-pong in `upSwigluF16ZeroYPersistK<768, true>` (`AF3_UP16_PP=1`, `128 regs STACK:0`).
+  - `af3/src/denoisegemm90.cuh`: 3-WG `barrier.cta.sync/arrive` warpgroup ping-pong in `f16ZeroY192PersistK<768, true>` (`AF3_F16_PP=1`, `128 regs STACK:0`).
+  - `af3/src/tout90.cuh`: adapted H100A `bd77ccd3` `EdgeFirst` CTA scheduling in `toutGin90K` (`AF3_TG_EDGE=1`, `sms == 114 && L >= 257 && L <= 272`), scheduling packed edge tiles first so they do not straggle in the tail wave.
+- **Warm `--serve` ABBA vs X51 (`11p 5s`, idle CPU)**:
+  - **AF3 261 8-bit**: `678.2 -> 674.2 (-4.0 ms, tr -0.6, df -4.1, 2.00x, EXACT)`
+  - **AF3 261 16-bit**: `828.6 -> 825.2 (-3.4 ms, tr -3.8, 1.63x, EXACT)`
+  - **AF3 522 16-bit**: `2538.1 -> 2531.4 (-6.8 ms, tr -1.1, df -3.2, 1.62x, EXACT)` (isolated toggles: `F16_PP` alone `df -5.9 ms`, `UP16_PP` alone `df -4.7 ms`, `-4.8 ms` total)
+- **Measured and dropped / iterating Round 2**:
+  - `gopm::inK8Tiled<192, 32, false>` (`opm8NoDual` in Mol-1 522 8-bit): `+1.2 ms` (`layerNormDualK<192>` `15.0 ms` eliminated, but reading `float` `t.msa` twice in `vgToHeadsK<192,true>` `+9.6 ms` + `inK8Tiled<192,false>` `+10.1 ms` cost `+4.7 ms`/2p). Dropped.
+  - Round 1 fused `bf16` LN in `tinw90F16K` (`544–1424 B` stack spills, `+116..+620 ms`) and `tinw90RK` (`40–80 B` stack spills, `+6.8..+25.8 ms`): moving to zero-spill Round 2 (staging LN through free SMEM slot `s0` for `tinw90F16K` and 1-row `__ldg` LN for `tinw90RK`).
+- **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites (AF3 261/522); `ZERO C7512/C7520`.
