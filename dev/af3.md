@@ -3740,3 +3740,20 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 261**: `2359.5 -> 2341.8 (-17.8 ms, df -16.1, 1.66x)` | `--no-fp8`: `3129.1 -> 3118.5 (-10.6 ms, df -13.3, 1.25x)`
   - **RF3 261 (`50s`)**: `495.8 -> 495.0 (-0.8 ms, df -1.8, 2.22x)` | `--no-fp8`: `591.7 -> 590.2 (-1.5 ms, tr -1.5, 1.86x)`
 - **Gates**: 16/16 byte-identical (`same=True`) vs X42; `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (updated 1 single-seed baseline: `af3-glycan`, 104 tok, sole case in `N ∈ [80,191]` now using `toutgTin90K8` after lowering `AF3_TOUTGIN_MIN=80`; 4-seed mean HIGHER `44.62 -> 46.04` pLDDT, `0.3933 -> 0.3995` pTM; `AF3_TOUTGIN_MIN=192` matched prior baseline); `LF_E8_SAT=1 --no-fp8` = 0 sites at 261 & 522; `C751x = 19, C7520 = 0`.
+
+
+### Commit X44 (`neon-opt-h100`): `tc16::contractK`, SMS-aware `AF3_TC8_TRIG`, `AF3_WIDE_FP8=1`, `C=64` Template Wide Triangles, `D=16` `flash90K` RB, `tin90` 64x256, `goutTrans90K` `SPLIT_W2`, `atomffn90t` & Zero-Copy Views
+- **Changes (`ZERO C7512/C7520`, `STACK:0` on all modified/new kernels)**:
+  - `af3/src/tc8_90.cuh` + `af3/src/tricontract.cuh`: added Hopper BF16 resident-B `tc16::contractK` (`ne <= 272`, `REG:106 STACK:0`, `AF3_TC16_TRIG=0`, `barrier.cta.sync`, generalized `ldA/ldC/csA/csC`), switched `tc8::contractK` to `barrier.cta.sync` with SMS-aware `AF3_TC8_TRIG` default (`sms >= 128 ? 0 : 1`: on 114-SM H100 PCIe `TRIG=0` regressed 261 8b trunk `+3.6 ms` AF3 / `+5.5 ms` RF3 because `C=128` leaves 100 idle SMs in wave 2).
+  - `af3/src/pairtrack.cuh` + `af3/src/fused256.cuh`: flipped `AF3_WIDE_FP8` default ON (`-11.9 ms` on OpenDDE 261 8b), enabled `AF3_TRI64_WIDE=1` template-stack `C=64` fused BF16 triangles (OPUS `b0cbd3bd`), and added `if (ks0 + d >= KS) break;` OOB bound fix in `triangleOutK`.
+  - `af3/src/flash90.cuh`: template-stack `D=16` `flash90K` `R=4 NST=4 RB=true SPLIT_TAIL=true BT=10 SHORT_K PEAKS=true PRE_MASK` (`AF3_FL_D16_RB=1`, OPUS `95cf10ad`).
+  - `af3/src/tin90.cuh` + `af3/src/gout90.cuh` + `af3/src/atomffn90t.cuh`: merged `!GATE` `mw` TMA box `{64, 256, 1}` in `tin90`, `SPLIT_W2 = GT_HALF && EDGE` in `goutTrans90K`, and `prefetch.tensormap` + `mmaSST<0>` (`h == wg`) + pre-shifted `desc128` in `atomffn90t` (OPUS `a127b77f`/`ea85df07`).
+  - `af3/src/trunk.cuh` + `af3/src/af3.cu`: `AF3_POOL_VIEW=1` borrowed `batch.msaPacked` view, `recycleFromPair(t)` zero-copy recycle pair, and `queryDirect` zero-copy single-slot template query (OPUS `a127b77f`/`8832b630`).
+- **Warm `--serve` ABBA vs X43 (`11p 5s`, Chai-1 `--recycles=11 --chai-second-order`, RF3 `50s`; ratios vs `main` `1063c96`)**:
+  - **AF3 261**: `678.2 -> 673.5 (-4.8 ms, tr -1.9, df -1.9, 1.99x)` | `--no-fp8`: `834.2 -> 833.2 (-1.0 ms, tr -3.6, 1.61x)`
+  - **AF3 522**: `2133.4 -> 2118.8 (-14.6 ms, tr -13.4, df -1.1, 1.94x)` | `--no-fp8`: `2561.3 -> 2544.8 (-16.5 ms, tr -16.4, df -1.4, 1.61x)`
+  - **OpenBind-0 261**: `682.7 -> 680.7 (-2.0 ms, tr -2.1, df -2.1, 1.97x)` | `--no-fp8`: `836.8 -> 832.5 (-4.3 ms, tr -2.0, 1.61x)`
+  - **Chai-1 261**: `1365.5 -> 1362.0 (-3.5 ms, tr -4.8, 2.78x)` | `--no-fp8`: `1876.1 -> 1878.1 (+2.0 ms, 2.02x)`
+  - **OpenDDE 261**: `2334.0 -> 2322.1 (-11.9 ms, tr -13.3, 1.67x)` | `--no-fp8`: `3106.2 -> 3104.8 (-1.3 ms, tr -3.7, 1.25x)`
+  - **RF3 261 (`50s`)**: `492.5 -> 489.5 (-3.0 ms, 2.25x)` | `--no-fp8`: `584.9 -> 584.1 (-0.8 ms, tr -1.1, 1.88x)`
+- **Gates**: `af3/gate.py` 20/20 cold + 32/32 served `0.0000 A` (0 baseline edits); `LF_E8_SAT=1 --no-fp8` = 0 sites; `ZERO C7512/C7520`.

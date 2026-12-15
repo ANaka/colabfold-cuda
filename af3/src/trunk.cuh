@@ -420,6 +420,11 @@ struct Trunk {
   mg::Shared *zS = nullptr, *zTS = nullptr;
 };
 inline bool sharded(const Trunk& t) { return t.shardLo >= 0; }
+// Read recycled pair LN directly from t.pair before outerSum overwrites it (AF3_RECYCLE_COPY=1 restores D2D copy).
+inline bool recycleFromPair(const Trunk& t) {
+  static const bool copyOn = getenv("AF3_RECYCLE_COPY") && atoi(getenv("AF3_RECYCLE_COPY"));
+  return !copyOn && !t.inPlaceRecycle && !t.mcOn && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C);
+}
 // several GPUs on a sharded pair, short of room: this rank's share of the pair parked in host memory (PARK_HOST) and
 // its shared buffer given back - collective, every rank alike (the choice is the agreed room's) - and brought home
 inline LF_TLS size_t SHARE_PARKED = 0;          // (the shared buffer's bytes, while parked)
@@ -839,9 +844,20 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
     const size_t nSlot = slotSrc ? slotSrc->size() : 0;
     const size_t needIdx = nChosen + nSlot;
     if (needIdx <= t.hostDrawIdxStride) {
-      if (!t.dMsaPool) {
-        t.dMsaPool = poolAllocT<int32_t>((size_t)t.P * n);
-        CK(cudaMemcpyAsync(t.dMsaPool, pool.packed, poolBytes, cudaMemcpyHostToDevice, STREAM));
+      // Borrow batch segment's device copy of msaPacked when present (AF3_POOL_VIEW=0 restores owned copy).
+      static const bool poolViewOn = !(getenv("AF3_POOL_VIEW") && !atoi(getenv("AF3_POOL_VIEW")));
+      const int32_t* poolDev = nullptr;
+      if (poolViewOn && !t.dMsaPool) {
+        const Entry& e = M.at("batch.msaPacked");
+        if ((e.kind == 't' || e.kind == 'i') && e.devOffset != Model::DROPPED && M.segs[e.seg].device && e.length >= (size_t)t.P * n)
+          poolDev = reinterpret_cast<const int32_t*>(M.dev("batch.msaPacked"));
+      }
+      if (!poolDev) {
+        if (!t.dMsaPool) {
+          t.dMsaPool = poolAllocT<int32_t>((size_t)t.P * n);
+          CK(cudaMemcpyAsync(t.dMsaPool, pool.packed, poolBytes, cudaMemcpyHostToDevice, STREAM));
+        }
+        poolDev = t.dMsaPool;
       }
       if (slotSrc && !t.dSlotChain) {
         t.dSlotChain = poolAllocT<int>(n);
@@ -858,7 +874,7 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
       if (nSlot) memcpy(hSlot + nChosen, slotSrc->data(), nSlot * sizeof(int));
       CK(cudaMemcpyAsync(t.dDrawIdx, hSlot, needIdx * sizeof(int), cudaMemcpyHostToDevice, STREAM));
       unpackMsaPoolK<<<blocks((size_t)t.S * n), 256, 0, STREAM>>>(
-          t.dMsaPool, t.dDrawIdx, nSlot ? (t.dDrawIdx + nChosen) : nullptr, t.dSlotChain,
+          poolDev, t.dDrawIdx, nSlot ? (t.dDrawIdx + nChosen) : nullptr, t.dSlotChain,
           t.S, t.n, t.slotChains, t.msaRows, t.deletion, t.msaMask, t.msaPairedRows, t.queryDrawn);
       return;
     }
@@ -1153,6 +1169,11 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     layerNormPairRows<T>(t.prevPair, t.p16, 0, ln, 1, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
     linear<T, float>(ln, prev0, 1, C, C, E + "prevEmbedding");
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C, prev0));
+  } else if (t.pass > 0 && !tight && recycleFromPair(t)) {
+    layerNormPairRows<T>(t.pair, t.p16, 0, ln, pairs, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
+    WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
+    onSeam("z_before_prev", t.pair, pairs * C);
+    linearIntoPair<T>(ln, t.pair, t.p16, 0, pairs, C, C, E + "prevEmbedding");
   } else {
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
     onSeam("z_before_prev", t.pair, pairs * C);
@@ -1399,8 +1420,10 @@ void templateEmbedding(Trunk& t, float* out) {
       linear<T, float>(ln, dst + r0 * Ct, r, Cq, Ct, P + (fused ? "zProjection" : "templatePairEmbedding8"));
     }
   };
-  float* query = tight ? nullptr : scratch<float>("tmpl.query", pairs * Ct);
-  if (!tight) queryInto(query);
+  static const bool qCopy = getenv("AF3_TMPL_QCOPY") && atoi(getenv("AF3_TMPL_QCOPY"));
+  const bool queryDirect = !tight && live == 1 && !qCopy && !sharded(t);
+  float* query = tight || queryDirect ? nullptr : scratch<float>("tmpl.query", pairs * Ct);
+  if (!tight && !queryDirect) queryInto(query);
   // (sharded: act and its z^T twin in shared buffers, for the stack's transposes)
   mg::Shared *actS = nullptr, *actTS = nullptr;
   if (sharded(t)) {
@@ -1420,7 +1443,7 @@ void templateEmbedding(Trunk& t, float* out) {
     std::string S = "template." + std::to_string(k) + ".";
     float repeat = (float)M.meta(S + "repeat");
     if (repeat == 0.f) continue;                // a slot weighed zero (boltz2's empty ones)
-    if (tight) queryInto(act);
+    if (tight || queryDirect) queryInto(act);
     else CK(cudaMemcpyAsync(act, query, pairs * Ct * 4, cudaMemcpyDeviceToDevice, STREAM));
     if (fused) {
       // the exporter's sparse rows scattered back into the dense [pairs, width] matrix, then the same projection

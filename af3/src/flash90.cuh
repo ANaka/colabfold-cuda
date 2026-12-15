@@ -623,7 +623,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   int curCmb = -1; (void)curCmb;
   bool biasIn = false; (void)biasIn;
   // H100A 058b6996: mask padded keys once per resident bias load (excludes BT==22 and !RB streaming).
-  constexpr bool PRE_MASK = (MIXED && RB && BT <= 18) || LONG_BIAS;
+  constexpr bool PRE_MASK = (MIXED && RB && BT <= 18) || LONG_BIAS || (D == 16 && RB && SHORT_K);
   auto maskBias = [&] {
     const int valid = n - (tiles - 1) * BK;
     const int r = tid / 16;
@@ -668,7 +668,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     if constexpr (RB && SPLIT_TAIL) {
       if (cmb != curCmb) {
         barWait(bBar, bPhase & 1u);
-        if constexpr (LONG_BIAS) maskBias();
+        if constexpr (PRE_MASK) maskBias();
         curCmb = cmb; ++bPhase;
       }
     } else if constexpr (RB && !earlyMask) {
@@ -783,7 +783,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     __half2 peaks = __float2half2_rn(-INFINITY), threshold{};
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
     // running max, accumulation order, and producer/consumer phase for every live key.
-    static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
+    static_assert(!SHORT_K || D == 16 || D == 32 || D == 64, "short keys need 16-, 32-, or 64-wide heads");
     static_assert(TAIL_K == 16 || D == 32 || D == 64, "32/48-key tails need D=32 or D=64");
     constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
     // H100A cc41d5f9: resident bias already passed bBar, so defer K/V barWait until after bias ldmatrix and PV drain.
@@ -831,7 +831,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       if constexpr (N == 16 && !K8) {
 #pragma unroll
         for (int ks = 0; ks < D / 16; ++ks)
-          mmaSTail(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : desc64(kS + ks * 32));
+          mmaSTail(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
       } else if constexpr (N == 16) {
 #pragma unroll
         for (int ks = 0; ks < D / 32; ++ks) mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
@@ -938,7 +938,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if (lane == 0) barArrive(empty + s);
         return;
       }
-      if constexpr (K8 || D == 64 || (MIXED && RB && TAIL_K == 16 && NST == 4)) {
+      if constexpr (K8 || D == 64 || (D == 16 && RB) || (MIXED && RB && TAIL_K == 16 && NST == 4)) {
         fenceF(o); fenceF(l);
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
@@ -1792,6 +1792,31 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         };
         if (shortKeys) launch(std::true_type{});
         else if constexpr (resident) launch(std::false_type{});
+        continue;
+      }
+    }
+    if constexpr (D == 16 && R == 4 && NST == 3 && MB == 1) {
+      // Template-stack D=16 attention: resident bias (BT=10, up to 640 tokens, R=4 NST=4) + SPLIT_TAIL + SHORT_K + PEAKS + PRE_MASK.
+      static const bool d16Rb = !(getenv("AF3_FL_D16_RB") && !atoi(getenv("AF3_FL_D16_RB")));
+      static const bool rb16 = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
+      constexpr int capacity = 10;
+      const int qt = (n + BK - 1) / BK;
+      const int groups = std::min(heads * (int)((r + 3) / 4), sms / qt);
+      if (rb16 && d16Rb && sms >= 114 && n >= 128 && qt <= capacity && groups >= heads) {
+        const bool shortKeys = (n - 1) % BK < 16;
+        auto go = [&](auto tailTag) {
+          constexpr bool tail = decltype(tailTag)::value;
+          using Layout = RBLay<4, 4, 16, false, false, false, true, false, capacity>;
+          static_assert(Layout::BYTES <= 232448, "flash90 D=16 RB shared memory");
+          auto kernel = flash90K<4, 4, OT, 1, 16, false, false, false, true, true, false, tail, capacity, false, 0, 16, false, false, false, false, false, true>;
+          static LF_TLS bool ready = false;
+          if (!ready) {
+            CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+            ready = true;
+          }
+          kernel<<<(unsigned)(groups * qt), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+        };
+        if (shortKeys) go(std::true_type{}); else go(std::false_type{});
         continue;
       }
     }

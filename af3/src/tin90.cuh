@@ -87,8 +87,13 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     barExpect(wBar, 2 * LY::WCH);
 #pragma unroll
     for (int kc = 0; kc < 2; ++kc) {
+      if constexpr (!GATE) {
 #pragma unroll
-      for (int b = 0; b < LY::NB; ++b) tma3(su(sW) + kc * LY::WCH + b * 16384, &p.mw, wBar, 64 * kc, 128 * b);
+        for (int b = 0; b < 2; ++b) tma3(su(sW) + kc * LY::WCH + b * 32768, &p.mw, wBar, 64 * kc, 256 * b);
+      } else {
+#pragma unroll
+        for (int b = 0; b < LY::NB; ++b) tma3(su(sW) + kc * LY::WCH + b * 16384, &p.mw, wBar, 64 * kc, 128 * b);
+      }
     }
   }
   __syncthreads();
@@ -676,7 +681,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
                     packedW ? packedW : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate))),
                     { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
-                    { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                    { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
   static const bool tinPk = !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK")));
   p.pk = tinPk;
@@ -759,7 +764,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
                       packedW ? packedW : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate))),
                       { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
-                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                      { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     static LF_TLS bool attr = false;
     constexpr int SM = Lay<false, 3>::SMEM;
     if (!attr) { smemAttrNamed((tin90K<false, 3>), (size_t)SM, "tin90::tin90K<false,3>"); attr = true; }

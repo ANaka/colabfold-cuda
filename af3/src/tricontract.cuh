@@ -164,7 +164,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
 }
 inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
   if (!fp8) {
-    bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, (const __nv_bfloat16*)b, ldA, csA, (const __nv_bfloat16*)a, ldA, csA, p, ldC, csC, C);
+    const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
+    if (tc16::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
+    bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, y, ldA, csA, x, ldA, csA, p, ldC, csC, C);
     return;
   }
   if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p)) return;

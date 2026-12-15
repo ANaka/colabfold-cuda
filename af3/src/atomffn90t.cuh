@@ -201,17 +201,18 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
     barWait(full, 0);
     const uint32_t st = su(sStg) + (uint32_t)wg * 8192u;              // W_tr2^T rows 64 wg .. 64 wg + 63 (output channels)
+    const uint64_t dSt = desc128(st), dSx = desc128(sX_u);
     float att[NA / 2];
     fenceF(att);
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-    mmaSST<0, NA>(att, desc128(st + 0u),          desc128(sX_u + 0u));
-    mmaSST<1, NA>(att, desc128(st + 32u),         desc128(sX_u + 32u));
-    mmaSST<1, NA>(att, desc128(st + 64u),         desc128(sX_u + 64u));
-    mmaSST<1, NA>(att, desc128(st + 96u),         desc128(sX_u + 96u));
-    mmaSST<1, NA>(att, desc128(st + 16384u + 0u), desc128(sX_u + XS + 0u));
-    mmaSST<1, NA>(att, desc128(st + 16384u + 32u),desc128(sX_u + XS + 32u));
-    mmaSST<1, NA>(att, desc128(st + 16384u + 64u),desc128(sX_u + XS + 64u));
-    mmaSST<1, NA>(att, desc128(st + 16384u + 96u),desc128(sX_u + XS + 96u));
+    mmaSST<0, NA>(att, dSt + 0u,             dSx + 0u);
+    mmaSST<1, NA>(att, dSt + 2u,             dSx + 2u);
+    mmaSST<1, NA>(att, dSt + 4u,             dSx + 4u);
+    mmaSST<1, NA>(att, dSt + 6u,             dSx + 6u);
+    mmaSST<1, NA>(att, dSt + 1024u + 0u,     dSx + (uint64_t)(XS >> 4) + 0u);
+    mmaSST<1, NA>(att, dSt + 1024u + 2u,     dSx + (uint64_t)(XS >> 4) + 2u);
+    mmaSST<1, NA>(att, dSt + 1024u + 4u,     dSx + (uint64_t)(XS >> 4) + 4u);
+    mmaSST<1, NA>(att, dSt + 1024u + 6u,     dSx + (uint64_t)(XS >> 4) + 6u);
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     if constexpr (SACT) {
       asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
@@ -360,10 +361,13 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 
   // ---- the hidden chunks, alternating between the two consumer warpgroups: g^T, v^T [64 hidden][NA] -> h^T -> o^T += W_dn^T h^T
   float o0[NA / 2], o1[NA / 2];
+  if (p.nChunks <= wg) {
 #pragma unroll
-  for (int i = 0; i < NA / 2; ++i) { o0[i] = 0.f; o1[i] = 0.f; }
+    for (int i = 0; i < NA / 2; ++i) { o0[i] = 0.f; o1[i] = 0.f; }
+  }
   uint8_t* sH = smem + L::O_H + wg * XS;
   const uint32_t sH_u = su(sH);
+  const uint64_t dSx0 = desc128(sX_u), dSh0 = desc128(sH_u);
   int prevS = -1;
   for (int h = wg; h < p.nChunks; h += 2) {
     const int hi = h + (HAS_TR2 ? 1 : 0), s = hi % NST;
@@ -377,6 +381,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     }
     barWait(full + s, (hi / NST) & 1);
     const uint32_t st = su(sStg + s * STG_B);
+    const uint64_t dSt = desc128(st);
     float gv[NA / 2], vv[NA / 2];
 #if !defined(AF3_AFFNT_FAST) || AF3_AFFNT_FAST
     // Split gv and vv into separate WGMMA groups so f16x2 SiLU(gv) overlaps behind vv WGMMA!
@@ -386,9 +391,9 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     for (int ks = 0; ks < 2; ++ks) {
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk) {
-        const uint32_t wa = st + (uint32_t)(ks * 16384 + kk * 32), xb = sX_u + (uint32_t)(ks * XS + kk * 32);
-        if (ks == 0 && kk == 0) { mmaSST<0, NA>(gv, desc128(wa), desc128(xb)); }
-        else                    { mmaSST<1, NA>(gv, desc128(wa), desc128(xb)); }
+        const uint64_t da = dSt + (uint64_t)(ks * 1024 + kk * 2), db = dSx0 + (uint64_t)(ks * (XS >> 4) + kk * 2);
+        if (ks == 0 && kk == 0) { mmaSST<0, NA>(gv, da, db); }
+        else                    { mmaSST<1, NA>(gv, da, db); }
       }
     }
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
@@ -398,15 +403,18 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     for (int ks = 0; ks < 2; ++ks) {
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk) {
-        const uint32_t wa = st + (uint32_t)(ks * 16384 + kk * 32), xb = sX_u + (uint32_t)(ks * XS + kk * 32);
-        if (ks == 0 && kk == 0) { mmaSST<0, NA>(vv, desc128(wa + 8192u), desc128(xb)); }
-        else                    { mmaSST<1, NA>(vv, desc128(wa + 8192u), desc128(xb)); }
+        const uint64_t da = dSt + 512u + (uint64_t)(ks * 1024 + kk * 2), db = dSx0 + (uint64_t)(ks * (XS >> 4) + kk * 2);
+        if (ks == 0 && kk == 0) { mmaSST<0, NA>(vv, da, db); }
+        else                    { mmaSST<1, NA>(vv, da, db); }
       }
     }
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-    fenceF(gv); fenceF(o0); fenceF(o1);
-    if (prevS >= 0 && lane == 0) barArrive(empty + prevS);
+    fenceF(gv);
+    if (prevS >= 0) {
+      fenceF(o0); fenceF(o1);
+      if (lane == 0) barArrive(empty + prevS);
+    }
     uint32_t sl[NA / 4];
 #pragma unroll
     for (int i = 0; i < NA / 4; ++i) {
@@ -447,8 +455,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     }
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");   // (this chunk's up, and the previous chunk's down)
-    fenceF(gv); fenceF(vv); fenceF(o0); fenceF(o1);
-    if (prevS >= 0 && lane == 0) barArrive(empty + prevS);
+    fenceF(gv); fenceF(vv);
+    if (prevS >= 0) {
+      fenceF(o0); fenceF(o1);
+      if (lane == 0) barArrive(empty + prevS);
+    }
 #pragma unroll
     for (int i = 0; i < NA / 2; ++i) { const float g = gv[i]; gv[i] = g * sigm(g) * vv[i]; }
 #pragma unroll
@@ -460,12 +471,20 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 #endif
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
-    const uint32_t wd = st + (uint32_t)WUP_B;
+    const uint64_t dWd = dSt + (uint64_t)(WUP_B >> 4);
+    if (h == wg) { fenceF(o0); fenceF(o1); }
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+    if (h == wg) {
+      mmaSST<0, NA>(o0, dWd, dSh0);
+      mmaSST<0, NA>(o1, dWd + 512u, dSh0);
+    } else {
+      mmaSST<1, NA>(o0, dWd, dSh0);
+      mmaSST<1, NA>(o1, dWd + 512u, dSh0);
+    }
 #pragma unroll
-    for (int kk = 0; kk < 4; ++kk) {
-      mmaSST<1, NA>(o0, desc128(wd + (uint32_t)(kk * 32)), desc128(sH_u + (uint32_t)(kk * 32)));
-      mmaSST<1, NA>(o1, desc128(wd + 8192u + (uint32_t)(kk * 32)), desc128(sH_u + (uint32_t)(kk * 32)));
+    for (int kk = 1; kk < 4; ++kk) {
+      mmaSST<1, NA>(o0, dWd + (uint64_t)(kk * 2), dSh0 + (uint64_t)(kk * 2));
+      mmaSST<1, NA>(o1, dWd + 512u + (uint64_t)(kk * 2), dSh0 + (uint64_t)(kk * 2));
     }
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     prevS = s;
@@ -629,6 +648,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
   uint64_t* full = reinterpret_cast<uint64_t*>(sW + 4 * WUP_B);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wg = __shfl_sync(~0u, tid >> 7, 0);
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.tm_w));
 #pragma unroll
     for (int s = 0; s < 4; ++s) { barInit(full + s, 1); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -851,6 +871,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
   barWait(full + wg, 0);
   const uint32_t sX_u = su(wg < 2 ? sXq : sXk);
   const uint32_t st = su(sW + wg * WUP_B);
+  const uint64_t dSt = desc128(st), dSx = desc128(sX_u);
   float acc0[NA / 2], acc1[NA / 2];
   fenceF(acc0); fenceF(acc1);
   asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
@@ -858,13 +879,13 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
   for (int ks = 0; ks < 2; ++ks) {
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
-      const uint32_t wa = st + (uint32_t)(ks * 16384 + kk * 32), xb = sX_u + (uint32_t)(ks * XS + kk * 32);
+      const uint64_t da = dSt + (uint64_t)(ks * 1024 + kk * 2), db = dSx + (uint64_t)(ks * (XS >> 4) + kk * 2);
       if (ks == 0 && kk == 0) {
-        mmaSST<0, NA>(acc0, desc128(wa), desc128(xb));
-        mmaSST<0, NA>(acc1, desc128(wa + 8192u), desc128(xb));
+        mmaSST<0, NA>(acc0, da, db);
+        mmaSST<0, NA>(acc1, da + 512u, db);
       } else {
-        mmaSST<1, NA>(acc0, desc128(wa), desc128(xb));
-        mmaSST<1, NA>(acc1, desc128(wa + 8192u), desc128(xb));
+        mmaSST<1, NA>(acc0, da, db);
+        mmaSST<1, NA>(acc1, da + 512u, db);
       }
     }
   }
