@@ -655,9 +655,9 @@ struct LnhForkAfter {
 // contiguous index alone, so the padding rows, zeroed once and never run, are never summed. The gate is tout90::runGated's.
 // TIN90_P16=0 for triIn256K
 inline bool run16(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
-                  __nv_bfloat16* a, __nv_bfloat16* b, int L, int Lp, bool T) {
+                  __nv_bfloat16* a, __nv_bfloat16* b, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr) {
   static const bool on = hopperKernels() && !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
-  const bool tin3 = threeGroups();
+  const bool tin3 = threeGroups() && !packedW && !bias;
   static const bool tinSwzEnv = !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ")));
   static const bool tinFoldEnv = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
   const bool launches = on && pair16 && L >= h90TriMin() && Lp % 16 == 0;
@@ -674,10 +674,10 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, abSw);
   p.mt = p.ma;
   p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
-                    tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate)),
+                    packedW ? packedW : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate))),
                     { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = nullptr; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
+  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
   static const bool tinPk = !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK")));
   p.pk = tinPk;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();

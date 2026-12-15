@@ -141,13 +141,14 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
       void* tmpWs = maxWs ? scratch<unsigned char>("tri.fp8ws", maxWs) : nullptr;
       cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
       float bestMs = 1e9f;
+      const void* cPtr = (beta == 0.f) ? nullptr : Cm;
       for (int i = 0; i < got; ++i) {
         if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
         void* w = res[i].workspaceSize ? tmpWs : nullptr;
-        if (cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.ld, &res[i].algo, w, res[i].workspaceSize, STREAM) != CUBLAS_STATUS_SUCCESS) continue;
+        if (cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &res[i].algo, w, res[i].workspaceSize, STREAM) != CUBLAS_STATUS_SUCCESS) continue;
         CK(cudaEventRecord(e0, STREAM));
         for (int r = 0; r < 3; ++r)
-          CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.ld, &res[i].algo, w, res[i].workspaceSize, STREAM));
+          CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &res[i].algo, w, res[i].workspaceSize, STREAM));
         CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
         float ms = 1e9f; CK(cudaEventElapsedTime(&ms, e0, e1));
         if (ms < bestMs) { bestMs = ms; pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; }
@@ -158,7 +159,8 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   }
   const Plan& pl = it->second;
   void* ws = pl.ws ? scratch<unsigned char>("tri.fp8ws", pl.ws) : nullptr;
-  CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
+  const void* cPtr = (beta == 0.f) ? nullptr : Cm;
+  CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
 inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
   if (!fp8) {
@@ -171,8 +173,8 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
 inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
   triContractTN(np, np, cs, np, cs, C, alpha, a, b, p, fp8);
 }
-inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
-  fp8GemmTN(np, np, np, alpha, b, ld, (long long)cs, a, ld, (long long)cs, p, ld, (long long)cs, C, CUDA_R_8F_E4M3);
+inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p, cudaDataType ct = CUDA_R_8F_E4M3) {
+  fp8GemmTN(np, np, np, alpha, b, ld, (long long)cs, a, ld, (long long)cs, p, ld, (long long)cs, C, ct);
 }
 inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
   triContractTN8(np, np, cs, C, alpha, a, b, p);

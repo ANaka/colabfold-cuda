@@ -380,6 +380,15 @@ inline const half* zeroBias(int H, int n, int stride) {        // a bias-free at
 template <bool NB, class B16>
 inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int n, int heads, size_t rows, float scale,
                      size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0, size_t outPosStride = 0) {
+  static const bool msaFl90 = hopperKernels() && !(getenv("AF2_MSA_FL90") && !atoi(getenv("AF2_MSA_FL90")));
+  if (msaFl90 && n >= 64 && rows >= 8 && heads <= 16 && (stride % 8 == 0)) {
+    const half* b = NB ? zeroBias(heads, n, stride) : bias;
+    const size_t W = (size_t)heads * 32;
+    const size_t ors = outRowStride ? outRowStride : (size_t)n * W;
+    const size_t ops = outPosStride ? outPosStride : W;
+    fl90::runR<4, 3, B16, 1, 32>(qkvg, b, stride, o, n, heads, rows, scale, nullptr, ors, ops, rowStride, posStride);
+    return;
+  }
   if constexpr (std::is_same_v<B16, half>) {
     if (flashRegStaged()) {   // (a T4: the one-stage register-staged form, its tiles as flash2R1Strided's; MSA16_HALF is true there)
       flashGrid2RRun<32, 2, NB ? 48 : 32, 2, 2, NB, true, B16>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride);
@@ -1658,6 +1667,20 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
         __nv_bfloat16* pb = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
         if (outgoing) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
         else triContractTN(np8, cs8, C, 1.f, b8, a8, pb, true);
+        tout90::runGated(true, pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                         P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
+                         PH(T + "/output_projection/weights", blk), PH(T + "/gating_linear/weights", blk),
+                         pair, L, np8, P(T + "/output_projection/bias", blk), P(T + "/gating_linear/bias", blk));
+        return;
+      }
+    } else if (hopperKernels() && PAIR16) {
+      const int np8 = (L + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
+      __nv_bfloat16* a16 = scratch<__nv_bfloat16>("ftri.abf", cs8 * C); __nv_bfloat16* b16 = scratch<__nv_bfloat16>("ftri.bbf", cs8 * C);
+      if (tin90::run16(true, pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), nullptr, nullptr,
+                       a16, b16, L, np8, !outgoing, ptc::kMajor(w.wpg, C, 4 * C), w.bias)) {
+        __nv_bfloat16* pb = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
+        if (outgoing) triContractTN(np8, cs8, C, 1.f, a16, b16, pb, false);
+        else triContractTN(np8, cs8, C, 1.f, b16, a16, pb, false);
         tout90::runGated(true, pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                          P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
                          PH(T + "/output_projection/weights", blk), PH(T + "/gating_linear/weights", blk),

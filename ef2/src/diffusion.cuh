@@ -1160,19 +1160,20 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
   };
   int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   float4 x4 = __ldg(reinterpret_cast<const float4*>(xr) + tid);
+  float4 g4 = gLoad4<GH>(g, grow, ld, tid);
+  float4 gb4 = __ldg(reinterpret_cast<const float4*>(gb) + tid);
+  float4 sh4 = gLoad4<GH>(sh, grow, ld, tid);
   if constexpr (HAS_O) {
-    float4 o4 = OH ? gLoad4<true>(o, row, 768, tid) : __ldg(reinterpret_cast<const float4*>(o + row * 768) + tid);   // (OH: the update f16, [T][768] halves)
     float4 og4 = gLoad4<GH>(og, grow, ld, tid);
     float4 ogb4 = __ldg(reinterpret_cast<const float4*>(ogb) + tid);
+    PDL_WAIT();
+    float4 o4 = OH ? gLoad4<true>(o, row, 768, tid) : __ldg(reinterpret_cast<const float4*>(o + row * 768) + tid);   // (OH: the update f16, [T][768] halves)
     x4.x = __fadd_rn(x4.x, __fmul_rn(o4.x, sg(og4.x + ogb4.x)));
     x4.y = __fadd_rn(x4.y, __fmul_rn(o4.y, sg(og4.y + ogb4.y)));
     x4.z = __fadd_rn(x4.z, __fmul_rn(o4.z, sg(og4.z + ogb4.z)));
     x4.w = __fadd_rn(x4.w, __fmul_rn(o4.w, sg(og4.w + ogb4.w)));
     reinterpret_cast<float4*>(xr)[tid] = x4;
   }
-  float4 g4 = gLoad4<GH>(g, grow, ld, tid);
-  float4 gb4 = __ldg(reinterpret_cast<const float4*>(gb) + tid);
-  float4 sh4 = gLoad4<GH>(sh, grow, ld, tid);
   float s = (x4.x + x4.y) + (x4.z + x4.w);
   float s2 = (x4.x * x4.x + x4.y * x4.y) + (x4.z * x4.z + x4.w * x4.w);
   #pragma unroll
@@ -1181,6 +1182,7 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
     s2 += __shfl_xor_sync(~0u, s2, off);
   }
   if (lane == 0) warpStat[warp] = make_float2(s, s2);
+  PDL_TRIGGER();
   __syncthreads();
   float2 w0 = warpStat[0], w1 = warpStat[1], w2 = warpStat[2], w3 = warpStat[3], w4 = warpStat[4], w5 = warpStat[5];
   float mean = ((w0.x + w1.x) + (w2.x + w3.x) + (w4.x + w5.x)) * (1.f / 768.f);
@@ -1212,15 +1214,20 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
       // (G f16 - gHalf: an entry is C halves, so the f32-typed pointers sit at half the byte offset)
       if (gHalf(d)) {
         auto hp = [&](const float* q) { return reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (q - d.G)); };
+        static const bool adalnPdl = !(getenv("EF2_ADALN_PDL") && !atoi(getenv("EF2_ADALN_PDL")));
+        auto run768 = [&](auto k, const float* oo, const float* oog, const float* oogb) {
+          if (adalnPdl) pdlLaunch(k, dim3((unsigned)T), dim3(192), 0, a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, oo, oog, oogb, T0);
+          else k<<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, oo, oog, oogb, T0);
+        };
         if (e8) {
-          if (o && oHalf) adaLNHalf768K<true, true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb, T0);
-          else if (o) adaLNHalf768K<true, true, true, false, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb, T0);
-          else adaLNHalf768K<false, true, true, false, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, nullptr, nullptr, nullptr, T0);
+          if (o && oHalf) run768(adaLNHalf768K<true, true, true, true, true>, o, hp(og), ogb);
+          else if (o)     run768(adaLNHalf768K<true, true, true, false, true>, o, hp(og), ogb);
+          else            run768(adaLNHalf768K<false, true, true, false, true>, nullptr, nullptr, nullptr);
           return;
         }
-        if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb, T0);
-        else if (o) adaLNHalf768K<true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb, T0);
-        else adaLNHalf768K<false, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, nullptr, nullptr, nullptr, T0);
+        if (o && oHalf) run768(adaLNHalf768K<true, true, true, true>, o, hp(og), ogb);
+        else if (o)     run768(adaLNHalf768K<true, true, true>, o, hp(og), ogb);
+        else            run768(adaLNHalf768K<false, true, true>, nullptr, nullptr, nullptr);
         return;
       }
       if (o)
@@ -1271,6 +1278,8 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
       auto w8 = packSamplerW8(Wh(wq), C, 4 * C);
       fp8GemmTN(4 * C, T, C, 1.f / (4.f * w8.second), w8.first, C, 0, xh, C, 0, qh, 4 * C, 0, 1, CUDA_R_16F);
     } else if (dgemm90On && dgemm90::useF16Qkv(T, C, 4 * C)) dgemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    else if (dgemm90On && hopperKernels() && T > 1216 && C == 768 && (((uintptr_t)qh & 15) == 0))
+      dgemm90::launchF16ZeroY192(xh, ptc::kMajor<true>(Wh(wq), C, 4 * C), qh, T, 4 * C, C);
     else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
     else {
       float* qkvg = scratch<float>("tb.qkvg", (size_t)T * 4 * C);
@@ -1281,14 +1290,17 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
     const bool useAttOut8 = oH && !EF2_QROWS && D == 48 && (d.stride & 7) == 0 && tk90::use(T1, S) && T1 >= 64 && attOut8;
     if (useAttOut8) {
-      tk90::TOK90_E8 = 4.f; tk90::TOK90_RAN = false;
+      tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false;
       flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T1, Hh, D, 0, S, false, 1.f / sqrtf((float)D),
                       F(B + "attention/queryBias"));
       tk90::TOK90_E8 = 0.f;
       if (!tk90::TOK90_RAN) { fprintf(stderr, "ef2: tok90 did not take the attention asked to write e4m3\n"); lfExit(1); }
-      e8Sat("ef2 sampler: attention output x4", oh, (size_t)T * C);
+      e8Sat("ef2 sampler: attention output x2", oh, (size_t)T * C);
       auto w8 = packSamplerW8(Fh(B + "attention/outWeights"), C, C);
-      fp8GemmTN(C, T, C, 1.f / (4.f * w8.second), w8.first, C, 0, oh, C, 0, o, C, 0, 1, CUDA_R_16F);
+      if (dgemm90On && dgemm90::useFp8Out(T, C, C))
+        dgemm90::runFp8Out(reinterpret_cast<const uint8_t*>(oh), w8.first, reinterpret_cast<half*>(o), T, 1.f / (2.f * w8.second), true);
+      else
+        fp8GemmTN(C, T, C, 1.f / (2.f * w8.second), w8.first, C, 0, oh, C, 0, o, C, 0, 1, CUDA_R_16F);
     } else {
       if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
       flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T1, Hh, D, 0, S, false, 1.f / sqrtf((float)D),
@@ -1305,7 +1317,18 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
                 o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, useUp8, S);
     int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
-    if (useUp8 && down8 && upSw90 && upsw90::use(T, C, Hd)) {
+    if (useUp8 && down8 && upSw90 && upsw90::useCtE8(T, C, Hd)) {
+      e8Sat("ef2 sampler: transition input x4", xh, (size_t)T * C);
+      auto wUp = upsw90::packUpW8Ct(Fh(B + "transition/swishWeights"), C, Hd);
+      auto wDn = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
+      upsw90::runCtE8(reinterpret_cast<const uint8_t*>(xh), wUp.first, reinterpret_cast<uint8_t*>(gh),
+                      T, C, Hd, 1.f / (4.f * wUp.second), 1.f / 32.f);
+      e8Sat("ef2 sampler: gated x1/32", gh, (size_t)T * Hd);
+      if (dgemm90On && dgemm90::useFp8Down(T, Hd, C))
+        dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), wDn.first, reinterpret_cast<half*>(o), T, 32.f / wDn.second);
+      else
+        fp8GemmTN(C, T, Hd, 32.f / wDn.second, wDn.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
+    } else if (useUp8 && down8 && upSw90 && upsw90::use(T, C, Hd)) {
       e8Sat("ef2 sampler: transition input x4", xh, (size_t)T * C);
       auto wUp = upsw90::packUpW8(Fh(B + "transition/swishWeights"), C, Hd);
       auto wDn = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
@@ -1316,10 +1339,20 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
         dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), wDn.first, reinterpret_cast<half*>(o), T, 32.f / wDn.second);
       else
         fp8GemmTN(C, T, Hd, 32.f / wDn.second, wDn.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
-    } else if (!useUp8 && !down8 && oH && upSw90 && upsw90::useF16(T, C, Hd)) {
-      const half* wUp = upsw90::packUpW16(Fh(B + "transition/swishWeights"), C, Hd);
-      upsw90::runF16(xh, wUp, gh, T, C, Hd);
-      ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
+    } else if (!useUp8 && !down8 && oH && upSw90 && (upsw90::useCtF16(T, C, Hd) || upsw90::useF16(T, C, Hd))) {
+      if (upsw90::useCtF16(T, C, Hd)) {
+        const half* wUp = upsw90::packUpW16Ct(Fh(B + "transition/swishWeights"), C, Hd);
+        upsw90::runCtF16(xh, wUp, gh, T, C, Hd);
+      } else {
+        const half* wUp = upsw90::packUpW16(Fh(B + "transition/swishWeights"), C, Hd);
+        upsw90::runF16(xh, wUp, gh, T, C, Hd);
+      }
+      if (dgemm90On && hopperKernels() && C == 768 && Hd == 1536 && T > 1216 && T <= 1368)
+        dgemm90::launchF16Ct<1, 152, 8, 1, false, 1536>(gh, ptc::kMajor(Fh(B + "transition/outWeights"), Hd, C), reinterpret_cast<half*>(o), T, C, Hd);
+      else if (dgemm90On && dgemm90::f16Exact144() && hopperKernels() && C == 768 && Hd == 1536 && T > 2160 && T <= 2736)
+        dgemm90::launchF16Ct<2, 144, 6, 1, false, 1536>(gh, ptc::kMajor(Fh(B + "transition/outWeights"), Hd, C), reinterpret_cast<half*>(o), T, C, Hd);
+      else
+        ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
     } else {
       float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
       // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes)

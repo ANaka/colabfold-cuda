@@ -22,8 +22,12 @@ using F8 = __nv_fp8_e4m3;
 // 0.04-0.2 typical and 6.7 at most with 1% of it under 0.003, so x16; the transition's ReLU'd intermediate reaches 22, so x8.
 // Each is undone by the next GEMM's alpha (an f16 or bf16 output) or carried by the bias (an e4m3 one)
 constexpr float XN_SCALE = 16.f, MID_SCALE = 8.f;
+inline bool hasFp8() {
+  static const bool v = fp8Tensor() || (fp8TriHopper() && !(getenv("AF2_FP8_MSA") && !atoi(getenv("AF2_FP8_MSA"))));
+  return v;
+}
 inline bool on() {
-  static const bool v = (fp8Tensor() || LF_FP8_EMULATE) && !proc().noFp8;     // (--no-fp8: the emulated forms too)
+  static const bool v = (hasFp8() || LF_FP8_EMULATE) && !proc().noFp8;     // (--no-fp8: the emulated forms too)
   return v;
 }
 __global__ void absMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
@@ -92,7 +96,7 @@ inline const W& weight(const std::string& key, const half* w, int in, int out) {
   dim3 g((out + 31) / 32, (in + 31) / 32), b(32, 8);
   toF8TK<<<g, b, 0, STREAM>>>(w, wt, in, out, ldexpf(1.f, k));
   r.wt = wt;
-  if (LF_FP8_EMULATE || !fp8Tensor()) {
+  if (LF_FP8_EMULATE || !hasFp8()) {
     half* wh = wpool<half>((size_t)in * out); __nv_bfloat16* wb = wpool<__nv_bfloat16>((size_t)in * out);
     f8TBackK<half><<<blocks((size_t)in * out), 256, 0, STREAM>>>(wt, wh, in, out, r.inv);
     f8TBackK<__nv_bfloat16><<<blocks((size_t)in * out), 256, 0, STREAM>>>(wt, wb, in, out, r.inv);
@@ -113,7 +117,7 @@ inline const float* scaledBias(const float* b, int n, float s) {
 // (the weight's is undone here)
 inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows, int in, int out, const float* biasF,
                  bool relu, float beta, float alpha = 1.f) {
-  if (LF_FP8_EMULATE || !fp8Tensor()) {     // (the 16-bit GEMM on the e4m3-rounded operands, X's scale undone as it widens;
+  if (LF_FP8_EMULATE || !hasFp8()) {     // (the 16-bit GEMM on the e4m3-rounded operands, X's scale undone as it widens;
                                            // the widened weight already carries its own scale undone)
     if (yt == CUDA_R_16BF) {
       __nv_bfloat16* xb = scratch<__nv_bfloat16>("f8.emx", rows * in);
@@ -168,11 +172,19 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
     CB(cublasLtMatrixLayoutCreate(&pl.lc, yt == CUDA_R_8F_E4M3 ? CUDA_R_16BF : yt, out, (uint64_t)rows, out));
     CB(cublasLtMatrixLayoutCreate(&pl.ld, yt, out, (uint64_t)rows, out));
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
-    cublasLtMatmulHeuristicResult_t res[4]; int got = 0;
-    for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {
-      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
-        pl.algo = res[0].algo; pl.ws = res[0].workspaceSize; break;
+    cublasLtMatmulHeuristicResult_t res[8]; int got = 0;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(STREAM, &cap);
+    const bool canTime = beta == 0.f && cap == cudaStreamCaptureStatusNone;
+    if (canTime) {
+      size_t wsLim = 32 << 20;
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
+      cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 8, res, &got);
+    }
+    if (!got) {
+      for (size_t ws : { (size_t)32 << 20, (size_t)0 }) {
+        CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+        if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) break;
       }
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
@@ -191,12 +203,34 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
               rows, in, out, (int)yt, epi, beta);
       lfExit(1);
     }
+    pl.algo = res[0].algo; pl.ws = res[0].workspaceSize;
+    if (canTime && got > 1) {
+      size_t maxWs = 0;
+      for (int i = 0; i < got; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize > maxWs) maxWs = res[i].workspaceSize;
+      void* tmpWs = maxWs ? scratch<unsigned char>("f8.ws", maxWs) : nullptr;
+      cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+      float bestMs = 1e9f;
+      const void* cPtr0 = nullptr;
+      for (int i = 0; i < got; ++i) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
+        void* wbuf = res[i].workspaceSize ? tmpWs : nullptr;
+        if (cublasLtMatmul(lt, pl.op, &alpha, w.wt, pl.la, X, pl.lb, &beta, cPtr0, pl.lc, Y, pl.ld, &res[i].algo, wbuf, res[i].workspaceSize, STREAM) != CUBLAS_STATUS_SUCCESS) continue;
+        CK(cudaEventRecord(e0, STREAM));
+        for (int r = 0; r < 3; ++r)
+          CB(cublasLtMatmul(lt, pl.op, &alpha, w.wt, pl.la, X, pl.lb, &beta, cPtr0, pl.lc, Y, pl.ld, &res[i].algo, wbuf, res[i].workspaceSize, STREAM));
+        CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
+        float ms = 1e9f; CK(cudaEventElapsedTime(&ms, e0, e1));
+        if (ms < bestMs) { bestMs = ms; pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; }
+      }
+      CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    }
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;
   if (bias) CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
   void* ws = pl.ws ? scratch<unsigned char>("f8.ws", pl.ws) : nullptr;
-  if (cublasStatus_t st = cublasLtMatmul(lt, pl.op, &alpha, w.wt, pl.la, X, pl.lb, &beta, Y, pl.lc, Y, pl.ld, &pl.algo, ws, pl.ws, STREAM);
+  const void* cPtr = (beta == 0.f) ? nullptr : Y;
+  if (cublasStatus_t st = cublasLtMatmul(lt, pl.op, &alpha, w.wt, pl.la, X, pl.lb, &beta, cPtr, pl.lc, Y, pl.ld, &pl.algo, ws, pl.ws, STREAM);
       st != CUBLAS_STATUS_SUCCESS) {
     if (yt == CUDA_R_8F_E4M3) {      // (offered by the heuristic and refused by the matmul - an RTX PRO 6000, status 7: the bf16 route)
       static LF_TLS bool said = false;

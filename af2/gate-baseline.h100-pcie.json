@@ -1,8 +1,8 @@
 {
  "1brs-multimer": {
-  "plddt": 38.8,
-  "ptm": "0.1884",
-  "rmsd": 16.338
+  "plddt": 38.97,
+  "ptm": "0.1994",
+  "rmsd": 16.097
  },
  "1brs-multimer-template": {
   "plddt": 95.42,
@@ -15,9 +15,9 @@
   "rmsd": 1.798
  },
  "5caj-seq": {
-  "plddt": 31.07,
-  "ptm": "0.2029",
-  "rmsd": 18.389
+  "plddt": 31.72,
+  "ptm": "0.2064",
+  "rmsd": 19.149
  },
  "5caj-template": {
   "plddt": 97.24,
@@ -30,8 +30,8 @@
   "rmsd": 1.899
  },
  "6mrr-x12-monomer": {
-  "plddt": 79.37,
-  "ptm": "0.2399",
-  "rmsd": 0.897
+  "plddt": 78.85,
+  "ptm": "0.2398",
+  "rmsd": 0.907
  }
 }

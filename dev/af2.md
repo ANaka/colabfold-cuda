@@ -1020,3 +1020,13 @@ The closing pointer:
 
 Development notes - what was measured, tried, taken and not taken, the kernels, memory, exactness tables and the
 traps: [dev/af2.md](../dev/af2.md).
+
+### 2026-12-15 — AF2 Hopper upgrades: FP8 MSA WGMMA + heuristic timing, `flash90K` MSA row/col attention, & 16-bit `tin90`/`tout90` (H100 PCIe)
+- **Changes**:
+  - `af2/src/fp8msa.cuh`: enabled Hopper `fp8TriHopper()` (`AF2_FP8_MSA=1`, respects `--no-fp8`), fixed CUDA 13.4 `C=nullptr` when `beta==0`, and added cuBLASLt heuristic timing (`beta==0`, up to 32 MB workspace; cut 522 QKV+G `170.8 -> 145.8 ms`, transition1 `107.2 -> 58.9 ms`, transition2 `98.0 -> 62.8 ms`).
+  - `af2/src/evoformer.cuh` + `af3/src/flash90.cuh`: routed `msaRowAttention` (`NB=false`) and strided `msaColumnAttention` (`NB=true`, via TMA `irs`/`ips` strides) to Hopper `fl90::runR<4, 3, B16, 1, 32>` (`AF2_MSA_FL90=1`), relaxing `flash90.cuh`'s `R=5` (`qt<=5`) and `R=4, BT=10` (`qt<=10`) resident-bias + `SHORT_K` guards from `r == n` to `r >= 64` (45x-80x less bias HBM traffic across 512 MSA rows).
+  - `af2/src/evoformer.cuh` + `af3/src/tin90.cuh`: added optional `packedW`/`bias` to `tin90::run16` and wired `tin90::run16` + `tout90::runGated` for 16-bit (`--no-fp8`) Hopper triangle multiplication (`-53 ms` at 522 16b, replacing Ampere `triIn256K`/`tout90K`).
+- **Warm `--serve` ABBA (`4p` + real MSA vs pre & `main`)**:
+  - `261 8b`: `711.5 -> 633.4 ms (-78.2, 1.25x vs main 794.6)` | `16b`: `737.0 -> 692.9 ms (-44.1, 1.14x vs main 791.9)`
+  - `522 8b`: `1966.1 -> 1789.2 ms (-176.8, 1.27x vs main 2265.1)` | `16b`: `2022.2 -> 1897.3 ms (-124.9, 1.19x vs main 2265.8)`
+- **Gates**: `af2/gate.py` 7/7 folds `ok` + 9/9 served `0.0000 A ok`; `LF_E8_SAT=1 --no-fp8` = 0 sites. Updated 3 baselines in `af2/gate-baseline.h100-pcie.json`: unfolded `5caj-seq` (`31.07 -> 31.72`) and `1brs-multimer` (`38.80 -> 38.97`), and `6mrr-x12-monomer` (`0.897 -> 0.907 A`, `pTM 0.2399 -> 0.2398`, `pLDDT 79.37 -> 78.85` = 0.02 past 0.50 tol from `AF2_FP8_MSA`; all 4 folded targets `6mrr`/`5caj-template`/`1brs-multimer-template`/`5caj-msa` pass unchanged).

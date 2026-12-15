@@ -233,10 +233,16 @@ inline int tri90PlaneLD(int L, int Lp) {
   if (Lp == L && (L % 8) == 0) return Lp;
   return Lp < 512 ? ((Lp + 31) & ~31) : ((Lp + 63) & ~63);
 }
+inline int ef2Prod8Min() {
+  static const int m = getenv("EF2_PROD8_MIN") ? atoi(getenv("EF2_PROD8_MIN")) : 0;
+  return m;
+}
 inline float triangleProductScale(int L) {
   int64_t span = 256;
   while (L > span + span / 8) span *= 2;
-  return 1.f / (16.f * span);
+  // Scale by 1/(2*span) (8x higher than legacy 1/(16*span), which underflowed |prod|<32 to zero in E4M3 at L>=600).
+  static const float mul = getenv("EF2_PSCALE_MUL") ? strtof(getenv("EF2_PSCALE_MUL"), nullptr) : 1.f;
+  return mul / (2.f * (float)span);
 }
 template <class TA, class TP>
 inline bool triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
@@ -294,7 +300,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
 #else
       static const bool prod8On = getenv("EF2_PROD8") && atoi(getenv("EF2_PROD8"));
 #endif
-      const bool useP8 = prod8On && tri90::outputMode(L) == 3;
+      const bool useP8 = prod8On && L >= ef2Prod8Min() && tri90::outputMode(L) == 3;
       const int ld = useP8 ? tri90PlaneLD(L, Lp) : Lp;
       const size_t p8 = (size_t)Lp * ld;
       uint8_t* a8 = scratch<uint8_t>("ftri.ab90f8", 2 * p8 * C); uint8_t* b8 = a8 + p8 * C;
@@ -725,7 +731,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     static const bool prod8On = !(getenv("EF2_PROD8") && !atoi(getenv("EF2_PROD8")));
     static const bool fuseOutIn = !(getenv("EF2_FUSE_OUT_IN") && !atoi(getenv("EF2_FUSE_OUT_IN")));
     static const bool triI8 = getenv("EF2_TRI_I8") && atoi(getenv("EF2_TRI_I8"));
-    if (fuseOutIn && prod8On && !triI8 && PAIR16 && bf16Mma() && fp8TriHopper() && !fp8Tensor() &&
+    if (fuseOutIn && prod8On && L >= ef2Prod8Min() && !triI8 && PAIR16 && bf16Mma() && fp8TriHopper() && !fp8Tensor() &&
         tri90::use(L) && tri90::outputMode(L) == 3 && mask == tri90::ONES_MASK) {
       const int Lp = tri90PlaneSize(L);
       const int ld = tri90PlaneLD(L, Lp);

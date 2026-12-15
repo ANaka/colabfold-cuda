@@ -222,7 +222,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90K(const __grid_constant__ Qkv
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  asm volatile("bar.sync 1, 512;\n" ::: "memory");
+  asm volatile("barrier.cta.sync 1, 512;\n" ::: "memory");
 
   float acc[64];
   barWait(full + wg, 0);
@@ -302,10 +302,10 @@ __global__ void __launch_bounds__(512, 1) atomQkv90K(const __grid_constant__ Qkv
       storeOut(rB, c, pack2h(acc[4 * c + 2], acc[4 * c + 3]));
     }
   }
-  if (wg == 0) asm volatile("bar.sync 2, 128;\n" ::: "memory");
-  else if (wg == 1) asm volatile("bar.sync 3, 128;\n" ::: "memory");
-  else if (wg == 2) asm volatile("bar.sync 4, 128;\n" ::: "memory");
-  else asm volatile("bar.sync 5, 128;\n" ::: "memory");
+  if (wg == 0) asm volatile("barrier.cta.sync 2, 128;\n" ::: "memory");
+  else if (wg == 1) asm volatile("barrier.cta.sync 3, 128;\n" ::: "memory");
+  else if (wg == 2) asm volatile("barrier.cta.sync 4, 128;\n" ::: "memory");
+  else asm volatile("barrier.cta.sync 5, 128;\n" ::: "memory");
 #pragma unroll
   for (int r = 0; r < 16; ++r) {
     const int srow = wiw * 16 + r;
@@ -379,7 +379,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  asm volatile("bar.sync 1, 256;\n" ::: "memory");
+  asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
 
   auto issueUp = [&](float (&gv)[64], uint32_t st) {
     fenceF(gv);
@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
       sX32[rB * 64 + ((u2_idx ^ (rB & 7)) << 1) + (q & 1)] = pack2h(att_acc[4 * c + 2], att_acc[4 * c + 3]);
     }
   }
-  asm volatile("bar.sync 1, 256;\n" ::: "memory");
+  asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
   float4 xv_save[8];
   uint2 xmh8[8];
   {
@@ -458,7 +458,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
       xmh8[r] = h2;
     }
   }
-  asm volatile("bar.sync 1, 256;\n" ::: "memory");
+  asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
 #pragma unroll
   for (int r = 0; r < 8; ++r) {
     const int srow = cwarp * 8 + r;
@@ -466,7 +466,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
     *reinterpret_cast<uint2*>(sX + off) = xmh8[r];
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  asm volatile("bar.sync 1, 256;\n" ::: "memory");
+  asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
 
   float o[64];
 #pragma unroll
@@ -515,7 +515,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
       }
     }
   }
-  asm volatile("bar.sync 1, 256;\n" ::: "memory");
+  asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
   constexpr int OSTR = 132;
   float* sO0 = reinterpret_cast<float*>(smem);
   float* sO1 = sO0 + 64 * OSTR;
@@ -528,7 +528,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
     *reinterpret_cast<float2*>(myO + rA * OSTR + col) = make_float2(o[4 * c + 0], o[4 * c + 1]);
     *reinterpret_cast<float2*>(myO + rB * OSTR + col) = make_float2(o[4 * c + 2], o[4 * c + 3]);
   }
-  asm volatile("bar.sync 1, 256;\n" ::: "memory");
+  asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
 #pragma unroll
   for (int r = 0; r < 8; ++r) {
     const int srow = cwarp * 8 + r;

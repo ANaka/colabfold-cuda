@@ -1370,7 +1370,7 @@ inline void streamRows16(const Params& p, int sms) {
 }
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
-          size_t ors, size_t ops) {
+          size_t ors, size_t ops, size_t irs = 0, size_t ips = 0) {
   using L = RBLay<R, NST, D, false, false, false, false>;
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "flash90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
@@ -1378,13 +1378,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   if (!attr) { CK(cudaFuncSetAttribute((flash90K<R, NST, OT, MB, D>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr = true; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const size_t per = (size_t)1 << 20;                  // (rows a launch: the work items stay well inside an int)
+  const size_t posS = ips ? ips : 4 * W;
+  const size_t rowS = irs ? irs : (size_t)n * 4 * W;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     Params p;
     const std::array<uint64_t, 3> dims = { (uint64_t)4 * W, (uint64_t)n, r };
-    const std::array<uint64_t, 2> strides = { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 };
-    p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 }, D == 64 ? CU_TENSOR_MAP_SWIZZLE_128B : D == 32 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
-    p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+    const std::array<uint64_t, 2> strides = { (uint64_t)posS * 2, (uint64_t)rowS * 2 };
+    p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, dims, strides, { (uint32_t)D, 64, 1 }, D == 64 ? CU_TENSOR_MAP_SWIZZLE_128B : D == 32 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
+    p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                       { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.out = out + at * ors; p.qBias = qBias; p.outRowStride = ors; p.outPosStride = ops;
@@ -1747,7 +1749,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       static const bool rb5 = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
       const int qt = (n + BK - 1) / BK;
       const int groups = std::min(heads * (int)((r + 4) / 5), sms / qt);
-      if (r5 && rb5 && sms == 114 && r == (size_t)n && n >= 193 && qt <= 5 && groups >= heads) {
+      if (r5 && rb5 && sms == 114 && r >= 64 && n >= 193 && qt <= 5 && groups >= heads) {
         p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + 4) / 5) * heads);
         auto launch = [&](auto tail) {
           using Layout = RBLay<5, 3, 32, false, false, false, true, false, 5>;
@@ -1774,7 +1776,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       const int qt = (n + BK - 1) / BK;
       const int groups = std::min(heads * (int)((r + R - 1) / R), sms / qt);
       const bool shortKeys = (n - 1) % BK < 16;
-      if (sms >= 114 && r == (size_t)n && n >= 193 && qt <= capacity &&
+      if (sms >= 114 && r >= 64 && n >= 193 && qt <= capacity &&
           (resident ? (rb && groups >= heads) : shortKeys)) {
         auto launch = [&](auto tail) {
           using Layout = RBLay<R, NST, D, false, false, false, resident, false, capacity>;
