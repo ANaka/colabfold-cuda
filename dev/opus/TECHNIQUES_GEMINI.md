@@ -726,3 +726,28 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
      - Folding the `5` tail query rows (`256..260`) into `blockIdx.x==1`'s producer warp via single-warp `m16n8k16` dropped `240 -> 160` CTAs with `0` ATOM diffs on both 8-bit and 16-bit, but regressed `+6.85 / +8.15 ms` (`12.13 -> 13.44 us`) because serial MMA on Warp 8 delayed tile `2, 3` TMA refills and pushed SMEM into the `196 KiB` carveout (`84,032 B`).
   5. **`.f16.f16.f16` WGMMA Accumulators Only Help Compute/Reg-Bound Short-`K` Kernels:**
      - On Hopper, `.f16.f16.f16` runs at the same dense TC rate as `.f32.f16.f16` (`989 TF`), so it helps reg/compute-bound `K=128` `goutTrans90K` (`-9.55 ms` at `522`), is flat on L2-BW-bound `K=768` diffusion `upSwiglu`/`QKVG` (`-0.85/+0.65 ms`), and diverges (`6.73 A` CA RMSD) on `522` `goutgGin90K`.
+
+
+
+---
+
+### Commit 76 (`tin90K` Compile-Time `PK`, Atom LN Shuffle Interleaving, and `261` `GAA_480`/`L2` Defaults)
+- **Compile-time `PK` specialization in `tin90K` (`af3/src/tin90.cuh`, `AF3_TIN_PK=0` fallback, `REG:155 -> 150 STACK:0`, `0` diff lines):**
+  - Moving `if (p.pk)` out of the unrolled `m=0..3` `planes64` loop to a compile-time `bool PK` template parameter eliminated `32` uniform runtime branches per 64-position WG tile and fallback code interleaved between packed `bf16x2` pairs (`4,800 -> 3,184` static SASS instructions `-33.7%`, `BRA 188 -> 60`).
+  - Isolated SXM ABBA (`recycles=10, samples=1`): `-2.50 ms` med (`-2.49 ms` mean) on `261 16b` trunk (`-1.35 ms` total at `522 16b`).
+- **Level-by-level multi-row LayerNorm warp shuffle reductions (`af3/src/atomffn90t.cuh`, `af3/src/atomffn90ln.cuh`, `AF3_ATOM_LNI=0` fallback, `STACK:0`, `0` diff lines):**
+  - Interleaving the 5 XOR shuffle levels across a warp's `10` rows (`atomFfn90LnTK` FULL) and `5` rows (`atomQkv90LnTK` FULL) overlaps independent shuffle chains instead of serializing 100 dependent shuffle+add steps per warp, preserving exact per-row operation order and output bytes.
+- **`261`-token `GAA_480` (16-bit) and `GAA_L2` persisting defaults (`af3/src/diffusion.cuh`, `AF3_GAA_480=0` / `AF3_GAA_L2=0` fallbacks, `0` diff lines):**
+  - Default-on `480`-thread `gatedAddAdaLnBundledK` on `261 16b` (`!fp8TriHopper() && period <= 2 * smCount()`) + `persisting` `aProp` on `act` at `261` in both modes (`522` already used `960`-thread bundled + `persisting`).
+- **Clean 4-Mode Idle-CPU SXM Warm ABBA vs Commit 75 (`42252ea8`, `76/76` byte-identical saved files):**
+  - `261 8b` (`n=16`/arm): `470.25 -> 468.85 ms` (`-1.40 ms`, min `464.70 ms`, `2.12x` vs `28175e1d`; diff `-1.60 ms`)
+  - `261 16b` (`n=16`/arm): `564.40 -> 558.50 ms` (`-5.90 ms`, min `555.50 ms`, `1.78x` vs `28175e1d`; trunk `-2.70 ms`, diff `-3.15 ms`)
+  - `522 8b` (`n=10`/arm): `1319.50 -> 1315.65 ms` (`-3.85 ms`, min `1313.20 ms`; diff `-2.65 ms`)
+  - `522 16b` (`n=10`/arm): `1561.25 -> 1556.60 ms` (`-4.65 ms`, min `1548.70 ms`; trunk `-1.65 ms`, diff `-4.25 ms`)
+- **New Hopper Architectural Laws & Pruned Experiments (Commit 76):**
+  1. **Audit Hot Unrolled Loops for Runtime Dispatch Switches (`tin90K` `p.pk`):** Even a uniform `bool` inside an unrolled inner epilogue forces `ptxas` to emit paired `BRA`s and interleave dead fallback code across every unrolled element, inflating code size `+50%` and blocking instruction scheduling (`-2.50 ms` trunk from a single `bool PK` template parameter!).
+  2. **Interleave Independent Multi-Row Warp Shuffle Chains:** Whenever one warp reduces `R > 1` independent rows, put `for (o = 16; o; o >>= 1)` on the OUTSIDE and `for (r = 0; r < R; ++r)` on the INSIDE so all `R` shuffle chains pipeline simultaneously (`~26 ns` per shuffle level hidden across `R` rows, 100% bit-exact).
+  3. **Do Not Modify `cudaLimitPersistingL2CacheSize` Context-Wide:** Raising the limit from Hopper's `9.8 MB` default to `24 MB` regressed `+48.25 ms` total (`+16.45 ms` trunk, `+31.25 ms` diff) by letting existing `evict_last` streams (`gout90`/`goutggin90` `pair`) crowd normal traffic; shrinking it to `1 MB` also regressed `+3.40 ms`. Also avoid passing runtime `.L2::cache_hint` policy registers to TMA/STG instructions in diffusion GEMMs (`+2.55 ms` even with normal `cuda::access_property{}`).
+  4. **Always Verify Pre-Load vs Late-Load Ordering in SASS (`gatedAddAdaLnW32K`):** Leaving `scale`/`shift` loads inside an unrolled `h=0..5` epilogue loop caused `ptxas` to place each `LDG.64` after the previous `STG.64` (5 serialized long-scoreboard stalls -> `+20.7 ms`). Always hoist all `h=0..5` conditioning loads ahead of `PDL_WAIT()` (or ahead of the reduction) and verify in SASS.
+  5. **Keep Early `issueP(k+1)` Prefetch Ahead of Epilogue Store Ping-Pong (`goutgGin90K` `STPP`):** Ping-ponging `Q -> sXY`, `K -> sP`, `V -> sXY` removed two `wait_group.read 0` stalls between transposed TMA stores, yet delaying `issueP(k+1)` until after `V` regressed `+2.80 ms` on `522 16b` trunk.
+  6. **Separate `Ks`/`Vs` `cp.async` Commits & 320-Thread Explicit SMEM `pairLogitsH` (`atomAttentionS5K`):** Splitting `Ks`/`Vs` commits regressed `+1.95/+1.70 ms` on `261`/`522 16b` (extra CTA barriers outweighed hiding `Vs` behind QK); 320-thread `atomAttentionS5K` (`REG:96 STACK:0`, `0` diffs) only edged `-0.45/-0.20 ms` at `261` and `+0.10/+1.25 ms` at `522`, confirming `atomAttentionMMA1WH2` is not `pairLogitsH`-read bound on SXM.

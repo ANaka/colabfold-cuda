@@ -1161,7 +1161,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             const int gaa480 = gaa480Env >= 0 ? gaa480Env : ((rows > 1536 && (period + 1) / 2 <= 2 * tri90::smCount()) ? 2 : 0);
               static const int gaaL2 = getenv("AF3_GAA_L2") ? atoi(getenv("AF3_GAA_L2")) : -1;
               using A = cuda::access_property;
-              const uint64_t aProp = static_cast<uint64_t>((gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? A{A::persisting{}} : A{});
+              const uint64_t aProp = static_cast<uint64_t>((gaaL2 != 0) ? A{A::persisting{}} : A{});
               if (gaa480 > 0 && preCond) {
                 if (gaa480 >= 2) {
                   auto k960 = preAct ? gatedAddAdaLnBundledK<R, 2, true, true, true> : gatedAddAdaLnBundledK<R, 2, true, true, false>;
@@ -1202,10 +1202,12 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               return;
             }
             static const int gaa480Env = getenv("AF3_GAA_480") ? atoi(getenv("AF3_GAA_480")) : -1;
-            const int gaa480 = gaa480Env >= 0 ? gaa480Env : ((rows > 1536 && (period + 1) / 2 <= 2 * tri90::smCount()) ? 2 : 0);
+            const int gaa480 = gaa480Env >= 0 ? gaa480Env
+                : ((rows > 1536 && (period + 1) / 2 <= 2 * tri90::smCount()) ? 2
+                   : ((!fp8TriHopper() && period <= 2 * tri90::smCount()) ? 1 : 0));
             static const int gaaL2 = getenv("AF3_GAA_L2") ? atoi(getenv("AF3_GAA_L2")) : -1;
             using A = cuda::access_property;
-            const uint64_t aProp = static_cast<uint64_t>((gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? A{A::persisting{}} : A{});
+            const uint64_t aProp = static_cast<uint64_t>((gaaL2 != 0) ? A{A::persisting{}} : A{});
             if (gaa480 > 0 && preCond && !out2) {
               if (gaa480 >= 2) {
                 auto k960 = preAct ? gatedAddAdaLnBundledK<R, 2, true, false, true> : gatedAddAdaLnBundledK<R, 2, true, false, false>;

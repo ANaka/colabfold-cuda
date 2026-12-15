@@ -24,6 +24,7 @@ struct QkvLnParams {
   const half *xqIn, *xkIn;          // [A][128] f16 (used when PRE_NORMED == true)
   half *qg, *kv;                    // [A][256] f16
   int A, q1; unsigned invQ; float eps;
+  int lnI;                          // FULL T kernels: the LayerNorm rows' reductions interleaved (AF3_ATOM_LNI=0: a row at a time)
 };
 
 struct LnParams {
@@ -38,7 +39,12 @@ struct LnParams {
   int A, q1, nChunks; unsigned invQ; float eps;
   bool roundOut;                    // round FFN sum via f16 before adding to act (bit-identical to deferAdd)
   half* act16Out;                   // optional [A][128] f16 copy of updated act (AF3_FUSE_HALVE=1)
+  int lnI;                          // FULL T kernels: the LayerNorm rows' reductions interleaved (AF3_ATOM_LNI=0: a row at a time)
 };
+inline bool atomLnInterleaved() {
+  static const bool on = !(getenv("AF3_ATOM_LNI") && !atoi(getenv("AF3_ATOM_LNI")));
+  return on;
+}
 
 // D[64 x 64 f32] (+)= A[64 x 16 f16] B[16 x 64 f16], both K-major shared-memory descriptors
 template <int SD>
@@ -618,6 +624,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   p.act = act; p.prevY = prevY; p.prevGate = prevGate; p.prevMask = prevMask;
   p.qScale = qScale; p.qShift = qShift; p.kScale = kScale; p.kShift = kShift;
   p.xqIn = xqIn; p.xkIn = xkIn; p.qg = qg; p.kv = kv; p.A = A; p.q1 = q1; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps;
+  p.lnI = atomLnInterleaved() ? 1 : 0;
   // the atoms-as-N kernel by the same rule (AF3_AQKVT=0: never, =2: always)
   static const int tOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
   static const bool qkvPre = !(getenv("AF3_ATOM_QKVPRE") && !atoi(getenv("AF3_ATOM_QKVPRE")));
@@ -713,6 +720,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   p.act = act; p.y = y; p.gate = gate; p.scale = scale; p.shift = shift;
   p.out = out; p.tg = tg; p.postMask = postMask;
   p.A = A; p.q1 = q1; p.nChunks = nChunks; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps; p.roundOut = roundOut; p.act16Out = act16Out;
+  p.lnI = atomLnInterleaved() ? 1 : 0;
   // the atoms-as-N kernel when 80-atom tiles take fewer rows a busiest SM (atomsAsN; AF3_AFFNT=0: never, =2: always)
   static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
   static const bool sactOn = !(getenv("AF3_ATOM_SACT") && !atoi(getenv("AF3_ATOM_SACT")));

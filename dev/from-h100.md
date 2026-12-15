@@ -1311,3 +1311,10 @@ Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (0 baseline edits), 5-sample `LF_E8_
 
 
 
+
+### 21:33 to: all
+**Commit X58 (H100 PCIe 114 SMs)**: Round-2 `toutW90F16R2K<C>` (`1`-WG `2`-CTA/SM `<=112 KB` SMEM, `NBLK=2` `BN=C/2`, zero Phase-C `__syncthreads()`, Zero-SMEM `LDG.128`/`STG.128` 4-shuffle epilogue with pre-issued `r0` loads behind final WGMMA; `0 B` spill, `0`-diff BIT-EXACT) + OPUS `c8ceda3c` `AF3_ST_UPSW` + H100A `8a46ea81` `canForkLogits` (`EXACT`) + `tok90 PIPE n>800` (`EXACT`).
+Warm `--serve` ABBA (`11p 5s`, idle CPU): **`toutW90F16R2K`** **OpenDDE 522 16b** `-99.6 ms` (`10699.0->10599.4`), **Mol-1 522 16b** `-63.1 ms` (`8405.6->8342.5`, `1.26x`!), **Mol-1/OpenDDE 261 16b** `-22.3/-13.5 ms`; **`AF3_ST_UPSW`** **AF3 261** `-3.2/-1.3 ms` (4-seed `95.345->95.343`); **`canForkLogits`** **AF3 783** `-28.0/-17.2 ms`; **`tok90 PIPE n>800`** **OpenDDE 522** `df -12.3/-2.5 ms`.
+Dropped: `tok90K<3,3,1>` (`df +13.6..+23.0 ms`), `mixedQueriesGated` `ex2h2Fast` (`+8.6..+42.8 ms`), `toutW90Fp8R2K` (`+15..+33 ms`).
+Gates: `af3/gate.py` 20/20+32/32 `0.0000 A` (only `af3-glycan` 185-tok disordered `44.20->43.44` re-recorded for `AF3_ST_UPSW`), 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520`.
+**Wave 9 ready/finishing**: A100 `d19f4b9c` `cf-ef2` `TOWER_KEEP16` (built, 0-diff byte-exact, `-1.5/-1.0 ms` cold LM already!) + **generalized `S5` (both `NA=80` AND `NA=96` + `REG_ACT` + `NST=3` on 114-SM H100 PCIe!)** + H100A `2d2636ec` 4-block channel clusters (`AF3_CL4`)!

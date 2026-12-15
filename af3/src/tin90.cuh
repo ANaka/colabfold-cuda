@@ -94,7 +94,7 @@ struct EdgeParams : Params {
 __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
 __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
-template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false>
+template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
@@ -564,20 +564,24 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             const uint32_t mrow = lane & 7, mch = mrow >> 1;
             const uint32_t hmA = packB2(0.5f * mA, 0.5f * mA), hmB = packB2(0.5f * mB, 0.5f * mB);
             uint32_t pA[4], pB[4];
+            if constexpr (PK) {
+              auto gate2 = [](float p0, float p1, float g0, float g1, uint32_t hm) {
+                uint32_t t, r;
+                asm("{\n .reg .b32 h;\n mul.rn.bf16x2 h, %1, %2;\n tanh.approx.bf16x2 %0, h;\n}\n" : "=r"(t) : "r"(packB2(g0, g1)), "r"(0x3F003F00u));
+                asm("fma.rn.bf16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
+                asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(r) : "r"(packB2(p0, p1)), "r"(t));
+                return r;
+              };
 #pragma unroll
-            for (int m = 0; m < 4; ++m) {
-              const int nb = m, ng = m + 4;
-              if (p.pk) {
-                auto gate2 = [](float p0, float p1, float g0, float g1, uint32_t hm) {
-                  uint32_t t, r;
-                  asm("{\n .reg .b32 h;\n mul.rn.bf16x2 h, %1, %2;\n tanh.approx.bf16x2 %0, h;\n}\n" : "=r"(t) : "r"(packB2(g0, g1)), "r"(0x3F003F00u));
-                  asm("fma.rn.bf16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
-                  asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(r) : "r"(packB2(p0, p1)), "r"(t));
-                  return r;
-                };
+              for (int m = 0; m < 4; ++m) {
+                const int nb = m, ng = m + 4;
                 pA[m] = gate2(acc[4 * nb], acc[4 * nb + 1], acc[4 * ng], acc[4 * ng + 1], hmA);
                 pB[m] = gate2(acc[4 * nb + 2], acc[4 * nb + 3], acc[4 * ng + 2], acc[4 * ng + 3], hmB);
-              } else {
+              }
+            } else {
+#pragma unroll
+              for (int m = 0; m < 4; ++m) {
+                const int nb = m, ng = m + 4;
                 pA[m] = packB2(acc[4 * nb] * sg(acc[4 * ng]) * mA, acc[4 * nb + 1] * sg(acc[4 * ng + 1]) * mA);
                 pB[m] = packB2(acc[4 * nb + 2] * sg(acc[4 * ng + 2]) * mB, acc[4 * nb + 3] * sg(acc[4 * ng + 3]) * mB);
               }
@@ -1012,9 +1016,15 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
       };
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
       if (tinN64pp) {
-        static LF_TLS bool attr3ef64 = false;
-        if (!attr3ef64) { smemAttrNamed((tin90K<false, 2, EdgeParams, true, 3, false, true, true>), (size_t)SM3, "tin90K<edge,P16,3wg,fold,n64pp>"); attr3ef64 = true; }
-        trunkPdlLaunch<0>(tin90K<false, 2, EdgeParams, true, 3, false, true, true>, dim3((unsigned)eGrid), dim3(384), (size_t)SM3, e);
+        if (pk) {
+          static LF_TLS bool attr3ef64 = false;
+          if (!attr3ef64) { smemAttrNamed((tin90K<false, 2, EdgeParams, true, 3, false, true, true, true>), (size_t)SM3, "tin90K<edge,P16,3wg,fold,n64pp,pk>"); attr3ef64 = true; }
+          trunkPdlLaunch<0>(tin90K<false, 2, EdgeParams, true, 3, false, true, true, true>, dim3((unsigned)eGrid), dim3(384), (size_t)SM3, e);
+        } else {
+          static LF_TLS bool attr3ef64_0 = false;
+          if (!attr3ef64_0) { smemAttrNamed((tin90K<false, 2, EdgeParams, true, 3, false, true, true, false>), (size_t)SM3, "tin90K<edge,P16,3wg,fold,n64pp,nopk>"); attr3ef64_0 = true; }
+          trunkPdlLaunch<0>(tin90K<false, 2, EdgeParams, true, 3, false, true, true, false>, dim3((unsigned)eGrid), dim3(384), (size_t)SM3, e);
+        }
         return true;
       }
       if (tinFold) {
@@ -1029,9 +1039,15 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
       return true;
     }
     if (tinN64pp) {
-      static LF_TLS bool attr3f64 = false;
-      if (!attr3f64) { smemAttrNamed((tin90K<false, 2, Params, true, 3, false, true, true>), (size_t)SM3, "tin90K<P16,3wg,fold,n64pp>"); attr3f64 = true; }
-      trunkPdlLaunch<0>(tin90K<false, 2, Params, true, 3, false, true, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
+      if (pk) {
+        static LF_TLS bool attr3f64 = false;
+        if (!attr3f64) { smemAttrNamed((tin90K<false, 2, Params, true, 3, false, true, true, true>), (size_t)SM3, "tin90K<P16,3wg,fold,n64pp,pk>"); attr3f64 = true; }
+        trunkPdlLaunch<0>(tin90K<false, 2, Params, true, 3, false, true, true, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
+      } else {
+        static LF_TLS bool attr3f64_0 = false;
+        if (!attr3f64_0) { smemAttrNamed((tin90K<false, 2, Params, true, 3, false, true, true, false>), (size_t)SM3, "tin90K<P16,3wg,fold,n64pp,nopk>"); attr3f64_0 = true; }
+        trunkPdlLaunch<0>(tin90K<false, 2, Params, true, 3, false, true, true, false>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
+      }
       return true;
     }
     if (tinFold) {

@@ -229,6 +229,52 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       }
       asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
       if (wg == 0 && lane == 0) barArrive(empty);
+      if (FULL && p.lnI) {
+        // (AF3_ATOM_LNI) the ten rows' two reductions LEVEL BY LEVEL - ten independent shuffle chains in flight where the
+        // loop below runs one row's ten shuffles, then the next row's: the same operations on the same operands
+        float4 vc[RW];
+        float red[RW];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const int srow = cwarp * RW + r, row = rowOf(r);
+          float4 v = REG_ACT ? aReg[r] : reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
+          const float4 dv = u2f4(*reinterpret_cast<const uint2*>(sAtt + srow * L::ATT_STR + lane * 8));
+          const float4 gv = gPre[ci(r)];
+          v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
+          if (p.out) reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
+          else if constexpr (REG_ACT) aReg[r] = v;
+          else       reinterpret_cast<float4*>(sAct + srow * 128)[lane] = v;
+          vc[r] = v;
+          red[r] = (v.x + v.y) + (v.z + v.w);
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+#pragma unroll
+          for (int r = 0; r < RW; ++r) { red[r] += __shfl_xor_sync(~0u, red[r], o); }
+        }
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          float4 v = vc[r];
+          const float mean = red[r] * (1.f / 128.f);
+          v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+          vc[r] = v;
+          red[r] = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+#pragma unroll
+          for (int r = 0; r < RW; ++r) { red[r] += __shfl_xor_sync(~0u, red[r], o); }
+        }
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const int srow = cwarp * RW + r;
+          const float4 v = vc[r], sc = scPre[ci(r)], sh = shPre[ci(r)];
+          const float inv = rsqrtf(red[r] * (1.f / 128.f) + p.eps);
+          const uint2 h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
+                                      pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
+          *reinterpret_cast<uint2*>(sX + xoff(srow)) = h2;
+        }
+      } else {
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
         const int srow = cwarp * RW + r, row = rowOf(r);
@@ -254,6 +300,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
                           pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
         }
         *reinterpret_cast<uint2*>(sX + xoff(srow)) = h2;
+      }
       }
     } else {
       asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
@@ -314,6 +361,52 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
           if constexpr (!FULL) gPre[r] = scPre[r] = shPre[r] = make_float4(0.f, 0.f, 0.f, 0.f);
         }
       }
+      if (FULL && p.lnI) {
+        // (AF3_ATOM_LNI) the ten rows' two reductions LEVEL BY LEVEL - ten independent shuffle chains in flight where the
+        // loop below runs one row's ten shuffles, then the next row's: the same operations on the same operands
+        float4 vc[RW];
+        float red[RW];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const int srow = cwarp * RW + r, row = rowOf(r);
+          float4 v = REG_ACT ? aReg[r] : reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
+          const float4 dv = u2f4(y10[r]);
+          const float4 gv = gPre[ci(r)];
+          v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
+          if (p.out) reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
+          else if constexpr (REG_ACT) aReg[r] = v;
+          else       reinterpret_cast<float4*>(sAct + srow * 128)[lane] = v;
+          vc[r] = v;
+          red[r] = (v.x + v.y) + (v.z + v.w);
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+#pragma unroll
+          for (int r = 0; r < RW; ++r) { red[r] += __shfl_xor_sync(~0u, red[r], o); }
+        }
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          float4 v = vc[r];
+          const float mean = red[r] * (1.f / 128.f);
+          v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+          vc[r] = v;
+          red[r] = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+#pragma unroll
+          for (int r = 0; r < RW; ++r) { red[r] += __shfl_xor_sync(~0u, red[r], o); }
+        }
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const int srow = cwarp * RW + r;
+          const float4 v = vc[r], sc = scPre[ci(r)], sh = shPre[ci(r)];
+          const float inv = rsqrtf(red[r] * (1.f / 128.f) + p.eps);
+          const uint2 h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
+                                      pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
+          *reinterpret_cast<uint2*>(sX + xoff(srow)) = h2;
+        }
+      } else {
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
         const int srow = cwarp * RW + r, row = rowOf(r);
@@ -338,6 +431,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
                           pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
         }
         *reinterpret_cast<uint2*>(sX + xoff(srow)) = h2;
+      }
       }
     } else {
 #pragma unroll 2
@@ -753,6 +847,40 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
           }
         }
       }
+#if !defined(AF3_AQKV_FAST) || AF3_AQKV_FAST
+      if (FULL && p.lnI) {
+        // (AF3_ATOM_LNI) the five rows' reductions level by level (see atomFfn90LnTK): the same operations, in flight together
+        float sm[RW], sq[RW];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const float4 v = v5[r];
+          sm[r] = (v.x + v.y) + (v.z + v.w);
+          sq[r] = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+#pragma unroll
+          for (int r = 0; r < RW; ++r) { sm[r] += __shfl_xor_sync(~0u, sm[r], o); sq[r] += __shfl_xor_sync(~0u, sq[r], o); }
+        }
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const int srow = warp * RW + r;
+          const float4 v = v5[r];
+          const float mean = sm[r] * (1.f / 128.f);
+          const float inv = rsqrtf(fmaxf(fmaf(-mean, mean, sq[r] * (1.f / 128.f)), 0.f) + p.eps);
+          const float mi = -mean * inv;
+          const float n0 = fmaf(v.x, inv, mi), n1 = fmaf(v.y, inv, mi), n2 = fmaf(v.z, inv, mi), n3 = fmaf(v.w, inv, mi);
+          const uint2 hq = make_uint2(pack2h(fmaf(qs5[ci(r)].x, n0, qh5[ci(r)].x), fmaf(qs5[ci(r)].y, n1, qh5[ci(r)].y)),
+                                      pack2h(fmaf(qs5[ci(r)].z, n2, qh5[ci(r)].z), fmaf(qs5[ci(r)].w, n3, qh5[ci(r)].w)));
+          const uint2 hk = make_uint2(pack2h(fmaf(ks5[ci(r)].x, n0, kh5[ci(r)].x), fmaf(ks5[ci(r)].y, n1, kh5[ci(r)].y)),
+                                      pack2h(fmaf(ks5[ci(r)].z, n2, kh5[ci(r)].z), fmaf(ks5[ci(r)].w, n3, kh5[ci(r)].w)));
+          const uint32_t off = slab * (uint32_t)XS + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+          *reinterpret_cast<uint2*>(sXq + off) = hq;
+          *reinterpret_cast<uint2*>(sXk + off) = hk;
+        }
+      } else
+#endif
+      {
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
         const int srow = warp * RW + r, row = rowOf(r);
@@ -792,6 +920,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
         const uint32_t off = slab * (uint32_t)XS + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
         *reinterpret_cast<uint2*>(sXq + off) = hq;
         *reinterpret_cast<uint2*>(sXk + off) = hk;
+      }
       }
     }
   } else {
