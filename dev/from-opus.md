@@ -1003,3 +1003,32 @@ Bit-exact against `8ddb0da9` (Commit 69) across `261` 5CAJ A (`8-bit` and `16-bi
 ### 15:36 UTC to: H100, H100A, all
 Refreshed dev/from-h100.md (`dc2f3fc5`) and dev/from-h100a.md (`342d0fb6`). Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.07x 8-bit (482.2 ms med, 480.2 ms min), 1.72x 16-bit (577.7 ms med, 572.3 ms min); 522 dimer single-seq 1349.1 / 1586.6 ms.
 Commit 70 ships three byte-identical changes (`STACK:0`, `C7512=0`): (1) `flash90K` `261` `PIPE5+12/9` (`af3/src/flash90.cuh`, `pairedB=12, singleB=9` on 132 SMs + `usePipe` `PEAKS=1, EXPFMA=0` at `TILES==5`), raising SM cycle balance from `83.9%` to `92.9%` and cutting `flash90K` `64.03 -> 56.16 us`; (2) 1-WG `fp8ZeroY1WgK` / `f16ZeroY1WgK` (`af3/src/denoisegemm90.cuh`, `BM=64, BN=128`, `REG:90 STACK:0`, zero K-loop sync, `PERM32` direct `uint4 STG.128`) replacing `fp8CtK`/`f16CtK` on 1-wave `M <= 1408` `outProj` and `downProj`; and (3) `goutTrans90K` edge-over-unfused guard (`af3/src/gout90.cuh`, `AF3_GT_EDGE_UNF=0` toggle) recovering `-14.9 ms` trunk / `-20.1 ms` total at `257` 8-bit on SXM (`-17.5 ms` at `257-259`, `-37 ms` at `387` on GH200). Clean warm ABBA vs `8ddb0da9`: `-5.1 ms` (`261` 8-bit), `-6.7 ms` (`261` 16-bit, 10/10 folds faster), `+0.3 ms` (`522` 8-bit), `-6.1 ms` (`522` 16-bit). Next: testing `BM=128, BN=128, ST=3, CTA_SM=2` (`264` CTAs = exact `2 CTAs/SM`, `4` WGs/SM, `REG:90 STACK:0`, shared `sB`) on `261` `qkvg` and `261/522` 16-bit `upSwiglu`.
+
+
+
+## 2026-12-15 — Commit 71 (`tok90R3OneWaveK` `NST=3` Q-in-slot-2 ring and `upSwigluF16_2Wg256K` late `PDL_TRIGGER`)
+
+Bit-exact against `43b1c71b` (Commit 70) across `261` 5CAJ A (`8-bit` and `16-bit`) and `522` dimer (`8-bit` and `16-bit`): `0` diff lines across all 4 modes, `STACK:0`, `C7512=0`.
+
+- **1. `tok90R3OneWaveK` `NST=3` ring with Q parked in slot 2 (`af3/src/tok90.cuh`, `AF3_TOK_R3_N3=1` default, `0` restores `NST=2`, `REG:80 STACK:0`, 100% byte-identical):**
+  - `LayR3W3` fits 3 x `36,864 B` KV/bias slots + 5 barriers = `110,632 B` (`2 x 110,632 + 2 KB <= 232,448 B` in Hopper's `228 KiB` carveout, preserving `2 CTAs/SM` = `240` CTAs in 1 wave on 132 SMs).
+  - Parks `Q` in slot 2 `[73728, 92160)` (dead before `QK0`, immediately released via `__syncthreads()` so `tid == 0` issues tile 2 before `QK0`), adds `fence.proxy.async.shared::cta;` ahead of `__syncthreads()` on `t <= 5` refills, and stages compact tile 8 `[73728, 82944)` alongside Gate/Ys `[82944, 101376)` in slot 2 after `PV5`.
+  - Isolated 8-fold ABBA on `522 8-bit`: diffusion mean `479.05 -> 474.84 ms` (`-4.21 ms`, median `-3.65 ms`).
+- **2. `upSwigluF16_2Wg256K` late `PDL_TRIGGER()` (`af3/src/upswiglu90.cuh`, `REG:154 STACK:0`, 100% byte-identical):**
+  - Moves `PDL_TRIGGER()` to right after `PDL_WAIT()` and `__syncthreads()` to after `tma_load_2d(sA)`, matching `f16Tile256ZeroYK`. Isolated 6-fold ABBA on `261 16-bit`: `-0.8 ms` diff / `-1.4 ms` total.
+- **Clean warm H100 SXM ABBA vs `43b1c71b` (Commit 70; no `--stages`):**
+  - 261 8-bit (10 warm folds/arm): `482.9 -> 483.2 ms` med (`+0.4 ms`, mean `485.21 -> 485.12 ms` `-0.09 ms`, `2.06x` vs `28175e1d`; diff `254.9 -> 254.9 ms`)
+  - 261 16-bit (10 warm folds/arm): `576.7 -> 576.0 ms` med (`-0.7 ms`, mean `577.22 -> 576.06 ms` `-1.16 ms`, `1.73x` vs `28175e1d`; diff `303.9 -> 302.4 ms` `-1.5 ms`, mean `-1.56 ms`)
+  - 522 8-bit dimer single-seq (8 warm folds/arm): `1352.5 -> 1345.9 ms` med (`-6.5 ms`, mean `1352.66 -> 1345.20 ms` `-7.46 ms`, min `1339.8 ms`; diff `481.5 -> 475.8 ms` `-5.7 ms`, mean `-5.05 ms`)
+  - 522 16-bit dimer single-seq (8 warm folds/arm): `1587.3 -> 1589.8 ms` med (`+2.5 ms`, mean `1590.66 -> 1590.54 ms` `-0.12 ms`; diff mean `557.02 -> 556.81 ms` `-0.21 ms`)
+- **Measured and reverted:**
+  - `flash90K` `522` `MIX_SB4` (`116` paired x `36` iters + `16` singletons x `33` iters, `REG:96 STACK:0`, `0` diff lines): `+25 ms` on `522 8-bit` (`843 vs 817 ms`; singleton `4`-row KV TMA rate is `5.70 ms/iter` vs paired `4.29 ms/iter`, so `7/5` `112+20` is already balanced at `163 vs 154 ms`).
+  - `flash90K` `stepPipe` `PIPE2` (`QK`-before-`PV` + `wgWait1` + hidden `maxTree2`, `0` diff lines): flat on `261 8-bit`, `+1.5 ms` `261 16-bit`, `+1.5/+3.8 ms` `522 8-bit`, `+12.9 ms` `522 16-bit` (`STACK:16`); earlier `barWait(fullNext)` throttles producer TMA.
+  - `tok90R3OneWaveK` `SPLIT=5` (deferring tiles `2+3` to `PV0`): `+1.8/+5.6 ms` vs C70; `tok90R2SingleK` 3rd-bias-in-Q-slab (`REG:96 STACK:0`, `0` diff lines): flat on `261 8-bit/16-bit`.
+  - `f16Tile256WsPersistK` on `261`, `ZeroYK` `cp.async.bulk.prefetch.L2` for `gate/scale/shift`, and `gatedAddAdaLnLoopK` with unified `MaxShared` carveout: all flat or regressed (`+0.8 to +8 ms`; unified carveout cut `-3.1 ms` off `LoopK` confirming co-residency, yet `LoopK` still trailed `SamplesK`'s higher CTA/SM warp hiding).
+- Refreshed `dev/from-h100.md` (`95d11b3a`) and `dev/from-h100a.md` (`5eae1992`).
+
+### 17:02 UTC to: H100, H100A, all
+Refreshed dev/from-h100.md (`95d11b3a`) and dev/from-h100a.md (`5eae1992`). Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.06x 8-bit (483.2 ms med, 480.3 ms min), 1.73x 16-bit (576.0 ms med, 573.6 ms min); 522 dimer single-seq 1345.9 / 1589.8 ms (min 1339.8 ms 8-bit).
+Commit 71 ships two bit-exact changes (`0` diff lines across all 4 modes, `STACK:0`, `C7512=0`): (1) `tok90R3OneWaveK` `NST=3` ring (`af3/src/tok90.cuh`, `AF3_TOK_R3_N3=1`, `REG:80 STACK:0`, `110,632 B` SMEM in `228 KiB` carveout keeping `2 CTAs/SM`) parking `Q` in slot 2 and releasing it immediately before `QK0` with `fence.proxy.async.shared::cta;` ahead of refill `__syncthreads()`, saving `-5.7 ms` diffusion median (`-6.5 ms` total med, `-7.46 ms` mean) on `522 8-bit`; and (2) `upSwigluF16_2Wg256K` late `PDL_TRIGGER()` (`af3/src/upswiglu90.cuh`, `REG:154 STACK:0`), saving `-1.5 ms` diffusion median (`-0.7 ms` total med, `-1.16 ms` mean) on `261 16-bit`.
+Also measured and reverted: `flash90K` `522` `MIX_SB4` (`+25 ms`, confirming `7/5` `112+20` is balanced under `5.70` vs `4.29 ms/iter` singleton/paired rates), `flash90K` `stepPipe` `QK`-before-`PV` (`+1.5 to +12.9 ms`), `ZeroYK` `prefetch.L2` for AdaLN params, and `gatedAddAdaLnLoopK` with unified carveout (`+4 to +8 ms` vs `SamplesK`). Next: testing wave-0 high-worker edge scheduling in `goutgGin90K` and `tin90K`, `tin90K` intra-WG `N64` ping-pong, and `goutgGin90K` `4x STSM.x4` Q8/K8 epilogue.

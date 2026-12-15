@@ -1349,7 +1349,6 @@ template <int ST, int KFIX = 0, bool FAST16 = true, bool PERM32 = false>
 __global__ void __launch_bounds__(256, 1)
 upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  PDL_TRIGGER();
   constexpr int BM = 128, BN = 256, BK = 64, HALF = 128;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -1376,14 +1375,15 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
       }
     }
   }
-  __syncthreads();
   PDL_WAIT();
+  PDL_TRIGGER();
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
       if (s < nch) tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0);
     }
   }
+  __syncthreads();
 
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK * 2);
   const uint32_t sB_u = smem_u32(sB);
