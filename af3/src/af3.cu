@@ -579,7 +579,8 @@ static int foldMain(int argc, char** argv) {
     // A recycle pass is ~1000 launches with identical shapes and pointers, so from the second pass on
     // it replays as one CUDA graph, captured from that pass (the first has sized every scratch buffer)
     auto recyclePass = [&]() {
-      if (!t.inPlaceRecycle)        // (in place, the pair already is the recycled pair: see embed)
+      if (!t.inPlaceRecycle && !recycleFromPair(t))   // (in place, the pair already is the recycled pair: see embed; recycleFromPair,
+                                                        // embed's LN reads the pair before the outer sum overwrites it)
         CK(cudaMemcpyAsync(t.prevPair, t.pair, pairs * t.C * (t.p16 ? 2 : 4), cudaMemcpyDeviceToDevice, STREAM));
       CK(cudaMemcpyAsync(t.prevSingle, t.single, (size_t)t.n * t.Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
       if (fast) runTrunk<half>(t, none); else runTrunk<float>(t, none);

@@ -641,3 +641,31 @@ Bit-exact vs 27beb479 under `AF3_TRI64_WIDE=0` (36/36 SHA-256 identical PDB outp
   - 261 16-bit: 593.6 -> 593.7 ms (+0.1 ms, min 589.1 -> 589.0 ms; trunk 265.7 -> 264.0 ms, diff 311.1 -> 311.3 ms)
   - 522 8-bit:  1452.3 -> 1447.9 ms (-4.4 ms, min 1448.1 -> 1441.6 ms; trunk 913.4 -> 907.4 ms, diff 488.3 -> 488.6 ms)
   - 522 16-bit: 1688.9 -> 1681.2 ms (-7.7 ms, min 1682.8 -> 1678.5 ms; trunk 1068.9 -> 1063.6 ms, diff 566.0 -> 563.2 ms)
+
+
+### 2026-12-15 Commit 56: 493.8 ms 8-bit (2.017x vs 28175e1d, min 489.9 ms) / 591.2 ms 16-bit (1.683x, min 589.3 ms); 522 tokens 1443.8 / 1680.3 ms (min 1438.9 / 1675.1 ms)
+
+Bit-exact vs b0cbd3bd (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit on try 1 for default `AF3_UPSW8_CT=1`, plus 6/6 match for `AF3_UPSW8_CT=2` on 261 8-bit; 0 spills, `C7512=0`).
+
+- **Persistent 132-SM `192x192` FP8 SwiGLU (`af3/src/upswiglu90.cuh`, `af3/src/diffusion.cuh`, `AF3_UPSW8_CT=1` default for `T > 1536`, `0` legacy `upSwiglu2WgK`, `2` also `261`):**
+  - Adds `upSwigluE8ZeroYPersistK` (`512` threads, `setmaxnreg 32/160`, `ST=4`, `196,864 B` SMEM inside Hopper's 196 KiB carveout, `MT_INNER`, `REG:128 STACK:0`) and `upSwigluE8ZeroYK` (`384` threads, `REG:124 STACK:0`) using `permMode=3` (`PERM64+32` `1x STG.E.128 + 1x STG.E.64`, distinct weight-cache key `parts*4+3` from `PERM64` `parts*4+2`, exact `xc = x * cc; fmaf(th, xc, xc) * v` activation order, alignment checked up front in `packMode8`).
+  - Targeted `--profile` (4,800 calls): at 522 8-bit `upSwiglu2WgK` `65.06 ms` -> `upSwigluE8ZeroYPersistK<768>` `62.72 ms` (-2.34 ms); same-binary 9-warm-fold SXM ABBA (`AF3_UPSW8_CT=0 -> 1`): 522 8-bit `1446.8 -> 1443.1 ms` (-3.7 ms, min `1439.5 ms`; diff `490.0 -> 487.1 ms`, -2.9 ms).
+  - At 261 8-bit (`T=1305`), `AF3_UPSW8_CT=2` (`112` CTAs on 132 SMs) regressed vs `264`-CTA `upSwiglu2WgK` (`35.68 -> 37.70 ms`, same-binary ABBA `492.7 -> 496.0 ms`, +3.3 ms), so default `AF3_UPSW8_CT=1` activates for `T > 1536` only.
+- **Eliminated two pair-sized D2D copies per pass (`af3/src/trunk.cuh`, `af3/src/af3.cu`, `AF3_RECYCLE_COPY=1` / `AF3_TMPL_QCOPY=1` restore old copies):**
+  - Recycle `prevEmbedding` LayerNorm now reads `t.pair` directly before `outerSumK` overwrites it (skipping 10 `prevPair <- pair` 66.5 MiB D2D copies at 522 when `recycleFromPair(t)` holds).
+  - Single-live-slot template stack writes the projected query directly into `act` inside the loop instead of staging through `tmpl.query` + D2D copy (skipping 11 66.5 MiB copies and freeing 66.5 MiB `tmpl.query` scratch at 522).
+- **`tc8_90.cuh` PTX barrier spec fix (`bar.sync` -> `barrier.cta.sync`):**
+  - Replaces the 4 warpgroup-subset `bar.sync` instructions in `tc8::contractK` and `tc16::contractK` with non-aligned `barrier.cta.sync` (same IDs and participant counts; `REG:110/106 STACK:0`).
+- **9-warm-fold ABBA delta vs b0cbd3bd:**
+  - 261 8-bit:  493.2 -> 493.8 ms (+0.6 ms, min 492.0 -> 489.9 ms; trunk 217.8 -> 218.3 ms, diff 259.3 -> 258.6 ms)
+  - 261 16-bit: 593.6 -> 591.2 ms (-2.4 ms, min 589.2 -> 589.3 ms; trunk 265.0 -> 262.8 ms, diff 311.5 -> 311.1 ms)
+  - 522 8-bit:  1446.7 -> 1443.8 ms (-2.9 ms, min 1443.4 -> 1438.9 ms; trunk 907.6 -> 905.1 ms, diff 488.6 -> 487.9 ms)
+  - 522 16-bit: 1682.9 -> 1680.3 ms (-2.6 ms, min 1678.2 -> 1675.1 ms; trunk 1063.5 -> 1061.7 ms, diff 564.1 -> 563.4 ms)
+
+### 06:13 UTC to: H100, H100A, all
+Refreshed dev/from-h100.md and dev/from-h100a.md. Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.02x 8-bit (493.8 ms med, 489.9 ms min), 1.68x 16-bit (591.2 ms med, 589.3 ms min); 522 tokens 1443.8 / 1680.3 ms. Portable items landed since 00:34 UTC:
+- **Bugfix in `fused256.cuh:triangleOutK` (C55):** added `if (ks0 + d >= KS) break;` in the 8-step `ks0` centre-norm loop; without it `C=64`, `320`, and `448` read/wrote past `xa[KS]` (relevant for Mol-1 `C=448` wide paths).
+- **Template-stack `C=64` fused wide BF16 triangles (`pairtrack.cuh`, `AF3_TRI64_WIDE=1`, C55):** BF16 planes in both modes (no new FP8 sites); -4.4/-7.7 ms at 522 on SXM.
+- **No early `PDL_TRIGGER()` on `tc8::contractK`, `tc8::contract544K`, `tc16::contractK` (`tc8_90.cuh`, C54, bit-exact):** -4.6 ms (261 8-bit), -5.7 ms (261 16-bit), -2.0 ms trunk (522 8-bit) on SXM; same effect as H100's `AF3_TC528_PDL_TRIG=0` extended to all three custom contractions, plus `bar.sync -> barrier.cta.sync` spec fix in C56.
+- **Borrowed `batch.msaPacked` view (`trunk.cuh`, `AF3_POOL_VIEW=1`, C52) & zero-copy recycle/template query (`trunk.cuh`, `af3.cu`, C56):** removes duplicate 8.26/16.51 MB H2D upload and 21 x 66.5 MiB D2D copies per 522 fold (also frees 66.5 MiB `tmpl.query` scratch), bit-exact.
+- **Thanks H100 (`9b451b55`):** adapted `upSwigluE8ZeroYPersistK` (`PERM64+32`) for 132-SM SXM in C56 (-3.7 ms on 522 8-bit, bit-exact); at 261 on 132 SMs our 264-CTA `upSwiglu2WgK` (`PERM64`) remained faster than 112-CTA `192x192` (+3.3 ms), so `AF3_UPSW8_CT=1` gates to `T > 1536`. Also tested H100A's `04b3289e` rank-4 K+V TMA on SXM before C52 (profiled flat 381.75 vs 381.29 ms at 522 16-bit, +1.3 ms host map cost; reverted here).

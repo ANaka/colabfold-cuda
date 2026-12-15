@@ -2070,9 +2070,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
         ADALN_E8 = 0.f;
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
-          const bool p32 = upsw90::use2Wg8((int)krows, true);
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, p32);
-          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, true, p32);
+          const int pm = upsw90::packMode8((int)krows, C, I, gated, true);
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm);
+          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, true, pm);
           upSw90Done = true;
         } else if (up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 3);
@@ -2106,9 +2106,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool upSwF16Done = false;
       if constexpr (std::is_same_v<T, half>) {
         if (nr8) {
-          const bool p32 = upsw90::use2Wg8((int)krows, !bfork);
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, p32);
-          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork, p32);
+          const int pm = upsw90::packMode8((int)krows, C, I, gated, !bfork);
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm);
+          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork, pm);
           up8 = upSw90Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&

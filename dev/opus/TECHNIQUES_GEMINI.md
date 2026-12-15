@@ -409,5 +409,16 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 
 - **Template-Stack `C=64` Fused Wide BF16 Triangles (`fused256.cuh` + `pairtrack.cuh`, Claude):**
   - Fixing the `ks0 + d >= KS` bound in `triangleOutK` (preventing out-of-bounds fragment reads/writes at `C=64/320/448`) unlocked routing AF3's `C=64` template-stack triangles (`4` calls/pass, `44`/fold) through `triIn256K<64>` + `triangleOutK<64>` with BF16 planes in both 8-bit and 16-bit modes (`f8` forced off for `C == 64`, `AF3_TRI64_WIDE=1` default).
-  - Because `triangleOutK<64>` reads a BF16 contraction product instead of FP32 (not byte-identical), verified `AF3_TRI64_WIDE=0` 36/36 SHA-256 hash-isolation AND 10-seed `kras_g12c_sotorasib` ligand `HET pLDDT` (`16b` `58.06 -> 60.41`, `8b` seeds 5..10 `58.84 -> 58.36`, `5CAJ` `97.17 -> 97.16`) — lesson: always expand to 10 seeds when a 4-seed ligand check has a single-seed outlier (`78.88` on seed 3)!
+  - Because `triangleOutK<64>` reads a BF16 contraction product instead of FP32 (not byte-identical), verified `AF3_TRI64_WIDE=0` 36/36 SHA-256 hash-isolation AND 10-seed `kras_g12c_sotorasib` ligand `HET pLDDT` (`16b` mean `+2.35`, median `+2.16`, 8+/2-; `8b` mean `-3.18` / leave-one-out excl. seed 3 `-1.33`, median `-0.50`, 5+/5-; 5-sample-averaged per seed: `8b` mean `-1.82` / median `-0.56`, `16b` mean `+1.75` / median `+1.93`; `5CAJ` 4-seed `97.17 -> 97.16`) — mixed confidence signal (note: `AF3_TRI64_WIDE=0` restores unfused path).
   - Delivered **`-4.4 ms` (`1452.3 -> 1447.9 ms`, `min 1441.6 ms`, trunk `-6.0 ms`) on 522 8-bit** and **`-7.7 ms` (`1688.9 -> 1681.2 ms`, `min 1678.5 ms`, trunk `-5.3 ms`) on 522 16-bit**, with `261` holding `2.012x` (`495.0 ms`) / `1.676x` (`593.7 ms`, trunk `-1.7 ms`).
+
+
+---
+
+## 17. Commit 56 Playbook Additions (`2.02x` 8-bit `493.8 ms` / `min 489.9 ms`, `1.68x` 16-bit `591.2 ms`, `1443.8 ms` / `min 1438.9 ms` 522 8-bit)
+
+- **132-SM Persistent `192x192` FP8 UpSwiGLU (`upSwigluE8ZeroYPersistK`, `AF3_UPSW8_CT=1`, `T > 1536`, 100% bit-exact):**
+  - Ported `neon 9b451b55`'s `192x192` `PERM64+32` (`1x STG.E.128 + 1x STG.E.64`) `ST=4` (`196,864 B <= 196 KiB` carveout) warp-specialized (`512` threads `setmaxnreg 32/160`, `REG:128 STACK:0`) `MT_INNER` persistent kernel cleanly into `upswiglu90.cuh` using `permMode=3` (distinct cache key `parts*4+3` from `PERM64` `parts*4+2`), exact `xc = x * cc; fmaf(th, xc, xc) * v` activation order, and up-front alignment check (`packMode8`).
+  - **132-SM Wave-Sizing Lesson (`261` vs `522`):** At `261` (`T=1305`), `192x192` launches only `112` CTAs on 132 SMs (20 SMs idle), losing `+3.3 ms` (`35.68 -> 37.70 ms`) to our exact-1-wave `264`-CTA `upSwiglu2WgK` (`128x128 PERM64`). At `522` (`T=2610`), `224` tiles across `132` persistent SMs with `MT_INNER` L2 weight reuse beat `504`-CTA `upSwiglu2WgK` by **`-2.34 ms` kernel (`65.06 -> 62.72 ms`) and `-3.7 ms` total (`1446.8 -> 1443.1 ms`, `min 1439.5 ms`, diff `-2.9 ms`)**!
+- **Eliminating Full-Pair D2D Copies (`trunk.cuh` + `af3.cu`, Claude) + `tc8_90.cuh` `barrier.cta.sync` (Fable):**
+  - Reading `t.pair` directly in recycle `prevEmbedding` LN before `outerSumK` overwrites it + writing single-slot template query straight into `act` eliminated `21 x 66.5 MiB` D2D copies per 522 fold and freed `66.5 MiB` scratch (`100%` bit-exact), pushing `261 16-bit` to `591.2 ms` (`-2.4 ms`), `522 8-bit` to `1443.8 ms` (`min 1438.9 ms`), and `522 16-bit` to `1680.3 ms` (`min 1675.1 ms`).

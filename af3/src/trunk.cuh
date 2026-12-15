@@ -421,6 +421,13 @@ struct Trunk {
   mg::Shared *zS = nullptr, *zTS = nullptr;
 };
 inline bool sharded(const Trunk& t) { return t.shardLo >= 0; }
+// (opus) a recycle pass's LN of the last pass's pair read from the pair itself, before the pass's outer sum overwrites it -
+// the same values as the copy into prevPair the fold made before every recycle pass (58 us a pass at 522 tokens). Where the
+// whole pair's LN fits (not short of room), no MC dropout (its own branch), not in place. AF3_RECYCLE_COPY=1: the copy
+inline bool recycleFromPair(const Trunk& t) {
+  static const bool copyOn = getenv("AF3_RECYCLE_COPY") && atoi(getenv("AF3_RECYCLE_COPY"));
+  return !copyOn && !t.inPlaceRecycle && !t.mcOn && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C);
+}
 // several GPUs on a sharded pair, short of room: this rank's share of the pair parked in host memory (PARK_HOST) and
 // its shared buffer given back - collective, every rank alike (the choice is the agreed room's) - and brought home
 inline LF_TLS size_t SHARE_PARKED = 0;          // (the shared buffer's bytes, while parked)
@@ -1167,6 +1174,11 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     layerNormPairRows<T>(t.prevPair, t.p16, 0, ln, 1, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
     linear<T, float>(ln, prev0, 1, C, C, E + "prevEmbedding");
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C, prev0));
+  } else if (t.pass > 0 && !tight && recycleFromPair(t)) {
+    layerNormPairRows<T>(t.pair, t.p16, 0, ln, pairs, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
+    WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
+    onSeam("z_before_prev", t.pair, pairs * C);
+    linearIntoPair<T>(ln, t.pair, t.p16, 0, pairs, C, C, E + "prevEmbedding");
   } else {
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
     onSeam("z_before_prev", t.pair, pairs * C);
@@ -1413,8 +1425,12 @@ void templateEmbedding(Trunk& t, float* out) {
       linear<T, float>(ln, dst + r0 * Ct, r, Cq, Ct, P + (fused ? "zProjection" : "templatePairEmbedding8"));
     }
   };
-  float* query = tight ? nullptr : scratch<float>("tmpl.query", pairs * Ct);
-  if (!tight) queryInto(query);
+  // (opus: one pass that counts - the query projected straight into its activation in the loop, never kept and copied: 63 us a
+  // pass at 522 tokens. Several: kept and copied into each. AF3_TMPL_QCOPY=1: kept and copied always)
+  static const bool qCopy = getenv("AF3_TMPL_QCOPY") && atoi(getenv("AF3_TMPL_QCOPY"));
+  const bool queryDirect = !tight && live == 1 && !qCopy && !sharded(t);
+  float* query = tight || queryDirect ? nullptr : scratch<float>("tmpl.query", pairs * Ct);
+  if (!tight && !queryDirect) queryInto(query);
   // (sharded: act and its z^T twin in shared buffers, for the stack's transposes)
   mg::Shared *actS = nullptr, *actTS = nullptr;
   if (sharded(t)) {
@@ -1434,7 +1450,7 @@ void templateEmbedding(Trunk& t, float* out) {
     std::string S = "template." + std::to_string(k) + ".";
     float repeat = (float)M.meta(S + "repeat");
     if (repeat == 0.f) continue;                // a slot weighed zero (boltz2's empty ones)
-    if (tight) queryInto(act);
+    if (tight || queryDirect) queryInto(act);
     else CK(cudaMemcpyAsync(act, query, pairs * Ct * 4, cudaMemcpyDeviceToDevice, STREAM));
     if (fused) {
       // the exporter's sparse rows scattered back into the dense [pairs, width] matrix, then the same projection

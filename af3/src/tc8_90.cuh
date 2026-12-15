@@ -30,7 +30,8 @@ template <class... M> __device__ __forceinline__ void pfTmaps(const M*... m) {
 // (tc16::contractK), four alternating rounds each. Scheduling only: the bytes are the same. neon-opt-h100 found it first, on its
 // split-tail contract528K. (It is these kernels' own: with EVERY kernel's trigger compiled out the trunk is 4 ms slower at 261
 // tokens 8-bit and the diffusion 10 ms.)
-// AF3_TC8_TRIG / AF3_TC544_TRIG / AF3_TC16_TRIG: 0 never (the default), 1 at once (as before), 2 at the last row block's stores.
+// AF3_TC8_TRIG / AF3_TC544_TRIG / AF3_TC16_TRIG: 0 never (the default), 1 at once (as before), 2 late - at the last row block's
+// stores (tc16: as its last row block starts, before that block's products).
 inline int pdlTrigMode(const char* name) { const char* e = getenv(name); return e ? atoi(e) : 0; }
 namespace tc8 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -47,6 +48,9 @@ static_assert(SMEM <= 232448, "tc8 shared memory");
 struct Params { CUtensorMap ma, ma2, mb, mb2, mp; int np; float alpha; int trig; };
 #define TC8_DEVI __device__ __forceinline__
 #if LF_TC8
+// (the warpgroup barriers are barrier.cta.sync, not bar.sync - which is the .aligned form, for a barrier every thread of the block
+// reaches alike: here the warpgroup pairs run different numbers of row blocks, and tc16's sits in two instantiations. ChatGPT's
+// review. Level on a GH200: trunk 220.38 -> 220.58 ms at 261 tokens 8-bit, 267.10 -> 267.38 16-bit, four rounds; same bytes)
 TC8_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 TC8_DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory"); }
 TC8_DEVI void barArrive(uint64_t* b) { asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0];\n}\n" :: "r"(su(b)) : "memory"); }
@@ -162,7 +166,7 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
     asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
 #pragma unroll
     for (int i = 0; i < 72; ++i) { asm volatile("" : "+f"(d[i]) :: "memory"); }
-    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");    // (the stage read by every warp's products; the staging free)
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");    // (the stage read by every warp's products; the staging free)
     if (issuer) barArrive(aEmpty + 2 * pr + st);
     if (p.trig == 2 && rb + 1 == R) { PDL_TRIGGER(); }       // (the pair that has the last row block: the first call counts)
     if (tid == 0 && idx == 0 && R > 4) issueA(4);
@@ -173,7 +177,7 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
       *reinterpret_cast<uint32_t*>(myC + (rr + 8) * 288 + (8 * j + 2 * q) * 2) = packB(p.alpha * d[4 * j + 2], p.alpha * d[4 * j + 3]);
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
     if (issuer) {
       if (colOk > 0)
         asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
@@ -448,7 +452,7 @@ TC8_DEVI void unit16(const Params& p, uint32_t a0, uint32_t bw, uint32_t bw4, ui
   asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
 #pragma unroll
   for (int i = 0; i < NR; ++i) { asm volatile("" : "+f"(d[i]) :: "memory"); }
-  asm volatile("bar.sync 1, 384;\n" ::: "memory");     // (every warpgroup's products have read the stage)
+  asm volatile("barrier.cta.sync 1, 384;\n" ::: "memory");     // (every warpgroup's products have read the stage)
   const uint32_t rr = (uint32_t)(16 * wiw + g);
 #pragma unroll
   for (int j = 0; j < NR / 4; ++j) {
@@ -512,7 +516,7 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
     if (wg < 2) unit16<96>(p, su(stg), bw, bw4, bFull, rb, myC, wiw, g, q);
     else unit16<80>(p, su(stg), bw, bw4, bFull, rb, myC, wiw, g, q);
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    asm volatile("bar.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
     if (issuer) {
       if (col0 < p.ne)
         asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
