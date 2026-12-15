@@ -466,3 +466,26 @@ All changes are bit-exact vs 0f232ccd (4/4 SHA-256 identical PDB outputs across 
   - 261 16-bit: 607.1 -> 603.2 ms (-3.9 ms, min 598.9 ms; trunk 275.7 -> 274.4 ms, diff 314.0 -> 310.6 ms)
   - 522 8-bit:  1475.7 -> 1466.8 ms (-8.9 ms, min 1463.5 ms; trunk 926.8 -> 925.1 ms, diff 493.9 -> 490.8 ms)
   - 522 16-bit: 1725.4 -> 1722.7 ms (-2.7 ms, min 1718.9 ms; trunk 1100.2 -> 1101.9 ms, diff 570.7 -> 566.7 ms)
+
+
+### 2026-12-15 Commit 48: 505.3 ms 8-bit (1.971x vs 28175e1d, min 502.3 ms) / 603.3 ms 16-bit (1.649x, min 598.8 ms); 522 tokens 1467.5 / 1720.2 ms
+
+All changes are bit-exact vs a1c52ef6 (36/36 SHA-256 identical PDB outputs across 5CAJ A 261, 522 dimer, and kras_g12c_sotorasib in 8-bit and 16-bit; 0 spills across all modified kernels).
+
+- **tok90.cuh (R2/R3 EX2+sum+PV interleave + tensormap prefetch):**
+  - Interleaves `EX2` + row-sum + `PV` WGMMA (`m64n48k16`) inside `issuePVAndSumL` with a single `wgCommit` across both `tok90R2SingleK` (`REG:94-96, STACK:0`) and `tok90R3OneWaveK` (`REG:80, STACK:0`).
+  - Adds `prefetch.tensormap` on `mb, mg, mq32, mq` in thread 0 ahead of barrier initialization and `PDL_WAIT()`.
+- **atomffn90t.cuh (atomFfn90LnTK tensormap prefetch):**
+  - Adds `prefetch.tensormap` on `tm_up, tm_dn` in thread 0 ahead of `barInit` (`REG:168, STACK:0`).
+- **upswiglu90.cuh (PERM64 on upSwiglu2WgK):**
+  - Upgrades `upSwiglu2WgK` (`BN=128`, `HALF=64`, `parts=2`) from `PERM32` (`4x STG.E.64`) to `PERM64` (`col = isVal*Hd + t64*64 + 16*q + 8*gg + 2*j + b`), emitting `2x STG.E.128` per thread (`624 -> 600` static SASS, `REG:90, STACK:0`, zero extra VRAM). Isolated SXM ABBA (`C48c -> C48d`) saved -0.7 ms (261 8-bit) and -0.5 ms (522 8-bit) diffusion.
+- **9-warm-fold ABBA delta vs a1c52ef6:**
+  - 261 8-bit:  505.2 -> 505.3 ms (+0.1 ms, min 502.3 ms; trunk 228.1 -> 228.9 ms, diff 258.9 -> 258.8 ms)
+  - 261 16-bit: 604.1 -> 603.3 ms (-0.8 ms, min 598.8 ms; trunk 275.0 -> 274.7 ms, diff 312.1 -> 310.5 ms)
+  - 522 8-bit:  1470.0 -> 1467.5 ms (-2.5 ms, min 1463.0 ms; trunk 927.3 -> 926.3 ms, diff 492.4 -> 489.0 ms)
+  - 522 16-bit: 1723.5 -> 1720.2 ms (-3.3 ms, min 1713.9 ms; trunk 1101.5 -> 1099.4 ms, diff 567.0 -> 565.0 ms)
+
+**Measured and dropped on H100 SXM:**
+- **upSwigluF16 0.5f gate-weight fold (AF3_UP16_HALF=1):** folded `0.5f` into packed gate weights in `packUpW16K`, removing 64 `FMUL.FTZ` instructions (`928 -> 864` / `880 -> 816` SASS, `REG:154, STACK:0`, 36/36 SHA-256 identical on tested inputs), but same-binary SXM ABBA regressed diffusion by +2.5 ms (261 16-bit) and +2.1 ms (522 16-bit) because the FMA work was hidden behind `MUFU.TANH` SFU throughput and removing it hurt ptxas scheduling. Reverted.
+- **denoisegemm90.cuh `prefetch.tensormap` on fp8CtPhase / f16CtPhase / fp8Ct2WgK:** placing `prefetch.tensormap` immediately before `tma_load_2d` in short CT kernels regressed 261 diffusion by +0.9 ms (8-bit) / +0.5 ms (16-bit). Reverted.
+- **goutTrans90K E8 and upSwiglu2WgK `tanh.approx.f16x2` (AF3_E8_TANH16):** runtime toggle caused 144-168B spills in E8, and spill-free `upSwiglu2WgK` regressed +0.8 ms (261 8-bit) / +1.4 ms (522 8-bit) due to `F2FP`/`F2F` conversion overhead exceeding saved MUFU ops. Reverted.

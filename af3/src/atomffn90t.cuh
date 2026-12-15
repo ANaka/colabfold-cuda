@@ -66,6 +66,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   uint64_t* empty = full + NST;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wg_all = tid >> 7;
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tm_up), "l"(&p.tm_dn));
 #pragma unroll
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");

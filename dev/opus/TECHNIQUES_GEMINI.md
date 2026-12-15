@@ -303,3 +303,18 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Never read (even read-only!) input register operand `A` of an in-flight `wgmma.mma_async` before the `wgmma.wait_group` covering its last use — the PTX ISA explicitly specifies *any* access to matrix-A input registers before wait completion is undefined! (To overlap independent work behind `wgmma`, only use disjoint registers not referenced by any in-flight `wgmma`.)
 - **Sweep-Line `nsys` Partitioning (`share | excl | incl`):**
   - On heavily PDL-overlapped and dual-stream graphs, inclusive `nsys` kernel time is misleading (e.g., `swigluK` showed `76.4 ms` incl on `522_8b` but only `0.26 ms` exclusive behind `pairStream`). Always run a sweep-line partition over `CUPTI_ACTIVITY_KIND_KERNEL` intervals to compute `share` (sums to exact GPU busy time) and `excl` (solo critical-path time) before picking targets!
+
+
+---
+
+## 9. Commit 48 Playbook Additions (`PERM64` `STG.E.128`, `EX2+PV` Interleave & `prefetch.tensormap` Rules)
+
+- **`PERM64` Multi-Group Weight Permutation (`upSwiglu2WgK` `STG.E.64 -> STG.E.128`):**
+  - Extending `PERM32` across two adjacent 32-output groups (`gg=0,1` inside a `BN=128` tile -> `col = isVal*Hd + t64*64 + 16*q + 8*gg + 2*j + b`) packs 16 contiguous FP8 bytes per lane (`8` from `gg=0` + `8` from `gg=1`), collapsing `4x STG.E.64` to `2x STG.E.128` (`624 -> 600` SASS, `R90 STACK:0`, zero extra VRAM, `-0.7 / -0.5 ms` isolated diffusion win).
+- **SFU / Tensor-Core Interleave (`tok90` `R2INTER + R3INTER`):**
+  - Interleaving `EX2` + row-sum + `PV` WGMMA (`m64n48k16`) inside `issuePVAndSumL` with a single `wgCommit` overlaps SFU (`MUFU.EX2`) latency with Tensor Core `PV` execution (`REG:96/80 STACK:0`, `-2.0..-3.4 ms` 522 diffusion combined with `prefetch.tensormap`).
+- **`prefetch.tensormap` Placement Rule:**
+  - **Win:** High-launch-count kernels where `prefetch.tensormap` runs in thread 0 *before* `barInit` + `PDL_WAIT()` / `__syncthreads()` (`tok90R2/R3`, `atomFfn90LnTK`, `f16Tile256ZeroYK`, `upSwigluF16_2Wg256K`), giving the TMA descriptor cache dozens of cycles to warm up before the first `cp.async.bulk.tensor`.
+  - **Loss:** Tiny kernels where `prefetch.tensormap` sits directly in front of `tma_load_2d` with no intervening latency (`fp8CtPhase`, `f16CtPhase`, `fp8Ct2WgK`: `+0.5..+0.9 ms` regression at 261 tokens).
+- **SFU-Bound Epilogue Trap (`AF3_UP16_HALF` `-64 FMUL.FTZ` Regression):**
+  - Deleting 64 `FMUL.FTZ` instructions (`0.5f * x`) in `upSwigluF16_2Wg256*` by folding `0.5f` into packed weights *regressed* diffusion by `+2.5 / +2.1 ms` on `261 / 522 16-bit`! In an epilogue dominated by 64 `MUFU.TANH` ops per thread, FMA instructions dual-issue behind SFU latency and act as scheduling spacers; never keep an instruction-count reduction without same-binary ABBA proof!

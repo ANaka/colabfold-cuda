@@ -809,28 +809,39 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
     // (silu(x si) v si so = xc (1 + tanh(x si / 2)) v, xc = x si^2 so / 2: four ALU operations and a MUFU an output, not six)
     const float hs = 0.5f * p.scIn, cc = 0.5f * p.scIn * p.scIn * p.scOut;
     auto sw = [&](float x, float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(x * hs)); const float xc = x * cc; return fmaf(th, xc, xc) * v; };
-    constexpr int NG32o = HALF / 32;
+    if constexpr (PERM32 && BN == 128) {
+      // PERM64 layout: lane tig holds 16 contiguous FP8 bytes (16*tig..16*tig+15) across gg=0 and gg=1 -> 2x STG.E.128!
+      if (r0 < p.T) {
+        uint16_t p0 = pack_e4m3x2(sw(acc[0],  acc[16]), sw(acc[1],  acc[17]));
+        uint16_t p1 = pack_e4m3x2(sw(acc[4],  acc[20]), sw(acc[5],  acc[21]));
+        uint16_t p2 = pack_e4m3x2(sw(acc[8],  acc[24]), sw(acc[9],  acc[25]));
+        uint16_t p3 = pack_e4m3x2(sw(acc[12], acc[28]), sw(acc[13], acc[29]));
+        uint16_t q0 = pack_e4m3x2(sw(acc[32], acc[48]), sw(acc[33], acc[49]));
+        uint16_t q1 = pack_e4m3x2(sw(acc[36], acc[52]), sw(acc[37], acc[53]));
+        uint16_t q2 = pack_e4m3x2(sw(acc[40], acc[56]), sw(acc[41], acc[57]));
+        uint16_t q3 = pack_e4m3x2(sw(acc[44], acc[60]), sw(acc[45], acc[61]));
+        *reinterpret_cast<uint4*>(p.out8 + (size_t)r0 * p.Hd + c0 + tig * 16) = make_uint4(
+            (uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16),
+            (uint32_t)q0 | ((uint32_t)q1 << 16), (uint32_t)q2 | ((uint32_t)q3 << 16));
+      }
+      if (r1 < p.T) {
+        uint16_t p0 = pack_e4m3x2(sw(acc[2],  acc[18]), sw(acc[3],  acc[19]));
+        uint16_t p1 = pack_e4m3x2(sw(acc[6],  acc[22]), sw(acc[7],  acc[23]));
+        uint16_t p2 = pack_e4m3x2(sw(acc[10], acc[26]), sw(acc[11], acc[27]));
+        uint16_t p3 = pack_e4m3x2(sw(acc[14], acc[30]), sw(acc[15], acc[31]));
+        uint16_t q0 = pack_e4m3x2(sw(acc[34], acc[50]), sw(acc[35], acc[51]));
+        uint16_t q1 = pack_e4m3x2(sw(acc[38], acc[54]), sw(acc[39], acc[55]));
+        uint16_t q2 = pack_e4m3x2(sw(acc[42], acc[58]), sw(acc[43], acc[59]));
+        uint16_t q3 = pack_e4m3x2(sw(acc[46], acc[62]), sw(acc[47], acc[63]));
+        *reinterpret_cast<uint4*>(p.out8 + (size_t)r1 * p.Hd + c0 + tig * 16) = make_uint4(
+            (uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16),
+            (uint32_t)q0 | ((uint32_t)q1 << 16), (uint32_t)q2 | ((uint32_t)q3 << 16));
+      }
+    } else {
+      constexpr int NG32o = HALF / 32;
 #pragma unroll
-    for (int gg = 0; gg < NG32o; ++gg) {
-      const int b = gg * 32, v = b + 16;
-      if constexpr (PERM32) {
-        if (r0 < p.T) {
-          uint16_t p0 = pack_e4m3x2(sw(acc[b+0], acc[v+0]),   sw(acc[b+1], acc[v+1]));
-          uint16_t p1 = pack_e4m3x2(sw(acc[b+4], acc[v+4]),   sw(acc[b+5], acc[v+5]));
-          uint16_t p2 = pack_e4m3x2(sw(acc[b+8], acc[v+8]),   sw(acc[b+9], acc[v+9]));
-          uint16_t p3 = pack_e4m3x2(sw(acc[b+12], acc[v+12]), sw(acc[b+13], acc[v+13]));
-          *reinterpret_cast<uint2*>(p.out8 + (size_t)r0 * p.Hd + c0 + gg * 32 + tig * 8) =
-              make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
-        }
-        if (r1 < p.T) {
-          uint16_t p0 = pack_e4m3x2(sw(acc[b+2], acc[v+2]),   sw(acc[b+3], acc[v+3]));
-          uint16_t p1 = pack_e4m3x2(sw(acc[b+6], acc[v+6]),   sw(acc[b+7], acc[v+7]));
-          uint16_t p2 = pack_e4m3x2(sw(acc[b+10], acc[v+10]), sw(acc[b+11], acc[v+11]));
-          uint16_t p3 = pack_e4m3x2(sw(acc[b+14], acc[v+14]), sw(acc[b+15], acc[v+15]));
-          *reinterpret_cast<uint2*>(p.out8 + (size_t)r1 * p.Hd + c0 + gg * 32 + tig * 8) =
-              make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
-        }
-      } else {
+      for (int gg = 0; gg < NG32o; ++gg) {
+        const int b = gg * 32, v = b + 16;
         {
           uint16_t p0 = pack_e4m3x2(sw(acc[b+0], acc[v+0]),   sw(acc[b+1], acc[v+1]));
           uint16_t p1 = pack_e4m3x2(sw(acc[b+4], acc[v+4]),   sw(acc[b+5], acc[v+5]));
@@ -1354,16 +1365,25 @@ __global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, i
 }
 
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 64-row blocks ([32 gate, 32 val])
-__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2, bool perm32 = false) {
+// permMode: 0=standard, 1=PERM32, 2=PERM64 (128-row [32g0,32v0,32g1,32v1] -> 16*q + 8*gg + 2*j + b for 2x STG.E.128)
+__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2, int permMode = 0) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
   const int row = (int)(e / (size_t)K);
   const int k   = (int)(e - (size_t)row * K);
-  const int t = row / (32 * parts), sub = row - t * (32 * parts);
-  const int r32 = sub & 31;
-  const int p32 = perm32 ? (((r32 & 6) << 2) | ((r32 >> 3) << 1) | (r32 & 1)) : r32;
-  const int col = (sub >> 5) * Hd + t * 32 + p32;       // (parts 2: [32 swish, 32 gate] a tile; 3: and 32 up-gate)
+  int col;
+  if (permMode == 2 && parts == 2) {
+    const int t64 = row >> 7, sub128 = row & 127;
+    const int gg = sub128 >> 6, isVal = (sub128 >> 5) & 1, r32 = sub128 & 31;
+    const int q = (r32 >> 1) & 3, j = r32 >> 3, b = r32 & 1;
+    col = isVal * Hd + t64 * 64 + 16 * q + 8 * gg + 2 * j + b;
+  } else {
+    const int t = row / (32 * parts), sub = row - t * (32 * parts);
+    const int r32 = sub & 31;
+    const int p32 = (permMode == 1) ? (((r32 & 6) << 2) | ((r32 >> 3) << 1) | (r32 & 1)) : r32;
+    col = (sub >> 5) * Hd + t * 32 + p32;
+  }
   const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (parts * Hd) + col]) * sc);
   dst[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
@@ -1389,17 +1409,18 @@ inline bool use(int T, int K, int Hd) {
   return on && T >= 64 && K >= 128 && (K & 127) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
 
-inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, bool perm32 = false) {
+inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, bool perm64 = false) {
   static LF_TLS std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  auto& w8 = cache[std::make_pair(w, parts * 2 + (perm32 ? 1 : 0))];
+  const int mode = (perm64 && parts == 2) ? 2 : 0;
+  auto& w8 = cache[std::make_pair(w, parts * 4 + mode)];
   if (!w8.first) {
     const size_t tot = (size_t)parts * Hd * K;
     const float mx = tri90::absMaxH(w, tot);
     w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
     w8.first = wpool<uint8_t>(tot);
-    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts, perm32);
+    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts, mode);
   }
   return w8;
 }
@@ -1517,7 +1538,8 @@ inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool p
   static LF_TLS std::map<std::pair<const half*, int>, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  auto& dst = cache[std::make_pair(w, parts * 2 + (perm32 ? 1 : 0))];
+  const int key = parts * 2 + (perm32 ? 1 : 0);
+  auto& dst = cache[std::make_pair(w, key)];
   if (!dst) {
     const size_t tot = (size_t)parts * Hd * K;
     dst = wpool<half>(tot);
