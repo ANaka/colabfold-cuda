@@ -651,3 +651,27 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   2. **Always `ncu` cuBLASLt Before Building a Replacement (`tc16_528`):** Before `ncu`, cuBLASLt's `107 ms` `nvjet_sm90_tst_192x176` at `522 16b` looked like 3x A+B reads; `ncu` proved it ALREADY achieves `143.9 MB` DRAM read (**1.02x** theoretical minimum via `coopB` L2 sharing) + `67.5%` tensor (`89.2 us`), whereas `128x136 ST=3` (`REG:168 STACK:0`, `0` diff) stalled `61.2%` `long_scoreboard` (`44.3%` tensor, `126 us`) due to half the compute/stage.
   3. **Non-Persistent `K=12` Dedicated Producer Warp (`wt-261-1pw`, `REG:154 STACK:0`, `0` diff):** Adding a 9th TMA warp (`288` thr) + per-K-step `mbar` on 1-wave non-persistent `128x256` (`K=12`) lost `+0.7 / +1.7 ms` vs direct 2-WG TMA because `ncu`'s `41%` `stalled_barrier` is waiting on TMA/DEPBAR, not `__syncthreads()`.
   4. **`atomFfn90LnT160K` (`NA=160, NST=2`, `0` diff) & `atomAttentionMMA1WH2` Grid/Prefetch (`REG:96 STACK:0`, `0` diff):** `NA=160` spilled `STACK:192` and lost `+11.2 ms` vs 2-wave `NA=80` (`STACK:0`, L2-cached weights); `atomAttentionMMA1WH2` `(NS, subs, heads)` beat `(heads, NS, subs)` and `(heads, subs, NS)` by keeping all 5 samples of `(ss, h)` adjacent, and 4-ahead `pairLogitsH` prefetch saved only `-0.15..-0.21 ms` because `long_scoreboard` is dominated by `K/V` `cp.async` misses.
+
+
+
+---
+
+### Commit 73 (`gatedAddAdaLnBundledK`, `goutgGin90K` `DYN522` + `AF_O=230,464 B`, `tin90K` `230,456 B` SMEM Trim)
+- **Diffusion Null-Chain Floor Profiling:**
+  - Replacing the 7 transformer kernels with empty `PDL_WAIT(); PDL_TRIGGER();` stubs (`NULL=1`) revealed **`49.45 ms`** (`261 8b`) and **`65.02 ms`** (`522 8b`) of pure empty kernel launch/grid scheduling floor (`gatedAddAdaLnSamplesK` alone: **`21.22 ms`** at `261` / **`36.15 ms`** at `522` across `9,400` calls — `3.85 us/call` for `2,610` CTAs vs `1.14 us/call` for 126-CTA GEMMs!). Disabling PDL (`AF3_PDL=0`) added `+12.7 ms` to the null floor (`97.5 -> 110.2 ms`), proving PDL already hides a large fraction of small-grid launches.
+- **`gatedAddAdaLnBundledK` (`af3/src/diffusion.cuh`, `AF3_GAA_BUNDLED=1`, `REG:32..38 STACK:0`, `0` diff lines):**
+  - Bundles `K_TOK x 5` independent 96-thread sample groups per CTA (`960` thr for `K_TOK=2` -> `261` CTAs = ~2 CTAs/SM instead of `2,610` CTAs at `522` tokens on 132 SMs), synchronizing each sample independently with unaligned `__syncwarp(); barrier.cta.sync %0, 96;` (barriers `1..10`; note `bar.sync` aliases `.aligned` and must not be used for partial-CTA groups).
+  - Adaptive dispatch enables `K_TOK=2` when `rows > 1536 && (period + 1) / 2 <= 2 * tri90::smCount()`, saving **`-4.18 ms` (`522 8b`) / `-4.63 ms` (`522 16b`)** isolated warm diffusion and **`-2.9 / -1.9 ms`** full-fold warm diffusion ABBA (`0` diff lines).
+- **`goutgGin90K` `DYN522` + `AF_O=230,464 B` (`af3/src/goutggin90.cuh`, `REG:242 STACK:0`, `0` diff lines) & `tin90K` `230,456 B` SMEM Trim (`af3/src/tin90.cuh`, `0` diff lines):**
+  - Hopper reserves **1 KiB SMEM per block** (§1.4.2.4), making **`231,424 B`** the exact 2-CTA SM co-residency ceiling. Trimming `goutgGin90K` (`FOLD`/`!SM` launches `232,000 -> 230,464 B`) and `tin90K` (redundant `+1024` slack past `__align__(1024)`, `231,480 -> 230,456 B`) brings both below the ceiling.
+  - Adding compile-time `DYN=true` self-resetting `atomicInc` tile-claim on `goutgGin90K` strictly for `n >= 384 && p.tiles >= 6 * sms` (`sTile` packed into free `[BAR_O+40, BAR_O+56)` bytes before `AF_O`) saves **`-1.7 ms` (`522 8b`) / `-3.6 ms` (`522 16b`)** trunk in clean warm ABBA without touching `261`.
+- **Clean 4-Mode SXM Warm ABBA vs Commit 72 (`0` diff lines all 4 modes):**
+  - `261 8b`: `477.9 -> 477.8 ms` (`-0.1 ms`, min `472.8 ms`, `2.08x`)
+  - `261 16b`: `570.5 -> 569.6 ms` (`-0.9 ms`, first sub-570 ms median, `1.75x`)
+  - `522 8b`: `1335.9 -> 1331.7 ms` (`-4.2 ms`, min `1328.1 ms`; trunk `-1.7`, diff `-2.9 ms`)
+  - `522 16b`: `1575.2 -> 1570.0 ms` (`-5.1 ms`, mean `-6.55 ms`, min `1559.6 ms`; trunk `-3.6`, diff `-1.9 ms`)
+- **New Hopper Architectural Laws & Pruned Experiments (Commit 73):**
+  1. **Cooperative Launch Kills PDL Overlap (`zeroYAdaLnK`):** `cudaLaunchAttributeCooperative` forces full GPU drain boundaries, breaking PDL overlap across the entire diffusion chain (`+62 ms` `261 8b`, `+34 ms` `522 8b`). Cross-CTA epilogue fusion (`outProj`/`downProj` + `gatedAdd` + `AdaLN`) must be **non-cooperative** (e.g., last-CTA arrival via `atomicAdd` counter so `105` CTAs exit immediately with PDL alive and only `21` last-arriving CTAs normalize `64 x 768` out of L2).
+  2. **Uniform `carveout=100` Hurts Streaming Diffusion Kernels:** Forcing 228 KiB SMEM carveout across all `pdlLaunch` kernels shrinks L1 to 28 KB on `gatedAddAdaLnSamplesK` and `atomAttentionMMA1WH2`, regressing `+0.6..+1.9 ms`.
+  3. **`tok90` `ex2h2Fast` & `flash90K` `>4/16` Offload Limits:** `ncu` showed `tok90R3OneWaveK` `stalled_math_pipe_throttle` is only `2.55%` (long-scoreboard/barrier bound, so `ex2h2Fast` is flat/+1 ms), while `flash90K`'s `4/16` (`J == 3`) `ex2h2Fast` ratio is the exact SXM XU-vs-FMA sweet spot (`6/16` `+1 ms`, `8/16` `+6 ms`, `12/16` `+30 ms`).
+  4. **Pre-featurised Direct Inputs for Rock-Solid ABBA:** Running `cf-af3 /tmp/in_261,... --bundle=~/.cache/localfold/af3am-af3 --family=af3 --fast` avoids `/dev/shm/localfold-in-*` dependencies completely with `0` diff lines vs `--batch`.

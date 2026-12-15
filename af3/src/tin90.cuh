@@ -32,7 +32,7 @@ template <bool GATE = true, int NST = 2, bool P16 = false, int RR = R> struct La
   static constexpr int NB = GATE ? 5 : 4, WCH = NB * 128 * 128;      // (a 64-channel k-chunk of the weight: 80 KB with gate, 64 KB without)
   static constexpr int W_O = RR * NST * STG, GB_O = W_O + 2 * WCH, BAR_O = GB_O + 2 * C * 4;
   static constexpr int PL_O = (BAR_O + (RR * NST + 1) * 8 + 1023) / 1024 * 1024, PL_B = P16 ? RR * STG : 0;
-  static constexpr int SMEM = P16 ? PL_O + PL_B + 1024 : BAR_O + (RR * NST + 1) * 8 + 1024;
+  static constexpr int SMEM = P16 ? PL_O + PL_B : BAR_O + (RR * NST + 1) * 8;
 };
 static_assert(Lay<false, 2, true>::SMEM <= 232448, "tin90 P16 shared memory");
 static_assert(Lay<true, 2>::SMEM <= 232448 && Lay<false, 2>::SMEM <= 232448 && Lay<false, 3>::SMEM <= 232448, "tin90 shared memory");
@@ -101,8 +101,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   using namespace tr90;
   using LY = Lay<GATE, NST, P16 && RR != 3, RR>;      // (three warpgroups: the 16-bit planes staged in the tile's stage alone)
   static_assert(!(P16 && GATE), "tin90 P16: the form without the gating linear");
-  extern __shared__ __align__(1024) uint8_t smem_raw[];
-  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
+  extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sW = smem + LY::W_O;
   float* sG = reinterpret_cast<float*>(smem + LY::GB_O);
   float* sB = sG + tin90::C;
