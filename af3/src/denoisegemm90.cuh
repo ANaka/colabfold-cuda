@@ -1909,6 +1909,20 @@ inline void launchF16ZeroY2Wg(const half* x, const half* wKMajorPerm32, half* ou
   pdlLaunch(f16ZeroY2WgK<ST, KFIX>, gr, dim3(256), smem, p);
 }
 
+template <typename K, typename... A>
+inline void pdlLaunchCl2D(K k, dim3 grid, dim3 cl, dim3 block, size_t smem, A&&... args) {
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = STREAM;
+  cudaLaunchAttribute at[2]{};
+  at[0].id = cudaLaunchAttributeClusterDimension;
+  at[0].val.clusterDim.x = cl.x; at[0].val.clusterDim.y = cl.y; at[0].val.clusterDim.z = cl.z;
+  at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[1].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at;
+  cfg.numAttrs = pdlOn() ? 2 : 1;
+  CK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
+}
+
 template <int ST, int KFIX = 0>
 inline void launchFp8ZeroY1Wg(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, int N, int K, float alpha) {
   constexpr int BM = 64, BN = 128, BK = 128;
@@ -1924,22 +1938,15 @@ inline void launchFp8ZeroY1Wg(const uint8_t* x8, const uint8_t* w8Perm32, half* 
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BN), (unsigned)((M + BM - 1) / BM));
   static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
+  static const bool down8Cl2 = !(getenv("AF3_DOWN8_CL2") && !atoi(getenv("AF3_DOWN8_CL2")));
+  if constexpr (KFIX == 1536) {
+    if (down8Cl2 && pdl8 && (gr.x & 1u) == 0u) {
+      pdlLaunchCl2D(fp8ZeroY1WgK<ST, KFIX>, gr, dim3(2, 1, 1), dim3(128), smem, p);
+      return;
+    }
+  }
   if (pdl8) pdlLaunch(fp8ZeroY1WgK<ST, KFIX>, gr, dim3(128), smem, p);
   else fp8ZeroY1WgK<ST, KFIX><<<gr, 128, smem, STREAM>>>(p);
-}
-
-template <typename K, typename... A>
-inline void pdlLaunchCl2D(K k, dim3 grid, dim3 cl, dim3 block, size_t smem, A&&... args) {
-  cudaLaunchConfig_t cfg{};
-  cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = STREAM;
-  cudaLaunchAttribute at[2]{};
-  at[0].id = cudaLaunchAttributeClusterDimension;
-  at[0].val.clusterDim.x = cl.x; at[0].val.clusterDim.y = cl.y; at[0].val.clusterDim.z = cl.z;
-  at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  at[1].val.programmaticStreamSerializationAllowed = 1;
-  cfg.attrs = at;
-  cfg.numAttrs = pdlOn() ? 2 : 1;
-  CK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
 }
 
 template <int ST, int KFIX = 0>
@@ -1971,8 +1978,10 @@ inline void launchF16ZeroY1Wg(const half* x, const half* wKMajorPerm32, half* ou
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = 1.f;
   const int nTiles = N / BN, mTiles = (M + BM - 1) / BM;
   static const bool out16Cl2 = !(getenv("AF3_OUT16_CL2") && !atoi(getenv("AF3_OUT16_CL2")));
-  if constexpr (KFIX == 768) {
-    if (out16Cl2 && (nTiles & 1) == 0) {
+  static const bool down16Cl2 = !(getenv("AF3_DOWN16_CL2") && !atoi(getenv("AF3_DOWN16_CL2")));
+  if constexpr (KFIX == 768 || KFIX == 1536) {
+    const bool useCl2 = (KFIX == 768) ? out16Cl2 : down16Cl2;
+    if (useCl2 && (nTiles & 1) == 0) {
       static LF_TLS bool attrCl = false;
       if (!attrCl) {
         CK(cudaFuncSetAttribute(f16ZeroY1WgK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));

@@ -658,7 +658,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
   const uint32_t startBaseFixed = fixed ? ((v0Fixed >> 4) + ((su(smem + L::O_ONES) - v0Fixed) << 12)) : 0u;
   auto runConsumer = [&](auto shortTag) {
   constexpr bool shortQuery = decltype(shortTag)::value;
-  constexpr bool MASK_BIAS = RB && (K8 || D == 16);
+  constexpr bool MASK_BIAS = RB && (K8 || D == 16 || fixed5 || fixed);
   auto maskBias = [&] {
     if constexpr (MASK_BIAS) {
       constexpr int cMax = SHORT_K ? TAIL_K : BK;
@@ -667,13 +667,18 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
         const int nTq = SPLIT_TAIL ? TQ : queryTiles;
 #pragma unroll 1
         for (int tq = 0; tq < nTq; ++tq) {
-          uint8_t* bt = smem + biasOffset + (tq * tiles + (tiles - 1)) * BIAS_B;
+          uint8_t* bt = smem + biasOffset + tq * biasPlaneBytes + (tiles - 1) * BIAS_B;
 #pragma unroll 1
           for (int idx = tid; idx < BQ * cMax; idx += R * 128) {
             const int r = idx / cMax, c = idx - r * cMax;
             if (c >= tailLive) {
-              const int sw = ((c >> 3) ^ (r & 7)) << 4;
-              *reinterpret_cast<uint16_t*>(bt + r * 128 + sw + (c & 7) * 2) = 0xFC00u;
+              if constexpr (compactBias) {
+                const int sw = ((c >> 3) ^ ((r >> 2) & 1)) << 4;
+                *reinterpret_cast<uint16_t*>(bt + r * 32 + sw + (c & 7) * 2) = 0xFC00u;
+              } else {
+                const int sw = ((c >> 3) ^ (r & 7)) << 4;
+                *reinterpret_cast<uint16_t*>(bt + r * 128 + sw + (c & 7) * 2) = 0xFC00u;
+              }
             }
           }
         }

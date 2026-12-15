@@ -287,6 +287,20 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     chainRS128(accA, af, dwG);
     wgCommit();
     if (p.prePair && k == 0) { PDL_WAIT(); PDL_TRIGGER(); if (issuer) { if constexpr (DYN) issueXId(tCur); else issueX(0); } }
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+    if (pf && k > 0) {
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(xr0[nb]) : "r"(xr0[nb]), "r"(0x38003800u));
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(xr1[nb]) : "r"(xr1[nb]), "r"(0x38003800u));
+      }
+      // Pin halved xr0/xr1 before wgWait0 so ptxas executes all 32 HMUL2 inside Wg's empty latency window.
+      asm volatile("" :: "r"(xr0[0]), "r"(xr0[1]), "r"(xr0[2]), "r"(xr0[3]), "r"(xr0[4]), "r"(xr0[5]), "r"(xr0[6]), "r"(xr0[7]),
+                         "r"(xr0[8]), "r"(xr0[9]), "r"(xr0[10]), "r"(xr0[11]), "r"(xr0[12]), "r"(xr0[13]), "r"(xr0[14]), "r"(xr0[15]),
+                         "r"(xr1[0]), "r"(xr1[1]), "r"(xr1[2]), "r"(xr1[3]), "r"(xr1[4]), "r"(xr1[5]), "r"(xr1[6]), "r"(xr1[7]),
+                         "r"(xr1[8]), "r"(xr1[9]), "r"(xr1[10]), "r"(xr1[11]), "r"(xr1[12]), "r"(xr1[13]), "r"(xr1[14]), "r"(xr1[15]) : "memory");
+    }
+#endif
     wgWait0();
     fenceF(accA);
 #pragma unroll
@@ -296,6 +310,13 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     if (!pf || k == 0) {
       barWait(xFull + cw, ph);
       loadX();
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(xr0[nb]) : "r"(xr0[nb]), "r"(0x38003800u));
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(xr1[nb]) : "r"(xr1[nb]), "r"(0x38003800u));
+      }
+#endif
     }
     int tNxt = 0;
     if constexpr (DYN) {
@@ -320,15 +341,13 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      uint32_t ha, hb, ga, gb, ta, tb, outA, outB;
+      uint32_t ga, gb, ta, tb, outA, outB;
       asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ga) : "r"(packH(accA[4 * nb], accA[4 * nb + 1])), "r"(0x38003800u));
       asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(gb) : "r"(packH(accA[4 * nb + 2], accA[4 * nb + 3])), "r"(0x38003800u));
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ha) : "r"(xr0[nb]), "r"(0x38003800u));
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hb) : "r"(xr1[nb]), "r"(0x38003800u));
       asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(ta) : "r"(ga));
       asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tb) : "r"(gb));
-      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outA) : "r"(ha), "r"(ta));
-      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outB) : "r"(hb), "r"(tb));
+      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outA) : "r"(xr0[nb]), "r"(ta));
+      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outB) : "r"(xr1[nb]), "r"(tb));
       af[nb >> 1][(nb & 1) * 2]     = outA;
       af[nb >> 1][(nb & 1) * 2 + 1] = outB;
     }
