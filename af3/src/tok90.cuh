@@ -17,7 +17,8 @@ inline LF_TLS bool TOK90_BIASPRE = false;
 inline LF_TLS float TOK90_E8 = 0.f;
 inline LF_TLS bool TOK90_RAN = false;
 void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
-            float scale, const float* qBias, float e8, bool biasPre, bool* ranOut, cudaStream_t stream, bool usePdl);
+            float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
+            bool* ranOut, cudaStream_t stream, bool usePdl);
 template <bool QKV = false>
 #if defined(LF_TOK90_TU)
 static inline
@@ -25,7 +26,10 @@ static inline
 inline
 #endif
 void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
-  tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, &TOK90_RAN, STREAM, pdlOn());
+  const bool allowHacc = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && n <= 2047;
+  unsigned* ovf = nullptr;
+  if (allowHacc && n >= 577) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
+  tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, allowHacc, ovf, &TOK90_RAN, STREAM, pdlOn());
 }
 inline bool use(int n, size_t rows) {
   static const bool on = hopperKernels();
@@ -59,11 +63,14 @@ struct Params {
   bool headOuter = false;    // [head][sample][qg] order keeps KV contiguous while shrinking bias reuse distance 16x at long n (OPUS 9b7285c4; AF3_TOK_HORDER=1)
   bool pack = false;         // odd-QT wave packing in tok90_2x2K (OPUS f2c31a65; AF3_TOK_2X2_PACK=1)
   int packFirst = 0;
+  unsigned* pvOvf = nullptr;
 };
 inline LF_TLS bool TOK90_BIASPRE = false;   // set around a call when bias is not rewritten this step and QKV uses hand PDL kernel
 // (set around a call by the caller that wants e4m3 out; RAN says the kernel took it)
 inline LF_TLS float TOK90_E8 = 0.f;
 inline LF_TLS bool TOK90_RAN = false;
+inline LF_TLS bool TOK90_ALLOW_HACC = true;
+inline LF_TLS unsigned* TOK90_PVOVF = nullptr;
 
 #if LF_FL90
 FL90_DEVI void mmaSHalf(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
@@ -825,8 +832,9 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op[0] * inv0, op[1] * inv0);
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op[2] * inv1, op[3] * inv1);
       } else {
-        *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op[0] * inv0, op[1] * inv0);
-        *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op[2] * inv1, op[3] * inv1);
+        const int ex = e ^ ((g & 4) << 1);
+        *reinterpret_cast<half2*>(Ys + g * D + ex) = __floats2half2_rn(op[0] * inv0, op[1] * inv0);
+        *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = __floats2half2_rn(op[2] * inv1, op[3] * inv1);
       }
     } else {
       const float2 a = __half22float2(asH2(ga[et])), b = __half22float2(asH2(gb[et]));
@@ -835,8 +843,9 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op[0] * inv0 * sg(a.x), op[1] * inv0 * sg(a.y));
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op[2] * inv1 * sg(b.x), op[3] * inv1 * sg(b.y));
       } else {
-        *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op[0] * inv0 * sg(a.x), op[1] * inv0 * sg(a.y));
-        *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op[2] * inv1 * sg(b.x), op[3] * inv1 * sg(b.y));
+        const int ex = e ^ ((g & 4) << 1);
+        *reinterpret_cast<half2*>(Ys + g * D + ex) = __floats2half2_rn(op[0] * inv0 * sg(a.x), op[1] * inv0 * sg(a.y));
+        *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = __floats2half2_rn(op[2] * inv1 * sg(b.x), op[3] * inv1 * sg(b.y));
       }
     }
   }
@@ -856,7 +865,7 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
       const int uu = kk * 32 + lane, r = uu / 6, c = (uu % 6) * 8, i = q0 + warp * 16 + r;
       if (i < n) {
         *reinterpret_cast<uint4*>(p.out + (size_t)row * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
-            *reinterpret_cast<const uint4*>(Ys + r * D + c);
+            *reinterpret_cast<const uint4*>(Ys + r * D + (c ^ ((r & 4) << 1)));
       }
     }
   }
@@ -1113,8 +1122,9 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op[0] * inv0 * sg(a.x), op[1] * inv0 * sg(a.y));
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op[2] * inv1 * sg(b.x), op[3] * inv1 * sg(b.y));
     } else {
-      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op[0] * inv0 * sg(a.x), op[1] * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op[2] * inv1 * sg(b.x), op[3] * inv1 * sg(b.y));
+      const int ex = e ^ ((g & 4) << 1);
+      *reinterpret_cast<half2*>(Ys + g * D + ex) = __floats2half2_rn(op[0] * inv0 * sg(a.x), op[1] * inv0 * sg(a.y));
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = __floats2half2_rn(op[2] * inv1 * sg(b.x), op[3] * inv1 * sg(b.y));
     }
   }
   __syncwarp();
@@ -1132,7 +1142,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       const int uu = kk * 32 + lane, r = uu / 6, c = (uu % 6) * 8, i = q0 + warp * 16 + r;
       if (i < n)
         *reinterpret_cast<uint4*>(p.out + (size_t)row * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
-            *reinterpret_cast<const uint4*>(Ys + r * D + c);
+            *reinterpret_cast<const uint4*>(Ys + r * D + (c ^ ((r & 4) << 1)));
     }
   }
 #endif
@@ -1829,6 +1839,25 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       if (lane == 0) atomicAdd(&TOK_AUDIT_TILES, (unsigned long long)tiles);
     }
 #endif
+    if constexpr (HACC_PV) {
+      uint32_t ov = 0u;
+      const int i0 = q0 + warp * 16 + g, i1 = i0 + 8;
+      if (i0 < n) {
+        if (!isfinite(l0)) { ov = 0x80008000u; }
+#pragma unroll
+        for (int et = 0; et < 4; ++et) { ov |= (acc.o0[2 * et + 0] & 0x7c007c00u) + 0x04000400u; }
+#pragma unroll
+        for (int et = 0; et < 2; ++et) { ov |= (acc.o1[2 * et + 0] & 0x7c007c00u) + 0x04000400u; }
+      }
+      if (i1 < n) {
+        if (!isfinite(l1)) { ov = 0x80008000u; }
+#pragma unroll
+        for (int et = 0; et < 4; ++et) { ov |= (acc.o0[2 * et + 1] & 0x7c007c00u) + 0x04000400u; }
+#pragma unroll
+        for (int et = 0; et < 2; ++et) { ov |= (acc.o1[2 * et + 1] & 0x7c007c00u) + 0x04000400u; }
+      }
+      if ((ov & 0x80008000u) != 0u && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
+    }
     const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
@@ -1849,8 +1878,9 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(v2 * inv1 * sg(b.x), v3 * inv1 * sg(b.y));
         continue;
       }
-      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(v0 * inv0 * sg(a.x), v1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(v2 * inv1 * sg(b.x), v3 * inv1 * sg(b.y));
+      const int ex = e ^ ((g & 4) << 1);
+      *reinterpret_cast<half2*>(Ys + g * D + ex) = __floats2half2_rn(v0 * inv0 * sg(a.x), v1 * inv0 * sg(a.y));
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = __floats2half2_rn(v2 * inv1 * sg(b.x), v3 * inv1 * sg(b.y));
     }
     __syncwarp();
     if constexpr (E8) {
@@ -1867,7 +1897,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
         const int uu = kk * 32 + lane, r = uu / 6, c = (uu % 6) * 8, i = q0 + warp * 16 + r;
         if (i < n)
           *reinterpret_cast<uint4*>(p.out + (size_t)row * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
-              *reinterpret_cast<const uint4*>(Ys + r * D + c);
+              *reinterpret_cast<const uint4*>(Ys + r * D + (c ^ ((r & 4) << 1)));
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -2229,7 +2259,15 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   const unsigned grid = (unsigned)std::min(p.items, sms);
   p.packFirst = p.pack ? (nReg % (int)grid) : 0;
   static const int tok2x2Pipe = getenv("AF3_TOK_2X2_PIPE") ? atoi(getenv("AF3_TOK_2X2_PIPE")) : 1; // 0=off, 1=pipe, 2=pipe+erel
-  static const int tokHacc = getenv("AF3_TOK_HACC") ? atoi(getenv("AF3_TOK_HACC")) : 1;
+  static const int tokHaccEnv = getenv("AF3_TOK_HACC") ? atoi(getenv("AF3_TOK_HACC")) : 1;
+#if defined(LF_TOK90_TU)
+  const int tokHacc = TOK90_ALLOW_HACC ? tokHaccEnv : 0;
+  p.pvOvf = tokHacc ? TOK90_PVOVF : nullptr;
+#else
+  const bool allowTokHacc = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && n <= 2047;
+  const int tokHacc = allowTokHacc ? tokHaccEnv : 0;
+  if (tokHacc) { p.pvOvf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
+#endif
   static const int tokEfEnv = getenv("AF3_TOK_EF") ? atoi(getenv("AF3_TOK_EF")) : -1;
 #ifdef TOK_HACC_AUDIT
   static bool auditReg = false;

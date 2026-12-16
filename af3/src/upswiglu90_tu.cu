@@ -40,10 +40,22 @@ void tu_launchPersF16(int BN, int ST, const half* x, const half* w, half* out, i
   if (BN == 192 && ST == 3) launchPersF16<192, 3>(x, w, out, T, K, Hd);
   else launchPersF16<128, 4>(x, w, out, T, K, Hd);
 }
+void tu_runF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  runF16Sp24(x, w, outComp, outMeta, T, K, Hd);
+}
+void tu_runF16_192x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  runF16_192x256(x, wPerm32, out, T, K, Hd);
+}
 
 void tu_runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   runCtF16(x, w, out, T, K, Hd, allowPdl);
+}
+void tu_runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  runCtF16Sp24(x, w, outComp, outMeta, T, K, Hd, allowPdl);
 }
 
 void tu_runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl, cudaStream_t stream, bool usePdl) {

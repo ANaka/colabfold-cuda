@@ -546,17 +546,21 @@ static int foldMain(int argc, char** argv) {
   std::vector<float> x, bestContact;
   std::vector<std::string> ranking;
   FrameStreamer frames;
+  fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty();
+  bool pvRedo = false;
+  int pvRedone = 0;
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
+    bool pvOverflow = false;
     t.drawSeed = (uint32_t)seedGroups[gi][0];     // (the high word is the sample's index, sampleSeed: not the trunk's)
     t.mcOn = mcPossible && lf::mcDropoutApplies(t.drawSeed, mcOdds);
     if (t.mcOn) printf("trunk: protenix's MC dropout on the recycled pair (seed %llu)\n", (unsigned long long)t.drawSeed);
-    if (gi == 0) {
+    if (gi == 0 && !pvRedo) {
       foldStart = std::chrono::steady_clock::now();
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
     }
-    if (gi > 0 || t.p16 != want16) {   // a fresh fold (or seed): the trunk restarts from zero recycled state
+    if (gi > 0 || pvRedo || t.p16 != want16) {   // a fresh fold (or seed or pv-redo): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
       if (!t.pair && !want16) t.pair = dalloc(pp);     // (left parked by the last fold)
       usePair16(t, want16);   // (in place, the pair is the recycled one; zeroed)
@@ -947,7 +951,7 @@ static int foldMain(int argc, char** argv) {
     NS = (int)cn;
     std::vector<uint64_t> seeds;
     for (size_t k = 0; k < cn; ++k) seeds.push_back(sampleSeed(runs[c0 + k].first, runs[c0 + k].second));
-    if (!framesDir.empty() && c0 == 0 && gi == 0) {          // (the first seed's first batch's first sample)
+    if (!framesDir.empty() && c0 == 0 && gi == 0 && !pvRedo) {          // (the first seed's first batch's first sample)
       TAP().reserve(FrameStreamer::planned(steps), mask.size() * 3 * 4);
       frames.start(framesDir, mask.size() * 3, steps, structural ? M.i("structural.residueAtomGather") : nullptr);
     }
@@ -1411,6 +1415,14 @@ static int foldMain(int argc, char** argv) {
     }
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
     for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    pvOverflow = fl90::pvOverflowed();
+    if (pvOverflow) {
+      if (pvRedo) { fprintf(stderr, "attention accumulators overflowed in a group's second run\n"); lfExit(1); }
+      fprintf(stderr, "warning: seed %llu: the attention's half-precision accumulators overflowed; running this seed%s again with "
+              "FP32 accumulators, as every fold after it will\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
+      fl90::PV_HACC_OFF = true; ++pvRedone;
+    }
+    if (!pvOverflow)
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
@@ -1428,15 +1440,15 @@ static int foldMain(int argc, char** argv) {
     }
     }
     for (auto& name : pending) {
-      if (bestSeed == seedGroups[gi][0]) rename((name + ".part").c_str(), name.c_str());
+      if (!pvOverflow && bestSeed == seedGroups[gi][0]) rename((name + ".part").c_str(), name.c_str());
       else unlink((name + ".part").c_str());
     }
     trunkMs += ms(f0, f1);
-    if (lastGroup && !framesDir.empty()) {
+    if (lastGroup && !pvOverflow && !framesDir.empty()) {
       frames.finish();
       printf("frames: %d written, %d dropped\n", frames.written, TAP().dropped);
     }
-    if (lastGroup && many && out != "/dev/null") {        // AlphaFold 3's ranking_scores.csv
+    if (lastGroup && !pvOverflow && many && out != "/dev/null") {        // AlphaFold 3's ranking_scores.csv
       FILE* rf = openOut(stem + "_ranking_scores.csv", "w");
       fprintf(rf, "seed,sample,ranking_score\n");
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
@@ -1448,7 +1460,7 @@ static int foldMain(int argc, char** argv) {
     }
     auto f2 = clock();
     auto f3 = f2;
-    if (lastGroup) {      // (the fold's outputs, once its every seed has run)
+    if (lastGroup && !pvOverflow) {      // (the fold's outputs, once its every seed has run)
     std::vector<size_t> order;
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
@@ -1464,9 +1476,10 @@ static int foldMain(int argc, char** argv) {
       printf("mean pLDDT %.2f  pTM %.4f%s  -> %s\n", conf.meanPlddt, conf.ptm, ip, out.c_str());
     }
     e8SatReport();
-    printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms\n",
+    printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms%s\n",
            trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
-           seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));
+           seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3),
+           pvRedone ? " (pv-redo: includes a run thrown away)" : "");
     if (profiling) prof::stop(40);
     }
     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
@@ -1475,6 +1488,8 @@ static int foldMain(int argc, char** argv) {
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an
     // illegal address on every fold after the first - a batch's next input, a served job - since before the tcgen05 work)
     CHIRALITY = Chirality{};
+    pvRedo = pvOverflow;
+    if (pvOverflow) --gi;      // (the same group again)
   }
   return 0;
   };

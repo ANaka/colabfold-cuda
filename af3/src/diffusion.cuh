@@ -2559,7 +2559,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
     if (grows) {
       bool upSwF16Done = false;
+      bool sp24Done = false;
       if constexpr (std::is_same_v<T, half>) {
+        static const bool diffSp24 = getenv("AF3_DIFF_SP24") && atoi(getenv("AF3_DIFF_SP24"));
+        static const int up192x256Env = (getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC"))) ? 0
+                                      : (getenv("AF3_UP_192X256") ? atoi(getenv("AF3_UP_192X256")) : 1);
+        static const int upSms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+        const int upMt = ((int)grows + 191) / 192;
+        const bool up192x256On = up192x256Env >= 2 || (up192x256Env == 1 && 4 * ((upMt * 12 + upSms - 1) / upSms) <= 3 * ((upMt * 16 + upSms - 1) / upSms));
+        const bool down8Off = !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8"))));
         if (nr8) {
           if (upsw90::useCtE8((int)krows, C, I)) {
             auto wUp = upsw90::packUpW8Ct(Wh(w1), C, I);
@@ -2569,14 +2577,36 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale, !bfork);
           }
           up8 = upSw90Done = true;
+        } else if (diffSp24 && !up8 && down8Off && !tok && !up && C == 768 && I == 1536 &&
+                   hopperKernels() && grows >= 64 && upsw90::ctF16ZyOn() &&
+                   (((uintptr_t)at(gated, I) & 15) == 0) && (((uintptr_t)at(proj, C) & 15) == 0)) {
+          half* hComp = at(gated, I);
+          uint32_t* hMeta = reinterpret_cast<uint32_t*>(hComp + ((size_t)grows * (I / 2) + 7) / 8 * 8);
+          if (upsw90::useCtF16((int)grows, C, I) || grows <= 2496) {
+            const half* wUp = upsw90::packUpW16Ct(Wh(w1), C, I);
+            upsw90::runCtF16Sp24(at(tn, C), wUp, hComp, hMeta, (int)grows, C, I, !bfork);
+          } else {
+            const half* wUp = upsw90::packUpW16(Wh(w1), C, I, 2);
+            upsw90::runF16Sp24(at(tn, C), wUp, hComp, hMeta, (int)grows, C, I);
+          }
+          const bool dh = (dgemm90::dgemm16HaccMask() & 4) != 0;
+          dgemm90::launchF16SpDown(hComp, hMeta, ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, dh);
+          upSwF16Done = sp24Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
-                   !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
+                   down8Off &&
+                   !up && hopperKernels() && grows > 1536 && up192x256On &&
+                   (((uintptr_t)at(gated, I) & 15) == 0)) {
+          const half* wUp = upsw90::packUpW16(Wh(w1), C, I, 2, true);
+          upsw90::runF16_192x256(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
+          upSwF16Done = true;
+        } else if (!up8 && !tok && C == 768 && I == 1536 &&
+                   down8Off &&
                    !up && upsw90::useCtF16((int)grows, C, I)) {
           const half* wUp = upsw90::packUpW16Ct(Wh(w1), C, I);
           upsw90::runCtF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I, !bfork);
           upSwF16Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
-                   !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
+                   down8Off &&
                    upsw90::useF16((int)grows, C, I)) {
           const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2);
           if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
@@ -2588,7 +2618,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 by the SwiGLU, the
       // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
       // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
-      bool down8 = false;
+      bool down8 = sp24Done;
       if constexpr (std::is_same_v<T, half>) {
         static const bool on = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
         if (on && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)

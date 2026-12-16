@@ -44,10 +44,13 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 namespace tk90 {
 
 void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
-            float scale, const float* qBias, float e8, bool biasPre, bool* ranOut, cudaStream_t stream, bool usePdl) {
+            float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
+            bool* ranOut, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   TOK90_E8 = e8;
   TOK90_BIASPRE = biasPre;
+  TOK90_ALLOW_HACC = allowHacc;
+  TOK90_PVOVF = pvOvf;
   TOK90_RAN = false;
   if (qkv) run<true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   else     run<false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);

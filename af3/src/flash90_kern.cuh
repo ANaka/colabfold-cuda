@@ -72,6 +72,7 @@ struct Params {
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale, outSc;
   bool noGate;               // (GATE_OUT: no gate tiles, O left ungated)
+  unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
 };
 
 #define FL90_DEVI __device__ __forceinline__

@@ -4,6 +4,27 @@
 
 namespace fl90 {
 
+// Sticky overflow guard for FP16-accumulating P*V kernels (both flash90_long and tok90_2x2K).
+// Uses a 4-byte device allocation (works identically in split-TU and single-unit builds, zero symbol pinning).
+inline LF_TLS bool PV_HACC_OFF = false;
+inline LF_TLS bool PV_HACC_HOLD = false;
+inline LF_TLS bool PV_HACC_USED = false;
+inline unsigned* pvOvfDev() {
+  static LF_TLS unsigned* d = nullptr;
+  if (!d) { CK(cudaMalloc(&d, sizeof(unsigned))); CK(cudaMemset(d, 0, sizeof(unsigned))); }
+  return d;
+}
+inline bool pvOverflowed() {
+  if (!PV_HACC_USED || PV_HACC_OFF) return false;
+  unsigned v = 0u;
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaMemcpy(&v, pvOvfDev(), sizeof v, cudaMemcpyDeviceToHost));
+  static LF_TLS int force = getenv("AF3_PV_FORCE_OVF") ? atoi(getenv("AF3_PV_FORCE_OVF")) : 0;
+  if (force > 0) { --force; v = 1u; }
+  if (v) { CK(cudaMemset(pvOvfDev(), 0, sizeof(unsigned))); }
+  return v != 0u;
+}
+
 // where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
 // blocks (at 70 tokens flashGrid2R's many small blocks are ahead: 13 against 15 us)
 inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= h90Min() && rows >= 64; }
@@ -791,7 +812,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
                           dims, strides, {32, 64, rr4},
                           use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
-          if (use4x2) launchStreamRows16_4x2TU(p, sms, last, rowHeads, sOddSolo && ((qt1 & 1) != 0), STREAM, usePdl3);
+          if (use4x2) {
+            const bool allowHacc = !PV_HACC_OFF && !PV_HACC_HOLD && n <= 2047;
+            if (allowHacc) { p.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
+            launchStreamRows16_4x2TU(p, sms, last, rowHeads, sOddSolo && ((qt1 & 1) != 0), allowHacc, STREAM, usePdl3);
+          }
           else launchStreamRows16TU(p, sms, last, useQq, rowHeads, nst, STREAM, usePdl3);
 #else
           kv4(p.mk8, BK, 4);
@@ -885,7 +910,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
               p.items = qtp * rg4 * heads;
-              launchStreamRows8_4x2TU(p, sms, last, useRh8, sOddSolo && ((qt1 & 1) != 0), STREAM, usePdl3);
+              const bool allowHacc = !PV_HACC_OFF && !PV_HACC_HOLD && n <= 2047;
+              if (allowHacc) { p.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
+              launchStreamRows8_4x2TU(p, sms, last, useRh8, sOddSolo && ((qt1 & 1) != 0), allowHacc, STREAM, usePdl3);
               continue;
             }
 #endif

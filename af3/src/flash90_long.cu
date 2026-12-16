@@ -284,6 +284,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
           *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
                                     + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
+          if constexpr (HACC_PV) {
+            uint32_t ov = (a.l[side] & 0x7c007c00u) + 0x04000400u;
+#pragma unroll
+            for (int et = 0; et < 4; ++et) { ov |= (a.o[2 * et + side] & 0x7c007c00u) + 0x04000400u; }
+            if ((ov & 0x80008000u) != 0u && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
+          }
         }
       }
     };
@@ -589,8 +595,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
 }
 
 void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
-                              cudaStream_t stream, bool usePdl) {
-  static const int flHacc = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : 1;
+                              bool allowHacc, cudaStream_t stream, bool usePdl) {
+  static const int flHaccEnv = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : 1;
+  const int flHacc = allowHacc ? flHaccEnv : 0;
   static const int s16EfEnv = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : -1;
   const int s16Ef = s16EfEnv >= 0 ? s16EfEnv : (flHacc ? 16 : 14);
   constexpr size_t SMEM = 215120;
@@ -795,6 +802,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
           const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
           *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
                                     + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
+          if constexpr (HACC_PV) {
+            uint32_t ov = (a.l[side] & 0x7c007c00u) + 0x04000400u;
+#pragma unroll
+            for (int et = 0; et < 4; ++et) { ov |= (a.o[2 * et + side] & 0x7c007c00u) + 0x04000400u; }
+            if ((ov & 0x80008000u) != 0u && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
+          }
         }
       }
     };
@@ -1088,9 +1101,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
 }
 
 void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
-                             cudaStream_t stream, bool usePdl) {
+                             bool allowHacc, cudaStream_t stream, bool usePdl) {
   static const int flHaccEnv = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : -1;
-  const bool flHacc = flHaccEnv >= 0 ? (flHaccEnv != 0) : (p.n > 640);
+  const bool flHacc = allowHacc && (flHaccEnv >= 0 ? (flHaccEnv != 0) : (p.n > 640));
   static const int s8EfEnv = getenv("AF3_FL_S8_EF") ? atoi(getenv("AF3_FL_S8_EF")) : -1;
   const int s8Ef = s8EfEnv >= 0 ? s8EfEnv : (flHacc ? 16 : 14);
   constexpr size_t SMEM = 198752;
