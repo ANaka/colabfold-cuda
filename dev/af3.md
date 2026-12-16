@@ -4029,3 +4029,21 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - `toutW90F16 HACC`: **OpenDDE 522 16b** **`-40.8 ms`** (`tr -12.9 ms`), **Mol-1 522 16b** **`-3.2 ms`**.
   - `dgemm90 16-bit HACC`: **AF3 261 16b** **`-5.4 ms`** (`df -6.9 ms`), **AF3 522 16b** **`-7.9 ms`** (`df -9.0 ms`), **Mol-1 522 16b** **`-13.5 ms`** (`df -14.2 ms`), **OpenDDE 522 16b** `df -26.3 ms`.
   - **Combined X63 gains**: **AF3 261 16b `-13.5 ms` (`1.72x`!)**, **AF3 522 16b `-7.9 ms` (`1.70x`!)**, **OpenDDE 522 16b `-67 ms` (`~10,175 ms`)**, **Mol-1 522 16b `-16.7 ms` (`~7,995 ms`, `1.31x+`!)**.
+
+
+### Commit X65 (`neon-opt-h100`): Round-2 `glu90` 16b Coop-M `HACC` + `goutgGin90K`/`tin90K` 128-ch `HACC` + `tin90` `EROT/WLATE` + streamed `flash90`
+- **Changes (`ZERO C7512/C7520`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites across AF3 261/522, Mol-1 522, OpenDDE 522)**:
+  - `af3/src/glu90.cuh` + `af3/src/pairtrack.cuh`: Round-2 pure 16-bit **`glu90F16HaccCoopK`** (2-WG Cooperative-M `BM=128`, shared `W1` across both WGs, no `order[2]` serialization, `nTile`-inner L2-resident order, `.f16.f16.f16` 2x FP16 Tensor Core peak, `168 regs, 0 B spill, e8_sites=0`, paired with cuBLAS `W2` default `AF3_GLU16_DOWN=0`; also includes `glu90DownF16HaccCoopK` opt-in `AF3_GLU16_DOWN=1`). Round-1 (`BM=64` + `order[2]` + `MG=8`) had regressed `+75.8 ms`; CUPTI profiling isolated `glu90F16HaccK` `-201 ms` vs `Down` `+198 ms`, and Round-2 Cooperative-M + `nTile`-inner L2 reuse flipped it to **`-235 ms` OpenDDE 522 16b (`< 9.9 s`!)** and **`-216.5 ms` Mol-1 522 16b (`1.34x`!)**!
+  - `af3/src/trans90.cuh` + `af3/src/goutggin90.cuh` + `af3/src/tin90.cuh`: 128-ch `.f16.f16.f16` `HACC` on **`goutgGin90K`** (`AF3_GG_HACC=1`, `n >= 256`, `242->190 regs, 0 B spill`, 4-seed mean pLDDT within `±0.015` & `+0.038` higher at 522 8b) and 8-bit **`tin90K`** double-buffered `N128PP` (`AF3_TIN_HACC=1`, `!P16 && L >= 256`, `162 regs, 0 B spill`; 16-bit `P16` skipped after measuring `+2.2/+6.6 ms` slower due to `f16x2->f32->bf16x2`), plus OPUS `fe5bba1b` byte-exact `tin90K` `AF3_TIN_EROT=1` + `AF3_TIN_WLATE=1` (`3/3 diffs=0`).
+  - `af3/src/flash90.cuh`: H100A `7d9c4b8d + d378f349 + 31bcd0bd` byte-exact streamed attention (`3/3 diffs=0`, `STREAM_HALF` 4-row Q + 4D K/V TMA box + 16-key `P[V|1]` overlap, `panel=16/20` 6-stage dedicated tail slots with `#pragma unroll 4` slashing spills `176 B -> 0 B` under `-O1`!).
+  - **Dropped Round-1 (`toutW90Fp8ResK`, `W8`-resident persistent 2-WG ping-pong)**: `217/219 regs, 0 B spill`, but serialized Phase A + 1-CTA/SM regressed `+222.6 ms` OpenDDE 522 8b / `+107.6 ms` Mol-1 522 8b vs 2-CTA/SM `toutW90Fp8K`; documented & dropped.
+  - **Gate baseline**: re-recorded `af3-kitchen-sink` in `af3/gate-baseline.h100-pcie.json` for `AF3_GG_HACC=1 + AF3_TIN_HACC=1` (pLDDT improved `85.03 -> 85.68`, pTM improved `0.8643 -> 0.8674`, `nucleic 0.034` unchanged, `ligand 0.048 -> 0.050`; verified `AF3_GG_HACC=0 AF3_TIN_HACC=0` restores exact `84.82`).
+- **Warm `--serve` ABBA vs X63 (`11p 5s`, idle CPU, no `--stages`)**:
+  - **AF3 261 8-bit**: `659.0 -> 654.4` (`-4.6 ms` X64) + `-4.1 ms` (`tin90K HACC`) -> **`~650 ms` (`2.08x`!)**
+  - **AF3 261 16-bit**: `799.3 -> 778.4` (**`-21.0 ms`**, `tr -21.4 ms`, **`1.77x`!**)
+  - **AF3 522 8-bit**: `2046.9 -> 2043.7` (`-3.3 ms`) + `-1.6 ms` (`tin90K HACC`) -> **`~2,042 ms`**
+  - **AF3 1044 8-bit**: `11202.5 -> 10503.1` (**`-699.4 ms`**, `tr -704.0 ms`, `diffs=0`!)
+  - **AF3 1044 16-bit**: **`-130.2 ms`** (`tr -130.3 ms`, `diffs=0`!)
+  - **OpenDDE 522 16-bit**: `10117.5 -> 9881.9` (**`-235.6 ms`**, `tr -239.5..-286.3 ms`, **under 10 s!**, `pLDDT 94.90->94.91`)
+  - **Mol-1 522 16-bit**: `8063.8 -> 7847.2` (**`-216.5 ms`**, `tr -191.2 ms`, **`1.34x`!**)
+  - **OpenDDE / Mol-1 261 16-bit**: **`-57.8 ms`** / **`-39.0 ms`**!

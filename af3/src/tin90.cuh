@@ -39,6 +39,8 @@ struct Params {
   const uint4* lnhW = nullptr; float* lnhOut = nullptr; long long lnhStride = 0;
   int pdlTrig = 0;
   int rowShift = 0;
+  int edgeRot = 0;
+  int wLate = 0;
 };
 
 #if LF_GIN90
@@ -71,6 +73,13 @@ __device__ __forceinline__ void prod64(float (&acc)[32], const uint32_t (&fa)[KS
   mmaRS64<WCH + P * 8192>(acc, fa[4], lo, hi); mmaRS64<WCH + P * 8192 + 32>(acc, fa[5], lo, hi);
   mmaRS64<WCH + P * 8192 + 64>(acc, fa[6], lo, hi); mmaRS64<WCH + P * 8192 + 96>(acc, fa[7], lo, hi);
 }
+template <int G, int WCH>
+__device__ __forceinline__ void prodH(uint32_t (&acc)[32], const uint32_t (&fa)[KS][4], uint32_t lo, uint32_t hi) {
+  using tr90::mmaRSH; using tr90::mmaRSH0;
+  mmaRSH0<G * 16384>(acc, fa[0], lo, hi); mmaRSH<G * 16384 + 32>(acc, fa[1], lo, hi); mmaRSH<G * 16384 + 64>(acc, fa[2], lo, hi); mmaRSH<G * 16384 + 96>(acc, fa[3], lo, hi);
+  mmaRSH<WCH + G * 16384>(acc, fa[4], lo, hi); mmaRSH<WCH + G * 16384 + 32>(acc, fa[5], lo, hi);
+  mmaRSH<WCH + G * 16384 + 64>(acc, fa[6], lo, hi); mmaRSH<WCH + G * 16384 + 96>(acc, fa[7], lo, hi);
+}
 #endif
 
 struct EdgeParams : Params {
@@ -81,7 +90,7 @@ struct EdgeParams : Params {
 __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
 __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
-template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true>
+template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
@@ -141,6 +150,11 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   const CUtensorMap *maEdge = &p.ma, *mbEdge = &p.mb;
   int body = p.tiles;
   if constexpr (EDGE) { maEdge = &p.aEdge; mbEdge = &p.bEdge; body = p.body; }
+  const int edgeCnt = EDGE ? (p.tiles - body) : 0;
+  const int remW = p.tiles % stride;
+  const bool useErot = EDGE && p.edgeRot && p.tiles > stride && remW > 0 && edgeCnt > 0 && edgeCnt <= (stride - remW);
+  const int erotLo = useErot ? (p.tiles - stride) : p.tiles;
+  const int erotHi = erotLo + edgeCnt;
   auto mapBodyRow = [&](int iRaw) {
     if constexpr (P16) {
       if (iRaw < p.L) {
@@ -152,9 +166,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   };
   auto issue = [&](int k) {
     const int t = first + k * stride, s = wg * NST + (k % NST);
-    const bool tail = EDGE && t >= body;
-    const int i = tail ? 4 * (t - body) : mapBodyRow(t / p.tilesRow);
-    const int j0 = tail ? p.tilesRow * 64 : (t % p.tilesRow) * 64;
+    const bool tail = EDGE && (useErot ? (t >= erotLo && t < erotHi) : (t >= body));
+    const int bt = (useErot && t >= erotHi) ? (t - edgeCnt) : t;
+    const int i = tail ? 4 * (useErot ? (t - erotLo) : (t - body)) : mapBodyRow(bt / p.tilesRow);
+    const int j0 = tail ? p.tilesRow * 64 : (bt % p.tilesRow) * 64;
     const uint32_t st = su(smem) + s * STG;
     barExpect(full + s, STG);
 #pragma unroll
@@ -166,7 +181,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n" :: "l"(m), "r"(src), "r"(c0), "r"(c1), "r"(c2) : "memory");
   };
   if (issuer) for (int k = 0; k < NST && k < nIter; ++k) issue(k);
-  barWait(wBar, 0);
+  if (p.wLate <= 0) barWait(wBar, 0);
   const uint64_t dw = desc(su(sW));
   const uint32_t wlo = (uint32_t)dw, whi = (uint32_t)(dw >> 32);
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
@@ -183,8 +198,9 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   auto step = [&](int k, auto tailTag) {
     constexpr bool tail = decltype(tailTag)::value;
     const int t = first + k * stride, s = wg * NST + (k % NST);
-    const int i = tail ? 4 * (t - body) : mapBodyRow(t / p.tilesRow);
-    const int j0 = tail ? p.tilesRow * 64 : (t % p.tilesRow) * 64;
+    const int bt = (useErot && t >= erotHi) ? (t - edgeCnt) : t;
+    const int i = tail ? 4 * (useErot ? (t - erotLo) : (t - body)) : mapBodyRow(bt / p.tilesRow);
+    const int j0 = tail ? p.tilesRow * 64 : (bt % p.tilesRow) * 64;
     const uint32_t st = su(smem) + s * STG;
     uint8_t* stp = smem + s * STG;
     // this thread's two positions and their masks (a position past the chain: 0)
@@ -487,7 +503,94 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
         }
       }
     }
-    if constexpr (N64PP && FOLD && interleaved) {
+    if (k == 0 && p.wLate > 0) barWait(wBar, 0);
+    if constexpr (HACC && !P16 && FOLD && interleaved && !GATE && !N64PP) {
+      auto lowsH = [](uint32_t a, uint32_t b) -> uint32_t {
+        __half2 r = __lows2half2(*reinterpret_cast<const __half2*>(&a), *reinterpret_cast<const __half2*>(&b));
+        return *reinterpret_cast<const uint32_t*>(&r);
+      };
+      auto highsH = [](uint32_t a, uint32_t b) -> uint32_t {
+        __half2 r = __highs2half2(*reinterpret_cast<const __half2*>(&a), *reinterpret_cast<const __half2*>(&b));
+        return *reinterpret_cast<const uint32_t*>(&r);
+      };
+      auto gateE8H = [](uint32_t p2, uint32_t g2, uint32_t hm) -> uint16_t {
+        uint32_t h, t, r;
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g2), "r"(0x38003800u));
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
+        asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(t));
+        uint16_t e;
+        asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(r));
+        return e;
+      };
+      auto planes128H = [&](auto pcTag, uint32_t (&acc)[32]) {
+        constexpr int piece = decltype(pcTag)::value, blk = piece / 2, off = (piece & 1) * 8;
+        constexpr bool store = (piece & 1) != 0;
+        fenceU(acc);
+        const uint32_t* pH = acc;
+        const uint32_t* gH = acc + 16;
+        bool wideEdge = false;
+        if constexpr (EDGE && tail) {
+          wideEdge = isWideEdge(p);
+          if (wideEdge) {
+            if constexpr (piece == 0) {
+              const int tidW = (wiw << 5) | lane;
+#pragma unroll
+              for (int u = 0; u < 4; ++u) {
+                *reinterpret_cast<uint4*>(stp + ((u * 128 + tidW) << 5) + 16) = make_uint4(0, 0, 0, 0);
+              }
+            } else if constexpr (piece == 2) {
+              if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+              barSync(1 + wg);
+            }
+          }
+        }
+        uint8_t* sA = wideEdge ? stp : (stp + blk * 8192);
+        const uint32_t mrow = lane & 7, mch = mrow >> 1;
+        const uint32_t hmAB = packH(0.5f * mA, 0.5f * mB);
+#pragma unroll
+        for (int n4 = 0; n4 < 8; n4 += 4) {
+          uint32_t pk[4];
+#pragma unroll
+          for (int m = 0; m < 4; ++m) {
+            const int nb = n4 + m, nbb = SWZ ? (nb ^ 1) : nb;
+            const uint16_t ea = gateE8H(lowsH(pH[2 * nb], pH[2 * nb + 1]), lowsH(gH[2 * nb], gH[2 * nb + 1]), hmAB);
+            const uint16_t eb = gateE8H(highsH(pH[2 * nbb], pH[2 * nbb + 1]), highsH(gH[2 * nbb], gH[2 * nbb + 1]), hmAB);
+            pk[m] = (uint32_t)ea | ((uint32_t)eb << 16);
+          }
+          if constexpr (SWZ) {
+            const uint32_t ch = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
+            const uint32_t at = wideEdge
+                ? (((mrow & 1) ? 8192u : 0u) + 128u * ch + 32u * wiw + 512u * (uint32_t)(off + n4))
+                : (((mrow & 1) ? 4096u : 0u) + 64u * ch + 16u * (wiw ^ (tail ? 0u : ((ch >> 1) & 3u))) + 256u * (uint32_t)(off + n4));
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(su(sA) + at), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+          } else {
+            const uint32_t ch = 4u * (uint32_t)(off + n4 + (lane >> 3)) + mch;
+            const uint32_t at = wideEdge
+                ? (((mrow & 1) ? 8192u : 0u) + ch * 128u + 32u * wiw)
+                : (((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * wiw);
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(su(sA) + at), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+          }
+        }
+        if constexpr (store) {
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          barSync(1 + wg);
+          if (issuer) {
+            store3(tail ? maEdge : &p.ma, su(sA), j0, i, 64 * blk);
+            store3(tail ? mbEdge : &p.mb, su(sA) + (wideEdge ? 8192u : 4096u), j0, i, 64 * blk);
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          }
+        }
+      };
+      uint32_t accA[32], accB[32];
+      wgFence(); prodH<0, LY::WCH>(accA, fa, wlo, whi); wgCommit();
+      wgFence(); prodH<1, LY::WCH>(accB, fa, wlo, whi); wgCommit(); wgWait1(); planes128H(std::integral_constant<int, 0>{}, accA);
+      wgFence(); prodH<2, LY::WCH>(accA, fa, wlo, whi); wgCommit(); wgWait1(); planes128H(std::integral_constant<int, 1>{}, accB);
+      wgFence(); prodH<3, LY::WCH>(accB, fa, wlo, whi); wgCommit(); wgWait1(); planes128H(std::integral_constant<int, 2>{}, accA);
+      wgWait0(); planes128H(std::integral_constant<int, 3>{}, accB);
+    } else if constexpr (N64PP && FOLD && interleaved) {
       auto planes64 = [&](auto pcTag, float (&acc)[32]) {
         constexpr int pc = decltype(pcTag)::value, Gp = pc >> 1, off = 8 * (Gp & 1), n4 = (pc & 1) * 4, blk = pc >> 2;
         fenceF(acc);
@@ -671,7 +774,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   };
   // Each worker handles at most one 4x16 tile. Keep its indexing out of the full-tile loop.
   int nFull = nIter;
-  if constexpr (EDGE) nFull = first < body ? (body - first + stride - 1) / stride : 0;
+  if constexpr (EDGE) {
+    if (useErot) nFull = (first >= remW && first < remW + edgeCnt) ? (nIter - 1) : nIter;
+    else nFull = first < body ? (body - first + stride - 1) / stride : 0;
+  }
   for (int k = 0; k < nFull; ++k) step(k, std::false_type{});
   if constexpr (EDGE) if (nFull < nIter) step(nFull, std::true_type{});
   if (p.pdlTrig == 2) PDL_TRIGGER();
@@ -816,6 +922,15 @@ inline bool threeGroups() {
 template <bool P16, bool SWZ = false, bool FOLD = false, bool N64PP = false, class P>
 inline bool launchThree(const P& p, int sms) {
   constexpr int bytes = Lay<false, 2, false, 3>::SMEM;
+  if constexpr (!P16 && SWZ && FOLD && !N64PP) {
+    static const int tinHaccEnv = getenv("AF3_TIN_HACC") ? atoi(getenv("AF3_TIN_HACC")) : 1;
+    if (((tinHaccEnv >= 2) || (tinHaccEnv == 1 && p.L >= 256)) && p.pk) {
+      static LF_TLS bool readyH = false;
+      if (!readyH) { smemAttrNamed((tin90K<false, 2, P, false, 3, true, true, false, true, true>), bytes, "tin90K<3wg,swz,H>"); readyH = true; }
+      trunkPdlLaunch<0>(tin90K<false, 2, P, false, 3, true, true, false, true, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes, p);
+      return true;
+    }
+  }
   if constexpr (N64PP) {
     if (p.pk) {
       static LF_TLS bool ready1 = false;
@@ -943,8 +1058,16 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   }
   static const int trig = getenv("AF3_TIN_TRIG") ? atoi(getenv("AF3_TIN_TRIG")) : 0;
   p.pdlTrig = trig;
+  static const int erotEnv8 = getenv("AF3_TIN_EROT") ? atoi(getenv("AF3_TIN_EROT")) : 1;
+  p.edgeRot = erotEnv8;
+  static const int wLateEnv8 = getenv("AF3_TIN_WLATE") ? atoi(getenv("AF3_TIN_WLATE")) : 1;
+  p.wLate = wLateEnv8;
   static const int shiftEnv = getenv("AF3_TIN_SHIFT") ? atoi(getenv("AF3_TIN_SHIFT")) : -1;
   p.rowShift = (shiftEnv >= 0) ? (L > 0 ? shiftEnv % L : 0) : ((L >= 257 && L <= 272) ? 64 : 0);
+  static const int erotEnv = getenv("AF3_TIN_EROT") ? atoi(getenv("AF3_TIN_EROT")) : 1;
+  p.edgeRot = erotEnv;
+  static const int wLateEnv = getenv("AF3_TIN_WLATE") ? atoi(getenv("AF3_TIN_WLATE")) : 1;
+  p.wLate = wLateEnv;
   if (tin3) {
     static const bool tinEdge16 = !(getenv("AF3_TIN16_EDGE") && !atoi(getenv("AF3_TIN16_EDGE")));
     const int rem = L & 63;
@@ -1000,6 +1123,10 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   p.pk = tinFast;
   static const int trig = getenv("AF3_TIN_TRIG") ? atoi(getenv("AF3_TIN_TRIG")) : 0;
   p.pdlTrig = trig;
+  static const int erotEnv8 = getenv("AF3_TIN_EROT") ? atoi(getenv("AF3_TIN_EROT")) : 1;
+  p.edgeRot = erotEnv8;
+  static const int wLateEnv8 = getenv("AF3_TIN_WLATE") ? atoi(getenv("AF3_TIN_WLATE")) : 1;
+  p.wLate = wLateEnv8;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (t2) {
     p.mt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, { (uint64_t)C, (uint64_t)Lp, (uint64_t)Lp }, { (uint64_t)C * 2, (uint64_t)Lp * C * 2 },

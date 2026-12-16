@@ -331,8 +331,11 @@ struct RBLay {
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * SLOTS + 2 * QSLOTS + 2) * 8;
-  // H100A ddd922a + OPUS 8d6a55f4: 4-stage mixed grids (and 3-stage 16-bit gated MG) overlap PV with next bias load & mask; full producer WG (32 regs) gives 4 consumers 112 regs.
-  static constexpr bool PIPE = MIXED && RB && ((NST == 4 && LAST < BK && (K8 || LAST == 16)) || (MG && !K8 && NST == 3 && LAST == 16));
+  // H100A 31bcd0bd: stream all four rows with a single 4-row Q box and a single 4-row K/V 4D box + 128-thread producer WG.
+  static constexpr bool STREAM_HALF = NO_GATE && !RB && !KEEP_KV;
+  static_assert(!STREAM_HALF || (R == 4 && TQ == 1 && NST == 4));
+  // H100A ddd922a + OPUS 8d6a55f4 + H100A 31bcd0bd: 4-stage mixed grids, 3-stage 16-bit gated MG, and STREAM_HALF.
+  static constexpr bool PIPE = STREAM_HALF || (MIXED && RB && ((NST == 4 && LAST < BK && (K8 || LAST == 16)) || (MG && !K8 && NST == 3 && LAST == 16)));
   // (five consumer groups, R=4 D=64, or PIPE: the loads a whole warpgroup, so setmaxnreg moves registers to the consumers)
   static constexpr int THREADS = R * 128 + ((R == 5 || (R == 4 && D == 64) || PIPE) ? 128 : 32);
 };
@@ -349,13 +352,17 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PEAKS = false, int EXP_FMA = 0>
-__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (MIXED && RB && ((NST == 4 && TAIL_K < BK && (K8 || TAIL_K == 16)) || (!K8 && !NO_GATE && NST == 3 && TAIL_K == 16)))) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (NO_GATE && !RB && !KEEP_KV) || (MIXED && RB && ((NST == 4 && TAIL_K < BK && (K8 || TAIL_K == 16)) || (!K8 && !NO_GATE && NST == 3 && TAIL_K == 16)))) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   static_assert(!CL2 || (MIXED && RB), "flash90 CL2 requires MIXED RB");
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, TQ_OV, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, (int)sizeof(OT), TAIL_K>;
   constexpr bool fixed = L::FIXED, fixed5 = L::FIXED5, compactKV = L::COMPACT_KV, compactBias = L::COMPACT_BIAS, mg = L::MG;
   constexpr bool long13 = L::THIRTEEN, long13Tail16 = long13 && !K8;
+  constexpr bool stream32 = (R == 4 && D == 32 && !QQ && !RB && !KEEP_KV && !LONG_BIAS && !MIXED && (NO_GATE || (K8 && Q8 && !GATED)));
+  // H100A d378f349: 6-stage streamed FP8 keeps 4 cycling slots + 2 dedicated tail slots so full tiles have constant ring offsets.
+  constexpr int panel = (NST == 6 && stream32 && K8) ? BT : 0;
+  static_assert(!panel || (panel == 16 || panel == 20));
   constexpr bool reloadBias = SPLIT_TAIL || mg;
   constexpr int tailT = fixed5 ? 4 : 8;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
@@ -618,7 +625,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         for (int r = 0; r < R; ++r) {
           const int dq = (MS > 0) ? (r / PRR) : (paired ? r / 2 : r / RR);
           const int dr = (MS > 0) ? (r % PRR) : (paired ? r % 2 : r % RR);
-          if constexpr (Q8) tma3(qg + r * QSTR, Q_LDSM ? &p.mk8 : &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
+          if constexpr (L::STREAM_HALF) {
+            if (!r) tma3(qg, &p.mq8, qFull + qs, h * D, q0, row0);
+          } else if constexpr (Q8) tma3(qg + r * QSTR, Q_LDSM ? &p.mk8 : &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           else tma3(qg + r * QSTR, Q_LDSM ? &p.mq : &p.mg, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           if constexpr (GATED && K8 && Q8) {
             tma3(qg + r * QSTR + L::Q_B, &p.mq8, qFull + qs, 6 * Wd + h * D, q0 + dq * BQ, row0 + dr);
@@ -672,10 +681,20 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         }
         if constexpr (QSLOTS == 2) issueQG(k + 1);
         auto prodTile = [&](int t) {
-          const int s = long13 ? (t == 12 ? 3 : (t % 3)) : (fixed ? (t == tailT ? 4 : (t & 3)) : (int)(u % PNST));
-          const bool reuse = long13 ? (k > 0 || (t >= 3 && t < 12)) : fixed5 ? (k > 0) : fixed ? (k > 0 || (t >= 4 && t < 8)) : (u >= (uint32_t)PNST);
+          const int s = panel ? (t < panel ? (t & 3) : (t - panel + 4))
+                      : long13 ? (t == 12 ? 3 : (t % 3))
+                      : (fixed ? (t == tailT ? 4 : (t & 3)) : (int)(u % PNST));
+          const bool reuse = panel ? (k > 0 || (t >= 4 && t < panel))
+                           : long13 ? (k > 0 || (t >= 3 && t < 12))
+                           : fixed5 ? (k > 0)
+                           : fixed ? (k > 0 || (t >= 4 && t < 8))
+                           : (u >= (uint32_t)PNST);
           if (reuse) {
-            const uint32_t ph = long13 ? (t == 12 ? (k - 1u) : (uint32_t)(t / 3 - 1)) : fixed5 ? (k - 1u) : fixed ? (t == 8 ? (k - 1u) : (uint32_t)(t < 4)) : ((u / PNST) - 1u);
+            const uint32_t ph = panel ? ((t < panel ? ((uint32_t)(t >> 2) + k * (uint32_t)((panel >> 2) & 1)) : k) - 1u)
+                              : long13 ? (t == 12 ? (k - 1u) : (uint32_t)(t / 3 - 1))
+                              : fixed5 ? (k - 1u)
+                              : fixed ? (t == 8 ? (k - 1u) : (uint32_t)(t < 4))
+                              : ((u / PNST) - 1u);
             barWait(empty + s, ph & 1u);
           }
           if constexpr (long13Tail16) {
@@ -754,9 +773,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
 #pragma unroll
           for (int r = 0; r < (KEEP_KV ? 0 : PRR); ++r) {
             if constexpr (MS == 0 && MIXED) { if (r >= rowCount) continue; }
+            if constexpr (L::STREAM_HALF) { if (r != 0) continue; }
             const int row = (fixed && r >= 2) ? (r - 2 + 2 * L::SLOTS) : r;
-            if constexpr (long13Tail16 || (MIXED && !K8 && TAIL_K == 16 && (BT == 14 || (mg && BT >= 14)))) {
-              // H100A 04b3289e / 115d4ef6: one head's half K and V are adjacent 4 KiB panels in SMEM; load both via rank-4 TMA in idle mk8 slot.
+            if constexpr (long13Tail16 || L::STREAM_HALF || (MIXED && !K8 && TAIL_K == 16 && (BT == 14 || (mg && BT >= 14)))) {
+              // H100A 04b3289e / 115d4ef6 / 31bcd0bd: one head's half K and V (or 4 rows for STREAM_HALF) via rank-4 TMA in idle mk8 slot.
               asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
                            "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
                            :: "r"(st + KVO + row * KV_ROW), "l"(&p.mk8), "r"(su(full + s)),
@@ -997,10 +1017,14 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
     // H100A cc41d5f9: resident bias already passed bBar, so defer K/V barWait until after bias ldmatrix and PV drain.
     constexpr bool lateWait = RB && (MIXED || LONG_BIAS);
-    auto attend = [&](int t, auto width) {
+    auto attend = [&](int t, auto width, bool lastStreamTile = false) {
       constexpr int N = decltype(width)::value;
-      const int s = long13 ? (t == 12 ? 3 : (t % 3)) : (fixed ? (t == tailT ? 4 : (t & 3)) : (int)(u % CNST));
-      const uint32_t fullPh = long13 ? (t == 12 ? k : (uint32_t)(t / 3)) : (fixed5 ? k : fixed ? (t == 8 ? k : (uint32_t)(t >> 2)) : (u / CNST));
+      const int s = panel ? (t < panel ? (t & 3) : (t - panel + 4))
+                  : long13 ? (t == 12 ? 3 : (t % 3))
+                  : (fixed ? (t == tailT ? 4 : (t & 3)) : (int)(u % CNST));
+      const uint32_t fullPh = panel ? (t < panel ? ((uint32_t)(t >> 2) + k * (uint32_t)((panel >> 2) & 1)) : k)
+                            : long13 ? (t == 12 ? k : (uint32_t)(t / 3))
+                            : (fixed5 ? k : fixed ? (t == 8 ? k : (uint32_t)(t >> 2)) : (u / CNST));
       if constexpr (!lateWait) barWait(full + s, fullPh & 1u);
       const uint32_t st = su(smem) + s * (fixed ? 2 * KV_ROW : (MS > 0 ? CSTG : stageBytes));
       const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + wq * biasPlaneBytes + t * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
@@ -1019,9 +1043,11 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           }
         }
         if constexpr (!PRE_MASK) {
-          if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
+          // H100A 7d9c4b8d: streamRows peels even a 64-wide last product; only trailing groups can hold padding (33..64 FP8, 49..64 half).
+          constexpr int firstMask = (stream32 && !SHORT_K) ? (K8 ? 4 : 6) : 0;
+          if (N < BK || (!SHORT_K && (stream32 ? lastStreamTile : t == tiles - 1))) {                 // keys past n: -inf
 #pragma unroll
-            for (int nb = 0; nb < N / 8; ++nb) {
+            for (int nb = firstMask; nb < N / 8; ++nb) {
               const int jg = t * BK + nb * 8 + tig * 2;
               if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
               if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -1170,7 +1196,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if (lane == 0) barArrive(empty + s);
         return;
       }
-      if constexpr (K8 || D == 64 || (D == 16 && RB) || (MIXED && RB && TAIL_K == 16 && (NST == 4 || (mg && BT >= 14))) || long13) {
+      if constexpr (K8 || D == 64 || (D == 16 && RB) || (MIXED && RB && TAIL_K == 16 && (NST == 4 || (mg && BT >= 14))) || long13 || L::STREAM_HALF) {
         fenceF(o); fenceF(l);
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
@@ -1204,9 +1230,16 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if (lane == 0) barArrive(empty + s);
       }
     };
-    if constexpr (SHORT_K) {
-      // H100A e29aded4 / 115d4ef6: 16-key tail with RB has an exact tile count; unrolling folds t==0 init and ring offsets.
-      if constexpr (long13) {
+    if constexpr (SHORT_K || stream32) {
+      // H100A e29aded4 / 115d4ef6 / d378f349 / 7d9c4b8d: fold exact tile counts, panel prefixes, and streamed t==0 / last-tile peels.
+      if constexpr (panel) {
+#pragma unroll 4
+        for (int t = 0; t < panel; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+        if (tiles > panel + 1) {
+          attend(panel, std::integral_constant<int, BK>{});
+          ++u;
+        }
+      } else if constexpr (long13) {
 #pragma unroll
         for (int t = 0; t < 12; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
       } else if constexpr (MIXED && RB && TAIL_K == 16 && BT <= 18 && !shortQuery) {
@@ -1221,7 +1254,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           for (int t = 1; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
         }
       }
-      attend(tiles - 1, std::integral_constant<int, TAIL_K>{});
+      attend(tiles - 1, std::integral_constant<int, TAIL_K>{}, true);
       ++u;
     } else {
       for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
@@ -1422,15 +1455,18 @@ inline bool shortTail(int sms) {
   static const int forced = getenv("AF3_FLASH_TAIL") ? atoi(getenv("AF3_FLASH_TAIL")) : -1;
   return forced >= 0 ? forced != 0 : (sms == 114 || sms == 132);
 }
-// Above the resident bias limit (833..1400 tokens on 114 SMs, H100A 82bbbee), share one streamed
-// bias tile over four rows with 16- or 32-key tail trimming.
-template <bool GATED, int LAST>
+// Above the resident bias limit (833..1400 tokens on 114 SMs, H100A 82bbbee / d378f349), share one streamed
+// bias tile over four rows with 16- or 32-key tail trimming and optional 6-stage panel prefix.
+template <bool GATED, int LAST, int PREFIX = 0>
 inline void streamRows8(const Params& p, int sms) {
-  constexpr int stages = GATED ? 4 : 5;
+  constexpr int stages = PREFIX ? 6 : (GATED ? 4 : 5);
+  constexpr int cap = PREFIX ? PREFIX : 8;
+  static_assert(!PREFIX || !GATED);
   using OT = std::conditional_t<GATED, uint8_t, half>;
-  using Layout = RBLay<4, stages, 32, true, false, true, false, GATED, 8, 0, false, false, false, false, (int)sizeof(OT)>;
+  using Layout = RBLay<4, stages, 32, true, false, true, false, GATED, cap, 0, false, false, false, false, (int)sizeof(OT)>;
   static_assert(Layout::BYTES <= 232448, "flash90 streamRows8 smem");
-  auto kernel = flash90K<4, stages, OT, 1, 32, true, false, true, false, false, GATED, LAST < BK, 8, false, 0, LAST>;
+  constexpr bool usePeaks = (!GATED && LAST == 32);
+  auto kernel = flash90K<4, stages, OT, 1, 32, true, false, true, false, false, GATED, LAST < BK, cap, false, 0, LAST, false, false, false, false, false, usePeaks, 0>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -1699,19 +1735,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         const bool mixed = mixedOn && rb && sms == 114 && heads == 4 && r == (size_t)n &&
                            (qt1 == 5 || qt1 == 7 || qt1 == 9);
         const bool long13Half = sms == 114 && heads == 4 && n >= 769 && n <= 784;
+        const cuuint64_t shape[] = {W, (cuuint64_t)n, 4, r};
+        const cuuint64_t pitch[] = {8 * W, 2 * W, 8 * W * n};
+        auto kv4 = [&](CUtensorMap& map, cuuint32_t height, cuuint32_t depth = 1) {
+          const cuuint32_t box[] = {32, height, 2, depth}, step[] = {1, 1, 1, 1};
+          const CUresult rc = tc5a::encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+              const_cast<half*>(qkvg + at * n * 4 * W), shape, pitch, box, step,
+              CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+              CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+          if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
+        };
         if ((mixed || long13Half) && p.noGate && !GATE_OUT.k8) {
           if ((n - 1) % BK < 16) {
             // H100A 04b3289e / 615b126f / 115d4ef6: 4D combined K+V transfer ({32, height, 2, 1} SW64) in idle mk8 (full) and mg (16-key tail).
-            const cuuint64_t shape[] = {W, (cuuint64_t)n, 4, r};
-            const cuuint64_t pitch[] = {8 * W, 2 * W, 8 * W * n};
-            auto kv4 = [&](CUtensorMap& map, cuuint32_t height) {
-              const cuuint32_t box[] = {32, height, 2, 1}, step[] = {1, 1, 1, 1};
-              const CUresult rc = tc5a::encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
-                  const_cast<half*>(qkvg + at * n * 4 * W), shape, pitch, box, step,
-                  CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
-                  CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-              if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
-            };
             kv4(p.mk8, BK);
             if (long13Half || qt1 == 5 || qt1 == 9) kv4(p.mg, 16);
             if (!long13Half && qt1 == 9) {
@@ -1742,6 +1778,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             else keepKV<false, BK>(p);
             continue;
           }
+          // H100A 31bcd0bd: pack all 4 rows of Q into mq8 ({32, 64, 4}) and 4 rows of K/V into mk8 ({32, BK, 2, 4}).
+          kv4(p.mk8, BK, 4);
+          p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+                             dims, strides, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_NONE);
           if (last <= 16) streamRows16<16>(p, sms);
           else if (last <= 32) streamRows16<32>(p, sms);
           else if (last <= 48) streamRows16<48>(p, sms);
@@ -1843,9 +1883,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 else keepKV<true, BK>(p);
                 continue;
               }
-              if (last <= 16) streamRows8<false, 16>(p, sms);
-              else if (last <= 32) streamRows8<false, 32>(p, sms);
-              else streamRows8<false, BK>(p, sms);
+              auto stream8 = [&](auto prefix) {
+                constexpr int full = decltype(prefix)::value;
+                if (last <= 16) streamRows8<false, 16, full>(p, sms);
+                else if (last <= 32) streamRows8<false, 32, full>(p, sms);
+                else streamRows8<false, BK, full>(p, sms);
+              };
+              if (qt1 == 17 || qt1 == 18) stream8(std::integral_constant<int, 16>{});
+              else if (qt1 == 21 || qt1 == 22) stream8(std::integral_constant<int, 20>{});
+              else stream8(std::integral_constant<int, 0>{});
               continue;
             }
             // n > 512 (or AF3_FL_RB=0): 2 rows x 2 qt, 4 stages, ROW_HEADS=true + shortTail (bit-exact)

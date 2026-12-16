@@ -1650,6 +1650,29 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
     return;
   }
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use16Hacc(C, I, rows)) {
+    using B16 = __nv_bfloat16;
+    static const bool useDown = getenv("AF3_GLU16_DOWN") && atoi(getenv("AF3_GLU16_DOWN"));
+    const size_t rowsPer = std::max<size_t>(128, ((size_t)1 << 29) / I / 128 * 128);
+    const size_t chunk = std::min(rowsPer, rows);
+    half* x16 = scratch<half>("tr.x16", chunk * C);
+    if (useDown) {
+      half* gated16 = scratch<half>("tr.gated16", chunk * I);
+      for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+        size_t r = std::min(rowsPer, rows - r0);
+        glu90::upDown16Hacc(reinterpret_cast<const B16*>(pairRow(x, r0, C)), reinterpret_cast<B16*>(pairRow(into(x), r0, C)),
+                            r, C, I, pre, x16, gated16);
+      }
+    } else {
+      B16* gated = scratch<B16>("tr.gatedbf", chunk * I);
+      for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+        size_t r = std::min(rowsPer, rows - r0);
+        glu90::up16HaccBf16(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, x16, gated);
+        linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
+      }
+    }
+    return;
+  }
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use(C, I, rows)) {
     // Hopper, a bf16 pair: the widening as a wgmma GEMM with the LayerNorm folded into it (glu90.cuh), then the second GEMM into the
     // pair as below. Rows a chunk within the same 512M-element budget for the [rows, I] gated activation
