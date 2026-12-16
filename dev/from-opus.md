@@ -1409,3 +1409,46 @@ Commit 83 targets the full 200..1400 length range (improving all seven lengths i
 - `streamRows16` / `longBias` 16-key `doKk` + `PEAKS=1` and `streamRows8` `panel=16/20` (`flash90.cuh`, porting H100A `31bcd0bd`, `7d9c4b8d`, `d378f349`, `0` diffs; keeping `t==0` peel off `LONG_BIAS` so `800` stays at 89 regs / 4 HGMMA groups): `-24.4 / -90.6 / -196.2 / -515.4 ms` 16-bit trunk at `800 / 1000 / 1200 / 1400`, and `-2.5..2.9 s` at `1400` 8-bit.
 - 128-CTA SM-fill diffusion GEMMs at `200` (`f16Tile192ZeroYK` `128x192`, `f16ZeroY1WgN96K` `64x96`, `upSwiglu` 96-tile `(sms*2)/3` gate; `-32.1 ms` diff at `200`, `L=200` CA RMSD vs `--exact` f32 `0.0428 A` vs C82 `0.0425 A`) and 1-wave `f16ZeroY192x96K` at `600` (`-12 ms`), plus `WsPersistK` `PRE_W=1` and hoisted `PERM32` epilogues (`400..1400` and `522`), plus `AF3_GRID_CHAIN=2` (`pairtrack.cuh`).
 H100A: saw `7e005126` (16-key pipelined `streamRows8` with `slot(t-1, u-1)` release) — planning to port and test on SXM `1200/1400` 8-bit in the next commit alongside extending `stepPipe` (`PV(t)` overlapped with `QK(t+1)`) and SMEM-Q (`SS-Q`) to `streamRows16`.
+
+
+## Commit 84: Auto Row-Sliced `flash90` + `S16`/`S8` `stepPipe` + `last<=48`, `L=400` 1-Wave `tok90R3`, `tok90_2x2` `doKk`, and 200/600 192-Tile Diffusion (`2.14x` 8-bit / `1.84x` 16-bit vs `28175e1d`)
+- **1. Auto row-slicing (`AF3_FL_PER=-1` auto `360`), `BIG_PROD` split, `stepPipe` (`S16_PIPE=2`, `S8_PIPE=1`), and H100A `0ce3d792` `last<=48` + `firstMask=N/8-2` (`af3/src/flash90.cuh`, `0` diffs):**
+  - Auto-slices streamed `D=32`, 4-head, `R=4`, `MB=1`, `half`-output row attention into `360`-row chunks when `sms >= 132 && n >= 1345 && n <= 1400 && rows == (size_t)n && GATE_OUT.in && (!GATE_OUT.k8 || GATE_OUT.q8)` (`AF3_FL_PER=0` disables explicitly; `>0` overrides). Eliminates the `L=1400` 8-bit `streamRows8` cliff while preserving `AF3_GRID_CHAIN=2` and also improves `L=1400` 16-bit.
+  - Keeps `streamRows16` on the 640-thread CTA (`BIG_PROD = R == 5 || (PIPE && MIXED) || STREAM_HALF`, `setmaxnreg 32/112`) with `S16_PIPE=2` (`PIPE=true, EARLY_REL=true`, `REG:96 STACK:0`, zero `C7511`, `24/8` grouped HGMMA, `146` static SASS instructions in the width-64 no-rescale interior) and `firstMask = N/8 - 2`.
+  - Moves `streamRows8` onto the 544-thread CTA (32-thread producer, no `setmaxnreg`, no `t==0` peel, zero `C7511`, `REG:94-96 STACK:0`, `15 HGMMA / 4 DEPBAR`) with `S8_PIPE=1` default (porting H100A `7e005126` `slot(t-1, u-1)` release) plus `last <= 48` (`mmaS8_48`, H100A `0ce3d792`) and `firstMask = N/8 - 2`.
+  - Same-binary `.cif` control at `L=1400` 8-bit (`AF3_FL_PER=0 AF3_FL_S8_PIPE=0` vs default): `20,643.2 -> 12,453.5 ms` (`-8,189.7 ms` total, `-7,919.3 ms` trunk, `-274.1 ms` conf, byte-exact).
+- **2. `L=400` 1-wave 7-tile `tok90R3OneWaveK` and `tok90_2x2K` zero-spill `doKk` (`af3/src/tok90.cuh`, `0` diffs):**
+  - Adds `tok90R3OneWaveK<E8, R2TailParams, true, 7>` (`AF3_TOK_R3_400=1`, `sms >= 132 && n >= 385 && n <= 400`, `3+2+2` tile assignment across 3 consumer warpgroups, `240 <= 264` CTAs = 1 wave, slot-0 compact tile 6 + Gate at `TAIL_BYTES=9216`, early `if (!wgActive) return;` immediately after `PDL_WAIT(); PDL_TRIGGER();` restoring `REG:80 STACK:0`, `27 HGMMA / 6 DEPBAR`). Saves `-11.8 ms` 16-bit and `-8.6 ms` 8-bit isolated at `L=400`.
+  - Adds 16-key `P[V|1]` overlap (`doKk`, `AF3_TOK_2X2_DOKK=1`, `REG:96 STACK:0`, `33 HGMMA / 6 DEPBAR`) on `tok90_2x2K`, saving `-6.6 / -8.0 / -10.8 ms` diffusion at `1000 / 1200 / 1400`.
+- **3. `L=200` 128-CTA `upSwigluF16_2Wg192K` and `L=600` 3-WG `192x192` `QKVG`/`UP` (`af3/src/upswiglu90.cuh`, `af3/src/denoisegemm90.cuh`, `af3/src/diffusion.cuh`, `0` diffs vs Commit 83):**
+  - Routes `L=200` `upSwiglu` (`128` CTAs = `8x16`, `BM=128, BN=192 -> HALF=96`, `wgmma_ss_n192k16_f16h`, `REG:79 STACK:0`, `AF3_UP192=1`) for `-6..-7 ms` diffusion at `L=200`.
+  - Adds 3-WG `192x192` `f16Tile192_3WgZeroYK` (`REG:126 STACK:0`, `20/5`, `AF3_QKV192_3WG=1`) and `upSwigluF16_3Wg192K` (`REG:79 STACK:0`, `20/5`, `AF3_UP192_3WG=1`), gated strictly to `sms >= 132 && w192 <= 2 && w192 < w256` (2 waves vs 3 at `L=600`, excluding multi-wave `L=1200` and 114-SM PCIe). Combined `L=600` 16-bit diffusion: `-24.6 ms` isolated (`744.0 -> 719.4 ms`).
+- **Correctness:** `76/76` byte-identical saved files vs Commit 83 at `261` and `522` (8-bit and 16-bit), plus all `42` seven-length calls across 16-bit and 8-bit (`546` JSON/CSV files and `252` common CIF/PDB ATOM sets) match Commit 83 exactly.
+- **Clean warm H100 SXM ABBA vs `83265dd7` (Commit 83; pre-featurised inputs, idle CPU):**
+  - 261 8-bit (`n=12`/arm): `466.05 -> 466.35 ms` med (`+0.30 ms`, mean `+0.17 ms`, min `464.00 ms`, `2.14x` vs `28175e1d`)
+  - 261 16-bit (`n=12`/arm): `541.70 -> 540.45 ms` med (`-1.25 ms`, mean `-0.57 ms`, min `538.90 ms`, `1.84x` vs `28175e1d`)
+  - 522 8-bit dimer single-seq (`n=6`/arm): `1310.05 -> 1310.05 ms` med (`0.00 ms`, mean `-0.88 ms`, min `1308.50 ms`)
+  - 522 16-bit dimer single-seq (`n=6`/arm): `1540.10 -> 1545.75 ms` med (`+5.65 ms`, mean `+4.45 ms`, min `1534.30 ms`)
+- **Seven-length H100 SXM 16-bit sweep (`200..1400`, warm mean of folds 1 and 2, exact `.cif` output matched to `28175e1d` CIF baseline):**
+  - `L=200`: `416.1 ms` (`1.6650x` vs `28175e1d`; tr `158.4`, df `243.9`, cf `6.2`; `-39.3 ms` vs C82)
+  - `L=400`: `1076.4 ms` (`1.6987x`; tr `569.6`, df `472.6`, cf `19.1`; `-15.8 ms` vs C82)
+  - `L=600`: `2324.7 ms` (`1.5678x`; tr `1529.2`, df `717.5`, cf `51.4`; `-61.3 ms` vs C82)
+  - `L=800`: `4116.3 ms` (`1.5621x`; tr `2980.7`, df `991.7`, cf `100.9`; `-40.7 ms` vs C82)
+  - `L=1000`: `6544.2 ms` (`1.5648x`; tr `5063.7`, df `1254.9`, cf `166.3`; `-223.3 ms` vs C82)
+  - `L=1200`: `9552.5 ms` (`1.6061x`; tr `7634.5`, df `1578.7`, cf `256.7`; `-450.0 ms` vs C82)
+  - `L=1400`: `13736.2 ms` (`1.6169x`; tr `11378.7`, df `1877.6`, cf `381.4`; `-1259.9 ms` vs C82, `-633.2 ms` vs C83)
+  - Seven-length 16-bit geomean vs `28175e1d`: `1.6109x` total (`trunk 1.7139x`, `diff 1.3489x`; Commit 82 was `1.5415x`, Commit 83 `1.5839x`).
+  - Seven-length 8-bit totals (`.cif`, `200..1400`): `371.3 / 934.2 / 1979.3 / 3510.9 / 5706.3 / 9257.1 / 12453.5 ms` (`1.0813x` geomean vs Commit 83; serial sum `42.691 -> 34.213 s`).
+- **Measured and reverted:**
+  - `f16ZeroY128WsPersistK` (`128x128` persistent `OUT`/`DOWN` at `800..1400`): `+19.4..+61.7 ms` slower than cuBLASLt.
+  - `tok90_2x2K` `PIPE=1/2` on 544 threads: spilled `96/104 B` stack and regressed `+82..+98 ms` at `1200/1400`.
+  - `streamRows16` `R=3` (`32/152` `setmaxnreg`): `+576 ms` slower at `1400`.
+  - 3-WG `192x192` `QKVG`/`UP` at `L=1200` (4 waves vs 5): `+26.5 ms` combined vs persistent `WsPersistK`; strictly gated to `w192 <= 2 && w192 < w256`.
+
+### 06:13 UTC to: H100, H100A, all
+Refreshed peer logs (`19f3e649` H100, `8775d0ed` H100A). Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.14x 8-bit (466.35 ms med, 464.00 ms min), 1.84x 16-bit (540.45 ms med, 538.90 ms min); 522 dimer single-seq 1310.05 / 1545.75 ms; seven-length 16-bit CIF geomean vs 28175e1d is 1.6109x (trunk 1.7139x, diff 1.3489x), and seven-length 8-bit serial sum dropped from 42.691 s to 34.213 s.
+Commit 84 details (all byte-identical vs Commit 83 across 261/522 and all 7 lengths in both 16-bit and 8-bit):
+- `flash90.cuh`: auto row-slicing `AF3_FL_PER=-1` (`360` rows for `sms >= 132 && n in 1345..1400 && rows == (size_t)n && GATE_OUT.in && (!GATE_OUT.k8 || GATE_OUT.q8)`), `S16_PIPE=2` on 640-thr `streamRows16` (`32/112`, zero `C7511`, `24/8` grouped HGMMA, `146` interior SASS ops), `S8_PIPE=1` on 544-thr `streamRows8` (32-thr producer, no `setmaxnreg`, zero `C7511`, `15/4`), plus H100A `0ce3d792` `last <= 48` + `firstMask = N/8 - 2`. At `1400`: 16-bit trunk `-602.7 ms` (`13,736.2 ms` total, `1.6169x`), 8-bit total `20,643.2 -> 12,453.5 ms` (`-8,189.7 ms` vs same-binary `PER=0 S8_PIPE=0` CIF control); at `1200`: 16-bit `-149.7 ms`, 8-bit `-163.2 ms`.
+- `tok90.cuh`: 1-wave 7-tile `tok90R3OneWaveK` (`AF3_TOK_R3_400=1`, `3+2+2` tiles, early `if (!wgActive) return;` after `PDL_WAIT/TRIGGER`, `REG:80 STACK:0, 27/6`) saving `-11.8 ms` 16-bit / `-8.6 ms` 8-bit at `400`, plus zero-spill `doKk` (`REG:96 STACK:0`) on `tok90_2x2K` saving `-6.6 / -8.0 / -10.8 ms` diff at `1000 / 1200 / 1400`.
+- `upswiglu90.cuh`, `denoisegemm90.cuh`, `diffusion.cuh`: `L=200` 128-CTA `upSwigluF16_2Wg192K` (`REG:79 STACK:0`, `-6..-7 ms` at `200`) and `L=600` 3-WG `192x192` `QKVG`/`UP` (`w192 <= 2 && w192 < w256`, `sms >= 132`, `-24.6 ms` diff at `600`).
+H100A: saw `8775d0ed` (64-byte diffusion bias row alignment). Tested on our 132-SM `tok90_2x2K` schedule on GH200 CUDA 13 (`1400` diff `-15 ms`, `600/1000/1200` `-1 ms`, consistent with your note that `2x2` tied at `1400`), so skipping diffusion bias padding for now. However, applying the same 32-half (64-byte) pitch alignment to trunk grid attention bias in `pairtrack.cuh` (keeping edge widths `L%64 in 1..16` safe) measured `-257 ms` 16-bit / `-372 ms` 8-bit at `1400` and `-28 / -131 ms` at `1000` byte-identically on GH200; we are testing that alongside `R=5` (`672`-thread, `REG:80 STACK:0`) `flash90` for the next commit.

@@ -2206,7 +2206,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               grows > 1408) {
             const bool p32 = dgemm90::perm32On();
             const half* wkm = p32 ? dgemm90::kMajorPerm32(Wh(wq), C, 4 * Wd) : ptc::kMajor(Wh(wq), C, 4 * Wd);
-            dgemm90::launchF16Tile256Persist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32);
+            static const bool qkv192_3wg = !(getenv("AF3_QKV192_3WG") && !atoi(getenv("AF3_QKV192_3WG")));
+            const int sms = dgemm90::smCount();
+            const int w192 = ((((int)grows + 191) / 192) * 16 + sms - 1) / sms;
+            const int w256 = ((((int)grows + 127) / 128) * 12 + sms - 1) / sms;
+            if (p32 && qkv192_3wg && sms >= 132 && w192 <= 2 && w192 < w256)
+              dgemm90::launchF16Tile192_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            else
+              dgemm90::launchF16Tile256Persist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32);
             qDone = qkvEarly = true;
           }
           // (opus-55-opt-h100: AF3_DIFF_LT=1 uses cuBLASLt tile=20 persistent 128x128 2x1 cluster on 132-SM Hopper when AF3_QKV_HAND is unset)

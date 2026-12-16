@@ -889,3 +889,20 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Also keep `BIG_PROD` (128-thread producer `setmaxnreg 32/112`) strictly decoupled from `PIPE` (which changes consumer loop structure), and guard `stream32` explicitly with `(NO_GATE || (K8 && Q8 && !GATED))` + `LAST_W = SHORT_K ? TAIL_K : BK` + `tiles == 1` so generic D32 fallback never truncates keys `>16`.
 - **4. `AF3_EXP_FMA=2` (`EF2`) Only Helps SFU-Bound Short Lengths, NOT Long `flash90`:**
   - Offloading 25% of `ex2` to `HFMA2` hurt every long length (`800..1400`) because `streamRows16` is HGMMA + barrier-latency bound (~60% of step time), not SFU-bound.
+
+
+### Commit 84 Insights — Row-Sliced `flash90`, Precision-Split CTA Geometry, Early-Exit Pipelining, and Hopper Register Accounting
+- **1. Row-Slicing (`AF3_FL_PER=360`) Eliminates L2/Capacity Cliffs at `L=1400` Without Giving Up `AF3_GRID_CHAIN=2`:**
+  - At `L=1400` with `AF3_GRID_CHAIN=2`, launching all `1400` rows in one `streamRows8` grid caused an `8.2 s` L2/SM thrashing cliff (`20.64 s -> 12.45 s` when sliced into `360`-row chunks, byte-exact), and also cut `L=1400` 16-bit by `-472 ms` (`-633 ms` combined with `S16_PIPE=2`).
+  - Guard auto-slicing strictly to the measured unchained-row streamed paths (`rows == (size_t)n && GATE_OUT.in && (!GATE_OUT.k8 || GATE_OUT.q8)`) so `AF3_GRID_CHAIN=0` (`374` rows) isn't sliced into `360+14`, and keep `AF3_FL_PER=0` as an explicit control.
+- **2. Split Producer CTA Geometry Independently Between `streamRows16` and `streamRows8`:**
+  - `streamRows8` preferred the `544`-thread CTA (32-thread producer, no `setmaxnreg`, no `t==0` peel -> `ZERO C7511`, `15 HGMMA / 4 DEPBAR`, `REG:94-96 STACK:0`) with `S8_PIPE=1` (`slot(t-1, u-1)` release) + `last<=48` (`-163 ms` at `1200`, `-8.19 s` with slicing at `1400`).
+  - `streamRows16` performed best on the `640`-thread CTA (`BIG_PROD = ... || STREAM_HALF`, `setmaxnreg 32/112`) with `S16_PIPE=2` (`EARLY_REL=true`), which in the integrated binary compiled with `ZERO C7511`, `24/8` grouped HGMMA, and only `146` static SASS instructions in the width-64 interior (`-150 ms` at `1200`, `-633 ms` at `1400` vs C83).
+- **3. Early `if (!wgActive) return;` Restores WGMMA Pipelining on Partial-WG 1-Wave Attention (`tok90R3OneWaveK`):**
+  - Guarding inner `QK`/`PV` blocks with `if (wgActive)` inside `tok90R3OneWaveK<7>` (`L=400`, `3+2+2` tiles across 3 consumer WGs, `240 <= 264` CTAs = 1 wave) caused `ptxas` to serialize all `27 HGMMA` into `27 DEPBAR0` (`-3.2 ms` only).
+  - Moving a single `if (!wgActive) return;` immediately after `PDL_WAIT(); PDL_TRIGGER();` (safe because no subsequent `__syncthreads()` or `empty` mbarrier expects inactive WGs) restored `27 HGMMA / 6 DEPBAR` (`REG:80 STACK:0`), lifting `L=400` savings to **`-11.8 ms` 16-bit / `-8.6 ms` 8-bit** (`1.699x` vs base).
+- **4. 3-WG `192x192` Wave-Crossover Law (`w192 <= 2 && w192 < w256`):**
+  - Moving from persistent `2-WG 128x256` to non-persistent `3-WG 192x192` (`QKVG` + `UP`) cuts wave count by 33% (`3 -> 2` waves) at `L=600` for **`-24.6 ms` 16-bit diffusion**, while cutting only 20% (`5 -> 4` waves) at `L=1200` regressed `+26.5 ms` because a 3-WG wave costs ~25% more and loses weight persistence. Gate strictly to `sms >= 132 && w192 <= 2 && w192 < w256`.
+- **5. Hopper Hardware Register Accounting Laws (Do Not Violate!):**
+  - **SM subpartition 4-warp rounding (`cuda_occupancy.h`):** Hardware rounds CTA warp count up to a multiple of 4 for launch register checks (`544` thr = `17 -> 20` warps -> `REG96` max; `672` thr = `21 -> 24` warps -> `REG80` max; `800` thr = `25 -> 28` warps -> `REG72` max).
+  - **`setmaxnreg` CTA pool ceiling:** `setmaxnreg.inc` allocates exclusively from `THREADS * static_reg` (`640` thr at `REG96` = `480` units -> `24 + 4*120 = 504 > 480` **deadlocks**; max consumer reg is `112`). Always check `prod_reg + R * cons_reg <= (THREADS/128) * static_reg` before launching!
