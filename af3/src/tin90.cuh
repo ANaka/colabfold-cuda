@@ -632,10 +632,11 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       // (LNH: the logits first - mma.sync on fa may not run while a wgmma reading fa is in flight - their stores left to drain)
       lnhLogits();
       if (k == 0 && p.wLate > 0) barWait(wBar, 0);
-      if constexpr (N64PP && FOLD && P16 && PK && HACC) {
+      if constexpr (N64PP && FOLD && PK && HACC) {
         auto planes64H = [&](auto pcTag, uint32_t (&acc)[16]) {
           constexpr int pc = decltype(pcTag)::value, Gp = pc >> 1, n4 = (pc & 1) * 4, blk = pc >> 2;
           fenceR16(acc);
+          if constexpr (P16) {
           if constexpr (pc == 4) {
             if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
             barSync(1 + wg);
@@ -671,6 +672,54 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
               store3(tail ? maEdge : &p.ma, st, j0, i, 64 * blk);
               store3(tail ? mbEdge : &p.mb, st + 8192u, j0, i, 64 * blk);
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            }
+          }
+          } else {
+            // 8-bit E8 HACC path: Wgate pre-scaled by 0.5f in packed4iFolded64<true> (zero 0.5 HMUL2, zero F2FP!)
+            uint8_t* sA = stp + blk * 8192;
+            const uint32_t mrow = lane & 7, mch = mrow >> 1;
+            const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
+            uint32_t wAB[4];
+            auto gateE8H = [](uint32_t p2, uint32_t g2, uint32_t hm) -> uint16_t {
+              uint32_t t, r;
+              asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(g2));
+              asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(t));
+              uint16_t e;
+              asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(r));
+              return e;
+            };
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+              const uint16_t eA = gateE8H(acc[2 * m],     acc[2 * (m + 4)],     hmA);
+              const uint16_t eB = gateE8H(acc[2 * m + 1], acc[2 * (m + 4) + 1], hmB);
+              wAB[m] = (uint32_t)eA | ((uint32_t)eB << 16);
+            }
+            uint32_t pk[4];
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+              const int mb = SWZ ? (m ^ 1) : m;
+              pk[m] = __byte_perm(wAB[m], wAB[mb], 0x7520u);
+            }
+            if constexpr (SWZ) {
+              const uint32_t ch = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
+              const uint32_t at = ((mrow & 1) ? 4096u : 0u) + 64u * ch + 16u * (wiw ^ (tail ? 0u : ((ch >> 1) & 3u))) + 2048u * (uint32_t)(Gp & 1) + 256u * (uint32_t)n4;
+              asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                           :: "r"(su(sA) + at), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+            } else {
+              const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
+              const uint32_t at = ((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * wiw;
+              asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                           :: "r"(su(sA) + at), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+            }
+            if constexpr (pc == 3 || pc == 7) {
+              asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+              barSync(1 + wg);
+              if (issuer) {
+                store3(tail ? maEdge : &p.ma, su(sA), j0, i, 64 * blk);
+                store3(tail ? mbEdge : &p.mb, su(sA) + 4096u, j0, i, 64 * blk);
+                asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+              }
             }
           }
         };
@@ -946,6 +995,7 @@ inline const half* packed4iFolded(const half* Wp, const half* Wgate, const float
   }
   return made[key] = d;
 }
+template <bool HALF_G = false>
 __global__ void foldZeroSum4i64K(const half* __restrict__ Wp, const half* __restrict__ Wgate,
                                  const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
@@ -959,8 +1009,9 @@ __global__ void foldZeroSum4i64K(const half* __restrict__ Wp, const half* __rest
   if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
   __syncthreads();
   const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
-  dst[(size_t)n * C + k] = __float2half_rn(a + delta);
+  dst[(size_t)n * C + k] = __float2half_rn(((HALF_G && isGate) ? 0.5f : 1.f) * (a + delta));
 }
+template <bool HALF_G = false>
 inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const float* g, const float* b) {
   struct Key {
     const half *wp, *wg; const float *g, *b;
@@ -975,11 +1026,11 @@ inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const flo
   half* d; CK(cudaMalloc(&d, (size_t)512 * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSum4i64K<<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
+  if (cap == cudaStreamCaptureStatusNone) foldZeroSum4i64K<HALF_G><<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
-    foldZeroSum4i64K<<<512, C, 0, side>>>(Wp, Wgate, g, b, d);
+    foldZeroSum4i64K<HALF_G><<<512, C, 0, side>>>(Wp, Wgate, g, b, d);
     CK(cudaStreamSynchronize(side));
   }
   return made[key] = d;
@@ -1281,8 +1332,13 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   } else {
     // (opus: three warpgroups on the interleaved weight, tin90K<..., 3> - twelve warps an SM for eight, the kernel latency-bound
     // (61% of cycles no eligible warp). A GH200 at 261 tokens, 8-bit, trunk 284.1 -> 280.0 ms, identical output. AF3_TIN3=0: two)
+    static const bool skipRows = !(getenv("AF3_TIN_ROWS") && !atoi(getenv("AF3_TIN_ROWS")));
+    static const bool tin8HaccEnv = !(getenv("AF3_TIN8_HACC") && !atoi(getenv("AF3_TIN8_HACC")));
+    const bool useEdge8 = skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
+        ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528));
+    const bool useTin8Hacc = tin8HaccEnv && tin3 && tinSwz && tinFold && !packedW && !useEdge8;
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
-                      packedW ? packedW : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate))),
+                      packedW ? packedW : (useTin8Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate)))),
                       { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 }, { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     static LF_TLS bool attr = false;
     constexpr int SM = Lay<false, 3>::SMEM;
@@ -1290,7 +1346,6 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     // (the planes' padding ROWS are not tiles, as in ESMFold2's triIn90W8K: a job's first call zeroes a and b and the tiles of
     // rows past L are not run - at 261 tokens 1,360 tiles are 1,305, six waves of two a block over the SMs are five.
     // AF3_TIN_ROWS=0 runs them as before)
-    static const bool skipRows = !(getenv("AF3_TIN_ROWS") && !atoi(getenv("AF3_TIN_ROWS")));
     if (skipRows && L < Lp) {
       static std::set<std::tuple<const void*, const void*, int, int>> zeroed;
       static const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
@@ -1342,6 +1397,12 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     }
     if (tin3) {
       constexpr int SM3 = Lay<false, 2, false, 3>::SMEM;
+      if (useTin8Hacc) {
+        static LF_TLS bool readyH8 = false;
+        if (!readyH8) { smemAttrNamed((tin90K<false, 2, Params, false, 3, true, true, true, true, true, false>), (size_t)SM3, "tin90K<3wg,e8,hacc>"); readyH8 = true; }
+        trunkPdlLaunch<0>(tin90K<false, 2, Params, false, 3, true, true, true, true, true, false>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
+        return true;
+      }
       auto goB = [&](auto swzTag, auto foldTag) {
         auto k = tin90K<false, 2, Params, false, 3, decltype(swzTag)::value, decltype(foldTag)::value>;
         static LF_TLS bool ready = false;

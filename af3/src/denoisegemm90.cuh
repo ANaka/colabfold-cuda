@@ -1608,11 +1608,12 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
       const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
       const int m0 = mt * BM, n0 = nt * BN;
       float acc[128];
-      for (int pr = 0; pr < nPairs; ++pr) {
+      // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
+      // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
+      auto pairBody = [&](auto sdTag, const int pr) {
         const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
         mbar_wait(full + s0, p0);
-        if (pr == 0) stepF16<256, 0>(acc, sA_u + (uint32_t)(s0 * AB), sB_u + (uint32_t)(s0 * BB));
-        else         stepF16<256, 1>(acc, sA_u + (uint32_t)(s0 * AB), sB_u + (uint32_t)(s0 * BB));
+        stepF16<256, decltype(sdTag)::value>(acc, sA_u + (uint32_t)(s0 * AB), sB_u + (uint32_t)(s0 * BB));
         const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
         mbar_wait(full + s1, p1);
         stepF16<256, 1>(acc, sA_u + (uint32_t)(s1 * AB), sB_u + (uint32_t)(s1 * BB));
@@ -1630,7 +1631,9 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
           storeZeroY(acc, m0, n0);
           if (hasNext) barSync256(myBar);
         }
-      }
+      };
+      if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+      for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
     }
     return;
   }
@@ -2754,11 +2757,12 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
       const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
       const int m0 = mt * BM, n0 = nt * BN;
       float a0[64], a1[64];
-      for (int pr = 0; pr < nPairs; ++pr) {
+      // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
+      // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
+      auto pairBody = [&](auto sdTag, const int pr) {
         const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
         mbar_wait(full + s0, p0);
-        if (pr == 0) step2x128(std::integral_constant<int, 0>{}, a0, a1, s0);
-        else         step2x128(std::integral_constant<int, 1>{}, a0, a1, s0);
+        step2x128(sdTag, a0, a1, s0);
         const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
         mbar_wait(full + s1, p1);
         step2x128(std::integral_constant<int, 1>{}, a0, a1, s1);
@@ -2776,7 +2780,9 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
           storeZeroY(a0, a1, m0, n0);
           if (hasNext) barSync256(myBar);
         }
-      }
+      };
+      if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+      for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
     }
     return;
   }
@@ -2940,11 +2946,12 @@ f16Tile192_3WgWsPersistK(const __grid_constant__ F16N256P p) {
     const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
     const int m0 = mt * BM, n0 = nt * BN;
     float acc[96];
-    for (int pr = 0; pr < nPairs; ++pr) {
+    // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
+    // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
+    auto pairBody = [&](auto sdTag, const int pr) {
       const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
       mbar_wait(full + s0, p0);
-      if (pr == 0) step192(std::integral_constant<int, 0>{}, acc, s0);
-      else         step192(std::integral_constant<int, 1>{}, acc, s0);
+      step192(sdTag, acc, s0);
       const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
       mbar_wait(full + s1, p1);
       step192(std::integral_constant<int, 1>{}, acc, s1);
@@ -2976,7 +2983,9 @@ f16Tile192_3WgWsPersistK(const __grid_constant__ F16N256P p) {
         }
         if (hasNext) barSync256(myBar);
       }
-    }
+    };
+    if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+    for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
   }
 #endif
 }
@@ -3130,11 +3139,12 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p) {
       wgmma_f16_n128<1> (a1, dA + 6ull, dB1 + 6ull);
       wgmma_commit();
     };
-    for (int pr = 0; pr < nPairs; ++pr) {
+    // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
+    // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
+    auto pairBody = [&](auto sdTag, const int pr) {
       const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
       mbar_wait(full + s0, p0);
-      if (pr == 0) step2x128(std::integral_constant<int, 0>{}, s0);
-      else         step2x128(std::integral_constant<int, 1>{}, s0);
+      step2x128(sdTag, s0);
       const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
       mbar_wait(full + s1, p1);
       step2x128(std::integral_constant<int, 1>{}, s1);
@@ -3168,7 +3178,9 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p) {
         }
         if (hasNext) barSync256(myBar);
       }
-    }
+    };
+    if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+    for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
   }
   for (int idx = narStart; idx < nNar; idx += sms) {
     const bool hasNext = (idx + sms) < nNar;
@@ -3186,11 +3198,12 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p) {
       wgmma_f16_n192<1> (acc, dA + 6ull, dB + 6ull);
       wgmma_commit();
     };
-    for (int pr = 0; pr < nPairs; ++pr) {
+    // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
+    // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
+    auto pairBody = [&](auto sdTag, const int pr) {
       const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
       mbar_wait(full + s0, p0);
-      if (pr == 0) step192(std::integral_constant<int, 0>{}, s0);
-      else         step192(std::integral_constant<int, 1>{}, s0);
+      step192(sdTag, s0);
       const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
       mbar_wait(full + s1, p1);
       step192(std::integral_constant<int, 1>{}, s1);
@@ -3221,7 +3234,9 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p) {
         }
         if (hasNext) barSync256(myBar);
       }
-    }
+    };
+    if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+    for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
   }
 #endif
 }

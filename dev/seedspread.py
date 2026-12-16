@@ -15,7 +15,9 @@ and the candidate PASSES when all applicable checks hold:
      can vary by 10+ A across seeds and hide a change to the fold itself.
 
 Mean pLDDT and its shift are reported for every run. Only an explicit --plddt-drop=N adds a maximum allowed
-drop of N points. Non-finite scores and coordinates are always invalid.
+drop of N points. Non-finite scores and coordinates are always invalid. The shift is also printed paired by seed
+(each seed's mean over its samples, new - ref), with the median and MAD of those and the seeds that moved unlike
+the rest set aside as possible basin flips: read these before the mean, which a few such seeds move by tenths.
 
   python3 dev/seedspread.py --ref=<main cf-af3> --new=./cf-af3 --input=<batch file> [--seeds=1-12] [--anchor=42]
                             [--ref-args="..."] [--new-args="..."] -- --model=boltz2 --recycles=10 --samples=5
@@ -188,8 +190,35 @@ def main():
     score(ref, new, seeds, anchor, work, limit)
 
 
+def paired_plddt(ref, new, seeds):
+    """Mean pLDDT paired by seed: (deltas new - ref in seed order, median and MAD without the flips, the flips).
+
+    A 12-seed mean hides what a seed-by-seed view shows. An input can have confidence basins a point apart, and which
+    one a seed falls into is chaotic: three seeds changing basin moved the mean by 0.2 where nine agreed to 0.02
+    (1,400 tokens, 2026-12-16). A seed is set aside as a POSSIBLE flip when its delta is more than four spreads from
+    the median, the spread the larger of the deltas' MAD and the standard error a paired delta has from its samples
+    alone: that says its confidence moved unlike the others', not why."""
+    mean = lambda v: sum(v) / len(v)
+    med = lambda v: sorted(v)[len(v) // 2] if len(v) % 2 else (sorted(v)[len(v) // 2 - 1] + sorted(v)[len(v) // 2]) / 2
+    pl = lambda runs: [sum(b) / len(b) for _, b in runs]
+    delta = {sd: mean(pl(new[sd])) - mean(pl(ref[sd])) for sd in seeds}
+    within = []      # each side's variance of a seed's mean, from its samples (none where a seed has one structure)
+    for runs in (ref, new):
+        v = [sum((x - mean(pl(runs[sd]))) ** 2 for x in pl(runs[sd])) / (len(runs[sd]) - 1) / len(runs[sd])
+             for sd in seeds if len(runs[sd]) > 1]
+        within.append(mean(v) if v else 0.0)
+    se = math.sqrt(sum(within))
+    m = med(list(delta.values())); mad = med([abs(d - m) for d in delta.values()])
+    spread = max(mad, se)      # (0 with one structure a seed and deltas that agree: then nothing is set aside)
+    flips = [sd for sd in seeds if spread > 0 and abs(delta[sd] - m) > 4 * spread]
+    kept = [delta[sd] for sd in seeds if sd not in flips] or list(delta.values())
+    m = med(kept); mad = med([abs(d - m) for d in kept])
+    return delta, m, mad, flips
+
+
 def score(ref, new, seeds, anchor, work, limit=None):
     """Score loaded predictions so reporting changes can reuse saved folds."""
+    delta, pair_med, pair_mad, flips = paired_plddt(ref, new, seeds)
     anchor_s = ref[anchor][0]; a_xyz = anchor_s[0]
     ref = [anchor_s] + [x for sd in seeds for x in ref[sd]]
     new = [x for sd in seeds for x in new[sd]]
@@ -222,6 +251,10 @@ def score(ref, new, seeds, anchor, work, limit=None):
               % (len(ref[0].chains), pct(k_ref, 0.5), pct(k_ref, 0.9), pct(k_new, 0.5), pct(k_new, 0.9), pk, "ok" if c3 else "FAIL"))
         ok = ok and c3
     print("  mean pLDDT new - ref = %+.2f (2 SE %.2f)" % (dpl, 2 * se))
+    # (after the lines older logs have, which stay as they were)
+    print("  paired by seed, new - ref (seeds %s): %s" % (",".join(map(str, seeds)), " ".join("%+.2f" % delta[sd] for sd in seeds)))
+    print("  paired median %+.2f (MAD %.2f) over %d seeds%s" % (pair_med, pair_mad, len(seeds) - len(flips),
+          "; %d set aside as possible basin flips: %s" % (len(flips), ", ".join("seed %d %+.2f" % (sd, delta[sd]) for sd in flips)) if flips else "; none set aside"))
     if limit is not None:
         print("  optional pLDDT drop limit %.2f: %s" % (limit, "ok" if dpl >= -limit else "FAIL"))
         ok = ok and dpl >= -limit

@@ -2063,11 +2063,12 @@ upSwigluF16_192WsPersistK(const __grid_constant__ PParams p) {
     const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
     const int m0 = mt * BM, c0 = nt * HALF;
     uint32_t accH[48];
-    for (int pr = 0; pr < nPairs; ++pr) {
+    // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
+    // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
+    auto pairBody = [&](auto sdTag, const int pr) {
       const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
       mbar_wait(full + s0, p0);
-      if (pr == 0) issueH(accH, s0, std::integral_constant<int, 0>{});
-      else         issueH(accH, s0, std::integral_constant<int, 1>{});
+      issueH(accH, s0, sdTag);
       const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
       mbar_wait(full + s1, p1);
       issueH(accH, s1, std::integral_constant<int, 1>{});
@@ -2099,7 +2100,9 @@ upSwigluF16_192WsPersistK(const __grid_constant__ PParams p) {
         }
         if (hasNext) pp_bar_sync(myBar, 256);
       }
-    }
+    };
+    if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+    for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
   }
 #endif
 }
@@ -2236,11 +2239,12 @@ upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p) {
       wgmma_ss_n256k16_f16h<1>(accH,  da + 6ull, db + 6ull);
       wgmma_commit();
     };
-    for (int pr = 0; pr < nPairs; ++pr) {
+    // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
+    // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
+    auto pairBody = [&](auto sdTag, const int pr) {
       const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
       mbar_wait(full + s0, p0);
-      if (pr == 0) issueH(s0, std::integral_constant<int, 0>{});
-      else         issueH(s0, std::integral_constant<int, 1>{});
+      issueH(s0, sdTag);
       const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
       mbar_wait(full + s1, p1);
       issueH(s1, std::integral_constant<int, 1>{});
@@ -2271,7 +2275,9 @@ upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p) {
         }
         if (hasNext) pp_bar_sync(myBar, 256);
       }
-    }
+    };
+    if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+    for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
   }
   for (int idx = narStart; idx < nNar; idx += sms) {
     const bool hasNext = (idx + sms) < nNar;
@@ -2288,11 +2294,12 @@ upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p) {
       wgmma_ss_n192k16_f16h<1>(accH,  da + 6ull, db + 6ull);
       wgmma_commit();
     };
-    for (int pr = 0; pr < nPairs; ++pr) {
+    // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
+    // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
+    auto pairBody = [&](auto sdTag, const int pr) {
       const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
       mbar_wait(full + s0, p0);
-      if (pr == 0) issueH(s0, std::integral_constant<int, 0>{});
-      else         issueH(s0, std::integral_constant<int, 1>{});
+      issueH(s0, sdTag);
       const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
       mbar_wait(full + s1, p1);
       issueH(s1, std::integral_constant<int, 1>{});
@@ -2323,7 +2330,9 @@ upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p) {
         }
         if (hasNext) pp_bar_sync(myBar, 256);
       }
-    }
+    };
+    if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+    for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
   }
 #endif
 }
@@ -2470,11 +2479,12 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
       const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
       const int m0 = mt * BM, c0 = nt * HALF;
       uint32_t accH[64];
-      for (int pr = 0; pr < nPairs; ++pr) {
+      // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
+      // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
+      auto pairBody = [&](auto sdTag, const int pr) {
         const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
         mbar_wait(full + s0, p0);
-        if (pr == 0) issueH(accH, s0, std::integral_constant<int, 0>{});
-        else         issueH(accH, s0, std::integral_constant<int, 1>{});
+        issueH(accH, s0, sdTag);
         const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
         mbar_wait(full + s1, p1);
         issueH(accH, s1, std::integral_constant<int, 1>{});
@@ -2492,7 +2502,9 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
           storeTileH(accH, m0, c0);
           if (hasNext) pp_bar_sync(myBar, 256);
         }
-      }
+      };
+      if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+      for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
     }
     return;
   }
@@ -2724,15 +2736,15 @@ upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
       const int m0 = mt * BM, c0 = nt * HALF;
       float acc[128];
       uint32_t accH[64];
-      for (int pr = 0; pr < nPairs; ++pr) {
+      // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
+      // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
+      auto pairBody = [&](auto sdTag, const int pr) {
         const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
         mbar_wait(full + s0, p0);
         if constexpr (HACC) {
-          if (pr == 0) issueH(accH, s0, std::integral_constant<int, 0>{});
-          else         issueH(accH, s0, std::integral_constant<int, 1>{});
+          issueH(accH, s0, sdTag);
         } else {
-          if (pr == 0) issue(acc, s0, std::integral_constant<int, 0>{});
-          else         issue(acc, s0, std::integral_constant<int, 1>{});
+          issue(acc, s0, sdTag);
         }
         const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
         mbar_wait(full + s1, p1);
@@ -2753,7 +2765,9 @@ upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
           else                storeTile(acc, m0, c0);
           if (hasNext) pp_bar_sync(myBar, 256);
         }
-      }
+      };
+      if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+      for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
     }
     return;
   }
