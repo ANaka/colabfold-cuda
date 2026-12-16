@@ -304,6 +304,7 @@ FL90_DEVI constexpr bool useExpFma() {
   if constexpr (EXP_FMA == 0) return false;
   if constexpr (EXP_FMA == 6) return J == ((KK & 1) ? 2 : 1);
   if constexpr (EXP_FMA == 14) return (KK & 1) ? (J == 1 || J == 2) : (J == ((KK & 2) ? 2 : 1));
+  if constexpr (EXP_FMA == 16) return J == 1 || J == 2; // 8/16 = 50% balanced (exact 8:1 FMA:SFU ratio on H100)
   return J == 3;
 }
 template <int EXP_FMA, int KK, int J>
@@ -311,7 +312,7 @@ FL90_DEVI uint32_t evalExpH2(uint32_t d) {
   if constexpr (!useExpFma<EXP_FMA, KK, J>()) return ex2h2(d);
   else if constexpr (EXP_FMA == 1) return ex2h2Fma(d);
   else if constexpr (EXP_FMA == 5 || EXP_FMA == 6) return ex2h2Mid(d);
-  else if constexpr (EXP_FMA == 14) return ex2h2Quad8(d);
+  else if constexpr (EXP_FMA == 14 || EXP_FMA == 16) return ex2h2Quad8(d);
   else return ex2h2Fast(d);
 }
 template <int EXP_FMA, int J>

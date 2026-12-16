@@ -728,8 +728,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           else shortBias200<BK>(p, blocks);
           continue;
         }
+        static const bool s600_4x2 = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
+        static const bool sOddSolo = !(getenv("AF3_FL_ODD_SOLO") && !atoi(getenv("AF3_FL_ODD_SOLO")));
         static const bool medQq = !(getenv("AF3_FL_MED_QQ") && !atoi(getenv("AF3_FL_MED_QQ")));
-        if (medQq && rb && sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= 577 && n <= 640 && r >= 16 &&
+        if (!s600_4x2 && medQq && rb && sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= 577 && n <= 640 && r >= 16 &&
             (sms % 20 != 0 || rg2 % (sms / 20) == 0)) {
           const int last = (n - 1) % BK + 1;
           kv4(p.mk8, BK, 2, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
@@ -739,13 +741,13 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           else medBias2Q<false, BK>(p, sms);
           continue;
         }
-        if (rb && sms == 114 && p.noGate && heads == 4 && r == (size_t)n &&
+        if (!s600_4x2 && rb && sms == 114 && p.noGate && heads == 4 && r == (size_t)n &&
             n >= 593 && n <= 624 && !GATE_OUT.k8) {
           if (n <= 608) tenTiles<false, 32>(p, sms);
           else tenTiles<false, 48>(p, sms);
           continue;
         }
-        if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
+        if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= (s600_4x2 ? 577 : 641) && n <= 1400) {
           const int last = (n - 1) % BK + 1;
           static const bool lbOn = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
           if (lbOn && n >= 769 && n <= 832) {
@@ -789,7 +791,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
                           dims, strides, {32, 64, rr4},
                           use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
-          if (use4x2) launchStreamRows16_4x2TU(p, sms, last, rowHeads, STREAM, usePdl3);
+          if (use4x2) launchStreamRows16_4x2TU(p, sms, last, rowHeads, sOddSolo && ((qt1 & 1) != 0), STREAM, usePdl3);
           else launchStreamRows16TU(p, sms, last, useQq, rowHeads, nst, STREAM, usePdl3);
 #else
           kv4(p.mk8, BK, 4);
@@ -857,7 +859,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             }
             // OPUS f2c31a65 / ca76ec26: 8-bit 2Q medBias (577..640, BT=10, NST=4, EF14).
             static const bool med8On = !(getenv("AF3_FL_MED8") && !atoi(getenv("AF3_FL_MED8")));
-            if (med8On && rb && sms >= 114 && heads == 4 && n >= 577 && n <= 640 && r >= 16 && (sms % 20 != 0 || rg2 % (sms / 20) == 0)) {
+            if (!s600_4x2 && med8On && rb && sms >= 114 && heads == 4 && n >= 577 && n <= 640 && r >= 16 && (sms % 20 != 0 || rg2 % (sms / 20) == 0)) {
               const int last = (n - 1) % BK + 1;
               if (last <= 16) medBias2Q<true, 16>(p, sms);
               else if (last <= 32) medBias2Q<true, 32>(p, sms);
@@ -866,11 +868,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               continue;
             }
 #if defined(LF_AF3_MAIN_TU) || defined(LF_FLASH90_TU)
-            // OPUS 5b41766c / ca76ec26: 8-bit R=4 x TQ=2 (5.0 KiB/unit, NST=4, single k32 SS-WGMMA, EF14) for n = 769..1400.
+            // OPUS 5b41766c / ca76ec26 / 85fa174e: 8-bit R=4 x TQ=2 (5.0 KiB/unit, NST=4, single k32 SS-WGMMA, EF14, ODD_SOLO) for 577..640 & 769..1400.
             static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
             static const int  s8RhEnv   = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;
             static const int  s8L2pEnv  = getenv("AF3_FL_S8_4X2_L2P") ? atoi(getenv("AF3_FL_S8_4X2_L2P")) : -1;
-            if (s8_4x2Env && sms >= 114 && heads == 4 && n >= 769 && n <= 1400 && qt1 >= 4) {
+            if (s8_4x2Env && sms >= 114 && heads == 4 &&
+                ((n >= 769 && n <= 1400) || (s600_4x2 && n >= 577 && n <= 640)) && qt1 >= 4) {
               const int last = (n - 1) % BK + 1;
               const bool useRh8 = (s8RhEnv >= 0) ? (s8RhEnv != 0) : (n <= 1280);
               const auto kvL2 = l2pEnum(s8L2pEnv >= 0 ? s8L2pEnv : (useRh8 ? 3 : 1));
@@ -882,7 +885,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
               p.items = qtp * rg4 * heads;
-              launchStreamRows8_4x2TU(p, sms, last, useRh8, STREAM, usePdl3);
+              launchStreamRows8_4x2TU(p, sms, last, useRh8, sOddSolo && ((qt1 & 1) != 0), STREAM, usePdl3);
               continue;
             }
 #endif

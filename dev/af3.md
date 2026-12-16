@@ -4185,3 +4185,17 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **7-len 8-bit**: `481.2 / 1331.4 / 2712.5 / 4723.6 / 7336.3 / 11614.8 / 15712.8 ms` -> **`1.973x`** geomean (up from `1.944x`)
   - **7-len 16-bit**: `586.8 / 1642.8 / 3354.2 / 5765.9 / 8964.8 / 13779.9 / 18972.1 ms` -> **`1.620x`** geomean (up from `1.602x`)
 - **Verification**: `16/16` PDBs (`200..1400`, 8b & 16b) bit-exact under `EF=0`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0, `ef2.cu` zero frontend errors.
+
+### Commit X74 — Byte-exact `ODD_SOLO` (`L=800`/`1200`) and `L=600` `4x2` attention
+- **Changes (`flash90_long.cu`, `flash90_long.h`, `flash90.cuh`, `flash90_kern.cuh`)**:
+  - Ported OPUS `85fa174e` CTA-uniform disjoint-scope `ODD_SOLO` inside `streamRows16_4x2K` and `streamRows8_4x2K` (`AF3_FL_ODD_SOLO=0` opt-out) with coprime `soloMode` rotation, plus `L=600` (`577..640`) routing to `4x2` (`AF3_FL_600_4X2=0` restores `medBias2Q`). Rebuilt ONLY 2 TUs (`flash90_d32_tu` + `flash90_long`) + `0.6s` link in `123.9 s`.
+  - Also evaluated `EF16` (50% `ex2h2Quad8`, 8/16 lanes) vs `EF14` (37.5%): regressed `+12.5 / +6.3 ms` at `1000` and `+24.9 ms` at `1400` 8b (`-2.9 ms` trunk at `1400` 16b) — kept `EF14` default.
+- **Warm `--serve` ABBA vs X73 (`11p 5s`, idle CPU)**:
+  - **L=600**: `3317.6 -> 3275.7 ms` (**`-41.8 ms`** 16b) | `2733.8 -> 2707.1 ms` (**`-26.7 ms`** 8b)
+  - **L=800**: `5732.1 -> 5636.1 ms` (**`-96.0 ms`** 16b) | `4749.9 -> 4680.8 ms` (**`-69.1 ms`** 8b)
+  - **L=1200**: `13721.4 -> 13523.4 ms` (**`-198.0 ms`** 16b) | `11580.9 -> 11443.3 ms` (**`-137.6 ms`** 8b)
+- **7-Length (`200..1400`) + `261` Sweep vs `main` (`1063c963`, warm `--serve`, `11p 5s`)**:
+  - **261**: `658.0 ms` (`2.03x` 8b) | `785.1 ms` (`1.70x` 16b)
+  - **7-len 16-bit**: `589.5 / 1636.9 / 3305.9 / 5664.9 / 8930.9 / 13551.8 / 18888.3 ms` -> **`1.633x`** geomean (up from `1.620x`)
+  - **7-len 8-bit**: `488.5 / 1347.6 / 2716.9 / 4717.8 / 7388.0 / 11419.8 / 15776.7 ms` -> **`1.967x`** geomean (`1200` down `-195 ms` to `11,420 ms`)
+- **Verification**: `6/6` PDBs (`600/800/1200`, 16b & 8b) bit-exact vs X73, `af3/gate.py` 20/20 + 32/32 `0.0000 A`.
