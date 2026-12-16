@@ -932,12 +932,27 @@ __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ Par
   else { ringWg<80>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
 #endif
 }
+// where contract() applies, and where it runs contractRK (every box of it starts inside the planes: the k tile at 256, the row
+// block at 256, b's second box at 136, the columns at 192)
+inline bool applies(int ne, int ld) {
+  static const int env = getenv("AF3_TC16") ? atoi(getenv("AF3_TC16")) : 1;
+  static const bool hopper = hopperKernels();
+  return env && hopper && ne <= NEMAX && ne >= 160 && ld % 8 == 0 && ld >= ne;
+}
+inline bool ringApplies(int ne, int ld) {
+  static const int envR = getenv("AF3_TC16_R") ? atoi(getenv("AF3_TC16_R")) : 1;
+  return applies(ne, ld) && envR && ne > 256;
+}
+// The caller's question before it passes p == x - the product stored over the row operand, a plane less in the cache: true
+// where contract() will run contractRK, which reads a row block of x whole (its five tiles, into shared memory) before it
+// stores that row block's product, asks for tiles no further ahead than the row blocks after it, and whose blocks each
+// keep to their own channels. False: give contract() a product of its own (contractK and the library forms are not held
+// to this).
+inline bool inPlaceOk(int ne, int ld) { return ringApplies(ne, ld); }
 // P[r][s] = alpha sum_k x[r][k] y[s][k] per channel, r, s, k < ne, every row ld apart (bf16, f32 accumulation) - false where it
 // does not apply
 inline bool contract(int ne, int ld, size_t cs, int C, float alpha, const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p) {
-  static const int env = getenv("AF3_TC16") ? atoi(getenv("AF3_TC16")) : 1;
-  static const bool hopper = hopperKernels();
-  if (!env || !hopper || ne > NEMAX || ne < 160 || ld % 8 || ld < ne) return false;
+  if (!applies(ne, ld)) return false;
   Params pr;
   const std::array<uint64_t, 3> dims = { (uint64_t)ne, (uint64_t)ne, (uint64_t)C };
   const std::array<uint64_t, 2> str = { (uint64_t)ld * 2, (uint64_t)cs * 2 };
@@ -948,10 +963,7 @@ inline bool contract(int ne, int ld, size_t cs, int C, float alpha, const __nv_b
   pr.ne = ne; pr.alpha = alpha;
   static const int trigEnv = pdlTrigMode("AF3_TC16_TRIG");
   pr.trig = trigEnv;
-  // (contractRK where every box of it starts inside the planes: the k tile at 256, the row block at 256, b's second box
-  // at 136, the columns at 192)
-  static const int envR = getenv("AF3_TC16_R") ? atoi(getenv("AF3_TC16_R")) : 1;
-  if (envR && ne > 256) {
+  if (ringApplies(ne, ld)) {
     static const int sms = [] { int dev = 0, n = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
     ParamsR q;
     q.ma = pr.ma; q.ma4 = pr.ma4; q.mp96 = pr.mp96; q.mp80 = pr.mp80;

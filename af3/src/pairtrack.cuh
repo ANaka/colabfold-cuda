@@ -1374,8 +1374,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         if (skipTin) tout90::FUSE_TIN16 = {};
         if (skipTin || tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                     Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing)) {
-          __nv_bfloat16* pb16 = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
           const bool fuseTin = outgoing && tout90::canFuseTin16(n, np8);
+          // (AF3_TRI_INPLACE, default on: the product over the contraction's first operand - a for outgoing, b for incoming -
+          // which it reads a row block at a time before storing that block; neither plane is read again on this route. Saves
+          // the 74 -> 55 MB L2 cycle at 261 16-bit (Fable). Never with the fused toutg+tin, which writes the NEXT planes while
+          // reading this product; tc16::inPlaceOk is the contraction's own test that its ring kernel will run.)
+          static const bool inplEnv = !(getenv("AF3_TRI_INPLACE") && !atoi(getenv("AF3_TRI_INPLACE")));
+          const bool inpl = inplEnv && !fuseTin && tc16::inPlaceOk(np8, np8);
+          __nv_bfloat16* pb16 = inpl ? (outgoing ? a16 : b16) : scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
           if (outgoing && !fuseTin) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
           else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false);
           if (fuseTin) {

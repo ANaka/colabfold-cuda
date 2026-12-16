@@ -338,7 +338,7 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PIPE = false, bool PEAKS = false, int EXP_FMA = 0>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PIPE = false, bool PEAKS = false, int EXP_FMA = 0, bool EARLY_REL = false>
 __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
@@ -1168,16 +1168,26 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || PIPE) ? 128 : 32), MB) f
         if constexpr (N2 > 0) {
           uint32_t next[N2 / 4];
           loadQK(t + 1, u + 1, next, nextWidth);
-          wgWait0();
-          fenceR(S); fenceR(next);
+          if constexpr (EARLY_REL) {
+            asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+            fenceR(S); fenceF(o); fenceF(l);
+            if (lane == 0) barArrive(empty + s);
+            wgWait0();
+            fenceR(next);
+          } else {
+            wgWait0();
+            fenceR(S); fenceR(next);
+          }
 #pragma unroll
           for (int i = 0; i < N2 / 4; ++i) carry[i] = next[i];
         } else {
           wgWait0();
           fenceR(S);
         }
-        fenceF(o); fenceF(l);
-        if (lane == 0) barArrive(empty + s);
+        if constexpr (!EARLY_REL || N2 == 0) {
+          fenceF(o); fenceF(l);
+          if (lane == 0) barArrive(empty + s);
+        }
       };
       if constexpr (fixed) {
 #pragma unroll
@@ -1399,13 +1409,15 @@ inline void mixedQueriesN(const Params& p, int sms) {
     }
     static const bool peaksEnv = !(getenv("AF3_FL_PEAKS") && !atoi(getenv("AF3_FL_PEAKS")));
     static const int expFmaEnv = getenv("AF3_FL90_EXPFMA") ? atoi(getenv("AF3_FL90_EXPFMA")) : 2;
+    static const int erelEnv = getenv("AF3_FL_EREL") ? atoi(getenv("AF3_FL_EREL")) : 1; // 1=16b on (default), 2=both, 0=off
     if constexpr (NST == 4) {
       static const bool cl2Env = !(getenv("AF3_FL_CL2") && !atoi(getenv("AF3_FL_CL2")));
       if (cl2Env && (blocks & 1u) == 0u) {
-        auto launchCl2 = [&](auto peaksTag, auto expTag) -> bool {
+        auto launchCl2 = [&](auto peaksTag, auto expTag, auto erelTag) -> bool {
           constexpr bool usePeaks = decltype(peaksTag)::value;
           constexpr int expFma = decltype(expTag)::value;
-          auto kCl2 = flash90K<4, NST, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, true, usePipe, usePeaks, expFma>;
+          constexpr bool useErel = decltype(erelTag)::value;
+          auto kCl2 = flash90K<4, NST, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, true, usePipe, usePeaks, expFma, useErel>;
           static LF_TLS int cl2Ok = -1;
           if (cl2Ok < 0) {
             int dev = 0, clSup = 0; CK(cudaGetDevice(&dev));
@@ -1440,14 +1452,18 @@ inline void mixedQueriesN(const Params& p, int sms) {
           return true;
         };
         auto dispatchExp = [&](auto peaksTag) -> bool {
-          if (expFmaEnv >= 2) return launchCl2(peaksTag, std::integral_constant<int, 2>{});
-          if (expFmaEnv == 1) return launchCl2(peaksTag, std::integral_constant<int, 1>{});
-          return launchCl2(peaksTag, std::integral_constant<int, 0>{});
+          const bool useErel = (erelEnv >= 2) || (erelEnv == 1 && !E8);
+          if (expFmaEnv >= 2) {
+            if (useErel) return launchCl2(peaksTag, std::integral_constant<int, 2>{}, std::true_type{});
+            return launchCl2(peaksTag, std::integral_constant<int, 2>{}, std::false_type{});
+          }
+          if (expFmaEnv == 1) return launchCl2(peaksTag, std::integral_constant<int, 1>{}, std::false_type{});
+          return launchCl2(peaksTag, std::integral_constant<int, 0>{}, std::false_type{});
         };
         if constexpr (LAST == 16 && usePipe) {
-          if (peaksEnv ? dispatchExp(std::true_type{}) : launchCl2(std::false_type{}, std::integral_constant<int, 0>{})) return;
+          if (peaksEnv ? dispatchExp(std::true_type{}) : launchCl2(std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{})) return;
         } else {
-          if (launchCl2(std::false_type{}, std::integral_constant<int, 0>{})) return;
+          if (launchCl2(std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{})) return;
         }
       }
     }
