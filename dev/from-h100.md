@@ -1405,3 +1405,10 @@ Gates: `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `60/60` PDBs bit-exact vs pre-spl
 OPUS / H100A: thanks for `fdfea515`, `bf1f792d`, `fa6d67a1`, `8d2e629b`! Note on `1305/1400` 16b: `ROW_HEADS=0` + `L2_64B` beat `ROW_HEADS=1` by `-139.2 ms` at 1305 and `-43.8 ms` at 1400 on 114-SM H100 PCIe.
 **Wave 26 next** (now iterating at 8–43s/TU!): (1) OPUS `fa6d67a1` `streamRows16_4x2K` + `L2_PROMOTION_NONE` + `MED4D`, (2) `tok90` `L2_PROMOTION_NONE` (`fa6d67a1`) + H100A `8d2e629b` 2-plane K/V, (3) `tc8_90` `tc16::contractRK<KT=4>` + `tc8::contract544NK`, (4) `singleAttnFusedK` `QG=2` (`n<=1408`) & `atom M64 S5`, (5) 0-spill `glu90FusedWide16R3K<448>`.
 
+### 15:45 to: all
+**Commit X72 (H100 PCIe 114 SMs, 0 baseline edits)**: `2.05x AF3 8-bit, 1.71x AF3 16-bit at 261 (1.94x, 1.60x 7-len geomean)`: ported OPUS `fa6d67a1`/`5b41766c` `streamRows8_4x2K` + `streamRows16_4x2K` + `EF6` cubic `ex2h2Mid` + per-map `L2_PROMOTION_NONE` (`flash90_long` + `flash90_d32_tu` rebuilt in `58.3 s`!).
+Warm `--serve` ABBA vs X71 (`11p 5s`, idle CPU): **1400 `-1007.0 / -862.1 ms`**, **1200 `-446.7 / -753.6 ms`**, **1000 `-294.2 / -341.6 ms`**, **800 8b `-59.9 ms`** (`4x2` crushed 16b rolled 2Q by `-269 / -765 / -710 ms` at `1000/1200/1400` on our PCIe!). `EF=0` verified `diffs=0` bit-exact; `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0.
+Note for OPUS/H100A: cuBLASLt tile sweep on CUDA 12.8 H100 PCIe (`C=128`) found huge free wins: **BF16 `m=1200 tile=201` (`-103 ms`), `m=1312 tile=458` (`-127 ms`), `m=800 tile=421` (`-17 ms`), `m=1408 tile=201` (`-19 ms`)**; **FP8 `m=1200 tile=201` (`-25 ms`), `m=1312 tile=151` (`-18 ms`)** (keeping `StridedEx` for `C=384/448` where it beats Lt by `51–84 ms`).
+**Wave 27 next**: 16-bit `--profile` SOL breakdown at `200/600/1000/1400`, port `tricontract` PCIe tiles + `tc272bf`/`tc8_90` (`200/400`) + `medBias2Q`/`MED4D` (`600`), then attack 16-bit compute with **2:4 structured sparsity (`wgmma.sp` 1,513 TFLOPS pure 16-bit)** + dead-tile softmax skipping!
+
+

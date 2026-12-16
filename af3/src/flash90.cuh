@@ -299,6 +299,22 @@ inline void streamRows16(const Params& p, int sms) {
   if (s16Peaks) go(std::true_type{});
   else          go(std::false_type{});
 }
+inline CUtensorMapL2promotion l2pEnum(int v) {
+  return (v <= 0) ? CU_TENSOR_MAP_L2_PROMOTION_NONE
+       : (v == 1) ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B
+       : (v == 2) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B
+                  : CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
+}
+inline CUtensorMap map3L2p(CUtensorMapDataType t, const void* ptr, std::array<uint64_t, 3> dims,
+                           std::array<uint64_t, 2> strides, std::array<uint32_t, 3> box,
+                           CUtensorMapSwizzle sw, CUtensorMapL2promotion l2p) {
+  CUtensorMap m;
+  const cuuint32_t es[3] = { 1, 1, 1 };
+  CUresult r = tc5a::encoder()(&m, t, 3, const_cast<void*>(ptr), dims.data(), strides.data(), box.data(), es,
+                               CU_TENSOR_MAP_INTERLEAVE_NONE, sw, l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "flash90 map3L2p failed (%d)\n", (int)r); lfExit(1); }
+  return m;
+}
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
           size_t ors, size_t ops, size_t irs = 0, size_t ips = 0) {
@@ -324,10 +340,13 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     Params p;
     const std::array<uint64_t, 3> dims = { (uint64_t)4 * W, (uint64_t)n, r };
     const std::array<uint64_t, 2> strides = { (uint64_t)posS * 2, (uint64_t)rowS * 2 };
+    static const int flQL2pEnv = getenv("AF3_FL_Q_L2P") ? atoi(getenv("AF3_FL_Q_L2P")) : -1;
+    static const int flBL2pEnv = getenv("AF3_FL_B_L2P") ? atoi(getenv("AF3_FL_B_L2P")) : -1;
     p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, dims, strides, { (uint32_t)D, 64, 1 }, D == 64 ? CU_TENSOR_MAP_SWIZZLE_128B : D == 32 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
     p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-    p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
-                      { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                   { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B,
+                   l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv : (n > 1024 ? 0 : 3)));
     p.out = out + at * ors; p.qBias = qBias; p.outRowStride = ors; p.outPosStride = ops;
     p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = 1.f;
     p.noGate = false;
@@ -404,22 +423,27 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             continue;
           }
 #if defined(LF_AF3_MAIN_TU) || defined(LF_FLASH90_TU)
-          // OPUS f2c31a65 / fdfea515: rolled 0-spill 2Q for even qt1, ROW_HEADS (n<=1280), L2_64B when !ROW_HEADS, NST=4(QQ)/3(1Q).
+          // OPUS f2c31a65 / fdfea515 / fa6d67a1: 4x2 SS-WGMMA (AF3_FL_S16_4X2) vs rolled 0-spill 2Q, ROW_HEADS (n<=1280), L2_64B/NONE.
           static const int s16QqEnv = getenv("AF3_FL_S16_QQ") ? atoi(getenv("AF3_FL_S16_QQ")) : 1;
+          static const int s16_4x2Env = getenv("AF3_FL_S16_4X2") ? atoi(getenv("AF3_FL_S16_4X2")) : 1;
           static const int s16RhEnv = getenv("AF3_FL_S16_RH") ? atoi(getenv("AF3_FL_S16_RH")) : -1;
           static const int s16L2Env = getenv("AF3_FL_S16_L2P") ? atoi(getenv("AF3_FL_S16_L2P")) : -1;
           static const int s16NstEnv = getenv("AF3_FL_S16_NST") ? atoi(getenv("AF3_FL_S16_NST")) : 0;
-          const bool useQq = (s16QqEnv != 0) && qt1 >= 16 && ((qt1 & 1) == 0);
+          const bool use4x2 = (s16_4x2Env != 0) && qt1 >= 4;
+          const bool useQq = !use4x2 && (s16QqEnv != 0) && qt1 >= 16 && ((qt1 & 1) == 0);
           const bool rowHeads = (s16RhEnv >= 0) ? (s16RhEnv != 0) : (n <= 1280);
           const int nst = (s16NstEnv == 3 || s16NstEnv == 4) ? s16NstEnv : (useQq ? 4 : 3);
-          const CUtensorMapL2promotion l2p = (s16L2Env == 64 || (s16L2Env < 0 && !rowHeads))
-              ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B : CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
-          if (useQq) p.items = qtp * rg2 * heads;
-          const cuuint32_t rr4 = useQq ? 2u : 4u;
+          const CUtensorMapL2promotion l2p = l2pEnum(s16L2Env >= 0 ? s16L2Env : (rowHeads ? 3 : 1));
+          const CUtensorMapL2promotion qL2pS16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (rowHeads ? 3 : 0));
+          if (use4x2) p.items = qtp * rg4 * heads;
+          else if (useQq) p.items = qtp * rg2 * heads;
+          const cuuint32_t rr4 = (use4x2 || !useQq) ? 4u : 2u;
           kv4(p.mk8, BK, rr4, l2p);
-          p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
-                             dims, strides, {32, 64, rr4}, CU_TENSOR_MAP_SWIZZLE_NONE);
-          launchStreamRows16TU(p, sms, last, useQq, rowHeads, nst, STREAM, usePdl3);
+          p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+                          dims, strides, {32, 64, rr4},
+                          use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
+          if (use4x2) launchStreamRows16_4x2TU(p, sms, last, rowHeads, STREAM, usePdl3);
+          else launchStreamRows16TU(p, sms, last, useQq, rowHeads, nst, STREAM, usePdl3);
 #else
           kv4(p.mk8, BK, 4);
           p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
@@ -484,6 +508,27 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 continue;
               }
             }
+#if defined(LF_AF3_MAIN_TU) || defined(LF_FLASH90_TU)
+            // OPUS 5b41766c: 8-bit R=4 x TQ=2 (5.0 KiB/unit, NST=4, single k32 SS-WGMMA) for n = 769..1400.
+            static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
+            static const int  s8RhEnv   = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;
+            static const int  s8L2pEnv  = getenv("AF3_FL_S8_4X2_L2P") ? atoi(getenv("AF3_FL_S8_4X2_L2P")) : -1;
+            if (s8_4x2Env && sms >= 114 && heads == 4 && n >= 769 && n <= 1400 && qt1 >= 4) {
+              const int last = (n - 1) % BK + 1;
+              const bool useRh8 = (s8RhEnv >= 0) ? (s8RhEnv != 0) : (n <= 1280);
+              const auto kvL2 = l2pEnum(s8L2pEnv >= 0 ? s8L2pEnv : (useRh8 ? 3 : 1));
+              const auto qL2  = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (useRh8 ? 3 : 0));
+              const auto bL2  = l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv : (n > 1024 ? 0 : 3));
+              p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, kvL2);
+              p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
+              p.mq  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims,  strides,  { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, kvL2);
+              p.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                              { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
+              p.items = qtp * rg4 * heads;
+              launchStreamRows8_4x2TU(p, sms, last, useRh8, STREAM, usePdl3);
+              continue;
+            }
+#endif
             // Resident bias past 512 tokens to 832 (GH200 a46c225 / H100A 72d8ae5; AF3_FL_RBL=0 off)
             static const bool rbLong = !(getenv("AF3_FL_RBL") && !atoi(getenv("AF3_FL_RBL")));
             if (rb && rbLong && n > 512 && n <= 13 * BK) {

@@ -158,6 +158,41 @@ FL90_DEVI void mmaS(uint32_t (&d)[16], const uint32_t* a, uint64_t b) {
                  "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+// SS (shared-A, shared-B) variants for streamRows16_4x2K & streamRows8_4x2K (OPUS fa6d67a1 / 5b41766c)
+FL90_DEVI void mmaS_SS(uint32_t* d, uint64_t a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n64k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, %16, %17, 1, 1, 1, 0, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]),
+                 "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]) : "l"(a), "l"(b));
+}
+FL90_DEVI void mmaS48_SS(uint32_t* d, uint64_t a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n48k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, %12, %13, 1, 1, 1, 0, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]) : "l"(a), "l"(b));
+}
+FL90_DEVI void mmaSHalf_SS(uint32_t* d, uint64_t a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n32k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, %8, %9, 1, 1, 1, 0, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]) : "l"(a), "l"(b));
+}
+FL90_DEVI void mmaSTail_SS(uint32_t* d, uint64_t a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n16k16.f16.f16.f16 {%0,%1,%2,%3}, %4, %5, 1, 1, 1, 0, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]) : "l"(a), "l"(b));
+}
+FL90_DEVI void mmaS8_SS(uint32_t* d, uint64_t a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, %16, %17, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]),
+                 "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]) : "l"(a), "l"(b));
+}
+FL90_DEVI void mmaS8_48_SS(uint32_t* d, uint64_t a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n48k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, %12, %13, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]) : "l"(a), "l"(b));
+}
+FL90_DEVI void mmaS8Half_SS(uint32_t* d, uint64_t a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n32k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7}, %8, %9, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]) : "l"(a), "l"(b));
+}
+FL90_DEVI void mmaS8Tail_SS(uint32_t* d, uint64_t a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n16k32.f16.e4m3.e4m3 {%0,%1,%2,%3}, %4, %5, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]) : "l"(a), "l"(b));
+}
 // O[64 x 32, f32] += P[64 x 16 f16, registers] V[16 x 32 f16, N-major: the transposed B]
 FL90_DEVI void mmaO(float (&d)[16], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 1, 1, 1, 1;\n"
@@ -240,15 +275,41 @@ FL90_DEVI uint32_t ex2h2Fast(uint32_t x) {
   p = __hfma2(f, p, __float2half2_rn(1.0f));
   return asU32(p) + e - 0x3C003C00u;
 }
-template <int EXP_FMA, int J>
+// OPUS 5b41766c EXP_FMA = 5/6: NO peak shift (12 SFU lanes bit-exact to EXP_FMA=0); cubic f16 poly with 2^-7 hardware subnormal rounding.
+FL90_DEVI uint32_t ex2h2Mid(uint32_t x) {
+  const __half2 hx = __hmax2(asH2(x), __float2half2_rn(-22.0f));
+  const __half2 magic = __float2half2_rn(1046.0f);
+  const __half2 z = __hadd2(hx, magic);
+  const __half2 n = __hsub2(z, magic);
+  const __half2 f = __hsub2(hx, n);
+  __half2 p = __hfma2(f, __float2half2_rn(0.055023193359375f), __float2half2_rn(0.2423095703125f));
+  p = __hfma2(f, p, __float2half2_rn(0.693359375f));
+  p = __hfma2(f, p, __float2half2_rn(1.0f));
+  return asU32(__hmul2(asH2(asU32(p) + (asU32(z) << 10) - 0x3D903C00u), __float2half2_rn(0.0078125f)));
+}
+template <int EXP_FMA, int KK, int J>
 FL90_DEVI constexpr bool useExpFma() {
   if constexpr (EXP_FMA == 0) return false;
+  if constexpr (EXP_FMA == 6) return J == ((KK & 1) ? 2 : 1);
   return J == 3;
 }
-template <int EXP_FMA, int J>
+template <int EXP_FMA, int KK, int J>
 FL90_DEVI uint32_t evalExpH2(uint32_t d) {
-  if constexpr (!useExpFma<EXP_FMA, J>()) return ex2h2(d);
+  if constexpr (!useExpFma<EXP_FMA, KK, J>()) return ex2h2(d);
   else if constexpr (EXP_FMA == 1) return ex2h2Fma(d);
+  else if constexpr (EXP_FMA == 5 || EXP_FMA == 6) return ex2h2Mid(d);
+  else return ex2h2Fast(d);
+}
+template <int EXP_FMA, int J>
+FL90_DEVI uint32_t evalExpH2K(uint32_t d, int kk) {
+  if constexpr (EXP_FMA == 0) return ex2h2(d);
+  else if constexpr (EXP_FMA == 6) {
+    if constexpr (J == 1) return (kk & 1) ? ex2h2(d) : ex2h2Mid(d);
+    else if constexpr (J == 2) return (kk & 1) ? ex2h2Mid(d) : ex2h2(d);
+    else return ex2h2(d);
+  } else if constexpr (J != 3) return ex2h2(d);
+  else if constexpr (EXP_FMA == 1) return ex2h2Fma(d);
+  else if constexpr (EXP_FMA == 5) return ex2h2Mid(d);
   else return ex2h2Fast(d);
 }
 // H100A 87f3d05: one warp computes 16 rows of P [V | 1] for the 1..16-live-query ninth tile, keeping mmaOL FP32 order.
@@ -1156,7 +1217,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
       if constexpr (PEAKS) {
-        constexpr bool shift6 = (EXP_FMA >= 2);
+        constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
         // H100A 22143724: vote on x0/x1 against threshold halves BEFORE packing both rows into one half2.
         if (t == 0 || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
           __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
@@ -1238,10 +1299,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
           const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
           const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-          S[4 * kk + 0] = evalExpH2<EXP_FMA, 0>(d0);
-          S[4 * kk + 2] = evalExpH2<EXP_FMA, 2>(d2);
-          S[4 * kk + 1] = evalExpH2<EXP_FMA, 1>(d1);
-          S[4 * kk + 3] = evalExpH2<EXP_FMA, 3>(d3);
+          S[4 * kk + 0] = evalExpH2K<EXP_FMA, 0>(d0, kk);
+          S[4 * kk + 2] = evalExpH2K<EXP_FMA, 2>(d2, kk);
+          S[4 * kk + 1] = evalExpH2K<EXP_FMA, 1>(d1, kk);
+          S[4 * kk + 3] = evalExpH2K<EXP_FMA, 3>(d3, kk);
           asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
           wgFence();
           issueOL(kk);

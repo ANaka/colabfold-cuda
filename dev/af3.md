@@ -4154,3 +4154,19 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **AF3 1400** (pre-split): `17202.6 -> 16791.6 ms` (**`-411.0 ms`**, `tr -390.4`) | `20275.1 -> 19668.0 ms` (**`-607.1 ms`**, `tr -587.2`)
   - **Mol-1 261**: `1718.0 -> 1718.7 ms` (`+0.7 ms`, `1.68x`) | `2219.1 -> 2216.6 ms` (`-2.5 ms`, `1.38x`)
 
+
+### Commit X72 (`neon-opt-h100`): `streamRows8_4x2K` + `streamRows16_4x2K` SS-WGMMA long attention + `EF6` cubic `ex2h2Mid` + per-map `L2_PROMOTION_NONE`
+- **Changes (`0` baseline edits, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `EF=0` bit-exact `diffs=0` at `800/1200` 8b & 16b, `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520/C7514/C7515`)**:
+  - `af3/src/flash90_long.cu` + `af3/src/flash90_kern.cuh` + `af3/src/flash90_long.h` + `af3/src/flash90.cuh`: Ported OPUS `fa6d67a1`/`5b41766c` `streamRows8_4x2K` (`n=769..1400`, `R=4 × TQ=2`, 5.0 KiB/unit, `NST=4`, `QSLOTS=2`, 198,752 B SMEM, single `k32` SS-WGMMA, `REG:96 STACK:0`) and `streamRows16_4x2K` (`n=641..704 & 769..1400`, 6.0 KiB/unit, `NST=3`, 215,120 B SMEM, `SS-WGMMA`), plus `EF6` 25% alternating-quadrant cubic `ex2h2Mid` offload (`AF3_FL_S8_EF=6` / `AF3_FL_S16_EF=6`, `=0` restores exact hardware `MUFU.EX2`) and per-map `L2_PROMOTION_NONE` on `p.mb` (`n>1024`) and `p.mq8` (`!ROW_HEADS`).
+  - Rebuilt ONLY 2 satellite TUs (`flash90_long` + `flash90_d32_tu`) + `0.6s` link in **`58.3 s`**.
+- **Warm `--serve` ABBA vs X71 (`11p 5s`, idle CPU, `single_srv=True`)**:
+  - **AF3 800**: `4869.7 -> 4809.8 ms` (**`-59.9 ms`**) | `5849.6 -> 5849.7 ms` (`+0.1 ms`)
+  - **AF3 1000**: `7760.8 -> 7466.6 ms` (**`-294.2 ms`**) | `9332.8 -> 8991.2 ms` (**`-341.6 ms`**, `4x2` beats rolled 2Q by `-269.0 ms`)
+  - **AF3 1200**: `12202.4 -> 11755.7 ms` (**`-446.7 ms`**) | `14575.3 -> 13821.7 ms` (**`-753.6 ms`**, `4x2` beats rolled 2Q by `-765.4 ms`)
+  - **AF3 1400**: `16913.2 -> 15906.2 ms` (**`-1007.0 ms`**) | `19898.6 -> 19036.5 ms` (**`-862.1 ms`**, `4x2` beats rolled 2Q by `-710.3 ms`)
+- **7-Length (`200..1400`) + `261` Sweep vs `main` (`1063c963`, warm `--serve`, `11p 5s`)**:
+  - **261**: `651.6 ms` (**`2.05x`** 8-bit) | `779.8 ms` (**`1.71x`** 16-bit)
+  - **7-len (`200/400/600/800/1000/1200/1400`) 8-bit**: `482.2 / 1339.7 / 2836.4 / 4804.8 / 7437.6 / 11738.1 / 15871.8 ms` -> **`1.944x`** geomean (up from `1.876x`)
+  - **7-len (`200/400/600/800/1000/1200/1400`) 16-bit**: `604.5 / 1633.6 / 3459.9 / 5869.2 / 8982.6 / 13829.1 / 19015.5 ms` -> **`1.602x`** geomean (up from `1.565x`)
+
+
