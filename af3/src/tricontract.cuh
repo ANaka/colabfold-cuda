@@ -121,9 +121,16 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     pl.ld = fp8Out ? layout(ct, m, n, ldc, sC) : pl.lc;
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+    // (claude) ...and the 8-bit triangle contraction at np 1200 (bench7's 1200 tokens): tile 29 rather than the heuristic's
+    // first (342). GH200 8b, 3 alternating rounds: trunk -138 ms, total -142 ms, the same bytes. The other bench widths
+    // (608, 800, 1024, 1408) keep the first, which was the fastest of 8 there. AF3_TC8_LT_TILE=0: the first, as before
+    static const int tile8Env = getenv("AF3_TC8_LT_TILE") ? atoi(getenv("AF3_TC8_LT_TILE")) : -1;
+    // (only the measured call: AF3's full-plane contraction - 128 channels, square planes np apart, nothing sharded or wide)
+    const bool contr8 = batch == 128 && m == n && n == k && lda == m && ldb == m && ldc == m && sA == (long long)m * m &&
+                        sB == sA && sC == sA && ct == CUDA_R_16BF;
     const int wantTile = (diffLtOn() && batch == 1 && ct == CUDA_R_16F && m == 768 && n > 1536 && (k == 768 || k == 1536))
                              ? (k == 768 ? 456 : 20)
-                             : 0;
+                             : contr8 ? (tile8Env >= 0 ? tile8Env : m == 1200 ? 29 : 0) : 0;
     for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {      // (no workspace where one suffices: a CUDA graph captures it as it is)
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
       if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
@@ -133,6 +140,8 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
             if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > ws) continue;
             int tile = 0; size_t sz = 0;
             if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS && tile == wantTile) {
+              uint32_t splitk = 1;      // (a split-K candidate is passed over for the contraction's preference)
+              if (contr8 && (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS || splitk > 1)) continue;
               pick = i; break;
             }
           }
@@ -220,17 +229,33 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
     size_t ws = 0;     // no workspace: captured in the trunk's CUDA graph as it is
     CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-    cublasLtMatmulHeuristicResult_t res[8]; int got = 0;
+    // (claude) a measured tile per plane width: the heuristic's own candidate with that tile id where it offers one in its first
+    // 16, not its first. GH200 16b, 3-5 alternating rounds each, trunk: np 400 tile 333 (first 266) -2.2 ms; np 608 tile 30
+    // (first 248) -13.4 ms; np 1008 tile 197 (first 500) -28.5 ms; np 1200 tile 201 (first 244) -49 ms. The
+    // same bytes in every case (the candidates differ only in tile, none splits K). 800 and 1408 keep the first (no candidate
+    // won). AF3_TC16_LT_TILE=0: the first of 8 everywhere, as before; =k: prefer tile id k. Without a preference the request
+    // and the fallback are the old 8, so no other width can change its plan
+    static const int tileEnv = getenv("AF3_TC16_LT_TILE") ? atoi(getenv("AF3_TC16_LT_TILE")) : -1;
+    // (only np 608 - bench7's 600 tokens: GH200 also took 333 at 400, 197 at 1008 and 201 at 1200, but on the H100 SXM those
+    // were flat / +15 / +52 ms - a cuBLAS tile is a property of the card, measure it on the one that is scored)
+    const int wantTile = tileEnv >= 0 ? tileEnv : np == 608 ? 30 : 0;
+    cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     // (no heuristic for the shape - NOT_SUPPORTED - is a plan that falls back, not an error; a split-K pick is passed over)
-    const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, 8, res, &got);
+    const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, wantTile ? 16 : 8, res, &got);
     CB(cublasLtMatmulPreferenceDestroy(pref));
     if (hs == CUBLAS_STATUS_NOT_SUPPORTED) got = 0; else CB(hs);
-    for (int i = 0; i < got && !pl.ok; ++i) {
-      if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
-      uint32_t splitk = 0; size_t sz = 0;
-      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
-          splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
-    }
+    for (int pass = wantTile ? 0 : 1; pass < 2 && !pl.ok; ++pass)
+      for (int i = 0; i < (pass == 0 ? got : std::min(got, 8)) && !pl.ok; ++i) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+        uint32_t splitk = 0; size_t sz = 0;
+        if (pass == 0) {
+          uint32_t tile = 0;
+          if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) != CUBLAS_STATUS_SUCCESS ||
+              tile != (uint32_t)wantTile) continue;
+        }
+        if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
+            splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
+      }
     it = plans.emplace(std::make_tuple(np, cs, C), pl).first;
   }
   if (!it->second.ok) return false;

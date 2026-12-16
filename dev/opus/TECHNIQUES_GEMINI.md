@@ -980,3 +980,25 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 - **4. Short-Length Contractions (`tc8_90.cuh`):**
   - `tc16::contractRK<KT=4>` (`192 < ne <= 256`) skipped the empty column-256 k-tile and turned on f16 planes + in-place product at `200` 16-bit (`-4.74 ms`, `TRI_HALF=0` control `57/57` byte-exact).
   - `tc8::contract544NK<NK128=3, IPC=3>` replaced cuBLAS at `400` 8-bit (`-9.68 ms` on SXM), carefully guarded on live column width (`<= 408` / trimmed `L <= 400`) and `bn = (envN || at400) ? 136 : 192`.
+
+
+### Commit 89 Insights — 8-bit `streamRows8_4x2K`, Cubic `ex2h2Mid` 25% Roofline Apex, `CL8` Launch/Sync Overhead, Card-Specific cuBLASLt Tiles, and `/tmp` Persistent Input Staging
+- **1. 8-bit `streamRows8_4x2K` (`5.0 KiB/unit`, `-37.5%` TMA bytes, 100% Byte-Exact under `EF=0`):**
+  - Porting the `R=4, TQ=2` SS-WGMMA architecture to 8-bit (`E4M3` Q/K, `FP16` V/Bias, `NST=4, QSLOTS=2`, `198,752 B` SMEM) is even cleaner than 16-bit: zero in-place Q scaling, zero sync/proxy fence after `qFull`, and ONE `m64n{64,48,32,16}k32.f16.e4m3.e4m3` SS-WGMMA per query tile (`REG:96 STACK:0 LOCAL:0`, `0 R2UR`, `0 C7511`, `3 wait1`).
+  - Matches 16-bit's exact L2 physics: `useRh8 = (n <= 1280)`, `kvL2 = useRh8 ? 256B : 64B`, `qL2 = useRh8 ? 256B : NONE`, `bL2 = (n > 1024) ? NONE : 256B`.
+  - Delivered `-79.5 / -235.1 / -111.2 / -478.5 ms` byte-exact across `800 / 1000 / 1200 / 1400` on SXM.
+  - **Branchless 1-call beats 2-call `*TailK` everywhere:** A dedicated `streamRows{16,8}_4x1TailK` singleton tail launch paid an extra launch/drain barrier + `10 KiB/unit` + partial last wave (`8`/`12` of `132` SMs), losing `+41/+99 ms` (16-bit) and `+21/+68 ms` (8-bit) at `800/1200` vs branchless `q1 = (q0 + BQ < n) ? (q0 + BQ) : q0`.
+- **2. Cubic `ex2h2Mid` SFU/FMA Roofline Apex (`25%` = Exact Optimum):**
+  - Sweeping `0 / 25 / 50 / 75 / 100%` cubic `ex2h2Mid` score-lane offload on `L=1400` (`REG:96 STACK:0` across all 88 variants):
+    - 16-bit: `12604.5 -> 12359.4 (-245.1) -> 12575.2 (-29.3) -> 12984.5 (+380.0) -> 13483.7 (+879.2 ms)`.
+    - 8-bit: `10922.2 -> 10662.8 (-259.4) -> 10768.8 (-153.4) -> 11264.4 (+342.2) -> 11765.9 (+843.7 ms)`.
+  - At `25%` (`EF6`, alternating off-diagonal quadrants), hardware `MUFU.EX2` (4 lanes/clk/sub-partition) and the 10-op cubic FMA sequence balance cleanly; at `>= 50%`, the shared FMA issue pipe saturates and regresses.
+  - `ex2h2Mid` (`0.225 ULP` mean |err|, `+0.03` signed mean) is closer to exact than hardware `MUFU.EX2` (`-0.48` mean because SFU truncates); `dev/seedspread.py` at `1400` 16-bit passed vs `main` with `p = 0.929` (control `EF0` `p = 0.940`).
+- **3. Why `ctln90::f16N96Cl8LnK<5>` Lost `+5.15 us/call` (`+49.5 ms` at `200`, `+116 ms` at `400`, `+99 ms` at `600`):**
+  - Even at `REG:128 STACK:0`, `30` active `1x8` clusters (`103 KiB <= 112 KiB`, single wave at `L=200`), and 2-rank-per-lane DSMEM reduction (4x fewer DSMEM reads), `__cluster_dims__(1,8,1)` launch overhead + two `clusterSync()` barriers + losing PDL overlap with `gatedAddAdaLn` added `+5.15 us/call` vs unfused `f16ZeroY1WgN96K<8>` + PDL-overlapped `gatedAddAdaLnBundledK` (whose unhidden cost is only `~3-4 us/call`).
+  - Lesson: never fuse a PDL-overlapped `3-4 us` epilogue into a `10 us` GEMM using a `CL8` cluster with `2x clusterSync`.
+- **4. Card-Specific cuBLASLt Tile Selection & Dense FP16 Roofline Check:**
+  - Identical `cublasLtMatmulAlgoGetHeuristic` candidate lists perform differently on H100 SXM (HBM3) vs GH200 (HBM3e): 16-bit `np=608 -> tile 30` (`-12.0 ms`) and 8-bit `m=1200 -> tile 29` (`-247.2 ms`, `57/57` byte-exact) won strongly on SXM, while GH200's 16-bit `1008`/`1200` picks (`197`/`201`) regressed `+15/+52 ms` on SXM. Always benchmark cuBLASLt tile overrides on the target SKU.
+  - Dense H100 peak is `989.4 TFLOPS` for FP16->FP16, FP16->FP32, and BF16->FP32 alike (`1,978.9` is 2:4 sparse), and at `1400` under power cap (~1650 MHz -> ~824 TFLOPS), `nvjet_sm90_tst` already hits `758 TFLOPS` (`92%` of clocked dense peak), while `tin90`/`goutTrans90`/`toutGin90` are HBM-bound (`AF3_TIN_HACC=1` confirmed flat/+17 ms).
+- **5. Host `systemd-logind` `RemoveIPC=yes` & Persistent `/tmp/bench7_in` Staging:**
+  - When `user@1000.service` closes an SSH session (`Linger=no`, `RemoveIPC=yes`), `/dev/shm` is wiped mid-batch, causing `--batch` to either wait forever on deleted `model.idx` (`--wait-input=0`) or lose `template.pdb` (emitting all-carbon element columns). Pre-staging the featurised `model.idx` directories under `/tmp/bench7_in/*` and invoking `cf-af3 dir0,dir1,dir2 --bundle=... --family=af3 --fast --out=...` runs the identical `foldMain` code path, verified `38/38` byte-exact vs `--batch` at `L=1400`, with zero `/dev/shm` vulnerability.
