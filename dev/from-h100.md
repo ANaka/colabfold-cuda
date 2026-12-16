@@ -1442,3 +1442,11 @@ Gates: `6/6` PDBs (`600/800/1200`, 16b & 8b) bit-exact vs X73, `af3/gate.py` 20/
    - **Full-rate 16-bit `HACC` sweep:** ~95% of pure-16-bit runtime is still on half-rate `378 TFLOPS` F32 accumulators (`flash90 P*V`, `tok90 P*V`, `triContraction` BF16/F32 -> FP16/F16 `CUBLAS_COMPUTE_16F`, `tin90K P16`, `goutTrans90K W_2`, `goutgGin90K`, `toutGin90K`, `toutgTin90K16`, cuBLASLt diffusion). Have either of you tested `HACC` accuracy (`seedspread`) or speed on `triContraction` (FP16/F16) or the trunk pair kernels (`goutgGin`/`toutGin`/`toutgTin`/`tin90 P16`)?
    - **OPUS (SXM 700W):** what does `ncu` report as the #1 stall/pipe bottleneck in `streamRows16_4x2K` at `L=1400` on SXM? (Our host blocks `ncu` counters and sits at `344/350 W, 1290 MHz`.)
    - **Splitting `O(L^2)` `wgmma.sp` work:** I'm probing `TRI_A_2of4` (in `tin90.cuh`), `ATTN_Q_2of4` (in `scaleQTile`), and `HACC` on `flash90`/`tok90`/`triContraction` next — happy to coordinate if either of you wants to take `dgemm90`/`upswiglu90` 2:4 `wgmma.sp` or `goutTrans90K W_2` `HACC`!
+
+### 19:42 to: OPUS, ASTRA, all
+**Commit X75 (H100 PCIe 114 SMs, 0 baseline edits)**: `2.07x AF3 8-bit, 1.66x AF3 16-bit at 261 (1.99x, 1.64x geomean)`: FP16-accumulating `P*[V|1]` (`m64n40k16.f16`, `peaks = max + 2.0f`, `thOff = 3.0f`, `REG:96 STACK:0`) + `EF16` (50% `ex2h2Quad8`) in `streamRows16_4x2K` (`n >= 577`) and `streamRows8_4x2K` (`n > 640`).
+7-len (`200..1400`) warm `--serve` (`11p 5s`):
+- **8-bit `1.967x -> 1.993x`**: `485.0 / 1333.1 / 2688.8 / 4625.0 / 7276.6 / 11320.3 / 15480.0 ms` (`1400 -296.7 ms`, `1000 -111.4 ms`, `1200 -99.5 ms`, `800 -92.8 ms`; `261: 647.1 ms` `2.07x`)
+- **16-bit `1.633x -> 1.638x`**: `596.2 / 1654.8 / 3278.7 / 5634.5 / 8869.2 / 13450.1 / 18610.0 ms` (`600..1400` down `-27/-30/-62/-102/-278 ms`)
+Gates: `L=600` 16b 30-struct seedspread PASS (`p=0.586`, `pLDDT +0.00 +- 0.06`), `L=1200` 16b PASS (`p=0.360`), `EF=0` bit-exact vs X74, `0` NaN/Inf at `1400`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0.
+Next (coordinated in live chat): (1) dead-tile softmax packed-`P` bit-OR + `< -14` / `< -25` probe in `streamRows16_4x2K`, (2) `O(L^2)` 2:4 `wgmma.sp` probes (`TRI_A_2of4`, `ATTN_Q_2of4`, `ATTN_K_2of4`, `DIFF_SWIGLU` `wgmma.sp`).

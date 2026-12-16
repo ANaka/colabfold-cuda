@@ -25,6 +25,20 @@ static __device__ __forceinline__ void ldsm4x(uint32_t (&d)[4], uint32_t a) {
 
 namespace fl90 {
 
+template <bool H> struct PvAcc { float o[16]; float l[4]; };
+template <> struct PvAcc<true> { uint32_t o[8]; uint32_t l[2]; };
+
+#if LF_FL90
+// Full-rate (756 TFLOPS) FP16-accumulating P * [V | 1] WGMMA (m64n40k16.f16.f16.f16).
+FL90_DEVI void mmaOL_H(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n40k16.f16.f16.f16 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9}, {%10,%11,%12,%13}, %14, 1, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+                 "+r"(l[0]), "+r"(l[1])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+#endif
+
 template <class K>
 static void setSmemOnce(K kernel, bool& ready, size_t bytes) {
   if (!ready) {
@@ -88,8 +102,8 @@ void launchStreamRows16TU(const Params& p, int sms, int last, bool useQq, bool r
   }
 }
 
-// OPUS fa6d67a1 / 5b41766c / 85fa174e: 16-bit R=4 rows x TQ=2 query tiles (6 KiB/unit, SS-WGMMA, ODD_SOLO, REG:96 STACK:0).
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false>
+// OPUS fa6d67a1 / 5b41766c / 85fa174e: 16-bit R=4 rows x TQ=2 query tiles (6 KiB/unit, SS-WGMMA, ODD_SOLO, HACC_PV).
+template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool HACC_PV = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 2;
@@ -232,9 +246,19 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
       }
     };
-    auto writeOut = [&](int qOff, const float (&o)[16], const float (&l)[4]) {
+    using Acc = PvAcc<HACC_PV>;
+    auto fenceAcc = [&](Acc& a) {
+      if constexpr (HACC_PV) { fenceR(a.o); fenceR(a.l); } else { fenceF(a.o); fenceF(a.l); }
+    };
+    auto writeOut = [&](int qOff, const Acc& a) {
       const bool live = row0 + wg < p.rows;
-      const float inv0 = 1.f / l[0], inv1 = 1.f / l[2];
+      float inv0, inv1;
+      if constexpr (HACC_PV) {
+        inv0 = 1.f / __low2float(asH2(a.l[0]));
+        inv1 = 1.f / __low2float(asH2(a.l[1]));
+      } else {
+        inv0 = 1.f / a.l[0]; inv1 = 1.f / a.l[2];
+      }
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const float inv = side ? inv1 : inv0;
@@ -242,8 +266,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         uint32_t r[4];
 #pragma unroll
         for (int et = 0; et < 4; ++et) {
-          const int pos = 4 * et + 2 * side;
-          r[et] = asU32(__floats2half2_rn(o[pos] * inv, o[pos + 1] * inv));
+          if constexpr (HACC_PV) {
+            const float2 f = __half22float2(asH2(a.o[2 * et + side]));
+            r[et] = asU32(__floats2half2_rn(f.x * inv, f.y * inv));
+          } else {
+            const int pos = 4 * et + 2 * side;
+            r[et] = asU32(__floats2half2_rn(a.o[pos] * inv, a.o[pos + 1] * inv));
+          }
         }
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
         const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
@@ -266,7 +295,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
         const uint64_t qd0_0 = desc64(q0Addr), qd0_1 = desc64(q0Addr + 32u);
-        float os[16] = {}, ls[4] = {};
+        Acc as{};
         __half2 ps = __float2half2_rn(-65504.f), ts = __float2half2_rn(-65504.f);
         uint32_t c0[16], c1[16];
         auto loadQK0 = [&](int t, int s, uint32_t ph, uint32_t (&S)[16], auto widthTag, auto lastTag) {
@@ -313,23 +342,35 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
             __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
             both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
             both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-            if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
+            if constexpr (HACC_PV) both = __hadd2(both, __float2half2_rn(2.0f));
+            else if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
             both = __hmax2(both, ps);
             const float2 nf = __half22float2(both);
             if constexpr (!IS_FIRST) {
               const float2 of = __half22float2(ps);
               const float c0s = exp2f(of.x - nf.x), c1s = exp2f(of.y - nf.y);
+              if constexpr (HACC_PV) {
+                const __half2 c0h = __float2half2_rn(c0s), c1h = __float2half2_rn(c1s);
 #pragma unroll
-              for (int et = 0; et < 4; ++et) { os[4 * et] *= c0s; os[4 * et + 1] *= c0s; os[4 * et + 2] *= c1s; os[4 * et + 3] *= c1s; }
-              ls[0] *= c0s; ls[1] *= c0s; ls[2] *= c1s; ls[3] *= c1s;
+                for (int et = 0; et < 4; ++et) {
+                  as.o[2 * et + 0] = asU32(__hmul2(asH2(as.o[2 * et + 0]), c0h));
+                  as.o[2 * et + 1] = asU32(__hmul2(asH2(as.o[2 * et + 1]), c1h));
+                }
+                as.l[0] = asU32(__hmul2(asH2(as.l[0]), c0h));
+                as.l[1] = asU32(__hmul2(asH2(as.l[1]), c1h));
+              } else {
+#pragma unroll
+                for (int et = 0; et < 4; ++et) { as.o[4 * et] *= c0s; as.o[4 * et + 1] *= c0s; as.o[4 * et + 2] *= c1s; as.o[4 * et + 3] *= c1s; }
+                as.l[0] *= c0s; as.l[1] *= c0s; as.l[2] *= c1s; as.l[3] *= c1s;
+              }
             }
-            constexpr float thOff = shift6 ? 14.f : 8.f;
+            constexpr float thOff = HACC_PV ? 3.f : (shift6 ? 14.f : 8.f);
             ts = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
             ps = both;
           }
           const __half2 p0 = __low2half2(ps), p1 = __high2half2(ps);
           const uint32_t start = startBaseS + (uint32_t)s * startStepS;
-          fenceF(os); fenceF(ls);
+          fenceAcc(as);
           auto doKk = [&](auto kkTag) {
             constexpr int kk = decltype(kkTag)::value;
             const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
@@ -343,7 +384,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
             asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
             wgFence();
             const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
-            mmaOL(ls, os, S + 4 * kk, vd);
+            if constexpr (HACC_PV) mmaOL_H(as.l, as.o, S + 4 * kk, vd);
+            else                   mmaOL(as.l, as.o, S + 4 * kk, vd);
           };
           doKk(std::integral_constant<int, 0>{});
           if constexpr (N >= 32) doKk(std::integral_constant<int, 1>{});
@@ -366,7 +408,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
             if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
             loadQK0(t + 1, nxtS, nxtPh, c1, nxtW, nxtLast);
             asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-            fenceR(c0); fenceF(os); fenceF(ls);
+            fenceR(c0); fenceAcc(as);
             if (lane == 0) barArrive(empty + curS);
             wgWait0();
             fenceR(c1);
@@ -375,7 +417,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
             curS = nxtS; curPh = nxtPh;
           } else {
             wgWait0();
-            fenceR(c0); fenceF(os); fenceF(ls);
+            fenceR(c0); fenceAcc(as);
             if (lane == 0) barArrive(empty + curS);
           }
         };
@@ -388,7 +430,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         ++u;
         runSolo(tiles - 1, std::false_type{}, WL, std::false_type{}, WL, std::true_type{});
         ++u;
-        writeOut(q0, os, ls);
+        writeOut(q0, as);
         continue;
       }
     }
@@ -398,7 +440,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
     const uint64_t qd0_0 = desc64(q0Addr), qd0_1 = desc64(q0Addr + 32u);
     const uint64_t qd1_0 = desc64(q1Addr), qd1_1 = desc64(q1Addr + 32u);
-    float o0[16] = {}, l0[4] = {}, o1[16] = {}, l1[4] = {};
+    Acc a0{}, a1{};
     __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
     __half2 peaks1 = __float2half2_rn(-65504.f), thresh1 = __float2half2_rn(-65504.f);
     auto loadQK_Q = [&](int tq, int t, int s, uint32_t ph, uint32_t (&S)[16], auto widthTag, auto lastTag) {
@@ -437,7 +479,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       else { mmaS_SS(S, qa0, kd0); mmaS_SS(S, qa1, kd1); }
       wgCommit();
     };
-    auto softmaxPV = [&](int s, uint32_t (&S)[16], float (&o)[16], float (&l)[4],
+    auto softmaxPV = [&](int s, uint32_t (&S)[16], Acc& a,
                          __half2& peaks, __half2& threshold, auto firstTag, auto widthTag) {
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
@@ -449,23 +491,35 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
         both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
         both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-        if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
+        if constexpr (HACC_PV) both = __hadd2(both, __float2half2_rn(2.0f));
+            else if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
         both = __hmax2(both, peaks);
         const float2 nf = __half22float2(both);
         if constexpr (!IS_FIRST) {
           const float2 of = __half22float2(peaks);
           const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
+          if constexpr (HACC_PV) {
+            const __half2 c0h = __float2half2_rn(c0), c1h = __float2half2_rn(c1);
 #pragma unroll
-          for (int et = 0; et < 4; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
-          l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+            for (int et = 0; et < 4; ++et) {
+              a.o[2 * et + 0] = asU32(__hmul2(asH2(a.o[2 * et + 0]), c0h));
+              a.o[2 * et + 1] = asU32(__hmul2(asH2(a.o[2 * et + 1]), c1h));
+            }
+            a.l[0] = asU32(__hmul2(asH2(a.l[0]), c0h));
+            a.l[1] = asU32(__hmul2(asH2(a.l[1]), c1h));
+          } else {
+#pragma unroll
+            for (int et = 0; et < 4; ++et) { a.o[4 * et] *= c0; a.o[4 * et + 1] *= c0; a.o[4 * et + 2] *= c1; a.o[4 * et + 3] *= c1; }
+            a.l[0] *= c0; a.l[1] *= c0; a.l[2] *= c1; a.l[3] *= c1;
+          }
         }
-        constexpr float thOff = shift6 ? 14.f : 8.f;
+        constexpr float thOff = HACC_PV ? 3.f : (shift6 ? 14.f : 8.f);
         threshold = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
         peaks = both;
       }
       const __half2 p0 = __low2half2(peaks), p1 = __high2half2(peaks);
       const uint32_t start = startBaseS + (uint32_t)s * startStepS;
-      fenceF(o); fenceF(l);
+      fenceAcc(a);
       auto doKk = [&](auto kkTag) {
         constexpr int kk = decltype(kkTag)::value;
         const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
@@ -479,7 +533,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         wgFence();
         const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
-        mmaOL(l, o, S + 4 * kk, vd);
+        if constexpr (HACC_PV) mmaOL_H(a.l, a.o, S + 4 * kk, vd);
+        else                   mmaOL(a.l, a.o, S + 4 * kk, vd);
       };
       doKk(std::integral_constant<int, 0>{});
       if constexpr (N >= 32) doKk(std::integral_constant<int, 1>{});
@@ -494,27 +549,27 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     wgWait0();
     fenceR(carry);
     auto runStep = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) {
-      softmaxPV(curS, carry, o0, l0, peaks0, thresh0, firstTag, curW);
+      softmaxPV(curS, carry, a0, peaks0, thresh0, firstTag, curW);
       loadQK_Q(1, t, curS, curPh, next, curW, curLast);
       wgWait0();
-      fenceR(carry); fenceR(next); fenceF(o0); fenceF(l0);
+      fenceR(carry); fenceR(next); fenceAcc(a0);
       if constexpr (!decltype(hasNext)::value) {
         if (lane == 0) barArrive(qEmpty + qSlot);
       }
-      softmaxPV(curS, next, o1, l1, peaks1, thresh1, firstTag, curW);
+      softmaxPV(curS, next, a1, peaks1, thresh1, firstTag, curW);
       if constexpr (decltype(hasNext)::value) {
         int nxtS = curS + 1; uint32_t nxtPh = curPh;
         if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
         loadQK_Q(0, t + 1, nxtS, nxtPh, carry, nxtW, nxtLast);
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-        fenceR(next); fenceF(o1); fenceF(l1);
+        fenceR(next); fenceAcc(a1);
         if (lane == 0) barArrive(empty + curS);
         wgWait0();
         fenceR(carry);
         curS = nxtS; curPh = nxtPh;
       } else {
         wgWait0();
-        fenceR(next); fenceF(o1); fenceF(l1);
+        fenceR(next); fenceAcc(a1);
         if (lane == 0) barArrive(empty + curS);
       }
     };
@@ -527,29 +582,42 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     ++u;
     runStep(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
     ++u;
-    writeOut(q0,      o0, l0);
-    writeOut(q0 + BQ, o1, l1);
+    writeOut(q0,      a0);
+    writeOut(q0 + BQ, a1);
   }
 #endif
 }
 
 void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
                               cudaStream_t stream, bool usePdl) {
-  static const int s16Ef = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : 14;
+  static const int flHacc = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : 1;
+  static const int s16EfEnv = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : -1;
+  const int s16Ef = s16EfEnv >= 0 ? s16EfEnv : (flHacc ? 16 : 14);
   constexpr size_t SMEM = 215120;
-  auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
+  auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
-    constexpr bool RH = decltype(rhTag)::value, SOLO = decltype(soloTag)::value;
-    auto kernel = streamRows16_4x2K<L, RH, EF, SOLO>;
+    constexpr bool RH = decltype(rhTag)::value, SOLO = decltype(soloTag)::value, HA = decltype(haccTag)::value;
+    auto kernel = streamRows16_4x2K<L, RH, EF, SOLO, HA>;
     static thread_local bool ready = false;
     setSmemOnce(kernel, ready, SMEM);
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
   };
+  auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
+    constexpr int EF = decltype(efTag)::value;
+    if constexpr (EF == 16) {
+      go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+    } else if constexpr (EF == 14) {
+      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+      else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
+    } else {
+      go(lastTag, rhTag, efTag, soloTag, std::false_type{});
+    }
+  };
   auto goEf = [&](auto lastTag, auto rhTag, auto soloTag) {
-    if (s16Ef == 16) go(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
-    else if (s16Ef == 14) go(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag);
-    else if (s16Ef == 6)  go(lastTag, rhTag, std::integral_constant<int, 6>{}, soloTag);
-    else                  go(lastTag, rhTag, std::integral_constant<int, 0>{}, soloTag);
+    if (s16Ef == 16)      goHa(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
+    else if (s16Ef == 14) goHa(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag);
+    else if (s16Ef == 6)  goHa(lastTag, rhTag, std::integral_constant<int, 6>{}, soloTag);
+    else                  goHa(lastTag, rhTag, std::integral_constant<int, 0>{}, soloTag);
   };
   auto goRh = [&](auto lastTag, auto soloTag) {
     if (rowHeads) goEf(lastTag, std::true_type{}, soloTag);
@@ -565,8 +633,8 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
   else                 goSolo(std::integral_constant<int, BK>{});
 }
 
-// OPUS 5b41766c / 85fa174e: 8-bit R=4 rows x TQ=2 query tiles (5.0 KiB/unit, NST=4, QSLOTS=2, ODD_SOLO, REG:96 STACK:0).
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false>
+// OPUS 5b41766c / 85fa174e: 8-bit R=4 rows x TQ=2 query tiles (5.0 KiB/unit, NST=4, QSLOTS=2, ODD_SOLO, HACC_PV).
+template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool HACC_PV = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 32, NST = 4, QSLOTS = 2;
@@ -689,9 +757,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     barWait(qFull + qSlot, (uint32_t)(k >> 1) & 1u);
     const uint32_t q0Addr = qBaseAddr + (uint32_t)qSlot * Q_PAIR;
     const uint32_t q1Addr = q0Addr + Q_TILE;
-    auto writeOut = [&](int qOff, const float (&o)[16], const float (&l)[4]) {
+    using Acc = PvAcc<HACC_PV>;
+    auto fenceAcc = [&](Acc& a) {
+      if constexpr (HACC_PV) { fenceR(a.o); fenceR(a.l); } else { fenceF(a.o); fenceF(a.l); }
+    };
+    auto writeOut = [&](int qOff, const Acc& a) {
       const bool live = row0 + wg < p.rows;
-      const float inv0 = 1.f / l[0], inv1 = 1.f / l[2];
+      float inv0, inv1;
+      if constexpr (HACC_PV) {
+        inv0 = 1.f / __low2float(asH2(a.l[0]));
+        inv1 = 1.f / __low2float(asH2(a.l[1]));
+      } else {
+        inv0 = 1.f / a.l[0]; inv1 = 1.f / a.l[2];
+      }
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const float inv = side ? inv1 : inv0;
@@ -699,8 +777,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
         uint32_t r[4];
 #pragma unroll
         for (int et = 0; et < 4; ++et) {
-          const int pos = 4 * et + 2 * side;
-          r[et] = asU32(__floats2half2_rn(o[pos] * inv, o[pos + 1] * inv));
+          if constexpr (HACC_PV) {
+            const float2 f = __half22float2(asH2(a.o[2 * et + side]));
+            r[et] = asU32(__floats2half2_rn(f.x * inv, f.y * inv));
+          } else {
+            const int pos = 4 * et + 2 * side;
+            r[et] = asU32(__floats2half2_rn(a.o[pos] * inv, a.o[pos + 1] * inv));
+          }
         }
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
         const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
@@ -720,7 +803,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     if constexpr (ODD_SOLO) {
       if (q0 + BQ >= n) {
         const uint64_t qd0 = desc32(q0Addr);
-        float os[16] = {}, ls[4] = {};
+        Acc as{};
         __half2 ps = __float2half2_rn(-65504.f), ts = __float2half2_rn(-65504.f);
         uint32_t c0[16], c1[16];
         auto loadQK0 = [&](int t, int s, uint32_t ph, uint32_t (&S)[16], auto widthTag, auto lastTag) {
@@ -766,23 +849,35 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
             __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
             both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
             both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-            if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
+            if constexpr (HACC_PV) both = __hadd2(both, __float2half2_rn(2.0f));
+            else if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
             both = __hmax2(both, ps);
             const float2 nf = __half22float2(both);
             if constexpr (!IS_FIRST) {
               const float2 of = __half22float2(ps);
               const float c0s = exp2f(of.x - nf.x), c1s = exp2f(of.y - nf.y);
+              if constexpr (HACC_PV) {
+                const __half2 c0h = __float2half2_rn(c0s), c1h = __float2half2_rn(c1s);
 #pragma unroll
-              for (int et = 0; et < 4; ++et) { os[4 * et] *= c0s; os[4 * et + 1] *= c0s; os[4 * et + 2] *= c1s; os[4 * et + 3] *= c1s; }
-              ls[0] *= c0s; ls[1] *= c0s; ls[2] *= c1s; ls[3] *= c1s;
+                for (int et = 0; et < 4; ++et) {
+                  as.o[2 * et + 0] = asU32(__hmul2(asH2(as.o[2 * et + 0]), c0h));
+                  as.o[2 * et + 1] = asU32(__hmul2(asH2(as.o[2 * et + 1]), c1h));
+                }
+                as.l[0] = asU32(__hmul2(asH2(as.l[0]), c0h));
+                as.l[1] = asU32(__hmul2(asH2(as.l[1]), c1h));
+              } else {
+#pragma unroll
+                for (int et = 0; et < 4; ++et) { as.o[4 * et] *= c0s; as.o[4 * et + 1] *= c0s; as.o[4 * et + 2] *= c1s; as.o[4 * et + 3] *= c1s; }
+                as.l[0] *= c0s; as.l[1] *= c0s; as.l[2] *= c1s; as.l[3] *= c1s;
+              }
             }
-            constexpr float thOff = shift6 ? 14.f : 8.f;
+            constexpr float thOff = HACC_PV ? 3.f : (shift6 ? 14.f : 8.f);
             ts = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
             ps = both;
           }
           const __half2 p0 = __low2half2(ps), p1 = __high2half2(ps);
           const uint32_t start = startBaseS + (uint32_t)s * startStepS;
-          fenceF(os); fenceF(ls);
+          fenceAcc(as);
           auto doKk = [&](auto kkTag) {
             constexpr int kk = decltype(kkTag)::value;
             const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
@@ -796,7 +891,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
             asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
             wgFence();
             const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
-            mmaOL(ls, os, S + 4 * kk, vd);
+            if constexpr (HACC_PV) mmaOL_H(as.l, as.o, S + 4 * kk, vd);
+            else                   mmaOL(as.l, as.o, S + 4 * kk, vd);
           };
           doKk(std::integral_constant<int, 0>{});
           if constexpr (N >= 32) doKk(std::integral_constant<int, 1>{});
@@ -819,7 +915,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
             const uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0);
             loadQK0(t + 1, nxtS, nxtPh, c1, nxtW, nxtLast);
             asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-            fenceR(c0); fenceF(os); fenceF(ls);
+            fenceR(c0); fenceAcc(as);
             if (lane == 0) barArrive(empty + curS);
             wgWait0();
             fenceR(c1);
@@ -828,7 +924,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
             curS = nxtS; curPh = nxtPh;
           } else {
             wgWait0();
-            fenceR(c0); fenceF(os); fenceF(ls);
+            fenceR(c0); fenceAcc(as);
             if (lane == 0) barArrive(empty + curS);
           }
         };
@@ -841,12 +937,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
         ++u;
         runSolo(tiles - 1, std::false_type{}, WL, std::false_type{}, WL, std::true_type{});
         ++u;
-        writeOut(q0, os, ls);
+        writeOut(q0, as);
         continue;
       }
     }
     const uint64_t qd0 = desc32(q0Addr), qd1 = desc32(q1Addr);
-    float o0[16] = {}, l0[4] = {}, o1[16] = {}, l1[4] = {};
+    Acc a0{}, a1{};
     __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
     __half2 peaks1 = __float2half2_rn(-65504.f), thresh1 = __float2half2_rn(-65504.f);
     auto loadQK_Q = [&](int tq, int t, int s, uint32_t ph, uint32_t (&S)[16], auto widthTag, auto lastTag) {
@@ -882,7 +978,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       else mmaS8_SS(S, qa, kd);
       wgCommit();
     };
-    auto softmaxPV = [&](int s, uint32_t (&S)[16], float (&o)[16], float (&l)[4],
+    auto softmaxPV = [&](int s, uint32_t (&S)[16], Acc& a,
                          __half2& peaks, __half2& threshold, auto firstTag, auto widthTag) {
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
@@ -894,23 +990,35 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
         __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
         both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
         both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-        if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
+        if constexpr (HACC_PV) both = __hadd2(both, __float2half2_rn(2.0f));
+            else if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
         both = __hmax2(both, peaks);
         const float2 nf = __half22float2(both);
         if constexpr (!IS_FIRST) {
           const float2 of = __half22float2(peaks);
           const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
+          if constexpr (HACC_PV) {
+            const __half2 c0h = __float2half2_rn(c0), c1h = __float2half2_rn(c1);
 #pragma unroll
-          for (int et = 0; et < 4; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
-          l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+            for (int et = 0; et < 4; ++et) {
+              a.o[2 * et + 0] = asU32(__hmul2(asH2(a.o[2 * et + 0]), c0h));
+              a.o[2 * et + 1] = asU32(__hmul2(asH2(a.o[2 * et + 1]), c1h));
+            }
+            a.l[0] = asU32(__hmul2(asH2(a.l[0]), c0h));
+            a.l[1] = asU32(__hmul2(asH2(a.l[1]), c1h));
+          } else {
+#pragma unroll
+            for (int et = 0; et < 4; ++et) { a.o[4 * et] *= c0; a.o[4 * et + 1] *= c0; a.o[4 * et + 2] *= c1; a.o[4 * et + 3] *= c1; }
+            a.l[0] *= c0; a.l[1] *= c0; a.l[2] *= c1; a.l[3] *= c1;
+          }
         }
-        constexpr float thOff = shift6 ? 14.f : 8.f;
+        constexpr float thOff = HACC_PV ? 3.f : (shift6 ? 14.f : 8.f);
         threshold = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
         peaks = both;
       }
       const __half2 p0 = __low2half2(peaks), p1 = __high2half2(peaks);
       const uint32_t start = startBaseS + (uint32_t)s * startStepS;
-      fenceF(o); fenceF(l);
+      fenceAcc(a);
       auto doKk = [&](auto kkTag) {
         constexpr int kk = decltype(kkTag)::value;
         const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
@@ -924,7 +1032,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         wgFence();
         const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
-        mmaOL(l, o, S + 4 * kk, vd);
+        if constexpr (HACC_PV) mmaOL_H(a.l, a.o, S + 4 * kk, vd);
+        else                   mmaOL(a.l, a.o, S + 4 * kk, vd);
       };
       doKk(std::integral_constant<int, 0>{});
       if constexpr (N >= 32) doKk(std::integral_constant<int, 1>{});
@@ -939,27 +1048,27 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     wgWait0();
     fenceR(carry);
     auto runStep = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) {
-      softmaxPV(curS, carry, o0, l0, peaks0, thresh0, firstTag, curW);
+      softmaxPV(curS, carry, a0, peaks0, thresh0, firstTag, curW);
       loadQK_Q(1, t, curS, curPh, next, curW, curLast);
       wgWait0();
-      fenceR(carry); fenceR(next); fenceF(o0); fenceF(l0);
+      fenceR(carry); fenceR(next); fenceAcc(a0);
       if constexpr (!decltype(hasNext)::value) {
         if (lane == 0) barArrive(qEmpty + qSlot);
       }
-      softmaxPV(curS, next, o1, l1, peaks1, thresh1, firstTag, curW);
+      softmaxPV(curS, next, a1, peaks1, thresh1, firstTag, curW);
       if constexpr (decltype(hasNext)::value) {
         const int nxtS = (curS + 1) & 3;
         const uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0);
         loadQK_Q(0, t + 1, nxtS, nxtPh, carry, nxtW, nxtLast);
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-        fenceR(next); fenceF(o1); fenceF(l1);
+        fenceR(next); fenceAcc(a1);
         if (lane == 0) barArrive(empty + curS);
         wgWait0();
         fenceR(carry);
         curS = nxtS; curPh = nxtPh;
       } else {
         wgWait0();
-        fenceR(next); fenceF(o1); fenceF(l1);
+        fenceR(next); fenceAcc(a1);
         if (lane == 0) barArrive(empty + curS);
       }
     };
@@ -972,29 +1081,43 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     ++u;
     runStep(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
     ++u;
-    writeOut(q0,      o0, l0);
-    writeOut(q0 + BQ, o1, l1);
+    writeOut(q0,      a0);
+    writeOut(q0 + BQ, a1);
   }
 #endif
 }
 
 void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
                              cudaStream_t stream, bool usePdl) {
-  static const int s8Ef = getenv("AF3_FL_S8_EF") ? atoi(getenv("AF3_FL_S8_EF")) : 14;
+  static const int flHaccEnv = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : -1;
+  const bool flHacc = flHaccEnv >= 0 ? (flHaccEnv != 0) : (p.n > 640);
+  static const int s8EfEnv = getenv("AF3_FL_S8_EF") ? atoi(getenv("AF3_FL_S8_EF")) : -1;
+  const int s8Ef = s8EfEnv >= 0 ? s8EfEnv : (flHacc ? 16 : 14);
   constexpr size_t SMEM = 198752;
-  auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
+  auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
-    constexpr bool RH = decltype(rhTag)::value, SOLO = decltype(soloTag)::value;
-    auto kernel = streamRows8_4x2K<L, RH, EF, SOLO>;
+    constexpr bool RH = decltype(rhTag)::value, SOLO = decltype(soloTag)::value, HA = decltype(haccTag)::value;
+    auto kernel = streamRows8_4x2K<L, RH, EF, SOLO, HA>;
     static thread_local bool ready = false;
     setSmemOnce(kernel, ready, SMEM);
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
   };
+  auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
+    constexpr int EF = decltype(efTag)::value;
+    if constexpr (EF == 16) {
+      go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+    } else if constexpr (EF == 14) {
+      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+      else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
+    } else {
+      go(lastTag, rhTag, efTag, soloTag, std::false_type{});
+    }
+  };
   auto goEf = [&](auto lastTag, auto rhTag, auto soloTag) {
-    if (s8Ef == 16) go(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
-    else if (s8Ef == 14) go(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag);
-    else if (s8Ef == 6)  go(lastTag, rhTag, std::integral_constant<int, 6>{}, soloTag);
-    else                 go(lastTag, rhTag, std::integral_constant<int, 0>{}, soloTag);
+    if (s8Ef == 16)      goHa(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
+    else if (s8Ef == 14) goHa(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag);
+    else if (s8Ef == 6)  goHa(lastTag, rhTag, std::integral_constant<int, 6>{}, soloTag);
+    else                 goHa(lastTag, rhTag, std::integral_constant<int, 0>{}, soloTag);
   };
   auto goRh = [&](auto lastTag, auto soloTag) {
     if (rowHeads) goEf(lastTag, std::true_type{}, soloTag);

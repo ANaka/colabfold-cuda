@@ -4199,3 +4199,21 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **7-len 16-bit**: `589.5 / 1636.9 / 3305.9 / 5664.9 / 8930.9 / 13551.8 / 18888.3 ms` -> **`1.633x`** geomean (up from `1.620x`)
   - **7-len 8-bit**: `488.5 / 1347.6 / 2716.9 / 4717.8 / 7388.0 / 11419.8 / 15776.7 ms` -> **`1.967x`** geomean (`1200` down `-195 ms` to `11,420 ms`)
 - **Verification**: `6/6` PDBs (`600/800/1200`, 16b & 8b) bit-exact vs X73, `af3/gate.py` 20/20 + 32/32 `0.0000 A`.
+
+### Commit X75 — FP16-accumulating `P*[V|1]` (`peaks+2`, `thOff=3`) and `EF16` in `4x2` attention
+- **Changes (`flash90_long.cu`)**:
+  - Added `HACC_PV` (`mmaOL_H`: `wgmma.mma_async.sync.aligned.m64n40k16.f16.f16.f16`) to `streamRows16_4x2K` and `streamRows8_4x2K` (`REG:96 STACK:0 LOCAL:0`), halving `o`/`l` accumulator registers (`40 -> 20`) and rescaling work.
+  - Overflow guard: shifts `peaks = max + 2.0f` with `thOff = 3.0f` (same `max + 5.0f` rescale trigger, keeping `d = S - peaks <= +3.0` -> `P <= 8.0`, 3x headroom vs FP16 max even at `L=1400` adversarial stress).
+  - With `P*[V|1]` freed, `EF16` (50% `ex2h2Quad8` + 50% hardware `MUFU.EX2.F16`) beats `EF14`/`EF18`/`EF20`; enabled by default (`AF3_FL_HACC=1`, `EF=16`) for 16-bit (`n >= 577`) and 8-bit (`n > 640`; `L=600` 8-bit stays `F32 + EF14`). `AF3_FL_S16_EF=0` / `AF3_FL_S8_EF=0` restore bit-exact `F32 + EF0`.
+- **Dropped / Reverted Wave 28 experiments (do not repeat)**:
+  - `SP_PV` (`top2of4` + `wgmma.mma_async.sp.m64n40k32.f32.f16.f16`) inside `streamRows16_4x2K` / `streamRows8_4x2K`: verified `0.000000` error on silicon and `0.034 / 0.607 A` accuracy at `261/522`, but regressed `+294/+835 ms` at `600/800` (identical 16b/8b) because `20 SHFL`/tile contend with `MUFU.EX2.F16` on the 16-wide XU/MIO pipe (`24 -> 40` XU/SHFL ops/tile) plus `+1032` ALU ops under 350W cap. Lesson: only compress `O(L^2)`/`O(1)` operands outside `O(L^3)` inner loops.
+  - Hopper Cluster TMA Multicast `CL=2`/`CL=4` (`4D .multicast::cluster` on `K+V`) in `streamRows16_4x2K`: verified 100% bit-exact (`kvReady`/`kBar` mbarrier protocol), but `CL=2` was flat (`+40.9 ms` at `1400`, L2 already coalesces `K+V` across concurrent `qPair` CTAs on `CL=1`) and `CL=4` regressed `+4.6 s` (GPC packing on 114 SMs).
+  - `CUBLAS_COMPUTE_16F` (`CUDA_R_16F`) cuBLAS/cuBLASLt for `triContraction`: microbenched on `208..1408` (`batch=128`, non-zero 0.5 inputs) — `BF16/F32` already hits `670 TFLOPS` (`1.067 ms` at `1408`) while `FP16/F16` was slower (`1.373 ms` Ex, `1.850 ms` Lt tile=20).
+- **Warm `--serve` ABBA vs `HACC=0 EF=14` (`11p 5s`, idle CPU)**:
+  - **16-bit**: `600 -22.8 ms`, `800 -19.2 ms`, `1000 -37.7 ms`, `1200 -71.0 ms`, `1400 -407.2 ms` (`tr -372.8 ms`)
+  - **8-bit**: `800 -29.9 ms`, `1000 -68.7 ms`, `1200 -88.2 ms`, `1400 -252.0 ms` (`tr -243.7 ms`)
+- **7-Length (`200..1400`) + `261` Sweep vs `main` (`1063c963`, warm `--serve`, `11p 5s`)**:
+  - **261**: `647.1 ms` (**`2.07x`** 8-bit) | `804.8 ms` (`1.66x` 16-bit)
+  - **7-len 8-bit**: `485.0 / 1333.1 / 2688.8 / 4625.0 / 7276.6 / 11320.3 / 15480.0 ms` -> **`1.993x`** geomean (up from `1.967x`)
+  - **7-len 16-bit**: `596.2 / 1654.8 / 3278.7 / 5634.5 / 8869.2 / 13450.1 / 18610.0 ms` -> **`1.638x`** geomean (up from `1.633x`; `600..1400` down `-27/-30/-62/-102/-278 ms`)
+- **Verification**: `L=600` 16-bit 30-structure seed-spread vs `main` PASS (`p=0.586`, median `7.703` vs `8.053 A`, `pLDDT +0.00 +- 0.06`), `L=1200` 16-bit seed-spread PASS (`p=0.360`, `HACC=1 EF=14` within `0.00-0.01` pLDDT of `AF3_HOPPER=0`), `EF=0` bit-exact vs X74, `0` NaN/Inf at `1400`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0.
