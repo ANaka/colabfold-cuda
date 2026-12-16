@@ -45,10 +45,9 @@ TC8_DEVI void tma3(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, in
 TC8_DEVI uint64_t desc128(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)1 << 16) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62); }
 TC8_DEVI uint64_t desc32(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)1 << 16) | ((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62); }
 TC8_DEVI uint32_t packB(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
-TC8_DEVI void pfTmaps(const CUtensorMap* m0, const CUtensorMap* m1, const CUtensorMap* m2, const CUtensorMap* m3, const CUtensorMap* m4) {
-  asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n prefetch.tensormap [%4];\n"
-               :: "l"(m0), "l"(m1), "l"(m2), "l"(m3), "l"(m4));
-}
+TC8_DEVI void pfTmap(const CUtensorMap* m) { asm volatile("prefetch.tensormap [%0];\n" :: "l"(m)); }
+template <class... M>
+TC8_DEVI void pfTmaps(const M*... ms) { (pfTmap(ms), ...); }
 TC8_DEVI void mma0(float (&d)[72], uint64_t da, uint64_t db) {
   asm volatile(
     "wgmma.mma_async.sync.aligned.m64n144k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,%64,%65,%66,%67,%68,%69,%70,%71}, %72, %73, 0, 1, 1;\n"
@@ -723,6 +722,179 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
 #endif
 }
 
+// (fable/opus-55-opt-h100) contractRK: contractK's products - byte-identical - with 6-stage a ring and swizzled stmatrix.x4 staging
+constexpr int RA_T = 64 * 128, RST = 6;
+constexpr int RB_T = NEMAX * 128, RB_T4 = NEMAX * 32, RB_USED = 4 * RB_T + RB_T4;
+constexpr int RB_ALL = (RB_USED + 2 * RST * 8 + 1023) & ~1023;
+constexpr int RC = 64 * NEMAX * 2;
+constexpr int SMEMR = RB_ALL + RST * RA_T + RC;
+static_assert(SMEMR <= 232448 && (RB_T % 1024) == 0 && ((NEMAX / 2 * 128) % 1024) == 0 && ((NEMAX / 2 * 32) % 256) == 0,
+              "tc16::contractRK shared memory");
+struct ParamsR { CUtensorMap ma, ma4, mb, mb4, mp96, mp80, mpA, mpB, mpC; int items, R; float alpha; int trig, sw, nst; };
+#if LF_TC8
+template <int N>
+TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4, uint64_t* aFull, uint64_t* aEmpty, uint8_t* myC,
+                     int wg, int col0, int wiw, int g, int q, bool lead) {
+  constexpr int NR = N / 2;
+  const int bid = (int)blockIdx.x, gridN = (int)gridDim.x;
+  const int nItems = (p.items - bid + gridN - 1) / gridN;
+  const float al = p.alpha;
+  const uint32_t rr = (uint32_t)(16 * wiw + g);
+  bool stored = false;
+  const int nst = p.nst;
+  int seq = 0, slot = 0, lap = 0, prev = 0;
+  for (int it = 0; it < nItems; ++it) {
+    const int c = bid + it * gridN;
+    for (int rb = 0; rb < p.R; ++rb) {
+      float d[NR];
+#pragma unroll
+      for (int kt = 0; kt < 5; ++kt, ++seq, prev = slot, slot = (slot + 1 == nst ? 0 : slot + 1), lap += (slot == 0)) {
+        barWait(aFull + slot, lap & 1);
+        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+        const uint32_t a0 = sA_u + (uint32_t)(slot * RA_T);
+        if (kt < 4) {
+          const uint32_t b0 = bw + (uint32_t)(kt * RB_T);
+#pragma unroll
+          for (int ks = 0; ks < 4; ++ks) {
+            const uint64_t da = desc128(a0 + ks * 32), db = desc128(b0 + ks * 32);
+            if constexpr (N == 96) { if (kt == 0 && ks == 0) { m96a(d, da, db); } else { m96b(d, da, db); } }
+            else { if (kt == 0 && ks == 0) { m80a(d, da, db); } else { m80b(d, da, db); } }
+          }
+        } else {
+          if constexpr (N == 96) { m96b(d, desc32(a0), desc32(bw4)); } else { m80b(d, desc32(a0), desc32(bw4)); }
+        }
+        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+        if (kt >= 1) {
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          if (lead) { barArrive(aEmpty + prev); }
+        }
+      }
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+      if (lead) { barArrive(aEmpty + prev); }
+      if (p.trig == 2 && rb + 1 == p.R && it + 1 == nItems) { PDL_TRIGGER(); }
+#pragma unroll
+      for (int i = 0; i < NR; ++i) { asm volatile("" : "+f"(d[i]) :: "memory"); }
+      if (stored) {
+        if (lead) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
+      }
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+      auto stage = [&](auto sc) {
+#pragma unroll
+        for (int j = 0; j < NR / 4; ++j) {
+          *reinterpret_cast<uint32_t*>(myC + rr * (N * 2) + (8 * j + 2 * q) * 2) = packB(sc(d[4 * j]), sc(d[4 * j + 1]));
+          *reinterpret_cast<uint32_t*>(myC + (rr + 8) * (N * 2) + (8 * j + 2 * q) * 2) = packB(sc(d[4 * j + 2]), sc(d[4 * j + 3]));
+        }
+      };
+      auto stageSw = [&](auto sc) {
+        const int L = 4 * g + q, mi = L & 7, mj = L >> 4;
+        const uint32_t row = (uint32_t)(16 * wiw + 8 * ((L >> 3) & 1) + mi);
+        const uint32_t rowA = su(myC) + row * 128u, rowB = su(myC) + 8192u + row * (N == 96 ? 64u : 32u);
+#pragma unroll
+        for (int j = 0; j < NR / 4; j += 2) {
+          const int jj = j + mj;
+          uint32_t addr;
+          if (j < 8) { addr = rowA + (uint32_t)(((jj & 7) ^ mi) << 4); }
+          else {
+            if constexpr (N == 96) { addr = rowB + (uint32_t)(((jj & 3) ^ (mi >> 1)) << 4); }
+            else { addr = rowB + (uint32_t)(((jj & 1) ^ (mi >> 2)) << 4); }
+          }
+          const uint32_t r0 = packB(sc(d[4 * j]), sc(d[4 * j + 1])), r1 = packB(sc(d[4 * j + 2]), sc(d[4 * j + 3]));
+          const uint32_t r2 = packB(sc(d[4 * j + 4]), sc(d[4 * j + 5])), r3 = packB(sc(d[4 * j + 6]), sc(d[4 * j + 7]));
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                       :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+        }
+      };
+      if (p.sw) {
+        if (al == 1.f) { stageSw([](float x) { return x; }); }
+        else { stageSw([al](float x) { return al * x; }); }
+      } else {
+        if (al == 1.f) { stage([](float x) { return x; }); }
+        else { stage([al](float x) { return al * x; }); }
+      }
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+      if (lead) {
+        if (p.sw) {
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(&p.mpA), "r"(su(myC)), "r"(col0), "r"(rb * 64), "r"(c) : "memory");
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(N == 96 ? &p.mpB : &p.mpC), "r"(su(myC) + 8192u), "r"(col0 + 64), "r"(rb * 64), "r"(c) : "memory");
+        } else {
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(N == 96 ? &p.mp96 : &p.mp80), "r"(su(myC)), "r"(col0), "r"(rb * 64), "r"(c) : "memory");
+        }
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+      }
+      stored = true;
+    }
+  }
+  if (lead) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
+}
+#endif
+__global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ ParamsR p) {
+#if LF_TC8
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint8_t* sB = smem;
+  uint8_t* sA = sB + RB_ALL;
+  uint8_t* sC = sA + RST * RA_T;
+  uint64_t* aFull = reinterpret_cast<uint64_t*>(sB + RB_USED);
+  uint64_t* aEmpty = aFull + RST;
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  if (tid == 0) {
+    pfTmaps(&p.ma, &p.ma4, &p.mb, &p.mb4, &p.mp96, &p.mp80, &p.mpA, &p.mpB, &p.mpC);
+#pragma unroll
+    for (int s = 0; s < RST; ++s) { barInit(aFull + s, 1); barInit(aEmpty + s, 3); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  PDL_WAIT();
+  if (p.trig == 1) { PDL_TRIGGER(); }
+  if (wg == 3) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+    if (tid == 384) {
+      const int bid = (int)blockIdx.x, gridN = (int)gridDim.x;
+      const int nItems = (p.items - bid + gridN - 1) / gridN;
+      const int nst = p.nst;
+      int seq = 0, slot = 0, lap = 0;
+      for (int it = 0; it < nItems; ++it) {
+        const int c = bid + it * gridN;
+        for (int rb = 0; rb < p.R; ++rb) {
+#pragma unroll
+          for (int kt = 0; kt < 5; ++kt, ++seq, slot = (slot + 1 == nst ? 0 : slot + 1), lap += (slot == 0)) {
+            if (it > 0 && rb == 0 && nst > 5) { const int t = seq - 5; barWait(aEmpty + t % nst, (uint32_t)((t / nst) & 1)); }
+            if (seq >= nst) { barWait(aEmpty + slot, (uint32_t)((lap - 1) & 1)); }
+            const uint32_t dst = su(sA) + (uint32_t)(slot * RA_T);
+            if (kt < 4) {
+              barExpect(aFull + slot, (uint32_t)(RA_T + (rb == 0 ? RB_T : 0)));
+              tma3(dst, &p.ma, aFull + slot, kt * 64, rb * 64, c);
+              if (rb == 0) {
+                tma3(su(sB) + (uint32_t)(kt * RB_T), &p.mb, aFull + slot, kt * 64, 0, c);
+                tma3(su(sB) + (uint32_t)(kt * RB_T + NEMAX / 2 * 128), &p.mb, aFull + slot, kt * 64, NEMAX / 2, c);
+              }
+            } else {
+              barExpect(aFull + slot, (uint32_t)(64 * 32 + (rb == 0 ? RB_T4 : 0)));
+              tma3(dst, &p.ma4, aFull + slot, 256, rb * 64, c);
+              if (rb == 0) {
+                tma3(su(sB) + (uint32_t)(4 * RB_T), &p.mb4, aFull + slot, 256, 0, c);
+                tma3(su(sB) + (uint32_t)(4 * RB_T + NEMAX / 2 * 32), &p.mb4, aFull + slot, 256, NEMAX / 2, c);
+              }
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 152;\n" ::: "memory");
+  const int col0 = 96 * wg;
+  const uint32_t bw = su(sB) + (uint32_t)(col0 * 128), bw4 = su(sB) + (uint32_t)(4 * RB_T + col0 * 32);
+  uint8_t* myC = sC + 64 * col0 * 2;
+  const bool lead = (wiw == 0 && lane == 0);
+  if (wg < 2) { ringWg<96>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
+  else { ringWg<80>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
+#endif
+}
+
 inline bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                      const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p) {
   static const int env = getenv("AF3_TC16") ? atoi(getenv("AF3_TC16")) : 1;
@@ -734,13 +906,33 @@ inline bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, fl
   const std::array<uint64_t, 2> strC = { (uint64_t)ldC * 2, (uint64_t)csC * 2 };
   pr.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, dims, strA, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   pr.ma4 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, dims, strA, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
-  pr.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, strA, { 64, 96, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  pr.mb4 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, strA, { 16, 96, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
   pr.mp96 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dims, strC, { 96, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   pr.mp80 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dims, strC, { 80, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   pr.ne = ne; pr.alpha = alpha;
   static const int trigEnv = pdlTrigMode("AF3_TC16_TRIG");
   pr.trig = trigEnv;
+  static const int envR = getenv("AF3_TC16_R") ? atoi(getenv("AF3_TC16_R")) : 1;
+  if (envR && ne > 256) {
+    static const int sms = [] { int dev = 0, n = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+    ParamsR q;
+    q.ma = pr.ma; q.ma4 = pr.ma4; q.mp96 = pr.mp96; q.mp80 = pr.mp80;
+    static const int envSw = getenv("AF3_TC16_SW") ? atoi(getenv("AF3_TC16_SW")) : 1;
+    q.mpA = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dims, strC, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    q.mpB = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dims, strC, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+    q.mpC = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dims, strC, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+    q.sw = envSw;
+    static const int envNst = getenv("AF3_TC16_NST") ? std::min(RST, std::max(4, atoi(getenv("AF3_TC16_NST")))) : RST;
+    q.nst = envNst;
+    q.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, strA, { 64, (uint32_t)(NEMAX / 2), 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    q.mb4 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, strA, { 16, (uint32_t)(NEMAX / 2), 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+    q.items = C; q.R = (ne + 63) / 64; q.alpha = alpha; q.trig = trigEnv;
+    static LF_TLS bool attrR = false;
+    if (!attrR) { smemAttrNamed(contractRK, (size_t)SMEMR, "tc16::contractRK"); attrR = true; }
+    pdlLaunch(contractRK, dim3((unsigned)std::min(C, sms)), dim3(512), (size_t)SMEMR, q);
+    return true;
+  }
+  pr.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, strA, { 64, 96, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  pr.mb4 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, strA, { 16, 96, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed(contractK, (size_t)SMEM, "tc16::contractK"); attr = true; }
   pdlLaunch(contractK, dim3((unsigned)C), dim3(NTHR), (size_t)SMEM, pr);

@@ -2619,19 +2619,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           // (opus-55-opt-h100) the down projection on the hand f16 kernel at 152-row tiles: 9 x 12 = 108 CTAs, one wave
           // (cuBLAS's 128x80 tiles: 11 x 10 = 110). AF3_DOWN152=0: cuBLAS
           static const int down152 = getenv("AF3_DOWN152") ? atoi(getenv("AF3_DOWN152")) : 8;
+          const bool dh = (dgemm90::dgemm16HaccMask() & 4) != 0;
           if (down152 && !tok && hopperKernels() && grows > 1216 && grows <= 1368 && C == 768 && I % 64 == 0) {
-            if (down152 == 8 && I == 1536) dgemm90::launchF16Ct<1, 152, 8, 1, false, 1536>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
-            else if (down152 == 8) dgemm90::launchF16Ct<1, 152, 8, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
-            else if (down152 == 6) dgemm90::launchF16Ct<1, 152, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
-            else dgemm90::launchF16Ct<1, 152, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            if (down152 == 8 && I == 1536) dgemm90::launchF16Ct<1, 152, 8, 1, false, 1536>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
+            else if (down152 == 8) dgemm90::launchF16Ct<1, 152, 8, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
+            else if (down152 == 6) dgemm90::launchF16Ct<1, 152, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
+            else dgemm90::launchF16Ct<1, 152, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
             dDone = true;
           } else if (dgemm90::dgemmLongOn((int)grows) && !tok && hopperKernels() && grows > 2736 && C == 768 && I % 64 == 0 && (((uintptr_t)at(proj, C) & 15) == 0)) {
-            dgemm90::launchF16ZeroY192Out(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            dgemm90::launchF16ZeroY192Out(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
             dDone = true;
           } else if (dgemm90::f16Exact144() && !tok && hopperKernels() && grows > 2160 && grows <= 2736 && C == 768 && I % 64 == 0) {
             // 6 x 19 = 114 CTAs = exact 1.000 wave on 114 SMs, ST=6, K=1536 unrolled, full PDL!
-            if (I == 1536) dgemm90::launchF16Ct<2, 144, 6, 1, false, 1536>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
-            else dgemm90::launchF16Ct<2, 144, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            if (I == 1536) dgemm90::launchF16Ct<2, 144, 6, 1, false, 1536>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
+            else dgemm90::launchF16Ct<2, 144, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
             dDone = true;
           }
         }

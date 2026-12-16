@@ -269,6 +269,60 @@ template <int BN, int SD> __device__ __forceinline__ void stepFp8N(float (&acc)[
   wgmma_commit();
 }
 
+template <int SD> __device__ __forceinline__ void wgmma_f16h_n160(uint32_t (&d)[40], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n160k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39}, %40, %41, 0, 1, 1, 0, 0;\n" : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),"=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]),"=r"(d[32]),"=r"(d[33]),"=r"(d[34]),"=r"(d[35]),"=r"(d[36]),"=r"(d[37]),"=r"(d[38]),"=r"(d[39]) : "l"(da), "l"(db));
+  } else {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n160k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39}, %40, %41, 1, 1, 1, 0, 0;\n" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),"+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),"+r"(d[32]),"+r"(d[33]),"+r"(d[34]),"+r"(d[35]),"+r"(d[36]),"+r"(d[37]),"+r"(d[38]),"+r"(d[39]) : "l"(da), "l"(db));
+  }
+}
+template <int SD> __device__ __forceinline__ void wgmma_f16h_n192(uint32_t (&d)[48], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n192k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47}, %48, %49, 0, 1, 1, 0, 0;\n" : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),"=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]),"=r"(d[32]),"=r"(d[33]),"=r"(d[34]),"=r"(d[35]),"=r"(d[36]),"=r"(d[37]),"=r"(d[38]),"=r"(d[39]),"=r"(d[40]),"=r"(d[41]),"=r"(d[42]),"=r"(d[43]),"=r"(d[44]),"=r"(d[45]),"=r"(d[46]),"=r"(d[47]) : "l"(da), "l"(db));
+  } else {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n192k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47}, %48, %49, 1, 1, 1, 0, 0;\n" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),"+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),"+r"(d[32]),"+r"(d[33]),"+r"(d[34]),"+r"(d[35]),"+r"(d[36]),"+r"(d[37]),"+r"(d[38]),"+r"(d[39]),"+r"(d[40]),"+r"(d[41]),"+r"(d[42]),"+r"(d[43]),"+r"(d[44]),"+r"(d[45]),"+r"(d[46]),"+r"(d[47]) : "l"(da), "l"(db));
+  }
+}
+template <int SD> __device__ __forceinline__ void wgmma_f16h_n224(uint32_t (&d)[56], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n224k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55}, %56, %57, 0, 1, 1, 0, 0;\n" : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),"=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]),"=r"(d[32]),"=r"(d[33]),"=r"(d[34]),"=r"(d[35]),"=r"(d[36]),"=r"(d[37]),"=r"(d[38]),"=r"(d[39]),"=r"(d[40]),"=r"(d[41]),"=r"(d[42]),"=r"(d[43]),"=r"(d[44]),"=r"(d[45]),"=r"(d[46]),"=r"(d[47]),"=r"(d[48]),"=r"(d[49]),"=r"(d[50]),"=r"(d[51]),"=r"(d[52]),"=r"(d[53]),"=r"(d[54]),"=r"(d[55]) : "l"(da), "l"(db));
+  } else {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n224k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55}, %56, %57, 1, 1, 1, 0, 0;\n" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),"+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),"+r"(d[32]),"+r"(d[33]),"+r"(d[34]),"+r"(d[35]),"+r"(d[36]),"+r"(d[37]),"+r"(d[38]),"+r"(d[39]),"+r"(d[40]),"+r"(d[41]),"+r"(d[42]),"+r"(d[43]),"+r"(d[44]),"+r"(d[45]),"+r"(d[46]),"+r"(d[47]),"+r"(d[48]),"+r"(d[49]),"+r"(d[50]),"+r"(d[51]),"+r"(d[52]),"+r"(d[53]),"+r"(d[54]),"+r"(d[55]) : "l"(da), "l"(db));
+  }
+}
+template <int SD> __device__ __forceinline__ void wgmma_f16h_n256(uint32_t (&d)[64], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n256k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, %64, %65, 0, 1, 1, 0, 0;\n" : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),"=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]),"=r"(d[32]),"=r"(d[33]),"=r"(d[34]),"=r"(d[35]),"=r"(d[36]),"=r"(d[37]),"=r"(d[38]),"=r"(d[39]),"=r"(d[40]),"=r"(d[41]),"=r"(d[42]),"=r"(d[43]),"=r"(d[44]),"=r"(d[45]),"=r"(d[46]),"=r"(d[47]),"=r"(d[48]),"=r"(d[49]),"=r"(d[50]),"=r"(d[51]),"=r"(d[52]),"=r"(d[53]),"=r"(d[54]),"=r"(d[55]),"=r"(d[56]),"=r"(d[57]),"=r"(d[58]),"=r"(d[59]),"=r"(d[60]),"=r"(d[61]),"=r"(d[62]),"=r"(d[63]) : "l"(da), "l"(db));
+  } else {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n256k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, %64, %65, 1, 1, 1, 0, 0;\n" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),"+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),"+r"(d[32]),"+r"(d[33]),"+r"(d[34]),"+r"(d[35]),"+r"(d[36]),"+r"(d[37]),"+r"(d[38]),"+r"(d[39]),"+r"(d[40]),"+r"(d[41]),"+r"(d[42]),"+r"(d[43]),"+r"(d[44]),"+r"(d[45]),"+r"(d[46]),"+r"(d[47]),"+r"(d[48]),"+r"(d[49]),"+r"(d[50]),"+r"(d[51]),"+r"(d[52]),"+r"(d[53]),"+r"(d[54]),"+r"(d[55]),"+r"(d[56]),"+r"(d[57]),"+r"(d[58]),"+r"(d[59]),"+r"(d[60]),"+r"(d[61]),"+r"(d[62]),"+r"(d[63]) : "l"(da), "l"(db));
+  }
+}
+template <int BN, int SD> __device__ __forceinline__ void stepF16NH(uint32_t (&acc)[BN / 4], uint32_t a0, uint32_t b0) {
+  wgmma_fence();
+  if constexpr (BN == 160) {
+    wgmma_f16h_n160<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_f16h_n160<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+    wgmma_f16h_n160<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+    wgmma_f16h_n160<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+  } else if constexpr (BN == 192) {
+    wgmma_f16h_n192<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_f16h_n192<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+    wgmma_f16h_n192<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+    wgmma_f16h_n192<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+  } else if constexpr (BN == 224) {
+    wgmma_f16h_n224<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_f16h_n224<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+    wgmma_f16h_n224<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+    wgmma_f16h_n224<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+  } else {
+    wgmma_f16h_n256<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_f16h_n256<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+    wgmma_f16h_n256<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+    wgmma_f16h_n256<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+  }
+  wgmma_commit();
+}
+
 // Self-inverse 4x4 transpose across 4 lanes q = lane & 3: converts uint4 LDG.128 <-> WGMMA acc column order.
 __device__ __forceinline__ uint4 transpose4x4(uint4 v, int q) {
   const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (q & 1) ? v.x : v.y, 1);
@@ -283,6 +337,11 @@ __device__ __forceinline__ uint4 transpose4x4(uint4 v, int q) {
 __device__ __forceinline__ uint32_t gateAdd2(uint32_t px, uint32_t t2x, float a0, float a1) {
   const float2 g = __half22float2(*reinterpret_cast<const __half2*>(&t2x));
   return packB(bflo(px) + a0 * sigmH(g.x), bfhi(px) + a1 * sigmH(g.y));
+}
+__device__ __forceinline__ uint32_t gateAdd2H(uint32_t px, uint32_t t2x, uint32_t ax) {
+  const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&ax));
+  const float2 g = __half22float2(*reinterpret_cast<const __half2*>(&t2x));
+  return packB(bflo(px) + a.x * sigmH(g.x), bfhi(px) + a.y * sigmH(g.y));
 }
 
 template <int C, bool SCALED>
@@ -461,9 +520,70 @@ __device__ __forceinline__ void epilogueFinish(
   }
 }
 
+
+template <int C, bool EVICT = false>
+__device__ __forceinline__ void epilogueFinishH(
+    const uint32_t (&acc)[C / 8], const uint4 (&t20)[(C / 2) / 32], const uint4 (&p0)[(C / 2) / 32],
+    const half* __restrict__ t2, __nv_bfloat16* __restrict__ pair,
+    int myI, int r0, int L, int Lp, int colBase, int q) {
+  constexpr int NG = (C / 2) / 32;
+  const int r1 = r0 + 8;
+  const bool v0 = (r0 < L), v1 = (r1 < L);
+  const half* t2_r1 = v1 ? (t2 + ((size_t)myI * Lp + r1) * C + colBase + q * 8) : nullptr;
+  __nv_bfloat16* p_r0 = v0 ? (pair + ((size_t)myI * L + r0) * C + colBase + q * 8) : nullptr;
+  __nv_bfloat16* p_r1 = v1 ? (pair + ((size_t)myI * L + r1) * C + colBase + q * 8) : nullptr;
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 t21[NG], p1[NG];
+#pragma unroll
+  for (int gg = 0; gg < NG; ++gg) {
+    const size_t off = (size_t)gg * 32;
+    if constexpr (EVICT) {
+      t21[gg] = v1 ? ldg128Evict(t2_r1 + off) : z4;
+      p1[gg]  = v1 ? ldg128Evict(p_r1 + off)  : z4;
+    } else {
+      t21[gg] = v1 ? __ldg(reinterpret_cast<const uint4*>(t2_r1 + off)) : z4;
+      p1[gg]  = v1 ? *reinterpret_cast<const uint4*>(p_r1 + off) : z4;
+    }
+  }
+#pragma unroll
+  for (int gg = 0; gg < NG; ++gg) {
+    const int b = gg * 8;
+    const size_t off = (size_t)gg * 32;
+    const uint4 tg0 = transpose4x4(t20[gg], q);
+    const uint4 pg0 = transpose4x4(p0[gg], q);
+    uint4 o0;
+    o0.x = gateAdd2H(pg0.x, tg0.x, acc[b + 0]);
+    o0.y = gateAdd2H(pg0.y, tg0.y, acc[b + 2]);
+    o0.z = gateAdd2H(pg0.z, tg0.z, acc[b + 4]);
+    o0.w = gateAdd2H(pg0.w, tg0.w, acc[b + 6]);
+    const uint4 out0 = transpose4x4(o0, q);
+    if (v0) {
+      if constexpr (EVICT) { stg128Evict(p_r0 + off, out0); }
+      else { *reinterpret_cast<uint4*>(p_r0 + off) = out0; }
+    }
+  }
+#pragma unroll
+  for (int gg = 0; gg < NG; ++gg) {
+    const int b = gg * 8;
+    const size_t off = (size_t)gg * 32;
+    const uint4 tg1 = transpose4x4(t21[gg], q);
+    const uint4 pg1 = transpose4x4(p1[gg], q);
+    uint4 o1;
+    o1.x = gateAdd2H(pg1.x, tg1.x, acc[b + 1]);
+    o1.y = gateAdd2H(pg1.y, tg1.y, acc[b + 3]);
+    o1.z = gateAdd2H(pg1.z, tg1.z, acc[b + 5]);
+    o1.w = gateAdd2H(pg1.w, tg1.w, acc[b + 7]);
+    const uint4 out1 = transpose4x4(o1, q);
+    if (v1) {
+      if constexpr (EVICT) { stg128Evict(p_r1 + off, out1); }
+      else { *reinterpret_cast<uint4*>(p_r1 + off) = out1; }
+    }
+  }
+}
+
 #endif
 
-template <int C>
+template <int C, bool HACC = false>
 __global__ void __launch_bounds__(128, 2)
 toutW90F16R2K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -574,51 +694,91 @@ toutW90F16R2K(const __grid_constant__ Params p) {
   }
 #pragma unroll
   for (int nb = 0; nb < 2; ++nb) {
-    float acc[BN / 2];
-    {
-      const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
-      mbar_wait(bW + cur, ph);
-      stepF16N<BN, 0>(acc, sA_u, sW_u + (uint32_t)(cur * W_STG));
-      ++wTick;
-    }
+    if constexpr (HACC) {
+      uint32_t acc[BN / 4];
+      {
+        const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
+        mbar_wait(bW + cur, ph);
+        stepF16NH<BN, 0>(acc, sA_u, sW_u + (uint32_t)(cur * W_STG));
+        ++wTick;
+      }
 #pragma unroll
-    for (int ks = 1; ks < NSL; ++ks) {
-      const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
-      mbar_wait(bW + cur, ph);
-      stepF16N<BN, 1>(acc, sA_u + (uint32_t)(ks * 8192), sW_u + (uint32_t)(cur * W_STG));
-      const int oldT = wTick - (W_RING - 1), nxtT = oldT + W_RING;
-      if (ks >= (W_RING - 1) && (nxtT / NSL) < 2) {
-        if constexpr (W_RING == 3) { wgmma_wait<2>(); } else { wgmma_wait<1>(); }
-        if (tid == 0) {
-          const int rslot = oldT % W_RING;
-          mbar_expect(bW + rslot, W_STG);
-          tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+      for (int ks = 1; ks < NSL; ++ks) {
+        const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
+        mbar_wait(bW + cur, ph);
+        stepF16NH<BN, 1>(acc, sA_u + (uint32_t)(ks * 8192), sW_u + (uint32_t)(cur * W_STG));
+        const int oldT = wTick - (W_RING - 1), nxtT = oldT + W_RING;
+        if (ks >= (W_RING - 1) && (nxtT / NSL) < 2) {
+          if constexpr (W_RING == 3) { wgmma_wait<2>(); } else { wgmma_wait<1>(); }
+          if (tid == 0) {
+            const int rslot = oldT % W_RING;
+            mbar_expect(bW + rslot, W_STG);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+          }
+        }
+        ++wTick;
+      }
+      uint4 t20[BN / 32], p0[BN / 32];
+      epiloguePreloadR0<C, false>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
+      wgmma_wait<0>();
+      if (nb == 0 && tid == 0) {
+#pragma unroll
+        for (int e = W_RING - 1; e >= 1; --e) {
+          const int oldT = wTick - e, nxtT = oldT + W_RING;
+          if ((nxtT / NSL) < 2) {
+            const int rslot = oldT % W_RING;
+            mbar_expect(bW + rslot, W_STG);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+          }
         }
       }
-      ++wTick;
-    }
-    // Pre-issue r0 LDG.128 BEFORE wgmma_wait<0>() so HBM latency overlaps final WGMMA!
-    uint4 t20[BN / 32], p0[BN / 32];
-    epiloguePreloadR0<C, false>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
-    wgmma_wait<0>();
-    if (nb == 0 && tid == 0) {
+      epilogueFinishH<C>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
+    } else {
+      float acc[BN / 2];
+      {
+        const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
+        mbar_wait(bW + cur, ph);
+        stepF16N<BN, 0>(acc, sA_u, sW_u + (uint32_t)(cur * W_STG));
+        ++wTick;
+      }
 #pragma unroll
-      for (int e = W_RING - 1; e >= 1; --e) {
-        const int oldT = wTick - e, nxtT = oldT + W_RING;
-        if ((nxtT / NSL) < 2) {
-          const int rslot = oldT % W_RING;
-          mbar_expect(bW + rslot, W_STG);
-          tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+      for (int ks = 1; ks < NSL; ++ks) {
+        const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
+        mbar_wait(bW + cur, ph);
+        stepF16N<BN, 1>(acc, sA_u + (uint32_t)(ks * 8192), sW_u + (uint32_t)(cur * W_STG));
+        const int oldT = wTick - (W_RING - 1), nxtT = oldT + W_RING;
+        if (ks >= (W_RING - 1) && (nxtT / NSL) < 2) {
+          if constexpr (W_RING == 3) { wgmma_wait<2>(); } else { wgmma_wait<1>(); }
+          if (tid == 0) {
+            const int rslot = oldT % W_RING;
+            mbar_expect(bW + rslot, W_STG);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+          }
+        }
+        ++wTick;
+      }
+      uint4 t20[BN / 32], p0[BN / 32];
+      epiloguePreloadR0<C, false>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
+      wgmma_wait<0>();
+      if (nb == 0 && tid == 0) {
+#pragma unroll
+        for (int e = W_RING - 1; e >= 1; --e) {
+          const int oldT = wTick - e, nxtT = oldT + W_RING;
+          if ((nxtT / NSL) < 2) {
+            const int rslot = oldT % W_RING;
+            mbar_expect(bW + rslot, W_STG);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+          }
         }
       }
+      epilogueFinish<C, false>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, 1.f);
     }
-    epilogueFinish<C, false>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, 1.f);
   }
 #endif
 }
 
 
-template <int C>
+template <int C, bool HACC = false>
 __global__ void __launch_bounds__(128, 2)
 toutW90F16R3K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -735,46 +895,88 @@ toutW90F16R3K(const __grid_constant__ Params p) {
   }
 #pragma unroll
   for (int nb = 0; nb < 2; ++nb) {
-    float acc[BN / 2];
     uint4 t20[BN / 32], p0[BN / 32];
-    {
-      const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
-      mbar_wait(bW + cur, ph);
-      stepF16N<BN, 0>(acc, sA_u, sW_u + (uint32_t)(cur * W_STG));
-      ++wTick;
-    }
-#pragma unroll
-    for (int ks = 1; ks < NSL; ++ks) {
-      if (ks == NSL - 1) {
-        epiloguePreloadR0<C, false, true>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
+    if constexpr (HACC) {
+      uint32_t acc[BN / 4];
+      {
+        const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
+        mbar_wait(bW + cur, ph);
+        stepF16NH<BN, 0>(acc, sA_u, sW_u + (uint32_t)(cur * W_STG));
+        ++wTick;
       }
-      const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
-      mbar_wait(bW + cur, ph);
-      stepF16N<BN, 1>(acc, sA_u + (uint32_t)(ks * 8192), sW_u + (uint32_t)(cur * W_STG));
-      const int oldT = wTick - (W_RING - 1), nxtT = oldT + W_RING;
-      if (ks >= (W_RING - 1) && (nxtT / NSL) < 2) {
-        if constexpr (W_RING == 3) { wgmma_wait<2>(); } else { wgmma_wait<1>(); }
-        if (tid == 0) {
-          const int rslot = oldT % W_RING;
-          mbar_expect(bW + rslot, W_STG);
-          tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+#pragma unroll
+      for (int ks = 1; ks < NSL; ++ks) {
+        if (ks == NSL - 1) {
+          epiloguePreloadR0<C, false, true>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
+        }
+        const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
+        mbar_wait(bW + cur, ph);
+        stepF16NH<BN, 1>(acc, sA_u + (uint32_t)(ks * 8192), sW_u + (uint32_t)(cur * W_STG));
+        const int oldT = wTick - (W_RING - 1), nxtT = oldT + W_RING;
+        if (ks >= (W_RING - 1) && (nxtT / NSL) < 2) {
+          if constexpr (W_RING == 3) { wgmma_wait<2>(); } else { wgmma_wait<1>(); }
+          if (tid == 0) {
+            const int rslot = oldT % W_RING;
+            mbar_expect(bW + rslot, W_STG);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+          }
+        }
+        ++wTick;
+      }
+      wgmma_wait<0>();
+      if (nb == 0 && tid == 0) {
+#pragma unroll
+        for (int e = W_RING - 1; e >= 1; --e) {
+          const int oldT = wTick - e, nxtT = oldT + W_RING;
+          if ((nxtT / NSL) < 2) {
+            const int rslot = oldT % W_RING;
+            mbar_expect(bW + rslot, W_STG);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+          }
         }
       }
-      ++wTick;
-    }
-    wgmma_wait<0>();
-    if (nb == 0 && tid == 0) {
+      epilogueFinishH<C, true>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
+    } else {
+      float acc[BN / 2];
+      {
+        const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
+        mbar_wait(bW + cur, ph);
+        stepF16N<BN, 0>(acc, sA_u, sW_u + (uint32_t)(cur * W_STG));
+        ++wTick;
+      }
 #pragma unroll
-      for (int e = W_RING - 1; e >= 1; --e) {
-        const int oldT = wTick - e, nxtT = oldT + W_RING;
-        if ((nxtT / NSL) < 2) {
-          const int rslot = oldT % W_RING;
-          mbar_expect(bW + rslot, W_STG);
-          tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+      for (int ks = 1; ks < NSL; ++ks) {
+        if (ks == NSL - 1) {
+          epiloguePreloadR0<C, false, true>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
+        }
+        const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
+        mbar_wait(bW + cur, ph);
+        stepF16N<BN, 1>(acc, sA_u + (uint32_t)(ks * 8192), sW_u + (uint32_t)(cur * W_STG));
+        const int oldT = wTick - (W_RING - 1), nxtT = oldT + W_RING;
+        if (ks >= (W_RING - 1) && (nxtT / NSL) < 2) {
+          if constexpr (W_RING == 3) { wgmma_wait<2>(); } else { wgmma_wait<1>(); }
+          if (tid == 0) {
+            const int rslot = oldT % W_RING;
+            mbar_expect(bW + rslot, W_STG);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+          }
+        }
+        ++wTick;
+      }
+      wgmma_wait<0>();
+      if (nb == 0 && tid == 0) {
+#pragma unroll
+        for (int e = W_RING - 1; e >= 1; --e) {
+          const int oldT = wTick - e, nxtT = oldT + W_RING;
+          if ((nxtT / NSL) < 2) {
+            const int rslot = oldT % W_RING;
+            mbar_expect(bW + rslot, W_STG);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+          }
         }
       }
+      epilogueFinish<C, false, true>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, 1.f);
     }
-    epilogueFinish<C, false, true>(acc, t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q, 1.f);
   }
 #endif
 }
@@ -1749,14 +1951,21 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
   p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
 
   if (mode == 2) {
+    static const bool hacc = !(getenv("AF3_TOUTW16_HACC") && !atoi(getenv("AF3_TOUTW16_HACC")));
     if (v2 >= 3 && ptrAligned && C <= 448) {
       constexpr int BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
       p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, BN,
                        CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
       constexpr int sm = (C / 64) * 8192 + W_RING * BN * 64 * 2 + 128;
-      static LF_TLS bool attrR3 = false;
-      if (!attrR3) { smemAttrNamed((toutW90F16R3K<C>), (size_t)sm, "toutw90::toutW90F16R3K"); attrR3 = true; }
-      toutW90F16R3K<C><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
+      if (hacc) {
+        static LF_TLS bool attrR3H = false;
+        if (!attrR3H) { smemAttrNamed((toutW90F16R3K<C, true>), (size_t)sm, "toutw90::toutW90F16R3K<H>"); attrR3H = true; }
+        toutW90F16R3K<C, true><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
+      } else {
+        static LF_TLS bool attrR3 = false;
+        if (!attrR3) { smemAttrNamed((toutW90F16R3K<C, false>), (size_t)sm, "toutw90::toutW90F16R3K"); attrR3 = true; }
+        toutW90F16R3K<C, false><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
+      }
       return true;
     }
     if (v2 == 2 && ptrAligned && C <= 448) {
@@ -1764,9 +1973,15 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
       p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, BN);
       constexpr int pa = 16384 + 2 * C * 4, pc = W_RING * BN * 64 * 2;
       constexpr int sm = (C / 64) * 8192 + (pa > pc ? pa : pc) + 128;
-      static LF_TLS bool attrR2 = false;
-      if (!attrR2) { smemAttrNamed((toutW90F16R2K<C>), (size_t)sm, "toutw90::toutW90F16R2K"); attrR2 = true; }
-      toutW90F16R2K<C><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
+      if (hacc) {
+        static LF_TLS bool attrR2H = false;
+        if (!attrR2H) { smemAttrNamed((toutW90F16R2K<C, true>), (size_t)sm, "toutw90::toutW90F16R2K<H>"); attrR2H = true; }
+        toutW90F16R2K<C, true><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
+      } else {
+        static LF_TLS bool attrR2 = false;
+        if (!attrR2) { smemAttrNamed((toutW90F16R2K<C, false>), (size_t)sm, "toutw90::toutW90F16R2K"); attrR2 = true; }
+        toutW90F16R2K<C, false><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
+      }
       return true;
     }
     if (v2 == 1 && ptrAligned) {

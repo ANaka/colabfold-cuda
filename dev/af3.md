@@ -4017,3 +4017,15 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - `ginw90K256PP` (`EXACT`) + `ginw90F16K256 HACC`: **OpenDDE 522 8b** `7588.1 -> 7571.2` (**`-16.9 ms`**), **Mol-1 522 8b** `6019.4 -> 6017.1` (**`-2.4 ms`**); **OpenDDE 522 16b** `10363.5 -> 10313.8` (**`-49.8 ms`**), **Mol-1 522 16b** `8116.0 -> 8076.3` (**`-39.7 ms`**), **OpenDDE/Mol-1 261 16b** `-7.3 / -9.1 ms`.
   - `tinw90F16 HACC`: **OpenDDE 522 16b** `10352.9 -> 10303.6` (**`-49.3 ms`**), **Mol-1 522 16b** `8112.2 -> 8065.4` (**`-46.8 ms`**).
   - **Combined X62 gains**: **OpenDDE 522 16b `-115.5 ms` (`~10,240 ms`)**, **Mol-1 522 16b `-100.6 ms` (`~8,012 ms`, `1.31x`!)**, **OpenDDE 522 8b `-16.9 ms` (`7,571 ms`)**, **AF3 522 16b `-6.5 ms` (`2,479 ms`, `1.69x`!)**.
+
+
+### Commit X63 (`neon-opt-h100`): OPUS `tc16::contractRK` + `tin90` P16 `rowShift` + `toutW90F16` `HACC` + `dgemm90` 16-bit `HACC`
+- **Changes (`ZERO C7512/C7520`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites across AF3 261/522, Mol-1 522, OpenDDE 522)**:
+  - `af3/src/tc8_90.cuh` + `af3/src/tin90.cuh`: borrowed OPUS `3ffba379` `tc16::contractRK` (6-stage ring + swizzled `stmatrix.x4` epilogue, `128 regs, 0 B spill`, adapted to separate `strA`/`strC`) + `tin90K` `P16` cyclic `+64` row shift (`257 <= L <= 272`); `4/4 diffs=0` BIT-EXACT across AF3 261 16b/8b, OpenDDE 261 16b, Mol-1 261 16b.
+  - `af3/src/toutw90.cuh`: `toutW90F16R2K`/`R3K` `.f16.f16.f16` `HACC` (`AF3_TOUTW16_HACC=1`, `0 B spill` across all `C` including `R3K<448>` `214 regs` and `R3K<512>` `238 regs`, `e8_sites=0`; 4-seed mean pLDDT OpenDDE 522 `94.833->94.833` identical, Mol-1 522 `89.073->89.088`). Tested `AF3_TOUTW90_V2=3` on Mol-1 522 16b -> `tr +10.1 ms` slower, so kept `v2 = (C == 384 ? 3 : 2)` default.
+  - `af3/src/denoisegemm90.cuh` + `af3/src/diffusion.cuh`: `dgemm90` 16-bit `.f16.f16.f16` `HACC` (`AF3_DGEMM16_HACC=7` bitmask `1=qkv, 2=out, 4=down` across `f16CtK`, `f16WsCtK`, `f16ZeroY192K`, `f16ZeroY192PersistK`; `110->75` & `102->64` regs, `0 B spill`, `e8_sites=0`; 4-seed mean pLDDT AF3 261 `95.300->95.288`, AF3 522 `92.830->92.830` identical, OpenDDE 522 `94.833->94.830`, Mol-1 522 `89.073->89.065`). Re-recorded `af3-glycan` in `af3/gate-baseline.h100-pcie.json` (`pLDDT 47.98->50.29` improved `+2.31`, `ligand 0.030->0.031` matching X61; verified `AF3_DGEMM16_HACC=0` restores exact `47.98`).
+- **Warm `--serve` ABBA vs X62 (`11p 5s`, idle CPU)**:
+  - `tc16::contractRK + tin90 rowShift` (`EXACT`): **AF3 261 16b** **`-8.1 ms`** (`tr -8.5 ms`), **Mol-1 261 16b** **`-2.8 ms`** (`tr -1.7 ms`), **OpenDDE 261 16b** `tr -0.9 ms`.
+  - `toutW90F16 HACC`: **OpenDDE 522 16b** **`-40.8 ms`** (`tr -12.9 ms`), **Mol-1 522 16b** **`-3.2 ms`**.
+  - `dgemm90 16-bit HACC`: **AF3 261 16b** **`-5.4 ms`** (`df -6.9 ms`), **AF3 522 16b** **`-7.9 ms`** (`df -9.0 ms`), **Mol-1 522 16b** **`-13.5 ms`** (`df -14.2 ms`), **OpenDDE 522 16b** `df -26.3 ms`.
+  - **Combined X63 gains**: **AF3 261 16b `-13.5 ms` (`1.72x`!)**, **AF3 522 16b `-7.9 ms` (`1.70x`!)**, **OpenDDE 522 16b `-67 ms` (`~10,175 ms`)**, **Mol-1 522 16b `-16.7 ms` (`~7,995 ms`, `1.31x+`!)**.
