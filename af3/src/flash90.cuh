@@ -1213,7 +1213,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
 #pragma unroll
         for (int t = 0; t < BT / 2 - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
       } else {
-        for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+        // H100A b308f4af: peel t==0 init before steady loop for long streamed grids.
+        if (tiles > 1) {
+          attend(0, std::integral_constant<int, BK>{});
+          ++u;
+#pragma unroll 1
+          for (int t = 1; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+        }
       }
       attend(tiles - 1, std::integral_constant<int, TAIL_K>{});
       ++u;
