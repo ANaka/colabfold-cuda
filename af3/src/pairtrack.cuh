@@ -2042,6 +2042,19 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
                         int ntr = 0) {
   return lnNormHeads(pair, norm, raw, rows, C, heads, pre + ".actNormScale", pre + ".actNormOffset", pre + ".pairBiasProjection", ntr);
 }
+// Grid-attention bias row pitch (halves). The flash kernels TMA one 64-half bias row per key tile; at the old pitch of 8
+// halves every other row of a 1,000- or 1,400-token bias started 16 bytes into a 32-byte sector. Rows padded to 32 halves
+// (64 bytes) - or to 16 where toutGin90K's edge mode (n % 64 in 1..16) pads the last tile only that far: byte-identical
+// output, GH200 trunk -257 / -372 ms at 1,400 (16-bit / 8-bit), -28 / -131 ms at 1,000 (ChatGPT, after astra 8775d0ed's
+// diffusion bias alignment). AF3_GBIAS_ALIGN=8: the old pitch; 16/32/64: that alignment everywhere.
+inline int gridBiasStride(int n) {
+  static const int env = getenv("AF3_GBIAS_ALIGN") ? atoi(getenv("AF3_GBIAS_ALIGN")) : 0;
+  static const bool hop = hopperKernels();
+  const int a = (env == 8 || env == 16 || env == 32 || env == 64) ? env
+              : (!hop || n > 1400) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 32;   // (default: Hopper, up to the measured 1,400)
+  return (n + a - 1) / a * a;
+}
+
 // the pair's row `row` (of C channels) as a float* base in whichever storage PAIR16 says it has
 // Grid attention over the pair, rows (tr = false) or columns (tr = true), residual added.
 template <class T>
@@ -2054,7 +2067,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     // on the gate quarter), the flash kernel, and the output projection (with outputProjectionBias) added into
     // the pair (RoseTTAFold3 on 5CAJ: trunk 385.5 -> 295.2 ms warm / 428.4 -> 344.3 ms cold, -90.3 ms / -23.4%)
     if (C == 128 && Wd == 128 && heads <= 16 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED) {
-      int stride = (n + 7) / 8 * 8;
+      int stride = gridBiasStride(n);
       const bool fusedRowGin = !tr && tout90::FUSE_GIN.done && tout90::FUSE_GIN.stride == stride && tout90::FUSE_GIN.heads == heads;
       const bool fusedColGin = tr && gout90::FUSE_GIN.done;
       const bool fusedGin = fusedRowGin || fusedColGin;
@@ -2231,7 +2244,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       linear<T, float>(lnc, raw + r0 * heads, r, C, heads, pre + ".pairBiasProjection");
     }
   }
-  int stride = (n + 7) / 8 * 8;
+  int stride = gridBiasStride(n);
   constexpr bool fast = std::is_same_v<T, half>;
   T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
   if (gFused) {}
@@ -2484,11 +2497,15 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
         const bool q8 = k8 && q8on;
         static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
-        const bool extend = k8 ? q8 && n <= 13 * fl90::BK : n <= 1400;
+        // (8-bit: row gin fused into toutGin90K up to 1,400 tokens, as neon 989d9ade - was 13 * BK = 832. GH200 8b totals -34 / -70 /
+        // -55 ms at 1,000 / 1,200 / 1,400; not bit-identical (the fused path's own Q/K rounding) but as close to the 16-bit fold or
+        // closer: CA RMSD 0.709 vs 0.713, 0.797 vs 0.926, 2.447 vs 2.633 A. AF3_CHAIN8_MAX=832: the old bound)
+        static const int ext8 = std::min(1400, getenv("AF3_CHAIN8_MAX") ? atoi(getenv("AF3_CHAIN8_MAX")) : 1400);
+        const bool extend = k8 ? q8 && n <= ext8 : n <= 1400;
         if (chain && extend && R == maxR && R < (size_t)n) {
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
-                               (size_t)heads * n * ((n + 7) / 8 * 8) * sizeof(half);
+                               (size_t)heads * n * gridBiasStride(n) * sizeof(half);
           static const bool chainAll = !(getenv("AF3_GRID_CHAIN") && atoi(getenv("AF3_GRID_CHAIN")) == 1);   // (as the grid's own, above)
           if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
               !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
@@ -2500,7 +2517,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // on a GH200, -2.0 to -5.6 ms of trunk; never under the fused triangle path's own 80. AF3_TOUTGIN8_MIN=320: the old floor)
         static const int tg8Min = getenv("AF3_TOUTGIN8_MIN") ? atoi(getenv("AF3_TOUTGIN8_MIN")) : 0;
         if (R == (size_t)n && (!k8 || (q8 && (toutGinMode >= 2 || n >= std::max(tg8Min, FUSED_WIDE_MIN_TOKENS))))) {
-          const int stride = (n + 7) / 8 * 8;
+          const int stride = gridBiasStride(n);
           const std::string gPre = pre + ".pairAttention1";
           const std::string qkvg = qkvgWeight(gPre, C, Wd, true);
           const std::string wb = paddedColumns(gPre + ".pairBiasProjection", C, heads, 16);

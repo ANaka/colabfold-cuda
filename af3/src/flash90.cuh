@@ -326,10 +326,10 @@ struct RBLay {
   // H100A 31bcd0bd / 7e005126: streamed half (NST=4) and streamed E4M3 (NST>=5) layouts.
   static constexpr bool STREAM_HALF = NO_GATE && !RB && !KEEP_KV;
   static constexpr bool STREAM_E8 = K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5;
-  static_assert(!STREAM_HALF || (R == 4 && TQ == 1 && NST == 4));
-  // (five consumer groups, MIXED PIPE, or STREAM_HALF: full producer WG for setmaxnreg; STREAM_E8 keeps 32-thr producer
-  //  so ptxas stays out of C7511 WGMMA serialization on looped E8 streams)
-  static constexpr bool BIG_PROD = (R == 5 || (PIPE && MIXED) || STREAM_HALF);
+  static_assert(!STREAM_HALF || (R == 4 && TQ == 1 && (NST == 3 || NST == 4)));
+  // (five consumer groups, MIXED PIPE, STREAM_HALF, or pipelined FP16 LONG_BIAS: full producer WG for setmaxnreg;
+  //  STREAM_E8 keeps 32-thr producer so ptxas stays out of C7511 WGMMA serialization on looped E8 streams)
+  static constexpr bool BIG_PROD = (R == 5 || (PIPE && MIXED) || STREAM_HALF || (PIPE && LONG_BIAS && !K8));
   static constexpr int THREADS = R * 128 + (BIG_PROD ? 128 : 32);
 };
 static_assert(RBLay<4, 4, 32, true, true, true, true>::BYTES <= 232448, "flash90 RB 4s (Q8) smem");
@@ -345,20 +345,21 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PIPE = false, bool PEAKS = false, int EXP_FMA = 0, bool EARLY_REL = false>
-__global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_GATE && !RB && !KEEP_KV)) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_GATE && !RB && !KEEP_KV) || (PIPE && LONG_BIAS && !K8)) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   static_assert(!CL2 || MIXED, "flash90 CL2 requires MIXED");
   static_assert(!PIPE || (MIXED && NST == 4 && SHORT_K && TAIL_K == 16 && R == 4 && D == 32)
-                      || (NO_GATE && !RB && !KEEP_KV && R == 4 && D == 32 && NST == 4)
+                      || (NO_GATE && !RB && !KEEP_KV && R == 4 && D == 32 && (NST == 3 || NST == 4))
+                      || (LONG_BIAS && !K8 && R == 4 && D == 32 && (NST == 3 || NST == 4))
                       || (K8 && Q8 && !GATED && !RB && !KEEP_KV && R == 4 && D == 32 && NST >= 5),
-                "flash90 PIPE requires MIXED NST=4 TAIL_K=16, STREAM_HALF, or STREAM_E8");
+                "flash90 PIPE requires MIXED NST=4 TAIL_K=16, STREAM_HALF, LONG_BIAS, or STREAM_E8");
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, TQ_OV, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, (int)sizeof(OT), PIPE, TAIL_K>;
   constexpr bool fixed = L::FIXED, fixed5 = L::FIXED5, compactKV = L::COMPACT_KV, compactBias = L::COMPACT_BIAS;
   // H100A d378f349: 6-stage streamed FP8 (panel=16 for 17/18 tiles, panel=20 for 21/22 tiles) cycles 4 slots + 2 dedicated tail slots.
   constexpr int panel = (NST == 6 && K8 && Q8 && !RB && !KEEP_KV && !GATED && !MIXED) ? BT : 0;
   static_assert(!panel || (K8 && (panel == 16 || panel == 20)));
-  constexpr bool all4Widths = L::STREAM_HALF || (L::STREAM_E8 && !GATED);
+  constexpr bool all4Widths = L::STREAM_HALF || (L::STREAM_E8 && !GATED) || (LONG_BIAS && !K8);
   constexpr int tailT = fixed5 ? 4 : 8;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
@@ -514,7 +515,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   // are in shared memory before the one ahead of it is done
   if (wg == R) {                          // ---- the loads
     if constexpr (R == 5) { asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory"); }
-    else if constexpr ((PIPE && MIXED) || L::STREAM_HALF) { asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory"); }
+    else if constexpr ((PIPE && MIXED) || L::STREAM_HALF || (PIPE && LONG_BIAS && !K8)) { asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory"); }
     if ((tid & 127) == 0) {
       uint32_t u = 0, k = 0, bPhase = 0;
       int curCmb = -1;
@@ -670,7 +671,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   }
   // ---- row wg's softmax: this thread rows g and g + 8 of the warp's 16 queries, columns 2 tig (+1) of each 8-key block
   if constexpr (R == 5) { asm volatile("setmaxnreg.inc.sync.aligned.u32 88;\n" ::: "memory"); }
-  else if constexpr ((PIPE && MIXED) || L::STREAM_HALF) { asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory"); }
+  else if constexpr ((PIPE && MIXED) || L::STREAM_HALF || (PIPE && LONG_BIAS && !K8)) { asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory"); }
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
   static_assert(L::O_ONES < (1 << 18), "flash90 O_ONES must fit 14-bit WGMMA LDO");
@@ -689,6 +690,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   constexpr bool HOIST_START = !KEEP_KV && !fixed && !compactKV && R <= 4 && !panel;
   const uint32_t k0Stage = HOIST_START ? __shfl_sync(~0u, su(smem) + (uint32_t)(RB ? 0 : TQ * BIAS_B) + kvOff, 0) : 0u;
   const uint32_t v0Stage = k0Stage + K_B;
+  const uint64_t kd0Stage = (HOIST_START && !K8 && D == 32) ? desc64(k0Stage) : 0ull;
   const uint32_t startBaseS = HOIST_START ? __shfl_sync(~0u, (v0Stage >> 4) + ((su(smem + L::O_ONES) - v0Stage) << 12), 0) : 0u;
   const uint32_t startStepS = ((uint32_t)stageBytes >> 4) - ((uint32_t)stageBytes << 12);
   auto runConsumer = [&](auto shortTag) {
@@ -1110,7 +1112,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
                                   : (su(smem) + sBytes + (RB ? 0u : (uint32_t)(TQ * BIAS_B)) + kvOff);
         fenceR(S);
         wgFence();
-        if constexpr (N == 16 && !K8) {
+        if constexpr (HOIST_START && !K8 && D == 32 && !compactKV && !fixed) {
+          const uint64_t kd = kd0Stage + (uint64_t)((uint32_t)s * ((uint32_t)stageBytes >> 4));
+          if constexpr (N == 16) { mmaSTail(S, qa[0], kd); mmaSTail(S, qa[1], kd + 2ull); }
+          else if constexpr (N == 32) { mmaSHalf(S, qa[0], kd); mmaSHalf(S, qa[1], kd + 2ull); }
+          else if constexpr (N == 48) { mmaS48(S, qa[0], kd); mmaS48(S, qa[1], kd + 2ull); }
+          else { mmaS(S, qa[0], kd); mmaS(S, qa[1], kd + 2ull); }
+        } else if constexpr (N == 16 && !K8) {
 #pragma unroll
           for (int ks = 0; ks < D / 16; ++ks) mmaSTail(S, qa[ks], desc64(kS + ks * 32));
         } else if constexpr (N == 16) {
@@ -1632,16 +1640,18 @@ inline void oddQueries(const Params& p, int tiles, int sms) {
   else if (tiles == 7) mixedQueries<E8, 7>(p, sms);
   else mixedQueries<E8, 9>(p, sms);
 }
-// Resident bias for 769..832 (13 half tiles) and 833..896 (14 E4M3 tiles) on 114 SMs (H100A 04f2748).
-template <bool E8, int LAST>
-inline void longBias(const Params& p, int sms) {
-  constexpr int tiles = E8 ? 14 : 13;
-  using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, tiles, 0, !E8, false, true>;
-  static_assert(Layout::BYTES <= 232448, "flash90 longBias smem");
-  static const bool lbPeaks = !(getenv("AF3_FL_LB_PEAKS") && !atoi(getenv("AF3_FL_LB_PEAKS")));
-  auto go = [&](auto peaksTag) {
-    constexpr bool PK = decltype(peaksTag)::value;
-    auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, true, false, LAST < BK, tiles, false, 0, LAST, !E8, false, true, false, false, false, PK>;
+// Resident bias for 577..640 (10 half tiles, e.g. L=600) with NO_GATE, doKk, PEAKS, LAST<=16/32/48/64, BIG_PROD stepPipe (NST=4 PIPE=2 default), and PDL.
+template <int LAST>
+inline void medBias(const Params& p, int sms) {
+  static const int medNst  = getenv("AF3_FL_MED_NST")  ? atoi(getenv("AF3_FL_MED_NST"))  : 4; // 3 or 4
+  static const int medPipe = getenv("AF3_FL_MED_PIPE") ? atoi(getenv("AF3_FL_MED_PIPE")) : 2; // 0=off, 1=pipe, 2=pipe+erel
+  auto go = [&](auto nstTag, auto pipeTag, auto erelTag) {
+    constexpr int NST_M = decltype(nstTag)::value;
+    constexpr bool usePipe = decltype(pipeTag)::value;
+    constexpr bool useErel = decltype(erelTag)::value;
+    using Layout = RBLay<4, NST_M, 32, false, false, false, true, false, 10, 0, true, false, true, false, 2, usePipe>;
+    static_assert(Layout::BYTES <= 232448, "flash90 medBias smem");
+    auto kernel = flash90K<4, NST_M, half, 1, 32, false, false, false, true, true, false, LAST < BK, 10, false, 0, LAST, true, false, true, false, false, usePipe, true, 0, useErel>;
     static LF_TLS bool ready = false;
     if (!ready) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -1649,8 +1659,40 @@ inline void longBias(const Params& p, int sms) {
     }
     trunkPdlLaunch<3>(kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
-  if (lbPeaks) go(std::true_type{});
-  else         go(std::false_type{});
+  auto goPipe = [&](auto nstTag) {
+    if (medPipe >= 2) go(nstTag, std::true_type{}, std::true_type{});
+    else if (medPipe == 1) go(nstTag, std::true_type{}, std::false_type{});
+    else go(nstTag, std::false_type{}, std::false_type{});
+  };
+  if (medNst == 4) goPipe(std::integral_constant<int, 4>{});
+  else             goPipe(std::integral_constant<int, 3>{});
+}
+// Resident bias for 769..832 (13 half tiles) and 833..896 (14 E4M3 tiles) on 114 SMs (H100A 04f2748).
+template <bool E8, int LAST>
+inline void longBias(const Params& p, int sms) {
+  constexpr int tiles = E8 ? 14 : 13;
+  static const bool lbPeaks = !(getenv("AF3_FL_LB_PEAKS") && !atoi(getenv("AF3_FL_LB_PEAKS")));
+  static const int lbPipe = getenv("AF3_FL_LB_PIPE") ? atoi(getenv("AF3_FL_LB_PIPE")) : 1; // 0=off, 1=pipe, 2=pipe+erel (FP16 only)
+  auto go = [&](auto pipeTag, auto peaksTag, auto erelTag) {
+    constexpr bool usePipe = decltype(pipeTag)::value;
+    constexpr bool PK = decltype(peaksTag)::value;
+    constexpr bool useErel = decltype(erelTag)::value;
+    using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, tiles, 0, !E8, false, true, false, 2, usePipe>;
+    static_assert(Layout::BYTES <= 232448, "flash90 longBias smem");
+    auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, true, false, LAST < BK, tiles, false, 0, LAST, !E8, false, true, false, false, usePipe, PK, 0, useErel>;
+    static LF_TLS bool ready = false;
+    if (!ready) {
+      CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+      ready = true;
+    }
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+  };
+  if constexpr (!E8) {
+    if (lbPipe >= 2) { go(std::true_type{}, std::true_type{}, std::true_type{}); return; }
+    if (lbPipe == 1) { go(std::true_type{}, std::true_type{}, std::false_type{}); return; }
+  }
+  if (lbPeaks) go(std::false_type{}, std::true_type{}, std::false_type{});
+  else         go(std::false_type{}, std::false_type{}, std::false_type{});
 }
 // Four query tiles per round. Keep the keys and values from the first
 // round in shared memory and stream only the bias for later rounds (H100A 37ba35e).
@@ -1672,14 +1714,16 @@ inline void keepKV(const Params& p) {
 template <int LAST>
 inline void streamRows16(const Params& p, int sms) {
   static const bool s16Peaks = !(getenv("AF3_FL_S16_PEAKS") && !atoi(getenv("AF3_FL_S16_PEAKS")));
-  static const int s16Pipe = getenv("AF3_FL_S16_PIPE") ? atoi(getenv("AF3_FL_S16_PIPE")) : 2; // 0=off, 1=pipe, 2=pipe+erel
-  auto go = [&](auto pipeTag, auto peaksTag, auto erelTag) {
+  static const int s16Pipe = getenv("AF3_FL_S16_PIPE") ? atoi(getenv("AF3_FL_S16_PIPE")) : 1; // 0=off, 1=pipe, 2=pipe+erel
+  static const int s16Nst  = getenv("AF3_FL_S16_NST")  ? atoi(getenv("AF3_FL_S16_NST"))  : 3; // 3 or 4
+  auto go = [&](auto nstTag, auto pipeTag, auto peaksTag, auto erelTag) {
+    constexpr int NST_S = decltype(nstTag)::value;
     constexpr bool usePipe = decltype(pipeTag)::value;
     constexpr bool PK = decltype(peaksTag)::value;
     constexpr bool useErel = decltype(erelTag)::value;
-    using Layout = RBLay<4, 4, 32, false, false, false, false, false, 8, 0, true, false, false, false, 2, usePipe>;
+    using Layout = RBLay<4, NST_S, 32, false, false, false, false, false, 8, 0, true, false, false, false, 2, usePipe>;
     static_assert(Layout::BYTES <= 232448, "flash90 streamRows16 smem");
-    auto kernel = flash90K<4, 4, half, 1, 32, false, false, false, false, false, false, LAST < BK, 8, false, 0, LAST, true, false, false, false, false, usePipe, PK, 0, useErel>;
+    auto kernel = flash90K<4, NST_S, half, 1, 32, false, false, false, false, false, false, LAST < BK, 8, false, 0, LAST, true, false, false, false, false, usePipe, PK, 0, useErel>;
     static LF_TLS bool ready = false;
     if (!ready) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -1687,10 +1731,14 @@ inline void streamRows16(const Params& p, int sms) {
     }
     trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
-  if (s16Pipe >= 2) go(std::true_type{}, std::true_type{}, std::true_type{});
-  else if (s16Pipe == 1) go(std::true_type{}, std::true_type{}, std::false_type{});
-  else if (s16Peaks) go(std::false_type{}, std::true_type{}, std::false_type{});
-  else go(std::false_type{}, std::false_type{}, std::false_type{});
+  auto goPipe = [&](auto nstTag) {
+    if (s16Pipe >= 2) go(nstTag, std::true_type{}, std::true_type{}, std::true_type{});
+    else if (s16Pipe == 1) go(nstTag, std::true_type{}, std::true_type{}, std::false_type{});
+    else if (s16Peaks) go(nstTag, std::false_type{}, std::true_type{}, std::false_type{});
+    else go(nstTag, std::false_type{}, std::false_type{}, std::false_type{});
+  };
+  if (s16Nst == 4) goPipe(std::integral_constant<int, 4>{});
+  else             goPipe(std::integral_constant<int, 3>{});
 }
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
@@ -1737,6 +1785,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                  { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
           }
           oddQueries<false>(p, qt1, sms);
+          continue;
+        }
+        static const bool medOn = !(getenv("AF3_FL_MED") && !atoi(getenv("AF3_FL_MED")));
+        if (medOn && rb && sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= 577 && n <= 640 && r >= 16) {
+          const int last = (n - 1) % BK + 1;
+          if (last <= 16) medBias<16>(p, sms);
+          else if (last <= 32) medBias<32>(p, sms);
+          else if (last <= 48) medBias<48>(p, sms);
+          else medBias<BK>(p, sms);
           continue;
         }
         if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {

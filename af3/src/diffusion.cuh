@@ -1663,7 +1663,9 @@ inline void prepareTransformer(const float* pairCond, int n) {
     }
   }
   // the pair logits of every block, from the (fold-constant) pair conditioning
-  tc.stride = (n + 7) / 8 * 8;
+  const int dbShort = getenv("AF3_DBIAS_SHORT") ? atoi(getenv("AF3_DBIAS_SHORT")) : 32;
+  const int dbAlign = (dbShort >= 16 && n <= 288 && (dbShort == 16 || dbShort == 32 || dbShort == 64)) ? dbShort : 8;
+  tc.stride = (n + dbAlign - 1) / dbAlign * dbAlign;
   tc.pn16 = nullptr; tc.kept = 0; tc.oneBlock = false;      // (an earlier fold's, in a resident process)
   // (recomputing costs a step time - 2.3 s of a 2096-token fold - so only where every block's biases would
   // not fit with room to spare)
