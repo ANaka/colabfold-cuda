@@ -1706,6 +1706,13 @@ struct TransformerCache {
 };
 inline LF_TLS TransformerCache TCACHE;
 
+// H100A 8775d0ed: align cached diffusion bias rows to 64 bytes (32 halfs) so TMA 64-half rows never split 32B sectors.
+inline int diffusionBiasStride(int n, int heads) {
+  static const int mode = getenv("AF3_DIFF_BIAS64") ? atoi(getenv("AF3_DIFF_BIAS64")) : 1;
+  const bool aligned = hopperKernels() && heads == 16 && (mode == 1 ? (n <= 1400) : (mode == 2 ? (n > 576 && n <= 1400) : false));
+  return aligned ? ((n + 31) / 32 * 32) : ((n + 7) / 8 * 8);
+}
+
 inline void prepareTransformer(const float* pairCond, int n) {
   const std::string T = "diffusion.transformer";
   int C = (int)M.meta(T + ".channels"), Cc = (int)M.meta(T + ".condChannels"), Cz = (int)M.meta(T + ".pairChannels");
@@ -1765,7 +1772,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
     }
   }
   // the pair logits of every block, from the (fold-constant) pair conditioning
-  tc.stride = (n + 7) / 8 * 8;
+  tc.stride = diffusionBiasStride(n, heads);
   tc.pn16 = nullptr; tc.kept = 0; tc.oneBlock = false;      // (an earlier fold's, in a resident process)
   // (recomputing costs a step time - 2.3 s of a 2096-token fold - so only where every block's biases would
   // not fit with room to spare)
@@ -1831,7 +1838,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
   // per block: the f32 [h][i][j] logits for the precise path, or (f16 path) only the flash
   // kernel's form - f16, scaled by log2(e), rows padded to 8 - which is half the bytes and all the
   // f16 path reads (the f32 set was 6.7 GB at 2088 tokens)
-  tc.stride = n <= 192 ? (n + 31) / 32 * 32 : (n + 7) / 8 * 8;
+  if (n <= 192) tc.stride = (n + 31) / 32 * 32;
   tc.pairLogits.assign(tc.nblocks, nullptr);
   tc.biasHalf.assign(tc.nblocks, nullptr);
   for (int b = 0; b < tc.nblocks; ++b) {
@@ -3101,18 +3108,18 @@ inline void dtap(const char* name, const float* d, size_t n) {
   if (M.has(k) && M.len(k) == n) check((std::string("  ") + name).c_str(), d, n, k);
 }
 // projection, and the one super block of biases a lazy transformer keeps (a step remakes the rest)
-inline size_t diffusionPrepBytes(size_t pairs) {
+inline size_t diffusionPrepBytes(size_t pairs, int n) {
   const std::string T = "diffusion.transformer";
   size_t Cz = (size_t)M.meta("diffusion.conditioning.pairChannels"), Cp = (size_t)M.meta("diffusion.encoder.pairChannels");
   size_t heads = (size_t)M.meta(T + ".heads"), perSuper = (size_t)M.meta(T + ".blocksPerSuperBlock");
-  return pairs * (Cz * 2 + Cp * 4 + perSuper * heads * 2);
+  return pairs * (Cz * 2 + Cp * 4) + perSuper * heads * (size_t)n * (size_t)diffusionBiasStride(n, (int)heads) * 2;
 }
-// every block's pair logits held whole (what diff.biasesHeld asks): bf16, `heads` per block, rows padded to 8
+// every block's pair logits held whole (what diff.biasesHeld asks): f16, `heads` per block, including row padding
 inline size_t diffusionBiasBytes(size_t n) {
   const std::string T = "diffusion.transformer";
   size_t heads = (size_t)M.meta(T + ".heads"), perSuper = (size_t)M.meta(T + ".blocksPerSuperBlock"), nSB = 0;
   while (hasW(T + ".superBlocks." + std::to_string(nSB) + ".pairLogitsProjection")) ++nSB;
-  return nSB * perSuper * heads * n * ((n + 7) / 8 * 8) * 2;
+  return nSB * perSuper * heads * n * (size_t)diffusionBiasStride((int)n, (int)heads) * 2;
 }
 inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
                                       const float* seqMask, int n, bool pair16 = TRUNK_PAIR16) {

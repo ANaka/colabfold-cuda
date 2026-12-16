@@ -1702,13 +1702,19 @@ template <int LAST>
 inline void streamRows16(const Params& p, int sms) {
   using Layout = RBLay<4, 4, 32, false, false, false, false, false, 8, 0, true>;
   static_assert(Layout::BYTES <= 232448, "flash90 streamRows16 smem");
-  auto kernel = flash90K<4, 4, half, 1, 32, false, false, false, false, false, false, LAST < BK, 8, false, 0, LAST, true>;
-  static LF_TLS bool ready = false;
-  if (!ready) {
-    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
-    ready = true;
-  }
-  trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+  static const bool s16Peaks = !(getenv("AF3_FL_S16_PEAKS") && !atoi(getenv("AF3_FL_S16_PEAKS")));
+  auto go = [&](auto pkTag) {
+    constexpr bool PK = decltype(pkTag)::value;
+    auto kernel = flash90K<4, 4, half, 1, 32, false, false, false, false, false, false, LAST < BK, 8, false, 0, LAST, true, false, false, false, false, PK>;
+    static LF_TLS bool ready = false;
+    if (!ready) {
+      CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+      ready = true;
+    }
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+  };
+  if (s16Peaks) go(std::true_type{});
+  else          go(std::false_type{});
 }
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
@@ -1719,7 +1725,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute((flash90K<R, NST, OT, MB, D>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr = true; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  const size_t per = (size_t)1 << 20;                  // (rows a launch: the work items stay well inside an int)
+  static const long perEnv = getenv("AF3_FL_PER") ? atol(getenv("AF3_FL_PER")) : -1L;
+  const bool canSlice = (D == 32 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half> &&
+                         sms >= 114 && heads == 4 && rows == (size_t)n && GATE_OUT.in);
+  const bool slice8 = canSlice && GATE_OUT.k8 && GATE_OUT.q8;
+  const bool slice16 = canSlice && !GATE_OUT.k8;
+  const size_t autoPer = (slice8 && n >= 960 && n <= 1200) ? (size_t)256
+                       : ((slice8 || slice16) && n > 1200 && n <= 1400) ? (size_t)360
+                       : ((size_t)1 << 20);
+  const size_t per = perEnv > 0 ? (size_t)perEnv : (perEnv == 0 ? ((size_t)1 << 20) : autoPer);
   const size_t posS = ips ? ips : 4 * W;
   const size_t rowS = irs ? irs : (size_t)n * 4 * W;
   for (size_t at = 0; at < rows; at += per) {
@@ -2248,7 +2262,8 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
   constexpr int R = D == 64 ? 2 : 4;
-  const size_t per = (size_t)1 << 20;
+  static const long perEnv8 = getenv("AF3_FL_PER") ? atol(getenv("AF3_FL_PER")) : -1L;
+  const size_t per = perEnv8 > 0 ? (size_t)perEnv8 : ((size_t)1 << 20);
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     Params p{};

@@ -2176,6 +2176,11 @@ struct GridJoinState {
 };
 inline LF_TLS GridJoinState GRID_JOIN;
 
+inline int gridBiasStride(int n) {
+  static const int on = getenv("AF3_GRID_BIAS64") ? atoi(getenv("AF3_GRID_BIAS64")) : 1;
+  return (on && hopperKernels() && n > 832 && n <= 1400) ? ((n + 31) / 32 * 32) : ((n + 7) / 8 * 8);
+}
+
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias) {
@@ -2187,7 +2192,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     // on the gate quarter), the flash kernel, and the output projection (with outputProjectionBias) added into
     // the pair (RoseTTAFold3 on 5CAJ: trunk 385.5 -> 295.2 ms warm / 428.4 -> 344.3 ms cold, -90.3 ms / -23.4%)
     if (C == 128 && Wd == 128 && heads <= 16 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED) {
-      int stride = (n + 7) / 8 * 8;
+      int stride = gridBiasStride(n);
       const bool fusedRowGin = !tr && tout90::FUSE_GIN.done;
       const bool fusedColGin = tr && gout90::FUSE_GIN.done;
       const bool fusedGin = fusedRowGin || fusedColGin;
@@ -2357,7 +2362,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       linear<T, float>(lnc, raw + r0 * heads, r, C, heads, pre + ".pairBiasProjection");
     }
   }
-  int stride = (n + 7) / 8 * 8;
+  int stride = gridBiasStride(n);
   constexpr bool fast = std::is_same_v<T, half>;
   T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
   if (gFused) {}
@@ -2746,7 +2751,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         if (chain && extend && R == maxR && R < (size_t)n) {
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
-                               (size_t)heads * n * ((n + 7) / 8 * 8) * sizeof(half);
+                               (size_t)heads * n * (size_t)gridBiasStride(n) * sizeof(half);
           static const bool chainAll = !(getenv("AF3_GRID_CHAIN") && atoi(getenv("AF3_GRID_CHAIN")) == 1);
           if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
               !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
@@ -2756,7 +2761,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         }
         static const int tgMin8 = getenv("AF3_TOUTGIN_MIN") ? atoi(getenv("AF3_TOUTGIN_MIN")) : 80;
         if (R == (size_t)n && (!k8 || (q8 && n >= tgMin8))) {
-          const int stride = (n + 7) / 8 * 8;
+          const int stride = gridBiasStride(n);
           const std::string gPre = pre + ".pairAttention1";
           const std::string qkvg = qkvgWeight(gPre, C, Wd, true);
           const std::string wb = paddedColumns(gPre + ".pairBiasProjection", C, heads, 16);

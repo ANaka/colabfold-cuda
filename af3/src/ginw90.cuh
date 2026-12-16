@@ -1581,54 +1581,113 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
       if (lane == 0) { mbar_arrive(wEmpty + (w - 1) % NSL); }
     };
 
-    auto epilogue256H = [&](uint32_t (&accH)[64], int b) {
-      fence_regs_u64(accH);
+    auto epilogue256H_q = [&](uint32_t (&accH)[64], int b, int h) {
       const int mtx = lane >> 3, srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
       const uint32_t sw = (uint32_t)(srow & 7);
+      const int col0 = 256 * b + 64 * h;
+      const bool gate = (p.qb != nullptr) && (col0 >= 3 * C);
+      const int gateOff = col0 - 3 * C;
+      uint8_t* sbuf = sStage + (cw * STGN + (eb % STGN)) * STG_BUF;
+      ++eb;
+      const uint32_t sb_u = smem_u32(sbuf);
+      uint32_t hA[8], hB[8];
 #pragma unroll
-      for (int h = 0; h < 4; ++h) {
-        const int col0 = 256 * b + 64 * h;
-        const bool gate = (p.qb != nullptr) && (col0 >= 3 * C);
-        const int gateOff = col0 - 3 * C;
-        uint8_t* sbuf = sStage + (cw * STGN + (eb % STGN)) * STG_BUF;
-        ++eb;
-        const uint32_t sb_u = smem_u32(sbuf);
-        uint32_t hA[8], hB[8];
-#pragma unroll
-        for (int c = 0; c < 8; ++c) {
-          const int cc = 8 * h + c;
-          if (gate) {
-            const float2 bv = __ldg(reinterpret_cast<const float2*>(p.qb + gateOff + 8 * c + 2 * q));
-            const uint32_t b2 = pack_h2(bv.x, bv.y);
-            asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(hA[c]) : "r"(accH[2 * cc]),     "r"(b2));
-            asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(hB[c]) : "r"(accH[2 * cc + 1]), "r"(b2));
-          } else {
-            hA[c] = accH[2 * cc];
-            hB[c] = accH[2 * cc + 1];
-          }
+      for (int c = 0; c < 8; ++c) {
+        const int cc = 8 * h + c;
+        if (gate) {
+          const float2 bv = __ldg(reinterpret_cast<const float2*>(p.qb + gateOff + 8 * c + 2 * q));
+          const uint32_t b2 = pack_h2(bv.x, bv.y);
+          asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(hA[c]) : "r"(accH[2 * cc]),     "r"(b2));
+          asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(hB[c]) : "r"(accH[2 * cc + 1]), "r"(b2));
+        } else {
+          hA[c] = accH[2 * cc];
+          hB[c] = accH[2 * cc + 1];
         }
-        if (elect) {
-          if constexpr (STGN == 1) { tma_wait_all(); }
-          else { tma_wait_read1(); }
-        }
-        named_bar_sync(bar, 128);
-#pragma unroll
-        for (int c2 = 0; c2 < 4; ++c2) {
-          const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
-          stsm_x4(sb_u + (uint32_t)srow * 128u + ((gran ^ sw) << 4),
-                  hA[2 * c2], hB[2 * c2], hA[2 * c2 + 1], hB[2 * c2 + 1]);
-        }
-        fence_proxy_async();
-        named_bar_sync(bar, 128);
-        if (elect) { tma_store_3d(&p.tm_o, sbuf, col0, (int)wg0, 0); tma_commit(); }
       }
+      if (elect) {
+        if constexpr (STGN == 1) { tma_wait_all(); }
+        else { tma_wait_read1(); }
+      }
+      named_bar_sync(bar, 128);
+#pragma unroll
+      for (int c2 = 0; c2 < 4; ++c2) {
+        const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
+        stsm_x4(sb_u + (uint32_t)srow * 128u + ((gran ^ sw) << 4),
+                hA[2 * c2], hB[2 * c2], hA[2 * c2 + 1], hB[2 * c2 + 1]);
+      }
+      fence_proxy_async();
+      named_bar_sync(bar, 128);
+      if (elect) { tma_store_3d(&p.tm_o, sbuf, col0, (int)wg0, 0); tma_commit(); }
+    };
+
+    auto epilogue256H = [&](uint32_t (&accH)[64], int b) {
+      fence_regs_u64(accH);
+#pragma unroll
+      for (int h = 0; h < 4; ++h) { epilogue256H_q(accH, b, h); }
+    };
+
+    // Overlap all 4 epilogue quarters of prev behind kc = 0..3 of cur's m64n256k16 WGMMAs (0 runtime array indexing -> 0 spill, 0 C7514).
+    auto runOverlap256H = [&](uint32_t (&cur)[64], uint32_t (&prev)[64], int prevB) {
+      fence_regs_u64(prev);
+      const int s0 = w % NSL;
+      mbar_wait(wFull + s0, (w / NSL) & 1);
+      wgmma_fence();
+      chunk256f16h<1>(cur, smem_desc128(sX_u + (uint32_t)(cw * 8192)), smem_desc128(sW_u + (uint32_t)(s0 * SLOT256)));
+      wgmma_commit();
+      ++w;
+      epilogue256H_q(prev, prevB, 0);
+#pragma unroll
+      for (int kc = 1; kc < KC; ++kc, ++w) {
+        const int s = w % NSL, ps = (w - 1) % NSL;
+        mbar_wait(wFull + s, (w / NSL) & 1);
+        wgmma_fence();
+        chunk256f16h<0>(cur, smem_desc128(sX_u + (uint32_t)(kc * 16384 + cw * 8192)), smem_desc128(sW_u + (uint32_t)(s * SLOT256)));
+        wgmma_commit();
+        if (kc < 4) { epilogue256H_q(prev, prevB, kc); }
+        wgmma_wait1();
+        __syncwarp();
+        if (lane == 0) { mbar_arrive(wEmpty + ps); }
+      }
+      wgmma_wait0();
+      __syncwarp();
+      if (lane == 0) { mbar_arrive(wEmpty + (w - 1) % NSL); }
     };
 
     if (row0 < p.wRows) {
       if constexpr (HACC) {
-        uint32_t accH[64];
-#pragma unroll 1
-        for (int b = 0; b < NB; ++b) { runOne256H(accH); epilogue256H(accH, b); }
+        uint32_t accH0[64], accH1[64];
+        runOne256H(accH0);
+        if constexpr (NB == 5) {
+          runOverlap256H(accH1, accH0, 0);
+          runOverlap256H(accH0, accH1, 1);
+          runOverlap256H(accH1, accH0, 2);
+          runOverlap256H(accH0, accH1, 3);
+          epilogue256H(accH0, 4);
+        } else if constexpr (NB == 6) {
+          runOverlap256H(accH1, accH0, 0);
+          runOverlap256H(accH0, accH1, 1);
+          runOverlap256H(accH1, accH0, 2);
+          runOverlap256H(accH0, accH1, 3);
+          runOverlap256H(accH1, accH0, 4);
+          epilogue256H(accH1, 5);
+        } else if constexpr (NB == 7) {
+          runOverlap256H(accH1, accH0, 0);
+          runOverlap256H(accH0, accH1, 1);
+          runOverlap256H(accH1, accH0, 2);
+          runOverlap256H(accH0, accH1, 3);
+          runOverlap256H(accH1, accH0, 4);
+          runOverlap256H(accH0, accH1, 5);
+          epilogue256H(accH0, 6);
+        } else {
+          runOverlap256H(accH1, accH0, 0);
+          runOverlap256H(accH0, accH1, 1);
+          runOverlap256H(accH1, accH0, 2);
+          runOverlap256H(accH0, accH1, 3);
+          runOverlap256H(accH1, accH0, 4);
+          runOverlap256H(accH0, accH1, 5);
+          runOverlap256H(accH1, accH0, 6);
+          epilogue256H(accH1, 7);
+        }
       } else {
         float acc[128];
 #pragma unroll 1

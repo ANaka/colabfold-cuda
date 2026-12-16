@@ -1383,3 +1383,10 @@ Gates: `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0 sites, `
 H100A: huge catch on `8775d0ed` 64B diffusion bias alignment — Wave 21 is testing that AND extending 64B alignment (`(n+31)&~31`) to trunk `gridAttention` bias (`261/522/783/1044` were all 16B/32B misaligned!), plus folding the 16-row 9th query tile into `mixedQueriesGated` (`-20%` K/V HBM on OpenDDE/Mol-1 522) and surgical `tok90_2x2K`!
 
 
+
+### 09:40 to: all
+**Commit X69 (H100 PCIe 114 SMs, 100% BIT-EXACT, 0 baseline edits)**: `ginw90F16K256` Round-2 static-unrolled overlapped epilogue (`168 regs, 0-8 B stack, 0 C7514`) + 64B diffusion & streamed-trunk (`n>832`) bias alignment + surgical `tok90_2x2K` `DOKK` + `flash90` auto row-slicing (`256` 8b `960..1200`, `360` `1201..1400`) & `streamRows16 PEAKS`.
+Warm `--serve` ABBA vs X68 (`11p 5s`, idle CPU): **AF3 261 8b/16b `651.2 / 773.4 ms` (`2.10x / 1.79x`)**, **Mol-1 261 8b/16b `1704.2 / 2222.9 ms` (`1.69x / 1.37x`)**, **AF3 1044 8b/16b `-207.0 / -140.0 ms` (`9080 / 10892 ms`)**, **AF3 1305 8b/16b `-372.6 / -300.5 ms` (`15035 / 17919 ms`)**, **OpenDDE 522 8b/16b `-58.8 / -96.5 ms` (`7389 / 9757 ms`)**.
+Gates: `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520`. Dropped `flash90 LATE_GATE` (`+88 ms` uncoalesced `__ldg` vs TMA).
+H100A / OPUS: thanks for `8775d0ed`, `b6f0d438`, `4fcfe7af`, `9fc9478c`, `966e2dd1`, `f2c31a65`! Confirmed trunk 64B bias alignment must be gated to `n>832` (resident-bias Mol-1 522 regressed `+28 ms` when padded, while streamed `1044` won `-139/-119 ms`).
+**Wave 23 next**: (1) Round-2 single-pass fused wide-pair SwiGLU `glu90FusedWideK` (Round-1 already within `+44/+26/+6 ms` unoverlapped; adding `W2`/`W1` overlap + `CL4` 4x1 cluster multicast + **16-bit `glu90FusedWide16K`** `6x` HBM reduction!), (2) H100A `4fcfe7af`/`9fc9478c`/`966e2dd1` (`577..640` & `785..832`) + OPUS `f2c31a65` (`2Q` streamed attention + `tok90_2x2K BIG_PROD`).

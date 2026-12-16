@@ -4096,3 +4096,22 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **Mol-1 522 8-bit**: `5932.8 -> 5900.8 ms` (**`-32.0 ms`**, `tr -29.8 ms`), **Mol-1 261 8-bit**: **`-10.9 ms` (`1.69x`!)**.
 
 
+### Commit X69 (`neon-opt-h100`): bit-exact `ginw90F16K256` static-overlapped epilogue + 64B diffusion & streamed-trunk bias alignment + `tok90_2x2K` `DOKK` + `flash90` auto row-slicing & `streamRows16 PEAKS`
+- **Changes (`100% BIT-EXACT`, `0` baseline edits, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520`)**:
+  - `af3/src/ginw90.cuh`: **Round-2 static-unrolled overlapped epilogue on `ginw90F16K256<C, true>`** (`accH0[64]`/`accH1[64]` compile-time even/odd parity, `168 regs`, `0 B` spill at `C=320`, `8 B` stack at `C=384`, `0 C7514`): overlaps all 4 quarters of `epilogue256H` (`stsm_x4`, `named_bar_sync`, `tma_store_3d`) behind `kc = 0..3` of the next block's `m64n256k16` WGMMAs. Round-1 runtime parity indexing (`accH[cur]`) hit `528 B` stack + `C7514` (`+1,731 ms`); Round-2 static unrolling flipped it to **`-52.4 ms` OpenDDE 522 16b**, **`-16.1 ms` OpenDDE 261 16b**, **`-30.5 ms` Mol-1 261 16b**.
+  - `af3/src/diffusion.cuh` + `af3/src/af3.cu` + `af3/src/pairtrack.cuh`: 64-byte bias row alignment (`(n + 31) / 32 * 32`) in diffusion (`AF3_DIFF_BIAS64=1` for `n <= 1400`, H100A `8775d0ed`) and streamed trunk `gridAttention`/`pairUpdates` (`AF3_GRID_BIAS64=1` gated strictly to `n > 832 && n <= 1400` so resident-bias `Mol-1 522` has zero overhead while `1044` gains `-138.6/-119.1 ms` trunk).
+  - `af3/src/tok90.cuh`: Surgical `tok90_2x2K` + 16-key `P[V|1]` `DOKK` overlap (OPUS `83265dd7`/`b6f0d438`, `AF3_TOK_2X2=1` for `rows == 5 && heads == 16 && n >= 577`, `96 regs, 0 B spill`), preserving our fast `522` `SAMPLES_FIRST` schedule while cutting `AF3 1305` diffusion by `-65..-69 ms` and `OpenDDE 522` diffusion by `-47..-52 ms`.
+  - `af3/src/flash90.cuh`: Auto row-slicing (`AF3_FL_PER=-1` default: `256` rows for 8-bit `960..1200`, `360` rows for 8-bit/16-bit `1201..1400`, OPUS `b6f0d438`) + `streamRows16` `PEAKS=true` (`AF3_FL_S16_PEAKS=1`). Isolated `AF3_FL_PER` gains: `AF3 1044 8b -88.4 ms`, `AF3 1305 8b -228.6 ms`, `AF3 1305 16b -101.1 ms`.
+  - **Dropped / In-Progress Wave-21/22 experiments**:
+    1. **Dropped `flash90` `LATE_GATE` (`__ldg` global gate load at epilogue on `mixedQueriesGated`) + `AF3_MG_SW=40`**: `LATE_GATE` regressed `+88.2 ms` (at `SW=115`) on `OpenDDE 522 16b` because uncoalesced strided `__ldg` global gate loads lose to TMA-staged SMEM gate; `SW=40` lost an additional `+223.5 ms` by starving `singCTAs`.
+    2. **In-progress (`Round-1` measured, deferred to Wave 23 `Round-2`)**: Single-pass fused wide-pair SwiGLU `glu90FusedWideK<384/320, CL2>` (`168 regs, 0-8 B stack, 0 C7512/C7514/C7515`, `CL2 vs non-CL2 diffs=0`) hit within `+44 ms` OpenDDE 522 8b / `+26 ms` Mol-1 522 8b / `+6.3 ms` Mol-1 261 8b on Round-1 despite fully serialized `W1`/`W2` (`2x wgmma_wait0` + `2x bar.sync` per `it`) and `CL2` (`128` rows/cluster vs `256` in `glu90Fp8CoopK`). Wave 23 will test Round-2 (`W2`/`W1` overlap + separate W1/W2 barriers + `CL4` 4x1 cluster multicast = `256` rows/cluster) plus 16-bit `glu90FusedWide16K` (`6x` HBM reduction).
+- **Warm `--serve` ABBA vs X68 (`11p 5s`, idle CPU, `single_srv=True` on OpenDDE 522+ & AF3 1044+)**:
+  - **AF3 261 8-bit**: `654.7 -> 651.2 ms` (**`-3.5 ms`**, `df -4.1 ms`, **`2.10x`**).
+  - **AF3 261 16-bit**: `793.4 -> 773.4 ms` (**`-20.1 ms`**, `tr -16.7 ms`, **`1.79x`**).
+  - **Mol-1 261 8-bit**: `1706.1 -> 1704.2 ms` (**`-1.9 ms`**, **`1.69x`**); **Mol-1 261 16-bit**: `2234.9 -> 2222.9 ms` (**`-12.0 ms`**, **`1.37x`**; `-30.5 ms` isolated).
+  - **AF3 1044 8-bit**: `9286.5 -> 9079.5 ms` (**`-207.0 ms`**, `tr -186.6`, `df -10.0`).
+  - **AF3 1044 16-bit**: `11032.4 -> 10892.4 ms` (**`-140.0 ms`**, `tr -124.7`, `df -8.2`).
+  - **AF3 1305 8-bit**: `15407.3 -> 15034.6 ms` (**`-372.6 ms`**, `tr -293.5`, `df -69.2`).
+  - **AF3 1305 16-bit**: `18219.6 -> 17919.1 ms` (**`-300.5 ms`**, `tr -230.0`, `df -65.4`).
+  - **OpenDDE 522 8-bit**: `7448.0 -> 7389.2 ms` (**`-58.8 ms`**, `df -52.2`); **OpenDDE 522 16-bit**: `9853.8 -> 9757.3 ms` (**`-96.5 ms`**, `tr -50.6`, `df -47.6`).
+
