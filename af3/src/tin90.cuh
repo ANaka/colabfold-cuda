@@ -41,7 +41,17 @@ struct Params {
   int rowShift = 0;
   int edgeRot = 0;
   int wLate = 0;
+  uint32_t trMul = 0, trSh = 0;
 };
+inline void setTilesRow(Params& p, int tr) {
+  p.tilesRow = tr;
+  if (tr <= 1) { p.trMul = 0; p.trSh = 0; }
+  else {
+    const uint32_t s = (uint32_t)(31 - __builtin_clz((unsigned)(tr - 1)));
+    p.trMul = (uint32_t)(((1ULL << (32 + s)) + (uint64_t)tr - 1ULL) / (uint64_t)tr);
+    p.trSh = s;
+  }
+}
 
 #if LF_GIN90
 // (opus-55-opt-h100: each product's first k-step is tr90::mmaRS0, D = A B - the 128 accumulator-zeroing MOVs a tile a
@@ -127,6 +137,23 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       }
     }
   }
+  // Hoist the 8 cold lnhW LDGs ahead of tile setup and first tile wait (OPUS 9b7285c4).
+  [[maybe_unused]] uint4 wln[2][4];
+  if constexpr (FOLD && RR == 3) {
+    if (p.lnhW) {
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const uint4* ptr = p.lnhW + ((nb * 8 + g) * 4 + q) * 4 + u;
+          uint4 v;
+          asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                       : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr) : "memory");
+          wln[nb][u] = v;
+        }
+      }
+    }
+  }
   __syncthreads();
   PDL_WAIT();
   if (p.pdlTrig == 1) PDL_TRIGGER();
@@ -164,12 +191,22 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     }
     return iRaw;
   };
+  auto divTilesRow = [&](int bt, int& iq, int& irem) {
+    if (p.trMul) {
+      iq = (int)(__umulhi((uint32_t)bt, p.trMul) >> p.trSh);
+      irem = bt - iq * p.tilesRow;
+    } else {
+      iq = bt; irem = 0;
+    }
+  };
   auto issue = [&](int k) {
     const int t = first + k * stride, s = wg * NST + (k % NST);
     const bool tail = EDGE && (useErot ? (t >= erotLo && t < erotHi) : (t >= body));
     const int bt = (useErot && t >= erotHi) ? (t - edgeCnt) : t;
-    const int i = tail ? 4 * (useErot ? (t - erotLo) : (t - body)) : mapBodyRow(bt / p.tilesRow);
-    const int j0 = tail ? p.tilesRow * 64 : (bt % p.tilesRow) * 64;
+    int bq = 0, br = 0;
+    if (!tail) divTilesRow(bt, bq, br);
+    const int i = tail ? 4 * (useErot ? (t - erotLo) : (t - body)) : mapBodyRow(bq);
+    const int j0 = tail ? p.tilesRow * 64 : br * 64;
     const uint32_t st = su(smem) + s * STG;
     barExpect(full + s, STG);
 #pragma unroll
@@ -185,31 +222,26 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   const uint64_t dw = desc(su(sW));
   const uint32_t wlo = (uint32_t)dw, whi = (uint32_t)(dw >> 32);
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
-  [[maybe_unused]] uint4 wln[2][4];
-  if constexpr (FOLD && RR == 3) {
-    if (p.lnhW) {
-#pragma unroll
-      for (int nb = 0; nb < 2; ++nb) {
-#pragma unroll
-        for (int u = 0; u < 4; ++u) { wln[nb][u] = __ldg(p.lnhW + ((nb * 8 + g) * 4 + q) * 4 + u); }
-      }
-    }
-  }
   auto step = [&](int k, auto tailTag) {
     constexpr bool tail = decltype(tailTag)::value;
     const int t = first + k * stride, s = wg * NST + (k % NST);
     const int bt = (useErot && t >= erotHi) ? (t - edgeCnt) : t;
-    const int i = tail ? 4 * (useErot ? (t - erotLo) : (t - body)) : mapBodyRow(bt / p.tilesRow);
-    const int j0 = tail ? p.tilesRow * 64 : (bt % p.tilesRow) * 64;
+    int bq = 0, br = 0;
+    if constexpr (!tail) divTilesRow(bt, bq, br);
+    const int i = tail ? 4 * (useErot ? (t - erotLo) : (t - body)) : mapBodyRow(bq);
+    const int j0 = tail ? p.tilesRow * 64 : br * 64;
     const uint32_t st = su(smem) + s * STG;
     uint8_t* stp = smem + s * STG;
     // this thread's two positions and their masks (a position past the chain: 0)
     const int row = i + (tail ? wiw : 0);
     const int jA = j0 + (tail ? 0 : 16 * wiw) + g, jB = jA + 8;
     float mA = 0.f, mB = 0.f;
-    if (row < p.L) {
-      if (jA < p.L) mA = p.mask ? p.mask[p.T ? (size_t)jA * p.L + row : (size_t)row * p.L + jA] : 1.f;
-      if (jB < p.L) mB = p.mask ? p.mask[p.T ? (size_t)jB * p.L + row : (size_t)row * p.L + jB] : 1.f;
+    if (!p.mask) {
+      mA = (row < p.L && jA < p.L) ? 1.f : 0.f;
+      mB = (row < p.L && jB < p.L) ? 1.f : 0.f;
+    } else if (row < p.L) {
+      if (jA < p.L) mA = p.mask[p.T ? (size_t)jA * p.L + row : (size_t)row * p.L + jA];
+      if (jB < p.L) mB = p.mask[p.T ? (size_t)jB * p.L + row : (size_t)row * p.L + jB];
     }
     float accP[64], accG[64];          // (each product's first step overwrites them: mmaRS0)
     barWait(full + s, (k / NST) & 1);
@@ -1043,7 +1075,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
                     packedW ? packedW : (tinN64pp ? packed4iFolded64(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate)))),
                     { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                     { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
+  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
   static const bool tinPk = !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK")));
   p.pk = tinPk;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -1077,7 +1109,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
       EdgeParams e{};
       static_cast<Params&>(e) = p;
       e.a = nullptr; e.b = nullptr;
-      e.tilesRow = L / 64;
+      setTilesRow(e, L / 64);
       e.body = L * e.tilesRow;
       e.tiles = eTiles;
       const uint64_t fast = C * 2, slow = fast * L;
@@ -1118,7 +1150,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);
-  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
+  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
   static const bool tinFast = !(getenv("AF3_TIN_FAST") && !atoi(getenv("AF3_TIN_FAST")));
   p.pk = tinFast;
   static const int trig = getenv("AF3_TIN_TRIG") ? atoi(getenv("AF3_TIN_TRIG")) : 0;
@@ -1170,7 +1202,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       static const bool tinWideEdge = !(getenv("AF3_TIN_WE") && !atoi(getenv("AF3_TIN_WE")));
       const bool wideE = tin3 && tinWideEdge && Lp == (L / 64) * 64 + 32;
       e.a = wideE ? nullptr : a; e.b = wideE ? nullptr : b;
-      e.tilesRow = L / 64;
+      setTilesRow(e, L / 64);
       e.body = L * e.tilesRow;
       e.tiles = e.body + (L + 3) / 4;
       const uint64_t fast = C * 2, slow = fast * L;

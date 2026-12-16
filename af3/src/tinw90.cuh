@@ -749,7 +749,19 @@ template <int C> struct Lay16PP {
   static_assert(SMEM <= 232448, "tinw90F16PPK shared memory");
 };
 
-template <int C, bool HACC = false>
+#if LF_GIN90
+__device__ __forceinline__ void tma3Mcast16(uint32_t smem_addr, const CUtensorMap* tm, uint64_t* bar, int c0, int c1, uint16_t mask) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+               :: "r"(smem_addr), "l"(tm), "r"(tr90::su(bar)), "r"(c0), "r"(c1), "r"(0), "h"(mask) : "memory");
+}
+__device__ __forceinline__ void barArriveRemote16(uint64_t* bar, uint32_t peer) {
+  uint32_t raddr;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(raddr) : "r"(tr90::su(bar)), "r"(peer));
+  asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];\n" :: "r"(raddr) : "memory");
+}
+#endif
+
+template <int C, bool HACC = false, bool CL2 = false, bool ORD = true>
 __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ PlaneParams p) {
 #if LF_GIN90
   using namespace tr90;
@@ -762,18 +774,28 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
   uint64_t* empty = full + NSLOT;
   uint64_t* order = empty + NSLOT;
   const int tid = threadIdx.x, group = __shfl_sync(0xffffffffu, tid >> 7, 0);
-  const int count = (p.rowTiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+  const uint32_t rank = CL2 ? (blockIdx.x & 1u) : 0u;
+  const uint32_t peer = rank ^ 1u;
+  const int clId = CL2 ? ((int)blockIdx.x >> 1) : (int)blockIdx.x;
+  const int clStride = CL2 ? ((int)gridDim.x >> 1) : (int)gridDim.x;
+  const int clTiles = CL2 ? ((p.rowTiles + 1) / 2) : p.rowTiles;
+  const int count = (clTiles - clId + clStride - 1) / clStride;
   if (tid == 0) {
-    for (int s = 0; s < NSLOT; ++s) { barInit(full + s, 1); barInit(empty + s, 8); }
-    barInit(order + 0, 1);
-    barInit(order + 1, 1);
+    for (int s = 0; s < NSLOT; ++s) { barInit(full + s, 1); barInit(empty + s, CL2 ? 4 : 2); }
+    if constexpr (ORD) {
+      barInit(order + 0, 1);
+      barInit(order + 1, 1);
+    }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  if constexpr (CL2) {
+    asm volatile("barrier.cluster.arrive.release.aligned;\n barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+  }
   if (group == 0) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
     if (tid == 0) {
-      barArrive(order + 0);
+      if constexpr (ORD) { barArrive(order + 0); }
       for (int i = 0; i < count * SLOTS_PER_IT; ++i) {
         const int s = i % NSLOT, cyc = i / NSLOT;
         const int it = i / SLOTS_PER_IT, rem = i - it * SLOTS_PER_IT;
@@ -791,10 +813,17 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
 #pragma unroll
         for (int k = 0; k < L::SLOT_KS; ++k) {
           if (k < nsl) {
-            tma3(su(smem) + (uint32_t)(s * SLOT + k * 16384), &p.mw, full + s, (k0 + k) * 64, row * 128);
+            if constexpr (CL2) {
+              if (rank == 0u) tma3Mcast16(su(smem) + (uint32_t)(s * SLOT + k * 16384), &p.mw, full + s, (k0 + k) * 64, row * 128, 3u);
+            } else {
+              tma3(su(smem) + (uint32_t)(s * SLOT + k * 16384), &p.mw, full + s, (k0 + k) * 64, row * 128);
+            }
           }
         }
       }
+    }
+    if constexpr (CL2) {
+      asm volatile("barrier.cluster.arrive.release.aligned;\n barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
     }
     return;
   }
@@ -866,10 +895,17 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
       }
     }
   };
+  auto arriveEmpty = [&](int s) {
+    if (wt == 0) {
+      barArrive(empty + s);
+      if constexpr (CL2) barArriveRemote16(empty + s, peer);
+    }
+  };
   int ordStep = 0;
   for (int it = 0; it < count; ++it) {
     const int seq = it * SLOTS_PER_IT;
-    const int row0 = ((int)blockIdx.x + it * (int)gridDim.x) * 128 + wg * 64;
+    const int rt = CL2 ? ((clId + it * clStride) * 2 + (int)rank) : (clId + it * clStride);
+    const int row0 = rt * 128 + wg * 64;
     auto maskAt = [&](int q) {
       int i = q / p.np, j = q - i * p.np;
       return i < p.n && j < p.n ? (p.mask ? __ldg(p.mask + (p.T ? ((size_t)j * p.n + i) : ((size_t)i * p.n + j))) : 1.f) : 0.f;
@@ -892,11 +928,11 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
-      if (lane == 0) barArrive(empty + s0);
+      arriveEmpty(s0);
 #pragma unroll 1
       for (int t = 0; t < NT; ++t) {
         const int idx = seq + 1 + t, s = idx % NSLOT;
-        barWait(order + wg, ordStep & 1);
+        if constexpr (ORD) { barWait(order + wg, ordStep & 1); }
         barWait(full + s, (idx / NSLOT) & 1);
         if constexpr (HACC) {
           uint32_t accH[32];
@@ -909,10 +945,9 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
           fenceH32(accH);
 #pragma unroll
           for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
-          if (lane == 0) barArrive(empty + s);
-          if (wt == 0) barArrive(order + (1 - wg));
-          ++ordStep;
-          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+          arriveEmpty(s);
+          if constexpr (ORD) { if (wt == 0) barArrive(order + (1 - wg)); ++ordStep; }
+          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
         } else {
           float acc[64];
 #pragma unroll
@@ -924,10 +959,9 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
           fenceF(acc);
 #pragma unroll
           for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
-          if (lane == 0) barArrive(empty + s);
-          if (wt == 0) barArrive(order + (1 - wg));
-          ++ordStep;
-          store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+          arriveEmpty(s);
+          if constexpr (ORD) { if (wt == 0) barArrive(order + (1 - wg)); ++ordStep; }
+          if (row0 < (int)p.pp) store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
         }
       }
     } else {
@@ -953,13 +987,13 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
-      if (lane == 0) { barArrive(empty + s0); barArrive(empty + s1); }
+      arriveEmpty(s0); arriveEmpty(s1);
 #pragma unroll 1
       for (int t = 0; t < NT; ++t) {
         const int idx0 = seq + 2 + 2 * t, k0s = idx0 % NSLOT;
         const int idx1 = idx0 + 1,        k1s = idx1 % NSLOT;
         float acc[64];
-        barWait(order + wg, ordStep & 1);
+        if constexpr (ORD) { barWait(order + wg, ordStep & 1); }
         barWait(full + k0s, (idx0 / NSLOT) & 1);
 #pragma unroll
         for (int k = 0; k < K0; ++k) { fenceR4(a[k]); }
@@ -973,19 +1007,21 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
         product16<1, K0, K16>(acc, a, desc(su(smem) + (uint32_t)(k1s * SLOT)), std::make_integer_sequence<int, K1>{});
         wgCommit();
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-        if (lane == 0) barArrive(empty + k0s);
+        arriveEmpty(k0s);
         wgWait0();
         fenceF(acc);
 #pragma unroll
         for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
-        if (lane == 0) barArrive(empty + k1s);
-        if (wt == 0) barArrive(order + (1 - wg));
-        ++ordStep;
-        store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+        arriveEmpty(k1s);
+        if constexpr (ORD) { if (wt == 0) barArrive(order + (1 - wg)); ++ordStep; }
+        if (row0 < (int)p.pp) store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
       }
     }
   }
   if (wt == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+  if constexpr (CL2) {
+    asm volatile("barrier.cluster.arrive.release.aligned;\n barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+  }
 #endif
 }
 
@@ -1018,17 +1054,42 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
   if (pairBf) {
     static const int ppEnv = getenv("AF3_TINW16_PP") ? atoi(getenv("AF3_TINW16_PP")) : -1;
     static const bool hacc = !(getenv("AF3_TINW16_HACC") && !atoi(getenv("AF3_TINW16_HACC")));
+    static const int cl2Mode = getenv("AF3_TINW16_CL2") ? atoi(getenv("AF3_TINW16_CL2")) : 2;
     const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : (C == 384);
+    auto cl2OkFn = []() {
+      static LF_TLS int ok = -1;
+      if (ok < 0) { int dev = 0, cl = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev)); ok = cl ? 1 : 0; }
+      return ok == 1;
+    };
     if (usePP) {
       using LP = Lay16PP<C>;
-      if (hacc) {
+      if (hacc && cl2Mode >= 1 && cl2OkFn()) {
+        const int clTiles = (d.rowTiles + 1) / 2;
+        const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(grid); cfg.blockDim = dim3(384);
+        cfg.dynamicSmemBytes = LP::SMEM; cfg.stream = STREAM;
+        cudaLaunchAttribute attr[1]{};
+        attr[0].id = cudaLaunchAttributeClusterDimension;
+        attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
+        cfg.attrs = attr; cfg.numAttrs = 1;
+        if (cl2Mode == 1) {
+          static LF_TLS bool a1 = false;
+          if (!a1) { smemAttrNamed((tinw90F16PPK<C, true, true, true>), LP::SMEM, "tinw90F16PPK_H_CL2_ORD"); a1 = true; }
+          CK(cudaLaunchKernelEx(&cfg, (tinw90F16PPK<C, true, true, true>), d));
+        } else {
+          static LF_TLS bool a2 = false;
+          if (!a2) { smemAttrNamed((tinw90F16PPK<C, true, true, false>), LP::SMEM, "tinw90F16PPK_H_CL2"); a2 = true; }
+          CK(cudaLaunchKernelEx(&cfg, (tinw90F16PPK<C, true, true, false>), d));
+        }
+      } else if (hacc) {
         static LF_TLS bool attrPPH = false;
-        if (!attrPPH) { smemAttrNamed((tinw90F16PPK<C, true>), LP::SMEM, "tinw90F16PPK_H"); attrPPH = true; }
-        tinw90F16PPK<C, true><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
+        if (!attrPPH) { smemAttrNamed((tinw90F16PPK<C, true, false, true>), LP::SMEM, "tinw90F16PPK_H"); attrPPH = true; }
+        tinw90F16PPK<C, true, false, true><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
       } else {
         static LF_TLS bool attrPP = false;
-        if (!attrPP) { smemAttrNamed((tinw90F16PPK<C, false>), LP::SMEM, "tinw90F16PPK"); attrPP = true; }
-        tinw90F16PPK<C, false><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
+        if (!attrPP) { smemAttrNamed((tinw90F16PPK<C, false, false, true>), LP::SMEM, "tinw90F16PPK"); attrPP = true; }
+        tinw90F16PPK<C, false, false, true><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
       }
     } else {
       if (hacc) {

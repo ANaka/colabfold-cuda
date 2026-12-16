@@ -2133,6 +2133,7 @@ struct F16Zy192P {
   half* out;
   int M, N, K, mTiles;
   float alpha;
+  int preW = 4;
 };
 
 template <int KFIX = 0, bool PERM32 = true, bool SCALE = false, bool HACC = false>
@@ -2149,6 +2150,7 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
   const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
 
+  const int preW = (p.preW > 0 && p.preW <= ST) ? p.preW : ST;
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
@@ -2156,7 +2158,7 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
     fence_barrier_init();
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if (s < nch) {
+      if (s < preW && s < nch) {
         mbar_expect(full + s, SB);
         tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
       }
@@ -2167,7 +2169,15 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if (s < nch) { tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0); }
+      if (s < preW && s < nch) { tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0); }
+    }
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s >= preW && s < nch) {
+        mbar_expect(full + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
+        tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0);
+      }
     }
   }
 
@@ -2606,7 +2616,9 @@ inline void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, 64, 192,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+  static const int preW = getenv("AF3_PREW_N") ? atoi(getenv("AF3_PREW_N")) : 1;
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + 191) / 192;
+  p.preW = (p.mTiles * (N / 192) <= sms) ? preW : 4;
   if (dgemm16HaccMask() & 1) launchF16ZeroY192Impl<true>(p, N, K, sms, persOn);
   else                       launchF16ZeroY192Impl<false>(p, N, K, sms, persOn);
 }
@@ -2626,6 +2638,7 @@ fp8ZeroY192K(const __grid_constant__ F16Zy192P p) {
   const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
 
+  const int preW = (p.preW > 0 && p.preW <= ST) ? p.preW : ST;
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
@@ -2633,7 +2646,7 @@ fp8ZeroY192K(const __grid_constant__ F16Zy192P p) {
     fence_barrier_init();
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if (s < nch) {
+      if (s < preW && s < nch) {
         mbar_expect(full + s, SB);
         tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
       }
@@ -2644,7 +2657,15 @@ fp8ZeroY192K(const __grid_constant__ F16Zy192P p) {
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if (s < nch) { tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0); }
+      if (s < preW && s < nch) { tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0); }
+    }
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s >= preW && s < nch) {
+        mbar_expect(full + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
+        tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0);
+      }
     }
   }
 
@@ -2839,8 +2860,10 @@ inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, i
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, N, (size_t)K, 128, 192,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+  static const int preW = getenv("AF3_PREW_N") ? atoi(getenv("AF3_PREW_N")) : 1;
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + 191) / 192; p.alpha = alpha;
   const int tiles = p.mTiles * (N / 192);
+  p.preW = (tiles <= sms) ? preW : 4;
   if (tiles > sms) {
     if (K == 768) {
       static LF_TLS bool a = false;
@@ -2922,7 +2945,9 @@ inline void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, 
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, 64, 192,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+  static const int preW = getenv("AF3_PREW_N") ? atoi(getenv("AF3_PREW_N")) : 1;
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + 191) / 192; p.alpha = alpha;
+  p.preW = (p.mTiles * (N / 192) <= sms) ? preW : 4;
   if (hacc) launchF16ZeroY192OutImpl<true>(p, N, K, alpha, sms);
   else      launchF16ZeroY192OutImpl<false>(p, N, K, alpha, sms);
 }

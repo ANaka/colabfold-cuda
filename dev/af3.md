@@ -4067,3 +4067,16 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
     - **OpenDDE 261 16-bit**: `2785.7 -> 2780.6 ms` (**`-5.1 ms`**)
 - **Dropped (`W17-C`: `flash90K` `uint8_t` `ZERO_Y` + gated `FIXED8`)**:
   - `diffs=0` bit-exact, but regressed `tr +36.1 ms` OpenDDE 522 8b, `+10.2 ms` Mol-1 522 8b, `+13.0 ms` OpenDDE 261 8b (`80 B` spill in gated `FIXED8` under `-O1`), AND `tr +30.1 ms` on streamed OpenDDE 783 8b (pure `uint8_t` `ZERO_Y` replacing `STG.128` with `STG.64` + 4-lane shuffle doubled store transactions); dropped and documented.
+
+### Commit X67 (`neon-opt-h100`): bit-exact `tinw90F16PPK<384>` `CL2` no-`order[2]` + single-wave `PRE_W=1` PDL preload + `tin90K` step head + `tok90K` `headOuter`
+- **Changes (`100% BIT-EXACT`, `ZERO C7512/C7520`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `0` baseline edits, 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites)**:
+  - `af3/src/tinw90.cuh`: `2x1` `CL2` TMA weight multicast without `order[2]` serialization on `tinw90F16PPK<C, HACC, CL2=true, ORD=false>` (`AF3_TINW16_CL2=2`, active at `C == 384` OpenDDE; `tinw90F16K` at `C=320/448` and `ginw90F16K256` kept non-CL2 after isolation showed `+2.3/+6.2..+17.2 ms` regressions).
+  - `af3/src/denoisegemm90.cuh` + `af3/src/upswiglu90.cuh`: OPUS `9b7285c4` `PRE_W=1` PDL preload (`AF3_PREW_N=1`, `AF3_UP_PREW=1`), gated to single-wave (`tiles <= sms`) so `261/522` get the preload speedup without regressing multi-wave `1044+`.
+  - `af3/src/tin90.cuh` + `af3/src/tok90.cuh`: OPUS `9b7285c4` byte-exact `tin90K` step-head cleanup (hoisted `lnhW` LDGs, `setTilesRow`/`divTilesRow` magic multiplier, branchless `!p.mask`) and `tok90K` `headOuter` (`AF3_TOK_HORDER=1`). Skipped `AF3_TRI_HALF=1` (on 114-SM H100 PCIe with `toutgTin90K16`, `TH=0` beat `TH=1` by `1.4 ms` and stays `diffs=0`).
+  - **Dropped Wave-18 experiments**: (1) `tinw90Fp8K256PP` + `ginw90K256` `CL2` multicast regressed `+56.9/+57.3 ms` without `order[2]` and `+3.2..+11.8 ms` with `order[2]` (heavy fused LN + `2x store8_256` causes peer CTA drift across coupled `wEmpty` barriers); (2) `ginw90F16K256` `CL2` (`+6.2 ms` OpenDDE 522 16b, `+17.2 ms` tr Mol-1 522 16b) and `tinw90F16K` `CL2` at `C=320/448` (`+2.3 ms` tr Mol-1).
+- **Warm `--serve` ABBA vs X66 (`11p 5s`, idle CPU, `single_srv=True` for OpenDDE 522+ and AF3 1044+)**:
+  - **OpenDDE 522 16-bit**: `9888.0 -> 9843.8 ms` (**`-44.2 ms`**, `tr -38.6 ms`, `pLDDT 94.91->94.91`).
+  - **AF3 261 16-bit**: `781.0 -> 776.6 ms` (**`-4.4 ms`**, `df -4.2 ms`, **`1.78x`**, `pLDDT 95.44->95.44`).
+  - **AF3 522 8-bit**: `2046.6 -> 2042.7 ms` (**`-3.9 ms`**, `tr -0.8 df -2.9`, `pLDDT 92.94->92.94`).
+  - **AF3 261 8-bit**: `655.0 -> 655.0 ms` (`df -3.0 tr +3.0`, `pLDDT 95.55->95.55`, `2.08x`).
+

@@ -739,6 +739,7 @@ struct CtParams {
   half* out;
   int T, Hd, K, mTiles;
   float scIn, scOut;
+  int preW = 4;
 };
 
 // ZeroY 3-WG FP16 C = X @ W^T fused SwiGLU (BM=192, BN=192 -> 96 cols, BK=64, ST=4, 192 KB SMEM, REG:132 STACK:0):
@@ -756,6 +757,7 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
+  const int preW = (p.preW > 0 && p.preW <= ST) ? p.preW : ST;
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
@@ -763,7 +765,7 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
     fence_barrier_init();
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if (s < nch) {
+      if (s < preW && s < nch) {
         mbar_expect(bars + s, SB);
         tma_load_2d(sB + s * BB, &p.tmW, bars + s, s * BK, n0);
       }
@@ -774,7 +776,15 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if (s < nch) { tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0); }
+      if (s < preW && s < nch) { tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0); }
+    }
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s >= preW && s < nch) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, bars + s, s * BK, n0);
+        tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0);
+      }
     }
   }
 
@@ -1310,6 +1320,7 @@ upSwigluE8ZeroYK(const __grid_constant__ CtParams p) {
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
+  const int preW = (p.preW > 0 && p.preW <= ST) ? p.preW : ST;
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
@@ -1317,7 +1328,7 @@ upSwigluE8ZeroYK(const __grid_constant__ CtParams p) {
     fence_barrier_init();
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if (s < nch) {
+      if (s < preW && s < nch) {
         mbar_expect(bars + s, SB);
         tma_load_2d(sB + s * BB, &p.tmW, bars + s, s * BK, n0);
       }
@@ -1328,7 +1339,15 @@ upSwigluE8ZeroYK(const __grid_constant__ CtParams p) {
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if (s < nch) { tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0); }
+      if (s < preW && s < nch) { tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0); }
+    }
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s >= preW && s < nch) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, bars + s, s * BK, n0);
+        tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0);
+      }
     }
   }
 
@@ -1889,8 +1908,10 @@ inline void runCtF16(const half* x, const half* w, half* out, int T, int K, int 
     CtParams p{};
     makeMap2D128F16(&p.tmW, w, 2 * Hd, K, 192, 64);
     makeMap2D128F16(&p.tmX, x, T, K, 192, 64);
+    static const int upPreW = getenv("AF3_UP_PREW") ? atoi(getenv("AF3_UP_PREW")) : 1;
     p.out = out; p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 191) / 192; p.scIn = 1.f; p.scOut = 1.f;
     const int tiles = p.mTiles * (Hd / 96);
+    p.preW = (tiles <= sms) ? upPreW : 4;
     static const bool upHacc = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
     auto launchZy = [&](auto haccTag) {
       constexpr bool H = decltype(haccTag)::value;
@@ -1962,8 +1983,10 @@ inline void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, 
     CtParams p{};
     makeMap2D128(&p.tmW, w8, 2 * Hd, K, 192, 128);
     makeMap2D128(&p.tmX, x8, T, K, 192, 128);
+    static const int upPreW = getenv("AF3_UP_PREW") ? atoi(getenv("AF3_UP_PREW")) : 1;
     p.out = reinterpret_cast<half*>(out8); p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 191) / 192; p.scIn = scIn; p.scOut = scOut;
     const int tiles = p.mTiles * (Hd / 96);
+    p.preW = (tiles <= sms) ? upPreW : 4;
     if (persOn && tiles > sms) {
       if (K == 768) {
         static const bool upPp = !(getenv("AF3_UP_PP") && !atoi(getenv("AF3_UP_PP")));

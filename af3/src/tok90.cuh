@@ -34,6 +34,7 @@ struct Params {
   float e8;                  // > 0: the output e4m3 at that scale, a byte an element (the FP8 output projection's operand)
   bool splitRel = false;     // split {bias, K} and {V} stage release barriers (OPUS 691a3e5; AF3_TOK_SPLIT=0/1/2)
   bool biasPre = false;      // pre-PDL_WAIT first-stage bias TMA prefetch behind hand QKV (OPUS 691a3e5; AF3_TOK_BPRE=0/1)
+  bool headOuter = false;    // [head][sample][qg] order keeps KV contiguous while shrinking bias reuse distance 16x at long n (OPUS 9b7285c4; AF3_TOK_HORDER=1)
 };
 inline LF_TLS bool TOK90_BIASPRE = false;   // set around a call when bias is not rewritten this step and QKV uses hand PDL kernel
 // (set around a call by the caller that wants e4m3 out; RAN says the kernel took it)
@@ -109,8 +110,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
     } else {
       const int rest = item / QGN;
       qg0 = (item % QGN) * R;
-      h = rest % p.heads;
-      row = rest / p.heads;
+      h = p.headOuter ? (rest / p.rows) : (rest % p.heads);
+      row = p.headOuter ? (rest % p.rows) : (rest / p.heads);
     }
   };
   const bool bPre = USE_SPLIT && p.biasPre && (SINGLE || (int)blockIdx.x < p.items);
@@ -1210,6 +1211,8 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   p.biasPre = biasPre && TOK90_BIASPRE;
   const int QT = (n + BQ - 1) / BQ, QGN = (QT + R - 1) / R;
   p.items = (int)((size_t)QGN * heads * rows);
+  static const bool headOuter = !(getenv("AF3_TOK_HORDER") && !atoi(getenv("AF3_TOK_HORDER")));
+  p.headOuter = headOuter && !SINGLE && rows > 1;
   auto launch = [&](auto e8Tag, auto pipeTag, unsigned grid) {
     constexpr bool E8 = decltype(e8Tag)::value, PIPE = decltype(pipeTag)::value;
     auto dispatch = [&](auto tail, auto samplesFirst) {
