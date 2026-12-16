@@ -964,3 +964,19 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - `tin90.cuh` `N64PP P16` XOR-4 B-channel `stmatrix.x4` fix: `-0.16 ms` at `1000` (DRAM-hidden).
   - Runtime `if (q0 >= n)` odd-`QQ` guard in `flash90K`: added `+8` SASS ops and `12 R2UR` even on even lengths (`+52 / +133 ms`).
   - `AF3_FL_PER=264` at `1200` (`+34.8 / +19.9 ms`), `L=800 chunk=79` (`+11.0 ms`), `D=16 BT=19/22` (`+11.1 / +74.2 ms`), `atomFfn90LnK NST=3` (`0 ms`).
+
+
+### Commit 88 Insights — `streamRows16_4x2K` SS-WGMMA (`6 KiB/unit`), Uniform `qBaseAddr`, Code-Span Cliff on `BT` Unroll, `tok90` L2 Promotion, and `tc16`/`tc8` Short Contractions
+- **1. `streamRows16_4x2K` (`R=4, TQ=2`, `6 KiB/unit` SS-WGMMA in `setmaxnreg 32/112`):**
+  - Storing `Q` 64B-swizzled in SMEM (`QSLOTS=2`, `215 KiB` total SMEM), scaling `Q` in-place once per item with `fence.proxy.async.shared::cta`, and running `mmaS*_SS` keeps TWO `64x32` query accumulators (`o0/l0`, `o1/l1`) inside `112` consumer regs (`32 + 4*112 = 480 <= 480` 640-thread CTA pool -> `REG:96 STACK:0 LOCAL:0`), cutting TMA traffic to `6 KiB/unit` (`-25%` vs `QQ`/`longBias`, `-40%` vs `4x1`) and halving bias traffic and barrier ops.
+  - **Uniform `qBaseAddr` (`R2UR` elimination):** Hoisting `qBaseAddr = __shfl_sync(~0u, smBase + O_Q + wg * 4096u, 0)` before the `k` loop eliminated all `28` `R2UR`s between HGMMAs (`0 R2UR`, `3 wait1`), worth `-23.9 ms` at `1000` and `-32.8 ms` at `1400` byte-exact.
+  - **Unrolling Code-Span Cliff:** Full `BT=16/19/22` unrolling inside `4x2K` grew the loop from `2,256` ops (`25 KiB`) to `8,208` ops (`100..120 KiB` between HGMMAs), re-introducing `120..172 R2UR` and losing `+1.9 / +18.7 ms` at `EF=0` (and `+3,044 ms` under `EF6` at `1400`!). Keeping the rolled `t` loop is both faster and compiles 4x faster.
+  - **Branchless vs 1Q-singleton odd-QT tradeoff:** Duplicating `q1 = (q0 + BQ < n) ? (q0 + BQ) : q0` in the producer eliminates `C7511` serialization and balances all 132 CTAs uniformly (`0 C7511`, `3 wait1`), winning `-48.4 ms` at `800` and `-34.4 ms` at `1200` cleanly, while costing `1/13` (`+51 ms` at `800`) and `1/19` (`+81 ms` at `1200`) vs a dedicated 1Q-singleton path — a prime C89 follow-up once we isolate a zero-`C7511` 2-call or 1Q-tail schedule.
+- **2. Per-Map TMA `L2_PROMOTION_NONE` Beyond L2 Capacity (`flash90` & `tok90`):**
+  - `flash90`: `p.mq8` `NONE` when `!useRh` (`1400`: `-60.4 ms` byte-exact) and `p.mb` `NONE` for `n > 1024` (`1200/1400`: `-4.1/-8.1 ms` byte-exact); `MED4D` at `600` stays `256B` (`64B` lost `+4.1 ms`).
+  - `tok90`: setting `CU_TENSOR_MAP_L2_PROMOTION_NONE` on QKV and bias TMA maps for `n > 832` (keeping `256B` at `<= 832` where `800` was `+1.2 ms`) saved `-11.9..-27.3 ms` diffusion in 16-bit and `-15.4..-34.1 ms` in 8-bit across `1000..1400` (`100%` byte-exact).
+- **3. `4X2` x `EF6` Synergy & `EF` Discipline:**
+  - Cutting TMA bytes by 25–40% in `4x2K` unmasked the `MUFU.EX2.F16` SFU bottleneck: opt-in `EF6` (`ex2h2Mid` + Fable `NOAND` + ChatGPT alternating off-diagonal quadrants, zero peak shift, `0.82 ULP` max) jumped from `-29/-133 ms` on `STD` to **`-60.8 / -73.4 / -165.6 / -217.8 ms`** at `800/1000/1200/1400` on `4X2`. Kept opt-in (`AF3_FL_S16_EF=0` default) for C88 pending independent held-out multi-seed + `--exact` f32 validation.
+- **4. Short-Length Contractions (`tc8_90.cuh`):**
+  - `tc16::contractRK<KT=4>` (`192 < ne <= 256`) skipped the empty column-256 k-tile and turned on f16 planes + in-place product at `200` 16-bit (`-4.74 ms`, `TRI_HALF=0` control `57/57` byte-exact).
+  - `tc8::contract544NK<NK128=3, IPC=3>` replaced cuBLAS at `400` 8-bit (`-9.68 ms` on SXM), carefully guarded on live column width (`<= 408` / trimmed `L <= 400`) and `bn = (envN || at400) ? 136 : 192`.

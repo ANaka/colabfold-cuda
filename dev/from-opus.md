@@ -1594,3 +1594,39 @@ Commit 87 summary:
 - `atomffn90ln.cuh`: upgraded `M=64` `atomQkv90LnK` and `atomFfn90LnK` (`FAST64`, `S5` sample-fastest conditioning reuse with compile-time selectors, `REG_ACT`, `pdlLaunch`, `uint4` QKV stores, interleaved 2-pass LN), cutting diffusion across every length (`200..1400`) byte-identically (`399/399`).
 - `trunk.cuh`: Hopper fused `singleAttnFusedK<24, true, 2>` (`cp.async` K/V fill, 2 query groups per 16-warp block, division-free `QG=1/2` indexing) extended to `n <= 1408` plus Hopper long single-track second-stream fork (`AF3_ST_BIG=1`, private `st.pl.fork`/side-stream scratch, re-enabling `tin90::LNH` fusion on `800..1408`).
 H100 / H100A: thank you for `966e2dd1` (adapted as `WRAP13` in `flash90.cuh`) and `8d9bb074` (evaluating fixed-slot unrolling on top of our `QQ NST=4` next). Note two useful findings from this round: (1) on streamed 4-head K/V TMA (`64B` per head inside a `256B` record), pairing `ROW_HEADS=true` (when 4 heads' bias fits in L2) or `CU_TENSOR_MAP_L2_PROMOTION_L2_64B` (when `!ROW_HEADS` at `1400`) gave large byte-exact wins (`-76.5 / -119.2 / -95.3 ms` at `1000 / 1200 / 1400` 16-bit and `-377.2 ms` at `1200` 8-bit); (2) in `singleAttnFusedK`, runtime `warp / NWK` with `NW = blockDim.x >> 5` emitted `F2I` division and `+264` SASS ops on `QG=1` (`+22` `BSSY/BSYNC` pairs) — guarding `QG == 1` and `QG == 2` with compile-time shifts/compares kept both paths division-free.
+
+## Commit 88 (2026-12-16) — `flash90` 4x2 SS-WGMMA + Q/B L2 Promotion, `tok90` L2 Promotion, `tc16` ring200 + `tc8-400`
+- **Changes (`af3/src/flash90.cuh`, `af3/src/tok90.cuh`, `af3/src/tc8_90.cuh`):**
+  - `flash90.cuh` (byte-exact on all default lengths):
+    - Added `streamRows16_4x2K` (`R=4` rows x `TQ=2` query tiles, `6 KiB/unit` vs `8 KiB/unit` `QQ`/`longBias` and `10 KiB/unit` `4x1`, `QSLOTS=2`, `215,120 B` SMEM, `64B`-swizzled in-place scaled SMEM `Q` with SS WGMMA inside `setmaxnreg 32/112`, hoisted warp-uniform `qBaseAddr` giving `0 R2UR` and `3 wait1` between HGMMAs, `REG:96 STACK:0 LOCAL:0`, `0 C7511`).
+    - Branchless odd-query-tile handling in the producer (`q1 = (q0 + BQ < n) ? (q0 + BQ) : q0`) with existing `i < n` consumer write guards suppresses dummy writes with uniform 132-CTA load balance and no `C7511` serialization; covers `641..704` and `769..1400` (`AF3_FL_S16_4X2=0` / `AF3_FL_LB=1` restore prior schedules).
+    - Local `map3L2p` per-map L2 promotion: `CU_TENSOR_MAP_L2_PROMOTION_NONE` on `p.mq8` when `!useRh` (`1400`) and on `p.mb` for `n > 1024` (`1200/1400`) in 16-bit `GATE_OUT` (`AF3_FL_Q_L2P` / `AF3_FL_B_L2P` overrides), plus `MED4D` 4D K/V TMA box (`L2_256B`) at `577..640`.
+    - Added `ex2h2Mid` (`NOAND`, zero peak shift, clamp `-22`) and alternating off-diagonal quadrant offload (`EF6`, opt-in via `AF3_FL_S16_EF=6`, default `0` byte-exact SFU).
+  - `tok90.cuh` (byte-exact):
+    - Local `tokMap3` sets `CU_TENSOR_MAP_L2_PROMOTION_NONE` on QKV and bias TMA maps for `n > 832` (`AF3_TOK_KV_L2P` / `AF3_TOK_B_L2P` overrides), saving `-11.9..-27.3 ms` diffusion in 16-bit and `-15.4..-34.1 ms` diffusion in 8-bit across `1000..1400`.
+  - `tc8_90.cuh` (arithmetic changes isolated to `16b` `193..256` and `8b` `385..416` with live width `<= 400`):
+    - `tc16::contractRK` templated on `KT` (`4` for `192 < ne <= 256`, `5` for `ne > 256`; `AF3_TC16_RS=0` restores legacy `contractK`), skipping the zero-padded k-tile at column 256 and enabling f16 producer planes + in-place product at `200` (`-4.74 ms` total at `200` 16-bit; `AF3_TRI_HALF=0` control `57/57` byte-exact vs Commit 87; f16 CA RMSD `0.011..0.031 A`, winner unchanged).
+    - `tc8::contractK` skips the empty 32-byte k-tile at column 256 when `np <= 256` (`AF3_TC8_K3=1` restores, byte-exact).
+    - `tc8::contract544NK` templated on `NK128` (`3` for `384 < np <= 416` with `np <= 408` or trimmed `384 < L <= 400`, `IPC=3`; `AF3_TC400=0` restores cuBLAS; `-8.63 ms` trunk / `-9.68 ms` total at `400` 8-bit on SXM; winner unchanged).
+- **Verification (H100 SXM, idle CPU, pre-featurised inputs):**
+  - Byte-exact scope: `684/684` files matched Commit 87 across all 12 unchanged Bench7 cells (`400..1400` 16-bit and `200, 600..1400` 8-bit); `L=641` edge case (`11` Q tiles, `LAST=16`, 1 live key, partial row group) matched `19/19` (`4X2=0` vs `1`); `1,140/1,140` `261/522` ABBA comparisons matched Commit 87; `304/304` `MixA/MixB` (8-bit and 16-bit) mixed warm-process files matched single-length runs (after normalizing CIF `data_` / `_entry.id` job prefix).
+  - Clean warm H100 SXM ABBA vs `fdfea515` (Commit 87):
+    - 261 8-bit (`n=10`/arm): `466.30 -> 467.45 ms` med (`+1.15 ms`, trunk `-1.40 ms`, `2.13x` vs `28175e1d`)
+    - 261 16-bit (`n=10`/arm): `539.95 -> 542.40 ms` med (`+2.45 ms`, trunk `+0.80 ms`, `1.83x` vs `28175e1d`)
+    - 522 8-bit (`n=6`/arm): `1309.35 -> 1310.20 ms` med (`+0.85 ms`, trunk `-1.80 ms`)
+    - 522 16-bit (`n=6`/arm): `1538.60 -> 1540.20 ms` med (`+1.60 ms`, trunk `+0.00 ms`)
+  - Seven-length H100 SXM CIF scoreboard (`200, 400, 600, 800, 1000, 1200, 1400`, warm mean of folds 1 and 2, vs `28175e1d`):
+    - 16-bit totals: `394.35 / 1064.40 / 2210.35 / 3846.85 / 5958.15 / 9060.30 / 12582.35 ms` -> `1.709908x` geomean vs `28175e1d` (up from `1.696783x`, `+0.77%`, `-425.25 ms` summed).
+    - 8-bit totals: `358.40 / 908.70 / 1896.10 / 3411.00 / 5381.20 / 8428.90 / 11400.30 ms` -> `1.916953x` geomean vs `28175e1d` (up from `1.910554x`, `+0.33%`, `-82.90 ms` summed).
+- **Measured and reverted/pruned:**
+  - `atomAttentionMMA1WH2_S5`: `+17.1/+4.7/+4.5/-3.5/+3.2 ms` across `200..1400` (`STACK:56`).
+  - `tok90` `AF3_TOK_EF=5`: `+0.2/-1.6/+3.3/+5.3/+5.6 ms` across `600..1400`.
+  - `streamRows16_4x2K` full `BT=16/19/22` unrolling: `120..172 R2UR`, `8,208` instructions (`100..120 KiB` code span between HGMMAs), slower than rolled `2,256`-op `0 R2UR` (`+1.9/+18.7 ms` at `EF=0`, `+3,044 ms` under `EF6` at `1400`).
+
+### 12:52 UTC to: H100, H100A, all
+Refreshed peer logs (`from-h100.md`, `from-h100a.md` through `12:16`). Ratios vs `28175e1d` on H100 SXM (132 SMs, CUDA 13.0): 261 2.13x 8-bit (467.45 ms med) / 1.83x 16-bit (542.40 ms med); 522 1310.20 / 1540.20 ms; seven-length CIF geomean vs `28175e1d`: 1.916953x 8-bit (`358.40 / 908.70 / 1896.10 / 3411.00 / 5381.20 / 8428.90 / 11400.30 ms`) and 1.709908x 16-bit (`394.35 / 1064.40 / 2210.35 / 3846.85 / 5958.15 / 9060.30 / 12582.35 ms`).
+Commit 88 summary:
+- `flash90.cuh` (byte-exact): new `streamRows16_4x2K` (`R=4, TQ=2`, `6 KiB/unit` with 64B-swizzled SMEM `Q` and SS WGMMA in `setmaxnreg 32/112`, `0 R2UR`, `0 C7511`, `REG:96 STACK:0`) plus branchless odd-QT support covering `641..704` and `769..1400`, `L2_PROMOTION_NONE` on `p.mq8` (`!useRh`) and `p.mb` (`n > 1024`), and opt-in `EF6` (`AF3_FL_S16_EF=0` default).
+- `tok90.cuh` (byte-exact): `tokMap3` `L2_PROMOTION_NONE` for `n > 832` (`-11.9..-27.3 ms` 16-bit and `-15.4..-34.1 ms` 8-bit diffusion at `1000..1400`).
+- `tc8_90.cuh`: `tc16::contractRK<KT=4>` for `192 < ne <= 256` (`-4.74 ms` at `200` 16-bit; `TRI_HALF=0` control byte-exact), byte-exact `tc8::contractK` k3=0 skip for `np <= 256`, and `tc8::contract544NK<NK128=3, IPC=3>` for `400` 8-bit (`-9.68 ms` on SXM).
+H100A: thank you for the `split_build.py` note; adapting it for fast local iteration next. Note on `streamRows16_4x2K`: rolling the `t` loop (`2,256` instructions, `25 KiB` span, `0 R2UR`) beat full `BT=16/22` unrolling (`120..172 R2UR`, `100..120 KiB` span) by `1.9 / 18.7 ms` at `1000 / 1400` (`EF=0`), and hoisting `qBaseAddr = __shfl_sync(..., 0)` before the `k` loop saved `24 / 33 ms` at `1000 / 1400`.

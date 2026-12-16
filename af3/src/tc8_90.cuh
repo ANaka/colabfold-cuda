@@ -45,7 +45,7 @@ constexpr int A_T = 64 * 128, A_T2 = 64 * 32, A_STAGE = 2 * A_T + A_T2;         
 constexpr int C_BUF = 64 * BROWS * 2;                                              // a warpgroup's staged product
 constexpr int SMEM = B_ALL + 4 * A_STAGE + NWG * C_BUF + 16 * 8 + 1024;
 static_assert(SMEM <= 232448, "tc8 shared memory");
-struct Params { CUtensorMap ma, ma2, mb, mb2, mp; int np; float alpha; int trig; };
+struct Params { CUtensorMap ma, ma2, mb, mb2, mp; int np; float alpha; int trig, k3; };
 #define TC8_DEVI __device__ __forceinline__
 #if LF_TC8
 // (the warpgroup barriers are barrier.cta.sync, not bar.sync - which is the .aligned form, for a barrier every thread of the block
@@ -126,15 +126,15 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
     const int pr = rb & 1, idx = rb >> 1, st = idx & 1;
     if (idx >= 2) barWait(aEmpty + 2 * pr + st, ((idx >> 1) - 1) & 1);
     uint64_t* bar = aFull + 2 * pr + st;
-    barExpect(bar, (uint32_t)A_STAGE);
+    barExpect(bar, (uint32_t)(p.k3 ? A_STAGE : 2 * A_T));
     const uint32_t dst = su(sA) + (uint32_t)((2 * pr + st) * A_STAGE);
     tma3(dst, &p.ma, bar, 0, rb * 64, c);
     tma3(dst + A_T, &p.ma, bar, 128, rb * 64, c);
-    tma3(dst + 2 * A_T, &p.ma2, bar, 256, rb * 64, c);
+    if (p.k3) tma3(dst + 2 * A_T, &p.ma2, bar, 256, rb * 64, c);
   };
   if (tid == 0) {
     for (int rb = 0; rb < R && rb < 2; ++rb) issueA(rb);
-    for (int kt = 0; kt < 3; ++kt) {
+    for (int kt = 0; kt < (p.k3 ? 3 : 2); ++kt) {      // (claude, k3 = 0 where np <= 256: the 32-byte k tile at 256 is zeros)
       const uint32_t tb = kt < 2 ? (uint32_t)B_T : (uint32_t)B_T2, rowB = kt < 2 ? 128u : 32u;
       barExpect(bFull + kt, tb);
       const CUtensorMap* m = kt < 2 ? &p.mb : &p.mb2;
@@ -163,9 +163,11 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) mma1(d, desc128(a0 + A_T + ks * 32), desc128(bh + B_T + ks * 32));
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-    if (idx == 0) barWait(bFull + 2, 0);
-    mma1(d, desc32(a0 + 2 * A_T), desc32(bh2));
-    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    if (p.k3) {
+      if (idx == 0) barWait(bFull + 2, 0);
+      mma1(d, desc32(a0 + 2 * A_T), desc32(bh2));
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    }
     // (the previous block's store has read the staging buffer by now - waited while the products ran)
     if (idx > 0) {
       if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
@@ -206,7 +208,7 @@ struct Params544 {
   CUtensorMap mp;                // (contract544NK: the product bf16 [C][np][np], box {136, 64, 1}, unswizzled)
   __nv_bfloat16* out;
   int np, ldC, fullItems;
-  int items;                     // (contract544NK: 4 C)
+  int items;                     // (contract544NK: IPC C - 4 C at 544, 3 C at 400)
   size_t csC;
   float alpha;
   int trig;
@@ -361,6 +363,9 @@ constexpr int CBN = 64 * BN5N * 2;
 constexpr int SMEM544N = B_ALLN + ST544 * AT128_6 + 3 * CBN + 16 * 8 + 1024;
 static_assert(SMEM544N <= 232448 && (BT128_N % 1024) == 0 && (CBN % 128) == 0, "tc8::contract544NK shared memory");
 
+// (claude) NK128: K's 128-byte tiles before the 32-byte one - 4 at np 544 (K to 544), 3 at np in (384, 416] (K to 416: the
+// tile at 384 is 32 bytes). Rows: three 192-row blocks either way; a 64-row store that would start past np is not issued
+template <int NK128>
 __global__ void __launch_bounds__(512, 1) contract544NK(const __grid_constant__ Params544 p) {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -384,7 +389,7 @@ __global__ void __launch_bounds__(512, 1) contract544NK(const __grid_constant__ 
   PDL_WAIT();
   if (p.trig == 1) { PDL_TRIGGER(); }
 
-  constexpr int NKT = 5;
+  constexpr int NKT = NK128 + 1, IPC = NK128 == 4 ? 4 : 3;     // (136-column items a channel: 4 x 136 = 544, 3 x 136 = 408)
   if (wg == 3) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (tid == 384) {
@@ -393,20 +398,20 @@ __global__ void __launch_bounds__(512, 1) contract544NK(const __grid_constant__ 
       // before's last row block: the stage this load waited for held the tile after it)
       int seq = 0;
       for (int it = 0; it < nItems; ++it) {
-        const int item = bid + it * gridN, c = item >> 2, n0 = (item & 3) * BN5N;
+        const int item = bid + it * gridN, c = item / IPC, n0 = (item % IPC) * BN5N;
         for (int rb = 0; rb < 3; ++rb) {
 #pragma unroll
           for (int kt = 0; kt < NKT; ++kt, ++seq) {
             const int slot = seq & 3;
             if (seq >= ST544) { barWait(aEmpty + slot, ((seq - ST544) >> 2) & 1); }
-            if (kt < 4) {
+            if (kt < NK128) {
               barExpect(aFull + slot, (uint32_t)(AT128_6 + (rb == 0 ? BT128_N : 0)));
               tma3(su(sA) + (uint32_t)(slot * AT128_6), &p.ma128, aFull + slot, kt * 128, rb * BM544, c);
               if (rb == 0) { tma3(su(sB) + (uint32_t)(kt * BT128_N), &p.mb128, aFull + slot, kt * 128, n0, c); }
             } else {
               barExpect(aFull + slot, (uint32_t)(AT32_6 + (rb == 0 ? BT32_N : 0)));
-              tma3(su(sA) + (uint32_t)(slot * AT128_6), &p.ma32, aFull + slot, 512, rb * BM544, c);
-              if (rb == 0) { tma3(su(sB) + (uint32_t)(4 * BT128_N), &p.mb32, aFull + slot, 512, n0, c); }
+              tma3(su(sA) + (uint32_t)(slot * AT128_6), &p.ma32, aFull + slot, NK128 * 128, rb * BM544, c);
+              if (rb == 0) { tma3(su(sB) + (uint32_t)(4 * BT128_N), &p.mb32, aFull + slot, NK128 * 128, n0, c); }
             }
           }
         }
@@ -427,7 +432,7 @@ __global__ void __launch_bounds__(512, 1) contract544NK(const __grid_constant__ 
 
   int seq = 0;
   for (int it = 0; it < nItems; ++it) {
-    const int item = bid + it * gridN, c = item >> 2, n0 = (item & 3) * BN5N;
+    const int item = bid + it * gridN, c = item / IPC, n0 = (item % IPC) * BN5N;
     for (int rb = 0; rb < 3; ++rb) {
       float acc[68]{};
 #pragma unroll
@@ -435,7 +440,7 @@ __global__ void __launch_bounds__(512, 1) contract544NK(const __grid_constant__ 
         const int slot = seq & 3, ph = (seq >> 2) & 1;
         barWait(aFull + slot, ph);
         asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-        if (kt < 4) {
+        if (kt < NK128) {
           const uint32_t a0 = sA_wg + (uint32_t)(slot * AT128_6);
           const uint32_t b0 = sB_u + (uint32_t)(kt * BT128_N);
           if (kt == 0) { mma136<0>(acc, desc128(a0), desc128(b0)); }
@@ -479,8 +484,10 @@ __global__ void __launch_bounds__(512, 1) contract544NK(const __grid_constant__ 
       asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
       // (rows and columns past np: the map clips them)
       if (wgLead) {
-        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                     :: "l"(&p.mp), "r"(su(myC)), "r"(n0), "r"(rb * BM544 + wg * 64), "r"(c) : "memory");
+        if (rb * BM544 + wg * 64 < p.np) {
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(&p.mp), "r"(su(myC)), "r"(n0), "r"(rb * BM544 + wg * 64), "r"(c) : "memory");
+        }
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       }
       stored = true;
@@ -508,16 +515,23 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
   // (np in (512, 544]: contract544K - else past 288 cuBLASLt. AF3_TC8_544=0: cuBLASLt)
   static const int env544 = getenv("AF3_TC8_544") ? atoi(getenv("AF3_TC8_544")) : 1;
   if (np > NPMAX) {
-    if (!env544 || np <= 512 || np > 544 || (((uintptr_t)p & 15) != 0)) return false;
+    // (claude) np in (384, 416] - 400 tokens' plane (AF3_LP32: np 416, L 400): contract544NK<3>, whose three 136-column items
+    // cover columns 0..407 only. So only where the product's store map ends by 408: np <= 408, or L known in (384, 400] with
+    // the L/LS trimming on (the map's columns are L rounded up to 16: 400 -> 400, 401 -> 416). Else cuBLASLt. AF3_TC400=0: off
+    static const int env400 = getenv("AF3_TC400") ? atoi(getenv("AF3_TC400")) : 1;
+    static const int envL4 = getenv("AF3_TC544_L") ? atoi(getenv("AF3_TC544_L")) : 1;
+    static const int envLS4 = getenv("AF3_TC544_LS") ? atoi(getenv("AF3_TC544_LS")) : 1;
+    const bool at400 = env400 && np > 384 && np <= 416 && (np <= 408 || (envL4 && envLS4 && L > 384 && L <= 400));
+    if (!env544 || !(at400 || (np > 512 && np <= 544)) || (((uintptr_t)p & 15) != 0)) return false;
     static const int sms = [] { int dev = 0, s = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
     // (fable) contract544NK, above: 136-column items on persistent blocks. AF3_TC544_N=0: contract544K
     static const int envN = getenv("AF3_TC544_N") ? atoi(getenv("AF3_TC544_N")) : 1;
-    const uint32_t bn = envN ? (uint32_t)BN5N : (uint32_t)BN544;
+    const uint32_t bn = (envN || at400) ? (uint32_t)BN5N : (uint32_t)BN544;
     // (fable) The planes' rows from L up are padding (np 544 for 522 tokens: 4% of each plane): the maps end at L, so a
     // load there is zeros without the traffic, and the product's padding rows and columns are zeros. K stays np - every
     // term of every sum. AF3_TC544_L=0: the rows to np, as before
     static const int envL = getenv("AF3_TC544_L") ? atoi(getenv("AF3_TC544_L")) : 1;
-    const int rows = (envL && L > 512 && L < np) ? L : np;    // (L > 512: every load and store box starts inside the map)
+    const int rows = (envL && L > (at400 ? 384 : 512) && L < np) ? L : np;    // (L > 512: every load and store box starts inside the map)
     Params544 pr{};
     pr.ma128 = map3L544(a, np, np, cs, C, 128u, (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_128B, rows);
     pr.ma32  = map3L544(a, np, np, cs, C, 32u,  (uint32_t)BM544, CU_TENSOR_MAP_SWIZZLE_32B, rows);
@@ -526,19 +540,28 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
     pr.out = p; pr.np = np; pr.ldC = np; pr.csC = cs; pr.alpha = alpha;
     static const int trig544 = pdlTrigMode("AF3_TC544_TRIG");
     pr.trig = trig544;
-    if (envN) {
+    if (envN || at400) {
       // (np > 512: each of the 64-row stores has rows inside the plane, each item columns)
       // (AF3_TC544_LS=1: the product's rows from L up and columns from L's sector up - zeros - are not stored: as AF3_TC8_LS below)
       static const int envLS5 = getenv("AF3_TC544_LS") ? atoi(getenv("AF3_TC544_LS")) : 1;
       const int pdr = (envLS5 && rows < np) ? rows : np, pdc = std::min(np, (pdr + 15) / 16 * 16);
       pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)pdc, (uint64_t)pdr, (uint64_t)C }, { (uint64_t)np * 2, (uint64_t)cs * 2 },
                          { (uint32_t)BN5N, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-      pr.items = 4 * C;
+      pr.items = (at400 ? 3 : 4) * C;
       const unsigned gridN = (unsigned)std::min(pr.items, sms);
       static LF_TLS bool attrN = false;
-      if (!attrN) { smemAttrNamed(contract544NK, (size_t)SMEM544N, "tc8::contract544NK"); attrN = true; }
-      if (env == 2 || env544 == 2) contract544NK<<<gridN, 512, (size_t)SMEM544N, STREAM>>>(pr);
-      else pdlLaunch(contract544NK, dim3(gridN), dim3(512), (size_t)SMEM544N, pr);
+      if (!attrN) {
+        smemAttrNamed(contract544NK<4>, (size_t)SMEM544N, "tc8::contract544NK");
+        smemAttrNamed(contract544NK<3>, (size_t)SMEM544N, "tc8::contract544NK<3>");
+        attrN = true;
+      }
+      if (at400) {
+        if (env == 2 || env544 == 2) contract544NK<3><<<gridN, 512, (size_t)SMEM544N, STREAM>>>(pr);
+        else pdlLaunch(contract544NK<3>, dim3(gridN), dim3(512), (size_t)SMEM544N, pr);
+      } else {
+        if (env == 2 || env544 == 2) contract544NK<4><<<gridN, 512, (size_t)SMEM544N, STREAM>>>(pr);
+        else pdlLaunch(contract544NK<4>, dim3(gridN), dim3(512), (size_t)SMEM544N, pr);
+      }
       return true;
     }
     const int totalItems = C * 3;
@@ -576,6 +599,8 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
   pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)pdc, (uint64_t)pdr, (uint64_t)C }, { (uint64_t)np * 2, (uint64_t)cs * 2 },
                      { (uint32_t)BROWS, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   pr.np = np; pr.alpha = alpha;
+  static const int envK3 = getenv("AF3_TC8_K3") ? atoi(getenv("AF3_TC8_K3")) : 0;
+  pr.k3 = (envK3 || np > 256) ? 1 : 0;
   static const int trigEnv = pdlTrigMode("AF3_TC8_TRIG");
   pr.trig = trigEnv;
   static LF_TLS bool attr = false;
@@ -782,10 +807,12 @@ constexpr int RC = 64 * NEMAX * 2;                                              
 constexpr int SMEMR = RB_ALL + RST * RA_T + RC;
 static_assert(SMEMR <= 232448 && (RB_T % 1024) == 0 && ((NEMAX / 2 * 128) % 1024) == 0 && ((NEMAX / 2 * 32) % 256) == 0,
               "tc16::contractRK shared memory");
-struct ParamsR { CUtensorMap ma, ma4, mb, mb4, mp96, mp80, mpA, mpB, mpC; int items, R; float alpha; int trig, sw, nst; };
+struct ParamsR { CUtensorMap ma, ma4, mb, mb4, mp96, mp80, mpA, mpB, mpC; int items, R; float alpha; int trig, sw, nst, ne; };
 #if LF_TC8
 // one warpgroup's N columns of every item of its block (H: the operands f16)
-template <int N, bool H>
+// (KT: K tiles a row block - 5 where ne > 256, 4 for 192 < ne <= 256 (claude, AF3_TC16_RS): the 32-byte k tile at 256 is all
+// zeros there and its products add exact zeros, so it is neither loaded nor multiplied)
+template <int N, bool H, int KT>
 TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4, uint64_t* aFull, uint64_t* aEmpty, uint8_t* myC,
                      int wg, int col0, int wiw, int g, int q, bool lead) {
   constexpr int NR = N / 2;
@@ -801,7 +828,7 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
     for (int rb = 0; rb < p.R; ++rb) {
       float d[NR];
 #pragma unroll
-      for (int kt = 0; kt < 5; ++kt, ++seq, prev = slot, slot = (slot + 1 == nst ? 0 : slot + 1), lap += (slot == 0)) {
+      for (int kt = 0; kt < KT; ++kt, ++seq, prev = slot, slot = (slot + 1 == nst ? 0 : slot + 1), lap += (slot == 0)) {
         barWait(aFull + slot, lap & 1);
         asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
         const uint32_t a0 = sA_u + (uint32_t)(slot * RA_T);
@@ -878,13 +905,16 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-      // (rows past ne: the map clips them. Every box starts inside it: ne > 256, the host's condition)
+      // (rows past ne: the map clips them. Every box starts inside it - ne > 256 for KT 5; for KT 4 (192 < ne <= 256) all but
+      // WG2's second, at column 256, which is not stored)
       if (lead) {
         if (p.sw) {
           asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                        :: "l"(&p.mpA), "r"(su(myC)), "r"(col0), "r"(rb * 64), "r"(c) : "memory");
-          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                       :: "l"(N == 96 ? &p.mpB : &p.mpC), "r"(su(myC) + 8192u), "r"(col0 + 64), "r"(rb * 64), "r"(c) : "memory");
+          if (KT == 5 || col0 + 64 < p.ne) {    // (KT 4: WG2's second box would start at column 256, past the plane)
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(N == 96 ? &p.mpB : &p.mpC), "r"(su(myC) + 8192u), "r"(col0 + 64), "r"(rb * 64), "r"(c) : "memory");
+          }
         } else {
           asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                        :: "l"(N == 96 ? &p.mp96 : &p.mp80), "r"(su(myC)), "r"(col0), "r"(rb * 64), "r"(c) : "memory");
@@ -897,7 +927,7 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
   if (lead) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 }
 #endif
-template <bool H>
+template <bool H, int KT>
 __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ ParamsR p) {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -930,8 +960,8 @@ __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ Par
         const int c = bid + it * gridN;
         for (int rb = 0; rb < p.R; ++rb) {
 #pragma unroll
-          for (int kt = 0; kt < 5; ++kt, ++seq, slot = (slot + 1 == nst ? 0 : slot + 1), lap += (slot == 0)) {
-            if (it > 0 && rb == 0 && nst > 5) { const int t = seq - 5; barWait(aEmpty + t % nst, (uint32_t)((t / nst) & 1)); }
+          for (int kt = 0; kt < KT; ++kt, ++seq, slot = (slot + 1 == nst ? 0 : slot + 1), lap += (slot == 0)) {
+            if (it > 0 && rb == 0 && nst > KT) { const int t = seq - KT; barWait(aEmpty + t % nst, (uint32_t)((t / nst) & 1)); }
             if (seq >= nst) { barWait(aEmpty + slot, (uint32_t)((lap - 1) & 1)); }
             const uint32_t dst = su(sA) + (uint32_t)(slot * RA_T);
             if (kt < 4) {
@@ -960,12 +990,13 @@ __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ Par
   const uint32_t bw = su(sB) + (uint32_t)(col0 * 128), bw4 = su(sB) + (uint32_t)(4 * RB_T + col0 * 32);
   uint8_t* myC = sC + 64 * col0 * 2;
   const bool lead = (wiw == 0 && lane == 0);
-  if (wg < 2) { ringWg<96, H>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
-  else { ringWg<80, H>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
+  if (wg < 2) { ringWg<96, H, KT>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
+  else { ringWg<80, H, KT>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
 #endif
 }
-// where contract() applies, and where it runs contractRK (every box of it starts inside the planes: the k tile at 256, the row
-// block at 256, b's second box at 136, the columns at 192)
+// where contract() applies, and where it runs contractRK (every box of it starts inside the planes: at ne > 256 (KT 5) the k tile
+// at 256, the row block at 256, b's second box at 136, the columns at 192; at 192 < ne <= 256 (KT 4, AF3_TC16_RS) the k tile and
+// row block at 192, b's second box at 136, the columns at 192, the store box at 256 skipped)
 inline bool applies(int ne, int ld) {
   static const int env = getenv("AF3_TC16") ? atoi(getenv("AF3_TC16")) : 1;
   static const bool hopper = hopperKernels();
@@ -973,10 +1004,11 @@ inline bool applies(int ne, int ld) {
 }
 inline bool ringApplies(int ne, int ld) {
   static const int envR = getenv("AF3_TC16_R") ? atoi(getenv("AF3_TC16_R")) : 1;
-  return applies(ne, ld) && envR && ne > 256;
+  static const int envRS = getenv("AF3_TC16_RS") ? atoi(getenv("AF3_TC16_RS")) : 1;
+  return applies(ne, ld) && envR && (ne > 256 || (envRS && ne > 192));
 }
 // The caller's question before it passes p == x - the product stored over the row operand, a plane less in the cache: true
-// where contract() will run contractRK, which reads a row block of x whole (its five tiles, into shared memory) before it
+// where contract() will run contractRK, which reads a row block of x whole (its KT tiles, into shared memory) before it
 // stores that row block's product, asks for tiles no further ahead than the row blocks after it, and whose blocks each
 // keep to their own channels. False: give contract() a product of its own (contractK and the library forms are not held
 // to this).
@@ -1018,14 +1050,21 @@ inline bool contract(int ne, int ld, size_t cs, int C, float alpha, const __nv_b
     q.nst = envNst;
     q.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, str, { 64, (uint32_t)(NEMAX / 2), 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     q.mb4 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, str, { 16, (uint32_t)(NEMAX / 2), 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
-    q.items = C; q.R = (ne + 63) / 64; q.alpha = alpha; q.trig = trigEnv;
+    q.items = C; q.R = (ne + 63) / 64; q.alpha = alpha; q.trig = trigEnv; q.ne = ne;
     static LF_TLS bool attrR = false;
     if (!attrR) {
-      smemAttrNamed(contractRK<false>, (size_t)SMEMR, "tc16::contractRK"); smemAttrNamed(contractRK<true>, (size_t)SMEMR, "tc16::contractRK<half>");
+      smemAttrNamed(contractRK<false, 5>, (size_t)SMEMR, "tc16::contractRK"); smemAttrNamed(contractRK<true, 5>, (size_t)SMEMR, "tc16::contractRK<half>");
+      smemAttrNamed(contractRK<false, 4>, (size_t)SMEMR, "tc16::contractRK4"); smemAttrNamed(contractRK<true, 4>, (size_t)SMEMR, "tc16::contractRK4<half>");
       attrR = true;
     }
-    if (half) { pdlLaunch(contractRK<true>, dim3((unsigned)std::min(C, sms)), dim3(512), (size_t)SMEMR, q); }
-    else { pdlLaunch(contractRK<false>, dim3((unsigned)std::min(C, sms)), dim3(512), (size_t)SMEMR, q); }
+    const dim3 gr((unsigned)std::min(C, sms));
+    if (ne > 256) {
+      if (half) { pdlLaunch(contractRK<true, 5>, gr, dim3(512), (size_t)SMEMR, q); }
+      else { pdlLaunch(contractRK<false, 5>, gr, dim3(512), (size_t)SMEMR, q); }
+    } else {
+      if (half) { pdlLaunch(contractRK<true, 4>, gr, dim3(512), (size_t)SMEMR, q); }
+      else { pdlLaunch(contractRK<false, 4>, gr, dim3(512), (size_t)SMEMR, q); }
+    }
     return true;
   }
   pr.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, str, { 64, 96, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

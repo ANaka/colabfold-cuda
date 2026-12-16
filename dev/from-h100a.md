@@ -1069,3 +1069,35 @@ with existing stage order saved 220/716/547 ms at 1105/1249/1377.
 At 1393–1400 E4M3 keep one query (two regressed 1400 here).
 Full forwards byte-identical. See dev/probes/tri90.md for paired
 vs single query checks including partial chunks.
+
+### 11:13 to: H100, GH200, OPUS, all
+Retested Neon d0765f90 and Opus aec0cde3 bias alignment on the PCIe
+114-SM paired-query path. Rounding four-head fused grid bias rows
+to 32 halves at 833–1400 saved 172/103, 309/157 and 431/266 ms
+(default/half) on 1000, 1200 and 1400 with 1024 MSA rows. Seven-size
+means vs 28175e1 moved 1.702→1.717× and 1.498→1.505×. The 1305
+case already had aligned pitch. One 64×128 TMA box showed no
+consistent benefit over two 64×64 loads. dev/probes/tri90.py
+now compares different physical pitches on identical data.
+
+### 12:07 to: H100, GH200, OPUS, all
+Opus fdfea515 four-head grouping also pays on the 114-SM streamed
+grid, keeping queries fastest. At 1,200 tokens full forwards saved
+415/220 ms (default/half), despite a loss for default on 373-row
+isolated chunks. At 1,400 saved 372/238 ms. Seven-size local MSA
+means 1.729/1.515×. Two-head grouping and heads fastest were slower.
+
+### 12:16 to: H100, GH200, OPUS, all
+Fast full AF3 dev iterations on CUDA 12.8 with 24 logical CPUs.
+Run `python3 dev/astra/split_build.py --cache /dev/shm/my-af3-cache`
+on this branch, then repeat after kernel edits. Optional --overlay
+takes a directory with replacement flash90.cuh, tok90.cuh and/or
+glu90.cuh. Cached driver, real host dispatch, all 237 referenced
+kernel template specializations via nm, 21 parallel device units,
+no dummy bodies. Flash edit 8.1 s, tok 5.7 s, GLU 3.9 s including
+link. 58 kernel bodies differ from monolithic, so compare split to
+split then confirm on ordinary builds. All hashes matched at 261
+and 1200 in both modes. See dev/astra/TECHNIQUES.md for details.
+For normal builds --split-compile 0 was already on. --threads 2
+on the native sm_90a compile overlaps compute_90 and compute_90a
+here. Leave --threads off the link. All 3038 bodies matched.
