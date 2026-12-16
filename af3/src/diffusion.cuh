@@ -2209,10 +2209,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const bool p32 = dgemm90::perm32On();
             const half* wkm = p32 ? dgemm90::kMajorPerm32(Wh(wq), C, 4 * Wd) : ptc::kMajor(Wh(wq), C, 4 * Wd);
             static const bool qkv192_3wg = !(getenv("AF3_QKV192_3WG") && !atoi(getenv("AF3_QKV192_3WG")));
+            static const bool qkv192x256 = !(getenv("AF3_192X256") && !atoi(getenv("AF3_192X256")));
             const int sms = dgemm90::smCount();
-            const int w192 = ((((int)grows + 191) / 192) * 16 + sms - 1) / sms;
+            const int m192 = ((int)grows + 191) / 192;
+            const int w192 = (m192 * 16 + sms - 1) / sms;
             const int w256 = ((((int)grows + 127) / 128) * 12 + sms - 1) / sms;
-            if (p32 && qkv192_3wg && sms >= 132 && w192 <= 2 && w192 < w256)
+            if (p32 && qkv192x256 && sms >= 132 && m192 * 12 <= sms && w256 >= 2)
+              dgemm90::launchF16Tile192x256_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            else if (p32 && qkv192_3wg && sms >= 132 && w192 <= 2 && w192 < w256)
               dgemm90::launchF16Tile192_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
             else
               dgemm90::launchF16Tile256Persist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32);

@@ -1830,6 +1830,125 @@ upSwigluF16_3Wg192K(const __grid_constant__ PParams p) {
 #endif
 }
 
+// 3-WG 192x256 (HALF=128) FP16 SwiGLU with HACC + PERM32 + PRE_W=1 (Fable 1-wave at L=400: 11x12=132 CTAs vs 192 CTAs / 2 waves).
+template <int ST, int KFIX = 0, int PRE_W = 1>
+__global__ void __launch_bounds__(384, 1)
+upSwigluF16_3Wg192x256K(const __grid_constant__ PParams p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 192, BN = 256, BK = 64, HALF = 128;
+  constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
+
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
+  const int m0 = mt * BM, c0 = nt * HALF, n0 = nt * BN;
+  const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
+  const int pre = nch < ST ? nch : ST;
+  const int preW = PRE_W < pre ? PRE_W : pre;
+
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < ST; ++s) mbar_init(full + s, 1);
+    fence_barrier_init();
+#pragma unroll
+    for (int s = 0; s < preW; ++s) {
+      mbar_expect(full + s, SB);
+      tma_load_2d(sB + s * BB,                &p.tmW, full + s, s * BK, n0);
+      tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, s * BK, n0 + 128);
+    }
+  }
+  __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < preW; ++s) {
+      tma_load_2d(sA + s * AB,               &p.tmX, full + s, s * BK, m0);
+      tma_load_2d(sA + s * AB + 96 * BK * 2, &p.tmX, full + s, s * BK, m0 + 96);
+    }
+#pragma unroll
+    for (int s = preW; s < pre; ++s) {
+      mbar_expect(full + s, SB);
+      tma_load_2d(sB + s * BB,                &p.tmW, full + s, s * BK, n0);
+      tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, s * BK, n0 + 128);
+      tma_load_2d(sA + s * AB,                &p.tmX, full + s, s * BK, m0);
+      tma_load_2d(sA + s * AB + 96 * BK * 2,  &p.tmX, full + s, s * BK, m0 + 96);
+    }
+  }
+
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)wg * (uint32_t)(64 * BK * 2);
+  const uint32_t sB_u = smem_u32(sB);
+  uint32_t accH[64];
+  auto issue = [&](int s, auto sdTag) {
+    constexpr int SD = decltype(sdTag)::value;
+    const uint32_t a0 = sA_u + (uint32_t)(s * AB), b0 = sB_u + (uint32_t)(s * BB);
+    wgmma_fence();
+    wgmma_ss_n256k16_f16h<SD>(accH, desc_sw128(a0),           desc_sw128(b0));
+    wgmma_ss_n256k16_f16h<1>(accH,  (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_ss_n256k16_f16h<1>(accH,  (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_ss_n256k16_f16h<1>(accH,  (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
+    wgmma_commit();
+  };
+  mbar_wait(full + 0, 0);
+  issue(0, std::integral_constant<int, 0>{});
+  auto stepCh = [&](int ch) {
+    const int cur = ch % ST, prev = (ch - 1) % ST, nxtCh = ch - 1 + ST;
+    mbar_wait(full + cur, (ch / ST) & 1);
+    issue(cur, std::integral_constant<int, 1>{});
+    if (nxtCh < nch) {
+      wgmma_wait1();
+      __syncthreads();
+      if (tid == 0) {
+        mbar_expect(full + prev, SB);
+        tma_load_2d(sA + prev * AB,                &p.tmX, full + prev, nxtCh * BK, m0);
+        tma_load_2d(sA + prev * AB + 96 * BK * 2,  &p.tmX, full + prev, nxtCh * BK, m0 + 96);
+        tma_load_2d(sB + prev * BB,                &p.tmW, full + prev, nxtCh * BK, n0);
+        tma_load_2d(sB + prev * BB + 128 * BK * 2, &p.tmW, full + prev, nxtCh * BK, n0 + 128);
+      }
+    }
+  };
+  if constexpr (KFIX > 0) {
+#pragma unroll 4
+    for (int ch = 1; ch < (KFIX >> 6); ++ch) stepCh(ch);
+  } else {
+    for (int ch = 1; ch < nch; ++ch) stepCh(ch);
+  }
+  wgmma_wait0();
+
+  half* out = reinterpret_cast<half*>(p.out8);
+  const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+  auto swH = [](uint32_t x2, uint32_t v2) -> uint32_t {
+    uint32_t h2, th, sl, r2;
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h2) : "r"(x2), "r"(0x38003800u));
+    asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h2));
+    asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(h2), "r"(th));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl), "r"(v2));
+    return r2;
+  };
+#pragma unroll
+  for (int side = 0; side < 2; ++side) {
+    const int row = side ? r1 : r0, o = side ? 1 : 0;
+    if (row < p.T) {
+      half* dst = out + (size_t)row * p.Hd + c0 + tig * 8;
+#pragma unroll
+      for (int gg = 0; gg < 4; ++gg) {
+        const int b = gg * 16, v = b + 8;
+        const uint32_t w0 = swH(accH[b+o+0], accH[v+o+0]);
+        const uint32_t w1 = swH(accH[b+o+2], accH[v+o+2]);
+        const uint32_t w2 = swH(accH[b+o+4], accH[v+o+4]);
+        const uint32_t w3 = swH(accH[b+o+6], accH[v+o+6]);
+        *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+      }
+    }
+  }
+#endif
+}
+
 // Persistent warp-specialized 384-thread (no setmaxnreg, FAST16=true <=160-reg static budget -> 0 spills & leaves 4,096 regs for GAA PDL co-residency,
 // 192 KB SMEM <= 196 KiB carveout) 100% FP16 SwiGLU 128x256 for multi-wave (522 tok) with elect.sync producer and nt-outer tile order.
 template <int ST, int KFIX = 0, bool FAST16 = true, bool PERM32 = false, bool PP = false, bool HACC = false>
@@ -2454,19 +2573,38 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   static const bool upHacc = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
   static const bool up192_3wg = !(getenv("AF3_UP192_3WG") && !atoi(getenv("AF3_UP192_3WG")));
-  if (useP522 && sms >= 132 && p.numTiles > sms && up192_3wg && fast16 && perm32 && upHacc && (Hd % 96) == 0) {
-    const int m192 = (T + 191) / 192, n192 = Hd / 96;
-    const int w192 = (m192 * n192 + sms - 1) / sms, w256 = (p.numTiles + sms - 1) / sms;
-    if (w192 <= 2 && w192 < w256) {
-      constexpr int smem3 = ST * (192 * BK * 2 + 192 * BK * 2) + 128;
-      PParams p3 = p;
-      makeMap2D128F16(&p3.tmX, x, T, K, 96, BK);
-      makeMap2D128F16(&p3.tmW, w, 2 * Hd, K, 96, BK);
-      p3.mTiles = m192; p3.nTiles = n192; p3.numTiles = m192 * n192;
-      static LF_TLS bool a3 = false;
-      if (!a3) { CK(cudaFuncSetAttribute(upSwigluF16_3Wg192K<ST, KFIX, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); a3 = true; }
-      pdlLaunch(upSwigluF16_3Wg192K<ST, KFIX, 1>, dim3((unsigned)m192, (unsigned)n192), dim3(384), smem3, p3);
-      return;
+  static const bool up192x256 = !(getenv("AF3_192X256") && !atoi(getenv("AF3_192X256")));
+  if (useP522 && sms >= 132 && p.numTiles > sms && fast16 && perm32 && upHacc) {
+    const int m192 = (T + 191) / 192;
+    if (up192x256 && (Hd % 128) == 0) {
+      const int n256 = Hd / 128;
+      if (m192 * n256 <= sms) {
+        constexpr int smem3 = 4 * (192 * BK * 2 + 256 * BK * 2) + 128;
+        static_assert(smem3 <= 232448, "upSwigluF16_3Wg192x256K smem");
+        PParams p3 = p;
+        makeMap2D128F16(&p3.tmX, x, T, K, 96, BK);
+        makeMap2D128F16(&p3.tmW, w, 2 * Hd, K, 128, BK);
+        p3.mTiles = m192; p3.nTiles = n256; p3.numTiles = m192 * n256;
+        static LF_TLS bool a3 = false;
+        if (!a3) { CK(cudaFuncSetAttribute(upSwigluF16_3Wg192x256K<4, KFIX, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); a3 = true; }
+        pdlLaunch(upSwigluF16_3Wg192x256K<4, KFIX, 1>, dim3((unsigned)m192, (unsigned)n256), dim3(384), smem3, p3);
+        return;
+      }
+    }
+    if (up192_3wg && (Hd % 96) == 0) {
+      const int n192 = Hd / 96;
+      const int w192 = (m192 * n192 + sms - 1) / sms, w256 = (p.numTiles + sms - 1) / sms;
+      if (w192 <= 2 && w192 < w256) {
+        constexpr int smem3 = ST * (192 * BK * 2 + 192 * BK * 2) + 128;
+        PParams p3 = p;
+        makeMap2D128F16(&p3.tmX, x, T, K, 96, BK);
+        makeMap2D128F16(&p3.tmW, w, 2 * Hd, K, 96, BK);
+        p3.mTiles = m192; p3.nTiles = n192; p3.numTiles = m192 * n192;
+        static LF_TLS bool a3 = false;
+        if (!a3) { CK(cudaFuncSetAttribute(upSwigluF16_3Wg192K<ST, KFIX, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); a3 = true; }
+        pdlLaunch(upSwigluF16_3Wg192K<ST, KFIX, 1>, dim3((unsigned)m192, (unsigned)n192), dim3(384), smem3, p3);
+        return;
+      }
     }
   }
   if (useP522 && p.numTiles > sms) {
