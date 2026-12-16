@@ -2330,10 +2330,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!w8.first) {
           w8.first = tri90_wpool8((size_t)NVG * C);
           CK(cudaMalloc(&w8.second, (size_t)NVG * sizeof(float)));
-          dgemm90::packColW8K<<<(unsigned)((NVG + 3) / 4), 128, 0, STREAM>>>(km + (size_t)(2 * Wd) * C, w8.first, w8.second, NVG, C);
+          dgemm90::launchPackColW8(km + (size_t)(2 * Wd) * C, w8.first, w8.second, NVG, C);
         }
         if (!dualDone)
-          dgemm90::quantRowE4K<<<(unsigned)((grows + 4) / 4), 128, 0, STREAM>>>(at(x, C), x8, xSc, (int)grows, C);
+          dgemm90::launchQuantRowE4(at(x, C), x8, xSc, (int)grows, C);
         e8Sat("denoiser: QKV V+G AdaLN (per-row)", x8, (size_t)krows * C);
         dgemm90::launchQkvHybrid(at(x, C), km, x8, w8.first, xSc, w8.second, at(qkvg, NQ), (int)grows, NQ);
         qkvEarly = true;

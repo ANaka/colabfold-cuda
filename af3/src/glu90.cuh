@@ -1,3 +1,4 @@
+#include "glu90_wide.h"
 // glu90.cuh - the pair transition's widening on Hopper (sm_90a) as a wgmma GEMM, in place of transitionUpK (fused256.cuh) for a bf16
 // pair (PAIR16) at 256 channels and up: gated = silu(LN(x) W1a) * (LN(x) W1b), [rows, I] bf16, which linear() then takes through W2.
 //
@@ -18,7 +19,9 @@
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#if !defined(LF_GLU90_TU)
 #include "flash_tc5.cuh"   // tc5a::map3
+#endif
 
 namespace glu90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -104,6 +107,7 @@ G90_DEVI void mbar_arrive_remote(uint64_t* bar, uint32_t peerRank) {
 }
 #endif
 
+#if !defined(LF_AF3_MAIN_TU)
 __global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params p) {
 #if LF_GLU90
   extern __shared__ uint8_t smem_raw[];
@@ -329,7 +333,9 @@ __global__ void __launch_bounds__(NTHR, 1) glu90KOpt(const __grid_constant__ Par
   if (t == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#endif
 
+#if !defined(LF_GLU90_TU)
 // Fast templated LayerNorm stats: 8 lanes/row (4 rows/warp, 32 rows/CTA), coalesced LDG.128, 1-pass sum+sumsq, 0 spill.
 template <int C>
 __global__ void rowStatsFastK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, float eps) {
@@ -452,6 +458,10 @@ inline void upFromBf16(const __nv_bfloat16* x, const float2* st, size_t rows, in
   p.tiles_m = (int)((rows + BM - 1) / BM);
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+#if defined(LF_AF3_MAIN_TU)
+  void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream);
+  tu_launchBf16(opt, p, sms, STREAM);
+#else
   if (opt == 1) {
     static LF_TLS bool attr = false;
     if (!attr) { smemAttrNamed((glu90KOpt<true>), (size_t)SMEM, "glu90::glu90KOpt<swz>"); attr = true; }
@@ -465,6 +475,7 @@ inline void upFromBf16(const __nv_bfloat16* x, const float2* st, size_t rows, in
     if (!attr) { smemAttrNamed(glu90K, (size_t)SMEM, "glu90::glu90K"); attr = true; }
     glu90K<<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM, STREAM>>>(p);
   }
+#endif
 }
 
 inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::string& pre, __nv_bfloat16* gated) {
@@ -535,6 +546,7 @@ inline void upDown16Float(const float* x, float* dst, size_t rows, int C, int I,
   upFromBf16(xbf, st, rows, C, I, pre, gated);
   linear<__nv_bfloat16, float>(gated, dst, rows, I, C, pre + ".transition2", false, 1.f);
 }
+#endif
 
 // ============================================================================================================================
 // FP8 wide-pair transition (Hopper sm_90a, C in {256, 384, 512}, I % 128 == 0):
@@ -627,6 +639,7 @@ G90_DEVI void decodeTile8(int tile, int tiles_m, int tiles_n, int& m0, int& n0) 
 }
 #endif
 
+#if !defined(LF_GLU90_TU)
 template <int C>
 __global__ void lnPairE4K(const __nv_bfloat16* __restrict__ x, const float* __restrict__ gamma, const float* __restrict__ beta,
                           uint8_t* __restrict__ out, long long rows) {
@@ -810,7 +823,9 @@ __global__ void lnFloatE4K(const float* __restrict__ x, const float* __restrict_
   }
 #endif
 }
+#endif
 
+#if !defined(LF_AF3_MAIN_TU)
 template <bool OUT8>
 __global__ void __launch_bounds__(NTHR, 1) glu90Fp8K(const __grid_constant__ Params8 p) {
 #if LF_GLU90
@@ -1120,7 +1135,16 @@ inline void launchFp8Up(Params8& p, size_t rows, int sms) {
   if (!attrOld) { smemAttrNamed((glu90Fp8K<OUT8>), (size_t)SM_OLD, OUT8 ? "glu90::glu90Fp8K<e4m3>" : "glu90::glu90Fp8K<bf16>"); attrOld = true; }
   glu90Fp8K<OUT8><<<(unsigned)std::min(p.num_tiles, sms), NTHR, SM_OLD, STREAM>>>(p);
 }
+#else
+void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream);
+void tu_launchFp8Up(bool out8, Params8& p, size_t rows, int sms, cudaStream_t stream);
+template <bool OUT8>
+inline void launchFp8Up(Params8& p, size_t rows, int sms) {
+  tu_launchFp8Up(OUT8, p, rows, sms, STREAM);
+}
+#endif
 
+#if !defined(LF_GLU90_TU)
 // W1 [C][2I] half -> [2I][C] e4m3 in glu90 tile order (128a | 128b), scaled by s1
 __global__ void packW1e4K(const half* __restrict__ W1, uint8_t* __restrict__ out, float s1, int C, int I) {
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1274,6 +1298,7 @@ inline void upDown8Float(const float* x, float* dst, size_t rows, int C, int I, 
   launchFp8Up<true>(p, rows, sms);
   fp8GemmTN(C, (int)rows, I, 1.f / (hsc * w.s2), w.w2, I, 0, gated8, I, 0, dst, C, 0, 1, CUDA_R_32F, 1.f);
 }
+#endif
 
 // ============================================================================================================================
 // Round-2 Pure 16-bit Hopper FP16-accum 2-WG Cooperative-M (BM=128, shared B/W, nTile-inner L2 order, pre-wait LDG.128)
@@ -1417,6 +1442,7 @@ G90_DEVI void chunkS16h(uint32_t (&acc)[BN_D / 4], uint64_t da, uint64_t db) {
 }
 #endif
 
+#if !defined(LF_GLU90_TU)
 template <int C>
 __global__ void lnPairF16K(const __nv_bfloat16* __restrict__ x, const float* __restrict__ gamma, const float* __restrict__ beta,
                            half* __restrict__ out, long long rows) {
@@ -1536,7 +1562,9 @@ __global__ void packW2f16K(const half* __restrict__ W2, half* __restrict__ out, 
   const int c = (int)(idx / I), k = (int)(idx % I);
   out[idx] = W2[(size_t)k * C + c];
 }
+#endif
 
+#if !defined(LF_AF3_MAIN_TU)
 template <bool OUT_BF16, bool CL2 = false>
 __global__ void __launch_bounds__(NTHR, 1) glu90F16HaccCoopK(const __grid_constant__ Params16H p) {
 #if LF_GLU90
@@ -1770,7 +1798,9 @@ __global__ void __launch_bounds__(NTHR, 1) glu90DownF16HaccCoopK(const __grid_co
   }
 #endif
 }
+#endif
 
+#if !defined(LF_GLU90_TU)
 inline bool use16Hacc(int C, int I, size_t rows) {
   static const bool on = hopperKernels() && !(getenv("AF3_GLU16_HACC") && !atoi(getenv("AF3_GLU16_HACC")));
   return on && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512) && I % HN == 0 && rows >= 16384;
@@ -1805,7 +1835,9 @@ inline Packed16H packed16H(const std::string& pre, int C, int I, bool needW2) {
   }
   return p;
 }
+#endif
 
+#if !defined(LF_AF3_MAIN_TU)
 template <int C>
 inline void launchDown16H(const half* gated16, const half* w2, __nv_bfloat16* dst, size_t rows, int I, float invHsc, int sms) {
   constexpr int BM_C = 128;
@@ -1825,7 +1857,16 @@ inline void launchDown16H(const half* gated16, const half* w2, __nv_bfloat16* ds
   if (!attrD) { smemAttrNamed((glu90DownF16HaccCoopK<C>), (size_t)SMEM_D, "glu90::glu90DownF16HaccCoopK"); attrD = true; }
   glu90DownF16HaccCoopK<C><<<(unsigned)std::min(pd.num_tiles, sms), NTHR, SMEM_D, STREAM>>>(pd);
 }
+#else
+void tu_launchF16HaccUp(bool outBf16, Params16H& p, int sms, cudaStream_t stream);
+void tu_launchDown16H(int C, const half* gated16, const half* w2, __nv_bfloat16* dst, size_t rows, int I, float invHsc, int sms, cudaStream_t stream);
+template <int C>
+inline void launchDown16H(const half* gated16, const half* w2, __nv_bfloat16* dst, size_t rows, int I, float invHsc, int sms) {
+  tu_launchDown16H(C, gated16, w2, dst, rows, I, invHsc, sms, STREAM);
+}
+#endif
 
+#if !defined(LF_GLU90_TU)
 inline void up16HaccBf16(const __nv_bfloat16* x, size_t rows, int C, int I, const std::string& pre,
                          half* x16, __nv_bfloat16* gated) {
   constexpr int BM_C = 128, SMEM_U = 4 * (BM_C + BN) * KC * 2 + 2 * OUTB + 256;
@@ -1850,6 +1891,9 @@ inline void up16HaccBf16(const __nv_bfloat16* x, size_t rows, int C, int I, cons
   p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM_C - 1) / BM_C);
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchF16HaccUp(true, p, sms, STREAM);
+#else
   static const bool useCl2 = !(getenv("AF3_GLU16_CL2") && !atoi(getenv("AF3_GLU16_CL2")));
   if (useCl2) {
     static LF_TLS int cl2Ok = -1;
@@ -1876,6 +1920,7 @@ inline void up16HaccBf16(const __nv_bfloat16* x, size_t rows, int C, int I, cons
   static LF_TLS bool attrB = false;
   if (!attrB) { smemAttrNamed((glu90F16HaccCoopK<true, false>), (size_t)SMEM_U, "glu90::glu90F16HaccCoopK<bf16>"); attrB = true; }
   glu90F16HaccCoopK<true, false><<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM_U, STREAM>>>(p);
+#endif
 }
 
 inline void upDown16Hacc(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I, const std::string& pre,
@@ -1903,9 +1948,13 @@ inline void upDown16Hacc(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows
   p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM_C - 1) / BM_C);
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchF16HaccUp(false, p, sms, STREAM);
+#else
   static LF_TLS bool attrU = false;
   if (!attrU) { smemAttrNamed((glu90F16HaccCoopK<false>), (size_t)SMEM_U, "glu90::glu90F16HaccCoopK<f16>"); attrU = true; }
   glu90F16HaccCoopK<false><<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM_U, STREAM>>>(p);
+#endif
   const float invHsc = 1.f / hsc;
   if (C == 512)      launchDown16H<512>(gated16, w.w2, dst, rows, I, invHsc, sms);
   else if (C == 448) launchDown16H<448>(gated16, w.w2, dst, rows, I, invHsc, sms);
@@ -1914,269 +1963,7 @@ inline void upDown16Hacc(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows
   else               launchDown16H<256>(gated16, w.w2, dst, rows, I, invHsc, sms);
 }
 
-// ============================================================================================================================
-// Single-Pass Fused Wide-Pair 16-bit SwiGLU (BM=128, 2 compute WGs + 1 producer WG, HACC, CL=1, <=226 KB SMEM, ZERO FP8 ops)
-// Targets OpenDDE (C=384, I=1536) and Mol-1 (C=320, I=1280) under --no-fp8.
-// Eliminates all intermediate HBM traffic (6.0x HBM cut: 2.51 GB -> 418 MB/block at OpenDDE 522), keeps pair residual in L2,
-// doubles weight reuse (BM=128 vs 64), runs W1 (m64n128k16.f16) & W2 (m64n{192,160}k16.f16) at full FP16-accum TC rate, and
-// overlaps W1 kc-steps + W2/W1 via wgWait1(). Controlled by AF3_GLU_FUSED16=0 (off) and AF3_GLU_R3_HSC16 (default 0.25).
-// ============================================================================================================================
-struct FusedWideR3Params {
-  CUtensorMap tm_w1, tm_w2;
-  const __nv_bfloat16* x;
-  __nv_bfloat16* dst;
-  const float* gamma;
-  const float* beta;
-  float hsc, inv2;
-  long long rows;
-  int nt;
-};
-
-__global__ void packW1FusedR3F16K(const half* __restrict__ W1, half* __restrict__ out, int C, int I) {
-  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t total = (size_t)2 * I * C;
-  if (idx >= total) return;
-  const int r = (int)(idx / C), k = (int)(idx % C);
-  const int it = r / 128, sub = r % 128;
-  const int col = (sub < 64) ? (it * 64 + sub) : (I + it * 64 + (sub - 64));
-  out[idx] = W1[(size_t)k * 2 * I + col];
-}
-__global__ void packW2FusedR3F16K(const half* __restrict__ W2, half* __restrict__ out, int I, int C) {
-  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t total = (size_t)C * I;
-  if (idx >= total) return;
-  const int c = (int)(idx / I), k = (int)(idx % I);
-  out[idx] = W2[(size_t)k * C + c];
-}
-
-#if LF_GLU90
-G90_DEVI uint64_t r3Desc128(uint32_t a) { return ((uint64_t)(a >> 4) & 0x3ffffULL) | (64ULL << 32) | (1ULL << 62); }
-G90_DEVI uint32_t r3Swz128(uint32_t r, uint32_t cb) { return r * 128u + (cb ^ ((r & 7u) << 4)); }
-G90_DEVI void r3WgFence()  { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
-G90_DEVI void r3WgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
-G90_DEVI void r3WgWait0()  { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
-G90_DEVI void r3WgWait1()  { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
-template <int N> G90_DEVI void r3FenceU(uint32_t (&a)[N]) {
-#pragma unroll
-  for (int i = 0; i < N; ++i) asm volatile("" : "+r"(a[i]) :: "memory");
-}
-G90_DEVI uint32_t r3SiluMulH2Sc(uint32_t a, uint32_t b, uint32_t scH2) {
-  uint32_t r = siluMulH2(a, b);
-  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(r), "r"(scH2));
-  return r;
-}
-template <int OA, int OB, int SD>
-G90_DEVI void r3Mma128s16h(uint32_t (&d)[32], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
-  if constexpr (SD == 0) {
-    asm volatile("{\n.reg .b32 la, lb;\n.reg .b64 da, db;\nadd.u32 la, %32, %36;\nadd.u32 lb, %34, %37;\nmov.b64 da, {la, %33};\nmov.b64 db, {lb, %35};\n"
-      "wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, da, db, 0, 1, 1, 0, 0;\n}\n"
-      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),"=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31])
-      : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "n"(OA >> 4), "n"(OB >> 4));
-  } else {
-    asm volatile("{\n.reg .b32 la, lb;\n.reg .b64 da, db;\nadd.u32 la, %32, %36;\nadd.u32 lb, %34, %37;\nmov.b64 da, {la, %33};\nmov.b64 db, {lb, %35};\n"
-      "wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, da, db, 1, 1, 1, 0, 0;\n}\n"
-      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),"+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31])
-      : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "n"(OA >> 4), "n"(OB >> 4));
-  }
-}
-#endif
-
-template <int C>
-__global__ void __launch_bounds__(384, 1) glu90FusedWide16R3K(const __grid_constant__ FusedWideR3Params p) {
-#if LF_GLU90
-  constexpr int KC = C / 64, BI = 64, HW = C / 2, ACC_R = HW / 4;
-  constexpr int SX_WG = 64 * C * 2, W1_STG = 128 * 64 * 2, H_SL = 128 * 64 * 2, W2_STG = HW * 64 * 2;
-  extern __shared__ __align__(1024) uint8_t smem[];
-  uint8_t* sX  = smem;
-  uint8_t* sW1 = sX  + 2 * SX_WG;
-  uint8_t* sH  = sW1 + 3 * W1_STG;
-  uint8_t* sW2 = sH  + 2 * H_SL;
-  uint64_t* bars = reinterpret_cast<uint64_t*>(sW2 + 2 * W2_STG);
-  uint64_t *w1F = bars, *w1E = bars + 3, *w2F = bars + 6, *w2E = bars + 8;
-  const int tid = threadIdx.x, wg = tid >> 7, warp = (tid >> 5) & 3, lane = tid & 31;
-  if (tid == 0) {
-    for (int s = 0; s < 3; ++s) { mbar_init(w1F + s, 1); mbar_init(w1E + s, 2); }
-    for (int s = 0; s < 2; ++s) { mbar_init(w2F + s, 1); mbar_init(w2E + s, 2); }
-    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-  }
-  __syncthreads();
-  const int NI = p.nt;
-  if (wg == 2) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
-    if (tid == 256) {
-      int w1s = 0, w2s = 0; uint32_t w1p = 0, w2p = 0;
-      for (int it = 0; it < NI; ++it) {
-        for (int kc = 0; kc < KC; ++kc) {
-          if (w1p) mbar_wait(w1E + w1s, (w1p - 1u) & 1u);
-          mbar_expect(w1F + w1s, W1_STG);
-          tma3(sW1 + w1s * W1_STG, &p.tm_w1, w1F + w1s, kc * 64, it * 128);
-          if (++w1s == 3) { w1s = 0; ++w1p; }
-        }
-        for (int h = 0; h < 2; ++h) {
-          if (w2p) mbar_wait(w2E + w2s, (w2p - 1u) & 1u);
-          mbar_expect(w2F + w2s, W2_STG);
-          tma3(sW2 + w2s * W2_STG, &p.tm_w2, w2F + w2s, it * BI, h * HW);
-          if (++w2s == 2) { w2s = 0; ++w2p; }
-        }
-      }
-    }
-    return;
-  }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
-  const long long rowBase = (long long)blockIdx.x * 128 + wg * 64;
-  {
-    const int r = warp * 16 + (lane >> 1), halfLane = lane & 1;
-    const long long gr = (rowBase + r < p.rows) ? (rowBase + r) : (p.rows - 1);
-    const uint32_t* pr = reinterpret_cast<const uint32_t*>(p.x) + gr * (C / 2);
-    float sum = 0.f, sq = 0.f;
-#pragma unroll
-    for (int i = halfLane * 4; i < C / 2; i += 8) {
-      uint4 v = *reinterpret_cast<const uint4*>(pr + i);
-      float x0 = bflo(v.x), x1 = bfhi(v.x), x2 = bflo(v.y), x3 = bfhi(v.y);
-      float x4 = bflo(v.z), x5 = bfhi(v.z), x6 = bflo(v.w), x7 = bfhi(v.w);
-      sum += x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
-      sq  += x0*x0 + x1*x1 + x2*x2 + x3*x3 + x4*x4 + x5*x5 + x6*x6 + x7*x7;
-    }
-    sum += __shfl_xor_sync(~0u, sum, 1); sq += __shfl_xor_sync(~0u, sq, 1);
-    const float mean = sum * (1.f / C), inv = rsqrtf(fmaxf(sq * (1.f / C) - mean * mean, 0.f) + 1e-5f);
-    const float nmr = -mean * inv;
-#pragma unroll
-    for (int kc = 0; kc < KC; ++kc) {
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const int col = kc * 64 + j * 16 + halfLane * 8;
-        uint4 v = *reinterpret_cast<const uint4*>(pr + (col >> 1));
-        float4 g0 = __ldg(reinterpret_cast<const float4*>(p.gamma + col));
-        float4 g1 = __ldg(reinterpret_cast<const float4*>(p.gamma + col + 4));
-        float4 b0 = __ldg(reinterpret_cast<const float4*>(p.beta + col));
-        float4 b1 = __ldg(reinterpret_cast<const float4*>(p.beta + col + 4));
-        uint32_t h0 = pack_h2(fmaf(fmaf(bflo(v.x), inv, nmr), g0.x, b0.x), fmaf(fmaf(bfhi(v.x), inv, nmr), g0.y, b0.y));
-        uint32_t h1 = pack_h2(fmaf(fmaf(bflo(v.y), inv, nmr), g0.z, b0.z), fmaf(fmaf(bfhi(v.y), inv, nmr), g0.w, b0.w));
-        uint32_t h2 = pack_h2(fmaf(fmaf(bflo(v.z), inv, nmr), g1.x, b1.x), fmaf(fmaf(bfhi(v.z), inv, nmr), g1.y, b1.y));
-        uint32_t h3 = pack_h2(fmaf(fmaf(bflo(v.w), inv, nmr), g1.z, b1.z), fmaf(fmaf(bfhi(v.w), inv, nmr), g1.w, b1.w));
-        *reinterpret_cast<uint4*>(sX + wg * SX_WG + kc * 8192 + r3Swz128(r, (j * 16 + halfLane * 8) * 2)) = make_uint4(h0, h1, h2, h3);
-      }
-    }
-  }
-  asm volatile("fence.proxy.async.shared::cta;\nbar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
-  uint32_t acc0[ACC_R], acc1[ACC_R];
-#pragma unroll
-  for (int i = 0; i < ACC_R; ++i) { acc0[i] = 0u; acc1[i] = 0u; }
-  const uint32_t scH2 = pack_h2(p.hsc, p.hsc);
-  const int g = lane >> 2, q = lane & 3;
-  int w1s = 0, w2s = 0; uint32_t w1p = 0, w2p = 0;
-  auto mmaW2 = [&](uint32_t (&acc)[ACC_R], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
-    r3WgFence();
-    if constexpr (HW == 192) {
-      mma192s16h<0, 0, 1>(acc, alo, ahi, blo, bhi);
-      mma192s16h<32, 32, 1>(acc, alo, ahi, blo, bhi);
-      mma192s16h<64, 64, 1>(acc, alo, ahi, blo, bhi);
-      mma192s16h<96, 96, 1>(acc, alo, ahi, blo, bhi);
-    } else {
-      mma160s16h<0, 0, 1>(acc, alo, ahi, blo, bhi);
-      mma160s16h<32, 32, 1>(acc, alo, ahi, blo, bhi);
-      mma160s16h<64, 64, 1>(acc, alo, ahi, blo, bhi);
-      mma160s16h<96, 96, 1>(acc, alo, ahi, blo, bhi);
-    }
-  };
-  auto runW1AndAct = [&](int it, int prevW2s) {
-    uint32_t d1[32];
-    int prevS = -1;
-#pragma unroll
-    for (int kc = 0; kc < KC; ++kc) {
-      mbar_wait(w1F + w1s, w1p & 1u);
-      uint64_t da = r3Desc128(su32(sX + wg * SX_WG + kc * 8192));
-      uint64_t db = r3Desc128(su32(sW1 + w1s * W1_STG));
-      uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
-      r3WgFence();
-      if (kc == 0) { r3Mma128s16h<0, 0, 0>(d1, alo, ahi, blo, bhi); }
-      else         { r3Mma128s16h<0, 0, 1>(d1, alo, ahi, blo, bhi); }
-      r3Mma128s16h<32, 32, 1>(d1, alo, ahi, blo, bhi);
-      r3Mma128s16h<64, 64, 1>(d1, alo, ahi, blo, bhi);
-      r3Mma128s16h<96, 96, 1>(d1, alo, ahi, blo, bhi);
-      r3WgCommit();
-      if (kc == 0) {
-        if (prevW2s >= 0) { r3WgWait1(); if ((tid & 127) == 0) { mbar_arrive(w2E + prevW2s); } }
-      } else {
-        r3WgWait1();
-        if ((tid & 127) == 0) { mbar_arrive(w1E + prevS); }
-      }
-      prevS = w1s;
-      if (++w1s == 3) { w1s = 0; ++w1p; }
-    }
-    r3WgWait0();
-    if ((tid & 127) == 0) mbar_arrive(w1E + prevS);
-    r3FenceU(d1);
-    uint8_t* hs = sH + (it & 1) * H_SL + wg * 8192;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      uint32_t v0 = r3SiluMulH2Sc(d1[2 * j + 0], d1[16 + 2 * j + 0], scH2);
-      uint32_t v1 = r3SiluMulH2Sc(d1[2 * j + 1], d1[16 + 2 * j + 1], scH2);
-      *reinterpret_cast<uint32_t*>(hs + r3Swz128(warp * 16 + g,     (j * 8 + q * 2) * 2)) = v0;
-      *reinterpret_cast<uint32_t*>(hs + r3Swz128(warp * 16 + g + 8, (j * 8 + q * 2) * 2)) = v1;
-    }
-    asm volatile("fence.proxy.async.shared::cta;\nbar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
-  };
-  r3FenceU(acc0); r3FenceU(acc1);
-  runW1AndAct(0, -1);
-  for (int it = 1; it < NI; ++it) {
-    uint64_t da = r3Desc128(su32(sH + ((it - 1) & 1) * H_SL + wg * 8192));
-    uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
-    mbar_wait(w2F + w2s, w2p & 1u);
-    uint64_t db0 = r3Desc128(su32(sW2 + w2s * W2_STG));
-    mmaW2(acc0, alo, ahi, (uint32_t)db0, (uint32_t)(db0 >> 32));
-    r3WgCommit();
-    int s0 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
-    mbar_wait(w2F + w2s, w2p & 1u);
-    uint64_t db1 = r3Desc128(su32(sW2 + w2s * W2_STG));
-    mmaW2(acc1, alo, ahi, (uint32_t)db1, (uint32_t)(db1 >> 32));
-    r3WgCommit();
-    r3WgWait1();
-    if ((tid & 127) == 0) mbar_arrive(w2E + s0);
-    int s1 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
-    runW1AndAct(it, s1);
-  }
-  {
-    uint64_t da = r3Desc128(su32(sH + ((NI - 1) & 1) * H_SL + wg * 8192));
-    uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
-    mbar_wait(w2F + w2s, w2p & 1u);
-    uint64_t db0 = r3Desc128(su32(sW2 + w2s * W2_STG));
-    mmaW2(acc0, alo, ahi, (uint32_t)db0, (uint32_t)(db0 >> 32));
-    r3WgCommit();
-    int s0 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
-    mbar_wait(w2F + w2s, w2p & 1u);
-    uint64_t db1 = r3Desc128(su32(sW2 + w2s * W2_STG));
-    mmaW2(acc1, alo, ahi, (uint32_t)db1, (uint32_t)(db1 >> 32));
-    r3WgCommit();
-    r3WgWait1();
-    if ((tid & 127) == 0) mbar_arrive(w2E + s0);
-    r3WgWait0();
-    if ((tid & 127) == 0) mbar_arrive(w2E + w2s);
-  }
-  r3FenceU(acc0); r3FenceU(acc1);
-  const long long r0 = rowBase + warp * 16 + g, r1 = r0 + 8;
-  const float inv = p.inv2;
-  if (r0 < p.rows) {
-    uint32_t* o0 = reinterpret_cast<uint32_t*>(p.dst) + r0 * (C / 2);
-#pragma unroll
-    for (int j = 0; j < HW / 8; ++j) {
-      int c = j * 4 + q;
-      o0[c] = addH2ToBf16(o0[c], acc0[2 * j], inv);
-      o0[HW / 2 + c] = addH2ToBf16(o0[HW / 2 + c], acc1[2 * j], inv);
-    }
-  }
-  if (r1 < p.rows) {
-    uint32_t* o1 = reinterpret_cast<uint32_t*>(p.dst) + r1 * (C / 2);
-#pragma unroll
-    for (int j = 0; j < HW / 8; ++j) {
-      int c = j * 4 + q;
-      o1[c] = addH2ToBf16(o1[c], acc0[2 * j + 1], inv);
-      o1[HW / 2 + c] = addH2ToBf16(o1[HW / 2 + c], acc1[2 * j + 1], inv);
-    }
-  }
-#endif
-}
-
+// Single-Pass Fused Wide-Pair 16-bit SwiGLU (separate TU: af3/src/glu90_wide.cu, ZERO FP8 ops).
 template <int C>
 inline void launchFusedWide16R3(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int I, const std::string& pre) {
   static LF_TLS std::map<std::string, std::pair<half*, half*>> cache;
@@ -2195,38 +1982,31 @@ inline void launchFusedWide16R3(const __nv_bfloat16* x, __nv_bfloat16* dst, size
   if (!pw.first) {
     const half* W1 = Wh(pre + ".transition1");
     const half* W2 = Wh(pre + ".transition2");
-    const size_t e1 = (size_t)2 * I * C, e2 = (size_t)I * C;
-    pw.first = poolAllocT<half>(e1);
-    pw.second = poolAllocT<half>(e2);
-    packW1FusedR3F16K<<<(unsigned)((e1 + 255) / 256), 256, 0, STREAM>>>(W1, pw.first, C, I);
-    packW2FusedR3F16K<<<(unsigned)((e2 + 255) / 256), 256, 0, STREAM>>>(W2, pw.second, I, C);
+    pw.first = poolAllocT<half>((size_t)2 * I * C);
+    pw.second = poolAllocT<half>((size_t)I * C);
+    launchPackFusedR3F16(W1, pw.first, W2, pw.second, C, I, STREAM);
   }
   constexpr int HW = C / 2;
-  constexpr size_t SMEM = (size_t)(2 * 64 * C * 2 + 3 * 128 * 64 * 2 + 2 * 128 * 64 * 2 + 2 * HW * 64 * 2 + 256);
-  static_assert(SMEM <= 232448, "glu90FusedWide16R3K smem");
   static const float hsc = getenv("AF3_GLU_R3_HSC16") ? (float)atof(getenv("AF3_GLU_R3_HSC16")) : 0.25f;
-  FusedWideR3Params p{};
-  p.tm_w1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw.first, {(uint64_t)C, (uint64_t)2 * I, 1},
-                       {(uint64_t)C * 2, (uint64_t)2 * I * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_w2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw.second, {(uint64_t)I, (uint64_t)C, 1},
-                       {(uint64_t)I * 2, (uint64_t)C * I * 2}, {64, (uint32_t)HW, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.x = x; p.dst = dst;
-  p.gamma = W(pre + ".inputLayerNormScale");
-  p.beta = W(pre + ".inputLayerNormOffset");
-  p.hsc = hsc; p.inv2 = 1.f / hsc;
-  p.rows = (long long)rows; p.nt = I / 64;
-  static LF_TLS bool ready = false;
-  if (!ready) { smemAttrNamed((glu90FusedWide16R3K<C>), SMEM, "glu90::glu90FusedWide16R3K"); ready = true; }
-  const unsigned nb = (unsigned)((rows + 127) / 128);
-  glu90FusedWide16R3K<C><<<nb, 384, SMEM, STREAM>>>(p);
+  CUtensorMap tm_w1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw.first, {(uint64_t)C, (uint64_t)2 * I, 1},
+                                 {(uint64_t)C * 2, (uint64_t)2 * I * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  CUtensorMap tm_w2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw.second, {(uint64_t)I, (uint64_t)C, 1},
+                                 {(uint64_t)I * 2, (uint64_t)C * I * 2}, {64, (uint32_t)HW, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  launchFusedWide16R3TU(C, tm_w1, tm_w2, x, dst, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                        hsc, 1.f / hsc, (long long)rows, I / 64, STREAM);
 }
 
 inline bool tryFusedWide16(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I, const std::string& pre) {
   static const bool on = !(getenv("AF3_GLU_FUSED16") && !atoi(getenv("AF3_GLU_FUSED16")));
-  if (!on || (C != 384 && C != 320) || (I % 64 != 0)) return false;
-  if (C == 384) launchFusedWide16R3<384>(x, dst, rows, I, pre);
-  else          launchFusedWide16R3<320>(x, dst, rows, I, pre);
-  return true;
+  static const bool on448 = getenv("AF3_GLU_FUSED16_448") && atoi(getenv("AF3_GLU_FUSED16_448"));
+  static const bool on256 = getenv("AF3_GLU_FUSED16_256") && atoi(getenv("AF3_GLU_FUSED16_256"));
+  if (!on || (I % 64 != 0)) return false;
+  if (C == 384) { launchFusedWide16R3<384>(x, dst, rows, I, pre); return true; }
+  if (C == 320) { launchFusedWide16R3<320>(x, dst, rows, I, pre); return true; }
+  if (C == 448 && on448) { launchFusedWide16R3<448>(x, dst, rows, I, pre); return true; }
+  if (C == 256 && on256) { launchFusedWide16R3<256>(x, dst, rows, I, pre); return true; }
+  return false;
 }
+#endif
 
 }  // namespace glu90

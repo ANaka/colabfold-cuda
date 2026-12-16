@@ -55,6 +55,11 @@ if [ -n "$archs" ]; then           # every listed card's SASS, and the newest's 
   archflags+=" -gencode arch=compute_${archs##* },code=compute_${archs##* }"
   arch="sm_${archs// /,sm_}"; cc="multi"
 fi
+# Native sm_90a emits only sm_90a SASS (skipping duplicate compute_90 PTX pass; use --archs=... for portable PTX).
+if [ "$arch" = sm_90a ] && [ -z "$archs" ]; then
+  archflags="-gencode arch=compute_90a,code=sm_90a"
+fi
+compileflags="$archflags"
 rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
 # CUPTI's header (af3/src/profile.cuh; the library itself is loaded only for --profile): NVIDIA's runfile and .deb
 # toolkits put it in <cuda>/extras/CUPTI/include, which nvcc does not search; a conda toolkit has it in include/.
@@ -159,7 +164,7 @@ for port in "${ports[@]}"; do
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
-  stamp="$arch $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
+  stamp="$arch $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
     echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2; exit 1; fi
@@ -174,10 +179,16 @@ for port in "${ports[@]}"; do
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
-  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
-      -o "$out.o" >> "$log" 2>&1 \
-    && for x in ${others[@]+"${others[@]}"}; do $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \
-         ${defines[@]+"${defines[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
+  ( cd "$here/$port" && {
+      subpids=()
+      $prio nvcc -O1 -std=c++17 $compileflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+        -o "$out.o" >> "$log" 2>&1 & subpids+=($!)
+      for x in ${others[@]+"${others[@]}"}; do
+        $prio nvcc -O1 -std=c++17 $compileflags --split-compile 2 --default-stream per-thread $fast "${cupti[@]}" \
+          ${defines[@]+"${defines[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 & subpids+=($!)
+      done
+      subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]
+    } \
     && until [ ${#link[@]} = 0 ] || [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ]; do
          [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
          grep -q "FAILED rfd4p-featurise" "$log" 2>/dev/null && [ "$port" = rfd4p ] && { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }

@@ -13,6 +13,12 @@
 
 namespace dgemm90 {
 
+#if !defined(LF_AF3_MAIN_TU)
+#if defined(LF_DENOISEGEMM90_TU)
+#define DG90_IMPL static inline
+#else
+#define DG90_IMPL inline
+#endif
 struct Fp8P {
   CUtensorMap tmX, tmW, tmOut;
   int M, K;
@@ -1684,7 +1690,7 @@ inline int f16WsMask() {
 }
 
 template <int NW, int BM, int ST, int CTA_SM, bool SCALE = false, int KFIX = 0>
-inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
+DG90_IMPL void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
   constexpr int BW = 64 * NW, BK = 64;
   constexpr int smem = ST * (BW + BM) * BK * 2 + 128;
   const int boxX = (BM <= 192) ? BM : (BM / 2);
@@ -2055,7 +2061,7 @@ inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* 
   pdlLaunch(qkvHybridK<BM_QK, ST_QK, BM_VG, ST_VG>, dim3((unsigned)(nQkBlocks + nVgBlocks)), dim3(384), smem, p);
 }
 
-inline void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
+DG90_IMPL void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
                             const float* xSc, const float* wSc, half* out, int M, int NQ) {
   if (M <= 1344) launchQkvHybridT<168, 5, 224, 4>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
   else           launchQkvHybridT<192, 4, 192, 4>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
@@ -2082,7 +2088,7 @@ inline bool fp8Exact144() {
   static const bool on = !(getenv("AF3_522_FP8_144") && !atoi(getenv("AF3_522_FP8_144")));
   return on;
 }
-inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
+DG90_IMPL void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
   if (M <= 128)       launchFp8Tile<1, 32, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 512)  launchFp8Tile<1, 64, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 1024) launchFp8Tile<2, 64, 6, 1>(x8, w8, out, M, 768, 768, alpha);
@@ -2105,7 +2111,7 @@ inline bool useFp8Down(int M, int K, int N) {
   const int lim = fp8WsMode() >= 1 ? 2736 : 1536;
   return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && (M <= lim || dgemmLongOn(M));
 }
-inline void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
+DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   static const bool pdlCt8 = !(getenv("AF3_PDL8_CT") && !atoi(getenv("AF3_PDL8_CT")));
   if (M <= 512)       launchFp8Tile<1, 64, 12, 1>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 768)  launchFp8Ct<96, 9, false>(x8, w8, out, M, 768, 1536, alpha);
@@ -2608,7 +2614,7 @@ inline void launchF16ZeroY192Impl(const F16Zy192P& p, int N, int K, int sms, boo
   }
 }
 
-inline void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
+DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool persOn = !(getenv("AF3_QKV_PERS") && !atoi(getenv("AF3_QKV_PERS")));
   F16Zy192P p{};
@@ -2938,7 +2944,7 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
   }
 }
 
-inline void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
+DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   F16Zy192P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, 64, 192,
@@ -2956,7 +2962,7 @@ inline void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, 
 inline bool useF16Qkv(int M, int K, int N) {
   return (stageMask() & 4) && K == 768 && N == 3072 && M >= 64 && M <= 1024;
 }
-inline void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
+DG90_IMPL void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
   const bool h = (dgemm16HaccMask() & 1) != 0;
   if (M <= 128)       launchF16Ct<1,  64, 12, 1>(x, wKMajor, out, M, 3072, 768, 1.f, h);
   else if (M <= 208)  launchF16Ct<1, 104,  9, 1>(x, wKMajor, out, M, 3072, 768, 1.f, h);
@@ -2970,7 +2976,7 @@ inline void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
 inline bool useF16QkvChai(int M, int K, int N) {
   return hopperKernels() && (stageMask() & 4) && (f16WsMask() & 8) && K == 768 && N == 2304 && M > 1216 && M <= 1344;
 }
-inline void runF16QkvChai(const half* x, const half* wKMajor, half* out, int M) {
+DG90_IMPL void runF16QkvChai(const half* x, const half* wKMajor, half* out, int M) {
   launchF16Ws<2, 224, 4, false>(x, wKMajor, out, M, 2304, 768, 1.f, (dgemm16HaccMask() & 1) != 0);
 }
 
@@ -2987,7 +2993,7 @@ inline bool useF16Out(int M, int K, int N, bool scaled = false) {
   return (M >= 160 && M <= 512) || (M > 768 && M <= 1536);
 }
 inline const bool OUT152 = !(getenv("AF3_OUT152") && !atoi(getenv("AF3_OUT152")));
-inline void runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha = 1.f) {
+DG90_IMPL void runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha = 1.f) {
   const bool h = (dgemm16HaccMask() & 2) != 0;
   if (M > 2736 && dgemmLongOn(M)) {
     launchF16ZeroY192Out(x, wKMajor, out, M, 768, 768, alpha, h);
@@ -3008,5 +3014,114 @@ inline void runF16Out(const half* x, const half* wKMajor, half* out, int M, floa
   else if (M > 1216 && M <= 1368 && OUT152) launchF16Ct<1, 152, 8, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, h);   // (9 row tiles: 108 CTAs, ST=8, K=768)
   else                launchF16Ct<1, 192,  5, 1>(x, wKMajor, out, M, 768, 768, 1.f, h);
 }
+
+DG90_IMPL void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K) {
+  packColW8K<<<(unsigned)((N + 3) / 4), 128, 0, STREAM>>>(wKM, w8, wSc, N, K);
+}
+DG90_IMPL void launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K) {
+  quantRowE4K<<<(unsigned)((M + 4) / 4), 128, 0, STREAM>>>(x, x8, xSc, M, K);
+}
+#else
+// Separate translation unit declarations (af3/src/denoisegemm90_tu.cu).
+inline int stageMask() {
+  static const int m = [] {
+    if (!hopperKernels()) return 0;
+    if (const char* e = getenv("AF3_DGEMM90"); e && !atoi(e)) return 0;
+    if (const char* e = getenv("AF3_DGEMM90_MASK")) return atoi(e);
+    return 15;
+  }();
+  return m;
+}
+inline int dgemm16HaccMask() {
+  static const int m = getenv("AF3_DGEMM16_HACC") ? atoi(getenv("AF3_DGEMM16_HACC")) : 7;
+  return m;
+}
+inline int f16WsMask() {
+  static const int m = getenv("AF3_F16_WS") ? atoi(getenv("AF3_F16_WS")) : 10;
+  return m;
+}
+inline int fp8WsMode() {
+  static const int m = getenv("AF3_FP8_WS") ? atoi(getenv("AF3_FP8_WS")) : 2;
+  return m;
+}
+inline bool f16Exact144() {
+  static const bool on = !(getenv("AF3_F16_144") && !atoi(getenv("AF3_F16_144")));
+  return on;
+}
+inline bool dgemmLongOn(int M) {
+  static const int mode = getenv("AF3_DGEMM90_LONG") ? atoi(getenv("AF3_DGEMM90_LONG")) : 1;
+  if (mode <= 0) return false;
+  if (mode >= 2) return M > 2736;
+  return M > 4800 && M <= 5472;
+}
+inline bool useFp8Out(int M, int K, int N) {
+  const int lim = fp8WsMode() >= 1 ? 2736 : 1536;
+  return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && (M <= lim || dgemmLongOn(M));
+}
+inline bool useFp8Down(int M, int K, int N) {
+  const int lim = fp8WsMode() >= 1 ? 2736 : 1536;
+  return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && (M <= lim || dgemmLongOn(M));
+}
+inline bool useF16Qkv(int M, int K, int N) {
+  return (stageMask() & 4) && K == 768 && N == 3072 && M >= 64 && M <= 1024;
+}
+inline bool useF16QkvChai(int M, int K, int N) {
+  return hopperKernels() && (stageMask() & 4) && (f16WsMask() & 8) && K == 768 && N == 2304 && M > 1216 && M <= 1344;
+}
+inline bool useF16Out(int M, int K, int N, bool scaled = false) {
+  if (!(stageMask() & 8) || K != 768 || N != 768) return false;
+  if (M > 2736 && dgemmLongOn(M)) return true;
+  if (M > 2160 && M <= 2736 && f16Exact144()) return true;
+  if (scaled) return (M > 1216 && M <= 1368) && ((f16WsMask() & 2) != 0);
+  return (M >= 160 && M <= 512) || (M > 768 && M <= 1536);
+}
+
+void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, cudaStream_t stream);
+void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, cudaStream_t stream);
+void tu_launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
+                        const float* xSc, const float* wSc, half* out, int M, int NQ, cudaStream_t stream, bool usePdl);
+void tu_runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall, cudaStream_t stream, bool usePdl);
+void tu_runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, cudaStream_t stream, bool usePdl);
+void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
+void tu_runF16QkvChai(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
+void tu_runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha, cudaStream_t stream, bool usePdl);
+void tu_launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K, cudaStream_t stream, bool usePdl);
+void tu_launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, cudaStream_t stream, bool usePdl);
+void tu_launchF16Ct(int NW, int BM, int ST, int CTA_SM, bool SCALE, int KFIX,
+                    const half* x, const half* wKMajor, half* out, int M, int N, int K,
+                    float alpha, bool hacc, cudaStream_t stream, bool usePdl);
+
+inline void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K) { tu_launchPackColW8(wKM, w8, wSc, N, K, STREAM); }
+inline void launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K) { tu_launchQuantRowE4(x, x8, xSc, M, K, STREAM); }
+inline void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
+                            const float* xSc, const float* wSc, half* out, int M, int NQ) {
+  tu_launchQkvHybrid(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, STREAM, pdlOn());
+}
+inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
+  tu_runFp8Out(x8, w8, out, M, alpha, wsSmall, STREAM, pdlOn());
+}
+inline void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
+  tu_runFp8Down(x8, w8, out, M, alpha, STREAM, pdlOn());
+}
+inline void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
+  tu_runF16Qkv(x, wKMajor, out, M, STREAM, pdlOn());
+}
+inline void runF16QkvChai(const half* x, const half* wKMajor, half* out, int M) {
+  tu_runF16QkvChai(x, wKMajor, out, M, STREAM, pdlOn());
+}
+inline void runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha = 1.f) {
+  tu_runF16Out(x, wKMajor, out, M, alpha, STREAM, pdlOn());
+}
+inline void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
+  tu_launchF16ZeroY192(x, wKMajor, out, M, N, K, STREAM, pdlOn());
+}
+inline void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
+  tu_launchF16ZeroY192Out(x, wKMajor, out, M, N, K, alpha, hacc, STREAM, pdlOn());
+}
+template <int NW, int BM, int ST, int CTA_SM, bool SCALE = false, int KFIX = 0>
+inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
+  tu_launchF16Ct(NW, BM, ST, CTA_SM, SCALE, KFIX, x, wKMajor, out, M, N, K, alpha, hacc, STREAM, pdlOn());
+}
+#endif
 
 } // namespace dgemm90

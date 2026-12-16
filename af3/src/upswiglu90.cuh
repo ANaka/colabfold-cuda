@@ -297,6 +297,7 @@ __device__ __forceinline__ uint2 xpose4x4_u16(uint32_t lo, uint32_t hi, int tig,
 }
 #endif
 
+#if !defined(LF_AF3_MAIN_TU)
 template <int NW, int BN, int ST, int CTA_SM>
 __global__ void __launch_bounds__(128 * NW, CTA_SM)
 upSwiglu90K(const __grid_constant__ Params p) {
@@ -1630,7 +1631,9 @@ upSwigluE8ZeroYPersistK(const __grid_constant__ CtParams p) {
   }
 #endif
 }
+#endif
 
+#if !defined(LF_UPSWIGLU90_TU)
 // Transpose [K][2*Hd] half -> [2*Hd][K] half interleaved in 16-row tiles ([8 gate, 8 val]), optional PERM32 for ZeroY STG.128
 __global__ void packUpW16CtK(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, bool perm = true) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1718,7 +1721,9 @@ inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int par
   }
   return w8;
 }
+#endif
 
+#if !defined(LF_AF3_MAIN_TU)
 inline void makeMap2D128(CUtensorMap* m, const void* ptr, int rows, int cols, int boxR, int boxC) {
   cuuint64_t dims[2] = { (cuuint64_t)cols, (cuuint64_t)rows };
   cuuint64_t strides[1] = { (cuuint64_t)cols };
@@ -1780,19 +1785,26 @@ inline void launchPers(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
   else         upSwigluPers1K<BN, ST><<<grid, 256, smem, STREAM>>>(p);
 }
 
-inline void run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPers = true) {
+#if defined(LF_UPSWIGLU90_TU)
+#define UPSW_IMPL static inline
+#else
+#define UPSW_IMPL inline
+#endif
+UPSW_IMPL void run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPers = true) {
   static const bool pers = !(getenv("LF_UPSW90_PERS") && !atoi(getenv("LF_UPSW90_PERS")));
   if (T <= 448)           launch<1, 64, 3, 4>(x8, w8, out8, T, K, Hd, scIn, scOut);
   else if (pers && allowPers) launchPers<128, 4>(x8, w8, out8, T, K, Hd, scIn, scOut);
   else                    launch<2, 128, 3, 2>(x8, w8, out8, T, K, Hd, scIn, scOut);
 }
 // the three-part widening (w8 from packUpW8(w, K, Hd, 3)): out8 = e4m3(silu(a) b u scOut)
-inline void run3(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut) {
+UPSW_IMPL void run3(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut) {
   static const bool pers = !(getenv("LF_UPSW90_PERS") && !atoi(getenv("LF_UPSW90_PERS")));
   if (pers && T > 448) launchPers<192, 3>(x8, w8, out8, T, K, Hd, scIn, scOut);
   else                 launch<1, 96, 3, 3>(x8, w8, out8, T, K, Hd, scIn, scOut);
 }
+#endif
 
+#if !defined(LF_UPSWIGLU90_TU)
 inline bool useF16(int T, int K, int Hd) {
   static const bool on = hopperKernels() && !(getenv("LF_UPSW90_F16") && !atoi(getenv("LF_UPSW90_F16")));
   return on && T >= 64 && K >= 64 && (K & 63) == 0 && Hd >= 64 && (Hd & 63) == 0;
@@ -1809,6 +1821,8 @@ inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2) {
   }
   return dst;
 }
+#endif
+#if !defined(LF_AF3_MAIN_TU)
 inline void makeMap2D128F16(CUtensorMap* m, const void* ptr, int rows, int cols, int boxR, int boxC) {
   cuuint64_t dims[2] = { (cuuint64_t)cols, (cuuint64_t)rows };
   cuuint64_t strides[1] = { (cuuint64_t)cols * 2 };
@@ -1820,7 +1834,7 @@ inline void makeMap2D128F16(CUtensorMap* m, const void* ptr, int rows, int cols,
   if (r != CUDA_SUCCESS) { fprintf(stderr, "upsw90: cuTensorMapEncodeTiled f16 err %d\n", (int)r); lfExit(1); }
 }
 template <int BN, int ST>
-inline void launchPersF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
+UPSW_IMPL void launchPersF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
   constexpr int BM = 64, BK = 64, PARTS = (BN == 192 ? 3 : 2), HALF = BN / PARTS;
   constexpr int smem = ST * (BM * BK * 2 + BN * BK * 2) + 64 * HALF * 2 + 2 * ST * 8 + 1024;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -1842,13 +1856,15 @@ inline void launchPersF16(const half* x, const half* w, half* out, int T, int K,
   if constexpr (BN == 128) { if (upHacc) { go(std::true_type{}); return; } }
   go(std::false_type{});
 }
-inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
+UPSW_IMPL void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
   launchPersF16<128, 4>(x, w, out, T, K, Hd);
 }
-inline void runF16_3(const half* x, const half* w, half* out, int T, int K, int Hd) {
+UPSW_IMPL void runF16_3(const half* x, const half* w, half* out, int T, int K, int Hd) {
   launchPersF16<192, 3>(x, w, out, T, K, Hd);
 }
+#endif
 
+#if !defined(LF_UPSWIGLU90_TU)
 inline bool ctWaveOk(int T, int Hd) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int mt = (T + 191) / 192, nt = Hd / 96, ct = mt * nt;
@@ -1863,6 +1879,7 @@ inline bool useCtE8(int T, int K, int Hd) {
   static const bool on = fp8TriHopper() && !(getenv("AF3_UPSW_CT8") && !atoi(getenv("AF3_UPSW_CT8")));
   return on && T >= 960 && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd);
 }
+#endif
 inline bool ctF16ZyOn() {
   static const bool on = !(getenv("AF3_UPSW_ZY") && !atoi(getenv("AF3_UPSW_ZY")));
   return on;
@@ -1871,6 +1888,7 @@ inline bool ctE8ZyOn() {
   static const bool on = !(getenv("AF3_UPSW_E8ZY") && !atoi(getenv("AF3_UPSW_E8ZY")));
   return on;
 }
+#if !defined(LF_UPSWIGLU90_TU)
 inline const half* packUpW16Ct(const half* w, int K, int Hd) {
   static LF_TLS std::map<const half*, half*> cache;
   static LF_TLS bool hooked = false;
@@ -1897,7 +1915,9 @@ inline std::pair<uint8_t*, float> packUpW8Ct(const half* w, int K, int Hd) {
   }
   return w8;
 }
-inline void runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl = true) {
+#endif
+#if !defined(LF_AF3_MAIN_TU)
+UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl = true) {
   constexpr int smem = 4 * (192 + 192) * 64 * 2 + 256;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool persOn = !(getenv("AF3_UPSW_PERS") && !atoi(getenv("AF3_UPSW_PERS")));
@@ -1972,7 +1992,7 @@ inline void runCtF16(const half* x, const half* w, half* out, int T, int K, int 
   if (usePdl) pdlLaunch(upSwigluF16CtK, gr, dim3(384), smem, p);
   else upSwigluF16CtK<<<gr, 384, smem, STREAM>>>(p);
 }
-inline void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl = true) {
+UPSW_IMPL void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl = true) {
   constexpr int smem = 4 * (192 + 192) * 128 + 256;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool persOn = !(getenv("AF3_UPSW_PERS") && !atoi(getenv("AF3_UPSW_PERS")));
@@ -2043,5 +2063,40 @@ inline void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, 
     else upSwigluE8CtK<0><<<gr, 384, smem, STREAM>>>(p);
   }
 }
+#else
+void tu_run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPers, cudaStream_t stream, bool usePdl);
+void tu_run3(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, cudaStream_t stream, bool usePdl);
+void tu_launchPersF16(int BN, int ST, const half* x, const half* w, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
+void tu_runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl);
+void tu_runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl, cudaStream_t stream, bool usePdl);
+
+#if defined(LF_UPSWIGLU90_TU)
+#define UPSW_IMPL static inline
+#else
+#define UPSW_IMPL inline
+#endif
+UPSW_IMPL void run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPers = true) {
+  tu_run(x8, w8, out8, T, K, Hd, scIn, scOut, allowPers, STREAM, pdlOn());
+}
+UPSW_IMPL void run3(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut) {
+  tu_run3(x8, w8, out8, T, K, Hd, scIn, scOut, STREAM, pdlOn());
+}
+template <int BN, int ST>
+UPSW_IMPL void launchPersF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
+  tu_launchPersF16(BN, ST, x, w, out, T, K, Hd, STREAM, pdlOn());
+}
+UPSW_IMPL void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
+  tu_launchPersF16(128, 4, x, w, out, T, K, Hd, STREAM, pdlOn());
+}
+UPSW_IMPL void runF16_3(const half* x, const half* w, half* out, int T, int K, int Hd) {
+  tu_launchPersF16(192, 3, x, w, out, T, K, Hd, STREAM, pdlOn());
+}
+UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl = true) {
+  tu_runCtF16(x, w, out, T, K, Hd, allowPdl, STREAM, pdlOn());
+}
+UPSW_IMPL void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl = true) {
+  tu_runCtE8(x8, w8, out8, T, K, Hd, scIn, scOut, allowPdl, STREAM, pdlOn());
+}
+#endif
 
 } // namespace upsw90

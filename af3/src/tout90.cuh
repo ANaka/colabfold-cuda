@@ -6,7 +6,10 @@
 // products against the resident weight, the gate and the residual formed in the pair tile and stored by TMA.
 // (The form is ESMFold2's triOut90K, ef2/src/pair90.cuh, at this model's width and with the gate read rather than recomputed.)
 #pragma once
+#include "tu_common.cuh"
+#if !defined(LF_TOUT90_TU)
 #include "gin90.cuh"
+#endif
 
 namespace tout90 {
 constexpr int C = 128, KS = C / 16, STG = 49152;                    // a stage: the product tile 16 KB, the gate tile 16 KB, the pair tile 16 KB
@@ -25,6 +28,7 @@ struct Params {
   int L, Lp, tilesRow, tiles;
 };
 
+#if !defined(LF_AF3_MAIN_TU)
 template <int R, int NST>
 __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Params p) {
 #if LF_GIN90
@@ -163,7 +167,11 @@ __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Pa
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+void tu_launchTout(int R, int NST, const Params& p, int sms, cudaStream_t stream);
+#endif
 
+#if !defined(LF_TOUT90_TU)
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, at least 64 positions a row, no output bias, enough
 // tiles to fill the persistent blocks
 template <int R = 2, int NST = 2>
@@ -181,11 +189,16 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = sc; p.beta = of; p.ob = ob; p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchTout(R, NST, p, sms, STREAM);
+#else
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((tout90K<R, NST>), (size_t)LY::SMEM, "tout90::tout90K"); attr = true; }
   tout90K<R, NST><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), LY::NTHR, LY::SMEM, STREAM>>>(p);
+#endif
   return true;
 }
+#endif
 
 // ---- gated output kernel: computes sigmoid(LN_in(pair) Wg + gb) from the pair tile already loaded for the residual,
 // eliminating tin90's t2 write & read (134 MB/call at 512 tokens, 536 MB/call at 1,024). Each of R warpgroups streams
@@ -197,6 +210,7 @@ template <int R, int NST> struct LayG {
 };
 static_assert(LayG<2, 2>::SMEM <= 232448, "toutg90 shared memory");
 
+#if !defined(LF_TOUT90_TU)
 // LN(x) W = n(x) (diag(g) W) + (b W): a LayerNorm's scale folded into the weight after it, its offset into a bias (f32), so
 // the kernel normalises with one FMA an element and no scale/offset loads. (AF3_TOUT_FOLD=0: the scale and offset in the kernel)
 __global__ void foldLnK(const half* __restrict__ w, const float* __restrict__ g, const float* __restrict__ b, const float* __restrict__ bias0,
@@ -242,6 +256,7 @@ inline Folded foldLn(const half* w, const float* g, const float* b, const float*
   made[key] = { t, bias };
   return { t, bias };
 }
+#endif
 
 struct ParamsG {
   CUtensorMap mprod, mp, mwo, mwg;
@@ -249,6 +264,7 @@ struct ParamsG {
   int L, Lp, tilesRow, tiles;
 };
 
+#if !defined(LF_AF3_MAIN_TU)
 template <int R, int NST, bool FOLD = false>
 __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ ParamsG p) {
 #if LF_GIN90
@@ -598,10 +614,15 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaStream_t stream, bool usePdl);
+#endif
 
+#if !defined(LF_TOUT90_TU)
 template <int R = 2, int NST = 2>
 inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, const float* bc, const float* gi, const float* bi,
                      const half* Wout, const half* Wg, float* pair, int L, int Lp, const float* ob = nullptr, const float* gb = nullptr);
+#endif
 
 // ---- fused toutg90K(in) + gin90K(row) (128-ch pairformer, 8-bit K8+Q8 & 16-bit --no-fp8):
 // computes pair_new = pair + (LN_c(prod) Wo) * sigmoid(LN_in(pair) Wg), stores pair_new via TMA,
@@ -642,6 +663,7 @@ struct ParamsTG {
   bool edgeFirst = false;
 };
 
+#if !defined(LF_AF3_MAIN_TU)
 #if LF_GIN90
 template <int OFF, int SD = 1>
 __device__ __forceinline__ void mmaRS8(float (&d)[4], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
@@ -1261,7 +1283,11 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+void tu_launchToutGin(bool k8q8, int lm, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl);
+#endif
 
+#if !defined(LF_TOUT90_TU)
 inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float* bc, const float* gi, const float* bi,
                         const half* Wout, const half* Wg, float* pair, int L, int Lp) {
   static const bool hopper = hopperKernels();
@@ -1325,6 +1351,9 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   { static const int ef = getenv("AF3_TG_EDGE") ? atoi(getenv("AF3_TG_EDGE")) : -1;
     p.edgeFirst = ef >= 0 ? (ef != 0) : (sms == 114 && L >= 257 && L <= 272); }
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchToutGin(FUSE_GIN.k8 && FUSE_GIN.q8, lm, p, grid, STREAM, pdlOn() && ((trunkPdlMask() & 2) != 0));
+#else
   if (FUSE_GIN.k8 && FUSE_GIN.q8) {
     static LF_TLS bool attr8 = false;
     if (!attr8) { smemAttrNamed((toutGin90K<true, true, 0>), (size_t)LayTG::SMEM, "tout90::toutGin90K8");
@@ -1342,9 +1371,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     else if (lm == 2) trunkPdlLaunch<1>(toutGin90K<false, false, 2>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
     else              trunkPdlLaunch<1>(toutGin90K<false, false, 0>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
   }
+#endif
   FUSE_GIN.done = true;
   return true;
 }
+#endif
 
 // ---- fused toutg90K(out, prod_T = triContractTN(b, a)) + tin90K(in, T=true, bf16 planes) for 16-bit --no-fp8 (AF3_TOUT_TIN16=0 off):
 // Eliminates the full pair_new HBM read (70 MB/call at 522 tokens) between triangleOutgoing and triangleIncoming!
@@ -1380,6 +1411,7 @@ struct ParamsTT16 {
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles;
 };
 
+#if !defined(LF_AF3_MAIN_TU)
 template <bool EDGE, bool FOLD = false>
 __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ ParamsTT16 p) {
 #if LF_GIN90
@@ -1950,7 +1982,11 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl);
+#endif
 
+#if !defined(LF_TOUT90_TU)
 inline bool canFuseTin16(int L, int Lp) {
   static const bool hopper = hopperKernels();
   return hopper && FUSE_TIN16.want && FUSE_TIN16.L == L && FUSE_TIN16.Lp == Lp && L >= h90TriMin() && (Lp % 16) == 0;
@@ -2002,6 +2038,9 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   p.tiles = p.bodyTiles + p.edgeTiles;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT16::R - 1) / LayTT16::R, sms);
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchToutTin16(useEdge, fold, p, grid, STREAM, pdlOn() && ((trunkPdlMask() & 2) != 0));
+#else
   if (useEdge) {
     static LF_TLS bool attrE = false;
     if (!attrE) { smemAttrNamed((toutgTin90K16<true, false>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E>");
@@ -2015,9 +2054,11 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
     if (fold) trunkPdlLaunch<1>(toutgTin90K16<false, true>,  dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
     else      trunkPdlLaunch<1>(toutgTin90K16<false, false>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
   }
+#endif
   FUSE_TIN16.done = true;
   return true;
 }
+#endif
 
 // ---- fused toutg90K(out, prod_T = triContractTN(b, a)) + tin90K(in, T=true, e4m3 planes) for 8-bit path (AF3_TOUT_TIN8=0 off):
 // Eliminates the full pair_new HBM read (70 MB/call at 522 tokens) between triangleOutgoing and triangleIncoming!
@@ -2055,6 +2096,7 @@ struct ParamsTT8 {
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles;
 };
 
+#if !defined(LF_TOUT90_TU)
 __global__ void packWin8ColK(const half* __restrict__ wp, const half* __restrict__ wg, uint8_t* __restrict__ out, float* __restrict__ scalesF) {
   // 512 blocks x 128 threads: one block per output row of [512][128], exact per-column 448/colMax e4m3 scale.
   const int row = blockIdx.x, k = threadIdx.x;
@@ -2107,7 +2149,9 @@ inline Win8 packedWin8(const half* Wp, const half* Wgate) {
   }
   return made[key] = Win8{ buf, reinterpret_cast<const float4*>(scalesF) };
 }
+#endif
 
+#if !defined(LF_AF3_MAIN_TU)
 template <bool EDGE>
 __global__ void __launch_bounds__(256, 1) toutgTin90K8(const __grid_constant__ ParamsTT8 p) {
 #if LF_GIN90
@@ -2545,7 +2589,11 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K8(const __grid_constant__ P
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+void tu_launchToutTin8(bool useEdge, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl);
+#endif
 
+#if !defined(LF_TOUT90_TU)
 inline bool canFuseTin8(int L, int Lp) {
   static const bool hopper = hopperKernels();
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
@@ -2606,6 +2654,9 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   p.tiles = p.bodyTiles + p.edgeTiles;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT8::R - 1) / LayTT8::R, sms);
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchToutTin8(useEdge, p, grid, STREAM, pdlOn() && ((trunkPdlMask() & 2) != 0));
+#else
   if (useEdge) {
     static LF_TLS bool attrE = false;
     if (!attrE) { smemAttrNamed((toutgTin90K8<true>), (size_t)LayTT8::SMEM, "tout90::toutgTin90K8<E>"); attrE = true; }
@@ -2615,6 +2666,7 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
     if (!attr) { smemAttrNamed((toutgTin90K8<false>), (size_t)LayTT8::SMEM, "tout90::toutgTin90K8"); attr = true; }
     trunkPdlLaunch<1>(toutgTin90K8<false>, dim3(grid), dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM, p);
   }
+#endif
   FUSE_TIN8.done = true;
   return true;
 }
@@ -2645,10 +2697,15 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gc = gc; p.bc = bc; p.gi = gi; p.bi = bi; p.ob = fold ? fo.bias : ob; p.gb = fold ? fg.bias : gb; p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchToutG(R, NST, fold, p, sms, STREAM, pdlOn() && ((trunkPdlMask() & 2) != 0));
+#else
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((toutg90K<R, NST, false>), (size_t)LY::SMEM, "tout90::toutg90K"); smemAttrNamed((toutg90K<R, NST, true>), (size_t)LY::SMEM, "tout90::toutg90K"); attr = true; }
   if (fold) trunkPdlLaunch<1>(toutg90K<R, NST, true>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
   else trunkPdlLaunch<1>(toutg90K<R, NST, false>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
+#endif
   return true;
 }
+#endif
 }  // namespace tout90

@@ -110,6 +110,7 @@ AF90_DEVI void mmaRS128(float (&d)[64], const uint32_t* a, uint64_t db) {
 }
 #endif
 
+#if !defined(LF_ATOM90_TU)
 // Pack W_qkvg [128 k][512 n] -> [4][128 n][128 k] (0=Q, 1=K, 2=V, 3=G)
 __global__ void packAtomQkvWK(const half* __restrict__ wqkvg, half* __restrict__ out) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -158,7 +159,9 @@ __global__ void packAtomFfnWDnK(const half* __restrict__ wdn, half* __restrict__
   const int j = (int)(q & 127), ch = (int)(q >> 7);
   out[t] = wdn[(size_t)(ch * 64 + k) * 128 + j];
 }
+#endif
 
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_ATOM90_TU)
 __global__ void __launch_bounds__(512, 1) atomQkv90K(const __grid_constant__ QkvParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -596,4 +599,5 @@ inline void run(float* x, const half* ctxh, const half* mod, const half* wao, co
   p.x = x; p.ctxh = ctxh; p.mod = mod; p.A = A; p.nChunks = nChunks;
   atomFfn90K<<<dim3((unsigned)((A + 63) / 64), (unsigned)S), 384, SMEM_B, STREAM>>>(p);
 }
+#endif
 }  // namespace affn90

@@ -1,3 +1,4 @@
+#define LF_AF3_MAIN_TU 1
 // AlphaFold 3 in CUDA - the driver.
 //
 //   af3 <data-dir> --bundle=<dir> --family=<model> [--exact] [--out=fold.pdb] ...

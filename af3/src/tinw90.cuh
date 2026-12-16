@@ -6,7 +6,10 @@
 // accumulators hold a projection column and its gate (columns c and c + 32), so a = proj sigmoid(gate) mask is formed in
 // registers, staged channel-major and stored 16 bytes a piece; the gating linear's tiles are stored f16 where they lie.
 #pragma once
+#include "tu_common.cuh"
+#if !defined(LF_TINW90_TU)
 #include "gin90.cuh"
+#endif
 #include <cuda_fp8.h>
 
 namespace tinw90 {
@@ -31,6 +34,12 @@ struct Params {
   const float* lnSc;
   const float* lnOf;
 };
+
+struct PlaneParams : Params {
+  CUtensorMap ma, mb;
+};
+
+#if !defined(LF_AF3_MAIN_TU)
 
 // f16 [pp][C] -> e4m3 at x16 (the LayerNorm'd plane; the rows past pp zero)
 __global__ void planeE8K(const half* __restrict__ x, uint8_t* __restrict__ out, size_t e8) {
@@ -235,9 +244,6 @@ template <int C> struct LayR {
 static_assert(LayR<320>::SMEM <= 232448 && LayR<384>::SMEM <= 232448 &&
               LayR<448>::SMEM <= 232448 && LayR<512>::SMEM <= 232448, "tinw90R shared memory");
 
-struct PlaneParams : Params {
-  CUtensorMap ma, mb;
-};
 #if LF_GIN90
 // A projection tile yields 32 channels per plane. The trailing
 // tiles instead write the raw gate in contiguous groups of eight.
@@ -1965,6 +1971,126 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
 #endif
 }
 
+#if defined(LF_TINW90_TU)
+#define TINW90_API
+#else
+#define TINW90_API inline
+#endif
+
+TINW90_API void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, int NT, bool vecGate, cudaStream_t stream) {
+  const size_t e = (size_t)NT * 128 * C;
+  absMaxK<<<256, 256, 0, stream>>>(wTiles, mx, e);
+  packK<<<(unsigned)((e + 255) / 256), 256, 0, stream>>>(wTiles, w8, C, NT, mx, vecGate);
+}
+
+template <int C>
+static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
+                           const Params& p, const PlaneParams* dp, cudaStream_t stream) {
+  using LY = Lay<C>;
+  if (mode == 3) {
+    if constexpr (C == 320 || C == 384 || C == 448) {
+      using L2 = Lay8_256<C>;
+      const int rt128 = (p.rowTiles + 1) / 2;
+      if (usePP) {
+        if (t2E8) {
+          static LF_TLS bool a = false;
+          lf_tu::setSmemOnce((tinw90Fp8K256PP<C, true>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP<t2e8>");
+          tinw90Fp8K256PP<C, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
+        } else {
+          static LF_TLS bool a = false;
+          lf_tu::setSmemOnce((tinw90Fp8K256PP<C, false>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP");
+          tinw90Fp8K256PP<C, false><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
+        }
+      } else {
+        if (t2E8) {
+          static LF_TLS bool a = false;
+          lf_tu::setSmemOnce((tinw90Fp8K256<C, true>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256<t2e8>");
+          tinw90Fp8K256<C, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
+        } else {
+          static LF_TLS bool a = false;
+          lf_tu::setSmemOnce((tinw90Fp8K256<C, false>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256");
+          tinw90Fp8K256<C, false><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
+        }
+      }
+      return;
+    }
+  }
+  if (mode == 2) {
+    using LR = LayR<C>;
+    const unsigned gridR = (unsigned)std::min(p.rowTiles, sms);
+    if (dp) {
+      constexpr size_t bytes = LR::SMEM + 2 * LR::OUT_B;
+      if (pairBf) {
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((tinw90RK<C, false, PlaneParams, true>), a, bytes, "tinw90RK<direct,LN>");
+        tinw90RK<C, false, PlaneParams, true><<<gridR, 256, bytes, stream>>>(*dp);
+      } else {
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((tinw90RK<C, false, PlaneParams, false>), a, bytes, "tinw90RK<direct>");
+        tinw90RK<C, false, PlaneParams, false><<<gridR, 256, bytes, stream>>>(*dp);
+      }
+      return;
+    }
+    if (e8) {
+      if (pairBf) {
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((tinw90RK<C, true, Params, true>), a, (size_t)LR::SMEM, "tinw90::tinw90RK<e4m3,LN>");
+        tinw90RK<C, true, Params, true><<<gridR, 256, LR::SMEM, stream>>>(p);
+      } else {
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((tinw90RK<C, true, Params, false>), a, (size_t)LR::SMEM, "tinw90::tinw90RK<e4m3>");
+        tinw90RK<C, true, Params, false><<<gridR, 256, LR::SMEM, stream>>>(p);
+      }
+    } else {
+      if (pairBf) {
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((tinw90RK<C, false, Params, true>), a, (size_t)LR::SMEM, "tinw90::tinw90RK<LN>");
+        tinw90RK<C, false, Params, true><<<gridR, 256, LR::SMEM, stream>>>(p);
+      } else {
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((tinw90RK<C, false, Params, false>), a, (size_t)LR::SMEM, "tinw90::tinw90RK");
+        tinw90RK<C, false, Params, false><<<gridR, 256, LR::SMEM, stream>>>(p);
+      }
+    }
+    return;
+  }
+  if (e8) {
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((tinw90K<C, true>), a, (size_t)LY::SMEM, "tinw90::tinw90K<e4m3>");
+    tinw90K<C, true><<<(unsigned)(G * LY::NT), NTHR, LY::SMEM, stream>>>(p);
+  } else {
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((tinw90K<C>), a, (size_t)LY::SMEM, "tinw90::tinw90K");
+    tinw90K<C><<<(unsigned)(G * LY::NT), NTHR, LY::SMEM, stream>>>(p);
+  }
+}
+
+TINW90_API void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
+                              const Params& p, const PlaneParams* dp, cudaStream_t stream) {
+  if (C == 320) launchRun8Impl<320>(mode, t2E8, e8, usePP, pairBf, G, sms, p, dp, stream);
+  else if (C == 384) launchRun8Impl<384>(mode, t2E8, e8, usePP, pairBf, G, sms, p, dp, stream);
+  else if (C == 448) launchRun8Impl<448>(mode, t2E8, e8, usePP, pairBf, G, sms, p, dp, stream);
+  else launchRun8Impl<512>(mode, t2E8, e8, usePP, pairBf, G, sms, p, dp, stream);
+}
+#undef TINW90_API
+#else
+void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, int NT, bool vecGate, cudaStream_t stream);
+void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
+                   const Params& p, const PlaneParams* dp, cudaStream_t stream);
+void tu_run16(int C, const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr,
+              const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, cudaStream_t stream);
+inline bool enabled16() {
+  static const bool on = hopperKernels() && !fp8TriHopper() && !(getenv("AF3_TINW16") && !atoi(getenv("AF3_TINW16")));
+  return on;
+}
+template <int C>
+inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
+                  const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr) {
+  tu_run16(C, x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, STREAM);
+}
+#endif
+
+#if !defined(LF_TINW90_TU)
 // where it runs: a Hopper card with FP8 triangle forms on, C 384 or 512 (AF3_TINW90=0 for triInGemmK; GH200 1764631).
 inline bool enabled() { static const bool on = fp8TriHopper() && !(getenv("AF3_TINW90") && !atoi(getenv("AF3_TINW90"))); return on; }
 // the plane's buffer where the kernel will run ([rowTiles x 64][C] bytes, the rows past pp zero), else null
@@ -2001,8 +2127,7 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
     const size_t e = (size_t)LY::NT * 128 * C;
     w8.first = poolAllocT<uint8_t>(e); w8.second = poolAllocT<unsigned>(16);
     CK(cudaMemsetAsync(w8.second, 0, 64, STREAM));
-    absMaxK<<<256, 256, 0, STREAM>>>(wTiles, w8.second, e);
-    packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wTiles, w8.first, C, LY::NT, w8.second, vecGate);
+    tu_packW8(wTiles, w8.first, w8.second, C, LY::NT, vecGate, STREAM);
   }
   Params p{};
   if (x8) p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, { (uint64_t)C, (uint64_t)ppAlloc, 1 }, { (uint64_t)C, (uint64_t)ppAlloc * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -2012,40 +2137,15 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
   p.mxBits = w8.second; p.T = tr; p.pair = pairBf; p.lnSc = lnSc; p.lnOf = lnOf;
   if (use256) {
     if constexpr (C == 320 || C == 384 || C == 448) {
-      using L2 = Lay8_256<C>;
       static const bool usePP = !(getenv("AF3_TINW8_PP") && !atoi(getenv("AF3_TINW8_PP")));
       const bool t2E8 = toutw90::willUseFp8T2E8() && (n >= h90TriMin()) && ((np % 8) == 0);
       toutw90::WIDE_T2_E8_PTR = t2E8 ? static_cast<const void*>(t2) : nullptr;
-      const int rt128 = (int)((rowTiles + 1) / 2);
-      if (usePP) {
-        if (t2E8) {
-          static LF_TLS bool attr256PPE8 = false;
-          if (!attr256PPE8) { smemAttrNamed((tinw90Fp8K256PP<C, true>), (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP<t2e8>"); attr256PPE8 = true; }
-          tinw90Fp8K256PP<C, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, STREAM>>>(p);
-        } else {
-          static LF_TLS bool attr256PP = false;
-          if (!attr256PP) { smemAttrNamed((tinw90Fp8K256PP<C, false>), (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP"); attr256PP = true; }
-          tinw90Fp8K256PP<C, false><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, STREAM>>>(p);
-        }
-      } else {
-        if (t2E8) {
-          static LF_TLS bool attr256E8 = false;
-          if (!attr256E8) { smemAttrNamed((tinw90Fp8K256<C, true>), (size_t)L2::SMEM, "tinw90::tinw90Fp8K256<t2e8>"); attr256E8 = true; }
-          tinw90Fp8K256<C, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, STREAM>>>(p);
-        } else {
-          static LF_TLS bool attr256 = false;
-          if (!attr256) { smemAttrNamed((tinw90Fp8K256<C, false>), (size_t)L2::SMEM, "tinw90::tinw90Fp8K256"); attr256 = true; }
-          tinw90Fp8K256<C, false><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, STREAM>>>(p);
-        }
-      }
+      tu_launchRun8(C, 3, t2E8, e8, usePP, pairBf != nullptr, G, sms, p, nullptr, STREAM);
       if (t2E8) { e8Sat("trunk: wide triangle output gate", reinterpret_cast<const __nv_fp8_e4m3*>(t2), pp * C); }
       return true;
     }
   }
   if (form == 2) {
-    using LR = LayR<C>;
-    static LF_TLS bool attrR = false, attrR8 = false, attrR8Ln = false, attrRLn = false;
-    const unsigned gridR = (unsigned)std::min((int)rowTiles, sms);
     if (direct) {
       PlaneParams d{};
       static_cast<Params&>(d) = p;
@@ -2054,46 +2154,14 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
                           {cs * 2, cs * C * 2}, {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
       };
       d.ma = planeMap(a); d.mb = planeMap(b);
-      constexpr size_t bytes = LR::SMEM + 2 * LR::OUT_B;
-      static_assert(bytes <= 232448, "tinw90R direct shared memory");
-      if (pairBf) {
-        static LF_TLS bool attrDLn = false;
-        if (!attrDLn) { smemAttrNamed((tinw90RK<C, false, PlaneParams, true>), bytes, "tinw90RK<direct,LN>"); attrDLn = true; }
-        tinw90RK<C, false, PlaneParams, true><<<gridR, 256, bytes, STREAM>>>(d);
-      } else {
-        static LF_TLS bool attrD = false;
-        if (!attrD) { smemAttrNamed((tinw90RK<C, false, PlaneParams, false>), bytes, "tinw90RK<direct>"); attrD = true; }
-        tinw90RK<C, false, PlaneParams, false><<<gridR, 256, bytes, STREAM>>>(d);
-      }
+      tu_launchRun8(C, 2, false, false, false, pairBf != nullptr, G, sms, p, &d, STREAM);
       return true;
     }
-    if (e8) {
-      if (pairBf) {
-        if (!attrR8Ln) { smemAttrNamed((tinw90RK<C, true, Params, true>), (size_t)LR::SMEM, "tinw90::tinw90RK<e4m3,LN>"); attrR8Ln = true; }
-        tinw90RK<C, true, Params, true><<<gridR, 256, LR::SMEM, STREAM>>>(p);
-      } else {
-        if (!attrR8) { smemAttrNamed((tinw90RK<C, true, Params, false>), (size_t)LR::SMEM, "tinw90::tinw90RK<e4m3>"); attrR8 = true; }
-        tinw90RK<C, true, Params, false><<<gridR, 256, LR::SMEM, STREAM>>>(p);
-      }
-    } else {
-      if (pairBf) {
-        if (!attrRLn) { smemAttrNamed((tinw90RK<C, false, Params, true>), (size_t)LR::SMEM, "tinw90::tinw90RK<LN>"); attrRLn = true; }
-        tinw90RK<C, false, Params, true><<<gridR, 256, LR::SMEM, STREAM>>>(p);
-      } else {
-        if (!attrR) { smemAttrNamed((tinw90RK<C, false, Params, false>), (size_t)LR::SMEM, "tinw90::tinw90RK"); attrR = true; }
-        tinw90RK<C, false, Params, false><<<gridR, 256, LR::SMEM, STREAM>>>(p);
-      }
-    }
+    tu_launchRun8(C, 2, false, e8, false, pairBf != nullptr, G, sms, p, nullptr, STREAM);
     return true;
   }
-  static LF_TLS bool attr = false, attr8 = false;
-  if (e8) {
-    if (!attr8) { smemAttrNamed((tinw90K<C, true>), (size_t)LY::SMEM, "tinw90::tinw90K<e4m3>"); attr8 = true; }
-    tinw90K<C, true><<<(unsigned)(G * LY::NT), NTHR, LY::SMEM, STREAM>>>(p);
-  } else {
-    if (!attr) { smemAttrNamed((tinw90K<C>), (size_t)LY::SMEM, "tinw90::tinw90K"); attr = true; }
-    tinw90K<C><<<(unsigned)(G * LY::NT), NTHR, LY::SMEM, STREAM>>>(p);
-  }
+  tu_launchRun8(C, 1, false, e8, false, pairBf != nullptr, G, sms, p, nullptr, STREAM);
   return true;
 }
+#endif
 }  // namespace tinw90

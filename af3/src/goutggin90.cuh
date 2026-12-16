@@ -60,6 +60,7 @@ struct ParamsGGE : ParamsGG {
   int bodyTiles;
 };
 
+#if !defined(LF_AF3_MAIN_TU)
 #if LF_GIN90
 TR90_DEVI void chainRS128(float (&acc)[64], const uint32_t (&af)[8][4], uint64_t dw) {
   const uint32_t lo = (uint32_t)dw, hi = (uint32_t)(dw >> 32);
@@ -747,7 +748,12 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc,
+                      const ParamsGG* pg, const ParamsGGE* pge, unsigned grid, cudaStream_t stream, bool usePdl);
+#endif
 
+#if !defined(LF_GOUT90_TU)
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   const fl90::GateOut& go = fl90::GATE_OUT;
@@ -850,6 +856,9 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       if (!ctrRing) { CK(cudaMalloc(&ctrRing, 64 * sizeof(uint32_t))); CK(cudaMemset(ctrRing, 0, 64 * sizeof(uint32_t))); }
       p.dynCtr = ctrRing + (ctrIdx++ & 63u);
     }
+#if defined(LF_AF3_MAIN_TU)
+    tu_launchGoutGin(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, nullptr, &p, grid, STREAM, pdlOn() && ((trunkPdlMask() & 16) != 0));
+#else
     if (k8 && q8) {
       if (useDyn && ggHacc) {
         static LF_TLS bool attr = false;
@@ -907,6 +916,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
         trunkPdlLaunch<4>(goutgGin90K<false, false, ParamsGGE, false>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::AF_O, p);
       }
     }
+#endif
     FUSE_GIN.k8 = k8; FUSE_GIN.q8 = q8; FUSE_GIN.done = true;
     return true;
   }
@@ -915,6 +925,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const int tilesRow = (n + 63) / 64;
   fillBase(p, tilesRow, n * tilesRow);
   const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
+#if defined(LF_AF3_MAIN_TU)
+  static const int ggHaccEnv2 = getenv("AF3_GG_HACC") ? atoi(getenv("AF3_GG_HACC")) : 1;
+  const bool ggHacc2 = (ggHaccEnv2 >= 2) || (ggHaccEnv2 == 1 && n >= 256);
+  tu_launchGoutGin(false, k8, q8, ggSm, ggFold, false, ggHacc2, &p, nullptr, grid, STREAM, pdlOn() && ((trunkPdlMask() & 16) != 0));
+#else
   if (k8 && q8) {
     static const int ggHaccEnv2 = getenv("AF3_GG_HACC") ? atoi(getenv("AF3_GG_HACC")) : 1;
     const bool ggHacc2 = (ggHaccEnv2 >= 2) || (ggHaccEnv2 == 1 && n >= 256);
@@ -960,6 +975,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       trunkPdlLaunch<4>(goutgGin90K<false, false, ParamsGG, false>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
     }
   }
+#endif
   FUSE_GIN.k8 = k8; FUSE_GIN.q8 = q8; FUSE_GIN.done = true;
   return true;
 }
+#endif

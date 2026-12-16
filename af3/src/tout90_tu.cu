@@ -1,0 +1,129 @@
+// Separate translation unit for Hopper C=128 triangle-output kernels (tout90.cuh).
+#include "tu_common.cuh"
+#include "tr90_ptx.cuh"
+#define LF_GIN90 LF_TR90
+
+namespace gout90 {
+#if LF_TR90
+template <int OFF, int SD = 1>
+TR90_DEVI void mma128e8(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 0, 1, 1;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]), "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47]), "=f"(d[48]), "=f"(d[49]), "=f"(d[50]), "=f"(d[51]), "=f"(d[52]), "=f"(d[53]), "=f"(d[54]), "=f"(d[55]), "=f"(d[56]), "=f"(d[57]), "=f"(d[58]), "=f"(d[59]), "=f"(d[60]), "=f"(d[61]), "=f"(d[62]), "=f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 1, 1, 1;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
+}
+#endif
+}  // namespace gout90
+
+#define LF_TOUT90_TU 1
+#include "tout90.cuh"
+
+namespace tout90 {
+
+void tu_launchTout(int R, int NST, const Params& p, int sms, cudaStream_t stream) {
+  if (R == 2 && NST == 2) {
+    using LY = Lay<2, 2>;
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((tout90K<2, 2>), a, (size_t)LY::SMEM, "tout90::tout90K<2,2>");
+    tout90K<2, 2><<<(unsigned)std::min((p.tiles + 1) / 2, sms), LY::NTHR, LY::SMEM, stream>>>(p);
+  } else {
+    using LY = Lay<4, 1>;
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((tout90K<4, 1>), a, (size_t)LY::SMEM, "tout90::tout90K<4,1>");
+    tout90K<4, 1><<<(unsigned)std::min((p.tiles + 3) / 4, sms), LY::NTHR, LY::SMEM, stream>>>(p);
+  }
+}
+
+void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaStream_t stream, bool usePdl) {
+  (void)R; (void)NST;
+  using LY = LayG<2, 2>;
+  static LF_TLS bool a0 = false, a1 = false;
+  if (fold) {
+    lf_tu::setSmemOnce((toutg90K<2, 2, true>), a1, (size_t)LY::SMEM, "tout90::toutg90K<F>");
+    lf_tu::launchPdl((toutg90K<2, 2, true>), dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, stream, usePdl, p);
+  } else {
+    lf_tu::setSmemOnce((toutg90K<2, 2, false>), a0, (size_t)LY::SMEM, "tout90::toutg90K");
+    lf_tu::launchPdl((toutg90K<2, 2, false>), dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, stream, usePdl, p);
+  }
+}
+
+void tu_launchToutGin(bool k8q8, int lm, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+  if (k8q8) {
+    if (lm == 3) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutGin90K<true, true, 3>), a, (size_t)LayTG::SMEM, "tout90::toutGin90K8<3>");
+      lf_tu::launchPdl((toutGin90K<true, true, 3>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, stream, usePdl, p);
+    } else if (lm == 2) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutGin90K<true, true, 2>), a, (size_t)LayTG::SMEM, "tout90::toutGin90K8<2>");
+      lf_tu::launchPdl((toutGin90K<true, true, 2>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, stream, usePdl, p);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutGin90K<true, true, 0>), a, (size_t)LayTG::SMEM, "tout90::toutGin90K8<0>");
+      lf_tu::launchPdl((toutGin90K<true, true, 0>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, stream, usePdl, p);
+    }
+  } else {
+    if (lm == 3) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutGin90K<false, false, 3>), a, (size_t)LayTG::SMEM, "tout90::toutGin90K16<3>");
+      lf_tu::launchPdl((toutGin90K<false, false, 3>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, stream, usePdl, p);
+    } else if (lm == 2) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutGin90K<false, false, 2>), a, (size_t)LayTG::SMEM, "tout90::toutGin90K16<2>");
+      lf_tu::launchPdl((toutGin90K<false, false, 2>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, stream, usePdl, p);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutGin90K<false, false, 0>), a, (size_t)LayTG::SMEM, "tout90::toutGin90K16<0>");
+      lf_tu::launchPdl((toutGin90K<false, false, 0>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, stream, usePdl, p);
+    }
+  }
+}
+
+void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+  if (useEdge) {
+    if (fold) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutgTin90K16<true, true>), a, (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E,F>");
+      lf_tu::launchPdl((toutgTin90K16<true, true>), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutgTin90K16<true, false>), a, (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E>");
+      lf_tu::launchPdl((toutgTin90K16<true, false>), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
+    }
+  } else {
+    if (fold) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutgTin90K16<false, true>), a, (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<F>");
+      lf_tu::launchPdl((toutgTin90K16<false, true>), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutgTin90K16<false, false>), a, (size_t)LayTT16::SMEM, "tout90::toutgTin90K16");
+      lf_tu::launchPdl((toutgTin90K16<false, false>), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
+    }
+  }
+}
+
+void tu_launchToutTin8(bool useEdge, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+  if (useEdge) {
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((toutgTin90K8<true>), a, (size_t)LayTT8::SMEM, "tout90::toutgTin90K8<E>");
+    lf_tu::launchPdl((toutgTin90K8<true>), dim3(grid), dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM, stream, usePdl, p);
+  } else {
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((toutgTin90K8<false>), a, (size_t)LayTT8::SMEM, "tout90::toutgTin90K8");
+    lf_tu::launchPdl((toutgTin90K8<false>), dim3(grid), dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM, stream, usePdl, p);
+  }
+}
+
+}  // namespace tout90

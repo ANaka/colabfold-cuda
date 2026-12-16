@@ -9,11 +9,15 @@
 // Hits 75-86% of H100 PCIe's 1,940 GB/s HBM2e SOL (138 us C=384 / 191 us C=512 at L=261), 0 C751x warnings.
 // AF3_TOUTW90=0 disables (triangleOutK); =1 FP8 e4m3 (default); =2 exact FP16.
 #pragma once
+#include "tu_common.cuh"
+#if !defined(LF_TOUTW90_TU)
 #include "gin90.cuh"
+#endif
 #include <cuda_fp8.h>
 
 namespace toutw90 {
 
+#if !defined(LF_TOUTW90_TU)
 inline LF_TLS const void* WIDE_T2_E8_PTR = nullptr;
 
 inline bool willUseFp8T2E8() {
@@ -27,6 +31,7 @@ inline bool willUseFp8T2E8() {
   const int v2 = (v2Env >= 0) ? v2Env : 0;
   return t2E8 && mode == 1 && v2 == 0;
 }
+#endif
 
 struct Params {
   CUtensorMap mprod;   // bf16 [C][Lp][Lp], box {64, 1, 64}, 128B swizzle
@@ -42,6 +47,7 @@ struct Params {
   float scA;              // e4m3 activation scale (default 16.f)
 };
 
+#if !defined(LF_AF3_MAIN_TU)
 __device__ __forceinline__ float scaleOf(const unsigned* mxBits) {
   const float mx = __uint_as_float(__ldg(mxBits));
   return mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
@@ -1931,6 +1937,121 @@ toutW90F16K(const __grid_constant__ Params p) {
 #endif
 }
 
+#if defined(LF_TOUTW90_TU)
+#define TW90_API
+#else
+#define TW90_API inline
+#endif
+
+TW90_API void launchPackW8TU(const half* Wout, uint8_t* w8, unsigned* mx, int C, cudaStream_t stream) {
+  const size_t e = (size_t)C * (size_t)C;
+  absMaxK<<<256, 256, 0, stream>>>(Wout, mx, e);
+  packW8K<<<(unsigned)((e + 255) / 256), 256, 0, stream>>>(Wout, w8, C, mx);
+}
+
+template <int C>
+static void launchF16Impl(int variant, bool hacc, const Params& p, cudaStream_t stream) {
+  if (variant == 3) {
+    constexpr int BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
+    constexpr int sm = (C / 64) * 8192 + W_RING * BN * 64 * 2 + 128;
+    if (hacc) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutW90F16R3K<C, true>), a, (size_t)sm, "toutw90::toutW90F16R3K<H>");
+      toutW90F16R3K<C, true><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutW90F16R3K<C, false>), a, (size_t)sm, "toutw90::toutW90F16R3K");
+      toutW90F16R3K<C, false><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+    }
+    return;
+  }
+  if (variant == 2) {
+    constexpr int BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
+    constexpr int pa = 16384 + 2 * C * 4, pc = W_RING * BN * 64 * 2;
+    constexpr int sm = (C / 64) * 8192 + (pa > pc ? pa : pc) + 128;
+    if (hacc) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutW90F16R2K<C, true>), a, (size_t)sm, "toutw90::toutW90F16R2K<H>");
+      toutW90F16R2K<C, true><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutW90F16R2K<C, false>), a, (size_t)sm, "toutw90::toutW90F16R2K");
+      toutW90F16R2K<C, false><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+    }
+    return;
+  }
+  if (variant == 1) {
+    constexpr int BN = C / 2;
+    constexpr int pa = 32768 + 2 * C * 4, pc = 3 * BN * 64 * 2;
+    constexpr int sm = 2 * (C / 64) * 8192 + (pa > pc ? pa : pc) + 128;
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((toutW90F16V2K<C>), a, (size_t)sm, "toutw90::toutW90F16V2K");
+    toutW90F16V2K<C><<<(unsigned)((p.tiles + 1) / 2), 256, sm, stream>>>(p);
+    return;
+  }
+  constexpr int sm = (C / 64) * 8192 + ((16384 + 2 * C * 4) > (2 * 16384 + 16384) ? (16384 + 2 * C * 4) : (2 * 16384 + 16384)) + 128;
+  static LF_TLS bool a = false;
+  lf_tu::setSmemOnce((toutW90F16K<C>), a, (size_t)sm, "toutw90::toutW90F16K");
+  toutW90F16K<C><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+}
+
+template <int C>
+static void launchFp8Impl(int variant, bool t2E8, const Params& p, cudaStream_t stream) {
+  if (variant == 2) {
+    constexpr int BN = C / 2, W_RING = (C <= 384 ? 3 : 2);
+    constexpr int phaseA = (C / 64) * 8192 + 16384 + 2 * C * 4;
+    constexpr int phaseC = ((C + 127) / 128) * 8192 + W_RING * BN * 128;
+    constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((toutW90Fp8R2K<C>), a, (size_t)sm, "toutw90::toutW90Fp8R2K");
+    toutW90Fp8R2K<C><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+    return;
+  }
+  if (variant == 1) {
+    constexpr int BN = C / 2;
+    constexpr int phaseA = 2 * (C / 64) * 8192 + 32768 + 2 * C * 4;
+    constexpr int phaseC = (C / 64) * 8192 + ((C + 127) / 128) * 8192 + 3 * BN * 128;
+    constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((toutW90Fp8V2K<C>), a, (size_t)sm, "toutw90::toutW90Fp8V2K");
+    toutW90Fp8V2K<C><<<(unsigned)((p.tiles + 1) / 2), 256, sm, stream>>>(p);
+    return;
+  }
+  constexpr int phaseA = (C / 64) * 8192 + 16384 + 2 * C * 4;
+  constexpr int phaseC = ((C + 127) / 128) * 8192 + 3 * 16384 + 32768;
+  constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
+  if (t2E8) {
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((toutW90Fp8K<C, true>), a, (size_t)sm, "toutw90::toutW90Fp8K<t2e8>");
+    toutW90Fp8K<C, true><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+  } else {
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((toutW90Fp8K<C, false>), a, (size_t)sm, "toutw90::toutW90Fp8K");
+    toutW90Fp8K<C, false><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+  }
+}
+
+TW90_API void launchF16TU(int C, int variant, bool hacc, const Params& p, cudaStream_t stream) {
+  if (C == 320) launchF16Impl<320>(variant, hacc, p, stream);
+  else if (C == 384) launchF16Impl<384>(variant, hacc, p, stream);
+  else if (C == 448) launchF16Impl<448>(variant, hacc, p, stream);
+  else launchF16Impl<512>(variant, hacc, p, stream);
+}
+
+TW90_API void launchFp8TU(int C, int variant, bool t2E8, const Params& p, cudaStream_t stream) {
+  if (C == 320) launchFp8Impl<320>(variant, t2E8, p, stream);
+  else if (C == 384) launchFp8Impl<384>(variant, t2E8, p, stream);
+  else if (C == 448) launchFp8Impl<448>(variant, t2E8, p, stream);
+  else launchFp8Impl<512>(variant, t2E8, p, stream);
+}
+#undef TW90_API
+#else
+void launchPackW8TU(const half* Wout, uint8_t* w8, unsigned* mx, int C, cudaStream_t stream);
+void launchF16TU(int C, int variant, bool hacc, const Params& p, cudaStream_t stream);
+void launchFp8TU(int C, int variant, bool t2E8, const Params& p, cudaStream_t stream);
+#endif
+
+#if !defined(LF_TOUTW90_TU)
 inline CUtensorMap makeMap2D(CUtensorMapDataType dt, const void* ptr, int cols, int rows, size_t rowBytes, int boxC, int boxR,
                              CUtensorMapL2promotion l2p = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
   CUtensorMap m{};
@@ -1986,52 +2107,26 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
   if (mode == 2) {
     static const bool hacc = !(getenv("AF3_TOUTW16_HACC") && !atoi(getenv("AF3_TOUTW16_HACC")));
     if (v2 >= 3 && ptrAligned && C <= 448) {
-      constexpr int BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
+      constexpr int BN = C / 2;
       p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, BN,
                        CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-      constexpr int sm = (C / 64) * 8192 + W_RING * BN * 64 * 2 + 128;
-      if (hacc) {
-        static LF_TLS bool attrR3H = false;
-        if (!attrR3H) { smemAttrNamed((toutW90F16R3K<C, true>), (size_t)sm, "toutw90::toutW90F16R3K<H>"); attrR3H = true; }
-        toutW90F16R3K<C, true><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
-      } else {
-        static LF_TLS bool attrR3 = false;
-        if (!attrR3) { smemAttrNamed((toutW90F16R3K<C, false>), (size_t)sm, "toutw90::toutW90F16R3K"); attrR3 = true; }
-        toutW90F16R3K<C, false><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
-      }
+      launchF16TU(C, 3, hacc, p, STREAM);
       return true;
     }
     if (v2 == 2 && ptrAligned && C <= 448) {
-      constexpr int BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
+      constexpr int BN = C / 2;
       p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, BN);
-      constexpr int pa = 16384 + 2 * C * 4, pc = W_RING * BN * 64 * 2;
-      constexpr int sm = (C / 64) * 8192 + (pa > pc ? pa : pc) + 128;
-      if (hacc) {
-        static LF_TLS bool attrR2H = false;
-        if (!attrR2H) { smemAttrNamed((toutW90F16R2K<C, true>), (size_t)sm, "toutw90::toutW90F16R2K<H>"); attrR2H = true; }
-        toutW90F16R2K<C, true><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
-      } else {
-        static LF_TLS bool attrR2 = false;
-        if (!attrR2) { smemAttrNamed((toutW90F16R2K<C, false>), (size_t)sm, "toutw90::toutW90F16R2K"); attrR2 = true; }
-        toutW90F16R2K<C, false><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
-      }
+      launchF16TU(C, 2, hacc, p, STREAM);
       return true;
     }
     if (v2 == 1 && ptrAligned) {
       constexpr int BN = C / 2;
       p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, BN);
-      constexpr int pa = 32768 + 2 * C * 4, pc = 3 * BN * 64 * 2;
-      constexpr int sm = 2 * (C / 64) * 8192 + (pa > pc ? pa : pc) + 128;
-      static LF_TLS bool attr2 = false;
-      if (!attr2) { smemAttrNamed((toutW90F16V2K<C>), (size_t)sm, "toutw90::toutW90F16V2K"); attr2 = true; }
-      toutW90F16V2K<C><<<(unsigned)((p.tiles + 1) / 2), 256, sm, STREAM>>>(p);
+      launchF16TU(C, 1, hacc, p, STREAM);
       return true;
     }
     p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, 128);
-    constexpr int sm = (C / 64) * 8192 + ((16384 + 2 * C * 4) > (2 * 16384 + 16384) ? (16384 + 2 * C * 4) : (2 * 16384 + 16384)) + 128;
-    static LF_TLS bool attr = false;
-    if (!attr) { smemAttrNamed((toutW90F16K<C>), (size_t)sm, "toutw90::toutW90F16K"); attr = true; }
-    toutW90F16K<C><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
+    launchF16TU(C, 0, hacc, p, STREAM);
     return true;
   }
 
@@ -2054,47 +2149,26 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
     w8.first = poolAllocT<uint8_t>(e);
     w8.second = poolAllocT<unsigned>(16);
     CK(cudaMemsetAsync(w8.second, 0, 64, STREAM));
-    absMaxK<<<256, 256, 0, STREAM>>>(Wout, w8.second, e);
-    packW8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(Wout, w8.first, C, w8.second);
+    launchPackW8TU(Wout, w8.first, w8.second, C, STREAM);
   }
   p.mxBits = w8.second;
   p.scA = scA;
   if (v2 >= 2 && ptrAligned && C <= 448) {
-    constexpr int BN = C / 2, W_RING = (C <= 384 ? 3 : 2);
+    constexpr int BN = C / 2;
     p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, C, C, (size_t)C, 128, BN);
-    constexpr int phaseA = (C / 64) * 8192 + 16384 + 2 * C * 4;
-    constexpr int phaseC = ((C + 127) / 128) * 8192 + W_RING * BN * 128;
-    constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
-    static LF_TLS bool attrR2 = false;
-    if (!attrR2) { smemAttrNamed((toutW90Fp8R2K<C>), (size_t)sm, "toutw90::toutW90Fp8R2K"); attrR2 = true; }
-    toutW90Fp8R2K<C><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
+    launchFp8TU(C, 2, t2E8, p, STREAM);
     return true;
   }
   if (v2 == 1 && ptrAligned) {
     constexpr int BN = C / 2;
     p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, C, C, (size_t)C, 128, BN);
-    constexpr int phaseA = 2 * (C / 64) * 8192 + 32768 + 2 * C * 4;
-    constexpr int phaseC = (C / 64) * 8192 + ((C + 127) / 128) * 8192 + 3 * BN * 128;
-    constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
-    static LF_TLS bool attr2 = false;
-    if (!attr2) { smemAttrNamed((toutW90Fp8V2K<C>), (size_t)sm, "toutw90::toutW90Fp8V2K"); attr2 = true; }
-    toutW90Fp8V2K<C><<<(unsigned)((p.tiles + 1) / 2), 256, sm, STREAM>>>(p);
+    launchFp8TU(C, 1, t2E8, p, STREAM);
     return true;
   }
   p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, C, C, (size_t)C, 128, 128);
-  constexpr int phaseA = (C / 64) * 8192 + 16384 + 2 * C * 4;
-  constexpr int phaseC = ((C + 127) / 128) * 8192 + 3 * 16384 + 32768;
-  constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
-  if (t2E8) {
-    static LF_TLS bool attrE8 = false;
-    if (!attrE8) { smemAttrNamed((toutW90Fp8K<C, true>), (size_t)sm, "toutw90::toutW90Fp8K<t2e8>"); attrE8 = true; }
-    toutW90Fp8K<C, true><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
-  } else {
-    static LF_TLS bool attr = false;
-    if (!attr) { smemAttrNamed((toutW90Fp8K<C, false>), (size_t)sm, "toutw90::toutW90Fp8K"); attr = true; }
-    toutW90Fp8K<C, false><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
-  }
+  launchFp8TU(C, 0, t2E8, p, STREAM);
   return true;
 }
+#endif
 
 } // namespace toutw90

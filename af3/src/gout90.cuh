@@ -5,8 +5,11 @@
 // direction's 64 pair rows come and go as one box), the weight resident (K-major, 32 KB), one m64n128 product a tile, the residual
 // formed in the pair tile in shared memory and stored by TMA.
 #pragma once
+#include "tu_common.cuh"
 #include <cuda/annotated_ptr>
+#if !defined(LF_GOUT90_TU)
 #include "gin90.cuh"
+#endif
 
 namespace gout90 {
 inline int goutL2Mask() {
@@ -55,6 +58,7 @@ struct Params {
   int n, a0, tilesRow, tiles; bool tr;
 };
 
+#if !defined(LF_AF3_MAIN_TU)
 __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
@@ -137,6 +141,9 @@ __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Param
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+void tu_launchGout(const Params& p, int sms, cudaStream_t stream);
+#endif
 
 // The gated form (fl90::GATE_OUT): `gathered` comes UNGATED and the gate is made here, gate = sigmoid(LN(pair) Wg + qb) at the very
 // positions of the pair tile this kernel loads for the residual - LayerNormed in registers (a thread's two rows are a quad's: sums by
@@ -154,6 +161,7 @@ struct ParamsG {
   const float* ob; const float* qb; const float* gamma; const float* beta;
   int n, a0, tilesRow, tiles; bool tr;
 };
+#if !defined(LF_AF3_MAIN_TU)
 template <int RG, int NS>
 __global__ void __launch_bounds__(RG * 128, 1) goutg90K(const __grid_constant__ ParamsG p) {
 #if LF_GIN90
@@ -304,6 +312,10 @@ __global__ void __launch_bounds__(RG * 128, 1) goutg90K(const __grid_constant__ 
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+void tu_launchGoutGate(const ParamsG& p, int sms, cudaStream_t stream);
+#endif
+#if !defined(LF_GOUT90_TU)
 template <int RG, int NS>
 inline void runGate(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   using L = LayG<RG, NS>;
@@ -320,10 +332,15 @@ inline void runGate(const half* gathered, const half* Wout, const float* ob, flo
   p.ob = ob; p.qb = go.qb; p.gamma = go.gamma; p.beta = go.beta;
   p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = (n + 63) / 64; p.tiles = (int)(rows / n) * p.tilesRow; p.tr = tr;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchGoutGate(p, sms, STREAM);
+#else
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute((goutg90K<RG, NS>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::SMEM)); attr = true; }
   goutg90K<RG, NS><<<(unsigned)std::min(p.tiles, sms), L::NTHR, L::SMEM, STREAM>>>(p);
+#endif
 }
+#endif
 
 // ---------------------------------------------------------------- fused column goutg90K + pairTransition (goutTrans90K)
 // Eliminates the full bf16 pair write + read between column triangle attention and pair transition (128 ch, hidden 512):
@@ -391,6 +408,7 @@ struct ParamsTE : ParamsT {
   int bodyTiles;
 };
 
+#if !defined(LF_AF3_MAIN_TU)
 #if LF_GIN90
 template <int OFFB>
 TR90_DEVI void mmaRS64(float (&d)[32], const uint32_t (&a)[4], uint32_t blo, uint32_t bhi) {
@@ -549,6 +567,9 @@ TR90_DEVI void stTile128(uint32_t base, const uint32_t (&a0)[16], const uint32_t
   }
 }
 #endif
+#endif
+
+#if !defined(LF_GOUT90_TU)
 // Prepack F16 SwiGLU W1 [128][1024] + W2 [512][128] into one contiguous half[24][128][64] in ring order
 __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
                                  const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
@@ -638,6 +659,17 @@ __global__ void absMaxBitsK(const half* w, size_t n, int* out) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) { const float a = fabsf(__half2float(w[i])); atomicMax(out, __float_as_int(a)); }
 }
+#endif
+
+struct LayT3 {
+  static constexpr int NCWG = 3, NTHR = (NCWG + 1) * 128, HTILE = 16384, NSLOT = 4;
+  static constexpr int P_O = 0, XY_O = NCWG * HTILE, WOUT_O = XY_O + NCWG * HTILE, WG_O = WOUT_O + 32768;
+  static constexpr int WR_O = WG_O + 32768, F_O = WR_O + NSLOT * 16384, BAR_O = F_O + 4 * gout90::C * 4;
+  static constexpr int SMEM = BAR_O + (NCWG + 2 + 2 * NSLOT + 1) * 8 + 16;
+  static_assert(SMEM <= 232448, "goutTrans3K shared memory");
+};
+
+#if !defined(LF_AF3_MAIN_TU)
 template <bool RELU, typename PT = ParamsT, bool E8 = false, bool OPT = false, bool WPACK = false, bool FOLD = false>
 __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ PT p) {
 #if LF_GIN90
@@ -1500,13 +1532,6 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 // transition) and XY (the gathered tile X, then the residual y through the transition, then the stored output). W1 runs in
 // quarters (m64n32k32, 16 + 16 accumulators) with one W2 k32 step each, so no product phase holds the pair in registers and the
 // consumers fit setmaxnreg 160 (512 threads, a producer warpgroup at 24). The products in goutTrans90K's order (byte-identical).
-struct LayT3 {
-  static constexpr int NCWG = 3, NTHR = (NCWG + 1) * 128, HTILE = 16384, NSLOT = 4;
-  static constexpr int P_O = 0, XY_O = NCWG * HTILE, WOUT_O = XY_O + NCWG * HTILE, WG_O = WOUT_O + 32768;
-  static constexpr int WR_O = WG_O + 32768, F_O = WR_O + NSLOT * 16384, BAR_O = F_O + 4 * gout90::C * 4;
-  static constexpr int SMEM = BAR_O + (NCWG + 2 + 2 * NSLOT + 1) * 8 + 16;
-  static_assert(SMEM <= 232448, "goutTrans3K shared memory");
-};
 #if LF_GIN90
 template <int OFF>
 TR90_DEVI void mma32e8(float (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
@@ -1926,7 +1951,12 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, int kind, const ParamsT* pt, const ParamsTE* pte,
+                        int sms, cudaStream_t stream, bool usePdl);
+#endif
 
+#if !defined(LF_GOUT90_TU)
 // goutTrans3K or goutTrans90K: a 3-warpgroup pass costs ~1.45x a 2-warpgroup one with W1's gate and up paired in n64 (AB; 1.58x
 // in n32 quarters), so the 3-warpgroup form runs where its passes x 1.5 beat the 2-warpgroup passes and are at least three
 // (GH200 nsys, goutTrans a fold: 522 116.7 -> 109.6 ms, 11 passes against 17; 387 65.3 -> 65.2, 7 against 10, not taken; 261
@@ -2095,6 +2125,16 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                              : std::array<uint64_t, 3>{ (uint64_t)C, (uint64_t)n, (uint64_t)(p.a0 + rowCount) },
                           { (uint64_t)C * 2, (uint64_t)n * C * 2 },
                           tr ? std::array<uint32_t, 3>{ 64, 1, 16 } : std::array<uint32_t, 3>{ 64, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
+#if defined(LF_AF3_MAIN_TU)
+    const bool usePdl = pdlOn() && ((trunkPdlMask() & 32) != 0);
+    if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
+      p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
+      tu_launchGoutTrans(true, true, gt3Ab(), 0, nullptr, &p, sms, STREAM, usePdl);
+    } else {
+      const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
+      tu_launchGoutTrans(true, false, false, kind, nullptr, &p, sms, STREAM, usePdl);
+    }
+#else
     auto launchE = [&](auto kern, bool& attr) {
       if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K<edge>"); attr = true; }
       trunkPdlLaunch<5>(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
@@ -2119,12 +2159,25 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     } else {
       launchE(goutTrans90K<false, ParamsTE>, attrSE);
     }
+#endif
     FUSE_TRANS.doneRows += rows;
     return true;
   }
   ParamsT p{};
   fillBase(p, tilesRow, rowCount * tilesRow);
   fillE8(p);
+#if defined(LF_AF3_MAIN_TU)
+  {
+    const bool usePdl = pdlOn() && ((trunkPdlMask() & 32) != 0);
+    if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
+      p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
+      tu_launchGoutTrans(false, true, gt3Ab(), 0, &p, nullptr, sms, STREAM, usePdl);
+    } else {
+      const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
+      tu_launchGoutTrans(false, false, false, kind, &p, nullptr, sms, STREAM, usePdl);
+    }
+  }
+#else
   auto launch = [&](auto kern, bool& attr) {
     if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K"); attr = true; }
     trunkPdlLaunch<5>(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
@@ -2149,12 +2202,15 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   } else {
     launch(goutTrans90K<false, ParamsT>, attrS);
   }
+#endif
   FUSE_TRANS.doneRows += rows;
   return true;
 }
+#endif
 
 #include "goutggin90.cuh"
 
+#if !defined(LF_GOUT90_TU)
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, whole grid rows of at least 64 positions, enough of
 // them to fill the persistent blocks. (A tile's positions past the row's end are the next row's in `gathered` and outside the pair's
 // map: computed, never stored.)
@@ -2182,9 +2238,14 @@ inline bool run(bool pair16, const half* gathered, const half* Wout, const float
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ob = ob; p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = (n + 63) / 64; p.tiles = (int)(rows / n) * p.tilesRow; p.tr = tr;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchGout(p, sms, STREAM);
+#else
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed(gout90K, (size_t)SMEM, "gout90::gout90K"); attr = true; }
   gout90K<<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SMEM, STREAM>>>(p);
+#endif
   return true;
 }
+#endif
 }  // namespace gout90

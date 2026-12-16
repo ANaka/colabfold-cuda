@@ -202,6 +202,7 @@ __global__ void packMsaWeightsK(const float* __restrict__ Wv, const float* __res
 #endif
 }
 
+#if !defined(LF_MSAPWA90_TU)
 // Softmax over j into e4m3 [heads][n][n_pad] scaled by 256.f (0 for n <= j < n_pad, n_pad multiple of 32).
 __global__ void msaWeights8K(const float* __restrict__ flat, const float* __restrict__ keyMask,
                              float* __restrict__ wScratch, uint8_t* __restrict__ w8,
@@ -282,7 +283,9 @@ __global__ void msaWeights8K(const float* __restrict__ flat, const float* __rest
     o8[j] = j < n ? pack_e4m3_1(out[j] * inv256) : 0;
 #endif
 }
+#endif
 
+#if !defined(LF_AF3_MAIN_TU)
 // Kernel 1: msaVg8K<CM, FROM_LN, HAS_MASK>
 // Persistent 2-WG CTA; W_v and W_g stay resident in SMEM.
 // Writes v8 [8][S*32][n_pad] e4m3 (masked by msaMask when HAS_MASK) + sig8 [8][S][n][32] uint8.
@@ -915,7 +918,25 @@ msaOut8K(const uint8_t* __restrict__ out8, const uint8_t* __restrict__ WoutSw,
   }
 #endif
 }
+#else
+struct PwaParams {
+  CUtensorMap tmW;
+  CUtensorMap tmV;
+  const uint8_t* sig8;
+  uint8_t* out8;
+  int S, n, heads;
+  float scale;
+};
+void tu_launchVg8(int Cm, bool defer, bool fromLn, bool chaiMask, int gridVg,
+                  const float* msaC, const half* lnC, const float* gamma, const float* beta,
+                  const float* maskC, const half* WvSw, const half* WgSw,
+                  uint8_t* v8, uint8_t* sig8, int sc, int n, int n_pad, cudaStream_t stream);
+void tu_launchPwaOut8(int Cm, bool useResV, int chunks, int gridOut, const PwaParams& pp,
+                      const uint8_t* out8, const uint8_t* WoutSw, float* msaC, const float* dInvScale,
+                      int sc, int n, cudaStream_t stream);
+#endif
 
+#if !defined(LF_MSAPWA90_TU)
 struct PackedW {
   half* WvSw = nullptr;
   half* WgSw = nullptr;
@@ -976,6 +997,13 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
   uint8_t* sig8 = scratch<uint8_t>("msaatt.sig8", (size_t)Sc * n * Wd);
   uint8_t* out8 = scratch<uint8_t>("msaatt.out8", (size_t)Sc * n * Wd);
 
+  const int sm = tri90::smCount();
+  const int chunks = (n + 127) / 128;
+  const bool useResV = (chunks <= 8);
+  const int gridVg = (Cm == 64) ? (sm * 2) : sm;
+  const int gridOut = (Cm == 64) ? (sm * 3) : (sm * 2);
+
+#if !defined(LF_AF3_MAIN_TU)
   static LF_TLS bool attrSet = false;
   const int smemVg64  = 2 * 32768 + 2 * 8192 + 20480 + 512;
   const int smemVg128 = 2 * 65536 + 2 * 16384 + 20480 + 1024;
@@ -997,13 +1025,8 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     CK(cudaFuncSetAttribute(pwa90StreamK,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
     attrSet = true;
   }
-
-  const int sm = tri90::smCount();
-  const int chunks = (n + 127) / 128;
-  const bool useResV = (chunks <= 8);
   const int smemPwa = useResV ? (2 * 16384 + chunks * 16384 + 64) : smemStream;
-  const int gridVg = (Cm == 64) ? (sm * 2) : sm;
-  const int gridOut = (Cm == 64) ? (sm * 3) : (sm * 2);
+#endif
 
   for (int s0 = 0; s0 < S; s0 += Sc) {
     const int sc = std::min(Sc, S - s0);
@@ -1012,6 +1035,16 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     const float* maskC = chaiMask ? (msaMask + (size_t)s0 * n) : nullptr;
     const bool fromLn = (lnC != nullptr);
 
+#if defined(LF_AF3_MAIN_TU)
+    tu_launchVg8(Cm, defer, fromLn, chaiMask, gridVg, msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad, STREAM);
+    if (Cm == 64 && defer) transition();
+    PwaParams pp{};
+    makeMap2D128(&pp.tmW, w8, heads * n, n_pad, 128, 128);
+    makeMap2D128(&pp.tmV, v8, heads * sc * D, n_pad, 128, 128);
+    pp.sig8 = sig8; pp.out8 = out8; pp.S = sc; pp.n = n; pp.heads = heads;
+    pp.scale = 1.f / (256.f * 255.f);
+    tu_launchPwaOut8(Cm, useResV, chunks, gridOut, pp, out8, pw.WoutSw, msaC, pw.dInvScale, sc, n, STREAM);
+#else
     if (Cm == 64) {
       if (defer) {
         msaVg8K<64, false, true, true><<<gridVg, 256, smemVg64, STREAM>>>(msaC, nullptr, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
@@ -1044,10 +1077,12 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
 
     if (Cm == 64) msaOut8K<64><<<gridOut, 256, smemOut64, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
     else          msaOut8K<128><<<gridOut, 256, smemOut128, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
+#endif
     e8Sat("trunk: MSA averaging values (v8)", v8, (size_t)heads * sc * D * n_pad);
     e8Sat("trunk: MSA averaging output (out8)", out8, (size_t)sc * n * Wd);
   }
 }
+#endif
 
 // ============================================================================
 // 100% 16-bit (FP16/FP32) Hopper MSA pair-weighted averaging stack (--no-fp8).
@@ -1082,6 +1117,7 @@ __global__ void packMsaWeights16K(const float* __restrict__ Wv, const float* __r
 #endif
 }
 
+#if !defined(LF_MSAPWA90_TU)
 __global__ void msaWeights16K(const float* __restrict__ flat, const float* __restrict__ keyMask,
                               float* __restrict__ wScratch, half* __restrict__ w16,
                               int n, int n_pad, int heads, bool headMajor) {
@@ -1161,7 +1197,9 @@ __global__ void msaWeights16K(const float* __restrict__ flat, const float* __res
     o16[j] = j < n ? __float2half_rn(out[j] * inv) : __float2half_rn(0.f);
 #endif
 }
+#endif
 
+#if !defined(LF_AF3_MAIN_TU)
 // Kernel 1 (FP16): msaVg16K<CM, FROM_LN, HAS_MASK, CHAI_LN>
 // Writes v16 [8][S*32][n_pad] half (n_pad multiple of 64) + sig16 [8][S][n][32] half.
 template <int CM, bool FROM_LN, bool HAS_MASK, bool CHAI_LN = false>
@@ -1804,7 +1842,24 @@ msaOut16K(const half* __restrict__ out16, const half* __restrict__ WoutSw,
   }
 #endif
 }
+#else
+struct PwaParams16 {
+  CUtensorMap tmW;
+  CUtensorMap tmV;
+  const half* sig16;
+  half* out16;
+  int S, n, heads;
+};
+void tu_launchVg16(int Cm, bool defer, bool fromLn, bool chaiMask, int gridVg,
+                   const float* msaC, const half* lnC, const float* gamma, const float* beta,
+                   const float* maskC, const half* WvSw, const half* WgSw,
+                   half* v16, half* sig16, int sc, int n, int n_pad, cudaStream_t stream);
+void tu_launchPwaOut16(int Cm, bool useResV, bool use4Wg, int chunks, int gridOut, const PwaParams16& pp,
+                       const half* out16, const half* WoutSw, float* msaC,
+                       int sc, int n, cudaStream_t stream);
+#endif
 
+#if !defined(LF_MSAPWA90_TU)
 struct PackedW16 {
   half* WvSw = nullptr;
   half* WgSw = nullptr;
@@ -1861,6 +1916,14 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
   half* sig16 = scratch<half>("msaatt.sig16", (size_t)Sc * n * Wd);
   half* out16 = scratch<half>("msaatt.out16", (size_t)Sc * n * Wd);
 
+  const int sm = tri90::smCount();
+  const int chunks = (n + 63) / 64;
+  const bool useResV = (chunks <= 10);
+  const bool use4Wg = useResV && (chunks > 5);
+  const int gridVg = (Cm == 64) ? (sm * 2) : sm;
+  const int gridOut = (Cm == 64) ? (sm * 3) : (sm * 2);
+
+#if !defined(LF_AF3_MAIN_TU)
   static LF_TLS bool attrSet = false;
   const int smemVg64  = 2 * 32768 + 2 * 8192 + 18432 + 512;
   const int smemVg128 = 2 * 65536 + 2 * 16384 + 18432 + 1024;
@@ -1883,14 +1946,8 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
     CK(cudaFuncSetAttribute(pwa90Stream16K,      cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
     attrSet = true;
   }
-
-  const int sm = tri90::smCount();
-  const int chunks = (n + 63) / 64;
-  const bool useResV = (chunks <= 10);
-  const bool use4Wg = useResV && (chunks > 5);
   const int smemPwa = useResV ? (2 * (use4Wg ? 32768 : 16384) + chunks * 16384 + 64) : smemStream;
-  const int gridVg = (Cm == 64) ? (sm * 2) : sm;
-  const int gridOut = (Cm == 64) ? (sm * 3) : (sm * 2);
+#endif
 
   for (int s0 = 0; s0 < S; s0 += Sc) {
     const int sc = std::min(Sc, S - s0);
@@ -1899,6 +1956,15 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
     const float* maskC = chaiMask ? (msaMask + (size_t)s0 * n) : nullptr;
     const bool fromLn = (lnC != nullptr);
 
+#if defined(LF_AF3_MAIN_TU)
+    tu_launchVg16(Cm, defer, fromLn, chaiMask, gridVg, msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v16, sig16, sc, n, n_pad, STREAM);
+    if (Cm == 64 && defer) transition();
+    PwaParams16 pp{};
+    makeMap2D128_F16(&pp.tmW, w16, heads * n, n_pad, use4Wg ? 256 : 128, 64);
+    makeMap2D128_F16(&pp.tmV, v16, heads * sc * D, n_pad, 128, 64);
+    pp.sig16 = sig16; pp.out16 = out16; pp.S = sc; pp.n = n; pp.heads = heads;
+    tu_launchPwaOut16(Cm, useResV, use4Wg, chunks, gridOut, pp, out16, pw.WoutSw, msaC, sc, n, STREAM);
+#else
     if (Cm == 64) {
       if (defer) {
         msaVg16K<64, false, true, true><<<gridVg, 256, smemVg64, STREAM>>>(msaC, nullptr, gamma, beta, maskC, pw.WvSw, pw.WgSw, v16, sig16, sc, n, n_pad);
@@ -1929,7 +1995,9 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
 
     if (Cm == 64) msaOut16K<64><<<gridOut, 256, smemOut64, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
     else          msaOut16K<128><<<gridOut, 256, smemOut128, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
+#endif
   }
 }
+#endif
 
 }  // namespace mpwa90

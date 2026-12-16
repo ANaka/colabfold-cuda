@@ -7,9 +7,31 @@
 // instead of 6, Q K^T in three k-steps (two on desc64, one on desc32), P V in four m64n32k16 + four m64n16k16 (half the wgmmas),
 // and the row sum l in f32 ALU registers overlapped with P V (no mmaL or ONES buffer), freeing SMEM for NST = 4 stages.
 #pragma once
+#if !defined(LF_TOK90_TU)
 #include "flash90.cuh"
+#endif
 
 namespace tk90 {
+#if defined(LF_AF3_MAIN_TU)
+inline LF_TLS bool TOK90_BIASPRE = false;
+inline LF_TLS float TOK90_E8 = 0.f;
+inline LF_TLS bool TOK90_RAN = false;
+void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
+            float scale, const float* qBias, float e8, bool biasPre, bool* ranOut, cudaStream_t stream, bool usePdl);
+template <bool QKV = false>
+#if defined(LF_TOK90_TU)
+static inline
+#else
+inline
+#endif
+void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+  tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, &TOK90_RAN, STREAM, pdlOn());
+}
+inline bool use(int n, size_t rows) {
+  static const bool on = hopperKernels();
+  return on && n >= 64 && rows * n < ((size_t)1 << 24);
+}
+#else
 using namespace fl90;
 constexpr int D = 48, PL = BK * 16 * 2, PL32 = BK * 32 * 2, KV_B = 3 * PL;  // 32-ch plane 4 KB + 16-ch plane 2 KB = 6 KB
 template <int R, int NST, bool QKV = false, bool SINGLE = false> struct Lay {
@@ -2132,7 +2154,12 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 
 
 template <bool QKV = false>
-inline void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+#if defined(LF_TOK90_TU)
+static inline
+#else
+inline
+#endif
+void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const int tokR2 = getenv("AF3_TOK_R2") ? atoi(getenv("AF3_TOK_R2")) : 1;
   static const int tokR3 = getenv("AF3_TOK_R3") ? atoi(getenv("AF3_TOK_R3")) : 1;
@@ -2173,4 +2200,5 @@ inline bool use(int n, size_t rows) {
   static const bool on = hopperKernels();
   return on && n >= 64 && rows * n < ((size_t)1 << 24);
 }
+#endif
 }  // namespace tk90

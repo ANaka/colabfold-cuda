@@ -4135,3 +4135,22 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **AF3 800 8-bit**: `4994.1 -> 4918.5 ms` (**`-75.6 ms`**, `tr -63.5 ms`, bit-exact).
   - **AF3 1249 8-bit**: `13753.3 -> 13422.3 ms` (**`-331.0 ms`**, `tr -274.5, df -43.9`, bit-exact).
   - **AF3 1305 16-bit**: `17915.4 -> 17889.7 ms` (**`-25.8 ms`**, `df -18.8`, bit-exact); **8-bit**: `15039.8 -> 15045.1 ms` (`+5.3 ms`, `df -15.4`, bit-exact).
+
+
+### Commit X71 (`neon-opt-h100`): Long-sequence Hopper attention (`flash90_long.cu`: `WRAP13`, rolled 0-spill 16b 2Q `streamPair`, `ROW_HEADS`, `L2_64B`, `NST=3`) + 18-TU parallel `af3` build split (`1.92x` clean, `5–45s` incremental)
+- **Changes (`0` baseline edits, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `60/60` PDBs bit-exact across AF3 261/522/1044 + OpenDDE 261 + Mol-1 261, `LF_E8_SAT=1 --no-fp8`=0 sites across AF3 261/1044 + OpenDDE 522 + Mol-1 522, `ZERO C7512/C7520/C7514/C7515`)**:
+  - `af3/src/flash90_long.cu` + `af3/src/flash90_kern.cuh` + `af3/src/flash90.cuh`: OPUS `fdfea515` + H100A `bf1f792d` long-sequence attention wins in a dedicated TU: `WRAP13` + `THIRTEEN` PIPE at `769..832` (16b) and `833..896` (8b), rolled 0-spill 16-bit 2Q `streamPair` (`NST=4`), `ROW_HEADS` (`n<=1280` 16b, all `n` 8b), `L2_64B` promotion when `!ROW_HEADS`, and `NST=3` 1Q streaming.
+  - **18-TU parallel `cf-af3` build architecture (`build.sh` + 16 new Hopper `.cu` TUs + shared `tu_common.cuh` / `tr90_ptx.cuh` / `flash90_kern.cuh`)**:
+    - Split `flash90_long`, `flash90_d32`, `flash90_d1664`, `tok90`, `denoisegemm90`, `upswiglu90`, `glu90_wide`, `glu90`, `gout90`, `tout90`, `tin90`, `toutw90`, `ginw90`, `tinw90`, `msapwa90`, `atom90` out of monolithic `af3.cu` (`af3.o` 16 MB; skipped ~14 MB dead EF2-only `pair90.cuh` kernels in AF3 builds via `LF_AF3_MAIN_TU`, and skipped duplicate `compute_90` PTX pass on native `sm_90a` builds in `build.sh`).
+    - Full clean `bash build.sh af3` cut from **`511.2 s` -> `266.0 s`** (**`1.92x` faster**); single-TU incremental rebuild + `0.6 s` link now **`5–45 s`** (verified `msapwa90_tu` in `9.3 s`, 5-TU parallel rebuild in `42.3 s`).
+    - `af3/src/glu90_wide.cu`: `C=448` (`+22.9/+96.9 ms` due to `200 B` stack spill) and `C=256` (`+11.8/-1.9 ms`) kept opt-in OFF by default (`AF3_GLU_FUSED16_448` / `AF3_GLU_FUSED16_256`) pending Wave-26 0-spill rework.
+- **Warm `--serve` ABBA vs X70 (`11p 5s`, idle CPU, `single_srv=True` on AF3 800+)**:
+  - **AF3 261**: `651.8 -> 654.5 ms` (`+2.8 ms`, `2.10x`) | `775.9 -> 776.7 ms` (`+0.9 ms`, `1.79x`)
+  - **AF3 522**: `2041.4 -> 2045.6 ms` (`+4.2 ms`) | `2451.8 -> 2450.9 ms` (`-1.0 ms`)
+  - **AF3 800** (pre-split `cf-af3-w25` vs X70): `4888.8 -> 4883.0 ms` (`-5.8 ms`) | `6034.8 -> 5846.8 ms` (**`-188.1 ms`**, `tr -181.4`)
+  - **AF3 1000 16-bit** (pre-split): `9474.4 -> 9200.2 ms` (**`-274.1 ms`**, `tr -265.4`)
+  - **AF3 1044**: `9053.6 -> 8782.5 ms` (**`-271.1 ms`**, `tr -262.9`) | `10857.9 -> 10595.5 ms` (**`-262.3 ms`**, `tr -251.5`)
+  - **AF3 1305**: `15038.3 -> 14695.0 ms` (**`-343.2 ms`**, `tr -335.8`) | `17895.2 -> 17523.1 ms` (**`-372.2 ms`**, `tr -360.5`)
+  - **AF3 1400** (pre-split): `17202.6 -> 16791.6 ms` (**`-411.0 ms`**, `tr -390.4`) | `20275.1 -> 19668.0 ms` (**`-607.1 ms`**, `tr -587.2`)
+  - **Mol-1 261**: `1718.0 -> 1718.7 ms` (`+0.7 ms`, `1.68x`) | `2219.1 -> 2216.6 ms` (`-2.5 ms`, `1.38x`)
+

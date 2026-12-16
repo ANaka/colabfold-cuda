@@ -43,6 +43,7 @@ struct LnParams {
   half* act16Out;                   // optional [A][128] f16 copy of updated act (AF3_FUSE_HALVE=1)
 };
 
+#if !defined(LF_AF3_MAIN_TU)
 // D[64 x 64 f32] (+)= A[64 x 16 f16] B[16 x 64 f16], both K-major shared-memory descriptors
 template <int SD>
 __device__ __forceinline__ void mmaSS64(float (&d)[32], uint64_t da, uint64_t db) {
@@ -58,7 +59,9 @@ __device__ __forceinline__ void mmaSS64(float (&d)[32], uint64_t da, uint64_t db
     : "l"(da), "l"(db), "n"(SD));
 #endif
 }
+#endif
 
+#if !defined(LF_ATOM90_TU)
 // Pack 4 weights [128 k][128 n] -> [4][128 n][128 k] (0=W_q, 1=W_g, 2=W_k, 3=W_v)
 __global__ void packAtomQkv4WK(const half* __restrict__ wq, const half* __restrict__ wg,
                                const half* __restrict__ wk, const half* __restrict__ wv, half* __restrict__ out) {
@@ -89,7 +92,9 @@ __global__ void packAtomFfnWAttUp3K(const half* __restrict__ wao, const half* __
     if (n < 64) outU[((size_t)ch * 64 + n) * 128 + k] = wup[(size_t)k * (3 * H) + 2 * H + ch * 64 + n];
   }
 }
+#endif
 
+#if !defined(LF_AF3_MAIN_TU)
 template <bool PRE_NORMED>
 __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
@@ -625,7 +630,23 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 }
 
 #include "atomffn90t.cuh"
+#else
+inline int atomsTileN(size_t A, bool strictRows = false) {
+  static const int sms = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
+  const size_t w64 = ((A + 63) / 64 + sms - 1) / sms;
+  const size_t w80 = ((A + 79) / 80 + sms - 1) / sms;
+  const size_t w96 = ((A + 95) / 96 + sms - 1) / sms;
+  const size_t r64 = w64 * 64, r80 = w80 * 80, r96 = w96 * 96;
+  int bestN = 64; size_t bestR = r64, bestW = w64;
+  if (r80 < bestR || (!strictRows && r80 == bestR && w80 < bestW)) { bestN = 80; bestR = r80; bestW = w80; }
+  if (r96 < bestR || (!strictRows && r96 == bestR && w96 < bestW)) { bestN = 96; bestR = r96; bestW = w96; }
+  return bestN;
+}
+void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl);
+void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl);
+#endif
 
+#if !defined(LF_ATOM90_TU)
 inline bool useQkvLn(int C, int Wd, size_t A) {
   static const bool on = hopperKernels() && !(getenv("AF3_AQKV90") && !atoi(getenv("AF3_AQKV90")));
   return on && C == 128 && Wd == 128 && A >= 64;
@@ -646,17 +667,21 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
     pw = wpool<half>((size_t)4 * 128 * 128);
     packAtomQkv4WK<<<(unsigned)(((size_t)4 * 128 * 128 + 255) / 256), 256, 0, STREAM>>>(wq, wg, wk, wv, pw);
   }
+  QkvLnParams p{};
+  p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw, {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.act = act; p.prevY = prevY; p.prevGate = prevGate; p.prevAtt = prevAtt; p.prevAttGate = prevAttGate; p.prevMask = prevMask;
+  p.qScale = qScale; p.qShift = qShift; p.kScale = kScale; p.kShift = kShift;
+  p.xqIn = xqIn; p.xkIn = xkIn; p.qg = qg; p.kv = kv; p.A = A; p.q1 = q1; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps;
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchQkvLn(p, A, q1, preNormed, fresh, STREAM, pdlOn());
+  return;
+#else
   static bool attr = false;
   if (!attr) {
     CK(cudaFuncSetAttribute(atomQkv90LnK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
     CK(cudaFuncSetAttribute(atomQkv90LnK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
     attr = true;
   }
-  QkvLnParams p{};
-  p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw, {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.act = act; p.prevY = prevY; p.prevGate = prevGate; p.prevAtt = prevAtt; p.prevAttGate = prevAttGate; p.prevMask = prevMask;
-  p.qScale = qScale; p.qShift = qShift; p.kScale = kScale; p.kShift = kShift;
-  p.xqIn = xqIn; p.xkIn = xkIn; p.qg = qg; p.kv = kv; p.A = A; p.q1 = q1; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps;
   // Atoms-as-N transposed kernel (NA=80 on 132 SMs, NA=96 on 114 SMs; AF3_AQKVT=0 off, 80/96 force).
   static const int tOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
   static const bool qkvPre = !(getenv("AF3_ATOM_QKVPRE") && !atoi(getenv("AF3_ATOM_QKVPRE")));
@@ -713,6 +738,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   }
   if (preNormed) atomQkv90LnK<true><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
   else           atomQkv90LnK<false><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
+#endif
 }
 
 inline bool useLn(int C, int H, size_t A) {
@@ -760,6 +786,17 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
     }
     packAtomFfnWDnK<<<(unsigned)(((size_t)H * 128 + 255) / 256), 256, 0, STREAM>>>(wdn, pk.dn, H);
   }
+  LnParams p{};
+  p.tm_up = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.up, {128, 128, (uint64_t)(nChunks + (hasTr2 ? 1 : 0))}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.dn, {64, 128, (uint64_t)nChunks}, {128, 16384}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_u = up ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.u, {128, 64, (uint64_t)nChunks}, {256, 16384}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B) : p.tm_dn;
+  p.act = act; p.y = y; p.gate = gate; p.scale = scale; p.shift = shift;
+  p.out = out; p.attOut = attOut; p.tg = tg; p.postMask = postMask;
+  p.A = A; p.q1 = q1; p.nChunks = nChunks; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps; p.roundOut = roundOut; p.act16Out = act16Out;
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchFfnLn(p, A, q1, up, hasTr2, noResidual, attOut != nullptr, fresh, STREAM, pdlOn());
+  return;
+#else
   constexpr int SM0_0 = SX_B + 4 * STG_B + 256, SM0_1 = SM0_0 + SX_B;
   constexpr int SM1_0 = SX_B + 3 * (STG_B + 16384) + 256, SM1_1 = SM1_0 + SX_B;
   static bool attr = false;
@@ -772,13 +809,6 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
     CK(cudaFuncSetAttribute((atomFfn90LnK<true,  true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_1));
     attr = true;
   }
-  LnParams p{};
-  p.tm_up = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.up, {128, 128, (uint64_t)(nChunks + (hasTr2 ? 1 : 0))}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.dn, {64, 128, (uint64_t)nChunks}, {128, 16384}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_u = up ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.u, {128, 64, (uint64_t)nChunks}, {256, 16384}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B) : p.tm_dn;
-  p.act = act; p.y = y; p.gate = gate; p.scale = scale; p.shift = shift;
-  p.out = out; p.attOut = attOut; p.tg = tg; p.postMask = postMask;
-  p.A = A; p.q1 = q1; p.nChunks = nChunks; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps; p.roundOut = roundOut; p.act16Out = act16Out;
   // Atoms-as-N transposed kernel (NA=80 on 132 SMs, NA=96 on 114 SMs; AF3_AFFNT=0 off, 80/96 force).
   static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
   static const int sactMode = getenv("AF3_ATOM_SACT") ? atoi(getenv("AF3_ATOM_SACT")) : 1; // 0=off, 1=NA80+NA96, 2=NA80 only
@@ -884,6 +914,8 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
     if (hasTr2) atomFfn90LnK<false, true, false><<<grid, 384, SM0_1, STREAM>>>(p);
     else        atomFfn90LnK<false, false, false><<<grid, 384, SM0_0, STREAM>>>(p);
   }
+#endif
 }
+#endif
 
 }  // namespace affn90

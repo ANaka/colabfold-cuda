@@ -4,6 +4,7 @@
 // into one persistent TMA+wgmma kernel, optionally writing K8/Q8/G8 directly into flash90's gated e4m3 path.
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
+#include "tu_common.cuh"
 
 namespace ginw90 {
 
@@ -39,6 +40,7 @@ struct Params {
   bool tr, swap;
 };
 
+#if !defined(LF_AF3_MAIN_TU)
 #define GW90_DEVI __device__ __forceinline__
 GW90_DEVI uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 GW90_DEVI uint32_t swz128(uint32_t r, uint32_t cb) { return r * 128u + (cb ^ ((r & 7u) << 4)); }
@@ -1742,12 +1744,123 @@ __global__ void packTransposeE4K(const half* __restrict__ src, uint8_t* __restri
       const int pLoc = (bytes && sec != 2) ? ((loc & ~15) + 2 * (loc & 6) + ((loc & 8) >> 2) + (loc & 1)) : loc;
       col = sec * C + pLoc;
     } else if (bytes) {
-      col = tri90::gridByteColumn(n, N);
+      col = (n >= N / 2 && n < 3 * N / 4) ? n : ((n & ~15) + 2 * (n & 6) + ((n & 8) >> 2) + (n & 1));
     }
     __nv_fp8_e4m3 e(__half2float(src[(size_t)k * N + col]) * sc);
     dst[idx] = e.__x;
   }
 }
+
+#if defined(LF_GINW90_TU)
+#define GW90_API
+#else
+#define GW90_API inline
+#endif
+
+GW90_API void launchPackF16TU(const half* Wq, const half* Wb, half* w16, int C, int NQ, int heads, int secPad, size_t eQ, cudaStream_t stream) {
+  const size_t eB = (size_t)heads * C;
+  packTransposeF16K<<<std::min<unsigned>(512u, (unsigned)((eQ + 255) / 256)), 256, 0, stream>>>(Wq, w16, C, NQ, secPad);
+  packTransposeF16K<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, stream>>>(Wb, w16 + eQ, C, heads, 0);
+}
+
+GW90_API void launchPackE4TU(const half* Wq, const half* Wb, uint8_t* w8, unsigned* mx, int C, int NQ, int heads, int secPad, size_t eQ, size_t eQp, bool k8q8, cudaStream_t stream) {
+  const size_t eB = (size_t)heads * C;
+  absMaxK<<<std::min<unsigned>(256u, (unsigned)((eQ + 255) / 256)), 256, 0, stream>>>(Wq, eQ, mx);
+  absMaxK<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, stream>>>(Wb, eB, mx + 1);
+  packTransposeE4K<<<std::min<unsigned>(512u, (unsigned)((eQp + 255) / 256)), 256, 0, stream>>>(Wq, w8, C, NQ, mx, k8q8, secPad);
+  packTransposeE4K<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, stream>>>(Wb, w8 + eQp, C, heads, mx + 1, false, 0);
+}
+
+GW90_API void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream) {
+  auto go = [&](auto cTag) {
+    constexpr int CC = decltype(cTag)::value;
+    constexpr int sm = smemBytes16_256<CC>();
+    if (hacc) {
+      static LF_TLS bool ah = false;
+      lf_tu::setSmemOnce((ginw90F16K256<CC, true>), ah, (size_t)sm, "ginw90::ginw90F16K256<C,H>");
+      ginw90F16K256<CC, true><<<grid, NTHR, sm, stream>>>(p);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((ginw90F16K256<CC, false>), a, (size_t)sm, "ginw90::ginw90F16K256<C>");
+      ginw90F16K256<CC, false><<<grid, NTHR, sm, stream>>>(p);
+    }
+  };
+  if (C == 320) go(std::integral_constant<int, 320>{});
+  else if (C == 384) go(std::integral_constant<int, 384>{});
+  else if (C == 448) go(std::integral_constant<int, 448>{});
+  else go(std::integral_constant<int, 512>{});
+}
+
+GW90_API void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_t stream) {
+  auto go = [&](auto cTag) {
+    constexpr int CC = decltype(cTag)::value;
+    constexpr int sm = smemBytes16<CC>();
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((ginw90F16K<CC>), a, (size_t)sm, "ginw90::ginw90F16K<C>");
+    ginw90F16K<CC><<<grid, NTHR, sm, stream>>>(p);
+  };
+  if (C == 320) go(std::integral_constant<int, 320>{});
+  else if (C == 384) go(std::integral_constant<int, 384>{});
+  else if (C == 448) go(std::integral_constant<int, 448>{});
+  else go(std::integral_constant<int, 512>{});
+}
+
+GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream) {
+  auto go = [&](auto cTag) {
+    constexpr int CC = decltype(cTag)::value;
+    constexpr int sm = smemBytes8_256<CC>();
+    if (k8q8) {
+      if (pp) {
+        static LF_TLS bool ap = false;
+        lf_tu::setSmemOnce((ginw90K256<CC, true, true>), ap, (size_t)sm, "ginw90::ginw90K256<C,1,PP>");
+        ginw90K256<CC, true, true><<<grid, NTHR, sm, stream>>>(p);
+      } else {
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((ginw90K256<CC, true, false>), a, (size_t)sm, "ginw90::ginw90K256<C,1>");
+        ginw90K256<CC, true, false><<<grid, NTHR, sm, stream>>>(p);
+      }
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((ginw90K256<CC, false, false>), a, (size_t)sm, "ginw90::ginw90K256<C,0>");
+      ginw90K256<CC, false, false><<<grid, NTHR, sm, stream>>>(p);
+    }
+  };
+  if (C == 320) go(std::integral_constant<int, 320>{});
+  else if (C == 384) go(std::integral_constant<int, 384>{});
+  else if (C == 448) go(std::integral_constant<int, 448>{});
+  else go(std::integral_constant<int, 512>{});
+}
+
+GW90_API void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream_t stream) {
+  auto go = [&](auto cTag) {
+    constexpr int CC = decltype(cTag)::value;
+    constexpr int sm = smemBytes<CC>();
+    if (k8q8) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((ginw90K<CC, true>), a, (size_t)sm, "ginw90::ginw90K<C,1>");
+      ginw90K<CC, true><<<grid, NTHR, sm, stream>>>(p);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((ginw90K<CC, false>), a, (size_t)sm, "ginw90::ginw90K<C,0>");
+      ginw90K<CC, false><<<grid, NTHR, sm, stream>>>(p);
+    }
+  };
+  if (C == 320) go(std::integral_constant<int, 320>{});
+  else if (C == 384) go(std::integral_constant<int, 384>{});
+  else if (C == 448) go(std::integral_constant<int, 448>{});
+  else go(std::integral_constant<int, 512>{});
+}
+#undef GW90_API
+#else
+void launchPackF16TU(const half* Wq, const half* Wb, half* w16, int C, int NQ, int heads, int secPad, size_t eQ, cudaStream_t stream);
+void launchPackE4TU(const half* Wq, const half* Wb, uint8_t* w8, unsigned* mx, int C, int NQ, int heads, int secPad, size_t eQ, size_t eQp, bool k8q8, cudaStream_t stream);
+void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream);
+void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_t stream);
+void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream);
+void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream_t stream);
+#endif
+
+#if !defined(LF_GINW90_TU)
 
 struct PackedW {
   uint8_t* w8 = nullptr;
@@ -1791,8 +1904,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       if (!w16) {
         w16 = wpool<half>(eQ + (size_t)16 * C);
         CK(cudaMemsetAsync(w16 + eQ, 0, (size_t)16 * C * sizeof(half), STREAM));
-        packTransposeF16K<<<std::min<unsigned>(512u, (unsigned)((eQ + 255) / 256)), 256, 0, STREAM>>>(Wq, w16, C, NQ, 0);
-        packTransposeF16K<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, STREAM>>>(Wb, w16 + eQ, C, heads, 0);
+        launchPackF16TU(Wq, Wb, w16, C, NQ, heads, 0, eQ, STREAM);
       }
       Params p{};
       p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
@@ -1808,24 +1920,8 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       p.tiles = (int)((rows + BM - 1) / BM);
       p.tr = tr; p.swap = swap;
       const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
-      auto launch256 = [&](auto cTag) {
-        constexpr int CC = decltype(cTag)::value;
-        constexpr int sm = smemBytes16_256<CC>();
-        static const bool hacc = !(getenv("AF3_GINW16_HACC") && !atoi(getenv("AF3_GINW16_HACC")));
-        if (hacc) {
-          static LF_TLS bool ah = false;
-          if (!ah) { smemAttrNamed((ginw90F16K256<CC, true>), (size_t)sm, "ginw90::ginw90F16K256<C,H>"); ah = true; }
-          ginw90F16K256<CC, true><<<grid, NTHR, sm, STREAM>>>(p);
-        } else {
-          static LF_TLS bool a = false;
-          if (!a) { smemAttrNamed((ginw90F16K256<CC, false>), (size_t)sm, "ginw90::ginw90F16K256<C>"); a = true; }
-          ginw90F16K256<CC, false><<<grid, NTHR, sm, STREAM>>>(p);
-        }
-      };
-      if (C == 320) launch256(std::integral_constant<int, 320>{});
-      else if (C == 384) launch256(std::integral_constant<int, 384>{});
-      else if (C == 448) launch256(std::integral_constant<int, 448>{});
-      else launch256(std::integral_constant<int, 512>{});
+      static const bool hacc = !(getenv("AF3_GINW16_HACC") && !atoi(getenv("AF3_GINW16_HACC")));
+      launchF16_256TU(C, grid, hacc, p, STREAM);
       return true;
     }
     static std::map<std::pair<const half*, const half*>, half*> packed16;
@@ -1833,11 +1929,10 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     (void)hook16;
     half*& w16 = packed16[{Wq, Wb}];
     if (!w16) {
-      const size_t eQp = (size_t)NQp * C, eB = (size_t)heads * C;
+      const size_t eQp = (size_t)NQp * C;
       w16 = wpool<half>(eQp + (size_t)128 * C);
       CK(cudaMemsetAsync(w16 + eQp, 0, (size_t)128 * C * sizeof(half), STREAM));
-      packTransposeF16K<<<std::min<unsigned>(512u, (unsigned)((eQp + 255) / 256)), 256, 0, STREAM>>>(Wq, w16, C, NQ, CP);
-      packTransposeF16K<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, STREAM>>>(Wb, w16 + eQp, C, heads, 0);
+      launchPackF16TU(Wq, Wb, w16, C, NQ, heads, CP, eQp, STREAM);
     }
     Params p{};
     p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)(NQp + 128), 1},
@@ -1851,17 +1946,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     p.tiles = (int)((rows + BM - 1) / BM);
     p.tr = tr; p.swap = swap;
     const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
-    auto launch16 = [&](auto cTag) {
-      constexpr int CC = decltype(cTag)::value;
-      constexpr int sm = smemBytes16<CC>();
-      static LF_TLS bool a = false;
-      if (!a) { smemAttrNamed((ginw90F16K<CC>), (size_t)sm, "ginw90::ginw90F16K<C>"); a = true; }
-      ginw90F16K<CC><<<grid, NTHR, sm, STREAM>>>(p);
-    };
-    if (C == 320) launch16(std::integral_constant<int, 320>{});
-    else if (C == 384) launch16(std::integral_constant<int, 384>{});
-    else if (C == 448) launch16(std::integral_constant<int, 448>{});
-    else launch16(std::integral_constant<int, 512>{});
+    launchF16_128TU(C, grid, p, STREAM);
     return true;
   }
   static const int mode8 = getenv("AF3_GINW90") ? atoi(getenv("AF3_GINW90")) : 2;
@@ -1871,16 +1956,13 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     (void)hook256;
     const bool k8q8 = qScaleLog2e > 0.f;
     auto& pw = packed256[k8q8][{Wq, Wb}];
-    const size_t eQ = (size_t)NQ * C, eB = (size_t)heads * C;
+    const size_t eQ = (size_t)NQ * C;
     if (!pw.w8) {
       pw.w8 = wpool<uint8_t>(eQ + (size_t)16 * C);
       pw.mx = wpool<unsigned>(2);
       CK(cudaMemsetAsync(pw.mx, 0, 2 * sizeof(unsigned), STREAM));
       CK(cudaMemsetAsync(pw.w8 + eQ, 0, (size_t)16 * C, STREAM));
-      absMaxK<<<std::min<unsigned>(256u, (unsigned)((eQ + 255) / 256)), 256, 0, STREAM>>>(Wq, eQ, pw.mx);
-      absMaxK<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, STREAM>>>(Wb, eB, pw.mx + 1);
-      packTransposeE4K<<<std::min<unsigned>(512u, (unsigned)((eQ + 255) / 256)), 256, 0, STREAM>>>(Wq, pw.w8, C, NQ, pw.mx, k8q8, C);
-      packTransposeE4K<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, STREAM>>>(Wb, pw.w8 + eQ, C, heads, pw.mx + 1, false, 0);
+      launchPackE4TU(Wq, Wb, pw.w8, pw.mx, C, NQ, heads, C, eQ, eQ, k8q8, STREAM);
     }
     Params p{};
     p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pw.w8, {(uint64_t)C, (uint64_t)NQ, 1},
@@ -1901,30 +1983,8 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     p.tiles = (int)((rows + BM - 1) / BM);
     p.tr = tr; p.swap = swap;
     const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
-    auto launch256 = [&](auto cTag) {
-      constexpr int CC = decltype(cTag)::value;
-      constexpr int sm = smemBytes8_256<CC>();
-      static const bool pp = !(getenv("AF3_GINW8_PP") && !atoi(getenv("AF3_GINW8_PP")));
-      if (k8q8) {
-        if (pp) {
-          static LF_TLS bool ap = false;
-          if (!ap) { smemAttrNamed((ginw90K256<CC, true, true>), (size_t)sm, "ginw90::ginw90K256<C,1,PP>"); ap = true; }
-          ginw90K256<CC, true, true><<<grid, NTHR, sm, STREAM>>>(p);
-        } else {
-          static LF_TLS bool a = false;
-          if (!a) { smemAttrNamed((ginw90K256<CC, true, false>), (size_t)sm, "ginw90::ginw90K256<C,1>"); a = true; }
-          ginw90K256<CC, true, false><<<grid, NTHR, sm, STREAM>>>(p);
-        }
-      } else {
-        static LF_TLS bool a = false;
-        if (!a) { smemAttrNamed((ginw90K256<CC, false, false>), (size_t)sm, "ginw90::ginw90K256<C,0>"); a = true; }
-        ginw90K256<CC, false, false><<<grid, NTHR, sm, STREAM>>>(p);
-      }
-    };
-    if (C == 320) launch256(std::integral_constant<int, 320>{});
-    else if (C == 384) launch256(std::integral_constant<int, 384>{});
-    else if (C == 448) launch256(std::integral_constant<int, 448>{});
-    else launch256(std::integral_constant<int, 512>{});
+    static const bool pp = !(getenv("AF3_GINW8_PP") && !atoi(getenv("AF3_GINW8_PP")));
+    launchE4_256TU(C, grid, k8q8, pp, p, STREAM);
     return true;
   }
   static std::map<std::pair<const half*, const half*>, PackedW> packed[2];
@@ -1933,15 +1993,12 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   const bool k8q8 = qScaleLog2e > 0.f;
   auto& pw = packed[k8q8][{Wq, Wb}];
   if (!pw.w8) {
-    const size_t eQ = (size_t)NQ * C, eQp = (size_t)NQp * C, eB = (size_t)heads * C;
+    const size_t eQ = (size_t)NQ * C, eQp = (size_t)NQp * C;
     pw.w8 = wpool<uint8_t>(eQp + (size_t)128 * C);
     pw.mx = wpool<unsigned>(2);
     CK(cudaMemsetAsync(pw.mx, 0, 2 * sizeof(unsigned), STREAM));
     CK(cudaMemsetAsync(pw.w8 + eQp, 0, (size_t)128 * C, STREAM));
-    absMaxK<<<std::min<unsigned>(256u, (unsigned)((eQ + 255) / 256)), 256, 0, STREAM>>>(Wq, eQ, pw.mx);
-    absMaxK<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, STREAM>>>(Wb, eB, pw.mx + 1);
-    packTransposeE4K<<<std::min<unsigned>(512u, (unsigned)((eQp + 255) / 256)), 256, 0, STREAM>>>(Wq, pw.w8, C, NQ, pw.mx, k8q8, CP);
-    packTransposeE4K<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, STREAM>>>(Wb, pw.w8 + eQp, C, heads, pw.mx + 1, false, 0);
+    launchPackE4TU(Wq, Wb, pw.w8, pw.mx, C, NQ, heads, CP, eQ, eQp, k8q8, STREAM);
   }
   Params p{};
   p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pw.w8, {(uint64_t)C, (uint64_t)(NQp + 128), 1},
@@ -1961,24 +2018,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   p.tr = tr; p.swap = swap;
 
   const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
-  auto launchC = [&](auto cTag) {
-    constexpr int CC = decltype(cTag)::value;
-    constexpr int sm = smemBytes<CC>();
-    if (k8q8) {
-      static LF_TLS bool a = false;
-      if (!a) { smemAttrNamed((ginw90K<CC, true>), (size_t)sm, "ginw90::ginw90K<C,1>"); a = true; }
-      ginw90K<CC, true><<<grid, NTHR, sm, STREAM>>>(p);
-    } else {
-      static LF_TLS bool a = false;
-      if (!a) { smemAttrNamed((ginw90K<CC, false>), (size_t)sm, "ginw90::ginw90K<C,0>"); a = true; }
-      ginw90K<CC, false><<<grid, NTHR, sm, STREAM>>>(p);
-    }
-  };
-  if (C == 320) launchC(std::integral_constant<int, 320>{});
-  else if (C == 384) launchC(std::integral_constant<int, 384>{});
-  else if (C == 448) launchC(std::integral_constant<int, 448>{});
-  else launchC(std::integral_constant<int, 512>{});
+  launchE4_128TU(C, grid, k8q8, p, STREAM);
   return true;
 }
+#endif
 
 } // namespace ginw90

@@ -9,7 +9,10 @@
 // thereby permuted within each sixteen, a and b alike: the axis the contraction sums over), the gate staged f16, all three stored
 // by TMA out of the stage the tile came in.
 #pragma once
+#include "tu_common.cuh"
+#if !defined(LF_TIN90_TU)
 #include "gin90.cuh"
+#endif
 #include <cuda_fp8.h>
 
 namespace tin90 {
@@ -53,6 +56,13 @@ inline void setTilesRow(Params& p, int tr) {
   }
 }
 
+struct EdgeParams : Params {
+  CUtensorMap aEdge, bEdge;
+  uint8_t *a, *b;
+  int body;
+};
+
+#if !defined(LF_AF3_MAIN_TU)
 #if LF_GIN90
 // (opus-55-opt-h100: each product's first k-step is tr90::mmaRS0, D = A B - the 128 accumulator-zeroing MOVs a tile a
 // thread were 9% of the kernel's instructions, and under the power cap instructions are time)
@@ -92,11 +102,6 @@ __device__ __forceinline__ void prodH(uint32_t (&acc)[32], const uint32_t (&fa)[
 }
 #endif
 
-struct EdgeParams : Params {
-  CUtensorMap aEdge, bEdge;
-  uint8_t *a, *b;
-  int body;
-};
 __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
 __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
@@ -816,7 +821,9 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#endif
 
+#if !defined(LF_TIN90_TU)
 // the three weights K-major in one buffer, [640][C]: the projection's 2 C columns, the gate's, the gating linear's C - made once
 inline const half* packed(const half* Wp, const half* Wgate, const half* Wg) {
   static LF_TLS std::map<const half*, half*> made;
@@ -951,6 +958,9 @@ inline bool threeGroups() {
   static const bool on = !getenv("AF3_TIN3") || atoi(getenv("AF3_TIN3"));
   return on;
 }
+#endif
+
+#if !defined(LF_AF3_MAIN_TU)
 template <bool P16, bool SWZ = false, bool FOLD = false, bool N64PP = false, class P>
 inline bool launchThree(const P& p, int sms) {
   constexpr int bytes = Lay<false, 2, false, 3>::SMEM;
@@ -992,7 +1002,19 @@ inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n6
   if (fold)        return launchThree<P16, false, true, false>(p, sms);
   return launchThree<P16, false, false, false>(p, sms);
 }
+#else
+bool tu_launchThreeP(bool p16, const Params& p, int sms, bool swz, bool fold, bool n64pp, cudaStream_t stream, bool usePdl);
+bool tu_launchThreeE(bool p16, const EdgeParams& p, int sms, bool swz, bool fold, bool n64pp, cudaStream_t stream, bool usePdl);
+void tu_launchTin2Wg(int mode, const Params* p, const EdgeParams* ep, int sms, cudaStream_t stream, bool usePdl);
+template <bool P16, class P>
+inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n64pp = false) {
+  const bool usePdl = pdlOn() && ((trunkPdlMask() & 1) != 0);
+  if constexpr (std::is_same_v<P, EdgeParams>) return tu_launchThreeE(P16, p, sms, swz, fold, n64pp, STREAM, usePdl);
+  else return tu_launchThreeP(P16, p, sms, swz, fold, n64pp, STREAM, usePdl);
+}
+#endif
 
+#if !defined(LF_TIN90_TU)
 // ---- LNH (OPUS da55884f): single-track pair logits fused into the next block's first tin90K (trunk.cuh, scheduleSingleTrack)
 __global__ void lnhFoldK(const half* __restrict__ W, const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
@@ -1124,10 +1146,14 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
     }
     return launchThreeSwzFold<true>(p, sms, tinSwz, tinFold, tinN64pp);
   }
+#if defined(LF_AF3_MAIN_TU)
+  tu_launchTin2Wg(0, &p, nullptr, sms, STREAM, pdlOn() && ((trunkPdlMask() & 1) != 0));
+#else
   static LF_TLS bool attr = false;
   constexpr int SM = Lay<false, 2, true>::SMEM;
   if (!attr) { smemAttrNamed((tin90K<false, 2, Params, true>), (size_t)SM, "tin90::tin90K<false,2,P16>"); attr = true; }
   trunkPdlLaunch<0>(tin90K<false, 2, Params, true>, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SM, p);
+#endif
   return true;
 }
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, planes padded to 16 (the FP8 contraction's)
@@ -1165,10 +1191,14 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
                       T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, packedW ? packedW : packed(Wp, Wgate, Wg), { (uint64_t)C, 640, 1 }, { (uint64_t)C * 2, (uint64_t)640 * C * 2 },
                       { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+#if defined(LF_AF3_MAIN_TU)
+    tu_launchTin2Wg(1, &p, nullptr, sms, STREAM, false);
+#else
     static LF_TLS bool attr = false;
     constexpr int SM = Lay<true, 2>::SMEM;
     if (!attr) { smemAttrNamed((tin90K<true, 2>), (size_t)SM, "tin90::tin90K"); attr = true; }
     tin90K<true, 2><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SM, STREAM>>>(p);
+#endif
   } else {
     // Prepacked weights have a different column order. Keep the
     // biased epilogue in the two-group kernel to limit registers.
@@ -1176,9 +1206,11 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
                       packedW ? packedW : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate))),
                       { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                       { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+#if !defined(LF_AF3_MAIN_TU)
     static LF_TLS bool attr = false;
     constexpr int SM = Lay<false, 3>::SMEM;
     if (!attr) { smemAttrNamed((tin90K<false, 3>), (size_t)SM, "tin90::tin90K<false,3>"); attr = true; }
+#endif
     // (the planes' padding ROWS are not tiles, as in ESMFold2's triIn90W8K: a job's first call zeroes a and b and the tiles of
     // rows past L are not run - at 261 tokens 1,360 tiles are 1,305, six waves of two a block over the SMs are five.
     // AF3_TIN_ROWS=0 runs them as before)
@@ -1214,14 +1246,23 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       };
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
       if (tin3) return launchThreeSwzFold<false>(e, sms, tinSwz, tinFold);
+#if defined(LF_AF3_MAIN_TU)
+      tu_launchTin2Wg(3, nullptr, &e, sms, STREAM, pdlOn() && ((trunkPdlMask() & 1) != 0));
+#else
       static LF_TLS bool attrE = false;
       if (!attrE) { smemAttrNamed((tin90K<false, 3, EdgeParams>), (size_t)SM, "tin90K<edge>"); attrE = true; }
       trunkPdlLaunch<0>(tin90K<false, 3, EdgeParams>, dim3((unsigned)sms), dim3(NTHR), (size_t)SM, e);
+#endif
       return true;
     }
     if (tin3) return launchThreeSwzFold<false>(p, sms, tinSwz, tinFold);
+#if defined(LF_AF3_MAIN_TU)
+    tu_launchTin2Wg(2, &p, nullptr, sms, STREAM, pdlOn() && ((trunkPdlMask() & 1) != 0));
+#else
     trunkPdlLaunch<0>(tin90K<false, 3>, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SM, p);
+#endif
   }
   return true;
 }
+#endif
 }  // namespace tin90
