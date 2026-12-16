@@ -4047,3 +4047,23 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **OpenDDE 522 16-bit**: `10117.5 -> 9881.9` (**`-235.6 ms`**, `tr -239.5..-286.3 ms`, **under 10 s!**, `pLDDT 94.90->94.91`)
   - **Mol-1 522 16-bit**: `8063.8 -> 7847.2` (**`-216.5 ms`**, `tr -191.2 ms`, **`1.34x`!**)
   - **OpenDDE / Mol-1 261 16-bit**: **`-57.8 ms`** / **`-39.0 ms`**!
+
+
+### Commit X66 (`neon-opt-h100`): 100% Bit-Exact `glu90Fp8CoopK` 2-WG Coop-M + `2x1` `CL2` Multicast & Round-3 `glu90F16HaccCoopK` `CL2`
+- **Changes (`ZERO C7512/C7520`, `diffs=0` 100% BIT-EXACT across 11/11 OpenDDE/Mol-1 261/522 checks, `af3/gate.py` 20/20 + 32/32 `0.0000 A` with 0 baseline edits, `LF_E8_SAT=1 --no-fp8`=0 sites)**:
+  - `af3/src/glu90.cuh`:
+    - **`glu90Fp8CoopK<OUT8, CL2>`** (`AF3_GLU8_COOP=2` default, `168 regs, 0 B spill`): 2-WG Cooperative-M (`BM=128`, shared `W1` across both WGs, removes `order[2]` serialization, `nTile`-inner L2-resident order) + **`2x1` cluster TMA multicast (`CL2`)** on `W1` (`tma3Mcast` + `mbar_arrive_remote` + end-of-kernel `barrier.cluster`).
+    - **Round-3 `glu90F16HaccCoopK<OUT_BF16, CL2>`** (`AF3_GLU16_CL2=1` default, `168 regs, 0 B spill`, `e8_sites=0`): adds `2x1` cluster TMA multicast (`CL2`) on `W1` (cutting L2 weight traffic `-33%`, `7.36 -> 4.91 GB`) + packed `f16x2` `siluMulH2`.
+- **Warm `--serve` ABBA vs X65 (`11p 5s`, idle CPU, `diffs=0` BIT-EXACT)**:
+  - **`glu90Fp8CoopK` (`COOP=2` vs `COOP=1` vs X65)**:
+    - **Mol-1 522 8-bit**: `6009.6 -> 5944.1 ms` (**`-65.5 ms`**, `tr -69.1 ms`, under 6.0 s!; `CL2` beat `COOP=1` `-43.3 ms` by `-22.2 ms`)
+    - **Mol-1 261 8-bit**: `1746.0 -> 1727.8 ms` (**`-18.2 ms`**, `tr -18.0 ms`, **`1.68x`!**)
+    - **OpenDDE 522 8-bit**: **`tr -62.1 ms`** (`CL2` beat `COOP=1` `tr -44.1 ms` by `-18.0 ms`; standalone warm verified `-118.5 ms` cold / `-39.6 ms` `tr+df+conf`)
+    - **OpenDDE 261 8-bit**: `2110.8 -> 2094.1 ms` (**`-16.6 ms`**)
+  - **`glu90F16HaccCoopK` `CL2` (`CL2=1` vs `CL2=0` vs X65)**:
+    - **Mol-1 522 16-bit**: `7806.6 -> 7757.5 ms` (**`-49.1 ms`**, `tr -48.1 ms`, pure `CL2` win vs `CL2=0` `+1.2 ms`)
+    - **Mol-1 261 16-bit**: `2259.9 -> 2249.2 ms` (**`-10.8 ms`**, `tr -9.8 ms`, **`1.35x`!**)
+    - **OpenDDE 522 16-bit**: **`tr -18.1 ms`** (`CL2=1` beat `CL2=0` `tr -9.1 ms` by `-9.0 ms`)
+    - **OpenDDE 261 16-bit**: `2785.7 -> 2780.6 ms` (**`-5.1 ms`**)
+- **Dropped (`W17-C`: `flash90K` `uint8_t` `ZERO_Y` + gated `FIXED8`)**:
+  - `diffs=0` bit-exact, but regressed `tr +36.1 ms` OpenDDE 522 8b, `+10.2 ms` Mol-1 522 8b, `+13.0 ms` OpenDDE 261 8b (`80 B` spill in gated `FIXED8` under `-O1`), AND `tr +30.1 ms` on streamed OpenDDE 783 8b (pure `uint8_t` `ZERO_Y` replacing `STG.128` with `STG.64` + 4-lane shuffle doubled store transactions); dropped and documented.
