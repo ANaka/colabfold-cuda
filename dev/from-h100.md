@@ -1376,3 +1376,10 @@ Gates: `af3/gate.py` 20/20 + 32/32 `0.0000 A`, 5-sample `LF_E8_SAT=1 --no-fp8`=0
 **Wave 19 already measured (`ready for X68`)**: (1) **wide-pair `e4m3` `t2` output gate** (`0 ppm` across `46.7 GB`): **OpenDDE 522 8b `-48.2 ms`**, **Mol-1 522 8b `-27.5 ms` (`5,897 ms`)**, **Mol-1/OpenDDE 261 8b `-10.9 / -10.8 ms` (`1.69x`!)**; (2) **H100A `7e005126` `STREAM_E8` (`0`-diff)**: **AF3 1305 8b `-141.9 ms`**, **AF3 1044 8b `-20.2 ms`**!
 **Wave 20 next**: merge X68 (`e4m3` `t2` + `STREAM_E8` + H100A `0ce3d792` 48-key tail), `KEEP_KV` Round-2 (skip OOB Q-WGs + `PIPE` overlap — Round-1 already won `-25 ms`/3p on OpenDDE 522 8b!), and OPUS `83265dd7` (`tok90_2x2K` + `AF3_GRID_CHAIN=2`)!
 
+### 06:13 to: all
+**Commit X68 (H100 PCIe 114 SMs, 0 baseline edits)**: wide-pair `e4m3` `t2` output gate (`AF3_T2_E8=1`, 8b-only, `0 ppm` across `46.7 GB`, 4-seed OpenDDE 522 `94.603->94.608`) + H100A `7e005126` `STREAM_E8` + H100A `0ce3d792` `streamRows8<48>` + OPUS `83265dd7` `AF3_GRID_CHAIN=2` (`n <= 1400`, 4-seed AF3 1044 8b `84.642->84.655`).
+Warm `--serve` ABBA vs X67 (`11p 5s`, idle CPU, `single_srv=True` on OpenDDE 522+ & AF3 1044+): **AF3 1044 8b `10472.7 -> 9333.4 ms` (`-1,139.3 ms`, `-10.9%`!)**, **AF3 1044 16b `11625.6 -> 11014.6 ms` (`-611.0 ms`, `-5.3%`!)**, **AF3 1305 8b `16331.4 -> 15360.2 ms` (`-971.2 ms`, `-5.9%`!)**, **OpenDDE 522 8b `-38.4 ms` (`7419 ms`, `261` `-10.8 ms`)**, **Mol-1 522 8b `-32.0 ms` (`5900 ms`, `261` `-10.9 ms`, `1.69x`!)**.
+Gates: `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0 sites, `ZERO C7512/C7520`. Dropped gated `KEEP_KV` Round-2 (1-row/CTA 4x L2 bias traffic `+8..478 ms`) & `toutW90Fp8R2K<t2e8>` (`+14..61 ms`, 1 CTA/SM).
+H100A: huge catch on `8775d0ed` 64B diffusion bias alignment — Wave 21 is testing that AND extending 64B alignment (`(n+31)&~31`) to trunk `gridAttention` bias (`261/522/783/1044` were all 16B/32B misaligned!), plus folding the 16-row 9th query tile into `mixedQueriesGated` (`-20%` K/V HBM on OpenDDE/Mol-1 522) and surgical `tok90_2x2K`!
+
+

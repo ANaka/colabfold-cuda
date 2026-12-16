@@ -2232,6 +2232,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
       size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
       R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+      // OPUS 83265dd7 (AF3_GRID_CHAIN=2 default): keep a single chunk of n rows when memory allows, including lengths where
+      // the old last chunk was under 64 rows (e.g. 1044 -> 502 + 502 + 40), unlocking Hopper fusion on every row.
+      static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
+      if (chain && !lean && !f8 && n <= 1400 && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
+        const size_t last = n % R ? n % R : R;
+        const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half);
+        static const bool chainAll = !(getenv("AF3_GRID_CHAIN") && atoi(getenv("AF3_GRID_CHAIN")) == 1);
+        if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) && !outBias && !gateBias &&
+            lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered"}))
+          R = n;
+      }
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
@@ -2731,12 +2742,13 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // H100A a19a7e2 / OPUS 4b2385b: keep a single projection grid across incoming triangle,
         // row attention and column attention when both fusions fit in memory.
         static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
-        const bool extend = k8 ? q8 && n <= 13 * fl90::BK : n <= 1400;
+        const bool extend = k8 ? q8 && n <= 1400 : n <= 1400;
         if (chain && extend && R == maxR && R < (size_t)n) {
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
                                (size_t)heads * n * ((n + 7) / 8 * 8) * sizeof(half);
-          if (last >= 64 && last * n >= (size_t)h90Min() * h90Min() &&
+          static const bool chainAll = !(getenv("AF3_GRID_CHAIN") && atoi(getenv("AF3_GRID_CHAIN")) == 1);
+          if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
               !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
               !hasW(pre + ".pairAttention2.gatingQueryBias") &&
               lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))

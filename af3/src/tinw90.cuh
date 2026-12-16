@@ -1507,7 +1507,7 @@ __device__ __forceinline__ void chunk16s8(float (&acc)[8], uint64_t da, uint64_t
 }
 
 
-template <int C>
+template <int C, bool T2_E8 = false>
 __device__ __forceinline__ void store8_256(const Params& p, const float* acc, float inv, float m0, float m1,
                                            long long row0, int t, int wg, uint16_t* sOa) {
   using namespace tr90;
@@ -1553,15 +1553,28 @@ __device__ __forceinline__ void store8_256(const Params& p, const float* acc, fl
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       if (c0 + j * 32 < C) {
-        uint4 va, vb;
+        if constexpr (T2_E8) {
+          const uint32_t e0 = e8x2(acc[16 * j + 0] * inv, acc[16 * j + 1] * inv)
+                            | (e8x2(acc[16 * j + 4] * inv, acc[16 * j + 5] * inv) << 16);
+          const uint32_t e1 = e8x2(acc[16 * j + 8] * inv, acc[16 * j + 9] * inv)
+                            | (e8x2(acc[16 * j + 12] * inv, acc[16 * j + 13] * inv) << 16);
+          const uint32_t f0 = e8x2(acc[16 * j + 2] * inv, acc[16 * j + 3] * inv)
+                            | (e8x2(acc[16 * j + 6] * inv, acc[16 * j + 7] * inv) << 16);
+          const uint32_t f1 = e8x2(acc[16 * j + 10] * inv, acc[16 * j + 11] * inv)
+                            | (e8x2(acc[16 * j + 14] * inv, acc[16 * j + 15] * inv) << 16);
+          if (qa < p.pp) { *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.t2) + ra * C + c0 + j * 32) = make_uint2(e0, e1); }
+          if (qb < p.pp) { *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.t2) + rb * C + c0 + j * 32) = make_uint2(f0, f1); }
+        } else {
+          uint4 va, vb;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const int u = 16 * j + 4 * i;
-          reinterpret_cast<half2*>(&va)[i] = __floats2half2_rn(acc[u] * inv, acc[u+1] * inv);
-          reinterpret_cast<half2*>(&vb)[i] = __floats2half2_rn(acc[u+2] * inv, acc[u+3] * inv);
+          for (int i = 0; i < 4; ++i) {
+            const int u = 16 * j + 4 * i;
+            reinterpret_cast<half2*>(&va)[i] = __floats2half2_rn(acc[u] * inv, acc[u+1] * inv);
+            reinterpret_cast<half2*>(&vb)[i] = __floats2half2_rn(acc[u+2] * inv, acc[u+3] * inv);
+          }
+          if (qa < p.pp) { *reinterpret_cast<uint4*>(p.t2 + ra * C + c0 + j * 32) = va; }
+          if (qb < p.pp) { *reinterpret_cast<uint4*>(p.t2 + rb * C + c0 + j * 32) = vb; }
         }
-        if (qa < p.pp) { *reinterpret_cast<uint4*>(p.t2 + ra * C + c0 + j * 32) = va; }
-        if (qb < p.pp) { *reinterpret_cast<uint4*>(p.t2 + rb * C + c0 + j * 32) = vb; }
       }
     }
   }
@@ -1578,7 +1591,7 @@ template <int C> struct Lay8_256 {
   static_assert(SMEM <= 232448, "tinw90Fp8K256 shared memory");
 };
 
-template <int C>
+template <int C, bool T2_E8 = false>
 __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
@@ -1732,9 +1745,9 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ 
 
       if (row0 < p.pp) {
         const int t0 = 2 * pt;
-        store8_256<C>(p, acc, inv, m0, m1, row0, t0, wg, sOa);
+        store8_256<C, T2_E8>(p, acc, inv, m0, m1, row0, t0, wg, sOa);
         if (t0 + 1 < NT) {
-          store8_256<C>(p, acc + 64, inv, m0, m1, row0, t0 + 1, wg, sOa);
+          store8_256<C, T2_E8>(p, acc + 64, inv, m0, m1, row0, t0 + 1, wg, sOa);
         }
       }
     }
@@ -1746,7 +1759,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ 
 //   1. Inter-WG ping-pong (order[2]): wg0 runs WGMMA while wg1 runs 2x store8_256 + next-it fused LN (hiding epilogue & LN!).
 //   2. Odd trailing tile (C=320 NT=13, C=384 NT=15) uses m64n128k32 + 16 KB TMA load instead of wasting 128 dead OOB columns.
 //   3. Removes redundant barSync(1+wg) before wEmpty arrive (wgmma.wait_group.sync.aligned already syncs all 128 WG threads).
-template <int C>
+template <int C, bool T2_E8 = false>
 __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
@@ -1912,7 +1925,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
           if (wt == 0) barArrive(order + (1 - wg));
           ++ordStep;
           if (row0 < p.pp) {
-            store8_256<C>(p, acc64, inv, m0, m1, row0, 2 * pt, wg, sOa);
+            store8_256<C, T2_E8>(p, acc64, inv, m0, m1, row0, 2 * pt, wg, sOa);
           }
           continue;
         }
@@ -1944,8 +1957,8 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
 
       if (row0 < p.pp) {
         const int t0 = 2 * pt;
-        store8_256<C>(p, acc, inv, m0, m1, row0, t0, wg, sOa);
-        store8_256<C>(p, acc + 64, inv, m0, m1, row0, t0 + 1, wg, sOa);
+        store8_256<C, T2_E8>(p, acc, inv, m0, m1, row0, t0, wg, sOa);
+        store8_256<C, T2_E8>(p, acc + 64, inv, m0, m1, row0, t0 + 1, wg, sOa);
       }
     }
   }
@@ -2001,16 +2014,31 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
     if constexpr (C == 320 || C == 384 || C == 448) {
       using L2 = Lay8_256<C>;
       static const bool usePP = !(getenv("AF3_TINW8_PP") && !atoi(getenv("AF3_TINW8_PP")));
+      const bool t2E8 = toutw90::willUseFp8T2E8() && (n >= h90TriMin()) && ((np % 8) == 0);
+      toutw90::WIDE_T2_E8_PTR = t2E8 ? static_cast<const void*>(t2) : nullptr;
       const int rt128 = (int)((rowTiles + 1) / 2);
       if (usePP) {
-        static LF_TLS bool attr256PP = false;
-        if (!attr256PP) { smemAttrNamed((tinw90Fp8K256PP<C>), (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP"); attr256PP = true; }
-        tinw90Fp8K256PP<C><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, STREAM>>>(p);
+        if (t2E8) {
+          static LF_TLS bool attr256PPE8 = false;
+          if (!attr256PPE8) { smemAttrNamed((tinw90Fp8K256PP<C, true>), (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP<t2e8>"); attr256PPE8 = true; }
+          tinw90Fp8K256PP<C, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, STREAM>>>(p);
+        } else {
+          static LF_TLS bool attr256PP = false;
+          if (!attr256PP) { smemAttrNamed((tinw90Fp8K256PP<C, false>), (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP"); attr256PP = true; }
+          tinw90Fp8K256PP<C, false><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, STREAM>>>(p);
+        }
       } else {
-        static LF_TLS bool attr256 = false;
-        if (!attr256) { smemAttrNamed((tinw90Fp8K256<C>), (size_t)L2::SMEM, "tinw90::tinw90Fp8K256"); attr256 = true; }
-        tinw90Fp8K256<C><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, STREAM>>>(p);
+        if (t2E8) {
+          static LF_TLS bool attr256E8 = false;
+          if (!attr256E8) { smemAttrNamed((tinw90Fp8K256<C, true>), (size_t)L2::SMEM, "tinw90::tinw90Fp8K256<t2e8>"); attr256E8 = true; }
+          tinw90Fp8K256<C, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, STREAM>>>(p);
+        } else {
+          static LF_TLS bool attr256 = false;
+          if (!attr256) { smemAttrNamed((tinw90Fp8K256<C, false>), (size_t)L2::SMEM, "tinw90::tinw90Fp8K256"); attr256 = true; }
+          tinw90Fp8K256<C, false><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, STREAM>>>(p);
+        }
       }
+      if (t2E8) { e8Sat("trunk: wide triangle output gate", reinterpret_cast<const __nv_fp8_e4m3*>(t2), pp * C); }
       return true;
     }
   }

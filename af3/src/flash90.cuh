@@ -331,11 +331,13 @@ struct RBLay {
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * SLOTS + 2 * QSLOTS + 2) * 8;
+  // H100A 7e005126: streamed E4M3 grids use a full 128-thread producer warpgroup and overlap PV across 16-key groups.
+  static constexpr bool STREAM_E8 = K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5;
   // H100A 31bcd0bd: stream all four rows with a single 4-row Q box and a single 4-row K/V 4D box + 128-thread producer WG.
   static constexpr bool STREAM_HALF = NO_GATE && !RB && !KEEP_KV;
   static_assert(!STREAM_HALF || (R == 4 && TQ == 1 && NST == 4));
-  // H100A ddd922a + OPUS 8d6a55f4 + H100A 31bcd0bd: 4-stage mixed grids, 3-stage 16-bit gated MG, and STREAM_HALF.
-  static constexpr bool PIPE = STREAM_HALF || (MIXED && RB && ((NST == 4 && LAST < BK && (K8 || LAST == 16)) || (MG && !K8 && NST == 3 && LAST == 16)));
+  // H100A ddd922a + OPUS 8d6a55f4 + H100A 31bcd0bd + 7e005126: 4-stage mixed grids, 3-stage 16-bit gated MG, STREAM_HALF, and STREAM_E8.
+  static constexpr bool PIPE = STREAM_E8 || STREAM_HALF || (MIXED && RB && ((NST == 4 && LAST < BK && (K8 || LAST == 16)) || (MG && !K8 && NST == 3 && LAST == 16)));
   // (five consumer groups, R=4 D=64, or PIPE: the loads a whole warpgroup, so setmaxnreg moves registers to the consumers)
   static constexpr int THREADS = R * 128 + ((R == 5 || (R == 4 && D == 64) || PIPE) ? 128 : 32);
 };
@@ -352,7 +354,7 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PEAKS = false, int EXP_FMA = 0>
-__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (NO_GATE && !RB && !KEEP_KV) || (MIXED && RB && ((NST == 4 && TAIL_K < BK && (K8 || TAIL_K == 16)) || (!K8 && !NO_GATE && NST == 3 && TAIL_K == 16)))) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5) || (NO_GATE && !RB && !KEEP_KV) || (MIXED && RB && ((NST == 4 && TAIL_K < BK && (K8 || TAIL_K == 16)) || (!K8 && !NO_GATE && NST == 3 && TAIL_K == 16)))) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   static_assert(!CL2 || (MIXED && RB), "flash90 CL2 requires MIXED RB");
@@ -1014,7 +1016,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     // running max, accumulation order, and producer/consumer phase for every live key.
     static_assert(!SHORT_K || D == 16 || D == 32 || D == 64, "short keys need 16-, 32-, or 64-wide heads");
     static_assert(TAIL_K == 16 || D == 32 || D == 64, "32/48-key tails need D=32 or D=64");
-    constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
+    constexpr bool overlap = L::PIPE && !shortQuery && (SHORT_K || L::STREAM_E8);
     // H100A cc41d5f9: resident bias already passed bBar, so defer K/V barWait until after bias ldmatrix and PV drain.
     constexpr bool lateWait = RB && (MIXED || LONG_BIAS);
     auto attend = [&](int t, auto width, bool lastStreamTile = false) {
@@ -1043,8 +1045,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           }
         }
         if constexpr (!PRE_MASK) {
-          // H100A 7d9c4b8d: streamRows peels even a 64-wide last product; only trailing groups can hold padding (33..64 FP8, 49..64 half).
-          constexpr int firstMask = (stream32 && !SHORT_K) ? (K8 ? 4 : 6) : 0;
+          // H100A 7d9c4b8d + 0ce3d792: streamed E4M3 rounds the last tile up to 16 keys so only the last two 8-key groups can hold padding.
+          constexpr int firstMask = L::STREAM_E8 ? (N / 8 - 2) : ((stream32 && !SHORT_K) ? (K8 ? 4 : 6) : 0);
           if (N < BK || (!SHORT_K && (stream32 ? lastStreamTile : t == tiles - 1))) {                 // keys past n: -inf
 #pragma unroll
             for (int nb = firstMask; nb < N / 8; ++nb) {
@@ -1070,12 +1072,16 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           : (compactKV && N == 16)
               ? (K8 ? __shfl_sync(~0u, su(smem) + (uint32_t)(tailOff + wr * L::V_B_T), 0) : (kS + L::K_B_T))
               : fixed ? (v0Fixed + (uint32_t)s * (2u * KV_ROW)) : (kS + K_B);
-      // H100A ddd922a: overlap PV with next tile's bias ldmatrix & mask; drain PV and retire prev K/V before QK.
+      // H100A ddd922a + 7e005126: overlap PV with next tile's bias ldmatrix & mask; drain PV and retire prev K/V before QK.
       if constexpr (overlap) {
         if (t > 0) {
           wgWait0();
           fenceF(o); fenceF(l);
-          if (lane == 0) barArrive(empty + (fixed ? ((t - 1) & 3) : (s ? s - 1 : CNST - 1)));
+          if (lane == 0) {
+            const int prevS = panel ? ((t - 1) < panel ? ((t - 1) & 3) : ((t - 1) - panel + 4))
+                            : (fixed ? ((t - 1) & 3) : (s ? s - 1 : CNST - 1));
+            barArrive(empty + prevS);
+          }
         }
       }
       if constexpr (lateWait) barWait(full + s, fullPh & 1u);
@@ -1225,6 +1231,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       }
       wgCommit();
       if constexpr (!overlap || N < BK) {
+        wgWait0();
+        fenceF(o); fenceF(l);
+        if (lane == 0) barArrive(empty + s);
+      } else if (lastStreamTile) {
         wgWait0();
         fenceF(o); fenceF(l);
         if (lane == 0) barArrive(empty + s);
@@ -1465,7 +1475,7 @@ inline void streamRows8(const Params& p, int sms) {
   using OT = std::conditional_t<GATED, uint8_t, half>;
   using Layout = RBLay<4, stages, 32, true, false, true, false, GATED, cap, 0, false, false, false, false, (int)sizeof(OT)>;
   static_assert(Layout::BYTES <= 232448, "flash90 streamRows8 smem");
-  constexpr bool usePeaks = (!GATED && LAST == 32);
+  constexpr bool usePeaks = (!GATED && (LAST == 32 || LAST == 48));
   auto kernel = flash90K<4, stages, OT, 1, 32, true, false, true, false, false, GATED, LAST < BK, cap, false, 0, LAST, false, false, false, false, false, usePeaks, 0>;
   static LF_TLS bool ready = false;
   if (!ready) {
@@ -1887,6 +1897,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 constexpr int full = decltype(prefix)::value;
                 if (last <= 16) streamRows8<false, 16, full>(p, sms);
                 else if (last <= 32) streamRows8<false, 32, full>(p, sms);
+                else if (last <= 48) streamRows8<false, 48, full>(p, sms);
                 else streamRows8<false, BK, full>(p, sms);
               };
               if (qt1 == 17 || qt1 == 18) stream8(std::integral_constant<int, 16>{});

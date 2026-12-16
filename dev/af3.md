@@ -4080,3 +4080,19 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **AF3 522 8-bit**: `2046.6 -> 2042.7 ms` (**`-3.9 ms`**, `tr -0.8 df -2.9`, `pLDDT 92.94->92.94`).
   - **AF3 261 8-bit**: `655.0 -> 655.0 ms` (`df -3.0 tr +3.0`, `pLDDT 95.55->95.55`, `2.08x`).
 
+### Commit X68 (`neon-opt-h100`): wide-pair `e4m3` `t2` output gate + H100A `STREAM_E8` & `streamRows8<48>` + OPUS `AF3_GRID_CHAIN=2`
+- **Changes (`ZERO C7512/C7520`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `0` baseline edits, 5-sample `LF_E8_SAT=1 --no-fp8`=0 sites)**:
+  - `af3/src/tinw90.cuh` + `af3/src/toutw90.cuh`: Wide-pair `e4m3` `t2` output-gate logits (`AF3_T2_E8=1` default, 8-bit ONLY — zero effect on `--no-fp8`): `tinw90Fp8K256PP<C, true>` writes `t2` in `e4m3` (`x1`, `uint2` STG.64, `168 regs, 0 B spill`), `toutW90Fp8K<C, true>` reads `t2` via `UINT8` `{64, 64, 1}` TMA (`4096 B` vs `8192 B`, `95 regs, 0 B spill`). `LF_E8_SAT=1`: **`0 ppm` clipping across `46.7 GB`** (`0 / 25.5 GB` OpenDDE 522, `0 / 21.3 GB` Mol-1 522). 4-seed mean pLDDT: OpenDDE 522 `94.603 -> 94.608 (+0.005)`, Mol-1 522 `88.970 -> 88.887 (-0.083)`.
+  - `af3/src/flash90.cuh`: H100A `7e005126` (`STREAM_E8` 128-thr producer WG + overlapped 16-key PV pipeline with `panel` `slot(t-1)` release, `96 regs, 0 B spill`, bit-exact) + H100A `0ce3d792` (`streamRows8<false, 48, full>` 48-key tail + `firstMask`, bit-exact).
+  - `af3/src/pairtrack.cuh`: OPUS `83265dd7` `AF3_GRID_CHAIN=2` in both `gridAttention` and `pairUpdates` (`n <= 1400`), eliminating short tail chunks (e.g. `1044 -> 502+502+40`) and unlocking full `toutGin90` + `goutgGin90` Hopper fusion across `783 / 1044 / 1305` in both 8-bit and 16-bit (4-seed AF3 1044 8b mean pLDDT `84.642 -> 84.655 (+0.013)`).
+  - **Dropped Wave-20 experiments**:
+    1. **Gated `D=32` `KEEP_KV` (`W19-A` Round-1 & `W20-A` Round-2 with OOB Q-WG/bias skip + `PIPE` 128-thr + 16-key PV)**: Round-1 won `-25 ms`/3p on OpenDDE 522 8b (`diffs=0`), but Round-2 hit `+7.9/+9.4 ms` 8b and `+307..+478 ms` 16b vs `mixedQueriesGated` because 1-row-per-CTA streams `4x` more L2 bias traffic (`3.38 GB`) and barrier waits than 4-row-per-CTA resident-bias `mixedQueriesGated`.
+    2. **`toutW90Fp8R2K<C, T2_E8>` (`v2=2`)**: cut regs to `178..245` (`0 B` spill even at `C=512`), but 1-CTA/SM occupancy regressed `+14..+61 ms` vs 2-CTA/SM `toutW90Fp8K<C, true>` (`95 regs`).
+- **Warm `--serve` ABBA vs X67 (`11p 5s`, idle CPU, `single_srv=True` on OpenDDE 522+ & AF3 1044+)**:
+  - **AF3 1044 8-bit**: `10472.7 -> 9333.4 ms` (**`-1,139.3 ms`**, `-10.9%`, `tr -1095.4 ms`!).
+  - **AF3 1044 16-bit**: `11625.6 -> 11014.6 ms` (**`-611.0 ms`**, `-5.3%`, `tr -589.5 ms`!).
+  - **AF3 1305 8-bit**: `16331.4 -> 15360.2 ms` (**`-971.2 ms`**, `-5.9%`, `tr -941.1 ms`!).
+  - **OpenDDE 522 8-bit**: `7457.4 -> 7419.0 ms` (**`-38.4 ms`**, `tr -39.1 ms`; `-48.2 ms` isolated vs X66), **OpenDDE 261 8-bit**: **`-10.8 ms`**.
+  - **Mol-1 522 8-bit**: `5932.8 -> 5900.8 ms` (**`-32.0 ms`**, `tr -29.8 ms`), **Mol-1 261 8-bit**: **`-10.9 ms` (`1.69x`!)**.
+
+

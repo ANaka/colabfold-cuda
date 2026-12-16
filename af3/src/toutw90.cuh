@@ -14,6 +14,20 @@
 
 namespace toutw90 {
 
+inline LF_TLS const void* WIDE_T2_E8_PTR = nullptr;
+
+inline bool willUseFp8T2E8() {
+  static const bool t2E8 = !(getenv("AF3_T2_E8") && !atoi(getenv("AF3_T2_E8")));
+  static const int mode = [] {
+    if (!hopperKernels()) return 0;
+    if (const char* e = getenv("AF3_TOUTW90")) return atoi(e);
+    return fp8TriHopper() ? 1 : 2;
+  }();
+  static const int v2Env = getenv("AF3_TOUTW90_V2") ? atoi(getenv("AF3_TOUTW90_V2")) : -1;
+  const int v2 = (v2Env >= 0) ? v2Env : 0;
+  return t2E8 && mode == 1 && v2 == 0;
+}
+
 struct Params {
   CUtensorMap mprod;   // bf16 [C][Lp][Lp], box {64, 1, 64}, 128B swizzle
   CUtensorMap mt2;     // f16  [Lp][Lp][C], box {64, 64, 1}, 128B swizzle
@@ -1513,7 +1527,7 @@ toutW90Fp8V2K(const __grid_constant__ Params p) {
 // =========================================================================
 // FP8 e4m3 wide-pair triangle output (CTA_SM=2, 112 KB SMEM at C=512, 104 KB at C=384)
 // =========================================================================
-template <int C>
+template <int C, bool T2_E8 = false>
 __global__ void __launch_bounds__(128, 2)
 toutW90Fp8K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1654,9 +1668,9 @@ toutW90Fp8K(const __grid_constant__ Params p) {
     const bool fullBlk = (nb * 128 + 64 < C);
     if (tid == 0) {
       if (nb > 0) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
-      mbar_expect(bTP, fullBlk ? 32768u : 16384u);
+      mbar_expect(bTP, fullBlk ? (T2_E8 ? 24576u : 32768u) : (T2_E8 ? 12288u : 16384u));
       tma_load_3d(sT2,        &p.mt2, bTP, nb * 128,      myJ0, myI);
-      if (fullBlk) { tma_load_3d(sT2 + 8192, &p.mt2, bTP, nb * 128 + 64, myJ0, myI); }
+      if (fullBlk) { tma_load_3d(sT2 + (T2_E8 ? 4096 : 8192), &p.mt2, bTP, nb * 128 + 64, myJ0, myI); }
       tma_load_3d(sP,         &p.mp,  bTP, nb * 128,      myJ0, myI);
       if (fullBlk) { tma_load_3d(sP + 8192,  &p.mp,  bTP, nb * 128 + 64, myJ0, myI); }
     }
@@ -1699,8 +1713,20 @@ toutW90Fp8K(const __grid_constant__ Params p) {
     for (int c8 = 0; c8 < 16; ++c8) {
       if (!fullBlk && c8 >= 8) break;
       const uint32_t off = (uint32_t)(c8 >> 3) * 8192u + swz128(rl, (uint32_t)((c8 & 7) * 16)) + 4u * q;
-      const float2 ga = __half22float2(*reinterpret_cast<const __half2*>(sT2 + off));
-      const float2 gb = __half22float2(*reinterpret_cast<const __half2*>(sT2 + off + 1024));
+      float2 ga, gb;
+      if constexpr (T2_E8) {
+        const uint32_t toff = (uint32_t)(c8 >> 3) * 4096u + rl * 64u + (uint32_t)((c8 & 7) * 8) + 2u * q;
+        const uint16_t ea = *reinterpret_cast<const uint16_t*>(sT2 + toff);
+        const uint16_t eb = *reinterpret_cast<const uint16_t*>(sT2 + toff + 512u);
+        uint32_t ha, hb;
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(ha) : "h"(ea));
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hb) : "h"(eb));
+        ga = __half22float2(*reinterpret_cast<const __half2*>(&ha));
+        gb = __half22float2(*reinterpret_cast<const __half2*>(&hb));
+      } else {
+        ga = __half22float2(*reinterpret_cast<const __half2*>(sT2 + off));
+        gb = __half22float2(*reinterpret_cast<const __half2*>(sT2 + off + 1024));
+      }
       uint32_t* r0 = reinterpret_cast<uint32_t*>(sP + off);
       uint32_t* r1 = r0 + 8 * 128 / 4;
       const uint32_t x0 = *r0, x1 = *r1;
@@ -1935,10 +1961,17 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
                        { (uint64_t)L, (uint64_t)L, (uint64_t)C },
                        { (uint64_t)Lp * 2, plane * 2 },
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mt2   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2,
-                       { (uint64_t)C, (uint64_t)Lp, (uint64_t)Lp },
-                       { (uint64_t)C * 2, (uint64_t)Lp * C * 2 },
-                       { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  const bool t2E8 = (WIDE_T2_E8_PTR == t2);
+  WIDE_T2_E8_PTR = nullptr;
+  p.mt2   = t2E8
+      ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, t2,
+                   { (uint64_t)C, (uint64_t)Lp, (uint64_t)Lp },
+                   { (uint64_t)C, (uint64_t)Lp * C },
+                   { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE)
+      : tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2,
+                   { (uint64_t)C, (uint64_t)Lp, (uint64_t)Lp },
+                   { (uint64_t)C * 2, (uint64_t)Lp * C * 2 },
+                   { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mp    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair,
                        { (uint64_t)C, (uint64_t)L, (uint64_t)L },
                        { (uint64_t)C * 2, (uint64_t)L * C * 2 },
@@ -2052,9 +2085,15 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
   constexpr int phaseA = (C / 64) * 8192 + 16384 + 2 * C * 4;
   constexpr int phaseC = ((C + 127) / 128) * 8192 + 3 * 16384 + 32768;
   constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed((toutW90Fp8K<C>), (size_t)sm, "toutw90::toutW90Fp8K"); attr = true; }
-  toutW90Fp8K<C><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
+  if (t2E8) {
+    static LF_TLS bool attrE8 = false;
+    if (!attrE8) { smemAttrNamed((toutW90Fp8K<C, true>), (size_t)sm, "toutw90::toutW90Fp8K<t2e8>"); attrE8 = true; }
+    toutW90Fp8K<C, true><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
+  } else {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed((toutW90Fp8K<C, false>), (size_t)sm, "toutw90::toutW90Fp8K"); attr = true; }
+    toutW90Fp8K<C, false><<<(unsigned)p.tiles, 128, sm, STREAM>>>(p);
+  }
   return true;
 }
 
