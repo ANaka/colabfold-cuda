@@ -2179,7 +2179,7 @@ inline LF_TLS GridJoinState GRID_JOIN;
 
 inline int gridBiasStride(int n) {
   static const int on = getenv("AF3_GRID_BIAS64") ? atoi(getenv("AF3_GRID_BIAS64")) : 1;
-  return (on && hopperKernels() && n > 832 && n <= 1400) ? ((n + 31) / 32 * 32) : ((n + 7) / 8 * 8);
+  return (on && hopperKernels() && n > 832) ? ((n + 31) / 32 * 32) : ((n + 7) / 8 * 8);
 }
 
 template <class T>
@@ -2241,7 +2241,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // OPUS 83265dd7 (AF3_GRID_CHAIN=2 default): keep a single chunk of n rows when memory allows, including lengths where
       // the old last chunk was under 64 rows (e.g. 1044 -> 502 + 502 + 40), unlocking Hopper fusion on every row.
       static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
-      if (chain && !lean && !f8 && n <= 1400 && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
+      static const int chainMax = getenv("AF3_GRID_CHAIN_MAX") ? atoi(getenv("AF3_GRID_CHAIN_MAX")) : 2048;
+      if (chain && !lean && !f8 && n <= chainMax && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
         const size_t last = n % R ? n % R : R;
         const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half);
         static const bool chainAll = !(getenv("AF3_GRID_CHAIN") && atoi(getenv("AF3_GRID_CHAIN")) == 1);
@@ -2748,7 +2749,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // H100A a19a7e2 / OPUS 4b2385b: keep a single projection grid across incoming triangle,
         // row attention and column attention when both fusions fit in memory.
         static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
-        const bool extend = k8 ? q8 && n <= 1400 : n <= 1400;
+        static const int chainMax = getenv("AF3_GRID_CHAIN_MAX") ? atoi(getenv("AF3_GRID_CHAIN_MAX")) : 2048;
+        const bool extend = k8 ? (q8 && n <= chainMax) : (n <= chainMax);
         if (chain && extend && R == maxR && R < (size_t)n) {
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +

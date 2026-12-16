@@ -675,7 +675,28 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                          sms >= 114 && heads == 4 && rows == (size_t)n && GATE_OUT.in);
   const bool slice8 = canSlice && GATE_OUT.k8 && GATE_OUT.q8;
   const bool slice16 = canSlice && !GATE_OUT.k8;
-  const size_t autoPer = (slice8 && n >= 960 && n <= 1200) ? (size_t)256
+  bool will4x3Rh = false;
+  if ((slice8 || slice16) && n >= 961 && n <= 1400 && !PV_HACC_OFF && !PV_HACC_HOLD) {
+    static const int fl4x3EnvA = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
+    static const char* pvHaccEnvA = getenv("AF3_FL_PV_HACC");
+    if (slice16) {
+      static const bool s16_4x2A = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
+      static const char* s16EfA = getenv("AF3_FL_S16_EF");
+      static const int s16RhA = getenv("AF3_FL_S16_RH") ? atoi(getenv("AF3_FL_S16_RH")) : -1;
+      const int m16 = pvHaccEnvA ? atoi(pvHaccEnvA) : (s16EfA ? 0 : 2);
+      const bool u4x3 = s16_4x2A && fl4x3EnvA != 0 && (fl4x3EnvA > 0 || n >= 1025) && (m16 == 1 || m16 == 2);
+      will4x3Rh = u4x3 && (s16RhA > 0 || (s16RhA < 0 && (sms >= 132 || n <= 1280)));
+    } else {
+      static const bool s8_4x2A = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
+      static const char* s8EfA = getenv("AF3_FL_S8_EF");
+      static const int s8RhA = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;
+      const int m8 = pvHaccEnvA ? atoi(pvHaccEnvA) : (s8EfA ? 0 : 2);
+      const bool u4x3 = s8_4x2A && fl4x3EnvA != 0 && (m8 == 1 || m8 == 2);
+      will4x3Rh = u4x3 && (s8RhA < 0 || s8RhA != 0);
+    }
+  }
+  const size_t autoPer = will4x3Rh ? ((size_t)1 << 20)
+                       : (slice8 && n >= 960 && n <= 1200) ? (size_t)256
                        : ((slice8 || slice16) && n > 1200 && n <= 1400) ? (size_t)360
                        : ((size_t)1 << 20);
   const size_t per = perEnv > 0 ? (size_t)perEnv : (perEnv == 0 ? ((size_t)1 << 20) : autoPer);
@@ -768,7 +789,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           else tenTiles<false, 48>(p, sms);
           continue;
         }
-        if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= (s600_4x2 ? 577 : 641) && n <= 1400) {
+        if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= (s600_4x2 ? 577 : 641)) {
           const int last = (n - 1) % BK + 1;
           static const bool lbOn = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
           if (lbOn && n >= 769 && n <= 832) {
@@ -801,7 +822,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           static const int s16NstEnv = getenv("AF3_FL_S16_NST") ? atoi(getenv("AF3_FL_S16_NST")) : 0;
           const bool use4x2 = (s16_4x2Env != 0) && qt1 >= 4;
           const bool useQq = !use4x2 && (s16QqEnv != 0) && qt1 >= 16 && ((qt1 & 1) == 0);
-          const bool rowHeads = (s16RhEnv >= 0) ? (s16RhEnv != 0) : (n <= 1280);
+          static const char* s16EfEnv4 = getenv("AF3_FL_S16_EF");
+          static const char* pvHaccEnv16 = getenv("AF3_FL_PV_HACC");
+          static const int pvHaccMode16 = pvHaccEnv16 ? atoi(pvHaccEnv16) : (s16EfEnv4 ? 0 : 2);
+          static const int fl4x3Env = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
+          static const bool long4x3On = !(getenv("AF3_FL_LONG_4X3") && !atoi(getenv("AF3_FL_LONG_4X3")));
+          const bool want4x3_16 = use4x2 && ((fl4x3Env > 0) || (fl4x3Env < 0 && (qt1 >= 17 && (n <= 1400 || long4x3On))));
+          const bool use4x3_16 = want4x3_16 && (pvHaccMode16 == 1 || pvHaccMode16 == 2) && !PV_HACC_OFF && !PV_HACC_HOLD;
+          const bool rowHeads = (s16RhEnv >= 0) ? (s16RhEnv != 0) : ((use4x3_16 && sms >= 132 && n <= 1400) || n <= 1280);
           const int nst = (s16NstEnv == 3 || s16NstEnv == 4) ? s16NstEnv : (useQq ? 4 : 3);
           const CUtensorMapL2promotion l2p = l2pEnum(s16L2Env >= 0 ? s16L2Env : (rowHeads ? 3 : 1));
           const CUtensorMapL2promotion qL2pS16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (rowHeads ? 3 : 0));
@@ -813,9 +841,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                           dims, strides, {32, 64, rr4},
                           use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
           if (use4x2) {
-            const bool allowHacc = !PV_HACC_OFF && !PV_HACC_HOLD && n <= 2047;
-            if (allowHacc) { p.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
-            launchStreamRows16_4x2TU(p, sms, last, rowHeads, sOddSolo && ((qt1 & 1) != 0), allowHacc, STREAM, usePdl3);
+            if (use4x3_16) {
+              p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+              const int m4x3 = (fl4x3Env > 0) ? fl4x3Env : pvHaccMode16;
+              const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
+              const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
+              p.items = qtp3 * rg4 * heads;
+              const int pShift = (n > 1400) ? 3 : 0;
+              launchStreamRows16_4x3TU(p, sms, last, rowHeads, m4x3, pShift, STREAM, usePdl3);
+            } else {
+              const bool allowHacc = !PV_HACC_OFF && !PV_HACC_HOLD && n <= 2047;
+              if (allowHacc) { p.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
+              launchStreamRows16_4x2TU(p, sms, last, rowHeads, sOddSolo && ((qt1 & 1) != 0), allowHacc, STREAM, usePdl3);
+            }
           }
           else launchStreamRows16TU(p, sms, last, useQq, rowHeads, nst, STREAM, usePdl3);
 #else
@@ -898,9 +936,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             static const int  s8RhEnv   = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;
             static const int  s8L2pEnv  = getenv("AF3_FL_S8_4X2_L2P") ? atoi(getenv("AF3_FL_S8_4X2_L2P")) : -1;
             if (s8_4x2Env && sms >= 114 && heads == 4 &&
-                ((n >= 769 && n <= 1400) || (s600_4x2 && n >= 577 && n <= 640)) && qt1 >= 4) {
+                ((n >= 769) || (s600_4x2 && n >= 577 && n <= 640)) && qt1 >= 4) {
               const int last = (n - 1) % BK + 1;
-              const bool useRh8 = (s8RhEnv >= 0) ? (s8RhEnv != 0) : (n <= 1280);
+              static const char* s8EfEnv4 = getenv("AF3_FL_S8_EF");
+              static const char* pvHaccEnv8 = getenv("AF3_FL_PV_HACC");
+              static const int pvHaccMode8 = pvHaccEnv8 ? atoi(pvHaccEnv8) : (s8EfEnv4 ? 0 : 2);
+              static const int fl4x3Env8 = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
+              static const bool long4x3On8 = !(getenv("AF3_FL_LONG_4X3") && !atoi(getenv("AF3_FL_LONG_4X3")));
+              const bool want4x3_8 = (fl4x3Env8 > 0) || (fl4x3Env8 < 0 && n >= 961 && (n <= 1400 || long4x3On8));
+              const bool use4x3_8 = want4x3_8 && (pvHaccMode8 == 1 || pvHaccMode8 == 2) && !PV_HACC_OFF && !PV_HACC_HOLD;
+              const bool useRh8 = (s8RhEnv >= 0) ? (s8RhEnv != 0) : ((use4x3_8 && n <= 1400) || n <= 1280);
               const auto kvL2 = l2pEnum(s8L2pEnv >= 0 ? s8L2pEnv : (useRh8 ? 3 : 1));
               const auto qL2  = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (useRh8 ? 3 : 0));
               const auto bL2  = l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv : (n > 1024 ? 0 : 3));
@@ -909,10 +954,20 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.mq  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims,  strides,  { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, kvL2);
               p.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
-              p.items = qtp * rg4 * heads;
-              const bool allowHacc = !PV_HACC_OFF && !PV_HACC_HOLD && n <= 2047;
-              if (allowHacc) { p.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
-              launchStreamRows8_4x2TU(p, sms, last, useRh8, sOddSolo && ((qt1 & 1) != 0), allowHacc, STREAM, usePdl3);
+              if (use4x3_8) {
+                p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+                const int m4x3 = (fl4x3Env8 > 0) ? fl4x3Env8 : pvHaccMode8;
+                const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
+                const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
+                p.items = qtp3 * rg4 * heads;
+                const int pShift = (n > 1400) ? 3 : 0;
+                launchStreamRows8_4x3TU(p, sms, last, useRh8, m4x3, pShift, STREAM, usePdl3);
+              } else {
+                p.items = qtp * rg4 * heads;
+                const bool allowHacc = !PV_HACC_OFF && !PV_HACC_HOLD && n <= 2047;
+                if (allowHacc) { p.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
+                launchStreamRows8_4x2TU(p, sms, last, useRh8, sOddSolo && ((qt1 & 1) != 0), allowHacc, STREAM, usePdl3);
+              }
               continue;
             }
 #endif
