@@ -872,3 +872,20 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - Passing float variables as `"f"` inputs to `asm volatile("griddepcontrol.wait;" :: "f"(x) : "memory")` without referencing `%0` in the PTX body still allowed `ptxas` to sink all `MUFU.TANH` past `ACQBULK` (`0x300`) and delay `PREEXIT` (`0x530`). Even `asm volatile("ld.global.nc.v4.u32 ...")` landed right after `ACQBULK` (though well ahead of tile setup/wait at `0x1c50`). Always verify pre-`ACQBULK` placement in `cuobjdump -sass`.
 - **7. Always Test New FP16-Accumulation Paths on Real-MSA Multi-Chain Targets AND Cold Fold 1:**
   - `AF3_PRE_G_HACC=1` (`CUBLAS_COMPUTE_16F` on `preGLtGemm`) looked clean on `261` (`0.0044 A`, `-1.15 ms` warm), but real-MSA `5caj_522` exposed `+0.10 A` per-chain drift (`0.185 -> 0.289 A`, `max 0.61 A`) AND a `+93 ms` cold fold-1 cuBLASLt setup penalty, leading to clean pruning.
+
+
+### Commit 83 Insights — Multi-Sample Shared-Bias Attention, 128-CTA Short-Length SM Fill, and Long-Length `flash90` Register Discipline
+- **1. Multi-Sample `2x2` + `1x4` Shared-Bias Attention (`tok90_2x2K`, `tok90.cuh`):**
+  - In diffusion token attention with `5` samples (`rows == 5, heads == 16`), all 5 samples share the same `[L, L]` per-head pair bias (`62.7 MB` at `L=1400`), while each sample has its own `K, V` (`16 x 64 x L`).
+  - A naive `4x1` (`4 samples x 1 query tile`) layout saves `0%` total HBM bytes because losing `2x` K/V reuse across query tiles cancels the `4x` bias sharing.
+  - Pairing samples `(0,1)` and `(2,3)` in **`2 samples x 2 query tiles`** (4 consumer WGs sharing 2 bias stages and 2 K/V stages -> `-28.6%` total bytes) and handling sample `4` in **`1 sample x 4 query tiles`** (`-21.4%` bytes) in one head-outer launch (`544` threads -> `120` regs/thr, `225 KiB` SMEM with `QG/Ys` reuse and `fence.proxy.async.shared::cta; __syncwarp();` before `qEmpty`) delivered `-25 / -10 / -32 / -88 / -81 ms` across `600..1400` byte-identically (`REG:96 STACK:0`).
+  - Does NOT help at `L=400` (`+27 ms` vs `tok90R2SingleK`), where `n <= 576` is already cache-friendly; gate strictly to `n >= 577`.
+- **2. Fill 128/132 SMs at Short Lengths (`L=200`, `M=1008`) Instead of Using 261-Sized Tiles:**
+  - `L=200` diffusion was SM-fill/latency-bound: `QKVG` (`BM=128, BN=256` -> `8x9=72` CTAs = 55% SM fill) and `OUT/DOWN` (`BM=64, BN=128` -> `16x6=96` CTAs = 73% SM fill) left 27–45% of H100 SMs idle on every one of 4,800 calls!
+  - Adding `f16Tile192ZeroYK` (`BM=128, BN=192`, `8x16=128` CTAs = 97% SM fill, `REG:126 STACK:0`) and `f16ZeroY1WgN96K` (`BM=64, BN=96`, `16x8=128` CTAs = 97% SM fill, `REG:74 STACK:0`), plus lowering the `upSwiglu` 99-tile gate from `(sms*3)/4` to `(sms*2)/3`, cut `L=200` diffusion by **`-32.1 ms`** (`282.4 -> 250.3 ms`, `-11.4%` diffusion / `-7.4%` total!).
+  - Same principle at `L=600` (`M=3008`): 1-wave 3-WG `f16ZeroY192x96K` (`BM=192, BN=96`, `16x8=128` CTAs = exact 1 wave, `REG:74 STACK:0`) cut `-12 ms`, while multi-wave lengths (`800..1400`) lost `+17..+42 ms` vs cuBLASLt -> strictly gate non-persistent ZeroY tiles to `<= smCount()`.
+- **3. Separate `LONG_BIAS` from `stream32` `t==0` Peeling in `flash90K`:**
+  - Peeling `t==0` + last tile in `streamRows16` with `PEAKS=1` + 16-key `doKk` saved `-90 / -196 / -515 ms` trunk at `1000 / 1200 / 1400`, but peeling `t==0` on `LONG_BIAS` (`BT=13`, `L=800`) inflated registers (`89 -> 96`) and triggered `C7511` HGMMA serialization. Keeping `LONG_BIAS` out of the `t==0` peel restored `89 regs, 0 stack, 10 HGMMA in 4 groups` and won `-24.4 ms` trunk at `L=800`.
+  - Also keep `BIG_PROD` (128-thread producer `setmaxnreg 32/112`) strictly decoupled from `PIPE` (which changes consumer loop structure), and guard `stream32` explicitly with `(NO_GATE || (K8 && Q8 && !GATED))` + `LAST_W = SHORT_K ? TAIL_K : BK` + `tiles == 1` so generic D32 fallback never truncates keys `>16`.
+- **4. `AF3_EXP_FMA=2` (`EF2`) Only Helps SFU-Bound Short Lengths, NOT Long `flash90`:**
+  - Offloading 25% of `ex2` to `HFMA2` hurt every long length (`800..1400`) because `streamRows16` is HGMMA + barrier-latency bound (~60% of step time), not SFU-bound.

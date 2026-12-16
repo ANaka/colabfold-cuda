@@ -2181,21 +2181,25 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (grows) {
         bool qDone = false;
         if constexpr (std::is_same_v<T, half>) {
-          if (!tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {
-            dgemm90::runF16Qkv(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows);
-            qDone = true;
-          }
-        }
-        if constexpr (std::is_same_v<T, half>) {
           static const int qkv256 = getenv("AF3_QKV_256") ? atoi(getenv("AF3_QKV_256")) : 1;
           static const int qkvWs522 = getenv("AF3_DG_WS522") ? atoi(getenv("AF3_DG_WS522")) : 1;
+          static const bool qkv200 = !(getenv("AF3_QKV256_200") && !atoi(getenv("AF3_QKV256_200")));
           if (!qDone && !getenv("AF3_QKV_HAND") && qkv256 && hopperKernels() && dgemm90::useBm128() &&
+              (dgemm90::stageMask() & 4) &&
               C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
-              grows > 1024 && grows <= 1408) {
+              grows >= (qkv200 ? 960u : 1025u) && grows <= 1408) {
             const bool p32 = dgemm90::perm32On();
             const half* wkm = p32 ? dgemm90::kMajorPerm32(Wh(wq), C, 4 * Wd) : ptc::kMajor(Wh(wq), C, 4 * Wd);
-            dgemm90::launchF16Tile256<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32);
+            static const bool qkv192 = !(getenv("AF3_QKV192") && !atoi(getenv("AF3_QKV192")));
+            if (p32 && qkv192 && grows <= 1024)
+              dgemm90::launchF16Tile192<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            else
+              dgemm90::launchF16Tile256<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32);
             qDone = qkvEarly = true;
+          }
+          if (!qDone && !tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {
+            dgemm90::runF16Qkv(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows);
+            qDone = true;
           }
           if (!qDone && qkvWs522 && hopperKernels() && dgemm90::useBm128() &&
               C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&

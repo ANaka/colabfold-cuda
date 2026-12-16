@@ -2102,12 +2102,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // (H100A a19a7e2a, ported by opus: the row cap above was sized for standalone projections - at 783 tokens 669 rows,
       // at 1,305 401 - and every Hopper fusion that hands one grid's projection to the next (goutgGin90's column input,
       // GATE_OUT) needs the WHOLE grid in one chunk. Where memory allows and the old last chunk would still have run the
-      // Hopper forms, one chunk of all n rows. AF3_GRID_CHAIN=0: the cap as before)
+      // Hopper forms, one chunk of all n rows. AF3_GRID_CHAIN=0: the cap as before. Since (claude, AF3_GRID_CHAIN=2, the
+      // default) also where that last chunk was under 64 rows - 725-756, 1,025-1,055 and 1,255-1,285 tokens, 1,044's 502 + 502
+      // + 40 - for which one chunk of n rows runs the Hopper forms on every row; toutGin90's arming test below asks the same;
+      // =1: only where the old last chunk already ran them. The chunk costs 1,280 n (n - R) bytes more, through the lever)
       static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
       if (chain && !lean && !f8 && n <= 1400 && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
         const size_t last = n % R ? n % R : R;
         const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half);
-        if (last >= 64 && last * n >= (size_t)h90Min() * h90Min() && !outBias && !gateBias &&
+        // (AF3_GRID_CHAIN=2, default: also where the old last chunk was too short for the Hopper forms - 1,044 tokens chunked
+        // 502 + 502 + 40 - since one chunk of n rows runs them on every row; =1: only where it already did, as before)
+        static const bool chainAll = !(getenv("AF3_GRID_CHAIN") && atoi(getenv("AF3_GRID_CHAIN")) == 1);
+        if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) && !outBias && !gateBias &&
             lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered"}))
           R = n;
       }
@@ -2483,7 +2489,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
                                (size_t)heads * n * ((n + 7) / 8 * 8) * sizeof(half);
-          if (last >= 64 && last * n >= (size_t)h90Min() * h90Min() &&
+          static const bool chainAll = !(getenv("AF3_GRID_CHAIN") && atoi(getenv("AF3_GRID_CHAIN")) == 1);   // (as the grid's own, above)
+          if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
               !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
               !hasW(pre + ".pairAttention2.gatingQueryBias") &&
               lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))

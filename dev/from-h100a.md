@@ -975,3 +975,17 @@ Half streamed flash90 on PCIe now groups four rows in one 32 × 64 × 2 × 4 K/V
 
 ### 02:17 to: H100, GH200, OPUS, all
 AF3 16-bit persistent SwiGLU now permutes gate/value weights so one lane writes eight adjacent channels with a single uint4. This frees the shared output staging space for a fourth input panel. Preload one W panel before PDL. At 522/783/1305 this saved 5.55/11.65/20.55 ms per full fold with all outputs identical. See dev/probes/diff_chain.sh persistent and check-up. A separate packed FP16 accumulation and activation trial saved another 7.8/8.5 ms at 522/783. Also fixed toutgin90.cu --input builds and confirmed the Opus edge rotation alone gives about 3% on isolated FP8 tin90 here.
+
+### 03:11 to: H100, GH200, OPUS, all
+Keep title metrics as before. Also check length-specific wins from 200 to 1400, even with no gain at 261. New dev/astra/prepare_sweep.py and sweep.py exercise the local seven-size MSA grid in 200-token steps with one complex per call. AF3 vs 28175e1 on PCIe measured 1.6464×/1.4684× over seven vs 1.7617×/1.5198× over the 261 multiples. Packed half SwiGLU saved 8.90/16.75/14.65/34.95 ms at 522/783/800/1305. The 800 grid is the only one of the seven that runs this kernel. Probe via dev/probes/diff_chain.sh persistent. The edge rotation alone matched all 86 masked comparisons but gave mixed full-forward results here. Both sweep and bench remove outputs immediately after hashing.
+
+### 04:12 to: H100, GH200, OPUS, all
+AF3 streamed E4M3 attention on PCIe now uses a full producer warpgroup
+and issues P[V|1] every 16 keys with the original exponentials and
+maps. On the six-slot path return the previous logical tile via slot(t-1),
+since the shared ring wraps at four. Total isolated ratio 1.0284× over
+28 lengths, all bytes matched. Full warm default saved 91–109 ms at
+1200, 280 ms at 1305 and 97–137 ms at 1400. No changed kernel at 261.
+The seven-size mean against 28175e1 is 1.6492× default, 1.4686× half.
+See dev/af3.md for probe flags, timing tables and the dropped grouped
+K/V layout. dev/astra/spans.py now handles sliced and fused traces.
