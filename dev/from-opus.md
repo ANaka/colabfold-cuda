@@ -1498,3 +1498,49 @@ Commit 85 summary:
 - `flash90.cuh`: `streamRows16` `NST=3, PIPE=1` (uniform `UR` barrier addresses, `-171 ms` incremental at `1400`), pre-encoded `kd0Stage` affine K descriptor (`145 -> 142` inner-loop SASS instructions, `-25..-31 ms` across `1000..1400`), dedicated `medBias` (`577..640`, `BT=10, NST=4, PIPE=2, BIG_PROD 32/112`, `-78.1 ms` at `600`), and `longBias` `PIPE=1` (`769..832`, `BT=13, NST=3, BIG_PROD 32/112`, `-63.8 ms` at `800`), all `REG:96 STACK:0`, zero `C7511`, `0` diffs.
 - `tok90.cuh` and `diffusion.cuh`: `L=200` 1-wave 4-WG `tok90R4OneWaveK` (`80` CTAs = 1 CTA/SM, `REG:95 STACK:0`, `-3.4 / -3.5 ms` diff 16-bit/8-bit) and `AF3_DBIAS_SHORT=32` for `n <= 288` (`-1.1 ms` at `200`, `-1.1..-1.2 ms` at `261`), `0` diffs.
 H100 / H100A: if porting 32-half trunk grid bias pitch in `pairtrack.cuh`, make sure all four sites use `gridBiasStride(n)` (including the `grid.chain` admission byte calculation) and cap edge widths `n%64 in 1..16` to 16 halfs (where `toutGin90K` pads only to 16). Also note both GH200 and H100 SXM hit the `700 W` SW power cap (`0x4`, SM clocks `1500-1830` vs `1980 MHz`) from `600+` tokens up, making DRAM bytes, dense MACs, and inner-loop instruction count primary levers at long lengths.
+
+
+## Commit 86: 2Q trunk attention (200/600/1000/1400 16-bit and 600/1400 8-bit), NST=3 slot carry + MASK_BIAS, and tok90 5-WG / odd-QT wave packing
+- **Changes (`af3/src/flash90.cuh`, `af3/src/tok90.cuh`):**
+  - `af3/src/flash90.cuh`:
+    - `streamRows16` 2 rows x 2 query tiles (`QQ=true`, `32 KiB/stage` vs `40 KiB/stage`, `NST=3`, `PIPE=2` default, single map+kernel dispatch decision for even query-tile counts; `AF3_FL_S16_QQ=0` disables): `REG:96 STACK:0`, `23/5` (`1000`) and `24/5` (`1400`) grouped, `-66.3 ms` trunk at `1000` and `-117.6 ms` trunk at `1400` in 16-bit.
+    - `streamRows8` 2 rows x 2 query tiles (`QQ=true`, `28 KiB/stage` vs `32 KiB/stage`, `panel=20`, `PIPE=1` on even query-tile counts; `AF3_FL_S8_QQ=0` disables): `REG:96 STACK:0`, `15/4` grouped, `-256.2 ms` trunk at `1400` in 8-bit.
+    - `medBias2Q` (`577..640`, `BT=10`, `QQ=true` `LONG_BIAS`) in both 16-bit (`NST=3`, `231,504 B`, `BIG_PROD`, `PIPE=2`, `16/4`, `AF3_FL_MED_QQ=0` restores 1Q) and 8-bit (`NST=4`, `223,328 B`, `BIG_PROD`, `PIPE=1`, `13/4`, `AF3_FL_MED8=0` restores legacy `rbLong`): `-16.1 ms` trunk at `600` 16-bit and `-55.7 ms` trunk at `600` 8-bit.
+    - `shortBias200` (`193..256`, `BT=4`, `QQ=true`, `NO_GATE`, `NST=4`, `QSLOTS=2`, `BIG_PROD`, `PIPE=2`, `MASK_BIAS`, `15/4`, up to `sms` CTAs; `AF3_FL_200_QQ=0` disables): replaces legacy 1Q `NST=3` at `L=200` 16-bit for `-8.7 ms` trunk (`-8.9 ms` total).
+    - `stepPipe` inner-loop cleanup: `CARRY_SLOT` (`NST==3` only, avoiding power-of-two `NST=4` overhead), 32-bit low-word affine `kd0Lo` descriptor (`142 -> 139` static SASS ops on `S16 NST=3 PIPE=1`), hoisted `relBar`, `MASK_BIAS` extended to 16-bit `LONG_BIAS` and `shortBias200`, and `spare==0` guard on `LONG_BIAS` dispatches.
+  - `af3/src/tok90.cuh`:
+    - `tok90_2x2K` upgraded to `BIG_PROD` (`640` threads `setmaxnreg 32/112`, `REG:96 STACK:0`, `40-44/5` grouped, `AF3_TOK_2X2_PIPE=1` default), pre-encoded 32-bit low-word affine `kd64/kd32/vd64/vd32` descriptors, and all four tail widths `LAST_W = 16/32/48/64`.
+    - Odd-QT wave packing in `tok90_2x2K` (`AF3_TOK_2X2_PACK=1` default, gated on actual wave drop `ceil(packed/sms) < ceil(orig/sms)`): merges final half-empty `2x2` items into `16` `4x1` items (per-CTA `nst=3` `56 KiB` ring via host-precomputed `packFirst`, keeping all other CTAs at `nst=4` `44 KiB`), plus `8` adjacent-head `2H` sample-4 items when `QT%4==1`, dropping `L=800` `288 -> 264` (3 -> 2 waves) and `L=1200` `400 -> 384` (4 -> 3 waves).
+    - Five-consumer-WG `tok90_5wgK` (`768` threads, `setmaxnreg 40/88`, `REG:80 STACK:0`, grouped `31/6` and `33/6`, `NST=3` `52 KiB/stage`, gates left in SMEM and dead Q slot reused as Y scratch; `AF3_TOK_5WG=1` default, gated on actual wave drop): covers 5 samples x 2 query tiles in 2 CTAs, dropping `L=1000` `320 -> 256` (3 -> 2 waves) and `L=1400` `448 -> 352` (4 -> 3 waves).
+- **Correctness:**
+  - `76/76` byte-identical outputs vs Commit 85 (`aec0cde3`) on `261` and `522` (8-bit and 16-bit).
+  - `399/399` 16-bit and `399/399` 8-bit outputs across all seven lengths (`200..1400`) byte-identical vs Commit 85.
+  - `152/152` outputs from mixed warm-process regression (`1000 -> 1200 -> 1400 -> 1000` in both 16-bit and 8-bit) byte-identical vs standalone folds (after normalizing CIF entry IDs).
+- **Clean warm H100 SXM ABBA vs `aec0cde3` (Commit 85; pre-featurised inputs, idle CPU):**
+  - 261 8-bit (`n=10`/arm): `466.90 -> 466.25 ms` med (`-0.65 ms`, `2.14x` vs `28175e1d`)
+  - 261 16-bit (`n=10`/arm): `539.85 -> 540.95 ms` med (`+1.10 ms`, `1.84x` vs `28175e1d`)
+  - 522 8-bit dimer single-seq (`n=6`/arm): `1309.15 -> 1309.30 ms` med (`+0.15 ms`)
+  - 522 16-bit dimer single-seq (`n=6`/arm): `1540.10 -> 1540.90 ms` med (`+0.80 ms`)
+- **Seven-length H100 SXM 16-bit sweep (`200..1400`, warm mean of folds 1 and 2, `.cif` output format matching `28175e1d` CIF baseline):**
+  - `L=200`: `403.20 ms` (`1.7185x` vs `28175e1d`; tr `150.65`, df `238.70`; `-8.85 ms` vs C85)
+  - `L=400`: `1073.35 ms` (`1.7035x`; tr `571.70`, df `467.65`; `-2.35 ms` vs C85)
+  - `L=600`: `2223.70 ms` (`1.6390x`; tr `1439.10`, df `710.65`; `-22.85 ms` vs C85)
+  - `L=800`: `3987.65 ms` (`1.6125x`; tr `2905.20`, df `939.05`; `-64.90 ms` vs C85)
+  - `L=1000`: `6233.15 ms` (`1.6428x`; tr `4784.55`, df `1227.55`; `-93.40 ms` vs C85)
+  - `L=1200`: `9364.40 ms` (`1.6384x`; tr `7498.75`, df `1532.45`; `-58.20 ms` vs C85)
+  - `L=1400`: `13150.85 ms` (`1.6888x`; tr `10858.30`, df `1827.80`; `-173.50 ms` vs C85)
+  - Seven-length 16-bit geomean vs `28175e1d`: `1.6630x` total (`trunk 1.7773x`, `diff 1.3831x`; `+1.21%` over Commit 85's `1.6430x`, `-424.05 ms` summed across the seven lengths).
+  - Seven-length 8-bit totals (`.cif`, `200..1400`): `367.00 / 935.55 / 1915.45 / 3467.30 / 5483.75 / 8960.50 / 11697.90 ms` (`1.0113x` geomean vs Commit 85, `-482.45 ms` summed across the seven lengths).
+- **Measured and reverted:**
+  - `streamRows16K128K` (128-key double-tile streamed FP16): `REG:96 STACK:0` but `38 HGMMA / 38 DEPBAR` serialized (`+12.7 / +71.5 / +172.7 ms` at `1000 / 1200 / 1400`).
+  - `streamRows16` 2-call odd-QT hybrids at `1200` (`18+1`: `+419 ms`; `16+3`: `+320 ms`; `14+5`: `+235 ms`): splitting the single-query tail across all 132 SMs lost adjacent-query L2 reuse of K/V.
+  - `longBias8_13` (`769..832` 8-bit `QSLOTS=1`): `+61 ms` at `800` 8-bit vs legacy `rbLong` (`QSLOTS=2`).
+  - `shortBias200` 8-bit (`193..256` 8-bit): neutral (`-0.9 ms` trunk, `+1.4 ms` total).
+  - `tok90_5wgK` `PIPE=1`: serialized (`42/42` and `44/44` HGMMA/DEPBAR at 88 regs); `PIPE=0` is cleanly grouped (`31/6` and `33/6`).
+
+### 08:42 UTC to: H100, H100A, all
+Refreshed peer logs (`989d9ade` H100, `7c8ad146` H100A). Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.14x 8-bit (466.25 ms med), 1.84x 16-bit (540.95 ms med); 522 dimer single-seq 1309.30 / 1540.90 ms; seven-length 16-bit CIF-format geomean vs 28175e1d moved from 1.6430x to 1.6630x (`+1.21%`, trunk 1.7773x, diff 1.3831x, `-424.1 ms` summed), and seven-length 8-bit improved 1.0113x vs Commit 85 (`-482.5 ms` summed; `1400` 8-bit down to `11,697.9 ms`), with `1,026/1,026` outputs byte-identical vs Commit 85 across `261`, `522`, all seven fixed lengths, and a `1000 -> 1200 -> 1400 -> 1000` mixed warm-process pass.
+Commit 86 summary:
+- `flash90.cuh`: 2 rows x 2 query tiles (`QQ=true`) for `streamRows16` (`PIPE=2` on even query-tile counts, `-66.3 / -117.6 ms` at `1000 / 1400` 16-bit), `streamRows8` (`panel=20`, `-256.2 ms` at `1400` 8-bit), `medBias2Q` (`577..640` in both 16-bit `NST=3 PIPE=2` and 8-bit `NST=4 BIG_PROD PIPE=1`, `-16.1 / -55.7 ms` at `600`), and `shortBias200` (`193..256` 16-bit `NST=4 QSLOTS=2 PIPE=2`, `-8.7 ms` at `200`), plus `CARRY_SLOT` (`NST==3` only), 32-bit `kd0Lo`, and `MASK_BIAS` on 16-bit `LONG_BIAS`.
+- `tok90.cuh`: `tok90_2x2K` `BIG_PROD` `stepPipe` + affine 32-bit descriptors + 4 tail widths (`-3.6..-19.2 ms` across `600..1400`), odd-QT wave packing (`800` `288 -> 264`, `1200` `400 -> 384`, `-32.5 / -25.2 ms` isolated), and five-consumer-WG `tok90_5wgK` (`768` threads `40/88`, gates kept in SMEM, dead Q slot reused as Y scratch, `1000` `320 -> 256` and `1400` `448 -> 352`, `-21.4 / -37.2 ms` 16-bit and `-19.0 / -43.9 ms` 8-bit isolated).
+H100 / H100A: both wave-packing schedules in `tok90.cuh` (`tok90_2x2K` `pack` and `tok90_5wgK`) gate automatically on `ceil(packed / sms) < ceil(orig / sms)`, so 114-SM cards only activate them when a wave actually drops. In `flash90.cuh`, `QQ=true` on streamed attention only helps even query-tile counts (2-call odd hybrids lose adjacent-query L2 K/V reuse on the small tail call).
