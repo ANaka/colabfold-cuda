@@ -52,6 +52,7 @@ struct Params {
   // The three-warpgroup folded forms only; null: none)
   const uint4* lnhW = nullptr; float* lnhOut = nullptr; long long lnhStride = 0;
   int pdlTrig = 0;
+  int rowShift = 0;
 };
 
 #if LF_GIN90
@@ -153,10 +154,19 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   const CUtensorMap *maEdge = &p.ma, *mbEdge = &p.mb;
   int body = p.tiles;
   if constexpr (EDGE) { maEdge = &p.aEdge; mbEdge = &p.bEdge; body = p.body; }
+  auto mapBodyRow = [&](int iRaw) {
+    if constexpr (P16) {
+      if (iRaw < p.L) {
+        const int r = iRaw + p.rowShift;
+        return r >= p.L ? r - p.L : r;
+      }
+    }
+    return iRaw;
+  };
   auto issue = [&](int k) {
     const int t = first + k * stride, s = wg * NST + (k % NST);
     const bool tail = EDGE && t >= body;
-    const int i = tail ? 4 * (t - body) : t / p.tilesRow;
+    const int i = tail ? 4 * (t - body) : mapBodyRow(t / p.tilesRow);
     const int j0 = tail ? p.tilesRow * 64 : (t % p.tilesRow) * 64;
     const uint32_t st = su(smem) + s * STG;
     barExpect(full + s, STG);
@@ -187,7 +197,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   auto step = [&](int k, auto tailTag) {
     constexpr bool tail = decltype(tailTag)::value;
     const int t = first + k * stride, s = wg * NST + (k % NST);
-    const int i = tail ? 4 * (t - body) : t / p.tilesRow;
+    const int i = tail ? 4 * (t - body) : mapBodyRow(t / p.tilesRow);
     const int j0 = tail ? p.tilesRow * 64 : (t % p.tilesRow) * 64;
     const uint32_t st = su(smem) + s * STG;
     uint8_t* stp = smem + s * STG;
@@ -994,6 +1004,8 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   p.pk = pk;
   static const int trig = getenv("AF3_TIN_TRIG") ? atoi(getenv("AF3_TIN_TRIG")) : 0;
   p.pdlTrig = trig;
+  static const int shiftEnv = getenv("AF3_TIN_SHIFT") ? atoi(getenv("AF3_TIN_SHIFT")) : -1;
+  p.rowShift = (shiftEnv >= 0) ? (L > 0 ? shiftEnv % L : 0) : ((L >= 257 && L <= 272) ? 64 : 0);
   if (tin3) {
     constexpr int SM3 = Lay<false, 2, false, 3>::SMEM;
     static const bool tinEdge16 = !(getenv("AF3_TIN16_EDGE") && !atoi(getenv("AF3_TIN16_EDGE")));

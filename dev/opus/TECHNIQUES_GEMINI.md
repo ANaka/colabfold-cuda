@@ -795,3 +795,21 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   3. **Respect the 80-Register Ceiling (`launch_bounds(384, 2)`) on `tok90R3OneWaveK`:** Pipelining `PV(t) + QK(t+1)` stayed at `REG:79..80 STACK:0`, but `ptxas` was forced to reuse accumulator registers across `PV` and next `QK`, serializing all `27 HGMMA` into `27 DEPBAR` (`+5..+7 ms`).
   4. **Do Not Throttle Stage-0 TMA Behind a Split Prologue (`AF3_ST0`):** Fable's phase clocks confirmed stage-0 wait is already `167-187 ns` while later stages wait `1,176-2,007 ns` (L2/HBM traffic bound); splitting `X` stage-0 ahead of stages `1..ST-1` regressed `+1..+9 ms` across all 4 diffusion GEMMs.
   5. **SXM `132`-SM Cluster Packing Limits:** `cl=(3, 1, 1)` fits only `39` active clusters (spills `42`-cluster `21x6` grids to wave 2), whereas `cl=(1, 1, 2)` fits `66` pairs (`132` CTAs = 1 exact wave).
+
+---
+
+### Commit 79 (Byte-Exact `tc16::contractRK` Swizzled 6-Stage Ring and `tin90K` `P16` Cyclic Row Shift)
+- **`tc16::contractRK` Swizzled `stmatrix.x4` Staging + 6-Stage `a` Ring (`af3/src/tc8_90.cuh`, `REG:128 STACK:0`, `0` diff lines):**
+  - Isolated rotated SXM ABBA (`n=12`/arm): `-1.65 ms` med / `-1.93 ms` mean trunk on `261 16b` (`241.60 -> 239.95 ms`, min `235.20 ms`).
+- **`tin90K` `P16` Cyclic `+64` Body-Row Shift (`af3/src/tin90.cuh`, `REG:150 STACK:0`, `AF3_TIN_SHIFT=0` fallback, `0` diff lines):**
+  - Exploits the `74 MB` (`pair 17.4 + a 18.9 + b 18.9 + prod 18.9 MB`) vs `50 MB` L2 triangle cycle on `261 16b`: shifting `P16` body rows by `+64` mod `L` (preserving edge tiles at the end, gated to `257 <= L <= 272`) writes rows `0..63` last so `contractRK` finds row-block 0 hot in L2 (`-0.90 ms` med incremental on top of `tc16`, `-2.55 ms` med / `-2.47 ms` mean combined trunk -> `239.05 ms` med, `550.70 ms` total = `1.81x` 16-bit!).
+- **Clean 4-Mode Idle-CPU SXM Warm ABBA vs Commit 78 (`6bae7e9b`, `76/76` byte-exact files):**
+  - `261 8b` (`n=12`/arm): `468.60 -> 470.25 ms` (`+1.65 ms` med / `-0.07 ms` mean, min `465.80 ms`, `2.12x` vs `28175e1d`)
+  - `261 16b` (`n=12`/arm): `552.15 -> 550.70 ms` (`-1.45 ms` med / `-1.73 ms` mean, min `547.80 ms`, `1.81x` vs `28175e1d`)
+  - `522 8b` (`n=8`/arm): `1315.10 -> 1313.90 ms` (`-1.20 ms` med / `-0.98 ms` mean)
+  - `522 16b` (`n=8`/arm): `1539.55 -> 1541.05 ms` (`+1.50 ms` med / `+0.50 ms` mean, min `1528.60 ms`)
+- **New Hopper Architectural Laws & Pruned Experiments (Commit 79):**
+  1. **Match Producer Write Order to Consumer First-Read Order Across `>50 MB` L2 Cycles (Without Store Cache Hints):** Cyclic body-row shifting in `tin90K` (`P16`-only, zero extra branches/regs) won `-0.90..-1.20 ms` byte-exact, whereas Hopper TMA store `L2::evict_first` / `L2::evict_last` cache hints (`createpolicy.fractional`) added `+0.4..+3.9 ms` (and extra `BRA`/regs). Always gate row shifts to sequence lengths whose consumer reads row-block 0 immediately (`257..272`; `522` regressed `+3.05 ms` with `SHIFT=64`).
+  2. **256-Thread Split-K=2 DSMEM Push Loses to `126`-CTA `1Wg` on Short Projections (`+11.2 / +9.7 ms`):** Even with `REG:90 STACK:0`, `66/66` cluster pairs, overlapped first `barrier.cluster.arrive`, and zero-idle 256-thread `st.shared::cluster.v4.f32` push (`0.0032 A` CA RMSD), full-chip `66/66` cluster launch + two `MEMBAR.ALL.CTA + MEMBAR.ALL.GPU` cluster syncs + DSMEM exchange cost `+2.1..+2.4 us/call` vs `~1.53 us` max L2 savings.
+  3. **Do Not Delay TMA Stage Refills Behind `loadAndQK` in `tok90R3OneWaveK` (`OVL`):** Moving `refillOld` after `loadAndQK` stayed `REG:80 STACK:0` and byte-exact, but delayed stage `t+3` arrival (`+1.45 ms` on `522 16b`).
+  4. **Selective HACC Must Prove Speed on Every Arm:** `atomQkv90LnTK` (`120 -> 78` regs, `0` F2FP) and `atomFfn90LnTK` (`-40` F2FP) HACC were flat across all 4 modes and dropped.
