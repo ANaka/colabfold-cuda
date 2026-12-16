@@ -2746,14 +2746,15 @@ __device__ __forceinline__ void stLdsmT2(uint32_t& b0, uint32_t& b1, const half*
 __device__ __forceinline__ uint32_t stPack(float a, float b) {
   __half2 h = __floats2half2_rn(a, b); return *reinterpret_cast<uint32_t*>(&h);
 }
-template <int D>
-__global__ void __launch_bounds__(256) singleAttnFusedK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
+template <int D, bool WF = false, int QG = 1>     // WF: the K/V fill by cp.async; QG: 16-query groups a block sharing K/V
+__global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
     const float* __restrict__ pl, size_t plHead, const float* __restrict__ seqMask, half* __restrict__ o,
     int n, int heads, float scale, float gateBias) {
   // (a block: one head's 16 queries; its warps split the 64-key tiles, their running max, sum and P V merged at the end)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int KS = D;                          // key row stride in halves: 12 words at D = 24 - the fragment loads conflict-free
   const int Wd = heads * D, ld = 4 * Wd, h = blockIdx.y, NW = blockDim.x >> 5;
+  const int NWK = (QG == 1) ? NW : (QG == 2) ? (NW >> 1) : (NW / QG);   // QG query groups of 16 share K/V
   const int NP = (n + 63) & ~63;
   extern __shared__ __align__(16) uint8_t stSm[];
   half* Ks = reinterpret_cast<half*>(stSm);                     // [NP][KS]
@@ -2761,6 +2762,20 @@ __global__ void __launch_bounds__(256) singleAttnFusedK(const half* __restrict__
   float* Mw = reinterpret_cast<float*>(Vs + (size_t)NP * KS);   // [NW][16]
   float* Lw = Mw + NW * 16;                                     // [NW][16]
   float* Aw = Lw + NW * 16;                                     // [NW][16][D]
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  if constexpr (WF) {
+    // the block's K/V copies all in flight at once (cp.async, zero-filled past n) - the plain fill was ~17 dependent L2 round trips
+    for (int idx = threadIdx.x; idx < NP * (D / 8); idx += blockDim.x) {
+      const int j = idx / (D / 8), c = (idx % (D / 8)) * 8;
+      const int src = j < n ? 16 : 0;
+      const half* kg = qkvg + (size_t)(j < n ? j : 0) * ld + Wd + h * D + c;
+      const uint32_t ks = (uint32_t)__cvta_generic_to_shared(Ks + (size_t)j * KS + c);
+      const uint32_t vs = (uint32_t)__cvta_generic_to_shared(Vs + (size_t)j * KS + c);
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(ks), "l"(kg), "r"(src) : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(vs), "l"(kg + Wd), "r"(src) : "memory");
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+  } else {
   for (int idx = threadIdx.x; idx < NP * (D / 8); idx += blockDim.x) {
     const int j = idx / (D / 8), c = (idx % (D / 8)) * 8;
     uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
@@ -2771,8 +2786,10 @@ __global__ void __launch_bounds__(256) singleAttnFusedK(const half* __restrict__
     *reinterpret_cast<uint4*>(Ks + (size_t)j * KS + c) = kv;
     *reinterpret_cast<uint4*>(Vs + (size_t)j * KS + c) = vv;
   }
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-  const int i0 = blockIdx.x * 16, r0 = i0 + g, r1 = i0 + g + 8;
+  }
+  const int wq = (QG == 1) ? 0 : (QG == 2) ? (warp >= NWK ? 1 : 0) : (warp / NWK);
+  const int wk = (QG == 1) ? warp : (QG == 2) ? (warp >= NWK ? warp - NWK : warp) : (warp % NWK);
+  const int i0 = (QG == 1) ? (blockIdx.x * 16) : (blockIdx.x * 16 * QG + wq * 16), r0 = i0 + g, r1 = i0 + g + 8;
   auto qp = [&](int r, int c) -> uint32_t {
     if (r >= n || c >= D) return 0u;
     const float2 f = __half22float2(*reinterpret_cast<const __half2*>(qkvg + (size_t)r * ld + h * D + c));
@@ -2786,12 +2803,13 @@ __global__ void __launch_bounds__(256) singleAttnFusedK(const half* __restrict__
   }
   const float* pl0 = pl + (size_t)h * plHead + (size_t)min(r0, n - 1) * n;
   const float* pl1 = pl + (size_t)h * plHead + (size_t)min(r1, n - 1) * n;
+  if constexpr (WF) asm volatile("cp.async.wait_all;\n" ::: "memory");
   __syncthreads();
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
   float acc[D / 8][4];
 #pragma unroll
   for (int dt = 0; dt < D / 8; ++dt) acc[dt][0] = acc[dt][1] = acc[dt][2] = acc[dt][3] = 0.f;
-  for (int kt = warp * 64; kt < NP; kt += NW * 64) {
+  for (int kt = wk * 64; kt < NP; kt += NWK * 64) {
     // the pair logits and mask first: their loads in flight under Q K^T
     float bz[8][4];
 #pragma unroll
@@ -2860,13 +2878,15 @@ __global__ void __launch_bounds__(256) singleAttnFusedK(const half* __restrict__
   }
   __syncthreads();
   // the merge: a thread an output pair (row, two channels), then o rounded to f16 and gated as gateK
-  for (int idx = threadIdx.x; idx < 16 * (D / 2); idx += blockDim.x) {
-    const int rr = idx / (D / 2), c = (idx % (D / 2)) * 2, r = i0 + rr;
+  for (int idx = threadIdx.x; idx < 16 * QG * (D / 2); idx += blockDim.x) {
+    const int rq = idx / (D / 2), c = (idx % (D / 2)) * 2;
+    const int r = (QG == 1) ? (i0 + rq) : (blockIdx.x * 16 * QG + rq);
+    const int rr = (QG == 1) ? rq : (rq & 15), w0 = (QG == 1) ? 0 : (rq >> 4) * NWK;
     if (r >= n) continue;
     float M = -INFINITY;
-    for (int w = 0; w < NW; ++w) M = fmaxf(M, Mw[w * 16 + rr]);
+    for (int w = w0; w < w0 + NWK; ++w) M = fmaxf(M, Mw[w * 16 + rr]);
     float L = 0.f, a0 = 0.f, a1 = 0.f;
-    for (int w = 0; w < NW; ++w) {
+    for (int w = w0; w < w0 + NWK; ++w) {
       const float f = Mw[w * 16 + rr] == -INFINITY ? 0.f : expf(Mw[w * 16 + rr] - M);
       L += Lw[w * 16 + rr] * f; a0 += Aw[(w * 16 + rr) * D + c] * f; a1 += Aw[(w * 16 + rr) * D + c + 1] * f;
     }
@@ -2899,6 +2919,10 @@ __global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int he
 }
 // phase 3 (LNH): the logits' buffer, made by the next block's first tin90K; phase 1: only the pair logits (the one read of the pair), returned; phase 2: the rest, from `plGiven` - the whole-pair
 // form's two halves, for the trunk's second stream (pairformerBlockAt)
+// (a forked track's logits: never in a shared slot - they live across the pair updates the main stream runs beside the second
+// stream's half, which take the shared slots; a plain "st.pl" once past 32 MB in an earlier, longer job keeps its slot -
+// SHARED_SLOT - so a later short fork would share it too. "st." still releases it - scheduleSingleTrack)
+inline LF_TLS bool ST_PL_PRIVATE = false;
 template <class T>
 float* singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
                  const std::string& B, const float* extraBias = nullptr, int shardLo = -1, int phase = 0, float* plGiven = nullptr) {
@@ -3015,7 +3039,8 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   }
   static LF_TLS size_t stPlStride = 0;
   const size_t plStride = (pairs + 3) & ~size_t(3);
-  float* pl = phase == 2 ? plGiven : scratch<float>("st.pl", plStride * heads);
+  float* pl = phase == 2 ? plGiven : ST_PL_PRIVATE ? scratchNamed<float>("st.pl.fork", plStride * heads)
+                                                  : scratch<float>("st.pl", plStride * heads);
   if (phase == 3) {                    // (LNH: the logits are the next block's tin90K's - only their buffer and stride here)
     stPlStride = plStride == pairs ? 0 : plStride;
     return pl;
@@ -3076,15 +3101,30 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     static const bool stFused = !(getenv("AF3_ST_FUSED") && !atoi(getenv("AF3_ST_FUSED")));
     // (the head's keys and values whole in shared memory: 109 KB at 1024 tokens, past an SM86/89 card's 99 KB from 897 - there
     // the unfused path below)
+    // On Hopper (measured on GH200 to 1,400 tokens): to 1,408 tokens (QG 1: 148 KB), and past 720 tokens - where the track runs
+    // on the main stream, unforked (scheduleSingleTrack) - the K/V fill by cp.async and two 16-query groups a 16-warp block
+    // sharing one K/V copy (158 KB at 1,408; one 8-warp block an SM had held it at 12.5% occupancy: 213 -> 127 us a call at
+    // 1400, 88 -> 68 at 1000; each query's keys split and merged as before - same bytes). Shorter, forked: as it was (fewer
+    // blocks would halve a short grid).
+    static const bool stHop = hopperKernels();
+    static const int stFusedMax = getenv("AF3_ST_FUSED_MAX") ? atoi(getenv("AF3_ST_FUSED_MAX")) : stHop ? 1408 : 1024;
+    static const int stQGEnv = getenv("AF3_ST_QG") ? std::max(1, std::min(2, atoi(getenv("AF3_ST_QG")))) : 0;
+    const int stQGWant = stQGEnv ? stQGEnv : stHop && n > 720 ? 2 : 1;
     const int NP = (n + 63) & ~63, NW = std::min(8, NP / 64);
-    const size_t smem = (size_t)2 * NP * d * sizeof(half) + (size_t)NW * 16 * (2 + d) * sizeof(float);
-    if (stFused && d == 24 && n <= 1024 && ccMajor() >= 8 && fitsSmem(smem)) {
+    auto stSmem = [&](int qg) { return (size_t)2 * NP * d * sizeof(half) + (size_t)qg * NW * 16 * (2 + d) * sizeof(float); };
+    const int stQG = stQGWant == 2 && fitsSmem(stSmem(2)) ? 2 : 1;
+    const size_t smem = stSmem(stQG);
+    if (stFused && d == 24 && n <= stFusedMax && ccMajor() >= 8 && fitsSmem(smem)) {
       T* o = scratch<T>("st.o", (size_t)n * Wd);
-      static LF_TLS size_t granted = 0;
+      static LF_TLS size_t granted[3] = {};    // (each instantiation its own attribute)
       // (smemAttrNamed: under its lock and only ever raising - a raw attribute here could lower another --multi worker's grant)
-      if (smem > 48 * 1024 && smem > granted) { smemAttrNamed(singleAttnFusedK<24>, smem, "singleAttnFusedK<24>"); granted = smem; }
-      singleAttnFusedK<24><<<dim3((unsigned)((n + 15) / 16), (unsigned)heads), 32 * NW, smem, STREAM>>>(
-          qkvg, W(A + ".qBias"), pl, stPlStride ? stPlStride : pairs, seqMask, o, n, heads, 1.f / sqrtf((float)d), gateBias);
+      auto go = [&](auto kern, const char* name, int qg) {
+        if (smem > 48 * 1024 && smem > granted[qg]) { smemAttrNamed(kern, smem, name); granted[qg] = smem; }
+        kern<<<dim3((unsigned)((n + 16 * qg - 1) / (16 * qg)), (unsigned)heads), 32 * NW * qg, smem, STREAM>>>(
+            qkvg, W(A + ".qBias"), pl, stPlStride ? stPlStride : pairs, seqMask, o, n, heads, 1.f / sqrtf((float)d), gateBias);
+      };
+      if (stQG == 2) go(singleAttnFusedK<24, true, 2>, "singleAttnFusedK<24,true,2>", 2);
+      else go(singleAttnFusedK<24>, "singleAttnFusedK<24>", 1);
       linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
       singleTransition();
       return nullptr;
@@ -3138,30 +3178,42 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
   // makes every later graph-replayed diffusion step of the fold 83 us longer there (AlphaFold 3 at 256 tokens: 198 -> 214.5 ms),
   // while the same launches recorded into a graph do not. The eager pass makes the stream and its handle and runs unforked)
   static const bool stCaptureOnly = hopperKernels() && !(getenv("AF3_ST_EAGER") && atoi(getenv("AF3_ST_EAGER")));
-  if (ST_FORK && stCaptureOnly && !capturingNow() && !shortPair((size_t)n * n, C) && !STAGES &&
-      (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
+  // (past the 32 MB bound the logits would take a shared slot: forked there only on Hopper to the fused attention's 1,408
+  // tokens, the logits and the second stream's scratch private - with the faster fused kernel the track hides under the
+  // DRAM-bound pair updates: GH200 16-bit, 1400 -45 ms trunk, 1000 -30; it had not before, 1000 +3. AF3_ST_BIG=0|1 forces)
+  static const int stBigEnv = getenv("AF3_ST_BIG") ? atoi(getenv("AF3_ST_BIG")) : -1;
+  const bool stSmall = (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN;
+  const bool big = !stSmall && std::is_same_v<T, half> && (stBigEnv >= 0 ? stBigEnv != 0 : hopperKernels() && n <= 1408);
+  struct PrivateTrack {      // (every fork: the logits and the second stream's scratch private - ST_PL_PRIVATE; restored after)
+    bool plWas, scrWas;
+    PrivateTrack() : plWas(ST_PL_PRIVATE), scrWas(SCRATCH_PRIVATE) { ST_PL_PRIVATE = true; }
+    void side(bool s) const { SCRATCH_PRIVATE = s ? true : scrWas; }
+    ~PrivateTrack() { ST_PL_PRIVATE = plWas; SCRATCH_PRIVATE = scrWas; }
+  };
+  if (ST_FORK && stCaptureOnly && !capturingNow() && !shortPair((size_t)n * n, C) && !STAGES && (stSmall || big)) {
+    PrivateTrack pt;
     // (the eager pass: the same two halves on the main stream, the second under the second stream's scratch names - a capture
     // can neither make a stream nor grow a buffer, so both exist before one starts)
     sideStream();
     if (std::is_same_v<T, half> && lnhTinWanted(C, extraBias, B))   // (LNH: its folded weight, made here - a capture cannot)
       tin90::lnhPacked(Wh(B + ".singlePairLogitsProjection"), W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"));
     float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1);
-    SCRATCH_NS = "@side";
+    SCRATCH_NS = "@side"; pt.side(true);
     singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
-    SCRATCH_NS = nullptr;
+    SCRATCH_NS = nullptr; pt.side(false);
     return;
   }
-  if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES &&
-      (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
+  if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES && (stSmall || big)) {
     if (tin90::LNH.want) { fprintf(stderr, "LNH: a block's pair logits were armed and not taken\n"); lfExit(1); }
     singleTrackJoin();                       // (the block before's track still reads the logits this one writes)
     auto forkRest = [=](float* pl) {
       CK(cudaEventRecord(stEvent(0), STREAM));
       {
         Side side(stEvent(0), stEvent(1));
-        SCRATCH_NS = "@side";
+        PrivateTrack pt;
+        SCRATCH_NS = "@side"; pt.side(true);
         singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
-        SCRATCH_NS = nullptr;
+        SCRATCH_NS = nullptr; pt.side(false);
         side.join(false);
       }
       ST_PENDING = true;
@@ -3172,18 +3224,22 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
     // trunk's end too. AF3_LNH_TIN=0: lnh90K here as before)
     if constexpr (std::is_same_v<T, half>) {
       if (lnhTinWanted(C, extraBias, B)) {
-        float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 3);
+        float* pl = [&] { PrivateTrack pt; return singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 3); }();
         const size_t pairs = (size_t)n * n;
         tin90::LNH.want = true;
         tin90::LNH.W = Wh(B + ".singlePairLogitsProjection");
         tin90::LNH.g = W(B + ".singlePairLogitsNormScale"); tin90::LNH.b = W(B + ".singlePairLogitsNormOffset");
         tin90::LNH.out = pl; tin90::LNH.stride = (pairs + 3) & ~size_t(3);
         tin90::LNH.fork = [=]() { forkRest(pl); };
-        tin90::LNH.standalone = [=]() { forkRest(singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1)); };
+        tin90::LNH.standalone = [=]() {
+          float* p = [&] { PrivateTrack pt; return singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1); }();
+          forkRest(p);
+        };
         return;
       }
     }
-    forkRest(singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1));
+    float* p = [&] { PrivateTrack pt; return singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1); }();
+    forkRest(p);
     return;
   }
   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");

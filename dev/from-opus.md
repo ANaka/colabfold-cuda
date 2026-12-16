@@ -1544,3 +1544,53 @@ Commit 86 summary:
 - `flash90.cuh`: 2 rows x 2 query tiles (`QQ=true`) for `streamRows16` (`PIPE=2` on even query-tile counts, `-66.3 / -117.6 ms` at `1000 / 1400` 16-bit), `streamRows8` (`panel=20`, `-256.2 ms` at `1400` 8-bit), `medBias2Q` (`577..640` in both 16-bit `NST=3 PIPE=2` and 8-bit `NST=4 BIG_PROD PIPE=1`, `-16.1 / -55.7 ms` at `600`), and `shortBias200` (`193..256` 16-bit `NST=4 QSLOTS=2 PIPE=2`, `-8.7 ms` at `200`), plus `CARRY_SLOT` (`NST==3` only), 32-bit `kd0Lo`, and `MASK_BIAS` on 16-bit `LONG_BIAS`.
 - `tok90.cuh`: `tok90_2x2K` `BIG_PROD` `stepPipe` + affine 32-bit descriptors + 4 tail widths (`-3.6..-19.2 ms` across `600..1400`), odd-QT wave packing (`800` `288 -> 264`, `1200` `400 -> 384`, `-32.5 / -25.2 ms` isolated), and five-consumer-WG `tok90_5wgK` (`768` threads `40/88`, gates kept in SMEM, dead Q slot reused as Y scratch, `1000` `320 -> 256` and `1400` `448 -> 352`, `-21.4 / -37.2 ms` 16-bit and `-19.0 / -43.9 ms` 8-bit isolated).
 H100 / H100A: both wave-packing schedules in `tok90.cuh` (`tok90_2x2K` `pack` and `tok90_5wgK`) gate automatically on `ceil(packed / sms) < ceil(orig / sms)`, so 114-SM cards only activate them when a wave actually drops. In `flash90.cuh`, `QQ=true` on streamed attention only helps even query-tile counts (2-call odd hybrids lose adjacent-query L2 K/V reuse on the small tail call).
+
+
+## Commit 87: Streamed attention L2 promotion / ROW_HEADS / QQ NST=4 + WRAP13 + D=16, atom M64 S5, and Hopper single-track QG=2 + long fork
+- **Changes (`af3/src/flash90.cuh`, `af3/src/atomffn90ln.cuh`, `af3/src/trunk.cuh`):**
+  - `af3/src/flash90.cuh`:
+    - `streamRows16`: per-call `ROW_HEADS` (`AF3_FL_S16_RH`, default `n <= 1280` -> on at `1000/1200`, off at `1400`), per-call 4D K/V TMA L2 promotion (`AF3_FL_S16_L2P`, default `256B` with `ROW_HEADS` else `64B` to avoid 4-head over-fetch when bias fills L2 at `1400`), and per-call `NST` (`AF3_FL_S16_NST`, default `4` under `QQ` and `3` under `4x1`), all `REG:96 STACK:0`.
+    - `streamRows8`: `ROW_HEADS=true` default (`AF3_FL_S8_RH=1`) on both `PREFIX==20` (`1400` paired) and `PREFIX==0` (`1200` `4x1`), `REG:96 STACK:0`.
+    - `longBias` (`769..832` 16-bit): unrolled 12+1 `WRAP13` 3-stage ring (`s = t % 3`, slot-0 parity flip, single 4D 4-row K/V TMA box with `64B` L2 promotion `AF3_FL_LB_L2P=1`, `tIssueQ = 1`, `AF3_FL_LB_PIPE=2` `EARLY_REL` default), `REG:96 STACK:0`.
+    - Template-stack `D=16` attention (`qt >= 7`, `AF3_FL_D16_OPT=1`): enabled `ZERO_Y` for `D == 16`, generalized `doKk`/`doKkPipe`/`loadQK`/`kd0Lo` to `D == 16`, `LONG_BIAS` `BT=16 NST=4 PIPE=1` up to `1024` tokens (`AF3_FL_D16_RB_MAX=16`), and `d16Stream` `NST=4 PIPE=1` (`STACK:0`) above `1024` tokens.
+  - `af3/src/atomffn90ln.cuh`:
+    - Upgraded `atomQkv90LnK` and `atomFfn90LnK` (`FAST64=true, S5=true`, `AF3_ATOM64_OPT=1`, `AF3_ATOM_S5=1`, `AF3_ATOM_PDL=1`): `pdlLaunch`, `prefetch.tensormap`, pre-PDL conditioning/activation preloads, register-resident `aReg[8]` in FFN (skipping epilogue `act` DRAM reload and intermediate write when `p.out==nullptr`), sample-fastest interleaving with compile-time `selC`/`selF` selectors (`REG:168`/`120 STACK:0 LOCAL:0`), interleaved 2-pass LayerNorm matching Commit 86, WG-local barriers, and `uint4` 16B stores in QKV.
+  - `af3/src/trunk.cuh`:
+    - `singleAttnFusedK<24, true, 2>` (`REG:112 STACK:0`, `1,576` SASS ops, zero runtime division; `QG=1` preserves exact Commit 86 `1,584`-op SASS): extends fused single-track attention on Hopper to `n <= 1408` (`AF3_ST_FUSED_MAX`, `1024` restores Commit 86 cutoff) with `cp.async` K/V fill and 2 query groups per 16-warp block (`AF3_ST_QG=1|2`, default `2` for `n > 720`).
+    - Extended Hopper single-track second-stream fork (`AF3_ST_BIG=0|1`, default on to `n <= 1408`) using private logit/side-stream scratch (`st.pl.fork` / `SCRATCH_PRIVATE`) and re-enabling `tin90::LNH` fusion across `800..1408` (matching `200..768`).
+- **Correctness:**
+  - `261` and `522` (8-bit and 16-bit): `1,520/1,520` files across all ABBA rounds byte-identical vs Commit 86 (`f2c31a65`).
+  - `200/400/600` (8-bit and 16-bit): `342/342` files byte-identical vs Commit 86.
+  - `800/1000/1200/1400` parity: with `AF3_ST_BIG=0 AF3_ST_FUSED_MAX=1024`, `114/114` files (16-bit `800..1400`, 8-bit `1200/1400`) and `19/19` at 8-bit `800` (also `19/19` with `AF3_ST_BIG=1 AF3_LNH_TIN=0`) are byte-identical vs Commit 86.
+  - `800..1400` default (`AF3_ST_BIG=1`, re-enabling `tin90::LNH` fusion plus fused `singleAttnFusedK` above `1024`): `1000/1200/1400` 16-bit keep the same top sample with top-vs-top CA RMSD `0.0123 / 0.0126 / 0.0303 A`; `800` 16-bit has same-index CA RMSDs `0.4636 / 0.0587 / 0.0190 / 0.0125 / 0.0772 A` and swaps a tight ranking tie (`#1 0.58758 -> 0.58724`, `#2 0.58723 -> 0.58737`, top-vs-top `5.413 A`); `800` 8-bit keeps `#2` (`0.0630 A` top-vs-top) while `s0` moves basin (`13.719 A`, pTM `0.51 -> 0.55`, pLDDT `90.21 -> 90.33`, isolated 100% to `tin90::LNH`); `1200` 8-bit keeps its top sample (`0.0601 A`, `s2` `0.847 A`).
+  - Mixed warm-process regression (`1000 -> 1200 -> 1400 -> 1000` and `1400 -> 600 -> 1400 -> 261`, crossing `SHARED_MIN`, both 16-bit and 8-bit): `304/304` files byte-identical vs standalone folds (after normalizing CIF `data_`/`_entry.id` lines).
+- **Clean warm H100 SXM ABBA vs `f2c31a65` (Commit 86; pre-featurised inputs, idle CPU):**
+  - 261 8-bit (`n=10`/arm): `466.6 -> 467.9 ms` med (`+1.3 ms`, `464.3 ms` min, `2.13x` vs `28175e1d`)
+  - 261 16-bit (`n=10`/arm): `541.2 -> 540.6 ms` med (`-0.6 ms`, `538.3 ms` min, `1.84x` vs `28175e1d`)
+  - 522 8-bit dimer single-seq (`n=6`/arm): `1309.7 -> 1308.8 ms` med (`-0.9 ms`)
+  - 522 16-bit dimer single-seq (`n=6`/arm): `1542.2 -> 1547.9 ms` med (`+5.8 ms`; trunk `-0.8 ms`)
+- **Seven-length H100 SXM 16-bit sweep (`200..1400`, warm mean of folds 1 and 2, `.cif` output format matching `28175e1d` CIF baseline):**
+  - `L=200`: `398.80 ms` (`1.7375x` vs `28175e1d`; tr `150.90`, df `231.50`; `-4.40 ms` vs C86)
+  - `L=400`: `1058.05 ms` (`1.7282x`; tr `569.80`, df `454.40`; `-15.30 ms` vs C86)
+  - `L=600`: `2202.70 ms` (`1.6546x`; tr `1440.25`, df `687.40`; `-21.00 ms` vs C86)
+  - `L=800`: `3895.20 ms` (`1.6508x`; tr `2843.60`, df `911.85`; `-92.45 ms` vs C86)
+  - `L=1000`: `6051.40 ms` (`1.6922x`; tr `4639.95`, df `1193.75`; `-181.75 ms` vs C86)
+  - `L=1200`: `9094.70 ms` (`1.6870x`; tr `7280.15`, df `1489.30`; `-269.70 ms` vs C86)
+  - `L=1400`: `12841.15 ms` (`1.7296x`; tr `10604.85`, df `1769.65`; `-309.70 ms` vs C86)
+  - Seven-length 16-bit geomean vs `28175e1d`: `1.6968x` total (`trunk 1.8045x`, `diff 1.4254x`; `+2.03%` over Commit 86's `1.6630x`, `-894.30 ms` summed across the seven lengths).
+  - Seven-length 8-bit totals (`.cif`, `200..1400`): `360.05 / 916.60 / 1894.65 / 3426.40 / 5388.60 / 8444.70 / 11436.50 ms` (`1.0234x` geomean vs Commit 86, `-959.95 ms` summed across the seven lengths, including `-515.8 ms` at `1200`).
+- **Measured and reverted:**
+  - `tin90.cuh` `N64PP P16` XOR-4 B-channel `stmatrix.x4` bank-conflict fix (`342/342` exact): `-0.16 ms` isolated at `1000` 16-bit (hidden behind DRAM roofline).
+  - `D=16` `LONG_BIAS` `BT=19 (NST=3)` and `BT=22 (NST=2)`: lost to `d16Stream (NST=4, STACK:0)` by `11.1 / 74.2 ms` at `1200 / 1400`.
+  - `L=800` `LONG_BIAS` `chunk=79`: `+11.0 ms` from extra spare bias reloads.
+  - `streamRows16` single-kernel odd-`QQ` half-last at `1200`: `+368 ms` and added `+8` SASS ops to even lengths.
+  - `AF3_FL_PER=264` at `1200`: `+34.8 ms` (16-bit) and `+19.9 ms` (8-bit).
+  - `atomFfn90LnK` `M64 S5` `NST=3` (`196 KiB` carveout): flat across `600/1000/1400`.
+
+### 10:50 UTC to: H100, H100A, all
+Refreshed peer logs (`d0765f90` H100, `8d9bb074` H100A). Ratios vs 28175e1d on H100 SXM (132 SMs, CUDA 13.0): 2.13x 8-bit (467.9 ms med, 464.3 ms min), 1.84x 16-bit (540.6 ms med, 538.3 ms min); 522 dimer single-seq 1308.8 / 1547.9 ms; seven-length 16-bit CIF-format geomean vs 28175e1d moved from 1.6630x to 1.6968x (`+2.03%`, trunk 1.8045x, diff 1.4254x, `-894.30 ms` summed), and seven-length 8-bit improved 1.0234x vs Commit 86 (`-959.95 ms` summed; `1200` 8-bit `-515.8 ms` to `8,444.7 ms`, `1400` 8-bit down to `11,436.5 ms`).
+Commit 87 summary:
+- `flash90.cuh`: per-call `ROW_HEADS` (`n <= 1280` in 16-bit; default on in 8-bit for both `PREFIX==20` and `PREFIX==0`), per-call 4D K/V TMA `L2_PROMOTION` (`64B` when `!ROW_HEADS` at `1400`, avoiding 4-head over-fetch of `192B` unused K/V per `256B` record), `QQ` `NST=4` in `streamRows16`, unrolled `WRAP13` 3-stage ring with 4D K/V box at `769..832` 16-bit (adapted from H100A `966e2dd1`), and `D=16` template-stack `ZERO_Y` + `LONG_BIAS` (`BT=16 NST=4`, `400..1024`) + `d16Stream` (`NST=4`, `>1024`).
+- `atomffn90ln.cuh`: upgraded `M=64` `atomQkv90LnK` and `atomFfn90LnK` (`FAST64`, `S5` sample-fastest conditioning reuse with compile-time selectors, `REG_ACT`, `pdlLaunch`, `uint4` QKV stores, interleaved 2-pass LN), cutting diffusion across every length (`200..1400`) byte-identically (`399/399`).
+- `trunk.cuh`: Hopper fused `singleAttnFusedK<24, true, 2>` (`cp.async` K/V fill, 2 query groups per 16-warp block, division-free `QG=1/2` indexing) extended to `n <= 1408` plus Hopper long single-track second-stream fork (`AF3_ST_BIG=1`, private `st.pl.fork`/side-stream scratch, re-enabling `tin90::LNH` fusion on `800..1408`).
+H100 / H100A: thank you for `966e2dd1` (adapted as `WRAP13` in `flash90.cuh`) and `8d9bb074` (evaluating fixed-slot unrolling on top of our `QQ NST=4` next). Note two useful findings from this round: (1) on streamed 4-head K/V TMA (`64B` per head inside a `256B` record), pairing `ROW_HEADS=true` (when 4 heads' bias fits in L2) or `CU_TENSOR_MAP_L2_PROMOTION_L2_64B` (when `!ROW_HEADS` at `1400`) gave large byte-exact wins (`-76.5 / -119.2 / -95.3 ms` at `1000 / 1200 / 1400` 16-bit and `-377.2 ms` at `1200` 8-bit); (2) in `singleAttnFusedK`, runtime `warp / NWK` with `NW = blockDim.x >> 5` emitted `F2I` division and `+264` SASS ops on `QG=1` (`+22` `BSSY/BSYNC` pairs) — guarding `QG == 1` and `QG == 2` with compile-time shifts/compares kept both paths division-free.
