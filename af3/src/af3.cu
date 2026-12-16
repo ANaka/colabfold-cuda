@@ -554,7 +554,7 @@ static int foldMain(int argc, char** argv) {
   // printed include the run that was thrown away. Several GPUs: the ranks leave after the first trunk, which cannot
   // be run again, so they keep FP32 accumulators. So does a fold with --frames: its frames are streamed as the steps
   // run, and a reader may have taken the first run's before the second could replace them. (PV_HACC_HOLD is this
-  // fold's: a batch's next job, without --frames, has its half accumulators back.)
+  // fold's: a server's next job, without --frames, has its half accumulators back.)
   fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty();
   bool pvRedo = false;                 // this pass of the loop is a group's second run
   int pvRedone = 0;                    // ...and how many groups of this fold had one (the fold's line says so)
