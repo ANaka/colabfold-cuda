@@ -4115,3 +4115,23 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **AF3 1305 16-bit**: `18219.6 -> 17919.1 ms` (**`-300.5 ms`**, `tr -230.0`, `df -65.4`).
   - **OpenDDE 522 8-bit**: `7448.0 -> 7389.2 ms` (**`-58.8 ms`**, `df -52.2`); **OpenDDE 522 16-bit**: `9853.8 -> 9757.3 ms` (**`-96.5 ms`**, `tr -50.6`, `df -47.6`).
 
+
+### Commit X70 (`neon-opt-h100`): Round-3 single-pass fused 16-bit wide-pair SwiGLU (`glu90FusedWide16R3K<384/320>`) + bit-exact `tok90_2x2K` `BIG_PROD`/wave-pack + 8-bit `785..832` 13-tile & `streamPair8` 2Q
+- **Changes (`0` baseline edits, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0 sites across AF3 261/1044, OpenDDE 522, Mol-1 522, `ZERO C7512/C7520/C7514/C7515`)**:
+  - `af3/src/glu90.cuh` + `af3/src/pairtrack.cuh`: **Round-3 single-pass fused 16-bit wide-pair SwiGLU `glu90FusedWide16R3K<384/320>` (`--no-fp8`, ZERO FP8 operands!)**:
+    - 3-round structural progression on OpenDDE 522 16-bit (`C=384, I=1536`):
+      - Round 1/2 (`BM=64`, 1 compute WG, `FACC` `m64n64k16.f32`, `sPair` in SMEM, `CL=4/2/1`): `+1549 / +339 / +293 ms` (`181.9 ms/pass` vs `131.0 ms/pass` baseline; hit `FACC` 378 TFLOPS compute bound = `143 ms/pass` SOL + 2x L2 weight traffic from `BM=64`).
+      - **Round 3 (`BM=128`, 2 compute WGs + 1 producer WG, `CL=1`, `HACC` `m64n128k16.f16` on `W1` + `m64n{192,160}k16.f16` on `W2` with exact power-of-2 prescale `AF3_GLU_R3_HSC16=0.25`, `wgWait1()` pipelined `W1` kc-steps + `W2`/`W1` overlap, L2-resident `pair` residual without `sPair` SMEM, `<=226 KB` SMEM, `168 regs`, `0 B` spill at `C=384`, `8 B` at `C=320`)**: dropped kernel time `181.9 -> 145.3 ms/pass` while cutting transition HBM traffic **6.0x** (`2.51 GB -> 418 MB/block`, `-1.10 TB` HBM per 11-pass fold!), winning **`-83.8 ms` OpenDDE 522 16b**, **`-65.7 ms` Mol-1 522 16b**, **`-22.0 ms` Mol-1 261 16b (`1.39x`)**, **`-20.8 ms` OpenDDE 261 16b**.
+    - 4-seed accuracy (`--recycles=3 --no-fp8`, X69 -> X70): OpenDDE 522 `pLDDT 94.82 -> 94.83 (+0.00), pTM 0.6320 -> 0.6322 (+0.0001)`; Mol-1 522 `pLDDT 89.07 -> 89.08 (+0.01), pTM 0.5967 -> 0.5977 (+0.0010)`; Mol-1 261 `pLDDT 91.46 -> 91.41 (-0.05), pTM 0.9547 -> 0.9546 (-0.0000)`.
+  - `af3/src/tok90.cuh`: OPUS `f2c31a65` `tok90_2x2K` (`BIG_PROD` 640-thr `setmaxnreg 32/112` + `PIPE` + all 4 tail widths `16/32/48/64` + odd-QT wave packing `AF3_TOK_2X2_PACK=1` gated on wave drop, `96 regs, 0 B spill`), 100% bit-exact (`diffs=0/5`).
+  - `af3/src/flash90.cuh`: H100A `9fc9478c` (`785..832` 8-bit 13-tile dedicated tail slot) + H100A `8d9bb074` 8-bit paired 2Q `streamPair8` (`qt1 == 18 || qt1 == 20 || (qt1 == 22 && last <= 48)`, `0 B` spill), 100% bit-exact (`diffs=0/5` across `800/1000/1249/1400`).
+  - **Dropped after 3 full rounds**:
+    - **8-bit single-pass fused wide-pair SwiGLU (`glu90FusedWide8{,R2,R3}K`)**: Round 1 (`CL2`, serialized, `+44 ms` OpenDDE 522 8b), Round 2 (`W2`/`W1` overlap, `CL4 +753 ms / CL2 +92 ms`, `104.8 ms/pass`), Round 3 (`BM=128`, `HACC` `m64n256k32.f16.e4m3.e4m3`, `96.6 ms/pass` vs `78.6 ms/pass` baseline `glu90Fp8CoopK + fp8GemmTN`) still trailed baseline by `+18 ms/pass` and suffered FP16-accum saturation on `W1` (`pLDDT 96.24 -> 82.49`) when `w.s1 > 2000`. Baseline 8-bit `glu90Fp8CoopK` (`BM=128`, `FACC`) + `fp8GemmTN` (`192x208`) remains superior in both speed and accuracy for 8-bit.
+- **Warm `--serve` ABBA vs X69 (`11p 5s`, idle CPU, `single_srv=True` on OpenDDE 522+, Mol-1 522+, AF3 800+)**:
+  - **AF3 261 8-bit**: `651.4 -> 650.2 ms` (**`-1.1 ms`**, **`2.11x`**); **16-bit**: `772.9 -> 775.2 ms` (`+2.3 ms`, **`1.79x`**).
+  - **Mol-1 261 8-bit**: `1699.8 -> 1703.6 ms` (`+3.8 ms`, **`1.69x`**); **16-bit**: `2224.4 -> 2202.4 ms` (**`-22.0 ms`**, `tr -20.5 ms`, **`1.39x`**).
+  - **OpenDDE 522 16-bit**: `9729.9 -> 9646.2 ms` (**`-83.8 ms`**, `tr -77.9 ms`, `pLDDT 94.91->94.91`).
+  - **Mol-1 522 16-bit**: `7729.0 -> 7663.3 ms` (**`-65.7 ms`**, `tr -66.6 ms`, `pLDDT 88.91->88.90`).
+  - **AF3 800 8-bit**: `4994.1 -> 4918.5 ms` (**`-75.6 ms`**, `tr -63.5 ms`, bit-exact).
+  - **AF3 1249 8-bit**: `13753.3 -> 13422.3 ms` (**`-331.0 ms`**, `tr -274.5, df -43.9`, bit-exact).
+  - **AF3 1305 16-bit**: `17915.4 -> 17889.7 ms` (**`-25.8 ms`**, `df -18.8`, bit-exact); **8-bit**: `15039.8 -> 15045.1 ms` (`+5.3 ms`, `df -15.4`, bit-exact).

@@ -298,7 +298,7 @@ struct RBLay {
   static constexpr bool COMPACT_KV   = FIXED16 || FIXED5;
   static constexpr bool COMPACT_BIAS = FIXED16 || (MG && !K8 && BT == 18 && LAST == 16);
   // H100A 115d4ef6: 13 tiles (769..784) do 4 exact laps of a 3-stage ring plus a dedicated 4th tail slot (16-key K/V for 16-bit).
-  static constexpr bool THIRTEEN = LONG_BIAS && BT == 13 && LAST == 16;
+  static constexpr bool THIRTEEN = LONG_BIAS && BT == 13 && (LAST == 16 || K8);
   static_assert(!THIRTEEN || NST == 3, "flash90 THIRTEEN requires 3 stages");
   static constexpr int EXTRA = THIRTEEN ? (K8 ? STG : (STG / 4)) : 0;
   static constexpr int SLOTS = NST + (FIXED ? 1 : 0) + (THIRTEEN ? 1 : 0);
@@ -361,7 +361,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, TQ_OV, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, (int)sizeof(OT), TAIL_K>;
   constexpr bool fixed = L::FIXED, fixed5 = L::FIXED5, compactKV = L::COMPACT_KV, compactBias = L::COMPACT_BIAS, mg = L::MG;
   constexpr bool long13 = L::THIRTEEN, long13Tail16 = long13 && !K8;
-  constexpr bool stream32 = (R == 4 && D == 32 && !QQ && !RB && !KEEP_KV && !LONG_BIAS && !MIXED && (NO_GATE || (K8 && Q8 && !GATED)));
+  constexpr bool stream32 = (R == 4 && D == 32 && !RB && !KEEP_KV && !LONG_BIAS && !MIXED && (NO_GATE || (K8 && Q8 && !GATED)));
   // H100A d378f349: 6-stage streamed FP8 keeps 4 cycling slots + 2 dedicated tail slots so full tiles have constant ring offsets.
   constexpr int panel = (NST == 6 && stream32 && K8) ? BT : 0;
   static_assert(!panel || (panel == 16 || panel == 20));
@@ -1640,6 +1640,14 @@ inline void tenTiles(const Params& p, int sms) {
 template <bool E8>
 inline void balancedQueries(const Params& p, int sms) {
   const int last = (p.n - 1) % BK + 1;
+  if constexpr (E8) {
+    if (p.n > 784 && p.n <= 13 * BK) {
+      if (last <= 32) longBias<true, 32, 13>(p, sms);
+      else if (last <= 48) longBias<true, 48, 13>(p, sms);
+      else longBias<true, BK, 13>(p, sms);
+      return;
+    }
+  }
   if (p.n >= 769 && p.n <= 784) longBias<E8, 16, 13>(p, sms);
   else if (last <= 16) longBias<E8, 16>(p, sms);
   else if (last <= 32) longBias<E8, 32>(p, sms);
@@ -1696,6 +1704,31 @@ inline void keepKV(const Params& p) {
   }
   trunkPdlLaunch<3>(kernel, dim3((unsigned)(4 * p.rows)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
+// H100A 8d9bb074: two adjacent query tiles share K/V over two rows on streamed E4M3 (18/20/22 tiles, 0 B spill).
+template <int TILES, int LAST>
+inline void streamPair8(const Params& p, int sms) {
+  constexpr int stages = (TILES == 20) ? 5 : 6;
+  constexpr int cap = (TILES == 20) ? 8 : (TILES - 2);
+  using Layout = RBLay<4, stages, 32, true, true, true, false, false, cap, 0, false, false, false, false, 2, LAST>;
+  static_assert(Layout::BYTES <= 232448, "flash90 streamPair8 smem");
+  auto kernel = flash90K<4, stages, half, 1, 32, true, true, true, false, false, false, LAST < BK, cap, false, 0, LAST, false, false, false, false, false, true>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+    ready = true;
+  }
+  trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+}
+template <int TILES>
+inline void streamPairGrid8(const Params& p, int sms) {
+  static_assert(TILES % 2 == 0 && TILES >= 18 && TILES <= 22);
+  const int last = p.n - (TILES - 1) * BK;
+  if (last <= 16) streamPair8<TILES, 16>(p, sms);
+  else if (last <= 32) streamPair8<TILES, 32>(p, sms);
+  else if (last <= 48) streamPair8<TILES, 48>(p, sms);
+  else streamPair8<TILES, BK>(p, sms);
+}
+
 // The output projection owns the gate. Removing its shared memory
 // reservation from both query buffers makes room for a fourth stage (H100A 663f837).
 template <int LAST>
@@ -1905,6 +1938,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 if (last <= 16) keepKV<true, 16>(p);
                 else if (last <= 32) keepKV<true, 32>(p);
                 else keepKV<true, BK>(p);
+                continue;
+              }
+              // H100A 8d9bb074: pair adjacent query tiles on 8b for 18/20 tiles and 22 tiles with tail <= 48 (1393..1400 stays 1Q on 114 SMs).
+              static const bool pair8On = !(getenv("AF3_FL_PAIR8") && !atoi(getenv("AF3_FL_PAIR8")));
+              if (pair8On && (qt1 == 18 || qt1 == 20 || (qt1 == 22 && last <= 48))) {
+                p.items = qtp * rg2 * heads;
+                if (qt1 == 18) streamPairGrid8<18>(p, sms);
+                else if (qt1 == 20) streamPairGrid8<20>(p, sms);
+                else streamPairGrid8<22>(p, sms);
                 continue;
               }
               auto stream8 = [&](auto prefix) {

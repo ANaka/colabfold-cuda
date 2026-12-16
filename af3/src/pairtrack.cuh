@@ -1652,6 +1652,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   }
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use16Hacc(C, I, rows)) {
     using B16 = __nv_bfloat16;
+    if (glu90::tryFusedWide16(reinterpret_cast<const B16*>(pairRow(x, 0, C)), reinterpret_cast<B16*>(pairRow(into(x), 0, C)), rows, C, I, pre)) return;
     static const bool useDown = getenv("AF3_GLU16_DOWN") && atoi(getenv("AF3_GLU16_DOWN"));
     const size_t rowsPer = std::max<size_t>(128, ((size_t)1 << 29) / I / 128 * 128);
     const size_t chunk = std::min(rowsPer, rows);
