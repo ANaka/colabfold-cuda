@@ -624,6 +624,31 @@ TC8_DEVI void m80b(float (&d)[40], uint64_t da, uint64_t db) {
     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39])
     : "l"(da), "l"(db));
 }
+// ...and with f16 operands (the planes a producer keeps in half: the product is bf16 either way)
+TC8_DEVI void m96aH(float (&d)[48], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n96k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47}, %48, %49, 0, 1, 1, 0, 0;\n"
+    : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]), "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47])
+    : "l"(da), "l"(db));
+}
+TC8_DEVI void m96bH(float (&d)[48], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n96k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47}, %48, %49, 1, 1, 1, 0, 0;\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47])
+    : "l"(da), "l"(db));
+}
+TC8_DEVI void m80aH(float (&d)[40], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n80k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39}, %40, %41, 0, 1, 1, 0, 0;\n"
+    : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39])
+    : "l"(da), "l"(db));
+}
+TC8_DEVI void m80bH(float (&d)[40], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n80k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39}, %40, %41, 1, 1, 1, 0, 0;\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39])
+    : "l"(da), "l"(db));
+}
 
 // a block's product for one warpgroup's N columns, staged at myC as [64][N] bf16
 template <int N>
@@ -759,8 +784,8 @@ static_assert(SMEMR <= 232448 && (RB_T % 1024) == 0 && ((NEMAX / 2 * 128) % 1024
               "tc16::contractRK shared memory");
 struct ParamsR { CUtensorMap ma, ma4, mb, mb4, mp96, mp80, mpA, mpB, mpC; int items, R; float alpha; int trig, sw, nst; };
 #if LF_TC8
-// one warpgroup's N columns of every item of its block
-template <int N>
+// one warpgroup's N columns of every item of its block (H: the operands f16)
+template <int N, bool H>
 TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4, uint64_t* aFull, uint64_t* aEmpty, uint8_t* myC,
                      int wg, int col0, int wiw, int g, int q, bool lead) {
   constexpr int NR = N / 2;
@@ -785,11 +810,17 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
 #pragma unroll
           for (int ks = 0; ks < 4; ++ks) {
             const uint64_t da = desc128(a0 + ks * 32), db = desc128(b0 + ks * 32);
-            if constexpr (N == 96) { if (kt == 0 && ks == 0) { m96a(d, da, db); } else { m96b(d, da, db); } }
-            else { if (kt == 0 && ks == 0) { m80a(d, da, db); } else { m80b(d, da, db); } }
+            if constexpr (H) {
+              if constexpr (N == 96) { if (kt == 0 && ks == 0) { m96aH(d, da, db); } else { m96bH(d, da, db); } }
+              else { if (kt == 0 && ks == 0) { m80aH(d, da, db); } else { m80bH(d, da, db); } }
+            } else {
+              if constexpr (N == 96) { if (kt == 0 && ks == 0) { m96a(d, da, db); } else { m96b(d, da, db); } }
+              else { if (kt == 0 && ks == 0) { m80a(d, da, db); } else { m80b(d, da, db); } }
+            }
           }
         } else {
-          if constexpr (N == 96) { m96b(d, desc32(a0), desc32(bw4)); } else { m80b(d, desc32(a0), desc32(bw4)); }
+          if constexpr (H) { if constexpr (N == 96) { m96bH(d, desc32(a0), desc32(bw4)); } else { m80bH(d, desc32(a0), desc32(bw4)); } }
+          else { if constexpr (N == 96) { m96b(d, desc32(a0), desc32(bw4)); } else { m80b(d, desc32(a0), desc32(bw4)); } }
         }
         asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
         if (kt >= 1) {
@@ -866,6 +897,7 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
   if (lead) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 }
 #endif
+template <bool H>
 __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ ParamsR p) {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -928,8 +960,8 @@ __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ Par
   const uint32_t bw = su(sB) + (uint32_t)(col0 * 128), bw4 = su(sB) + (uint32_t)(4 * RB_T + col0 * 32);
   uint8_t* myC = sC + 64 * col0 * 2;
   const bool lead = (wiw == 0 && lane == 0);
-  if (wg < 2) { ringWg<96>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
-  else { ringWg<80>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
+  if (wg < 2) { ringWg<96, H>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
+  else { ringWg<80, H>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
 #endif
 }
 // where contract() applies, and where it runs contractRK (every box of it starts inside the planes: the k tile at 256, the row
@@ -949,9 +981,19 @@ inline bool ringApplies(int ne, int ld) {
 // keep to their own channels. False: give contract() a product of its own (contractK and the library forms are not held
 // to this).
 inline bool inPlaceOk(int ne, int ld) { return ringApplies(ne, ld); }
+// The producer's question before it writes x and y in f16 rather than bf16 (contract()'s `half`): true where contract() will run
+// contractRK, whose products then read them as f16 - the planes' elements are 16 bits either way, the product stays bf16 and
+// may still go over x. Ask with the ne and ld contract() will get; a producer that got true must pass half = true, and
+// contract() stops the run if it is ever asked for half planes where this said no.
+inline bool halfOk(int ne, int ld) {
+  static const int envH = getenv("AF3_TC16_HALF") ? atoi(getenv("AF3_TC16_HALF")) : 1;
+  return envH && ringApplies(ne, ld);
+}
 // P[r][s] = alpha sum_k x[r][k] y[s][k] per channel, r, s, k < ne, every row ld apart (bf16, f32 accumulation) - false where it
-// does not apply
-inline bool contract(int ne, int ld, size_t cs, int C, float alpha, const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p) {
+// does not apply. half: x and y hold f16 bits (halfOk() said yes); p is bf16
+inline bool contract(int ne, int ld, size_t cs, int C, float alpha, const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p,
+                     bool half = false) {
+  if (half && !halfOk(ne, ld)) { fprintf(stderr, "tc16::contract: f16 planes where halfOk(%d, %d) is false\n", ne, ld); lfExit(1); }
   if (!applies(ne, ld)) return false;
   Params pr;
   const std::array<uint64_t, 3> dims = { (uint64_t)ne, (uint64_t)ne, (uint64_t)C };
@@ -978,8 +1020,12 @@ inline bool contract(int ne, int ld, size_t cs, int C, float alpha, const __nv_b
     q.mb4 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, str, { 16, (uint32_t)(NEMAX / 2), 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
     q.items = C; q.R = (ne + 63) / 64; q.alpha = alpha; q.trig = trigEnv;
     static LF_TLS bool attrR = false;
-    if (!attrR) { smemAttrNamed(contractRK, (size_t)SMEMR, "tc16::contractRK"); attrR = true; }
-    pdlLaunch(contractRK, dim3((unsigned)std::min(C, sms)), dim3(512), (size_t)SMEMR, q);
+    if (!attrR) {
+      smemAttrNamed(contractRK<false>, (size_t)SMEMR, "tc16::contractRK"); smemAttrNamed(contractRK<true>, (size_t)SMEMR, "tc16::contractRK<half>");
+      attrR = true;
+    }
+    if (half) { pdlLaunch(contractRK<true>, dim3((unsigned)std::min(C, sms)), dim3(512), (size_t)SMEMR, q); }
+    else { pdlLaunch(contractRK<false>, dim3((unsigned)std::min(C, sms)), dim3(512), (size_t)SMEMR, q); }
     return true;
   }
   pr.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, str, { 64, 96, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

@@ -1382,7 +1382,7 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
 // Wide-N 2-consumer-WG 100% FP16 SwiGLU (BM=128, BN=256, BK=64, ST=4, CTA_SM=1, 192 KB SMEM):
 // doubles WGMMA width (m64n256k16 -> 2x fewer WGMMA issues and 2x less activation traffic), fills 1 exact wave (132 CTAs)
 // at 261-tok (252 CTAs at 522-tok), and writes outputs via 4-shuffle register-to-global STG.128 (zero output SMEM / TMA store).
-template <int ST, int KFIX = 0, bool FAST16 = true, bool PERM32 = false, bool HACC = false>
+template <int ST, int KFIX = 0, bool FAST16 = true, bool PERM32 = false, bool HACC = false, int PRE_W = ST>
 __global__ void __launch_bounds__(256, 1)
 upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1405,7 +1405,7 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
     for (int s = 0; s < ST; ++s) mbar_init(full + s, 1);
     fence_barrier_init();
 #pragma unroll
-    for (int s = 0; s < ST; ++s) {
+    for (int s = 0; s < PRE_W; ++s) {
       if (s < nch) {
         mbar_expect(full + s, SB);
         tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
@@ -1416,8 +1416,16 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
   PDL_TRIGGER();
   if (tid == 0) {
 #pragma unroll
-    for (int s = 0; s < ST; ++s) {
+    for (int s = 0; s < PRE_W; ++s) {
       if (s < nch) tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0);
+    }
+#pragma unroll
+    for (int s = PRE_W; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(full + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
+        tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0);
+      }
     }
   }
   __syncthreads();
@@ -1480,38 +1488,48 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
       return r2;
     };
 #pragma unroll
-    for (int gg = 0; gg < 4; ++gg) {
-      const int b = gg * 16, v = b + 8;
+    for (int side = 0; side < 2; ++side) {
+      const int row = side ? r1 : r0, o = side ? 1 : 0;
+      if (row < p.T) {
+        half* dst = out + (size_t)row * p.Hd + c0 + tig * 8;
 #pragma unroll
-      for (int side = 0; side < 2; ++side) {
-        const int row = side ? r1 : r0, o = side ? 1 : 0;
-        if (row < p.T) {
+        for (int gg = 0; gg < 4; ++gg) {
+          const int b = gg * 16, v = b + 8;
           const uint32_t w0 = swH(accH[b+o+0], accH[v+o+0]);
           const uint32_t w1 = swH(accH[b+o+2], accH[v+o+2]);
           const uint32_t w2 = swH(accH[b+o+4], accH[v+o+4]);
           const uint32_t w3 = swH(accH[b+o+6], accH[v+o+6]);
-          *reinterpret_cast<uint4*>(out + (size_t)row * p.Hd + c0 + gg * 32 + tig * 8) = make_uint4(w0, w1, w2, w3);
+          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
         }
       }
     }
     return;
   }
   auto storeRows = [&](auto pairFn) {
-#pragma unroll
-    for (int gg = 0; gg < 4; ++gg) {
-      const int b = gg * 32, v = b + 16;
+    if constexpr (PERM32) {
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const int row = side ? r1 : r0, o = side ? 2 : 0;
-        if constexpr (PERM32) {
-          if (row < p.T) {
+        if (row < p.T) {
+          half* dst = out + (size_t)row * p.Hd + c0 + tig * 8;
+#pragma unroll
+          for (int gg = 0; gg < 4; ++gg) {
+            const int b = gg * 32, v = b + 16;
             const uint32_t w0 = pairFn(acc[b+o+0],  acc[b+o+1],  acc[v+o+0],  acc[v+o+1]);
             const uint32_t w1 = pairFn(acc[b+o+4],  acc[b+o+5],  acc[v+o+4],  acc[v+o+5]);
             const uint32_t w2 = pairFn(acc[b+o+8],  acc[b+o+9],  acc[v+o+8],  acc[v+o+9]);
             const uint32_t w3 = pairFn(acc[b+o+12], acc[b+o+13], acc[v+o+12], acc[v+o+13]);
-            *reinterpret_cast<uint4*>(out + (size_t)row * p.Hd + c0 + gg * 32 + tig * 8) = make_uint4(w0, w1, w2, w3);
+            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
           }
-        } else {
+        }
+      }
+    } else {
+#pragma unroll
+      for (int gg = 0; gg < 4; ++gg) {
+        const int b = gg * 32, v = b + 16;
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const int row = side ? r1 : r0, o = side ? 2 : 0;
           const uint32_t w0 = pairFn(acc[b+o+0],  acc[b+o+1],  acc[v+o+0],  acc[v+o+1]);
           const uint32_t w1 = pairFn(acc[b+o+4],  acc[b+o+5],  acc[v+o+4],  acc[v+o+5]);
           const uint32_t w2 = pairFn(acc[b+o+8],  acc[b+o+9],  acc[v+o+8],  acc[v+o+9]);
@@ -2189,11 +2207,33 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
   const dim3 grid((unsigned)p.mTiles, (unsigned)p.nTiles);
   if (fast16) {
     if (perm32) {
+      static const int upPreW = getenv("AF3_UP_PREW") ? atoi(getenv("AF3_UP_PREW")) : 1;
       if (upHacc) {
+        if constexpr (ST == 4) {
+          if (upPreW == 1) {
+            static LF_TLS bool a1h = false;
+            if (!a1h) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX, true, true, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a1h = true; }
+            pdlLaunch(upSwigluF16_2Wg256K<ST, KFIX, true, true, true, 1>, grid, dim3(256), smem, p);
+            return;
+          } else if (upPreW == 2) {
+            static LF_TLS bool a2h = false;
+            if (!a2h) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX, true, true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a2h = true; }
+            pdlLaunch(upSwigluF16_2Wg256K<ST, KFIX, true, true, true, 2>, grid, dim3(256), smem, p);
+            return;
+          }
+        }
         static LF_TLS bool attrFph = false;
         if (!attrFph) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX, true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrFph = true; }
         pdlLaunch(upSwigluF16_2Wg256K<ST, KFIX, true, true, true>, grid, dim3(256), smem, p);
         return;
+      }
+      if constexpr (ST == 4) {
+        if (upPreW == 1) {
+          static LF_TLS bool a1 = false;
+          if (!a1) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX, true, true, false, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a1 = true; }
+          pdlLaunch(upSwigluF16_2Wg256K<ST, KFIX, true, true, false, 1>, grid, dim3(256), smem, p);
+          return;
+        }
       }
       static LF_TLS bool attrFp = false;
       if (!attrFp) { CK(cudaFuncSetAttribute(upSwigluF16_2Wg256K<ST, KFIX, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrFp = true; }

@@ -1029,17 +1029,18 @@ f16ZeroY2WgK(const __grid_constant__ ZeroYP p) {
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
 #pragma unroll
-  for (int gg = 0; gg < 4; ++gg) {
-    const int b = gg * 16;
+  for (int side = 0; side < 2; ++side) {
+    const int row = side ? r1 : r0, o = side ? 2 : 0;
+    if (row < p.M) {
+      half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
 #pragma unroll
-    for (int side = 0; side < 2; ++side) {
-      const int row = side ? r1 : r0, o = side ? 2 : 0;
-      if (row < p.M) {
+      for (int gg = 0; gg < 4; ++gg) {
+        const int b = gg * 16;
         const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
         const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
         const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
         const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
-        *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = make_uint4(w0, w1, w2, w3);
+        *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
       }
     }
   }
@@ -1225,17 +1226,18 @@ f16ZeroY1WgK(const __grid_constant__ ZeroYP p) {
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wiw * 16 + g, r1 = r0 + 8;
 #pragma unroll
-  for (int gg = 0; gg < 4; ++gg) {
-    const int b = gg * 16;
+  for (int side = 0; side < 2; ++side) {
+    const int row = side ? r1 : r0, o = side ? 2 : 0;
+    if (row < p.M) {
+      half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
 #pragma unroll
-    for (int side = 0; side < 2; ++side) {
-      const int row = side ? r1 : r0, o = side ? 2 : 0;
-      if (row < p.M) {
+      for (int gg = 0; gg < 4; ++gg) {
+        const int b = gg * 16;
         const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
         const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
         const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
         const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
-        *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = make_uint4(w0, w1, w2, w3);
+        *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
       }
     }
   }
@@ -1344,7 +1346,7 @@ fp8ZeroY2WgN64K(const __grid_constant__ ZeroYP p) {
 
 // Wide-N 2-WG FP16 C = X @ W^T (BM=128, BN=256, BK=64, ST=4, CTA_SM=1, 192 KB SMEM) with PDL weight preload,
 // early PDL_TRIGGER() for downstream attention, and ZeroY direct STG.128 epilogue (zero-shuffle when PERM32=true).
-template <int ST, int KFIX = 0, bool PERM32 = false>
+template <int ST, int KFIX = 0, bool PERM32 = false, int PRE_W = ST>
 __global__ void __launch_bounds__(256, 1)
 f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1367,7 +1369,7 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
     for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); }
     fence_barrier_init();
 #pragma unroll
-    for (int s = 0; s < ST; ++s) {
+    for (int s = 0; s < PRE_W; ++s) {
       if (s < nch) {
         mbar_expect(full + s, SB);
         tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
@@ -1378,8 +1380,16 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
   PDL_TRIGGER();
   if (tid == 0) {
 #pragma unroll
-    for (int s = 0; s < ST; ++s) {
+    for (int s = 0; s < PRE_W; ++s) {
       if (s < nch) tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0);
+    }
+#pragma unroll
+    for (int s = PRE_W; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(full + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
+        tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0);
+      }
     }
   }
   __syncthreads();
@@ -1413,21 +1423,30 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
   wgmma_wait<0>();
 
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
-#pragma unroll
-  for (int gg = 0; gg < 8; ++gg) {
-    const int b = gg * 16;
+  if constexpr (PERM32) {
 #pragma unroll
     for (int side = 0; side < 2; ++side) {
       const int row = side ? r1 : r0, o = side ? 2 : 0;
-      if constexpr (PERM32) {
-        if (row < p.M) {
+      if (row < p.M) {
+        half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+#pragma unroll
+        for (int gg = 0; gg < 8; ++gg) {
+          const int b = gg * 16;
           const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
           const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
           const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
           const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
-          *reinterpret_cast<uint4*>(p.out + (size_t)row * p.N + n0 + gg * 32 + tig * 8) = make_uint4(w0, w1, w2, w3);
+          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
         }
-      } else {
+      }
+    }
+  } else {
+#pragma unroll
+    for (int gg = 0; gg < 8; ++gg) {
+      const int b = gg * 16;
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const int row = side ? r1 : r0, o = side ? 2 : 0;
         const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
         const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
         const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
@@ -1824,6 +1843,21 @@ inline void launchF16Tile256(const half* x, const half* wKMajor, half* out, int 
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
   const dim3 grid((unsigned)p.mTiles, (unsigned)(N / BN));
   if (perm32) {
+    // (after Astra dfe95c76: preloading 1 W stage instead of all 4 before PDL_WAIT trims initial burst 16.5 -> 4.1 MiB -> -2.4 ms 16b / -1.85 ms 8b diff)
+    static const int preW = getenv("AF3_PREW_N") ? atoi(getenv("AF3_PREW_N")) : 1;
+    if constexpr (ST == 4) {
+      if (preW == 1) {
+        static LF_TLS bool a1 = false;
+        if (!a1) { CK(cudaFuncSetAttribute(f16Tile256ZeroYK<ST, KFIX, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a1 = true; }
+        pdlLaunch(f16Tile256ZeroYK<ST, KFIX, true, 1>, grid, dim3(256), smem, p);
+        return;
+      } else if (preW == 2) {
+        static LF_TLS bool a2 = false;
+        if (!a2) { CK(cudaFuncSetAttribute(f16Tile256ZeroYK<ST, KFIX, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a2 = true; }
+        pdlLaunch(f16Tile256ZeroYK<ST, KFIX, true, 2>, grid, dim3(256), smem, p);
+        return;
+      }
+    }
     static LF_TLS bool attrP = false;
     if (!attrP) { CK(cudaFuncSetAttribute(f16Tile256ZeroYK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP = true; }
     pdlLaunch(f16Tile256ZeroYK<ST, KFIX, true>, grid, dim3(256), smem, p);
@@ -2002,7 +2036,7 @@ inline void launchF16ZeroY1Wg(const half* x, const half* wKMajorPerm32, half* ou
 
 inline bool useZy261(int M) {
   static const bool on = !(getenv("AF3_ZY261") && !atoi(getenv("AF3_ZY261")));
-  return on && M > 1024 && M <= 1408 && ((M + 63) / 64) * 6 <= smCount();
+  return on && M >= 896 && M <= 1408 && ((M + 63) / 64) * 6 <= smCount();
 }
 
 inline bool zy522On() {

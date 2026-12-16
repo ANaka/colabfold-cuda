@@ -37,6 +37,7 @@ struct Params {
                              // t + 2 asked for once Q K^T(t) has read them, not after P V(t). AF3_TOK_SPLIT=0 off)
   bool biasPre = false;      // (opus, after Gemini: the bias is no kernel's output this step - made before the steps - so a
                              // one-item block's first stages ask for their bias tiles before the programmatic wait)
+  bool headOuter = false;    // (ChatGPT: [head][sample][qg] order keeps KV contiguous while shrinking bias reuse distance 16x at long n)
 };
 struct R2TailParams : Params {
   CUtensorMap mq32T;         // qkvg f16 box {32, 16, 1}, 64B swizzle (1,024 B)
@@ -85,7 +86,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
   __syncthreads();
   const bool bPre = SINGLE && p.biasPre && (int)blockIdx.x < p.items;
   if (bPre && wg == R && lane == 0) {     // (the first stages' bias tiles: the whole stage's bytes expected now, K and V after the wait)
-    const int qg0 = ((int)blockIdx.x % QGN) * R, h = ((int)blockIdx.x / QGN) % p.heads;
+    const int qg0 = ((int)blockIdx.x % QGN) * R, rest0 = (int)blockIdx.x / QGN;
+    const int h = p.headOuter ? (rest0 / p.rows) : (rest0 % p.heads);
     for (int t = 0; t < NST && t < tiles; ++t) {
       barExpect(full + t, spl ? KBB : (uint32_t)L::STAGE);
 #pragma unroll
@@ -98,7 +100,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
     if (lane == 0) {
       uint32_t u = 0, k = 0;
       auto issueQG = [&](int item, uint32_t kk) {
-        const int qg0 = (item % QGN) * R, rest = item / QGN, h = rest % p.heads, row = rest / p.heads;
+        const int qg0 = (item % QGN) * R, rest = item / QGN;
+        const int h = p.headOuter ? (rest / p.rows) : (rest % p.heads);
+        const int row = p.headOuter ? (rest % p.rows) : (rest / p.heads);
         if (kk >= 2) barWait(qEmpty + (kk & 1), ((kk >> 1) - 1) & 1);
         const uint32_t qg = su(smem) + L::QGS + (kk & 1) * L::QG;
         barExpect(qFull + (kk & 1), L::QG);
@@ -110,7 +114,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       };
       if ((int)blockIdx.x < p.items) issueQG(blockIdx.x, 0);
       for (int item = blockIdx.x; item < p.items; item += gridDim.x, ++k) {
-        const int qg0 = (item % QGN) * R, rest = item / QGN, h = rest % p.heads, row = rest / p.heads;
+        const int qg0 = (item % QGN) * R, rest = item / QGN;
+        const int h = p.headOuter ? (rest / p.rows) : (rest % p.heads);
+        const int row = p.headOuter ? (rest % p.rows) : (rest / p.heads);
         if (!SINGLE && item + (int)gridDim.x < p.items) issueQG(item + gridDim.x, k + 1);
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = u % NST;
@@ -144,7 +150,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
   half* Ys = reinterpret_cast<half*>(smem + L::YS) + (size_t)(wg * 4 + warp) * 16 * D;
   uint32_t u = 0, k = 0;
   for (int item = blockIdx.x; item < p.items; item += gridDim.x, ++k) {
-    const int qg0 = (item % QGN) * R, rest = item / QGN, h = rest % p.heads, row = rest / p.heads, q0 = (qg0 + wg) * BQ;
+    const int qg0 = (item % QGN) * R, rest = item / QGN;
+    const int h = p.headOuter ? (rest / p.rows) : (rest % p.heads);
+    const int row = p.headOuter ? (rest % p.rows) : (rest / p.heads);
+    const int q0 = (qg0 + wg) * BQ;
     barWait(qFull + (k & 1), (k >> 1) & 1);
     const half* Qs = reinterpret_cast<const half*>(smem + L::QGS + (k & 1) * L::QG + wg * (QKV ? 1 : 2) * KV_B);
     const int ql = warp * 16 + g;
@@ -1285,6 +1294,8 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   const int QT = (n + BQ - 1) / BQ;
   p.items = (int)((size_t)((QT + R - 1) / R) * heads * rows);
   const unsigned grid = SINGLE ? p.items : std::min(p.items, sms * MB);
+  static const bool headOuter = !(getenv("AF3_TOK_HORDER") && !atoi(getenv("AF3_TOK_HORDER")));
+  p.headOuter = headOuter && !SINGLE && rows > 1;
   auto launch = [&](auto e8Tag, auto pipeTag) {
     constexpr bool E8 = decltype(e8Tag)::value, PIPE = decltype(pipeTag)::value;
     auto go = [&](auto tail) {

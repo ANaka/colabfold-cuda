@@ -1372,8 +1372,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         __nv_bfloat16* b16 = scratch<__nv_bfloat16>("tri.bbf16", cs8 * C);
         const bool skipTin = !outgoing && tout90::FUSE_TIN16.done && tout90::FUSE_TIN16.a16 == a16 && tout90::FUSE_TIN16.b16 == b16;
         if (skipTin) tout90::FUSE_TIN16 = {};
+        // (AF3_TRI_HALF, default on: tin90 writes a and b as f16 and the contraction multiplies f16 x f16 into f32 - 11-bit operands
+        // where bf16 had 8, and none of tin's f16 -> bf16 packs. Asked only where the contraction's ring will read them and no
+        // fused toutg+tin writes the next pair of planes in bf16; what the contraction is told is what tin says it WROTE.)
+        static const bool halfEnv = !(getenv("AF3_TRI_HALF") && !atoi(getenv("AF3_TRI_HALF")));
+        const bool wantHalf = halfEnv && !skipTin && !tout90::FUSE_TIN16.want && tc16::halfOk(np8, np8);
+        bool wroteHalf = false;
         if (skipTin || tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                                    Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing)) {
+                                    Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing, wantHalf, &wroteHalf)) {
           const bool fuseTin = outgoing && tout90::canFuseTin16(n, np8);
           // (AF3_TRI_INPLACE, default on: the product over the contraction's first operand - a for outgoing, b for incoming -
           // which it reads a row block at a time before storing that block; neither plane is read again on this route. Saves
@@ -1382,8 +1388,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           static const bool inplEnv = !(getenv("AF3_TRI_INPLACE") && !atoi(getenv("AF3_TRI_INPLACE")));
           const bool inpl = inplEnv && !fuseTin && tc16::inPlaceOk(np8, np8);
           __nv_bfloat16* pb16 = inpl ? (outgoing ? a16 : b16) : scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
-          if (outgoing && !fuseTin) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
-          else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false);
+          if (outgoing && !fuseTin) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false, 0, wroteHalf);
+          else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false, 0, wroteHalf);
           if (fuseTin) {
             tout90::FUSE_TIN16.a16 = a16; tout90::FUSE_TIN16.b16 = b16;
           }
