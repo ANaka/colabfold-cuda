@@ -4217,3 +4217,16 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **7-len 8-bit**: `485.0 / 1333.1 / 2688.8 / 4625.0 / 7276.6 / 11320.3 / 15480.0 ms` -> **`1.993x`** geomean (up from `1.967x`)
   - **7-len 16-bit**: `596.2 / 1654.8 / 3278.7 / 5634.5 / 8869.2 / 13450.1 / 18610.0 ms` -> **`1.638x`** geomean (up from `1.633x`; `600..1400` down `-27/-30/-62/-102/-278 ms`)
 - **Verification**: `L=600` 16-bit 30-structure seed-spread vs `main` PASS (`p=0.586`, median `7.703` vs `8.053 A`, `pLDDT +0.00 +- 0.06`), `L=1200` 16-bit seed-spread PASS (`p=0.360`, `HACC=1 EF=14` within `0.00-0.01` pLDDT of `AF3_HOPPER=0`), `EF=0` bit-exact vs X74, `0` NaN/Inf at `1400`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0.
+
+### Commit X76 — FP16-accumulating `P*V` (`peaks+3.5`, `thOff=1.5`) and `EF16/14` in `tok90_2x2K`
+- **Changes (`af3/src/tok90.cuh`)**:
+  - Added `HACC_PV` (`mmaO_H`: `wgmma.mma_async.sync.aligned.m64n32k16.f16.f16.f16`, `mmaO16_H`: `m64n16k16.f16.f16.f16`, `REG:96 STACK:0 LOCAL:0`) and `tokEvalExp` (`EF16` 50% / `EF14` 37.5% `ex2h2Quad8`) to `tok90_2x2K` (`n >= 577`, default `AF3_TOK_HACC=1`, `AF3_TOK_EF=16` on 16-bit and `600` 8-bit, `14` on `n > 640` 8-bit; `AF3_TOK_HACC=0` restores bit-exact FP32 + hardware `MUFU.EX2`).
+  - Hardware overflow audit (`-DTOK_HACC_AUDIT=1` across 1.29B tiles at `L=600/1000/1400`) caught diffusion `|V| ~ 35`: `peaks+2, thOff=3` reached `max|O|=51,872` (`1.26x` margin), `peaks+4, thOff=0` cut `max|O|` to `12,520` but trimmed `L=1400` win from `-39` to `-10 ms` due to tighter rescale gap `4.0`; `peaks+3.5, thOff=1.5` restores the full `5.0` rescale gap (`d <= +1.5`, `P <= 2.83`) with `nonfinite=0` and `max|O| = 11,400 / 18,016 / 18,000` (`3.6x-5.7x` headroom below 65,504).
+- **Dropped Wave 29 probes (do not repeat)**:
+  - Dead-tile softmax skipping in `streamRows16_4x2K` / `streamRows8_4x2K`: hardware probe across `600/1000/1400` measured only `1.68-1.96%` exact-zero WG tiles (`2.18-2.82%` at `<-14`), too small to pay for WG reduction.
+  - `TRI_A_2of4` (100% BF16 `triContractTN` 2:4) and straight `ATTN_Q_2of4` (`scaleQTile` 2:4): failed 30-struct `L=600` 16b seed-spread (`med 18.34 A p=0.000` and `10.86 A p=0.015`).
+  - `DIFF_SWIGLU_L2` (`p=0.806`, `ΔpLDDT -0.18 +- 0.07`) and `PAIR_SWIGLU` (`p=0.184`, `ΔpLDDT -0.26 +- 0.22`) PASSED 30-struct `L=600` 16b seed-spread (combined `p=0.344`) and move to `wgmma.sp` implementation next.
+- **Warm `--serve` ABBA vs `AF3_TOK_HACC=0` (`11p 5s`, idle CPU)**:
+  - **16-bit (`H1+EF16`)**: `600 -1.9 ms`, `800 -5.4 ms`, `1000 -8.6 ms`, `1200 -9.0 ms`, `1400 -16.8 ms` diffusion (`tot -23.7 ms`)
+  - **8-bit (`H1+EF16@600`, `EF14@800..1400`)**: `600 -7.1 ms`, `800 -11.2 ms`, `1000 -5.7 ms`, `1200 -10.6 ms`, `1400 -17.2 ms` diffusion
+- **Verification**: `L=600` 16-bit 30-structure seed-spread vs `main` PASS (`p=0.581..0.596`, median `7.810..7.853` vs `8.053 A`, `pLDDT -0.01 +- 0.06`), `AF3_TOK_HACC=0` 5/5 bit-exact vs X75, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0.
