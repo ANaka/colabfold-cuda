@@ -314,6 +314,111 @@ __device__ __forceinline__ void product16(float (&acc)[64], const uint32_t (&a)[
     else tr90::mmaRS<(I / 4) * 16384 + (I % 4) * 32>(acc, a[A0 + I], (uint32_t)d, (uint32_t)(d >> 32));
   }(), ...);
 }
+template <int OFF, int SD>
+__device__ __forceinline__ void mmaRSH(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, "
+      "{%32,%33,%34,%35}, ds, 0, 1, 1, 0;\n}\n"
+      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),
+        "=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),
+        "=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),
+        "=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31])
+      : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(lo),"r"(hi),"n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, "
+      "{%32,%33,%34,%35}, ds, 1, 1, 1, 0;\n}\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),
+        "+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),
+        "+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),
+        "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31])
+      : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(lo),"r"(hi),"n"(OFF >> 4));
+  }
+}
+template <int SD0, int A0, int K16, int... I>
+__device__ __forceinline__ void product16H(uint32_t (&acc)[32], const uint32_t (&a)[K16][4], uint64_t d, std::integer_sequence<int, I...>) {
+  ([&] {
+    if constexpr (SD0 == 0 && I == 0) mmaRSH<0, 0>(acc, a[A0], (uint32_t)d, (uint32_t)(d >> 32));
+    else mmaRSH<(I / 4) * 16384 + (I % 4) * 32, 1>(acc, a[A0 + I], (uint32_t)d, (uint32_t)(d >> 32));
+  }(), ...);
+}
+__device__ __forceinline__ void fenceH32(uint32_t (&d)[32]) {
+  asm volatile("" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),
+    "+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),
+    "+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),
+    "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]) :: "memory");
+}
+template <int C>
+__device__ __forceinline__ void store16H(const PlaneParams& p, const uint32_t (&acc)[32], float m0, float m1,
+                                         int row0, int t, int wg, uint32_t out) {
+  using namespace tr90;
+  constexpr int NAB = C / 32;
+  const int wt = threadIdx.x & 127, warp = wt >> 5, lane = wt & 31;
+  if (t < NAB) {
+    const uint32_t base = out + (2 * wg + (t & 1)) * 8192;
+    if (wt == 0) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+    barSync(1 + wg);
+    auto gatedH2 = [](uint32_t x2, uint32_t g2) -> uint32_t {
+      uint32_t hg, th, sg, r2;
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hg) : "r"(g2), "r"(0x38003800u));
+      asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(hg));
+      asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(sg) : "r"(th), "r"(0x38003800u));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(x2), "r"(sg));
+      return r2;
+    };
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      uint32_t r[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int j = (h / 2) * 8 + (h % 2) * 2 + i / 2;
+        const int uh = 2 * j + (i & 1);
+        const float m = i & 1 ? m1 : m0;
+        const uint32_t g = gatedH2(acc[uh], acc[uh + 8]);
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&g));
+        r[i] = packB2(f.x * m, f.y * m);
+      }
+      const int ch = 8 * h + (lane >> 4) * 4 + ((lane & 7) >> 1);
+      const uint32_t dst = base + (lane & 1) * 4096 + swz(ch, 32 * warp + (lane & 8) * 2);
+      asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                   :: "r"(dst), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]) : "memory");
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    barSync(1 + wg);
+    if (wt == 0) {
+      auto store = [&](const CUtensorMap* map, uint32_t src) {
+        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, 0}], [%1];\n"
+                     :: "l"(map), "r"(src), "r"((int)row0), "r"(t * 32) : "memory");
+      };
+      store(&p.ma, base); store(&p.mb, base + 4096);
+      asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+    }
+  } else {
+    const int c0 = (t - NAB) * 128 + 8 * (lane & 3);
+    const size_t qa = row0 + 16 * warp + (lane >> 2), qb = qa + 8;
+    auto rowOf = [&](size_t q) -> size_t {
+      if (!p.T) return q;
+      const unsigned u = (unsigned)q, iq = u / (unsigned)p.np;
+      return (size_t)(u - iq * (unsigned)p.np) * (unsigned)p.np + iq;
+    };
+    const size_t ra = rowOf(qa), rb = rowOf(qb);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (c0 + j * 32 < C) {
+        const int bh = 8 * j;
+        const uint4 va = make_uint4(acc[bh + 0], acc[bh + 2], acc[bh + 4], acc[bh + 6]);
+        const uint4 vb = make_uint4(acc[bh + 1], acc[bh + 3], acc[bh + 5], acc[bh + 7]);
+        if (qa < (size_t)p.pp) { *reinterpret_cast<uint4*>(p.t2 + ra * C + c0 + j * 32) = va; }
+        if (qb < (size_t)p.pp) { *reinterpret_cast<uint4*>(p.t2 + rb * C + c0 + j * 32) = vb; }
+      }
+    }
+  }
+}
 #endif
 
 // FP16 wide triangle input for C in {320, 384, 448} (zero 8-bit ops, both outgoing & incoming).
@@ -328,7 +433,7 @@ template <int C> struct Lay16 {
   static_assert(SMEM <= 232448, "tinw90F16K shared memory");
 };
 
-template <int C, bool FUSE_LN = false>
+template <int C, bool FUSE_LN = false, bool HACC = false>
 __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ PlaneParams p) {
 #if LF_GIN90
   using namespace tr90;
@@ -477,19 +582,35 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
       for (int t = 0; t < NT; ++t) {
         const int idx = seq + 1 + t, s = idx & 1;
         barWait(full + s, (idx >> 1) & 1);
-        float acc[64];
+        if constexpr (HACC) {
+          uint32_t accH[32];
 #pragma unroll
-        for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
-        wgFence();
-        product16<0, 0, K16>(acc, a, desc(su(smem) + s * SLOT), std::make_integer_sequence<int, K16>{});
-        wgCommit();
-        wgWait0();
-        fenceF(acc);
+          for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
+          wgFence();
+          product16H<0, 0, K16>(accH, a, desc(su(smem) + s * SLOT), std::make_integer_sequence<int, K16>{});
+          wgCommit();
+          wgWait0();
+          fenceH32(accH);
 #pragma unroll
-        for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
-        barSync(1 + wg);
-        if (lane == 0) barArrive(empty + s);
-        store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + 2 * SLOT);
+          for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
+          barSync(1 + wg);
+          if (lane == 0) barArrive(empty + s);
+          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + 2 * SLOT);
+        } else {
+          float acc[64];
+#pragma unroll
+          for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
+          wgFence();
+          product16<0, 0, K16>(acc, a, desc(su(smem) + s * SLOT), std::make_integer_sequence<int, K16>{});
+          wgCommit();
+          wgWait0();
+          fenceF(acc);
+#pragma unroll
+          for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
+          barSync(1 + wg);
+          if (lane == 0) barArrive(empty + s);
+          store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + 2 * SLOT);
+        }
       }
     } else {
       constexpr int K0 = 16, K1 = K16 - 16;
@@ -550,33 +671,63 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
       for (int t = 0; t < NT; ++t) {
         const int idx0 = seq + 2 + 2 * t, s0 = idx0 & 1;
         const int idx1 = idx0 + 1, s1 = idx1 & 1;
-        float acc[64];
-        barWait(full + s0, (idx0 >> 1) & 1);
+        if constexpr (HACC) {
+          uint32_t accH[32];
+          barWait(full + s0, (idx0 >> 1) & 1);
 #pragma unroll
-        for (int k = 0; k < K0; ++k) { fenceR4(a[k]); }
-        wgFence();
-        product16<0, 0, K16>(acc, a, desc(su(smem) + s0 * SLOT), std::make_integer_sequence<int, K0>{});
-        wgCommit();
-        wgWait0();
-        fenceF(acc);
+          for (int k = 0; k < K0; ++k) { fenceR4(a[k]); }
+          wgFence();
+          product16H<0, 0, K16>(accH, a, desc(su(smem) + s0 * SLOT), std::make_integer_sequence<int, K0>{});
+          wgCommit();
+          wgWait0();
+          fenceH32(accH);
 #pragma unroll
-        for (int k = 0; k < K0; ++k) { fenceR4(a[k]); }
-        barSync(1 + wg);
-        if (lane == 0) barArrive(empty + s0);
+          for (int k = 0; k < K0; ++k) { fenceR4(a[k]); }
+          barSync(1 + wg);
+          if (lane == 0) barArrive(empty + s0);
 
-        barWait(full + s1, (idx1 >> 1) & 1);
+          barWait(full + s1, (idx1 >> 1) & 1);
 #pragma unroll
-        for (int k = 0; k < K1; ++k) { fenceR4(a[K0 + k]); }
-        wgFence();
-        product16<1, K0, K16>(acc, a, desc(su(smem) + s1 * SLOT), std::make_integer_sequence<int, K1>{});
-        wgCommit();
-        wgWait0();
-        fenceF(acc);
+          for (int k = 0; k < K1; ++k) { fenceR4(a[K0 + k]); }
+          wgFence();
+          product16H<1, K0, K16>(accH, a, desc(su(smem) + s1 * SLOT), std::make_integer_sequence<int, K1>{});
+          wgCommit();
+          wgWait0();
+          fenceH32(accH);
 #pragma unroll
-        for (int k = 0; k < K1; ++k) { fenceR4(a[K0 + k]); }
-        barSync(1 + wg);
-        if (lane == 0) barArrive(empty + s1);
-        store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + 2 * SLOT);
+          for (int k = 0; k < K1; ++k) { fenceR4(a[K0 + k]); }
+          barSync(1 + wg);
+          if (lane == 0) barArrive(empty + s1);
+          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + 2 * SLOT);
+        } else {
+          float acc[64];
+          barWait(full + s0, (idx0 >> 1) & 1);
+#pragma unroll
+          for (int k = 0; k < K0; ++k) { fenceR4(a[k]); }
+          wgFence();
+          product16<0, 0, K16>(acc, a, desc(su(smem) + s0 * SLOT), std::make_integer_sequence<int, K0>{});
+          wgCommit();
+          wgWait0();
+          fenceF(acc);
+#pragma unroll
+          for (int k = 0; k < K0; ++k) { fenceR4(a[k]); }
+          barSync(1 + wg);
+          if (lane == 0) barArrive(empty + s0);
+
+          barWait(full + s1, (idx1 >> 1) & 1);
+#pragma unroll
+          for (int k = 0; k < K1; ++k) { fenceR4(a[K0 + k]); }
+          wgFence();
+          product16<1, K0, K16>(acc, a, desc(su(smem) + s1 * SLOT), std::make_integer_sequence<int, K1>{});
+          wgCommit();
+          wgWait0();
+          fenceF(acc);
+#pragma unroll
+          for (int k = 0; k < K1; ++k) { fenceR4(a[K0 + k]); }
+          barSync(1 + wg);
+          if (lane == 0) barArrive(empty + s1);
+          store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + 2 * SLOT);
+        }
       }
     }
   }
@@ -598,7 +749,7 @@ template <int C> struct Lay16PP {
   static_assert(SMEM <= 232448, "tinw90F16PPK shared memory");
 };
 
-template <int C>
+template <int C, bool HACC = false>
 __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ PlaneParams p) {
 #if LF_GIN90
   using namespace tr90;
@@ -747,20 +898,37 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
         const int idx = seq + 1 + t, s = idx % NSLOT;
         barWait(order + wg, ordStep & 1);
         barWait(full + s, (idx / NSLOT) & 1);
-        float acc[64];
+        if constexpr (HACC) {
+          uint32_t accH[32];
 #pragma unroll
-        for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
-        wgFence();
-        product16<0, 0, K16>(acc, a, desc(su(smem) + (uint32_t)(s * SLOT)), std::make_integer_sequence<int, K16>{});
-        wgCommit();
-        wgWait0();
-        fenceF(acc);
+          for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
+          wgFence();
+          product16H<0, 0, K16>(accH, a, desc(su(smem) + (uint32_t)(s * SLOT)), std::make_integer_sequence<int, K16>{});
+          wgCommit();
+          wgWait0();
+          fenceH32(accH);
 #pragma unroll
-        for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
-        if (lane == 0) barArrive(empty + s);
-        if (wt == 0) barArrive(order + (1 - wg));
-        ++ordStep;
-        store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+          for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
+          if (lane == 0) barArrive(empty + s);
+          if (wt == 0) barArrive(order + (1 - wg));
+          ++ordStep;
+          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+        } else {
+          float acc[64];
+#pragma unroll
+          for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
+          wgFence();
+          product16<0, 0, K16>(acc, a, desc(su(smem) + (uint32_t)(s * SLOT)), std::make_integer_sequence<int, K16>{});
+          wgCommit();
+          wgWait0();
+          fenceF(acc);
+#pragma unroll
+          for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
+          if (lane == 0) barArrive(empty + s);
+          if (wt == 0) barArrive(order + (1 - wg));
+          ++ordStep;
+          store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+        }
       }
     } else {
       constexpr int K0 = 16, K1 = K16 - 16;
@@ -849,16 +1017,29 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (pairBf) {
     static const int ppEnv = getenv("AF3_TINW16_PP") ? atoi(getenv("AF3_TINW16_PP")) : -1;
+    static const bool hacc = !(getenv("AF3_TINW16_HACC") && !atoi(getenv("AF3_TINW16_HACC")));
     const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : (C == 384);
     if (usePP) {
       using LP = Lay16PP<C>;
-      static LF_TLS bool attrPP = false;
-      if (!attrPP) { smemAttrNamed((tinw90F16PPK<C>), LP::SMEM, "tinw90F16PPK"); attrPP = true; }
-      tinw90F16PPK<C><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
+      if (hacc) {
+        static LF_TLS bool attrPPH = false;
+        if (!attrPPH) { smemAttrNamed((tinw90F16PPK<C, true>), LP::SMEM, "tinw90F16PPK_H"); attrPPH = true; }
+        tinw90F16PPK<C, true><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
+      } else {
+        static LF_TLS bool attrPP = false;
+        if (!attrPP) { smemAttrNamed((tinw90F16PPK<C, false>), LP::SMEM, "tinw90F16PPK"); attrPP = true; }
+        tinw90F16PPK<C, false><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
+      }
     } else {
-      static LF_TLS bool attrLn = false;
-      if (!attrLn) { smemAttrNamed((tinw90F16K<C, true>), L::SMEM, "tinw90F16K_LN"); attrLn = true; }
-      tinw90F16K<C, true><<<std::min(d.rowTiles, sms), 384, L::SMEM, STREAM>>>(d);
+      if (hacc) {
+        static LF_TLS bool attrLnH = false;
+        if (!attrLnH) { smemAttrNamed((tinw90F16K<C, true, true>), L::SMEM, "tinw90F16K_LN_H"); attrLnH = true; }
+        tinw90F16K<C, true, true><<<std::min(d.rowTiles, sms), 384, L::SMEM, STREAM>>>(d);
+      } else {
+        static LF_TLS bool attrLn = false;
+        if (!attrLn) { smemAttrNamed((tinw90F16K<C, true, false>), L::SMEM, "tinw90F16K_LN"); attrLn = true; }
+        tinw90F16K<C, true, false><<<std::min(d.rowTiles, sms), 384, L::SMEM, STREAM>>>(d);
+      }
     }
   } else {
     static LF_TLS bool attr = false;

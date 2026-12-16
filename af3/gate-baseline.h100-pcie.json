@@ -39,9 +39,9 @@
   "rmsd": null
  },
  "af3-glycan": {
-  "ligand": 0.031,
-  "plddt": 48.54,
-  "ptm": "0.4112",
+  "ligand": 0.03,
+  "plddt": 47.98,
+  "ptm": "0.4129",
   "rmsd": null
  },
  "af3-kitchen-sink": {

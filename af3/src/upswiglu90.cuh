@@ -71,6 +71,68 @@ __device__ __forceinline__ uint32_t pack_f16x2(float a, float b) {
   __half2 h = __floats2half2_rn(a, b);
   return *reinterpret_cast<const uint32_t*>(&h);
 }
+__device__ __forceinline__ uint32_t sv_h2(uint32_t x2, uint32_t v2) {
+  uint32_t h2, th, sl, r2;
+  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h2) : "r"(x2), "r"(0x38003800u));
+  asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h2));
+  asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(h2), "r"(th));
+  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl), "r"(v2));
+  return r2;
+}
+template <int SD>
+__device__ __forceinline__ void wgmma_ss_n128k16_f16h(uint32_t (&d)[32], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, 0, 1, 1, 0, 0;\n"
+      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),
+        "=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),
+        "=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),
+        "=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31])
+      : "l"(da), "l"(db));
+  } else {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, 1, 1, 1, 0, 0;\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),
+        "+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),
+        "+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),
+        "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31])
+      : "l"(da), "l"(db));
+  }
+}
+template <int SD>
+__device__ __forceinline__ void wgmma_ss_n192k16_f16h(uint32_t (&d)[48], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n192k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47}, %48, %49, 0, 1, 1, 0, 0;\n"
+      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),
+        "=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),
+        "=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),
+        "=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]),
+        "=r"(d[32]),"=r"(d[33]),"=r"(d[34]),"=r"(d[35]),"=r"(d[36]),"=r"(d[37]),"=r"(d[38]),"=r"(d[39]),
+        "=r"(d[40]),"=r"(d[41]),"=r"(d[42]),"=r"(d[43]),"=r"(d[44]),"=r"(d[45]),"=r"(d[46]),"=r"(d[47])
+      : "l"(da), "l"(db));
+  } else {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n192k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47}, %48, %49, 1, 1, 1, 0, 0;\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),
+        "+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),
+        "+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),
+        "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),
+        "+r"(d[32]),"+r"(d[33]),"+r"(d[34]),"+r"(d[35]),"+r"(d[36]),"+r"(d[37]),"+r"(d[38]),"+r"(d[39]),
+        "+r"(d[40]),"+r"(d[41]),"+r"(d[42]),"+r"(d[43]),"+r"(d[44]),"+r"(d[45]),"+r"(d[46]),"+r"(d[47])
+      : "l"(da), "l"(db));
+  }
+}
 template <int SD>
 __device__ __forceinline__ void wgmma_ss_n128k16_f16(float (&d)[64], uint64_t da, uint64_t db) {
   if constexpr (SD == 0) {
@@ -513,7 +575,7 @@ upSwigluPers1K(const __grid_constant__ PParams p) {
 //   out[T, Hd] = f16(silu(x @ W_gate^T) * (x @ W_val^T) (* (x @ W_up^T)))
 // 2-WG (1 producer + 1 consumer), BM=64, BK=64 (128B SWIZZLE_128B), BN=128|192, CTA_SM=2, 104 KB SMEM.
 // Eliminates the [T, 2*Hd|3*Hd] f16 intermediate and swigluK launch with zero quantization.
-template <int BN, int ST>
+template <int BN, int ST, bool HACC = false>
 __global__ void __launch_bounds__(256, 2)
 upSwigluF16Pers1K(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -578,12 +640,18 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
     const int mt = tile % p.mTiles, nt = tile / p.mTiles;
     const int m0 = mt * BM, c0 = nt * HALF;
     float acc[BN / 2];
+    uint32_t accH[BN / 4];
 
     auto issue = [&](int s, auto sdTag) {
       constexpr int SD = decltype(sdTag)::value;
       const uint32_t a0 = sA_u + (uint32_t)(s * AB), b0 = sB_u + (uint32_t)(s * BB);
       wgmma_fence();
-      if constexpr (BN == 192) {
+      if constexpr (HACC && BN == 128) {
+        wgmma_ss_n128k16_f16h<SD>(accH, desc_sw128(a0),      desc_sw128(b0));
+        wgmma_ss_n128k16_f16h<1>(accH,  (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+        wgmma_ss_n128k16_f16h<1>(accH,  (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+        wgmma_ss_n128k16_f16h<1>(accH,  (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
+      } else if constexpr (BN == 192) {
         wgmma_ss_n192k16_f16<SD>(acc, desc_sw128(a0),      desc_sw128(b0));
         wgmma_ss_n192k16_f16<1>(acc,  (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
         wgmma_ss_n192k16_f16<1>(acc,  (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
@@ -625,17 +693,29 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
     };
 #pragma unroll
     for (int gg = 0; gg < NG32; ++gg) {
-      const int b = gg * (16 * PARTS), v = b + 16;
-      auto uf = [&](int i) -> float { if constexpr (PARTS == 3) { return acc[b + 32 + i]; } else { return 1.f; } };
       const int col0 = gg * 32 + tig * 2;
-      *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 0))  = pack_f16x2(sv16(acc[b+0],  acc[v+0],  uf(0)),  sv16(acc[b+1],  acc[v+1],  uf(1)));
-      *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 8))  = pack_f16x2(sv16(acc[b+4],  acc[v+4],  uf(4)),  sv16(acc[b+5],  acc[v+5],  uf(5)));
-      *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 16)) = pack_f16x2(sv16(acc[b+8],  acc[v+8],  uf(8)),  sv16(acc[b+9],  acc[v+9],  uf(9)));
-      *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 24)) = pack_f16x2(sv16(acc[b+12], acc[v+12], uf(12)), sv16(acc[b+13], acc[v+13], uf(13)));
-      *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 0))  = pack_f16x2(sv16(acc[b+2],  acc[v+2],  uf(2)),  sv16(acc[b+3],  acc[v+3],  uf(3)));
-      *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 8))  = pack_f16x2(sv16(acc[b+6],  acc[v+6],  uf(6)),  sv16(acc[b+7],  acc[v+7],  uf(7)));
-      *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 16)) = pack_f16x2(sv16(acc[b+10], acc[v+10], uf(10)), sv16(acc[b+11], acc[v+11], uf(11)));
-      *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 24)) = pack_f16x2(sv16(acc[b+14], acc[v+14], uf(14)), sv16(acc[b+15], acc[v+15], uf(15)));
+      if constexpr (HACC && BN == 128) {
+        const int bh = gg * 16, vh = bh + 8;
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 0))  = sv_h2(accH[bh+0], accH[vh+0]);
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 8))  = sv_h2(accH[bh+2], accH[vh+2]);
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 16)) = sv_h2(accH[bh+4], accH[vh+4]);
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 24)) = sv_h2(accH[bh+6], accH[vh+6]);
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 0))  = sv_h2(accH[bh+1], accH[vh+1]);
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 8))  = sv_h2(accH[bh+3], accH[vh+3]);
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 16)) = sv_h2(accH[bh+5], accH[vh+5]);
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 24)) = sv_h2(accH[bh+7], accH[vh+7]);
+      } else {
+        const int b = gg * (16 * PARTS), v = b + 16;
+        auto uf = [&](int i) -> float { if constexpr (PARTS == 3) { return acc[b + 32 + i]; } else { return 1.f; } };
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 0))  = pack_f16x2(sv16(acc[b+0],  acc[v+0],  uf(0)),  sv16(acc[b+1],  acc[v+1],  uf(1)));
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 8))  = pack_f16x2(sv16(acc[b+4],  acc[v+4],  uf(4)),  sv16(acc[b+5],  acc[v+5],  uf(5)));
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 16)) = pack_f16x2(sv16(acc[b+8],  acc[v+8],  uf(8)),  sv16(acc[b+9],  acc[v+9],  uf(9)));
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase,     col0 + 24)) = pack_f16x2(sv16(acc[b+12], acc[v+12], uf(12)), sv16(acc[b+13], acc[v+13], uf(13)));
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 0))  = pack_f16x2(sv16(acc[b+2],  acc[v+2],  uf(2)),  sv16(acc[b+3],  acc[v+3],  uf(3)));
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 8))  = pack_f16x2(sv16(acc[b+6],  acc[v+6],  uf(6)),  sv16(acc[b+7],  acc[v+7],  uf(7)));
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 16)) = pack_f16x2(sv16(acc[b+10], acc[v+10], uf(10)), sv16(acc[b+11], acc[v+11], uf(11)));
+        *reinterpret_cast<uint32_t*>(sO + swz128(rBase + 8, col0 + 24)) = pack_f16x2(sv16(acc[b+14], acc[v+14], uf(14)), sv16(acc[b+15], acc[v+15], uf(15)));
+      }
     }
     fence_proxy_async();
     named_bar_sync(1, 128);
@@ -663,7 +743,7 @@ struct CtParams {
 
 // ZeroY 3-WG FP16 C = X @ W^T fused SwiGLU (BM=192, BN=192 -> 96 cols, BK=64, ST=4, 192 KB SMEM, REG:132 STACK:0):
 // PERM32 weight layout in packUpW16CtK gives zero-shuffle direct STG.128 (0 extra VRAM, 100% bit-exact).
-template <int KFIX = 0, bool PERM32 = true>
+template <int KFIX = 0, bool PERM32 = true, bool HACC = false>
 __global__ void __launch_bounds__(384, 1)
 upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -700,22 +780,37 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
 
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2), sB_u = smem_u32(sB);
   float acc[96];
+  uint32_t accH[48];
   mbar_wait(bars + 0, 0);
   wgmma_fence();
-  wgmma_ss_n192k16_f16<0>(acc, desc_sw128(sA_u),      desc_sw128(sB_u));
-  wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(sA_u) + 2ull), (desc_sw128(sB_u) + 2ull));
-  wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(sA_u) + 4ull), (desc_sw128(sB_u) + 4ull));
-  wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(sA_u) + 6ull), (desc_sw128(sB_u) + 6ull));
+  if constexpr (HACC) {
+    wgmma_ss_n192k16_f16h<0>(accH, desc_sw128(sA_u),      desc_sw128(sB_u));
+    wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(sA_u) + 2ull), (desc_sw128(sB_u) + 2ull));
+    wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(sA_u) + 4ull), (desc_sw128(sB_u) + 4ull));
+    wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(sA_u) + 6ull), (desc_sw128(sB_u) + 6ull));
+  } else {
+    wgmma_ss_n192k16_f16<0>(acc, desc_sw128(sA_u),      desc_sw128(sB_u));
+    wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(sA_u) + 2ull), (desc_sw128(sB_u) + 2ull));
+    wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(sA_u) + 4ull), (desc_sw128(sB_u) + 4ull));
+    wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(sA_u) + 6ull), (desc_sw128(sB_u) + 6ull));
+  }
   wgmma_commit();
   auto stepCh = [&](int ch) {
     const int cur = ch % ST;
     mbar_wait(bars + cur, (ch / ST) & 1);
     const uint32_t aU = sA_u + (uint32_t)(cur * AB), bU = sB_u + (uint32_t)(cur * BB);
     wgmma_fence();
-    wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU),      desc_sw128(bU));
-    wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(aU) + 2ull), (desc_sw128(bU) + 2ull));
-    wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(aU) + 4ull), (desc_sw128(bU) + 4ull));
-    wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(aU) + 6ull), (desc_sw128(bU) + 6ull));
+    if constexpr (HACC) {
+      wgmma_ss_n192k16_f16h<1>(accH, desc_sw128(aU),      desc_sw128(bU));
+      wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(aU) + 2ull), (desc_sw128(bU) + 2ull));
+      wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(aU) + 4ull), (desc_sw128(bU) + 4ull));
+      wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(aU) + 6ull), (desc_sw128(bU) + 6ull));
+    } else {
+      wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU),      desc_sw128(bU));
+      wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(aU) + 2ull), (desc_sw128(bU) + 2ull));
+      wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(aU) + 4ull), (desc_sw128(bU) + 4ull));
+      wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(aU) + 6ull), (desc_sw128(bU) + 6ull));
+    }
     wgmma_commit();
     const int oldCh = ch - 1, ref = oldCh + ST;
     if (ref < nch) {
@@ -747,11 +842,20 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
       const int row = side ? r1 : r0, o = side ? 2 : 0;
       if constexpr (PERM32) {
         if (row < p.T) {
-          *reinterpret_cast<uint4*>(p.out + (size_t)row * p.Hd + outN0 + gg * 32 + tig * 8) = make_uint4(
-              pack_f16x2(sv(acc[b+0+o],  acc[b+4+o]),  sv(acc[b+0+o+1],  acc[b+4+o+1])),
-              pack_f16x2(sv(acc[b+8+o],  acc[b+12+o]), sv(acc[b+8+o+1],  acc[b+12+o+1])),
-              pack_f16x2(sv(acc[b+16+o], acc[b+20+o]), sv(acc[b+16+o+1], acc[b+20+o+1])),
-              pack_f16x2(sv(acc[b+24+o], acc[b+28+o]), sv(acc[b+24+o+1], acc[b+28+o+1])));
+          if constexpr (HACC) {
+            const int bh = gg * 16;
+            *reinterpret_cast<uint4*>(p.out + (size_t)row * p.Hd + outN0 + gg * 32 + tig * 8) = make_uint4(
+                sv_h2(accH[bh+0+side],  accH[bh+2+side]),
+                sv_h2(accH[bh+4+side],  accH[bh+6+side]),
+                sv_h2(accH[bh+8+side],  accH[bh+10+side]),
+                sv_h2(accH[bh+12+side], accH[bh+14+side]));
+          } else {
+            *reinterpret_cast<uint4*>(p.out + (size_t)row * p.Hd + outN0 + gg * 32 + tig * 8) = make_uint4(
+                pack_f16x2(sv(acc[b+0+o],  acc[b+4+o]),  sv(acc[b+0+o+1],  acc[b+4+o+1])),
+                pack_f16x2(sv(acc[b+8+o],  acc[b+12+o]), sv(acc[b+8+o+1],  acc[b+12+o+1])),
+                pack_f16x2(sv(acc[b+16+o], acc[b+20+o]), sv(acc[b+16+o+1], acc[b+20+o+1])),
+                pack_f16x2(sv(acc[b+24+o], acc[b+28+o]), sv(acc[b+24+o+1], acc[b+28+o+1])));
+          }
         }
       } else {
         const uint32_t w0 = pack_f16x2(sv(acc[b+0+o],  acc[b+4+o]),  sv(acc[b+0+o+1],  acc[b+4+o+1]));
@@ -775,7 +879,7 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
 }
 
 // Persistent 4-stage 192x192 FP16 ZeroY SwiGLU (512 thr, setmaxnreg 32/160, REG:128 STACK:0, PERM32 direct STG.128, PDL weight preload).
-template <int KFIX = 0, bool PP = false>
+template <int KFIX = 0, bool PP = false, bool HACC = false>
 __global__ void __launch_bounds__(512, 1)
 upSwigluF16ZeroYPersistK(const __grid_constant__ CtParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -854,16 +958,25 @@ upSwigluF16ZeroYPersistK(const __grid_constant__ CtParams p) {
       const bool hasNext = (tile + (int)gridDim.x) < count;
       const int m0 = BM * (tile / nTiles), n0 = BN * (tile % nTiles);
       float acc[96];
+      uint32_t accH[48];
       auto runChunk = [&](int sd) {
         const int s = (int)(u & 3u);
         mbar_wait(full + s, (u >> 2) & 1u);
         const uint64_t da = desc_sw128(sA_u + (uint32_t)(s * AB)), db = desc_sw128(sB_u + (uint32_t)(s * BB));
         wgmma_fence();
-        if (sd == 0) wgmma_ss_n192k16_f16<0>(acc, da, db);
-        else         wgmma_ss_n192k16_f16<1>(acc, da, db);
-        wgmma_ss_n192k16_f16<1>(acc, da + 2ull, db + 2ull);
-        wgmma_ss_n192k16_f16<1>(acc, da + 4ull, db + 4ull);
-        wgmma_ss_n192k16_f16<1>(acc, da + 6ull, db + 6ull);
+        if constexpr (HACC) {
+          if (sd == 0) wgmma_ss_n192k16_f16h<0>(accH, da, db);
+          else         wgmma_ss_n192k16_f16h<1>(accH, da, db);
+          wgmma_ss_n192k16_f16h<1>(accH, da + 2ull, db + 2ull);
+          wgmma_ss_n192k16_f16h<1>(accH, da + 4ull, db + 4ull);
+          wgmma_ss_n192k16_f16h<1>(accH, da + 6ull, db + 6ull);
+        } else {
+          if (sd == 0) wgmma_ss_n192k16_f16<0>(acc, da, db);
+          else         wgmma_ss_n192k16_f16<1>(acc, da, db);
+          wgmma_ss_n192k16_f16<1>(acc, da + 2ull, db + 2ull);
+          wgmma_ss_n192k16_f16<1>(acc, da + 4ull, db + 4ull);
+          wgmma_ss_n192k16_f16<1>(acc, da + 6ull, db + 6ull);
+        }
         wgmma_commit();
         ++u;
       };
@@ -892,11 +1005,20 @@ upSwigluF16ZeroYPersistK(const __grid_constant__ CtParams p) {
         for (int side = 0; side < 2; ++side) {
           const int row = side ? r1 : r0, o = side ? 2 : 0;
           if (row < p.T) {
-            *reinterpret_cast<uint4*>(p.out + (size_t)row * p.Hd + outN0 + gg * 32 + tig * 8) = make_uint4(
-                pack_f16x2(sv(acc[b+0+o],  acc[b+4+o]),  sv(acc[b+0+o+1],  acc[b+4+o+1])),
-                pack_f16x2(sv(acc[b+8+o],  acc[b+12+o]), sv(acc[b+8+o+1],  acc[b+12+o+1])),
-                pack_f16x2(sv(acc[b+16+o], acc[b+20+o]), sv(acc[b+16+o+1], acc[b+20+o+1])),
-                pack_f16x2(sv(acc[b+24+o], acc[b+28+o]), sv(acc[b+24+o+1], acc[b+28+o+1])));
+            if constexpr (HACC) {
+              const int bh = gg * 16;
+              *reinterpret_cast<uint4*>(p.out + (size_t)row * p.Hd + outN0 + gg * 32 + tig * 8) = make_uint4(
+                  sv_h2(accH[bh+0+side],  accH[bh+2+side]),
+                  sv_h2(accH[bh+4+side],  accH[bh+6+side]),
+                  sv_h2(accH[bh+8+side],  accH[bh+10+side]),
+                  sv_h2(accH[bh+12+side], accH[bh+14+side]));
+            } else {
+              *reinterpret_cast<uint4*>(p.out + (size_t)row * p.Hd + outN0 + gg * 32 + tig * 8) = make_uint4(
+                  pack_f16x2(sv(acc[b+0+o],  acc[b+4+o]),  sv(acc[b+0+o+1],  acc[b+4+o+1])),
+                  pack_f16x2(sv(acc[b+8+o],  acc[b+12+o]), sv(acc[b+8+o+1],  acc[b+12+o+1])),
+                  pack_f16x2(sv(acc[b+16+o], acc[b+20+o]), sv(acc[b+16+o+1], acc[b+20+o+1])),
+                  pack_f16x2(sv(acc[b+24+o], acc[b+28+o]), sv(acc[b+24+o+1], acc[b+28+o+1])));
+            }
           }
         }
       }
@@ -907,15 +1029,23 @@ upSwigluF16ZeroYPersistK(const __grid_constant__ CtParams p) {
   for (int tile = (int)blockIdx.x; tile < count; tile += (int)gridDim.x) {
     const int m0 = BM * (tile / nTiles), n0 = BN * (tile % nTiles);
     float acc[96];
+    uint32_t accH[48];
     {
       const int s0 = (int)(u & 3u);
       mbar_wait(full + s0, (u >> 2) & 1u);
       const uint32_t aU = sA_u + (uint32_t)(s0 * AB), bU = sB_u + (uint32_t)(s0 * BB);
       wgmma_fence();
-      wgmma_ss_n192k16_f16<0>(acc, desc_sw128(aU),           desc_sw128(bU));
-      wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 2ull,    desc_sw128(bU) + 2ull);
-      wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 4ull,    desc_sw128(bU) + 4ull);
-      wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 6ull,    desc_sw128(bU) + 6ull);
+      if constexpr (HACC) {
+        wgmma_ss_n192k16_f16h<0>(accH, desc_sw128(aU),           desc_sw128(bU));
+        wgmma_ss_n192k16_f16h<1>(accH, desc_sw128(aU) + 2ull,    desc_sw128(bU) + 2ull);
+        wgmma_ss_n192k16_f16h<1>(accH, desc_sw128(aU) + 4ull,    desc_sw128(bU) + 4ull);
+        wgmma_ss_n192k16_f16h<1>(accH, desc_sw128(aU) + 6ull,    desc_sw128(bU) + 6ull);
+      } else {
+        wgmma_ss_n192k16_f16<0>(acc, desc_sw128(aU),           desc_sw128(bU));
+        wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 2ull,    desc_sw128(bU) + 2ull);
+        wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 4ull,    desc_sw128(bU) + 4ull);
+        wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 6ull,    desc_sw128(bU) + 6ull);
+      }
       wgmma_commit();
       ++u;
     }
@@ -924,10 +1054,17 @@ upSwigluF16ZeroYPersistK(const __grid_constant__ CtParams p) {
       mbar_wait(full + s, (u >> 2) & 1u);
       const uint32_t aU = sA_u + (uint32_t)(s * AB), bU = sB_u + (uint32_t)(s * BB);
       wgmma_fence();
-      wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU),           desc_sw128(bU));
-      wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 2ull,    desc_sw128(bU) + 2ull);
-      wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 4ull,    desc_sw128(bU) + 4ull);
-      wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 6ull,    desc_sw128(bU) + 6ull);
+      if constexpr (HACC) {
+        wgmma_ss_n192k16_f16h<1>(accH, desc_sw128(aU),           desc_sw128(bU));
+        wgmma_ss_n192k16_f16h<1>(accH, desc_sw128(aU) + 2ull,    desc_sw128(bU) + 2ull);
+        wgmma_ss_n192k16_f16h<1>(accH, desc_sw128(aU) + 4ull,    desc_sw128(bU) + 4ull);
+        wgmma_ss_n192k16_f16h<1>(accH, desc_sw128(aU) + 6ull,    desc_sw128(bU) + 6ull);
+      } else {
+        wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU),           desc_sw128(bU));
+        wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 2ull,    desc_sw128(bU) + 2ull);
+        wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 4ull,    desc_sw128(bU) + 4ull);
+        wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU) + 6ull,    desc_sw128(bU) + 6ull);
+      }
       wgmma_commit();
       wgmma_wait1();
       if (wiw == 0 && lane == 0) { mbar_arrive(empty + prev); }
@@ -949,11 +1086,20 @@ upSwigluF16ZeroYPersistK(const __grid_constant__ CtParams p) {
       for (int side = 0; side < 2; ++side) {
         const int row = side ? r1 : r0, o = side ? 2 : 0;
         if (row < p.T) {
-          *reinterpret_cast<uint4*>(p.out + (size_t)row * p.Hd + outN0 + gg * 32 + tig * 8) = make_uint4(
-              pack_f16x2(sv(acc[b+0+o],  acc[b+4+o]),  sv(acc[b+0+o+1],  acc[b+4+o+1])),
-              pack_f16x2(sv(acc[b+8+o],  acc[b+12+o]), sv(acc[b+8+o+1],  acc[b+12+o+1])),
-              pack_f16x2(sv(acc[b+16+o], acc[b+20+o]), sv(acc[b+16+o+1], acc[b+20+o+1])),
-              pack_f16x2(sv(acc[b+24+o], acc[b+28+o]), sv(acc[b+24+o+1], acc[b+28+o+1])));
+          if constexpr (HACC) {
+            const int bh = gg * 16;
+            *reinterpret_cast<uint4*>(p.out + (size_t)row * p.Hd + outN0 + gg * 32 + tig * 8) = make_uint4(
+                sv_h2(accH[bh+0+side],  accH[bh+2+side]),
+                sv_h2(accH[bh+4+side],  accH[bh+6+side]),
+                sv_h2(accH[bh+8+side],  accH[bh+10+side]),
+                sv_h2(accH[bh+12+side], accH[bh+14+side]));
+          } else {
+            *reinterpret_cast<uint4*>(p.out + (size_t)row * p.Hd + outN0 + gg * 32 + tig * 8) = make_uint4(
+                pack_f16x2(sv(acc[b+0+o],  acc[b+4+o]),  sv(acc[b+0+o+1],  acc[b+4+o+1])),
+                pack_f16x2(sv(acc[b+8+o],  acc[b+12+o]), sv(acc[b+8+o+1],  acc[b+12+o+1])),
+                pack_f16x2(sv(acc[b+16+o], acc[b+20+o]), sv(acc[b+16+o+1], acc[b+20+o+1])),
+                pack_f16x2(sv(acc[b+24+o], acc[b+28+o]), sv(acc[b+24+o+1], acc[b+28+o+1])));
+          }
         }
       }
     }
@@ -1659,11 +1805,7 @@ inline void launchPersF16(const half* x, const half* w, half* out, int T, int K,
   constexpr int BM = 64, BK = 64, PARTS = (BN == 192 ? 3 : 2), HALF = BN / PARTS;
   constexpr int smem = ST * (BM * BK * 2 + BN * BK * 2) + 64 * HALF * 2 + 2 * ST * 8 + 1024;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  static LF_TLS bool attrSet = false;
-  if (!attrSet) {
-    CK(cudaFuncSetAttribute(upSwigluF16Pers1K<BN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    attrSet = true;
-  }
+  static const bool upHacc = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
   PParams p{};
   makeMap2D128F16(&p.tmX, x, T, K, BM, BK);
   makeMap2D128F16(&p.tmW, w, PARTS * Hd, K, BN, BK);
@@ -1671,9 +1813,15 @@ inline void launchPersF16(const half* x, const half* w, half* out, int T, int K,
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   const unsigned grid = (unsigned)std::min(p.numTiles, sms * 2);
-  // PDL helps small 1-wave 261-token diffusion (T<=1536, Hd<=1536); larger grids contend on SMs/L2 (-8..-14 ms without PDL).
-  if (T <= 1536 && Hd <= 1536) pdlLaunch(upSwigluF16Pers1K<BN, ST>, dim3(grid), dim3(256), smem, p);
-  else upSwigluF16Pers1K<BN, ST><<<grid, 256, smem, STREAM>>>(p);
+  auto go = [&](auto haccTag) {
+    constexpr bool H = decltype(haccTag)::value;
+    static LF_TLS bool attrSet = false;
+    if (!attrSet) { CK(cudaFuncSetAttribute(upSwigluF16Pers1K<BN, ST, H>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
+    if (T <= 1536 && Hd <= 1536) pdlLaunch(upSwigluF16Pers1K<BN, ST, H>, dim3(grid), dim3(256), smem, p);
+    else upSwigluF16Pers1K<BN, ST, H><<<grid, 256, smem, STREAM>>>(p);
+  };
+  if constexpr (BN == 128) { if (upHacc) { go(std::true_type{}); return; } }
+  go(std::false_type{});
 }
 inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
   launchPersF16<128, 4>(x, w, out, T, K, Hd);
@@ -1743,36 +1891,46 @@ inline void runCtF16(const half* x, const half* w, half* out, int T, int K, int 
     makeMap2D128F16(&p.tmX, x, T, K, 192, 64);
     p.out = out; p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 191) / 192; p.scIn = 1.f; p.scOut = 1.f;
     const int tiles = p.mTiles * (Hd / 96);
-    if (persOn && tiles > sms) {
-      if (K == 768) {
-        static const bool up16Pp = !(getenv("AF3_UP16_PP") && !atoi(getenv("AF3_UP16_PP")));
-        if (up16Pp) {
-          static LF_TLS bool attrP768Pp = false;
-          if (!attrP768Pp) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768Pp = true; }
-          if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<768, true>, dim3((unsigned)sms), dim3(512), smem, p);
-          else upSwigluF16ZeroYPersistK<768, true><<<(unsigned)sms, 512, smem, STREAM>>>(p);
+    static const bool upHacc = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+    auto launchZy = [&](auto haccTag) {
+      constexpr bool H = decltype(haccTag)::value;
+      if (persOn && tiles > sms) {
+        if (K == 768) {
+          static const bool up16Pp = !(getenv("AF3_UP16_PP") && !atoi(getenv("AF3_UP16_PP")));
+          if (up16Pp) {
+            static LF_TLS bool attrP768Pp = false;
+            if (!attrP768Pp) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<768, true, H>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768Pp = true; }
+            if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<768, true, H>, dim3((unsigned)sms), dim3(512), smem, p);
+            else upSwigluF16ZeroYPersistK<768, true, H><<<(unsigned)sms, 512, smem, STREAM>>>(p);
+          } else {
+            static LF_TLS bool attrP768 = false;
+            if (!attrP768) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<768, false, H>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768 = true; }
+            if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<768, false, H>, dim3((unsigned)sms), dim3(512), smem, p);
+            else upSwigluF16ZeroYPersistK<768, false, H><<<(unsigned)sms, 512, smem, STREAM>>>(p);
+          }
         } else {
-          if (!attrP768) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<768, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768 = true; }
-          if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<768, false>, dim3((unsigned)sms), dim3(512), smem, p);
-          else upSwigluF16ZeroYPersistK<768, false><<<(unsigned)sms, 512, smem, STREAM>>>(p);
+          static LF_TLS bool attrP0 = false;
+          if (!attrP0) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<0, false, H>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP0 = true; }
+          if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<0, false, H>, dim3((unsigned)sms), dim3(512), smem, p);
+          else upSwigluF16ZeroYPersistK<0, false, H><<<(unsigned)sms, 512, smem, STREAM>>>(p);
         }
-      } else {
-        if (!attrP0) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP0 = true; }
-        if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<0>, dim3((unsigned)sms), dim3(512), smem, p);
-        else upSwigluF16ZeroYPersistK<0><<<(unsigned)sms, 512, smem, STREAM>>>(p);
+        return;
       }
-      return;
-    }
-    const dim3 gr((unsigned)p.mTiles, (unsigned)(Hd / 96));
-    if (K == 768) {
-      if (!attrZy768) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrZy768 = true; }
-      if (usePdl) pdlLaunch(upSwigluF16ZeroYK<768, true>, gr, dim3(384), smem, p);
-      else upSwigluF16ZeroYK<768, true><<<gr, 384, smem, STREAM>>>(p);
-    } else {
-      if (!attrZy0) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYK<0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrZy0 = true; }
-      if (usePdl) pdlLaunch(upSwigluF16ZeroYK<0, true>, gr, dim3(384), smem, p);
-      else upSwigluF16ZeroYK<0, true><<<gr, 384, smem, STREAM>>>(p);
-    }
+      const dim3 gr((unsigned)p.mTiles, (unsigned)(Hd / 96));
+      if (K == 768) {
+        static LF_TLS bool attrZy768 = false;
+        if (!attrZy768) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYK<768, true, H>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrZy768 = true; }
+        if (usePdl) pdlLaunch(upSwigluF16ZeroYK<768, true, H>, gr, dim3(384), smem, p);
+        else upSwigluF16ZeroYK<768, true, H><<<gr, 384, smem, STREAM>>>(p);
+      } else {
+        static LF_TLS bool attrZy0 = false;
+        if (!attrZy0) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYK<0, true, H>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrZy0 = true; }
+        if (usePdl) pdlLaunch(upSwigluF16ZeroYK<0, true, H>, gr, dim3(384), smem, p);
+        else upSwigluF16ZeroYK<0, true, H><<<gr, 384, smem, STREAM>>>(p);
+      }
+    };
+    if (upHacc) launchZy(std::true_type{});
+    else        launchZy(std::false_type{});
     return;
   }
   static LF_TLS bool attrSet = false;
