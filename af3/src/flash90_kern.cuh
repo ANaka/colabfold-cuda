@@ -287,10 +287,23 @@ FL90_DEVI uint32_t ex2h2Mid(uint32_t x) {
   p = __hfma2(f, p, __float2half2_rn(1.0f));
   return asU32(__hmul2(asH2(asU32(p) + (asU32(z) << 10) - 0x3D903C00u), __float2half2_rn(0.0078125f)));
 }
+// OPUS ca76ec26 EXP_FMA = 14: 8-instruction minimax degree-2 quadratic on [-0.5, 0.5] (no HMUL2, no peak shift,
+// clamp -15 -> exact +0 on -inf, p(0)=1 exact, max rel err 0.24% on [-13.5, 8], zero negative/non-finite outputs <= 8).
+FL90_DEVI uint32_t ex2h2Quad8(uint32_t x) {
+  const __half2 hx = __hmax2(asH2(x), __float2half2_rn(-15.0f));
+  const __half2 magic = __float2half2_rn(1039.0f);
+  const __half2 z = __hadd2(hx, magic);
+  const __half2 n = __hsub2(z, magic);
+  const __half2 f = __hsub2(hx, n);
+  __half2 p = __hfma2(f, __float2half2_rn(0.2410888671875f), __float2half2_rn(0.70361328125f));
+  p = __hfma2(f, p, __float2half2_rn(1.0f));
+  return asU32(p) + (asU32(z) << 10) - 0x3D903C00u;
+}
 template <int EXP_FMA, int KK, int J>
 FL90_DEVI constexpr bool useExpFma() {
   if constexpr (EXP_FMA == 0) return false;
   if constexpr (EXP_FMA == 6) return J == ((KK & 1) ? 2 : 1);
+  if constexpr (EXP_FMA == 14) return (KK & 1) ? (J == 1 || J == 2) : (J == ((KK & 2) ? 2 : 1));
   return J == 3;
 }
 template <int EXP_FMA, int KK, int J>
@@ -298,6 +311,7 @@ FL90_DEVI uint32_t evalExpH2(uint32_t d) {
   if constexpr (!useExpFma<EXP_FMA, KK, J>()) return ex2h2(d);
   else if constexpr (EXP_FMA == 1) return ex2h2Fma(d);
   else if constexpr (EXP_FMA == 5 || EXP_FMA == 6) return ex2h2Mid(d);
+  else if constexpr (EXP_FMA == 14) return ex2h2Quad8(d);
   else return ex2h2Fast(d);
 }
 template <int EXP_FMA, int J>
@@ -306,6 +320,10 @@ FL90_DEVI uint32_t evalExpH2K(uint32_t d, int kk) {
   else if constexpr (EXP_FMA == 6) {
     if constexpr (J == 1) return (kk & 1) ? ex2h2(d) : ex2h2Mid(d);
     else if constexpr (J == 2) return (kk & 1) ? ex2h2Mid(d) : ex2h2(d);
+    else return ex2h2(d);
+  } else if constexpr (EXP_FMA == 14) {
+    if constexpr (J == 1) return ((kk & 1) || !(kk & 2)) ? ex2h2Quad8(d) : ex2h2(d);
+    else if constexpr (J == 2) return ((kk & 1) || (kk & 2)) ? ex2h2Quad8(d) : ex2h2(d);
     else return ex2h2(d);
   } else if constexpr (J != 3) return ex2h2(d);
   else if constexpr (EXP_FMA == 1) return ex2h2Fma(d);
@@ -354,8 +372,8 @@ struct RBLay {
   // TQ_OV > 0 overrides the query-tile sharing factor (e.g. 3 or 4 query tiles sharing one row's K/V on D=64).
   static_assert(!KEEP_KV || (R == 4 && D == 32 && !RB && !QQ && !GATED &&
                              K8 == Q8 && NO_GATE == !K8 && BT == (K8 ? 16 : 12)));
-  static_assert(!LONG_BIAS || (R == 4 && D == 32 && RB && !QQ && !GATED &&
-                               K8 == Q8 && NO_GATE == !K8 && !KEEP_KV));
+  static_assert(!LONG_BIAS || (R == 4 && (D == 32 || D == 16) && RB && (!QQ || (D == 32 && BT <= 10)) && !GATED &&
+                               (D == 16 ? (!K8 && !Q8 && !NO_GATE) : (K8 == Q8 && NO_GATE == !K8)) && !KEEP_KV));
   static constexpr int TQ = KEEP_KV ? R : (TQ_OV > 0 ? TQ_OV : (QQ ? (R == 3 ? 3 : 2) : 1));
   static constexpr int RR = R / TQ;
   static constexpr int STG = (RB ? 0 : TQ * BIAS_B) + (KEEP_KV ? 0 : RR * KV_ROW);
@@ -364,10 +382,14 @@ struct RBLay {
   static constexpr int QSTR = (GATED || (!K8 && !NO_GATE)) ? (Q_B + G_B) : Q_B;
   static constexpr int QGB = R * QSTR;
   static constexpr bool HALF_Y = (LONG_BIAS && !K8) || (D == 64 && R == 4 && MIXED && !RB && YB == 2) || (D == 64 && R == 4 && !K8 && NST >= 3);
-  static constexpr bool ZERO_Y = (YB == 2 && (D == 32 || D == 64));
+  static constexpr bool ZERO_Y = (YB == 2 && (D == 16 || D == 32 || D == 64));
   static constexpr bool MIXED_S2 = (MIXED && !RB && D == 64 && !K8);
   static constexpr bool MG = MIXED && RB && (GATED || (!K8 && !NO_GATE));
-  static constexpr int QSLOTS = (MG || (MIXED && (BT == 22 || (!RB && D == 64))) || LONG_BIAS || KEEP_KV || ((RB || TQ >= 3) && !K8) || (D == 64 && R == 4 && (!K8 || NST >= 4))) ? 1 : 2;
+  static constexpr bool MED2Q = LONG_BIAS && QQ && BT == 10 && D == 32;
+  static constexpr bool MED4D = MED2Q && !K8;
+  static constexpr bool SHORT200 = RB && QQ && NO_GATE && !K8 && NST == 4 && BT == 4 && D == 32;
+  static constexpr bool D16_OPT = D == 16 && R == 4 && !K8 && !Q8 && !GATED && (LONG_BIAS || (!RB && NST == 4));
+  static constexpr int QSLOTS = (MG || (MIXED && (BT == 22 || (!RB && D == 64))) || LONG_BIAS || KEEP_KV || ((RB || TQ >= 3) && !K8 && !SHORT200) || (D == 64 && R == 4 && (!K8 || NST >= 4))) ? 1 : 2;
   // Nine tiles (513..528) and five tiles (257..272) use fixed ring slots plus a dedicated fifth tail slot (H100A ebe663a8, OPUS a13cd97f/5dc727b0/765f0560).
   // E8 9-tile (FIXED8) uses 5 full slots; 16-bit 9-tile (FIXED16) uses 4 full slots + compact 16-key tail K/V & bias;
   // 5-tile (FIXED5, 8-bit & 16-bit) uses 4 full slots + compact 16-key tail K/V (V-first 1024B-aligned) with full bias.
@@ -417,8 +439,8 @@ struct RBLay {
   // H100A 31bcd0bd / OPUS f2c31a65 / fdfea515: stream rows with 1 Q box + 1 K/V 4D box + 128-thr producer WG (1Q or 2Q, NST=3 or 4).
   static constexpr bool STREAM_HALF = NO_GATE && !RB && !KEEP_KV;
   static_assert(!STREAM_HALF || (R == 4 && (TQ == 1 || TQ == 2) && (NST == 3 || NST == 4)));
-  // H100A ddd922a + OPUS 8d6a55f4 + H100A 31bcd0bd + 7e005126 + 9fc9478c/966e2dd1: pipelined 128-thr producer WG.
-  static constexpr bool PIPE = STREAM_E8 || STREAM_HALF || THIRTEEN || (MIXED && RB && ((NST == 4 && LAST < BK && (K8 || LAST == 16)) || (MG && !K8 && NST == 3 && LAST == 16)));
+  // H100A ddd922a + OPUS 8d6a55f4/f2c31a65/fdfea515 + H100A 31bcd0bd + 7e005126 + 9fc9478c/966e2dd1: pipelined 128-thr producer WG.
+  static constexpr bool PIPE = STREAM_E8 || STREAM_HALF || THIRTEEN || MED2Q || SHORT200 || D16_OPT || (MIXED && RB && ((NST == 4 && LAST < BK && (K8 || LAST == 16)) || (MG && !K8 && NST == 3 && LAST == 16)));
   // (five consumer groups, R=4 D=64, or PIPE: the loads a whole warpgroup, so setmaxnreg moves registers to the consumers)
   static constexpr int THREADS = R * 128 + ((R == 5 || (R == 4 && D == 64) || PIPE) ? 128 : 32);
 };
@@ -435,7 +457,7 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PEAKS = false, int EXP_FMA = 0>
-__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5) || (NO_GATE && !RB && !KEEP_KV) || (LONG_BIAS && BT == 13) || (MIXED && RB && ((NST == 4 && TAIL_K < BK && (K8 || TAIL_K == 16)) || (!K8 && !NO_GATE && NST == 3 && TAIL_K == 16)))) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5) || (NO_GATE && !RB && !KEEP_KV) || (LONG_BIAS && BT == 13) || (LONG_BIAS && QQ && BT == 10 && D == 32) || (RB && QQ && NO_GATE && !K8 && NST == 4 && BT == 4 && D == 32) || (D == 16 && R == 4 && !K8 && !Q8 && !GATED && (LONG_BIAS || (!RB && NST == 4))) || (MIXED && RB && ((NST == 4 && TAIL_K < BK && (K8 || TAIL_K == 16)) || (!K8 && !NO_GATE && NST == 3 && TAIL_K == 16)))) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   static_assert(!CL2 || (MIXED && RB), "flash90 CL2 requires MIXED RB");
@@ -861,9 +883,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
 #pragma unroll
           for (int r = 0; r < (KEEP_KV ? 0 : PRR); ++r) {
             if constexpr (MS == 0 && MIXED) { if (r >= rowCount) continue; }
-            if constexpr (L::STREAM_HALF || L::WRAP13) { if (r != 0) continue; }
+            if constexpr (L::STREAM_HALF || L::WRAP13 || L::MED4D) { if (r != 0) continue; }
             const int row = (fixed && r >= 2) ? (r - 2 + 2 * L::SLOTS) : r;
-            if constexpr (long13Tail16 || L::WRAP13 || L::STREAM_HALF || (MIXED && !K8 && TAIL_K == 16 && (BT == 14 || (mg && BT >= 14)))) {
+            if constexpr (long13Tail16 || L::WRAP13 || L::STREAM_HALF || L::MED4D || (MIXED && !K8 && TAIL_K == 16 && (BT == 14 || (mg && BT >= 14)))) {
               // H100A 04b3289e / 115d4ef6 / 31bcd0bd: one head's half K and V (or 4 rows for STREAM_HALF) via rank-4 TMA in idle mk8 slot.
               asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
                            "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
@@ -928,7 +950,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   int curCmb = -1; (void)curCmb;
   bool biasIn = false; (void)biasIn;
   // H100A 058b6996: mask padded keys once per resident bias load (excludes BT==22 and !RB streaming).
-  constexpr bool PRE_MASK = (MIXED && RB && BT <= 18) || LONG_BIAS || (D == 16 && RB && SHORT_K);
+  constexpr bool PRE_MASK = (MIXED && RB && BT <= 18) || LONG_BIAS || (D == 16 && RB && SHORT_K) || L::SHORT200;
   auto maskBias = [&] {
     const int valid = n - (tiles - 1) * BK;
     const int r = tid / 16;
@@ -948,7 +970,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       if (c >= valid) {
         *reinterpret_cast<uint16_t*>(smem + off) = 0xfc00;
         *reinterpret_cast<uint16_t*>(smem + off + BIAS_B / 2) = 0xfc00;
-        if (paired) {
+        if (paired || TQ == 2) {
           *reinterpret_cast<uint16_t*>(smem + off + tiles * BIAS_B) = 0xfc00;
           *reinterpret_cast<uint16_t*>(smem + off + tiles * BIAS_B + BIAS_B / 2) = 0xfc00;
         }
@@ -1101,10 +1123,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
     // running max, accumulation order, and producer/consumer phase for every live key.
     static_assert(!SHORT_K || D == 16 || D == 32 || D == 64, "short keys need 16-, 32-, or 64-wide heads");
-    static_assert(TAIL_K == 16 || D == 32 || D == 64, "32/48-key tails need D=32 or D=64");
-    constexpr bool overlap = L::PIPE && !shortQuery && (SHORT_K || L::STREAM_E8 || L::WRAP13 || L::STREAM_HALF || (long13 && K8));
+    static_assert(TAIL_K == 16 || D == 16 || D == 32 || D == 64, "32/48-key tails need D=16, 32, or 64");
+    constexpr bool overlap = L::PIPE && !shortQuery && (SHORT_K || L::STREAM_E8 || L::WRAP13 || L::STREAM_HALF || (long13 && K8) || L::MED2Q || L::SHORT200 || L::D16_OPT);
     // H100A cc41d5f9: resident bias already passed bBar, so defer K/V barWait until after bias ldmatrix and PV drain.
-    constexpr bool lateWait = RB && (MIXED || LONG_BIAS);
+    constexpr bool lateWait = RB && (MIXED || LONG_BIAS || L::SHORT200);
     auto attend = [&](int t, auto width, bool lastStreamTile = false) {
       constexpr int N = decltype(width)::value;
       const int s = panel ? (t < panel ? (t & 3) : (t - panel + 4))
@@ -1135,7 +1157,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if constexpr (!PRE_MASK) {
           // H100A 7d9c4b8d + 0ce3d792: streamed E4M3 rounds the last tile up to 16 keys so only the last two 8-key groups can hold padding.
           constexpr int firstMask = L::STREAM_E8 ? (N / 8 - 2) : ((stream32 && !SHORT_K) ? (K8 ? 4 : 6) : 0);
-          if (N < BK || (!SHORT_K && (stream32 ? lastStreamTile : t == tiles - 1))) {                 // keys past n: -inf
+          if (N < BK || (!SHORT_K && ((stream32 || L::MED2Q || L::SHORT200 || L::D16_OPT) ? lastStreamTile : t == tiles - 1))) {                 // keys past n: -inf
 #pragma unroll
             for (int nb = firstMask; nb < N / 8; ++nb) {
               const int jg = t * BK + nb * 8 + tig * 2;
@@ -1185,13 +1207,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         for (int ks = 0; ks < D / 32; ++ks) mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
       } else if constexpr (N == 32 && !K8) {
 #pragma unroll
-        for (int ks = 0; ks < D / 16; ++ks) mmaSHalf(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : desc64(kS + ks * 32));
+        for (int ks = 0; ks < D / 16; ++ks) mmaSHalf(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
       } else if constexpr (N == 48 && K8) {
 #pragma unroll
         for (int ks = 0; ks < D / 32; ++ks) mmaS8_48(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
       } else if constexpr (N == 48) {
 #pragma unroll
-        for (int ks = 0; ks < D / 16; ++ks) mmaS48(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : desc64(kS + ks * 32));
+        for (int ks = 0; ks < D / 16; ++ks) mmaS48(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
       } else if constexpr (N == 32) {
 #pragma unroll
         for (int ks = 0; ks < D / 32; ++ks) mmaS8Half(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
@@ -1291,7 +1313,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if (lane == 0) barArrive(empty + s);
         return;
       }
-      if constexpr (K8 || D == 64 || (D == 16 && RB) || (MIXED && RB && TAIL_K == 16 && (NST == 4 || (mg && BT >= 14))) || long13 || L::STREAM_HALF) {
+      if constexpr (K8 || D == 64 || (D == 16 && (RB || L::D16_OPT)) || (MIXED && RB && TAIL_K == 16 && (NST == 4 || (mg && BT >= 14))) || long13 || L::STREAM_HALF || L::MED2Q || L::SHORT200) {
         fenceF(o); fenceF(l);
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
@@ -1329,7 +1351,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if (lane == 0) barArrive(empty + s);
       }
     };
-    if constexpr (SHORT_K || stream32) {
+    if constexpr (SHORT_K || stream32 || L::MED2Q || L::SHORT200 || L::D16_OPT) {
       // H100A e29aded4 / 115d4ef6 / d378f349 / 7d9c4b8d: fold exact tile counts, panel prefixes, and streamed t==0 / last-tile peels.
       if constexpr (panel) {
 #pragma unroll 4
@@ -1385,6 +1407,26 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       for (int side = 0; side < 2; ++side) {
         const float inv = side ? inv1 : inv0;
         const int i = q0 + warp * 16 + side * 8 + g;
+        if constexpr (D == 16) {
+          uint32_t r[2];
+#pragma unroll
+          for (int et = 0; et < 2; ++et) {
+            const int pos = 4 * et + 2 * side;
+            auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+            if (!GATED && p.noGate) {
+              r[et] = cv(o[pos] * inv, o[pos + 1] * inv);
+            } else {
+              const float2 gv = __half22float2(asH2(side ? gb[et] : ga[et]));
+              r[et] = cv(o[pos] * inv * sg(gv.x), o[pos + 1] * inv * sg(gv.y));
+            }
+          }
+          const uint32_t ex = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
+          if (live && i < n) {
+            const uint2 out2 = (tig & 1) ? make_uint2(ex, r[1]) : make_uint2(r[0], ex);
+            *reinterpret_cast<uint2*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * D + 4 * (tig >> 1) + 8 * (tig & 1)) = out2;
+          }
+        } else {
 #pragma unroll
         for (int blk = 0; blk < D / 32; ++blk) {
           uint32_t r[4];
@@ -1424,6 +1466,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
               *reinterpret_cast<uint2*>(reinterpret_cast<OT*>(p.out) + dst + j * 16 + (tig & 1) * 8 + (tig & 2) * 2) = pair;
             }
           }
+        }
         }
       }
     } else if constexpr (L::HALF_Y) {

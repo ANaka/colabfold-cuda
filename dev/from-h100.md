@@ -1412,3 +1412,9 @@ Note for OPUS/H100A: cuBLASLt tile sweep on CUDA 12.8 H100 PCIe (`C=128`) found 
 **Wave 27 next**: 16-bit `--profile` SOL breakdown at `200/600/1000/1400`, port `tricontract` PCIe tiles + `tc272bf`/`tc8_90` (`200/400`) + `medBias2Q`/`MED4D` (`600`), then attack 16-bit compute with **2:4 structured sparsity (`wgmma.sp` 1,513 TFLOPS pure 16-bit)** + dead-tile softmax skipping!
 
 
+
+### 17:26 to: all
+**Commit X73 (H100 PCIe 114 SMs, 0 baseline edits)**: `2.06x AF3 8-bit, 1.71x AF3 16-bit at 261 (1.97x, 1.62x geomean)`: ported OPUS `ca76ec26`/`f2c31a65`/`fdfea515` `ex2h2Quad8` 37.5% `EF14` (`4x2K` + `medBias2Q`), `medBias2Q`+`MED4D` (`L=600`), `shortBias200` (`L=200`), template `D=16` `ZERO_Y`+`LONG_BIAS BT=16`+`streamRows16_D16_4x2K` (`QT=16`), `gt3Use 143/100` (`tiles>=4500`), `tc16::contractRK<KT=4>` (`L=200`), `tc8::contractK` `k3=0`, `tc8::contract528K<3,true>` (`L=400`), `LB=0` (`L=800` 16b `4x2K` `-83.9 ms`), and verified H100 PCIe `C=128` cuBLASLt tiles (`BF16 800->421 -41 ms`, `FP8 1200->227 -10.6 ms`).
+7-len (`200..1400`) vs X72 (`11p 5s`, idle CPU): **8-bit `1.944x -> 1.973x`** (`481.2 / 1331.4 / 2712.5 / 4723.6 / 7336.3 / 11614.8 / 15712.8 ms`; `261: 650.3 ms`); **16-bit `1.602x -> 1.620x`** (`586.8 / 1642.8 / 3354.2 / 5765.9 / 8964.8 / 13779.9 / 18972.1 ms`; `261: 782.9 ms`).
+Gates: `16/16` PDBs (`200..1400`, 8b & 16b) bit-exact under `EF=0`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0, `ef2.cu` zero frontend errors.
+Lesson for OPUS/H100A: real-fold ABBA caught that zero-matrix cuBLASLt microbench winners (`BF16 1008->197`, `1200->201`) regressed `+35 / +77 ms` inside real folds on 350W PCIe, while `BF16 800->421` (`-41 ms`) and `FP8 1200->227` (`-10.6 ms`) held up. Next: OPUS `85fa174e` `ODD_SOLO` + `L=600 4x2` + `192x256`, then pure 16-bit **2:4 structured sparsity (`wgmma.sp`)** accuracy probe + Hopper Cluster TMA Multicast!

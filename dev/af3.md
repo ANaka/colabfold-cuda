@@ -4170,3 +4170,18 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **7-len (`200/400/600/800/1000/1200/1400`) 16-bit**: `604.5 / 1633.6 / 3459.9 / 5869.2 / 8982.6 / 13829.1 / 19015.5 ms` -> **`1.602x`** geomean (up from `1.565x`)
 
 
+
+### Commit X73 — `EF14` quad8 exp2, `medBias2Q`/`shortBias200`, `D=16` `4x2`+`LONG_BIAS`, `gt3Use 143/100`, `tc16::contractRK<4>`, `tc8::contract528K<3,true>`, and PCIe cuBLASLt tiles
+- **Changes (`flash90_kern.cuh`, `flash90_long.cu`, `flash90.cuh`, `gout90.cuh`, `tc8_90.cuh`, `tricontract.cuh`)**:
+  - `flash90_kern.cuh` + `flash90_long.cu` + `flash90.cuh`: ported `ex2h2Quad8` 37.5% `EF14` (`AF3_FL_S16_EF=14` / `AF3_FL_S8_EF=14`, `=0` bit-exact SFU), `medBias2Q` + `MED4D` (`577..640`), `shortBias200` (`193..256` 16b), template `D=16` `ZERO_Y` + `LONG_BIAS BT=16 NST=4` + `streamRows16_D16_4x2K` (`QT=16`), and routed `769..832` 16b to `streamRows16_4x2K` (`AF3_FL_LB=0` default, `-83.9 ms` at `800`).
+  - `gout90.cuh`: relaxed `gt3Use` to `143 * w3 < 100 * w2` for `tiles >= 4500` on 114 SMs (`-3.4 / -7.9 / -18.4 / -63.1 ms` at `522 / 600 / 1000 / 1400` 8b).
+  - `tc8_90.cuh` + `tricontract.cuh`: `tc16::contractRK<KT=4>` (`193..256` 16b, `-15 ms` at `200`), `tc8::contractK` `k3=0` (`np<=256`), `tc8::contract528K<3,true>` (`385..416` 8b, `-8 ms` at `400`), and real-fold verified H100 PCIe `C=128` cuBLASLt tiles (`BF16 800->421` `-41.0 ms`; `FP8 800->421` `-1.9 ms`, `1200->227` `-10.6 ms`; dropped zero-matrix microbench `BF16 1008->197 / 1200->201` after real-fold ABBA showed `+34.6 / +76.8 ms`, and set `AF3_TC16_SPLIT=0` default after `+2.2 ms` at `261`).
+- **Dropped / Reverted experiments (do not repeat)**:
+  - `AF3_FL_D16_4X2=2` (`qt >= 16` including `1400`): `+10.5 ms` at `1400` vs `d16Stream NST=4` (kept `qt == 16` only, `-48.0 ms` at `1000`).
+  - `AF3_TC16_SPLIT=1` on `tc16::contractRK`: `+2.2 ms` at `261` 16b (70 split CTAs reload B 5x).
+  - `bf16ContractLt` on `1008->197` / `1200->201`: regressed `+34.6 / +76.8 ms` in real folds despite beating `StridedEx` on zero-initialized microbenchmarks.
+- **7-Length (`200..1400`) + `261` Sweep vs `main` (`1063c963`, warm `--serve`, `11p 5s`)**:
+  - **261**: `650.3 ms` (**`2.06x`** 8-bit) | `782.9 ms` (**`1.71x`** 16-bit)
+  - **7-len 8-bit**: `481.2 / 1331.4 / 2712.5 / 4723.6 / 7336.3 / 11614.8 / 15712.8 ms` -> **`1.973x`** geomean (up from `1.944x`)
+  - **7-len 16-bit**: `586.8 / 1642.8 / 3354.2 / 5765.9 / 8964.8 / 13779.9 / 18972.1 ms` -> **`1.620x`** geomean (up from `1.602x`)
+- **Verification**: `16/16` PDBs (`200..1400`, 8b & 16b) bit-exact under `EF=0`, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0, `ef2.cu` zero frontend errors.

@@ -23,7 +23,7 @@ constexpr int A_T = 64 * 128, A_T2 = 64 * 32, A_STAGE = 2 * A_T + A_T2;
 constexpr int C_BUF = 64 * BROWS * 2;
 constexpr int SMEM = B_ALL + 4 * A_STAGE + NWG * C_BUF + 16 * 8 + 1024;
 static_assert(SMEM <= 232448, "tc8 shared memory");
-struct Params { CUtensorMap ma, ma2, mb, mb2, mp; int np; float alpha; int trig; };
+struct Params { CUtensorMap ma, ma2, mb, mb2, mp; int np; float alpha; int trig, k3; };
 #define TC8_DEVI __device__ __forceinline__
 #if LF_TC8
 TC8_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
@@ -118,15 +118,16 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
     const int pr = rb & 1, idx = rb >> 1, st = idx & 1;
     if (idx >= 2) barWait(aEmpty + 2 * pr + st, ((idx >> 1) - 1) & 1);
     uint64_t* bar = aFull + 2 * pr + st;
-    barExpect(bar, (uint32_t)A_STAGE);
+    barExpect(bar, (uint32_t)(p.k3 ? A_STAGE : 2 * A_T));
     const uint32_t dst = su(sA) + (uint32_t)((2 * pr + st) * A_STAGE);
     tma3(dst, &p.ma, bar, 0, rb * 64, c);
     tma3(dst + A_T, &p.ma, bar, 128, rb * 64, c);
-    tma3(dst + 2 * A_T, &p.ma2, bar, 256, rb * 64, c);
+    if (p.k3) tma3(dst + 2 * A_T, &p.ma2, bar, 256, rb * 64, c);
   };
   if (tid == 0) {
-    barExpect(bFull, (uint32_t)B_ALL);
-    for (int kt = 0; kt < 3; ++kt) {
+    barExpect(bFull, (uint32_t)(p.k3 ? B_ALL : 2 * B_T));
+    const int nk = p.k3 ? 3 : 2;
+    for (int kt = 0; kt < nk; ++kt) {
       const uint32_t rowB = kt < 2 ? 128u : 32u;
       const CUtensorMap* m = kt < 2 ? &p.mb : &p.mb2;
       tma3(su(sB) + kt * B_T, m, bFull, kt * 128, 0, c);
@@ -152,7 +153,7 @@ __global__ void __launch_bounds__(NTHR, 1) contractK(const __grid_constant__ Par
     for (int ks = 1; ks < 4; ++ks) mma1(d, desc128(a0 + ks * 32), desc128(bh + ks * 32));
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) mma1(d, desc128(a0 + A_T + ks * 32), desc128(bh + B_T + ks * 32));
-    mma1(d, desc32(a0 + 2 * A_T), desc32(bh2));
+    if (p.k3) mma1(d, desc32(a0 + 2 * A_T), desc32(bh2));
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     if (idx > 0) {
       if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
@@ -201,7 +202,7 @@ constexpr int AT128_5 = BM528 * 128, AT32_5 = BM528 * 32;
 constexpr int SMEM528 = B_ALL5 + ST528 * AT128_5 + 16 * 8 + 1024;
 static_assert(SMEM528 <= 232448, "tc8::contract528K shared memory");
 
-template <bool K5>
+template <int NKT128, bool HAS32>
 __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ Params528 p) {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -226,7 +227,7 @@ __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ P
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.ma128));
     asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.mb128));
-    if constexpr (K5) {
+    if constexpr (HAS32) {
       asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.ma32));
       asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.mb32));
     }
@@ -238,7 +239,7 @@ __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ P
   PDL_WAIT();
   if (p.pdlTrig) PDL_TRIGGER();
 
-  constexpr int NKT = K5 ? 5 : 4;
+  constexpr int NKT = NKT128 + (HAS32 ? 1 : 0);
   if (wg == 3) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (tid == 384) {
@@ -249,14 +250,14 @@ __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ P
         for (int kt = 0; kt < NKT; ++kt, ++seq) {
           const int slot = seq & 3;
           if (seq >= ST528) { barWait(aEmpty + slot, ((seq - ST528) >> 2) & 1); }
-          if (kt < 4) {
+          if (kt < NKT128) {
             barExpect(aFull + slot, (uint32_t)(AT128_5 + (firstRb ? BT128_5 : 0)));
             tma3(su(sA) + (uint32_t)(slot * AT128_5), &p.ma128, aFull + slot, kt * 128, rb * BM528, c);
             if (firstRb) { tma3(su(sB) + (uint32_t)(kt * BT128_5), &p.mb128, aFull + slot, kt * 128, n0, c); }
           } else {
             barExpect(aFull + slot, (uint32_t)(AT32_5 + (firstRb ? BT32_5 : 0)));
-            tma3(su(sA) + (uint32_t)(slot * AT128_5), &p.ma32, aFull + slot, 512, rb * BM528, c);
-            if (firstRb) { tma3(su(sB) + (uint32_t)(4 * BT128_5), &p.mb32, aFull + slot, 512, n0, c); }
+            tma3(su(sA) + (uint32_t)(slot * AT128_5), &p.ma32, aFull + slot, NKT128 * 128, rb * BM528, c);
+            if (firstRb) { tma3(su(sB) + (uint32_t)(NKT128 * BT128_5), &p.mb32, aFull + slot, NKT128 * 128, n0, c); }
           }
         }
       }
@@ -281,7 +282,7 @@ __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ P
       const int slot = seq & 3, ph = (seq >> 2) & 1;
       barWait(aFull + slot, ph);
       asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-      if (kt < 4) {
+      if (kt < NKT128) {
         const uint32_t a0 = sA_wg + (uint32_t)(slot * AT128_5);
         const uint32_t b0 = sB_u + (uint32_t)(kt * BT128_5);
         const uint64_t da = desc128(a0), db = desc128(b0);
@@ -292,7 +293,7 @@ __global__ void __launch_bounds__(512, 1) contract528K(const __grid_constant__ P
         mma176<1>(acc, da + 6ull, db + 6ull);
       } else {
         const uint32_t a0 = sA_wg32 + (uint32_t)(slot * AT128_5);
-        const uint32_t b0 = sB_u + (uint32_t)(4 * BT128_5);
+        const uint32_t b0 = sB_u + (uint32_t)(NKT128 * BT128_5);
         mma176<1>(acc, desc32(a0), desc32(b0));
       }
       asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
@@ -548,11 +549,12 @@ inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, fl
     const unsigned grid = (unsigned)(pr.fullItems + (totalItems - pr.fullItems) * 3);
     static LF_TLS bool attr5 = false;
     if (!attr5) {
-      smemAttrNamed(contract528K<true>,  (size_t)SMEM528, "tc8::contract528K<true>");
-      smemAttrNamed(contract528K<false>, (size_t)SMEM528, "tc8::contract528K<false>");
+      smemAttrNamed((contract528K<4, true>),  (size_t)SMEM528, "tc8::contract528K<4,true>");
+      smemAttrNamed((contract528K<4, false>), (size_t)SMEM528, "tc8::contract528K<4,false>");
+      smemAttrNamed((contract528K<3, true>),  (size_t)SMEM528, "tc8::contract528K<3,true>");
       attr5 = true;
     }
-    auto k = (np > 512) ? contract528K<true> : contract528K<false>;
+    auto k = (np > 512) ? contract528K<4, true> : (np <= 416 ? contract528K<3, true> : contract528K<4, false>);
     if (env == 2 || env528 == 2) k<<<grid, 512, (size_t)SMEM528, STREAM>>>(pr);
     else pdlLaunch(k, dim3(grid), dim3(512), (size_t)SMEM528, pr);
     return true;
@@ -574,7 +576,7 @@ inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, fl
   pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dimsC, strC, { (uint32_t)BROWS, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   pr.np = np; pr.alpha = alpha;
   static const int trigEnv = pdlTrigMode("AF3_TC8_TRIG", sms >= 128 ? 0 : 1);
-  pr.trig = trigEnv;
+  pr.trig = trigEnv; pr.k3 = np > 256;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed(contractK, (size_t)SMEM, "tc8::contractK"); attr = true; }
   if (env == 2) contractK<<<(unsigned)C, NTHR, (size_t)SMEM, STREAM>>>(pr);
@@ -730,25 +732,32 @@ constexpr int RC = 64 * NEMAX * 2;
 constexpr int SMEMR = RB_ALL + RST * RA_T + RC;
 static_assert(SMEMR <= 232448 && (RB_T % 1024) == 0 && ((NEMAX / 2 * 128) % 1024) == 0 && ((NEMAX / 2 * 32) % 256) == 0,
               "tc16::contractRK shared memory");
-struct ParamsR { CUtensorMap ma, ma4, mb, mb4, mp96, mp80, mpA, mpB, mpC; int items, R; float alpha; int trig, sw, nst; };
+struct ParamsR { CUtensorMap ma, ma4, mb, mb4, mp96, mp80, mpA, mpB, mpC; int items, R, fullItems; float alpha; int trig, sw, nst; };
 #if LF_TC8
-template <int N>
+template <int N, int KT = 5>
 TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4, uint64_t* aFull, uint64_t* aEmpty, uint8_t* myC,
                      int wg, int col0, int wiw, int g, int q, bool lead) {
   constexpr int NR = N / 2;
   const int bid = (int)blockIdx.x, gridN = (int)gridDim.x;
-  const int nItems = (p.items - bid + gridN - 1) / gridN;
+  const bool splitMode = p.fullItems > 0;
+  const int nItems = splitMode ? 1 : (p.items - bid + gridN - 1) / gridN;
   const float al = p.alpha;
   const uint32_t rr = (uint32_t)(16 * wiw + g);
   bool stored = false;
   const int nst = p.nst;
   int seq = 0, slot = 0, lap = 0, prev = 0;
   for (int it = 0; it < nItems; ++it) {
-    const int c = bid + it * gridN;
-    for (int rb = 0; rb < p.R; ++rb) {
+    int c, rb0, rbEnd;
+    if (splitMode) {
+      if (bid < p.fullItems) { c = bid; rb0 = 0; rbEnd = p.R; }
+      else { const int sid = bid - p.fullItems; c = p.fullItems + sid / p.R; rb0 = sid % p.R; rbEnd = rb0 + 1; }
+    } else {
+      c = bid + it * gridN; rb0 = 0; rbEnd = p.R;
+    }
+    for (int rb = rb0; rb < rbEnd; ++rb) {
       float d[NR];
 #pragma unroll
-      for (int kt = 0; kt < 5; ++kt, ++seq, prev = slot, slot = (slot + 1 == nst ? 0 : slot + 1), lap += (slot == 0)) {
+      for (int kt = 0; kt < KT; ++kt, ++seq, prev = slot, slot = (slot + 1 == nst ? 0 : slot + 1), lap += (slot == 0)) {
         barWait(aFull + slot, lap & 1);
         asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
         const uint32_t a0 = sA_u + (uint32_t)(slot * RA_T);
@@ -771,7 +780,7 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
       }
       asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
       if (lead) { barArrive(aEmpty + prev); }
-      if (p.trig == 2 && rb + 1 == p.R && it + 1 == nItems) { PDL_TRIGGER(); }
+      if (p.trig == 2 && rb + 1 == rbEnd && it + 1 == nItems) { PDL_TRIGGER(); }
 #pragma unroll
       for (int i = 0; i < NR; ++i) { asm volatile("" : "+f"(d[i]) :: "memory"); }
       if (stored) {
@@ -831,6 +840,7 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
   if (lead) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 }
 #endif
+template <int KT = 5>
 __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ ParamsR p) {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -853,28 +863,36 @@ __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ Par
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (tid == 384) {
       const int bid = (int)blockIdx.x, gridN = (int)gridDim.x;
-      const int nItems = (p.items - bid + gridN - 1) / gridN;
+      const bool splitMode = p.fullItems > 0;
+      const int nItems = splitMode ? 1 : (p.items - bid + gridN - 1) / gridN;
       const int nst = p.nst;
       int seq = 0, slot = 0, lap = 0;
       for (int it = 0; it < nItems; ++it) {
-        const int c = bid + it * gridN;
-        for (int rb = 0; rb < p.R; ++rb) {
+        int c, rb0, rbEnd;
+        if (splitMode) {
+          if (bid < p.fullItems) { c = bid; rb0 = 0; rbEnd = p.R; }
+          else { const int sid = bid - p.fullItems; c = p.fullItems + sid / p.R; rb0 = sid % p.R; rbEnd = rb0 + 1; }
+        } else {
+          c = bid + it * gridN; rb0 = 0; rbEnd = p.R;
+        }
+        for (int rb = rb0; rb < rbEnd; ++rb) {
+          const bool firstRb = (rb == rb0);
 #pragma unroll
-          for (int kt = 0; kt < 5; ++kt, ++seq, slot = (slot + 1 == nst ? 0 : slot + 1), lap += (slot == 0)) {
-            if (it > 0 && rb == 0 && nst > 5) { const int t = seq - 5; barWait(aEmpty + t % nst, (uint32_t)((t / nst) & 1)); }
+          for (int kt = 0; kt < KT; ++kt, ++seq, slot = (slot + 1 == nst ? 0 : slot + 1), lap += (slot == 0)) {
+            if (it > 0 && firstRb && nst > KT) { const int t = seq - KT; barWait(aEmpty + t % nst, (uint32_t)((t / nst) & 1)); }
             if (seq >= nst) { barWait(aEmpty + slot, (uint32_t)((lap - 1) & 1)); }
             const uint32_t dst = su(sA) + (uint32_t)(slot * RA_T);
             if (kt < 4) {
-              barExpect(aFull + slot, (uint32_t)(RA_T + (rb == 0 ? RB_T : 0)));
+              barExpect(aFull + slot, (uint32_t)(RA_T + (firstRb ? RB_T : 0)));
               tma3(dst, &p.ma, aFull + slot, kt * 64, rb * 64, c);
-              if (rb == 0) {
+              if (firstRb) {
                 tma3(su(sB) + (uint32_t)(kt * RB_T), &p.mb, aFull + slot, kt * 64, 0, c);
                 tma3(su(sB) + (uint32_t)(kt * RB_T + NEMAX / 2 * 128), &p.mb, aFull + slot, kt * 64, NEMAX / 2, c);
               }
             } else {
-              barExpect(aFull + slot, (uint32_t)(64 * 32 + (rb == 0 ? RB_T4 : 0)));
+              barExpect(aFull + slot, (uint32_t)(64 * 32 + (firstRb ? RB_T4 : 0)));
               tma3(dst, &p.ma4, aFull + slot, 256, rb * 64, c);
-              if (rb == 0) {
+              if (firstRb) {
                 tma3(su(sB) + (uint32_t)(4 * RB_T), &p.mb4, aFull + slot, 256, 0, c);
                 tma3(su(sB) + (uint32_t)(4 * RB_T + NEMAX / 2 * 32), &p.mb4, aFull + slot, 256, NEMAX / 2, c);
               }
@@ -890,8 +908,8 @@ __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ Par
   const uint32_t bw = su(sB) + (uint32_t)(col0 * 128), bw4 = su(sB) + (uint32_t)(4 * RB_T + col0 * 32);
   uint8_t* myC = sC + 64 * col0 * 2;
   const bool lead = (wiw == 0 && lane == 0);
-  if (wg < 2) { ringWg<96>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
-  else { ringWg<80>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
+  if (wg < 2) { ringWg<96, KT>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
+  else { ringWg<80, KT>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
 #endif
 }
 
@@ -912,7 +930,8 @@ inline bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, fl
   static const int trigEnv = pdlTrigMode("AF3_TC16_TRIG");
   pr.trig = trigEnv;
   static const int envR = getenv("AF3_TC16_R") ? atoi(getenv("AF3_TC16_R")) : 1;
-  if (envR && ne > 256) {
+  static const int envSplit = getenv("AF3_TC16_SPLIT") ? atoi(getenv("AF3_TC16_SPLIT")) : 0;
+  if (envR && ne >= 193) {
     static const int sms = [] { int dev = 0, n = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
     ParamsR q;
     q.ma = pr.ma; q.ma4 = pr.ma4; q.mp96 = pr.mp96; q.mp80 = pr.mp80;
@@ -926,9 +945,17 @@ inline bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, fl
     q.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, strA, { 64, (uint32_t)(NEMAX / 2), 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     q.mb4 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, strA, { 16, (uint32_t)(NEMAX / 2), 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
     q.items = C; q.R = (ne + 63) / 64; q.alpha = alpha; q.trig = trigEnv;
+    const bool doSplit = envSplit && C > sms && (C - sms) * q.R <= sms;
+    q.fullItems = doSplit ? sms : 0;
+    const unsigned grid = (unsigned)(doSplit ? (sms + (C - sms) * q.R) : std::min(C, sms));
     static LF_TLS bool attrR = false;
-    if (!attrR) { smemAttrNamed(contractRK, (size_t)SMEMR, "tc16::contractRK"); attrR = true; }
-    pdlLaunch(contractRK, dim3((unsigned)std::min(C, sms)), dim3(512), (size_t)SMEMR, q);
+    if (!attrR) {
+      smemAttrNamed(contractRK<5>, (size_t)SMEMR, "tc16::contractRK<5>");
+      smemAttrNamed(contractRK<4>, (size_t)SMEMR, "tc16::contractRK<4>");
+      attrR = true;
+    }
+    if (ne > 256) pdlLaunch(contractRK<5>, dim3(grid), dim3(512), (size_t)SMEMR, q);
+    else          pdlLaunch(contractRK<4>, dim3(grid), dim3(512), (size_t)SMEMR, q);
     return true;
   }
   pr.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, strA, { 64, 96, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

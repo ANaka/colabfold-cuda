@@ -120,7 +120,12 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(STREAM, &cap);
     const bool canTime = pickOn && pickAlgo && beta == 0.f && cap == cudaStreamCaptureStatusNone;
-    cublasLtMatmulHeuristicResult_t res[8]; int got = 0;
+    cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+    static const int tile8Env = getenv("AF3_TC8_LT_TILE") ? atoi(getenv("AF3_TC8_LT_TILE")) : -1;
+    const bool contr8 = batch == 128 && m == n && n == k && lda == m && ldb == m && ldc == m &&
+                        sA == (long long)m * m && sB == sA && sC == sA && ct == CUDA_R_16BF;
+    const int wantTile8 = contr8 ? (tile8Env >= 0 ? tile8Env :
+        (m == 1200 ? 227 : m == 1008 ? 24 : m == 800 ? 421 : m == 528 ? 201 : m == 400 ? 220 : 0)) : 0;
     if (canTime || !pickAlgo) {
       size_t wsLim = 32 << 20;
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
@@ -129,12 +134,23 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     if (!got) {
       for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {
         CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-        if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) break;
+        if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, wantTile8 ? 16 : 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) break;
       }
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
     if (!got) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
-    pl.algo = res[0].algo; pl.ws = res[0].workspaceSize;
+    int pick = 0;
+    if (!canTime && wantTile8) {
+      for (int i = 0; i < got; ++i) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+        uint32_t tile = 0, splitk = 1; size_t sz = 0;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
+            tile == (uint32_t)wantTile8 &&
+            cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
+            splitk <= 1) { pick = i; break; }
+      }
+    }
+    pl.algo = res[pick].algo; pl.ws = res[pick].workspaceSize;
     if (canTime && got > 1) {
       size_t maxWs = 0;
       for (int i = 0; i < got; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize > maxWs) maxWs = res[i].workspaceSize;
@@ -162,10 +178,60 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   const void* cPtr = (beta == 0.f) ? nullptr : Cm;
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
+// H100 PCIe (CUDA 12.8) C=128 BF16 cuBLASLt tile table for square triangle contractions where Lt beats cublasGemmStridedBatchedEx
+// (keeps StridedEx for C>=256 wide models and np=1408 where StridedEx wins). Deterministic zero-workspace splitk=1 plans (byte-exact).
+inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+                           const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p) {
+  static const bool on = !(getenv("AF3_TC16_LT") && !atoi(getenv("AF3_TC16_LT"))) && hopperKernels();
+  if (!on || C != 128 || np <= 272 || ldA != np || ldC != np || csA != (size_t)np * np || csC != csA || (double)np * np * np >= 1e10) return false;
+  static const int tileEnv = getenv("AF3_TC16_LT_TILE") ? atoi(getenv("AF3_TC16_LT_TILE")) : -1;
+  // Real-fold ABBA verified on H100 PCIe (CUDA 12.8): np=800 tile 421 saves -41 ms (-31.6 ms trunk);
+  // 608/1008/1200/1408 stay on StridedEx (zero-matrix microbench tile 197/201 regressed +35/+77 ms in real folds).
+  const int wantTile = tileEnv >= 0 ? tileEnv : (np == 800 ? 421 : 0);
+  if (!wantTile) return false;
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<int, size_t, int, int>, Plan> plans;
+  if (!lt) CB(cublasLtCreate(&lt));
+  auto it = plans.find({np, csA, C, wantTile});
+  if (it == plans.end()) {
+    Plan pl{};
+    CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    CB(cublasLtMatrixLayoutCreate(&pl.l, CUDA_R_16BF, np, np, np));
+    int batch = C; long long stride = (long long)csA;
+    CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+    CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws = 0;
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+    const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, 16, res, &got);
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    if (hs == CUBLAS_STATUS_NOT_SUPPORTED) got = 0; else CB(hs);
+    for (int i = 0; i < got && !pl.ok; ++i) {
+      if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+      uint32_t tile = 0, splitk = 1; size_t sz = 0;
+      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
+          tile == (uint32_t)wantTile &&
+          cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
+          splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
+    }
+    it = plans.emplace(std::make_tuple(np, csA, C, wantTile), pl).first;
+  }
+  if (!it->second.ok) return false;
+  const Plan& pl = it->second;
+  const float zero = 0.f;
+  CB(cublasLtMatmul(lt, pl.op, &alpha, b, pl.l, a, pl.l, &zero, p, pl.l, p, pl.l, &pl.algo, nullptr, 0, STREAM));
+  return true;
+}
 inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0) {
   if (!fp8) {
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
     if (tc16::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
+    if (bf16ContractLt(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, y, ldA, csA, x, ldA, csA, p, ldC, csC, C);
     return;
   }

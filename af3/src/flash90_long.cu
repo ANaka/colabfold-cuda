@@ -102,7 +102,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
   constexpr int O_BARS = O_Q + QSLOTS * Q_PAIR;
   constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8;
   static_assert(TOTAL_B <= 232448, "streamRows16_4x2K smem");
-  extern __shared__ __align__(128) uint8_t smem[];
+  extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full   = reinterpret_cast<uint64_t*>(smem + O_BARS);
   uint64_t* empty  = full + NST;
   uint64_t* qFull  = empty + NST;
@@ -386,7 +386,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
 
 void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
                               cudaStream_t stream, bool usePdl) {
-  static const int s16Ef = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : 6;
+  static const int s16Ef = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : 14;
   constexpr size_t SMEM = 215120;
   auto go = [&](auto lastTag, auto rhTag, auto efTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -397,8 +397,9 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
   };
   auto goEf = [&](auto lastTag, auto rhTag) {
-    if (s16Ef == 6) go(lastTag, rhTag, std::integral_constant<int, 6>{});
-    else            go(lastTag, rhTag, std::integral_constant<int, 0>{});
+    if (s16Ef == 14) go(lastTag, rhTag, std::integral_constant<int, 14>{});
+    else if (s16Ef == 6) go(lastTag, rhTag, std::integral_constant<int, 6>{});
+    else                 go(lastTag, rhTag, std::integral_constant<int, 0>{});
   };
   auto goRh = [&](auto lastTag) {
     if (rowHeads) goEf(lastTag, std::true_type{});
@@ -425,7 +426,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
   constexpr int O_BARS = O_Q + QSLOTS * Q_PAIR;
   constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8;
   static_assert(TOTAL_B <= 232448, "streamRows8_4x2K smem");
-  extern __shared__ __align__(128) uint8_t smem[];
+  extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full   = reinterpret_cast<uint64_t*>(smem + O_BARS);
   uint64_t* empty  = full + NST;
   uint64_t* qFull  = empty + NST;
@@ -680,7 +681,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
 
 void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads,
                              cudaStream_t stream, bool usePdl) {
-  static const int s8Ef = getenv("AF3_FL_S8_EF") ? atoi(getenv("AF3_FL_S8_EF")) : 6;
+  static const int s8Ef = getenv("AF3_FL_S8_EF") ? atoi(getenv("AF3_FL_S8_EF")) : 14;
   constexpr size_t SMEM = 198752;
   auto go = [&](auto lastTag, auto rhTag, auto efTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -691,8 +692,9 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads,
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
   };
   auto goEf = [&](auto lastTag, auto rhTag) {
-    if (s8Ef == 6) go(lastTag, rhTag, std::integral_constant<int, 6>{});
-    else           go(lastTag, rhTag, std::integral_constant<int, 0>{});
+    if (s8Ef == 14) go(lastTag, rhTag, std::integral_constant<int, 14>{});
+    else if (s8Ef == 6) go(lastTag, rhTag, std::integral_constant<int, 6>{});
+    else                go(lastTag, rhTag, std::integral_constant<int, 0>{});
   };
   auto goRh = [&](auto lastTag) {
     if (rowHeads) goEf(lastTag, std::true_type{});
