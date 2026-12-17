@@ -2770,7 +2770,7 @@ __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restr
   float* Lw = Mw + NW * 16;                                     // [NW][16]
   float* Aw = Lw + NW * 16;                                     // [NW][16][D]
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-  float* Bw = Aw + NW * 16 * D + warp * 16 * 64;               // (BPF) this warp's [16][64] logit tile, chunks swizzled
+  float* Bw = BPF ? Aw + NW * 16 * D + warp * 16 * 64 : nullptr;   // (BPF) this warp's [16][64] logit tile, chunks swizzled
   const bool doFill = h != hPrev;
   if (PERS && doFill && hPrev >= 0) __syncthreads();   // (every warp done with the last head's K/V)
   hPrev = h;
@@ -3177,17 +3177,21 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     static const bool stPersEnv = !(getenv("AF3_ST_PERS") && !atoi(getenv("AF3_ST_PERS")));
     auto stSmem = [&](int qg, bool bpf) { return (size_t)2 * NP * d * sizeof(half) + (size_t)qg * NW * 16 * (2 + d + (bpf ? 64 : 0)) * sizeof(float); };
     const int stQG = stQGWant == 2 && fitsSmem(stSmem(2, false)) ? 2 : 1;
-    // (BPF only with QG 2: at 600 (QG 1, two blocks an SM) it lost, 35.7 -> 37.3 us; at 1400 108 -> 100. PERS with QG 2)
-    const bool stBpf = (stBpfEnvI >= 0 ? stBpfEnvI != 0 : stQG == 2) && fitsSmem(stSmem(stQG, true));
+    // (claude, GH200 ncu 16b, a call: 200 10.5 -> 8.8 us (QG 1: WF1 + BPF), 600 37.0 -> 33.5 (WF1 + BPF; BPF without the
+    // cp.async fill had lost there, 35.7 -> 37.3), 800 50.3 -> 43.4, 1400 108 -> ~85 (QG 2: PERS + BPF). Folds, same binary
+    // ABBAAB, bytes equal: 600 8b -0.27% / 16b -0.25%, 800 8b -0.20%, 1400 8b -0.21%, 200 and 800-1000 16b level.
+    // AF3_ST_WF1=0: the plain K/V fill at QG 1; AF3_ST_BPF=0, AF3_ST_PERS=0: off)
+    // (WF1 / BPF defaults on Hopper only - measured on a GH200; elsewhere they stay opt-in: AF3_ST_WF1=1, AF3_ST_BPF=1)
+    static const bool stWf1 = getenv("AF3_ST_WF1") ? atoi(getenv("AF3_ST_WF1")) != 0 : stHop;
+    const bool stBpf = (stBpfEnvI >= 0 ? stBpfEnvI != 0 : stHop && (stQG == 2 || stWf1)) && fitsSmem(stSmem(stQG, true));
     const bool stPers = stPersEnv && stQG == 2;
     const size_t smem = stSmem(stQG, stBpf);
     if (stFused && d == 24 && n <= stFusedMax && ccMajor() >= 8 && fitsSmem(smem)) {
       T* o = scratch<T>("st.o", (size_t)n * Wd);
-      static LF_TLS size_t granted[6] = {};    // (each instantiation its own attribute)
+      static LF_TLS std::map<const char*, size_t> granted;    // (each instantiation its own attribute, by its name)
       // (smemAttrNamed: under its lock and only ever raising - a raw attribute here could lower another --multi worker's grant)
       auto go = [&](auto kern, const char* name, int qg) {
-        const int gi = qg + (stBpf ? 3 : 0);
-        if (smem > 48 * 1024 && smem > granted[gi]) { smemAttrNamed(kern, smem, name); granted[gi] = smem; }
+        if (smem > 48 * 1024 && smem > granted[name]) { smemAttrNamed(kern, smem, name); granted[name] = smem; }
         const unsigned gx = (unsigned)((n + 16 * qg - 1) / (16 * qg));
         // (PERS: a block an SM; rounded down to a multiple of the heads when that keeps the most groups a block - every run then
         // one head, one K/V fill a block, and the spare SMs the pair chain's (ChatGPT: 132 -> 128 at 800-1400, maxima unchanged))
@@ -3201,6 +3205,9 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
       if (stPers) {
         if (stBpf) go(singleAttnFusedK<24, true, 2, true, true>, "singleAttnFusedK<24,true,2,bpf,pers>", 2);
         else go(singleAttnFusedK<24, true, 2, false, true>, "singleAttnFusedK<24,true,2,pers>", 2);
+      } else if (stQG == 1 && stWf1) {
+        if (stBpf) go(singleAttnFusedK<24, true, 1, true>, "singleAttnFusedK<24,true,1,bpf>", 1);
+        else go(singleAttnFusedK<24, true, 1>, "singleAttnFusedK<24,true,1>", 1);
       } else if (stBpf) {
         if (stQG == 2) go(singleAttnFusedK<24, true, 2, true>, "singleAttnFusedK<24,true,2,bpf>", 2);
         else go(singleAttnFusedK<24, false, 1, true>, "singleAttnFusedK<24,bpf>", 1);
