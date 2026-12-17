@@ -3,6 +3,7 @@
 #include "../esm2.cuh"
 #include "../esm3_input.cuh"
 #include "../sae.cuh"
+#include "sae_upload.cuh"
 #include "../../cpp/featurise/fetch.h"
 #include <fstream>
 
@@ -231,7 +232,8 @@ static int run(int argc, char** argv) {
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   void* workspace; CK(cudaMalloc(&workspace, 64 << 20)); CB(cublasSetWorkspace(H, workspace, 64 << 20));
-  for (int i = 0; i < (int)M.segs.size(); ++i) M.upload(i);
+  if (!encoder || !sae::uploadTower(layer, layers))
+    for (int i = 0; i < (int)M.segs.size(); ++i) M.upload(i);
   int ffn = 0;
   if (!esm2Model) {
     CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
