@@ -100,6 +100,35 @@ __device__ __forceinline__ void prodH(uint32_t (&acc)[32], const uint32_t (&fa)[
   mmaRSH<WCH + G * 16384>(acc, fa[4], lo, hi); mmaRSH<WCH + G * 16384 + 32>(acc, fa[5], lo, hi);
   mmaRSH<WCH + G * 16384 + 64>(acc, fa[6], lo, hi); mmaRSH<WCH + G * 16384 + 96>(acc, fa[7], lo, hi);
 }
+template <int OFF>
+__device__ __forceinline__ void mmaRS64H_0(uint32_t (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
+    "wgmma.mma_async.sync.aligned.m64n64k16.f16.f16.f16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 0, 1, 1, 0;\n}\n"
+    : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]),
+      "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
+template <int OFF>
+__device__ __forceinline__ void mmaRS64H(uint32_t (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
+    "wgmma.mma_async.sync.aligned.m64n64k16.f16.f16.f16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 1, 1, 1, 0;\n}\n"
+    : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+      "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
+template <int P, int WCH>
+__device__ __forceinline__ void prod64H(uint32_t (&acc)[16], const uint32_t (&fa)[KS][4], uint32_t lo, uint32_t hi) {
+  mmaRS64H_0<P * 8192>(acc, fa[0], lo, hi); mmaRS64H<P * 8192 + 32>(acc, fa[1], lo, hi);
+  mmaRS64H<P * 8192 + 64>(acc, fa[2], lo, hi); mmaRS64H<P * 8192 + 96>(acc, fa[3], lo, hi);
+  mmaRS64H<WCH + P * 8192>(acc, fa[4], lo, hi); mmaRS64H<WCH + P * 8192 + 32>(acc, fa[5], lo, hi);
+  mmaRS64H<WCH + P * 8192 + 64>(acc, fa[6], lo, hi); mmaRS64H<WCH + P * 8192 + 96>(acc, fa[7], lo, hi);
+}
+__device__ __forceinline__ void fenceR16(uint32_t (&d)[16]) {
+#pragma unroll
+  for (int i = 0; i < 16; ++i) asm volatile("" : "+r"(d[i]) :: "memory");
+}
 #endif
 
 __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
@@ -541,7 +570,118 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       }
     }
     if (k == 0 && p.wLate > 0) barWait(wBar, 0);
-    if constexpr (HACC && !P16 && FOLD && interleaved && !GATE && !N64PP) {
+    if constexpr (N64PP && FOLD && PK && HACC && interleaved) {
+      // OPUS 3bfa609a + NEON P16: N64PP + HACC with Wgate pre-scaled 0.5f in packed4iFolded64<true> (zero 0.5 HMUL2, 16-reg accumulators).
+      auto planes64H = [&](auto pcTag, uint32_t (&acc)[16]) {
+        constexpr int pc = decltype(pcTag)::value, Gp = pc >> 1, n4 = (pc & 1) * 4, blk = pc >> 2;
+        fenceR16(acc);
+        if constexpr (P16) {
+          if constexpr (pc == 4) {
+            if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+            barSync(1 + wg);
+          }
+          const uint32_t mrow = lane & 7, mch = mrow >> 1;
+          const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
+          uint32_t pA[4], pB[4];
+          auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
+            uint32_t t, r;
+            asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(g2));
+            asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(t));
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&r));
+            return packB2(f.x, f.y);
+          };
+#pragma unroll
+          for (int m = 0; m < 4; ++m) {
+            const int nb = m, nbb = SWZ ? (nb ^ 1) : nb, ng = m + 4, ngb = SWZ ? (ng ^ 1) : ng;
+            const uint32_t pa = SWZ ? __byte_perm(acc[2 * nb],     acc[2 * nbb],     0x7610u) : acc[2 * nb];
+            const uint32_t pb = SWZ ? __byte_perm(acc[2 * nb + 1], acc[2 * nbb + 1], 0x7610u) : acc[2 * nb + 1];
+            const uint32_t ga = SWZ ? __byte_perm(acc[2 * ng],     acc[2 * ngb],     0x7610u) : acc[2 * ng];
+            const uint32_t gb = SWZ ? __byte_perm(acc[2 * ng + 1], acc[2 * ngb + 1], 0x7610u) : acc[2 * ng + 1];
+            pA[m] = gate2H(pa, ga, hmA);
+            pB[m] = gate2H(pb, gb, hmB);
+          }
+          if constexpr (SWZ) {
+            const uint32_t chLoc = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
+            const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4) + chLoc;
+            const uint32_t rowBase = st + ((mrow & 1) ? 8192u : 0u) + ch * 128u;
+            const uint32_t colA = (2u * wiw) ^ (tail ? 0u : (chLoc & 7u));
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(rowBase + 16u * colA), "r"(pA[0]), "r"(pA[1]), "r"(pA[2]), "r"(pA[3]) : "memory");
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(rowBase + 16u * (colA ^ 1u)), "r"(pB[0]), "r"(pB[1]), "r"(pB[2]), "r"(pB[3]) : "memory");
+          } else {
+            const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
+            const uint32_t at = st + ((mrow & 1) ? 8192u : 0u) + ch * 128u + 32u * wiw;
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(at), "r"(pA[0]), "r"(pA[1]), "r"(pA[2]), "r"(pA[3]) : "memory");
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(at + 16u), "r"(pB[0]), "r"(pB[1]), "r"(pB[2]), "r"(pB[3]) : "memory");
+          }
+          if constexpr (pc == 3 || pc == 7) {
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            barSync(1 + wg);
+            if (issuer) {
+              store3(tail ? maEdge : &p.ma, st, j0, i, 64 * blk);
+              store3(tail ? mbEdge : &p.mb, st + 8192u, j0, i, 64 * blk);
+              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            }
+          }
+        } else {
+          uint8_t* sA = stp + blk * 8192;
+          const uint32_t mrow = lane & 7, mch = mrow >> 1;
+          const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
+          uint32_t wAB[4];
+          auto gateE8H = [](uint32_t p2, uint32_t g2, uint32_t hm) -> uint16_t {
+            uint32_t t, r;
+            asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(g2));
+            asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(t));
+            uint16_t e;
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(r));
+            return e;
+          };
+#pragma unroll
+          for (int m = 0; m < 4; ++m) {
+            const uint16_t eA = gateE8H(acc[2 * m],     acc[2 * (m + 4)],     hmA);
+            const uint16_t eB = gateE8H(acc[2 * m + 1], acc[2 * (m + 4) + 1], hmB);
+            wAB[m] = (uint32_t)eA | ((uint32_t)eB << 16);
+          }
+          uint32_t pk[4];
+#pragma unroll
+          for (int m = 0; m < 4; ++m) {
+            const int mb = SWZ ? (m ^ 1) : m;
+            pk[m] = __byte_perm(wAB[m], wAB[mb], 0x7520u);
+          }
+          if constexpr (SWZ) {
+            const uint32_t ch = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
+            const uint32_t at = ((mrow & 1) ? 4096u : 0u) + 64u * ch + 16u * (wiw ^ (tail ? 0u : ((ch >> 1) & 3u))) + 2048u * (uint32_t)(Gp & 1) + 256u * (uint32_t)n4;
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(su(sA) + at), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+          } else {
+            const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
+            const uint32_t at = ((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * wiw;
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(su(sA) + at), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+          }
+          if constexpr (pc == 3 || pc == 7) {
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            barSync(1 + wg);
+            if (issuer) {
+              store3(tail ? maEdge : &p.ma, su(sA), j0, i, 64 * blk);
+              store3(tail ? mbEdge : &p.mb, su(sA) + 4096u, j0, i, 64 * blk);
+              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            }
+          }
+        }
+      };
+      uint32_t accAH[16], accBH[16];
+      wgFence(); prod64H<0, LY::WCH>(accAH, fa, wlo, whi); wgCommit();
+      wgFence(); prod64H<1, LY::WCH>(accBH, fa, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 0>{}, accAH);
+      wgFence(); prod64H<2, LY::WCH>(accAH, fa, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 1>{}, accBH);
+      wgFence(); prod64H<3, LY::WCH>(accBH, fa, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 2>{}, accAH);
+      wgFence(); prod64H<4, LY::WCH>(accAH, fa, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 3>{}, accBH);
+      wgFence(); prod64H<5, LY::WCH>(accBH, fa, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 4>{}, accAH);
+      wgFence(); prod64H<6, LY::WCH>(accAH, fa, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 5>{}, accBH);
+      wgFence(); prod64H<7, LY::WCH>(accBH, fa, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 6>{}, accAH);
+      wgWait0(); planes64H(std::integral_constant<int, 7>{}, accBH);
+    } else if constexpr (HACC && !P16 && FOLD && interleaved && !GATE && !N64PP) {
       auto lowsH = [](uint32_t a, uint32_t b) -> uint32_t {
         __half2 r = __lows2half2(*reinterpret_cast<const __half2*>(&a), *reinterpret_cast<const __half2*>(&b));
         return *reinterpret_cast<const uint32_t*>(&r);
@@ -914,6 +1054,7 @@ inline const half* packed4iFolded(const half* Wp, const half* Wgate, const float
   return made[key] = d;
 }
 
+template <bool HALF_G = false>
 __global__ void foldZeroSum4i64K(const half* __restrict__ Wp, const half* __restrict__ Wgate,
                                  const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
@@ -927,8 +1068,9 @@ __global__ void foldZeroSum4i64K(const half* __restrict__ Wp, const half* __rest
   if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
   __syncthreads();
   const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
-  dst[(size_t)n * C + k] = __float2half_rn(a + delta);
+  dst[(size_t)n * C + k] = __float2half_rn(((HALF_G && isGate) ? 0.5f : 1.f) * (a + delta));
 }
+template <bool HALF_G = false>
 inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const float* g, const float* b) {
   struct Key {
     const half *wp, *wg; const float *g, *b;
@@ -943,11 +1085,11 @@ inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const flo
   half* d; CK(cudaMalloc(&d, (size_t)512 * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSum4i64K<<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
+  if (cap == cudaStreamCaptureStatusNone) foldZeroSum4i64K<HALF_G><<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
-    foldZeroSum4i64K<<<512, C, 0, side>>>(Wp, Wgate, g, b, d);
+    foldZeroSum4i64K<HALF_G><<<512, C, 0, side>>>(Wp, Wgate, g, b, d);
     CK(cudaStreamSynchronize(side));
   }
   return made[key] = d;
@@ -961,9 +1103,15 @@ inline bool threeGroups() {
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
-template <bool P16, bool SWZ = false, bool FOLD = false, bool N64PP = false, class P>
+template <bool P16, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool HACC64 = false, class P>
 inline bool launchThree(const P& p, int sms) {
   constexpr int bytes = Lay<false, 2, false, 3>::SMEM;
+  if constexpr (N64PP && FOLD && HACC64) {
+    static LF_TLS bool readyH64 = false;
+    if (!readyH64) { smemAttrNamed((tin90K<false, 2, P, P16, 3, SWZ, true, true, true, true>), bytes, "tin90K<3wg,n64pp,H>"); readyH64 = true; }
+    trunkPdlLaunch<0>(tin90K<false, 2, P, P16, 3, SWZ, true, true, true, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes, p);
+    return true;
+  }
   if constexpr (!P16 && SWZ && FOLD && !N64PP) {
     static const int tinHaccEnv = getenv("AF3_TIN_HACC") ? atoi(getenv("AF3_TIN_HACC")) : 1;
     if (((tinHaccEnv >= 2) || (tinHaccEnv == 1 && p.L >= 256)) && p.pk) {
@@ -994,7 +1142,8 @@ inline bool launchThree(const P& p, int sms) {
   return true;
 }
 template <bool P16, class P>
-inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n64pp = false) {
+inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n64pp = false, bool hacc64 = false) {
+  if (hacc64 && n64pp && swz && fold) return launchThree<P16, true, true, true, true>(p, sms);
   if (n64pp && swz && fold) return launchThree<P16, true, true, true>(p, sms);
   if (n64pp && fold)        return launchThree<P16, false, true, true>(p, sms);
   if (swz && fold) return launchThree<P16, true, true, false>(p, sms);
@@ -1003,14 +1152,14 @@ inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n6
   return launchThree<P16, false, false, false>(p, sms);
 }
 #else
-bool tu_launchThreeP(bool p16, const Params& p, int sms, bool swz, bool fold, bool n64pp, cudaStream_t stream, bool usePdl);
-bool tu_launchThreeE(bool p16, const EdgeParams& p, int sms, bool swz, bool fold, bool n64pp, cudaStream_t stream, bool usePdl);
+bool tu_launchThreeP(bool p16, const Params& p, int sms, bool swz, bool fold, bool n64pp, bool hacc64, cudaStream_t stream, bool usePdl);
+bool tu_launchThreeE(bool p16, const EdgeParams& p, int sms, bool swz, bool fold, bool n64pp, bool hacc64, cudaStream_t stream, bool usePdl);
 void tu_launchTin2Wg(int mode, const Params* p, const EdgeParams* ep, int sms, cudaStream_t stream, bool usePdl);
 template <bool P16, class P>
-inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n64pp = false) {
+inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n64pp = false, bool hacc64 = false) {
   const bool usePdl = pdlOn() && ((trunkPdlMask() & 1) != 0);
-  if constexpr (std::is_same_v<P, EdgeParams>) return tu_launchThreeE(P16, p, sms, swz, fold, n64pp, STREAM, usePdl);
-  else return tu_launchThreeP(P16, p, sms, swz, fold, n64pp, STREAM, usePdl);
+  if constexpr (std::is_same_v<P, EdgeParams>) return tu_launchThreeE(P16, p, sms, swz, fold, n64pp, hacc64, STREAM, usePdl);
+  else return tu_launchThreeP(P16, p, sms, swz, fold, n64pp, hacc64, STREAM, usePdl);
 }
 #endif
 
@@ -1086,7 +1235,10 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   const bool tinSwz = tin3 && tinSwzEnv;
   const bool tinFold = tin3 && tinFoldEnv;
   static const int tinN64ppEnv = getenv("AF3_TIN_N64PP") ? atoi(getenv("AF3_TIN_N64PP")) : -1;
-  const bool tinN64pp = tinFold && (tinN64ppEnv >= 1 || (tinN64ppEnv < 0 && L <= 384));
+  static const bool tinPk = !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK")));
+  static const bool tin16HaccEnv = (getenv("AF3_TIN16_HACC") && atoi(getenv("AF3_TIN16_HACC")));
+  const bool useTin16Hacc = tin16HaccEnv && tin3 && tinSwz && tinFold && tinPk && !packedW;
+  const bool tinN64pp = useTin16Hacc || (tinFold && (tinN64ppEnv >= 1 || (tinN64ppEnv < 0 && L <= 384)));
   const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1094,11 +1246,10 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, abSw);
   p.mt = p.ma;
   p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
-                    packedW ? packedW : (tinN64pp ? packed4iFolded64(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate)))),
+                    packedW ? packedW : (useTin16Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinN64pp ? packed4iFolded64(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate))))),
                     { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                     { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
-  static const bool tinPk = !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK")));
   p.pk = tinPk;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (L < Lp) {                              // (the padding rows are not tiles: zeroed once a buffer, as run's)
@@ -1142,9 +1293,9 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
                           {(uint64_t)Lp * 2, plane * 2}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
       };
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
-      return launchThreeSwzFold<true>(e, sms, tinSwz, tinFold, tinN64pp);
+      return launchThreeSwzFold<true>(e, sms, tinSwz, tinFold, tinN64pp, useTin16Hacc);
     }
-    return launchThreeSwzFold<true>(p, sms, tinSwz, tinFold, tinN64pp);
+    return launchThreeSwzFold<true>(p, sms, tinSwz, tinFold, tinN64pp, useTin16Hacc);
   }
 #if defined(LF_AF3_MAIN_TU)
   tu_launchTin2Wg(0, &p, nullptr, sms, STREAM, pdlOn() && ((trunkPdlMask() & 1) != 0));
@@ -1202,8 +1353,13 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   } else {
     // Prepacked weights have a different column order. Keep the
     // biased epilogue in the two-group kernel to limit registers.
+    static const bool skipRows = !(getenv("AF3_TIN_ROWS") && !atoi(getenv("AF3_TIN_ROWS")));
+    static const bool tin8HaccEnv = !(getenv("AF3_TIN8_HACC") && !atoi(getenv("AF3_TIN8_HACC")));
+    const bool useEdge8 = skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
+        ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528));
+    const bool useTin8Hacc = tin8HaccEnv && L >= 384 && tin3 && tinSwz && tinFold && tinFast && !packedW && !useEdge8;
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
-                      packedW ? packedW : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate))),
+                      packedW ? packedW : (useTin8Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate)))),
                       { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                       { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
 #if !defined(LF_AF3_MAIN_TU)
@@ -1214,7 +1370,6 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     // (the planes' padding ROWS are not tiles, as in ESMFold2's triIn90W8K: a job's first call zeroes a and b and the tiles of
     // rows past L are not run - at 261 tokens 1,360 tiles are 1,305, six waves of two a block over the SMs are five.
     // AF3_TIN_ROWS=0 runs them as before)
-    static const bool skipRows = !(getenv("AF3_TIN_ROWS") && !atoi(getenv("AF3_TIN_ROWS")));
     if (skipRows && L < Lp) {
       static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
       static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
@@ -1255,7 +1410,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
 #endif
       return true;
     }
-    if (tin3) return launchThreeSwzFold<false>(p, sms, tinSwz, tinFold);
+    if (tin3) return launchThreeSwzFold<false>(p, sms, tinSwz, tinFold, useTin8Hacc, useTin8Hacc);
 #if defined(LF_AF3_MAIN_TU)
     tu_launchTin2Wg(2, &p, nullptr, sms, STREAM, pdlOn() && ((trunkPdlMask() & 1) != 0));
 #else

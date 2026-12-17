@@ -26,16 +26,16 @@ static inline void trunkPdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_
 
 namespace tin90 {
 
-bool tu_launchThreeP(bool p16, const Params& p, int sms, bool swz, bool fold, bool n64pp, cudaStream_t stream, bool usePdl) {
+bool tu_launchThreeP(bool p16, const Params& p, int sms, bool swz, bool fold, bool n64pp, bool hacc64, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
-  if (p16) return launchThreeSwzFold<true>(p, sms, swz, fold, n64pp);
-  return launchThreeSwzFold<false>(p, sms, swz, fold, n64pp);
+  if (p16) return launchThreeSwzFold<true>(p, sms, swz, fold, n64pp, hacc64);
+  return launchThreeSwzFold<false>(p, sms, swz, fold, n64pp, hacc64);
 }
 
-bool tu_launchThreeE(bool p16, const EdgeParams& p, int sms, bool swz, bool fold, bool n64pp, cudaStream_t stream, bool usePdl) {
+bool tu_launchThreeE(bool p16, const EdgeParams& p, int sms, bool swz, bool fold, bool n64pp, bool hacc64, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
-  if (p16) return launchThreeSwzFold<true>(p, sms, swz, fold, n64pp);
-  return launchThreeSwzFold<false>(p, sms, swz, fold, n64pp);
+  if (p16) return launchThreeSwzFold<true>(p, sms, swz, fold, n64pp, hacc64);
+  return launchThreeSwzFold<false>(p, sms, swz, fold, n64pp, hacc64);
 }
 
 void tu_launchTin2Wg(int mode, const Params* p, const EdgeParams* ep, int sms, cudaStream_t stream, bool usePdl) {
