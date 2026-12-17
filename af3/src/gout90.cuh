@@ -407,6 +407,7 @@ struct ParamsTE : ParamsT {
   CUtensorMap mxEdge, mpEdge;
   int bodyTiles;
   int er = 4;                 // (claude, AF3_GT_E32: edge rows a tile - 4 x 16 columns, or 2 x 32 for 17..32-column tails)
+  int ec = 1;                 // edge column chunks per er-row strip: 1 (rem 1..32) or 3 (rem 33..48: 3 x 4x16 subtiles)
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -764,7 +765,12 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           bool isEdge = false;
           int ar = 0, b0 = 0;
           if constexpr (EDGE) {
-            if (t >= p.bodyTiles) { isEdge = true; ar = (t - p.bodyTiles) * p.er; b0 = p.tilesRow * 64; }
+            if (t >= p.bodyTiles) {
+              isEdge = true;
+              const int et = t - p.bodyTiles;
+              if (p.ec == 1) { ar = et * p.er; b0 = p.tilesRow * 64; }
+              else { const int eg = et / 3; ar = eg * 4; b0 = p.tilesRow * 64 + (et - eg * 3) * 16; }
+            }
             else { ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64; }
           } else {
             ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
@@ -809,7 +815,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           const uint32_t dst = su(sX) + (uint32_t)(c * L::HTILE);
           if constexpr (EDGE) {
             if (t >= p.bodyTiles) {
-              const int ar = (t - p.bodyTiles) * p.er, b0 = p.tilesRow * 64;
+              const int et = t - p.bodyTiles;
+              const int ar = (p.ec == 1) ? (et * p.er) : ((et / 3) * 4);
+              const int b0 = p.tilesRow * 64 + ((p.ec == 1) ? 0 : ((et % 3) * 16));
 #pragma unroll
               for (int sl = 0; sl < 2; ++sl)
                 tma3LoadHint(dst + sl * 8192, &p.mxEdge, xFull, 64 * sl, b0, ar, xPol);
@@ -874,7 +882,12 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     bool isEdge = false;
     int ar = 0, b0 = 0;
     if constexpr (EDGE) {
-      if (tUse >= p.bodyTiles) { isEdge = true; ar = (tUse - p.bodyTiles) * p.er; b0 = p.tilesRow * 64; }
+      if (tUse >= p.bodyTiles) {
+        isEdge = true;
+        const int et = tUse - p.bodyTiles;
+        if (p.ec == 1) { ar = et * p.er; b0 = p.tilesRow * 64; }
+        else { const int eg = et / 3; ar = eg * 4; b0 = p.tilesRow * 64 + (et - eg * 3) * 16; }
+      }
       else { ar = tUse / p.tilesRow; b0 = (tUse % p.tilesRow) * 64; }
     } else {
       ar = tUse / p.tilesRow; b0 = (tUse % p.tilesRow) * 64;
@@ -1717,7 +1730,13 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   auto tileOf = [&](int t, bool& isEdge, int& ar, int& b0) {
     isEdge = false;
     if constexpr (EDGE) {
-      if (t >= p.bodyTiles) { isEdge = true; ar = (t - p.bodyTiles) * p.er; b0 = p.tilesRow * 64; return; }
+      if (t >= p.bodyTiles) {
+        isEdge = true;
+        const int et = t - p.bodyTiles;
+        if (p.ec == 1) { ar = et * p.er; b0 = p.tilesRow * 64; }
+        else { const int eg = et / 3; ar = eg * 4; b0 = p.tilesRow * 64 + (et - eg * 3) * 16; }
+        return;
+      }
     }
     ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
   };
@@ -2106,7 +2125,13 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
   auto tileOf = [&](int t, bool& isEdge, int& ar, int& b0) {
     isEdge = false;
     if constexpr (EDGE) {
-      if (t >= p.bodyTiles) { isEdge = true; ar = (t - p.bodyTiles) * p.er; b0 = p.tilesRow * 64; return; }
+      if (t >= p.bodyTiles) {
+        isEdge = true;
+        const int et = t - p.bodyTiles;
+        if (p.ec == 1) { ar = et * p.er; b0 = p.tilesRow * 64; }
+        else { const int eg = et / 3; ar = eg * 4; b0 = p.tilesRow * 64 + (et - eg * 3) * 16; }
+        return;
+      }
     }
     ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
   };
@@ -2516,8 +2541,10 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     const int transTiles = (int)(((size_t)n * n + tr90::BM - 1) / tr90::BM);
     const int fWaves = (fullPairs + sms - 1) / sms, tWaves = (transTiles + sms - 1) / sms;
     static const bool e32On = !(getenv("AF3_GT_E32") && !atoi(getenv("AF3_GT_E32")));   // (claude: 2 x 32 edge tiles for 17..32-column tails)
-    const int erQ = rem <= 16 ? 4 : 2;
-    const int fullEdgePairs = (n * bodyTilesRow + (n + erQ - 1) / erQ + 1) / 2;
+    static const bool e48On = !(getenv("AF3_GT_E48") && !atoi(getenv("AF3_GT_E48")));   // (3 x 4x16 edge tiles for 33..48-column tails, e.g. 1000/1200)
+    const int ecQ = (rem > 32 && rem <= 48) ? 3 : 1;
+    const int erQ = (rem <= 16 || ecQ == 3) ? 4 : 2;
+    const int fullEdgePairs = (n * bodyTilesRow + ecQ * ((n + erQ - 1) / erQ) + 1) / 2;
     const int edgeWaves = (fullEdgePairs + sms - 1) / sms;
     // (on a tie in waves at n >= 256 the edge form still wins: fewer tiles a block - 1110 against 1305 at 261 - so fewer weight
     // passes, fewer blocks in the last wave, and split W2; at smaller n such as 196 the tie regresses +0.8 ms on both SXM & GH200)
@@ -2525,7 +2552,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     // 257-259, 385-389 tokens - the edge form is taken instead: the unfused path is two kernels and a pair round trip, which
     // its waves do not count; 257-259 8-bit trunk 214.3 -> 197.4 ms on a GH200. AF3_GT_EDGE_UNF=0: the count alone)
     static const bool edgeOverUnfused = !(getenv("AF3_GT_EDGE_UNF") && !atoi(getenv("AF3_GT_EDGE_UNF")));
-    const bool edgeShape = edgeEnabled && rem > 0 && (rem <= 16 || (e32On && rem <= 32)) && n >= 64;
+    const bool edgeShape = edgeEnabled && rem > 0 && (rem <= 16 || (e32On && rem <= 32) || (e48On && rem <= 48)) && n >= 64;
     const bool useEdge = edgeShape && (((edgeWaves < fWaves || (edgeWaves == fWaves && n >= 256)) && edgeWaves * 100 <= tWaves * 110) ||
                                        (edgeOverUnfused && fWaves * 100 > tWaves * 110));
     if (!useEdge && fWaves * 100 > tWaves * 110) return false;
@@ -2646,12 +2673,14 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   };
   if (ft.useEdge) {
     ParamsTE p{};
-    const int er = rem <= 16 ? 4 : 2, ew = 64 / er;
-    const int bodyTiles = rowCount * bodyTilesRow, edgeTiles = (rowCount + er - 1) / er;
+    const int ec = (rem > 32 && rem <= 48) ? 3 : 1;
+    const int er = (rem <= 16 || ec == 3) ? 4 : 2, ew = 64 / er;
+    const int bodyTiles = rowCount * bodyTilesRow, edgeTiles = ec * ((rowCount + er - 1) / er);
     fillBase(p, bodyTilesRow, bodyTiles + edgeTiles);
     fillE8(p);
     p.bodyTiles = bodyTiles;
     p.er = er;
+    p.ec = ec;
     p.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered,
                           { (uint64_t)C, (uint64_t)n, (uint64_t)rowCount },
                           { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);

@@ -1848,6 +1848,12 @@ DG90_IMPL void launchF16Ct(const half* x, const half* wKMajor, half* out, int M,
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
+  if constexpr (NW == 4 && BM >= 192) {
+    static LF_TLS bool attrSetH = false;
+    if (!attrSetH) { CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSetH = true; }
+    pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, gr, dim3(128 * NW), smem, p);
+    return;
+  } else {
   if (hacc) {
     static LF_TLS bool attrSetH = false;
     if (!attrSetH) { CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSetH = true; }
@@ -1866,6 +1872,7 @@ DG90_IMPL void launchF16Ct(const half* x, const half* wKMajor, half* out, int M,
     clusterLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, false>, gr, dim3(128 * NW), smem, clX, true, p);
   } else {
     pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, false>, gr, dim3(128 * NW), smem, p);
+  }
   }
 }
 
@@ -3992,6 +3999,13 @@ DG90_IMPL void launchF16SpDown(const half* xComp, const uint32_t* meta, const ha
 inline bool useF16Qkv(int M, int K, int N) {
   return (stageMask() & 4) && K == 768 && N == 3072 && M >= 64 && M <= 1024;
 }
+inline bool useF16Qkv224(int M, int K, int N) {
+  static const int qkv224 = getenv("AF3_QKV_224") ? atoi(getenv("AF3_QKV_224")) : 1;
+  if (!qkv224 || K != 768 || N != 3072 || M <= 1536 || !(dgemm16HaccMask() & 1)) return false;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  const int mt224 = (M + 223) / 224;
+  return qkv224 >= 2 || (mt224 * 12 <= sms);
+}
 DG90_IMPL void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
   static const bool qkv200_144 = !(getenv("AF3_QKV200_144") && !atoi(getenv("AF3_QKV200_144")));
   const bool h = (dgemm16HaccMask() & 1) != 0;
@@ -4103,6 +4117,13 @@ inline bool useFp8Down(int M, int K, int N) {
 }
 inline bool useF16Qkv(int M, int K, int N) {
   return (stageMask() & 4) && K == 768 && N == 3072 && M >= 64 && M <= 1024;
+}
+inline bool useF16Qkv224(int M, int K, int N) {
+  static const int qkv224 = getenv("AF3_QKV_224") ? atoi(getenv("AF3_QKV_224")) : 1;
+  if (!qkv224 || K != 768 || N != 3072 || M <= 1536 || !(dgemm16HaccMask() & 1)) return false;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  const int mt224 = (M + 223) / 224;
+  return qkv224 >= 2 || (mt224 * 12 <= sms);
 }
 inline bool useF16QkvChai(int M, int K, int N) {
   return hopperKernels() && (stageMask() & 4) && (f16WsMask() & 8) && K == 768 && N == 2304 && M > 1216 && M <= 1344;

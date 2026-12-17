@@ -55,11 +55,12 @@ struct ParamsGG {
 };
 
 struct ParamsGGE : ParamsGG {
-  CUtensorMap mxEdge;   // gathered f16 [n][n][C]: box {64, 16, 4}, 128B swizzle
-  CUtensorMap mpEdge;   // pair bf16 [n][n][C]: box {64, 16, 4}, 128B swizzle
-  CUtensorMap moEdge;   // col qkvgOut f16 [n][n][512]: box {64, 1, 16}, 128B swizzle
-  CUtensorMap mo8Edge;  // col qkvgOut bytes [n][n][1024]: box {128, 1, 16}, 128B swizzle
+  CUtensorMap mxEdge;   // gathered f16 [n][n][C]: box {64, ew, er}, 128B swizzle
+  CUtensorMap mpEdge;   // pair bf16 [n][n][C]: box {64, ew, er}, 128B swizzle
+  CUtensorMap moEdge;   // col qkvgOut f16 [n][n][512]: box {64, 1, ew}, 128B swizzle
+  CUtensorMap mo8Edge;  // col qkvgOut bytes [n][n][1024]: box {128, 1, ew}, 128B swizzle
   int bodyTiles;
+  int er = 4;           // edge rows per tile: 4 x 16 (tail 1..16) or 2 x 32 (tail 17..32)
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -148,7 +149,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 
   auto tileCoordsById = [&](int t, int& ar, int& b0, bool& isEdge) {
     if constexpr (EDGE) {
-      if (t < p.bodyTiles) { isEdge = true; ar = t * 4; b0 = p.tilesRow * 64; return; }
+      if (t < p.bodyTiles) { isEdge = true; ar = t * p.er; b0 = p.tilesRow * 64; return; }
       const int tb = t - p.bodyTiles;
       isEdge = false; ar = tb / p.tilesRow; b0 = (tb % p.tilesRow) * 64; return;
     }
@@ -521,9 +522,14 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       }
       const float myA = (q == 0) ? bA[0] : (q == 1) ? bA[1] : (q == 2) ? bA[2] : bA[3];
       const float myB = (q == 0) ? bB[0] : (q == 1) ? bB[1] : (q == 2) ? bB[2] : bB[3];
-      const int rowA = (EDGE && isEdge) ? (ar + wiw) : ar;
-      const int bbA  = b0 + ((EDGE && isEdge) ? g : (int)rl);
-      const int bbB  = bbA + 8;
+      int rowA = ar, bbA = b0 + (int)rl;
+      if constexpr (EDGE) {
+        if (isEdge) {
+          rowA = ar + (p.er == 4 ? wiw : (wiw >> 1));
+          bbA  = b0 + (p.er == 4 ? 0 : ((wiw & 1) * 16)) + g;
+        }
+      }
+      const int bbB = bbA + 8;
       if (rowA < p.n) {
         if (bbA < p.n) {
           const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
@@ -588,9 +594,14 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       }
       const float myA = (q == 0) ? bA[0] : (q == 1) ? bA[1] : (q == 2) ? bA[2] : bA[3];
       const float myB = (q == 0) ? bB[0] : (q == 1) ? bB[1] : (q == 2) ? bB[2] : bB[3];
-      const int rowA = (EDGE && isEdge) ? (ar + wiw) : ar;
-      const int bbA  = b0 + ((EDGE && isEdge) ? g : (int)rl);
-      const int bbB  = bbA + 8;
+      int rowA = ar, bbA = b0 + (int)rl;
+      if constexpr (EDGE) {
+        if (isEdge) {
+          rowA = ar + (p.er == 4 ? wiw : (wiw >> 1));
+          bbA  = b0 + (p.er == 4 ? 0 : ((wiw & 1) * 16)) + g;
+        }
+      }
+      const int bbB = bbA + 8;
       if (rowA < p.n) {
         if (bbA < p.n) {
           const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
@@ -643,10 +654,12 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         if (issuer) {
           if constexpr (EDGE) {
             if (isEdge) {
+              const uint32_t rStr = (p.er == 2) ? 4096u : 2048u;
 #pragma unroll
               for (int r = 0; r < 4; ++r) {
+                if (r >= p.er) break;
                 if (ar + r < p.n) {
-                  tma3StoreHint(&p.mo8Edge, su(Ys) + (uint32_t)(r * 2048), 256 * blk, ar + r, b0, qkvPol);
+                  tma3StoreHint(&p.mo8Edge, su(Ys) + (uint32_t)r * rStr, 256 * blk, ar + r, b0, qkvPol);
                 }
               }
             } else {
@@ -697,11 +710,13 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       if (issuer) {
         if constexpr (EDGE) {
           if (isEdge) {
+            const uint32_t rStr = (p.er == 2) ? 4096u : 2048u;
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
+              if (r >= p.er) break;
               if (ar + r < p.n) {
-                tma3StoreHint(&p.moEdge, su(Ys) + (uint32_t)(r * 2048),         blk * 128,      ar + r, b0, qkvPol);
-                tma3StoreHint(&p.moEdge, su(Ys) + 8192u + (uint32_t)(r * 2048), blk * 128 + 64, ar + r, b0, qkvPol);
+                tma3StoreHint(&p.moEdge, su(Ys) + (uint32_t)r * rStr,         blk * 128,      ar + r, b0, qkvPol);
+                tma3StoreHint(&p.moEdge, su(Ys) + 8192u + (uint32_t)r * rStr, blk * 128 + 64, ar + r, b0, qkvPol);
               }
             }
           } else {
@@ -772,10 +787,12 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const bool k8 = k8on;
   const bool q8 = k8 && q8on && FUSE_GIN.qs > 0.f;
   const int tail = n & 63;
+  static const bool ggE32 = !(getenv("AF3_GG_E32") && !atoi(getenv("AF3_GG_E32")));
+  const int er = tail <= 16 ? 4 : 2, ew = 64 / er;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int wavesPlain = (n * ((n + 63) / 64) + LayGG::RW * sms - 1) / (LayGG::RW * sms);
-  const int wavesEdge  = (n * (n / 64) + (n + 3) / 4 + LayGG::RW * sms - 1) / (LayGG::RW * sms);
-  const bool useEdge = (tail >= 1 && tail <= 16 && n >= 64 && wavesEdge < wavesPlain);
+  const int wavesEdge  = (n * (n / 64) + (n + er - 1) / er + LayGG::RW * sms - 1) / (LayGG::RW * sms);
+  const bool useEdge = (tail >= 1 && (tail <= 16 || (ggE32 && tail <= 32)) && n >= 64 && wavesEdge < wavesPlain);
   static const bool ggSm = !(getenv("AF3_GG_SMEM") && !atoi(getenv("AF3_GG_SMEM")));
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
   static const bool ggFoldEnv = !(getenv("AF3_GG_FOLD") && !atoi(getenv("AF3_GG_FOLD")));
@@ -835,24 +852,25 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 
   if (useEdge) {
     ParamsGGE p{};
-    const int bodyTilesRow = n / 64, bodyTiles = n * bodyTilesRow, edgeTiles = (n + 3) / 4;
+    const int bodyTilesRow = n / 64, bodyTiles = n * bodyTilesRow, edgeTiles = (n + er - 1) / er;
     fillBase(p, bodyTilesRow, bodyTiles + edgeTiles);
     p.bodyTiles = edgeTiles;   // edge tiles run first (t < edgeTiles) so they never sit in the tail wave
+    p.er = er;
     p.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered,
                           { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
-                          { 64, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                          { 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.mpEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair,
                           { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
-                          { 64, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                          { 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.moEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out,
                           { (uint64_t)gin90::NQ, (uint64_t)n, (uint64_t)n },
                           { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
-                          { 64, 1, 16 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                          { 64, 1, (uint32_t)ew }, CU_TENSOR_MAP_SWIZZLE_128B);
     if (k8) {
       p.mo8Edge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out,
                              { (uint64_t)gin90::NQ * 2, (uint64_t)n, (uint64_t)n },
                              { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
-                             { 128, 1, 16 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                             { 128, 1, (uint32_t)ew }, CU_TENSOR_MAP_SWIZZLE_128B);
     }
     const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
     static const bool ggDyn522 = !(getenv("AF3_GG_DYN522") && !atoi(getenv("AF3_GG_DYN522")));

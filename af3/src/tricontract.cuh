@@ -186,8 +186,9 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
   if (!on || C != 128 || np <= 272 || ldA != np || ldC != np || csA != (size_t)np * np || csC != csA || (double)np * np * np >= 1e10) return false;
   static const int tileEnv = getenv("AF3_TC16_LT_TILE") ? atoi(getenv("AF3_TC16_LT_TILE")) : -1;
   // Real-fold ABBA verified on H100 PCIe (CUDA 12.8): np=800 tile 421 saves -41 ms (-31.6 ms trunk),
-  // np=2048 tile 29 saves -240 us/call (~-253 ms over 11 passes); 608/1008/1200/1408 stay on StridedEx.
-  const int wantTile = tileEnv >= 0 ? tileEnv : (np == 800 ? 421 : np == 2048 ? 29 : 0);
+  // np=1200 tile 227 saves -31.7 ms trunk, np=2048 tile 29 saves -240 us/call (~-253 ms over 11 passes);
+  // 608/1008/1408 stay on StridedEx.
+  const int wantTile = tileEnv >= 0 ? tileEnv : (np == 800 ? 421 : np == 1200 ? 227 : np == 2048 ? 29 : 0);
   if (!wantTile) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;

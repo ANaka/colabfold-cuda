@@ -4294,3 +4294,21 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - `goutTrans3F16K` / `goutTrans90K` W1 K-half bit-swap (`8x m64n128k16` vs `16x m64n64k16`): bit-exact, `0` C751x/spills, but regressed `+10..+35 ms` across `400..1400` (`L=1000 AF3_PDL=0: 668.0 -> 687.9 ms`) because `8x m64n128k16` uses the same 256 TC cycles while serializing `W2` and `SiLU(gate)` overlap. Reverted.
   - `L=200/400` `4x4` `PV_HACC` triangle attention: `L=400` flat (`-0.5 ms` 16b, `0.0 ms` 8b vs `oddQueries`), `L=200` `+9 ms`. Reverted.
 
+### Commit X87 — 1-Wave `224x256` QKV (`L=400`), Swizzled `2x32`/`3x16` Pair-Track Edge Tiling, and `np=1200` BF16 Contract Tile `227` (100% Bit-Exact)
+- **Changes**:
+  - `af3/src/denoisegemm90.cuh`, `af3/src/denoisegemm90_tu.cu`, `af3/src/diffusion.cuh`: added `useF16Qkv224` (`AF3_QKV_224`, default `1`) dispatching `f16CtK<4, 224, 3, 1, false, 768, true>` (`REG:82, STACK:0, 0 spills, 0 C751x`, `12x9 = 108 CTAs` = 1 wave vs 2-wave `176`-tile `f16ZeroY192PersistK`) for `M ∈ (1536, 2016]` (`L=400` 16-bit QKV, `-9.6 ms` warm ABBA); restricted to `w224 == 1` since multi-wave `L=800`/`L=1200` remain faster on persistent `f16ZeroY192PersistK`.
+  - `af3/src/goutggin90.cuh`: extended `goutgGin90K` `EDGE` tiling (`AF3_GG_E32`, default `1`) from `tail = 1..16` (`4x16`) to `tail = 1..32` (`2x32`) using `CU_TENSOR_MAP_SWIZZLE_128B` on all 4 edge maps (`mxEdge`/`mpEdge`/`moEdge`/`mo8Edge`), cutting tiles `6000 -> 5700` (27→25 waves, `-7.9 ms` `nsys`) at `L=600` and `10400 -> 10000` (46→44 waves) at `L=800` in both 16-bit and 8-bit.
+  - `af3/src/gout90.cuh`: extended `goutTrans3` / `goutTrans3F16K` / `goutTrans90K` `EDGE` tiling (`AF3_GT_E48`, default `1`) from `rem = 1..32` to `rem = 33..48` (`3 × 4x16` subtiles per 4 rows), cutting tiles `16000 -> 15750` at `L=1000` and `22800 -> 22500` (67→66 waves, `-8.1 ms` `nsys`) at `L=1200` in both 16-bit and 8-bit.
+  - `af3/src/tricontract.cuh`: added `np == 1200 ? 227` to `bf16ContractLt` (`-28.8 ms` `nsys` / `-31.7 ms` warm ABBA trunk at `L=1200` 16-bit).
+- **7-Length (`200..1400`) + `261` Sweep vs `main` (`1063c963`, warm `--serve`, `11p 5s`)**:
+  - **261**: `652.3 ms` (`2.05x` 8-bit) | `781.9 ms` (`1.71x` 16-bit)
+  - **7-len 16-bit**: `565.4 / 1584.2 / 3163.5 / 5545.2 / 8698.4 / 13052.3 / 18175.2 ms` -> **`1.691x`** geomean (up from `1.688x`; every targeted length improved: `400 -10.7`, `600 -10.2`, `800 -15.1`, `1000 -20.7`, `1200 -33.7 ms`)
+  - **7-len 8-bit**: `477.6 / 1324.3 / 2628.3 / 4562.9 / 7111.7 / 10894.4 / 15028.1 ms` -> **`2.036x`** geomean (up from `2.034x`)
+- **Verification**: `0` atom diffs (`0.00000 A`) vs X86 across `400/600/800/1000/1200/1400`, `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`) PASS, `LF_E8_SAT=1 --no-fp8` = `0` 8-bit sites, `0` new `C751x`.
+- **Closed negatives logged**:
+  - Dynamic activation 2:4 sparsity (`wgmma.mma_async.sp`) on H100 PCIe (350W cap, driver 570.195.03): both denoiser `DIFF_SWIGLU` (`upSwigluF16_192x256WsPersistK<SP24>` + `f16SpTmaEK` `DOWN`) and pair `PAIR_SWIGLU` (`goutTrans3F16K` `W2` `wgmma.sp.m64n128k32.f16`) regressed end-to-end — `UP` / in-register `compress16` overhead exceeded TC savings (`+14.6 ms` `DIFF_SWIGLU_L2`, `+21.7/+68.3 ms` `goutTrans3F16K`), and sustained `wgmma.sp` triggered a `+3.5%..+4.1%` slowdown across all compute-bound kernels in the same process (`+240..+537 ms` trunk at `1000..1400`). Reverted.
+  - `toutGin90K` + `toutgTin90K16` `HACC` (`m64n128k16.f16`): `222 -> 172/174` regs, `0` spills, but flat/slightly negative (`+1..+20 ms` 16b) because both kernels are HBM3-bandwidth-bound (`1.55 / 1.31 TB/s`). Reverted.
+  - Unswizzled (`CU_TENSOR_MAP_SWIZZLE_NONE`) `2x32` edge tiling in `toutGin90K` (`+4.2 ms`), `toutgTin90K16` (`+6.0 ms`), `tin90K` (`+7.6 ms`): unswizzled TMA bank conflicts exceeded the 5% tile reduction (unlike `goutgGin90K`, which uses `SWIZZLE_128B`; `SWIZZLE_64B` remains open for `32`-bf16 edge maps). Reverted.
+  - `L=1400` `OUT`/`DOWN` `f16CtK<4, 192, 4>` (`E1W=63`): bit-exact (`0` diffs), `REG:74/80`, but `+8.9 ms` slower than zero-Y `f16ZeroYTile<3, 256, 4>` (both 111 CTAs, 1 wave). Dropped.
+
+

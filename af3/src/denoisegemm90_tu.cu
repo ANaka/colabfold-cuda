@@ -79,6 +79,8 @@ void tu_launchF16Ct(int NW, int BM, int ST, int CTA_SM, bool SCALE, int KFIX,
   gStream = stream; gPdl = usePdl;
   if (NW == 3 && BM == 192 && ST == 4 && CTA_SM == 1 && !SCALE && KFIX == 0) {
     launchF16Ct<3, 192, 4, 1, false, 0>(x, wKMajor, out, M, N, K, alpha, hacc);
+  } else if (NW == 4 && BM == 224 && ST == 3 && CTA_SM == 1 && !SCALE && KFIX == 768) {
+    launchF16Ct<4, 224, 3, 1, false, 768>(x, wKMajor, out, M, N, K, alpha, hacc);
   } else if (NW == 4 && BM == 152 && ST == 4 && CTA_SM == 1 && !SCALE && KFIX == 0) {
     launchF16Ct<4, 152, 4, 1, false, 0>(x, wKMajor, out, M, N, K, alpha, hacc);
   } else if (NW == 1 && BM == 152 && ST == 8 && CTA_SM == 1 && !SCALE && KFIX == 1536) {
