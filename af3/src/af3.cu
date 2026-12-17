@@ -1561,8 +1561,8 @@ static int foldMain(int argc, char** argv) {
     for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     pvOverflow = fl90::pvOverflowed();
     if (pvOverflow) {
-      if (pvRedo) { fprintf(stderr, "attention accumulators overflowed in a group's second run\n"); lfExit(1); }
-      fprintf(stderr, "warning: seed %llu: the attention's half-precision accumulators overflowed; running this seed%s again with "
+      if (pvRedo) { fprintf(stderr, "half-precision accumulators overflowed in a group's second run\n"); lfExit(1); }
+      fprintf(stderr, "warning: seed %llu: half-precision accumulators overflowed; running this seed%s again with "
               "FP32 accumulators and native math\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
       fl90::PV_HACC_OFF = true; ++pvRedone;
     }

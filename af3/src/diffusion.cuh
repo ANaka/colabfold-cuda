@@ -823,13 +823,21 @@ __global__ void condW8TransK(const half* __restrict__ w, uint8_t* __restrict__ o
 }
 // Plain LayerNorm [rows, C] f32 -> half + global absmax(|in|) in dMaxBits (zero host sync)
 __global__ void __launch_bounds__(256, 6)
-preCondLnMaxK(const float* __restrict__ in, half* __restrict__ outNorm, uint32_t* __restrict__ dMaxBits, size_t rows, int C) {
+preCondLnMaxK(const float* __restrict__ in, half* __restrict__ outNorm, uint32_t* __restrict__ dMaxBits, size_t rows, int C,
+              half* __restrict__ outRaw = nullptr, uint32_t* __restrict__ dNormBits = nullptr, uint32_t* __restrict__ dRawBits = nullptr) {
   const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   const int lane = threadIdx.x & 31;
-  float mx = 0.f;
+  float mx = 0.f, nMx = 0.f, rMx = 0.f;
+  int nBad = 0, rBad = 0;
+  auto trackH = [](half h, float& m, int& bad) {
+    const uint16_t u = __half_as_ushort(h);
+    if ((u & 0x7c00u) == 0x7c00u) bad = 1;
+    else m = fmaxf(m, fabsf(__half2float(h)));
+  };
   if (row < rows) {
     const float* x = in + row * C;
     half* y = outNorm + row * C;
+    half* yr = outRaw ? outRaw + row * C : nullptr;
     if (C == 384) {
       float xv[12], s = 0.f, v = 0.f;
 #pragma unroll
@@ -841,7 +849,16 @@ preCondLnMaxK(const float* __restrict__ in, half* __restrict__ outNorm, uint32_t
       for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
       const float inv = rsqrtf(v / 384.f + 1e-5f);
 #pragma unroll
-      for (int k = 0; k < 12; ++k) y[lane + k * 32] = __float2half_rn((xv[k] - mean) * inv);
+      for (int k = 0; k < 12; ++k) {
+        const half hn = __float2half_rn((xv[k] - mean) * inv);
+        y[lane + k * 32] = hn;
+        if (dNormBits) trackH(hn, nMx, nBad);
+        if (yr) {
+          const half hr = __float2half_rn(xv[k]);
+          yr[lane + k * 32] = hr;
+          if (dRawBits) trackH(hr, rMx, rBad);
+        }
+      }
     } else {
       float s = 0.f, v = 0.f;
       for (int c = lane; c < C; c += 32) { const float a = x[c]; s += a; mx = fmaxf(mx, fabsf(a)); }
@@ -850,11 +867,61 @@ preCondLnMaxK(const float* __restrict__ in, half* __restrict__ outNorm, uint32_t
       for (int c = lane; c < C; c += 32) { const float d = x[c] - mean; v += d * d; }
       for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
       const float inv = rsqrtf(v / C + 1e-5f);
-      for (int c = lane; c < C; c += 32) y[c] = __float2half_rn((x[c] - mean) * inv);
+      for (int c = lane; c < C; c += 32) {
+        const half hn = __float2half_rn((x[c] - mean) * inv);
+        y[c] = hn;
+        if (dNormBits) trackH(hn, nMx, nBad);
+        if (yr) {
+          const half hr = __float2half_rn(x[c]);
+          yr[c] = hr;
+          if (dRawBits) trackH(hr, rMx, rBad);
+        }
+      }
     }
   }
-  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
-  if (lane == 0 && mx > 0.f) atomicMax(dMaxBits, __float_as_uint(mx));
+  if (dMaxBits) {
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+    if (lane == 0 && mx > 0.f) atomicMax(dMaxBits, __float_as_uint(mx));
+  }
+  if (dNormBits) {
+    for (int o = 16; o; o >>= 1) nMx = fmaxf(nMx, __shfl_xor_sync(~0u, nMx, o));
+    const int anyBad = __any_sync(~0u, nBad);
+    if (lane == 0 && (anyBad || nMx > 0.f)) atomicMax(dNormBits, anyBad ? 0x7fc00000u : __float_as_uint(nMx));
+  }
+  if (dRawBits) {
+    for (int o = 16; o; o >>= 1) rMx = fmaxf(rMx, __shfl_xor_sync(~0u, rMx, o));
+    const int anyBad = __any_sync(~0u, rBad);
+    if (lane == 0 && (anyBad || rMx > 0.f)) atomicMax(dRawBits, anyBad ? 0x7fc00000u : __float_as_uint(rMx));
+  }
+}
+// One-time weight L1 row-norm + bias absmax + nonfinite bound for preGLtGemm 16F safety proof.
+// W is column-major [M, K] (W[k * M + m]), bias is [M].
+__global__ void preGWeightBoundK(const half* __restrict__ W, const half* __restrict__ bias, int M, int K, uint32_t* __restrict__ dOut) {
+  const int m = (int)((size_t)blockIdx.x * blockDim.x + threadIdx.x);
+  float l1f = 0.f, bmf = 0.f;
+  int bad = 0;
+  if (m < M) {
+    double l1 = 0.0;
+    for (int k = 0; k < K; ++k) {
+      const uint16_t u = __half_as_ushort(W[(size_t)k * M + m]);
+      if ((u & 0x7c00u) == 0x7c00u) bad = 1;
+      else l1 += (double)fabsf(__half2float(__ushort_as_half(u)));
+    }
+    const uint16_t bu = __half_as_ushort(bias[m]);
+    if ((bu & 0x7c00u) == 0x7c00u) bad = 1;
+    else bmf = fabsf(__half2float(__ushort_as_half(bu)));
+    l1f = (float)(l1 * 1.0001);
+  }
+  for (int o = 16; o; o >>= 1) {
+    l1f = fmaxf(l1f, __shfl_xor_sync(~0u, l1f, o));
+    bmf = fmaxf(bmf, __shfl_xor_sync(~0u, bmf, o));
+  }
+  const int anyBad = __any_sync(~0u, bad);
+  if ((threadIdx.x & 31) == 0) {
+    if (l1f > 0.f) atomicMax(dOut + 0, __float_as_uint(l1f));
+    if (bmf > 0.f) atomicMax(dOut + 1, __float_as_uint(bmf));
+    if (anyBad) atomicOr(dOut + 2, 1u);
+  }
 }
 // Device-side f32 -> e4m3 quantization using absmax in *dMaxBits, writing 1/scale to *dInvScale (zero host sync)
 __global__ void __launch_bounds__(256)
@@ -2372,6 +2439,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           static const int qkv256 = getenv("AF3_QKV_256") ? atoi(getenv("AF3_QKV_256")) : 1;
           static const int qkvWs522 = getenv("AF3_DG_WS522") ? atoi(getenv("AF3_DG_WS522")) : 1;
           static const bool qkv200 = !(getenv("AF3_QKV256_200") && !atoi(getenv("AF3_QKV256_200")));
+          const int liveRows = (!tok && mg::WORLD == 1) ? (int)rows : (int)grows;
           if (!qDone && !getenv("AF3_QKV_HAND") && qkv256 && hopperKernels() && dgemm90::useBm128() &&
               (dgemm90::stageMask() & 4) &&
               C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
@@ -2380,9 +2448,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const half* wkm = p32 ? dgemm90::kMajorPerm32(Wh(wq), C, 4 * Wd) : ptc::kMajor(Wh(wq), C, 4 * Wd);
             static const bool qkv192 = !(getenv("AF3_QKV192") && !atoi(getenv("AF3_QKV192")));
             if (p32 && qkv192 && grows <= 1024)
-              dgemm90::launchF16Tile192<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+              dgemm90::launchF16Tile192<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
             else
-              dgemm90::launchF16Tile256<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32);
+              dgemm90::launchF16Tile256<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32, liveRows);
             qDone = qkvEarly = true;
           }
           if (!qDone && !tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {
@@ -2406,16 +2474,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const int w192x256 = (m192 * 12 + sms - 1) / sms;
             const int hybW = (16 * m192 - 3 * sms + 3) / 4;
             if (p32 && qkv192x256 && sms >= 132 && m192 * 12 <= sms && w256 >= 2)
-              dgemm90::launchF16Tile192x256_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+              dgemm90::launchF16Tile192x256_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
             else if (p32 && qkv192_3wg && sms >= 132 && w192 <= 2 && w192 < w256) {
               if (ws192 && w192 == 2)
-                dgemm90::launchF16Tile192_3WgWsPersist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+                dgemm90::launchF16Tile192_3WgWsPersist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
               else
-                dgemm90::launchF16Tile192_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+                dgemm90::launchF16Tile192_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
             } else if (p32 && ws192x256 && sms >= 132 && w192x256 > 1 && 3 * w192x256 <= 2 * w256)
-              dgemm90::launchF16Tile192x256WsPersist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+              dgemm90::launchF16Tile192x256WsPersist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
             else if (p32 && hyb1000 && sms >= 132 && w256 >= 4 && hybW >= 1 && hybW * 12 <= sms && m192 > hybW)
-              dgemm90::launchF16TileHyb192_256<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, hybW, m192 - hybW);
+              dgemm90::launchF16TileHyb192_256<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, hybW, m192 - hybW, liveRows);
             else
               dgemm90::launchF16Tile256Persist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32);
             qDone = qkvEarly = true;
@@ -2566,7 +2634,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           oDone = true;
         }
         if (!oDone && !tok && !ADA_RAW && dgemm90::useF16OutZy((int)grows, Wd, C, at(att, C))) {
-          dgemm90::runF16OutZy(at(o, Wd), dgemm90::kMajorPerm32(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows);
+          dgemm90::runF16OutZy(at(o, Wd), dgemm90::kMajorPerm32(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows);
           oDone = true;
         }
         if (!oDone && !tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
@@ -2721,7 +2789,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             dDone = true;
           }
           if (!dDone && down152 && hopperKernels() && dgemm90::useF16DownZy((int)grows, I, C, at(proj, C))) {
-            dgemm90::runF16DownZy(at(gated, I), dgemm90::kMajorPerm32(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows);
+            dgemm90::runF16DownZy(at(gated, I), dgemm90::kMajorPerm32(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows);
             dDone = true;
           }
           if (!dDone && down152 && hopperKernels() && grows > 1024 && grows <= 1408 && C == 768 && I % 64 == 0) {
@@ -3209,6 +3277,7 @@ struct DiffusionFold {
   const half *preCn = nullptr, *preCondT = nullptr; const uint8_t* preCond8 = nullptr;
   half *preCnWin = nullptr, *preCondTWin = nullptr; uint8_t* preCond8Win = nullptr;
   const uint8_t* preW8 = nullptr; const float *preDInvSc = nullptr, *preDInvScX = nullptr;
+  bool preNorm16Safe = false, preRaw16Safe = false;
 };
 inline LF_TLS bool GRAPHS = true;
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
@@ -3334,15 +3403,45 @@ inline void precomputeConditioning(DiffusionFold& f, const std::vector<float>& l
 }
 // Pre-diffusion conditioning GEMM via cuBLASLt with exact K=Cc (no bias-column padding) + fused BIAS epilogue.
 // Supports FP16 NN (100% exact FP16 for wNorm and --no-fp8 wRaw) and FP8 e4m3 TN with device scales (for 8-bit wRaw).
+struct PreGWBound { float l1 = 0.f, bMax = 0.f; bool bad = true; };
+inline PreGWBound preGWeightBound(const half* W, const half* bias, int M, int K) {
+  static std::map<std::tuple<const half*, const half*, int, int>, PreGWBound> cache;
+  static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+  (void)hook;
+  const auto key = std::make_tuple(W, bias, M, K);
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  uint32_t* dOut = scratch<uint32_t>("pre.wb", 3);
+  CK(cudaMemsetAsync(dOut, 0, 3 * sizeof(uint32_t), STREAM));
+  preGWeightBoundK<<<blocks((size_t)M), 256, 0, STREAM>>>(W, bias, M, K, dOut);
+  uint32_t hOut[3] = { 0, 0, 0 };
+  CK(cudaMemcpyAsync(hOut, dOut, 3 * sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  PreGWBound b;
+  memcpy(&b.l1, &hOut[0], sizeof(float));
+  memcpy(&b.bMax, &hOut[1], sizeof(float));
+  b.bad = (hOut[2] != 0u) || !std::isfinite(b.l1) || !std::isfinite(b.bMax);
+  cache[key] = b;
+  return b;
+}
+inline bool preGF16Active() {
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  static const bool on = !(getenv("AF3_PRE_G_F16") && !atoi(getenv("AF3_PRE_G_F16")));
+  return on && hopperKernels() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#else
+  return false;
+#endif
+}
 inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
                        int M, int N, int K, bool fp8, const float* dScaleA = nullptr, const float* dScaleB = nullptr,
-                       bool planOnly = false) {      // (planOnly: the shape's algorithm and the workspace, no product)
+                       bool planOnly = false, bool forceF32 = false) {      // (planOnly: the shape's algorithm and the workspace, no product)
   static LF_TLS cublasLtHandle_t lt = nullptr;
   if (!lt) CB(cublasLtCreate(&lt));
+  const bool useF16Acc = !fp8 && !forceF32 && preGF16Active();
   const size_t wsSize = 4ull << 20;
   void* ws = scratch<uint8_t>("pre.ltws", wsSize);
   cublasLtMatmulDesc_t op;
-  CB(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+  CB(cublasLtMatmulDescCreate(&op, useF16Acc ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F, useF16Acc ? CUDA_R_16F : CUDA_R_32F));
   const cublasOperation_t ta = fp8 ? CUBLAS_OP_T : CUBLAS_OP_N, tb = CUBLAS_OP_N;
   CB(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
   CB(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
@@ -3361,32 +3460,36 @@ inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
   CB(cublasLtMatrixLayoutCreate(&la, dt, fp8 ? K : M, fp8 ? M : K, fp8 ? K : M));
   CB(cublasLtMatrixLayoutCreate(&lb, dt, K, N, K));
   CB(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, M, N, M));
-  struct AlgoKey { int M, N, K; bool fp8; bool operator<(const AlgoKey& o) const { return std::tie(M, N, K, fp8) < std::tie(o.M, o.N, o.K, o.fp8); } };
-  static LF_TLS std::map<AlgoKey, std::pair<cublasLtMatmulAlgo_t, bool>> algoCache;
-  auto& entry = algoCache[{ M, N, K, fp8 }];
-  if (!entry.second) {
+  struct AlgoKey { int M, N, K; bool fp8, f16; bool operator<(const AlgoKey& o) const { return std::tie(M, N, K, fp8, f16) < std::tie(o.M, o.N, o.K, o.fp8, o.f16); } };
+  // state: 0 = unprobed, 1 = algo cached, -1 = unsupported (fallback to F32)
+  static LF_TLS std::map<AlgoKey, std::pair<cublasLtMatmulAlgo_t, int>> algoCache;
+  auto& entry = algoCache[{ M, N, K, fp8, useF16Acc }];
+  if (entry.second == 0) {
     cublasLtMatmulPreference_t pref;
     CB(cublasLtMatmulPreferenceCreate(&pref));
     CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsSize, sizeof(wsSize)));
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
-    CB(cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 16, res, &got));
+    const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 16, res, &got);
     CB(cublasLtMatmulPreferenceDestroy(pref));
+    if (useF16Acc && hst == CUBLAS_STATUS_NOT_SUPPORTED) { got = 0; }
+    else CB(hst);
     int pick = -1, pickAlt = -1, pickAlt2 = -1;
     // Prefer Hopper's large WGMMA tiles (421 for 73k FP16, 419 for 36k FP16, 423 for FP8) when offered by heuristic,
     // falling back to tile 20 for chunked 16-bit N=14400 (where 421/419 are absent and default 209 loses ~1.3 ms; byte-exact).
-    const int wantTile = fp8 ? 423 : (M >= 65536 ? 421 : 419);
-    const int altTile = (!fp8 && M >= 36864 && N >= 12000) ? 20 : 0;
+    // With CUBLAS_COMPUTE_16F (useF16Acc), res[0] picks the fastest Hopper FP16-accum WGMMA tile directly (~672-678 TF/s).
+    const int wantTile = fp8 ? 423 : (useF16Acc ? 0 : (M >= 65536 ? 421 : 419));
+    const int altTile = (!fp8 && !useF16Acc && M >= 36864 && N >= 12000) ? 20 : 0;
     // (16-bit products of under 12,000 rows where 421 / 419 are not offered - a window's row counts (a loop body's levels,
     // preGFill) and the whole table's short last chunk alike, the plan is keyed by shape: 20, then 29. At a window's
     // 4,800 rows the default 209 loses 3.5 ms a fold (1,200 tokens), 465 at 2,400 rows 1.6 (600), GH200. The products'
     // bytes do not depend on the tile)
-    const bool winTiles = !fp8 && M >= 36864 && N < 12000;
+    const bool winTiles = !fp8 && !useF16Acc && M >= 36864 && N < 12000;
     for (int i = 0; i < got; ++i) {
       if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > wsSize) continue;
       if (pick < 0) pick = i;
       int tile = 0; size_t sz = 0;
       if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS) {
-        if (tile == wantTile) { pick = i; pickAlt = pickAlt2 = -1; break; }
+        if (wantTile && tile == wantTile) { pick = i; pickAlt = pickAlt2 = -1; break; }
         if (altTile && pickAlt < 0 && tile == altTile) pickAlt = i;
         if (winTiles && pickAlt < 0 && tile == 20) pickAlt = i;
         if (winTiles && pickAlt2 < 0 && tile == 29) pickAlt2 = i;
@@ -3394,11 +3497,30 @@ inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
     }
     if (pickAlt >= 0) pick = pickAlt;
     else if (pickAlt2 >= 0) pick = pickAlt2;
-    if (pick >= 0) { entry.first = res[pick].algo; entry.second = true; }
+    if (pick >= 0) { entry.first = res[pick].algo; entry.second = 1; }
+    else if (useF16Acc) entry.second = -1;
+  }
+  if (useF16Acc && entry.second < 0) {
+    cublasLtMatrixLayoutDestroy(la); cublasLtMatrixLayoutDestroy(lb); cublasLtMatrixLayoutDestroy(lc);
+    cublasLtMatmulDescDestroy(op);
+    preGLtGemm(A, B, C, bias, M, N, K, fp8, dScaleA, dScaleB, planOnly, true);
+    return;
   }
   const float one = 1.f, zero = 0.f;
-  if (!planOnly)
-  CB(cublasLtMatmul(lt, op, &one, A, la, B, lb, &zero, C, lc, C, lc, entry.second ? &entry.first : nullptr, ws, wsSize, STREAM));
+  const __half hOne = __float2half(1.f), hZero = __float2half(0.f);
+  const void* pA = useF16Acc ? (const void*)&hOne : (const void*)&one;
+  const void* pB = useF16Acc ? (const void*)&hZero : (const void*)&zero;
+  if (!planOnly) {
+    const cublasStatus_t mst = cublasLtMatmul(lt, op, pA, A, la, B, lb, pB, C, lc, C, lc, entry.second > 0 ? &entry.first : nullptr, ws, wsSize, STREAM);
+    if (useF16Acc && mst == CUBLAS_STATUS_NOT_SUPPORTED && !capturingNow()) {
+      entry.second = -1;
+      cublasLtMatrixLayoutDestroy(la); cublasLtMatrixLayoutDestroy(lb); cublasLtMatrixLayoutDestroy(lc);
+      cublasLtMatmulDescDestroy(op);
+      preGLtGemm(A, B, C, bias, M, N, K, fp8, dScaleA, dScaleB, planOnly, true);
+      return;
+    }
+    CB(mst);
+  }
   cublasLtMatrixLayoutDestroy(la); cublasLtMatrixLayoutDestroy(lb); cublasLtMatrixLayoutDestroy(lc);
   cublasLtMatmulDescDestroy(op);
 }
@@ -3434,12 +3556,13 @@ inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, b
   const size_t perN = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdn / n * n), perR = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdr / n * n);
   for (size_t r0 = 0; r0 < rows; r0 += perN)
     preGLtGemm(f.preWn, f.preCnWin + r0 * Cc, DT_PRE_GN + r0 * f.preLdn, f.preBn, f.preLdn, (int)std::min(perN, rows - r0), f.preCc, false,
-               nullptr, nullptr, planOnly);
+               nullptr, nullptr, planOnly, !f.preNorm16Safe);
   for (size_t r0 = 0; r0 < rows; r0 += perR) {
     const int r = (int)std::min(perR, rows - r0);
     if (f.preCond8) preGLtGemm(f.preW8, f.preCond8Win + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, true,
                                f.preDInvSc, f.preDInvScX, planOnly);
-    else preGLtGemm(f.preWr, f.preCondTWin + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, false, nullptr, nullptr, planOnly);
+    else preGLtGemm(f.preWr, f.preCondTWin + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, false,
+                    nullptr, nullptr, planOnly, !f.preRaw16Safe);
   }
 }
 inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
@@ -3536,6 +3659,13 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         const size_t wantN = preGChunkEnv <= 0 ? maxSafeN : std::min(maxSafeN, (size_t)std::max(1, preGChunkEnv / n) * n);
         const size_t perN = std::max<size_t>(n, wantN);
         const size_t perR = std::max<size_t>(n, maxSafeR);
+        const bool wantF16Pre = (af3OwnPre == 1) && preGF16Active();
+        PreGWBound wnB{}, wrB{};
+        if (wantF16Pre) {
+          wnB = preGWeightBound(wn, bn, ldn, Cc);
+          if (!useRaw8) wrB = preGWeightBound(wr, br, ldr, Cc);
+        }
+        bool norm16Safe = false, raw16Safe = false;
         if (useRaw8) {
           struct PackedW8 { uint8_t* w = nullptr; float* dInvSc = nullptr; };
           static std::map<const half*, PackedW8> packedRaw8;
@@ -3555,20 +3685,31 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             CK(cudaMemcpyAsync(pw.dInvSc, &invSc, sizeof(float), cudaMemcpyHostToDevice, STREAM));
             condW8TransK<<<blocks(ne), 256, 0, STREAM>>>(wr, pw.w, sc, Cc, ldr);
           }
-          uint32_t* dMaxBits = scratch<uint32_t>("pre.rawMax", 2);
+          uint32_t* dMaxBits = scratch<uint32_t>("pre.rawMax", 4);
           float* dInvScX = reinterpret_cast<float*>(dMaxBits + 1);
+          uint32_t* dNormBits = dMaxBits + 2;
           uint8_t* cond8 = scratch<uint8_t>("pre.cond8", rows * Cc);
-          CK(cudaMemsetAsync(dMaxBits, 0, sizeof(uint32_t), STREAM));
-          preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, dMaxBits, rows, Cc);
+          CK(cudaMemsetAsync(dMaxBits, 0, 4 * sizeof(uint32_t), STREAM));
+          preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, dMaxBits, rows, Cc, nullptr, wantF16Pre ? dNormBits : nullptr, nullptr);
           const size_t elems4 = (rows * Cc) >> 2;
           preCondQuant8K<<<blocks(elems4), 256, 0, STREAM>>>(f.preSingle, cond8, dMaxBits, dInvScX, elems4);
+          if (wantF16Pre && !wnB.bad) {
+            uint32_t hNB = 0;
+            CK(cudaMemcpyAsync(&hNB, dNormBits, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+            CK(cudaStreamSynchronize(STREAM));
+            const bool nBad = (hNB & 0x7f800000u) == 0x7f800000u;
+            float nMx = 0.f; memcpy(&nMx, &hNB, sizeof(float));
+            norm16Safe = !nBad && ((double)nMx * (double)wnB.l1 + (double)wnB.bMax < 32768.0);
+            if (getenv("AF3_PRE_G_F16_DBG"))
+              fprintf(stderr, "preG16F[8b]: nMx=%.3f wnL1=%.3f wnB=%.3f bound=%.1f safe=%d\n", nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe);
+          }
           if (win) {
             f.preCond8 = cond8; f.preCond8Win = scratch<uint8_t>("pre.cond8Win", gRows * Cc);
             f.preW8 = pw.w; f.preDInvSc = pw.dInvSc; f.preDInvScX = dInvScX; f.preCondT = nullptr; f.preCondTWin = nullptr;
           }
           for (size_t r0 = 0; !win && r0 < rows; r0 += perN) {
             const size_t r = std::min(perN, rows - r0);
-            preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false);
+            preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false, nullptr, nullptr, false, !norm16Safe);
           }
           for (size_t r0 = 0; !win && r0 < rows; r0 += perR) {
             const size_t r = std::min(perR, rows - r0);
@@ -3576,29 +3717,49 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           }
         } else {
           half* condT = scratch<half>("pre.condT", rows * Cc);
-          layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Cc);
+          if (wantF16Pre) {
+            uint32_t* dBounds = scratch<uint32_t>("pre.rawMax", 4);
+            CK(cudaMemsetAsync(dBounds, 0, 4 * sizeof(uint32_t), STREAM));
+            preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, nullptr, rows, Cc, condT, dBounds + 2, dBounds + 3);
+            uint32_t hB[2] = { 0, 0 };
+            CK(cudaMemcpyAsync(hB, dBounds + 2, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+            CK(cudaStreamSynchronize(STREAM));
+            const bool nBad = (hB[0] & 0x7f800000u) == 0x7f800000u, rBad = (hB[1] & 0x7f800000u) == 0x7f800000u;
+            float nMx = 0.f, rMx = 0.f; memcpy(&nMx, &hB[0], sizeof(float)); memcpy(&rMx, &hB[1], sizeof(float));
+            norm16Safe = !nBad && !wnB.bad && ((double)nMx * (double)wnB.l1 + (double)wnB.bMax < 32768.0);
+            raw16Safe  = !rBad && !wrB.bad && ((double)rMx * (double)wrB.l1 + (double)wrB.bMax < 32768.0);
+            if (getenv("AF3_PRE_G_F16_DBG"))
+              fprintf(stderr, "preG16F[16b]: nMx=%.3f wnL1=%.3f wnB=%.3f bN=%.1f safeN=%d | rMx=%.3f wrL1=%.3f wrB=%.3f bR=%.1f safeR=%d\n",
+                      nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe,
+                      rMx, wrB.l1, wrB.bMax, (double)rMx * wrB.l1 + wrB.bMax, (int)raw16Safe);
+          } else {
+            layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Cc);
+          }
           if (win) {
             f.preCondT = condT; f.preCondTWin = scratch<half>("pre.condTWin", gRows * Cc);
             f.preCond8 = nullptr; f.preCond8Win = nullptr; f.preW8 = nullptr; f.preDInvSc = f.preDInvScX = nullptr;
           }
           for (size_t r0 = 0; !win && r0 < rows; r0 += perN) {
             const size_t r = std::min(perN, rows - r0);
-            preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false);
+            preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false, nullptr, nullptr, false, !norm16Safe);
           }
           for (size_t r0 = 0; !win && r0 < rows; r0 += perR) {
             const size_t r = std::min(perR, rows - r0);
-            preGLtGemm(wr, condT + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, false);
+            preGLtGemm(wr, condT + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, false, nullptr, nullptr, false, !raw16Safe);
           }
         }
+        f.preNorm16Safe = norm16Safe; f.preRaw16Safe = raw16Safe;
         if (win) {
           f.preWin = win; f.preCc = Cc; f.preS = S; f.preLdn = ldn; f.preLdr = ldr;
           f.preWn = wn; f.preBn = bn; f.preWr = wr; f.preBr = br;
           f.preCn = cn; f.preCnWin = scratch<half>("pre.cnWin", gRows * Cc);
           // (a loop body's GEMMs are captured: their plans and the workspace are made here, outside a capture, and a row
           // count's first products of the process run eagerly once)
-          static LF_TLS std::set<std::tuple<int, int, int, int, bool>> ranEager;      // (rows, the two widths, K, e4m3)
+          static LF_TLS std::set<std::tuple<int, int, int, int, bool, bool, bool>> ranEager;      // (rows, the two widths, K, e4m3, f16N, f16R)
+          const bool f16n = f.preNorm16Safe && preGF16Active();
+          const bool f16r = !f.preCond8 && f.preRaw16Safe && preGF16Active();
           for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win })
-            preGFill(f, nullptr, 1, lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr }).second);
+            preGFill(f, nullptr, 1, lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second);
         }
       } else {
         half* cn = scratch<half>("pre.cn", rows * Ca);
