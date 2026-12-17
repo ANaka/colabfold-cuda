@@ -601,6 +601,7 @@ augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, c
                        unsigned long long stepOffN, unsigned long long stepOffR,
                        float* __restrict__ scaled = nullptr, const float* __restrict__ predMask = nullptr,
                        const float4* __restrict__ partial = nullptr, unsigned ctasPerSample = 0) {
+  PDL_WAIT();   // (in a body of several steps this kernel follows the step before's last kernel, which writes the step index)
   const int s = dStepIdx[0];
   if (partial && blockIdx.x == 0 && threadIdx.x == 0) dStepIdx[2] = s;
   PDL_TRIGGER();
@@ -1043,8 +1044,19 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       eulerCentroidStepK<false><<<ns, 1024, 0, STREAM>>>(
           dX, dNoisy, d1, dMask, dC, nullptr, nullptr, nullptr, steps, atoms, stepTab[0].coef,
           cudaGraphConditionalHandle{});
-      // Capture steps 2..steps into a single CUDA conditional while-loop graph.
+      // Capture steps 2..steps into CUDA conditional while-loop graphs.
+      // A turn of the while loop costs ~3.5 us more than an edge between two kernels of one graph (GH200, globaltimer from
+      // the step's last kernel setting the condition to the next step's first block: 7.7-9.7 us at 200-600 tokens against
+      // 2.2 inside a body). So the body holds AF3_LOOP_UNROLL steps (default 4; 1 = one step a turn, the form before):
+      // three of four step boundaries are then ordinary edges. The steps that do not fill a body, and two bodies' worth more,
+      // run first through a one-step loop that is launched before the long body is captured, so the capture of the long
+      // body (~2.3 ms of host time at 4 steps) hides behind them as the one-step capture hides behind step 1.
       if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
+      static const int unrollAsked = getenv("AF3_LOOP_UNROLL") ? std::max(1, atoi(getenv("AF3_LOOP_UNROLL"))) : 4;
+      const int loopSteps = steps - 1;
+      const int unroll = unrollAsked <= loopSteps / 4 ? unrollAsked : 1;      // (at least four bodies' worth of steps)
+      const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
+      auto buildLoop = [&](int stopAt, int bodySteps) -> cudaGraphExec_t {
       cudaGraph_t outer = nullptr;
       CK(cudaGraphCreate(&outer, 0));
       cudaGraphConditionalHandle condH{};
@@ -1082,6 +1094,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const size_t q1 = (size_t)atomShape().subsets * atomShape().queries;
       DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
       CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+      for (int bodyStep = 0; bodyStep < bodySteps; ++bodyStep) {
       static const bool bridgeOn = !(getenv("AF3_CENTROID_BRIDGE") && !atoi(getenv("AF3_CENTROID_BRIDGE")));
       const float4* bridgePartial = (bridgeOn && fuseStep && diffBndOn) ? dPartial : nullptr;
       if (diffBndOn) {
@@ -1110,27 +1123,39 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           pdlLaunch(eulerMaskLnStepK<true>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
               dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
               q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
-              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, steps, atoms, q1, condH);
+              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH);
         } else {
           pdlLaunch(eulerMaskLnStepK<false>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
               dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
               q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
-              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, steps, atoms, q1, condH);
+              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH);
         }
       } else if (fuseStep) {
         eulerConvertDenoiseStepK<<<ns, 1024, 0, STREAM>>>(
             dX, dNoisy, dOut, q2t.idx, q2t.mask, predMask, dMask, dC,
-            noiseParams, dStepTab, dLoopState, dLoopState + 1, steps, atoms, q1, condH);
+            noiseParams, dStepTab, dLoopState, dLoopState + 1, stopAt, atoms, q1, condH);
       } else {
         eulerCentroidStepK<true><<<ns, 1024, 0, STREAM>>>(
-            dX, dNoisy, dOut, dMask, dC, dStepTab, dLoopState, dLoopState + 1, steps, atoms, 0.f, condH);
+            dX, dNoisy, dOut, dMask, dC, dStepTab, dLoopState, dLoopState + 1, stopAt, atoms, 0.f, condH);
+      }
       }
       CK(cudaStreamEndCapture(STREAM, &bodyGraph));
-      CK(cudaGraphInstantiate(&dfOpt->graph, outer, 0));
+      cudaGraphExec_t exec = nullptr;
+      CK(cudaGraphInstantiate(&exec, outer, 0));
       CK(cudaGraphDestroy(outer));
+      return exec;
+      };
+      // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
+      // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
+      cudaGraphExec_t headExec = nullptr;
+      if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
+      dfOpt->graph = buildLoop(steps, unroll);
       dfOpt->graphInput = nullptr;
       CK(cudaGraphLaunch(dfOpt->graph, STREAM));
-      return download(dX, all3);
+      std::vector<float> positions = download(dX, all3);
+      // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
+      if (headExec) CK(cudaGraphExecDestroy(headExec));
+      return positions;
     }
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);

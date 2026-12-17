@@ -244,9 +244,9 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
     // (H100 SXM measured byte-exact tiles: np 608 -> 30, np 400 -> 184 (-2.6 ms total / -6.1 ms trunk ABAB);
     // GH200's 1008/1200 tiles regressed on SXM so stay on cuBLAS default 0)
     // (claude: and on trianglePlaneSize's 128-byte rows the GH200 tiles transfer - H100 SXM ABAB, the same bytes: m 1008 at ld
-    // 1024 tile 184 -22.6 ms (197 -21.7), m 1200 at ld 1216 tile 201 -6.6 ms; GH200 -46 / -21 ms. Only at the aligned stride:
-    // at ld == m they lost on the SXM)
-    const int wantTile = tileEnv >= 0 ? tileEnv : np == 608 ? 30 : np == 400 ? 184
+    // 1024 tile 184 -22.6 ms (197 -21.7), m 1200 at ld 1216 tile 201 -6.6 ms; GH200 -46 / -21 ms; m 800 at ld 832 tile 29
+    // -10.8 ms SXM / -10.2 ms GH200. Only at the aligned stride: at ld == m they lost on the SXM)
+    const int wantTile = tileEnv >= 0 ? tileEnv : np == 608 ? 30 : np == 400 ? 184 : (np == 800 && ld == 832) ? 29
                        : (np == 1008 && ld == 1024) ? 184 : (np == 1200 && ld == 1216) ? 201 : 0;
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     // (no heuristic for the shape - NOT_SUPPORTED - is a plan that falls back, not an error; a split-K pick is passed over)

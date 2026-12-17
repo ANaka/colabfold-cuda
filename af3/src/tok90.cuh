@@ -40,16 +40,18 @@ struct Params {
   bool headOuter = false;    // (ChatGPT: [head][sample][qg] order keeps KV contiguous while shrinking bias reuse distance 16x at long n)
   bool pack = false;         // (ChatGPT Board #72/#73/#74: pack odd-QT tail into 4x1 (+2H for QT%4==1) items to drop a wave on 132 SMs)
   int packFirst = 0;         // (nReg % gridDim.x: O(1) per-CTA NST=3 selector)
+  // Flat fields for 6WG/7WG (occupy the 576..640 hole on CUDA 13 alignas(128) and grow 576->640 on CUDA 12.8 alignas(64);
+  // avoids GCC PR103681 ABI-17 derived-struct tail-padding disagreement between host g++<=11 and nvcc device EDG).
+  const half* qkvg = nullptr;
+  int perH = 0, c6 = 0, rem = 0;
 };
+static_assert(offsetof(Params, qkvg) == 576 && sizeof(Params) == 640, "tk90::Params flat ABI");
 struct R2TailParams : Params {
   CUtensorMap mq32T;         // qkvg f16 box {32, 16, 1}, 64B swizzle (1,024 B)
   CUtensorMap mqT;           // qkvg f16 box {16, 16, 1}, 32B swizzle (512 B)
   CUtensorMap mbT;           // bias f16 box {16, 64, 1}, 32B swizzle (2,048 B)
 };
-struct SixWgParams : Params {
-  const half* qkvg;
-  int perH, c6, rem;
-};
+using SixWgParams = Params;
 inline LF_TLS bool TOK90_BIASPRE = false;   // (set around a call by a caller whose bias is not rewritten in the step)
 // (set around a call by the caller that wants e4m3 out; RAN says the kernel took it)
 inline LF_TLS float TOK90_E8 = 0.f;
@@ -3349,7 +3351,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   const int origItems = heads * (2 * QGN2 + QGN4);
   const int last = (n - 1) % BK + 1;
   static const bool tokPvHaccEnv = !(getenv("AF3_TOK_PV_HACC") && !atoi(getenv("AF3_TOK_PV_HACC")));
+#ifdef LF_EF2_BUILD
+  const bool usePvHacc = false;
+#else
   const bool usePvHacc = tokPvHaccEnv && n <= 1400 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#endif
   if (usePvHacc) fl90::PV_HACC_USED = true;
   static const bool tok7wg600 = !(getenv("AF3_TOK_7WG_600") && !atoi(getenv("AF3_TOK_7WG_600")));
   if (tok7wg600 && rows == 5 && heads == 16 && QT == 10 && sms >= 128) {

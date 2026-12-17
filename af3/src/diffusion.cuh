@@ -3362,17 +3362,21 @@ inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     CB(cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 16, res, &got));
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    int pick = -1;
-    // Prefer Hopper's large WGMMA tiles (421 for 73k FP16, 419 for 36k FP16, 423 for FP8) when offered by heuristic.
+    int pick = -1, pickAlt = -1;
+    // Prefer Hopper's large WGMMA tiles (421 for 73k FP16, 419 for 36k FP16, 423 for FP8) when offered by heuristic,
+    // falling back to tile 20 for chunked 16-bit N=14400 (where 421/419 are absent and default 209 loses ~1.3 ms; byte-exact).
     const int wantTile = fp8 ? 423 : (M >= 65536 ? 421 : 419);
+    const int altTile = (!fp8 && M >= 36864 && N >= 12000) ? 20 : 0;
     for (int i = 0; i < got; ++i) {
       if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > wsSize) continue;
       if (pick < 0) pick = i;
       int tile = 0; size_t sz = 0;
-      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS && tile == wantTile) {
-        pick = i; break;
+      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS) {
+        if (tile == wantTile) { pick = i; pickAlt = -1; break; }
+        if (altTile && pickAlt < 0 && tile == altTile) pickAlt = i;
       }
     }
+    if (pickAlt >= 0) pick = pickAlt;
     if (pick >= 0) { entry.first = res[pick].algo; entry.second = true; }
   }
   const float one = 1.f, zero = 0.f;
