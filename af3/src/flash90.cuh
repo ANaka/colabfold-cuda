@@ -5126,8 +5126,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.outSc = 1.f / vScale;
               vsg.ok = true;
               static const int fl4x4Env8 = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
-              const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 % 4) != 1)) &&
-                                    fl4x3Env8 <= 0 && (pvHaccMode8 == 1 || pvHaccMode8 == 2) && n >= 961 && n <= 1400;
+              const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1)))) &&
+                                    fl4x3Env8 <= 0 && (pvHaccMode8 == 1 || pvHaccMode8 == 2) && n >= 769 && n <= 1400;
               if (use4x4_8) {
                 PV_HACC_USED = true;
                 const int nTri = (4 - (qt1 % 4)) % 4;

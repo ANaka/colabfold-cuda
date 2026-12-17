@@ -1922,6 +1922,11 @@ inline bool use522Ct(int M) {
   static const bool on = !(getenv("AF3_522_CT") && !atoi(getenv("AF3_522_CT")));
   return on && M > 1536 && ((M + 127) / 128) * 6 <= smCount();
 }
+inline bool useCt400(int M) {
+  static const bool on = !(getenv("AF3_CT400") && !atoi(getenv("AF3_CT400")));
+  // Transposed BM=96, BW=128 (21 x 6 = 126 CTAs at M=2000, 1 wave through M=2112 on 132 SMs): -5.3% outProj, -9.9% downProj bit-exact vs 96-CTA ZY2WG.
+  return on && M > 1536 && ((M + 95) / 96) * 6 <= smCount();
+}
 
 template <int ST, int KFIX = 0>
 inline void launchFp8ZeroY2Wg(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, int N, int K, float alpha) {

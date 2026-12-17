@@ -2375,6 +2375,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                       at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), n);
           oDone = attLnDone = true;
         }
+        if (!oDone && !tok && !ADA_RAW && hopperKernels() && (dgemm90::stageMask() & 8) && Wd == 768 && C == 768 && dgemm90::useCt400((int)grows)) {
+          dgemm90::launchF16Ct<2, 96, 6, 1, 768>(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows, C, Wd);
+          oDone = true;
+        }
         if (!oDone && !tok && !ADA_RAW && dgemm90::useF16OutZy((int)grows, Wd, C, at(att, C))) {
           dgemm90::runF16OutZy(at(o, Wd), dgemm90::kMajorPerm32(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows);
           oDone = true;
@@ -2526,6 +2530,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           // (opus-55-opt-h100) the down projection on the hand f16 kernel: 128-row tiles (11 x 12 = 132 CTAs on 132 SMs),
           // or 152-row tiles (9 x 12 = 108 CTAs on 114 SMs). AF3_DOWN152=0: cuBLAS
           static const int down152 = getenv("AF3_DOWN152") ? atoi(getenv("AF3_DOWN152")) : 6;
+          if (!dDone && down152 && hopperKernels() && I == 1536 && C == 768 && dgemm90::useCt400((int)grows)) {
+            dgemm90::launchF16Ct<2, 96, 6, 1, 1536>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I);
+            dDone = true;
+          }
           if (!dDone && down152 && hopperKernels() && dgemm90::useF16DownZy((int)grows, I, C, at(proj, C))) {
             dgemm90::runF16DownZy(at(gated, I), dgemm90::kMajorPerm32(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows);
             dDone = true;
