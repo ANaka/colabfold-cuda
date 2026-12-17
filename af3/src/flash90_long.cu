@@ -598,7 +598,7 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
                               int haccMode, cudaStream_t stream, bool usePdl) {
   static const int s16EfEnv = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : -1;
   const bool flHacc = (haccMode == 1 || haccMode == 2);
-  const int s16Ef = flHacc ? (haccMode == 1 ? 14 : 16) : (s16EfEnv >= 0 ? s16EfEnv : 14);
+  const int s16Ef = flHacc ? (p.approx ? 17 : (haccMode == 1 ? 14 : 16)) : (s16EfEnv >= 0 ? s16EfEnv : 14);
   constexpr size_t SMEM = 215120;
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -610,7 +610,9 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
   };
   auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
     constexpr int EF = decltype(efTag)::value;
-    if constexpr (EF == 16) {
+    if constexpr (EF == 17) {
+      go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+    } else if constexpr (EF == 16) {
       if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
       else        go(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag, std::false_type{});
     } else if constexpr (EF == 14) {
@@ -621,7 +623,8 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
     }
   };
   auto goEf = [&](auto lastTag, auto rhTag, auto soloTag) {
-    if (s16Ef == 16)      goHa(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
+    if (s16Ef == 17)      goHa(lastTag, rhTag, std::integral_constant<int, 17>{}, soloTag);
+    else if (s16Ef == 16) goHa(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
     else if (s16Ef == 14) goHa(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag);
     else if (s16Ef == 6)  goHa(lastTag, rhTag, std::integral_constant<int, 6>{}, soloTag);
     else                  goHa(lastTag, rhTag, std::integral_constant<int, 0>{}, soloTag);
@@ -1104,7 +1107,7 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
                              int haccMode, cudaStream_t stream, bool usePdl) {
   static const int s8EfEnv = getenv("AF3_FL_S8_EF") ? atoi(getenv("AF3_FL_S8_EF")) : -1;
   const bool flHacc = (haccMode == 1 || haccMode == 2);
-  const int s8Ef = flHacc ? (haccMode == 1 ? 14 : 16) : (s8EfEnv >= 0 ? s8EfEnv : 14);
+  const int s8Ef = flHacc ? (p.approx ? 17 : (haccMode == 1 ? 14 : 16)) : (s8EfEnv >= 0 ? s8EfEnv : 14);
   constexpr size_t SMEM = 198752;
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -1116,7 +1119,9 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
   };
   auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
     constexpr int EF = decltype(efTag)::value;
-    if constexpr (EF == 16) {
+    if constexpr (EF == 17) {
+      go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+    } else if constexpr (EF == 16) {
       if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
       else        go(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag, std::false_type{});
     } else if constexpr (EF == 14) {
@@ -1127,7 +1132,8 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
     }
   };
   auto goEf = [&](auto lastTag, auto rhTag, auto soloTag) {
-    if (s8Ef == 16)      goHa(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
+    if (s8Ef == 17)      goHa(lastTag, rhTag, std::integral_constant<int, 17>{}, soloTag);
+    else if (s8Ef == 16) goHa(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
     else if (s8Ef == 14) goHa(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag);
     else if (s8Ef == 6)  goHa(lastTag, rhTag, std::integral_constant<int, 6>{}, soloTag);
     else                 goHa(lastTag, rhTag, std::integral_constant<int, 0>{}, soloTag);

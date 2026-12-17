@@ -636,6 +636,7 @@ inline int atomsTileN(size_t A, bool strictRows = false) {
   const size_t w64 = ((A + 63) / 64 + sms - 1) / sms;
   const size_t w80 = ((A + 79) / 80 + sms - 1) / sms;
   const size_t w96 = ((A + 95) / 96 + sms - 1) / sms;
+  if (!strictRows && w80 >= 4) return 80;
   const size_t r64 = w64 * 64, r80 = w80 * 80, r96 = w96 * 96;
   int bestN = 64; size_t bestR = r64, bestW = w64;
   if (r80 < bestR || (!strictRows && r80 == bestR && w80 < bestW)) { bestN = 80; bestR = r80; bestW = w80; }

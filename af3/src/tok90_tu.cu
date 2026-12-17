@@ -45,11 +45,12 @@ namespace tk90 {
 
 void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
             float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
-            bool* ranOut, cudaStream_t stream, bool usePdl) {
+            bool* ranOut, cudaStream_t stream, bool usePdl, bool approx) {
   gStream = stream; gPdl = usePdl;
   TOK90_E8 = e8;
   TOK90_BIASPRE = biasPre;
   TOK90_ALLOW_HACC = allowHacc;
+  TOK90_APPROX = approx;
   TOK90_PVOVF = pvOvf;
   TOK90_RAN = false;
   if (qkv) run<true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);

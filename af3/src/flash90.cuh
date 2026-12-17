@@ -30,6 +30,7 @@ struct PvHaccPlan {
   int mode = 0;        // 0=FP32 PV, 1=HACC+EF14, 2=HACC+EF16
   bool use4x3 = false; // true iff 4x3 or 4x4 runs (requires mode==1||2)
   bool use4x4 = false; // true iff 4x4 runs (requires use4x3 && qt1>=9)
+  bool useKeepKV = false; // true iff keepKVHaccK runs (resident K+V + PV_HACC + Schraudolph)
   int vScaleK = 0;     // 0=unscaled, >0 => V written as 2^-vScaleK and undone by p.outSc = 2^vScaleK
   float vScale() const { return vScaleK > 0 ? ldexpf(1.f, -vScaleK) : 1.f; }
 };
@@ -48,6 +49,21 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   static const bool long4x3On = !(getenv("AF3_FL_LONG_4X3") && !atoi(getenv("AF3_FL_LONG_4X3")));
   const int qt1 = (n + BQ - 1) / BQ;
   if (qt1 < 4) return pl;
+#if defined(LF_AF3_MAIN_TU) || defined(LF_FLASH90_TU) || defined(LF_TOUT90_TU) || defined(LF_GOUT90_TU)
+  static const int keepKvHaccEnv = getenv("AF3_FL_KEEPKV_HACC") ? atoi(getenv("AF3_FL_KEEPKV_HACC")) : 1;
+  static const int keepKvMinN = getenv("AF3_FL_KEEPKV_MIN_N") ? atoi(getenv("AF3_FL_KEEPKV_MIN_N")) : 321;
+  static const int keepKvMaxN16 = getenv("AF3_FL_KEEPKV_MAX_N16") ? atoi(getenv("AF3_FL_KEEPKV_MAX_N16")) : 448;
+  static const int keepKvMaxN8 = getenv("AF3_FL_KEEPKV_MAX_N8") ? atoi(getenv("AF3_FL_KEEPKV_MAX_N8")) : 448;
+  if (keepKvHaccEnv != 0 && (!k8 || q8)) {
+    const int maxN = k8 ? keepKvMaxN8 : keepKvMaxN16;
+    if (n >= keepKvMinN && n <= maxN) {
+      pl.mode = 2;
+      pl.useKeepKV = true;
+      pl.vScaleK = pvHaccVScaleK();
+      return pl;
+    }
+  }
+#endif
   if (!k8) {
     if (n < (s600_4x2 ? 577 : 641)) return pl;
     if (sms == 114 && n >= 769 && n <= 784) return pl; // long13Half path
@@ -329,13 +345,17 @@ template <int LAST>
 inline void shortBias200(const Params& p, unsigned blocks) {
   using Layout = RBLay<4, 4, 32, false, true, false, true, false, 4, 0, true, false, false, false, 2, LAST>;
   static_assert(Layout::BYTES <= 232448, "flash90 shortBias200 smem");
-  auto kernel = flash90K<4, 4, half, 1, 32, false, true, false, true, false, false, LAST < BK, 4, false, 0, LAST, true, false, false, false, false, true, 14>;
-  static LF_TLS bool ready = false;
-  if (!ready) {
-    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
-    ready = true;
-  }
-  trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+  auto go = [&](auto efTag) {
+    auto kernel = flash90K<4, 4, half, 1, 32, false, true, false, true, false, false, LAST < BK, 4, false, 0, LAST, true, false, false, false, false, true, decltype(efTag)::value>;
+    static LF_TLS bool ready = false;
+    if (!ready) {
+      CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+      ready = true;
+    }
+    trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+  };
+  if (p.approx) go(std::integral_constant<int, 17>{});
+  else          go(std::integral_constant<int, 14>{});
 }
 // OPUS ca76ec26 / 30143ced: Template-stack D=16 R=4 rows x TQ=2 query tiles (4D grouped K+V TMA, register Q/G, NST=4, QSLOTS=2, 198,752 B, EF14).
 template <int LAST, int EXP_FMA = 0>
@@ -622,7 +642,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
 }
 template <int LAST>
 inline void streamRows16_D16_4x2(const Params& p, int sms) {
-  static const int d16Ef = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : 14;
+  static const int d16EfEnv = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : -1;
+  const int d16Ef = d16EfEnv >= 0 ? d16EfEnv : (p.approx ? 17 : 14);
   constexpr size_t SMEM = 198752;
   auto go = [&](auto efTag) {
     auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
@@ -630,7 +651,8 @@ inline void streamRows16_D16_4x2(const Params& p, int sms) {
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
     trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
-  if (d16Ef == 16)      go(std::integral_constant<int, 16>{});
+  if (d16Ef == 17)      go(std::integral_constant<int, 17>{});
+  else if (d16Ef == 16) go(std::integral_constant<int, 16>{});
   else if (d16Ef == 14) go(std::integral_constant<int, 14>{});
   else                  go(std::integral_constant<int, 0>{});
 }
@@ -836,6 +858,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.out = out + at * ors; p.qBias = qBias; p.outRowStride = ors; p.outPosStride = ops;
     p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = 1.f;
     p.noGate = false;
+    p.approx = approxOn();
     if constexpr (D == 32 && std::is_same_v<OT, half>) { if (GATE_OUT.in) { p.noGate = true; GATE_OUT.att = true; } }
     const float vScale = (D == 32 && std::is_same_v<OT, half> && GATE_OUT.in) ? GATE_OUT.vScale : 1.f;
     struct VScaleGuard {
@@ -864,6 +887,26 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
         };
         const bool usePdl3 = pdlOn() && ((trunkPdlMask() & (1 << 3)) != 0);
+#if defined(LF_AF3_MAIN_TU) || defined(LF_FLASH90_TU)
+        if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4) {
+          const PvHaccPlan plKv16 = pvHaccPlan(n, heads, D, false, false);
+          if (plKv16.useKeepKV) {
+            const int last = (n - 1) % BK + 1;
+            const auto kvL2 = l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv : 3);
+            p.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, {32, 64, 1},
+                           CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+            p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                           { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 },
+                           CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
+            kv4(p.mk8, BK, 1, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+            p.outSc = 1.f / vScale; vsg.ok = true;
+            checkPvHaccScale(p.outSc, p.n);
+            p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+            launchKeepKVHaccTU(p, sms, false, last, STREAM, usePdl3);
+            continue;
+          }
+        }
+#endif
         if ((mixed || long13Half) && p.noGate && !GATE_OUT.k8) {
           if ((n - 1) % BK < 16) {
             // H100A 04b3289e / 615b126f / 115d4ef6: 4D combined K+V transfer ({32, height, 2, 1} SW64) in idle mk8 (full) and mg (16-key tail).
@@ -1004,6 +1047,25 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
           if (GATE_OUT.q8) {             // (the queries e4m3 at this scale over four: no bias, and the scale gin90 was told)
             if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
+#if defined(LF_AF3_MAIN_TU) || defined(LF_FLASH90_TU)
+            if (sms >= 114 && heads == 4) {
+              const PvHaccPlan plKv8 = pvHaccPlan(n, heads, D, true, true);
+              if (plKv8.useKeepKV) {
+                const int last = (n - 1) % BK + 1;
+                const auto bL2 = l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv : 3);
+                p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+                p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+                p.mq  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims,  strides,  { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+                p.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                                { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
+                p.outSc = 1.f / vScale; vsg.ok = true;
+                checkPvHaccScale(p.outSc, p.n);
+                p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+                launchKeepKVHaccTU(p, sms, true, last, STREAM, usePdl3);
+                continue;
+              }
+            }
+#endif
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
             if (mixedOn && rb && sms == 114 && heads == 4 && r == (size_t)n && qt1 == 11 && n <= 688) {
               if (n <= 656) mixedQueries<true, 11>(p);
@@ -1614,7 +1676,7 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
     p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { (uint32_t)D, 64, 1 }, D == 64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
     p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.out = out + at * ors; p.qBias = nullptr; p.outRowStride = ors; p.outPosStride = ops;
-    p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = outSc; p.noGate = false;
+    p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = outSc; p.noGate = false; p.approx = approxOn();
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
     const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
     const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
@@ -1758,32 +1820,34 @@ inline void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* o
 #endif
 #else
 void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
-              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3);
+              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx);
 void tu_run16(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
-              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3);
+              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx);
 void tu_run64(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
-              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3);
+              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx);
 void tu_runGated8_32(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
-                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3);
+                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx);
 void tu_runGated8_64(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
-                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3);
+                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx);
 
 template <class OT, int D = 32>
 void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
          size_t ors, size_t ops) {
   constexpr bool bf16 = std::is_same_v<OT, __nv_bfloat16>;
   const bool usePdl3 = pdlOn() && ((trunkPdlMask() & (1 << 3)) != 0);
-  if constexpr (D == 32) tu_run32(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3);
-  else if constexpr (D == 16) tu_run16(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3);
-  else tu_run64(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3);
+  const bool ap = approxOn();
+  if constexpr (D == 32) tu_run32(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
+  else if constexpr (D == 16) tu_run16(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
+  else tu_run64(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
 }
 
 template <int D>
 void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
                size_t ors, size_t ops, float outSc) {
   const bool usePdl3 = pdlOn() && ((trunkPdlMask() & (1 << 3)) != 0);
-  if constexpr (D == 32) tu_runGated8_32(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3);
-  else tu_runGated8_64(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3);
+  const bool ap = approxOn();
+  if constexpr (D == 32) tu_runGated8_32(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap);
+  else tu_runGated8_64(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap);
 }
 #endif
 }  // namespace fl90

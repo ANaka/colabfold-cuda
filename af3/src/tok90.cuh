@@ -18,7 +18,7 @@ inline LF_TLS float TOK90_E8 = 0.f;
 inline LF_TLS bool TOK90_RAN = false;
 void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
             float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
-            bool* ranOut, cudaStream_t stream, bool usePdl);
+            bool* ranOut, cudaStream_t stream, bool usePdl, bool approx);
 template <bool QKV = false>
 #if defined(LF_TOK90_TU)
 static inline
@@ -29,7 +29,7 @@ void run(const half* qkvg, const half* bias, int stride, half* out, int n, int h
   const bool allowHacc = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && n <= 4096;
   unsigned* ovf = nullptr;
   if (allowHacc && n >= 577) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
-  tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, allowHacc, ovf, &TOK90_RAN, STREAM, pdlOn());
+  tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, allowHacc, ovf, &TOK90_RAN, STREAM, pdlOn(), approxOn());
 }
 inline bool use(int n, size_t rows) {
   static const bool on = hopperKernels();
@@ -62,6 +62,7 @@ struct Params {
   bool biasPre = false;      // pre-PDL_WAIT first-stage bias TMA prefetch behind hand QKV (OPUS 691a3e5; AF3_TOK_BPRE=0/1)
   bool headOuter = false;    // [head][sample][qg] order keeps KV contiguous while shrinking bias reuse distance 16x at long n (OPUS 9b7285c4; AF3_TOK_HORDER=1)
   bool pack = false;         // odd-QT wave packing in tok90_2x2K (OPUS f2c31a65; AF3_TOK_2X2_PACK=1)
+  bool approx = false;       // --approx: functional/algorithmic approximations (off by default)
   int packFirst = 0;
   unsigned* pvOvf = nullptr;
 };
@@ -70,7 +71,15 @@ inline LF_TLS bool TOK90_BIASPRE = false;   // set around a call when bias is no
 inline LF_TLS float TOK90_E8 = 0.f;
 inline LF_TLS bool TOK90_RAN = false;
 inline LF_TLS bool TOK90_ALLOW_HACC = true;
+inline LF_TLS bool TOK90_APPROX = false;
 inline LF_TLS unsigned* TOK90_PVOVF = nullptr;
+inline bool tokApproxOn() {
+#if defined(LF_TOK90_TU)
+  return TOK90_APPROX;
+#else
+  return approxOn();
+#endif
+}
 
 #if LF_FL90
 FL90_DEVI void mmaSHalf(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
@@ -377,7 +386,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         }
         sh0 = hn0; sh1 = hn1;
       }
-      if (p.n >= 192) {
+      if (p.approx && p.n >= 192) {
 #pragma unroll
         for (int nb = 0; nb < keys / 8; ++nb) {
           S[2 * nb] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(S[2 * nb]), sh0)));
@@ -748,9 +757,15 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
       auto z = S + kk * 4;
+      if (p.approx) {
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        z[j] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
+        for (int j = 0; j < 4; ++j)
+          z[j] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
+      } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          z[j] = ex2h2(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
+      }
       a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
       b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
@@ -1045,9 +1060,15 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
       auto z = S + kk * 4;
+      if (p.approx) {
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        z[j] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
+        for (int j = 0; j < 4; ++j)
+          z[j] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
+      } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          z[j] = ex2h2(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
+      }
       a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
       b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
@@ -1171,8 +1192,9 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.approx = tokApproxOn(); TOK90_RAN = true;
   p.splitRel = false;
+  p.approx = tokApproxOn();
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   p.biasPre = biasPre && TOK90_BIASPRE;
   const dim3 grid((unsigned)heads, (unsigned)rows, 3u);
@@ -1203,8 +1225,9 @@ inline void runR2Single(const half* qkvg, const half* bias, int stride, half* ou
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.approx = tokApproxOn(); TOK90_RAN = true;
   p.splitRel = false;
+  p.approx = tokApproxOn();
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   p.biasPre = biasPre && TOK90_BIASPRE;
   const int QT = (n + BQ - 1) / BQ, QGN = (QT + 1) / 2;
@@ -1246,9 +1269,10 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.approx = tokApproxOn(); TOK90_RAN = true;
   static const int splitRel = getenv("AF3_TOK_SPLIT") ? atoi(getenv("AF3_TOK_SPLIT")) : 2;
   p.splitRel = splitRel >= 2 || (splitRel == 1 && TOK90_E8 > 0.f);
+  p.approx = tokApproxOn();
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   p.biasPre = biasPre && TOK90_BIASPRE;
   const int QT = (n + BQ - 1) / BQ, QGN = (QT + R - 1) / R;
@@ -1337,8 +1361,17 @@ template <int EXP_FMA, int J>
 FL90_DEVI uint32_t tokEvalExp(uint32_t d, int kk) {
   (void)kk;
   if constexpr (EXP_FMA == 0) return ex2h2(d);
-  else if constexpr (EXP_FMA == 14 || EXP_FMA == 16) return fl90::ex2h2Schraud(d);
-  else return ex2h2(d);
+  else if constexpr (EXP_FMA == 17) return fl90::ex2h2Schraud(d);
+  else if constexpr (EXP_FMA == 16) {
+    if constexpr (J == 1 || J == 2) return fl90::ex2h2Quad8(d);
+    else return ex2h2(d);
+  } else if constexpr (EXP_FMA == 14) {
+    if constexpr (J == 1) return ((kk & 1) || !(kk & 2)) ? fl90::ex2h2Quad8(d) : ex2h2(d);
+    else if constexpr (J == 2) return ((kk & 1) || (kk & 2)) ? fl90::ex2h2Quad8(d) : ex2h2(d);
+    else return ex2h2(d);
+  } else {
+    return ex2h2(d);
+  }
 }
 #endif
 
@@ -2112,10 +2145,17 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
         uint32_t* z = S + 4 * kk;
-        z[0] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[0]), p0h)));
-        z[1] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[1]), p1h)));
-        z[2] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[2]), p0h)));
-        z[3] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[3]), p1h)));
+        if (p.approx) {
+          z[0] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[0]), p0h)));
+          z[1] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[1]), p1h)));
+          z[2] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[2]), p0h)));
+          z[3] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[3]), p1h)));
+        } else {
+          z[0] = ex2h2(asU32(__hsub2(asH2(z[0]), p0h)));
+          z[1] = ex2h2(asU32(__hsub2(asH2(z[1]), p1h)));
+          z[2] = ex2h2(asU32(__hsub2(asH2(z[2]), p0h)));
+          z[3] = ex2h2(asU32(__hsub2(asH2(z[3]), p1h)));
+        }
         a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
         b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
         asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
@@ -2221,7 +2261,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   p.mb   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                       { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.approx = tokApproxOn(); TOK90_RAN = true;
   const int QT = (n + BQ - 1) / BQ, QGN2 = (QT + 1) / 2, QGN4 = (QT + 3) / 4;
   const int origItems = heads * (2 * QGN2 + QGN4);
   const int last = (n - 1) % BK + 1;
@@ -2277,7 +2317,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 #endif
   auto launch = [&](auto e8Tag) {
     constexpr bool E8 = decltype(e8Tag)::value;
-    const int tokEf = tokEfEnv >= 0 ? tokEfEnv : (tokHacc ? (E8 && n > 640 ? 14 : 16) : 0);
+    const int tokEf = tokEfEnv >= 0 ? tokEfEnv : (tokHacc ? (p.approx ? 17 : (E8 && n > 640 ? 14 : 16)) : 0);
     auto go = [&](auto lwTag, auto pipeTag, auto erelTag, auto haTag, auto efTag) {
       constexpr int LW = decltype(lwTag)::value, EF = decltype(efTag)::value;
       constexpr bool PP = decltype(pipeTag)::value, ER = decltype(erelTag)::value, HA = decltype(haTag)::value;
@@ -2290,7 +2330,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     auto goMode = [&](auto lwTag, auto pipeTag, auto erelTag) {
       constexpr bool PP = decltype(pipeTag)::value, ER = decltype(erelTag)::value;
       if constexpr (PP && !ER) {
-        if (tokHacc && tokEf == 16)      go(lwTag, pipeTag, erelTag, std::true_type{}, std::integral_constant<int, 16>{});
+        if (tokHacc && tokEf == 17)      go(lwTag, pipeTag, erelTag, std::true_type{}, std::integral_constant<int, 17>{});
+        else if (tokHacc && tokEf == 16) go(lwTag, pipeTag, erelTag, std::true_type{}, std::integral_constant<int, 16>{});
         else if (tokHacc && tokEf == 14) go(lwTag, pipeTag, erelTag, std::true_type{}, std::integral_constant<int, 14>{});
         else if (tokHacc)                go(lwTag, pipeTag, erelTag, std::true_type{}, std::integral_constant<int, 0>{});
         else                             go(lwTag, pipeTag, erelTag, std::false_type{}, std::integral_constant<int, 0>{});

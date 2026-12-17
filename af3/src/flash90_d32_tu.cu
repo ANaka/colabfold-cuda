@@ -14,6 +14,7 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 namespace {
 thread_local cudaStream_t gStream = cudaStreamPerThread;
 thread_local bool gPdl3 = true;
+thread_local bool gApprox = false;
 }
 
 #define STREAM gStream
@@ -23,6 +24,7 @@ static inline void lfExit(int c) { exit(c); }
 static inline bool hopperKernels() { return true; }
 static inline int h90Min() { return 64; }
 static inline bool pdlOn() { return gPdl3; }
+static inline bool approxOn() { return gApprox; }
 static inline int trunkPdlMask() { return gPdl3 ? (1 << 3) : 0; }
 
 namespace tc5a {
@@ -43,17 +45,19 @@ static inline void trunkPdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, 
 namespace fl90 {
 
 void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
-              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3) {
+              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx) {
   gStream = stream;
   gPdl3 = usePdl3;
+  gApprox = approx;
   if (bf16Out) runImpl<__nv_bfloat16, 32>(qkvg, bias, stride, static_cast<__nv_bfloat16*>(out), n, heads, rows, scale, qBias, ors, ops);
   else runImpl<half, 32>(qkvg, bias, stride, static_cast<half*>(out), n, heads, rows, scale, qBias, ors, ops);
 }
 
 void tu_runGated8_32(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
-                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3) {
+                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx) {
   gStream = stream;
   gPdl3 = usePdl3;
+  gApprox = approx;
   runGated8Impl<32>(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc);
 }
 

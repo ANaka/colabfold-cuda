@@ -152,16 +152,19 @@ inline FILE* openOut(const std::string& path, const char* mode) {
 struct ProcessSettings {
   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
+  bool approx = false;           // --approx: enable algorithmic/functional approximations (off by default)
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
-// Both taken out of argv (argc and argv rewritten), whichever port's command line it is.
+inline bool approxOn() { return proc().approx; }
+// Taken out of argv (argc and argv rewritten), whichever port's command line it is.
 inline void processSettings(int& argc, char** argv) {
   ProcessSettings& s = processSettingsHeld();
   int kept = 1;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
+    else if (!strcmp(argv[i], "--approx")) s.approx = true;
     else argv[kept++] = argv[i];
   }
   argc = kept;
