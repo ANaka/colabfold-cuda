@@ -282,6 +282,7 @@ pairCondLnFusedK(const __nv_bfloat16* __restrict__ trunkPair16,
     y[c] = (x - mean) * inv * (scale ? __ldg(scale + c) : 1.f) + (offset ? __ldg(offset + c) : 0.f);
   }
 }
+inline LF_TLS bool PAIR_MEGA_SKIP = false;
 inline Conditioning diffusionConditioning(const float* trunkSingle, const float* trunkPair,
                                           const float* targetFeat, float noiseLevel, int n) {
   const std::string P = "diffusion.conditioning";
@@ -290,6 +291,9 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
   int F = (int)M.meta(P + ".targetFeatWidth"), rel = (int)M.meta(P + ".relativeWidth");
   size_t pairs = (size_t)n * n;
   if (!DCACHE.ready) {
+    if (PAIR_MEGA_SKIP) {
+      DCACHE.pair = nullptr;
+    } else {
     // [trunk pair | relative one-hot] under AF3; the relative encoding projected to the pair width
     // first under some (relpeProjection); and the trunk pair LayerNormed and projected too, both
     // halves Cz wide (zTrunkProjection - OpenDDE, protenix2): three ways into one LayerNorm
@@ -382,6 +386,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
       for (int k = 0; k < 2; ++k) plainTransition(DCACHE.pair, pairs, Cz, 2, P + ".pairTransitions." + std::to_string(k));
       if (chai) pairFinalNorm(DCACHE.pair, pairs);
     }
+    } // !PAIR_MEGA_SKIP
     // [trunk single | target_feat]; the openfold3 lineage pads two always-zero columns (unknown DNA,
     // after the restype and the profile blocks) - free before a linear, not before this LayerNorm
     bool pad = M.flag("trunk.dialect.padSingleCondUnknownDna");
@@ -1326,6 +1331,7 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
 }
 
 #include "ctln90.cuh"
+#include "pairmega90.cuh"
 inline LF_TLS float ADALN_E8B = 0.f;       // (set around a call: the 768-wide f16 form writes `out2` e4m3 at this scale)
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
@@ -1748,7 +1754,7 @@ struct TransformerCache {
 };
 inline LF_TLS TransformerCache TCACHE;
 
-inline void prepareTransformer(const float* pairCond, int n) {
+inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr) {
   const std::string T = "diffusion.transformer";
   int C = (int)M.meta(T + ".channels"), Cc = (int)M.meta(T + ".condChannels"), Cz = (int)M.meta(T + ".pairChannels");
   int heads = (int)M.meta(T + ".heads"), perSuper = (int)M.meta(T + ".blocksPerSuperBlock");
@@ -1816,6 +1822,26 @@ inline void prepareTransformer(const float* pairCond, int n) {
   // a streamed preparation hands the LayerNorm'd pair in f16 (pairCond null): the biases are made from it,
   // every block's now where they fit with room to spare, else a super block at a time in the step
   const bool given = pairCond == nullptr;
+  if (megaBiasSetup) {
+    *megaBiasSetup = false;
+    const int nSB = (tc.nblocks + perSuper - 1) / perSuper;
+    if (DIFF_HALF && tc.nblocks == 24 && perSuper == 4 && heads == 16 && Cz == 128 &&
+        tc.stride % 8 == 0 && sh::DLO < 0 && nSB == 6) {
+      size_t held = 0;
+      for (auto& [k, v] : SCRATCH) if (!k.compare(0, 5, "dt.bh")) held += v.second;
+      const size_t need = (size_t)tc.nblocks * heads * n * tc.stride * 2;
+      if (lever("diff.biasesHeld", need > held ? need - held : 0)) {
+        tc.perSuper = perSuper; tc.heads = heads; tc.Cz = Cz;
+        tc.pairLogits.assign(tc.nblocks, nullptr);
+        tc.biasHalf.assign(tc.nblocks, nullptr);
+        for (int b = 0; b < tc.nblocks; ++b)
+          tc.biasHalf[b] = scratch<half>("dt.bh" + std::to_string(b), (size_t)heads * n * tc.stride);
+        tc.n = n; tc.ready = true; tc.kept = 6;
+        *megaBiasSetup = true;
+      }
+    }
+    return;
+  }
   if (given && !(DIFF_HALF && PN16_GIVEN)) { fprintf(stderr, "a streamed preparation needs the f16 path\n"); lfExit(1); }
   if (DIFF_HALF && (given || shortPair(pairs, Cz))) {
     // as many super blocks' biases kept as the card has room for (what an earlier fold's bias and f16-pair buffers
@@ -3214,6 +3240,27 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     fprintf(stderr, "a sharded pair's diffusion streams its conditioning (the f16 path, an encoder taking the pair)\n"); lfExit(1);
   }
   // (and always for a bf16 pair - pair16 - which the conditioning reads only streamed)
+  static const bool pairMegaOn = !(getenv("AF3_PAIR_MEGA") && !atoi(getenv("AF3_PAIR_MEGA")));
+  if (pairMegaOn && n >= 512 && DIFF_HALF && pair16 && !shardedPair && trunkPair && !DIFF_EXTRA_BIAS &&
+      hasW(E + ".embedTrunkPairCond") && !hasW(Pc + ".zTrunkProjection") && !hasW(Pc + ".relpeProjection") &&
+      !M.flag("trunk.dialect.chaiDiffusionConditioning") &&
+      (int)M.meta(Pc + ".trunkPairChannels") == 128 && (int)M.meta(Pc + ".relativeWidth") == 139 &&
+      Cz == 128 && (int)M.meta(E + ".pairChannels") == 16 && hopperKernels()) {
+    bool megaOk = false;
+    prepareTransformer(nullptr, n, &megaOk);
+    if (megaOk) {
+      float* tp = scratch<float>("enc.tp", pairs * 16);
+      pairmega::run(reinterpret_cast<const __nv_bfloat16*>(trunkPair), tp, TCACHE.biasHalf.data(), n, TCACHE.stride);
+      PAIR_MEGA_SKIP = true;
+      diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n);
+      PAIR_MEGA_SKIP = false;
+      ENC_TP_GIVEN = tp;
+      f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
+      ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
+      f.dec = prepareDecoder(f.enc);
+      return f;
+    }
+  }
   if (DIFF_HALF && (shortPair(pairs, Cz) || shardedPair || pair16) && hasW(E + ".embedTrunkPairCond")) {
     // a card short of room: the conditioning pair streamed - each chunk of rows straight into the
     // encoder's pair projection and the transformer's f16 LayerNorm'd pair, never the f32 pair whole
