@@ -610,7 +610,7 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
                               int haccMode, cudaStream_t stream, bool usePdl) {
   static const int s16EfEnv = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : -1;
   const bool flHacc = (haccMode == 1 || haccMode == 2);
-  const int s16Ef = flHacc ? (p.approx ? 18 : (haccMode == 1 ? 14 : 16)) : (s16EfEnv >= 0 ? s16EfEnv : 14);
+  const int s16Ef = p.approx ? (flHacc ? 18 : (s16EfEnv >= 0 ? s16EfEnv : 14)) : 0;
   constexpr size_t SMEM = 215120;
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -628,6 +628,9 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
       if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
       else        go(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag, std::false_type{});
     } else if constexpr (EF == 14) {
+      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+      else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
+    } else if constexpr (EF == 0) {
       if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
       else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
     } else {
@@ -1131,7 +1134,7 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
                              int haccMode, cudaStream_t stream, bool usePdl) {
   static const int s8EfEnv = getenv("AF3_FL_S8_EF") ? atoi(getenv("AF3_FL_S8_EF")) : -1;
   const bool flHacc = (haccMode == 1 || haccMode == 2);
-  const int s8Ef = flHacc ? (p.approx ? 18 : (haccMode == 1 ? 14 : 16)) : (s8EfEnv >= 0 ? s8EfEnv : 14);
+  const int s8Ef = p.approx ? (flHacc ? 18 : (s8EfEnv >= 0 ? s8EfEnv : 14)) : 0;
   constexpr size_t SMEM = 198752;
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -1149,6 +1152,9 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
       if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
       else        go(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag, std::false_type{});
     } else if constexpr (EF == 14) {
+      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+      else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
+    } else if constexpr (EF == 0) {
       if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
       else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
     } else {
@@ -1645,12 +1651,18 @@ static void run16_4x3(const Params& p, int sms, bool useRh, int mode, int peakSh
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
   };
   if (peakShift > 0) {
+    if (!p.approx) {
+      if (useRh) go(std::true_type{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 3>{});
+      else       go(std::false_type{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 3>{});
+      return;
+    }
     if (useRh) go(std::true_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 3>{});
     else       go(std::false_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 3>{});
     return;
   }
   auto goEf = [&](auto rhTag) {
-    if (mode == 1) go(rhTag, std::integral_constant<int, 14>{}, std::integral_constant<int, 0>{});
+    if (!p.approx) go(rhTag, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+    else if (mode == 1) go(rhTag, std::integral_constant<int, 14>{}, std::integral_constant<int, 0>{});
     else           go(rhTag, std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{});
   };
   if (useRh) goEf(std::true_type{});
@@ -1970,12 +1982,18 @@ static void run8_4x3(const Params& p, int sms, bool useRh, int mode, int peakShi
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
   };
   if (peakShift > 0) {
+    if (!p.approx) {
+      if (useRh) go(std::true_type{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 3>{});
+      else       go(std::false_type{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 3>{});
+      return;
+    }
     if (useRh) go(std::true_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 3>{});
     else       go(std::false_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 3>{});
     return;
   }
   auto goEf = [&](auto rhTag) {
-    if (mode == 1) go(rhTag, std::integral_constant<int, 14>{}, std::integral_constant<int, 0>{});
+    if (!p.approx) go(rhTag, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+    else if (mode == 1) go(rhTag, std::integral_constant<int, 14>{}, std::integral_constant<int, 0>{});
     else           go(rhTag, std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{});
   };
   if (useRh) goEf(std::true_type{});

@@ -4,6 +4,9 @@
 #include "trunk.cuh"
 #include "atom.cuh"
 #include "frames.cuh"
+#include "matrixjson.cuh"
+#include <future>
+#include <thread>
 
 // pair[i][j] += left[j] + right[i] + W_dgram[bin(|b_i - b_j|^2)] * mask
 // (Wdist: protenix2's second, unbinned distance term - a bias-free projection of the raw distance)
@@ -601,28 +604,48 @@ inline void foldDualOutputs() {
 // pTM and ipTM off the PAE logits' per-pair GLOBAL TM terms: the best anchor's mean over the pairs it selects (ipTM:
 // other chains only), the anchors the tokens with frames (tokenFrameMask; AF3's pae_single_mask). shared/heads/tm-score.js.
 // out.tmTerm takes the INTERFACE terms (chain): what the chain-level scores are reduced from
-inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std::vector<float> chain, const float* seqMask, int n,
+// (term as a pointer: the deferred head's pinned copy is read where it is. Each anchor's two means - over every live
+// j, and over the other chains' - are summed in j order in ONE pass of its row, rows on a few threads; the best and the
+// NaN rule are then taken in row order as the serial loop took them, so the scores are the same doubles.
+// AF3_HOST_PAR=0: one thread)
+inline void confidenceTm(ConfidenceOut& out, const float* term, std::vector<float> chain, const float* seqMask, int n,
                          const float* hostSeq = nullptr) {
   std::vector<float> seqBuf;
   const float* seq = hostSeq ? hostSeq : hostSeqMask(seqMask, n, seqBuf);
   const int* asym = M.i("batch.asymId");
   const std::vector<char> frame = tokenFrameMask(n);
-  auto reduce = [&](bool interOnly) {
+  std::vector<double> mean((size_t)n * 2, 0.0);
+  std::vector<char> has((size_t)n * 2, 0);                // [i][0]: every live j; [i][1]: the other chains' j
+  matrixjson::forRanges(n, matrixjson::hostThreads((size_t)n, 128), [&](int, int i0, int i1) {
+    for (int i = i0; i < i1; ++i) {
+      if (!frame[i]) continue;
+      double tot = 0, totX = 0; int cnt = 0, cntX = 0;
+      const float* row = term + (size_t)i * n;
+      for (int j = 0; j < n; ++j) {
+        if (!(seq[i] > 0 && seq[j] > 0)) continue;
+        tot += row[j]; ++cnt;
+        if (asym[i] != asym[j]) { totX += row[j]; ++cntX; }
+      }
+      if (cnt) { has[(size_t)i * 2] = 1; mean[(size_t)i * 2] = tot / cnt; }
+      if (cntX) { has[(size_t)i * 2 + 1] = 1; mean[(size_t)i * 2 + 1] = totX / cntX; }
+    }
+  });
+  auto reduce = [&](int which) {
     double best = -1e30; bool any = false;
     for (int i = 0; i < n; ++i) {
-      if (!frame[i]) continue;
-      double tot = 0; int cnt = 0;
-      for (int j = 0; j < n; ++j) {
-        if (!(seq[i] > 0 && seq[j] > 0) || (interOnly && asym[i] == asym[j])) continue;
-        tot += term[(size_t)i * n + j]; ++cnt;
-      }
-      if (cnt && std::isnan(tot / cnt)) return (double)NAN;     // (std::max passes a NaN by: the score must not)
-      if (cnt) { any = true; best = std::max(best, tot / cnt); }
+      if (!has[(size_t)i * 2 + which]) continue;
+      const double v = mean[(size_t)i * 2 + which];
+      if (std::isnan(v)) return (double)NAN;     // (std::max passes a NaN by: the score must not)
+      any = true; best = std::max(best, v);
     }
     return any ? best : NAN;
   };
-  out.ptm = reduce(false); out.iptm = familyIptm(reduce(true));     // (protenix's: one chain's ipTM is 0, scores.cuh)
+  out.ptm = reduce(0); out.iptm = familyIptm(reduce(1));     // (protenix's: one chain's ipTM is 0, scores.cuh)
   out.tmTerm = std::move(chain);
+}
+inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std::vector<float> chain, const float* seqMask, int n,
+                         const float* hostSeq = nullptr) {
+  confidenceTm(out, term.data(), std::move(chain), seqMask, n, hostSeq);
 }
 // (opus-55-opt-h100) deferred results: with CONF_DEFER set, confidenceHead queues its results' copies into this slot's
 // pinned memory and returns at once; confidenceFinish waits for them and does the host part. af3.cu queues the next
@@ -1019,16 +1042,44 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   return out;
 }
 
-inline ConfidenceOut confidenceFinish(ConfDeferred& d) {
+// (a slot's results are on the host once its event has fired; its PAE plane and its chain TM term, [n][n] each, as
+// confidenceFinish copies them out - af3.cu's sample thread renders the file's text and reduces the summary's chain
+// scores from them while confidenceFinish runs)
+inline void confidenceWait(ConfDeferred& d) { CK(cudaEventSynchronize(d.ev)); }
+inline const float* confidencePae(const ConfDeferred& d) { return d.pin + 2 * d.pairs; }
+inline const float* confidenceChainTerm(const ConfDeferred& d) { return d.pin + d.pairs; }     // (ConfidenceOut's tmTerm)
+// confidenceFinish in its two parts: the per-atom pLDDT first - all a structure file needs of the head, so af3.cu starts
+// the sample's structure on it - then the pair planes and the TM scores
+inline void confidenceFinishPlddt(ConfDeferred& d, ConfidenceOut& out) {
   CK(cudaEventSynchronize(d.ev));
-  ConfidenceOut out;
   const size_t p = d.pairs, nMat = d.hasPde ? 4 : 3;
   out.plddt.assign(d.pin + nMat * p, d.pin + nMat * p + d.plddtN);
-  out.pae.assign(d.pin + 2 * p, d.pin + 3 * p);
-  if (d.hasPde) out.pde.assign(d.pin + 3 * p, d.pin + 4 * p);
-  std::vector<float> tmHost(d.pin, d.pin + p), chainHost(d.pin + p, d.pin + 2 * p);
   finishConfidencePlddt(out, d.n, d.dense);
-  confidenceTm(out, tmHost, std::move(chainHost), d.seqMask, d.n, d.hostSeq);
+}
+inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
+  const size_t p = d.pairs;
+  auto planes = [&] {
+    out.pae.assign(d.pin + 2 * p, d.pin + 3 * p);
+    if (d.hasPde) out.pde.assign(d.pin + 3 * p, d.pin + 4 * p);
+  };
+  auto chain = [&] { return std::vector<float>(d.pin + p, d.pin + 2 * p); };
+  // (the planes' copies - 8 MB each at 1,400 tokens - beside the TM reduction where they are worth a thread; the TM
+  // plane is read in place, not copied)
+  if (matrixjson::hostThreads(p, (size_t)1 << 18) > 1) {
+    auto planesDone = std::async(std::launch::async, planes);
+    auto chainDone = std::async(std::launch::async, chain);
+    confidenceTm(out, d.pin, {}, d.seqMask, d.n, d.hostSeq);
+    out.tmTerm = chainDone.get();
+    planesDone.get();
+  } else {
+    planes();
+    confidenceTm(out, d.pin, chain(), d.seqMask, d.n, d.hostSeq);
+  }
+}
+inline ConfidenceOut confidenceFinish(ConfDeferred& d) {
+  ConfidenceOut out;
+  confidenceFinishPlddt(d, out);
+  confidenceFinishPairs(d, out);
   return out;
 }
 // Several GPUs on a sharded pair (sharded.cuh): the head on this rank's rows - its pair a copy of the trunk's slab, its

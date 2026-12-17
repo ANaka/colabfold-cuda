@@ -308,15 +308,17 @@ FL90_DEVI uint32_t ex2h2Quad8(uint32_t x) {
 FL90_DEVI uint32_t ex2h2Schraud(uint32_t x) {
   uint32_t z;
   asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(z) : "r"(x), "r"(0x00200020u), "r"(0x01df01dfu));
-  return (z << 5) & 0x7FE07FE0u;
+  asm("shf.l.clamp.b32 %0, 0, %1, 5;" : "=r"(z) : "r"(z));
+  return z & 0x7FE07FE0u;
 }
-// 2-op unmasked non-FTZ fma.rn.relu.f16x2 + shift5 PWL exp2 (--approx only):
-// ONLY safe when caller guards max/threshold with __hmax2_nan + __hgtu2_mask and poisons l on !(nf <= 65495.f).
+// 2-op unmasked non-FTZ fma.rn.relu.f16x2 + shf.l.clamp.b32 PWL exp2 (--approx only):
+// ONLY safe when caller guards max/threshold with __hmax2_nan + __hgtu2_mask and checks peaks <= 65472.f in writeOut.
 // Bit-identical to ex2h2Schraud on all valid non-NaN half pairs d <= +16.0.
 FL90_DEVI uint32_t ex2h2Schraud2(uint32_t x) {
   uint32_t z;
   asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(z) : "r"(x), "r"(0x00200020u), "r"(0x01df01dfu));
-  return z << 5;
+  asm("shf.l.clamp.b32 %0, 0, %1, 5;" : "=r"(z) : "r"(z));
+  return z;
 }
 template <int EXP_FMA, int KK, int J>
 FL90_DEVI constexpr bool useExpFma() {

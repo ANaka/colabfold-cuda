@@ -319,15 +319,11 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccK(const __grid_constant__ Pa
         fenceR(o); fenceR(l);
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
-          const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
-          const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
-          const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
-          const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-          constexpr int EF = APPROX ? 18 : 16;
-          S[4 * kk + 0] = evalExpH2<EF, 0, 0>(d0);
-          S[4 * kk + 2] = evalExpH2<EF, 0, 2>(d2);
-          S[4 * kk + 1] = evalExpH2<EF, 0, 1>(d1);
-          S[4 * kk + 3] = evalExpH2<EF, 0, 3>(d3);
+          constexpr int EF = APPROX ? 18 : 0;
+          S[4 * kk + 0] = evalExpH2<EF, 0, 0>(asU32(__hsub2(asH2(S[4 * kk + 0]), p0)));
+          S[4 * kk + 2] = evalExpH2<EF, 0, 2>(asU32(__hsub2(asH2(S[4 * kk + 2]), p0)));
+          S[4 * kk + 1] = evalExpH2<EF, 0, 1>(asU32(__hsub2(asH2(S[4 * kk + 1]), p1)));
+          S[4 * kk + 3] = evalExpH2<EF, 0, 3>(asU32(__hsub2(asH2(S[4 * kk + 3]), p1)));
           asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
           wgFence();
           const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));

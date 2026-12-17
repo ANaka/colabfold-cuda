@@ -24,6 +24,17 @@ inline bool pvOverflowed() {
   if (v) { CK(cudaMemset(pvOvfDev(), 0, sizeof(unsigned))); }
   return v != 0u;
 }
+inline bool approxExpAllowed() {
+#if defined(LF_FLASH90_TU)
+  return approxOn() && !PV_HACC_OFF;
+#else
+  return lfmath::allowLegacyApprox() && !PV_HACC_OFF;
+#endif
+}
+inline void resetJobPvHacc() {
+  PV_HACC_OFF = false;
+  PV_HACC_USED = false;
+}
 // Single source of truth for PV_HACC + 4x3 + power-of-two V-scaling (2^-k, default k=4 -> 1/16):
 // shared by V-producers (pvHaccVScale) and flash90::runR() dispatch so producer and consumer cannot drift.
 struct PvHaccPlan {
@@ -73,7 +84,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     static const int s16_4x2Env = getenv("AF3_FL_S16_4X2") ? atoi(getenv("AF3_FL_S16_4X2")) : 1;
     if (s16_4x2Env == 0) return pl;
     static const char* s16EfEnv = getenv("AF3_FL_S16_EF");
-    const int mode4x3 = pvHaccEnv ? atoi(pvHaccEnv) : (s16EfEnv ? 0 : 2);
+    const int mode4x3 = pvHaccEnv ? atoi(pvHaccEnv) : ((s16EfEnv && approxExpAllowed()) ? 0 : 2);
     static const int fl4x3MinQt = getenv("AF3_FL_4X3_MIN_QT") ? atoi(getenv("AF3_FL_4X3_MIN_QT")) : 13;
     static const int fl4x4Env = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : 1;
     static const int fl4x4MinQt = getenv("AF3_FL_4X4_MIN_QT") ? atoi(getenv("AF3_FL_4X4_MIN_QT")) : 13;
@@ -88,7 +99,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     }
     static const int flHaccEnv16 = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : 1;
     const bool flHacc = (n <= 2047) && (flHaccEnv16 != 0);
-    const int s16Ef = s16EfEnv ? atoi(s16EfEnv) : (flHacc ? 16 : 14);
+    const int s16Ef = (s16EfEnv && approxExpAllowed()) ? atoi(s16EfEnv) : (flHacc ? 16 : 14);
     if (flHacc && (s16Ef == 16 || s16Ef == 14)) {
       pl.mode = (s16Ef == 14) ? 1 : 2;
       pl.vScaleK = pvHaccVScaleK();
@@ -100,7 +111,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
     if (!s8_4x2Env) return pl;
     static const char* s8EfEnv = getenv("AF3_FL_S8_EF");
-    const int mode4x3 = pvHaccEnv ? atoi(pvHaccEnv) : (s8EfEnv ? 0 : 2);
+    const int mode4x3 = pvHaccEnv ? atoi(pvHaccEnv) : ((s8EfEnv && approxExpAllowed()) ? 0 : 2);
     static const int fl8_4x4Env = getenv("AF3_FL8_4X4") ? atoi(getenv("AF3_FL8_4X4")) : 1;
     static const int fl8_4x4MinQt = getenv("AF3_FL8_4X4_MIN_QT") ? atoi(getenv("AF3_FL8_4X4_MIN_QT")) : 10;
     const bool want8_4x4 = (fl8_4x4Env > 0) && qt1 >= 9 && (fl8_4x4Env >= 2 || (qt1 >= fl8_4x4MinQt && (n <= 1400 || long4x3On)));
@@ -114,7 +125,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     }
     static const int flHaccEnv8 = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : -1;
     const bool flHacc = (n <= 2047) && (flHaccEnv8 >= 0 ? (flHaccEnv8 != 0) : (n > 640));
-    const int s8Ef = s8EfEnv ? atoi(s8EfEnv) : (flHacc ? 16 : 14);
+    const int s8Ef = (s8EfEnv && approxExpAllowed()) ? atoi(s8EfEnv) : (flHacc ? 16 : 14);
     if (flHacc && (s8Ef == 16 || s8Ef == 14)) {
       pl.mode = (s8Ef == 14) ? 1 : 2;
       pl.vScaleK = pvHaccVScaleK();
@@ -194,6 +205,7 @@ inline void mixedQueries(const Params& p) {
     static const bool peaksEnv = !(getenv("AF3_FL_PEAKS") && !atoi(getenv("AF3_FL_PEAKS")));
     static const bool peaks5Env = !(getenv("AF3_FL_PEAKS5") && !atoi(getenv("AF3_FL_PEAKS5")));
     static const int expFmaEnv = getenv("AF3_FL90_EXPFMA") ? atoi(getenv("AF3_FL90_EXPFMA")) : 2;
+    const int expFmaRun = approxExpAllowed() ? expFmaEnv : 0;
     if (cl2Env) {
       auto launchCl2 = [&](auto peaksTag, auto expTag) -> bool {
         constexpr bool usePeaks = decltype(peaksTag)::value;
@@ -234,8 +246,8 @@ inline void mixedQueries(const Params& p) {
       };
       auto dispatchExp = [&](auto peaksTag) -> bool {
         if constexpr (decltype(peaksTag)::value) {
-          if (expFmaEnv >= 2) return launchCl2(peaksTag, std::integral_constant<int, 2>{});
-          if (expFmaEnv == 1) return launchCl2(peaksTag, std::integral_constant<int, 1>{});
+          if (expFmaRun >= 2) return launchCl2(peaksTag, std::integral_constant<int, 2>{});
+          if (expFmaRun == 1) return launchCl2(peaksTag, std::integral_constant<int, 1>{});
         }
         return launchCl2(peaksTag, std::integral_constant<int, 0>{});
       };
@@ -299,6 +311,7 @@ inline void longBias(const Params& p, int sms) {
   static_assert(Layout::BYTES <= 232448, "flash90 longBias smem");
   constexpr bool usePeaks = (TILES == 13 && LAST == 16);
   static const int expFmaEnv = getenv("AF3_FL90_EXPFMA") ? atoi(getenv("AF3_FL90_EXPFMA")) : 2;
+  const int expFmaRun = approxExpAllowed() ? expFmaEnv : 0;
   auto goLong = [&](auto expTag) {
     constexpr int expFma = decltype(expTag)::value;
     auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, true, false, LAST < BK, TILES, false, 0, LAST, !E8, false, true, false, false, usePeaks, expFma>;
@@ -310,8 +323,8 @@ inline void longBias(const Params& p, int sms) {
     trunkPdlLaunch<3>(kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
   if constexpr (usePeaks) {
-    if (expFmaEnv >= 2) goLong(std::integral_constant<int, 2>{});
-    else if (expFmaEnv == 1) goLong(std::integral_constant<int, 1>{});
+    if (expFmaRun >= 2) goLong(std::integral_constant<int, 2>{});
+    else if (expFmaRun == 1) goLong(std::integral_constant<int, 1>{});
     else goLong(std::integral_constant<int, 0>{});
   } else {
     goLong(std::integral_constant<int, 0>{});
@@ -323,7 +336,7 @@ inline void medBias2Q(const Params& p, int sms) {
   constexpr int NST_M = E8 ? 4 : 3;
   static const int s16Ef = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : 14;
   static const int s8Ef  = getenv("AF3_FL_S8_EF")  ? atoi(getenv("AF3_FL_S8_EF"))  : 14;
-  const int ef = E8 ? s8Ef : s16Ef;
+  const int ef = approxExpAllowed() ? (E8 ? s8Ef : s16Ef) : 0;
   auto go = [&](auto efTag) {
     constexpr int EF = decltype(efTag)::value;
     using Layout = RBLay<4, NST_M, 32, E8, true, E8, true, false, 10, 0, !E8, false, true, false, 2, LAST>;
@@ -355,7 +368,7 @@ inline void shortBias200(const Params& p, unsigned blocks) {
     trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
   if (p.approx) go(std::integral_constant<int, 17>{});
-  else          go(std::integral_constant<int, 14>{});
+  else          go(std::integral_constant<int, 0>{});
 }
 // OPUS ca76ec26 / 30143ced: Template-stack D=16 R=4 rows x TQ=2 query tiles (4D grouped K+V TMA, register Q/G, NST=4, QSLOTS=2, 198,752 B, EF14).
 template <int LAST, int EXP_FMA = 0>
@@ -643,7 +656,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
 template <int LAST>
 inline void streamRows16_D16_4x2(const Params& p, int sms) {
   static const int d16EfEnv = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : -1;
-  const int d16Ef = d16EfEnv >= 0 ? d16EfEnv : (p.approx ? 17 : 14);
+  const int d16Ef = p.approx ? (d16EfEnv >= 0 ? d16EfEnv : 17) : 0;
   constexpr size_t SMEM = 198752;
   auto go = [&](auto efTag) {
     auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
@@ -858,7 +871,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.out = out + at * ors; p.qBias = qBias; p.outRowStride = ors; p.outPosStride = ops;
     p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = 1.f;
     p.noGate = false;
-    p.approx = approxOn();
+    p.approx = approxExpAllowed();
     if constexpr (D == 32 && std::is_same_v<OT, half>) { if (GATE_OUT.in) { p.noGate = true; GATE_OUT.att = true; } }
     const float vScale = (D == 32 && std::is_same_v<OT, half> && GATE_OUT.in) ? GATE_OUT.vScale : 1.f;
     struct VScaleGuard {
@@ -1676,7 +1689,7 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
     p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { (uint32_t)D, 64, 1 }, D == 64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
     p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.out = out + at * ors; p.qBias = nullptr; p.outRowStride = ors; p.outPosStride = ops;
-    p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = outSc; p.noGate = false; p.approx = approxOn();
+    p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = outSc; p.noGate = false; p.approx = approxExpAllowed();
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
     const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
     const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
@@ -1835,7 +1848,7 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
          size_t ors, size_t ops) {
   constexpr bool bf16 = std::is_same_v<OT, __nv_bfloat16>;
   const bool usePdl3 = pdlOn() && ((trunkPdlMask() & (1 << 3)) != 0);
-  const bool ap = approxOn();
+  const bool ap = approxExpAllowed();
   if constexpr (D == 32) tu_run32(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
   else if constexpr (D == 16) tu_run16(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
   else tu_run64(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
@@ -1845,7 +1858,7 @@ template <int D>
 void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
                size_t ors, size_t ops, float outSc) {
   const bool usePdl3 = pdlOn() && ((trunkPdlMask() & (1 << 3)) != 0);
-  const bool ap = approxOn();
+  const bool ap = approxExpAllowed();
   if constexpr (D == 32) tu_runGated8_32(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap);
   else tu_runGated8_64(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap);
 }

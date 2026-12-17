@@ -219,6 +219,70 @@ inline void singleCondEmbeddingNorm(const float* in, float* out, size_t rows, in
   }
   layerNormSlow(in, out, rows, Cs, W("diffusion.singleCondEmbeddingNormScale"), Wopt("diffusion.singleCondEmbeddingNormOffset"));
 }
+// Bit-exact fusion of pairRowsF32K(bf16->f32) + pairFeaturesK(rel=139) + layerNormSlowK<0>(width=267):
+// reads bf16 trunkPair directly (1 warp/pair) and writes normalized f2n[rows, 267], eliminating trunkRows + f2 round-trips.
+__global__ void __launch_bounds__(256, 6)
+pairCondLnFusedK(const __nv_bfloat16* __restrict__ trunkPair16,
+                 const int* __restrict__ residueIndex, const int* __restrict__ tokenIndex,
+                 const int* __restrict__ asymId, const int* __restrict__ entityId, const int* __restrict__ symId,
+                 const float* __restrict__ scale, const float* __restrict__ offset,
+                 float* __restrict__ out, int n, int width, size_t p0, size_t rows) {
+  constexpr int Cz = 128, maxIdx = 32, maxChain = 2, posBins = 66;
+  const int lane = threadIdx.x & 31;
+  const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const size_t ij = p0 + row;
+  int c0 = 0, c1 = 0, c2 = 0, c3 = 0, se0 = 0;
+  if (lane == 0) {
+    int i = (int)(ij / n), j = (int)(ij - (size_t)i * n);
+    auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
+    bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
+    se0 = sameEntity ? 1 : 0;
+    c0 = sameChain ? clamp(residueIndex[i] - residueIndex[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1;
+    bool sameResidue = sameChain && residueIndex[i] == residueIndex[j];
+    c1 = posBins + (sameResidue ? clamp(tokenIndex[i] - tokenIndex[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1);
+    c2 = posBins * 2;
+    c3 = posBins * 2 + 1 + (sameEntity ? clamp(symId[i] - symId[j] + maxChain, 2 * maxChain) : 2 * maxChain + 1);
+  }
+  c0 = __shfl_sync(~0u, c0, 0); c1 = __shfl_sync(~0u, c1, 0);
+  c2 = __shfl_sync(~0u, c2, 0); c3 = __shfl_sync(~0u, c3, 0);
+  int se = __shfl_sync(~0u, se0, 0);
+  const __nv_bfloat16* src = trunkPair16 + ij * Cz;
+  float xv[4], s = 0.f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) { xv[k] = __bfloat162float(__ldg(src + lane + k * 32)); s += xv[k]; }
+#pragma unroll
+  for (int c = 128 + lane; c < width; c += 32) {
+    int kk = c - 128;
+    if (kk == c0 || kk == c1 || kk == c3 || (kk == c2 && se)) s += 1.f;
+  }
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  const float mean = s / width;
+  float v = 0.f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) { float d = xv[k] - mean; v += d * d; }
+#pragma unroll
+  for (int c = 128 + lane; c < width; c += 32) {
+    int kk = c - 128;
+    float x = (kk == c0 || kk == c1 || kk == c3 || (kk == c2 && se)) ? 1.f : 0.f;
+    float d = x - mean; v += d * d;
+  }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  const float inv = rsqrtf(v / width + 1e-5f);
+  float* y = out + row * width;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    int c = lane + k * 32;
+    y[c] = (xv[k] - mean) * inv * (scale ? __ldg(scale + c) : 1.f) + (offset ? __ldg(offset + c) : 0.f);
+  }
+#pragma unroll
+  for (int c = 128 + lane; c < width; c += 32) {
+    int kk = c - 128;
+    float x = (kk == c0 || kk == c1 || kk == c3 || (kk == c2 && se)) ? 1.f : 0.f;
+    y[c] = (x - mean) * inv * (scale ? __ldg(scale + c) : 1.f) + (offset ? __ldg(offset + c) : 0.f);
+  }
+}
+inline LF_TLS bool PAIR_MEGA_SKIP = false;
 inline Conditioning diffusionConditioning(const float* trunkSingle, const float* trunkPair,
                                           const float* targetFeat, float noiseLevel, int n) {
   const std::string P = "diffusion.conditioning";
@@ -227,6 +291,9 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
   int F = (int)M.meta(P + ".targetFeatWidth"), rel = (int)M.meta(P + ".relativeWidth");
   size_t pairs = (size_t)n * n;
   if (!DCACHE.ready) {
+    if (PAIR_MEGA_SKIP) {
+      DCACHE.pair = nullptr;
+    } else {
     // [trunk pair | relative one-hot] under AF3; the relative encoding projected to the pair width
     // first under some (relpeProjection); and the trunk pair LayerNormed and projected too, both
     // halves Cz wide (zTrunkProjection - OpenDDE, protenix2): three ways into one LayerNorm
@@ -235,7 +302,6 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     int width = chai ? Czt + Cz : split ? 2 * Cz : relpe ? Czt + Cz : Czt + rel;
     // the pair features, normalised and projected in row chunks (whole, they were 9.3 GB at 2088)
     size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / std::max(width, rel + Czt)));
-    float* f2 = scratch<float>("dc.f2", per * width);
     float* f2n = scratch<float>("dc.f2n", per * width);
     const bool streamed = (bool)PAIR_CHUNK_SINK;
     DCACHE.pair = streamed ? nullptr : scratch<float>("dc.pair", pairs * Cz);
@@ -249,7 +315,10 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     if (DIFF_PAIR16 && !streamed) { fprintf(stderr, "the conditioning reads a bf16 trunk pair only streamed\n"); lfExit(1); }
     const bool rows16 = streamed && DIFF_PAIR16;
     const __nv_bfloat16* dev16 = rows16 && trunkPair ? reinterpret_cast<const __nv_bfloat16*>(trunkPair) : nullptr;
-    float* trunkRows = fromHost || rows16 ? scratch<float>("dc.trunkRows", per * Czt) : nullptr;
+    static const bool pairCondFused = !(getenv("AF3_PAIR_COND_FUSED") && !atoi(getenv("AF3_PAIR_COND_FUSED")));
+    const bool fusedCond = pairCondFused && rows16 && dev16 && !chai && !split && !relpe && Czt == 128 && rel == 139 && width == 267;
+    float* f2 = fusedCond ? nullptr : scratch<float>("dc.f2", per * width);
+    float* trunkRows = (!fusedCond && (fromHost || rows16)) ? scratch<float>("dc.trunkRows", per * Czt) : nullptr;
     __nv_bfloat16* stage16 = rows16 && fromHost ? scratch<__nv_bfloat16>("dc.trunkRows16", per * Czt) : nullptr;
     // (several GPUs on a sharded pair: this rank's rows only, sh::DLO..; streamed, off the bf16 slab's base)
     const size_t pBeg = sh::DLO >= 0 ? (size_t)sh::DLO * n : 0, pEnd = sh::DLO >= 0 ? pBeg + (size_t)sh::DROWS * n : pairs;
@@ -257,47 +326,55 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     const size_t hostBase = sh::DLO >= 0 ? pBeg : 0;   // (a sharded rank parks its own rows alone, from its first)
     for (size_t p0 = pBeg; p0 < pEnd; p0 += per) {
       size_t r = std::min(per, pEnd - p0);
-      if (rows16) {
-        const __nv_bfloat16* src = dev16 ? dev16 + p0 * Czt : stage16;
-        if (!dev16) CK(cudaMemcpyAsync(stage16, reinterpret_cast<const __nv_bfloat16*>(PARK_HOST) + (p0 - hostBase) * Czt, r * Czt * 2,
-                                       cudaMemcpyHostToDevice, STREAM));
-        pairRowsF32K<<<blocks(r * Czt), 256, 0, STREAM>>>(src, trunkRows, r * Czt);
-        trunkPair = trunkRows - p0 * Czt;
-      } else if (fromHost) {
-        CK(cudaMemcpyAsync(trunkRows, PARK_HOST + (p0 - hostBase) * Czt, r * Czt * 4, cudaMemcpyHostToDevice, STREAM));
-        trunkPair = trunkRows - p0 * Czt;
-      }
-      auto features = [&](float* outRows, int trunkWidth) {
-        pairFeaturesK<<<blocks(r * (trunkWidth + rel)), 256, 0, STREAM>>>(trunkPair, Idev("batch.features.residueIndex"),
-          Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), Idev("batch.features.entityId"),
-          Idev("batch.features.symId"), outRows, n, trunkWidth, 32, 2, p0, r);
-      };
-      if (chai) {
-        chaiStructurePairK<<<blocks(((Czt & 3) == 0 && (Cz & 3) == 0) ? (r * (width >> 2)) : (r * width)), 256, 0, STREAM>>>(trunkPair, Czt, Idev("batch.features.residueIndex"),
-          Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), denseRank("batch.features.entityId"),
-          denseRank("batch.features.symId"), W(P + ".structurePairWeights"), W(P + ".structurePairBias"),
-          M.has("batch.declaredBondMatrix") ? Fdev("batch.declaredBondMatrix") : nullptr, W(P + ".structureBondWeights"), f2, n, Cz, p0, r);
-        // ...and a job's pocket and contact constraints, through the structure half's restraint rows 149..162
-        ConstraintTable ct = chai1ConstraintTable("chai.structure", P + ".structurePairWeights", 149, Cz);
-        if (ct.table != nullptr)
-          addConstraintRowsK<<<blocks(r * Cz), 256, 0, STREAM>>>(f2, ct.index, ct.table, p0, r, width, Czt, Cz);
-      } else if (!split && !relpe) features(f2, Czt);
-      else {
-        float* relRows = scratch<float>("dc.rel", per * rel);
-        features(relRows, 0);                              // the one-hot alone
-        float* relProj = scratch<float>("dc.relProj", per * Cz);
-        linear<float, float>(relRows, relProj, r, rel, Cz, P + ".relpeProjection");
-        const float* first = trunkPair + p0 * Czt; int firstWidth = Czt;
-        if (split) {
-          float* tln = scratch<float>("dc.tln", per * Czt);
-          layerNormSlow(trunkPair + p0 * Czt, tln, r, Czt, W(P + ".zTrunkNormScale"), Wopt(P + ".zTrunkNormOffset"));
-          float* tproj = scratch<float>("dc.tproj", per * Cz);
-          linear<float, float>(tln, tproj, r, Czt, Cz, P + ".zTrunkProjection");
-          first = tproj; firstWidth = Cz;
+      if (fusedCond) {
+        pairCondLnFusedK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+          dev16, Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"),
+          Idev("batch.features.asymId"), Idev("batch.features.entityId"), Idev("batch.features.symId"),
+          W(P + ".pairCondInitialNormScale"), Wopt(P + ".pairCondInitialNormOffset"),
+          f2n, n, width, p0, r);
+      } else {
+        if (rows16) {
+          const __nv_bfloat16* src = dev16 ? dev16 + p0 * Czt : stage16;
+          if (!dev16) CK(cudaMemcpyAsync(stage16, reinterpret_cast<const __nv_bfloat16*>(PARK_HOST) + (p0 - hostBase) * Czt, r * Czt * 2,
+                                         cudaMemcpyHostToDevice, STREAM));
+          pairRowsF32K<<<blocks(r * Czt), 256, 0, STREAM>>>(src, trunkRows, r * Czt);
+          trunkPair = trunkRows - p0 * Czt;
+        } else if (fromHost) {
+          CK(cudaMemcpyAsync(trunkRows, PARK_HOST + (p0 - hostBase) * Czt, r * Czt * 4, cudaMemcpyHostToDevice, STREAM));
+          trunkPair = trunkRows - p0 * Czt;
         }
-        concatK<<<blocks(r * width), 256, 0, STREAM>>>(first, firstWidth, relProj, Cz, f2, (int)r);
+        auto features = [&](float* outRows, int trunkWidth) {
+          pairFeaturesK<<<blocks(r * (trunkWidth + rel)), 256, 0, STREAM>>>(trunkPair, Idev("batch.features.residueIndex"),
+            Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), Idev("batch.features.entityId"),
+            Idev("batch.features.symId"), outRows, n, trunkWidth, 32, 2, p0, r);
+        };
+        if (chai) {
+          chaiStructurePairK<<<blocks(((Czt & 3) == 0 && (Cz & 3) == 0) ? (r * (width >> 2)) : (r * width)), 256, 0, STREAM>>>(trunkPair, Czt, Idev("batch.features.residueIndex"),
+            Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), denseRank("batch.features.entityId"),
+            denseRank("batch.features.symId"), W(P + ".structurePairWeights"), W(P + ".structurePairBias"),
+            M.has("batch.declaredBondMatrix") ? Fdev("batch.declaredBondMatrix") : nullptr, W(P + ".structureBondWeights"), f2, n, Cz, p0, r);
+          // ...and a job's pocket and contact constraints, through the structure half's restraint rows 149..162
+          ConstraintTable ct = chai1ConstraintTable("chai.structure", P + ".structurePairWeights", 149, Cz);
+          if (ct.table != nullptr)
+            addConstraintRowsK<<<blocks(r * Cz), 256, 0, STREAM>>>(f2, ct.index, ct.table, p0, r, width, Czt, Cz);
+        } else if (!split && !relpe) features(f2, Czt);
+        else {
+          float* relRows = scratch<float>("dc.rel", per * rel);
+          features(relRows, 0);                              // the one-hot alone
+          float* relProj = scratch<float>("dc.relProj", per * Cz);
+          linear<float, float>(relRows, relProj, r, rel, Cz, P + ".relpeProjection");
+          const float* first = trunkPair + p0 * Czt; int firstWidth = Czt;
+          if (split) {
+            float* tln = scratch<float>("dc.tln", per * Czt);
+            layerNormSlow(trunkPair + p0 * Czt, tln, r, Czt, W(P + ".zTrunkNormScale"), Wopt(P + ".zTrunkNormOffset"));
+            float* tproj = scratch<float>("dc.tproj", per * Cz);
+            linear<float, float>(tln, tproj, r, Czt, Cz, P + ".zTrunkProjection");
+            first = tproj; firstWidth = Cz;
+          }
+          concatK<<<blocks(r * width), 256, 0, STREAM>>>(first, firstWidth, relProj, Cz, f2, (int)r);
+        }
+        layerNormSlow(f2, f2n, r, width, W(P + ".pairCondInitialNormScale"), Wopt(P + ".pairCondInitialNormOffset"));
       }
-      layerNormSlow(f2, f2n, r, width, W(P + ".pairCondInitialNormScale"), Wopt(P + ".pairCondInitialNormOffset"));
       linear<float, float>(f2n, streamed ? chunk : DCACHE.pair + p0 * Cz, r, width, Cz, P + ".pairCondInitialProjection");
       if (!streamed) continue;
       // (the transitions are row-wise, so a chunk's rows are final once they have run)
@@ -309,6 +386,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
       for (int k = 0; k < 2; ++k) plainTransition(DCACHE.pair, pairs, Cz, 2, P + ".pairTransitions." + std::to_string(k));
       if (chai) pairFinalNorm(DCACHE.pair, pairs);
     }
+    } // !PAIR_MEGA_SKIP
     // [trunk single | target_feat]; the openfold3 lineage pads two always-zero columns (unknown DNA,
     // after the restype and the profile blocks) - free before a linear, not before this LayerNorm
     bool pad = M.flag("trunk.dialect.padSingleCondUnknownDna");
@@ -1327,6 +1405,7 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
   }
 }
 
+#include "pairmega90.cuh"
 inline LF_TLS float ADALN_E8B = 0.f;       // (set around a call: the 768-wide f16 form writes `out2` e4m3 at this scale)
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 inline LF_TLS uint8_t* ADALN_DUAL8 = nullptr; // (set around a call: also writes per-row scaled e4m3 copy of `out` + row scales)
@@ -1633,6 +1712,77 @@ __global__ void __launch_bounds__(128) pairBiasSuperK(const half* __restrict__ p
       *reinterpret_cast<const uint4*>(Os + o * LDO + c);
   }
 }
+// Bit-exact all-6-superblocks-in-1-pass pair bias projection on Hopper (AF3_PAIR_BIAS_ALL6):
+// reads pn16 ONCE (6x fewer HBM reads) and keeps all 6 super blocks' weights (108 KiB) resident in SMEM across tiles.
+struct PairBiasW6 { const half* w[6]; };
+struct PairBiasOut24 { half* p[24]; };
+__global__ void __launch_bounds__(512, 1) pairBiasAll6K(const half* __restrict__ pn, PairBiasW6 W, PairBiasOut24 out,
+                                                        int heads, int n, int stride, int rowsB) {
+  constexpr int CZ = 128, O = 64, LDA = CZ + 8, LDW = O + 8, LDO = 64 + 8, KS = 8, NT = 8;
+  extern __shared__ __align__(16) unsigned char smem[];
+  half* WsAll = (half*)smem;
+  half* AsAll = WsAll + 6 * CZ * LDW;
+  half* OsAll = AsAll + 4 * 64 * LDA;
+  const int tid = threadIdx.x, wg = tid >> 7, ltid = tid & 127;
+  const int warp = ltid >> 5, lane = ltid & 31, g = lane >> 2, tig = lane & 3;
+  for (int sb = 0; sb < 6; ++sb) {
+    half* Ws = WsAll + sb * CZ * LDW;
+    const half* Wt = W.w[sb];
+    for (int t = tid; t < CZ * (O / 8); t += 512) {
+      int k = t / (O / 8), c = (t % (O / 8)) * 8;
+      cpAsync16(Ws + k * LDW + c, Wt + (size_t)k * O + c, true);
+    }
+  }
+  cpCommit(); cpWait<0>(); __syncthreads();
+  const int nJ = (stride + 63) / 64, total = nJ * rowsB;
+  half* As = AsAll + wg * 64 * LDA;
+  half* Os = OsAll + wg * 64 * LDO;
+  for (int tile = (int)blockIdx.x * 4 + wg; tile < total; tile += (int)gridDim.x * 4) {
+    const int ii = tile / nJ, j0 = (tile - ii * nJ) * 64;
+    for (int t = ltid; t < 64 * (CZ / 8); t += 128) {
+      int r = t / (CZ / 8), c = (t % (CZ / 8)) * 8, j = j0 + r;
+      cpAsync16(As + r * LDA + c, pn + ((size_t)ii * n + (j < n ? j : 0)) * CZ + c, j < n);
+    }
+    cpCommit(); cpWait<0>();
+    asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    uint32_t xa[KS][4];
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks)
+      ldsm4(xa[ks], As + (warp * 16 + (lane & 15)) * LDA + ks * 16 + (lane >> 4) * 8);
+    const int r0 = warp * 16 + g, r1 = r0 + 8;
+    const bool l0 = j0 + r0 < n, l1 = j0 + r1 < n;
+    for (int sb = 0; sb < 6; ++sb) {
+      const half* Ws = WsAll + sb * CZ * LDW;
+      float acc[NT][4] = {};
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) {
+#pragma unroll
+        for (int n2 = 0; n2 < O / 16; ++n2) {
+          uint32_t fb[4];
+          ldsm4t(fb, Ws + (ks * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LDW + n2 * 16 + (lane >> 4) * 8);
+          mma16816(acc[2 * n2], xa[ks], fb[0], fb[1]);
+          mma16816(acc[2 * n2 + 1], xa[ks], fb[2], fb[3]);
+        }
+      }
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) {
+        int o = nt * 8 + tig * 2;
+        Os[o * LDO + r0] = __float2half(l0 ? acc[nt][0] * LOG2E : 0.f); Os[(o + 1) * LDO + r0] = __float2half(l0 ? acc[nt][1] * LOG2E : 0.f);
+        Os[o * LDO + r1] = __float2half(l1 ? acc[nt][2] * LOG2E : 0.f); Os[(o + 1) * LDO + r1] = __float2half(l1 ? acc[nt][3] * LOG2E : 0.f);
+      }
+      asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+      for (int t = ltid; t < O * 8; t += 128) {
+        int o = t / 8, c = (t % 8) * 8, j = j0 + c;
+        int b = sb * 4 + (o / heads), h = o % heads;
+        half* dst = out.p[b];
+        if (j >= stride || !dst) continue;
+        *reinterpret_cast<uint4*>(dst + ((size_t)h * rowsB + ii) * stride + j) =
+          *reinterpret_cast<const uint4*>(Os + o * LDO + c);
+      }
+      asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    }
+  }
+}
 // layerNormSlowK into f16, no offset: the two-pass variance, the module's convention
 __global__ void __launch_bounds__(256, 8)
 layerNormSlowHalfK(const float* __restrict__ in, half* __restrict__ out, size_t rows, int C, const float* __restrict__ scale) {
@@ -1713,7 +1863,7 @@ inline int diffusionBiasStride(int n, int heads) {
   return aligned ? ((n + 31) / 32 * 32) : ((n + 7) / 8 * 8);
 }
 
-inline void prepareTransformer(const float* pairCond, int n) {
+inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr) {
   const std::string T = "diffusion.transformer";
   int C = (int)M.meta(T + ".channels"), Cc = (int)M.meta(T + ".condChannels"), Cz = (int)M.meta(T + ".pairChannels");
   int heads = (int)M.meta(T + ".heads"), perSuper = (int)M.meta(T + ".blocksPerSuperBlock");
@@ -1779,6 +1929,26 @@ inline void prepareTransformer(const float* pairCond, int n) {
   // a streamed preparation hands the LayerNorm'd pair in f16 (pairCond null): the biases are made from it,
   // every block's now where they fit with room to spare, else a super block at a time in the step
   const bool given = pairCond == nullptr;
+  if (megaBiasSetup) {
+    *megaBiasSetup = false;
+    const int nSB = (tc.nblocks + perSuper - 1) / perSuper;
+    if (DIFF_HALF && tc.nblocks == 24 && perSuper == 4 && heads == 16 && Cz == 128 &&
+        tc.stride % 8 == 0 && sh::DLO < 0 && nSB == 6) {
+      size_t held = 0;
+      for (auto& [k, v] : SCRATCH) if (!k.compare(0, 5, "dt.bh")) held += v.second;
+      const size_t need = (size_t)tc.nblocks * heads * n * tc.stride * 2;
+      if (lever("diff.biasesHeld", need > held ? need - held : 0)) {
+        tc.perSuper = perSuper; tc.heads = heads; tc.Cz = Cz;
+        tc.pairLogits.assign(tc.nblocks, nullptr);
+        tc.biasHalf.assign(tc.nblocks, nullptr);
+        for (int b = 0; b < tc.nblocks; ++b)
+          tc.biasHalf[b] = scratch<half>("dt.bh" + std::to_string(b), (size_t)heads * n * tc.stride);
+        tc.n = n; tc.ready = true; tc.kept = 6;
+        *megaBiasSetup = true;
+      }
+    }
+    return;
+  }
   if (given && !(DIFF_HALF && PN16_GIVEN)) { fprintf(stderr, "a streamed preparation needs the f16 path\n"); lfExit(1); }
   if (DIFF_HALF && (given || shortPair(pairs, Cz))) {
     // as many super blocks' biases kept as the card has room for (what an earlier fold's bias and f16-pair buffers
@@ -1821,7 +1991,23 @@ inline void prepareTransformer(const float* pairCond, int n) {
         tc.biasHalf[b] = scratch<half>(b / perSuper < kept ? "dt.bh" + std::to_string(b) : "dt.bhL" + std::to_string(tc.oneBlock ? 0 : b % perSuper),
                                        (size_t)heads * std::max(rowsB, 1) * tc.stride);
       tc.n = n; tc.ready = true; tc.kept = kept;
-      for (int sb = 0; sb < kept; ++sb) refreshSuperBlockBias(sb, n);    // the kept super blocks' biases now
+      static const bool pairBiasAll6 = !(getenv("AF3_PAIR_BIAS_ALL6") && !atoi(getenv("AF3_PAIR_BIAS_ALL6")));
+      if (pairBiasAll6 && kept == 6 && tc.nblocks == 24 && perSuper == 4 && heads == 16 && Cz == 128 &&
+          tc.stride % 8 == 0 && rowsB > 0 && hopperKernels()) {
+        PairBiasW6 pw{}; PairBiasOut24 po{};
+        for (int sb = 0; sb < 6; ++sb) pw.w[sb] = Wh(T + ".superBlocks." + std::to_string(sb) + ".pairLogitsProjection");
+        for (int b = 0; b < 24; ++b) po.p[b] = tc.biasHalf[b];
+        constexpr int smemAll6 = (6 * 128 * 72 + 4 * 64 * 136 + 4 * 64 * 72) * 2;
+        static LF_TLS bool all6Attr = false;
+        if (!all6Attr) { smemAttr(pairBiasAll6K, smemAll6); all6Attr = true; }
+        static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+        const int nJ = (tc.stride + 63) / 64, total = nJ * rowsB;
+        const unsigned grid = (unsigned)std::min(sms, (total + 3) / 4);
+        pairBiasAll6K<<<grid, 512, smemAll6, STREAM>>>(tc.pn16, pw, po, heads, n, tc.stride, rowsB);
+        for (int b = 0; b < 24; ++b) addExtraBiasHalf(tc.biasHalf[b], heads, n, tc.stride);
+      } else {
+        for (int sb = 0; sb < kept; ++sb) refreshSuperBlockBias(sb, n);    // the kept super blocks' biases now
+      }
       if (!lazy) {
         static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") && atoi(getenv("AF3_PREP_STREAM_ALL"));
         if (streamAll && mg::WORLD == 1 && sh::DLO < 0) releaseScratchStream({ "dt.pn16" });
@@ -3133,6 +3319,14 @@ struct DiffusionFold {
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
   std::vector<float> preWanted;     // (asked for before the first step: made before the second - precomputeConditioning)
   bool preG = false; int preLdn = 0, preLdr = 0;     // (every level's transformer conditioning precomputed: LF_DT_OFF)
+  // preWin > 0: pre.gN / pre.gR hold only preWin levels, refilled from the compact per-level inputs (preGFill) - the same
+  // GEMMs on the same rows as the whole table's, a body of the sampler's loop (or a host-driven step) at a time
+  int preWin = 0, preCc = 0, preS = 0;
+  int preWinWant = 0;      // (the sampler's loop: the steps one of its bodies takes)
+  const half *preWn = nullptr, *preBn = nullptr, *preWr = nullptr, *preBr = nullptr;
+  const half *preCn = nullptr, *preCondT = nullptr; const uint8_t* preCond8 = nullptr;
+  half *preCnWin = nullptr, *preCondTWin = nullptr; uint8_t* preCond8Win = nullptr;
+  const uint8_t* preW8 = nullptr; const float *preDInvSc = nullptr, *preDInvScX = nullptr;
 };
 inline LF_TLS bool GRAPHS = true;
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
@@ -3172,6 +3366,27 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     fprintf(stderr, "a sharded pair's diffusion streams its conditioning (the f16 path, an encoder taking the pair)\n"); lfExit(1);
   }
   // (and always for a bf16 pair - pair16 - which the conditioning reads only streamed)
+  static const bool pairMegaOn = !(getenv("AF3_PAIR_MEGA") && !atoi(getenv("AF3_PAIR_MEGA")));
+  if (pairMegaOn && n >= 512 && DIFF_HALF && pair16 && !shardedPair && trunkPair && !DIFF_EXTRA_BIAS &&
+      hasW(E + ".embedTrunkPairCond") && !hasW(Pc + ".zTrunkProjection") && !hasW(Pc + ".relpeProjection") &&
+      !M.flag("trunk.dialect.chaiDiffusionConditioning") &&
+      (int)M.meta(Pc + ".trunkPairChannels") == 128 && (int)M.meta(Pc + ".relativeWidth") == 139 &&
+      Cz == 128 && (int)M.meta(E + ".pairChannels") == 16 && hopperKernels()) {
+    bool megaOk = false;
+    prepareTransformer(nullptr, n, &megaOk);
+    if (megaOk) {
+      float* tp = scratch<float>("enc.tp", pairs * 16);
+      pairmega::run(reinterpret_cast<const __nv_bfloat16*>(trunkPair), tp, TCACHE.biasHalf.data(), n, TCACHE.stride);
+      PAIR_MEGA_SKIP = true;
+      diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n);
+      PAIR_MEGA_SKIP = false;
+      ENC_TP_GIVEN = tp;
+      f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
+      ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
+      f.dec = prepareDecoder(f.enc);
+      return f;
+    }
+  }
   if (DIFF_HALF && (shortPair(pairs, Cz) || shardedPair || pair16) && hasW(E + ".embedTrunkPairCond")) {
     // a card short of room: the conditioning pair streamed - each chunk of rows straight into the
     // encoder's pair projection and the transformer's f16 LayerNorm'd pair, never the f32 pair whole
@@ -3238,7 +3453,8 @@ inline void precomputeConditioning(DiffusionFold& f, const std::vector<float>& l
 // Pre-diffusion conditioning GEMM via cuBLASLt with exact K=Cc (no bias-column padding) + fused BIAS epilogue (OPUS c17d331).
 // Supports FP16 NN (100% exact FP16 for wNorm and --no-fp8 wRaw) and FP8 e4m3 TN with device scales (for 8-bit wRaw).
 inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
-                       int M, int N, int K, bool fp8, const float* dScaleA = nullptr, const float* dScaleB = nullptr) {
+                       int M, int N, int K, bool fp8, const float* dScaleA = nullptr, const float* dScaleB = nullptr,
+                       bool planOnly = false) {      // (planOnly: the shape's algorithm and the workspace, no product)
   static LF_TLS cublasLtHandle_t lt = nullptr;
   if (!lt) CB(cublasLtCreate(&lt));
   const size_t wsSize = 4ull << 20;
@@ -3273,22 +3489,76 @@ inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     CB(cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 16, res, &got));
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    int pick = -1;
+    int pick = -1, pickAlt = -1, pickAlt2 = -1;
+    // Prefer Hopper's large WGMMA tiles (421 for 73k FP16, 419 for 36k FP16, 423 for FP8) when offered by heuristic,
+    // falling back to tile 20 for chunked 16-bit N=14400 (where 421/419 are absent and default 209 loses ~1.3 ms; byte-exact).
     const int wantTile = fp8 ? 423 : (M >= 65536 ? 421 : 419);
+    const int altTile = (!fp8 && M >= 36864 && N >= 12000) ? 20 : 0;
+    // (16-bit products of under 12,000 rows where 421 / 419 are not offered - a window's row counts (a loop body's levels,
+    // preGFill) and the whole table's short last chunk alike, the plan is keyed by shape: 20, then 29. At a window's
+    // 4,800 rows the default 209 loses 3.5 ms a fold (1,200 tokens), 465 at 2,400 rows 1.6 (600), GH200. The products'
+    // bytes do not depend on the tile)
+    const bool winTiles = !fp8 && M >= 36864 && N < 12000;
     for (int i = 0; i < got; ++i) {
       if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > wsSize) continue;
       if (pick < 0) pick = i;
       int tile = 0; size_t sz = 0;
-      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS && tile == wantTile) {
-        pick = i; break;
+      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS) {
+        if (tile == wantTile) { pick = i; pickAlt = pickAlt2 = -1; break; }
+        if (altTile && pickAlt < 0 && tile == altTile) pickAlt = i;
+        if (winTiles && pickAlt < 0 && tile == 20) pickAlt = i;
+        if (winTiles && pickAlt2 < 0 && tile == 29) pickAlt2 = i;
       }
     }
+    if (pickAlt >= 0) pick = pickAlt;
+    else if (pickAlt2 >= 0) pick = pickAlt2;
     if (pick >= 0) { entry.first = res[pick].algo; entry.second = true; }
   }
   const float one = 1.f, zero = 0.f;
+  if (!planOnly)
   CB(cublasLtMatmul(lt, op, &one, A, la, B, lb, &zero, C, lc, C, lc, entry.second ? &entry.first : nullptr, ws, wsSize, STREAM));
   cublasLtMatrixLayoutDestroy(la); cublasLtMatrixLayoutDestroy(lb); cublasLtMatrixLayoutDestroy(lc);
   cublasLtMatmulDescDestroy(op);
+}
+// the window's inputs: `levels` levels' rows of the compact tables from level s on (s read from the sampler's loop state when
+// that is given - a loop body's first kernel, launched without early start, so the step index is the one the body before left)
+__global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t wordsH, size_t words8, int levels, int S,
+                             const uint64_t* __restrict__ cn, uint64_t* __restrict__ cnWin,
+                             const uint64_t* __restrict__ condT, uint64_t* __restrict__ condTWin,
+                             const uint64_t* __restrict__ cond8, uint64_t* __restrict__ cond8Win) {
+  const int s = dStepIdx ? dStepIdx[0] : sHost;
+  const size_t w = (size_t)blockIdx.x * blockDim.x + threadIdx.x;      // (an 8-byte word of the window)
+  if (w < wordsH * levels) {
+    size_t level = (size_t)s + w / wordsH; if (level > (size_t)S - 1) level = (size_t)S - 1;     // (past the schedule: its last level, unread)
+    const size_t src = level * wordsH + w % wordsH;
+    cnWin[w] = cn[src];
+    if (condT) condTWin[w] = condT[src];
+  }
+  if (cond8 && w < words8 * levels) {
+    size_t level = (size_t)s + w / words8; if (level > (size_t)S - 1) level = (size_t)S - 1;
+    cond8Win[w] = cond8[level * words8 + w % words8];
+  }
+}
+inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, bool planOnly = false) {
+  if (levels > f.preWin) { fprintf(stderr, "conditioning window of %d levels asked for %d\n", f.preWin, levels); lfExit(1); }
+  const size_t perLevel = (size_t)f.n * f.preCc, wordsH = perLevel >> 2, words8 = perLevel >> 3;
+  if (!planOnly)
+  preGWinCopyK<<<blocks(wordsH * levels), 256, 0, STREAM>>>(dStepIdx, s, wordsH, words8, levels, f.preS,
+      reinterpret_cast<const uint64_t*>(f.preCn), reinterpret_cast<uint64_t*>(f.preCnWin),
+      reinterpret_cast<const uint64_t*>(f.preCondT), reinterpret_cast<uint64_t*>(f.preCondTWin),
+      reinterpret_cast<const uint64_t*>(f.preCond8), reinterpret_cast<uint64_t*>(f.preCond8Win));
+  // (a product stays under 2^30 elements, as the whole table's chunks do: whole levels a call)
+  const size_t rows = (size_t)levels * f.n, n = (size_t)f.n, Cc = (size_t)f.preCc;
+  const size_t perN = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdn / n * n), perR = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdr / n * n);
+  for (size_t r0 = 0; r0 < rows; r0 += perN)
+    preGLtGemm(f.preWn, f.preCnWin + r0 * Cc, DT_PRE_GN + r0 * f.preLdn, f.preBn, f.preLdn, (int)std::min(perN, rows - r0), f.preCc, false,
+               nullptr, nullptr, planOnly);
+  for (size_t r0 = 0; r0 < rows; r0 += perR) {
+    const int r = (int)std::min(perR, rows - r0);
+    if (f.preCond8) preGLtGemm(f.preW8, f.preCond8Win + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, true,
+                               f.preDInvSc, f.preDInvScX, planOnly);
+    else preGLtGemm(f.preWr, f.preCondTWin + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, false, nullptr, nullptr, planOnly);
+  }
 }
 inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   const std::string P = "diffusion.conditioning";
@@ -3328,7 +3598,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   f.preLevels = levels; f.usePre = true;
   // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of
   // levels so each GEMM stays a few thousand rows wide
-  f.preG = false; DT_PRE_GN = DT_PRE_GR = nullptr;
+  f.preG = false; f.preWin = 0; DT_PRE_GN = DT_PRE_GR = nullptr;
   static const bool preGOn = !(getenv("AF3_PRE_G") && !atoi(getenv("AF3_PRE_G")));
   static const bool preGLtOn = !(getenv("AF3_PRE_G_LT") && !atoi(getenv("AF3_PRE_G_LT")));
   TransformerCache& tc = TCACHE;
@@ -3337,10 +3607,32 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     const int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
     const int ldn = tc.nblocks * 4 * C, ldr = tc.nblocks * 2 * C, Ca = (Cc + 1 + 7) / 8 * 8;
     const size_t bytes = rows * (size_t)(ldn + ldr) * 2 + rows * (size_t)Ca * 4;
-    if (Cc == Cs && lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) {
-      DT_PRE_GN = scratch<half>("pre.gN", rows * ldn);
-      DT_PRE_GR = scratch<half>("pre.gR", rows * ldr);
-      if (preGLtOn && (Cc & 31) == 0 && (ldn & 15) == 0 && (ldr & 15) == 0) {
+    // The products of every level at once are rows x 221 KB - 8.2 / 24.7 / 57.7 GiB at 200 / 600 / 1,400 tokens and 200
+    // levels. Where that does not fit they are made a few levels at a time instead (a window: preGFill) - a body of the
+    // sampler's loop, or one step of a host-driven sampler - by the same GEMMs on the same rows, so the fold's bytes are
+    // the whole table's, in 0.17 / 0.49 / 1.15 GiB at four steps a body. The whole table stays the choice where it fits:
+    // its few wide GEMMs are ~2 ms a fold cheaper than the window's two hundred narrow ones (400-1,200 tokens, GH200).
+    // AF3_PRE_G_WIN=0: never a window; =n: a window of n levels (at least a body's) even where the table fits
+    static const int preGWinEnv = getenv("AF3_PRE_G_WIN") ? atoi(getenv("AF3_PRE_G_WIN")) : -1;
+    const bool ltForm = preGLtOn && (Cc & 31) == 0 && (ldn & 15) == 0 && (ldr & 15) == 0;
+    const bool winForm = ltForm && Cc == Cs && preGWinEnv != 0;
+    const int winLevels = std::min(S, std::max({ 1, preGWinEnv, f.preWinWant }));
+    int win = winForm && preGWinEnv > 0 ? winLevels : 0;
+    // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
+    auto winBytes = [&](int w) { return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca) * 2 + rows * (size_t)Ca * 4; };
+    bool take = false;
+    if (Cc == Cs) {
+      if (!win) take = lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT" });
+      if (!win && !take && winForm) win = winLevels;
+      if (win) take = lever("diff.preGWin", winBytes(win), { "pre.gN", "pre.gR", "pre.cn", "pre.condT" });
+    }
+    const size_t gRows = win ? (size_t)win * n : rows;
+    if (take) {
+      DT_PRE_GN = scratch<half>("pre.gN", gRows * ldn);
+      DT_PRE_GR = scratch<half>("pre.gR", gRows * ldr);
+      if (ltForm) {
+        // Exact same precision contract as diffusionTransformer:
+        // wNorm stays 100% FP16 (ligand bond geometry), wRaw uses e4m3 FP8 on Hopper AF3 in 8-bit mode.
         static LF_TLS int af3OwnPre = -1;
         static LF_TLS const bool ownPreHook = (FORGET_HOOKS.push_back([] { af3OwnPre = -1; }), true);
         (void)ownPreHook;
@@ -3389,27 +3681,46 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           const size_t elems4 = (rows * Cc) >> 2;
           preCondQuant8K<<<blocks(elems4), 256, 0, STREAM>>>(f.preSingle, cond8, dMaxBits, dInvScX, elems4);
           e8Sat("denoiser: preG cond8", cond8, rows * Cc);
-          for (size_t r0 = 0; r0 < rows; r0 += perN) {
+          if (win) {
+            f.preCond8 = cond8; f.preCond8Win = scratch<uint8_t>("pre.cond8Win", gRows * Cc);
+            f.preW8 = pw.w; f.preDInvSc = pw.dInvSc; f.preDInvScX = dInvScX; f.preCondT = nullptr; f.preCondTWin = nullptr;
+          }
+          for (size_t r0 = 0; !win && r0 < rows; r0 += perN) {
             const size_t r = std::min(perN, rows - r0);
             preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false);
           }
-          for (size_t r0 = 0; r0 < rows; r0 += perR) {
+          for (size_t r0 = 0; !win && r0 < rows; r0 += perR) {
             const size_t r = std::min(perR, rows - r0);
             preGLtGemm(pw.w, cond8 + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, true, pw.dInvSc, dInvScX);
           }
         } else {
           half* condT = scratch<half>("pre.condT", rows * Cc);
           layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Cc);
-          for (size_t r0 = 0; r0 < rows; r0 += perN) {
+          if (win) {
+            f.preCondT = condT; f.preCondTWin = scratch<half>("pre.condTWin", gRows * Cc);
+            f.preCond8 = nullptr; f.preCond8Win = nullptr; f.preW8 = nullptr; f.preDInvSc = f.preDInvScX = nullptr;
+          }
+          for (size_t r0 = 0; !win && r0 < rows; r0 += perN) {
             const size_t r = std::min(perN, rows - r0);
             preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false);
           }
-          for (size_t r0 = 0; r0 < rows; r0 += perR) {
+          for (size_t r0 = 0; !win && r0 < rows; r0 += perR) {
             const size_t r = std::min(perR, rows - r0);
             preGLtGemm(wr, condT + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, false);
           }
         }
-        releaseScratchStream({ "pre.cn", "pre.condT", "pre.rawMax", "pre.cond8", "pre.ltws" });
+        if (win) {
+          f.preWin = win; f.preCc = Cc; f.preS = S; f.preLdn = ldn; f.preLdr = ldr;
+          f.preWn = wn; f.preBn = bn; f.preWr = wr; f.preBr = br;
+          f.preCn = cn; f.preCnWin = scratch<half>("pre.cnWin", gRows * Cc);
+          // (a loop body's GEMMs are captured: their plans and the workspace are made here, outside a capture, and a row
+          // count's first products of the process run eagerly once)
+          static LF_TLS std::set<std::tuple<int, int, int, int, bool>> ranEager;      // (rows, the two widths, K, e4m3)
+          for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win })
+            preGFill(f, nullptr, 1, lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr }).second);
+        } else {
+          releaseScratchStream({ "pre.cn", "pre.condT", "pre.rawMax", "pre.cond8", "pre.ltws" });
+        }
       } else {
         half* cn = scratch<half>("pre.cn", rows * Ca);
         half* condT = scratch<half>("pre.condT", rows * Ca);
@@ -3603,6 +3914,8 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
     if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
+    const size_t gSlot = f.preWin ? 0 : s;          // (a window: this step's level made now, into its first slot)
+    if (f.preWin && f.preG) preGFill(f, nullptr, (int)s, 1);
     int Cs = (int)M.meta("diffusion.conditioning.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
     size_t nSingle = n * Cs, nSnProj = n * perToken;
     float* dcSingle = scratch<float>("dc.single", nSingle);
@@ -3614,9 +3927,9 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
         noiseParams, deviceLevel,
         reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(f.preSingle + s * nSingle), nS4,
         reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(f.preSnProj + s * nSnProj), nP4,
-        f.preG ? (unsigned long long)s * n * f.preLdn : 0ull, f.preG ? (unsigned long long)s * n * f.preLdr : 0ull);
+        f.preG ? (unsigned long long)gSlot * n * f.preLdn : 0ull, f.preG ? (unsigned long long)gSlot * n * f.preLdr : 0ull);
     } else {
-      { const unsigned long long o[2] = { f.preG ? (unsigned long long)s * n * f.preLdn : 0ull, f.preG ? (unsigned long long)s * n * f.preLdr : 0ull };
+      { const unsigned long long o[2] = { f.preG ? (unsigned long long)gSlot * n * f.preLdn : 0ull, f.preG ? (unsigned long long)gSlot * n * f.preLdr : 0ull };
         CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, o, sizeof o, 0, cudaMemcpyHostToDevice, STREAM)); }
       if (deviceLevel) {
         if (!noiseParams) setNoise(noiseLevel);

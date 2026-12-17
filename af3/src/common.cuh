@@ -152,11 +152,21 @@ inline FILE* openOut(const std::string& path, const char* mode) {
 struct ProcessSettings {
   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
-  bool approx = false;           // --approx: enable algorithmic/functional approximations (off by default)
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
-inline bool approxOn() { return proc().approx; }
+// Deliberate software function/algorithm approximation policy (--approx, off by default in managed ports):
+// -1 = unmanaged (legacy ports such as AF2/EF2 until ported; preserves their existing behavior, denies new opt-ins)
+//  0 = managed plain (native CUDA math at the selected precision; no software function replacements or env overrides)
+//  1 = managed --approx (explicit opt-in for software function approximations such as fast attention exp2)
+namespace lfmath {
+inline LF_TLS int APPROX_MODE = -1;
+inline bool approxManaged() { return APPROX_MODE >= 0; }
+inline bool allowApprox() { return APPROX_MODE > 0; }
+inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
+inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
+}
+inline bool approxOn() { return lfmath::allowApprox(); }
 // Taken out of argv (argc and argv rewritten), whichever port's command line it is.
 inline void processSettings(int& argc, char** argv) {
   ProcessSettings& s = processSettingsHeld();
@@ -164,7 +174,6 @@ inline void processSettings(int& argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
-    else if (!strcmp(argv[i], "--approx")) s.approx = true;
     else argv[kept++] = argv[i];
   }
   argc = kept;

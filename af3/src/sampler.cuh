@@ -10,6 +10,8 @@
 #include <random>
 #include <condition_variable>
 #include <deque>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -598,14 +600,16 @@ augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, c
                        float4* __restrict__ dstSnProj, const float4* __restrict__ preSnProjBase, size_t nSnProj4,
                        unsigned long long stepOffN, unsigned long long stepOffR,
                        float* __restrict__ scaled = nullptr, const float* __restrict__ predMask = nullptr,
-                       const float4* __restrict__ partial = nullptr, unsigned ctasPerSample = 0) {
+                       const float4* __restrict__ partial = nullptr, unsigned ctasPerSample = 0, int preSlot = -1) {
+  PDL_WAIT();   // (in a body of several steps this kernel follows the step before's last kernel, which writes the step index)
   const int s = dStepIdx[0];
   if (partial && blockIdx.x == 0 && threadIdx.x == 0) dStepIdx[2] = s;
   PDL_TRIGGER();
   if (blockIdx.x >= augBlocks) {
     const size_t t = (size_t)(blockIdx.x - augBlocks) * blockDim.x + threadIdx.x;
     if (t == 0 && srcLevels) *dstNoise = srcLevels[s];
-    if (t == 0) { LF_DT_OFF[0] = (unsigned long long)s * stepOffN; LF_DT_OFF[1] = (unsigned long long)s * stepOffR; }
+    // (preSlot >= 0: the conditioning products are a window the body refilled - this step's slot in it, not its level)
+    if (t == 0) { const unsigned long long g = preSlot >= 0 ? preSlot : s; LF_DT_OFF[0] = g * stepOffN; LF_DT_OFF[1] = g * stepOffR; }
     if (t < nSingle4) dstSingle[t] = preSingleBase[(size_t)s * nSingle4 + t];
     if (t < nSnProj4) dstSnProj[t] = preSnProjBase[(size_t)s * nSnProj4 + t];
     return;
@@ -1003,13 +1007,24 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     double previous = levels[s], level = levels[s + 1];
     tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
   }
+#if CUDART_VERSION >= 12040
+  static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
+  const bool loopPath = diffLoopOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+                        !realign && !opt.multistep && steps >= 2;
+  // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
+  // so the precompute, which onLevels can start, is told before it)
+  static const int unrollAsked = getenv("AF3_LOOP_UNROLL") ? std::max(1, atoi(getenv("AF3_LOOP_UNROLL"))) : 4;
+  const int loopSteps = steps - 1;
+  const int unroll = unrollAsked <= loopSteps / 4 ? unrollAsked : 1;      // (at least four bodies' worth of steps)
+  if (dfOpt) dfOpt->preWinWant = loopPath ? unroll : 0;
+#else
+  if (dfOpt) dfOpt->preWinWant = 0;
+#endif
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
 #if CUDART_VERSION >= 12040
-  static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
-  if (diffLoopOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
-      !realign && !opt.multistep && steps >= 2) {
+  if (loopPath) {
     std::vector<StepScalar> stepTab(steps);
     for (int step = 1; step <= steps; ++step) {
       double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
@@ -1041,8 +1056,16 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       eulerCentroidStepK<false><<<ns, 1024, 0, STREAM>>>(
           dX, dNoisy, d1, dMask, dC, nullptr, nullptr, nullptr, steps, atoms, stepTab[0].coef,
           cudaGraphConditionalHandle{});
-      // Capture steps 2..steps into a single CUDA conditional while-loop graph.
+      // Capture steps 2..steps into CUDA conditional while-loop graphs.
+      // A turn of the while loop costs ~3.5 us more than an edge between two kernels of one graph (GH200, globaltimer from
+      // the step's last kernel setting the condition to the next step's first block: 7.7-9.7 us at 200-600 tokens against
+      // 2.2 inside a body). So the body holds AF3_LOOP_UNROLL steps (default 4; 1 = one step a turn, the form before):
+      // three of four step boundaries are then ordinary edges. The steps that do not fill a body, and two bodies' worth more,
+      // run first through a one-step loop that is launched before the long body is captured, so the capture of the long
+      // body (~2.3 ms of host time at 4 steps) hides behind them as the one-step capture hides behind step 1.
       if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
+      const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
+      auto buildLoop = [&](int stopAt, int bodySteps) -> cudaGraphExec_t {
       cudaGraph_t outer = nullptr;
       CK(cudaGraphCreate(&outer, 0));
       cudaGraphConditionalHandle condH{};
@@ -1080,22 +1103,25 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const size_t q1 = (size_t)atomShape().subsets * atomShape().queries;
       DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
       CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+      for (int bodyStep = 0; bodyStep < bodySteps; ++bodyStep) {
       static const bool bridgeOn = !(getenv("AF3_CENTROID_BRIDGE") && !atoi(getenv("AF3_CENTROID_BRIDGE")));
       const float4* bridgePartial = (bridgeOn && fuseStep && diffBndOn) ? dPartial : nullptr;
+      const int preSlot = (dfOpt->preG && dfOpt->preWin) ? bodyStep : -1;
+      if (preSlot == 0) preGFill(*dfOpt, dLoopState, 0, bodySteps);     // (the body's levels, before its first step)
       if (diffBndOn) {
         pdlLaunch(augmentAndPreCopyStepK, dim3(augBlocks + preBlocks), dim3(256), 0,
             (const float*)dX, dNoisy, dMask, dC, dRot, dSeeds, dStepTab, dLoopState, ns, atoms, augPerSample, augBlocks,
             noiseParams, dLevels,
             reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(dfOpt->preSingle), nS4,
             reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(dfOpt->preSnProj), nP4,
-            stepOffN, stepOffR, dnScaled, predMask, bridgePartial, ctasPerSample);
+            stepOffN, stepOffR, dnScaled, predMask, bridgePartial, ctasPerSample, preSlot);
       } else {
         augmentAndPreCopyStepK<<<augBlocks + preBlocks, 256, 0, STREAM>>>(
             dX, dNoisy, dMask, dC, dRot, dSeeds, dStepTab, dLoopState, ns, atoms, augPerSample, augBlocks,
             noiseParams, dLevels,
             reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(dfOpt->preSingle), nS4,
             reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(dfOpt->preSnProj), nP4,
-            stepOffN, stepOffR, dnScaled, predMask, nullptr, 0u);
+            stepOffN, stepOffR, dnScaled, predMask, nullptr, 0u, preSlot);
       }
       DEC_FUSE_LN = DecFuseLnInfo{};
       if (fuseStep) { DN_SCALED_GIVEN = dnScaled; DEC_RAW_UPD = true; DEC_FUSE_LN.request = diffBndOn; }
@@ -1108,27 +1134,39 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           pdlLaunch(eulerMaskLnStepK<true>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
               dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
               q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
-              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, steps, atoms, q1, condH);
+              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH);
         } else {
           pdlLaunch(eulerMaskLnStepK<false>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
               dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
               q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
-              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, steps, atoms, q1, condH);
+              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH);
         }
       } else if (fuseStep) {
         eulerConvertDenoiseStepK<<<ns, 1024, 0, STREAM>>>(
             dX, dNoisy, dOut, q2t.idx, q2t.mask, predMask, dMask, dC,
-            noiseParams, dStepTab, dLoopState, dLoopState + 1, steps, atoms, q1, condH);
+            noiseParams, dStepTab, dLoopState, dLoopState + 1, stopAt, atoms, q1, condH);
       } else {
         eulerCentroidStepK<true><<<ns, 1024, 0, STREAM>>>(
-            dX, dNoisy, dOut, dMask, dC, dStepTab, dLoopState, dLoopState + 1, steps, atoms, 0.f, condH);
+            dX, dNoisy, dOut, dMask, dC, dStepTab, dLoopState, dLoopState + 1, stopAt, atoms, 0.f, condH);
+      }
       }
       CK(cudaStreamEndCapture(STREAM, &bodyGraph));
-      CK(cudaGraphInstantiate(&dfOpt->graph, outer, 0));
+      cudaGraphExec_t exec = nullptr;
+      CK(cudaGraphInstantiate(&exec, outer, 0));
       CK(cudaGraphDestroy(outer));
+      return exec;
+      };
+      // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
+      // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
+      cudaGraphExec_t headExec = nullptr;
+      if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
+      dfOpt->graph = buildLoop(steps, unroll);
       dfOpt->graphInput = nullptr;
       CK(cudaGraphLaunch(dfOpt->graph, STREAM));
-      return download(dX, all3);
+      std::vector<float> positions = download(dX, all3);
+      // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
+      if (headExec) CK(cudaGraphExecDestroy(headExec));
+      return positions;
     }
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
@@ -1230,28 +1268,162 @@ inline const PdbTemplate& pdbTemplate() {
   return cached;
 }
 
+// The mmCIF writer's atom lines as a template, as PdbTemplate is the PDB's: of a fold's samples' structures only three
+// coordinates and a B-factor on each _atom_site line differ, and the block's name. cpp/structure.h's writeCif prints
+// a line with one fprintf an atom and its temporaries (14 ms at 1,400 tokens, and the last sample's is on the fold's
+// clock), so a structure it has written for this fold (af3.cu's foldCifTemplate: one of placeholder numbers, into
+// memory, while the diffusion runs) is cut at those numbers - every other byte of every line, the tables before and
+// the links after are kept as it wrote them - and the fold's samples are formatted from that, their lines by ranges
+// on a few threads. The numbers go through the same "%.3f" / "%.2f", so a templated file is the bytes writeCif would
+// have written. A file that does not cut cleanly (a writer that changed): no template, and writeCif writes every
+// sample as before. AF3_CIF_VERIFY=1: each templated file is also written by writeCif and compared.
+struct CifTemplateLine { std::string pre, suf; size_t slot = 0; };
+struct CifTemplate {
+  bool ok = false, withB = false;
+  std::string head, tail;                 // after the block's two name lines; after the last atom line
+  std::vector<CifTemplateLine> lines;
+  std::vector<size_t> order;              // the records' slots, as writeCif returned them
+};
+// (the block's name lines, as writeCif makes them of the path)
+inline std::string cifNameLines(const std::string& path) {
+  std::string name = path.substr(path.find_last_of('/') + 1);
+  name = name.substr(0, name.find_last_of('.'));
+  for (char& c : name) if (c <= ' ' || c > '~') c = '_';
+  return "data_" + name + "\n#\n_entry.id '" + name + "'\n";
+}
+// (an atom line's numbers, "%.3f %.3f %.3f 1.00[ %.2f]" as writeCif prints them, into b - 160 bytes hold any. A finite
+// number through std::to_chars, whose fixed precision is defined as printf's conversion and is several times faster
+// (the PAE's text relies on the same); any other through snprintf itself)
+inline int cifNumbers(char* b, size_t cap, const float* x, size_t slot, const float* bfactors) {
+  char* p = b; char* const end = b + cap;
+  auto put = [&](float v, int precision) {
+    if (std::isfinite(v)) {
+      const auto r = std::to_chars(p, end, v, std::chars_format::fixed, precision);
+      if (r.ec == std::errc()) { p = r.ptr; return; }
+    }
+    const int k = snprintf(p, (size_t)(end - p), precision == 3 ? "%.3f" : "%.2f", v);
+    p += std::max(0, std::min(k, (int)(end - p) - 1));
+  };
+  auto text = [&](const char* t, size_t len) { if ((size_t)(end - p) > len) { memcpy(p, t, len); p += len; } };
+  put(x[slot * 3], 3); text(" ", 1); put(x[slot * 3 + 1], 3); text(" ", 1); put(x[slot * 3 + 2], 3); text(" 1.00", 5);
+  if (bfactors) { text(" ", 1); put(bfactors[slot], 2); }
+  if (p < end) *p = 0;
+  return (int)(p - b);
+}
+// path: a structure writeCif has just written from x and bfactors, its records in `order`
+inline CifTemplate cifTemplateFrom(const std::string& path, const std::vector<float>& x, const float* bfactors,
+                                   const std::vector<size_t>& order) {
+  CifTemplate t;
+  std::string text;
+  {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return t;
+    char buf[65536]; size_t got;
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, got);
+    fclose(f);
+  }
+  const std::string names = cifNameLines(path);
+  if (order.empty() || text.compare(0, names.size(), names) != 0) return t;
+  auto atomLine = [&](size_t p) { return !text.compare(p, 5, "ATOM ") || !text.compare(p, 7, "HETATM "); };
+  size_t p = names.size();
+  while (p < text.size() && !atomLine(p)) { size_t e = text.find('\n', p); if (e == std::string::npos) return t; p = e + 1; }
+  const size_t first = p;
+  t.lines.reserve(order.size());
+  char num[160];
+  for (size_t k = 0; k < order.size(); ++k) {
+    if (p >= text.size() || !atomLine(p) || order[k] * 3 + 2 >= x.size()) return t;
+    const size_t e = text.find('\n', p);
+    if (e == std::string::npos) return t;
+    const int nn = cifNumbers(num, sizeof num, x.data(), order[k], bfactors);
+    if (nn <= 0 || (size_t)nn >= sizeof num) return t;
+    // (the numbers once in THIS line, as whole fields)
+    const char* l0 = text.data() + p; const char* l1 = text.data() + e;
+    const char* hit = std::search(l0, l1, num, num + nn);
+    if (hit == l1 || hit == l0 || hit[-1] != ' ' || hit[nn] != ' ' || std::search(hit + 1, l1, num, num + nn) != l1) return t;
+    const size_t at = (size_t)(hit - text.data());
+    CifTemplateLine l;
+    l.pre.assign(text, p, at - p); l.suf.assign(text, at + nn, e + 1 - (at + nn)); l.slot = order[k];
+    t.lines.push_back(std::move(l));
+    p = e + 1;
+  }
+  if (p < text.size() && atomLine(p)) return t;            // (more records than the order holds)
+  t.head.assign(text, names.size(), first - names.size());
+  t.tail.assign(text, p, std::string::npos);
+  t.withB = bfactors != nullptr;
+  t.order = order;
+  t.ok = true;
+  return t;
+}
+inline void writeCifTemplated(const std::string& path, const CifTemplate& tpl, const std::vector<float>& x, const float* bfactors) {
+  const size_t nl = tpl.lines.size();
+  for (const auto& l : tpl.lines)
+    if (l.slot * 3 + 2 >= x.size()) throw std::runtime_error("the structure to write has fewer coordinates than its atoms: " + path);
+  const int parts = matrixjson::hostThreads(nl, 1024);
+  std::vector<std::string> piece(parts);
+  auto fmt = [&](int k) {
+    const size_t l0 = nl * k / parts, l1 = nl * (k + 1) / parts;
+    std::string& out = piece[k];
+    out.reserve((l1 - l0) * 96);
+    char num[160];
+    for (size_t li = l0; li < l1; ++li) {
+      const CifTemplateLine& l = tpl.lines[li];
+      const int nn = cifNumbers(num, sizeof num, x.data(), l.slot, bfactors);
+      out += l.pre; out.append(num, nn > 0 ? (size_t)nn : 0); out += l.suf;
+    }
+  };
+  {
+    std::vector<std::thread> th;
+    for (int k = 1; k < parts; ++k) th.emplace_back(fmt, k);
+    fmt(0);
+    for (auto& t : th) t.join();
+  }
+  FILE* f = fopen(path.c_str(), "w");
+  if (!f) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
+  const std::string names = cifNameLines(path);
+  fwrite(names.data(), 1, names.size(), f);
+  fwrite(tpl.head.data(), 1, tpl.head.size(), f);
+  for (const auto& out : piece) fwrite(out.data(), 1, out.size(), f);
+  fwrite(tpl.tail.data(), 1, tpl.tail.size(), f);
+  fclose(f);
+}
+
 // Returns the dense slot of every ATOM/HETATM record, in file order.
 inline std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& x, const float* bfactors = nullptr) {
   const PdbTemplate& tpl = pdbTemplate();
   if (tpl.has) {
     FILE* f = openOut(path, "w");
     if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
-    std::string out;
-    out.reserve(tpl.lines.size() * 82);
-    char coords[64];
-    for (const auto& tl : tpl.lines) {
-      if (tl.isAtom) {
-        out += tl.pre;
-        int nch = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f%6.2f%6.2f",
-                           x[tl.slot * 3], x[tl.slot * 3 + 1], x[tl.slot * 3 + 2],
-                           1.0, bfactors ? bfactors[tl.slot] : 0.0);
-        out.append(coords, nch > 0 ? (size_t)nch : 0);
-        out += tl.suf;
-      } else {
-        out += tl.pre;
+    // (the lines formatted by ranges on a few threads and written in order - the same bytes: a sample's structure is on
+    // the fold's clock, and snprintf is ~0.7 us an atom. AF3_HOST_PAR=0: one thread)
+    const size_t nl = tpl.lines.size();
+    const int parts = matrixjson::hostThreads(nl, 2048);
+    std::vector<std::string> piece(parts);
+    auto fmt = [&](int k) {
+      const size_t l0 = nl * k / parts, l1 = nl * (k + 1) / parts;
+      std::string& out = piece[k];
+      out.reserve((l1 - l0) * 82);
+      char coords[64];
+      for (size_t li = l0; li < l1; ++li) {
+        const auto& tl = tpl.lines[li];
+        if (tl.isAtom) {
+          out += tl.pre;
+          int nch = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f%6.2f%6.2f",
+                             x[tl.slot * 3], x[tl.slot * 3 + 1], x[tl.slot * 3 + 2],
+                             1.0, bfactors ? bfactors[tl.slot] : 0.0);
+          out.append(coords, nch > 0 ? (size_t)nch : 0);
+          out += tl.suf;
+        } else {
+          out += tl.pre;
+        }
       }
+    };
+    {
+      std::vector<std::thread> th;
+      for (int k = 1; k < parts; ++k) th.emplace_back(fmt, k);
+      fmt(0);
+      for (auto& t : th) t.join();
     }
-    fwrite(out.data(), 1, out.size(), f);
+    for (const auto& out : piece) fwrite(out.data(), 1, out.size(), f);
     fclose(f);
     return tpl.order;
   }
@@ -1375,33 +1547,38 @@ inline std::string renderMatrix2(const std::vector<float>& m, int n) {
 // (web/fold-archive.js): the per-atom pLDDTs in the PDB's atom order, the distogram's contact
 // probabilities, the PAE; and the scalar scores with their per-chain and per-chain-pair forms, the
 // TM ones reduced from the head's per-pair TM term (shared/heads/tm-score.js)
-inline void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
-                             const std::vector<float>& plddt, const std::vector<float>& pae,
-                             const std::vector<float>& tmTerm, const std::vector<float>& contact,
-                             double ptm, double iptm, double ranking, double meanPlddt,
-                             bool hasClash, double fractionDisordered, const std::string* contactText = nullptr,
-                             const std::vector<double>* maxContactPre = nullptr) {
-  // contactText: the contact matrix already rendered (renderMatrix2 below) - the distogram's, the same for every sample
-  // of a trunk, so af3.cu renders it once a fold rather than once a sample (opus-55-opt-h100: the same bytes)
-  std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" ||
-                                            pdbPath.substr(pdbPath.size() - 4) == ".cif")
+inline std::string confidencesStem(const std::string& pdbPath) {
+  return pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" || pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
+}
+inline std::string confidencesChainId(int a) {
+  std::string id; for (a = a - 1; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; }
+  return id;
+}
+// <stem>_confidences.json. paeText(): the PAE's text in pieces (matrixjson::renderParts, or append's in one), asked for
+// once the head and the contact matrix are written - af3.cu's sample thread starts this file as soon as the sample's
+// pLDDT is on the host, while its PAE is still being rendered.
+// contactText: the contact matrix already rendered (renderMatrix2 above) - the distogram's, the same for every sample
+// of a trunk, so af3.cu renders it once a fold rather than once a sample (opus-55-opt-h100: the same bytes)
+template <class PaeText>
+inline void writeConfidencesFile(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
+                                 const std::vector<float>& plddt, const std::vector<float>& contact,
+                                 const std::string* contactText, PaeText&& paeText) {
+  const std::string stem = confidencesStem(pdbPath);
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
   const int* res = M.i("batch.residueIndex");
-  const float* seq = M.f("batch.seqMask");
-  auto chainId = [](int a) {
-    std::string id; for (a = a - 1; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; }
-    return id;
-  };
   std::vector<std::string> tokChainQuoted(n);
   for (int i = 0; i < n; ++i) {
     if (i > 0 && asym[i] == asym[i - 1]) tokChainQuoted[i] = tokChainQuoted[i - 1];
-    else tokChainQuoted[i] = "\"" + chainId(asym[i]) + "\"";
+    else tokChainQuoted[i] = "\"" + confidencesChainId(asym[i]) + "\"";
   }
   // into one buffer and out in one write: a fprintf a number was 27 ms of every sample's file (two 261 x 261
   // matrices); std::to_chars's fixed precision rounds exactly as "%.2f" does, so the bytes are the same
+  // The file in segments, written in order - head | contact matrix | PAE | tail - so the two n x n texts (13.7 MB each at
+  // 1,400 tokens) are written from where they were rendered and never copied into one buffer. The bytes are the file's
+  // as before.
   std::string j;
-  j.reserve((size_t)n * n * 14 + order.size() * 16 + 4096);
+  j.reserve(order.size() * 16 + 4096);
   static const matrixjson::Fields flds;
   auto fixed2 = [&](float v) {
     if (v >= 0 && v < 99.99f && !std::signbit(v)) {
@@ -1419,34 +1596,111 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   j += "],\n \"atom_plddts\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; fixed2(plddt[order[k]]); }
   j += "],\n";
+  std::string contactOwn; const std::string* ct = nullptr;
   if (!contact.empty()) {
     j += " \"contact_probs\": ";
-    if (contactText) j += *contactText;
-    else matrixjson::append(j, contact, n);
-    j += ",\n";
+    if (contactText) ct = contactText;
+    else { matrixjson::append(contactOwn, contact, n); ct = &contactOwn; }
   }
-  j += " \"pae\": "; matrixjson::append(j, pae, n);
-  j += ",\n \"token_chain_ids\": [";
-  for (int i = 0; i < n; ++i) { if (i) j += ", "; j += tokChainQuoted[i]; }
-  j += "],\n \"token_res_ids\": [";
-  for (int i = 0; i < n; ++i) { if (i) j += ", "; j += std::to_string(res[i]); }
-  j += "]}\n";
-  FILE* f = openOut(stem + "_confidences.json", "w");
-  fwrite(j.data(), 1, j.size(), f);
-  fclose(f);
-
+  std::string mid = ct ? ",\n \"pae\": " : " \"pae\": ";
+  std::string tail = ",\n \"token_chain_ids\": [";
+  for (int i = 0; i < n; ++i) { if (i) tail += ", "; tail += tokChainQuoted[i]; }
+  tail += "],\n \"token_res_ids\": [";
+  for (int i = 0; i < n; ++i) { if (i) tail += ", "; tail += std::to_string(res[i]); }
+  tail += "]}\n";
+  struct Out { FILE* f; ~Out() { if (f) fclose(f); } } o{ openOut(stem + "_confidences.json", "w") };
+  fwrite(j.data(), 1, j.size(), o.f);
+  if (ct) fwrite(ct->data(), 1, ct->size(), o.f);
+  fwrite(mid.data(), 1, mid.size(), o.f);
+  {
+    const std::vector<std::string> parts = paeText();
+    for (const auto& part : parts) fwrite(part.data(), 1, part.size(), o.f);
+  }
+  fwrite(tail.data(), 1, tail.size(), o.f);
+}
+// The summary's two n x n reductions, apart from its writing, so that af3.cu's sample thread can run them ahead, from
+// the head's planes where they land on the host: the chains' TM scores (tmTerm: confidence.cuh's tmChainK term, or
+// null for none), and the minimum PAE over ordered chain pairs, [nc][nc], INFINITY where a pair has none
+inline ptm::Chains confidencesChainScores(const float* tmTerm, int n) {
+  const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
+  const ptm::Layout L = ptm::layout(asym, M.f("batch.seqMask"), n);
+  const int nc = L.nc();
+  ptm::Chains cs;
+  if (tmTerm) {
+    const std::vector<char> frame = tokenFrameMask(n);
+    const int parts = matrixjson::hostThreads((size_t)n, 128);
+    if (parts == 1) return ptm::chainScores(tmTerm, n, L, frame.data());
+    // ptm::chainScores is ptm::rowSums then ptm::reduceRows. The row sums - each anchor's row summed per chain in j
+    // order, no row touching another's - by row ranges on a few threads: the same doubles, then the same reduction
+    std::vector<double> rows((size_t)n * nc, 0.0);
+    matrixjson::forRanges(n, parts, [&](int, int i0, int i1) {
+      for (int i = i0; i < i1; ++i) {
+        if (L.of[i] < 0) continue;
+        double* r = rows.data() + (size_t)i * nc;
+        for (int j = 0; j < n; ++j) if (L.of[j] >= 0) r[L.of[j]] += tmTerm[(size_t)i * n + j];
+      }
+    });
+    cs = ptm::reduceRows(rows.data(), n, L, frame.data());
+  } else {
+    cs.pair.assign((size_t)nc * nc, NAN); cs.ptm.assign(nc, NAN); cs.iptm.assign(nc, NAN);
+  }
+  return cs;
+}
+inline std::vector<double> confidencesPaeMin(const float* pae, int n) {
+  const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
+  const ptm::Layout L = ptm::layout(asym, M.f("batch.seqMask"), n);
+  const std::vector<int>& chains = L.ids;
+  const int nc = L.nc();
+  const std::vector<char> frame = tokenFrameMask(n);
+  std::vector<int> asymToChain(n, nc);
+  for (int i = 0; i < n; ++i)
+    asymToChain[i] = (int)(std::find(chains.begin(), chains.end(), asym[i]) - chains.begin());
+  // only a token with a frame has a row. By row ranges on a few threads, each range's minima then merged in row order
+  // with the scan's own '<' - the first of equal minima stays, as in one pass
+  const int parts = matrixjson::hostThreads((size_t)n, 128);
+  std::vector<std::vector<double>> part(parts, std::vector<double>((size_t)nc * nc, INFINITY));
+  matrixjson::forRanges(n, parts, [&](int k, int i0, int i1) {
+    for (int i = i0; i < i1; ++i) {
+      if (!frame[i]) continue;
+      int a = asymToChain[i];
+      if (a >= nc) continue;
+      const float* row = pae + (size_t)i * n;
+      double* mrow = part[k].data() + (size_t)a * nc;
+      for (int j = 0; j < n; ++j) {
+        int b = asymToChain[j];
+        if (b < nc) { double v = (double)row[j]; if (v < mrow[b]) mrow[b] = v; }
+      }
+    }
+  });
+  std::vector<double> mn = std::move(part[0]);
+  for (int k = 1; k < parts; ++k)
+    for (size_t q = 0; q < mn.size(); ++q) if (part[k][q] < mn[q]) mn[q] = part[k][q];
+  return mn;
+}
+// <stem>_summary_confidences.json. csPre, paeMinPre: confidencesChainScores' and confidencesPaeMin's, when the caller
+// has them already
+inline void writeConfidencesSummary(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
+                                    const std::vector<float>& plddt, const std::vector<float>& pae,
+                                    const std::vector<float>& tmTerm, const std::vector<float>& contact,
+                                    double ptm, double iptm, double ranking, double meanPlddt,
+                                    bool hasClash, double fractionDisordered, const std::vector<double>* maxContactPre = nullptr,
+                                    const ptm::Chains* csPre = nullptr, const std::vector<double>* paeMinPre = nullptr) {
+  const std::string stem = confidencesStem(pdbPath);
+  const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
+  const int* res = M.i("batch.residueIndex");
+  const float* seq = M.f("batch.seqMask");
+  auto chainId = [](int a) { return confidencesChainId(a); };
   // the chains, by asym id; chain_pair_iptm, chain_ptm and chain_iptm as AlphaFold 3 defines them (cpp/featurise/ptm.h,
   // every port's): tmTerm the INTERFACE term (confidence.cuh's tmChainK), anchored on the tokens with frames
   const ptm::Layout L = ptm::layout(asym, seq, n);
   const std::vector<int>& chains = L.ids; const std::vector<int>& chainOf = L.of;
   const int nc = L.nc();
-  const std::vector<char> frame = tokenFrameMask(n);
-  ptm::Chains cs;
-  if (!tmTerm.empty()) cs = ptm::chainScores(tmTerm.data(), n, L, frame.data());
-  else { cs.pair.assign((size_t)nc * nc, NAN); cs.ptm.assign(nc, NAN); cs.iptm.assign(nc, NAN); }
+  ptm::Chains csOwn;
+  if (!csPre) { csOwn = confidencesChainScores(tmTerm.empty() ? nullptr : tmTerm.data(), n); csPre = &csOwn; }
+  const ptm::Chains& cs = *csPre;
   const std::vector<double>& chainPtm = cs.ptm; const std::vector<double>& chainIptm = cs.iptm; const std::vector<double>& pairIptm = cs.pair;
   auto num = [](FILE* f, double v) { if (std::isfinite(v)) fprintf(f, "%.2f", v); else fprintf(f, "null"); };
-  f = openOut(stem + "_summary_confidences.json", "w");
+  FILE* f = openOut(stem + "_summary_confidences.json", "w");
   // chain_ids: one entry per CHAIN, in the order of chain_pair_iptm and chain_ptm (AlphaFold 3 since
   // google-deepmind/alphafold3 97de3b2; one per token before it) - token_chain_ids is the per-token list
   fprintf(f, "{\n  \"chain_ids\": [");
@@ -1510,18 +1764,9 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
       }
     }
     // the minimum PAE over ordered pairs, row in one chain and column in the other; only a token with a frame has a row
-    std::vector<double> mn((size_t)nc * nc, INFINITY);
-    for (int i = 0; i < n; ++i) {
-      if (!frame[i]) continue;
-      int a = asymToChain[i];
-      if (a >= nc) continue;
-      const float* row = pae.data() + (size_t)i * n;
-      double* mrow = mn.data() + (size_t)a * nc;
-      for (int j = 0; j < n; ++j) {
-        int b = asymToChain[j];
-        if (b < nc) { double v = (double)row[j]; if (v < mrow[b]) mrow[b] = v; }
-      }
-    }
+    std::vector<double> mnOwn;
+    if (!paeMinPre) { mnOwn = confidencesPaeMin(pae.data(), n); paeMinPre = &mnOwn; }
+    const std::vector<double>& mn = *paeMinPre;
     fprintf(f, "  \"chain_pair_pae_min\": [");
     for (int a = 0; a < nc; ++a) {
       fprintf(f, "%s[", a ? ", " : "");
@@ -1535,4 +1780,19 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
             fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
   }
   fclose(f);
+}
+inline void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
+                             const std::vector<float>& plddt, const std::vector<float>& pae,
+                             const std::vector<float>& tmTerm, const std::vector<float>& contact,
+                             double ptm, double iptm, double ranking, double meanPlddt,
+                             bool hasClash, double fractionDisordered, const std::string* contactText = nullptr,
+                             const std::vector<double>* maxContactPre = nullptr) {
+  writeConfidencesFile(pdbPath, order, n, dense, plddt, contact, contactText, [&] {
+    std::vector<std::string> text(1);
+    text[0].reserve((size_t)n * n * 7 + 64);
+    matrixjson::append(text[0], pae, n);
+    return text;
+  });
+  writeConfidencesSummary(pdbPath, order, n, dense, plddt, pae, tmTerm, contact, ptm, iptm, ranking, meanPlddt, hasClash,
+                          fractionDisordered, maxContactPre);
 }

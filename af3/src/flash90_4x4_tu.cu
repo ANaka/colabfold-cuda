@@ -114,7 +114,7 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
     const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
     const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-    constexpr int EF = APPROX ? 18 : 16;
+    constexpr int EF = APPROX ? 18 : 0;
     S[4 * kk + 0] = evalExpH2<EF, 0, 0>(d0);
     S[4 * kk + 2] = evalExpH2<EF, 0, 2>(d2);
     S[4 * kk + 1] = evalExpH2<EF, 0, 1>(d1);

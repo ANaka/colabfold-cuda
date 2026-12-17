@@ -26,6 +26,7 @@ inline bool shortTail(int sms) {
 }
 
 namespace tc5a {
+inline lf_tu::TmaEncodeFn encoder() { return lf_tu::tmaEncoder(); }
 inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_t, 3> dims,
                         std::array<uint64_t, 2> strides, std::array<uint32_t, 3> box, CUtensorMapSwizzle sw) {
   return lf_tu::makeMap3(t, p, dims, strides, box, sw);
