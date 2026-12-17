@@ -58,7 +58,7 @@ def read_export(prefix):
     values = load_array(f"{prefix}_sae_values.npy")
     if (ids.shape != (n, CODEBOOK["k"]) or values.shape != ids.shape
             or ids.dtype != np.int32 or values.dtype != np.float32):
-        raise ValueError(f"expected int32 IDs and float32 values with shape ({n}, 64)")
+        raise ValueError(f"expected int32 IDs and float32 values with shape ({n}, {CODEBOOK['k']})")
     if meta["fasta"]:
         names = Path(f"{prefix}_ids.txt").read_text(encoding="utf-8").splitlines()
         offsets = load_array(f"{prefix}_offsets.npy")
@@ -106,19 +106,17 @@ def write_rows(output, export, suffix, top_k):
                 raise ValueError("feature ID outside the Atlas codebook")
             if not np.isfinite(scores).all() or np.any(scores < 0):
                 raise ValueError("expected finite, nonnegative activations")
-            # Only convert the requested columns if all are positive. Normalization
-            # can produce interior zeros, in which case we need later ranks too.
-            if top_k < scores.shape[1] and np.all(scores[:, :top_k] > 0):
-                features, scores = features[:, :top_k], scores[:, :top_k]
+            if top_k < scores.shape[1]:
+                # Scaling can leave zeros between positive features. Count only positive ranks.
+                if np.all(scores[:, :top_k] > 0):
+                    features, scores = features[:, :top_k], scores[:, :top_k]
+                else:
+                    scores = np.where((scores > 0).cumsum(axis=1) <= top_k, scores, 0)
             for residue, (row, activations) in enumerate(zip(features, scores), pos - start + 1):
                 prefix = record + b"%d\t" % residue
-                left = top_k
-                for feature, value in zip(row.tolist(), activations.tolist()):
-                    if value > 0:
-                        output.write(prefix + b"%d\t%.9g" % (feature, value) + suffix[feature])
-                        left -= 1
-                        if not left:
-                            break
+                lines = [b"%s%d\t%.9g%s" % (prefix, feature, value, suffix[feature])
+                         for feature, value in zip(row.tolist(), activations.tolist()) if value > 0]
+                output.write(b"".join(lines))
 
 
 def main():
@@ -126,10 +124,11 @@ def main():
     parser.add_argument("--prefix", required=True, help="the --out prefix used by cf-plm")
     parser.add_argument("--annotations", type=Path, required=True, help="Biohub uniref90_feature_table.parquet")
     parser.add_argument("--out", type=Path, help="output TSV (default PREFIX_features.tsv)")
-    parser.add_argument("--top-k", type=int, default=64, help="first K positive features per residue in export order")
+    parser.add_argument("--top-k", type=int, default=CODEBOOK["k"],
+                        help="first K positive features per residue in export order")
     args = parser.parse_args()
-    if not 1 <= args.top_k <= 64:
-        parser.error("--top-k must be between 1 and 64")
+    if not 1 <= args.top_k <= CODEBOOK["k"]:
+        parser.error(f"--top-k must be between 1 and {CODEBOOK['k']}")
     out = args.out or Path(f"{args.prefix}_features.tsv")
     try:
         inputs = [args.annotations] + [Path(args.prefix + suffix) for suffix in

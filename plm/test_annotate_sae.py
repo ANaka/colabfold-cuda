@@ -16,13 +16,12 @@ from annotate_sae import AnnotationFields, CODEBOOK, write_rows
 
 
 def check_format():
-    # Compare the optimized binary writer against the original csv.writer dialect,
-    # including an incomplete block, internal zeros and a second FASTA record.
+    # Check TSV quoting, an incomplete block, internal zeros and a second FASTA record.
     n = 1027
     names = ['α"beta', "two"]
     ids = np.tile(np.arange(64, dtype=np.int32), (n, 1))
     scores = np.zeros_like(ids, dtype=np.float32)
-    scores[:, :4] = [0.25, 1e-8, 1.23456789, 1e10]
+    scores[:, :5] = [0.25, 1e-8, 1.23456789, 1e10, 0.5]
     scores[1024, 1] = 0
     scores[1025] = 0
     labels = {i: ("", f'α\t"quoted" {i}') for i in reversed(range(64))}
@@ -54,6 +53,8 @@ def check(work, table):
         assert (report.read_bytes() if report.exists() else None) == before
 
     reject("rerun cf-plm")
+    reject("between 1 and 64", "--top-k=0")
+    reject("between 1 and 64", "--top-k=65")
     meta = dict(CODEBOOK, normalized=True, fasta=True, residues=3)
     for field, value in [("encoder_fingerprint", "98e96015e4e66c42"), ("layer", 59), ("residual_update", True)]:
         metadata.write_text(json.dumps({**meta, field: value}))

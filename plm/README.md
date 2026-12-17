@@ -68,88 +68,50 @@ has no FP8 form and runs the same in every mode.
 
 ## ESM-C sparse autoencoders
 
-`--sae=DIR` reads one [Biohub sparse autoencoder](https://huggingface.co/biohub/ESMC-SAE-Overview)
-from a local snapshot. Download just the config and the layer you want with the Hugging Face CLI.
-The binary itself needs neither Python nor PyTorch.
+`--sae=DIR` runs a [Biohub sparse autoencoder](https://huggingface.co/biohub/ESMC-SAE-Overview) at one ESM-C layer.
+Download just `config.json` and `layer_K.safetensors` to that directory. The config gives the dimensions, k and
+available layers. A single layer is picked automatically. Otherwise give one `--layer=K` as above.
+Layer lists and `--graph` are unsupported with `--sae`.
 
 ```sh
 hf download biohub/ESMC-300M-sae-layer23-k64-codebook16384 config.json layer_23.safetensors --local-dir sae23
-./cf-plm --model=esmc-300m --sae=sae23 --sequence=ACDEFGHIK --out=example
+./cf-plm --model=esmc-300m --sae=sae23 --sequence="$SEQ" --out=example
 
-hf download biohub/ESMC-600M-sae-mlp-k64-codebook131072 config.json layer_12.safetensors --local-dir updates
-./cf-plm --model=esmc-600m --sae=updates --layer=12 --fasta=chains.fa --out=batch
+hf download biohub/ESMC-600M-sae-mlp-k64-codebook131072 config.json layer_12.safetensors --local-dir sae12
+./cf-plm --model=esmc-600m --sae=sae12 --layer=12 --fasta=chains.fa --out=batch
 ```
 
-The directory name is arbitrary. The encoder reads its width, codebook size, sparsity `k`, available
-layers and input type from `config.json`. For the repository names below, `S` is `300M`, `600M` or `6B`.
+| Biohub release (S = 300M, 600M or 6B) | Input at layer K |
+|---|---|
+| `ESMC-S-sae-k64-codebook16384`, `ESMC-6B-sae-k64-codebook131072` | `hidden_states[K]` |
+| `ESMC-S-sae-layerK-k*-codebook*` (K = 23, 27 or 60 respectively) | `hidden_states[K]` |
+| `ESMC-S-sae-mlp-k64-codebook131072` | `hidden_states[K] - hidden_states[K-1]`, the embedding at K = 0 |
 
-| Biohub repository | Available layers | Encoder input |
-|---|---|---|
-| `ESMC-S-sae-k64-codebook16384` | All | Hidden state |
-| `ESMC-6B-sae-k64-codebook131072` | All | Hidden state |
-| `ESMC-S-sae-layerL-kK-codebookC` | 23 for 300M, 27 for 600M, 60 for 6B | Hidden state |
-| `ESMC-S-sae-mlp-k64-codebook131072` | All | Residual update |
+The “MLP” releases use the whole block's residual update, as in Biohub's `esm`. The SAE runs in FP32 on
+the tower's states, with the same int8 and FP8 approximations as above. `PREFIX_embeddings.npy` still holds
+the selected state. Two more arrays have the same residue rows and FASTA offsets, k entries per row.
+`PREFIX_sae_ids.npy` holds zero-based feature IDs (int32) and `PREFIX_sae_values.npy` their activations (float32),
+largest first, ties by increasing ID. Ignore zero activations. `--sae-normalize` applies `value / max[id] * idf[id]`
+after selection, keeping that order. Missing statistics count as ones.
 
-The single-layer family has K from 16 through 512 and C from 8192 through 131072, both in powers of two.
-The sole layer is selected automatically. With multiple available layers, supply one `--layer=K`
-(negative indices work as above). The file is always `layer_K.safetensors` with the resolved nonnegative index.
-Layer lists, ESM2, ESM3 and `--graph` are incompatible with `--sae`.
+### Atlas annotations
 
-For a residual-update SAE (`use_residual_update_instead_of_states: true`), Biohub's “MLP” input is
-`hidden_states[K] - hidden_states[K-1]`, including both attention and feed-forward updates.
-Layer zero uses the raw embedding. At the final layer the first term has passed through the final LayerNorm.
-The regular `PREFIX_embeddings.npy` always contains the selected hidden state itself.
-
-| Additional output | Type and shape | Contents |
-|---|---|---|
-| `PREFIX_sae_ids.npy` | int32 [residues, k] | Zero-based feature IDs |
-| `PREFIX_sae_values.npy` | float32 [residues, k] | Activations for the corresponding IDs |
-| `PREFIX_sae.json` | JSON | Model, resolved layer, codebook size, k, encoder fingerprint, input mode, scaling and residue count |
-
-Rows exclude BOS/EOS and follow the embedding rows, including the same FASTA offsets and IDs.
-Features are ordered by decreasing raw activation, then increasing ID for ties. Rows always contain k
-entries, so ignore zero values when counting active features. Optional `--sae-normalize` applies
-`(value / max[id]) * idf[id]` **after** selection, preserving this order. Missing statistics default to
-ones. Snapshots containing only unit statistics give the same values in both modes.
-
-The SAE uses FP32 even when the tower uses FP8. For reproducible comparisons record the tower checkpoint,
-precision and the SAE snapshot revision. Matching width alone cannot establish training checkpoint identity.
-In particular, the 300M and 600M towers above use the `-1500000` checkpoints. The
-[reference tests](../dev/plm.md#sae-verification) compare encoders on identical tower states.
-
-### Optional Atlas annotations
-
-Biohub's [feature table](https://huggingface.co/datasets/biohub/ESMC-SAE-Features) describes the
-16,384 features of [ESMC-6B-sae-layer60-k64-codebook16384](https://huggingface.co/biohub/ESMC-6B-sae-layer60-k64-codebook16384).
-The all-layer 6B snapshot has different weights even at layer 60. The optional CPU script checks the
-export's encoder fingerprint and the published table checksum before joining by `feature_id`.
-Use the revisions below. Only the script needs NumPy and PyArrow. The model and table downloads use
-the Hugging Face CLI.
+[Biohub's feature table](https://huggingface.co/datasets/biohub/ESMC-SAE-Features) describes the layer-60 SAE
+below. The all-layer 6B release has a different codebook at layer 60. The script (NumPy and PyArrow) checks
+the table and the encoder recorded in `PREFIX_sae.json`. Keep the JSON, arrays and FASTA IDs from the same run.
 
 ```sh
 hf download biohub/ESMC-6B-sae-layer60-k64-codebook16384 config.json layer_60.safetensors \
   --revision 8d1b04bd6278c40ed72767d7f5ea5b2e95315e2f --local-dir sae60
 hf download biohub/ESMC-SAE-Features uniref90_feature_table.parquet --repo-type dataset \
   --revision c96112e96449231055d73ae6cd0f1dc61912f44b --local-dir atlas
-
 ./cf-plm --model=esmc-6b --sae=sae60 --fasta=chains.fa --out=example
-python plm/annotate_sae.py --prefix=example --annotations=atlas/uniref90_feature_table.parquet \
-  --top-k=3 --out=example_features.tsv
+python plm/annotate_sae.py --prefix=example --annotations=atlas/uniref90_feature_table.parquet --top-k=3
 ```
 
-The TSV columns are `record_id`, `residue`, `feature_id`, `activation`, `category` and `summary`.
-Residues start at 1 within each FASTA record. For `--sequence` the ID is `sequence`. Omit `--top-k`
-to report every positive activation. The script preserves export order and values, including any
-`--sae-normalize` scaling. It leaves missing categories blank and joins multiline summaries into
-one line. Biohub's generated summaries describe learned features. They do not establish a
-biological function for the input protein.
-
-Keep the JSON and sparse arrays together, plus the IDs and offsets for FASTA. Rerun older exports
-that lack the JSON. Feature IDs alone cannot identify the codebook.
-
-For many sequences, use one FASTA file so the tower and SAE load once. `--top-k` limits the
-TSV only. You can rerun annotation with another limit on the same sparse arrays. See
-[end-to-end timings](../dev/plm.md#profiling-the-complete-sae-export) for a comparison script.
+`example_features.tsv` gives the record ID (`sequence` with `--sequence`), residue number from 1 in that record,
+feature ID, activation, category and summary. Omit `--top-k` for all positive features. The summaries describe
+learned features. They do not establish the sequence's function.
 
 ## During folding
 

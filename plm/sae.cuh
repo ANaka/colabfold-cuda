@@ -1,10 +1,11 @@
 // One Biohub ESM-C SAE per cf-plm invocation. Only residue rows reach the encoder.
 #pragma once
-#include "../af3/src/common.cuh"
+#include "esmc.cuh"
 #include "../cpp/featurise/json.h"
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/device/device_segmented_radix_sort.cuh>
+#include <atomic>
 #include <future>
 
 namespace sae {
@@ -136,56 +137,43 @@ struct Snapshot {
     fingerprint = h;
   }
 
-  // Read the next chunk while the previous one is copied and fingerprinted.
-  // Stream order keeps the fingerprint reproducible and the event protects the
-  // staging buffer until both readers have finished, including on a short read.
-  bool streamMatrix(float* dest, size_t n) {
-    constexpr size_t piece = 1 << 20;
-    if (n <= piece) return false;
-    float* stage;
-    if (lfMallocHost(&stage, 2 * piece * sizeof(float)) != cudaSuccess) {
-      cudaGetLastError();
-      return false;
-    }
-    struct Chunk { Snapshot* owner; float* data; size_t count; cudaEvent_t done; };
-    Chunk chunks[2] = {{this, stage}, {this, stage + piece}};
-    for (auto& c : chunks) CK(cudaEventCreateWithFlags(&c.done, cudaEventDisableTiming));
-    for (size_t i = 0; i < n; i += piece) {
-      auto& c = chunks[(i / piece) % 2];
-      CK(cudaEventSynchronize(c.done));
-      c.count = std::min(n - i, piece);
-      if (!shard.read(reinterpret_cast<char*>(c.data), c.count * sizeof(float))) break;
-      CK(cudaMemcpyAsync(dest + i, c.data, c.count * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread));
-      CK(cudaLaunchHostFunc(cudaStreamPerThread, [](void* p) {
-        auto& part = *static_cast<Chunk*>(p);
-        part.owner->mix(part.data, part.count);
-      }, &c));
-      CK(cudaEventRecord(c.done, cudaStreamPerThread));
-    }
-    CK(cudaStreamSynchronize(cudaStreamPerThread));
-    for (auto& c : chunks) CK(cudaEventDestroy(c.done));
-    CK(lfFreeHost(stage));
-    require(bool(shard), "cannot read W_enc");
-    return true;
-  }
-
   float* upload(const std::string& name, size_t n, float* dest = nullptr) {
     if (!positions.count(name)) return nullptr;   // missing idf or max acts as one
     shard.seekg(positions.at(name));
     cudaStream_t stream = dest ? cudaStreamPerThread : STREAM;
     if (!dest) dest = scratch<float>("sae." + name, n);
-    if (name == "W_enc" && streamMatrix(dest, n)) return dest;
-    std::vector<float> buf(std::min<size_t>(n, 1 << 20));
-    for (size_t i = 0; i < n; i += buf.size()) {
-      size_t count = std::min(n - i, buf.size());
-      require(bool(shard.read(reinterpret_cast<char*>(buf.data()), count * 4)), "cannot read " + name);
-      if (name == "max" || name == "idf") {
-        for (size_t j = 0; j < count; ++j)
-          require(std::isfinite(buf[j]) && (name == "max" ? buf[j] > 0 : buf[j] >= 0), "invalid " + name);
-      } else mix(buf.data(), count);
-      CK(cudaMemcpyAsync(dest + i, buf.data(), count * sizeof(float), cudaMemcpyHostToDevice, stream));
-      CK(cudaStreamSynchronize(stream));
+
+    // Read one 4 MiB piece while the previous one goes to the GPU and is hashed.
+    // Finish the previous copy and callback before queueing another or reusing its buffer.
+    const size_t piece = std::min<size_t>(n, 1 << 20), space = n > piece ? 2 * piece : piece;
+    float* pinned = nullptr;
+    if (name == "W_enc" && n > piece && lfMallocHost(&pinned, space * sizeof(float)) != cudaSuccess) {
+      cudaGetLastError();
+      pinned = nullptr;
     }
+    std::vector<float> host(pinned ? 0 : space);
+    struct Part { Snapshot* owner; const float* data; size_t count; } part;
+    const bool stats = name == "max" || name == "idf";
+    for (size_t i = 0; i < n; i += piece) {
+      float* buf = (pinned ? pinned : host.data()) + i % space;
+      size_t count = std::min(n - i, piece);
+      if (!shard.read(reinterpret_cast<char*>(buf), count * sizeof(float))) break;
+      if (i) CK(cudaStreamSynchronize(stream));
+      if (stats) require(std::all_of(buf, buf + count, [&](float x) {
+        return std::isfinite(x) && (name == "max" ? x > 0 : x >= 0);
+      }), "invalid " + name);
+      CK(cudaMemcpyAsync(dest + i, buf, count * sizeof(float), cudaMemcpyHostToDevice, stream));
+      if (!stats) {
+        part = {this, buf, count};
+        CK(cudaLaunchHostFunc(stream, [](void* p) {
+          auto& c = *static_cast<Part*>(p);
+          c.owner->mix(c.data, c.count);
+        }, &part));
+      }
+    }
+    CK(cudaStreamSynchronize(stream));
+    if (pinned) CK(lfFreeHost(pinned));
+    require(bool(shard), "cannot read " + name);
     return dest;
   }
 };
@@ -273,27 +261,25 @@ struct Encoder : Snapshot {
   float *prev = nullptr, *weights = nullptr, *bias = nullptr, *maxima = nullptr, *idf = nullptr;
   std::future<void> pending;
 
-  // State 0 arrives after the tower's FP8 decision. Allocate on the main thread,
-  // then overlap the matrix upload with the first record's transformer blocks.
-  void prefetch() {
-    if (weights) return;
-    size_t n = (size_t)width * features;
-    weights = scratch<float>("sae.W_enc", n);
-    // scratch uses stream-ordered allocation. Publish it before the worker can
-    // write to it on its own stream, even when the pinned staging path is unavailable.
-    CK(cudaStreamSynchronize(STREAM));
-    int device;
-    CK(cudaGetDevice(&device));
-    pending = std::async([this, device, n] {
-      CK(cudaSetDevice(device));
-      upload("W_enc", n, weights);
-    });
-  }
-
-  // esmcTower reuses the residual stream in-place. Save the predecessor before the next block.
-  void remember(const float* x, size_t count) {
-    prev = scratch<float>("sae.prev", count);
-    CK(cudaMemcpyAsync(prev, x, count * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+  void onState(int l, const float* x, size_t count) {
+    // At state 0 the tower has chosen its precision, or no blocks are needed.
+    // Overlap the encoder read with the first record. Scratch is stream ordered.
+    if (!l && !weights) {
+      size_t n = (size_t)width * features;
+      weights = scratch<float>("sae.W_enc", n);
+      CK(cudaStreamSynchronize(STREAM));
+      int device;
+      CK(cudaGetDevice(&device));
+      pending = std::async([this, device, n] {
+        CK(cudaSetDevice(device));
+        upload("W_enc", n, weights);
+      });
+    }
+    // The next block overwrites the residual stream in place.
+    if (difference && l == layer - 1) {
+      prev = scratch<float>("sae.prev", count);
+      CK(cudaMemcpyAsync(prev, x, count * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+    }
   }
 
   std::pair<int*, float*> topK(float* scores, int rows) {
@@ -333,7 +319,6 @@ struct Encoder : Snapshot {
 
   void write(const float* x, int n, bool normalize, FILE* indices, FILE* values) {
     if (!bias) {
-      prefetch();
       pending.get();
       bias = upload("b_dec", width);
       if (normalize) { maxima = upload("max", features); idf = upload("idf", features); }
@@ -368,4 +353,110 @@ struct Encoder : Snapshot {
     memReport("SAE features");
   }
 };
+
+// cf-plm knows where the tower stops. Read just those int8 matrices straight
+// into the bundle's resident slots, without staging and copying whole shards.
+struct Read {
+  int file;
+  size_t offset, bytes;
+  unsigned char* dest;
+};
+
+// Independent preads into bounded pinned buffers. Only the thread that issued
+// a copy waits for it, so other readers can keep filling the device queue.
+inline void copyRanges(const Segment& s, std::vector<Read>& jobs, unsigned char* stage, int readers, size_t piece) {
+  std::sort(jobs.begin(), jobs.end(), [](const Read& a, const Read& b) {
+    return std::tie(a.file, a.offset) < std::tie(b.file, b.offset);
+  });
+  int device;
+  CK(cudaGetDevice(&device));
+  std::atomic<size_t> next{0};
+  auto worker = [&](int t) {
+    CK(cudaSetDevice(device));
+    auto* buf = stage + t * piece;
+    int file = -1, fd = -1;
+    for (size_t j = next++; j < jobs.size(); j = next++) {
+      const auto& job = jobs[j];
+      if (file != job.file) {
+        if (fd >= 0) close(fd);
+        file = job.file;
+        fd = open(Model::shardPath(s, s.files[file]).c_str(), O_RDONLY);
+      }
+      for (size_t off = 0; off < job.bytes;) {
+        ssize_t n = pread(fd, buf, std::min(piece, job.bytes - off), job.offset + off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { fprintf(stderr, "cf-plm: cannot read %s\n", s.files[file].c_str()); lfExit(1); }
+        CK(cudaMemcpyAsync(job.dest + off, buf, n, cudaMemcpyHostToDevice, cudaStreamPerThread));
+        CK(cudaStreamSynchronize(cudaStreamPerThread));
+        off += n;
+      }
+    }
+    if (fd >= 0) close(fd);
+  };
+  std::vector<std::thread> pool;
+  pool.reserve(readers - 1);
+  for (int t = 1; t < readers; ++t) {
+    try { pool.emplace_back(worker, t); }
+    catch (const std::system_error&) { break; }  // use the available threads
+  }
+  worker(0);
+  for (auto& th : pool) th.join();
+}
+
+inline bool uploadTower(int layer) {
+  if (M.segs.size() != 1) return false;
+  Segment& s = M.segs.front();
+  if (!s.bundle || !s.residentBytes || !s.srcRecs.empty() || !s.parts.empty() ||
+      s.deviceBytes > (16 << 20) || s.recs.empty() || s.recs.size() > 65535)
+    return false;
+
+  // The small tensors (embedding and norms) still use the shared GPU decoder.
+  // Leave other bundle layouts to the normal loader.
+  std::vector<BDecode> table;
+  size_t bytes = 0;
+  for (const auto& b : s.recs) {
+    if (b.first || (b.kind != 0 && b.kind != 1 && b.kind != 6 && b.kind != 7)) return false;
+    size_t n = b.elements * (b.kind == 0 ? 4 : b.kind == 6 ? 1 : 2);
+    table.push_back({bytes, b.dst, b.elements, bytes + n, 0, b.rows, b.kind, b.block, b.rowBlocks});
+    bytes += n + (b.kind == 6 ? residentScaleBytes(b) : 0);
+  }
+  const bool large = s.residentBytes > (1ull << 30) && layer > 0;
+  const size_t piece = large ? 4 << 20 : 1 << 20;
+  const int readers = std::clamp((int)std::thread::hardware_concurrency(), 1, large ? 8 : 4);
+  unsigned char* stage;
+  if (lfMallocHost(&stage, readers * piece) != cudaSuccess) { cudaGetLastError(); return false; }
+
+  // Keep the original offsets and memory budget for the tower's FP8 decision.
+  // At layer 0 esmcTower returns before that decision and reads no blocks.
+  CK(devMalloc(&s.device, s.deviceBytes));
+  if (layer) CK(devMalloc(&s.resident, s.residentBytes));
+  std::vector<Read> jobs;
+  for (int l = 0; l < layer; ++l) {
+    std::string block = "blocks/" + std::to_string(l) + "/";
+    for (const char* name : {"qkv", "attn_out", "fc1", "fc2"}) {
+      const auto& e = M.at(towerKey(block + name + "/weights"));
+      if (e.kind != 'q') continue;
+      const auto& r = s.residentRecs[e.rec];
+      jobs.push_back({r.b.file, r.b.byteOffset, r.b.elements, s.resident + r.codes});
+      jobs.push_back({r.b.file, r.b.scaleOffset, residentScaleBytes(r.b), s.resident + r.scales});
+    }
+  }
+  unsigned char* raw;
+  CK(devMalloc(&raw, bytes));
+  for (size_t i = 0; i < s.recs.size(); ++i) {
+    const auto& b = s.recs[i];
+    const auto& d = table[i];
+    jobs.push_back({b.file, b.byteOffset, d.scale - d.src, raw + d.src});
+    if (b.kind == 6) jobs.push_back({b.file, b.scaleOffset, residentScaleBytes(b), raw + d.scale});
+  }
+  copyRanges(s, jobs, stage, readers, piece);
+  CK(lfFreeHost(stage));
+  BDecode* dt;
+  CK(devMalloc(&dt, table.size() * sizeof(BDecode)));
+  CK(cudaMemcpy(dt, table.data(), table.size() * sizeof(BDecode), cudaMemcpyHostToDevice));
+  bundleDecodeK<<<dim3(16, (unsigned)table.size()), 256, 0, STREAM>>>(raw, dt, s.device);
+  CK(lfFree(dt));
+  CK(lfFree(raw));
+  return true;
+}
 }  // namespace sae

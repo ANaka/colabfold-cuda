@@ -3,7 +3,6 @@
 #include "../esm2.cuh"
 #include "../esm3_input.cuh"
 #include "../sae.cuh"
-#include "sae_upload.cuh"
 #include "../../cpp/featurise/fetch.h"
 #include <fstream>
 
@@ -65,8 +64,9 @@ static std::vector<int> parseLayers(const std::string& arg, const std::string& m
   return wanted;
 }
 
-// Integer counterparts of openNpy for the int64 FASTA offsets and int32 SAE feature IDs.
-static FILE* openIntegerNpy(const std::string& path, const std::string& dtype, const std::string& shape) {
+// Integer counterpart of openNpy for FASTA offsets and SAE feature IDs.
+static FILE* openIntegerNpy(const std::string& path, const std::string& dtype, size_t rows, int cols = 0) {
+  std::string shape = std::to_string(rows) + "," + (cols ? " " + std::to_string(cols) : "");
   std::string header = "{'descr': '" + dtype + "', 'fortran_order': False, 'shape': (" + shape + "), }";
   size_t total = 10 + header.size() + 1;
   header += std::string((64 - total % 64) % 64, ' ') + "\n";
@@ -78,7 +78,7 @@ static FILE* openIntegerNpy(const std::string& path, const std::string& dtype, c
 }
 
 static void writeOffsets(const std::string& path, const std::vector<int64_t>& offsets) {
-  FILE* f = openIntegerNpy(path, "<i8", std::to_string(offsets.size()) + ",");
+  FILE* f = openIntegerNpy(path, "<i8", offsets.size());  // float32 is exact only to 2^24 residues
   fwrite(offsets.data(), sizeof(int64_t), offsets.size(), f);
   closeNpy(f, path);
 }
@@ -139,6 +139,7 @@ struct EsmcReplay {
 static const char* USAGE =
   "cf-plm --model=esm2-3b|esmc-300m|esmc-600m|esmc-6b (--sequence=SEQ | --fasta=FILE) [--out=PREFIX]\n"
   "       [--layer=K[,K...]] [--weights=DIR | --weights-dir=DIR] [--exact] [--no-fp8]\n"
+  "       [--sae=DIR [--sae-normalize]]\n"
   "cf-plm --model=esm3-small (--sequence=SEQ | --input=FILE.json) [--out=PREFIX]\n"
   "       [--weights=DIR | --weights-dir=DIR] [--exact]\n"
   "  --layer     state after K blocks (0 for the embedding, -1 for the final normalized state by default)\n"
@@ -146,8 +147,8 @@ static const char* USAGE =
   "              One layer writes PREFIX_embeddings.npy. A list runs through the deepest requested layer\n"
   "              once and writes PREFIX_layer_K_embeddings.npy per layer using the nonnegative index K.\n"
   "  --sequence  one protein chain, one float32 row per residue\n"
-  "  --sae=DIR   ESM-C only, one layer, no --graph. Write PREFIX_sae_ids.npy, PREFIX_sae_values.npy\n"
-  "              and PREFIX_sae.json. A single available layer is selected automatically.\n"
+  "  --sae=DIR   Biohub ESM-C snapshot, one layer, no --graph. Give --layer if several are available.\n"
+  "              Also writes PREFIX_sae_ids.npy, PREFIX_sae_values.npy and PREFIX_sae.json.\n"
   "  --sae-normalize  apply feature max and IDF after top-k selection\n"
   "  --graph     replay the ESM-C tower for consecutive equal-length FASTA records\n"
   "  --fasta     chains in file order, weights loaded once. All layers share PREFIX_offsets.npy (int64, each\n"
@@ -155,11 +156,9 @@ static const char* USAGE =
 
 static int run(int argc, char** argv) {
   processSettings(argc, argv);
-  bool graph = false;
-  std::string saeDir;
-  bool normalize = false;
+  bool graph = false, normalize = false;
   bool exact = false, fast = false;
-  std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg;
+  std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg, saeDir;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--help" || a == "-h") { fputs(USAGE, stdout); return 0; }
@@ -232,7 +231,7 @@ static int run(int argc, char** argv) {
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   void* workspace; CK(cudaMalloc(&workspace, 64 << 20)); CB(cublasSetWorkspace(H, workspace, 64 << 20));
-  if (!encoder || !sae::uploadTower(layer, layers))
+  if (!encoder || !sae::uploadTower(layer))
     for (int i = 0; i < (int)M.segs.size(); ++i) M.upload(i);
   int ffn = 0;
   if (!esm2Model) {
@@ -250,8 +249,7 @@ static int run(int argc, char** argv) {
   FILE* metadata = encoder ? openOut(metadataPath, "wb") : nullptr;
   for (int k : wanted) files[k] = openNpy(embeddings(k), {(size_t)offsets.back(), (size_t)width});
   const std::string idsPath = out + "_sae_ids.npy", valuesPath = out + "_sae_values.npy";
-  FILE* featureIds = encoder ? openIntegerNpy(idsPath, "<i4", std::to_string(offsets.back()) + ", " +
-                                              std::to_string(encoder->k)) : nullptr;
+  FILE* featureIds = encoder ? openIntegerNpy(idsPath, "<i4", offsets.back(), encoder->k) : nullptr;
   FILE* featureValues = encoder ? openNpy(valuesPath, {(size_t)offsets.back(), (size_t)encoder->k}) : nullptr;
   EsmcReplay replay;
   for (auto& r : records) {
@@ -285,8 +283,7 @@ static int run(int argc, char** argv) {
       CK(cudaMemsetAsync(chain, 0, tokens.size()*sizeof(int), STREAM));
       auto forward = [&] {
         esmcTower(e, ids, chain, [&](int k, const float* x) {
-          if (encoder && k == 0) encoder->prefetch();
-          if (encoder && encoder->difference && k == layer - 1) encoder->remember(x + width, count);
+          if (encoder) encoder->onState(k, x + width, count);
           if (k < layer) earlier(k, x + width);
           if (k == layer) replay.output = x + width;
         }, nullptr, nullptr, nullptr, layer < layers ? layer : -1, /*singleChain=*/true, /*matchFold=*/true);
