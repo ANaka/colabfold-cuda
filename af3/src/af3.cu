@@ -23,6 +23,32 @@
 #include "structural.cuh"
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+// The fold's mmCIF line template (sampler.cuh's CifTemplate), made before its samples: writeCif writes the fold's
+// structure with zeros for numbers to an anonymous in-memory file, and that is cut at each atom line's numbers. No
+// file system is touched; with no memfd there is no template, and writeCif writes every sample itself.
+static CifTemplate foldCifTemplate() {
+  CifTemplate t;
+#if defined(__linux__) && defined(MFD_CLOEXEC)
+  const int fd = memfd_create("cf-af3-cif-template", MFD_CLOEXEC);
+  if (fd < 0) return t;
+  try {
+    const std::string path = "/proc/self/fd/" + std::to_string(fd);
+    const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+    const std::vector<float> x(slots * 3, 0.f), b(slots, 0.f);
+    const std::vector<size_t> order = writeCif(path, x, b.data(), foldAtoms().atoms, pdbLinks(DATA_DIR + "/template.pdb"));
+    t = cifTemplateFrom(path, x, b.data(), order);
+  } catch (const std::exception&) {
+    t = CifTemplate{};
+  }
+  close(fd);
+#endif
+  return t;
+}
 
 // Whether the fold's pair stays bf16 PAST the trunk too (af3.cu's TRUNK_PAIR16): on a card short of room, where
 // every reader after the trunk takes bf16 rows - the distogram's contacts, the streamed diffusion preparation and the
@@ -922,9 +948,16 @@ static int foldMain(int argc, char** argv) {
     releaseConcatCopies(); memReport("diffusion prepared");
     // Pre-parse foldAtoms() + pdbTemplate() on a background thread behind the 300+ ms diffusion so
     // post-diffusion host scoring & PDB writing can start immediately after Sample 0's confidence launch.
+    // (and the fold's mmCIF line template, when its samples' structures are .cif: see sampleHost below)
+    static const bool hostPar = !(getenv("AF3_HOST_PAR") && !atoi(getenv("AF3_HOST_PAR")));
+    CifTemplate cifTpl;                 // (written by the thread below, read once it is joined)
     std::future<void> atomsPreFuture;
     if (!structural) {
-      atomsPreFuture = std::async(std::launch::async, [] { foldAtoms(); pdbTemplate(); });
+      const bool wantCifTpl = hostPar && cifPath(out) && (seedList.size() > 1 || samples > 1);
+      atomsPreFuture = std::async(std::launch::async, [&cifTpl, wantCifTpl] {
+        foldAtoms(); pdbTemplate();
+        if (wantCifTpl) cifTpl = foldCifTemplate();
+      });
     }
     // --samples=N: N diffusion samples off one trunk (AF3 runs five) for every seed, each through the
     // confidence head and ranked by AF3's ranking score (src/scores.cuh). A seed's samples run as one
@@ -1191,6 +1224,87 @@ static int foldMain(int argc, char** argv) {
       CK(cudaMallocHost(&pinBeta, betaNeed * sizeof(float)));
       pinBetaCap = betaNeed;
     }
+    // A sample's host stage, once its head's results are on the host: the LAST sample's runs with nothing beside it, so
+    // it is on the fold's clock whole - 2.6 ms at 200 tokens, 34 at 1,400, as one chain on one thread (the head's planes
+    // copied and reduced, the structure written, then the confidences). Here its independent parts overlap:
+    //  - the PAE's text is rendered by row ranges from the pinned plane as soon as the head's event has fired;
+    //  - the confidences file is started once the per-atom pLDDT is copied - its head and the contact matrix's text (half
+    //    the file) go out while the PAE is rendered. Its atom lists need only the structure's record ORDER, a function
+    //    of the fold's atoms: knownOrder, the mmCIF template's or the PDB template's;
+    //  - the structure is written beside it, an mmCIF from the fold's line template (cifTpl) when there is one;
+    //  - the pair planes are copied and the TM scores reduced meanwhile, and the summary's chain scores and PAE minima
+    //    on two more threads; the summary is written when the sample's clash and disorder terms are in.
+    // Every file's bytes are the same, and every write is joined before the fold's clock stops. With no known order the
+    // confidences wait for the structure's, as they did. AF3_HOST_PAR=0: the chain as it was.
+    std::vector<size_t> knownOrder; bool haveOrder = false;
+    auto structureOrder = [&] {     // (once atomsPreFuture is joined, before any sample's thread)
+      if (!hostPar || !many || out == "/dev/null" || structural) return;
+      if (cifPath(out)) { if (cifTpl.ok) { knownOrder = cifTpl.order; haveOrder = true; } }
+      else if (pdbTemplate().has) { knownOrder = pdbTemplate().order; haveOrder = true; }
+    };
+    auto sampleHost = [&contact, &knownOrder, &haveOrder, &cifTpl, many, n = t.n, dense](SampleDone* dp, ConfDeferred* slot,
+                          std::shared_future<std::string> contactText, const std::string* contactTextPtr,
+                          const std::vector<double>* maxContactPtr) {
+      const bool files = many && dp->path != "/dev/null";
+      const std::string* ctPtr = !files ? nullptr : contactTextPtr ? contactTextPtr : (contactText.valid() ? &contactText.get() : nullptr);
+      if (!(hostPar && files && slot)) {             // the chain as it was
+        if (slot) dp->ck = confidenceFinish(*slot);
+        dp->ss = dp->scoring.get();                    // AF3's clash and disorder terms, this sample's
+        dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
+        if (!many) return;
+        auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+        if (files)
+          writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
+                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
+                           ctPtr, maxContactPtr);
+        return;
+      }
+      confidenceWait(*slot);
+      // (a thread's start is ~70 us: below 256 tokens these three run where their results are asked for - the PAE's
+      // text in the file's thread, the two reductions in this one - and from 256 on threads of their own, now)
+      const auto ahead = n >= 256 ? std::launch::async : std::launch::deferred;
+      auto paeF = std::async(ahead, [slot, n] {
+        return matrixjson::renderParts(confidencePae(*slot), n, matrixjson::hostThreads((size_t)n * n, 65536));
+      });
+      // (the summary's chain scores and PAE minima: two n x n passes, 6 ms of 1,400 tokens' summary, from the head's
+      // planes where they landed)
+      auto chainsF = std::async(ahead, [slot, n] { return confidencesChainScores(confidenceChainTerm(*slot), n); });
+      auto paeMinF = std::async(ahead, [slot, n] { return confidencesPaeMin(confidencePae(*slot), n); });
+      confidenceFinishPlddt(*slot, dp->ck);
+      auto confFile = [dp, n, dense, &contact, ctPtr, &paeF](const std::vector<size_t>& order) {
+        writeConfidencesFile(dp->path, order, n, dense, dp->ck.plddt, contact, ctPtr, [&paeF] { return paeF.get(); });
+      };
+      std::future<void> fileF;
+      if (haveOrder) fileF = std::async(std::launch::async, [&confFile, &knownOrder] { confFile(knownOrder); });
+      const bool templated = haveOrder && cifTpl.ok && cifPath(dp->path) && cifTpl.withB == (dp->ck.plddt.data() != nullptr);
+      auto structF = std::async(std::launch::async, [dp, templated, &cifTpl]() -> std::vector<size_t> {
+        if (!templated) return writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+        writeCifTemplated(dp->path, cifTpl, writtenCoordinates(dp->xk), dp->ck.plddt.data());
+        static const bool verify = getenv("AF3_CIF_VERIFY") && atoi(getenv("AF3_CIF_VERIFY"));
+        if (verify) {
+          auto slurp = [](const std::string& p) { std::string s; if (FILE* f = fopen(p.c_str(), "rb")) { char b[65536]; size_t g; while ((g = fread(b, 1, sizeof b, f)) > 0) s.append(b, g); fclose(f); } return s; };
+          const std::string mine = slurp(dp->path);
+          if (writeStructure(dp->path, dp->xk, dp->ck.plddt.data()) != cifTpl.order || mine != slurp(dp->path)) {
+            fprintf(stderr, "%s: the templated mmCIF is not writeCif's\n", dp->path.c_str()); lfExit(1);
+          }
+        }
+        return cifTpl.order;
+      });
+      confidenceFinishPairs(*slot, dp->ck);
+      std::vector<size_t> written;
+      if (!haveOrder) { written = structF.get(); confFile(written); }
+      const ptm::Chains chainScores = chainsF.get();
+      const std::vector<double> paeMin = paeMinF.get();
+      dp->ss = dp->scoring.get();                      // AF3's clash and disorder terms, this sample's
+      dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
+      writeConfidencesSummary(dp->path, haveOrder ? knownOrder : written, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm,
+                              contact, dp->ck.ptm, dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
+                              maxContactPtr, &chainScores, &paeMin);
+      if (fileF.valid()) fileF.get();
+      if (haveOrder && structF.get() != knownOrder) {
+        fprintf(stderr, "%s: the structure's record order is not the one its confidences were written in\n", dp->path.c_str()); lfExit(1);
+      }
+    };
     const bool shortHereAll = shortPair((size_t)t.n * t.n, t.C);
     const bool fastLaunchFirst = confFastOn && confDeferOn && !structural && shardedConf.empty() && !shortHereAll &&
                                  !(M.flag("trunk.dialect.chaiConfidence")) && cn > 0;
@@ -1199,10 +1313,12 @@ static int foldMain(int argc, char** argv) {
       std::vector<std::unique_ptr<SampleDone>> samplesFast(cn);
       const std::string* contactTextPtr = nullptr;
       const std::vector<double>* maxContactPtr = nullptr;
+      // Runs on its own thread beside head 0's GPU launch: must never touch scratch<>() or STREAM.
       auto startAllScoring = [&] {
         if (atomsPreFuture.valid()) atomsPreFuture.get();
         const FoldAtoms& fa = foldAtoms();
         pdbTemplate();
+        structureOrder();
         if (contactAsyncStarted) contact = contactFuture.get().contact;
         if (!contactAsyncStarted && contactOnce && many && !contact.empty() && !contactText.valid())
           contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
@@ -1216,10 +1332,10 @@ static int foldMain(int argc, char** argv) {
             d->path = out == "/dev/null" ? out : stem + tag + ext;
           }
           SampleDone* dp = d.get();
-          dp->scoring = std::async(std::launch::async, [dp, &xs, atoms3, &fa, cn] {
-            dp->xk.assign(xs.begin() + (size_t)dp->k * atoms3, xs.begin() + (size_t)(dp->k + 1) * atoms3);
-            return scoresfast::structureScoresFast(dp->xk, fa, (int)cn);
-          });
+          // (the positions copied here, not in the scoring's thread: the sample's structure is written from them without
+          // waiting for its scores)
+          dp->xk.assign(xs.begin() + (size_t)dp->k * atoms3, xs.begin() + (size_t)(dp->k + 1) * atoms3);
+          dp->scoring = std::async(std::launch::async, [dp, &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); });
           samplesFast[j] = std::move(d);
         }
       };
@@ -1227,21 +1343,14 @@ static int foldMain(int argc, char** argv) {
         SampleDone* dp = samplesFast[k].get();
         done.push_back(std::move(samplesFast[k]));
         ConfDeferred* slot = &confSlots[k];
-        hostWork.push_back(std::async(std::launch::async, [dp, slot, many, n = t.n, dense, &contact, contactText, contactTextPtr, maxContactPtr] {
-          dp->ck = confidenceFinish(*slot);
-          dp->ss = dp->scoring.get();
-          dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
-          if (!many) return;
-          auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-          if (dp->path != "/dev/null") {
-            const std::string* ctPtr = contactTextPtr ? contactTextPtr : (contactText.valid() ? &contactText.get() : nullptr);
-            writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                             dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                             ctPtr, maxContactPtr);
-          }
+        hostWork.push_back(std::async(std::launch::async, [dp, slot, sampleHost, contactText, contactTextPtr, maxContactPtr] {
+          sampleHost(dp, slot, contactText, contactTextPtr, maxContactPtr);
         }));
       };
       auto confStart = clock();
+      // (the scoring started on its own thread while the first head is launched, not after it: at 200 tokens the five
+      // heads take 6 ms and a sample's surface scan 5, so the last sample's scores were what the fold waited for)
+      auto scoringStarted = std::async(std::launch::async, startAllScoring);
       for (int k = 0; k < (int)cn; ++k) {
         const float* xkSrc = xs.data() + (size_t)k * atoms3;
         float* beta = pinBeta + (size_t)k * nD * 3;
@@ -1261,7 +1370,7 @@ static int foldMain(int argc, char** argv) {
         confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, consumeHere, {}, /*needPde=*/false);
         CONF_DEFER = nullptr;
         releaseConcatCopies(); memReport("confidence");
-        if (k == 0) startAllScoring();
+        if (k == 0) scoringStarted.get();
         finishSampleHost(k);
       }
       CK(cudaEventSynchronize(confSlots[cn - 1].ev));
@@ -1270,6 +1379,7 @@ static int foldMain(int argc, char** argv) {
     if (atomsPreFuture.valid()) atomsPreFuture.get();
     const FoldAtoms& fa = foldAtoms();                     // (built here, before any thread reads it)
     pdbTemplate();
+    structureOrder();
     if (contactAsyncStarted) contact = contactFuture.get().contact;
     if (!contactAsyncStarted && contactOnce && many && !contact.empty() && !contactText.valid())
       contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
@@ -1291,18 +1401,8 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, n = t.n, dense, &contact, contactText, contactTextPtr, maxContactPtr] {
-        if (slot) dp->ck = confidenceFinish(*slot);
-        dp->ss = dp->scoring.get();                    // AF3's clash and disorder terms, this sample's
-        dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
-        if (!many) return;
-        auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-        if (dp->path != "/dev/null") {
-          const std::string* ctPtr = contactTextPtr ? contactTextPtr : (contactText.valid() ? &contactText.get() : nullptr);
-          writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                           ctPtr, maxContactPtr);
-        }
+      hostWork.push_back(std::async(std::launch::async, [dp, slot, sampleHost, contactText, contactTextPtr, maxContactPtr] {
+        sampleHost(dp, slot, contactText, contactTextPtr, maxContactPtr);
       }));
     };
     ConfDeferred* lastDeferSlot = nullptr;
@@ -1432,6 +1532,7 @@ static int foldMain(int argc, char** argv) {
               "FP32 accumulators, as every fold after it will\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
       fl90::PV_HACC_OFF = true; ++pvRedone;
     }
+    bool bestHere = false;
     if (!pvOverflow)
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
@@ -1445,8 +1546,14 @@ static int foldMain(int argc, char** argv) {
       if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
       if (dp->score > bestScore || x.empty()) {
         bestScore = dp->score; best = dp->sk; bestSeed = dp->sd; conf = std::move(dp->ck); x = std::move(dp->xk); bestSS = dp->ss;
-        bestContact = contact;           // (its own trunk's: one a seed)
+        bestHere = true;
       }
+    }
+    // (the best's contact map is its own trunk's, one a seed: taken once the group is ranked, not copied - n x n floats -
+    // at every new best. Nothing reads this group's after its host work is joined; its text's render is waited for)
+    if (bestHere) {
+      if (contactText.valid()) contactText.wait();
+      bestContact = std::move(contact);
     }
     }
     for (auto& name : pending) {

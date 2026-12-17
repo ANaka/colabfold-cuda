@@ -126,7 +126,8 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     // (608, 800, 1024, 1408) keep the first, which was the fastest of 8 there. AF3_TC8_LT_TILE=0: the first, as before
     static const int tile8Env = getenv("AF3_TC8_LT_TILE") ? atoi(getenv("AF3_TC8_LT_TILE")) : -1;
     // (only the measured call: AF3's full-plane contraction - 128 channels, square planes np apart, nothing sharded or wide)
-    const bool contr8 = batch == 128 && m == n && n == k && lda == m && ldb == m && ldc == m && sA == (long long)m * m &&
+    // (rows np apart with np >= m: trianglePlaneSize's aligned planes, the same contraction)
+    const bool contr8 = batch == 128 && m == n && n == k && lda >= m && ldb == lda && ldc == lda && sA == (long long)lda * lda &&
                         sB == sA && sC == sA && ct == CUDA_R_16BF;
     const int wantTile = (diffLtOn() && batch == 1 && ct == CUDA_R_16F && m == 768 && n > 1536 && (k == 768 || k == 1536))
                              ? (k == 768 ? 456 : 20)
@@ -208,21 +209,25 @@ inline bool diffLtF16NN(const half* x, const half* w, half* out, int rows, int N
 // cublasGemmStridedBatchedEx's default 72.7-75 against 80.9 us at 528 x 128 channels on a GH200, 45 against 52 at 416, 101-110
 // against 136 at 640. Chosen by the heuristic, never by timing, so a shape's algorithm (and its bits) is the same every run;
 // a plan a shape (no address in the key). AF3_TC16_LT=0: the default)
-inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p) {
+// (m: the GEMM's size where it is smaller than the plane's row stride np - trianglePlaneSize's aligned rows; 0: np)
+inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p,
+                           int m = 0) {
   static const bool on = !(getenv("AF3_TC16_LT") && !atoi(getenv("AF3_TC16_LT"))) && hopperKernels();
+  const int ld = np;
+  if (m > 0) np = m;
   if (!on || np <= 272 || (double)np * np * np >= 1e10) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
-  static LF_TLS std::map<std::tuple<int, size_t, int>, Plan> plans;
+  static LF_TLS std::map<std::tuple<int, int, size_t, int>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-  auto it = plans.find({np, cs, C});
+  auto it = plans.find({np, ld, cs, C});
   if (it == plans.end()) {
     Plan pl{};
     CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
-    CB(cublasLtMatrixLayoutCreate(&pl.l, CUDA_R_16BF, np, np, np));
+    CB(cublasLtMatrixLayoutCreate(&pl.l, CUDA_R_16BF, np, np, ld));
     int batch = C; long long stride = (long long)cs;
     CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
     CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
@@ -256,7 +261,7 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
         if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
             splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
       }
-    it = plans.emplace(std::make_tuple(np, cs, C), pl).first;
+    it = plans.emplace(std::make_tuple(np, ld, cs, C), pl).first;
   }
   if (!it->second.ok) return false;
   const Plan& pl = it->second;
@@ -266,14 +271,20 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
 }
 // (L: the tokens where the planes' rows from L up are padding the caller never reads the product of - tc8::contract; 0: unknown)
 // half: a and b hold f16, not bf16 (tin90::run16 said it wrote them so) - only tc16's ring reads those; anything else exits.
+// (m > 0, bf16 only: an m x m x m contraction on planes whose rows are np apart - trianglePlaneSize's aligned rows)
 inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0,
-                         bool half = false) {
+                         bool half = false, int m = 0) {
   if (!fp8) {
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
-    if (tc16::contract(np, np, cs, C, alpha, x, y, p, half)) return;    // (opus: Hopper, np <= 272 - tc8_90.cuh's tc16)
+    if (m <= 0 && tc16::contract(np, np, cs, C, alpha, x, y, p, half)) return;    // (opus: Hopper, np <= 272 - tc8_90.cuh's tc16)
     if (half) { fprintf(stderr, "triContractTN: f16 planes and no tc16 ring to read them\n"); lfExit(1); }
-    if (bf16ContractLt(np, cs, C, alpha, x, y, p)) return;
-    bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, (const __nv_bfloat16*)b, np, cs, (const __nv_bfloat16*)a, np, cs, p, np, cs, C);
+    if (bf16ContractLt(np, cs, C, alpha, x, y, p, m)) return;
+    const int mm = m > 0 ? m : np;
+    bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, mm, mm, mm, alpha, (const __nv_bfloat16*)b, np, cs, (const __nv_bfloat16*)a, np, cs, p, np, cs, C);
+    return;
+  }
+  if (m > 0) {     // (an m x m x m contraction on planes whose rows are np apart)
+    fp8GemmTN(m, m, m, alpha, b, np, (long long)cs, a, np, (long long)cs, p, np, (long long)cs, C);
     return;
   }
   if (tc8::contract(np, cs, C, alpha, a, b, p, L)) return;  // (opus: Hopper, np <= 288 - tc8_90.cuh)

@@ -1143,7 +1143,35 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
   releaseScratch({ "trib." });
   if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 8);
 }
+// (claude) the 16-bit Hopper planes' rows a multiple of 128 bytes: the contraction itself stays at (n + 15) / 16 * 16
+// (triangleContractM) and only its row stride widens - cuBLASLt's same tile reads 128-byte-aligned rows 3.5% faster
+// (GH200, 128 planes, sustained: m 1008 508 -> 490 us at ld 1024, m 1200 823 -> 794 at 1216, m 800 258 -> 252 at 832;
+// 1408 is aligned already). tin90 / tout90 see a wider padded plane (+1.3-1.6% rows of tin90). AF3_TRI16_LD=0: as before
+inline bool triangle16Ld() {
+  static const bool on = !(getenv("AF3_TRI16_LD") && !atoi(getenv("AF3_TRI16_LD")));
+  return on && hopperKernels() && !fp8TriHopper() && !fp8Tensor();
+}
+// ...and the 8-bit planes (e4m3 operands, a bf16 product): rows to a multiple of 128 elements where it was measured to pay -
+// only 1200 (1200 -> 1280). GH200, 128 planes, tile 29: m 1200 581 -> 541 us at 1280; the fold (ABBA 2 x 2, same bytes):
+// 1200 8b 7213.8 -> 7165.9 ms, while 800 -> 896 lost +6.2 ms (tin90 covers the wider plane: +12% rows there) and 608 -> 640
+// was flat. AF3_TRI8_LD=0: none; =g: every 8-bit plane from 512 tokens to a multiple of g elements
+inline int triangle8LdGran() {
+  static const int g = getenv("AF3_TRI8_LD") ? atoi(getenv("AF3_TRI8_LD")) : -1;
+  return g;
+}
+inline int trianglePlaneM(int n);
+inline int triangleContractM(int n) { return trianglePlaneM(n); }
 inline int trianglePlaneSize(int n) {
+  const int m = trianglePlaneM(n);
+  if (n >= 640 && triangle16Ld() && (m * 2) % 128) return (m + 63) / 64 * 64;
+  const int g = triangle8LdGran();
+  if (g != 0 && n >= 512 && hopperKernels() && fp8TriHopper()) {
+    if (g > 0) return (m + g - 1) / g * g;
+    if (m == 1200) return 1280;
+  }
+  return m;
+}
+inline int trianglePlaneM(int n) {
   int np8 = (n + 15) / 16 * 16;
   {
     static const bool lp32 = !(getenv("AF3_LP32") && !atoi(getenv("AF3_LP32")));
@@ -1321,8 +1349,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
             tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                        Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing)) {
-          if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true, n);
-          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true, n);
+          const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : 0;    // (the padded row stride: trianglePlaneSize)
+          if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true, n, false, mC);
+          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true, n, false, mC);
           tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                            W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                            Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8);
@@ -1396,8 +1425,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           static const bool inplEnv = !(getenv("AF3_TRI_INPLACE") && !atoi(getenv("AF3_TRI_INPLACE")));
           const bool inpl = inplEnv && !fuseTin && tc16::inPlaceOk(np8, np8);
           __nv_bfloat16* pb16 = inpl ? (outgoing ? a16 : b16) : scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
-          if (outgoing && !fuseTin) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false, 0, wroteHalf);
-          else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false, 0, wroteHalf);
+          const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : 0;    // (the padded row stride: trianglePlaneSize)
+          if (outgoing && !fuseTin) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false, 0, wroteHalf, mC);
+          else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false, 0, wroteHalf, mC);
           if (fuseTin) {
             tout90::FUSE_TIN16.a16 = a16; tout90::FUSE_TIN16.b16 = b16;
           }

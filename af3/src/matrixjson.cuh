@@ -1,8 +1,11 @@
 #pragma once
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <string>
+#include <thread>
 #include <vector>
 
 // The confidence files use fixed two-place decimals. Store the separator
@@ -22,11 +25,10 @@ struct Fields {
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("O3")))
 #endif
-inline void append(std::string& json, const std::vector<float>& values, int n) {
+inline void appendRows(std::string& json, const float* values, int n, int i0, int i1) {
   static const Fields fields;
   char buf[8192];
-  json += '[';
-  for (int i = 0; i < n; ++i) {
+  for (int i = i0; i < i1; ++i) {
     json += i ? ",\n  [" : "[";
     char* out = buf;
     for (int k = 0; k < n; ++k) {
@@ -49,6 +51,46 @@ inline void append(std::string& json, const std::vector<float>& values, int n) {
     json.append(buf, out - 2);
     json += ']';
   }
+}
+inline void append(std::string& json, const std::vector<float>& values, int n) {
+  json += '[';
+  appendRows(json, values.data(), n, 0, n);
   json += ']';
+}
+// append's text in pieces, to be written in order: the rows rendered by ranges on several threads (the last sample's
+// confidence file is on the fold's clock, and 1,400 tokens' PAE is ~2M numbers). Each row is rendered exactly as append
+// renders it, so the pieces together are the same bytes
+// (how many threads a host loop over `work` items is cut across: one a `grain`, at most 8 and half the machine's.
+// AF3_HOST_PAR=0: one)
+inline int hostThreads(size_t work, size_t grain) {
+  static const bool on = !(getenv("AF3_HOST_PAR") && !atoi(getenv("AF3_HOST_PAR")));
+  static const size_t cap = (size_t)std::max(1, std::min(8, (int)std::thread::hardware_concurrency() / 2));
+  return on ? (int)std::max<size_t>(1, std::min(cap, work / grain)) : 1;
+}
+// (fn(k, i0, i1) over [0, n) cut into `parts` ranges: range k on its own thread, range 0 on the caller; all joined)
+template <class Fn>
+inline void forRanges(int n, int parts, Fn&& fn) {
+  parts = std::max(1, std::min(parts, std::max(n, 1)));
+  std::vector<std::thread> th;
+  th.reserve(parts - 1);
+  for (int k = 1; k < parts; ++k) th.emplace_back([&fn, n, parts, k] { fn(k, (int)((long long)n * k / parts), (int)((long long)n * (k + 1) / parts)); });
+  fn(0, 0, (int)((long long)n / parts));
+  for (auto& t : th) t.join();
+}
+inline std::vector<std::string> renderParts(const float* values, int n, int parts) {
+  parts = std::max(1, std::min(parts, std::max(n, 1)));
+  std::vector<std::string> piece(parts);
+  auto rows = [&](int k) {
+    const int i0 = (int)((long long)n * k / parts), i1 = (int)((long long)n * (k + 1) / parts);
+    piece[k].reserve((size_t)(i1 - i0) * n * 7 + 16);
+    if (k == 0) piece[k] += '[';
+    appendRows(piece[k], values, n, i0, i1);
+    if (k == parts - 1) piece[k] += ']';
+  };
+  std::vector<std::thread> th;
+  for (int k = 1; k < parts; ++k) th.emplace_back(rows, k);
+  rows(0);
+  for (auto& t : th) t.join();
+  return piece;
 }
 }  // namespace matrixjson

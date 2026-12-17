@@ -219,6 +219,69 @@ inline void singleCondEmbeddingNorm(const float* in, float* out, size_t rows, in
   }
   layerNormSlow(in, out, rows, Cs, W("diffusion.singleCondEmbeddingNormScale"), Wopt("diffusion.singleCondEmbeddingNormOffset"));
 }
+// Bit-exact fusion of pairRowsF32K(bf16->f32) + pairFeaturesK(rel=139) + layerNormSlowK<0>(width=267):
+// reads bf16 trunkPair directly (1 warp/pair) and writes normalized f2n[rows, 267], eliminating trunkRows + f2 round-trips.
+__global__ void __launch_bounds__(256, 6)
+pairCondLnFusedK(const __nv_bfloat16* __restrict__ trunkPair16,
+                 const int* __restrict__ residueIndex, const int* __restrict__ tokenIndex,
+                 const int* __restrict__ asymId, const int* __restrict__ entityId, const int* __restrict__ symId,
+                 const float* __restrict__ scale, const float* __restrict__ offset,
+                 float* __restrict__ out, int n, int width, size_t p0, size_t rows) {
+  constexpr int Cz = 128, maxIdx = 32, maxChain = 2, posBins = 66;
+  const int lane = threadIdx.x & 31;
+  const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const size_t ij = p0 + row;
+  int c0 = 0, c1 = 0, c2 = 0, c3 = 0, se0 = 0;
+  if (lane == 0) {
+    int i = (int)(ij / n), j = (int)(ij - (size_t)i * n);
+    auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
+    bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
+    se0 = sameEntity ? 1 : 0;
+    c0 = sameChain ? clamp(residueIndex[i] - residueIndex[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1;
+    bool sameResidue = sameChain && residueIndex[i] == residueIndex[j];
+    c1 = posBins + (sameResidue ? clamp(tokenIndex[i] - tokenIndex[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1);
+    c2 = posBins * 2;
+    c3 = posBins * 2 + 1 + (sameEntity ? clamp(symId[i] - symId[j] + maxChain, 2 * maxChain) : 2 * maxChain + 1);
+  }
+  c0 = __shfl_sync(~0u, c0, 0); c1 = __shfl_sync(~0u, c1, 0);
+  c2 = __shfl_sync(~0u, c2, 0); c3 = __shfl_sync(~0u, c3, 0);
+  int se = __shfl_sync(~0u, se0, 0);
+  const __nv_bfloat16* src = trunkPair16 + ij * Cz;
+  float xv[4], s = 0.f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) { xv[k] = __bfloat162float(__ldg(src + lane + k * 32)); s += xv[k]; }
+#pragma unroll
+  for (int c = 128 + lane; c < width; c += 32) {
+    int kk = c - 128;
+    if (kk == c0 || kk == c1 || kk == c3 || (kk == c2 && se)) s += 1.f;
+  }
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  const float mean = s / width;
+  float v = 0.f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) { float d = xv[k] - mean; v += d * d; }
+#pragma unroll
+  for (int c = 128 + lane; c < width; c += 32) {
+    int kk = c - 128;
+    float x = (kk == c0 || kk == c1 || kk == c3 || (kk == c2 && se)) ? 1.f : 0.f;
+    float d = x - mean; v += d * d;
+  }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  const float inv = rsqrtf(v / width + 1e-5f);
+  float* y = out + row * width;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    int c = lane + k * 32;
+    y[c] = (xv[k] - mean) * inv * (scale ? __ldg(scale + c) : 1.f) + (offset ? __ldg(offset + c) : 0.f);
+  }
+#pragma unroll
+  for (int c = 128 + lane; c < width; c += 32) {
+    int kk = c - 128;
+    float x = (kk == c0 || kk == c1 || kk == c3 || (kk == c2 && se)) ? 1.f : 0.f;
+    y[c] = (x - mean) * inv * (scale ? __ldg(scale + c) : 1.f) + (offset ? __ldg(offset + c) : 0.f);
+  }
+}
 inline Conditioning diffusionConditioning(const float* trunkSingle, const float* trunkPair,
                                           const float* targetFeat, float noiseLevel, int n) {
   const std::string P = "diffusion.conditioning";
@@ -235,7 +298,6 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     int width = chai ? Czt + Cz : split ? 2 * Cz : relpe ? Czt + Cz : Czt + rel;
     // the pair features, normalised and projected in row chunks (whole, they were 9.3 GB at 2088)
     size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / std::max(width, rel + Czt)));
-    float* f2 = scratch<float>("dc.f2", per * width);
     float* f2n = scratch<float>("dc.f2n", per * width);
     const bool streamed = (bool)PAIR_CHUNK_SINK;
     DCACHE.pair = streamed ? nullptr : scratch<float>("dc.pair", pairs * Cz);
@@ -249,7 +311,10 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     if (DIFF_PAIR16 && !streamed) { fprintf(stderr, "the conditioning reads a bf16 trunk pair only streamed\n"); lfExit(1); }
     const bool rows16 = streamed && DIFF_PAIR16;
     const __nv_bfloat16* dev16 = rows16 && trunkPair ? reinterpret_cast<const __nv_bfloat16*>(trunkPair) : nullptr;
-    float* trunkRows = fromHost || rows16 ? scratch<float>("dc.trunkRows", per * Czt) : nullptr;
+    static const bool pairCondFused = !(getenv("AF3_PAIR_COND_FUSED") && !atoi(getenv("AF3_PAIR_COND_FUSED")));
+    const bool fusedCond = pairCondFused && rows16 && dev16 && !chai && !split && !relpe && Czt == 128 && rel == 139 && width == 267;
+    float* f2 = fusedCond ? nullptr : scratch<float>("dc.f2", per * width);
+    float* trunkRows = (!fusedCond && (fromHost || rows16)) ? scratch<float>("dc.trunkRows", per * Czt) : nullptr;
     __nv_bfloat16* stage16 = rows16 && fromHost ? scratch<__nv_bfloat16>("dc.trunkRows16", per * Czt) : nullptr;
     // (several GPUs on a sharded pair: this rank's rows only, sh::DLO..; streamed, off the bf16 slab's base)
     const size_t pBeg = sh::DLO >= 0 ? (size_t)sh::DLO * n : 0, pEnd = sh::DLO >= 0 ? pBeg + (size_t)sh::DROWS * n : pairs;
@@ -257,47 +322,55 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     const size_t hostBase = sh::DLO >= 0 ? pBeg : 0;   // (a sharded rank parks its own rows alone, from its first)
     for (size_t p0 = pBeg; p0 < pEnd; p0 += per) {
       size_t r = std::min(per, pEnd - p0);
-      if (rows16) {
-        const __nv_bfloat16* src = dev16 ? dev16 + p0 * Czt : stage16;
-        if (!dev16) CK(cudaMemcpyAsync(stage16, reinterpret_cast<const __nv_bfloat16*>(PARK_HOST) + (p0 - hostBase) * Czt, r * Czt * 2,
-                                       cudaMemcpyHostToDevice, STREAM));
-        pairRowsF32K<<<blocks(r * Czt), 256, 0, STREAM>>>(src, trunkRows, r * Czt);
-        trunkPair = trunkRows - p0 * Czt;
-      } else if (fromHost) {
-        CK(cudaMemcpyAsync(trunkRows, PARK_HOST + (p0 - hostBase) * Czt, r * Czt * 4, cudaMemcpyHostToDevice, STREAM));
-        trunkPair = trunkRows - p0 * Czt;
-      }
-      auto features = [&](float* outRows, int trunkWidth) {
-        pairFeaturesK<<<blocks(r * (trunkWidth + rel)), 256, 0, STREAM>>>(trunkPair, Idev("batch.features.residueIndex"),
-          Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), Idev("batch.features.entityId"),
-          Idev("batch.features.symId"), outRows, n, trunkWidth, 32, 2, p0, r);
-      };
-      if (chai) {
-        chaiStructurePairK<<<blocks(((Czt & 3) == 0 && (Cz & 3) == 0) ? (r * (width >> 2)) : (r * width)), 256, 0, STREAM>>>(trunkPair, Czt, Idev("batch.features.residueIndex"),
-          Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), denseRank("batch.features.entityId"),
-          denseRank("batch.features.symId"), W(P + ".structurePairWeights"), W(P + ".structurePairBias"),
-          M.has("batch.declaredBondMatrix") ? Fdev("batch.declaredBondMatrix") : nullptr, W(P + ".structureBondWeights"), f2, n, Cz, p0, r);
-        // ...and a job's pocket and contact constraints, through the structure half's restraint rows 149..162
-        ConstraintTable ct = chai1ConstraintTable("chai.structure", P + ".structurePairWeights", 149, Cz);
-        if (ct.table != nullptr)
-          addConstraintRowsK<<<blocks(r * Cz), 256, 0, STREAM>>>(f2, ct.index, ct.table, p0, r, width, Czt, Cz);
-      } else if (!split && !relpe) features(f2, Czt);
-      else {
-        float* relRows = scratch<float>("dc.rel", per * rel);
-        features(relRows, 0);                              // the one-hot alone
-        float* relProj = scratch<float>("dc.relProj", per * Cz);
-        linear<float, float>(relRows, relProj, r, rel, Cz, P + ".relpeProjection");
-        const float* first = trunkPair + p0 * Czt; int firstWidth = Czt;
-        if (split) {
-          float* tln = scratch<float>("dc.tln", per * Czt);
-          layerNormSlow(trunkPair + p0 * Czt, tln, r, Czt, W(P + ".zTrunkNormScale"), Wopt(P + ".zTrunkNormOffset"));
-          float* tproj = scratch<float>("dc.tproj", per * Cz);
-          linear<float, float>(tln, tproj, r, Czt, Cz, P + ".zTrunkProjection");
-          first = tproj; firstWidth = Cz;
+      if (fusedCond) {
+        pairCondLnFusedK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+          dev16, Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"),
+          Idev("batch.features.asymId"), Idev("batch.features.entityId"), Idev("batch.features.symId"),
+          W(P + ".pairCondInitialNormScale"), Wopt(P + ".pairCondInitialNormOffset"),
+          f2n, n, width, p0, r);
+      } else {
+        if (rows16) {
+          const __nv_bfloat16* src = dev16 ? dev16 + p0 * Czt : stage16;
+          if (!dev16) CK(cudaMemcpyAsync(stage16, reinterpret_cast<const __nv_bfloat16*>(PARK_HOST) + (p0 - hostBase) * Czt, r * Czt * 2,
+                                         cudaMemcpyHostToDevice, STREAM));
+          pairRowsF32K<<<blocks(r * Czt), 256, 0, STREAM>>>(src, trunkRows, r * Czt);
+          trunkPair = trunkRows - p0 * Czt;
+        } else if (fromHost) {
+          CK(cudaMemcpyAsync(trunkRows, PARK_HOST + (p0 - hostBase) * Czt, r * Czt * 4, cudaMemcpyHostToDevice, STREAM));
+          trunkPair = trunkRows - p0 * Czt;
         }
-        concatK<<<blocks(r * width), 256, 0, STREAM>>>(first, firstWidth, relProj, Cz, f2, (int)r);
+        auto features = [&](float* outRows, int trunkWidth) {
+          pairFeaturesK<<<blocks(r * (trunkWidth + rel)), 256, 0, STREAM>>>(trunkPair, Idev("batch.features.residueIndex"),
+            Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), Idev("batch.features.entityId"),
+            Idev("batch.features.symId"), outRows, n, trunkWidth, 32, 2, p0, r);
+        };
+        if (chai) {
+          chaiStructurePairK<<<blocks(((Czt & 3) == 0 && (Cz & 3) == 0) ? (r * (width >> 2)) : (r * width)), 256, 0, STREAM>>>(trunkPair, Czt, Idev("batch.features.residueIndex"),
+            Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), denseRank("batch.features.entityId"),
+            denseRank("batch.features.symId"), W(P + ".structurePairWeights"), W(P + ".structurePairBias"),
+            M.has("batch.declaredBondMatrix") ? Fdev("batch.declaredBondMatrix") : nullptr, W(P + ".structureBondWeights"), f2, n, Cz, p0, r);
+          // ...and a job's pocket and contact constraints, through the structure half's restraint rows 149..162
+          ConstraintTable ct = chai1ConstraintTable("chai.structure", P + ".structurePairWeights", 149, Cz);
+          if (ct.table != nullptr)
+            addConstraintRowsK<<<blocks(r * Cz), 256, 0, STREAM>>>(f2, ct.index, ct.table, p0, r, width, Czt, Cz);
+        } else if (!split && !relpe) features(f2, Czt);
+        else {
+          float* relRows = scratch<float>("dc.rel", per * rel);
+          features(relRows, 0);                              // the one-hot alone
+          float* relProj = scratch<float>("dc.relProj", per * Cz);
+          linear<float, float>(relRows, relProj, r, rel, Cz, P + ".relpeProjection");
+          const float* first = trunkPair + p0 * Czt; int firstWidth = Czt;
+          if (split) {
+            float* tln = scratch<float>("dc.tln", per * Czt);
+            layerNormSlow(trunkPair + p0 * Czt, tln, r, Czt, W(P + ".zTrunkNormScale"), Wopt(P + ".zTrunkNormOffset"));
+            float* tproj = scratch<float>("dc.tproj", per * Cz);
+            linear<float, float>(tln, tproj, r, Czt, Cz, P + ".zTrunkProjection");
+            first = tproj; firstWidth = Cz;
+          }
+          concatK<<<blocks(r * width), 256, 0, STREAM>>>(first, firstWidth, relProj, Cz, f2, (int)r);
+        }
+        layerNormSlow(f2, f2n, r, width, W(P + ".pairCondInitialNormScale"), Wopt(P + ".pairCondInitialNormOffset"));
       }
-      layerNormSlow(f2, f2n, r, width, W(P + ".pairCondInitialNormScale"), Wopt(P + ".pairCondInitialNormOffset"));
       linear<float, float>(f2n, streamed ? chunk : DCACHE.pair + p0 * Cz, r, width, Cz, P + ".pairCondInitialProjection");
       if (!streamed) continue;
       // (the transitions are row-wise, so a chunk's rows are final once they have run)
@@ -1531,6 +1604,77 @@ __global__ void __launch_bounds__(128) pairBiasSuperK(const half* __restrict__ p
       *reinterpret_cast<const uint4*>(Os + o * LDO + c);
   }
 }
+// Bit-exact all-6-superblocks-in-1-pass pair bias projection on Hopper (AF3_PAIR_BIAS_ALL6):
+// reads pn16 ONCE (6x fewer HBM reads) and keeps all 6 super blocks' weights (108 KiB) resident in SMEM across tiles.
+struct PairBiasW6 { const half* w[6]; };
+struct PairBiasOut24 { half* p[24]; };
+__global__ void __launch_bounds__(512, 1) pairBiasAll6K(const half* __restrict__ pn, PairBiasW6 W, PairBiasOut24 out,
+                                                        int heads, int n, int stride, int rowsB) {
+  constexpr int CZ = 128, O = 64, LDA = CZ + 8, LDW = O + 8, LDO = 64 + 8, KS = 8, NT = 8;
+  extern __shared__ __align__(16) unsigned char smem[];
+  half* WsAll = (half*)smem;
+  half* AsAll = WsAll + 6 * CZ * LDW;
+  half* OsAll = AsAll + 4 * 64 * LDA;
+  const int tid = threadIdx.x, wg = tid >> 7, ltid = tid & 127;
+  const int warp = ltid >> 5, lane = ltid & 31, g = lane >> 2, tig = lane & 3;
+  for (int sb = 0; sb < 6; ++sb) {
+    half* Ws = WsAll + sb * CZ * LDW;
+    const half* Wt = W.w[sb];
+    for (int t = tid; t < CZ * (O / 8); t += 512) {
+      int k = t / (O / 8), c = (t % (O / 8)) * 8;
+      cpAsync16(Ws + k * LDW + c, Wt + (size_t)k * O + c, true);
+    }
+  }
+  cpCommit(); cpWait<0>(); __syncthreads();
+  const int nJ = (stride + 63) / 64, total = nJ * rowsB;
+  half* As = AsAll + wg * 64 * LDA;
+  half* Os = OsAll + wg * 64 * LDO;
+  for (int tile = (int)blockIdx.x * 4 + wg; tile < total; tile += (int)gridDim.x * 4) {
+    const int ii = tile / nJ, j0 = (tile - ii * nJ) * 64;
+    for (int t = ltid; t < 64 * (CZ / 8); t += 128) {
+      int r = t / (CZ / 8), c = (t % (CZ / 8)) * 8, j = j0 + r;
+      cpAsync16(As + r * LDA + c, pn + ((size_t)ii * n + (j < n ? j : 0)) * CZ + c, j < n);
+    }
+    cpCommit(); cpWait<0>();
+    asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    uint32_t xa[KS][4];
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks)
+      ldsm4(xa[ks], As + (warp * 16 + (lane & 15)) * LDA + ks * 16 + (lane >> 4) * 8);
+    const int r0 = warp * 16 + g, r1 = r0 + 8;
+    const bool l0 = j0 + r0 < n, l1 = j0 + r1 < n;
+    for (int sb = 0; sb < 6; ++sb) {
+      const half* Ws = WsAll + sb * CZ * LDW;
+      float acc[NT][4] = {};
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) {
+#pragma unroll
+        for (int n2 = 0; n2 < O / 16; ++n2) {
+          uint32_t fb[4];
+          ldsm4t(fb, Ws + (ks * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LDW + n2 * 16 + (lane >> 4) * 8);
+          mma16816(acc[2 * n2], xa[ks], fb[0], fb[1]);
+          mma16816(acc[2 * n2 + 1], xa[ks], fb[2], fb[3]);
+        }
+      }
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) {
+        int o = nt * 8 + tig * 2;
+        Os[o * LDO + r0] = __float2half(l0 ? acc[nt][0] * LOG2E : 0.f); Os[(o + 1) * LDO + r0] = __float2half(l0 ? acc[nt][1] * LOG2E : 0.f);
+        Os[o * LDO + r1] = __float2half(l1 ? acc[nt][2] * LOG2E : 0.f); Os[(o + 1) * LDO + r1] = __float2half(l1 ? acc[nt][3] * LOG2E : 0.f);
+      }
+      asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+      for (int t = ltid; t < O * 8; t += 128) {
+        int o = t / 8, c = (t % 8) * 8, j = j0 + c;
+        int b = sb * 4 + (o / heads), h = o % heads;
+        half* dst = out.p[b];
+        if (j >= stride || !dst) continue;
+        *reinterpret_cast<uint4*>(dst + ((size_t)h * rowsB + ii) * stride + j) =
+          *reinterpret_cast<const uint4*>(Os + o * LDO + c);
+      }
+      asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    }
+  }
+}
 // layerNormSlowK into f16, no offset: the two-pass variance, the module's convention
 __global__ void __launch_bounds__(256, 8)
 layerNormSlowHalfK(const float* __restrict__ in, half* __restrict__ out, size_t rows, int C, const float* __restrict__ scale) {
@@ -1714,7 +1858,23 @@ inline void prepareTransformer(const float* pairCond, int n) {
         tc.biasHalf[b] = scratch<half>(b / perSuper < kept ? "dt.bh" + std::to_string(b) : "dt.bhL" + std::to_string(tc.oneBlock ? 0 : b % perSuper),
                                        (size_t)heads * std::max(rowsB, 1) * tc.stride);
       tc.n = n; tc.ready = true; tc.kept = kept;
-      for (int sb = 0; sb < kept; ++sb) refreshSuperBlockBias(sb, n);    // the kept super blocks' biases now
+      static const bool pairBiasAll6 = !(getenv("AF3_PAIR_BIAS_ALL6") && !atoi(getenv("AF3_PAIR_BIAS_ALL6")));
+      if (pairBiasAll6 && kept == 6 && tc.nblocks == 24 && perSuper == 4 && heads == 16 && Cz == 128 &&
+          tc.stride % 8 == 0 && rowsB > 0 && hopperKernels()) {
+        PairBiasW6 pw{}; PairBiasOut24 po{};
+        for (int sb = 0; sb < 6; ++sb) pw.w[sb] = Wh(T + ".superBlocks." + std::to_string(sb) + ".pairLogitsProjection");
+        for (int b = 0; b < 24; ++b) po.p[b] = tc.biasHalf[b];
+        constexpr int smemAll6 = (6 * 128 * 72 + 4 * 64 * 136 + 4 * 64 * 72) * 2;
+        static LF_TLS bool all6Attr = false;
+        if (!all6Attr) { smemAttr(pairBiasAll6K, smemAll6); all6Attr = true; }
+        static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+        const int nJ = (tc.stride + 63) / 64, total = nJ * rowsB;
+        const unsigned grid = (unsigned)std::min(sms, (total + 3) / 4);
+        pairBiasAll6K<<<grid, 512, smemAll6, STREAM>>>(tc.pn16, pw, po, heads, n, tc.stride, rowsB);
+        for (int b = 0; b < 24; ++b) addExtraBiasHalf(tc.biasHalf[b], heads, n, tc.stride);
+      } else {
+        for (int sb = 0; sb < kept; ++sb) refreshSuperBlockBias(sb, n);    // the kept super blocks' biases now
+      }
       if (!lazy) {
         static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") && atoi(getenv("AF3_PREP_STREAM_ALL"));
         if (streamAll && mg::WORLD == 1 && sh::DLO < 0) releaseScratchStream({ "dt.pn16" });
