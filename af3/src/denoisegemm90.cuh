@@ -1957,15 +1957,16 @@ inline bool perm32On() {
   static const bool on = !(getenv("AF3_PERM32") && !atoi(getenv("AF3_PERM32")));
   return on;
 }
-inline bool dgHaccOn(int M) {
+inline bool dgHaccOn(int M, int N = 0) {
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
   static const bool on = !(getenv("AF3_DG_HACC") && !atoi(getenv("AF3_DG_HACC")));
-  static const int minM = getenv("AF3_DG_HACC_MIN_M") ? atoi(getenv("AF3_DG_HACC_MIN_M")) : 2500;
+  static const bool shortQkv = !(getenv("AF3_DG_HACC_QKV_SHORT") && !atoi(getenv("AF3_DG_HACC_QKV_SHORT")));
+  const int minM = (shortQkv && N == 3072) ? 1000 : 2500;
   if (!on || !hopperKernels() || M < minM || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   fl90::PV_HACC_USED = true;
   return true;
 #else
-  (void)M;
+  (void)M; (void)N;
   return false;
 #endif
 }
@@ -2014,7 +2015,7 @@ inline void launchF16Tile256(const half* x, const half* wKMajor, half* out, int 
     static const int preW = getenv("AF3_PREW_N") ? atoi(getenv("AF3_PREW_N")) : 1;
     if constexpr (ST == 4) {
       if (preW == 1) {
-        if (dgHaccOn(M)) {
+        if (dgHaccOn(M, N)) {
           static LF_TLS bool a1H = false;
           if (!a1H) { CK(cudaFuncSetAttribute(f16Tile256ZeroYK<ST, KFIX, true, 1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a1H = true; }
           pdlLaunch(f16Tile256ZeroYK<ST, KFIX, true, 1, true>, grid, dim3(256), smem, p);
@@ -2669,7 +2670,7 @@ inline void launchF16Tile192_3Wg(const half* x, const half* wKMajorPerm32, half*
   constexpr int BM = 192, BN = 192, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
   static LF_TLS bool attr = false;
-  if (dgHaccOn(M)) {
+  if (dgHaccOn(M, N)) {
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16Tile192_3WgZeroYK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
     F16N256P p{};
@@ -2811,7 +2812,7 @@ inline void launchF16Tile192x256_3Wg(const half* x, const half* wKMajorPerm32, h
   constexpr int BM = 192, BN = 256, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
   static_assert(smem <= 232448, "f16Tile192x256_3WgZeroYK smem");
-  if (dgHaccOn(M)) {
+  if (dgHaccOn(M, N)) {
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16Tile192x256_3WgZeroYK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
     F16N256P p{};
@@ -3641,7 +3642,7 @@ template <int ST, int KFIX = 0>
 inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM = -1) {
   constexpr int BM = 128, BN = 192, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
-  if (dgHaccOn(M)) {
+  if (dgHaccOn(M, N)) {
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16Tile192ZeroYK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
     F16N256P p{};

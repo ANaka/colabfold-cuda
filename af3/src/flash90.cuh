@@ -89,18 +89,28 @@ inline bool use192sApprox() {
   static const bool on = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
   return on && lfmath::allowApprox() && !PV_HACC_OFF;
 }
-struct PvHaccPlan {
-  int mode = 0;        // 0=FP32 PV, 1=HACC+EF14, 2=HACC+EF16, 3=HACC+#192s (EF24, 16P[V/256 | 1/16])
-  bool use4x3 = false; // true iff 4x3 runs (requires mode>=1)
-  int vScaleK = 0;     // 0=unscaled, >0 => V written as 2^-vScaleK (4 plain/EF14/EF16, 8 for #192s liftK=4)
-  int liftK = 0;       // 0=unit P (ONES=1.0), 4=16P (ONES=1/16) -> outSc = 2^(vScaleK - liftK)
-  float vScale() const { return mode >= 1 && vScaleK > 0 ? ldexpf(1.f, -vScaleK) : 1.f; }
-  float outScale() const { return mode >= 1 && vScaleK > liftK ? ldexpf(1.f, vScaleK - liftK) : 1.f; }
-};
 inline int pvHaccVScaleK() {
   static const int kEnv = getenv("AF3_FL_PV_VSCALE_K") ? atoi(getenv("AF3_FL_PV_VSCALE_K")) : 4;
   return kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
 }
+// ChatGPT #195 (--approx only, AF3_FL_195=0 off): (16P)[V/256 | 1/256] with outScale=1.0 and threshold=+8.5 (vs +4.5).
+// Preserves exact k=4 0x04be folded exp2 (1.76192pp TV cap per #221 before PV, rescale, and reduction rounding) and skips most rescales without V-producer changes.
+inline bool use195Approx() {
+  static const bool on = !(getenv("AF3_FL_195") && !atoi(getenv("AF3_FL_195")));
+  return on && use192sApprox() && pvHaccVScaleK() == 4;
+}
+struct PvHaccPlan {
+  int mode = 0;        // 0=FP32 PV, 1=HACC+EF14, 2=HACC+EF16, 3=HACC+#192s/#195 (EF24)
+  bool use4x3 = false; // true iff 4x3 runs (requires mode>=1)
+  bool use195 = false; // true iff #195: (16P)[V/256 | 1/256], outScale=1.0, threshold=+8.5
+  int vScaleK = 0;     // 0=unscaled, >0 => V written as 2^-vScaleK (4 plain/EF14/EF16, 8 for #192s/#195 liftK=4)
+  int liftK = 0;       // 0=unit P (ONES=1.0), 4=16P (ONES=1/16, or 1/256 under use195)
+  float vScale() const { return mode >= 1 && vScaleK > 0 ? ldexpf(1.f, -vScaleK) : 1.f; }
+  float outScale() const {
+    const int onesK = use195 ? (liftK + 4) : liftK;
+    return mode >= 1 && vScaleK > onesK ? ldexpf(1.f, vScaleK - onesK) : 1.f;
+  }
+};
 inline bool long4x2Enabled() {
   static const bool on = !(getenv("AF3_LONG_4X2") && !atoi(getenv("AF3_LONG_4X2")));
   return on;
@@ -147,6 +157,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   }
   pl.liftK = (pl.mode == 3) ? 4 : 0;
   pl.vScaleK = pvHaccVScaleK() + pl.liftK;
+  pl.use195 = (pl.mode == 3) && use195Approx() && pl.vScaleK == 8;
   return pl;
 }
 // Exact CTA item count for Hopper 4x2 / 4x3 pair attention at n > 1400 (0 if ineligible, e.g. AF3_LONG_4X2=0).
@@ -170,9 +181,9 @@ inline int rowItems(int n, int rows, int heads, bool k8, bool q8) {
 inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
 }
-inline void checkPvHaccScale(float outSc, int n) {
+inline void checkPvHaccScale(float outSc, int n, bool use195 = false) {
   const int vsk = pvHaccVScaleK();
-  if (vsk > 0 && GATE_OUT.in && outSc == 1.f) {
+  if (vsk > 0 && GATE_OUT.in && outSc == 1.f && !use195) {
     fprintf(stderr, "flash90: PV_HACC ran on unscaled V while AF3_FL_PV_VSCALE_K=%d (n=%d)\n", vsk, n);
     lfExit(1);
   }
@@ -188,6 +199,7 @@ struct Params {
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale, outSc;
   bool noGate;               // (GATE_OUT: no gate tiles, O left ungated)
+  bool use195 = false;       // (ChatGPT #195: ONES=1/256, outSc=1.0, threshold=+8.5)
 };
 
 #define FL90_DEVI __device__ __forceinline__
@@ -545,7 +557,7 @@ FL90_DEVI uint32_t foldB192s(uint32_t x) {
 template <bool IS_FIRST, int N, bool ONE_FENCE = false>
 FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
                              __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
-                             uint32_t startBaseS, uint32_t startStepS) {
+                             uint32_t startBaseS, uint32_t startStepS, float thOff = 4.5f) {
   __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
   for (int nb = 1; nb < N / 8; ++nb) {
@@ -574,8 +586,8 @@ FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
       const float scY = (of.y == -INFINITY || emptyY || badY) ? 0.f : exp2f((nb.y - ob.y) * 262144.f);
       acc.scale(scX, scY);
     }
-    threshold = __halves2half2(emptyX ? __float2half_rn(-INFINITY) : __float2half_rd(nf.x + 4.5f),
-                               emptyY ? __float2half_rn(-INFINITY) : __float2half_rd(nf.y + 4.5f));
+    threshold = __halves2half2(emptyX ? __float2half_rn(-INFINITY) : __float2half_rd(nf.x + thOff),
+                               emptyY ? __float2half_rn(-INFINITY) : __float2half_rd(nf.y + thOff));
     peaks = both;
     bFold = newB;
   }
@@ -2328,7 +2340,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? 0x2c002c00u : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -2521,7 +2533,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           constexpr bool IS_FIRST = decltype(firstTag)::value;
           constexpr int N = decltype(widthTag)::value;
           if constexpr (EXP_FMA == 24 && PV_HACC) {
-            softmaxPV192s<IS_FIRST, N, true>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS);
+            softmaxPV192s<IS_FIRST, N, true>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
             return;
           }
           constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -2660,7 +2672,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24 && PV_HACC) {
-        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
+        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
         return;
       }
       constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -2763,7 +2775,7 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
     const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : ((s16EfEnv && approxOk) ? 0 : 2);
     useHacc = (p.n <= 1400 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
   }
-  if (useHacc >= 1) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n); }
+  if (useHacc >= 1) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n, p.use195); }
   else if (p.outSc != 1.f) { fprintf(stderr, "flash90: scaled V reached FP32 4x2 kernel (n=%d)\n", p.n); lfExit(1); }
   constexpr size_t SMEM = 215120;
   auto go = [&](auto rhTag, auto efTag, auto soloTag, auto haccTag) {
@@ -2828,7 +2840,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? 0x2c002c00u : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -3000,7 +3012,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24) {
-        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
+        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -3129,7 +3141,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 }
 template <int LAST>
 inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
-  checkPvHaccScale(p.outSc, p.n);
+  checkPvHaccScale(p.outSc, p.n, p.use195);
   constexpr size_t SMEM = 223296;
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
@@ -3178,7 +3190,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? 0x2c002c00u : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -3349,7 +3361,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24) {
-        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
+        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -3488,7 +3500,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 
 template <int LAST>
 inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode) {
-  checkPvHaccScale(p.outSc, p.n);
+  checkPvHaccScale(p.outSc, p.n, p.use195);
   constexpr size_t SMEM = 198656 + 6 * 8;
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
@@ -3534,7 +3546,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? 0x2c002c00u : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -3701,7 +3713,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
           constexpr bool IS_FIRST = decltype(firstTag)::value;
           constexpr int N = decltype(widthTag)::value;
           if constexpr (EXP_FMA == 24 && PV_HACC) {
-            softmaxPV192s<IS_FIRST, N>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS);
+            softmaxPV192s<IS_FIRST, N>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
             return;
           }
           constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -3832,7 +3844,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24 && PV_HACC) {
-        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
+        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
         return;
       }
       constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -3934,7 +3946,7 @@ inline void streamRows8_4x2(const Params& p, int sms, bool useRh, bool oddSolo =
     const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : ((s8EfEnv && approxOk) ? 0 : 2);
     useHacc = (p.n <= 1400 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
   }
-  if (useHacc >= 1) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n); }
+  if (useHacc >= 1) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n, p.use195); }
   else if (p.outSc != 1.f) { fprintf(stderr, "flash90: scaled V reached FP32 4x2 kernel (n=%d)\n", p.n); lfExit(1); }
   constexpr size_t SMEM = 198752;
   auto go = [&](auto rhTag, auto efTag, auto soloTag, auto haccTag) {
@@ -3999,7 +4011,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? 0x2c002c00u : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -4141,7 +4153,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24) {
-        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
+        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -4270,7 +4282,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
 }
 template <int LAST>
 inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
-  checkPvHaccScale(p.outSc, p.n);
+  checkPvHaccScale(p.outSc, p.n, p.use195);
   constexpr size_t SMEM = 223312;
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows8_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
@@ -4320,7 +4332,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? 0x2c002c00u : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -4463,7 +4475,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24) {
-        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
+        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -4602,7 +4614,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 
 template <int LAST>
 inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
-  checkPvHaccScale(p.outSc, p.n);
+  checkPvHaccScale(p.outSc, p.n, p.use195);
   constexpr size_t SMEM = 206848 + 8 * 8;
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
@@ -4648,7 +4660,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? 0x2c002c00u : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -5191,6 +5203,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               lfExit(1);
             }
             p.outSc = pl16.outScale();
+            p.use195 = pl16.use195;
             vsg.ok = true;
             // (claude, ChatGPT #154: 4 rows x 4 query tiles, quads then triples, NST=2 - auto for 961..1400 when qt1 % 4 != 1;
             // SXM 16b ABAB byte-exact: 1000 -38.4 ms (-0.67%), 1200 -56.1 ms (-0.66%), 1400 -3.3 ms (trunk -11.1 ms);
@@ -5318,6 +5331,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 lfExit(1);
               }
               p.outSc = pl8.outScale();
+              p.use195 = pl8.use195;
               vsg.ok = true;
               static const int fl4x4Env8 = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
               const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1 && !(pvHaccMode8 == 3 && qt1 == 22 && sms >= 132))))) &&
