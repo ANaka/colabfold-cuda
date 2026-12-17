@@ -118,6 +118,100 @@ checkpoint at layer 60 gives `98e96015e4e66c42`. Only the former matches the tab
 The script checks the Parquet file's SHA-256 independently. Before updating either pin, verify
 Biohub's mapping and rerun both the reference and annotation tests.
 
+### Profiling the complete SAE export
+
+Use the [pinned Atlas downloads](../plm/README.md#optional-atlas-annotations) and a populated tower
+cache. A baseline directory contains the earlier `cf-plm` binary and its `plm/annotate_sae.py`.
+
+```sh
+python plm/bench_sae.py --weights-dir=weights --sae=sae60 --fasta=chains.fa \
+  --annotations=atlas/uniref90_feature_table.parquet --top-k=3 --baseline=before --runs=5
+
+# Omit --annotations to time inference alone, including other backbones and SAE families
+python plm/bench_sae.py --weights-dir=weights --model=esmc-300m --layer=12 --fasta=chains.fa \
+  --sae=snapshots/ESMC-300M-sae-mlp-k64-codebook131072 --baseline=before --runs=5
+```
+
+The Atlas benchmark launches both commands, including CUDA startup, weight loading, embedding and feature
+exports, Python imports, table verification and TSV output. The benchmark writes temporary files
+on the current filesystem. Allow space for both sets of outputs. It warms each version once,
+alternates execution order and compares all seven files byte for byte outside the timer. Omit
+`--baseline` to time the current checkout alone.
+
+On an H100 NVL with CUDA 13.2, Python 3.12, NumPy 2.5.4 and PyArrow 26.0.1, all seven outputs
+matched across five timed pairs and one warmup pair per workload. The comparison used the 6B
+layer-60 Atlas SAE, default tower precision and cached weights. Both baseline programs came
+from `c2117863`. Times are in seconds, before → after. Each column reports its own median.
+
+| FASTA | Report | Inference | Annotation | Total | Speedup |
+|---|---|---:|---:|---:|---:|
+| 1 × 128 | Top 3 | 2.152 → 1.034 | 0.550 → 0.304 | 2.695 → 1.337 | 2.02× |
+| 12 mixed, 4096 residues | All | 2.456 → 1.354 | 2.988 → 0.616 | 5.437 → 1.975 | 2.75× |
+| 128 × 64 | Top 3 | 3.126 → 1.988 | 0.684 → 0.349 | 3.827 → 2.355 | 1.62× |
+| 16 × 1024 | Top 3 | 2.747 → 1.656 | 0.817 → 0.367 | 3.564 → 2.023 | 1.76× |
+| 16 × 1024 | All | 2.772 → 1.736 | 8.100 → 1.442 | 10.973 → 3.179 | 3.45× |
+
+The largest TSV was 394 MB. Storage, CPU, cache state and the number of active features all
+affect these times. The benchmark includes process exit and file close, without a disk flush.
+
+Separate inference-only runs on the 128-residue record took 0.893 → 0.819 s for the 300M
+layer-23 SAE and 0.936 → 0.813 s for the 600M layer-27 SAE with normalization. Both used
+16,384 features and k = 64. The 6B layer-60 shard from the all-layer 131,072-feature
+checkpoint took 2.774 → 1.381 s. All six files matched in each pair.
+
+To recreate the synthetic workloads, generate the files in this order with Python 3.12.
+
+```python
+import random
+
+rng = random.Random(100)
+cases = {
+    "one": [128],
+    "mixed": [61, 256, 512, 999, 80, 64, 17, 132, 200, 800, 411, 564],
+    "large": [1024] * 16,
+    "short": [64] * 128,
+}
+for name, sizes in cases.items():
+    with open(f"{name}.fa", "w") as out:
+        for i, n in enumerate(sizes):
+            seq = "".join(rng.choices("ACDEFGHIKLMNPQRSTVWY", k=n))
+            print(f">rec{i} description", seq, sep="\n", file=out)
+```
+
+For standalone SAE extraction from the int8 ESM-C bundles, the loader copies the matrices for
+blocks 0 through L−1 directly into their resident slots. The embedding and normalization tensors
+use the shared bundle decoder. Reserving the original resident allocation keeps the same memory
+budget for the tower's FP8 decision. The loader uses up to eight readers and 32 MiB of pinned
+host buffers. Other layouts use the normal loader.
+
+In a separate Nsight Systems trace of the mixed FASTA, the span from the first to the last
+tower weight transfer fell from 1,310 ms to 161 ms. Host-to-device traffic dropped from 6.36 GB
+to 4.77 GB and the 6.35 GB device-to-device copy disappeared. The span includes the gaps
+between transfers while the CPU reads weights. It is longer than the GPU's active copy time.
+
+On the 16 × 1024 run, Nsight Systems with `--cuda-memory-usage=true` measured 7.02 → 6.51 GB
+of peak live device allocations before the first embedding. Peak live allocations over the entire
+run stayed at 11.76 GB. These figures exclude driver overhead and idle pool capacity. Peak pinned
+host buffers increased from 16 to 32 MiB. The annotation process used 107 → 91 MiB of peak RSS.
+
+At state 0, after the FP8 decision, the main thread allocates the encoder and synchronizes its
+stream before handing the allocation to a worker. Two 4 MiB buffers let the worker read ahead
+while the GPU copies a chunk and a host callback fingerprints it. A completion event protects
+each buffer from reuse. The first projection waits for the upload and fingerprint before
+reading the bias. In the mixed trace the 168 MB encoder upload finished before the first
+embedding download. To check the allocation handoff, run the same `cf-plm` command under
+`compute-sanitizer --tool memcheck --track-stream-ordered-races all --error-exitcode 1`.
+
+With CUDA 13.2 on the H100, `initcheck` flagged reads of cuBLAS output in both the baseline
+and optimized builds. For a separate 300M layer-12 check, we filled each overwrite-only GEMM
+destination with NaNs and checked every element immediately after the call. All values were
+finite, `initcheck` was clean and the files matched the baseline with FP8 on and off.
+
+Annotation validates all 64 ranks, including any omitted from the report. It formats each used
+description once and keeps the remaining text in Arrow. When the first K ranks are positive,
+only those columns need conversion to Python numbers. Otherwise the writer scans later ranks
+to skip zeros, preserving the original order after scaling.
+
 ## ESM3 Small Open parity
 
 Build `cf-plm` and set `SNAPSHOT` to the local ESM3 Small Open snapshot containing `data/weights/` and `data/1utn.pdb`.

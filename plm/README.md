@@ -147,6 +147,10 @@ biological function for the input protein.
 Keep the JSON and sparse arrays together, plus the IDs and offsets for FASTA. Rerun older exports
 that lack the JSON. Feature IDs alone cannot identify the codebook.
 
+For many sequences, use one FASTA file so the tower and SAE load once. `--top-k` limits the
+TSV only. You can rerun annotation with another limit on the same sparse arrays. See
+[end-to-end timings](../dev/plm.md#profiling-the-complete-sae-export) for a comparison script.
+
 ## During folding
 
 Add `--save-plm-embeddings` to a single local Chai-1 or ESMFold2 job on one GPU with the tower enabled.
