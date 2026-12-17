@@ -2692,12 +2692,19 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     static const bool toutTin16On = !(getenv("AF3_TOUT_TIN16") && !atoi(getenv("AF3_TOUT_TIN16"))) &&
                                     !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
     const size_t pairs = (size_t)n * n;
+    const int np8Tri = trianglePlaneSize(n);
+    auto triWholeOk = [&]() {
+      return !shortPair(pairs, C) ||
+          (!TIGHT_STACK && !mg::splitting(pair) &&
+           lever("tri.whole", 5 * (size_t)np8Tri * np8Tri * C * 2,
+                 { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" }));
+    };
     if (toutTin16On && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
         !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
-        C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
-        !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
+        C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
+        !TIGHT_STACK && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && triWholeOk()) {
       const std::string inPre = pre + ".triangleMultiplicationIncoming";
-      const int np8 = trianglePlaneSize(n);
+      const int np8 = np8Tri;
       if ((np8 % 16) == 0 && lenW(inPre + ".projection") == (size_t)2 * C * C) {
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
         static const bool toutFold = !getenv("AF3_TOUT_FOLD") || atoi(getenv("AF3_TOUT_FOLD"));
@@ -2714,10 +2721,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     static const bool toutTin8On = !(getenv("AF3_TOUT_TIN8") && !atoi(getenv("AF3_TOUT_TIN8")));
     if (toutTin8On && hopperKernels() && PAIR16 && bf16Tensor() && fp8TriHopper() && !hasW("trunk.embedder.helicoContact") &&
         !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
-        C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
-        !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
+        C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
+        !TIGHT_STACK && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && triWholeOk()) {
       const std::string inPre = pre + ".triangleMultiplicationIncoming";
-      const int np8 = trianglePlaneSize(n);
+      const int np8 = np8Tri;
       if ((np8 % 16) == 0 && lenW(inPre + ".projection") == (size_t)2 * C * C) {
         tout90::FUSE_TIN8 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
                               MASK_ALL_ONES ? nullptr : mask, Wh(inPre + ".projection"), Wh(inPre + ".gate"),

@@ -227,8 +227,8 @@ inline void shortBias200(const Params& p, unsigned blocks) {
   }
   trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
-// OPUS ca76ec26: Byte-exact template-stack D=16 R=4 rows x TQ=2 query tiles (4D grouped K+V TMA, register Q/G, NST=4, QSLOTS=2, 198,752 B).
-template <int LAST>
+// OPUS ca76ec26 / 30143ced: Template-stack D=16 R=4 rows x TQ=2 query tiles (4D grouped K+V TMA, register Q/G, NST=4, QSLOTS=2, 198,752 B, EF14).
+template <int LAST, int EXP_FMA = 0>
 __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 16, NST = 4, QSLOTS = 2;
@@ -424,8 +424,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
         const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
         const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
         const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-        S[4 * kk + 0] = ex2h2(d0); S[4 * kk + 2] = ex2h2(d2);
-        S[4 * kk + 1] = ex2h2(d1); S[4 * kk + 3] = ex2h2(d3);
+        S[4 * kk + 0] = evalExpH2<EXP_FMA, kk, 0>(d0);
+        S[4 * kk + 2] = evalExpH2<EXP_FMA, kk, 2>(d2);
+        S[4 * kk + 1] = evalExpH2<EXP_FMA, kk, 1>(d1);
+        S[4 * kk + 3] = evalExpH2<EXP_FMA, kk, 3>(d3);
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         wgFence();
         const uint64_t vd = (3ull << 62) | (16ull << 32) | (start + (uint32_t)kk * (32u - (32u << 16)));
@@ -510,11 +512,17 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
 }
 template <int LAST>
 inline void streamRows16_D16_4x2(const Params& p, int sms) {
+  static const int d16Ef = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : 14;
   constexpr size_t SMEM = 198752;
-  auto kernel = streamRows16_D16_4x2K<LAST>;
-  static LF_TLS bool ready = false;
-  if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-  trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+  auto go = [&](auto efTag) {
+    auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
+    static LF_TLS bool ready = false;
+    if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+  };
+  if (d16Ef == 16)      go(std::integral_constant<int, 16>{});
+  else if (d16Ef == 14) go(std::integral_constant<int, 14>{});
+  else                  go(std::integral_constant<int, 0>{});
 }
 // At ten query tiles, keep the 110-block grid and its original
 // K/V staging. Trim the last product to 32 or 48 live columns (H100A 86af215).
@@ -1349,7 +1357,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       // - qt > 16 fallback: NST=4 streamed with ZERO_Y, PIPE, PEAKS, 4 tail widths, PDL
       // - qt <= 10 (n >= 128): resident bias BT=10 NST=4
       static const bool d16Opt = !(getenv("AF3_FL_D16_OPT") && !atoi(getenv("AF3_FL_D16_OPT")));
-      static const int d16_4x2 = getenv("AF3_FL_D16_4X2") ? atoi(getenv("AF3_FL_D16_4X2")) : 1; // 0=off, 1=qt==16, 2=qt>=16
+      static const int d16_4x2 = getenv("AF3_FL_D16_4X2") ? atoi(getenv("AF3_FL_D16_4X2")) : 2; // 0=off, 1=qt==16, 2=qt>=16
       static const bool d16Rb = !(getenv("AF3_FL_D16_RB") && !atoi(getenv("AF3_FL_D16_RB")));
       static const bool rb16 = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
       const int qt = (n + BK - 1) / BK;
