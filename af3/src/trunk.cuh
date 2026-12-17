@@ -1638,7 +1638,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   float* norm = scratch<float>("opm.norm", (size_t)n * n);
   const float one = 1.f, zero = 0.f;
   static const bool msaCseOn = !(getenv("AF3_MSA_CSE") && !atoi(getenv("AF3_MSA_CSE")));
-  const bool reuseNorm = msaCseOn && !sharded(t) && !shortPair((size_t)n * n, C);
+  const bool reuseNorm = msaCseOn && !sharded(t) && !shortPair((size_t)n * n, C) && !sharedFamily("opm.norm", (size_t)n * n * sizeof(float));
   if (!reuseNorm || t.opmNormPass != t.pass) {
     if (msaCseOn && ccMajor() >= 8) {
       CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n, n, S, &one, t.msaMask, CUDA_R_32F, n,
@@ -2340,7 +2340,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const bool chaiMask = M.flag("trunk.dialect.chaiMsaFeatures");
   const float* keyMask = chaiMask ? t.seqMask : scratch<float>("msaatt.keymask", n);
   static const bool msaCseOn = !(getenv("AF3_MSA_CSE") && !atoi(getenv("AF3_MSA_CSE")));
-  const bool reuseKm = msaCseOn && !chaiMask && !sharded(t) && !shortPair(pairs, C);
+  const bool reuseKm = msaCseOn && !chaiMask && !sharded(t) && !shortPair(pairs, C) && !sharedFamily("msaatt.keymask", (size_t)n * sizeof(float));
   if (!chaiMask && (!reuseKm || t.keyMaskPass != t.pass)) {
     keyMaskK<<<blocks((size_t)n * 32, 128), 128, 0, STREAM>>>(t.msaMask, const_cast<float*>(keyMask), S, n);
     if (reuseKm) t.keyMaskPass = t.pass;

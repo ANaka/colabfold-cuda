@@ -4230,3 +4230,23 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **16-bit (`H1+EF16`)**: `600 -1.9 ms`, `800 -5.4 ms`, `1000 -8.6 ms`, `1200 -9.0 ms`, `1400 -16.8 ms` diffusion (`tot -23.7 ms`)
   - **8-bit (`H1+EF16@600`, `EF14@800..1400`)**: `600 -7.1 ms`, `800 -11.2 ms`, `1000 -5.7 ms`, `1200 -10.6 ms`, `1400 -17.2 ms` diffusion
 - **Verification**: `L=600` 16-bit 30-structure seed-spread vs `main` PASS (`p=0.581..0.596`, median `7.810..7.853` vs `8.053 A`, `pLDDT -0.01 +- 0.06`), `AF3_TOK_HACC=0` 5/5 bit-exact vs X75, `af3/gate.py` 20/20 + 32/32 `0.0000 A`, `LF_E8_SAT=1 --no-fp8`=0.
+
+### Dropped Structure — X82 Hopper Cluster-DSMEM ZeroY GEMM + `gatedAddAdaLn` (`CL=4` 192×192 & `CL=2` 128×384)
+- **What was tried**: Built `f16ClZeroYAdaLnK<CL, NW, EX, ST, KFIX>` and `fp8ClZeroYAdaLnE8K<CL, NW, ST, KFIX>` (`NO_VSM` + coalesced 16/32-thr/row epilogue + `mapa.shared::cluster` reduction + early relaxed exit barrier + normal L2-cached `out` store + last-wave late `PDL_TRIGGER()` before Pass 2 + `cp.async.bulk.prefetch.L2.global` of `act` during idle final `ST` WGMMA chunks).
+- **Bound hit**: While kernel-only time beat non-PDL standalone `ZeroY + gatedAddAdaLn` by `-63.5 ms` at `L=1000` and `-124.5 ms` at `L=2048`, full `cf-af3` warm `--serve` ABBA regressed `+6.7 ms` at `L=1000` and `+81.8 ms` at `L=2048` across all `PDL` (`0..3`), `PREF` (`0..3`), and `L2` policy (`0..2`) sweeps. Root cause: `gatedAddAdaLnW32K` uses `0 B` SMEM and acts as a zero-SMEM PDL bridge that co-resides on SMs with *both* `OUT`/`DOWN` tails and `UP`/`QKV` prologues, whereas a `196 KB`-SMEM cluster kernel cannot co-reside with `196 KB` `UP`/`QKV` and re-reads `act` in Pass 2. Dropped; next cluster fusion should fuse `upSwiglu + DOWN` (two `196 KB` kernels that cannot co-reside under PDL anyway), eliminating `gated [M, 1536]` while preserving `gatedAddAdaLnW32K` as the zero-SMEM PDL bridge.
+
+### Commit X83 — 3-WG ZeroY `upSwiglu` at `L=200/400`, 16-bit `4x3` V/16 at `L=800/1000`, and `opm.norm` slot-sharing guard
+- **Changes**:
+  - `af3/src/upswiglu90.cuh`: lowered `ctWaveOk` minimum wave fill from `85%` to `75%` (`AF3_UPSW_CT16_MIN` / `AF3_UPSW_CT8_MIN`), unlocking 1-wave 3-WG `upSwigluF16ZeroYK<768>` at `L=200` (`96/114 = 84.2%`) and 3-WG ping-pong+PDL `upSwigluF16ZeroYPersistK<768>` at `L=400` (`176/228 = 77.2%`, escaping the non-PDL 1-WG `upSwigluF16Pers1K` fallback), plus 8-bit `ZeroY` at `200`/`400`.
+  - `af3/src/flash90.cuh`: lowered 16-bit `streamRows16_4x3K` V/16 threshold from `qt1 >= 17` to `qt1 >= 13` (`AF3_FL_4X3_MIN_QT=13`), extending `4x3` `PEAK_SHIFT=0` to `L=800` and `L=1000`.
+  - `af3/src/trunk.cuh`: guarded `reuseNorm` and `reuseKm` with `!sharedFamily(...)` so `"opm.norm"` (`>= 32 MiB` at `n >= 2897`) and `"msaatt.keymask"` never reuse a shared scratch slot that intermediate stages can overwrite.
+- **Warm `--serve` ABBA (`11p 5s`, idle CPU)**:
+  - `L=200`: 16b `578.6 -> 566.6 ms` (`-12.0 ms`, `-2.1%`), 8b `488.9 -> 480.1 ms` (`-8.8 ms`, `-1.8%`)
+  - `L=400`: 16b `1610.8 -> 1597.1 ms` (`-13.7 ms`), 8b `1348.2 -> 1337.5 ms` (`-10.7 ms`)
+  - `L=800`: 16b `5591.4 -> 5579.9 ms` (`-11.5 ms`, trunk `-14.7 ms`)
+  - `L=1000`: 16b `8839.2 -> 8808.7 ms` (`-30.5 ms`, trunk `-37.3 ms`)
+- **7-Length (`200..1400`) + `261` Sweep vs `main` (`1063c963`, warm `--serve`, `11p 5s`)**:
+  - **261**: `654.3 ms` (`2.04x` 8-bit) | `786.1 ms` (`1.70x` 16-bit)
+  - **7-len 16-bit**: `576.9 / 1611.3 / 3189.3 / 5587.3 / 8780.5 / 13192.4 / 18412.4 ms` -> **`1.670x`** geomean (up from `1.659x`)
+  - **7-len 8-bit**: `481.3 / 1329.3 / 2674.2 / 4620.7 / 7196.1 / 11062.2 / 15297.0 ms` -> **`2.011x`** geomean
+- **Verification**: `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`) PASS, `LF_E8_SAT=1 --no-fp8` = `0` 8-bit sites & `0` `pv-redo` at `200/400/800/1000`.

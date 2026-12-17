@@ -57,7 +57,8 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     if (s16_4x2Env == 0) return pl;
     static const char* s16EfEnv = getenv("AF3_FL_S16_EF");
     const int mode4x3 = pvHaccEnv ? atoi(pvHaccEnv) : (s16EfEnv ? 0 : 2);
-    const bool want4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= 17 && (n <= 1400 || long4x3On));
+    static const int fl4x3MinQt = getenv("AF3_FL_4X3_MIN_QT") ? atoi(getenv("AF3_FL_4X3_MIN_QT")) : 13;
+    const bool want4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= fl4x3MinQt && (n <= 1400 || long4x3On));
     if (want4x3 && (mode4x3 == 1 || mode4x3 == 2)) {
       pl.mode = (fl4x3Env > 0) ? fl4x3Env : mode4x3;
       pl.use4x3 = true;
@@ -784,17 +785,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const bool slice8 = canSlice && GATE_OUT.k8 && GATE_OUT.q8;
   const bool slice16 = canSlice && !GATE_OUT.k8;
   bool will4x3Rh = false;
-  if ((slice8 || slice16) && n >= 961 && n <= 1400 && !PV_HACC_OFF && !PV_HACC_HOLD) {
+  if ((slice8 || slice16) && n >= 769 && n <= 1400 && !PV_HACC_OFF && !PV_HACC_HOLD) {
     static const int fl4x3EnvA = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
     static const char* pvHaccEnvA = getenv("AF3_FL_PV_HACC");
     if (slice16) {
       static const bool s16_4x2A = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
       static const char* s16EfA = getenv("AF3_FL_S16_EF");
       static const int s16RhA = getenv("AF3_FL_S16_RH") ? atoi(getenv("AF3_FL_S16_RH")) : -1;
+      static const int fl4x3MinQtA = getenv("AF3_FL_4X3_MIN_QT") ? atoi(getenv("AF3_FL_4X3_MIN_QT")) : 13;
       const int m16 = pvHaccEnvA ? atoi(pvHaccEnvA) : (s16EfA ? 0 : 2);
-      const bool u4x3 = s16_4x2A && fl4x3EnvA != 0 && (fl4x3EnvA > 0 || n >= 1025) && (m16 == 1 || m16 == 2);
+      const bool u4x3 = s16_4x2A && fl4x3EnvA != 0 && (fl4x3EnvA > 0 || ((n + BQ - 1) / BQ) >= fl4x3MinQtA) && (m16 == 1 || m16 == 2);
       will4x3Rh = u4x3 && (s16RhA > 0 || (s16RhA < 0 && (sms >= 132 || n <= 1280)));
-    } else {
+    } else if (n >= 961) {
       static const bool s8_4x2A = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
       static const char* s8EfA = getenv("AF3_FL_S8_EF");
       static const int s8RhA = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;

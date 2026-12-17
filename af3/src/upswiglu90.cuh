@@ -2297,19 +2297,21 @@ UPSW_IMPL void runF16_3(const half* x, const half* w, half* out, int T, int K, i
 #endif
 
 #if !defined(LF_UPSWIGLU90_TU)
-inline bool ctWaveOk(int T, int Hd) {
+inline bool ctWaveOk(int T, int Hd, int minPct = 85) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int mt = (T + 191) / 192, nt = Hd / 96, ct = mt * nt;
   const int waves = (ct + sms - 1) / sms;
-  return ct * 100 >= sms * waves * 85;
+  return ct * 100 >= sms * waves * minPct;
 }
 inline bool useCtF16(int T, int K, int Hd) {
   static const bool on = hopperKernels() && !(getenv("AF3_UPSW_CT16") && !atoi(getenv("AF3_UPSW_CT16")));
-  return on && T >= 960 && K >= 64 && (K & 63) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd);
+  static const int minPct = getenv("AF3_UPSW_CT16_MIN") ? atoi(getenv("AF3_UPSW_CT16_MIN")) : 75;
+  return on && T >= 960 && K >= 64 && (K & 63) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd, minPct);
 }
 inline bool useCtE8(int T, int K, int Hd) {
   static const bool on = fp8TriHopper() && !(getenv("AF3_UPSW_CT8") && !atoi(getenv("AF3_UPSW_CT8")));
-  return on && T >= 960 && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd);
+  static const int minPct = getenv("AF3_UPSW_CT8_MIN") ? atoi(getenv("AF3_UPSW_CT8_MIN")) : 75;
+  return on && T >= 960 && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd, minPct);
 }
 #endif
 inline bool ctF16ZyOn() {
