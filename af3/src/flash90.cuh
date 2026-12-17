@@ -200,10 +200,67 @@ struct Params {
   int n, heads, rows, items; float scale, outSc;
   bool noGate;               // (GATE_OUT: no gate tiles, O left ungated)
   bool use195 = false;       // (ChatGPT #195: ONES=1/256, outSc=1.0, threshold=+8.5)
+  // (ChatGPT #225c/e / Gemini #225d: byte-exact round-major tail balancing for mixed-size 4x3/4x4 items; tailP=INT_MAX disables)
+  int tailP = 0x7fffffff;
+  int tailE = 0, tailHA = 0, tailHB = 0, tailTotS = 0;
 };
+
+inline void fillTailBal(Params& p, int sms, int w, int qtp, int nFull) {
+  p.tailP = 0x7fffffff;
+  static const bool on = !(getenv("AF3_FL_TAIL_BAL") && !atoi(getenv("AF3_FL_TAIL_BAL")));
+  const int nShort = qtp - nFull;
+  const int G = std::min(p.items, sms);
+  if (!on || nFull <= 0 || nShort <= 0 || G <= 1 || p.items <= G || (p.items % qtp) != 0) return;
+  auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
+  const bool rot0Ok = (gcdInt(G, qtp) == 1);
+  const bool rot1Ok = (!rot0Ok && gcdInt(G + 1, qtp) == 1 && (G % qtp) == 0);
+  if (!rot0Ok && !rot1Ok) return;
+  const int T = p.items, K = T / G, E = T % G;
+  if (E == 0) return;
+  const int Q = (T / qtp) * (w * qtp + nFull);
+  const int W = Q / G, R = Q % G;
+  const int Hmin = W - w * (K + 1) + (R >= E ? 1 : 0);
+  const int Smin = (w + 1) * K - W - (R > E ? 1 : 0);
+  if (Hmin < 0 || Smin < 0) return;
+  const int cycles = std::min(Hmin / nFull, Smin / nShort);
+  const int P = qtp * cycles;
+  const int J = K - P;
+  const int U = W - (w * qtp + nFull) * cycles;
+  const int HA = (U - w * (J + 1)) * E + std::min(E, R);
+  const int HB = (U - w * J) * (G - E) + std::max(0, R - E);
+  const int totS = T - P * G - HA - HB;
+  if (HA < 0 || HB < 0 || totS < 0) return;
+  // Check that old schedule actually exceeds optimal max Q-tiles (W + (R > 0)) before activating
+  const int optQ = W + (R > 0 ? 1 : 0);
+  const int k0 = (K / qtp) * qtp;
+  const int baseQ = (k0 / qtp) * (w * qtp + nFull);
+  int oldMax = 0;
+  for (int c = 0; c < G; ++c) {
+    int qSum = baseQ;
+    for (int k = k0; k <= K; ++k) {
+      const int b = rot0Ok ? c : ((c + k) % G);
+      const int it = b + k * G;
+      if (it >= T) break;
+      qSum += ((it % qtp) < nFull) ? (w + 1) : w;
+    }
+    if (qSum > oldMax) oldMax = qSum;
+  }
+  if (oldMax <= optQ) return;
+  p.tailP = P; p.tailE = E; p.tailHA = HA; p.tailHB = HB; p.tailTotS = totS;
+}
 
 #define FL90_DEVI __device__ __forceinline__
 #if LF_FL90
+FL90_DEVI int tailBalItem(const Params& p, int k, int c, int G, int qtp, int nFull) {
+  const int j = k - p.tailP, x = j * G + c;
+  const int u = j * p.tailE + min(c, p.tailE), v = x - u;
+  const int D = min(u, p.tailHA) + min(v, p.tailHB);
+  const int nShort = qtp - nFull;
+  if ((c < p.tailE) ? (u < p.tailHA) : (v < p.tailHB))
+    return p.tailP * G + D + nShort * (D / nFull);
+  const int rr = D + p.tailTotS - 1 - x;
+  return p.tailP * G + nFull + rr + nFull * (rr / nShort);
+}
 FL90_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 FL90_DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory"); }
 FL90_DEVI void barArrive(uint64_t* b) { asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0];\n}\n" :: "r"(su(b)) : "memory"); }
@@ -2851,9 +2908,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
                     : (gcdInt(G + 1, qtp) == 1) ? 1
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
-    const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
-    const int item = b + k * G;
-    if (item >= p.items) return false;
+    const int c = (int)blockIdx.x;
+    int item;
+    if (k < p.tailP) {
+      const int b = (rotMode == 0) ? c : ((c + k * rotMode) % G);
+      item = b + k * G;
+      if (item >= p.items) return false;
+    } else {
+      if (c + k * G >= p.items) return false;
+      item = tailBalItem(p, k, c, G, qtp, nTrip);
+    }
     int qi;
     if constexpr (ROW_HEADS) {
       const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
@@ -3142,12 +3206,15 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 template <int LAST>
 inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
+  Params ps = p;
+  const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (3 - (qt1 % 3)) % 3, nTrip = (qt1 - 2 * nPair) / 3;
+  fillTailBal(ps, sms, 2, nTrip + nPair, nTrip);
   constexpr size_t SMEM = 223296;
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goEf = [&](auto rhTag) {
     if (!approxExpAllowed())                     go(rhTag, std::integral_constant<int, 0>{});
@@ -3201,9 +3268,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                     : (gcdInt(G + 1, qtp) == 1) ? 1
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
-    const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
-    const int item = b + k * G;
-    if (item >= p.items) return false;
+    const int c = (int)blockIdx.x;
+    int item;
+    if (k < p.tailP) {
+      const int b = (rotMode == 0) ? c : ((c + k * rotMode) % G);
+      item = b + k * G;
+      if (item >= p.items) return false;
+    } else {
+      if (c + k * G >= p.items) return false;
+      item = tailBalItem(p, k, c, G, qtp, nTrip);
+    }
     int qi;
     if constexpr (ROW_HEADS) {
       const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
@@ -3501,12 +3575,15 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 template <int LAST>
 inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
+  Params ps = p;
+  const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
+  fillTailBal(ps, sms, 3, nTrip + nPair, nTrip);
   constexpr size_t SMEM = 198656 + 6 * 8;
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goEf = [&](auto rhTag) {
     if (!approxExpAllowed())                     go(rhTag, std::integral_constant<int, 0>{});
@@ -4022,9 +4099,16 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
                     : (gcdInt(G + 1, qtp) == 1) ? 1
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
-    const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
-    const int item = b + k * G;
-    if (item >= p.items) return false;
+    const int c = (int)blockIdx.x;
+    int item;
+    if (k < p.tailP) {
+      const int b = (rotMode == 0) ? c : ((c + k * rotMode) % G);
+      item = b + k * G;
+      if (item >= p.items) return false;
+    } else {
+      if (c + k * G >= p.items) return false;
+      item = tailBalItem(p, k, c, G, qtp, nTrip);
+    }
     int qi;
     if constexpr (ROW_HEADS) {
       const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
@@ -4283,12 +4367,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
 template <int LAST>
 inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
+  Params ps = p;
+  const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (3 - (qt1 % 3)) % 3, nTrip = (qt1 - 2 * nPair) / 3;
+  fillTailBal(ps, sms, 2, nTrip + nPair, nTrip);
   constexpr size_t SMEM = 223312;
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows8_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goEf = [&](auto rhTag) {
     if (!approxExpAllowed())                     go(rhTag, std::integral_constant<int, 0>{});
@@ -4343,9 +4430,16 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
                     : (gcdInt(G + 1, qtp) == 1) ? 1
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
-    const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
-    const int item = b + k * G;
-    if (item >= p.items) return false;
+    const int c = (int)blockIdx.x;
+    int item;
+    if (k < p.tailP) {
+      const int b = (rotMode == 0) ? c : ((c + k * rotMode) % G);
+      item = b + k * G;
+      if (item >= p.items) return false;
+    } else {
+      if (c + k * G >= p.items) return false;
+      item = tailBalItem(p, k, c, G, qtp, nTrip);
+    }
     int qi;
     if constexpr (ROW_HEADS) {
       const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
@@ -4615,12 +4709,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 template <int LAST>
 inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
+  Params ps = p;
+  const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
+  fillTailBal(ps, sms, 3, nTrip + nPair, nTrip);
   constexpr size_t SMEM = 206848 + 8 * 8;
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goEf = [&](auto rhTag) {
     if (!approxExpAllowed())                     go(rhTag, std::integral_constant<int, 0>{});

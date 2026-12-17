@@ -2739,14 +2739,28 @@ __device__ __forceinline__ void stLdsmT2(uint32_t& b0, uint32_t& b1, const half*
 __device__ __forceinline__ uint32_t stPack(float a, float b) {
   __half2 h = __floats2half2_rn(a, b); return *reinterpret_cast<uint32_t*>(&h);
 }
-template <int D, bool WF = false, int QG = 1>     // WF: the K/V fill by cp.async; QG: 16-query groups a block sharing K/V
+// (claude, BPF: each warp's pair-logit tile - its 16 rows x 64 keys, f32 - staged in shared memory by cp.async one tile AHEAD, the
+// first under the K/V fill: the kernel was latency-bound on those loads (ncu 1400 16b: 108 us, DRAM 31%, long-scoreboard 51% of
+// samples). 4 KB a warp, 16-byte chunks XOR-swizzled by row (conflict-free float2 reads). The same values, read in the same
+// order into the same arithmetic: the same bytes. AF3_ST_BPF=0 off)
+// (claude, PERS: a persistent grid of one block an SM, each taking a contiguous run of (head, 16*QG-query group) items - one head's
+// items share its K/V copy, filled once a run instead of once a group (ncu 1400 16b: the fill was 24% of the samples, 704 blocks
+// each refilling 135 KB); the per-group arithmetic and merge unchanged: the same bytes. AF3_ST_PERS=0 off)
+template <int D, bool WF = false, int QG = 1, bool BPF = false, bool PERS = false>     // WF: the K/V fill by cp.async; QG: 16-query groups a block sharing K/V
 __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
     const float* __restrict__ pl, size_t plHead, const float* __restrict__ seqMask, half* __restrict__ o,
     int n, int heads, float scale, float gateBias) {
   // (a block: one head's 16 queries; its warps split the 64-key tiles, their running max, sum and P V merged at the end)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int KS = D;                          // key row stride in halves: 12 words at D = 24 - the fragment loads conflict-free
-  const int Wd = heads * D, ld = 4 * Wd, h = blockIdx.y, NW = blockDim.x >> 5;
+  const int Wd = heads * D, ld = 4 * Wd, NW = blockDim.x >> 5;
+  const int nGroups = (n + 16 * QG - 1) / (16 * QG), items = PERS ? heads * nGroups : 1;
+  const int itBeg = PERS ? (int)((long long)blockIdx.x * items / gridDim.x) : 0;
+  const int itEnd = PERS ? (int)((long long)(blockIdx.x + 1) * items / gridDim.x) : 1;
+  int hPrev = -1;
+  for (int it = itBeg; it < itEnd; ++it) {
+  const int h = PERS ? it / nGroups : (int)blockIdx.y;
+  const int qgx = PERS ? it % nGroups : (int)blockIdx.x;
   const int NWK = (QG == 1) ? NW : (QG == 2) ? (NW >> 1) : (NW / QG);   // QG query groups of 16 share K/V
   const int NP = (n + 63) & ~63;
   extern __shared__ __align__(16) uint8_t stSm[];
@@ -2756,7 +2770,12 @@ __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restr
   float* Lw = Mw + NW * 16;                                     // [NW][16]
   float* Aw = Lw + NW * 16;                                     // [NW][16][D]
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-  if constexpr (WF) {
+  float* Bw = Aw + NW * 16 * D + warp * 16 * 64;               // (BPF) this warp's [16][64] logit tile, chunks swizzled
+  const bool doFill = h != hPrev;
+  if (PERS && doFill && hPrev >= 0) __syncthreads();   // (every warp done with the last head's K/V)
+  hPrev = h;
+  if (!doFill) {
+  } else if constexpr (WF) {
     // the block's K/V copies all in flight at once (cp.async, zero-filled past n) - the plain fill was ~17 dependent L2 round trips
     for (int idx = threadIdx.x; idx < NP * (D / 8); idx += blockDim.x) {
       const int j = idx / (D / 8), c = (idx % (D / 8)) * 8;
@@ -2782,7 +2801,7 @@ __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restr
   }
   const int wq = (QG == 1) ? 0 : (QG == 2) ? (warp >= NWK ? 1 : 0) : (warp / NWK);
   const int wk = (QG == 1) ? warp : (QG == 2) ? (warp >= NWK ? warp - NWK : warp) : (warp % NWK);
-  const int i0 = (QG == 1) ? (blockIdx.x * 16) : (blockIdx.x * 16 * QG + wq * 16), r0 = i0 + g, r1 = i0 + g + 8;
+  const int i0 = (QG == 1) ? (qgx * 16) : (qgx * 16 * QG + wq * 16), r0 = i0 + g, r1 = i0 + g + 8;
   auto qp = [&](int r, int c) -> uint32_t {
     if (r >= n || c >= D) return 0u;
     const float2 f = __half22float2(*reinterpret_cast<const __half2*>(qkvg + (size_t)r * ld + h * D + c));
@@ -2796,7 +2815,35 @@ __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restr
   }
   const float* pl0 = pl + (size_t)h * plHead + (size_t)min(r0, n - 1) * n;
   const float* pl1 = pl + (size_t)h * plHead + (size_t)min(r1, n - 1) * n;
-  if constexpr (WF) asm volatile("cp.async.wait_all;\n" ::: "memory");
+  // (BPF) a tile's copies: lane -> (row, 16-byte chunk) pairs, 16 rows x 16 chunks = 8 a lane; 4-byte copies when a row is not
+  // 16-byte aligned (n % 4 or an odd head stride); past n zero-filled (the arithmetic masks those keys itself)
+  const bool bv16 = ((n & 3) == 0) && ((plHead & 3) == 0) && ((reinterpret_cast<uintptr_t>(pl) & 15) == 0);
+  auto bIssueAt = [&](int kt, int hh, int ii0) {
+    if constexpr (BPF) {
+      const uint32_t base = (uint32_t)__cvta_generic_to_shared(Bw);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int idx = lane + 32 * k, row = idx >> 4, ch = idx & 15;
+        const int gr = min(ii0 + row, n - 1);
+        const size_t off = (size_t)hh * plHead + (size_t)gr * n + kt + ch * 4;   // (an offset: no pointer formed past the end - ChatGPT)
+        const uint32_t dst = base + (uint32_t)(row * 256 + ((ch ^ ((row & 7) << 1)) << 4));
+        if (bv16) {
+          const int left = n - (kt + ch * 4), bytes = left >= 4 ? 16 : left > 0 ? left * 4 : 0;
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(pl + (bytes ? off : 0)), "r"(bytes) : "memory");
+        } else {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int j = kt + ch * 4 + e, bytes = j < n ? 4 : 0;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(dst + 4 * e), "l"(pl + (bytes ? off + e : 0)), "r"(bytes) : "memory");
+          }
+        }
+      }
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+  };
+  auto bIssue = [&](int kt) { bIssueAt(kt, h, i0); };
+  if constexpr (BPF) { if (wk * 64 < NP) bIssue(wk * 64); }
+  if constexpr (WF || BPF) asm volatile("cp.async.wait_all;\n" ::: "memory");
   __syncthreads();
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
   float acc[D / 8][4];
@@ -2805,6 +2852,24 @@ __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restr
   for (int kt = wk * 64; kt < NP; kt += NWK * 64) {
     // the pair logits and mask first: their loads in flight under Q K^T
     float bz[8][4];
+    if constexpr (BPF) {
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const int cc = nt * 8 + 2 * t, ch = cc >> 2, w = cc & 3;
+        const float2 v0 = *reinterpret_cast<const float2*>(Bw + g * 64 + ((ch ^ ((g & 7) << 1)) << 2) + w);
+        const float2 v1 = *reinterpret_cast<const float2*>(Bw + (g + 8) * 64 + ((ch ^ (((g + 8) & 7) << 1)) << 2) + w);
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int j = kt + nt * 8 + 2 * t + e;
+          if (j < n) {
+            const float mk = 1e9f * (__ldg(seqMask + j) - 1.f);
+            bz[nt][e] = (e ? v0.y : v0.x) + mk; bz[nt][2 + e] = (e ? v1.y : v1.x) + mk;
+          } else bz[nt][e] = bz[nt][2 + e] = -INFINITY;
+        }
+      }
+      __syncwarp();
+      if (kt + NWK * 64 < NP) bIssue(kt + NWK * 64);
+    } else {
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt)
 #pragma unroll
@@ -2815,6 +2880,7 @@ __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restr
           bz[nt][e] = __ldg(pl0 + j) + mk; bz[nt][2 + e] = __ldg(pl1 + j) + mk;
         } else bz[nt][e] = bz[nt][2 + e] = -INFINITY;
       }
+    }
     float S[8][4];
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
@@ -2859,6 +2925,7 @@ __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restr
         stLdsmT2(b0, b1, Vs + (size_t)(kt + kk * 16 + (lane & 15)) * KS + dt * 8);
         stMma(acc[dt], pa[2 * kk][0], pa[2 * kk][1], pa[2 * kk + 1][0], pa[2 * kk + 1][1], b0, b1);
       }
+    if constexpr (BPF) { asm volatile("cp.async.wait_all;\n" ::: "memory"); __syncwarp(); }
   }
   l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
@@ -2873,7 +2940,7 @@ __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restr
   // the merge: a thread an output pair (row, two channels), then o rounded to f16 and gated as gateK
   for (int idx = threadIdx.x; idx < 16 * QG * (D / 2); idx += blockDim.x) {
     const int rq = idx / (D / 2), c = (idx % (D / 2)) * 2;
-    const int r = (QG == 1) ? (i0 + rq) : (blockIdx.x * 16 * QG + rq);
+    const int r = (QG == 1) ? (i0 + rq) : (qgx * 16 * QG + rq);
     const int rr = (QG == 1) ? rq : (rq & 15), w0 = (QG == 1) ? 0 : (rq >> 4) * NWK;
     if (r >= n) continue;
     float M = -INFINITY;
@@ -2887,6 +2954,8 @@ __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restr
     const float2 ov = __half22float2(__floats2half2_rn(a0 * inv, a1 * inv));
     const float2 gv = __half22float2(*reinterpret_cast<const __half2*>(qkvg + (size_t)r * ld + 3 * Wd + h * D + c));
     *reinterpret_cast<__half2*>(o + (size_t)r * Wd + h * D + c) = __floats2half2_rn(ov.x * sigmH(gv.x + gateBias), ov.y * sigmH(gv.y + gateBias));
+  }
+  if constexpr (PERS) __syncthreads();   // (the merge done before the next item's Mw / Lw / Aw)
   }
 #endif
 }
@@ -3104,19 +3173,38 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     static const int stQGEnv = getenv("AF3_ST_QG") ? std::max(1, std::min(2, atoi(getenv("AF3_ST_QG")))) : 0;
     const int stQGWant = stQGEnv ? stQGEnv : stHop && n > 720 ? 2 : 1;
     const int NP = (n + 63) & ~63, NW = std::min(8, NP / 64);
-    auto stSmem = [&](int qg) { return (size_t)2 * NP * d * sizeof(half) + (size_t)qg * NW * 16 * (2 + d) * sizeof(float); };
-    const int stQG = stQGWant == 2 && fitsSmem(stSmem(2)) ? 2 : 1;
-    const size_t smem = stSmem(stQG);
+    static const int stBpfEnvI = getenv("AF3_ST_BPF") ? atoi(getenv("AF3_ST_BPF")) : -1;
+    static const bool stPersEnv = !(getenv("AF3_ST_PERS") && !atoi(getenv("AF3_ST_PERS")));
+    auto stSmem = [&](int qg, bool bpf) { return (size_t)2 * NP * d * sizeof(half) + (size_t)qg * NW * 16 * (2 + d + (bpf ? 64 : 0)) * sizeof(float); };
+    const int stQG = stQGWant == 2 && fitsSmem(stSmem(2, false)) ? 2 : 1;
+    // (BPF only with QG 2: at 600 (QG 1, two blocks an SM) it lost, 35.7 -> 37.3 us; at 1400 108 -> 100. PERS with QG 2)
+    const bool stBpf = (stBpfEnvI >= 0 ? stBpfEnvI != 0 : stQG == 2) && fitsSmem(stSmem(stQG, true));
+    const bool stPers = stPersEnv && stQG == 2;
+    const size_t smem = stSmem(stQG, stBpf);
     if (stFused && d == 24 && n <= stFusedMax && ccMajor() >= 8 && fitsSmem(smem)) {
       T* o = scratch<T>("st.o", (size_t)n * Wd);
-      static LF_TLS size_t granted[3] = {};    // (each instantiation its own attribute)
+      static LF_TLS size_t granted[6] = {};    // (each instantiation its own attribute)
       // (smemAttrNamed: under its lock and only ever raising - a raw attribute here could lower another --multi worker's grant)
       auto go = [&](auto kern, const char* name, int qg) {
-        if (smem > 48 * 1024 && smem > granted[qg]) { smemAttrNamed(kern, smem, name); granted[qg] = smem; }
-        kern<<<dim3((unsigned)((n + 16 * qg - 1) / (16 * qg)), (unsigned)heads), 32 * NW * qg, smem, STREAM>>>(
+        const int gi = qg + (stBpf ? 3 : 0);
+        if (smem > 48 * 1024 && smem > granted[gi]) { smemAttrNamed(kern, smem, name); granted[gi] = smem; }
+        const unsigned gx = (unsigned)((n + 16 * qg - 1) / (16 * qg));
+        // (PERS: a block an SM; rounded down to a multiple of the heads when that keeps the most groups a block - every run then
+        // one head, one K/V fill a block, and the spare SMs the pair chain's (ChatGPT: 132 -> 128 at 800-1400, maxima unchanged))
+        const long long items = (long long)gx * heads, G = std::min<long long>(items, tri90::smCount());
+        const long long Ga = G / heads * heads;
+        const long long gPers = Ga > 0 && (items + Ga - 1) / Ga == (items + G - 1) / G ? Ga : G;
+        const dim3 grid = stPers ? dim3((unsigned)gPers) : dim3(gx, (unsigned)heads);
+        kern<<<grid, 32 * NW * qg, smem, STREAM>>>(
             qkvg, W(A + ".qBias"), pl, stPlStride ? stPlStride : pairs, seqMask, o, n, heads, 1.f / sqrtf((float)d), gateBias);
       };
-      if (stQG == 2) go(singleAttnFusedK<24, true, 2>, "singleAttnFusedK<24,true,2>", 2);
+      if (stPers) {
+        if (stBpf) go(singleAttnFusedK<24, true, 2, true, true>, "singleAttnFusedK<24,true,2,bpf,pers>", 2);
+        else go(singleAttnFusedK<24, true, 2, false, true>, "singleAttnFusedK<24,true,2,pers>", 2);
+      } else if (stBpf) {
+        if (stQG == 2) go(singleAttnFusedK<24, true, 2, true>, "singleAttnFusedK<24,true,2,bpf>", 2);
+        else go(singleAttnFusedK<24, false, 1, true>, "singleAttnFusedK<24,bpf>", 1);
+      } else if (stQG == 2) go(singleAttnFusedK<24, true, 2>, "singleAttnFusedK<24,true,2>", 2);
       else go(singleAttnFusedK<24>, "singleAttnFusedK<24>", 1);
       linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
       singleTransition();
