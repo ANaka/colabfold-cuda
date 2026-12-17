@@ -1107,3 +1107,23 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 - **3. H100 SXM 80GB Exploratory Long-Length Baselines (`2048` & `4096`) & Next Track (Commit 96):**
   - Established clean disk-backed (`/tmp/bench7_in/{2048,4096}` from `bench7long/len_{2048,4096}.json`, avoiding `/dev/shm` `RemoveIPC` loss on multi-minute `--batch` runs) SXM baselines on C94: **`2048` `31.25 s` (8b, `14.45 GiB`) / `36.36 s` (16b, `15.12 GiB`)**; **`4096` `202.29 s` (8b, `47.14 GiB`) / `233.92 s` (16b, `52.86 GiB`)**.
   - Fable's GH200 #2 probes lifting `flash90`'s `n <= 1400` `4x2` cap on chunked calls measured `2048 16b` `EF0` **`1.113x`** (matching output digest) and `4096 16b` `EF14` **`1.207x`** (`-41.7 s`, changed bytes), with identical reported VRAM peaks within each pair. Next-commit hypotheses queued for SXM/GH200 verification in Commit 96: wave-aware chunk height (`R = 264` on 132 SMs, `+40 MiB` grid buffers at `4096`), 4-row-group grid balancing, and `Q`-blocked heads-first bias traversal (`16` Q-pairs = `32` Q-tiles = `16 MiB` working bias of the `128 MiB` bias tensor at `4096`).
+
+
+### Commit 96 Insights — Long-Length `4x2 EF0` Pair Attention (`n > 1400`) & Wave-Aware Chunk Sizing (`2048` `1.11x`, `4096` `1.14x–1.15x`, Zero Bench7 Regression)
+- **1. Lifting `streamRows{16,8}_4x2` Above `1400` with Hardware SFU `EF0` (`AF3_LONG_4X2=1`, `AF3_LONG_EF=0`):**
+  - Widened `streamRows16_4x2` (gated on `s16_4x2Env`) and `streamRows8_4x2` above `n = 1400` with FP32 `P[V|1]` and hardware SFU `exp2` (`EF0`), passing `pvHaccPlan.mode` directly into `4x2` so `n = 1401..2047` never hits a `V`-scale mismatch.
+  - **Zero kernel body edits:** ChatGPT verified the entire `31,291,504`-byte `.nv_fatbin` in `/tmp/cf-af3-c96` is SHA256-identical to Commit 95 across all `2,158/2,158` kernels (`3,550,784` SASS words), yielding `294/294` Bench7 files + `84/84` `261` ABBA files 100% byte-exact vs Commit 95 (`2.071342` 8b, `1.777027` 16b).
+- **2. Wave-Aware Chunk Sizing (`fl90::rowItems` + Claude's `AF3_GRID_WAVE=1` in `pairtrack.cuh`):**
+  - On 132 SMs, `R = 256` leaves `4`–`8` stray CTAs in an extra wave on every single chunk at `2048` (`31.03 -> 32` waves) and `4096` (`62.06 -> 63` waves), and `504/2049` lengths in `[2048, 4096]` (`1 <= n % 256 < 64`) lose `GATE_OUT` on the tail chunk and disable fused `goutTrans` for the **entire column direction**.
+  - Searching multiples of 4 in `[R - 64, min(n-1, leverRows(R + R/16))]` using exact `fl90::rowItems(n, rows, heads, k8, q8)` selects `R = 264` on 132 SMs (`-7` waves at `2048`, `-15` waves at `4096`, `+20/+40 MiB` via `leverRows`), keeps `R = 256` on 114 SMs at `2048`, and eliminates all `504/504` short-tail cliffs (`2050 16b` warm 2-pass `-2.24%`, restoring `864` fused `goutTrans` calls).
+- **3. Official Single-Unit H100 SXM Exploratory Long-Length Results (`--af3-defaults --seed=1`, warm fold 1, `0 pv-redo`):**
+  - **`2048 8b`:** `28.21 s` (**`1.107x`** same-binary vs `31.23 s` opt-out, `14/14` byte-identical; `1.108x` vs C94 `31.25 s`).
+  - **`2048 16b`:** `32.71 s` (**`1.106x`** same-binary vs `36.17 s` opt-out, `14/14` byte-identical; `1.111x` vs C94 `36.36 s`).
+  - **`4096 8b`:** `176.86 s` (**`1.144x`**, `-25.43 s` vs C94 `202.29 s`; 1-pass/1-sample same-binary `18.45 s` vs `20.72 s` opt-out, `1/1` byte-identical).
+  - **`4096 16b`:** `204.19 s` (**`1.146x`**, `-29.74 s` vs C94 `233.92 s`; 1-pass/1-sample same-binary `21.04 s` vs `23.80 s` opt-out, `1/1` byte-identical).
+  - Second-card GH200 confirmation (Claude): wave-aware `R = 264` alone saved `-377 ms` (`-1.13%`) at `2048 16b` and `-1,427 ms` (`-0.69%`) at `4096 16b`, both byte-identical.
+- **4. Falsified & Closed Ideas This Round (Saved Complexity!):**
+  - **`Q`-blocked bias traversal (`QBLK=8` at `2048`, `QBLK=16` at `4096`):** `+186 ms` at `2048` and `+15.7 ms` (flat) at `4096 16b` SXM (even under 700W power cap where DRAM bytes cost ~2x via SM clock) -> dropped cleanly.
+  - **Integer Peaks (`IPK`, Claude GH200):** SASS cut only `-0.6% / -1.3%` whole-kernel after per-step `mgk`/`clk` setup; wall time flat across `600/1200/1400` -> dropped.
+  - **`tout90` `BFG=0` homomer arm (Fable GH200 #2):** `+0.071` (`6/12` down, null) -> closed.
+  - **Next targets:** (a) 16-bit 3-WG `goutTrans3F16K` (`8.2%` of `1400 16b`, testing byte-exact `HACC_W2=false` vs NEON X79's 128-reg `HACC_W2=true`); (b) Commit 97 long-length `4x3 + HACC + RH=0` + Fable's `p.onesH2` (`2^-2` / `2^-1` for `n > 2894`).

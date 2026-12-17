@@ -2130,6 +2130,41 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered"}))
           R = n;
       }
+      // (claude, wave-aware rows, after ChatGPT's R = 264 at 2,048 tokens and its off-grid count. The flash forms launch a wave of
+      // items an SM, so a chunk of R rows costs ceil(items / SMs) waves: 256 rows at 2,048 tokens are 4,096 4x2 items, 31.03 waves
+      // on 132 SMs - every chunk pays a 32nd wave for 4 items - where 264 rows are 32.0 (a direction 256 -> 249 waves; 4,096
+      // tokens 1,008 -> 993). And a last chunk of 1-63 rows loses its GATE_OUT and, as gout90::runGateTrans asks n % R of the
+      // first chunk, the fused transition of the WHOLE column direction (63 of every 256 lengths above the chain at R = 256).
+      // Above 1,400 tokens R is chosen, a multiple of 4 in [R - 64, R + R / 16] - the increase only as the room grants it -
+      // for the fewest waves a direction under flash90's own item count (fl90::rowItems, the dispatch's), then the fewest
+      // chunks; a tail of 1-63 rows never. AF3_GRID_WAVE=0: R as granted)
+      static const bool waveRows = !(getenv("AF3_GRID_WAVE") && !atoi(getenv("AF3_GRID_WAVE")));
+      if (waveRows && hopperKernels() && !f8 && PAIR16 && MASK_ALL_ONES && C == 128 && Wd == 128 && heads == 4 &&
+          n > 1400 && R >= 64 && R < (size_t)n && !mg::splitting(pair)) {
+        static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+        const bool k8 = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
+        const bool q8 = k8 && !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
+        if (fl90::rowItems(n, (int)R, heads, k8, q8) > 0) {
+          const size_t up = std::min<size_t>((size_t)n - 1,
+                                             std::max(R, leverRows("grid.rows", perRow, R + R / 16, spareKept(cardBytes(), 16))));
+          const size_t minPairs = (size_t)h90Min() * h90Min();
+          auto fits = [&](size_t r) { const size_t t = n % r; return r * n >= minPairs && (t == 0 || (t >= 64 && t * n >= minPairs)); };
+          // (two item counts a candidate: the full chunks', the tail's; a form rowItems does not count - 0 - leaves R alone)
+          auto waves = [&](size_t r) -> size_t {
+            const size_t full = (size_t)fl90::rowItems(n, (int)r, heads, k8, q8), t = n % r;
+            const size_t tail = t ? (size_t)fl90::rowItems(n, (int)t, heads, k8, q8) : 0;
+            if (!full || (t && !tail)) return SIZE_MAX;
+            return n / r * ((full + sms - 1) / sms) + (tail + sms - 1) / sms;
+          };
+          size_t best = R, bw = fits(R) ? waves(R) : SIZE_MAX, bc = (n + R - 1) / R;
+          for (size_t r = std::max<size_t>(64, (R - 64) & ~(size_t)3); r <= up; r += 4) {
+            if (r == R || !fits(r)) continue;
+            const size_t w = waves(r), c = (n + r - 1) / r;
+            if (w != SIZE_MAX && (w < bw || (w == bw && c < bc))) { best = r; bw = w; bc = c; }
+          }
+          R = best;
+        }
+      }
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;

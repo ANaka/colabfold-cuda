@@ -87,9 +87,13 @@ inline int pvHaccVScaleK() {
   static const int kEnv = getenv("AF3_FL_PV_VSCALE_K") ? atoi(getenv("AF3_FL_PV_VSCALE_K")) : 4;
   return kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
 }
+inline bool long4x2Enabled() {
+  static const bool on = !(getenv("AF3_LONG_4X2") && !atoi(getenv("AF3_LONG_4X2")));
+  return on;
+}
 inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   PvHaccPlan pl{};
-  if (D != 32 || heads != 4 || n > 2047 || PV_HACC_OFF || PV_HACC_HOLD) return pl;
+  if (D != 32 || heads != 4 || n > 1400 || PV_HACC_OFF || PV_HACC_HOLD) return pl;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (sms < 114) return pl;
   static const bool s600_4x2 = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
@@ -122,6 +126,24 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   }
   pl.vScaleK = pvHaccVScaleK();
   return pl;
+}
+// Exact CTA item count for Hopper 4x2 / 4x3 pair attention at n > 1400 (0 if ineligible, e.g. AF3_LONG_4X2=0).
+inline int rowItems(int n, int rows, int heads, bool k8, bool q8) {
+  if (heads != 4 || rows <= 0 || n <= 1400 || !long4x2Enabled()) return 0;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (sms < 114) return 0;
+  if (!k8) {
+    static const bool s16_4x2Env = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
+    if (!s16_4x2Env) return 0;
+  } else {
+    static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
+    if (!q8 || !s8_4x2Env) return 0;
+  }
+  const int qt1 = (n + BQ - 1) / BQ;
+  if (qt1 < 4) return 0;
+  const PvHaccPlan pl = pvHaccPlan(n, heads, 32, k8, q8);
+  const int qtp = pl.use4x3 ? ((qt1 + 2) / 3) : ((qt1 + 1) / 2);
+  return ((rows + 3) / 4) * heads * qtp;
 }
 inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
@@ -2607,12 +2629,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
 #endif
 }
 template <int LAST>
-inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo = false) {
+inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo = false, int useHacc = -1, int efOverride = -1) {
   static const char* s16EfEnv = getenv("AF3_FL_S16_EF");
-  static const int s16Ef = s16EfEnv ? atoi(s16EfEnv) : 14;
-  static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
-  static const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : (s16EfEnv ? 0 : 2);
-  const int useHacc = (p.n <= 2047 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
+  const int s16Ef = efOverride >= 0 ? efOverride : (s16EfEnv ? atoi(s16EfEnv) : 14);
+  if (useHacc < 0) {
+    static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
+    static const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : (s16EfEnv ? 0 : 2);
+    useHacc = (p.n <= 1400 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
+  }
   if (useHacc == 1 || useHacc == 2) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n); }
   else if (p.outSc != 1.f) { fprintf(stderr, "flash90: scaled V reached FP32 4x2 kernel (n=%d)\n", p.n); lfExit(1); }
   constexpr size_t SMEM = 215120;
@@ -3392,12 +3416,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
 #endif
 }
 template <int LAST>
-inline void streamRows8_4x2(const Params& p, int sms, bool useRh, bool oddSolo = false) {
+inline void streamRows8_4x2(const Params& p, int sms, bool useRh, bool oddSolo = false, int useHacc = -1, int efOverride = -1) {
   static const char* s8EfEnv = getenv("AF3_FL_S8_EF");
-  static const int s8Ef = s8EfEnv ? atoi(s8EfEnv) : 14;
-  static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
-  static const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : (s8EfEnv ? 0 : 2);
-  const int useHacc = (p.n <= 2047 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
+  const int s8Ef = efOverride >= 0 ? efOverride : (s8EfEnv ? atoi(s8EfEnv) : 14);
+  if (useHacc < 0) {
+    static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
+    static const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : (s8EfEnv ? 0 : 2);
+    useHacc = (p.n <= 1400 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
+  }
   if (useHacc == 1 || useHacc == 2) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n); }
   else if (p.outSc != 1.f) { fprintf(stderr, "flash90: scaled V reached FP32 4x2 kernel (n=%d)\n", p.n); lfExit(1); }
   constexpr size_t SMEM = 198752;
@@ -4231,8 +4257,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             continue;
           }
         }
+        static const bool long4x2On = long4x2Enabled();
+        static const int  longEfEnv = getenv("AF3_LONG_EF") ? atoi(getenv("AF3_LONG_EF")) : 0;
+        static const bool s16_4x2Env = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
         if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 &&
-            n >= (s600_4x2 ? 577 : 641) && n <= 1400) {
+            n >= (s600_4x2 ? 577 : 641) && (n <= 1400 || (long4x2On && s16_4x2Env))) {
           const int last = (n - 1) % BK + 1;
           static const bool lbOn = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
           if (lbOn && n >= 769 && n <= 832 && (sms % 52 != 0 || rg4 % (sms / 52) == 0)) {
@@ -4265,7 +4294,6 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           }
           // H100A 31bcd0bd + Fable QQ + ChatGPT Board #90 (ROW_HEADS=true <=1280 for 256B K/V line reuse; L2_64B when !ROW_HEADS at 1400):
           static const bool s16QqEnv = !(getenv("AF3_FL_S16_QQ") && !atoi(getenv("AF3_FL_S16_QQ")));
-          static const bool s16_4x2Env = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
           static const int s16RhEnv = getenv("AF3_FL_S16_RH") ? atoi(getenv("AF3_FL_S16_RH")) : -1; // -1=auto (1 for n<=1280, 0 for >1280)
           static const int s16L2pEnv = getenv("AF3_FL_S16_L2P") ? atoi(getenv("AF3_FL_S16_L2P")) : -1; // -1=auto (256B if RH, 64B if !RH)
           const bool useQq = s16QqEnv && qt1 >= 2 && (qt1 & 1) == 0;
@@ -4313,10 +4341,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               continue;
             }
             const bool oddSolo16 = sOddSolo && ((qt1 & 1) != 0);
-            if (last <= 16) streamRows16_4x2<16>(p, sms, useRh, oddSolo16);
-            else if (last <= 32) streamRows16_4x2<32>(p, sms, useRh, oddSolo16);
-            else if (last <= 48) streamRows16_4x2<48>(p, sms, useRh, oddSolo16);
-            else streamRows16_4x2<BK>(p, sms, useRh, oddSolo16);
+            const int ef16Ovr = (n > 1400 && !getenv("AF3_FL_S16_EF")) ? longEfEnv : -1;
+            if (last <= 16) streamRows16_4x2<16>(p, sms, useRh, oddSolo16, pvHaccMode16, ef16Ovr);
+            else if (last <= 32) streamRows16_4x2<32>(p, sms, useRh, oddSolo16, pvHaccMode16, ef16Ovr);
+            else if (last <= 48) streamRows16_4x2<48>(p, sms, useRh, oddSolo16, pvHaccMode16, ef16Ovr);
+            else streamRows16_4x2<BK>(p, sms, useRh, oddSolo16, pvHaccMode16, ef16Ovr);
             continue;
           }
           if (last <= 16) streamRows16<16>(p, sms, useQq, useRh, qt1);
@@ -4382,12 +4411,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               else medBias2Q<true, BK>(p, sms);
               continue;
             }
-            // 8-bit R=4 x TQ=2 (5.0 KiB/unit, NST=4, zero Q scaling, single k32 SS-WGMMA) for n = 769..1400 (and 577..640 when s600_4x2):
+            // 8-bit R=4 x TQ=2 (5.0 KiB/unit, NST=4, zero Q scaling, single k32 SS-WGMMA) for n >= 769 (and 577..640 when s600_4x2):
             static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
             static const int  s8RhEnv   = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;
             static const int  s8L2pEnv  = getenv("AF3_FL_S8_4X2_L2P") ? atoi(getenv("AF3_FL_S8_4X2_L2P")) : -1;
             if (s8_4x2Env && sms >= 114 && heads == 4 &&
-                ((n >= 769 && n <= 1400) || (s600_4x2 && n >= 577 && n <= 640)) && qt1 >= 4) {
+                ((n >= 769 && (n <= 1400 || long4x2On)) || (s600_4x2 && n >= 577 && n <= 640)) && qt1 >= 4) {
               const int last = (n - 1) % BK + 1;
               static const int fl4x3Env8 = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
               const PvHaccPlan pl8 = pvHaccPlan(n, heads, D, true, true);
@@ -4418,10 +4447,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 continue;
               }
               const bool oddSolo8 = sOddSolo && ((qt1 & 1) != 0);
-              if (last <= 16) streamRows8_4x2<16>(p, sms, useRh8, oddSolo8);
-              else if (last <= 32) streamRows8_4x2<32>(p, sms, useRh8, oddSolo8);
-              else if (last <= 48) streamRows8_4x2<48>(p, sms, useRh8, oddSolo8);
-              else streamRows8_4x2<BK>(p, sms, useRh8, oddSolo8);
+              const int ef8Ovr = (n > 1400 && !getenv("AF3_FL_S8_EF")) ? longEfEnv : -1;
+              if (last <= 16) streamRows8_4x2<16>(p, sms, useRh8, oddSolo8, pvHaccMode8, ef8Ovr);
+              else if (last <= 32) streamRows8_4x2<32>(p, sms, useRh8, oddSolo8, pvHaccMode8, ef8Ovr);
+              else if (last <= 48) streamRows8_4x2<48>(p, sms, useRh8, oddSolo8, pvHaccMode8, ef8Ovr);
+              else streamRows8_4x2<BK>(p, sms, useRh8, oddSolo8, pvHaccMode8, ef8Ovr);
               continue;
             }
             // Resident bias past 512 tokens to 832 (GH200 a46c225 / H100A 72d8ae5; AF3_FL_RBL=0 off)
