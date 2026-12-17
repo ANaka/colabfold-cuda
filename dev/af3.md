@@ -4267,3 +4267,30 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **7-len 16-bit**: `573.4 / 1602.8 / 3170.7 / 5565.7 / 8716.3 / 13101.9 / 18176.3 ms` -> **`1.682x`** geomean (up from `1.670x`)
   - **7-len 8-bit**: `478.6 / 1322.9 / 2637.1 / 4567.1 / 7123.0 / 10890.0 / 15069.8 ms` -> **`2.033x`** geomean (up from `2.011x`)
 - **Verification**: `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`) PASS, `LF_E8_SAT=1 --no-fp8` = `0` 8-bit sites & `0` `pv-redo` at `800/1400`.
+
+### Commit X86 — 1-Wave Exact `f16CtK` Denoiser GEMMs (`L=200/400/600/800/1200`, 100% Bit-Exact)
+- **Changes** (`af3/src/denoisegemm90.cuh`):
+  - Added `wgmma_f16_n112` / `wgmma_f16h_n112` and `wgmma_f16_n160` / `wgmma_f16h_n160` (`0` stack, `0` spills, `0` C751x across all new specializations).
+  - Upgraded 16-bit denoiser `QKV`, `OUT`, and `DOWN` shapes that previously launched 84–96 CTAs on 114 SMs to exact 1-wave `108–114` CTA (`94.7–100.0%` SM fill) `f16CtK` tiles with unrolled `KFIX` (`768`/`1536`):
+    - `M ∈ (896, 1008]` (`L=200`): `QKV` `<3, 144, 5, K=768>` (`112` CTAs, `AF3_QKV200_144`), `OUT` `<1, 112, 9, K=768>` (`108` CTAs, `AF3_OUT200_112`), `DOWN` `<1, 112, 9, K=1536>` (`108` CTAs)
+    - `M ∈ (1920, 2016]` (`L=400`): `OUT`/`DOWN` `<2, 112, 7>` (`108` CTAs)
+    - `M ∈ (2736, 3040]` (`L=600`): `OUT`/`DOWN` `<2, 160, 6>` (`114` CTAs exact)
+    - `M ∈ (3648, 4032]` (`L=800`): `OUT`/`DOWN` `<3, 144, 5>` (`112` CTAs, up from `84`)
+    - `M ∈ (5472, 6080]` (`L=1200`): `OUT`/`DOWN` `<4, 160, 4>` (`114` CTAs exact, up from `96`)
+  - Gated by `AF3_EXACT1W_MASK` (default `31`), `AF3_QKV200_144` (default `1`), `AF3_OUT200_112` (default `1`).
+- **Paired Warm `--serve` ABBA (`11p 5s`, `--no-fp8`, same binary)**:
+  - `L=200`: `dDIF = -7.0 ms (-2.02%)`, `dTOT = -6.1 ms (-1.07%)`
+  - `L=400`: `dDIF = -8.9 ms (-1.36%)`, `dTOT = -2.6 ms`
+  - `L=600`: `dDIF = -3.3 ms (-0.35%)`
+  - `L=800`: `dDIF = -10.9 ms (-0.80%)`, `dTOT = -14.2 ms (-0.25%)`
+  - `L=1200`: `dDIF = -2.7 ms (-0.12%)`, `dTOT = -15.7 ms (-0.12%)`
+  - 100% bit-identical CIF coordinates (`0` diffs) and `0` FP8 sites (`LF_E8_SAT=1`) across all five lengths.
+- **7-Length (`200..1400`) + `261` Sweep vs `main` (`1063c963`, warm `--serve`, `11p 5s`)**:
+  - **261**: `649.4 ms` (`2.06x` 8-bit) | `776.5 ms` (`1.72x` 16-bit)
+  - **7-len 16-bit**: `563.1 / 1594.9 / 3173.7 / 5560.3 / 8719.1 / 13086.0 / 18159.9 ms` -> **`1.688x`** geomean (up from `1.682x`)
+  - **7-len 8-bit**: `478.0 / 1321.6 / 2639.0 / 4563.6 / 7114.4 / 10893.2 / 15070.3 ms` -> **`2.034x`** geomean (up from `2.033x`)
+- **Verification**: `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`) PASS, `LF_E8_SAT=1 --no-fp8` = `0` 8-bit sites across `200..1200`.
+- **Closed negatives logged**:
+  - `goutTrans3F16K` / `goutTrans90K` W1 K-half bit-swap (`8x m64n128k16` vs `16x m64n64k16`): bit-exact, `0` C751x/spills, but regressed `+10..+35 ms` across `400..1400` (`L=1000 AF3_PDL=0: 668.0 -> 687.9 ms`) because `8x m64n128k16` uses the same 256 TC cycles while serializing `W2` and `SiLU(gate)` overlap. Reverted.
+  - `L=200/400` `4x4` `PV_HACC` triangle attention: `L=400` flat (`-0.5 ms` 16b, `0.0 ms` 8b vs `oddQueries`), `L=200` `+9 ms`. Reverted.
+

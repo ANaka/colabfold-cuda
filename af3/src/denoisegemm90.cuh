@@ -338,6 +338,25 @@ template <int SD> __device__ __forceinline__ void wgmma_f16_n152(float (&d)[76],
     : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),"+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),"+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),"+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),"+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),"+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),"+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),"+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),"+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67]),"+f"(d[68]),"+f"(d[69]),"+f"(d[70]),"+f"(d[71]),"+f"(d[72]),"+f"(d[73]),"+f"(d[74]),"+f"(d[75])
     : "l"(da), "l"(db), "n"(SD));
 }
+template <int SD> __device__ __forceinline__ void wgmma_f16_n160(float (&d)[80], uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n160k16.f32.f16.f16 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,"
+    "%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75,%76,%77,%78,%79}, %80, %81, %82, 1, 1, 0, 0;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),
+      "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),
+      "+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67]),"+f"(d[68]),"+f"(d[69]),"+f"(d[70]),"+f"(d[71]),
+      "+f"(d[72]),"+f"(d[73]),"+f"(d[74]),"+f"(d[75]),"+f"(d[76]),"+f"(d[77]),"+f"(d[78]),"+f"(d[79])
+    : "l"(da), "l"(db), "n"(SD));
+}
 template <int SD> __device__ __forceinline__ void wgmma_f16_n168(float (&d)[84], uint64_t da, uint64_t db) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n168k16.f32.f16.f16 "
     "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
@@ -379,6 +398,21 @@ template <int SD> __device__ __forceinline__ void wgmma_f16_n192(float (&d)[96],
       "+f"(d[72]),"+f"(d[73]),"+f"(d[74]),"+f"(d[75]),"+f"(d[76]),"+f"(d[77]),"+f"(d[78]),"+f"(d[79]),
       "+f"(d[80]),"+f"(d[81]),"+f"(d[82]),"+f"(d[83]),"+f"(d[84]),"+f"(d[85]),"+f"(d[86]),"+f"(d[87]),
       "+f"(d[88]),"+f"(d[89]),"+f"(d[90]),"+f"(d[91]),"+f"(d[92]),"+f"(d[93]),"+f"(d[94]),"+f"(d[95])
+    : "l"(da), "l"(db), "n"(SD));
+}
+template <int SD> __device__ __forceinline__ void wgmma_f16_n112(float (&d)[56], uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n112k16.f32.f16.f16 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55}, %56, %57, %58, 1, 1, 0, 0;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55])
     : "l"(da), "l"(db), "n"(SD));
 }
 template <int SD> __device__ __forceinline__ void wgmma_f16_n144(float (&d)[72], uint64_t da, uint64_t db) {
@@ -616,6 +650,11 @@ __device__ __forceinline__ void stepF16(float (&acc)[BM / 2], uint32_t a0, uint3
     wgmma_f16_n152<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
     wgmma_f16_n152<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
     wgmma_f16_n152<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
+  } else if constexpr (BM == 160) {
+    wgmma_f16_n160<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_f16_n160<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n160<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n160<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 168) {
     wgmma_f16_n168<SD>(acc, desc_sw128(a0), desc_sw128(b0));
     wgmma_f16_n168<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
@@ -631,6 +670,11 @@ __device__ __forceinline__ void stepF16(float (&acc)[BM / 2], uint32_t a0, uint3
     wgmma_f16_n136<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
     wgmma_f16_n136<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
     wgmma_f16_n136<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
+  } else if constexpr (BM == 112) {
+    wgmma_f16_n112<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_f16_n112<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16_n112<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16_n112<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 144) {
     wgmma_f16_n144<SD>(acc, desc_sw128(a0), desc_sw128(b0));
     wgmma_f16_n144<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
@@ -676,6 +720,13 @@ template <int SD> __device__ __forceinline__ void wgmma_f16h_n104(uint32_t (&d)[
     asm volatile("wgmma.mma_async.sync.aligned.m64n104k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25}, %26, %27, 1, 1, 1, 0, 0;\n" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),"+r"(d[24]),"+r"(d[25]) : "l"(da), "l"(db));
   }
 }
+template <int SD> __device__ __forceinline__ void wgmma_f16h_n112(uint32_t (&d)[28], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n112k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27}, %28, %29, 0, 1, 1, 0, 0;\n" : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),"=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]) : "l"(da), "l"(db));
+  } else {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n112k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27}, %28, %29, 1, 1, 1, 0, 0;\n" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),"+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]) : "l"(da), "l"(db));
+  }
+}
 template <int SD> __device__ __forceinline__ void wgmma_f16h_n128(uint32_t (&d)[32], uint64_t da, uint64_t db) {
   if constexpr (SD == 0) {
     asm volatile("wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, 0, 1, 1, 0, 0;\n" : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),"=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]) : "l"(da), "l"(db));
@@ -702,6 +753,13 @@ template <int SD> __device__ __forceinline__ void wgmma_f16h_n152(uint32_t (&d)[
     asm volatile("wgmma.mma_async.sync.aligned.m64n152k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37}, %38, %39, 0, 1, 1, 0, 0;\n" : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),"=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]),"=r"(d[32]),"=r"(d[33]),"=r"(d[34]),"=r"(d[35]),"=r"(d[36]),"=r"(d[37]) : "l"(da), "l"(db));
   } else {
     asm volatile("wgmma.mma_async.sync.aligned.m64n152k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37}, %38, %39, 1, 1, 1, 0, 0;\n" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),"+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),"+r"(d[32]),"+r"(d[33]),"+r"(d[34]),"+r"(d[35]),"+r"(d[36]),"+r"(d[37]) : "l"(da), "l"(db));
+  }
+}
+template <int SD> __device__ __forceinline__ void wgmma_f16h_n160(uint32_t (&d)[40], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n160k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39}, %40, %41, 0, 1, 1, 0, 0;\n" : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),"=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]),"=r"(d[32]),"=r"(d[33]),"=r"(d[34]),"=r"(d[35]),"=r"(d[36]),"=r"(d[37]),"=r"(d[38]),"=r"(d[39]) : "l"(da), "l"(db));
+  } else {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n160k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39}, %40, %41, 1, 1, 1, 0, 0;\n" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),"+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),"+r"(d[32]),"+r"(d[33]),"+r"(d[34]),"+r"(d[35]),"+r"(d[36]),"+r"(d[37]),"+r"(d[38]),"+r"(d[39]) : "l"(da), "l"(db));
   }
 }
 template <int SD> __device__ __forceinline__ void wgmma_f16h_n192(uint32_t (&d)[48], uint64_t da, uint64_t db) {
@@ -743,6 +801,11 @@ __device__ __forceinline__ void stepF16H(uint32_t (&acc)[BM / 4], uint32_t a0, u
     wgmma_f16h_n104<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
     wgmma_f16h_n104<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
     wgmma_f16h_n104<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
+  } else if constexpr (BM == 112) {
+    wgmma_f16h_n112<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_f16h_n112<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16h_n112<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16h_n112<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 128) {
     wgmma_f16h_n128<SD>(acc, desc_sw128(a0), desc_sw128(b0));
     wgmma_f16h_n128<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
@@ -763,6 +826,11 @@ __device__ __forceinline__ void stepF16H(uint32_t (&acc)[BM / 4], uint32_t a0, u
     wgmma_f16h_n152<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
     wgmma_f16h_n152<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
     wgmma_f16h_n152<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
+  } else if constexpr (BM == 160) {
+    wgmma_f16h_n160<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_f16h_n160<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_f16h_n160<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_f16h_n160<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BM == 192) {
     wgmma_f16h_n192<SD>(acc, desc_sw128(a0), desc_sw128(b0));
     wgmma_f16h_n192<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
@@ -3636,6 +3704,32 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
 
 DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  static const int exact1wMask = getenv("AF3_EXACT1W_MASK") ? atoi(getenv("AF3_EXACT1W_MASK")) : 31;
+  if (exact1wMask && alpha == 1.f && N == 768 && (K == 768 || K == 1536)) {
+    if ((exact1wMask & 1) && M > 896 && M <= 1008 && K == 1536) {
+      launchF16Ct<1, 112, 9, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc); return; // 12x9 = 108 CTAs (L=200 DOWN)
+    }
+    if ((exact1wMask & 2) && M > 1920 && M <= 2016) {
+      if (K == 768) launchF16Ct<2, 112, 7, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
+      else          launchF16Ct<2, 112, 7, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
+      return; // 6x18 = 108 CTAs (L=400 OUT/DOWN)
+    }
+    if ((exact1wMask & 4) && M > 2736 && M <= 3040) {
+      if (K == 768) launchF16Ct<2, 160, 6, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
+      else          launchF16Ct<2, 160, 6, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
+      return; // 6x19 = 114 CTAs exact (L=600 OUT/DOWN)
+    }
+    if ((exact1wMask & 8) && M > 3648 && M <= 4032) {
+      if (K == 768) launchF16Ct<3, 144, 5, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
+      else          launchF16Ct<3, 144, 5, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
+      return; // 4x28 = 112 CTAs (L=800 OUT/DOWN)
+    }
+    if ((exact1wMask & 16) && M > 5472 && M <= 6080) {
+      if (K == 768) launchF16Ct<4, 160, 4, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
+      else          launchF16Ct<4, 160, 4, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
+      return; // 3x38 = 114 CTAs exact (L=1200 OUT/DOWN)
+    }
+  }
   static const bool out1w = !(getenv("AF3_OUT1W") && !atoi(getenv("AF3_OUT1W")));
   if (out1w && N == 768 && (K == 768 || K == 1536)) {
     const int m64 = (M + 63) / 64, m128 = (M + 127) / 128, m192 = (M + 191) / 192;
@@ -3899,6 +3993,7 @@ inline bool useF16Qkv(int M, int K, int N) {
   return (stageMask() & 4) && K == 768 && N == 3072 && M >= 64 && M <= 1024;
 }
 DG90_IMPL void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
+  static const bool qkv200_144 = !(getenv("AF3_QKV200_144") && !atoi(getenv("AF3_QKV200_144")));
   const bool h = (dgemm16HaccMask() & 1) != 0;
   if (M <= 128)       launchF16Ct<1,  64, 12, 1>(x, wKMajor, out, M, 3072, 768, 1.f, h);
   else if (M <= 208)  launchF16Ct<1, 104,  9, 1>(x, wKMajor, out, M, 3072, 768, 1.f, h);
@@ -3906,6 +4001,7 @@ DG90_IMPL void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
   else if (M <= 384)  launchF16Ct<2,  96,  7, 1>(x, wKMajor, out, M, 3072, 768, 1.f, h);
   else if (M <= 512)  launchF16Ct<2, 128,  6, 1>(x, wKMajor, out, M, 3072, 768, 1.f, h);
   else if (M <= 768)  launchF16Ct<2, 192,  5, 1>(x, wKMajor, out, M, 3072, 768, 1.f, h);
+  else if (M <= 1008 && qkv200_144) launchF16Ct<3, 144, 5, 1, false, 768>(x, wKMajor, out, M, 3072, 768, 1.f, h);
   else                launchF16Ct<2, 256,  4, 1>(x, wKMajor, out, M, 3072, 768, 1.f, h);
 }
 
@@ -3950,7 +4046,9 @@ DG90_IMPL void runF16Out(const half* x, const half* wKMajor, half* out, int M, f
     launchF16Ws<1, 152, 5, true>(x, wKMajor, out, M, 768, 768, alpha, h);
     return;
   }
+  static const bool out200_112 = !(getenv("AF3_OUT200_112") && !atoi(getenv("AF3_OUT200_112")));
   if (M <= 512)       launchF16Ct<1,  64, 12, 1>(x, wKMajor, out, M, 768, 768, 1.f, h);
+  else if (M > 896 && M <= 1008 && out200_112) launchF16Ct<1, 112, 9, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, h);
   else if (M <= 1024) launchF16Ct<1, 128,  6, 1>(x, wKMajor, out, M, 768, 768, 1.f, h);
   else if (M > 1216 && M <= 1368 && OUT152) launchF16Ct<1, 152, 8, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, h);   // (9 row tiles: 108 CTAs, ST=8, K=768)
   else                launchF16Ct<1, 192,  5, 1>(x, wKMajor, out, M, 768, 768, 1.f, h);
