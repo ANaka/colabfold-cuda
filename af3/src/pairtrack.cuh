@@ -1137,7 +1137,29 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
   releaseScratch({ "trib." });
   if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 8);
 }
+// 128B-aligned Hopper triangle contraction row strides (WARP 22c280a0 + c2e089ff): logical contraction stays at
+// triangleContractM(n) while row stride widens to 128B (16b n >= 640; 8b m == 800 -> 896 and m == 1200 -> 1280).
+inline bool triangle16Ld() {
+  static const bool on = !(getenv("AF3_TRI16_LD") && !atoi(getenv("AF3_TRI16_LD")));
+  return on && hopperKernels() && !fp8TriHopper() && !fp8Tensor();
+}
+inline int triangle8LdGran() {
+  static const int g = getenv("AF3_TRI8_LD") ? atoi(getenv("AF3_TRI8_LD")) : -1;
+  return g;
+}
+inline int trianglePlaneM(int n);
+inline int triangleContractM(int n) { return trianglePlaneM(n); }
 inline int trianglePlaneSize(int n) {
+  const int m = trianglePlaneM(n);
+  if (n >= 640 && triangle16Ld() && (m * 2) % 128) return (m + 63) / 64 * 64;
+  const int g = triangle8LdGran();
+  if (g != 0 && n >= 512 && hopperKernels() && fp8TriHopper()) {
+    if (g > 0) return (m + g - 1) / g * g;
+    if (m == 1200) return 1280;
+  }
+  return m;
+}
+inline int trianglePlaneM(int n) {
   int np8 = (n + 15) / 16 * 16;
   {
     // Bump odd multiples of 16 to 32 only where cuBLASLt runs (skip <=384 when tc8::contractK runs and 400..528 when tc8::contract528K runs).
@@ -1372,8 +1394,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           e8Sat("trunk: triangle planes x1, 128 channels", a8, cs8 * C, cs8, (size_t)np8, (size_t)n);
           e8Sat("trunk: triangle planes x1, 128 channels", b8, cs8 * C, cs8, (size_t)np8, (size_t)n);
           const bool fuseTin8 = outgoing && tout90::canFuseTin8(n, np8);
-          if (outgoing && !fuseTin8) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true, n);
-          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true, n);
+          const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : np8;
+          if (outgoing && !fuseTin8) triContractTN(mC, np8, cs8, np8, cs8, C, alpha, a8, b8, pb, true, n);
+          else triContractTN(mC, np8, cs8, np8, cs8, C, alpha, b8, a8, pb, true, n);
           if (fuseTin8) {
             tout90::FUSE_TIN8.a8 = (uint8_t*)a8; tout90::FUSE_TIN8.b8 = (uint8_t*)b8;
           }
@@ -1443,8 +1466,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                     Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing)) {
           __nv_bfloat16* pb16 = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
           const bool fuseTin = outgoing && tout90::canFuseTin16(n, np8);
-          if (outgoing && !fuseTin) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
-          else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false);
+          const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : np8;
+          if (outgoing && !fuseTin) triContractTN(mC, np8, cs8, np8, cs8, C, alpha, a16, b16, pb16, false);
+          else triContractTN(mC, np8, cs8, np8, cs8, C, alpha, b16, a16, pb16, false);
           if (fuseTin) {
             tout90::FUSE_TIN16.a16 = a16; tout90::FUSE_TIN16.b16 = b16;
           }
@@ -2178,8 +2202,11 @@ struct GridJoinState {
 inline LF_TLS GridJoinState GRID_JOIN;
 
 inline int gridBiasStride(int n) {
-  static const int on = getenv("AF3_GRID_BIAS64") ? atoi(getenv("AF3_GRID_BIAS64")) : 1;
-  return (on && hopperKernels() && n > 832) ? ((n + 31) / 32 * 32) : ((n + 7) / 8 * 8);
+  static const int env = getenv("AF3_GBIAS_ALIGN") ? atoi(getenv("AF3_GBIAS_ALIGN")) : 0;
+  static const bool hop = hopperKernels();
+  const int a = (env == 8 || env == 16 || env == 32 || env == 64) ? env
+              : (!hop || n > 1400) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 64;
+  return (n + a - 1) / a * a;
 }
 
 template <class T>

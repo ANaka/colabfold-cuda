@@ -302,12 +302,21 @@ FL90_DEVI uint32_t ex2h2Quad8(uint32_t x) {
   p = __hfma2(f, p, __float2half2_rn(1.0f));
   return asU32(p) + (asU32(z) << 10) - 0x3D903C00u;
 }
-// 3-instruction FP16x2 Schraudolph exp2(x) (--approx only): clamp -14.96875 -> exact +0.0 on -inf, z in [1024, 2048) for x <= +16.0
-// (zero NaN/Inf/neg, monotonic, mean rel err -0.29%, std 1.97%; passes 30-struct L=600 & L=1200 16-bit seed-spread).
+// 3-op non-FTZ fma.rn.relu.f16x2 + shift5 masked PWL exp2 (--approx only):
+// bit-identical to clamp(-14.96875) + fma(32, 1503) + <<5 for all non-NaN half pairs d <= +16.0;
+// & 0x7FE07FE0u prevents NaN/+inf in one lane from leaking into the companion lane.
 FL90_DEVI uint32_t ex2h2Schraud(uint32_t x) {
-  const __half2 hx = __hmax2(asH2(x), __float2half2_rn(-14.96875f));
-  const __half2 z = __hfma2(hx, __float2half2_rn(32.0f), __float2half2_rn(1503.0f));
-  return (asU32(z) << 5) & 0x7FE07FE0u;
+  uint32_t z;
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(z) : "r"(x), "r"(0x00200020u), "r"(0x01df01dfu));
+  return (z << 5) & 0x7FE07FE0u;
+}
+// 2-op unmasked non-FTZ fma.rn.relu.f16x2 + shift5 PWL exp2 (--approx only):
+// ONLY safe when caller guards max/threshold with __hmax2_nan + __hgtu2_mask and poisons l on !(nf <= 65495.f).
+// Bit-identical to ex2h2Schraud on all valid non-NaN half pairs d <= +16.0.
+FL90_DEVI uint32_t ex2h2Schraud2(uint32_t x) {
+  uint32_t z;
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(z) : "r"(x), "r"(0x00200020u), "r"(0x01df01dfu));
+  return z << 5;
 }
 template <int EXP_FMA, int KK, int J>
 FL90_DEVI constexpr bool useExpFma() {
@@ -319,7 +328,8 @@ FL90_DEVI constexpr bool useExpFma() {
 }
 template <int EXP_FMA, int KK, int J>
 FL90_DEVI uint32_t evalExpH2(uint32_t d) {
-  if constexpr (EXP_FMA == 17) return ex2h2Schraud(d);
+  if constexpr (EXP_FMA == 18) return ex2h2Schraud2(d);
+  else if constexpr (EXP_FMA == 17) return ex2h2Schraud(d);
   else if constexpr (!useExpFma<EXP_FMA, KK, J>()) return ex2h2(d);
   else if constexpr (EXP_FMA == 1) return ex2h2Fma(d);
   else if constexpr (EXP_FMA == 5 || EXP_FMA == 6) return ex2h2Mid(d);
@@ -329,6 +339,7 @@ FL90_DEVI uint32_t evalExpH2(uint32_t d) {
 template <int EXP_FMA, int J>
 FL90_DEVI uint32_t evalExpH2K(uint32_t d, int kk) {
   if constexpr (EXP_FMA == 0) return ex2h2(d);
+  else if constexpr (EXP_FMA == 18) return ex2h2Schraud2(d);
   else if constexpr (EXP_FMA == 17) return ex2h2Schraud(d);
   else if constexpr (EXP_FMA == 6) {
     if constexpr (J == 1) return (kk & 1) ? ex2h2(d) : ex2h2Mid(d);

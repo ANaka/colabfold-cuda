@@ -1377,6 +1377,9 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
         CK(cudaMemsetAsync(a, 0, plane * C, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C, STREAM));
       }
+      // Skip padding column tiles past L on 128B-widened planes (WARP c2e089ff, AF3_TIN_LCOLS=1).
+      static const bool lcols = !(getenv("AF3_TIN_LCOLS") && !atoi(getenv("AF3_TIN_LCOLS")));
+      if (lcols && (L + 63) / 64 < p.tilesRow && Lp - (L / 64) * 64 > 32) setTilesRow(p, (L + 63) / 64);
       p.tiles = L * p.tilesRow;
     }
     // Pack the final 1..16 positions of four rows into one 64-position tile.

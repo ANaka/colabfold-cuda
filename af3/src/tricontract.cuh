@@ -183,25 +183,24 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
 inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                            const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p) {
   static const bool on = !(getenv("AF3_TC16_LT") && !atoi(getenv("AF3_TC16_LT"))) && hopperKernels();
-  if (!on || C != 128 || np <= 272 || ldA != np || ldC != np || csA != (size_t)np * np || csC != csA || (double)np * np * np >= 1e10) return false;
+  if (!on || C != 128 || np <= 272 || ldA < np || ldC != ldA || csA != (size_t)ldA * ldA || csC != csA || (double)np * np * np >= 1e10) return false;
   static const int tileEnv = getenv("AF3_TC16_LT_TILE") ? atoi(getenv("AF3_TC16_LT_TILE")) : -1;
-  // Real-fold ABBA verified on H100 PCIe (CUDA 12.8): np=800 tile 421 saves -41 ms (-31.6 ms trunk),
-  // np=1200 tile 227 saves -31.7 ms trunk, np=2048 tile 29 saves -240 us/call (~-253 ms over 11 passes);
-  // 608/1008/1408 stay on StridedEx.
+  // Real-fold ABBA verified on H100 PCIe (CUDA 12.8) + 128B-aligned ldA:
+  // np=800 (ld=832) tile 421 (-44.4 ms), np=1008 (ld=1024) StridedEx (-46.8 ms), np=1200 (ld=1216) tile 227 (-150.9 ms).
   const int wantTile = tileEnv >= 0 ? tileEnv : (np == 800 ? 421 : np == 1200 ? 227 : np == 2048 ? 29 : 0);
   if (!wantTile) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
-  static LF_TLS std::map<std::tuple<int, size_t, int, int>, Plan> plans;
+  static LF_TLS std::map<std::tuple<int, int, size_t, int, int>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-  auto it = plans.find({np, csA, C, wantTile});
+  auto it = plans.find({np, ldA, csA, C, wantTile});
   if (it == plans.end()) {
     Plan pl{};
     CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
-    CB(cublasLtMatrixLayoutCreate(&pl.l, CUDA_R_16BF, np, np, np));
+    CB(cublasLtMatrixLayoutCreate(&pl.l, CUDA_R_16BF, np, np, ldA));
     int batch = C; long long stride = (long long)csA;
     CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
     CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
@@ -220,7 +219,7 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
           splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
     }
-    it = plans.emplace(std::make_tuple(np, csA, C, wantTile), pl).first;
+    it = plans.emplace(std::make_tuple(np, ldA, csA, C, wantTile), pl).first;
   }
   if (!it->second.ok) return false;
   const Plan& pl = it->second;

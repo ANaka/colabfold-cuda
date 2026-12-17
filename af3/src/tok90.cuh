@@ -1361,6 +1361,7 @@ template <int EXP_FMA, int J>
 FL90_DEVI uint32_t tokEvalExp(uint32_t d, int kk) {
   (void)kk;
   if constexpr (EXP_FMA == 0) return ex2h2(d);
+  else if constexpr (EXP_FMA == 18) return fl90::ex2h2Schraud2(d);
   else if constexpr (EXP_FMA == 17) return fl90::ex2h2Schraud(d);
   else if constexpr (EXP_FMA == 16) {
     if constexpr (J == 1 || J == 2) return fl90::ex2h2Quad8(d);
@@ -1672,14 +1673,19 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       constexpr int FIRST_M = decltype(firstTag)::value;
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-      for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+      for (int nb = 1; nb < keys / 8; ++nb) {
+        if constexpr (EXP_FMA == 18) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+        else                         { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+      }
       if constexpr (PEAKS) {
-        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-        if (FIRST_M == 1 || __any_sync(~0u, __hgt2_mask(both, threshold))) {
-          both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-          both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+        __half2 both = (EXP_FMA == 18) ? __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1))
+                                       : __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        const uint32_t over = (EXP_FMA == 18) ? __hgtu2_mask(both, threshold) : __hgt2_mask(both, threshold);
+        if (FIRST_M == 1 || __any_sync(~0u, over)) {
+          both = (EXP_FMA == 18) ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)) : __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+          both = (EXP_FMA == 18) ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2)) : __hmax2(both, __shfl_xor_sync(~0u, both, 2));
           if constexpr (HACC_PV) both = __hadd2(both, __float2half2_rn(3.5f));
-          both = __hmax2(both, peaks);
+          both = (EXP_FMA == 18) ? __hmax2_nan(both, peaks) : __hmax2(both, peaks);
           const float2 nf = __half22float2(both);
           if constexpr (FIRST_M != 1) {
             const float2 of = __half22float2(peaks);
@@ -1878,6 +1884,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       const int i0 = q0 + warp * 16 + g, i1 = i0 + 8;
       if (i0 < n) {
         if (!isfinite(l0)) { ov = 0x80008000u; }
+        if constexpr (PEAKS && EXP_FMA == 18) { ov |= __hgtu2_mask(peaks, __float2half2_rn(65472.f)) & 0x8000u; }
 #pragma unroll
         for (int et = 0; et < 4; ++et) { ov |= (acc.o0[2 * et + 0] & 0x7c007c00u) + 0x04000400u; }
 #pragma unroll
@@ -1885,6 +1892,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       }
       if (i1 < n) {
         if (!isfinite(l1)) { ov = 0x80008000u; }
+        if constexpr (PEAKS && EXP_FMA == 18) { ov |= __hgtu2_mask(peaks, __float2half2_rn(65472.f)) & 0x80000000u; }
 #pragma unroll
         for (int et = 0; et < 4; ++et) { ov |= (acc.o0[2 * et + 1] & 0x7c007c00u) + 0x04000400u; }
 #pragma unroll
@@ -2317,7 +2325,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 #endif
   auto launch = [&](auto e8Tag) {
     constexpr bool E8 = decltype(e8Tag)::value;
-    const int tokEf = tokEfEnv >= 0 ? tokEfEnv : (tokHacc ? (p.approx ? 17 : (E8 && n > 640 ? 14 : 16)) : 0);
+    const int tokEf = tokEfEnv >= 0 ? tokEfEnv : (tokHacc ? (p.approx ? 18 : (E8 && n > 640 ? 14 : 16)) : 0);
     auto go = [&](auto lwTag, auto pipeTag, auto erelTag, auto haTag, auto efTag) {
       constexpr int LW = decltype(lwTag)::value, EF = decltype(efTag)::value;
       constexpr bool PP = decltype(pipeTag)::value, ER = decltype(erelTag)::value, HA = decltype(haTag)::value;
@@ -2330,7 +2338,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     auto goMode = [&](auto lwTag, auto pipeTag, auto erelTag) {
       constexpr bool PP = decltype(pipeTag)::value, ER = decltype(erelTag)::value;
       if constexpr (PP && !ER) {
-        if (tokHacc && tokEf == 17)      go(lwTag, pipeTag, erelTag, std::true_type{}, std::integral_constant<int, 17>{});
+        if (tokHacc && tokEf == 18)      go(lwTag, pipeTag, erelTag, std::true_type{}, std::integral_constant<int, 18>{});
         else if (tokHacc && tokEf == 16) go(lwTag, pipeTag, erelTag, std::true_type{}, std::integral_constant<int, 16>{});
         else if (tokHacc && tokEf == 14) go(lwTag, pipeTag, erelTag, std::true_type{}, std::integral_constant<int, 14>{});
         else if (tokHacc)                go(lwTag, pipeTag, erelTag, std::true_type{}, std::integral_constant<int, 0>{});

@@ -129,7 +129,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = 0x3c003c00u;
+  const uint32_t onesH2 = HACC_PV ? asU32(__float2half2_rn(1.f / p.outSc)) : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = onesH2;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -250,12 +251,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     auto fenceAcc = [&](Acc& a) {
       if constexpr (HACC_PV) { fenceR(a.o); fenceR(a.l); } else { fenceF(a.o); fenceF(a.l); }
     };
-    auto writeOut = [&](int qOff, const Acc& a) {
+    auto writeOut = [&](int qOff, const Acc& a, __half2 peaks) {
       const bool live = row0 + wg < p.rows;
       float inv0, inv1;
       if constexpr (HACC_PV) {
-        inv0 = p.outSc / __low2float(asH2(a.l[0]));
-        inv1 = p.outSc / __low2float(asH2(a.l[1]));
+        inv0 = 1.f / __low2float(asH2(a.l[0]));
+        inv1 = 1.f / __low2float(asH2(a.l[1]));
       } else {
         inv0 = 1.f / a.l[0]; inv1 = 1.f / a.l[2];
       }
@@ -288,6 +289,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
             uint32_t ov = (a.l[side] & 0x7c007c00u) + 0x04000400u;
 #pragma unroll
             for (int et = 0; et < 4; ++et) { ov |= (a.o[2 * et + side] & 0x7c007c00u) + 0x04000400u; }
+            if constexpr (EXP_FMA == 18) { ov |= __hgtu2_mask(peaks, __float2half2_rn(65472.f)) & (side ? 0x80000000u : 0x8000u); }
             if ((ov & 0x80008000u) != 0u && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
           }
         }
@@ -343,14 +345,19 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
           __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-          for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-          if (IS_FIRST || __any_sync(~0u, __hgt2_mask(x0, __low2half2(ts)) | __hgt2_mask(x1, __high2half2(ts)))) {
-            __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-            both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-            both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-            if constexpr (HACC_PV) both = __hadd2(both, __float2half2_rn(2.0f));
-            else if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
-            both = __hmax2(both, ps);
+          for (int nb = 1; nb < N / 8; ++nb) {
+            if constexpr (EXP_FMA == 18) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+            else                         { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+          }
+          const uint32_t over0 = (EXP_FMA == 18) ? (__hgtu2_mask(x0, __low2half2(ts)) | __hgtu2_mask(x1, __high2half2(ts)))
+                                                 : (__hgt2_mask(x0, __low2half2(ts))  | __hgt2_mask(x1, __high2half2(ts)));
+          if (IS_FIRST || __any_sync(~0u, over0)) {
+            __half2 both = (EXP_FMA == 18) ? __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1))
+                                           : __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+            both = (EXP_FMA == 18) ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)) : __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+            both = (EXP_FMA == 18) ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2)) : __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+            if constexpr (!HACC_PV && shift6) both = __hsub2(both, __float2half2_rn(6.0f));
+            both = (EXP_FMA == 18) ? __hmax2_nan(both, ps) : __hmax2(both, ps);
             const float2 nf = __half22float2(both);
             if constexpr (!IS_FIRST) {
               const float2 of = __half22float2(ps);
@@ -370,7 +377,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
                 as.l[0] *= c0s; as.l[1] *= c0s; as.l[2] *= c1s; as.l[3] *= c1s;
               }
             }
-            constexpr float thOff = HACC_PV ? 3.f : (shift6 ? 14.f : 8.f);
+            constexpr float thOff = HACC_PV ? 8.5f : (shift6 ? 14.f : 8.f);
             ts = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
             ps = both;
           }
@@ -436,7 +443,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         ++u;
         runSolo(tiles - 1, std::false_type{}, WL, std::false_type{}, WL, std::true_type{});
         ++u;
-        writeOut(q0, as);
+        writeOut(q0, as, ps);
         continue;
       }
     }
@@ -492,14 +499,19 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-      for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      if (IS_FIRST || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
-        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-        both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-        both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-        if constexpr (HACC_PV) both = __hadd2(both, __float2half2_rn(2.0f));
-            else if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
-        both = __hmax2(both, peaks);
+      for (int nb = 1; nb < N / 8; ++nb) {
+        if constexpr (EXP_FMA == 18) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+        else                         { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+      }
+      const uint32_t over = (EXP_FMA == 18) ? (__hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))
+                                            : (__hgt2_mask(x0, __low2half2(threshold))  | __hgt2_mask(x1, __high2half2(threshold)));
+      if (IS_FIRST || __any_sync(~0u, over)) {
+        __half2 both = (EXP_FMA == 18) ? __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1))
+                                       : __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        both = (EXP_FMA == 18) ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)) : __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+        both = (EXP_FMA == 18) ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2)) : __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+        if constexpr (!HACC_PV && shift6) both = __hsub2(both, __float2half2_rn(6.0f));
+        both = (EXP_FMA == 18) ? __hmax2_nan(both, peaks) : __hmax2(both, peaks);
         const float2 nf = __half22float2(both);
         if constexpr (!IS_FIRST) {
           const float2 of = __half22float2(peaks);
@@ -519,7 +531,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
             a.l[0] *= c0; a.l[1] *= c0; a.l[2] *= c1; a.l[3] *= c1;
           }
         }
-        constexpr float thOff = HACC_PV ? 3.f : (shift6 ? 14.f : 8.f);
+        constexpr float thOff = HACC_PV ? 8.5f : (shift6 ? 14.f : 8.f);
         threshold = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
         peaks = both;
       }
@@ -588,8 +600,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     ++u;
     runStep(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
     ++u;
-    writeOut(q0,      a0);
-    writeOut(q0 + BQ, a1);
+    writeOut(q0,      a0, peaks0);
+    writeOut(q0 + BQ, a1, peaks1);
   }
 #endif
 }
@@ -598,7 +610,7 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
                               int haccMode, cudaStream_t stream, bool usePdl) {
   static const int s16EfEnv = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : -1;
   const bool flHacc = (haccMode == 1 || haccMode == 2);
-  const int s16Ef = flHacc ? (p.approx ? 17 : (haccMode == 1 ? 14 : 16)) : (s16EfEnv >= 0 ? s16EfEnv : 14);
+  const int s16Ef = flHacc ? (p.approx ? 18 : (haccMode == 1 ? 14 : 16)) : (s16EfEnv >= 0 ? s16EfEnv : 14);
   constexpr size_t SMEM = 215120;
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -610,7 +622,7 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
   };
   auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
     constexpr int EF = decltype(efTag)::value;
-    if constexpr (EF == 17) {
+    if constexpr (EF == 18) {
       go(lastTag, rhTag, efTag, soloTag, std::true_type{});
     } else if constexpr (EF == 16) {
       if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
@@ -623,7 +635,7 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
     }
   };
   auto goEf = [&](auto lastTag, auto rhTag, auto soloTag) {
-    if (s16Ef == 17)      goHa(lastTag, rhTag, std::integral_constant<int, 17>{}, soloTag);
+    if (s16Ef == 18)      goHa(lastTag, rhTag, std::integral_constant<int, 18>{}, soloTag);
     else if (s16Ef == 16) goHa(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
     else if (s16Ef == 14) goHa(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag);
     else if (s16Ef == 6)  goHa(lastTag, rhTag, std::integral_constant<int, 6>{}, soloTag);
@@ -671,7 +683,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = 0x3c003c00u;
+  const uint32_t onesH2 = HACC_PV ? asU32(__float2half2_rn(1.f / p.outSc)) : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = onesH2;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -771,12 +784,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     auto fenceAcc = [&](Acc& a) {
       if constexpr (HACC_PV) { fenceR(a.o); fenceR(a.l); } else { fenceF(a.o); fenceF(a.l); }
     };
-    auto writeOut = [&](int qOff, const Acc& a) {
+    auto writeOut = [&](int qOff, const Acc& a, __half2 peaks) {
       const bool live = row0 + wg < p.rows;
       float inv0, inv1;
       if constexpr (HACC_PV) {
-        inv0 = p.outSc / __low2float(asH2(a.l[0]));
-        inv1 = p.outSc / __low2float(asH2(a.l[1]));
+        inv0 = 1.f / __low2float(asH2(a.l[0]));
+        inv1 = 1.f / __low2float(asH2(a.l[1]));
       } else {
         inv0 = 1.f / a.l[0]; inv1 = 1.f / a.l[2];
       }
@@ -809,6 +822,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
             uint32_t ov = (a.l[side] & 0x7c007c00u) + 0x04000400u;
 #pragma unroll
             for (int et = 0; et < 4; ++et) { ov |= (a.o[2 * et + side] & 0x7c007c00u) + 0x04000400u; }
+            if constexpr (EXP_FMA == 18) { ov |= __hgtu2_mask(peaks, __float2half2_rn(65472.f)) & (side ? 0x80000000u : 0x8000u); }
             if ((ov & 0x80008000u) != 0u && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
           }
         }
@@ -860,14 +874,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
           constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
           __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-          for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-          if (IS_FIRST || __any_sync(~0u, __hgt2_mask(x0, __low2half2(ts)) | __hgt2_mask(x1, __high2half2(ts)))) {
-            __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-            both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-            both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-            if constexpr (HACC_PV) both = __hadd2(both, __float2half2_rn(2.0f));
-            else if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
-            both = __hmax2(both, ps);
+          for (int nb = 1; nb < N / 8; ++nb) {
+            if constexpr (EXP_FMA == 18) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+            else                         { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+          }
+          const uint32_t over0 = (EXP_FMA == 18) ? (__hgtu2_mask(x0, __low2half2(ts)) | __hgtu2_mask(x1, __high2half2(ts)))
+                                                 : (__hgt2_mask(x0, __low2half2(ts))  | __hgt2_mask(x1, __high2half2(ts)));
+          if (IS_FIRST || __any_sync(~0u, over0)) {
+            __half2 both = (EXP_FMA == 18) ? __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1))
+                                           : __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+            both = (EXP_FMA == 18) ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)) : __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+            both = (EXP_FMA == 18) ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2)) : __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+            if constexpr (!HACC_PV && shift6) both = __hsub2(both, __float2half2_rn(6.0f));
+            both = (EXP_FMA == 18) ? __hmax2_nan(both, ps) : __hmax2(both, ps);
             const float2 nf = __half22float2(both);
             if constexpr (!IS_FIRST) {
               const float2 of = __half22float2(ps);
@@ -887,7 +906,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
                 as.l[0] *= c0s; as.l[1] *= c0s; as.l[2] *= c1s; as.l[3] *= c1s;
               }
             }
-            constexpr float thOff = HACC_PV ? 3.f : (shift6 ? 14.f : 8.f);
+            constexpr float thOff = HACC_PV ? 8.5f : (shift6 ? 14.f : 8.f);
             ts = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
             ps = both;
           }
@@ -953,7 +972,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
         ++u;
         runSolo(tiles - 1, std::false_type{}, WL, std::false_type{}, WL, std::true_type{});
         ++u;
-        writeOut(q0, as);
+        writeOut(q0, as, ps);
         continue;
       }
     }
@@ -1001,14 +1020,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-      for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      if (IS_FIRST || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
-        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-        both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-        both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-        if constexpr (HACC_PV) both = __hadd2(both, __float2half2_rn(2.0f));
-            else if constexpr (shift6) both = __hsub2(both, __float2half2_rn(6.0f));
-        both = __hmax2(both, peaks);
+      for (int nb = 1; nb < N / 8; ++nb) {
+        if constexpr (EXP_FMA == 18) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+        else                         { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+      }
+      const uint32_t over = (EXP_FMA == 18) ? (__hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))
+                                            : (__hgt2_mask(x0, __low2half2(threshold))  | __hgt2_mask(x1, __high2half2(threshold)));
+      if (IS_FIRST || __any_sync(~0u, over)) {
+        __half2 both = (EXP_FMA == 18) ? __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1))
+                                       : __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        both = (EXP_FMA == 18) ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)) : __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+        both = (EXP_FMA == 18) ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2)) : __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+        if constexpr (!HACC_PV && shift6) both = __hsub2(both, __float2half2_rn(6.0f));
+        both = (EXP_FMA == 18) ? __hmax2_nan(both, peaks) : __hmax2(both, peaks);
         const float2 nf = __half22float2(both);
         if constexpr (!IS_FIRST) {
           const float2 of = __half22float2(peaks);
@@ -1028,7 +1052,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
             a.l[0] *= c0; a.l[1] *= c0; a.l[2] *= c1; a.l[3] *= c1;
           }
         }
-        constexpr float thOff = HACC_PV ? 3.f : (shift6 ? 14.f : 8.f);
+        constexpr float thOff = HACC_PV ? 8.5f : (shift6 ? 14.f : 8.f);
         threshold = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
         peaks = both;
       }
@@ -1097,8 +1121,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     ++u;
     runStep(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
     ++u;
-    writeOut(q0,      a0);
-    writeOut(q0 + BQ, a1);
+    writeOut(q0,      a0, peaks0);
+    writeOut(q0 + BQ, a1, peaks1);
   }
 #endif
 }
@@ -1107,7 +1131,7 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
                              int haccMode, cudaStream_t stream, bool usePdl) {
   static const int s8EfEnv = getenv("AF3_FL_S8_EF") ? atoi(getenv("AF3_FL_S8_EF")) : -1;
   const bool flHacc = (haccMode == 1 || haccMode == 2);
-  const int s8Ef = flHacc ? (p.approx ? 17 : (haccMode == 1 ? 14 : 16)) : (s8EfEnv >= 0 ? s8EfEnv : 14);
+  const int s8Ef = flHacc ? (p.approx ? 18 : (haccMode == 1 ? 14 : 16)) : (s8EfEnv >= 0 ? s8EfEnv : 14);
   constexpr size_t SMEM = 198752;
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -1119,7 +1143,7 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
   };
   auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
     constexpr int EF = decltype(efTag)::value;
-    if constexpr (EF == 17) {
+    if constexpr (EF == 18) {
       go(lastTag, rhTag, efTag, soloTag, std::true_type{});
     } else if constexpr (EF == 16) {
       if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
@@ -1132,7 +1156,7 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
     }
   };
   auto goEf = [&](auto lastTag, auto rhTag, auto soloTag) {
-    if (s8Ef == 17)      goHa(lastTag, rhTag, std::integral_constant<int, 17>{}, soloTag);
+    if (s8Ef == 18)      goHa(lastTag, rhTag, std::integral_constant<int, 18>{}, soloTag);
     else if (s8Ef == 16) goHa(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
     else if (s8Ef == 14) goHa(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag);
     else if (s8Ef == 6)  goHa(lastTag, rhTag, std::integral_constant<int, 6>{}, soloTag);

@@ -85,12 +85,18 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
                              uint32_t (&S)[16], PVAcc4x4& acc, __half2& peaks, __half2& threshold) {
   __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-  for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-  if (IS_FIRST || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
-    __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-    both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-    both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-    both = __hmax2(both, peaks);
+  for (int nb = 1; nb < N / 8; ++nb) {
+    if constexpr (APPROX) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+    else                  { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+  }
+  const uint32_t over = APPROX ? (__hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))
+                               : (__hgt2_mask(x0, __low2half2(threshold))  | __hgt2_mask(x1, __high2half2(threshold)));
+  if (IS_FIRST || __any_sync(~0u, over)) {
+    __half2 both = APPROX ? __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1))
+                          : __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+    both = APPROX ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)) : __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+    both = APPROX ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2)) : __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+    both = APPROX ? __hmax2_nan(both, peaks) : __hmax2(both, peaks);
     const float2 nf = __half22float2(both);
     if constexpr (!IS_FIRST) {
       const float2 of = __half22float2(peaks);
@@ -108,7 +114,7 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
     const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
     const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-    constexpr int EF = APPROX ? 17 : 16;
+    constexpr int EF = APPROX ? 18 : 16;
     S[4 * kk + 0] = evalExpH2<EF, 0, 0>(d0);
     S[4 * kk + 2] = evalExpH2<EF, 0, 2>(d2);
     S[4 * kk + 1] = evalExpH2<EF, 0, 1>(d1);
@@ -186,8 +192,9 @@ FL90_DEVI void loadQK8_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
   wgCommit();
 }
 
+template <bool APPROX>
 FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
-                           int warp, int g, int tig, const PVAcc4x4& acc) {
+                           int warp, int g, int tig, const PVAcc4x4& acc, __half2 peaks) {
   const bool live = row0 + wg < p.rows;
   const float inv0 = acc.inv(0, 1.f), inv1 = acc.inv(1, 1.f);
   uint32_t bad = 0u;
@@ -209,6 +216,7 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
                                 + (size_t)i * p.outPosStride + h * 32 + tig * 8) = out4;
       bad |= expCarry2_4(acc.sideSum(r, side));
+      if constexpr (APPROX) { bad |= __hgtu2_mask(peaks, __float2half2_rn(65472.f)) & (side ? 0x80000000u : 0x8000u); }
     }
   }
   if ((bad & 0x80008000u) && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
@@ -394,9 +402,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       STEP3_16(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP3_16(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_16
-      writeOut4x4(p, row0, wg, h, q0, warp, g, tig, a0);
-      writeOut4x4(p, row0, wg, h, q0 + BQ, warp, g, tig, a1);
-      writeOut4x4(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0, warp, g, tig, a0, peaks0);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, peaks1);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, peaks2);
     } else {
       PVAcc4x4 a0{}, a1{}, a2{}, a3{};
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
@@ -440,10 +448,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       STEP4_16(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP4_16(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP4_16
-      writeOut4x4(p, row0, wg, h, q0, warp, g, tig, a0);
-      writeOut4x4(p, row0, wg, h, q0 + BQ, warp, g, tig, a1);
-      writeOut4x4(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2);
-      writeOut4x4(p, row0, wg, h, q0 + 3 * BQ, warp, g, tig, a3);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0, warp, g, tig, a0, peaks0);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, peaks1);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, peaks2);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0 + 3 * BQ, warp, g, tig, a3, peaks3);
     }
   }
 #endif
@@ -599,9 +607,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       STEP3_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP3_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_8
-      writeOut4x4(p, row0, wg, h, q0, warp, g, tig, a0);
-      writeOut4x4(p, row0, wg, h, q0 + BQ, warp, g, tig, a1);
-      writeOut4x4(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0, warp, g, tig, a0, peaks0);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, peaks1);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, peaks2);
     } else {
       PVAcc4x4 a0{}, a1{}, a2{}, a3{};
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
@@ -645,10 +653,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       STEP4_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP4_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP4_8
-      writeOut4x4(p, row0, wg, h, q0, warp, g, tig, a0);
-      writeOut4x4(p, row0, wg, h, q0 + BQ, warp, g, tig, a1);
-      writeOut4x4(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2);
-      writeOut4x4(p, row0, wg, h, q0 + 3 * BQ, warp, g, tig, a3);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0, warp, g, tig, a0, peaks0);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, peaks1);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, peaks2);
+      writeOut4x4<APPROX>(p, row0, wg, h, q0 + 3 * BQ, warp, g, tig, a3, peaks3);
     }
   }
 #endif
