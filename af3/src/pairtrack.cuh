@@ -621,6 +621,14 @@ __global__ void centerNormStreamK(const float* prod, TO* out, size_t r0, size_t 
   }
 }
 
+inline int gridChainMax() {
+  static const int v = getenv("AF3_CHAIN_MAX") ? atoi(getenv("AF3_CHAIN_MAX")) : (1 << 30);
+  return v;
+}
+inline int gridLeanChainMode() {
+  static const int v = getenv("AF3_GRID_LEAN_CHAIN") ? atoi(getenv("AF3_GRID_LEAN_CHAIN")) : 2;
+  return v;
+}
 inline LF_TLS bool TIGHT_STACK = false;          // the template stack on a trunk short of room (triangle, templateEmbedding)
 constexpr size_t CHUNK = (size_t)64 << 20;   // elements in a chunk tensor
 constexpr size_t NEVER_WHOLE = ~(size_t)0;     // (transition's rowsMost: always in chunks)
@@ -2090,7 +2098,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // was its own branch and lever (grid.whole): 1.6-2.0% of a fold at 256-1,536 tokens, and at 3,072 and 4,096 on a
       // GH200 1.3% and 1.0% for 11 and 15 GB (and on a 40 GB A100 at 3,072 the 24 GB that crowded the card: 168 s
       // against 117)
-      const bool lean = shortPair(pairs, C) || mg::splitting(pair);
+      const bool rawLean = shortPair(pairs, C) || mg::splitting(pair);
+      static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
+      static const bool chainAll = !(getenv("AF3_GRID_CHAIN") && atoi(getenv("AF3_GRID_CHAIN")) == 1);
+      const size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
+      const size_t wholeBytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half);
+      const size_t leanTail = (size_t)n % 256;
+      const bool leanTailOk = chainAll || leanTail == 0 || (leanTail >= 64 && leanTail * n >= (size_t)h90Min() * h90Min());
+      // (grid-only shortPair exception above 1,400 tokens: shortPair's 18x f32-pair threshold triggers at 3,072/4,096 even when
+      // a 21.5 GB whole-grid qkvg+gathered buffer fits cleanly after tri. scratch is released. AF3_GRID_LEAN_CHAIN=0 disables,
+      // =1 enables goutgGin90+goutTrans, =2 (default) also enables toutGin90)
+      const bool canLeanWhole = rawLean && !TIGHT_STACK && !mg::splitting(pair) && gridLeanChainMode() > 0 && chain &&
+          hopperKernels() && !f8 && PAIR16 && MASK_ALL_ONES && C == 128 && Wd == 128 && heads == 4 &&
+          !outBias && !gateBias && n > 1400 && n <= gridChainMax() &&
+          (fusedRowGin || fusedColGin || (leanTailOk && lever("grid.chain", wholeBytes, {"grid.qkvg", "grid.gathered"})));
+      const bool lean = rawLean && !canLeanWhole;
       if (fusedGin) {
         // toutGin90K / goutgGin90K already wrote bias with inline zero-padding to stride
       } else if (lean) {
@@ -2109,9 +2131,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // as many rows a chunk (up to 256) as what is free allows, where 64M elements is ~18 rows at 6,916 tokens: 43,120
       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
       // token pass
-      const size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
       size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
-      R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+      if (canLeanWhole) R = n;
+      else R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
       // (H100A a19a7e2a, ported by opus: the row cap above was sized for standalone projections - at 783 tokens 669 rows,
       // at 1,305 401 - and every Hopper fusion that hands one grid's projection to the next (goutgGin90's column input,
       // GATE_OUT) needs the WHOLE grid in one chunk. Where memory allows and the old last chunk would still have run the
@@ -2119,13 +2141,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // default) also where that last chunk was under 64 rows - 725-756, 1,025-1,055 and 1,255-1,285 tokens, 1,044's 502 + 502
       // + 40 - for which one chunk of n rows runs the Hopper forms on every row; toutGin90's arming test below asks the same;
       // =1: only where the old last chunk already ran them. The chunk costs 1,280 n (n - R) bytes more, through the lever)
-      static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
-      if (chain && !lean && !f8 && n <= 1400 && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
+      const int chainLimit = (hopperKernels() && PAIR16 && MASK_ALL_ONES && heads == 4) ? gridChainMax() : std::min(gridChainMax(), 1400);
+      if (chain && !lean && !f8 && n <= chainLimit && R == maxR && R < (size_t)n && C == 128 && Wd == 128 && !mg::splitting(pair)) {
         const size_t last = n % R ? n % R : R;
         const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half);
         // (AF3_GRID_CHAIN=2, default: also where the old last chunk was too short for the Hopper forms - 1,044 tokens chunked
         // 502 + 502 + 40 - since one chunk of n rows runs them on every row; =1: only where it already did, as before)
-        static const bool chainAll = !(getenv("AF3_GRID_CHAIN") && atoi(getenv("AF3_GRID_CHAIN")) == 1);
         if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) && !outBias && !gateBias &&
             lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered"}))
           R = n;
@@ -2234,8 +2255,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (fl90::GATE_OUT.in && !fl90::GATE_OUT.out) { fprintf(stderr, "grid attention: gin90 wrote no gate and no kernel after it made one\n"); lfExit(1); }
         fl90::GATE_OUT = fl90::GateOut{};
       }
-      // (on a card short of room given back: the next triangle's blocks size themselves by what is free)
-      if (lean) releaseScratch({ "grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8" });
+      // (on a card short of room given back: the next triangle's blocks size themselves by what is free; keep live across row->col goutgGin90 handoff)
+      if (rawLean && !gout90::FUSE_GIN.done) releaseScratch({ "grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8" });
       if (mg::splitting(pair)) mg::exchange(tr, n, C, PAIR16 ? 2 : 4, n, 1);
       return;
     }
@@ -2519,8 +2540,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   if constexpr (std::is_same_v<T, half>) {
     static const int toutGinMode = getenv("AF3_TOUT_GIN") ? atoi(getenv("AF3_TOUT_GIN")) : 1;
     const size_t pairs = (size_t)n * n;
+    const bool shortP = shortPair(pairs, C);
+    const bool allowLeanTg = shortP && gridLeanChainMode() >= 2 && !TIGHT_STACK && !mg::splitting(pair) && n > 1400;
     if (toutGinMode > 0 && hopperKernels() && PAIR16 && C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO &&
-        !RESIDUAL_UNTRANSPOSED && !releaseBetween && !TIGHT_STACK && !shortPair(pairs, C) && gridFusedFits() &&
+        !RESIDUAL_UNTRANSPOSED && ((!releaseBetween && !shortP) || allowLeanTg) && !TIGHT_STACK && gridFusedFits() &&
         MASK_ALL_ONES && n >= h90TriMin() && n >= h90Min() && M.has(pre + ".pairAttention1.heads")) {
       const int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
       const int Wd = heads * D;
@@ -2537,8 +2560,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // (8-bit: row gin fused into toutGin90K up to 1,400 tokens, as neon 989d9ade - was 13 * BK = 832. GH200 8b totals -34 / -70 /
         // -55 ms at 1,000 / 1,200 / 1,400; not bit-identical (the fused path's own Q/K rounding) but as close to the 16-bit fold or
         // closer: CA RMSD 0.709 vs 0.713, 0.797 vs 0.926, 2.447 vs 2.633 A. AF3_CHAIN8_MAX=832: the old bound)
-        static const int ext8 = std::min(1400, getenv("AF3_CHAIN8_MAX") ? atoi(getenv("AF3_CHAIN8_MAX")) : 1400);
-        const bool extend = k8 ? q8 && n <= ext8 : n <= 1400;
+        static const int ext8 = std::min(gridChainMax(), getenv("AF3_CHAIN8_MAX") ? atoi(getenv("AF3_CHAIN8_MAX")) : gridChainMax());
+        const bool extend = k8 ? q8 && n <= ext8 : n <= gridChainMax();
         if (chain && extend && R == maxR && R < (size_t)n) {
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
@@ -2546,8 +2569,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           static const bool chainAll = !(getenv("AF3_GRID_CHAIN") && atoi(getenv("AF3_GRID_CHAIN")) == 1);   // (as the grid's own, above)
           if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
               !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
-              !hasW(pre + ".pairAttention2.gatingQueryBias") &&
-              lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))
+              !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
+              lever(allowLeanTg ? "grid.toutChain" : "grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))
             R = n;
         }
         // (8-bit from any size: the 320-token floor predates toutGin90K's next-tile prefetch - since, fused wins at 128-261 tokens
@@ -2570,7 +2593,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
   tout90::FUSE_TIN16 = {};
-  if (!tout90::FUSE_GIN.done) tout90::FUSE_GIN = {};
+  if (!tout90::FUSE_GIN.done) {
+    tout90::FUSE_GIN = {};
+    if (releaseBetween) releaseScratch({ "tg." });
+  }
   if (releaseBetween) releaseScratch({ "tri.", "trib." });
   // (Mol-1's PairMixer blocks carry no triangle attention, and run without it)
   bool transDone = false;
@@ -2579,7 +2605,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     if constexpr (std::is_same_v<T, half>) {
       const std::string colPre = pre + ".pairAttention2";
       if (!mg::splitting(pair) && PAIR16 && C == 128 && heads == 4 && D == 32 && !RESIDUAL_INTO && MASK_ALL_ONES &&
-          !hasW(colPre + ".gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias")) {
+          !hasW(colPre + ".gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
+          !hasW(colPre + ".outputProjectionBias")) {
         std::string colQkvg = qkvgWeight(colPre, C, heads * D, true);
         std::string colWb = paddedColumns(colPre + ".pairBiasProjection", C, heads, 16);
         gout90::FUSE_GIN = {};
@@ -2608,7 +2635,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     transDone = gout90::FUSE_TRANS.doneRows == (size_t)n * n;
     if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "pairUpdates: partial goutTrans90 fusion\n"); lfExit(1); }
     gout90::FUSE_TRANS = {};
-    if (releaseBetween) releaseScratch({ "grid." });
+    if (releaseBetween) releaseScratch({ "grid.", "tg." });
   }
   if (!transDone) {
     if (mg::splitting(pair)) {       // (multi-GPU: this rank's rows, then the others')

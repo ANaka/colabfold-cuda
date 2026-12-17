@@ -4155,8 +4155,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const long perEnv = getenv("AF3_FL_PER") ? atol(getenv("AF3_FL_PER")) : -1L; // -1=auto, 0=off, >0=override
   const bool autoSliceBase = (D == 32 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half> &&
-                              sms >= 132 && heads == 4 && n >= 1345 && n <= 1400 && rows == (size_t)n &&
-                              GATE_OUT.in && (!GATE_OUT.k8 || GATE_OUT.q8));
+                              heads == 4 && rows == (size_t)n &&
+                              GATE_OUT.in && (!GATE_OUT.k8 || GATE_OUT.q8) &&
+                              ((sms >= 132 && n >= 1345 && n <= 1400) || n >= 3072));
   bool will4x3Rh = false;
   if (autoSliceBase) {
     const PvHaccPlan plA = pvHaccPlan(n, heads, D, GATE_OUT.k8, GATE_OUT.q8);
@@ -4171,7 +4172,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     }
   }
   const bool autoSlice = autoSliceBase && !will4x3Rh;
-  const size_t per = perEnv > 0 ? (size_t)perEnv : (perEnv == 0 ? ((size_t)1 << 20) : (autoSlice ? (size_t)360 : ((size_t)1 << 20)));
+  const size_t autoPer = n >= 3072 ? (size_t)(2 * sms) : (size_t)360;
+  const size_t per = perEnv > 0 ? (size_t)perEnv : (perEnv == 0 ? ((size_t)1 << 20) : (autoSlice ? autoPer : ((size_t)1 << 20)));
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     Params p;
