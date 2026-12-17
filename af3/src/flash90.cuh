@@ -24,6 +24,106 @@ inline bool pvOverflowed() {
   if (v) { CK(cudaMemset(pvOvfDev(), 0, sizeof(unsigned))); }
   return v != 0u;
 }
+// Single source of truth for PV_HACC + 4x3 + power-of-two V-scaling (2^-k, default k=4 -> 1/16):
+// shared by V-producers (pvHaccVScale) and flash90::runR() dispatch so producer and consumer cannot drift.
+struct PvHaccPlan {
+  int mode = 0;        // 0=FP32 PV, 1=HACC+EF14, 2=HACC+EF16
+  bool use4x3 = false; // true iff 4x3 runs (requires mode==1||2)
+  int vScaleK = 0;     // 0=unscaled, >0 => V written as 2^-vScaleK and undone by p.outSc = 2^vScaleK
+  float vScale() const { return vScaleK > 0 ? ldexpf(1.f, -vScaleK) : 1.f; }
+};
+inline int pvHaccVScaleK() {
+  static const int kEnv = getenv("AF3_FL_PV_VSCALE_K") ? atoi(getenv("AF3_FL_PV_VSCALE_K")) : 4;
+  return kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
+}
+inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
+  PvHaccPlan pl{};
+  if (D != 32 || heads != 4 || PV_HACC_OFF || PV_HACC_HOLD) return pl;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (sms < 114) return pl;
+  static const bool s600_4x2 = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
+  static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
+  static const int fl4x3Env = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
+  static const bool long4x3On = !(getenv("AF3_FL_LONG_4X3") && !atoi(getenv("AF3_FL_LONG_4X3")));
+  const int qt1 = (n + BQ - 1) / BQ;
+  if (qt1 < 4) return pl;
+  if (!k8) {
+    if (n < (s600_4x2 ? 577 : 641)) return pl;
+    if (sms == 114 && n >= 769 && n <= 784) return pl; // long13Half path
+    if (n >= 705 && n <= 768) return pl;               // keepKV path
+    static const bool lbOn = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
+    if (lbOn && n >= 769 && n <= 832) return pl;       // balancedQueries path
+    static const int s16_4x2Env = getenv("AF3_FL_S16_4X2") ? atoi(getenv("AF3_FL_S16_4X2")) : 1;
+    if (s16_4x2Env == 0) return pl;
+    static const char* s16EfEnv = getenv("AF3_FL_S16_EF");
+    const int mode4x3 = pvHaccEnv ? atoi(pvHaccEnv) : (s16EfEnv ? 0 : 2);
+    const bool want4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= 17 && (n <= 1400 || long4x3On));
+    if (want4x3 && (mode4x3 == 1 || mode4x3 == 2)) {
+      pl.mode = (fl4x3Env > 0) ? fl4x3Env : mode4x3;
+      pl.use4x3 = true;
+      pl.vScaleK = pvHaccVScaleK();
+      return pl;
+    }
+    static const int flHaccEnv16 = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : 1;
+    const bool flHacc = (n <= 2047) && (flHaccEnv16 != 0);
+    const int s16Ef = s16EfEnv ? atoi(s16EfEnv) : (flHacc ? 16 : 14);
+    if (flHacc && (s16Ef == 16 || s16Ef == 14)) {
+      pl.mode = (s16Ef == 14) ? 1 : 2;
+      pl.vScaleK = pvHaccVScaleK();
+    }
+    return pl;
+  } else {
+    if (!q8) return pl;
+    if (!(n >= 769 || (s600_4x2 && n >= 577 && n <= 640))) return pl;
+    static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
+    if (!s8_4x2Env) return pl;
+    static const char* s8EfEnv = getenv("AF3_FL_S8_EF");
+    const int mode4x3 = pvHaccEnv ? atoi(pvHaccEnv) : (s8EfEnv ? 0 : 2);
+    const bool want4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && n >= 961 && (n <= 1400 || long4x3On));
+    if (want4x3 && (mode4x3 == 1 || mode4x3 == 2)) {
+      pl.mode = (fl4x3Env > 0) ? fl4x3Env : mode4x3;
+      pl.use4x3 = true;
+      pl.vScaleK = pvHaccVScaleK();
+      return pl;
+    }
+    static const int flHaccEnv8 = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : -1;
+    const bool flHacc = (n <= 2047) && (flHaccEnv8 >= 0 ? (flHaccEnv8 != 0) : (n > 640));
+    const int s8Ef = s8EfEnv ? atoi(s8EfEnv) : (flHacc ? 16 : 14);
+    if (flHacc && (s8Ef == 16 || s8Ef == 14)) {
+      pl.mode = (s8Ef == 14) ? 1 : 2;
+      pl.vScaleK = pvHaccVScaleK();
+    }
+    return pl;
+  }
+}
+inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
+  return pvHaccPlan(n, heads, D, k8, q8).vScale();
+}
+inline void checkPvHaccScale(float outSc, int n) {
+  const int vsk = pvHaccVScaleK();
+  if (vsk > 0 && GATE_OUT.in && outSc == 1.f) {
+    fprintf(stderr, "flash90: PV_HACC ran on unscaled V while AF3_FL_PV_VSCALE_K=%d (n=%d)\n", vsk, n);
+    lfExit(1);
+  }
+}
+// Exact CTA item count for Hopper 4x3 / 4x2 pair attention at n > 1400 (0 if ineligible).
+inline int rowItems(int n, int rows, int heads, bool k8, bool q8) {
+  if (heads != 4 || rows <= 0 || n <= 1400) return 0;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (sms < 114) return 0;
+  if (!k8) {
+    static const int s16_4x2Env = getenv("AF3_FL_S16_4X2") ? atoi(getenv("AF3_FL_S16_4X2")) : 1;
+    if (s16_4x2Env == 0) return 0;
+  } else {
+    static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
+    if (!q8 || !s8_4x2Env) return 0;
+  }
+  const int qt1 = (n + BQ - 1) / BQ;
+  if (qt1 < 4) return 0;
+  const PvHaccPlan pl = pvHaccPlan(n, heads, 32, k8, q8);
+  const int qtp = pl.use4x3 ? ((qt1 + 2) / 3) : ((qt1 + 1) / 2);
+  return ((rows + 3) / 4) * heads * qtp;
+}
 
 // where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
 // blocks (at 70 tokens flashGrid2R's many small blocks are ahead: 13 against 15 us)
@@ -726,6 +826,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = 1.f;
     p.noGate = false;
     if constexpr (D == 32 && std::is_same_v<OT, half>) { if (GATE_OUT.in) { p.noGate = true; GATE_OUT.att = true; } }
+    const float vScale = (D == 32 && std::is_same_v<OT, half> && GATE_OUT.in) ? GATE_OUT.vScale : 1.f;
+    struct VScaleGuard {
+      float vs; bool ok = false; int n;
+      ~VScaleGuard() { if (vs != 1.f && !ok) { fprintf(stderr, "flash90: scaled V (%g) reached non-PV_HACC consumer (n=%d)\n", vs, n); lfExit(1); } }
+    } vsg{vScale, false, n};
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
     if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1) {
       static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
@@ -830,13 +935,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           static const int s16NstEnv = getenv("AF3_FL_S16_NST") ? atoi(getenv("AF3_FL_S16_NST")) : 0;
           const bool use4x2 = (s16_4x2Env != 0) && qt1 >= 4;
           const bool useQq = !use4x2 && (s16QqEnv != 0) && qt1 >= 16 && ((qt1 & 1) == 0);
-          static const char* s16EfEnv4 = getenv("AF3_FL_S16_EF");
-          static const char* pvHaccEnv16 = getenv("AF3_FL_PV_HACC");
-          static const int pvHaccMode16 = pvHaccEnv16 ? atoi(pvHaccEnv16) : (s16EfEnv4 ? 0 : 2);
-          static const int fl4x3Env = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
-          static const bool long4x3On = !(getenv("AF3_FL_LONG_4X3") && !atoi(getenv("AF3_FL_LONG_4X3")));
-          const bool want4x3_16 = use4x2 && ((fl4x3Env > 0) || (fl4x3Env < 0 && (qt1 >= 17 && (n <= 1400 || long4x3On))));
-          const bool use4x3_16 = want4x3_16 && (pvHaccMode16 == 1 || pvHaccMode16 == 2) && !PV_HACC_OFF && !PV_HACC_HOLD;
+          const PvHaccPlan pl16 = pvHaccPlan(n, heads, D, false, false);
+          const bool use4x3_16 = use4x2 && pl16.use4x3;
           const bool rowHeads = (s16RhEnv >= 0) ? (s16RhEnv != 0) : ((use4x3_16 && sms >= 132 && n <= 1400) || n <= 1280);
           const int nst = (s16NstEnv == 3 || s16NstEnv == 4) ? s16NstEnv : (useQq ? 4 : 3);
           const CUtensorMapL2promotion l2p = l2pEnum(s16L2Env >= 0 ? s16L2Env : (rowHeads ? 3 : 1));
@@ -850,17 +950,23 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                           use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
           if (use4x2) {
             if (use4x3_16) {
+              p.outSc = 1.f / vScale; vsg.ok = true;
+              checkPvHaccScale(p.outSc, p.n);
               p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
-              const int m4x3 = (fl4x3Env > 0) ? fl4x3Env : pvHaccMode16;
               const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
               const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
               p.items = qtp3 * rg4 * heads;
-              const int pShift = (n > 1400) ? 3 : 0;
-              launchStreamRows16_4x3TU(p, sms, last, rowHeads, m4x3, pShift, STREAM, usePdl3);
+              const int pShift = (pl16.vScaleK > 0) ? 0 : (n > 1400 ? 3 : 0);
+              launchStreamRows16_4x3TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
             } else {
-              const bool allowHacc = !PV_HACC_OFF && !PV_HACC_HOLD && n <= 2047;
-              if (allowHacc) { p.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
-              launchStreamRows16_4x2TU(p, sms, last, rowHeads, sOddSolo && ((qt1 & 1) != 0), allowHacc, STREAM, usePdl3);
+              if (pl16.mode == 1 || pl16.mode == 2) {
+                p.outSc = 1.f / vScale; vsg.ok = true;
+                checkPvHaccScale(p.outSc, p.n);
+                p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+              } else if (vScale != 1.f) {
+                fprintf(stderr, "flash90: scaled V reached FP32 16b 4x2 kernel (n=%d)\n", p.n); lfExit(1);
+              }
+              launchStreamRows16_4x2TU(p, sms, last, rowHeads, sOddSolo && ((qt1 & 1) != 0), pl16.mode, STREAM, usePdl3);
             }
           }
           else launchStreamRows16TU(p, sms, last, useQq, rowHeads, nst, STREAM, usePdl3);
@@ -946,13 +1052,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             if (s8_4x2Env && sms >= 114 && heads == 4 &&
                 ((n >= 769) || (s600_4x2 && n >= 577 && n <= 640)) && qt1 >= 4) {
               const int last = (n - 1) % BK + 1;
-              static const char* s8EfEnv4 = getenv("AF3_FL_S8_EF");
-              static const char* pvHaccEnv8 = getenv("AF3_FL_PV_HACC");
-              static const int pvHaccMode8 = pvHaccEnv8 ? atoi(pvHaccEnv8) : (s8EfEnv4 ? 0 : 2);
-              static const int fl4x3Env8 = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
-              static const bool long4x3On8 = !(getenv("AF3_FL_LONG_4X3") && !atoi(getenv("AF3_FL_LONG_4X3")));
-              const bool want4x3_8 = (fl4x3Env8 > 0) || (fl4x3Env8 < 0 && n >= 961 && (n <= 1400 || long4x3On8));
-              const bool use4x3_8 = want4x3_8 && (pvHaccMode8 == 1 || pvHaccMode8 == 2) && !PV_HACC_OFF && !PV_HACC_HOLD;
+              const PvHaccPlan pl8 = pvHaccPlan(n, heads, D, true, true);
+              const bool use4x3_8 = pl8.use4x3;
               const bool useRh8 = (s8RhEnv >= 0) ? (s8RhEnv != 0) : ((use4x3_8 && n <= 1400) || n <= 1280);
               const auto kvL2 = l2pEnum(s8L2pEnv >= 0 ? s8L2pEnv : (useRh8 ? 3 : 1));
               const auto qL2  = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (useRh8 ? 3 : 0));
@@ -963,18 +1064,24 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
               if (use4x3_8) {
+                p.outSc = 1.f / vScale; vsg.ok = true;
+                checkPvHaccScale(p.outSc, p.n);
                 p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
-                const int m4x3 = (fl4x3Env8 > 0) ? fl4x3Env8 : pvHaccMode8;
                 const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                 const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
                 p.items = qtp3 * rg4 * heads;
-                const int pShift = (n > 1400) ? 3 : 0;
-                launchStreamRows8_4x3TU(p, sms, last, useRh8, m4x3, pShift, STREAM, usePdl3);
+                const int pShift = (pl8.vScaleK > 0) ? 0 : (n > 1400 ? 3 : 0);
+                launchStreamRows8_4x3TU(p, sms, last, useRh8, pl8.mode, pShift, STREAM, usePdl3);
               } else {
                 p.items = qtp * rg4 * heads;
-                const bool allowHacc = !PV_HACC_OFF && !PV_HACC_HOLD && n <= 2047;
-                if (allowHacc) { p.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
-                launchStreamRows8_4x2TU(p, sms, last, useRh8, sOddSolo && ((qt1 & 1) != 0), allowHacc, STREAM, usePdl3);
+                if (pl8.mode == 1 || pl8.mode == 2) {
+                  p.outSc = 1.f / vScale; vsg.ok = true;
+                  checkPvHaccScale(p.outSc, p.n);
+                  p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+                } else if (vScale != 1.f) {
+                  fprintf(stderr, "flash90: scaled V reached FP32 8b 4x2 kernel (n=%d)\n", p.n); lfExit(1);
+                }
+                launchStreamRows8_4x2TU(p, sms, last, useRh8, sOddSolo && ((qt1 & 1) != 0), pl8.mode, STREAM, usePdl3);
               }
               continue;
             }

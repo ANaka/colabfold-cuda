@@ -254,8 +254,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       const bool live = row0 + wg < p.rows;
       float inv0, inv1;
       if constexpr (HACC_PV) {
-        inv0 = 1.f / __low2float(asH2(a.l[0]));
-        inv1 = 1.f / __low2float(asH2(a.l[1]));
+        inv0 = p.outSc / __low2float(asH2(a.l[0]));
+        inv1 = p.outSc / __low2float(asH2(a.l[1]));
       } else {
         inv0 = 1.f / a.l[0]; inv1 = 1.f / a.l[2];
       }
@@ -595,11 +595,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
 }
 
 void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
-                              bool allowHacc, cudaStream_t stream, bool usePdl) {
-  static const int flHaccEnv = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : 1;
-  const int flHacc = allowHacc ? flHaccEnv : 0;
+                              int haccMode, cudaStream_t stream, bool usePdl) {
   static const int s16EfEnv = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : -1;
-  const int s16Ef = s16EfEnv >= 0 ? s16EfEnv : (flHacc ? 16 : 14);
+  const bool flHacc = (haccMode == 1 || haccMode == 2);
+  const int s16Ef = flHacc ? (haccMode == 1 ? 14 : 16) : (s16EfEnv >= 0 ? s16EfEnv : 14);
   constexpr size_t SMEM = 215120;
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -612,7 +611,8 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
   auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
     constexpr int EF = decltype(efTag)::value;
     if constexpr (EF == 16) {
-      go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+      else        go(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag, std::false_type{});
     } else if constexpr (EF == 14) {
       if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
       else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
@@ -772,8 +772,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       const bool live = row0 + wg < p.rows;
       float inv0, inv1;
       if constexpr (HACC_PV) {
-        inv0 = 1.f / __low2float(asH2(a.l[0]));
-        inv1 = 1.f / __low2float(asH2(a.l[1]));
+        inv0 = p.outSc / __low2float(asH2(a.l[0]));
+        inv1 = p.outSc / __low2float(asH2(a.l[1]));
       } else {
         inv0 = 1.f / a.l[0]; inv1 = 1.f / a.l[2];
       }
@@ -1101,11 +1101,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
 }
 
 void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
-                             bool allowHacc, cudaStream_t stream, bool usePdl) {
-  static const int flHaccEnv = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : -1;
-  const bool flHacc = allowHacc && (flHaccEnv >= 0 ? (flHaccEnv != 0) : (p.n > 640));
+                             int haccMode, cudaStream_t stream, bool usePdl) {
   static const int s8EfEnv = getenv("AF3_FL_S8_EF") ? atoi(getenv("AF3_FL_S8_EF")) : -1;
-  const int s8Ef = s8EfEnv >= 0 ? s8EfEnv : (flHacc ? 16 : 14);
+  const bool flHacc = (haccMode == 1 || haccMode == 2);
+  const int s8Ef = flHacc ? (haccMode == 1 ? 14 : 16) : (s8EfEnv >= 0 ? s8EfEnv : 14);
   constexpr size_t SMEM = 198752;
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
@@ -1118,7 +1117,8 @@ void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
   auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
     constexpr int EF = decltype(efTag)::value;
     if constexpr (EF == 16) {
-      go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
+      else        go(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag, std::false_type{});
     } else if constexpr (EF == 14) {
       if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
       else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
@@ -1274,7 +1274,7 @@ struct PVAcc4x3 {
 #else
   FL90_DEVI void fence() {}
 #endif
-  FL90_DEVI float inv(int side) const { return 1.f / __low2float(asH2(side ? l[1] : l[0])); }
+  FL90_DEVI float inv(int side, float num = 1.f) const { return num / __low2float(asH2(side ? l[1] : l[0])); }
   FL90_DEVI uint32_t packOut(int et, int side, float iv) const {
     const float2 fv = __half22float2(asH2(o[2 * et + side]));
     return asU32(__floats2half2_rn(fv.x * iv, fv.y * iv));
@@ -1418,7 +1418,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
     auto writeOut = [&](int qOff, const PVAcc4x3& acc) {
       const bool live = row0 + wg < p.rows;
-      const float inv0 = acc.inv(0), inv1 = acc.inv(1);
+      const float inv0 = acc.inv(0, p.outSc), inv1 = acc.inv(1, p.outSc);
       uint32_t bad = 0u;
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
@@ -1745,7 +1745,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
     barWait(qFull, (uint32_t)(k & 1));
     auto writeOut = [&](int qOff, const PVAcc4x3& acc) {
       const bool live = row0 + wg < p.rows;
-      const float inv0 = acc.inv(0), inv1 = acc.inv(1);
+      const float inv0 = acc.inv(0, p.outSc), inv1 = acc.inv(1, p.outSc);
       uint32_t bad = 0u;
 #pragma unroll
       for (int side = 0; side < 2; ++side) {

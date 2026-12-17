@@ -3308,13 +3308,13 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8, half* out, 
   pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX>, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(128 * NW), smem, p);
 }
 
-// 1-wave PDL FP16 ZeroY GEMM (NW=2,3, BN=192,256, BK=64) with HACC support and 4-shuffle direct STG.128.
+// 1-wave PDL FP16 ZeroY GEMM (NW=1,2,3, BN=128,192,256, BK=64) with HACC support and 4-shuffle direct STG.128.
 template <int NW, int BN, int ST, int KFIX = 0, bool SCALE = false, bool HACC = true>
 __global__ void __launch_bounds__(128 * NW, 1)
 f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  static_assert(NW == 2 || NW == 3, "f16ZeroYTileK NW");
-  static_assert(BN == 192 || BN == 256, "f16ZeroYTileK BN");
+  static_assert(NW == 1 || NW == 2 || NW == 3, "f16ZeroYTileK NW");
+  static_assert(BN == 128 || BN == 192 || BN == 256, "f16ZeroYTileK BN");
   constexpr int BM = 64 * NW, BK = 64, AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
@@ -3324,7 +3324,7 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
   const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
   auto loadB = [&](int s, int ch) {
-    if constexpr (BN == 192) {
+    if constexpr (BN == 128 || BN == 192) {
       tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
     } else {
       tma_load_2d(sB + s * BB,                &p.tmW, full + s, ch * BK, n0);
@@ -3422,7 +3422,13 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
     auto mma4 = [&](auto sdTag, uint32_t a0, uint32_t b0) {
       constexpr int SD = decltype(sdTag)::value;
       wgmma_fence();
-      if constexpr (BN == 192) {
+      if constexpr (BN == 128) {
+        const uint64_t dA = desc_sw128(a0), dB = desc_sw128(b0);
+        wgmma_f16_n128<SD>(acc, dA,        dB);
+        wgmma_f16_n128<1> (acc, dA + 2ull, dB + 2ull);
+        wgmma_f16_n128<1> (acc, dA + 4ull, dB + 4ull);
+        wgmma_f16_n128<1> (acc, dA + 6ull, dB + 6ull);
+      } else if constexpr (BN == 192) {
         const uint64_t dA = desc_sw128(a0), dB = desc_sw128(b0);
         wgmma_f16_n192<SD>(acc, dA,        dB);
         wgmma_f16_n192<1> (acc, dA + 2ull, dB + 2ull);
@@ -3489,7 +3495,10 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
         }
       }
     };
-    if constexpr (BN == 192) {
+    if constexpr (BN == 128) {
+#pragma unroll
+      for (int gg = 0; gg < 4; ++gg) { storeGrp(acc, gg, 0); }
+    } else if constexpr (BN == 192) {
 #pragma unroll
       for (int gg = 0; gg < 6; ++gg) { storeGrp(acc, gg, 0); }
     } else {
@@ -3629,7 +3638,7 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool out1w = !(getenv("AF3_OUT1W") && !atoi(getenv("AF3_OUT1W")));
   if (out1w && N == 768 && (K == 768 || K == 1536)) {
-    const int m128 = (M + 127) / 128, m192 = (M + 191) / 192;
+    const int m64 = (M + 63) / 64, m128 = (M + 127) / 128, m192 = (M + 191) / 192;
     auto go1w = [&](auto nwTag, auto bnTag, auto stTag) {
       constexpr int NW = decltype(nwTag)::value, BN = decltype(bnTag)::value, ST = decltype(stTag)::value;
       if (hacc) {
@@ -3642,6 +3651,8 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
         else               launchF16ZeroYTile<NW, BN, ST, 1536, false, false>(x, wKMajor, out, M, N, K, 1.f);
       }
     };
+    if (m64 * 6 <= sms)  { go1w(std::integral_constant<int, 1>{}, std::integral_constant<int, 128>{}, std::integral_constant<int, 8>{}); return; }
+    if (m128 * 6 <= sms) { go1w(std::integral_constant<int, 2>{}, std::integral_constant<int, 128>{}, std::integral_constant<int, 6>{}); return; }
     if (m128 * 4 <= sms) { go1w(std::integral_constant<int, 2>{}, std::integral_constant<int, 192>{}, std::integral_constant<int, 5>{}); return; }
     if (m128 * 3 <= sms) { go1w(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{}, std::integral_constant<int, 4>{}); return; }
     if (m192 * 4 <= sms) { /* falls through to existing 192x192 ST=4 1-wave kernel below */ }
@@ -3910,17 +3921,22 @@ inline bool f16Exact144() {
   static const bool on = !(getenv("AF3_F16_144") && !atoi(getenv("AF3_F16_144")));
   return on;
 }
+inline bool out1w400On() {
+  static const bool on = !(getenv("AF3_OUT1W_400") && !atoi(getenv("AF3_OUT1W_400")));
+  return on;
+}
 inline bool useF16Out(int M, int K, int N, bool scaled = false) {
   if (!(stageMask() & 8) || K != 768 || N != 768) return false;
   if (M > 2736 && dgemmLongOn(M)) return true;
   if (M > 2160 && M <= 2736 && f16Exact144()) return true;
+  if (M > 1536 && M <= 2160 && out1w400On()) return true;
   if (scaled) return (M > 1216 && M <= 1368) && ((f16WsMask() & 2) != 0);
   return (M >= 160 && M <= 512) || (M > 768 && M <= 1536);
 }
 inline const bool OUT152 = !(getenv("AF3_OUT152") && !atoi(getenv("AF3_OUT152")));
 DG90_IMPL void runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha = 1.f) {
   const bool h = (dgemm16HaccMask() & 2) != 0;
-  if (M > 2736 && dgemmLongOn(M)) {
+  if ((M > 2736 && dgemmLongOn(M)) || (M > 1536 && M <= 2160 && out1w400On())) {
     launchF16ZeroY192Out(x, wKMajor, out, M, 768, 768, alpha, h);
     return;
   }
@@ -3993,10 +4009,15 @@ inline bool useF16Qkv(int M, int K, int N) {
 inline bool useF16QkvChai(int M, int K, int N) {
   return hopperKernels() && (stageMask() & 4) && (f16WsMask() & 8) && K == 768 && N == 2304 && M > 1216 && M <= 1344;
 }
+inline bool out1w400On() {
+  static const bool on = !(getenv("AF3_OUT1W_400") && !atoi(getenv("AF3_OUT1W_400")));
+  return on;
+}
 inline bool useF16Out(int M, int K, int N, bool scaled = false) {
   if (!(stageMask() & 8) || K != 768 || N != 768) return false;
   if (M > 2736 && dgemmLongOn(M)) return true;
   if (M > 2160 && M <= 2736 && f16Exact144()) return true;
+  if (M > 1536 && M <= 2160 && out1w400On()) return true;
   if (scaled) return (M > 1216 && M <= 1368) && ((f16WsMask() & 2) != 0);
   return (M >= 160 && M <= 512) || (M > 768 && M <= 1536);
 }

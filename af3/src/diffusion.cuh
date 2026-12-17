@@ -2663,7 +2663,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             else if (down152 == 6) dgemm90::launchF16Ct<1, 152, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
             else dgemm90::launchF16Ct<1, 152, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
             dDone = true;
-          } else if (dgemm90::dgemmLongOn((int)grows) && !tok && hopperKernels() && grows > 2736 && C == 768 && I % 64 == 0 && (((uintptr_t)at(proj, C) & 15) == 0)) {
+          } else if (((dgemm90::dgemmLongOn((int)grows) && grows > 2736) ||
+                      (dgemm90::out1w400On() && grows > 1536 && grows <= 2160) ||
+                      (!(getenv("AF3_DOWN1W_200") && !atoi(getenv("AF3_DOWN1W_200"))) && grows >= 64 && grows <= 1216)) &&
+                     !tok && hopperKernels() && C == 768 && I % 64 == 0 && (((uintptr_t)at(proj, C) & 15) == 0)) {
             dgemm90::launchF16ZeroY192Out(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
             dDone = true;
           } else if (dgemm90::f16Exact144() && !tok && hopperKernels() && grows > 2160 && grows <= 2736 && C == 768 && I % 64 == 0) {

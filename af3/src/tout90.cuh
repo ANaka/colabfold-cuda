@@ -637,6 +637,7 @@ struct FuseGin {
   half *out = nullptr, *bias = nullptr;
   int heads = 0, stride = 0;
   float qs = 0.f;
+  float vScale = 1.f;
 };
 inline LF_TLS FuseGin FUSE_GIN;
 
@@ -659,6 +660,7 @@ struct ParamsTG {
   half* bias;
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles, heads, stride;
   float q8s;
+  float vs = 1.f;
   int pf = 0;
   bool edgeFirst = false;
 };
@@ -1195,15 +1197,16 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         }
         return;
       }
+      const float vs = blk == 2 ? p.vs : 1.f;
 #pragma unroll
       for (int np = 0; np < 8; ++np) {
         const int nb0 = 2 * np, nb1 = nb0 + 1;
         const uint32_t mm = (uint32_t)lane >> 3, nbm = 2u * np + (mm >> 1), row = 16u * wiw + 8u * (mm & 1u) + (lane & 7u);
         const uint32_t addr = su(Ys) + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4);
-        const uint32_t r0 = packH(acc[4 * nb0], acc[4 * nb0 + 1]);
-        const uint32_t r1 = packH(acc[4 * nb0 + 2], acc[4 * nb0 + 3]);
-        const uint32_t r2 = packH(acc[4 * nb1], acc[4 * nb1 + 1]);
-        const uint32_t r3 = packH(acc[4 * nb1 + 2], acc[4 * nb1 + 3]);
+        const uint32_t r0 = packH(vs * acc[4 * nb0], vs * acc[4 * nb0 + 1]);
+        const uint32_t r1 = packH(vs * acc[4 * nb0 + 2], vs * acc[4 * nb0 + 3]);
+        const uint32_t r2 = packH(vs * acc[4 * nb1], vs * acc[4 * nb1 + 1]);
+        const uint32_t r3 = packH(vs * acc[4 * nb1 + 2], vs * acc[4 * nb1 + 3]);
         asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
                      :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
       }
@@ -1346,6 +1349,8 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   p.tiles = p.bodyTiles + p.edgeTiles;
   p.heads = FUSE_GIN.heads; p.stride = FUSE_GIN.stride;
   p.q8s = 0.25f * FUSE_GIN.qs;
+  FUSE_GIN.vScale = fl90::pvHaccVScale(L, FUSE_GIN.heads, 32, FUSE_GIN.k8, FUSE_GIN.q8);
+  p.vs = FUSE_GIN.vScale;
   { static const int pf = getenv("AF3_TG_PF") ? atoi(getenv("AF3_TG_PF")) : 1; p.pf = pf; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   { static const int ef = getenv("AF3_TG_EDGE") ? atoi(getenv("AF3_TG_EDGE")) : -1;

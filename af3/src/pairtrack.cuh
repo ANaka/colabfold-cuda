@@ -2250,6 +2250,35 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered"}))
           R = n;
       }
+      // Wave-aware chunk sizing above 1,400 tokens (OPUS C96 / AF3_GRID_WAVE=0 opt-out): chooses multiple-of-4 R in
+      // [R - 64, min(n - 1, leverRows(R + R/16))] minimizing total waves under fl90::rowItems (e.g. R=228 at 2048 & 4096
+      // for 4x3 on 114 SMs -> exact 44.000 full waves/chunk at 4096), while banning 1..63-row tails that break GATE_OUT.
+      static const bool waveRows = !(getenv("AF3_GRID_WAVE") && !atoi(getenv("AF3_GRID_WAVE")));
+      if (waveRows && hopperKernels() && !f8 && PAIR16 && MASK_ALL_ONES && C == 128 && Wd == 128 && heads == 4 &&
+          n > 1400 && R >= 64 && R < (size_t)n && !mg::splitting(pair)) {
+        static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+        const bool k8 = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
+        const bool q8 = k8 && !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
+        if (fl90::rowItems(n, (int)R, heads, k8, q8) > 0) {
+          const size_t up = std::min<size_t>((size_t)n - 1,
+                                             std::max(R, leverRows("grid.rows", perRow, R + R / 16, spareKept(cardBytes(), 16))));
+          const size_t minPairs = (size_t)h90Min() * h90Min();
+          auto fits = [&](size_t r) { const size_t t = n % r; return r * n >= minPairs && (t == 0 || (t >= 64 && t * n >= minPairs)); };
+          auto waves = [&](size_t r) -> size_t {
+            const size_t full = (size_t)fl90::rowItems(n, (int)r, heads, k8, q8), t = n % r;
+            const size_t tail = t ? (size_t)fl90::rowItems(n, (int)t, heads, k8, q8) : 0;
+            if (!full || (t && !tail)) return SIZE_MAX;
+            return n / r * ((full + sms - 1) / sms) + (tail + sms - 1) / sms;
+          };
+          size_t best = R, bw = fits(R) ? waves(R) : SIZE_MAX, bc = (n + R - 1) / R;
+          for (size_t r = std::max<size_t>(64, (R - 64) & ~(size_t)3); r <= up; r += 4) {
+            if (r == R || !fits(r)) continue;
+            const size_t w = waves(r), c = (n + r - 1) / r;
+            if (w != SIZE_MAX && (w < bw || (w == bw && c < bc))) { best = r; bw = w; bc = c; }
+          }
+          R = best;
+        }
+      }
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
@@ -2274,6 +2303,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
           fl90::GATE_OUT.q8 = tout90::FUSE_GIN.q8;
+          fl90::GATE_OUT.vScale = tout90::FUSE_GIN.vScale;
           fl90::GATE_OUT.Wq = tout90::FUSE_GIN.Wq;
           fl90::GATE_OUT.gamma = tout90::FUSE_GIN.g_gin;
           fl90::GATE_OUT.beta = tout90::FUSE_GIN.b_gin;
@@ -2286,6 +2316,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = gout90::FUSE_GIN.k8;
           fl90::GATE_OUT.q8 = gout90::FUSE_GIN.q8;
+          fl90::GATE_OUT.vScale = gout90::FUSE_GIN.vScale;
           fl90::GATE_OUT.Wq = gout90::FUSE_GIN.WqCol;
           fl90::GATE_OUT.gamma = gout90::FUSE_GIN.gmQ;
           fl90::GATE_OUT.beta = gout90::FUSE_GIN.btQ;

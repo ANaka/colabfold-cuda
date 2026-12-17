@@ -26,7 +26,7 @@ static inline
 inline
 #endif
 void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
-  const bool allowHacc = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && n <= 2047;
+  const bool allowHacc = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && n <= 4096;
   unsigned* ovf = nullptr;
   if (allowHacc && n >= 577) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
   tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, allowHacc, ovf, &TOK90_RAN, STREAM, pdlOn());
@@ -2224,9 +2224,10 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   const int QT = (n + BQ - 1) / BQ, QGN2 = (QT + 1) / 2, QGN4 = (QT + 3) / 4;
   const int origItems = heads * (2 * QGN2 + QGN4);
   const int last = (n - 1) % BK + 1;
-  static const bool tok5wg = !(getenv("AF3_TOK_5WG") && !atoi(getenv("AF3_TOK_5WG"))); // 0=off; auto-fires when 5-WG drops a wave (1000: 3->2, 1400: 4->3 on 132 SMs)
+  static const int tok5wg = getenv("AF3_TOK_5WG") ? atoi(getenv("AF3_TOK_5WG")) : 1; // 0=off, 1=auto (5*w5 < 4*w2: 2x2K at 2048, 5wg at 4096), 2=any wave drop
   const int items5 = heads * QT;
-  if (tok5wg && rows == 5 && (QT & 1) == 0 && QT >= 10 && ((items5 + sms - 1) / sms < (origItems + sms - 1) / sms)) {
+  const int w5 = (items5 + sms - 1) / sms, w2 = (origItems + sms - 1) / sms;
+  if (tok5wg > 0 && rows == 5 && (QT & 1) == 0 && QT >= 10 && (tok5wg >= 2 ? (w5 < w2) : (5 * w5 < 4 * w2))) {
     p.items = items5;
     const unsigned grid5 = (unsigned)std::min(p.items, sms);
     auto launch5 = [&](auto e8Tag) {
@@ -2264,7 +2265,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   const int tokHacc = TOK90_ALLOW_HACC ? tokHaccEnv : 0;
   p.pvOvf = tokHacc ? TOK90_PVOVF : nullptr;
 #else
-  const bool allowTokHacc = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && n <= 2047;
+  const bool allowTokHacc = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && n <= 4096;
   const int tokHacc = allowTokHacc ? tokHaccEnv : 0;
   if (tokHacc) { p.pvOvf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
 #endif

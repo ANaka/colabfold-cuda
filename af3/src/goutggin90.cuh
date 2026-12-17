@@ -16,6 +16,7 @@ struct FuseGin {
   half *out = nullptr, *bias = nullptr;
   int stride = 0;
   float qs = 0.f;
+  float vScale = 1.f;
 };
 inline LF_TLS FuseGin FUSE_GIN;
 
@@ -45,6 +46,7 @@ struct ParamsGG {
   int n, tilesRow, tiles, stride;
   bool swap;
   float q8s;
+  float vs = 1.f;
   bool prePair = false;
   uint64_t xProp = 0, pOutProp = 0, qkvProp = 0;
   float pOutFrac = 0.f;
@@ -667,15 +669,22 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         return;
       }
       const uint32_t Ysu = su(Ys);
+      const float vs = blk == 2 ? p.vs : 1.f;
+      const __half2 vsh = __float2half2_rn(vs);
+      auto mulH2 = [&](uint32_t u) -> uint32_t {
+        __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&u), vsh);
+        return *reinterpret_cast<const uint32_t*>(&h);
+      };
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
         uint32_t h0, h1, h2, h3;
         if constexpr (HACC) {
-          h0 = acc[4 * u]; h1 = acc[4 * u + 1]; h2 = acc[4 * u + 2]; h3 = acc[4 * u + 3];
+          h0 = mulH2(acc[4 * u]);     h1 = mulH2(acc[4 * u + 1]);
+          h2 = mulH2(acc[4 * u + 2]); h3 = mulH2(acc[4 * u + 3]);
         } else {
           const int nb0 = 2 * u, nb1 = nb0 + 1;
-          h0 = packH(acc[4 * nb0], acc[4 * nb0 + 1]); h1 = packH(acc[4 * nb0 + 2], acc[4 * nb0 + 3]);
-          h2 = packH(acc[4 * nb1], acc[4 * nb1 + 1]); h3 = packH(acc[4 * nb1 + 2], acc[4 * nb1 + 3]);
+          h0 = packH(vs * acc[4 * nb0], vs * acc[4 * nb0 + 1]); h1 = packH(vs * acc[4 * nb0 + 2], vs * acc[4 * nb0 + 3]);
+          h2 = packH(vs * acc[4 * nb1], vs * acc[4 * nb1 + 1]); h3 = packH(vs * acc[4 * nb1 + 2], vs * acc[4 * nb1 + 3]);
         }
         const uint32_t row = 16 * wiw + (lane & 15);
         const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
@@ -812,6 +821,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.bias = FUSE_GIN.bias;
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = FUSE_GIN.stride;
     p.swap = FUSE_GIN.swapBias; p.q8s = q8 ? (0.25f * FUSE_GIN.qs) : 0.f;
+    FUSE_GIN.vScale = fl90::pvHaccVScale(n, 4, 32, k8, q8);
+    p.vs = FUSE_GIN.vScale;
     static const bool prePairOn = !(getenv("AF3_PRE_PAIR") && !atoi(getenv("AF3_PRE_PAIR")));
     p.prePair = prePairOn;
     p.xProp = goutL2Prop((goutL2Mask() & 1) ? 1 : 0);
