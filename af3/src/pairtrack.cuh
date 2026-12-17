@@ -1264,7 +1264,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // (TIGHT_STACK: a narrower stack - the template's 64 channels - on a trunk short of room, where its own pair is
     // under the threshold but the card is not: its whole form, 1.5 GB at 1530 tokens, was what ran out)
     // (multi-GPU: the blocked form, whose blocks the ranks share)
-    if (TIGHT_STACK || mg::splitting(pair) || !lever("tri.whole", 5 * cs * C * 2, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" })) {
+    // (claude #208: the five bf16 planes are the fused half route's; the float path below - --exact - holds a, b and the
+    // product in f32, 3 planes of cs x HW x 4, and the LayerNorm'd pair, pairs x C x 4: 4.05 GB at 1,400 tokens against
+    // the 2.54 asked, which let a 16 GB budget's warm fold take the whole form and run out in the centring's chunks after
+    // it (tri.pgWhole, below, asks those). Asked only past the two guards, as before)
+    if (TIGHT_STACK || mg::splitting(pair) ||
+        !(std::is_same_v<T, float>
+              ? lever("tri.whole", 3 * cs * HW * 4 + pairs * (size_t)C * 4, { "tri.a", "tri.b", "tri.prod", "tri.norm" })
+              : lever("tri.whole", 5 * cs * C * 2, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" }))) {
       releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" });
       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
       return;
@@ -1509,7 +1516,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     }
   }
   size_t rowsPer = std::max<size_t>(1, CHUNK / (4 * HW));
-  if (pairs > rowsPer && lever("tri.pgWhole", pairs * 4 * HW * sizeof(T), {"tri.pg"})) rowsPer = pairs;   // (as the transition's)
+  {   // (as the transition's; on the float path the ask also counts the centring's row chunks that follow it - centred, t1,
+      // t2: 0.81 GB at 1,400 tokens - which no lever holds, claude #208)
+    const size_t follow = std::is_same_v<T, float> ? std::min<size_t>(pairs, std::max<size_t>(1, CHUNK / std::max(C, HW))) * (HW + 2 * (size_t)C) * sizeof(T) : 0;
+    if (pairs > rowsPer && (std::is_same_v<T, float>
+                              ? lever("tri.pgWhole", pairs * 4 * HW * sizeof(T) + follow, {"tri.pg", "tri.centred", "tri.t1", "tri.t2"})
+                              : lever("tri.pgWhole", pairs * 4 * HW * sizeof(T), {"tri.pg"})))
+      rowsPer = pairs;
+  }
   buffers(std::is_same_v<T, half> && rowsPer >= pairs && (HW & 31) == 0 && (np & 1) == 0);
   T* norm = scratch<T>("tri.norm", pairs * C);
   T* pgOut = scratch<T>("tri.pg", std::min(rowsPer, pairs) * 4 * HW);

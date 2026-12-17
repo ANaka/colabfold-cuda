@@ -1374,3 +1374,24 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 
 
 
+
+### Commit 110 Insights — `#208 v2` `--exact` Tri Sizing, `--approx` `4x3@qt22` (`2.01x` at `1400 16b`!), Short 2-op `tok90 #215`, & `#218` `__syncwarp` (`798/798` Plain Byte-Exact!)
+- **1. Claude `#208 v2` (`af3/src/pairtrack.cuh`):**
+  - Fixes pre-existing `--exact 1400@16` fold-2 OOM by sizing float-path `tri.whole` (`3*cs*HW*4 + pairs*C*4`) and `tri.pgWhole` (`+ follow` for `tri.centred/t1/t2`) accurately with zero change to the half path. Verified `--exact 1400 --memory=16` completes both folds cleanly (`3/3` normalized file pairs identical).
+- **2. `--approx` `4x3` at `qt1 == 22` (`1345..1400`, `sms >= 132`, `af3/src/flash90.cuh`, 100% Byte-Exact):**
+  - Full 8-row SXM ABBA on C109 (`1,824/1,824` files byte-exact) proved a sharp mode split: at `1400 --approx` (`pvHaccMode == 3`), `4x3` beats `4x4` by **`-96.33 ms` (`-0.87%`)** in 16b (because `16b 4x4 LAST64 EF24` is the ONLY 1 of 16 kernels with local spills: `9 LDL / 6 STL` feeding `R2UR`) and **`-13.90 ms` (`-0.15%`)** in 8b, whereas plain `4x3` LOSES `+100.42 ms` (16b) / `+60.30 ms` (8b) and `1200` loses `+39..70 ms` across all 4 cells.
+  - Gated `4x3` at `qt1 == 22 && sms >= 132` **strictly when `pvHaccMode == 3`** (`--approx`, `AF3_FL_4X4=1` still overrides; plain & 1200 stay `4x4`). Pushes `1400 16b --approx` past **`2.01x`** (`11046.15 ms`, **`2.0106x`**) with **`570/570` files `>= 600` 100% byte-exact** vs C109 `--approx`!
+- **3. ChatGPT `#215` Short 2-op `tok90` (`af3/src/tok90.cuh`, `--approx` only, `AF3_TOK_192A_SHORT=0` opt-out):**
+  - Replaced native `ex2.approx` in FP32-PV short `tok90` (`R2`, `R3`, `R4`, `n <= 576`, unshifted peak + RD `+8` threshold) with non-FTZ 2-op `fma.rn.relu.f16x2 0x0040/0x04f4` + `S1` `shf.l.clamp.b32 4` (`~29*2^d`, `f(0)=29, f(8)=7424`; factor `29` cancels in `o/l`, `<= 4` terms in half partial `<= 29,696 < 65,504`).
+  - Preserved all WARP guards: packed `__hmax2_nan` peak merge across tiles (no `fmaxf` dropping later-tile NaNs), `__hgtu2_mask` unordered vote, live-row `tokCheckApproxOvf` -> `LF_FL_PVOVF`, and `fl90::PV_HACC_USED = true` armed at short dispatch (bypassed on `PV_HACC_OFF || PV_HACC_HOLD`). Verified `200 --samples=5` forced-ovf retry triggers `pv-redo` and recovers `100%` byte-exact to `fresh_plain(PV_HACC_OFF)`.
+  - SASS audit across all 46 `R2/R3/R4` functions: `24/24 AP=false` match C109 disassembly identically, `22/22 AP=true` have `0` spills (`STACK:0`), `0` half-FTZ, `0` C751x, registers dropped (`R2 96->94`, `R3 80->78/79`, `R4 95->94`). Same-binary SXM ABBA vs native won diffusion across **8/8 cells** (`200/261/400/522` × `8b/16b`: `-2.68/-1.38/-1.98/-3.75 ms` 8b, `-2.72/-1.62/-4.22/-3.65 ms` 16b).
+- **4. ChatGPT `#218` Inactive-WG `__syncwarp()` (`af3/src/tok90.cuh`):**
+  - Added `__syncwarp()` between `barWait(full + cs, cph)` and `if (lane == 0) barArrive(empty + cs)` in the 3 inactive-WG loops (`tok90_2x2K`, `tok90_6wgK`/`5wgK`, `tok90_7wg600K`) so non-leader lanes cannot alias mbarrier phase across visits (zero runtime cost, byte-exact).
+- **5. Official Single-Unit H100 SXM 4-Series Results (`bash build.sh af3`, ChatGPT audited, `0` unexpected pv-redo):**
+  - **Plain (`798/798` 100% byte-exact vs C109!):** 8b **`2.060816`** (`+0.019%`; `261`: `466.70 ms` / `2.13x`), 16b **`1.779255`** (`+0.026%`; `261`: `539.28 ms` / `1.85x`).
+  - **`--approx` (`570/570` `>= 600` byte-exact vs C109 `--approx`, `27/28` same-mode winners held, `16b` `7/7` identical across modes, `1,064/1,064` repeats):**
+    - 8b: `350.50,890.40,1692.65,2890.50,4449.00,6492.85,9088.75` -> **`2.211176`** (`+0.044%`, `1400` **`2.4436x`**!).
+    - 16b: `388.00,1023.85,1998.70,3441.40,5338.05,7781.10,11046.15` -> **`1.878818`** (**`+0.176%`**, `1400` **`2.0106x`**!).
+- **6. Physics Laws & Next Up (Commit 111 — All Byte-Exact Lifting All 4 Series!):**
+  - **Hopper Power-Cap & Deletion Law:** Claude's `20 kHz` GPC clock + power-limit sweep (`d ln T / d ln C = 0.42–0.47`) + Fable's `clock64` closure of 3 reorderings (`QK-first`, `BL2`, `bias-first`) proved that in the long capped trunk, **only deleting instructions/ops/bytes pays reliably**.
+  - **C111 Byte-Exact Queue:** (1) Fable's **`F1` / `F1N`** (1 `wgmma.fence` for all 4 PV WGMMAs, `ARRIVE 140->56`, already `-25.8 ms` 1400 / `-22.8 ms` 1000 6/6 on GH200 #2!), (2) ChatGPT **`#219b`** 3-chain `HMNMX2.NAN |a|,|b|` + `VHMNMX.NAN |a|,|b|,m` (`158 -> 38` ops, `108 -> 105` regs, `+1.25%` on `f16Tile192x256WsPersistK` + short-QKVG follow-up!), (3) ChatGPT **`#217` two-4D TMA** + **`#218` 7WG early inactive exit** (`tok90_7wg600K` `16,800 -> 10,080` TMAs).

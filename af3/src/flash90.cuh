@@ -5179,9 +5179,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             vsg.ok = true;
             // (claude, ChatGPT #154: 4 rows x 4 query tiles, quads then triples, NST=2 - auto for 961..1400 when qt1 % 4 != 1;
             // SXM 16b ABAB byte-exact: 1000 -38.4 ms (-0.67%), 1200 -56.1 ms (-0.66%), 1400 -3.3 ms (trunk -11.1 ms);
+            // under --approx (pvHaccMode==3) at qt1==22 (1345..1400) on 132-SM SXM, 4x3 beats 4x4 byte-exact (measured at n=1400: -96.3 ms 16b / -13.9 ms 8b;
+            // 16b 4x4 LAST64 EF24 has 9 LDL/6 STL spills; plain stays 4x4 where 4x3 loses +100.4 ms 16b / +60.3 ms 8b at n=1400).
             // AF3_FL_4X4=0 disables, =1 forces across 961..1400; explicit AF3_FL_4X3=0|1|2 keeps 4x2/4x3 when AF3_FL_4X4 unset)
             static const int fl4x4Env = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
-            const bool use4x4_16 = (fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && (qt1 % 4) != 1)) &&
+            const bool use4x4_16 = (fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && (qt1 % 4) != 1 && !(pvHaccMode16 == 3 && qt1 == 22 && sms >= 132))) &&
                                    fl4x3Env <= 0 && pvHaccMode16 >= 1 && n >= 961 && n <= 1400;
             if (use4x4_16) {
               PV_HACC_USED = true;
@@ -5303,7 +5305,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.outSc = pl8.outScale();
               vsg.ok = true;
               static const int fl4x4Env8 = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
-              const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1)))) &&
+              const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1 && !(pvHaccMode8 == 3 && qt1 == 22 && sms >= 132))))) &&
                                     fl4x3Env8 <= 0 && pvHaccMode8 >= 1 && n >= 769 && n <= 1400;
               if (use4x4_8) {
                 PV_HACC_USED = true;
