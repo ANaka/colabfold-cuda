@@ -329,7 +329,7 @@ template <int LAST>
 inline void shortBias200(const Params& p, unsigned blocks) {
   using Layout = RBLay<4, 4, 32, false, true, false, true, false, 4, 0, true, false, false, false, 2, LAST>;
   static_assert(Layout::BYTES <= 232448, "flash90 shortBias200 smem");
-  auto kernel = flash90K<4, 4, half, 1, 32, false, true, false, true, false, false, LAST < BK, 4, false, 0, LAST, true, false, false, false, false, true, 0>;
+  auto kernel = flash90K<4, 4, half, 1, 32, false, true, false, true, false, false, LAST < BK, 4, false, 0, LAST, true, false, false, false, false, true, 14>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));

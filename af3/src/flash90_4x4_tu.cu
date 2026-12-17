@@ -114,10 +114,10 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
     const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
     const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-    S[4 * kk + 0] = evalExpH2<16, 0, 0>(d0);
-    S[4 * kk + 2] = evalExpH2<16, 0, 2>(d2);
-    S[4 * kk + 1] = evalExpH2<16, 0, 1>(d1);
-    S[4 * kk + 3] = evalExpH2<16, 0, 3>(d3);
+    S[4 * kk + 0] = ex2h2Schraud(d0);
+    S[4 * kk + 2] = ex2h2Schraud(d2);
+    S[4 * kk + 1] = ex2h2Schraud(d1);
+    S[4 * kk + 3] = ex2h2Schraud(d3);
     asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
     wgFence();
     const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));

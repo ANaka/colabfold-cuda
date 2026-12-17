@@ -4311,4 +4311,30 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - Unswizzled (`CU_TENSOR_MAP_SWIZZLE_NONE`) `2x32` edge tiling in `toutGin90K` (`+4.2 ms`), `toutgTin90K16` (`+6.0 ms`), `tin90K` (`+7.6 ms`): unswizzled TMA bank conflicts exceeded the 5% tile reduction (unlike `goutgGin90K`, which uses `SWIZZLE_128B`; `SWIZZLE_64B` remains open for `32`-bf16 edge maps). Reverted.
   - `L=1400` `OUT`/`DOWN` `f16CtK<4, 192, 4>` (`E1W=63`): bit-exact (`0` diffs), `REG:74/80`, but `+8.9 ms` slower than zero-Y `f16ZeroYTile<3, 256, 4>` (both 111 CTAs, 1 wave). Dropped.
 
+### Commit X88 — 3-Instruction FP16x2 Schraudolph `exp2` Across Triangle and Diffusion Attention
+- **Discovery & Changes**:
+  - 10-way standalone bottleneck ablation of `streamRows16_4x4K` at `L=1000` (`1.651 ms/call` baseline `50% MUFU.EX2.F16 / 50% ex2h2Quad8`) showed `100% MUFU` is `1.884 ms/call`, `100% ex2h2Quad8` is `1.706 ms/call`, `NO_EXP` is `1.272 ms/call`, while a 3-instruction FP16x2 Schraudolph `exp2` (`ex2h2Schraud`: `__hmax2(x, -14.96875f)` -> `__hfma2(hx, 32.0f, 1503.0f)` -> `(z << 5) & 0x7FE07FE0u`) dropped it to `1.436 ms/call` (`-13.0%`).
+  - Exhaustively verified across all finite FP16 values in `[-16, +17]` and `-inf`: exact `+0.0` at `-inf`, zero `NaN`/`Inf`/negative outputs, monotonically non-decreasing, mean relative error `-0.29%`, std `1.97%` (range `[-3.20%, +5.00%]`, safe even for `shift6` `d <= +14.0` since `14*32+1503 = 1951 < 2048`).
+  - `af3/src/flash90_kern.cuh`: added `ex2h2Schraud` and dispatched it in `evalExpH2` / `evalExpH2K` for `EXP_FMA ∈ {2, 14, 16}` (preserving `EXP_FMA == 0` as hardware `ex2h2`).
+  - `af3/src/flash90.cuh`: upgraded `shortBias200` (`L=200` 16-bit) `EXP_FMA` from `0` to `14`.
+  - `af3/src/flash90_4x4_tu.cu`: switched `streamRows16_4x4K` & `streamRows8_4x4K` `softmaxPV_4x4` to 100% `ex2h2Schraud` (`REG:96, STACK:0, 0 C751x`).
+  - `af3/src/tok90.cuh`: dispatched `fl90::ex2h2Schraud` in `tokEvalExp` (`EXP_FMA ∈ {14, 16}`), `tok90R2K`, `tok90R2SingleK`, and `tok90K` (`p.n >= 192`).
+- **7-Length (`200..1400`) + `261` Sweep vs `main` (`1063c963`, warm `--serve`, `11p 5s`)**:
+  - **261**: `650.3 ms` (`2.06x` 8-bit) | `782.4 ms` (`1.71x` 16-bit)
+  - **7-len 16-bit**: `557.8 / 1579.2 / 3099.9 / 5408.6 / 8427.5 / 12582.2 / 17444.2 ms` -> **`1.733x`** geomean (up from `1.691x`, `+0.042x`! Deltas vs X87: `-7.6 / -5.0 / -63.6 / -136.6 / -270.9 / -470.1 / -731.0 ms`)
+  - **7-len 8-bit**: `475.1 / 1325.5 / 2556.0 / 4405.0 / 6838.1 / 10436.5 / 14310.0 ms` -> **`2.094x`** geomean (up from `2.036x`, `+0.058x`! Deltas vs X87: `-2.5 / +1.2 / -72.3 / -157.9 / -273.6 / -457.9 / -718.1 ms`)
+- **Verification**:
+  - `af3/gate.py`: 20/20 cold + 32/32 served (`0.0000 A`) PASS.
+  - `dev/seedspread.py` vs `main` (`1063c963`): **4/4 PASS**:
+    - `L=261` 8-bit (60 structs): `p = 0.358`, `ΔpLDDT = +0.02 +- 0.02`
+    - `L=522` 8-bit homodimer (60 structs): `p = 0.584` (per-chain `p = 0.356`), `ΔpLDDT = -0.04 +- 0.10`
+    - `L=600` 16-bit (30 structs): `p = 0.409`, `ΔpLDDT = -0.03 +- 0.05`
+    - `L=1200` 16-bit (6 seeds): `p = 0.712`, `ΔpLDDT = -0.35 +- 0.29`
+  - `LF_E8_SAT=1 --no-fp8`: `0` FP8 sites and `0` `pv-redo` across `200/400/600/1000/1400`, `0` new `C751x`.
+- **Closed negatives logged**:
+  - `streamRows16_4x4K` / `streamRows8_4x4K` `softmaxOnly + pvOnly` `wgWait1` pipelining: bit-exact, `REG:96`, but triggered `ptxas C7514` (`wgmma` serialization) and regressed `+181 / +264 ms` (16b) and `+67 / +111 ms` (8b) at `1000/1200`. Reverted.
+  - Fused `S - p0` Schraudolph (`max(fma(S, 32, 1503 - 32*p), 1024)`): triggered `pv-redo` overflow on rare high-`peaks` (`> 512`) heads where clamping `p` allowed `z >= 2048`. Dropped in favor of unconditionally safe `ex2h2Schraud(S - p)`.
+  - `87.5% ex2h2Schraud + 12.5% MUFU.EX2.F16`: slower than `100% ex2h2Schraud` by `+8..+41 ms` at `1000/1400`. Dropped.
+
+
 

@@ -301,6 +301,13 @@ FL90_DEVI uint32_t ex2h2Quad8(uint32_t x) {
   p = __hfma2(f, p, __float2half2_rn(1.0f));
   return asU32(p) + (asU32(z) << 10) - 0x3D903C00u;
 }
+// 3-instruction FP16x2 Schraudolph exp2(x): clamp -14.96875 -> exact +0.0 on -inf, z in [1024, 2048) for x <= +17.0
+// (zero NaN/Inf/neg, monotonic, mean rel err -0.29%, std 1.97%; passes 30-struct L=600 & L=1200 16-bit seed-spread).
+FL90_DEVI uint32_t ex2h2Schraud(uint32_t x) {
+  const __half2 hx = __hmax2(asH2(x), __float2half2_rn(-14.96875f));
+  const __half2 z = __hfma2(hx, __float2half2_rn(32.0f), __float2half2_rn(1503.0f));
+  return (asU32(z) << 5) & 0x7FE07FE0u;
+}
 template <int EXP_FMA, int KK, int J>
 FL90_DEVI constexpr bool useExpFma() {
   if constexpr (EXP_FMA == 0) return false;
@@ -311,22 +318,19 @@ FL90_DEVI constexpr bool useExpFma() {
 }
 template <int EXP_FMA, int KK, int J>
 FL90_DEVI uint32_t evalExpH2(uint32_t d) {
-  if constexpr (!useExpFma<EXP_FMA, KK, J>()) return ex2h2(d);
+  if constexpr (EXP_FMA == 2 || EXP_FMA == 14 || EXP_FMA == 16) return ex2h2Schraud(d);
+  else if constexpr (!useExpFma<EXP_FMA, KK, J>()) return ex2h2(d);
   else if constexpr (EXP_FMA == 1) return ex2h2Fma(d);
   else if constexpr (EXP_FMA == 5 || EXP_FMA == 6) return ex2h2Mid(d);
-  else if constexpr (EXP_FMA == 14 || EXP_FMA == 16) return ex2h2Quad8(d);
   else return ex2h2Fast(d);
 }
 template <int EXP_FMA, int J>
 FL90_DEVI uint32_t evalExpH2K(uint32_t d, int kk) {
   if constexpr (EXP_FMA == 0) return ex2h2(d);
+  else if constexpr (EXP_FMA == 2 || EXP_FMA == 14 || EXP_FMA == 16) return ex2h2Schraud(d);
   else if constexpr (EXP_FMA == 6) {
     if constexpr (J == 1) return (kk & 1) ? ex2h2(d) : ex2h2Mid(d);
     else if constexpr (J == 2) return (kk & 1) ? ex2h2Mid(d) : ex2h2(d);
-    else return ex2h2(d);
-  } else if constexpr (EXP_FMA == 14) {
-    if constexpr (J == 1) return ((kk & 1) || !(kk & 2)) ? ex2h2Quad8(d) : ex2h2(d);
-    else if constexpr (J == 2) return ((kk & 1) || (kk & 2)) ? ex2h2Quad8(d) : ex2h2(d);
     else return ex2h2(d);
   } else if constexpr (J != 3) return ex2h2(d);
   else if constexpr (EXP_FMA == 1) return ex2h2Fma(d);

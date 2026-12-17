@@ -377,10 +377,18 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         }
         sh0 = hn0; sh1 = hn1;
       }
+      if (p.n >= 192) {
 #pragma unroll
-      for (int nb = 0; nb < keys / 8; ++nb) {
-        S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), sh0)));
-        S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), sh1)));
+        for (int nb = 0; nb < keys / 8; ++nb) {
+          S[2 * nb] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(S[2 * nb]), sh0)));
+          S[2 * nb + 1] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(S[2 * nb + 1]), sh1)));
+        }
+      } else {
+#pragma unroll
+        for (int nb = 0; nb < keys / 8; ++nb) {
+          S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), sh0)));
+          S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), sh1)));
+        }
       }
     };
     auto issuePVAndSumL = [&](auto& S, uint32_t st) {
@@ -742,7 +750,7 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
       auto z = S + kk * 4;
 #pragma unroll
       for (int j = 0; j < 4; ++j)
-        z[j] = ex2h2(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
+        z[j] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
       a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
       b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
@@ -1039,7 +1047,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       auto z = S + kk * 4;
 #pragma unroll
       for (int j = 0; j < 4; ++j)
-        z[j] = ex2h2(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
+        z[j] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
       a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
       b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
@@ -1327,17 +1335,10 @@ FL90_DEVI void mmaO16_H(uint32_t (&d)[4], const uint32_t* a, uint64_t b) {
 }
 template <int EXP_FMA, int J>
 FL90_DEVI uint32_t tokEvalExp(uint32_t d, int kk) {
+  (void)kk;
   if constexpr (EXP_FMA == 0) return ex2h2(d);
-  else if constexpr (EXP_FMA == 16) {
-    if constexpr (J == 1 || J == 2) return ex2h2Quad8(d);
-    else return ex2h2(d);
-  } else if constexpr (EXP_FMA == 14) {
-    if constexpr (J == 1) return ((kk & 1) || !(kk & 2)) ? ex2h2Quad8(d) : ex2h2(d);
-    else if constexpr (J == 2) return ((kk & 1) || (kk & 2)) ? ex2h2Quad8(d) : ex2h2(d);
-    else return ex2h2(d);
-  } else {
-    return ex2h2(d);
-  }
+  else if constexpr (EXP_FMA == 14 || EXP_FMA == 16) return fl90::ex2h2Schraud(d);
+  else return ex2h2(d);
 }
 #endif
 
@@ -2111,10 +2112,10 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
         uint32_t* z = S + 4 * kk;
-        z[0] = ex2h2(asU32(__hsub2(asH2(z[0]), p0h)));
-        z[1] = ex2h2(asU32(__hsub2(asH2(z[1]), p1h)));
-        z[2] = ex2h2(asU32(__hsub2(asH2(z[2]), p0h)));
-        z[3] = ex2h2(asU32(__hsub2(asH2(z[3]), p1h)));
+        z[0] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[0]), p0h)));
+        z[1] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[1]), p1h)));
+        z[2] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[2]), p0h)));
+        z[3] = fl90::ex2h2Schraud(asU32(__hsub2(asH2(z[3]), p1h)));
         a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
         b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
         asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
