@@ -26,9 +26,9 @@ inline bool pvOverflowed() {
 }
 inline bool approxExpAllowed() {
 #if defined(LF_FLASH90_TU)
-  return approxOn() && !PV_HACC_OFF;
+  return approxOn() && !PV_HACC_OFF && !PV_HACC_HOLD;
 #else
-  return lfmath::allowLegacyApprox() && !PV_HACC_OFF;
+  return lfmath::allowLegacyApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
 #endif
 }
 inline void resetJobPvHacc() {

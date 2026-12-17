@@ -320,6 +320,30 @@ FL90_DEVI uint32_t ex2h2Schraud2(uint32_t x) {
   asm("shf.l.clamp.b32 %0, 0, %1, 5;" : "=r"(z) : "r"(z));
   return z;
 }
+// k=0 folded 2-op exp2 (--approx only; 0x0224 offset P(0)=4.5 -> 2.03pp TV bound, +7.0f lazy threshold, vScaleK=4):
+// Computes ~4.5 * 2^(s - p_eff) directly from raw score s and precomputed b = fma(-peak, 2^-19, 548*2^-24).
+// Zero HSUB2, zero MUFU; shf.l.clamp.b32(<<5) routes all shifts to Unit L with zero cross-lane bleed for d <= +14.8.
+FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
+  uint32_t r, q;
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00200020u), "r"(b));
+  asm("shf.l.clamp.b32 %0, 0, %1, 5;" : "=r"(q) : "r"(r));
+  return q;
+}
+FL90_DEVI uint32_t foldB192s(uint32_t x) {
+  uint32_t b;
+  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80208020u), "r"(0x02240224u));
+  return b;
+}
+// Exact nonfinite-preserving magnitude reduction for half2 overflow checks (single HMNMX2.NAN.XORSIGN on sm_86+).
+FL90_DEVI uint32_t h2MaxNanAbs(uint32_t a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+  uint32_t r;
+  asm("max.NaN.xorsign.abs.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+  return r;
+#else
+  return asU32(__hadd2(asH2(a), asH2(b)));
+#endif
+}
 template <int EXP_FMA, int KK, int J>
 FL90_DEVI constexpr bool useExpFma() {
   if constexpr (EXP_FMA == 0) return false;

@@ -242,6 +242,7 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccK(const __grid_constant__ Pa
 
       uint32_t o[8] = {}, l[2] = {};
       __half2 peaks = __float2half2_rn(-65504.f), threshold = __float2half2_rn(-65504.f);
+      uint32_t bFold = 0u, ovfBad = 0u;
 
       auto loadQK = [&](int t, int s, uint32_t ph, uint32_t (&S)[16], auto nTag, auto lastTag) __attribute__((always_inline)) {
         constexpr int N = decltype(nTag)::value;
@@ -291,14 +292,69 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccK(const __grid_constant__ Pa
           if constexpr (APPROX) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
           else                  { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
         }
-        const uint32_t over = APPROX ? (__hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))
-                                     : (__hgt2_mask(x0, __low2half2(threshold))  | __hgt2_mask(x1, __high2half2(threshold)));
+        if constexpr (APPROX) {
+          if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
+            __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+            both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+            both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+            if constexpr (!IS_FIRST) both = __hmax2_nan(both, peaks);
+            const float2 nf = __half22float2(both);
+            const bool emptyX = (nf.x == -INFINITY), emptyY = (nf.y == -INFINITY);
+            const bool badX = !emptyX && !(nf.x >= -1024.f && nf.x <= 1024.f);
+            const bool badY = !emptyY && !(nf.y >= -1024.f && nf.y <= 1024.f);
+            if (badX) ovfBad |= 0x00008000u;
+            if (badY) ovfBad |= 0x80000000u;
+            const uint32_t rawB = foldB192s(asU32(both));
+            const uint32_t newB = ((emptyX || badX) ? 0u : (rawB & 0xffffu))
+                                | ((emptyY || badY) ? 0u : (rawB & 0xffff0000u));
+            if constexpr (!IS_FIRST) {
+              const float2 of = __half22float2(peaks);
+              const float2 ob = __half22float2(asH2(bFold));
+              const float2 nb = __half22float2(asH2(newB));
+              const float scX = (of.x == -INFINITY || emptyX || badX) ? 0.f : exp2f((nb.x - ob.x) * 524288.f);
+              const float scY = (of.y == -INFINITY || emptyY || badY) ? 0.f : exp2f((nb.y - ob.y) * 524288.f);
+              const __half2 c0h = __float2half2_rn(scX), c1h = __float2half2_rn(scY);
+#pragma unroll
+              for (int et = 0; et < 4; ++et) {
+                o[2 * et]     = asU32(__hmul2(asH2(o[2 * et]), c0h));
+                o[2 * et + 1] = asU32(__hmul2(asH2(o[2 * et + 1]), c1h));
+              }
+              l[0] = asU32(__hmul2(asH2(l[0]), c0h));
+              l[1] = asU32(__hmul2(asH2(l[1]), c1h));
+            }
+            threshold = __halves2half2(emptyX ? __float2half_rn(-INFINITY) : __float2half_rd(nf.x + 7.0f),
+                                       emptyY ? __float2half_rn(-INFINITY) : __float2half_rd(nf.y + 7.0f));
+            peaks = both;
+            bFold = newB;
+          }
+          const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
+          const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
+          const uint32_t start = startBaseV + (uint32_t)t * startStepV;
+          fenceR(o); fenceR(l);
+          auto doKk = [&](auto kkTag) __attribute__((always_inline)) {
+            constexpr int kk = decltype(kkTag)::value;
+            S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
+            S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
+            S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
+            S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+            asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+            wgFence();
+            const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
+            mmaOL_HK(l, o, S + 4 * kk, vd);
+          };
+          doKk(std::integral_constant<int, 0>{});
+          if constexpr (N >= 32) doKk(std::integral_constant<int, 1>{});
+          if constexpr (N >= 48) doKk(std::integral_constant<int, 2>{});
+          if constexpr (N >= 64) doKk(std::integral_constant<int, 3>{});
+          wgCommit();
+          return;
+        }
+        const uint32_t over = __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold));
         if (IS_FIRST || __any_sync(~0u, over)) {
-          __half2 both = APPROX ? __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1))
-                                : __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-          both = APPROX ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)) : __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-          both = APPROX ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2)) : __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-          both = APPROX ? __hmax2_nan(both, peaks) : __hmax2(both, peaks);
+          __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+          both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+          both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+          both = __hmax2(both, peaks);
           const float2 nf = __half22float2(both);
           if constexpr (!IS_FIRST) {
             const float2 of = __half22float2(peaks);
@@ -319,11 +375,10 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccK(const __grid_constant__ Pa
         fenceR(o); fenceR(l);
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
-          constexpr int EF = APPROX ? 18 : 0;
-          S[4 * kk + 0] = evalExpH2<EF, 0, 0>(asU32(__hsub2(asH2(S[4 * kk + 0]), p0)));
-          S[4 * kk + 2] = evalExpH2<EF, 0, 2>(asU32(__hsub2(asH2(S[4 * kk + 2]), p0)));
-          S[4 * kk + 1] = evalExpH2<EF, 0, 1>(asU32(__hsub2(asH2(S[4 * kk + 1]), p1)));
-          S[4 * kk + 3] = evalExpH2<EF, 0, 3>(asU32(__hsub2(asH2(S[4 * kk + 3]), p1)));
+          S[4 * kk + 0] = evalExpH2<0, 0, 0>(asU32(__hsub2(asH2(S[4 * kk + 0]), p0)));
+          S[4 * kk + 2] = evalExpH2<0, 0, 2>(asU32(__hsub2(asH2(S[4 * kk + 2]), p0)));
+          S[4 * kk + 1] = evalExpH2<0, 0, 1>(asU32(__hsub2(asH2(S[4 * kk + 1]), p1)));
+          S[4 * kk + 3] = evalExpH2<0, 0, 3>(asU32(__hsub2(asH2(S[4 * kk + 3]), p1)));
           asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
           wgFence();
           const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
@@ -383,10 +438,10 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccK(const __grid_constant__ Pa
           const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
           *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)row * p.outRowStride
                                     + (size_t)i * p.outPosStride + h * 32 + tig * 8) = out4;
-          const uint32_t ss = asU32(__hadd2(__hadd2(__hadd2(asH2(r[0]), asH2(r[1])), __hadd2(asH2(r[2]), asH2(r[3]))), asH2(l[side])));
+          const uint32_t ss = h2MaxNanAbs(h2MaxNanAbs(h2MaxNanAbs(r[0], r[1]), h2MaxNanAbs(r[2], r[3])), l[side]);
           bad |= expCarry2K(ss);
           if constexpr (APPROX) {
-            bad |= __hgtu2_mask(peaks, __float2half2_rn(65472.f)) & (side ? 0x80000000u : 0x8000u);
+            if (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))) { bad |= 0x80008000u; }
           }
         }
       }
@@ -415,8 +470,9 @@ static void runKeepKVHaccCfg(const Params& p, int sms, cudaStream_t stream, bool
     }
     launchPdlKV(k, dim3((unsigned)std::min(totalItems, sms)), dim3(640), smem, p, stream, usePdl);
   };
-  if (p.approx) go(std::true_type{});
-  else          go(std::false_type{});
+  static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
+  if (p.approx && fl192s && p.outSc >= 16.f) go(std::true_type{});
+  else                                       go(std::false_type{});
 }
 
 void launchKeepKVHaccTU(const Params& p, int sms, bool e8, int last, cudaStream_t stream, bool usePdl) {

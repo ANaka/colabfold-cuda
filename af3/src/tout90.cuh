@@ -262,6 +262,8 @@ struct ParamsG {
   CUtensorMap mprod, mp, mwo, mwg;
   const float *gc, *bc, *gi, *bi, *ob, *gb;
   int L, Lp, tilesRow, tiles;
+  CUtensorMap mprodT, mpT;
+  int tailRows;
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -293,6 +295,9 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
                  :: "l"(&p.mprod), "l"(&p.mp), "l"(&p.mwo), "l"(&p.mwg));
+    if (p.tailRows) {
+      asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.mprodT), "l"(&p.mpT));
+    }
     for (int s = 0; s < R * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -310,13 +315,19 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
                  :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
   };
+  const int fullTiles = p.L * p.tilesRow;
+  auto where = [&](int t, int& i, int& j0) {
+    if (t < fullTiles) { i = t / p.tilesRow; j0 = (t % p.tilesRow) * 64; return false; }
+    i = (t - fullTiles) * p.tailRows; j0 = p.tilesRow * 64; return true;
+  };
   auto issue = [&](int k) {
-    const int t = first + k * stride, s = wg * NST + (k % NST), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+    const int t = first + k * stride, s = wg * NST + (k % NST);
+    int i, j0; const bool tl = where(t, i, j0);
     const uint32_t st = su(smem) + s * STGG;
     barExpect(full + s, STGG);
-    load3(st, &p.mprod, full + s, j0, i, 0);
+    load3(st, tl ? &p.mprodT : &p.mprod, full + s, j0, i, 0);
 #pragma unroll
-    for (int sl = 0; sl < 2; ++sl) load3(st + 16384 + sl * 8192, &p.mp, full + s, 64 * sl, j0, i);
+    for (int sl = 0; sl < 2; ++sl) load3(st + 16384 + sl * 8192, tl ? &p.mpT : &p.mp, full + s, 64 * sl, j0, i);
   };
   if (issuer) for (int k = 0; k < NST && k < nIter; ++k) issue(k);
   barWait(wBar, 0);
@@ -326,9 +337,11 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
   const uint32_t rl = 16 * wiw + g;
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
   for (int k = 0; k < nIter; ++k) {
-    const int t = first + k * stride, s = wg * NST + (k % NST), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+    const int t = first + k * stride, s = wg * NST + (k % NST);
+    int i, j0; const bool tl = where(t, i, j0);
     const uint32_t st = su(smem) + s * STGG;
     uint8_t* sP = smem + s * STGG + 16384;
+    const uint32_t pswz = tl ? 0u : 7u;
     barWait(full + s, (k / NST) & 1);
     // 1) LN_in(pair) from sP into af[8][4], then issue Wg WGMMA
     uint32_t af[KS][4];
@@ -429,7 +442,7 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
         const uint32_t ch = 16 * ks + 8 * (m >> 1) + r8, chunk = 2 * wiw + (m & 1);
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                      : "=r"(fa[ks][0]), "=r"(fa[ks][1]), "=r"(fa[ks][2]), "=r"(fa[ks][3])
-                     : "r"(st + ch * 128 + ((chunk ^ (ch & 7)) << 4)) : "memory");
+                     : "r"(st + ch * 128 + ((chunk ^ (ch & pswz)) << 4)) : "memory");
       }
       float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
@@ -603,7 +616,7 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
 #pragma unroll
       for (int sl = 0; sl < 2; ++sl)
         asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                     :: "l"(&p.mp), "r"(su(sP) + sl * 8192), "r"(64 * sl), "r"(j0), "r"(i) : "memory");
+                     :: "l"(tl ? &p.mpT : &p.mp), "r"(su(sP) + sl * 8192), "r"(64 * sl), "r"(j0), "r"(i) : "memory");
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       if (k + NST < nIter) {
         asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
@@ -2701,6 +2714,16 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
   p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fold ? fg.w : ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gc = gc; p.bc = bc; p.gi = gi; p.bi = bi; p.ob = fold ? fo.bias : ob; p.gb = fold ? fg.bias : gb; p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
+  p.tailRows = 0;
+  static const bool tailOn = !(getenv("AF3_TOUT_TAIL") && !atoi(getenv("AF3_TOUT_TAIL")));
+  if (const int w = L % 64; tailOn && w > 0 && w <= 8) {
+    const int wp = 8, rows = 64 / wp;
+    p.mprodT = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                          { (uint32_t)wp, (uint32_t)rows, 128 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+    p.mpT = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
+                       { 64, (uint32_t)wp, (uint32_t)rows }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.tilesRow = L / 64; p.tailRows = rows; p.tiles = L * p.tilesRow + (L + rows - 1) / rows;
+  }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
 #if defined(LF_AF3_MAIN_TU)
   tu_launchToutG(R, NST, fold, p, sms, STREAM, pdlOn() && ((trunkPdlMask() & 2) != 0));

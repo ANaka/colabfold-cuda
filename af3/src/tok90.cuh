@@ -27,7 +27,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   const bool allowHacc = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && n <= 1400;
 #endif
   unsigned* ovf = nullptr;
-  const bool approx = lfmath::allowApprox() && !fl90::PV_HACC_OFF;
+  const bool approx = lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
   if ((allowHacc && n >= 577) || approx) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
   tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, allowHacc, ovf, &TOK90_RAN, STREAM, pdlOn(), approx);
 }
@@ -90,7 +90,7 @@ inline bool tokApproxOn() {
 #if defined(LF_TOK90_TU)
   return TOK90_APPROX;
 #else
-  return lfmath::allowApprox() && !fl90::PV_HACC_OFF;
+  return lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #endif
 }
 
@@ -1961,12 +1961,14 @@ template <> struct TokPvAcc<true> {
   FL90_DEVI void mma(const uint32_t* z, uint64_t dv64, uint64_t dv32) { mmaO_H(o0, z, dv64); mmaO16_H(o1, z, dv32); }
   template <bool APPROX = false>
   FL90_DEVI void checkOvf(unsigned* pvOvf) const {
-    uint32_t bad = 0u;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) bad |= tokExpCarry2(o0[i]);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) bad |= tokExpCarry2(o1[i]);
-    if ((bad & 0x80008000u) && pvOvf) atomicExch(pvOvf, 1u);
+    // 3-chain 4+4+4 HMNMX2.NAN |a|,|b| + VHMNMX.NAN |a|,|b|,acc (7 ops vs 36, bit-identical).
+    auto leaf = [](uint32_t a, uint32_t b) __attribute__((always_inline)) { return __hmax2_nan(__habs2(asH2(a)), __habs2(asH2(b))); };
+    auto step = [](__half2 acc, uint32_t a, uint32_t b) __attribute__((always_inline)) { return __hmax2_nan(__hmax2_nan(__habs2(asH2(a)), __habs2(asH2(b))), acc); };
+    const __half2 m0 = step(leaf(o0[0], o0[1]), o0[2], o0[3]);
+    const __half2 m1 = step(leaf(o0[4], o0[5]), o0[6], o0[7]);
+    const __half2 m2 = step(leaf(o1[0], o1[1]), o1[2], o1[3]);
+    const __half2 fin = __hmax2_nan(__hmax2_nan(m0, m1), m2);
+    if ((tokExpCarry2(asU32(fin)) & 0x80008000u) && pvOvf) atomicExch(pvOvf, 1u);
   }
   FL90_DEVI void load4(int et, float& a0, float& a1, float& b0, float& b1) const {
     const float2 p0 = __half22float2(asH2(et < 4 ? o0[2 * et]     : o1[2 * (et - 4)]));
@@ -3206,14 +3208,16 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   decodeRole600(loc, wg, rl, nBias);
   const uint32_t kvBaseOff = (uint32_t)(nBias * BIAS_B);
   const bool wgLead = ((tid & 127) == 0);
+  const int actWgs = (loc < 2) ? 7 : 6; // loc 2..7 have wg6 inactive; exit right after PDL
 
   if (tid == 0) {
-    for (int s = 0; s < NST; ++s) { barInit(full + s, 7); barInit(empty + s, 28); }
-    barInit(qFull, 7);
+    for (int s = 0; s < NST; ++s) { barInit(full + s, actWgs); barInit(empty + s, 4 * actWgs); }
+    barInit(qFull, actWgs);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
   PDL_WAIT(); PDL_TRIGGER();
+  if (!rl.active) return;
 
   auto issueStage = [&](int s, int t) __attribute__((always_inline)) {
     if (!wgLead) return;

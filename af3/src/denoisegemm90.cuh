@@ -27,7 +27,7 @@ struct Fp8P {
 
 struct CtP {
   CUtensorMap tmW, tmX, tmOut64, tmOutTail;
-  int M, N, K;
+  int M, N, K, preW;
   float alpha;
 };
 
@@ -1092,6 +1092,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX / BK) : (p.K / BK);
 
+  const int preW = (p.preW > 0 && p.preW <= ST) ? p.preW : ST;
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
@@ -1100,7 +1101,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
     // the weights first - they do not depend on the previous kernel, so a programmatic launch asks for them before its wait
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if (s < nch) { mbar_expect(bars + s, SB); tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0); }
+      if (s < preW && s < nch) { mbar_expect(bars + s, SB); tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0); }
     }
   }
   __syncthreads();
@@ -1108,7 +1109,21 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if (s < nch) {
+      if (s < preW && s < nch) {
+        if constexpr (BM <= 192) {
+          tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
+        } else {
+          constexpr int H = BM / 2;
+          tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
+          tma_load_2d(sX + s * XB + H * BK * 2, &p.tmX, bars + s, s * BK, m0 + H);
+        }
+      }
+    }
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s >= preW && s < nch) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
         if constexpr (BM <= 192) {
           tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
         } else {
@@ -1775,7 +1790,8 @@ inline void launchFp8Ct(const uint8_t* x8, const uint8_t* w8, half* out, int M, 
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
-  p.M = M; p.N = N; p.K = K; p.alpha = alpha;
+  static const int qkvPreW = getenv("AF3_QKV_PREW") ? atoi(getenv("AF3_QKV_PREW")) : 1;
+  p.M = M; p.N = N; p.K = K; p.preW = (N == 3072 && qkvPreW > 0) ? qkvPreW : ST; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
   if constexpr (BM == 152) {
     const int clX = (cl4Mask() & 1) ? 4 : 1;
@@ -1805,7 +1821,8 @@ inline void launchF16Ws(const half* x, const half* wKMajor, half* out, int M, in
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
-  p.M = M; p.N = N; p.K = K; p.alpha = alpha;
+  static const int qkvPreW = getenv("AF3_QKV_PREW") ? atoi(getenv("AF3_QKV_PREW")) : 1;
+  p.M = M; p.N = N; p.K = K; p.preW = (N == 3072 && qkvPreW > 0) ? qkvPreW : ST; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
   if (hacc) {
     static LF_TLS bool attrSetH = false;
@@ -1846,7 +1863,8 @@ DG90_IMPL void launchF16Ct(const half* x, const half* wKMajor, half* out, int M,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
-  p.M = M; p.N = N; p.K = K; p.alpha = alpha;
+  static const int qkvPreW = getenv("AF3_QKV_PREW") ? atoi(getenv("AF3_QKV_PREW")) : 1;
+  p.M = M; p.N = N; p.K = K; p.preW = (N == 3072 && qkvPreW > 0) ? qkvPreW : ST; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
   if constexpr (NW == 4 && BM >= 192) {
     static LF_TLS bool attrSetH = false;
@@ -1891,7 +1909,8 @@ inline void launchFp8Ws(const uint8_t* x8, const uint8_t* w8, half* out, int M, 
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, BM);
   makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
-  p.M = M; p.N = N; p.K = K; p.alpha = alpha;
+  static const int qkvPreW = getenv("AF3_QKV_PREW") ? atoi(getenv("AF3_QKV_PREW")) : 1;
+  p.M = M; p.N = N; p.K = K; p.preW = (N == 3072 && qkvPreW > 0) ? qkvPreW : ST; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
   static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
   if (pdl8) pdlLaunch(fp8WsCtK<NW, BM, ST>, gr, dim3(128 * NW + 32), smem, p);
@@ -1915,7 +1934,8 @@ inline void launchFp8NoPw(const uint8_t* x8, const uint8_t* w8, half* out, int M
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
-  p.M = M; p.N = N; p.K = K; p.alpha = alpha;
+  static const int qkvPreW = getenv("AF3_QKV_PREW") ? atoi(getenv("AF3_QKV_PREW")) : 1;
+  p.M = M; p.N = N; p.K = K; p.preW = (N == 3072 && qkvPreW > 0) ? qkvPreW : ST; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
   static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
   if constexpr (PDL) {
@@ -1935,7 +1955,7 @@ inline void launchFp8NoPw(const uint8_t* x8, const uint8_t* w8, half* out, int M
 struct QkvHybridP {
   CUtensorMap tmW16, tmX16, tmW8, tmX8, tmOut64, tmOutTail, tmOut32;
   const float *wSc, *xSc;
-  int M, nQkBlocks, nVgN;
+  int M, nQkBlocks, nVgN, preW;
 };
 
 __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8, float* __restrict__ xSc, int M, int K) {
@@ -2005,6 +2025,7 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
     uint8_t* sW = sm;
     uint8_t* sX = sm + ST * WB;
     uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
+    const int preW = (p.preW > 0 && p.preW <= ST) ? p.preW : ST;
     if (tid == 0) {
       asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX16), "l"(&p.tmW16));
 #pragma unroll
@@ -2012,8 +2033,10 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
       fence_barrier_init();
 #pragma unroll
       for (int s = 0; s < ST; ++s) {
-        mbar_expect(bars + s, SB);
-        tma_load_2d(sW + s * WB, &p.tmW16, bars + s, s * BK, n0);
+        if (s < preW) {
+          mbar_expect(bars + s, SB);
+          tma_load_2d(sW + s * WB, &p.tmW16, bars + s, s * BK, n0);
+        }
       }
     }
     __syncthreads();
@@ -2021,7 +2044,15 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
     if (tid == 0) {
 #pragma unroll
       for (int s = 0; s < ST; ++s) {
-        tma_load_2d(sX + s * XB, &p.tmX16, bars + s, s * BK, m0);
+        if (s < preW) { tma_load_2d(sX + s * XB, &p.tmX16, bars + s, s * BK, m0); }
+      }
+#pragma unroll
+      for (int s = 0; s < ST; ++s) {
+        if (s >= preW) {
+          mbar_expect(bars + s, SB);
+          tma_load_2d(sW + s * WB, &p.tmW16, bars + s, s * BK, n0);
+          tma_load_2d(sX + s * XB, &p.tmX16, bars + s, s * BK, m0);
+        }
       }
     }
     const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK * 2), sX_u = smem_u32(sX);
@@ -2090,6 +2121,7 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
   uint8_t* sW = sm;
   uint8_t* sX = sm + ST * WB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  const int preW = (p.preW > 0 && p.preW <= ST) ? p.preW : ST;
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX8), "l"(&p.tmW8));
 #pragma unroll
@@ -2097,8 +2129,10 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
     fence_barrier_init();
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      mbar_expect(bars + s, SB);
-      tma_load_2d(sW + s * WB, &p.tmW8, bars + s, s * BK, n0);
+      if (s < preW) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sW + s * WB, &p.tmW8, bars + s, s * BK, n0);
+      }
     }
   }
   __syncthreads();
@@ -2106,11 +2140,26 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if constexpr (BM <= 192) {
-        tma_load_2d(sX + s * XB, &p.tmX8, bars + s, s * BK, m0);
-      } else {
-        tma_load_2d(sX + s * XB, &p.tmX8, bars + s, s * BK, m0);
-        tma_load_2d(sX + s * XB + HBM * BK, &p.tmX8, bars + s, s * BK, m0 + HBM);
+      if (s < preW) {
+        if constexpr (BM <= 192) {
+          tma_load_2d(sX + s * XB, &p.tmX8, bars + s, s * BK, m0);
+        } else {
+          tma_load_2d(sX + s * XB, &p.tmX8, bars + s, s * BK, m0);
+          tma_load_2d(sX + s * XB + HBM * BK, &p.tmX8, bars + s, s * BK, m0 + HBM);
+        }
+      }
+    }
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s >= preW) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sW + s * WB, &p.tmW8, bars + s, s * BK, n0);
+        if constexpr (BM <= 192) {
+          tma_load_2d(sX + s * XB, &p.tmX8, bars + s, s * BK, m0);
+        } else {
+          tma_load_2d(sX + s * XB, &p.tmX8, bars + s, s * BK, m0);
+          tma_load_2d(sX + s * XB + HBM * BK, &p.tmX8, bars + s, s * BK, m0 + HBM);
+        }
       }
     }
   }
@@ -2208,7 +2257,8 @@ inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* 
     makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, NQ, M, (size_t)NQ * 2, 64, 40);
   if constexpr (BM_VG == 224)
     makeMap2D(&p.tmOut32, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, NQ, M, (size_t)NQ * 2, 64, 32);
-  p.wSc = wSc; p.xSc = xSc; p.M = M; p.nQkBlocks = nQkBlocks; p.nVgN = nVgN;
+  static const int qkvPreW = getenv("AF3_QKV_PREW") ? atoi(getenv("AF3_QKV_PREW")) : 1;
+  p.wSc = wSc; p.xSc = xSc; p.M = M; p.nQkBlocks = nQkBlocks; p.nVgN = nVgN; p.preW = qkvPreW;
   pdlLaunch(qkvHybridK<BM_QK, ST_QK, BM_VG, ST_VG>, dim3((unsigned)(nQkBlocks + nVgBlocks)), dim3(384), smem, p);
 }
 
