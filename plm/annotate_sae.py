@@ -1,10 +1,14 @@
 """Join cf-plm's sparse outputs to Biohub's ESM Atlas feature descriptions."""
 import argparse
-import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
+
+# This CLI does no matrix math. Avoid starting a BLAS worker pool on import.
+if __name__ == "__main__":
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np
 
@@ -30,16 +34,14 @@ def read_table(path):
             raise ValueError("expected the official biohub/ESMC-SAE-Features Parquet file (see plm/README.md)")
         f.seek(0)
         table = parquet.ParquetFile(f).read(columns=["feature_id", "category", "summary"])
-    # Index by feature_id, never by physical Parquet row. Some categories are null.
-    return {row["feature_id"]: (row["category"] or "", " ".join(row["summary"].splitlines()))
-            for row in table.to_pylist()}
+    return AnnotationFields(table)
 
 
 def load_array(path):
     array = np.load(path, mmap_mode="r", allow_pickle=False)
     if not isinstance(array, np.ndarray):
         raise ValueError(f"expected a single NumPy array in {path}")
-    return array
+    return np.asarray(array)  # keep the mapped storage, without memmap's per-slice bookkeeping
 
 
 def read_export(prefix):
@@ -68,24 +70,55 @@ def read_export(prefix):
     return ids, values, names, offsets
 
 
-def write_rows(output, export, descriptions, top_k):
+def tsv_field(text):
+    # These are fields of a multi-column record, with a single LF as the line terminator.
+    if '"' in text or '\t' in text or '\n' in text:
+        text = '"' + text.replace('"', '""') + '"'
+    return text.encode("utf-8")
+
+
+class AnnotationFields(dict):
+    """Format each requested feature once, leaving unused text in Arrow."""
+
+    def __init__(self, table):
+        super().__init__()
+        ids, self.categories, self.summaries = table.columns
+        self.rows = {feature: i for i, feature in enumerate(ids.to_pylist())}
+
+    def __missing__(self, feature):
+        i = self.rows[feature]  # feature IDs need not be in Parquet row order
+        category = self.categories[i].as_py() or ""
+        summary = " ".join(self.summaries[i].as_py().splitlines())
+        fields = b"\t" + tsv_field(category) + b"\t" + tsv_field(summary) + b"\n"
+        self[feature] = fields
+        return fields
+
+
+def write_rows(output, export, suffix, top_k):
     ids, values, names, offsets = export
-    writer = csv.writer(output, delimiter="\t", lineterminator="\n")
-    writer.writerow(("record_id", "residue", "feature_id", "activation", "category", "summary"))
+    output.write(b"record_id\tresidue\tfeature_id\tactivation\tcategory\tsummary\n")
     for name, start, end in zip(names, offsets, offsets[1:]):
-        for pos in range(start, end, 4096):
-            stop = min(end, pos + 4096)
+        record = tsv_field(name) + b"\t"
+        for pos in range(start, end, 1024):
+            stop = min(end, pos + 1024)
             features, scores = ids[pos:stop], values[pos:stop]
             if np.any(features < 0) or np.any(features >= CODEBOOK["codebook_dim"]):
                 raise ValueError("feature ID outside the Atlas codebook")
             if not np.isfinite(scores).all() or np.any(scores < 0):
                 raise ValueError("expected finite, nonnegative activations")
+            # Only convert the requested columns if all are positive. Normalization
+            # can produce interior zeros, in which case we need later ranks too.
+            if top_k < scores.shape[1] and np.all(scores[:, :top_k] > 0):
+                features, scores = features[:, :top_k], scores[:, :top_k]
             for residue, (row, activations) in enumerate(zip(features, scores), pos - start + 1):
-                # Keep the original raw ranking even for --sae-normalize exports.
-                for j in np.flatnonzero(activations)[:top_k]:
-                    feature = int(row[j])
-                    writer.writerow((name, residue, feature, format(float(activations[j]), ".9g"),
-                                     *descriptions[feature]))
+                prefix = record + b"%d\t" % residue
+                left = top_k
+                for feature, value in zip(row.tolist(), activations.tolist()):
+                    if value > 0:
+                        output.write(prefix + b"%d\t%.9g" % (feature, value) + suffix[feature])
+                        left -= 1
+                        if not left:
+                            break
 
 
 def main():
@@ -104,12 +137,12 @@ def main():
         if out.resolve() in {path.resolve() for path in inputs}:
             raise ValueError("--out would overwrite an input file")
         export = read_export(args.prefix)
-        descriptions = read_table(args.annotations)
+        fields = read_table(args.annotations)
         # A malformed late record must not leave a plausible partial report.
         with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
             report = Path(tmp) / "features.tsv"
-            with report.open("w", encoding="utf-8", newline="") as f:
-                write_rows(f, export, descriptions, args.top_k)
+            with report.open("wb", buffering=1 << 20) as f:
+                write_rows(f, export, fields, args.top_k)
             report.replace(out)
     except (OSError, ValueError, EOFError) as exc:
         parser.error(str(exc))
