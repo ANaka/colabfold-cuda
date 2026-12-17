@@ -236,9 +236,9 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
     // won). AF3_TC16_LT_TILE=0: the first of 8 everywhere, as before; =k: prefer tile id k. Without a preference the request
     // and the fallback are the old 8, so no other width can change its plan
     static const int tileEnv = getenv("AF3_TC16_LT_TILE") ? atoi(getenv("AF3_TC16_LT_TILE")) : -1;
-    // (only np 608 - bench7's 600 tokens: GH200 also took 333 at 400, 197 at 1008 and 201 at 1200, but on the H100 SXM those
-    // were flat / +15 / +52 ms - a cuBLAS tile is a property of the card, measure it on the one that is scored)
-    const int wantTile = tileEnv >= 0 ? tileEnv : np == 608 ? 30 : 0;
+    // (H100 SXM measured byte-exact tiles: np 608 -> 30, np 400 -> 184 (-2.6 ms total / -6.1 ms trunk ABAB);
+    // GH200's 1008/1200 tiles regressed on SXM so stay on cuBLAS default 0)
+    const int wantTile = tileEnv >= 0 ? tileEnv : np == 608 ? 30 : np == 400 ? 184 : 0;
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     // (no heuristic for the shape - NOT_SUPPORTED - is a plan that falls back, not an error; a split-K pick is passed over)
     const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, wantTile ? 16 : 8, res, &got);
