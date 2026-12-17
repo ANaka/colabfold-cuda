@@ -93,8 +93,9 @@ inline int pvHaccVScaleK() {
   static const int kEnv = getenv("AF3_FL_PV_VSCALE_K") ? atoi(getenv("AF3_FL_PV_VSCALE_K")) : 4;
   return kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
 }
-// ChatGPT #195 (--approx only, AF3_FL_195=0 off): (16P)[V/256 | 1/256] with outScale=1.0 and threshold=+8.5 (vs +4.5).
-// Preserves exact k=4 0x04be folded exp2 (1.76192pp TV cap per #221 before PV, rescale, and reduction rounding) and skips most rescales without V-producer changes.
+// ChatGPT #195 + Fable/ChatGPT #230b i1 (--approx only, AF3_FL_195=0 lowers thOff 8.5->4.5): (16P)[V/256 | 1/256] with outScale=1.0
+// and integer-peak c = ceil(max), fold addend 0x0480 (1152 - 64*c), threshold c+9.5 (vs c+5.5 without #195), ideal normalized bound 2.02725pp
+// before summation, PV, and rescaling rounding. Skips most rescales and uses exact 4-op power-of-2 half rescales with zero MUFU.EX2.
 inline bool use195Approx() {
   static const bool on = !(getenv("AF3_FL_195") && !atoi(getenv("AF3_FL_195")));
   return on && use192sApprox() && pvHaccVScaleK() == 4;
@@ -102,7 +103,7 @@ inline bool use195Approx() {
 struct PvHaccPlan {
   int mode = 0;        // 0=FP32 PV, 1=HACC+EF14, 2=HACC+EF16, 3=HACC+#192s/#195 (EF24)
   bool use4x3 = false; // true iff 4x3 runs (requires mode>=1)
-  bool use195 = false; // true iff #195: (16P)[V/256 | 1/256], outScale=1.0, threshold=+8.5
+  bool use195 = false; // true iff #195: (16P)[V/256 | 1/256], outScale=1.0, threshold=c+9.5 (vs c+5.5)
   int vScaleK = 0;     // 0=unscaled, >0 => V written as 2^-vScaleK (4 plain/EF14/EF16, 8 for #192s/#195 liftK=4)
   int liftK = 0;       // 0=unit P (ONES=1.0), 4=16P (ONES=1/16, or 1/256 under use195)
   float vScale() const { return mode >= 1 && vScaleK > 0 ? ldexpf(1.f, -vScaleK) : 1.f; }
@@ -199,7 +200,7 @@ struct Params {
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale, outSc;
   bool noGate;               // (GATE_OUT: no gate tiles, O left ungated)
-  bool use195 = false;       // (ChatGPT #195: ONES=1/256, outSc=1.0, threshold=+8.5)
+  bool use195 = false;       // (ChatGPT #195 + #230b i1: ONES=1/256, outSc=1.0, threshold=c+9.5)
   // (ChatGPT #225c/e / Gemini #225d: byte-exact round-major tail balancing for mixed-size 4x3/4x4 items; tailP=INT_MAX disables)
   int tailP = 0x7fffffff;
   int tailE = 0, tailHA = 0, tailHB = 0, tailTotS = 0;
@@ -456,6 +457,15 @@ template <> struct PVAcc<true> {
     l[0] = asU32(__hmul2(asH2(l[0]), c0h));
     l[1] = asU32(__hmul2(asH2(l[1]), c1h));
   }
+  FL90_DEVI void scaleH(__half2 c0h, __half2 c1h) {   // (the factors already in half, a row each)
+#pragma unroll
+    for (int et = 0; et < 4; ++et) {
+      o[2 * et]     = asU32(__hmul2(asH2(o[2 * et]), c0h));
+      o[2 * et + 1] = asU32(__hmul2(asH2(o[2 * et + 1]), c1h));
+    }
+    l[0] = asU32(__hmul2(asH2(l[0]), c0h));
+    l[1] = asU32(__hmul2(asH2(l[1]), c1h));
+  }
   FL90_DEVI void mma(const uint32_t* a, uint64_t b) { mmaOLH(l, o, a, b); }
   FL90_DEVI float inv(int side, float num = 1.f) const { return num / __low2float(asH2(side ? l[1] : l[0])); }
   FL90_DEVI uint32_t packOut(int et, int side, float iv) const {
@@ -591,8 +601,8 @@ FL90_DEVI uint32_t evalExpH2(uint32_t d) {
   else if constexpr (EXP_FMA == 14 || EXP_FMA == 16) return ex2h2Quad8(d);
   else return ex2h2Fast(d);
 }
-// #192s k=4 folded exp2 (strictly behind --approx): 2 SASS instructions total (HFMA2.RELU + SHF.L.U32, zero HSUB2, zero MUFU).
-// Computes 16 * 2^(S - p_eff) directly from raw score pair S and precomputed b = fma.rn.f16x2(-peak, 2^-18, 1214*2^-24).
+// #192s/#230b k=4 folded exp2 (strictly behind --approx): 2 SASS instructions total (HFMA2.RELU + SHF.L.U32, zero HSUB2, zero MUFU).
+// Computes 16 * 2^(S - (c + 1)) directly from raw score pair S and exact b = fma.rn.f16x2(-c, 2^-18, 1152*2^-24) (0x0480, c = ceil(max)).
 // Fable S1: explicit shf.l.clamp.b32 routes all 16 shifts to Unit L (SHF.L.U32.HI) instead of ptxas emitting 12 IMAD.SHL on Unit M
 // (100% bit-identical to r << 4; -20.6/-15.5/-22.3 ms on 1000/1200/1400 GH200 #2).
 FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
@@ -601,9 +611,12 @@ FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
   asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(q) : "r"(r));
   return q;
 }
+// Fable / ChatGPT #230 (integer peak): x is the row's INTEGER peak c = ceil(row maximum), and the addend is 1216 - 64 = 0x0480, so the
+// fold sits one unit above c (1..2 above the true maximum: fewer rescales) and b = (1152 - 64 c) x 2^-24 is exact for every |c| <= 1025
+// (a multiple of 64; the old 0x04be on a raw peak rounded).
 FL90_DEVI uint32_t foldB192s(uint32_t x) {
   uint32_t b;
-  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80408040u), "r"(0x04be04beu));
+  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80408040u), "r"(0x04800480u));
   return b;
 }
 // ONE_FENCE (Fable F1, the 16-bit stream kernels): all 16 exps first, then ONE wgmma fence and the step's 4 PV wgmmas, instead of
@@ -622,31 +635,42 @@ FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
     x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1]));
   }
   if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
+    // Integer peak (Fable, with ChatGPT's #230b scale and low guard). The folded peak is c = ceil(the row's running maximum), with the
+    // fold one unit above it (foldB192s). Then:
+    //   - the threshold is c + thOff + 1, exact in half (|c| <= 1024, rejected above 1000), and c_old is the threshold minus that
+    //     constant: no raw peak is carried ('peaks' is written for the callers only and is dead);
+    //   - a logit is at most thOff above the fold, as before (the bound on l and O in the header is unchanged), and the next
+    //     rescale needs a jump of thOff + 1 .. thOff + 2 over the maximum, not thOff;
+    //   - the rescale factor 2^(c_old - c_new) is an exact power of two, made by the fold's own trick in four packed
+    //     instructions: no conversions, no MUFU.EX2;
+    //   - a row with no finite logit yet keeps threshold -inf (its first finite logit comes through here) and needs no select: it
+    //     counts as -1025 in the fold and in the difference, its P are relu(-inf) = 0.
+    // The path is 48 instructions where it was 71 (4x4 LAST64 EF24); the dispatched RH=true 16b 4x4 LAST64 EF24 kernel no longer spills (0 LDL/0 STL, STACK:0; RH=false 32->8).
     __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-    if constexpr (!IS_FIRST) both = __hmax2_nan(both, peaks);
+    const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
+    __half2 cOld = kLow;
+    if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }   // the row's running maximum
     const float2 nf = __half22float2(both);
-    const bool emptyX = (nf.x == -INFINITY), emptyY = (nf.y == -INFINITY);
-    const bool badX = !emptyX && !(nf.x >= -1024.f && nf.x <= 1024.f);
-    const bool badY = !emptyY && !(nf.y >= -1024.f && nf.y <= 1024.f);
-    if (badX) ovfBad |= 0x00008000u;
-    if (badY) ovfBad |= 0x80000000u;
-    const uint32_t rawB = foldB192s(asU32(both));
-    const uint32_t newB = ((emptyX || badX) ? 0u : (rawB & 0xffffu))
-                        | ((emptyY || badY) ? 0u : (rawB & 0xffff0000u));
+    // Rejected (the second run) on the running maximum BEFORE the ceil: NaN, above 1000 (c + thOff + 1 must stay exact), and
+    // finite below -1024 (under the clamp a finite row would underflow unevenly with nothing going inf: ChatGPT's witness).
+    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
+    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+    const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
     if constexpr (!IS_FIRST) {
-      const float2 of = __half22float2(peaks);
-      const float2 ob = __half22float2(asH2(bFold));
-      const float2 nb = __half22float2(asH2(newB));
-      const float scX = (of.x == -INFINITY || emptyX || badX) ? 0.f : exp2f((nb.x - ob.x) * 262144.f);
-      const float scY = (of.y == -INFINITY || emptyY || badY) ? 0.f : exp2f((nb.y - ob.y) * 262144.f);
-      acc.scale(scX, scY);
+      // d = c_new - c_old >= 0, an integer. Codes 64 x max(0, 25 - d) -> shifted: 2^(10 - d) -> times 2^-10: 2^-d, subnormal
+      // results rounded by the multiply, 0 from d = 25 (non-FTZ half arithmetic throughout). Empty to empty is d = 0 (1 x zeros).
+      uint32_t sc;
+      asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+          : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+      asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+      const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+      acc.scaleH(__low2half2(sch), __high2half2(sch));
     }
-    threshold = __halves2half2(emptyX ? __float2half_rn(-INFINITY) : __float2half_rd(nf.x + thOff),
-                               emptyY ? __float2half_rn(-INFINITY) : __float2half_rd(nf.y + thOff));
-    peaks = both;
-    bFold = newB;
+    threshold = __hadd2(cNew, kOff);
+    bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
+    peaks = cNew;
   }
   const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
   const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -5304,11 +5328,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             vsg.ok = true;
             // (claude, ChatGPT #154: 4 rows x 4 query tiles, quads then triples, NST=2 - auto for 961..1400 when qt1 % 4 != 1;
             // SXM 16b ABAB byte-exact: 1000 -38.4 ms (-0.67%), 1200 -56.1 ms (-0.66%), 1400 -3.3 ms (trunk -11.1 ms);
-            // under --approx (pvHaccMode==3) at qt1==22 (1345..1400) on 132-SM SXM, 4x3 beats 4x4 byte-exact (measured at n=1400: -96.3 ms 16b / -13.9 ms 8b;
-            // 16b 4x4 LAST64 EF24 has 9 LDL/6 STL spills; plain stays 4x4 where 4x3 loses +100.4 ms 16b / +60.3 ms 8b at n=1400).
+            // after #230b integer-peak eliminated 16b 4x4 LAST64 EF24 RH=true spills (STACK 24->0), 4x4 also beats 4x3 byte-exact at n=1400 --approx
+            // (SXM ABBA: -32.18 ms 16b / -41.48 ms 8b, 100% byte-exact).
             // AF3_FL_4X4=0 disables, =1 forces across 961..1400; explicit AF3_FL_4X3=0|1|2 keeps 4x2/4x3 when AF3_FL_4X4 unset)
             static const int fl4x4Env = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
-            const bool use4x4_16 = (fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && (qt1 % 4) != 1 && !(pvHaccMode16 == 3 && qt1 == 22 && sms >= 132))) &&
+            const bool use4x4_16 = (fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && (qt1 % 4) != 1)) &&
                                    fl4x3Env <= 0 && pvHaccMode16 >= 1 && n >= 961 && n <= 1400;
             if (use4x4_16) {
               PV_HACC_USED = true;
@@ -5431,7 +5455,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.use195 = pl8.use195;
               vsg.ok = true;
               static const int fl4x4Env8 = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
-              const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1 && !(pvHaccMode8 == 3 && qt1 == 22 && sms >= 132))))) &&
+              const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1)))) &&
                                     fl4x3Env8 <= 0 && pvHaccMode8 >= 1 && n >= 769 && n <= 1400;
               if (use4x4_8) {
                 PV_HACC_USED = true;
