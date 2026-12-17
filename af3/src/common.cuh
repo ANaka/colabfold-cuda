@@ -167,6 +167,17 @@ inline void processSettings(int& argc, char** argv) {
   argc = kept;
   argv[argc] = nullptr;
 }
+// Deliberate software function/algorithm approximation policy (--approx, off by default in managed ports):
+// -1 = unmanaged (legacy ports such as AF2/EF2 until ported; preserves their existing behavior, denies new opt-ins)
+//  0 = managed plain (native CUDA math at the selected precision; no software function replacements or env overrides)
+//  1 = managed --approx (explicit opt-in for software function approximations such as fast attention exp2)
+namespace lfmath {
+inline LF_TLS int APPROX_MODE = -1;
+inline bool approxManaged() { return APPROX_MODE >= 0; }
+inline bool allowApprox() { return APPROX_MODE > 0; }
+inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
+inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
+}
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap
 // here - 0.9 ms at 1 GB, 37 at 2, 145 at 4 - while the pool hands the same pages to the next stage's buffers, of

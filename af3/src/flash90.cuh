@@ -59,11 +59,19 @@ inline LF_TLS GateOut GATE_OUT;
 // +34 on the SXM in the single unit). A hit raises this device flag, and the driver, which reads it once a seed group
 // where the group's work is done (pvOverflowed), runs that group again with FP32 accumulators (PV_HACC_OFF, kept for
 // the rest of the process: LF_TLS is empty in this program, so it is the process's). Every lane of an overflowed row
-// raises the flag: atomicExch, on a branch a fold does not take.
+// raises the flag: atomicExch, on a branch a fold does not take. PV_HACC_OFF stays latched across a fold's seed groups
+// and is reset at each new fold / served job boundary via resetJobPvHacc().
 __device__ unsigned LF_FL_PVOVF;
 inline LF_TLS bool PV_HACC_OFF = false;
 inline LF_TLS bool PV_HACC_HOLD = false;   // ...and for the fold being run only (the driver: --frames, several GPUs)
 inline LF_TLS bool PV_HACC_USED = false;   // (a half-accumulator kernel has been launched or captured: else nothing to read)
+inline bool approxExpAllowed() { return lfmath::allowLegacyApprox() && !PV_HACC_OFF; }
+inline void resetJobPvHacc() {
+  PV_HACC_OFF = false;
+  PV_HACC_USED = false;
+  const unsigned z = 0u;
+  CK(cudaMemcpyToSymbol(LF_FL_PVOVF, &z, sizeof z));
+}
 inline bool pvOverflowed() {
   if (!PV_HACC_USED || PV_HACC_OFF) return false;
   unsigned v = 0u;
@@ -109,7 +117,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     static const bool s16_4x2Env = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
     if (!s16_4x2Env) return pl;
     static const char* s16EfEnv = getenv("AF3_FL_S16_EF");
-    const int mode = pvHaccEnv ? atoi(pvHaccEnv) : (s16EfEnv ? 0 : 2);
+    const int mode = pvHaccEnv ? atoi(pvHaccEnv) : ((s16EfEnv && approxExpAllowed()) ? 0 : 2);
     if (mode != 1 && mode != 2) return pl;
     pl.mode = mode;
     pl.use4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= 13 && n <= 1400);
@@ -119,7 +127,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
     if (!s8_4x2Env) return pl;
     static const char* s8EfEnv = getenv("AF3_FL_S8_EF");
-    const int mode = pvHaccEnv ? atoi(pvHaccEnv) : (s8EfEnv ? 0 : 2);
+    const int mode = pvHaccEnv ? atoi(pvHaccEnv) : ((s8EfEnv && approxExpAllowed()) ? 0 : 2);
     if (mode != 1 && mode != 2) return pl;
     pl.mode = mode;
     pl.use4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && n >= 961 && n <= 1400);
@@ -1986,11 +1994,13 @@ inline void mixedQueriesN(const Params& p, int sms) {
         };
         auto dispatchExp = [&](auto peaksTag) -> bool {
           const bool useErel = (erelEnv >= 2) || (erelEnv == 1 && !E8);
-          if (expFmaEnv >= 2) {
+          const int expFma = approxExpAllowed() ? expFmaEnv : 0;
+          if (expFma >= 2) {
             if (useErel) return launchCl2(peaksTag, std::integral_constant<int, 2>{}, std::true_type{});
             return launchCl2(peaksTag, std::integral_constant<int, 2>{}, std::false_type{});
           }
-          if (expFmaEnv == 1) return launchCl2(peaksTag, std::integral_constant<int, 1>{}, std::false_type{});
+          if (expFma == 1) return launchCl2(peaksTag, std::integral_constant<int, 1>{}, std::false_type{});
+          if (useErel) return launchCl2(peaksTag, std::integral_constant<int, 0>{}, std::true_type{});
           return launchCl2(peaksTag, std::integral_constant<int, 0>{}, std::false_type{});
         };
         if constexpr (LAST == 16 && usePipe) {
@@ -2053,8 +2063,10 @@ inline void medBias2Q(const Params& p, int sms) {
   constexpr int NST_M = E8 ? 4 : 3;
   static const int medPipe16 = getenv("AF3_FL_MED_PIPE")  ? atoi(getenv("AF3_FL_MED_PIPE"))  : 2; // 0/1/2
   static const int medPipe8  = getenv("AF3_FL_MED8_PIPE") ? atoi(getenv("AF3_FL_MED8_PIPE")) : 1; // 0=off, 1=pipe (BIG_PROD STACK:0, -50 ms at L=600 8b)
-  static const int s16Ef     = getenv("AF3_FL_S16_EF")    ? atoi(getenv("AF3_FL_S16_EF"))    : 14; // 0=SFU, 6=25% cubic, 14=37.5% quad8 (default)
-  static const int s8Ef      = getenv("AF3_FL_S8_EF")     ? atoi(getenv("AF3_FL_S8_EF"))     : 14; // 0=SFU, 6=25% cubic, 14=37.5% quad8 (default)
+  static const int s16EfEnv  = getenv("AF3_FL_S16_EF")    ? atoi(getenv("AF3_FL_S16_EF"))    : 14; // 0=SFU, 6=25% cubic, 14=37.5% quad8 (default under --approx)
+  static const int s8EfEnv   = getenv("AF3_FL_S8_EF")     ? atoi(getenv("AF3_FL_S8_EF"))     : 14; // 0=SFU, 6=25% cubic, 14=37.5% quad8 (default under --approx)
+  const int s16Ef = approxExpAllowed() ? s16EfEnv : 0;
+  const int s8Ef  = approxExpAllowed() ? s8EfEnv  : 0;
   const int mp = E8 ? medPipe8 : medPipe16;
   auto go = [&](auto pipeTag, auto erelTag, auto efTag) {
     constexpr bool usePipe = decltype(pipeTag)::value;
@@ -2140,7 +2152,8 @@ inline void longBias(const Params& p, int sms) {
   constexpr int tiles = E8 ? 14 : 13;
   static const bool lbPeaks = !(getenv("AF3_FL_LB_PEAKS") && !atoi(getenv("AF3_FL_LB_PEAKS")));
   static const int lbPipe = getenv("AF3_FL_LB_PIPE") ? atoi(getenv("AF3_FL_LB_PIPE")) : 2; // 0=off, 1=pipe, 2=pipe+erel (WRAP13+4DKV default on 16b)
-  static const int s16Ef  = getenv("AF3_FL_S16_EF")  ? atoi(getenv("AF3_FL_S16_EF"))  : 14;
+  static const int s16EfEnv = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : 14;
+  const int s16Ef = approxExpAllowed() ? s16EfEnv : 0;
   auto go = [&](auto pipeTag, auto peaksTag, auto erelTag, auto efTag) {
     constexpr bool usePipe = decltype(pipeTag)::value;
     constexpr bool PK = decltype(peaksTag)::value;
@@ -2631,10 +2644,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
 template <int LAST>
 inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo = false, int useHacc = -1, int efOverride = -1) {
   static const char* s16EfEnv = getenv("AF3_FL_S16_EF");
-  const int s16Ef = efOverride >= 0 ? efOverride : (s16EfEnv ? atoi(s16EfEnv) : 14);
+  const bool approxOk = approxExpAllowed();
+  const int s16Ef = approxOk ? (efOverride >= 0 ? efOverride : (s16EfEnv ? atoi(s16EfEnv) : 14)) : 0;
   if (useHacc < 0) {
     static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
-    static const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : (s16EfEnv ? 0 : 2);
+    const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : ((s16EfEnv && approxOk) ? 0 : 2);
     useHacc = (p.n <= 1400 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
   }
   if (useHacc == 1 || useHacc == 2) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n); }
@@ -2658,12 +2672,16 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
     else if (s16Ef == 2)   go(rhTag, std::integral_constant<int, 2>{},  soloTag, std::false_type{});
     else                   go(rhTag, std::integral_constant<int, 0>{},  soloTag, std::false_type{});
   };
+  auto goPlain = [&](auto rhTag, auto soloTag) {
+    if (useHacc == 1 || useHacc == 2) go(rhTag, std::integral_constant<int, 0>{}, soloTag, std::true_type{});
+    else                              go(rhTag, std::integral_constant<int, 0>{}, soloTag, std::false_type{});
+  };
   if (oddSolo) {
-    if (useRh) goEf(std::true_type{}, std::true_type{});
-    else       goEf(std::false_type{}, std::true_type{});
+    if (useRh) { if (approxOk) goEf(std::true_type{}, std::true_type{});  else goPlain(std::true_type{}, std::true_type{}); }
+    else       { if (approxOk) goEf(std::false_type{}, std::true_type{}); else goPlain(std::false_type{}, std::true_type{}); }
   } else {
-    if (useRh) goEf(std::true_type{}, std::false_type{});
-    else       goEf(std::false_type{}, std::false_type{});
+    if (useRh) { if (approxOk) goEf(std::true_type{}, std::false_type{});  else goPlain(std::true_type{}, std::false_type{}); }
+    else       { if (approxOk) goEf(std::false_type{}, std::false_type{}); else goPlain(std::false_type{}, std::false_type{}); }
   }
 }
 // 16-bit R=4 rows x TQ=3 query tiles (enabled by PV_HACC: S(16) + 3*PVAcc<true>(30) = 46 regs < 56 FP32 4x2).
@@ -3000,8 +3018,9 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
     trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
   auto goEf = [&](auto rhTag) {
-    if (mode == 1) go(rhTag, std::integral_constant<int, 14>{});
-    else           go(rhTag, std::integral_constant<int, 16>{});
+    if (!approxExpAllowed()) go(rhTag, std::integral_constant<int, 0>{});
+    else if (mode == 1)      go(rhTag, std::integral_constant<int, 14>{});
+    else                     go(rhTag, std::integral_constant<int, 16>{});
   };
   if (useRh) goEf(std::true_type{});
   else       goEf(std::false_type{});
@@ -3350,8 +3369,9 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode) {
     trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
   auto goEf = [&](auto rhTag) {
-    if (mode == 1) go(rhTag, std::integral_constant<int, 14>{});
-    else           go(rhTag, std::integral_constant<int, 16>{});
+    if (!approxExpAllowed()) go(rhTag, std::integral_constant<int, 0>{});
+    else if (mode == 1)      go(rhTag, std::integral_constant<int, 14>{});
+    else                     go(rhTag, std::integral_constant<int, 16>{});
   };
   if (useRh) goEf(std::true_type{});
   else       goEf(std::false_type{});
@@ -3768,10 +3788,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
 template <int LAST>
 inline void streamRows8_4x2(const Params& p, int sms, bool useRh, bool oddSolo = false, int useHacc = -1, int efOverride = -1) {
   static const char* s8EfEnv = getenv("AF3_FL_S8_EF");
-  const int s8Ef = efOverride >= 0 ? efOverride : (s8EfEnv ? atoi(s8EfEnv) : 14);
+  const bool approxOk = approxExpAllowed();
+  const int s8Ef = approxOk ? (efOverride >= 0 ? efOverride : (s8EfEnv ? atoi(s8EfEnv) : 14)) : 0;
   if (useHacc < 0) {
     static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
-    static const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : (s8EfEnv ? 0 : 2);
+    const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : ((s8EfEnv && approxOk) ? 0 : 2);
     useHacc = (p.n <= 1400 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
   }
   if (useHacc == 1 || useHacc == 2) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n); }
@@ -3794,12 +3815,16 @@ inline void streamRows8_4x2(const Params& p, int sms, bool useRh, bool oddSolo =
     else if (s8Ef == 6)    go(rhTag, std::integral_constant<int, 6>{},  soloTag, std::false_type{});
     else                   go(rhTag, std::integral_constant<int, 0>{},  soloTag, std::false_type{});
   };
+  auto goPlain = [&](auto rhTag, auto soloTag) {
+    if (useHacc == 1 || useHacc == 2) go(rhTag, std::integral_constant<int, 0>{}, soloTag, std::true_type{});
+    else                              go(rhTag, std::integral_constant<int, 0>{}, soloTag, std::false_type{});
+  };
   if (oddSolo) {
-    if (useRh) goEf(std::true_type{}, std::true_type{});
-    else       goEf(std::false_type{}, std::true_type{});
+    if (useRh) { if (approxOk) goEf(std::true_type{}, std::true_type{});  else goPlain(std::true_type{}, std::true_type{}); }
+    else       { if (approxOk) goEf(std::false_type{}, std::true_type{}); else goPlain(std::false_type{}, std::true_type{}); }
   } else {
-    if (useRh) goEf(std::true_type{}, std::false_type{});
-    else       goEf(std::false_type{}, std::false_type{});
+    if (useRh) { if (approxOk) goEf(std::true_type{}, std::false_type{});  else goPlain(std::true_type{}, std::false_type{}); }
+    else       { if (approxOk) goEf(std::false_type{}, std::false_type{}); else goPlain(std::false_type{}, std::false_type{}); }
   }
 }
 // 8-bit (E4M3 Q/K, FP16 V/Bias) R=4 rows x TQ=3 query tiles (enabled by PV_HACC):
@@ -4107,8 +4132,9 @@ inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
     trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
   auto goEf = [&](auto rhTag) {
-    if (mode == 1) go(rhTag, std::integral_constant<int, 14>{});
-    else           go(rhTag, std::integral_constant<int, 16>{});
+    if (!approxExpAllowed()) go(rhTag, std::integral_constant<int, 0>{});
+    else if (mode == 1)      go(rhTag, std::integral_constant<int, 14>{});
+    else                     go(rhTag, std::integral_constant<int, 16>{});
   };
   if (useRh) goEf(std::true_type{});
   else       goEf(std::false_type{});
@@ -4430,8 +4456,9 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
     trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
   auto goEf = [&](auto rhTag) {
-    if (mode == 1) go(rhTag, std::integral_constant<int, 14>{});
-    else           go(rhTag, std::integral_constant<int, 16>{});
+    if (!approxExpAllowed()) go(rhTag, std::integral_constant<int, 0>{});
+    else if (mode == 1)      go(rhTag, std::integral_constant<int, 14>{});
+    else                     go(rhTag, std::integral_constant<int, 16>{});
   };
   if (useRh) goEf(std::true_type{});
   else       goEf(std::false_type{});
@@ -4723,7 +4750,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
 }
 template <int LAST>
 inline void streamRows16_D16_4x2(const Params& p, int sms) {
-  static const int d16Ef = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : 14;
+  static const int d16EfEnv = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : 14;
+  const int d16Ef = approxExpAllowed() ? d16EfEnv : 0;
   constexpr size_t SMEM = 198752;
   auto go = [&](auto efTag) {
     auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
@@ -4746,7 +4774,8 @@ inline void streamRows16(const Params& p, int sms, bool useQq, bool useRh, int q
   static const int s16NstEnv = getenv("AF3_FL_S16_NST") ? atoi(getenv("AF3_FL_S16_NST")) : -1; // -1=auto (4 for QQ, 3 for 4x1), 3 or 4
   const int s16Nst = s16NstEnv >= 0 ? s16NstEnv : (useQq ? 4 : 3);
   static const bool s16Fixq = !(getenv("AF3_FL_S16_FIXQ") && !atoi(getenv("AF3_FL_S16_FIXQ")));
-  static const int s16Ef = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : 6; // 0=SFU, 6=25% cubic ex2h2Mid (default)
+  static const int s16EfEnv = getenv("AF3_FL_S16_EF") ? atoi(getenv("AF3_FL_S16_EF")) : 6; // 0=SFU, 6=25% cubic ex2h2Mid (default under --approx)
+  const int s16Ef = approxExpAllowed() ? s16EfEnv : 0;
   auto go = [&](auto nstTag, auto pipeTag, auto peaksTag, auto erelTag, auto qqTag, auto rhTag, auto btTag, auto efTag) {
     constexpr int NST_S = decltype(nstTag)::value;
     constexpr bool usePipe = decltype(pipeTag)::value;
