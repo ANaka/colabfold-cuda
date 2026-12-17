@@ -1152,7 +1152,7 @@ inline bool triangle16Ld() {
   return on && hopperKernels() && !fp8TriHopper() && !fp8Tensor();
 }
 // ...and the 8-bit planes (e4m3 operands, a bf16 product): rows to a multiple of 128 elements where it was measured to pay -
-// only 1200 (1200 -> 1280). GH200, 128 planes, tile 29: m 1200 581 -> 541 us at 1280; the fold (ABBA 2 x 2, same bytes):
+// 1200 (1200 -> 1280) and 800 (800 -> 896), tin90 running no column tiles past the last real column (AF3_TIN_LCOLS). GH200, 128 planes, tile 29: m 1200 581 -> 541 us at 1280; the fold (ABBA 2 x 2, same bytes):
 // 1200 8b 7213.8 -> 7165.9 ms, while 800 -> 896 lost +6.2 ms (tin90 covers the wider plane: +12% rows there) and 608 -> 640
 // was flat. AF3_TRI8_LD=0: none; =g: every 8-bit plane from 512 tokens to a multiple of g elements
 inline int triangle8LdGran() {
@@ -1168,6 +1168,7 @@ inline int trianglePlaneSize(int n) {
   if (g != 0 && n >= 512 && hopperKernels() && fp8TriHopper()) {
     if (g > 0) return (m + g - 1) / g * g;
     if (m == 1200) return 1280;
+    if (m == 800) return 896;      // (with tin90's column tiles capped at the last real column - AF3_TIN_LCOLS: 800 8b -10.4 ms)
   }
   return m;
 }
@@ -2089,7 +2090,10 @@ inline int gridBiasStride(int n) {
   static const int env = getenv("AF3_GBIAS_ALIGN") ? atoi(getenv("AF3_GBIAS_ALIGN")) : 0;
   static const bool hop = hopperKernels();
   const int a = (env == 8 || env == 16 || env == 32 || env == 64) ? env
-              : (!hop || n > 1400) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 32;   // (default: Hopper, up to the measured 1,400)
+              : (!hop || n > 1400) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 64;   // (default: Hopper, up to the measured 1,400)
+  // (claude: 64 halves - 128-byte rows - not 32: in Bench7 it moves only 600 (608 -> 640) and 800 (800 -> 832); 1000 / 1200 / 1400
+  // were 128-byte rows at 32 already. H100 SXM ABAB, the same bytes: 600 8b / 16b -2.9 / -2.8 ms, 800 8b / 16b -6.5 / -10.1 ms;
+  // GH200 800 8b -9.8, 600 16b -4.0)
   return (n + a - 1) / a * a;
 }
 

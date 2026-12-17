@@ -1375,6 +1375,12 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
         CK(cudaMemsetAsync(a, 0, plane * C, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C, STREAM));
       }
+      // (claude) nor the padding COLUMN tiles past the last one holding a real column: a plane whose rows were widened for
+      // alignment (pairtrack.cuh's trianglePlaneSize, 8-bit 800 -> 896 and 1200 -> 1280) keeps them zero from the memset above,
+      // and its contraction reads only the first (n + 15) / 16 * 16 columns. GH200 8b, ABBA 2 x 2 x 2, the same bytes: 1200
+      // 7171.8 / 7173.9 -> 7153.2 / 7149.6 ms; with the 896 plane, 800 3087.8 / 3085.4 -> 3077.0 / 3075.4. AF3_TIN_LCOLS=0: as before
+      static const bool lcols = !(getenv("AF3_TIN_LCOLS") && !atoi(getenv("AF3_TIN_LCOLS")));
+      if (lcols && (L + 63) / 64 < p.tilesRow && Lp - (L / 64) * 64 > 32) setTilesRow(p, (L + 63) / 64);
       p.tiles = L * p.tilesRow;
     }
     // Pack the final 1..16 positions of four rows into one 64-position tile.
