@@ -121,6 +121,27 @@ def synthetic(work, cli):
     assert bad.returncode == 1 and b"invalid max" in bad.stderr
     print("PASS ties, zero padding, legacy config, normalization")
 
+    # Ties span 2048-element tiles. The final tile has just three entries.
+    # Make its last feature strongest before scaling and weakest afterwards.
+    d = 4 * 2048 + 3
+    w = torch.zeros(960, d)
+    w[0, ::2] = 1
+    w[0, -1] = 2
+    maxima = torch.ones(d)
+    maxima[-1] = 4
+    save_file(dict(W_enc=w, b_dec=tensors["b_dec"], max=maxima), shard)
+    for k in (1, 512, 1024, 1025):
+        # k=1024 needs several reduction passes, k=1025 uses the whole-row fallback.
+        cfg = dict(d_model=960, codebook_dim=d, k=k, available_layers=[0])
+        (work / "config.json").write_text(json.dumps(cfg))
+        subprocess.run([*cmd, "--sae-normalize", "--out=tiles"], cwd=work, check=True)
+        _, ids, values = outputs(work / "tiles")
+        expected = np.r_[d-1, 2*np.arange(k-1)]
+        np.testing.assert_array_equal(ids, np.tile(expected, (129, 1)))
+        if k > 1:
+            np.testing.assert_array_equal(2 * values[:, 0], values[:, 1])
+    print("PASS cross-tile ties, partial tiles, post-selection scaling and large k")
+
 
 @torch.no_grad()
 def compare(work, cli, snapshot, layer, mode):
@@ -155,10 +176,11 @@ def compare(work, cli, snapshot, layer, mode):
     for a, b in zip((x, ids, values), outputs(work / "solo")):
         np.testing.assert_array_equal(a[offs[1]:offs[2]], b)
     if layer == 0 and cfg["codebook_dim"] == 131072:
-        # At layer 0 the same residue always has the same input. Row 33 is a one-row GEMM tail.
-        subprocess.run([*cmd, f"--sequence={SEQ[:33]}", "--out=tail"], cwd=work, check=True)
-        for full, short in zip(outputs(work / "solo"), outputs(work / "tail")):
-            np.testing.assert_array_equal(full[:33], short)
+        # At layer 0 the same residue always has the same input. Row 65 is a one-row GEMM tail.
+        for prefix, n in (("full", 128), ("tail", 65)):
+            subprocess.run([*cmd, f"--sequence={(SEQ*3)[:n]}", f"--out={prefix}"], cwd=work, check=True)
+        for full, short in zip(outputs(work / "full"), outputs(work / "tail")):
+            np.testing.assert_array_equal(full[:65], short)
 
     ref = SAE.from_pretrained(snapshot, device="cuda", dtype=torch.float32)
     ref.initialize_layers([layer])

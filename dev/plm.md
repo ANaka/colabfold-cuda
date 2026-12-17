@@ -59,16 +59,46 @@ lowest IDs first. Normalization happens after selection. Unit statistics make sc
 synthetic test supplies distinct positive maxima and IDFs.
 
 On an H100 NVL with CUDA 13.2, PyTorch 2.9.0 and the int8 tower bundles, all 13 comparisons
-including `--heavy` passed. The largest absolute error for a selected feature was `6.11e-5` (rounded up)
+including `--heavy` passed. The largest absolute error for a selected feature was `7.63e-6` (rounded up)
 on the 6B 131072-feature shard at layer 60. This falls within the combined absolute and relative
 tolerance. For regression checks, run `plm/gate.py`, `plm/test_layers.py` and `plm/test_replay.py`
 on each ESM-C tower.
 
 The tower decides whether to use FP8 before any SAE device allocation. For residual updates the callback
-copies the preceding state's residue rows before the next block overwrites them. Each dense score or ID
-buffer holds at most 4,194,304 elements for published codebooks. The GEMM pads its final input chunk
-to a fixed row count to avoid a change in reduction order for a one-row tail. Only real rows are sorted
-and written. Use `--mem` to inspect device scratch on a long record.
+copies the preceding state's residue rows before the next block overwrites them. The GEMM pads its final
+input chunk to a fixed row count to avoid a change in reduction order for a one-row tail. Only real rows
+are sorted and written. Use `--mem` to inspect device scratch on a long record.
+
+### SAE top-k selection
+
+For k up to 1024, a block applies ReLU and sorts 2048 contiguous scores in shared memory and registers.
+Only the first k pairs per tile survive. Every discarded feature already has k features ahead of it
+within its own tile. Repeat on the survivors until a single tile remains per row. Stable descending
+sorts preserve ID order for equal scores across tiles, so real zeros precede padding. Apply optional
+scaling only on the final pass. Larger k uses the original segmented sort because retaining more than
+half a tile can prevent the next pass from reducing the tile count.
+
+For 131072 features and k = 64, the candidate counts per row go from 131072 to 4096 to 128 to 64.
+The dense score buffer holds at most 32 MiB for published snapshots, allowing 64 rows per projection
+on the widest codebooks. The two alternating candidate buffers together need about 2.1 MiB in this case.
+
+On an H100 NVL with CUDA 13.2 the median times below cover `Encoder::write` on 1024 synthetic input
+rows with published weights resident on the GPU, including output copies and writes to `/dev/null`.
+Each measurement used three warmups and 31 timed calls. The baseline used the whole-row segmented
+sort and a 16 MiB score buffer. The tower and checkpoint loading are excluded.
+
+| Tower | Features | k | Whole-row sort | Tiled selection |
+|---|---:|---:|---:|---:|
+| 300M | 8192 | 512 | 2.27 ms | 1.88 ms |
+| 300M | 16384 | 64 | 2.64 ms | 1.75 ms |
+| 300M | 131072 | 64 | 48.44 ms | 12.02 ms |
+| 6B | 131072 | 64 | 68.41 ms | 26.70 ms |
+
+For an end-to-end check, run both binaries on the same FASTA with 24 records of 1024 residues,
+using the 300M residual-update SAE at layer 12. Alternate the order of the binaries and compare
+the five output files byte for byte. With the files cached, the median of five runs after one
+warmup per binary went from 2.28 s to 1.38 s, including startup, the tower and file I/O. The
+outputs matched on the H100 NVL. Different cuBLAS plans can round differently on other GPUs.
 
 ## ESM3 Small Open parity
 

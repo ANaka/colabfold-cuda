@@ -3,6 +3,7 @@
 #include "../af3/src/common.cuh"
 #include "../cpp/featurise/json.h"
 #include <cub/block/block_reduce.cuh>
+#include <cub/block/block_radix_sort.cuh>
 #include <cub/device/device_segmented_radix_sort.cuh>
 
 namespace sae {
@@ -166,6 +167,38 @@ __global__ void centerK(const float* x, const float* prev, const float* bias, fl
     y[base+c] = (y[base+c] - mean) / scale - bias[c];
 }
 
+// Each block keeps the best k entries of a contiguous tile. A dropped entry
+// already has k predecessors in its own tile, so it cannot enter the row's top k.
+// Stable passes in tile order preserve the lowest feature IDs for equal keys.
+constexpr int tile = 2048;
+__global__ void reduceK(const float* in, const int* ids, float* out, int* order,
+                        int width, int k, const float* maxima, const float* idf) {
+  using Sort = cub::BlockRadixSort<float, 256, tile / 256, int>;
+  __shared__ Sort::TempStorage storage;
+  float keys[tile / 256];
+  int indices[tile / 256];
+  int row = blockIdx.y;
+  #pragma unroll
+  for (int j = 0; j < tile / 256; ++j) {
+    int col = blockIdx.x * tile + threadIdx.x * (tile / 256) + j;
+    int i = row * width + col;
+    // Padding follows real zeros, including when the last tile has fewer than k entries.
+    keys[j] = col < width ? fmaxf(0.f, in[i]) : 0.f;
+    indices[j] = col < width ? (ids ? ids[i] : col) : 0;
+  }
+  Sort(storage).SortDescendingBlockedToStriped(keys, indices);
+  #pragma unroll
+  for (int j = 0; j < tile / 256; ++j) {
+    int rank = j * 256 + threadIdx.x;
+    if (rank < k) {
+      int i = (row * gridDim.x + blockIdx.x) * k + rank;
+      int id = indices[j];
+      order[i] = id;
+      out[i] = (keys[j] / (maxima ? maxima[id] : 1.f)) * (idf ? idf[id] : 1.f);
+    }
+  }
+}
+
 __global__ void reluK(float* scores, int* ids, int* offsets, int rows, int D) {
   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i <= rows) offsets[i] = i * D;
@@ -195,6 +228,41 @@ struct Encoder : Snapshot {
     CK(cudaMemcpyAsync(prev, x, count * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
   }
 
+  std::pair<int*, float*> topK(float* scores, int rows) {
+    int D = features;
+    if (k <= tile / 2) {
+      int* ids = nullptr;
+      for (int pass = 0; ; pass ^= 1) {
+        int tiles = 1 + (D - 1) / tile;
+        size_t count = (size_t)rows * tiles * k;
+        float* out = scratch<float>(pass ? "sae.values1" : "sae.values0", count);
+        int* order = scratch<int>(pass ? "sae.ids1" : "sae.ids0", count);
+        // Apply optional scaling only after the final ranking.
+        reduceK<<<dim3(tiles, rows), 256, 0, STREAM>>>(scores, ids, out, order, D, k,
+            tiles == 1 ? maxima : nullptr, tiles == 1 ? idf : nullptr);
+        if (tiles == 1) return {order, out};
+        D = tiles * k;
+        scores = out;
+        ids = order;
+      }
+    }
+    // For larger k the tile reduction may not shrink. Sort whole rows instead.
+    float* sorted = scratch<float>("sae.sorted", rows * D);
+    int* ids = scratch<int>("sae.ids", rows * D);
+    int* order = scratch<int>("sae.order", rows * D);
+    int* offsets = scratch<int>("sae.offsets", rows + 1);
+    reluK<<<blocks((size_t)rows * D + 1), 256, 0, STREAM>>>(scores, ids, offsets, rows, D);
+    auto sort = [&](void* temp, size_t& bytes) {
+      CK(cub::DeviceSegmentedRadixSort::SortPairsDescending(temp, bytes, scores, sorted, ids, order,
+                                                           rows * D, rows, offsets, offsets + 1, 0, 32, STREAM));
+    };
+    size_t bytes = 0;
+    sort(nullptr, bytes);
+    sort(scratch<unsigned char>("sae.sort", bytes), bytes);
+    gatherK<<<blocks(rows * k), 256, 0, STREAM>>>(sorted, order, maxima, idf, ids, scores, rows, D, k);
+    return {ids, scores};
+  }
+
   void write(const float* x, int n, bool normalize, FILE* indices, FILE* values) {
     // Delay allocating even the encoder until the tower has made its FP8 decision.
     if (!weights) {
@@ -205,14 +273,12 @@ struct Encoder : Snapshot {
     }
     const int D = features, C = width;
     // Keep the GEMM shape fixed, even for a one-row tail where cuBLAS otherwise
-    // switches to a different reduction. At most 16 MiB per dense buffer on published SAEs.
-    const int chunk = std::min(128, std::max(1, (1 << 22) / std::max(C, D)));
+    // switches to a different reduction. Tiling frees room for a 32 MiB score buffer
+    // and lets the widest published encoders project 64 rows per weight read.
+    const int budget = k <= tile / 2 ? (1 << 23) : (1 << 22);
+    const int chunk = std::min(128, std::max(1, budget / std::max(C, D)));
     float* input = scratch<float>("sae.input", chunk * C);
     float* scores = scratch<float>("sae.scores", chunk * D);
-    float* sorted = scratch<float>("sae.sorted", chunk * D);
-    int* ids = scratch<int>("sae.ids", chunk * D);
-    int* order = scratch<int>("sae.order", chunk * D);
-    int* offsets = scratch<int>("sae.offsets", chunk + 1);
     std::vector<int> hi(chunk * k);
     std::vector<float> hv(chunk * k);
     const float one = 1, zero = 0;
@@ -223,20 +289,10 @@ struct Encoder : Snapshot {
       // Explicit pedantic FP32 even when the tower handle allows TF32.
       CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, D, chunk, C, &one, weights, CUDA_R_32F, D,
                       input, CUDA_R_32F, C, &zero, scores, CUDA_R_32F, D, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
-      reluK<<<blocks((size_t)rows * D + 1), 256, 0, STREAM>>>(scores, ids, offsets, rows, D);
-      // Stable segmented sort preserves ascending feature IDs for ties, including zero padding.
-      auto sort = [&](void* temp, size_t& bytes) {
-        CK(cub::DeviceSegmentedRadixSort::SortPairsDescending(temp, bytes, scores, sorted, ids, order,
-                                                             rows * D, rows, offsets, offsets + 1, 0, 32, STREAM));
-      };
-      size_t bytes = 0;
-      sort(nullptr, bytes);
-      sort(scratch<unsigned char>("sae.sort", bytes), bytes);
-      // Reuse the unsorted buffers for the compact outputs. Scale only after selecting top-k.
-      gatherK<<<blocks(rows * k), 256, 0, STREAM>>>(sorted, order, maxima, idf, ids, scores, rows, D, k);
+      auto [ids, activations] = topK(scores, rows);
       size_t count = (size_t)rows * k;
       CK(cudaMemcpyAsync(hi.data(), ids, count * sizeof(int), cudaMemcpyDeviceToHost, STREAM));
-      CK(cudaMemcpyAsync(hv.data(), scores, count * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaMemcpyAsync(hv.data(), activations, count * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
       CK(cudaStreamSynchronize(STREAM));
       fwrite(hi.data(), sizeof(int), count, indices);
       fwrite(hv.data(), sizeof(float), count, values);
