@@ -11,6 +11,8 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <tuple>
 
 namespace fl90 {
 
@@ -33,6 +35,58 @@ static void setSmemOnce4(K kernel, bool& ready, size_t bytes) {
   }
 }
 
+struct BalSched {
+  int on = 0, P = 0, E = 0, d = 1, L = 1, dPow2 = 0, HA = 0, HB = 0, totS = 0;
+};
+
+static inline int gcdHost(int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; }
+
+static BalSched computeBalSched(int n, int items, int G) {
+  static thread_local std::map<std::tuple<int, int, int>, BalSched> cache;
+  auto key = std::make_tuple(n, items, G);
+  auto itC = cache.find(key);
+  if (itC != cache.end()) return itC->second;
+  BalSched bs{};
+  const int qTiles = (n + BQ - 1) / BQ;
+  const int s = (4 - (qTiles & 3)) & 3;
+  const int h = (qTiles - 3 * s) / 4;
+  const int q = h + s;
+  constexpr int w = 3;
+  if (h <= 0 || s <= 0 || G <= 0 || items <= G) return cache[key] = bs;
+  const int K = items / G, E = items % G;
+  if (E <= 0) return cache[key] = bs;
+  const int totW = (items / q) * (w * q + h);
+  const int W = totW / G, R = totW % G;
+  const int Hmin = W - w * (K + 1) + (R >= E ? 1 : 0);
+  const int Smin = (w + 1) * K - W - (R > E ? 1 : 0);
+  if (Hmin < 0 || Smin < 0) return cache[key] = bs;
+  const int cycles = std::min(Hmin / h, Smin / s);
+  const int P = q * cycles;
+  const int d = gcdHost(G, q);
+  const int L = q / d;
+  const int rot = (d == 1) ? 0 : (gcdHost(G + 1, q) == 1) ? 1 : (gcdHost(G + 3, q) == 1) ? 3 : 5;
+  int oldMax = 0;
+  for (int c = 0; c < G; ++c) {
+    int ld = 0;
+    for (int k = 0;; ++k) {
+      const int b = (rot == 0) ? c : ((c + k * rot) % G);
+      const int it = b + k * G;
+      if (it >= items) break;
+      ld += w + ((it % q) < h ? 1 : 0);
+    }
+    if (ld > oldMax) oldMax = ld;
+  }
+  const int optMax = W + (R > 0 ? 1 : 0);
+  if (oldMax <= optMax) return cache[key] = bs;
+  const int J = K - P;
+  const int U = W - (w * q + h) * cycles;
+  bs.on = 1; bs.P = P; bs.E = E; bs.d = d; bs.L = L; bs.dPow2 = ((d & (d - 1)) == 0) ? 1 : 0;
+  bs.HA = (U - w * (J + 1)) * E + std::min(E, R);
+  bs.HB = (U - w * J) * (G - E) + std::max(0, R - E);
+  bs.totS = items - P * G - bs.HA - bs.HB;
+  return cache[key] = bs;
+}
+
 template <class K>
 static void launchPdl4(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, cudaStream_t stream, bool usePdl) {
   if (usePdl) {
@@ -46,6 +100,22 @@ static void launchPdl4(K kernel, dim3 grid, dim3 block, size_t smem, const Param
     if (e != cudaSuccess) { fprintf(stderr, "flash90_4x4: cudaLaunchKernelEx failed: %s\n", cudaGetErrorString(e)); exit(1); }
   } else {
     kernel<<<grid, block, smem, stream>>>(p);
+  }
+}
+
+template <class K>
+static void launchPdl4Bal(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, const BalSched& bal, cudaStream_t stream, bool usePdl) {
+  if (usePdl) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = at; cfg.numAttrs = 1;
+    cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, p, bal);
+    if (e != cudaSuccess) { fprintf(stderr, "flash90_4x4: cudaLaunchKernelEx failed: %s\n", cudaGetErrorString(e)); exit(1); }
+  } else {
+    kernel<<<grid, block, smem, stream>>>(p, bal);
   }
 }
 
@@ -526,7 +596,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 
 // X85: 8-bit (E4M3 Q/K, FP16 V/Bias) R=4 rows x TQ=4 query tiles (PV_HACC EF16, NST=3, QSLOTS=1, 206,912 B SMEM).
 template <int LAST, bool ROW_HEADS, bool APPROX>
-__global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal) {
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 1;
   constexpr int K_BLK = 4 * BK * D;
@@ -567,9 +637,38 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
                     : (gcdInt(G + 1, qtp) == 1) ? 1
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip) -> bool {
-    const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
-    const int item = b + k * G;
-    if (item >= p.items) return false;
+    int item;
+    if (bal.on) {
+      const int c = (int)blockIdx.x;
+      if (k < bal.P) {
+        int b;
+        if (bal.d == 1) b = c;
+        else {
+          const int a = (k / bal.L) % bal.d;
+          if (bal.dPow2) b = c ^ a;
+          else { b = c + a; if (b >= G) b -= G; }
+        }
+        item = k * G + b;
+      } else {
+        if (k * G + c >= p.items) return false;
+        const int j = k - bal.P;
+        const int x = j * G + c;
+        const int u = j * bal.E + (c < bal.E ? c : bal.E);
+        const int v = x - u;
+        const int D = (u < bal.HA ? u : bal.HA) + (v < bal.HB ? v : bal.HB);
+        const bool heavy = (c < bal.E) ? (u < bal.HA) : (v < bal.HB);
+        if (heavy) {
+          item = bal.P * G + D + nTrip * (D / nQuad);
+        } else {
+          const int rr = D + bal.totS - 1 - x;
+          item = bal.P * G + nQuad + rr + nQuad * (rr / nTrip);
+        }
+      }
+    } else {
+      const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
+      item = b + k * G;
+      if (item >= p.items) return false;
+    }
     int qi;
     if constexpr (ROW_HEADS) {
       const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
@@ -734,14 +833,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 template <int LAST>
 static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, bool usePdl) {
   constexpr size_t SMEM = 198704;
+  static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
+  const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   auto go = [&](auto rhTag, auto apTag) {
     auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value>;
     static thread_local bool ready = false;
     setSmemOnce4(k, ready, SMEM);
     launchPdl4(k, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
   };
-  static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
-  const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   if (useRh) { if (useApprox) go(std::true_type{}, std::true_type{}); else go(std::true_type{}, std::false_type{}); }
   else       { if (useApprox) go(std::false_type{}, std::true_type{}); else go(std::false_type{}, std::false_type{}); }
 }
@@ -758,14 +857,18 @@ void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads,
 template <int LAST>
 static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, bool usePdl) {
   constexpr size_t SMEM = 206912;
+  static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
+  static const int flBal = getenv("AF3_FL_BAL") ? atoi(getenv("AF3_FL_BAL")) : 2;
+  const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
+  const int grid = std::min(p.items, sms);
+  const bool balOn = (flBal == 1) || (flBal == 2 && !useApprox);
+  const BalSched bal = balOn ? computeBalSched(p.n, p.items, grid) : BalSched{};
   auto go = [&](auto rhTag, auto apTag) {
     auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value>;
     static thread_local bool ready = false;
     setSmemOnce4(k, ready, SMEM);
-    launchPdl4(k, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
+    launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SMEM, p, bal, stream, usePdl);
   };
-  static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
-  const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   if (useRh) { if (useApprox) go(std::true_type{}, std::true_type{}); else go(std::true_type{}, std::false_type{}); }
   else       { if (useApprox) go(std::false_type{}, std::true_type{}); else go(std::false_type{}, std::false_type{}); }
 }

@@ -851,7 +851,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   }
   const size_t autoPer = will4x3Rh ? ((size_t)1 << 20)
                        : (slice8 && n >= 960 && n <= 1200) ? (size_t)256
-                       : ((slice8 || slice16) && n > 1200 && n <= 1400) ? (size_t)360
+                       : (slice8 && n > 1200 && n <= 1400) ? (size_t)360
+                       : (slice16 && n > 1200 && n <= 1400) ? (approxExpAllowed() ? (size_t)456 : ((size_t)1 << 20))
                        : ((size_t)1 << 20);
   const size_t per = perEnv > 0 ? (size_t)perEnv : (perEnv == 0 ? ((size_t)1 << 20) : autoPer);
   const size_t posS = ips ? ips : 4 * W;

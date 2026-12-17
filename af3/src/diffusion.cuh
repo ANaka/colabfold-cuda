@@ -2851,6 +2851,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           upSwF16Done = sp24Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    down8Off &&
+                   !up && upsw90::useExactCtF16((int)grows, C, I)) {
+          const half* wUp = upsw90::packUpW16CtPlain(Wh(w1), C, I);
+          upsw90::runExactCtF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I, !bfork);
+          upSwF16Done = true;
+        } else if (!up8 && !tok && C == 768 && I == 1536 &&
+                   down8Off &&
                    !up && hopperKernels() && grows > 1536 && up192x256On &&
                    (((uintptr_t)at(gated, I) & 15) == 0)) {
           const half* wUp = upsw90::packUpW16(Wh(w1), C, I, 2, true);

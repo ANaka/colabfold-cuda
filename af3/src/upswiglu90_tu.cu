@@ -49,6 +49,10 @@ void tu_runF16_192x256(const half* x, const half* wPerm32, half* out, int T, int
   runF16_192x256(x, wPerm32, out, T, K, Hd);
 }
 
+void tu_runExactCtF16(const half* x, const half* wPlain, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  runExactCtF16(x, wPlain, out, T, K, Hd, allowPdl);
+}
 void tu_runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   runCtF16(x, w, out, T, K, Hd, allowPdl);

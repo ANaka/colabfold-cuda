@@ -150,6 +150,68 @@ __device__ __forceinline__ void wgmma_ss_n128k16_f16h(uint32_t (&d)[32], uint64_
   }
 }
 template <int SD>
+__device__ __forceinline__ void wgmma_ss_n144k16_f16h(uint32_t (&d)[36], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n144k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35}, %36, %37, 0, 1, 1, 0, 0;\n"
+      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),
+        "=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),
+        "=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),
+        "=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]),
+        "=r"(d[32]),"=r"(d[33]),"=r"(d[34]),"=r"(d[35])
+      : "l"(da), "l"(db));
+  } else {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n144k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35}, %36, %37, 1, 1, 1, 0, 0;\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),
+        "+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),
+        "+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),
+        "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),
+        "+r"(d[32]),"+r"(d[33]),"+r"(d[34]),"+r"(d[35])
+      : "l"(da), "l"(db));
+  }
+}
+template <int SD>
+__device__ __forceinline__ void wgmma_ss_n224k16_f16h(uint32_t (&d)[56], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n224k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+      "%48,%49,%50,%51,%52,%53,%54,%55}, %56, %57, 0, 1, 1, 0, 0;\n"
+      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),
+        "=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),
+        "=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),
+        "=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]),
+        "=r"(d[32]),"=r"(d[33]),"=r"(d[34]),"=r"(d[35]),"=r"(d[36]),"=r"(d[37]),"=r"(d[38]),"=r"(d[39]),
+        "=r"(d[40]),"=r"(d[41]),"=r"(d[42]),"=r"(d[43]),"=r"(d[44]),"=r"(d[45]),"=r"(d[46]),"=r"(d[47]),
+        "=r"(d[48]),"=r"(d[49]),"=r"(d[50]),"=r"(d[51]),"=r"(d[52]),"=r"(d[53]),"=r"(d[54]),"=r"(d[55])
+      : "l"(da), "l"(db));
+  } else {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n224k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+      "%48,%49,%50,%51,%52,%53,%54,%55}, %56, %57, 1, 1, 1, 0, 0;\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),
+        "+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),
+        "+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),
+        "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),
+        "+r"(d[32]),"+r"(d[33]),"+r"(d[34]),"+r"(d[35]),"+r"(d[36]),"+r"(d[37]),"+r"(d[38]),"+r"(d[39]),
+        "+r"(d[40]),"+r"(d[41]),"+r"(d[42]),"+r"(d[43]),"+r"(d[44]),"+r"(d[45]),"+r"(d[46]),"+r"(d[47]),
+        "+r"(d[48]),"+r"(d[49]),"+r"(d[50]),"+r"(d[51]),"+r"(d[52]),"+r"(d[53]),"+r"(d[54]),"+r"(d[55])
+      : "l"(da), "l"(db));
+  }
+}
+template <int SD>
 __device__ __forceinline__ void wgmma_ss_n192k16_f16h(uint32_t (&d)[48], uint64_t da, uint64_t db) {
   if constexpr (SD == 0) {
     asm volatile(
@@ -1007,6 +1069,156 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
     };
     if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
     for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
+  }
+#endif
+}
+
+struct ExactCtParams {
+  CUtensorMap tmW;
+  CUtensorMap tmX;
+  CUtensorMap tmO64;
+  CUtensorMap tmOTail;
+  int T, Hd, preW;
+};
+
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+template <int BM, int SD>
+__device__ __forceinline__ void stepExactCtF16H(uint32_t (&acc)[BM / 4], uint32_t sW_u, uint32_t sX_u) {
+  const uint64_t dW = desc_sw128(sW_u), dX = desc_sw128(sX_u);
+  wgmma_fence();
+  if constexpr (BM == 144) {
+    wgmma_ss_n144k16_f16h<SD>(acc, dW,        dX);
+    wgmma_ss_n144k16_f16h<1>(acc,  dW + 2ull, dX + 2ull);
+    wgmma_ss_n144k16_f16h<1>(acc,  dW + 4ull, dX + 4ull);
+    wgmma_ss_n144k16_f16h<1>(acc,  dW + 6ull, dX + 6ull);
+  } else if constexpr (BM == 224) {
+    wgmma_ss_n224k16_f16h<SD>(acc, dW,        dX);
+    wgmma_ss_n224k16_f16h<1>(acc,  dW + 2ull, dX + 2ull);
+    wgmma_ss_n224k16_f16h<1>(acc,  dW + 4ull, dX + 4ull);
+    wgmma_ss_n224k16_f16h<1>(acc,  dW + 6ull, dX + 6ull);
+  }
+  wgmma_commit();
+}
+
+#endif
+
+// Transposed C^T = W @ X^T exact-wave FP16 fused SwiGLU (K=768, [8 gate, 8 val] per 16 rows):
+// Each thread holds gate (row r0) and val (row r0+8) in registers for zero-shuffle sv_h2 + stsm_x2_t + SWIZZLE_64B TMA store.
+// Hits 1-wave 7x16=112 at L=200 (<3,144,5>), 1-wave 9x12=108 at L=400 (<4,224,3>), and 2/4-wave 228/456 at L=600/1200 (<4,160,4>).
+template <int NW, int BM, int ST>
+__global__ void __launch_bounds__(128 * NW, 1)
+upSwigluF16ExactCtK(const __grid_constant__ ExactCtParams p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BW = 64 * NW, BK = 64, WB = BW * BK * 2, XB = BM * BK * 2, SB = WB + XB, nch = 768 / BK;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sW = sm;
+  uint8_t* sX = sm + ST * WB;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM;
+  const int preW = (p.preW > 0 && p.preW <= ST) ? p.preW : ST;
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
+    fence_barrier_init();
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < preW) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
+      }
+    }
+  }
+  __syncthreads();
+  PDL_WAIT(); PDL_TRIGGER();
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < preW) {
+        if constexpr (BM <= 192) {
+          tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
+        } else {
+          constexpr int H = BM / 2;
+          tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
+          tma_load_2d(sX + s * XB + H * BK * 2, &p.tmX, bars + s, s * BK, m0 + H);
+        }
+      }
+    }
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s >= preW) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
+        if constexpr (BM <= 192) {
+          tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
+        } else {
+          constexpr int H = BM / 2;
+          tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
+          tma_load_2d(sX + s * XB + H * BK * 2, &p.tmX, bars + s, s * BK, m0 + H);
+        }
+      }
+    }
+  }
+  const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * BK * 2), sX_u = smem_u32(sX);
+  uint32_t acc[BM / 4];
+  mbar_wait(bars + 0, 0);
+  stepExactCtF16H<BM, 0>(acc, sW_u, sX_u);
+#pragma unroll
+  for (int ch = 1; ch < nch; ++ch) {
+    const int cur = ch % ST;
+    mbar_wait(bars + cur, (ch / ST) & 1);
+    stepExactCtF16H<BM, 1>(acc, sW_u + (uint32_t)(cur * WB), sX_u + (uint32_t)(cur * XB));
+    const int oldCh = ch - 1, nxtCh = oldCh + ST;
+    if (nxtCh < nch) {
+      wgmma_wait1();
+      __syncthreads();
+      if (tid == 0) {
+        const int rs = oldCh % ST;
+        mbar_expect(bars + rs, SB);
+        tma_load_2d(sW + rs * WB, &p.tmW, bars + rs, nxtCh * BK, n0);
+        if constexpr (BM <= 192) {
+          tma_load_2d(sX + rs * XB, &p.tmX, bars + rs, nxtCh * BK, m0);
+        } else {
+          constexpr int H = BM / 2;
+          tma_load_2d(sX + rs * XB, &p.tmX, bars + rs, nxtCh * BK, m0);
+          tma_load_2d(sX + rs * XB + H * BK * 2, &p.tmX, bars + rs, nxtCh * BK, m0 + H);
+        }
+      }
+    }
+  }
+  wgmma_wait0();
+  __syncthreads();
+
+  constexpr int NBLK = (BM + 63) / 64;
+  uint8_t* sOutBase = sm + wg * (NBLK * 4096);
+  const int mtx = lane >> 3;
+  const uint32_t gran = (uint32_t)wiw;
+#pragma unroll
+  for (int rb = 0; rb < NBLK; ++rb) {
+    const int rOff = rb * 64, rLim = (BM - rOff) < 64 ? (BM - rOff) : 64, n16 = rLim >> 4;
+    const uint32_t sO_u = smem_u32(sOutBase + rb * 4096);
+#pragma unroll
+    for (int c2 = 0; c2 < 4; ++c2) {
+      if (c2 < n16) {
+        const int g0 = (rOff >> 3) + 2 * c2;
+        const uint32_t sv0 = sv_h2(acc[2 * g0],       acc[2 * g0 + 1]);
+        const uint32_t sv1 = sv_h2(acc[2 * (g0 + 1)], acc[2 * (g0 + 1) + 1]);
+        const int srow = 16 * c2 + 8 * (mtx & 1) + (lane & 7);
+        stsm_x2_t(sO_u + (uint32_t)srow * 64u + ((gran ^ (uint32_t)((srow >> 1) & 3)) << 4), sv0, sv1);
+      }
+    }
+  }
+  fence_proxy_async();
+  __syncthreads();
+  if (wiw == 0 && lane == 0) {
+#pragma unroll
+    for (int rb = 0; rb < NBLK; ++rb) {
+      const int rOff = rb * 64, rLim = (BM - rOff) < 64 ? (BM - rOff) : 64;
+      tma_store_2d(rLim == 64 ? &p.tmO64 : &p.tmOTail, sOutBase + rb * 4096, (n0 >> 1) + wg * 32, m0 + rOff);
+    }
+    tma_commit();
+    tma_wait_read0();
   }
 #endif
 }
@@ -2303,6 +2515,14 @@ inline bool ctWaveOk(int T, int Hd, int minPct = 85) {
   const int waves = (ct + sms - 1) / sms;
   return ct * 100 >= sms * waves * minPct;
 }
+inline bool useExactCtF16(int T, int K, int Hd) {
+  static const int mask = getenv("AF3_UP_EXACT_CT") ? atoi(getenv("AF3_UP_EXACT_CT")) : 3;
+  static const bool upHacc = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+  if (!mask || !upHacc || !hopperKernels() || K != 768 || Hd != 1536) return false;
+  if ((mask & 1) && T > 896  && T <= 1008) return true; // L=200: 16x7=112 CTAs (1 wave)
+  if ((mask & 2) && T > 1792 && T <= 2016) return true; // L=400: 12x9=108 CTAs (1 wave)
+  return false;
+}
 inline bool useCtF16(int T, int K, int Hd) {
   static const bool on = hopperKernels() && !(getenv("AF3_UPSW_CT16") && !atoi(getenv("AF3_UPSW_CT16")));
   static const int minPct = getenv("AF3_UPSW_CT16_MIN") ? atoi(getenv("AF3_UPSW_CT16_MIN")) : 75;
@@ -2323,6 +2543,18 @@ inline bool ctE8ZyOn() {
   return on;
 }
 #if !defined(LF_UPSWIGLU90_TU)
+inline const half* packUpW16CtPlain(const half* w, int K, int Hd) {
+  static LF_TLS std::map<const half*, half*> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
+  auto& dst = cache[w];
+  if (!dst) {
+    const size_t tot = (size_t)2 * Hd * K;
+    dst = wpool<half>(tot);
+    packUpW16CtK<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, false);
+  }
+  return dst;
+}
 inline const half* packUpW16Ct(const half* w, int K, int Hd) {
   static LF_TLS std::map<const half*, half*> cache;
   static LF_TLS bool hooked = false;
@@ -2351,6 +2583,35 @@ inline std::pair<uint8_t*, float> packUpW8Ct(const half* w, int K, int Hd) {
 }
 #endif
 #if !defined(LF_AF3_MAIN_TU)
+template <int NW, int BM, int ST>
+inline void launchExactCtF16(const half* x, const half* wPlain, half* out, int T, int K, int Hd, bool allowPdl) {
+  constexpr int BW = 64 * NW, smem = ST * (BW + BM) * 64 * 2 + 256;
+  static_assert(smem <= 232448, "upSwigluF16ExactCtK smem");
+  static const int preW = getenv("AF3_UPCT_PREW") ? atoi(getenv("AF3_UPCT_PREW")) : 1;
+  ExactCtParams p{};
+  makeMap2D128F16(&p.tmW, wPlain, 2 * Hd, K, BW, 64);
+  makeMap2D128F16(&p.tmX, x, T, K, BM <= 192 ? BM : BM / 2, 64);
+  auto mkOut = [&](CUtensorMap* m, int boxR) {
+    cuuint64_t dims[2] = { (cuuint64_t)Hd, (cuuint64_t)T }, strides[1] = { (cuuint64_t)Hd * 2 };
+    cuuint32_t box[2] = { 32u, (cuuint32_t)boxR }, elem[2] = { 1, 1 };
+    CUresult r = tc5a::encoder()(m, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2, out, dims, strides, box, elem,
+          CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+          CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r != CUDA_SUCCESS) { fprintf(stderr, "upsw90: cuTensorMapEncodeTiled exactCt out err %d\n", (int)r); lfExit(1); }
+  };
+  mkOut(&p.tmO64, 64);
+  mkOut(&p.tmOTail, (BM % 64) ? (BM % 64) : 64);
+  p.T = T; p.Hd = Hd; p.preW = preW;
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16ExactCtK<NW, BM, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  const dim3 gr((unsigned)((2 * Hd) / BW), (unsigned)((T + BM - 1) / BM));
+  if (allowPdl) pdlLaunch(upSwigluF16ExactCtK<NW, BM, ST>, gr, dim3(128 * NW), smem, p);
+  else          upSwigluF16ExactCtK<NW, BM, ST><<<gr, 128 * NW, smem, STREAM>>>(p);
+}
+UPSW_IMPL void runExactCtF16(const half* x, const half* wPlain, half* out, int T, int K, int Hd, bool allowPdl = true) {
+  if (T <= 1008) launchExactCtF16<3, 144, 5>(x, wPlain, out, T, K, Hd, allowPdl);
+  else           launchExactCtF16<4, 224, 3>(x, wPlain, out, T, K, Hd, allowPdl);
+}
 UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl = true) {
   constexpr int smem = 4 * (192 + 192) * 64 * 2 + 256;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -2551,6 +2812,7 @@ void tu_run3(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, 
 void tu_launchPersF16(int BN, int ST, const half* x, const half* w, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
 void tu_runF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
 void tu_runF16_192x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
+void tu_runExactCtF16(const half* x, const half* wPlain, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl);
 void tu_runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl);
 void tu_runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl);
 void tu_runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl, cudaStream_t stream, bool usePdl);
@@ -2581,6 +2843,9 @@ UPSW_IMPL void runF16_192x256(const half* x, const half* wPerm32, half* out, int
 }
 UPSW_IMPL void runF16_3(const half* x, const half* w, half* out, int T, int K, int Hd) {
   tu_launchPersF16(192, 3, x, w, out, T, K, Hd, STREAM, pdlOn());
+}
+UPSW_IMPL void runExactCtF16(const half* x, const half* wPlain, half* out, int T, int K, int Hd, bool allowPdl = true) {
+  tu_runExactCtF16(x, wPlain, out, T, K, Hd, allowPdl, STREAM, pdlOn());
 }
 UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl = true) {
   tu_runCtF16(x, w, out, T, K, Hd, allowPdl, STREAM, pdlOn());
