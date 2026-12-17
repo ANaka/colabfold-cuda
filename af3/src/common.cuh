@@ -1743,6 +1743,22 @@ inline void releaseScratch() {
 // 12.8 s at 765. AF2 and ESMFold2 (0) keep the 64th until measured. Under it the trunk gives each stage's scratch
 // back between stages, which costs the recycles their graph and a reallocation a pass.
 inline LF_TLS double SHORT_PAIR_TIMES = 0;
+// AF3 on its fast single-GPU path with a bf16 pair (pairStays16 with --fast's keep16, AlphaFold 3's own dialect, 128
+// pair channels): SHORT_PAIR_FAST_TIMES (8x), with SHORT_PAIR_COLD_KEEP held back on a process's first fold (OPUS #200).
+constexpr double SHORT_PAIR_FAST_TIMES = 8;
+inline LF_TLS size_t SHORT_PAIR_COLD_KEEP = 0;
+inline double shortPairTimesFor(bool qualifies, size_t n = 0, size_t atoms = 0) {
+  if (const char* e = getenv("AF3_SHORT_PAIR_TIMES")) if (atof(e) > 0) return atof(e);
+  if (!qualifies) return 18;
+  const double pairBytes = (double)n * n * 128 * 4, extra = atoms > 8 * n ? (double)(atoms - 8 * n) * 67e3 : 0;
+  return SHORT_PAIR_FAST_TIMES + (pairBytes > 0 ? extra / pairBytes : 0);
+}
+inline bool af3OwnDialect() {
+  for (const char* f : { "groupedOuterProduct", "msaDoubleAddPair", "pairMixer", "protenixScores", "if2ProfileMsa",
+                         "structuralTokens", "perAtomHeadsByRank" })
+    if (M.flag(std::string("trunk.dialect.") + f)) return false;
+  return true;
+}
 // several GPUs: the room every rank decides by, the least of theirs taken at one point of the fold (af3.cu) - each
 // measuring its own at its own first ask, 10,127 tokens on 8 x A100 had rank 0 at 26.1 GB and the rest at 29.3, and a
 // rank that alone takes the short-of-room paths (the trunk not captured, its exchange buffers given back - collective)
@@ -1763,7 +1779,7 @@ inline LF_TLS int SHORT_PAIR_SHARE = 1;
 inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
-  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
+  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES + SHORT_PAIR_COLD_KEEP;
   return f > keep ? f - keep : 0;
 }
 // (the memory levers' record: see lever, below)

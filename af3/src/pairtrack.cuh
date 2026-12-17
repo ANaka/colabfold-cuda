@@ -2277,6 +2277,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered"}))
           R = n;
       }
+      if (fusedColGin && !lean && !mg::splitting(pair)) R = n;
       // Wave-aware chunk sizing above 1,400 tokens (OPUS C96 / AF3_GRID_WAVE=0 opt-out): chooses multiple-of-4 R in
       // [R - 64, min(n - 1, leverRows(R + R/16))] minimizing total waves under fl90::rowItems (e.g. R=228 at 2048 & 4096
       // for 4x3 on 114 SMs -> exact 44.000 full waves/chunk at 4096), while banning 1..63-row tails that break GATE_OUT.

@@ -2953,7 +2953,7 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   const bool deadTr = isDeadTransition(B + ".singleTransition");
   if (deadAtt && deadTr) return nullptr;
   if (deadAtt) {
-    if (phase == 1) return nullptr;
+    if (phase == 1 || phase == 3) return nullptr;
     if (M.flag("trunk.dialect.singleTransitionF32")) { transition<float>(single, n, Cs, 4, B + ".singleTransition"); return nullptr; }
     transition<T>(single, n, Cs, 4, B + ".singleTransition", nullptr);
     return nullptr;
@@ -3167,6 +3167,7 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
 // buffers are under the shared-scratch floor (no slot of theirs is another family's), which is also where it pays:
 // the pair kernels of a long fold fill the card by themselves.
 inline LF_TLS bool ST_FORK = false, ST_PENDING = false;
+inline LF_TLS bool ST_EAGER_LOOP = false;
 inline cudaEvent_t stEvent(int k) {
   static LF_TLS cudaEvent_t ev[2] = {};
   if (!ev[k]) CK(cudaEventCreateWithFlags(&ev[k], cudaEventDisableTiming));
@@ -3174,7 +3175,8 @@ inline cudaEvent_t stEvent(int k) {
 }
 inline bool lnhTinWanted(int C, const float* extraBias, const std::string& B) {
   static const bool on = hopperKernels() && !(getenv("AF3_LNH_TIN") && !atoi(getenv("AF3_LNH_TIN")));
-  return on && C == 128 && !extraBias && PAIR16 && M.meta(B + ".singleAttention.heads") == 16 && !M.flag("trunk.dialect.parallelPairformer");
+  return on && C == 128 && !extraBias && PAIR16 && M.meta(B + ".singleAttention.heads") == 16 &&
+         !M.flag("trunk.dialect.parallelPairformer") && !isDeadSingleAttention(B);
 }
 inline void singleTrackJoin() {
   if (ST_PENDING) CK(cudaStreamWaitEvent(STREAM, stEvent(1), 0));
@@ -3183,7 +3185,9 @@ inline void singleTrackJoin() {
 template <class T>
 void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
                          const std::string& B, const float* extraBias) {
-  static const bool stCaptureOnly = hopperKernels() && !(getenv("AF3_ST_EAGER") && atoi(getenv("AF3_ST_EAGER")));
+  if (isDeadSingleAttention(B) && isDeadTransition(B + ".singleTransition")) return;
+  static const int stEagerEnv = getenv("AF3_ST_EAGER") ? atoi(getenv("AF3_ST_EAGER")) : -1;
+  const bool stCaptureOnly = hopperKernels() && (stEagerEnv >= 0 ? !stEagerEnv : !ST_EAGER_LOOP);
   static const bool stForkLong = !(getenv("AF3_ST_FORK_LONG") && !atoi(getenv("AF3_ST_FORK_LONG")));
   auto canForkLogits = [&]() {
     if ((size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) return true;

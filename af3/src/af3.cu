@@ -143,8 +143,10 @@ static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bo
 
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--no-fp8] [--approx] [--out=fold.pdb]\n"); return 1; }
-  // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
+  // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair) - 8x for qualifying AF3 folds
   SHORT_PAIR_TIMES = 18;
+  const int launchWorld = mg::WORLD;
+  bool processWarm = false;
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
   MEM_RESERVE = (size_t)1 << 30;
   // the trunk's modules' large scratch shared between them (common.cuh, SHARED SCRATCH): every family below proved by a
@@ -328,6 +330,9 @@ static int foldMain(int argc, char** argv) {
   M.load(inputs[which]); DATA_DIR = inputs[which];
   if (!ZERO_WEIGHTS_SCANNED) { M.upload(M.segs.size() - 1); scanZeroWeights(); }
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
+  SHORT_PAIR_TIMES = 18;
+  SHORT_PAIR_COLD_KEEP = 0;
+  const bool coldFold = !processWarm;
   // OpenDDE reads 1,280 rows a pass (its msa_depth, config/data.py), not AF3's 1,024 - its dialect's msaDepth
   msaCap = M.has("trunk.dialect.msaDepth") ? (int)M.meta("trunk.dialect.msaDepth") : 1024;
   // (the featuriser's --max-msa is the rows a pass reads, batch.numMsa: past msaCap it was capped there in silence)
@@ -455,6 +460,19 @@ static int foldMain(int argc, char** argv) {
   // target_feat from the batch: per-atom conditioning and the atom cross-attention encoder.
   int tokens = (int)M.meta("batch.tokens");
   FOLD_CACHE_BYTES = familyCacheBytes();      // (before anything asks the room: trunk.cuh)
+  {
+    const int pc = M.has("trunk.embedder.pairChannels") ? (int)M.meta("trunk.embedder.pairChannels") : 0;
+    const bool qualifies = launchWorld == 1 && fast && keep16 && !saveEmbeddings && pc == 128 && af3OwnDialect() &&
+                           pairStays16(tokens, pc, fast, keep16);
+    size_t atoms = 0;
+    if (qualifies && M.has("batch.predDenseAtomMask")) {
+      const float* am = M.f("batch.predDenseAtomMask");
+      for (size_t i = 0, e = M.len("batch.predDenseAtomMask"); i < e; ++i) atoms += am[i] != 0.f;
+    }
+    SHORT_PAIR_TIMES = shortPairTimesFor(qualifies, tokens, atoms);
+    const char* forced = getenv("AF3_SHORT_PAIR_TIMES");
+    if (qualifies && coldFold && !(forced && atof(forced) > 0)) SHORT_PAIR_COLD_KEEP = (size_t)1 << 30;
+  }
   // (on one GPU the fit check comes first, before the atom encoder and a language model's tower: asked after them, an
   // input far past the card ran out in them instead of being refused - OpenDDE and chai-1 at 20,000 tokens on an A100)
   // (OpenDDE's own first: its structural tokens, ~2 a residue, are its peak, and asked second a probe past the card
@@ -637,6 +655,15 @@ static int foldMain(int argc, char** argv) {
       CK(cudaMemcpyAsync(t.prevSingle, t.single, (size_t)t.n * t.Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
       if (fast) runTrunk<half>(t, none); else runTrunk<float>(t, none);
     };
+    {
+#if CUDART_VERSION >= 12040
+      static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
+      ST_EAGER_LOOP = diffLoopOn && GRAPHS && !STAGES && framesDir.empty() && diffusion.motifFile.empty() && !diffusion.multistep &&
+                      !M.flag("trunk.dialect.realignSampler") && steps >= 2 && mg::WORLD == 1 && !proc().noFp8;
+#else
+      ST_EAGER_LOOP = false;
+#endif
+    }
     cudaGraphExec_t trunkGraph = nullptr;
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
@@ -689,7 +716,10 @@ static int foldMain(int argc, char** argv) {
       t.pass = pass;
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
+        static const bool cap1 = !(getenv("AF3_CAP1") && !atoi(getenv("AF3_CAP1")));
+        if (cap1) SCRATCH_ASKED.clear();
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
+        if (cap1) recycledEagerly = true;
         afterPass(pass); if (converged(pass)) break; continue;
       }
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
@@ -1619,6 +1649,7 @@ static int foldMain(int argc, char** argv) {
     pvRedo = pvOverflow;
     if (pvOverflow) --gi;      // (the same group again)
   }
+  processWarm = true;
   return 0;
   };
   // --detach-output: the last line is "af3: done" and stdout closes, so a caller reading it to its
