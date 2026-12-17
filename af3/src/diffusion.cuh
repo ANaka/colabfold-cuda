@@ -3201,6 +3201,14 @@ struct DiffusionFold {
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
   std::vector<float> preWanted;     // (asked for before the first step: made before the second - precomputeConditioning)
   bool preG = false; int preLdn = 0, preLdr = 0;     // (every level's transformer conditioning precomputed: LF_DT_OFF)
+  // preWin > 0: pre.gN / pre.gR hold only preWin levels, refilled from the compact per-level inputs (preGFill) - the same
+  // GEMMs on the same rows as the whole table's, a body of the sampler's loop (or a host-driven step) at a time
+  int preWin = 0, preCc = 0, preS = 0;
+  int preWinWant = 0;      // (the sampler's loop: the steps one of its bodies takes)
+  const half *preWn = nullptr, *preBn = nullptr, *preWr = nullptr, *preBr = nullptr;
+  const half *preCn = nullptr, *preCondT = nullptr; const uint8_t* preCond8 = nullptr;
+  half *preCnWin = nullptr, *preCondTWin = nullptr; uint8_t* preCond8Win = nullptr;
+  const uint8_t* preW8 = nullptr; const float *preDInvSc = nullptr, *preDInvScX = nullptr;
 };
 inline LF_TLS bool GRAPHS = true;
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
@@ -3327,7 +3335,8 @@ inline void precomputeConditioning(DiffusionFold& f, const std::vector<float>& l
 // Pre-diffusion conditioning GEMM via cuBLASLt with exact K=Cc (no bias-column padding) + fused BIAS epilogue.
 // Supports FP16 NN (100% exact FP16 for wNorm and --no-fp8 wRaw) and FP8 e4m3 TN with device scales (for 8-bit wRaw).
 inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
-                       int M, int N, int K, bool fp8, const float* dScaleA = nullptr, const float* dScaleB = nullptr) {
+                       int M, int N, int K, bool fp8, const float* dScaleA = nullptr, const float* dScaleB = nullptr,
+                       bool planOnly = false) {      // (planOnly: the shape's algorithm and the workspace, no product)
   static LF_TLS cublasLtHandle_t lt = nullptr;
   if (!lt) CB(cublasLtCreate(&lt));
   const size_t wsSize = 4ull << 20;
@@ -3362,27 +3371,76 @@ inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     CB(cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 16, res, &got));
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    int pick = -1, pickAlt = -1;
+    int pick = -1, pickAlt = -1, pickAlt2 = -1;
     // Prefer Hopper's large WGMMA tiles (421 for 73k FP16, 419 for 36k FP16, 423 for FP8) when offered by heuristic,
     // falling back to tile 20 for chunked 16-bit N=14400 (where 421/419 are absent and default 209 loses ~1.3 ms; byte-exact).
     const int wantTile = fp8 ? 423 : (M >= 65536 ? 421 : 419);
     const int altTile = (!fp8 && M >= 36864 && N >= 12000) ? 20 : 0;
+    // (16-bit products of under 12,000 rows where 421 / 419 are not offered - a window's row counts (a loop body's levels,
+    // preGFill) and the whole table's short last chunk alike, the plan is keyed by shape: 20, then 29. At a window's
+    // 4,800 rows the default 209 loses 3.5 ms a fold (1,200 tokens), 465 at 2,400 rows 1.6 (600), GH200. The products'
+    // bytes do not depend on the tile)
+    const bool winTiles = !fp8 && M >= 36864 && N < 12000;
     for (int i = 0; i < got; ++i) {
       if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > wsSize) continue;
       if (pick < 0) pick = i;
       int tile = 0; size_t sz = 0;
       if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS) {
-        if (tile == wantTile) { pick = i; pickAlt = -1; break; }
+        if (tile == wantTile) { pick = i; pickAlt = pickAlt2 = -1; break; }
         if (altTile && pickAlt < 0 && tile == altTile) pickAlt = i;
+        if (winTiles && pickAlt < 0 && tile == 20) pickAlt = i;
+        if (winTiles && pickAlt2 < 0 && tile == 29) pickAlt2 = i;
       }
     }
     if (pickAlt >= 0) pick = pickAlt;
+    else if (pickAlt2 >= 0) pick = pickAlt2;
     if (pick >= 0) { entry.first = res[pick].algo; entry.second = true; }
   }
   const float one = 1.f, zero = 0.f;
+  if (!planOnly)
   CB(cublasLtMatmul(lt, op, &one, A, la, B, lb, &zero, C, lc, C, lc, entry.second ? &entry.first : nullptr, ws, wsSize, STREAM));
   cublasLtMatrixLayoutDestroy(la); cublasLtMatrixLayoutDestroy(lb); cublasLtMatrixLayoutDestroy(lc);
   cublasLtMatmulDescDestroy(op);
+}
+// the window's inputs: `levels` levels' rows of the compact tables from level s on (s read from the sampler's loop state when
+// that is given - a loop body's first kernel, launched without early start, so the step index is the one the body before left)
+__global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t wordsH, size_t words8, int levels, int S,
+                             const uint64_t* __restrict__ cn, uint64_t* __restrict__ cnWin,
+                             const uint64_t* __restrict__ condT, uint64_t* __restrict__ condTWin,
+                             const uint64_t* __restrict__ cond8, uint64_t* __restrict__ cond8Win) {
+  const int s = dStepIdx ? dStepIdx[0] : sHost;
+  const size_t w = (size_t)blockIdx.x * blockDim.x + threadIdx.x;      // (an 8-byte word of the window)
+  if (w < wordsH * levels) {
+    size_t level = (size_t)s + w / wordsH; if (level > (size_t)S - 1) level = (size_t)S - 1;     // (past the schedule: its last level, unread)
+    const size_t src = level * wordsH + w % wordsH;
+    cnWin[w] = cn[src];
+    if (condT) condTWin[w] = condT[src];
+  }
+  if (cond8 && w < words8 * levels) {
+    size_t level = (size_t)s + w / words8; if (level > (size_t)S - 1) level = (size_t)S - 1;
+    cond8Win[w] = cond8[level * words8 + w % words8];
+  }
+}
+inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, bool planOnly = false) {
+  if (levels > f.preWin) { fprintf(stderr, "conditioning window of %d levels asked for %d\n", f.preWin, levels); lfExit(1); }
+  const size_t perLevel = (size_t)f.n * f.preCc, wordsH = perLevel >> 2, words8 = perLevel >> 3;
+  if (!planOnly)
+  preGWinCopyK<<<blocks(wordsH * levels), 256, 0, STREAM>>>(dStepIdx, s, wordsH, words8, levels, f.preS,
+      reinterpret_cast<const uint64_t*>(f.preCn), reinterpret_cast<uint64_t*>(f.preCnWin),
+      reinterpret_cast<const uint64_t*>(f.preCondT), reinterpret_cast<uint64_t*>(f.preCondTWin),
+      reinterpret_cast<const uint64_t*>(f.preCond8), reinterpret_cast<uint64_t*>(f.preCond8Win));
+  // (a product stays under 2^30 elements, as the whole table's chunks do: whole levels a call)
+  const size_t rows = (size_t)levels * f.n, n = (size_t)f.n, Cc = (size_t)f.preCc;
+  const size_t perN = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdn / n * n), perR = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdr / n * n);
+  for (size_t r0 = 0; r0 < rows; r0 += perN)
+    preGLtGemm(f.preWn, f.preCnWin + r0 * Cc, DT_PRE_GN + r0 * f.preLdn, f.preBn, f.preLdn, (int)std::min(perN, rows - r0), f.preCc, false,
+               nullptr, nullptr, planOnly);
+  for (size_t r0 = 0; r0 < rows; r0 += perR) {
+    const int r = (int)std::min(perR, rows - r0);
+    if (f.preCond8) preGLtGemm(f.preW8, f.preCond8Win + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, true,
+                               f.preDInvSc, f.preDInvScX, planOnly);
+    else preGLtGemm(f.preWr, f.preCondTWin + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, false, nullptr, nullptr, planOnly);
+  }
 }
 inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   const std::string P = "diffusion.conditioning";
@@ -3422,7 +3480,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   f.preLevels = levels; f.usePre = true;
   // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of
   // levels so each GEMM stays a few thousand rows wide
-  f.preG = false; DT_PRE_GN = DT_PRE_GR = nullptr;
+  f.preG = false; f.preWin = 0; DT_PRE_GN = DT_PRE_GR = nullptr;
   static const bool preGOn = !(getenv("AF3_PRE_G") && !atoi(getenv("AF3_PRE_G")));
   static const bool preGLtOn = !(getenv("AF3_PRE_G_LT") && !atoi(getenv("AF3_PRE_G_LT")));
   TransformerCache& tc = TCACHE;
@@ -3431,10 +3489,30 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     const int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
     const int ldn = tc.nblocks * 4 * C, ldr = tc.nblocks * 2 * C, Ca = (Cc + 1 + 7) / 8 * 8;
     const size_t bytes = rows * (size_t)(ldn + ldr) * 2 + rows * (size_t)Ca * 4;
-    if (Cc == Cs && lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) {
-      DT_PRE_GN = scratch<half>("pre.gN", rows * ldn);
-      DT_PRE_GR = scratch<half>("pre.gR", rows * ldr);
-      if (preGLtOn && (Cc & 31) == 0 && (ldn & 15) == 0 && (ldr & 15) == 0) {
+    // The products of every level at once are rows x 221 KB - 8.2 / 24.7 / 57.7 GiB at 200 / 600 / 1,400 tokens and 200
+    // levels. Where that does not fit they are made a few levels at a time instead (a window: preGFill) - a body of the
+    // sampler's loop, or one step of a host-driven sampler - by the same GEMMs on the same rows, so the fold's bytes are
+    // the whole table's, in 0.17 / 0.49 / 1.15 GiB at four steps a body. The whole table stays the choice where it fits:
+    // its few wide GEMMs are ~2 ms a fold cheaper than the window's two hundred narrow ones (400-1,200 tokens, GH200).
+    // AF3_PRE_G_WIN=0: never a window; =n: a window of n levels (at least a body's) even where the table fits
+    static const int preGWinEnv = getenv("AF3_PRE_G_WIN") ? atoi(getenv("AF3_PRE_G_WIN")) : -1;
+    const bool ltForm = preGLtOn && (Cc & 31) == 0 && (ldn & 15) == 0 && (ldr & 15) == 0;
+    const bool winForm = ltForm && Cc == Cs && preGWinEnv != 0;
+    const int winLevels = std::min(S, std::max({ 1, preGWinEnv, f.preWinWant }));
+    int win = winForm && preGWinEnv > 0 ? winLevels : 0;
+    // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
+    auto winBytes = [&](int w) { return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca) * 2 + rows * (size_t)Ca * 4; };
+    bool take = false;
+    if (Cc == Cs) {
+      if (!win) take = lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT" });
+      if (!win && !take && winForm) win = winLevels;
+      if (win) take = lever("diff.preGWin", winBytes(win), { "pre.gN", "pre.gR", "pre.cn", "pre.condT" });
+    }
+    const size_t gRows = win ? (size_t)win * n : rows;
+    if (take) {
+      DT_PRE_GN = scratch<half>("pre.gN", gRows * ldn);
+      DT_PRE_GR = scratch<half>("pre.gR", gRows * ldr);
+      if (ltForm) {
         // Exact same precision contract as diffusionTransformer (line 1655):
         // wNorm stays 100% FP16 (ligand bond geometry), wRaw uses e4m3 FP8 on Hopper AF3 in 8-bit mode.
         static int af3OwnPre = -1;
@@ -3484,25 +3562,43 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, dMaxBits, rows, Cc);
           const size_t elems4 = (rows * Cc) >> 2;
           preCondQuant8K<<<blocks(elems4), 256, 0, STREAM>>>(f.preSingle, cond8, dMaxBits, dInvScX, elems4);
-          for (size_t r0 = 0; r0 < rows; r0 += perN) {
+          if (win) {
+            f.preCond8 = cond8; f.preCond8Win = scratch<uint8_t>("pre.cond8Win", gRows * Cc);
+            f.preW8 = pw.w; f.preDInvSc = pw.dInvSc; f.preDInvScX = dInvScX; f.preCondT = nullptr; f.preCondTWin = nullptr;
+          }
+          for (size_t r0 = 0; !win && r0 < rows; r0 += perN) {
             const size_t r = std::min(perN, rows - r0);
             preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false);
           }
-          for (size_t r0 = 0; r0 < rows; r0 += perR) {
+          for (size_t r0 = 0; !win && r0 < rows; r0 += perR) {
             const size_t r = std::min(perR, rows - r0);
             preGLtGemm(pw.w, cond8 + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, true, pw.dInvSc, dInvScX);
           }
         } else {
           half* condT = scratch<half>("pre.condT", rows * Cc);
           layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Cc);
-          for (size_t r0 = 0; r0 < rows; r0 += perN) {
+          if (win) {
+            f.preCondT = condT; f.preCondTWin = scratch<half>("pre.condTWin", gRows * Cc);
+            f.preCond8 = nullptr; f.preCond8Win = nullptr; f.preW8 = nullptr; f.preDInvSc = f.preDInvScX = nullptr;
+          }
+          for (size_t r0 = 0; !win && r0 < rows; r0 += perN) {
             const size_t r = std::min(perN, rows - r0);
             preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false);
           }
-          for (size_t r0 = 0; r0 < rows; r0 += perR) {
+          for (size_t r0 = 0; !win && r0 < rows; r0 += perR) {
             const size_t r = std::min(perR, rows - r0);
             preGLtGemm(wr, condT + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, false);
           }
+        }
+        if (win) {
+          f.preWin = win; f.preCc = Cc; f.preS = S; f.preLdn = ldn; f.preLdr = ldr;
+          f.preWn = wn; f.preBn = bn; f.preWr = wr; f.preBr = br;
+          f.preCn = cn; f.preCnWin = scratch<half>("pre.cnWin", gRows * Cc);
+          // (a loop body's GEMMs are captured: their plans and the workspace are made here, outside a capture, and a row
+          // count's first products of the process run eagerly once)
+          static LF_TLS std::set<std::tuple<int, int, int, int, bool>> ranEager;      // (rows, the two widths, K, e4m3)
+          for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win })
+            preGFill(f, nullptr, 1, lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr }).second);
         }
       } else {
         half* cn = scratch<half>("pre.cn", rows * Ca);
@@ -3696,6 +3792,8 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
     if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
+    const size_t gSlot = f.preWin ? 0 : s;          // (a window: this step's level made now, into its first slot)
+    if (f.preWin && f.preG) preGFill(f, nullptr, (int)s, 1);
     int Cs = (int)M.meta("diffusion.conditioning.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
     size_t nSingle = n * Cs, nSnProj = n * perToken;
     float* dcSingle = scratch<float>("dc.single", nSingle);
@@ -3707,9 +3805,9 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
         noiseParams, deviceLevel,
         reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(f.preSingle + s * nSingle), nS4,
         reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(f.preSnProj + s * nSnProj), nP4,
-        f.preG ? (unsigned long long)s * n * f.preLdn : 0ull, f.preG ? (unsigned long long)s * n * f.preLdr : 0ull);
+        f.preG ? (unsigned long long)gSlot * n * f.preLdn : 0ull, f.preG ? (unsigned long long)gSlot * n * f.preLdr : 0ull);
     } else {
-      { const unsigned long long o[2] = { f.preG ? (unsigned long long)s * n * f.preLdn : 0ull, f.preG ? (unsigned long long)s * n * f.preLdr : 0ull };
+      { const unsigned long long o[2] = { f.preG ? (unsigned long long)gSlot * n * f.preLdn : 0ull, f.preG ? (unsigned long long)gSlot * n * f.preLdr : 0ull };
         CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, o, sizeof o, 0, cudaMemcpyHostToDevice, STREAM)); }
       if (deviceLevel) {
         if (!noiseParams) setNoise(noiseLevel);

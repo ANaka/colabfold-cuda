@@ -636,6 +636,20 @@ static int foldMain(int argc, char** argv) {
       CK(cudaMemcpyAsync(t.prevSingle, t.single, (size_t)t.n * t.Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
       if (fast) runTrunk<half>(t, none); else runTrunk<float>(t, none);
     };
+    {   // (claude: whether this fold's diffusion takes sampler.cuh's one loop graph - the same condition as there, :1013 - so the
+        // trunk's eager passes may fork the single track: ST_EAGER_LOOP, trunk.cuh)
+#if CUDART_VERSION >= 12040
+      static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
+      // (8-bit only: on an H100 SXM the 16-bit sampler paid +1.9..+6.9 ms for it - 200 / 800 / 1400 net slower - while 8-bit won at
+      // all four lengths, 200 -1.1%, 1400 -0.26%; GH200 won both. 16-bit takes CAP1 below instead: no eager second-stream launch.
+      // An eligibility estimate: the sampler may still decline its loop graph later - usePre / preLevels, alignment (sampler.cuh) -
+      // and then this fold's eager fork costs its per-step replays the old penalty; Bench7's folds all take the loop)
+      ST_EAGER_LOOP = diffLoopOn && GRAPHS && !STAGES && framesDir.empty() && diffusion.motifFile.empty() && !diffusion.multistep &&
+                      !M.flag("trunk.dialect.realignSampler") && steps >= 2 && mg::WORLD == 1 && !proc().noFp8;
+#else
+      ST_EAGER_LOOP = false;
+#endif
+    }
     cudaGraphExec_t trunkGraph = nullptr;
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
@@ -688,7 +702,17 @@ static int foldMain(int argc, char** argv) {
       t.pass = pass;
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
+        // (Fable's CAP1: pass 0 sizes every scratch buffer the recycle passes ask for - nothing grew inside the capture at any
+        // Bench7 length, both precisions - so pass 1 is the captured one and takes the captured passes' forms (the single track
+        // forked) with no EAGER launch on the second stream, which is what slows the diffusion's graph steps (C86). NOT a
+        // guarantee: sizeScratchForCapture pre-sizes only what pass 0 asked for, and a larger ask first made inside the capture
+        // still exits (common.cuh) - the evidence is that nothing grew at any Bench7 length, both precisions, on GH200 and SXM.
+        // GH200 800 8b -8.3 ms, 200 16b -2.0; SXM 16b 600 -3.6, 800 -3.7. With ST_EAGER on the same bytes (pass 1 forked
+        // either way). AF3_CAP1=0: off)
+        static const bool cap1 = !(getenv("AF3_CAP1") && !atoi(getenv("AF3_CAP1")));
+        if (cap1) SCRATCH_ASKED.clear();
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
+        if (cap1) recycledEagerly = true;
         afterPass(pass); if (converged(pass)) break; continue;
       }
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more

@@ -600,7 +600,7 @@ augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, c
                        float4* __restrict__ dstSnProj, const float4* __restrict__ preSnProjBase, size_t nSnProj4,
                        unsigned long long stepOffN, unsigned long long stepOffR,
                        float* __restrict__ scaled = nullptr, const float* __restrict__ predMask = nullptr,
-                       const float4* __restrict__ partial = nullptr, unsigned ctasPerSample = 0) {
+                       const float4* __restrict__ partial = nullptr, unsigned ctasPerSample = 0, int preSlot = -1) {
   PDL_WAIT();   // (in a body of several steps this kernel follows the step before's last kernel, which writes the step index)
   const int s = dStepIdx[0];
   if (partial && blockIdx.x == 0 && threadIdx.x == 0) dStepIdx[2] = s;
@@ -608,7 +608,8 @@ augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, c
   if (blockIdx.x >= augBlocks) {
     const size_t t = (size_t)(blockIdx.x - augBlocks) * blockDim.x + threadIdx.x;
     if (t == 0 && srcLevels) *dstNoise = srcLevels[s];
-    if (t == 0) { LF_DT_OFF[0] = (unsigned long long)s * stepOffN; LF_DT_OFF[1] = (unsigned long long)s * stepOffR; }
+    // (preSlot >= 0: the conditioning products are a window the body refilled - this step's slot in it, not its level)
+    if (t == 0) { const unsigned long long g = preSlot >= 0 ? preSlot : s; LF_DT_OFF[0] = g * stepOffN; LF_DT_OFF[1] = g * stepOffR; }
     if (t < nSingle4) dstSingle[t] = preSingleBase[(size_t)s * nSingle4 + t];
     if (t < nSnProj4) dstSnProj[t] = preSnProjBase[(size_t)s * nSnProj4 + t];
     return;
@@ -1006,13 +1007,24 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     double previous = levels[s], level = levels[s + 1];
     tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
   }
+#if CUDART_VERSION >= 12040
+  static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
+  const bool loopPath = diffLoopOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+                        !realign && !opt.multistep && steps >= 2;
+  // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
+  // so the precompute, which onLevels can start, is told before it)
+  static const int unrollAsked = getenv("AF3_LOOP_UNROLL") ? std::max(1, atoi(getenv("AF3_LOOP_UNROLL"))) : 4;
+  const int loopSteps = steps - 1;
+  const int unroll = unrollAsked <= loopSteps / 4 ? unrollAsked : 1;      // (at least four bodies' worth of steps)
+  if (dfOpt) dfOpt->preWinWant = loopPath ? unroll : 0;
+#else
+  if (dfOpt) dfOpt->preWinWant = 0;
+#endif
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
 #if CUDART_VERSION >= 12040
-  static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
-  if (diffLoopOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
-      !realign && !opt.multistep && steps >= 2) {
+  if (loopPath) {
     std::vector<StepScalar> stepTab(steps);
     for (int step = 1; step <= steps; ++step) {
       double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
@@ -1052,9 +1064,6 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // run first through a one-step loop that is launched before the long body is captured, so the capture of the long
       // body (~2.3 ms of host time at 4 steps) hides behind them as the one-step capture hides behind step 1.
       if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
-      static const int unrollAsked = getenv("AF3_LOOP_UNROLL") ? std::max(1, atoi(getenv("AF3_LOOP_UNROLL"))) : 4;
-      const int loopSteps = steps - 1;
-      const int unroll = unrollAsked <= loopSteps / 4 ? unrollAsked : 1;      // (at least four bodies' worth of steps)
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
       auto buildLoop = [&](int stopAt, int bodySteps) -> cudaGraphExec_t {
       cudaGraph_t outer = nullptr;
@@ -1097,20 +1106,22 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       for (int bodyStep = 0; bodyStep < bodySteps; ++bodyStep) {
       static const bool bridgeOn = !(getenv("AF3_CENTROID_BRIDGE") && !atoi(getenv("AF3_CENTROID_BRIDGE")));
       const float4* bridgePartial = (bridgeOn && fuseStep && diffBndOn) ? dPartial : nullptr;
+      const int preSlot = (dfOpt->preG && dfOpt->preWin) ? bodyStep : -1;
+      if (preSlot == 0) preGFill(*dfOpt, dLoopState, 0, bodySteps);     // (the body's levels, before its first step)
       if (diffBndOn) {
         pdlLaunch(augmentAndPreCopyStepK, dim3(augBlocks + preBlocks), dim3(256), 0,
             (const float*)dX, dNoisy, dMask, dC, dRot, dSeeds, dStepTab, dLoopState, ns, atoms, augPerSample, augBlocks,
             noiseParams, dLevels,
             reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(dfOpt->preSingle), nS4,
             reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(dfOpt->preSnProj), nP4,
-            stepOffN, stepOffR, dnScaled, predMask, bridgePartial, ctasPerSample);
+            stepOffN, stepOffR, dnScaled, predMask, bridgePartial, ctasPerSample, preSlot);
       } else {
         augmentAndPreCopyStepK<<<augBlocks + preBlocks, 256, 0, STREAM>>>(
             dX, dNoisy, dMask, dC, dRot, dSeeds, dStepTab, dLoopState, ns, atoms, augPerSample, augBlocks,
             noiseParams, dLevels,
             reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(dfOpt->preSingle), nS4,
             reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(dfOpt->preSnProj), nP4,
-            stepOffN, stepOffR, dnScaled, predMask, nullptr, 0u);
+            stepOffN, stepOffR, dnScaled, predMask, nullptr, 0u, preSlot);
       }
       DEC_FUSE_LN = DecFuseLnInfo{};
       if (fuseStep) { DN_SCALED_GIVEN = dnScaled; DEC_RAW_UPD = true; DEC_FUSE_LN.request = diffBndOn; }

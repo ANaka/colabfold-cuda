@@ -1306,7 +1306,29 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - **`--approx` (`#192s` + `#189`):**
     - 8b: `355.65, 888.55, 1711.75, 2888.85, 4469.40, 6551.50, 9175.25 ms` -> **`2.196631`** (**`+4.55%`** vs C105 `--approx` `2.100986`; `1400 8b -757 ms`, **`2.42x`**!).
     - 16b: `393.60, 1025.15, 2019.70, 3446.75, 5361.65, 7828.55, 11171.00 ms` -> **`1.865623`** (**`+3.33%`** vs C105 `--approx` `1.805489`; `1400 16b -626 ms`, **`1.99x`**!).
-- **4. Next Up:** Commit 107 = 100% byte-exact default-path scheduling + low-VRAM (`fable-pregwin.patch` `#194` + `claude-st-eager8-cap1.patch` `8b ST_EAGER` / `16b CAP1` + `#200` low-VRAM `shortPair`), lifting ALL FOUR series cleanly!
+- **4. Next Up:** Commit 107 = default-path `#194` byte-exact rolling `pre.gN/gR` window + `8b ST_EAGER` / `16b CAP1` scheduling (`af3.cu`, `diffusion.cuh`, `sampler.cuh`, `trunk.cuh`), lifting ALL FOUR series cleanly!
+
+
+### Commit 107 Insights — Byte-Exact `#194` Rolling `pre.gN/gR` Window + Default-Path `8b ST_EAGER` / `16b CAP1` Scheduling
+- **1. `#194` In-Loop Rolling `pre.gN/gR` Window (Fable, `af3/src/diffusion.cuh`, `af3/src/sampler.cuh`, 100% Byte-Exact):**
+  - Whole `pre.gN/gR` table stays unchanged wherever the memory lever accepts it (zero change on 80 GB cards); when the memory lever declines, replaces the old per-step fallback with an in-loop `U`-level rolling window inside the diffusion loop (`peak 69.4 -> 12.1 GiB` at 1400, `-11..-18 ms` faster than per-step fallback, matching unbudgeted big-card outputs bit-for-bit!).
+  - Verified **`171/171` byte-exact** vs C106 at `600` across all 4 modes (`plain`/`--approx` x `8b`/`16b`) for whole table, forced `AF3_PRE_G_WIN=4`, and real `--memory=10` decline (`16b`).
+- **2. Default-Path `8b ST_EAGER` + `16b CAP1` Scheduling (Claude & Fable, `af3/src/af3.cu`, `af3/src/trunk.cuh`):**
+  - `CAP1` (`AF3_CAP1=1` default) captures the trunk recycle graph on pass 1 (pass 0 already sizes every recycle scratch buffer, `sideStream()`, `lnhPacked()`, and `@side` scratch), giving pass 1 the captured forked single-track schedule with zero eager second-stream launch (`16b 261 -2.07 ms` to `535.78 ms`, `1.86x`; `200/600/800/1400 16b` all improved).
+  - `ST_EAGER_LOOP` (`AF3_ST_EAGER` auto, `8b` only) also forks pass 0 when diffusion runs as one conditional loop graph. Note: ordinary scheduling rounding-order change (NOT overall byte-exact vs C106; `1,064/1,064` cross-fold determinism, `28/28` top-sample winners preserved, max top-sample `|ΔpLDDT| <= 0.10`, `0` pv-redo; `kras_g12c_sotorasib.json` 8b/16b clean; `[400,522,400]` `38/38` exact vs standalone `400`).
+  - **Palindromic 3-Arm SXM ABCCBA (`OFF 0/0` vs `CAP1 0/1` vs `BOTH 1/1` on `8b`):**
+    - `200`: `OFF 354.80` -> `CAP1 353.02 (-1.78)` -> **`BOTH 352.40 (-2.40 ms, -0.68%)`**
+    - `261`: `OFF 465.53` -> **`CAP1 464.25 (-1.28)`** -> `BOTH 466.00 (+0.47 ms)` (small `+2.43 ms` diffusion tax at 261)
+    - `400`: `OFF 894.67` -> `CAP1 893.38 (-1.30)` -> **`BOTH 892.62 (-2.05 ms, -0.23%)`**
+    - `600`: `OFF 1814.80` -> `CAP1 1813.20 (-1.60)` -> **`BOTH 1811.68 (-3.12 ms, -0.17%)`** (`-6.85` trunk vs `+3.70` dif)
+    - `800`: `OFF 3115.95` -> **`CAP1 3111.33 (-4.62)`** -> `BOTH 3113.55 (-2.40 ms, -0.08%)`
+    - `1400`: `OFF 10395.73` -> `CAP1 10395.67 (-0.05)` -> **`BOTH 10390.73 (-5.00 ms, -0.05%)`**
+    - `BOTH` wins `5/5` measured Bench7 lengths vs `OFF` and `4/5` vs `CAP1`-only!
+- **3. Official Single-Unit H100 SXM 4-Series Results (`bash build.sh af3`, `--af3-defaults`, `0` pv-redo):**
+  - **Plain:** 8b **`2.057884`** (`353.05,893.40,1813.70,3109.70,4898.30,7328.85,10379.70`), 16b **`1.777379`** (`391.45,1031.30,2100.65,3655.50,5738.10,8526.70,12190.10`); `261` ABBA `468.62 ms` (`2.13x`) / `535.78 ms` (`1.86x`, `-2.07 ms`).
+  - **`--approx`:** 8b **`2.199510`** (`353.60,892.60,1712.60,2881.85,4464.60,6526.75,9164.75`, `+0.13%`), 16b **`1.868107`** (`390.65,1026.60,2014.45,3447.55,5355.70,7828.85,11173.65`, `+0.13%`).
+- **4. Next Up (Commit 108+):** `DG_HACC` (`M >= 2500` + `dgMarkOvf`) + `preGLtGemm 16F` (lifting ALL 4 series, validated on both whole-table & `#194` rolling window + `kras` `.pdb` MOV bonds + `dev/seedspread.py`), then Claude's `#200` (`10x` `SHORT_PAIR_FAST_TIMES` + `goutgGin90` handoff fix), `#204` (`tok90` double `PRMT` static SASS screen), `#195` (`(16P)[V/256 | 1/256]` gain=1 threshold=8.5), and the **joules-per-phase energy ledger** (`Time = Energy / 700W`).
+
 
 
 

@@ -3149,6 +3149,10 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
 // buffers are under the shared-scratch floor (no slot of theirs is another family's), which is also where it pays:
 // the pair kernels of a long fold fill the card by themselves.
 inline LF_TLS bool ST_FORK = false, ST_PENDING = false;
+// (claude) the fold's diffusion runs as ONE conditional loop graph (af3.cu sets this before the trunk, from sampler.cuh's own
+// condition): then an eager pass may fork the single track as the captured passes do - there are no per-step replays left for
+// the second stream's eager launch to slow (C86's +83 us a replayed step)
+inline LF_TLS bool ST_EAGER_LOOP = false;
 inline cudaEvent_t stEvent(int k) {
   static LF_TLS cudaEvent_t ev[2] = {};
   if (!ev[k]) CK(cudaEventCreateWithFlags(&ev[k], cudaEventDisableTiming));
@@ -3170,7 +3174,10 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
   // (on a Hopper card only inside a CAPTURED pass: a kernel launched eagerly on the second stream - any kernel, one is enough -
   // makes every later graph-replayed diffusion step of the fold 83 us longer there (AlphaFold 3 at 256 tokens: 198 -> 214.5 ms),
   // while the same launches recorded into a graph do not. The eager pass makes the stream and its handle and runs unforked)
-  static const bool stCaptureOnly = hopperKernels() && !(getenv("AF3_ST_EAGER") && atoi(getenv("AF3_ST_EAGER")));
+  // (Fable: with the diffusion one loop graph the eager passes fork too, the forms passes 2-10 run - GH200, the sampler flat:
+  // 200 16b total -1.0%. AF3_ST_EAGER=1 forces the fork in eager passes, =0 forbids it; unset: only where ST_EAGER_LOOP)
+  static const int stEagerEnv = getenv("AF3_ST_EAGER") ? atoi(getenv("AF3_ST_EAGER")) : -1;
+  const bool stCaptureOnly = hopperKernels() && (stEagerEnv >= 0 ? stEagerEnv == 0 : !ST_EAGER_LOOP);
   // (past the 32 MB bound the logits would take a shared slot: forked there only on Hopper to the fused attention's 1,408
   // tokens, the logits and the second stream's scratch private - with the faster fused kernel the track hides under the
   // DRAM-bound pair updates: GH200 16-bit, 1400 -45 ms trunk, 1000 -30; it had not before, 1000 +3. AF3_ST_BIG=0|1 forces)
