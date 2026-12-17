@@ -131,14 +131,21 @@ def synthetic(work, cli):
     w = torch.zeros(960, d)
     w[0, ::2] = 1
     w[0, -1] = 2
+    w[-1, -2] = -1  # distinct final word in the partial upload chunk, clipped by ReLU
     maxima = torch.ones(d)
     maxima[-1] = 4
     save_file(dict(W_enc=w, b_dec=tensors["b_dec"], max=maxima), shard)
+    # Check the streamed hash against a single pass in file-independent tensor order.
+    fingerprint = 14695981039346656037
+    for tensor in (w, tensors["b_dec"]):
+        for word, in struct.iter_unpack("<Q", tensor.numpy()):
+            fingerprint = ((fingerprint ^ word) * 1099511628211) % (1 << 64)
     for k in (1, 512, 1024, 1025):
         # k=1024 needs several reduction passes, k=1025 uses the whole-row fallback.
         cfg = dict(d_model=960, codebook_dim=d, k=k, available_layers=[0])
         (work / "config.json").write_text(json.dumps(cfg))
         subprocess.run([*cmd, "--sae-normalize", "--out=tiles"], cwd=work, check=True)
+        assert json.loads((work / "tiles_sae.json").read_text())["encoder_fingerprint"] == f"{fingerprint:016x}"
         _, ids, values = outputs(work / "tiles")
         expected = np.r_[d-1, 2*np.arange(k-1)]
         np.testing.assert_array_equal(ids, np.tile(expected, (129, 1)))

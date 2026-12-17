@@ -285,6 +285,7 @@ static int run(int argc, char** argv) {
       CK(cudaMemsetAsync(chain, 0, tokens.size()*sizeof(int), STREAM));
       auto forward = [&] {
         esmcTower(e, ids, chain, [&](int k, const float* x) {
+          if (encoder && k == 0) encoder->prefetch();
           if (encoder && encoder->difference && k == layer - 1) encoder->remember(x + width, count);
           if (k < layer) earlier(k, x + width);
           if (k == layer) replay.output = x + width;

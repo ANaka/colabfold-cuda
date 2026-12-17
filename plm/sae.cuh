@@ -5,6 +5,7 @@
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/device/device_segmented_radix_sort.cuh>
+#include <future>
 
 namespace sae {
 using lf::Json;
@@ -123,10 +124,57 @@ struct Snapshot {
     require(at == bytes, "unclaimed data in " + path);
   }
 
-  float* upload(const std::string& name, size_t n) {
+  // Mix W_enc then b_dec, independent of filenames and optional statistics.
+  // All widths and staging chunks are even, so the last float has a partner.
+  void mix(const float* buf, size_t n) {
+    uint64_t h = fingerprint;
+    for (size_t i = 0; i < n; i += 2) {
+      uint64_t word;
+      memcpy(&word, buf + i, sizeof(word));
+      h = (h ^ word) * 1099511628211ull;
+    }
+    fingerprint = h;
+  }
+
+  // Read the next chunk while the previous one is copied and fingerprinted.
+  // Stream order keeps the fingerprint reproducible and the event protects the
+  // staging buffer until both readers have finished, including on a short read.
+  bool streamMatrix(float* dest, size_t n) {
+    constexpr size_t piece = 1 << 20;
+    if (n <= piece) return false;
+    float* stage;
+    if (lfMallocHost(&stage, 2 * piece * sizeof(float)) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    struct Chunk { Snapshot* owner; float* data; size_t count; cudaEvent_t done; };
+    Chunk chunks[2] = {{this, stage}, {this, stage + piece}};
+    for (auto& c : chunks) CK(cudaEventCreateWithFlags(&c.done, cudaEventDisableTiming));
+    for (size_t i = 0; i < n; i += piece) {
+      auto& c = chunks[(i / piece) % 2];
+      CK(cudaEventSynchronize(c.done));
+      c.count = std::min(n - i, piece);
+      if (!shard.read(reinterpret_cast<char*>(c.data), c.count * sizeof(float))) break;
+      CK(cudaMemcpyAsync(dest + i, c.data, c.count * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread));
+      CK(cudaLaunchHostFunc(cudaStreamPerThread, [](void* p) {
+        auto& part = *static_cast<Chunk*>(p);
+        part.owner->mix(part.data, part.count);
+      }, &c));
+      CK(cudaEventRecord(c.done, cudaStreamPerThread));
+    }
+    CK(cudaStreamSynchronize(cudaStreamPerThread));
+    for (auto& c : chunks) CK(cudaEventDestroy(c.done));
+    CK(lfFreeHost(stage));
+    require(bool(shard), "cannot read W_enc");
+    return true;
+  }
+
+  float* upload(const std::string& name, size_t n, float* dest = nullptr) {
     if (!positions.count(name)) return nullptr;   // missing idf or max acts as one
     shard.seekg(positions.at(name));
-    float* dest = scratch<float>("sae." + name, n);
+    cudaStream_t stream = dest ? cudaStreamPerThread : STREAM;
+    if (!dest) dest = scratch<float>("sae." + name, n);
+    if (name == "W_enc" && streamMatrix(dest, n)) return dest;
     std::vector<float> buf(std::min<size_t>(n, 1 << 20));
     for (size_t i = 0; i < n; i += buf.size()) {
       size_t count = std::min(n - i, buf.size());
@@ -134,18 +182,9 @@ struct Snapshot {
       if (name == "max" || name == "idf") {
         for (size_t j = 0; j < count; ++j)
           require(std::isfinite(buf[j]) && (name == "max" ? buf[j] > 0 : buf[j] >= 0), "invalid " + name);
-      } else {
-        // Identify the codebook independently of filenames or optional statistics.
-        // Mix W_enc then b_dec in little-endian 64-bit words. All ESM-C widths
-        // and the staging chunk are even, so the last float always has a partner.
-        for (size_t j = 0; j < count; j += 2) {
-          uint64_t word;
-          memcpy(&word, buf.data() + j, sizeof(word));
-          fingerprint = (fingerprint ^ word) * 1099511628211ull;
-        }
-      }
-      CK(cudaMemcpyAsync(dest + i, buf.data(), count * sizeof(float), cudaMemcpyHostToDevice, STREAM));
-      CK(cudaStreamSynchronize(STREAM));  // the staging buffer is reused for the next read
+      } else mix(buf.data(), count);
+      CK(cudaMemcpyAsync(dest + i, buf.data(), count * sizeof(float), cudaMemcpyHostToDevice, stream));
+      CK(cudaStreamSynchronize(stream));
     }
     return dest;
   }
@@ -232,6 +271,24 @@ __global__ void gatherK(const float* scores, const int* ids, const float* maxima
 struct Encoder : Snapshot {
   using Snapshot::Snapshot;
   float *prev = nullptr, *weights = nullptr, *bias = nullptr, *maxima = nullptr, *idf = nullptr;
+  std::future<void> pending;
+
+  // State 0 arrives after the tower's FP8 decision. Allocate on the main thread,
+  // then overlap the matrix upload with the first record's transformer blocks.
+  void prefetch() {
+    if (weights) return;
+    size_t n = (size_t)width * features;
+    weights = scratch<float>("sae.W_enc", n);
+    // scratch uses stream-ordered allocation. Publish it before the worker can
+    // write to it on its own stream, even when the pinned staging path is unavailable.
+    CK(cudaStreamSynchronize(STREAM));
+    int device;
+    CK(cudaGetDevice(&device));
+    pending = std::async([this, device, n] {
+      CK(cudaSetDevice(device));
+      upload("W_enc", n, weights);
+    });
+  }
 
   // esmcTower reuses the residual stream in-place. Save the predecessor before the next block.
   void remember(const float* x, size_t count) {
@@ -275,9 +332,9 @@ struct Encoder : Snapshot {
   }
 
   void write(const float* x, int n, bool normalize, FILE* indices, FILE* values) {
-    // Delay allocating even the encoder until the tower has made its FP8 decision.
-    if (!weights) {
-      weights = upload("W_enc", (size_t)width * features);
+    if (!bias) {
+      prefetch();
+      pending.get();
       bias = upload("b_dec", width);
       if (normalize) { maxima = upload("max", features); idf = upload("idf", features); }
       shard.close();
