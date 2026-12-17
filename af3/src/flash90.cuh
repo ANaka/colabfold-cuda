@@ -524,10 +524,13 @@ FL90_DEVI uint32_t evalExpH2(uint32_t d) {
 }
 // #192s k=4 folded exp2 (strictly behind --approx): 2 SASS instructions total (HFMA2.RELU + SHF.L.U32, zero HSUB2, zero MUFU).
 // Computes 16 * 2^(S - p_eff) directly from raw score pair S and precomputed b = fma.rn.f16x2(-peak, 2^-18, 1214*2^-24).
+// Fable S1: explicit shf.l.clamp.b32 routes all 16 shifts to Unit L (SHF.L.U32.HI) instead of ptxas emitting 12 IMAD.SHL on Unit M
+// (100% bit-identical to r << 4; -20.6/-15.5/-22.3 ms on 1000/1200/1400 GH200 #2).
 FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
-  uint32_t r;
+  uint32_t r, q;
   asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00400040u), "r"(b));
-  return r << 4;
+  asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(q) : "r"(r));
+  return q;
 }
 FL90_DEVI uint32_t foldB192s(uint32_t x) {
   uint32_t b;

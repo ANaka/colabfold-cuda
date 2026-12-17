@@ -2185,6 +2185,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered"}))
           R = n;
       }
+      // (claude #200) the column direction the row's goutgGin90 armed: its q, k, v and gate are already WHOLE in the row
+      // grid's buffer (gout90::FUSE_GIN.out), so it takes one chunk of all n rows whatever grid.rows grants on this second
+      // ask - asked again with less free, the lever granted 655 -> fewer rows, the chain was never asked (it is asked only at
+      // R == maxR), and the fold stopped at the handoff check (800 tokens on 7 GB, 2026-12-17). No new buffer: the
+      // projection is the row grid's, grid.gathered the same size as its
+      if (fusedColGin && !lean && !mg::splitting(pair)) R = n;
       // (claude, wave-aware rows, after ChatGPT's R = 264 at 2,048 tokens and its off-grid count. The flash forms launch a wave of
       // items an SM, so a chunk of R rows costs ceil(items / SMs) waves: 256 rows at 2,048 tokens are 4,096 4x2 items, 31.03 waves
       // on 132 SMs - every chunk pays a 32nd wave for 4 items - where 264 rows are 32.0 (a direction 256 -> 249 waves; 4,096

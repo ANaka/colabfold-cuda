@@ -1863,19 +1863,46 @@ template <> struct TokPvAcc<true> {
     a0 = p0.x; a1 = p0.y; b0 = p1.x; b1 = p1.y;
   }
 };
-template <bool PV_HACC, int FIRST_M>
+// #206 (#192a) non-FTZ 3-op exp2 for HACC +4 tok90 (strictly behind --approx && PV_HACC && !PV_HACC_OFF, d <= +0.5):
+// HFMA2.RELU(0x0040, d, 0x0675) + S1 SHF.L.U32 4 + HMUL2(0x1060). Exact f(-4)=1/16, f(0)=1, TV < 1.87% across 1400 terms.
+template <bool APPROX>
+FL90_DEVI uint32_t tokEx2h2(uint32_t d) {
+  if constexpr (!APPROX) return ex2h2(d);
+  uint32_t r, q, out;
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(d), "r"(0x00400040u), "r"(0x06750675u));
+  asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(q) : "r"(r));
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(q), "r"(0x10601060u));
+  return out;
+}
+template <bool APPROX>
+FL90_DEVI __half2 tokMax2(__half2 a, __half2 b) {
+  if constexpr (APPROX) return __hmax2_nan(a, b);
+  else return __hmax2(a, b);
+}
+template <bool APPROX>
+FL90_DEVI void tokCheckApproxOvf(__half2 peaks, float l0, float l1, int i0, int i1, int n) {
+  if constexpr (APPROX) {
+    const uint32_t pc = fl90::expCarry2(asU32(peaks));
+    const bool bad0 = (i0 < n) && ((pc & 0x00008000u) || !isfinite(l0) || !(l0 > 0.f));
+    const bool bad1 = (i1 < n) && ((pc & 0x80000000u) || !isfinite(l1) || !(l1 > 0.f));
+    if (bad0 || bad1) atomicExch(&fl90::LF_FL_PVOVF, 1u);
+  }
+}
+template <bool PV_HACC, int FIRST_M, bool APPROX = false>
 FL90_DEVI void tokUpdatePeaks(const __half2& bothIn, __half2& peaks, __half2& threshold,
                               TokPvAcc<PV_HACC>& acc, float& l0, float& l1) {
-  if (FIRST_M == 1 || __any_sync(~0u, __hgt2_mask(bothIn, threshold))) {
-    __half2 both = __hmax2(bothIn, __shfl_xor_sync(~0u, bothIn, 1));
-    both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+  static_assert(!APPROX || PV_HACC, "tok90 #206 0x0675 requires PV_HACC +0.5 threshold");
+  const bool need = (FIRST_M == 1) || __any_sync(~0u, APPROX ? __hgtu2_mask(bothIn, threshold) : __hgt2_mask(bothIn, threshold));
+  if (need) {
+    __half2 both = tokMax2<APPROX>(bothIn, __shfl_xor_sync(~0u, bothIn, 1));
+    both = tokMax2<APPROX>(both, __shfl_xor_sync(~0u, both, 2));
     if constexpr (PV_HACC) {
       // Shift peaks by +4.f -> P_j = exp2(s_j - (m+4)) = 2^-4 * exp2(s_j - m) (6.6x FP16 accum headroom; 2^-4 cancels in o/l!)
       const float2 bf = __half22float2(both);
       const __half2 sh = __halves2half2(__float2half_rn(bf.x + 4.f), __float2half_rn(bf.y + 4.f));
-      both = (FIRST_M == 1) ? sh : __hmax2(sh, peaks);
+      both = (FIRST_M == 1) ? sh : tokMax2<APPROX>(sh, peaks);
     } else {
-      both = __hmax2(both, peaks);
+      both = tokMax2<APPROX>(both, peaks);
     }
     const float2 nf = __half22float2(both);
     if constexpr (FIRST_M != 1) {
@@ -1891,8 +1918,9 @@ FL90_DEVI void tokUpdatePeaks(const __half2& bothIn, __half2& peaks, __half2& th
 }
 #endif
 
-template <bool E8 = false, int LAST_W = 64, bool PEAKS = true, bool DOKK = true, bool PIPE = false, bool EREL = false, bool PV_HACC = false>
+template <bool E8 = false, int LAST_W = 64, bool PEAKS = true, bool DOKK = true, bool PIPE = false, bool EREL = false, bool PV_HACC = false, bool APPROX = false>
 __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __grid_constant__ Params p) {
+  static_assert(!APPROX || (PV_HACC && PEAKS && DOKK), "tok90_2x2K APPROX requires PV_HACC + PEAKS + DOKK");
 #if LF_FL90
   using L = Lay2x2<PIPE>;
   constexpr int NST = L::NST;
@@ -2168,10 +2196,10 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       constexpr int FIRST_M = decltype(firstTag)::value;
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-      for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+      for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
       if constexpr (PEAKS) {
-        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-        tokUpdatePeaks<PV_HACC, FIRST_M>(both, peaks, threshold, acc, l0, l1);
+        __half2 both = tokMax2<APPROX>(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        tokUpdatePeaks<PV_HACC, FIRST_M, APPROX>(both, peaks, threshold, acc, l0, l1);
       } else {
         bool fullStep = true;
         if constexpr (FIRST_M == 0) fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
@@ -2202,10 +2230,10 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
         uint32_t* z = S + 4 * kk;
-        z[0] = ex2h2(asU32(__hsub2(asH2(z[0]), p0h)));
-        z[1] = ex2h2(asU32(__hsub2(asH2(z[1]), p1h)));
-        z[2] = ex2h2(asU32(__hsub2(asH2(z[2]), p0h)));
-        z[3] = ex2h2(asU32(__hsub2(asH2(z[3]), p1h)));
+        z[0] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[0]), p0h)));
+        z[1] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[1]), p1h)));
+        z[2] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[2]), p0h)));
+        z[3] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[3]), p1h)));
         a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
         b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
         asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
@@ -2304,6 +2332,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
     acc.checkOvf();
     l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
     l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+    tokCheckApproxOvf<APPROX>(peaks, l0, l1, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
     const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
@@ -2359,8 +2388,9 @@ struct Lay5Wg {
 };
 static_assert(Lay5Wg::BYTES <= 232448, "tok90_5wgK shared memory");
 
-template <bool E8, int LAST_W, bool PV_HACC = false>
+template <bool E8, int LAST_W, bool PV_HACC = false, bool APPROX = false>
 __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_constant__ Params p) {
+  static_assert(!APPROX || PV_HACC, "tok90_5wgK APPROX requires PV_HACC");
 #if LF_FL90
   using L = Lay5Wg;
   constexpr int NST = L::NST;
@@ -2518,9 +2548,9 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
       constexpr int FIRST_M = decltype(firstTag)::value;
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-      for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-      tokUpdatePeaks<PV_HACC, FIRST_M>(both, peaks, threshold, acc, l0, l1);
+      for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+      __half2 both = tokMax2<APPROX>(__lows2half2(x0, x1), __highs2half2(x0, x1));
+      tokUpdatePeaks<PV_HACC, FIRST_M, APPROX>(both, peaks, threshold, acc, l0, l1);
       const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
       const uint32_t v64Lo = vd64_0 + sD, v32Lo = vd32_0 + sD;
       __half2 a[keys / 16], b[keys / 16];
@@ -2528,10 +2558,10 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
         uint32_t* z = S + 4 * kk;
-        z[0] = ex2h2(asU32(__hsub2(asH2(z[0]), p0h)));
-        z[1] = ex2h2(asU32(__hsub2(asH2(z[1]), p1h)));
-        z[2] = ex2h2(asU32(__hsub2(asH2(z[2]), p0h)));
-        z[3] = ex2h2(asU32(__hsub2(asH2(z[3]), p1h)));
+        z[0] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[0]), p0h)));
+        z[1] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[1]), p1h)));
+        z[2] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[2]), p0h)));
+        z[3] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[3]), p1h)));
         a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
         b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
         asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
@@ -2583,6 +2613,7 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
     acc.checkOvf();
     l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
     l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+    tokCheckApproxOvf<APPROX>(peaks, l0, l1, q0 + ql, q0 + ql + 8, n);
     const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
@@ -2670,8 +2701,9 @@ FL90_DEVI void decodeCfg6(int loc, int c6, int rem, Cfg6& c, int& qBase) {
 }
 #endif
 
-template <bool E8, int LAST_W, bool PV_HACC = false, bool PIPE = false>
+template <bool E8, int LAST_W, bool PV_HACC = false, bool PIPE = false, bool APPROX = false>
 __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_constant__ SixWgParams p) {
+  static_assert(!APPROX || PV_HACC, "tok90_6wgK APPROX requires PV_HACC");
 #if LF_FL90
   using L = Lay6Wg;
   constexpr int NST = L::NST;
@@ -2882,9 +2914,9 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
       constexpr int FIRST_M = decltype(firstTag)::value;
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-      for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-      tokUpdatePeaks<PV_HACC, FIRST_M>(both, peaks, threshold, acc, l0, l1);
+      for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+      __half2 both = tokMax2<APPROX>(__lows2half2(x0, x1), __highs2half2(x0, x1));
+      tokUpdatePeaks<PV_HACC, FIRST_M, APPROX>(both, peaks, threshold, acc, l0, l1);
       const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
       const uint32_t v64Lo = vd64_0 + sD, v32Lo = vd32_0 + sD;
       __half2 a[keys / 16], b[keys / 16];
@@ -2892,10 +2924,10 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
         uint32_t* z = S + 4 * kk;
-        z[0] = ex2h2(asU32(__hsub2(asH2(z[0]), p0h)));
-        z[1] = ex2h2(asU32(__hsub2(asH2(z[1]), p1h)));
-        z[2] = ex2h2(asU32(__hsub2(asH2(z[2]), p0h)));
-        z[3] = ex2h2(asU32(__hsub2(asH2(z[3]), p1h)));
+        z[0] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[0]), p0h)));
+        z[1] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[1]), p1h)));
+        z[2] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[2]), p0h)));
+        z[3] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[3]), p1h)));
         a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
         b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
         asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
@@ -2976,6 +3008,7 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
     acc.checkOvf();
     l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
     l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+    tokCheckApproxOvf<APPROX>(peaks, l0, l1, q0 + ql, q0 + ql + 8, n);
     const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
     const size_t pitch = (size_t)4 * Wd;
     const int i0 = q0 + ql, i1 = q0 + ql + 8;
@@ -3072,8 +3105,9 @@ struct Lay7Wg {
 };
 static_assert(Lay7Wg::BYTES <= 232448, "tok90_7wg600K shared memory");
 
-template <bool E8, int LAST_W, bool PV_HACC = false>
+template <bool E8, int LAST_W, bool PV_HACC = false, bool APPROX = false>
 __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid_constant__ SixWgParams p) {
+  static_assert(!APPROX || PV_HACC, "tok90_7wg600K APPROX requires PV_HACC");
 #if LF_FL90
   using L = Lay7Wg;
   constexpr int NST = L::NST;
@@ -3239,9 +3273,9 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     wgCommit(); wgWait0(); fenceR(S);
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-    for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-    __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-    tokUpdatePeaks<PV_HACC, FIRST_M>(both, peaks, threshold, acc, l0, l1);
+    for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+    __half2 both = tokMax2<APPROX>(__lows2half2(x0, x1), __highs2half2(x0, x1));
+    tokUpdatePeaks<PV_HACC, FIRST_M, APPROX>(both, peaks, threshold, acc, l0, l1);
     const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
     const uint32_t v64Lo = vd64_0 + cSD, v32Lo = vd32_0 + cSD;
     __half2 a[keys / 16], b[keys / 16];
@@ -3249,10 +3283,10 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
       uint32_t* z = S + 4 * kk;
-      z[0] = ex2h2(asU32(__hsub2(asH2(z[0]), p0h)));
-      z[1] = ex2h2(asU32(__hsub2(asH2(z[1]), p1h)));
-      z[2] = ex2h2(asU32(__hsub2(asH2(z[2]), p0h)));
-      z[3] = ex2h2(asU32(__hsub2(asH2(z[3]), p1h)));
+      z[0] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[0]), p0h)));
+      z[1] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[1]), p1h)));
+      z[2] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[2]), p0h)));
+      z[3] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[3]), p1h)));
       a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
       b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
@@ -3290,8 +3324,9 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   acc.checkOvf();
   l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
-  const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
   const int q0 = rl.qt * BQ, i0 = q0 + ql, i1 = q0 + ql + 8;
+  tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n);
+  const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
   const size_t pitch = (size_t)4 * Wd;
   const half* gRow0 = p.qkvg + ((size_t)rl.row * n + (i0 < n ? i0 : n - 1)) * pitch + 3 * Wd + h * D;
   const half* gRow1 = p.qkvg + ((size_t)rl.row * n + (i1 < n ? i1 : n - 1)) * pitch + 3 * Wd + h * D;
@@ -3357,16 +3392,22 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   const bool usePvHacc = tokPvHaccEnv && n <= 1400 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #endif
   if (usePvHacc) fl90::PV_HACC_USED = true;
+#ifdef LF_EF2_BUILD
+  const bool useTokApprox = false;
+#else
+  static const bool tok192aEnv = !(getenv("AF3_TOK_192A") && !atoi(getenv("AF3_TOK_192A")));
+  const bool useTokApprox = tok192aEnv && usePvHacc && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
+#endif
   static const bool tok7wg600 = !(getenv("AF3_TOK_7WG_600") && !atoi(getenv("AF3_TOK_7WG_600")));
   if (tok7wg600 && rows == 5 && heads == 16 && QT == 10 && sms >= 128) {
     SixWgParams p7{};
     static_cast<Params&>(p7) = p;
     p7.items = 128; p7.qkvg = qkvg;
-    auto launch7 = [&](auto e8Tag, auto haccTag) {
-      constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haccTag)::value;
+    auto launch7 = [&](auto e8Tag, auto haccTag, auto apxTag) {
+      constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haccTag)::value, AP = decltype(apxTag)::value;
       auto go7 = [&](auto lwTag) {
         constexpr int LW = decltype(lwTag)::value;
-        auto kernel = tok90_7wg600K<E8, LW, HA>;
+        auto kernel = tok90_7wg600K<E8, LW, HA, AP>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay7Wg::BYTES)); ready = true; }
         pdlLaunch(kernel, dim3(128u), dim3(Lay7Wg::THREADS), (size_t)Lay7Wg::BYTES, p7);
@@ -3376,8 +3417,15 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       else if (last <= 48) go7(std::integral_constant<int, 48>{});
       else                 go7(std::integral_constant<int, 64>{});
     };
-    if (p7.e8 > 0.f) { if (usePvHacc) launch7(std::true_type{}, std::true_type{}); else launch7(std::true_type{}, std::false_type{}); }
-    else             { if (usePvHacc) launch7(std::false_type{}, std::true_type{}); else launch7(std::false_type{}, std::false_type{}); }
+    if (p7.e8 > 0.f) {
+      if (useTokApprox) launch7(std::true_type{}, std::true_type{}, std::true_type{});
+      else if (usePvHacc) launch7(std::true_type{}, std::true_type{}, std::false_type{});
+      else launch7(std::true_type{}, std::false_type{}, std::false_type{});
+    } else {
+      if (useTokApprox) launch7(std::false_type{}, std::true_type{}, std::true_type{});
+      else if (usePvHacc) launch7(std::false_type{}, std::true_type{}, std::false_type{});
+      else launch7(std::false_type{}, std::false_type{}, std::false_type{});
+    }
     return;
   }
   static const bool tok5wg = !(getenv("AF3_TOK_5WG") && !atoi(getenv("AF3_TOK_5WG"))); // 0=off; auto-fires when 5-WG drops a wave (1000: 3->2, 1400: 4->3 on 132 SMs)
@@ -3407,11 +3455,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       static_cast<Params&>(p6) = p;
       p6.items = items6; p6.qkvg = qkvg; p6.perH = perH; p6.c6 = c6; p6.rem = rem6;
       const unsigned grid6 = (unsigned)std::min(p6.items, sms);
-      auto launch6 = [&](auto e8Tag, auto haccTag) {
-        constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haccTag)::value;
+      auto launch6 = [&](auto e8Tag, auto haccTag, auto apxTag) {
+        constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haccTag)::value, AP = decltype(apxTag)::value;
         auto go6 = [&](auto lwTag) {
           constexpr int LW = decltype(lwTag)::value;
-          auto kernel = tok90_6wgK<E8, LW, HA, HA>;
+          auto kernel = tok90_6wgK<E8, LW, HA, HA, AP>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay6Wg::BYTES)); ready = true; }
           pdlLaunch(kernel, dim3(grid6), dim3(Lay6Wg::THREADS), (size_t)Lay6Wg::BYTES, p6);
@@ -3421,19 +3469,26 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         else if (last <= 48) go6(std::integral_constant<int, 48>{});
         else                 go6(std::integral_constant<int, 64>{});
       };
-      if (p6.e8 > 0.f) { if (usePvHacc) launch6(std::true_type{}, std::true_type{}); else launch6(std::true_type{}, std::false_type{}); }
-      else             { if (usePvHacc) launch6(std::false_type{}, std::true_type{}); else launch6(std::false_type{}, std::false_type{}); }
+      if (p6.e8 > 0.f) {
+        if (useTokApprox) launch6(std::true_type{}, std::true_type{}, std::true_type{});
+        else if (usePvHacc) launch6(std::true_type{}, std::true_type{}, std::false_type{});
+        else launch6(std::true_type{}, std::false_type{}, std::false_type{});
+      } else {
+        if (useTokApprox) launch6(std::false_type{}, std::true_type{}, std::true_type{});
+        else if (usePvHacc) launch6(std::false_type{}, std::true_type{}, std::false_type{});
+        else launch6(std::false_type{}, std::false_type{}, std::false_type{});
+      }
       return;
     }
   }
   if (use5wg) {
     p.items = items5;
     const unsigned grid5 = (unsigned)std::min(p.items, sms);
-    auto launch5 = [&](auto e8Tag, auto haccTag) {
-      constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haccTag)::value;
+    auto launch5 = [&](auto e8Tag, auto haccTag, auto apxTag) {
+      constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haccTag)::value, AP = decltype(apxTag)::value;
       auto go5 = [&](auto lwTag) {
         constexpr int LW = decltype(lwTag)::value;
-        auto kernel = tok90_5wgK<E8, LW, HA>;
+        auto kernel = tok90_5wgK<E8, LW, HA, AP>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5Wg::BYTES)); ready = true; }
         pdlLaunch(kernel, dim3(grid5), dim3(Lay5Wg::THREADS), (size_t)Lay5Wg::BYTES, p);
@@ -3443,8 +3498,15 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       else if (last <= 48) go5(std::integral_constant<int, 48>{});
       else                 go5(std::integral_constant<int, 64>{});
     };
-    if (p.e8 > 0.f) { if (usePvHacc) launch5(std::true_type{}, std::true_type{}); else launch5(std::true_type{}, std::false_type{}); }
-    else             { if (usePvHacc) launch5(std::false_type{}, std::true_type{}); else launch5(std::false_type{}, std::false_type{}); }
+    if (p.e8 > 0.f) {
+      if (useTokApprox) launch5(std::true_type{}, std::true_type{}, std::true_type{});
+      else if (usePvHacc) launch5(std::true_type{}, std::true_type{}, std::false_type{});
+      else launch5(std::true_type{}, std::false_type{}, std::false_type{});
+    } else {
+      if (useTokApprox) launch5(std::false_type{}, std::true_type{}, std::true_type{});
+      else if (usePvHacc) launch5(std::false_type{}, std::true_type{}, std::false_type{});
+      else launch5(std::false_type{}, std::false_type{}, std::false_type{});
+    }
     return;
   }
   p.pack = usePack;
@@ -3454,20 +3516,21 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   static const int tok2x2Pipe = getenv("AF3_TOK_2X2_PIPE") ? atoi(getenv("AF3_TOK_2X2_PIPE")) : 1; // 0=off, 1=pipe, 2=pipe+erel
   auto launch = [&](auto e8Tag) {
     constexpr bool E8 = decltype(e8Tag)::value;
-    auto go = [&](auto lwTag, auto pipeTag, auto erelTag, auto haccTag) {
+    auto go = [&](auto lwTag, auto pipeTag, auto erelTag, auto haccTag, auto apxTag) {
       constexpr int LW = decltype(lwTag)::value;
-      constexpr bool PP = decltype(pipeTag)::value, ER = decltype(erelTag)::value, HA = decltype(haccTag)::value;
+      constexpr bool PP = decltype(pipeTag)::value, ER = decltype(erelTag)::value, HA = decltype(haccTag)::value, AP = decltype(apxTag)::value;
       using L = Lay2x2<PP>;
-      auto kernel = tok90_2x2K<E8, LW, true, true, PP, ER, HA>;
+      auto kernel = tok90_2x2K<E8, LW, true, true, PP, ER, HA, AP>;
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
       pdlLaunch(kernel, dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p);
     };
     auto goPipe = [&](auto lwTag) {
-      if (usePvHacc && tok2x2Pipe >= 1) go(lwTag, std::true_type{}, std::true_type{}, std::true_type{});
-      else if (tok2x2Pipe >= 2) go(lwTag, std::true_type{}, std::true_type{}, std::false_type{});
-      else if (tok2x2Pipe == 1) go(lwTag, std::true_type{}, std::false_type{}, std::false_type{});
-      else go(lwTag, std::false_type{}, std::false_type{}, std::false_type{});
+      if (useTokApprox && tok2x2Pipe >= 1) go(lwTag, std::true_type{}, std::true_type{}, std::true_type{}, std::true_type{});
+      else if (usePvHacc && tok2x2Pipe >= 1) go(lwTag, std::true_type{}, std::true_type{}, std::true_type{}, std::false_type{});
+      else if (tok2x2Pipe >= 2) go(lwTag, std::true_type{}, std::true_type{}, std::false_type{}, std::false_type{});
+      else if (tok2x2Pipe == 1) go(lwTag, std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{});
+      else go(lwTag, std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{});
     };
     if (last <= 16)      goPipe(std::integral_constant<int, 16>{});
     else if (last <= 32) goPipe(std::integral_constant<int, 32>{});

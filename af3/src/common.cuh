@@ -1742,6 +1742,46 @@ inline void releaseScratch() {
 // 12.8 s at 765. AF2 and ESMFold2 (0) keep the 64th until measured. Under it the trunk gives each stage's scratch
 // back between stages, which costs the recycles their graph and a reallocation a pass.
 inline LF_TLS double SHORT_PAIR_TIMES = 0;
+// AF3 on its fast single-GPU path with a bf16 pair (pairStays16 with --fast's keep16, AlphaFold 3's own dialect, 128
+// pair channels): SHORT_PAIR_FAST_TIMES, with SHORT_PAIR_COLD_KEEP held back on a process's first fold. The 18x was
+// measured with the weights in the room (32.7 GB at 2,000 tokens) and an f32 pair; the room has since been measured
+// after the weights load, and the bf16 pair and 16-bit stacks halved the working set - the ordinary trunk holds 5.9-6.1x
+// the f32 pair at 1,400 tokens (16b and 8b), the diffusion its own levers' forms beside it. Under --memory on a GH200
+// (ballast held, --samples=5, 2026-12-17) 18x sent 800 tokens at 8 GB, 1,000 at 10, 1,200 at 12 and 16 and 1,400 at 16
+// down every short-of-room path with a third to two-thirds of the card empty, where the ordinary paths are 4-16%
+// faster in 8b and 8-16% in 16b and left 1.0-3.8 GB free at the lowest (at 1,200 and 1,400 under 16 GB the fold the
+// unbudgeted one, all 19 files). Those cells' warm folds measure 8.35-10.2 pairs of room: 8x. Closer to the line the
+// ordinary paths gained 0-1.6% and left 21-794 MiB free (1,400 at 13 GB, 1,000 at 9, 2,048 at 23 - under 8 pairs warm).
+// Every other fold - --exact, several GPUs, OpenBind0, RF3 and the other families - keeps 18x. AF3_SHORT_PAIR_TIMES=x
+// overrides either (a test aid).
+constexpr double SHORT_PAIR_FAST_TIMES = 8;
+// ...and a process's first fold measures its room before the fold has built what it keeps: kernel modules loaded on
+// first launch, graphs, the family's caches - on the same GH200 the second input's first ask found 0.80-1.12 GB less
+// than the first's at every length from 600 to 2,048 tokens (flat in n), so the cold fold, judged on the larger room,
+// took paths its own growth then crowded (800 at 7 GB stopped at the grid handoff, 1,000 at 9 left 21 MiB) where its
+// warm folds were short of room. Held back on the first fold, a qualifying input usually makes the same choice as its
+// warm folds (800 at 8 GB in 8b did not: its first fold grew 1.10 GB and cleared the line by 6 MB that its warm folds
+// missed by 22). 0 for the 18x rule (af3.cu sets it per input). The budgets above were --memory caps on one GH200, the
+// free memory nvidia-smi's lowest sample every 50 ms
+inline LF_TLS size_t SHORT_PAIR_COLD_KEEP = 0;
+// ...and a fold with more atoms a token than protein's ~7.8 more: its diffusion holds ~67 KB an atom past 8 a token that
+// no lever gives back (unbudgeted ledgers, GH200, 16b, 5 samples: random RNA at ~21.3 atoms a token +0.53 GB at 600
+// tokens, +1.26 at 1,400 - the atom-pair conditioning once a fold, the rest the atom state), taken as pairs' worth:
+// RNA at 1,400 tokens +1.25x, protein exactly the multiple
+inline double shortPairTimesFor(bool qualifies, size_t n = 0, size_t atoms = 0) {
+  if (const char* e = getenv("AF3_SHORT_PAIR_TIMES")) if (atof(e) > 0) return atof(e);   // (0 or text: no override)
+  if (!qualifies) return 18;
+  const double pairBytes = (double)n * n * 128 * 4, extra = atoms > 8 * n ? (double)(atoms - 8 * n) * 67e3 : 0;
+  return SHORT_PAIR_FAST_TIMES + (pairBytes > 0 ? extra / pairBytes : 0);
+}
+// AlphaFold 3's own dialect: none of its relatives' flags (OpenBind0 and RF3 share every other column: their
+// per-atom confidence heads by rank, confidence.cuh)
+inline bool af3OwnDialect() {
+  for (const char* f : { "groupedOuterProduct", "msaDoubleAddPair", "pairMixer", "protenixScores", "if2ProfileMsa",
+                         "structuralTokens", "perAtomHeadsByRank" })
+    if (M.flag(std::string("trunk.dialect.") + f)) return false;
+  return true;
+}
 // several GPUs: the room every rank decides by, the least of theirs taken at one point of the fold (af3.cu) - each
 // measuring its own at its own first ask, 10,127 tokens on 8 x A100 had rank 0 at 26.1 GB and the rest at 29.3, and a
 // rank that alone takes the short-of-room paths (the trunk not captured, its exchange buffers given back - collective)
@@ -1762,7 +1802,7 @@ inline LF_TLS int SHORT_PAIR_SHARE = 1;
 inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
-  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
+  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES + SHORT_PAIR_COLD_KEEP;
   return f > keep ? f - keep : 0;
 }
 // (the memory levers' record: see lever, below)

@@ -1347,6 +1347,30 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
 - **4. Next Up (Commit 109):** Claude's `#200 v6.1` (`8x` + `1 GiB` cold holdback + `goutgGin90` handoff fix, `-8.7..-16.1%` on 8–16 GB budgets) + Fable's 1-line bit-exact `S1` (`shf.l.clamp.b32` in `flash90` `#192s`, `-21..-26 ms`) + Fable's `FABLE_RARE + QKE=2` (if pipelined test wins!) + `#192a` (`#206`/`#207`) in `tok90 --approx` (`-60..-135 ms` at `1000/1400`, `-2.5..-4.4 ms` at `200`!), plus investigating ChatGPT's bit-exact `#209` `32 KiB` SMEM LUT for the default plain path!
 
 
+### Commit 109 Insights — `#200 v6.1` Low-VRAM `8x` `shortPair`, Fable `S1` `SHF.L`, & Long-HACC `--approx` `tok90 #206` (`2.210x` 8b / `1.876x` 16b `--approx`, `798/798` Plain Byte-Exact!)
+- **1. Claude `#200 v6.1` (`af3/src/af3.cu`, `af3/src/common.cuh`, `af3/src/pairtrack.cuh`):**
+  - Lowers `SHORT_PAIR_FAST_TIMES` `18x -> 8x` for AF3 single-GPU fast `bf16`-pair folds (`!saveEmbeddings`, `pc == 128`, `af3OwnDialect()`, `pairStays16`), adds `1 GiB` cold-fold keep (`SHORT_PAIR_COLD_KEEP`, latched on successful fold so cold and warm folds decide on matching steady-state room within `0.04 GB`) + nucleic-acid high-atom term, and fixes the latent `goutgGin90` handoff exit (`R = n` when `fusedColGin && !lean`).
+  - **100% byte-identical** wherever `18x` already took the ordinary paths (every Bench7 cell on 80–96 GB); under `--memory` caps on GH200 #1 switching cells run `-8.7%` to `-16.1%` faster (`0` OOM in 30+ runs, RNA `1400@16 -8.5%`), and on SXM `1400@16 16b` matched unbudgeted C108 **38/38 byte-exact** (`12180.90 ms`).
+- **2. Fable `S1` (`af3/src/flash90.cuh`, `ex2h2Fold192s`, `--approx` only, 100% Bit-Exact):**
+  - Replaced `r << 4` (which `ptxas` emitted as `12 IMAD.SHL` on Unit M contending with `16 HFMA2.RELU`, plus `4 SHF.L`) with explicit `asm("shf.l.clamp.b32 %0, 0, %1, 4;")`, routing all 16 shifts to Unit L (`420/448 SHF.L`, `0 IMAD.SHL` in hot loop, `161/36` & `168/36` HGMMA/DEPBAR).
+  - Verified **`76/76` bit-identical** vs C108 `--approx` at `600`/`1400` (8b & 16b) with `AF3_TOK_192A=0`.
+- **3. Long-HACC `--approx` `tok90 #206` (`af3/src/tok90.cuh`, `AF3_TOK_192A=0` off):**
+  - Applied ChatGPT's `#206`/`#211` non-FTZ 3-op `#192a` exponential (`fma.rn.relu.f16x2 0x0040/0x0675` + `S1` `shf.l.clamp.b32 4` + `mul.rn.f16x2 0x1060`) strictly across the 4 long `PV_HACC` (`+0.5` threshold, `n >= 577`) kernels (`tok90_7wg600K`, `tok90_6wgK`, `tok90_5wgK`, `tok90_2x2K`) when `lfmath::allowApprox() && !fl90::PV_HACC_OFF` (`static_assert(!APPROX || PV_HACC)`). Short `n <= 576` (`R2/R3/R4`), non-HACC, retry, EF2, and all plain runs remain 100% native.
+  - All 32 compiled sm90a `APPROX` specializations verified: `1,600` matched `HFMA2.RELU / SHF.L / HMUL2`, **0 half FTZ**, **0 local loads/stores (`STACK:0`)**, `1,136 HGMMA / 224 DEPBAR` fully pipelined (`7wg600K`: `REG 71 -> 62`, `MUFU.EX2 84 -> 4`, `PRMT 0x5410 85 -> 5`), with `__hmax2_nan` / `__hgtu2_mask` + `tokCheckApproxOvf` on live rows `i0/i1 < n` feeding `LF_FL_PVOVF` (exponential-only real normalized weight TV `< 1.769%` across all 63,488 finite half maxima for `<= 1,400` terms at fixed half `d <= 0.5`).
+  - **Same-binary SXM ABBA (`AF3_TOK_192A=0` vs `1`, `--approx`, `18/20` favorable signed diffusion pairs, `10/10` winners held):**
+    - `16b`: `600 -9.60`, `800 -2.70`, `1000 -4.70`, `1200 -18.45`, `1400 -8.23 ms` dif (`10/10` pairs!).
+    - `8b`: `600 -9.05`, `800 +2.85` (noisy A1 fold 3; median `+0.8`), `1000 -7.05`, `1200 -12.55`, `1400 -21.88 ms` dif!
+- **4. Official Single-Unit H100 SXM 4-Series Results (`bash build.sh af3`, `0` unexpected pv-redo):**
+  - **Plain (`798/798` 100% byte-exact vs C108!):** 8b `2.060424` (`261`: `467.90 ms`, `2.13x`), 16b `1.778796` (`261`: `537.60 ms`, `1.85x`).
+  - **`--approx` (`28/28` winners held; `16b` MAE pLDDT `0.001` max `+0.01`, `8b` MAE `0.017`, `0.00` pTM diff):**
+    - 8b: `352.75,890.50,1693.95,2873.05,4444.15,6494.90,9112.45` -> **`2.210212`** (**`+0.40%`**, `1400` **`-60.15 ms` / `2.4373x`!**).
+    - 16b: `390.65,1027.25,2000.55,3430.40,5331.05,7767.15,11130.40` -> **`1.875510`** (**`+0.29%`**, `1400` **`-26.40 ms` / `1.9954x`!**).
+- **5. Closed Dead Ends & Next Up (Commit 110):**
+  - **Closed:** `#209` SMEM LUT for plain `ex2` (queues on SMEM port next to 6 WGMMAs: `+2.5%/+12.5%` in flash, loses in token too) and `QK-first` in `4x3`/`4x4` (`+0.2..0.5%` under 700W power cap — overlapping ops without cutting joules doesn't win!).
+  - **Next Up:** Test Fable's byte-exact **`AF3_FL_4X4=0` (`4x3`) at `1400`** on SXM (`-75 ms / -0.8%` on GH200 #2!), land Claude's **`#208 v2`** (`--exact` FP32 `tri.whole` OOM fix), review Claude's **Step 2 per-family energy ledger** (`AF3_FAMJ=24:2:2`) and Fable's **4x3 phase clock** to pick our next high-joule plain & `--approx` targets (`UpSwiGLU` `HACC`, `#195` `(16P)[V/256 | 1/256]`, `#205A` `m64n48k16`, etc.)!
+
+
+
 
 
 
