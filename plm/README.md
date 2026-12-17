@@ -66,6 +66,56 @@ against the float models; `--no-fp8` or `--exact` keeps the int8 path. On a card
 modes are identical on int8 weights, and `--exact` chooses float32 arithmetic only with a float `--weights`. ESM2
 has no FP8 form and runs the same in every mode.
 
+## ESM-C sparse autoencoders
+
+`--sae=DIR` reads one [Biohub sparse autoencoder](https://huggingface.co/biohub/ESMC-SAE-Overview)
+from a local snapshot. Download just the config and the layer you want with the Hugging Face CLI.
+The binary itself needs neither Python nor PyTorch.
+
+```sh
+hf download biohub/ESMC-300M-sae-layer23-k64-codebook16384 config.json layer_23.safetensors --local-dir sae23
+./cf-plm --model=esmc-300m --sae=sae23 --sequence=ACDEFGHIK --out=example
+
+hf download biohub/ESMC-600M-sae-mlp-k64-codebook131072 config.json layer_12.safetensors --local-dir updates
+./cf-plm --model=esmc-600m --sae=updates --layer=12 --fasta=chains.fa --out=batch
+```
+
+The directory name is arbitrary. The encoder reads its width, codebook size, sparsity `k`, available
+layers and input type from `config.json`. For the repository names below, `S` is `300M`, `600M` or `6B`.
+
+| Biohub repository | Available layers | Encoder input |
+|---|---|---|
+| `ESMC-S-sae-k64-codebook16384` | All | Hidden state |
+| `ESMC-6B-sae-k64-codebook131072` | All | Hidden state |
+| `ESMC-S-sae-layerL-kK-codebookC` | 23 for 300M, 27 for 600M, 60 for 6B | Hidden state |
+| `ESMC-S-sae-mlp-k64-codebook131072` | All | Residual update |
+
+The single-layer family has K from 16 through 512 and C from 8192 through 131072, both in powers of two.
+The sole layer is selected automatically. With multiple available layers, supply one `--layer=K`
+(negative indices work as above). The file is always `layer_K.safetensors` with the resolved nonnegative index.
+Layer lists, ESM2, ESM3 and `--graph` are incompatible with `--sae`.
+
+For a residual-update SAE (`use_residual_update_instead_of_states: true`), Biohub's “MLP” input is
+`hidden_states[K] - hidden_states[K-1]`, including both attention and feed-forward updates.
+Layer zero uses the raw embedding. At the final layer the first term has passed through the final LayerNorm.
+The regular `PREFIX_embeddings.npy` always contains the selected hidden state itself.
+
+| Additional output | Type and shape | Contents |
+|---|---|---|
+| `PREFIX_sae_ids.npy` | int32 [residues, k] | Zero-based feature IDs |
+| `PREFIX_sae_values.npy` | float32 [residues, k] | Activations for the corresponding IDs |
+
+Rows exclude BOS/EOS and follow the embedding rows, including the same FASTA offsets and IDs.
+Features are ordered by decreasing raw activation, then increasing ID for ties. Rows always contain k
+entries, so ignore zero values when counting active features. Optional `--sae-normalize` applies
+`(value / max[id]) * idf[id]` **after** selection, preserving this order. Missing statistics default to
+ones. Snapshots containing only unit statistics give the same values in both modes.
+
+The SAE uses FP32 even when the tower uses FP8. For reproducible comparisons record the tower checkpoint,
+precision and the SAE snapshot revision. Matching width alone cannot establish training checkpoint identity.
+In particular, the 300M and 600M towers above use the `-1500000` checkpoints. The
+[reference tests](../dev/plm.md#sae-verification) compare encoders on identical tower states.
+
 ## During folding
 
 Add `--save-plm-embeddings` to a single local Chai-1 or ESMFold2 job on one GPU with the tower enabled.
