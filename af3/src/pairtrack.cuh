@@ -2154,6 +2154,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
           fl90::GATE_OUT.q8 = tout90::FUSE_GIN.q8;
+          fl90::GATE_OUT.vScale = tout90::FUSE_GIN.vScale;
           fl90::GATE_OUT.Wq = tout90::FUSE_GIN.Wq;
           fl90::GATE_OUT.gamma = tout90::FUSE_GIN.g_gin;
           fl90::GATE_OUT.beta = tout90::FUSE_GIN.b_gin;
@@ -2166,6 +2167,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = gout90::FUSE_GIN.k8;
           fl90::GATE_OUT.q8 = gout90::FUSE_GIN.q8;
+          fl90::GATE_OUT.vScale = gout90::FUSE_GIN.vScale;
           fl90::GATE_OUT.Wq = gout90::FUSE_GIN.WqCol;
           fl90::GATE_OUT.gamma = gout90::FUSE_GIN.gmQ;
           fl90::GATE_OUT.beta = gout90::FUSE_GIN.btQ;
@@ -2524,8 +2526,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           half* tgBias = scratch<half>("tg.bias", (size_t)heads * n * stride);
           half* tgQkvg = scratch<half>("tg.qkvg", (pairs + 128) * 4 * Wd);
           const float qs = q8 ? (1.f / sqrtf((float)D) * LOG2E) : 0.f;
+          const float vs = fl90::pvHaccVScale(n, heads, D, k8, q8);
           tout90::FUSE_GIN = { true, false, k8, q8, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
-                               Wh(qkvg), Wh(wb), tgQkvg, tgBias, heads, stride, qs };
+                               Wh(qkvg), Wh(wb), tgQkvg, tgBias, heads, stride, qs, vs };
         }
       }
     }

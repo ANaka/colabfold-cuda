@@ -136,7 +136,7 @@ struct EdgeParams : Params {
 __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
 __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
-template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool F16OUT = false>
+template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool F16OUT = false, bool HALF_G = false>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
@@ -646,7 +646,8 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           uint32_t pA[4], pB[4];
           auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
             uint32_t h, t, r;
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g2), "r"(0x38003800u));
+            if constexpr (HALF_G) h = g2;
+            else asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g2), "r"(0x38003800u));
             asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
             asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
             asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(t));
@@ -1165,7 +1166,11 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   p.ma = tc5a::map3(planeDt, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mb = tc5a::map3(planeDt, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mt = p.ma;
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tinN64pp ? packed4iFolded64(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate))),
+  static const int tinHaccEnv = getenv("AF3_TIN_HACC") ? atoi(getenv("AF3_TIN_HACC")) : 2;
+  const bool useHalfG16 = (tinHaccEnv >= 2) && tinN64pp && pk;
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
+                    tinN64pp ? (useHalfG16 ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : packed4iFolded64(Wp, Wgate, lnScale, lnOffset))
+                             : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate))),
                     { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 }, { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = nullptr; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -1182,7 +1187,6 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
     p.tiles = L * p.tilesRow;
   }
   p.pk = pk;
-  static const int tinHaccEnv = getenv("AF3_TIN_HACC") ? atoi(getenv("AF3_TIN_HACC")) : 0;
   static const int trig = getenv("AF3_TIN_TRIG") ? atoi(getenv("AF3_TIN_TRIG")) : 0;
   p.pdlTrig = trig;
   static const int shiftEnv = getenv("AF3_TIN_SHIFT") ? atoi(getenv("AF3_TIN_SHIFT")) : -1;
@@ -1213,11 +1217,20 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
       };
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
       if (tinN64pp) {
-        if (directHalf) {
+        if (directHalf && useHalfG16) {
+          static LF_TLS bool attr3ef64f16g = false;
+          if (!attr3ef64f16g) { smemAttrNamed((tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, true, true>), (size_t)SM3, "tin90K<edge,P16,hacc,f16,hg>"); attr3ef64f16g = true; }
+          trunkPdlLaunch<0>(tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, true, true>, dim3((unsigned)eGrid), dim3(384), (size_t)SM3, e);
+          if (wroteHalf) *wroteHalf = true;
+        } else if (directHalf) {
           static LF_TLS bool attr3ef64f16 = false;
           if (!attr3ef64f16) { smemAttrNamed((tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, true>), (size_t)SM3, "tin90K<edge,P16,3wg,fold,n64pp,pk,hacc,f16>"); attr3ef64f16 = true; }
           trunkPdlLaunch<0>(tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, true>, dim3((unsigned)eGrid), dim3(384), (size_t)SM3, e);
           if (wroteHalf) *wroteHalf = true;
+        } else if (pk && useHalfG16) {
+          static LF_TLS bool attr3ef64hg = false;
+          if (!attr3ef64hg) { smemAttrNamed((tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, false, true>), (size_t)SM3, "tin90K<edge,P16,hacc,hg>"); attr3ef64hg = true; }
+          trunkPdlLaunch<0>(tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, false, true>, dim3((unsigned)eGrid), dim3(384), (size_t)SM3, e);
         } else if (pk && tinHaccEnv > 0) {
           static LF_TLS bool attr3ef64h = false;
           if (!attr3ef64h) { smemAttrNamed((tin90K<false, 2, EdgeParams, true, 3, false, true, true, true, true, false>), (size_t)SM3, "tin90K<edge,P16,3wg,fold,n64pp,pk,hacc>"); attr3ef64h = true; }
@@ -1245,11 +1258,20 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
       return true;
     }
     if (tinN64pp) {
-      if (directHalf) {
+      if (directHalf && useHalfG16) {
+        static LF_TLS bool attr3f64f16g = false;
+        if (!attr3f64f16g) { smemAttrNamed((tin90K<false, 2, Params, true, 3, false, true, true, true, true, true, true>), (size_t)SM3, "tin90K<P16,hacc,f16,hg>"); attr3f64f16g = true; }
+        trunkPdlLaunch<0>(tin90K<false, 2, Params, true, 3, false, true, true, true, true, true, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
+        if (wroteHalf) *wroteHalf = true;
+      } else if (directHalf) {
         static LF_TLS bool attr3f64f16 = false;
         if (!attr3f64f16) { smemAttrNamed((tin90K<false, 2, Params, true, 3, false, true, true, true, true, true>), (size_t)SM3, "tin90K<P16,3wg,fold,n64pp,pk,hacc,f16>"); attr3f64f16 = true; }
         trunkPdlLaunch<0>(tin90K<false, 2, Params, true, 3, false, true, true, true, true, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
         if (wroteHalf) *wroteHalf = true;
+      } else if (pk && useHalfG16) {
+        static LF_TLS bool attr3f64hg = false;
+        if (!attr3f64hg) { smemAttrNamed((tin90K<false, 2, Params, true, 3, false, true, true, true, true, false, true>), (size_t)SM3, "tin90K<P16,hacc,hg>"); attr3f64hg = true; }
+        trunkPdlLaunch<0>(tin90K<false, 2, Params, true, 3, false, true, true, true, true, false, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)SM3, p);
       } else if (pk && tinHaccEnv > 0) {
         static LF_TLS bool attr3f64h = false;
         if (!attr3f64h) { smemAttrNamed((tin90K<false, 2, Params, true, 3, false, true, true, true, true, false>), (size_t)SM3, "tin90K<P16,3wg,fold,n64pp,pk,hacc>"); attr3f64h = true; }

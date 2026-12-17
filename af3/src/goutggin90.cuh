@@ -16,6 +16,7 @@ struct FuseGin {
   half *out = nullptr, *bias = nullptr;
   int stride = 0;
   float qs = 0.f;
+  float vScale = 1.f;
 };
 inline LF_TLS FuseGin FUSE_GIN;
 
@@ -45,6 +46,7 @@ struct ParamsGG {
   int n, tilesRow, tiles, stride;
   bool swap;
   float q8s;
+  float vs = 1.f;
   bool prePair = false;
   uint64_t xProp = 0, pOutProp = 0, qkvProp = 0;
   float pOutFrac = 0.f;
@@ -582,11 +584,12 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         }
         return;
       }
+      const float vs = blk == 2 ? p.vs : 1.f;
       uint32_t e0[16], e1[16];
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        e0[nb] = packH(acc[4 * nb],     acc[4 * nb + 1]);
-        e1[nb] = packH(acc[4 * nb + 2], acc[4 * nb + 3]);
+        e0[nb] = packH(vs * acc[4 * nb],     vs * acc[4 * nb + 1]);
+        e1[nb] = packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]);
       }
       stTile128(su(Ys), e0, e1, wiw, lane);
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -748,6 +751,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.bias = FUSE_GIN.bias;
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = FUSE_GIN.stride;
     p.swap = FUSE_GIN.swapBias; p.q8s = q8 ? (0.25f * FUSE_GIN.qs) : 0.f;
+    p.vs = fl90::pvHaccVScale(n, 4, 32, k8, q8);
+    FUSE_GIN.vScale = p.vs;
     static const bool prePairOn = !(getenv("AF3_PRE_PAIR") && !atoi(getenv("AF3_PRE_PAIR")));
     p.prePair = prePairOn;
     p.xProp = goutL2Prop((goutL2Mask() & 1) ? 1 : 0);

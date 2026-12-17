@@ -39,6 +39,7 @@ struct GateOut {
   bool want = false, in = false, att = false, out = false;
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
   bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)
+  float vScale = 1.f;        // (V written as vScale x V for PV_HACC headroom, undone in flash90 PV_HACC write-out; 1 whenever unscaled)
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 inline LF_TLS GateOut GATE_OUT;
@@ -73,6 +74,64 @@ inline bool pvOverflowed() {
   if (force > 0) { --force; v = 1u; }
   if (v) { const unsigned z = 0u; CK(cudaMemcpyToSymbol(LF_FL_PVOVF, &z, sizeof z)); }
   return v != 0u;
+}
+// Single source of truth for PV_HACC + 4x3 + power-of-two V-scaling (2^-k, default k=4 -> 1/16):
+// shared by V-producers (pvHaccVScale) and flash90's runR() dispatch so producer and consumer cannot drift.
+struct PvHaccPlan {
+  int mode = 0;        // 0=FP32 PV, 1=HACC+EF14, 2=HACC+EF16
+  bool use4x3 = false; // true iff 4x3 runs (requires mode==1||2)
+  int vScaleK = 0;     // 0=unscaled, >0 => V written as 2^-vScaleK and undone by p.outSc = 2^vScaleK
+  float vScale() const { return (mode == 1 || mode == 2) && vScaleK > 0 ? ldexpf(1.f, -vScaleK) : 1.f; }
+};
+inline int pvHaccVScaleK() {
+  static const int kEnv = getenv("AF3_FL_PV_VSCALE_K") ? atoi(getenv("AF3_FL_PV_VSCALE_K")) : 4;
+  return kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
+}
+inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
+  PvHaccPlan pl{};
+  if (D != 32 || heads != 4 || n > 2047 || PV_HACC_OFF || PV_HACC_HOLD) return pl;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (sms < 114) return pl;
+  static const bool s600_4x2 = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
+  static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
+  static const int fl4x3Env = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
+  const int qt1 = (n + BQ - 1) / BQ;
+  if (qt1 < 4) return pl;
+  if (!k8) {
+    if (n < (s600_4x2 ? 577 : 641) || n > 1400) return pl;
+    if (n >= 705 && n <= 768) return pl;
+    static const bool lbOn = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
+    if (lbOn && n >= 769 && n <= 832) return pl;
+    static const bool s16_4x2Env = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
+    if (!s16_4x2Env) return pl;
+    static const char* s16EfEnv = getenv("AF3_FL_S16_EF");
+    const int mode = pvHaccEnv ? atoi(pvHaccEnv) : (s16EfEnv ? 0 : 2);
+    if (mode != 1 && mode != 2) return pl;
+    pl.mode = mode;
+    pl.use4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= 17 && n <= 1400);
+  } else {
+    if (!q8) return pl;
+    if (!((n >= 769 && n <= 1400) || (s600_4x2 && n >= 577 && n <= 640))) return pl;
+    static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
+    if (!s8_4x2Env) return pl;
+    static const char* s8EfEnv = getenv("AF3_FL_S8_EF");
+    const int mode = pvHaccEnv ? atoi(pvHaccEnv) : (s8EfEnv ? 0 : 2);
+    if (mode != 1 && mode != 2) return pl;
+    pl.mode = mode;
+    pl.use4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && n >= 961 && n <= 1400);
+  }
+  pl.vScaleK = pvHaccVScaleK();
+  return pl;
+}
+inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
+  return pvHaccPlan(n, heads, D, k8, q8).vScale();
+}
+inline void checkPvHaccScale(float outSc, int n) {
+  const int vsk = pvHaccVScaleK();
+  if (vsk > 0 && GATE_OUT.in && outSc == 1.f) {
+    fprintf(stderr, "flash90: PV_HACC ran on unscaled V while AF3_FL_PV_VSCALE_K=%d (n=%d)\n", vsk, n);
+    lfExit(1);
+  }
 }
 
 struct Params {
@@ -253,7 +312,7 @@ template <> struct PVAcc<false> {
     l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
   }
   FL90_DEVI void mma(const uint32_t* a, uint64_t b) { mmaOL(l, o, a, b); }
-  FL90_DEVI float inv(int side) const { return 1.f / (side ? l[2] : l[0]); }
+  FL90_DEVI float inv(int side, float num = 1.f) const { return num / (side ? l[2] : l[0]); }
   FL90_DEVI uint32_t packOut(int et, int side, float iv) const {
     const int pos = 4 * et + 2 * side;
     return asU32(__floats2half2_rn(o[pos] * iv, o[pos + 1] * iv));
@@ -285,7 +344,7 @@ template <> struct PVAcc<true> {
     l[1] = asU32(__hmul2(asH2(l[1]), c1h));
   }
   FL90_DEVI void mma(const uint32_t* a, uint64_t b) { mmaOLH(l, o, a, b); }
-  FL90_DEVI float inv(int side) const { return 1.f / __low2float(asH2(side ? l[1] : l[0])); }
+  FL90_DEVI float inv(int side, float num = 1.f) const { return num / __low2float(asH2(side ? l[1] : l[0])); }
   FL90_DEVI uint32_t packOut(int et, int side, float iv) const {
     const float2 fv = __half22float2(asH2(o[2 * et + side]));
     return asU32(__floats2half2_rn(fv.x * iv, fv.y * iv));
@@ -2252,7 +2311,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     };
     auto writeOut = [&](int qOff, const PVAcc<PV_HACC>& acc) {
       const bool live = row0 + wg < p.rows;
-      const float inv0 = acc.inv(0), inv1 = acc.inv(1);
+      const float inv0 = acc.inv(0, PV_HACC ? p.outSc : 1.f), inv1 = acc.inv(1, PV_HACC ? p.outSc : 1.f);
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const float inv = side ? inv1 : inv0;
@@ -2554,7 +2613,8 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
   static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
   static const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : (s16EfEnv ? 0 : 2);
   const int useHacc = (p.n <= 2047 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
-  if (useHacc == 1 || useHacc == 2) PV_HACC_USED = true;
+  if (useHacc == 1 || useHacc == 2) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n); }
+  else if (p.outSc != 1.f) { fprintf(stderr, "flash90: scaled V reached FP32 4x2 kernel (n=%d)\n", p.n); lfExit(1); }
   constexpr size_t SMEM = 215120;
   auto go = [&](auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr bool RH = decltype(rhTag)::value;
@@ -2720,7 +2780,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
     auto writeOut = [&](int qOff, const PVAcc<true>& acc) {
       const bool live = row0 + wg < p.rows;
-      const float inv0 = acc.inv(0), inv1 = acc.inv(1);
+      const float inv0 = acc.inv(0, p.outSc), inv1 = acc.inv(1, p.outSc);
       uint32_t bad = 0u;     // (the written sides' expCarry2(sideSum): LF_FL_PVOVF)
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
@@ -2907,6 +2967,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 }
 template <int LAST>
 inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
+  checkPvHaccScale(p.outSc, p.n);
   constexpr size_t SMEM = 223296;
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
@@ -3048,7 +3109,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     const uint32_t q1Addr = q0Addr + Q_TILE;
     auto writeOut = [&](int qOff, const PVAcc<PV_HACC>& acc) {
       const bool live = row0 + wg < p.rows;
-      const float inv0 = acc.inv(0), inv1 = acc.inv(1);
+      const float inv0 = acc.inv(0, PV_HACC ? p.outSc : 1.f), inv1 = acc.inv(1, PV_HACC ? p.outSc : 1.f);
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const float inv = side ? inv1 : inv0;
@@ -3337,7 +3398,8 @@ inline void streamRows8_4x2(const Params& p, int sms, bool useRh, bool oddSolo =
   static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
   static const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : (s8EfEnv ? 0 : 2);
   const int useHacc = (p.n <= 2047 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
-  if (useHacc == 1 || useHacc == 2) PV_HACC_USED = true;
+  if (useHacc == 1 || useHacc == 2) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n); }
+  else if (p.outSc != 1.f) { fprintf(stderr, "flash90: scaled V reached FP32 4x2 kernel (n=%d)\n", p.n); lfExit(1); }
   constexpr size_t SMEM = 198752;
   auto go = [&](auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr bool RH = decltype(rhTag)::value;
@@ -3475,7 +3537,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
     barWait(qFull, (uint32_t)(k & 1));
     auto writeOut = [&](int qOff, const PVAcc<true>& acc) {
       const bool live = row0 + wg < p.rows;
-      const float inv0 = acc.inv(0), inv1 = acc.inv(1);
+      const float inv0 = acc.inv(0, p.outSc), inv1 = acc.inv(1, p.outSc);
       uint32_t bad = 0u;     // (the written sides' expCarry2(sideSum): LF_FL_PVOVF)
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
@@ -3660,6 +3722,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
 }
 template <int LAST>
 inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
+  checkPvHaccScale(p.outSc, p.n);
   constexpr size_t SMEM = 223312;
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows8_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
@@ -3677,7 +3740,7 @@ inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
 // Byte-exact template-stack D=16 R=4 rows x TQ=2 query tiles (QT=16 / L=1000: beats LONG_BIAS by -13..-17 ms on 132 SMs).
 // 4D grouped K+V TMA (16 KiB/stage), 3D 4-row unswizzled Q/G TMA, register-A qa0/qa1 + register gate ga/gb (immediate qEmpty
 // release before K-loop), NST=4, QSLOTS=2 (198,752 B SMEM), single m64n*k16 QK, mmaOL16 PV+L, and D=16 gated uint2 writeback.
-template <int LAST>
+template <int LAST, int EXP_FMA = 0>
 __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 16, NST = 4, QSLOTS = 2;
@@ -3873,8 +3936,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
         const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
         const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
         const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-        S[4 * kk + 0] = ex2h2(d0); S[4 * kk + 2] = ex2h2(d2);
-        S[4 * kk + 1] = ex2h2(d1); S[4 * kk + 3] = ex2h2(d3);
+        S[4 * kk + 0] = evalExpH2<EXP_FMA, kk, 0>(d0);
+        S[4 * kk + 2] = evalExpH2<EXP_FMA, kk, 2>(d2);
+        S[4 * kk + 1] = evalExpH2<EXP_FMA, kk, 1>(d1);
+        S[4 * kk + 3] = evalExpH2<EXP_FMA, kk, 3>(d3);
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         wgFence();
         const uint64_t vd = (3ull << 62) | (16ull << 32) | (start + (uint32_t)kk * (32u - (32u << 16)));
@@ -3959,11 +4024,17 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
 }
 template <int LAST>
 inline void streamRows16_D16_4x2(const Params& p, int sms) {
+  static const int d16Ef = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : 14;
   constexpr size_t SMEM = 198752;
-  auto kernel = streamRows16_D16_4x2K<LAST>;
-  static LF_TLS bool ready = false;
-  if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-  trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+  auto go = [&](auto efTag) {
+    auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
+    static LF_TLS bool ready = false;
+    if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+  };
+  if (d16Ef == 16)      go(std::integral_constant<int, 16>{});
+  else if (d16Ef == 14) go(std::integral_constant<int, 14>{});
+  else                  go(std::integral_constant<int, 0>{});
 }
 // The output projection owns the gate. Removing its shared memory
 // reservation from both query buffers makes room for a fourth stage (H100A 663f837 / 31bcd0bd).
@@ -4061,23 +4132,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                               sms >= 132 && heads == 4 && n >= 1345 && n <= 1400 && rows == (size_t)n &&
                               GATE_OUT.in && (!GATE_OUT.k8 || GATE_OUT.q8));
   bool will4x3Rh = false;
-  if (autoSliceBase && !PV_HACC_OFF && !PV_HACC_HOLD) {
-    static const int fl4x3EnvA = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
-    static const char* pvHaccEnvA = getenv("AF3_FL_PV_HACC");
-    if (!GATE_OUT.k8) {
-      static const bool s16_4x2A = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
-      static const char* s16EfA = getenv("AF3_FL_S16_EF");
-      static const int s16RhA = getenv("AF3_FL_S16_RH") ? atoi(getenv("AF3_FL_S16_RH")) : -1;
-      const int m16 = pvHaccEnvA ? atoi(pvHaccEnvA) : (s16EfA ? 0 : 2);
-      const bool u4x3 = s16_4x2A && fl4x3EnvA != 0 && (m16 == 1 || m16 == 2);
-      will4x3Rh = u4x3 && (s16RhA < 0 || s16RhA != 0);
-    } else {
-      static const bool s8_4x2A = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
-      static const char* s8EfA = getenv("AF3_FL_S8_EF");
-      static const int s8RhA = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;
-      const int m8 = pvHaccEnvA ? atoi(pvHaccEnvA) : (s8EfA ? 0 : 2);
-      const bool u4x3 = s8_4x2A && fl4x3EnvA != 0 && (m8 == 1 || m8 == 2);
-      will4x3Rh = u4x3 && (s8RhA < 0 || s8RhA != 0);
+  if (autoSliceBase) {
+    const PvHaccPlan plA = pvHaccPlan(n, heads, D, GATE_OUT.k8, GATE_OUT.q8);
+    if (plA.use4x3) {
+      if (!GATE_OUT.k8) {
+        static const int s16RhA = getenv("AF3_FL_S16_RH") ? atoi(getenv("AF3_FL_S16_RH")) : -1;
+        will4x3Rh = (s16RhA < 0 || s16RhA != 0);
+      } else {
+        static const int s8RhA = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;
+        will4x3Rh = (s8RhA < 0 || s8RhA != 0);
+      }
     }
   }
   const bool autoSlice = autoSliceBase && !will4x3Rh;
@@ -4101,6 +4165,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = 1.f;
     p.noGate = false;
     if constexpr (D == 32 && std::is_same_v<OT, half>) { if (GATE_OUT.in) { p.noGate = true; GATE_OUT.att = true; } }
+    const float vScale = (D == 32 && std::is_same_v<OT, half> && GATE_OUT.in) ? GATE_OUT.vScale : 1.f;
+    struct VScaleGuard {
+      float vs; bool ok = false; int n;
+      ~VScaleGuard() { if (vs != 1.f && !ok) { fprintf(stderr, "flash90: scaled V (%g) reached non-PV_HACC consumer (n=%d)\n", vs, n); lfExit(1); } }
+    } vsg{vScale, false, n};
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
     if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1) {
       static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
@@ -4201,12 +4270,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           static const int s16L2pEnv = getenv("AF3_FL_S16_L2P") ? atoi(getenv("AF3_FL_S16_L2P")) : -1; // -1=auto (256B if RH, 64B if !RH)
           const bool useQq = s16QqEnv && qt1 >= 2 && (qt1 & 1) == 0;
           const bool use4x2 = s16_4x2Env && qt1 >= 4;
-          static const char* s16EfEnv4 = getenv("AF3_FL_S16_EF");
-          static const char* pvHaccEnv16 = getenv("AF3_FL_PV_HACC");
-          static const int pvHaccMode16 = pvHaccEnv16 ? atoi(pvHaccEnv16) : (s16EfEnv4 ? 0 : 2);
           static const int fl4x3Env = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
-          const bool want4x3_16 = use4x2 && ((fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= 17 && n <= 1400));
-          const bool use4x3_16 = want4x3_16 && (pvHaccMode16 == 1 || pvHaccMode16 == 2) && p.n <= 2047 && !PV_HACC_OFF && !PV_HACC_HOLD;
+          const PvHaccPlan pl16 = pvHaccPlan(n, heads, D, false, false);
+          const bool use4x3_16 = use4x2 && pl16.use4x3;
+          const int pvHaccMode16 = pl16.mode;
           const bool useRh = (s16RhEnv >= 0) ? (s16RhEnv != 0) : (use4x3_16 || n <= 1280);
           const int s16L2p = (s16L2pEnv >= 0) ? s16L2pEnv : (useRh ? 3 : 1);
           const CUtensorMapL2promotion l2p = (s16L2p == 0) ? CU_TENSOR_MAP_L2_PROMOTION_NONE
@@ -4231,6 +4298,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                             use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
           }
           if (use4x2) {
+            p.outSc = 1.f / vScale;
+            vsg.ok = true;
             if (use4x3_16) {   // (three FP32 accumulators do not fit: else the 4x2 forms)
               PV_HACC_USED = true;
               const int m4x3 = (fl4x3Env > 0) ? fl4x3Env : pvHaccMode16;
@@ -4320,12 +4389,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             if (s8_4x2Env && sms >= 114 && heads == 4 &&
                 ((n >= 769 && n <= 1400) || (s600_4x2 && n >= 577 && n <= 640)) && qt1 >= 4) {
               const int last = (n - 1) % BK + 1;
-              static const char* s8EfEnv4 = getenv("AF3_FL_S8_EF");
-              static const char* pvHaccEnv8 = getenv("AF3_FL_PV_HACC");
-              static const int pvHaccMode8 = pvHaccEnv8 ? atoi(pvHaccEnv8) : (s8EfEnv4 ? 0 : 2);
               static const int fl4x3Env8 = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
-              const bool want4x3_8 = (fl4x3Env8 > 0) || (fl4x3Env8 < 0 && n >= 961 && n <= 1400);
-              const bool use4x3_8 = want4x3_8 && (pvHaccMode8 == 1 || pvHaccMode8 == 2) && p.n <= 2047 && !PV_HACC_OFF && !PV_HACC_HOLD;
+              const PvHaccPlan pl8 = pvHaccPlan(n, heads, D, true, true);
+              const bool use4x3_8 = pl8.use4x3;
+              const int pvHaccMode8 = pl8.mode;
               const bool useRh8 = (s8RhEnv >= 0) ? (s8RhEnv != 0) : (use4x3_8 || n <= 1280);
               const auto kvL2 = l2pEnum(s8L2pEnv >= 0 ? s8L2pEnv : (useRh8 ? 3 : 1));
               const auto qL2  = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (useRh8 ? 3 : 0));
@@ -4336,6 +4403,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
               p.items = qtp * rg4 * heads;
+              p.outSc = 1.f / vScale;
+              vsg.ok = true;
               if (use4x3_8) {   // (three FP32 accumulators do not fit: else the 4x2 forms)
                 PV_HACC_USED = true;
                 const int m4x3 = (fl4x3Env8 > 0) ? fl4x3Env8 : pvHaccMode8;
@@ -4691,8 +4760,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           else if (last <= 48) launchLongRb(btTag, nstTag, std::integral_constant<int, 48>{});
           else launchLongRb(btTag, nstTag, std::integral_constant<int, BK>{});
         };
-        static const int d16_4x2 = getenv("AF3_FL_D16_4X2") ? atoi(getenv("AF3_FL_D16_4X2")) : 1; // 0=off, 1=QT16 (beats LONG_BIAS -13..-17 ms, byte-exact)
-        if (d16Pipe && d16_4x2 > 0 && qt == 16) {
+        static const int d16_4x2 = getenv("AF3_FL_D16_4X2") ? atoi(getenv("AF3_FL_D16_4X2")) : 2; // 0=off, 1=QT16, 2=QT>=16
+        if (d16Pipe && ((d16_4x2 == 1 && qt == 16) || (d16_4x2 >= 2 && qt >= 16))) {
           static const int d16KvL2p = getenv("AF3_FL_D16_KVL2P") ? atoi(getenv("AF3_FL_D16_KVL2P")) : 3;
           const int qtp16 = (qt + 1) / 2;
           p.items = heads * rg4 * qtp16;

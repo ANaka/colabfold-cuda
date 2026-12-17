@@ -37,6 +37,7 @@ struct Params {
   size_t q0, rows, wlo, wRows;
   int n, heads, stride, tiles; bool tr, swap;
   float q8s;                 // Q8: the queries' e4m3 scale
+  float vs = 1.f;            // V epilogue scale (power of two, undone in flash90 PV_HACC write-out)
 };
 
 #define GIN90_DEVI __device__ __forceinline__
@@ -231,14 +232,15 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
           }
           return;
         }
+        const float vs = blk == 2 ? p.vs : 1.f;
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
           const int c = 8 * nb + 2 * q;
           float b0 = 0.f, b1 = 0.f;
           if (gate) { const float2 bv = *reinterpret_cast<const float2*>(p.qb + 384 + c); b0 = bv.x; b1 = bv.y; }
           const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-          *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = packH(acc[4 * nb] + b0, acc[4 * nb + 1] + b1);
-          *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(acc[4 * nb + 2] + b0, acc[4 * nb + 3] + b1);
+          *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = packH(vs * acc[4 * nb] + b0, vs * acc[4 * nb + 1] + b1);
+          *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(vs * acc[4 * nb + 2] + b0, vs * acc[4 * nb + 3] + b1);
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + cw);
@@ -320,6 +322,9 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
     static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
     fl90::GATE_OUT.k8 = k8on;
     fl90::GATE_OUT.in = true; fl90::GATE_OUT.Wq = Wq; fl90::GATE_OUT.gamma = lnScale; fl90::GATE_OUT.beta = lnOffset; fl90::GATE_OUT.qb = qb;
+    const bool willQ8 = k8on && fl90::GATE_OUT.qs > 0.f;
+    p.vs = fl90::pvHaccVScale(n, 4, 32, k8on, willQ8);
+    fl90::GATE_OUT.vScale = p.vs;
     using L = Lay<2, 3>;
     p.tiles = (int)((rows + L::BM - 1) / L::BM);
     static LF_TLS bool attr = false;
