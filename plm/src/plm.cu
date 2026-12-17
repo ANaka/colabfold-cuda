@@ -145,8 +145,8 @@ static const char* USAGE =
   "              One layer writes PREFIX_embeddings.npy. A list runs through the deepest requested layer\n"
   "              once and writes PREFIX_layer_K_embeddings.npy per layer using the nonnegative index K.\n"
   "  --sequence  one protein chain, one float32 row per residue\n"
-  "  --sae=DIR   ESM-C only, one layer, no --graph. Write PREFIX_sae_ids.npy and PREFIX_sae_values.npy\n"
-  "              from a local Biohub SAE snapshot. A single available layer is selected automatically.\n"
+  "  --sae=DIR   ESM-C only, one layer, no --graph. Write PREFIX_sae_ids.npy, PREFIX_sae_values.npy\n"
+  "              and PREFIX_sae.json. A single available layer is selected automatically.\n"
   "  --sae-normalize  apply feature max and IDF after top-k selection\n"
   "  --graph     replay the ESM-C tower for consecutive equal-length FASTA records\n"
   "  --fasta     chains in file order, weights loaded once. All layers share PREFIX_offsets.npy (int64, each\n"
@@ -243,6 +243,9 @@ static int run(int argc, char** argv) {
     return out + (wanted.size() == 1 ? "" : "_layer_" + std::to_string(k)) + "_embeddings.npy";
   };
   std::vector<FILE*> files(layers + 1);
+  // Invalidate any previous codebook identity before overwriting this prefix's SAE outputs.
+  const std::string metadataPath = out + "_sae.json";
+  FILE* metadata = encoder ? openOut(metadataPath, "wb") : nullptr;
   for (int k : wanted) files[k] = openNpy(embeddings(k), {(size_t)offsets.back(), (size_t)width});
   const std::string idsPath = out + "_sae_ids.npy", valuesPath = out + "_sae_values.npy";
   FILE* featureIds = encoder ? openIntegerNpy(idsPath, "<i4", std::to_string(offsets.back()) + ", " +
@@ -305,6 +308,15 @@ static int run(int argc, char** argv) {
     FILE* names = openOut(out + "_ids.txt", "w");
     for (auto& r : records) fprintf(names, "%s\n", r.name.c_str());
     closeNpy(names, out + "_ids.txt");
+  }
+  if (encoder) {
+    fprintf(metadata, "{\"model\":\"%s\",\"layer\":%d,\"codebook_dim\":%d,\"k\":%d,"
+                      "\"residual_update\":%s,\"normalized\":%s,\"fasta\":%s,\"residues\":%lld,"
+                      "\"encoder_fingerprint\":\"%016llx\"}\n",
+            model.c_str(), layer, encoder->features, encoder->k, encoder->difference ? "true" : "false",
+            normalize ? "true" : "false", batch ? "true" : "false", (long long)offsets.back(),
+            (unsigned long long)encoder->fingerprint);
+    closeNpy(metadata, metadataPath);
   }
   replay.reset();
   releaseScratch();

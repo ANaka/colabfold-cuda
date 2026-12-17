@@ -104,6 +104,7 @@ The regular `PREFIX_embeddings.npy` always contains the selected hidden state it
 |---|---|---|
 | `PREFIX_sae_ids.npy` | int32 [residues, k] | Zero-based feature IDs |
 | `PREFIX_sae_values.npy` | float32 [residues, k] | Activations for the corresponding IDs |
+| `PREFIX_sae.json` | JSON | Model, resolved layer, codebook size, k, encoder fingerprint, input mode, scaling and residue count |
 
 Rows exclude BOS/EOS and follow the embedding rows, including the same FASTA offsets and IDs.
 Features are ordered by decreasing raw activation, then increasing ID for ties. Rows always contain k
@@ -115,6 +116,36 @@ The SAE uses FP32 even when the tower uses FP8. For reproducible comparisons rec
 precision and the SAE snapshot revision. Matching width alone cannot establish training checkpoint identity.
 In particular, the 300M and 600M towers above use the `-1500000` checkpoints. The
 [reference tests](../dev/plm.md#sae-verification) compare encoders on identical tower states.
+
+### Optional Atlas annotations
+
+Biohub's [feature table](https://huggingface.co/datasets/biohub/ESMC-SAE-Features) describes the
+16,384 features of [ESMC-6B-sae-layer60-k64-codebook16384](https://huggingface.co/biohub/ESMC-6B-sae-layer60-k64-codebook16384).
+The all-layer 6B snapshot has different weights even at layer 60. The optional CPU script checks the
+export's encoder fingerprint and the published table checksum before joining by `feature_id`.
+Use the revisions below. Only the script needs NumPy and PyArrow. The model and table downloads use
+the Hugging Face CLI.
+
+```sh
+hf download biohub/ESMC-6B-sae-layer60-k64-codebook16384 config.json layer_60.safetensors \
+  --revision 8d1b04bd6278c40ed72767d7f5ea5b2e95315e2f --local-dir sae60
+hf download biohub/ESMC-SAE-Features uniref90_feature_table.parquet --repo-type dataset \
+  --revision c96112e96449231055d73ae6cd0f1dc61912f44b --local-dir atlas
+
+./cf-plm --model=esmc-6b --sae=sae60 --fasta=chains.fa --out=example
+python plm/annotate_sae.py --prefix=example --annotations=atlas/uniref90_feature_table.parquet \
+  --top-k=3 --out=example_features.tsv
+```
+
+The TSV columns are `record_id`, `residue`, `feature_id`, `activation`, `category` and `summary`.
+Residues start at 1 within each FASTA record. For `--sequence` the ID is `sequence`. Omit `--top-k`
+to report every positive activation. The script preserves export order and values, including any
+`--sae-normalize` scaling. It leaves missing categories blank and joins multiline summaries into
+one line. Biohub's generated summaries describe learned features. They do not establish a
+biological function for the input protein.
+
+Keep the JSON and sparse arrays together, plus the IDs and offsets for FASTA. Rerun older exports
+that lack the JSON. Feature IDs alone cannot identify the codebook.
 
 ## During folding
 

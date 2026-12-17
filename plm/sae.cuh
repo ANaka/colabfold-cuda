@@ -41,6 +41,7 @@ inline Json readObject(std::ifstream& in, uint64_t bytes, const std::string& pat
 struct Snapshot {
   int width, features, k, layer;
   bool difference = false;
+  uint64_t fingerprint = 14695981039346656037ull;
   std::ifstream shard;
   std::map<std::string, size_t> positions;
 
@@ -130,9 +131,19 @@ struct Snapshot {
     for (size_t i = 0; i < n; i += buf.size()) {
       size_t count = std::min(n - i, buf.size());
       require(bool(shard.read(reinterpret_cast<char*>(buf.data()), count * 4)), "cannot read " + name);
-      if (name == "max" || name == "idf")
+      if (name == "max" || name == "idf") {
         for (size_t j = 0; j < count; ++j)
           require(std::isfinite(buf[j]) && (name == "max" ? buf[j] > 0 : buf[j] >= 0), "invalid " + name);
+      } else {
+        // Identify the codebook independently of filenames or optional statistics.
+        // Mix W_enc then b_dec in little-endian 64-bit words. All ESM-C widths
+        // and the staging chunk are even, so the last float always has a partner.
+        for (size_t j = 0; j < count; j += 2) {
+          uint64_t word;
+          memcpy(&word, buf.data() + j, sizeof(word));
+          fingerprint = (fingerprint ^ word) * 1099511628211ull;
+        }
+      }
       CK(cudaMemcpyAsync(dest + i, buf.data(), count * sizeof(float), cudaMemcpyHostToDevice, STREAM));
       CK(cudaStreamSynchronize(STREAM));  // the staging buffer is reused for the next read
     }

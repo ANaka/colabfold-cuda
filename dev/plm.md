@@ -100,6 +100,24 @@ the five output files byte for byte. With the files cached, the median of five r
 warmup per binary went from 2.28 s to 1.38 s, including startup, the tower and file I/O. The
 outputs matched on the H100 NVL. Different cuBLAS plans can round differently on other GPUs.
 
+### Atlas annotation checks
+
+Use the [pinned downloads](../plm/README.md#optional-atlas-annotations). The optional TSV
+test runs on CPU with NumPy and PyArrow and requires only the Parquet file.
+
+```sh
+python plm/test_annotate_sae.py --annotations=atlas/uniref90_feature_table.parquet
+```
+
+`cf-plm` fingerprints the encoder once during upload. Starting from 14695981039346656037,
+XOR each little-endian 64-bit word of `W_enc` followed by `b_dec` into the accumulator and
+multiply by 1099511628211 modulo 2^64. This catches accidental checkpoint mismatches. It
+does not authenticate exports. The decoder and optional scaling statistics do not define the
+feature IDs. The layer-specific 6B checkpoint gives `1c3e54282ff9b529`. The all-layer 6B
+checkpoint at layer 60 gives `98e96015e4e66c42`. Only the former matches the table.
+The script checks the Parquet file's SHA-256 independently. Before updating either pin, verify
+Biohub's mapping and rerun both the reference and annotation tests.
+
 ## ESM3 Small Open parity
 
 Build `cf-plm` and set `SNAPSHOT` to the local ESM3 Small Open snapshot containing `data/weights/` and `data/1utn.pdb`.

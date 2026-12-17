@@ -101,6 +101,8 @@ def synthetic(work, cli):
     for name, flags in [("raw", []), ("identity", ["--sae-normalize"])]:
         subprocess.run([*cmd, *flags, f"--out={name}"], cwd=work, check=True)
     _, ids, v = outputs(work / "raw")
+    meta = json.loads((work / "raw_sae.json").read_text())
+    assert not meta["normalized"] and not meta["fasta"]
     np.testing.assert_array_equal(ids, [[3, 1, 4, 0]] * 129)
     np.testing.assert_array_equal(v[:, -1], 0)
     for a, b in zip(outputs(work / "raw"), outputs(work / "identity")):
@@ -109,11 +111,13 @@ def synthetic(work, cli):
     save_file({**tensors, **stats}, shard)
     subprocess.run([*cmd, "--sae-normalize", "--out=scaled"], cwd=work, check=True)
     _, order, scaled = outputs(work / "scaled")
+    assert json.loads((work / "scaled_sae.json").read_text()) == {**meta, "normalized": True}
     np.testing.assert_array_equal(order, ids)
     np.testing.assert_allclose(scaled, v / stats["max"].numpy()[ids] * stats["idf"].numpy()[ids], rtol=1e-6)
     w[0].fill_(1)
     save_file(tensors, shard)
     subprocess.run([*cmd, "--out=tied"], cwd=work, check=True)
+    assert json.loads((work / "tied_sae.json").read_text())["encoder_fingerprint"] != meta["encoder_fingerprint"]
     np.testing.assert_array_equal(outputs(work / "tied")[1], [[0, 1, 2, 3]] * 129)
     stats["max"][0] = 0
     save_file({**tensors, **stats}, shard)
@@ -162,6 +166,13 @@ def compare(work, cli, snapshot, layer, mode):
     subprocess.run([*cmd, "--fasta=in.fa", "--out=batch"], cwd=work, check=True)
     subprocess.run([*cmd, f"--sequence={SEQ}", "--out=solo"], cwd=work, check=True)
     x, ids, values = outputs(work / "batch")
+    meta = json.loads((work / "batch_sae.json").read_text())
+    assert meta["model"] == model and meta["layer"] == layer and meta["residual_update"] == diff
+    assert meta["fasta"] and meta["residues"] == len(x)
+    assert json.loads((work / "solo_sae.json").read_text()) == {**meta, "fasta": False, "residues": len(SEQ)}
+    if snapshot.name == "ESMC-6B-sae-layer60-k64-codebook16384":
+        from annotate_sae import CODEBOOK
+        assert meta.items() >= CODEBOOK.items()
     assert x.shape == (sum(map(len, seqs)), cfg["d_model"]) and x.dtype == np.float32
     assert x.tobytes() == np.load(work / f"{state}_embeddings.npy").tobytes()
     assert (work / "batch_ids.txt").read_text() == "r0\nr1\nr2\n"
