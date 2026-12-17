@@ -28,7 +28,8 @@ inline bool pvOverflowed() {
 // shared by V-producers (pvHaccVScale) and flash90::runR() dispatch so producer and consumer cannot drift.
 struct PvHaccPlan {
   int mode = 0;        // 0=FP32 PV, 1=HACC+EF14, 2=HACC+EF16
-  bool use4x3 = false; // true iff 4x3 runs (requires mode==1||2)
+  bool use4x3 = false; // true iff 4x3 or 4x4 runs (requires mode==1||2)
+  bool use4x4 = false; // true iff 4x4 runs (requires use4x3 && qt1>=9)
   int vScaleK = 0;     // 0=unscaled, >0 => V written as 2^-vScaleK and undone by p.outSc = 2^vScaleK
   float vScale() const { return vScaleK > 0 ? ldexpf(1.f, -vScaleK) : 1.f; }
 };
@@ -58,11 +59,15 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     static const char* s16EfEnv = getenv("AF3_FL_S16_EF");
     const int mode4x3 = pvHaccEnv ? atoi(pvHaccEnv) : (s16EfEnv ? 0 : 2);
     static const int fl4x3MinQt = getenv("AF3_FL_4X3_MIN_QT") ? atoi(getenv("AF3_FL_4X3_MIN_QT")) : 13;
-    const bool want4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= fl4x3MinQt && (n <= 1400 || long4x3On));
+    static const int fl4x4Env = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : 1;
+    static const int fl4x4MinQt = getenv("AF3_FL_4X4_MIN_QT") ? atoi(getenv("AF3_FL_4X4_MIN_QT")) : 13;
+    const bool want4x4 = (fl4x4Env > 0) && qt1 >= 9 && (fl4x4Env >= 2 || (qt1 >= fl4x4MinQt && (n <= 1400 || long4x3On)));
+    const bool want4x3 = want4x4 || (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= fl4x3MinQt && (n <= 1400 || long4x3On));
     if (want4x3 && (mode4x3 == 1 || mode4x3 == 2)) {
       pl.mode = (fl4x3Env > 0) ? fl4x3Env : mode4x3;
       pl.use4x3 = true;
       pl.vScaleK = pvHaccVScaleK();
+      pl.use4x4 = want4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
       return pl;
     }
     static const int flHaccEnv16 = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : 1;
@@ -80,11 +85,15 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     if (!s8_4x2Env) return pl;
     static const char* s8EfEnv = getenv("AF3_FL_S8_EF");
     const int mode4x3 = pvHaccEnv ? atoi(pvHaccEnv) : (s8EfEnv ? 0 : 2);
-    const bool want4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && n >= 961 && (n <= 1400 || long4x3On));
+    static const int fl8_4x4Env = getenv("AF3_FL8_4X4") ? atoi(getenv("AF3_FL8_4X4")) : 1;
+    static const int fl8_4x4MinQt = getenv("AF3_FL8_4X4_MIN_QT") ? atoi(getenv("AF3_FL8_4X4_MIN_QT")) : 10;
+    const bool want8_4x4 = (fl8_4x4Env > 0) && qt1 >= 9 && (fl8_4x4Env >= 2 || (qt1 >= fl8_4x4MinQt && (n <= 1400 || long4x3On)));
+    const bool want4x3 = want8_4x4 || (fl4x3Env > 0) || (fl4x3Env < 0 && n >= 961 && (n <= 1400 || long4x3On));
     if (want4x3 && (mode4x3 == 1 || mode4x3 == 2)) {
       pl.mode = (fl4x3Env > 0) ? fl4x3Env : mode4x3;
       pl.use4x3 = true;
       pl.vScaleK = pvHaccVScaleK();
+      pl.use4x4 = want8_4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
       return pl;
     }
     static const int flHaccEnv8 = getenv("AF3_FL_HACC") ? atoi(getenv("AF3_FL_HACC")) : -1;
@@ -122,7 +131,7 @@ inline int rowItems(int n, int rows, int heads, bool k8, bool q8) {
   const int qt1 = (n + BQ - 1) / BQ;
   if (qt1 < 4) return 0;
   const PvHaccPlan pl = pvHaccPlan(n, heads, 32, k8, q8);
-  const int qtp = pl.use4x3 ? ((qt1 + 2) / 3) : ((qt1 + 1) / 2);
+  const int qtp = pl.use4x4 ? ((qt1 + 3) / 4) : (pl.use4x3 ? ((qt1 + 2) / 3) : ((qt1 + 1) / 2));
   return ((rows + 3) / 4) * heads * qtp;
 }
 
@@ -955,11 +964,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.outSc = 1.f / vScale; vsg.ok = true;
               checkPvHaccScale(p.outSc, p.n);
               p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
-              const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
-              const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
-              p.items = qtp3 * rg4 * heads;
               const int pShift = (pl16.vScaleK > 0) ? 0 : (n > 1400 ? 3 : 0);
-              launchStreamRows16_4x3TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
+              if (pl16.use4x4 && pl16.mode == 2 && pShift == 0) {
+                const int qtp4 = (qt1 + 3) / 4;
+                p.items = qtp4 * rg4 * heads;
+                launchStreamRows16_4x4TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
+              } else {
+                const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
+                const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
+                p.items = qtp3 * rg4 * heads;
+                launchStreamRows16_4x3TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
+              }
             } else {
               if (pl16.mode == 1 || pl16.mode == 2) {
                 p.outSc = 1.f / vScale; vsg.ok = true;
@@ -1069,11 +1084,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 p.outSc = 1.f / vScale; vsg.ok = true;
                 checkPvHaccScale(p.outSc, p.n);
                 p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
-                const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
-                const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
-                p.items = qtp3 * rg4 * heads;
                 const int pShift = (pl8.vScaleK > 0) ? 0 : (n > 1400 ? 3 : 0);
-                launchStreamRows8_4x3TU(p, sms, last, useRh8, pl8.mode, pShift, STREAM, usePdl3);
+                if (pl8.use4x4 && pl8.mode == 2 && pShift == 0) {
+                  const int qtp4 = (qt1 + 3) / 4;
+                  p.items = qtp4 * rg4 * heads;
+                  launchStreamRows8_4x4TU(p, sms, last, useRh8, pl8.mode, pShift, STREAM, usePdl3);
+                } else {
+                  const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
+                  const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
+                  p.items = qtp3 * rg4 * heads;
+                  launchStreamRows8_4x3TU(p, sms, last, useRh8, pl8.mode, pShift, STREAM, usePdl3);
+                }
               } else {
                 p.items = qtp * rg4 * heads;
                 if (pl8.mode == 1 || pl8.mode == 2) {

@@ -4250,3 +4250,20 @@ Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`d10c196` -> this comm
   - **7-len 16-bit**: `576.9 / 1611.3 / 3189.3 / 5587.3 / 8780.5 / 13192.4 / 18412.4 ms` -> **`1.670x`** geomean (up from `1.659x`)
   - **7-len 8-bit**: `481.3 / 1329.3 / 2674.2 / 4620.7 / 7196.1 / 11062.2 / 15297.0 ms` -> **`2.011x`** geomean
 - **Verification**: `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`) PASS, `LF_E8_SAT=1 --no-fp8` = `0` 8-bit sites & `0` `pv-redo` at `200/400/800/1000`.
+
+### Dropped Structure — X84 Hopper Cluster-DSMEM Fused `upSwiglu + DOWN` (`CL=2` & `CL=4`)
+- **What was tried**: Implemented three zero-spill, zero-stack Hopper Cluster-DSMEM super-kernels (`ffnCl2F16K<1, true>` `CL=2 BM=64 X-resident 224 KB 57 cl`, `ffnCl2F16K<2, false>` `CL=2 BM=128 208 KB 57 cl`, `ffnCl4F16K<3>` `CL=4 BM=192 216 KB 27 cl`, `maxErr 0.0018`, `0.00` pLDDT delta in `cf-af3`) fusing `upSwiglu + DOWN` while preserving `gatedAddAdaLnW32K` as the 0-SMEM PDL bridge.
+- **Bound hit & profiling discovery**: Standalone microbench (L2-hot weights) beat `--profile` PDL-1 sums by `-54..-129 ms`, but full `cf-af3` regressed (`+78/+45/+19 ms` at `600/1000/1400` even with `AF3_PDL=0`). Exact `AF3_PDL=0 --profile` dissection revealed that CUPTI `--profile` with PDL=1 double-counts `PDL_WAIT()` time: true non-overlapped `upSwiglu + DOWN` at `L=1400` is `344.6 + 189.4 = 534.0 ms` (not `653 ms`, already `~446 TFLOP/s`), `OUT` is `113.0 ms` (not `346 ms`), and `gatedAddAdaLnW32K` is `299.4 ms` (not `558 ms`); at `L=600` `UP+DOWN` is `156.8 + 91.9 = 248.7 ms` (not `339 ms`). Because `gated [M, 1536]` is `3..21 MiB` (100% L2-resident, `<17 ms` total traffic at `L=1400`), cluster fusion cannot beat warp-specialized `192x256` `upSwiglu` + `192x256` `DOWN` across 24 cold HBM3 layers. Reverted and documented.
+
+### Commit X85 — `4x4` (`R=4` rows × `TQ=4` query tiles) `PV_HACC` triangle attention (16-bit and 8-bit)
+- **Changes**:
+  - Added dedicated translation unit `af3/src/flash90_4x4_tu.cu` (declared in `af3/src/flash90_long.h`, dispatched via `PvHaccPlan::use4x4` in `af3/src/flash90.cuh`) implementing `streamRows16_4x4K<LAST, ROW_HEADS>` (`NST=2`, `198,704 B` SMEM) and `streamRows8_4x4K<LAST, ROW_HEADS>` (`NST=3`, `206,912 B` SMEM), partitioning query tiles into quads-then-triples (`qtp = ceil(qt1/4)`, zero carry-copy on quads) with explicit `FL90_DEVI` helpers + inline step macros so all 16 specializations compile at `REG:96, STACK:0, 0 spills, 0 C751x`.
+  - Reduces `K+V` HBM3 passes by `20-33%` vs `4x3` (`L=800: 5->4`, `L=1000: 6->4`, `L=1200: 7->5`, `L=1400: 8->6`). Defaults: `AF3_FL_4X4=1` (`AF3_FL_4X4_MIN_QT=13`, `L>=800`) and `AF3_FL8_4X4=1` (`AF3_FL8_4X4_MIN_QT=10`, `L>=600`); `AF3_FL_4X4=0` / `AF3_FL8_4X4=0` disable.
+- **Paired Warm `--serve` ABBA (`11p 5s`, same binary)**:
+  - **16-bit (`--no-fp8`)**: `L=600 -0.4 ms` (kept `4x2`), `L=800 -15.5 ms` (trunk `-10.8`), `L=1000 -40.1 ms` (trunk `-39.2`), `L=1200 -72.7 ms` (trunk `-74.3`), `L=1400 -229.7 ms` (trunk `-221.0`, `-1.45%`) — 100% bit-exact coordinates at `800..1400`.
+  - **8-bit (default)**: `L=600 -33.9 ms` (trunk `-33.0`, `-1.86%`), `L=800 -39.1 ms` (trunk `-33.4`), `L=1000 -44.4 ms` (trunk `-39.2`), `L=1200 -84.8 ms` (trunk `-84.3`), `L=1400 -69.1 ms` (trunk `-62.1`).
+- **7-Length (`200..1400`) + `261` Sweep vs `main` (`1063c963`, warm `--serve`, `11p 5s`)**:
+  - **261**: `667.5 ms` (`2.00x` 8-bit) | `779.7 ms` (`1.71x` 16-bit)
+  - **7-len 16-bit**: `573.4 / 1602.8 / 3170.7 / 5565.7 / 8716.3 / 13101.9 / 18176.3 ms` -> **`1.682x`** geomean (up from `1.670x`)
+  - **7-len 8-bit**: `478.6 / 1322.9 / 2637.1 / 4567.1 / 7123.0 / 10890.0 / 15069.8 ms` -> **`2.033x`** geomean (up from `2.011x`)
+- **Verification**: `af3/gate.py` 20/20 cold + 32/32 served (`0.0000 A`) PASS, `LF_E8_SAT=1 --no-fp8` = `0` 8-bit sites & `0` `pv-redo` at `800/1400`.

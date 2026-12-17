@@ -9,11 +9,15 @@ void launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
                               int haccMode, cudaStream_t stream, bool usePdl);
 void launchStreamRows16_4x3TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                               int peakShift, cudaStream_t stream, bool usePdl);
+void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
+                              int peakShift, cudaStream_t stream, bool usePdl);
 void launchStreamRows8TU(const Params& p, int sms, int last, int prefix, bool useQq, bool rowHeads,
                          cudaStream_t stream, bool usePdl);
 void launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
                              int haccMode, cudaStream_t stream, bool usePdl);
 void launchStreamRows8_4x3TU(const Params& p, int sms, int last, bool rowHeads, int mode,
+                             int peakShift, cudaStream_t stream, bool usePdl);
+void launchStreamRows8_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                              int peakShift, cudaStream_t stream, bool usePdl);
 void launchBalancedQueriesTU(const Params& p, int sms, bool e8, cudaStream_t stream, bool usePdl);
 void launchKeepKVTU(const Params& p, bool e8, int last, cudaStream_t stream, bool usePdl);
