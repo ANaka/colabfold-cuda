@@ -537,7 +537,12 @@ FL90_DEVI uint32_t foldB192s(uint32_t x) {
   asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80408040u), "r"(0x04be04beu));
   return b;
 }
-template <bool IS_FIRST, int N>
+// ONE_FENCE (Fable F1, the 16-bit stream kernels): all 16 exps first, then ONE wgmma fence and the step's 4 PV wgmmas, instead of
+// a fence + wgmma after each quartet. Same instructions otherwise and the same math: byte-identical. Three fewer WARPGROUP.ARRIVE
+// a softmax step (140 -> 56 in streamRows16_4x4K), HGMMA / DEPBAR unchanged. GH200 warm trunk, --approx 16b: 1400 -0.28%,
+// 1000 -0.56%, 600 -0.15%. The 8-bit kernels were neutral (left as they were), and the same change LOSES with the native exps
+// (plain 1400 16b +0.38%, 1000 +0.78%): their longer exps want the per-quartet overlap.
+template <bool IS_FIRST, int N, bool ONE_FENCE = false>
 FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
                              __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
                              uint32_t startBaseS, uint32_t startStepS) {
@@ -585,14 +590,24 @@ FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
     S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
     S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
     asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
-    wgFence();
-    const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
-    acc.mma(S + 4 * kk, vd);
+    if constexpr (!ONE_FENCE) {
+      wgFence();
+      const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
+      acc.mma(S + 4 * kk, vd);
+    }
   };
   doKk(std::integral_constant<int, 0>{});
   if constexpr (N >= 32) doKk(std::integral_constant<int, 1>{});
   if constexpr (N >= 48) doKk(std::integral_constant<int, 2>{});
   if constexpr (N >= 64) doKk(std::integral_constant<int, 3>{});
+  if constexpr (ONE_FENCE) {
+    wgFence();
+#pragma unroll
+    for (int kk = 0; kk < N / 16; ++kk) {
+      const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
+      acc.mma(S + 4 * kk, vd);
+    }
+  }
   wgCommit();
 }
 // H100A 87f3d05 / neon 777ba7d: one warp computes 16 rows of P [V | 1] for the 1..16-live-query tail tile, keeping mmaOL FP32 order.
@@ -2506,7 +2521,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           constexpr bool IS_FIRST = decltype(firstTag)::value;
           constexpr int N = decltype(widthTag)::value;
           if constexpr (EXP_FMA == 24 && PV_HACC) {
-            softmaxPV192s<IS_FIRST, N>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS);
+            softmaxPV192s<IS_FIRST, N, true>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS);
             return;
           }
           constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -2645,7 +2660,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24 && PV_HACC) {
-        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
+        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
         return;
       }
       constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -2985,7 +3000,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24) {
-        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
+        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -3334,7 +3349,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24) {
-        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
+        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);

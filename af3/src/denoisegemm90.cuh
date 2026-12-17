@@ -313,6 +313,48 @@ __device__ __forceinline__ void dgMarkOvf(uint32_t bad) {
   (void)bad;
 #endif
 }
+// ChatGPT #219b: 3-chain HMNMX2.NAN |a|,|b| + VHMNMX.NAN |a|,|b|,acc reduces 24/32 packed half words per row
+// in 13/17 Unit-L ops (+ 3 expCarry2) vs 59/79 ops, bit-identical overflow/NaN detection with zero output change.
+__device__ __forceinline__ __half2 dgLeafMaxAbs(uint32_t a, uint32_t b) {
+  return __hmax2_nan(__habs2(*reinterpret_cast<const __half2*>(&a)), __habs2(*reinterpret_cast<const __half2*>(&b)));
+}
+__device__ __forceinline__ __half2 dgStepMaxAbs(__half2 acc, uint32_t a, uint32_t b) {
+  return __hmax2_nan(__hmax2_nan(__habs2(*reinterpret_cast<const __half2*>(&a)), __habs2(*reinterpret_cast<const __half2*>(&b))), acc);
+}
+template <int NG>
+__device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, int o, int row, int liveM) {
+  static_assert(NG == 6 || NG == 8, "dgStoreAndCheck supports NG=6 (N=192) or NG=8 (N=256)");
+  __half2 m0{}, m1{}, m2{};
+#pragma unroll
+  for (int gg = 0; gg < NG; ++gg) {
+    const int b = gg * 8;
+    const uint32_t w0 = acc[b + o + 0], w1 = acc[b + o + 2], w2 = acc[b + o + 4], w3 = acc[b + o + 6];
+    *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+    if constexpr (NG == 6) {
+      // 8 + 8 + 8 packed words = 13 ops (depth 5)
+      if (gg == 0)      { m0 = dgLeafMaxAbs(w0, w1); m0 = dgStepMaxAbs(m0, w2, w3); }
+      else if (gg == 1) { m0 = dgStepMaxAbs(m0, w0, w1); m0 = dgStepMaxAbs(m0, w2, w3); }
+      else if (gg == 2) { m1 = dgLeafMaxAbs(w0, w1); m1 = dgStepMaxAbs(m1, w2, w3); }
+      else if (gg == 3) { m1 = dgStepMaxAbs(m1, w0, w1); m1 = dgStepMaxAbs(m1, w2, w3); }
+      else if (gg == 4) { m2 = dgLeafMaxAbs(w0, w1); m2 = dgStepMaxAbs(m2, w2, w3); }
+      else              { m2 = dgStepMaxAbs(m2, w0, w1); m2 = dgStepMaxAbs(m2, w2, w3); }
+    } else {
+      // 12 + 10 + 10 packed words = 17 ops (depth 7)
+      if (gg == 0)      { m0 = dgLeafMaxAbs(w0, w1); m0 = dgStepMaxAbs(m0, w2, w3); }
+      else if (gg == 1) { m0 = dgStepMaxAbs(m0, w0, w1); m0 = dgStepMaxAbs(m0, w2, w3); }
+      else if (gg == 2) { m0 = dgStepMaxAbs(m0, w0, w1); m0 = dgStepMaxAbs(m0, w2, w3); }
+      else if (gg == 3) { m1 = dgLeafMaxAbs(w0, w1); m1 = dgStepMaxAbs(m1, w2, w3); }
+      else if (gg == 4) { m1 = dgStepMaxAbs(m1, w0, w1); m1 = dgStepMaxAbs(m1, w2, w3); }
+      else if (gg == 5) { m1 = dgStepMaxAbs(m1, w0, w1); m2 = dgLeafMaxAbs(w2, w3); }
+      else if (gg == 6) { m2 = dgStepMaxAbs(m2, w0, w1); m2 = dgStepMaxAbs(m2, w2, w3); }
+      else              { m2 = dgStepMaxAbs(m2, w0, w1); m2 = dgStepMaxAbs(m2, w2, w3); }
+    }
+  }
+  if (row < liveM) {
+    const __half2 fin = __hmax2_nan(__hmax2_nan(m0, m1), m2);
+    dgMarkOvf(dgExpCarry2(*reinterpret_cast<const uint32_t*>(&fin)));
+  }
+}
 template <int SD>
 __device__ __forceinline__ void wgmma_f16h_n192(uint32_t (&d)[48], uint64_t da, uint64_t db) {
   if constexpr (SD == 0) {
@@ -1522,16 +1564,7 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
       if (row < p.M) {
         half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
         if constexpr (HACC) {
-          const int o = side ? 1 : 0;
-          uint32_t bad = 0u;
-#pragma unroll
-          for (int gg = 0; gg < 8; ++gg) {
-            const int b = gg * 8;
-            const uint32_t w0 = acc[b+o+0], w1 = acc[b+o+2], w2 = acc[b+o+4], w3 = acc[b+o+6];
-            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
-            bad |= dgExpCarry2(w0) | dgExpCarry2(w1) | dgExpCarry2(w2) | dgExpCarry2(w3);
-          }
-          if (row < p.liveM) dgMarkOvf(bad);
+          dgStoreAndCheck<8>(dst, acc, side ? 1 : 0, row, p.liveM);
         } else {
           const int o = side ? 2 : 0;
 #pragma unroll
@@ -1927,7 +1960,8 @@ inline bool perm32On() {
 inline bool dgHaccOn(int M) {
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
   static const bool on = !(getenv("AF3_DG_HACC") && !atoi(getenv("AF3_DG_HACC")));
-  if (!on || !hopperKernels() || M < 2500 || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  static const int minM = getenv("AF3_DG_HACC_MIN_M") ? atoi(getenv("AF3_DG_HACC_MIN_M")) : 2500;
+  if (!on || !hopperKernels() || M < minM || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   fl90::PV_HACC_USED = true;
   return true;
 #else
@@ -2493,16 +2527,7 @@ f16Tile192ZeroYK(const __grid_constant__ F16N256P p) {
     if (row < p.M) {
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
       if constexpr (HACC) {
-        const int o = side ? 1 : 0;
-        uint32_t bad = 0u;
-#pragma unroll
-        for (int gg = 0; gg < 6; ++gg) {
-          const int b = gg * 8;
-          const uint32_t w0 = acc[b+o+0], w1 = acc[b+o+2], w2 = acc[b+o+4], w3 = acc[b+o+6];
-          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
-          bad |= dgExpCarry2(w0) | dgExpCarry2(w1) | dgExpCarry2(w2) | dgExpCarry2(w3);
-        }
-        if (row < p.liveM) dgMarkOvf(bad);
+        dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM);
       } else {
         const int o = side ? 2 : 0;
 #pragma unroll
@@ -2621,16 +2646,7 @@ f16Tile192_3WgZeroYK(const __grid_constant__ F16N256P p) {
     if (row < p.M) {
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
       if constexpr (HACC) {
-        const int o = side ? 1 : 0;
-        uint32_t bad = 0u;
-#pragma unroll
-        for (int gg = 0; gg < 6; ++gg) {
-          const int b = gg * 8;
-          const uint32_t w0 = acc[b+o+0], w1 = acc[b+o+2], w2 = acc[b+o+4], w3 = acc[b+o+6];
-          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
-          bad |= dgExpCarry2(w0) | dgExpCarry2(w1) | dgExpCarry2(w2) | dgExpCarry2(w3);
-        }
-        if (row < p.liveM) dgMarkOvf(bad);
+        dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM);
       } else {
         const int o = side ? 2 : 0;
 #pragma unroll
@@ -2772,16 +2788,7 @@ f16Tile192x256_3WgZeroYK(const __grid_constant__ F16N256P p) {
     if (row < p.M) {
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
       if constexpr (HACC) {
-        const int o = side ? 1 : 0;
-        uint32_t bad = 0u;
-#pragma unroll
-        for (int gg = 0; gg < 8; ++gg) {
-          const int b = gg * 8;
-          const uint32_t w0 = acc[b+o+0], w1 = acc[b+o+2], w2 = acc[b+o+4], w3 = acc[b+o+6];
-          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
-          bad |= dgExpCarry2(w0) | dgExpCarry2(w1) | dgExpCarry2(w2) | dgExpCarry2(w3);
-        }
-        if (row < p.liveM) dgMarkOvf(bad);
+        dgStoreAndCheck<8>(dst, acc, side ? 1 : 0, row, p.liveM);
       } else {
         const int o = side ? 2 : 0;
 #pragma unroll
@@ -2965,15 +2972,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
             const int row = side ? r1 : r0, o = side ? 1 : 0;
             if (row < p.M) {
               half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-              uint32_t bad = 0u;
-#pragma unroll
-              for (int gg = 0; gg < 8; ++gg) {
-                const int b = gg * 8;
-                const uint32_t w0 = accH[b+o+0], w1 = accH[b+o+2], w2 = accH[b+o+4], w3 = accH[b+o+6];
-                *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
-                bad |= dgExpCarry2(w0) | dgExpCarry2(w1) | dgExpCarry2(w2) | dgExpCarry2(w3);
-              }
-              if (row < p.liveM) dgMarkOvf(bad);
+              dgStoreAndCheck<8>(dst, accH, o, row, p.liveM);
             }
           }
           if (hasNext) barSync256(myBar);
@@ -3265,16 +3264,7 @@ f16Tile192_3WgWsPersistK(const __grid_constant__ F16N256P p) {
           if (row < p.M) {
             half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
             if constexpr (HACC) {
-              const int o = side ? 1 : 0;
-              uint32_t bad = 0u;
-#pragma unroll
-              for (int gg = 0; gg < 6; ++gg) {
-                const int b = gg * 8;
-                const uint32_t w0 = acc[b+o+0], w1 = acc[b+o+2], w2 = acc[b+o+4], w3 = acc[b+o+6];
-                *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
-                bad |= dgExpCarry2(w0) | dgExpCarry2(w1) | dgExpCarry2(w2) | dgExpCarry2(w3);
-              }
-              if (row < p.liveM) dgMarkOvf(bad);
+              dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM);
             } else {
               const int o = side ? 2 : 0;
 #pragma unroll
@@ -3470,15 +3460,7 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p) {
             const int row = side ? r1 : r0, o = side ? 1 : 0;
             if (row < p.M) {
               half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-              uint32_t bad = 0u;
-#pragma unroll
-              for (int gg = 0; gg < 8; ++gg) {
-                const int bb = gg * 8;
-                const uint32_t w0 = accH[bb+o+0], w1 = accH[bb+o+2], w2 = accH[bb+o+4], w3 = accH[bb+o+6];
-                *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
-                bad |= dgExpCarry2(w0) | dgExpCarry2(w1) | dgExpCarry2(w2) | dgExpCarry2(w3);
-              }
-              if (row < p.liveM) dgMarkOvf(bad);
+              dgStoreAndCheck<8>(dst, accH, o, row, p.liveM);
             }
           }
           if (hasNext) barSync256(myBar);
@@ -3597,16 +3579,7 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p) {
           if (row < p.M) {
             half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
             if constexpr (HACC) {
-              const int o = side ? 1 : 0;
-              uint32_t bad = 0u;
-#pragma unroll
-              for (int gg = 0; gg < 6; ++gg) {
-                const int bb = gg * 8;
-                const uint32_t w0 = acc[bb+o+0], w1 = acc[bb+o+2], w2 = acc[bb+o+4], w3 = acc[bb+o+6];
-                *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
-                bad |= dgExpCarry2(w0) | dgExpCarry2(w1) | dgExpCarry2(w2) | dgExpCarry2(w3);
-              }
-              if (row < p.liveM) dgMarkOvf(bad);
+              dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM);
             } else {
               const int o = side ? 2 : 0;
 #pragma unroll

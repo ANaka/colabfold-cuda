@@ -59,6 +59,10 @@ inline LF_TLS bool TOK90_RAN = false;
 
 #if LF_FL90
 FL90_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
+FL90_DEVI void tma4(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, int c3) {
+  asm volatile("cp.async.bulk.tensor.4d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5, %6}], [%2];\n"
+               :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2), "r"(c3) : "memory");
+}
 FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
   uint16_t r;
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(b), "f"(a));
@@ -80,6 +84,13 @@ inline CUtensorMap tokMap3(CUtensorMapDataType t, const void* ptr, std::array<ui
                                CU_TENSOR_MAP_INTERLEAVE_NONE, sw, l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   if (r != CUDA_SUCCESS) { fprintf(stderr, "tok90 tokMap3 failed (%d)\n", (int)r); lfExit(1); }
   return m;
+}
+inline bool tokMap4(CUtensorMap& m, CUtensorMapDataType t, const void* ptr, std::array<uint64_t, 4> dims,
+                    std::array<uint64_t, 3> strides, std::array<uint32_t, 4> box,
+                    CUtensorMapSwizzle sw, CUtensorMapL2promotion l2p) {
+  const cuuint32_t es[4] = { 1, 1, 1, 1 };
+  return tc5a::encoder()(&m, t, 4, const_cast<void*>(ptr), dims.data(), strides.data(), box.data(), es,
+                         CU_TENSOR_MAP_INTERLEAVE_NONE, sw, l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 inline CUtensorMapL2promotion tokKvL2p(int n) {
   static const int v = getenv("AF3_TOK_KV_L2P") ? atoi(getenv("AF3_TOK_KV_L2P")) : -1; // -1=auto (n>832 ? NONE : 256B)
@@ -1945,12 +1956,14 @@ template <> struct TokPvAcc<true> {
   }
   FL90_DEVI void mma(const uint32_t* z, uint64_t dv64, uint64_t dv32) { mmaO_H(o0, z, dv64); mmaO16_H(o1, z, dv32); }
   FL90_DEVI void checkOvf() const {
-    uint32_t bad = 0u;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) bad |= fl90::expCarry2(o0[i]);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) bad |= fl90::expCarry2(o1[i]);
-    if (bad & 0x80008000u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
+    // ChatGPT #219b: 3-chain 4+4+4 HMNMX2.NAN |a|,|b| + VHMNMX.NAN |a|,|b|,acc (7 ops vs 36, bit-identical).
+    auto leaf = [](uint32_t a, uint32_t b) { return __hmax2_nan(__habs2(asH2(a)), __habs2(asH2(b))); };
+    auto step = [](__half2 acc, uint32_t a, uint32_t b) { return __hmax2_nan(__hmax2_nan(__habs2(asH2(a)), __habs2(asH2(b))), acc); };
+    const __half2 m0 = step(leaf(o0[0], o0[1]), o0[2], o0[3]);
+    const __half2 m1 = step(leaf(o0[4], o0[5]), o0[6], o0[7]);
+    const __half2 m2 = step(leaf(o1[0], o1[1]), o1[2], o1[3]);
+    const __half2 fin = __hmax2_nan(__hmax2_nan(m0, m1), m2);
+    if (fl90::expCarry2(asU32(fin)) & 0x80008000u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
   }
   FL90_DEVI void load4(int et, float& a0, float& a1, float& b0, float& b1) const {
     const float2 p0 = __half22float2(asH2(et < 4 ? o0[2 * et]     : o1[2 * (et - 4)]));
@@ -3189,7 +3202,7 @@ struct Lay7Wg {
 static_assert(Lay7Wg::BYTES <= 232448, "tok90_7wg600K shared memory");
 
 template <bool E8, int LAST_W, bool PV_HACC = false, bool APPROX = false>
-__global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid_constant__ SixWgParams p) {
+__global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid_constant__ R2TailParams p) {
   static_assert(!APPROX || PV_HACC, "tok90_7wg600K APPROX requires PV_HACC");
 #if LF_FL90
   using L = Lay7Wg;
@@ -3208,15 +3221,18 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   decodeRole600(loc, wg, rl, nBias);
   const uint32_t kvBaseOff = (uint32_t)(nBias * BIAS_B);
   const bool wgLead = ((tid & 127) == 0);
+  const int actWgs = (loc < 2) ? 7 : 6; // ChatGPT #218: loc 2..7 have wg6 inactive (tmaKind==0); exit immediately after PDL
 
   if (tid == 0) {
-    for (int s = 0; s < NST; ++s) { barInit(full + s, 7); barInit(empty + s, 28); }
-    barInit(qFull, 7);
+    for (int s = 0; s < NST; ++s) { barInit(full + s, actWgs); barInit(empty + s, 4 * actWgs); }
+    barInit(qFull, actWgs);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
   PDL_WAIT(); PDL_TRIGGER();
+  if (!rl.active) return;
 
+  const bool use4d = (p.rem != 0); // ChatGPT #217: two 4D KV TMAs ([32,64,2,1] SW64 + [16,64,2,1] SW32) vs four 3D TMAs
   auto issueStage = [&](int s, int t) __attribute__((always_inline)) {
     if (!wgLead) return;
     const uint32_t st = su(smem) + (uint32_t)s * (uint32_t)L::STAGE;
@@ -3226,44 +3242,30 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     } else if (rl.tmaKind == 2) {
       barExpect(full + s, 2 * KV_B);
       const uint32_t dst = st + kvBaseOff + rl.tmaSlot * 2 * KV_B;
-      tma3(dst,               &p.mq32, full + s, Wd + h * D,          t * BK, rl.tmaCoord);
-      tma3(dst + PL32,        &p.mq,   full + s, Wd + h * D + 32,     t * BK, rl.tmaCoord);
-      tma3(dst + KV_B,        &p.mq32, full + s, 2 * Wd + h * D,      t * BK, rl.tmaCoord);
-      tma3(dst + KV_B + PL32, &p.mq,   full + s, 2 * Wd + h * D + 32, t * BK, rl.tmaCoord);
+      if (use4d) {
+        tma4(dst,            &p.mq32T, full + s, h * D,      t * BK, 1, rl.tmaCoord);
+        tma4(dst + 2 * PL32, &p.mqT,   full + s, h * D + 32, t * BK, 1, rl.tmaCoord);
+      } else {
+        tma3(dst,               &p.mq32, full + s, Wd + h * D,          t * BK, rl.tmaCoord);
+        tma3(dst + PL32,        &p.mq,   full + s, Wd + h * D + 32,     t * BK, rl.tmaCoord);
+        tma3(dst + KV_B,        &p.mq32, full + s, 2 * Wd + h * D,      t * BK, rl.tmaCoord);
+        tma3(dst + KV_B + PL32, &p.mq,   full + s, 2 * Wd + h * D + 32, t * BK, rl.tmaCoord);
+      }
     } else {
       barArrive(full + s);
     }
   };
 
   if (wgLead) {
-    if (rl.active) {
-      const uint32_t qDst = su(smem) + L::QGS + wg * KV_B;
-      barExpect(qFull, KV_B);
-      tma3(qDst,        &p.mq32, qFull, h * D,      rl.qt * BQ, rl.row);
-      tma3(qDst + PL32, &p.mq,   qFull, h * D + 32, rl.qt * BQ, rl.row);
-    } else {
-      barArrive(qFull);
-    }
+    const uint32_t qDst = su(smem) + L::QGS + wg * KV_B;
+    barExpect(qFull, KV_B);
+    tma3(qDst,        &p.mq32, qFull, h * D,      rl.qt * BQ, rl.row);
+    tma3(qDst + PL32, &p.mq,   qFull, h * D + 32, rl.qt * BQ, rl.row);
   }
   issueStage(0, 0);
   issueStage(1, 1);
 
   barWait(qFull, 0);
-  if (!rl.active) {
-    int cs = 0; uint32_t cph = 0;
-    for (int t = 0; t < tiles; ++t) {
-      if (t + 2 < tiles) {
-        int ns = (cs + 2) % NST;
-        if (t >= 1) barWait(empty + ns, ((t + 2) / NST - 1) & 1);
-        issueStage(ns, t + 2);
-      }
-      barWait(full + cs, cph);
-      __syncwarp();
-      if (lane == 0) barArrive(empty + cs);
-      if (++cs == NST) { cs = 0; cph ^= 1u; }
-    }
-    return;
-  }
 
   const float qs = p.scale * LOG2E;
   const int ql = warp * 16 + g;
@@ -3305,9 +3307,11 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   const uint32_t qBaseU = __shfl_sync(~0u, su(smem) + L::QGS + wg * KV_B, 0);
   const uint64_t dq0 = desc64(qBaseU), dq1 = desc64(qBaseU) + 2ull, dq2 = desc32(qBaseU + PL32);
   const uint32_t bOffStage = (uint32_t)rl.bIdx * BIAS_B;
-  const uint32_t k0Base = __shfl_sync(~0u, su(smem) + kvBaseOff + (uint32_t)rl.sIdx * 2 * KV_B, 0), v0Base = k0Base + KV_B;
-  const uint32_t kd64_0 = (uint32_t)desc64(k0Base), kd32_0 = (uint32_t)desc32(k0Base + PL32);
-  const uint32_t vd64_0 = (uint32_t)desc64(v0Base), vd32_0 = (uint32_t)desc32(v0Base + PL32);
+  const uint32_t k0Base = __shfl_sync(~0u, su(smem) + kvBaseOff + (uint32_t)rl.sIdx * 2 * KV_B, 0);
+  const uint32_t kd64_0 = (uint32_t)desc64(k0Base);
+  const uint32_t kd32_0 = (uint32_t)desc32(k0Base + (use4d ? (2u * PL32) : (uint32_t)PL32));
+  const uint32_t vd64_0 = (uint32_t)desc64(k0Base + (use4d ? (uint32_t)PL32 : (uint32_t)KV_B));
+  const uint32_t vd32_0 = (uint32_t)desc32(k0Base + (uint32_t)(KV_B + PL32));
 
   TokPvAcc<PV_HACC> acc; acc.zero();
   float l0 = 0.f, l1 = 0.f;
@@ -3484,9 +3488,19 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 #endif
   static const bool tok7wg600 = !(getenv("AF3_TOK_7WG_600") && !atoi(getenv("AF3_TOK_7WG_600")));
   if (tok7wg600 && rows == 5 && heads == 16 && QT == 10 && sms >= 128) {
-    SixWgParams p7{};
+    R2TailParams p7{};
     static_cast<Params&>(p7) = p;
     p7.items = 128; p7.qkvg = qkvg;
+    static const bool tok7wg4dEnv = !(getenv("AF3_TOK_7WG_4D") && !atoi(getenv("AF3_TOK_7WG_4D")));
+    if (tok7wg4dEnv) {
+      const std::array<uint64_t, 4> dims4 = { (uint64_t)W, (uint64_t)n, 4ull, (uint64_t)rows };
+      const std::array<uint64_t, 3> str4 = { (uint64_t)(4 * W * 2), (uint64_t)(W * 2), (uint64_t)n * (uint64_t)(4 * W * 2) };
+      const auto l2p = tokKvL2p(n);
+      if (tokMap4(p7.mq32T, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims4, str4, { 32u, 64u, 2u, 1u }, CU_TENSOR_MAP_SWIZZLE_64B, l2p) &&
+          tokMap4(p7.mqT,   CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims4, str4, { 16u, 64u, 2u, 1u }, CU_TENSOR_MAP_SWIZZLE_32B, l2p)) {
+        p7.rem = 1;
+      }
+    }
     auto launch7 = [&](auto e8Tag, auto haccTag, auto apxTag) {
       constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haccTag)::value, AP = decltype(apxTag)::value;
       auto go7 = [&](auto lwTag) {
