@@ -141,7 +141,7 @@ static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bo
 }
 
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--exact] [--approx] [--out=fold.pdb]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--no-fp8] [--approx] [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
@@ -582,8 +582,9 @@ static int foldMain(int argc, char** argv) {
   // 🔴 A SEED GROUP WHOSE ATTENTION OVERFLOWED IS RUN AGAIN. flash90's P[V|1] in half accumulators (fl90::PVAcc) can
   // overflow on a row no bound of ours excludes, and what it then writes may be finite and wrong, so nothing downstream
   // can tell: the kernels raise a device flag instead, read here once a group, after its last host work
-  // (fl90::pvOverflowed). A hit: the group's lines, ranking and files are not taken, FP32 accumulators are set for the rest
-  // of the process (fl90::PV_HACC_OFF), and the same group runs again from its inputs - trunk, diffusion, confidence -
+  // (fl90::pvOverflowed). A hit: the group's lines, ranking and files are not taken, FP32 accumulators and native math
+  // are set for the rest of this fold's seed groups (fl90::PV_HACC_OFF, reset at each new fold / served job), and the
+  // same group runs again from its inputs - trunk, diffusion, confidence -
   // as a later seed's group starts: zero recycled state, its own captures (the trunk's graph is a group's, and the
   // diffusion's is destroyed at a group's end, so no graph holding a half-accumulator kernel is replayed). The times
   // printed include the run that was thrown away. Several GPUs: the ranks leave after the first trunk, which cannot

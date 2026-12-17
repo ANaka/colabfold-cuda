@@ -149,6 +149,8 @@ than fetched. Folds are byte-identical either way.
 
 ## Options
 
+By default, a normal run uses mixed precision (FP16/BF16, and FP8 when supported) with native CUDA math.
+
 | flag | default | |
 |---|---|---|
 | `--model=<model>` | `af3` | the checkpoint (see [Models](#models)) |
@@ -165,9 +167,8 @@ than fetched. Folds are byte-identical either way.
 | `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. An atomised residue is one token an atom: that includes a ligand-bonded one in OpenBind-0 and RF3, and an X in RF3. `--motif-until` stops it below that noise level |
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
 | `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
-| `--exact` | | selects the FP32 reference calculation for the loaded weights; slower. Rejects `--approx`. By default, a normal run uses mixed precision (FP16/BF16, and FP8 when supported) and native CUDA math |
-| `--approx` | off | permits reviewed faster software functions such as a fast attention exponential (Hopper `flash90` FMA-pipe `exp2` polynomials, Blackwell `ex2emu2`). Every unmasked term is evaluated. Independent of `--no-fp8`; rejects `--exact`. A request may still use native math on kernels where no approximation is enabled |
-| `--no-fp8` | | disables FP8 computation (compute capability 8.9 and up); FP16, BF16 and FP32 remain available. On a resident server, set precision (`--no-fp8` or `--exact`) at startup |
+| `--no-fp8` | | disables FP8 computation (compute capability 8.9 and up); FP16, BF16 and FP32 remain available. On a resident server, set precision at startup |
+| `--approx` | off | permits reviewed faster software functions such as a fast attention exponential (Hopper `flash90`, Blackwell `ex2emu2`). Every unmasked term is evaluated. Combines with `--no-fp8` (`--no-fp8 --approx`). A request may still use native math on kernels where no approximation is enabled |
 | `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1` or `opendde` |
 | `--memory=<GB>` | | hold the fold to this much device memory; the memory-saving paths for large inputs take over sooner |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
@@ -184,11 +185,17 @@ than fetched. Folds are byte-identical either way.
 | `--stages` | each stage's time, the trunk's and the diffusion's |
 | `--profile` | the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
 
+### Advanced validation
+
+| flag | |
+|---|---|
+| `--exact` | use the slower FP32 reference calculation for the loaded weights. Results can differ across devices. Incompatible with `--approx` |
+
 ### Hopper tuning notes
 
 Environment overrides for Hopper fast-path kernels (diagnostics/ablation only; `exp2` overrides only take effect when `--approx` is active):
 - **FP16 accumulators (default fast path):** `AF3_GT_HACC=0`, `AF3_UP_HACC=0`, `AF3_TIN_HACC=0`, `AF3_TIN8_HACC=0`, `AF3_GT3_F16=0`, `AF3_TRI_HALF=0`, `AF3_OUT1W8=0`.
-- **Pair attention (`flash90`):** up to 1,400 tokens on eligible shapes, 4x2/4x3/4x4 accumulates `P[V|1]` in f16 with `2^-4` `V` scaling (`AF3_FL_PV_VSCALE_K=0` disables) and an overflow detector that retries an overflowed seed group unscaled with FP32 `P[V|1]` and native math (`--gpus=N` and `--frames` keep FP32; `AF3_FL_PV_HACC=0`, `AF3_FL_4X3=0`, `AF3_FL_4X4=0`). Above 1,400 tokens, `AF3_LONG_4X2=0`, `AF3_CHAIN_MAX=1400`, `AF3_GRID_LEAN_CHAIN=0`, `AF3_FL_PER=0`, `AF3_GRID_WAVE=0`. Under `--approx` only: `AF3_FL_S16_EF`, `AF3_FL_S8_EF`, `AF3_FL_D16_EF`, `AF3_FL90_EXPFMA`, `AF3_LONG_EF`.
+- **Pair attention (`flash90`):** up to 1,400 tokens on eligible shapes, 4x2/4x3/4x4 accumulates `P[V|1]` in f16 with power-of-two `V` scaling (`2^-4` in plain mode; `16P[V/256 | 1/16]` under `--approx` `#192s`, where `AF3_FL_PV_VSCALE_K=0` removes the base `2^-4` shift only) and an overflow detector that retries an overflowed seed group unscaled with FP32 `P[V|1]` and native math (`--gpus=N` and `--frames` keep FP32; `AF3_FL_PV_HACC=0`, `AF3_FL_4X3=0`, `AF3_FL_4X4=0`). Above 1,400 tokens, `AF3_LONG_4X2=0`, `AF3_CHAIN_MAX=1400`, `AF3_GRID_LEAN_CHAIN=0`, `AF3_FL_PER=0`, `AF3_GRID_WAVE=0`. Under `--approx` only: `AF3_FL_192S=0` (restores legacy Quad8 `exp2`), `AF3_FL_S16_EF`, `AF3_FL_S8_EF`, `AF3_FL_D16_EF`, `AF3_FL90_EXPFMA`, `AF3_LONG_EF`.
 
 ### Many folds
 

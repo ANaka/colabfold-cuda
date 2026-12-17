@@ -1293,3 +1293,20 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - **`--approx` (parity bridge vs C104):** 8b `2.100986` (**`147/147` byte-exact vs C104!**), 16b `1.805489` (**`147/147` byte-exact vs C104!**), `261` `466.20 / 536.90 ms` (**`42/42` byte-exact vs C104!**) -> **`336/336` total files 100% byte-identical to C104!**
 
 
+### Commit 106 Insights — 2-Op Folded `#192s` + `#189` Under `--approx`: `+4.55%` 8b (`2.20x`) & `+3.33%` 16b (`1.87x`) Geomean in One Commit
+- **1. Folded 2-Op `exp2` + Lifted `16P[V/256 | 1/16]` (`af3/src/flash90.cuh`, `EXP_FMA == 24`, strictly behind `lfmath::allowApprox()`):**
+  - Computes BOTH `S - peak` and `16 * 2^(S - p_eff)` in **2 SASS instructions per half2 pair** (`HFMA2.RELU` with `0x00400040` + folded `b`, followed by `SHF.L.U32 0x4` / `IMAD.SHL.U32 0x10`; **0 `HSUB2`, 0 `MUFU.EX2`**) across all 6 Hopper `PV_HACC` pair-attention kernels (`streamRows16/8_4x2/4x3/4x4`, `62/64` kernels `REG:96 STACK:0`; only `16_4x4K<64,*,24>` has `STACK:16/24` outside the inner loop).
+  - Coupled producer/consumer `#189` scaling in `PvHaccPlan` (`liftK = 4`, `vScaleK = pvHaccVScaleK() + 4 = 8`, `ONES = 0x2c002c00 = 1/16`, `p.outSc = 16.f`), with runtime producer/consumer V-scale mismatch guard and strict `AF3_FL_4X3` clamp (`AF3_FL_4X3=4` plain matches `=2` plain byte-for-byte).
+  - Exact `(nb - ob) * 262144.f` FP32 inter-tile rescale (`p_eff_old - p_eff_new` with `B/64` canceling exactly), zero-hot-loop-cost `HMNMX2.NAN + HSET2.GTU.AND` NaN/`+inf` guard, per-side sticky `ovfBad` checked in `writeOut` alongside `!isfinite(inv)` for wholly masked live rows, and raw-peak empty-row (`-inf` -> `sc = 0`) handling. Verified `6/6` on synthetic two-tile diagnostics (`0.48387095` vs `0.48387097`, `0.51330799` vs `0.51330798`, empty -> `-1024` / `18.96875`, sticky neg-OOR `-1025 -> 0`, NaN/`+inf`).
+- **2. Quality & Seed Validation (`0` pv-redo everywhere):**
+  - SXM split ABBA (`10/10` same winners): 16b `600..1400` mean `|ΔpLDDT| = 0.020` (max `0.04`); 8b non-1200 mean `0.064` (max `0.13`).
+  - Fable's 12-seed `1200` paired check on GH200 #2 (360 structures, `0` redo): `1200 8b` bistable trunk occupancy unchanged (`4/12` high in both C105 `--approx` and `#192s`, symmetric 3 H->L / 3 L->H flips vs 3 H->L / 2 L->H for native math; mean pLDDT `90.178 -> 90.197`, `-8.1%` trunk vs C105 `--approx` / `-11.0%` vs plain); `1200 16b` `12/12` high and `12/12` same top sample (`+0.019` pLDDT, `-6.9%` / `-9.8%` trunk). Note: bistable seed flips are expected on `1200 8b` under any arithmetic perturbation.
+- **3. Official Single-Unit H100 SXM 4-Series Results (`bash build.sh af3`, `--af3-defaults`, `0` pv-redo):**
+  - **Plain (default, 100% byte-exact vs C105 plain, `798/798` incl. JSON):** 8b **`2.057035`**, 16b **`1.776870`**; `261` ABBA `467.45 ms` (`2.13x`, `21/21` exact) / `539.27 ms` (`1.85x`, `21/21` exact).
+  - **`--approx` (`#192s` + `#189`):**
+    - 8b: `355.65, 888.55, 1711.75, 2888.85, 4469.40, 6551.50, 9175.25 ms` -> **`2.196631`** (**`+4.55%`** vs C105 `--approx` `2.100986`; `1400 8b -757 ms`, **`2.42x`**!).
+    - 16b: `393.60, 1025.15, 2019.70, 3446.75, 5361.65, 7828.55, 11171.00 ms` -> **`1.865623`** (**`+3.33%`** vs C105 `--approx` `1.805489`; `1400 16b -626 ms`, **`1.99x`**!).
+- **4. Next Up:** Commit 107 = 100% byte-exact default-path scheduling + low-VRAM (`fable-pregwin.patch` `#194` + `claude-st-eager8-cap1.patch` `8b ST_EAGER` / `16b CAP1` + `#200` low-VRAM `shortPair`), lifting ALL FOUR series cleanly!
+
+
+
