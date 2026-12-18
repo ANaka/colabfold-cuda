@@ -254,6 +254,52 @@ inline Folded foldLn(const half* w, const float* g, const float* b, const float*
   return { t, bias };
 }
 
+// ---- (claude, E8 - AF3_TOUT_E8, 8-bit --approx: Wo and Wg of toutg90K / toutGin90K in e4m3, m64n128k32 RS WGMMAs, half the
+// instructions of the f16 k16 chains - these kernels are power-bound, time follows instructions) ----
+// The LN outputs (|v| <= sqrt(127): folded LNs) go to e4m3 at scale 1 straight from f32 (cvt.rn.satfinite.e4m3x2.f32, as packH did
+// to f16), into the f16 fragments' slots; e8Frag then packs fragments ks, ks + 1 into one k32 fragment WITHOUT shuffles, because the
+// weights' K is permuted to match at prep (packE8K's order, gout90.cuh: slot k <- channel (k & ~15) + 8 ((k & 3) >> 1) + 2 ((k >> 2) & 3)
+// + (k & 1)). The weights at a power-of-two scale sw (<= 448 / max|w|); 2^-sw undone in the epilogue's existing FMA / bf16x2 constant
+__device__ __forceinline__ uint32_t e8x2t(float lo, float hi) {
+  uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(r) : "f"(lo), "f"(hi)); return (uint32_t)r;
+}
+__device__ __forceinline__ void e8Frag(uint32_t (&a8)[4][4], const uint32_t (&a)[8][4]) {
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    a8[j][0] = a[2 * j][0] | (a[2 * j][2] << 16); a8[j][1] = a[2 * j][1] | (a[2 * j][3] << 16);
+    a8[j][2] = a[2 * j + 1][0] | (a[2 * j + 1][2] << 16); a8[j][3] = a[2 * j + 1][1] | (a[2 * j + 1][3] << 16);
+  }
+}
+template <int OFF, int SD = 1>
+__device__ __forceinline__ void mmaE8(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 0, 1, 1;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]), "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47]), "=f"(d[48]), "=f"(d[49]), "=f"(d[50]), "=f"(d[51]), "=f"(d[52]), "=f"(d[53]), "=f"(d[54]), "=f"(d[55]), "=f"(d[56]), "=f"(d[57]), "=f"(d[58]), "=f"(d[59]), "=f"(d[60]), "=f"(d[61]), "=f"(d[62]), "=f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 1, 1, 1;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
+}
+// w [N][K] f16 (K-major, the folded weight) -> [N][128] e4m3 bytes in the permuted K order, x scale
+__global__ void toutPackE8K(const half* w, uint8_t* out, float scale) {
+  const int n = blockIdx.x, k = threadIdx.x;      // (<<<128, 128>>>)
+  const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
+  const __nv_fp8_e4m3 e(__half2float(w[(size_t)n * 128 + ch]) * scale);
+  out[(size_t)n * 128 + k] = *reinterpret_cast<const uint8_t*>(&e);
+}
+__global__ void toutAbsMaxK(const half* w, int n, unsigned* out) {
+  float m = 0.f;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) { const float v = fabsf(__half2float(w[i])); m = v <= 65504.f ? fmaxf(m, v) : __int_as_float(0x7f800000); }
+  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
+  if ((threadIdx.x & 31) == 0) atomicMax(out, __float_as_uint(m));
+}
+
 // (opus: every reader of the contraction's product is bounded at L - its padding rows and columns >= L are never read, the
 // tensor maps zero-filling there - so the contraction may leave them unwritten (Fable's clipped store). Physical strides stay Lp)
 struct ParamsG {
@@ -266,9 +312,10 @@ struct ParamsG {
   // tail tile holds, 0 for none. The general mechanism takes w' = 16 / 32 too; they measured flat, so the host takes only 8)
   CUtensorMap mprodT, mpT;
   int tailRows;
+  uint32_t e8kg = 0x3F003F00u; float e8io = 1.f;   // (E8: 0.5 x 2^-swg as bf16x2, 2^-swo)
 };
 
-template <int R, int NST, bool FOLD = false>
+template <int R, int NST, bool FOLD = false, bool E8 = false>
 __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ ParamsG p) {
 #if LF_GIN90
   using namespace tr90;
@@ -278,6 +325,7 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
 #else
   constexpr bool BFG = false;
 #endif
+  static_assert(!E8 || BFG, "E8: the bf16x2 gate and residual forms carry its scales");
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sWo = smem + LY::WO_O;
   uint8_t* sWg = smem + LY::WG_O;
@@ -299,9 +347,14 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     for (int s = 0; s < R * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    if constexpr (E8) {
+      barExpect(wBar, 32768);
+      tma3(su(sWo), &p.mwo, wBar, 0, 0); tma3(su(sWg), &p.mwg, wBar, 0, 0);
+    } else {
     barExpect(wBar, 65536);
     tma3(su(sWo), &p.mwo, wBar, 0, 0); tma3(su(sWo) + 16384, &p.mwo, wBar, 64, 0);
     tma3(su(sWg), &p.mwg, wBar, 0, 0); tma3(su(sWg) + 16384, &p.mwg, wBar, 64, 0);
+    }
   }
   __syncthreads();
   PDL_WAIT();
@@ -334,6 +387,8 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
   const uint32_t wglo = (uint32_t)dwg, wghi = (uint32_t)(dwg >> 32);
   const uint32_t rl = 16 * wiw + g;
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+  auto PK = [](float x, float y) -> uint32_t { if constexpr (E8) return e8x2t(x, y); else return packH(x, y); };
+  uint32_t af8[4][4], fa8[4][4];
   for (int k = 0; k < nIter; ++k) {
     const int t = first + k * stride, s = wg * NST + (k % NST);
     int i, j0; const bool tl = where(t, i, j0);
@@ -375,10 +430,10 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
       if constexpr (FOLD) {
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        af[ks][0] = packH(fmaf(bflo(af[ks][0]), rA, mArA), fmaf(bfhi(af[ks][0]), rA, mArA));
-        af[ks][1] = packH(fmaf(bflo(af[ks][1]), rB, mBrB), fmaf(bfhi(af[ks][1]), rB, mBrB));
-        af[ks][2] = packH(fmaf(bflo(af[ks][2]), rA, mArA), fmaf(bfhi(af[ks][2]), rA, mArA));
-        af[ks][3] = packH(fmaf(bflo(af[ks][3]), rB, mBrB), fmaf(bfhi(af[ks][3]), rB, mBrB));
+        af[ks][0] = PK(fmaf(bflo(af[ks][0]), rA, mArA), fmaf(bfhi(af[ks][0]), rA, mArA));
+        af[ks][1] = PK(fmaf(bflo(af[ks][1]), rB, mBrB), fmaf(bfhi(af[ks][1]), rB, mBrB));
+        af[ks][2] = PK(fmaf(bflo(af[ks][2]), rA, mArA), fmaf(bfhi(af[ks][2]), rA, mArA));
+        af[ks][3] = PK(fmaf(bflo(af[ks][3]), rB, mBrB), fmaf(bfhi(af[ks][3]), rB, mBrB));
       }
       } else {
 #pragma unroll
@@ -427,9 +482,17 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     float acc[64];
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(af[ks]);
+    if constexpr (E8) {
+      e8Frag(af8, af);
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) fenceR4(af8[jj]);
+      wgFence();
+      mmaE8<0, 0>(acc, af8[0], wglo, wghi); mmaE8<32>(acc, af8[1], wglo, wghi); mmaE8<64>(acc, af8[2], wglo, wghi); mmaE8<96>(acc, af8[3], wglo, wghi);
+    } else {
     wgFence();
     mmaRS0<0>(acc, af[0], wglo, wghi); mmaRS<32>(acc, af[1], wglo, wghi); mmaRS<64>(acc, af[2], wglo, wghi); mmaRS<96>(acc, af[3], wglo, wghi);
     mmaRS<16384>(acc, af[4], wglo, wghi); mmaRS<16384 + 32>(acc, af[5], wglo, wghi); mmaRS<16384 + 64>(acc, af[6], wglo, wghi); mmaRS<16384 + 96>(acc, af[7], wglo, wghi);
+    }
     wgCommit();
     // 2) while Wg WGMMA runs, load sProd and run LN_c(prod) into fa[8][4]
     uint32_t fa[KS][4];
@@ -464,10 +527,10 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
       if constexpr (FOLD) {
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        fa[ks][0] = packH(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
-        fa[ks][1] = packH(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
-        fa[ks][2] = packH(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
-        fa[ks][3] = packH(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+        fa[ks][0] = PK(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
+        fa[ks][1] = PK(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
+        fa[ks][2] = PK(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
+        fa[ks][3] = PK(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
       }
       } else {
 #pragma unroll
@@ -517,6 +580,10 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     fenceF(acc);
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(af[ks]);
+    if constexpr (E8) {
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) fenceR4(af8[jj]);
+    }
     uint32_t g16[32];
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
@@ -534,16 +601,24 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     // 3) Wout WGMMA (overlap sigmoid(g16) in f16x2 while Wout runs on Tensor Cores!)
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
+    if constexpr (E8) {
+      e8Frag(fa8, fa);
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) fenceR4(fa8[jj]);
+      wgFence();
+      mmaE8<0, 0>(acc, fa8[0], wolo, wohi); mmaE8<32>(acc, fa8[1], wolo, wohi); mmaE8<64>(acc, fa8[2], wolo, wohi); mmaE8<96>(acc, fa8[3], wolo, wohi);
+    } else {
     wgFence();
     mmaRS0<0>(acc, fa[0], wolo, wohi); mmaRS<32>(acc, fa[1], wolo, wohi); mmaRS<64>(acc, fa[2], wolo, wohi); mmaRS<96>(acc, fa[3], wolo, wohi);
     mmaRS<16384>(acc, fa[4], wolo, wohi); mmaRS<16384 + 32>(acc, fa[5], wolo, wohi); mmaRS<16384 + 64>(acc, fa[6], wolo, wohi); mmaRS<16384 + 96>(acc, fa[7], wolo, wohi);
+    }
     wgCommit();
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
 #pragma unroll
     for (int gi = 0; gi < 32; ++gi) {
       uint32_t h, t;
       if constexpr (BFG) {                                               // sigmoid(v + b) = 0.5 tanh(0.5 v + 0.5 b) + 0.5, bf16x2
-        asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x3F003F00u), "r"(reinterpret_cast<const uint32_t*>(sBc)[4 * (gi >> 1) + q]));
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(h) : "r"(g16[gi]), "r"(E8 ? p.e8kg : 0x3F003F00u), "r"(reinterpret_cast<const uint32_t*>(sBc)[4 * (gi >> 1) + q]));
         asm("tanh.approx.bf16x2 %0, %1;\n" : "=r"(t) : "r"(h));
         asm("fma.rn.bf16x2 %0, %1, %2, %2;\n" : "=r"(g16[gi]) : "r"(t), "r"(0x3F003F00u));
       } else {
@@ -557,6 +632,10 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
     fenceF(acc);
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
+    if constexpr (E8) {
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) fenceR4(fa8[jj]);
+    }
     // 4) residual in sP, then TMA store
 #if (!defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST) && (!defined(AF3_TOUT_RSM) || AF3_TOUT_RSM)
     // (ldmatrix/stmatrix x4: an 8x8 b16 matrix's fragment is the accumulator's - row g, columns 2q, 2q+1 - so a pair of
@@ -573,7 +652,9 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
         const int nb = 2 * np + h;
         if constexpr (BFG) {                                             // x + bf16(acc + bo) g: one bf16x2 fma a pair
           const float2 bo = *reinterpret_cast<const float2*>(sGc + 8 * nb + 2 * q);
-          const uint32_t u0 = packB(acc[4 * nb] + bo.x, acc[4 * nb + 1] + bo.y), u1 = packB(acc[4 * nb + 2] + bo.x, acc[4 * nb + 3] + bo.y);
+          uint32_t u0, u1;
+          if constexpr (E8) { u0 = packB(fmaf(acc[4 * nb], p.e8io, bo.x), fmaf(acc[4 * nb + 1], p.e8io, bo.y)); u1 = packB(fmaf(acc[4 * nb + 2], p.e8io, bo.x), fmaf(acc[4 * nb + 3], p.e8io, bo.y)); }
+          else { u0 = packB(acc[4 * nb] + bo.x, acc[4 * nb + 1] + bo.y); u1 = packB(acc[4 * nb + 2] + bo.x, acc[4 * nb + 3] + bo.y); }
           asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(y[2 * h]) : "r"(u0), "r"(g16[2 * nb]), "r"(x[2 * h]));
           asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(y[2 * h + 1]) : "r"(u1), "r"(g16[2 * nb + 1]), "r"(x[2 * h + 1]));
           continue;
@@ -650,6 +731,45 @@ struct FuseGin {
   float qhs = 0.f; bool qh = false;   // (QH, flash90.cuh: qhs armed by the caller = the f16 queries' scale; qh = they were written so)
 };
 inline LF_TLS FuseGin FUSE_GIN;
+// (claude, E8 - above toutg90K: the caller's 8-bit triangle sets E8_WANT around runGated; --approx only, AF3_TOUT_E8=0/1 overrides)
+inline LF_TLS bool E8_WANT = false;
+inline bool e8RetryOff();   // (pairtrack.cuh, after flash90.cuh: fl90::PV_HACC_OFF - a group run again runs without it)
+inline bool e8On() {
+  static const bool env = !getenv("AF3_TOUT_E8") || atoi(getenv("AF3_TOUT_E8")) != 0;   // (AF3_TOUT_E8=0: off; it never turns on without --approx)
+  return E8_WANT && env && lfmath::allowApprox() && !e8RetryOff();
+}
+struct E8W { const uint8_t* w = nullptr; float inv = 0.f; };
+// a folded [128][128] K-major f16 weight -> e4m3, K permuted (toutPackE8K) at 2^e = the largest power of two keeping max|w| 2^e <= 448;
+// made once a weight, outside a capture (none made inside one: the f16 form then)
+inline E8W e8Weight(const half* w) {
+  static LF_TLS std::map<const half*, E8W> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (auto& e : made) if (e.second.w) CK(cudaFreeAsync(const_cast<uint8_t*>(e.second.w), STREAM)); made.clear(); });
+    hooked = true;
+  }
+  auto it = made.find(w);
+  if (it != made.end()) return it->second;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap != cudaStreamCaptureStatusNone) return E8W{};
+  unsigned* dmax; uint8_t* buf;
+  CK(cudaMalloc(&dmax, 4)); CK(cudaMemsetAsync(dmax, 0, 4, STREAM));
+  toutAbsMaxK<<<1, 1024, 0, STREAM>>>(w, C * C, dmax);
+  unsigned bits = 0; CK(cudaMemcpyAsync(&bits, dmax, 4, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
+  CK(cudaFree(dmax));
+  float mx; memcpy(&mx, &bits, 4);
+  if (!std::isfinite(mx)) return made[w] = E8W{};   // (a non-finite folded weight: this weight stays on the f16 path)
+  const int e = mx > 0.f ? (int)std::floor(std::log2(448.f / mx)) : 0;
+  CK(cudaMalloc(&buf, (size_t)C * C));
+  toutPackE8K<<<C, C, 0, STREAM>>>(w, buf, std::ldexp(1.f, e));
+  return made[w] = E8W{ buf, std::ldexp(1.f, -e) };
+}
+inline uint32_t bf16x2Pow2(float v) { uint32_t b; memcpy(&b, &v, 4); b >>= 16; return b | (b << 16); }   // (a power of two: exact)
+inline CUtensorMap e8Map(const uint8_t* w) {
+  return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 },
+                    CU_TENSOR_MAP_SWIZZLE_128B);
+}
 
 struct LayTG {
   static constexpr int R = 2, STG = 32768;          // per WG: 16 KB sProd/sY + 16 KB sP
@@ -674,6 +794,7 @@ struct ParamsTG {
   float vs = 1.f;   // (FUSE_GIN.vScale: the V epilogue's factor, a power of two)
   int pf = 0;   // (AF3_TG_PF: the next tile's product loaded as soon as this one is in registers, and into registers before the
                 // q / k / v / g epilogues take its buffer - its latency was 16% of the kernel's stall samples)
+  uint32_t e8kg = 0x3F003F00u; float e8io = 1.f;   // (E8: 0.5 x 2^-swg as bf16x2, 2^-swo)
   bool edgeFirst = false;   // (AF3_TG_EDGE: tiles in reverse, the edge tiles first - H100A bd77ccd3 via neon 95d11b3a)
 };
 
@@ -719,7 +840,7 @@ __device__ __forceinline__ void chainRS8(float (&ab)[4], const uint32_t (&ax)[KS
 }
 #endif
 
-template <bool K8, bool Q8, int LM = 0>   // LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
+template <bool K8, bool Q8, int LM = 0, bool E8 = false>   // LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
 __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
   using namespace tr90;
@@ -742,6 +863,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
 #else
   constexpr bool BFG = false;
 #endif
+  static_assert(!E8 || BFG, "E8: the bf16x2 gate and residual forms carry its scales");
   if constexpr (LM >= 2) {                                                    // (p.bc, p.bi: the folded output and gate biases)
     if (tid < tout90::C) sOb[tid] = p.bc[tid];
     else if (tid < tout90::C + 64) {
@@ -754,10 +876,15 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     for (int s = 0; s < R; ++s) { barInit(fullP + s, 1); barInit(fullProd + s, 1); }
     barInit(wBarG, 1); barInit(wBarO, 1); barInit(wBarQ, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    if constexpr (E8) {
+      barExpect(wBarG, 16384); tma3(su(sWg), &p.mwg, wBarG, 0, 0);
+      barExpect(wBarO, 16384); tma3(su(sWo), &p.mwo, wBarO, 0, 0);
+    } else {
     barExpect(wBarG, 32768);
     tma3(su(sWg), &p.mwg, wBarG, 0, 0); tma3(su(sWg) + 16384, &p.mwg, wBarG, 64, 0);
     barExpect(wBarO, 32768);
     tma3(su(sWo), &p.mwo, wBarO, 0, 0); tma3(su(sWo) + 16384, &p.mwo, wBarO, 64, 0);
+    }
     barExpect(wBarQ, 98304 + 2048);
 #pragma unroll
     for (int kc = 0; kc < 2; ++kc) {
@@ -843,6 +970,8 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     }
   };
   const bool pf = p.pf != 0;
+  auto PK = [](float x, float y) -> uint32_t { if constexpr (E8) return e8x2t(x, y); else return packH(x, y); };
+  uint32_t af8[4][4], fa8[4][4];
   for (int k = 0; k < nIter; ++k) {
     const int t = tileOf(k);
     const bool isEdge = (t >= p.bodyTiles);
@@ -883,10 +1012,10 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       if constexpr (LM >= 2) {
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        af[ks][0] = packH(fmaf(bflo(af[ks][0]), rA, mArA), fmaf(bfhi(af[ks][0]), rA, mArA));
-        af[ks][1] = packH(fmaf(bflo(af[ks][1]), rB, mBrB), fmaf(bfhi(af[ks][1]), rB, mBrB));
-        af[ks][2] = packH(fmaf(bflo(af[ks][2]), rA, mArA), fmaf(bfhi(af[ks][2]), rA, mArA));
-        af[ks][3] = packH(fmaf(bflo(af[ks][3]), rB, mBrB), fmaf(bfhi(af[ks][3]), rB, mBrB));
+        af[ks][0] = PK(fmaf(bflo(af[ks][0]), rA, mArA), fmaf(bfhi(af[ks][0]), rA, mArA));
+        af[ks][1] = PK(fmaf(bflo(af[ks][1]), rB, mBrB), fmaf(bfhi(af[ks][1]), rB, mBrB));
+        af[ks][2] = PK(fmaf(bflo(af[ks][2]), rA, mArA), fmaf(bfhi(af[ks][2]), rA, mArA));
+        af[ks][3] = PK(fmaf(bflo(af[ks][3]), rB, mBrB), fmaf(bfhi(af[ks][3]), rB, mBrB));
       }
       } else {
 #pragma unroll
@@ -938,9 +1067,17 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     if (k == 0) barWait(wBarG, 0);
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(af[ks]);
+    if constexpr (E8) {
+      e8Frag(af8, af);
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) fenceR4(af8[jj]);
+      wgFence();
+      mmaE8<0, 0>(accA, af8[0], wglo, wghi); mmaE8<32>(accA, af8[1], wglo, wghi); mmaE8<64>(accA, af8[2], wglo, wghi); mmaE8<96>(accA, af8[3], wglo, wghi);
+    } else {
     wgFence();
     mmaRS0<0>(accA, af[0], wglo, wghi); mmaRS<32>(accA, af[1], wglo, wghi); mmaRS<64>(accA, af[2], wglo, wghi); mmaRS<96>(accA, af[3], wglo, wghi);
     mmaRS<16384>(accA, af[4], wglo, wghi); mmaRS<16384 + 32>(accA, af[5], wglo, wghi); mmaRS<16384 + 64>(accA, af[6], wglo, wghi); mmaRS<16384 + 96>(accA, af[7], wglo, wghi);
+    }
     wgCommit();
     // 2) Wait sProd (overlapped with LN_in + Wg!), load sProd -> LN_c(prod) -> fa
     if (!pf || k == 0) {
@@ -983,10 +1120,10 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       if constexpr (LM >= 2) {
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        fa[ks][0] = packH(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
-        fa[ks][1] = packH(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
-        fa[ks][2] = packH(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
-        fa[ks][3] = packH(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+        fa[ks][0] = PK(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
+        fa[ks][1] = PK(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
+        fa[ks][2] = PK(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
+        fa[ks][3] = PK(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
       }
       } else {
 #pragma unroll
@@ -1039,6 +1176,10 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     fenceF(accA);
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(af[ks]);
+    if constexpr (E8) {
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) fenceR4(af8[jj]);
+    }
     uint32_t g16[32];
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
@@ -1053,16 +1194,24 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     if (k == 0) barWait(wBarO, 0);
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
+    if constexpr (E8) {
+      e8Frag(fa8, fa);
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) fenceR4(fa8[jj]);
+      wgFence();
+      mmaE8<0, 0>(accA, fa8[0], wolo, wohi); mmaE8<32>(accA, fa8[1], wolo, wohi); mmaE8<64>(accA, fa8[2], wolo, wohi); mmaE8<96>(accA, fa8[3], wolo, wohi);
+    } else {
     wgFence();
     mmaRS0<0>(accA, fa[0], wolo, wohi); mmaRS<32>(accA, fa[1], wolo, wohi); mmaRS<64>(accA, fa[2], wolo, wohi); mmaRS<96>(accA, fa[3], wolo, wohi);
     mmaRS<16384>(accA, fa[4], wolo, wohi); mmaRS<16384 + 32>(accA, fa[5], wolo, wohi); mmaRS<16384 + 64>(accA, fa[6], wolo, wohi); mmaRS<16384 + 96>(accA, fa[7], wolo, wohi);
+    }
     wgCommit();
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
 #pragma unroll
     for (int gi = 0; gi < 32; ++gi) {
       uint32_t h, t;
       if constexpr (BFG) {                                               // sigmoid(v + b) = 0.5 tanh(0.5 v + 0.5 b) + 0.5, bf16x2
-        asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(h) : "r"(g16[gi]), "r"(0x3F003F00u), "r"(sGb[4 * (gi >> 1) + q]));
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(h) : "r"(g16[gi]), "r"(E8 ? p.e8kg : 0x3F003F00u), "r"(sGb[4 * (gi >> 1) + q]));
         asm("tanh.approx.bf16x2 %0, %1;\n" : "=r"(t) : "r"(h));
         asm("fma.rn.bf16x2 %0, %1, %2, %2;\n" : "=r"(g16[gi]) : "r"(t), "r"(0x3F003F00u));
       } else {
@@ -1077,6 +1226,10 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     fenceF(accA);
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
+    if constexpr (E8) {
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) fenceR4(fa8[jj]);
+    }
     // 4) Residual into sP AND keep rounded bf16 pair_new directly in ax[KS][4] for LN_gin
     uint32_t ax[KS][4];
     float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
@@ -1091,8 +1244,15 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       uint32_t n0, n1, n2, n3;
       if constexpr (BFG) {                                               // x + bf16(acc + bo) g: one bf16x2 fma a pair
         const float2 o0 = *reinterpret_cast<const float2*>(sOb + 8 * nb0 + 2 * q), o1 = *reinterpret_cast<const float2*>(sOb + 8 * nb1 + 2 * q);
-        const uint32_t u0 = packB(accA[4 * nb0] + o0.x, accA[4 * nb0 + 1] + o0.y), u1 = packB(accA[4 * nb0 + 2] + o0.x, accA[4 * nb0 + 3] + o0.y);
-        const uint32_t u2 = packB(accA[4 * nb1] + o1.x, accA[4 * nb1 + 1] + o1.y), u3 = packB(accA[4 * nb1 + 2] + o1.x, accA[4 * nb1 + 3] + o1.y);
+        const float io = E8 ? p.e8io : 1.f;    // (E8: 2^-swo; the f16 form's own adds below, as they were)
+        uint32_t u0, u1, u2, u3;
+        if constexpr (E8) {
+          u0 = packB(fmaf(accA[4 * nb0], io, o0.x), fmaf(accA[4 * nb0 + 1], io, o0.y)); u1 = packB(fmaf(accA[4 * nb0 + 2], io, o0.x), fmaf(accA[4 * nb0 + 3], io, o0.y));
+          u2 = packB(fmaf(accA[4 * nb1], io, o1.x), fmaf(accA[4 * nb1 + 1], io, o1.y)); u3 = packB(fmaf(accA[4 * nb1 + 2], io, o1.x), fmaf(accA[4 * nb1 + 3], io, o1.y));
+        } else {
+          u0 = packB(accA[4 * nb0] + o0.x, accA[4 * nb0 + 1] + o0.y); u1 = packB(accA[4 * nb0 + 2] + o0.x, accA[4 * nb0 + 3] + o0.y);
+          u2 = packB(accA[4 * nb1] + o1.x, accA[4 * nb1 + 1] + o1.y); u3 = packB(accA[4 * nb1 + 2] + o1.x, accA[4 * nb1 + 3] + o1.y);
+        }
         asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(n0) : "r"(u0), "r"(g16[2 * nb0]), "r"(x0a));
         asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(n1) : "r"(u1), "r"(g16[2 * nb0 + 1]), "r"(x0b));
         asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(n2) : "r"(u2), "r"(g16[2 * nb1]), "r"(x1a));
@@ -1376,6 +1536,12 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     p.mo8E = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { (uint64_t)gin90::NQ * 2, (uint64_t)L, (uint64_t)L },
                         { (uint64_t)gin90::NQ * 2, (uint64_t)L * gin90::NQ * 2 }, { 128, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   }
+  bool e8 = lm >= 2 && FUSE_GIN.k8 && FUSE_GIN.q8 && e8On();
+  if (e8) {
+    const E8W eo = e8Weight(fo.w), eg = e8Weight(fg.w);
+    e8 = eo.w && eg.w;
+    if (e8) { p.mwo = e8Map(eo.w); p.mwg = e8Map(eg.w); p.e8io = eo.inv; p.e8kg = bf16x2Pow2(0.5f * eg.inv); }
+  }
   p.gc = gc; p.bc = lm >= 2 ? fo.bias : bc; p.gi = gi; p.bi = lm >= 2 ? fg.bias : bi; p.g_gin = FUSE_GIN.g_gin; p.b_gin = FUSE_GIN.b_gin;
   p.bias = FUSE_GIN.bias; p.L = L; p.Lp = Lp;
   p.bodyCols = useEdge ? (L / 64) : ((L + 63) / 64);
@@ -1398,7 +1564,12 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     if (!attr8) { smemAttrNamed((toutGin90K<true, true, 0>), (size_t)LayTG::SMEM, "tout90::toutGin90K8");
                   smemAttrNamed((toutGin90K<true, true, 1>), (size_t)LayTG::SMEM, "tout90::toutGin90K8");
                   smemAttrNamed((toutGin90K<true, true, 2>), (size_t)LayTG::SMEM, "tout90::toutGin90K8"); smemAttrNamed((toutGin90K<true, true, 3>), (size_t)LayTG::SMEM, "tout90::toutGin90K8"); attr8 = true; }
-    if (lm == 3) trunkPdlLaunch<1>(toutGin90K<true, true, 3>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+    static LF_TLS bool attrE8 = false;
+    if (e8 && !attrE8) { smemAttrNamed((toutGin90K<true, true, 2, true>), (size_t)LayTG::SMEM, "tout90::toutGin90K8");
+                         smemAttrNamed((toutGin90K<true, true, 3, true>), (size_t)LayTG::SMEM, "tout90::toutGin90K8"); attrE8 = true; }
+    if (e8 && lm == 3) trunkPdlLaunch<1>(toutGin90K<true, true, 3, true>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+    else if (e8) trunkPdlLaunch<1>(toutGin90K<true, true, 2, true>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+    else if (lm == 3) trunkPdlLaunch<1>(toutGin90K<true, true, 3>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
     else if (lm == 2) trunkPdlLaunch<1>(toutGin90K<true, true, 2>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
     else if (lm == 1) trunkPdlLaunch<1>(toutGin90K<true, true, 1>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
     else trunkPdlLaunch<1>(toutGin90K<true, true, 0>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
@@ -1906,11 +2077,15 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
 #endif
   Folded fo{ nullptr, nullptr }, fg{ nullptr, nullptr };
   if (fold) { fo = foldLn(Wout, gc, bc, ob); fg = foldLn(Wg, gi, bi, gb); }
+  E8W eo, eg;
+  bool e8 = fold && e8On();
+  if (e8) { eo = e8Weight(fo.w); eg = e8Weight(fg.w); e8 = eo.w && eg.w; }
   p.mwo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fold ? fo.w : ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fold ? fg.w : ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gc = gc; p.bc = bc; p.gi = gi; p.bi = bi; p.ob = fold ? fo.bias : ob; p.gb = fold ? fg.bias : gb; p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
+  if (e8) { p.mwo = e8Map(eo.w); p.mwg = e8Map(eg.w); p.e8io = eo.inv; p.e8kg = bf16x2Pow2(0.5f * eg.inv); }
   p.tailRows = 0;
   static const bool tailOn = !(getenv("AF3_TOUT_TAIL") && !atoi(getenv("AF3_TOUT_TAIL")));
   // (GH200 C109, same binary, 3 rounds x 3 warm folds, bytes 19/19 equal everywhere: 200 (w 8) trunk -1.0 ms 8b and 16b, total
@@ -1926,7 +2101,10 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((toutg90K<R, NST, false>), (size_t)LY::SMEM, "tout90::toutg90K"); smemAttrNamed((toutg90K<R, NST, true>), (size_t)LY::SMEM, "tout90::toutg90K"); attr = true; }
-  if (fold) trunkPdlLaunch<1>(toutg90K<R, NST, true>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
+  static LF_TLS bool attrE8 = false;
+  if (e8 && !attrE8) { smemAttrNamed((toutg90K<R, NST, true, true>), (size_t)LY::SMEM, "tout90::toutg90K"); attrE8 = true; }
+  if (e8) trunkPdlLaunch<1>(toutg90K<R, NST, true, true>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
+  else if (fold) trunkPdlLaunch<1>(toutg90K<R, NST, true>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
   else trunkPdlLaunch<1>(toutg90K<R, NST, false>, dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, p);
   return true;
 }

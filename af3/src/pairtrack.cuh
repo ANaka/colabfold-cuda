@@ -1360,9 +1360,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : 0;    // (the padded row stride: trianglePlaneSize)
           if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true, n, false, mC);
           else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true, n, false, mC);
+          tout90::E8_WANT = true;      // (E8, tout90.cuh: the 8-bit triangle's Wo / Wg in e4m3 under --approx)
           tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                            W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                            Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8);
+          tout90::E8_WANT = false;
           return;
         }
         half* t2 = scratch<half>("tri.t2whole", cs8 * C);
@@ -1741,6 +1743,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
 
 // ---------------------------------------------------------------- grid attention kernels
 #include "flash.cuh"
+namespace tout90 { inline bool e8RetryOff() { return fl90::PV_HACC_OFF; } }   // (E8, tout90.cuh)
 
 // act[r][j] = norm[j][r] for the column direction, 16 bytes a thread (C * elem a multiple of 16)
 __global__ void gatherTransposedK(const void* normV, void* actV, int n, int C, size_t r0, size_t R,
