@@ -1008,35 +1008,25 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
                       uint64_t aProp = 0) {
   constexpr int B = Dual ? 2 : 1;
   if (!PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
-  uint64_t aPol = 0;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
-#endif
   auto ldAct4 = [&](size_t off) -> float4 {
     if constexpr (ACT16) {
       const uint2* ptr = reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
       uint2 u;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-      asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;\n"
-                   : "=r"(u.x), "=r"(u.y) : "l"(ptr), "l"(aPol) : "memory");
-#else
-      u = *ptr;
-#endif
+      asm volatile("ld.global.v2.u32 {%0,%1}, [%2];\n" : "=r"(u.x), "=r"(u.y) : "l"(ptr) : "memory");
       return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
                          __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
     } else {
       const float* ptr = act + off;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
       float4 r;
-      asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;\n"
-                   : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr), "l"(aPol) : "memory");
+      asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr) : "memory");
       return r;
-#else
-      return *reinterpret_cast<const float4*>(ptr);
-#endif
     }
   };
   auto stAct4 = [&](size_t off, float4 r) {
+    uint64_t aPol = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
+#endif
     if constexpr (ACT16) {
       uint2 u;
       asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(r.y), "f"(r.x));
@@ -1199,35 +1189,25 @@ gatedAddAdaLnBundledK(float* __restrict__ act, const half* y, const half* gate, 
                       float e8 = 0.f, uint64_t aProp = 0) {
   constexpr int NGRP = K_TOK * 5;
   if (!PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
-  uint64_t aPol = 0;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
-#endif
   auto ldAct4 = [&](size_t off) -> float4 {
     if constexpr (ACT16) {
       const uint2* ptr = reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
       uint2 u;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-      asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;\n"
-                   : "=r"(u.x), "=r"(u.y) : "l"(ptr), "l"(aPol) : "memory");
-#else
-      u = *ptr;
-#endif
+      asm volatile("ld.global.v2.u32 {%0,%1}, [%2];\n" : "=r"(u.x), "=r"(u.y) : "l"(ptr) : "memory");
       return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
                          __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
     } else {
       const float* ptr = act + off;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
       float4 r;
-      asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;\n"
-                   : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr), "l"(aPol) : "memory");
+      asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr) : "memory");
       return r;
-#else
-      return *reinterpret_cast<const float4*>(ptr);
-#endif
     }
   };
   auto stAct4 = [&](size_t off, float4 r) {
+    uint64_t aPol = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
+#endif
     if constexpr (ACT16) {
       uint2 u;
       asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(r.y), "f"(r.x));
@@ -1339,33 +1319,23 @@ __global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : 4)
 gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period,
                   float e8 = 0.f, uint64_t aProp = 0) {
-  uint64_t aPol = 0;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
-#endif
   auto ldActBf = [&](size_t off) -> uint2 {
     const uint2* ptr = reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
     uint2 u;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;\n"
-                 : "=r"(u.x), "=r"(u.y) : "l"(ptr), "l"(aPol) : "memory");
-#else
-    u = *ptr;
-#endif
+    asm volatile("ld.global.v2.u32 {%0,%1}, [%2];\n" : "=r"(u.x), "=r"(u.y) : "l"(ptr) : "memory");
     return u;
   };
   auto ldActF4 = [&](size_t off) -> float4 {
     const float* ptr = act + off;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     float4 r;
-    asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;\n"
-                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr), "l"(aPol) : "memory");
+    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr) : "memory");
     return r;
-#else
-    return *reinterpret_cast<const float4*>(ptr);
-#endif
   };
   auto stAct4 = [&](size_t off, float4 r) {
+    uint64_t aPol = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
+#endif
     if constexpr (ACT16) {
       uint2 u;
       asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(r.y), "f"(r.x));
@@ -1493,33 +1463,23 @@ __global__ void __launch_bounds__(96)
 gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period, float e8, uint64_t aProp = 0) {
   constexpr int NS = 5;
-  uint64_t aPol = 0;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
-#endif
   auto ldActBf = [&](size_t off) -> uint2 {
     const uint2* ptr = reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
     uint2 u;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;\n"
-                 : "=r"(u.x), "=r"(u.y) : "l"(ptr), "l"(aPol) : "memory");
-#else
-    u = *ptr;
-#endif
+    asm volatile("ld.global.v2.u32 {%0,%1}, [%2];\n" : "=r"(u.x), "=r"(u.y) : "l"(ptr) : "memory");
     return u;
   };
   auto ldActF4 = [&](size_t off) -> float4 {
     const float* ptr = act + off;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     float4 r;
-    asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;\n"
-                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr), "l"(aPol) : "memory");
+    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr) : "memory");
     return r;
-#else
-    return *reinterpret_cast<const float4*>(ptr);
-#endif
   };
   auto stAct4 = [&](size_t off, float4 r) {
+    uint64_t aPol = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
+#endif
     if constexpr (ACT16) {
       uint2 u;
       asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(r.y), "f"(r.x));
