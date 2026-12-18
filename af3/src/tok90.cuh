@@ -2762,7 +2762,7 @@ struct Lay6Wg {
   static constexpr int QONLY = 6 * KV_B;                       // 36 KiB (36,864 B): 6 WGs x 6 KiB swizzled Q (reused as Ys)
   static constexpr int QGS = NST * STAGE;                      // 156 KiB (159,744 B)
   static constexpr int BARS = QGS + QONLY;                     // 192 KiB (196,608 B)
-  static constexpr int BYTES = BARS + (2 * NST + 2) * 8 + 1024; // 197,696 B <= 232,448 B
+  static constexpr int BYTES = BARS + (2 * NST + 3) * 8 + 1024; // 197,704 B <= 232,448 B
   static constexpr int THREADS = 6 * 128 + 128;                // 896 thr (24 prod + 6x80 cons)
 };
 static_assert(Lay6Wg::BYTES <= 232448, "tok90_6wgK shared memory");
@@ -2796,7 +2796,7 @@ FL90_DEVI void decodeCfg6(int loc, int c6, int rem, Cfg6& c, int& qBase) {
 }
 #endif
 
-template <bool E8, int LAST_W, bool PV_HACC = false, bool PIPE = false, bool APPROX = false>
+template <bool E8, int LAST_W, bool PV_HACC = false, bool PIPE = false, bool APPROX = false, bool GTMA = true>
 __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_constant__ SixWgParams p) {
   static_assert(!APPROX || PV_HACC, "tok90_6wgK APPROX requires PV_HACC");
 #if LF_FL90
@@ -2809,11 +2809,13 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
   uint64_t* empty = full + NST;
   uint64_t* qFull = empty + NST;
   uint64_t* qEmpty = qFull + 1;
+  uint64_t* gFull = qEmpty + 1;
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31, n = p.n;
   const int QT = (n + BQ - 1) / BQ, tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 24); }
     barInit(qFull, 1); barInit(qEmpty, 24);
+    if constexpr (GTMA) barInit(gFull, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
@@ -2834,6 +2836,9 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
         auto ldQ = [&](uint32_t dst, int qt, int s) __attribute__((always_inline)) {
           tma3(dst,        &p.mq32, qFull, h * D,      qt * BQ, s);
           tma3(dst + PL32, &p.mq,   qFull, h * D + 32, qt * BQ, s);
+        };
+        auto ldG = [&](uint32_t dst, int qt, int s) __attribute__((always_inline)) {
+          tma3(dst, &p.mg, gFull, 3 * Wd + h * D, qt * BQ, s);
         };
         if (c.is2x3) {
           const int q0 = qBase + c.q0, q1 = qBase + c.q1, q2 = qBase + c.q2;
@@ -2857,6 +2862,15 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
             ++u;
             if (++ps == NST) { ps = 0; pph ^= 1u; pStOff = 0u; }
             else pStOff += (uint32_t)L::STAGE;
+          }
+          if constexpr (GTMA) {
+            // ChatGPT #262: prefetch 6 gate tiles (36 KiB <= 52 KiB STAGE) into stage slot ps without advancing u/ps/pph/pStOff;
+            // overlaps t = tiles-2 and tiles-1; protected from item k+1's t=0 by qEmpty before next item.
+            barWait(empty + ps, pph ^ 1u);
+            const uint32_t gst = su(smem) + pStOff;
+            barExpect(gFull, 6 * KV_B);
+            ldG(gst + 0 * KV_B, q0, c.s0); ldG(gst + 1 * KV_B, q1, c.s0); ldG(gst + 2 * KV_B, q2, c.s0);
+            ldG(gst + 3 * KV_B, q0, c.s1); ldG(gst + 4 * KV_B, q1, c.s1); ldG(gst + 5 * KV_B, q2, c.s1);
           }
         } else {
           const int q0 = qBase + c.q0, q1 = qBase + c.q1;
@@ -2884,6 +2898,14 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
             ++u;
             if (++ps == NST) { ps = 0; pph ^= 1u; pStOff = 0u; }
             else pStOff += (uint32_t)L::STAGE;
+          }
+          if constexpr (GTMA) {
+            barWait(empty + ps, pph ^ 1u);
+            const uint32_t gst = su(smem) + pStOff;
+            barExpect(gFull, 6 * KV_B);
+            ldG(gst + 0 * KV_B, q0, c.s0); ldG(gst + 1 * KV_B, q1, c.s0);
+            ldG(gst + 2 * KV_B, q0, c.s1); ldG(gst + 3 * KV_B, q1, c.s1);
+            ldG(gst + 4 * KV_B, q0, c.s2); ldG(gst + 5 * KV_B, q1, c.s2);
           }
         }
       }
@@ -3106,16 +3128,23 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
     l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
     tokCheckApproxOvf<APPROX>(peaks, l0, l1, q0 + ql, q0 + ql + 8, n);
     const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
-    const size_t pitch = (size_t)4 * Wd;
-    const int i0 = q0 + ql, i1 = q0 + ql + 8;
-    const half* gRow0 = p.qkvg + ((size_t)row * n + (i0 < n ? i0 : n - 1)) * pitch + 3 * Wd + h * D;
-    const half* gRow1 = p.qkvg + ((size_t)row * n + (i1 < n ? i1 : n - 1)) * pitch + 3 * Wd + h * D;
+    const half* Gs = nullptr;
+    const half *gRow0 = nullptr, *gRow1 = nullptr;
+    if constexpr (GTMA) {
+      barWait(gFull, k & 1);
+      Gs = reinterpret_cast<const half*>(smem + cStOff + (uint32_t)wg * KV_B);
+    } else {
+      const size_t pitch = (size_t)4 * Wd;
+      const int i0 = q0 + ql, i1 = q0 + ql + 8;
+      gRow0 = p.qkvg + ((size_t)row * n + (i0 < n ? i0 : n - 1)) * pitch + 3 * Wd + h * D;
+      gRow1 = p.qkvg + ((size_t)row * n + (i1 < n ? i1 : n - 1)) * pitch + 3 * Wd + h * D;
+    }
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
-      const float2 a = __half22float2(__ldg(reinterpret_cast<const half2*>(gRow0 + e)));
-      const float2 b = __half22float2(__ldg(reinterpret_cast<const half2*>(gRow1 + e)));
+      const float2 a = __half22float2(GTMA ? *reinterpret_cast<const half2*>(Gs + ql * D + e) : __ldg(reinterpret_cast<const half2*>(gRow0 + e)));
+      const float2 b = __half22float2(GTMA ? *reinterpret_cast<const half2*>(Gs + (ql + 8) * D + e) : __ldg(reinterpret_cast<const half2*>(gRow1 + e)));
       float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
       auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
       if constexpr (E8) {
@@ -3201,7 +3230,7 @@ struct Lay7Wg {
 };
 static_assert(Lay7Wg::BYTES <= 232448, "tok90_7wg600K shared memory");
 
-template <bool E8, int LAST_W, bool PV_HACC = false, bool APPROX = false>
+template <bool E8, int LAST_W, bool PV_HACC = false, bool APPROX = false, bool GTMA = true>
 __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid_constant__ R2TailParams p) {
   static_assert(!APPROX || PV_HACC, "tok90_7wg600K APPROX requires PV_HACC");
 #if LF_FL90
@@ -3404,9 +3433,23 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     if (++cs == NST) { cs = 0; cph ^= 1u; cStOff = 0u; cSD = 0u; } else { cStOff += STAGE_B; cSD += STAGE_D; }
   };
   doStep(0, std::integral_constant<int, BK>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
+  if constexpr (GTMA) {
 #pragma unroll 1
-  for (int t = 1; t < tiles - 1; ++t)
-    doStep(t, std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+    for (int t = 1; t < tiles - 2; ++t)
+      doStep(t, std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+    // ChatGPT #262: peel t=8; stage 1 finished t=7 (empty[1] phase 0) and is unused by t=8 (stage 2) and t=9 (stage 0).
+    // Every active WG leader prefetches its own 6 KiB gate tile (7*6=42 KiB <= 56 KiB STAGE) into stage 1 via full[1] phase 1.
+    if (wgLead) {
+      barWait(empty + 1, 0);
+      barExpect(full + 1, KV_B);
+      tma3(su(smem) + L::STAGE + (uint32_t)wg * KV_B, &p.mg, full + 1, 3 * Wd + h * D, rl.qt * BQ, rl.row);
+    }
+    doStep(tiles - 2, std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+  } else {
+#pragma unroll 1
+    for (int t = 1; t < tiles - 1; ++t)
+      doStep(t, std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+  }
   doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
 
   acc.checkOvf();
@@ -3415,16 +3458,23 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   const int q0 = rl.qt * BQ, i0 = q0 + ql, i1 = q0 + ql + 8;
   tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n);
   const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
-  const size_t pitch = (size_t)4 * Wd;
-  const half* gRow0 = p.qkvg + ((size_t)rl.row * n + (i0 < n ? i0 : n - 1)) * pitch + 3 * Wd + h * D;
-  const half* gRow1 = p.qkvg + ((size_t)rl.row * n + (i1 < n ? i1 : n - 1)) * pitch + 3 * Wd + h * D;
+  const half* Gs = nullptr;
+  const half *gRow0 = nullptr, *gRow1 = nullptr;
+  if constexpr (GTMA) {
+    barWait(full + 1, 1);
+    Gs = reinterpret_cast<const half*>(smem + L::STAGE + (uint32_t)wg * KV_B);
+  } else {
+    const size_t pitch = (size_t)4 * Wd;
+    gRow0 = p.qkvg + ((size_t)rl.row * n + (i0 < n ? i0 : n - 1)) * pitch + 3 * Wd + h * D;
+    gRow1 = p.qkvg + ((size_t)rl.row * n + (i1 < n ? i1 : n - 1)) * pitch + 3 * Wd + h * D;
+  }
   half* Ys = qp32 + (size_t)warp * 16 * D;
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
 #pragma unroll
   for (int et = 0; et < 6; ++et) {
     const int e = et * 8 + tig * 2;
-    const float2 a = __half22float2(__ldg(reinterpret_cast<const half2*>(gRow0 + e)));
-    const float2 b = __half22float2(__ldg(reinterpret_cast<const half2*>(gRow1 + e)));
+    const float2 a = __half22float2(GTMA ? *reinterpret_cast<const half2*>(Gs + ql * D + e) : __ldg(reinterpret_cast<const half2*>(gRow0 + e)));
+    const float2 b = __half22float2(GTMA ? *reinterpret_cast<const half2*>(Gs + (ql + 8) * D + e) : __ldg(reinterpret_cast<const half2*>(gRow1 + e)));
     float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
     auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
     if constexpr (E8) {
@@ -3505,7 +3555,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haccTag)::value, AP = decltype(apxTag)::value;
       auto go7 = [&](auto lwTag) {
         constexpr int LW = decltype(lwTag)::value;
-        auto kernel = tok90_7wg600K<E8, LW, HA, AP>;
+        auto kernel = tok90_7wg600K<E8, LW, HA, AP, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay7Wg::BYTES)); ready = true; }
         pdlLaunch(kernel, dim3(128u), dim3(Lay7Wg::THREADS), (size_t)Lay7Wg::BYTES, p7);
@@ -3557,7 +3607,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haccTag)::value, AP = decltype(apxTag)::value;
         auto go6 = [&](auto lwTag) {
           constexpr int LW = decltype(lwTag)::value;
-          auto kernel = tok90_6wgK<E8, LW, HA, HA, AP>;
+          auto kernel = tok90_6wgK<E8, LW, HA, HA, AP, true>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay6Wg::BYTES)); ready = true; }
           pdlLaunch(kernel, dim3(grid6), dim3(Lay6Wg::THREADS), (size_t)Lay6Wg::BYTES, p6);

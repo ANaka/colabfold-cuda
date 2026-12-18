@@ -40,6 +40,17 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 // element, a fence and a barrier an item; 716-767 clocks of a 30,000-60,000 clock item at 600-1,400 tokens) and no q2() in the
 // short kernel. The producer rounds q to f16 FIRST and then scales and rounds again, which is exactly what flash90 did: the bytes
 // are the same (GH200, C112 + QH, 45 of 45 folds at 200-1,400 tokens, plain and --approx). AF3_QH=0: flash90 scales, as before.
+// KV-first (ASTRA's idea; Fable's form): when a block's producer has issued an item's last stage it issues the NEXT item's first
+// stage into its ordinary slot before it waits for the query slot, so the consumers' first softmax step of an item does not wait
+// for a load that could not start. Same loads, same slots, same order: byte-identical (GH200 #1 and #2, every process).
+// In the 4x3 / 4x4 stream kernels only (16-bit and 8-bit); 4x2, D16 and the short forms are untouched.
+// Warm folds, 0 -> 1 stage: 8-bit plain 800 / 1000 / 1400 -0.2 / -0.36 / -0.26% of the fold (GH200 #1), 1400 -0.42% of the trunk
+// (GH200 #2); 8-bit --approx -0.15..-0.33%; 16-bit plain -0.14% (#1) / -0.86% (#2) at 1000; 16-bit --approx 0 (+0.07% at 1400 on #1).
+// So: one stage by default except 16-bit --approx. AF3_KVF=<stages> overrides everywhere (0 = off).
+inline int kvFirst(bool k8, bool approx) {
+  static const int env = getenv("AF3_KVF") ? atoi(getenv("AF3_KVF")) : -1;
+  return env >= 0 ? env : ((k8 || !approx) ? 1 : 0);
+}
 inline bool qhOn() { static const bool on = !(getenv("AF3_QH") && !atoi(getenv("AF3_QH"))); return on; }
 struct GateOut {
   bool want = false, in = false, att = false, out = false;
@@ -224,6 +235,8 @@ struct Params {
   // (ChatGPT #225c/e / Gemini #225d: byte-exact round-major tail balancing for mixed-size 4x3/4x4 items; tailP=INT_MAX disables)
   int tailP = 0x7fffffff;
   int tailE = 0, tailHA = 0, tailHB = 0, tailTotS = 0;
+  int kvf = 0;               // (KV-first: the next item's first kvf stages are issued before the wait for the query slot; AF3_KVF.
+                             //  Last field: every older field keeps its offset)
 };
 
 inline void fillTailBal(Params& p, int sms, int w, int qtp, int nFull) {
@@ -3025,7 +3038,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if ((tid & 127) == 0) {
-      uint32_t u = 0;
+      uint32_t u = 0; int kvPre = 0;
       int q0, row0, h; bool isPair;
       const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
@@ -3036,7 +3049,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         if (!isPair) tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
         const uint32_t stgBytes = isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
 #pragma unroll 1
-        for (int t = 0; t < tiles; ++t, ++u) {
+        for (int t = kvPre; t < tiles; ++t, ++u) {
           const int s = (int)(u % NST);
           if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
           const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -3048,6 +3061,28 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
                        "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
                        :: "r"(st + 3 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
                           "r"(h * D), "r"(t * BK), "r"(1), "r"(row0) : "memory");
+        }
+        kvPre = 0;
+        {   // KV-first: the next item's first stages, into their ordinary slots, before the wait for the query slot
+          int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
+          if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+            const uint32_t stgBytesN = pairN ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
+            const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+#pragma unroll 1
+            for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
+              const int s = (int)(u % NST);
+              if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+              const uint32_t st = su(smem) + (uint32_t)s * STG;
+              barExpect(full + s, stgBytesN);
+              tma3(st,          &p.mb, full + s, pre * BK, q0n,      hn);
+              tma3(st + BIAS_B, &p.mb, full + s, pre * BK, q0n + BQ, hn);
+              if (!pairN) tma3(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
+              asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                           "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
+                           :: "r"(st + 3 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
+                              "r"(hn * D), "r"(pre * BK), "r"(1), "r"(row0n) : "memory");
+            }
+          }
         }
       }
     }
@@ -3391,7 +3426,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if ((tid & 127) == 0) {
-      uint32_t u = 0;
+      uint32_t u = 0; int kvPre = 0;
       int q0, row0, h; bool isPair;
       const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
@@ -3403,7 +3438,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
         const uint32_t stgBytes = isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
 #pragma unroll 1
-        for (int t = 0; t < tiles; ++t, ++u) {
+        for (int t = (LAST != 64 ? kvPre : 0); t < tiles; ++t, ++u) {
           const int s = (int)(u % NST);
           if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
           const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -3416,6 +3451,31 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                        "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
                        :: "r"(st + 4 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
                           "r"(h * D), "r"(t * BK), "r"(1), "r"(row0) : "memory");
+        }
+        if constexpr (LAST != 64) {
+          // (ChatGPT/Gemini C118 audit: LAST==64 in 16b 4x4 spills 8/16B stack in prologue/producer, costing +7 ms plain / +29 ms --approx at 1400;
+          //  excluding LAST==64 restores STACK:0 byte-identical SASS to C117 while keeping -14.1 ms at 1000 16p LAST==48.)
+          kvPre = 0;
+          int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
+          if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+            const uint32_t stgBytesN = pairN ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
+            const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+#pragma unroll 1
+            for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
+              const int s = (int)(u % NST);
+              if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+              const uint32_t st = su(smem) + (uint32_t)s * STG;
+              barExpect(full + s, stgBytesN);
+              tma3(st,          &p.mb, full + s, pre * BK, q0n,      hn);
+              tma3(st + BIAS_B, &p.mb, full + s, pre * BK, q0n + BQ, hn);
+              tma3(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
+              if (!pairN) tma3(st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn);
+              asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                           "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
+                           :: "r"(st + 4 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
+                              "r"(hn * D), "r"(pre * BK), "r"(1), "r"(row0n) : "memory");
+            }
+          }
         }
       }
     }
@@ -4238,7 +4298,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if ((tid & 127) == 0) {
-      uint32_t u = 0;
+      uint32_t u = 0; int kvPre = 0;
       int q0, row0, h; bool isPair;
       const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
@@ -4249,7 +4309,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
         if (!isPair) tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
         const uint32_t stgBytes = isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
 #pragma unroll 1
-        for (int t = 0; t < tiles; ++t, ++u) {
+        for (int t = kvPre; t < tiles; ++t, ++u) {
           const int s = (int)(u & 3u);
           if (u >= NST) barWait(empty + s, ((u >> 2) - 1u) & 1u);
           const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -4259,6 +4319,26 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
           if (!isPair) tma3(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
           tma3(st + 3 * BIAS_B,       &p.mk8, full + s, 2 * Wd + h*D, t * BK,      row0);
           tma3(st + 3 * BIAS_B+K_BLK, &p.mq,  full + s, 2 * Wd + h*D, t * BK,      row0);
+        }
+        kvPre = 0;
+        {   // KV-first: the next item's first stages, into their ordinary slots, before the wait for the query slot
+          int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
+          if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+            const uint32_t stgBytesN = pairN ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
+            const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+#pragma unroll 1
+            for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
+              const int s = (int)(u & 3u);
+              if (u >= NST) barWait(empty + s, ((u >> 2) - 1u) & 1u);
+              const uint32_t st = su(smem) + (uint32_t)s * STG;
+              barExpect(full + s, stgBytesN);
+              tma3(st,                    &p.mb,  full + s, pre * BK,       q0n,          hn);
+              tma3(st + BIAS_B,           &p.mb,  full + s, pre * BK,       q0n + BQ,     hn);
+              if (!pairN) tma3(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
+              tma3(st + 3 * BIAS_B,       &p.mk8, full + s, 2 * Wd + hn*D, pre * BK,      row0n);
+              tma3(st + 3 * BIAS_B+K_BLK, &p.mq,  full + s, 2 * Wd + hn*D, pre * BK,      row0n);
+            }
+          }
         }
       }
     }
@@ -4573,7 +4653,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if ((tid & 127) == 0) {
-      uint32_t u = 0;
+      uint32_t u = 0; int kvPre = 0;
       int q0, row0, h; bool isPair;
       const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
@@ -4585,7 +4665,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
         const uint32_t stgBytes = isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
 #pragma unroll 1
-        for (int t = 0; t < tiles; ++t, ++u) {
+        for (int t = kvPre; t < tiles; ++t, ++u) {
           const int s = (int)(u % NST);
           if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
           const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -4596,6 +4676,27 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           if (!isPair) tma3(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
           tma3(st + 4 * BIAS_B,       &p.mk8, full + s, 2 * Wd + h*D, t * BK,      row0);
           tma3(st + 4 * BIAS_B+K_BLK, &p.mq,  full + s, 2 * Wd + h*D, t * BK,      row0);
+        }
+        kvPre = 0;
+        {   // KV-first: the next item's first stages, into their ordinary slots, before the wait for the query slot
+          int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
+          if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+            const uint32_t stgBytesN = pairN ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
+            const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+#pragma unroll 1
+            for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
+              const int s = (int)(u % NST);
+              if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+              const uint32_t st = su(smem) + (uint32_t)s * STG;
+              barExpect(full + s, stgBytesN);
+              tma3(st,                    &p.mb,  full + s, pre * BK,       q0n,          hn);
+              tma3(st + BIAS_B,           &p.mb,  full + s, pre * BK,       q0n + BQ,     hn);
+              tma3(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
+              if (!pairN) tma3(st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn);
+              tma3(st + 4 * BIAS_B,       &p.mk8, full + s, 2 * Wd + hn*D, pre * BK,      row0n);
+              tma3(st + 4 * BIAS_B+K_BLK, &p.mq,  full + s, 2 * Wd + hn*D, pre * BK,      row0n);
+            }
+          }
         }
       }
     }
@@ -5440,6 +5541,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             p.outSc = pl16.outScale();
             p.use195 = pl16.use195;
             p.use246 = pl16.use246;
+            p.kvf = kvFirst(false, pl16.mode == 3);
             vsg.ok = true;
             // (claude, ChatGPT #154: 4 rows x 4 query tiles, quads then triples, NST=2 - auto for 961..1400 when qt1 % 4 != 1;
             // SXM 16b ABAB byte-exact: 1000 -38.4 ms (-0.67%), 1200 -56.1 ms (-0.66%), 1400 -3.3 ms (trunk -11.1 ms);
@@ -5569,6 +5671,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.outSc = pl8.outScale();
               p.use195 = pl8.use195;
               p.use246 = pl8.use246;
+              p.kvf = kvFirst(true, pl8.mode == 3);
               vsg.ok = true;
               static const int fl4x4Env8 = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
               const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1)))) &&
