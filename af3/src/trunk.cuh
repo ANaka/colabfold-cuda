@@ -1727,7 +1727,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     // row-major P (bi*O x n*O) = L_blk^T R where L_blk is [S][bi*O] with row stride n*O.
     // col-major: P^T (n*O x bi*O) = R^T(op N on R as (n*O x S), ld n*O) * L_blk (op T)
     if (opm8) {
-      fp8GemmTN(n * O, bi * O, Sp8, down * (1.f / 16.f), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F);
+      fp8GemmTN(n * O, bi * O, Sp8, down * (1.f / 16.f), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F, 0.f, 2);
     } else {
       CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
                       L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));

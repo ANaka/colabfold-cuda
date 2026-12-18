@@ -178,6 +178,9 @@ inline bool allowApprox() { return APPROX_MODE > 0; }
 inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
 inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
 }
+namespace fl90 {
+inline LF_TLS bool PV_HACC_OFF = false;
+}
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap
 // here - 0.9 ms at 1 GB, 37 at 2, 145 at 4 - while the pool hands the same pages to the next stage's buffers, of

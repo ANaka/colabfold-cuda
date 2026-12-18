@@ -87,12 +87,38 @@ inline bool diffLtOn() {
   return on;
 }
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
-                      long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f) {
+                      long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f, int opKind = 0) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
-  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int>, Plan> plans;
+  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, int, int>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct);
+  static const int tile8Env = getenv("AF3_TC8_LT_TILE") ? atoi(getenv("AF3_TC8_LT_TILE")) : -1;
+  static const bool tc8FaEnv = !(getenv("AF3_TC8_FA") && !atoi(getenv("AF3_TC8_FA")));
+  static const bool opm8FaEnv = !(getenv("AF3_OPM8_FA") && !atoi(getenv("AF3_OPM8_FA")));
+  static const bool tc8T1408Env = !(getenv("AF3_TC8_T1408") && !atoi(getenv("AF3_TC8_T1408")));
+  static const bool opm8T20Env = !(getenv("AF3_OPM8_T20") && !atoi(getenv("AF3_OPM8_T20")));
+  const bool contr8 = batch == 128 && m == n && n == k && lda >= m && ldb == lda && ldc == lda && sA == (long long)lda * lda &&
+                      sB == sA && sC == sA && (ct == CUDA_R_16BF || ct == CUDA_R_8F_E4M3);
+  const bool isTc8 = (opKind == 1) && contr8;
+  const bool isOpm8 = (opKind == 2) && batch == 1 && ct == CUDA_R_16F;
+  const bool tc8FaShape = isTc8 && ct == CUDA_R_16BF && (m >= 608 && (m < 768 || m >= 960));
+  const bool approxOk = lfmath::allowApprox() && !fl90::PV_HACC_OFF;
+  const int fast = (tc8FaShape && tc8FaEnv && approxOk) ? 1
+                 : (isOpm8 && opm8FaEnv && approxOk) ? 1 : 0;
+  int wantTile = 0;
+  if (diffLtOn() && batch == 1 && ct == CUDA_R_16F && m == 768 && n > 1536 && (k == 768 || k == 1536)) {
+    wantTile = (k == 768 ? 456 : 20);
+  } else if (isTc8 || contr8) {
+    if (tile8Env >= 0) wantTile = tile8Env;
+    else if (fast) {
+      wantTile = (m == 608) ? 30 : (m == 1024) ? 20 : (m == 1200) ? 244 : (m == 1408) ? 201 : 0;
+    } else if (m == 1200) wantTile = 29;
+    else if (tc8T1408Env && m == 1408 && ct == CUDA_R_16BF) wantTile = 184;
+  } else if (isOpm8) {
+    if (fast) wantTile = 201;
+    else if (opm8T20Env) wantTile = 20;
+  }
+  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct, fast, wantTile);
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan pl{};
@@ -100,6 +126,10 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    if (fast) {
+      int8_t fa = 1;
+      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fa, sizeof(fa)));
+    }
     const bool fp8Out = (ct == CUDA_R_8F_E4M3 || ct == CUDA_R_8F_E5M2);
     if (fp8Out) {
       static LF_TLS float* dScale1 = nullptr;
@@ -121,17 +151,6 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     pl.ld = fp8Out ? layout(ct, m, n, ldc, sC) : pl.lc;
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
-    // (claude) ...and the 8-bit triangle contraction at np 1200 (bench7's 1200 tokens): tile 29 rather than the heuristic's
-    // first (342). GH200 8b, 3 alternating rounds: trunk -138 ms, total -142 ms, the same bytes. The other bench widths
-    // (608, 800, 1024, 1408) keep the first, which was the fastest of 8 there. AF3_TC8_LT_TILE=0: the first, as before
-    static const int tile8Env = getenv("AF3_TC8_LT_TILE") ? atoi(getenv("AF3_TC8_LT_TILE")) : -1;
-    // (only the measured call: AF3's full-plane contraction - 128 channels, square planes np apart, nothing sharded or wide)
-    // (rows np apart with np >= m: trianglePlaneSize's aligned planes, the same contraction)
-    const bool contr8 = batch == 128 && m == n && n == k && lda >= m && ldb == lda && ldc == lda && sA == (long long)lda * lda &&
-                        sB == sA && sC == sA && ct == CUDA_R_16BF;
-    const int wantTile = (diffLtOn() && batch == 1 && ct == CUDA_R_16F && m == 768 && n > 1536 && (k == 768 || k == 1536))
-                             ? (k == 768 ? 456 : 20)
-                             : contr8 ? (tile8Env >= 0 ? tile8Env : m == 1200 ? 29 : 0) : 0;
     for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {      // (no workspace where one suffices: a CUDA graph captures it as it is)
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
       if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
@@ -141,8 +160,8 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
             if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > ws) continue;
             int tile = 0; size_t sz = 0;
             if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS && tile == wantTile) {
-              uint32_t splitk = 1;      // (a split-K candidate is passed over for the contraction's preference)
-              if (contr8 && (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS || splitk > 1)) continue;
+              uint32_t splitk = 1;      // (a split-K candidate is passed over for the contraction/OPM preference)
+              if ((contr8 || isOpm8) && (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS || splitk > 1)) continue;
               pick = i; break;
             }
           }
@@ -288,14 +307,14 @@ inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, 
     return;
   }
   if (m > 0) {     // (an m x m x m contraction on planes whose rows are np apart)
-    fp8GemmTN(m, m, m, alpha, b, np, (long long)cs, a, np, (long long)cs, p, np, (long long)cs, C);
+    fp8GemmTN(m, m, m, alpha, b, np, (long long)cs, a, np, (long long)cs, p, np, (long long)cs, C, CUDA_R_16BF, 0.f, 1);
     return;
   }
   if (tc8::contract(np, cs, C, alpha, a, b, p, L)) return;  // (opus: Hopper, np <= 288 - tc8_90.cuh)
-  fp8GemmTN(np, np, np, alpha, b, np, (long long)cs, a, np, (long long)cs, p, np, (long long)cs, C);
+  fp8GemmTN(np, np, np, alpha, b, np, (long long)cs, a, np, (long long)cs, p, np, (long long)cs, C, CUDA_R_16BF, 0.f, 1);
 }
 inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
-  fp8GemmTN(np, np, np, alpha, b, ld, (long long)cs, a, ld, (long long)cs, p, ld, (long long)cs, C, CUDA_R_8F_E4M3);
+  fp8GemmTN(np, np, np, alpha, b, ld, (long long)cs, a, ld, (long long)cs, p, ld, (long long)cs, C, CUDA_R_8F_E4M3, 0.f, 1);
 }
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const __nv_bfloat16* a,
                             const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
