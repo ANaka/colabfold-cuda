@@ -30,7 +30,12 @@ struct LayGG {
   static constexpr int BAR_O = WB_O + 1024;                  // 230,400: wBar + pFull[2] + xFull[2] = 40 B
   static constexpr int AF_O = BAR_O + 64;                    // 230,464: sGmG + sBtG + sGmQ = 3 * 512 = 1,536 B
   static constexpr int SMEM = AF_O + 3 * 512;                // 232,000 <= 232,448
-  static_assert(SMEM <= 232448, "goutgGin90K shared memory");
+  // #304 K136 (FOLD=true only, no sWb/sGm): Q=(0,16384), K=(32768,50176), B=(49152,66560), V=(67584,83968)
+  static constexpr int K136_P_O = WQKV_O + 100352;           // 165,888 (162 * 1024)
+  static constexpr int K136_XY_O = K136_P_O + RW * HTILE;    // 198,656 (194 * 1024)
+  static constexpr int K136_BAR_O = K136_XY_O + RW * HTILE;  // 231,424
+  static constexpr int K136_SMEM = K136_BAR_O + 64;          // 231,488 <= 232,448
+  static_assert(SMEM <= 232448 && K136_SMEM <= 232448, "goutgGin90K shared memory");
 };
 
 struct ParamsGG {
@@ -74,9 +79,58 @@ TR90_DEVI void chainRS128(float (&acc)[64], const uint32_t (&af)[8][4], uint64_t
   tr90::mmaRS<16384>(acc, af[4], lo, hi);      tr90::mmaRS<16384 + 32>(acc, af[5], lo, hi);
   tr90::mmaRS<16384 + 64>(acc, af[6], lo, hi); tr90::mmaRS<16384 + 96>(acc, af[7], lo, hi);
 }
+template <int OFF>
+TR90_DEVI void mmaRS136_0(float (&d)[64], float (&ab)[4], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %72, %74;\nmov.b64 ds, {l, %73};\n"
+    "wgmma.mma_async.sync.aligned.m64n136k16.f32.f16.f16 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,"
+    "%64,%65,%66,%67}, {%68,%69,%70,%71}, ds, 0, 1, 1, 0;\n}\n"
+    : "=f"(d[0]),"=f"(d[1]),"=f"(d[2]),"=f"(d[3]),"=f"(d[4]),"=f"(d[5]),"=f"(d[6]),"=f"(d[7]),
+      "=f"(d[8]),"=f"(d[9]),"=f"(d[10]),"=f"(d[11]),"=f"(d[12]),"=f"(d[13]),"=f"(d[14]),"=f"(d[15]),
+      "=f"(d[16]),"=f"(d[17]),"=f"(d[18]),"=f"(d[19]),"=f"(d[20]),"=f"(d[21]),"=f"(d[22]),"=f"(d[23]),
+      "=f"(d[24]),"=f"(d[25]),"=f"(d[26]),"=f"(d[27]),"=f"(d[28]),"=f"(d[29]),"=f"(d[30]),"=f"(d[31]),
+      "=f"(d[32]),"=f"(d[33]),"=f"(d[34]),"=f"(d[35]),"=f"(d[36]),"=f"(d[37]),"=f"(d[38]),"=f"(d[39]),
+      "=f"(d[40]),"=f"(d[41]),"=f"(d[42]),"=f"(d[43]),"=f"(d[44]),"=f"(d[45]),"=f"(d[46]),"=f"(d[47]),
+      "=f"(d[48]),"=f"(d[49]),"=f"(d[50]),"=f"(d[51]),"=f"(d[52]),"=f"(d[53]),"=f"(d[54]),"=f"(d[55]),
+      "=f"(d[56]),"=f"(d[57]),"=f"(d[58]),"=f"(d[59]),"=f"(d[60]),"=f"(d[61]),"=f"(d[62]),"=f"(d[63]),
+      "=f"(ab[0]),"=f"(ab[1]),"=f"(ab[2]),"=f"(ab[3])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
+template <int OFF>
+TR90_DEVI void mmaRS136(float (&d)[64], float (&ab)[4], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %72, %74;\nmov.b64 ds, {l, %73};\n"
+    "wgmma.mma_async.sync.aligned.m64n136k16.f32.f16.f16 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,"
+    "%64,%65,%66,%67}, {%68,%69,%70,%71}, ds, 1, 1, 1, 0;\n}\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),
+      "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),
+      "+f"(ab[0]),"+f"(ab[1]),"+f"(ab[2]),"+f"(ab[3])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
+TR90_DEVI void chainRS136(float (&acc)[64], float (&ab)[4], const uint32_t (&af)[8][4], uint64_t dw) {
+  const uint32_t lo = (uint32_t)dw, hi = (uint32_t)(dw >> 32);
+  mmaRS136_0<0>(acc, ab, af[0], lo, hi);        mmaRS136<32>(acc, ab, af[1], lo, hi);
+  mmaRS136<64>(acc, ab, af[2], lo, hi);         mmaRS136<96>(acc, ab, af[3], lo, hi);
+  mmaRS136<17408>(acc, ab, af[4], lo, hi);      mmaRS136<17408 + 32>(acc, ab, af[5], lo, hi);
+  mmaRS136<17408 + 64>(acc, ab, af[6], lo, hi); mmaRS136<17408 + 96>(acc, ab, af[7], lo, hi);
+}
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool GO_E8 = false>
+template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool GO_E8 = false, bool K136 = false>
 __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
@@ -86,17 +140,17 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
   uint8_t* sWout = smem + L::WOUT_O;
   uint8_t* sWg   = smem + L::WG_O;
   uint8_t* sWqkv = smem + L::WQKV_O;
-  uint8_t* sPAll = smem + L::P_O;
-  uint8_t* sXYAll = smem + L::XY_O;
+  uint8_t* sPAll = smem + (K136 ? L::K136_P_O : L::P_O);
+  uint8_t* sXYAll = smem + (K136 ? L::K136_XY_O : L::XY_O);
   half*    sWb   = reinterpret_cast<half*>(smem + L::WB_O);
   float*   sGmG  = reinterpret_cast<float*>(smem + L::AF_O);
   float*   sBtG  = sGmG + 128;
   float*   sGmQ  = sBtG + 128;
-  uint64_t* bars = reinterpret_cast<uint64_t*>(smem + L::BAR_O);
+  uint64_t* bars = reinterpret_cast<uint64_t*>(smem + (K136 ? L::K136_BAR_O : L::BAR_O));
   uint64_t* wBar = bars;
   uint64_t* pFull = bars + 1;
   uint64_t* xFull = bars + 1 + L::RW;
-  int* sTile = reinterpret_cast<int*>(smem + L::BAR_O + 40);
+  int* sTile = reinterpret_cast<int*>(smem + (K136 ? L::K136_BAR_O : L::BAR_O) + 40);
 
   const int tid = threadIdx.x, cw = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   const bool issuer = (wiw == 0 && lane == 0);
@@ -114,23 +168,45 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       tma3(su(sWout), &p.mw, wBar, 0, 0);         tma3(su(sWout) + 16384, &p.mw, wBar, 64, 0);
       tma3(su(sWg),   &p.mwg, wBar, 0, FOLD ? 0 : 384); tma3(su(sWg) + 16384, &p.mwg, wBar, 64, FOLD ? 0 : 384);
     }
+    if constexpr (K136) {
+      tma3(su(sWqkv),          &p.mwqkv, wBar,  0,   0);
+      tma3(su(sWqkv) + 16384u, &p.mwqkv, wBar, 64,   0);
+      tma3(su(sWqkv) + 32768u, &p.mwqkv, wBar,  0, 128);
+      tma3(su(sWqkv) + 50176u, &p.mwqkv, wBar, 64, 128);
+      tma3(su(sWqkv) + 67584u, &p.mwqkv, wBar,  0, 256);
+      tma3(su(sWqkv) + 83968u, &p.mwqkv, wBar, 64, 256);
+    } else {
 #pragma unroll
-    for (int b = 0; b < 3; ++b) {
-      tma3(su(sWqkv) + b * 32768,         &p.mwqkv, wBar,  0, 128 * b);
-      tma3(su(sWqkv) + b * 32768 + 16384, &p.mwqkv, wBar, 64, 128 * b);
+      for (int b = 0; b < 3; ++b) {
+        tma3(su(sWqkv) + b * 32768,         &p.mwqkv, wBar,  0, 128 * b);
+        tma3(su(sWqkv) + b * 32768 + 16384, &p.mwqkv, wBar, 64, 128 * b);
+      }
     }
   }
   if (tid < 64) {
-#if !defined(AF3_GG_FAST) || AF3_GG_FAST
-    if constexpr (SM) {
-      const uint32_t* src = reinterpret_cast<const uint32_t*>(p.wbKm) + tid;
-      reinterpret_cast<uint4*>(sWb)[tid] = make_uint4(src[0], src[64], src[128], src[192]);
+    if constexpr (K136) {
+      // ChatGPT #304: write each bias head h twice at rows r=2h, 2h+1 under 128B swizzle into B[kc] behind K[kc]
+      const uint4 val = __ldg(reinterpret_cast<const uint4*>(p.wbKm) + tid);
+      const int h = tid >> 4, kc = (tid >> 3) & 1, v = tid & 7;
+      uint8_t* bDst = sWqkv + (kc ? 66560u : 49152u);
+      const int r0 = 2 * h, r1 = r0 + 1;
+      *reinterpret_cast<uint4*>(bDst + (uint32_t)r0 * 128u + (uint32_t)((v ^ r0) << 4)) = val;
+      *reinterpret_cast<uint4*>(bDst + (uint32_t)r1 * 128u + (uint32_t)((v ^ r1) << 4)) = val;
     } else {
-      reinterpret_cast<uint4*>(sWb)[tid] = __ldg(reinterpret_cast<const uint4*>(p.wbKm) + tid);
-    }
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+      if constexpr (SM) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(p.wbKm) + tid;
+        reinterpret_cast<uint4*>(sWb)[tid] = make_uint4(src[0], src[64], src[128], src[192]);
+      } else {
+        reinterpret_cast<uint4*>(sWb)[tid] = __ldg(reinterpret_cast<const uint4*>(p.wbKm) + tid);
+      }
 #else
-    reinterpret_cast<uint4*>(sWb)[tid] = __ldg(reinterpret_cast<const uint4*>(p.wbKm) + tid);
+      reinterpret_cast<uint4*>(sWb)[tid] = __ldg(reinterpret_cast<const uint4*>(p.wbKm) + tid);
 #endif
+    }
+  }
+  if constexpr (K136) {
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   }
   if constexpr (SM && !FOLD) {
     if (tid < 128) {
@@ -211,7 +287,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
   barWait(wBar, 0);
 
   const uint64_t dwOut = desc(su(sWout)), dwG = desc(su(sWg));
-  const uint64_t dwQ = desc(su(sWqkv)), dwK = desc(su(sWqkv) + 32768u), dwV = desc(su(sWqkv) + 65536u);
+  const uint64_t dwQ = desc(su(sWqkv)), dwK = desc(su(sWqkv) + 32768u), dwV = desc(su(sWqkv) + (K136 ? 67584u : 65536u));
   const uint32_t rl = 16 * wiw + g;
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
 
@@ -487,20 +563,22 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         }
         af[nb >> 1][(nb & 1) * 2]     = h0;
         af[nb >> 1][(nb & 1) * 2 + 1] = h1;
-        if constexpr (SM) {
-          const uint4 wv = reinterpret_cast<const uint4*>(sWb)[c >> 1];
-          const uint32_t ws[4] = { wv.x, wv.y, wv.z, wv.w };
+        if constexpr (!K136) {
+          if constexpr (SM) {
+            const uint4 wv = reinterpret_cast<const uint4*>(sWb)[c >> 1];
+            const uint32_t ws[4] = { wv.x, wv.y, wv.z, wv.w };
 #pragma unroll
-          for (int h = 0; h < 4; ++h) {
-            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bA2[h]) : "r"(h0), "r"(ws[h]));
-            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bB2[h]) : "r"(h1), "r"(ws[h]));
-          }
-        } else {
+            for (int h = 0; h < 4; ++h) {
+              asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bA2[h]) : "r"(h0), "r"(ws[h]));
+              asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bB2[h]) : "r"(h1), "r"(ws[h]));
+            }
+          } else {
 #pragma unroll
-          for (int h = 0; h < 4; ++h) {
-            const uint32_t w2 = *reinterpret_cast<const uint32_t*>(sWb + h * 128 + c);
-            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bA2[h]) : "r"(h0), "r"(w2));
-            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bB2[h]) : "r"(h1), "r"(w2));
+            for (int h = 0; h < 4; ++h) {
+              const uint32_t w2 = *reinterpret_cast<const uint32_t*>(sWb + h * 128 + c);
+              asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bA2[h]) : "r"(h0), "r"(w2));
+              asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(bB2[h]) : "r"(h1), "r"(w2));
+            }
           }
         }
       }
@@ -561,14 +639,15 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #endif
 
     // ---- Phase 2b: col Q, K, V WGMMAs (2 in flight), 3D TMA transposed scatter into col qkvgOut
-    float accB[64];
+    float accB[64], ab[4];
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     wgFence();
     chainRS128(accA, af, dwQ); wgCommit();
-    chainRS128(accB, af, dwK); wgCommit();
+    if constexpr (K136) { chainRS136(accB, ab, af, dwK); wgCommit(); }
+    else                { chainRS128(accB, af, dwK); wgCommit(); }
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
-    {
+    if constexpr (!K136) {
       // Overlap bias shuffle + global scatter behind Q + K WGMMAs!
       float bA[4], bB[4];
 #pragma unroll
@@ -700,6 +779,22 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     chainRS128(accA, af, dwV); wgCommit();
 
     wgWait1();
+    if constexpr (K136) {
+      asm volatile("" : "+f"(ab[0]), "+f"(ab[1]), "+f"(ab[2]), "+f"(ab[3]) :: "memory");
+      const int rowA = (EDGE && isEdge) ? (ar + wiw) : ar;
+      const int bbA  = b0 + ((EDGE && isEdge) ? g : (int)rl);
+      const int bbB  = bbA + 8;
+      if (rowA < p.n) {
+        if (bbA < p.n) {
+          const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
+          p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * ab[0]);
+        }
+        if (bbB < p.n) {
+          const size_t ii = p.swap ? (size_t)bbB : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbB;
+          p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * ab[2]);
+        }
+      }
+    }
     epiStore(1, accB, !(K8 && Q8), false);
 
     wgWait0();
@@ -868,6 +963,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     }
     const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
     static const bool ggDyn522 = !(getenv("AF3_GG_DYN522") && !atoi(getenv("AF3_GG_DYN522")));
+    static const bool ggK136Env = !(getenv("AF3_GG_K136") && !atoi(getenv("AF3_GG_K136")));
+    const bool ggK136 = ggK136Env && ggFold && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
     const bool useDyn = ggDyn522 && ggFold && (n >= 384) && (p.tiles >= 6 * sms);
     if (useDyn) {
       static LF_TLS uint32_t* ctrRing = nullptr;
@@ -879,7 +976,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     }
     if (k8 && q8) {
       if (useDyn) {
-        if (goE8) {
+        if (goE8 && ggK136) {
+          static LF_TLS bool attr = false;
+          if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE, true, true, true, true, true>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<1,1,E,S,F,D,E8,K136>"); attr = true; }
+          trunkPdlLaunch<4>((goutgGin90K<true, true, ParamsGGE, true, true, true, true, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
+        } else if (goE8) {
           static LF_TLS bool attr = false;
           if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE, true, true, true, true>), (size_t)LayGG::AF_O, "gout90::goutgGin90K<1,1,E,S,F,D,E8>"); attr = true; }
           trunkPdlLaunch<4>((goutgGin90K<true, true, ParamsGGE, true, true, true, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::AF_O, p);
@@ -889,7 +990,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
           trunkPdlLaunch<4>(goutgGin90K<true, true, ParamsGGE, true, true, true>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::AF_O, p);
         }
       } else if (ggFold) {
-        if (goE8) {
+        if (goE8 && ggK136) {
+          static LF_TLS bool attr = false;
+          if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE, true, true, false, true, true>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<1,1,E,S,F,E8,K136>"); attr = true; }
+          trunkPdlLaunch<4>((goutgGin90K<true, true, ParamsGGE, true, true, false, true, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
+        } else if (goE8) {
           static LF_TLS bool attr = false;
           if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE, true, true, false, true>), (size_t)LayGG::AF_O, "gout90::goutgGin90K<1,1,E,S,F,E8>"); attr = true; }
           trunkPdlLaunch<4>((goutgGin90K<true, true, ParamsGGE, true, true, false, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::AF_O, p);
@@ -912,10 +1017,18 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       if (!attr) { smemAttrNamed((goutgGin90K<true, false, ParamsGGE, false>), (size_t)LayGG::AF_O, "gout90::goutgGin90K<1,0,E>"); attr = true; }
       trunkPdlLaunch<4>(goutgGin90K<true, false, ParamsGGE, false>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::AF_O, p);
     } else {
-      if (useDyn) {
+      if (useDyn && ggK136) {
+        static LF_TLS bool attr = false;
+        if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGGE, true, true, true, false, true>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<0,0,E,S,F,D,K136>"); attr = true; }
+        trunkPdlLaunch<4>((goutgGin90K<false, false, ParamsGGE, true, true, true, false, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
+      } else if (useDyn) {
         static LF_TLS bool attr = false;
         if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGGE, true, true, true>), (size_t)LayGG::AF_O, "gout90::goutgGin90K<0,0,E,S,F,D>"); attr = true; }
         trunkPdlLaunch<4>(goutgGin90K<false, false, ParamsGGE, true, true, true>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::AF_O, p);
+      } else if (ggFold && ggK136) {
+        static LF_TLS bool attr = false;
+        if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGGE, true, true, false, false, true>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<0,0,E,S,F,K136>"); attr = true; }
+        trunkPdlLaunch<4>((goutgGin90K<false, false, ParamsGGE, true, true, false, false, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
       } else if (ggFold) {
         static LF_TLS bool attr = false;
         if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGGE, true, true>), (size_t)LayGG::AF_O, "gout90::goutgGin90K<0,0,E,S,F>"); attr = true; }
@@ -938,9 +1051,15 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const int tilesRow = (n + 63) / 64;
   fillBase(p, tilesRow, n * tilesRow);
   const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
+  static const bool ggK136Env = !(getenv("AF3_GG_K136") && !atoi(getenv("AF3_GG_K136")));
+  const bool ggK136 = ggK136Env && ggFold && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
   if (k8 && q8) {
     if (ggFold) {
-      if (goE8) {
+      if (goE8 && ggK136) {
+        static LF_TLS bool attr = false;
+        if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true, true>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<1,1,S,F,E8,K136>"); attr = true; }
+        trunkPdlLaunch<4>((goutgGin90K<true, true, ParamsGG, true, true, false, true, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
+      } else if (goE8) {
         static LF_TLS bool attr = false;
         if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,1,S,F,E8>"); attr = true; }
         trunkPdlLaunch<4>((goutgGin90K<true, true, ParamsGG, true, true, false, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
@@ -963,7 +1082,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     if (!attr) { smemAttrNamed((goutgGin90K<true, false, ParamsGG, false>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,0>"); attr = true; }
     trunkPdlLaunch<4>(goutgGin90K<true, false, ParamsGG, false>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
   } else {
-    if (ggFold) {
+    if (ggFold && ggK136) {
+      static LF_TLS bool attr = false;
+      if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true, false, false, true>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<0,0,S,F,K136>"); attr = true; }
+      trunkPdlLaunch<4>((goutgGin90K<false, false, ParamsGG, true, true, false, false, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
+    } else if (ggFold) {
       static LF_TLS bool attr = false;
       if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGG, true, true>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<0,0,S,F>"); attr = true; }
       trunkPdlLaunch<4>(goutgGin90K<false, false, ParamsGG, true, true>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
