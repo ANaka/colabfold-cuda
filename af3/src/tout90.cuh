@@ -1628,13 +1628,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
         const uint32_t st = st0 + d;
         const int sl = (int)(st & 1u);
         barWait(wInFull + sl, (st >> 1) & 1u);
-        if (issuer) {
-          uint32_t prev;
-          asm volatile("atom.acq_rel.cta.shared::cta.add.u32 %0, [%1], 1;\n" : "=r"(prev) : "r"(su(wDone + sl)) : "memory");
-          if ((prev & 1u) == 1u && st + 2u < totWinSteps) {
-            issueWin((int)((st + 2u) & 3u), sl);
-          }
-        }
+        releaseAndRefill(st);
       }
       continue;
     }

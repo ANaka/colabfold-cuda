@@ -322,7 +322,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           if constexpr (IS_LAST) {
             const int baseJ = t * BK + 2 * tig;
 #pragma unroll
-            for (int nb = 0; nb < N / 8; ++nb) {
+            for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
               const int j = baseJ + nb * 8;
               if (j + 1 >= n) {
                 if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
@@ -473,7 +473,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       if constexpr (IS_LAST) {
         const int baseJ = t * BK + 2 * tig;
 #pragma unroll
-        for (int nb = 0; nb < N / 8; ++nb) {
+        for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
           const int j = baseJ + nb * 8;
           if (j + 1 >= n) {
             if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
@@ -855,7 +855,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
           if constexpr (IS_LAST) {
             const int baseJ = t * BK + 2 * tig;
 #pragma unroll
-            for (int nb = 0; nb < N / 8; ++nb) {
+            for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
               const int j = baseJ + nb * 8;
               if (j + 1 >= n) {
                 if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
@@ -999,7 +999,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       if constexpr (IS_LAST) {
         const int baseJ = t * BK + 2 * tig;
 #pragma unroll
-        for (int nb = 0; nb < N / 8; ++nb) {
+        for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
           const int j = baseJ + nb * 8;
           if (j + 1 >= n) {
             if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
@@ -1494,7 +1494,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       if constexpr (IS_LAST) {
         const int baseJ = t * BK + 2 * tig;
 #pragma unroll
-        for (int nb = 0; nb < N / 8; ++nb) {
+        for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
           const int j = baseJ + nb * 8;
           if (j + 1 >= n) {
             if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
@@ -1827,7 +1827,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
       if constexpr (IS_LAST) {
         const int baseJ = t * BK + 2 * tig;
 #pragma unroll
-        for (int nb = 0; nb < N / 8; ++nb) {
+        for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
           const int j = baseJ + nb * 8;
           if (j + 1 >= n) {
             if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }

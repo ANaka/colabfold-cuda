@@ -576,7 +576,28 @@ TR90_DEVI void mma128e8(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uin
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
   }
 }
+template <int OFF>
+TR90_DEVI void mma64e8h(uint32_t (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
+    "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 1, 1, 1;\n}\n"
+    : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+      "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
+template <int OFF>
+TR90_DEVI void mma64e8hz(uint32_t (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
+    "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 0, 1, 1;\n}\n"
+    : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]),
+      "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
 TR90_DEVI uint32_t e8x2(float lo, float hi) { uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(r) : "f"(lo), "f"(hi)); return (uint32_t)r; }
+TR90_DEVI uint32_t e8x2h(uint32_t h2) { uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(r) : "r"(h2)); return (uint32_t)r; }
 TR90_DEVI void ldTile128(uint32_t (&a0)[16], uint32_t (&a1)[16], uint32_t base, int wiw, int lane) {
   const uint32_t row = (uint32_t)(16 * wiw + (lane & 15));
   const uint32_t rsw = row & 7u, hi16 = (uint32_t)(lane >> 4), rb = base + row * 128u;
@@ -731,9 +752,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
   const int nIter = first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0;
 
+  const float t16 = (GT_ALU && E8) ? (HACC_W2 ? fminf(16.f, 16384.f * p.inv1) : 16.f) : 1.f;
   if (tid < gout90::C) {
-    // (GT_ALU: E8's x16 into the transition LayerNorm's affine - exact)
-    const float t16 = (GT_ALU && E8) ? 16.f : 1.f;
+    // (GT_ALU: E8's x16 into the transition LayerNorm's affine - exact; HACC_W2 scales for FP16 W1 accum)
     sGmG[tid] = p.gmG[tid]; sBtG[tid] = p.btG[tid];
     if constexpr (!FOLD) { sGmT[tid] = t16 * p.gmT[tid]; sBtT[tid] = t16 * p.btT[tid]; }
   }
@@ -1189,6 +1210,11 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       // the gated activation goes back to e4m3 registers at x4, W2 is one m64n128k32 chain over 128 hidden - four steps a
       // tile where the f16 form takes eight, every weight stage a full 16 KB
       const float hinv1 = 0.5f * p.inv1, hsi1 = 2.f * p.inv1 * p.inv1;
+      const float inv1Eff = HACC_W2 ? (16.f * p.inv1 / t16) : p.inv1;
+      const __half2 hInvH = __float2half2_rn(0.5f * inv1Eff);
+      const __half2 uInvH = __float2half2_rn(4.0f * inv1Eff);
+      const uint32_t hInvU = *reinterpret_cast<const uint32_t*>(&hInvH);
+      const uint32_t uInvU = *reinterpret_cast<const uint32_t*>(&uInvH);
 #if defined(KB_ABL) && KB_ABL == 8
       if (valid) { int c = 0; for (int e = 0; e < 4; ++e) for (int k = 0; k < 4; ++k) c += gtCeil(af8[e][k]); atomicAdd(&GT_SAT[0], 64ull); atomicAdd(&GT_SAT[1], (unsigned long long)c); }
 #endif
@@ -1208,6 +1234,55 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         const uint32_t lo3 = (uint32_t)d3, hi3 = (uint32_t)(d3 >> 32);
         auto half = [&](auto HF) {
           constexpr int H = decltype(HF)::value, O = H * 8192;
+          if constexpr (HACC_W2) {
+            uint32_t a2[16], b2[16];
+            if constexpr (GT_PP) {
+              if (cw || j || H) asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(3 + cw) : "memory");
+            }
+            wgFence();
+            mma64e8hz<O>(a2, af8[0], lo1, hi1); mma64e8h<O + 32>(a2, af8[1], lo1, hi1); mma64e8h<O + 64>(a2, af8[2], lo1, hi1); mma64e8h<O + 96>(a2, af8[3], lo1, hi1);
+            wgCommit();
+            wgFence();
+            mma64e8hz<O>(b2, af8[0], lo2, hi2); mma64e8h<O + 32>(b2, af8[1], lo2, hi2); mma64e8h<O + 64>(b2, af8[2], lo2, hi2); mma64e8h<O + 96>(b2, af8[3], lo2, hi2);
+            wgCommit();
+            if constexpr (GT_PP) {
+              if (!cw || j + 1 < NHC / 2 || H == 0) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 - cw) : "memory");
+            }
+            wgWait1();
+            fenceR16(a2);
+            if constexpr (SPLIT_W2) {
+              if (H == 1 || j > 0) { fenceR4(hf8[0]); fenceR4(hf8[1]); }
+            }
+            if constexpr (H == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
+            if constexpr (OPT && H == 1) { __syncwarp(); if (lane == 0) barArrive(wEmpty + s1); }
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+              uint32_t hg, th;
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hg) : "r"(a2[e]), "r"(hInvU));
+              asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(hg));
+              asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(a2[e]) : "r"(hg), "r"(th));
+            }
+            wgWait0();
+            fenceR16(b2);
+            if constexpr (H == 1) { __syncwarp(); if (lane == 0) { if constexpr (!OPT) barArrive(wEmpty + s1); barArrive(wEmpty + s2); } }
+#pragma unroll
+            for (int sl = 0; sl < 2; ++sl) {
+              constexpr int dstSl = SPLIT_W2 ? 0 : (2 * H);
+              uint32_t e8[8];
+#pragma unroll
+              for (int k = 0; k < 8; ++k) {
+                const int idx = 8 * sl + k;
+                uint32_t u4, pr;
+                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(u4) : "r"(b2[idx]), "r"(uInvU));
+                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(pr) : "r"(a2[idx]), "r"(u4));
+                e8[k] = e8x2h(pr);
+              }
+              hf8[dstSl + sl][0] = e8[0] | (e8[2] << 16);
+              hf8[dstSl + sl][1] = e8[1] | (e8[3] << 16);
+              hf8[dstSl + sl][2] = e8[4] | (e8[6] << 16);
+              hf8[dstSl + sl][3] = e8[5] | (e8[7] << 16);
+            }
+          } else {
           float a2[32], b2[32];
           if constexpr (GT_PP) {          // (group 0 opens each tile's first half unasked; every other turn waits for the other group)
             if (cw || j || H) asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(3 + cw) : "memory");
@@ -1244,6 +1319,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
               hf8[dstSl + sl][2 * hh + 1] = e8x2(a2[4 * c0 + 2] * b2[4 * c0 + 2], a2[4 * c0 + 3] * b2[4 * c0 + 3]) |
                                             (e8x2(a2[4 * c1 + 2] * b2[4 * c1 + 2], a2[4 * c1 + 3] * b2[4 * c1 + 3]) << 16);
             }
+          }
           }
           if constexpr (SPLIT_W2) {
             fenceR4(hf8[0]); fenceR4(hf8[1]);
@@ -1687,7 +1763,7 @@ TR90_DEVI float2 ldsF2(const float* p) {
 }
 // (AB: W1 from m1p, a quarter's gate and up in ONE m64n64k32 chain - half the n32 instructions, whose floor is 13.5 ns
 // against 18 for n64 - at the same 32 registers; the tanh no longer overlaps the up product)
-template <typename PT, bool AB = false>
+template <typename PT, bool AB = false, bool W1H = false>
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_constant__ PT p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
@@ -1710,9 +1786,10 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
   const int nIter = first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0;     // (p.pairs: triples of tiles here)
 
+  const float actScT = W1H ? fminf(16.f, 16384.f * p.inv1) : 16.f;
   if (tid < gout90::C) {
     sGmG[tid] = p.gmG[tid]; sBtG[tid] = p.btG[tid];
-    sGmT[tid] = 16.f * p.gmT[tid]; sBtT[tid] = 16.f * p.btT[tid];       // (GT_ALU: E8's x16 in the LayerNorm's affine)
+    sGmT[tid] = actScT * p.gmT[tid]; sBtT[tid] = actScT * p.btT[tid];
   }
   if (tid == 0) {
     for (int c = 0; c < L::NCWG; ++c) barInit(xFull + c, 1);
@@ -1909,7 +1986,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
     fenceF(acc);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
-    // ---- the residual: the pair again from its slab (then released to the next tile's load), y into XY, LayerNorm 2 into e4m3 at x16
+    // ---- the residual: the pair again from its slab (then released to the next tile's load), y into XY, LayerNorm 2 into e4m3
     uint32_t af8[4][4] = {};
     {
       uint32_t x0[16], x1[16];
@@ -1951,6 +2028,11 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
     for (int e = 0; e < 4; ++e) fenceR4(af8[e]);
     {
       const float hinv1 = 0.5f * p.inv1, hsi1 = 2.f * p.inv1 * p.inv1;
+      const float inv1Eff = W1H ? (16.f * p.inv1 / actScT) : p.inv1;
+      const __half2 hInvH = __float2half2_rn(0.5f * inv1Eff);
+      const __half2 uInvH = __float2half2_rn(4.0f * inv1Eff);
+      const uint32_t hInvU = *reinterpret_cast<const uint32_t*>(&hInvH);
+      const uint32_t uInvU = *reinterpret_cast<const uint32_t*>(&uInvH);
       uint32_t hf8[4] = {0u, 0u, 0u, 0u};              // (outside the quarters: read by the W2 step in flight until the next wait)
 #pragma unroll 1
       for (int j = 0; j < NHW; ++j, w += 3) {
@@ -1966,6 +2048,34 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
           if constexpr (AB) {
             constexpr int O = (Q & 1) * 8192;
             const uint32_t lo = Q < 2 ? lo1 : lo2, hi = Q < 2 ? hi1 : hi2;
+            if constexpr (W1H) {
+              uint32_t ab[16];
+              wgFence();
+              mma64e8hz<O>(ab, af8[0], lo, hi); mma64e8h<O + 32>(ab, af8[1], lo, hi);
+              mma64e8h<O + 64>(ab, af8[2], lo, hi); mma64e8h<O + 96>(ab, af8[3], lo, hi);
+              wgCommit();
+              wgWait0();
+              fenceR16(ab);
+              fenceR4(hf8);
+              if constexpr (Q == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
+              if constexpr (Q == 1) { __syncwarp(); if (lane == 0) barArrive(wEmpty + s1); }
+              if constexpr (Q == 3) { __syncwarp(); if (lane == 0) barArrive(wEmpty + s2); }
+              uint32_t e8[8];
+#pragma unroll
+              for (int e = 0; e < 8; ++e) {
+                uint32_t hg, th, sl, u4, pr;
+                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hg) : "r"(ab[e]), "r"(hInvU));
+                asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(hg));
+                asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(hg), "r"(th));
+                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(u4) : "r"(ab[8 + e]), "r"(uInvU));
+                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(pr) : "r"(sl), "r"(u4));
+                e8[e] = e8x2h(pr);
+              }
+              hf8[0] = e8[0] | (e8[2] << 16);
+              hf8[1] = e8[1] | (e8[3] << 16);
+              hf8[2] = e8[4] | (e8[6] << 16);
+              hf8[3] = e8[5] | (e8[7] << 16);
+            } else {
             float ab[32];                              // (ab[0, 16): the quarter's gate, ab[16, 32): its up)
             wgFence();
             mma64e8z<O>(ab, af8[0], lo, hi); mma64e8<O + 32>(ab, af8[1], lo, hi); mma64e8<O + 64>(ab, af8[2], lo, hi); mma64e8<O + 96>(ab, af8[3], lo, hi);
@@ -1985,6 +2095,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
                             (e8x2(ab[4 * c1 + 0] * ab[16 + 4 * c1 + 0], ab[4 * c1 + 1] * ab[16 + 4 * c1 + 1]) << 16);
               hf8[2 * hh + 1] = e8x2(ab[4 * c0 + 2] * ab[16 + 4 * c0 + 2], ab[4 * c0 + 3] * ab[16 + 4 * c0 + 3]) |
                                 (e8x2(ab[4 * c1 + 2] * ab[16 + 4 * c1 + 2], ab[4 * c1 + 3] * ab[16 + 4 * c1 + 3]) << 16);
+            }
             }
           } else {
           constexpr int O = Q * 4096;
@@ -2313,18 +2424,26 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       }
     }
     wgCommit();
-    wgWait0();
-    if constexpr (HACC_W2) fenceR32(accH);
-    else fenceF(acc);
-#pragma unroll
-    for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     uint32_t y0[16], y1[16];
     {
       uint32_t x0[16], x1[16];
-      ldTile128(x0, x1, uPw, wiw, ln);
-      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      __syncwarp();
-      if (ln == 0) barArrive(pEmpty);
+      if constexpr (HACC_W2) {
+        ldTile128(x0, x1, uPw, wiw, ln);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        __syncwarp();
+        if (ln == 0) barArrive(pEmpty);
+      }
+      wgWait0();
+      if constexpr (HACC_W2) fenceR32(accH);
+      else fenceF(acc);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+      if constexpr (!HACC_W2) {
+        ldTile128(x0, x1, uPw, wiw, ln);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        __syncwarp();
+        if (ln == 0) barArrive(pEmpty);
+      }
       float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
@@ -2435,14 +2554,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       step3(0, std::true_type{});
 #pragma unroll 1
       for (int j = 1; j < NHC; ++j) step3(j, std::false_type{});
-      wgWait0();
-      if constexpr (HACC_W2) fenceR32(accH);
-      else fenceF(acc);
-#pragma unroll
-      for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     }
-    __syncwarp();
-    if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT);
     {
       int wiwE = warp & 3, lnE = lane;
       asm volatile("" : "+r"(wiwE), "+r"(lnE));
@@ -2452,8 +2564,15 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
         for (int nb = 0; nb < 16; ++nb) { x0[nb] = y0[nb]; x1[nb] = y1[nb]; }
       } else {
         ldTile128(x0, x1, uXw, wiwE, lnE);
-        __syncwarp();
       }
+      wgWait0();
+      if constexpr (HACC_W2) fenceR32(accH);
+      else fenceF(acc);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+      __syncwarp();
+      if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT);
+      if constexpr (!KEEP_Y) __syncwarp();
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         if constexpr (HACC_W2) {
@@ -2508,7 +2627,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 #endif
 }
 #else
-void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, int kind, const ParamsT* pt, const ParamsTE* pte,
+void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, int kind, const ParamsT* pt, const ParamsTE* pte,
                         int sms, cudaStream_t stream, bool usePdl);
 #endif
 
@@ -2690,13 +2809,15 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                           { (uint64_t)C * 2, (uint64_t)n * C * 2 },
                           tr ? std::array<uint32_t, 3>{ 64, 1, (uint32_t)ew } : std::array<uint32_t, 3>{ 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
 #if defined(LF_AF3_MAIN_TU)
+    static const int w1hEnv = getenv("AF3_GT3_W1H") ? atoi(getenv("AF3_GT3_W1H")) : -1;
+    const bool useW1h = (w1hEnv >= 0) ? (w1hEnv != 0) : lfmath::allowApprox();
     const bool usePdl = pdlOn() && ((trunkPdlMask() & 32) != 0);
     if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
-      tu_launchGoutTrans(true, true, gt3Ab(), 0, nullptr, &p, sms, STREAM, usePdl);
+      tu_launchGoutTrans(true, true, gt3Ab(), useW1h, 0, nullptr, &p, sms, STREAM, usePdl);
     } else {
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
-      tu_launchGoutTrans(true, false, false, kind, nullptr, &p, sms, STREAM, usePdl);
+      tu_launchGoutTrans(true, false, false, useW1h, kind, nullptr, &p, sms, STREAM, usePdl);
     }
 #else
     auto launchE = [&](auto kern, bool& attr) {
@@ -2741,13 +2862,15 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   fillE8(p);
 #if defined(LF_AF3_MAIN_TU)
   {
+    static const int w1hEnv = getenv("AF3_GT3_W1H") ? atoi(getenv("AF3_GT3_W1H")) : -1;
+    const bool useW1h = (w1hEnv >= 0) ? (w1hEnv != 0) : lfmath::allowApprox();
     const bool usePdl = pdlOn() && ((trunkPdlMask() & 32) != 0);
     if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
-      tu_launchGoutTrans(false, true, gt3Ab(), 0, &p, nullptr, sms, STREAM, usePdl);
+      tu_launchGoutTrans(false, true, gt3Ab(), useW1h, 0, &p, nullptr, sms, STREAM, usePdl);
     } else {
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
-      tu_launchGoutTrans(false, false, false, kind, &p, nullptr, sms, STREAM, usePdl);
+      tu_launchGoutTrans(false, false, false, useW1h, kind, &p, nullptr, sms, STREAM, usePdl);
     }
   }
 #else

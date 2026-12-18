@@ -49,12 +49,18 @@ void tu_launchGoutGate(const ParamsG& p, int sms, cudaStream_t stream) {
 }
 
 template <class PT>
-static void launchGoutTransImpl(bool use3, bool ab3, int kind, const PT& p, int sms, cudaStream_t stream, bool usePdl) {
+static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, int kind, const PT& p, int sms, cudaStream_t stream, bool usePdl) {
   if (use3) {
     if (ab3) {
-      static LF_TLS bool a = false;
-      lf_tu::setSmemOnce((goutTrans3K<PT, true>), a, (size_t)LayT3::SMEM, "gout90::goutTrans3K<AB>");
-      lf_tu::launchPdl((goutTrans3K<PT, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
+      if (w1h) {
+        static LF_TLS bool ah = false;
+        lf_tu::setSmemOnce((goutTrans3K<PT, true, true>), ah, (size_t)LayT3::SMEM, "gout90::goutTrans3K<AB,W1H>");
+        lf_tu::launchPdl((goutTrans3K<PT, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
+      } else {
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((goutTrans3K<PT, true>), a, (size_t)LayT3::SMEM, "gout90::goutTrans3K<AB>");
+        lf_tu::launchPdl((goutTrans3K<PT, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
+      }
     } else {
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((goutTrans3K<PT, false>), a, (size_t)LayT3::SMEM, "gout90::goutTrans3K");
@@ -66,7 +72,7 @@ static void launchGoutTransImpl(bool use3, bool ab3, int kind, const PT& p, int 
     lf_tu::setSmemOnce(kern, attr, (size_t)LayT::SMEM, "gout90::goutTrans90K");
     lf_tu::launchPdl(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, stream, usePdl, p);
   };
-  static LF_TLS bool a0 = false, a1 = false, a2 = false, a3 = false, a3fh_pp = false, a4 = false, a5 = false, a6 = false;
+  static LF_TLS bool a0 = false, a1 = false, a1h = false, a2 = false, a3 = false, a3fh_pp = false, a4 = false, a5 = false, a6 = false;
   static const int gt3F16Env = getenv("AF3_GT3_F16") ? atoi(getenv("AF3_GT3_F16")) : -1;
   const bool useGt3F16 = (gt3F16Env > 0) || (gt3F16Env < 0 && (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500));
   if (kind == 3 && p.hacc && useGt3F16) {
@@ -78,7 +84,7 @@ static void launchGoutTransImpl(bool use3, bool ab3, int kind, const PT& p, int 
   }
   switch (kind) {
     case 0: go(goutTrans90K<false, PT, true,  false, false, false>, a0); break;
-    case 1: go(goutTrans90K<false, PT, true,  true,  false, false>, a1); break;
+    case 1: if (w1h) go(goutTrans90K<false, PT, true, true, false, false, true>, a1h); else go(goutTrans90K<false, PT, true, true, false, false>, a1); break;
     case 2: go(goutTrans90K<true,  PT, false, false, false, false>, a2); break;
     case 3: go(goutTrans90K<false, PT, false, true,  true,  true >, a3); break;
     case 4: go(goutTrans90K<false, PT, false, true,  true,  false>, a4); break;
@@ -87,10 +93,10 @@ static void launchGoutTransImpl(bool use3, bool ab3, int kind, const PT& p, int 
   }
 }
 
-void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, int kind, const ParamsT* pt, const ParamsTE* pte,
+void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, int kind, const ParamsT* pt, const ParamsTE* pte,
                         int sms, cudaStream_t stream, bool usePdl) {
-  if (useEdge) launchGoutTransImpl(use3, ab3, kind, *pte, sms, stream, usePdl);
-  else         launchGoutTransImpl(use3, ab3, kind, *pt,  sms, stream, usePdl);
+  if (useEdge) launchGoutTransImpl(use3, ab3, w1h, kind, *pte, sms, stream, usePdl);
+  else         launchGoutTransImpl(use3, ab3, w1h, kind, *pt,  sms, stream, usePdl);
 }
 
 void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc,
