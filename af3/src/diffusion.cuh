@@ -2821,9 +2821,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         static const bool diffSp24 = getenv("AF3_DIFF_SP24") && atoi(getenv("AF3_DIFF_SP24"));
         static const int up192x256Env = (getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC"))) ? 0
                                       : (getenv("AF3_UP_192X256") ? atoi(getenv("AF3_UP_192X256")) : 1);
+        static const int up128x256Env = (getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC"))) ? 0
+                                      : (getenv("AF3_UP_128X256") ? atoi(getenv("AF3_UP_128X256")) : 1);
         static const int upSms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
         const int upMt = ((int)grows + 191) / 192;
-        const bool up192x256On = up192x256Env >= 2 || (up192x256Env == 1 && 4 * ((upMt * 12 + upSms - 1) / upSms) <= 3 * ((upMt * 16 + upSms - 1) / upSms));
+        const int upMt128 = ((int)grows + 127) / 128;
+        const int upW128 = (upMt128 * 12 + upSms - 1) / upSms;
+        const int upW192_256 = (upMt * 12 + upSms - 1) / upSms;
+        const int upW192_192 = (upMt * 16 + upSms - 1) / upSms;
+        const bool up128x256On = up128x256Env >= 2 || (up128x256Env == 1 && 8 * upW128 < 9 * upW192_192 && 8 * upW128 < 12 * upW192_256);
+        const bool up192x256On = up192x256Env >= 2 || (up192x256Env == 1 && 4 * upW192_256 <= 3 * upW192_192);
         const bool down8Off = !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8"))));
         if (nr8) {
           if (upsw90::useCtE8((int)krows, C, I)) {
@@ -2854,6 +2861,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                    !up && upsw90::useExactCtF16((int)grows, C, I)) {
           const half* wUp = upsw90::packUpW16CtPlain(Wh(w1), C, I);
           upsw90::runExactCtF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I, !bfork);
+          upSwF16Done = true;
+        } else if (!up8 && !tok && C == 768 && I == 1536 &&
+                   down8Off &&
+                   !up && hopperKernels() && grows > 1536 && up128x256On &&
+                   (((uintptr_t)at(gated, I) & 15) == 0)) {
+          const half* wUp = upsw90::packUpW16(Wh(w1), C, I, 2, true);
+          upsw90::runF16_128x256(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           upSwF16Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    down8Off &&

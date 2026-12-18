@@ -1073,6 +1073,160 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
 #endif
 }
 
+// Persistent warp-specialized 2-math-WG + 1-TMA-WG FP16 128x256 SwiGLU (384 thr, ST=4 = 192.1 KiB, zero extra VRAM).
+// At L=1200 (T=6000): 47x12=564 tiles = 5 waves (99% fill, 163,840 vs 184,320 outputs/SM vs ZeroYPersistK).
+template <int ST, int KFIX = 768>
+__global__ void __launch_bounds__(384, 1)
+upSwigluF16_128x256WsPersistK(const __grid_constant__ PParams p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 128, BN = 256, BK = 64, HALF = 128;
+  constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  uint64_t* empty = full + ST;
+
+  const int tid = threadIdx.x, wg_all = tid >> 7, lane = tid & 31;
+  const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
+  const int totalTiles = p.numTiles;
+
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 8); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg_all == 0) {
+    if (tid >= 32) return;
+    unsigned el;
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el));
+    if (el) {
+      int u = 0;
+      for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+        const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+        const int m0 = mt * BM, n0 = nt * BN;
+        if (u == 0) {
+          if (nch > 0) {
+            mbar_expect(full + 0, SB);
+            tma_load_2d(sB,                &p.tmW, full + 0, 0, n0);
+            tma_load_2d(sB + 128 * BK * 2, &p.tmW, full + 0, 0, n0 + 128);
+          }
+          PDL_WAIT();
+          PDL_TRIGGER();
+          if (nch > 0) {
+            tma_load_2d(sA, &p.tmX, full + 0, 0, m0);
+            ++u;
+          }
+#pragma unroll
+          for (int s = 1; s < ST; ++s) {
+            if (s < nch) {
+              mbar_expect(full + s, SB);
+              tma_load_2d(sB + s * BB,                &p.tmW, full + s, s * BK, n0);
+              tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, s * BK, n0 + 128);
+              tma_load_2d(sA + s * AB,                &p.tmX, full + s, s * BK, m0);
+              ++u;
+            }
+          }
+#pragma unroll 1
+          for (int ch = ST; ch < nch; ++ch, ++u) {
+            const int s = u % ST;
+            mbar_wait(empty + s, ((u / ST) - 1) & 1);
+            mbar_expect(full + s, SB);
+            tma_load_2d(sA + s * AB,                &p.tmX, full + s, ch * BK, m0);
+            tma_load_2d(sB + s * BB,                &p.tmW, full + s, ch * BK, n0);
+            tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, ch * BK, n0 + 128);
+          }
+        } else {
+#pragma unroll 1
+          for (int ch = 0; ch < nch; ++ch, ++u) {
+            const int s = u % ST;
+            if (u >= ST) { mbar_wait(empty + s, ((u / ST) - 1) & 1); }
+            mbar_expect(full + s, SB);
+            tma_load_2d(sA + s * AB,                &p.tmX, full + s, ch * BK, m0);
+            tma_load_2d(sB + s * BB,                &p.tmW, full + s, ch * BK, n0);
+            tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, ch * BK, n0 + 128);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if ((int)blockIdx.x >= totalTiles) return;
+  const int cw = __shfl_sync(~0u, wg_all - 1, 0), wiw = (tid >> 5) & 3;
+  const int g = lane >> 2, tig = lane & 3;
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)cw * (uint32_t)(64 * BK * 2);
+  const uint32_t sB_u = smem_u32(sB);
+  const int myBar = 1 + cw, nxtBar = 1 + (cw ^ 1);
+  if (cw != 0) pp_bar_sync(myBar, 256);
+  int u = 0;
+  const int nPairs = nch >> 1;
+  for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+    const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
+    const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+    const int m0 = mt * BM, c0 = nt * HALF;
+    uint32_t accH[64];
+    auto issueH = [&](int s, auto sdTag) {
+      constexpr int SD = decltype(sdTag)::value;
+      const uint32_t a0 = sA_u + (uint32_t)(s * AB), b0 = sB_u + (uint32_t)(s * BB);
+      const uint64_t da = desc_sw128(a0), db = desc_sw128(b0);
+      wgmma_fence();
+      wgmma_ss_n256k16_f16h<SD>(accH, da,        db);
+      wgmma_ss_n256k16_f16h<1> (accH, da + 2ull, db + 2ull);
+      wgmma_ss_n256k16_f16h<1> (accH, da + 4ull, db + 4ull);
+      wgmma_ss_n256k16_f16h<1> (accH, da + 6ull, db + 6ull);
+      wgmma_commit();
+    };
+    auto storeTileH = [&]() {
+      const int r0 = m0 + cw * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const int row = side ? r1 : r0, o = side ? 1 : 0;
+        if (row < p.T) {
+          half* dst = p.out + (size_t)row * p.Hd + c0 + tig * 8;
+#pragma unroll
+          for (int gg = 0; gg < 4; ++gg) {
+            const int b = gg * 16, v = b + 8;
+            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
+                sv_h2(accH[b+o+0], accH[v+o+0]),
+                sv_h2(accH[b+o+2], accH[v+o+2]),
+                sv_h2(accH[b+o+4], accH[v+o+4]),
+                sv_h2(accH[b+o+6], accH[v+o+6]));
+          }
+        }
+      }
+    };
+    auto pairBody = [&](auto sdTag, const int pr) {
+      const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
+      mbar_wait(full + s0, p0);
+      issueH(s0, sdTag);
+      const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
+      mbar_wait(full + s1, p1);
+      issueH(s1, std::integral_constant<int, 1>{});
+      wgmma_wait1();
+      if (lane == 0) { mbar_arrive(empty + s0); }
+      if (pr + 1 < nPairs) {
+        pp_bar_arrive(nxtBar, 256);
+        wgmma_wait0();
+        if (lane == 0) { mbar_arrive(empty + s1); }
+        pp_bar_sync(myBar, 256);
+      } else {
+        if (cw == 0 || hasNext) { pp_bar_arrive(nxtBar, 256); }
+        wgmma_wait0();
+        if (lane == 0) { mbar_arrive(empty + s1); }
+        storeTileH();
+        if (hasNext) { pp_bar_sync(myBar, 256); }
+      }
+    };
+    if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+    for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
+  }
+#endif
+}
+
 struct ExactCtParams {
   CUtensorMap tmW;
   CUtensorMap tmX;
@@ -1096,6 +1250,8 @@ __device__ __forceinline__ void stepExactCtF16H(uint32_t (&acc)[BM / 4], uint32_
     wgmma_ss_n224k16_f16h<1>(acc,  dW + 2ull, dX + 2ull);
     wgmma_ss_n224k16_f16h<1>(acc,  dW + 4ull, dX + 4ull);
     wgmma_ss_n224k16_f16h<1>(acc,  dW + 6ull, dX + 6ull);
+  } else {
+    static_assert(BM == 144 || BM == 224, "stepExactCtF16H: unsupported BM");
   }
   wgmma_commit();
 }
@@ -1104,7 +1260,7 @@ __device__ __forceinline__ void stepExactCtF16H(uint32_t (&acc)[BM / 4], uint32_
 
 // Transposed C^T = W @ X^T exact-wave FP16 fused SwiGLU (K=768, [8 gate, 8 val] per 16 rows):
 // Each thread holds gate (row r0) and val (row r0+8) in registers for zero-shuffle sv_h2 + stsm_x2_t + SWIZZLE_64B TMA store.
-// Hits 1-wave 7x16=112 at L=200 (<3,144,5>), 1-wave 9x12=108 at L=400 (<4,224,3>), and 2/4-wave 228/456 at L=600/1200 (<4,160,4>).
+// Hits 1-wave 7x16=112 at L=200 (<3,144,5>) and 1-wave 9x12=108 at L=400 (<4,224,3>).
 template <int NW, int BM, int ST>
 __global__ void __launch_bounds__(128 * NW, 1)
 upSwigluF16ExactCtK(const __grid_constant__ ExactCtParams p) {
@@ -2503,6 +2659,20 @@ UPSW_IMPL void runF16_192x256(const half* x, const half* wPerm32, half* out, int
   if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16_192x256WsPersistK<ST, 768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   pdlLaunch(upSwigluF16_192x256WsPersistK<ST, 768>, dim3((unsigned)std::min(p.numTiles, sms)), dim3(512), smem, p);
 }
+UPSW_IMPL void runF16_128x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd) {
+  constexpr int BM = 128, BN = 256, BK = 64, ST = 4, HALF = 128;
+  constexpr int smem = ST * (BM * BK * 2 + BN * BK * 2) + 128;
+  static_assert(smem <= 232448, "upSwigluF16_128x256WsPersistK smem");
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  PParams p{};
+  makeMap2D128F16(&p.tmX, x, T, K, BM, BK);
+  makeMap2D128F16(&p.tmW, wPerm32, 2 * Hd, K, 128, BK);
+  p.out = out; p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f;
+  p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16_128x256WsPersistK<ST, 768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  pdlLaunch(upSwigluF16_128x256WsPersistK<ST, 768>, dim3((unsigned)std::min(p.numTiles, sms)), dim3(384), smem, p);
+}
 UPSW_IMPL void runF16_3(const half* x, const half* w, half* out, int T, int K, int Hd) {
   launchPersF16<192, 3>(x, w, out, T, K, Hd);
 }
@@ -2812,6 +2982,7 @@ void tu_run3(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, 
 void tu_launchPersF16(int BN, int ST, const half* x, const half* w, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
 void tu_runF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
 void tu_runF16_192x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
+void tu_runF16_128x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
 void tu_runExactCtF16(const half* x, const half* wPlain, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl);
 void tu_runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl);
 void tu_runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl);
@@ -2840,6 +3011,9 @@ UPSW_IMPL void runF16Sp24(const half* x, const half* w, half* outComp, uint32_t*
 }
 UPSW_IMPL void runF16_192x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd) {
   tu_runF16_192x256(x, wPerm32, out, T, K, Hd, STREAM, pdlOn());
+}
+UPSW_IMPL void runF16_128x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd) {
+  tu_runF16_128x256(x, wPerm32, out, T, K, Hd, STREAM, pdlOn());
 }
 UPSW_IMPL void runF16_3(const half* x, const half* w, half* out, int T, int K, int Hd) {
   tu_launchPersF16(192, 3, x, w, out, T, K, Hd, STREAM, pdlOn());

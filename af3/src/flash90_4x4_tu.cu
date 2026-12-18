@@ -39,6 +39,28 @@ struct BalSched {
   int on = 0, P = 0, E = 0, d = 1, L = 1, dPow2 = 0, HA = 0, HB = 0, totS = 0;
 };
 
+struct SplitTail {
+  int on = 0, K = 0, qHeavy = 0, X = 0, S = 0, unsplitQ = 0, qtp = 0, groups = 0;
+};
+
+static SplitTail computeSplitTail(int n, int rows, int heads, int G) {
+  SplitTail st{};
+  const int qt1 = (n + BQ - 1) / BQ;
+  if (qt1 < 16 || (qt1 & 3) != 0 || G <= 0) return st;
+  const int qtp = qt1 >> 2, rg4 = (rows + 3) >> 2, groups = rg4 * heads;
+  const int items = groups * qtp;
+  const int K = items / G, r = items % G;
+  if (r <= 0 || 2 * r > G) return st;
+  const int j = (4 * r + G - 1) / G;  // 1 (r <= G/4) or 2 (G/4 < r <= G/2)
+  const int S = (j == 1) ? (3 * r) : r;
+  const int X = r + S;
+  const int qHeavy = K + j - 3;
+  if (X > G || S > groups || qHeavy < 0) return st;
+  st.on = 1; st.K = K; st.qHeavy = qHeavy; st.X = X; st.S = S;
+  st.unsplitQ = (groups - S) * qtp; st.qtp = qtp; st.groups = groups;
+  return st;
+}
+
 static inline int gcdHost(int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; }
 
 static BalSched computeBalSched(int n, int items, int G) {
@@ -104,7 +126,7 @@ static void launchPdl4(K kernel, dim3 grid, dim3 block, size_t smem, const Param
 }
 
 template <class K>
-static void launchPdl4Bal(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, const BalSched& bal, cudaStream_t stream, bool usePdl) {
+static void launchPdl4Split(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, const SplitTail& st, cudaStream_t stream, bool usePdl) {
   if (usePdl) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = stream;
@@ -112,10 +134,26 @@ static void launchPdl4Bal(K kernel, dim3 grid, dim3 block, size_t smem, const Pa
     at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = at; cfg.numAttrs = 1;
-    cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, p, bal);
+    cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, p, st);
     if (e != cudaSuccess) { fprintf(stderr, "flash90_4x4: cudaLaunchKernelEx failed: %s\n", cudaGetErrorString(e)); exit(1); }
   } else {
-    kernel<<<grid, block, smem, stream>>>(p, bal);
+    kernel<<<grid, block, smem, stream>>>(p, st);
+  }
+}
+
+template <class K>
+static void launchPdl4Bal(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, const BalSched& bal, const SplitTail& st, cudaStream_t stream, bool usePdl) {
+  if (usePdl) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = at; cfg.numAttrs = 1;
+    cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, p, bal, st);
+    if (e != cudaSuccess) { fprintf(stderr, "flash90_4x4: cudaLaunchKernelEx failed: %s\n", cudaGetErrorString(e)); exit(1); }
+  } else {
+    kernel<<<grid, block, smem, stream>>>(p, bal, st);
   }
 }
 
@@ -359,8 +397,8 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
 #endif
 
 // X85: 16-bit R=4 rows x TQ=4 query tiles (PV_HACC EF16, NST=2, QSLOTS=1, 198,704 B SMEM, zero carry copy on quads).
-template <int LAST, bool ROW_HEADS, bool APPROX>
-__global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
+template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT>
+__global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p, const __grid_constant__ SplitTail st) {
 #if LF_FL90
   constexpr int D = 32, NST = 2, QSLOTS = 1;
   constexpr int KV_ROW = BK * D * 4;
@@ -400,21 +438,61 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                     : (gcdInt(G + 1, qtp) == 1) ? 1
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip) -> bool {
-    const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
-    const int item = b + k * G;
-    if (item >= p.items) return false;
-    int qi;
-    if constexpr (ROW_HEADS) {
-      const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
-      h = rem / qtp; qi = rem - h * qtp; row0 = rg * 4;
+    if constexpr (SPLIT) {
+      const int c = (int)blockIdx.x;
+      int grp, qTile0;
+      if (k < st.qHeavy) {
+        const int qIdx = k * G + c;
+        if (qIdx < st.unsplitQ) { grp = qIdx / st.qtp; qTile0 = (qIdx - grp * st.qtp) * 4; }
+        else {
+          const int rem = qIdx - st.unsplitQ, qRem = st.qtp - 3;
+          const int sg = rem / qRem;
+          grp = (st.groups - st.S) + sg;
+          qTile0 = (rem - sg * qRem) * 4;
+        }
+        isTrip = false;
+      } else if (c < st.X) {
+        if (k > st.K) return false;
+        const int tIdx = (k - st.qHeavy) * st.X + c;
+        grp = (st.groups - st.S) + (tIdx >> 2);
+        qTile0 = 4 * (st.qtp - 3) + 3 * (tIdx & 3);
+        isTrip = true;
+      } else {
+        if (k >= st.K) return false;
+        const int qIdx = st.qHeavy * G + (k - st.qHeavy) * (G - st.X) + (c - st.X);
+        if (qIdx < st.unsplitQ) { grp = qIdx / st.qtp; qTile0 = (qIdx - grp * st.qtp) * 4; }
+        else {
+          const int rem = qIdx - st.unsplitQ, qRem = st.qtp - 3;
+          const int sg = rem / qRem;
+          grp = (st.groups - st.S) + sg;
+          qTile0 = (rem - sg * qRem) * 4;
+        }
+        isTrip = false;
+      }
+      if constexpr (ROW_HEADS) {
+        const int rg = grp / heads; h = grp - rg * heads; row0 = rg * 4;
+      } else {
+        h = grp / rg4; const int rg = grp - h * rg4; row0 = rg * 4;
+      }
+      q0 = qTile0 * BQ;
+      return true;
     } else {
-      const int hq = rg4 * qtp;
-      h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
-      qi = rem - rg * qtp; row0 = rg * 4;
+      const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
+      const int item = b + k * G;
+      if (item >= p.items) return false;
+      int qi;
+      if constexpr (ROW_HEADS) {
+        const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
+        h = rem / qtp; qi = rem - h * qtp; row0 = rg * 4;
+      } else {
+        const int hq = rg4 * qtp;
+        h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
+        qi = rem - rg * qtp; row0 = rg * 4;
+      }
+      isTrip = (qi >= nQuad);
+      q0 = (isTrip ? (nQuad * 4 + (qi - nQuad) * 3) : (qi * 4)) * BQ;
+      return true;
     }
-    isTrip = (qi >= nQuad);
-    q0 = (isTrip ? (nQuad * 4 + (qi - nQuad) * 3) : (qi * 4)) * BQ;
-    return true;
   };
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
@@ -595,8 +673,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 }
 
 // X85: 8-bit (E4M3 Q/K, FP16 V/Bias) R=4 rows x TQ=4 query tiles (PV_HACC EF16, NST=3, QSLOTS=1, 206,912 B SMEM).
-template <int LAST, bool ROW_HEADS, bool APPROX>
-__global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal) {
+template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT>
+__global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal, const __grid_constant__ SplitTail st) {
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 1;
   constexpr int K_BLK = 4 * BK * D;
@@ -637,50 +715,90 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
                     : (gcdInt(G + 1, qtp) == 1) ? 1
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip) -> bool {
-    int item;
-    if (bal.on) {
+    if constexpr (SPLIT) {
       const int c = (int)blockIdx.x;
-      if (k < bal.P) {
-        int b;
-        if (bal.d == 1) b = c;
+      int grp, qTile0;
+      if (k < st.qHeavy) {
+        const int qIdx = k * G + c;
+        if (qIdx < st.unsplitQ) { grp = qIdx / st.qtp; qTile0 = (qIdx - grp * st.qtp) * 4; }
         else {
-          const int a = (k / bal.L) % bal.d;
-          if (bal.dPow2) b = c ^ a;
-          else { b = c + a; if (b >= G) b -= G; }
+          const int rem = qIdx - st.unsplitQ, qRem = st.qtp - 3;
+          const int sg = rem / qRem;
+          grp = (st.groups - st.S) + sg;
+          qTile0 = (rem - sg * qRem) * 4;
         }
-        item = k * G + b;
+        isTrip = false;
+      } else if (c < st.X) {
+        if (k > st.K) return false;
+        const int tIdx = (k - st.qHeavy) * st.X + c;
+        grp = (st.groups - st.S) + (tIdx >> 2);
+        qTile0 = 4 * (st.qtp - 3) + 3 * (tIdx & 3);
+        isTrip = true;
       } else {
-        if (k * G + c >= p.items) return false;
-        const int j = k - bal.P;
-        const int x = j * G + c;
-        const int u = j * bal.E + (c < bal.E ? c : bal.E);
-        const int v = x - u;
-        const int D = (u < bal.HA ? u : bal.HA) + (v < bal.HB ? v : bal.HB);
-        const bool heavy = (c < bal.E) ? (u < bal.HA) : (v < bal.HB);
-        if (heavy) {
-          item = bal.P * G + D + nTrip * (D / nQuad);
-        } else {
-          const int rr = D + bal.totS - 1 - x;
-          item = bal.P * G + nQuad + rr + nQuad * (rr / nTrip);
+        if (k >= st.K) return false;
+        const int qIdx = st.qHeavy * G + (k - st.qHeavy) * (G - st.X) + (c - st.X);
+        if (qIdx < st.unsplitQ) { grp = qIdx / st.qtp; qTile0 = (qIdx - grp * st.qtp) * 4; }
+        else {
+          const int rem = qIdx - st.unsplitQ, qRem = st.qtp - 3;
+          const int sg = rem / qRem;
+          grp = (st.groups - st.S) + sg;
+          qTile0 = (rem - sg * qRem) * 4;
         }
+        isTrip = false;
       }
+      if constexpr (ROW_HEADS) {
+        const int rg = grp / heads; h = grp - rg * heads; row0 = rg * 4;
+      } else {
+        h = grp / rg4; const int rg = grp - h * rg4; row0 = rg * 4;
+      }
+      q0 = qTile0 * BQ;
+      return true;
     } else {
-      const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
-      item = b + k * G;
-      if (item >= p.items) return false;
+      int item;
+      if (bal.on) {
+        const int c = (int)blockIdx.x;
+        if (k < bal.P) {
+          int b;
+          if (bal.d == 1) b = c;
+          else {
+            const int a = (k / bal.L) % bal.d;
+            if (bal.dPow2) b = c ^ a;
+            else { b = c + a; if (b >= G) b -= G; }
+          }
+          item = k * G + b;
+        } else {
+          if (k * G + c >= p.items) return false;
+          const int j = k - bal.P;
+          const int x = j * G + c;
+          const int u = j * bal.E + (c < bal.E ? c : bal.E);
+          const int v = x - u;
+          const int D = (u < bal.HA ? u : bal.HA) + (v < bal.HB ? v : bal.HB);
+          const bool heavy = (c < bal.E) ? (u < bal.HA) : (v < bal.HB);
+          if (heavy) {
+            item = bal.P * G + D + nTrip * (D / nQuad);
+          } else {
+            const int rr = D + bal.totS - 1 - x;
+            item = bal.P * G + nQuad + rr + nQuad * (rr / nTrip);
+          }
+        }
+      } else {
+        const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
+        item = b + k * G;
+        if (item >= p.items) return false;
+      }
+      int qi;
+      if constexpr (ROW_HEADS) {
+        const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
+        h = rem / qtp; qi = rem - h * qtp; row0 = rg * 4;
+      } else {
+        const int hq = rg4 * qtp;
+        h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
+        qi = rem - rg * qtp; row0 = rg * 4;
+      }
+      isTrip = (qi >= nQuad);
+      q0 = (isTrip ? (nQuad * 4 + (qi - nQuad) * 3) : (qi * 4)) * BQ;
+      return true;
     }
-    int qi;
-    if constexpr (ROW_HEADS) {
-      const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
-      h = rem / qtp; qi = rem - h * qtp; row0 = rg * 4;
-    } else {
-      const int hq = rg4 * qtp;
-      h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
-      qi = rem - rg * qtp; row0 = rg * 4;
-    }
-    isTrip = (qi >= nQuad);
-    q0 = (isTrip ? (nQuad * 4 + (qi - nQuad) * 3) : (qi * 4)) * BQ;
-    return true;
   };
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
@@ -834,15 +952,22 @@ template <int LAST>
 static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, bool usePdl) {
   constexpr size_t SMEM = 198704;
   static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
+  static const bool flSplit16 = !(getenv("AF3_FL_SPLIT16") && !atoi(getenv("AF3_FL_SPLIT16")));
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
-  auto go = [&](auto rhTag, auto apTag) {
-    auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value>;
+  const int grid = std::min(p.items, sms);
+  const SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
+  auto go = [&](auto rhTag, auto apTag, auto spTag) {
+    auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value>;
     static thread_local bool ready = false;
     setSmemOnce4(k, ready, SMEM);
-    launchPdl4(k, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
+    launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, usePdl);
   };
-  if (useRh) { if (useApprox) go(std::true_type{}, std::true_type{}); else go(std::true_type{}, std::false_type{}); }
-  else       { if (useApprox) go(std::false_type{}, std::true_type{}); else go(std::false_type{}, std::false_type{}); }
+  auto goSp = [&](auto rhTag, auto apTag) {
+    if (st.on) go(rhTag, apTag, std::true_type{});
+    else       go(rhTag, apTag, std::false_type{});
+  };
+  if (useRh) { if (useApprox) goSp(std::true_type{}, std::true_type{}); else goSp(std::true_type{}, std::false_type{}); }
+  else       { if (useApprox) goSp(std::false_type{}, std::true_type{}); else goSp(std::false_type{}, std::false_type{}); }
 }
 
 void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
@@ -859,18 +984,24 @@ static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, 
   constexpr size_t SMEM = 206912;
   static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
   static const int flBal = getenv("AF3_FL_BAL") ? atoi(getenv("AF3_FL_BAL")) : 2;
+  static const bool flSplit16 = !(getenv("AF3_FL_SPLIT16") && !atoi(getenv("AF3_FL_SPLIT16")));
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   const int grid = std::min(p.items, sms);
   const bool balOn = (flBal == 1) || (flBal == 2 && !useApprox);
   const BalSched bal = balOn ? computeBalSched(p.n, p.items, grid) : BalSched{};
-  auto go = [&](auto rhTag, auto apTag) {
-    auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value>;
+  const SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
+  auto go = [&](auto rhTag, auto apTag, auto spTag) {
+    auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value>;
     static thread_local bool ready = false;
     setSmemOnce4(k, ready, SMEM);
-    launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SMEM, p, bal, stream, usePdl);
+    launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SMEM, p, bal, st, stream, usePdl);
   };
-  if (useRh) { if (useApprox) go(std::true_type{}, std::true_type{}); else go(std::true_type{}, std::false_type{}); }
-  else       { if (useApprox) go(std::false_type{}, std::true_type{}); else go(std::false_type{}, std::false_type{}); }
+  auto goSp = [&](auto rhTag, auto apTag) {
+    if (st.on) go(rhTag, apTag, std::true_type{});
+    else       go(rhTag, apTag, std::false_type{});
+  };
+  if (useRh) { if (useApprox) goSp(std::true_type{}, std::true_type{}); else goSp(std::true_type{}, std::false_type{}); }
+  else       { if (useApprox) goSp(std::false_type{}, std::true_type{}); else goSp(std::false_type{}, std::false_type{}); }
 }
 
 void launchStreamRows8_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
