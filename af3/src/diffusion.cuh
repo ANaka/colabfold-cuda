@@ -1343,29 +1343,27 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
 #endif
-  auto ldAct4 = [&](size_t off) -> float4 {
-    if constexpr (ACT16) {
-      const uint2* ptr = reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
-      uint2 u;
+  auto ldActBf = [&](size_t off) -> uint2 {
+    const uint2* ptr = reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
+    uint2 u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-      asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;\n"
-                   : "=r"(u.x), "=r"(u.y) : "l"(ptr), "l"(aPol) : "memory");
+    asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;\n"
+                 : "=r"(u.x), "=r"(u.y) : "l"(ptr), "l"(aPol) : "memory");
 #else
-      u = *ptr;
+    u = *ptr;
 #endif
-      return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
-                         __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
-    } else {
-      const float* ptr = act + off;
+    return u;
+  };
+  auto ldActF4 = [&](size_t off) -> float4 {
+    const float* ptr = act + off;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-      float4 r;
-      asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;\n"
-                   : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr), "l"(aPol) : "memory");
-      return r;
+    float4 r;
+    asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;\n"
+                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr), "l"(aPol) : "memory");
+    return r;
 #else
-      return *reinterpret_cast<const float4*>(ptr);
+    return *reinterpret_cast<const float4*>(ptr);
 #endif
-    }
   };
   auto stAct4 = [&](size_t off, float4 r) {
     if constexpr (ACT16) {
@@ -1398,12 +1396,14 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
   const bool inBounds = (K_TOK == 1) || (token < (size_t)period);
   const unsigned c0 = (unsigned)(lane * 4);
   const unsigned base = ((unsigned)sample * (unsigned)period + (unsigned)token) * 768u + c0;
-  float4 v[6];
+  float4 v[ACT16 ? 1 : 6];
+  uint2 vRaw[ACT16 ? 6 : 1];
   uint2 gCond[6], scCond[6], shCond[6];
   if (inBounds) {
 #pragma unroll
     for (int h = 0; h < 6; ++h) {
-      v[h] = ldAct4((size_t)base + h * 128);
+      if constexpr (ACT16) vRaw[h] = ldActBf((size_t)base + h * 128);
+      else                 v[h]    = ldActF4((size_t)base + h * 128);
       gCond[h] = __ldca(reinterpret_cast<const uint2*>(gate + token * (unsigned)ldg + c0 + h * 128));
       if constexpr (PRE_ALL) {
         scCond[h] = __ldca(reinterpret_cast<const uint2*>(scale + token * (unsigned)lds + c0 + h * 128));
@@ -1423,15 +1423,18 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
       shCond[h] = __ldca(reinterpret_cast<const uint2*>(shift + token * (unsigned)lds + c0 + h * 128));
     }
   }
+  float4 vu[6];
 #pragma unroll
   for (int h = 0; h < 6; ++h) {
+    float4 cur = ACT16 ? affn90::bf2f4(vRaw[h]) : v[ACT16 ? 0 : h];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const float sgv = RAW ? sigm(__half2float(reinterpret_cast<const half*>(&gCond[h])[j]))
                             : sigmH(__half2float(reinterpret_cast<const half*>(&gCond[h])[j]));
-      reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&upd[h])[j]) * sgv;
+      reinterpret_cast<float*>(&cur)[j] += __half2float(reinterpret_cast<const half*>(&upd[h])[j]) * sgv;
     }
-    stAct4((size_t)base + h * 128, v[h]);
+    stAct4((size_t)base + h * 128, cur);
+    vu[h] = cur;
   }
   auto adjacent = [](float x) { return x + __shfl_xor_sync(~0u, x, 1); };
   auto sum4 = [](float4 x) { return x.x + x.y + x.z + x.w; };
@@ -1439,8 +1442,8 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
   float s[3], ss[3];
 #pragma unroll
   for (int j = 0; j < 3; ++j) {
-    s[j]  = adjacent(sum4(v[2 * j])) + adjacent(sum4(v[2 * j + 1]));
-    ss[j] = adjacent(sq4(v[2 * j]))  + adjacent(sq4(v[2 * j + 1]));
+    s[j]  = adjacent(sum4(vu[2 * j])) + adjacent(sum4(vu[2 * j + 1]));
+    ss[j] = adjacent(sq4(vu[2 * j]))  + adjacent(sq4(vu[2 * j + 1]));
   }
 #pragma unroll
   for (int o = 16; o > 1; o >>= 1) {
@@ -1458,7 +1461,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
       float ov[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
+        const float norm = (reinterpret_cast<float*>(&vu[h])[j] - mean) * inv;
         const float scv = RAW ? __half2float(reinterpret_cast<const half*>(&scCond[h])[j])
                               : sigmH(__half2float(reinterpret_cast<const half*>(&scCond[h])[j]));
         const float sh = __half2float(reinterpret_cast<const half*>(&shCond[h])[j]);
@@ -1472,7 +1475,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
       uint2 packed;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
+        const float norm = (reinterpret_cast<float*>(&vu[h])[j] - mean) * inv;
         const float scv = RAW ? __half2float(reinterpret_cast<const half*>(&scCond[h])[j])
                               : sigmH(__half2float(reinterpret_cast<const half*>(&scCond[h])[j]));
         const float sh = __half2float(reinterpret_cast<const half*>(&shCond[h])[j]);
@@ -1494,29 +1497,27 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
 #endif
-  auto ldAct4 = [&](size_t off) -> float4 {
-    if constexpr (ACT16) {
-      const uint2* ptr = reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
-      uint2 u;
+  auto ldActBf = [&](size_t off) -> uint2 {
+    const uint2* ptr = reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
+    uint2 u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-      asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;\n"
-                   : "=r"(u.x), "=r"(u.y) : "l"(ptr), "l"(aPol) : "memory");
+    asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;\n"
+                 : "=r"(u.x), "=r"(u.y) : "l"(ptr), "l"(aPol) : "memory");
 #else
-      u = *ptr;
+    u = *ptr;
 #endif
-      return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
-                         __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
-    } else {
-      const float* ptr = act + off;
+    return u;
+  };
+  auto ldActF4 = [&](size_t off) -> float4 {
+    const float* ptr = act + off;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-      float4 r;
-      asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;\n"
-                   : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr), "l"(aPol) : "memory");
-      return r;
+    float4 r;
+    asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;\n"
+                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr), "l"(aPol) : "memory");
+    return r;
 #else
-      return *reinterpret_cast<const float4*>(ptr);
+    return *reinterpret_cast<const float4*>(ptr);
 #endif
-    }
   };
   auto stAct4 = [&](size_t off, float4 r) {
     if constexpr (ACT16) {
@@ -1545,24 +1546,21 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int c = warp * 256 + lane * 4;
   const size_t token = blockIdx.x;
-  float4 v[NS][2];
-  float preG[2][4], preSc[2][4], preSh[2][4];
+  float4 v[ACT16 ? 1 : NS][ACT16 ? 1 : 2];
+  uint2 vRaw[ACT16 ? NS : 1][ACT16 ? 2 : 1];
+  uint2 gRaw[2], scRaw[2], shRaw[2];
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     const int col = c + h * 128;
-    const uint2 g = __ldg(reinterpret_cast<const uint2*>(gate + token * ldg + col));
-    const uint2 sc = __ldg(reinterpret_cast<const uint2*>(scale + token * lds + col));
-    const uint2 sh = __ldg(reinterpret_cast<const uint2*>(shift + token * lds + col));
+    gRaw[h]  = __ldg(reinterpret_cast<const uint2*>(gate  + token * ldg + col));
+    scRaw[h] = __ldg(reinterpret_cast<const uint2*>(scale + token * lds + col));
+    shRaw[h] = __ldg(reinterpret_cast<const uint2*>(shift + token * lds + col));
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const float gv = __half2float(reinterpret_cast<const half*>(&g)[j]);
-      preG[h][j] = RAW ? sigm(gv) : sigmH(gv);
-      const float sv = __half2float(reinterpret_cast<const half*>(&sc)[j]);
-      preSc[h][j] = RAW ? sv : sigmH(sv);
-      preSh[h][j] = __half2float(reinterpret_cast<const half*>(&sh)[j]);
+    for (int sm = 0; sm < NS; ++sm) {
+      const size_t off = ((size_t)sm * period + token) * 768 + c + h * 128;
+      if constexpr (ACT16) vRaw[sm][h] = ldActBf(off);
+      else                 v[sm][h]    = ldActF4(off);
     }
-#pragma unroll
-    for (int sm = 0; sm < NS; ++sm) { v[sm][h] = ldAct4(((size_t)sm * period + token) * 768 + c + h * 128); }
   }
   PDL_WAIT(); PDL_TRIGGER();
   uint2 upd[NS][2];
@@ -1571,16 +1569,28 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
 #pragma unroll
     for (int h = 0; h < 2; ++h) { upd[sm][h] = *reinterpret_cast<const uint2*>(y + ((size_t)sm * period + token) * 768 + c + h * 128); }
   }
+  float preG[2][4];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float gv = __half2float(reinterpret_cast<const half*>(&gRaw[h])[j]);
+      preG[h][j] = RAW ? sigm(gv) : sigmH(gv);
+    }
+  }
+  float4 vu[NS][2];
   float s[NS], ss[NS];
 #pragma unroll
   for (int sm = 0; sm < NS; ++sm) {
     s[sm] = 0.f; ss[sm] = 0.f;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
-      float* vv = reinterpret_cast<float*>(&v[sm][h]);
+      float4 cur = ACT16 ? affn90::bf2f4(vRaw[sm][h]) : v[ACT16 ? 0 : sm][ACT16 ? 0 : h];
+      float* vv = reinterpret_cast<float*>(&cur);
 #pragma unroll
       for (int j = 0; j < 4; ++j) { vv[j] += __half2float(reinterpret_cast<const half*>(&upd[sm][h])[j]) * preG[h][j]; }
-      stAct4(((size_t)sm * period + token) * 768 + c + h * 128, v[sm][h]);
+      stAct4(((size_t)sm * period + token) * 768 + c + h * 128, cur);
+      vu[sm][h] = cur;
       float hs = vv[0] + vv[1] + vv[2] + vv[3], hq = vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2] + vv[3] * vv[3];
       s[sm] += hs + __shfl_xor_sync(~0u, hs, 1); ss[sm] += hq + __shfl_xor_sync(~0u, hq, 1);
     }
@@ -1592,6 +1602,16 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
     if (!lane) { red[warp][sm] = make_float2(s[sm], ss[sm]); }
   }
   __syncthreads();
+  float preSc[2][4], preSh[2][4];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float sv = __half2float(reinterpret_cast<const half*>(&scRaw[h])[j]);
+      preSc[h][j] = RAW ? sv : sigmH(sv);
+      preSh[h][j] = __half2float(reinterpret_cast<const half*>(&shRaw[h])[j]);
+    }
+  }
 #pragma unroll
   for (int sm = 0; sm < NS; ++sm) {
     const float mean = (red[0][sm].x + red[1][sm].x + red[2][sm].x) * (1.f / 768.f);
@@ -1599,7 +1619,7 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
     const size_t base = ((size_t)sm * period + token) * 768 + c;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
-      const float* vv = reinterpret_cast<const float*>(&v[sm][h]);
+      const float* vv = reinterpret_cast<const float*>(&vu[sm][h]);
       float ov[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) { ov[j] = preSc[h][j] * ((vv[j] - mean) * inv) + preSh[h][j]; }
@@ -1651,12 +1671,19 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
             if (sampleGridOk && !out2 && adalnS8 && (!A16 || preCond)) {
               static const int preActEnv = getenv("AF3_PREACT") ? atoi(getenv("AF3_PREACT")) : -1;
-              const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= 32 * tri90::smCount());
-              static const int gaaTok = getenv("AF3_GAA_TOK") ? atoi(getenv("AF3_GAA_TOK")) : 0;
+              const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= (A16 ? 64 : 32) * tri90::smCount());
+              static const int gaaTokEnv = getenv("AF3_GAA_TOK") ? atoi(getenv("AF3_GAA_TOK")) : -1;
+              const int gaaTok = gaaTokEnv >= 0 ? gaaTokEnv : ((A16 && period > 448) ? 1 : 0);
               static const int gaaL2 = getenv("AF3_GAA_L2") ? atoi(getenv("AF3_GAA_L2")) : -1;
               using A = cuda::access_property;
               const uint64_t aProp = static_cast<uint64_t>((gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? A{A::persisting{}} : A{});
               if ((gaaTok & 1) && preCond && preAct && pdl8) {
+                static const bool carve8 = [] {
+                  if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
+                    cudaFuncSetAttribute(gatedAddAdaLnTokK<R, true, A16>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                  return true;
+                }();
+                (void)carve8;
                 pdlLaunch(gatedAddAdaLnTokK<R, true, A16>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp);
                 return;
               }
@@ -1718,7 +1745,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if (sampleGridOk && (!fp8TriHopper() || adalnS8) && (!A16 || (preCond2 && !out2))) {
             const bool preCond = preCond2;
             static const int preActEnv = getenv("AF3_PREACT") ? atoi(getenv("AF3_PREACT")) : -1;
-            const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= 32 * tri90::smCount());
+            const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= (A16 ? 64 : 32) * tri90::smCount());
             static const int gaaL2 = getenv("AF3_GAA_L2") ? atoi(getenv("AF3_GAA_L2")) : -1;
             using A = cuda::access_property;
             const uint64_t aProp = static_cast<uint64_t>((gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? A{A::persisting{}} : A{});
@@ -3545,17 +3572,11 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
                M.flag(Dd + ".blocks.0.diffusionNoResidual") };
   bool preNorm0 = C == 128 && !d.blocks.empty();
   const int c16m = atomC16Mode(q1);
-  static const bool diffBndDec = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
-  static const bool s5Dec = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
-  static const bool foldDec = !(getenv("AF3_ATOM_FOLD") && !atoi(getenv("AF3_ATOM_FOLD")));
-  static const bool sactDec = !(getenv("AF3_ATOM_SACT") && !atoi(getenv("AF3_ATOM_SACT")));
   bool decUp0 = false;
   if (!d.blocks.empty()) { int i0 = C * 2; upGatedTransition1(Dd + ".blocks.0", C, i0, decUp0); }
-  const int naDec = (preNorm0 && NS == 5 && affn90::useLn(C, C * 2, qRows)) ? affn90::atomsTileN(qRows, false) : 64;
-  const bool decC16 = c16m > 0 && preNorm0 && ATOM_HALF && !ADA_RAW && diffBndDec && s5Dec && foldDec && sactDec &&
-                      !st.noResidual && !d.blocks[0].chained && d.blocks[0].qScale16 != nullptr && !decUp0 &&
-                      !part && R == (size_t)NS * q1 && NS == 5 && d.heads * d.D == 128 &&
-                      affn90::useQkvLn(C, d.heads * d.D, qRows) && (naDec == 80 || naDec == 96);
+  const bool decC16 = preNorm0 && atomC16Capable(qRows, q1, C, d.heads * d.D, decUp0, st.noResidual,
+                                                 d.blocks[0].chained, d.blocks[0].qScale16 != nullptr,
+                                                 false, part, R);
   const bool decAct16 = decC16 && c16m >= 2;
   __nv_bfloat16* actBf16 = decAct16 ? scratch<__nv_bfloat16>("ab.act16", qRows * C) : nullptr;
   auto launchSkip = [&](auto typeTag) {

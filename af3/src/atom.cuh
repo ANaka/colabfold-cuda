@@ -2547,6 +2547,33 @@ inline const Chirality& chirality(size_t atoms) {           // the inverted inde
 }
 // The encoder's per-step part: the activation from (scaled) positions, the blocks, the
 // per-token aggregation. Fills o.skip and o.tokenAct.
+inline bool atomC16Capable(size_t qRows, size_t q1, int C, int Wd, bool up0, bool noRes,
+                           bool chained0, bool hasScale16, bool chiral, bool part, size_t R) {
+#if !defined(LF_AF3_MAIN_TU)
+  (void)qRows; (void)q1; (void)C; (void)Wd; (void)up0; (void)noRes;
+  (void)chained0; (void)hasScale16; (void)chiral; (void)part; (void)R;
+  return false;
+#else
+  if (atomC16Mode(q1) <= 0) return false;
+  if (!ATOM_HALF || ADA_RAW || chiral || noRes || chained0 || !hasScale16 || up0 || part) return false;
+  if (NS != 5 || q1 == 0 || qRows != (size_t)NS * q1 || R != qRows || C != 128 || Wd != 128) return false;
+  static const bool diffBnd = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
+  static const bool s5Env = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
+  static const bool foldEnv = !(getenv("AF3_ATOM_FOLD") && !atoi(getenv("AF3_ATOM_FOLD")));
+  static const bool regActEnv = !(getenv("AF3_ATOM_REGACT") && !atoi(getenv("AF3_ATOM_REGACT")));
+  static const bool qkvPreEnv = !(getenv("AF3_ATOM_QKVPRE") && !atoi(getenv("AF3_ATOM_QKVPRE")));
+  static const int affntOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
+  static const int aqkvtOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
+  static const int sactMode = getenv("AF3_ATOM_SACT") ? atoi(getenv("AF3_ATOM_SACT")) : 1;
+  if (!diffBnd || !s5Env || !foldEnv || !regActEnv || !qkvPreEnv || !affntOn || !aqkvtOn) return false;
+  if (!affn90::useLn(C, C * 2, qRows) || !affn90::useQkvLn(C, Wd, qRows)) return false;
+  const int naFfn = (affntOn == 80 || affntOn == 96) ? affntOn : affn90::atomsTileN(qRows, false);
+  const int naQkv = (aqkvtOn == 80 || aqkvtOn == 96) ? aqkvtOn : affn90::atomsTileN(qRows, false);
+  if ((naFfn != 80 && naFfn != 96) || (naQkv != 80 && naQkv != 96)) return false;
+  if (!(sactMode == 1 || (sactMode == 2 && naFfn == 80))) return false;
+  return true;
+#endif
+}
 inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPositions, const float* snProj = nullptr) {
   AtomShape sh = atomShape();
   int C = o.C;
@@ -2557,17 +2584,12 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   bool chiral = atomPositions && hasW(E + ".atomChiralToFeatures");
   bool preNorm0 = atomPositions && C == 128 && !o.blocks.empty();
   const int c16m = atomC16Mode(q1);
-  static const bool diffBndEnc = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
-  static const bool s5Enc = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
-  static const bool foldEnc = !(getenv("AF3_ATOM_FOLD") && !atoi(getenv("AF3_ATOM_FOLD")));
-  static const bool sactEnc = !(getenv("AF3_ATOM_SACT") && !atoi(getenv("AF3_ATOM_SACT")));
   bool encUp0 = false;
   if (!o.blocks.empty()) { int i0 = C * 2; upGatedTransition1(E + ".blocks.0", C, i0, encUp0); }
-  const int naEnc = (preNorm0 && NS == 5 && affn90::useLn(C, C * 2, qRows)) ? affn90::atomsTileN(qRows, false) : 64;
-  const bool encC16 = c16m > 0 && preNorm0 && ATOM_HALF && !ADA_RAW && !chiral && diffBndEnc && s5Enc && foldEnc && sactEnc &&
-                      !o.noResidual && !o.blocks[0].chained && o.blocks[0].qScale16 != nullptr && !encUp0 &&
-                      !(ATOM_S1 > ATOM_S0 && NS == 1) && NS == 5 && o.heads * o.D == 128 &&
-                      affn90::useQkvLn(C, o.heads * o.D, qRows) && (naEnc == 80 || naEnc == 96);
+  const bool encPart = ATOM_S1 > ATOM_S0 && NS == 1;
+  const bool encC16 = preNorm0 && atomC16Capable(qRows, q1, C, o.heads * o.D, encUp0, o.noResidual,
+                                                 o.blocks[0].chained, o.blocks[0].qScale16 != nullptr,
+                                                 chiral, encPart, qRows);
   const bool encAct16 = encC16 && c16m >= 2;
   __nv_bfloat16* actBf16 = encAct16 ? scratch<__nv_bfloat16>("ab.act16", qRows * C) : nullptr;
   if (atomPositions) {
