@@ -179,15 +179,20 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
 // H100 PCIe (CUDA 12.8) C=128 BF16 cuBLASLt tile table for square triangle contractions where Lt beats cublasGemmStridedBatchedEx
-// (keeps StridedEx for C>=256 wide models and np=1408 where StridedEx wins). Deterministic zero-workspace splitk=1 plans (byte-exact).
+// (keeps StridedEx for C>=256 wide models and np=1408 where StridedEx wins on real activations). Deterministic zero-workspace splitk=1 plans.
 inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                            const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p) {
   static const bool on = !(getenv("AF3_TC16_LT") && !atoi(getenv("AF3_TC16_LT"))) && hopperKernels();
   if (!on || C != 128 || np <= 272 || ldA < np || ldC != ldA || csA != (size_t)ldA * ldA || csC != csA || (double)np * np * np >= 1e10) return false;
   static const int tileEnv = getenv("AF3_TC16_LT_TILE") ? atoi(getenv("AF3_TC16_LT_TILE")) : -1;
-  // Real-fold ABBA verified on H100 PCIe (CUDA 12.8) + 128B-aligned ldA:
-  // np=800 (ld=832) tile 421 (-44.4 ms), np=1008 (ld=1024) StridedEx (-46.8 ms), np=1200 (ld=1216) tile 227 (-150.9 ms).
-  const int wantTile = tileEnv >= 0 ? tileEnv : (np == 800 ? 421 : np == 1200 ? 227 : np == 2048 ? 29 : 0);
+  // Real-fold ABBA verified on H100 PCIe 350W (CUDA 12.8), gated on both (np, ldA):
+  // (608,608)->30 (-6.2ms), (800,832)->421, (1008,1024)->406 (-15.2ms), (1200,1216)->201 (-26.3ms), (2048,2048)->29.
+  const int wantTile = tileEnv >= 0 ? tileEnv :
+      (np == 608 && ldA == 608 ? 30 :
+       np == 800 && ldA == 832 ? 421 :
+       np == 1008 && ldA == 1024 ? 406 :
+       np == 1200 && ldA == 1216 ? 201 :
+       np == 2048 && ldA == 2048 ? 29 : 0);
   if (!wantTile) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;

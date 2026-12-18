@@ -20,6 +20,16 @@ inline LF_TLS bool TOK90_V512 = false;
 void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
             float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
             bool* ranOut, cudaStream_t stream, bool usePdl, bool approx, bool v512);
+inline bool tok6wgQt7(int sms) {
+  static const bool on = !(getenv("AF3_TOK_6WG_400") && !atoi(getenv("AF3_TOK_6WG_400")));
+  static const int tok6wg = getenv("AF3_TOK_6WG") ? atoi(getenv("AF3_TOK_6WG")) : (sms >= 132 ? 2 : (sms >= 114 ? 3 : 0));
+  return on && tok6wg > 0 && sms >= 114;
+}
+inline bool tokR4HaccOn(int sms) {
+  static const bool r4 = !(getenv("AF3_TOK_R4_200") && !atoi(getenv("AF3_TOK_R4_200")));
+  static const bool ha = !(getenv("AF3_TOK_R4_HACC") && !atoi(getenv("AF3_TOK_R4_HACC")));
+  return r4 && ha && sms >= 114;
+}
 inline bool wantV512(int n, int heads, int D, size_t rows) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads; (void)D; (void)rows; return false;
@@ -29,9 +39,12 @@ inline bool wantV512(int n, int heads, int D, size_t rows) {
   static const bool tokPvHacc = !(getenv("AF3_TOK_PV_HACC") && !atoi(getenv("AF3_TOK_PV_HACC")));
   static const int tok2x2Pipe = getenv("AF3_TOK_2X2_PIPE") ? atoi(getenv("AF3_TOK_2X2_PIPE")) : 1;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  const bool nOk = (n >= 577 && n <= 1400) ||
+                   (n >= 385 && n <= 448 && tok6wgQt7(sms)) ||
+                   (n >= 193 && n <= 208 && tokR4HaccOn(sms));
   return on && tok2x2 && tokPvHacc && tok2x2Pipe >= 1 && hopperKernels() && sms >= 114 &&
          lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-         rows == 5 && heads == 16 && D == 48 && n >= 577 && n <= 1400;
+         rows == 5 && heads == 16 && D == 48 && nOk;
 #endif
 }
 template <bool QKV = false>
@@ -43,7 +56,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
 #endif
   unsigned* ovf = nullptr;
   const bool approx = lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
-  if ((allowHacc && n >= 577) || approx) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
+  if ((allowHacc && n >= 193) || approx) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
   tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, allowHacc, ovf, &TOK90_RAN, STREAM, pdlOn(), approx, TOK90_V512);
 }
 inline bool use(int n, size_t rows) {
@@ -157,6 +170,126 @@ FL90_DEVI void tokCheckApproxOvf(__half2 peaks, float l0, float l1, int i0, int 
     const bool bad0 = (i0 < n) && ((pc & 0x00008000u) || !isfinite(l0) || !(l0 > 0.f));
     const bool bad1 = (i1 < n) && ((pc & 0x80000000u) || !isfinite(l1) || !(l1 > 0.f));
     if ((bad0 || bad1) && pvOvf) atomicExch(pvOvf, 1u);
+  }
+}
+FL90_DEVI void mmaO_H(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n32k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+FL90_DEVI void mmaO16_H(uint32_t (&d)[4], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n16k16.f16.f16.f16 {%0,%1,%2,%3}, {%4,%5,%6,%7}, %8, 1, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+FL90_DEVI void fenceH4(uint32_t (&d)[4]) {
+  asm volatile("" : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]));
+}
+FL90_DEVI void tokFenceH8(uint32_t (&d)[8]) {
+  asm volatile("" : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]));
+}
+// 2-op token exp2 for FP16 PV_HACC (--approx) paired with V/512 and *512 inverse:
+// q(-4) = 29.25, q(+0.5) = 680 -> q*(V/512) has 6% more FP16 accum headroom than 3-op ex2h2Tok192a;
+// last zero at d = -23.828 (-19.83 below max); exponential-only TV <1.975% (tight <1.815%) for <=1400-way
+// rows with d <= +0.5 and >=1 entry d >= -4.5 at fixed d (excludes Wv/V rounding, rescale & accum effects).
+FL90_DEVI uint32_t ex2h2Tok05f5(uint32_t d) {
+  uint32_t r;
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(d), "r"(0x00400040u), "r"(0x05f505f5u));
+  asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(r) : "r"(r));
+  return r;
+}
+template <bool APPROX>
+FL90_DEVI uint32_t tokExp(uint32_t d) {
+  if constexpr (APPROX) return ex2h2Tok05f5(d);
+  else                  return ex2h2(d);
+}
+template <bool PV_HACC> struct TokPvAcc {
+  float o0[16], o1[8];
+  FL90_DEVI void zero() {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o0[i] = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o1[i] = 0.f;
+  }
+  FL90_DEVI void fence() { fenceF(o0); fenceF(o1); }
+  FL90_DEVI void scale(float c0, float c1) {
+#pragma unroll
+    for (int et = 0; et < 4; ++et) { o0[4 * et] *= c0; o0[4 * et + 1] *= c0; o0[4 * et + 2] *= c1; o0[4 * et + 3] *= c1; }
+#pragma unroll
+    for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
+  }
+  FL90_DEVI void mma(const uint32_t* z, uint64_t dv64, uint64_t dv32) { mmaO(o0, z, dv64); mmaO16(o1, z, dv32); }
+  template <bool APPROX = false> FL90_DEVI void checkOvf(unsigned*) const {}
+  FL90_DEVI void load4(int et, float& a0, float& a1, float& b0, float& b1) const {
+    const float* op = et < 4 ? (o0 + 4 * et) : (o1 + 4 * (et - 4));
+    a0 = op[0]; a1 = op[1]; b0 = op[2]; b1 = op[3];
+  }
+};
+template <> struct TokPvAcc<true> {
+  uint32_t o0[8], o1[4];
+  FL90_DEVI void zero() {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o0[i] = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) o1[i] = 0u;
+  }
+  FL90_DEVI void fence() { tokFenceH8(o0); fenceH4(o1); }
+  FL90_DEVI void scaleH2(uint32_t c0u, uint32_t c1u) {
+    const __half2 c0h = asH2(c0u), c1h = asH2(c1u);
+#pragma unroll
+    for (int et = 0; et < 4; ++et) { o0[2 * et] = asU32(__hmul2(asH2(o0[2 * et]), c0h)); o0[2 * et + 1] = asU32(__hmul2(asH2(o0[2 * et + 1]), c1h)); }
+#pragma unroll
+    for (int et = 0; et < 2; ++et) { o1[2 * et] = asU32(__hmul2(asH2(o1[2 * et]), c0h)); o1[2 * et + 1] = asU32(__hmul2(asH2(o1[2 * et + 1]), c1h)); }
+  }
+  FL90_DEVI void scale(float c0, float c1) {
+    scaleH2(asU32(__float2half2_rn(c0)), asU32(__float2half2_rn(c1)));
+  }
+  FL90_DEVI void mma(const uint32_t* z, uint64_t dv64, uint64_t dv32) { mmaO_H(o0, z, dv64); mmaO16_H(o1, z, dv32); }
+  template <bool APPROX = false>
+  FL90_DEVI void checkOvf(unsigned* pvOvf) const {
+    // 3-chain 4+4+4 HMNMX2.NAN |a|,|b| + VHMNMX.NAN |a|,|b|,acc (7 ops vs 36, bit-identical).
+    auto leaf = [](uint32_t a, uint32_t b) __attribute__((always_inline)) { return __hmax2_nan(__habs2(asH2(a)), __habs2(asH2(b))); };
+    auto step = [](__half2 acc, uint32_t a, uint32_t b) __attribute__((always_inline)) { return __hmax2_nan(__hmax2_nan(__habs2(asH2(a)), __habs2(asH2(b))), acc); };
+    const __half2 m0 = step(leaf(o0[0], o0[1]), o0[2], o0[3]);
+    const __half2 m1 = step(leaf(o0[4], o0[5]), o0[6], o0[7]);
+    const __half2 m2 = step(leaf(o1[0], o1[1]), o1[2], o1[3]);
+    const __half2 fin = __hmax2_nan(__hmax2_nan(m0, m1), m2);
+    if ((tokExpCarry2(asU32(fin)) & 0x80008000u) && pvOvf) atomicExch(pvOvf, 1u);
+  }
+  FL90_DEVI void load4(int et, float& a0, float& a1, float& b0, float& b1) const {
+    const float2 p0 = __half22float2(asH2(et < 4 ? o0[2 * et]     : o1[2 * (et - 4)]));
+    const float2 p1 = __half22float2(asH2(et < 4 ? o0[2 * et + 1] : o1[2 * (et - 4) + 1]));
+    a0 = p0.x; a1 = p0.y; b0 = p1.x; b1 = p1.y;
+  }
+};
+template <bool PV_HACC, int FIRST_M, bool APPROX = false>
+FL90_DEVI void tokUpdatePeaks(const __half2& x0, const __half2& x1, __half2& peaks, __half2& threshold,
+                              TokPvAcc<PV_HACC>& acc, float& l0, float& l1) {
+  const uint32_t over = APPROX
+      ? (__hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))
+      : (__hgt2_mask(x0, __low2half2(threshold))  | __hgt2_mask(x1, __high2half2(threshold)));
+  if (FIRST_M == 1 || __any_sync(~0u, over)) {
+    __half2 both = APPROX ? __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1)) : __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+    both = APPROX ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)) : __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+    both = APPROX ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2)) : __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+    if constexpr (PV_HACC) {
+      // Shift peaks by +4.f -> P_j = exp2(s_j - (m+4)) = 2^-4 * exp2(s_j - m) (6.6x FP16 accum headroom; 2^-4 cancels in o/l!)
+      const float2 bf = __half22float2(both);
+      const __half2 sh = __halves2half2(__float2half_rn(bf.x + 4.f), __float2half_rn(bf.y + 4.f));
+      both = (FIRST_M == 1) ? sh : (APPROX ? __hmax2_nan(sh, peaks) : __hmax2(sh, peaks));
+    } else {
+      both = APPROX ? __hmax2_nan(both, peaks) : __hmax2(both, peaks);
+    }
+    const float2 nf = __half22float2(both);
+    if constexpr (FIRST_M != 1) {
+      const float2 of = __half22float2(peaks);
+      const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
+      acc.scale(c0, c1);
+      l0 *= c0; l1 *= c1;
+    }
+    constexpr float thDelta = PV_HACC ? 0.5f : 8.f;
+    threshold = __halves2half2(__float2half_rd(nf.x + thDelta), __float2half_rd(nf.y + thDelta));
+    peaks = both;
   }
 }
 #endif
@@ -1435,7 +1568,7 @@ struct LayR4W {
 // 1-wave 4-WG token attention for 4-tile lengths (193..208, e.g. L=200): 80 CTAs = 1 CTA/SM on 132 SMs,
 // half the K/V traffic vs R=2 (160 CTAs), all 4 tiles + Q + G resident simultaneously with zero mid-kernel
 // __syncthreads() and full QK(t+1)/PV(t) pipelining (512 thr -> REG128 budget).
-template <bool E8, bool APPROX = false>
+template <bool E8, bool PV_HACC = false, bool APPROX = false>
 __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant__ R2TailParams p) {
 #if LF_FL90
   using L = LayR4W;
@@ -1544,14 +1677,9 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
     qa[ks][2] = sc2(r4[2], qb1); qa[ks][3] = sc2(r4[3], qb1);
   }
 
-  float o0[16], o1[8];
-#pragma unroll
-  for (int i = 0; i < 16; ++i) o0[i] = 0.f;
-#pragma unroll
-  for (int i = 0; i < 8; ++i) o1[i] = 0.f;
+  TokPvAcc<PV_HACC> acc; acc.zero();
   float l0 = 0.f, l1 = 0.f;
-  __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0;
-  uint32_t threshold = 0u;
+  __half2 peaks = __float2half2_rn(-INFINITY), threshold{};
 
   auto loadAndQK = [&](auto& S, uint32_t st, int t) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
@@ -1587,34 +1715,14 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
     }
     wgCommit();
   };
-  auto softmaxAndScale = [&](auto& S, int t) {
+  auto softmaxAndScale = [&](auto& S, auto firstTag) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
+    constexpr int FIRST_M = decltype(firstTag)::value;
     fenceR(S);
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
     for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
-    __half2 both = tokMax2<APPROX>(__lows2half2(x0, x1), __highs2half2(x0, x1));
-    const uint32_t over = APPROX ? __hgtu2_mask(both, asH2(threshold)) : __hgt2_mask(both, asH2(threshold));
-    if (t == 0 || __any_sync(~0u, over)) {
-      both = tokMax2<APPROX>(both, __shfl_xor_sync(~0u, both, 1));
-      both = tokMax2<APPROX>(both, __shfl_xor_sync(~0u, both, 2));
-      const float t0 = __low2float(both), t1 = __high2float(both);
-      float mx0 = __low2float(hn0), mx1 = __low2float(hn1);
-      if (t == 0) { mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1)); }
-      else {
-        const float n0 = __half2float(__float2half(APPROX ? ((isnan(mx0) || isnan(t0)) ? NAN : fmaxf(mx0, t0)) : fmaxf(mx0, t0)));
-        const float n1 = __half2float(__float2half(APPROX ? ((isnan(mx1) || isnan(t1)) ? NAN : fmaxf(mx1, t1)) : fmaxf(mx1, t1)));
-        const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
-        mx0 = n0; mx1 = n1;
-#pragma unroll
-        for (int et = 0; et < 4; ++et) { o0[4 * et] *= c0; o0[4 * et + 1] *= c0; o0[4 * et + 2] *= c1; o0[4 * et + 3] *= c1; }
-#pragma unroll
-        for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
-        l0 *= c0; l1 *= c1;
-      }
-      threshold = asU32(__halves2half2(__float2half_rd(mx0 + 8.f), __float2half_rd(mx1 + 8.f)));
-      hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
-    }
+    tokUpdatePeaks<PV_HACC, FIRST_M, APPROX>(x0, x1, peaks, threshold, acc, l0, l1);
   };
   auto issuePVAndSumL = [&](auto& S, uint32_t st) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
@@ -1623,19 +1731,21 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
     float p0, p1;
     __half2 a[keys / 16], b[keys / 16];
     const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + (compactT ? L::PL32_T : PL32));
-    fenceF(o0); fenceF(o1);
+    const __half2 hn0 = __low2half2(peaks), hn1 = __high2half2(peaks);
+    acc.fence();
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
       auto z = S + kk * 4;
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        z[j] = tokShortExp<APPROX>(asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0)));
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t d = asU32(__hsub2(asH2(z[j]), j & 1 ? hn1 : hn0));
+        z[j] = PV_HACC ? tokExp<APPROX>(d) : tokShortExp<APPROX>(d);
+      }
       a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
       b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
       wgFence();
-      mmaO(o0, z, dv64 + (uint64_t)(kk * 64));
-      mmaO16(o1, z, dv32 + (uint64_t)(kk * 32));
+      acc.mma(z, dv64 + (uint64_t)(kk * 64), dv32 + (uint64_t)(kk * 32));
     }
     wgCommit();
     if constexpr (keys == 16) {
@@ -1659,35 +1769,36 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
   barWait(full + 0, 0);
   loadAndQK(S0, st0, 0);
   wgWait0();
-  softmaxAndScale(S0, 0);
+  softmaxAndScale(S0, std::integral_constant<int, 1>{});
 
   issuePVAndSumL(S0, st0);
   barWait(full + 1, 0);
   loadAndQK(S1, st1, 1);
   wgWait0();
-  fenceF(o0); fenceF(o1);
-  softmaxAndScale(S1, 1);
+  acc.fence();
+  softmaxAndScale(S1, std::integral_constant<int, 0>{});
 
   issuePVAndSumL(S1, st1);
   barWait(full + 2, 0);
   loadAndQK(S0, st2, 2);
   wgWait0();
-  fenceF(o0); fenceF(o1);
-  softmaxAndScale(S0, 2);
+  acc.fence();
+  softmaxAndScale(S0, std::integral_constant<int, 0>{});
 
   issuePVAndSumL(S0, st2);
   barWait(full + 3, 0);
   uint32_t S3[4];
   loadAndQK(S3, st3, 3);
   wgWait0();
-  fenceF(o0); fenceF(o1);
-  softmaxAndScale(S3, 3);
+  acc.fence();
+  softmaxAndScale(S3, std::integral_constant<int, 0>{});
 
   issuePVAndSumL(S3, st3);
   l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
-  tokCheckApproxOvf<APPROX>(__lows2half2(hn0, hn1), l0, l1, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.pvOvf);
-  const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
+  tokCheckApproxOvf<APPROX>(peaks, l0, l1, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.pvOvf);
+  const float outSc = (APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
+  const float inv0 = outSc / l0, inv1 = outSc / l1;
   barWait(gFull, 0);
   const uint32_t gSu = su(smem) + (uint32_t)(L::GGS + wg * KV_B);
   uint32_t ga[6], gb[6];
@@ -1698,22 +1809,23 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
     ga[2 * ks] = r4[0]; gb[2 * ks] = r4[1]; ga[2 * ks + 1] = r4[2]; gb[2 * ks + 1] = r4[3];
   }
   wgWait0();
-  fenceF(o0); fenceF(o1);
+  acc.fence();
+  acc.template checkOvf<APPROX>(p.pvOvf);
   __syncwarp();
   half* Ys = reinterpret_cast<half*>(smem + L::GGS + wg * KV_B) + (size_t)warp * 16 * D;
 #pragma unroll
   for (int et = 0; et < 6; ++et) {
     const int e = et * 8 + tig * 2;
     const float2 a = __half22float2(asH2(ga[et])), b = __half22float2(asH2(gb[et]));
-    const float* op = et < 4 ? (o0 + 4 * et) : (o1 + 4 * (et - 4));
+    float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
     auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
     if constexpr (E8) {
-      *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op[0] * inv0 * sg(a.x), op[1] * inv0 * sg(a.y));
-      *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op[2] * inv1 * sg(b.x), op[3] * inv1 * sg(b.y));
+      *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+      *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
     } else {
       const int ex = e ^ ((g & 4) << 1);
-      *reinterpret_cast<half2*>(Ys + g * D + ex) = __floats2half2_rn(op[0] * inv0 * sg(a.x), op[1] * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = __floats2half2_rn(op[2] * inv1 * sg(b.x), op[3] * inv1 * sg(b.y));
+      *reinterpret_cast<half2*>(Ys + g * D + ex) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
     }
   }
   __syncwarp();
@@ -1756,15 +1868,26 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
   pt.mbT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                         { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, tokBL2p(n));
   pt.out = out; pt.qBias = qBias; pt.outRowStride = (size_t)n * W; pt.outPosStride = W;
-  pt.n = n; pt.heads = heads; pt.rows = (int)rows; pt.scale = scale; pt.e8 = TOK90_E8; pt.approx = tokApprox04f4(); TOK90_RAN = true;
+  pt.n = n; pt.heads = heads; pt.rows = (int)rows; pt.scale = scale; pt.e8 = TOK90_E8; pt.approx = tokApproxOn(); TOK90_RAN = true;
+  static const bool tokPvHaccEnv = !(getenv("AF3_TOK_PV_HACC") && !atoi(getenv("AF3_TOK_PV_HACC")));
+  static const bool r4HaccEnv = !(getenv("AF3_TOK_R4_HACC") && !atoi(getenv("AF3_TOK_R4_HACC")));
+#if defined(LF_TOK90_TU)
+  const bool usePvHacc = tokPvHaccEnv && r4HaccEnv && TOK90_ALLOW_HACC;
+  pt.pvOvf = (usePvHacc || pt.approx) ? TOK90_PVOVF : nullptr;
+#elif defined(LF_EF2_BUILD)
+  const bool usePvHacc = false;
   pt.pvOvf = tokShortOvfPtr(pt.approx);
+#else
+  const bool usePvHacc = tokPvHaccEnv && r4HaccEnv && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  pt.pvOvf = tokShortOvfPtr(usePvHacc || pt.approx);
+#endif
   pt.splitRel = false;
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   pt.biasPre = biasPre && TOK90_BIASPRE;
   const dim3 grid((unsigned)heads, (unsigned)rows, 1u);
-  auto go = [&](auto e8Tag, auto apTag) {
-    constexpr bool E8 = decltype(e8Tag)::value, AP = decltype(apTag)::value;
-    auto k = tok90R4OneWaveK<E8, AP>;
+  auto go = [&](auto e8Tag, auto haTag, auto apTag) {
+    constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haTag)::value, AP = decltype(apTag)::value;
+    auto k = tok90R4OneWaveK<E8, HA, AP>;
     static LF_TLS bool ready = false;
     if (!ready) {
       CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES));
@@ -1772,8 +1895,19 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
     }
     pdlLaunch(k, grid, dim3(L::THREADS), (size_t)L::BYTES, pt);
   };
-  if (pt.e8 > 0.f) { if (pt.approx) go(std::true_type{}, std::true_type{}); else go(std::true_type{}, std::false_type{}); }
-  else             { if (pt.approx) go(std::false_type{}, std::true_type{}); else go(std::false_type{}, std::false_type{}); }
+  const bool useApH = usePvHacc && pt.approx && TOK90_V512;
+  const bool useApF = !usePvHacc && tokApprox04f4();
+  if (pt.e8 > 0.f) {
+    if (useApH)         go(std::true_type{}, std::true_type{},  std::true_type{});
+    else if (usePvHacc) go(std::true_type{}, std::true_type{},  std::false_type{});
+    else if (useApF)    go(std::true_type{}, std::false_type{}, std::true_type{});
+    else                go(std::true_type{}, std::false_type{}, std::false_type{});
+  } else {
+    if (useApH)         go(std::false_type{}, std::true_type{},  std::true_type{});
+    else if (usePvHacc) go(std::false_type{}, std::true_type{},  std::false_type{});
+    else if (useApF)    go(std::false_type{}, std::false_type{}, std::true_type{});
+    else                go(std::false_type{}, std::false_type{}, std::false_type{});
+  }
 }
 
 template <int NST, bool SWZ>
@@ -1906,129 +2040,6 @@ struct Lay2x2 {
 };
 static_assert(Lay2x2<false>::BYTES <= 232448, "tok90_2x2K shared memory");
 static_assert(Lay2x2<true>::BYTES <= 232448, "tok90_2x2K PIPE shared memory");
-
-#if LF_FL90
-FL90_DEVI void mmaO_H(uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
-  asm volatile("wgmma.mma_async.sync.aligned.m64n32k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1, 1;\n"
-               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
-}
-FL90_DEVI void mmaO16_H(uint32_t (&d)[4], const uint32_t* a, uint64_t b) {
-  asm volatile("wgmma.mma_async.sync.aligned.m64n16k16.f16.f16.f16 {%0,%1,%2,%3}, {%4,%5,%6,%7}, %8, 1, 1, 1, 1;\n"
-               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
-}
-FL90_DEVI void fenceH4(uint32_t (&d)[4]) {
-  asm volatile("" : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]));
-}
-FL90_DEVI void tokFenceH8(uint32_t (&d)[8]) {
-  asm volatile("" : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]));
-}
-// 2-op token exp2 for FP16 PV_HACC (--approx) paired with V/512 and *512 inverse:
-// q(-4) = 29.25, q(+0.5) = 680 -> q*(V/512) has 6% more FP16 accum headroom than 3-op ex2h2Tok192a;
-// last zero at d = -23.828 (-19.83 below max); exponential-only TV <1.975% (tight <1.815%) for <=1400-way
-// rows with d <= +0.5 and >=1 entry d >= -4.5 at fixed d (excludes Wv/V rounding, rescale & accum effects).
-FL90_DEVI uint32_t ex2h2Tok05f5(uint32_t d) {
-  uint32_t r;
-  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(d), "r"(0x00400040u), "r"(0x05f505f5u));
-  asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(r) : "r"(r));
-  return r;
-}
-template <bool APPROX>
-FL90_DEVI uint32_t tokExp(uint32_t d) {
-  if constexpr (APPROX) return ex2h2Tok05f5(d);
-  else                  return ex2h2(d);
-}
-template <bool PV_HACC> struct TokPvAcc {
-  float o0[16], o1[8];
-  FL90_DEVI void zero() {
-#pragma unroll
-    for (int i = 0; i < 16; ++i) o0[i] = 0.f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) o1[i] = 0.f;
-  }
-  FL90_DEVI void fence() { fenceF(o0); fenceF(o1); }
-  FL90_DEVI void scale(float c0, float c1) {
-#pragma unroll
-    for (int et = 0; et < 4; ++et) { o0[4 * et] *= c0; o0[4 * et + 1] *= c0; o0[4 * et + 2] *= c1; o0[4 * et + 3] *= c1; }
-#pragma unroll
-    for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
-  }
-  FL90_DEVI void mma(const uint32_t* z, uint64_t dv64, uint64_t dv32) { mmaO(o0, z, dv64); mmaO16(o1, z, dv32); }
-  template <bool APPROX = false> FL90_DEVI void checkOvf(unsigned*) const {}
-  FL90_DEVI void load4(int et, float& a0, float& a1, float& b0, float& b1) const {
-    const float* op = et < 4 ? (o0 + 4 * et) : (o1 + 4 * (et - 4));
-    a0 = op[0]; a1 = op[1]; b0 = op[2]; b1 = op[3];
-  }
-};
-template <> struct TokPvAcc<true> {
-  uint32_t o0[8], o1[4];
-  FL90_DEVI void zero() {
-#pragma unroll
-    for (int i = 0; i < 8; ++i) o0[i] = 0u;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) o1[i] = 0u;
-  }
-  FL90_DEVI void fence() { tokFenceH8(o0); fenceH4(o1); }
-  FL90_DEVI void scaleH2(uint32_t c0u, uint32_t c1u) {
-    const __half2 c0h = asH2(c0u), c1h = asH2(c1u);
-#pragma unroll
-    for (int et = 0; et < 4; ++et) { o0[2 * et] = asU32(__hmul2(asH2(o0[2 * et]), c0h)); o0[2 * et + 1] = asU32(__hmul2(asH2(o0[2 * et + 1]), c1h)); }
-#pragma unroll
-    for (int et = 0; et < 2; ++et) { o1[2 * et] = asU32(__hmul2(asH2(o1[2 * et]), c0h)); o1[2 * et + 1] = asU32(__hmul2(asH2(o1[2 * et + 1]), c1h)); }
-  }
-  FL90_DEVI void scale(float c0, float c1) {
-    scaleH2(asU32(__float2half2_rn(c0)), asU32(__float2half2_rn(c1)));
-  }
-  FL90_DEVI void mma(const uint32_t* z, uint64_t dv64, uint64_t dv32) { mmaO_H(o0, z, dv64); mmaO16_H(o1, z, dv32); }
-  template <bool APPROX = false>
-  FL90_DEVI void checkOvf(unsigned* pvOvf) const {
-    // 3-chain 4+4+4 HMNMX2.NAN |a|,|b| + VHMNMX.NAN |a|,|b|,acc (7 ops vs 36, bit-identical).
-    auto leaf = [](uint32_t a, uint32_t b) __attribute__((always_inline)) { return __hmax2_nan(__habs2(asH2(a)), __habs2(asH2(b))); };
-    auto step = [](__half2 acc, uint32_t a, uint32_t b) __attribute__((always_inline)) { return __hmax2_nan(__hmax2_nan(__habs2(asH2(a)), __habs2(asH2(b))), acc); };
-    const __half2 m0 = step(leaf(o0[0], o0[1]), o0[2], o0[3]);
-    const __half2 m1 = step(leaf(o0[4], o0[5]), o0[6], o0[7]);
-    const __half2 m2 = step(leaf(o1[0], o1[1]), o1[2], o1[3]);
-    const __half2 fin = __hmax2_nan(__hmax2_nan(m0, m1), m2);
-    if ((tokExpCarry2(asU32(fin)) & 0x80008000u) && pvOvf) atomicExch(pvOvf, 1u);
-  }
-  FL90_DEVI void load4(int et, float& a0, float& a1, float& b0, float& b1) const {
-    const float2 p0 = __half22float2(asH2(et < 4 ? o0[2 * et]     : o1[2 * (et - 4)]));
-    const float2 p1 = __half22float2(asH2(et < 4 ? o0[2 * et + 1] : o1[2 * (et - 4) + 1]));
-    a0 = p0.x; a1 = p0.y; b0 = p1.x; b1 = p1.y;
-  }
-};
-template <bool PV_HACC, int FIRST_M, bool APPROX = false>
-FL90_DEVI void tokUpdatePeaks(const __half2& x0, const __half2& x1, __half2& peaks, __half2& threshold,
-                              TokPvAcc<PV_HACC>& acc, float& l0, float& l1) {
-  const uint32_t over = APPROX
-      ? (__hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))
-      : (__hgt2_mask(x0, __low2half2(threshold))  | __hgt2_mask(x1, __high2half2(threshold)));
-  if (FIRST_M == 1 || __any_sync(~0u, over)) {
-    __half2 both = APPROX ? __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1)) : __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-    both = APPROX ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)) : __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-    both = APPROX ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2)) : __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-    if constexpr (PV_HACC) {
-      // Shift peaks by +4.f -> P_j = exp2(s_j - (m+4)) = 2^-4 * exp2(s_j - m) (6.6x FP16 accum headroom; 2^-4 cancels in o/l!)
-      const float2 bf = __half22float2(both);
-      const __half2 sh = __halves2half2(__float2half_rn(bf.x + 4.f), __float2half_rn(bf.y + 4.f));
-      both = (FIRST_M == 1) ? sh : (APPROX ? __hmax2_nan(sh, peaks) : __hmax2(sh, peaks));
-    } else {
-      both = APPROX ? __hmax2_nan(both, peaks) : __hmax2(both, peaks);
-    }
-    const float2 nf = __half22float2(both);
-    if constexpr (FIRST_M != 1) {
-      const float2 of = __half22float2(peaks);
-      const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
-      acc.scale(c0, c1);
-      l0 *= c0; l1 *= c1;
-    }
-    constexpr float thDelta = PV_HACC ? 0.5f : 8.f;
-    threshold = __halves2half2(__float2half_rd(nf.x + thDelta), __float2half_rd(nf.y + thDelta));
-    peaks = both;
-  }
-}
-#endif
 
 template <bool E8 = false, int LAST_W = 64, bool PEAKS = true, bool DOKK = true, bool PIPE = false, bool EREL = false, bool PV_HACC = false, bool APPROX = false>
 __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __grid_constant__ Params p) {
@@ -3552,9 +3563,10 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   const int packedItems = nReg + heads + (has2H ? (heads / 2) : 0);
   const bool usePack = tokPack && rows == 5 && (QT & 1) == 1 && (heads & 1) == 0 && QT >= 5 &&
                        ((packedItems + sms - 1) / sms < (origItems + sms - 1) / sms);
-  static const int tok6wg = getenv("AF3_TOK_6WG") ? atoi(getenv("AF3_TOK_6WG")) : (sms >= 132 ? 2 : (sms >= 114 ? 3 : 0)); // 0=off, 1=all, 2=any wave-drop, 3=wave-drop to <=2 waves (114-SM L=800/1000)
+  static const int tok6wg = getenv("AF3_TOK_6WG") ? atoi(getenv("AF3_TOK_6WG")) : (sms >= 132 ? 2 : (sms >= 114 ? 3 : 0)); // 0=off, 1=all, 2=any wave-drop, 3=wave-drop to <=2 waves (114-SM L=400/800/1000)
+  static const bool tok6wg400 = !(getenv("AF3_TOK_6WG_400") && !atoi(getenv("AF3_TOK_6WG_400")));
   const int rem6 = QT % 6;
-  if (tok6wg > 0 && rows == 5 && QT >= 10 && (rem6 == 0 || rem6 == 1 || rem6 == 4)) {
+  if (tok6wg > 0 && rows == 5 && (QT >= 10 || (QT == 7 && tok6wg400)) && (rem6 == 0 || rem6 == 1 || rem6 == 4)) {
     const int n6 = (rem6 == 1) ? ((QT - 7) / 6) : (QT / 6);
     const int c6 = 5 * n6;
     const int perH = c6 + (rem6 == 1 ? 6 : (rem6 == 4 ? 4 : 0));
@@ -3650,7 +3662,9 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   static const bool tokR3 = !(getenv("AF3_TOK_R3") && !atoi(getenv("AF3_TOK_R3")));
   static const bool tok2x2 = !(getenv("AF3_TOK_2X2") && !atoi(getenv("AF3_TOK_2X2")));
   if constexpr (!QKV) {
-    if (tok2x2 && sms >= 114 && rows == 5 && heads == 16 && n >= 577)
+    static const bool tok6wg400 = !(getenv("AF3_TOK_6WG_400") && !atoi(getenv("AF3_TOK_6WG_400")));
+    static const int tok6wg = getenv("AF3_TOK_6WG") ? atoi(getenv("AF3_TOK_6WG")) : (sms >= 132 ? 2 : (sms >= 114 ? 3 : 0));
+    if (tok2x2 && sms >= 114 && rows == 5 && heads == 16 && (n >= 577 || (n >= 385 && n <= 448 && tok6wg > 0 && tok6wg400)))
       return run2x2(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   }
   // Five samples at 16 heads give 80 items per query tile. With R=2, MB=2,
