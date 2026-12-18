@@ -260,6 +260,7 @@ inline Folded foldLn(const half* w, const float* g, const float* b, const float*
 // to f16), into the f16 fragments' slots; e8Frag then packs fragments ks, ks + 1 into one k32 fragment WITHOUT shuffles, because the
 // weights' K is permuted to match at prep (packE8K's order, gout90.cuh: slot k <- channel (k & ~15) + 8 ((k & 3) >> 1) + 2 ((k >> 2) & 3)
 // + (k & 1)). The weights at a power-of-two scale sw (<= 448 / max|w|); 2^-sw undone in the epilogue's existing FMA / bf16x2 constant
+#if LF_GIN90
 __device__ __forceinline__ uint32_t e8x2t(float lo, float hi) {
   uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(r) : "f"(lo), "f"(hi)); return (uint32_t)r;
 }
@@ -286,6 +287,7 @@ __device__ __forceinline__ void mmaE8(float (&d)[64], const uint32_t (&a)[4], ui
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
   }
 }
+#endif
 // w [N][K] f16 (K-major, the folded weight) -> [N][128] e4m3 bytes in the permuted K order, x scale
 __global__ void toutPackE8K(const half* w, uint8_t* out, float scale) {
   const int n = blockIdx.x, k = threadIdx.x;      // (<<<128, 128>>>)

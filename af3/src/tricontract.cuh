@@ -86,6 +86,14 @@ inline bool diffLtOn() {
   }();
   return on;
 }
+// (claude, AF3_OPM_P8: the OPM GEMM's e4m3 D reports its pre-quantization |max| here - cuBLASLt SATURATES an e4m3 D at 448,
+// silently (GH200 toy 2026-12-18: 65,536 of 65,536 codes 0x7e at 4x over, no NaN), so opmOut90E8K reads this to raise the
+// half-accumulator redo flag instead)
+inline float* fp8OpmAmax() {
+  static LF_TLS float* a = nullptr;
+  if (!a) { CK(cudaMalloc(&a, sizeof(float))); CK(cudaMemset(a, 0, sizeof(float))); }
+  return a;
+}
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f, int opKind = 0) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
@@ -100,7 +108,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   const bool contr8 = batch == 128 && m == n && n == k && lda >= m && ldb == lda && ldc == lda && sA == (long long)lda * lda &&
                       sB == sA && sC == sA && (ct == CUDA_R_16BF || ct == CUDA_R_8F_E4M3);
   const bool isTc8 = (opKind == 1) && contr8;
-  const bool isOpm8 = (opKind == 2) && batch == 1 && ct == CUDA_R_16F;
+  const bool isOpm8 = (opKind == 2) && batch == 1 && (ct == CUDA_R_16F || ct == CUDA_R_8F_E4M3);     // (e4m3: AF3_OPM_P8)
   const bool tc8FaShape = isTc8 && ct == CUDA_R_16BF && (m >= 608 && (m < 768 || m >= 960));
   const bool approxOk = lfmath::allowApprox() && !fl90::PV_HACC_OFF;
   const int fast = (tc8FaShape && tc8FaEnv && approxOk) ? 1
@@ -139,6 +147,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
         CK(cudaMemcpy(dScale1, &one, sizeof(float), cudaMemcpyHostToDevice));
       }
       CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &dScale1, sizeof(dScale1)));
+      if (isOpm8) { float* am = fp8OpmAmax(); CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, &am, sizeof(am))); }
     }
     auto layout = [&](cudaDataType t, int rows, int cols, int ld, long long stride) {
       cublasLtMatrixLayout_t l; CB(cublasLtMatrixLayoutCreate(&l, t, rows, cols, ld));

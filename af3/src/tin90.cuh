@@ -9,6 +9,9 @@
 // thereby permuted within each sixteen, a and b alike: the axis the contraction sums over), the gate staged f16, all three stored
 // by TMA out of the stage the tile came in.
 #pragma once
+#include <vector>
+#include <cmath>
+#include <algorithm>
 #include "gin90.cuh"
 #include <cuda_fp8.h>
 
@@ -1397,6 +1400,95 @@ __global__ void tinPackE8K(const half* __restrict__ w, uint8_t* __restrict__ out
   const __nv_fp8_e4m3 e(__half2float(w[(size_t)n * C + ch]));
   out[(size_t)n * C + k] = *reinterpret_cast<const uint8_t*>(&e);
 }
+// (v5 helpers, host and device: an e4m3 value's index in increasing order, -126..126 (the codes' magnitude, signed; -0 = +0))
+__host__ __device__ __forceinline__ int tinE8Idx(__nv_fp8_e4m3 e) { const int c = (int)e.__x; return (c & 0x80) ? -(c & 0x7F) : (c & 0x7F); }
+__host__ __device__ __forceinline__ double tinE8Val(int i) {
+  const int m = i < 0 ? -i : i, ex = m >> 3, f = m & 7;
+  const double v = ex ? ldexp(1.0 + f * 0.125, ex - 7) : f * 0.001953125;
+  return i < 0 ? -v : v;
+}
+__host__ __device__ __forceinline__ uint8_t tinE8Code(int i) { return (uint8_t)(i < 0 ? (0x80 | -i) : i); }
+// from round-to-nearest, single steps to the neighbouring code that lower J = 128/127 |d|^2 + (1/16 - 1/127) (sum d)^2, the best first
+__host__ __device__ inline void tinE8Greedy(int* ti, const double* wv, double* dl, double& S) {
+  const double kD = 128.0 / 127.0, kS = 1.0 / 16 - 1.0 / 127;
+  for (int it = 0; it < 4 * 128; ++it) {
+    double best = 0; int bi = -1, bt = 0;
+    const int dir = S > 0 ? -1 : 1;
+    for (int k = 0; k < 128; ++k) {
+      const int t2 = ti[k] + dir;
+      if (t2 < -126 || t2 > 126) continue;
+      const double d2 = tinE8Val(t2) - wv[k];
+      const double dJ = kD * (d2 * d2 - dl[k] * dl[k]) + kS * ((S - dl[k] + d2) * (S - dl[k] + d2) - S * S);
+      if (dJ < best) { best = dJ; bi = k; bt = t2; }
+    }
+    if (bi < 0) break;
+    const double d2 = tinE8Val(bt) - wv[bi];
+    S += d2 - dl[bi]; dl[bi] = d2; ti[bi] = bt;
+  }
+}
+// (v5c: the same greedy a WARP a row - lane l holds k = l, l + 32, l + 64, l + 96 in registers; each step's best is the
+// smallest (dJ, k), the serial loop's first strict minimum; S summed in k order as there: the host reference's bytes, ChatGPT
+// 09:56 - the thread-a-row form cost ~95 ms of a cold 400-token fold over 112 weights)
+__global__ void __launch_bounds__(256) tinPackE8CompWK(const half* __restrict__ w, uint8_t* __restrict__ out) {   // (<<<64, 256>>>)
+  const int lane = threadIdx.x & 31, n = (int)(blockIdx.x * 8 + (threadIdx.x >> 5));
+  const double kD = 128.0 / 127.0, kS = 1.0 / 16 - 1.0 / 127;
+  int ti[4]; double wv[4], dl[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    wv[j] = __half2float(w[(size_t)n * 128 + lane + 32 * j]);
+    ti[j] = tinE8Idx(__nv_fp8_e4m3((float)wv[j])); dl[j] = tinE8Val(ti[j]) - wv[j];
+  }
+  double S = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    for (int l = 0; l < 32; ++l) S += __shfl_sync(0xffffffffu, dl[j], l);
+  for (int it = 0; it < 4 * 128; ++it) {
+    const int dir = S > 0 ? -1 : 1;
+    double best = 0; int bk = 1 << 30;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int t2 = ti[j] + dir;
+      if (t2 < -126 || t2 > 126) continue;
+      const double d2 = tinE8Val(t2) - wv[j];
+      const double dJ = kD * (d2 * d2 - dl[j] * dl[j]) + kS * ((S - dl[j] + d2) * (S - dl[j] + d2) - S * S);
+      if (dJ < best) { best = dJ; bk = lane + 32 * j; }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+      const double ob = __shfl_xor_sync(0xffffffffu, best, o); const int ok = __shfl_xor_sync(0xffffffffu, bk, o);
+      if (ob < best || (ob == best && ok < bk)) { best = ob; bk = ok; }
+    }
+    if (bk == (1 << 30)) break;
+    double nS = 0;
+    if ((bk & 31) == lane) {
+      const int j = bk >> 5;
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) if (jj == j) {
+        const int bt = ti[jj] + dir; const double d2 = tinE8Val(bt) - wv[jj];
+        nS = S + (d2 - dl[jj]); dl[jj] = d2; ti[jj] = bt;
+      }
+    }
+    S = __shfl_sync(0xffffffffu, nS, bk & 31);
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int k = lane + 32 * j, ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
+    const int v0 = __shfl_sync(0xffffffffu, ti[0], ch & 31), v1 = __shfl_sync(0xffffffffu, ti[1], ch & 31);
+    const int v2 = __shfl_sync(0xffffffffu, ti[2], ch & 31), v3 = __shfl_sync(0xffffffffu, ti[3], ch & 31);
+    const int t = (ch >> 5) == 0 ? v0 : (ch >> 5) == 1 ? v1 : (ch >> 5) == 2 ? v2 : v3;
+    out[(size_t)n * 128 + k] = tinE8Code(t);
+  }
+}
+__global__ void tinPackE8CompK(const half* __restrict__ w, uint8_t* __restrict__ out) {   // (<<<4, 128>>>: a thread a row, once a weight)
+  const int n = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  int ti[128]; double wv[128], dl[128], S = 0;
+  for (int k = 0; k < 128; ++k) { wv[k] = __half2float(w[(size_t)n * 128 + k]); ti[k] = tinE8Idx(__nv_fp8_e4m3((float)wv[k])); dl[k] = tinE8Val(ti[k]) - wv[k]; S += dl[k]; }
+  tinE8Greedy(ti, wv, dl, S);
+  for (int k = 0; k < 128; ++k) {
+    const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
+    out[(size_t)n * 128 + k] = tinE8Code(ti[ch]);
+  }
+}
 inline const uint8_t* tinE8Weight(const half* w) {
   static LF_TLS std::map<const half*, uint8_t*> made;
   static LF_TLS bool hooked = false;
@@ -1407,7 +1499,34 @@ inline const uint8_t* tinE8Weight(const half* w) {
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap != cudaStreamCaptureStatusNone) return nullptr;     // (a first sight inside a capture: this call stays f16, nothing made)
   uint8_t* d; CK(cudaMalloc(&d, (size_t)512 * C));
-  tinPackE8K<<<512, C, 0, STREAM>>>(w, d);
+  // (v5, ChatGPT #289: the kernel's operand is z + 1/4 with mean(z) = 0, |z|^2 ~ 128, so a row's rounding error d adds z.d + (1/4) sum d:
+  // the second term is the SAME at every position - a bias. At pack time, from round-to-nearest, each row greedily takes the
+  // neighbouring e4m3 code that lowers J = 128/127 |d|^2 + (1/16 - 1/127) (sum d)^2 - the error's mean square for that operand -
+  // until none does. No runtime change; AF3_TIN_E8_COMP=0: plain round-to-nearest, v3's bytes)
+  static const bool comp = !(getenv("AF3_TIN_E8_COMP") && !atoi(getenv("AF3_TIN_E8_COMP")));
+  if (!comp) {
+    tinPackE8K<<<512, C, 0, STREAM>>>(w, d);
+    return made[w] = d;
+  }
+  static const bool packThread = getenv("AF3_TIN_E8_PACKT") && atoi(getenv("AF3_TIN_E8_PACKT"));
+  if (packThread) tinPackE8CompK<<<512 / 128, 128, 0, STREAM>>>(w, d);
+  else tinPackE8CompWK<<<512 / 8, 256, 0, STREAM>>>(w, d);
+  if (getenv("AF3_DIAG_TINW5CMP")) {   // (DIAG: the device pack against the host reference greedy, byte for byte)
+    std::vector<half> hw((size_t)512 * C); std::vector<uint8_t> dev((size_t)512 * C);
+    CK(cudaMemcpyAsync(hw.data(), w, hw.size() * 2, cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(dev.data(), d, dev.size(), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    long diff = 0; double b0 = 0, b1 = 0;
+    for (int n = 0; n < 512; ++n) {
+      int ti[C]; double wv[C], dl[C], S = 0;
+      for (int k = 0; k < C; ++k) { wv[k] = __half2float(hw[(size_t)n * C + k]); ti[k] = tinE8Idx(__nv_fp8_e4m3((float)wv[k])); dl[k] = tinE8Val(ti[k]) - wv[k]; S += dl[k]; }
+      b0 += S * S;
+      tinE8Greedy(ti, wv, dl, S);
+      b1 += S * S;
+      for (int k = 0; k < C; ++k) { const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1); diff += dev[(size_t)n * C + k] != tinE8Code(ti[ch]); }
+    }
+    fprintf(stderr, "TINW5 %p rms(sum d) before %.4g after %.4g | device vs host bytes differing %ld\n", (const void*)w, sqrt(b0 / 512), sqrt(b1 / 512), diff);
+  }
   return made[w] = d;
 }
 inline bool tinE8On() {     // (8-bit --approx; AF3_TIN_E8=0 off; a group run again after a half-accumulator overflow runs without)
@@ -1467,8 +1586,12 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     // (61% of cycles no eligible warp). A GH200 at 261 tokens, 8-bit, trunk 284.1 -> 280.0 ms, identical output. AF3_TIN3=0: two)
     static const bool skipRows = !(getenv("AF3_TIN_ROWS") && !atoi(getenv("AF3_TIN_ROWS")));
     static const bool tin8HaccEnv = !(getenv("AF3_TIN8_HACC") && !atoi(getenv("AF3_TIN8_HACC")));
+    // (claude, E8: at 193-207 tokens the E8 HACC form takes the edge form's place when E8 is on - 200 8a -0.40%, GH200 2026-12-18;
+    // AF3_TIN_E8_EDGE=1 keeps the f16 edge form there. 257-268 / 513-528 are unmeasured and keep the edge form)
+    static const bool e8Edge = getenv("AF3_TIN_E8_EDGE") && atoi(getenv("AF3_TIN_E8_EDGE")) != 0;
     const bool useEdge8 = skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
-        ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528));
+        ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528)) &&
+        !(L <= 207 && !e8Edge && tin8HaccEnv && tin3 && tinSwz && tinFold && !packedW && tinE8On());
     const bool useTin8Hacc = tin8HaccEnv && tin3 && tinSwz && tinFold && !packedW && !useEdge8;
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
                       packedW ? packedW : (useTin8Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate)))),
@@ -1502,8 +1625,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     // Pack the final 1..16 positions of four rows into one 64-position tile.
     // These lengths save a wave at 228 workers. With no gate, mt is available
     // for the input map, whose strides put the short dimension first.
-    if (skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
-        ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528))) {
+    if (useEdge8) {
       EdgeParams e{};
       static_cast<Params&>(e) = p;
       static const bool tinWideEdge = !(getenv("AF3_TIN_WE") && !atoi(getenv("AF3_TIN_WE")));

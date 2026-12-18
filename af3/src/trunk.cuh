@@ -1722,10 +1722,37 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // scaled down by the power of two that holds it at 32 rows' magnitude, and its f32 projection back up.
   const int shift = (std::is_same_v<T, half> && S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
   const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
+  static const bool opmP8Env = !(getenv("AF3_OPM_P8") && !atoi(getenv("AF3_OPM_P8")));
+  opmOut90::E8W opmW8{ nullptr, nullptr };
+  if constexpr (std::is_same_v<T, half>)
+    if (opm8 && fusedOut90 && opmP8Env && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)
+      opmW8 = opmOut90::e8Weight(Wh(pre + ".outputW"));
+  // (the redo is armed by the launch below - PV_HACC_USED - and refused where the driver can't redo: PV_HACC_HOLD, ChatGPT 10:18)
+  const bool opmP8 = opmW8.w != nullptr;
   for (int i0 = qlo; i0 < qhi; i0 += Bi) {
     int bi = std::min(Bi, qhi - i0);
     // row-major P (bi*O x n*O) = L_blk^T R where L_blk is [S][bi*O] with row stride n*O.
     // col-major: P^T (n*O x bi*O) = R^T(op N on R as (n*O x S), ld n*O) * L_blk (op T)
+    if constexpr (std::is_same_v<T, half>) {
+      // (claude, AF3_OPM_P8 - 8-bit --approx: P written e4m3 at 1/8 of the f16 P's scale (|P| at that scale was <= 662 over
+      // Bench7 200..1400, 83 after the 1/8: e4m3's 448 has 5x room, its normal floor 2^-6 holds all but ~1e-6 of P's energy),
+      // the projection on e4m3 weights at a power of two (opmOut90::e8Weight): half the bytes of P and of W. cuBLASLt
+      // saturates an e4m3 D silently, so opmOut90E8K reads the GEMM's pre-quantization |max| and over 448 raises the redo
+      // flag (the group runs again with this off). AF3_OPM_P8=0: the f16 P)
+      if (opmP8) {
+        static const float pDiv = [] {     // (diag: AF3_OPM_P8_DIV=1 forces the 200-token fold over 448)
+          const float v = getenv("AF3_OPM_P8_DIV") ? (float)atof(getenv("AF3_OPM_P8_DIV")) : 8.f;
+          return std::isfinite(v) && v > 0.f ? v : 8.f;
+        }();
+        fp8GemmTN(n * O, bi * O, Sp8, down * (1.f / 16.f) / pDiv, Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_8F_E4M3, 0.f, 2);
+        static LF_TLS unsigned* ovf = nullptr;      // (a device's own symbol: LF_TLS, a thread a GPU)
+        if (!ovf) { void* a = nullptr; CK(cudaGetSymbolAddress(&a, fl90::LF_FL_PVOVF)); ovf = (unsigned*)a; }
+        fl90::PV_HACC_USED = true;
+        opmOut90::runE8(reinterpret_cast<const uint8_t*>(P), opmW8, W(pre + ".outputB"), norm, pairBase(t), i0, bi, n, up * pDiv, after,
+                        fp8OpmAmax(), ovf);
+        continue;
+      }
+    }
     if (opm8) {
       fp8GemmTN(n * O, bi * O, Sp8, down * (1.f / 16.f), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F, 0.f, 2);
     } else {
