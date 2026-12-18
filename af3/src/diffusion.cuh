@@ -3506,7 +3506,7 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
   packAtomPairLogitsMMA(logits, enc.qMask, enc.kMask, sh.subsets, d.heads, d.D, sh.queries, sh.keys,
                         M.flag(Dd + ".blocks.0.keyMaskedAtomAttention"));
   for (int b = 0; b < nblocks; ++b)
-    d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b]));
+    d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b], true, b > 0));
   return d;
 }
 // Step-boundary fusion hooks (AF3_STEP_FUSE=1): let sampler.cuh's while-loop fuse scalePositionsK into
@@ -3575,16 +3575,34 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   if (ATOM_HALF) launchSkip(half{}); else launchSkip(0.f);
   bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
   bool prevFolded = false;
+  __nv_bfloat16* actState = nullptr;
+  if (ATOM_HALF && !ADA_RAW && lfmath::allowApprox() && !fl90::PV_HACC_OFF && affn90::atomAct16On() &&
+      !part && C == 128 && d.heads * d.D == 128 && !st.noResidual && d.blocks.size() >= 2) {
+    half* qgChk = scratch<half>("ab.qgkv", 2 * qRows * 2 * 128);
+    bool ok = affn90::canAtom64S5Chain(qRows, q1, qgChk, qgChk + qRows * 2 * 128);
+    for (size_t b = 0; ok && b < d.blocks.size(); ++b) {
+      std::string bp = Dd + ".blocks." + std::to_string(b);
+      ok = !d.blocks[b].chained && hasW(bp + ".Transition2") && !hasW(bp + ".ffwAToB");
+    }
+    if (ok) actState = scratch<__nv_bfloat16>("ab.act16", qRows * C);
+  }
+  bool prevAct16 = false;
   for (size_t b = 0; b < d.blocks.size(); ++b) {
+    bool last = b + 1 == d.blocks.size();
     const float* prevGate = (b > 0 && !prevFolded) ? d.blocks[b - 1].tg : nullptr;
     const float* prevAttGate = (b > 0 && st.noResidual) ? d.blocks[b - 1].zg : nullptr;
     const float* prevMask = (b > 0 && !prevFolded && maskPerBlock) ? enc.qMask : nullptr;
-    bool folded = false;
+    bool folded = false, wroteAct16 = false;
     crossAttentionBlock(act, st, d.blocks[b], sh, C, d.heads, d.D, Dd + ".blocks." + std::to_string(b),
                         prevGate, prevMask, true, nullptr,
                         prevAttGate, b == 0 && preNorm0,
-                        maskPerBlock ? enc.qMask : nullptr, &folded);
+                        maskPerBlock ? enc.qMask : nullptr, &folded,
+                        nullptr, nullptr,
+                        prevAct16 ? actState : nullptr,
+                        (!last && actState) ? actState : nullptr,
+                        (!last && actState) ? &wroteAct16 : nullptr);
     prevFolded = folded;
+    prevAct16 = wroteAct16;
   }
   if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }
   if (DEC_RAW_UPD && DEC_FUSE_LN.request && ATOM_HALF && C == 128 && !part && !st.noResidual && prevFolded) {

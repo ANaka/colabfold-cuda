@@ -10,6 +10,23 @@
 
 namespace affn90 {
 
+// #306 Atom BF16/FP16 helpers (deferred unpacking past PDL_WAIT preserves LDG/WGMMA overlap)
+__device__ __forceinline__ float4 u2f4h(uint2 u) {
+  const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+  const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+  return make_float4(a.x, a.y, b.x, b.y);
+}
+__device__ __forceinline__ float4 u2f4bf(uint2 u) {
+  const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+  const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+  return make_float4(a.x, a.y, b.x, b.y);
+}
+__device__ __forceinline__ uint2 f4u2bf(float4 v) {
+  const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+  const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+  return make_uint2(*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&b));
+}
+
 static constexpr int Q4LN_SMEM = 2 * SX_B + 4 * WUP_B + 256; // 164,096 <= 232,448 (sOut overlaps sW after wgmma)
 static_assert(Q4LN_SMEM <= 232448, "atomQkv90LnK shared memory");
 
@@ -21,6 +38,8 @@ struct QkvLnParams {
   const float* prevMask;            // [q1] f32 (nullable)
   const float *qScale, *qShift;     // [q1][128] f32
   const float *kScale, *kShift;     // [q1][128] f32
+  const uint4 *qScSh16, *kScSh16;   // #306: [q1][32] packed (f16x4 scale, bf16x4 shift)
+  const __nv_bfloat16* act16;       // #306: [A][128] bf16 internal state (ACT16_IN)
   const half *xqIn, *xkIn;          // [A][128] f16 (used when PRE_NORMED == true)
   half *qg, *kv;                    // [A][256] f16
   int A, q1; unsigned invQ; float eps;
@@ -33,6 +52,10 @@ struct LnParams {
   float* act;                       // [A][128] f32, updated in place
   const half* y;                    // [A][128] f16: gathered (HAS_TR2) or attention (!HAS_TR2)
   const float *gate, *scale, *shift;// [q1][128] f32
+  const uint4* scSh16;              // #306: [q1][32] packed (f16x4 scale, bf16x4 shift)
+  const half *gate16, *tg16;        // #306: [q1][128] f16 post-sigmoid gates
+  const __nv_bfloat16* actIn16;     // #306: [A][128] bf16 internal state input
+  __nv_bfloat16* actOut16;          // #306: [A][128] bf16 internal state output
   half* out;                        // [A][128] f16 (non-null: deferAdd; null: apply tg/postMask in place to act)
   const float* tg;                  // [q1][128] f32 (used when out == nullptr)
   const float* postMask;            // [q1] f32 (optional, used when out == nullptr)
@@ -93,7 +116,7 @@ __global__ void packAtomFfnWAttUp3K(const half* __restrict__ wao, const half* __
   }
 }
 
-template <bool PRE_NORMED, bool FAST64 = false, bool S5 = false>
+template <bool PRE_NORMED, bool FAST64 = false, bool S5 = false, bool G306B = false, bool COND16 = false, bool ACT16_IN = false>
 __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -162,18 +185,25 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
         else return (s0 >= 5 - (r % 5)) ? arr[r / 5 + 1] : arr[r / 5];
       };
       int pr4[4];
-      float4 qs[NC], qh[NC], ks[NC], kh[NC];
+      float4 qs[COND16 ? 1 : NC], qh[COND16 ? 1 : NC], ks[COND16 ? 1 : NC], kh[COND16 ? 1 : NC];
+      uint4 qp16[COND16 ? NC : 1], kp16[COND16 ? NC : 1];
       if constexpr (S5) {
 #pragma unroll
         for (int d = 0; d < 2; ++d) {
           const int pr = pos0 + d;
-          if (pr < p.q1) {
-            qs[d] = __ldca(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
-            qh[d] = __ldca(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
-            ks[d] = __ldca(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
-            kh[d] = __ldca(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
+          if ((!G306B || d == 0 || s0 >= 2) && pr < p.q1) {
+            if constexpr (COND16) {
+              qp16[d] = __ldca(p.qScSh16 + (size_t)pr * 32 + lane);
+              kp16[d] = __ldca(p.kScSh16 + (size_t)pr * 32 + lane);
+            } else {
+              qs[d] = __ldca(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
+              qh[d] = __ldca(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
+              ks[d] = __ldca(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
+              kh[d] = __ldca(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
+            }
           } else {
-            qs[d] = qh[d] = ks[d] = kh[d] = make_float4(0.f, 0.f, 0.f, 0.f);
+            if constexpr (COND16) { qp16[d] = kp16[d] = make_uint4(0u, 0u, 0u, 0u); }
+            else { qs[d] = qh[d] = ks[d] = kh[d] = make_float4(0.f, 0.f, 0.f, 0.f); }
           }
         }
       } else {
@@ -198,7 +228,11 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
       float4 v[4];
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
-        v[r] = liveOf(r) ? reinterpret_cast<const float4*>(p.act + (size_t)rowOf(r) * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+        if constexpr (ACT16_IN) {
+          v[r] = liveOf(r) ? u2f4bf(__ldca(reinterpret_cast<const uint2*>(p.act16 + (size_t)rowOf(r) * 128) + lane)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        } else {
+          v[r] = liveOf(r) ? reinterpret_cast<const float4*>(p.act + (size_t)rowOf(r) * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
       }
       if (p.prevY) {
         uint2 py4[4]; float4 pg[NC]; float pm[NC];
@@ -270,7 +304,14 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
         const int srow = warp * 4 + r;
         uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
         if (liveOf(r)) {
-          const float4 qsr = selC(qs, rTag), qhr = selC(qh, rTag), ksr = selC(ks, rTag), khr = selC(kh, rTag);
+          float4 qsr, qhr, ksr, khr;
+          if constexpr (COND16) {
+            const uint4 qpv = selC(qp16, rTag), kpv = selC(kp16, rTag);
+            qsr = u2f4h(make_uint2(qpv.x, qpv.y)); qhr = u2f4bf(make_uint2(qpv.z, qpv.w));
+            ksr = u2f4h(make_uint2(kpv.x, kpv.y)); khr = u2f4bf(make_uint2(kpv.z, kpv.w));
+          } else {
+            qsr = selC(qs, rTag); qhr = selC(qh, rTag); ksr = selC(ks, rTag); khr = selC(kh, rTag);
+          }
           const float inv = rsqrtf(red[r] * (1.f / 128.f) + p.eps);
           const float vx = v[r].x * inv, vy = v[r].y * inv, vz = v[r].z * inv, vw = v[r].w * inv;
           hq = make_uint2(pack2h(qsr.x * vx + qhr.x, qsr.y * vy + qhr.y),
@@ -454,7 +495,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
 
 // (UP: Boltz-2's conditioned transition; HAS_TR2: fuse Transition2 [128->128] into slice 0 of tm_up;
 //  FAST64: Hopper PDL + pre-PDL act/cond preload + REG_ACT + interleaved 2-pass LN + S5 sample-fastest 2.67x cond reuse)
-template <bool UP, bool HAS_TR2, bool FAST64 = false, bool S5 = false>
+template <bool UP, bool HAS_TR2, bool FAST64 = false, bool S5 = false, bool G306B = false, bool COND16 = false, bool ACT16_IN = false, bool ACT16_OUT = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   static_assert(!FAST64 || !UP, "atomFfn90LnK FAST64 requires !UP");
@@ -539,22 +580,35 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
     else return (s0 >= 5 - (r % 5)) ? arr[r / 5 + 1] : arr[r / 5];
   };
   float4 aReg[FAST64 ? 8 : 1];
-  float4 gPre[FAST64 ? NC : 1], scPre[FAST64 ? NC : 1], shPre[FAST64 ? NC : 1];
+  uint2 aRaw16[(FAST64 && ACT16_IN) ? 8 : 1];
+  float4 gPre[(FAST64 && !COND16) ? NC : 1], scPre[(FAST64 && !COND16) ? NC : 1], shPre[(FAST64 && !COND16) ? NC : 1];
+  uint2 gPre16[(FAST64 && COND16) ? NC : 1];
+  uint4 spPre16[(FAST64 && COND16) ? NC : 1];
   if constexpr (FAST64) {
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-      aReg[r] = liveOf(r) ? __ldca(reinterpret_cast<const float4*>(p.act + (size_t)rowOf(r) * 128) + lane) : make_float4(0.f, 0.f, 0.f, 0.f);
+      if constexpr (ACT16_IN) {
+        aRaw16[r] = liveOf(r) ? __ldca(reinterpret_cast<const uint2*>(p.actIn16 + (size_t)rowOf(r) * 128) + lane) : make_uint2(0u, 0u);
+      } else {
+        aReg[r] = liveOf(r) ? __ldca(reinterpret_cast<const float4*>(p.act + (size_t)rowOf(r) * 128) + lane) : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
     }
     if constexpr (S5) {
 #pragma unroll
       for (int d = 0; d < 3; ++d) {
         const int pr = pos0 + d;
-        if (pr < p.q1) {
-          gPre[d]  = __ldca(reinterpret_cast<const float4*>(p.gate  + (size_t)pr * 128) + lane);
-          scPre[d] = __ldca(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
-          shPre[d] = __ldca(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
+        if ((!G306B || d < 2 || s0 >= 3) && pr < p.q1) {
+          if constexpr (COND16) {
+            gPre16[d] = __ldca(reinterpret_cast<const uint2*>(p.gate16 + (size_t)pr * 128) + lane);
+            spPre16[d] = __ldca(p.scSh16 + (size_t)pr * 32 + lane);
+          } else {
+            gPre[d]  = __ldca(reinterpret_cast<const float4*>(p.gate  + (size_t)pr * 128) + lane);
+            scPre[d] = __ldca(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
+            shPre[d] = __ldca(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
+          }
         } else {
-          gPre[d] = scPre[d] = shPre[d] = make_float4(0.f, 0.f, 0.f, 0.f);
+          if constexpr (COND16) { gPre16[d] = make_uint2(0u, 0u); spPre16[d] = make_uint4(0u, 0u, 0u, 0u); }
+          else { gPre[d] = scPre[d] = shPre[d] = make_float4(0.f, 0.f, 0.f, 0.f); }
         }
       }
     } else {
@@ -643,9 +697,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
       auto stepResT = [&](auto rTag) {
         constexpr int r = decltype(rTag)::value;
         const int srow = cwarp * 8 + r;
-        float4 v = aReg[r];
+        float4 v = ACT16_IN ? u2f4bf(aRaw16[r]) : aReg[r];
         if (liveOf(r)) {
-          const float4 dv = u2f4(sAttU2[srow * 32 + (lane ^ (srow & 7))]), gv = selF(gPre, rTag);
+          const float4 dv = u2f4(sAttU2[srow * 32 + (lane ^ (srow & 7))]);
+          const float4 gv = COND16 ? u2f4h(selF(gPre16, rTag)) : selF(gPre, rTag);
           v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
           if (p.out) reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v;
           else       aReg[r] = v;
@@ -680,7 +735,14 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
         const int srow = cwarp * 8 + r;
         uint2 h2 = make_uint2(0u, 0u);
         if (liveOf(r)) {
-          const float4 v = vc[r], sc = selF(scPre, rTag), sh = selF(shPre, rTag);
+          const float4 v = vc[r];
+          float4 sc, sh;
+          if constexpr (COND16) {
+            const uint4 sp = selF(spPre16, rTag);
+            sc = u2f4h(make_uint2(sp.x, sp.y)); sh = u2f4bf(make_uint2(sp.z, sp.w));
+          } else {
+            sc = selF(scPre, rTag); sh = selF(shPre, rTag);
+          }
           const float inv = rsqrtf(red[r] * (1.f / 128.f) + p.eps);
           h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
                           pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
@@ -730,9 +792,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
     float red[8];
     auto stepRes = [&](auto rTag) {
       constexpr int r = decltype(rTag)::value;
-      float4 v = aReg[r];
+      float4 v = ACT16_IN ? u2f4bf(aRaw16[r]) : aReg[r];
       if (liveOf(r)) {
-        const float4 dv = u2f4(y8[r]), gv = selF(gPre, rTag);
+        const float4 dv = u2f4(y8[r]);
+        const float4 gv = COND16 ? u2f4h(selF(gPre16, rTag)) : selF(gPre, rTag);
         v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
         if (p.out) reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v;
         else       aReg[r] = v;
@@ -767,7 +830,14 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
       const int srow = cwarp * 8 + r;
       uint2 h2 = make_uint2(0u, 0u);
       if (liveOf(r)) {
-        const float4 v = vc[r], sc = selF(scPre, rTag), sh = selF(shPre, rTag);
+        const float4 v = vc[r];
+        float4 sc, sh;
+        if constexpr (COND16) {
+          const uint4 sp = selF(spPre16, rTag);
+          sc = u2f4h(make_uint2(sp.x, sp.y)); sh = u2f4bf(make_uint2(sp.z, sp.w));
+        } else {
+          sc = selF(scPre, rTag); sh = selF(shPre, rTag);
+        }
         const float inv = rsqrtf(red[r] * (1.f / 128.f) + p.eps);
         h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
                         pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
@@ -916,16 +986,19 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
   asm volatile("bar.sync 1, 256;\n" ::: "memory");
   if constexpr (FAST64) {
     if (!p.out) {
-      float4 tg3[S5 ? 3 : 1]; float pm3[S5 ? 3 : 1];
+      float4 tg3[(S5 && !COND16) ? 3 : 1]; uint2 tg3_16[(S5 && COND16) ? 3 : 1]; float pm3[S5 ? 3 : 1];
       if constexpr (S5) {
 #pragma unroll
         for (int d = 0; d < 3; ++d) {
           const int pr = pos0 + d;
-          if (pr < p.q1) {
-            tg3[d] = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
+          if ((!G306B || d < 2 || s0 >= 3) && pr < p.q1) {
+            if constexpr (COND16) tg3_16[d] = __ldg(reinterpret_cast<const uint2*>(p.tg16 + (size_t)pr * 128) + lane);
+            else tg3[d] = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
             pm3[d] = p.postMask ? __ldg(p.postMask + pr) : 1.f;
           } else {
-            tg3[d] = make_float4(0.f, 0.f, 0.f, 0.f); pm3[d] = 1.f;
+            if constexpr (COND16) tg3_16[d] = make_uint2(0u, 0u);
+            else tg3[d] = make_float4(0.f, 0.f, 0.f, 0.f);
+            pm3[d] = 1.f;
           }
         }
       }
@@ -939,7 +1012,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
           float4 xv = aReg[r];
           float4 tgv; float pmv = 1.f;
           if constexpr (S5) {
-            tgv = selF(tg3, rTag); pmv = selF(pm3, rTag);
+            tgv = COND16 ? u2f4h(selF(tg3_16, rTag)) : selF(tg3, rTag); pmv = selF(pm3, rTag);
           } else {
             const unsigned u = (unsigned)row - __umulhi((unsigned)row, p.invQ) * (unsigned)p.q1;
             const int pr = (row < p.q1) ? row : (int)(u >= (unsigned)p.q1 ? u - (unsigned)p.q1 : u);
@@ -955,7 +1028,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
             xv.z += (o0.z + o1.z) * tgv.z; xv.w += (o0.w + o1.w) * tgv.w;
           }
           if (p.postMask) { xv.x *= pmv; xv.y *= pmv; xv.z *= pmv; xv.w *= pmv; }
-          reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+          if constexpr (ACT16_OUT) {
+            reinterpret_cast<uint2*>(p.actOut16 + (size_t)row * 128)[lane] = f4u2bf(xv);
+          } else {
+            reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+          }
           if (p.act16Out) {
             const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
             reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
@@ -1026,6 +1103,19 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 
 #include "atomffn90t.cuh"
 
+inline bool atomCond16On() {
+  static const bool on = !(getenv("AF3_ATOM_COND_F16") && !atoi(getenv("AF3_ATOM_COND_F16")));
+  return on;
+}
+inline bool atomAct16On() {
+  static const bool on = !(getenv("AF3_ATOM_ACT_BF16") && !atoi(getenv("AF3_ATOM_ACT_BF16")));
+  return on;
+}
+inline bool atomG306bOn() {
+  static const bool on = !(getenv("AF3_ATOM_G306B") && !atoi(getenv("AF3_ATOM_G306B")));
+  return on;
+}
+
 inline bool useQkvLn(int C, int Wd, size_t A) {
   static const bool on = hopperKernels() && !(getenv("AF3_AQKV90") && !atoi(getenv("AF3_AQKV90")));
   return on && C == 128 && Wd == 128 && A >= 64;
@@ -1035,7 +1125,9 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
                      const float* qScale, const float* qShift, const float* kScale, const float* kShift,
                      const half* xqIn, const half* xkIn, half* qg, half* kv,
                      const half* wq, const half* wg, const half* wk, const half* wv,
-                     int A, int q1, float eps, bool preNormed) {
+                     int A, int q1, float eps, bool preNormed,
+                     const uint4* qScSh16 = nullptr, const uint4* kScSh16 = nullptr,
+                     const __nv_bfloat16* act16 = nullptr) {
   static std::map<const half*, half*> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -1052,12 +1144,17 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
     CK(cudaFuncSetAttribute((atomQkv90LnK<false, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
     CK(cudaFuncSetAttribute((atomQkv90LnK<false, true, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
     CK(cudaFuncSetAttribute((atomQkv90LnK<true,  true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
+    CK(cudaFuncSetAttribute((atomQkv90LnK<false, true, true, true, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
+    CK(cudaFuncSetAttribute((atomQkv90LnK<false, true, true, true, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
+    CK(cudaFuncSetAttribute((atomQkv90LnK<false, true, true, true, false, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
+    CK(cudaFuncSetAttribute((atomQkv90LnK<false, true, true, true, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
     attr = true;
   }
   QkvLnParams p{};
   p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw, {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.act = act; p.prevY = prevY; p.prevGate = prevGate; p.prevMask = prevMask;
   p.qScale = qScale; p.qShift = qShift; p.kScale = kScale; p.kShift = kShift;
+  p.qScSh16 = qScSh16; p.kScSh16 = kScSh16; p.act16 = act16;
   p.xqIn = xqIn; p.xkIn = xkIn; p.qg = qg; p.kv = kv; p.A = A; p.q1 = q1; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps;
   p.lnI = atomLnInterleaved() ? 1 : 0;
   // the atoms-as-N kernel by the same rule (AF3_AQKVT=0: never, =2: always)
@@ -1096,9 +1193,16 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   const unsigned grid64 = (unsigned)((A + 63) / 64);
   if (atom64Opt && (((uintptr_t)qg & 15) == 0) && (((uintptr_t)kv & 15) == 0)) {
     const bool useS5 = s5Env64 && !preNormed && q1 > 0 && A == 5 * q1;
+    const bool useCond16 = useS5 && !prevY && qScSh16 != nullptr && kScSh16 != nullptr;
+    const bool useAct16  = useS5 && !prevY && act16 != nullptr;
+    const bool useG306b  = useS5 && (atomG306bOn() || useCond16 || useAct16);
     auto k = preNormed ? atomQkv90LnK<true, true, false>
-           : useS5     ? atomQkv90LnK<false, true, true>
-                       : atomQkv90LnK<false, true, false>;
+           : !useS5    ? atomQkv90LnK<false, true, false>
+           : !useG306b ? atomQkv90LnK<false, true, true>
+           : (useCond16 ? (useAct16 ? atomQkv90LnK<false, true, true, true, true, true>
+                                    : atomQkv90LnK<false, true, true, true, true, false>)
+                        : (useAct16 ? atomQkv90LnK<false, true, true, true, false, true>
+                                    : atomQkv90LnK<false, true, true, true, false, false>));
     if (pdl64 && !fresh) pdlLaunch(k, dim3(grid64), dim3(512), (size_t)Q4LN_SMEM, p);
     else k<<<grid64, 512, Q4LN_SMEM, STREAM>>>(p);
     return;
@@ -1110,6 +1214,22 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
 inline bool useLn(int C, int H, size_t A) {
   static const bool on = hopperKernels() && !(getenv("AF3_AFFN90") && !atoi(getenv("AF3_AFFN90")));
   return on && C == 128 && H >= 64 && (H & 63) == 0 && A >= 64;
+}
+
+inline bool canAtom64S5Chain(size_t A, size_t q1, const void* qg = nullptr, const void* kv = nullptr) {
+  static const int qkvTOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
+  static const int ffnTOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
+  static const bool atom64Opt = !(getenv("AF3_ATOM64_OPT") && !atoi(getenv("AF3_ATOM64_OPT")));
+  static const bool s5Env64 = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
+  static const bool foldOn = !(getenv("AF3_ATOM_FOLD") && !atoi(getenv("AF3_ATOM_FOLD")));
+  if (!useQkvLn(128, 128, A) || !useLn(128, 256, A)) return false;
+  if (!atom64Opt || !s5Env64 || !foldOn) return false;
+  if (q1 == 0 || A != 5 * q1) return false;
+  const bool tAsN = atomsAsN(A);
+  if ((qkvTOn && (qkvTOn == 2 || tAsN)) || (ffnTOn && (ffnTOn == 2 || tAsN))) return false;
+  if (qg && (((uintptr_t)qg & 15) != 0)) return false;
+  if (kv && (((uintptr_t)kv & 15) != 0)) return false;
+  return true;
 }
 
 // W1 [128][3 H] = [a | b | u] (the row stride 3 H) -> the gate / value tiles as packAtomFfnWUpK lays them, and u [nChunks][64 n][128 k]
@@ -1128,7 +1248,11 @@ __global__ void packAtomFfnWUp3K(const half* __restrict__ w, half* __restrict__ 
 inline void runLn(float* act, const half* y, const float* gate, const float* scale, const float* shift, half* out,
                   const half* wtr2, const half* wup, const half* wdn,
                   const float* tg, const float* postMask,
-                  int A, int q1, int H, float eps, bool up = false, bool roundOut = false, half* act16Out = nullptr) {
+                  int A, int q1, int H, float eps, bool up = false, bool roundOut = false, half* act16Out = nullptr,
+                  const uint4* scSh16 = nullptr, const half* gate16 = nullptr, const half* tg16 = nullptr,
+                  const __nv_bfloat16* actIn16 = nullptr, __nv_bfloat16* actOut16 = nullptr,
+                  bool* didActOut16 = nullptr) {
+  if (didActOut16) *didActOut16 = false;
   struct Packed { half *up = nullptr, *dn = nullptr, *u = nullptr; bool hasTr2 = false; };
   static std::map<const half*, Packed> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
@@ -1163,6 +1287,14 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
     CK(cudaFuncSetAttribute((atomFfn90LnK<false, true,  true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
     CK(cudaFuncSetAttribute((atomFfn90LnK<false, false, true, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
     CK(cudaFuncSetAttribute((atomFfn90LnK<false, true,  true, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute((atomFfn90LnK<false, true, true, true, true, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute((atomFfn90LnK<false, true, true, true, true, false, false, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute((atomFfn90LnK<false, true, true, true, true, false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute((atomFfn90LnK<false, true, true, true, true, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute((atomFfn90LnK<false, true, true, true, true, true,  false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute((atomFfn90LnK<false, true, true, true, true, true,  false, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute((atomFfn90LnK<false, true, true, true, true, true,  true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute((atomFfn90LnK<false, true, true, true, true, true,  true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
     attr = true;
   }
   LnParams p{};
@@ -1170,6 +1302,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   p.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.dn, {64, 128, (uint64_t)nChunks}, {128, 16384}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_u = up ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.u, {128, 64, (uint64_t)nChunks}, {256, 16384}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B) : p.tm_dn;
   p.act = act; p.y = y; p.gate = gate; p.scale = scale; p.shift = shift;
+  p.scSh16 = scSh16; p.gate16 = gate16; p.tg16 = tg16; p.actIn16 = actIn16; p.actOut16 = actOut16;
   p.out = out; p.tg = tg; p.postMask = postMask;
   p.A = A; p.q1 = q1; p.nChunks = nChunks; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps; p.roundOut = roundOut; p.act16Out = act16Out;
   p.lnI = atomLnInterleaved() ? 1 : 0;
@@ -1225,8 +1358,22 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
     static const bool s5Env64 = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
     if (atom64Opt) {
       const bool useS5 = s5Env64 && q1 > 0 && A == 5 * q1;
-      auto k = useS5 ? (hasTr2 ? atomFfn90LnK<false, true, true, true>  : atomFfn90LnK<false, false, true, true>)
-                     : (hasTr2 ? atomFfn90LnK<false, true, true, false> : atomFfn90LnK<false, false, true, false>);
+      const bool useCond16 = useS5 && hasTr2 && !out && scSh16 != nullptr && gate16 != nullptr && tg16 != nullptr;
+      const bool useAct16In  = useS5 && hasTr2 && !out && actIn16 != nullptr;
+      const bool useAct16Out = useS5 && hasTr2 && !out && actOut16 != nullptr;
+      const bool useG306b = useS5 && hasTr2 && (atomG306bOn() || useCond16 || useAct16In || useAct16Out);
+      if (useAct16Out && didActOut16) *didActOut16 = true;
+      auto k = useG306b ? (useCond16
+                   ? (useAct16In ? (useAct16Out ? atomFfn90LnK<false, true, true, true, true, true,  true,  true>
+                                                : atomFfn90LnK<false, true, true, true, true, true,  true,  false>)
+                                 : (useAct16Out ? atomFfn90LnK<false, true, true, true, true, true,  false, true>
+                                                : atomFfn90LnK<false, true, true, true, true, true,  false, false>))
+                   : (useAct16In ? (useAct16Out ? atomFfn90LnK<false, true, true, true, true, false, true,  true>
+                                                : atomFfn90LnK<false, true, true, true, true, false, true,  false>)
+                                 : (useAct16Out ? atomFfn90LnK<false, true, true, true, true, false, false, true>
+                                                : atomFfn90LnK<false, true, true, true, true, false, false, false>)))
+               : useS5  ? (hasTr2 ? atomFfn90LnK<false, true, true, true>  : atomFfn90LnK<false, false, true, true>)
+                        : (hasTr2 ? atomFfn90LnK<false, true, true, false> : atomFfn90LnK<false, false, true, false>);
       const size_t sm = hasTr2 ? (size_t)SM0_1 : (size_t)SM0_0;
       if (pdl64 && !fresh) pdlLaunch(k, dim3(grid), dim3(384), sm, p);
       else k<<<grid, 384, sm, STREAM>>>(p);

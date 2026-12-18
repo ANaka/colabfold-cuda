@@ -1165,7 +1165,7 @@ inline int triangle8LdGran() {
 }
 inline int trianglePlaneM(int n);
 inline int triangleContractM(int n) { return trianglePlaneM(n); }
-inline int trianglePlaneSize(int n) {
+inline int trianglePlaneSize(int n, int C = 0) {      // (C: the pair channels where the caller knows them)
   const int m = trianglePlaneM(n);
   if (n >= 640 && triangle16Ld() && (m * 2) % 128) return (m + 63) / 64 * 64;
   const int g = triangle8LdGran();
@@ -1173,6 +1173,10 @@ inline int trianglePlaneSize(int n) {
     if (g > 0) return (m + g - 1) / g * g;
     if (m == 1200) return 1280;
     if (m == 800) return 896;      // (with tin90's column tiles capped at the last real column - AF3_TIN_LCOLS: 800 8b -10.4 ms)
+    // (608 -> 640 at 128 channels only, where the contraction keeps its logical 608 (mC) and reads 128-B-aligned rows: GH200
+    // 600 8a 1552.8 -> 1545.2 ms, 8p 1767.8 -> 1763.6, SXM 8a -2.8 / 8p -1.6 ms, same bytes. Not at 256 channels, where the
+    // contraction would grow to 640 in all three dimensions)
+    if (m == 608 && C == 128) return 640;
   }
   return m;
 }
@@ -1338,7 +1342,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // (...a Hopper card: to the next 32 at the padded sizes where cuBLASLt's FP8 contraction is 7%+ faster there than on the
       // odd 16 below - ef2/src/trunk.cuh's table, the same sizes at 128 planes as at 256 (us a call, 128: 272 20 / 288 18, 304
       // 25 / 320 21, 528 81 / 544 65, 688 151 / 704 105). AF3_LP32=0 for 16)
-      const int np8 = trianglePlaneSize(n);
+      const int np8 = trianglePlaneSize(n, C);
       const size_t cs8 = (size_t)np8 * np8;
       if (C == tri90::CZ && hopperTriangle16(n)) {
         triangle256Bf16(pair, mask, n, np8, pre, outgoing, alpha, into(pair));

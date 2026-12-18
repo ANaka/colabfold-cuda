@@ -41,6 +41,9 @@ struct Lay {
 
 #if LF_GIN90
 TR90_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+#ifndef AF3_OPM16_STM
+#define AF3_OPM16_STM 1      // (claude: the P slab written by stmatrix.x4; 0 = the scalar half2 stores)
+#endif
 TR90_DEVI void barInit(uint64_t* b, uint32_t cnt) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(cnt) : "memory");
 }
@@ -207,9 +210,14 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
     int ti, tj;
     decodeTile(tile, p.tilesI, p.tilesJ, ti, tj);
     const int iBase = ti * 16 + cw * 8, jBase = tj * 8;
-    float accOut[64];
+    float accOut[64];   // (claude: zeroed, though the first wgmma ignores it (scale-d 0): undefined accumulators make ptxas 12.8
+                        // serialize every wgmma of this kernel - C7515, a DEPBAR 0 after each; 13.0 does not)
+#pragma unroll
+    for (int i = 0; i < 64; ++i) accOut[i] = 0.f;
     for (int cg = 0; cg < 4; ++cg) {
       float accP[128];
+#pragma unroll
+      for (int i = 0; i < 128; ++i) accP[i] = 0.f;
       int prevSl = 0;
       for (int ks = 0; ks < nStepsS; ++ks) {
         const int sl = lrStep % NST;
@@ -244,12 +252,46 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
       // L tile rows are [8c][8i] => r0=16*wiw+g -> c0=2*wiw, iLocal=g; r1=r0+8 -> c1=2*wiw+1, iLocal=g.
       // pairRow = 8*jl + g -> swizzle ^= g hits 32/32 banks (0 conflicts).
       const float dn = p.down;
+#if AF3_OPM16_STM
+      // (claude + chatgpt: every warp rounds its P once, here, into 64 packed half2 - lo[jl*8+db] chunk db, hi[jl*8+4+db] chunk
+      // db+4 - so 64 registers rather than 128 floats cross the two batch branches)
+      uint32_t pk[64];
+#pragma unroll
+      for (int jl = 0; jl < 8; ++jl)
+#pragma unroll
+        for (int db = 0; db < 4; ++db) {
+          const int cb = jl * 4 + db;
+          const __half2 h0 = __floats2half2_rn(accP[cb * 4 + 0] * dn, accP[cb * 4 + 1] * dn);
+          const __half2 h1 = __floats2half2_rn(accP[cb * 4 + 2] * dn, accP[cb * 4 + 3] * dn);
+          pk[jl * 8 + db] = *reinterpret_cast<const uint32_t*>(&h0);
+          pk[jl * 8 + 4 + db] = *reinterpret_cast<const uint32_t*>(&h1);
+        }
+#endif
 #pragma unroll
       for (int b = 0; b < 2; ++b) {
         if (cg > 0 || b > 0) asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
         const int sLo = b * SLABS_P, sHi = sLo + SLABS_P;
         if (wiw >= sLo && wiw < sHi) {
           uint8_t* slabBase = myP + (wiw - sLo) * 8192;
+#if AF3_OPM16_STM
+          // (claude: the P slab through stmatrix - per jl the 8 [8 rows x 16 B] blocks of the accumulator fragment, chunks 0-3
+          // then 4-7, two stmatrix.x4 where there were 8 scalar STS; lane l addresses row l&7 of matrix l>>3 at chunk c ^ row
+          // (the swizzle ^= g). Same rounding, same bytes, same places)
+          {
+            const int r = lane & 7, mq = lane >> 3;
+            const uint32_t aLo = su(slabBase) + (uint32_t)(r * 128 + ((mq ^ r) << 4));
+            const uint32_t aHi = su(slabBase) + (uint32_t)(r * 128 + (((mq + 4) ^ r) << 4));
+#pragma unroll
+            for (int jl = 0; jl < 8; ++jl) {
+              const uint32_t* lo = pk + jl * 8;
+              const uint32_t* hi = pk + jl * 8 + 4;
+              asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                           :: "r"(aLo + (uint32_t)(jl * 1024)), "r"(lo[0]), "r"(lo[1]), "r"(lo[2]), "r"(lo[3]) : "memory");
+              asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                           :: "r"(aHi + (uint32_t)(jl * 1024)), "r"(hi[0]), "r"(hi[1]), "r"(hi[2]), "r"(hi[3]) : "memory");
+            }
+          }
+#else
 #pragma unroll
           for (int jl = 0; jl < 8; ++jl) {
             const int pr = jl * 8 + g;
@@ -267,6 +309,7 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
               *reinterpret_cast<__half2*>(slabBase + off1) = __floats2half2_rn(accP[cb * 4 + 2] * dn, accP[cb * 4 + 3] * dn);
             }
           }
+#endif
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
