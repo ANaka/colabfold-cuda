@@ -1926,7 +1926,8 @@ FL90_DEVI void tokFenceH8(uint32_t (&d)[8]) {
 }
 // 2-op token exp2 for FP16 PV_HACC (--approx) paired with V/512 and *512 inverse:
 // q(-4) = 29.25, q(+0.5) = 680 -> q*(V/512) has 6% more FP16 accum headroom than 3-op ex2h2Tok192a;
-// last zero at d = -23.828 (-19.83 below max), proven <1.975% TV over all <=1400-way distributions.
+// last zero at d = -23.828 (-19.83 below max); exponential-only TV <1.975% (tight <1.815%) for <=1400-way
+// rows with d <= +0.5 and >=1 entry d >= -4.5 at fixed d (excludes Wv/V rounding, rescale & accum effects).
 FL90_DEVI uint32_t ex2h2Tok05f5(uint32_t d) {
   uint32_t r;
   asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(d), "r"(0x00400040u), "r"(0x05f505f5u));
@@ -2766,7 +2767,7 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
 
 // 6-WG Multi-Sample Shared-Bias Token Attention with SS-WGMMA Q-in-SMEM (ChatGPT #177, AF3_TOK_6WG):
 // 7 WGs (896 thr -> 7 x 72 = 504 reg pool -> 24 producer + 6 x 80 consumers).
-// Moves scaled Q into SMEM (SWIZZLE_64B + SWIZZLE_32B, SS-WGMMA for QK) and reads G via __ldg in epilogue,
+// Moves scaled Q into SMEM (SWIZZLE_64B + SWIZZLE_32B, SS-WGMMA for QK) and TMAs G into a retired stage (ASTRA #7828048271),
 // fitting full bit-exact FP32 PV accumulators in 80 regs with STACK:0 and 0 C75xx.
 // Covers 6 query tiles in 5 CTAs (2x 2x3 + 3x 3x2, 0 dead), final 7 in 6 CTAs (1 dead), final 4 in 4 CTAs (4 dead).
 // Drops N=1200 (QT=19) 384 -> 256 CTAs (3 -> 2 waves on 132 SMs, -19.3% staged bytes), plus -15..-31% CTAs & staged bytes at 600/800/1000/1400.
@@ -2776,7 +2777,7 @@ struct Lay6Wg {
   static constexpr int QONLY = 6 * KV_B;                       // 36 KiB (36,864 B): 6 WGs x 6 KiB swizzled Q (reused as Ys)
   static constexpr int QGS = NST * STAGE;                      // 156 KiB (159,744 B)
   static constexpr int BARS = QGS + QONLY;                     // 192 KiB (196,608 B)
-  static constexpr int BYTES = BARS + (2 * NST + 2) * 8 + 1024; // 197,696 B <= 232,448 B
+  static constexpr int BYTES = BARS + (2 * NST + 3) * 8 + 1024; // 197,704 B <= 232,448 B
   static constexpr int THREADS = 6 * 128 + 128;                // 896 thr (24 prod + 6x80 cons)
 };
 static_assert(Lay6Wg::BYTES <= 232448, "tok90_6wgK shared memory");
@@ -2822,11 +2823,12 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
   uint64_t* empty = full + NST;
   uint64_t* qFull = empty + NST;
   uint64_t* qEmpty = qFull + 1;
+  uint64_t* gFull = qEmpty + 1;
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31, n = p.n;
   const int QT = (n + BQ - 1) / BQ, tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 24); }
-    barInit(qFull, 1); barInit(qEmpty, 24);
+    barInit(qFull, 1); barInit(qEmpty, 24); barInit(gFull, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
@@ -2898,6 +2900,16 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
             if (++ps == NST) { ps = 0; pph ^= 1u; pStOff = 0u; }
             else pStOff += (uint32_t)L::STAGE;
           }
+        }
+        // Retired stage is free once all 24 consumer warps finished its PV; qEmpty protects reuse on k+1.
+        barWait(empty + ps, pph ^ 1u);
+        barExpect(gFull, L::QONLY);
+        const uint32_t gate = su(smem) + pStOff;
+#pragma unroll
+        for (int i = 0; i < 6; ++i) {
+          const int sample = c.is2x3 ? (i < 3 ? c.s0 : c.s1) : (i < 2 ? c.s0 : i < 4 ? c.s1 : c.s2);
+          const int qt = c.is2x3 ? (i % 3 == 0 ? c.q0 : i % 3 == 1 ? c.q1 : c.q2) : (i % 2 ? c.q1 : c.q0);
+          tma3(gate + i * KV_B, &p.mg, gFull, 3 * Wd + h * D, (qBase + qt) * BQ, sample);
         }
       }
     }
@@ -3119,15 +3131,15 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
     tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
     const float outSc = (APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
     const float inv0 = outSc / l0, inv1 = outSc / l1;
-    const size_t pitch = (size_t)4 * Wd;
-    const half* gRow0 = p.qkvg + ((size_t)row * n + (i0 < n ? i0 : n - 1)) * pitch + 3 * Wd + h * D;
-    const half* gRow1 = p.qkvg + ((size_t)row * n + (i1 < n ? i1 : n - 1)) * pitch + 3 * Wd + h * D;
+    barWait(gFull, k & 1);
+    const half* gRow0 = reinterpret_cast<const half*>(smem + cStOff + wg * KV_B) + ql * D;
+    const half* gRow1 = gRow0 + 8 * D;
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
-      const float2 a = __half22float2(__ldg(reinterpret_cast<const half2*>(gRow0 + e)));
-      const float2 b = __half22float2(__ldg(reinterpret_cast<const half2*>(gRow1 + e)));
+      const float2 a = __half22float2(*reinterpret_cast<const half2*>(gRow0 + e));
+      const float2 b = __half22float2(*reinterpret_cast<const half2*>(gRow1 + e));
       float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
       auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
       if constexpr (E8) {
@@ -3540,7 +3552,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   const int packedItems = nReg + heads + (has2H ? (heads / 2) : 0);
   const bool usePack = tokPack && rows == 5 && (QT & 1) == 1 && (heads & 1) == 0 && QT >= 5 &&
                        ((packedItems + sms - 1) / sms < (origItems + sms - 1) / sms);
-  static const int tok6wg = getenv("AF3_TOK_6WG") ? atoi(getenv("AF3_TOK_6WG")) : (sms >= 132 ? 2 : 0); // 0=off, 1=all eligible (QT>=10, rem in {0,1,4}), 2=wave-drop vs C99 (5WG/pack/orig)
+  static const int tok6wg = getenv("AF3_TOK_6WG") ? atoi(getenv("AF3_TOK_6WG")) : (sms >= 132 ? 2 : (sms >= 114 ? 3 : 0)); // 0=off, 1=all, 2=any wave-drop, 3=wave-drop to <=2 waves (114-SM L=800/1000)
   const int rem6 = QT % 6;
   if (tok6wg > 0 && rows == 5 && QT >= 10 && (rem6 == 0 || rem6 == 1 || rem6 == 4)) {
     const int n6 = (rem6 == 1) ? ((QT - 7) / 6) : (QT / 6);
@@ -3550,8 +3562,9 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     int oldRounds = (origItems + sms - 1) / sms;
     if (use5wg)  oldRounds = std::min(oldRounds, (items5 + sms - 1) / sms);
     if (usePack) oldRounds = std::min(oldRounds, (packedItems + sms - 1) / sms);
-    const bool dropWave = (items6 + sms - 1) / sms < oldRounds;
-    if (tok6wg == 1 || dropWave) {
+    const int rounds6 = (items6 + sms - 1) / sms;
+    const bool dropWave = rounds6 < oldRounds;
+    if (tok6wg == 1 || (tok6wg == 2 && dropWave) || (tok6wg >= 3 && dropWave && rounds6 <= 2)) {
       SixWgParams p6{};
       static_cast<Params&>(p6) = p;
       p6.items = items6; p6.qkvg = qkvg; p6.perH = perH; p6.c6 = c6; p6.rem = rem6;

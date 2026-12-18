@@ -1569,7 +1569,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               return;
             }
             static const int gaaTokEnv = getenv("AF3_GAA_TOK") ? atoi(getenv("AF3_GAA_TOK")) : -1;
-            const int gaaTok = gaaTokEnv >= 0 ? gaaTokEnv : (period > 384 ? 2 : 0);
+            const int gaaTok = gaaTokEnv >= 0 ? gaaTokEnv : (period > 448 ? 2 : 0);
             if ((gaaTok & 2) && preCond && preAct && !out2 && (!fp8TriHopper() || pdl8)) {
               static const bool carve = [] {
                 if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
