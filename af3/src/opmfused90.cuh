@@ -1,0 +1,27 @@
+// opmfused90.cuh - fused 16-bit 128-pair outerProductMean (contraction + output projection + pair update) on Hopper (sm_90a).
+// Eliminates intermediate P[bi*32][n*32] HBM3 write/read (~2.5 GB/block at L=1400) via a 16 i x 8 j (128-pair) tile,
+// 2 consumer WGs sharing R (8 j x 32 e = 256 rows) with m64n256k16 contraction, conflict-free 128B-swizzled register->SMEM
+// P staging, m64n128k16 output projection against 3-stage W_out, and single-rounding coalesced uint4 bf16 pair RMW.
+#pragma once
+#include "tu_common.cuh"
+
+namespace opmFused90 {
+
+void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
+              const half* wl, const half* wr, const float* mask,
+              half* Lt16, half* Rt16, int S, int Sp, int n, int Cm,
+              half* lnAtt, const float* lnS1, const float* lnO1,
+              cudaStream_t stream, bool usePdl);
+
+void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
+                 const float* bias, const float* norm, float* pair,
+                 int n, int Sp, float down, float up, bool after,
+                 cudaStream_t stream, bool usePdl);
+
+inline bool canRun(bool pair16, int n, int S, int Cm, int O, int C, bool hasBias, bool sharded) {
+  static const bool on = !(getenv("AF3_OPM16_FUSED") && !atoi(getenv("AF3_OPM16_FUSED")));
+  return on && pair16 && !sharded && !hasBias && O == 32 && C == 128 &&
+         (Cm == 64 || Cm == 128 || Cm == 192) && n >= 256 && S > 128;
+}
+
+}  // namespace opmFused90

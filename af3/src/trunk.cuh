@@ -1547,6 +1547,7 @@ constexpr int OPM_SHALLOW = 128;
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
 #include "gopmin.cuh"
 #include "msaatt8.cuh"
+#include "opmfused90.cuh"
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                       T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "") {
@@ -1576,14 +1577,29 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     static const int pad8 = [] { const int v = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64; return (v > 0 && v % 16 == 0) ? v : 64; }();
     if (opm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
   }
+  // (Hopper 16-bit 128-pair fused OPM: contraction + output projection + bf16 pair update in one kernel)
+  bool opm16Fused = false;
+  int Sp16 = 0, np16 = 0;
+  if constexpr (std::is_same_v<T, half>) {
+    if (!opm8 && hopperKernels()
+        && opmFused90::canRun(t.p16, n, S, Cm, O, C, hasW(pre + ".leftProjectionBias"), sharded(t))
+        && (lnGiven || Cm == 64)) {
+      Sp16 = (S + 63) & ~63;
+      np16 = (n + 15) & ~15;
+      const size_t lr16Bytes = (size_t)2 * np16 * O * Sp16 * sizeof(half);
+      if (roomFor(lr16Bytes, {"opm.lr16", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"}))
+        opm16Fused = true;
+    }
+  }
   // (64 MSA channels to 32 + 32, f16: the LayerNorm, the stacked projection and the mask in one kernel - gopmin.cuh)
   bool fusedIn = false;
   if constexpr (std::is_same_v<T, half>)
-    fusedIn = !opm8 && !lnGiven && gopm::hasPlain(Cm, O) && !hasW(pre + ".leftProjectionBias");
-  T* ln = (lnGiven || fusedIn || opm8) ? lnGiven : scratch<T>("opm.ln", brows * Cm);
+    fusedIn = !opm8 && !opm16Fused && !lnGiven && gopm::hasPlain(Cm, O) && !hasW(pre + ".leftProjectionBias");
+  T* ln = (lnGiven || fusedIn || opm8 || opm16Fused) ? lnGiven : scratch<T>("opm.ln", brows * Cm);
   uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
+  half* Lt16 = nullptr; half* Rt16 = nullptr;
   static const float opm8Sc = getenv("AF3_OPM8_SC") ? (float)atof(getenv("AF3_OPM8_SC")) : 4.f;
-  T* lr = opm8 ? nullptr : scratch<T>("opm.lr", 2 * rows * O);
+  T* lr = (opm8 || opm16Fused) ? nullptr : scratch<T>("opm.lr", 2 * rows * O);
   T* L = lr; T* R = lr ? lr + rows * O : nullptr;
   if (opm8) {
     if constexpr (std::is_same_v<T, half>) {
@@ -1598,6 +1614,20 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                       lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
                       (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr);
       e8Sat("trunk: outer product operands (opm8Sc)", lr8, (size_t)2 * n * O * Sp8);
+    }
+  } else if (opm16Fused) {
+    if constexpr (std::is_same_v<T, half>) {
+      releaseScratch({"opm.lr", "opm.Pt", "opm.Pp", "opm.X"});
+      half* lr16 = scratch<half>("opm.lr16", (size_t)2 * np16 * O * Sp16);
+      Lt16 = lr16; Rt16 = lr16 + (size_t)np16 * O * Sp16;
+      std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
+                                                           {pre + ".rightProjection", Cm * O, false}});
+      opmFused90::tu_runIn(t.msa, lnGiven,
+                           lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
+                           lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
+                           Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt16, Rt16, S, Sp16, n, Cm,
+                           lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
+                           (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr, STREAM, pdlOn());
     }
   } else if (fusedIn) {
     if constexpr (std::is_same_v<T, half>) {
@@ -1627,11 +1657,11 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
          CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
   }
-  if (!opm8 && hasW(pre + ".leftProjectionBias")) {      // rosettafold3's biased projections, before the mask
+  if (!opm8 && !opm16Fused && hasW(pre + ".leftProjectionBias")) {      // rosettafold3's biased projections, before the mask
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(L, W(pre + ".leftProjectionBias"), rows, O);
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(R, W(pre + ".rightProjectionBias"), rows, O);
   }
-  if (!opm8 && !fusedIn) scaleRows<T>(L, t.msaMask, rows, O, R);
+  if (!opm8 && !opm16Fused && !fusedIn) scaleRows<T>(L, t.msaMask, rows, O, R);
   // norm[i][j] = sum_s mask[s][i] mask[s][j]
   // msaMask is binary (0/1) and unchanged across MSA blocks within a pass:
   // TF32 Tensor Cores accumulate in f32 (exact for integer sums <= 2^24) and per-pass CSE reuses norm across the pass's MSA blocks.
@@ -1650,6 +1680,16 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     if (reuseNorm) t.opmNormPass = t.pass;
   }
   bool after = M.flag("trunk.dialect.opmBiasAfterNorm");
+  if constexpr (std::is_same_v<T, half>) {
+    if (opm16Fused) {
+      const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+      const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
+      opmFused90::tu_runFused(Lt16, Rt16, ptc::kMajor(Wh(pre + ".outputW"), O * O, C),
+                              W(pre + ".outputB"), norm, pairBase(t), n, Sp16, down, up, after,
+                              STREAM, pdlOn());
+      return;
+    }
+  }
   // a shallow alignment (a single sequence, a few rows): the output projection folded into the right operand
   // first, then one contraction with K = O x S - af2's outerProductMean has the measurement (whole AF2
   // fold at 500 residues 18% faster on one row, the forms crossing between 128 and 256 rows)
