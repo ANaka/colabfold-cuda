@@ -36,7 +36,7 @@ static void setSmemOnce4(K kernel, bool& ready, size_t bytes) {
 }
 
 struct BalSched {
-  int on = 0, P = 0, E = 0, d = 1, L = 1, dPow2 = 0, HA = 0, HB = 0, totS = 0;
+  int on = 0, P = 0, E = 0, d = 1, L = 1, dPow2 = 0, HA = 0, HB = 0, totS = 0, kvFirst = 1;
 };
 
 struct SplitTail {
@@ -166,8 +166,8 @@ struct PVAcc4x4 {
     return h2MaxNanAbs(h2MaxNanAbs(h2MaxNanAbs(r[0], r[1]), h2MaxNanAbs(r[2], r[3])), l[side]);
   }
 #endif
-  FL90_DEVI void scale(float c0, float c1) {
-    const __half2 c0h = __float2half2_rn(c0), c1h = __float2half2_rn(c1);
+  FL90_DEVI void scaleH2(uint32_t c0u, uint32_t c1u) {
+    const __half2 c0h = asH2(c0u), c1h = asH2(c1u);
 #pragma unroll
     for (int et = 0; et < 4; ++et) {
       o[2 * et]     = asU32(__hmul2(asH2(o[2 * et]), c0h));
@@ -175,6 +175,9 @@ struct PVAcc4x4 {
     }
     l[0] = asU32(__hmul2(asH2(l[0]), c0h));
     l[1] = asU32(__hmul2(asH2(l[1]), c1h));
+  }
+  FL90_DEVI void scale(float c0, float c1) {
+    scaleH2(asU32(__float2half2_rn(c0)), asU32(__float2half2_rn(c1)));
   }
 #if LF_FL90
   FL90_DEVI void fence() { fenceR(o); fenceR(l); }
@@ -190,6 +193,12 @@ struct PVAcc4x4 {
 };
 
 #if LF_FL90
+FL90_DEVI uint32_t ex2h2FoldA64_4(uint32_t s, uint32_t b) {
+  uint32_t r, q;
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00400040u), "r"(b));
+  asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(q) : "r"(r));
+  return q;
+}
 template <int N, bool IS_FIRST, bool APPROX, bool ONE_FENCE = false>
 FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
                              uint32_t (&S)[16], PVAcc4x4& acc, __half2& peaks, __half2& threshold,
@@ -205,28 +214,27 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-      if constexpr (!IS_FIRST) both = __hmax2_nan(both, peaks);
-      const float2 nf = __half22float2(both);
-      const bool emptyX = (nf.x == -INFINITY), emptyY = (nf.y == -INFINITY);
-      const bool badX = !emptyX && !(nf.x >= -1024.f && nf.x <= 1024.f);
-      const bool badY = !emptyY && !(nf.y >= -1024.f && nf.y <= 1024.f);
-      if (badX) ovfMask |= ovfBitLo;
-      if (badY) ovfMask |= (ovfBitLo << 1);
-      const uint32_t rawB = foldB192s(asU32(both));
-      const uint32_t newB = ((emptyX || badX) ? 0u : (rawB & 0xffffu))
-                          | ((emptyY || badY) ? 0u : (rawB & 0xffff0000u));
+      both = __hadd2(__halves2half2(hceil(__low2half(both)), hceil(__high2half(both))), __float2half2_rn(7.f));
+      if constexpr (!IS_FIRST) both = __hmax2_nan(both, threshold);
+      const uint32_t bU = asU32(both), lo = bU & 0xffffu, hi = bU >> 16;
+      if ((lo & 0x7fffu) > 0x67e8u && lo != 0xfc00u) ovfMask |= ovfBitLo;
+      if ((hi & 0x7fffu) > 0x67e8u && hi != 0xfc00u) ovfMask |= (ovfBitLo << 1);
       if constexpr (!IS_FIRST) {
-        const float2 of = __half22float2(peaks);
-        const float2 ob = __half22float2(asH2(bFold));
-        const float2 nb = __half22float2(asH2(newB));
-        const float scX = (of.x == -INFINITY || emptyX || badX) ? 0.f : exp2f((nb.x - ob.x) * 524288.f);
-        const float scY = (of.y == -INFINITY || emptyY || badY) ? 0.f : exp2f((nb.y - ob.y) * 524288.f);
-        acc.scale(scX, scY);
+        const uint32_t oldU = asU32(threshold);
+        uint32_t sc;
+        asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc) : "r"(asU32(__hsub2(threshold, both))), "r"(0x00200020u), "r"(0x03200320u));
+        asm("shf.l.clamp.b32 %0, 0, %1, 5;" : "=r"(sc) : "r"(sc));
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(sc) : "r"(sc), "r"(0x14001400u));
+        if ((oldU & 0xffffu) == 0xfc00u) sc &= 0xffff0000u;
+        if ((oldU >> 16) == 0xfc00u)     sc &= 0x0000ffffu;
+        acc.scaleH2(asU32(__low2half2(asH2(sc))), asU32(__high2half2(asH2(sc))));
       }
-      threshold = __halves2half2(emptyX ? __float2half_rn(-INFINITY) : __float2half_rd(nf.x + 7.0f),
-                                 emptyY ? __float2half_rn(-INFINITY) : __float2half_rd(nf.y + 7.0f));
-      peaks = both;
-      bFold = newB;
+      threshold = both;
+      uint32_t nb;
+      asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(nb) : "r"(bU), "r"(0x80408040u), "r"(0x06000600u));
+      if (lo == 0xfc00u) nb &= 0xffff0000u;
+      if (hi == 0xfc00u) nb &= 0x0000ffffu;
+      bFold = nb;
     }
     const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
     const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -235,10 +243,10 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     if constexpr (ONE_FENCE) {
 #pragma unroll
       for (int kk = 0; kk < N / 16; ++kk) {
-        S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-        S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-        S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-        S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+        S[4 * kk + 0] = ex2h2FoldA64_4(S[4 * kk + 0], b0);
+        S[4 * kk + 2] = ex2h2FoldA64_4(S[4 * kk + 2], b0);
+        S[4 * kk + 1] = ex2h2FoldA64_4(S[4 * kk + 1], b1);
+        S[4 * kk + 3] = ex2h2FoldA64_4(S[4 * kk + 3], b1);
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
       }
       wgFence();
@@ -250,10 +258,10 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     } else {
 #pragma unroll
       for (int kk = 0; kk < N / 16; ++kk) {
-        S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-        S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-        S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-        S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+        S[4 * kk + 0] = ex2h2FoldA64_4(S[4 * kk + 0], b0);
+        S[4 * kk + 2] = ex2h2FoldA64_4(S[4 * kk + 2], b0);
+        S[4 * kk + 1] = ex2h2FoldA64_4(S[4 * kk + 1], b1);
+        S[4 * kk + 3] = ex2h2FoldA64_4(S[4 * kk + 3], b1);
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         wgFence();
         const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
@@ -755,31 +763,37 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       return true;
     } else {
       int item;
-      if (bal.on) {
-        const int c = (int)blockIdx.x;
-        if (k < bal.P) {
-          int b;
-          if (bal.d == 1) b = c;
-          else {
-            const int a = (k / bal.L) % bal.d;
-            if (bal.dPow2) b = c ^ a;
-            else { b = c + a; if (b >= G) b -= G; }
-          }
-          item = k * G + b;
-        } else {
-          if (k * G + c >= p.items) return false;
-          const int j = k - bal.P;
-          const int x = j * G + c;
-          const int u = j * bal.E + (c < bal.E ? c : bal.E);
-          const int v = x - u;
-          const int D = (u < bal.HA ? u : bal.HA) + (v < bal.HB ? v : bal.HB);
-          const bool heavy = (c < bal.E) ? (u < bal.HA) : (v < bal.HB);
-          if (heavy) {
-            item = bal.P * G + D + nTrip * (D / nQuad);
+      if constexpr (!APPROX) {
+        if (bal.on) {
+          const int c = (int)blockIdx.x;
+          if (k < bal.P) {
+            int b;
+            if (bal.d == 1) b = c;
+            else {
+              const int a = (k / bal.L) % bal.d;
+              if (bal.dPow2) b = c ^ a;
+              else { b = c + a; if (b >= G) b -= G; }
+            }
+            item = k * G + b;
           } else {
-            const int rr = D + bal.totS - 1 - x;
-            item = bal.P * G + nQuad + rr + nQuad * (rr / nTrip);
+            if (k * G + c >= p.items) return false;
+            const int j = k - bal.P;
+            const int x = j * G + c;
+            const int u = j * bal.E + (c < bal.E ? c : bal.E);
+            const int v = x - u;
+            const int D = (u < bal.HA ? u : bal.HA) + (v < bal.HB ? v : bal.HB);
+            const bool heavy = (c < bal.E) ? (u < bal.HA) : (v < bal.HB);
+            if (heavy) {
+              item = bal.P * G + D + nTrip * (D / nQuad);
+            } else {
+              const int rr = D + bal.totS - 1 - x;
+              item = bal.P * G + nQuad + rr + nQuad * (rr / nTrip);
+            }
           }
+        } else {
+          const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
+          item = b + k * G;
+          if (item >= p.items) return false;
         }
       } else {
         const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
@@ -807,15 +821,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       int q0, row0, h; bool isTrip;
       const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isTrip); ++k) {
-        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
-        barExpect(qFull, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
-        tma3(qDst,              &p.mq8, qFull, h * D, q0,          row0);
-        tma3(qDst + Q_TILE,     &p.mq8, qFull, h * D, q0 + BQ,     row0);
-        tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
-        if (!isTrip) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
         const uint32_t stgBytes = isTrip ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
-#pragma unroll 1
-        for (int t = 0; t < tiles; ++t, ++u) {
+        auto issueKV = [&](int t) {
           const int s = (int)(u % NST);
           if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
           const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -826,6 +833,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           if (!isTrip) tma3(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
           tma3(st + 4 * BIAS_B,       &p.mk8, full + s, 2 * Wd + h*D, t * BK,      row0);
           tma3(st + 4 * BIAS_B+K_BLK, &p.mq,  full + s, 2 * Wd + h*D, t * BK,      row0);
+          ++u;
+        };
+        const int tStart = (k > 0 && bal.kvFirst) ? (bal.kvFirst >= 2 ? 2 : 1) : 0;
+        for (int t = 0; t < tStart; ++t) issueKV(t);
+        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+        barExpect(qFull, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
+        tma3(qDst,              &p.mq8, qFull, h * D, q0,          row0);
+        tma3(qDst + Q_TILE,     &p.mq8, qFull, h * D, q0 + BQ,     row0);
+        tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
+        if (!isTrip) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
+#pragma unroll 1
+        for (int t = tStart; t < tiles; ++t) {
+          issueKV(t);
         }
       }
     }
@@ -955,7 +975,7 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   static const bool flSplit16 = !(getenv("AF3_FL_SPLIT16") && !atoi(getenv("AF3_FL_SPLIT16")));
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   const int grid = std::min(p.items, sms);
-  const SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
+  SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   auto go = [&](auto rhTag, auto apTag, auto spTag) {
     auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value>;
     static thread_local bool ready = false;
@@ -985,11 +1005,13 @@ static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, 
   static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
   static const int flBal = getenv("AF3_FL_BAL") ? atoi(getenv("AF3_FL_BAL")) : 2;
   static const bool flSplit16 = !(getenv("AF3_FL_SPLIT16") && !atoi(getenv("AF3_FL_SPLIT16")));
+  static const int flKvFirst = getenv("AF3_FL_KVFIRST") ? atoi(getenv("AF3_FL_KVFIRST")) : 1;
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   const int grid = std::min(p.items, sms);
   const bool balOn = (flBal == 1) || (flBal == 2 && !useApprox);
-  const BalSched bal = balOn ? computeBalSched(p.n, p.items, grid) : BalSched{};
-  const SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
+  BalSched bal = balOn ? computeBalSched(p.n, p.items, grid) : BalSched{};
+  bal.kvFirst = flKvFirst;
+  SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   auto go = [&](auto rhTag, auto apTag, auto spTag) {
     auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value>;
     static thread_local bool ready = false;

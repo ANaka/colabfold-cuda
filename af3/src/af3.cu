@@ -630,7 +630,7 @@ static int foldMain(int argc, char** argv) {
       if (!t.pair && !want16) t.pair = dalloc(pp);     // (left parked by the last fold)
       usePair16(t, want16);   // (in place, the pair is the recycled one; zeroed)
       CK(cudaMemsetAsync(t.prevSingle, 0, (size_t)t.n * t.Cs * 4, STREAM));
-      t.pass = 0;
+      t.pass = 0; t.opmNormPass = -1; t.keyMaskPass = -1;
     }
     std::function<void(const char*, const float*, size_t)> none = [](const char*, const float*, size_t) {};
     // an input carrying the trunk's oracle (LocalFold's export-model.mjs --oracle) has its first pass's seams checked
