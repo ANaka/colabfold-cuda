@@ -250,7 +250,7 @@ inK16TiledTrans(const float* __restrict__ msa,
                 half* __restrict__ lnAtt, const float* __restrict__ lnS1, const float* __restrict__ lnO1,
                 const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
                 half* __restrict__ Lcg, half* __restrict__ Rt,
-                int S, int Sp, int n, int nPad8) {
+                int S, int Sp, int n, int nPad8, float scaleL = 1.f, float scaleR = 1.f) {
   constexpr int O = 32, NC = 64, LDB = NC * 2 + 16, BT = 4;
   const int tok0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
 
@@ -369,9 +369,11 @@ inK16TiledTrans(const float* __restrict__ msa,
       }
     }
 
-    const float ma = sMask[sa * BT + t], mb = sMask[sb_row * BT + t];
+    const float maL = sMask[sa * BT + t] * scaleL, mbL = sMask[sb_row * BT + t] * scaleL;
+    const float maR = sMask[sa * BT + t] * scaleR, mbR = sMask[sb_row * BT + t] * scaleR;
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
+      const float ma = (nt < 4) ? maL : maR, mb = (nt < 4) ? mbL : mbR;
       const int c = nt * 8 + tig * 2;
       half* b0 = sT + (size_t)c * TSTR16;
       b0[sa]              = __float2half_rn(acc[nt][0] * ma);
@@ -397,10 +399,11 @@ inK16TiledTrans(const float* __restrict__ msa,
 inline void runPlain16Trans(const float* msa, const float* lnS0, const float* lnO0,
                             half* lnAtt, const float* lnS1, const float* lnO1,
                             const half* wl, const half* wr, const float* mask,
-                            half* Lcg, half* Rt, int S, int Sp, int n, int nPad8) {
+                            half* Lcg, half* Rt, int S, int Sp, int n, int nPad8,
+                            float scaleL = 1.f, float scaleR = 1.f) {
   const dim3 grid((unsigned)((nPad8 + 3) / 4), (unsigned)(Sp / 64));
-  if (lnAtt) pdlLaunch(inK16TiledTrans<true>,  grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8);
-  else       pdlLaunch(inK16TiledTrans<false>, grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8);
+  if (lnAtt) pdlLaunch(inK16TiledTrans<true>,  grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
+  else       pdlLaunch(inK16TiledTrans<false>, grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
   CK(cudaGetLastError());
 }
 

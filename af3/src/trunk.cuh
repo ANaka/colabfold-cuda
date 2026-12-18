@@ -1663,9 +1663,16 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                                                            {pre + ".rightProjection", Cm * O, false}});
       static const bool opm16FuseOn = !(getenv("AF3_OPM16_FUSE") && !atoi(getenv("AF3_OPM16_FUSE")));
       if (opm16Fused) {
+        const bool opm3Wg = opm16Fused90::canRun3Wg();
+        float scL = 1.f, scR = 1.f;
+        if (opm3Wg) {
+          const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+          const int shL = shift / 2, shR = shift - shL;
+          scL = std::ldexp(1.f, -shL); scR = std::ldexp(1.f, -shR);
+        }
         gopm::runPlain16Trans(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                               lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,
-                              Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, L, R, S, Sp16, n, nPad8);
+                              Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, L, R, S, Sp16, n, nPad8, scL, scR);
       } else if (opm16FuseOn) {
         gopm::runPlainDual(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                            lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,
@@ -1745,7 +1752,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     if (opm16Fused) {
       const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
       const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
-      opm16Fused90::run(L, R, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, nPad8, Sp16, down, up, after);
+      if (opm16Fused90::canRun3Wg())
+        opm16Fused90::run3Wg(L, R, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, nPad8, Sp16, up, after);
+      else
+        opm16Fused90::run(L, R, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, nPad8, Sp16, down, up, after);
       return;
     }
   }

@@ -1440,7 +1440,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         __nv_bfloat16* a16 = scratch<__nv_bfloat16>("tri.abf16", cs8 * C);
         __nv_bfloat16* b16 = scratch<__nv_bfloat16>("tri.bbf16", cs8 * C);
         const bool skipTin = !outgoing && tout90::FUSE_TIN16.done && tout90::FUSE_TIN16.a16 == a16 && tout90::FUSE_TIN16.b16 == b16;
-        if (skipTin) tout90::FUSE_TIN16 = {};
+        if (!outgoing) tout90::FUSE_TIN16 = {};
         // (AF3_TRI_HALF, default on: tin90 writes a and b as f16 and the contraction multiplies f16 x f16 into f32 - 11-bit operands
         // where bf16 had 8, and none of tin's f16 -> bf16 packs. Asked only where the contraction's ring will read them and no
         // fused toutg+tin writes the next pair of planes in bf16; what the contraction is told is what tin says it WROTE.)
@@ -2632,19 +2632,37 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
     static const int toutTin16Env = getenv("AF3_TOUT_TIN16") ? atoi(getenv("AF3_TOUT_TIN16")) : -1;
-    // toutgTin90K16 (2-WG) wins on 114-SM PCIe but loses to 3-WG tin90K + AF3_TIN_PK on >=132-SM H100 SXM (-1.3 ms at 261, -9.1 ms at 522).
-    const bool toutTin16On = (toutTin16Env >= 0 ? toutTin16Env != 0 : (tri90::smCount() < 132)) &&
-                             !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
-    if (toutTin16On && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
+    static const int toutTin16_3wgEnv = getenv("AF3_TOUT_TIN16_3WG") ? atoi(getenv("AF3_TOUT_TIN16_3WG")) : -1;
+    static const int toutTin16MinN = getenv("AF3_TOUT_TIN16_MINN") ? atoi(getenv("AF3_TOUT_TIN16_MINN")) : 769;
+    static const bool tin16P16Ok = !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
+    static const bool tin16_3wgFlagsOk =
+        tin3Env8 && tinFoldEnv8 &&
+        !(getenv("AF3_TIN_N64PP") && !atoi(getenv("AF3_TIN_N64PP"))) &&
+        !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK"))) &&
+        (!getenv("AF3_TIN_HACC") || atoi(getenv("AF3_TIN_HACC")) >= 2) &&
+        !(getenv("AF3_TOUT_FOLD") && !atoi(getenv("AF3_TOUT_FOLD")));
+    const bool toutTin16_3wgOn = (toutTin16_3wgEnv >= 0 ? toutTin16_3wgEnv != 0 : (tri90::smCount() >= 132 && n >= toutTin16MinN)) &&
+                                 (toutTin16Env != 0) && tin16P16Ok && tin16_3wgFlagsOk;
+    // toutgTin90K16 (2-WG) wins on 114-SM PCIe; on >=132-SM H100 SXM, shared-slot 3-WG toutgTin90K16_3WG wins >=769 (800..1400) in both 16p & 16a!
+    const bool toutTin16On = (toutTin16Env >= 0 ? toutTin16Env != 0 : (tri90::smCount() < 132)) && tin16P16Ok;
+    if ((toutTin16_3wgOn || toutTin16On) && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
         C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
         !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
       const std::string inPre = pre + ".triangleMultiplicationIncoming";
       const int np8 = trianglePlaneSize(n);
       if ((np8 % 16) == 0 && lenW(inPre + ".projection") == (size_t)2 * C * C) {
-        tout90::FUSE_TIN16 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
-                               MASK_ALL_ONES ? nullptr : mask,
-                               tin90::packed4i(Wh(inPre + ".projection"), Wh(inPre + ".gate")),
-                               nullptr, nullptr, n, np8 };
+        if (toutTin16_3wgOn && !tc16::halfOk(np8, np8)) {
+          tout90::FUSE_TIN16 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
+                                 MASK_ALL_ONES ? nullptr : mask,
+                                 tin90::packed4iFolded64<true>(Wh(inPre + ".projection"), Wh(inPre + ".gate"),
+                                                               W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset")),
+                                 nullptr, nullptr, n, np8, true };
+        } else if (toutTin16On) {
+          tout90::FUSE_TIN16 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
+                                 MASK_ALL_ONES ? nullptr : mask,
+                                 tin90::packed4i(Wh(inPre + ".projection"), Wh(inPre + ".gate")),
+                                 nullptr, nullptr, n, np8, false };
+        }
       }
     }
   }

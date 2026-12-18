@@ -180,6 +180,24 @@ inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
 }
 namespace fl90 {
 inline LF_TLS bool PV_HACC_OFF = false;
+// (claude, PV8T / ChatGPT #323) toutGin90K's e4m3 V^T tiles of the attention it just projected (V/16, keys permuted in 16s, 64B
+// swizzle, [L rows][T tiles][128 channels][64 B]): set by tout90::runGatedGin, taken (and cleared) by the next fl90::runR call
+inline LF_TLS const uint8_t* V8T_BUF = nullptr;
+inline LF_TLS int V8T_L = 0, V8T_T = 0;
+inline uint8_t* v8tScratch(int slot, size_t need) {   // (slot 0: the row attention's V^T, 1: the column's)
+  static LF_TLS uint8_t* buf[2] = { nullptr, nullptr };
+  static LF_TLS size_t cap[2] = { 0, 0 };
+  if (need > cap[slot] && !capturingNow()) {
+    uint8_t* nb = nullptr;
+    if (cudaMalloc(&nb, need) == cudaSuccess) {
+      if (buf[slot]) CK(cudaFree(buf[slot]));
+      buf[slot] = nb; cap[slot] = need;
+    } else {
+      cudaGetLastError();
+    }
+  }
+  return need <= cap[slot] ? buf[slot] : nullptr;
+}
 }
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap

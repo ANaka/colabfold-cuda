@@ -1719,6 +1719,29 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - **Closed:** `CUBLAS_COMPUTE_16F` contraction (Hopper F16-acc has same 989 TFLOPS as F32-acc and cuBLASLt falls back to Ampere xmma 1.5–2.2x slower); in-SMEM `tok90_5wgK` PV8 conversion (even zero-converter ceiling ran `+2.4..3.4 us` slower, proving `tok90_5wgK` is TMA-bytes bound, though the 1-op `HFMA2.RELU(0x0008)+PRMT 0x6420` direct-to-E4M3 softmax trick independently matched Claude's `streamRows8` `AF3_PV8`).
   - **Primed for C127:** (1) **3-WG shared-slot `toutgTin90K16_3WG`** (`-18.8..-87.3 ms` @ `600..1400` standalone SXM duel, `0/0/0` bit-exact for both `16p` and `16a`); (2) **Claude's `AF3_PV8` v2** (`flash90.cuh`, `-110 ms` @ 1400 `8a` on GH200 #1); (3) **Fable's `AF3_QKVG8`** (`diffusion.cuh`/`denoisegemm90.cuh`, opt-in pending `AF3_QKVG8_LAST=k` ligand accuracy check).
 
+### Commit 127 Insights — `+2.28%` `8a` Leap (`2.416x -> 2.471x`, Sub-7.9s at `1400`!) + `+0.58%` `16a` (`1.965x -> 1.976x`) + `+0.36%` `16p` (`1.815x -> 1.822x`, `266/266` Plain Raw Exact!)
+- **1. Claude `PV8T v3` Row + Column E4M3 `V^T` (`AF3_PV8=4` default under `--approx`, `=0` off; `common.cuh`, `flash90.cuh`, `tout90.cuh`, `goutggin90.cuh`):**
+  - Producers (`toutGin90K` row + `goutgGin90K` TT column) emit pre-transposed `e4m3` `V^T` (`V/16`, 16-key permuted, SW64) into one shared scratch slot with non-aborting fallback to in-kernel `PV8=1` under tight memory; `streamRows8_4x4K` (`V8T=true`, `REG:96 STACK:0`) runs `2x m64n56k32.f16.e4m3.e4m3` directly with zero converter overhead (`AF3_PV8=5` opt-in also enables `4x2_V8T` at `600`, `-26.27 ms` / `+1.74%`).
+  - **Idle-SXM ABBA (`=0 -> =1 -> =3 -> =4`, `76/76` raw exact across `=1/=3/=4`, `0` redo):**
+    - `0 -> 1`: `800 -14.40`, `1000 -16.22`, `1200 -42.35`, `1400 -63.35 ms` (Fable 12-seed `kras x5` ligand check: `lig5 +4.55 +- 2.29`, `ca5 +2.31 +- 1.13`, `0` redo across 24 runs).
+    - `1 -> 3` (row `V^T`): `800 -31.67`, `1000 -60.05`, `1200 -96.52`, `1400 -176.73 ms` (`8/8` directional pairs).
+    - `3 -> 4` (col `V^T`): `800 -15.85`, `1000 -26.72`, `1200 -87.93`, `1400 -114.27 ms` (`8/8` directional pairs; `1400 8a` down `8269.35 -> 7892.35 ms`, `-377.0 ms` / `+4.78%`!).
+- **2. 3-WG Pure-16-bit `toutgTin90K16_3WG` (`af3/src/tout90.cuh`, `af3/src/pairtrack.cuh`, `AF3_TOUT_TIN16_3WG=1/0`, `minN=769`, `16p` + `16a`, 100% bit-exact):**
+  - Fuses 16-bit outgoing `toutg90K` + incoming `tin90K` across 3 WGs at `n >= 769` (`800..1400`), `133/133` raw SHA-256 identical on `plain_16b` (`1000 -33.4 ms`, `1200 -55.5 ms`, `1400 -92.1 ms`).
+- **3. `goutTrans3F16K` `AB128 + HACC_W2 + PP3=true` (`af3/src/gout90.cuh`, `AF3_GT3F16_AB128=1/0`, `16a` only, `REG:128 STACK:0`):**
+  - Half-precision `W2` accumulator with `AB128` 8-ring packing, lazy ring alloc (saves 18 MiB), and packed-BF16 finite guard (`LF_FL_PVOVF`, 1,572,864 bit patterns audited exact). Idle-SXM ABBA (`16a`): `600 -3.67`, `1000 -9.00`, `1400 -25.88 ms`.
+- **4. 3-Consumer-WG `opm16Fused3WgK` (`af3/src/opm16fused90.cuh`, `gopmin.cuh`, `trunk.cuh`, `AF3_OPM16_3WG=1/0`, `16a` only, `REG:128 STACK:0`):**
+  - 3 consumer WGs @ 160 regs + 1 producer @ 32 regs (`192x256`, `NST=3, NST_W=2, SLABS_P=1`, pow2 `scaleL`/`scaleR` in `inK16TiledTrans`) + packed-BF16 `LF_FL_PVOVF` finite guard. Idle-SXM ABBA stacked on `GT3F16-AB128` (`16a`): `600 -5.15`, `1000 -23.48`, `1400 -27.90 ms` (combined `GT3AB+OPM3`: `-8.83 / -32.48 / -53.78 ms`, `pLDDT +0.03 / 0.00 / +0.01`, `0` redo).
+- **5. Official Single-Unit H100 SXM 4-Series Results (`eb88de4a4c09`, `bash build.sh af3`, `266/266` Plain Raw SHA-256 Exact vs C126, `532/532` Repeat-Deterministic, `0` Redo across all 84 folds):**
+  - **Plain 8b:** `350.70,886.15,1774.75,3052.30,4803.05,7165.85,10189.95` -> **`2.092194`** (`2.092x`, `133/133` exact).
+  - **Plain 16b:** `388.55,1024.95,2043.25,3527.30,5549.70,8247.65,11846.40` -> **`1.821664`** (`1.822x`, **`+0.363%`**, `133/133` exact!).
+  - **`--approx` 8b:** `333.75,810.45,1533.30,2567.45,3883.10,5642.80,7892.35` -> **`2.471092`** (`2.471x`, **`+2.280%`**, `1400 -377.0 ms`!).
+  - **`--approx` 16b:** `378.05,982.75,1896.00,3239.90,5003.30,7348.50,10481.25` -> **`1.976415`** (`1.976x`, **`+0.583%`**, `1400 -108.8 ms`!).
+- **6. Closed Screens & Primed for C128:**
+  - **Closed:** `opm16FusedK` `NST=2` (`+2..+43%` loss vs `NST=3`); inline-TMA 512-thr `streamRows16` (`+5.6..+22%` loss vs 5th producer WG); `sr8_4x5_pv8t` (`+4..+122 ms` loss); forced `4x2_V8T` at `1400` (`+381.4 ms` vs real `4x4_V8T`); `tok90_pv8tK + PIPE` (`+3..+5 us`); R64 GAA (`+3.2/+1.5 ms`).
+  - **Primed for C128:** (1) **Claude `PV8T v7` (`AF3_PV8=5` + `V8ONLY` + `K8T` 8 KiB contiguous K8 + `BLK16` 16-bit producers)**; (2) **Pure 16-bit bit-exact `Blk32K` (`[4h][rg4][T][4rows][2(K,V)][64][32]`, `-66/-112/-179/-193 ms` @ `800..1400` standalone!) + `sr16_4x5`/`5x4` (`600 -51 ms`, `800 -24 ms`, `1000 -14 ms`, `d=0`)**; (3) **Fable `dgemm90::mixTile192PersistK` (`AF3_QKVG8=3`, `k=6`) + Gemini `tok90_6wg_pv8tK` (`NST=4`, `1200 -15.6% / -39 ms`) & `tok90_5wg_pv8tK` (`600..1400 -13.4..-17.1%`)**.
+
+
 
 
 
