@@ -1366,8 +1366,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                        Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing)) {
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : 0;    // (the padded row stride: trianglePlaneSize)
+          if (!outgoing) tin90::stLateIs(6);
           if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true, n, false, mC);
           else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true, n, false, mC);
+          if (!outgoing) tin90::stLateIs(5);
           tout90::E8_WANT = true;      // (E8, tout90.cuh: the 8-bit triangle's Wo / Wg in e4m3 under --approx)
           tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                            W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
@@ -1444,8 +1446,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool inpl = inplEnv && !fuseTin && tc16::inPlaceOk(np8, np8);
           __nv_bfloat16* pb16 = inpl ? (outgoing ? a16 : b16) : scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : 0;    // (the padded row stride: trianglePlaneSize)
+          if (!outgoing) tin90::stLateIs(6);
           if (outgoing && !fuseTin) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false, 0, wroteHalf, mC);
           else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false, 0, wroteHalf, mC);
+          if (!outgoing) tin90::stLateIs(5);
           if (fuseTin) {
             tout90::FUSE_TIN16.a16 = a16; tout90::FUSE_TIN16.b16 = b16;
           }
@@ -2659,6 +2663,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
   }
+  tin90::stLateAt(1);
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
   tout90::FUSE_TIN16 = {};
   if (!tout90::FUSE_GIN.done) {
@@ -2687,6 +2692,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         gout90::FUSE_GIN.qs = 1.f / sqrtf((float)D) * LOG2E;
       }
     }
+    tin90::stLateAt(2);
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap); stage("grid.row");
     tout90::FUSE_GIN = {};
     gout90::FUSE_GIN.want = false;
@@ -2698,6 +2704,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                nullptr, nullptr, Wh(trP + ".transition1"), Wh(trP + ".transition2") };
       }
     }
+    tin90::stLateAt(3);
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap); stage("grid.col");
     gout90::FUSE_GIN = {};
     transDone = gout90::FUSE_TRANS.doneRows == (size_t)n * n;
@@ -2705,6 +2712,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     gout90::FUSE_TRANS = {};
     if (releaseBetween) releaseScratch({ "grid.", "tg." });
   }
+  tin90::stLateAt(4);
   if (!transDone) {
     if (mg::splitting(pair)) {       // (multi-GPU: this rank's rows, then the others')
       int lo, hi; mg::myShare(pair, n, 1, lo, hi);

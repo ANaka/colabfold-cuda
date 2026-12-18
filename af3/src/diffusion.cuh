@@ -1352,8 +1352,8 @@ gatedAddAdaLnBundledK(float* __restrict__ act, const half* y, const half* gate, 
 // Uses 3 virtual warps (j=0..2 over v[2j], v[2j+1]) + level-by-level XOR 16,8,4,2 to match
 // gatedAddAdaLnBundledK bit-for-bit, with all 6 scale/shift loads hoisted (either before PDL_WAIT
 // when PRE_ALL=true, or batched before reduction when PRE_ALL=false) to prevent late-load serialization.
-template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT_BF16 = false, bool V8 = false>
-__global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : 4)
+template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT_BF16 = false, bool V8 = false, bool MB5 = false>
+__global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : (MB5 ? 5 : 4))
 gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period,
                   float e8 = 0.f, uint64_t aProp = 0) {
@@ -1364,7 +1364,9 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
   if constexpr (V8 && ACT_BF16 && !RAW && PRE_ALL) {
     // 8 contiguous BF16/half channels per lane across 3 virtual warps (128-bit LDG/STG, 64-bit E8 STG):
     // halves memory ops (25+6 -> 13+3 LDG, 12 -> 6 STG) and drops 6 SHFLs (36 -> 30) bit-identically.
-    auto ldAct8 = [&](unsigned off, float4& v0, float4& v1) {
+    // MB5=true defers BF16->FP32 unpack past PDL_WAIT (keeping raw uint4 aRaw[3] + gCond/scCond/shCond
+    // pre-PDL) with direct .x/.y/.z/.w component access -> R72, 0 B stack, 5 CTAs/SM (660/wave on SXM).
+    auto ldAct8Raw = [&](unsigned off) -> uint4 {
       const __nv_bfloat16* p16 = reinterpret_cast<const __nv_bfloat16*>(act) + off;
       uint4 u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -1373,6 +1375,10 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
 #else
       u = *reinterpret_cast<const uint4*>(p16);
 #endif
+      return u;
+    };
+    auto ldAct8 = [&](unsigned off, float4& v0, float4& v1) {
+      const uint4 u = ldAct8Raw(off);
       const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
       const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
       const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
@@ -1404,11 +1410,13 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
     const unsigned c0 = (unsigned)(lane * 8);
     const unsigned base = ((unsigned)sample * (unsigned)period + (unsigned)token) * 768u + c0;
     float4 v0[3], v1[3];
+    uint4 aRaw[MB5 ? 3 : 1];
     uint4 gCond[3], scCond[3], shCond[3];
     if (inBounds) {
 #pragma unroll
       for (int h = 0; h < 3; ++h) {
-        ldAct8(base + h * 256, v0[h], v1[h]);
+        if constexpr (MB5) aRaw[h] = ldAct8Raw(base + h * 256);
+        else ldAct8(base + h * 256, v0[h], v1[h]);
         gCond[h]  = __ldca(reinterpret_cast<const uint4*>(gate  + token * (unsigned)ldg + c0 + h * 256));
         scCond[h] = __ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0 + h * 256));
         shCond[h] = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + h * 256));
@@ -1426,12 +1434,32 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
     for (int h = 0; h < 3; ++h) {
       const half* gh = reinterpret_cast<const half*>(&gCond[h]);
       const half* yh = reinterpret_cast<const half*>(&upd[h]);
+      if constexpr (MB5) {
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&aRaw[h].x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&aRaw[h].y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&aRaw[h].z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&aRaw[h].w));
+        float4 a0 = make_float4(f0.x, f0.y, f1.x, f1.y);
+        float4 a1 = make_float4(f2.x, f2.y, f3.x, f3.y);
+        a0.x += __half2float(yh[0]) * sigmH(__half2float(gh[0]));
+        a0.y += __half2float(yh[1]) * sigmH(__half2float(gh[1]));
+        a0.z += __half2float(yh[2]) * sigmH(__half2float(gh[2]));
+        a0.w += __half2float(yh[3]) * sigmH(__half2float(gh[3]));
+        a1.x += __half2float(yh[4]) * sigmH(__half2float(gh[4]));
+        a1.y += __half2float(yh[5]) * sigmH(__half2float(gh[5]));
+        a1.z += __half2float(yh[6]) * sigmH(__half2float(gh[6]));
+        a1.w += __half2float(yh[7]) * sigmH(__half2float(gh[7]));
+        v0[h] = a0;
+        v1[h] = a1;
+        stAct8(base + h * 256, a0, a1);
+      } else {
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        reinterpret_cast<float*>(&v0[h])[j] += __half2float(yh[j])     * sigmH(__half2float(gh[j]));
-        reinterpret_cast<float*>(&v1[h])[j] += __half2float(yh[j + 4]) * sigmH(__half2float(gh[j + 4]));
+        for (int j = 0; j < 4; ++j) {
+          reinterpret_cast<float*>(&v0[h])[j] += __half2float(yh[j])     * sigmH(__half2float(gh[j]));
+          reinterpret_cast<float*>(&v1[h])[j] += __half2float(yh[j + 4]) * sigmH(__half2float(gh[j + 4]));
+        }
+        stAct8(base + h * 256, v0[h], v1[h]);
       }
-      stAct8(base + h * 256, v0[h], v1[h]);
     }
     auto sum4 = [](float4 x) { return x.x + x.y + x.z + x.w; };
     auto sq4  = [](float4 x) { return x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w; };
@@ -1456,25 +1484,55 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
       const half* sch = reinterpret_cast<const half*>(&scCond[h]);
       const half* shh = reinterpret_cast<const half*>(&shCond[h]);
       if constexpr (E8) {
-        float ov[8];
+        if constexpr (MB5) {
+          const float4 a0 = v0[h], a1 = v1[h];
+          const float o0 = (sigmH(__half2float(sch[0])) * ((a0.x - mean) * inv) + __half2float(shh[0])) * e8;
+          const float o1 = (sigmH(__half2float(sch[1])) * ((a0.y - mean) * inv) + __half2float(shh[1])) * e8;
+          const float o2 = (sigmH(__half2float(sch[2])) * ((a0.z - mean) * inv) + __half2float(shh[2])) * e8;
+          const float o3 = (sigmH(__half2float(sch[3])) * ((a0.w - mean) * inv) + __half2float(shh[3])) * e8;
+          const float o4 = (sigmH(__half2float(sch[4])) * ((a1.x - mean) * inv) + __half2float(shh[4])) * e8;
+          const float o5 = (sigmH(__half2float(sch[5])) * ((a1.y - mean) * inv) + __half2float(shh[5])) * e8;
+          const float o6 = (sigmH(__half2float(sch[6])) * ((a1.z - mean) * inv) + __half2float(shh[6])) * e8;
+          const float o7 = (sigmH(__half2float(sch[7])) * ((a1.w - mean) * inv) + __half2float(shh[7])) * e8;
+          const __nv_fp8x2_e4m3 e0(make_float2(o0, o1)), e1(make_float2(o2, o3));
+          const __nv_fp8x2_e4m3 e2(make_float2(o4, o5)), e3(make_float2(o6, o7));
+          uint2 packed8;
+          packed8.x = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+          packed8.y = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e2)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e3)) << 16);
+          *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + base + h * 256) = packed8;
+        } else {
+          float ov[8];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          ov[j]     = (sigmH(__half2float(sch[j]))     * ((reinterpret_cast<float*>(&v0[h])[j] - mean) * inv) + __half2float(shh[j]))     * e8;
-          ov[j + 4] = (sigmH(__half2float(sch[j + 4])) * ((reinterpret_cast<float*>(&v1[h])[j] - mean) * inv) + __half2float(shh[j + 4])) * e8;
+          for (int j = 0; j < 4; ++j) {
+            ov[j]     = (sigmH(__half2float(sch[j]))     * ((reinterpret_cast<float*>(&v0[h])[j] - mean) * inv) + __half2float(shh[j]))     * e8;
+            ov[j + 4] = (sigmH(__half2float(sch[j + 4])) * ((reinterpret_cast<float*>(&v1[h])[j] - mean) * inv) + __half2float(shh[j + 4])) * e8;
+          }
+          const __nv_fp8x2_e4m3 e0(make_float2(ov[0], ov[1])), e1(make_float2(ov[2], ov[3]));
+          const __nv_fp8x2_e4m3 e2(make_float2(ov[4], ov[5])), e3(make_float2(ov[6], ov[7]));
+          uint2 packed8;
+          packed8.x = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+          packed8.y = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e2)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e3)) << 16);
+          *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + base + h * 256) = packed8;
         }
-        const __nv_fp8x2_e4m3 e0(make_float2(ov[0], ov[1])), e1(make_float2(ov[2], ov[3]));
-        const __nv_fp8x2_e4m3 e2(make_float2(ov[4], ov[5])), e3(make_float2(ov[6], ov[7]));
-        uint2 packed8;
-        packed8.x = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
-        packed8.y = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e2)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e3)) << 16);
-        *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + base + h * 256) = packed8;
       } else {
         uint4 packed;
         half* ph = reinterpret_cast<half*>(&packed);
+        if constexpr (MB5) {
+          const float4 a0 = v0[h], a1 = v1[h];
+          ph[0] = __float2half(sigmH(__half2float(sch[0])) * ((a0.x - mean) * inv) + __half2float(shh[0]));
+          ph[1] = __float2half(sigmH(__half2float(sch[1])) * ((a0.y - mean) * inv) + __half2float(shh[1]));
+          ph[2] = __float2half(sigmH(__half2float(sch[2])) * ((a0.z - mean) * inv) + __half2float(shh[2]));
+          ph[3] = __float2half(sigmH(__half2float(sch[3])) * ((a0.w - mean) * inv) + __half2float(shh[3]));
+          ph[4] = __float2half(sigmH(__half2float(sch[4])) * ((a1.x - mean) * inv) + __half2float(shh[4]));
+          ph[5] = __float2half(sigmH(__half2float(sch[5])) * ((a1.y - mean) * inv) + __half2float(shh[5]));
+          ph[6] = __float2half(sigmH(__half2float(sch[6])) * ((a1.z - mean) * inv) + __half2float(shh[6]));
+          ph[7] = __float2half(sigmH(__half2float(sch[7])) * ((a1.w - mean) * inv) + __half2float(shh[7]));
+        } else {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          ph[j]     = __float2half(sigmH(__half2float(sch[j]))     * ((reinterpret_cast<float*>(&v0[h])[j] - mean) * inv) + __half2float(shh[j]));
-          ph[j + 4] = __float2half(sigmH(__half2float(sch[j + 4])) * ((reinterpret_cast<float*>(&v1[h])[j] - mean) * inv) + __half2float(shh[j + 4]));
+          for (int j = 0; j < 4; ++j) {
+            ph[j]     = __float2half(sigmH(__half2float(sch[j]))     * ((reinterpret_cast<float*>(&v0[h])[j] - mean) * inv) + __half2float(shh[j]));
+            ph[j + 4] = __float2half(sigmH(__half2float(sch[j + 4])) * ((reinterpret_cast<float*>(&v1[h])[j] - mean) * inv) + __half2float(shh[j + 4]));
+          }
         }
         *reinterpret_cast<uint4*>(out + base + h * 256) = packed;
       }
@@ -1751,7 +1809,10 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                           reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(scale) |
                           reinterpret_cast<uintptr_t>(shift)) & 15u) == 0 &&
                         (reinterpret_cast<uintptr_t>(out) & 7u) == 0;
-                    auto k = v8 ? gatedAddAdaLnW32K<false, 1, true, true, true, true>
+                    static const int gaaR72Env = getenv("AF3_GAA_R72") ? atoi(getenv("AF3_GAA_R72")) : 1;
+                    const bool gaaR72 = (gaaR72Env == 2) || (gaaR72Env == 1 && period > 4 * tri90::smCount());
+                    auto k = v8 ? (gaaR72 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true>
+                                          : gatedAddAdaLnW32K<false, 1, true, true, true, true, false>)
                                 : gatedAddAdaLnW32K<false, 1, true, true, true, false>;
                     if (pdl8) pdlLaunch(k, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp);
                     else k<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp);
@@ -1837,7 +1898,10 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                       ((reinterpret_cast<uintptr_t>(actPtr) | reinterpret_cast<uintptr_t>(y) |
                         reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(scale) |
                         reinterpret_cast<uintptr_t>(shift) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
-                  auto k = v8 ? gatedAddAdaLnW32K<false, 1, false, true, true, true>
+                  static const int gaaR72Env = getenv("AF3_GAA_R72") ? atoi(getenv("AF3_GAA_R72")) : 1;
+                  const bool gaaR72 = (gaaR72Env == 2) || (gaaR72Env == 1 && period > 4 * tri90::smCount());
+                  auto k = v8 ? (gaaR72 ? gatedAddAdaLnW32K<false, 1, false, true, true, true, true>
+                                        : gatedAddAdaLnW32K<false, 1, false, true, true, true, false>)
                               : gatedAddAdaLnW32K<false, 1, false, true, true, false>;
                   if (!fp8TriHopper() || pdl8) pdlLaunch(k, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
                   else k<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);

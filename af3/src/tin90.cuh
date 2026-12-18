@@ -1203,6 +1203,29 @@ struct LnhFuse {
   std::function<void()> fork, standalone;
 };
 inline LF_TLS LnhFuse LNH;
+// (claude/fable/chatgpt #312, the single track's late fork: the rest of the single track - its attention and transition on the
+// second stream - forks by default right after the next block's first tin90K, which makes its pair logits; that put it beside
+// the OUTGOING triangle's contraction + toutGin. Held until after the INCOMING triangle's contraction (arm 5, before its output
+// kernel) it sits beside the incoming triangle instead. SXM ABBA (arm 5 vs 0, trunk ms): 8a 600 -3.0, 800 -1.5, 1000 -4.0,
+// 1200 -6.4, 1400 -22.3; 16a 600 -9.8, 800 -32.9, 1000 -29.5, 1200 -16.3, 1400 +1.2; 8p 1000 -5.5, 1400 -2.9; 16p 1000 -22.8,
+// 1400 -28.1 (GH200 #2 agrees: arm 5 wins every cell 600..1400 in 8a and 16a, loses at 400). Same launches, same arithmetic,
+// same bytes - host-side graph order only. A path that never reaches the incoming contraction still forks: at the next pair
+// update (row attention on), at the next scheduleSingleTrack and at the trunk's end. AF3_ST_LATE: 5 (default) | 6 (after the
+// incoming tin90K, before its contraction) | 1..4 (before the k-th pair update: incoming triangle, row attention, column
+// attention, transition) | 0 (fork at once, as before); held only for token counts in [AF3_ST_LATE_MINN, AF3_ST_LATE_MAXN],
+// default [545, any])
+inline LF_TLS std::function<void()> ST_LATE_FN;
+inline LF_TLS int ST_LATE_K = 0;      // (the arm of the fork now held)
+inline int stLateEnv() { static const int v = getenv("AF3_ST_LATE") ? atoi(getenv("AF3_ST_LATE")) : 5; return v; }
+inline int stLateFor(int n) {
+  static const int minN = getenv("AF3_ST_LATE_MINN") ? atoi(getenv("AF3_ST_LATE_MINN")) : 545;
+  static const int maxN = getenv("AF3_ST_LATE_MAXN") ? atoi(getenv("AF3_ST_LATE_MAXN")) : 1 << 30;
+  return n >= minN && n <= maxN ? stLateEnv() : 0;
+}
+inline void stLateFlush() { if (ST_LATE_FN) { auto f = std::move(ST_LATE_FN); ST_LATE_FN = nullptr; ST_LATE_K = 0; f(); } }
+// (in time: 0 1 6 5 2 3 4)
+inline void stLateAt(int k) { const int e = ST_LATE_K; if (e > 0 && (k >= e || (e >= 5 && k >= 2))) stLateFlush(); }
+inline void stLateIs(int k) { if (ST_LATE_K == k) stLateFlush(); }
 inline void lnhStandalone() { auto f = std::move(LNH.standalone); LNH = {}; f(); }
 // at the top of run / run16: whether this call takes the logits (then they are set in p and fork() follows the launch)
 inline bool lnhTake(bool fuses, Params& p) {

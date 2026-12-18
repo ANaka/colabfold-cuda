@@ -39,6 +39,18 @@ namespace tc8 {
 #else
 #define LF_TC8 0
 #endif
+// (fable) tc5a::map3 with the L2 promotion given: 0 none, 1 64 B, 2 128 B, else 256 B (tc5a::map3's own)
+inline CUtensorMap map3p(CUtensorMapDataType t, const void* p, std::array<uint64_t, 3> dims, std::array<uint64_t, 2> strides,
+                         std::array<uint32_t, 3> box, CUtensorMapSwizzle sw, int l2p) {
+  if (l2p < 0 || l2p >= 3) return tc5a::map3(t, p, dims, strides, box, sw);
+  CUtensorMap m;
+  const cuuint32_t es[3] = { 1, 1, 1 };
+  const CUtensorMapL2promotion pro = l2p == 0 ? CU_TENSOR_MAP_L2_PROMOTION_NONE : l2p == 1 ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+  CUresult r = tc5a::encoder()(&m, t, 3, const_cast<void*>(p), dims.data(), strides.data(), box.data(), es, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                               sw, pro, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "tc8 map3p: cuTensorMapEncodeTiled failed (%d)\n", (int)r); lfExit(1); }
+  return m;
+}
 constexpr int NPMAX = 288, BROWS = 144, NWG = 4, NTHR = 128 * NWG;
 constexpr int B_T = NPMAX * 128, B_T2 = NPMAX * 32, B_ALL = 2 * B_T + B_T2;       // b: two 128-byte K tiles and the 32-byte one
 constexpr int A_T = 64 * 128, A_T2 = 64 * 32, A_STAGE = 2 * A_T + A_T2;           // one 64-row block of a
@@ -592,12 +604,16 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
   const int pdr = (envLS && rows < np) ? rows : np, pdc = std::min(np, (pdr + 15) / 16 * 16);
   const std::array<uint64_t, 3> dims = { (uint64_t)np, (uint64_t)rows, (uint64_t)C };
   const std::array<uint64_t, 2> str = { (uint64_t)np, (uint64_t)cs };
-  pr.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, str, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  pr.ma2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, str, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
-  pr.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dims, str, { 128, (uint32_t)BROWS, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  pr.mb2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dims, str, { 32, (uint32_t)BROWS, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
-  pr.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)pdc, (uint64_t)pdr, (uint64_t)C }, { (uint64_t)np * 2, (uint64_t)cs * 2 },
-                     { (uint32_t)BROWS, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  // (fable) contractK's five tensor maps without L2 promotion (tc5a::map3 asks for 256 B): the same bytes, trunk -0.28 ms at 200
+  // tokens 8-bit --approx (8 of 10 rounds), -0.32 ms plain (6 of 6) on a GH200; on an H100 SXM the same switch on these planes
+  // was -0.40 ms of kernel time. contract544NK's maps, where it measured flat, stay at 256 B. AF3_TC8_L2P=3: 256 B here too.
+  static const int l2p = getenv("AF3_TC8_L2P") ? atoi(getenv("AF3_TC8_L2P")) : 0;
+  pr.ma = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, str, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2p);
+  pr.ma2 = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, str, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, l2p);
+  pr.mb = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dims, str, { 128, (uint32_t)BROWS, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2p);
+  pr.mb2 = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dims, str, { 32, (uint32_t)BROWS, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, l2p);
+  pr.mp = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, { (uint64_t)pdc, (uint64_t)pdr, (uint64_t)C }, { (uint64_t)np * 2, (uint64_t)cs * 2 },
+                     { (uint32_t)BROWS, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, l2p);
   pr.np = np; pr.alpha = alpha;
   static const int envK3 = getenv("AF3_TC8_K3") ? atoi(getenv("AF3_TC8_K3")) : 0;
   pr.k3 = (envK3 || np > 256) ? 1 : 0;

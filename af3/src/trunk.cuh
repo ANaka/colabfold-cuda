@@ -3350,6 +3350,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
   }
   if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES && (stSmall || big)) {
     if (tin90::LNH.want) { fprintf(stderr, "LNH: a block's pair logits were armed and not taken\n"); lfExit(1); }
+    tin90::stLateFlush();
     singleTrackJoin();                       // (the block before's track still reads the logits this one writes)
     auto forkRest = [=](float* pl) {
       CK(cudaEventRecord(stEvent(0), STREAM));
@@ -3375,7 +3376,10 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
         tin90::LNH.W = Wh(B + ".singlePairLogitsProjection");
         tin90::LNH.g = W(B + ".singlePairLogitsNormScale"); tin90::LNH.b = W(B + ".singlePairLogitsNormOffset");
         tin90::LNH.out = pl; tin90::LNH.stride = (pairs + 3) & ~size_t(3);
-        tin90::LNH.fork = [=]() { forkRest(pl); };
+        tin90::LNH.fork = [=]() {
+          const int k = tin90::stLateFor(n);
+          if (k > 0) { tin90::ST_LATE_FN = [=]() { forkRest(pl); }; tin90::ST_LATE_K = k; } else forkRest(pl);
+        };
         tin90::LNH.standalone = [=]() {
           float* p = [&] { PrivateTrack pt; return singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1); }();
           forkRest(p);
@@ -3846,6 +3850,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   }
   for (; k < blocks_; ++k) pairformerBlock<T>(t, k);
   if (tin90::LNH.want) tin90::lnhStandalone();     // (the last block's logits: no next block to take them)
+  tin90::stLateFlush();
   ST_FORK = false; singleTrackJoin();
   PAIR16 = false;
   memReport("  trunk: pairformer");
