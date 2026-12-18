@@ -87,7 +87,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     const int mode4x3 = pvHaccEnv ? atoi(pvHaccEnv) : ((s16EfEnv && approxExpAllowed()) ? 0 : 2);
     static const int fl4x3MinQt = getenv("AF3_FL_4X3_MIN_QT") ? atoi(getenv("AF3_FL_4X3_MIN_QT")) : 13;
     static const int fl4x4Env = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : 1;
-    static const int fl4x4MinQt = getenv("AF3_FL_4X4_MIN_QT") ? atoi(getenv("AF3_FL_4X4_MIN_QT")) : 13;
+    static const int fl4x4MinQt = getenv("AF3_FL_4X4_MIN_QT") ? atoi(getenv("AF3_FL_4X4_MIN_QT")) : 10;
     const bool want4x4 = (fl4x4Env > 0) && qt1 >= 9 && (fl4x4Env >= 2 || (qt1 >= fl4x4MinQt && (n <= 1400 || long4x3On)));
     const bool want4x3 = want4x4 || (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= fl4x3MinQt && (n <= 1400 || long4x3On));
     if (want4x3 && (mode4x3 == 1 || mode4x3 == 2)) {
@@ -858,7 +858,6 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const size_t autoPer = will4x3Rh ? ((size_t)1 << 20)
                        : (slice8 && n >= 960 && n <= 1200) ? (size_t)256
                        : (slice8 && n > 1200 && n <= 1400) ? (size_t)360
-                       : (slice16 && n > 1200 && n <= 1400) ? (approxExpAllowed() ? (size_t)456 : ((size_t)1 << 20))
                        : ((size_t)1 << 20);
   const size_t per = perEnv > 0 ? (size_t)perEnv : (perEnv == 0 ? ((size_t)1 << 20) : autoPer);
   const size_t posS = ips ? ips : 4 * W;
