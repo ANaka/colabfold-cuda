@@ -2325,12 +2325,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                               rows >= 64 && prs >= (size_t)h90Min() * h90Min();
         // (the attention's score scale, for gin90 to write the queries e4m3 at: AF3_Q8=0 leaves them f16)
         static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
-        if (fl90::GATE_OUT.want && q8on) fl90::GATE_OUT.qs = 1.f / sqrtf((float)D) * LOG2E;
+        if (fl90::GATE_OUT.want && (q8on || fl90::q16PreWant(n, heads, D, false))) fl90::GATE_OUT.qs = 1.f / sqrtf((float)D) * LOG2E;
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
         if (fusedRowGin && whole) {
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
           fl90::GATE_OUT.q8 = tout90::FUSE_GIN.q8;
+          fl90::GATE_OUT.q16Pre = tout90::FUSE_GIN.q16Pre;
+          fl90::GATE_OUT.qs = tout90::FUSE_GIN.qs;
           fl90::GATE_OUT.vScale = tout90::FUSE_GIN.vScale;
           fl90::GATE_OUT.Wq = tout90::FUSE_GIN.Wq;
           fl90::GATE_OUT.gamma = tout90::FUSE_GIN.g_gin;
@@ -2344,6 +2346,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = gout90::FUSE_GIN.k8;
           fl90::GATE_OUT.q8 = gout90::FUSE_GIN.q8;
+          fl90::GATE_OUT.q16Pre = gout90::FUSE_GIN.q16Pre;
+          fl90::GATE_OUT.qs = gout90::FUSE_GIN.qs;
           fl90::GATE_OUT.vScale = gout90::FUSE_GIN.vScale;
           fl90::GATE_OUT.Wq = gout90::FUSE_GIN.WqCol;
           fl90::GATE_OUT.gamma = gout90::FUSE_GIN.gmQ;
@@ -2836,8 +2840,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           const std::string wb = paddedColumns(gPre + ".pairBiasProjection", C, heads, 16);
           half* tgBias = scratch<half>("tg.bias", (size_t)heads * n * stride);
           half* tgQkvg = scratch<half>("tg.qkvg", (pairs + 128) * 4 * Wd);
-          const float qs = q8 ? (1.f / sqrtf((float)D) * LOG2E) : 0.f;
-          tout90::FUSE_GIN = { true, false, k8, q8, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
+          const float qs = (q8 || (!k8 && fl90::q16PreWant(n, heads, D, false))) ? (1.f / sqrtf((float)D) * LOG2E) : 0.f;
+          tout90::FUSE_GIN = { true, false, k8, q8, false, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
                                Wh(qkvg), Wh(wb), tgQkvg, tgBias, heads, stride, qs };
         }
       }

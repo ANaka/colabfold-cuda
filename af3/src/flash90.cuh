@@ -136,6 +136,12 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
 inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
 }
+inline bool q16PreWant(int n, int heads, int D, bool k8) {
+  static const bool on = !(getenv("AF3_Q16_PRE") && !atoi(getenv("AF3_Q16_PRE")));
+  if (!on || k8 || D != 32 || heads != 4) return false;
+  const PvHaccPlan pl = pvHaccPlan(n, heads, D, false, false);
+  return pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
+}
 inline void checkPvHaccScale(float outSc, int n) {
   const int vsk = pvHaccVScaleK();
   if (vsk > 0 && GATE_OUT.in && outSc == 1.f) {
@@ -879,6 +885,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       float vs; bool ok = false; int n;
       ~VScaleGuard() { if (vs != 1.f && !ok) { fprintf(stderr, "flash90: scaled V (%g) reached non-PV_HACC consumer (n=%d)\n", vs, n); lfExit(1); } }
     } vsg{vScale, false, n};
+    const bool qPreIn = (D == 32 && std::is_same_v<OT, half> && GATE_OUT.in && !GATE_OUT.k8 && GATE_OUT.q16Pre);
+    struct QPreGuard {
+      bool on; bool ok = false; int n;
+      ~QPreGuard() { if (on && !ok) { fprintf(stderr, "flash90: prescaled f16 Q reached unhandled consumer (n=%d)\n", n); lfExit(1); } }
+    } qpg{qPreIn, false, n};
+    auto armQPre = [&]() {
+      if (qPreIn) {
+        if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) {
+          fprintf(stderr, "flash90: prescaled f16 Q scale/bias mismatch (n=%d)\n", n); lfExit(1);
+        }
+        p.qPre = true; qpg.ok = true;
+      }
+    };
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
     if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1) {
       static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
@@ -1023,6 +1042,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
               const int pShift = (pl16.vScaleK > 0) ? 0 : (n > 1400 ? 3 : 0);
               if (pl16.use4x4 && pl16.mode == 2 && pShift == 0) {
+                armQPre();
                 const int qtp4 = (qt1 + 3) / 4;
                 p.items = qtp4 * rg4 * heads;
                 launchStreamRows16_4x4TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);

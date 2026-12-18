@@ -37,6 +37,7 @@ struct Params {
   size_t q0, rows, wlo, wRows;
   int n, heads, stride, tiles; bool tr, swap;
   float q8s;                 // Q8: the queries' e4m3 scale
+  float q16s = 0.f;          // Q16 prescale (scale*LOG2E with preserved half rounding; 0 = unscaled)
   float vs = 1.f;            // V epilogue scale (power of two, undone in flash90 PV_HACC write-out)
 };
 
@@ -250,15 +251,27 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
           }
           return;
         }
-        const float vs = blk == 2 ? p.vs : 1.f;
+        if (blk == 0 && p.q16s != 0.f) {
+          const float q16s = p.q16s;
 #pragma unroll
-        for (int nb = 0; nb < 16; ++nb) {
-          const int c = 8 * nb + 2 * q;
-          float b0 = 0.f, b1 = 0.f;
-          if (gate) { const float2 bv = *reinterpret_cast<const float2*>(p.qb + 384 + c); b0 = bv.x; b1 = bv.y; }
-          const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-          *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = packH(vs * acc[4 * nb] + b0, vs * acc[4 * nb + 1] + b1);
-          *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(vs * acc[4 * nb + 2] + b0, vs * acc[4 * nb + 3] + b1);
+          for (int nb = 0; nb < 16; ++nb) {
+            const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
+            const float2 f0 = __half22float2(__floats2half2_rn(acc[4 * nb],     acc[4 * nb + 1]));
+            const float2 f1 = __half22float2(__floats2half2_rn(acc[4 * nb + 2], acc[4 * nb + 3]));
+            *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = packH(f0.x * q16s, f0.y * q16s);
+            *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(f1.x * q16s, f1.y * q16s);
+          }
+        } else {
+          const float vs = blk == 2 ? p.vs : 1.f;
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const int c = 8 * nb + 2 * q;
+            float b0 = 0.f, b1 = 0.f;
+            if (gate) { const float2 bv = *reinterpret_cast<const float2*>(p.qb + 384 + c); b0 = bv.x; b1 = bv.y; }
+            const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
+            *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = packH(vs * acc[4 * nb] + b0, vs * acc[4 * nb + 1] + b1);
+            *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(vs * acc[4 * nb + 2] + b0, vs * acc[4 * nb + 3] + b1);
+          }
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + cw);
@@ -342,6 +355,9 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
     fl90::GATE_OUT.in = true; fl90::GATE_OUT.Wq = Wq; fl90::GATE_OUT.gamma = lnScale; fl90::GATE_OUT.beta = lnOffset; fl90::GATE_OUT.qb = qb;
     const bool q8 = k8on && fl90::GATE_OUT.qs > 0.f;
     p.vs = fl90::GATE_OUT.vScale = fl90::pvHaccVScale(n, 4, 32, k8on, q8);
+    const bool q16Pre = !k8on && !qb && fl90::GATE_OUT.qs > 0.f && fl90::q16PreWant(n, heads, 32, false);
+    fl90::GATE_OUT.q16Pre = q16Pre;
+    p.q16s = q16Pre ? fl90::GATE_OUT.qs : 0.f;
     using L = Lay<2, 3>;
     p.tiles = (int)((rows + L::BM - 1) / L::BM);
     static LF_TLS bool attr = false;

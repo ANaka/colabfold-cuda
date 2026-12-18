@@ -577,12 +577,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
       }
     };
-    scaleQTile(q0Off);
-    scaleQTile(q0Off + Q_TILE);
-    scaleQTile(q0Off + 2u * Q_TILE);
-    if (!isTrip) scaleQTile(q0Off + 3u * Q_TILE);
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    if (!p.qPre) {
+      scaleQTile(q0Off);
+      scaleQTile(q0Off + Q_TILE);
+      scaleQTile(q0Off + 2u * Q_TILE);
+      if (!isTrip) scaleQTile(q0Off + 3u * Q_TILE);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    }
     if (isTrip) {
       PVAcc4x4 a0{}, a1{}, a2{};
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);

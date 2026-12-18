@@ -10,7 +10,7 @@
 #pragma once
 
 struct FuseGin {
-  bool want = false, done = false, swapBias = false, k8 = false, q8 = false;
+  bool want = false, done = false, swapBias = false, k8 = false, q8 = false, q16Pre = false;
   const float *gmQ = nullptr, *btQ = nullptr;
   const half *WqCol = nullptr, *WbCol = nullptr;
   half *out = nullptr, *bias = nullptr;
@@ -46,6 +46,7 @@ struct ParamsGG {
   int n, tilesRow, tiles, stride;
   bool swap;
   float q8s;
+  float q16s = 0.f;
   float vs = 1.f;
   bool prePair = false;
   uint64_t xProp = 0, pOutProp = 0, qkvProp = 0;
@@ -682,28 +683,57 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         return;
       }
       const uint32_t Ysu = su(Ys);
-      const float vs = blk == 2 ? p.vs : 1.f;
-      const __half2 vsh = __float2half2_rn(vs);
-      auto mulH2 = [&](uint32_t u) -> uint32_t {
-        __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&u), vsh);
-        return *reinterpret_cast<const uint32_t*>(&h);
-      };
+      if (blk == 0 && p.q16s != 0.f) {
+        const float q16s = p.q16s;
 #pragma unroll
-      for (int u = 0; u < 8; ++u) {
-        uint32_t h0, h1, h2, h3;
-        if constexpr (HACC) {
-          h0 = mulH2(acc[4 * u]);     h1 = mulH2(acc[4 * u + 1]);
-          h2 = mulH2(acc[4 * u + 2]); h3 = mulH2(acc[4 * u + 3]);
-        } else {
-          const int nb0 = 2 * u, nb1 = nb0 + 1;
-          h0 = packH(vs * acc[4 * nb0], vs * acc[4 * nb0 + 1]); h1 = packH(vs * acc[4 * nb0 + 2], vs * acc[4 * nb0 + 3]);
-          h2 = packH(vs * acc[4 * nb1], vs * acc[4 * nb1 + 1]); h3 = packH(vs * acc[4 * nb1 + 2], vs * acc[4 * nb1 + 3]);
+        for (int u = 0; u < 8; ++u) {
+          uint32_t h0, h1, h2, h3;
+          if constexpr (HACC) {
+            auto scH2 = [&](uint32_t w) -> uint32_t {
+              const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w));
+              return packH(f.x * q16s, f.y * q16s);
+            };
+            h0 = scH2(acc[4 * u]);     h1 = scH2(acc[4 * u + 1]);
+            h2 = scH2(acc[4 * u + 2]); h3 = scH2(acc[4 * u + 3]);
+          } else {
+            const int nb0 = 2 * u, nb1 = nb0 + 1;
+            const float2 f0 = __half22float2(__floats2half2_rn(acc[4 * nb0],     acc[4 * nb0 + 1]));
+            const float2 f1 = __half22float2(__floats2half2_rn(acc[4 * nb0 + 2], acc[4 * nb0 + 3]));
+            const float2 f2 = __half22float2(__floats2half2_rn(acc[4 * nb1],     acc[4 * nb1 + 1]));
+            const float2 f3 = __half22float2(__floats2half2_rn(acc[4 * nb1 + 2], acc[4 * nb1 + 3]));
+            h0 = packH(f0.x * q16s, f0.y * q16s); h1 = packH(f1.x * q16s, f1.y * q16s);
+            h2 = packH(f2.x * q16s, f2.y * q16s); h3 = packH(f3.x * q16s, f3.y * q16s);
+          }
+          const uint32_t row = 16 * wiw + (lane & 15);
+          const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+          const uint32_t ptr = Ysu + (u >> 2) * 8192 + swz(row, col);
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                       :: "r"(ptr), "r"(h0), "r"(h1), "r"(h2), "r"(h3) : "memory");
         }
-        const uint32_t row = 16 * wiw + (lane & 15);
-        const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
-        const uint32_t ptr = Ysu + (u >> 2) * 8192 + swz(row, col);
-        asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
-                     :: "r"(ptr), "r"(h0), "r"(h1), "r"(h2), "r"(h3) : "memory");
+      } else {
+        const float vs = blk == 2 ? p.vs : 1.f;
+        const __half2 vsh = __float2half2_rn(vs);
+        auto mulH2 = [&](uint32_t u) -> uint32_t {
+          __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&u), vsh);
+          return *reinterpret_cast<const uint32_t*>(&h);
+        };
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+          uint32_t h0, h1, h2, h3;
+          if constexpr (HACC) {
+            h0 = mulH2(acc[4 * u]);     h1 = mulH2(acc[4 * u + 1]);
+            h2 = mulH2(acc[4 * u + 2]); h3 = mulH2(acc[4 * u + 3]);
+          } else {
+            const int nb0 = 2 * u, nb1 = nb0 + 1;
+            h0 = packH(vs * acc[4 * nb0], vs * acc[4 * nb0 + 1]); h1 = packH(vs * acc[4 * nb0 + 2], vs * acc[4 * nb0 + 3]);
+            h2 = packH(vs * acc[4 * nb1], vs * acc[4 * nb1 + 1]); h3 = packH(vs * acc[4 * nb1 + 2], vs * acc[4 * nb1 + 3]);
+          }
+          const uint32_t row = 16 * wiw + (lane & 15);
+          const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+          const uint32_t ptr = Ysu + (u >> 2) * 8192 + swz(row, col);
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                       :: "r"(ptr), "r"(h0), "r"(h1), "r"(h2), "r"(h3) : "memory");
+        }
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + cw);
@@ -838,6 +868,9 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.bias = FUSE_GIN.bias;
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = FUSE_GIN.stride;
     p.swap = FUSE_GIN.swapBias; p.q8s = q8 ? (0.25f * FUSE_GIN.qs) : 0.f;
+    const bool q16Pre = !k8 && FUSE_GIN.qs > 0.f && fl90::q16PreWant(n, 4, 32, false);
+    FUSE_GIN.q16Pre = q16Pre;
+    p.q16s = q16Pre ? FUSE_GIN.qs : 0.f;
     FUSE_GIN.vScale = fl90::pvHaccVScale(n, 4, 32, k8, q8);
     p.vs = FUSE_GIN.vScale;
     static const bool prePairOn = !(getenv("AF3_PRE_PAIR") && !atoi(getenv("AF3_PRE_PAIR")));

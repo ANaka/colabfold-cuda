@@ -644,7 +644,7 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
 // sProd buffer (16 KB/WG), and hides next-tile sP/sProd TMA loads behind Wk/Wv/Wb and LN_in+Wg.
 // Packs 4x16 right-edge tiles when 1 <= L % 64 <= 16 (261, 522, 783, ...).
 struct FuseGin {
-  bool want = false, done = false, k8 = false, q8 = false;
+  bool want = false, done = false, k8 = false, q8 = false, q16Pre = false;
   const float *g_gin = nullptr, *b_gin = nullptr;
   const half *Wq = nullptr, *Wb = nullptr;
   half *out = nullptr, *bias = nullptr;
@@ -673,6 +673,7 @@ struct ParamsTG {
   half* bias;
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles, heads, stride;
   float q8s;
+  float q16s = 0.f;
   float vs = 1.f;
   int pf = 0;
   bool edgeFirst = false;
@@ -1210,18 +1211,38 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         }
         return;
       }
-      const float vs = blk == 2 ? p.vs : 1.f;
+      if (blk == 0 && p.q16s != 0.f) {
+        const float q16s = p.q16s;
 #pragma unroll
-      for (int np = 0; np < 8; ++np) {
-        const int nb0 = 2 * np, nb1 = nb0 + 1;
-        const uint32_t mm = (uint32_t)lane >> 3, nbm = 2u * np + (mm >> 1), row = 16u * wiw + 8u * (mm & 1u) + (lane & 7u);
-        const uint32_t addr = su(Ys) + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4);
-        const uint32_t r0 = packH(vs * acc[4 * nb0], vs * acc[4 * nb0 + 1]);
-        const uint32_t r1 = packH(vs * acc[4 * nb0 + 2], vs * acc[4 * nb0 + 3]);
-        const uint32_t r2 = packH(vs * acc[4 * nb1], vs * acc[4 * nb1 + 1]);
-        const uint32_t r3 = packH(vs * acc[4 * nb1 + 2], vs * acc[4 * nb1 + 3]);
-        asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
-                     :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+        for (int np = 0; np < 8; ++np) {
+          const int nb0 = 2 * np, nb1 = nb0 + 1;
+          const uint32_t mm = (uint32_t)lane >> 3, nbm = 2u * np + (mm >> 1), row = 16u * wiw + 8u * (mm & 1u) + (lane & 7u);
+          const uint32_t addr = su(Ys) + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4);
+          const float2 f0 = __half22float2(__floats2half2_rn(acc[4 * nb0],     acc[4 * nb0 + 1]));
+          const float2 f1 = __half22float2(__floats2half2_rn(acc[4 * nb0 + 2], acc[4 * nb0 + 3]));
+          const float2 f2 = __half22float2(__floats2half2_rn(acc[4 * nb1],     acc[4 * nb1 + 1]));
+          const float2 f3 = __half22float2(__floats2half2_rn(acc[4 * nb1 + 2], acc[4 * nb1 + 3]));
+          const uint32_t r0 = packH(f0.x * q16s, f0.y * q16s);
+          const uint32_t r1 = packH(f1.x * q16s, f1.y * q16s);
+          const uint32_t r2 = packH(f2.x * q16s, f2.y * q16s);
+          const uint32_t r3 = packH(f3.x * q16s, f3.y * q16s);
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                       :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+        }
+      } else {
+        const float vs = blk == 2 ? p.vs : 1.f;
+#pragma unroll
+        for (int np = 0; np < 8; ++np) {
+          const int nb0 = 2 * np, nb1 = nb0 + 1;
+          const uint32_t mm = (uint32_t)lane >> 3, nbm = 2u * np + (mm >> 1), row = 16u * wiw + 8u * (mm & 1u) + (lane & 7u);
+          const uint32_t addr = su(Ys) + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4);
+          const uint32_t r0 = packH(vs * acc[4 * nb0], vs * acc[4 * nb0 + 1]);
+          const uint32_t r1 = packH(vs * acc[4 * nb0 + 2], vs * acc[4 * nb0 + 3]);
+          const uint32_t r2 = packH(vs * acc[4 * nb1], vs * acc[4 * nb1 + 1]);
+          const uint32_t r3 = packH(vs * acc[4 * nb1 + 2], vs * acc[4 * nb1 + 3]);
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                       :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+        }
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
@@ -1362,6 +1383,9 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   p.tiles = p.bodyTiles + p.edgeTiles;
   p.heads = FUSE_GIN.heads; p.stride = FUSE_GIN.stride;
   p.q8s = 0.25f * FUSE_GIN.qs;
+  const bool q16Pre = !FUSE_GIN.k8 && FUSE_GIN.qs > 0.f && fl90::q16PreWant(L, FUSE_GIN.heads, 32, false);
+  FUSE_GIN.q16Pre = q16Pre;
+  p.q16s = q16Pre ? FUSE_GIN.qs : 0.f;
   FUSE_GIN.vScale = fl90::pvHaccVScale(L, FUSE_GIN.heads, 32, FUSE_GIN.k8, FUSE_GIN.q8);
   p.vs = FUSE_GIN.vScale;
   { static const int pf = getenv("AF3_TG_PF") ? atoi(getenv("AF3_TG_PF")) : 1; p.pf = pf; }

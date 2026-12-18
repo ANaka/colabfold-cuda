@@ -21,7 +21,7 @@ void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
 inline bool canRun(bool pair16, int n, int S, int Cm, int O, int C, bool hasBias, bool sharded) {
   static const bool on = !(getenv("AF3_OPM16_FUSED") && !atoi(getenv("AF3_OPM16_FUSED")));
   return on && pair16 && !sharded && !hasBias && O == 32 && C == 128 &&
-         (Cm == 64 || Cm == 128 || Cm == 192) && n >= 256 && S > 128;
+         (Cm == 64 || Cm == 128 || Cm == 192) && n >= 192 && S > 128;
 }
 
 }  // namespace opmFused90
