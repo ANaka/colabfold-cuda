@@ -1290,7 +1290,7 @@ inline const float* ones(size_t n) {           // a device vector of ones, at le
 }
 inline const float* zeros(size_t n) {          // a device vector of zeros, at least n long
   static LF_TLS float* z = nullptr; static LF_TLS size_t have = 0;
-  if (n > have) { if (z) CK(cudaFree(z)); z = dalloc(n); CK(cudaMemset(z, 0, n * 4)); have = n; }
+  if (n > have) { if (z) CK(cudaFree(z)); z = dalloc(n); CK(cudaMemsetAsync(z, 0, n * 4, STREAM)); CK(cudaStreamSynchronize(STREAM)); have = n; }
   return z;
 }
 // One block of the cross-attention transformer, in place on act [queryRows][C], from the block's cache.

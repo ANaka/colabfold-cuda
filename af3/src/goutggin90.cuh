@@ -17,6 +17,7 @@ struct FuseGin {
   int stride = 0;
   float qs = 0.f;
   float vScale = 1.f;
+  bool qh = false;   // (QH: the f16 queries were written times qs)
 };
 inline LF_TLS FuseGin FUSE_GIN;
 
@@ -46,6 +47,7 @@ struct ParamsGG {
   int n, tilesRow, tiles, stride;
   bool swap;
   float q8s;
+  float qhs = 0.f;   // QH: the f16 queries' scale (0 = unscaled; flash90.cuh's QH)
   float vs = 1.f;
   bool prePair = false;
   uint64_t xProp = 0, pOutProp = 0, qkvProp = 0;
@@ -585,11 +587,13 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         return;
       }
       const float vs = blk == 2 ? p.vs : 1.f;
+      const bool qh = blk == 0 && p.qhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
+      auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * p.qhs, f.y * p.qhs); } return w; };
       uint32_t e0[16], e1[16];
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        e0[nb] = packH(vs * acc[4 * nb],     vs * acc[4 * nb + 1]);
-        e1[nb] = packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]);
+        e0[nb] = qhw(packH(vs * acc[4 * nb],     vs * acc[4 * nb + 1]));
+        e1[nb] = qhw(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]));
       }
       stTile128(su(Ys), e0, e1, wiw, lane);
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -751,6 +755,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.bias = FUSE_GIN.bias;
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = FUSE_GIN.stride;
     p.swap = FUSE_GIN.swapBias; p.q8s = q8 ? (0.25f * FUSE_GIN.qs) : 0.f;
+    FUSE_GIN.qh = false;
+    if (fl90::qhOn() && !k8 && FUSE_GIN.qs > 0.f) { p.qhs = FUSE_GIN.qs; FUSE_GIN.qh = true; }   // (QH: the f16 queries at the caller's scale)
     p.vs = fl90::pvHaccVScale(n, 4, 32, k8, q8);
     FUSE_GIN.vScale = p.vs;
     static const bool prePairOn = !(getenv("AF3_PRE_PAIR") && !atoi(getenv("AF3_PRE_PAIR")));
@@ -792,7 +798,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       static LF_TLS uint32_t ctrIdx = 0;
       static LF_TLS bool hooked = false;
       if (!hooked) { FORGET_HOOKS.push_back([] { if (ctrRing) { CK(cudaFreeAsync(ctrRing, STREAM)); ctrRing = nullptr; } ctrIdx = 0; }); hooked = true; }
-      if (!ctrRing) { CK(cudaMalloc(&ctrRing, 64 * sizeof(uint32_t))); CK(cudaMemset(ctrRing, 0, 64 * sizeof(uint32_t))); }
+      if (!ctrRing) { CK(cudaMalloc(&ctrRing, 64 * sizeof(uint32_t))); CK(cudaMemsetAsync(ctrRing, 0, 64 * sizeof(uint32_t), STREAM)); }
       p.dynCtr = ctrRing + (ctrIdx++ & 63u);
     }
     if (k8 && q8) {

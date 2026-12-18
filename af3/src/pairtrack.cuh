@@ -2264,6 +2264,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
           fl90::GATE_OUT.q8 = tout90::FUSE_GIN.q8;
+          fl90::GATE_OUT.qh = tout90::FUSE_GIN.qh; if (fl90::GATE_OUT.qh) fl90::GATE_OUT.qs = tout90::FUSE_GIN.qhs;   // (QH)
           fl90::GATE_OUT.vScale = tout90::FUSE_GIN.vScale;
           fl90::GATE_OUT.Wq = tout90::FUSE_GIN.Wq;
           fl90::GATE_OUT.gamma = tout90::FUSE_GIN.g_gin;
@@ -2277,6 +2278,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = gout90::FUSE_GIN.k8;
           fl90::GATE_OUT.q8 = gout90::FUSE_GIN.q8;
+          fl90::GATE_OUT.qh = gout90::FUSE_GIN.qh; if (fl90::GATE_OUT.qh) fl90::GATE_OUT.qs = gout90::FUSE_GIN.qs;   // (QH)
           fl90::GATE_OUT.vScale = gout90::FUSE_GIN.vScale;
           fl90::GATE_OUT.Wq = gout90::FUSE_GIN.WqCol;
           fl90::GATE_OUT.gamma = gout90::FUSE_GIN.gmQ;
@@ -2641,6 +2643,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           const float vs = fl90::pvHaccVScale(n, heads, D, k8, q8);
           tout90::FUSE_GIN = { true, false, k8, q8, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
                                Wh(qkvg), Wh(wb), tgQkvg, tgBias, heads, stride, qs, vs };
+          if (fl90::qhOn() && !k8) tout90::FUSE_GIN.qhs = 1.f / sqrtf((float)D) * LOG2E;   // (QH: toutGin writes the f16 queries at the score scale)
         }
       }
     }

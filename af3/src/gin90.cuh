@@ -37,6 +37,7 @@ struct Params {
   size_t q0, rows, wlo, wRows;
   int n, heads, stride, tiles; bool tr, swap;
   float q8s;                 // Q8: the queries' e4m3 scale
+  float qhs = 0.f;           // QH: the f16 queries' scale (0 = unscaled; flash90.cuh's QH)
   float vs = 1.f;            // V epilogue scale (power of two, undone in flash90 PV_HACC write-out)
 };
 
@@ -233,14 +234,16 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
           return;
         }
         const float vs = blk == 2 ? p.vs : 1.f;
+        const bool qh = blk == 0 && p.qhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
+        auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * p.qhs, f.y * p.qhs); } return w; };
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
           const int c = 8 * nb + 2 * q;
           float b0 = 0.f, b1 = 0.f;
           if (gate) { const float2 bv = *reinterpret_cast<const float2*>(p.qb + 384 + c); b0 = bv.x; b1 = bv.y; }
           const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-          *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = packH(vs * acc[4 * nb] + b0, vs * acc[4 * nb + 1] + b1);
-          *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(vs * acc[4 * nb + 2] + b0, vs * acc[4 * nb + 3] + b1);
+          *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = qhw(packH(vs * acc[4 * nb] + b0, vs * acc[4 * nb + 1] + b1));
+          *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = qhw(packH(vs * acc[4 * nb + 2] + b0, vs * acc[4 * nb + 3] + b1));
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + cw);
@@ -344,6 +347,7 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
       trunkPdlLaunch<2>(gin90K<2, 3, true>, dim3((unsigned)std::min(p.tiles, sms)), dim3(L::NTHR), (size_t)Lay<2, 3, true>::SMEM, p);
       return true;
     }
+    if (fl90::qhOn() && fl90::GATE_OUT.qs > 0.f) { p.qhs = fl90::GATE_OUT.qs; fl90::GATE_OUT.qh = true; }   // (QH: the f16 queries at the caller's scale)
     trunkPdlLaunch<2>(gin90K<2, 3>, dim3((unsigned)std::min(p.tiles, sms)), dim3(L::NTHR), (size_t)L::SMEM, p);
     return true;
   }

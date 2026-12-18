@@ -1940,6 +1940,7 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
       fl90::run<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D);
       return;
     }
+    if (fl90::GATE_OUT.in && fl90::GATE_OUT.qh) { fprintf(stderr, "flashGrid: scaled queries (QH) reached non-flash90 fallback (n=%d, rows=%zu)\n", n, rows); lfExit(1); }
     if (fl90::GATE_OUT.in && fl90::GATE_OUT.vScale != 1.f) {
       fprintf(stderr, "flashGrid: scaled V (%g) reached non-flash90 fallback (n=%d, rows=%zu)\n", fl90::GATE_OUT.vScale, n, rows);
       lfExit(1);

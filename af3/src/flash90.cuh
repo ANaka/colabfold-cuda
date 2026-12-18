@@ -35,8 +35,15 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 // then reads no gate tiles and leaves O ungated (`att`); and gout90 makes the gate itself - LN(pair) Wg from the pair tile it
 // already loads for the residual - and applies it to its gathered tile before the output product (`out`). A kernel that did not
 // run its Hopper form leaves its flag down: the caller checks the chain is whole.
+// QH (Fable): the producer writes the f16 queries already times the attention's score scale (as it does the e4m3 ones), and
+// flash90 takes them as they are: no per-item rescale of the query tiles in shared memory (two conversions and a multiply an
+// element, a fence and a barrier an item; 716-767 clocks of a 30,000-60,000 clock item at 600-1,400 tokens) and no q2() in the
+// short kernel. The producer rounds q to f16 FIRST and then scales and rounds again, which is exactly what flash90 did: the bytes
+// are the same (GH200, C112 + QH, 45 of 45 folds at 200-1,400 tokens, plain and --approx). AF3_QH=0: flash90 scales, as before.
+inline bool qhOn() { static const bool on = !(getenv("AF3_QH") && !atoi(getenv("AF3_QH"))); return on; }
 struct GateOut {
   bool want = false, in = false, att = false, out = false;
+  bool qh = false;           // (QH: the f16 queries were written times qs)
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
   bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)
   float vScale = 1.f;        // (V written as vScale x V for PV_HACC headroom, undone in flash90 PV_HACC write-out; 1 whenever unscaled)
@@ -200,6 +207,7 @@ struct Params {
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale, outSc;
   bool noGate;               // (GATE_OUT: no gate tiles, O left ungated)
+  bool qPre = false;         // (QH: the queries arrive scaled)
   bool use195 = false;       // (ChatGPT #195 + #230b i1: ONES=1/256, outSc=1.0, threshold=c+9.5)
   // (ChatGPT #225c/e / Gemini #225d: byte-exact round-major tail balancing for mixed-size 4x3/4x4 items; tailP=INT_MAX disables)
   int tailP = 0x7fffffff;
@@ -250,6 +258,26 @@ inline void fillTailBal(Params& p, int sms, int w, int qtp, int nFull) {
   p.tailP = P; p.tailE = E; p.tailHA = HA; p.tailHB = HB; p.tailTotS = totS;
 }
 
+// ChatGPT + ASTRA #243 (AF3_FL_SPLIT16=0 opt-out, 100% byte-exact): for qt1==16 (qtp==4, 4 quads/group) with remainder r = (4*N)%G
+// satisfying 0 < r && 2*r <= G && r <= N && K >= 1 (e.g., L=1000 on 132 SM: K=30, r=40, c0=52, X=80, max Q-tiles/CTA 124->122;
+// on 114 SM: K=35, r=10, c0=94, X=20, max 144->142), split the last r groups into 1 quad + 4 triples on the last 2*r CTAs.
+inline bool fillSplit16(Params& p, int sms, int qt1) {
+  static const bool on = !(getenv("AF3_FL_SPLIT16") && !atoi(getenv("AF3_FL_SPLIT16")));
+  if (!on || qt1 != 16) return false;
+  const int N = ((p.rows + 3) / 4) * p.heads;
+  if (p.items != 4 * N) return false;
+  const int G = std::min(p.items, sms);
+  if (G <= 1 || p.items <= G) return false;
+  const int K = p.items / G, r = p.items % G;
+  if (r <= 0 || 2 * r > G || r > N || K < 1) return false;
+  p.tailP = K - 1;
+  p.tailE = G - 2 * r;
+  p.tailHA = 4 * (N - r);
+  p.tailHB = N - r;
+  p.tailTotS = 2 * r;
+  return true;
+}
+
 #define FL90_DEVI __device__ __forceinline__
 #if LF_FL90
 FL90_DEVI int tailBalItem(const Params& p, int k, int c, int G, int qtp, int nFull) {
@@ -261,6 +289,27 @@ FL90_DEVI int tailBalItem(const Params& p, int k, int c, int G, int qtp, int nFu
     return p.tailP * G + D + nShort * (D / nFull);
   const int rr = D + p.tailTotS - 1 - x;
   return p.tailP * G + nFull + rr + nFull * (rr / nShort);
+}
+FL90_DEVI bool split16Item(const Params& p, int k, int c, int G, int heads, int& q0, int& row0, int& h, bool& isPair) {
+  int grp, qStart;
+  if (k < p.tailP || (k == p.tailP && c < p.tailE)) {
+    const int i = k * G + c;
+    if (i < p.tailHA) { grp = i >> 2; qStart = (i & 3) * 4; }
+    else { grp = p.tailHB + (i - p.tailHA); qStart = 0; }
+    isPair = false;
+  } else if (k <= p.tailP + 1 && c >= p.tailE) {
+    const int t = p.tailTotS * (k - p.tailP) + (c - p.tailE);
+    grp = p.tailHB + (t >> 2);
+    qStart = 4 + 3 * (t & 3);
+    isPair = true;
+  } else {
+    return false;
+  }
+  const int rg = grp / heads;
+  h = grp - rg * heads;
+  row0 = rg * 4;
+  q0 = qStart * BQ;
+  return true;
 }
 FL90_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 FL90_DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory"); }
@@ -1228,6 +1277,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
     const half* Qs = reinterpret_cast<const half*>(smem + L::O_QGS + qsl * QGB + wg * QSTR);
     const int ql = warp * 16 + g;
     auto q2 = [&](int r, int e) -> uint32_t {
+      if (p.qPre) return *reinterpret_cast<const uint32_t*>(Qs + r * D + e);   // (QH)
       float2 f = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e));
       if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
       return pack2(f.x * qs, f.y * qs);
@@ -1244,6 +1294,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
       for (int ks = 0; ks < D / 16; ++ks) {
         uint32_t v[4];
         ldsm4x(v, su(Qs) + (uint32_t)(rr * 64 + 16 * ((ks * 2 + (lane >> 4)) ^ sw)));
+        if (p.qPre) { qa[ks][0] = v[0]; qa[ks][1] = v[1]; qa[ks][2] = v[2]; qa[ks][3] = v[3]; continue; }   // (QH)
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           float2 f = __half22float2(asH2(v[j]));
@@ -2569,9 +2620,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     constexpr auto WL  = std::integral_constant<int, LAST>{};
     if constexpr (ODD_SOLO) {
       if (q0 + BQ >= n) {
-        scaleQTile(q0Off);
-        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-        asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+        if (!p.qPre) {       // (QH: the tile is as TMA left it - nothing written, so no fence and no barrier)
+          scaleQTile(q0Off);
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+        }
         const uint64_t qd0_0 = desc64(q0Addr), qd0_1 = desc64(q0Addr + 32u);
         PVAcc<PV_HACC> as{};
         __half2 ps = __float2half2_rn(-65504.f), ts = __float2half2_rn(-65504.f);
@@ -2702,10 +2755,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         continue;
       }
     }
-    scaleQTile(q0Off);
-    scaleQTile(q0Off + Q_TILE);
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    if (!p.qPre) {       // (QH)
+      scaleQTile(q0Off);
+      scaleQTile(q0Off + Q_TILE);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    }
     const uint64_t qd0_0 = desc64(q0Addr), qd0_1 = desc64(q0Addr + 32u);
     const uint64_t qd1_0 = desc64(q1Addr), qd1_1 = desc64(q1Addr + 32u);
     PVAcc<PV_HACC> a0{}, a1{};
@@ -3028,11 +3083,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
       }
     };
-    scaleQTile(q0Off);
-    scaleQTile(q0Off + Q_TILE);
-    if (!isPair) scaleQTile(q0Off + 2u * Q_TILE);
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    if (!p.qPre) {       // (QH)
+      scaleQTile(q0Off);
+      scaleQTile(q0Off + Q_TILE);
+      if (!isPair) scaleQTile(q0Off + 2u * Q_TILE);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    }
     auto writeOut = [&](int qOff, const PVAcc<true>& acc, uint32_t ovfBad = 0u) {
       const bool live = row0 + wg < p.rows;
       const float inv0 = acc.inv(0, p.outSc), inv1 = acc.inv(1, p.outSc);
@@ -3250,7 +3307,7 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
   else       goEf(std::false_type{});
 }
 // (claude, ChatGPT #154) 4 rows x 4 query tiles: streamRows16_4x3K with a fourth tile, NST=2 (64 KiB stages)
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 16>
+template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, bool SPLIT = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 32, NST = 2, QSLOTS = 1;
@@ -3293,6 +3350,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
     const int c = (int)blockIdx.x;
+    if constexpr (SPLIT) {
+      return split16Item(p, k, c, G, heads, q0, row0, h, isPair);
+    }
     int item;
     if (k < p.tailP) {
       const int b = (rotMode == 0) ? c : ((c + k * rotMode) % G);
@@ -3387,12 +3447,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
       }
     };
-    scaleQTile(q0Off);
-    scaleQTile(q0Off + Q_TILE);
-    scaleQTile(q0Off + 2u * Q_TILE);
-    if (!isPair) scaleQTile(q0Off + 3u * Q_TILE);
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    if (!p.qPre) {       // (QH)
+      scaleQTile(q0Off);
+      scaleQTile(q0Off + Q_TILE);
+      scaleQTile(q0Off + 2u * Q_TILE);
+      if (!isPair) scaleQTile(q0Off + 3u * Q_TILE);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    }
     auto writeOut = [&](int qOff, const PVAcc<true>& acc, uint32_t ovfBad = 0u) __attribute__((always_inline)) {
       const bool live = row0 + wg < p.rows;
       const float inv0 = acc.inv(0, p.outSc), inv1 = acc.inv(1, p.outSc);
@@ -3601,8 +3663,21 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
   Params ps = p;
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
-  fillTailBal(ps, sms, 3, nTrip + nPair, nTrip);
   constexpr size_t SMEM = 198656 + 6 * 8;
+  auto goSplit = [&](auto efTag) {
+    auto kernel = streamRows16_4x4K<LAST, true, decltype(efTag)::value, true>;
+    static LF_TLS bool ready = false;
+    if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+  };
+  if constexpr (LAST == 48) {
+    if (useRh && (!approxExpAllowed() || (mode == 3 && lfmath::allowApprox())) && fillSplit16(ps, sms, qt1)) {
+      if (!approxExpAllowed()) goSplit(std::integral_constant<int, 0>{});
+      else                     goSplit(std::integral_constant<int, 24>{});
+      return;
+    }
+  }
+  fillTailBal(ps, sms, 3, nTrip + nPair, nTrip);
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
@@ -4411,7 +4486,7 @@ inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
   else       goEf(std::false_type{});
 }
 // (claude, ChatGPT #154) 8-bit 4 rows x 4 query tiles: streamRows8_4x3K with a fourth tile, NST=3 (56 KiB stages)
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 16>
+template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, bool SPLIT = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 1;
@@ -4455,6 +4530,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
     const int c = (int)blockIdx.x;
+    if constexpr (SPLIT) {
+      return split16Item(p, k, c, G, heads, q0, row0, h, isPair);
+    }
     int item;
     if (k < p.tailP) {
       const int b = (rotMode == 0) ? c : ((c + k * rotMode) % G);
@@ -4735,8 +4813,21 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
   Params ps = p;
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
-  fillTailBal(ps, sms, 3, nTrip + nPair, nTrip);
   constexpr size_t SMEM = 206848 + 8 * 8;
+  auto goSplit = [&](auto efTag) {
+    auto kernel = streamRows8_4x4K<LAST, true, decltype(efTag)::value, true>;
+    static LF_TLS bool ready = false;
+    if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+  };
+  if constexpr (LAST == 48) {
+    if (useRh && (!approxExpAllowed() || (mode == 3 && lfmath::allowApprox())) && fillSplit16(ps, sms, qt1)) {
+      if (!approxExpAllowed()) goSplit(std::integral_constant<int, 0>{});
+      else                     goSplit(std::integral_constant<int, 24>{});
+      return;
+    }
+  }
+  fillTailBal(ps, sms, 3, nTrip + nPair, nTrip);
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
@@ -5184,6 +5275,13 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = 1.f;
     p.noGate = false;
     if constexpr (D == 32 && std::is_same_v<OT, half>) { if (GATE_OUT.in) { p.noGate = true; GATE_OUT.att = true; } }
+    p.qPre = false;
+    if (GATE_OUT.in && GATE_OUT.qh) {      // (QH: only this launcher's f16 kernels know the flag)
+      if (D != 32 || !std::is_same_v<OT, half> || qBias || GATE_OUT.k8 || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) {
+        fprintf(stderr, "flash90: scaled f16 queries written for another kernel, another scale or under a query bias\n"); lfExit(1);
+      }
+      p.qPre = true;
+    }
     const float vScale = (D == 32 && std::is_same_v<OT, half> && GATE_OUT.in) ? GATE_OUT.vScale : 1.f;
     struct VScaleGuard {
       float vs; bool ok = false; int n;

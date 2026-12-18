@@ -647,6 +647,7 @@ struct FuseGin {
   float qs = 0.f;
   float vScale = 1.f;   // (V written as vScale x V: flash90's half P[V|1] accumulators' headroom, undone in its write-out;
                         // 1 whenever the consumer is not a half-accumulator flash90 form - fl90::GATE_OUT decides both)
+  float qhs = 0.f; bool qh = false;   // (QH, flash90.cuh: qhs armed by the caller = the f16 queries' scale; qh = they were written so)
 };
 inline LF_TLS FuseGin FUSE_GIN;
 
@@ -669,6 +670,7 @@ struct ParamsTG {
   half* bias;
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles, heads, stride;
   float q8s;
+  float qhs = 0.f;   // QH: the f16 queries' scale (0 = unscaled; flash90.cuh's QH)
   float vs = 1.f;   // (FUSE_GIN.vScale: the V epilogue's factor, a power of two)
   int pf = 0;   // (AF3_TG_PF: the next tile's product loaded as soon as this one is in registers, and into registers before the
                 // q / k / v / g epilogues take its buffer - its latency was 16% of the kernel's stall samples)
@@ -1239,11 +1241,13 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         return;
       }
       const float vs = blk == 2 ? p.vs : 1.f;   // (V only: an exact power of two, 1 = the bytes as before)
+      const bool qh = blk == 0 && p.qhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
+      auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * p.qhs, f.y * p.qhs); } return w; };
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-        *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]);
-        *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]);
+        *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = qhw(packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]));
+        *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = qhw(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]));
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
@@ -1380,6 +1384,8 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   p.tiles = p.bodyTiles + p.edgeTiles;
   p.heads = FUSE_GIN.heads; p.stride = FUSE_GIN.stride;
   p.q8s = 0.25f * FUSE_GIN.qs;
+  FUSE_GIN.qh = false;
+  if (!FUSE_GIN.k8 && FUSE_GIN.qhs > 0.f) { p.qhs = FUSE_GIN.qhs; FUSE_GIN.qh = true; }   // (QH)
   p.vs = FUSE_GIN.vScale;
   { static const int pf = getenv("AF3_TG_PF") ? atoi(getenv("AF3_TG_PF")) : 1; p.pf = pf; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
