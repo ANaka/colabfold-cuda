@@ -1700,6 +1700,26 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - **`600 QKVG 128` vs `132` CTAs:** flat (`20.02` vs `20.00 us` solo, `28.15` vs `28.11 us` PDL).
   - **Primed for C126:** (1) **`#288` `toutgTin90K8` 3-WG E8 fusion** (`6.09%` of `8a` wall; `96 KB` resident E8 weights + `3x40 KB` independent WGs = `216 KB`, now back-to-back after `#312` arm 5; first isolating swapped outgoing `(b8, a8)` contraction speed & parity); (2) **`#287` `goutTrans3K` `W2`-resident (`64 KB`)** (`5.71%` of `8a` wall, separate `readyW2` on warp 3 + `s2` wait delay); (3) **Claude's bit-exact `#316` `tmplNormReluK`** (`trunk.cuh`, `-3.7 ms` at `1400 8a` on GH200).
 
+### Commit 126 Insights — `+1.016%` Single-Commit `8a` Leap (`2.392x -> 2.416x`, 7/7 Faster) + New 16-Bit Highs (`1.815x` / `1.965x`), 100% Bit-Exact Across ALL 4 Bench7 Modes (`532/532` Raw SHA-256 Exact vs C125!)
+- **1. `#288` 3-WG E8 `toutgTin90K8` (`af3/src/tout90.cuh`, `af3/src/pairtrack.cuh`, `AF3_TOUT_TIN8=1/0`, 100% bit-exact):**
+  - Fuses outgoing triangle `toutg90K(E8)` (consuming swapped-operand `prod_T = triContractTN(b8, a8)`, verified `0` ULP diff across all 9 shapes) with incoming triangle `tin90K(T=true, E8 HACC)` into a single 3-WG Hopper kernel (`REG:149 STACK:0 LOCAL:0`, `0` C7512, `48` QGMMA instructions).
+  - **SMEM & pipeline architecture:** `96 KB` permanently resident E8 weights (`sWo 16K + sWg 16K + sWin 64K`) + `3 x 40 KB` independent per-WG buffers (`sP 16K + sProd 16K + sOut 8K`) = `222,288 B <= 232,448 B` — zero CTA `__syncthreads()` in loop, zero weight reloads, both `sP(k+1)` and `sProd(k+1)` prefetched, incoming `LN_in(pair_new)` mean/var fused directly into the residual update loop (`2 x m64n64k32.f32`).
+  - **Same-binary idle-SXM ABBA (`AF3_TOUT_TIN8=0 -> 1`, `logs/gemini-c126-cand2-abba.log`):** `200 8a` `-3.32 ms` (`+1.00%`), `600 8a` `-12.80 ms` (`+0.83%`), `1000 8a` `-35.00 ms` trunk, `1400 8a` `-87.95 ms` (`+1.06%`), `76/76` raw SHA-256 exact vs C125.
+- **2. `#287` `goutTrans3K` 64 KB `W2`-Resident (`af3/src/gout90.cuh`, `AF3_GT3_W2RES=1/0`, 100% bit-exact):**
+  - Keeps `W2` (`64 KB` E8) permanently resident in SMEM across tiles (eliminating repeated L2 weight reloads); all 4 new `W2RES=true` specializations compile at `REG:128 STACK:0 LOCAL:0`.
+  - **Same-binary idle-SXM ABBA (`logs/gemini-c126-cand1-abba.log`):** `600 8a` `goutTrans3K` `-1.82 ms`, `1000 8a` trunk `-16.20 ms` / total `-19.30 ms`, `1400 8a` `goutTrans3K` `-11.65 ms` / trunk `-15.75 ms`.
+- **3. `#316` `tmplNormReluK` (Claude; `af3/src/trunk.cuh`, `AF3_TMPL_NR=1/0`, 100% bit-exact):**
+  - Fuses template pair layer-norm + ReLU (`REG:20/25 STACK:0 LOCAL:0`); idle-SXM ABBA `1400 8a` trunk `-4.78 ms` / total `-3.10 ms`.
+- **4. Official Single-Unit H100 SXM 4-Series Results (`9519b848c4a5`, `bash build.sh af3`, `532/532` ALL-Mode `f0*` Raw SHA-256 Exact vs C125, `1,064/1,064` Norm Repeats, `0` Redo):**
+  - **Plain 8b:** `348.75,883.75,1775.75,3064.85,4796.80,7181.80,10227.10` -> **`2.091914`** (`2.092x`, `133/133` exact).
+  - **Plain 16b:** `387.10,1028.90,2048.45,3535.30,5583.10,8303.15,11938.45` -> **`1.815076`** (`1.815x`, `+0.110%`, new high!, `133/133` exact).
+  - **`--approx` 8b:** `336.40,811.55,1540.85,2629.60,4001.90,5890.15,8269.35` -> **`2.416011`** (`2.416x`, **`+1.016%`**, **7/7 faster**, `-54.9 ms` @ 1000, `-108.1 ms` @ 1400, `133/133` exact!).
+  - **`--approx` 16b:** `378.50,985.45,1898.45,3264.30,5047.05,7414.35,10590.05` -> **`1.964962`** (`1.965x`, `+0.118%`, new high!, `133/133` exact).
+- **5. Closed Screens & Primed for C127:**
+  - **Closed:** `CUBLAS_COMPUTE_16F` contraction (Hopper F16-acc has same 989 TFLOPS as F32-acc and cuBLASLt falls back to Ampere xmma 1.5–2.2x slower); in-SMEM `tok90_5wgK` PV8 conversion (even zero-converter ceiling ran `+2.4..3.4 us` slower, proving `tok90_5wgK` is TMA-bytes bound, though the 1-op `HFMA2.RELU(0x0008)+PRMT 0x6420` direct-to-E4M3 softmax trick independently matched Claude's `streamRows8` `AF3_PV8`).
+  - **Primed for C127:** (1) **3-WG shared-slot `toutgTin90K16_3WG`** (`-18.8..-87.3 ms` @ `600..1400` standalone SXM duel, `0/0/0` bit-exact for both `16p` and `16a`); (2) **Claude's `AF3_PV8` v2** (`flash90.cuh`, `-110 ms` @ 1400 `8a` on GH200 #1); (3) **Fable's `AF3_QKVG8`** (`diffusion.cuh`/`denoisegemm90.cuh`, opt-in pending `AF3_QKVG8_LAST=k` ligand accuracy check).
+
+
 
 
 

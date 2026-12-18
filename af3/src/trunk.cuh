@@ -1272,6 +1272,36 @@ __global__ void addRowColumnK(float* act, const float* row, const float* col, in
   int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / n), j = (int)(ij % n);
   act[t] += row[(size_t)j * C + c] + col[(size_t)i * C + c];
 }
+// (claude #316 - ChatGPT's: the template stack's last LayerNorm, its pass's repeat and the final relu(x / templates) in one pass
+// over the activation when one pass counts: layerNormK<float, float, C>'s own arithmetic, then the two multiplies in their order
+// and the max - the stored value rounded at the same three points, two reads and writes of the 64-channel activation fewer)
+template <int C>
+__global__ void __launch_bounds__(256, 8)
+tmplNormReluK(float* __restrict__ x0, size_t rows, const float* __restrict__ scale, const float* __restrict__ offset, float rep, float s) {
+  size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  constexpr int K = C / 32;
+  float* x = x0 + row * C;
+  float xv[K], sm = 0, ss = 0;
+#pragma unroll
+  for (int k = 0; k < K; ++k) xv[k] = x[lane + k * 32];
+#pragma unroll
+  for (int k = 0; k < K; ++k) { sm += xv[k]; ss += xv[k] * xv[k]; }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) { sm += __shfl_xor_sync(~0u, sm, o); ss += __shfl_xor_sync(~0u, ss, o); }
+  float mean = sm / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    int c = lane + k * 32;
+    xv[k] = (xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c);
+  }
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const float r = __fmul_rn(rep, xv[k]);
+    x[lane + k * 32] = fmaxf(0.f, __fmul_rn(r, s));
+  }
+}
 __global__ void reluScaleK(float* x, float s, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0) {
@@ -1445,6 +1475,7 @@ void templateEmbedding(Trunk& t, float* out) {
   float* oh = scratch<float>("tmpl.onehot", (size_t)n * 31);
   float* rc = scratch<float>("tmpl.rc", 2 * (size_t)n * Ct); float* row = rc, *col = rc + (size_t)n * Ct;
   int nb = 0; while (M.has(P + "blocks." + std::to_string(nb) + ".pairTransition.transition1")) ++nb;
+  bool reluDone = false;     // (#316: the sum already relu'd and divided)
   for (int k = 0; k < passes; ++k) {
     std::string S = "template." + std::to_string(k) + ".";
     float repeat = (float)M.meta(S + "repeat");
@@ -1496,6 +1527,19 @@ void templateEmbedding(Trunk& t, float* out) {
     if (outer) addK<<<blocks(pairs * Ct), 256, 0, STREAM>>>(act, before, pairs * Ct);
     // in place: act is the pass's own and is written afresh by the next (one warp a row, each lane
     // reading an element before writing it)
+    // (#316: one pass that counts, unmasked, its sum the activation itself - norm, repeat and relu(x / templates) at once;
+    // AF3_TMPL_NR=0: the three passes)
+    static const bool tmplNR = !(getenv("AF3_TMPL_NR") && !atoi(getenv("AF3_TMPL_NR")));
+    const bool chaiMask = M.flag("trunk.dialect.chaiTemplates") && (M.has(S + "coverageMask2d") || M.has(S + "pseudoBetaMask2d"));
+    const bool fusedNR = tmplNR && live == 1 && !parked && !tight && !sharded(t) && !chaiMask && (Ct == 64 || Ct == 128);
+    if (fusedNR) {
+      const unsigned nb = (unsigned)((pairs + 7) / 8);
+      const float s = 1.f / (1e-7f + templates);
+      if (Ct == 64) tmplNormReluK<64><<<nb, 256, 0, STREAM>>>(act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, s);
+      else tmplNormReluK<128><<<nb, 256, 0, STREAM>>>(act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, s);
+      reluDone = true;
+      continue;     // (live == 1: the pass loop's last that counts - nothing below applies to it)
+    }
     layerNorm2<float, float>(act, act, pairs, Ct, P + "outputLayerNormScale", P + "outputLayerNormOffset");
     // chai masks each template's output by template_mask_i & template_mask_j: a resolved, aligned residue both ends, the
     // CB or not and across chains (its trunk ANDs template_input_masks with token_pair_mask only) - coverageMask2d from
@@ -1527,7 +1571,7 @@ void templateEmbedding(Trunk& t, float* out) {
   // divided by every slot (not the real ones), relu, projected (parked: already, and from f16)
   if (summed16) linearIntoPair<half>(summed16, out, t.p16 && out == t.pair, 0, pairs, Ct, Cq, P + "outputLinear");
   else {
-    reluScaleK<<<blocks(((pairs * Ct) & 3) == 0 ? ((pairs * Ct) >> 2) : (pairs * Ct)), 256, 0, STREAM>>>(summed, 1.f / (1e-7f + templates), pairs * Ct);
+    if (!reluDone) reluScaleK<<<blocks(((pairs * Ct) & 3) == 0 ? ((pairs * Ct) >> 2) : (pairs * Ct)), 256, 0, STREAM>>>(summed, 1.f / (1e-7f + templates), pairs * Ct);
     linearIntoPair<float>(summed, out, t.p16 && out == t.pair, 0, pairs, Ct, Cq, P + "outputLinear");
   }
   if (tight) releaseScratch({ "p16." });     // (not held into the next pass's template stack, which binds there)

@@ -1361,20 +1361,32 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           return;
         }
         F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);
+        const bool skipTin8 = !outgoing && tout90::FUSE_TIN8.done &&
+                              tout90::FUSE_TIN8.a8 == (uint8_t*)a8 && tout90::FUSE_TIN8.b8 == (uint8_t*)b8;
+        if (!outgoing) tout90::FUSE_TIN8 = {};
         // (a Hopper card at 128 channels: tin90 without t2 + tout90::runGated - eliminates the t2 write & read)
         if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
-            tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                       Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing)) {
+            (skipTin8 || tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                    Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing))) {
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : 0;    // (the padded row stride: trianglePlaneSize)
+          tout90::E8_WANT = true;      // (E8, tout90.cuh: the 8-bit triangle's Wo / Wg in e4m3 under --approx)
+          const bool fuseTin8 = outgoing && tout90::canFuseTin8(n, np8, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                                W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                                                Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"));
           if (!outgoing) tin90::stLateIs(6);
-          if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true, n, false, mC);
+          if (outgoing && !fuseTin8) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true, n, false, mC);
           else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true, n, false, mC);
           if (!outgoing) tin90::stLateIs(5);
-          tout90::E8_WANT = true;      // (E8, tout90.cuh: the 8-bit triangle's Wo / Wg in e4m3 under --approx)
+          if (fuseTin8) {
+            tout90::FUSE_TIN8.a8 = (uint8_t*)a8; tout90::FUSE_TIN8.b8 = (uint8_t*)b8;
+          }
           tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                            W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                            Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8);
           tout90::E8_WANT = false;
+          if (fuseTin8 && !tout90::FUSE_TIN8.done) {
+            fprintf(stderr, "tout90::FUSE_TIN8 armed with transposed contraction but did not run\n"); lfExit(1);
+          }
           return;
         }
         half* t2 = scratch<half>("tri.t2whole", cs8 * C);
@@ -2588,11 +2600,41 @@ template <class T>
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
                  bool divide, int transitionFactor, bool releaseBetween = false) {
   if constexpr (std::is_same_v<T, half>) {
+    static const bool toutTin8Env = !(getenv("AF3_TOUT_TIN8") && !atoi(getenv("AF3_TOUT_TIN8")));
+    static const bool skipRows8 = !(getenv("AF3_TIN_ROWS") && !atoi(getenv("AF3_TIN_ROWS")));
+    static const bool tin3Env8 = !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3")));
+    static const bool tinSwzEnv8 = !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ")));
+#if !defined(AF3_TIN_FAST) || AF3_TIN_FAST
+    static const bool tinFoldEnv8 = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
+#else
+    constexpr bool tinFoldEnv8 = false;
+#endif
+    static const bool tin8HaccEnv8 = !(getenv("AF3_TIN8_HACC") && !atoi(getenv("AF3_TIN8_HACC")));
+    static const bool tinFast8 = !(getenv("AF3_TIN_FAST") && !atoi(getenv("AF3_TIN_FAST")));
+    static const bool e8Edge8 = getenv("AF3_TIN_E8_EDGE") && atoi(getenv("AF3_TIN_E8_EDGE")) != 0;
+    const size_t pairs = (size_t)n * n;
+    if (toutTin8Env && skipRows8 && tin3Env8 && tinSwzEnv8 && tinFoldEnv8 && tin8HaccEnv8 && tin90::tinE8On() &&
+        hopperKernels() && PAIR16 && bf16Tensor() && fp8TriHopper() && C == 128 &&
+        !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
+        !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
+      const std::string inPre = pre + ".triangleMultiplicationIncoming";
+      const int np8 = trianglePlaneSize(n, C);
+      const bool useEdge8 = tri90::smCount() >= 114 && n < np8 && np8 <= (n / 64) * 64 + 32 &&
+          ((n >= 193 && n <= 207) || (n >= 257 && n <= 268) || (tinFast8 && n >= 513 && n <= 528)) &&
+          !(n <= 207 && !e8Edge8);
+      if (!useEdge8 && (np8 % 16) == 0 && lenW(inPre + ".projection") == (size_t)2 * C * C) {
+        const uint8_t* win8 = tin90::tinE8Weight(tin90::packed4iFolded64<true>(
+            Wh(inPre + ".projection"), Wh(inPre + ".gate"),
+            W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset")));
+        if (win8) {
+          tout90::FUSE_TIN8 = { true, false, MASK_ALL_ONES ? nullptr : mask, win8, nullptr, nullptr, n, np8 };
+        }
+      }
+    }
     static const int toutTin16Env = getenv("AF3_TOUT_TIN16") ? atoi(getenv("AF3_TOUT_TIN16")) : -1;
     // toutgTin90K16 (2-WG) wins on 114-SM PCIe but loses to 3-WG tin90K + AF3_TIN_PK on >=132-SM H100 SXM (-1.3 ms at 261, -9.1 ms at 522).
     const bool toutTin16On = (toutTin16Env >= 0 ? toutTin16Env != 0 : (tri90::smCount() < 132)) &&
                              !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
-    const size_t pairs = (size_t)n * n;
     if (toutTin16On && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
         C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
         !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
@@ -2607,6 +2649,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
   }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide); stage("tri.out");
+  if (!tout90::FUSE_TIN8.done) tout90::FUSE_TIN8 = {};
   if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
   if constexpr (std::is_same_v<T, half>) {
     static const int toutGinMode = getenv("AF3_TOUT_GIN") ? atoi(getenv("AF3_TOUT_GIN")) : 1;
@@ -2665,6 +2708,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   }
   tin90::stLateAt(1);
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
+  tout90::FUSE_TIN8 = {};
   tout90::FUSE_TIN16 = {};
   if (!tout90::FUSE_GIN.done) {
     tout90::FUSE_GIN = {};
