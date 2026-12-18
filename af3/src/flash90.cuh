@@ -107,15 +107,24 @@ inline bool use195Approx() {
   static const bool on = !(getenv("AF3_FL_195") && !atoi(getenv("AF3_FL_195")));
   return on && use192sApprox() && pvHaccVScaleK() == 4;
 }
+// #246 (ChatGPT's idea and V/256 form; Fable's arm): the #195 idea for the native-exp2 kernels (plain mode). The '|1' column holds
+// 1/16, V is written as V/256 and the output scale is 16, so the rescale threshold rises from +4.5 to +8.5 above the running peak
+// with exactly today's worst-case room: O up to n x 2^8.5 / 256 x |V| (= n x 2^4.5 / 16), row sum n x 2^8.5 / 16 (= n x 2^4.5).
+// Half as many rescale steps (14.4 -> 6.8% of steps at 600 tokens, 8.4 -> 4.0% at 1,400). The exponentials stay native and the
+// rescale stays exp2f: no approximation, but the sums round at another scale and a V below 2^-6 is stored on a 2^-16 grid (error
+// <= 2^-17), so plain bytes change. (V/16 with ONES 1/16 and output scale 1 was tried first and dropped: 16x less room in O.)
+// Default ON: AF3_FL_246=0 turns it off.
+inline bool use246Plain() { static const bool on = !(getenv("AF3_FL_246") && !atoi(getenv("AF3_FL_246"))); return on; }
 struct PvHaccPlan {
   int mode = 0;        // 0=FP32 PV, 1=HACC+EF14, 2=HACC+EF16, 3=HACC+#192s/#195 (EF24)
   bool use4x3 = false; // true iff 4x3 runs (requires mode>=1)
   bool use195 = false; // true iff #195: (16P)[V/256 | 1/256], outScale=1.0, threshold=c+9.5 (vs c+5.5)
   int vScaleK = 0;     // 0=unscaled, >0 => V written as 2^-vScaleK (4 plain/EF14/EF16, 8 for #192s/#195 liftK=4)
   int liftK = 0;       // 0=unit P (ONES=1.0), 4=16P (ONES=1/16, or 1/256 under use195)
+  bool use246 = false; // true iff #246 (native exp2, mode 2): P[V/256 | 1/16], outScale=16, threshold=+8.5 (AF3_FL_246=1)
   float vScale() const { return mode >= 1 && vScaleK > 0 ? ldexpf(1.f, -vScaleK) : 1.f; }
   float outScale() const {
-    const int onesK = use195 ? (liftK + 4) : liftK;
+    const int onesK = use195 ? (liftK + 4) : (use246 ? 4 : liftK);
     return mode >= 1 && vScaleK > onesK ? ldexpf(1.f, vScaleK - onesK) : 1.f;
   }
 };
@@ -166,6 +175,8 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   pl.liftK = (pl.mode == 3) ? 4 : 0;
   pl.vScaleK = pvHaccVScaleK() + pl.liftK;
   pl.use195 = (pl.mode == 3) && use195Approx() && pl.vScaleK == 8;
+  pl.use246 = (pl.mode == 2) && !approxExpAllowed() && use246Plain() && pl.vScaleK == 4;
+  if (pl.use246) pl.vScaleK = 8;   // (V/256: the producers read the plan's vScale)
   return pl;
 }
 // Exact CTA item count for Hopper 4x2 / 4x3 pair attention at n > 1400 (0 if ineligible, e.g. AF3_LONG_4X2=0).
@@ -209,6 +220,7 @@ struct Params {
   bool noGate;               // (GATE_OUT: no gate tiles, O left ungated)
   bool qPre = false;         // (QH: the queries arrive scaled)
   bool use195 = false;       // (ChatGPT #195 + #230b i1: ONES=1/256, outSc=1.0, threshold=c+9.5)
+  bool use246 = false;       // (#246, the native-exp2 half-accumulator kernels: ONES=1/16, V/256, outSc=16, threshold=+8.5; after use195, whose offset stays C116's)
   // (ChatGPT #225c/e / Gemini #225d: byte-exact round-major tail balancing for mixed-size 4x3/4x4 items; tailP=INT_MAX disables)
   int tailP = 0x7fffffff;
   int tailE = 0, tailHA = 0, tailHB = 0, tailTotS = 0;
@@ -2472,7 +2484,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((PV_HACC && EXP_FMA == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -2686,7 +2698,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
               const float c0s = exp2f(of.x - nf.x), c1s = exp2f(of.y - nf.y);
               as.scale(c0s, c1s);
             }
-            constexpr float thOff = PV_HACC ? 4.5f : (shift6 ? 14.f : 8.f);
+            const float thOff = PV_HACC ? ((EXP_FMA == 0 && p.use246) ? 8.5f : 4.5f) : (shift6 ? 14.f : 8.f);   // (#246)
             ts = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
             ps = both;
           }
@@ -2828,7 +2840,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
           acc.scale(c0, c1);
         }
-        constexpr float thOff = PV_HACC ? 4.5f : (shift6 ? 14.f : 8.f);
+        const float thOff = PV_HACC ? ((EXP_FMA == 0 && p.use246) ? 8.5f : 4.5f) : (shift6 ? 14.f : 8.f);   // (#246)
         threshold = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
         peaks = both;
       }
@@ -2976,7 +2988,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((EXP_FMA == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -3173,7 +3185,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           const float2 of = __half22float2(peaks);
           acc.scale(exp2f(of.x - nf.x), exp2f(of.y - nf.y));
         }
-        threshold = __halves2half2(__float2half_rd(nf.x + 4.5f), __float2half_rd(nf.y + 4.5f));
+        const float th246 = (EXP_FMA == 0 && p.use246) ? 8.5f : 4.5f;   // (#246)
+        threshold = __halves2half2(__float2half_rd(nf.x + th246), __float2half_rd(nf.y + th246));
         peaks = both;
       }
       const __half2 p0 = __low2half2(peaks), p1 = __high2half2(peaks);
@@ -3338,7 +3351,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((EXP_FMA == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -3537,7 +3550,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           const float2 of = __half22float2(peaks);
           acc.scale(exp2f(of.x - nf.x), exp2f(of.y - nf.y));
         }
-        threshold = __halves2half2(__float2half_rd(nf.x + 4.5f), __float2half_rd(nf.y + 4.5f));
+        const float th246 = (EXP_FMA == 0 && p.use246) ? 8.5f : 4.5f;   // (#246)
+        threshold = __halves2half2(__float2half_rd(nf.x + th246), __float2half_rd(nf.y + th246));
         peaks = both;
       }
       const __half2 p0 = __low2half2(peaks), p1 = __high2half2(peaks);
@@ -3722,7 +3736,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((PV_HACC && EXP_FMA == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -3908,7 +3922,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
               const float c0s = exp2f(of.x - nf.x), c1s = exp2f(of.y - nf.y);
               as.scale(c0s, c1s);
             }
-            constexpr float thOff = PV_HACC ? 4.5f : (shift6 ? 14.f : 8.f);
+            const float thOff = PV_HACC ? ((EXP_FMA == 0 && p.use246) ? 8.5f : 4.5f) : (shift6 ? 14.f : 8.f);   // (#246)
             ts = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
             ps = both;
           }
@@ -4039,7 +4053,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
           const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
           acc.scale(c0, c1);
         }
-        constexpr float thOff = PV_HACC ? 4.5f : (shift6 ? 14.f : 8.f);
+        const float thOff = PV_HACC ? ((EXP_FMA == 0 && p.use246) ? 8.5f : 4.5f) : (shift6 ? 14.f : 8.f);   // (#246)
         threshold = __halves2half2(__float2half_rd(nf.x + thOff), __float2half_rd(nf.y + thOff));
         peaks = both;
       }
@@ -4187,7 +4201,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((EXP_FMA == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -4352,7 +4366,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
           const float2 of = __half22float2(peaks);
           acc.scale(exp2f(of.x - nf.x), exp2f(of.y - nf.y));
         }
-        threshold = __halves2half2(__float2half_rd(nf.x + 4.5f), __float2half_rd(nf.y + 4.5f));
+        const float th246 = (EXP_FMA == 0 && p.use246) ? 8.5f : 4.5f;   // (#246)
+        threshold = __halves2half2(__float2half_rd(nf.x + th246), __float2half_rd(nf.y + th246));
         peaks = both;
       }
       const __half2 p0 = __low2half2(peaks), p1 = __high2half2(peaks);
@@ -4518,7 +4533,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((EXP_FMA == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -4687,7 +4702,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           const float2 of = __half22float2(peaks);
           acc.scale(exp2f(of.x - nf.x), exp2f(of.y - nf.y));
         }
-        threshold = __halves2half2(__float2half_rd(nf.x + 4.5f), __float2half_rd(nf.y + 4.5f));
+        const float th246 = (EXP_FMA == 0 && p.use246) ? 8.5f : 4.5f;   // (#246)
+        threshold = __halves2half2(__float2half_rd(nf.x + th246), __float2half_rd(nf.y + th246));
         peaks = both;
       }
       const __half2 p0 = __low2half2(peaks), p1 = __high2half2(peaks);
@@ -5423,6 +5439,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             }
             p.outSc = pl16.outScale();
             p.use195 = pl16.use195;
+            p.use246 = pl16.use246;
             vsg.ok = true;
             // (claude, ChatGPT #154: 4 rows x 4 query tiles, quads then triples, NST=2 - auto for 961..1400 when qt1 % 4 != 1;
             // SXM 16b ABAB byte-exact: 1000 -38.4 ms (-0.67%), 1200 -56.1 ms (-0.66%), 1400 -3.3 ms (trunk -11.1 ms);
@@ -5551,6 +5568,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               }
               p.outSc = pl8.outScale();
               p.use195 = pl8.use195;
+              p.use246 = pl8.use246;
               vsg.ok = true;
               static const int fl4x4Env8 = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
               const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1)))) &&

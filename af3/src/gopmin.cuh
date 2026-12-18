@@ -232,6 +232,178 @@ inline void runPlainDual(const float* msa, const float* lnS0, const float* lnO0,
   CK(cudaGetLastError());
 }
 
+// Transposed f16 OPM front-end for Hopper opm16Fused90 (#261):
+// BT=4 adjacent tokens x RS=64 S-rows per CTA; fuses LayerNorm (+ optional DUAL lnAtt), wl/wr mma16816, mask,
+// and coalesced 128B transposed stores into conflict-free Lcg[4][nPad8*8][Sp] (row=(tok>>3)*64 + cl*8 + (tok&7))
+// and Rt[n*32][Sp], zero-padded past S up to Sp and past n up to nPad8.
+constexpr int TSTR16 = 64 + 8;  // 72 halfs = 144 B (avoids SMEM bank conflict)
+constexpr size_t SMEM16_TRANS =
+    (size_t)CM * (64 * 2 + 16)       // Bs: 9216 B
+  + (size_t)R * LDA                  // As: 9216 B
+  + (size_t)64 * TSTR16 * 2          // sT[64][72] half: 9216 B
+  + (size_t)64 * 4 * sizeof(float);  // sMask[64][4]: 1024 B (total = 28672 B)
+
+template <bool DUAL>
+__global__ void __launch_bounds__(128, 4)
+inK16TiledTrans(const float* __restrict__ msa,
+                const float* __restrict__ lnS0, const float* __restrict__ lnO0,
+                half* __restrict__ lnAtt, const float* __restrict__ lnS1, const float* __restrict__ lnO1,
+                const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
+                half* __restrict__ Lcg, half* __restrict__ Rt,
+                int S, int Sp, int n, int nPad8) {
+  constexpr int O = 32, NC = 64, LDB = NC * 2 + 16, BT = 4;
+  const int tok0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
+
+  extern __shared__ __align__(16) unsigned char sm[];
+  unsigned char* Bs = sm;
+  unsigned char* As = Bs + (size_t)CM * LDB;
+  half* sT = reinterpret_cast<half*>(As + (size_t)R * LDA);
+  float* sMask = reinterpret_cast<float*>(sT + (size_t)NC * TSTR16);
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  const int sa = warp * 16 + g, sb_row = sa + 8;
+  const int l16 = tid & 15, c0 = l16 * 4;
+  const int colBase = tid >> 3, seg = (tid & 7) * 8;
+
+#pragma unroll
+  for (int p = tid; p < CM * NC / 8; p += 128) {
+    const int k = p >> 3, q = p & 7;
+    cpAsync16(Bs + k * LDB + q * 16, (q < 4 ? wl : wr) + (size_t)k * O + (q & 3) * 8, true);
+  }
+  cpCommit();
+
+  const float s0_0 = __ldg(lnS0 + c0), s0_1 = __ldg(lnS0 + c0 + 1), s0_2 = __ldg(lnS0 + c0 + 2), s0_3 = __ldg(lnS0 + c0 + 3);
+  const float o0_0 = __ldg(lnO0 + c0), o0_1 = __ldg(lnO0 + c0 + 1), o0_2 = __ldg(lnO0 + c0 + 2), o0_3 = __ldg(lnO0 + c0 + 3);
+  float s1_0 = 0.f, s1_1 = 0.f, s1_2 = 0.f, s1_3 = 0.f, o1_0 = 0.f, o1_1 = 0.f, o1_2 = 0.f, o1_3 = 0.f;
+  if constexpr (DUAL) {
+    s1_0 = __ldg(lnS1 + c0); s1_1 = __ldg(lnS1 + c0 + 1); s1_2 = __ldg(lnS1 + c0 + 2); s1_3 = __ldg(lnS1 + c0 + 3);
+    o1_0 = __ldg(lnO1 + c0); o1_1 = __ldg(lnO1 + c0 + 1); o1_2 = __ldg(lnO1 + c0 + 2); o1_3 = __ldg(lnO1 + c0 + 3);
+  }
+
+  PDL_WAIT();
+  if (tok0 >= nPad8 || s0 >= Sp) { cpWait<0>(); PDL_TRIGGER(); return; }
+
+#pragma unroll
+  for (int r0 = 0; r0 < R; r0 += 32) {
+    const int r = r0 + (tid >> 2), t = tid & 3;
+    const int s = s0 + r, tok = tok0 + t;
+    sMask[r * BT + t] = (s < S && tok < n) ? __ldg(mask + (size_t)s * n + tok) : 0.f;
+  }
+  cpWait<0>();
+  __syncthreads();
+
+  const int ntok = min(BT, nPad8 - tok0);
+  float4 xpre[8];
+  auto prefetchX = [&](int t) {
+    const int tk = tok0 + t;
+    const bool tokOk = tk < n;
+    const int sbase = s0 + (tid >> 4);
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+      const int s = sbase + b * 8;
+      xpre[b] = (tokOk && s < S) ? __ldg(reinterpret_cast<const float4*>(msa + ((size_t)s * n + tk) * CM) + l16)
+                                 : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+  };
+  prefetchX(0);
+
+  for (int t = 0; t < ntok; ++t) {
+    const int tok = tok0 + t;
+    if (tok >= n) {
+      if (t + 1 == ntok) PDL_TRIGGER();
+      const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+      for (int col = colBase; col < O; col += 16) {
+        const int cg = col >> 3, cl = col & 7;
+        const int rowL = (tok >> 3) * 64 + cl * 8 + (tok & 7);
+        *reinterpret_cast<uint4*>(Lcg + ((size_t)cg * nPad8 * 8 + rowL) * Sp + s0 + seg) = z4;
+      }
+      continue;
+    }
+    float4 xv[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) xv[b] = xpre[b];
+    if (t + 1 < ntok) prefetchX(t + 1);
+
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+      const int lr = b * 8 + (tid >> 4), s = s0 + lr;
+      const bool ok = s < S;
+      const float4 v = xv[b];
+      float sm1 = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+      for (int off = 8; off; off >>= 1) sm1 += __shfl_xor_sync(~0u, sm1, off);
+      const float mean = sm1 * (1.f / (float)CM);
+      const float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+      float ss = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)));
+#pragma unroll
+      for (int off = 8; off; off >>= 1) ss += __shfl_xor_sync(~0u, ss, off);
+      const float inv = ok ? rsqrtf(ss * (1.f / (float)CM) + 1e-5f) : 0.f;
+      const float n0 = d0 * inv, n1 = d1 * inv, n2 = d2 * inv, n3 = d3 * inv;
+      union { half2 h2[2]; uint2 u2; } p0;
+      p0.h2[0] = ok ? __floats2half2_rn(fmaf(n0, s0_0, o0_0), fmaf(n1, s0_1, o0_1)) : __floats2half2_rn(0.f, 0.f);
+      p0.h2[1] = ok ? __floats2half2_rn(fmaf(n2, s0_2, o0_2), fmaf(n3, s0_3, o0_3)) : __floats2half2_rn(0.f, 0.f);
+      *reinterpret_cast<uint2*>(As + lr * LDA + c0 * 2) = p0.u2;
+      if constexpr (DUAL) {
+        if (ok) {
+          union { half2 h2[2]; uint2 u2; } p1;
+          p1.h2[0] = __floats2half2_rn(fmaf(n0, s1_0, o1_0), fmaf(n1, s1_1, o1_1));
+          p1.h2[1] = __floats2half2_rn(fmaf(n2, s1_2, o1_2), fmaf(n3, s1_3, o1_3));
+          *reinterpret_cast<uint2*>(lnAtt + ((size_t)s * n + tok) * CM + c0) = p1.u2;
+        }
+      }
+    }
+    __syncthreads();
+
+    float acc[8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      uint32_t a[4];
+      ldsm4(a, As + (warp * 16 + (lane & 15)) * LDA + ks * 32 + (lane >> 4) * 16);
+#pragma unroll
+      for (int nt = 0; nt < 8; nt += 2) {
+        uint32_t vb[4];
+        ldsm4t(vb, Bs + (ks * 16 + kl) * LDB + (nt * 8 + cl) * 2);
+        mma16816(acc[nt], a, vb[0], vb[1]); mma16816(acc[nt + 1], a, vb[2], vb[3]);
+      }
+    }
+
+    const float ma = sMask[sa * BT + t], mb = sMask[sb_row * BT + t];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int c = nt * 8 + tig * 2;
+      half* b0 = sT + (size_t)c * TSTR16;
+      b0[sa]              = __float2half_rn(acc[nt][0] * ma);
+      b0[TSTR16 + sa]     = __float2half_rn(acc[nt][1] * ma);
+      b0[sb_row]          = __float2half_rn(acc[nt][2] * mb);
+      b0[TSTR16 + sb_row] = __float2half_rn(acc[nt][3] * mb);
+    }
+    __syncthreads();
+    if (t + 1 == ntok) PDL_TRIGGER();
+#pragma unroll
+    for (int col = colBase; col < O; col += 16) {
+      const int cg = col >> 3, cl = col & 7;
+      const int rowL = (tok >> 3) * 64 + cl * 8 + (tok & 7);
+      *reinterpret_cast<uint4*>(Lcg + ((size_t)cg * nPad8 * 8 + rowL) * Sp + s0 + seg) =
+          *reinterpret_cast<const uint4*>(sT + col * TSTR16 + seg);
+      *reinterpret_cast<uint4*>(Rt + (size_t)(tok * O + col) * Sp + s0 + seg) =
+          *reinterpret_cast<const uint4*>(sT + (O + col) * TSTR16 + seg);
+    }
+    if (t + 1 < ntok) __syncthreads();
+  }
+}
+
+inline void runPlain16Trans(const float* msa, const float* lnS0, const float* lnO0,
+                            half* lnAtt, const float* lnS1, const float* lnO1,
+                            const half* wl, const half* wr, const float* mask,
+                            half* Lcg, half* Rt, int S, int Sp, int n, int nPad8) {
+  const dim3 grid((unsigned)((nPad8 + 3) / 4), (unsigned)(Sp / 64));
+  if (lnAtt) pdlLaunch(inK16TiledTrans<true>,  grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8);
+  else       pdlLaunch(inK16TiledTrans<false>, grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8);
+  CK(cudaGetLastError());
+}
+
 // Transposed FP8 e4m3 front-end for outerProductMean & groupedOuterProduct:
 // GROUP_K == 0: produces Lt8[n*O][Sp] and Rt8[n*O][Sp] directly.
 // GROUP_K > 0 (Chai-1 grouped OPM, O=64, GROUP_K=8): produces Lt8[G][n*GROUP_K][Sp] and Rt8[G][n*GROUP_K][Sp].

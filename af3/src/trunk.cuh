@@ -1583,12 +1583,23 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   }
   // (64 MSA channels to 32 + 32, f16: the LayerNorm, the stacked projection and the mask in one kernel - gopmin.cuh)
   bool fusedIn = false;
-  if constexpr (std::is_same_v<T, half>)
+  bool opm16Fused = false;
+  int Sp16 = 0, nPad8 = 0;
+  if constexpr (std::is_same_v<T, half>) {
+    static const bool opm16FuseOn = !(getenv("AF3_OPM16_FUSE") && !atoi(getenv("AF3_OPM16_FUSE")));
     fusedIn = !opm8 && !lnGiven && gopm::hasPlain(Cm, O) && !hasW(pre + ".leftProjectionBias");
+    if (fusedIn && opm16FuseOn && !sharded(t) && !hasW(pre + ".rightProjectionBias")
+        && opm16Fused90::canRun(t.p16, n, S, Cm, O, C)) {
+      Sp16 = ((S + 63) / 64) * 64;
+      nPad8 = ((n + 7) / 8) * 8;
+      const size_t lr16Bytes = (size_t)(nPad8 + n) * O * Sp16 * sizeof(half);
+      if (roomFor(lr16Bytes, {"opm.lr"})) opm16Fused = true;
+    }
+  }
   T* ln = (lnGiven || fusedIn || opm8) ? lnGiven : scratch<T>("opm.ln", brows * Cm);
   uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
-  T* lr = opm8 ? nullptr : scratch<T>("opm.lr", 2 * rows * O);
-  T* L = lr; T* R = lr ? lr + rows * O : nullptr;
+  T* lr = opm8 ? nullptr : scratch<T>("opm.lr", opm16Fused ? ((size_t)(nPad8 + n) * O * Sp16) : (2 * rows * O));
+  T* L = lr; T* R = lr ? (opm16Fused ? (lr + (size_t)nPad8 * O * Sp16) : (lr + rows * O)) : nullptr;
   if (opm8) {
     if constexpr (std::is_same_v<T, half>) {
       uint8_t* lr8 = scratch<uint8_t>("opm.lr8", (size_t)2 * n * O * Sp8);
@@ -1607,7 +1618,11 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                            {pre + ".rightProjection", Cm * O, false}});
       static const bool opm16FuseOn = !(getenv("AF3_OPM16_FUSE") && !atoi(getenv("AF3_OPM16_FUSE")));
-      if (opm16FuseOn) {
+      if (opm16Fused) {
+        gopm::runPlain16Trans(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
+                              lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,
+                              Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, L, R, S, Sp16, n, nPad8);
+      } else if (opm16FuseOn) {
         gopm::runPlainDual(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                            lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,
                            Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, L, R, rows);
@@ -1682,6 +1697,14 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     }
   }
   // in blocks of query rows i: P[(i,c),(j,e)] = sum_s L[s,i,c] R[s,j,e]
+  if constexpr (std::is_same_v<T, half>) {
+    if (opm16Fused) {
+      const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+      const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
+      opm16Fused90::run(L, R, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, nPad8, Sp16, down, up, after);
+      return;
+    }
+  }
   size_t per = (size_t)n * O * O;
   bool fusedOut90 = false;
   if constexpr (std::is_same_v<T, half>) fusedOut90 = !sharded(t) && opmOut90::canRun(t.p16, n, O, C);
