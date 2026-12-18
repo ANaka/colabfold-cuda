@@ -2551,7 +2551,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       static const bool on = fp8TriHopper() && !(getenv("AF3_NR8") && !atoi(getenv("AF3_NR8"))) && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")))
                              && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8"))) && !(getenv("AF3_UPSW90") && !atoi(getenv("AF3_UPSW90")));
       static const bool o8on = fp8TriHopper() && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
-      static const bool hybOn = fp8TriHopper() && !(getenv("AF3_QKV_HYB") && !atoi(getenv("AF3_QKV_HYB")));
+      static const int hybMode = getenv("AF3_QKV_HYB") ? atoi(getenv("AF3_QKV_HYB")) : 1;
       static const bool hybChai = !(getenv("AF3_QKV_HYB_CHAI") && !atoi(getenv("AF3_QKV_HYB_CHAI")));
       static const int q8m = (fp8TriHopper() && getenv("AF3_DT_QKV8")) ? atoi(getenv("AF3_DT_QKV8")) : 0;
       const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
@@ -2563,7 +2563,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
       qkv8 = (q8m == 1) && !tok && !shardedQ && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
-      qkvHyb = !qkv8 && hybOn && !tok && !shardedQ && C == 768 && Wd == 768 && krows >= 192 && grows >= 192
+      // At krows > 1500 (L >= 400 x 5 samples), full FP16 persistent QKV beats the FP8 hybrid path
+      // (avoiding dual-quant AdaLN + Q/KV split overhead) while delivering full FP16 precision.
+      const bool hybSz = (hybMode >= 2) || (hybMode == 1 && krows <= 1500);
+      qkvHyb = !qkv8 && fp8TriHopper() && hybSz && !tok && !shardedQ && C == 768 && Wd == 768 && krows >= 192 && grows >= 192
                && (ldr % 4) == 0 && (ldn % 4) == 0 && (!qkvOnly || hybChai);
       if (qkv8 || qkvHyb) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
       if (qkvHyb) { xSc = scratch<float>("dt.x8sc", prows + 16); zeroOnce(xSc, (prows + 16) * sizeof(float)); }
