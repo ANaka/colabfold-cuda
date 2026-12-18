@@ -1585,6 +1585,15 @@ static int foldMain(int argc, char** argv) {
     pvOverflow = fl90::pvOverflowed();
     if (pvOverflow) {
       if (pvRedo) { fprintf(stderr, "half-precision accumulators overflowed in a group's second run\n"); lfExit(1); }
+      unsigned tMask = 0u; int tMax = 0;
+      CK(cudaMemcpyFromSymbol(&tMask, tk90::TOK_S192_OVF_MASK, sizeof(tMask)));
+      CK(cudaMemcpyFromSymbol(&tMax, tk90::TOK_S192_OVF_MAX, sizeof(tMax)));
+      if (tMask) {
+        fprintf(stderr, "  diag: tok_s192_ovf_mask=0x%x max_abs_s=%d\n", tMask, tMax);
+        unsigned z0 = 0u; int z1 = 0;
+        CK(cudaMemcpyToSymbol(tk90::TOK_S192_OVF_MASK, &z0, sizeof(z0)));
+        CK(cudaMemcpyToSymbol(tk90::TOK_S192_OVF_MAX, &z1, sizeof(z1)));
+      }
       fprintf(stderr, "warning: seed %llu: half-precision accumulators overflowed; running this seed%s again with "
               "FP32 accumulators and native math\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
       fl90::PV_HACC_OFF = true; ++pvRedone;

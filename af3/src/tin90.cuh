@@ -1608,8 +1608,8 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     // rows past L are not run - at 261 tokens 1,360 tiles are 1,305, six waves of two a block over the SMs are five.
     // AF3_TIN_ROWS=0 runs them as before)
     if (skipRows && L < Lp) {
-      static std::set<std::tuple<const void*, const void*, int, int>> zeroed;
-      static const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+      static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;   // (per thread, as run16's: AF2 --multi workers)
+      static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
       (void)hookZ;
       if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
         CK(cudaMemsetAsync(a, 0, plane * C, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C, STREAM));

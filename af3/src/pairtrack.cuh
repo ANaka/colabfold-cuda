@@ -304,6 +304,10 @@ inline std::string qkvgWeight(const std::string& pre, int C, int Wd, bool transp
   return concatColumns(pre + ".qkvg~", C, {{pre + ".qProjection", Wd, transposedQkg}, {pre + ".kProjection", Wd, transposedQkg},
                                           {pre + ".vProjection", Wd, false}, {pre + ".gatingQuery", Wd, transposedQkg}});
 }
+inline std::string qkvgWeightV256(const std::string& pre, int C, int Wd, bool transposedQkg) {
+  return concatColumns(pre + ".qkvg~v256", C, {{pre + ".qProjection", Wd, transposedQkg}, {pre + ".kProjection", Wd, transposedQkg},
+                                               {pre + ".vProjection", Wd, false, 1.f / 256.f}, {pre + ".gatingQuery", Wd, transposedQkg}});
+}
 
 // ---------------------------------------------------------------- triangle multiplication
 // a, b from [rows][4C] = [projection | gate], the INTERLEAVED split (channel ch's halves

@@ -2476,7 +2476,7 @@ inline size_t lenW(const std::string& k) {
 }
 // A weight concatenated along its output columns (concatColumns): each part (C, width) row-major
 // (in, out), or stored (width, C) if `transposed`; a part with no name is zero columns.
-struct Part { std::string name; int width; bool transposed; };
+struct Part { std::string name; int width; bool transposed; float scale = 1.f; };
 // ...and how each was built, so its f32 copy can be given back once its f16 one exists (Wh) and built
 // again, exactly, by a later W() - the fast path reads only the f16 one
 inline LF_TLS std::map<std::string, std::pair<int, std::vector<Part>>> CONCAT;
@@ -2516,6 +2516,7 @@ template <class T>
 struct ConcatSpec {
   const T* src[4];
   int off[4], width[4], tr[4];
+  float sc[4];
   int np, C, total;
 };
 __global__ void __launch_bounds__(256, 8)
@@ -2608,7 +2609,7 @@ concatIntoK(ConcatSpec<T> s, T* __restrict__ dst) {
   int fastOff = 0;
 #pragma unroll
   for (int idx = 0; idx < 4; ++idx) {
-    if (idx < s.np && s.tr[idx] && s.src[idx] && o0 >= s.off[idx] && o0 + 32 <= s.off[idx] + s.width[idx]) {
+    if (idx < s.np && s.tr[idx] && s.sc[idx] == 1.f && s.src[idx] && o0 >= s.off[idx] && o0 + 32 <= s.off[idx] + s.width[idx]) {
       fastSp = s.src[idx]; fastOff = s.off[idx];
     }
   }
@@ -2632,10 +2633,11 @@ concatIntoK(ConcatSpec<T> s, T* __restrict__ dst) {
   if (o >= s.total) return;
   const T* sp = s.src[0];
   int off = s.off[0], wid = s.width[0], tr = s.tr[0];
+  float sc = s.sc[0];
 #pragma unroll
   for (int k = 1; k < 4; ++k) {
     if (k < s.np && o >= s.off[k]) {
-      sp = s.src[k]; off = s.off[k]; wid = s.width[k]; tr = s.tr[k];
+      sp = s.src[k]; off = s.off[k]; wid = s.width[k]; tr = s.tr[k]; sc = s.sc[k];
     }
   }
   int w = o - off;
@@ -2644,7 +2646,13 @@ concatIntoK(ConcatSpec<T> s, T* __restrict__ dst) {
     int c = c0 + ty + m * 8;
     if (c < s.C) {
       T val = T{};
-      if (sp) val = tr ? sp[(size_t)w * s.C + c] : sp[(size_t)c * wid + w];
+      if (sp) {
+        val = tr ? sp[(size_t)w * s.C + c] : sp[(size_t)c * wid + w];
+        if (sc != 1.f) {
+          if constexpr (std::is_same_v<T, half>) val = __float2half(__half2float(val) * sc);
+          else val = val * sc;
+        }
+      }
       dst[(size_t)c * s.total + o] = val;
     }
   }
@@ -2672,7 +2680,7 @@ inline void buildConcat(const std::string& key) {
     int off = 0;
     for (size_t i = 0; i < parts.size(); ++i) {
       const auto& p = parts[i];
-      spec.off[i] = off; spec.width[i] = p.width; spec.tr[i] = p.transposed ? 1 : 0;
+      spec.off[i] = off; spec.width[i] = p.width; spec.tr[i] = p.transposed ? 1 : 0; spec.sc[i] = p.scale;
       if (p.name.empty()) {
         spec.src[i] = nullptr;
       } else {
@@ -2698,6 +2706,7 @@ inline void buildConcat(const std::string& key) {
   }
   size_t off = 0;
   for (auto& p : parts) {
+    if (p.scale != 1.f) { fprintf(stderr, "buildConcat(%s): >4 parts with scale != 1 unsupported\n", key.c_str()); lfExit(1); }
     if (p.name.empty()) {
       CK(cudaMemset2DAsync(d + off, total * 4, 0, p.width * 4, C, STREAM));
     } else {
@@ -2729,11 +2738,12 @@ inline half* buildConcatHalf(const std::string& key) {
     ConcatSpec<half> spec{};
     spec.np = (int)parts.size(); spec.C = C; spec.total = (int)total;
     int off = 0;
-    bool anyTr = false, allVec8 = true, allVec64 = (C & 1) == 0;
+    bool anyTr = false, anyScale = false, allVec8 = true, allVec64 = (C & 1) == 0;
     for (size_t i = 0; i < parts.size(); ++i) {
       const auto& p = parts[i];
-      spec.off[i] = off; spec.width[i] = p.width; spec.tr[i] = p.transposed ? 1 : 0;
+      spec.off[i] = off; spec.width[i] = p.width; spec.tr[i] = p.transposed ? 1 : 0; spec.sc[i] = p.scale;
       if (p.transposed) anyTr = true;
+      if (p.scale != 1.f) anyScale = true;
       if (p.width & 7) allVec8 = false;
       if ((p.width & 63) || p.name.empty()) allVec64 = false;
       if (p.name.empty()) {
@@ -2746,12 +2756,12 @@ inline half* buildConcatHalf(const std::string& key) {
       }
       off += p.width;
     }
-    if (!anyTr && parts.size() == 2 && total == 16 && spec.src[0] && !spec.src[1]) {
+    if (!anyTr && !anyScale && parts.size() == 2 && total == 16 && spec.src[0] && !spec.src[1]) {
       concatPad16HK<<<blocks((size_t)C * 16), 256, 0, STREAM>>>(spec.src[0], d, C, spec.width[0]);
-    } else if (!anyTr && allVec8) {
+    } else if (!anyTr && !anyScale && allVec8) {
       int t8 = (int)(total >> 3), shift = (t8 & (t8 - 1)) == 0 ? __builtin_ctz(t8) : -1;
       concatRowsH8K<<<blocks((size_t)C * t8), 256, 0, STREAM>>>(spec, d, shift);
-    } else if (allVec64) {
+    } else if (!anyScale && allVec64) {
       concatIntoK<half, true><<<dim3((unsigned)(total / 64), (unsigned)((C + 63) / 64)), dim3(32, 8), 0, STREAM>>>(spec, d);
     } else {
       concatIntoK<half, false><<<dim3((unsigned)((total + 31) / 32), (unsigned)((C + 31) / 32)), dim3(32, 8), 0, STREAM>>>(spec, d);
@@ -2770,6 +2780,7 @@ inline half* buildConcatHalf(const std::string& key) {
   }
   size_t off = 0;
   for (auto& p : parts) {
+    if (p.scale != 1.f) { fprintf(stderr, "buildConcat(%s): >4 parts with scale != 1 unsupported\n", key.c_str()); lfExit(1); }
     if (p.name.empty()) {
       CK(cudaMemset2DAsync(d + off, total * 2, 0, p.width * 2, C, STREAM));
     } else {
