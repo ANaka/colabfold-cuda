@@ -40,7 +40,7 @@ struct BalSched {
 };
 
 struct SplitTail {
-  int on = 0, K = 0, qHeavy = 0, X = 0, S = 0, unsplitQ = 0, qtp = 0, groups = 0;
+  int on = 0, K = 0, qHeavy = 0, X = 0, S = 0, unsplitQ = 0, qtp = 0, groups = 0, kvFirst = 1;
 };
 
 static SplitTail computeSplitTail(int n, int rows, int heads, int G) {
@@ -509,27 +509,33 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       int q0, row0, h; bool isTrip;
       const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isTrip); ++k) {
+        const uint32_t stgBytes = isTrip ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
+        auto issueKV = [&](int t) {
+          const int s = (int)(u & 1u);
+          if (u >= NST) barWait(empty + s, ((u >> 1) - 1u) & 1u);
+          const uint32_t stgAddr = su(smem) + (uint32_t)s * STG;
+          barExpect(full + s, stgBytes);
+          tma3(stgAddr,              &p.mb, full + s, t * BK, q0,          h);
+          tma3(stgAddr + BIAS_B,     &p.mb, full + s, t * BK, q0 + BQ,     h);
+          tma3(stgAddr + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
+          if (!isTrip) tma3(stgAddr + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
+          asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                       "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
+                       :: "r"(stgAddr + 4 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
+                          "r"(h * D), "r"(t * BK), "r"(1), "r"(row0) : "memory");
+          ++u;
+        };
+        const int tStart = (k > 0 && st.kvFirst) ? 1 : 0;
+        for (int t = 0; t < tStart; ++t) issueKV(t);
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         barExpect(qFull, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
         tma3(qDst,              &p.mq8, qFull, h * D, q0,          row0);
         tma3(qDst + Q_TILE,     &p.mq8, qFull, h * D, q0 + BQ,     row0);
         tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
         if (!isTrip) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
-        const uint32_t stgBytes = isTrip ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
 #pragma unroll 1
-        for (int t = 0; t < tiles; ++t, ++u) {
-          const int s = (int)(u & 1u);
-          if (u >= NST) barWait(empty + s, ((u >> 1) - 1u) & 1u);
-          const uint32_t st = su(smem) + (uint32_t)s * STG;
-          barExpect(full + s, stgBytes);
-          tma3(st,              &p.mb, full + s, t * BK, q0,          h);
-          tma3(st + BIAS_B,     &p.mb, full + s, t * BK, q0 + BQ,     h);
-          tma3(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
-          if (!isTrip) tma3(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
-          asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
-                       "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
-                       :: "r"(st + 4 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
-                          "r"(h * D), "r"(t * BK), "r"(1), "r"(row0) : "memory");
+        for (int t = tStart; t < tiles; ++t) {
+          issueKV(t);
         }
       }
     }
@@ -975,9 +981,11 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   constexpr size_t SMEM = 198704;
   static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
   static const bool flSplit16 = !(getenv("AF3_FL_SPLIT16") && !atoi(getenv("AF3_FL_SPLIT16")));
+  static const int fl16KvFirst = getenv("AF3_FL16_KVFIRST") ? atoi(getenv("AF3_FL16_KVFIRST")) : 1;
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   const int grid = std::min(p.items, sms);
   SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
+  st.kvFirst = fl16KvFirst;
   auto go = [&](auto rhTag, auto apTag, auto spTag) {
     auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value>;
     static thread_local bool ready = false;
