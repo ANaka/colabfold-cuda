@@ -3465,6 +3465,7 @@ inline bool lnhTinWanted(int C, const float* extraBias, const std::string& B) {
          !M.flag("trunk.dialect.parallelPairformer") && !isDeadSingleAttention(B);
 }
 inline void singleTrackJoin() {
+  tin90::lnhFlushDeferred();
   if (ST_PENDING) CK(cudaStreamWaitEvent(STREAM, stEvent(1), 0));
   ST_PENDING = false;
 }

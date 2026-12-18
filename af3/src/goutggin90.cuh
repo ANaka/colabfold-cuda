@@ -32,6 +32,17 @@ struct LayGG {
   static_assert(SMEM <= 232448, "goutgGin90K shared memory");
 };
 
+struct LayGG136 {
+  static constexpr int RW = 2, NTHR = RW * 128, HTILE = 16384;
+  static constexpr int WOUT_O = 0, WG_O = 32768, WQ_O = 65536, WV_O = 98304;
+  static constexpr int WK_O = 131072, WK_SL = 17408;          // 136 * 128 B = 17,408 B per K-slice (17 * 1024 B aligned)
+  static constexpr int P_O = WK_O + 2 * WK_SL;                // 165,888: 2 * 16 KB (162 * 1024 B aligned)
+  static constexpr int XY_O = P_O + RW * HTILE;               // 198,656: 2 * 16 KB (194 * 1024 B aligned)
+  static constexpr int BAR_O = XY_O + RW * HTILE;             // 231,424: wBar + pFull[2] + xFull[2] + sTile[4]
+  static constexpr int SMEM = BAR_O + 64;                     // 231,488 <= 232,448
+  static_assert(SMEM <= 232448, "goutgGin90K K136 shared memory");
+};
+
 struct ParamsGG {
   CUtensorMap mx;       // gathered f16 [pairs][C]: dims {C, pairs, 1}, box {64, 64, 1}, 128B swizzle
   CUtensorMap mp;       // pair bf16 [n][n][C]: dims {C, n, n}, box {64, 64, 1}, 128B swizzle
@@ -80,29 +91,79 @@ TR90_DEVI void chainRS128H(uint32_t (&acc)[32], const uint32_t (&af)[8][4], uint
   tr90::mmaRSH<16384>(acc, af[4], lo, hi);      tr90::mmaRSH<16384 + 32>(acc, af[5], lo, hi);
   tr90::mmaRSH<16384 + 64>(acc, af[6], lo, hi); tr90::mmaRSH<16384 + 96>(acc, af[7], lo, hi);
 }
+template <int OFF, int SD>
+TR90_DEVI void mmaRS136(float (&d)[68], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %72, %74;\nmov.b64 ds, {l, %73};\n"
+      "wgmma.mma_async.sync.aligned.m64n136k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,%64,%65,%66,%67}, {%68,%69,%70,%71}, ds, 0, 1, 1, 0;\n}\n"
+      : "=f"(d[0]),"=f"(d[1]),"=f"(d[2]),"=f"(d[3]),"=f"(d[4]),"=f"(d[5]),"=f"(d[6]),"=f"(d[7]),"=f"(d[8]),"=f"(d[9]),"=f"(d[10]),"=f"(d[11]),"=f"(d[12]),"=f"(d[13]),"=f"(d[14]),"=f"(d[15]),"=f"(d[16]),"=f"(d[17]),"=f"(d[18]),"=f"(d[19]),"=f"(d[20]),"=f"(d[21]),"=f"(d[22]),"=f"(d[23]),"=f"(d[24]),"=f"(d[25]),"=f"(d[26]),"=f"(d[27]),"=f"(d[28]),"=f"(d[29]),"=f"(d[30]),"=f"(d[31]),"=f"(d[32]),"=f"(d[33]),"=f"(d[34]),"=f"(d[35]),"=f"(d[36]),"=f"(d[37]),"=f"(d[38]),"=f"(d[39]),"=f"(d[40]),"=f"(d[41]),"=f"(d[42]),"=f"(d[43]),"=f"(d[44]),"=f"(d[45]),"=f"(d[46]),"=f"(d[47]),"=f"(d[48]),"=f"(d[49]),"=f"(d[50]),"=f"(d[51]),"=f"(d[52]),"=f"(d[53]),"=f"(d[54]),"=f"(d[55]),"=f"(d[56]),"=f"(d[57]),"=f"(d[58]),"=f"(d[59]),"=f"(d[60]),"=f"(d[61]),"=f"(d[62]),"=f"(d[63]),"=f"(d[64]),"=f"(d[65]),"=f"(d[66]),"=f"(d[67])
+      : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(lo),"r"(hi),"n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %72, %74;\nmov.b64 ds, {l, %73};\n"
+      "wgmma.mma_async.sync.aligned.m64n136k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,%64,%65,%66,%67}, {%68,%69,%70,%71}, ds, 1, 1, 1, 0;\n}\n"
+      : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),"+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),"+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),"+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),"+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),"+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),"+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),"+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),"+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67])
+      : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(lo),"r"(hi),"n"(OFF >> 4));
+  }
+}
+template <int OFF, int SD>
+TR90_DEVI void mmaRS136H(uint32_t (&d)[34], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %38, %40;\nmov.b64 ds, {l, %39};\n"
+      "wgmma.mma_async.sync.aligned.m64n136k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33}, {%34,%35,%36,%37}, ds, 0, 1, 1, 0;\n}\n"
+      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),"=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]),"=r"(d[32]),"=r"(d[33])
+      : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(lo),"r"(hi),"n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %38, %40;\nmov.b64 ds, {l, %39};\n"
+      "wgmma.mma_async.sync.aligned.m64n136k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33}, {%34,%35,%36,%37}, ds, 1, 1, 1, 0;\n}\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),"+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),"+r"(d[32]),"+r"(d[33])
+      : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(lo),"r"(hi),"n"(OFF >> 4));
+  }
+}
+TR90_DEVI void chainRS136(float (&acc)[68], const uint32_t (&af)[8][4], uint64_t dw) {
+  const uint32_t lo = (uint32_t)dw, hi = (uint32_t)(dw >> 32);
+  mmaRS136<0, 0>(acc, af[0], lo, hi);                    mmaRS136<32, 1>(acc, af[1], lo, hi);
+  mmaRS136<64, 1>(acc, af[2], lo, hi);                   mmaRS136<96, 1>(acc, af[3], lo, hi);
+  mmaRS136<LayGG136::WK_SL, 1>(acc, af[4], lo, hi);      mmaRS136<LayGG136::WK_SL + 32, 1>(acc, af[5], lo, hi);
+  mmaRS136<LayGG136::WK_SL + 64, 1>(acc, af[6], lo, hi); mmaRS136<LayGG136::WK_SL + 96, 1>(acc, af[7], lo, hi);
+}
+TR90_DEVI void chainRS136H(uint32_t (&acc)[34], const uint32_t (&af)[8][4], uint64_t dw) {
+  const uint32_t lo = (uint32_t)dw, hi = (uint32_t)(dw >> 32);
+  mmaRS136H<0, 0>(acc, af[0], lo, hi);                    mmaRS136H<32, 1>(acc, af[1], lo, hi);
+  mmaRS136H<64, 1>(acc, af[2], lo, hi);                   mmaRS136H<96, 1>(acc, af[3], lo, hi);
+  mmaRS136H<LayGG136::WK_SL, 1>(acc, af[4], lo, hi);      mmaRS136H<LayGG136::WK_SL + 32, 1>(acc, af[5], lo, hi);
+  mmaRS136H<LayGG136::WK_SL + 64, 1>(acc, af[6], lo, hi); mmaRS136H<LayGG136::WK_SL + 96, 1>(acc, af[7], lo, hi);
+}
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false>
+template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false>
 __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
+  static_assert(!K136 || FOLD, "goutgGin90K K136 requires FOLD");
   using namespace tr90;
   using L = LayGG;
   constexpr bool EDGE = std::is_same_v<PT, ParamsGGE>;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sWout = smem + L::WOUT_O;
   uint8_t* sWg   = smem + L::WG_O;
-  uint8_t* sWqkv = smem + L::WQKV_O;
-  uint8_t* sPAll = smem + L::P_O;
-  uint8_t* sXYAll = smem + L::XY_O;
+  uint8_t* sWq   = smem + (K136 ? LayGG136::WQ_O : L::WQKV_O);
+  uint8_t* sWk   = smem + (K136 ? LayGG136::WK_O : (L::WQKV_O + 32768));
+  uint8_t* sWv   = smem + (K136 ? LayGG136::WV_O : (L::WQKV_O + 65536));
+  uint8_t* sPAll = smem + (K136 ? LayGG136::P_O  : L::P_O);
+  uint8_t* sXYAll = smem + (K136 ? LayGG136::XY_O : L::XY_O);
   half*    sWb   = reinterpret_cast<half*>(smem + L::WB_O);
   float*   sGmG  = reinterpret_cast<float*>(smem + L::AF_O);
   float*   sBtG  = sGmG + 128;
   float*   sGmQ  = sBtG + 128;
-  uint64_t* bars = reinterpret_cast<uint64_t*>(smem + L::BAR_O);
+  constexpr int BAR_OFF = K136 ? LayGG136::BAR_O : L::BAR_O;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(smem + BAR_OFF);
   uint64_t* wBar = bars;
   uint64_t* pFull = bars + 1;
   uint64_t* xFull = bars + 1 + L::RW;
-  int* sTile = reinterpret_cast<int*>(smem + L::BAR_O + 40);
+  int* sTile = reinterpret_cast<int*>(smem + BAR_OFF + 40);
 
   const int tid = threadIdx.x, cw = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   const bool issuer = (wiw == 0 && lane == 0);
@@ -114,23 +175,39 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     barExpect(wBar, 5 * 32768);
     tma3(su(sWout), &p.mw, wBar, 0, 0);         tma3(su(sWout) + 16384, &p.mw, wBar, 64, 0);
     tma3(su(sWg),   &p.mwg, wBar, 0, FOLD ? 0 : 384); tma3(su(sWg) + 16384, &p.mwg, wBar, 64, FOLD ? 0 : 384);
-#pragma unroll
-    for (int b = 0; b < 3; ++b) {
-      tma3(su(sWqkv) + b * 32768,         &p.mwqkv, wBar,  0, 128 * b);
-      tma3(su(sWqkv) + b * 32768 + 16384, &p.mwqkv, wBar, 64, 128 * b);
+    if constexpr (K136) {
+      tma3(su(sWq), &p.mwqkv, wBar, 0, 0);   tma3(su(sWq) + 16384, &p.mwqkv, wBar, 64, 0);
+      tma3(su(sWv), &p.mwqkv, wBar, 0, 256); tma3(su(sWv) + 16384, &p.mwqkv, wBar, 64, 256);
+      tma3(su(sWk), &p.mwqkv, wBar, 0, 128); tma3(su(sWk) + LayGG136::WK_SL, &p.mwqkv, wBar, 64, 128);
+    } else {
+      tma3(su(sWq), &p.mwqkv, wBar, 0, 0);   tma3(su(sWq) + 16384, &p.mwqkv, wBar, 64, 0);
+      tma3(su(sWk), &p.mwqkv, wBar, 0, 128); tma3(su(sWk) + 16384, &p.mwqkv, wBar, 64, 128);
+      tma3(su(sWv), &p.mwqkv, wBar, 0, 256); tma3(su(sWv) + 16384, &p.mwqkv, wBar, 64, 256);
     }
   }
   if (tid < 64) {
-#if !defined(AF3_GG_FAST) || AF3_GG_FAST
-    if constexpr (SM) {
-      const uint32_t* src = reinterpret_cast<const uint32_t*>(p.wbKm) + tid;
-      reinterpret_cast<uint4*>(sWb)[tid] = make_uint4(src[0], src[64], src[128], src[192]);
+    if constexpr (K136) {
+      const int h = tid >> 4, chunk = tid & 15, sl = chunk >> 3, c16 = chunk & 7;
+      const uint4 v = __ldg(reinterpret_cast<const uint4*>(p.wbKm) + h * 16 + chunk);
+      uint8_t* dst = sWk + sl * LayGG136::WK_SL + 16384;
+      const uint32_t r0 = (uint32_t)(2 * h), r1 = r0 + 1u;
+      *reinterpret_cast<uint4*>(dst + swz(r0, (uint32_t)(c16 * 16))) = v;
+      *reinterpret_cast<uint4*>(dst + swz(r1, (uint32_t)(c16 * 16))) = v;
     } else {
-      reinterpret_cast<uint4*>(sWb)[tid] = __ldg(reinterpret_cast<const uint4*>(p.wbKm) + tid);
-    }
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+      if constexpr (SM) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(p.wbKm) + tid;
+        reinterpret_cast<uint4*>(sWb)[tid] = make_uint4(src[0], src[64], src[128], src[192]);
+      } else {
+        reinterpret_cast<uint4*>(sWb)[tid] = __ldg(reinterpret_cast<const uint4*>(p.wbKm) + tid);
+      }
 #else
-    reinterpret_cast<uint4*>(sWb)[tid] = __ldg(reinterpret_cast<const uint4*>(p.wbKm) + tid);
+      reinterpret_cast<uint4*>(sWb)[tid] = __ldg(reinterpret_cast<const uint4*>(p.wbKm) + tid);
 #endif
+    }
+  }
+  if constexpr (K136) {
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   }
   if constexpr (SM && !FOLD) {
     if (tid < 128) {
@@ -211,7 +288,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
   barWait(wBar, 0);
 
   const uint64_t dwOut = desc(su(sWout)), dwG = desc(su(sWg));
-  const uint64_t dwQ = desc(su(sWqkv)), dwK = desc(su(sWqkv) + 32768u), dwV = desc(su(sWqkv) + 65536u);
+  const uint64_t dwQ = desc(su(sWq)), dwK = desc(su(sWk)), dwV = desc(su(sWv));
   const uint32_t rl = 16 * wiw + g;
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
 
@@ -545,20 +622,22 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #endif
 
     // ---- Phase 2b: col Q, K, V WGMMAs (2 in flight), 3D TMA transposed scatter into col qkvgOut
-    float accB[HACC ? 1 : 64];
-    uint32_t accBH[HACC ? 32 : 1];
+    float accB[HACC ? 1 : (K136 ? 68 : 64)];
+    uint32_t accBH[HACC ? (K136 ? 34 : 32) : 1];
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     wgFence();
     if constexpr (HACC) {
       chainRS128H(accAH, af, dwQ); wgCommit();
-      chainRS128H(accBH, af, dwK); wgCommit();
+      if constexpr (K136) { chainRS136H(accBH, af, dwK); } else { chainRS128H(accBH, af, dwK); }
+      wgCommit();
     } else {
       chainRS128(accA, af, dwQ); wgCommit();
-      chainRS128(accB, af, dwK); wgCommit();
+      if constexpr (K136) { chainRS136(accB, af, dwK); } else { chainRS128(accB, af, dwK); }
+      wgCommit();
     }
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
-    {
+    if constexpr (!K136) {
       // Overlap full 4-head bias dot (128 fma.rn.f16x2 + 16 LDS.128) + shuffle + global scatter behind Q + K WGMMAs!
       // Reading af read-only while Q/K WGMMAs are in flight is legal in Hopper PTX and frees 8 regs across Q/K launch.
       uint32_t bA2[4] = {}, bB2[4] = {};
@@ -784,6 +863,36 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     wgCommit();
 
     wgWait1();
+    if constexpr (K136) {
+      float myA, myB;
+      if constexpr (HACC) {
+        fenceU(accBH);
+        myA = __low2float(*reinterpret_cast<const __half2*>(&accBH[32]));
+        myB = __low2float(*reinterpret_cast<const __half2*>(&accBH[33]));
+      } else {
+        fenceF(accB);
+        myA = accB[64];
+        myB = accB[66];
+      }
+      int rowA = ar, bbA = b0 + (int)rl;
+      if constexpr (EDGE) {
+        if (isEdge) {
+          rowA = ar + (p.er == 4 ? wiw : (wiw >> 1));
+          bbA  = b0 + (p.er == 4 ? 0 : ((wiw & 1) * 16)) + g;
+        }
+      }
+      const int bbB = bbA + 8;
+      if (rowA < p.n) {
+        if (bbA < p.n) {
+          const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
+          p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * myA);
+        }
+        if (bbB < p.n) {
+          const size_t ii = p.swap ? (size_t)bbB : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbB;
+          p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * myB);
+        }
+      }
+    }
     if constexpr (HACC) { epiStore(1, accBH, !(K8 && Q8), false); }
     else                { epiStore(1, accB,  !(K8 && Q8), false); }
 
@@ -803,7 +912,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #endif
 }
 #else
-void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc,
+void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
                       const ParamsGG* pg, const ParamsGGE* pge, unsigned grid, cudaStream_t stream, bool usePdl);
 #endif
 
@@ -919,7 +1028,9 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       p.dynCtr = ctrRing + (ctrIdx++ & 63u);
     }
 #if defined(LF_AF3_MAIN_TU)
-    tu_launchGoutGin(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, nullptr, &p, grid, STREAM, pdlOn() && ((trunkPdlMask() & 16) != 0));
+    static const int ggK136Env = getenv("AF3_GG_K136") ? atoi(getenv("AF3_GG_K136")) : -1;
+    const bool ggK136 = lfmath::allowApprox() && ggFold && (ggK136Env >= 0 ? (ggK136Env != 0) : (k8 || !ggHacc));
+    tu_launchGoutGin(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, nullptr, &p, grid, STREAM, pdlOn() && ((trunkPdlMask() & 16) != 0));
 #else
     if (k8 && q8) {
       if (useDyn && ggHacc) {
@@ -990,7 +1101,9 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #if defined(LF_AF3_MAIN_TU)
   static const int ggHaccEnv2 = getenv("AF3_GG_HACC") ? atoi(getenv("AF3_GG_HACC")) : 1;
   const bool ggHacc2 = (ggHaccEnv2 >= 2) || (ggHaccEnv2 == 1 && n >= 256);
-  tu_launchGoutGin(false, k8, q8, ggSm, ggFold, false, ggHacc2, &p, nullptr, grid, STREAM, pdlOn() && ((trunkPdlMask() & 16) != 0));
+  static const int ggK136Env2 = getenv("AF3_GG_K136") ? atoi(getenv("AF3_GG_K136")) : -1;
+  const bool ggK136_2 = lfmath::allowApprox() && ggFold && (ggK136Env2 >= 0 ? (ggK136Env2 != 0) : (k8 || !ggHacc2));
+  tu_launchGoutGin(false, k8, q8, ggSm, ggFold, false, ggHacc2, ggK136_2, &p, nullptr, grid, STREAM, pdlOn() && ((trunkPdlMask() & 16) != 0));
 #else
   if (k8 && q8) {
     static const int ggHaccEnv2 = getenv("AF3_GG_HACC") ? atoi(getenv("AF3_GG_HACC")) : 1;

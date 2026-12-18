@@ -1201,9 +1201,24 @@ struct LnhFuse {
   bool want = false;
   const half* W = nullptr; const float *g = nullptr, *b = nullptr;
   float* out = nullptr; size_t stride = 0;
-  std::function<void()> fork, standalone;
+  std::function<void()> fork, standalone, deferredFork;
+  int deferMode = 0;
 };
 inline LF_TLS LnhFuse LNH;
+inline int stDeferMode(bool fp8, int n) {
+  static const int env = getenv("AF3_ST_DEFER") ? atoi(getenv("AF3_ST_DEFER")) : -1;
+  if (env >= 0) return env;
+  if (!fp8) return n > 1300 ? 4 : (n >= 576 ? 2 : 0);
+  return n >= 768 ? 4 : 0;
+}
+inline void lnhFlushDeferred() {
+  if (LNH.deferredFork) {
+    auto f = std::move(LNH.deferredFork);
+    LNH.deferredFork = nullptr;
+    LNH.deferMode = 0;
+    f();
+  }
+}
 inline void lnhStandalone() { auto f = std::move(LNH.standalone); LNH = {}; f(); }
 inline bool lnhTake(bool fuses, Params& p) {
   if (!LNH.want) return false;
@@ -1214,7 +1229,15 @@ inline bool lnhTake(bool fuses, Params& p) {
 }
 struct LnhForkAfter {
   bool on;
-  ~LnhForkAfter() { if (on) { auto f = std::move(LNH.fork); LNH = {}; f(); } }
+  int mode = 0;
+  ~LnhForkAfter() {
+    if (on) {
+      auto f = std::move(LNH.fork);
+      LNH = {};
+      if (mode > 0) { LNH.deferredFork = std::move(f); LNH.deferMode = mode; }
+      else f();
+    }
+  }
 };
 
 // The bf16-plane form (the path without the 8-bit forms: --no-fp8, where this card's fold fell back to triIn256K): the planes in
@@ -1229,7 +1252,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   static const bool tinFoldEnv = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
   const bool launches = on && pair16 && L >= h90TriMin() && Lp % 16 == 0;
   Params p;
-  const LnhForkAfter lnhAfter{ lnhTake(launches && tin3 && tinFoldEnv, p) };
+  const LnhForkAfter lnhAfter{ lnhTake(launches && tin3 && tinFoldEnv, p), stDeferMode(false, L) };
   if (!launches) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
   const bool tinSwz = tin3 && tinSwzEnv;
@@ -1319,7 +1342,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   const bool tinSwz = tin3 && tinSwzEnv;
   const bool tinFold = tin3 && tinFoldEnv;
   Params p;
-  const LnhForkAfter lnhAfter{ lnhTake(launches && tinFold, p) };
+  const LnhForkAfter lnhAfter{ lnhTake(launches && tinFold, p), stDeferMode(true, L) };
   if (!launches) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
   const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE;

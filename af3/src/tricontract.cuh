@@ -186,11 +186,11 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
   if (!on || C != 128 || np <= 272 || ldA < np || ldC != ldA || csA != (size_t)ldA * ldA || csC != csA || (double)np * np * np >= 1e10) return false;
   static const int tileEnv = getenv("AF3_TC16_LT_TILE") ? atoi(getenv("AF3_TC16_LT_TILE")) : -1;
   // Real-fold ABBA verified on H100 PCIe 350W (CUDA 12.8), gated on both (np, ldA):
-  // (608,608)->30 (-6.2ms), (800,832)->421, (1008,1024)->406 (-15.2ms), (1200,1216)->201 (-26.3ms), (2048,2048)->29.
+  // (608,608)->30 (-11.2ms vs 221 under ST_DEFER=2), (800,832)->421, (1008,1024)->197 (-36.4ms vs 406), (1200,1216)->201 (-26.3ms), (2048,2048)->29.
   const int wantTile = tileEnv >= 0 ? tileEnv :
       (np == 608 && ldA == 608 ? 30 :
        np == 800 && ldA == 832 ? 421 :
-       np == 1008 && ldA == 1024 ? 406 :
+       np == 1008 && ldA == 1024 ? 197 :
        np == 1200 && ldA == 1216 ? 201 :
        np == 2048 && ldA == 2048 ? 29 : 0);
   if (!wantTile) return false;

@@ -1397,6 +1397,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : np8;
           if (outgoing && !fuseTin8) triContractTN(mC, np8, cs8, np8, cs8, C, alpha, a8, b8, pb, true, n);
           else triContractTN(mC, np8, cs8, np8, cs8, C, alpha, b8, a8, pb, true, n);
+          if (!outgoing && tin90::LNH.deferMode == 4) tin90::lnhFlushDeferred();
           if (fuseTin8) {
             tout90::FUSE_TIN8.a8 = (uint8_t*)a8; tout90::FUSE_TIN8.b8 = (uint8_t*)b8;
           }
@@ -1469,6 +1470,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : np8;
           if (outgoing && !fuseTin) triContractTN(mC, np8, cs8, np8, cs8, C, alpha, a16, b16, pb16, false);
           else triContractTN(mC, np8, cs8, np8, cs8, C, alpha, b16, a16, pb16, false);
+          if (!outgoing && tin90::LNH.deferMode == 4) tin90::lnhFlushDeferred();
           if (fuseTin) {
             tout90::FUSE_TIN16.a16 = a16; tout90::FUSE_TIN16.b16 = b16;
           }
@@ -2796,6 +2798,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
   }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide); stage("tri.out");
+  if (tin90::LNH.deferMode == 1) tin90::lnhFlushDeferred();
   if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
   if (!tout90::FUSE_TIN8.done) tout90::FUSE_TIN8 = {};
   if constexpr (std::is_same_v<T, half>) {
@@ -2848,6 +2851,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
   }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
+  if (tin90::LNH.deferMode == 2) tin90::lnhFlushDeferred();
   tout90::FUSE_TIN16 = {};
   tout90::FUSE_TIN8 = {};
   if (!tout90::FUSE_GIN.done) tout90::FUSE_GIN = {};
@@ -2874,6 +2878,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap); stage("grid.row");
+    if (tin90::LNH.deferMode >= 3) tin90::lnhFlushDeferred();
     tout90::FUSE_GIN = {};
     gout90::FUSE_GIN.want = false;
     if constexpr (std::is_same_v<T, half>) {
@@ -2900,5 +2905,6 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     } else transition<T>(pair, (size_t)n * n, C, transitionFactor, pre + ".pairTransition");
   }
   stage("transition");
+  tin90::lnhFlushDeferred();
   if (releaseBetween) releaseScratch({ "tr." });
 }

@@ -752,7 +752,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
   const int nIter = first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0;
 
-  const float t16 = (GT_ALU && E8) ? (HACC_W2 ? fminf(16.f, 16384.f * p.inv1) : 16.f) : 1.f;
+  const float t16 = (GT_ALU && E8) ? (HACC_W2 ? fminf(16.f, 8192.f * p.inv1) : 16.f) : 1.f;
   if (tid < gout90::C) {
     // (GT_ALU: E8's x16 into the transition LayerNorm's affine - exact; HACC_W2 scales for FP16 W1 accum)
     sGmG[tid] = p.gmG[tid]; sBtG[tid] = p.btG[tid];
@@ -1786,7 +1786,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
   const int nIter = first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0;     // (p.pairs: triples of tiles here)
 
-  const float actScT = W1H ? fminf(16.f, 16384.f * p.inv1) : 16.f;
+  const float actScT = W1H ? fminf(16.f, 8192.f * p.inv1) : 16.f;
   if (tid < gout90::C) {
     sGmG[tid] = p.gmG[tid]; sBtG[tid] = p.btG[tid];
     sGmT[tid] = actScT * p.gmT[tid]; sBtT[tid] = actScT * p.btT[tid];
@@ -2809,8 +2809,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                           { (uint64_t)C * 2, (uint64_t)n * C * 2 },
                           tr ? std::array<uint32_t, 3>{ 64, 1, (uint32_t)ew } : std::array<uint32_t, 3>{ 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
 #if defined(LF_AF3_MAIN_TU)
-    static const int w1hEnv = getenv("AF3_GT3_W1H") ? atoi(getenv("AF3_GT3_W1H")) : -1;
-    const bool useW1h = (w1hEnv >= 0) ? (w1hEnv != 0) : lfmath::allowApprox();
+    static const bool w1hOn = !(getenv("AF3_GT3_W1H") && !atoi(getenv("AF3_GT3_W1H")));
+    const bool useW1h = lfmath::allowApprox() && w1hOn;
     const bool usePdl = pdlOn() && ((trunkPdlMask() & 32) != 0);
     if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
@@ -2862,8 +2862,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   fillE8(p);
 #if defined(LF_AF3_MAIN_TU)
   {
-    static const int w1hEnv = getenv("AF3_GT3_W1H") ? atoi(getenv("AF3_GT3_W1H")) : -1;
-    const bool useW1h = (w1hEnv >= 0) ? (w1hEnv != 0) : lfmath::allowApprox();
+    static const bool w1hOn = !(getenv("AF3_GT3_W1H") && !atoi(getenv("AF3_GT3_W1H")));
+    const bool useW1h = lfmath::allowApprox() && w1hOn;
     const bool usePdl = pdlOn() && ((trunkPdlMask() & 32) != 0);
     if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;

@@ -99,7 +99,7 @@ void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, int kind, c
   else         launchGoutTransImpl(use3, ab3, w1h, kind, *pt,  sms, stream, usePdl);
 }
 
-void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc,
+void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
                       const ParamsGG* pg, const ParamsGGE* pge, unsigned grid, cudaStream_t stream, bool usePdl) {
   auto go = [&](auto kern, bool& attr, size_t sm, const auto& pp) {
     lf_tu::setSmemOnce(kern, attr, sm, "gout90::goutgGin90K");
@@ -108,37 +108,71 @@ void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bo
   if (useEdge) {
     const ParamsGGE& p = *pge;
     if (k8 && q8) {
-      if (useDyn && ggHacc)      { static LF_TLS bool a=false; go(goutgGin90K<true,  true,  ParamsGGE, true,  true,  true,  true >, a, LayGG::AF_O, p); }
-      else if (useDyn)           { static LF_TLS bool a=false; go(goutgGin90K<true,  true,  ParamsGGE, true,  true,  true,  false>, a, LayGG::AF_O, p); }
-      else if (ggFold && ggHacc) { static LF_TLS bool a=false; go(goutgGin90K<true,  true,  ParamsGGE, true,  true,  false, true >, a, LayGG::AF_O, p); }
-      else if (ggFold)           { static LF_TLS bool a=false; go(goutgGin90K<true,  true,  ParamsGGE, true,  true,  false, false>, a, LayGG::AF_O, p); }
-      else if (ggSm)             { static LF_TLS bool a=false; go(goutgGin90K<true,  true,  ParamsGGE, true,  false, false, false>, a, LayGG::SMEM, p); }
-      else                       { static LF_TLS bool a=false; go(goutgGin90K<true,  true,  ParamsGGE, false, false, false, false>, a, LayGG::AF_O, p); }
+      if (useDyn && ggHacc) {
+        if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, true, true, true>, a, LayGG136::SMEM, p); }
+        else        { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, true, true>, a, LayGG::AF_O, p); }
+      } else if (useDyn) {
+        static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, true, false>, a, LayGG::AF_O, p);
+      } else if (ggFold && ggHacc) {
+        if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, false, true, true>, a, LayGG136::SMEM, p); }
+        else        { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, false, true>, a, LayGG::AF_O, p); }
+      } else if (ggFold) {
+        if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, false, false, true>, a, LayGG136::SMEM, p); }
+        else        { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, false, false>, a, LayGG::AF_O, p); }
+      } else if (ggSm) {
+        static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, false, false, false>, a, LayGG::SMEM, p);
+      } else {
+        static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, false, false, false, false>, a, LayGG::AF_O, p);
+      }
     } else if (k8) {
       static LF_TLS bool a=false; go(goutgGin90K<true, false, ParamsGGE, false, false, false, false>, a, LayGG::AF_O, p);
     } else {
-      if (useDyn && ggHacc)      { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true,  true,  true,  true >, a, LayGG::AF_O, p); }
-      else if (useDyn)           { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true,  true,  true,  false>, a, LayGG::AF_O, p); }
-      else if (ggFold && ggHacc) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true,  true,  false, true >, a, LayGG::AF_O, p); }
-      else if (ggFold)           { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true,  true,  false, false>, a, LayGG::AF_O, p); }
-      else if (ggSm)             { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true,  false, false, false>, a, LayGG::SMEM, p); }
-      else                       { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, false, false, false, false>, a, LayGG::AF_O, p); }
+      if (useDyn && ggHacc) {
+        if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, true, true, true>, a, LayGG136::SMEM, p); }
+        else        { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, true, true>, a, LayGG::AF_O, p); }
+      } else if (useDyn) {
+        static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, true, false>, a, LayGG::AF_O, p);
+      } else if (ggFold && ggHacc) {
+        if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, false, true, true>, a, LayGG136::SMEM, p); }
+        else        { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, false, true>, a, LayGG::AF_O, p); }
+      } else if (ggFold) {
+        if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, false, false, true>, a, LayGG136::SMEM, p); }
+        else        { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, false, false>, a, LayGG::AF_O, p); }
+      } else if (ggSm) {
+        static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, false, false, false>, a, LayGG::SMEM, p);
+      } else {
+        static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, false, false, false, false>, a, LayGG::AF_O, p);
+      }
     }
     return;
   }
   const ParamsGG& p = *pg;
   if (k8 && q8) {
-    if (ggFold && ggHacc) { static LF_TLS bool a=false; go(goutgGin90K<true,  true,  ParamsGG, true,  true,  false, true >, a, LayGG::SMEM, p); }
-    else if (ggFold)      { static LF_TLS bool a=false; go(goutgGin90K<true,  true,  ParamsGG, true,  true,  false, false>, a, LayGG::SMEM, p); }
-    else if (ggSm)        { static LF_TLS bool a=false; go(goutgGin90K<true,  true,  ParamsGG, true,  false, false, false>, a, LayGG::SMEM, p); }
-    else                  { static LF_TLS bool a=false; go(goutgGin90K<true,  true,  ParamsGG, false, false, false, false>, a, LayGG::SMEM, p); }
+    if (ggFold && ggHacc) {
+      if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGG, true, true, false, true, true>, a, LayGG136::SMEM, p); }
+      else        { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGG, true, true, false, true>, a, LayGG::SMEM, p); }
+    } else if (ggFold) {
+      if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGG, true, true, false, false, true>, a, LayGG136::SMEM, p); }
+      else        { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGG, true, true, false, false>, a, LayGG::SMEM, p); }
+    } else if (ggSm) {
+      static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGG, true, false, false, false>, a, LayGG::SMEM, p);
+    } else {
+      static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGG, false, false, false, false>, a, LayGG::SMEM, p);
+    }
   } else if (k8) {
     static LF_TLS bool a=false; go(goutgGin90K<true, false, ParamsGG, false, false, false, false>, a, LayGG::SMEM, p);
   } else {
-    if (ggFold && ggHacc) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true,  true,  false, true >, a, LayGG::SMEM, p); }
-    else if (ggFold)      { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true,  true,  false, false>, a, LayGG::SMEM, p); }
-    else if (ggSm)        { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true,  false, false, false>, a, LayGG::SMEM, p); }
-    else                  { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, false, false, false, false>, a, LayGG::SMEM, p); }
+    if (ggFold && ggHacc) {
+      if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, true, true>, a, LayGG136::SMEM, p); }
+      else        { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, true>, a, LayGG::SMEM, p); }
+    } else if (ggFold) {
+      if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, false, true>, a, LayGG136::SMEM, p); }
+      else        { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, false>, a, LayGG::SMEM, p); }
+    } else if (ggSm) {
+      static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, false, false, false>, a, LayGG::SMEM, p);
+    } else {
+      static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, false, false, false, false>, a, LayGG::SMEM, p);
+    }
   }
 }
 
