@@ -3285,14 +3285,17 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
 // Sample-swizzled 2D PDL fast path for AF3 broadcastSkip (C=128, !RAW, xq/xk pre-norm, !chained):
 // grid=(NS, (q1+7)/8) shares s1/h1/s2/h2/idx/gmask/qMask across all NS samples in L2, preloads step-invariant inputs +
 // encoder skip before PDL_WAIT(), fires PDL_TRIGGER() for downstream atomQkv90LnTK TMA weight loads, and uses 1-pass LN.
-template <class TO>
+template <class TO, bool C16 = false>
 __global__ void __launch_bounds__(256, 6)
 broadcastSkip2DK(const float* __restrict__ proj, const int* __restrict__ idx, const float* __restrict__ gmask,
                  const float* __restrict__ skip, const float* __restrict__ qMask, float* __restrict__ act,
                  size_t q1, int tokens, int dense,
                  const float* __restrict__ s1, const float* __restrict__ h1,
                  const float* __restrict__ s2, const float* __restrict__ h2,
-                 TO* __restrict__ xq, TO* __restrict__ xk) {
+                 TO* __restrict__ xq, TO* __restrict__ xk,
+                 const half* __restrict__ s1_16 = nullptr, const __nv_bfloat16* __restrict__ h1_16 = nullptr,
+                 const half* __restrict__ s2_16 = nullptr, const __nv_bfloat16* __restrict__ h2_16 = nullptr,
+                 __nv_bfloat16* __restrict__ actBf16 = nullptr) {
   const size_t k = (size_t)blockIdx.x;
   const size_t gq = (size_t)blockIdx.y * 8 + (size_t)(threadIdx.x >> 5);
   const int lane = threadIdx.x & 31, c = lane << 2;
@@ -3300,6 +3303,7 @@ broadcastSkip2DK(const float* __restrict__ proj, const int* __restrict__ idx, co
   float gm = 0.f, qm = 0.f;
   unsigned tok = 0u;
   float4 sk = make_float4(0.f, 0.f, 0.f, 0.f), a = sk, b = sk, c2 = sk, d = sk;
+  uint2 aH = make_uint2(0u, 0u), bB = aH, c2H = aH, dB = aH;
   const size_t outOff = (k * q1 + gq) * 128 + c;
   if (ok) {
     gm = __ldg(gmask + gq);
@@ -3310,10 +3314,17 @@ broadcastSkip2DK(const float* __restrict__ proj, const int* __restrict__ idx, co
     sk = __ldg(reinterpret_cast<const float4*>(skip + outOff));
     qm = __ldg(qMask + gq);
     const size_t kb = gq * 128 + c;
-    a  = __ldg(reinterpret_cast<const float4*>(s1 + kb));
-    b  = __ldg(reinterpret_cast<const float4*>(h1 + kb));
-    c2 = __ldg(reinterpret_cast<const float4*>(s2 + kb));
-    d  = __ldg(reinterpret_cast<const float4*>(h2 + kb));
+    if constexpr (C16) {
+      aH  = __ldg(reinterpret_cast<const uint2*>(s1_16 + kb));
+      bB  = __ldg(reinterpret_cast<const uint2*>(h1_16 + kb));
+      c2H = __ldg(reinterpret_cast<const uint2*>(s2_16 + kb));
+      dB  = __ldg(reinterpret_cast<const uint2*>(h2_16 + kb));
+    } else {
+      a  = __ldg(reinterpret_cast<const float4*>(s1 + kb));
+      b  = __ldg(reinterpret_cast<const float4*>(h1 + kb));
+      c2 = __ldg(reinterpret_cast<const float4*>(s2 + kb));
+      d  = __ldg(reinterpret_cast<const float4*>(h2 + kb));
+    }
   }
   PDL_WAIT();
   PDL_TRIGGER();
@@ -3322,7 +3333,12 @@ broadcastSkip2DK(const float* __restrict__ proj, const int* __restrict__ idx, co
       ? __ldg(reinterpret_cast<const float4*>(proj + ((size_t)tok + k * (size_t)tokens) * 128 + c))
       : make_float4(0.f, 0.f, 0.f, 0.f);
   const float4 act4 = make_float4((v.x + sk.x) * qm, (v.y + sk.y) * qm, (v.z + sk.z) * qm, (v.w + sk.w) * qm);
-  *reinterpret_cast<float4*>(act + outOff) = act4;
+  if constexpr (C16) {
+    if (actBf16) *reinterpret_cast<uint2*>(actBf16 + outOff) = affn90::f42bf2(act4);
+    else         *reinterpret_cast<float4*>(act + outOff) = act4;
+  } else {
+    *reinterpret_cast<float4*>(act + outOff) = act4;
+  }
   float sum = (act4.x + act4.y) + (act4.z + act4.w);
   float ss  = fmaf(act4.x, act4.x, fmaf(act4.y, act4.y, fmaf(act4.z, act4.z, act4.w * act4.w)));
 #pragma unroll
@@ -3334,6 +3350,9 @@ broadcastSkip2DK(const float* __restrict__ proj, const int* __restrict__ idx, co
   const float inv = rsqrtf(fmaxf(fmaf(-mean, mean, ss * (1.f / 128.f)), 0.f) + 1e-5f);
   const float mi = -mean * inv;
   const float n0 = fmaf(act4.x, inv, mi), n1 = fmaf(act4.y, inv, mi), n2 = fmaf(act4.z, inv, mi), n3 = fmaf(act4.w, inv, mi);
+  if constexpr (C16) {
+    a = affn90::h2f4(aH); b = affn90::bf2f4(bB); c2 = affn90::h2f4(c2H); d = affn90::bf2f4(dB);
+  }
   store4(xq + outOff, fmaf(a.x, n0, b.x),  fmaf(a.y, n1, b.y),  fmaf(a.z, n2, b.z),  fmaf(a.w, n3, b.w));
   store4(xk + outOff, fmaf(c2.x, n0, d.x), fmaf(c2.y, n1, d.y), fmaf(c2.z, n2, d.z), fmaf(c2.w, n3, d.w));
 }
@@ -3525,6 +3544,20 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   AtomStep st{ gatherOf("batch.queriesToKeys"), enc.qMask, enc.kMask, M.flag(Dd + ".blocks.0.keyMaskedAtomAttention"),
                M.flag(Dd + ".blocks.0.diffusionNoResidual") };
   bool preNorm0 = C == 128 && !d.blocks.empty();
+  const int c16m = atomC16Mode(q1);
+  static const bool diffBndDec = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
+  static const bool s5Dec = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
+  static const bool foldDec = !(getenv("AF3_ATOM_FOLD") && !atoi(getenv("AF3_ATOM_FOLD")));
+  static const bool sactDec = !(getenv("AF3_ATOM_SACT") && !atoi(getenv("AF3_ATOM_SACT")));
+  bool decUp0 = false;
+  if (!d.blocks.empty()) { int i0 = C * 2; upGatedTransition1(Dd + ".blocks.0", C, i0, decUp0); }
+  const int naDec = (preNorm0 && NS == 5 && affn90::useLn(C, C * 2, qRows)) ? affn90::atomsTileN(qRows, false) : 64;
+  const bool decC16 = c16m > 0 && preNorm0 && ATOM_HALF && !ADA_RAW && diffBndDec && s5Dec && foldDec && sactDec &&
+                      !st.noResidual && !d.blocks[0].chained && d.blocks[0].qScale16 != nullptr && !decUp0 &&
+                      !part && R == (size_t)NS * q1 && NS == 5 && d.heads * d.D == 128 &&
+                      affn90::useQkvLn(C, d.heads * d.D, qRows) && (naDec == 80 || naDec == 96);
+  const bool decAct16 = decC16 && c16m >= 2;
+  __nv_bfloat16* actBf16 = decAct16 ? scratch<__nv_bfloat16>("ab.act16", qRows * C) : nullptr;
   auto launchSkip = [&](auto typeTag) {
     using T = decltype(typeTag);
     const float *s1 = nullptr, *h1 = nullptr, *s2 = nullptr, *h2 = nullptr, *s3 = nullptr, *h3 = nullptr;
@@ -3546,8 +3579,16 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
     }
     static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
     if (diffBndOn && !ADA_RAW && C == 128 && xq && !chained && !tn && !part && R == (size_t)NS * q1) {
-      pdlLaunch(broadcastSkip2DK<T>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
-        proj, t2q.idx, t2q.mask, enc.skip, enc.qMask, act, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk);
+      if (decC16) {
+        const AtomBlockCache& bc0 = d.blocks[0];
+        pdlLaunch(broadcastSkip2DK<T, true>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
+          proj, t2q.idx, t2q.mask, enc.skip, enc.qMask, act, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk,
+          bc0.qScale16, bc0.qShift16, bc0.kScale16, bc0.kShift16, actBf16);
+      } else {
+        pdlLaunch(broadcastSkip2DK<T, false>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
+          proj, t2q.idx, t2q.mask, enc.skip, enc.qMask, act, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk,
+          (const half*)nullptr, (const __nv_bfloat16*)nullptr, (const half*)nullptr, (const __nv_bfloat16*)nullptr, (__nv_bfloat16*)nullptr);
+      }
     } else if (ADA_RAW)
       broadcastSkipK<T, true><<<blocks((C & 3) == 0 ? (R * (C >> 2)) : (R * C)), 256, 0, STREAM>>>(
         proj, t2q.idx + r0, t2q.mask + r0, enc.skip + r0 * C, enc.qMask + r0,
@@ -3561,6 +3602,7 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
   bool prevFolded = false;
   for (size_t b = 0; b < d.blocks.size(); ++b) {
+    const bool last = b + 1 == d.blocks.size();
     const float* prevGate = (b > 0 && !prevFolded) ? d.blocks[b - 1].tg : nullptr;
     const float* prevAttGate = (b > 0 && st.noResidual) ? d.blocks[b - 1].zg : nullptr;
     const float* prevMask = (b > 0 && !prevFolded && maskPerBlock) ? enc.qMask : nullptr;
@@ -3568,7 +3610,9 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
     crossAttentionBlock(act, st, d.blocks[b], sh, C, d.heads, d.D, Dd + ".blocks." + std::to_string(b),
                         prevGate, prevMask, true, nullptr,
                         prevAttGate, b == 0 && preNorm0,
-                        maskPerBlock ? enc.qMask : nullptr, &folded);
+                        maskPerBlock ? enc.qMask : nullptr, &folded,
+                        nullptr, nullptr,
+                        actBf16, decC16, decAct16, decAct16 && !last);
     prevFolded = folded;
   }
   if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }

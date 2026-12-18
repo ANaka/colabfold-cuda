@@ -26,6 +26,10 @@ struct QkvLnParams {
   const half *xqIn, *xkIn;          // [A][128] f16 (used when PRE_NORMED == true)
   half *qg, *kv;                    // [A][256] f16
   int A, q1; unsigned invQ; float eps;
+  const half *qScale16, *kScale16;  // optional [q1][128] f16 pre-sigmoided scales (--approx)
+  const __nv_bfloat16 *qShift16, *kShift16; // optional [q1][128] bf16 shifts (--approx)
+  const __nv_bfloat16 *actBf16;     // optional [A][128] bf16 internal atom state (--approx)
+  bool cond16, actIn16;
 };
 
 struct LnParams {
@@ -41,7 +45,27 @@ struct LnParams {
   int A, q1, nChunks; unsigned invQ; float eps;
   bool roundOut;                    // round FFN sum via f16 before adding to act (bit-identical to deferAdd)
   half* act16Out;                   // optional [A][128] f16 copy of updated act (AF3_FUSE_HALVE=1)
+  const half *gate16, *scale16, *tg16; // optional [q1][128] f16 pre-sigmoided gates/scales (--approx)
+  const __nv_bfloat16 *shift16;     // optional [q1][128] bf16 shift (--approx)
+  __nv_bfloat16 *actBf16;           // optional [A][128] bf16 internal atom state (--approx)
+  bool cond16, actIn16, actOut16;
 };
+
+__device__ __forceinline__ float4 h2f4(uint2 u) {
+  const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+  const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+  return make_float4(a.x, a.y, b.x, b.y);
+}
+__device__ __forceinline__ float4 bf2f4(uint2 u) {
+  return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
+                     __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+}
+__device__ __forceinline__ uint2 f42bf2(float4 v) {
+  uint2 u;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(v.y), "f"(v.x));
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.y) : "f"(v.w), "f"(v.z));
+  return u;
+}
 
 #if !defined(LF_AF3_MAIN_TU)
 // D[64 x 64 f32] (+)= A[64 x 16 f16] B[16 x 64 f16], both K-major shared-memory descriptors
@@ -658,7 +682,10 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
                      const half* xqIn, const half* xkIn, half* qg, half* kv,
                      const half* wq, const half* wg, const half* wk, const half* wv,
                      int A, int q1, float eps, bool preNormed,
-                     const half* prevAtt = nullptr, const float* prevAttGate = nullptr) {
+                     const half* prevAtt = nullptr, const float* prevAttGate = nullptr,
+                     const half* qScale16 = nullptr, const __nv_bfloat16* qShift16 = nullptr,
+                     const half* kScale16 = nullptr, const __nv_bfloat16* kShift16 = nullptr,
+                     const __nv_bfloat16* actBf16 = nullptr, bool cond16 = false, bool actIn16 = false) {
   static std::map<const half*, half*> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -673,6 +700,8 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   p.act = act; p.prevY = prevY; p.prevGate = prevGate; p.prevAtt = prevAtt; p.prevAttGate = prevAttGate; p.prevMask = prevMask;
   p.qScale = qScale; p.qShift = qShift; p.kScale = kScale; p.kShift = kShift;
   p.xqIn = xqIn; p.xkIn = xkIn; p.qg = qg; p.kv = kv; p.A = A; p.q1 = q1; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps;
+  p.qScale16 = qScale16; p.qShift16 = qShift16; p.kScale16 = kScale16; p.kShift16 = kShift16;
+  p.actBf16 = actBf16; p.cond16 = cond16; p.actIn16 = actIn16;
 #if defined(LF_AF3_MAIN_TU)
   tu_launchQkvLn(p, A, q1, preNormed, fresh, STREAM, pdlOn());
   return;
@@ -764,7 +793,10 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
                   const half* wtr2, const half* wup, const half* wdn,
                   const float* tg, const float* postMask,
                   int A, int q1, int H, float eps, bool up = false,
-                  bool noResidual = false, half* attOut = nullptr, bool roundOut = false, half* act16Out = nullptr) {
+                  bool noResidual = false, half* attOut = nullptr, bool roundOut = false, half* act16Out = nullptr,
+                  const half* gate16 = nullptr, const half* scale16 = nullptr, const __nv_bfloat16* shift16 = nullptr,
+                  const half* tg16 = nullptr, __nv_bfloat16* actBf16 = nullptr,
+                  bool cond16 = false, bool actIn16 = false, bool actOut16 = false) {
   struct Packed { half *up = nullptr, *dn = nullptr, *u = nullptr; bool hasTr2 = false; };
   static std::map<const half*, Packed> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
@@ -794,6 +826,8 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   p.act = act; p.y = y; p.gate = gate; p.scale = scale; p.shift = shift;
   p.out = out; p.attOut = attOut; p.tg = tg; p.postMask = postMask;
   p.A = A; p.q1 = q1; p.nChunks = nChunks; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps; p.roundOut = roundOut; p.act16Out = act16Out;
+  p.gate16 = gate16; p.scale16 = scale16; p.shift16 = shift16; p.tg16 = tg16; p.actBf16 = actBf16;
+  p.cond16 = cond16; p.actIn16 = actIn16; p.actOut16 = actOut16;
 #if defined(LF_AF3_MAIN_TU)
   tu_launchFfnLn(p, A, q1, up, hasTr2, noResidual, attOut != nullptr, fresh, STREAM, pdlOn());
   return;

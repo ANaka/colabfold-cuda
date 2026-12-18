@@ -49,10 +49,12 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
           CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
           CK(cudaFuncSetAttribute((atomQkv90LnTK<true,  NA, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
           CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
+          CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true, false, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
           if constexpr (NA == 80) {
             CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true,  true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
             CK(cudaFuncSetAttribute((atomQkv90LnTK<true,  NA, true,  true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
             CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true,  true, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
+            CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true,  true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
           }
           attrT = true;
         }
@@ -63,7 +65,7 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
         if constexpr (NA == 80) {
           const bool useFull = fullEnv && qkvPre && ((A % NA) == 0) && (q1 >= NA / 16) && (((uintptr_t)p.qg & 15) == 0) && (((uintptr_t)p.kv & 15) == 0);
           if (useFull) {
-            auto kf = isS5 ? atomQkv90LnTK<false, NA, true, true, true>
+            auto kf = isS5 ? (p.cond16 ? atomQkv90LnTK<false, NA, true, true, true, true> : atomQkv90LnTK<false, NA, true, true, true>)
                            : (preNormed ? atomQkv90LnTK<true, NA, true, true, false> : atomQkv90LnTK<false, NA, true, true, false>);
             if (pdl && !fresh) pdlLaunch(kf, dim3(gridT), dim3(512), (size_t)Q4LNT_SMEM_V<NA>, p);
             else kf<<<gridT, 512, Q4LNT_SMEM_V<NA>, STREAM>>>(p);
@@ -71,7 +73,7 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
           }
         }
         if (isS5) {
-          auto ks = atomQkv90LnTK<false, NA, true, false, true>;
+          auto ks = p.cond16 ? atomQkv90LnTK<false, NA, true, false, true, true> : atomQkv90LnTK<false, NA, true, false, true>;
           if (pdl && !fresh) pdlLaunch(ks, dim3(gridT), dim3(512), (size_t)Q4LNT_SMEM_V<NA>, p);
           else ks<<<gridT, 512, Q4LNT_SMEM_V<NA>, STREAM>>>(p);
           return;
@@ -127,9 +129,13 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
           if constexpr (NA == 96) {
             CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true, false, false, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true, false, false, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
           } else {
             CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true, false, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true, false, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true, false, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true, false, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
           }
           if constexpr (NA == 80) {
             CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  true, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
@@ -138,6 +144,8 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  true, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  true, true,  true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true, true,  true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
           }
           attrT = true;
         }
@@ -152,7 +160,8 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
             if (useFull) {
               if (regActEnv) {
                 const size_t smR = hasTr2 ? L1R::SMEM : L0R::SMEM;
-                auto kr = isS5 ? (hasTr2 ? atomFfn90LnTK<true, NA, false, true, true, true, true>  : atomFfn90LnTK<false, NA, false, true, true, true, true>)
+                auto kr = isS5 ? (p.cond16 ? (hasTr2 ? atomFfn90LnTK<true, NA, false, true, true, true, true, true>  : atomFfn90LnTK<false, NA, false, true, true, true, true, true>)
+                                           : (hasTr2 ? atomFfn90LnTK<true, NA, false, true, true, true, true>        : atomFfn90LnTK<false, NA, false, true, true, true, true>))
                                : (hasTr2 ? atomFfn90LnTK<true, NA, false, true, true, true, false> : atomFfn90LnTK<false, NA, false, true, true, true, false>);
                 if (pdl && !fresh) pdlLaunch(kr, dim3(gridT), dim3(384), smR, p);
                 else kr<<<gridT, 384, smR, STREAM>>>(p);
@@ -168,13 +177,15 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
           if (isS5) {
             if constexpr (NA == 96) {
               const size_t smS = hasTr2 ? L1S::SMEM : L0S::SMEM;
-              auto ks = hasTr2 ? atomFfn90LnTK<true, NA, false, true, false, false, true> : atomFfn90LnTK<false, NA, false, true, false, false, true>;
+              auto ks = p.cond16 ? (hasTr2 ? atomFfn90LnTK<true, NA, false, true, false, false, true, true> : atomFfn90LnTK<false, NA, false, true, false, false, true, true>)
+                                 : (hasTr2 ? atomFfn90LnTK<true, NA, false, true, false, false, true>       : atomFfn90LnTK<false, NA, false, true, false, false, true>);
               if (pdl && !fresh) pdlLaunch(ks, dim3(gridT), dim3(384), smS, p);
               else ks<<<gridT, 384, smS, STREAM>>>(p);
               return;
             } else {
               const size_t smR = hasTr2 ? L1R::SMEM : L0R::SMEM;
-              auto ks = hasTr2 ? atomFfn90LnTK<true, NA, false, true, false, true, true> : atomFfn90LnTK<false, NA, false, true, false, true, true>;
+              auto ks = p.cond16 ? (hasTr2 ? atomFfn90LnTK<true, NA, false, true, false, true, true, true> : atomFfn90LnTK<false, NA, false, true, false, true, true, true>)
+                                 : (hasTr2 ? atomFfn90LnTK<true, NA, false, true, false, true, true>       : atomFfn90LnTK<false, NA, false, true, false, true, true>);
               if (pdl && !fresh) pdlLaunch(ks, dim3(gridT), dim3(384), smR, p);
               else ks<<<gridT, 384, smR, STREAM>>>(p);
               return;

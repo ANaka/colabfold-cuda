@@ -112,7 +112,8 @@ void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bo
         if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, true, true, true>, a, LayGG136::SMEM, p); }
         else        { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, true, true>, a, LayGG::AF_O, p); }
       } else if (useDyn) {
-        static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, true, false>, a, LayGG::AF_O, p);
+        if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, true, false, true>, a, LayGG136::SMEM, p); }
+        else        { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, true, false>, a, LayGG::AF_O, p); }
       } else if (ggFold && ggHacc) {
         if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, false, true, true>, a, LayGG136::SMEM, p); }
         else        { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGGE, true, true, false, true>, a, LayGG::AF_O, p); }
@@ -131,7 +132,8 @@ void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bo
         if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, true, true, true>, a, LayGG136::SMEM, p); }
         else        { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, true, true>, a, LayGG::AF_O, p); }
       } else if (useDyn) {
-        static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, true, false>, a, LayGG::AF_O, p);
+        if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, true, false, true>, a, LayGG136::SMEM, p); }
+        else        { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, true, false>, a, LayGG::AF_O, p); }
       } else if (ggFold && ggHacc) {
         if (ggK136) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, false, true, true>, a, LayGG136::SMEM, p); }
         else        { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGGE, true, true, false, true>, a, LayGG::AF_O, p); }
