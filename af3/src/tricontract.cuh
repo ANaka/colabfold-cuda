@@ -125,7 +125,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     const bool contr8 = batch == 128 && m == n && n == k && lda == m && ldb == m && ldc == m &&
                         sA == (long long)m * m && sB == sA && sC == sA && ct == CUDA_R_16BF;
     const int wantTile8 = contr8 ? (tile8Env >= 0 ? tile8Env :
-        (m == 1200 ? 227 : m == 1008 ? 24 : m == 800 ? 421 : m == 528 ? 201 : m == 400 ? 220 : 0)) : 0;
+        (m == 1200 ? 244 : m == 1008 ? 24 : m == 800 ? 421 : m == 528 ? 201 : m == 400 ? 220 : 0)) : 0;
     if (canTime || !pickAlgo) {
       size_t wsLim = 32 << 20;
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
@@ -186,10 +186,11 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
   if (!on || C != 128 || np <= 272 || ldA < np || ldC != ldA || csA != (size_t)ldA * ldA || csC != csA || (double)np * np * np >= 1e10) return false;
   static const int tileEnv = getenv("AF3_TC16_LT_TILE") ? atoi(getenv("AF3_TC16_LT_TILE")) : -1;
   // Real-fold ABBA verified on H100 PCIe 350W (CUDA 12.8), gated on both (np, ldA):
-  // (608,608)->30 (-11.2ms vs 221 under ST_DEFER=2), (800,832)->421, (1008,1024)->197 (-36.4ms vs 406), (1200,1216)->201 (-26.3ms), (2048,2048)->29.
+  // (400,400)->330, (608,608)->30, (800,832)->29 (-15.7ms vs 421), (1008,1024)->197, (1200,1216)->201, (2048,2048)->29.
   const int wantTile = tileEnv >= 0 ? tileEnv :
-      (np == 608 && ldA == 608 ? 30 :
-       np == 800 && ldA == 832 ? 421 :
+      (np == 400 && ldA == 400 ? 330 :
+       np == 608 && ldA == 608 ? 30 :
+       np == 800 && ldA == 832 ? 29 :
        np == 1008 && ldA == 1024 ? 197 :
        np == 1200 && ldA == 1216 ? 201 :
        np == 2048 && ldA == 2048 ? 29 : 0);

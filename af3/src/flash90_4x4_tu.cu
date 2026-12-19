@@ -341,7 +341,7 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
   wgCommit();
 }
 
-template <int N, bool IS_FIRST, bool PACK = false, int PRE_TQ = 0, int STG = 0>
+template <int N, bool IS_FIRST, bool PACK = false, int PRE_TQ = 0, int STG = 0, bool NO_COMMIT = false>
 FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold,
                               uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo, uint32_t v8,
                               uint32_t (&nextS)[16], int curS = 0,
@@ -393,10 +393,11 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
     for (int i = 0; i < 8; ++i) S[i] = w[i];
   }
   fenceR(S);
+  if constexpr (NO_COMMIT) fenceR(nextS);
   wgFence();
   mmaOL_H8(acc.l, acc.o, S, PACK ? desc64_2048(v8) : desc64(v8));
   if constexpr (N >= 48) mmaOL_H8(acc.l, acc.o, S + 4, PACK ? desc64_2048(v8 + 32u) : desc64(v8 + 32u));
-  wgCommit();
+  if constexpr (!NO_COMMIT) wgCommit();
 }
 
 template <int N, bool IS_LAST, int STG, bool BIAS_PRE = false>
@@ -429,7 +430,7 @@ FL90_DEVI void loadQK16_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
   wgCommit();
 }
 
-template <int N, bool IS_LAST, int STG, bool SKIP_BIAS = false>
+template <int N, bool IS_LAST, int STG, bool SKIP_BIAS = false, bool NO_FENCE = false>
 FL90_DEVI void loadQK8_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
                            uint64_t* full, uint32_t bBase0, uint32_t bBase1, uint32_t bBase2, uint32_t bBase3,
                            uint32_t kd0Lo, uint64_t qa, uint32_t (&S)[16]) {
@@ -448,7 +449,7 @@ FL90_DEVI void loadQK8_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
       }
     }
   }
-  fenceR(S); wgFence();
+  if constexpr (!NO_FENCE) { fenceR(S); wgFence(); }
   constexpr uint64_t KD32_HI = ((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62);
   const uint64_t kd = KD32_HI | (uint64_t)(kd0Lo + (uint32_t)s * (STG >> 4));
   if constexpr (N == 16) mmaS8Tail_SS(S, qa, kd);
@@ -833,7 +834,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 }
 
 // X85/X114: 8-bit (E4M3 Q/K, FP16 V/Bias or PV8T E4M3 V^T or packed 16 KiB K8+V8T) R=4 rows x TQ=4 query tiles.
-template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, int V8T = 0>
+template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, int V8T = 0, bool ONE_FENCE = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal, const __grid_constant__ SplitTail st) {
 #if LF_FL90
   static_assert(V8T == 0 || APPROX, "V8T requires APPROX");
@@ -1108,13 +1109,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const uint32_t startBaseS = __shfl_sync(~0u, (v0Stage >> 4) + ((su(smem + O_ONES) - v0Stage) << 12), 0);
   const uint32_t startStepS = ((uint32_t)STG >> 4) - ((uint32_t)STG << 12);
   const uint64_t qd0Base = desc32(q0Addr), qd1Base = desc32(q1Addr), qd2Base = desc32(q2Addr), qd3Base = desc32(q3Addr);
-  auto doPV = [&](auto cwTag, auto firstTag, auto preTqTag, int curS, uint32_t (&S)[16], PVAcc4x4& acc,
+  auto doPV = [&](auto cwTag, auto firstTag, auto preTqTag, auto noComTag, int curS, uint32_t (&S)[16], PVAcc4x4& acc,
                   __half2& peaks, __half2& thresh, uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo, uint32_t (&nextS)[16]) {
     constexpr int CW = decltype(cwTag)::value;
     constexpr bool FIRST = decltype(firstTag)::value;
     constexpr int PRE_TQ = decltype(preTqTag)::value;
+    constexpr bool NO_COM = decltype(noComTag)::value;
     if constexpr (V8T > 0) {
-      softmaxPV8_4x4<CW, FIRST, (V8T == 2), PRE_TQ, STG>(S, acc, thresh, bFold, ovfMask, ovfBitLo, v0Stage + (uint32_t)curS * STG, nextS, curS, bBase0, bBase1, bBase2, bBase3);
+      softmaxPV8_4x4<CW, FIRST, (V8T == 2), PRE_TQ, STG, NO_COM>(S, acc, thresh, bFold, ovfMask, ovfBitLo, v0Stage + (uint32_t)curS * STG, nextS, curS, bBase0, bBase1, bBase2, bBase3);
     } else {
       softmaxPV_4x4<CW, FIRST, APPROX, true, PRE_TQ, STG>(curS, startBaseS, startStepS, S, acc, peaks, thresh, bFold, ovfMask, ovfBitLo, nextS, bBase0, bBase1, bBase2, bBase3);
     }
@@ -1138,14 +1140,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       loadQK8_4x4<64, false, STG>(0, 0, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0, carry);
       wgWait0(); fenceR(carry);
 #define STEP3_8(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
-        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, APPROX ? 1 : 0>{}, curS, carry, a0, peaks0, thresh0, bFold0, ovfMask, 1u, next); \
-        loadQK8_4x4<CW, CLAST, STG, APPROX>(1, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd1, next); \
+        constexpr bool OF = ONE_FENCE && (V8T > 0) && !(CLAST); \
+        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, APPROX ? 1 : 0>{}, std::bool_constant<OF>{}, curS, carry, a0, peaks0, thresh0, bFold0, ovfMask, 1u, next); \
+        loadQK8_4x4<CW, CLAST, STG, APPROX, OF>(1, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd1, next); \
         wgWait0(); fenceR(carry); fenceR(next); a0.fence(); \
-        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, APPROX ? 2 : 0>{}, curS, next, a1, peaks1, thresh1, bFold1, ovfMask, 4u, carry); \
-        loadQK8_4x4<CW, CLAST, STG, APPROX>(2, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd2, carry); \
+        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, APPROX ? 2 : 0>{}, std::bool_constant<OF>{}, curS, next, a1, peaks1, thresh1, bFold1, ovfMask, 4u, carry); \
+        loadQK8_4x4<CW, CLAST, STG, APPROX, OF>(2, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd2, carry); \
         wgWait0(); fenceR(next); fenceR(carry); a1.fence(); \
         if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty + qs); } \
-        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, 0>{}, curS, carry, a2, peaks2, thresh2, bFold2, ovfMask, 16u, next); \
+        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, 0>{}, std::false_type{}, curS, carry, a2, peaks2, thresh2, bFold2, ovfMask, 16u, next); \
         if constexpr (HASNXT) { \
           int nxtS = curS + 1; uint32_t nxtPh = curPh; if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; } \
           loadQK8_4x4<NW, NLAST, STG, false>(0, (T_IDX) + 1, nxtS, nxtPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0, next); \
@@ -1183,17 +1186,18 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       loadQK8_4x4<64, false, STG>(0, 0, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0, carry);
       wgWait0(); fenceR(carry);
 #define STEP4_8(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
-        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, APPROX ? 1 : 0>{}, curS, carry, a0, peaks0, thresh0, bFold0, ovfMask, 1u, next); \
-        loadQK8_4x4<CW, CLAST, STG, APPROX>(1, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd1, next); \
+        constexpr bool OF = ONE_FENCE && (V8T > 0) && !(CLAST); \
+        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, APPROX ? 1 : 0>{}, std::bool_constant<OF>{}, curS, carry, a0, peaks0, thresh0, bFold0, ovfMask, 1u, next); \
+        loadQK8_4x4<CW, CLAST, STG, APPROX, OF>(1, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd1, next); \
         wgWait0(); fenceR(carry); fenceR(next); a0.fence(); \
-        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, APPROX ? 2 : 0>{}, curS, next, a1, peaks1, thresh1, bFold1, ovfMask, 4u, carry); \
-        loadQK8_4x4<CW, CLAST, STG, APPROX>(2, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd2, carry); \
+        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, APPROX ? 2 : 0>{}, std::bool_constant<OF>{}, curS, next, a1, peaks1, thresh1, bFold1, ovfMask, 4u, carry); \
+        loadQK8_4x4<CW, CLAST, STG, APPROX, OF>(2, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd2, carry); \
         wgWait0(); fenceR(next); fenceR(carry); a1.fence(); \
-        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, APPROX ? 3 : 0>{}, curS, carry, a2, peaks2, thresh2, bFold2, ovfMask, 16u, next); \
-        loadQK8_4x4<CW, CLAST, STG, APPROX>(3, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd3, next); \
+        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, APPROX ? 3 : 0>{}, std::bool_constant<OF>{}, curS, carry, a2, peaks2, thresh2, bFold2, ovfMask, 16u, next); \
+        loadQK8_4x4<CW, CLAST, STG, APPROX, OF>(3, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd3, next); \
         wgWait0(); fenceR(carry); fenceR(next); a2.fence(); \
         if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty + qs); } \
-        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, 0>{}, curS, next, a3, peaks3, thresh3, bFold3, ovfMask, 64u, carry); \
+        doPV(std::integral_constant<int, CW>{}, std::bool_constant<FIRST>{}, std::integral_constant<int, 0>{}, std::false_type{}, curS, next, a3, peaks3, thresh3, bFold3, ovfMask, 64u, carry); \
         if constexpr (HASNXT) { \
           int nxtS = curS + 1; uint32_t nxtPh = curPh; if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; } \
           loadQK8_4x4<NW, NLAST, STG, false>(0, (T_IDX) + 1, nxtS, nxtPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0, carry); \
@@ -1274,13 +1278,22 @@ static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, 
   BalSched bal = balOn ? computeBalSched(p.n, p.items, grid) : BalSched{};
   bal.kvFirst = (fl8_3w >= 2 || (fl8_3w == 1 && useApprox)) ? 3 : flKvFirst;
   SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
+  static const int fl8_1f = getenv("AF3_FL8_1F") ? atoi(getenv("AF3_FL8_1F")) : 1;
   auto go = [&](auto rhTag, auto apTag, auto spTag, auto v8tTag) {
     constexpr int V8T_M = decltype(v8tTag)::value;
     constexpr size_t SM = (V8T_M > 0) ? SMEM8T : SMEM;
-    auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M>;
-    static thread_local bool ready = false;
-    setSmemOnce4(k, ready, SM);
-    launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, usePdl);
+    constexpr bool CAN_1F = (V8T_M > 0) && (LAST == 16 || LAST == 48);
+    if (CAN_1F && fl8_1f) {
+      auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M, CAN_1F>;
+      static thread_local bool ready = false;
+      setSmemOnce4(k, ready, SM);
+      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, usePdl);
+    } else {
+      auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M, false>;
+      static thread_local bool ready = false;
+      setSmemOnce4(k, ready, SM);
+      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, usePdl);
+    }
   };
   auto goSp = [&](auto rhTag, auto apTag, auto v8tTag) {
     if (st.on) go(rhTag, apTag, std::true_type{}, v8tTag);
