@@ -222,6 +222,11 @@ inline bool k8tOn(int n) {   // (ChatGPT: whole groups of four rows and the stoc
   static const bool noPer = !getenv("AF3_FL_PER");
   return k8tEnv() && (n & 3) == 0 && noPer;
 }
+inline bool kv8pEnv() { static const bool v = !(getenv("AF3_KV8P") && !atoi(getenv("AF3_KV8P"))); return v; }   // (#332 packed 16 KiB single-box K8+V8T, default on)
+inline bool kv8pOn(int n) {
+  static const bool noPer = !getenv("AF3_FL_PER");
+  return kv8pEnv() && (n & 3) == 0 && noPer;
+}
 inline bool biasTEnv() { static const bool v = !(getenv("AF3_BIAST") && !atoi(getenv("AF3_BIAST"))); return v; }   // (#333, default on)
 inline bool v8onlyEnv() { static const bool v = !(getenv("AF3_V8ONLY") && !atoi(getenv("AF3_V8ONLY"))); return v; }   // (default on: SXM 600 -31ms, 1000 -84ms, 1400 -194ms)
 // (the producers' window: the default dispatch of the 8-bit flash kernels that read V^T - 4x4 at AF3_PV8 >= 3, non-solo 4x2 at >= 5;

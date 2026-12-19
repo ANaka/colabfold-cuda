@@ -802,7 +802,7 @@ struct ParamsTG {
   bool v8t = false; uint32_t v8sc = 0x4c004c00u;   // (the f16 V's factor to V/16, a power of two as f16x2)
   bool v8only = false;   // (AF3_V8ONLY: no f16 V store - fl90::V8T_ONLY; with it no qkvg K8 store either)
   CUtensorMap mk8t;          // (K8T: e4m3 K; Blk32K when !K8: f16 [rg4*4+h][8*T][64][32] SW64)
-  int k8tT = 0; bool k8tOn = false;
+  int k8tT = 0; bool k8tOn = false, kv8p = false;
   bool blk32kOn = false, blk32kOnly = false;
 };
 
@@ -1426,8 +1426,14 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
           barSync(1 + wg);
           if (issuer) {
-            asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"   // (ChatGPT: one 4D box)
-                         :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(0), "r"(4 * ((j0) / 64) + ((i) & 3)), "r"((i) & ~3) : "memory");
+            if (p.kv8p) {
+              const int z = (i >> 2) * p.k8tT + (j0 / 64), r = i & 3;
+              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                           :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(32 * z + 4 * r), "r"(0) : "memory");
+            } else {
+              asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"   // (ChatGPT: one 4D box)
+                           :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(0), "r"(4 * ((j0) / 64) + ((i) & 3)), "r"((i) & ~3) : "memory");
+            }
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
         }
@@ -1539,8 +1545,14 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
         if (issuer) {
-          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                       :: "l"(&p.mv8t), "r"(ysA), "r"(0), "r"(2 * j0), "r"(i) : "memory");
+          if (p.kv8p) {
+            const int z = (i >> 2) * p.k8tT + (j0 / 64), r = i & 3;
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(&p.mv8t), "r"(ysA), "r"(128 * r), "r"(8 * z + 4), "r"(0) : "memory");
+          } else {
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(&p.mv8t), "r"(ysA), "r"(0), "r"(2 * j0), "r"(i) : "memory");
+          }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
       }
@@ -1679,15 +1691,25 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     fl90::BLK32K_ONLY = false;
     if (fl90::v8tWindow(L, pv8) && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && lfmath::allowApprox() && !fl90::PV_HACC_OFF) {
       const int T = (L + 63) / 64;
-      const bool k8t = fl90::k8tOn(L);
-      uint8_t* buf = fl90::v8tScratch(0, (size_t)(1 + (int)k8t) * L * T * 8192u);   // (V^T, plus K8T only when AF3_K8T=1)
+      const bool kv8p = fl90::kv8pOn(L);
+      const bool k8t = kv8p || fl90::k8tOn(L);
+      uint8_t* buf = fl90::v8tScratch(0, (size_t)(1 + (int)k8t) * L * T * 8192u);   // (V^T, plus K8T when AF3_K8T=1 or AF3_KV8P=1)
       if (buf) {
-        if (k8t)
-          p.mk8t = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf + (size_t)L * T * 8192u, { 32, 64, (uint64_t)4 * T, (uint64_t)L }, { 32, 2048, (uint64_t)8192 * T },
-                              { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
+        if (kv8p) {
+          const uint64_t RT = (uint64_t)(L >> 2) * (uint64_t)T;
+          p.mk8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf, { 128, 32 * RT, 4 }, { 512, 16384 * RT },
+                              { 128, 4, 4 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+          p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf, { 512, 8 * RT, 4 }, { 2048, 16384 * RT },
+                              { 128, 4, 4 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+          p.kv8p = true;
+        } else {
+          if (k8t)
+            p.mk8t = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf + (size_t)L * T * 8192u, { 32, 64, (uint64_t)4 * T, (uint64_t)L }, { 32, 2048, (uint64_t)8192 * T },
+                                { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
+          p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf, { 64, (uint64_t)T * 128, (uint64_t)L }, { 64, (uint64_t)T * 8192 },
+                              { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+        }
         p.k8tT = T; p.k8tOn = k8t;
-        p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf, { 64, (uint64_t)T * 128, (uint64_t)L }, { 64, (uint64_t)T * 8192 },
-                            { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
         const __half2 sc = __float2half2_rn(0.0625f / p.vs);
         p.v8sc = *reinterpret_cast<const uint32_t*>(&sc);
         p.v8t = true;

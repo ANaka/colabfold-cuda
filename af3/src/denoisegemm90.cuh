@@ -5048,7 +5048,9 @@ inline int zy8N96(int M) {
 inline void runFp8OutZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha) {
   static const bool out8N64 = !(getenv("AF3_OUT8_N64") && !atoi(getenv("AF3_OUT8_N64")));
   if (const int n96 = zy8N96(M)) {
-    if (n96 == 1) launchFp8ZeroYTile<1, 96, 6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+    // (seven stages for six K chunks: the seventh is never filled, but at 143,488 B of shared memory the call is ~0.3 us shorter
+    //  than at 123,008 B on a 200-token fold - measured, GH200 12-19, stages 6 | 7 | 8 = 190.1 | 188.7 | 190.3 ms of diffusion)
+    if (n96 == 1) launchFp8ZeroYTile<1, 96, 7, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
     else          launchFp8ZeroYTile<2, 96, 5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   }
   else if (M <= 1408 && out8N64 && ((M + 127) / 128) * 12 <= smCount())
@@ -5066,7 +5068,8 @@ inline bool useFp8DownZy(int M, int K, int N, const half* out) {
 }
 inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha) {
   if (const int n96 = zy8N96(M)) {
-    if (n96 == 1) launchFp8ZeroYTile<1, 96, 8, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+    // (six stages = half of the twelve K chunks in flight: stages 4 | 6 | 7 | 8 | 11 = 196.3 | 189.9 | 190.3 | 192.3 | 194.8 ms)
+    if (n96 == 1) launchFp8ZeroYTile<1, 96, 6, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
     else          launchFp8ZeroYTile<2, 96, 5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   }
   else if (M <= 1408) launchFp8ZeroY1Wg<8, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
