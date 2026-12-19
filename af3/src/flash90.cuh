@@ -46,7 +46,7 @@ struct PvHaccPlan {
   float vScale() const { return vScaleK > 0 ? ldexpf(1.f, -vScaleK) : 1.f; }
 };
 inline int pvHaccVScaleK() {
-  static const int kEnv = getenv("AF3_FL_PV_VSCALE_K") ? atoi(getenv("AF3_FL_PV_VSCALE_K")) : 4;
+  static const int kEnv = getenv("AF3_FL_PV_VSCALE_K") ? atoi(getenv("AF3_FL_PV_VSCALE_K")) : 5;
   return kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
 }
 inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
