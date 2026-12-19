@@ -1577,15 +1577,16 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     static const int pad8 = [] { const int v = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64; return (v > 0 && v % 16 == 0) ? v : 64; }();
     if (opm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
   }
-  // (Hopper 16-bit 128-pair fused OPM: contraction + output projection + bf16 pair update in one kernel)
-  bool opm16Fused = false;
+  // (Hopper 16-bit 128-pair / 192-pair fused OPM: contraction + output projection + bf16 pair update in one kernel)
+  bool opm16Fused = false, opm16_3Wg = false;
   int Sp16 = 0, np16 = 0;
   if constexpr (std::is_same_v<T, half>) {
     if (!opm8 && hopperKernels()
         && opmFused90::canRun(t.p16, n, S, Cm, O, C, hasW(pre + ".leftProjectionBias"), sharded(t))
         && (lnGiven || Cm == 64)) {
       Sp16 = (S + 63) & ~63;
-      np16 = (n + 15) & ~15;
+      opm16_3Wg = opmFused90::canRun3Wg(lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, n);
+      np16 = opm16_3Wg ? (((n + 23) / 24) * 24) : ((n + 15) & ~15);
       const size_t lr16Bytes = (size_t)2 * np16 * O * Sp16 * sizeof(half);
       if (roomFor(lr16Bytes, {"opm.lr16", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"}))
         opm16Fused = true;
@@ -1622,12 +1623,19 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       Lt16 = lr16; Rt16 = lr16 + (size_t)np16 * O * Sp16;
       std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                            {pre + ".rightProjection", Cm * O, false}});
+      float scL = 1.f, scR = 1.f;
+      if (opm16_3Wg) {
+        const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+        const int shL = shift / 2, shR = shift - shL;
+        scL = std::ldexp(1.f, -shL); scR = std::ldexp(1.f, -shR);
+      }
       opmFused90::tu_runIn(t.msa, lnGiven,
                            lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
                            lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
                            Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt16, Rt16, S, Sp16, n, Cm,
                            lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
-                           (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr, STREAM, pdlOn());
+                           (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr, STREAM, pdlOn(),
+                           np16, scL, scR);
     }
   } else if (fusedIn) {
     if constexpr (std::is_same_v<T, half>) {
@@ -1684,9 +1692,11 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     if (opm16Fused) {
       const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
       const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
+      unsigned* ovf = nullptr;
+      if (opm16_3Wg) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
       opmFused90::tu_runFused(Lt16, Rt16, ptc::kMajor(Wh(pre + ".outputW"), O * O, C),
                               W(pre + ".outputB"), norm, pairBase(t), n, Sp16, down, up, after,
-                              STREAM, pdlOn());
+                              STREAM, pdlOn(), opm16_3Wg, ovf);
       return;
     }
   }

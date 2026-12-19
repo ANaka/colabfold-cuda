@@ -677,6 +677,9 @@ struct ParamsTG {
   float vs = 1.f;
   int pf = 0;
   bool edgeFirst = false;
+  CUtensorMap mv8t;
+  bool v8t = false, v8tOnly = false;
+  uint32_t v8sc = 0x3c003c00u;
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -1211,6 +1214,39 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         }
         return;
       }
+      if constexpr (K8 && Q8) {
+        if (blk == 2 && p.v8t && !isEdge && p.v8tOnly) {
+        const uint32_t ysA = su(Ys);
+        const float vs = p.vs;
+        const uint32_t v8sc = p.v8sc;
+        const uint32_t kOff = (uint32_t)(16 * wiw + 4 * (g >> 1));
+        const uint32_t sel1 = (g & 1) ? 0x7351u : 0x6240u;
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          uint32_t hA = packH(vs * acc[4 * nb],     vs * acc[4 * nb + 1]);
+          uint32_t hB = packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]);
+          asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(hA) : "r"(hA), "r"(v8sc));
+          asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(hB) : "r"(hB), "r"(v8sc));
+          uint16_t eA, eB;
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(eA) : "r"(hA));
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(eB) : "r"(hB));
+          const uint32_t z = (uint32_t)eA | ((uint32_t)eB << 16);
+          const uint32_t o1 = __shfl_xor_sync(~0u, z, 4);
+          const uint32_t u = (g & 1) ? __byte_perm(o1, z, sel1) : __byte_perm(z, o1, sel1);
+          const int c = 8 * nb + 2 * q + (g & 1);
+          const uint32_t addr = ysA + (uint32_t)c * 64u + (kOff ^ (((uint32_t)(c >> 1) & 3u) << 4));
+          asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(addr), "r"(u) : "memory");
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + wg);
+        if (issuer) {
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(&p.mv8t), "r"(ysA), "r"(0), "r"(2 * j0), "r"(i) : "memory");
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
+        return;
+        }
+      }
       if (blk == 0 && p.q16s != 0.f) {
         const float q16s = p.q16s;
 #pragma unroll
@@ -1262,6 +1298,50 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
                        :: "l"(&p.mo), "r"(su(Ys) + 8192u), "r"(blk * 128 + 64), "r"(j0), "r"(i) : "memory");
         }
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+      }
+      if constexpr (K8 && Q8) {
+        if (blk == 2 && p.v8t && !isEdge) {
+        uint32_t vr[32];
+        const uint32_t ysA = su(Ys);
+#pragma unroll
+        for (int dg = 0; dg < 4; ++dg) {
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const int pos = 8 * (4 * j + (lane >> 3)) + (lane & 7);
+            const uint32_t cc = (uint32_t)((wiw & 1) * 4 + dg);
+            const uint32_t a = ysA + (uint32_t)(wiw >> 1) * 8192u + (uint32_t)pos * 128u + ((cc ^ (uint32_t)(pos & 7)) << 4);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(vr[8 * dg + 4 * j]), "=r"(vr[8 * dg + 4 * j + 1]), "=r"(vr[8 * dg + 4 * j + 2]), "=r"(vr[8 * dg + 4 * j + 3])
+                         : "r"(a) : "memory");
+          }
+        }
+        barSync(1 + wg);
+        if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        barSync(1 + wg);
+#pragma unroll
+        for (int dg = 0; dg < 4; ++dg) {
+          uint32_t e[8];
+#pragma unroll
+          for (int kb = 0; kb < 8; ++kb) {
+            uint32_t h; uint16_t e16;
+            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h) : "r"(vr[8 * dg + kb]), "r"(p.v8sc));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(e16) : "r"(h));
+            e[kb] = e16;
+          }
+          const int c = 32 * wiw + 8 * dg + g;
+          const uint32_t swz = (uint32_t)((c >> 1) & 3) << 4;
+#pragma unroll
+          for (int qq = 0; qq < 4; ++qq)
+            asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(ysA + (uint32_t)c * 64u + ((uint32_t)(16 * qq + 4 * q) ^ swz)), "r"(e[2 * qq] | (e[2 * qq + 1] << 16)) : "memory");
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + wg);
+        if (issuer) {
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(&p.mv8t), "r"(ysA), "r"(0), "r"(2 * j0), "r"(i) : "memory");
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
+        }
       }
     };
     if (k == 0) barWait(wBarQ, 0);
@@ -1388,6 +1468,23 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   p.q16s = q16Pre ? FUSE_GIN.qs : 0.f;
   FUSE_GIN.vScale = fl90::pvHaccVScale(L, FUSE_GIN.heads, 32, FUSE_GIN.k8, FUSE_GIN.q8);
   p.vs = FUSE_GIN.vScale;
+  {
+    fl90::V8T_BUF = nullptr;
+    const int pv8 = fl90::pv8Level();
+    if (pv8 >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32)) {
+      const int T = (L + 63) / 64;
+      uint8_t* buf = fl90::v8tScratch((size_t)L * T * 8192u);
+      if (buf) {
+        p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf, { 64, (uint64_t)T * 128, (uint64_t)L },
+                            { 64, (uint64_t)T * 8192 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+        const __half2 sc = __float2half2_rn(0.0625f / p.vs);
+        p.v8sc = *reinterpret_cast<const uint32_t*>(&sc);
+        p.v8t = true;
+        p.v8tOnly = (pv8 >= 5);
+        fl90::V8T_BUF = buf; fl90::V8T_L = L; fl90::V8T_T = T;
+      }
+    }
+  }
   { static const int pf = getenv("AF3_TG_PF") ? atoi(getenv("AF3_TG_PF")) : 1; p.pf = pf; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   { static const int ef = getenv("AF3_TG_EDGE") ? atoi(getenv("AF3_TG_EDGE")) : -1;

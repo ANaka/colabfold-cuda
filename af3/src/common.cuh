@@ -167,6 +167,22 @@ inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
 inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
 }
 inline bool approxOn() { return lfmath::allowApprox(); }
+namespace fl90 {
+inline uint8_t* v8tScratch(size_t need) {
+  static LF_TLS uint8_t* buf = nullptr;
+  static LF_TLS size_t cap = 0;
+  if (need > cap && !capturingNow()) {
+    uint8_t* nb = nullptr;
+    if (cudaMalloc(&nb, need) == cudaSuccess) {
+      if (buf) CK(cudaFree(buf));
+      buf = nb; cap = need;
+    } else {
+      cudaGetLastError();
+    }
+  }
+  return need <= cap ? buf : nullptr;
+}
+}
 // Taken out of argv (argc and argv rewritten), whichever port's command line it is.
 inline void processSettings(int& argc, char** argv) {
   ProcessSettings& s = processSettingsHeld();

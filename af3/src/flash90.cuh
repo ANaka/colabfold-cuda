@@ -133,6 +133,26 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     return pl;
   }
 }
+inline LF_TLS const uint8_t* V8T_BUF = nullptr;
+inline LF_TLS int V8T_L = 0, V8T_T = 0;
+// AF3_PV8: 0 off, 3 row PV8T, 4 row+col PV8T, 5 (default) row+col PV8T + skip redundant FP16 V stores in producers.
+inline int pv8Level() {
+  static const int v = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 5;
+  return v;
+}
+inline bool pv8tWillConsume(int n, int heads, int D) {
+#if defined(LF_FLASH90_TU)
+  const bool ap = approxOn();
+#else
+  const bool ap = lfmath::allowApprox();
+#endif
+  if (pv8Level() < 3 || !ap || PV_HACC_OFF || PV_HACC_HOLD) return false;
+  if (D != 32 || heads != 4 || n < 577 || n > 2048) return false;
+  static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
+  if (!fl192s) return false;
+  const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
+  return pl.use4x3 && pl.use4x4 && pl.mode == 2 && pl.vScaleK > 0;
+}
 inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
 }
@@ -823,6 +843,8 @@ inline CUtensorMap map3L2p(CUtensorMapDataType t, const void* ptr, std::array<ui
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
           size_t ors, size_t ops, size_t irs = 0, size_t ips = 0) {
+  const uint8_t* v8tBuf = V8T_BUF; const int v8tL = V8T_L, v8tT = V8T_T;
+  V8T_BUF = nullptr;
   using L = RBLay<R, NST, D, false, false, false, false>;
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "flash90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
@@ -1181,6 +1203,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
                 const int pShift = (pl8.vScaleK > 0) ? 0 : (n > 1400 ? 3 : 0);
                 if (pl8.use4x4 && pl8.mode == 2 && pShift == 0) {
+                  if (v8tBuf && v8tL == n && rows == (size_t)n && pv8tWillConsume(n, heads, D)) {
+                    p.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, v8tBuf + at * (size_t)v8tT * 8192u,
+                                   { 64, (uint64_t)v8tT * 128, (uint64_t)r }, { 64, (uint64_t)v8tT * 8192 },
+                                   { 64, 32, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, kvL2);
+                    p.pv8t = true;
+                  }
                   const int qtp4 = (qt1 + 3) / 4;
                   p.items = qtp4 * rg4 * heads;
                   launchStreamRows8_4x4TU(p, sms, last, useRh8, pl8.mode, pShift, STREAM, usePdl3);

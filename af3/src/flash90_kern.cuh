@@ -76,6 +76,7 @@ struct Params {
   bool noGate;               // (GATE_OUT: no gate tiles, O left ungated)
   bool qPre = false;         // (f16 queries already prescaled by scale*LOG2E in producer)
   bool approx = false;       // (--approx: functional/algorithmic approximations, off by default)
+  bool pv8t = false;         // (--approx PV8T: p.mg holds pre-transposed e4m3 V^T [rows][T*128][64] SW64)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
 };
 
