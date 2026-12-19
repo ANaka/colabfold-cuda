@@ -2548,7 +2548,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
   const uint32_t stageD = stageB >> 4;
   const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   if (tid == 0) {
-    for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 16); }
+    for (int s = 0; s < NST; ++s) { barInit(full + s, 2); barInit(empty + s, 16); }
     barInit(qFull, 1); barInit(qRead, 16); barInit(gFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
@@ -2561,136 +2561,193 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   }
   __syncthreads();
-  PDL_WAIT(); PDL_TRIGGER();
 
   if (wg == 4) {
     if constexpr (PIPE) { asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory"); }
-    if ((tid & 127) == 0) {
-      uint32_t u = 0, k = 0, pph = 0, pStOff = 0;
-      int ps = 0;
-      const int gTrig = tiles > 2 ? 1 : (tiles - 1);
-      auto advP = [&]() {
-        ++u;
-        if (++ps == nst) { ps = 0; pph ^= 1u; pStOff = 0u; }
-        else pStOff += stageB;
-      };
-      for (int item = (int)blockIdx.x; item < p.items; item += (int)gridDim.x, ++k) {
-        if (k > 0) barWait(qEmpty, (k - 1) & 1);
-        const uint32_t qg = su(smem) + L::QGS;
-        if (item < nReg) {
-          const int h = item / regPerH, loc = item - h * regPerH;
-          const int pairLim = p.pack ? (2 * QGP) : (2 * QGN2);
-          const int qgn2 = p.pack ? QGP : QGN2;
-          const bool isQuad = loc >= pairLim;
-          barExpect(qFull, L::Q_B);
-          if (!isQuad) {
-            const int sp = loc / qgn2, qg0 = (loc - sp * qgn2) * 2;
-            const int r0 = sp * 2, r1 = r0 + 1;
-            tma3(qg + 0 * KV_B, &p.mg, qFull, h * D, (qg0 + 0) * BQ, r0);
-            tma3(qg + 1 * KV_B, &p.mg, qFull, h * D, (qg0 + 1) * BQ, r0);
-            tma3(qg + 2 * KV_B, &p.mg, qFull, h * D, (qg0 + 0) * BQ, r1);
-            tma3(qg + 3 * KV_B, &p.mg, qFull, h * D, (qg0 + 1) * BQ, r1);
+    const int pTid = tid & 127;
+    if (pTid == 0) {
+        if (!p.biasPre) { PDL_WAIT(); }
+        uint32_t u = 0, pph = 0, pStOff = 0;
+        int ps = 0;
+        auto advP = [&]() {
+          ++u;
+          if (++ps == nst) { ps = 0; pph ^= 1u; pStOff = 0u; }
+          else pStOff += stageB;
+        };
+        for (int item = (int)blockIdx.x; item < p.items; item += (int)gridDim.x) {
+          if (item < nReg) {
+            const int h = item / regPerH, loc = item - h * regPerH;
+            const int pairLim = p.pack ? (2 * QGP) : (2 * QGN2);
+            const int qgn2 = p.pack ? QGP : QGN2;
+            const bool isQuad = loc >= pairLim;
+            if (!isQuad) {
+              const int sp = loc / qgn2, qg0 = (loc - sp * qgn2) * 2;
+              for (int t = 0; t < tiles; ++t) {
+                if (u >= (uint32_t)nst) barWait(empty + ps, pph ^ 1u);
+                const uint32_t st = su(smem) + pStOff;
+                barExpect(full + ps, 2 * BIAS_B);
+                tma3(st + 4 * KV_B128,          &p.mb, full + ps, t * BK, (qg0 + 0) * BQ, h);
+                tma3(st + 4 * KV_B128 + BIAS_B, &p.mb, full + ps, t * BK, (qg0 + 1) * BQ, h);
+                advP();
+              }
+            } else {
+              const int qg0 = (loc - pairLim) * 4;
+              const uint32_t bBase = uses4x1 ? (4u * KV_B128) : (2u * KV_B128);
+              for (int t = 0; t < tiles; ++t) {
+                if (u >= (uint32_t)nst) barWait(empty + ps, pph ^ 1u);
+                const uint32_t st = su(smem) + pStOff;
+                barExpect(full + ps, 4 * BIAS_B);
+#pragma unroll
+                for (int r = 0; r < 4; ++r) tma3(st + bBase + r * BIAS_B, &p.mb, full + ps, t * BK, (qg0 + r) * BQ, h);
+                advP();
+              }
+            }
+          } else if (item < nReg + p.heads) {
+            const int h = item - nReg, qtLast = QT - 1;
             for (int t = 0; t < tiles; ++t) {
               if (u >= (uint32_t)nst) barWait(empty + ps, pph ^ 1u);
               const uint32_t st = su(smem) + pStOff;
-              barExpect(full + ps, 2 * BIAS_B + 4 * KV_B);
-              tma3(st + 0 * KV_B128,          &p.mq48, full + ps, 2 * Wd + h * D, t * BK,         r0);
-              tma3(st + 1 * KV_B128,          &p.mq48, full + ps, 2 * Wd + h * D, t * BK,         r1);
-              tma3(st + 2 * KV_B128,          &p.mq48, full + ps, Wd + h * D,     t * BK,         r0);
-              tma3(st + 3 * KV_B128,          &p.mq48, full + ps, Wd + h * D,     t * BK,         r1);
-              tma3(st + 4 * KV_B128,          &p.mb,   full + ps, t * BK,         (qg0 + 0) * BQ, h);
-              tma3(st + 4 * KV_B128 + BIAS_B, &p.mb,   full + ps, t * BK,         (qg0 + 1) * BQ, h);
+              barExpect(full + ps, BIAS_B);
+              tma3(st + 8 * KV_B128, &p.mb, full + ps, t * BK, qtLast * BQ, h);
               advP();
-              if (t == gTrig) {
-                barWait(qRead, k & 1);
-                barExpect(gFull, L::Q_B);
-                tma3(qg + 0 * KV_B, &p.mg, gFull, 3 * Wd + h * D, (qg0 + 0) * BQ, r0);
-                tma3(qg + 1 * KV_B, &p.mg, gFull, 3 * Wd + h * D, (qg0 + 1) * BQ, r0);
-                tma3(qg + 2 * KV_B, &p.mg, gFull, 3 * Wd + h * D, (qg0 + 0) * BQ, r1);
-                tma3(qg + 3 * KV_B, &p.mg, gFull, 3 * Wd + h * D, (qg0 + 1) * BQ, r1);
-              }
             }
           } else {
-            const int qg0 = (loc - pairLim) * 4;
-            const uint32_t bBase = uses4x1 ? (4u * KV_B128) : (2u * KV_B128);
-#pragma unroll
-            for (int r = 0; r < 4; ++r)
-              tma3(qg + r * KV_B, &p.mg, qFull, h * D, (qg0 + r) * BQ, 4);
+            const int h0 = (item - nReg - p.heads) * 2, h1 = h0 + 1, qtLast = QT - 1;
             for (int t = 0; t < tiles; ++t) {
               if (u >= (uint32_t)nst) barWait(empty + ps, pph ^ 1u);
               const uint32_t st = su(smem) + pStOff;
-              barExpect(full + ps, 4 * BIAS_B + 2 * KV_B);
-              tma3(st + 0 * KV_B128, &p.mq48, full + ps, 2 * Wd + h * D, t * BK, 4);
-              tma3(st + 1 * KV_B128, &p.mq48, full + ps, Wd + h * D,     t * BK, 4);
-#pragma unroll
-              for (int r = 0; r < 4; ++r) tma3(st + bBase + r * BIAS_B, &p.mb, full + ps, t * BK, (qg0 + r) * BQ, h);
+              barExpect(full + ps, 2 * BIAS_B);
+              tma3(st + 4 * KV_B128,          &p.mb, full + ps, t * BK, qtLast * BQ, h0);
+              tma3(st + 4 * KV_B128 + BIAS_B, &p.mb, full + ps, t * BK, qtLast * BQ, h1);
               advP();
-              if (t == gTrig) {
-                barWait(qRead, k & 1);
-                barExpect(gFull, L::Q_B);
-#pragma unroll
-                for (int r = 0; r < 4; ++r)
-                  tma3(qg + r * KV_B, &p.mg, gFull, 3 * Wd + h * D, (qg0 + r) * BQ, 4);
-              }
-            }
-          }
-        } else if (item < nReg + p.heads) {
-          // 4 samples (0..3) x final query tile (QT-1), sharing 1 bias (72 KiB/stage, nst=2).
-          const int h = item - nReg, qtLast = QT - 1;
-          barExpect(qFull, L::Q_B);
-#pragma unroll
-          for (int r = 0; r < 4; ++r)
-            tma3(qg + r * KV_B, &p.mg, qFull, h * D, qtLast * BQ, r);
-          for (int t = 0; t < tiles; ++t) {
-            if (u >= (uint32_t)nst) barWait(empty + ps, pph ^ 1u);
-            const uint32_t st = su(smem) + pStOff;
-            barExpect(full + ps, BIAS_B + 8 * KV_B);
-#pragma unroll
-            for (int r = 0; r < 4; ++r) {
-              tma3(st + r * KV_B128,       &p.mq48, full + ps, 2 * Wd + h * D, t * BK, r);
-              tma3(st + (4 + r) * KV_B128, &p.mq48, full + ps, Wd + h * D,     t * BK, r);
-            }
-            tma3(st + 8 * KV_B128, &p.mb, full + ps, t * BK, qtLast * BQ, h);
-            advP();
-            if (t == gTrig) {
-              barWait(qRead, k & 1);
-              barExpect(gFull, L::Q_B);
-#pragma unroll
-              for (int r = 0; r < 4; ++r)
-                tma3(qg + r * KV_B, &p.mg, gFull, 3 * Wd + h * D, qtLast * BQ, r);
-            }
-          }
-        } else {
-          // Sample 4 x final query tile (QT-1) pairing adjacent heads (h0, h0+1) (48 KiB/stage, 2 live WGs).
-          const int h0 = (item - nReg - p.heads) * 2, h1 = h0 + 1, qtLast = QT - 1;
-          barExpect(qFull, 2 * KV_B);
-          tma3(qg + 0 * KV_B, &p.mg, qFull, h0 * D, qtLast * BQ, 4);
-          tma3(qg + 1 * KV_B, &p.mg, qFull, h1 * D, qtLast * BQ, 4);
-          for (int t = 0; t < tiles; ++t) {
-            if (u >= (uint32_t)nst) barWait(empty + ps, pph ^ 1u);
-            const uint32_t st = su(smem) + pStOff;
-            barExpect(full + ps, 2 * BIAS_B + 4 * KV_B);
-            tma3(st + 0 * KV_B128,          &p.mq48, full + ps, 2 * Wd + h0 * D, t * BK,      4);
-            tma3(st + 1 * KV_B128,          &p.mq48, full + ps, 2 * Wd + h1 * D, t * BK,      4);
-            tma3(st + 2 * KV_B128,          &p.mq48, full + ps, Wd + h0 * D,     t * BK,      4);
-            tma3(st + 3 * KV_B128,          &p.mq48, full + ps, Wd + h1 * D,     t * BK,      4);
-            tma3(st + 4 * KV_B128,          &p.mb,   full + ps, t * BK,          qtLast * BQ, h0);
-            tma3(st + 4 * KV_B128 + BIAS_B, &p.mb,   full + ps, t * BK,          qtLast * BQ, h1);
-            advP();
-            if (t == gTrig) {
-              barWait(qRead, k & 1);
-              barExpect(gFull, 2 * KV_B);
-              tma3(qg + 0 * KV_B, &p.mg, gFull, 3 * Wd + h0 * D, qtLast * BQ, 4);
-              tma3(qg + 1 * KV_B, &p.mg, gFull, 3 * Wd + h1 * D, qtLast * BQ, 4);
             }
           }
         }
+      } else if (pTid == 32) {
+        PDL_WAIT(); PDL_TRIGGER();
+        uint32_t u = 0, pph = 0, pStOff = 0;
+        int ps = 0;
+        auto advP = [&]() {
+          ++u;
+          if (++ps == nst) { ps = 0; pph ^= 1u; pStOff = 0u; }
+          else pStOff += stageB;
+        };
+        for (int item = (int)blockIdx.x; item < p.items; item += (int)gridDim.x) {
+          if (item < nReg) {
+            const int h = item / regPerH, loc = item - h * regPerH;
+            const int pairLim = p.pack ? (2 * QGP) : (2 * QGN2);
+            const int qgn2 = p.pack ? QGP : QGN2;
+            const bool isQuad = loc >= pairLim;
+            if (!isQuad) {
+              const int sp = loc / qgn2;
+              const int r0 = sp * 2, r1 = r0 + 1;
+              for (int t = 0; t < tiles; ++t) {
+                if (u >= (uint32_t)nst) barWait(empty + ps, pph ^ 1u);
+                const uint32_t st = su(smem) + pStOff;
+                barExpect(full + ps, 4 * KV_B);
+                tma3(st + 0 * KV_B128, &p.mq48, full + ps, 2 * Wd + h * D, t * BK, r0);
+                tma3(st + 1 * KV_B128, &p.mq48, full + ps, 2 * Wd + h * D, t * BK, r1);
+                tma3(st + 2 * KV_B128, &p.mq48, full + ps, Wd + h * D,     t * BK, r0);
+                tma3(st + 3 * KV_B128, &p.mq48, full + ps, Wd + h * D,     t * BK, r1);
+                advP();
+              }
+            } else {
+              for (int t = 0; t < tiles; ++t) {
+                if (u >= (uint32_t)nst) barWait(empty + ps, pph ^ 1u);
+                const uint32_t st = su(smem) + pStOff;
+                barExpect(full + ps, 2 * KV_B);
+                tma3(st + 0 * KV_B128, &p.mq48, full + ps, 2 * Wd + h * D, t * BK, 4);
+                tma3(st + 1 * KV_B128, &p.mq48, full + ps, Wd + h * D,     t * BK, 4);
+                advP();
+              }
+            }
+          } else if (item < nReg + p.heads) {
+            const int h = item - nReg;
+            for (int t = 0; t < tiles; ++t) {
+              if (u >= (uint32_t)nst) barWait(empty + ps, pph ^ 1u);
+              const uint32_t st = su(smem) + pStOff;
+              barExpect(full + ps, 8 * KV_B);
+#pragma unroll
+              for (int r = 0; r < 4; ++r) {
+                tma3(st + r * KV_B128,       &p.mq48, full + ps, 2 * Wd + h * D, t * BK, r);
+                tma3(st + (4 + r) * KV_B128, &p.mq48, full + ps, Wd + h * D,     t * BK, r);
+              }
+              advP();
+            }
+          } else {
+            const int h0 = (item - nReg - p.heads) * 2, h1 = h0 + 1;
+            for (int t = 0; t < tiles; ++t) {
+              if (u >= (uint32_t)nst) barWait(empty + ps, pph ^ 1u);
+              const uint32_t st = su(smem) + pStOff;
+              barExpect(full + ps, 4 * KV_B);
+              tma3(st + 0 * KV_B128, &p.mq48, full + ps, 2 * Wd + h0 * D, t * BK, 4);
+              tma3(st + 1 * KV_B128, &p.mq48, full + ps, 2 * Wd + h1 * D, t * BK, 4);
+              tma3(st + 2 * KV_B128, &p.mq48, full + ps, Wd + h0 * D,     t * BK, 4);
+              tma3(st + 3 * KV_B128, &p.mq48, full + ps, Wd + h1 * D,     t * BK, 4);
+              advP();
+            }
+          }
+        }
+      } else if (pTid == 64) {
+        PDL_WAIT();
+        uint32_t k = 0;
+        const uint32_t qg = su(smem) + L::QGS;
+        for (int item = (int)blockIdx.x; item < p.items; item += (int)gridDim.x, ++k) {
+          if (k > 0) barWait(qEmpty, (k - 1) & 1);
+          if (item < nReg) {
+            const int h = item / regPerH, loc = item - h * regPerH;
+            const int pairLim = p.pack ? (2 * QGP) : (2 * QGN2);
+            const int qgn2 = p.pack ? QGP : QGN2;
+            const bool isQuad = loc >= pairLim;
+            barExpect(qFull, L::Q_B);
+            if (!isQuad) {
+              const int sp = loc / qgn2, qg0 = (loc - sp * qgn2) * 2;
+              const int r0 = sp * 2, r1 = r0 + 1;
+              tma3(qg + 0 * KV_B, &p.mg, qFull, h * D, (qg0 + 0) * BQ, r0);
+              tma3(qg + 1 * KV_B, &p.mg, qFull, h * D, (qg0 + 1) * BQ, r0);
+              tma3(qg + 2 * KV_B, &p.mg, qFull, h * D, (qg0 + 0) * BQ, r1);
+              tma3(qg + 3 * KV_B, &p.mg, qFull, h * D, (qg0 + 1) * BQ, r1);
+              barWait(qRead, k & 1);
+              barExpect(gFull, L::Q_B);
+              tma3(qg + 0 * KV_B, &p.mg, gFull, 3 * Wd + h * D, (qg0 + 0) * BQ, r0);
+              tma3(qg + 1 * KV_B, &p.mg, gFull, 3 * Wd + h * D, (qg0 + 1) * BQ, r0);
+              tma3(qg + 2 * KV_B, &p.mg, gFull, 3 * Wd + h * D, (qg0 + 0) * BQ, r1);
+              tma3(qg + 3 * KV_B, &p.mg, gFull, 3 * Wd + h * D, (qg0 + 1) * BQ, r1);
+            } else {
+              const int qg0 = (loc - pairLim) * 4;
+#pragma unroll
+              for (int r = 0; r < 4; ++r) tma3(qg + r * KV_B, &p.mg, qFull, h * D, (qg0 + r) * BQ, 4);
+              barWait(qRead, k & 1);
+              barExpect(gFull, L::Q_B);
+#pragma unroll
+              for (int r = 0; r < 4; ++r) tma3(qg + r * KV_B, &p.mg, gFull, 3 * Wd + h * D, (qg0 + r) * BQ, 4);
+            }
+          } else if (item < nReg + p.heads) {
+            const int h = item - nReg, qtLast = QT - 1;
+            barExpect(qFull, L::Q_B);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) tma3(qg + r * KV_B, &p.mg, qFull, h * D, qtLast * BQ, r);
+            barWait(qRead, k & 1);
+            barExpect(gFull, L::Q_B);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) tma3(qg + r * KV_B, &p.mg, gFull, 3 * Wd + h * D, qtLast * BQ, r);
+          } else {
+            const int h0 = (item - nReg - p.heads) * 2, h1 = h0 + 1, qtLast = QT - 1;
+            barExpect(qFull, 2 * KV_B);
+            tma3(qg + 0 * KV_B, &p.mg, qFull, h0 * D, qtLast * BQ, 4);
+            tma3(qg + 1 * KV_B, &p.mg, qFull, h1 * D, qtLast * BQ, 4);
+            barWait(qRead, k & 1);
+            barExpect(gFull, 2 * KV_B);
+            tma3(qg + 0 * KV_B, &p.mg, gFull, 3 * Wd + h0 * D, qtLast * BQ, 4);
+            tma3(qg + 1 * KV_B, &p.mg, gFull, 3 * Wd + h1 * D, qtLast * BQ, 4);
+          }
+        }
       }
-    }
     return;
   }
 
   if constexpr (PIPE) { asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory"); }
+  PDL_WAIT();
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
@@ -4705,6 +4762,10 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   p.items = p.pack ? packedItems : origItems;
   const unsigned grid = (unsigned)std::min(p.items, sms);
   p.packFirst = p.pack ? (nReg % (int)grid) : 0;
+  static const bool tok2x2_3w = !(getenv("AF3_TOK_2X2_3W") && !atoi(getenv("AF3_TOK_2X2_3W")));
+  static const bool tok2x2_bpre = !(getenv("AF3_TOK_2X2_BPRE") && !atoi(getenv("AF3_TOK_2X2_BPRE")));
+  p.splitRel = tok2x2_3w;
+  p.biasPre = tok2x2_bpre && TOK90_BIASPRE;
   static const int tok2x2Pipe = getenv("AF3_TOK_2X2_PIPE") ? atoi(getenv("AF3_TOK_2X2_PIPE")) : 1; // 0=off, 1=pipe, 2=pipe+erel
   auto launch = [&](auto e8Tag) {
     constexpr bool E8 = decltype(e8Tag)::value;

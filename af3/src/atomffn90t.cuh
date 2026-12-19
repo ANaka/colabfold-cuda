@@ -33,6 +33,48 @@ AFT_DEVI void mmaSST(float (&d)[NA / 2], uint64_t da, uint64_t db) {
   else mmaSST96<SD>(d, da, db);
 }
 
+template <int SD>
+AFT_DEVI void mmaSST80h(uint32_t (&d)[20], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n80k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19}, %20, %21, 0, 1, 1, 0, 0;\n"
+      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),
+        "=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19])
+      : "l"(da), "l"(db));
+  } else {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n80k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19}, %20, %21, 1, 1, 1, 0, 0;\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),
+        "+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19])
+      : "l"(da), "l"(db));
+  }
+}
+template <int SD>
+AFT_DEVI void mmaSST96h(uint32_t (&d)[24], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n96k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23}, %24, %25, 0, 1, 1, 0, 0;\n"
+      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),"=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),
+        "=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),"=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23])
+      : "l"(da), "l"(db));
+  } else {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n96k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23}, %24, %25, 1, 1, 1, 0, 0;\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),
+        "+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23])
+      : "l"(da), "l"(db));
+  }
+}
+template <int SD, int NA>
+AFT_DEVI void mmaSSTh(uint32_t (&d)[NA / 4], uint64_t da, uint64_t db) {
+  if constexpr (NA == 80) mmaSST80h<SD>(d, da, db);
+  else mmaSST96h<SD>(d, da, db);
+}
+
 // four 8x8 f16 matrices, stored transposed: lane L names row (L & 7) of matrix (L >> 3)
 AFT_DEVI void stmT4(uint32_t addr, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
   asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1, %2, %3, %4};\n"
@@ -96,7 +138,7 @@ __device__ __forceinline__ uint2 selectU2(const uint2 (&a)[N], int c) {
 // S5 (OPUS 42252ea8 generalized to NA=80 and NA=96): map logical slot idx = b*NA + srow to (pos = idx/5, samp = idx%5)
 // so row = samp*q1 + pos. A consumer warp covers RW=10 (NA=80 -> NC=2) or RW=12 (NA=96 -> NC=4) rows sharing only NC
 // step-invariant conditioning rows (gate, scale, shift, tg, postMask), also unlocking REG_ACT + NST=3 on NA=96!
-template <bool HAS_TR2, int NA, bool NO_RES = false, bool SACT = false, bool FULL = false, bool REG_ACT = false, bool S5 = false, bool C16 = false>
+template <bool HAS_TR2, int NA, bool NO_RES = false, bool SACT = false, bool FULL = false, bool REG_ACT = false, bool S5 = false, bool C16 = false, bool HACC = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "mmaSST supports NA=80 or NA=96");
@@ -285,28 +327,55 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     barWait(full, 0);
     const uint32_t st = su(sStg) + (uint32_t)wg * 8192u;              // W_tr2^T rows 64 wg .. 64 wg + 63 (output channels)
     const uint64_t dSt = desc128(st), dSx = desc128(sX_u);
-    float att[NA / 2];
-    fenceF(att);
-    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-    mmaSST<0, NA>(att, dSt + 0u,             dSx + 0u);
-    mmaSST<1, NA>(att, dSt + 2u,             dSx + 2u);
-    mmaSST<1, NA>(att, dSt + 4u,             dSx + 4u);
-    mmaSST<1, NA>(att, dSt + 6u,             dSx + 6u);
-    mmaSST<1, NA>(att, dSt + 1024u + 0u,     dSx + (uint64_t)(XS >> 4) + 0u);
-    mmaSST<1, NA>(att, dSt + 1024u + 2u,     dSx + (uint64_t)(XS >> 4) + 2u);
-    mmaSST<1, NA>(att, dSt + 1024u + 4u,     dSx + (uint64_t)(XS >> 4) + 4u);
-    mmaSST<1, NA>(att, dSt + 1024u + 6u,     dSx + (uint64_t)(XS >> 4) + 6u);
-    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    float att[HACC ? 1 : NA / 2];
+    uint32_t attH[HACC ? NA / 4 : 1];
+    if constexpr (HACC) {
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+      mmaSSTh<0, NA>(attH, dSt + 0u,             dSx + 0u);
+      mmaSSTh<1, NA>(attH, dSt + 2u,             dSx + 2u);
+      mmaSSTh<1, NA>(attH, dSt + 4u,             dSx + 4u);
+      mmaSSTh<1, NA>(attH, dSt + 6u,             dSx + 6u);
+      mmaSSTh<1, NA>(attH, dSt + 1024u + 0u,     dSx + (uint64_t)(XS >> 4) + 0u);
+      mmaSSTh<1, NA>(attH, dSt + 1024u + 2u,     dSx + (uint64_t)(XS >> 4) + 2u);
+      mmaSSTh<1, NA>(attH, dSt + 1024u + 4u,     dSx + (uint64_t)(XS >> 4) + 4u);
+      mmaSSTh<1, NA>(attH, dSt + 1024u + 6u,     dSx + (uint64_t)(XS >> 4) + 6u);
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    } else {
+      fenceF(att);
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+      mmaSST<0, NA>(att, dSt + 0u,             dSx + 0u);
+      mmaSST<1, NA>(att, dSt + 2u,             dSx + 2u);
+      mmaSST<1, NA>(att, dSt + 4u,             dSx + 4u);
+      mmaSST<1, NA>(att, dSt + 6u,             dSx + 6u);
+      mmaSST<1, NA>(att, dSt + 1024u + 0u,     dSx + (uint64_t)(XS >> 4) + 0u);
+      mmaSST<1, NA>(att, dSt + 1024u + 2u,     dSx + (uint64_t)(XS >> 4) + 2u);
+      mmaSST<1, NA>(att, dSt + 1024u + 4u,     dSx + (uint64_t)(XS >> 4) + 4u);
+      mmaSST<1, NA>(att, dSt + 1024u + 6u,     dSx + (uint64_t)(XS >> 4) + 6u);
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    }
+    auto storeAtt = [&](uint32_t sAtt_u) {
+      if constexpr (HACC) {
+        fenceR(attH);
+#pragma unroll
+        for (int j = 0; j < NA / 16; ++j) {
+          const int c0 = 2 * j;
+          const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
+          stmT4(sAtt_u + (uint32_t)(atom * L::ATT_STR + (64 * wg + row0) * 2),
+                attH[2 * c0 + 0], attH[2 * c0 + 1], attH[2 * c0 + 2], attH[2 * c0 + 3]);
+        }
+      } else {
+        fenceF(att);
+#pragma unroll
+        for (int j = 0; j < NA / 16; ++j) {
+          rowsT(att, j, [&](int atom, int row0, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+            stmT4(sAtt_u + (uint32_t)(atom * L::ATT_STR + (64 * wg + row0) * 2), r0, r1, r2, r3);
+          });
+        }
+      }
+    };
     if constexpr (SACT) {
       asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-      fenceF(att);
-      const uint32_t sAtt_u = su(sAtt);
-#pragma unroll
-      for (int j = 0; j < NA / 16; ++j) {
-        rowsT(att, j, [&](int atom, int row0, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
-          stmT4(sAtt_u + (uint32_t)(atom * L::ATT_STR + (64 * wg + row0) * 2), r0, r1, r2, r3);
-        });
-      }
+      storeAtt(su(sAtt));
       asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
       if (wg == 0 && lane == 0) barArrive(empty);
 #pragma unroll
@@ -343,14 +412,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       }
     } else {
       asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-      fenceF(att);
-      const uint32_t sAtt_u = su(sAtt);
-#pragma unroll
-      for (int j = 0; j < NA / 16; ++j) {
-        rowsT(att, j, [&](int atom, int row0, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
-          stmT4(sAtt_u + (uint32_t)(atom * L::ATT_STR + (64 * wg + row0) * 2), r0, r1, r2, r3);
-        });
-      }
+      storeAtt(su(sAtt));
       asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");                 // (both halves of att; both warpgroups done with stage 0 and sX)
       if (wg == 0 && lane == 0) barArrive(empty);
 #pragma unroll 2
@@ -458,10 +520,16 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
 
   // ---- the hidden chunks, alternating between the two consumer warpgroups: g^T, v^T [64 hidden][NA] -> h^T -> o^T += W_dn^T h^T
-  float o0[NA / 2], o1[NA / 2];
+  float o0[HACC ? 1 : NA / 2], o1[HACC ? 1 : NA / 2];
+  uint32_t o0H[HACC ? NA / 4 : 1], o1H[HACC ? NA / 4 : 1];
   if (p.nChunks <= wg) {
+    if constexpr (HACC) {
 #pragma unroll
-    for (int i = 0; i < NA / 2; ++i) { o0[i] = 0.f; o1[i] = 0.f; }
+      for (int i = 0; i < NA / 4; ++i) { o0H[i] = 0u; o1H[i] = 0u; }
+    } else {
+#pragma unroll
+      for (int i = 0; i < NA / 2; ++i) { o0[i] = 0.f; o1[i] = 0.f; }
+    }
   }
   uint8_t* sH = smem + L::O_H + wg * XS;
   const uint32_t sH_u = su(sH);
@@ -472,7 +540,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     if constexpr (NST == 2) {
       if (prevS >= 0) {
         asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-        fenceF(o0); fenceF(o1);
+        if constexpr (HACC) { fenceR(o0H); fenceR(o1H); } else { fenceF(o0); fenceF(o1); }
         if (lane == 0) barArrive(empty + prevS);
         prevS = -1;
       }
@@ -480,111 +548,181 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     barWait(full + s, (hi / NST) & 1);
     const uint32_t st = su(sStg + s * STG_B);
     const uint64_t dSt = desc128(st);
-    float gv[NA / 2], vv[NA / 2];
-#if !defined(AF3_AFFNT_FAST) || AF3_AFFNT_FAST
-    // Split gv and vv into separate WGMMA groups so f16x2 SiLU(gv) overlaps behind vv WGMMA!
-    fenceF(gv);
-    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+    if constexpr (HACC) {
+      uint32_t gvH[NA / 4], vvH[NA / 4];
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 #pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
+      for (int ks = 0; ks < 2; ++ks) {
 #pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
-        const uint64_t da = dSt + (uint64_t)(ks * 1024 + kk * 2), db = dSx0 + (uint64_t)(ks * (XS >> 4) + kk * 2);
-        if (ks == 0 && kk == 0) { mmaSST<0, NA>(gv, da, db); }
-        else                    { mmaSST<1, NA>(gv, da, db); }
-      }
-    }
-    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-    fenceF(vv);
-    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-#pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
-#pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
-        const uint64_t da = dSt + 512u + (uint64_t)(ks * 1024 + kk * 2), db = dSx0 + (uint64_t)(ks * (XS >> 4) + kk * 2);
-        if (ks == 0 && kk == 0) { mmaSST<0, NA>(vv, da, db); }
-        else                    { mmaSST<1, NA>(vv, da, db); }
-      }
-    }
-    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-    asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-    fenceF(gv);
-    if (prevS >= 0) {
-      fenceF(o0); fenceF(o1);
-      if (lane == 0) barArrive(empty + prevS);
-    }
-    uint32_t sl[NA / 4];
-#pragma unroll
-    for (int i = 0; i < NA / 4; ++i) {
-      uint32_t g2 = pack2h(0.5f * gv[2 * i], 0.5f * gv[2 * i + 1]), th;
-      asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(g2));
-      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl[i]) : "r"(g2), "r"(th));
-    }
-    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-    fenceF(vv);
-    const int mi = lane >> 3, mj = lane & 7;
-#pragma unroll
-    for (int j = 0; j < NA / 16; ++j) {
-      const int c0 = 2 * j;
-      uint32_t r0, r1, r2, r3;
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(sl[2 * c0 + 0]), "r"(pack2h(vv[4 * c0 + 0], vv[4 * c0 + 1])));
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(sl[2 * c0 + 1]), "r"(pack2h(vv[4 * c0 + 2], vv[4 * c0 + 3])));
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl[2 * c0 + 2]), "r"(pack2h(vv[4 * c0 + 4], vv[4 * c0 + 5])));
-      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r3) : "r"(sl[2 * c0 + 3]), "r"(pack2h(vv[4 * c0 + 6], vv[4 * c0 + 7])));
-      const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
-      stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
-    }
-#else
-    fenceF(gv); fenceF(vv);
-    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-#pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
-#pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
-        const uint32_t wa = st + (uint32_t)(ks * 16384 + kk * 32), xb = sX_u + (uint32_t)(ks * XS + kk * 32);
-        if (ks == 0 && kk == 0) {
-          mmaSST<0, NA>(gv, desc128(wa), desc128(xb));
-          mmaSST<0, NA>(vv, desc128(wa + 8192u), desc128(xb));
-        } else {
-          mmaSST<1, NA>(gv, desc128(wa), desc128(xb));
-          mmaSST<1, NA>(vv, desc128(wa + 8192u), desc128(xb));
+        for (int kk = 0; kk < 4; ++kk) {
+          const uint64_t da = dSt + (uint64_t)(ks * 1024 + kk * 2), db = dSx0 + (uint64_t)(ks * (XS >> 4) + kk * 2);
+          if (ks == 0 && kk == 0) { mmaSSTh<0, NA>(gvH, da, db); }
+          else                    { mmaSSTh<1, NA>(gvH, da, db); }
         }
       }
-    }
-    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");   // (this chunk's up, and the previous chunk's down)
-    fenceF(gv); fenceF(vv);
-    if (prevS >= 0) {
-      fenceF(o0); fenceF(o1);
-      if (lane == 0) barArrive(empty + prevS);
-    }
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 #pragma unroll
-    for (int i = 0; i < NA / 2; ++i) { const float g = gv[i]; gv[i] = g * sigm(g) * vv[i]; }
+      for (int ks = 0; ks < 2; ++ks) {
 #pragma unroll
-    for (int j = 0; j < NA / 16; ++j) {
-      rowsT(gv, j, [&](int atom, int row0, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+        for (int kk = 0; kk < 4; ++kk) {
+          const uint64_t da = dSt + 512u + (uint64_t)(ks * 1024 + kk * 2), db = dSx0 + (uint64_t)(ks * (XS >> 4) + kk * 2);
+          if (ks == 0 && kk == 0) { mmaSSTh<0, NA>(vvH, da, db); }
+          else                    { mmaSSTh<1, NA>(vvH, da, db); }
+        }
+      }
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+      fenceR(gvH);
+      if (prevS >= 0) {
+        fenceR(o0H); fenceR(o1H);
+        if (lane == 0) barArrive(empty + prevS);
+      }
+      uint32_t sl[NA / 4];
+#pragma unroll
+      for (int i = 0; i < NA / 4; ++i) {
+        uint32_t g2, th;
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(g2) : "r"(gvH[i]), "r"(0x38003800u));
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(g2));
+        asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl[i]) : "r"(g2), "r"(th));
+      }
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+      fenceR(vvH);
+#pragma unroll
+      for (int j = 0; j < NA / 16; ++j) {
+        const int c0 = 2 * j;
+        uint32_t r0, r1, r2, r3;
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(sl[2 * c0 + 0]), "r"(vvH[2 * c0 + 0]));
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(sl[2 * c0 + 1]), "r"(vvH[2 * c0 + 1]));
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl[2 * c0 + 2]), "r"(vvH[2 * c0 + 2]));
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r3) : "r"(sl[2 * c0 + 3]), "r"(vvH[2 * c0 + 3]));
+        const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
         stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
-      });
-    }
-#endif
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
-    const uint64_t dWd = dSt + (uint64_t)(WUP_B >> 4);
-    if (h == wg) { fenceF(o0); fenceF(o1); }
-    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-    if (h == wg) {
-      mmaSST<0, NA>(o0, dWd, dSh0);
-      mmaSST<0, NA>(o1, dWd + 512u, dSh0);
-    } else {
-      mmaSST<1, NA>(o0, dWd, dSh0);
-      mmaSST<1, NA>(o1, dWd + 512u, dSh0);
-    }
+      }
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+      const uint64_t dWd = dSt + (uint64_t)(WUP_B >> 4);
+      if (h != wg) { fenceR(o0H); fenceR(o1H); }
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+      if (h == wg) {
+        mmaSSTh<0, NA>(o0H, dWd, dSh0);
+        mmaSSTh<0, NA>(o1H, dWd + 512u, dSh0);
+      } else {
+        mmaSSTh<1, NA>(o0H, dWd, dSh0);
+        mmaSSTh<1, NA>(o1H, dWd + 512u, dSh0);
+      }
 #pragma unroll
-    for (int kk = 1; kk < 4; ++kk) {
-      mmaSST<1, NA>(o0, dWd + (uint64_t)(kk * 2), dSh0 + (uint64_t)(kk * 2));
-      mmaSST<1, NA>(o1, dWd + 512u + (uint64_t)(kk * 2), dSh0 + (uint64_t)(kk * 2));
+      for (int kk = 1; kk < 4; ++kk) {
+        mmaSSTh<1, NA>(o0H, dWd + (uint64_t)(kk * 2), dSh0 + (uint64_t)(kk * 2));
+        mmaSSTh<1, NA>(o1H, dWd + 512u + (uint64_t)(kk * 2), dSh0 + (uint64_t)(kk * 2));
+      }
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    } else {
+      float gv[NA / 2], vv[NA / 2];
+#if !defined(AF3_AFFNT_FAST) || AF3_AFFNT_FAST
+      // Split gv and vv into separate WGMMA groups so f16x2 SiLU(gv) overlaps behind vv WGMMA!
+      fenceF(gv);
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+          const uint64_t da = dSt + (uint64_t)(ks * 1024 + kk * 2), db = dSx0 + (uint64_t)(ks * (XS >> 4) + kk * 2);
+          if (ks == 0 && kk == 0) { mmaSST<0, NA>(gv, da, db); }
+          else                    { mmaSST<1, NA>(gv, da, db); }
+        }
+      }
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      fenceF(vv);
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+          const uint64_t da = dSt + 512u + (uint64_t)(ks * 1024 + kk * 2), db = dSx0 + (uint64_t)(ks * (XS >> 4) + kk * 2);
+          if (ks == 0 && kk == 0) { mmaSST<0, NA>(vv, da, db); }
+          else                    { mmaSST<1, NA>(vv, da, db); }
+        }
+      }
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+      fenceF(gv);
+      if (prevS >= 0) {
+        fenceF(o0); fenceF(o1);
+        if (lane == 0) barArrive(empty + prevS);
+      }
+      uint32_t sl[NA / 4];
+#pragma unroll
+      for (int i = 0; i < NA / 4; ++i) {
+        uint32_t g2 = pack2h(0.5f * gv[2 * i], 0.5f * gv[2 * i + 1]), th;
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(g2));
+        asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl[i]) : "r"(g2), "r"(th));
+      }
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+      fenceF(vv);
+#pragma unroll
+      for (int j = 0; j < NA / 16; ++j) {
+        const int c0 = 2 * j;
+        uint32_t r0, r1, r2, r3;
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(sl[2 * c0 + 0]), "r"(pack2h(vv[4 * c0 + 0], vv[4 * c0 + 1])));
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(sl[2 * c0 + 1]), "r"(pack2h(vv[4 * c0 + 2], vv[4 * c0 + 3])));
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl[2 * c0 + 2]), "r"(pack2h(vv[4 * c0 + 4], vv[4 * c0 + 5])));
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r3) : "r"(sl[2 * c0 + 3]), "r"(pack2h(vv[4 * c0 + 6], vv[4 * c0 + 7])));
+        const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
+        stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
+      }
+#else
+      fenceF(gv); fenceF(vv);
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+          const uint32_t wa = st + (uint32_t)(ks * 16384 + kk * 32), xb = sX_u + (uint32_t)(ks * XS + kk * 32);
+          if (ks == 0 && kk == 0) {
+            mmaSST<0, NA>(gv, desc128(wa), desc128(xb));
+            mmaSST<0, NA>(vv, desc128(wa + 8192u), desc128(xb));
+          } else {
+            mmaSST<1, NA>(gv, desc128(wa), desc128(xb));
+            mmaSST<1, NA>(vv, desc128(wa + 8192u), desc128(xb));
+          }
+        }
+      }
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");   // (this chunk's up, and the previous chunk's down)
+      fenceF(gv); fenceF(vv);
+      if (prevS >= 0) {
+        fenceF(o0); fenceF(o1);
+        if (lane == 0) barArrive(empty + prevS);
+      }
+#pragma unroll
+      for (int i = 0; i < NA / 2; ++i) { const float g = gv[i]; gv[i] = g * sigm(g) * vv[i]; }
+#pragma unroll
+      for (int j = 0; j < NA / 16; ++j) {
+        rowsT(gv, j, [&](int atom, int row0, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+          stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
+        });
+      }
+#endif
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+      const uint64_t dWd = dSt + (uint64_t)(WUP_B >> 4);
+      if (h == wg) { fenceF(o0); fenceF(o1); }
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+      if (h == wg) {
+        mmaSST<0, NA>(o0, dWd, dSh0);
+        mmaSST<0, NA>(o1, dWd + 512u, dSh0);
+      } else {
+        mmaSST<1, NA>(o0, dWd, dSh0);
+        mmaSST<1, NA>(o1, dWd + 512u, dSh0);
+      }
+#pragma unroll
+      for (int kk = 1; kk < 4; ++kk) {
+        mmaSST<1, NA>(o0, dWd + (uint64_t)(kk * 2), dSh0 + (uint64_t)(kk * 2));
+        mmaSST<1, NA>(o1, dWd + 512u + (uint64_t)(kk * 2), dSh0 + (uint64_t)(kk * 2));
+      }
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     }
-    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     prevS = s;
   }
   float4 tg10[C16 ? 1 : NC];
@@ -630,16 +768,29 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   }
 #endif
   asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-  fenceF(o0); fenceF(o1);
+  if constexpr (HACC) { fenceR(o0H); fenceR(o1H); } else { fenceF(o0); fenceF(o1); }
   if (prevS >= 0 && lane == 0) barArrive(empty + prevS);
 
-  // ---- epilogue: both warpgroups' o^T -> f32 [NA][OSTR] over the stages, summed a row at a time
+  // ---- epilogue: both warpgroups' o^T -> f32 [NA][OSTR] (or f16 [NA][272] via stmatrix.trans when HACC)
   asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
-  constexpr int OSTR = L::OSTR;
+  constexpr int OSTR = L::OSTR, OSTRH = L::ATT_STR;
   float* sO0 = reinterpret_cast<float*>(smem);
   float* sO1 = sO0 + NA * OSTR;
-  float* myO = wg ? sO1 : sO0;
-  {
+  uint8_t* sO0h = smem;
+  uint8_t* sO1h = sO0h + NA * OSTRH;
+  if constexpr (HACC) {
+    const uint32_t myOh_u = su(wg ? sO1h : sO0h);
+#pragma unroll
+    for (int j = 0; j < NA / 16; ++j) {
+      const int c0 = 2 * j;
+      const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
+      stmT4(myOh_u + (uint32_t)(atom * OSTRH + row0 * 2),
+            o0H[2 * c0 + 0], o0H[2 * c0 + 1], o0H[2 * c0 + 2], o0H[2 * c0 + 3]);
+      stmT4(myOh_u + (uint32_t)(atom * OSTRH + (64 + row0) * 2),
+            o1H[2 * c0 + 0], o1H[2 * c0 + 1], o1H[2 * c0 + 2], o1H[2 * c0 + 3]);
+    }
+  } else {
+    float* myO = wg ? sO1 : sO0;
     const int g = lane >> 2, q = lane & 3;
 #pragma unroll
     for (int c = 0; c < NA / 8; ++c) {
@@ -651,6 +802,14 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     }
   }
   asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
+  auto loadO0 = [&](int srow) -> float4 {
+    if constexpr (HACC) return u2f4(*reinterpret_cast<const uint2*>(sO0h + srow * OSTRH + lane * 8));
+    else                return reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
+  };
+  auto loadO1 = [&](int srow) -> float4 {
+    if constexpr (HACC) return u2f4(*reinterpret_cast<const uint2*>(sO1h + srow * OSTRH + lane * 8));
+    else                return reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
+  };
   if constexpr (SACT) {
     if (!p.out) {
 #if defined(AF3_AFFNT_FAST) && !AF3_AFFNT_FAST
@@ -669,8 +828,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       for (int r = 0; r < RW; ++r) {
         const int srow = cwarp * RW + r, row = rowOf(r);
         if (okOf(r)) {
-          const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
-          const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
+          const float4 v0 = loadO0(srow);
+          const float4 v1 = loadO1(srow);
           float4 xv = REG_ACT ? aReg[r] : reinterpret_cast<const float4*>(sAct + srow * 128)[lane];
           const int c = ci(r);
           float4 tgv;
@@ -706,8 +865,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       for (int r = 0; r < RW; ++r) {
         const int srow = cwarp * RW + r, row = rowOf(r);
         if (okOf(r)) {
-          const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
-          const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
+          const float4 v0 = loadO0(srow);
+          const float4 v1 = loadO1(srow);
           const __half2 q0 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y), q1 = __floats2half2_rn(v0.z + v1.z, v0.w + v1.w);
           reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
               make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
@@ -719,8 +878,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     for (int r = 0; r < RW; ++r) {
       const int srow = cwarp * RW + r, row = a0 + srow;
       if (row < p.A) {
-        const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
-        const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
+        const float4 v0 = loadO0(srow);
+        const float4 v1 = loadO1(srow);
         if (p.out) {
           const __half2 q0 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y), q1 = __floats2half2_rn(v0.z + v1.z, v0.w + v1.w);
           reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
@@ -763,7 +922,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 
 // atomQkv90LnK transposed the same way: q|g from the q-normed atoms, k|v from the k-normed, each warpgroup one 128-channel
 // slice as two m64nNA products (channels 0-63 / 64-127 of W^T), stmatrix .trans back to [atom][channel], 80-atom tiles.
-template <bool PRE_NORMED, int NA, bool QKV_PRE = false, bool FULL = false, bool S5 = false, bool C16 = false>
+template <bool PRE_NORMED, int NA, bool QKV_PRE = false, bool FULL = false, bool S5 = false, bool C16 = false, bool HACC = false>
 __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "mmaSST supports NA=80 or NA=96");
@@ -1092,26 +1251,48 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
   const uint32_t sX_u = su(wg < 2 ? sXq : sXk);
   const uint32_t st = su(sW + wg * WUP_B);
   const uint64_t dSt = desc128(st), dSx = desc128(sX_u);
-  float acc0[NA / 2], acc1[NA / 2];
-  fenceF(acc0); fenceF(acc1);
-  asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+  float acc0[HACC ? 1 : NA / 2], acc1[HACC ? 1 : NA / 2];
+  uint32_t acc0H[HACC ? NA / 4 : 1], acc1H[HACC ? NA / 4 : 1];
+  if constexpr (HACC) {
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 #pragma unroll
-  for (int ks = 0; ks < 2; ++ks) {
+    for (int ks = 0; ks < 2; ++ks) {
 #pragma unroll
-    for (int kk = 0; kk < 4; ++kk) {
-      const uint64_t da = dSt + (uint64_t)(ks * 1024 + kk * 2), db = dSx + (uint64_t)(ks * (XS >> 4) + kk * 2);
-      if (ks == 0 && kk == 0) {
-        mmaSST<0, NA>(acc0, da, db);
-        mmaSST<0, NA>(acc1, da + 512u, db);
-      } else {
-        mmaSST<1, NA>(acc0, da, db);
-        mmaSST<1, NA>(acc1, da + 512u, db);
+      for (int kk = 0; kk < 4; ++kk) {
+        const uint64_t da = dSt + (uint64_t)(ks * 1024 + kk * 2), db = dSx + (uint64_t)(ks * (XS >> 4) + kk * 2);
+        if (ks == 0 && kk == 0) {
+          mmaSSTh<0, NA>(acc0H, da, db);
+          mmaSSTh<0, NA>(acc1H, da + 512u, db);
+        } else {
+          mmaSSTh<1, NA>(acc0H, da, db);
+          mmaSSTh<1, NA>(acc1H, da + 512u, db);
+        }
       }
     }
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+    fenceR(acc0H); fenceR(acc1H);
+  } else {
+    fenceF(acc0); fenceF(acc1);
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) {
+        const uint64_t da = dSt + (uint64_t)(ks * 1024 + kk * 2), db = dSx + (uint64_t)(ks * (XS >> 4) + kk * 2);
+        if (ks == 0 && kk == 0) {
+          mmaSST<0, NA>(acc0, da, db);
+          mmaSST<0, NA>(acc1, da + 512u, db);
+        } else {
+          mmaSST<1, NA>(acc0, da, db);
+          mmaSST<1, NA>(acc1, da + 512u, db);
+        }
+      }
+    }
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+    fenceF(acc0); fenceF(acc1);
   }
-  asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-  asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-  fenceF(acc0); fenceF(acc1);
 #if !defined(AF3_AQKV_FAST) || AF3_AQKV_FAST
   // Each warpgroup stages output into its own WUP_B (32 KB >= NA*OST) slice: warpgroup-local barrier only!
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
@@ -1127,12 +1308,19 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
   for (int j = 0; j < NA / 16; ++j) {
     const int c0 = 2 * j;
     const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
-    stmT4(sO_u + (uint32_t)(atom * OST + row0 * 2),
-          pack2h(acc0[4 * c0 + 0], acc0[4 * c0 + 1]), pack2h(acc0[4 * c0 + 2], acc0[4 * c0 + 3]),
-          pack2h(acc0[4 * c0 + 4], acc0[4 * c0 + 5]), pack2h(acc0[4 * c0 + 6], acc0[4 * c0 + 7]));
-    stmT4(sO_u + (uint32_t)(atom * OST + (64 + row0) * 2),
-          pack2h(acc1[4 * c0 + 0], acc1[4 * c0 + 1]), pack2h(acc1[4 * c0 + 2], acc1[4 * c0 + 3]),
-          pack2h(acc1[4 * c0 + 4], acc1[4 * c0 + 5]), pack2h(acc1[4 * c0 + 6], acc1[4 * c0 + 7]));
+    if constexpr (HACC) {
+      stmT4(sO_u + (uint32_t)(atom * OST + row0 * 2),
+            acc0H[2 * c0 + 0], acc0H[2 * c0 + 1], acc0H[2 * c0 + 2], acc0H[2 * c0 + 3]);
+      stmT4(sO_u + (uint32_t)(atom * OST + (64 + row0) * 2),
+            acc1H[2 * c0 + 0], acc1H[2 * c0 + 1], acc1H[2 * c0 + 2], acc1H[2 * c0 + 3]);
+    } else {
+      stmT4(sO_u + (uint32_t)(atom * OST + row0 * 2),
+            pack2h(acc0[4 * c0 + 0], acc0[4 * c0 + 1]), pack2h(acc0[4 * c0 + 2], acc0[4 * c0 + 3]),
+            pack2h(acc0[4 * c0 + 4], acc0[4 * c0 + 5]), pack2h(acc0[4 * c0 + 6], acc0[4 * c0 + 7]));
+      stmT4(sO_u + (uint32_t)(atom * OST + (64 + row0) * 2),
+            pack2h(acc1[4 * c0 + 0], acc1[4 * c0 + 1]), pack2h(acc1[4 * c0 + 2], acc1[4 * c0 + 3]),
+            pack2h(acc1[4 * c0 + 4], acc1[4 * c0 + 5]), pack2h(acc1[4 * c0 + 6], acc1[4 * c0 + 7]));
+    }
   }
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
 #if !defined(AF3_AQKV_FAST) || AF3_AQKV_FAST
