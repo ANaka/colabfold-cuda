@@ -3275,7 +3275,9 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     static const bool stHop = hopperKernels();
     static const int stFusedMax = getenv("AF3_ST_FUSED_MAX") ? atoi(getenv("AF3_ST_FUSED_MAX")) : stHop ? 1408 : 1024;
     static const int stQGEnv = getenv("AF3_ST_QG") ? std::max(1, std::min(2, atoi(getenv("AF3_ST_QG")))) : 0;
-    const int stQGWant = stQGEnv ? stQGEnv : stHop && n > 720 ? 2 : 1;
+    // (claude q247, GH200 #1, C153 R10 ABBA x3, bytes equal: QG 2 at 600 - trunk 8a2 903.5 -> 901.1, 16a2 1226.1 -> 1222.2; 400 level
+    // both ways - so from 513 tokens, not 721 (ChatGPT's one-K/V-fill-a-block reading))
+    const int stQGWant = stQGEnv ? stQGEnv : stHop && n > 512 ? 2 : 1;
     const int NP = (n + 63) & ~63, NW = std::min(8, NP / 64);
     static const int stBpfEnvI = getenv("AF3_ST_BPF") ? atoi(getenv("AF3_ST_BPF")) : -1;
     static const bool stPersEnv = !(getenv("AF3_ST_PERS") && !atoi(getenv("AF3_ST_PERS")));

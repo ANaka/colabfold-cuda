@@ -1254,7 +1254,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* qFull = full + NST;
-  const int tid = threadIdx.x, wg = tid >> 7, warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int n = p.n, h = (int)blockIdx.x, row = (int)blockIdx.y;
   const int qg0 = (NTILES == 7) ? (blockIdx.z == 0 ? 0 : (blockIdx.z == 1 ? 3 : 5)) : (3 * (int)blockIdx.z);
   const int actWgs = (NTILES == 7 && blockIdx.z > 0) ? 2 : 3;
@@ -1879,7 +1879,7 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* qFull = full + 4;
   uint64_t* gFull = qFull + 1;
-  const int tid = threadIdx.x, wg = tid >> 7, warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int n = p.n, h = (int)blockIdx.x, row = (int)blockIdx.y;
   const int q0 = wg * BQ;
   const bool bPre = p.biasPre;
@@ -2274,7 +2274,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* qFull = full + 4;
   uint64_t* gFull = qFull + 1;
-  const int tid = threadIdx.x, wg = tid >> 7, warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int n = p.n, h = (int)blockIdx.x, blk = (int)blockIdx.y;
   const bool shareKV = (blk < 5);
   const int nAct = shareKV ? 3 : (blk == 7 ? 1 : 2);
@@ -5792,7 +5792,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3_pv8tK(const __grid_constant__ 
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* qFull = full + NST;
   uint64_t* gFull = qFull + 1;
-  const int tid = threadIdx.x, wg = tid >> 7, warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int n = p.n, h = (int)blockIdx.x, row = (int)blockIdx.y;
   const int qg0 = (blockIdx.z == 0 ? 0 : (blockIdx.z == 1 ? 3 : 5));
   const int actWgs = (blockIdx.z > 0) ? 2 : 3;

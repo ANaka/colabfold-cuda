@@ -5903,7 +5903,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   uint64_t* empty  = full + NST;
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + QSLOTS;
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;   // (warp-uniform for ptxas, Gemini wgU: R2UR 134 -> 109; GH200 R10 8a2 kernel 1400 -13.4, 1000 -8.9, 800 0 ms a fold, bytes equal)
   const int n = p.n, heads = p.heads, Wd = heads * D, tiles = (n + BK - 1) / BK;
   const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   // (claude, #154) quads, then triples: qt1 = 4 nQuad + 3 nTrip (below: nTrip = the QUAD count, nPair = the TRIPLE

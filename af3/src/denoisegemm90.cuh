@@ -557,7 +557,7 @@ __device__ __forceinline__ void fp8TilePhase(uint8_t* sm, const Fp8P& p, int m0,
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int nch = p.K >> 7;
 
   if (tid == 0) {
@@ -771,7 +771,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
   uint8_t* sW = sm;
   uint8_t* sX = sm + ST * WB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX / BK) : (p.K / BK);
 
   if (tid == 0) {
@@ -918,7 +918,7 @@ fp8Ct2WgK(const __grid_constant__ CtP p) {
   uint8_t* sW = sm;
   uint8_t* sX = sm + ST * WB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM;
   const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
 
@@ -1022,7 +1022,7 @@ fp8ZeroY2WgK(const __grid_constant__ ZeroYP p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int n0 = (int)blockIdx.x * BN, m0 = (int)blockIdx.y * BM;
   const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
 
@@ -1121,7 +1121,7 @@ f16ZeroY2WgK(const __grid_constant__ ZeroYP p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int n0 = (int)blockIdx.x * BN, m0 = (int)blockIdx.y * BM;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
 
@@ -1415,7 +1415,7 @@ fp8ZeroY2WgN64K(const __grid_constant__ ZeroYP p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
   const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
 
@@ -1517,7 +1517,7 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
@@ -1662,7 +1662,7 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
   uint64_t* empty = full + ST;
 
-  const int tid = threadIdx.x, wg_all = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg_all = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int nTilesN = p.N >> 8;
   const int totalTiles = p.mTiles * nTilesN;
@@ -2333,7 +2333,7 @@ f16ZeroY192x96K(const __grid_constant__ ZeroYP p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int n0 = (int)blockIdx.x * BN, m0 = (int)blockIdx.y * BM;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
 
@@ -2570,7 +2570,7 @@ f16Tile192ZeroYK(const __grid_constant__ F16N256P p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
 
@@ -2684,7 +2684,7 @@ f16Tile192_3WgZeroYK(const __grid_constant__ F16N256P p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
 
@@ -2792,11 +2792,18 @@ f16Tile192_3WgZeroYK(const __grid_constant__ F16N256P p) {
 #endif
 }
 
+inline bool zyCl12On() {
+  static const bool on = !(getenv("AF3_ZY_CL12") && !atoi(getenv("AF3_ZY_CL12")));
+  return on;
+}
+
 template <int ST, int KFIX = 0>
 inline void launchF16Tile192_3Wg(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM = -1) {
   constexpr int BM = 192, BN = 192, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
   static LF_TLS bool attr = false;
+  const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
+  const bool useCl = zyCl12On() && N == 768 && (gr.y % 2) == 0;
   if (dgHaccOn(M, N)) {
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16Tile192_3WgZeroYK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
@@ -2804,7 +2811,8 @@ inline void launchF16Tile192_3Wg(const half* x, const half* wKMajorPerm32, half*
     makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
     makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 96);
     p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
-    pdlLaunch(f16Tile192_3WgZeroYK<ST, KFIX, true>, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(384), smem, p);
+    if (useCl) pdlLaunchCl2D(f16Tile192_3WgZeroYK<ST, KFIX, true>, gr, dim3(1, 2, 1), dim3(384), smem, p);
+    else       pdlLaunch(f16Tile192_3WgZeroYK<ST, KFIX, true>, gr, dim3(384), smem, p);
     return;
   }
   if (!attr) { CK(cudaFuncSetAttribute(f16Tile192_3WgZeroYK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
@@ -2812,7 +2820,8 @@ inline void launchF16Tile192_3Wg(const half* x, const half* wKMajorPerm32, half*
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
-  pdlLaunch(f16Tile192_3WgZeroYK<ST, KFIX>, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(384), smem, p);
+  if (useCl) pdlLaunchCl2D(f16Tile192_3WgZeroYK<ST, KFIX>, gr, dim3(1, 2, 1), dim3(384), smem, p);
+  else       pdlLaunch(f16Tile192_3WgZeroYK<ST, KFIX>, gr, dim3(384), smem, p);
 }
 
 // 3-WG FP16 X @ W^T (BM=192, BN=256, BK=64, 384 thr) with PERM32 + ZeroY STG.128 + PRE_W=1 + PDL.
@@ -2826,7 +2835,7 @@ f16Tile192x256_3WgZeroYK(const __grid_constant__ F16N256P p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
 
@@ -2972,7 +2981,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
   uint64_t* empty = full + ST;
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int nTilesN = p.N >> 8;
   const int totalTiles = p.mTiles * nTilesN;
@@ -3278,7 +3287,7 @@ f16Tile192_3WgWsPersistK(const __grid_constant__ F16N256P p) {
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
   uint64_t* empty = full + ST;
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int nTilesN = p.N / BN;
   const int totalTiles = p.mTiles * nTilesN;
@@ -3500,7 +3509,7 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p) {
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB256);
   uint64_t* empty = full + ST;
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int b = (int)blockIdx.x, sms = (int)gridDim.x;
   const int nWide = p.wideRows * 12, nNar = p.narRows * 16;
@@ -3815,6 +3824,8 @@ template <int ST, int KFIX = 0>
 inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM = -1) {
   constexpr int BM = 128, BN = 192, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
+  const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
+  const bool useCl = zyCl12On() && N == 768 && (gr.y % 2) == 0;
   if (dgHaccOn(M, N)) {
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16Tile192ZeroYK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
@@ -3822,7 +3833,8 @@ inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out
     makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
     makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 96);
     p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
-    pdlLaunch(f16Tile192ZeroYK<ST, KFIX, true>, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(256), smem, p);
+    if (useCl) pdlLaunchCl2D(f16Tile192ZeroYK<ST, KFIX, true>, gr, dim3(1, 2, 1), dim3(256), smem, p);
+    else       pdlLaunch(f16Tile192ZeroYK<ST, KFIX, true>, gr, dim3(256), smem, p);
     return;
   }
   static LF_TLS bool attr = false;
@@ -3831,7 +3843,8 @@ inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
-  pdlLaunch(f16Tile192ZeroYK<ST, KFIX>, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(256), smem, p);
+  if (useCl) pdlLaunchCl2D(f16Tile192ZeroYK<ST, KFIX>, gr, dim3(1, 2, 1), dim3(256), smem, p);
+  else       pdlLaunch(f16Tile192ZeroYK<ST, KFIX>, gr, dim3(256), smem, p);
 }
 
 // 1-wave FP8 X @ W^T (BM=64*NW, BN=96/192/256, BK=128) with PERM32 + ZeroY STG.128 + PRE_W=1 + PDL.
@@ -3851,7 +3864,7 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
   const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
 
@@ -4030,7 +4043,8 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8Perm32, half*
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
-  pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(128 * NW), smem, p);
+  if (zyCl12On() && (gr.y % 2) == 0) pdlLaunchCl2D(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(1, 2, 1), dim3(128 * NW), smem, p);
+  else                               pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(128 * NW), smem, p);
 }
 
 // (fable, AF3_QKVG8) the same kernel with one output scale per `blkN` columns: the token attention's [q | k | v | gate] projection
@@ -4088,7 +4102,7 @@ fp8VtTileK(const __grid_constant__ VtP p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m0 = (int)blockIdx.x * BM;
   const int smp = (int)blockIdx.y / p.nTile, t0 = ((int)blockIdx.y - smp * p.nTile) * BN;
   const int n0 = smp * p.ntok + t0;
@@ -4741,7 +4755,7 @@ mixOneWaveSplitK(const __grid_constant__ MixOWSP p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * (AB + BB8));
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m0 = (int)blockIdx.x * BM;
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
@@ -4951,7 +4965,7 @@ mixOneWave128x192K(const __grid_constant__ MixOWP p) {
   uint8_t* sA = sm;
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m0 = (int)blockIdx.x * BM;
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;

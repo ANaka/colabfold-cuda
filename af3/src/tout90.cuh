@@ -2244,19 +2244,13 @@ inline bool canFuseTin16(int L, int Lp) {
 }
 
 // ---- (Gemini/ChatGPT) fused 3-WG 16-bit toutg90K(out, prod_T = triContractTN(b16, a16)) + tin90K(in, T=true, P16 HACC HALF_G):
-// Shared 16 KB slot alternates Wg[0:64] <-> Win[192:256] (widely separated across the loop), keeping 160 KB of weights permanently
-// resident (sWo 32K + sWg1 16K + sWin7 112K) alongside 3 x 16 KB independent per-WG slabs = 230,560 B <= 232,448 B.
+// Double-buffered per-WG slabs (3 x 16 KB sP + 3 x 16 KB sXY) + resident sWo (32 KB) + sWg (32 KB) + 4-slot Win ring (64 KB) + 15 mbarriers = 230,560 B <= 232,448 B.
 // 100% pure 16-bit and bit-exact with separate toutg90K(FOLD) + tin90K(P16,3wg,fold,n64pp,pk,hacc,hg) in both 16p and 16a!
 // AF3_TOUT_TIN16_3WG=0: off (separate 16-bit toutg90K + tin90K).
 struct LayTT16_3 {
   static constexpr int R = 3;
-  static constexpr int SLAB_O = 0;                 // 3 x 16 KB = 49,152 (independent per-WG sP -> sProd -> sY -> sA/sB)
-  static constexpr int WO_O   = 49152;             // 32,768 (resident)
-  static constexpr int WG1_O  = 81920;             // 16,384 (resident Wg[64:128])
-  static constexpr int WIN7_O = 98304;             // 7 x 16,384 = 114,688 (resident Win panels {0,1,2,4,5,6,7})
-  static constexpr int SLOT_O = 212992;            // 16,384 (shared slot: Wg[0:64] <-> Win[192:256])
-  static constexpr int F_O    = 229376;            // 1,024 (128 f32 sOb + 64 u32 sGb)
-  static constexpr int BAR_O  = 230400;            // 11 mbarriers = 88 B
+  static constexpr int F_O    = 229376;            // 1,024 (128 f32 sOb + 64 u32 sGb; slabs/weights/Win ring offsets at kernel top)
+  static constexpr int BAR_O  = 230400;            // 15 mbarriers = 120 B (<= 160 B before SMEM)
   static constexpr int SMEM   = 230560;            // <= 232,448
   static constexpr int NTHR   = R * 128;
 };

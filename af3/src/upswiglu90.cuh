@@ -408,7 +408,7 @@ upSwiglu90K(const __grid_constant__ Params p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const uint32_t gmask = 0xfu << (g * 4);
   const int nch = p.K >> 7;
@@ -548,7 +548,7 @@ upSwigluPers1K(const __grid_constant__ PParams p) {
   uint64_t* bars = reinterpret_cast<uint64_t*>(sO + O_WG);
   uint64_t *full = bars, *empty = bars + ST;
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int nch = p.K >> 7;
   const int nIter = (p.numTiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
@@ -681,7 +681,7 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
   uint64_t* bars = reinterpret_cast<uint64_t*>(sO + O_WG);
   uint64_t *full = bars, *empty = bars + ST;
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int nch = p.K >> 6;
   const int nIter = (p.numTiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
@@ -832,7 +832,7 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const uint32_t gmask = 0xfu << (g * 4);
   const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
@@ -1452,7 +1452,7 @@ upSwigluF16_2WgK(const __grid_constant__ PParams p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int nch = p.K >> 6;
   const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
@@ -1583,7 +1583,7 @@ upSwigluF16_2Wg256K(const __grid_constant__ PParams p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
@@ -1767,7 +1767,7 @@ upSwigluF16_2Wg192K(const __grid_constant__ PParams p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
   const int m0 = mt * BM, c0 = nt * HALF, n0 = nt * BN;
@@ -1882,7 +1882,7 @@ upSwigluF16_3Wg192K(const __grid_constant__ PParams p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
   const int m0 = mt * BM, c0 = nt * HALF, n0 = nt * BN;
@@ -2001,7 +2001,7 @@ upSwigluF16_3Wg192x256K(const __grid_constant__ PParams p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
 
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
   const int m0 = mt * BM, c0 = nt * HALF, n0 = nt * BN;
@@ -2121,7 +2121,7 @@ upSwigluF16_192WsPersistK(const __grid_constant__ PParams p) {
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
   uint64_t* empty = full + ST;
 
-  const int tid = threadIdx.x, wg_all = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg_all = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int totalTiles = p.numTiles;
 
@@ -2284,7 +2284,7 @@ upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p) {
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB256);
   uint64_t* empty = full + ST;
 
-  const int tid = threadIdx.x, wg_all = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg_all = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int b = (int)blockIdx.x, sms = (int)gridDim.x;
   const int nWide = p.wideRows * 12, nNar = p.narRows * 16;
@@ -2509,7 +2509,7 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
   uint64_t* empty = full + ST;
 
-  const int tid = threadIdx.x, wg_all = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg_all = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int totalTiles = p.numTiles;
 
@@ -2704,7 +2704,7 @@ upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
   uint64_t* empty = full + ST;
 
-  const int tid = threadIdx.x, wg_all = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg_all = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int nTilesN = p.nTiles, totalTiles = p.numTiles;
 
