@@ -1022,7 +1022,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int wavesPlain = (n * ((n + 63) / 64) + LayGG::RW * sms - 1) / (LayGG::RW * sms);
   const int wavesEdge  = (n * (n / 64) + (n + 3) / 4 + LayGG::RW * sms - 1) / (LayGG::RW * sms);
-  const bool useEdge = (tail >= 1 && tail <= 16 && n >= 64 && wavesEdge < wavesPlain);
+  static const int pv8_e = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 5;
+  const bool useEdge = (tail >= 1 && tail <= 16 && n >= 64 && wavesEdge < wavesPlain) && !(pv8_e >= 4 && k8 && q8 && fl90::flS8_400(n));
   static const bool ggSm = !(getenv("AF3_GG_SMEM") && !atoi(getenv("AF3_GG_SMEM")));
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
   static const bool ggFoldEnv = !(getenv("AF3_GG_FOLD") && !atoi(getenv("AF3_GG_FOLD")));
@@ -1230,7 +1231,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       // (#333: with the column's 4x4 PV8T flash certain to read it - the runR guard redoes the group if not - the bias is kept in
       // the tile's own order, [h][key][query], coalesced; else the swap flips back to the stock [h][query][key])
       const int qt = (n + 63) / 64;
-      const bool biasT = want8t && fl90::biasTEnv() && n >= 769 && (qt == 13 || (n >= 961 && (qt % 4) != 1)) && fl90::v8onlySafe(p.vs);
+      const bool biasT = want8t && fl90::biasTEnv() && ((n >= 769 && (qt == 13 || (n >= 961 && (qt % 4) != 1))) || fl90::flS8_400(n) || (fl90::flS8_4x4_600() && n >= 577 && n <= 640)) && fl90::v8onlySafe(p.vs);
       p.tt = true;
       static const bool tto = !(getenv("AF3_GG_TTO") && !atoi(getenv("AF3_GG_TTO")));
       p.tto = tto;

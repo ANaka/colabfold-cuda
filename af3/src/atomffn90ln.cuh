@@ -44,6 +44,7 @@ struct QkvLnParams {
   half *qg, *kv;                    // [A][256] f16
   int A, q1; unsigned invQ; float eps;
   int lnI;                          // FULL T kernels: the LayerNorm rows' reductions interleaved (AF3_ATOM_LNI=0: a row at a time)
+  // atomQkv90Ln2K<E8> (level 2): tm_w = the four weights e4m3 [128 k][128 n][4], at scale 1 as the normed rows are
 };
 
 struct LnParams {
@@ -63,6 +64,9 @@ struct LnParams {
   bool roundOut;                    // round FFN sum via f16 before adding to act (bit-identical to deferAdd)
   half* act16Out;                   // optional [A][128] f16 copy of updated act (AF3_FUSE_HALVE=1)
   int lnI;                          // FULL T kernels: the LayerNorm rows' reductions interleaved (AF3_ATOM_LNI=0: a row at a time)
+  // atomFfn90Ln2K<E8> (level 2): tm_u = the up tiles e4m3 [128 k][128 n][nChunks], tm_dn = the down tiles e4m3 [64 k][128 n][nChunks]
+  const float* e8sc;                // [2] on the device: 1 / up scale, 1 / (e8h * down scale)
+  float e8h;                        // the scale the hidden tile is rounded at (the normed rows: as they are)
 };
 inline bool atomLnInterleaved() {
   static const bool on = !(getenv("AF3_ATOM_LNI") && !atoi(getenv("AF3_ATOM_LNI")));
@@ -1102,6 +1106,61 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 }
 
 
+// D[64 x 128 f32] (+)= A[64 x 32 e4m3] B[32 x 128 e4m3], both K-major shared-memory descriptors
+template <int SD>
+__device__ __forceinline__ void mmaQ128(float (&d)[64], uint64_t da, uint64_t db) {
+#if LF_TRI90
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, %64, %65, %66, 1, 1;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),
+      "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63])
+    : "l"(da), "l"(db), "n"(SD));
+#endif
+}
+// a shared-memory operand of 64-byte K-major rows as TMA's 64B swizzle lays them (8-row groups 512 B apart)
+__device__ __forceinline__ uint64_t desc64q(uint32_t a) {
+  return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
+}
+// two f32 -> two e4m3 (saturating), `lo` in the low byte
+__device__ __forceinline__ uint32_t pack2q(float lo, float hi) {
+  unsigned short r = 0;
+#if LF_TRI90
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(hi), "f"(lo));
+#endif
+  return r;
+}
+// The packed f16 up tiles [nUp] and down tiles [nDn] (packAtomFfnW*K's layouts, element for element) as e4m3, each weight at
+// the largest power of two that keeps its largest |w| (mx[0], mx[1]: float bits, tri90::absMaxHK's) in range; sc = the two
+// factors that take the kernel's accumulators back: 1 / (xS * up scale), 1 / (hS * down scale). No host sync.
+__global__ void packAtomFfnE8K(const half* __restrict__ up, const half* __restrict__ dn, uint8_t* __restrict__ up8,
+                               uint8_t* __restrict__ dn8, const unsigned* __restrict__ mx, float* __restrict__ sc,
+                               int nUp, int nDn, float xS, float hS) {
+  const int t = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+  if (t >= nUp + nDn) return;
+  const float mU = __uint_as_float(mx[0]), mD = __uint_as_float(mx[1]);
+  // (2^floor(log2(448 / m)) by the exponent field: exact)
+  const float sU = mU > 0.f ? __uint_as_float(__float_as_uint(448.f / mU) & 0x7f800000u) : 1.f;
+  const float sD = mD > 0.f ? __uint_as_float(__float_as_uint(448.f / mD) & 0x7f800000u) : 1.f;
+  if (t < nUp) {
+    const __nv_fp8_e4m3 v(__half2float(up[t]) * sU);
+    up8[t] = *reinterpret_cast<const uint8_t*>(&v);
+  } else {
+    const __nv_fp8_e4m3 v(__half2float(dn[t - nUp]) * sD);
+    dn8[t - nUp] = *reinterpret_cast<const uint8_t*>(&v);
+  }
+  if (t == 0) { sc[0] = 1.f / (xS * sU); sc[1] = 1.f / (hS * sD); }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // atomFfn90Ln2K (fable 12-19): atomFfn90LnK<UP = false, HAS_TR2, FAST64, S5> at TWO blocks an SM.
 // The 64-row kernel is one block an SM because its two compute warpgroups each hold a 64 x 128 f32 up tile AND a 64 x 128
@@ -1127,7 +1186,11 @@ struct Ln2Lay {
 };
 static_assert(64 * 132 * 4 <= Ln2Lay::O_BARS && 2 * (Ln2Lay::SMEM + 1024) <= 233472, "atomFfn90Ln2K shared memory");
 
-template <bool G306B, bool COND16, bool ACT16_IN, bool ACT16_OUT>
+// E8 (fable 12-19, level 2 only): the up and down products in e4m3 - the normed rows rounded as they are, the hidden tile at
+// p.e8h, the weights packed once at a power of two (packAtomFfnE8K): 4 + 2 QGMMA a chunk where the f16 form has 8 + 4 HGMMA,
+// and 24 KiB of weights a chunk where it has 48. Transition2's product, the residual, the LayerNorm and the epilogue are the
+// f16 form's. The slots keep their places (a chunk's up tile in the slot's first 16 KiB, its down tile at WUP_B).
+template <bool G306B, bool COND16, bool ACT16_IN, bool ACT16_OUT, bool E8 = false>
 __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   constexpr bool S5 = true, FAST64 = true;
@@ -1149,12 +1212,19 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
     tma3(slot0, &p.tm_up, full, 0, 0, 0);
     tma3(slot0 + 16384u, &p.tm_up, full, 64, 0, 0);
   }
+  constexpr uint32_t CH_B = E8 ? 24576u : (uint32_t)STG_B;       // a chunk's up + down tiles
   if (tid == 128) {          // chunk 0 -> slot 1
-    barExpect(full + 1, STG_B);
-    tma3(slot1, &p.tm_up, full + 1, 0, 0, 1);
-    tma3(slot1 + 16384u, &p.tm_up, full + 1, 64, 0, 1);
+    barExpect(full + 1, CH_B);
+    if constexpr (E8) {
+      tma3(slot1, &p.tm_u, full + 1, 0, 0, 0);
+    } else {
+      tma3(slot1, &p.tm_up, full + 1, 0, 0, 1);
+      tma3(slot1 + 16384u, &p.tm_up, full + 1, 64, 0, 1);
+    }
     tma3(slot1 + WUP_B, &p.tm_dn, full + 1, 0, 0, 0);
   }
+  const float invU = E8 ? __ldg(p.e8sc) : 1.f, invD = E8 ? __ldg(p.e8sc + 1) : 1.f;
+  const float cU = 0.5f * invU, kH = 0.5f * invU * invU * p.e8h;
   const int wg = __shfl_sync(~0u, tid >> 7, 0);
   const int a0 = (int)blockIdx.x * 64;
   const uint32_t sX_u = su(sX);
@@ -1282,9 +1352,13 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
     }
     __syncthreads();
     if (tid == 128) {        // every warp is past TR2's products: chunk 1's up weights over TR2's (its down tile follows the residual)
-      barExpect(full, STG_B);
-      tma3(slot0, &p.tm_up, full, 0, 0, 2);
-      tma3(slot0 + 16384u, &p.tm_up, full, 64, 0, 2);
+      barExpect(full, CH_B);
+      if constexpr (E8) {
+        tma3(slot0, &p.tm_u, full, 0, 0, 1);
+      } else {
+        tma3(slot0, &p.tm_up, full, 0, 0, 2);
+        tma3(slot0 + 16384u, &p.tm_up, full, 64, 0, 2);
+      }
     }
     const uint2* sAttU2 = reinterpret_cast<const uint2*>(sAtt);
     {
@@ -1328,6 +1402,7 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
         constexpr int r = decltype(rTag)::value;
         const int srow = cwarp * 8 + r;
         uint2 h2 = make_uint2(0u, 0u);
+        uint32_t q4 = 0u;
         if (liveOf(r)) {
           float4 v = aReg[r];
           const float mean = mean8[r];
@@ -1340,11 +1415,20 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
             sc = selF(scPre, rTag); sh = selF(shPre, rTag);
           }
           const float inv = rsqrtf(red[r] * (1.f / 128.f) + p.eps);
-          h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
-                          pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
+          if constexpr (E8) {     // (rounded as they are: |x| < 448, and e4m3's subnormal step 2^-10 is far below its 3-bit rounding of a row's larger values)
+            q4 = pack2q(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y) |
+                 (pack2q(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w) << 16);
+          } else {
+            h2 = make_uint2(pack2h(sc.x * (v.x * inv) + sh.x, sc.y * (v.y * inv) + sh.y),
+                            pack2h(sc.z * (v.z * inv) + sh.z, sc.w * (v.w * inv) + sh.w));
+          }
         }
-        const uint32_t off = slab * 8192u + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
-        *reinterpret_cast<uint2*>(sX + off) = h2;
+        if constexpr (E8) {      // a row = 128 bytes, one 128B-swizzled line: this thread's four channels
+          *reinterpret_cast<uint32_t*>(sX + (uint32_t)srow * 128u + ((((uint32_t)lane >> 2) ^ ((uint32_t)srow & 7u)) << 4) + ((uint32_t)lane & 3u) * 4u) = q4;
+        } else {
+          const uint32_t off = slab * 8192u + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+          *reinterpret_cast<uint2*>(sX + off) = h2;
+        }
       };
       storeXT(std::integral_constant<int, 0>{}); storeXT(std::integral_constant<int, 1>{});
       storeXT(std::integral_constant<int, 2>{}); storeXT(std::integral_constant<int, 3>{});
@@ -1369,24 +1453,44 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
       barWait(full + s, (c == 1 || c == 2) ? 1u : 0u);
       fenceF(gv);
       asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-      mmaSS128<0>(gv, desc128(sX_u + 0u),         desc128(st + 0u));
-      mmaSS128<1>(gv, desc128(sX_u + 32u),        desc128(st + 32u));
-      mmaSS128<1>(gv, desc128(sX_u + 64u),        desc128(st + 64u));
-      mmaSS128<1>(gv, desc128(sX_u + 96u),        desc128(st + 96u));
-      mmaSS128<1>(gv, desc128(sX_u + 8192u + 0u), desc128(st + 16384u + 0u));
-      mmaSS128<1>(gv, desc128(sX_u + 8192u + 32u),desc128(st + 16384u + 32u));
-      mmaSS128<1>(gv, desc128(sX_u + 8192u + 64u),desc128(st + 16384u + 64u));
-      mmaSS128<1>(gv, desc128(sX_u + 8192u + 96u),desc128(st + 16384u + 96u));
+      if constexpr (E8) {
+        mmaQ128<0>(gv, desc128(sX_u + 0u),  desc128(st + 0u));
+        mmaQ128<1>(gv, desc128(sX_u + 32u), desc128(st + 32u));
+        mmaQ128<1>(gv, desc128(sX_u + 64u), desc128(st + 64u));
+        mmaQ128<1>(gv, desc128(sX_u + 96u), desc128(st + 96u));
+      } else {
+        mmaSS128<0>(gv, desc128(sX_u + 0u),         desc128(st + 0u));
+        mmaSS128<1>(gv, desc128(sX_u + 32u),        desc128(st + 32u));
+        mmaSS128<1>(gv, desc128(sX_u + 64u),        desc128(st + 64u));
+        mmaSS128<1>(gv, desc128(sX_u + 96u),        desc128(st + 96u));
+        mmaSS128<1>(gv, desc128(sX_u + 8192u + 0u), desc128(st + 16384u + 0u));
+        mmaSS128<1>(gv, desc128(sX_u + 8192u + 32u),desc128(st + 16384u + 32u));
+        mmaSS128<1>(gv, desc128(sX_u + 8192u + 64u),desc128(st + 16384u + 64u));
+        mmaSS128<1>(gv, desc128(sX_u + 8192u + 96u),desc128(st + 16384u + 96u));
+      }
       asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
       asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
       fenceF(gv);
       // SwiGLU, and the hidden tile [64 rows][64 k] f16 into the slot's first 8 KiB as an SW128 A operand (the up weights are dead)
+      // (E8: e4m3 at p.e8h into the first 4 KiB, 64-byte rows under the 64B swizzle)
       uint8_t* hS = smem + (s ? Ln2Lay::O_S1 : Ln2Lay::O_S0);
 #pragma unroll
       for (int cc = 0; cc < 8; ++cc) {
-        auto sw = [&](int k) { const float gg = gv[4 * cc + k]; return gg * sigm(gg) * gv[32 + 4 * cc + k]; };
-        *reinterpret_cast<uint32_t*>(hS + rAE * 128 + ((cc ^ (rAE & 7)) << 4) + qE * 4) = pack2h(sw(0), sw(1));
-        *reinterpret_cast<uint32_t*>(hS + rBE * 128 + ((cc ^ (rBE & 7)) << 4) + qE * 4) = pack2h(sw(2), sw(3));
+        if constexpr (E8) {
+          // (g = G invU, v = V invU: h e8h = G sigmoid(G invU) V (invU^2 e8h), and the sigmoid is 0.5 tanh(0.5 g) + 0.5: both
+          //  factors go into its constants - no multiply more than the f16 form)
+          auto sw = [&](int k) {
+            const float G = gv[4 * cc + k];
+            float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(cU * G));
+            return G * fmaf(kH, th, kH) * gv[32 + 4 * cc + k];
+          };
+          *reinterpret_cast<uint16_t*>(hS + rAE * 64 + (((cc >> 1) ^ ((rAE >> 1) & 3)) << 4) + (cc & 1) * 8 + qE * 2) = (uint16_t)pack2q(sw(0), sw(1));
+          *reinterpret_cast<uint16_t*>(hS + rBE * 64 + (((cc >> 1) ^ ((rBE >> 1) & 3)) << 4) + (cc & 1) * 8 + qE * 2) = (uint16_t)pack2q(sw(2), sw(3));
+        } else {
+          auto sw = [&](int k) { const float gg = gv[4 * cc + k]; return gg * sigm(gg) * gv[32 + 4 * cc + k]; };
+          *reinterpret_cast<uint32_t*>(hS + rAE * 128 + ((cc ^ (rAE & 7)) << 4) + qE * 4) = pack2h(sw(0), sw(1));
+          *reinterpret_cast<uint32_t*>(hS + rBE * 128 + ((cc ^ (rBE & 7)) << 4) + qE * 4) = pack2h(sw(2), sw(3));
+        }
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       if (lane == 0) barArrive(hf + s);
@@ -1402,25 +1506,39 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
       barWait(hf + s, (uint32_t)(c >> 1));
       fenceF(o);
       asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-      mmaSS128<1>(o, desc128(st + 0u),  desc128(st + (uint32_t)WUP_B + 0u));
-      mmaSS128<1>(o, desc128(st + 32u), desc128(st + (uint32_t)WUP_B + 32u));
-      mmaSS128<1>(o, desc128(st + 64u), desc128(st + (uint32_t)WUP_B + 64u));
-      mmaSS128<1>(o, desc128(st + 96u), desc128(st + (uint32_t)WUP_B + 96u));
+      if constexpr (E8) {
+        mmaQ128<1>(o, desc64q(st + 0u),  desc64q(st + (uint32_t)WUP_B + 0u));
+        mmaQ128<1>(o, desc64q(st + 32u), desc64q(st + (uint32_t)WUP_B + 32u));
+      } else {
+        mmaSS128<1>(o, desc128(st + 0u),  desc128(st + (uint32_t)WUP_B + 0u));
+        mmaSS128<1>(o, desc128(st + 32u), desc128(st + (uint32_t)WUP_B + 32u));
+        mmaSS128<1>(o, desc128(st + 64u), desc128(st + (uint32_t)WUP_B + 64u));
+        mmaSS128<1>(o, desc128(st + 96u), desc128(st + (uint32_t)WUP_B + 96u));
+      }
       asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
       asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
       fenceF(o);
       if (tid == 128 && c < 2) {       // the slot is free: chunk c + 2
-        barExpect(full + s, STG_B);
-        tma3(st, &p.tm_up, full + s, 0, 0, c + 3);
-        tma3(st + 16384u, &p.tm_up, full + s, 64, 0, c + 3);
+        barExpect(full + s, CH_B);
+        if constexpr (E8) {
+          tma3(st, &p.tm_u, full + s, 0, 0, c + 2);
+        } else {
+          tma3(st, &p.tm_up, full + s, 0, 0, c + 3);
+          tma3(st + 16384u, &p.tm_up, full + s, 64, 0, c + 3);
+        }
         tma3(st + (uint32_t)WUP_B, &p.tm_dn, full + s, 0, 0, c + 2);
       }
     }
 #pragma unroll
     for (int c = 0; c < 16; ++c) {
       const int col = 8 * c + 2 * qE;
-      *reinterpret_cast<float2*>(sO0 + rAE * OSTR + col) = make_float2(o[4 * c + 0], o[4 * c + 1]);
-      *reinterpret_cast<float2*>(sO0 + rBE * OSTR + col) = make_float2(o[4 * c + 2], o[4 * c + 3]);
+      if constexpr (E8) {
+        *reinterpret_cast<float2*>(sO0 + rAE * OSTR + col) = make_float2(o[4 * c + 0] * invD, o[4 * c + 1] * invD);
+        *reinterpret_cast<float2*>(sO0 + rBE * OSTR + col) = make_float2(o[4 * c + 2] * invD, o[4 * c + 3] * invD);
+      } else {
+        *reinterpret_cast<float2*>(sO0 + rAE * OSTR + col) = make_float2(o[4 * c + 0], o[4 * c + 1]);
+        *reinterpret_cast<float2*>(sO0 + rBE * OSTR + col) = make_float2(o[4 * c + 2], o[4 * c + 3]);
+      }
     }
   }
   __syncthreads();
@@ -1517,11 +1635,17 @@ struct Q2Lay {
 };
 static_assert(2 * (Q2Lay::SMEM + 1024) <= 233472, "atomQkv90Ln2K shared memory");
 
-template <bool PRE_NORMED, bool COND16, bool ACT16_IN>
+// E8 (fable 12-19, level 2 only, not PRE_NORMED): all four products in e4m3 - the normed rows and the weights (packed once)
+// both rounded at scale 1 (e4m3 has 15 octaves of normal range, 2^-6 .. 448: neither operand needs a scale, and every scale
+// would be a multiply a value in a kernel that is bound by its instructions), so the accumulators and the epilogue are the
+// f16 form's. A warpgroup's two weights are 32 KiB, so both sit in its slot from the start and nothing is reloaded; 4 QGMMA
+// a product where the f16 form has 8 HGMMA. Outputs f16 as before.
+template <bool PRE_NORMED, bool COND16, bool ACT16_IN, bool E8 = false>
 __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
   constexpr bool S5 = !PRE_NORMED;
   static_assert(!PRE_NORMED || (!COND16 && !ACT16_IN), "atomQkv90Ln2K PRE_NORMED takes no conditioning");
+  static_assert(!E8 || !PRE_NORMED, "atomQkv90Ln2K E8 norms its own rows");
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sXq = smem;
   uint8_t* sXk = smem + Q2Lay::O_XK;
@@ -1536,8 +1660,13 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
     for (int s = 0; s < 2; ++s) {          // W_q -> warpgroup 0's slot, W_g -> warpgroup 1's
       const uint32_t st = su(smem) + (uint32_t)(s ? Q2Lay::O_WB : Q2Lay::O_WA);
       barExpect(full + s, WUP_B);
-      tma3(st, &p.tm_w, full + s, 0, 0, s);
-      tma3(st + 16384u, &p.tm_w, full + s, 64, 0, s);
+      if constexpr (E8) {                  // W_q + W_k -> warpgroup 0's slot, W_g + W_v -> warpgroup 1's
+        tma3(st, &p.tm_w, full + s, 0, 0, s);
+        tma3(st + 16384u, &p.tm_w, full + s, 0, 0, 2 + s);
+      } else {
+        tma3(st, &p.tm_w, full + s, 0, 0, s);
+        tma3(st + 16384u, &p.tm_w, full + s, 64, 0, s);
+      }
     }
   }
   const int a0 = (int)blockIdx.x * 64;
@@ -1683,6 +1812,7 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
         constexpr int r = decltype(rTag)::value;
         const int srow = warp * 8 + r;
         uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
+        uint32_t q4 = 0u, k4 = 0u;
         if (liveOf(r)) {
           float4 qsr, qhr, ksr, khr;
           if constexpr (COND16) {
@@ -1694,14 +1824,25 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
           }
           const float inv = rsqrtf(red[r] * (1.f / 128.f) + p.eps);
           const float vx = v[r].x * inv, vy = v[r].y * inv, vz = v[r].z * inv, vw = v[r].w * inv;
-          hq = make_uint2(pack2h(qsr.x * vx + qhr.x, qsr.y * vy + qhr.y),
-                          pack2h(qsr.z * vz + qhr.z, qsr.w * vw + qhr.w));
-          hk = make_uint2(pack2h(ksr.x * vx + khr.x, ksr.y * vy + khr.y),
-                          pack2h(ksr.z * vz + khr.z, ksr.w * vw + khr.w));
+          if constexpr (E8) {
+            q4 = pack2q(qsr.x * vx + qhr.x, qsr.y * vy + qhr.y) | (pack2q(qsr.z * vz + qhr.z, qsr.w * vw + qhr.w) << 16);
+            k4 = pack2q(ksr.x * vx + khr.x, ksr.y * vy + khr.y) | (pack2q(ksr.z * vz + khr.z, ksr.w * vw + khr.w) << 16);
+          } else {
+            hq = make_uint2(pack2h(qsr.x * vx + qhr.x, qsr.y * vy + qhr.y),
+                            pack2h(qsr.z * vz + qhr.z, qsr.w * vw + qhr.w));
+            hk = make_uint2(pack2h(ksr.x * vx + khr.x, ksr.y * vy + khr.y),
+                            pack2h(ksr.z * vz + khr.z, ksr.w * vw + khr.w));
+          }
         }
-        const uint32_t off = slab * 8192u + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
-        *reinterpret_cast<uint2*>(sXq + off) = hq;
-        *reinterpret_cast<uint2*>(sXk + off) = hk;
+        if constexpr (E8) {      // a row = 128 bytes, one 128B-swizzled line: this thread's four channels
+          const uint32_t off8 = (uint32_t)srow * 128u + ((((uint32_t)lane >> 2) ^ ((uint32_t)srow & 7u)) << 4) + ((uint32_t)lane & 3u) * 4u;
+          *reinterpret_cast<uint32_t*>(sXq + off8) = q4;
+          *reinterpret_cast<uint32_t*>(sXk + off8) = k4;
+        } else {
+          const uint32_t off = slab * 8192u + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+          *reinterpret_cast<uint2*>(sXq + off) = hq;
+          *reinterpret_cast<uint2*>(sXk + off) = hk;
+        }
       };
       storeQk(std::integral_constant<int, 0>{}); storeQk(std::integral_constant<int, 1>{});
       storeQk(std::integral_constant<int, 2>{}); storeQk(std::integral_constant<int, 3>{});
@@ -1713,9 +1854,15 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
   __syncthreads();
 
   float acc[64];
-  auto product = [&](uint32_t sX_u) __attribute__((always_inline)) {
+  auto product = [&](uint32_t sX_u, uint32_t wOff) __attribute__((always_inline)) {
     fenceF(acc);
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+    if constexpr (E8) {
+      mmaQ128<0>(acc, desc128(sX_u + 0u),  desc128(slot + wOff + 0u));
+      mmaQ128<1>(acc, desc128(sX_u + 32u), desc128(slot + wOff + 32u));
+      mmaQ128<1>(acc, desc128(sX_u + 64u), desc128(slot + wOff + 64u));
+      mmaQ128<1>(acc, desc128(sX_u + 96u), desc128(slot + wOff + 96u));
+    } else {
     mmaSS128<0>(acc, desc128(sX_u + 0u),         desc128(slot + 0u));
     mmaSS128<1>(acc, desc128(sX_u + 32u),        desc128(slot + 32u));
     mmaSS128<1>(acc, desc128(sX_u + 64u),        desc128(slot + 64u));
@@ -1724,6 +1871,7 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
     mmaSS128<1>(acc, desc128(sX_u + 8192u + 32u),desc128(slot + 16384u + 32u));
     mmaSS128<1>(acc, desc128(sX_u + 8192u + 64u),desc128(slot + 16384u + 64u));
     mmaSS128<1>(acc, desc128(sX_u + 8192u + 96u),desc128(slot + 16384u + 96u));
+    }
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
     fenceF(acc);
@@ -1762,17 +1910,19 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
 
   // first pair: q (warpgroup 0) and g (warpgroup 1) from Xq
   barWait(full + wg, 0);
-  product(su(sXq));
-  if ((tid & 127) == 0) {      // the slot is free: W_k (warpgroup 0) / W_v (warpgroup 1)
-    barExpect(full + wg, WUP_B);
-    tma3(slot, &p.tm_w, full + wg, 0, 0, 2 + wg);
-    tma3(slot + 16384u, &p.tm_w, full + wg, 64, 0, 2 + wg);
+  product(su(sXq), 0u);
+  if constexpr (!E8) {
+    if ((tid & 127) == 0) {      // the slot is free: W_k (warpgroup 0) / W_v (warpgroup 1)
+      barExpect(full + wg, WUP_B);
+      tma3(slot, &p.tm_w, full + wg, 0, 0, 2 + wg);
+      tma3(slot + 16384u, &p.tm_w, full + wg, 64, 0, 2 + wg);
+    }
   }
   __syncthreads();             // Xq is dead in both warpgroups
   stageAndStore(p.qg);
-  // second pair: k and v from Xk
-  barWait(full + wg, 1);
-  product(su(sXk));
+  // second pair: k and v from Xk (E8: their weights are the slot's second half, there since the start)
+  if constexpr (!E8) barWait(full + wg, 1);
+  product(su(sXk), E8 ? 16384u : 0u);
   __syncwarp();   // the warp's row stores of the first output are issued
   stageAndStore(p.kv);
 #else
@@ -2307,6 +2457,38 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
         setA(atomQkv90Ln2K<false, false, true>);  setA(atomQkv90Ln2K<false, false, false>);
         attr2 = true;
       }
+      // (fable 12-19, level 2 only, never under --no-fp8, OPT-IN with AF3_ATOM_QKV_E8=1: the four products e4m3. Off by default: it is worth
+      //  1-3 ms of diffusion at 600-1400 on GH200 (the kernel is bound by its 1 KiB a row of stores, not by its products)
+      //  and it is the atom twin of the Q / K rounding that the ligand gate has to pass first)
+      static const bool e8QEnv = fp8TriHopper() && getenv("AF3_ATOM_QKV_E8") && atoi(getenv("AF3_ATOM_QKV_E8"));
+      const bool e8Q = e8QEnv && lfmath::allowApprox2();    // (the level is a job's, not the process's: asked at every dispatch)
+      if (e8Q && !preNormed) {
+        static std::map<const half*, uint8_t*> packed8;   // (by the weight, as `packed`: forgotten with it)
+        static const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+        (void)hook8;
+        uint8_t*& w8 = packed8[wq];
+        const bool fresh8 = fresh || !w8;                // (the packer runs before this launch: no early start beside it)
+        if (!w8) {
+          w8 = wpool<uint8_t>((size_t)4 * 128 * 128);
+          tri90::transW1e4K<<<(unsigned)(4 * 16384 / 256), 256, 0, STREAM>>>(pw, w8, 1.f, (size_t)4 * 16384);
+        }
+        static bool attr8 = false;
+        if (!attr8) {
+          auto setA = [](auto kf) {
+            CK(cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Q2Lay::SMEM));
+            CK(cudaFuncSetAttribute(kf, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+          };
+          setA(atomQkv90Ln2K<false, true,  true,  true>); setA(atomQkv90Ln2K<false, true,  false, true>);
+          setA(atomQkv90Ln2K<false, false, true,  true>); setA(atomQkv90Ln2K<false, false, false, true>);
+          attr8 = true;
+        }
+        p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, {128, 128, 4}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+        auto k8 = useCond16 ? (useAct16 ? atomQkv90Ln2K<false, true,  true,  true> : atomQkv90Ln2K<false, true,  false, true>)
+                            : (useAct16 ? atomQkv90Ln2K<false, false, true,  true> : atomQkv90Ln2K<false, false, false, true>);
+        if (pdl64 && !fresh8) pdlLaunch(k8, dim3(grid64), dim3(Q2Lay::THREADS), (size_t)Q2Lay::SMEM, p);
+        else k8<<<grid64, Q2Lay::THREADS, Q2Lay::SMEM, STREAM>>>(p);
+        return;
+      }
       auto k2 = preNormed ? atomQkv90Ln2K<true, false, false>
               : (useCond16 ? (useAct16 ? atomQkv90Ln2K<false, true,  true> : atomQkv90Ln2K<false, true,  false>)
                            : (useAct16 ? atomQkv90Ln2K<false, false, true> : atomQkv90Ln2K<false, false, false>));
@@ -2364,7 +2546,8 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
                   const __nv_bfloat16* actIn16 = nullptr, __nv_bfloat16* actOut16 = nullptr,
                   bool* didActOut16 = nullptr) {
   if (didActOut16) *didActOut16 = false;
-  struct Packed { half *up = nullptr, *dn = nullptr, *u = nullptr; bool hasTr2 = false; };
+  struct Packed { half *up = nullptr, *dn = nullptr, *u = nullptr; bool hasTr2 = false;
+                  uint8_t *up8 = nullptr, *dn8 = nullptr; float* sc8 = nullptr; };      // (atomFfn90Ln2K<E8>'s, made at its first call)
   static std::map<const half*, Packed> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -2500,6 +2683,47 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
           setA(atomFfn90Ln2K<true, false, true,  true>);  setA(atomFfn90Ln2K<true, false, true,  false>);
           setA(atomFfn90Ln2K<true, false, false, true>);  setA(atomFfn90Ln2K<true, false, false, false>);
           attr2 = true;
+        }
+        // (fable 12-19, level 2 only and never under --no-fp8: the up and down products e4m3. AF3_ATOM_FFN_E8=0: the f16 form; AF3_ATOM_FFN_HS: the
+        //  scale of the hidden tile, a power of two)
+        static const bool e8Env = fp8TriHopper() && !(getenv("AF3_ATOM_FFN_E8") && !atoi(getenv("AF3_ATOM_FFN_E8")));
+        const bool e8On = e8Env && lfmath::allowApprox2();  // (the level is a job's, not the process's: asked at every dispatch)
+        if (e8On && useCond16) {
+          static const float hS = [] {                    // (a power of two from 1/16 to 64; anything else is the default)
+            const float v = getenv("AF3_ATOM_FFN_HS") ? (float)atof(getenv("AF3_ATOM_FFN_HS")) : 4.f;
+            for (float t = 0.0625f; t <= 64.f; t *= 2.f) if (v == t) return v;
+            return 4.f;
+          }();
+          const bool fresh8 = fresh || !pk.up8;          // (the packers run before this launch: no early start beside them)
+          if (!pk.up8) {
+            const int nUp = nChunks * 128 * 128, nDn = nChunks * 128 * 64;
+            const half* upCh = pk.up + (hasTr2 ? (size_t)128 * 128 : 0);
+            pk.up8 = wpool<uint8_t>((size_t)nUp); pk.dn8 = wpool<uint8_t>((size_t)nDn);
+            pk.sc8 = wpool<float>(8);
+            unsigned* mx = reinterpret_cast<unsigned*>(pk.sc8 + 4);
+            CK(cudaMemsetAsync(pk.sc8, 0, 8 * sizeof(float), STREAM));
+            tri90::absMaxHK<<<(unsigned)((nUp + 255) / 256), 256, 0, STREAM>>>(upCh, (size_t)nUp, mx);
+            tri90::absMaxHK<<<(unsigned)((nDn + 255) / 256), 256, 0, STREAM>>>(pk.dn, (size_t)nDn, mx + 1);
+            packAtomFfnE8K<<<(unsigned)((nUp + nDn + 255) / 256), 256, 0, STREAM>>>(upCh, pk.dn, pk.up8, pk.dn8, mx, pk.sc8, nUp, nDn, 1.f, hS);
+          }
+          static bool attr8 = false;
+          if (!attr8) {
+            auto setA = [](auto kf) {
+              CK(cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Ln2Lay::SMEM));
+              CK(cudaFuncSetAttribute(kf, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+            };
+            setA(atomFfn90Ln2K<true, true, true,  true,  true>); setA(atomFfn90Ln2K<true, true, true,  false, true>);
+            setA(atomFfn90Ln2K<true, true, false, true,  true>); setA(atomFfn90Ln2K<true, true, false, false, true>);
+            attr8 = true;
+          }
+          p.tm_u  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.up8, {128, 128, (uint64_t)nChunks}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+          p.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.dn8, {64, 128, (uint64_t)nChunks}, {64, 8192}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+          p.e8sc = pk.sc8; p.e8h = hS;
+          auto k8 = useAct16In ? (useAct16Out ? atomFfn90Ln2K<true, true, true,  true,  true> : atomFfn90Ln2K<true, true, true,  false, true>)
+                               : (useAct16Out ? atomFfn90Ln2K<true, true, false, true,  true> : atomFfn90Ln2K<true, true, false, false, true>);
+          if (pdl64 && !fresh8) pdlLaunch(k8, dim3(grid), dim3(Ln2Lay::THREADS), (size_t)Ln2Lay::SMEM, p);
+          else k8<<<grid, Ln2Lay::THREADS, Ln2Lay::SMEM, STREAM>>>(p);
+          return;
         }
         auto k2 = useCond16
                 ? (useAct16In ? (useAct16Out ? atomFfn90Ln2K<true, true,  true,  true>  : atomFfn90Ln2K<true, true,  true,  false>)

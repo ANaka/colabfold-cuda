@@ -1642,7 +1642,8 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   if (!hopper || !FUSE_GIN.want || L < h90TriMin() || Lp % 8 || FUSE_GIN.heads != 4) return false;
   if (FUSE_GIN.k8 && !FUSE_GIN.q8) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
-  const bool useEdge = (L % 64) >= 1 && (L % 64) <= 16;
+  static const int pv8_e = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 5;
+  const bool useEdge = ((L % 64) >= 1 && (L % 64) <= 16) && !(pv8_e >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && fl90::flS8_400(L));
   ParamsTG p{};
   p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
                        { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_128B);

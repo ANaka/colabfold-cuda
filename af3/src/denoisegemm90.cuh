@@ -4477,13 +4477,18 @@ mixTile192PersistK(const __grid_constant__ MixP p) {
               const float2 v0 = __ldg(qb), v1 = __ldg(qb + 1), v2 = __ldg(qb + 2), v3 = __ldg(qb + 3);
               b0 = make_float4(v0.x, v0.y, v1.x, v1.y); b1 = make_float4(v2.x, v2.y, v3.x, v3.y);
             }
+            // (the contraction written out - ChatGPT 12-19: left to the compiler, CUDA 13.0 turned a * alpha + b * qs from
+            //  fma(a, alpha, b * qs) into fma(b, qs, a * alpha) when the stores moved, which rounds differently and costs 48 more
+            //  multiplies. The scaled bias once for both rows, then one FMA a value)
+            b0 = make_float4(__fmul_rn(b0.x, qs), __fmul_rn(b0.y, qs), __fmul_rn(b0.z, qs), __fmul_rn(b0.w, qs));
+            b1 = make_float4(__fmul_rn(b1.x, qs), __fmul_rn(b1.y, qs), __fmul_rn(b1.z, qs), __fmul_rn(b1.w, qs));
 #pragma unroll
             for (int side = 0; side < 2; ++side) {
               const int o = side ? 2 : 0;
-              const uint32_t w0 = e2(a[b+o+0] * alpha + b0.x * qs,  a[b+o+1] * alpha + b0.y * qs)
-                                | (e2(a[b+o+4] * alpha + b0.z * qs,  a[b+o+5] * alpha + b0.w * qs) << 16);
-              const uint32_t w1 = e2(a[b+o+8] * alpha + b1.x * qs,  a[b+o+9] * alpha + b1.y * qs)
-                                | (e2(a[b+o+12] * alpha + b1.z * qs, a[b+o+13] * alpha + b1.w * qs) << 16);
+              const uint32_t w0 = e2(__fmaf_rn(a[b+o+0], alpha, b0.x),  __fmaf_rn(a[b+o+1], alpha, b0.y))
+                                | (e2(__fmaf_rn(a[b+o+4], alpha, b0.z),  __fmaf_rn(a[b+o+5], alpha, b0.w)) << 16);
+              const uint32_t w1 = e2(__fmaf_rn(a[b+o+8], alpha, b1.x),  __fmaf_rn(a[b+o+9], alpha, b1.y))
+                                | (e2(__fmaf_rn(a[b+o+12], alpha, b1.z), __fmaf_rn(a[b+o+13], alpha, b1.w)) << 16);
               wq[side][j] = make_uint2(w0, w1);
             }
           }

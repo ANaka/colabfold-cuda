@@ -2702,11 +2702,13 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 // where 3*w3 == 2*w2 (+0..1): -4/-10/-17/-37/-76 ms SXM 8b, -82 ms at 1400 8b GH200, byte-identical; keeps 200/261/400/522
 // unchanged). AF3_GT3=0 / 1 forces it, AF3_GT3_AB=0 the n32 quarters.
 inline bool gt3Ab() { static const bool on = !(getenv("AF3_GT3_AB") && !atoi(getenv("AF3_GT3_AB"))); return on; }
-inline bool gt3Use(int tiles, int sms) {
+inline bool gt3Use(int tiles, int sms, bool edge = false) {
   static const int env = getenv("AF3_GT3") ? atoi(getenv("AF3_GT3")) : -1;
   if (env >= 0) return env != 0;
   const int p2 = (tiles + 1) / 2, p3 = (tiles + 2) / 3;
   const int w2 = (p2 + sms - 1) / sms, w3 = (p3 + sms - 1) / sms;
+  // (Gemini SXM R10 8a2 400 AF3_GT3=1: -7.9 ms trunk; ChatGPT replay: edge tiles on 132 SMs at 10 w3 <= 7 w2 = exactly 385..406)
+  if (edge && sms == 132 && w3 >= 3 && 10 * w3 <= 7 * w2) return true;
   return w3 >= 3 && 143 * w3 < 100 * w2;
 }
 inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
@@ -2880,7 +2882,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       trunkPdlLaunch<5>(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
     };
     static LF_TLS bool attrSE = false, attrRE = false, attrE8E = false, attrE8EO = false, attrSEO = false, attrSEW = false, attrSEWF = false;
-    if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
+    if (e8 && gtOpt && gt3Use(p.tiles, sms, true)) {
       static LF_TLS bool attr3E = false;
       if (!attr3E) {
         smemAttrNamed(goutTrans3K<ParamsTE>, (size_t)LayT3::SMEM, "gout90::goutTrans3K<edge>");

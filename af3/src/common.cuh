@@ -240,9 +240,14 @@ inline bool biasTEnv() { static const bool v = !(getenv("AF3_BIAST") && !atoi(ge
 inline bool v8onlyEnv() { static const bool v = !(getenv("AF3_V8ONLY") && !atoi(getenv("AF3_V8ONLY"))); return v; }   // (default on: SXM 600 -31ms, 1000 -84ms, 1400 -194ms)
 // (the producers' window: the default dispatch of the 8-bit flash kernels that read V^T - 4x4 at AF3_PV8 >= 3, non-solo 4x2 at >= 5;
 // ChatGPT's map: 641..768 bypass streamRows8, 897..960 run ODD_SOLO)
+inline bool flS8_400Env() { static const bool v = !(getenv("AF3_FL_S8_400") && !atoi(getenv("AF3_FL_S8_400"))); return v; }
+inline bool flS8_400(int n) { return flS8_400Env() && n >= 385 && n <= 448 && (n & 3) == 0 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD; }
+inline bool flS8_4x4_600() { static const bool v = !(getenv("AF3_FL_S8_4X4_600") && !atoi(getenv("AF3_FL_S8_4X4_600"))); return v; }
 inline bool v8tWindow(int n, int pv8) {
   const int qt = (n + 63) / 64;
-  const bool w4 = pv8 >= 3 && n >= 769 && n <= 1400 && (qt == 13 || (n >= 961 && (qt % 4) != 1));
+  const bool w4 = pv8 >= 3 && ((n >= 769 && n <= 1400 && (qt == 13 || (n >= 961 && (qt % 4) != 1))) ||
+                               flS8_400(n) ||
+                               (flS8_4x4_600() && n >= 577 && n <= 640));
   const bool w2 = pv8 >= 5 && ((n >= 577 && n <= 640) || (n >= 833 && n <= 896));
   return w4 || w2;
 }
