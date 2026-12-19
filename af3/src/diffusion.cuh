@@ -3056,7 +3056,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const int q8Tile = q8TileEnv >= 0 ? q8TileEnv : ((q8m192 * 12 <= q8sms && q8m192 * 16 > q8sms) ? 0 : 2);
             // (=4 where tok90 reads V^T: the mixed kernel's branch below with every tile e4m3; else the plain e4m3 projection, as =2)
             const bool vtTaken = tokV256 && tk90::vt8Takes(n, NS, heads);
-            const bool qk8Vt = qkvg8 && qkvg8Mode == 4 && vtTaken && (((uintptr_t)at(qkvg, 4 * Wd)) & 15) == 0 && dgemm90::perm32On();
+            // (not where the plain e4m3 grid is ONE wave of 192 x 256 tiles and the mixed kernel's 192 x 192 tiles + V^T are two:
+            //  400 tokens x 5 on 132 SMs, 132 tiles against 176 - GH200 8a diffusion 324.5 -> 305.4 ms as =2, 314.0 with V^T.
+            //  AF3_QKVG8_M4W=0: V^T there too)
+            static const bool m4Wave = !(getenv("AF3_QKVG8_M4W") && !atoi(getenv("AF3_QKVG8_M4W")));
+            const bool qk8Vt = qkvg8 && qkvg8Mode == 4 && vtTaken && (((uintptr_t)at(qkvg, 4 * Wd)) & 15) == 0 && dgemm90::perm32On()
+                               && !(m4Wave && q8m192 * 12 <= q8sms && q8m192 * 16 > q8sms);
             if (vg8 || qk8Vt) {
               const half* wkm16 = dgemm90::kMajorPerm32(wqh, C, 4 * Wd);
               half* o16 = at(qkvg, 4 * Wd);

@@ -175,9 +175,9 @@ inline void processSettings(int& argc, char** argv) {
 namespace lfmath {
 inline LF_TLS int APPROX_MODE = -1;
 inline bool approxManaged() { return APPROX_MODE >= 0; }
-inline int  approxLevel()   { return APPROX_MODE > 0 ? APPROX_MODE : 0; }
-inline bool allowApprox()   { return APPROX_MODE > 0; }
-inline bool allowApprox2()  { return APPROX_MODE >= 2; }
+inline int approxLevel() { return APPROX_MODE > 0 ? APPROX_MODE : 0; }
+inline bool allowApprox() { return APPROX_MODE > 0; }
+inline bool allowApprox2() { return APPROX_MODE >= 2; }
 inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
 inline void setApproxLevel(int lv) { APPROX_MODE = lv < 0 ? 0 : (lv > 2 ? 2 : lv); }
 inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
