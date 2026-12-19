@@ -276,7 +276,7 @@ def main():
                 snapshot = args.snapshots.resolve() / ("ESMC-" + name)
                 compare(work, cli, snapshot, layer, [])
                 if name == CASES[0][0]:
-                    for mode in (["--no-fp8"], ["--exact"]):
+                    for mode in (["--no-fp8"], ["--f32"]):
                         compare(work, cli, snapshot, layer, mode)
 
 
