@@ -5,7 +5,7 @@
 // - Conflict-free [8c][8i] L layout (produced by gopm::inK16TiledTrans) + pairRow = 8*jLocal + iLocal -> 0 Phase-2 bank conflicts.
 // - 2-slab sP (32 KiB) enables NST=3 full 128B-swizzled TMA stages for L+R (144 KiB) + 2 full 128B stages for W (32 KiB).
 // - Exact opmOut90 epilogue semantics (both after=true/false bias placement, 1/norm rounding, bf16 residual add).
-// - Controlled by AF3_OPM16_FUSED=0 (opt-out) and AF3_OPM16_FUSED_MINN (default 600).
+// - Controlled by AF3_OPM16_FUSED=0 (opt-out) and AF3_OPM16_FUSED_MINN (default 385).
 #pragma once
 #include "opmout90.cuh"
 
@@ -441,7 +441,9 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
 inline bool canRun(bool pair16, int n, int S, int cm, int oCh, int cCh) {
   static const bool hopper = hopperKernels();
   static const bool on = !(getenv("AF3_OPM16_FUSED") && !atoi(getenv("AF3_OPM16_FUSED")));
-  static const int minN = getenv("AF3_OPM16_FUSED_MINN") ? atoi(getenv("AF3_OPM16_FUSED_MINN")) : 600;
+  // (claude, OB0 12-19 GH200 #1 q135/q136: 385 instead of 600 - at 400 tokens 22 warm folds an arm: 16a 621.97 -> 620.20 ms,
+  //  16p 649.95 -> 648.85 (16p bit-identical; 16a the same fused kernel it already runs from 600 on); 200 flat, so not lower)
+  static const int minN = getenv("AF3_OPM16_FUSED_MINN") ? atoi(getenv("AF3_OPM16_FUSED_MINN")) : 385;
   return on && hopper && pair16 && n >= minN && S >= 256 && cm == 64 && oCh == O && cCh == C;
 }
 

@@ -5917,6 +5917,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   BLK32K_BUF = nullptr;
   const bool blk32kOnly = BLK32K_ONLY && blk32kBuf != nullptr;
   BLK32K_ONLY = false;
+  const bool qCompact = Q_COMPACT;   // (#342: the producer wrote the queries dense - only the KV8P / Blk32K kernels read them so;
+  Q_COMPACT = false;                 //  every other kernel leaves the V^T-only / Blk32K-only guard untaken and the group runs again)
   const bool biasTArmed = V8T_BIAST && v8tBuf;   // (#333: the column producer wrote its bias transposed - only a BT kernel reads it right)
   V8T_BIAST = false;
   struct V8TGuard {   // (V^T-only / Blk32K-only producers wrote no f16 K/V: every slice must take the kernel, else redo)
@@ -6137,6 +6139,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
                             dims, strides, {32, 64, rr4},
                             use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
+            if (qCompact && useBlk32k)
+              p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 128, { 128, (uint64_t)n, r },
+                              { 256, (uint64_t)n * 256 }, {32, 64, rr4}, CU_TENSOR_MAP_SWIZZLE_64B, qL2pS16);
           }
           if (use4x2) {
             if (fabsf(vScale - pl16.vScale()) > 1e-12f) {
@@ -6296,6 +6301,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     p.k8t = true; p.kv8p = true; p.kv8pAtRg = (int)(at >> 2);
                     p.mk8t = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, v8tBuf, { 128, 128 * RT, 4 },
                                      { 128, 16384 * RT }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, kvL2);
+                    if (qCompact)
+                      p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<const uint8_t*>(qkvg) + at * n * 128,
+                                      { 128, (uint64_t)n, r }, { 128, (uint64_t)n * 128 }, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
                   } else {
                     p.mv8t = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, v8tBuf + at * (size_t)v8tT * 8192u,
                                      { 64, (uint64_t)v8tT * 128, (uint64_t)r }, { 64, (uint64_t)v8tT * 8192 }, { 64, 32, 1 },

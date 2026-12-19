@@ -1689,11 +1689,15 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     fl90::V8T_ONLY = false;
     fl90::BLK32K_BUF = nullptr;
     fl90::BLK32K_ONLY = false;
+    fl90::Q_COMPACT = false;
     if (fl90::v8tWindow(L, pv8) && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && lfmath::allowApprox() && !fl90::PV_HACC_OFF) {
       const int T = (L + 63) / 64;
       const bool kv8p = fl90::kv8pOn(L);
       const bool k8t = kv8p || fl90::k8tOn(L);
-      uint8_t* buf = fl90::v8tScratch(0, (size_t)(1 + (int)k8t) * L * T * 8192u);   // (V^T, plus K8T when AF3_K8T=1 or AF3_KV8P=1)
+      // (#342: only the e4m3 Q is left in the qkvg rows under KV8P + V^T-only - write it dense, 128 B a pair)
+      const bool cq = fl90::compactQEnv() > 0 && kv8p && fl90::v8onlyEnv() && !fl90::PV_HACC_HOLD && fl90::v8onlySafe(p.vs) && L >= 256;
+      uint8_t* buf = (cq && fl90::compactQEnv() >= 2) ? reinterpret_cast<uint8_t*>(FUSE_GIN.out) + (size_t)128 * L * L
+                   : fl90::v8tScratch(0, (size_t)(1 + (int)k8t) * L * T * 8192u);   // (V^T, plus K8T when AF3_K8T=1 or AF3_KV8P=1)
       if (buf) {
         if (kv8p) {
           const uint64_t RT = (uint64_t)(L >> 2) * (uint64_t)T;
@@ -1716,10 +1720,18 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
         fl90::V8T_BUF = buf; fl90::V8T_L = L; fl90::V8T_T = T;
         p.v8only = fl90::v8onlyEnv() && !fl90::PV_HACC_HOLD && fl90::v8onlySafe(p.vs);
         fl90::V8T_ONLY = p.v8only;
+        if (cq && p.v8only) {
+          p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 128, (uint64_t)L, (uint64_t)L },
+                             { 128, (uint64_t)L * 128 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+          fl90::Q_COMPACT = true;
+        }
       }
     } else if (!FUSE_GIN.k8 && !FUSE_GIN.q8 && !useEdge && FUSE_GIN.heads == 4 && fl90::blk32kOn(L) && !fl90::PV_HACC_OFF) {
       const int T = (L + 63) / 64;
-      uint8_t* buf = fl90::v8tScratch(0, (size_t)L * (size_t)T * 32768u);
+      // (#342, 16-bit: only the f16 Q is left in the qkvg rows under Blk32K-only - write it dense, 256 B a pair)
+      const bool cq = fl90::compactQEnv() >= 3 && fl90::blk32kOnlyEnv() && !fl90::PV_HACC_HOLD && L >= 256;
+      uint8_t* buf = (cq && fl90::compactQEnv() >= 2) ? reinterpret_cast<uint8_t*>(FUSE_GIN.out) + (size_t)256 * L * L
+                   : fl90::v8tScratch(0, (size_t)L * (size_t)T * 32768u);
       if (buf) {
         p.mk8t = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, buf,
                             { 32, 64, (uint64_t)8 * T, (uint64_t)L },
@@ -1728,6 +1740,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
         p.blk32kOn = true;
         p.blk32kOnly = fl90::blk32kOnlyEnv() && !fl90::PV_HACC_HOLD;
         fl90::BLK32K_BUF = buf; fl90::BLK32K_L = L; fl90::BLK32K_T = T; fl90::BLK32K_ONLY = p.blk32kOnly;
+        if (cq && p.blk32kOnly) {
+          p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { 128, (uint64_t)L, (uint64_t)L },
+                            { 256, (uint64_t)L * 256 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+          fl90::Q_COMPACT = true;
+        }
       }
     }
   }

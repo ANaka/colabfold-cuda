@@ -194,6 +194,11 @@ inline LF_TLS unsigned V8T_LAUNCHES = 0;
 inline LF_TLS const uint8_t* BLK32K_BUF = nullptr;
 inline LF_TLS int BLK32K_L = 0, BLK32K_T = 0;
 inline LF_TLS bool BLK32K_ONLY = false;
+// (claude, ChatGPT #342 compact Q: AF3_COMPACT_Q=1 - when the producer writes ONLY the queries into the pitch-1024 B qkvg rows
+//  (8a KV8P + V^T-only, 16-bit Blk32K-only), it writes them dense instead: e4m3 128 B / f16 256 B a pair; =2 also puts the
+//  K/V scratch right after them in the same buffer (no second allocation). Set by the producer, taken (and cleared) by runR.)
+inline LF_TLS bool Q_COMPACT = false;
+inline int compactQEnv() { static const int v = getenv("AF3_COMPACT_Q") ? atoi(getenv("AF3_COMPACT_Q")) : 2; return v; }
 inline int blk32kEnv() { static const int v = getenv("AF3_BLK32K") ? atoi(getenv("AF3_BLK32K")) : 1; return v; }
 inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") && !atoi(getenv("AF3_BLK32K_ONLY"))); return v; }
 inline bool blk32kOn(int n) {
