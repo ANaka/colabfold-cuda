@@ -58,9 +58,13 @@ void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaSt
   }
 }
 
-void tu_launchToutGin(bool k8q8, int lm, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+void tu_launchToutGin(bool k8q8, int lm, bool k136, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl) {
   if (k8q8) {
-    if (lm == 3) {
+    if (k136 && lm == 3) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutGin90K<true, true, 3, true>), a, (size_t)LayTG::SMEM, "tout90::toutGin90K8<3,K136>");
+      lf_tu::launchPdl((toutGin90K<true, true, 3, true>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, stream, usePdl, p);
+    } else if (lm == 3) {
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((toutGin90K<true, true, 3>), a, (size_t)LayTG::SMEM, "tout90::toutGin90K8<3>");
       lf_tu::launchPdl((toutGin90K<true, true, 3>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, stream, usePdl, p);
@@ -74,7 +78,11 @@ void tu_launchToutGin(bool k8q8, int lm, const ParamsTG& p, unsigned grid, cudaS
       lf_tu::launchPdl((toutGin90K<true, true, 0>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, stream, usePdl, p);
     }
   } else {
-    if (lm == 3) {
+    if (k136 && lm == 3) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutGin90K<false, false, 3, true>), a, (size_t)LayTG::SMEM, "tout90::toutGin90K16<3,K136>");
+      lf_tu::launchPdl((toutGin90K<false, false, 3, true>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, stream, usePdl, p);
+    } else if (lm == 3) {
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((toutGin90K<false, false, 3>), a, (size_t)LayTG::SMEM, "tout90::toutGin90K16<3>");
       lf_tu::launchPdl((toutGin90K<false, false, 3>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, stream, usePdl, p);

@@ -1259,8 +1259,8 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   const bool tinFold = tin3 && tinFoldEnv;
   static const int tinN64ppEnv = getenv("AF3_TIN_N64PP") ? atoi(getenv("AF3_TIN_N64PP")) : -1;
   static const bool tinPk = !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK")));
-  static const bool tin16HaccEnv = (getenv("AF3_TIN16_HACC") && atoi(getenv("AF3_TIN16_HACC")));
-  const bool useTin16Hacc = tin16HaccEnv && tin3 && tinSwz && tinFold && tinPk && !packedW;
+  static const int tin16HaccEnv = getenv("AF3_TIN16_HACC") ? atoi(getenv("AF3_TIN16_HACC")) : -1;
+  const bool useTin16Hacc = lfmath::allowApprox() && (tin16HaccEnv > 0 || (tin16HaccEnv < 0 && L >= 512)) && tin3 && tinSwz && tinFold && tinPk && !packedW;
   const bool tinN64pp = useTin16Hacc || (tinFold && (tinN64ppEnv >= 1 || (tinN64ppEnv < 0 && L <= 384)));
   const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },

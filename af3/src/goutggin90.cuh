@@ -1119,7 +1119,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     }
 #if defined(LF_AF3_MAIN_TU)
     static const int ggK136Env = getenv("AF3_GG_K136") ? atoi(getenv("AF3_GG_K136")) : -1;
-    const bool ggK136 = lfmath::allowApprox() && ggFold && (ggK136Env >= 0 ? (ggK136Env != 0) : (k8 || !ggHacc));
+    const bool ggK136 = lfmath::allowApprox() && ggFold && (ggK136Env >= 0 ? (ggK136Env != 0) : true);
     tu_launchGoutGin(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, nullptr, &p, grid, STREAM, pdlOn() && ((trunkPdlMask() & 16) != 0));
 #else
     if (k8 && q8) {
@@ -1215,7 +1215,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   static const int ggHaccEnv2 = getenv("AF3_GG_HACC") ? atoi(getenv("AF3_GG_HACC")) : 1;
   const bool ggHacc2 = (ggHaccEnv2 >= 2) || (ggHaccEnv2 == 1 && n >= 256);
   static const int ggK136Env2 = getenv("AF3_GG_K136") ? atoi(getenv("AF3_GG_K136")) : -1;
-  const bool ggK136_2 = lfmath::allowApprox() && ggFold && (ggK136Env2 >= 0 ? (ggK136Env2 != 0) : (k8 || !ggHacc2));
+  const bool ggK136_2 = lfmath::allowApprox() && ggFold && (ggK136Env2 >= 0 ? (ggK136Env2 != 0) : true);
   tu_launchGoutGin(false, k8, q8, ggSm, ggFold, false, ggHacc2, ggK136_2, &p, nullptr, grid, STREAM, pdlOn() && ((trunkPdlMask() & 16) != 0));
 #else
   if (k8 && q8) {
