@@ -82,10 +82,22 @@ __device__ unsigned LF_FL_PVOVF;
 // (PV_HACC_HOLD: common.cuh, beside PV_HACC_OFF - the PV8T producers read it)
 inline LF_TLS bool PV_HACC_USED = false;   // (a half-accumulator kernel has been launched or captured: else nothing to read)
 inline bool approxExpAllowed() { return lfmath::allowLegacyApprox() && !PV_HACC_OFF; }
+inline LF_TLS unsigned* PV_OVF_PTR = nullptr;
+inline unsigned* pvOvfPtr() {
+  if (!PV_OVF_PTR) {
+    void* vp = nullptr;
+    CK(cudaGetSymbolAddress(&vp, LF_FL_PVOVF));
+    PV_OVF_PTR = static_cast<unsigned*>(vp);
+  }
+  return PV_OVF_PTR;
+}
 inline void resetJobPvHacc() {
   PV_HACC_OFF = false;
   PV_HACC_USED = false;
   V8T_MISS = false;
+  void* vp = nullptr;
+  CK(cudaGetSymbolAddress(&vp, LF_FL_PVOVF));
+  PV_OVF_PTR = static_cast<unsigned*>(vp);
   const unsigned z = 0u;
   CK(cudaMemcpyToSymbol(LF_FL_PVOVF, &z, sizeof z));
 }
@@ -256,7 +268,9 @@ struct Params {
   bool blk32k = false;       // (Gemini C130 Blk32K: p.mk8 is contiguous 32 KiB [rg4*4+h][8*T][64][32] SW64)
   bool kv8p = false;         // (Gemini/ChatGPT #332 KV8P: p.mk8t is packed 16 KiB SW_NONE [4h][RT][8192 K8 SW32 + 8192 V8T SW64])
   int kv8pAtRg = 0;          // (global 4-row group offset at >> 2 for sliced attention)
+  unsigned* pvOvf = nullptr; // (#356: canonical device address of LF_FL_PVOVF; fits in trailing 28B padding)
 };
+static_assert(sizeof(Params) == 1152, "fl90::Params size");
 
 inline void fillTailBal(Params& p, int sms, int w, int qtp, int nFull) {
   p.tailP = 0x7fffffff;
@@ -2912,7 +2926,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
                                     + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
           if constexpr (PV_HACC) {
-            if (acc.overflowed(side) || (EXP_FMA == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(&LF_FL_PVOVF, 1u); }
+            if (acc.overflowed(side) || (EXP_FMA == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(p.pvOvf, 1u); }
           }
         }
       }
@@ -3432,7 +3446,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           if constexpr (EXP_FMA == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
         }
       }
-      if (bad & 0x80008000u) { atomicExch(&LF_FL_PVOVF, 1u); }
+      if (bad & 0x80008000u) { atomicExch(p.pvOvf, 1u); }
     };
     auto loadQK_Q = [&](int tq, int t, int s, uint32_t ph, uint32_t (&S)[16], auto widthTag, auto lastTag) {
       constexpr int N = decltype(widthTag)::value;
@@ -3817,7 +3831,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if constexpr (EXP_FMA == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
         }
       }
-      if (bad & 0x80008000u) { atomicExch(&LF_FL_PVOVF, 1u); }
+      if (bad & 0x80008000u) { atomicExch(p.pvOvf, 1u); }
     };
     auto loadQK_Q = [&](int tq, int t, int s, uint32_t ph, uint32_t (&S)[16], auto widthTag, auto lastTag) __attribute__((always_inline)) {
       constexpr int N = decltype(widthTag)::value;
@@ -3852,6 +3866,102 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0); mmaS48_SS(S, qa1, kd1); }
       else { mmaS_SS(S, qa0, kd0); mmaS_SS(S, qa1, kd1); }
       wgCommit();
+    };
+    auto loadBiasOnly = [&](int tq, int t, int s, uint32_t (&S)[16], auto widthTag, auto lastTag) __attribute__((always_inline)) {
+      constexpr int N = decltype(widthTag)::value;
+      constexpr bool IS_LAST = decltype(lastTag)::value;
+      const uint32_t bStg = (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
+      auto loadB = [&](int off, uint32_t addr) __attribute__((always_inline)) {
+        uint32_t r4[4]; ldsm4x(r4, addr);
+        S[off] = r4[0]; S[off + 1] = r4[1]; S[off + 2] = r4[2]; S[off + 3] = r4[3];
+      };
+      loadB(0, bBase0 + bStg);
+      if constexpr (N >= 32) loadB(4, bBase1 + bStg);
+      if constexpr (N >= 48) loadB(8, bBase2 + bStg);
+      if constexpr (N >= 64) loadB(12, bBase3 + bStg);
+      if constexpr (IS_LAST) {
+        const int baseJ = t * BK + 2 * tig;
+#pragma unroll
+        for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
+          const int j = baseJ + nb * 8;
+          if (j + 1 >= n) {
+            if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
+            else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+          }
+        }
+      }
+    };
+    auto issueQKOnly = [&](int tq, int s, uint32_t (&S)[16], auto widthTag) __attribute__((always_inline)) {
+      constexpr int N = decltype(widthTag)::value;
+      fenceR(S); wgFence();
+      const uint32_t kdLo = kd0Lo + (uint32_t)s * (STG >> 4);
+      const uint64_t kd0 = KD_HI | (uint64_t)kdLo, kd1 = KD_HI | (uint64_t)(kdLo + 2u);
+      const uint64_t qa0 = qd0_0 + (uint64_t)(tq * (Q_TILE >> 4)), qa1 = qd0_1 + (uint64_t)(tq * (Q_TILE >> 4));
+      if constexpr (N == 16) { mmaSTail_SS(S, qa0, kd0); mmaSTail_SS(S, qa1, kd1); }
+      else if constexpr (N == 32) { mmaSHalf_SS(S, qa0, kd0); mmaSHalf_SS(S, qa1, kd1); }
+      else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0); mmaS48_SS(S, qa1, kd1); }
+      else { mmaS_SS(S, qa0, kd0); mmaS_SS(S, qa1, kd1); }
+      wgCommit();
+    };
+    auto softmaxPVPreB = [&](int tqNext, int t, int s, uint32_t (&S)[16], uint32_t (&Snext)[16], PVAcc<true>& acc,
+                             __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
+                             auto firstTag, auto widthTag, auto lastTag) __attribute__((always_inline)) {
+      constexpr bool IS_FIRST = decltype(firstTag)::value;
+      constexpr int N = decltype(widthTag)::value;
+      // 1. max + conditional rescale (Snext DEAD here!)
+      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
+#pragma unroll
+      for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+      if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
+        __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+        both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+        const float thOff = p.use195 ? 8.5f : 4.5f;
+        const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
+        __half2 cOld = kLow;
+        if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
+        const float2 nf = __half22float2(both);
+        if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
+        if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+        const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+        if constexpr (!IS_FIRST) {
+          uint32_t sc;
+          asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+              : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+          asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+          const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+          acc.scaleH(__low2half2(sch), __high2half2(sch));
+        }
+        threshold = __hadd2(cNew, kOff);
+        bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
+        peaks = cNew;
+      }
+      // 2. Issue 4x LDSM for next Q-tile RIGHT BEFORE 16x ex2h2Fold192s + 4x PV!
+      loadBiasOnly(tqNext, t, s, Snext, widthTag, lastTag);
+      __syncwarp();
+      fenceR(Snext); fenceR(S);
+      // 3. 16x ex2 + 4x PV
+      const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
+      const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
+      const uint32_t start = startBaseS + (uint32_t)s * startStepS;
+      acc.fence();
+#pragma unroll
+      for (int kk = 0; kk < N / 16; ++kk) {
+        S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
+        S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
+        S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
+        S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+        asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+      }
+      wgFence();
+#pragma unroll
+      for (int kk = 0; kk < N / 16; ++kk) {
+        const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
+        acc.mma(S + 4 * kk, vd);
+      }
+      wgCommit();
+      // 4. Issue QK for next Q-tile (4x LDSM already hid under 16x ex2 + 4x PV!)
+      issueQKOnly(tqNext, s, Snext, widthTag);
     };
     auto softmaxPV = [&](int s, uint32_t (&S)[16], PVAcc<true>& acc,
                          __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad, auto firstTag, auto widthTag) __attribute__((always_inline)) {
@@ -3915,11 +4025,17 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       loadQK_Q(0, 0, curS, curPh, carry, W64, std::false_type{});
       wgWait0(); fenceR(carry);
       auto runStep3 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
-        softmaxPV(curS, carry, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW);
-        loadQK_Q(1, t, curS, curPh, next, curW, curLast);
-        wgWait0(); fenceR(carry); fenceR(next); a0.fence();
-        softmaxPV(curS, next, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW);
-        loadQK_Q(2, t, curS, curPh, carry, curW, curLast);
+        if constexpr (EXP_FMA == 24) {
+          softmaxPVPreB(1, t, curS, carry, next, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW, curLast);
+          wgWait0(); fenceR(carry); fenceR(next); a0.fence();
+          softmaxPVPreB(2, t, curS, next, carry, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW, curLast);
+        } else {
+          softmaxPV(curS, carry, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW);
+          loadQK_Q(1, t, curS, curPh, next, curW, curLast);
+          wgWait0(); fenceR(carry); fenceR(next); a0.fence();
+          softmaxPV(curS, next, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW);
+          loadQK_Q(2, t, curS, curPh, carry, curW, curLast);
+        }
         wgWait0(); fenceR(next); fenceR(carry); a1.fence();
         if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty); }
         softmaxPV(curS, carry, a2, peaks2, thresh2, bFold2, ovfBad2, firstTag, curW);
@@ -3959,14 +4075,22 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       wgWait0(); fenceR(carry);
       // (four query tiles: carry / next alternate, so the next step's first tile lands in carry with no copy)
       auto runStep4 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
-        softmaxPV(curS, carry, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW);
-        loadQK_Q(1, t, curS, curPh, next, curW, curLast);
-        wgWait0(); fenceR(carry); fenceR(next); a0.fence();
-        softmaxPV(curS, next, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW);
-        loadQK_Q(2, t, curS, curPh, carry, curW, curLast);
-        wgWait0(); fenceR(next); fenceR(carry); a1.fence();
-        softmaxPV(curS, carry, a2, peaks2, thresh2, bFold2, ovfBad2, firstTag, curW);
-        loadQK_Q(3, t, curS, curPh, next, curW, curLast);
+        if constexpr (EXP_FMA == 24) {
+          softmaxPVPreB(1, t, curS, carry, next, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW, curLast);
+          wgWait0(); fenceR(carry); fenceR(next); a0.fence();
+          softmaxPVPreB(2, t, curS, next, carry, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW, curLast);
+          wgWait0(); fenceR(next); fenceR(carry); a1.fence();
+          softmaxPVPreB(3, t, curS, carry, next, a2, peaks2, thresh2, bFold2, ovfBad2, firstTag, curW, curLast);
+        } else {
+          softmaxPV(curS, carry, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW);
+          loadQK_Q(1, t, curS, curPh, next, curW, curLast);
+          wgWait0(); fenceR(carry); fenceR(next); a0.fence();
+          softmaxPV(curS, next, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW);
+          loadQK_Q(2, t, curS, curPh, carry, curW, curLast);
+          wgWait0(); fenceR(next); fenceR(carry); a1.fence();
+          softmaxPV(curS, carry, a2, peaks2, thresh2, bFold2, ovfBad2, firstTag, curW);
+          loadQK_Q(3, t, curS, curPh, next, curW, curLast);
+        }
         wgWait0(); fenceR(carry); fenceR(next); a2.fence();
         if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty); }
         softmaxPV(curS, next, a3, peaks3, thresh3, bFold3, ovfBad3, firstTag, curW);
@@ -4247,7 +4371,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
           *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
                                     + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
           if constexpr (PV_HACC) {
-            if (acc.overflowed(side) || (EXP_FMA == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(&LF_FL_PVOVF, 1u); }
+            if (acc.overflowed(side) || (EXP_FMA == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(p.pvOvf, 1u); }
           }
         }
       }
@@ -4752,7 +4876,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
           if constexpr (EXP_FMA == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
         }
       }
-      if (bad & 0x80008000u) { atomicExch(&LF_FL_PVOVF, 1u); }
+      if (bad & 0x80008000u) { atomicExch(p.pvOvf, 1u); }
     };
     auto loadQK_Q = [&](int tq, int t, int s, uint32_t ph, uint32_t (&S)[16], auto widthTag, auto lastTag) {
       constexpr int N = decltype(widthTag)::value;
@@ -5204,7 +5328,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           if constexpr (EXP_FMA == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
         }
       }
-      if (bad & 0x80008000u) { atomicExch(&LF_FL_PVOVF, 1u); }
+      if (bad & 0x80008000u) { atomicExch(p.pvOvf, 1u); }
     };
     auto loadQK_Q = [&](int tq, int t, int s, uint32_t ph, uint32_t (&S)[16], auto widthTag, auto lastTag) __attribute__((always_inline)) {
       constexpr int N = decltype(widthTag)::value;
@@ -5991,7 +6115,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                    { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2pGlob);
     p.out = out + at * ors; p.qBias = qBias; p.outRowStride = ors; p.outPosStride = ops;
-    p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = 1.f;
+    p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = 1.f; p.pvOvf = pvOvfPtr();
     p.noGate = false;
     if constexpr (D == 32 && std::is_same_v<OT, half>) { if (GATE_OUT.in) { p.noGate = true; GATE_OUT.att = true; } }
     p.qPre = false;
@@ -6809,7 +6933,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
     p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { (uint32_t)D, 64, 1 }, D == 64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
     p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.out = out + at * ors; p.qBias = nullptr; p.outRowStride = ors; p.outPosStride = ops;
-    p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = outSc; p.noGate = false;
+    p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = outSc; p.noGate = false; p.pvOvf = pvOvfPtr();
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
     const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
     const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
