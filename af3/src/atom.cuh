@@ -2414,7 +2414,7 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   AtomStep st{ gatherOf("batch.queriesToKeys"), o.qMask, o.kMask, o.keyMasked, o.noResidual };
   static const bool aggr16 = !(getenv("AF3_AGGR16") && !atoi(getenv("AF3_AGGR16")));
   static const bool fuseHalve = !(getenv("AF3_FUSE_HALVE") && !atoi(getenv("AF3_FUSE_HALVE")));
-  const bool useAggr16 = aggr16 && !(ATOM_S1 > ATOM_S0 && NS == 1) && (C & 3) == 0 && (o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024 && qRows == (size_t)NS * q1;
+  const bool useAggr16 = ATOM_HALF && aggr16 && !(ATOM_S1 > ATOM_S0 && NS == 1) && (C & 3) == 0 && (o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024 && qRows == (size_t)NS * q1;
   half* act16 = useAggr16 ? scratch<half>("enc.aggr.x16", qRows * C) : nullptr;
   bool didAct16 = false;
   bool prevFolded = false;
