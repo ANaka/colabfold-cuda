@@ -5,6 +5,10 @@
 // eliminating the [T, 2*Hd] f16 intermediate and keeping silu(gate)*val in FP32 before quantizing to e4m3.
 // Single BN=64-interleaved weight layout ([tile][32 gate, 32 val][K] e4m3) serves both BN=64 (T<=448) and BN=128 (T>448).
 #pragma once
+#include <cstdlib>
+// (AF3_W192_3=0 off: the 192x192 three-warpgroup projections also at three rounds (w192 == 3) and their persistent form from two
+//  rounds up: ChatGPT #386 / Claude q228-q229, the off-grid 845-921 token window where 192x192 takes 3 rounds vs 128x256's 4)
+inline bool af3W192Three() { static const bool on = !(getenv("AF3_W192_3") && !atoi(getenv("AF3_W192_3"))); return on; }
 
 namespace upsw90 {
 
@@ -3400,13 +3404,13 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
     if (up192_3wg && (Hd % 96) == 0) {
       const int n192 = Hd / 96;
       const int w192 = (m192 * n192 + sms - 1) / sms;
-      if (w192 <= 2 && w192 < w256) {
+      if (w192 <= (af3W192Three() ? 3 : 2) && w192 < w256) {
         constexpr int smem3 = ST * (192 * BK * 2 + 192 * BK * 2) + 128;
         PParams p3 = p;
         makeMap2D128F16(&p3.tmX, x, T, K, 96, BK);
         makeMap2D128F16(&p3.tmW, w, 2 * Hd, K, 96, BK);
         p3.mTiles = m192; p3.nTiles = n192; p3.numTiles = m192 * n192;
-        if (ws192 && KFIX == 768 && w192 == 2) {
+        if (ws192 && KFIX == 768 && (af3W192Three() ? w192 >= 2 : w192 == 2)) {
           static LF_TLS bool aw192 = false;
           if (!aw192) { CK(cudaFuncSetAttribute(upSwigluF16_192WsPersistK<4, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); aw192 = true; }
           pdlLaunch(upSwigluF16_192WsPersistK<4, KFIX>, dim3((unsigned)std::min(p3.numTiles, sms)), dim3(512), smem3, p3);

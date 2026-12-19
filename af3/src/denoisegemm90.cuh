@@ -1648,10 +1648,11 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
 }
 
 // Persistent warp-specialized 384-thread (no setmaxnreg, 154-reg static budget -> 0 spills, 192 KB SMEM <= 196 KiB carveout)
-// FP16 128x256 ZeroY GEMM for multi-wave (522 tok) with PDL weight preload, elect.sync producer, and nt-outer tile order.
-template <int ST, int KFIX = 0, bool PERM32 = false, bool PP = false>
+// FP16 128x256 ZeroY GEMM for multi-wave (522 tok, 1400 tok) with PDL weight preload, elect.sync producer, and nt-outer tile order.
+template <int ST, int KFIX = 0, bool PERM32 = false, bool PP = false, bool HACC = false>
 __global__ void __launch_bounds__(384, 1)
 f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
+  static_assert(!HACC || (PERM32 && PP), "f16Tile256WsPersistK HACC requires PERM32 && PP");
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 128, BN = 256, BK = 64;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
@@ -1775,6 +1776,18 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
     }
   };
 
+  auto storeZeroYH = [&](const uint32_t (&acc)[64], int m0, int n0) {
+    const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int row = side ? r1 : r0;
+      if (row < p.M) {
+        half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+        dgStoreAndCheck<8>(dst, acc, side ? 1 : 0, row, p.liveM);
+      }
+    }
+  };
+
   if constexpr (PP && ST >= 4) {
     if ((int)blockIdx.x >= totalTiles) return;
     const int myBar = 1 + wg, nxtBar = 1 + (wg ^ 1);
@@ -1787,6 +1800,43 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
       const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
       const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
       const int m0 = mt * BM, n0 = nt * BN;
+      if constexpr (HACC) {
+        uint32_t acc[64];
+        auto stepH = [&](auto sdTag, uint32_t a0, uint32_t b0) {
+          constexpr int SD = decltype(sdTag)::value;
+          wgmma_fence();
+          const uint64_t dA = desc_sw128(a0), dB = desc_sw128(b0);
+          wgmma_f16h_n256<SD>(acc, dA, dB);
+          wgmma_f16h_n256<1> (acc, dA + 2ull, dB + 2ull);
+          wgmma_f16h_n256<1> (acc, dA + 4ull, dB + 4ull);
+          wgmma_f16h_n256<1> (acc, dA + 6ull, dB + 6ull);
+          wgmma_commit();
+        };
+        auto pairBodyH = [&](auto sdTag, const int pr) {
+          const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
+          mbar_wait(full + s0, p0);
+          stepH(sdTag, sA_u + (uint32_t)(s0 * AB), sB_u + (uint32_t)(s0 * BB));
+          const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
+          mbar_wait(full + s1, p1);
+          stepH(std::integral_constant<int, 1>{}, sA_u + (uint32_t)(s1 * AB), sB_u + (uint32_t)(s1 * BB));
+          wgmma_wait<1>();
+          if (lane == 0) mbar_arrive(empty + s0);
+          if (pr + 1 < nPairs) {
+            barArr256(nxtBar);
+            wgmma_wait<0>();
+            if (lane == 0) mbar_arrive(empty + s1);
+            barSync256(myBar);
+          } else {
+            if (wg == 0 || hasNext) barArr256(nxtBar);
+            wgmma_wait<0>();
+            if (lane == 0) mbar_arrive(empty + s1);
+            storeZeroYH(acc, m0, n0);
+            if (hasNext) barSync256(myBar);
+          }
+        };
+        if (nPairs > 0) pairBodyH(std::integral_constant<int, 0>{}, 0);
+        for (int pr = 1; pr < nPairs; ++pr) pairBodyH(std::integral_constant<int, 1>{}, pr);
+      } else {
       float acc[128];
       // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
       // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
@@ -1814,6 +1864,7 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
       };
       if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
       for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
+      }
     }
     return;
   }
@@ -2092,18 +2143,27 @@ inline void launchF16Tile256(const half* x, const half* wKMajor, half* out, int 
 }
 
 template <int ST, int KFIX = 0>
-inline void launchF16Tile256Persist(const half* x, const half* wKMajor, half* out, int M, int N, int K, bool perm32 = false) {
+inline void launchF16Tile256Persist(const half* x, const half* wKMajor, half* out, int M, int N, int K, bool perm32 = false, int liveM = -1) {
   constexpr int BM = 128, BN = 256, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   F16N256P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BN);
-  p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
+  p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
   const int total = p.mTiles * (N / BN);
   static const bool f16Pp = !(getenv("AF3_F16_PP") && !atoi(getenv("AF3_F16_PP")));
+  static const bool p256Hacc = !(getenv("AF3_F16_P256_HACC") && !atoi(getenv("AF3_F16_P256_HACC")));
   auto goWs = [&](auto permTag, auto ppTag) {
     constexpr bool PM = decltype(permTag)::value, PP = decltype(ppTag)::value;
+    if constexpr (PM && PP && ST >= 4) {
+      if (p256Hacc && dgHaccOn(M, N)) {
+        static LF_TLS bool attrH = false;
+        if (!attrH) { CK(cudaFuncSetAttribute(f16Tile256WsPersistK<ST, KFIX, true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
+        pdlLaunch(f16Tile256WsPersistK<ST, KFIX, true, true, true>, dim3((unsigned)std::min(total, sms)), dim3(384), smem, p);
+        return;
+      }
+    }
     static LF_TLS bool attrSet = false;
     if (!attrSet) { CK(cudaFuncSetAttribute(f16Tile256WsPersistK<ST, KFIX, PM, PP>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
     pdlLaunch(f16Tile256WsPersistK<ST, KFIX, PM, PP>, dim3((unsigned)std::min(total, sms)), dim3(384), smem, p);
@@ -4399,24 +4459,44 @@ mixTile192PersistK(const __grid_constant__ MixP p) {
         const int cc0 = n0 - (isQ ? 0 : p.blkN) + tig * 8;          // this thread's first column of a 32-column group, in its matrix
         const int r0 = m0 + cw * 64 + wiw * 16 + g, r1 = r0 + 8;
         auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+        // (ChatGPT 12-19: a pair of heads at a time - column groups 3t, 3t + 1, 3t + 2 - so that no sector is written by two
+        //  stores: see the store comments. Same bytes at the same addresses)
+        const bool lo = tig < 2, odd = (tig & 1) != 0;
 #pragma unroll
-        for (int gg = 0; gg < 6; ++gg) {
-          const int cc = cc0 + gg * 32, q6 = cc >> 3, head = q6 / 6, d = (q6 - head * 6) * 8, b = gg * 16;
-          float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = b0;
-          if (isQ && p.qBias) {
-            const float2* qb = reinterpret_cast<const float2*>(p.qBias + cc);       // (8-byte loads, as tok90's own)
-            const float2 v0 = __ldg(qb), v1 = __ldg(qb + 1), v2 = __ldg(qb + 2), v3 = __ldg(qb + 3);
-            b0 = make_float4(v0.x, v0.y, v1.x, v1.y); b1 = make_float4(v2.x, v2.y, v3.x, v3.y);
-          }
+        for (int t = 0; t < 2; ++t) {
+          uint2 wq[2][3];
+          int ofs[3];
 #pragma unroll
-          for (int side = 0; side < 2; ++side) {
-            const int row = side ? r1 : r0, o = side ? 2 : 0;
-            if (row < p.M) {
+          for (int j = 0; j < 3; ++j) {
+            const int gg = 3 * t + j;
+            const int cc = cc0 + gg * 32, q6 = cc >> 3, head = q6 / 6, d = (q6 - head * 6) * 8, b = gg * 16;
+            ofs[j] = head * 64 + d;
+            float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = b0;
+            if (isQ && p.qBias) {
+              const float2* qb = reinterpret_cast<const float2*>(p.qBias + cc);       // (8-byte loads, as tok90's own)
+              const float2 v0 = __ldg(qb), v1 = __ldg(qb + 1), v2 = __ldg(qb + 2), v3 = __ldg(qb + 3);
+              b0 = make_float4(v0.x, v0.y, v1.x, v1.y); b1 = make_float4(v2.x, v2.y, v3.x, v3.y);
+            }
+#pragma unroll
+            for (int side = 0; side < 2; ++side) {
+              const int o = side ? 2 : 0;
               const uint32_t w0 = e2(a[b+o+0] * alpha + b0.x * qs,  a[b+o+1] * alpha + b0.y * qs)
                                 | (e2(a[b+o+4] * alpha + b0.z * qs,  a[b+o+5] * alpha + b0.w * qs) << 16);
               const uint32_t w1 = e2(a[b+o+8] * alpha + b1.x * qs,  a[b+o+9] * alpha + b1.y * qs)
                                 | (e2(a[b+o+12] * alpha + b1.z * qs, a[b+o+13] * alpha + b1.w * qs) << 16);
-              *reinterpret_cast<uint2*>(p.qk8 + (size_t)row * 2048 + (isQ ? 0 : 1024) + head * 64 + d) = make_uint2(w0, w1);
+              wq[side][j] = make_uint2(w0, w1);
+            }
+          }
+#pragma unroll
+          for (int side = 0; side < 2; ++side) {
+            const int row = side ? r1 : r0;
+            if (row < p.M) {
+              // (store 1 carries group 1 from lanes tig >= 2 and group 2 from lanes tig < 2: head h + 1 bytes 0..31, one whole
+              //  sector; store 2 the other two halves)
+              uint8_t* base = p.qk8 + (size_t)row * 2048 + (isQ ? 0 : 1024);
+              *reinterpret_cast<uint2*>(base + ofs[0]) = wq[side][0];
+              *reinterpret_cast<uint2*>(base + (lo ? ofs[2] : ofs[1])) = lo ? wq[side][2] : wq[side][1];
+              *reinterpret_cast<uint2*>(base + (lo ? ofs[1] : ofs[2])) = lo ? wq[side][1] : wq[side][2];
             }
           }
         }

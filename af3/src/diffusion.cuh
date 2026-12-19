@@ -3289,8 +3289,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const int hybW = (16 * m192 - 3 * sms + 3) / 4;
             if (p32 && qkv192x256 && sms >= 132 && m192 * 12 <= sms && w256 >= 2)
               dgemm90::launchF16Tile192x256_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
-            else if (p32 && qkv192_3wg && sms >= 132 && w192 <= 2 && w192 < w256) {
-              if (ws192 && w192 == 2)
+            else if (p32 && qkv192_3wg && sms >= 132 && w192 <= (af3W192Three() ? 3 : 2) && w192 < w256) {
+              if (ws192 && (af3W192Three() ? w192 >= 2 : w192 == 2))
                 dgemm90::launchF16Tile192_3WgWsPersist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
               else
                 dgemm90::launchF16Tile192_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
@@ -3299,7 +3299,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             else if (p32 && hyb1000 && sms >= 132 && w256 >= 4 && hybW >= 1 && hybW * 12 <= sms && m192 > hybW)
               dgemm90::launchF16TileHyb192_256<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, hybW, m192 - hybW, liveRows);
             else
-              dgemm90::launchF16Tile256Persist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32);
+              dgemm90::launchF16Tile256Persist<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, p32, liveRows);
             qDone = qkvEarly = true;
           }
           // (opus-55-opt-h100: AF3_DIFF_LT=1 uses cuBLASLt tile=20 persistent 128x128 2x1 cluster on 132-SM Hopper when AF3_QKV_HAND is unset)
