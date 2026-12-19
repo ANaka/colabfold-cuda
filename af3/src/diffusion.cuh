@@ -53,9 +53,32 @@ __global__ void addVectorK(float* x, const float* v, size_t rows, int C) {
 
 // The plain gated transition used by the conditioning: LN (scale, offset), SwiGLU, project.
 // (in row chunks: at 2088 tokens the pair's wide intermediate alone was 8.9 GB)
-inline void plainTransition(float* x, size_t rows, int C, int factor, const std::string& P) {
+inline void plainTransition(float* x, size_t rows, int C, int factor, const std::string& P, bool useHalf = false) {
   int I = C * factor;
   size_t per = std::max<size_t>(1, std::min(rows, CHUNK / (2 * I)));
+  if (useHalf) {
+    const float* sc = W(P + ".ffwLayerNormScale");
+    const float* off = Wopt(P + ".ffwLayerNormOffset");
+    float* xnF = off ? nullptr : scratch<float>("pt.xn", per * C);
+    half* xnH = scratch<half>("pt.xnH", per * C);
+    half* wideH = scratch<half>("pt.wideH", per * 2 * I);
+    half* gatedH = scratch<half>("pt.gatedH", per * I);
+    for (size_t r0 = 0; r0 < rows; r0 += per) {
+      size_t r = std::min(per, rows - r0);
+      if (off) {
+        launchLayerNorm<float, half>(x + r0 * C, xnH, r, C, sc, off);
+      } else {
+        layerNormSlow(x + r0 * C, xnF, r, C, sc, nullptr);
+        size_t nEl = r * C;
+        size_t nh = ((nEl & 3) == 0 && (((uintptr_t)xnF & 15) == 0) && (((uintptr_t)xnH & 7) == 0)) ? (nEl >> 2) : nEl;
+        toHalfK<<<blocks(nh), 256, 0, STREAM>>>(xnF, xnH, nEl);
+      }
+      linear<half, half>(xnH, wideH, r, C, 2 * I, P + ".ffwTransition1");
+      swiglu<half>(wideH, gatedH, r, I);
+      linear<half, float>(gatedH, x + r0 * C, r, I, C, P + ".ffwTransition2", false, 1.f);
+    }
+    return;
+  }
   float* xn = scratch<float>("pt.xn", per * C);
   float* wide = scratch<float>("pt.wide", per * 2 * I);
   float* gated = scratch<float>("pt.gated", per * I);
@@ -4263,6 +4286,38 @@ inline bool preGF16Active() {
   return false;
 #endif
 }
+inline bool preOb0ApproxActive() {
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  return lfmath::allowApprox() && hopperKernels() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#else
+  return false;
+#endif
+}
+// Admits canonical AF3 (af3Own) and AF3 + OpenBind-0 (af3OrOb0, same allowlist as diffusionTransformer's af3OwnQ8).
+inline std::pair<bool, bool> preDialectAllow() {
+  static int af3Own = -1, af3OrOb0 = -1;
+  static const bool hook = (FORGET_HOOKS.push_back([] { af3Own = -1; af3OrOb0 = -1; }), true);
+  (void)hook;
+  if (af3Own < 0) {
+    static const char* const allow[] = {
+      "trunk.dialect.translateConformers", "trunk.dialect.perAtomHeadsByRank", "trunk.dialect.centreRefConformers",
+      "trunk.dialect.templateGapWhereNoAtoms", "trunk.dialect.ccdUnknownResidue", "trunk.dialect.declaredBondLeavingAtoms",
+      "trunk.dialect.keepLigandLeavingAtoms", "trunk.dialect.dnaGapMsa", "trunk.dialect.modifiedLeavingAtEnds",
+      "trunk.dialect.mainMsaCap", "trunk.dialect.symmetriseBonds", "trunk.dialect.maskPaddedKeys",
+      "trunk.dialect.keysUidFromQueriesLayout", "trunk.dialect.padSingleCondUnknownDna", "trunk.dialect.dropTerminalAtoms"
+    };
+    af3Own = 1; af3OrOb0 = 1;
+    for (auto& kv : M.index) {
+      if (kv.first.rfind("trunk.dialect.", 0) == 0 && kv.second.value != 0) {
+        if (kv.first != "trunk.dialect.translateConformers") af3Own = 0;
+        bool ok = false;
+        for (const char* a : allow) if (kv.first == a) { ok = true; break; }
+        if (!ok) af3OrOb0 = 0;
+      }
+    }
+  }
+  return { af3Own == 1, af3OrOb0 == 1 };
+}
 inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
                        int M, int N, int K, bool fp8, const float* dScaleA = nullptr, const float* dScaleB = nullptr,
                        bool planOnly = false, bool forceF32 = false) {      // (planOnly: the shape's algorithm and the workspace, no product)
@@ -4421,15 +4476,32 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   f.preSingle = scratch<float>("pre.single", rows * Cs);
   f.preSnProj = scratch<float>("pre.snProj", rows * perToken);
   baseplusK<<<blocks(rows * Cs), 256, 0, STREAM>>>(DCACHE.singleBase, proj, f.preSingle, S, n, Cs);
-  for (int k = 0; k < 2; ++k) plainTransition(f.preSingle, rows, Cs, 2, P + ".singleTransitions." + std::to_string(k));
+  const auto [af3OwnPre, af3OrOb0Pre] = preDialectAllow();
+  const bool ob0ApproxOk = af3OrOb0Pre && preOb0ApproxActive();
+  static const int prePt16Env = getenv("AF3_PRE_PT16") ? atoi(getenv("AF3_PRE_PT16")) : 1; // 0=f32, 1=f16-input/f32-acc on AF3+OB0 --approx
+  const bool usePrePt16 = DIFF_HALF && ob0ApproxOk && (prePt16Env > 0);
+  for (int k = 0; k < 2; ++k) plainTransition(f.preSingle, rows, Cs, 2, P + ".singleTransitions." + std::to_string(k), usePrePt16);
   singleFinalNorm(f.preSingle, rows);
-  float* sn = scratch<float>("pre.sn", rows * Cs);
-  singleCondEmbeddingNorm(f.preSingle, sn, rows, Cs);
-  linear<float, float>(sn, f.preSnProj, rows, Cs, perToken, "diffusion.singleCondEmbeddingProjection");
+  if (usePrePt16 && hasW("diffusion.singleCondEmbeddingNormScale")) {
+    const float* off = Wopt("diffusion.singleCondEmbeddingNormOffset");
+    const float* useOff = off;
+    if (!useOff) {
+      float* z = scratch<float>("pre.snZero", Cs);
+      CK(cudaMemsetAsync(z, 0, (size_t)Cs * sizeof(float), STREAM));
+      useOff = z;
+    }
+    half* snH = scratch<half>("pre.snH", rows * Cs);
+    launchLayerNorm<float, half>(f.preSingle, snH, rows, Cs, W("diffusion.singleCondEmbeddingNormScale"), useOff);
+    linear<half, float>(snH, f.preSnProj, rows, Cs, perToken, "diffusion.singleCondEmbeddingProjection");
+  } else {
+    float* sn = scratch<float>("pre.sn", rows * Cs);
+    singleCondEmbeddingNorm(f.preSingle, sn, rows, Cs);
+    linear<float, float>(sn, f.preSnProj, rows, Cs, perToken, "diffusion.singleCondEmbeddingProjection");
+  }
   if (mg::WORLD == 1 && sh::DLO < 0)
-    releaseScratchStream({ "pre.lv", "pre.e", "pre.en", "pre.proj", "pre.sn" });
+    releaseScratchStream({ "pre.lv", "pre.e", "pre.en", "pre.proj", "pre.sn", "pre.snH", "pre.snZero" });
   else
-    releaseScratch({ "pre.lv", "pre.e", "pre.en", "pre.proj", "pre.sn" });
+    releaseScratch({ "pre.lv", "pre.e", "pre.en", "pre.proj", "pre.sn", "pre.snH", "pre.snZero" });
   scratch<float>("dc.single", (size_t)n * Cs); scratch<float>("dn.snProj", (size_t)n * perToken);   // a step's slices land here
   f.preLevels = levels; f.usePre = true;
   // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of
@@ -4468,17 +4540,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
       DT_PRE_GR = scratch<half>("pre.gR", gRows * ldr);
       if (ltForm) {
         // Exact same precision contract as diffusionTransformer (line 1655):
-        // wNorm stays 100% FP16 (ligand bond geometry), wRaw uses e4m3 FP8 on Hopper AF3 in 8-bit mode.
-        static int af3OwnPre = -1;
-        static const bool ownPreHook = (FORGET_HOOKS.push_back([] { af3OwnPre = -1; }), true);
-        (void)ownPreHook;
-        if (af3OwnPre < 0) {
-          af3OwnPre = 1;
-          for (auto& kv : M.index)
-            if (kv.first.rfind("trunk.dialect.", 0) == 0 && kv.second.value != 0 && kv.first != "trunk.dialect.translateConformers") { af3OwnPre = 0; break; }
-        }
+        // wNorm stays 100% FP16 (ligand bond geometry), wRaw uses e4m3 FP8 on Hopper AF3 (and OB0 under --approx) in 8-bit mode.
         static const int raw8Env = getenv("AF3_PRE_G_RAW8") ? atoi(getenv("AF3_PRE_G_RAW8")) : -1;
-        const bool useRaw8 = raw8Env >= 0 ? (raw8Env != 0 && fp8Tensor()) : (fp8TriHopper() && af3OwnPre == 1);
+        const bool useRaw8 = raw8Env >= 0 ? (raw8Env != 0 && (fp8Tensor() || fp8TriHopper()) && (raw8Env >= 2 || af3OrOb0Pre))
+                                          : (fp8TriHopper() && (af3OwnPre || ob0ApproxOk));
         const half* wn = Wh(tc.wNorm);
         const half* bn = wn + (size_t)Cc * ldn;
         const half* wr = Wh(tc.wRaw);
@@ -4490,7 +4555,8 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         const size_t wantN = preGChunkEnv <= 0 ? maxSafeN : std::min(maxSafeN, (size_t)std::max(1, preGChunkEnv / n) * n);
         const size_t perN = std::max<size_t>(n, wantN);
         const size_t perR = std::max<size_t>(n, maxSafeR);
-        const bool wantF16Pre = (af3OwnPre == 1) && preGF16Active();
+        static const int f16AnyEnv = getenv("AF3_PRE_G_F16_ANY") ? atoi(getenv("AF3_PRE_G_F16_ANY")) : 1;
+        const bool wantF16Pre = (af3OwnPre || (f16AnyEnv > 0 && ob0ApproxOk)) && preGF16Active();
         PreGWBound wnB{}, wrB{};
         if (wantF16Pre) {
           wnB = preGWeightBound(wn, bn, ldn, Cc);
