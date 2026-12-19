@@ -6163,8 +6163,9 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
 
   TokPvAcc<PV_HACC, ONES> acc0, acc1; acc0.zero(); acc1.zero();
   float l0a = 0.f, l1a = 0.f, l0b = 0.f, l1b = 0.f;
-  __half2 peaks0 = __float2half2_rn(-INFINITY), thresh0{}; uint32_t bFold0 = 0u, ovfBad0 = 0u;
-  __half2 peaks1 = __float2half2_rn(-INFINITY), thresh1{}; uint32_t bFold1 = 0u, ovfBad1 = 0u;
+  __half2 peaks0 = __float2half2_rn(-INFINITY), thresh0{};
+  __half2 peaks1 = __float2half2_rn(-INFINITY), thresh1{};
+  uint32_t metaOwner = 0u, peaksOwner = asU32(__float2half2_rn(-INFINITY)), ovfPack = 0u;
   int cbs = 0; uint32_t cbph = 0u;
   int cks = 0; uint32_t ckph = 0u;
   auto advCB = [&]() __attribute__((always_inline)) { if (++cbs == NB) { cbs = 0; cbph ^= 1u; } };
@@ -6246,8 +6247,74 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     }
     l0 += p0; l1 += p1;
   };
+  auto doSoftPVS192 = [&](int tq, int qOff, uint32_t vSD, auto& S, TokPvAcc<PV_HACC, ONES>& acc, auto keysTag, auto firstTag) __attribute__((always_inline)) {
+    constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
+    const __half2 thresh = asH2(__shfl_sync(~0u, metaOwner, tq, 4));
+    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
+#pragma unroll
+    for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+    if (FIRST_M || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(thresh)) | __hgtu2_mask(x1, __high2half2(thresh)))) {
+      const __half2 peaks = asH2(__shfl_sync(~0u, peaksOwner, tq, 4));
+      __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+      both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+      both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+      const float2 sf = __half22float2(both);
+      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
+      const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
+      const float2 uf = __half22float2(uNew);
+      const int i0 = qOff + ql, i1 = i0 + 8;
+      if ((uf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
+        if (i0 < n) { ovfPack |= (tq == 0 ? 0x00008000u : 0x00004000u); atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.x) ? 4u : (uf.x > 32720.f ? 1u : 2u)); }
+        else atomicOr(&TOK_S192_OVF_MASK, 8u);
+      }
+      if ((uf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
+        if (i1 < n) { ovfPack |= (tq == 0 ? 0x80000000u : 0x40000000u); atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.y) ? 4u : (uf.y > 32720.f ? 1u : 2u)); }
+        else atomicOr(&TOK_S192_OVF_MASK, 8u);
+      }
+      const __half2 kLow = __float2half2_rn(-8192.f);
+      if constexpr (!FIRST_M) {
+        uint32_t sc;
+        asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+            : "r"(asU32(__hsub2(__hmax2(peaks, kLow), __hmax2(uNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+        asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+        const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+        acc.scaleH(__low2half2(sch), __high2half2(sch));
+      }
+      const uint32_t newTh = asU32(__halves2half2(__float2half_rd(uf.x + 22.5f), __float2half_rd(uf.y + 22.5f)));
+      uint32_t newBf;
+      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(newBf) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80408040u));
+      if (tig == tq) { peaksOwner = asU32(uNew); metaOwner = newTh; }
+      if (tig == tq + 2) metaOwner = newBf;
+    }
+    const uint32_t bfU = __shfl_sync(~0u, metaOwner, tq + 2, 4);
+    const uint32_t b0 = asU32(__low2half2(asH2(bfU)));
+    const uint32_t b1 = asU32(__high2half2(asH2(bfU)));
+    const uint32_t v128Lo = kd128_0 + vSD;
+    acc.fence();
+#pragma unroll
+    for (int kk = 0; kk < keys / 16; ++kk) {
+      uint32_t* z = S + 4 * kk;
+      z[0] = fl90::ex2h2Fold192s(z[0], b0);
+      z[1] = fl90::ex2h2Fold192s(z[1], b1);
+      z[2] = fl90::ex2h2Fold192s(z[2], b0);
+      z[3] = fl90::ex2h2Fold192s(z[3], b1);
+      asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
+      wgFence();
+      const uint64_t dv = D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128));
+      if constexpr (ONES) {
+        asm volatile("wgmma.mma_async.sync.aligned.m64n56k16.f16.f16.f16 "
+                     "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13}, {%14,%15,%16,%17}, %18, 1, 1, 1, 1;\n"
+                     : "+r"(acc.o0[0]), "+r"(acc.o0[1]), "+r"(acc.o0[2]), "+r"(acc.o0[3]),
+                       "+r"(acc.o0[4]), "+r"(acc.o0[5]), "+r"(acc.o0[6]), "+r"(acc.o0[7]),
+                       "+r"(acc.o1[0]), "+r"(acc.o1[1]), "+r"(acc.o1[2]), "+r"(acc.o1[3]),
+                       "+r"(acc.ol[0]), "+r"(acc.ol[1])
+                     : "r"(z[0]), "r"(z[1]), "r"(z[2]), "r"(z[3]), "l"(dv));
+      }
+    }
+    wgCommit();
+  };
   auto doQ = [&](int tq, int t, int qOff, uint32_t kSD, uint32_t vSD, int ksRel, int vsWait, uint32_t vphWait,
-                 TokPvAcc<PV_HACC, ONES>& acc, __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
+                 TokPvAcc<PV_HACC, ONES>& acc, __half2& peaks, __half2& threshold,
                  float& l0, float& l1, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value, LAST_M = decltype(lastTag)::value;
     const int bs = cbs; const uint32_t bph = cbph; advCB();
@@ -6281,64 +6348,8 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     if (ksRel >= 0 && lane == 0) barArrive(kvEmpty + ksRel);
     if (vsWait >= 0) barWait(kvFull + vsWait, vphWait);
     if constexpr (S192) {
-      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-      for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
-      if (FIRST_M || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
-        __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
-        both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
-        both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-        const float2 sf = __half22float2(both);
-        const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
-        const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
-        const float2 uf = __half22float2(uNew);
-        const int i0 = qOff + ql, i1 = i0 + 8;
-        if ((uf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
-          if (i0 < n) { ovfBad |= 0x00008000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.x) ? 4u : (uf.x > 32720.f ? 1u : 2u)); }
-          else atomicOr(&TOK_S192_OVF_MASK, 8u);
-        }
-        if ((uf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
-          if (i1 < n) { ovfBad |= 0x80000000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.y) ? 4u : (uf.y > 32720.f ? 1u : 2u)); }
-          else atomicOr(&TOK_S192_OVF_MASK, 8u);
-        }
-        const __half2 kLow = __float2half2_rn(-8192.f);
-        if constexpr (!FIRST_M) {
-          uint32_t sc;
-          asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
-              : "r"(asU32(__hsub2(__hmax2(peaks, kLow), __hmax2(uNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
-          asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
-          const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
-          acc.scaleH(__low2half2(sch), __high2half2(sch));
-        }
-        threshold = __halves2half2(__float2half_rd(uf.x + 22.5f), __float2half_rd(uf.y + 22.5f));
-        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80408040u));
-        peaks = uNew;
-      }
-      const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
-      const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
-      const uint32_t v128Lo = kd128_0 + vSD;
-      acc.fence();
-#pragma unroll
-      for (int kk = 0; kk < keys / 16; ++kk) {
-        uint32_t* z = S + 4 * kk;
-        z[0] = fl90::ex2h2Fold192s(z[0], b0);
-        z[1] = fl90::ex2h2Fold192s(z[1], b1);
-        z[2] = fl90::ex2h2Fold192s(z[2], b0);
-        z[3] = fl90::ex2h2Fold192s(z[3], b1);
-        asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
-        wgFence();
-        const uint64_t dv = D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128));
-        if constexpr (ONES) {
-          asm volatile("wgmma.mma_async.sync.aligned.m64n56k16.f16.f16.f16 "
-                       "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13}, {%14,%15,%16,%17}, %18, 1, 1, 1, 1;\n"
-                       : "+r"(acc.o0[0]), "+r"(acc.o0[1]), "+r"(acc.o0[2]), "+r"(acc.o0[3]),
-                         "+r"(acc.o0[4]), "+r"(acc.o0[5]), "+r"(acc.o0[6]), "+r"(acc.o0[7]),
-                         "+r"(acc.o1[0]), "+r"(acc.o1[1]), "+r"(acc.o1[2]), "+r"(acc.o1[3]),
-                         "+r"(acc.ol[0]), "+r"(acc.ol[1])
-                       : "r"(z[0]), "r"(z[1]), "r"(z[2]), "r"(z[3]), "l"(dv));
-        }
-      }
-      wgCommit(); wgWait0(); fenceR(S); acc.fence();
+      doSoftPVS192(tq, qOff, vSD, S, acc, keysTag, firstTag);
+      wgWait0(); fenceR(S); acc.fence();
       return;
     }
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -6390,7 +6401,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     const int kSlot = cks; const uint32_t kPh = ckph; advCK();
     const int vSlot = cks; const uint32_t vPh = ckph; advCK();
     const uint32_t kSD = (uint32_t)kSlot * KV_D, vSD = (uint32_t)vSlot * KV_D;
-    if constexpr (!S192 && decltype(lastTag)::value == 0) {
+    if constexpr (decltype(lastTag)::value == 0 && (!S192 || LAST_W < 64)) {
       uint32_t S0[keys / 4], S1[keys / 4];
       barWait(kvFull + kSlot, kPh);
       loadBiasQK(0, t, kSD, S0, keysTag, lastTag);
@@ -6398,17 +6409,19 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
       fenceR(S0);
       barWait(kvFull + vSlot, vPh);
-      doSoftPVPlain(vSD, S0, acc0, peaks0, thresh0, l0a, l1a, keysTag, firstTag);
+      if constexpr (S192) doSoftPVS192(0, qt0 * BQ, vSD, S0, acc0, keysTag, firstTag);
+      else                doSoftPVPlain(vSD, S0, acc0, peaks0, thresh0, l0a, l1a, keysTag, firstTag);
       asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
       fenceR(S1);
       if (lane == 0) barArrive(kvEmpty + kSlot);
-      doSoftPVPlain(vSD, S1, acc1, peaks1, thresh1, l0b, l1b, keysTag, firstTag);
+      if constexpr (S192) doSoftPVS192(1, qt1 * BQ, vSD, S1, acc1, keysTag, firstTag);
+      else                doSoftPVPlain(vSD, S1, acc1, peaks1, thresh1, l0b, l1b, keysTag, firstTag);
       wgWait0(); fenceR(S0); fenceR(S1); acc0.fence(); acc1.fence();
       if (lane == 0) barArrive(kvEmpty + vSlot);
     } else {
       barWait(kvFull + kSlot, kPh);
-      doQ(0, t, qt0 * BQ, kSD, vSD, -1, vSlot, vPh, acc0, peaks0, thresh0, bFold0, ovfBad0, l0a, l1a, keysTag, firstTag, lastTag);
-      doQ(1, t, qt1 * BQ, kSD, vSD, kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, ovfBad1, l0b, l1b, keysTag, firstTag, lastTag);
+      doQ(0, t, qt0 * BQ, kSD, vSD, -1, vSlot, vPh, acc0, peaks0, thresh0, l0a, l1a, keysTag, firstTag, lastTag);
+      doQ(1, t, qt1 * BQ, kSD, vSD, kSlot, -1, 0u, acc1, peaks1, thresh1, l0b, l1b, keysTag, firstTag, lastTag);
       if (lane == 0) barArrive(kvEmpty + vSlot);
     }
   };
@@ -6468,11 +6481,15 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   };
   const int gs0 = cks; advCK();
   const int gs1 = cks;
+  const __half2 outP0 = S192 ? asH2(__shfl_sync(~0u, peaksOwner, 0, 4)) : peaks0;
+  const __half2 outP1 = S192 ? asH2(__shfl_sync(~0u, peaksOwner, 1, 4)) : peaks1;
+  const uint32_t outO0 = S192 ? (ovfPack & 0x80008000u) : 0u;
+  const uint32_t outO1 = S192 ? ((ovfPack << 1) & 0x80008000u) : 0u;
   barWait(g0Full, 0);
-  writeOut(qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + wg * KV_B), acc0, peaks0, ovfBad0, l0a, l1a);
+  writeOut(qt0 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT + wg * KV_B), acc0, outP0, outO0, l0a, l1a);
   if (hasQ1) {
     barWait(g1Full, 0);
-    writeOut(qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + wg * KV_B), acc1, peaks1, ovfBad1, l0b, l1b);
+    writeOut(qt1 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT + wg * KV_B), acc1, outP1, outO1, l0b, l1b);
   }
 #endif
 }

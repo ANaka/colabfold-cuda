@@ -4310,15 +4310,14 @@ mixTile192PersistK(const __grid_constant__ MixP p) {
         const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
         mbar_wait(full + s1, p1);
         stepFn(std::integral_constant<int, 1>{}, acc, s1);
+        if (pr + 1 < nPairs || cw < 2 || hasNext) barArr256(nxtBar);
         wgmma_wait<1>();
         if (lane == 0) mbar_arrive(empty + s0);
         if (pr + 1 < nPairs) {
-          barArr256(nxtBar);
           wgmma_wait<0>();
           if (lane == 0) mbar_arrive(empty + s1);
           barSync256(myBar);
         } else {
-          if (cw < 2 || hasNext) barArr256(nxtBar);
           wgmma_wait<0>();
           if (lane == 0) mbar_arrive(empty + s1);
           epiFn(acc);
