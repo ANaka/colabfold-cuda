@@ -1999,7 +1999,9 @@ inline void launchFp8NoPw(const uint8_t* x8, const uint8_t* w8, half* out, int M
 struct QkvHybridP {
   CUtensorMap tmW16, tmX16, tmW8, tmX8, tmOut64, tmOutTail, tmOut32;
   const float *wSc, *xSc;
+  uint8_t* vt;
   int M, nQkBlocks, nVgBlocks, nVgN, preW;
+  int ntok, nT64, nVtBlocks, nVtPerSmp, nGRows, krows, vtCont;
 };
 
 __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8, float* __restrict__ xSc, int M, int K) {
@@ -2163,7 +2165,24 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
   constexpr int WB = BW * BK, XB = BM * BK, SB = WB + XB, HBM = BM / 2;
   constexpr int NBLK = (BM + 63) / 64;
   const int vbid = bid - p.nQkBlocks;
-  const int n0 = (vbid % p.nVgN) * BW, m0 = (vbid / p.nVgN) * BM;
+  const bool isVt = (p.vt != nullptr) && (vbid < p.nVtBlocks);
+  int n0, m0, vtSmp = 0, vtT0 = 0;
+  if (p.vt != nullptr) {
+    if (isVt) {
+      n0 = (vbid & 3) * BW;
+      const int st = vbid >> 2;
+      vtSmp = st / p.nVtPerSmp;
+      vtT0 = (st - vtSmp * p.nVtPerSmp) * BM;
+      m0 = vtSmp * p.ntok + vtT0;
+    } else {
+      const int gbid = vbid - p.nVtBlocks;
+      n0 = 768 + (gbid & 3) * BW;
+      m0 = (gbid >> 2) * BM;
+    }
+  } else {
+    n0 = (vbid % p.nVgN) * BW;
+    m0 = (vbid / p.nVgN) * BM;
+  }
   uint8_t* sW = sm;
   uint8_t* sX = sm + ST * WB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
@@ -2236,11 +2255,47 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
     }
   }
   wgmma_wait<0>();
-  __syncthreads();
   const int mtx = lane >> 3, g = lane >> 2, q = lane & 3;
-  const uint32_t gran = (uint32_t)(2 * wiw + (mtx & 1));
   const int nA = n0 + wg * 64 + wiw * 16 + g, nB = nA + 8;
   const float swA = __ldg(p.wSc + nA), swB = __ldg(p.wSc + nB);
+  if (isVt) {
+    const int chn = n0 + wg * 64 + wiw * 16;
+    const int head = chn / 48, d8 = (chn - head * 48) >> 3;
+    uint8_t* hb = p.vt + (size_t)(vtSmp * 16 + head) * p.nT64 * 3072 + (size_t)lane * 4;
+    auto q2 = [](float lo, float hi) {
+      uint16_t e;
+      asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(e) : "f"(hi), "f"(lo));
+      return (uint32_t)e;
+    };
+#pragma unroll
+    for (int G = 0; G < BM / 16; ++G) {
+      const int tg = vtT0 + 16 * G;
+      if (tg < p.nT64 * 64) {
+        const int g0 = 2 * G;
+        const int mA0 = m0 + 16 * G + 2 * q, mA1 = mA0 + 8;
+        const float sx0x = (mA0 < p.M) ? __ldg(p.xSc + mA0) : 0.f;
+        const float sx0y = (mA0 + 1 < p.M) ? __ldg(p.xSc + mA0 + 1) : 0.f;
+        const float sx1x = (mA1 < p.M) ? __ldg(p.xSc + mA1) : 0.f;
+        const float sx1y = (mA1 + 1 < p.M) ? __ldg(p.xSc + mA1 + 1) : 0.f;
+        uint32_t w0 = q2(acc[4 * g0] * (swA * sx0x), acc[4 * g0 + 1] * (swA * sx0y))
+                    | (q2(acc[4 * (g0 + 1)] * (swA * sx1x), acc[4 * (g0 + 1) + 1] * (swA * sx1y)) << 16);
+        uint32_t w1 = q2(acc[4 * g0 + 2] * (swB * sx0x), acc[4 * g0 + 3] * (swB * sx0y))
+                    | (q2(acc[4 * (g0 + 1) + 2] * (swB * sx1x), acc[4 * (g0 + 1) + 3] * (swB * sx1y)) << 16);
+        const int ta = tg + 2 * q;
+        if (ta + 9 >= p.ntok) {
+          const uint32_t mk = (ta < p.ntok ? 0xffu : 0u) | (ta + 1 < p.ntok ? 0xff00u : 0u)
+                            | (ta + 8 < p.ntok ? 0xff0000u : 0u) | (ta + 9 < p.ntok ? 0xff000000u : 0u);
+          w0 &= mk; w1 &= mk;
+        }
+        uint8_t* dst = hb + (size_t)(tg >> 6) * 3072 + ((tg >> 4) & 3) * 128;
+        *reinterpret_cast<uint32_t*>(dst + d8 * 512) = w0;
+        *reinterpret_cast<uint32_t*>(dst + (d8 + 1) * 512) = w1;
+      }
+    }
+    return;
+  }
+  __syncthreads();
+  const uint32_t gran = (uint32_t)(2 * wiw + (mtx & 1));
   uint8_t* sOutBase = sm + wg * (NBLK * 8192);
 #pragma unroll
   for (int rb = 0; rb < NBLK; ++rb) {
@@ -2314,6 +2369,39 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
     if (iv == 1 && hasC1) return c0 + nLow;
     return vgCatch + bid + (iv - nCatch) * G;
   };
+  auto decodeVg = [&](int vbid, int& n0, int& m0, bool& isVt, int& vtSmp, int& vtT0) __attribute__((always_inline)) {
+    if (p.vt != nullptr && !p.vtCont) {
+      const int nPair = p.nGRows * 8;
+      if (vbid < nPair) {
+        const int rTile = vbid >> 3, col = vbid & 7;
+        if (col < 4) {
+          isVt = true;
+          n0 = col * BW;
+          vtSmp = rTile / p.nVtPerSmp;
+          vtT0 = (rTile - vtSmp * p.nVtPerSmp) * BM;
+          m0 = vtSmp * p.ntok + vtT0;
+        } else {
+          isVt = false; vtSmp = 0; vtT0 = 0;
+          n0 = 768 + (col - 4) * BW;
+          m0 = rTile * BM;
+        }
+      } else {
+        isVt = true;
+        const int rem = vbid - nPair;
+        n0 = (rem & 3) * BW;
+        const int rTile = p.nGRows + (rem >> 2);
+        vtSmp = rTile / p.nVtPerSmp;
+        vtT0 = (rTile - vtSmp * p.nVtPerSmp) * BM;
+        m0 = vtSmp * p.ntok + vtT0;
+      }
+    } else {
+      const int col = vbid % p.nVgN;
+      isVt = (p.vt != nullptr) && (col < 4);
+      vtSmp = 0; vtT0 = 0;
+      n0 = col * BW;
+      m0 = (vbid / p.nVgN) * BM;
+    }
+  };
 
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
@@ -2335,7 +2423,8 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
         tma_load_2d(sW + s * WB, &p.tmW16, full + s, s * 64, n0_0);
       }
     } else if (nMyVg > 0) {
-      const int n0_0 = (vgTileAt(0) % p.nVgN) * BW;
+      int n0_0, m0_0, vs0, vt0; bool ivt0;
+      decodeVg(vgTileAt(0), n0_0, m0_0, ivt0, vs0, vt0);
 #pragma unroll
       for (int s = 0; s < ST; ++s) {
         mbar_expect(full + s, SB);
@@ -2371,7 +2460,8 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
     }
     for (int iv = 0; iv < nMyVg; ++iv) {
       const int vbid = vgTileAt(iv);
-      const int n0 = (vbid % p.nVgN) * BW, m0 = (vbid / p.nVgN) * BM;
+      int n0, m0, vs, vt0; bool ivt;
+      decodeVg(vbid, n0, m0, ivt, vs, vt0);
       if (iv == 0 && !hasQk) {
 #pragma unroll
         for (int s = 0; s < ST; ++s) {
@@ -2500,7 +2590,8 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
   // Phase 2: VG (FP8) tiles
   for (int iv = 0; iv < nMyVg; ++iv) {
     const int vbid = vgTileAt(iv);
-    const int n0 = (vbid % p.nVgN) * BW, m0 = (vbid / p.nVgN) * BM;
+    int n0, m0, vtSmp, vtT0; bool isVt;
+    decodeVg(vbid, n0, m0, isVt, vtSmp, vtT0);
     float acc[72];
     {
       const int s0 = (int)(u & 3u);
@@ -2519,12 +2610,96 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
     }
     wgmma_wait<0>();
     if (wiw == 0 && lane == 0) { mbar_arrive_cta(empty + ((u - 1u) & 3u)); }
+    const int nA = n0 + wg * 64 + wiw * 16 + g, nB = nA + 8;
+    const float swA = __ldg(p.wSc + nA), swB = __ldg(p.wSc + nB);
+    if (isVt) {
+      const int chn = n0 + wg * 64 + wiw * 16;
+      const int head = chn / 48, d8 = (chn - head * 48) >> 3;
+      auto q2 = [](float lo, float hi) {
+        uint16_t e;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(e) : "f"(hi), "f"(lo));
+        return (uint32_t)e;
+      };
+      if (p.vtCont) {
+        const size_t headStride = (size_t)p.nT64 * 3072;
+        uint8_t* vtBase = p.vt + (size_t)head * headStride + (size_t)lane * 4;
+        int smp0 = m0 / p.ntok, t0 = m0 - smp0 * p.ntok;
+#pragma unroll
+        for (int G = 0; G < 9; ++G) {
+          const int mH0 = m0 + 16 * G;
+          if (mH0 < p.krows) {
+            const int g0 = 2 * G;
+            const int mA0 = mH0 + 2 * q, mA1 = mA0 + 8;
+            const float2 s0 = __ldg(reinterpret_cast<const float2*>(p.xSc + mA0));
+            const float2 s1 = (mA1 < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA1)) : make_float2(0.f, 0.f);
+            const uint32_t loA = q2(acc[4 * g0] * (swA * s0.x), acc[4 * g0 + 1] * (swA * s0.y));
+            const uint32_t hiA = q2(acc[4 * (g0 + 1)] * (swA * s1.x), acc[4 * (g0 + 1) + 1] * (swA * s1.y));
+            const uint32_t loB = q2(acc[4 * g0 + 2] * (swB * s0.x), acc[4 * g0 + 3] * (swB * s0.y));
+            const uint32_t hiB = q2(acc[4 * (g0 + 1) + 2] * (swB * s1.x), acc[4 * (g0 + 1) + 3] * (swB * s1.y));
+            if (((t0 & 15) == 0) && (t0 + 8 < p.ntok)) {
+              uint8_t* dst = vtBase + (size_t)(smp0 * 16) * headStride + (size_t)(t0 >> 6) * 3072 + ((t0 >> 4) & 3) * 128;
+              *reinterpret_cast<uint32_t*>(dst + d8 * 512) = loA | (hiA << 16);
+              *reinterpret_cast<uint32_t*>(dst + (d8 + 1) * 512) = loB | (hiB << 16);
+            } else {
+              const int off0 = (t0 & 15) ? 2 : 0;
+              uint8_t* dst0 = vtBase + (size_t)(smp0 * 16) * headStride + (size_t)(t0 >> 6) * 3072 + ((t0 >> 4) & 3) * 128 + off0;
+              *reinterpret_cast<uint16_t*>(dst0 + d8 * 512) = (uint16_t)loA;
+              *reinterpret_cast<uint16_t*>(dst0 + (d8 + 1) * 512) = (uint16_t)loB;
+              const int mH1 = mH0 + 8;
+              if (mH1 < p.krows) {
+                const int smp1 = (t0 + 8 < p.ntok) ? smp0 : (smp0 + 1);
+                const int t1 = (t0 + 8 < p.ntok) ? (t0 + 8) : 0;
+                const int off1 = (t1 & 15) ? 2 : 0;
+                uint8_t* dst1 = vtBase + (size_t)(smp1 * 16) * headStride + (size_t)(t1 >> 6) * 3072 + ((t1 >> 4) & 3) * 128 + off1;
+                *reinterpret_cast<uint16_t*>(dst1 + d8 * 512) = (uint16_t)hiA;
+                *reinterpret_cast<uint16_t*>(dst1 + (d8 + 1) * 512) = (uint16_t)hiB;
+              }
+            }
+          }
+          t0 += 16;
+          if (t0 >= p.ntok) { t0 -= p.ntok; ++smp0; }
+        }
+        continue;
+      }
+      uint8_t* hb = p.vt + (size_t)(vtSmp * 16 + head) * p.nT64 * 3072 + (size_t)lane * 4;
+#pragma unroll
+      for (int G = 0; G < 9; ++G) {
+        const int tg = vtT0 + 16 * G;
+        if (tg < p.nT64 * 64) {
+          const int g0 = 2 * G;
+          const int mA0 = m0 + 16 * G + 2 * q, mA1 = mA0 + 8;
+          float sx0x, sx0y, sx1x, sx1y;
+          if ((p.ntok & 1) == 0) {
+            const float2 s0 = (mA0 < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA0)) : make_float2(0.f, 0.f);
+            const float2 s1 = (mA1 < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA1)) : make_float2(0.f, 0.f);
+            sx0x = s0.x; sx0y = s0.y; sx1x = s1.x; sx1y = s1.y;
+          } else {
+            sx0x = (mA0 < p.M) ? __ldg(p.xSc + mA0) : 0.f;
+            sx0y = (mA0 + 1 < p.M) ? __ldg(p.xSc + mA0 + 1) : 0.f;
+            sx1x = (mA1 < p.M) ? __ldg(p.xSc + mA1) : 0.f;
+            sx1y = (mA1 + 1 < p.M) ? __ldg(p.xSc + mA1 + 1) : 0.f;
+          }
+          uint32_t w0 = q2(acc[4 * g0] * (swA * sx0x), acc[4 * g0 + 1] * (swA * sx0y))
+                      | (q2(acc[4 * (g0 + 1)] * (swA * sx1x), acc[4 * (g0 + 1) + 1] * (swA * sx1y)) << 16);
+          uint32_t w1 = q2(acc[4 * g0 + 2] * (swB * sx0x), acc[4 * g0 + 3] * (swB * sx0y))
+                      | (q2(acc[4 * (g0 + 1) + 2] * (swB * sx1x), acc[4 * (g0 + 1) + 3] * (swB * sx1y)) << 16);
+          const int ta = tg + 2 * q;
+          if (ta + 9 >= p.ntok) {
+            const uint32_t mk = (ta < p.ntok ? 0xffu : 0u) | (ta + 1 < p.ntok ? 0xff00u : 0u)
+                              | (ta + 8 < p.ntok ? 0xff0000u : 0u) | (ta + 9 < p.ntok ? 0xff000000u : 0u);
+            w0 &= mk; w1 &= mk;
+          }
+          uint8_t* dst = hb + (size_t)(tg >> 6) * 3072 + ((tg >> 4) & 3) * 128;
+          *reinterpret_cast<uint32_t*>(dst + d8 * 512) = w0;
+          *reinterpret_cast<uint32_t*>(dst + (d8 + 1) * 512) = w1;
+        }
+      }
+      continue;
+    }
     if (hasPendingStore) {
       if (wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       wgSync();
     }
-    const int nA = n0 + wg * 64 + wiw * 16 + g, nB = nA + 8;
-    const float swA = __ldg(p.wSc + nA), swB = __ldg(p.wSc + nB);
 #pragma unroll
     for (int rb = 0; rb < 3; ++rb) {
       const int rOff = rb * 64, n16 = (rb < 2) ? 4 : 1;
@@ -2563,14 +2738,23 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
 
 template <int BM_QK, int ST_QK, int BM_VG, int ST_VG, int PERSIST = 0>
 inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
-                             const float* xSc, const float* wSc, half* out, int M, int NQ) {
+                             const float* xSc, const float* wSc, half* out, int M, int NQ,
+                             uint8_t* vt = nullptr, int ntok = 0) {
   constexpr int smemQk = ST_QK * (192 + BM_QK) * 128 + 256;
   constexpr int smemVg = ST_VG * (192 + BM_VG) * 128 + 256;
   constexpr int smemBase = (smemQk > smemVg) ? smemQk : smemVg;
   constexpr int smem = (PERSIST > 0) ? (ST_QK * (192 + BM_QK) * 128 + 3 * 18432 + 256) : smemBase;
   const int nVg = NQ - 1536, nVgN = nVg / 192;
   const int nQkBlocks = 8 * ((M + BM_QK - 1) / BM_QK);
-  const int nVgBlocks = nVgN * ((M + BM_VG - 1) / BM_VG);
+  static const int vtContEnv = getenv("AF3_QKV_VTCONT") ? atoi(getenv("AF3_QKV_VTCONT")) : -1;
+  const bool useVt = (vt != nullptr && ntok > 0 && nVgN == 8);
+  const int nVtPerSmp = useVt ? ((ntok + BM_VG - 1) / BM_VG) : 0;
+  const int nGRows = (M + BM_VG - 1) / BM_VG;
+  const bool vtContAuto = (M / std::max(ntok, 1)) * nVtPerSmp > nGRows + 3;
+  const bool vtCont = useVt && (PERSIST > 0) && ((ntok & 7) == 0) && (vtContEnv >= 0 ? (vtContEnv != 0) : vtContAuto);
+  const int nVtBlocks = (useVt && !vtCont) ? (4 * (M / ntok) * nVtPerSmp) : 0;
+  const int nGBlocks = (useVt && !vtCont) ? (4 * nGRows) : (nVgN * nGRows);
+  const int nVgBlocks = nVtBlocks + nGBlocks;
   QkvHybridP p{};
   makeMap2D(&p.tmW16, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16KM, 768, 1536, 768 * 2, 64, 192,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
@@ -2583,6 +2767,11 @@ inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* 
   makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, NQ, M, (size_t)NQ * 2, 64, 64);
   static const int qkvPreW = getenv("AF3_QKV_PREW") ? atoi(getenv("AF3_QKV_PREW")) : 1;
   p.wSc = wSc; p.xSc = xSc; p.M = M;
+  p.vt = useVt ? vt : nullptr;
+  p.ntok = ntok; p.nT64 = useVt ? ((ntok + 63) / 64) : 0;
+  p.nVtBlocks = nVtBlocks; p.nVtPerSmp = nVtPerSmp; p.nGRows = nGRows;
+  p.krows = useVt ? ((M / ntok) * ntok) : M;
+  p.vtCont = vtCont ? 1 : 0;
   p.nQkBlocks = nQkBlocks; p.nVgBlocks = nVgBlocks; p.nVgN = nVgN; p.preW = qkvPreW;
   if constexpr (PERSIST > 0) {
     makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, NQ, M, (size_t)NQ * 2, 64, 16);
@@ -2610,14 +2799,15 @@ inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* 
 }
 
 DG90_IMPL void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
-                            const float* xSc, const float* wSc, half* out, int M, int NQ) {
+                            const float* xSc, const float* wSc, half* out, int M, int NQ,
+                            uint8_t* vt = nullptr, int ntok = 0) {
   static const int hybP = getenv("AF3_QKV_HYB_P") ? atoi(getenv("AF3_QKV_HYB_P")) : 1;
   static const int hyb200 = getenv("AF3_QKV_HYB_200") ? atoi(getenv("AF3_QKV_HYB_200")) : 1;
-  if (M <= 1024 && hyb200) launchQkvHybridT<128, 5, 192, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
-  else if (M <= 1344)      launchQkvHybridT<168, 5, 224, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
-  else if (hybP == 1)      launchQkvHybridT<144, 4, 144, 4, 1>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
-  else if (hybP == 2)      launchQkvHybridT<144, 4, 144, 4, 2>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
-  else                     launchQkvHybridT<192, 4, 192, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
+  if (M <= 1024 && hyb200 && !(vt && ntok > 192 && ntok <= 224)) launchQkvHybridT<128, 5, 192, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
+  else if (M <= 1344)      launchQkvHybridT<168, 5, 224, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
+  else if (hybP == 1)      launchQkvHybridT<144, 4, 144, 4, 1>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
+  else if (hybP == 2)      launchQkvHybridT<144, 4, 144, 4, 2>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
+  else                     launchQkvHybridT<192, 4, 192, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
 }
 
 inline int fp8WsMode() {
@@ -4786,7 +4976,8 @@ inline bool useF16Out(int M, int K, int N, bool scaled = false) {
 void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, cudaStream_t stream);
 void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, cudaStream_t stream);
 void tu_launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
-                        const float* xSc, const float* wSc, half* out, int M, int NQ, cudaStream_t stream, bool usePdl);
+                        const float* xSc, const float* wSc, half* out, int M, int NQ, cudaStream_t stream, bool usePdl,
+                        uint8_t* vt = nullptr, int ntok = 0);
 void tu_runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall, cudaStream_t stream, bool usePdl);
 void tu_runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, cudaStream_t stream, bool usePdl);
 void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
@@ -4802,8 +4993,9 @@ void tu_launchF16Ct(int NW, int BM, int ST, int CTA_SM, bool SCALE, int KFIX,
 inline void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K) { tu_launchPackColW8(wKM, w8, wSc, N, K, STREAM); }
 inline void launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K) { tu_launchQuantRowE4(x, x8, xSc, M, K, STREAM); }
 inline void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
-                            const float* xSc, const float* wSc, half* out, int M, int NQ) {
-  tu_launchQkvHybrid(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, STREAM, pdlOn());
+                            const float* xSc, const float* wSc, half* out, int M, int NQ,
+                            uint8_t* vt = nullptr, int ntok = 0) {
+  tu_launchQkvHybrid(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, STREAM, pdlOn(), vt, ntok);
 }
 inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
   tu_runFp8Out(x8, w8, out, M, alpha, wsSmall, STREAM, pdlOn());

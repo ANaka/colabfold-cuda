@@ -2587,6 +2587,10 @@ __global__ void scaleColScV512K(const float* __restrict__ src, float* __restrict
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < nvg) dst[i] = (i < wd) ? (src[i] * (1.f / 512.f)) : src[i];
 }
+__global__ void scaleColScMulK(const float* __restrict__ src, float* __restrict__ dst, int nvg, int wd, float mul) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < nvg) dst[i] = (i < wd) ? (src[i] * mul) : src[i];
+}
 __global__ void scaleQkvgV512K(const half* __restrict__ src, half* __restrict__ dst, int C, int wd) {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t total = (size_t)C * 4 * wd;
@@ -3064,6 +3068,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool qkvEarly = false;
     const bool useTokV512 = std::is_same_v<T, half> && !qkvOnly && !shardedQ && !tok && !kqNorm && !qkv8 &&
                             MASK_ALL_ONES && (tc.stride % 8 == 0) && tk90::use(n, NS) && tk90::wantV512(n, heads, D, NS);
+    static const int tokPv8tEnv = getenv("AF3_TOK_PV8T") ? atoi(getenv("AF3_TOK_PV8T")) : 1;
+    static const int tokPv8tB0 = getenv("AF3_TOK_PV8T_B0") ? atoi(getenv("AF3_TOK_PV8T_B0")) : 1;
+    static const int vt8K = getenv("AF3_VT8_K") ? atoi(getenv("AF3_VT8_K")) : 2;
+    const bool useTokPv8t = std::is_same_v<T, half> && tokPv8tEnv && (b > 0 || tokPv8tB0) && qkvHyb && useTokV512 &&
+                            !qkvOnly && (int)krows == n * NS && tk90::vt8Takes(n, NS, heads);
+    uint8_t* vtBlk = nullptr;
+    const float vtBlkScale = useTokPv8t ? exp2f(8.f - (float)vt8K) : 0.f;
     if (qkvHyb) {
       if constexpr (std::is_same_v<T, half>) {
         std::string wq = qkvOnly ? concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
@@ -3071,12 +3082,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                                  : qkvgWeight(B, C, Wd, false);
         const int NQ = qkvOnly ? 3 * Wd : 4 * Wd;
         const int NVG = NQ - 2 * Wd;
-        struct QkvHybEntry { uint8_t* w8 = nullptr; float* sc = nullptr; float* scV512 = nullptr; };
+        struct QkvHybEntry { uint8_t* w8 = nullptr; float* sc = nullptr; float* scV512 = nullptr; float* scVt = nullptr; };
         static LF_TLS std::map<const half*, QkvHybEntry> qkvHybW8;
         static LF_TLS const bool hookH = (FORGET_HOOKS.push_back([] {
           for (auto& [k, v] : qkvHybW8) {
             if (v.sc) CK(cudaFree(v.sc));
             if (v.scV512) CK(cudaFree(v.scV512));
+            if (v.scVt) CK(cudaFree(v.scVt));
           }
           qkvHybW8.clear();
         }), true);
@@ -3089,14 +3101,27 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           CK(cudaMalloc(&w8.sc, (size_t)NVG * sizeof(float)));
           dgemm90::launchPackColW8(km + (size_t)(2 * Wd) * C, w8.w8, w8.sc, NVG, C);
         }
-        if (useTokV512 && !w8.scV512) {
+        if (useTokPv8t) {
+          if (!w8.scVt) {
+            CK(cudaMalloc(&w8.scVt, (size_t)NVG * sizeof(float)));
+            scaleColScMulK<<<blocks(NVG), 256, 0, STREAM>>>(w8.sc, w8.scVt, NVG, Wd, exp2f((float)vt8K - 8.f));
+          }
+          const int nT64 = (n + 63) / 64;
+          const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
+          vtBlk = scratch<uint8_t>("dt.vt8", vtBytes);
+          static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, int, int, int>> vtShape;
+          auto& was = vtShape[vtBlk];
+          const auto now = std::make_tuple(SCRATCH_RELEASES + 1, n, NS, heads);
+          if (was != now) { CK(cudaMemsetAsync(vtBlk, 0, vtBytes, STREAM)); was = now; }
+        } else if (useTokV512 && !w8.scV512) {
           CK(cudaMalloc(&w8.scV512, (size_t)NVG * sizeof(float)));
           scaleColScV512K<<<blocks(NVG), 256, 0, STREAM>>>(w8.sc, w8.scV512, NVG, Wd);
         }
         if (!dualDone)
           dgemm90::launchQuantRowE4(at(x, C), x8, xSc, (int)grows, C);
         e8Sat("denoiser: QKV V+G AdaLN (per-row)", x8, (size_t)krows * C);
-        dgemm90::launchQkvHybrid(at(x, C), km, x8, w8.w8, xSc, useTokV512 ? w8.scV512 : w8.sc, at(qkvg, NQ), (int)grows, NQ);
+        const float* useWSc = useTokPv8t ? w8.scVt : (useTokV512 ? w8.scV512 : w8.sc);
+        dgemm90::launchQkvHybrid(at(x, C), km, x8, w8.w8, xSc, useWSc, at(qkvg, NQ), (int)grows, NQ, vtBlk, useTokPv8t ? n : 0);
         qkvEarly = true;
       }
     } else if (qkv8) {
@@ -3198,12 +3223,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
         tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false; tk90::TOK90_V512 = useTokV512;
+        tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
         tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         if (qkvOnly) tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, reinterpret_cast<half*>(o8), n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
         else flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
         tk90::TOK90_E8 = 0.f; tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false;
+        tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
+        if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
       } else if (qkvOnly) {
         tk90::TOK90_BIASPRE = qkvEarly && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
@@ -3211,9 +3239,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       } else if (!shardedQ || sh::DROWS) {
         tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         tk90::TOK90_V512 = useTokV512;
+        tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
         flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
         tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false;
+        tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
+        if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
       }
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
       if (shardedQ && !tok) {   // every rank's query rows of o, each sample's
