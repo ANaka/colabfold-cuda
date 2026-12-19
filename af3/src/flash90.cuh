@@ -253,6 +253,7 @@ struct Params {
   int tailE = 0, tailHA = 0, tailHB = 0, tailTotS = 0;
   int kvf = 0;               // (KV-first: the next item's first kvf stages are issued before the wait for the query slot; AF3_KVF.
                              //  Last field: every older field keeps its offset)
+  bool blk32k = false;       // (Gemini C130 Blk32K: p.mk8 is contiguous 32 KiB [rg4*4+h][8*T][64][32] SW64)
 };
 
 inline void fillTailBal(Params& p, int sms, int w, int qtp, int nFull) {
@@ -367,6 +368,16 @@ FL90_DEVI void barWait(uint64_t* b, uint32_t phase) {
 FL90_DEVI void tma3(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
                :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+}
+FL90_DEVI void loadKv4(uint32_t dst, const Params& p, uint64_t* bar, int h, int t, int row0) {
+  if (p.blk32k)
+    asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                 "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
+                 :: "r"(dst), "l"(&p.mk8), "r"(su(bar)), "r"(0), "r"(0), "r"(t * 8), "r"(row0 + h) : "memory");
+  else
+    asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                 "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
+                 :: "r"(dst), "l"(&p.mk8), "r"(su(bar)), "r"(h * 32), "r"(t * BK), "r"(1), "r"(row0) : "memory");
 }
 FL90_DEVI void tma3Mcast(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint16_t mask) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
@@ -2819,10 +2830,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           barExpect(full + s, stgBytes);
           tma3(st, &p.mb, full + s, t * BK, q0, h);
           if (!solo) tma3(st + BIAS_B, &p.mb, full + s, t * BK, q1, h);
-          asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
-                       "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
-                       :: "r"(st + 2 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
-                          "r"(h * D), "r"(t * BK), "r"(1), "r"(row0) : "memory");
+          loadKv4(st + 2 * BIAS_B, p, full + s, h, t, row0);
         }
       }
     }
@@ -3312,10 +3320,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           tma3(st,          &p.mb, full + s, t * BK, q0,      h);
           tma3(st + BIAS_B, &p.mb, full + s, t * BK, q0 + BQ, h);
           if (!isPair) tma3(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
-          asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
-                       "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
-                       :: "r"(st + 3 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
-                          "r"(h * D), "r"(t * BK), "r"(1), "r"(row0) : "memory");
+          loadKv4(st + 3 * BIAS_B, p, full + s, h, t, row0);
         }
         kvPre = 0;
         {   // KV-first: the next item's first stages, into their ordinary slots, before the wait for the query slot
@@ -3332,10 +3337,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
               tma3(st,          &p.mb, full + s, pre * BK, q0n,      hn);
               tma3(st + BIAS_B, &p.mb, full + s, pre * BK, q0n + BQ, hn);
               if (!pairN) tma3(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
-              asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
-                           "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
-                           :: "r"(st + 3 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
-                              "r"(hn * D), "r"(pre * BK), "r"(1), "r"(row0n) : "memory");
+              loadKv4(st + 3 * BIAS_B, p, full + s, hn, pre, row0n);
             }
           }
         }
@@ -3702,10 +3704,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           tma3(st + BIAS_B, &p.mb, full + s, t * BK, q0 + BQ, h);
           tma3(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
           if (!isPair) tma3(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
-          asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
-                       "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
-                       :: "r"(st + 4 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
-                          "r"(h * D), "r"(t * BK), "r"(1), "r"(row0) : "memory");
+          loadKv4(st + 4 * BIAS_B, p, full + s, h, t, row0);
         }
         if constexpr (LAST != 64) {
           // (ChatGPT/Gemini C118 audit: LAST==64 in 16b 4x4 spills 8/16B stack in prologue/producer, costing +7 ms plain / +29 ms --approx at 1400;
@@ -3725,10 +3724,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               tma3(st + BIAS_B, &p.mb, full + s, pre * BK, q0n + BQ, hn);
               tma3(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
               if (!pairN) tma3(st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn);
-              asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
-                           "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
-                           :: "r"(st + 4 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
-                              "r"(hn * D), "r"(pre * BK), "r"(1), "r"(row0n) : "memory");
+              loadKv4(st + 4 * BIAS_B, p, full + s, hn, pre, row0n);
             }
           }
         }
@@ -5888,17 +5884,26 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           size_t ors, size_t ops) {
   const uint8_t* v8tBuf = V8T_BUF; const int v8tL = V8T_L, v8tT = V8T_T;   // (PV8T: toutGin's V^T tiles, for THIS call only)
   V8T_BUF = nullptr;
+  const uint8_t* blk32kBuf = BLK32K_BUF; const int blk32kL = BLK32K_L, blk32kT = BLK32K_T;
+  BLK32K_BUF = nullptr;
+  const bool blk32kOnly = BLK32K_ONLY && blk32kBuf != nullptr;
+  BLK32K_ONLY = false;
   const bool biasTArmed = V8T_BIAST && v8tBuf;   // (#333: the column producer wrote its bias transposed - only a BT kernel reads it right)
   V8T_BIAST = false;
-  struct V8TGuard {   // (V^T-only producers wrote no f16 V: every slice must run a V^T kernel, else the group runs again)
+  struct V8TGuard {   // (V^T-only / Blk32K-only producers wrote no f16 K/V: every slice must take the kernel, else redo)
     bool only; unsigned l0; unsigned slices = 0;
+    bool b32Only; unsigned b32Taken = 0;
     ~V8TGuard() {
       if (only && V8T_LAUNCHES - l0 != slices) {
         V8T_MISS = true;
         fprintf(stderr, "flash90: PV8T V^T-only call not taken (%u of %u slices): the seed group runs again\n", V8T_LAUNCHES - l0, slices);
       }
+      if (b32Only && b32Taken != slices) {
+        V8T_MISS = true;
+        fprintf(stderr, "flash90: Blk32K-only call not taken (%u of %u slices): the seed group runs again\n", b32Taken, slices);
+      }
     }
-  } v8tG{ (V8T_ONLY || biasTArmed) && v8tBuf != nullptr, V8T_LAUNCHES };
+  } v8tG{ (V8T_ONLY || biasTArmed) && v8tBuf != nullptr, V8T_LAUNCHES, 0, blk32kOnly, 0 };
   V8T_ONLY = false;
   using L = RBLay<R, NST, D, false, false, false, false>;
   const size_t W = (size_t)heads * D;
@@ -6066,24 +6071,39 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const PvHaccPlan pl16 = pvHaccPlan(n, heads, D, false, false);
           const bool use4x3_16 = use4x2 && pl16.use4x3;
           const int pvHaccMode16 = pl16.mode;
-          const bool useRh = (s16RhEnv >= 0) ? (s16RhEnv != 0) : (use4x3_16 || n <= 1280);
+          const bool useBlk32k = use4x2 && blk32kBuf && blk32kL == n && rows == (size_t)n && (at & 3u) == 0 && (r & 3u) == 0;
+          static const int b32RhEnv = getenv("AF3_BLK32K_RH") ? atoi(getenv("AF3_BLK32K_RH")) : -1;
+          static const int b32L2pEnv = getenv("AF3_BLK32K_L2P") ? atoi(getenv("AF3_BLK32K_L2P")) : 0;
+          const bool useRh = useBlk32k ? (b32RhEnv >= 0 ? (b32RhEnv != 0) : false)
+                                       : ((s16RhEnv >= 0) ? (s16RhEnv != 0) : (use4x3_16 || n <= 1280));
           const int s16L2p = (s16L2pEnv >= 0) ? s16L2pEnv : ((approxExpAllowed() && sms >= 132 && n > 1344) ? 0 : (useRh ? 3 : 1));
-          const CUtensorMapL2promotion l2p = (s16L2p == 0) ? CU_TENSOR_MAP_L2_PROMOTION_NONE
-                                           : (s16L2p == 1) ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B
-                                           : (s16L2p == 2) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B
-                                                           : CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
+          const CUtensorMapL2promotion l2p = l2pEnum(useBlk32k ? b32L2pEnv : s16L2p);
           if (use4x2) p.items = ((qt1 + 1) / 2) * rg4 * heads;
           else if (useQq) p.items = (qt1 / 2) * rg2 * heads;
           {
-            const cuuint64_t shape4[] = {W, (cuuint64_t)n, 4, r};
-            const cuuint64_t pitch4[] = {8 * W, 2 * W, 8 * W * n};
+            if (useBlk32k) {
+              const cuuint64_t shape4[] = { 32, (cuuint64_t)BK, (cuuint64_t)(8 * blk32kT), (cuuint64_t)r };
+              const cuuint64_t pitch4[] = { 64, 4096, (cuuint64_t)(32768 * blk32kT) };
+              const cuuint32_t box4[] = { 32, (cuuint32_t)BK, 8u, 1u }, step4[] = { 1, 1, 1, 1 };
+              const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+                  const_cast<uint8_t*>(blk32kBuf + (size_t)at * (size_t)blk32kT * 32768u), shape4, pitch4, box4, step4,
+                  CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                  l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+              if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 Blk32K 4D K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
+              p.blk32k = true;
+              ++v8tG.b32Taken;
+            } else {
+              const cuuint64_t shape4[] = {W, (cuuint64_t)n, 4, r};
+              const cuuint64_t pitch4[] = {8 * W, 2 * W, 8 * W * n};
+              const cuuint32_t rr4 = (use4x2 || !useQq) ? 4u : 2u;
+              const cuuint32_t box4[] = {32, (cuuint32_t)BK, 2, rr4}, step4[] = {1, 1, 1, 1};
+              const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+                  const_cast<half*>(qkvg + at * n * 4 * W), shape4, pitch4, box4, step4,
+                  CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                  l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+              if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 streamRows16 4D K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
+            }
             const cuuint32_t rr4 = (use4x2 || !useQq) ? 4u : 2u;
-            const cuuint32_t box4[] = {32, (cuuint32_t)BK, 2, rr4}, step4[] = {1, 1, 1, 1};
-            const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
-                const_cast<half*>(qkvg + at * n * 4 * W), shape4, pitch4, box4, step4,
-                CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
-                l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-            if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 streamRows16 4D K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
             const CUtensorMapL2promotion qL2pS16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (useRh ? 3 : 0));
             p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
                             dims, strides, {32, 64, rr4},

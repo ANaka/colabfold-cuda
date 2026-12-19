@@ -65,8 +65,9 @@ struct ParamsGG {
   // {.., 1, 64} / {.., 64, 1} and swapped coordinates, so the tile's V is 64 consecutive KEYS of column-attention row b and goes
   // out once more as e4m3 V^T (mv8t, toutGin90K's row layout). The bias's (i, j) roles flip with p.swap on the host
   bool tt = false, v8t = false, tto = false, v8only = false;   // (tto: TT tiles b-fastest - concurrent tiles share an a-block: AF3_GG_TTO)
-  CUtensorMap mk8t;     // (K8T) bytes {32, 64, chunks}, box {32, 64, 1}
+  CUtensorMap mk8t;     // (K8T: e4m3 K; Blk32K when !K8: f16 [rg4*4+h][8*T][64][32] SW64)
   int k8tT = 0; bool k8tOn = false;
+  bool blk32kOn = false, blk32kOnly = false;
   uint32_t v8sc = 0x4c004c00u;
   CUtensorMap mv8t;
 };
@@ -762,42 +763,68 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       const float vs = blk == 2 ? p.vs : 1.f;
       const bool qh = blk == 0 && p.qhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
       auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * p.qhs, f.y * p.qhs); } return w; };
-      uint32_t e0[16], e1[16];
+      const bool b32k = !K8 && (blk == 1 || blk == 2) && p.blk32kOn && !(EDGE && isEdge);
+      const bool skipOld16 = b32k && p.blk32kOnly;
+      if (!skipOld16) {
+        uint32_t e0[16], e1[16];
 #pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        e0[nb] = qhw(packH(vs * acc[4 * nb],     vs * acc[4 * nb + 1]));
-        e1[nb] = qhw(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]));
-      }
-      stTile128(su(Ys), e0, e1, wiw, lane);
-      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      barSync(1 + cw);
-      if (issuer) {
-        if constexpr (EDGE) {
-          if (isEdge) {
+        for (int nb = 0; nb < 16; ++nb) {
+          e0[nb] = qhw(packH(vs * acc[4 * nb],     vs * acc[4 * nb + 1]));
+          e1[nb] = qhw(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]));
+        }
+        stTile128(su(Ys), e0, e1, wiw, lane);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + cw);
+        if (issuer) {
+          if constexpr (EDGE) {
+            if (isEdge) {
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-              if (ar + r < p.n) {
-                tma3StoreHint(&p.moEdge, su(Ys) + (uint32_t)(r * 2048),         blk * 128,      ar + r, b0, qkvPol);
-                tma3StoreHint(&p.moEdge, su(Ys) + 8192u + (uint32_t)(r * 2048), blk * 128 + 64, ar + r, b0, qkvPol);
+              for (int r = 0; r < 4; ++r) {
+                if (ar + r < p.n) {
+                  tma3StoreHint(&p.moEdge, su(Ys) + (uint32_t)(r * 2048),         blk * 128,      ar + r, b0, qkvPol);
+                  tma3StoreHint(&p.moEdge, su(Ys) + 8192u + (uint32_t)(r * 2048), blk * 128 + 64, ar + r, b0, qkvPol);
+                }
               }
+            } else {
+              if (!(blk == 2 && p.v8only)) tma3StoreHint(&p.mo, su(Ys),         blk * 128,      p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+              if (!(blk == 2 && p.v8only)) tma3StoreHint(&p.mo, su(Ys) + 8192u, blk * 128 + 64, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
             }
           } else {
             if (!(blk == 2 && p.v8only)) tma3StoreHint(&p.mo, su(Ys),         blk * 128,      p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
             if (!(blk == 2 && p.v8only)) tma3StoreHint(&p.mo, su(Ys) + 8192u, blk * 128 + 64, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
           }
-        } else {
-          if (!(blk == 2 && p.v8only)) tma3StoreHint(&p.mo, su(Ys),         blk * 128,      p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
-          if (!(blk == 2 && p.v8only)) tma3StoreHint(&p.mo, su(Ys) + 8192u, blk * 128 + 64, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
-        }
-        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-        if constexpr (DYN) {
-          if (startNextP && tNxt < p.tiles) {
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          if constexpr (DYN) {
+            if (startNextP && tNxt < p.tiles) {
+              asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+              issuePId(tNxt);
+            }
+          } else if (startNextP && k + 1 < nIter) {
             asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
-            issuePId(tNxt);
+            issueP(k + 1);
           }
-        } else if (startNextP && k + 1 < nIter) {
-          asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
-          issueP(k + 1);
+        }
+      }
+      if (b32k) {
+        if (!skipOld16) {
+          barSync(1 + cw);
+          if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+          barSync(1 + cw);
+        }
+        const uint32_t sw64 = (uint32_t)((rl >> 1) & 3);
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
+          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u) = packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]);
+          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]);
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + cw);
+        if (issuer) {
+          asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                       :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(0),
+                          "r"(8 * ((b0) / 64) + 2 * ((ar) & 3) + (blk == 2 ? 1 : 0)), "r"((ar) & ~3) : "memory");
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
       }
       // (claude, PV8T column) the V tile once more as e4m3(V/16) V^T [128 channels][64 keys, permuted in 16s], 64B swizzle - the
@@ -1020,6 +1047,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.pOutFrac = goutPairOutFrac();
     static const int pf = getenv("AF3_GG_PF") ? atoi(getenv("AF3_GG_PF")) : 1;
     p.pf = pf;
+    fl90::BLK32K_BUF = nullptr;
+    fl90::BLK32K_ONLY = false;
   };
 
   if (useEdge) {
@@ -1136,7 +1165,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     static const int pv8 = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 5;
     static const int ttEnv = getenv("AF3_GG_TT") ? atoi(getenv("AF3_GG_TT")) : -1;
     const bool want8t = pv8 >= 4 && fl90::v8tWindow(n, pv8) && k8 && q8 && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
-    const bool tt = ttEnv >= 0 ? (ttEnv > 0) : want8t;
+    const bool wantBlk32k = !k8 && !q8 && fl90::blk32kOn(n) && !fl90::PV_HACC_OFF;
+    const bool tt = ttEnv >= 0 ? (ttEnv > 0) : (want8t || wantBlk32k);
     if (tt) {
       p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
                         { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1171,6 +1201,18 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
           fl90::V8T_BUF = buf; fl90::V8T_L = n; fl90::V8T_T = T;
           p.v8only = fl90::v8onlyEnv() && fl90::v8onlySafe(p.vs);
           fl90::V8T_ONLY = p.v8only;
+        }
+      } else if (wantBlk32k) {
+        const int T = (n + 63) / 64;
+        uint8_t* buf = fl90::v8tScratch(0, (size_t)n * (size_t)T * 32768u);
+        if (buf) {
+          p.mk8t = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, buf,
+                              { 32, 64, (uint64_t)8 * T, (uint64_t)n },
+                              { 64, 4096, (uint64_t)32768 * T },
+                              { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_64B);
+          p.blk32kOn = true;
+          p.blk32kOnly = fl90::blk32kOnlyEnv() && !fl90::PV_HACC_HOLD;
+          fl90::BLK32K_BUF = buf; fl90::BLK32K_L = n; fl90::BLK32K_T = T; fl90::BLK32K_ONLY = p.blk32kOnly;
         }
       }
       if (!(biasT && p.v8t)) p.swap = !p.swap;   // (#333 only with the V^T armed; the stock TT flip otherwise)

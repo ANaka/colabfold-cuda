@@ -189,6 +189,24 @@ inline LF_TLS int V8T_L = 0, V8T_T = 0;
 // makes pvOverflowed() report a hit and the seed group runs again with PV_HACC_OFF, where no producer skips)
 inline LF_TLS bool V8T_ONLY = false, V8T_MISS = false, V8T_BIAST = false;
 inline LF_TLS unsigned V8T_LAUNCHES = 0;
+// (Gemini C130, Blk32K: pure-16b bit-exact contiguous 32 KiB [rg4*4+h][T][4 rows x 2(K,V)][64 keys][32 halves] SW64 K/V tiles
+//  for streamRows16_4x{2,3,4}K in BOTH plain_16b (n >= 1200) and approx_16b (n >= 1300); AF3_BLK32K=0 off, =2 force 769..1400)
+inline LF_TLS const uint8_t* BLK32K_BUF = nullptr;
+inline LF_TLS int BLK32K_L = 0, BLK32K_T = 0;
+inline LF_TLS bool BLK32K_ONLY = false;
+inline int blk32kEnv() { static const int v = getenv("AF3_BLK32K") ? atoi(getenv("AF3_BLK32K")) : 1; return v; }
+inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") && !atoi(getenv("AF3_BLK32K_ONLY"))); return v; }
+inline bool blk32kOn(int n) {
+  static const bool ok = [] {
+    for (const char* e : { "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_LB" })
+      if (getenv(e)) return false;
+    int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev));
+    return s >= 114;
+  }();
+  const int v = blk32kEnv();
+  const int minN = (v >= 2) ? 769 : (lfmath::allowApprox() ? 1300 : 1200);
+  return v > 0 && ok && (n & 3) == 0 && n >= minN && n <= 1400;
+}
 // (ChatGPT's preflight for V^T-only: the flash's stock dispatch, no override of its kernel choice or V scale, a #195 V/256 producer)
 inline bool v8onlySafe(float vs) {
   static const bool ok = [] {

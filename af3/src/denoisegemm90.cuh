@@ -3784,7 +3784,7 @@ template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = fa
 __global__ void __launch_bounds__(128 * NW, 1)
 fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  static_assert(NW == 2 || NW == 3, "fp8ZeroYTileK NW");
+  static_assert(NW == 1 || NW == 2 || NW == 3, "fp8ZeroYTileK NW");
   static_assert(BN == 96 || BN == 192 || BN == 256, "fp8ZeroYTileK BN");
   constexpr int BM = 64 * NW, BK = 128, AB = BM * BK, BB = BN * BK, SB = AB + BB;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -3807,7 +3807,7 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
     }
   };
   auto loadA = [&](int s, int ch) {
-    if constexpr (NW == 2) {
+    if constexpr (NW <= 2) {
       tma_load_2d(sA + s * AB, &p.tmX, bars + s, ch * BK, m0);
     } else {
       tma_load_2d(sA + s * AB,           &p.tmX, bars + s, ch * BK, m0);
@@ -3951,7 +3951,7 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8Perm32, half*
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   ZeroYP p{};
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 2 ? 128 : 96);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 1 ? 64 : NW == 2 ? 128 : 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
@@ -5036,9 +5036,22 @@ inline bool zy522On() {
 inline bool useFp8OutZy(int M, int K, int N, const half* out) {
   return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct(M) || useZy261(M) || useZy1wLong8(M)) && zy522On();
 }
+// (96-column tiles where they put one tile on more SMs than the forms below: 64 x 96 through 1,024 rows (16 x 8 = 128 CTAs at 200
+//  tokens, where the 128 x 64 / 64 x 128 forms have 96), 128 x 96 for 1,537..2,048 rows (128 CTAs at 400, 128 x 128 has 96).
+//  The same products in the same order, f32 sums: bytes unchanged. AF3_ZY8_N96: bit 1 = the 64-row window, bit 2 = the 128-row one)
+inline int zy8N96(int M) {
+  static const int on = getenv("AF3_ZY8_N96") ? atoi(getenv("AF3_ZY8_N96")) : 3;
+  if ((on & 1) && M >= 896 && M <= 1408 && ((M + 63) / 64) * 8 <= smCount()) return 1;
+  if ((on & 2) && M > 1536 && use522Ct(M) && ((M + 127) / 128) * 8 <= smCount()) return 2;
+  return 0;
+}
 inline void runFp8OutZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha) {
   static const bool out8N64 = !(getenv("AF3_OUT8_N64") && !atoi(getenv("AF3_OUT8_N64")));
-  if (M <= 1408 && out8N64 && ((M + 127) / 128) * 12 <= smCount())
+  if (const int n96 = zy8N96(M)) {
+    if (n96 == 1) launchFp8ZeroYTile<1, 96, 6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+    else          launchFp8ZeroYTile<2, 96, 5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+  }
+  else if (M <= 1408 && out8N64 && ((M + 127) / 128) * 12 <= smCount())
     launchFp8ZeroY2WgN64<6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (M <= 1408) launchFp8ZeroY1Wg<6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (use522Ct(M)) launchFp8ZeroY2Wg<5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
@@ -5052,7 +5065,11 @@ inline bool useFp8DownZy(int M, int K, int N, const half* out) {
   return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct(M) || useZy261(M) || useZy1wLong8(M)) && zy522On();
 }
 inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha) {
-  if (M <= 1408) launchFp8ZeroY1Wg<8, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+  if (const int n96 = zy8N96(M)) {
+    if (n96 == 1) launchFp8ZeroYTile<1, 96, 8, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+    else          launchFp8ZeroYTile<2, 96, 5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+  }
+  else if (M <= 1408) launchFp8ZeroY1Wg<8, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (use522Ct(M)) launchFp8ZeroY2Wg<5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 191) / 192) * 8 <= smCount()) launchFp8ZeroYTile<3, 96,  5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 127) / 128) * 4 <= smCount()) launchFp8ZeroYTile<2, 192, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
