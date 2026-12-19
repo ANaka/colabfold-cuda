@@ -1231,35 +1231,6 @@ void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bo
 #endif
 
 #if !defined(LF_GOUT90_TU)
-inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
-  static LF_TLS std::unordered_map<const half*, std::pair<uint8_t*, float>> cache;
-  static LF_TLS int* dMx = nullptr;
-  static LF_TLS bool hooked = false;
-  if (!hooked) {
-    FORGET_HOOKS.push_back([] {
-      for (auto& kv : cache) CK(cudaFree(kv.second.first));
-      cache.clear();
-      if (dMx) { CK(cudaFree(dMx)); dMx = nullptr; }
-    });
-    hooked = true;
-  }
-  auto it = cache.find(wKm);
-  if (it != cache.end()) return it->second;
-  if (!dMx) CK(cudaMalloc(&dMx, sizeof(int)));
-  CK(cudaMemsetAsync(dMx, 0, sizeof(int), STREAM));
-  absMaxBitsK<<<(unsigned)((128 * 128 + 255) / 256), 256, 0, STREAM>>>(wKm, 128 * 128, dMx);
-  int bits = 0;
-  CK(cudaMemcpyAsync(&bits, dMx, sizeof(int), cudaMemcpyDeviceToHost, STREAM));
-  CK(cudaStreamSynchronize(STREAM));
-  float v = 0.f; memcpy(&v, &bits, 4);
-  const float sc = v > 0.f ? exp2f(floorf(log2f(448.f / v))) : 1.f;
-  uint8_t* dst = nullptr;
-  CK(cudaMalloc(&dst, 128 * 128));
-  packE8K<<<(unsigned)((128 * 128 + 255) / 256), 256, 0, STREAM>>>(wKm, dst, sc, 128, 128, 128, 0, 128);
-  cache[wKm] = { dst, sc };
-  return { dst, sc };
-}
-
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   const fl90::GateOut& go = fl90::GATE_OUT;

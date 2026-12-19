@@ -49,10 +49,20 @@ void tu_launchGoutGate(const ParamsG& p, int sms, cudaStream_t stream) {
 }
 
 template <class PT>
-static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, int kind, const PT& p, int sms, cudaStream_t stream, bool usePdl) {
+static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int kind, const PT& p, int sms, cudaStream_t stream, bool usePdl) {
   if (use3) {
     if (ab3) {
-      if (w1h) {
+      if (goE8) {
+        if (w1h) {
+          static LF_TLS bool ahe = false;
+          lf_tu::setSmemOnce((goutTrans3K<PT, true, true, true>), ahe, (size_t)LayT3E8::SMEM, "gout90::goutTrans3K<AB,W1H,E8>");
+          lf_tu::launchPdl((goutTrans3K<PT, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3E8::NTHR), (size_t)LayT3E8::SMEM, stream, usePdl, p);
+        } else {
+          static LF_TLS bool ae = false;
+          lf_tu::setSmemOnce((goutTrans3K<PT, true, false, true>), ae, (size_t)LayT3E8::SMEM, "gout90::goutTrans3K<AB,E8>");
+          lf_tu::launchPdl((goutTrans3K<PT, true, false, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3E8::NTHR), (size_t)LayT3E8::SMEM, stream, usePdl, p);
+        }
+      } else if (w1h) {
         static LF_TLS bool ah = false;
         lf_tu::setSmemOnce((goutTrans3K<PT, true, true>), ah, (size_t)LayT3::SMEM, "gout90::goutTrans3K<AB,W1H>");
         lf_tu::launchPdl((goutTrans3K<PT, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
@@ -62,12 +72,14 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, int kind, const P
         lf_tu::launchPdl((goutTrans3K<PT, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
       }
     } else {
+      if (goE8) { fprintf(stderr, "goutTrans3K: goE8 packed without AB\n"); std::exit(1); }
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((goutTrans3K<PT, false>), a, (size_t)LayT3::SMEM, "gout90::goutTrans3K");
       lf_tu::launchPdl((goutTrans3K<PT, false>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
     }
     return;
   }
+  if (goE8) { fprintf(stderr, "goutTrans90K: goE8 packed without use3\n"); std::exit(1); }
   auto go = [&](auto kern, bool& attr) {
     lf_tu::setSmemOnce(kern, attr, (size_t)LayT::SMEM, "gout90::goutTrans90K");
     lf_tu::launchPdl(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, stream, usePdl, p);
@@ -93,10 +105,10 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, int kind, const P
   }
 }
 
-void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, int kind, const ParamsT* pt, const ParamsTE* pte,
+void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind, const ParamsT* pt, const ParamsTE* pte,
                         int sms, cudaStream_t stream, bool usePdl) {
-  if (useEdge) launchGoutTransImpl(use3, ab3, w1h, kind, *pte, sms, stream, usePdl);
-  else         launchGoutTransImpl(use3, ab3, w1h, kind, *pt,  sms, stream, usePdl);
+  if (useEdge) launchGoutTransImpl(use3, ab3, w1h, goE8, kind, *pte, sms, stream, usePdl);
+  else         launchGoutTransImpl(use3, ab3, w1h, goE8, kind, *pt,  sms, stream, usePdl);
 }
 
 void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
