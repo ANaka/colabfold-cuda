@@ -993,11 +993,14 @@ upSwiglu2WgK(const __grid_constant__ PParams p) {
 
 // 3-WG FP8 ZeroY SwiGLU (BM=192, BN=192 -> 96 FP8 cols, BK=128, ST=4, REG:128 BAR:1 STACK:0):
 // PERM64+32 (permMode=3) writes 64 cols via 1x STG.128 + 32 cols via 1x STG.64 per row (0 STS.U8, 0 epilogue barriers, 0 TMA store).
-template <int KFIX = 0>
-__global__ void __launch_bounds__(384, 1)
+// (fable: BM_ = 128, two warpgroups - 1,008 rows x 3,072 outputs is then 8 x 16 = 128 tiles, one an SM, where the 2-WG 128 x 128
+//  form puts 192 CTAs on 132 SMs and the 60 doubled SMs set the time: launchCtE8, AF3_UP8_OW128=0 off)
+template <int KFIX = 0, int BM_ = 192>
+__global__ void __launch_bounds__(BM_ * 2, 1)
 upSwigluE8ZeroYK(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int BM = 192, BN = 192, BK = 128, ST = 4;
+  static_assert(BM_ == 192 || BM_ == 128 || BM_ == 256, "upSwigluE8ZeroYK BM");
+  constexpr int BM = BM_, BN = 192, BK = 128, ST = 4;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
@@ -3037,11 +3040,23 @@ inline bool use2Wg8(int T, bool allowPers = true) {
 // Decide FP8 UpSwiGLU weight-pack and kernel mode up front (including output alignment) so pack and launch never disagree:
 // AF3_UPSW8_CT: 0 = legacy 2-WG PERM64 (mode 2), 1 = 192x192/128x256 ZeroYPersist for T > 1536 (default), 2 = for T >= 960
 // Mode 4 = 128x256 ZeroYPersist (reuses mode 2 PERM64 pack; AF3_UP8_256=0 disables, auto when w256 <= w192 && t256 > sms).
+inline bool ow128On() { static const bool on = !(getenv("AF3_UP8_OW128") && !atoi(getenv("AF3_UP8_OW128"))); return on; }
+// (fable: 256 x 192 tiles, four warpgroups: 1,537..2,048 rows x 3,072 outputs is then 7 or 8 x 16 = 112 / 128 tiles, ONE round on
+//  132 SMs, where the 128 x 256 and 192 x 192 persistent forms both need two rounds, and it moves the fewest operand bytes of the
+//  three (K M N (1/256 + 1/192)). Same arithmetic and pack as the 192 x 192 form: byte-identical. OB0 3/5/200 on GH200: 320 tokens
+//  316.0 -> 305.5 ms diffusion, 384: 331.9 -> 323.2, 400: 344.0 -> 336.5. Below 1,537 rows it fills too few SMs (208 / 256 tokens:
+//  +9.5 ms) and the 2-WG form stays. AF3_UP8_OW256=0 off)
+inline bool ow256On() { static const bool on = !(getenv("AF3_UP8_OW256") && !atoi(getenv("AF3_UP8_OW256"))); return on; }
+inline bool ow256Takes(int T, int K, int Hd, int sms) { return ow256On() && K == 768 && T > 1536 && ((T + 255) / 256) * (Hd / 96) <= sms; }
 inline int packMode8(int T, int K, int Hd, const void* out8, bool allowPers = true) {
   static const int ctMode = getenv("AF3_UPSW8_CT") ? atoi(getenv("AF3_UPSW8_CT")) : 1;
   static const bool up8_256 = !(getenv("AF3_UP8_256") && !atoi(getenv("AF3_UP8_256")));
+  static const int smsP = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  // (the one-wave 128 x 192 form, mode 3's pack: where its tiles fit the SMs and the 2-WG form's do not - 200 tokens x 5)
+  const bool ow128 = ow128On() && K == 768 && T > 448 && ((T + 127) / 128) * (Hd / 96) <= smsP && ((T + 127) / 128) * (Hd / 64) > smsP;
   if (ctMode > 0 && UPSW_OPT && perm32On() && allowPers && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 &&
-      (((uintptr_t)out8 & 15) == 0) && (ctMode >= 2 ? T >= 960 : T > 1536)) {
+      (((uintptr_t)out8 & 15) == 0) && (ctMode >= 2 ? T >= 960 : (T > 1536 || ow128 || ow256Takes(T, K, Hd, smsP)))) {
+    if (ow256Takes(T, K, Hd, smsP)) return 3;
     if (up8_256 && K == 768 && (Hd & 127) == 0) {
       static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
       const int t192 = ((T + 191) / 192) * (Hd / 96);
@@ -3177,6 +3192,17 @@ inline void launchCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
   makeMap2D128(&p.tmX, x8, T, K, 192, 128);
   p.out8 = out8; p.T = T; p.Hd = Hd; p.K = K; p.scIn = scIn; p.scOut = scOut;
   p.mTiles = (T + 191) / 192; p.nTiles = Hd / 96; p.numTiles = p.mTiles * p.nTiles;
+  if (ow256Takes(T, K, Hd, sms)) {                                         // (one round of 256 x 192 tiles)
+    constexpr int smem256 = 4 * (256 + 192) * 128 + 256;
+    makeMap2D128(&p.tmX, x8, T, K, 256, 128);
+    p.mTiles = (T + 255) / 256; p.numTiles = p.mTiles * p.nTiles;
+    static LF_TLS bool attrZy256 = false;
+    if (!attrZy256) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYK<768, 256>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem256)); attrZy256 = true; }
+    const dim3 gr256((unsigned)p.mTiles, (unsigned)p.nTiles);
+    if (pdl8) pdlLaunch(upSwigluE8ZeroYK<768, 256>, gr256, dim3(512), smem256, p);
+    else upSwigluE8ZeroYK<768, 256><<<gr256, 512, smem256, STREAM>>>(p);
+    return;
+  }
   if (p.numTiles > sms) {
     if (K == 768) {
       static LF_TLS bool attrP768 = false;
@@ -3197,6 +3223,17 @@ inline void launchCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
       if (pdl8) pdlLaunch(upSwigluE8ZeroYPersistK<0>, dim3((unsigned)sms), dim3(512), smem, p);
       else upSwigluE8ZeroYPersistK<0><<<(unsigned)sms, 512, smem, STREAM>>>(p);
     }
+    return;
+  }
+  if (K == 768 && ow128On() && ((T + 127) / 128) * p.nTiles <= sms) {      // (one tile an SM: more, smaller tiles than 192 rows gives)
+    constexpr int smem128 = 4 * (128 + 192) * 128 + 256;
+    makeMap2D128(&p.tmX, x8, T, K, 128, 128);
+    p.mTiles = (T + 127) / 128; p.numTiles = p.mTiles * p.nTiles;
+    static LF_TLS bool attrZy128 = false;
+    if (!attrZy128) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYK<768, 128>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem128)); attrZy128 = true; }
+    const dim3 gr128((unsigned)p.mTiles, (unsigned)p.nTiles);
+    if (pdl8) pdlLaunch(upSwigluE8ZeroYK<768, 128>, gr128, dim3(256), smem128, p);
+    else upSwigluE8ZeroYK<768, 128><<<gr128, 256, smem128, STREAM>>>(p);
     return;
   }
   const dim3 gr((unsigned)p.mTiles, (unsigned)p.nTiles);

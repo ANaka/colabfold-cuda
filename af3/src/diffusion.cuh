@@ -985,7 +985,7 @@ preCondQuant8K(const float* __restrict__ in, uint8_t* __restrict__ out8,
 // Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
-template <bool RAW, bool Dual, bool PRE_COND = true, bool E8 = false, bool PRE_ACT = false, bool ACT_BF16 = false, bool V8 = false>
+template <bool RAW, bool Dual, bool PRE_COND = true, bool E8 = false, bool PRE_ACT = false, bool ACT_BF16 = false, bool V8 = false, bool E8X = false>
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 __global__ void __launch_bounds__(96, (!RAW && !Dual && PRE_COND && !PRE_ACT) ? 20 : 0)
 #else
@@ -1081,6 +1081,26 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
       packed8.x = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
       packed8.y = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e2)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e3)) << 16);
       *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + base) = packed8;
+    } else if constexpr (E8X) {
+      // (fable, AF3_QKVG8=1 at up to 1,024 rows: the f16 output as ever, and the same values e4m3 at `e8` into out2 - the
+      //  V + gate projection's input, as gatedAddAdaLnW32K<..., E8X> does above 1,024 rows)
+      float ov[8];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        ov[j]     = sigmH(__half2float(sch[j]))     * ((reinterpret_cast<float*>(&v0)[j] - mean) * inv) + __half2float(shh[j]);
+        ov[j + 4] = sigmH(__half2float(sch[j + 4])) * ((reinterpret_cast<float*>(&v1)[j] - mean) * inv) + __half2float(shh[j + 4]);
+      }
+      uint4 packed;
+      half* ph = reinterpret_cast<half*>(&packed);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) ph[j] = __float2half(ov[j]);
+      *reinterpret_cast<uint4*>(out + base) = packed;
+      const __nv_fp8x2_e4m3 e0(make_float2(ov[0] * e8, ov[1] * e8)), e1(make_float2(ov[2] * e8, ov[3] * e8));
+      const __nv_fp8x2_e4m3 e2(make_float2(ov[4] * e8, ov[5] * e8)), e3(make_float2(ov[6] * e8, ov[7] * e8));
+      uint2 packed8;
+      packed8.x = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+      packed8.y = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e2)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e3)) << 16);
+      *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out2) + base) = packed8;
     } else {
       uint4 packed;
       half* ph = reinterpret_cast<half*>(&packed);
@@ -1983,6 +2003,16 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                     ((reinterpret_cast<uintptr_t>(actPtr) | reinterpret_cast<uintptr_t>(y) |
                       reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(scale) |
                       reinterpret_cast<uintptr_t>(shift) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
+                // (fable, AF3_QKVG8=1 / 3 below 1,025 rows - AF3_QKVG8_S=0 keeps it off there: the same kernel also writes its
+                //  output e4m3 x16 into ADALN_X8, for the V + gate tiles of dgemm90::mixTile192PersistK)
+                static const bool x8Samples = !(getenv("AF3_QKVG8_S") && !atoi(getenv("AF3_QKVG8_S")));
+                if (v8 && preAct && ADALN_X8 && pdl8 && x8Samples && fp8TriHopper()) {
+                  pdlLaunch(gatedAddAdaLnSamplesK<false, false, true, false, true, true, true, true>, dim3(5, period), dim3(th), 0,
+                            actPtr, y, gate, ldg, scale, shift, lds, out, period,
+                            scale2, shift2, reinterpret_cast<half*>(ADALN_X8), y2, gate2, 16.f, aProp);
+                  ADALN_X8_DONE = true;
+                  return;
+                }
                 auto k16 = v8 ? (preAct ? gatedAddAdaLnSamplesK<false, false, true, false, true, true, true>
                                         : gatedAddAdaLnSamplesK<false, false, true, false, false, true, true>)
                               : (preAct ? gatedAddAdaLnSamplesK<false, false, true, false, true, true, false>
@@ -2939,7 +2969,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       qkvg8Mode = qkvg8Str ? atoi(qkvg8Str) : (af3OwnQ8 == 1 ? 3 : 0);
       static const int qkvg8Min = getenv("AF3_QKVG8_MIN") ? atoi(getenv("AF3_QKVG8_MIN")) : 0;       // (rows below which it stays f16)
       // (=1: V and the gate only. Q and K stay f16 from the f16 x; the LN writes x a second time, e4m3, where its W32 form runs)
-      vg8 = (qkvg8Mode == 1 || qkvg8Mode == 3) && !fl90::PV_HACC_HOLD && (int)grows >= qkvg8Min && fp8TriHopper() && lfmath::allowApprox() && !fl90::PV_HACC_OFF
+      // (fable: between 1,025 and 1,536 rows neither one-wave form runs and the persistent 192 x 192 mix loses to the f16 kernel -
+      //  OB0 208 tokens x 5: 217.4 vs 212.0 ms diffusion, 256: 234.2 vs 231.7, 320: level. AF3_QKVG8_LO=1025 restores it there)
+      static const int qkvg8Lo = getenv("AF3_QKVG8_LO") ? atoi(getenv("AF3_QKVG8_LO")) : 1537;
+      vg8 = (qkvg8Mode == 1 || qkvg8Mode == 3) && !fl90::PV_HACC_HOLD && (int)grows >= qkvg8Min && ((int)grows <= 1024 || (int)grows >= qkvg8Lo)
+            && fp8TriHopper() && lfmath::allowApprox() && !fl90::PV_HACC_OFF
             && hopperKernels() && tri90::smCount() >= 114 && !noResidual && !tok && !shardedQ && !prevFused && C == 768 && Wd == 768
             && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0 && !hasW(B + ".queryLayerNormScale") && !ADA_RAW && b > 0
             && (((uintptr_t)at(qkvg, 4 * Wd)) & 15) == 0 && dgemm90::perm32On();
@@ -3058,7 +3092,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               // (AF3_QKVG8_MIX, default on: all of it in ONE persistent kernel - dgemm90::mixTile192PersistK - the f16 [q | k] tiles
               //  and the e4m3 tiles dealt to the CTAs by a host table. =0, or no table yet inside a capture: the kernels below)
               bool mixed = false;
-              if (q8Mix) {
+              // (one wave first: up to 1,024 rows every 128 x 192 tile has its own SM - dgemm90::mixOneWave128x192K)
+              if (q8Mode == 1)
+                mixed = dgemm90::launchMixOneWaveSplit<4>(at(x, C), wkm16, 2 * Wd, x8, (int)rows, wvg, 2 * Wd, 2 * Wd, w8.a + 2, Wd, o16, (int)grows,
+                                                          4 * Wd, C, liveRows);
+              if (!mixed && q8Mode == 1)
+                mixed = dgemm90::launchMixOneWave128<4>(at(x, C), wkm16, 2 * Wd, x8, (int)rows, wvg, 2 * Wd, 2 * Wd, w8.a + 2, Wd, o16, (int)grows,
+                                                        4 * Wd, C, liveRows);
+              if (!mixed && q8Mix) {
                 if (q8Mode == 3)
                   mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 2 * Wd, x8, (int)rows, wg8, Wd, 3 * Wd, w8.a + 3, Wd, o16, (int)grows,
                                                               4 * Wd, C, liveRows, wv, vt, n, NS, heads, vtAlpha);

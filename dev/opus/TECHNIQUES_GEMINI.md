@@ -1760,6 +1760,22 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - **Closed:** `NOAB` (`goutTrans3F16K` without `AB128`, flat on OB0 `16a`), `S16_L2P`/`Q_L2P=0` (flat on OB0 `16a`), `L=200` `tok90` 3-WG SharedB (`+5.5 ms`) and `PV8T` (`-1.4/-1.9 ms`, beaten by pure 16-bit `128CTA 2WG Hybrid` `-3.16 ms`).
   - **Primed for C129:** Fable `200`-token one-wave `UP 128x192` + `QKVG split` (`-8.2 ms` @ 200), Gemini `tok90R3_pv8tK` (`400`), `tok90_7wg600_pv8tK` (`600`), and pure 16-bit `streamRows16_4x4HybK` (`NST=3`, `800..1400` `16p`+`16a`).
 
+### Commit 129 Insights — All 4 OB0 Geomeans Up (`8b 2.042x`, `16b 1.781x`, `8a 2.425x [+0.74%]`, `16a 1.919x`), `399/399` Raw Exact Across `8b`/`16b`/`16a`
+- **1. Fable One-Wave `UP` (`128x192` @ 200, `256x192` @ 400) + `200` `QKVG Split` + `1025..1536` Low-Gate (`upswiglu90.cuh`, `denoisegemm90.cuh`, `diffusion.cuh`):**
+  - `upSwigluE8ZeroYK<768, 128>` (`AF3_UP8_OW128=1/0`, `641..1024` rows) and `upSwigluE8ZeroYK<768, 256>` (`AF3_UP8_OW256=1/0`, `1537..2048` rows) eliminate the `1 < tiles/132 < 2` uneven-deal bottleneck at `200` and `400` with 100% byte-identical arithmetic (speeding up BOTH `8p` and `8a`: `plain_8b` `200 -2.15 ms`, `400 -7.15 ms`, `133/133` raw exact!).
+  - `mixOneWaveSplitK` (`80` f16 `128x160` + `48` e4m3 `128x256` tiles, `AF3_QKVG8_OW=2/1/0`, `AF3_QKVG8_S=1/0`, `AF3_QKVG8_LO=1537`) balances the `200 8a` QKVG deal to 128 CTAs in one wave (`200 8a` `261.90 -> 255.75 ms`, `-6.15 ms`).
+- **2. Gemini `tok90R3_pv8tK` (`L=400`, `AF3_TOK_R3_VT8=1/0`) & `tok90_7wg600_pv8tK` (`L=600`, `AF3_TOK_7WG_VT8=1/0`, `tok90.cuh`, `STACK:0`):**
+  - Completes `e4m3` `V^T` (`mmaO56_E8`) token-attention coverage down to `L=400` (`LayR3VT`, 104.5 KB, 2 CTAs/SM, `-5.1 ms` isolated -> combined with `UP 256x192` **`400 8a` `529.05 -> 515.65 ms`, `-13.40 ms`!**) and `L=600` (`Lay7WgVT`, 3-sample `STAGE=56,320 B`, **`600 8a` `883.55 -> 870.80 ms`, `-12.75 ms`!**), `0` redos across all 84 folds.
+- **3. Official Idle-SXM OpenBind-0 Bench7 Results (`40842a9e5d97`, `bash build.sh af3`, `3/5/200`, `399/399` Raw Exact on `8b`/`16b`/`16a`, `0` Redo):**
+  - **Plain 8b:** `267.25,562.80,1026.75,1651.10,2475.70,3518.25,4887.75` -> **`2.042447`** (`2.042x`, `133/133` exact).
+  - **Plain 16b:** `294.05,661.85,1184.45,1907.05,2849.70,4027.45,5616.80` -> **`1.780809`** (`1.781x`, `133/133` exact).
+  - **`--approx` 8b:** `255.75,515.65,870.80,1387.35,1993.40,2754.55,3735.45` -> **`2.424564`** (`2.425x`, **`+0.742%` vs C128 `2.407x`**, `200 -6.15`, `400 -13.40`, `600 -12.75 ms`, `0` redo!).
+  - **`--approx` 16b:** `289.35,633.75,1094.20,1770.45,2595.80,3617.10,5031.65` -> **`1.919196`** (`1.919x`, `133/133` exact).
+- **4. Closed Screens & Primed for C130:**
+  - **Closed:** `streamRows16_4x4HybK` (`NST=3`, bit-exact but flat on `16p` and `+20/+56 ms` on `16a` SXM / `+66 ms` GH200 due to `Q1` `LDL.64` spills — proves `streamRows16` is strided-DRAM-TMA bound, not `NST=2` bound); persistent `UP 256x192` at `600..1400` (`+9..+16 ms`, confirming uneven-deal wins only apply where `1 < tiles/SM < 2`); `288`-thr `m16n8k16` tail warp at `200` (`+17.7 ms`).
+  - **Primed for C130 (all audited PASS):** (1) Pure-16-bit bit-exact **`Blk32K`** (`common.cuh`, `tout90.cuh`, `goutggin90.cuh`, `flash90.cuh`, 806k checks PASS); (2) **`tok90R4_128ctaK`** (`tok90.cuh`, `0/768k` bit-exact, all 4 modes at `200`); (3) **`atomAttentionMMA5SDB`** (`atom.cuh`, 5x fewer `pairLogitsH` L2 reads, all 4 modes at `600..1400`); (4) Fable 128-CTA e4m3 OUT/DOWN (`fp8ZeroYTileK<1/2, 96>` at `200`/`400`) + `qkvg8Lo = 1409`.
+
+
 
 
 
