@@ -3077,10 +3077,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               }
             }
             // (the grid: 192 x 192 tiles unless 192 x 256 fills one wave that 192 x 192 would overflow - 400 tokens, 11 x 12 = 132 CTAs.
-            //  AF3_QKVG8_TILE=0: 192 x 256; 1: 128 x 256; 2: 192 x 192)
+            //  Before either (fable 12-19): 128-row tiles where they fit one wave - 128 x 192 (1,000 rows = 200 tokens: 8 x 16 = 128
+            //  CTAs and 1,024 rows computed, where 192-row tiles compute 1,152; GH200 OB0 8a2 200: diffusion 183.5 -> 177.5 ms), else
+            //  128 x 256 (261 tokens: 11 x 12 = 132 CTAs, 220.6 -> 219.4). Same products, same bytes out.
+            //  AF3_QKVG8_TILE=0: 192 x 256; 1: 128 x 256; 2: 192 x 192; 3: 128 x 192)
             static const int q8TileEnv = getenv("AF3_QKVG8_TILE") ? atoi(getenv("AF3_QKVG8_TILE")) : -1;
-            const int q8m192 = ((int)grows + 191) / 192, q8sms = dgemm90::smCount();
-            const int q8Tile = q8TileEnv >= 0 ? q8TileEnv : ((q8m192 * 12 <= q8sms && q8m192 * 16 > q8sms) ? 0 : 2);
+            const int q8m192 = ((int)grows + 191) / 192, q8m128 = ((int)grows + 127) / 128, q8sms = dgemm90::smCount();
+            const int q8Tile = q8TileEnv >= 0 ? q8TileEnv
+                             : q8m128 * 16 <= q8sms ? 3
+                             : q8m128 * 12 <= q8sms ? 1
+                             : ((q8m192 * 12 <= q8sms && q8m192 * 16 > q8sms) ? 0 : 2);
             // (=4 where tok90 reads V^T: the mixed kernel's branch below with every tile e4m3; else the plain e4m3 projection, as =2)
             const bool vtTaken = tokV256 && tk90::vt8Takes(n, NS, heads);
             // (not where the plain e4m3 grid is ONE wave of 192 x 256 tiles and the mixed kernel's 192 x 192 tiles + V^T are two:
@@ -3219,7 +3225,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 }
               }
             } else
-            if (q8Tile == 1)      dgemm90::launchFp8ZeroYTileBlk<2, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
+            if (q8Tile == 3)      dgemm90::launchFp8ZeroYTileBlk<2, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
+            else if (q8Tile == 1) dgemm90::launchFp8ZeroYTileBlk<2, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
             else if (q8Tile == 2) dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
             else                  dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
             qDone = qkvEarly = true;
