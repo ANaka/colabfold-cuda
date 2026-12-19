@@ -170,12 +170,16 @@ inline void processSettings(int& argc, char** argv) {
 // Deliberate software function/algorithm approximation policy (--approx, off by default in managed ports):
 // -1 = unmanaged (legacy ports such as AF2/EF2 until ported; preserves their existing behavior, denies new opt-ins)
 //  0 = managed plain (native CUDA math at the selected precision; no software function replacements or env overrides)
-//  1 = managed --approx (explicit opt-in for software function approximations such as fast attention exp2)
+//  1 = managed --approx / --approx=1 (explicit opt-in for software function approximations such as fast attention exp2)
+//  2 = managed --approx=2 (experimental opt-in approximations; inherits level 1, orthogonal to --no-fp8)
 namespace lfmath {
 inline LF_TLS int APPROX_MODE = -1;
 inline bool approxManaged() { return APPROX_MODE >= 0; }
-inline bool allowApprox() { return APPROX_MODE > 0; }
+inline int  approxLevel()   { return APPROX_MODE > 0 ? APPROX_MODE : 0; }
+inline bool allowApprox()   { return APPROX_MODE > 0; }
+inline bool allowApprox2()  { return APPROX_MODE >= 2; }
 inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
+inline void setApproxLevel(int lv) { APPROX_MODE = lv < 0 ? 0 : (lv > 2 ? 2 : lv); }
 inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
 }
 namespace fl90 {

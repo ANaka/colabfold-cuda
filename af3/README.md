@@ -168,7 +168,7 @@ By default, a normal run uses mixed precision (FP16/BF16, and FP8 when supported
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
 | `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
 | `--no-fp8` | | disables FP8 computation (compute capability 8.9 and up); FP16, BF16 and FP32 remain available. On a resident server, set precision at startup |
-| `--approx` | off | permits reviewed faster software functions such as a fast attention exponential (Hopper `flash90`, Blackwell `ex2emu2`). Every unmasked term is evaluated. Combines with `--no-fp8` (`--no-fp8 --approx`). A request may still use native math on kernels where no approximation is enabled |
+| `--approx[=0\|1\|2]` | `0` (off) | software math and precision approximations (every unmasked term is still evaluated). `0` (or omitted): native math; bare `--approx` or `--approx=1`: reviewed approximations (fast attention `exp2`, mixed E4M3 V/gate); `--approx=2`: experimental opt-in level inheriting level 1 (full E4M3 Q/K/V/G on 8-bit, 1-phase `#192s` on short/D16 attention; speed-focused, no accuracy equivalence claimed). Independent of `--no-fp8` (`--no-fp8 --approx=2` stays strictly FP8-free) |
 | `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1` or `opendde` |
 | `--memory=<GB>` | | hold the fold to this much device memory; the memory-saving paths for large inputs take over sooner |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
@@ -189,7 +189,7 @@ By default, a normal run uses mixed precision (FP16/BF16, and FP8 when supported
 
 | flag | |
 |---|---|
-| `--exact` | use the slower FP32 reference calculation for the loaded weights. Results can differ across devices. Incompatible with `--approx` |
+| `--exact` | use the slower FP32 reference calculation for the loaded weights. Results can differ across devices. Incompatible with `--approx` (`--approx=1`, `--approx=2`); `--approx=0` is allowed |
 
 ### Hopper tuning notes
 
@@ -208,7 +208,7 @@ Environment overrides for Hopper fast-path kernels (diagnostics/ablation only; `
   `./cf-af3 --server=<dir> --job=... --out=...` then hands its input to the server, waits, and exits with the
   server's status - 6MRR in 0.46-0.52 s a command, against ~1.5 s starting both each time. A served job may set
   `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--defaults`, `--af3-defaults`, `--msa-draw`, `--recycle-tolerance`,
-  `--save-*`, `--chai-second-order`, `--approx` (on a fast server; applies to that job, while a server started with `--approx` permits it by default), `--motif` and `--frames`; any other flag, another model or precision (including client-side `--no-fp8`), or a
+  `--save-*`, `--chai-second-order`, `--approx[=0|1|2]` (on a fast server; overrides the server's startup level for that job and resets afterward, while omitting it inherits the server's startup level), `--motif` and `--frames`; any other flag, another model or precision (including client-side `--no-fp8`), or a
   server that is not running is refused. The outputs are byte-identical either way.
 - One exception, for both: later folds in a process count about 1 GB less room than the first. An input just under the
   size at which the memory-saving paths take over may therefore take them, and differ by their rounding. One near

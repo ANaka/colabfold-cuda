@@ -142,6 +142,7 @@ inline bool use279Approx() {
   static const bool on = !(getenv("AF3_FL_279") && !atoi(getenv("AF3_FL_279")));
   return on && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
 }
+inline bool use192sLevel2() { return use279Approx() && lfmath::allowApprox2(); }
 // #246 (ChatGPT's idea and V/256 form; Fable's arm): the #195 idea for the native-exp2 kernels (plain mode). The '|1' column holds
 // 1/16, V is written as V/256 and the output scale is 16, so the rescale threshold rises from +4.5 to +8.5 above the running peak
 // with exactly today's worst-case room: O up to n x 2^8.5 / 256 x |V| (= n x 2^4.5 / 16), row sum n x 2^8.5 / 16 (= n x 2^4.5).
@@ -2681,6 +2682,7 @@ inline void shortBias200(const Params& p, unsigned blocks) {
     }
     trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
+  if (s200Pipe >= 2 && use192sLevel2()) { PV_HACC_USED = true; go(std::true_type{}, std::true_type{}, std::integral_constant<int, 24>{}); return; }
   if (s200Pipe >= 2 && use279Approx()) { PV_HACC_USED = true; go(std::true_type{}, std::true_type{}, std::integral_constant<int, 25>{}); return; }
   if (s200Pipe >= 2) go(std::true_type{}, std::true_type{}, std::integral_constant<int, 0>{});
   else if (s200Pipe == 1) go(std::true_type{}, std::false_type{}, std::integral_constant<int, 0>{});
@@ -6097,10 +6099,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) {
-        if constexpr (EXP_FMA == 25) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+        if constexpr (EXP_FMA == 24 || EXP_FMA == 25) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
         else { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
       }
-      if constexpr (EXP_FMA == 25) {
+      if constexpr (EXP_FMA == 24 || EXP_FMA == 25) {
         if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
@@ -6121,7 +6123,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
             l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB279(asU32(__hmax2(cNew, kLow)));
+          bFold = (EXP_FMA == 25) ? foldB279(asU32(__hmax2(cNew, kLow))) : foldB192s(asU32(__hmax2(cNew, kLow)));
           peaks = cNew;
         }
         const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
@@ -6129,10 +6131,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
         fenceF(o); fenceF(l);
         auto doExp = [&](auto kkTag) {
           constexpr int kk = decltype(kkTag)::value;
-          S[4 * kk + 0] = ex2h2Fold279(S[4 * kk + 0], b0);
-          S[4 * kk + 2] = ex2h2Fold279(S[4 * kk + 2], b0);
-          S[4 * kk + 1] = ex2h2Fold279(S[4 * kk + 1], b1);
-          S[4 * kk + 3] = ex2h2Fold279(S[4 * kk + 3], b1);
+          S[4 * kk + 0] = (EXP_FMA == 25) ? ex2h2Fold279(S[4 * kk + 0], b0) : ex2h2Fold192s(S[4 * kk + 0], b0);
+          S[4 * kk + 2] = (EXP_FMA == 25) ? ex2h2Fold279(S[4 * kk + 2], b0) : ex2h2Fold192s(S[4 * kk + 2], b0);
+          S[4 * kk + 1] = (EXP_FMA == 25) ? ex2h2Fold279(S[4 * kk + 1], b1) : ex2h2Fold192s(S[4 * kk + 1], b1);
+          S[4 * kk + 3] = (EXP_FMA == 25) ? ex2h2Fold279(S[4 * kk + 3], b1) : ex2h2Fold192s(S[4 * kk + 3], b1);
           asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         };
         doExp(std::integral_constant<int, 0>{});
@@ -6232,7 +6234,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
     ++u;
     const bool live = row0 + wg < p.rows;
     auto writeOut = [&](int qOff, const float (&o)[8], const float (&l)[4], const uint32_t (&ga)[2], const uint32_t (&gb)[2], uint32_t ovfBad) {
-      if constexpr (EXP_FMA == 25) {
+      if constexpr (EXP_FMA == 24 || EXP_FMA == 25) {
         const int i0 = qOff + warp * 16 + g, i1 = i0 + 8;
         if (live && ((i0 < n && (ovfBad & 0x00008000u)) || (i1 < n && (ovfBad & 0x80000000u))))
           atomicExch(&LF_FL_PVOVF, 1u);
@@ -6271,8 +6273,8 @@ template <int LAST>
 inline void streamRows16_D16_4x2(const Params& p, int sms) {
   static const int d16EfEnv = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : 14;
   const int legEf = (d16EfEnv == 24 || d16EfEnv == 25) ? 0 : d16EfEnv;
-  const int d16Ef = use279Approx() ? 25 : (approxExpAllowed() ? legEf : 0);
-  if (d16Ef == 25) PV_HACC_USED = true;
+  const int d16Ef = use192sLevel2() ? 24 : (use279Approx() ? 25 : (approxExpAllowed() ? legEf : 0));
+  if (d16Ef == 24 || d16Ef == 25) PV_HACC_USED = true;
   constexpr size_t SMEM = 198752;
   auto go = [&](auto efTag) {
     auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
@@ -6280,7 +6282,8 @@ inline void streamRows16_D16_4x2(const Params& p, int sms) {
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
     trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
-  if (d16Ef == 25)      go(std::integral_constant<int, 25>{});
+  if (d16Ef == 24)      go(std::integral_constant<int, 24>{});
+  else if (d16Ef == 25) go(std::integral_constant<int, 25>{});
   else if (d16Ef == 16) go(std::integral_constant<int, 16>{});
   else if (d16Ef == 14) go(std::integral_constant<int, 14>{});
   else                  go(std::integral_constant<int, 0>{});
@@ -6682,7 +6685,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 auto launch = [&](auto shortKeys, auto efTag) {
                   constexpr bool tail = decltype(shortKeys)::value;
                   constexpr int EF = decltype(efTag)::value;
-                  auto kernel = flash90K<4, stages, OT, 1, 32, true, two, true, true, !two, false, tail, 8, false, 0, 16, false, false, false, false, false, false, (EF == 25), EF>;
+                  auto kernel = flash90K<4, stages, OT, 1, 32, true, two, true, true, !two, false, tail, 8, false, 0, 16, false, false, false, false, false, false, (EF == 24 || EF == 25), EF>;
                   static LF_TLS bool ready = false;
                   if (!ready) {
                     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -6690,14 +6693,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   }
                   trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
                 };
-                const bool s279 = use279Approx();
-                if (s279) PV_HACC_USED = true;
+                const bool s192l2 = use192sLevel2();
+                const bool s279 = !s192l2 && use279Approx();
+                if (s192l2 || s279) PV_HACC_USED = true;
                 if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) {
-                  if (s279) launch(std::true_type{}, std::integral_constant<int, 25>{});
-                  else      launch(std::true_type{}, std::integral_constant<int, 0>{});
+                  if (s192l2)    launch(std::true_type{}, std::integral_constant<int, 24>{});
+                  else if (s279) launch(std::true_type{}, std::integral_constant<int, 25>{});
+                  else           launch(std::true_type{}, std::integral_constant<int, 0>{});
                 } else {
-                  if (s279) launch(std::false_type{}, std::integral_constant<int, 25>{});
-                  else      launch(std::false_type{}, std::integral_constant<int, 0>{});
+                  if (s192l2)    launch(std::false_type{}, std::integral_constant<int, 24>{});
+                  else if (s279) launch(std::false_type{}, std::integral_constant<int, 25>{});
+                  else           launch(std::false_type{}, std::integral_constant<int, 0>{});
                 }
               };
               // odd query-tile counts (e.g. 261 -> qt=5): 1Q RB eliminates the 20% padded tile (SPLIT_TAIL balances SMs)

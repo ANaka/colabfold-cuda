@@ -4181,7 +4181,7 @@ struct MixP {
   int maxT;
   int M, liveM, ld;          // rows of out (padded), rows the overflow check covers, row stride
   int col8, blkN;            // kind 1: first output column, columns a scale block
-  float alphaBlk[2];
+  float alphaBlk[4];
   int ntok, nT64, heads, samples;   // kind 2
   const int32_t* seg; int vtCont;
   float alphaVt;
@@ -4275,10 +4275,6 @@ mixTile192PersistK(const __grid_constant__ MixP p) {
   const int cw = wg - 1, g = lane >> 2, tig = lane & 3;
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)cw * (uint32_t)(64 * BYT);
   const uint32_t sB_u = smem_u32(sB);
-  const int myBar = 1 + cw, nxtBar = 1 + (cw == 2 ? 0 : cw + 1);
-  auto barSync256 = [](int id) { __syncwarp(); asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(id) : "memory"); };
-  auto barArr256 = [](int id) { __syncwarp(); asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(id) : "memory"); };
-  if (cw != 0) barSync256(myBar);
 
   auto step16 = [&](auto sdTag, auto& acc, int st) {
     constexpr int SD = decltype(sdTag)::value;
@@ -4325,18 +4321,16 @@ mixTile192PersistK(const __grid_constant__ MixP p) {
         const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
         mbar_wait(full + s1, p1);
         stepFn(std::integral_constant<int, 1>{}, acc, s1);
-        if (pr + 1 < nPairs || cw < 2 || hasNext) barArr256(nxtBar);
+        // (claude / ChatGPT: consumers advance freely on full/empty mbarriers without the named-barrier order ring)
         wgmma_wait<1>();
         if (lane == 0) mbar_arrive(empty + s0);
         if (pr + 1 < nPairs) {
           wgmma_wait<0>();
           if (lane == 0) mbar_arrive(empty + s1);
-          barSync256(myBar);
         } else {
           wgmma_wait<0>();
           if (lane == 0) mbar_arrive(empty + s1);
           epiFn(acc);
-          if (hasNext) barSync256(myBar);
         }
       };
       pairBody(std::integral_constant<int, 0>{}, 0);
@@ -4442,12 +4436,15 @@ mixTile192PersistK(const __grid_constant__ MixP p) {
 template <int ST>
 inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16, const uint8_t* x8, int xRows, const uint8_t* w8, int n8, int col8,
                                     const float* alpha8, int blkN, half* out, int M, int ld, int K, int liveM,
-                                    const uint8_t* wv8, uint8_t* vt, int ntok, int samples, int heads, float alphaVt) {
+                                    const uint8_t* wv8, uint8_t* vt, int ntok, int samples, int heads, float alphaVt,
+                                    int skipLo = 0, int skipHi = 0) {
+  // (skipLo, skipHi: column tiles of w8 that get no kind 1 tile - AF3_QKVG8=4, where w8 is [q | k | v | gate] and V is made
+  //  as V^T by the kind 2 tiles. n16 = 0: no f16 tile at all)
   constexpr int BM = 192, BN = 192;
   constexpr int smem = ST * (BM + BN) * 128 + 128;
   static_assert(smem <= 232448, "mixTile192PersistK smem");
   const int sms = smCount();
-  const int mTiles = (M + BM - 1) / BM, t16 = mTiles * (n16 / BN), t8 = mTiles * (n8 / BN);
+  const int mTiles = (M + BM - 1) / BM, t16 = mTiles * (n16 / BN), t8 = mTiles * (n8 / BN - (skipHi - skipLo));
   // (kind 2's halves: 96 rows of x8 each, 16-aligned inside their sample - see the kernel's head)
   const bool vtCont = (ntok % 16) == 0;
   const int nHalf = !wv8 ? 0 : vtCont ? (samples * ntok + 95) / 96 : samples * ((ntok + 95) / 96);
@@ -4460,14 +4457,17 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
   static LF_TLS std::map<std::array<int, 8>, Tab> tabs;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& t : tabs) if (t.second.dev) CK(cudaFreeAsync(t.second.dev, STREAM)); tabs.clear(); }); hooked = true; }
-  Tab& tb = tabs[{ M, n16, n8, tvt, ntok, sms, (int)(c8 * 1000), samples }];
+  Tab& tb = tabs[{ M, n16, n8 + (skipLo << 20) + (skipHi << 25), tvt, ntok, sms, (int)(c8 * 1000), samples }];
   if (!tb.dev) {
     if (capturingNow()) return false;                  // (made on the eager first step; never inside a capture)
     std::vector<std::vector<int32_t>> lst(grid);
     std::vector<float> load(grid, 0.f);
     std::vector<int32_t> fT, eT;
     for (int nt = 0; nt < n16 / BN; ++nt) for (int mt = 0; mt < mTiles; ++mt) fT.push_back(0 | (mt << 2) | (nt << 12));
-    for (int nt = 0; nt < n8 / BN; ++nt)  for (int mt = 0; mt < mTiles; ++mt) eT.push_back(1 | (mt << 2) | (nt << 12));
+    for (int nt = 0; nt < n8 / BN; ++nt) {
+      if (nt >= skipLo && nt < skipHi) continue;
+      for (int mt = 0; mt < mTiles; ++mt) eT.push_back(1 | (mt << 2) | (nt << 12));
+    }
     for (int b = 0; b < rTiles && wv8; ++b) for (int ct = 0; ct < heads * 48 / BM; ++ct) eT.push_back(2 | (ct << 2) | (b << 12));
     const int F = (int)fT.size(), E = (int)eT.size();
     // The least peak load (ChatGPT's DP, 2026-12-18): under a budget B a CTA holding j f16 tiles takes floor((B - j) / c8) e4m3
@@ -4549,12 +4549,13 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
   }
   MixP p{};
   makeMap2D(&p.tmX16, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x16, K, M, (size_t)K * 2, 64, 96);
-  makeMap2D(&p.tmW16, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wqk16, K, n16, (size_t)K * 2, 64, 96);
+  makeMap2D(&p.tmW16, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wqk16, K, n16 > 0 ? n16 : BN, (size_t)K * 2, 64, 96);      // (n16 = 0: never loaded)
   makeMap2D(&p.tmX8, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, xRows, (size_t)K, 128, 96);
   makeMap2D(&p.tmW8, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, n8, (size_t)K, 128, 96);
   makeMap2D(&p.tmWv8, CU_TENSOR_MAP_DATA_TYPE_UINT8, wv8 ? wv8 : w8, K, wv8 ? heads * 48 : n8, (size_t)K, 128, 96);
   p.out = out; p.vt = vt; p.tab = tb.dev; p.maxT = tb.maxT; p.M = M; p.liveM = (liveM > 0 && liveM < M) ? liveM : M; p.ld = ld;
-  p.col8 = col8; p.blkN = blkN; p.alphaBlk[0] = alpha8[0]; p.alphaBlk[1] = n8 > blkN ? alpha8[1] : alpha8[0];
+  p.col8 = col8; p.blkN = blkN;
+  for (int q = 0; q < 4; ++q) p.alphaBlk[q] = alpha8[std::min(q, n8 / blkN - 1)];
   p.ntok = ntok; p.nT64 = (ntok + 63) / 64; p.heads = heads; p.samples = samples; p.alphaVt = alphaVt;
   p.seg = tb.dev + (size_t)grid * tb.maxT; p.vtCont = vtCont ? 1 : 0;
   if (dgHaccOn(M, ld)) {

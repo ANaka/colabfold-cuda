@@ -2966,19 +2966,23 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
       }
       static const char* qkvg8Str = getenv("AF3_QKVG8");
-      qkvg8Mode = qkvg8Str ? atoi(qkvg8Str) : (af3OwnQ8 == 1 ? 3 : 0);
+      qkvg8Mode = qkvg8Str ? atoi(qkvg8Str) : (af3OwnQ8 == 1 ? (lfmath::allowApprox2() ? 4 : 3) : 0);
       static const int qkvg8Min = getenv("AF3_QKVG8_MIN") ? atoi(getenv("AF3_QKVG8_MIN")) : 0;       // (rows below which it stays f16)
       // (=1: V and the gate only. Q and K stay f16 from the f16 x; the LN writes x a second time, e4m3, where its W32 form runs)
       // (fable: between 1,025 and 1,536 rows neither one-wave form runs and the persistent 192 x 192 mix loses to the f16 kernel -
       //  OB0 208 tokens x 5: 217.4 vs 212.0 ms diffusion, 256: 234.2 vs 231.7, 320: level. AF3_QKVG8_LO=1025 restores it there)
       static const int qkvg8Lo = getenv("AF3_QKVG8_LO") ? atoi(getenv("AF3_QKVG8_LO")) : 1409;
-      vg8 = (qkvg8Mode == 1 || qkvg8Mode == 3) && !fl90::PV_HACC_HOLD && (int)grows >= qkvg8Min && ((int)grows <= 1024 || (int)grows >= qkvg8Lo)
+      // (=4, fable 12-19, opt-in only: =2's e4m3 Q and K together with =3's V^T. The LN writes x e4m3 only, as =2; where tok90's
+      //  e4m3 P x V takes the block, ONE persistent kernel makes [q | k | gate] f16 out of e4m3 tiles and V^T e4m3 - no f16 tile,
+      //  no f16 V; anywhere else it is =2. Q / K in e4m3 is the arithmetic that measured -2.7 CA pLDDT on kras as =2: experimental.
+      //  =5, DIAG: the same tiles behind =3's two-output LN)
+      vg8 = (qkvg8Mode == 1 || qkvg8Mode == 3 || (qkvg8Mode == 5 && af3OwnQ8 == 1)) && !fl90::PV_HACC_HOLD && (int)grows >= qkvg8Min && ((int)grows <= 1024 || (int)grows >= qkvg8Lo)
             && fp8TriHopper() && lfmath::allowApprox() && !fl90::PV_HACC_OFF
             && hopperKernels() && tri90::smCount() >= 114 && !noResidual && !tok && !shardedQ && !prevFused && C == 768 && Wd == 768
             && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0 && !hasW(B + ".queryLayerNormScale") && !ADA_RAW && b > 0
             && (((uintptr_t)at(qkvg, 4 * Wd)) & 15) == 0 && dgemm90::perm32On();
       if (vg8) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
-      qkvg8 = qkvg8Mode == 2 && !fl90::PV_HACC_HOLD && (int)grows >= qkvg8Min && fp8TriHopper() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && hopperKernels() && tri90::smCount() >= 114
+      qkvg8 = (qkvg8Mode == 2 || (qkvg8Mode == 4 && af3OwnQ8 == 1)) && !fl90::PV_HACC_HOLD && (int)grows >= qkvg8Min && fp8TriHopper() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && hopperKernels() && tri90::smCount() >= 114
               && !noResidual && !tok && !shardedQ && !prevFused && C == 768 && Wd == 768 && krows >= 64
               && (ldr % 4) == 0 && (ldn % 4) == 0 && !hasW(B + ".queryLayerNormScale") && !ADA_RAW;
       if (qkvg8) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
@@ -3050,10 +3054,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             static const int q8TileEnv = getenv("AF3_QKVG8_TILE") ? atoi(getenv("AF3_QKVG8_TILE")) : -1;
             const int q8m192 = ((int)grows + 191) / 192, q8sms = dgemm90::smCount();
             const int q8Tile = q8TileEnv >= 0 ? q8TileEnv : ((q8m192 * 12 <= q8sms && q8m192 * 16 > q8sms) ? 0 : 2);
-            if (vg8) {
+            // (=4 where tok90 reads V^T: the mixed kernel's branch below with every tile e4m3; else the plain e4m3 projection, as =2)
+            const bool vtTaken = tokV256 && tk90::vt8Takes(n, NS, heads);
+            const bool qk8Vt = qkvg8 && qkvg8Mode == 4 && vtTaken && (((uintptr_t)at(qkvg, 4 * Wd)) & 15) == 0 && dgemm90::perm32On();
+            if (vg8 || qk8Vt) {
               const half* wkm16 = dgemm90::kMajorPerm32(wqh, C, 4 * Wd);
               half* o16 = at(qkvg, 4 * Wd);
-              const int q8Mode = (qkvg8Mode == 3 && !(tokV256 && tk90::vt8Takes(n, NS, heads))) ? 1 : qkvg8Mode;      // (=3 only where exact tok90 e4m3-V consumer runs; else =1)
+              // (=3 only where exact tok90 e4m3-V consumer runs; else =1. =5: as =3 with the [q | k] tiles e4m3 where V^T is taken)
+              const int q8Mode = qk8Vt ? 4 : ((qkvg8Mode == 3 || qkvg8Mode == 5) && !vtTaken) ? 1 : qkvg8Mode == 5 ? 4 : qkvg8Mode;
               static const int qkTileEnv = getenv("AF3_QKVG8_QKT") ? atoi(getenv("AF3_QKVG8_QKT")) : -1;       // (0: 192 x 256; 2: 192 x 192)
               static const int vgTileEnv = getenv("AF3_QKVG8_TILE") ? atoi(getenv("AF3_QKVG8_TILE")) : -1;
               static const bool vgLate = !(getenv("AF3_QKVG8_LATE") && !atoi(getenv("AF3_QKVG8_LATE")));
@@ -3068,7 +3076,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               const int nT64 = (n + 63) / 64;
               static const int vtK = getenv("AF3_VT8_K") ? atoi(getenv("AF3_VT8_K")) : 2;            // (stored value = v x 2^k; k=2 avoids tok90 f16 numerator overflow on 600..1400 & kras3)
               static const int vtBn = getenv("AF3_VT8_BN") ? atoi(getenv("AF3_VT8_BN")) : 256;
-              if (q8Mode == 3) {
+              if (q8Mode >= 3) {
                 static std::map<const half*, uint8_t*> packedVt;
                 static const bool hookVt = (FORGET_HOOKS.push_back([] { packedVt.clear(); }), true);
                 (void)hookVt;
@@ -3100,13 +3108,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 mixed = dgemm90::launchMixOneWave128<4>(at(x, C), wkm16, 2 * Wd, x8, (int)rows, wvg, 2 * Wd, 2 * Wd, w8.a + 2, Wd, o16, (int)grows,
                                                         4 * Wd, C, liveRows);
               if (!mixed && q8Mix) {
-                if (q8Mode == 3)
+                if (q8Mode == 4)       // (no f16 tile: e4m3 tiles over w8's [q | k] and gate columns, V^T; x16 and wkm16 are not read)
+                  mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 0, x8, (int)rows, w8.w, 4 * Wd, 0, w8.a, Wd, o16, (int)grows,
+                                                              4 * Wd, C, liveRows, wv, vt, n, NS, heads, vtAlpha, 2 * Wd / 192, 3 * Wd / 192);
+                else if (q8Mode == 3)
                   mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 2 * Wd, x8, (int)rows, wg8, Wd, 3 * Wd, w8.a + 3, Wd, o16, (int)grows,
                                                               4 * Wd, C, liveRows, wv, vt, n, NS, heads, vtAlpha);
                 else
                   mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 2 * Wd, x8, (int)rows, wvg, 2 * Wd, 2 * Wd, w8.a + 2, Wd, o16, (int)grows,
                                                               4 * Wd, C, liveRows, nullptr, nullptr, n, NS, heads, 0.f);
               }
+              if (!mixed && q8Mode == 4) {
+                // (no table yet inside a capture, or AF3_QKVG8_MIX=0: all four f16 out of the plain e4m3 grid, as =2; V^T not used)
+                dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd);
+              } else
               if (!mixed) {
                 // ([q | k]: an f16 persistent tile over N = 2 Wd, rows 4 Wd wide - 192 x 256 where that is one wave and 192 x 192 is
                 //  not, 800 tokens; the e4m3 part behind it in its own grid, AF3_QKVG8_LATE=0 for a start wait instead of an end wait)
@@ -3137,7 +3152,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                   else                  dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
                 }
               }
-              if (q8Mode == 3) {
+              if (q8Mode == 3 || (q8Mode == 4 && mixed)) {
                 vtBlk = vt; vtBlkScale = exp2f((float)-vtK) * (tokV256 ? 256.f : 1.f);
                 // (AF3_VT8_EXPAND, default 0: tok90_{6,5}wg_pv8tK reads tk90::TOK90_VT8 and must set TOK90_VT8_RAN; 1 = DIAG stand-in expand)
                 static const int vtExpandEnv = getenv("AF3_VT8_EXPAND") ? atoi(getenv("AF3_VT8_EXPAND")) : 0;

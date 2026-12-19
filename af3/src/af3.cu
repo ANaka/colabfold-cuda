@@ -140,8 +140,19 @@ static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bo
   return true;
 }
 
+static int parseApproxFlag(const char* s, int& lv) {
+  if (!strcmp(s, "--approx")) { lv = 1; return 1; }
+  if (!strncmp(s, "--approx=", 9)) {
+    const char* v = s + 9;
+    if ((v[0] == '0' || v[0] == '1' || v[0] == '2') && v[1] == '\0') { lv = v[0] - '0'; return 1; }
+    fprintf(stderr, "Error: invalid %s (expected --approx, --approx=0, --approx=1, or --approx=2)\n", s);
+    return -1;
+  }
+  return 0;
+}
+
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--no-fp8] [--approx] [--out=fold.pdb]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--no-fp8] [--approx[=0|1|2]] [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair) - 8x for a fold that qualifies,
   // chosen again for every input (runInput: SHORT_PAIR_FAST_TIMES)
   SHORT_PAIR_TIMES = 18;
@@ -175,21 +186,24 @@ static int foldMain(int argc, char** argv) {
   double memoryGB = 0;
   std::string serveDir;     // --serve=DIR: stay up, the weights resident, folding each job dropped in DIR
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted);
-  // --approx enables additional software math approximations (independent of 8/16-bit, mutually exclusive with --exact)
-  bool approx = false;
-  { bool ex = false, fa = false, ap = false;
+  // --approx[=0|1|2] enables additional software math approximations (independent of 8/16-bit, mutually exclusive with --exact when > 0)
+  int approxLv = 0;
+  { bool ex = false, fa = false, apPos = false;
     for (int i = 2; i < argc; ++i) {
       ex |= !strcmp(argv[i], "--exact");
       fa |= !strcmp(argv[i], "--fast");
-      ap |= !strcmp(argv[i], "--approx");
+      int lv = 0;
+      const int pr = parseApproxFlag(argv[i], lv);
+      if (pr < 0) return 1;
+      if (pr > 0) { approxLv = lv; apPos |= (lv > 0); }
     }
     if (ex && fa) { fprintf(stderr, "Error: --fast and --exact are the two precisions: give one\n"); return 1; }
-    if (ex && ap) { fprintf(stderr, "Error: --exact and --approx cannot be combined (give one)\n"); return 1; }
-    if (!ex) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = true;
-    approx = ap; }
-  lfmath::setApprox(approx);
+    if (ex && apPos) { fprintf(stderr, "Error: --exact and --approx cannot be combined (give one)\n"); return 1; }
+    if (!ex) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = true; }
+  lfmath::setApproxLevel(approxLv);
   for (int i = 2; i < argc; ++i) {
-    if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact") || !strcmp(argv[i], "--approx")) {}   // (above)
+    int approxTmp = 0;
+    if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact") || parseApproxFlag(argv[i], approxTmp) > 0) {}   // (above)
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
     else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
@@ -362,7 +376,8 @@ static int foldMain(int argc, char** argv) {
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
   printf("loaded %zu entries in %.1f s; %d tokens%s\n", M.index.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-         (int)M.meta("batch.tokens"), lfmath::allowApprox() ? " (--approx)" : "");
+         (int)M.meta("batch.tokens"),
+         lfmath::approxLevel() >= 2 ? " (--approx=2)" : (lfmath::allowApprox() ? " (--approx)" : ""));
 
   // One denoiser call on AF3's own inputs, against AF3's own output.
   for (const char* which : {"denoise", "realdenoise"}) {
@@ -1688,7 +1703,8 @@ static int foldMain(int argc, char** argv) {
     // though they were not there
     const int steps0 = steps, recycles0 = recycles, samples0 = samples;
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
-    const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER, approx0 = approx;
+    const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
+    const int approx0 = approxLv;
     const std::string msaDraw0 = MSA_DRAW;
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
@@ -1696,13 +1712,18 @@ static int foldMain(int argc, char** argv) {
       diffusion = diffusion0; recycleTolerance = tolerance0;
       saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       framesDir.clear();
-      lfmath::setApprox(approx0);
+      lfmath::setApproxLevel(approx0);
       fl90::resetJobPvHacc();
       bool jobSeed = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false;
-      bool jobApproxFlag = false, jobExactFlag = false, jobFastFlag = false;
+      bool jobExactFlag = false, jobFastFlag = false, jobApproxPos = false;
+      int jobApprox = -1;
       seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
-        if (!f.compare(0, 6, "--out=")) out = f.substr(6);
+        int lv = 0;
+        const int pr = parseApproxFlag(f.c_str(), lv);
+        if (pr < 0) return 1;
+        if (pr > 0) { jobApprox = lv; jobApproxPos |= (lv > 0); }
+        else if (!f.compare(0, 6, "--out=")) out = f.substr(6);
         else if (!f.compare(0, 10, "--samples=")) { samples = atoi(f.c_str() + 10); setS = true; }
         else if (!f.compare(0, 8, "--steps=")) { steps = atoi(f.c_str() + 8); setSteps = true; }
         else if (int r = diffusionFlag(f.c_str(), diffusion)) { if (r < 0) return 1; }
@@ -1718,7 +1739,6 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--save-embeddings") saveEmbeddings = true;
         else if (f == "--save-distogram") saveDistogram = true;
         else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
-        else if (f == "--approx") jobApproxFlag = true;
         else if (f == "--fold") {}
         else if (f == "--fast" || f == "--exact") {
           jobExactFlag |= (f == "--exact");
@@ -1732,17 +1752,17 @@ static int foldMain(int argc, char** argv) {
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
                           "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --msa-draw, --recycle-tolerance, --save-*, "
-                          "--chai-second-order, --approx); the rest are the server's, given when it starts\n", f.c_str());
+                          "--chai-second-order, --approx[=0|1|2]); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
       if (jobExactFlag && jobFastFlag) { fprintf(stderr, "Error: --fast and --exact are the two precisions: give one\n"); return 1; }
-      if (jobExactFlag && jobApproxFlag) { fprintf(stderr, "Error: --exact and --approx cannot be combined (give one)\n"); return 1; }
-      if (jobApproxFlag && !fast) {
+      if (jobExactFlag && jobApproxPos) { fprintf(stderr, "Error: --exact and --approx cannot be combined (give one)\n"); return 1; }
+      if (jobApproxPos && !fast) {
         fprintf(stderr, "Error: --approx: this server folds on the float32 (--exact) path - start one without --exact for --approx\n");
         return 1;
       }
-      lfmath::setApprox(approx0 || jobApproxFlag);
+      lfmath::setApproxLevel(jobApprox >= 0 ? jobApprox : approx0);
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
@@ -1754,7 +1774,7 @@ static int foldMain(int argc, char** argv) {
       CK(cudaDeviceSynchronize());
       freeTrunk(t); CHIRALITY = Chirality{};
       forgetEntries(M.unload(seg));
-      lfmath::setApprox(approx0);
+      lfmath::setApproxLevel(approx0);
       fl90::resetJobPvHacc();
       return code;
     });
@@ -1784,16 +1804,19 @@ static int foldMain(int argc, char** argv) {
 int main(int argc, char** argv) {
   // Validate mutually exclusive mode flags and client-side --no-fp8 before processSettings(), mg::launch(), or standalone::main().
   {
-    bool hasExact = false, hasFast = false, hasApprox = false, hasServer = false, hasNoFp8 = false;
+    bool hasExact = false, hasFast = false, hasApproxPos = false, hasServer = false, hasNoFp8 = false;
     for (int i = 1; i < argc; ++i) {
-      if (!strcmp(argv[i], "--exact")) hasExact = true;
+      int lv = 0;
+      const int pr = parseApproxFlag(argv[i], lv);
+      if (pr < 0) return 1;
+      if (pr > 0) hasApproxPos |= (lv > 0);
+      else if (!strcmp(argv[i], "--exact")) hasExact = true;
       else if (!strcmp(argv[i], "--fast")) hasFast = true;
-      else if (!strcmp(argv[i], "--approx")) hasApprox = true;
       else if (!strncmp(argv[i], "--server=", 9)) hasServer = true;
       else if (!strcmp(argv[i], "--no-fp8")) hasNoFp8 = true;
     }
     if (hasExact && hasFast) { fprintf(stderr, "Error: --fast and --exact are the two precisions: give one\n"); return 1; }
-    if (hasExact && hasApprox) { fprintf(stderr, "Error: --exact and --approx cannot be combined (give one)\n"); return 1; }
+    if (hasExact && hasApproxPos) { fprintf(stderr, "Error: --exact and --approx cannot be combined (give one)\n"); return 1; }
     if (hasServer && hasNoFp8) {
       fprintf(stderr, "Error: --no-fp8 is a server startup precision setting and cannot be sent per job via --server= (start a server with --no-fp8)\n");
       return 1;
