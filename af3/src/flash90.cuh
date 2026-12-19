@@ -5158,6 +5158,9 @@ inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
   if (useRh) goEf(std::true_type{});
   else       goEf(std::false_type{});
 }
+#ifndef AF3_PREB_NEXT
+#define AF3_PREB_NEXT 1   // (claude) streamRows8_4x4K PV8: the last tile of a step loads the next step's first bias tile early (PreB form)
+#endif
 // (claude, ChatGPT #154) 8-bit 4 rows x 4 query tiles: streamRows8_4x3K with a fourth tile, NST=3 (56 KiB stages)
 template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, bool SPLIT = false, bool PV8 = false, bool V8T = false, bool BT = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
@@ -5676,6 +5679,74 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         issueQKOnly(tqNext, s, Snext, widthTag);
       }
     };
+    auto softmaxPV8PreBN = [&](int tNext, int sNext, uint32_t phNext, int s, uint32_t (&S)[16], uint32_t (&Snext)[16], PVAcc<true>& acc,
+                              __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
+                              auto firstTag, auto widthTag, auto nextWidthTag, auto nextLastTag) __attribute__((always_inline)) {
+      constexpr int NN = decltype(nextWidthTag)::value;
+      constexpr bool IS_FIRST = decltype(firstTag)::value;
+      constexpr int N = decltype(widthTag)::value;
+      constexpr float thOff = 4.5f;
+      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
+#pragma unroll
+      for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+      if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
+        __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+        both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+        const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
+        __half2 cOld = kLow;
+        if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
+        const float2 nf = __half22float2(both);
+        if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
+        if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+        const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+        if constexpr (!IS_FIRST) {
+          uint32_t sc;
+          asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+              : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+          asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+          const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+          acc.scaleH(__low2half2(sch), __high2half2(sch));
+        }
+        threshold = __hadd2(cNew, kOff);
+        bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
+      }
+      barWait(full + sNext, phNext);                 // (claude PREB_NEXT: the next STEP's first bias tile, early, as PreB does within a step)
+      loadBiasOnly(0, tNext, sNext, Snext, nextWidthTag, nextLastTag);
+      __syncwarp();
+      fenceR(Snext); fenceR(S);
+      const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
+      const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
+      const uint32_t v8 = V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF);
+      acc.fence();
+#pragma unroll
+      for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
+      {
+        uint32_t w[8];
+        w[0] = prmt6420(S[0], S[2]); w[1] = prmt6420(S[1], S[3]);
+        w[2] = N >= 32 ? prmt6420(S[4], S[6]) : 0u; w[3] = N >= 32 ? prmt6420(S[5], S[7]) : 0u;
+        w[4] = N >= 48 ? prmt6420(S[8], S[10]) : 0u; w[5] = N >= 48 ? prmt6420(S[9], S[11]) : 0u;
+        w[6] = N >= 64 ? prmt6420(S[12], S[14]) : 0u; w[7] = N >= 64 ? prmt6420(S[13], S[15]) : 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) S[i] = w[i];
+      }
+      fenceR(S); wgFence();
+      mmaOLH8(acc.l, acc.o, S, (uint64_t)((v8 >> 4) & 0x3fffu) | v8DescHi);
+      if constexpr (N >= 48) mmaOLH8(acc.l, acc.o, S + 4, (uint64_t)(((v8 + 32u) >> 4) & 0x3fffu) | v8DescHi);
+      if constexpr (V8T) {
+        // (#370 ChatGPT / claude: fuse next QK into PV WGMMA group across all V8T LAST widths; 0 C7512, ARRIVE 56->41)
+        const uint64_t kd = KD32_HI | (uint64_t)(kd0Lo + (uint32_t)sNext * (STG >> 4));
+        const uint64_t qd = qd0;
+        if constexpr (NN == 16) mmaS8Tail_SS(Snext, qd, kd);
+        else if constexpr (NN == 32) mmaS8Half_SS(Snext, qd, kd);
+        else if constexpr (NN == 48) mmaS8_48_SS(Snext, qd, kd);
+        else mmaS8_SS(Snext, qd, kd);
+        wgCommit();
+      } else {
+        wgCommit();
+        issueQKOnly(0, sNext, Snext, nextWidthTag);
+      }
+    };
     auto softmaxPV = [&](int s, uint32_t (&S)[16], PVAcc<true>& acc,
                          __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad, auto firstTag, auto widthTag) __attribute__((always_inline)) {
       constexpr bool IS_FIRST = decltype(firstTag)::value;
@@ -5756,6 +5827,17 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         }
         wgWait0(); fenceR(next); fenceR(carry); a1.fence();
         if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty); }
+        if constexpr (PV8 && AF3_PREB_NEXT && decltype(hasNext)::value && (LAST != 64 || !decltype(nxtLast)::value)) {
+          const int nxtS = (curS + 1 == NST) ? 0 : curS + 1;
+          const uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0);
+          softmaxPV8PreBN(t + 1, nxtS, nxtPh, curS, carry, next, a2, thresh2, bFold2, ovfBad2, firstTag, curW, nxtW, nxtLast);
+          convV(nxtS, (u + 1u) & 1u);
+          wgWait0(); fenceR(carry); fenceR(next); a2.fence();
+          if (lane == 0) barArrive(empty + curS);
+#pragma unroll
+          for (int i = 0; i < 16; ++i) carry[i] = next[i];
+          curS = nxtS; curPh = nxtPh;
+        } else {
         softmaxPV(curS, carry, a2, peaks2, thresh2, bFold2, ovfBad2, firstTag, curW);
         if constexpr (decltype(hasNext)::value) {
           const int nxtS = (curS + 1 == NST) ? 0 : curS + 1;
@@ -5774,6 +5856,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           // (ChatGPT #370: check sign bit of final packed e4m3 PV weight on a2; always 0, clears ptxas C7512 on LAST 32/64)
           if constexpr (PV8 && V8T && (LAST == 32 || LAST == 64)) { ovfBad2 |= carry[LAST / 8 - 1] & 0x80000000u; }
           if (lane == 0) barArrive(empty + curS);
+        }
         }
       };
       runStep3(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
@@ -5815,6 +5898,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         }
         wgWait0(); fenceR(carry); fenceR(next); a2.fence();
         if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty); }
+        if constexpr (PV8 && AF3_PREB_NEXT && decltype(hasNext)::value) {
+          const int nxtS = (curS + 1 == NST) ? 0 : curS + 1;
+          const uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0);
+          softmaxPV8PreBN(t + 1, nxtS, nxtPh, curS, next, carry, a3, thresh3, bFold3, ovfBad3, firstTag, curW, nxtW, nxtLast);
+          convV(nxtS, (u + 1u) & 1u);
+          wgWait0(); fenceR(next); fenceR(carry); a3.fence();
+          if (lane == 0) barArrive(empty + curS);
+          curS = nxtS; curPh = nxtPh;
+        } else {
         softmaxPV(curS, next, a3, peaks3, thresh3, bFold3, ovfBad3, firstTag, curW);
         if constexpr (decltype(hasNext)::value) {
           const int nxtS = (curS + 1 == NST) ? 0 : curS + 1;
@@ -5829,6 +5921,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         } else {
           wgWait0(); fenceR(next); a3.fence();
           if (lane == 0) barArrive(empty + curS);
+        }
         }
       };
       runStep4(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;

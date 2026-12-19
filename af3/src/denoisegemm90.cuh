@@ -4172,6 +4172,9 @@ inline void launchFp8VtTile(const uint8_t* wv8, const uint8_t* x8, uint8_t* vt, 
 //           cost 18 ms a fold at 600 / 1000). n % 16 == 0 (`vtCont`): the halves run on across the samples, 96 rows each,
 //           and a half may cross into the next sample. Else: each sample is covered by its own halves and what a half holds
 //           past its sample's end is dropped (the tokens of the last 16-group past n are stored 0x00).
+//   kind 3 (AF3_QKVG8=6, level 2): kind 1's product over w8's [q | k] column tiles, stored e4m3 into qk8 for an e4m3 Q K^T in tok90
+//           (Gemini's layout, MixP's fields). A thread's 8 columns of a 32-column group lie inside one head (48 = 6 x 8), so
+//           every store is one aligned 8-byte word.
 // tab[cta][slot] = kind | a << 2 | b << 12 (a: row tile / channel tile, b: column tile / pair of halves), -1 ends.
 struct MixP {
   CUtensorMap tmX16, tmW16, tmX8, tmW8, tmWv8;
@@ -4182,6 +4185,9 @@ struct MixP {
   int M, liveM, ld;          // rows of out (padded), rows the overflow check covers, row stride
   int col8, blkN;            // kind 1: first output column, columns a scale block
   float alphaBlk[4];
+  uint8_t* qk8;              // kind 3: [row][2048] e4m3, Q of head h at h * 64 + [0, 48), K at 1024 + h * 64 + [0, 48); the 16 B
+  const float* qBias;        //         after each head are never written (zero). Q has qBias added; both are stored x qkS, so that
+  float qkS;                 //         Q8 . K8 is the logit in log2 units (qkS^2 = log2(e) / sqrt(48)) with no consumer arithmetic
   int ntok, nT64, heads, samples;   // kind 2
   const int32_t* seg; int vtCont;
   float alphaVt;
@@ -4223,7 +4229,7 @@ mixTile192PersistK(const __grid_constant__ MixP p) {
         // (operand A: rows ra of map mA; operand B: rows rb of map mB; kst elements along K a stage)
         const CUtensorMap* mA; const CUtensorMap* mB; int ra, rb, rb2, kst, nch;
         if (kind == 0)      { mA = &p.tmX16; mB = &p.tmW16; ra = ta * BM; rb = tb * BN; rb2 = rb + 96; kst = 64;  nch = 12; }
-        else if (kind == 1) { mA = &p.tmX8;  mB = &p.tmW8;  ra = ta * BM; rb = tb * BN; rb2 = rb + 96; kst = 128; nch = 6; }
+        else if (kind != 2) { mA = &p.tmX8;  mB = &p.tmW8;  ra = ta * BM; rb = tb * BN; rb2 = rb + 96; kst = 128; nch = 6; }
         else                { mA = &p.tmWv8; mB = &p.tmX8;  ra = ta * BM; rb = max(p.seg[2 * tb], 0); rb2 = max(p.seg[2 * tb + 1], 0); kst = 128; nch = 6; }
         auto loadA = [&](int s, int ch) {
           tma_load_2d(sA + s * AB,            mA, full + s, ch * kst, ra);
@@ -4384,6 +4390,37 @@ mixTile192PersistK(const __grid_constant__ MixP p) {
           }
         }
       });
+    } else if (kind == 3) {
+      const int m0 = ta * BM, n0 = tb * BN;
+      float acc[96];
+      runTile(acc, 3, step8, [&](auto& a) {
+        const bool isQ = n0 < p.blkN;
+        const float alpha = p.alphaBlk[n0 / p.blkN] * p.qkS, qs = p.qkS;
+        const int cc0 = n0 - (isQ ? 0 : p.blkN) + tig * 8;          // this thread's first column of a 32-column group, in its matrix
+        const int r0 = m0 + cw * 64 + wiw * 16 + g, r1 = r0 + 8;
+        auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+#pragma unroll
+        for (int gg = 0; gg < 6; ++gg) {
+          const int cc = cc0 + gg * 32, q6 = cc >> 3, head = q6 / 6, d = (q6 - head * 6) * 8, b = gg * 16;
+          float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = b0;
+          if (isQ && p.qBias) {
+            const float2* qb = reinterpret_cast<const float2*>(p.qBias + cc);       // (8-byte loads, as tok90's own)
+            const float2 v0 = __ldg(qb), v1 = __ldg(qb + 1), v2 = __ldg(qb + 2), v3 = __ldg(qb + 3);
+            b0 = make_float4(v0.x, v0.y, v1.x, v1.y); b1 = make_float4(v2.x, v2.y, v3.x, v3.y);
+          }
+#pragma unroll
+          for (int side = 0; side < 2; ++side) {
+            const int row = side ? r1 : r0, o = side ? 2 : 0;
+            if (row < p.M) {
+              const uint32_t w0 = e2(a[b+o+0] * alpha + b0.x * qs,  a[b+o+1] * alpha + b0.y * qs)
+                                | (e2(a[b+o+4] * alpha + b0.z * qs,  a[b+o+5] * alpha + b0.w * qs) << 16);
+              const uint32_t w1 = e2(a[b+o+8] * alpha + b1.x * qs,  a[b+o+9] * alpha + b1.y * qs)
+                                | (e2(a[b+o+12] * alpha + b1.z * qs, a[b+o+13] * alpha + b1.w * qs) << 16);
+              *reinterpret_cast<uint2*>(p.qk8 + (size_t)row * 2048 + (isQ ? 0 : 1024) + head * 64 + d) = make_uint2(w0, w1);
+            }
+          }
+        }
+      });
     } else {
       const int rLo = p.seg[2 * tb], rHi = p.seg[2 * tb + 1];
       float acc[96];
@@ -4437,7 +4474,8 @@ template <int ST>
 inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16, const uint8_t* x8, int xRows, const uint8_t* w8, int n8, int col8,
                                     const float* alpha8, int blkN, half* out, int M, int ld, int K, int liveM,
                                     const uint8_t* wv8, uint8_t* vt, int ntok, int samples, int heads, float alphaVt,
-                                    int skipLo = 0, int skipHi = 0) {
+                                    int skipLo = 0, int skipHi = 0, uint8_t* qk8 = nullptr, const float* qBias = nullptr, float qkS = 1.f) {
+  // (qk8: w8's column tiles below 2 blkN - [q | k] - become kind 3 tiles, stored e4m3 into qk8 instead of f16 into out)
   // (skipLo, skipHi: column tiles of w8 that get no kind 1 tile - AF3_QKVG8=4, where w8 is [q | k | v | gate] and V is made
   //  as V^T by the kind 2 tiles. n16 = 0: no f16 tile at all)
   constexpr int BM = 192, BN = 192;
@@ -4457,7 +4495,7 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
   static LF_TLS std::map<std::array<int, 8>, Tab> tabs;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& t : tabs) if (t.second.dev) CK(cudaFreeAsync(t.second.dev, STREAM)); tabs.clear(); }); hooked = true; }
-  Tab& tb = tabs[{ M, n16, n8 + (skipLo << 20) + (skipHi << 25), tvt, ntok, sms, (int)(c8 * 1000), samples }];
+  Tab& tb = tabs[{ M, n16, n8 + (skipLo << 20) + (skipHi << 25) + (qk8 ? 1 << 30 : 0), tvt, ntok, sms, (int)(c8 * 1000), samples }];
   if (!tb.dev) {
     if (capturingNow()) return false;                  // (made on the eager first step; never inside a capture)
     std::vector<std::vector<int32_t>> lst(grid);
@@ -4466,7 +4504,7 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
     for (int nt = 0; nt < n16 / BN; ++nt) for (int mt = 0; mt < mTiles; ++mt) fT.push_back(0 | (mt << 2) | (nt << 12));
     for (int nt = 0; nt < n8 / BN; ++nt) {
       if (nt >= skipLo && nt < skipHi) continue;
-      for (int mt = 0; mt < mTiles; ++mt) eT.push_back(1 | (mt << 2) | (nt << 12));
+      for (int mt = 0; mt < mTiles; ++mt) eT.push_back(((qk8 && nt * BN < 2 * blkN) ? 3 : 1) | (mt << 2) | (nt << 12));
     }
     for (int b = 0; b < rTiles && wv8; ++b) for (int ct = 0; ct < heads * 48 / BM; ++ct) eT.push_back(2 | (ct << 2) | (b << 12));
     const int F = (int)fT.size(), E = (int)eT.size();
@@ -4556,6 +4594,7 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
   p.out = out; p.vt = vt; p.tab = tb.dev; p.maxT = tb.maxT; p.M = M; p.liveM = (liveM > 0 && liveM < M) ? liveM : M; p.ld = ld;
   p.col8 = col8; p.blkN = blkN;
   for (int q = 0; q < 4; ++q) p.alphaBlk[q] = alpha8[std::min(q, n8 / blkN - 1)];
+  p.qk8 = qk8; p.qBias = qBias; p.qkS = qkS;
   p.ntok = ntok; p.nT64 = (ntok + 63) / 64; p.heads = heads; p.samples = samples; p.alphaVt = alphaVt;
   p.seg = tb.dev + (size_t)grid * tb.maxT; p.vtCont = vtCont ? 1 : 0;
   if (dgHaccOn(M, ld)) {
