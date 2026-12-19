@@ -1124,6 +1124,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
                              { 128, 1, 16 }, CU_TENSOR_MAP_SWIZZLE_128B);
     }
     const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
+    const unsigned grid3 = (unsigned)std::min((p.tiles + LayGG_<3>::RW - 1) / LayGG_<3>::RW, sms);
+    const int waves2E = (p.tiles + LayGG::RW * sms - 1) / (LayGG::RW * sms);
+    const int waves3E = (p.tiles + LayGG_<3>::RW * sms - 1) / (LayGG_<3>::RW * sms);
+    static const int gg3WgEdgeEnv = getenv("AF3_GG_3WG_EDGE") ? atoi(getenv("AF3_GG_3WG_EDGE")) : 1;
+    const bool gg3WgEdge = (gg3WgEdgeEnv >= 2) || (gg3WgEdgeEnv == 1 && waves3E < waves2E);
     static const bool ggDyn522 = !(getenv("AF3_GG_DYN522") && !atoi(getenv("AF3_GG_DYN522")));
     static const bool ggK136Env = !(getenv("AF3_GG_K136") && !atoi(getenv("AF3_GG_K136")));
     const bool ggK136 = ggK136Env && ggFold && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
@@ -1152,7 +1157,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
           trunkPdlLaunch<4>(goutgGin90K<true, true, ParamsGGE, true, true, true>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::AF_O, p);
         }
       } else if (ggFold) {
-        if (goE8 && ggK136) {
+        if (goE8 && ggK136 && gg3WgEdge) {
+          static LF_TLS bool attr = false;
+          if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE, true, true, false, true, true, 3>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,E,S,F,E8,K136,3WG>"); attr = true; }
+          trunkPdlLaunch<4>((goutgGin90K<true, true, ParamsGGE, true, true, false, true, true, 3>), dim3(grid3), dim3(LayGG_<3>::NTHR), (size_t)LayGG_<3>::K136_SMEM, p);
+        } else if (goE8 && ggK136) {
           static LF_TLS bool attr = false;
           if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE, true, true, false, true, true>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<1,1,E,S,F,E8,K136>"); attr = true; }
           trunkPdlLaunch<4>((goutgGin90K<true, true, ParamsGGE, true, true, false, true, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);

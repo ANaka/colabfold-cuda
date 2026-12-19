@@ -2702,13 +2702,18 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 // where 3*w3 == 2*w2 (+0..1): -4/-10/-17/-37/-76 ms SXM 8b, -82 ms at 1400 8b GH200, byte-identical; keeps 200/261/400/522
 // unchanged). AF3_GT3=0 / 1 forces it, AF3_GT3_AB=0 the n32 quarters.
 inline bool gt3Ab() { static const bool on = !(getenv("AF3_GT3_AB") && !atoi(getenv("AF3_GT3_AB"))); return on; }
-inline bool gt3Use(int tiles, int sms, bool edge = false) {
+inline bool gt3Use(int tiles, int sms, bool edge = false, bool edge16 = false) {
   static const int env = getenv("AF3_GT3") ? atoi(getenv("AF3_GT3")) : -1;
   if (env >= 0) return env != 0;
   const int p2 = (tiles + 1) / 2, p3 = (tiles + 2) / 3;
   const int w2 = (p2 + sms - 1) / sms, w3 = (p3 + sms - 1) / sms;
   // (Gemini SXM R10 8a2 400 AF3_GT3=1: -7.9 ms trunk; ChatGPT replay: edge tiles on 132 SMs at 10 w3 <= 7 w2 = exactly 385..406)
   if (edge && sms == 132 && w3 >= 3 && 10 * w3 <= 7 * w2) return true;
+  // (claude q240 GH200 R10 8a2 200, AF3_GT3=1, 3 ABBA rounds: trunk 120.3 -> 118.1 ms, total -1.9 (Fable SXM -2.45); bytes differ
+  // from the 2-WG form, as at 1000+. ChatGPT's replay: 16-wide edges on 132 SMs at w2 = 3, w3 = 2 are 199-208 tokens.
+  // AF3_GT3_E200=0: off)
+  static const bool e200 = !(getenv("AF3_GT3_E200") && !atoi(getenv("AF3_GT3_E200")));
+  if (e200 && edge16 && sms == 132 && w2 == 3 && w3 == 2) return true;
   return w3 >= 3 && 143 * w3 < 100 * w2;
 }
 inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
@@ -2882,7 +2887,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       trunkPdlLaunch<5>(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
     };
     static LF_TLS bool attrSE = false, attrRE = false, attrE8E = false, attrE8EO = false, attrSEO = false, attrSEW = false, attrSEWF = false;
-    if (e8 && gtOpt && gt3Use(p.tiles, sms, true)) {
+    if (e8 && gtOpt && gt3Use(p.tiles, sms, true, er == 4 && !e48)) {
       static LF_TLS bool attr3E = false;
       if (!attr3E) {
         smemAttrNamed(goutTrans3K<ParamsTE>, (size_t)LayT3::SMEM, "gout90::goutTrans3K<edge>");

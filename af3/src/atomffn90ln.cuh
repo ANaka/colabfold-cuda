@@ -2457,10 +2457,11 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
         setA(atomQkv90Ln2K<false, false, true>);  setA(atomQkv90Ln2K<false, false, false>);
         attr2 = true;
       }
-      // (fable 12-19, level 2 only, never under --no-fp8, OPT-IN with AF3_ATOM_QKV_E8=1: the four products e4m3. Off by default: it is worth
-      //  1-3 ms of diffusion at 600-1400 on GH200 (the kernel is bound by its 1 KiB a row of stores, not by its products)
-      //  and it is the atom twin of the Q / K rounding that the ligand gate has to pass first)
-      static const bool e8QEnv = fp8TriHopper() && getenv("AF3_ATOM_QKV_E8") && atoi(getenv("AF3_ATOM_QKV_E8"));
+      // (fable 12-19, level 2 only, never under --no-fp8: the four products e4m3, AF3_ATOM_QKV_E8=0 keeps them f16. Worth 1-6 ms
+      //  of diffusion at 400-1400 on GH200 (the kernel is bound by its 1 KiB a row of stores more than by its products).
+      //  Claude's paired gate on a ligand job, 96 seeds, on minus off: ligand pLDDT -0.07 +- 0.13, CA +0.01 +- 0.05, every
+      //  shift under 0.03 of the seed-to-seed spread, no redo)
+      static const bool e8QEnv = fp8TriHopper() && !(getenv("AF3_ATOM_QKV_E8") && !atoi(getenv("AF3_ATOM_QKV_E8")));
       const bool e8Q = e8QEnv && lfmath::allowApprox2();    // (the level is a job's, not the process's: asked at every dispatch)
       if (e8Q && !preNormed) {
         static std::map<const half*, uint8_t*> packed8;   // (by the weight, as `packed`: forgotten with it)

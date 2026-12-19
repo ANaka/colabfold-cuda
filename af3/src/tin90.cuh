@@ -1612,10 +1612,16 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     // (claude, E8: at 193-207 tokens the E8 HACC form takes the edge form's place when E8 is on - 200 8a -0.40%, GH200 2026-12-18;
     // AF3_TIN_E8_EDGE=1 keeps the f16 edge form there. 257-268 / 513-528 are unmeasured and keep the edge form)
     static const bool e8Edge = getenv("AF3_TIN_E8_EDGE") && atoi(getenv("AF3_TIN_E8_EDGE")) != 0;
-    const bool useEdge8 = skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
+    // (claude 12-19, after Fable's 200 census: the E8 HACC form itself with the four-row edge tiles at 193-207, 800 -> 650 tiles at
+    //  200 = two waves of three warpgroups instead of 2 + 8 tiles; the same arithmetic a position. GH200 R10 8a2 200, 3 ABBA rounds,
+    //  bytes equal: tin90K 8.92 -> 7.33 ms a fold, trunk 119.9 -> 118.6. AF3_TIN_E8EH=0: the whole-row form)
+    static const bool e8EhEnv = !(getenv("AF3_TIN_E8EH") && !atoi(getenv("AF3_TIN_E8EH")));
+    const bool e8EH = e8EhEnv && !e8Edge && skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 && L >= 193 && L <= 207 &&
+        tin8HaccEnv && tin3 && tinSwz && tinFold && !packedW && tinE8On();
+    const bool useEdge8 = e8EH || (skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
         ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528)) &&
-        !(L <= 207 && !e8Edge && tin8HaccEnv && tin3 && tinSwz && tinFold && !packedW && tinE8On());
-    const bool useTin8Hacc = tin8HaccEnv && tin3 && tinSwz && tinFold && !packedW && !useEdge8;
+        !(L <= 207 && !e8Edge && tin8HaccEnv && tin3 && tinSwz && tinFold && !packedW && tinE8On()));
+    const bool useTin8Hacc = tin8HaccEnv && tin3 && tinSwz && tinFold && !packedW && (!useEdge8 || e8EH);
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
                       packedW ? packedW : (useTin8Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4i(Wp, Wgate) : packed4(Wp, Wgate)))),
                       { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 }, { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1648,7 +1654,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     // Pack the final 1..16 positions of four rows into one 64-position tile.
     // These lengths save a wave at 228 workers. With no gate, mt is available
     // for the input map, whose strides put the short dimension first.
-    if (useEdge8) {
+    if (useEdge8 && (!e8EH || useE8)) {   // (ChatGPT: if the e4m3 weight is not ready yet, the whole-row E8EH map is N64-packed: take the HACC path below)
       EdgeParams e{};
       static_cast<Params&>(e) = p;
       static const bool tinWideEdge = !(getenv("AF3_TIN_WE") && !atoi(getenv("AF3_TIN_WE")));
@@ -1667,6 +1673,14 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
       static LF_TLS bool attrE = false;
       if (!attrE) { smemAttrNamed((tin90K<false, 3, EdgeParams>), (size_t)SM, "tin90K<edge>"); attrE = true; }
+      if (e8EH && useE8) {
+        constexpr int SMEE = Lay<false, 2, false, 3, true>::SMEM;
+        auto k = tin90K<false, 2, EdgeParams, false, 3, true, true, true, true, true, false, false, true>;
+        static LF_TLS bool readyEE = false;
+        if (!readyEE) { smemAttrNamed(k, (size_t)SMEE, "tin90K<edge,3wg,e8,hacc>"); readyEE = true; }
+        trunkPdlLaunch<0>(k, dim3((unsigned)std::min((e.tiles + 2) / 3, sms)), dim3(384), (size_t)SMEE, e);
+        return true;
+      }
       if (tin3) {
         constexpr int SM3 = Lay<false, 2, false, 3>::SMEM;
         auto goE = [&](auto swzTag, auto foldTag) {
