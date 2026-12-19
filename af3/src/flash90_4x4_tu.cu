@@ -26,7 +26,7 @@ FL90_DEVI void mmaOL_H4(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, u
 }
 FL90_DEVI uint32_t foldBpv8(uint32_t c) {
   uint32_t b;
-  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(0x00500050u));
+  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(0x00400040u));
   return b;
 }
 FL90_DEVI uint32_t pv8Code(uint32_t s, uint32_t b) {

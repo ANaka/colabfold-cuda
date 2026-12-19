@@ -1881,24 +1881,13 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               using A = cuda::access_property;
               const uint64_t aProp = static_cast<uint64_t>((gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? A{A::persisting{}} : A{});
               if ((gaaTok & 1) && preCond && preAct && pdl8) {
-                static const int tokW8 = getenv("AF3_TOK_W8") ? atoi(getenv("AF3_TOK_W8")) : 1;
-                if (tokW8) {
-                  static const bool carve8w = [] {
-                    if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
-                      cudaFuncSetAttribute(gatedAddAdaLnTokW8K<R, true, A16>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    return true;
-                  }();
-                  (void)carve8w;
-                  pdlLaunch(gatedAddAdaLnTokW8K<R, true, A16>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
-                } else {
-                  static const bool carve8 = [] {
-                    if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
-                      cudaFuncSetAttribute(gatedAddAdaLnTokK<R, true, A16>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    return true;
-                  }();
-                  (void)carve8;
-                  pdlLaunch(gatedAddAdaLnTokK<R, true, A16>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
-                }
+                static const bool carve8 = [] {
+                  if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
+                    cudaFuncSetAttribute(gatedAddAdaLnTokK<R, true, A16>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                  return true;
+                }();
+                (void)carve8;
+                pdlLaunch(gatedAddAdaLnTokK<R, true, A16>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
                 return;
               }
               static const int gaaW32Env = getenv("AF3_GAA_W32") ? atoi(getenv("AF3_GAA_W32")) : -1;
@@ -1966,25 +1955,14 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             if (ADALN_DUAL8 && !out2 && preCond) {
               ADALN_DUAL_DONE = true;
               static const int dualTok = getenv("AF3_DUAL_TOK") ? atoi(getenv("AF3_DUAL_TOK")) : 1;
-              static const int tokW8 = getenv("AF3_TOK_W8") ? atoi(getenv("AF3_TOK_W8")) : 1;
               if (dualTok && period >= 384 && (!fp8TriHopper() || pdl8)) {
-                if (tokW8) {
-                  static const bool carveDw = [] {
-                    if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
-                      cudaFuncSetAttribute(gatedAddAdaLnTokW8K<R, false, A16, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    return true;
-                  }();
-                  (void)carveDw;
-                  pdlLaunch(gatedAddAdaLnTokW8K<R, false, A16, true>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, ADALN_DUAL8, ADALN_DUALSC);
-                } else {
-                  static const bool carveD = [] {
-                    if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
-                      cudaFuncSetAttribute(gatedAddAdaLnTokK<R, false, A16, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    return true;
-                  }();
-                  (void)carveD;
-                  pdlLaunch(gatedAddAdaLnTokK<R, false, A16, true>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, ADALN_DUAL8, ADALN_DUALSC);
-                }
+                static const bool carveD = [] {
+                  if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
+                    cudaFuncSetAttribute(gatedAddAdaLnTokK<R, false, A16, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                  return true;
+                }();
+                (void)carveD;
+                pdlLaunch(gatedAddAdaLnTokK<R, false, A16, true>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, ADALN_DUAL8, ADALN_DUALSC);
                 return;
               }
               auto kernel = preAct ? gatedAddAdaLnSamplesK<R, false, true, false, true, true, A16>
@@ -1999,23 +1977,25 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             const int gaaTok = gaaTokEnv >= 0 ? gaaTokEnv : (period > 448 ? 2 : 0);
             if ((gaaTok & 2) && preCond && preAct && !out2 && (!fp8TriHopper() || pdl8)) {
               static const int tokW8 = getenv("AF3_TOK_W8") ? atoi(getenv("AF3_TOK_W8")) : 1;
-              if (tokW8) {
-                static const bool carveW = [] {
-                  if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
-                    cudaFuncSetAttribute(gatedAddAdaLnTokW8K<R, false, A16>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                  return true;
-                }();
-                (void)carveW;
-                pdlLaunch(gatedAddAdaLnTokW8K<R, false, A16>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr, (float*)nullptr);
-              } else {
-                static const bool carve = [] {
-                  if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
-                    cudaFuncSetAttribute(gatedAddAdaLnTokK<R, false, A16>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                  return true;
-                }();
-                (void)carve;
-                pdlLaunch(gatedAddAdaLnTokK<R, false, A16>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr, (float*)nullptr);
+              if constexpr (A16) {
+                if (tokW8) {
+                  static const bool carveW = [] {
+                    if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
+                      cudaFuncSetAttribute(gatedAddAdaLnTokW8K<R, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                    return true;
+                  }();
+                  (void)carveW;
+                  pdlLaunch(gatedAddAdaLnTokW8K<R, false, true>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr, (float*)nullptr);
+                  return;
+                }
               }
+              static const bool carve = [] {
+                if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
+                  cudaFuncSetAttribute(gatedAddAdaLnTokK<R, false, A16>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                return true;
+              }();
+              (void)carve;
+              pdlLaunch(gatedAddAdaLnTokK<R, false, A16>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr, (float*)nullptr);
               return;
             }
             static const int gaaW32Env = getenv("AF3_GAA_W32") ? atoi(getenv("AF3_GAA_W32")) : -1;
@@ -4342,7 +4322,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         const size_t wantN = preGChunkEnv <= 0 ? maxSafeN : std::min(maxSafeN, (size_t)std::max(1, preGChunkEnv / n) * n);
         const size_t perN = std::max<size_t>(n, wantN);
         const size_t perR = std::max<size_t>(n, maxSafeR);
-        const bool wantF16Pre = (af3OwnPre == 1) && preGF16Active();
+        const bool wantF16Pre = preGF16Active();
         PreGWBound wnB{}, wrB{};
         if (wantF16Pre) {
           wnB = preGWeightBound(wn, bn, ldn, Cc);
