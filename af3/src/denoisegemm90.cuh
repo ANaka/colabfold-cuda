@@ -4521,6 +4521,18 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
       fprintf(stderr, "mixTile: M %d f16 %d e4m3 %d (V^T %d) on %d CTAs, c8 %.2f: peak %.2f, mean %.2f, idle %d, %s\n", M, F, E, tvt, grid, c8, pk,
               ((float)F + (float)E * c8) / (float)grid, idle, budget > 0.f ? "dp" : "greedy");
     }
+    static const int rotVt = getenv("AF3_QKVG8_ROTVT") ? atoi(getenv("AF3_QKVG8_ROTVT")) : 2;
+    if (rotVt > 0 && tvt > 0) {
+      for (auto& l : lst) {
+        if (rotVt == 2) {
+          std::stable_partition(l.begin(), l.end(), [](int32_t c) { return (c & 3) == 2; });
+        } else if (l.size() >= 3 && (l.back() & 3) == 2) {
+          int k = (int)l.size() - 2;
+          while (k >= 1 && (l[k] & 3) == 2) --k;
+          if (k >= 1) { int32_t tmp = l[k]; l.erase(l.begin() + k); l.push_back(tmp); }
+        }
+      }
+    }
     size_t mx = 0;
     for (auto& l : lst) mx = std::max(mx, l.size());
     tb.maxT = (int)mx + 1;

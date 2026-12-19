@@ -5660,8 +5660,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       fenceR(S); wgFence();
       mmaOLH8(acc.l, acc.o, S, (uint64_t)((v8 >> 4) & 0x3fffu) | v8DescHi);
       if constexpr (N >= 48) mmaOLH8(acc.l, acc.o, S + 4, (uint64_t)(((v8 + 32u) >> 4) & 0x3fffu) | v8DescHi);
-      if constexpr (V8T && (LAST == 16 || LAST == 48)) {
-        // (#370 ChatGPT / claude: fuse next QK into PV WGMMA group for LAST 16/48: 0 C7512, ARRIVE 56->41, LDSM gap 1->19.5)
+      if constexpr (V8T) {
+        // (#370 ChatGPT / claude: fuse next QK into PV WGMMA group across all V8T LAST widths; 0 C7512, ARRIVE 56->41)
         const uint64_t kd = KD32_HI | (uint64_t)(kd0Lo + (uint32_t)s * (STG >> 4));
         const uint64_t qd = qd0 + (uint64_t)(tqNext * (Q_TILE >> 4));
         if constexpr (N == 16) mmaS8Tail_SS(Snext, qd, kd);
@@ -5769,6 +5769,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           curS = nxtS; curPh = nxtPh;
         } else {
           wgWait0(); fenceR(carry); a2.fence();
+          // (ChatGPT #370: check sign bit of final packed e4m3 PV weight on a2; always 0, clears ptxas C7512 on LAST 32/64)
+          if constexpr (PV8 && V8T && (LAST == 32 || LAST == 64)) { ovfBad2 |= carry[LAST / 8 - 1] & 0x80000000u; }
           if (lane == 0) barArrive(empty + curS);
         }
       };
