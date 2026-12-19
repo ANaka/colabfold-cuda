@@ -6733,7 +6733,7 @@ __global__ void __launch_bounds__(Lay5s3qVT::THREADS, 1) tok90_5s3q_pv8tK(const 
   const uint32_t q0BaseD = (uint32_t)(((smBase + (uint32_t)(L::Q_OFF + wg * 2048)) >> 4) & 0x3fffu);
   const int ql = warp * 16 + g;
   const float* qb = p.qBias ? (p.qBias + h * D) : nullptr;
-  half* Ys = reinterpret_cast<half*>(smem + L::Q_OFF + wg * 6144 + warp * 1536);
+  half* Ys = reinterpret_cast<half*>(smem + L::Q_OFF + warp * L::QCHUNK + wg * 2048);
 
   barWait(qFull, 0);
   auto scaleQ32 = [&](int tq) __attribute__((always_inline)) {

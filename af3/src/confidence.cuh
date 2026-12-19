@@ -8,6 +8,12 @@
 #include <future>
 #include <thread>
 
+namespace gout90 {
+void tu_launchPaeFused90(const void* pair, const half* wKm, const float* gm, const float* bt, const float* mask,
+                         const float* centres, const float* perBin, const int* chainOf, const float* tables,
+                         float* paeOut, float* tmOut, float* tmChainOut, size_t pairs, int n, int nc, int sms, cudaStream_t stream);
+}
+
 // pair[i][j] += left[j] + right[i] + W_dgram[bin(|b_i - b_j|^2)] * mask
 // (Wdist: protenix2's second, unbinned distance term - a bias-free projection of the raw distance)
 // the distogram bin of each pair (-1: none) and its squared distance, once a pair rather than once a
@@ -966,7 +972,24 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       chunkLogits(xn, r0, cnt, "leftHalfDistanceLogits", "interHalfDistanceLogits");
       expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pde + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f);
     }
-    for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
+    static const int paeFusedEnv = getenv("AF3_CONF_PAE_FUSED") ? atoi(getenv("AF3_CONF_PAE_FUSED")) : 1;
+    static const int paeSm90Sms = [] {
+      int dev = 0, maj = 0, sms = 0;
+      CK(cudaGetDevice(&dev));
+      CK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
+      CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+      return (maj == 9) ? sms : 0;
+    }();
+    const bool usePaeFused = confOptOn && p16 && CONF_HALF && paeFusedEnv > 0 && paeSm90Sms > 0 &&
+                             lfmath::allowApprox() && C == 128 && NB == 64 && !tmOthers &&
+                             hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") &&
+                             !hasW(P + ".paeInterLogits");
+    if (usePaeFused) {
+      gout90::tu_launchPaeFused90(pair, ptc::kMajor(Wh(P + ".paeLogits"), 128, 64),
+                                  W(P + ".paeLogitsLnScale"), W(P + ".paeLogitsLnOffset"), pairMask,
+                                  dCentres, dPerBin, ct.chainOf, ct.tables,
+                                  pae, tmTerm, tmChain, pairs, n, ct.nc, paeSm90Sms, STREAM);
+    } else for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
       const float* xn = nullptr;
       if (confOptOn && p16 && hasW(P + ".paeLogitsLnScale")) {
