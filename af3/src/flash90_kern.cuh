@@ -77,6 +77,7 @@ struct Params {
   bool qPre = false;         // (f16 queries already prescaled by scale*LOG2E in producer)
   bool approx = false;       // (--approx: functional/algorithmic approximations, off by default)
   bool pv8t = false;         // (--approx PV8T: p.mg holds pre-transposed e4m3 V^T [rows][T*128][64] SW64)
+  bool pv8tPack = false;     // (--approx AF3_PV8>=6: p.mg holds packed 16 KiB [K8 SW32 | V8T SW64] per (rg4, t, h))
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
 };
 
@@ -116,6 +117,7 @@ template <int N> FL90_DEVI void fenceF(float (&a)[N]) {
 // shared-memory operand descriptors: K-major rows of 64 bytes as TMA's 64B swizzle lays them (8-row groups 512 B apart); the same
 // tile read N-major (the transposed B: its 8-key groups 512 B apart along K); and 128-byte rows under the 128B swizzle
 FL90_DEVI uint64_t desc64(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62); }
+FL90_DEVI uint64_t desc64_2048(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(2048 >> 4) << 32) | ((uint64_t)2 << 62); }
 // ...and of 32 bytes (a 16-wide head's), the 32B swizzle
 FL90_DEVI uint64_t desc32(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62); }
 FL90_DEVI uint64_t desc128(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62); }

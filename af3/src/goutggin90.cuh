@@ -67,6 +67,8 @@ struct ParamsGG {
   bool tt = false, v8t = false, v8tOnly = false;
   uint32_t v8sc = 0x3c003c00u;
   CUtensorMap mv8t;
+  uint8_t* kvPack = nullptr;
+  int kvT = 0;
 };
 
 struct ParamsGGE : ParamsGG {
@@ -142,7 +144,7 @@ TR90_DEVI void chainRS136H(uint32_t (&acc)[34], const uint32_t (&af)[8][4], uint
 }
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false>
+template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false, bool PACKED = false>
 __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   static_assert(!K136 || FOLD, "goutgGin90K K136 requires FOLD");
@@ -707,6 +709,48 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       }
       if (K8 && (blk == 1 || (Q8 && blk == 0))) {
         const float sc8 = blk ? 4.f : p.q8s;
+        if constexpr (PACKED) {
+          if (blk == 1) {
+            const uint32_t sw = (uint32_t)((rl >> 2) & 1);
+            if constexpr (HACC) {
+              const __half2 scH2 = __float2half2_rn(sc8);
+              const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
+#pragma unroll
+              for (int nb = 0; nb < 16; ++nb) {
+                uint32_t s0, s1; uint16_t e0, e1;
+                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s0) : "r"(acc[2 * nb]), "r"(sc2));
+                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s1) : "r"(acc[2 * nb + 1]), "r"(sc2));
+                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(s0));
+                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(s1));
+                const uint32_t hh = (uint32_t)(nb >> 2);
+                const uint32_t off = ((((uint32_t)((nb >> 1) & 1)) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
+                *reinterpret_cast<uint16_t*>(Ys + hh * 2048u + rl * 32u + off)       = e0;
+                *reinterpret_cast<uint16_t*>(Ys + hh * 2048u + (rl + 8) * 32u + off) = e1;
+              }
+            } else {
+#pragma unroll
+              for (int nb = 0; nb < 16; ++nb) {
+                const __nv_fp8x2_e4m3 e0(make_float2(sc8 * acc[4 * nb],     sc8 * acc[4 * nb + 1])),
+                                      e1(make_float2(sc8 * acc[4 * nb + 2], sc8 * acc[4 * nb + 3]));
+                const uint32_t hh = (uint32_t)(nb >> 2);
+                const uint32_t off = ((((uint32_t)((nb >> 1) & 1)) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
+                *reinterpret_cast<uint16_t*>(Ys + hh * 2048u + rl * 32u + off)       = *reinterpret_cast<const uint16_t*>(&e0);
+                *reinterpret_cast<uint16_t*>(Ys + hh * 2048u + (rl + 8) * 32u + off) = *reinterpret_cast<const uint16_t*>(&e1);
+              }
+            }
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            barSync(1 + cw);
+            if (issuer) {
+              const uint64_t gBase = (uint64_t)(p.kvPack + (((size_t)(ar >> 2) * (size_t)p.kvT + (size_t)(b0 >> 6)) * 4u) * 16384u + (uint32_t)(ar & 3) * 2048u);
+#pragma unroll
+              for (int hh = 0; hh < 4; ++hh)
+                asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], 2048;\n"
+                             :: "l"(gBase + (uint64_t)hh * 16384u), "r"(su(Ys) + (uint32_t)hh * 2048u) : "memory");
+              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            }
+            return;
+          }
+        }
         const uint32_t sw = (uint32_t)(rl & 7);
         if constexpr (HACC) {
           const __half2 scH2 = __float2half2_rn(sc8);
@@ -798,8 +842,17 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + cw);
         if (issuer) {
-          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                       :: "l"(&p.mv8t), "r"(Ysu), "r"(0), "r"(2 * b0), "r"(ar) : "memory");
+          if constexpr (PACKED) {
+            const int slot0 = ((ar >> 2) * p.kvT + (b0 >> 6)) * 4;
+            const int c0 = (ar & 3) * 128;
+#pragma unroll
+            for (int hh = 0; hh < 4; ++hh)
+              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                           :: "l"(&p.mv8t), "r"(Ysu + (uint32_t)hh * 2048u), "r"(c0), "r"(0), "r"(slot0 + hh) : "memory");
+          } else {
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(&p.mv8t), "r"(Ysu), "r"(0), "r"(2 * b0), "r"(ar) : "memory");
+          }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
         return;
@@ -834,6 +887,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         }
       } else {
         const float vs = blk == 2 ? p.vs : 1.f;
+        const bool pack16 = (PACKED && !K8 && blk != 0);
         const __half2 vsh = __float2half2_rn(vs);
         auto mulH2 = [&](uint32_t u) -> uint32_t {
           __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&u), vsh);
@@ -851,8 +905,9 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
             h2 = packH(vs * acc[4 * nb1], vs * acc[4 * nb1 + 1]); h3 = packH(vs * acc[4 * nb1 + 2], vs * acc[4 * nb1 + 3]);
           }
           const uint32_t row = 16 * wiw + (lane & 15);
-          const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
-          const uint32_t ptr = Ysu + (u >> 2) * 8192 + swz(row, col);
+          const uint32_t ptr = pack16
+              ? (Ysu + (uint32_t)(u >> 1) * 4096u + row * 64u + (((((uint32_t)(u & 1) << 1) + ((uint32_t)lane >> 4)) ^ ((row >> 1) & 3u)) << 4))
+              : (Ysu + (u >> 2) * 8192 + swz(row, (u & 3) * 32 + (lane >> 4) * 16));
           asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
                        :: "r"(ptr), "r"(h0), "r"(h1), "r"(h2), "r"(h3) : "memory");
         }
@@ -860,6 +915,18 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + cw);
       if (issuer) {
+        if constexpr (PACKED && !K8) {
+          if (blk != 0) {
+            const uint64_t gBase = (uint64_t)(p.kvPack + (((size_t)(ar >> 2) * (size_t)p.kvT + (size_t)(b0 >> 6)) * 4u) * 32768u
+                                              + (uint32_t)(ar & 3) * 8192u + (blk == 2 ? 4096u : 0u));
+#pragma unroll
+            for (int hh = 0; hh < 4; ++hh)
+              asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], 4096;\n"
+                           :: "l"(gBase + (uint64_t)hh * 32768u), "r"(su(Ys) + (uint32_t)hh * 4096u) : "memory");
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            return;
+          }
+        }
         if constexpr (EDGE) {
           if (isEdge) {
             const uint32_t rStr = (p.er == 2) ? 4096u : 2048u;
@@ -1007,7 +1074,7 @@ void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bo
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   const fl90::GateOut& go = fl90::GATE_OUT;
-  fl90::V8T_BUF = nullptr;
+  fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr;
   if (!on || tr || ob || go.qb || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
   static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
   static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
@@ -1015,13 +1082,14 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const bool q8 = k8 && q8on && FUSE_GIN.qs > 0.f;
   const int pv8 = fl90::pv8Level();
   const bool wantColV8t = (pv8 >= 4) && k8 && q8 && fl90::pv8tWillConsume(n, 4, 32);
+  const bool wantColKv16Pack = !k8 && fl90::kv16PackWillConsume(n, 4, 32);
   const int tail = n & 63;
   static const bool ggE32 = !(getenv("AF3_GG_E32") && !atoi(getenv("AF3_GG_E32")));
   const int er = tail <= 16 ? 4 : 2, ew = 64 / er;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int wavesPlain = (n * ((n + 63) / 64) + LayGG::RW * sms - 1) / (LayGG::RW * sms);
   const int wavesEdge  = (n * (n / 64) + (n + er - 1) / er + LayGG::RW * sms - 1) / (LayGG::RW * sms);
-  const bool useEdge = !wantColV8t && (tail >= 1 && (tail <= 16 || (ggE32 && tail <= 32)) && n >= 64 && wavesEdge < wavesPlain);
+  const bool useEdge = !wantColV8t && !wantColKv16Pack && (tail >= 1 && (tail <= 16 || (ggE32 && tail <= 32)) && n >= 64 && wavesEdge < wavesPlain);
   static const bool ggSm = !(getenv("AF3_GG_SMEM") && !atoi(getenv("AF3_GG_SMEM")));
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
   static const bool ggFoldEnv = !(getenv("AF3_GG_FOLD") && !atoi(getenv("AF3_GG_FOLD")));
@@ -1189,7 +1257,10 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   fillBase(p, tilesRow, n * tilesRow);
   if (wantColV8t) {
     const int T = (n + 63) / 64;
-    uint8_t* buf = fl90::v8tScratch((size_t)n * T * 8192u);
+    const bool pack = (pv8 >= 6);
+    const int rg4 = (n + 3) >> 2;
+    const size_t qBytes = ((size_t)n * n * 128u + 1023u) & ~1023u;
+    uint8_t* buf = pack ? (reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes) : fl90::v8tScratch((size_t)n * T * 8192u);
     if (buf) {
       p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
                         { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1197,18 +1268,40 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
                         { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
       p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { (uint64_t)gin90::NQ, (uint64_t)n, (uint64_t)n },
                         { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-      p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { (uint64_t)gin90::NQ * 2, (uint64_t)n, (uint64_t)n },
-                         { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-      p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf, { 64, (uint64_t)T * 128, (uint64_t)n },
-                          { 64, (uint64_t)T * 8192 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+      if (pack) {
+        p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 128, (uint64_t)n, (uint64_t)n },
+                           { 128, (uint64_t)n * 128 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf + 8192, { 512, 4, (uint64_t)rg4 * T * 4 },
+                            { 2048, 16384 }, { 128, 4, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+        p.kvPack = buf; p.kvT = T;
+      } else {
+        p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { (uint64_t)gin90::NQ * 2, (uint64_t)n, (uint64_t)n },
+                           { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf, { 64, (uint64_t)T * 128, (uint64_t)n },
+                            { 64, (uint64_t)T * 8192 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+      }
       const __half2 sc = __float2half2_rn(0.0625f / p.vs);
       p.v8sc = *reinterpret_cast<const uint32_t*>(&sc);
       p.swap = !p.swap;
       p.tt = true;
       p.v8t = true;
       p.v8tOnly = (pv8 >= 5);
-      fl90::V8T_BUF = buf; fl90::V8T_L = n; fl90::V8T_T = T;
+      fl90::V8T_BUF = buf; fl90::V8T_L = n; fl90::V8T_T = T; fl90::V8T_PACK = pack;
     }
+  } else if (wantColKv16Pack) {
+    const int T = (n + 63) / 64;
+    const size_t qBytes = ((size_t)n * n * 256u + 1023u) & ~1023u;
+    uint8_t* buf = reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes;
+    p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
+                      { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
+                      { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { 128, (uint64_t)n, (uint64_t)n },
+                      { 256, (uint64_t)n * 256 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.kvPack = buf; p.kvT = T;
+    p.swap = !p.swap;
+    p.tt = true;
+    fl90::KV16_BUF = buf; fl90::KV16_L = n; fl90::KV16_T = T;
   }
   const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
 #if defined(LF_AF3_MAIN_TU)
