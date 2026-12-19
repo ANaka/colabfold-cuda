@@ -61,6 +61,7 @@ struct ParamsGG {
   bool prePair = false;
   uint64_t xProp = 0, pOutProp = 0, qkvProp = 0;
   float pOutFrac = 0.f;
+  bool evenDeal = true;   // (AF3_GG_EVEN, default on: see the deal in goutgGin90K)
   int pf = 0;   // (AF3_GG_PF: the next tile's gathered x loaded as soon as this one's is in registers, and into registers before the
                 // q / k / v epilogues take its buffer - as toutGin90K's product)
   uint32_t* dynCtr = nullptr;
@@ -235,7 +236,10 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   uint8_t* sP  = sPAll + cw * L::HTILE;
   uint8_t* sXY = sXYAll + cw * L::HTILE;
   const uint32_t sPu = su(sP), sXYu = su(sXY);
-  const int stride = (int)gridDim.x * L::RW, first = (int)blockIdx.x * L::RW + cw;
+  // (fable, even deal - tin90K's: launches of at most two rounds start warpgroup cw of block b at tile b + cw * grid, every block the same
+  // item count; 16-bit form at 200: 17.4 -> 16.1 ms a fold. AF3_GG_EVEN=0 keeps the block-major deal, which longer launches always use)
+  const int stride = (int)gridDim.x * L::RW;
+  const int first = (p.evenDeal && p.tiles <= 2 * stride) ? (int)blockIdx.x + cw * (int)gridDim.x : (int)blockIdx.x * L::RW + cw;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
 
   auto tileCoordsById = [&](int t, int& ar, int& b0, bool& isEdge) {
@@ -1098,6 +1102,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.pOutFrac = goutPairOutFrac();
     static const int pf = getenv("AF3_GG_PF") ? atoi(getenv("AF3_GG_PF")) : 1;
     p.pf = pf;
+    static const bool ggEven = !getenv("AF3_GG_EVEN") || atoi(getenv("AF3_GG_EVEN"));
+    p.evenDeal = ggEven;
     fl90::BLK32K_BUF = nullptr;
     fl90::BLK32K_ONLY = false;
   };

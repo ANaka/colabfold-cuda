@@ -259,7 +259,13 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       }
     }
   }
-  const int stride = (int)gridDim.x * RR, first = (int)blockIdx.x * RR + wg;
+  // (fable, even deal) A launch of at most two rounds (tiles <= 2 x stride: the 200-token class) starts warpgroup wg of block b at tile
+  // b + wg * grid instead of b * RR + wg, so the tiles of the last round spread over all blocks: 650 tiles on 132 x 3 warpgroups run
+  // 5 or 4 items a block instead of 6 and 3, and the launch waits for a 5-item block (max active cycles 21.7K -> 20.6K, -0.3 / -0.5 ms
+  // a 200-token fold). Same tiles and arithmetic, only owners change; AF3_TIN_EROT=3 keeps the old deal. Longer launches keep the
+  // block-major deal: at 400 its early-free SMs are worth more to the launches behind (even deal +2 ms there)
+  const int stride = (int)gridDim.x * RR;
+  const int first = (p.tiles <= 2 * stride && p.edgeRot != 3) ? (int)blockIdx.x + wg * (int)gridDim.x : (int)blockIdx.x * RR + wg;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
   const bool issuer = wiw == 0 && lane == 0;
   const CUtensorMap *maEdge = &p.ma, *mbEdge = &p.mb;

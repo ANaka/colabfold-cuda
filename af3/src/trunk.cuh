@@ -3089,6 +3089,7 @@ __global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int he
 // stream's half, which take the shared slots; a plain "st.pl" once past 32 MB in an earlier, longer job keeps its slot -
 // SHARED_SLOT - so a later short fork would share it too. "st." still releases it - scheduleSingleTrack)
 inline LF_TLS bool ST_PL_PRIVATE = false;
+inline LF_TLS int ST_SLOT = 0;   // (AF3_ST_LAG: this block's logits parity - see singleTrackJoin)
 template <class T>
 float* singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
                  const std::string& B, const float* extraBias = nullptr, int shardLo = -1, int phase = 0, float* plGiven = nullptr) {
@@ -3205,7 +3206,7 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   }
   static LF_TLS size_t stPlStride = 0;
   const size_t plStride = (pairs + 3) & ~size_t(3);
-  float* pl = phase == 2 ? plGiven : ST_PL_PRIVATE ? scratchNamed<float>("st.pl.fork", plStride * heads)
+  float* pl = phase == 2 ? plGiven : ST_PL_PRIVATE ? scratchNamed<float>(ST_SLOT ? "st.pl.fork1" : "st.pl.fork", plStride * heads)
                                                   : scratch<float>("st.pl", plStride * heads);
   if (phase == 3) {                    // (LNH: the logits are the next block's tin90K's - only their buffer and stride here)
     stPlStride = plStride == pairs ? 0 : plStride;
@@ -3365,9 +3366,31 @@ inline bool lnhTinWanted(int C, const float* extraBias, const std::string& B) {
   static const bool on = hopperKernels() && !(getenv("AF3_LNH_TIN") && !atoi(getenv("AF3_LNH_TIN")));
   return on && C == 128 && !extraBias && PAIR16 && M.meta(B + ".singleAttention.heads") == 16 && !M.flag("trunk.dialect.parallelPairformer");
 }
+// (claude, AF3_ST_LAG=1: the track a block behind - two logits buffers by block parity, so block b's fork waits only for the track
+// of block b - 2, the last reader of the buffer its first tin90K writes, not for b - 1's: the main chain never reads the single
+// inside the trunk; the second stream keeps the tracks in order. q249: a delayed track cost +8 ms at 200 8a2 through this join)
+inline LF_TLS bool ST_PEND2[2] = { false, false };
+// (default on Hopper from 700 to 1,100 tokens: q252 + ChatGPT's six-card R2 / R4 / R10, bytes equal - 1000 16a2 -0.49 ms a pass,
+// 800 8a2 -0.15; 200 / 400 level (the track costs SM time there, not the join); 1200 / 1400 lost (+1..2 ms over 3 passes).
+// AF3_ST_LAG=0 / 1 forces it at every length; the second logits buffer exists only where it is on)
+inline bool stLag(int n) {
+  static const int env = getenv("AF3_ST_LAG") ? atoi(getenv("AF3_ST_LAG")) : -1;
+  return env >= 0 ? env != 0 : hopperKernels() && n >= 700 && n <= 1100;
+}
+inline cudaEvent_t stDoneEv(int s) {
+  static LF_TLS cudaEvent_t ev[2] = {};
+  if (!ev[s]) CK(cudaEventCreateWithFlags(&ev[s], cudaEventDisableTiming));
+  return ev[s];
+}
+inline void singleTrackJoinSlot(int s) {
+  if (ST_PEND2[s]) CK(cudaStreamWaitEvent(STREAM, stDoneEv(s), 0));
+  ST_PEND2[s] = false;
+}
 inline void singleTrackJoin() {
   if (ST_PENDING) CK(cudaStreamWaitEvent(STREAM, stEvent(1), 0));
   ST_PENDING = false;
+  singleTrackJoinSlot(0); singleTrackJoinSlot(1);
+  ST_SLOT = 0;
 }
 template <class T>
 void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
@@ -3399,6 +3422,10 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
     if (std::is_same_v<T, half> && lnhTinWanted(C, extraBias, B))   // (LNH: its folded weight, made here - a capture cannot)
       tin90::lnhPacked(Wh(B + ".singlePairLogitsProjection"), W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"));
     float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1);
+    if (stLag(n)) {     // (AF3_ST_LAG: the second parity's logits made here too - a capture cannot grow a buffer; ChatGPT 21:42)
+      const size_t plStride2 = ((size_t)n * n + 3) & ~size_t(3);
+      scratchNamed<float>("st.pl.fork1", plStride2 * (size_t)M.meta(B + ".singleAttention.heads"));
+    }
     SCRATCH_NS = "@side"; pt.side(true);
     singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
     SCRATCH_NS = nullptr; pt.side(false);
@@ -3407,18 +3434,22 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
   if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES && (stSmall || big)) {
     if (tin90::LNH.want) { fprintf(stderr, "LNH: a block's pair logits were armed and not taken\n"); lfExit(1); }
     tin90::stLateFlush();
-    singleTrackJoin();                       // (the block before's track still reads the logits this one writes)
+    const bool lag = stLag(n);
+    const int slot = ST_SLOT;
+    if (lag) singleTrackJoinSlot(slot);      // (AF3_ST_LAG: the track of block b - 2 read this parity's logits last)
+    else singleTrackJoin();                  // (the block before's track still reads the logits this one writes)
+    struct SlotFlip { bool on; ~SlotFlip() { if (on) ST_SLOT ^= 1; } } slotFlip{ lag };
     auto forkRest = [=](float* pl) {
       CK(cudaEventRecord(stEvent(0), STREAM));
       {
-        Side side(stEvent(0), stEvent(1));
+        Side side(stEvent(0), lag ? stDoneEv(slot) : stEvent(1));
         PrivateTrack pt;
         SCRATCH_NS = "@side"; pt.side(true);
         singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
         SCRATCH_NS = nullptr; pt.side(false);
         side.join(false);
       }
-      ST_PENDING = true;
+      if (lag) ST_PEND2[slot] = true; else ST_PENDING = true;
     };
     // (opus, LNH: the logits - LN(pair) W, 16 heads - are the next block's first tin90K's, off the rows it normalises anyway: it
     // reads this same pair. lnh90K, a serial ~9 us between every two blocks' pair updates at 261 tokens, and its read of the
@@ -3437,7 +3468,9 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
           if (k > 0) { tin90::ST_LATE_FN = [=]() { forkRest(pl); }; tin90::ST_LATE_K = k; } else forkRest(pl);
         };
         tin90::LNH.standalone = [=]() {
+          const int was = ST_SLOT; ST_SLOT = slot;     // (its logits into this block's parity)
           float* p = [&] { PrivateTrack pt; return singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1); }();
+          ST_SLOT = was;
           forkRest(p);
         };
         return;
