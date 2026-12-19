@@ -968,17 +968,28 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
         expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pde + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f);
       }
     }
+    static const int pae16Env = getenv("AF3_CONF_PAE16") ? atoi(getenv("AF3_CONF_PAE16")) : 1;
+    const bool usePae16 = confOptOn && p16 && CONF_HALF && pae16Env > 0 && lfmath::allowApprox() &&
+                          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                          hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") && !hasW(P + ".paeInterLogits");
     for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
-      const float* xn = nullptr;
-      if (confOptOn && p16 && hasW(P + ".paeLogitsLnScale")) {
-        layerNorm2<__nv_bfloat16, float>(reinterpret_cast<const __nv_bfloat16*>(pair) + r0 * C, ln, cnt, C,
-                                         P + ".paeLogitsLnScale", P + ".paeLogitsLnOffset");
-        xn = ln;
+      if (usePae16) {
+        half* lnH = reinterpret_cast<half*>(ln);
+        layerNorm2<__nv_bfloat16, half>(reinterpret_cast<const __nv_bfloat16*>(pair) + r0 * C, lnH, cnt, C,
+                                        P + ".paeLogitsLnScale", P + ".paeLogitsLnOffset");
+        linear<half, float>(lnH, logits, cnt, C, NB, P + ".paeLogits");
       } else {
-        xn = headNorm(ownRows(r0, cnt), ln, cnt, C, "paeLogitsLn");
+        const float* xn = nullptr;
+        if (confOptOn && p16 && hasW(P + ".paeLogitsLnScale")) {
+          layerNorm2<__nv_bfloat16, float>(reinterpret_cast<const __nv_bfloat16*>(pair) + r0 * C, ln, cnt, C,
+                                           P + ".paeLogitsLnScale", P + ".paeLogitsLnOffset");
+          xn = ln;
+        } else {
+          xn = headNorm(ownRows(r0, cnt), ln, cnt, C, "paeLogitsLn");
+        }
+        chunkLogits(xn, r0, cnt, "paeLogits", "paeInterLogits");
       }
-      chunkLogits(xn, r0, cnt, "paeLogits", "paeInterLogits");
       if (confOptOn && NB == 64) {
         expectationTmChain64K<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, r0, n,
           dCentres, tmTerm + r0, dPerBin, tmChain + r0, ct.chainOf, ct.nc, ct.tables);

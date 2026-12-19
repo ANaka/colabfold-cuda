@@ -21,22 +21,26 @@ struct FuseGin {
 };
 inline LF_TLS FuseGin FUSE_GIN;
 
-struct LayGG {
-  static constexpr int RW = 2, NTHR = RW * 128, HTILE = 16384;
-  static constexpr int WOUT_O = 0, WG_O = 32768, WQKV_O = 65536;
-  static constexpr int P_O = WQKV_O + 3 * 32768;             // 163,840: 2 * 16 KB
-  static constexpr int XY_O = P_O + RW * HTILE;              // 196,608: 2 * 16 KB (sX -> sY)
-  static constexpr int WB_O = XY_O + RW * HTILE;             // 229,376: 4 * 128 * 2 = 1,024 B
-  static constexpr int BAR_O = WB_O + 1024;                  // 230,400: wBar + pFull[2] + xFull[2] = 40 B
-  static constexpr int AF_O = BAR_O + 64;                    // 230,464: sGmG + sBtG + sGmQ = 3 * 512 = 1,536 B
-  static constexpr int SMEM = AF_O + 3 * 512;                // 232,000 <= 232,448
+template <int RW_ = 2>
+struct LayGG_ {
+  static constexpr int RW = RW_, NTHR = RW * 128, HTILE = 16384;
+  static constexpr int WOUT_O = 0;
+  static constexpr int WG_O   = (RW == 3) ? 16384 : 32768;
+  static constexpr int WQKV_O = (RW == 3) ? 32768 : 65536;
+  static constexpr int P_O = WQKV_O + 3 * 32768;             // RW=2: 163,840
+  static constexpr int XY_O = P_O + RW * HTILE;              // RW=2: 196,608
+  static constexpr int WB_O = XY_O + RW * HTILE;             // RW=2: 229,376
+  static constexpr int BAR_O = WB_O + 1024;                  // RW=2: 230,400: wBar + pFull[2] + xFull[2] = 40 B
+  static constexpr int AF_O = BAR_O + (RW == 3 ? 128 : 64);  // RW=2: 230,464: sGmG + sBtG + sGmQ = 3 * 512 = 1,536 B
+  static constexpr int SMEM = AF_O + 3 * 512;                // RW=2: 232,000 <= 232,448
   // #304 K136 (FOLD=true only, no sWb/sGm): Q=(0,16384), K=(32768,50176), B=(49152,66560), V=(67584,83968)
-  static constexpr int K136_P_O = WQKV_O + 100352;           // 165,888 (162 * 1024)
-  static constexpr int K136_XY_O = K136_P_O + RW * HTILE;    // 198,656 (194 * 1024)
-  static constexpr int K136_BAR_O = K136_XY_O + RW * HTILE;  // 231,424
-  static constexpr int K136_SMEM = K136_BAR_O + 64;          // 231,488 <= 232,448
-  static_assert(SMEM <= 232448 && K136_SMEM <= 232448, "goutgGin90K shared memory");
+  static constexpr int K136_P_O = WQKV_O + 100352;           // RW=2: 165,888; RW=3 (GO_E8): 133,120
+  static constexpr int K136_XY_O = K136_P_O + RW * HTILE;    // RW=2: 198,656; RW=3 (GO_E8): 182,272
+  static constexpr int K136_BAR_O = K136_XY_O + RW * HTILE;  // RW=2: 231,424; RW=3 (GO_E8): 231,424
+  static constexpr int K136_SMEM = K136_BAR_O + (RW == 3 ? 128 : 64); // RW=2: 231,488; RW=3: 231,552 <= 232,448
+  static_assert((RW == 3 || SMEM <= 232448) && K136_SMEM <= 232448, "goutgGin90K shared memory");
 };
+using LayGG = LayGG_<2>;
 
 struct ParamsGG {
   CUtensorMap mx;       // gathered f16 [pairs][C]: dims {C, pairs, 1}, box {64, 64, 1}, 128B swizzle
@@ -139,11 +143,12 @@ TR90_DEVI void chainRS136(float (&acc)[64], float (&ab)[4], const uint32_t (&af)
 }
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool GO_E8 = false, bool K136 = false>
-__global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
+template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool GO_E8 = false, bool K136 = false, int RW = 2>
+__global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
-  using L = LayGG;
+  using L = LayGG_<RW>;
+  static_assert(RW == 2 || (GO_E8 && K136 && FOLD), "3-WG goutgGin90K requires GO_E8 + K136 + FOLD");
   constexpr bool EDGE = std::is_same_v<PT, ParamsGGE>;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sWout = smem + L::WOUT_O;
@@ -159,7 +164,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
   uint64_t* wBar = bars;
   uint64_t* pFull = bars + 1;
   uint64_t* xFull = bars + 1 + L::RW;
-  int* sTile = reinterpret_cast<int*>(smem + (K136 ? L::K136_BAR_O : L::BAR_O) + 40);
+  int* sTile = reinterpret_cast<int*>(smem + (K136 ? L::K136_BAR_O : L::BAR_O) + (RW == 3 ? 64 : 40));
 
   const int tid = threadIdx.x, cw = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   const bool issuer = (wiw == 0 && lane == 0);
@@ -305,7 +310,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
   auto loadX = [&] {
     ldTile128(xr0, xr1, sXYu, wiw, lane);
   };
-  const bool pf = p.pf != 0;
+  const bool pf = (RW == 2) && (p.pf != 0);
   for (int k = 0; DYN ? (tCur < p.tiles) : (k < nIter); ++k) {
     int ar, b0; bool isEdge;
     if constexpr (DYN) tileCoordsById(tCur, ar, b0, isEdge);
@@ -648,14 +653,17 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     }
 #endif
 
-    // ---- Phase 2b: col Q, K, V WGMMAs (2 in flight), 3D TMA transposed scatter into col qkvgOut
-    float accB[64], ab[4];
+    // ---- Phase 2b: col Q, K, V WGMMAs, 3D TMA transposed scatter into col qkvgOut
+    float ab[4];
+    float accB[RW == 2 ? 64 : 1];
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     wgFence();
     chainRS128(accA, af, dwQ); wgCommit();
-    if constexpr (K136) { chainRS136(accB, ab, af, dwK); wgCommit(); }
-    else                { chainRS128(accB, af, dwK); wgCommit(); }
+    if constexpr (RW == 2) {
+      if constexpr (K136) { chainRS136(accB, ab, af, dwK); wgCommit(); }
+      else                { chainRS128(accB, af, dwK); wgCommit(); }
+    }
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
     if constexpr (!K136) {
       // Overlap bias shuffle + global scatter behind Q + K WGMMAs!
@@ -885,6 +893,34 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       }
     };
 
+    if constexpr (RW == 3) {
+      wgWait0();
+      epiStore(0, accA, false, true);
+
+      wgFence();
+      chainRS136(accA, ab, af, dwK); wgCommit();
+      wgWait0();
+      asm volatile("" : "+f"(ab[0]), "+f"(ab[1]), "+f"(ab[2]), "+f"(ab[3]) :: "memory");
+      const int rowA = (EDGE && isEdge) ? (ar + wiw) : ar;
+      const int bbA  = b0 + ((EDGE && isEdge) ? g : (int)rl);
+      const int bbB  = bbA + 8;
+      if (rowA < p.n) {
+        if (bbA < p.n) {
+          const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
+          p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * ab[0]);
+        }
+        if (bbB < p.n) {
+          const size_t ii = p.swap ? (size_t)bbB : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbB;
+          p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * ab[2]);
+        }
+      }
+      epiStore(1, accA, !(K8 && Q8), false);
+
+      wgFence();
+      chainRS128(accA, af, dwV); wgCommit();
+      wgWait0();
+      epiStore(2, accA, true, false);
+    } else {
     if (pf && (DYN ? (tNxt < p.tiles) : (k + 1 < nIter))) {                   // (the next tile's x into registers, its buffer then the epilogues')
       barWait(xFull + cw, (k + 1) & 1);
       loadX();
@@ -917,6 +953,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 
     wgWait0();
     epiStore(2, accA, true, false);
+    }
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
@@ -1259,11 +1296,17 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     }
   }
   const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
+  const unsigned grid3 = (unsigned)std::min((p.tiles + LayGG_<3>::RW - 1) / LayGG_<3>::RW, sms);
+  static const int gg3WgEnv = getenv("AF3_GG_3WG") ? atoi(getenv("AF3_GG_3WG")) : 1;
   static const bool ggK136Env = !(getenv("AF3_GG_K136") && !atoi(getenv("AF3_GG_K136")));
   const bool ggK136 = ggK136Env && ggFold && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
   if (k8 && q8) {
     if (ggFold) {
-      if (goE8 && ggK136) {
+      if (goE8 && ggK136 && (gg3WgEnv >= 2 || (gg3WgEnv == 1 && n >= 960))) {
+        static LF_TLS bool attr = false;
+        if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,S,F,E8,K136,3WG>"); attr = true; }
+        trunkPdlLaunch<4>((goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3>), dim3(grid3), dim3(LayGG_<3>::NTHR), (size_t)LayGG_<3>::K136_SMEM, p);
+      } else if (goE8 && ggK136) {
         static LF_TLS bool attr = false;
         if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true, true>), (size_t)LayGG::K136_SMEM, "gout90::goutgGin90K<1,1,S,F,E8,K136>"); attr = true; }
         trunkPdlLaunch<4>((goutgGin90K<true, true, ParamsGG, true, true, false, true, true>), dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::K136_SMEM, p);
