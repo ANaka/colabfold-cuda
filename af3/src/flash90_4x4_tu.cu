@@ -861,17 +861,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   const uint32_t bBase2 = smBase + ((uint32_t)brow * 128u + (((uint32_t)(4 + bkb) ^ ((uint32_t)brow & 7u)) << 4));
   const uint32_t bBase3 = smBase + ((uint32_t)brow * 128u + (((uint32_t)(6 + bkb) ^ ((uint32_t)brow & 7u)) << 4));
   const uint32_t q0Off = O_Q + (uint32_t)wg * 4096u;
-  const uint32_t q0Addr = __shfl_sync(~0u, smBase + q0Off, 0);
-  const uint32_t q1Addr = q0Addr + Q_TILE, q2Addr = q0Addr + 2u * Q_TILE, q3Addr = q0Addr + 3u * Q_TILE;
-  const uint32_t k0Stage = __shfl_sync(~0u, smBase + (uint32_t)(4 * BIAS_B + wg * KV_ROW), 0);
-  const uint32_t v0Stage = k0Stage + 4096u;
-  const uint32_t kd0Lo = (uint32_t)desc64(k0Stage);
-  const uint32_t startBaseS = __shfl_sync(~0u, (v0Stage >> 4) + ((su(smem + O_ONES) - v0Stage) << 12), 0);
   const uint32_t startStepS = ((uint32_t)STG >> 4) - ((uint32_t)STG << 12);
-  const uint64_t qd0_0 = desc64(q0Addr), qd0_1 = desc64(q0Addr + 32u);
-  const uint64_t qd1_0 = desc64(q1Addr), qd1_1 = desc64(q1Addr + 32u);
-  const uint64_t qd2_0 = desc64(q2Addr), qd2_1 = desc64(q2Addr + 32u);
-  const uint64_t qd3_0 = desc64(q3Addr), qd3_1 = desc64(q3Addr + 32u);
   uint32_t u = 0;
   int q0, row0, h; bool isTrip;
   for (int k = 0; itemAt(k, q0, row0, h, isTrip); ++k) {
@@ -916,6 +906,15 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
     }
     if (isTrip) {
+      const uint32_t q0Addr = __shfl_sync(~0u, smBase + q0Off, 0);
+      const uint32_t q1Addr = q0Addr + Q_TILE, q2Addr = q0Addr + 2u * Q_TILE;
+      const uint32_t k0Stage = __shfl_sync(~0u, smBase + (uint32_t)(4 * BIAS_B + wg * KV_ROW), 0);
+      const uint32_t v0Stage = k0Stage + 4096u;
+      const uint32_t kd0Lo = (uint32_t)desc64(k0Stage);
+      const uint32_t startBaseS = __shfl_sync(~0u, (v0Stage >> 4) + ((su(smem + O_ONES) - v0Stage) << 12), 0);
+      const uint64_t qd0_0 = desc64(q0Addr), qd0_1 = desc64(q0Addr + 32u);
+      const uint64_t qd1_0 = desc64(q1Addr), qd1_1 = desc64(q1Addr + 32u);
+      const uint64_t qd2_0 = desc64(q2Addr), qd2_1 = desc64(q2Addr + 32u);
       PVAcc4x4 a0{}, a1{}, a2{};
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
       __half2 peaks1 = __float2half2_rn(-65504.f), thresh1 = __float2half2_rn(-65504.f);
@@ -1034,6 +1033,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       writeOut4x4<APPROX>(p, row0, 2, h, qOff, warp, g, tig, a2, ovfMask, 16u);
       writeOut4x4<APPROX>(p, row0, 3, h, qOff, warp, g, tig, a3, ovfMask, 64u);
     } else {
+      const uint32_t q0Addr = __shfl_sync(~0u, smBase + q0Off, 0);
+      const uint32_t q1Addr = q0Addr + Q_TILE, q2Addr = q0Addr + 2u * Q_TILE, q3Addr = q0Addr + 3u * Q_TILE;
+      const uint32_t k0Stage = __shfl_sync(~0u, smBase + (uint32_t)(4 * BIAS_B + wg * KV_ROW), 0);
+      const uint32_t v0Stage = k0Stage + 4096u;
+      const uint32_t kd0Lo = (uint32_t)desc64(k0Stage);
+      const uint32_t startBaseS = __shfl_sync(~0u, (v0Stage >> 4) + ((su(smem + O_ONES) - v0Stage) << 12), 0);
+      const uint64_t qd0_0 = desc64(q0Addr), qd0_1 = desc64(q0Addr + 32u);
+      const uint64_t qd1_0 = desc64(q1Addr), qd1_1 = desc64(q1Addr + 32u);
+      const uint64_t qd2_0 = desc64(q2Addr), qd2_1 = desc64(q2Addr + 32u);
+      const uint64_t qd3_0 = desc64(q3Addr), qd3_1 = desc64(q3Addr + 32u);
       PVAcc4x4 a0{}, a1{}, a2{}, a3{};
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
       __half2 peaks1 = __float2half2_rn(-65504.f), thresh1 = __float2half2_rn(-65504.f);
@@ -1556,6 +1565,8 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   st.kvFirst = (fl16_3w >= 2 || (fl16_3w == 1 && useApprox)) ? 3 : fl16KvFirst;
   static const int fl16Qwg = getenv("AF3_FL16_QWG") ? atoi(getenv("AF3_FL16_QWG")) : -1;
+  static const int fl4x4Pdl = getenv("AF3_FL4X4_PDL") ? atoi(getenv("AF3_FL4X4_PDL")) : -1;
+  const bool pdlUse = usePdl && (fl4x4Pdl >= 0 ? (fl4x4Pdl != 0) : (p.n < 900));
   const bool useQwg = useApprox && (fl16Qwg >= 0 ? (fl16Qwg != 0) : (p.n >= 900));
   auto go = [&](auto rhTag, auto apTag, auto spTag) {
     constexpr bool AP = decltype(apTag)::value;
@@ -1564,14 +1575,14 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
         auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true>;
         static thread_local bool ready = false;
         setSmemOnce4(k, ready, SMEM);
-        launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, usePdl);
+        launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
         return;
       }
     }
     auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, AP, decltype(spTag)::value, false>;
     static thread_local bool ready = false;
     setSmemOnce4(k, ready, SMEM);
-    launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, usePdl);
+    launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
   };
   auto goSp = [&](auto rhTag, auto apTag) {
     if (st.on) go(rhTag, apTag, std::true_type{});
@@ -1609,6 +1620,8 @@ static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, 
   SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   static const int fl8_1f = getenv("AF3_FL8_1F") ? atoi(getenv("AF3_FL8_1F")) : 1;
   static const int fl8Qwg = getenv("AF3_FL8_QWG") ? atoi(getenv("AF3_FL8_QWG")) : -1;
+  static const int fl4x4Pdl = getenv("AF3_FL4X4_PDL") ? atoi(getenv("AF3_FL4X4_PDL")) : -1;
+  const bool pdlUse = usePdl && (fl4x4Pdl >= 0 ? (fl4x4Pdl != 0) : (p.n < 900));
   const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) : (p.n >= 900);
   auto go = [&](auto rhTag, auto apTag, auto spTag, auto v8tTag) {
     constexpr int V8T_M = decltype(v8tTag)::value;
@@ -1620,12 +1633,12 @@ static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, 
           auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F, true>;
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SM);
-          launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, usePdl);
+          launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
         } else {
           auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, false, true>;
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SM);
-          launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, usePdl);
+          launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
         }
         return;
       }
@@ -1634,12 +1647,12 @@ static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, 
       auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M, CAN_1F, false>;
       static thread_local bool ready = false;
       setSmemOnce4(k, ready, SM);
-      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, usePdl);
+      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
     } else {
       auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M, false, false>;
       static thread_local bool ready = false;
       setSmemOnce4(k, ready, SM);
-      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, usePdl);
+      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
     }
   };
   auto goSp = [&](auto rhTag, auto apTag, auto v8tTag) {
