@@ -3818,6 +3818,10 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
+    if constexpr (NW > 1) {
+#pragma unroll
+      for (int s = 0; s < ST; ++s) mbar_init(bars + ST + s, 4 * NW);
+    }
     fence_barrier_init();
     if (nch > 0) {
       mbar_expect(bars + 0, SB);
@@ -3882,12 +3886,23 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
          dB0 + (uint64_t)(cur * (BB >> 4)));
     if (nxtCh < nch) {
       wgmma_wait<1>();
-      __syncthreads();
-      if (tid == 0) {
+      if constexpr (NW > 1) {
         const int rs = oldCh % ST;
-        mbar_expect(bars + rs, SB);
-        loadB(rs, nxtCh);
-        loadA(rs, nxtCh);
+        if (lane == 0) mbar_arrive(bars + ST + rs);
+        if (tid == 0) {
+          mbar_wait(bars + ST + rs, (uint32_t)(oldCh / ST) & 1u);
+          mbar_expect(bars + rs, SB);
+          loadB(rs, nxtCh);
+          loadA(rs, nxtCh);
+        }
+      } else {
+        __syncthreads();
+        if (tid == 0) {
+          const int rs = oldCh % ST;
+          mbar_expect(bars + rs, SB);
+          loadB(rs, nxtCh);
+          loadA(rs, nxtCh);
+        }
       }
     }
   };
