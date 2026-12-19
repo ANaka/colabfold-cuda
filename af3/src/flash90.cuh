@@ -270,7 +270,10 @@ struct Params {
   int kv8pAtRg = 0;          // (global 4-row group offset at >> 2 for sliced attention)
   unsigned* pvOvf = nullptr; // (#356: canonical device address of LF_FL_PVOVF; fits in trailing 28B padding)
 };
-static_assert(sizeof(Params) == 1152, "fl90::Params size");
+static_assert(sizeof(CUtensorMap) == 128 &&
+              ((alignof(CUtensorMap) == 64 && sizeof(Params) == 1088) ||
+               (alignof(CUtensorMap) == 128 && sizeof(Params) == 1152)),
+              "fl90::Params size");
 
 inline void fillTailBal(Params& p, int sms, int w, int qtp, int nFull) {
   p.tailP = 0x7fffffff;
@@ -5568,6 +5571,98 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       else mmaS8_SS(S, qd, kd);
       wgCommit();
     };
+    auto loadBiasOnly = [&](int tq, int t, int s, uint32_t (&S)[16], auto widthTag, auto lastTag) __attribute__((always_inline)) {
+      constexpr int N = decltype(widthTag)::value;
+      constexpr bool IS_LAST = decltype(lastTag)::value;
+      const uint32_t bStg = (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
+      auto loadB = [&](int off, uint32_t addr) __attribute__((always_inline)) {
+        uint32_t r4[4];
+        if constexpr (BT) ldsm4xT(r4, addr); else ldsm4x(r4, addr);
+        S[off] = r4[0]; S[off + 1] = r4[1]; S[off + 2] = r4[2]; S[off + 3] = r4[3];
+      };
+      loadB(0, bBase0 + bStg);
+      if constexpr (N >= 32) loadB(4, bBase1 + bStg);
+      if constexpr (N >= 48) loadB(8, bBase2 + bStg);
+      if constexpr (N >= 64) loadB(12, bBase3 + bStg);
+      if constexpr (IS_LAST) {
+        const int baseJ = t * BK + 2 * tig;
+#pragma unroll
+        for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
+          const int j = baseJ + nb * 8;
+          if (j + 1 >= n) {
+            if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
+            else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+          }
+        }
+      }
+    };
+    auto issueQKOnly = [&](int tq, int s, uint32_t (&S)[16], auto widthTag) __attribute__((always_inline)) {
+      constexpr int N = decltype(widthTag)::value;
+      fenceR(S); wgFence();
+      const uint64_t kd = KD32_HI | (uint64_t)(kd0Lo + (uint32_t)s * (STG >> 4));
+      const uint64_t qd = qd0 + (uint64_t)(tq * (Q_TILE >> 4));
+      if constexpr (N == 16) mmaS8Tail_SS(S, qd, kd);
+      else if constexpr (N == 32) mmaS8Half_SS(S, qd, kd);
+      else if constexpr (N == 48) mmaS8_48_SS(S, qd, kd);
+      else mmaS8_SS(S, qd, kd);
+      wgCommit();
+    };
+    // C137: early-bias LDSM for 8a PV8 (hides 4x LDSM for next Q-tile behind pv8Code + prmt + mmaOLH8; bit-exact)
+    auto softmaxPV8PreB = [&](int tqNext, int t, int s, uint32_t (&S)[16], uint32_t (&Snext)[16], PVAcc<true>& acc,
+                              __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
+                              auto firstTag, auto widthTag, auto lastTag) __attribute__((always_inline)) {
+      constexpr bool IS_FIRST = decltype(firstTag)::value;
+      constexpr int N = decltype(widthTag)::value;
+      constexpr float thOff = 4.5f;
+      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
+#pragma unroll
+      for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+      if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
+        __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+        both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+        const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
+        __half2 cOld = kLow;
+        if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
+        const float2 nf = __half22float2(both);
+        if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
+        if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+        const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+        if constexpr (!IS_FIRST) {
+          uint32_t sc;
+          asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+              : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+          asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+          const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+          acc.scaleH(__low2half2(sch), __high2half2(sch));
+        }
+        threshold = __hadd2(cNew, kOff);
+        bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
+      }
+      loadBiasOnly(tqNext, t, s, Snext, widthTag, lastTag);
+      __syncwarp();
+      fenceR(Snext); fenceR(S);
+      const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
+      const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
+      const uint32_t v8 = V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF);
+      acc.fence();
+#pragma unroll
+      for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
+      {
+        uint32_t w[8];
+        w[0] = prmt6420(S[0], S[2]); w[1] = prmt6420(S[1], S[3]);
+        w[2] = N >= 32 ? prmt6420(S[4], S[6]) : 0u; w[3] = N >= 32 ? prmt6420(S[5], S[7]) : 0u;
+        w[4] = N >= 48 ? prmt6420(S[8], S[10]) : 0u; w[5] = N >= 48 ? prmt6420(S[9], S[11]) : 0u;
+        w[6] = N >= 64 ? prmt6420(S[12], S[14]) : 0u; w[7] = N >= 64 ? prmt6420(S[13], S[15]) : 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) S[i] = w[i];
+      }
+      fenceR(S); wgFence();
+      mmaOLH8(acc.l, acc.o, S, (uint64_t)((v8 >> 4) & 0x3fffu) | v8DescHi);
+      if constexpr (N >= 48) mmaOLH8(acc.l, acc.o, S + 4, (uint64_t)(((v8 + 32u) >> 4) & 0x3fffu) | v8DescHi);
+      wgCommit();
+      issueQKOnly(tqNext, s, Snext, widthTag);
+    };
     auto softmaxPV = [&](int s, uint32_t (&S)[16], PVAcc<true>& acc,
                          __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad, auto firstTag, auto widthTag) __attribute__((always_inline)) {
       constexpr bool IS_FIRST = decltype(firstTag)::value;
@@ -5635,11 +5730,17 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       convV(curS, u & 1u);
       wgWait0(); fenceR(carry);
       auto runStep3 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
-        softmaxPV(curS, carry, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW);
-        loadQK_Q(1, t, curS, curPh, next, curW, curLast);
-        wgWait0(); fenceR(carry); fenceR(next); a0.fence();
-        softmaxPV(curS, next, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW);
-        loadQK_Q(2, t, curS, curPh, carry, curW, curLast);
+        if constexpr (PV8 && !decltype(curLast)::value) {
+          softmaxPV8PreB(1, t, curS, carry, next, a0, thresh0, bFold0, ovfBad0, firstTag, curW, curLast);
+          wgWait0(); fenceR(carry); fenceR(next); a0.fence();
+          softmaxPV8PreB(2, t, curS, next, carry, a1, thresh1, bFold1, ovfBad1, firstTag, curW, curLast);
+        } else {
+          softmaxPV(curS, carry, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW);
+          loadQK_Q(1, t, curS, curPh, next, curW, curLast);
+          wgWait0(); fenceR(carry); fenceR(next); a0.fence();
+          softmaxPV(curS, next, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW);
+          loadQK_Q(2, t, curS, curPh, carry, curW, curLast);
+        }
         wgWait0(); fenceR(next); fenceR(carry); a1.fence();
         if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty); }
         softmaxPV(curS, carry, a2, peaks2, thresh2, bFold2, ovfBad2, firstTag, curW);
@@ -5681,14 +5782,22 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       wgWait0(); fenceR(carry);
       // (four query tiles: carry / next alternate, so the next step's first tile lands in carry with no copy)
       auto runStep4 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
-        softmaxPV(curS, carry, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW);
-        loadQK_Q(1, t, curS, curPh, next, curW, curLast);
-        wgWait0(); fenceR(carry); fenceR(next); a0.fence();
-        softmaxPV(curS, next, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW);
-        loadQK_Q(2, t, curS, curPh, carry, curW, curLast);
-        wgWait0(); fenceR(next); fenceR(carry); a1.fence();
-        softmaxPV(curS, carry, a2, peaks2, thresh2, bFold2, ovfBad2, firstTag, curW);
-        loadQK_Q(3, t, curS, curPh, next, curW, curLast);
+        if constexpr (PV8 && !decltype(curLast)::value) {
+          softmaxPV8PreB(1, t, curS, carry, next, a0, thresh0, bFold0, ovfBad0, firstTag, curW, curLast);
+          wgWait0(); fenceR(carry); fenceR(next); a0.fence();
+          softmaxPV8PreB(2, t, curS, next, carry, a1, thresh1, bFold1, ovfBad1, firstTag, curW, curLast);
+          wgWait0(); fenceR(next); fenceR(carry); a1.fence();
+          softmaxPV8PreB(3, t, curS, carry, next, a2, thresh2, bFold2, ovfBad2, firstTag, curW, curLast);
+        } else {
+          softmaxPV(curS, carry, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW);
+          loadQK_Q(1, t, curS, curPh, next, curW, curLast);
+          wgWait0(); fenceR(carry); fenceR(next); a0.fence();
+          softmaxPV(curS, next, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW);
+          loadQK_Q(2, t, curS, curPh, carry, curW, curLast);
+          wgWait0(); fenceR(next); fenceR(carry); a1.fence();
+          softmaxPV(curS, carry, a2, peaks2, thresh2, bFold2, ovfBad2, firstTag, curW);
+          loadQK_Q(3, t, curS, curPh, next, curW, curLast);
+        }
         wgWait0(); fenceR(carry); fenceR(next); a2.fence();
         if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty); }
         softmaxPV(curS, next, a3, peaks3, thresh3, bFold3, ovfBad3, firstTag, curW);

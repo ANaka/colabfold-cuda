@@ -6168,6 +6168,82 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   auto advCB = [&]() __attribute__((always_inline)) { if (++cbs == NB) { cbs = 0; cbph ^= 1u; } };
   auto advCK = [&]() __attribute__((always_inline)) { if (++cks == NKV) { cks = 0; ckph ^= 1u; } };
 
+  auto loadBiasQK = [&](int tq, int t, uint32_t kSD, auto& S, auto keysTag, auto lastTag) __attribute__((always_inline)) {
+    constexpr int keys = decltype(keysTag)::value, LAST_M = decltype(lastTag)::value;
+    const int bs = cbs; const uint32_t bph = cbph; advCB();
+    barWait(bFull + bs, bph);
+    const uint32_t bS = smBase + (uint32_t)bs * BIAS_B;
+#pragma unroll
+    for (int nb = 0; nb < keys / 8; nb += 2) {
+      uint32_t r4[4]; ldsm4x(r4, bS + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+      S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    __syncwarp();
+    if (lane == 0) barArrive(bEmpty + bs);
+    if constexpr (LAST_M == 1) {
+#pragma unroll
+      for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
+        const int jg = t * BK + nb * 8 + tig * 2;
+        if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
+        if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+      }
+    }
+    fenceR(S); wgFence();
+    const uint64_t dk0 = D128_HI | (uint64_t)(kd128_0 + kSD);
+    const uint64_t qa0 = (tq == 0) ? dq0_0 : dq1_0;
+    if constexpr (keys == 16)      { mmaSTail_SS(S, qa0, dk0); mmaSTail_SS(S, qa0 + 2ull, dk0 + 2ull); mmaSTail_SS(S, qa0 + 4ull, dk0 + 4ull); }
+    else if constexpr (keys == 32) { mmaSHalf_SS(S, qa0, dk0); mmaSHalf_SS(S, qa0 + 2ull, dk0 + 2ull); mmaSHalf_SS(S, qa0 + 4ull, dk0 + 4ull); }
+    else if constexpr (keys == 48) { mmaS48_SS(S, qa0, dk0);   mmaS48_SS(S, qa0 + 2ull, dk0 + 2ull);   mmaS48_SS(S, qa0 + 4ull, dk0 + 4ull); }
+    else                           { mmaS_SS(S, qa0, dk0);     mmaS_SS(S, qa0 + 2ull, dk0 + 2ull);     mmaS_SS(S, qa0 + 4ull, dk0 + 4ull); }
+    wgCommit();
+  };
+  auto doSoftPVPlain = [&](uint32_t vSD, auto& S, TokPvAcc<PV_HACC, ONES>& acc, __half2& peaks, __half2& threshold,
+                           float& l0, float& l1, auto keysTag, auto firstTag) __attribute__((always_inline)) {
+    constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
+    __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
+#pragma unroll
+    for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
+    __half2 both = tokMax2<APPROX>(__lows2half2(x0, x1), __highs2half2(x0, x1));
+    tokUpdatePeaks<PV_HACC, FIRST_M, APPROX>(both, peaks, threshold, acc, l0, l1);
+    const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
+    const uint32_t v128Lo = kd128_0 + vSD;
+    __half2 a[keys / 16], b[keys / 16];
+    acc.fence();
+#pragma unroll
+    for (int kk = 0; kk < keys / 16; ++kk) {
+      uint32_t* z = S + 4 * kk;
+      z[0] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[0]), p0h)));
+      z[1] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[1]), p1h)));
+      z[2] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[2]), p0h)));
+      z[3] = tokEx2h2<APPROX>(asU32(__hsub2(asH2(z[3]), p1h)));
+      a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
+      b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
+      asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
+      wgFence();
+      const uint64_t dv = D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128));
+      asm volatile("wgmma.mma_async.sync.aligned.m64n48k16.f16.f16.f16 "
+                   "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1, 1, 1, 1;\n"
+                   : "+r"(acc.o0[0]), "+r"(acc.o0[1]), "+r"(acc.o0[2]), "+r"(acc.o0[3]),
+                     "+r"(acc.o0[4]), "+r"(acc.o0[5]), "+r"(acc.o0[6]), "+r"(acc.o0[7]),
+                     "+r"(acc.o1[0]), "+r"(acc.o1[1]), "+r"(acc.o1[2]), "+r"(acc.o1[3])
+                   : "r"(z[0]), "r"(z[1]), "r"(z[2]), "r"(z[3]), "l"(dv));
+    }
+    wgCommit();
+    float p0, p1;
+    if constexpr (keys == 16) { const float2 fa = __half22float2(a[0]), fb = __half22float2(b[0]); p0 = fa.x + fa.y; p1 = fb.x + fb.y; }
+    else if constexpr (keys == 32) { const float2 fa = __half22float2(__hadd2(a[0], a[1])), fb = __half22float2(__hadd2(b[0], b[1])); p0 = fa.x + fa.y; p1 = fb.x + fb.y; }
+    else if constexpr (keys == 48) {
+      const float2 fa0 = __half22float2(__hadd2(a[0], a[1])), fa1 = __half22float2(a[2]);
+      const float2 fb0 = __half22float2(__hadd2(b[0], b[1])), fb1 = __half22float2(b[2]);
+      p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
+    } else {
+      const float2 fa0 = __half22float2(__hadd2(a[0], a[1])), fa1 = __half22float2(__hadd2(a[2], a[3]));
+      const float2 fb0 = __half22float2(__hadd2(b[0], b[1])), fb1 = __half22float2(__hadd2(b[2], b[3]));
+      p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
+    }
+    l0 += p0; l1 += p1;
+  };
   auto doQ = [&](int tq, int t, int qOff, uint32_t kSD, uint32_t vSD, int ksRel, int vsWait, uint32_t vphWait,
                  TokPvAcc<PV_HACC, ONES>& acc, __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
                  float& l0, float& l1, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
@@ -6308,13 +6384,31 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     wgWait0(); fenceR(S); acc.fence();
   };
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
+    constexpr int keys = decltype(keysTag)::value;
     const int kSlot = cks; const uint32_t kPh = ckph; advCK();
     const int vSlot = cks; const uint32_t vPh = ckph; advCK();
     const uint32_t kSD = (uint32_t)kSlot * KV_D, vSD = (uint32_t)vSlot * KV_D;
-    barWait(kvFull + kSlot, kPh);
-    doQ(0, t, qt0 * BQ, kSD, vSD, -1, vSlot, vPh, acc0, peaks0, thresh0, bFold0, ovfBad0, l0a, l1a, keysTag, firstTag, lastTag);
-    doQ(1, t, qt1 * BQ, kSD, vSD, kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, ovfBad1, l0b, l1b, keysTag, firstTag, lastTag);
-    if (lane == 0) barArrive(kvEmpty + vSlot);
+    if constexpr (!S192 && decltype(lastTag)::value == 0) {
+      uint32_t S0[keys / 4], S1[keys / 4];
+      barWait(kvFull + kSlot, kPh);
+      loadBiasQK(0, t, kSD, S0, keysTag, lastTag);
+      loadBiasQK(1, t, kSD, S1, keysTag, lastTag);
+      asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+      fenceR(S0);
+      barWait(kvFull + vSlot, vPh);
+      doSoftPVPlain(vSD, S0, acc0, peaks0, thresh0, l0a, l1a, keysTag, firstTag);
+      asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+      fenceR(S1);
+      if (lane == 0) barArrive(kvEmpty + kSlot);
+      doSoftPVPlain(vSD, S1, acc1, peaks1, thresh1, l0b, l1b, keysTag, firstTag);
+      wgWait0(); fenceR(S0); fenceR(S1); acc0.fence(); acc1.fence();
+      if (lane == 0) barArrive(kvEmpty + vSlot);
+    } else {
+      barWait(kvFull + kSlot, kPh);
+      doQ(0, t, qt0 * BQ, kSD, vSD, -1, vSlot, vPh, acc0, peaks0, thresh0, bFold0, ovfBad0, l0a, l1a, keysTag, firstTag, lastTag);
+      doQ(1, t, qt1 * BQ, kSD, vSD, kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, ovfBad1, l0b, l1b, keysTag, firstTag, lastTag);
+      if (lane == 0) barArrive(kvEmpty + vSlot);
+    }
   };
   doStep(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
 #pragma unroll 1
