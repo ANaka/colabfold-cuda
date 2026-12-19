@@ -533,13 +533,21 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
 #pragma unroll
     for (int i = 0; i < 8; ++i) S[i] = w[i];
   }
-  seedBiasHi8_4x4<N, CLAST, STG>(t, tq, curS, n, tig, bBase2, bBase3, B8, nextS);
-  fenceR(S);
-  if constexpr (NO_COMMIT) fenceR(nextS);
-  wgFence();
-  mmaOL_H8(acc.l, acc.o, S, PACK ? desc64_2048(v8) : desc64(v8));
-  if constexpr (N >= 48) mmaOL_H8(acc.l, acc.o, S + 4, PACK ? desc64_2048(v8 + 32u) : desc64(v8 + 32u));
-  if constexpr (!NO_COMMIT) wgCommit();
+  if constexpr (NO_COMMIT) {
+    seedBiasHi8_4x4<N, CLAST, STG>(t, tq, curS, n, tig, bBase2, bBase3, B8, nextS);
+    fenceR(S);
+    fenceR(nextS);
+    wgFence();
+    mmaOL_H8(acc.l, acc.o, S, PACK ? desc64_2048(v8) : desc64(v8));
+    if constexpr (N >= 48) mmaOL_H8(acc.l, acc.o, S + 4, PACK ? desc64_2048(v8 + 32u) : desc64(v8 + 32u));
+  } else {
+    fenceR(S);
+    wgFence();
+    mmaOL_H8(acc.l, acc.o, S, PACK ? desc64_2048(v8) : desc64(v8));
+    if constexpr (N >= 48) mmaOL_H8(acc.l, acc.o, S + 4, PACK ? desc64_2048(v8 + 32u) : desc64(v8 + 32u));
+    wgCommit();
+    seedBiasHi8_4x4<N, CLAST, STG>(t, tq, curS, n, tig, bBase2, bBase3, B8, nextS);
+  }
 }
 
 template <int N, int STG, bool NO_FENCE = false>
@@ -1542,7 +1550,7 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
   static const bool flSplit16 = !(getenv("AF3_FL_SPLIT16") && !atoi(getenv("AF3_FL_SPLIT16")));
   static const int fl16KvFirst = getenv("AF3_FL16_KVFIRST") ? atoi(getenv("AF3_FL16_KVFIRST")) : 1;
-  static const int fl16_3w = getenv("AF3_FL16_3W") ? atoi(getenv("AF3_FL16_3W")) : 1;
+  static const int fl16_3w = getenv("AF3_FL16_3W") ? atoi(getenv("AF3_FL16_3W")) : (sms >= 132 ? 1 : 0);
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   const int grid = std::min(p.items, sms);
   SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
@@ -1588,15 +1596,16 @@ static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, 
   static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
   static const int flBal = getenv("AF3_FL_BAL") ? atoi(getenv("AF3_FL_BAL")) : 2;
   static const bool flSplit16 = !(getenv("AF3_FL_SPLIT16") && !atoi(getenv("AF3_FL_SPLIT16")));
-  static const int flKvFirst = getenv("AF3_FL_KVFIRST") ? atoi(getenv("AF3_FL_KVFIRST")) : 1;
-  static const int fl8_3w = getenv("AF3_FL8_3W") ? atoi(getenv("AF3_FL8_3W")) : 1;
+  static const int flKvFirst = getenv("AF3_FL_KVFIRST") ? atoi(getenv("AF3_FL_KVFIRST")) : -1;
+  static const int fl8_3w = getenv("AF3_FL8_3W") ? atoi(getenv("AF3_FL8_3W")) : (sms >= 132 ? 1 : 0);
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   const bool useV8t = useApprox && p.pv8t;
   const bool useV8tPack = useV8t && p.pv8tPack;
   const int grid = std::min(p.items, sms);
   const bool balOn = (flBal == 1) || (flBal == 2 && !useApprox);
   BalSched bal = balOn ? computeBalSched(p.n, p.items, grid) : BalSched{};
-  bal.kvFirst = (fl8_3w >= 2 || (fl8_3w == 1 && useApprox)) ? 3 : flKvFirst;
+  const int kvFirstVal = flKvFirst >= 0 ? flKvFirst : (useV8tPack ? 0 : 1);
+  bal.kvFirst = (fl8_3w >= 2 || (fl8_3w == 1 && useApprox)) ? 3 : kvFirstVal;
   SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   static const int fl8_1f = getenv("AF3_FL8_1F") ? atoi(getenv("AF3_FL8_1F")) : 1;
   static const int fl8Qwg = getenv("AF3_FL8_QWG") ? atoi(getenv("AF3_FL8_QWG")) : -1;

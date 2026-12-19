@@ -2057,7 +2057,7 @@ template <int BM_QK, int ST_QK, int BM_VG, int ST_VG>
 __global__ void __launch_bounds__(384, 1)
 qkvHybridK(const __grid_constant__ QkvHybridP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  static_assert((BM_QK == 168 || BM_QK == 192) && (BM_VG == 192 || BM_VG == 224));
+  static_assert((BM_QK == 128 || BM_QK == 168 || BM_QK == 192) && (BM_VG == 192 || BM_VG == 224));
   extern __shared__ __align__(1024) uint8_t sm[];
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int bid = (int)blockIdx.x;
@@ -2124,9 +2124,10 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
     __syncthreads();
     const int mtx = lane >> 3;
     const uint32_t gran = (uint32_t)(2 * wiw + (mtx & 1));
-    uint8_t* sOutBase = sm + wg * (3 * 8192);
+    constexpr int NBLK_QK = (BM + 63) / 64;
+    uint8_t* sOutBase = sm + wg * (NBLK_QK * 8192);
 #pragma unroll
-    for (int rb = 0; rb < 3; ++rb) {
+    for (int rb = 0; rb < NBLK_QK; ++rb) {
       const int rOff = rb * 64, rLim = (BM - rOff) < 64 ? (BM - rOff) : 64, n16 = rLim >> 4;
       const uint32_t sO_u = smem_u32(sOutBase + rb * 8192);
 #pragma unroll
@@ -2151,7 +2152,8 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
     if (wiw == 0 && lane == 0) {
       tma_store_2d(&p.tmOut64, sOutBase, n0 + wg * 64, m0);
       tma_store_2d(&p.tmOut64, sOutBase + 8192, n0 + wg * 64, m0 + 64);
-      tma_store_2d(BM == 192 ? &p.tmOut64 : &p.tmOutTail, sOutBase + 16384, n0 + wg * 64, m0 + 128);
+      if constexpr (NBLK_QK > 2)
+        tma_store_2d(BM == 192 ? &p.tmOut64 : &p.tmOutTail, sOutBase + 16384, n0 + wg * 64, m0 + 128);
       asm volatile("cp.async.bulk.commit_group;\n cp.async.bulk.wait_group.read 0;\n" ::: "memory");
     }
     return;
@@ -2610,10 +2612,12 @@ inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* 
 DG90_IMPL void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
                             const float* xSc, const float* wSc, half* out, int M, int NQ) {
   static const int hybP = getenv("AF3_QKV_HYB_P") ? atoi(getenv("AF3_QKV_HYB_P")) : 1;
-  if (M <= 1344)      launchQkvHybridT<168, 5, 224, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
-  else if (hybP == 1) launchQkvHybridT<144, 4, 144, 4, 1>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
-  else if (hybP == 2) launchQkvHybridT<144, 4, 144, 4, 2>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
-  else                launchQkvHybridT<192, 4, 192, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
+  static const int hyb200 = getenv("AF3_QKV_HYB_200") ? atoi(getenv("AF3_QKV_HYB_200")) : 1;
+  if (M <= 1024 && hyb200) launchQkvHybridT<128, 5, 192, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
+  else if (M <= 1344)      launchQkvHybridT<168, 5, 224, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
+  else if (hybP == 1)      launchQkvHybridT<144, 4, 144, 4, 1>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
+  else if (hybP == 2)      launchQkvHybridT<144, 4, 144, 4, 2>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
+  else                     launchQkvHybridT<192, 4, 192, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ);
 }
 
 inline int fp8WsMode() {
