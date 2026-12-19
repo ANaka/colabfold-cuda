@@ -1787,8 +1787,9 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
 //   - the chunks are taken in the order 0, 2, 1, 3;
 //   - after chunk 2 the partial sum is set aside (32 registers + 16 KiB of slot 1's dead up weights), the accumulator
 //     restarts from zero for chunks 1 and 3, and the two partial sums are added at the end;
-//   - the residual row is not held across the products (those 32 registers hold the partial sum): it is written to act
-//     where the 64-row kernel's deferred-add path writes it, and read back for the gate / mask epilogue.
+//   - warpgroup D does not hold its residual rows across the products (those 32 registers hold the partial sum): it writes
+//     them to act where the 64-row kernel's deferred-add path writes them, and reads them back for the gate / mask
+//     epilogue. Warpgroup U keeps its rows in registers as before.
 template <bool G306B>
 __global__ void __launch_bounds__(256, 2) atomFfn90Ln2XK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
@@ -1959,7 +1960,7 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2XK(const __grid_constant__
           const float4 dv = u2f4(sAttU2[srow * 32 + (lane ^ (srow & 7))]);
           const float4 gv = COND16 ? u2f4h(selF(gPre16, rTag)) : selF(gPre, rTag);
           v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
-          reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v;   // (also without p.out: the row is read back for the epilogue)
+          if (p.out || wg) reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v;   // (warpgroup D also without p.out: it reads the row back for the epilogue)
         }
         aReg[r] = v;                  // (the one copy of the row: the centred row is re-derived from it, 32 registers less)
         red[r] = (v.x + v.y) + (v.z + v.w);
@@ -2102,6 +2103,10 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2XK(const __grid_constant__
       o[34 + 4 * i] = a4.z + o[34 + 4 * i]; o[35 + 4 * i] = a4.w + o[35 + 4 * i];
     }
 #pragma unroll
+    for (int r = 0; r < 8; ++r) {      // D's rows back from act (U kept its own in registers); unconditional, so that nothing of them is live above
+      aReg[r] = liveOf(r) ? reinterpret_cast<const float4*>(p.act + (size_t)rowOf(r) * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+#pragma unroll
     for (int c = 0; c < 16; ++c) {
       const int col = 8 * c + 2 * qE;
       *reinterpret_cast<float2*>(sO0 + rAE * OSTR + col) = make_float2(o[4 * c + 0], o[4 * c + 1]);
@@ -2110,10 +2115,6 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2XK(const __grid_constant__
   }
   __syncthreads();
     if (!p.out) {
-#pragma unroll
-      for (int r = 0; r < 8; ++r) {      // the rows back from act (this thread wrote them at the residual)
-        aReg[r] = liveOf(r) ? reinterpret_cast<const float4*>(p.act + (size_t)rowOf(r) * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
-      }
       float4 tg3[(S5 && !COND16) ? 3 : 1]; uint2 tg3_16[(S5 && COND16) ? 3 : 1]; float pm3[S5 ? 3 : 1];
       if constexpr (S5) {
 #pragma unroll
