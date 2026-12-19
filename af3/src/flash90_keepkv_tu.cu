@@ -331,21 +331,20 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccK(const __grid_constant__ Pa
           const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
           const uint32_t start = startBaseV + (uint32_t)t * startStepV;
           fenceR(o); fenceR(l);
-          auto doKk = [&](auto kkTag) __attribute__((always_inline)) {
-            constexpr int kk = decltype(kkTag)::value;
+#pragma unroll
+          for (int kk = 0; kk < N / 16; ++kk) {
             S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
             S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
             S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
             S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
             asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
-            wgFence();
+          }
+          wgFence();
+#pragma unroll
+          for (int kk = 0; kk < N / 16; ++kk) {
             const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
             mmaOL_HK(l, o, S + 4 * kk, vd);
-          };
-          doKk(std::integral_constant<int, 0>{});
-          if constexpr (N >= 32) doKk(std::integral_constant<int, 1>{});
-          if constexpr (N >= 48) doKk(std::integral_constant<int, 2>{});
-          if constexpr (N >= 64) doKk(std::integral_constant<int, 3>{});
+          }
           wgCommit();
           return;
         }
@@ -452,10 +451,10 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccK(const __grid_constant__ Pa
 #endif
 }
 
-// Wave-tail Q-round splitting variant of keepKVHaccK for non-approx (6-op exp2) compute-bound runs:
+// Wave-tail Q-round splitting variant of keepKVHaccK:
 // splits the leftover tail items across SMs (e.g. L=400: 800 = 7*114 + 2 -> 32 -> 29 Q-rounds)
 // while keeping DEPBAR=7 (0 C7511) on both 8b and 16b LAST=16. Bit-exact vs keepKVHaccK.
-template <bool E8, int LAST>
+template <bool E8, int LAST, bool APPROX = false>
 __global__ void __launch_bounds__(640, 1) keepKVHaccSplitK(const __grid_constant__ Params p, int splitTail) {
 #if LF_FL90
   constexpr int NQ = 2, NST = 4, D = 32;
@@ -471,23 +470,30 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccSplitK(const __grid_constant
   const int rowGroups = (p.rows + 1) >> 1;
   const int totalItems = rowGroups * heads;
   const int grid = (int)gridDim.x, bid = (int)blockIdx.x;
-  const int fullItems = (totalItems / grid) * grid;
-  const int remItems = totalItems - fullItems;
-  const bool doSplit1 = (splitTail != 0) && (remItems > 0) && (remItems * qRounds <= grid);
-  const bool doSplit2 = (splitTail != 0) && !doSplit1 && (remItems > 0) && (qRounds >= 2) && (remItems * 2 <= grid);
-  const int nFull = (doSplit1 || doSplit2) ? (fullItems / grid) : ((totalItems - bid + grid - 1) / grid);
-  const bool hasTail = doSplit1 ? (bid < remItems * qRounds) : (doSplit2 ? (bid < remItems * 2) : false);
-  const int nTasks = nFull + (hasTail ? 1 : 0);
+  int nFull, nTasks;
+  uint32_t tailPack = 0u;
+  {
+    const int fullItems = (totalItems / grid) * grid;
+    const int remItems = totalItems - fullItems;
+    const bool doSplit1 = (splitTail != 0) && (remItems > 0) && (remItems * qRounds <= grid);
+    const bool doSplit2 = (splitTail != 0) && !doSplit1 && (remItems > 0) && (qRounds >= 2) && (remItems * 2 <= grid);
+    nFull = (doSplit1 || doSplit2) ? (fullItems / grid) : ((totalItems - bid + grid - 1) / grid);
+    const bool hasTail = doSplit1 ? (bid < remItems * qRounds) : (doSplit2 ? (bid < remItems * 2) : false);
+    nTasks = nFull + (hasTail ? 1 : 0);
+    if (hasTail) {
+      int ti, tq0, tq1;
+      if (doSplit1) { ti = fullItems + bid / qRounds; tq0 = bid % qRounds; tq1 = tq0 + 1; }
+      else { ti = fullItems + (bid >> 1); const int half = qRounds >> 1; tq0 = (bid & 1) ? half : 0; tq1 = (bid & 1) ? qRounds : half; }
+      tailPack = (uint32_t)ti | ((uint32_t)tq0 << 16) | ((uint32_t)tq1 << 24);
+    }
+  }
   auto taskBounds = [&](int k, int& item, int& qr0, int& qr1) __attribute__((always_inline)) {
     if (k < nFull) {
       item = bid + k * grid; qr0 = 0; qr1 = qRounds;
-    } else if (doSplit1) {
-      item = fullItems + bid / qRounds;
-      qr0 = bid % qRounds; qr1 = qr0 + 1;
     } else {
-      item = fullItems + (bid >> 1);
-      const int half = qRounds >> 1;
-      qr0 = (bid & 1) ? half : 0; qr1 = (bid & 1) ? qRounds : half;
+      item = (int)(tailPack & 0xffffu);
+      qr0  = (int)((tailPack >> 16) & 0xffu);
+      qr1  = (int)((tailPack >> 24) & 0xffu);
     }
   };
 
@@ -635,6 +641,7 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccSplitK(const __grid_constant
 
       uint32_t o[8] = {}, l[2] = {};
       __half2 peaks = __float2half2_rn(-65504.f), threshold = __float2half2_rn(-65504.f);
+      uint32_t bFold = 0u, ovfBad = 0u;
 
       auto loadQK = [&](int t, int s, uint32_t ph, uint32_t (&S)[16], auto nTag, auto lastTag) __attribute__((always_inline)) {
         constexpr int N = decltype(nTag)::value;
@@ -680,7 +687,66 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccSplitK(const __grid_constant
         constexpr bool IS_FIRST = decltype(firstTag)::value;
         __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-        for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+        for (int nb = 1; nb < N / 8; ++nb) {
+          if constexpr (APPROX) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+          else                  { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+        }
+        if constexpr (APPROX) {
+          if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
+            __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+            both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+            both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+            if constexpr (!IS_FIRST) both = __hmax2_nan(both, peaks);
+            const float2 nf = __half22float2(both);
+            const bool emptyX = (nf.x == -INFINITY), emptyY = (nf.y == -INFINITY);
+            const bool badX = !emptyX && !(nf.x >= -1024.f && nf.x <= 1024.f);
+            const bool badY = !emptyY && !(nf.y >= -1024.f && nf.y <= 1024.f);
+            if (badX) ovfBad |= 0x00008000u;
+            if (badY) ovfBad |= 0x80000000u;
+            const uint32_t rawB = foldB192s(asU32(both));
+            const uint32_t newB = ((emptyX || badX) ? 0u : (rawB & 0xffffu))
+                                | ((emptyY || badY) ? 0u : (rawB & 0xffff0000u));
+            if constexpr (!IS_FIRST) {
+              const float2 of = __half22float2(peaks);
+              const float2 ob = __half22float2(asH2(bFold));
+              const float2 nb = __half22float2(asH2(newB));
+              const float scX = (of.x == -INFINITY || emptyX || badX) ? 0.f : exp2f((nb.x - ob.x) * 524288.f);
+              const float scY = (of.y == -INFINITY || emptyY || badY) ? 0.f : exp2f((nb.y - ob.y) * 524288.f);
+              const __half2 c0h = __float2half2_rn(scX), c1h = __float2half2_rn(scY);
+#pragma unroll
+              for (int et = 0; et < 4; ++et) {
+                o[2 * et]     = asU32(__hmul2(asH2(o[2 * et]), c0h));
+                o[2 * et + 1] = asU32(__hmul2(asH2(o[2 * et + 1]), c1h));
+              }
+              l[0] = asU32(__hmul2(asH2(l[0]), c0h));
+              l[1] = asU32(__hmul2(asH2(l[1]), c1h));
+            }
+            threshold = __halves2half2(emptyX ? __float2half_rn(-INFINITY) : __float2half_rd(nf.x + 7.0f),
+                                       emptyY ? __float2half_rn(-INFINITY) : __float2half_rd(nf.y + 7.0f));
+            peaks = both;
+            bFold = newB;
+          }
+          const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
+          const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
+          const uint32_t start = startBaseV + (uint32_t)t * startStepV;
+          fenceR(o); fenceR(l);
+#pragma unroll
+          for (int kk = 0; kk < N / 16; ++kk) {
+            S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
+            S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
+            S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
+            S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+            asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+          }
+          wgFence();
+#pragma unroll
+          for (int kk = 0; kk < N / 16; ++kk) {
+            const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
+            mmaOL_HK(l, o, S + 4 * kk, vd);
+          }
+          wgCommit();
+          return;
+        }
         const uint32_t over = __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold));
         if (IS_FIRST || __any_sync(~0u, over)) {
           __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
@@ -772,6 +838,9 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccSplitK(const __grid_constant
                                     + (size_t)i * p.outPosStride + h * 32 + tig * 8) = out4;
           const uint32_t ss = h2MaxNanAbs(h2MaxNanAbs(h2MaxNanAbs(r[0], r[1]), h2MaxNanAbs(r[2], r[3])), l[side]);
           bad |= expCarry2K(ss);
+          if constexpr (APPROX) {
+            if (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))) { bad |= 0x80008000u; }
+          }
         }
       }
       if ((bad & 0x80008000u) && p.pvOvf) { atomicExch(p.pvOvf, 1u); }
@@ -790,14 +859,22 @@ static void runKeepKVHaccCfg(const Params& p, int sms, cudaStream_t stream, bool
   const int rowGroups = (p.rows + 1) >> 1;
   const int totalItems = rowGroups * p.heads;
   static const int splitTail = getenv("AF3_KEEPKV_SPLIT") ? atoi(getenv("AF3_KEEPKV_SPLIT")) : 1;
+  static const int splitApprox = getenv("AF3_KEEPKV_SPLIT_AP") ? atoi(getenv("AF3_KEEPKV_SPLIT_AP")) : 1;
   static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
   if (p.approx && fl192s && p.outSc >= 16.f) {
-    auto k = keepKVHaccK<E8, LAST, true>;
-    static thread_local size_t maxSet = 0;
-    if (smem > maxSet) { bool ready = false; setSmemOnceKV(k, ready, smem); maxSet = smem; }
-    launchPdlKV(k, dim3((unsigned)std::min(totalItems, sms)), dim3(640), smem, stream, usePdl, p);
+    if (splitApprox) {
+      auto k = keepKVHaccSplitK<E8, LAST, true>;
+      static thread_local size_t maxSet = 0;
+      if (smem > maxSet) { bool ready = false; setSmemOnceKV(k, ready, smem); maxSet = smem; }
+      launchPdlKV(k, dim3((unsigned)std::min(totalItems, sms)), dim3(640), smem, stream, usePdl, p, splitTail);
+    } else {
+      auto k = keepKVHaccK<E8, LAST, true>;
+      static thread_local size_t maxSet = 0;
+      if (smem > maxSet) { bool ready = false; setSmemOnceKV(k, ready, smem); maxSet = smem; }
+      launchPdlKV(k, dim3((unsigned)std::min(totalItems, sms)), dim3(640), smem, stream, usePdl, p);
+    }
   } else {
-    auto k = keepKVHaccSplitK<E8, LAST>;
+    auto k = keepKVHaccSplitK<E8, LAST, false>;
     static thread_local size_t maxSet = 0;
     if (smem > maxSet) { bool ready = false; setSmemOnceKV(k, ready, smem); maxSet = smem; }
     launchPdlKV(k, dim3((unsigned)std::min(totalItems, sms)), dim3(640), smem, stream, usePdl, p, splitTail);
