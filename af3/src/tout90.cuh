@@ -848,7 +848,8 @@ __device__ __forceinline__ void chainRS8(float (&ab)[4], const uint32_t (&ax)[KS
 }
 #endif
 
-template <bool K8, bool Q8, int LM = 0, bool E8 = false>   // LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
+template <bool K8, bool Q8, int LM = 0, bool E8 = false, bool NE = false>   // LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
+// (NE, ASTRA via ChatGPT: no edge tiles in this launch (p.edgeTiles == 0) - every edge branch compiled out, same arithmetic)
 __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
   using namespace tr90;
@@ -921,7 +922,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
   auto issueP = [&](int k) {
     const int t = tileOf(k);
     barExpect(fullP + wg, 16384);
-    if (t >= p.bodyTiles) {
+    if (!NE && t >= p.bodyTiles) {
       const int i0 = (t - p.bodyTiles) * 4, j0 = p.bodyCols * 64;
 #pragma unroll
       for (int w = 0; w < 4; ++w) {
@@ -937,7 +938,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
   auto issueProd = [&](int k) {
     const int t = tileOf(k);
     barExpect(fullProd + wg, 16384);
-    if (t >= p.bodyTiles) {
+    if (!NE && t >= p.bodyTiles) {
       const int i0 = (t - p.bodyTiles) * 4, j0 = p.bodyCols * 64;
 #pragma unroll
       for (int w = 0; w < 4; ++w) load3(st + w * 4096, &p.mprodE, fullProd + wg, j0, i0 + w, 0);
@@ -982,7 +983,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
   uint32_t af8[4][4], fa8[4][4];
   for (int k = 0; k < nIter; ++k) {
     const int t = tileOf(k);
-    const bool isEdge = (t >= p.bodyTiles);
+    const bool isEdge = !NE && (t >= p.bodyTiles);
     const int i = isEdge ? ((t - p.bodyTiles) * 4) : (t / p.bodyCols);
     const int j0 = isEdge ? (p.bodyCols * 64) : ((t % p.bodyCols) * 64);
     // 1) Wait sP, run LN_in(sP) -> af, issue Wg WGMMA
@@ -1563,7 +1564,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     chainRS<1, WS>(accB, ax, wqlo, wqhi); wgCommit();
     if (pf && k + 1 < nIter) {                                                // (the next tile's product into registers, its buffer then the epilogues')
       barWait(fullProd + wg, (k + 1) & 1);
-      loadFa(tileOf(k + 1) >= p.bodyTiles);
+      loadFa(!NE && tileOf(k + 1) >= p.bodyTiles);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
       barSync(1 + wg);
@@ -1614,6 +1615,12 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
 #endif
 }
 
+template <bool K8, bool Q8, int LM, bool E8>
+inline void tgLaunchNE(unsigned grid, const ParamsTG& p) {   // (the no-edge form of toutGin90K, its own smem attribute once)
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE"); attr = true; }
+  trunkPdlLaunch<1>(toutGin90K<K8, Q8, LM, E8, true>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+}
 inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float* bc, const float* gi, const float* bi,
                         const half* Wout, const half* Wg, float* pair, int L, int Lp) {
   static const bool hopper = hopperKernels();
@@ -1753,6 +1760,25 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     p.edgeFirst = ef >= 0 ? (ef != 0) : (sms == 114 ? (L >= 257 && L <= 272) : true); }
   // (132 SMs, GH200 ABBA trunk ms: 261 8b -1.65, 261 16b -2.7, 257 -1.7, 522 -1.9, 387 -0.8 - no size lost; 114 SMs: neon's range)
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);
+  static const bool neEnv = !(getenv("AF3_TG_NE") && !atoi(getenv("AF3_TG_NE")));   // (AF3_TG_NE=0: the generic kernel always)
+  const bool ne = neEnv && p.edgeTiles == 0 && p.bodyTiles == p.tiles;
+  if (ne) {
+    if (FUSE_GIN.k8 && FUSE_GIN.q8) {
+      if (e8 && lm == 3) tgLaunchNE<true, true, 3, true>(grid, p);
+      else if (e8) tgLaunchNE<true, true, 2, true>(grid, p);
+      else if (lm == 3) tgLaunchNE<true, true, 3, false>(grid, p);
+      else if (lm == 2) tgLaunchNE<true, true, 2, false>(grid, p);
+      else if (lm == 1) tgLaunchNE<true, true, 1, false>(grid, p);
+      else tgLaunchNE<true, true, 0, false>(grid, p);
+    } else {
+      if (lm == 3) tgLaunchNE<false, false, 3, false>(grid, p);
+      else if (lm == 2) tgLaunchNE<false, false, 2, false>(grid, p);
+      else if (lm == 1) tgLaunchNE<false, false, 1, false>(grid, p);
+      else tgLaunchNE<false, false, 0, false>(grid, p);
+    }
+    FUSE_GIN.done = true;
+    return true;
+  }
   if (FUSE_GIN.k8 && FUSE_GIN.q8) {
     static LF_TLS bool attr8 = false;
     if (!attr8) { smemAttrNamed((toutGin90K<true, true, 0>), (size_t)LayTG::SMEM, "tout90::toutGin90K8");
