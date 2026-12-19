@@ -848,10 +848,15 @@ __device__ __forceinline__ void chainRS8(float (&ab)[4], const uint32_t (&ax)[KS
 }
 #endif
 
-template <bool K8, bool Q8, int LM = 0, bool E8 = false, bool NE = false>   // LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
+template <bool K8, bool Q8, int LM = 0, bool E8 = false, bool NE = false, int SP = 0>   // LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
 // (NE, ASTRA via ChatGPT: no edge tiles in this launch (p.edgeTiles == 0) - every edge branch compiled out, same arithmetic)
 __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
+  // (SP 1, ChatGPT #355: the packed 8a form - KV8P + V^T-only + K8T, no Blk32K, no QH, prefetch on, edge-first order - as constants)
+  constexpr bool SPK = SP == 1;
+  const bool sV8t = SPK ? true : p.v8t, sK8tOn = SPK ? true : p.k8tOn, sV8only = SPK ? true : p.v8only, sKv8p = SPK ? true : p.kv8p;
+  const bool sB32 = SPK ? false : p.blk32kOn, sB32o = SPK ? false : p.blk32kOnly, sEdgeFirst = SPK ? true : p.edgeFirst;
+  const float sQhs = SPK ? 0.f : p.qhs;
   using namespace tr90;
   constexpr int R = 2, WS = 3 * 16384;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -909,7 +914,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
   auto tileOf = [&](int k) {
     const int t = first + k * stride;
-    return p.edgeFirst ? (p.tiles - 1 - t) : t;
+    return sEdgeFirst ? (p.tiles - 1 - t) : t;
   };
   const bool issuer = wiw == 0 && lane == 0;
   const uint32_t st = su(smem) + wg * LayTG::STG;
@@ -978,7 +983,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       }
     }
   };
-  const bool pf = p.pf != 0;
+  const bool pf = (SPK || p.pf != 0);
   auto PK = [](float x, float y) -> uint32_t { if constexpr (E8) return e8x2t(x, y); else return packH(x, y); };
   uint32_t af8[4][4], fa8[4][4];
   for (int k = 0; k < nIter; ++k) {
@@ -1386,7 +1391,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       if (K8 && (blk == 1 || (Q8 && blk == 0))) {
         const float sc8 = blk ? 4.f : p.q8s;
         const uint32_t sw = (uint32_t)(rl & 7);
-        const bool k8t = blk == 1 && p.v8t && p.k8tOn && !isEdge, skipOld = k8t && p.v8only;
+        const bool k8t = blk == 1 && sV8t && sK8tOn && !isEdge, skipOld = k8t && sV8only;
         if (!skipOld) {
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
@@ -1427,7 +1432,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
           barSync(1 + wg);
           if (issuer) {
-            if (p.kv8p) {
+            if (sKv8p) {
               const int z = (i >> 2) * p.k8tT + (j0 / 64), r = i & 3;
               asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                            :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(32 * z + 4 * r), "r"(0) : "memory");
@@ -1441,10 +1446,10 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         return;
       }
       const float vs = blk == 2 ? p.vs : 1.f;   // (V only: an exact power of two, 1 = the bytes as before)
-      const bool qh = blk == 0 && p.qhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
-      auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * p.qhs, f.y * p.qhs); } return w; };
-      const bool b32k = !K8 && (blk == 1 || blk == 2) && p.blk32kOn && !isEdge;
-      const bool skipOld16 = (blk == 2 && p.v8only) || (b32k && p.blk32kOnly);
+      const bool qh = blk == 0 && sQhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
+      auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * sQhs, f.y * sQhs); } return w; };
+      const bool b32k = !K8 && (blk == 1 || blk == 2) && sB32 && !isEdge;
+      const bool skipOld16 = (blk == 2 && sV8only) || (b32k && sB32o);
       if (!skipOld16) {
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
@@ -1471,7 +1476,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
-      } else if (blk == 2 && p.v8t && !isEdge) {
+      } else if (blk == 2 && sV8t && !isEdge) {
         // v8only: still need Ys populated for the ldmatrix.trans V^T path below (no global f16 V TMA store)
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
@@ -1509,7 +1514,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       // the keys of each 16 in the k32 A order (0 1 8 9 2 3 10 11 ..), 64B swizzle, one TMA store at (0, 128 t, i). Warp wiw = head
       // wiw: ldmatrix.trans of its 32 channels x 64 positions from the f16 tile above, then (after the f16 store has read Ys) 16 words
       // a thread into Ys[0, 8192).
-      if (blk == 2 && p.v8t && !isEdge) {
+      if (blk == 2 && sV8t && !isEdge) {
         uint32_t vr[32];
         const uint32_t ysA = su(Ys);
 #pragma unroll
@@ -1546,7 +1551,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
         if (issuer) {
-          if (p.kv8p) {
+          if (sKv8p) {
             const int z = (i >> 2) * p.k8tT + (j0 / 64), r = i & 3;
             asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                          :: "l"(&p.mv8t), "r"(ysA), "r"(128 * r), "r"(8 * z + 4), "r"(0) : "memory");
@@ -1617,6 +1622,16 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
 
 template <bool K8, bool Q8, int LM, bool E8>
 inline void tgLaunchNE(unsigned grid, const ParamsTG& p) {   // (the no-edge form of toutGin90K, its own smem attribute once)
+  if constexpr (K8 && Q8 && LM == 3) {   // (#355: the packed 8a form with its flags as constants, AF3_TG_SP=0 off)
+    static const bool spEnv = !(getenv("AF3_TG_SP") && !atoi(getenv("AF3_TG_SP")));
+    if (spEnv && p.kv8p && p.v8t && p.k8tOn && p.v8only && !p.blk32kOn && !p.blk32kOnly && p.pf != 0 && p.edgeFirst && !(p.qhs > 0.f)) {
+      static LF_TLS bool attrS = false;
+      if (!attrS) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP"); attrS = true;
+                    if (getenv("AF3_TG_SP_SHOW")) fprintf(stderr, "toutGin90K SP form taken (E8=%d)\n", (int)E8); }
+      trunkPdlLaunch<1>(toutGin90K<K8, Q8, LM, E8, true, 1>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+      return;
+    }
+  }
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE"); attr = true; }
   trunkPdlLaunch<1>(toutGin90K<K8, Q8, LM, E8, true>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
