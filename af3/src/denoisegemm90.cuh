@@ -546,6 +546,25 @@ template <int SD> __device__ __forceinline__ void wgmma_fp8_n152(float (&d)[76],
       "+f"(d[72]),"+f"(d[73]),"+f"(d[74]),"+f"(d[75])
     : "l"(da), "l"(db), "n"(SD));
 }
+template <int SD> __device__ __forceinline__ void wgmma_fp8_n160(float (&d)[80], uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n160k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,"
+    "%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75,%76,%77,%78,%79}, %80, %81, %82, 1, 1;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),
+      "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),
+      "+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67]),"+f"(d[68]),"+f"(d[69]),"+f"(d[70]),"+f"(d[71]),
+      "+f"(d[72]),"+f"(d[73]),"+f"(d[74]),"+f"(d[75]),"+f"(d[76]),"+f"(d[77]),"+f"(d[78]),"+f"(d[79])
+    : "l"(da), "l"(db), "n"(SD));
+}
 template <int SD> __device__ __forceinline__ void wgmma_fp8_n104(float (&d)[52], uint64_t da, uint64_t db) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n104k32.f32.e4m3.e4m3 "
     "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
@@ -559,6 +578,21 @@ template <int SD> __device__ __forceinline__ void wgmma_fp8_n104(float (&d)[52],
       "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
       "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
       "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51])
+    : "l"(da), "l"(db), "n"(SD));
+}
+template <int SD> __device__ __forceinline__ void wgmma_fp8_n112(float (&d)[56], uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n112k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55}, %56, %57, %58, 1, 1;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55])
     : "l"(da), "l"(db), "n"(SD));
 }
 __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
@@ -598,6 +632,11 @@ __device__ __forceinline__ void stepFp8(float (&acc)[BN / 2], uint32_t a0, uint3
     wgmma_fp8_n104<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
     wgmma_fp8_n104<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
     wgmma_fp8_n104<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
+  } else if constexpr (BN == 112) {
+    wgmma_fp8_n112<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_fp8_n112<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n112<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n112<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 128) {
     wgmma_fp8_n128<SD>(acc, desc_sw128(a0), desc_sw128(b0));
     wgmma_fp8_n128<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
@@ -613,6 +652,11 @@ __device__ __forceinline__ void stepFp8(float (&acc)[BN / 2], uint32_t a0, uint3
     wgmma_fp8_n152<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
     wgmma_fp8_n152<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
     wgmma_fp8_n152<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
+  } else if constexpr (BN == 160) {
+    wgmma_fp8_n160<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_fp8_n160<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_fp8_n160<1>(acc, (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_fp8_n160<1>(acc, (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
   } else if constexpr (BN == 192) {
     wgmma_fp8_n192<SD>(acc, desc_sw128(a0), desc_sw128(b0));
     wgmma_fp8_n192<1>(acc, (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
@@ -2279,6 +2323,10 @@ inline bool fp8Exact114() {
 
 inline bool dgemmLongOn(int M);
 inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha);
+inline int fp8Exact1wMask() {
+  static const int m = getenv("AF3_FP8_EXACT1W") ? atoi(getenv("AF3_FP8_EXACT1W")) : 31;
+  return m;
+}
 
 // --- Stage 1: FP8 outProj (M x 768 @ 768 x 768^T -> f16[M, 768]) ---
 inline bool useFp8Out(int M, int K, int N) {
@@ -2290,10 +2338,13 @@ inline bool fp8Exact144() {
   return on;
 }
 DG90_IMPL void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
+  const int e1w = fp8Exact1wMask();
   if (M <= 128)       launchFp8Tile<1, 32, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 512)  launchFp8Tile<1, 64, 6, 2>(x8, w8, out, M, 768, 768, alpha);
-  else if (M <= 1024) launchFp8Tile<2, 64, 6, 1>(x8, w8, out, M, 768, 768, alpha);
-  else if (M <= 1368 && wsSmall && fp8Exact114()) {
+  else if (M <= 1024) {
+    if ((e1w & 1) && M > 768 && M <= 1008) launchFp8Ct<112, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
+    else                                   launchFp8Tile<2, 64, 6, 1>(x8, w8, out, M, 768, 768, alpha);
+  } else if (M <= 1368 && wsSmall && fp8Exact114()) {
     launchFp8NoPw<2, 72, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
   } else if (M <= 1536) {
     if (wsSmall && fp8WsMode() >= 2) launchFp8Ws<3, 56, 6>(x8, w8, out, M, 768, 768, alpha);
@@ -2303,7 +2354,8 @@ DG90_IMPL void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M,
   } else if (M > 2160 && M <= 2736 && fp8Exact144()) {
     launchFp8NoPw<2, 144, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
   } else {
-    launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 768, alpha);
+    if ((e1w & 2) && M <= 2016) launchFp8NoPw<2, 112, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
+    else                        launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 768, alpha);
   }
 }
 
@@ -2314,10 +2366,13 @@ inline bool useFp8Down(int M, int K, int N) {
 }
 DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   static const bool pdlCt8 = !(getenv("AF3_PDL8_CT") && !atoi(getenv("AF3_PDL8_CT")));
+  const int e1w = fp8Exact1wMask();
   if (M <= 512)       launchFp8Tile<1, 64, 12, 1>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 768)  launchFp8Ct<96, 9, false>(x8, w8, out, M, 768, 1536, alpha);
-  else if (M <= 1024) launchFp8Ct<128, 8, false>(x8, w8, out, M, 768, 1536, alpha);
-  else if (M <= 1368 && fp8Exact114()) {
+  else if (M <= 1024) {
+    if ((e1w & 1) && M <= 1008) launchFp8Ct<112, 9, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+    else                        launchFp8Ct<128, 8, false>(x8, w8, out, M, 768, 1536, alpha);
+  } else if (M <= 1368 && fp8Exact114()) {
     if (pdlCt8) launchFp8Ct<152, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
     else        launchFp8Ct<152, 6, false, 1536>(x8, w8, out, M, 768, 1536, alpha);
   } else if (M <= 1536) {
@@ -2328,7 +2383,8 @@ DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M
   } else if (M > 2160 && M <= 2736 && fp8Exact144()) {
     launchFp8NoPw<2, 144, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
   } else {
-    launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 1536, alpha);
+    if ((e1w & 2) && M <= 2016) launchFp8NoPw<2, 112, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+    else                        launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 1536, alpha);
   }
 }
 
@@ -3864,6 +3920,24 @@ inline void launchF16ZeroYTile(const half* x, const half* wKMajor, half* out, in
 
 inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  const int e1w = fp8Exact1wMask();
+  if (e1w && N == 768 && (K == 768 || K == 1536)) {
+    if ((e1w & 4) && M > 2736 && M <= 3040) {
+      if (K == 768) launchFp8NoPw<2, 160, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
+      else          launchFp8NoPw<2, 160, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+      return; // 6x19 = 114 CTAs exact (L=600 OUT/DOWN)
+    }
+    if ((e1w & 8) && M > 3648 && M <= 4032) {
+      if (K == 768) launchFp8NoPw<3, 144, 5, true, 768>(x8, w8, out, M, 768, 768, alpha);
+      else          launchFp8NoPw<3, 144, 5, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+      return; // 4x28 = 112 CTAs (L=800 OUT/DOWN)
+    }
+    if ((e1w & 16) && M > 5472 && M <= 6080) {
+      if (K == 768) launchFp8NoPw<4, 160, 4, true, 768>(x8, w8, out, M, 768, 768, alpha);
+      else          launchFp8NoPw<4, 160, 4, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+      return; // 3x38 = 114 CTAs exact (L=1200 OUT/DOWN)
+    }
+  }
   static const bool out1w8 = !(getenv("AF3_OUT1W8") && !atoi(getenv("AF3_OUT1W8")));
   if (out1w8 && N == 768 && (K == 768 || K == 1536)) {
     const int m128 = (M + 127) / 128, m192 = (M + 191) / 192;
