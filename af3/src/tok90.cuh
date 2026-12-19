@@ -6107,9 +6107,11 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       barExpect(g0Full, L::KV_TX);
       tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, g0Full, 3 * Wd + h * D, qt0 * BQ, 0);
       advK();
-      barWait(kvEmpty + ks, kph ^ 1u);
-      barExpect(g1Full, L::KV_TX);
-      tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, g1Full, 3 * Wd + h * D, qt1 * BQ, 0);
+      if (hasQ1) {
+        barWait(kvEmpty + ks, kph ^ 1u);
+        barExpect(g1Full, L::KV_TX);
+        tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, g1Full, 3 * Wd + h * D, qt1 * BQ, 0);
+      }
     }
     return;
   }
@@ -7457,8 +7459,13 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     return;
   }
   static const int tok5s2qEnv = getenv("AF3_TOK_5S2Q") ? atoi(getenv("AF3_TOK_5S2Q")) : 1;
-  if (tok5s2qEnv > 0 && rows == 5 && heads == 16 && QT == 16 && sms >= 128 && usePvHacc && (tokApMode == 2 || tokApMode == 0)) {
-    p.items = 128;
+  static const int tok5s2q800 = getenv("AF3_TOK_5S2Q_800") ? atoi(getenv("AF3_TOK_5S2Q_800")) : 2;
+  const bool use5s2q = tok5s2qEnv > 0 && rows == 5 && heads == 16 && sms >= 128 && usePvHacc &&
+                       (tokApMode == 2 || tokApMode == 0) &&
+                       (QT == 16 || (tok5s2q800 > 0 && QT == 13 && (tokApMode == 0 || tok5s2q800 >= 2)));
+  if (use5s2q) {
+    const int qPairs = (QT + 1) / 2;
+    p.items = heads * qPairs;
     p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
     p.mg   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
     auto launch5s2 = [&](auto e8Tag, auto apTag) {
@@ -7466,7 +7473,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         auto kernel = tok90_5s2qK<decltype(e8Tag)::value, decltype(lwTag)::value, true, decltype(apTag)::value>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s2q::BYTES)); ready = true; }
-        pdlLaunch(kernel, dim3(128u), dim3(Lay5s2q::THREADS), (size_t)Lay5s2q::BYTES, p);
+        pdlLaunch(kernel, dim3((unsigned)p.items), dim3(Lay5s2q::THREADS), (size_t)Lay5s2q::BYTES, p);
       };
       if (last <= 16)      go(std::integral_constant<int, 16>{});
       else if (last <= 32) go(std::integral_constant<int, 32>{});
