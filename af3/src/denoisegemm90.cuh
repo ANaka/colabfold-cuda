@@ -30,6 +30,7 @@ struct F16N256P {
   CUtensorMap tmX, tmW;
   half* out;
   int M, N, K, mTiles, liveM;
+  int ld;                // (f16Tile192_3WgWsPersistK<.., LD = true>: the output's row stride, where it is wider than N)
 };
 
 struct ZeroYP {
@@ -38,6 +39,18 @@ struct ZeroYP {
   int M, N, K;
   float alpha;
   int liveM;
+  float alphaBlk[4];     // (fp8ZeroYTileK<.., BLK = true>: the output scale of column block n0 / blkN - QKVG's four matrices each packed at its own power of two)
+  int blkN;
+  int ldOut;             // (BLK: the output's row stride)
+};
+
+// (fable, AF3_QKVG8=3) fp8VtTileK: the token attention's V made in the other orientation, e4m3, for an e4m3 P x V in tok90
+struct VtP {
+  CUtensorMap tmA, tmB;      // A = the V weight e4m3 [768 channels][K], natural order; B = x e4m3 [sample * ntok + token][K]
+  uint8_t* vt;               // out: [sample * heads + head][64-token tile][3072 B] (layout at the kernel)
+  int ntok, nT64, heads;     // tokens a sample, 64-token tiles a sample
+  int nTile;                 // BN-token tiles a sample (grid y = samples * nTile)
+  float alpha;               // accumulator -> stored value
 };
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -2887,7 +2900,7 @@ inline void launchF16Tile192x256_3Wg(const half* x, const half* wKMajorPerm32, h
 
 // Persistent warp-specialized 3-math-WG + 1-TMA-WG FP16 192x256 ZeroY GEMM (512 thr, setmaxnreg 32/160, ST=4 = 224.125 KiB).
 // Splits m64n256k16 into 2 x m64n128k16 so ptxas passes the 128-reg entry check and applies USETMAXREG 0x20/0xa0 with 0 spills!
-template <int ST, int KFIX = 0, bool PP = true, bool HACC = false>
+template <int ST, int KFIX = 0, bool PP = true, bool HACC = false, bool LD = false>
 __global__ void __launch_bounds__(512, 1)
 f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -2929,6 +2942,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
             tma_load_2d(sB + 128 * BK * 2, &p.tmW, full + 0, 0, n0 + 128);
           }
           PDL_WAIT();
+          if constexpr (LD) { asm volatile("fence.acq_rel.gpu;" ::: "memory"); }   // (the [v | gate] grid reads the LN's x8 with no wait of its own: release what this wait acquired, before the trigger)
           PDL_TRIGGER();
           if (nch > 0) {
             tma_load_2d(sA,               &p.tmX, full + 0, 0, m0);
@@ -3026,7 +3040,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
           for (int side = 0; side < 2; ++side) {
             const int row = side ? r1 : r0, o = side ? 1 : 0;
             if (row < p.M) {
-              half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+              half* dst = p.out + (size_t)row * (LD ? p.ld : p.N) + n0 + tig * 8;
               dgStoreAndCheck<8>(dst, accH, o, row, p.liveM);
             }
           }
@@ -3062,7 +3076,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
     for (int side = 0; side < 2; ++side) {
       const int row = side ? r1 : r0, o = side ? 2 : 0;
       if (row < p.M) {
-        half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+        half* dst = p.out + (size_t)row * (LD ? p.ld : p.N) + n0 + tig * 8;
 #pragma unroll
         for (int gg = 0; gg < 4; ++gg) {
           const int b = gg * 16;
@@ -3168,9 +3182,31 @@ inline void launchF16Tile192x256WsPersist(const half* x, const half* wKMajorPerm
   pdlLaunch(f16Tile192x256WsPersistK<ST, KFIX, true>, dim3((unsigned)std::min(total, sms)), dim3(512), smem, p);
 }
 
+// (fable, AF3_QKVG8=1) the same kernel writing N columns of rows `ld` wide
+template <int ST, int KFIX = 768>
+inline void launchF16Tile192x256WsPersistLd(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM, int ld) {
+  constexpr int BM = 192, BN = 256, BK = 64;
+  constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
+  const int sms = smCount();
+  F16N256P p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
+  p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M; p.ld = ld;
+  const int total = p.mTiles * (N / BN);
+  if (dgHaccOn(M, ld)) {
+    static LF_TLS bool aH = false;
+    if (!aH) { CK(cudaFuncSetAttribute(f16Tile192x256WsPersistK<ST, KFIX, true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); aH = true; }
+    pdlLaunch(f16Tile192x256WsPersistK<ST, KFIX, true, true, true>, dim3((unsigned)std::min(total, sms)), dim3(512), smem, p);
+    return;
+  }
+  static LF_TLS bool a1 = false;
+  if (!a1) { CK(cudaFuncSetAttribute(f16Tile192x256WsPersistK<ST, KFIX, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a1 = true; }
+  pdlLaunch(f16Tile192x256WsPersistK<ST, KFIX, true, false, true>, dim3((unsigned)std::min(total, sms)), dim3(512), smem, p);
+}
+
 // Persistent warp-specialized 3-math-WG + 1-TMA-WG FP16 192x192 ZeroY GEMM (512 thr, setmaxnreg 32/160, ST=4 = 192.125 KiB).
 // Targets L=600 (256 tiles = 2 rounds): eliminates 2nd-wave launch ramp and per-chunk __syncthreads with 3-way ring ping-pong.
-template <int ST, int KFIX = 768, bool HACC = false>
+template <int ST, int KFIX = 768, bool HACC = false, bool LD = false>
 __global__ void __launch_bounds__(512, 1)
 f16Tile192_3WgWsPersistK(const __grid_constant__ F16N256P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -3212,6 +3248,7 @@ f16Tile192_3WgWsPersistK(const __grid_constant__ F16N256P p) {
             tma_load_2d(sB + 96 * BK * 2, &p.tmW, full + 0, 0, n0 + 96);
           }
           PDL_WAIT();
+          if constexpr (LD) { asm volatile("fence.acq_rel.gpu;" ::: "memory"); }   // (the [v | gate] grid reads the LN's x8 with no wait of its own: release what this wait acquired, before the trigger)
           PDL_TRIGGER();
           if (nch > 0) {
             tma_load_2d(sA,               &p.tmX, full + 0, 0, m0);
@@ -3317,7 +3354,7 @@ f16Tile192_3WgWsPersistK(const __grid_constant__ F16N256P p) {
         for (int side = 0; side < 2; ++side) {
           const int row = side ? r1 : r0;
           if (row < p.M) {
-            half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+            half* dst = p.out + (size_t)row * (LD ? p.ld : p.N) + n0 + tig * 8;
             if constexpr (HACC) {
               dgStoreAndCheck<6>(dst, acc, side ? 1 : 0, row, p.liveM);
             } else {
@@ -3361,6 +3398,28 @@ inline void launchF16Tile192_3WgWsPersist(const half* x, const half* wKMajorPerm
   static LF_TLS bool a1 = false;
   if (!a1) { CK(cudaFuncSetAttribute(f16Tile192_3WgWsPersistK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a1 = true; }
   pdlLaunch(f16Tile192_3WgWsPersistK<ST, KFIX>, dim3((unsigned)std::min(total, sms)), dim3(512), smem, p);
+}
+
+// (fable, AF3_QKVG8=1) the same kernel writing N columns of rows `ld` wide: the token attention's [q | k] half, f16
+template <int ST, int KFIX = 768>
+inline void launchF16Tile192_3WgWsPersistLd(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM, int ld) {
+  constexpr int BM = 192, BN = 192, BK = 64;
+  constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
+  const int sms = smCount();
+  F16N256P p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 96);
+  p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M; p.ld = ld;
+  const int total = p.mTiles * (N / BN);
+  if (dgHaccOn(M, ld)) {
+    static LF_TLS bool aH = false;
+    if (!aH) { CK(cudaFuncSetAttribute(f16Tile192_3WgWsPersistK<ST, KFIX, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); aH = true; }
+    pdlLaunch(f16Tile192_3WgWsPersistK<ST, KFIX, true, true>, dim3((unsigned)std::min(total, sms)), dim3(512), smem, p);
+    return;
+  }
+  static LF_TLS bool a1 = false;
+  if (!a1) { CK(cudaFuncSetAttribute(f16Tile192_3WgWsPersistK<ST, KFIX, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a1 = true; }
+  pdlLaunch(f16Tile192_3WgWsPersistK<ST, KFIX, false, true>, dim3((unsigned)std::min(total, sms)), dim3(512), smem, p);
 }
 
 // Hybrid persistent 192x256 + 192x192 FP16 ZeroY GEMM (ChatGPT 17:19: at L=1000 M=5000, 9 wide rows = 108 tiles + 18 narrow rows = 288 tiles = exact 396 = 3x132!).
@@ -3717,7 +3776,11 @@ inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out
 
 // 1-wave FP8 X @ W^T (BM=64*NW, BN=96/192/256, BK=128) with PERM32 + ZeroY STG.128 + PRE_W=1 + PDL.
 // Replaces non-PDL cuBLASLt for outProj (K=768) and downProj (K=1536) at L=600..1400 (M > 2816, N = 768).
-template <int NW, int BN, int ST, int KFIX = 0>
+// (LATE: the kernel before this one does not make this one's input - that is complete when this grid is launched, its maker
+//  being the kernel two back, which the one before waited for before letting dependents start. So nothing waits at the start and
+//  this grid's blocks run beside that kernel's on whatever SMs it leaves free; each block waits for it at its END instead, so
+//  that the kernel after this one, which waits for this grid alone, still finds both finished)
+template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = false>
 __global__ void __launch_bounds__(128 * NW, 1)
 fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -3761,7 +3824,7 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
       loadB(0, 0);
     }
   }
-  PDL_WAIT();
+  if constexpr (!LATE) { PDL_WAIT(); }
   PDL_TRIGGER();
   if (tid == 0) {
     if (nch > 0) loadA(0, 0);
@@ -3839,14 +3902,14 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   }
   wgmma_wait<0>();
 
-  const float alpha = p.alpha;
+  const float alpha = BLK ? p.alphaBlk[n0 / p.blkN] : p.alpha;
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
 #pragma unroll
   for (int side = 0; side < 2; ++side) {
     const int row = side ? r1 : r0, o = side ? 2 : 0;
     if (row < p.M) {
-      half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+      half* dst = p.out + (size_t)row * (BLK ? p.ldOut : p.N) + n0 + tig * 8;
       if constexpr (BN == 256) {
 #pragma unroll
         for (int gg = 0; gg < 4; ++gg) {
@@ -3876,6 +3939,7 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
       }
     }
   }
+  if constexpr (LATE) { PDL_WAIT(); }
 #endif
 }
 
@@ -3892,6 +3956,591 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8Perm32, half*
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
   pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(128 * NW), smem, p);
+}
+
+// (fable, AF3_QKVG8) the same kernel with one output scale per `blkN` columns: the token attention's [q | k | v | gate] projection
+template <int NW, int BN, int ST, int KFIX = 0>
+inline void launchFp8ZeroYTileBlk(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, int N, int K, const float* alphaBlk, int blkN,
+                                  int ldOut = 0) {
+  constexpr int BM = 64 * NW, BK = 128;
+  constexpr int smem = ST * (BM + BN) * BK + 128;
+  static_assert(smem <= 232448, "fp8ZeroYTileK smem");
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  ZeroYP p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 2 ? 128 : 96);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
+  p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alphaBlk[0]; p.blkN = blkN; p.ldOut = ldOut > 0 ? ldOut : N;
+  for (int q = 0; q < N / blkN && q < 4; ++q) p.alphaBlk[q] = alphaBlk[q];
+  const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
+  pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX, true>, gr, dim3(128 * NW), smem, p);
+}
+
+template <int NW, int BN, int ST, int KFIX = 0>
+inline void launchFp8ZeroYTileBlkLate(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, int N, int K, const float* alphaBlk, int blkN,
+                                  int ldOut = 0) {
+  constexpr int BM = 64 * NW, BK = 128;
+  constexpr int smem = ST * (BM + BN) * BK + 128;
+  static_assert(smem <= 232448, "fp8ZeroYTileK smem");
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  ZeroYP p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 2 ? 128 : 96);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
+  p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alphaBlk[0]; p.blkN = blkN; p.ldOut = ldOut > 0 ? ldOut : N;
+  for (int q = 0; q < N / blkN && q < 4; ++q) p.alphaBlk[q] = alphaBlk[q];
+  const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
+  pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX, true, true>, gr, dim3(128 * NW), smem, p);
+}
+
+// (fable, AF3_QKVG8=3) V^T = Wv @ x^T in e4m3, for tok90's e4m3 P x V. A WGMMA's B operand has no transpose, so tok90 needs V
+// with a head's 48 channels as rows and the key tokens along K; the same GEMM as V = x @ Wv^T with the operands' roles exchanged
+// gives exactly that: M = channels (192 a CTA = four heads; a warp's 16 rows stay inside one head because 16 | 48), N = BN tokens
+// of one sample. The accumulator fragment of a lane - rows g and g + 8, tokens j, j + 1 of every 8 - is stored as it lies:
+// per (sample, head, 64-token tile) 3,072 B,
+//   byte(d, t) = (d >> 3) * 512 + ((t >> 4) & 3) * 128 + (d & 7) * 16 + ((t & 6) << 1) + ((t & 8) >> 2) + (t & 1)
+// (ChatGPT's layout, 2026-12-18), which is one 4-byte store a lane for a (row, 16 tokens) and 128 contiguous bytes a warp, and
+// in tok90 a K-major unswizzled B tile of 128 B x 24 rows with no shuffle. Tokens past a sample's last are stored as zero (their
+// x rows are the next sample's); 64-token tiles past the sample's last are not stored.
+// LATE as fp8ZeroYTileK's: x8 is complete when this grid can start; each block waits at its end.
+template <int BN, int ST, bool LATE = false>
+__global__ void __launch_bounds__(384, 1)
+fp8VtTileK(const __grid_constant__ VtP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  static_assert(BN == 192 || BN == 256, "fp8VtTileK BN");
+  constexpr int BM = 192, BK = 128, AB = BM * BK, BB = BN * BK, SB = AB + BB, NCH = 6;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int m0 = (int)blockIdx.x * BM;
+  const int smp = (int)blockIdx.y / p.nTile, t0 = ((int)blockIdx.y - smp * p.nTile) * BN;
+  const int n0 = smp * p.ntok + t0;
+
+  auto loadB = [&](int s, int ch) {
+    if constexpr (BN == 192) {
+      tma_load_2d(sB + s * BB,           &p.tmB, bars + s, ch * BK, n0);
+      tma_load_2d(sB + s * BB + 96 * BK, &p.tmB, bars + s, ch * BK, n0 + 96);
+    } else {
+      tma_load_2d(sB + s * BB,            &p.tmB, bars + s, ch * BK, n0);
+      tma_load_2d(sB + s * BB + 128 * BK, &p.tmB, bars + s, ch * BK, n0 + 128);
+    }
+  };
+  auto loadA = [&](int s, int ch) {
+    tma_load_2d(sA + s * AB,           &p.tmA, bars + s, ch * BK, m0);
+    tma_load_2d(sA + s * AB + 96 * BK, &p.tmA, bars + s, ch * BK, m0 + 96);
+  };
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
+    fence_barrier_init();
+    mbar_expect(bars + 0, SB);
+    loadA(0, 0);                                    // (the weight: there before any wait)
+  }
+  if constexpr (!LATE) { PDL_WAIT(); }
+  PDL_TRIGGER();
+  if (tid == 0) {
+    loadB(0, 0);
+#pragma unroll
+    for (int s = 1; s < ST; ++s) {
+      mbar_expect(bars + s, SB);
+      loadA(s, s);
+      loadB(s, s);
+    }
+  }
+  __syncthreads();
+
+  const uint64_t dA0 = desc_sw128(smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK));
+  const uint64_t dB0 = desc_sw128(smem_u32(sB));
+  constexpr int ACCN = (BN == 256) ? 64 : (BN / 2);
+  float acc[ACCN];
+  float acc1[(BN == 256) ? 64 : 1];
+
+  auto mma4 = [&](auto sdTag, uint64_t dA, uint64_t dB) {
+    constexpr int SD = decltype(sdTag)::value;
+    wgmma_fence();
+    if constexpr (BN == 192) {
+      wgmma_fp8_n192<SD>(acc, dA,        dB);
+      wgmma_fp8_n192<1> (acc, dA + 2ull, dB + 2ull);
+      wgmma_fp8_n192<1> (acc, dA + 4ull, dB + 4ull);
+      wgmma_fp8_n192<1> (acc, dA + 6ull, dB + 6ull);
+    } else {
+      const uint64_t dB1 = dB + (uint64_t)((128u * BK) >> 4);
+      wgmma_fp8_n128<SD>(acc,  dA,        dB);
+      wgmma_fp8_n128<SD>(acc1, dA,        dB1);
+      wgmma_fp8_n128<1> (acc,  dA + 2ull, dB  + 2ull);
+      wgmma_fp8_n128<1> (acc1, dA + 2ull, dB1 + 2ull);
+      wgmma_fp8_n128<1> (acc,  dA + 4ull, dB  + 4ull);
+      wgmma_fp8_n128<1> (acc1, dA + 4ull, dB1 + 4ull);
+      wgmma_fp8_n128<1> (acc,  dA + 6ull, dB  + 6ull);
+      wgmma_fp8_n128<1> (acc1, dA + 6ull, dB1 + 6ull);
+    }
+    wgmma_commit();
+  };
+
+  mbar_wait(bars + 0, 0);
+  mma4(std::integral_constant<int, 0>{}, dA0, dB0);
+  auto stepCh = [&](int ch) {
+    const int cur = ch % ST, oldCh = ch - 1, nxtCh = oldCh + ST;
+    mbar_wait(bars + cur, (ch / ST) & 1);
+    mma4(std::integral_constant<int, 1>{},
+         dA0 + (uint64_t)(cur * (AB >> 4)),
+         dB0 + (uint64_t)(cur * (BB >> 4)));
+    if (nxtCh < NCH) {
+      wgmma_wait<1>();
+      __syncthreads();
+      if (tid == 0) {
+        const int rs = oldCh % ST;
+        mbar_expect(bars + rs, SB);
+        loadA(rs, nxtCh);
+        loadB(rs, nxtCh);
+      }
+    }
+  };
+#pragma unroll
+  for (int ch = 1; ch < NCH; ++ch) stepCh(ch);
+  wgmma_wait<0>();
+
+  const int tig = lane & 3;
+  const int chn = m0 + wg * 64 + wiw * 16;                     // the warp's first channel: 16 | chn
+  const int head = chn / 48, d8 = (chn - head * 48) >> 3;      // rows g: d >> 3 = d8; rows g + 8: d8 + 1
+  uint8_t* hb = p.vt + (size_t)(smp * p.heads + head) * p.nT64 * 3072 + (size_t)lane * 4;
+  const float al = p.alpha;
+  auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * al, b * al)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+#pragma unroll
+  for (int G = 0; G < BN / 16; ++G) {
+    const int tg = t0 + G * 16;                                // the group's first token inside the sample
+    if (tg < p.nT64 * 64) {
+      const float* a = (BN == 256 && G >= 8) ? acc1 + (G - 8) * 8 : acc + G * 8;     // [0..3]: tokens tg + 2 tig, +1, rows g | g + 8; [4..7]: tokens + 8
+      uint32_t w0 = q2(a[0], a[1]) | (q2(a[4], a[5]) << 16);
+      uint32_t w1 = q2(a[2], a[3]) | (q2(a[6], a[7]) << 16);
+      const int ta = tg + 2 * tig;
+      if (ta + 9 >= p.ntok) {                                  // the sample's ragged end
+        const uint32_t mk = (ta < p.ntok ? 0xffu : 0u) | (ta + 1 < p.ntok ? 0xff00u : 0u) | (ta + 8 < p.ntok ? 0xff0000u : 0u);
+        w0 &= mk; w1 &= mk;
+      }
+      uint8_t* dst = hb + (size_t)(tg >> 6) * 3072 + ((tg >> 4) & 3) * 128;
+      *reinterpret_cast<uint32_t*>(dst + d8 * 512) = w0;
+      *reinterpret_cast<uint32_t*>(dst + (d8 + 1) * 512) = w1;
+    }
+  }
+  if constexpr (LATE) { PDL_WAIT(); }
+#endif
+}
+
+template <int BN, int ST, bool LATE>
+inline void launchFp8VtTile(const uint8_t* wv8, const uint8_t* x8, uint8_t* vt, int ntok, int samples, int heads, int K, float alpha) {
+  constexpr int BM = 192, BK = 128;
+  constexpr int smem = ST * (BM + BN) * BK + 128;
+  static_assert(smem <= 232448, "fp8VtTileK smem");
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(fp8VtTileK<BN, ST, LATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  VtP p{};
+  makeMap2D(&p.tmA, CU_TENSOR_MAP_DATA_TYPE_UINT8, wv8, K, heads * 48, (size_t)K, BK, 96);
+  makeMap2D(&p.tmB, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, samples * ntok, (size_t)K, BK, BN == 256 ? 128 : 96);
+  p.vt = vt; p.ntok = ntok; p.nT64 = (ntok + 63) / 64; p.heads = heads; p.nTile = (ntok + BN - 1) / BN; p.alpha = alpha;
+  pdlLaunch(fp8VtTileK<BN, ST, LATE>, dim3((unsigned)(heads * 48 / BM), (unsigned)(samples * p.nTile)), dim3(384), smem, p);
+}
+
+// (fable, AF3_QKVG8 = 1 / 3 with AF3_QKVG8_MIX) ONE persistent kernel for the token attention's whole projection: f16 [q | k] tiles and
+// e4m3 tiles ([v | gate], or the gate and V^T) dealt to the CTAs by a host table, so that no SM waits for a second kernel and no
+// second launch is paid. Every tile is 192 x 192 over K = 768 and a stage is 192 rows x 128 B of each operand whichever the type
+// (64 f16 or 128 e4m3 along K), so the three kinds share the ring, the barriers and the descriptors of f16Tile192_3WgWsPersistK;
+// they differ in maps, chunk count (12 / 6), WGMMA and epilogue.
+//   kind 0: f16 x @ Wqk^T -> out[row][n0 ..] (f16 accumulate + its overflow check where HACC, as the f16 kernel)
+//   kind 1: e4m3 x8 @ W8^T -> out[row][col8 + n0 ..] f16, f32 accumulate, one scale a `blkN` columns (fp8ZeroYTileK's arithmetic)
+//   kind 2: e4m3 Wv @ x8^T -> V^T e4m3 (fp8VtTileK's arithmetic and layout), 192 channels x two 96-row halves of x8, each half
+//           placed on its own (seg[2 b], seg[2 b + 1]; -1 = none) at a row that is 16-aligned INSIDE its sample, so every
+//           16-token group is stored as it lies in the lanes: 4-byte words, no scatter (byte stores for the groups 8 off
+//           cost 18 ms a fold at 600 / 1000). n % 16 == 0 (`vtCont`): the halves run on across the samples, 96 rows each,
+//           and a half may cross into the next sample. Else: each sample is covered by its own halves and what a half holds
+//           past its sample's end is dropped (the tokens of the last 16-group past n are stored 0x00).
+// tab[cta][slot] = kind | a << 2 | b << 12 (a: row tile / channel tile, b: column tile / pair of halves), -1 ends.
+struct MixP {
+  CUtensorMap tmX16, tmW16, tmX8, tmW8, tmWv8;
+  half* out;
+  uint8_t* vt;
+  const int32_t* tab;
+  int maxT;
+  int M, liveM, ld;          // rows of out (padded), rows the overflow check covers, row stride
+  int col8, blkN;            // kind 1: first output column, columns a scale block
+  float alphaBlk[2];
+  int ntok, nT64, heads, samples;   // kind 2
+  const int32_t* seg; int vtCont;
+  float alphaVt;
+};
+
+template <int ST, bool HACC>
+__global__ void __launch_bounds__(512, 1)
+mixTile192PersistK(const __grid_constant__ MixP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 192, BN = 192, BYT = 128;
+  constexpr int AB = BM * BYT, BB = BN * BYT, SB = AB + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  uint64_t* empty = full + ST;
+
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int32_t* myTab = p.tab + (size_t)blockIdx.x * p.maxT;
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 12); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg == 0) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    if (tid >= 32) return;
+    unsigned el;
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el));
+    if (el) {
+      int u = 0;
+      for (int k = 0; k < p.maxT; ++k) {
+        const int code = myTab[k];
+        if (code < 0) break;
+        const int kind = code & 3, ta = (code >> 2) & 1023, tb = code >> 12;
+        // (operand A: rows ra of map mA; operand B: rows rb of map mB; kst elements along K a stage)
+        const CUtensorMap* mA; const CUtensorMap* mB; int ra, rb, rb2, kst, nch;
+        if (kind == 0)      { mA = &p.tmX16; mB = &p.tmW16; ra = ta * BM; rb = tb * BN; rb2 = rb + 96; kst = 64;  nch = 12; }
+        else if (kind == 1) { mA = &p.tmX8;  mB = &p.tmW8;  ra = ta * BM; rb = tb * BN; rb2 = rb + 96; kst = 128; nch = 6; }
+        else                { mA = &p.tmWv8; mB = &p.tmX8;  ra = ta * BM; rb = max(p.seg[2 * tb], 0); rb2 = max(p.seg[2 * tb + 1], 0); kst = 128; nch = 6; }
+        auto loadA = [&](int s, int ch) {
+          tma_load_2d(sA + s * AB,            mA, full + s, ch * kst, ra);
+          tma_load_2d(sA + s * AB + 96 * BYT, mA, full + s, ch * kst, ra + 96);
+        };
+        auto loadB = [&](int s, int ch) {
+          tma_load_2d(sB + s * BB,            mB, full + s, ch * kst, rb);
+          tma_load_2d(sB + s * BB + 96 * BYT, mB, full + s, ch * kst, rb2);
+        };
+        if (k == 0) {
+          mbar_expect(full + 0, SB);
+          if (kind == 2) loadA(0, 0); else loadB(0, 0);          // (the weight operand: there before the wait)
+          PDL_WAIT();
+          PDL_TRIGGER();
+          if (kind == 2) loadB(0, 0); else loadA(0, 0);
+          ++u;
+#pragma unroll
+          for (int s = 1; s < ST; ++s) {
+            mbar_expect(full + s, SB);
+            loadB(s, s);
+            loadA(s, s);
+            ++u;
+          }
+#pragma unroll 1
+          for (int ch = ST; ch < nch; ++ch, ++u) {
+            const int s = u % ST;
+            mbar_wait(empty + s, ((u / ST) - 1) & 1);
+            mbar_expect(full + s, SB);
+            loadA(s, ch);
+            loadB(s, ch);
+          }
+        } else {
+#pragma unroll 1
+          for (int ch = 0; ch < nch; ++ch, ++u) {
+            const int s = u % ST;
+            if (u >= ST) mbar_wait(empty + s, ((u / ST) - 1) & 1);
+            mbar_expect(full + s, SB);
+            loadA(s, ch);
+            loadB(s, ch);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+  if (myTab[0] < 0) return;
+  const int cw = wg - 1, g = lane >> 2, tig = lane & 3;
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)cw * (uint32_t)(64 * BYT);
+  const uint32_t sB_u = smem_u32(sB);
+  const int myBar = 1 + cw, nxtBar = 1 + (cw == 2 ? 0 : cw + 1);
+  auto barSync256 = [](int id) { __syncwarp(); asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(id) : "memory"); };
+  auto barArr256 = [](int id) { __syncwarp(); asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(id) : "memory"); };
+  if (cw != 0) barSync256(myBar);
+
+  auto step16 = [&](auto sdTag, auto& acc, int st) {
+    constexpr int SD = decltype(sdTag)::value;
+    const uint64_t dA = desc_sw128(sA_u + (uint32_t)(st * AB));
+    const uint64_t dB = desc_sw128(sB_u + (uint32_t)(st * BB));
+    wgmma_fence();
+    if constexpr (HACC) {
+      wgmma_f16h_n192<SD>(acc, dA,        dB);
+      wgmma_f16h_n192<1> (acc, dA + 2ull, dB + 2ull);
+      wgmma_f16h_n192<1> (acc, dA + 4ull, dB + 4ull);
+      wgmma_f16h_n192<1> (acc, dA + 6ull, dB + 6ull);
+    } else {
+      wgmma_f16_n192<SD>(acc, dA,        dB);
+      wgmma_f16_n192<1> (acc, dA + 2ull, dB + 2ull);
+      wgmma_f16_n192<1> (acc, dA + 4ull, dB + 4ull);
+      wgmma_f16_n192<1> (acc, dA + 6ull, dB + 6ull);
+    }
+    wgmma_commit();
+  };
+  auto step8 = [&](auto sdTag, auto& acc, int st) {
+    constexpr int SD = decltype(sdTag)::value;
+    const uint64_t dA = desc_sw128(sA_u + (uint32_t)(st * AB));
+    const uint64_t dB = desc_sw128(sB_u + (uint32_t)(st * BB));
+    wgmma_fence();
+    wgmma_fp8_n192<SD>(acc, dA,        dB);
+    wgmma_fp8_n192<1> (acc, dA + 2ull, dB + 2ull);
+    wgmma_fp8_n192<1> (acc, dA + 4ull, dB + 4ull);
+    wgmma_fp8_n192<1> (acc, dA + 6ull, dB + 6ull);
+    wgmma_commit();
+  };
+
+  int u = 0;
+  for (int k = 0; k < p.maxT; ++k) {
+    const int code = myTab[k];
+    if (code < 0) break;
+    const bool hasNext = (k + 1 < p.maxT) && myTab[k + 1] >= 0;
+    const int kind = code & 3, ta = (code >> 2) & 1023, tb = code >> 12;
+    // (the pair loop of f16Tile192_3WgWsPersistK, the zero-init pair peeled as there; stepFn / epiFn by kind)
+    auto runTile = [&](auto& acc, const int nPairs, auto stepFn, auto epiFn) {
+      auto pairBody = [&](auto sdTag, const int pr) {
+        const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
+        mbar_wait(full + s0, p0);
+        stepFn(sdTag, acc, s0);
+        const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
+        mbar_wait(full + s1, p1);
+        stepFn(std::integral_constant<int, 1>{}, acc, s1);
+        wgmma_wait<1>();
+        if (lane == 0) mbar_arrive(empty + s0);
+        if (pr + 1 < nPairs) {
+          barArr256(nxtBar);
+          wgmma_wait<0>();
+          if (lane == 0) mbar_arrive(empty + s1);
+          barSync256(myBar);
+        } else {
+          if (cw < 2 || hasNext) barArr256(nxtBar);
+          wgmma_wait<0>();
+          if (lane == 0) mbar_arrive(empty + s1);
+          epiFn(acc);
+          if (hasNext) barSync256(myBar);
+        }
+      };
+      pairBody(std::integral_constant<int, 0>{}, 0);
+      for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
+    };
+    if (kind == 0) {
+      const int m0 = ta * BM, n0 = tb * BN;
+      std::conditional_t<HACC, uint32_t[48], float[96]> acc;
+      runTile(acc, 6, step16, [&](auto& a) {
+        const int r0 = m0 + cw * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const int row = side ? r1 : r0;
+          if (row < p.M) {
+            half* dst = p.out + (size_t)row * p.ld + n0 + tig * 8;
+            if constexpr (HACC) {
+              dgStoreAndCheck<6>(dst, a, side ? 1 : 0, row, p.liveM);
+            } else {
+              const int o = side ? 2 : 0;
+#pragma unroll
+              for (int gg = 0; gg < 6; ++gg) {
+                const int b = gg * 16;
+                *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
+                  pack_h2(a[b+o+0], a[b+o+1]), pack_h2(a[b+o+4], a[b+o+5]),
+                  pack_h2(a[b+o+8], a[b+o+9]), pack_h2(a[b+o+12], a[b+o+13]));
+              }
+            }
+          }
+        }
+      });
+    } else if (kind == 1) {
+      const int m0 = ta * BM, n0 = tb * BN;
+      float acc[96];
+      runTile(acc, 3, step8, [&](auto& a) {
+        const float alpha = p.alphaBlk[n0 / p.blkN];
+        const int r0 = m0 + cw * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const int row = side ? r1 : r0, o = side ? 2 : 0;
+          if (row < p.M) {
+            half* dst = p.out + (size_t)row * p.ld + p.col8 + n0 + tig * 8;
+#pragma unroll
+            for (int gg = 0; gg < 6; ++gg) {
+              const int b = gg * 16;
+              *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
+                pack_h2(a[b+o+0] * alpha,  a[b+o+1] * alpha),
+                pack_h2(a[b+o+4] * alpha,  a[b+o+5] * alpha),
+                pack_h2(a[b+o+8] * alpha,  a[b+o+9] * alpha),
+                pack_h2(a[b+o+12] * alpha, a[b+o+13] * alpha));
+            }
+          }
+        }
+      });
+    } else {
+      const int rLo = p.seg[2 * tb], rHi = p.seg[2 * tb + 1];
+      float acc[96];
+      runTile(acc, 3, step8, [&](auto& a) {
+        const int chn = ta * BM + cw * 64 + wiw * 16;
+        const int head = chn / 48, d8 = (chn - head * 48) >> 3;
+        const size_t hstr = (size_t)p.nT64 * 3072;
+        const float al = p.alphaVt;
+        auto q2 = [&](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x * al, y * al)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+          const int rH = hf ? rHi : rLo;
+          if (rH >= 0) {
+            const int s0 = rH / p.ntok, t0 = rH - s0 * p.ntok;
+#pragma unroll
+            for (int Gh = 0; Gh < BN / 32; ++Gh) {
+              int sG = s0, tg = t0 + Gh * 16;
+              bool live = true;
+              if (tg >= p.ntok) {
+                if (p.vtCont) { ++sG; tg -= p.ntok; live = sG < p.samples; }
+                else live = false;
+              }
+              if (live) {
+                const int b = (hf * (BN / 32) + Gh) * 8;
+                uint32_t w0 = q2(a[b+0], a[b+1]) | (q2(a[b+4], a[b+5]) << 16);
+                uint32_t w1 = q2(a[b+2], a[b+3]) | (q2(a[b+6], a[b+7]) << 16);
+                const int tk = tg + 2 * tig;
+                if (tk + 9 >= p.ntok) {
+                  const uint32_t mk = (tk < p.ntok ? 0xffu : 0u) | (tk + 1 < p.ntok ? 0xff00u : 0u) | (tk + 8 < p.ntok ? 0xff0000u : 0u);
+                  w0 &= mk; w1 &= mk;
+                }
+                uint8_t* dst = p.vt + (size_t)(sG * p.heads + head) * hstr + (size_t)(tg >> 6) * 3072 + ((tg >> 4) & 3) * 128 + lane * 4;
+                *reinterpret_cast<uint32_t*>(dst + d8 * 512) = w0;
+                *reinterpret_cast<uint32_t*>(dst + (d8 + 1) * 512) = w1;
+                if (tg + 16 >= p.ntok && !(tg & 16)) {
+                  *reinterpret_cast<uint32_t*>(dst + 128 + d8 * 512) = 0u;
+                  *reinterpret_cast<uint32_t*>(dst + 128 + (d8 + 1) * 512) = 0u;
+                }
+              }
+            }
+          }
+        }
+      });
+    }
+  }
+#endif
+}
+
+// (the deal: longest tile first to the CTA with the least so far. c8 = an e4m3 tile's time in f16 tiles, AF3_QKVG8_C8)
+template <int ST>
+inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16, const uint8_t* x8, int xRows, const uint8_t* w8, int n8, int col8,
+                                    const float* alpha8, int blkN, half* out, int M, int ld, int K, int liveM,
+                                    const uint8_t* wv8, uint8_t* vt, int ntok, int samples, int heads, float alphaVt) {
+  constexpr int BM = 192, BN = 192;
+  constexpr int smem = ST * (BM + BN) * 128 + 128;
+  static_assert(smem <= 232448, "mixTile192PersistK smem");
+  const int sms = smCount();
+  const int mTiles = (M + BM - 1) / BM, t16 = mTiles * (n16 / BN), t8 = mTiles * (n8 / BN);
+  // (kind 2's halves: 96 rows of x8 each, 16-aligned inside their sample - see the kernel's head)
+  const bool vtCont = (ntok % 16) == 0;
+  const int nHalf = !wv8 ? 0 : vtCont ? (samples * ntok + 95) / 96 : samples * ((ntok + 95) / 96);
+  const int rTiles = (nHalf + 1) / 2, tvt = wv8 ? (heads * 48 / BM) * rTiles : 0;
+  if (wv8 && ntok < 96) return false;
+  const int total = t16 + t8 + tvt, grid = std::min(total, sms);
+  if (mTiles > 1023 || grid <= 0) return false;
+  static const float c8 = getenv("AF3_QKVG8_C8") ? (float)atof(getenv("AF3_QKVG8_C8")) : 0.6f;
+  struct Tab { int32_t* dev = nullptr; int maxT = 0; };
+  static LF_TLS std::map<std::array<int, 8>, Tab> tabs;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& t : tabs) if (t.second.dev) CK(cudaFreeAsync(t.second.dev, STREAM)); tabs.clear(); }); hooked = true; }
+  Tab& tb = tabs[{ M, n16, n8, tvt, ntok, sms, (int)(c8 * 1000), samples }];
+  if (!tb.dev) {
+    if (capturingNow()) return false;                  // (made on the eager first step; never inside a capture)
+    std::vector<std::vector<int32_t>> lst(grid);
+    std::vector<float> load(grid, 0.f);
+    std::vector<int32_t> fT, eT;
+    for (int nt = 0; nt < n16 / BN; ++nt) for (int mt = 0; mt < mTiles; ++mt) fT.push_back(0 | (mt << 2) | (nt << 12));
+    for (int nt = 0; nt < n8 / BN; ++nt)  for (int mt = 0; mt < mTiles; ++mt) eT.push_back(1 | (mt << 2) | (nt << 12));
+    for (int b = 0; b < rTiles && wv8; ++b) for (int ct = 0; ct < heads * 48 / BM; ++ct) eT.push_back(2 | (ct << 2) | (b << 12));
+    const int F = (int)fT.size(), E = (int)eT.size();
+    // The least peak load (ChatGPT's DP, 2026-12-18): under a budget B a CTA holding j f16 tiles takes floor((B - j) / c8) e4m3
+    // tiles; dp[i][f] = the most e4m3 tiles i CTAs take beside f f16 tiles. The smallest B = a + b c8 that fits wins.
+    // AF3_QKVG8_DEAL=0: longest tile first to the least loaded CTA instead.
+    static const bool dealDp = !(getenv("AF3_QKVG8_DEAL") && !atoi(getenv("AF3_QKVG8_DEAL")));
+    std::vector<int> js;
+    float budget = 0.f;
+    if (dealDp) {
+      auto fits = [&](float B, std::vector<int>* out) {
+        const int jm = (int)floorf(B + 1e-4f);
+        std::vector<std::vector<int>> dp(grid + 1, std::vector<int>(F + 1, -1)), bk(grid + 1, std::vector<int>(F + 1, 0));
+        dp[0][0] = 0;
+        for (int i = 1; i <= grid; ++i)
+          for (int f = 0; f <= F; ++f)
+            for (int j = 0; j <= jm && j <= f; ++j) {
+              if (dp[i - 1][f - j] < 0) continue;
+              const int v = dp[i - 1][f - j] + (int)floorf((B - (float)j) / c8 + 1e-4f);
+              if (v > dp[i][f]) { dp[i][f] = v; bk[i][f] = j; }
+            }
+        if (dp[grid][F] < E) return false;
+        if (out) { out->assign(grid, 0); int f = F; for (int i = grid; i >= 1; --i) { (*out)[i - 1] = bk[i][f]; f -= bk[i][f]; } }
+        return true;
+      };
+      std::vector<float> cand;
+      for (int a = 0; a <= F / grid + 2; ++a) for (int b = 0; b <= E / grid + 4; ++b) cand.push_back((float)a + (float)b * c8);
+      std::sort(cand.begin(), cand.end());
+      for (float B : cand) if (B > 0.f && fits(B, &js)) { budget = B; break; }
+    }
+    if (budget > 0.f) {
+      int fi = 0;
+      for (int i = 0; i < grid; ++i) for (int j = 0; j < js[i]; ++j) { lst[i].push_back(fT[fi++]); load[i] += 1.f; }
+      for (int e = 0; e < E; ++e) {              // (an e4m3 tile to the least loaded CTA that still has room under the budget)
+        int best = -1;
+        for (int i = 0; i < grid; ++i) if (load[i] + c8 <= budget + 1e-4f && (best < 0 || load[i] < load[best] - 1e-6f)) best = i;
+        if (best < 0) { best = 0; for (int i = 1; i < grid; ++i) if (load[i] < load[best]) best = i; }
+        lst[best].push_back(eT[e]); load[best] += c8;
+      }
+    } else {
+      auto give = [&](int32_t code, float c) {
+        int best = 0;
+        for (int i = 1; i < grid; ++i) if (load[i] < load[best] - 1e-6f) best = i;
+        lst[best].push_back(code); load[best] += c;
+      };
+      for (int32_t c : fT) give(c, 1.f);
+      for (int32_t c : eT) give(c, c8);
+    }
+    if (getenv("AF3_QKVG8_SHOW")) {
+      float pk = 0.f; int idle = 0;
+      for (int i = 0; i < grid; ++i) { pk = std::max(pk, load[i]); idle += lst[i].empty(); }
+      fprintf(stderr, "mixTile: M %d f16 %d e4m3 %d (V^T %d) on %d CTAs, c8 %.2f: peak %.2f, mean %.2f, idle %d, %s\n", M, F, E, tvt, grid, c8, pk,
+              ((float)F + (float)E * c8) / (float)grid, idle, budget > 0.f ? "dp" : "greedy");
+    }
+    size_t mx = 0;
+    for (auto& l : lst) mx = std::max(mx, l.size());
+    tb.maxT = (int)mx + 1;
+    std::vector<int32_t> flat((size_t)grid * tb.maxT + 2 * (size_t)rTiles + 2, -1);       // (the table, then the halves' rows)
+    for (int i = 0; i < grid; ++i) for (size_t j = 0; j < lst[i].size(); ++j) flat[(size_t)i * tb.maxT + j] = lst[i][j];
+    {
+      int32_t* seg = flat.data() + (size_t)grid * tb.maxT;
+      const int perS = (ntok + 95) / 96;
+      for (int h = 0; h < nHalf; ++h) seg[h] = vtCont ? h * 96 : (h / perS) * ntok + (h % perS) * 96;
+    }
+    CK(cudaMalloc(&tb.dev, flat.size() * sizeof(int32_t)));
+    CK(cudaStreamSynchronize(STREAM));
+    CK(cudaMemcpy(tb.dev, flat.data(), flat.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+  }
+  MixP p{};
+  makeMap2D(&p.tmX16, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x16, K, M, (size_t)K * 2, 64, 96);
+  makeMap2D(&p.tmW16, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wqk16, K, n16, (size_t)K * 2, 64, 96);
+  makeMap2D(&p.tmX8, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, xRows, (size_t)K, 128, 96);
+  makeMap2D(&p.tmW8, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, n8, (size_t)K, 128, 96);
+  makeMap2D(&p.tmWv8, CU_TENSOR_MAP_DATA_TYPE_UINT8, wv8 ? wv8 : w8, K, wv8 ? heads * 48 : n8, (size_t)K, 128, 96);
+  p.out = out; p.vt = vt; p.tab = tb.dev; p.maxT = tb.maxT; p.M = M; p.liveM = (liveM > 0 && liveM < M) ? liveM : M; p.ld = ld;
+  p.col8 = col8; p.blkN = blkN; p.alphaBlk[0] = alpha8[0]; p.alphaBlk[1] = n8 > blkN ? alpha8[1] : alpha8[0];
+  p.ntok = ntok; p.nT64 = (ntok + 63) / 64; p.heads = heads; p.samples = samples; p.alphaVt = alphaVt;
+  p.seg = tb.dev + (size_t)grid * tb.maxT; p.vtCont = vtCont ? 1 : 0;
+  if (dgHaccOn(M, ld)) {
+    static LF_TLS bool aH = false;
+    if (!aH) { CK(cudaFuncSetAttribute(mixTile192PersistK<ST, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); aH = true; }
+    pdlLaunch(mixTile192PersistK<ST, true>, dim3((unsigned)grid), dim3(512), smem, p);
+  } else {
+    static LF_TLS bool a1 = false;
+    if (!a1) { CK(cudaFuncSetAttribute(mixTile192PersistK<ST, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a1 = true; }
+    pdlLaunch(mixTile192PersistK<ST, false>, dim3((unsigned)grid), dim3(512), smem, p);
+  }
+  return true;
 }
 
 inline bool useZy64x96(int M) {

@@ -180,20 +180,53 @@ inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
 }
 namespace fl90 {
 inline LF_TLS bool PV_HACC_OFF = false;
+inline LF_TLS bool PV_HACC_HOLD = false;   // ...and for the fold being run only (the driver: --frames, several GPUs)
 // (claude, PV8T / ChatGPT #323) toutGin90K's e4m3 V^T tiles of the attention it just projected (V/16, keys permuted in 16s, 64B
 // swizzle, [L rows][T tiles][128 channels][64 B]): set by tout90::runGatedGin, taken (and cleared) by the next fl90::runR call
 inline LF_TLS const uint8_t* V8T_BUF = nullptr;
 inline LF_TLS int V8T_L = 0, V8T_T = 0;
+// (AF3_V8ONLY=1, ChatGPT: the producer writes V^T INSTEAD of the f16 V - runR checks every slice took a V^T kernel, else V8T_MISS
+// makes pvOverflowed() report a hit and the seed group runs again with PV_HACC_OFF, where no producer skips)
+inline LF_TLS bool V8T_ONLY = false, V8T_MISS = false, V8T_BIAST = false;
+inline LF_TLS unsigned V8T_LAUNCHES = 0;
+// (ChatGPT's preflight for V^T-only: the flash's stock dispatch, no override of its kernel choice or V scale, a #195 V/256 producer)
+inline bool v8onlySafe(float vs) {
+  static const bool ok = [] {
+    for (const char* e : { "AF3_FL_195", "AF3_FL_4X3", "AF3_FL_4X4", "AF3_FL_PV_HACC", "AF3_FL_PV_VSCALE_K", "AF3_FL_S8_4X2", "AF3_FL_PER" })
+      if (getenv(e)) return false;
+    int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev));
+    return s >= 114;
+  }();
+  return ok && vs == 1.f / 256.f;
+}
+inline bool k8tEnv() { static const bool v = getenv("AF3_K8T") && atoi(getenv("AF3_K8T")) > 0; return v; }   // (K8T blocks, default off: SXM 600..1200 +0.7..+7.4ms, 1400 -10ms)
+inline bool k8tOn(int n) {   // (ChatGPT: whole groups of four rows and the stock slice size only - producers and consumer alike)
+  static const bool noPer = !getenv("AF3_FL_PER");
+  return k8tEnv() && (n & 3) == 0 && noPer;
+}
+inline bool biasTEnv() { static const bool v = !(getenv("AF3_BIAST") && !atoi(getenv("AF3_BIAST"))); return v; }   // (#333, default on)
+inline bool v8onlyEnv() { static const bool v = !(getenv("AF3_V8ONLY") && !atoi(getenv("AF3_V8ONLY"))); return v; }   // (default on: SXM 600 -31ms, 1000 -84ms, 1400 -194ms)
+// (the producers' window: the default dispatch of the 8-bit flash kernels that read V^T - 4x4 at AF3_PV8 >= 3, non-solo 4x2 at >= 5;
+// ChatGPT's map: 641..768 bypass streamRows8, 897..960 run ODD_SOLO)
+inline bool v8tWindow(int n, int pv8) {
+  const int qt = (n + 63) / 64;
+  const bool w4 = pv8 >= 3 && n >= 769 && n <= 1400 && (qt == 13 || (n >= 961 && (qt % 4) != 1));
+  const bool w2 = pv8 >= 5 && ((n >= 577 && n <= 640) || (n >= 833 && n <= 896));
+  return w4 || w2;
+}
 inline uint8_t* v8tScratch(int slot, size_t need) {   // (slot 0: the row attention's V^T, 1: the column's)
   static LF_TLS uint8_t* buf[2] = { nullptr, nullptr };
   static LF_TLS size_t cap[2] = { 0, 0 };
   if (need > cap[slot] && !capturingNow()) {
     uint8_t* nb = nullptr;
-    if (cudaMalloc(&nb, need) == cudaSuccess) {
+    cudaError_t e = cudaMalloc(&nb, need);
+    if (e == cudaSuccess) {
       if (buf[slot]) CK(cudaFree(buf[slot]));
       buf[slot] = nb; cap[slot] = need;
-    } else {
+    } else if (e == cudaErrorMemoryAllocation) {
       cudaGetLastError();
+    } else {
+      CK(e);
     }
   }
   return need <= cap[slot] ? buf[slot] : nullptr;

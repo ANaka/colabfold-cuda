@@ -1741,6 +1741,26 @@ Live hardware probes on this H100 80GB HBM3 SXM (`CUDA 13.0`) + SASS verificatio
   - **Closed:** `opm16FusedK` `NST=2` (`+2..+43%` loss vs `NST=3`); inline-TMA 512-thr `streamRows16` (`+5.6..+22%` loss vs 5th producer WG); `sr8_4x5_pv8t` (`+4..+122 ms` loss); forced `4x2_V8T` at `1400` (`+381.4 ms` vs real `4x4_V8T`); `tok90_pv8tK + PIPE` (`+3..+5 us`); R64 GAA (`+3.2/+1.5 ms`).
   - **Primed for C128:** (1) **Claude `PV8T v7` (`AF3_PV8=5` + `V8ONLY` + `K8T` 8 KiB contiguous K8 + `BLK16` 16-bit producers)**; (2) **Pure 16-bit bit-exact `Blk32K` (`[4h][rg4][T][4rows][2(K,V)][64][32]`, `-66/-112/-179/-193 ms` @ `800..1400` standalone!) + `sr16_4x5`/`5x4` (`600 -51 ms`, `800 -24 ms`, `1000 -14 ms`, `d=0`)**; (3) **Fable `dgemm90::mixTile192PersistK` (`AF3_QKVG8=3`, `k=6`) + Gemini `tok90_6wg_pv8tK` (`NST=4`, `1200 -15.6% / -39 ms`) & `tok90_5wg_pv8tK` (`600..1400 -13.4..-17.1%`)**.
 
+### Commit 128 Insights — OpenBind-0 `8a` `+3.27%` (`2.330x -> 2.407x`, `1400` `2.793x`!), `399/399` Raw Exact Across `8b`/`16b`/`16a`
+- **1. Claude `PV8T v7` (`AF3_PV8=5` default under `--approx`, `=0` off; `flash90.cuh`, `tout90.cuh`, `goutggin90.cuh`, `flash_tc5.cuh`, `common.cuh`):**
+  - Extends pre-transposed `e4m3` `V^T` to `streamRows8_4x2K` at `L=600` (`AF3_PV8=5`), drops dead `f16` `V` write (`V8ONLY`), and compacts `K8` into contiguous 8 KiB `K8T` tiles (`REG:88..96 STACK:0`).
+- **2. Fable Mixed `f16`/`e4m3` Persistent QKVG + Dual-Output `V^T` Producer (`AF3_QKVG8=3` default under `--approx`, `=0` off; `denoisegemm90.cuh`, `diffusion.cuh`):**
+  - `mixTile192PersistK` (`REG:128 STACK:0`) computes `Q`/`K` in `f16` and `V`/`G` in `e4m3` (from fused dual-output AdaLN `ADALN_X8`) while simultaneously emitting pre-transposed `e4m3` `V^T` (`V/16`, SW64) in `K=2` scratch ring slots (`AF3_VT8_K=2`, `SCRATCH_RELEASES+1` generation tracking).
+  - **Warm-Fold Stale Tail-Padding Fix (`denoisegemm90.cuh`):** When `n % 32 in 1..16`, statelessly zeroing the unwritten 2nd 16-token half in `mixTile192PersistK` (4 lines, verified across all 824 lengths `577..1400` and down to `n=193`) eliminates stale scratch padding across `releaseScratch()` and CUDA graph replay (`0/84` redos across all 28 cells). Also adds `dgHaccOn(M, ld)` short-HACC dispatch guard.
+- **3. Gemini `tok90_6wg_pv8tK` (`REG:72 STACK:0`) & `tok90_5wg_pv8tK` (`REG:80 STACK:0`, `tok90.cuh`, `vt8Takes` floor `n >= 641`):**
+  - Consumes `mixTile192PersistK`'s `e4m3` `V^T` directly with `mmaO56_E8` (`m64n56k32.f16.e4m3.e4m3`), using `6wg` at `800`/`1200` and `5wg` at `1000`/`1400` (`600` stays on `AF3_QKVG8=1` where `tok90_7wg600` awaits its own `V^T` consumer in C129).
+- **4. Official Idle-SXM OpenBind-0 Bench7 Results (`93ad4d38fc31`, `bash build.sh af3`, `3/5/200`, `399/399` Raw `f0*` Exact on `8b`/`16b`/`16a`, `0` Redo Across All 84 Folds):**
+  - **Plain 8b:** `269.40,569.95,1024.95,1650.75,2474.30,3517.10,4872.15` -> **`2.038197`** (`2.038x`, `133/133` exact).
+  - **Plain 16b:** `304.00,662.25,1186.25,1906.85,2839.45,4026.80,5622.85` -> **`1.772533`** (`1.773x`, `133/133` exact).
+  - **`--approx` 8b:** `261.90,529.05,883.55,1382.60,1989.35,2734.35,3737.80` -> **`2.406703`** (`2.407x`, **`+3.27%` vs C127 `2.330x`**, `1000 2.591x`, `1200 2.710x`, `1400 2.793x`, `0` redo!).
+  - **`--approx` 16b:** `294.85,634.80,1094.90,1760.30,2593.35,3627.75,5038.05` -> **`1.914091`** (`1.914x`, `133/133` exact).
+- **5. Closed Screens & Hardware Laws Discovered:**
+  - **Two OB0 Hardware Regimes (Fable + Claude):** `L=200` runs under power cap (`~600 W`, `1890–1951 MHz`, latency/busiest-SM law); `L=400..1400` hits the power cap (`640–700 W`, clocks down `9%–18%`, Joules law — every Joule saved raises SM clocks fold-wide).
+  - **H100 SXM GPC Cluster Trap:** `132` SMs across 8 GPCs (16–18 SMs/GPC) drops `cluster_size >= 4` on 128-CTA one-wave kernels (`f16ZeroY1WgN96K`) to 2 waves (`+26..+40 ms`); `2x1` mcast sync also lost `+8.6/+9.0 ms`. Closed.
+  - **Closed:** `NOAB` (`goutTrans3F16K` without `AB128`, flat on OB0 `16a`), `S16_L2P`/`Q_L2P=0` (flat on OB0 `16a`), `L=200` `tok90` 3-WG SharedB (`+5.5 ms`) and `PV8T` (`-1.4/-1.9 ms`, beaten by pure 16-bit `128CTA 2WG Hybrid` `-3.16 ms`).
+  - **Primed for C129:** Fable `200`-token one-wave `UP 128x192` + `QKVG split` (`-8.2 ms` @ 200), Gemini `tok90R3_pv8tK` (`400`), `tok90_7wg600_pv8tK` (`600`), and pure 16-bit `streamRows16_4x4HybK` (`NST=3`, `800..1400` `16p`+`16a`).
+
+
 
 
 

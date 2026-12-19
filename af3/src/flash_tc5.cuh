@@ -915,6 +915,15 @@ inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_
   if (r != CUDA_SUCCESS) { fprintf(stderr, "cuTensorMapEncodeTiled failed (%d)\n", (int)r); lfExit(1); }
   return m;
 }
+inline CUtensorMap map4(CUtensorMapDataType t, const void* p, std::array<uint64_t, 4> dims, std::array<uint64_t, 3> strides,
+                        std::array<uint32_t, 4> box, CUtensorMapSwizzle sw) {
+  CUtensorMap m;
+  const cuuint32_t es[4] = { 1, 1, 1, 1 };
+  CUresult r = encoder()(&m, t, 4, const_cast<void*>(p), dims.data(), strides.data(), box.data(), es, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                         sw, CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "cuTensorMapEncodeTiled (4D) failed (%d)\n", (int)r); lfExit(1); }
+  return m;
+}
 constexpr int TC_GROUP = 8;     // the block order's row groups
 // the attention from qkvg's q and gate (f16, [row][pos][4W]), K8 (e4m3 [row][pos][W]) and Vt8 (fp8VtK's [row][W][NK])
 template <int R>

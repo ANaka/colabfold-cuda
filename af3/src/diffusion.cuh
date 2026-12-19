@@ -1352,11 +1352,11 @@ gatedAddAdaLnBundledK(float* __restrict__ act, const half* y, const half* gate, 
 // Uses 3 virtual warps (j=0..2 over v[2j], v[2j+1]) + level-by-level XOR 16,8,4,2 to match
 // gatedAddAdaLnBundledK bit-for-bit, with all 6 scale/shift loads hoisted (either before PDL_WAIT
 // when PRE_ALL=true, or batched before reduction when PRE_ALL=false) to prevent late-load serialization.
-template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT_BF16 = false, bool V8 = false, bool MB5 = false>
+template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT_BF16 = false, bool V8 = false, bool MB5 = false, bool E8X = false>
 __global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : (MB5 ? 5 : 4))
 gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period,
-                  float e8 = 0.f, uint64_t aProp = 0) {
+                  float e8 = 0.f, uint64_t aProp = 0, uint8_t* out8 = nullptr) {
   uint64_t aPol = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
@@ -1514,6 +1514,28 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
           packed8.y = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e2)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e3)) << 16);
           *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + base + h * 256) = packed8;
         }
+      } else if constexpr (E8X) {
+        // (fable, AF3_QKVG8=1: the f16 output as ever, and the same values e4m3 at `e8` into out8 - the V + gate projection's input)
+        const float4 a0 = v0[h], a1 = v1[h];
+        const float o0 = sigmH(__half2float(sch[0])) * ((a0.x - mean) * inv) + __half2float(shh[0]);
+        const float o1 = sigmH(__half2float(sch[1])) * ((a0.y - mean) * inv) + __half2float(shh[1]);
+        const float o2 = sigmH(__half2float(sch[2])) * ((a0.z - mean) * inv) + __half2float(shh[2]);
+        const float o3 = sigmH(__half2float(sch[3])) * ((a0.w - mean) * inv) + __half2float(shh[3]);
+        const float o4 = sigmH(__half2float(sch[4])) * ((a1.x - mean) * inv) + __half2float(shh[4]);
+        const float o5 = sigmH(__half2float(sch[5])) * ((a1.y - mean) * inv) + __half2float(shh[5]);
+        const float o6 = sigmH(__half2float(sch[6])) * ((a1.z - mean) * inv) + __half2float(shh[6]);
+        const float o7 = sigmH(__half2float(sch[7])) * ((a1.w - mean) * inv) + __half2float(shh[7]);
+        uint4 packed;
+        half* ph = reinterpret_cast<half*>(&packed);
+        ph[0] = __float2half(o0); ph[1] = __float2half(o1); ph[2] = __float2half(o2); ph[3] = __float2half(o3);
+        ph[4] = __float2half(o4); ph[5] = __float2half(o5); ph[6] = __float2half(o6); ph[7] = __float2half(o7);
+        *reinterpret_cast<uint4*>(out + base + h * 256) = packed;
+        const __nv_fp8x2_e4m3 e0(make_float2(o0 * e8, o1 * e8)), e1(make_float2(o2 * e8, o3 * e8));
+        const __nv_fp8x2_e4m3 e2(make_float2(o4 * e8, o5 * e8)), e3(make_float2(o6 * e8, o7 * e8));
+        uint2 packed8;
+        packed8.x = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+        packed8.y = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e2)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e3)) << 16);
+        *reinterpret_cast<uint2*>(out8 + base + h * 256) = packed8;
       } else {
         uint4 packed;
         half* ph = reinterpret_cast<half*>(&packed);
@@ -1765,6 +1787,29 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
 #include "ctln90.cuh"
 #include "pairmega90.cuh"
 inline LF_TLS float ADALN_E8B = 0.f;       // (set around a call: the 768-wide f16 form writes `out2` e4m3 at this scale)
+// (fable + gemini, AF3_QKVG8=3: TOK90_VT8 / TOK90_VT8_SCALE / TOK90_VT8_RAN / vt8Takes live in tok90.cuh)
+// (fable, AF3_QKVG8=3) the V weight e4m3 in natural order, [rows (n0 + row of the [K][N] weight)][K]: fp8VtTileK's A operand
+__global__ void vtPackWK(const half* __restrict__ w, uint8_t* __restrict__ t, int K, int N, int n0, int rows, float sc) {
+  const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= (unsigned)K * (unsigned)rows) return;
+  const unsigned row = e / (unsigned)K, k = e - row * (unsigned)K;
+  const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * N + n0 + row]) * sc);
+  t[e] = *reinterpret_cast<const uint8_t*>(&v);
+}
+// (fable DIAG: V^T e4m3 back into qkvg's f16 V columns - a stand-in for tok90's e4m3 consumer, to prove the producer end to end)
+__global__ void __launch_bounds__(192) vtExpandK(const uint8_t* vt, half* v, int ld, int ntok, int nT64, int heads, float inv) {
+  PDL_WAIT();
+  const int row = blockIdx.x, s = row / ntok, t = row - s * ntok, tt = t & 63;
+  const int pos = ((tt >> 4) & 3) * 128 + ((tt & 6) << 1) + ((tt & 8) >> 2) + (tt & 1);
+  for (int c = threadIdx.x; c < heads * 48; c += 192) {
+    const int h = c / 48, d = c - h * 48;
+    __nv_fp8_e4m3 e;
+    *reinterpret_cast<uint8_t*>(&e) = vt[((size_t)(s * heads + h) * nT64 + (t >> 6)) * 3072 + (d >> 3) * 512 + (d & 7) * 16 + pos];
+    v[(size_t)row * ld + c] = __float2half((float)e * inv);
+  }
+}
+inline LF_TLS uint8_t* ADALN_X8 = nullptr;    // (set around a call: the W32 f16 form also writes its output e4m3 x16 here, and says so in ADALN_X8_DONE)
+inline LF_TLS bool ADALN_X8_DONE = false;
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
 template <class TO, class TI>
@@ -1814,13 +1859,13 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                     auto k = v8 ? (gaaR72 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true>
                                           : gatedAddAdaLnW32K<false, 1, true, true, true, true, false>)
                                 : gatedAddAdaLnW32K<false, 1, true, true, true, false>;
-                    if (pdl8) pdlLaunch(k, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp);
-                    else k<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp);
+                    if (pdl8) pdlLaunch(k, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr);
+                    else k<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr);
                     return;
                   }
                 }
-                if (pdl8) pdlLaunch(gatedAddAdaLnW32K<R, 1, true, true>, dim3((unsigned)period), dim3(160), 0, act, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp);
-                else gatedAddAdaLnW32K<R, 1, true, true><<<(unsigned)period, 160, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp);
+                if (pdl8) pdlLaunch(gatedAddAdaLnW32K<R, 1, true, true>, dim3((unsigned)period), dim3(160), 0, act, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr);
+                else gatedAddAdaLnW32K<R, 1, true, true><<<(unsigned)period, 160, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr);
                 return;
               }
               if (gaa480 > 0 && preCond) {
@@ -1903,13 +1948,20 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                   auto k = v8 ? (gaaR72 ? gatedAddAdaLnW32K<false, 1, false, true, true, true, true>
                                         : gatedAddAdaLnW32K<false, 1, false, true, true, true, false>)
                               : gatedAddAdaLnW32K<false, 1, false, true, true, false>;
-                  if (!fp8TriHopper() || pdl8) pdlLaunch(k, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
-                  else k<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
+                  if (v8 && ADALN_X8 && pdl8) {
+                    auto kx = gaaR72 ? gatedAddAdaLnW32K<false, 1, false, true, true, true, true, true>
+                                     : gatedAddAdaLnW32K<false, 1, false, true, true, true, false, true>;
+                    pdlLaunch(kx, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 16.f, aProp, ADALN_X8);
+                    ADALN_X8_DONE = true;
+                    return;
+                  }
+                  if (!fp8TriHopper() || pdl8) pdlLaunch(k, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr);
+                  else k<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr);
                   return;
                 }
               }
-              if (!fp8TriHopper() || pdl8) pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true>, dim3((unsigned)period), dim3(160), 0, act, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
-              else gatedAddAdaLnW32K<R, 1, false, true><<<(unsigned)period, 160, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
+              if (!fp8TriHopper() || pdl8) pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true>, dim3((unsigned)period), dim3(160), 0, act, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr);
+              else gatedAddAdaLnW32K<R, 1, false, true><<<(unsigned)period, 160, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, (uint8_t*)nullptr);
               return;
             }
             if (gaa480 > 0 && preCond && !out2) {
@@ -2846,6 +2898,57 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
     }
+    // (fable, AF3_QKVG8, default 0 = off; 8-bit --approx only; 384+ tokens, blocks 1-23.
+    //  =1: V and the gate from e4m3 operands, Q and K f16. The block's first adaptive LN writes x twice (f16, and e4m3 at x16
+    //      into dt.x8); ONE persistent kernel (dgemm90::mixTile192PersistK) then runs the f16 [q | k] tiles and the e4m3
+    //      [v | gate] tiles, dealt to its CTAs by a host table. Paired kras ligand seeds and seedspread 600 / 1000: inside the
+    //      seed spread.
+    //  =3: as =1, but V leaves as V^T in e4m3 (x 2^AF3_VT8_K) for an e4m3 P x V in tok90: same kernel, a third tile kind; the
+    //      gate stays f16. Where tk90::vt8Takes(n) is false this is =1. V rounded to e4m3 measured -0.06 +- 0.05 CA pLDDT on 36
+    //      paired kras seeds (top-ranked sample -0.18 +- 0.09).
+    //  =2: all four in e4m3 from an e4m3-only x. Twice the gain, but Q and K in e4m3 is the precision drop declined earlier and
+    //      it measured -2.7 CA / -3.0 ligand pLDDT on paired kras seeds: kept as a diagnostic, never a default.
+    //  AF3_QKVG8_MIX=0: separate kernels (f16 persistent tile, then the e4m3 grids) - same bytes, slower)
+    bool qkvg8 = false, vg8 = false; uint8_t* x8 = nullptr;
+    const uint8_t* vtBlk = nullptr; float vtBlkScale = 0.f; bool vtMustRun = false;      // (=3: this block's V^T e4m3, for tok90)
+    int qkvg8Mode = 0;
+    if constexpr (std::is_same_v<T, half>) {
+      static int af3OwnQ8 = -1;
+      static const bool ownHookQ8 = (FORGET_HOOKS.push_back([] { af3OwnQ8 = -1; }), true);
+      (void)ownHookQ8;
+      if (af3OwnQ8 < 0) {
+        // Admits AlphaFold 3 and OpenBind-0 (identical 24x768x16h !noResidual !ADA_RAW !kqNorm diffusion transformer;
+        // every other family sets additional dialect flags outside this allowlist and stays 0 by default).
+        static const char* const allow[] = {
+          "trunk.dialect.translateConformers", "trunk.dialect.perAtomHeadsByRank", "trunk.dialect.centreRefConformers",
+          "trunk.dialect.templateGapWhereNoAtoms", "trunk.dialect.ccdUnknownResidue", "trunk.dialect.declaredBondLeavingAtoms",
+          "trunk.dialect.keepLigandLeavingAtoms", "trunk.dialect.dnaGapMsa", "trunk.dialect.modifiedLeavingAtEnds",
+          "trunk.dialect.mainMsaCap", "trunk.dialect.symmetriseBonds", "trunk.dialect.maskPaddedKeys",
+          "trunk.dialect.keysUidFromQueriesLayout", "trunk.dialect.padSingleCondUnknownDna", "trunk.dialect.dropTerminalAtoms"
+        };
+        af3OwnQ8 = 1;
+        for (auto& kv : M.index) {
+          if (kv.first.rfind("trunk.dialect.", 0) == 0 && kv.second.value != 0) {
+            bool ok = false;
+            for (const char* a : allow) if (kv.first == a) { ok = true; break; }
+            if (!ok) { af3OwnQ8 = 0; break; }
+          }
+        }
+      }
+      static const char* qkvg8Str = getenv("AF3_QKVG8");
+      qkvg8Mode = qkvg8Str ? atoi(qkvg8Str) : (af3OwnQ8 == 1 ? 3 : 0);
+      static const int qkvg8Min = getenv("AF3_QKVG8_MIN") ? atoi(getenv("AF3_QKVG8_MIN")) : 0;       // (rows below which it stays f16)
+      // (=1: V and the gate only. Q and K stay f16 from the f16 x; the LN writes x a second time, e4m3, where its W32 form runs)
+      vg8 = (qkvg8Mode == 1 || qkvg8Mode == 3) && !fl90::PV_HACC_HOLD && (int)grows >= qkvg8Min && fp8TriHopper() && lfmath::allowApprox() && !fl90::PV_HACC_OFF
+            && hopperKernels() && tri90::smCount() >= 114 && !noResidual && !tok && !shardedQ && !prevFused && C == 768 && Wd == 768
+            && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0 && !hasW(B + ".queryLayerNormScale") && !ADA_RAW && b > 0
+            && (((uintptr_t)at(qkvg, 4 * Wd)) & 15) == 0 && dgemm90::perm32On();
+      if (vg8) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
+      qkvg8 = qkvg8Mode == 2 && !fl90::PV_HACC_HOLD && (int)grows >= qkvg8Min && fp8TriHopper() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && hopperKernels() && tri90::smCount() >= 114
+              && !noResidual && !tok && !shardedQ && !prevFused && C == 768 && Wd == 768 && krows >= 64
+              && (ldr % 4) == 0 && (ldn % 4) == 0 && !hasW(B + ".queryLayerNormScale") && !ADA_RAW;
+      if (qkvg8) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
+    }
     if (krows) {
       if (noResidual) {
         if (nr8) ADALN_E8B = 16.f;
@@ -2854,9 +2957,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), nr8 ? reinterpret_cast<T*>(nrTn8) : at(tn, C),
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
         ADALN_E8B = 0.f;
-      } else if (!prevFused)
+      } else if (!prevFused) {
+        if (qkvg8) ADALN_E8 = 16.f;
+        if (vg8) { ADALN_X8 = x8; ADALN_X8_DONE = false; }
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
-                         at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n);
+                         at(g, ldn), at(g + C, ldn), ldn, qkvg8 ? reinterpret_cast<T*>(x8) : at(x, C), krows, C, n);
+        ADALN_E8 = 0.f;
+        if (vg8) { vg8 = ADALN_X8_DONE; ADALN_X8 = nullptr; ADALN_X8_DONE = false; }      // (no dual-output form ran: the f16 path below)
+      } else vg8 = false;
     }
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
@@ -2885,6 +2993,126 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           static const int qkvWs522 = getenv("AF3_DG_WS522") ? atoi(getenv("AF3_DG_WS522")) : 1;
           static const bool qkv200 = !(getenv("AF3_QKV256_200") && !atoi(getenv("AF3_QKV256_200")));
           const int liveRows = (!tok && mg::WORLD == 1) ? (int)rows : (int)grows;
+          if (!qDone && (qkvg8 || vg8)) {
+            struct Q8 { uint8_t* w = nullptr; float a[4]; };
+            static std::map<const half*, Q8> packedQ8;      // (by the weight, as OUT's: forgotten with it)
+            static const bool hookQ8 = (FORGET_HOOKS.push_back([] { packedQ8.clear(); }), true);
+            (void)hookQ8;
+            const half* wqh = Wh(wq);
+            auto& w8 = packedQ8[wqh];
+            if (!w8.w) {                                     // [4 Wd (n)][C (k)] e4m3, each of q, k, v, gate at its own power of two
+              const half* km = dgemm90::kMajorPerm32(wqh, C, 4 * Wd);
+              const size_t e = (size_t)Wd * C;
+              w8.w = tri90_wpool8(4 * e);
+              for (int q = 0; q < 4; ++q) {
+                const float mx = tri90::absMaxH(km + q * e, e);
+                const float sc = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+                w8.a[q] = 1.f / (16.f * sc);
+                tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km + q * e, w8.w + q * e, sc, e);
+              }
+            }
+            // (the grid: 192 x 192 tiles unless 192 x 256 fills one wave that 192 x 192 would overflow - 400 tokens, 11 x 12 = 132 CTAs.
+            //  AF3_QKVG8_TILE=0: 192 x 256; 1: 128 x 256; 2: 192 x 192)
+            static const int q8TileEnv = getenv("AF3_QKVG8_TILE") ? atoi(getenv("AF3_QKVG8_TILE")) : -1;
+            const int q8m192 = ((int)grows + 191) / 192, q8sms = dgemm90::smCount();
+            const int q8Tile = q8TileEnv >= 0 ? q8TileEnv : ((q8m192 * 12 <= q8sms && q8m192 * 16 > q8sms) ? 0 : 2);
+            if (vg8) {
+              const half* wkm16 = dgemm90::kMajorPerm32(wqh, C, 4 * Wd);
+              half* o16 = at(qkvg, 4 * Wd);
+              const int q8Mode = (qkvg8Mode == 3 && !(tokV256 && tk90::vt8Takes(n, NS, heads))) ? 1 : qkvg8Mode;      // (=3 only where exact tok90 e4m3-V consumer runs; else =1)
+              static const int qkTileEnv = getenv("AF3_QKVG8_QKT") ? atoi(getenv("AF3_QKVG8_QKT")) : -1;       // (0: 192 x 256; 2: 192 x 192)
+              static const int vgTileEnv = getenv("AF3_QKVG8_TILE") ? atoi(getenv("AF3_QKVG8_TILE")) : -1;
+              static const bool vgLate = !(getenv("AF3_QKVG8_LATE") && !atoi(getenv("AF3_QKVG8_LATE")));
+              static const bool q8Mix = !(getenv("AF3_QKVG8_MIX") && !atoi(getenv("AF3_QKVG8_MIX")));
+              const bool wave256 = q8m192 * 8 > q8sms && q8m192 * 6 <= q8sms;
+              const int qkTile = qkTileEnv >= 0 ? qkTileEnv : (wave256 ? 0 : 2);
+              const int vgTile = vgTileEnv >= 0 ? vgTileEnv : (wave256 ? 0 : 2);
+              const uint8_t* wvg = w8.w + (size_t)2 * Wd * C;
+              const uint8_t* wg8 = w8.w + (size_t)3 * Wd * C;
+              // (=3: V in the other orientation, e4m3, for tok90 - layout at dgemm90::fp8VtTileK; the gate alone stays row-major f16)
+              uint8_t* wv = nullptr; uint8_t* vt = nullptr; float vtAlpha = 0.f;
+              const int nT64 = (n + 63) / 64;
+              static const int vtK = getenv("AF3_VT8_K") ? atoi(getenv("AF3_VT8_K")) : 2;            // (stored value = v x 2^k; k=2 avoids tok90 f16 numerator overflow on 600..1400 & kras3)
+              static const int vtBn = getenv("AF3_VT8_BN") ? atoi(getenv("AF3_VT8_BN")) : 256;
+              if (q8Mode == 3) {
+                static std::map<const half*, uint8_t*> packedVt;
+                static const bool hookVt = (FORGET_HOOKS.push_back([] { packedVt.clear(); }), true);
+                (void)hookVt;
+                uint8_t*& wvp = packedVt[wqh];
+                if (!wvp) {
+                  wvp = tri90_wpool8((size_t)Wd * C);
+                  vtPackWK<<<(unsigned)(((size_t)Wd * C + 255) / 256), 256, 0, STREAM>>>(wqh, wvp, C, 4 * Wd, 2 * Wd, Wd, 1.f / (16.f * w8.a[2]));
+                }
+                wv = wvp;
+                const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
+                vt = scratch<uint8_t>("dt.vt8", vtBytes);
+                zeroOnce(vt, vtBytes);
+                {   // (zero whenever scratch generation or shape changes — belt-and-suspenders with mixTile192PersistK's stateless zero-pad)
+                  static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, int, int, int>> vtShape;
+                  auto& was = vtShape[vt];
+                  const auto now = std::make_tuple(SCRATCH_RELEASES + 1, n, NS, heads);
+                  if (was != now) { if (std::get<0>(was)) CK(cudaMemsetAsync(vt, 0, vtBytes, STREAM)); was = now; }
+                }
+                vtAlpha = w8.a[2] * exp2f((float)vtK);
+              }
+              // (AF3_QKVG8_MIX, default on: all of it in ONE persistent kernel - dgemm90::mixTile192PersistK - the f16 [q | k] tiles
+              //  and the e4m3 tiles dealt to the CTAs by a host table. =0, or no table yet inside a capture: the kernels below)
+              bool mixed = false;
+              if (q8Mix) {
+                if (q8Mode == 3)
+                  mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 2 * Wd, x8, (int)rows, wg8, Wd, 3 * Wd, w8.a + 3, Wd, o16, (int)grows,
+                                                              4 * Wd, C, liveRows, wv, vt, n, NS, heads, vtAlpha);
+                else
+                  mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 2 * Wd, x8, (int)rows, wvg, 2 * Wd, 2 * Wd, w8.a + 2, Wd, o16, (int)grows,
+                                                              4 * Wd, C, liveRows, nullptr, nullptr, n, NS, heads, 0.f);
+              }
+              if (!mixed) {
+                // ([q | k]: an f16 persistent tile over N = 2 Wd, rows 4 Wd wide - 192 x 256 where that is one wave and 192 x 192 is
+                //  not, 800 tokens; the e4m3 part behind it in its own grid, AF3_QKVG8_LATE=0 for a start wait instead of an end wait)
+                if (qkTile == 0) dgemm90::launchF16Tile192x256WsPersistLd<4, 768>(at(x, C), wkm16, o16, (int)grows, 2 * Wd, C, liveRows, 4 * Wd);
+                else             dgemm90::launchF16Tile192_3WgWsPersistLd<4, 768>(at(x, C), wkm16, o16, (int)grows, 2 * Wd, C, liveRows, 4 * Wd);
+                if (q8Mode == 3) {
+                  if (vgLate) {
+                    if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlkLate<3, 256, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd);
+                    else             dgemm90::launchFp8ZeroYTileBlkLate<3, 192, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd);
+                  } else {
+                    if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd);
+                    else             dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd);
+                  }
+                  if (vtBn == 192) {
+                    if (vgLate) dgemm90::launchFp8VtTile<192, 4, true>(wv, x8, vt, n, NS, heads, C, vtAlpha);
+                    else        dgemm90::launchFp8VtTile<192, 4, false>(wv, x8, vt, n, NS, heads, C, vtAlpha);
+                  } else {
+                    if (vgLate) dgemm90::launchFp8VtTile<256, 4, true>(wv, x8, vt, n, NS, heads, C, vtAlpha);
+                    else        dgemm90::launchFp8VtTile<256, 4, false>(wv, x8, vt, n, NS, heads, C, vtAlpha);
+                  }
+                } else if (vgLate) {
+                  if (vgTile == 1)      dgemm90::launchFp8ZeroYTileBlkLate<2, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
+                  else if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlkLate<3, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
+                  else                  dgemm90::launchFp8ZeroYTileBlkLate<3, 192, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
+                } else {
+                  if (vgTile == 1)      dgemm90::launchFp8ZeroYTileBlk<2, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
+                  else if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
+                  else                  dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
+                }
+              }
+              if (q8Mode == 3) {
+                vtBlk = vt; vtBlkScale = exp2f((float)-vtK) * (tokV256 ? 256.f : 1.f);
+                // (AF3_VT8_EXPAND, default 0: tok90_{6,5}wg_pv8tK reads tk90::TOK90_VT8 and must set TOK90_VT8_RAN; 1 = DIAG stand-in expand)
+                static const int vtExpandEnv = getenv("AF3_VT8_EXPAND") ? atoi(getenv("AF3_VT8_EXPAND")) : 0;
+                const bool vtExpand = vtExpandEnv > 0;
+                vtMustRun = !vtExpand;
+                if (vtExpand) {
+                  pdlLaunch(vtExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)vt, o16 + 2 * Wd, 4 * Wd, n, nT64, heads, exp2f((float)-vtK));
+                  vtBlk = nullptr; vtBlkScale = 0.f;
+                }
+              }
+            } else
+            if (q8Tile == 1)      dgemm90::launchFp8ZeroYTileBlk<2, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
+            else if (q8Tile == 2) dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
+            else                  dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
+            qDone = qkvEarly = true;
+          }
           if (!qDone && !getenv("AF3_QKV_HAND") && qkv256 && hopperKernels() && dgemm90::useBm128() &&
               (dgemm90::stageMask() & 4) &&
               C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
@@ -2979,6 +3207,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // (a Hopper card's FP8 forms: the attention's output e4m3 at x2 straight out of tok90 - its own instantiation - for an FP8
       // output projection below. 5CAJ is 0.02 A from the exact fold with it; emulated at x0.5 to x8 the same; x16 clips and
       // loses 4.5 pLDDT. AF3_OUT8=0 for the f16 projection)
+      tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
       o8 = nullptr;
       if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
@@ -3004,6 +3233,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         tk90::TOK90_BIASPRE = false; tk90::TOK90_V256 = false;
         if (tokV256 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to run V/256\n"); lfExit(1); }
       }
+      tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
+      if (vtMustRun && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: the token attention did not read the e4m3 V^T it was given (AF3_QKVG8=3)\n"); lfExit(1); }
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
       if (shardedQ && !tok) {   // every rank's query rows of o, each sample's
         mg::fence();
@@ -3149,6 +3380,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         if (nr8) {
           const int pm = upsw90::packMode8((int)krows, C, I, gated, !bfork);
+          // (the forked form - DT_FORK is on only inside a capture - picks another pack of the same weight. A pack made inside a
+          //  capture measures the weight's range with a sync, which a capture cannot do: make both packs on the eager step)
+          if (!capturingNow()) {
+            const int pmOther = upsw90::packMode8((int)krows, C, I, gated, bfork);
+            if (pmOther != pm) (void)upsw90::packUpW8(Wh(w1), C, I, 2, pmOther);
+          }
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm);
           upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork, pm);
           up8 = upSw90Done = true;
