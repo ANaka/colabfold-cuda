@@ -747,16 +747,23 @@ inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
 struct LayT3 {
   static constexpr int NCWG = 3, NTHR = (NCWG + 1) * 128, HTILE = 16384, NSLOT = 4;
   static constexpr int P_O = 0, XY_O = NCWG * HTILE, WOUT_O = XY_O + NCWG * HTILE, WG_O = WOUT_O + 32768;
-  static constexpr int WR_O = WG_O + 32768, F_O = WR_O + NSLOT * 16384, BAR_O = F_O + 4 * gout90::C * 4;
+  static constexpr int WR_O = WG_O + 32768, W2_O = WR_O, F_O = WR_O + NSLOT * 16384, BAR_O = F_O + 4 * gout90::C * 4;
   static constexpr int SMEM = BAR_O + (NCWG + 2 + 2 * NSLOT + 1) * 8 + 16;
   static_assert(SMEM <= 232448, "goutTrans3K shared memory");
 };
 struct LayT3E8 {
   static constexpr int NCWG = 3, NTHR = (NCWG + 1) * 128, HTILE = 16384, NSLOT = 6;
   static constexpr int P_O = 0, XY_O = NCWG * HTILE, WOUT_O = XY_O + NCWG * HTILE, WG_O = WOUT_O + 16384;
-  static constexpr int WR_O = WG_O + 16384, F_O = WR_O + NSLOT * 16384, BAR_O = F_O + 4 * gout90::C * 4;
+  static constexpr int WR_O = WG_O + 16384, W2_O = WR_O, F_O = WR_O + NSLOT * 16384, BAR_O = F_O + 4 * gout90::C * 4;
   static constexpr int SMEM = BAR_O + (NCWG + 2 + 2 * NSLOT + 1) * 8 + 16;
   static_assert(SMEM <= 232448, "goutTrans3K GO_E8 shared memory");
+};
+struct LayT3W2 {
+  static constexpr int NCWG = 3, NTHR = (NCWG + 1) * 128, HTILE = 16384, NSLOT = 2;
+  static constexpr int P_O = 0, XY_O = NCWG * HTILE, WOUT_O = XY_O + NCWG * HTILE, WG_O = WOUT_O + 16384;
+  static constexpr int WR_O = WG_O + 16384, W2_O = WR_O + NSLOT * 16384, F_O = W2_O + 65536, BAR_O = F_O + 4 * gout90::C * 4;
+  static constexpr int SMEM = BAR_O + (NCWG + 2 + 2 * NSLOT + 2) * 8 + 16;
+  static_assert(SMEM <= 232448, "goutTrans3K W2RES shared memory");
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -1799,13 +1806,15 @@ TR90_DEVI float2 ldsF2(const float* p) {
 }
 // (AB: W1 from m1p, a quarter's gate and up in ONE m64n64k32 chain - half the n32 instructions, whose floor is 13.5 ns
 // against 18 for n64 - at the same 32 registers; the tanh no longer overlaps the up product)
-template <typename PT, bool AB = false, bool W1H = false, bool GO_E8 = false>
+template <typename PT, bool AB = false, bool W1H = false, bool GO_E8 = false, bool W2RES = false>
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_constant__ PT p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  static_assert(!W2RES || (GO_E8 && AB), "goutTrans3K W2RES requires GO_E8 && AB");
   using namespace tr90;
-  using L = std::conditional_t<GO_E8, LayT3E8, LayT3>;
+  using L = std::conditional_t<W2RES, LayT3W2, std::conditional_t<GO_E8, LayT3E8, LayT3>>;
   constexpr bool EDGE = std::is_same_v<PT, ParamsTE>;
   constexpr int NHW = (tr90::I / tr90::BH) / 2, PER = 3;     // (four 128-wide hidden steps a tile: W1 gate, W1 up, W2)
+  static_assert(!W2RES || (NHW & 1) == 0, "goutTrans3K W2RES requires even NHW");
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sWout = smem + L::WOUT_O;
   uint8_t* sWg = smem + L::WG_O;
@@ -1816,6 +1825,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   uint64_t* bars = reinterpret_cast<uint64_t*>(smem + L::BAR_O);
   uint64_t *xFull = bars, *pFull = bars + L::NCWG, *pEmpty = pFull + 1;
   uint64_t *wFull = pEmpty + 1, *wEmpty = wFull + L::NSLOT, *wRes = wEmpty + L::NSLOT;
+  uint64_t *readyW2 = wRes + 1;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
@@ -1832,6 +1842,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
     barInit(pFull, 1); barInit(pEmpty, 4 * L::NCWG);
     for (int s = 0; s < L::NSLOT; ++s) { barInit(wFull + s, 1); barInit(wEmpty + s, 4 * L::NCWG); }
     barInit(wRes, 1);
+    if constexpr (W2RES) barInit(readyW2, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     if constexpr (GO_E8) {
       barExpect(wRes, 32768);
@@ -1901,18 +1912,40 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       }
     } else if (warp == 1) {
       if (p.prePair) { PDL_WAIT(); PDL_TRIGGER(); }
-    } else if (warp == 2 && lane == 0) {                // the transition's weights: W1 gate, W1 up, W2 a 128-wide step
-      const uint32_t total = (uint32_t)nIter * NHW * PER;
-      for (uint32_t w = 0; w < total; ++w) {
-        const int s = w % L::NSLOT; const uint32_t u = w / L::NSLOT;
-        if (u > 0) barWait(wEmpty + s, (u - 1) & 1);
-        const int j = (w / PER) % NHW, h = w % PER;
-        const uint32_t dst = su(smem + L::WR_O) + s * 16384;
-        barExpect(wFull + s, 16384);
-        if (h < PER - 1) {
-          if constexpr (AB) tma3(dst, &p.m1p, wFull + s, 0, 256 * j + 128 * h);
-          else tma3(dst, &p.m1e, wFull + s, 0, h * tr90::I + 128 * j);
-        } else tma3(dst, &p.m2e, wFull + s, 0, 128 * j);
+    } else if (warp == 2 && lane == 0) {                // the transition's weights: W1 gate, W1 up, (and W2 when !W2RES)
+      if constexpr (W2RES) {
+        const uint32_t totalJ = (uint32_t)nIter * NHW;
+        const uint32_t wr0 = su(smem + L::WR_O);
+        for (uint32_t u = 0; u < totalJ; ++u) {
+          const int j = (int)(u % NHW);
+          const uint32_t phE = (u - 1u) & 1u;
+          if (u > 0) barWait(wEmpty + 0, phE);
+          barExpect(wFull + 0, 16384);
+          tma3(wr0, &p.m1p, wFull + 0, 0, 256 * j);
+          if (u > 0) barWait(wEmpty + 1, phE);
+          barExpect(wFull + 1, 16384);
+          tma3(wr0 + 16384u, &p.m1p, wFull + 1, 0, 256 * j + 128);
+        }
+      } else {
+        const uint32_t total = (uint32_t)nIter * NHW * PER;
+        for (uint32_t w = 0; w < total; ++w) {
+          const int s = w % L::NSLOT; const uint32_t u = w / L::NSLOT;
+          if (u > 0) barWait(wEmpty + s, (u - 1) & 1);
+          const int j = (w / PER) % NHW, h = w % PER;
+          const uint32_t dst = su(smem + L::WR_O) + s * 16384;
+          barExpect(wFull + s, 16384);
+          if (h < PER - 1) {
+            if constexpr (AB) tma3(dst, &p.m1p, wFull + s, 0, 256 * j + 128 * h);
+            else tma3(dst, &p.m1e, wFull + s, 0, h * tr90::I + 128 * j);
+          } else tma3(dst, &p.m2e, wFull + s, 0, 128 * j);
+        }
+      }
+    } else if constexpr (W2RES) {
+      if (warp == 3 && lane == 0 && nIter > 0) {
+        barExpect(readyW2, 65536);
+        const uint32_t dstW2 = su(smem + L::W2_O);
+#pragma unroll
+        for (int j = 0; j < NHW; ++j) tma3(dstW2 + (uint32_t)j * 16384u, &p.m2e, readyW2, 0, 128 * j);
       }
     }
     __syncwarp();
@@ -2147,19 +2180,28 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       const uint32_t hInvU = *reinterpret_cast<const uint32_t*>(&hInvH);
       const uint32_t uInvU = *reinterpret_cast<const uint32_t*>(&uInvH);
       uint32_t hf8[4] = {0u, 0u, 0u, 0u};              // (outside the quarters: read by the W2 step in flight until the next wait)
+      if constexpr (W2RES) { if (it == 0) barWait(readyW2, 0); }
 #pragma unroll 1
-      for (int j = 0; j < NHW; ++j, w += 3) {
-        const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT, s3 = (w + 2) % L::NSLOT;
-        barWait(wFull + s1, (w / L::NSLOT) & 1);
-        barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
+      for (int j = 0; j < NHW; ++j, w += (W2RES ? 0 : 3)) {
+        const int s1 = W2RES ? 0 : (w % L::NSLOT);
+        const int s2 = W2RES ? 1 : ((w + 1) % L::NSLOT);
+        const int s3 = W2RES ? 0 : ((w + 2) % L::NSLOT);
+        const uint32_t ph1 = W2RES ? (uint32_t)(j & 1) : ((w / L::NSLOT) & 1u);
+        const uint32_t ph2 = W2RES ? (uint32_t)(j & 1) : (((w + 1) / L::NSLOT) & 1u);
+        barWait(wFull + s1, ph1);
+        if constexpr (!W2RES) barWait(wFull + s2, ph2);
         const uint32_t sWu = su(smem + L::WR_O);
-        const uint64_t d1 = desc(sWu + s1 * 16384), d2 = desc(sWu + s2 * 16384), d3 = desc(sWu + s3 * 16384);
+        const uint64_t d1 = desc(sWu + s1 * 16384), d2 = desc(sWu + s2 * 16384);
+        uint64_t d3;
+        if constexpr (W2RES) d3 = desc(su(smem + L::W2_O) + (uint32_t)j * 16384u);
+        else                 d3 = desc(sWu + s3 * 16384);
         const uint32_t lo1 = (uint32_t)d1, hi1 = (uint32_t)(d1 >> 32), lo2 = (uint32_t)d2, hi2 = (uint32_t)(d2 >> 32);
         const uint32_t lo3 = (uint32_t)d3, hi3 = (uint32_t)(d3 >> 32);
         auto quarter = [&](auto QC) {
           constexpr int Q = decltype(QC)::value;
           if constexpr (AB) {
             constexpr int O = (Q & 1) * 8192;
+            if constexpr (W2RES && Q == 2) barWait(wFull + 1, ph2);
             const uint32_t lo = Q < 2 ? lo1 : lo2, hi = Q < 2 ? hi1 : hi2;
             if constexpr (W1H) {
               uint32_t ab[16];
@@ -2170,7 +2212,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
               wgWait0();
               fenceR16(ab);
               fenceR4(hf8);
-              if constexpr (Q == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
+              if constexpr (!W2RES && Q == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
               if constexpr (Q == 1) { __syncwarp(); if (lane == 0) barArrive(wEmpty + s1); }
               if constexpr (Q == 3) { __syncwarp(); if (lane == 0) barArrive(wEmpty + s2); }
               uint32_t e8[8];
@@ -2196,7 +2238,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
             wgWait0();                                   // (the quarter landed; the previous quarter's W2 step retired)
             fenceF(ab);
             fenceR4(hf8);
-            if constexpr (Q == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
+            if constexpr (!W2RES && Q == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
             if constexpr (Q == 1) { __syncwarp(); if (lane == 0) barArrive(wEmpty + s1); }
             if constexpr (Q == 3) { __syncwarp(); if (lane == 0) barArrive(wEmpty + s2); }
 #pragma unroll
@@ -2238,7 +2280,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
           }
           }
           fenceR4(hf8);
-          if constexpr (Q == 0) barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
+          if constexpr (!W2RES && Q == 0) barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
           wgFence();
           if constexpr (Q == 0) downFirstE8<0>(acc, hf8, lo3, hi3, j);
           else mma128e8<32 * Q, 1>(acc, hf8, lo3, hi3);
@@ -2253,8 +2295,10 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       fenceF(acc);
       fenceR4(hf8);
     }
-    __syncwarp();
-    if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT);
+    if constexpr (!W2RES) {
+      __syncwarp();
+      if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT);
+    }
 #pragma unroll
     for (int e = 0; e < 64; ++e) acc[e] *= p.inv2;
     // ---- the transition's residual onto y, stored from XY

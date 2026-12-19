@@ -53,7 +53,18 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
   if (use3) {
     if (ab3) {
       if (goE8) {
-        if (w1h) {
+        static const int w2ResEnv = getenv("AF3_GT3_W2RES") ? atoi(getenv("AF3_GT3_W2RES")) : 1;
+        if (w2ResEnv != 0) {
+          if (w1h) {
+            static LF_TLS bool ahew = false;
+            lf_tu::setSmemOnce((goutTrans3K<PT, true, true, true, true>), ahew, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,W1H,E8,W2R>");
+            lf_tu::launchPdl((goutTrans3K<PT, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
+          } else {
+            static LF_TLS bool aew = false;
+            lf_tu::setSmemOnce((goutTrans3K<PT, true, false, true, true>), aew, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,E8,W2R>");
+            lf_tu::launchPdl((goutTrans3K<PT, true, false, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
+          }
+        } else if (w1h) {
           static LF_TLS bool ahe = false;
           lf_tu::setSmemOnce((goutTrans3K<PT, true, true, true>), ahe, (size_t)LayT3E8::SMEM, "gout90::goutTrans3K<AB,W1H,E8>");
           lf_tu::launchPdl((goutTrans3K<PT, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3E8::NTHR), (size_t)LayT3E8::SMEM, stream, usePdl, p);

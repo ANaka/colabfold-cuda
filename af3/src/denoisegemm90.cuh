@@ -1793,14 +1793,18 @@ inline int cl4Mask() {
   static const int m = getenv("AF3_CL4") ? atoi(getenv("AF3_CL4")) : 1;
   return m;
 }
+inline int zyCl12Mask() {
+  static const int m = getenv("AF3_ZY_CL12") ? atoi(getenv("AF3_ZY_CL12")) : 10;
+  return m;
+}
 template <class... KA, class... A>
-inline void clusterLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, int clX, bool usePdl, A&&... args) {
+inline void clusterLaunch2D(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, int clX, int clY, bool usePdl, A&&... args) {
   cudaLaunchAttribute at[2]{};
   int nAt = 0;
-  if (clX > 1 && (grid.x % (unsigned)clX) == 0) {
+  if ((clX > 1 || clY > 1) && (grid.x % (unsigned)clX) == 0 && (grid.y % (unsigned)clY) == 0) {
     at[nAt].id = cudaLaunchAttributeClusterDimension;
     at[nAt].val.clusterDim.x = (unsigned)clX;
-    at[nAt].val.clusterDim.y = 1;
+    at[nAt].val.clusterDim.y = (unsigned)clY;
     at[nAt].val.clusterDim.z = 1;
     ++nAt;
   }
@@ -1814,6 +1818,10 @@ inline void clusterLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, 
   cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = STREAM;
   cfg.attrs = at; cfg.numAttrs = nAt;
   CK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
+}
+template <class... KA, class... A>
+inline void clusterLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, int clX, bool usePdl, A&&... args) {
+  clusterLaunch2D(k, grid, block, smem, clX, 1, usePdl, std::forward<A>(args)...);
 }
 
 template <int BM, int ST, bool PDL = false, int KFIX = 0>
@@ -1922,6 +1930,10 @@ DG90_IMPL void launchF16Ct(const half* x, const half* wKMajor, half* out, int M,
     if constexpr (NW == 1 && BM == 152) {
       const int clX = (cl4Mask() & 1) ? 4 : 1;
       clusterLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, gr, dim3(128 * NW), smem, clX, true, p);
+    } else if ((zyCl12Mask() & 8) && N == 768 && (K == 768 || K == 1536)) {
+      const int clX = ((gr.x & 1u) == 0) ? 2 : 1;
+      const int clY = (clX == 1 && (gr.y & 1u) == 0) ? 2 : 1;
+      clusterLaunch2D(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, gr, dim3(128 * NW), smem, clX, clY, true, p);
     } else {
       pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, gr, dim3(128 * NW), smem, p);
     }
@@ -1932,6 +1944,10 @@ DG90_IMPL void launchF16Ct(const half* x, const half* wKMajor, half* out, int M,
   if constexpr (NW == 1 && BM == 152) {
     const int clX = (cl4Mask() & 1) ? 4 : 1;
     clusterLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, false>, gr, dim3(128 * NW), smem, clX, true, p);
+  } else if ((zyCl12Mask() & 8) && N == 768 && (K == 768 || K == 1536)) {
+    const int clX = ((gr.x & 1u) == 0) ? 2 : 1;
+    const int clY = (clX == 1 && (gr.y & 1u) == 0) ? 2 : 1;
+    clusterLaunch2D(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, false>, gr, dim3(128 * NW), smem, clX, clY, true, p);
   } else {
     pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, false>, gr, dim3(128 * NW), smem, p);
   }
@@ -1983,7 +1999,11 @@ inline void launchFp8NoPw(const uint8_t* x8, const uint8_t* w8, half* out, int M
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
   static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
   if constexpr (PDL) {
-    if (pdl8) pdlLaunch(fp8NoPwCtK<NW, BM, ST, true, KFIX>, gr, dim3(128 * NW), smem, p);
+    if ((zyCl12Mask() & 4) && N == 768 && (K == 768 || K == 1536)) {
+      const int clX = ((gr.x & 1u) == 0) ? 2 : 1;
+      const int clY = (clX == 1 && (gr.y & 1u) == 0) ? 2 : 1;
+      clusterLaunch2D(fp8NoPwCtK<NW, BM, ST, true, KFIX>, gr, dim3(128 * NW), smem, clX, clY, pdl8, p);
+    } else if (pdl8) pdlLaunch(fp8NoPwCtK<NW, BM, ST, true, KFIX>, gr, dim3(128 * NW), smem, p);
     else      fp8NoPwCtK<NW, BM, ST, true, KFIX><<<gr, 128 * NW, smem, STREAM>>>(p);
   } else {
     fp8NoPwCtK<NW, BM, ST, false, KFIX><<<gr, 128 * NW, smem, STREAM>>>(p);
@@ -4194,7 +4214,9 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8, half* out, 
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.alpha = alpha; p.preW = preW;
   static LF_TLS bool a = false;
   if (!a) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-  pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX>, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(128 * NW), smem, p);
+  const dim3 gr((unsigned)p.mTiles, (unsigned)(N / BN));
+  const int clY = ((zyCl12Mask() & 1) && (gr.y & 1u) == 0) ? 2 : 1;
+  clusterLaunch2D(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(128 * NW), smem, 1, clY, true, p);
 }
 
 // 1-wave PDL FP16 ZeroY GEMM (NW=1,2,3, BN=128,192,256, BK=64) with HACC support and 4-shuffle direct STG.128.
@@ -4413,7 +4435,9 @@ inline void launchF16ZeroYTile(const half* x, const half* wKMajor, half* out, in
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.alpha = alpha; p.preW = preW;
   static LF_TLS bool a = false;
   if (!a) { CK(cudaFuncSetAttribute(f16ZeroYTileK<NW, BN, ST, KFIX, SCALE, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-  pdlLaunch(f16ZeroYTileK<NW, BN, ST, KFIX, SCALE, HACC>, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(128 * NW), smem, p);
+  const dim3 gr((unsigned)p.mTiles, (unsigned)(N / BN));
+  const int clY = ((zyCl12Mask() & 2) && (gr.y & 1u) == 0) ? 2 : 1;
+  clusterLaunch2D(f16ZeroYTileK<NW, BN, ST, KFIX, SCALE, HACC>, gr, dim3(128 * NW), smem, 1, clY, true, p);
 }
 
 inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha) {
@@ -4483,18 +4507,20 @@ inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, i
     }
     return;
   }
+  const dim3 gr((unsigned)p.mTiles, (unsigned)(N / 192));
+  const int clY = ((zyCl12Mask() & 1) && (gr.y & 1u) == 0) ? 2 : 1;
   if (K == 768) {
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(fp8ZeroY192K<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-    pdlLaunch(fp8ZeroY192K<768>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
+    clusterLaunch2D(fp8ZeroY192K<768>, gr, dim3(384), smem, 1, clY, true, p);
   } else if (K == 1536) {
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(fp8ZeroY192K<1536>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-    pdlLaunch(fp8ZeroY192K<1536>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
+    clusterLaunch2D(fp8ZeroY192K<1536>, gr, dim3(384), smem, 1, clY, true, p);
   } else {
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(fp8ZeroY192K<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-    pdlLaunch(fp8ZeroY192K<0>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
+    clusterLaunch2D(fp8ZeroY192K<0>, gr, dim3(384), smem, 1, clY, true, p);
   }
 }
 
@@ -4522,22 +4548,24 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
     }
     return;
   }
+  const dim3 gr((unsigned)p.mTiles, (unsigned)(N / 192));
+  const int clY = ((zyCl12Mask() & 2) && (gr.y & 1u) == 0) ? 2 : 1;
   if (alpha != 1.f) {
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<768, false, true, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-    pdlLaunch(f16ZeroY192K<768, false, true, HACC>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
+    clusterLaunch2D(f16ZeroY192K<768, false, true, HACC>, gr, dim3(384), smem, 1, clY, true, p);
   } else if (K == 768) {
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<768, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-    pdlLaunch(f16ZeroY192K<768, false, false, HACC>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
+    clusterLaunch2D(f16ZeroY192K<768, false, false, HACC>, gr, dim3(384), smem, 1, clY, true, p);
   } else if (K == 1536) {
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<1536, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-    pdlLaunch(f16ZeroY192K<1536, false, false, HACC>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
+    clusterLaunch2D(f16ZeroY192K<1536, false, false, HACC>, gr, dim3(384), smem, 1, clY, true, p);
   } else {
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<0, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-    pdlLaunch(f16ZeroY192K<0, false, false, HACC>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
+    clusterLaunch2D(f16ZeroY192K<0, false, false, HACC>, gr, dim3(384), smem, 1, clY, true, p);
   }
 }
 
