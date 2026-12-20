@@ -796,6 +796,7 @@ struct ParamsTG {
   float q8s;
   float qhs = 0.f;   // QH: the f16 queries' scale (0 = unscaled; flash90.cuh's QH)
   float vs = 1.f;   // (FUSE_GIN.vScale: the V epilogue's factor, a power of two)
+  KvRnd rq, rk, rv;   // (KVRND16: the f16 Q / K / V words' rounding, common.cuh)
   int pf = 0;   // (AF3_TG_PF: the next tile's product loaded as soon as this one is in registers, and into registers before the
                 // q / k / v / g epilogues take its buffer - its latency was 16% of the kernel's stall samples)
   uint32_t e8kg = 0x3F003F00u; float e8io = 1.f;   // (E8: 0.5 x 2^-swg as bf16x2, 2^-swo)
@@ -1448,6 +1449,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         return;
       }
       const float vs = blk == 2 ? p.vs : 1.f;   // (V only: an exact power of two, 1 = the bytes as before)
+      const KvRnd& kr = blk == 0 ? p.rq : blk == 1 ? p.rk : p.rv;   // (KVRND16)
       const bool qh = blk == 0 && sQhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
       auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * sQhs, f.y * sQhs); } return w; };
       const bool b32k = !K8 && (blk == 1 || blk == 2) && sB32 && !isEdge;
@@ -1456,8 +1458,8 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
           const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-          *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = qhw(packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]));
-          *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = qhw(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]));
+          *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = kvRndW(qhw(packH(vs * acc[4 * nb], vs * acc[4 * nb + 1])), kr);
+          *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = kvRndW(qhw(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3])), kr);
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
@@ -1500,8 +1502,8 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
           const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
-          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u) = packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]);
-          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]);
+          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u) = kvRndW(packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]), kr);
+          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = kvRndW(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]), kr);
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
@@ -1746,6 +1748,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   FUSE_GIN.qh = false;
   if (!FUSE_GIN.k8 && FUSE_GIN.qhs > 0.f) { p.qhs = FUSE_GIN.qhs; FUSE_GIN.qh = true; }   // (QH)
   p.vs = FUSE_GIN.vScale;
+  p.rq = kvRnd16(0); p.rk = kvRnd16(1); p.rv = kvRnd16(2);
   { static const int pf = getenv("AF3_TG_PF") ? atoi(getenv("AF3_TG_PF")) : 1; p.pf = pf; }
   // (PV8T, #323: AF3_PV8=3) the attention's V once more as e4m3 V^T tiles for the PV8 flash, whole 64-key tiles only (no edge form)
   {

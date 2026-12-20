@@ -59,6 +59,7 @@ struct ParamsGG {
   float q8s;
   float qhs = 0.f;   // QH: the f16 queries' scale (0 = unscaled; flash90.cuh's QH)
   float vs = 1.f;
+  KvRnd rq, rk, rv;   // (KVRND16: the f16 Q / K / V words' rounding, common.cuh)
   bool prePair = false;
   uint64_t xProp = 0, pOutProp = 0, qkvProp = 0;
   float pOutFrac = 0.f;
@@ -780,6 +781,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         return;
       }
       const float vs = blk == 2 ? p.vs : 1.f;
+      const KvRnd& kr = blk == 0 ? p.rq : blk == 1 ? p.rk : p.rv;   // (KVRND16; blk 3, the gate, is not stored here)
       const bool qh = blk == 0 && p.qhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
       auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * p.qhs, f.y * p.qhs); } return w; };
       const bool b32k = !K8 && (blk == 1 || blk == 2) && p.blk32kOn && !(EDGE && isEdge);
@@ -789,8 +791,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         uint32_t e0[16], e1[16];
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
-          e0[nb] = qhw(packH(vs * acc[4 * nb],     vs * acc[4 * nb + 1]));
-          e1[nb] = qhw(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]));
+          e0[nb] = kvRndW(qhw(packH(vs * acc[4 * nb],     vs * acc[4 * nb + 1])), kr);
+          e1[nb] = kvRndW(qhw(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3])), kr);
         }
         stTile128(su(Ys), e0, e1, wiw, lane);
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -835,8 +837,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
           const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
-          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u) = packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]);
-          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]);
+          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u) = kvRndW(packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]), kr);
+          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = kvRndW(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]), kr);
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + cw);
@@ -1183,6 +1185,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     FUSE_GIN.qh = false;
     if (fl90::qhOn() && !k8 && FUSE_GIN.qs > 0.f) { p.qhs = FUSE_GIN.qs; FUSE_GIN.qh = true; }   // (QH: the f16 queries at the caller's scale)
     p.vs = fl90::pvHaccVScale(n, 4, 32, k8, q8);
+    p.rq = kvRnd16(0); p.rk = kvRnd16(1); p.rv = kvRnd16(2);
     FUSE_GIN.vScale = p.vs;
     FUSE_GIN.vShift = vShiftC;
     static const bool prePairOn = !(getenv("AF3_PRE_PAIR") && !atoi(getenv("AF3_PRE_PAIR")));

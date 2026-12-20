@@ -2622,6 +2622,31 @@ __device__ __forceinline__ half wRoundH(half h, int rnd) {
 // 11-14: trunk -0.64%, all-atom pLDDT 85.88 -> 86.23, no loss in that check; AF3_WROUND16_SITES=15 for the diffusion sites alone): AF3_WROUND16 = t (0..6, default 5 since
 // C169: 5 mantissa bits kept; 0 off everywhere; the diffusion sites), AF3_WROUND16_TRUNK = the trunk site's t (default 3), AF3_WROUND16_SITES = mask (default 31); 0 unless
 // level 2 in a 16-bit process
+// KVRND16 (claude, level 2, 16-bit pair stack only): the triangle attention's f16 K / V (and optionally Q) words rounded to 10 - t
+// mantissa bits at their producers (toutGin90K / goutgGin90K epilogues) - flash's B operands, whose bit activity is part of the
+// tensor-core energy the 700 W cap meters. Packed RNE on f16x2 words: (w + 2^(t-1) - 1 + ((w >> t) & 0x00010001)) & mask, and a lane
+// pair with a lane at or above 64,512 in magnitude (or inf / NaN) keeps its unrounded bits (no new inf). Off: a = t = 0, m = ~0 (the word unchanged). GH200 1,400 16a2 R10 S5 200, 8 fresh
+// seeds: K2 V5 trunk -0.67%, all-atom pLDDT +0.10 +- 0.08 paired (K3 V3 +0.17, V5 alone +0.11); 1,000 seeds 11-14 -0.015.
+// AF3_KRND16 = t for K (default 2), AF3_VRND16 = t for V (default 5), AF3_QRND16 = t for Q (default 0); 0..6, 0 = off.
+struct KvRnd { uint32_t a = 0u, m = ~0u; int t = 0; };
+__device__ __forceinline__ uint32_t kvRndW(uint32_t w, const KvRnd& r) {
+  const uint32_t x = (w + r.a + ((w >> r.t) & (r.t ? 0x00010001u : 0u))) & r.m;
+  // (ChatGPT's pair guard: both lanes below 64,512 in magnitude - the first round-to-nearest midpoint to inf at the worst t = 6 -
+  //  keep the rounded pair; otherwise (an outlier, inf or NaN in either lane; NaN compares false) the original pair, so no carry
+  //  from a wrapped lane can leak)
+  return __hblt2(__habs2(*reinterpret_cast<const __half2*>(&w)), __half2half2(__ushort_as_half((unsigned short)0x7be0u))) ? x : w;
+}
+inline KvRnd kvRnd16(int which) {   // (0 Q, 1 K, 2 V)
+  static const int tq = getenv("AF3_QRND16") ? std::min(std::max(atoi(getenv("AF3_QRND16")), 0), 6) : 0;
+  static const int tk = getenv("AF3_KRND16") ? std::min(std::max(atoi(getenv("AF3_KRND16")), 0), 6) : 2;
+  static const int tv = getenv("AF3_VRND16") ? std::min(std::max(atoi(getenv("AF3_VRND16")), 0), 6) : 5;
+  const int t = which == 0 ? tq : which == 1 ? tk : tv;
+  KvRnd r;
+  if (!t || fp8TriHopper() || !lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return r;
+  const uint32_t h = (1u << (t - 1)) - 1u, m = (0xffffu << t) & 0xffffu;
+  r.a = h | h << 16; r.m = m | m << 16; r.t = t;
+  return r;
+}
 inline int wRound16(int site) {
   static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 6 ? v : 0; }();
   static const int tT = [] { const char* e = getenv("AF3_WROUND16_TRUNK"); const int v = e ? atoi(e) : 3; return v >= 0 && v <= 6 ? v : 0; }();
