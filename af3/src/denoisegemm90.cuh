@@ -2370,29 +2370,32 @@ f16ZeroY192x96K(const __grid_constant__ ZeroYP p) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
     fence_barrier_init();
-    if (nch > 0) {
-      mbar_expect(bars + 0, SB);
-      tma_load_2d(sB, &p.tmW, bars + 0, 0, n0);
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, bars + s, s * BK, n0);
+      }
     }
   }
   PDL_WAIT();
   PDL_TRIGGER();
   if (tid == 0) {
     if (nch > 0) {
-      tma_load_2d(sA,                    &p.tmX, bars + 0, 0, m0);
-      tma_load_2d(sA + 96 * BK * 2,      &p.tmX, bars + 0, 0, m0 + 96);
+      tma_load_2d(sA,               &p.tmX, bars + 0, 0, m0);
+      tma_load_2d(sA + 96 * BK * 2, &p.tmX, bars + 0, 0, m0 + 96);
     }
+  }
+  __syncthreads();
+  if (tid == 32) {
 #pragma unroll
     for (int s = 1; s < ST; ++s) {
       if (s < nch) {
-        mbar_expect(bars + s, SB);
-        tma_load_2d(sB + s * BB,               &p.tmW, bars + s, s * BK, n0);
         tma_load_2d(sA + s * AB,               &p.tmX, bars + s, s * BK, m0);
         tma_load_2d(sA + s * AB + 96 * BK * 2, &p.tmX, bars + s, s * BK, m0 + 96);
       }
     }
   }
-  __syncthreads();
 
   const uint64_t dA0 = desc_sw128(smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK * 2));
   const uint64_t dB0 = desc_sw128(smem_u32(sB));
@@ -4090,7 +4093,15 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
       for (int s = 0; s < ST; ++s) mbar_init(bars + ST + s, 4 * NW);
     }
     fence_barrier_init();
-    if (nch > 0) {
+    if constexpr (NW == 1) {
+#pragma unroll
+      for (int s = 0; s < ST; ++s) {
+        if (s < nch) {
+          mbar_expect(bars + s, SB);
+          loadB(s, s);
+        }
+      }
+    } else if (nch > 0) {
       mbar_expect(bars + 0, SB);
       loadB(0, 0);
     }
@@ -4099,16 +4110,26 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   PDL_TRIGGER();
   if (tid == 0) {
     if (nch > 0) loadA(0, 0);
+    if constexpr (NW > 1) {
 #pragma unroll
-    for (int s = 1; s < ST; ++s) {
-      if (s < nch) {
-        mbar_expect(bars + s, SB);
-        loadB(s, s);
-        loadA(s, s);
+      for (int s = 1; s < ST; ++s) {
+        if (s < nch) {
+          mbar_expect(bars + s, SB);
+          loadB(s, s);
+          loadA(s, s);
+        }
       }
     }
   }
   __syncthreads();
+  if constexpr (NW == 1) {
+    if (tid == 32) {
+#pragma unroll
+      for (int s = 1; s < ST; ++s) {
+        if (s < nch) loadA(s, s);
+      }
+    }
+  }
 
   const uint64_t dA0 = desc_sw128(smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK));
   const uint64_t dB0 = desc_sw128(smem_u32(sB));
@@ -4828,7 +4849,22 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
       std::sort(cand.begin(), cand.end());
       for (float B : cand) if (B > 0.f && fits(B, &js)) { budget = B; break; }
     }
-    if (budget > 0.f) {
+    static const bool vtShortEnv = !(getenv("AF3_QKVG8_VTSHORT") && !atoi(getenv("AF3_QKVG8_VTSHORT")));
+    const int tShort = E / grid, hLong = E % grid;
+    const bool useVtShort = vtShortEnv && F == 0 && qk8 && tvt > 0 && grid == 132 && hLong > 0 &&
+                            tShort >= 4 && (grid - hLong) * tShort >= tvt;
+    if (useVtShort) {
+      // ChatGPT #400: bucket eT by {1 (gate), 3 (qk8), 2 (V^T)} and deal long CTAs [0, hLong) first
+      // so all expensive V^T tiles land on short CTAs [hLong, grid), trimming the 1400 8a2 critical tail.
+      std::vector<int32_t> ord;
+      ord.reserve(E);
+      for (int k : {1, 3, 2}) for (int32_t c : eT) if ((c & 3) == k) ord.push_back(c);
+      int pos = 0;
+      for (int r = 0; r < tShort + 1; ++r)
+        for (int i = 0; i < hLong; ++i) { lst[i].push_back(ord[pos++]); load[i] += c8; }
+      for (int r = 0; r < tShort; ++r)
+        for (int i = hLong; i < grid; ++i) { lst[i].push_back(ord[pos++]); load[i] += c8; }
+    } else if (budget > 0.f) {
       int fi = 0;
       for (int i = 0; i < grid; ++i) for (int j = 0; j < js[i]; ++j) { lst[i].push_back(fT[fi++]); load[i] += 1.f; }
       for (int e = 0; e < E; ++e) {              // (an e4m3 tile to the least loaded CTA that still has room under the budget)
