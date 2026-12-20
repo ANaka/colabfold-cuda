@@ -357,6 +357,14 @@ __global__ void interChainLogitsK(float* logits, const float* inter, const int* 
 }
 // p16: the pair and the trunk's pair bf16 (TRUNK_PAIR16) - and `pair` may BE the trunk's pair: its only read is the
 // row-wise LayerNorm, which a warp does row by row, reading a row before writing it
+// The head's target_feat projections (AF3's left and right, boltz2's four) are a fold's alone, the same for every sample: a
+// caller that runs one fold's samples back to back sets CONF_REUSE around them and clears CONF_HELD before the first, and the
+// first sample's are kept for the rest - only in a private buffer (no shared slot) and never under rf3's global norm, whose
+// target_feat is renormalised a call (merge review R52)
+inline LF_TLS bool CONF_REUSE = false, CONF_HELD = false;
+inline bool confHold(const char* name, size_t bytes) {
+  return CONF_REUSE && !M.flag("trunk.dialect.confidenceGlobalNorm") && !sharedFamily(name, bytes);
+}
 inline void boltz2Reembed(float* pair, float* single, const float* trunkPair, const float* trunkSingle,
                           const float* targetFeat, const float* pseudoBeta, const float* pairMask, int n, int C, int Cs, int F,
                           bool p16 = false) {
@@ -375,7 +383,8 @@ inline void boltz2Reembed(float* pair, float* single, const float* trunkPair, co
     Idev("batch.features.entityId"), Idev("batch.features.symId"), W(R + "relPosProject"), pair, n, C, 32, 2));
   float* lrp = scratch<float>("conf.lrp", 4 * (size_t)n * C);
   float *left = lrp, *right = lrp + (size_t)n * C, *p1 = lrp + 2 * (size_t)n * C, *p2 = lrp + 3 * (size_t)n * C;
-  {
+  const bool hold = confHold("conf.lrp", 4 * (size_t)n * C * sizeof(float));
+  if (!(hold && CONF_HELD)) {
     std::string w4 = concatColumns(R + "lrp12~stack", 1, {{R + "leftTargetFeatProject", F * C, false},
                                                           {R + "rightTargetFeatProject", F * C, false},
                                                           {R + "sToZProdIn1", F * C, false},
@@ -386,6 +395,7 @@ inline void boltz2Reembed(float* pair, float* single, const float* trunkPair, co
        (long long)n * C, 4, F32_TF32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
        F32_TF32 ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
   }
+  CONF_HELD = hold;
   if (lenW(R + "distogramFeatProject") != (size_t)64 * C) { fprintf(stderr, "the reembed distogram is not 64 bins\n"); lfExit(1); }
   int* bins = scratch<int>("conf.bin", pairs);
   reembedBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, bins, n);
@@ -649,7 +659,8 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     targetFeat = tf;
   }
   float* lr = scratch<float>("conf.lr", 2 * (size_t)n * C); float *left = lr, *right = lr + (size_t)n * C;
-  {
+  const bool hold = confHold("conf.lr", 2 * (size_t)n * C * sizeof(float));
+  if (!(hold && CONF_HELD)) {
     std::string w2 = concatColumns(P + ".lrTargetFeat~stack", 1, {{P + ".leftTargetFeatProject", F * C, false},
                                                                   {P + ".rightTargetFeatProject", F * C, false}});
     const float one = 1.f, zero = 0.f;
@@ -658,6 +669,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
        (long long)n * C, 2, F32_TF32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
        F32_TF32 ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
   }
+  CONF_HELD = hold;
   // (rf3: its two dropped s_inputs columns at their normalised value -mean/std, through their own rows - the same on every
   // token; gn.stat still holds target_feat's statistics)
   if (M.flag("trunk.dialect.confidenceGlobalNorm") && hasW(P + ".leftTargetFeatProjectAbsent")) {

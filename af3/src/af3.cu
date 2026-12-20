@@ -1145,6 +1145,7 @@ static int foldMain(int argc, char** argv) {
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
     foldAtoms();                     // (built here, before any thread reads it)
+    CONF_REUSE = true; CONF_HELD = false;      // (the samples' heads share their target_feat projections: confidence.cuh)
     for (int k = 0; k < (int)cn; ++k) {
       const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
       std::vector<float> xk(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
@@ -1260,6 +1261,7 @@ static int foldMain(int argc, char** argv) {
                            dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered);
       }));
     }
+    CONF_REUSE = false; CONF_HELD = false;
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
     for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
