@@ -686,18 +686,39 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   const int* res = M.i("batch.residueIndex");
   const float* seq = M.f("batch.seqMask");
   auto chainId = [](int a) { return chainLabel(a); };   // (the job's own ids: structure.h)
-  // into one buffer and out in one write: a fprintf a number was 27 ms of every sample's file (two 261 x 261
+  // into buffers and out in one pass: a fprintf a number was 27 ms of every sample's file (two 261 x 261
   // matrices); std::to_chars's fixed precision rounds exactly as "%.2f" does, so the bytes are the same
+  // (a matrix's rows formatted in ordered ranges on threads of their own, each range its own buffer, and the buffers
+  // written in order - the bytes one thread wrote: one thread was 10.5 s for two 8,000 x 8,000 matrices)
+  std::vector<std::string> parts;      // (what is written before j, in order)
   std::string j;
-  j.reserve((size_t)n * n * 14 + order.size() * 16 + 4096);
-  auto fixed2 = [&](float v) { char b[64]; auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::fixed, 2); j.append(b, r.ptr); };
+  j.reserve(order.size() * 16 + 4096);
+  auto fixed2to = [](std::string& s, float v) {
+    char b[64]; auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::fixed, 2); s.append(b, r.ptr);
+  };
+  auto fixed2 = [&](float v) { fixed2to(j, v); };
   auto matrix = [&](const std::vector<float>& m) {
     j += "[";
-    for (int i = 0; i < n; ++i) {
-      j += i ? ",\n  [" : "[";
-      for (int c = 0; c < n; ++c) { if (c) j += ", "; fixed2(m[(size_t)i * n + c]); }
-      j += "]";
-    }
+    parts.push_back(std::move(j));
+    j = std::string();
+    const int workers = (int)std::max<size_t>(1, std::min<size_t>({ (size_t)std::max(1u, std::thread::hardware_concurrency()),
+                                                                     16, (size_t)n / 64 }));
+    const size_t first = parts.size();
+    parts.resize(first + workers);
+    auto rows = [&](int w) {
+      std::string& s = parts[first + w];
+      const int i0 = (int)((size_t)n * w / workers), i1 = (int)((size_t)n * (w + 1) / workers);
+      s.reserve((size_t)(i1 - i0) * n * 7 + 16);
+      for (int i = i0; i < i1; ++i) {
+        s += i ? ",\n  [" : "[";
+        for (int c = 0; c < n; ++c) { if (c) s += ", "; fixed2to(s, m[(size_t)i * n + c]); }
+        s += "]";
+      }
+    };
+    std::vector<std::thread> pool;
+    for (int w = 1; w < workers; ++w) pool.emplace_back(rows, w);
+    rows(0);
+    for (auto& t : pool) t.join();
     j += "]";
   };
   j += "{\"atom_chain_ids\": [";
@@ -712,8 +733,9 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   j += "],\n \"token_res_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += std::to_string(res[i]); }
   j += "]}\n";
+  parts.push_back(std::move(j));
   FILE* f = openOut(stem + "_confidences.json", "w");
-  fwrite(j.data(), 1, j.size(), f);
+  for (const std::string& part : parts) fwrite(part.data(), 1, part.size(), f);
   fclose(f);
 
   // the chains, by asym id; chain_pair_iptm, chain_ptm and chain_iptm as AlphaFold 3 defines them (cpp/featurise/ptm.h,
