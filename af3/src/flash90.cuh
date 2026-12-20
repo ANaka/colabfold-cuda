@@ -3650,7 +3650,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         }
         const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
         const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
-        const uint32_t start = sBaseR + (uint32_t)s * startStepS;
+        // (fable: the step's PV descriptors as ONE 64-bit base plus positive constants. The low word of chunk kk is
+        // start + kk x (64 - (64 << 16)): address field up, ones-plane LBO field down, both 14 bits, so every word is below 2^30.
+        // The base is the last chunk's word, masked to those 30 bits (a no-op on the value); ptxas then sees that the high word
+        // never changes and emits one UIADD3.64 a product in place of a 32-bit add and a re-materialised high word. Same values.)
+        constexpr uint32_t VD_DN = (64u << 16) - 64u;
+        const uint32_t vMin = (sBaseR + (uint32_t)s * startStepS - (uint32_t)(N / 16 - 1) * VD_DN) & 0x3fffffffu;
+        const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
         acc.fence();
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
@@ -3663,7 +3669,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         wgFence();
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
-          const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
+          const uint64_t vd = vdMin + (uint64_t)((uint32_t)(N / 16 - 1 - kk) * VD_DN);
           acc.mma(S + 4 * kk, vd);
         }
         wgCommit();
@@ -4962,11 +4968,59 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             for (int i = 0; i < 16; ++i) carry[i] = biasReg[i];
             issueQK_BS(2, curS, carry);
             wgWait0(); fenceR(carry);
-            softmaxPV_BS(2, curS, carry, a2, peaks2, thresh2, bFold2, ovfPack, firstTag, curW);
-            issueQK_BS(3, curS, biasReg);
-            asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-            fenceR(carry); a2.fence();
-            wgWait0(); fenceR(biasReg);
+            {
+              // ChatGPT #510 CTL: fuse PV2 + QK3 into one commit group + wait0 (bit-exact, DEPBAR 32->28, ARRIVE 80->76)
+              constexpr bool IS_FIRST = decltype(firstTag)::value;
+              constexpr int N = decltype(curW)::value;
+              __half2 x0 = asH2(carry[0]), x1 = asH2(carry[1]);
+#pragma unroll
+              for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(carry[2 * nb])); x1 = __hmax2_nan(x1, asH2(carry[2 * nb + 1])); }
+              if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(thresh2)) | __hgtu2_mask(x1, __high2half2(thresh2)))) {
+                __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+                both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+                both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+                const float thOff = p.use195 ? 8.5f : 4.5f;
+                const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
+                __half2 cOld = kLow;
+                if constexpr (!IS_FIRST) { cOld = __hsub2(thresh2, kOff); both = __hmax2_nan(both, cOld); }
+                const float2 nf = __half22float2(both);
+                if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfPack |= (1u << 4);
+                if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfPack |= (2u << 4);
+                const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+                if constexpr (!IS_FIRST) {
+                  uint32_t sc;
+                  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+                      : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+                  asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+                  const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+                  a2.scaleH(__low2half2(sch), __high2half2(sch));
+                }
+                thresh2 = __hadd2(cNew, kOff);
+                bFold2 = foldB192s(asU32(__hmax2(cNew, kLow)));
+              }
+              const uint32_t b0 = asU32(__low2half2(asH2(bFold2)));
+              const uint32_t b1 = asU32(__high2half2(asH2(bFold2)));
+              constexpr uint32_t VD_DN = (64u << 16) - 64u, VD_RDN = 0u - startStepR;
+              const uint32_t vMin = (startBaseBs + (uint32_t)curS * startStepS - 3u * VD_RDN - 3u * VD_DN) & 0x3fffffffu;
+              const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
+              a2.fence(); fenceR(biasReg);
+#pragma unroll
+              for (int kk = 0; kk < N / 16; ++kk) {
+                carry[4 * kk + 0] = ex2h2Fold192s(carry[4 * kk + 0], b0);
+                carry[4 * kk + 2] = ex2h2Fold192s(carry[4 * kk + 2], b0);
+                carry[4 * kk + 1] = ex2h2Fold192s(carry[4 * kk + 1], b1);
+                carry[4 * kk + 3] = ex2h2Fold192s(carry[4 * kk + 3], b1);
+                asm volatile("" : "+r"(carry[4 * kk + 0]), "+r"(carry[4 * kk + 1]), "+r"(carry[4 * kk + 2]), "+r"(carry[4 * kk + 3]) :: "memory");
+                wgFence();
+                const uint64_t vd = vdMin + (uint64_t)(1u * VD_RDN + (uint32_t)(3 - kk) * VD_DN);
+                a2.mma(carry + 4 * kk, vd);
+              }
+              const uint64_t kd3 = kdBs0 + (uint64_t)((uint32_t)curS * (STG >> 4) + 3u * (KV_ROW >> 4));
+              const uint64_t qa3 = qaBs0 + (uint64_t)(3u * (4096u >> 4));
+              mmaS_SS(biasReg, qa3, kd3); mmaS_SS(biasReg, qa3 + 2ull, kd3 + 2ull);
+              wgCommit();
+              wgWait0(); fenceR(carry); a2.fence(); fenceR(biasReg);
+            }
             if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty); }
             softmaxPV_BS(3, curS, biasReg, a3, peaks3, thresh3, bFold3, ovfPack, firstTag, curW);
             if constexpr (decltype(hasNext)::value) {
