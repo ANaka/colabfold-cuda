@@ -2355,6 +2355,7 @@ __global__ void addQBiasK(T* qkvg, const float* b, int n, int Wd, int ldn = 0) {
   size_t i = t / Wd; int c = (int)(t % Wd);
   qkvg[i * 4 * Wd + c] = fromF<T>(toF(qkvg[i * 4 * Wd + c]) + b[c]);
 }
+#include "stattn.cuh"
 template <class T>
 __global__ void gateK(T* o, const T* qkvg, int n, int Wd, float gateBias = 0.f) {
   if constexpr (std::is_same_v<T, half>) {
@@ -2534,6 +2535,17 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
   else
     layerNorm2<float, T>(single, nrm, n, Cs, A + ".layerNormScale", A + ".layerNormOffset");
   linear<T, T>(nrm, qkvg, n, Cs, 4 * Wd, qkvgWeight(A, Cs, Wd, false));
+  if constexpr (std::is_same_v<T, half>) {
+    // (f16, 24-wide heads, K and V whole in shared memory: the bias, scores, softmax, P V and gate in one kernel - stattn.cuh,
+    // merge review R50 - and no [heads][n][n] scores or probabilities)
+    if (stattn::applies(n, d)) {
+      T* o = scratch<T>("st.o", (size_t)n * Wd);
+      stattn::run(qkvg, W(A + ".qBias"), pl, seqMask, o, n, heads, d, gateBias);
+      linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
+      singleTransition();
+      return;
+    }
+  }
   const size_t qbElems = vecQ ? (size_t)n * (Wd >> 3) : (size_t)n * Wd;
   const size_t qbPadElems = vecQ ? (size_t)(n + (ldn - n) * 4) * (Wd >> 3) : qbElems;
   addQBiasK<T><<<blocks(qbPadElems), 256, 0, STREAM>>>(qkvg, W(A + ".qBias"), n, Wd, ldn);
