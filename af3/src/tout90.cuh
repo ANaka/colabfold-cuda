@@ -731,6 +731,7 @@ struct FuseGin {
   float vScale = 1.f;   // (V written as vScale x V: flash90's half P[V|1] accumulators' headroom, undone in its write-out;
                         // 1 whenever the consumer is not a half-accumulator flash90 form - fl90::GATE_OUT decides both)
   float qhs = 0.f; bool qh = false;   // (QH, flash90.cuh: qhs armed by the caller = the f16 queries' scale; qh = they were written so)
+  float vShift = 0.f;   // (V shift, gout90::qkvVShift: set by toutGin where its folded q|k|v rows carried it; last, the caller's initializer is positional)
 };
 inline LF_TLS FuseGin FUSE_GIN;
 // (claude, E8 - above toutg90K: the caller's 8-bit triangle sets E8_WANT around runGated; --approx only, AF3_TOUT_E8=0/1 overrides)
@@ -1704,7 +1705,8 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, lm >= 2 ? fg.w : ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 },
                      { (uint64_t)C * 2, (uint64_t)C * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   if (lm == 3) {                  // (q|k|v: rows 0..383 of Wq, K-major, zero-sum folded; the bias heads' 8 rows likewise)
-    p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gout90::foldZeroSumRows(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin),
+    FUSE_GIN.vShift = gout90::qkvVShift(FUSE_GIN.vScale);   // (the folded 384-row path only: flash90 subtracts what was folded)
+    p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gout90::foldZeroSumRows(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, gout90::qkvKShift(), FUSE_GIN.vShift * (1.f / 32.f)),
                          { (uint64_t)C, 384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gout90::foldZeroSumRows(FUSE_GIN.Wb, 16, 0, 8, FUSE_GIN.g_gin, FUSE_GIN.b_gin),
                        { (uint64_t)C, 8, 1 }, { (uint64_t)C * 2, (uint64_t)8 * C * 2 }, { 64, 8, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

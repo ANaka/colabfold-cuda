@@ -2300,6 +2300,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.q8 = tout90::FUSE_GIN.q8;
           fl90::GATE_OUT.qh = tout90::FUSE_GIN.qh; if (fl90::GATE_OUT.qh) fl90::GATE_OUT.qs = tout90::FUSE_GIN.qhs;   // (QH)
           fl90::GATE_OUT.vScale = tout90::FUSE_GIN.vScale;
+          fl90::GATE_OUT.vShift = tout90::FUSE_GIN.vShift;
           fl90::GATE_OUT.Wq = tout90::FUSE_GIN.Wq;
           fl90::GATE_OUT.gamma = tout90::FUSE_GIN.g_gin;
           fl90::GATE_OUT.beta = tout90::FUSE_GIN.b_gin;
@@ -2314,6 +2315,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.q8 = gout90::FUSE_GIN.q8;
           fl90::GATE_OUT.qh = gout90::FUSE_GIN.qh; if (fl90::GATE_OUT.qh) fl90::GATE_OUT.qs = gout90::FUSE_GIN.qs;   // (QH)
           fl90::GATE_OUT.vScale = gout90::FUSE_GIN.vScale;
+          fl90::GATE_OUT.vShift = gout90::FUSE_GIN.vShift;
           fl90::GATE_OUT.Wq = gout90::FUSE_GIN.WqCol;
           fl90::GATE_OUT.gamma = gout90::FUSE_GIN.gmQ;
           fl90::GATE_OUT.beta = gout90::FUSE_GIN.btQ;

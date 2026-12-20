@@ -18,6 +18,7 @@ struct FuseGin {
   float qs = 0.f;
   float vScale = 1.f;
   bool qh = false;   // (QH: the f16 queries were written times qs)
+  float vShift = 0.f;   // (V shift: the V this producer wrote is V + vShift, flash90 subtracts it - set only where the folded q|k|v rows carried it)
 };
 inline LF_TLS FuseGin FUSE_GIN;
 
@@ -1007,7 +1008,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 
 // Zero-sum LayerNorm fold (c = 0.25): folds gamma and beta into K-major [N][C] half weight rows n0..n0+N-1.
 __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
-                                 const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
+                                 const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst, float kshift, float vshift) {
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
   const float a = g[k] * w;
@@ -1018,27 +1019,60 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
   if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
   __syncthreads();
   const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
-  dst[(size_t)n * C + k] = __float2half_rn(a + delta);
+  dst[(size_t)n * C + k] = __float2half_rn(a + delta + (n0 + n >= 128 && n0 + n < 256 ? kshift : n0 + n >= 256 && n0 + n < 384 ? vshift : 0.f));
 }
-inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b) {
+// K shift (level 2): the attention's K channels of a folded q|k|v (rows 128..255) raised by c / 32 a weight, which raises every K
+// by c (the folded input sums to 32). Each query's logits move by the one constant q.c, so the softmax is unchanged in exact
+// arithmetic; the K operand of the flash's QK product is then positive and in a narrow range (|K| ~ 0.5-0.7 sd), which lowers its
+// switching energy, and under the 700 W cap that energy is time. Measured (GH200, 1,400 tokens, R10): trunk -0.73% 8-bit, -0.32%
+// 16-bit; top-ranked sample's mean CA pLDDT over seeds 11-14, 8-bit: 1,400 90.04 -> 90.02 (seed range 89.91-90.13), 600 90.56 ->
+// 90.53 (90.47-90.71). K leans positive after the shift, it is not guaranteed positive. The mode is the process's precision
+// (fp8TriHopper), c = AF3_KSHIFT8 / AF3_KSHIFT16 (0: off; outside 0..16 ignored), and a replay with the half-accumulator plans
+// off (PV_HACC_OFF / HOLD) runs unshifted (its own folded rows: the shift is in the key).
+inline float kshiftEnv(const char* name, float unset = 4.f) {
+  const char* e = getenv(name);
+  if (!e) return unset;
+  const float c = (float)atof(e);
+  return std::isfinite(c) && c >= 0.f && c <= 16.f ? c : 0.f;
+}
+inline float qkvKShift() {
+  static const float c16 = kshiftEnv("AF3_KSHIFT16"), c8 = kshiftEnv("AF3_KSHIFT8");
+  if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return 0.f;
+  return (fp8TriHopper() ? c8 : c16) * (1.f / 32.f);
+}
+// V shift (level 2, fable): the V channels (rows 256..383) raised the same way, so the producers store (V + c) x vScale and the
+// flash's larger product, P [V | 1], sees a positive narrow-range B operand too. The softmax weights sum to 1, so the output is
+// O / l + c and flash90's half-accumulator write-outs subtract c (PVAcc::packOut, Params::vsub): exact algebra, the numeric
+// change is the half accumulators' rounding of 4 + v in place of v. Measured (GH200, 16-bit, 1,400 tokens): trunk -0.83% alone,
+// -1.35% with the K shift (R2, 8 warm folds an arm); R10 total -0.62% / -1.01%; CA pLDDT 89.72 -> 89.75 / 90.34, no overflow
+// redo; 600 tokens within noise. Returns c in V's own units (the fold takes c / 32); zero unless the caller's plan has the
+// half-accumulator consumer (vScale != 1), and the producer hands the value it folded to the consumer (FuseGin::vShift ->
+// fl90::GateOut::vShift -> Params::vsub), never a second read of the environment. c = AF3_VSHIFT16 (default 4) / AF3_VSHIFT8
+// (default 0: not yet checked against seed spread in 8-bit, where V is e4m3).
+inline float qkvVShift(float vScalePlan) {
+  static const float c16 = kshiftEnv("AF3_VSHIFT16"), c8 = kshiftEnv("AF3_VSHIFT8", 0.f);
+  if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || vScalePlan == 1.f) return 0.f;
+  return fp8TriHopper() ? c8 : c16;
+}
+inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kshift = 0.f, float vshift = 0.f) {
   struct Key {
-    const half* w; int ldN, n0, N; const float *g, *b;
-    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b); }
+    const half* w; int ldN, n0, N; const float *g, *b; float ks, vs;   // (the K and V shifts are part of the key: shifted rows never share)
+    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ks, vs) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ks, o.vs); }
   };
   static LF_TLS std::map<Key, half*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
-  const Key key{ src, ldN, n0, N, g, b };
+  const Key key{ src, ldN, n0, N, g, b, kshift, vshift };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
   half* d; CK(cudaMalloc(&d, (size_t)N * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d);
+  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kshift, vshift);
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
-    foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d);
+    foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d, kshift, vshift);
     CK(cudaStreamSynchronize(side));
   }
   return made[key] = d;
@@ -1081,9 +1115,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     const half* woutKm = ptc::kMajor(Wout, C, C);
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, woutKm,
                       { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    float vShiftC = 0.f;
     if (ggFold) {
       const half* wgF = foldZeroSumRows(go.Wq, gin90::NQ, 384, 128, go.gamma, go.beta);
-      const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ);
+      vShiftC = qkvVShift(fl90::pvHaccVScale(n, 4, 32, k8, q8));   // (the folded 384-row path only)
+      const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, qkvKShift(), vShiftC * (1.f / 32.f));
       if (k8 && q8 && goutE8On()) {
         auto wo8 = packGoE8(woutKm);
         auto wg8 = packGoE8(wgF);
@@ -1129,6 +1165,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     if (fl90::qhOn() && !k8 && FUSE_GIN.qs > 0.f) { p.qhs = FUSE_GIN.qs; FUSE_GIN.qh = true; }   // (QH: the f16 queries at the caller's scale)
     p.vs = fl90::pvHaccVScale(n, 4, 32, k8, q8);
     FUSE_GIN.vScale = p.vs;
+    FUSE_GIN.vShift = vShiftC;
     static const bool prePairOn = !(getenv("AF3_PRE_PAIR") && !atoi(getenv("AF3_PRE_PAIR")));
     p.prePair = prePairOn;
     p.xProp = goutL2Prop((goutL2Mask() & 1) ? 1 : 0);

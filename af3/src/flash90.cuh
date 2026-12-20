@@ -58,6 +58,7 @@ struct GateOut {
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
   bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)
   float vScale = 1.f;        // (V written as vScale x V for PV_HACC headroom, undone in flash90 PV_HACC write-out; 1 whenever unscaled)
+  float vShift = 0.f;        // (V written as V + vShift, gout90::qkvVShift: subtracted in the PV_HACC write-outs; 0 whenever the producer folded none)
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 inline LF_TLS GateOut GATE_OUT;
@@ -297,6 +298,7 @@ struct Params {
   void* out; const float* qBias;
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale, outSc;
+  float vsub = 0.f;          // (the producer's V shift, subtracted by PVAcc::packOut: O x inv - vsub)
   bool noGate;               // (GATE_OUT: no gate tiles, O left ungated)
   bool qPre = false;         // (QH: the queries arrive scaled)
   bool use195 = false;       // (ChatGPT #195 + #230b i1: ONES=1/256, outSc=1.0, threshold=c+9.5)
@@ -589,9 +591,9 @@ template <> struct PVAcc<false> {
   }
   FL90_DEVI void mma(const uint32_t* a, uint64_t b) { mmaOL(l, o, a, b); }
   FL90_DEVI float inv(int side, float num = 1.f) const { return num / (side ? l[2] : l[0]); }
-  FL90_DEVI uint32_t packOut(int et, int side, float iv) const {
+  FL90_DEVI uint32_t packOut(int et, int side, float iv, float c = 0.f) const {
     const int pos = 4 * et + 2 * side;
-    return asU32(__floats2half2_rn(o[pos] * iv, o[pos + 1] * iv));
+    return asU32(__floats2half2_rn(o[pos] * iv - c, o[pos + 1] * iv - c));
   }
 };
 template <> struct PVAcc<true> {
@@ -630,9 +632,9 @@ template <> struct PVAcc<true> {
   }
   FL90_DEVI void mma(const uint32_t* a, uint64_t b) { mmaOLH(l, o, a, b); }
   FL90_DEVI float inv(int side, float num = 1.f) const { return num / __low2float(asH2(side ? l[1] : l[0])); }
-  FL90_DEVI uint32_t packOut(int et, int side, float iv) const {
+  FL90_DEVI uint32_t packOut(int et, int side, float iv, float c = 0.f) const {
     const float2 fv = __half22float2(asH2(o[2 * et + side]));
-    return asU32(__floats2half2_rn(fv.x * iv, fv.y * iv));
+    return asU32(__floats2half2_rn(fv.x * iv - c, fv.y * iv - c));
   }
 };
 // O[64 x 64, f32] += P[64 x 16 f16, registers] V[16 x 64 f16, N-major] (a 64-wide head: chai-1's)
@@ -2962,7 +2964,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         const int i = qOff + warp * 16 + side * 8 + g;
         uint32_t r[4];
 #pragma unroll
-        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv);
+        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
         const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
         const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
@@ -3551,7 +3553,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         const int i = qOff + warp * 16 + side * 8 + g;
         uint32_t r[4];
 #pragma unroll
-        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv);
+        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
         const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
         const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
@@ -4257,7 +4259,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const int i = qOff + warp * 16 + side * 8 + g;
         uint32_t r[4];
 #pragma unroll
-        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv);
+        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
         const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
         const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
@@ -5220,7 +5222,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
         const int i = qOff + warp * 16 + side * 8 + g;
         uint32_t r[4];
 #pragma unroll
-        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv);
+        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
         const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
         const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
@@ -5722,7 +5724,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
         const int i = qOff + warp * 16 + side * 8 + g;
         uint32_t r[4];
 #pragma unroll
-        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv);
+        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
         const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
         const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
@@ -6308,7 +6310,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         const int i = qOff + warp * 16 + side * 8 + g;
         uint32_t r[4];
 #pragma unroll
-        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv);
+        for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
         const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
         const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
@@ -7497,6 +7499,13 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       float vs; bool ok = false; int n;
       ~VScaleGuard() { if (vs != 1.f && !ok) { fprintf(stderr, "flash90: scaled V (%g) reached non-PV_HACC consumer (n=%d)\n", vs, n); lfExit(1); } }
     } vsg{vScale, false, n};
+    // (the V shift likewise: only the half-accumulator kernels below subtract it)
+    const float vShift = (D == 32 && std::is_same_v<OT, half> && GATE_OUT.in) ? GATE_OUT.vShift : 0.f;
+    struct VShiftGuard {
+      float c; bool ok = false; int n;
+      ~VShiftGuard() { if (c != 0.f && !ok) { fprintf(stderr, "flash90: shifted V (+%g) reached a consumer that does not subtract it (n=%d)\n", c, n); lfExit(1); } }
+    } vshg{vShift, false, n};
+    p.vsub = 0.f;
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
     if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1) {
       static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
@@ -7655,6 +7664,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             p.use246 = pl16.use246;
             p.kvf = kvFirst(false, pl16.mode == 3);
             vsg.ok = true;
+            p.vsub = vShift; vshg.ok = true;
             // (claude, ChatGPT #154: 4 rows x 4 query tiles, quads then triples, NST=2 - auto for 961..1400 when qt1 % 4 != 1;
             // SXM 16b ABAB byte-exact: 1000 -38.4 ms (-0.67%), 1200 -56.1 ms (-0.66%), 1400 -3.3 ms (trunk -11.1 ms);
             // after #230b integer-peak eliminated 16b 4x4 LAST64 EF24 RH=true spills (STACK 24->0), 4x4 also beats 4x3 byte-exact at n=1400 --approx
@@ -7801,6 +7811,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.use246 = pl8.use246;
               p.kvf = kvFirst(true, pl8.mode == 3);
               vsg.ok = true;
+              p.vsub = vShift; vshg.ok = true;
               static const int fl4x4Env8 = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
               auto armV8T = [&](int lvl) {   // (PV8T: the producer's e4m3 V^T tiles of this attention, if it wrote them)
                 p.pv8t = false; p.biasT = false; p.kv8p = false; p.kv8pAtRg = 0;
