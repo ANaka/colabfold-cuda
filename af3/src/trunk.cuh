@@ -2064,13 +2064,26 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // reads (t.Smax), and then the LayerNorm too is taken a block at a time (Mol-1's 16,383 x 1,456 x 192 is 9 GB), except
   // under chai-1's parallel transition, which reads the normalised MSA whole
   const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n : (size_t)(n + 7) / 8 * 8;
-  const size_t wholeBytes = (size_t)t.Smax * ((size_t)4 * n + ldwPlan) * Wd * sizeof(T);
+  // the 64-channel MSA (f16, 8 heads of 8 - AF3, OpenBind-0 - or of 32 - Boltz-2, RoseTTAFold3 - and the coverage mask): the
+  // values and the gate made straight into the head layout, and the gate, the output projection and the residual on the way
+  // out (msaatt8.cuh) - the v and gated tensors of Sc x n x Wd never written and read back (on Boltz-2's 8,213 x 536 MSA the
+  // two layout passes were 2.8% of a fold's kernels). Chai-1's masked values, and any other width, take the GEMMs below.
+  // Decided before the plan: the fused form holds only the gate, vh and oh (2n + ldw a row of Wd), the GEMMs' v and gate,
+  // vh, oh and gated (4n + ldw) - priced and allocated alike, so the fused form neither asks nor holds the two it never
+  // touches (WARP's review: 256 MiB a 1,024-row chunk at 1,024 tokens, 4.2 GiB of Boltz-2's 8,213 x 536 whole)
+  const bool chaiMask = M.flag("trunk.dialect.chaiMsaFeatures");
+  bool fused = false;
+  if constexpr (std::is_same_v<T, half>)
+    fused = !chaiMask && Cm == 64 && heads == 8 && (d == 8 || d == 32) && msa8::fits(d) && !hasW(pre + ".outputProjectionBias");
+  const size_t wholeBytes = (size_t)t.Smax * ((size_t)(fused ? 2 : 4) * n + ldwPlan) * Wd * sizeof(T);
   // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it) - and with them the
   // LayerNorm of the whole alignment, which an unblocked attention takes whole too: priced without it, Boltz-2's
   // affinity pass on a 16 GB T4 (227 tokens) was granted 9.8 GB of 11.0 free, its 2 GB LayerNorm then took the rest,
   // and the next pool allocation found 0.07 GB (an A100 under --memory=15 had answered no, by 0.2 GB)
   const size_t lnWholeBytes = lnGiven ? 0 : (size_t)t.Smax * n * Cm * sizeof(T);
-  const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes + lnWholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg", "msaatt.ln"});
+  // (the fused form always in blocks of rows: whole, the per-head weighted sum is one GEMM of Smax x d columns, and
+  // cuBLAS's kernel for it was 2.6x slower than for the blocks' - Boltz-2 8ivx, 1,033 tokens, A100: 1,191 against 464 ms)
+  const bool blocked = fused || shortPair(pairs, C) || !roomFor(wholeBytes + lnWholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg", "msaatt.ln"});
   const bool lnBlocked = blocked && !lnGiven && parallelTransition.empty()
                          && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"});
   T* ln = lnGiven;
@@ -2103,7 +2116,6 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     }
   }
   // chai: the logits masked by the TOKEN pair mask, not by the alignment's coverage; the values zeroed instead
-  const bool chaiMask = M.flag("trunk.dialect.chaiMsaFeatures");
   const float* keyMask = chaiMask ? t.seqMask : scratch<float>("msaatt.keymask", n);
   if (!chaiMask) keyMaskK<<<blocks(n, 128), 128, 0, STREAM>>>(t.msaMask, const_cast<float*>(keyMask), S, n);
   float* w = (std::is_same_v<T, float> || n > 4096) ? scratch<float>("msaatt.w", (size_t)heads * pairs) : nullptr;
@@ -2121,24 +2133,18 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   }
   int Sc = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * std::max(Wd, Cm)))) : S;
   T* lnBlock = lnBlocked ? scratch<T>("msaatt.ln", (size_t)Sc * n * Cm) : nullptr;
-  T* vg = scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
-  T* v = vg;
-  T* gate = vg + (size_t)Sc * n * Wd;
+  // (fused: the gate alone at msaatt.vg's base, no gated; the GEMMs: v then gate in msaatt.vg, and gated)
+  T* vg = scratch<T>("msaatt.vg", (size_t)(fused ? 1 : 2) * Sc * n * Wd);
+  T* v = fused ? nullptr : vg;
+  T* gate = fused ? vg : vg + (size_t)Sc * n * Wd;
   T* vh = scratch<T>("msaatt.vh", (size_t)Sc * ldw * Wd);
   T* oh = scratch<T>("msaatt.oh", (size_t)Sc * n * Wd);
-  T* gated = scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
+  T* gated = fused ? nullptr : scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   std::string wvg = concatColumns(pre + ".vg~stack", 1, {{pre + ".vProjection", Cm * Wd, false},
                                                          {pre + ".gatingQuery", Cm * Wd, false}});
   const void* Wvg; if constexpr (std::is_same_v<T, float>) Wvg = W(wvg); else Wvg = Wh(wvg);
-  // the 64-channel MSA (f16, 8 heads of 8 - AF3, OpenBind-0 - or of 32 - Boltz-2, RoseTTAFold3 - and the coverage mask): the
-  // values and the gate made straight into the head layout, and the gate, the output projection and the residual on the way
-  // out (msaatt8.cuh) - the v and gated tensors of Sc x n x Wd never written and read back (on Boltz-2's 8,213 x 536 MSA the
-  // two layout passes were 2.8% of a fold's kernels). Chai-1's masked values, and any other width, take the GEMMs below
-  bool fused = false;
-  if constexpr (std::is_same_v<T, half>)
-    fused = !chaiMask && Cm == 64 && heads == 8 && (d == 8 || d == 32) && msa8::fits(d) && !hasW(pre + ".outputProjectionBias");
   for (int s0 = 0; s0 < S; s0 += Sc) {
     int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * n;
     const T* lnc = lnBlocked ? lnBlock : ln + (size_t)s0 * n * Cm;
