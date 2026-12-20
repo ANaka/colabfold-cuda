@@ -48,10 +48,13 @@ arch="sm_$cc"; [ "$cc" = 100 ] && arch=sm_100a   # (a B200: the arch-specific ta
 [ "$cc" = 90 ] && arch=sm_90a     # (an H100/H200: the arch-specific target, which carries the wgmma kernels - ef2/src/triin90.cuh)
 archflags="-arch=$arch"
 if [ -n "$archs" ]; then           # every listed card's SASS, and the newest's PTX for a card newer still
-  # (90 as sm_90a: the wgmma kernels; the PTX for newer cards below stays plain compute_<last>, which a 9.0-only kernel is never launched from)
+  # (90 as sm_90a: the wgmma kernels, and 100 as sm_100a: the B200's tcgen05 kernels, as a build on the card itself
+  # takes them - a plain sm_100 compiled every __CUDA_ARCH_FEAT_SM100_ALL body out, and flash_tc5's probe sent a B200 to
+  # the generic kernels; the PTX for newer cards below stays plain compute_<last>, which an arch-specific kernel is
+  # never launched from)
   # (--threads 0 compiles the architectures in parallel; the LINK goes without it, because CUDA 13.0's parallel device
   # link of more than one object loses its own temp file: "nvlink fatal: Could not read file ..._dlink.reg.c")
-  archflags="--threads 0"; for a in $archs; do t=$a; [ "$a" = 90 ] && t=90a; archflags+=" -gencode arch=compute_$t,code=sm_$t"; done
+  archflags="--threads 0"; for a in $archs; do t=$a; [ "$a" = 90 ] && t=90a; [ "$a" = 100 ] && t=100a; archflags+=" -gencode arch=compute_$t,code=sm_$t"; done
   archflags+=" -gencode arch=compute_${archs##* },code=compute_${archs##* }"
   arch="sm_${archs// /,sm_}"; cc="multi"
 fi
