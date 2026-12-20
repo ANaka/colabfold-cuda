@@ -56,6 +56,7 @@ struct Params {
   // this kernel's own normalised rows: the zero-sum fold's (z + 1/4) fragments against the lnh weight folded the same way, lnhPacked.
   // The three-warpgroup folded forms only; null: none)
   const uint4* lnhW = nullptr; float* lnhOut = nullptr; long long lnhStride = 0;
+  int lnhHalf = 0;                     // (claude, AF3_ST_PLH: the logits stored f16, lnhOut then a half buffer, lnhStride in halves)
   int pdlTrig = 0;
   int rowShift = 0;
   int edgeRot = 0;
@@ -690,9 +691,15 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             const size_t posB = p.T ? (size_t)jB * p.L + row : (size_t)row * p.L + jB;
 #pragma unroll
             for (int nb = 0; nb < 2; ++nb) {
+              if (p.lnhHalf) {
+                half* o = reinterpret_cast<half*>(p.lnhOut) + (size_t)(8 * nb + 2 * q) * (size_t)p.lnhStride;
+                if (jA < p.L) { o[posA] = __float2half_rn(la[nb][0]); o[(size_t)p.lnhStride + posA] = __float2half_rn(la[nb][1]); }
+                if (jB < p.L) { o[posB] = __float2half_rn(la[nb][2]); o[(size_t)p.lnhStride + posB] = __float2half_rn(la[nb][3]); }
+              } else {
               float* o = p.lnhOut + (size_t)(8 * nb + 2 * q) * (size_t)p.lnhStride;
               if (jA < p.L) { o[posA] = la[nb][0]; o[(size_t)p.lnhStride + posA] = la[nb][1]; }
               if (jB < p.L) { o[posB] = la[nb][2]; o[(size_t)p.lnhStride + posB] = la[nb][3]; }
+              }
             }
           }
         }
@@ -1206,6 +1213,7 @@ struct LnhFuse {
   bool want = false;
   const half* W = nullptr; const float *g = nullptr, *b = nullptr;
   float* out = nullptr; size_t stride = 0;
+  bool half = false;                   // (claude, AF3_ST_PLH: out holds f16 logits, stride in halves)
   std::function<void()> fork, standalone;
 };
 inline LF_TLS LnhFuse LNH;
@@ -1238,7 +1246,7 @@ inline bool lnhTake(bool fuses, Params& p) {
   if (!LNH.want) return false;
   const uint4* w = fuses ? lnhPacked(LNH.W, LNH.g, LNH.b) : nullptr;
   if (!w) { lnhStandalone(); return false; }
-  p.lnhW = w; p.lnhOut = LNH.out; p.lnhStride = (long long)LNH.stride;
+  p.lnhW = w; p.lnhOut = LNH.out; p.lnhStride = (long long)LNH.stride; p.lnhHalf = LNH.half ? 1 : 0;
   return true;
 }
 struct LnhForkAfter {

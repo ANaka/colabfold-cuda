@@ -5355,9 +5355,13 @@ inline bool launchMixOneWave128(const half* x16, const half* wqk16, int n16, con
   return true;
 }
 
+// (fable, off-grid 12-19) ZY_LO: the lower row bound of the 64-row ZeroY OUT / DOWN forms. It was 896 (180 tokens x 5 samples), set
+// where the forms were measured; below it 100..179-token jobs ran fp8TileK / fp8CtK / f16CtK and spent MORE diffusion time than a
+// 200-token job. From 240 rows the forms give the same bytes as those and 4-12% less diffusion (GH200, 48..176 tokens, both arms)
+constexpr int ZY_LO = 240;
 inline bool useZy64x96(int M) {
   static const bool on = !(getenv("AF3_ZY64X96") && !atoi(getenv("AF3_ZY64X96")));
-  return on && M >= 896 && M <= 1024 && ((M + 63) / 64) * 8 <= smCount();
+  return on && M >= ZY_LO && M <= 1024 && ((M + 63) / 64) * 8 <= smCount();
 }
 
 inline bool useZy192(int M) {
@@ -5368,7 +5372,7 @@ inline bool useZy192(int M) {
 
 inline bool useZy261(int M) {
   static const bool on = !(getenv("AF3_ZY261") && !atoi(getenv("AF3_ZY261")));
-  return on && M >= 896 && M <= 1408 && ((M + 63) / 64) * 6 <= smCount();
+  return on && M >= ZY_LO && M <= 1408 && ((M + 63) / 64) * 6 <= smCount();
 }
 
 inline bool useZy1wLong(int M) {
@@ -5400,7 +5404,7 @@ inline bool useFp8OutZy(int M, int K, int N, const half* out) {
 //  The same products in the same order, f32 sums: bytes unchanged. AF3_ZY8_N96: bit 1 = the 64-row window, bit 2 = the 128-row one)
 inline int zy8N96(int M) {
   static const int on = getenv("AF3_ZY8_N96") ? atoi(getenv("AF3_ZY8_N96")) : 3;
-  if ((on & 1) && M >= 896 && M <= 1408 && ((M + 63) / 64) * 8 <= smCount()) return 1;
+  if ((on & 1) && M >= ZY_LO && M <= 1408 && ((M + 63) / 64) * 8 <= smCount()) return 1;
   if ((on & 2) && M > 1536 && use522Ct(M) && ((M + 127) / 128) * 8 <= smCount()) return 2;
   return 0;
 }

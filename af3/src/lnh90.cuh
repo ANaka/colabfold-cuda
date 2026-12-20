@@ -15,6 +15,7 @@ struct Params {
   CUtensorMap mw;            // W K-major f16 [N (n)][C (k)]: dims {C, N, 1}, box {64, 16, 1}, 128B swizzle
   const float* gamma; const float* beta; const float* rowBias;
   long long rows; int tiles;
+  int ho;                    // (claude, AF3_ST_PLH: out f16 - mo then a half map, the tile staged as [16][64] halves)
 };
 
 __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params p) {
@@ -130,8 +131,14 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
 #pragma unroll
     for (int nb = 0; nb < 2; ++nb) {
       const int h = 8 * nb + 2 * q;
+      if (p.ho) {
+        half* Yh = reinterpret_cast<half*>(Ys);
+        Yh[h * 64 + rl] = __float2half_rn(acc[4 * nb] + bA); Yh[(h + 1) * 64 + rl] = __float2half_rn(acc[4 * nb + 1] + bA);
+        Yh[h * 64 + rl + 8] = __float2half_rn(acc[4 * nb + 2] + bB); Yh[(h + 1) * 64 + rl + 8] = __float2half_rn(acc[4 * nb + 3] + bB);
+      } else {
       Ys[h * 64 + rl] = acc[4 * nb] + bA; Ys[(h + 1) * 64 + rl] = acc[4 * nb + 1] + bA;
       Ys[h * 64 + rl + 8] = acc[4 * nb + 2] + bB; Ys[(h + 1) * 64 + rl + 8] = acc[4 * nb + 3] + bB;
+      }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + wg);
@@ -147,14 +154,17 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
 
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, enough rows to fill the persistent blocks
 // outStride: per-head float stride in `out` (0 -> rows); only needs to be a multiple of 4 floats (16 B TMA stride alignment).
-inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias, size_t outStride) {
+inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias, size_t outStride,
+                bool outHalf = false) {
   static const bool hopper = hopperKernels();
   static const bool on = !(getenv("AF3_LNH90") && !atoi(getenv("AF3_LNH90")));
   const size_t stride = outStride ? outStride : rows;
-  if (!on || !hopper || !pair16 || rows < (size_t)h90Min() * h90Min() || (stride & 3) || (rows >> 31)) return false;
+  if (!on || !hopper || !pair16 || rows < (size_t)h90Min() * h90Min() || (stride & (outHalf ? 7 : 3)) || (rows >> 31)) return false;
   Params p;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT32, out, { rows, (uint64_t)N, 1 }, { stride * 4, stride * N * 4 }, { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.mo = outHalf ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, { rows, (uint64_t)N, 1 }, { stride * 2, stride * N * 2 }, { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE)
+                 : tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT32, out, { rows, (uint64_t)N, 1 }, { stride * 4, stride * N * 4 }, { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.ho = outHalf ? 1 : 0;
   p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W, C, N), { (uint64_t)C, (uint64_t)N, 1 }, { (uint64_t)C * 2, (uint64_t)N * C * 2 },
                     { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = scale; p.beta = offset; p.rowBias = rowBias; p.rows = (long long)rows; p.tiles = (int)((rows + 63) / 64);

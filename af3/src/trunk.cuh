@@ -2850,7 +2850,9 @@ __device__ __forceinline__ uint32_t stPack(float a, float b) {
 // (claude, PERS: a persistent grid of one block an SM, each taking a contiguous run of (head, 16*QG-query group) items - one head's
 // items share its K/V copy, filled once a run instead of once a group (ncu 1400 16b: the fill was 24% of the samples, 704 blocks
 // each refilling 135 KB); the per-group arithmetic and merge unchanged: the same bytes. AF3_ST_PERS=0 off)
-template <int D, bool WF = false, int QG = 1, bool BPF = false, bool PERS = false>     // WF: the K/V fill by cp.async; QG: 16-query groups a block sharing K/V
+// (claude, PH - AF3_ST_PLH: the pair logits f16 in memory - written so by tin90K's LNH / lnh90K, half the bytes both ways - and
+// widened to f32 as they leave the staged tile; plHead in halves. BPF only)
+template <int D, bool WF = false, int QG = 1, bool BPF = false, bool PERS = false, bool PH = false>     // WF: the K/V fill by cp.async; QG: 16-query groups a block sharing K/V
 __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
     const float* __restrict__ pl, size_t plHead, const float* __restrict__ seqMask, half* __restrict__ o,
     int n, int heads, float scale, float gateBias) {
@@ -2921,9 +2923,32 @@ __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restr
   const float* pl1 = pl + (size_t)h * plHead + (size_t)min(r1, n - 1) * n;
   // (BPF) a tile's copies: lane -> (row, 16-byte chunk) pairs, 16 rows x 16 chunks = 8 a lane; 4-byte copies when a row is not
   // 16-byte aligned (n % 4 or an odd head stride); past n zero-filled (the arithmetic masks those keys itself)
-  const bool bv16 = ((n & 3) == 0) && ((plHead & 3) == 0) && ((reinterpret_cast<uintptr_t>(pl) & 15) == 0);
+  static_assert(!PH || BPF, "singleAttnFusedK PH needs BPF");
+  const bool bv16 = PH ? ((n & 7) == 0) && ((plHead & 7) == 0) && ((reinterpret_cast<uintptr_t>(pl) & 15) == 0)
+                       : ((n & 3) == 0) && ((plHead & 3) == 0) && ((reinterpret_cast<uintptr_t>(pl) & 15) == 0);
   auto bIssueAt = [&](int kt, int hh, int ii0) {
-    if constexpr (BPF) {
+    if constexpr (PH) {
+      // ([16 rows][64 keys] halves: 8 chunks of 16 B a row, XOR-swizzled by row - 4 a lane)
+      const half* plh = reinterpret_cast<const half*>(pl);
+      const uint32_t base = (uint32_t)__cvta_generic_to_shared(Bw);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int idx = lane + 32 * k, row = idx >> 3, ch = idx & 7;
+        const int gr = min(ii0 + row, n - 1);
+        const size_t off = (size_t)hh * plHead + (size_t)gr * n + kt + ch * 8;
+        const uint32_t so = (uint32_t)(row * 128 + ((ch ^ (row & 7)) << 4));
+        if (bv16) {
+          const int left = n - (kt + ch * 8), bytes = left >= 8 ? 16 : left > 0 ? left * 2 : 0;
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(base + so), "l"(plh + (bytes ? off : 0)), "r"(bytes) : "memory");
+        } else {
+          __align__(16) half v[8];
+#pragma unroll
+          for (int e = 0; e < 8; ++e) v[e] = kt + ch * 8 + e < n ? plh[off + e] : __float2half_rn(0.f);
+          *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(Bw) + so) = *reinterpret_cast<const uint4*>(v);
+        }
+      }
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    } else if constexpr (BPF) {
       const uint32_t base = (uint32_t)__cvta_generic_to_shared(Bw);
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
@@ -2960,8 +2985,15 @@ __global__ void __launch_bounds__(256 * QG) singleAttnFusedK(const half* __restr
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         const int cc = nt * 8 + 2 * t, ch = cc >> 2, w = cc & 3;
-        const float2 v0 = *reinterpret_cast<const float2*>(Bw + g * 64 + ((ch ^ ((g & 7) << 1)) << 2) + w);
-        const float2 v1 = *reinterpret_cast<const float2*>(Bw + (g + 8) * 64 + ((ch ^ (((g + 8) & 7) << 1)) << 2) + w);
+        float2 v0, v1;
+        if constexpr (PH) {
+          const uint8_t* bb = reinterpret_cast<const uint8_t*>(Bw);
+          v0 = __half22float2(*reinterpret_cast<const __half2*>(bb + g * 128 + ((nt ^ (g & 7)) << 4) + 4 * t));
+          v1 = __half22float2(*reinterpret_cast<const __half2*>(bb + (g + 8) * 128 + ((nt ^ (g & 7)) << 4) + 4 * t));
+        } else {
+        v0 = *reinterpret_cast<const float2*>(Bw + g * 64 + ((ch ^ ((g & 7) << 1)) << 2) + w);
+        v1 = *reinterpret_cast<const float2*>(Bw + (g + 8) * 64 + ((ch ^ (((g + 8) & 7) << 1)) << 2) + w);
+        }
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
           const int j = kt + nt * 8 + 2 * t + e;
@@ -3090,6 +3122,25 @@ __global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int he
 // SHARED_SLOT - so a later short fork would share it too. "st." still releases it - scheduleSingleTrack)
 inline LF_TLS bool ST_PL_PRIVATE = false;
 inline LF_TLS int ST_SLOT = 0;   // (AF3_ST_LAG: this block's logits parity - see singleTrackJoin)
+// (claude, AF3_ST_PLH=1: the single track's pair logits stored f16 - half the bytes written by tin90K's LNH / lnh90K and read
+// by singleAttnFusedK's staged tiles; a minor rounding (11-bit mantissa) of logits that are summed into f32 scores. Where the
+// fused BPF attention and lnh90K / LNH make them: a Hopper card, a half track, 128 channels, 16 heads of 24, no extra bias,
+// the sequential block, unsharded, to the fused kernel's 1,408 tokens. One answer for every phase of a block)
+inline bool stPlHalf(int n, int C, int heads, int d, const float* extraBias, int shardLo, bool parallel, bool halfT) {
+  // (default: with --approx=2 (lfmath::allowApprox2) on Hopper - GH200 q255 8a2 400 / 1000 / 1400 -0.6 / -2.0 / -3.1 ms trunk a 3-pass
+  // R2; H100 SXM (Gemini) 6/6 cells, 12/12 ABBA pairs: 8a2 400 / 1000 / 1400 -0.35 / -4.80 / -2.68, 16a2 -0.20 / -2.27 / -3.93 ms;
+  // erk2_atp 64 seeds R10 8a2: ligand pLDDT -0.24 +- 0.17, CA +0.04, ranking / ipTM level - within seed spread. AF3_ST_PLH=0 / 1 forces)
+  static const int env = getenv("AF3_ST_PLH") ? atoi(getenv("AF3_ST_PLH")) : -1;
+  const bool on = env >= 0 ? env != 0 : lfmath::allowApprox2();       // (level 2, where it was measured)
+  static const bool fusedOn = !(getenv("AF3_ST_FUSED") && !atoi(getenv("AF3_ST_FUSED")));
+  static const bool bpfOff = getenv("AF3_ST_BPF") && !atoi(getenv("AF3_ST_BPF"));
+  static const bool wf1Off = getenv("AF3_ST_WF1") && !atoi(getenv("AF3_ST_WF1"));
+  static const bool persOff = getenv("AF3_ST_PERS") && !atoi(getenv("AF3_ST_PERS"));     // (PH has the persistent QG 2 and the QG 1 forms only - ChatGPT)
+  static const int fmax = getenv("AF3_ST_FUSED_MAX") ? atoi(getenv("AF3_ST_FUSED_MAX")) : 1408;
+  static const bool lnh90On = !(getenv("AF3_LNH90") && !atoi(getenv("AF3_LNH90")));
+  return on && halfT && hopperKernels() && fusedOn && !bpfOff && !wf1Off && !persOff && lnh90On && C == 128 && heads == 16 && d == 24 && !extraBias &&
+         shardLo < 0 && !parallel && n <= fmax && n >= h90Min();
+}
 template <class T>
 float* singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
                  const std::string& B, const float* extraBias = nullptr, int shardLo = -1, int phase = 0, float* plGiven = nullptr) {
@@ -3205,7 +3256,9 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     return nullptr;
   }
   static LF_TLS size_t stPlStride = 0;
-  const size_t plStride = (pairs + 3) & ~size_t(3);
+  const bool plh = pair16 && stPlHalf(n, C, heads, d, extraBias, shardLo, parallel, std::is_same_v<T, half>) && !shortPair(pairs, C);
+  // (pair16: captured before F32Scope clears PAIR16; float pair e.g. --save-embeddings / confidence f32 blocks has no lnh90K)
+  const size_t plStride = plh ? (pairs + 7) & ~size_t(7) : (pairs + 3) & ~size_t(3);     // (PLH: halves, 16-byte rows of heads)
   float* pl = phase == 2 ? plGiven : ST_PL_PRIVATE ? scratchNamed<float>(ST_SLOT ? "st.pl.fork1" : "st.pl.fork", plStride * heads)
                                                   : scratch<float>("st.pl", plStride * heads);
   if (phase == 3) {                    // (LNH: the logits are the next block's tin90K's - only their buffer and stride here)
@@ -3218,9 +3271,10 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   if constexpr (std::is_same_v<T, half>) {
     if (C == 128 && heads == 16) {     // one kernel: LN, the projection, the head-major layout
       if (lnh90::run(pair16, pair, W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"),
-                     Wh(B + ".singlePairLogitsProjection"), pl, pairs, extraBias, plStride)) {
+                     Wh(B + ".singlePairLogitsProjection"), pl, pairs, extraBias, plStride, plh)) {
         stPlStride = plStride == pairs ? 0 : plStride;
       } else {
+        if (plh) { fprintf(stderr, "AF3_ST_PLH: lnh90K did not run (%d tokens)\n", n); lfExit(1); }
         PAIR16 = pair16;
         lnHeadsRaw<16, 128>(pair, W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"),
                             Wh(B + ".singlePairLogitsProjection"), pl, pairs, nullptr, 0, 0, 0, false, 0, nullptr, extraBias);
@@ -3293,6 +3347,9 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     const bool stBpf = (stBpfEnvI >= 0 ? stBpfEnvI != 0 : stHop && (stQG == 2 || stWf1)) && fitsSmem(stSmem(stQG, true));
     const bool stPers = stPersEnv && stQG == 2;
     const size_t smem = stSmem(stQG, stBpf);
+    if (plh && !(stFused && d == 24 && n <= stFusedMax && ccMajor() >= 8 && fitsSmem(smem))) {
+      fprintf(stderr, "AF3_ST_PLH: the fused attention does not run (%d tokens)\n", n); lfExit(1);
+    }
     if (stFused && d == 24 && n <= stFusedMax && ccMajor() >= 8 && fitsSmem(smem)) {
       T* o = scratch<T>("st.o", (size_t)n * Wd);
       static LF_TLS std::map<const char*, size_t> granted;    // (each instantiation its own attribute, by its name)
@@ -3309,7 +3366,11 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
         kern<<<grid, 32 * NW * qg, smem, STREAM>>>(
             qkvg, W(A + ".qBias"), pl, stPlStride ? stPlStride : pairs, seqMask, o, n, heads, 1.f / sqrtf((float)d), gateBias);
       };
-      if (stPers) {
+      if (plh) {
+        if (stPers && stBpf) go(singleAttnFusedK<24, true, 2, true, true, true>, "singleAttnFusedK<24,true,2,bpf,pers,ph>", 2);
+        else if (stQG == 1 && stWf1 && stBpf) go(singleAttnFusedK<24, true, 1, true, false, true>, "singleAttnFusedK<24,true,1,bpf,ph>", 1);
+        else { fprintf(stderr, "AF3_ST_PLH: no f16-logit attention form (%d tokens)\n", n); lfExit(1); }
+      } else if (stPers) {
         if (stBpf) go(singleAttnFusedK<24, true, 2, true, true>, "singleAttnFusedK<24,true,2,bpf,pers>", 2);
         else go(singleAttnFusedK<24, true, 2, false, true>, "singleAttnFusedK<24,true,2,pers>", 2);
       } else if (stQG == 1 && stWf1) {
@@ -3423,7 +3484,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
       tin90::lnhPacked(Wh(B + ".singlePairLogitsProjection"), W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"));
     float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1);
     if (stLag(n)) {     // (AF3_ST_LAG: the second parity's logits made here too - a capture cannot grow a buffer; ChatGPT 21:42)
-      const size_t plStride2 = ((size_t)n * n + 3) & ~size_t(3);
+      const size_t plStride2 = ((size_t)n * n + 7) & ~size_t(7);     // (align 8: enough for the f32 stride and AF3_ST_PLH's - ChatGPT)
       scratchNamed<float>("st.pl.fork1", plStride2 * (size_t)M.meta(B + ".singleAttention.heads"));
     }
     SCRATCH_NS = "@side"; pt.side(true);
@@ -3462,7 +3523,10 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
         tin90::LNH.want = true;
         tin90::LNH.W = Wh(B + ".singlePairLogitsProjection");
         tin90::LNH.g = W(B + ".singlePairLogitsNormScale"); tin90::LNH.b = W(B + ".singlePairLogitsNormOffset");
-        tin90::LNH.out = pl; tin90::LNH.stride = (pairs + 3) & ~size_t(3);
+        const std::string A = B + ".singleAttention";
+        const bool plh = stPlHalf(n, C, (int)M.meta(A + ".heads"), (int)M.meta(A + ".dimension"), extraBias, -1, false, true) &&
+                         !shortPair(pairs, C);
+        tin90::LNH.out = pl; tin90::LNH.stride = plh ? (pairs + 7) & ~size_t(7) : (pairs + 3) & ~size_t(3); tin90::LNH.half = plh;
         tin90::LNH.fork = [=]() {
           const int k = tin90::stLateFor(n);
           if (k > 0) { tin90::ST_LATE_FN = [=]() { forkRest(pl); }; tin90::ST_LATE_K = k; } else forkRest(pl);

@@ -1177,6 +1177,13 @@ inline int trianglePlaneSize(int n, int C = 0) {      // (C: the pair channels w
     // 600 8a 1552.8 -> 1545.2 ms, 8p 1767.8 -> 1763.6, SXM 8a -2.8 / 8p -1.6 ms, same bytes. Not at 256 channels, where the
     // contraction would grow to 640 in all three dimensions)
     if (m == 608 && C == 128) return 640;
+    // (claude q260-q262, off the benchmark grid: an 8-bit plane at 128 channels whose rows are not a multiple of 32 bytes is
+    // widened to a multiple of 64 - GH200 single-sequence crops, R2 S1, ABBA, 2-pass trunk ms, same bytes: 560 (560 -> 576) 249.1
+    // -> 245.2; 650 (656 -> 704) 392.1 -> 373.8; 900 (912 -> 960) 694.8 -> 681.9; 1100 (1104 -> 1152) 1028.7 -> 990.3; 1250 (1264 ->
+    // 1280) 1259.4 -> 1215.2; 1350 (1360 -> 1408) 1712.9 -> 1645.2. Rows already a multiple of 32 bytes gained nothing (520 / 850 /
+    // 1050 / 1300 level; 520 widened changed bytes) and stay. The seven benchmark lengths' planes are multiples of 32 or exact
+    // picks above: unchanged. AF3_TRI8_LD=-2: the three exact picks only, as before)
+    if (C == 128 && g == -1 && (m % 32) != 0) return (m + 63) / 64 * 64;
   }
   return m;
 }
