@@ -18,7 +18,22 @@ constexpr int C = 128, NQ = 512, TM = 128;
 // shared memory: A [2 buffers][2 K-atoms][128 rows][128 B] 64 KB; B (the weight, K-major) [2 K-atoms][512 rows][128 B]
 // 128 KB; Bb (the bias weight) [2][16 rows][128 B] 4 KB; the store staging [2][8 KB]; LN scale/offset 1 KB; barriers
 
-// the K-major weight copies (Wq is C x NQ row-major), made once a weight
+// t[n][k] = w[k][n]: a weight's K-major copy, on the device (a 32 x 32 tile a block through shared memory)
+__global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K, int N) {
+  __shared__ half tile[32][33];
+  const int k0 = blockIdx.y * 32, n0 = blockIdx.x * 32;
+  for (int r = threadIdx.y; r < 32; r += blockDim.y) {
+    const int k = k0 + r, n = n0 + threadIdx.x;
+    if (k < K && n < N) tile[r][threadIdx.x] = w[(size_t)k * N + n];
+  }
+  __syncthreads();
+  for (int r = threadIdx.y; r < 32; r += blockDim.y) {
+    const int n = n0 + r, k = k0 + threadIdx.x;
+    if (n < N && k < K) t[(size_t)n * K + k] = tile[threadIdx.x][r];
+  }
+}
+// the K-major weight copies (Wq is C x NQ row-major), made once a weight - in stream order on the device, where it
+// was a blocking copy to the host, a host transpose and a blocking copy back for each of a fold's first calls
 inline const half* kMajor(const half* w, int K, int N) {
   // (a derived weight: forgotten with the others - ef2 warms up on weights still arriving, test/cuda-derived-caches)
   static LF_TLS std::map<const half*, half*> made;
@@ -29,7 +44,7 @@ inline const half* kMajor(const half* w, int K, int N) {
   // (a call can come inside the trunk's graph capture: a pass that is captured is not always the first to meet the weight
   // - under a card short of room its blocks' sizes change pass to pass, and the path with them (9g2g, 536 tokens, boltz2
   // under --memory=14: "operation not permitted when stream is capturing"). There the copy is made outside the graph:
-  // on a stream of its own, waited for, with the thread's capture mode relaxed for the allocation and the waits.
+  // on a stream of its own, waited for, with the thread's capture mode relaxed for the allocation and the wait.
   // The weight it reads was written before the capture began)
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
@@ -40,15 +55,10 @@ inline const half* kMajor(const half* w, int K, int N) {
     CK(cudaThreadExchangeStreamCaptureMode(&mode));
     if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
   }
-  std::vector<half> h((size_t)K * N), t((size_t)K * N);
-  if (capturing) { CK(cudaMemcpyAsync(h.data(), w, h.size() * 2, cudaMemcpyDeviceToHost, side)); CK(cudaStreamSynchronize(side)); }
-  else CK(cudaMemcpy(h.data(), w, h.size() * 2, cudaMemcpyDeviceToHost));
-  for (int k = 0; k < K; ++k) for (int n = 0; n < N; ++n) t[(size_t)n * K + k] = h[(size_t)k * N + n];
-  half* d; CK(cudaMalloc(&d, t.size() * 2));
-  if (capturing) {
-    CK(cudaMemcpyAsync(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice, side)); CK(cudaStreamSynchronize(side));
-    CK(cudaThreadExchangeStreamCaptureMode(&mode));   // (the thread's own mode back)
-  } else CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
+  half* d; CK(cudaMalloc(&d, (size_t)K * N * 2));
+  kMajorK<<<dim3((unsigned)((N + 31) / 32), (unsigned)((K + 31) / 32)), dim3(32, 8), 0, capturing ? side : STREAM>>>(w, d, K, N);
+  CK(cudaGetLastError());
+  if (capturing) { CK(cudaStreamSynchronize(side)); CK(cudaThreadExchangeStreamCaptureMode(&mode)); }
   made[w] = d;
   return d;
 }
