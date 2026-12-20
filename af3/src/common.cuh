@@ -243,9 +243,30 @@ inline bool v8onlyEnv() { static const bool v = !(getenv("AF3_V8ONLY") && !atoi(
 inline bool flS8_400Env() { static const bool v = !(getenv("AF3_FL_S8_400") && !atoi(getenv("AF3_FL_S8_400"))); return v; }
 inline bool flS8_400(int n) { return flS8_400Env() && n >= 385 && n <= 448 && (n & 3) == 0 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD; }
 inline bool flS8_4x4_600() { static const bool v = !(getenv("AF3_FL_S8_4X4_600") && !atoi(getenv("AF3_FL_S8_4X4_600"))); return v; }
+// (off-grid, 2026-12-20) The 8-bit stream forms' windows were the benchmark lengths' own tile counts (the 400 window, 577..640,
+// 769..832 and 961+ less qt % 4 == 1), and the lengths between them ran flash90K or the 4x2 / 4x3 forms at 3-26% more trunk
+// time (GH200, C156, --approx=2, two passes, single-sequence crops: 480 tokens -10%, 560 -19%, 660 / 720 / 760 -25 / -21 /
+// -26%, 850 -3.6% with equal bytes, 950 -10.7%, 1070 -8.7%, 1300 -10.1%). The V^T producers' window below and flash90's plan
+// and dispatch read the same predicates, so producer and consumer cannot drift:
+//   AF3_S8_LO  (449)      the lower bound of the 8-bit stream window below 769 (never under 449; 769 = the old dispatch).
+//                         Under 577 the resident / mixed forms step aside for it (flash90.cuh, s8LoWin)
+//   AF3_S8_LO4 (449)      from here to 768 tokens the form is the 4x4 one on V^T (769: the 4x2 form there)
+//   AF3_S8_Q4  (0x22C000) tile counts qt = ceil(n / 64) >= 13 that take the 4x4 V^T form besides the old rule: 14, 15, 17, 21
+//                         (at 14 the bytes are those of the 4x2 V^T form it replaces, and the kernel is 12% shorter)
+// Level 2 only (--approx=2, the arms these were measured in: asked at every dispatch, the level is a job's): plain and
+// --approx=1 jobs keep the old dispatch and bytes at every length. 577..640 keeps its own switches (AF3_FL_600_4X2,
+// AF3_FL_S8_4X4_600, AF3_FL_MED8). The old dispatch is AF3_S8_LO=769 AF3_S8_Q4=0. The seven benchmark lengths (qt 4, 7, 10,
+// 13, 16, 19, 22) are outside every new term: their dispatch and bytes are unchanged.
+inline int s8StreamLo() { static const int v = std::max(449, getenv("AF3_S8_LO") ? atoi(getenv("AF3_S8_LO")) : 449); return v; }
+inline int s8Lo4() { static const int v = std::max(getenv("AF3_S8_LO4") ? atoi(getenv("AF3_S8_LO4")) : 449, s8StreamLo()); return v; }
+inline unsigned s8Q4Mask() { static const unsigned v = getenv("AF3_S8_Q4") ? (unsigned)strtoul(getenv("AF3_S8_Q4"), nullptr, 0) : 0x22C000u; return v; }
+inline bool s8NewRange(int n) { return lfmath::allowApprox2() && n >= s8StreamLo() && n <= 768 && !(n >= 577 && n <= 640); }
+inline bool s8New4(int n) { return s8NewRange(n) && n >= s8Lo4(); }
+inline bool s8Q4(int n) { return lfmath::allowApprox2() && n >= 769 && n <= 1400 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u); }
 inline bool v8tWindow(int n, int pv8) {
   const int qt = (n + 63) / 64;
   const bool w4 = pv8 >= 3 && ((n >= 769 && n <= 1400 && (qt == 13 || (n >= 961 && (qt % 4) != 1))) ||
+                               s8New4(n) || s8Q4(n) ||
                                flS8_400(n) ||
                                (flS8_4x4_600() && n >= 577 && n <= 640));
   const bool w2 = pv8 >= 5 && ((n >= 577 && n <= 640) || (n >= 833 && n <= 896));

@@ -168,6 +168,27 @@ inline bool long4x2Enabled() {
   static const bool on = !(getenv("AF3_LONG_4X2") && !atoi(getenv("AF3_LONG_4X2")));
   return on;
 }
+// (off-grid, 2026-12-20) The keepKV carve-out at 705..768 tokens in the 16-bit stream window dated from a measurement at
+// other lengths; the stream forms are 13-17% of the trunk faster there (GH200, C156, --approx=2 --no-fp8, two passes: 720 tokens
+// 367 -> 317 ms, 760 419 -> 351 ms). Gone at level 2 (the arm it was measured in: plain and --approx=1 jobs keep it and their
+// bytes); AF3_S16_HOLE=1 keeps it, =0 removes it at every level
+inline bool s16Hole() {
+  static const int v = getenv("AF3_S16_HOLE") ? atoi(getenv("AF3_S16_HOLE")) : -1;
+  return v >= 0 ? v != 0 : !lfmath::allowApprox2();
+}
+// (off-grid, claude q270 / q276, 2026-12-20) AF3_S16_LO: the lower bound of the 16-bit stream window, 401 at level 2 (577
+// below, the 600 window's own bound), where the mixed (odd query tiles) and generic flash90K forms ran instead - GH200, C157 +
+// the stream gates above, 16a2 single-sequence crops, R2 S1, 2-pass trunk: 440 171.1 -> 154.6 ms (-10%), 449 195.3 -> 171.0
+// (-12%), 463 201.1 -> 178.5, 480 214.2 -> 189.9, 520 249.5 -> 231.6 (-7%), 560 300.2 -> 265.9, 575 316.9 -> 277.0 (-13%);
+// 0 warnings; 600 the same bytes. 401, not 385: at the 400 benchmark length the stream form is level and would change its
+// bytes (AF3_S16_LO=385 tries it). Level 2 only: the stream forms there are a kernel swap timed and checked at --approx=2.
+// AF3_S16_LO=577: the old window
+inline int s16StreamLo() {
+  static const int env = getenv("AF3_S16_LO") ? std::max(385, atoi(getenv("AF3_S16_LO"))) : 0;
+  return env ? env : (lfmath::allowApprox2() ? 401 : 577);
+}
+// (below the 600 window the resident / mixed 8-bit forms step aside for the stream forms, as they do at 400)
+inline bool s8LoWin(int n) { return s8NewRange(n) && n <= 576; }
 inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   PvHaccPlan pl{};
   if (D != 32 || heads != 4 || n > 1400 || PV_HACC_OFF || PV_HACC_HOLD) return pl;
@@ -179,8 +200,8 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   const int qt1 = (n + BQ - 1) / BQ;
   if (qt1 < 4) return pl;
   if (!k8) {
-    if (n < (s600_4x2 ? 577 : 641) || n > 1400) return pl;
-    if (n >= 705 && n <= 768) return pl;
+    if (n < (s600_4x2 ? std::min(577, s16StreamLo()) : 641) || n > 1400) return pl;
+    if (s16Hole() && n >= 705 && n <= 768) return pl;
     static const bool lbOn = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
     if (lbOn && n >= 769 && n <= 832) return pl;
     static const bool s16_4x2Env = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
@@ -194,7 +215,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     pl.use4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= 13 && n <= 1400);
   } else {
     if (!q8) return pl;
-    if (!((n >= 769 && n <= 1400) || (s600_4x2 && n >= 577 && n <= 640) || flS8_400(n))) return pl;
+    if (!((n >= 769 && n <= 1400) || s8NewRange(n) || (s600_4x2 && n >= 577 && n <= 640) || flS8_400(n))) return pl;
     static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
     if (!s8_4x2Env) return pl;
     static const char* s8EfEnv = getenv("AF3_FL_S8_EF");
@@ -7439,7 +7460,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         static const bool mixedOn = !(getenv("AF3_FL_MIXED") && !atoi(getenv("AF3_FL_MIXED")));
         const bool mixed = mixedOn && rb && sms >= 114 && heads == 4 && r == (size_t)n &&
                            (qt1 == 5 || qt1 == 7 || qt1 == 9);
-        if (mixed && p.noGate && !GATE_OUT.k8) {
+        static const bool s600_4x2 = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
+        // (the 16-bit use only steps aside for the stream window's low end: 'mixed' is read again by the 8-bit branch below)
+        if (mixed && p.noGate && !GATE_OUT.k8 && !(s600_4x2 && n >= s16StreamLo() && n <= 576)) {
           if ((qt1 == 9 || qt1 == 5) && (n - 1) % BK < 16) {
             // FIXED16 / FIXED5 (!K8 && !Q8): reuse unused mk8 (tail K/V {32,16,1} SW64) and mq8 (qt1==9 tail bias {16,64,1} SW32).
             p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
@@ -7460,7 +7483,6 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           else shortBias200<BK>(p, blocks);
           continue;
         }
-        static const bool s600_4x2 = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
         static const bool sOddSolo = !(getenv("AF3_FL_ODD_SOLO") && !atoi(getenv("AF3_FL_ODD_SOLO")));
         static const bool medOn = !(getenv("AF3_FL_MED") && !atoi(getenv("AF3_FL_MED")));
         static const bool medQq = !(getenv("AF3_FL_MED_QQ") && !atoi(getenv("AF3_FL_MED_QQ")));
@@ -7495,7 +7517,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         static const int  longEfEnv = getenv("AF3_LONG_EF") ? atoi(getenv("AF3_LONG_EF")) : 0;
         static const bool s16_4x2Env = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
         if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 &&
-            n >= (s600_4x2 ? 577 : 641) && (n <= 1400 || (long4x2On && s16_4x2Env))) {
+            n >= (s600_4x2 ? std::min(577, s16StreamLo()) : 641) && (n <= 1400 || (long4x2On && s16_4x2Env))) {
           const int last = (n - 1) % BK + 1;
           static const bool lbOn = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
           if (lbOn && n >= 769 && n <= 832 && (sms % 52 != 0 || rg4 % (sms / 52) == 0)) {
@@ -7519,7 +7541,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             else longBias<false, BK>(p, sms);
             continue;
           }
-          if (n >= 705 && n <= 768) {
+          if (s16Hole() && n >= 705 && n <= 768) {
             if (last <= 16) keepKV<false, 16>(p);
             else if (last <= 32) keepKV<false, 32>(p);
             else if (last <= 48) keepKV<false, 48>(p);
@@ -7637,7 +7659,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (GATE_OUT.q8) {             // (the queries e4m3 at this scale over four: no bias, and the scale gin90 was told)
             if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
             const bool s8Low = flS8_400(n);
-            if (mixed && !s8Low) {
+            static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
+            // (the resident / mixed forms step aside only where the stream block below takes the length: its own conditions)
+            const bool s8LoSkip = s8LoWin(n) && sms >= 114 && heads == 4 && s8_4x2Env;
+            if (mixed && !s8Low && !s8LoSkip) {
               if (qt1 == 5 && (n - 1) % BK < 16) {
                 // FIXED5 (K8 && Q8): MIXED Q uses p.mk8, so reuse unused p.mq8 (tail K {32,16,1} SW32) and p.mg (tail V {32,16,1} SW64).
                 p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
@@ -7647,7 +7672,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               continue;
             }
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-            if (rb && n <= 512 && !s8Low) {
+            if (rb && n <= 512 && !s8Low && !s8LoSkip) {
               // Measured on H100 PCIe. Both schedules use the same TMA boxes for a short final
               // key tile. Keep a separate dynamic shared-memory attribute for each specialization.
               auto resident = [&](auto paired, unsigned blocks) {
@@ -7700,11 +7725,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               continue;
             }
             // 8-bit R=4 x TQ=2 (5.0 KiB/unit, NST=4, zero Q scaling, single k32 SS-WGMMA) for n >= 769 (and 577..640 when s600_4x2):
-            static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
             static const int  s8RhEnv   = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;
             static const int  s8L2pEnv  = getenv("AF3_FL_S8_4X2_L2P") ? atoi(getenv("AF3_FL_S8_4X2_L2P")) : -1;
             if (s8_4x2Env && sms >= 114 && heads == 4 &&
-                ((n >= 769 && (n <= 1400 || long4x2On)) || (s600_4x2 && n >= 577 && n <= 640) || s8Low) && qt1 >= 4) {
+                ((n >= 769 && (n <= 1400 || long4x2On)) || s8NewRange(n) || (s600_4x2 && n >= 577 && n <= 640) || s8Low) && qt1 >= 4) {
               const int last = (n - 1) % BK + 1;
               static const int fl4x3Env8 = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
               const PvHaccPlan pl8 = pvHaccPlan(n, heads, D, true, true);
@@ -7756,8 +7780,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   p.pv8t = true;
                 }
               };
-              const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1) || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640)))) &&
-                                    fl4x3Env8 <= 0 && pvHaccMode8 >= 1 && (n >= 769 || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640)) && n <= 1400;
+              const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1) || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n) || s8Q4(n)))) &&
+                                    fl4x3Env8 <= 0 && pvHaccMode8 >= 1 && (n >= 769 || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n)) && n <= 1400;
               if (use4x4_8) {
                 PV_HACC_USED = true;
                 armV8T(3);

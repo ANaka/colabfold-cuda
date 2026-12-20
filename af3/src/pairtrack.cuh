@@ -2627,7 +2627,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const std::string inPre = pre + ".triangleMultiplicationIncoming";
       const int np8 = trianglePlaneSize(n, C);
       const bool useEdge8 = tri90::smCount() >= 114 && n < np8 && np8 <= (n / 64) * 64 + 32 &&
-          ((n >= 193 && n <= 207) || (n >= 257 && n <= 268) || (tinFast8 && n >= 513 && n <= 528)) &&
+          ((n >= 193 && n <= 207) || (n >= 257 && n <= 268) || (tinFast8 && tin90::edge513() && n >= 513 && n <= 528)) &&
           !(n <= 207 && !e8Edge8);
       if (!useEdge8 && (np8 % 16) == 0 && lenW(inPre + ".projection") == (size_t)2 * C * C) {
         const uint8_t* win8 = tin90::tinE8Weight(tin90::packed4iFolded64<true>(

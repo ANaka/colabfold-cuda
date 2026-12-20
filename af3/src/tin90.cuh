@@ -1566,6 +1566,14 @@ inline const uint8_t* tinE8Weight(const half* w) {
   }
   return made[w] = d;
 }
+// (claude q274, 2026-12-20) The edge form at 513..528 tokens (8-bit incoming fusion declined, outgoing edge tiles): off at level 2,
+// where the fused toutgTin90K8 path and the whole-row tiles were 4% of the 8a2 trunk faster (GH200, C157 + the stream gates,
+// single-sequence crops, R2 S1, 2-pass trunk, ABBA x2: 516 186.3 -> 178.6, 524 189.3 -> 181.2, 528 191.1 -> 182.9 ms, under
+// AF3_TIN_FAST=0, which also cleared p.pk). AF3_TIN_EDGE513=1 / 0 forces it either way; plain and --approx=1 keep it
+inline bool edge513() {
+  static const int env = getenv("AF3_TIN_EDGE513") ? atoi(getenv("AF3_TIN_EDGE513")) : -1;
+  return env >= 0 ? env != 0 : !lfmath::allowApprox2();
+}
 inline bool tinE8On() {     // (8-bit --approx; AF3_TIN_E8=0 off; a group run again after a half-accumulator overflow runs without)
   static const bool env = !getenv("AF3_TIN_E8") || atoi(getenv("AF3_TIN_E8")) != 0;
   return env && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
@@ -1633,7 +1641,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     const bool e8EH = e8EhEnv && !e8Edge && skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 && L >= 193 && L <= 207 &&
         tin8HaccEnv && tin3 && tinSwz && tinFold && !packedW && tinE8On();
     const bool useEdge8 = e8EH || (skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
-        ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528)) &&
+        ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && edge513() && L >= 513 && L <= 528)) &&
         !(L <= 207 && !e8Edge && tin8HaccEnv && tin3 && tinSwz && tinFold && !packedW && tinE8On()));
     const bool useTin8Hacc = tin8HaccEnv && tin3 && tinSwz && tinFold && !packedW && (!useEdge8 || e8EH);
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
