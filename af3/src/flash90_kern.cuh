@@ -56,6 +56,7 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 // run its Hopper form leaves its flag down: the caller checks the chain is whole.
 struct GateOut {
   bool want = false, in = false, att = false, out = false;
+  bool wantGatherE8 = false, gatherE8 = false;   // (--approx: flash90 writes E4M3 permuted gathered tile; gout90 consumes E4M3)
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
   bool q16Pre = false;       // (producer wrote f16 queries already prescaled by qs with preserved half rounding)
   bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)

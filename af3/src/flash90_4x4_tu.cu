@@ -216,6 +216,20 @@ struct PVAcc4x4 {
     const float2 fv = __half22float2(asH2(o[2 * et + side]));
     return asU32(__floats2half2_rn(fmaf(fv.x, iv, -vSub), fmaf(fv.y, iv, -vSub)));
   }
+#if LF_FL90
+  FL90_DEVI uint16_t packOutE8(int et, int side, float iv) const {
+    const float2 fv = __half22float2(asH2(o[2 * et + side]));
+    uint16_t e;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e) : "f"(fv.x * iv), "f"(fv.y * iv));
+    return e;
+  }
+  FL90_DEVI uint16_t packOutSubE8(int et, int side, float iv, float vSub) const {
+    const float2 fv = __half22float2(asH2(o[2 * et + side]));
+    uint16_t e;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e) : "f"(fmaf(fv.x, iv, -vSub)), "f"(fmaf(fv.y, iv, -vSub)));
+    return e;
+  }
+#endif
 };
 
 #if LF_FL90
@@ -657,7 +671,7 @@ FL90_DEVI void loadQK8_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
   wgCommit();
 }
 
-template <bool APPROX, bool VSUB = false>
+template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false>
 FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
                            int warp, int g, int tig, const PVAcc4x4& acc, uint32_t ovfMask, uint32_t ovfBitLo) {
   const bool live = row0 + wg < p.rows;
@@ -667,25 +681,53 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
   for (int side = 0; side < 2; ++side) {
     const float inv = side ? inv1 : inv0;
     const int i = qOff + warp * 16 + side * 8 + g;
-    uint32_t r[4];
+    if constexpr (GATHER_E8) {
+      uint32_t e0, e1, e2, e3;
+      if constexpr (VSUB) {
+        e0 = acc.packOutSubE8(0, side, inv, p.vShift);
+        e1 = acc.packOutSubE8(1, side, inv, p.vShift);
+        e2 = acc.packOutSubE8(2, side, inv, p.vShift);
+        e3 = acc.packOutSubE8(3, side, inv, p.vShift);
+      } else {
+        e0 = acc.packOutE8(0, side, inv);
+        e1 = acc.packOutE8(1, side, inv);
+        e2 = acc.packOutE8(2, side, inv);
+        e3 = acc.packOutE8(3, side, inv);
+      }
+      const uint32_t w0 = e0 | (e1 << 16), w1 = e2 | (e3 << 16);
+      const uint32_t s = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+      if (live && i < p.n) {
+        const uint2 out2 = (tig & 1) ? make_uint2(s, w1) : make_uint2(w0, s);
+        const int byteOff = ((tig >> 1) << 3) + ((tig & 1) << 4);
+        *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
+                                  + (size_t)i * p.outPosStride + h * 32 + byteOff) = out2;
+        const uint32_t ao[4] = { acc.o[side], acc.o[2 + side], acc.o[4 + side], acc.o[6 + side] };
+        bad |= expCarry2_4(acc.sideMax(ao, side));
+        if constexpr (APPROX) {
+          if (!isfinite(inv) || (ovfMask & (side ? (ovfBitLo << 1) : ovfBitLo))) { bad |= 0x80008000u; }
+        }
+      }
+    } else {
+      uint32_t r[4];
 #pragma unroll
-    for (int et = 0; et < 4; ++et) {
-      if constexpr (VSUB) r[et] = acc.packOutSub(et, side, inv, p.vShift);
-      else                r[et] = acc.packOut(et, side, inv);
-    }
-    const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
-    const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
-    const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
-    const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
-    const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
-    const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
-    if (live && i < p.n) {
-      const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
-      *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
-                                + (size_t)i * p.outPosStride + h * 32 + tig * 8) = out4;
-      bad |= expCarry2_4(acc.sideMax(r, side));
-      if constexpr (APPROX) {
-        if (!isfinite(inv) || (ovfMask & (side ? (ovfBitLo << 1) : ovfBitLo))) { bad |= 0x80008000u; }
+      for (int et = 0; et < 4; ++et) {
+        if constexpr (VSUB) r[et] = acc.packOutSub(et, side, inv, p.vShift);
+        else                r[et] = acc.packOut(et, side, inv);
+      }
+      const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
+      const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
+      const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
+      const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
+      const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
+      const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
+      if (live && i < p.n) {
+        const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+        *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
+                                  + (size_t)i * p.outPosStride + h * 32 + tig * 8) = out4;
+        bad |= expCarry2_4(acc.sideMax(r, side));
+        if constexpr (APPROX) {
+          if (!isfinite(inv) || (ovfMask & (side ? (ovfBitLo << 1) : ovfBitLo))) { bad |= 0x80008000u; }
+        }
       }
     }
   }
@@ -1219,7 +1261,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 
 // X85/X114/X120: 8-bit (E4M3 Q/K, FP16 V/Bias or PV8T E4M3 V^T or packed 16 KiB K8+V8T) R=4 rows x TQ=4 query tiles.
 // When QWG=true (V8T>0), quads assign 1 query tile per WG across 4 rows, holding 8 bias words in registers and preserving fused PV + next QK overlap.
-template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, int V8T = 0, bool ONE_FENCE = false, bool QWG = false, bool BIAS_T = false>
+template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, int V8T = 0, bool ONE_FENCE = false, bool QWG = false, bool BIAS_T = false, bool GATHER_E8 = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal, const __grid_constant__ SplitTail st) {
 #if LF_FL90
   static_assert(V8T == 0 || APPROX, "V8T requires APPROX");
@@ -1586,9 +1628,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         STEP3_8_BS(tiles - 2, false, 64, false, true, LAST, true); ++u;
         STEP3_8_BS(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_8_BS
-        writeOut4x4<true, true>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u);
-        writeOut4x4<true, true>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u);
-        writeOut4x4<true, true>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u);
+        writeOut4x4<true, true, GATHER_E8>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u);
+        writeOut4x4<true, true, GATHER_E8>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u);
+        writeOut4x4<true, true, GATHER_E8>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u);
       } else {
       PVAcc4x4 a0{}, a1{}, a2{};
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
@@ -1631,9 +1673,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       STEP3_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP3_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_8
-      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u);
       }
     } else if constexpr (QWG && V8T > 0) {
       const uint32_t qWgSlot = __shfl_sync(~0u, smBase + O_Q + (uint32_t)qs * Q_QUAD + (uint32_t)wg * Q_TILE, 0);
@@ -1693,10 +1735,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       STEP4_8_QWG(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP4_8_QWG
       const int qOut = q0 + wg * BQ;
-      writeOut4x4<APPROX, (V8T == 2)>(p, row0, 0, h, qOut, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX, (V8T == 2)>(p, row0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX, (V8T == 2)>(p, row0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u);
-      writeOut4x4<APPROX, (V8T == 2)>(p, row0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, row0, 0, h, qOut, warp, g, tig, a0, ovfMask, 1u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, row0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, row0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, row0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u);
     } else {
       PVAcc4x4 a0{}, a1{}, a2{}, a3{};
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
@@ -1742,10 +1784,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       STEP4_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP4_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP4_8
-      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u);
-      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0 + 3 * BQ, warp, g, tig, a3, ovfMask, 64u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u);
+      writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, row0, wg, h, q0 + 3 * BQ, warp, g, tig, a3, ovfMask, 64u);
     }
   }
 #endif
@@ -1826,7 +1868,7 @@ void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads,
 }
 
 template <int LAST>
-static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, bool usePdl) {
+static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaStream_t stream, bool usePdl) {
   constexpr size_t SMEM = 206912, SMEM8T = 221264;
   static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
   static const int flBal = getenv("AF3_FL_BAL") ? atoi(getenv("AF3_FL_BAL")) : 2;
@@ -1836,6 +1878,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, 
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   const bool useV8t = useApprox && p.pv8t;
   const bool useV8tPack = useV8t && p.pv8tPack;
+  if (gatherE8 && !useV8tPack) { fprintf(stderr, "flash90_4x4: gatherE8 requires V8T_M == 2\n"); exit(1); }
   const int grid = std::min(p.items, sms);
   const bool balOn = (flBal == 1) || (flBal == 2 && !useApprox);
   BalSched bal = balOn ? computeBalSched(p.n, p.items, grid) : BalSched{};
@@ -1855,20 +1898,23 @@ static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, 
     if constexpr (V8T_M == 2) {
       auto goBt = [&](auto btTag) {
         constexpr bool BT = decltype(btTag)::value;
+        if (gatherE8) {
+          if (!fl8_1f) { fprintf(stderr, "flash90_4x4: gatherE8 requires AF3_FL8_1F!=0\n"); exit(1); }
+          if (useQwg8) {
+            auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F, true, BT, true>;
+            static thread_local bool ready = false;
+            setSmemOnce4(k, ready, SM);
+            launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+          } else {
+            auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F, false, BT, true>;
+            static thread_local bool ready = false;
+            setSmemOnce4(k, ready, SM);
+            launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+          }
+          return;
+        }
         if (useQwg8) {
-          if constexpr (V8T_M == 0 && !decltype(apTag)::value) {
-      auto goBt0 = [&](auto btTag) {
-        constexpr bool BT = decltype(btTag)::value;
-        auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, false, decltype(spTag)::value, 0, false, false, BT>;
-        static thread_local bool ready = false;
-        setSmemOnce4(k, ready, SM);
-        launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
-      };
-      if (p.biasT) goBt0(std::true_type{});
-      else         goBt0(std::false_type{});
-      return;
-    }
-    if (CAN_1F && fl8_1f) {
+          if (CAN_1F && fl8_1f) {
             auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F, true, BT>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SM);
@@ -1881,19 +1927,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, 
           }
           return;
         }
-        if constexpr (V8T_M == 0 && !decltype(apTag)::value) {
-      auto goBt0 = [&](auto btTag) {
-        constexpr bool BT = decltype(btTag)::value;
-        auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, false, decltype(spTag)::value, 0, false, false, BT>;
-        static thread_local bool ready = false;
-        setSmemOnce4(k, ready, SM);
-        launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
-      };
-      if (p.biasT) goBt0(std::true_type{});
-      else         goBt0(std::false_type{});
-      return;
-    }
-    if (CAN_1F && fl8_1f) {
+        if (CAN_1F && fl8_1f) {
           auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F, false, BT>;
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SM);
@@ -1952,11 +1986,12 @@ static void run8_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, 
 
 void launchStreamRows8_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                              int peakShift, cudaStream_t stream, bool usePdl) {
-  (void)mode; (void)peakShift;
-  if (last <= 16)      run8_4x4<16>(p, sms, rowHeads, stream, usePdl);
-  else if (last <= 32) run8_4x4<32>(p, sms, rowHeads, stream, usePdl);
-  else if (last <= 48) run8_4x4<48>(p, sms, rowHeads, stream, usePdl);
-  else                 run8_4x4<BK>(p, sms, rowHeads, stream, usePdl);
+  const bool gatherE8 = (mode == 10);
+  (void)peakShift;
+  if (last <= 16)      run8_4x4<16>(p, sms, rowHeads, gatherE8, stream, usePdl);
+  else if (last <= 32) run8_4x4<32>(p, sms, rowHeads, gatherE8, stream, usePdl);
+  else if (last <= 48) run8_4x4<48>(p, sms, rowHeads, gatherE8, stream, usePdl);
+  else                 run8_4x4<BK>(p, sms, rowHeads, gatherE8, stream, usePdl);
 }
 
 }  // namespace fl90

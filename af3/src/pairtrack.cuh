@@ -2364,6 +2364,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                     false, nullptr, r0 * n, r0 * n + prs);
         else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
+        fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && !outBias && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&
+                                      fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && lfmath::allowApprox() &&
+                                      gout90::canConsumeGatherE8(n, tr, outBias != nullptr, gateBias != nullptr);
+        fl90::GATE_OUT.gatherE8 = false;
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
         if (gout90::FUSE_GIN.want) {

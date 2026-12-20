@@ -1631,7 +1631,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   }
                   const int qtp4 = (qt1 + 3) / 4;
                   p.items = qtp4 * rg4 * heads;
-                  launchStreamRows8_4x4TU(p, sms, last, useRh8, pl8.mode, pShift, STREAM, usePdl3);
+                  static const int fl8_1f_g = getenv("AF3_FL8_1F") ? atoi(getenv("AF3_FL8_1F")) : 1;
+                  const bool doGatherE8 = GATE_OUT.wantGatherE8 && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                                          (rows == (size_t)n) && (fl8_1f_g != 0) &&
+                                          (at == 0 ? (per >= rows || (per & 3) == 0) : GATE_OUT.gatherE8);
+                  if (doGatherE8) {
+                    p.out = reinterpret_cast<uint8_t*>(out) + at * ors;
+                    GATE_OUT.gatherE8 = true;
+                  }
+                  launchStreamRows8_4x4TU(p, sms, last, useRh8, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3);
                 } else {
                   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                   const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
