@@ -2834,6 +2834,7 @@ struct alignas(64) QkvAllE8P {
   CUtensorMap tmW8, tmX8, tmOut64, tmOutTail, tmQk8_64, tmQk8_Tail;
   const float *wSc, *xSc, *qBiasSc;
   uint8_t *vt, *qk8;
+  half *out;
   int M, ntok, nT64, nVtPerSmp, nGRows, krows, vtCont, nBlocks, nN;
 };
 
@@ -2859,8 +2860,29 @@ qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p) {
   const uint32_t gran = (uint32_t)(2 * wiw + (mtx & 1));
   const int bid = (int)blockIdx.x, G = (int)gridDim.x;
   const int nBlocks = p.nBlocks;
-  auto decodeTile = [&](int t, int& n0, int& m0, bool& isVt, int& vtSmp, int& vtT0) __attribute__((always_inline)) {
-    if (p.vt != nullptr && !p.vtCont) {
+  const bool vtCont = (p.vtCont & 1) != 0;
+  const bool rot7 = (p.vtCont & 2) != 0;
+  const int rBase7 = bid % 7, cBase7 = bid / 7;
+  auto decodeTile = [&](int t, int grp, int& n0, int& m0, bool& isVt, int& vtSmp, int& vtT0) __attribute__((always_inline)) {
+    if (rot7) {
+      const int rTile = 7 * grp + rBase7;
+      const int col = (cBase7 + (grp << 2)) & 15;
+      n0 = col * BW;
+      if (p.vt != nullptr && col >= 8 && col < 12) {
+        isVt = true;
+        if (vtCont) {
+          vtSmp = 0; vtT0 = 0;
+          m0 = rTile * BM;
+        } else {
+          vtSmp = rTile / p.nVtPerSmp;
+          vtT0 = (rTile - vtSmp * p.nVtPerSmp) * BM;
+          m0 = vtSmp * p.ntok + vtT0;
+        }
+      } else {
+        isVt = false; vtSmp = 0; vtT0 = 0;
+        m0 = rTile * BM;
+      }
+    } else if (p.vt != nullptr && !vtCont) {
       const int nPair = p.nGRows * 16;
       if (t < nPair) {
         const int rTile = t >> 4, col = t & 15;
@@ -2905,7 +2927,7 @@ qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p) {
     if (tid != 384) return;
     if (bid < nBlocks) {
       int n0_0, m0_0, vs0, vt0; bool ivt0;
-      decodeTile(bid, n0_0, m0_0, ivt0, vs0, vt0);
+      decodeTile(bid, 0, n0_0, m0_0, ivt0, vs0, vt0);
 #pragma unroll
       for (int s = 0; s < ST; ++s) {
         mbar_expect(full + s, SB);
@@ -2914,9 +2936,9 @@ qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p) {
     }
     PDL_WAIT(); PDL_TRIGGER();
     uint32_t u = 0;
-    for (int t = bid; t < nBlocks; t += G) {
+    for (int t = bid, grp = 0; t < nBlocks; t += G, ++grp) {
       int n0, m0, vs, vt0; bool ivt;
-      decodeTile(t, n0, m0, ivt, vs, vt0);
+      decodeTile(t, grp, n0, m0, ivt, vs, vt0);
       if (t == bid) {
 #pragma unroll
         for (int s = 0; s < ST; ++s) {
@@ -2953,9 +2975,9 @@ qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p) {
   uint32_t u = 0;
   bool hasPendingStore = false;
 
-  for (int t = bid; t < nBlocks; t += G) {
+  for (int t = bid, grp = 0; t < nBlocks; t += G, ++grp) {
     int n0, m0, vtSmp, vtT0; bool isVt;
-    decodeTile(t, n0, m0, isVt, vtSmp, vtT0);
+    decodeTile(t, grp, n0, m0, isVt, vtSmp, vtT0);
     const bool isQk8 = (p.qk8 != nullptr) && (n0 < 1536);
     const int nA = n0 + wg * 64 + wiw * 16 + g, nB = nA + 8;
     const float swA = __ldg(p.wSc + nA), swB = __ldg(p.wSc + nB);
@@ -2969,11 +2991,17 @@ qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p) {
       ++u;
     }
     float2 sx[18];
-    if (!isVt || p.vtCont || (p.ntok & 1) == 0) {
+    if (!isVt || vtCont || (p.ntok & 1) == 0) {
+      if (m0 + BM <= p.M) {
 #pragma unroll
-      for (int i = 0; i < 18; ++i) {
-        const int mA = m0 + 8 * i + 2 * q;
-        sx[i] = (mA < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA)) : make_float2(0.f, 0.f);
+        for (int i = 0; i < 18; ++i)
+          sx[i] = __ldg(reinterpret_cast<const float2*>(p.xSc + m0 + 8 * i + 2 * q));
+      } else {
+#pragma unroll
+        for (int i = 0; i < 18; ++i) {
+          const int mA = m0 + 8 * i + 2 * q;
+          sx[i] = (mA < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA)) : make_float2(0.f, 0.f);
+        }
       }
     } else {
 #pragma unroll
@@ -3002,7 +3030,7 @@ qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p) {
         asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(e) : "f"(hi), "f"(lo));
         return (uint32_t)e;
       };
-      if (p.vtCont) {
+      if (vtCont) {
         const size_t headStride = (size_t)p.nT64 * 3072;
         uint8_t* vtBase = p.vt + (size_t)head * headStride + (size_t)lane * 4;
         int smp0 = m0 / p.ntok, t0 = m0 - smp0 * p.ntok;
@@ -3158,15 +3186,20 @@ DG90_IMPL void launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float*
                               half* out, int M, int NQ, uint8_t* vt = nullptr, int ntok = 0,
                               uint8_t* qk8 = nullptr, const float* qBiasSc = nullptr) {
   static const int sms = [] { int d = 0, s = 114; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, d)); return s; }();
+  const int nN = NQ / 192;
+  const bool useVt = (vt != nullptr && ntok > 0 && nN == 16);
   constexpr int BM = 144, ST = 4;
   constexpr int smem = ST * (192 + BM) * 128 + 3 * 18432 + 256;
-  const int nN = NQ / 192;
   static const int vtContEnv = getenv("AF3_QKV_VTCONT") ? atoi(getenv("AF3_QKV_VTCONT")) : -1;
-  const bool useVt = (vt != nullptr && ntok > 0 && nN == 16);
+  static const int rot7Env = getenv("AF3_QKV_ROT7") ? atoi(getenv("AF3_QKV_ROT7")) : 1;
   const int nVtPerSmp = useVt ? ((ntok + BM - 1) / BM) : 0;
   const int nGRows = (M + BM - 1) / BM;
-  const bool vtContAuto = (M / std::max(ntok, 1)) * nVtPerSmp >= nGRows + 3;
+  const int nVtRows = useVt ? ((M / ntok) * nVtPerSmp) : 0;
+  const bool rot7Shape = (rot7Env > 0) && nN == 16 && sms >= 112
+                         && (nGRows % 7) == 0 && (rot7Env >= 2 ? (nGRows >= 7) : (nGRows >= 14));
+  const bool vtContAuto = (nVtRows >= nGRows + 3) || (rot7Shape && (ntok & 15) == 0);
   const bool vtCont = useVt && ((ntok & 7) == 0) && (vtContEnv >= 0 ? (vtContEnv != 0) : vtContAuto);
+  const bool rot7 = rot7Shape && (!useVt || vtCont || nVtRows == nGRows);
   const int nVtBlocks = (useVt && !vtCont) ? (4 * (M / ntok) * nVtPerSmp) : 0;
   const int nOtherBlocks = (useVt && !vtCont) ? ((nN - 4) * nGRows) : (nN * nGRows);
   const int nBlocks = nVtBlocks + nOtherBlocks;
@@ -3182,18 +3215,18 @@ DG90_IMPL void launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float*
     makeMap2D(&p.tmQk8_Tail, CU_TENSOR_MAP_DATA_TYPE_UINT8, qk8, 2048, M, 2048, 128, 16, CU_TENSOR_MAP_SWIZZLE_128B);
   }
   p.wSc = wSc; p.xSc = xSc; p.qBiasSc = qBiasSc; p.M = M;
-  p.vt = useVt ? vt : nullptr; p.qk8 = qk8;
+  p.vt = useVt ? vt : nullptr; p.qk8 = qk8; p.out = out;
   p.ntok = ntok; p.nT64 = useVt ? ((ntok + 63) / 64) : 0;
   p.nVtPerSmp = nVtPerSmp; p.nGRows = nGRows;
   p.krows = useVt ? ((M / ntok) * ntok) : M;
-  p.vtCont = vtCont ? 1 : 0;
+  p.vtCont = (vtCont ? 1 : 0) | (rot7 ? 2 : 0);
   p.nBlocks = nBlocks; p.nN = nN;
   static LF_TLS bool attrAllE8 = false;
   if (!attrAllE8) {
     CK(cudaFuncSetAttribute(qkvAllE8_144WsPersistK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     attrAllE8 = true;
   }
-  const unsigned grid = (unsigned)std::min(nBlocks, sms);
+  const unsigned grid = (unsigned)std::min(nBlocks, rot7 ? 112 : sms);
   pdlLaunch(qkvAllE8_144WsPersistK, dim3(grid), dim3(512), smem, p);
 }
 
@@ -3774,6 +3807,11 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16Zy192P p) {
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int nTilesN = p.N >> 8;
   const int totalTiles = p.mTiles * nTilesN;
+  const int rot9 = p.preW;
+  const int bid = (int)blockIdx.x;
+  const int rBase9 = bid % 9, cBase9 = bid / 9;
+  const int nMyTiles = rot9 ? ((rBase9 < p.mTiles) ? ((p.mTiles - 1 - rBase9) / 9 + 1) : 0)
+                            : ((bid < totalTiles) ? ((totalTiles - 1 - bid) / (int)gridDim.x + 1) : 0);
 
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
@@ -3790,8 +3828,10 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16Zy192P p) {
     asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el));
     if (el) {
       int u = 0;
-      for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-        const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+      for (int it = 0; it < nMyTiles; ++it) {
+        const int tile = bid + it * (int)gridDim.x;
+        const int nt = rot9 ? ((rot9 >= 2) ? ((cBase9 + 3 * it) % 12) : cBase9) : (tile / p.mTiles);
+        const int mt = rot9 ? (9 * it + rBase9) : (tile - nt * p.mTiles);
         const int m0 = mt * BM, n0 = nt * BN;
         if (u == 0) {
           if (nch > 0) {
@@ -3845,7 +3885,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16Zy192P p) {
   }
 
   if constexpr (!HACC) { asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory"); }
-  if ((int)blockIdx.x >= totalTiles) return;
+  if (nMyTiles <= 0) return;
   const int cw = __shfl_sync(~0u, wg - 1, 0);
   const int g = lane >> 2, tig = lane & 3;
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)cw * (uint32_t)(64 * BK * 2);
@@ -3856,9 +3896,11 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16Zy192P p) {
   if (cw != 0) barSync256(myBar);
   int u = 0;
   const int nPairs = nch >> 1;
-  for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-    const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
-    const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+  for (int it = 0; it < nMyTiles; ++it) {
+    const bool hasNext = (it + 1) < nMyTiles;
+    const int tile = bid + it * (int)gridDim.x;
+    const int nt = rot9 ? ((rot9 >= 2) ? ((cBase9 + 3 * it) % 12) : cBase9) : (tile / p.mTiles);
+    const int mt = rot9 ? (9 * it + rBase9) : (tile - nt * p.mTiles);
     const int m0 = mt * BM, n0 = nt * BN;
     uint32_t accH[64];
     float a0[64], a1[64];
@@ -4171,14 +4213,23 @@ DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, 
               CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
     p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
     const int total = p.mTiles * (N / BN);
+    static const int rot9Env = getenv("AF3_F16QKV_ROT9") ? atoi(getenv("AF3_F16QKV_ROT9")) : 2;
+    const int nGrp9 = (p.mTiles + 8) / 9;
+    const int tail108 = (p.mTiles % 9) ? (p.mTiles % 9) * 12 : 108;
+    const int tailSms = (total % sms) ? (total % sms) : sms;
+    const bool useRot9 = (rot9Env > 0) && (N / BN == 12) && sms >= 108 && total > sms
+                         && (nGrp9 <= (total + sms - 1) / sms)
+                         && ((p.mTiles % 9) == 0 || tail108 <= tailSms + 12);
+    p.preW = useRot9 ? rot9Env : 0;
+    const unsigned grid = (unsigned)(useRot9 ? 108 : std::min(total, sms));
     if (dgemm16HaccMask() & 1) {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16Tile192x256WsPersistK<ST, 768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-      pdlLaunch(f16Tile192x256WsPersistK<ST, 768, true>, dim3((unsigned)std::min(total, sms)), dim3(512), smem, p);
+      pdlLaunch(f16Tile192x256WsPersistK<ST, 768, true>, dim3(grid), dim3(512), smem, p);
     } else {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16Tile192x256WsPersistK<ST, 768, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-      pdlLaunch(f16Tile192x256WsPersistK<ST, 768, false>, dim3((unsigned)std::min(total, sms)), dim3(512), smem, p);
+      pdlLaunch(f16Tile192x256WsPersistK<ST, 768, false>, dim3(grid), dim3(512), smem, p);
     }
     return;
   }

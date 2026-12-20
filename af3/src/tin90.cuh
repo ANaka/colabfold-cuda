@@ -1292,9 +1292,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
   p.pk = tinPk;
   static const int triBfMask = getenv("AF3_TRI_BF_MASK") ? atoi(getenv("AF3_TRI_BF_MASK")) : 1;
-  p.bfMask = (lfmath::allowApprox() && triBfMask > 0)
-      ? ((triBfMask == 4) ? 0xfffefffeu : (triBfMask >= 3) ? 0xfff8fff8u : 0xfffcfffcu)
-      : 0xffffffffu;
+  p.bfMask = (lfmath::allowApprox() && triBfMask > 0) ? 0xfffcfffcu : 0xffffffffu;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (L < Lp) {                              // (the padding rows are not tiles: zeroed once a buffer, as run's)
     static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;

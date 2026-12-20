@@ -3009,9 +3009,7 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   p.edgeTiles = useEdge ? ((L + 3) / 4) : 0;
   p.tiles = p.bodyTiles + p.edgeTiles;
   static const int triBfMask = getenv("AF3_TRI_BF_MASK") ? atoi(getenv("AF3_TRI_BF_MASK")) : 1;
-  p.bfMask = (lfmath::allowApprox() && triBfMask > 0)
-      ? ((triBfMask == 4) ? 0xfffefffeu : (triBfMask >= 3) ? 0xfff8fff8u : 0xfffcfffcu)
-      : 0xffffffffu;
+  p.bfMask = (lfmath::allowApprox() && triBfMask > 0) ? 0xfffcfffcu : 0xffffffffu;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT16::R - 1) / LayTT16::R, sms);
 #if defined(LF_AF3_MAIN_TU)
