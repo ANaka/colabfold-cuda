@@ -1029,10 +1029,10 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
 // 90.53 (90.47-90.71). K leans positive after the shift, it is not guaranteed positive. The mode is the process's precision
 // (fp8TriHopper), c = AF3_KSHIFT8 / AF3_KSHIFT16 (0: off; outside 0..16 / 0..32 ignored), and a replay with the half-accumulator plans
 // off (PV_HACC_OFF / HOLD) runs unshifted (its own folded rows: the shift is in the key).
-// 16-bit K, 1,000-1,408 tokens with the half-accumulator plan: c = 11 (1,400 16a2 trunk: -0.26..-0.35% against c = 4 on GH200,
-// -0.27% on SXM; 22 measured -0.55% but larger shifts >= 42.67 trigger flash90's integer peak range check at flash90.cuh:849-852,
-// so 11 keeps ~4x headroom; no gain at 600). AF3_KSHIFT16 = c everywhere (0..32, 0 honoured), or AF3_KSHIFT16_BIG (c, default 11)
-// from AF3_KSHIFT16_BIGN tokens (default 1,000), per call.
+// 16-bit K, 1,000-1,408 tokens with the half-accumulator plan: c = 22 (1,400 16a2 trunk: -0.41% GH200 / -0.24% vs K=11 on SXM;
+// 12-seed 5-sample all-atom mean pLDDT 86.05 vs K4 86.00; 0 redos across 900..1,408; larger shifts >= 42.67 trigger flash90's
+// integer peak range check at flash90.cuh:849-852, leaving ~1.9x headroom). AF3_KSHIFT16 = c everywhere (0..32, 0 honoured), or
+// AF3_KSHIFT16_BIG (c, default 22) from AF3_KSHIFT16_BIGN tokens (default 1,000), per call.
 inline float kshiftEnv(const char* name, float unset = 4.f, float cmax = 16.f) {
   const char* e = getenv(name);
   if (!e) return unset;
@@ -1042,7 +1042,7 @@ inline float kshiftEnv(const char* name, float unset = 4.f, float cmax = 16.f) {
 inline float qkvKShift(int n, bool haccPlan) {
   static const bool set16 = getenv("AF3_KSHIFT16") != nullptr;
   static const float c16 = kshiftEnv("AF3_KSHIFT16", 4.f, 32.f), c8 = kshiftEnv("AF3_KSHIFT8");
-  static const float big = kshiftEnv("AF3_KSHIFT16_BIG", 11.f, 32.f);
+  static const float big = kshiftEnv("AF3_KSHIFT16_BIG", 22.f, 32.f);
   static const int bigN = getenv("AF3_KSHIFT16_BIGN") ? atoi(getenv("AF3_KSHIFT16_BIGN")) : 1000;
   if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return 0.f;
   if (fp8TriHopper()) return c8 * (1.f / 32.f);
@@ -1052,16 +1052,21 @@ inline float qkvKShift(int n, bool haccPlan) {
 // V shift (level 2, fable): the V channels (rows 256..383) raised the same way, so the producers store (V + c) x vScale and the
 // flash's larger product, P [V | 1], sees a positive narrow-range B operand too. The softmax weights sum to 1, so the output is
 // O / l + c and flash90's half-accumulator write-outs subtract c (PVAcc::packOut, Params::vsub): exact algebra, the numeric
-// change is the half accumulators' rounding of 4 + v in place of v. Measured (GH200, 16-bit, 1,400 tokens): trunk -0.83% alone,
-// -1.35% with the K shift (R2, 8 warm folds an arm); R10 total -0.62% / -1.01%; CA pLDDT 89.72 -> 89.75 / 90.34, no overflow
-// redo; 600 tokens within noise. Returns c in V's own units (the fold takes c / 32); zero unless the caller's plan has the
-// half-accumulator consumer (vScale != 1), and the producer hands the value it folded to the consumer (FuseGin::vShift ->
-// fl90::GateOut::vShift -> Params::vsub), never a second read of the environment. c = AF3_VSHIFT16 (default 4) / AF3_VSHIFT8
-// (default 0: not yet checked against seed spread in 8-bit, where V is e4m3).
-inline float qkvVShift(float vScalePlan) {
+// change is the half accumulators' rounding (16-bit) or e4m3 V^T quantization (8-bit: V8T is stored at 1/16, so c = 3 maps to
+// 0.1875 = E4M3 0x24, midpoint of [0.125, 0.25)). Measured (GH200 16a2 1,400): trunk -0.83% alone, -1.35% with K shift; SXM 8a2
+// 600..1,400 V=3 vs V=0: -0.22/-0.44/-0.75/-0.50/-0.40% trunk, 0 redos. Returns c in V's own units (the fold takes c / 32);
+// zero unless the caller's plan has the half-accumulator consumer (vScale != 1), and in 8-bit automatic c = 3 is further limited
+// to the measured V8T window (v8tPlan && 577..1,408) so 16-bit V inside an 8-bit process or gaps stay unshifted.
+// c = AF3_VSHIFT16 (default 4) / AF3_VSHIFT8 (explicit override 0..16, 0 honoured; unset defaults to AF3_VSHIFT8_BIG=3 in V8T window).
+inline float qkvVShift(float vScalePlan, int n, bool v8tPlan) {
+  static const bool set8 = getenv("AF3_VSHIFT8") != nullptr;
   static const float c16 = kshiftEnv("AF3_VSHIFT16"), c8 = kshiftEnv("AF3_VSHIFT8", 0.f);
+  static const float big8 = kshiftEnv("AF3_VSHIFT8_BIG", 3.f);
+  static const int min8 = getenv("AF3_VSHIFT8_MINN") ? atoi(getenv("AF3_VSHIFT8_MINN")) : 577;
   if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || vScalePlan == 1.f) return 0.f;
-  return fp8TriHopper() ? c8 : c16;
+  if (!fp8TriHopper()) return c16;
+  if (set8) return c8;
+  return (v8tPlan && n >= min8 && n <= 1408) ? big8 : 0.f;
 }
 inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kshift = 0.f, float vshift = 0.f) {
   struct Key {
@@ -1127,8 +1132,12 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     float vShiftC = 0.f;
     if (ggFold) {
       const half* wgF = foldZeroSumRows(go.Wq, gin90::NQ, 384, 128, go.gamma, go.beta);
-      vShiftC = qkvVShift(fl90::pvHaccVScale(n, 4, 32, k8, q8));   // (the folded 384-row path only)
-      const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, qkvKShift(n, fl90::pvHaccVScale(n, 4, 32, k8, q8) != 1.f), vShiftC * (1.f / 32.f));
+      static const int pv8V = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 5;
+      static const int ttEnvV = getenv("AF3_GG_TT") ? atoi(getenv("AF3_GG_TT")) : -1;
+      const bool v8tPlan = !useEdge && ttEnvV != 0 && pv8V >= 4 && fl90::v8tWindow(n, pv8V) && k8 && q8;
+      const float vScalePlan = fl90::pvHaccVScale(n, 4, 32, k8, q8);
+      vShiftC = qkvVShift(vScalePlan, n, v8tPlan);   // (the folded 384-row path only)
+      const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, qkvKShift(n, vScalePlan != 1.f), vShiftC * (1.f / 32.f));
       if (k8 && q8 && goutE8On()) {
         auto wo8 = packGoE8(woutKm);
         auto wg8 = packGoE8(wgF);
