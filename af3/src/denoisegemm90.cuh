@@ -4187,7 +4187,8 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
           loadA(rs, nxtCh);
         }
       } else {
-        __syncthreads();
+        // NW == 1: sole consuming WG committed ch after oldCh, so wgmma_wait<1>() guarantees all SMEM reads of
+        // oldCh have completed (PTX 9.7.15.7; ST >= 2, no other generic readers), matching f16ZeroY1WgN96K.
         if (tid == 0) {
           const int rs = oldCh % ST;
           mbar_expect(bars + rs, SB);
