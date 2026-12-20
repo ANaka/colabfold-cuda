@@ -2073,20 +2073,22 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   std::string wvg = concatColumns(pre + ".vg~stack", 1, {{pre + ".vProjection", Cm * Wd, false},
                                                          {pre + ".gatingQuery", Cm * Wd, false}});
   const void* Wvg; if constexpr (std::is_same_v<T, float>) Wvg = W(wvg); else Wvg = Wh(wvg);
-  // AF3's narrow MSA (f16, Cm 64, 8 heads of 8, the coverage mask): the values and the gate made straight into the head
-  // layout, and the gate, the output projection and the residual on the way out (msaatt8.cuh) - the v and gated tensors
-  // of Sc x n x 64 never written and read back. Chai-1's masked values, and any other width, take the GEMMs below
-  bool fused8 = false;
+  // the 64-channel MSA (f16, 8 heads of 8 - AF3, OpenBind-0 - or of 32 - Boltz-2, RoseTTAFold3 - and the coverage mask): the
+  // values and the gate made straight into the head layout, and the gate, the output projection and the residual on the way
+  // out (msaatt8.cuh) - the v and gated tensors of Sc x n x Wd never written and read back (on Boltz-2's 8,213 x 536 MSA the
+  // two layout passes were 2.8% of a fold's kernels). Chai-1's masked values, and any other width, take the GEMMs below
+  bool fused = false;
   if constexpr (std::is_same_v<T, half>)
-    fused8 = !chaiMask && Cm == 64 && heads == 8 && d == 8 && !hasW(pre + ".outputProjectionBias");
+    fused = !chaiMask && Cm == 64 && heads == 8 && (d == 8 || d == 32) && msa8::fits(d) && !hasW(pre + ".outputProjectionBias");
   for (int s0 = 0; s0 < S; s0 += Sc) {
     int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * n;
     const T* lnc = lnBlocked ? lnBlock : ln + (size_t)s0 * n * Cm;
     if (lnBlocked) layerNorm2<float, T>(t.msa + (size_t)s0 * n * Cm, lnBlock, cr, Cm, pre + ".actNormScale", pre + ".actNormOffset");
-    if (fused8) {
+    if (fused) {
       if constexpr (std::is_same_v<T, half>) {
         const half* wv = static_cast<const half*>(Wvg);
-        msa8::runVgToHeads(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
+        if (d == 8) msa8::runVgToHeads<8>(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
+        else msa8::runVgToHeads<32>(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
       }
     } else {
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
@@ -2105,9 +2107,11 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, sc * d, n, ldw, &one, vh, cudaType<T>(), sc * d,
        (size_t)ldw * sc * d, wT, cudaType<T>(), ldw, (size_t)n * ldw, &zero, oh, cudaType<T>(), sc * d, (size_t)n * sc * d, heads,
        CUBLAS_COMPUTE_32F, algo));
-    if (fused8) {
-      if constexpr (std::is_same_v<T, half>)
-        msa8::runFromHeadsOut(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
+    if (fused) {
+      if constexpr (std::is_same_v<T, half>) {
+        if (d == 8) msa8::runFromHeadsOut<8>(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
+        else msa8::runFromHeadsOut<32>(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
+      }
       continue;
     }
     msaFromHeads<T>(oh, gate, gated, sc, n, heads, d);
