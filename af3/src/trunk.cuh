@@ -707,12 +707,18 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   // The trunk's own S rows, widened from the pool (batch.msaPacked, msa_draw.h) - the first S here, and a pass's own
   // draw from drawMsa where the rows are drawn. The pool never goes to the device: 16384 rows of a large fold would
   // be 1.6 GB beside its pair.
+  // A packed pool (batch.msaPacked, every featuriser's) is staged as its packed cells, one int a cell, and widened on the
+  // device (fillMsaRows): the deletion, mask and pairing staging only for a pool of three entries (an AF3 dump's batch)
   const size_t rows = (size_t)t.S * t.n;
+  const bool packed = M.has("batch.msaPacked");
   t.msaRows = dallocT<int>(rows); t.deletion = dalloc(rows); t.msaMask = dalloc(rows);
   t.queryDrawn = dallocT<int>(1);
-  CK(cudaMallocHost(&t.hostRows, rows * 4)); CK(cudaMallocHost(&t.hostDeletion, rows * 4));
-  CK(cudaMallocHost(&t.hostMask, rows * 4)); CK(cudaMallocHost(&t.hostQuery, 4));
-  if (M.meta("batch.msaPairedBits", 0) > 0) { t.msaPairedRows = dallocT<int>(rows); CK(cudaMallocHost(&t.hostPaired, rows * 4)); }
+  CK(cudaMallocHost(&t.hostRows, rows * 4)); CK(cudaMallocHost(&t.hostQuery, 4));
+  if (!packed) { CK(cudaMallocHost(&t.hostDeletion, rows * 4)); CK(cudaMallocHost(&t.hostMask, rows * 4)); }
+  if (M.meta("batch.msaPairedBits", 0) > 0) {
+    t.msaPairedRows = dallocT<int>(rows);
+    if (!packed) CK(cudaMallocHost(&t.hostPaired, rows * 4));
+  }
   CK(cudaEventCreateWithFlags(&t.drawDone, cudaEventDisableTiming));
   CK(cudaEventRecord(t.drawDone, STREAM));
   std::vector<int> first(t.S);
@@ -721,6 +727,37 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   return t;
 }
 
+// a packed cell (msa_draw.h unpackMsaRow: the code a signed byte, then the deletion count, the mask bit, the paired
+// bit) into the trunk's four arrays, in place over the codes it was copied into: the same values unpackMsaRow writes
+__global__ void expandMsaCellsK(int* codes, float* deletion, float* mask, int* paired, size_t count) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const int32_t v = codes[i];
+  codes[i] = (int8_t)(v & 0xff);
+  deletion[i] = (float)((v >> 8) & 0xff);
+  mask[i] = (float)((v >> 16) & 1);
+  if (paired) paired[i] = (v >> 17) & 1;
+}
+// the S rows' packed cells from a packed pool: each drawn row whole, or - the slot draw - each run of one chain's tokens
+// from the pool row slotSrc names for that chain, a donor's paired bit cleared (unpackSlotRow: a filled part is never a
+// pairing). One pass over the row's cells, where unpacking a donor row whole for each chain was chains x n a row.
+inline void gatherPackedRows(const Trunk& t, const int32_t* pool, const std::vector<int>& chosen,
+                             const std::vector<int>* slotSrc, int* dst) {
+  const size_t n = (size_t)t.n;
+  for (size_t k = 0; k < chosen.size(); ++k) {
+    int* row = dst + k * n;
+    const int32_t* own = pool + (size_t)chosen[k] * n;
+    if (!slotSrc) { std::memcpy(row, own, n * 4); continue; }
+    const int* src = slotSrc->data() + k * t.slotChains;
+    for (size_t i = 0, j; i < n; i = j) {
+      const int c = t.slotChain[i];
+      for (j = i + 1; j < n && t.slotChain[j] == c; ++j) {}
+      if (src[c] == chosen[k]) { std::memcpy(row + i, own + i, (j - i) * 4); continue; }
+      const int32_t* from = pool + (size_t)src[c] * n;
+      for (size_t x = i; x < j; ++x) row[x] = from[x] & ~(1 << 17);
+    }
+  }
+}
 // the trunk's S rows from these pool rows, through the pinned staging (refilled only once the last copies have run)
 // (slotSrc: msaSlotSources' per-chain rows, the slot draw)
 inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc) {
@@ -730,6 +767,16 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
   CK(cudaEventSynchronize(t.drawDone));
   const size_t n = (size_t)t.n;
   t.S = (int)chosen.size();          // (protenix's count changes pass to pass; every other draw is S rows)
+  if (pool.packed) {                 // (a quarter of the bytes across, widened on the device)
+    gatherPackedRows(t, pool.packed, chosen, slotSrc, t.hostRows);
+    *t.hostQuery = chosen[0] == 0;
+    const size_t count = (size_t)t.S * n;
+    CK(cudaMemcpyAsync(t.msaRows, t.hostRows, count * 4, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(t.queryDrawn, t.hostQuery, 4, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaEventRecord(t.drawDone, STREAM));
+    if (count) expandMsaCellsK<<<blocks(count), 256, 0, STREAM>>>(t.msaRows, t.deletion, t.msaMask, t.msaPairedRows, count);
+    return;
+  }
   if (slotSrc) {
     std::vector<int> tc(n); std::vector<float> td(n), tm(n);
     for (int k = 0; k < t.S; ++k)
@@ -789,7 +836,7 @@ inline void freeTrunk(Trunk& t) {
     CK(cudaEventSynchronize(t.drawDone)); CK(cudaEventDestroy(t.drawDone));
     for (void* p : {(void*)t.msaRows, (void*)t.deletion, (void*)t.msaMask, (void*)t.queryDrawn}) { CK(cudaFree(p)); ++MEM_GEN; }
     if (t.msaPairedRows) { CK(cudaFree(t.msaPairedRows)); t.msaPairedRows = nullptr; ++MEM_GEN; }
-    for (void* p : {(void*)t.hostRows, (void*)t.hostDeletion, (void*)t.hostMask, (void*)t.hostQuery}) CK(cudaFreeHost(p));
+    for (void* p : {(void*)t.hostRows, (void*)t.hostDeletion, (void*)t.hostMask, (void*)t.hostQuery}) if (p) CK(cudaFreeHost(p));
     if (t.hostPaired) { CK(cudaFreeHost(t.hostPaired)); t.hostPaired = nullptr; }
   }
   for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.msa, (void*)t.targetFeat, (void*)t.pairMask,
