@@ -202,6 +202,12 @@ inline LF_TLS int V8T_L = 0, V8T_T = 0;
 // makes pvOverflowed() report a hit and the seed group runs again with PV_HACC_OFF, where no producer skips)
 inline LF_TLS bool V8T_ONLY = false, V8T_MISS = false, V8T_BIAST = false;
 inline LF_TLS unsigned V8T_LAUNCHES = 0;
+// (fable, #333 for the 16-bit Blk32K column) BIAST16: goutgGin90K's transposed-tile 16-bit form wrote the column bias in its tiles'
+// own order, [h][key][query], coalesced; only the BT form of streamRows16_4x4K reads that layout (flash90.cuh biasT16Takes is
+// the one predicate both sides use; runR's guard stops a launch that would read it as the stock layout). AF3_BIAST16=0: off
+inline LF_TLS bool BIAST16 = false;
+inline LF_TLS unsigned BIAST16_LAUNCHES = 0;
+inline bool biasT16Env() { static const bool v = !(getenv("AF3_BIAST16") && !atoi(getenv("AF3_BIAST16"))); return v; }
 // (Gemini C130, Blk32K: pure-16b bit-exact contiguous 32 KiB [rg4*4+h][T][4 rows x 2(K,V)][64 keys][32 halves] SW64 K/V tiles
 //  for streamRows16_4x{2,3,4}K in BOTH plain_16b (n >= 1200) and approx_16b (n >= 1300); AF3_BLK32K=0 off, =2 force 769..1400)
 inline LF_TLS const uint8_t* BLK32K_BUF = nullptr;

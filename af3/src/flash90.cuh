@@ -237,6 +237,24 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   if (pl.use246) pl.vScaleK = 8;   // (V/256: the producers read the plan's vScale)
   return pl;
 }
+// (fable, #333 for 16-bit) The 16-bit Blk32K column call of length n is certain to run the transposed-bias (BT) form of
+// streamRows16_4x4K: runR's stock dispatch (no override of its kernel choice), the 4x4 window's own conditions, and the two
+// softmax forms the BT kernels are built for (plain exps, or the level-1+ HACC mode 3; the Blk32K call's row-major items).
+// The producer (goutgGin90K's Blk32K transposed tiles) writes its bias transposed only when this holds.
+inline bool biasT16Takes(int n, int heads) {
+  static const bool ok = [] {
+    for (const char* e : { "AF3_FL_4X3", "AF3_FL_4X4", "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_S16_RH", "AF3_FL_LB", "AF3_FL_PV_HACC",
+                           "AF3_FL_S16_EF", "AF3_BLK32K_RH" })
+      if (getenv(e)) return false;
+    return true;
+  }();
+  if (!ok || !biasT16Env() || heads != 4) return false;
+  const int qt1 = (n + BQ - 1) / BQ;
+  if (n < 961 || n > flFastMax(false) || (qt1 % 4) == 1) return false;
+  const PvHaccPlan pl = pvHaccPlan(n, heads, 32, false, false);
+  if (pl.mode < 1) return false;
+  return !approxExpAllowed() || (pl.mode == 3 && lfmath::allowApprox());
+}
 // Exact CTA item count for Hopper 4x2 / 4x3 pair attention at n > 1400 (0 if ineligible, e.g. AF3_LONG_4X2=0).
 inline int rowItems(int n, int rows, int heads, bool k8, bool q8) {
   if (heads != 4 || rows <= 0 || n <= 1400 || !long4x2Enabled()) return 0;
@@ -895,7 +913,7 @@ FL90_DEVI uint32_t pv8Code(uint32_t s, uint32_t b) {
 }
 FL90_DEVI uint32_t prmt6420(uint32_t a, uint32_t b) {
   uint32_t r;
-  asm("prmt.b32 %0, %1, %2, 0x6420;" : "=r"(r) : "r"(a), "r"(b));
+  asm("prmt.b32 %0, %1, %2, 0x6240;" : "=r"(r) : "r"(a), "r"(b));   // (#411: keys 2t, 2t + 8, 2t + 1, 2t + 9 - the V^T packers' order; the name kept)
   return r;
 }
 FL90_DEVI void mmaOLH8(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
@@ -3951,7 +3969,9 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
   else       goEf(std::false_type{});
 }
 // (claude, ChatGPT #154) 4 rows x 4 query tiles: streamRows16_4x3K with a fourth tile, NST=2 (64 KiB stages)
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, bool SPLIT = false>
+// (fable, #333 for 16-bit: BT = the column producer's bias is stored [h][key][query] - tiles fetched with the two coordinates
+// exchanged and read by ldmatrix.trans, as streamRows8_4x4K's BT form does)
+template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, bool SPLIT = false, bool BT = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 32, NST = 2, QSLOTS = 1;
@@ -4039,10 +4059,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
               const uint32_t st = su(smem) + (uint32_t)s * STG;
               barExpect(full + s, bBytes);
-              tma3(st,              &p.mb, full + s, t * BK, q0,          h);
-              tma3(st + BIAS_B,     &p.mb, full + s, t * BK, q0 + BQ,     h);
-              tma3(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
-              if (!isPair) tma3(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
+              tma3(st, &p.mb, full + s, BT ? (q0) : (t * BK), BT ? (t * BK) : (q0), h);
+              tma3(st + BIAS_B, &p.mb, full + s, BT ? (q0 + BQ) : (t * BK), BT ? (t * BK) : (q0 + BQ), h);
+              tma3(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0 + 2 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 2 * BQ), h);
+              if (!isPair) tma3(st + 3 * BIAS_B, &p.mb, full + s, BT ? (q0 + 3 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 3 * BQ), h);
             }
             if constexpr (LAST != 64) {
               kvPre = 0;
@@ -4056,10 +4076,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                   if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
                   const uint32_t st = su(smem) + (uint32_t)s * STG;
                   barExpect(full + s, bBytesN);
-                  tma3(st,              &p.mb, full + s, pre * BK, q0n,          hn);
-                  tma3(st + BIAS_B,     &p.mb, full + s, pre * BK, q0n + BQ,     hn);
-                  tma3(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
-                  if (!pairN) tma3(st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn);
+                  tma3(st, &p.mb, full + s, BT ? (q0n) : (pre * BK), BT ? (pre * BK) : (q0n), hn);
+                  tma3(st + BIAS_B, &p.mb, full + s, BT ? (q0n + BQ) : (pre * BK), BT ? (pre * BK) : (q0n + BQ), hn);
+                  tma3(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0n + 2 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 2 * BQ), hn);
+                  if (!pairN) tma3(st + 3 * BIAS_B, &p.mb, full + s, BT ? (q0n + 3 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 3 * BQ), hn);
                 }
               }
             }
@@ -4126,10 +4146,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
-          tma3(st,          &p.mb, full + s, t * BK, q0,      h);
-          tma3(st + BIAS_B, &p.mb, full + s, t * BK, q0 + BQ, h);
-          tma3(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
-          if (!isPair) tma3(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
+          tma3(st, &p.mb, full + s, BT ? (q0) : (t * BK), BT ? (t * BK) : (q0), h);
+          tma3(st + BIAS_B, &p.mb, full + s, BT ? (q0 + BQ) : (t * BK), BT ? (t * BK) : (q0 + BQ), h);
+          tma3(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0 + 2 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 2 * BQ), h);
+          if (!isPair) tma3(st + 3 * BIAS_B, &p.mb, full + s, BT ? (q0 + 3 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 3 * BQ), h);
           loadKv4(st + 4 * BIAS_B, p, full + s, h, t, row0);
         }
         if constexpr (LAST != 64) {
@@ -4146,10 +4166,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
               const uint32_t st = su(smem) + (uint32_t)s * STG;
               barExpect(full + s, stgBytesN);
-              tma3(st,          &p.mb, full + s, pre * BK, q0n,      hn);
-              tma3(st + BIAS_B, &p.mb, full + s, pre * BK, q0n + BQ, hn);
-              tma3(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
-              if (!pairN) tma3(st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn);
+              tma3(st, &p.mb, full + s, BT ? (q0n) : (pre * BK), BT ? (pre * BK) : (q0n), hn);
+              tma3(st + BIAS_B, &p.mb, full + s, BT ? (q0n + BQ) : (pre * BK), BT ? (pre * BK) : (q0n + BQ), hn);
+              tma3(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0n + 2 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 2 * BQ), hn);
+              if (!pairN) tma3(st + 3 * BIAS_B, &p.mb, full + s, BT ? (q0n + 3 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 3 * BQ), hn);
               loadKv4(st + 4 * BIAS_B, p, full + s, hn, pre, row0n);
             }
           }
@@ -4163,7 +4183,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 15), bkb = lane >> 4;
   const uint32_t smBase = su(smem);
-  const uint32_t bBase0 = smBase + ((uint32_t)brow * 128u + (((uint32_t)(0 + bkb) ^ ((uint32_t)brow & 7u)) << 4));
+  // (BT: [key][query] tiles - ldmatrix.trans from key rows 16j + 8 (lane >> 4) + (lane & 7), query chunk 2 warp + ((lane >> 3) & 1);
+  // the four key blocks of a tile are 2,048 B apart where the stock layout's are the 32 B chunk pairs of a row)
+  const uint32_t btRow = (uint32_t)(8 * (lane >> 4) + (lane & 7)), btCol = (uint32_t)(2 * warp + ((lane >> 3) & 1));
+  const uint32_t bBase0 = BT ? smBase + btRow * 128u + ((btCol ^ (uint32_t)(lane & 7)) << 4)
+                             : smBase + ((uint32_t)brow * 128u + (((uint32_t)(0 + bkb) ^ ((uint32_t)brow & 7u)) << 4));
   constexpr bool USE_BS16 = (
 #if !defined(AF3_BS16) || AF3_BS16
     true
@@ -4259,14 +4283,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       if (tq == 0) barWait(full + s, ph);
       const uint32_t bStg = (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
       auto loadB = [&](int off, uint32_t addr) __attribute__((always_inline)) {
-        uint32_t r4[4]; ldsm4x(r4, addr);
+        uint32_t r4[4]; if constexpr (BT) ldsm4xT(r4, addr); else ldsm4x(r4, addr);
         S[off] = r4[0]; S[off + 1] = r4[1]; S[off + 2] = r4[2]; S[off + 3] = r4[3];
       };
       const uint32_t b0Addr = bBase0 + bStg;
       loadB(0, b0Addr);
-      if constexpr (N >= 32) { uint32_t a; asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0Addr)); loadB(4, a); }
-      if constexpr (N >= 48) { uint32_t a; asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
-      if constexpr (N >= 64) { uint32_t a; asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
+      if constexpr (N >= 32) { uint32_t a; if constexpr (BT) a = b0Addr + 2048u; else asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0Addr)); loadB(4, a); }
+      if constexpr (N >= 48) { uint32_t a; if constexpr (BT) a = b0Addr + 4096u; else asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
+      if constexpr (N >= 64) { uint32_t a; if constexpr (BT) a = b0Addr + 6144u; else asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
       if constexpr (IS_LAST) {
         const int baseJ = t * BK + 2 * tig;
 #pragma unroll
@@ -4293,14 +4317,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       constexpr bool IS_LAST = decltype(lastTag)::value;
       const uint32_t bStg = (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
       auto loadB = [&](int off, uint32_t addr) __attribute__((always_inline)) {
-        uint32_t r4[4]; ldsm4x(r4, addr);
+        uint32_t r4[4]; if constexpr (BT) ldsm4xT(r4, addr); else ldsm4x(r4, addr);
         S[off] = r4[0]; S[off + 1] = r4[1]; S[off + 2] = r4[2]; S[off + 3] = r4[3];
       };
       const uint32_t b0Addr = bBase0 + bStg;
       loadB(0, b0Addr);
-      if constexpr (N >= 32) { uint32_t a; asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0Addr)); loadB(4, a); }
-      if constexpr (N >= 48) { uint32_t a; asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
-      if constexpr (N >= 64) { uint32_t a; asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
+      if constexpr (N >= 32) { uint32_t a; if constexpr (BT) a = b0Addr + 2048u; else asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0Addr)); loadB(4, a); }
+      if constexpr (N >= 48) { uint32_t a; if constexpr (BT) a = b0Addr + 4096u; else asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
+      if constexpr (N >= 64) { uint32_t a; if constexpr (BT) a = b0Addr + 6144u; else asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
       if constexpr (IS_LAST) {
         const int baseJ = t * BK + 2 * tig;
 #pragma unroll
@@ -4449,14 +4473,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           constexpr bool IS_LAST = decltype(lastTag)::value;
           const uint32_t bStg = (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
           auto loadB = [&](int off, uint32_t addr) __attribute__((always_inline)) {
-            uint32_t r4[4]; ldsm4x(r4, addr);
+            uint32_t r4[4]; if constexpr (BT) ldsm4xT(r4, addr); else ldsm4x(r4, addr);
             S[off] = r4[0]; S[off + 1] = r4[1]; S[off + 2] = r4[2]; S[off + 3] = r4[3];
           };
           const uint32_t b0Addr = bBase0 + bStg;
           loadB(0, b0Addr);
-          if constexpr (N >= 32) { uint32_t a; asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0Addr)); loadB(4, a); }
-          if constexpr (N >= 48) { uint32_t a; asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
-          if constexpr (N >= 64) { uint32_t a; asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
+          if constexpr (N >= 32) { uint32_t a; if constexpr (BT) a = b0Addr + 2048u; else asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0Addr)); loadB(4, a); }
+          if constexpr (N >= 48) { uint32_t a; if constexpr (BT) a = b0Addr + 4096u; else asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
+          if constexpr (N >= 64) { uint32_t a; if constexpr (BT) a = b0Addr + 6144u; else asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
           if constexpr (IS_LAST) {
             const int baseJ = t * BK + 2 * tig;
 #pragma unroll
@@ -4652,14 +4676,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         constexpr bool IS_LAST = decltype(lastTag)::value;
         const uint32_t bStg = (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
         auto loadB = [&](int off, uint32_t addr) __attribute__((always_inline)) {
-          uint32_t r4[4]; ldsm4x(r4, addr);
+          uint32_t r4[4]; if constexpr (BT) ldsm4xT(r4, addr); else ldsm4x(r4, addr);
           S[off] = r4[0]; S[off + 1] = r4[1]; S[off + 2] = r4[2]; S[off + 3] = r4[3];
         };
         const uint32_t b0Addr = bBase0 + bStg;
         loadB(0, b0Addr);
-        if constexpr (N >= 32) { uint32_t a; asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0Addr)); loadB(4, a); }
-        if constexpr (N >= 48) { uint32_t a; asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
-        if constexpr (N >= 64) { uint32_t a; asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
+        if constexpr (N >= 32) { uint32_t a; if constexpr (BT) a = b0Addr + 2048u; else asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0Addr)); loadB(4, a); }
+        if constexpr (N >= 48) { uint32_t a; if constexpr (BT) a = b0Addr + 4096u; else asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
+        if constexpr (N >= 64) { uint32_t a; if constexpr (BT) a = b0Addr + 6144u; else asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
         if constexpr (IS_LAST) {
           const int baseJ = t * BK + 2 * tig;
 #pragma unroll
@@ -4756,12 +4780,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           constexpr bool IS_LAST = decltype(lastTag)::value;
           const uint32_t bStg = (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
           auto loadB = [&](int off, uint32_t addr) __attribute__((always_inline)) {
-            uint32_t r4[4]; ldsm4x(r4, addr);
+            uint32_t r4[4]; if constexpr (BT) ldsm4xT(r4, addr); else ldsm4x(r4, addr);
             S[off] = r4[0]; S[off + 1] = r4[1]; S[off + 2] = r4[2]; S[off + 3] = r4[3];
           };
           const uint32_t b0Addr = bBase0 + bStg;
-          if constexpr (N >= 48) { uint32_t a; asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
-          if constexpr (N >= 64) { uint32_t a; asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
+          if constexpr (N >= 48) { uint32_t a; if constexpr (BT) a = b0Addr + 4096u; else asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
+          if constexpr (N >= 64) { uint32_t a; if constexpr (BT) a = b0Addr + 6144u; else asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
           if constexpr (IS_LAST) {
             const int baseJ = t * BK + 2 * tig;
 #pragma unroll
@@ -4968,6 +4992,16 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode) {
   }
   fillTailBal(ps, sms, 3, nTrip + nPair, nTrip);
   auto go = [&](auto rhTag, auto efTag) {
+    if constexpr (!decltype(rhTag)::value && (decltype(efTag)::value == 0 || decltype(efTag)::value == 24)) {
+      if (ps.biasT) {   // (fable, #333 for 16-bit: BT forms exist for the Blk32K call's row-major items + plain / mode-3 exps only - biasT16Takes)
+        auto kernel = streamRows16_4x4K<LAST, false, decltype(efTag)::value, false, true>;
+        static LF_TLS bool ready = false;
+        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+        ++BIAST16_LAUNCHES;
+        trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+        return;
+      }
+    }
     auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -5162,7 +5196,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       const uint32_t swz = (uint32_t)((nrow >> 1) & 3) << 4;
 #pragma unroll
       for (int q = 0; q < 4; ++q) {   // q = 2 ch + hh: logical bytes 32 ch + 16 hh + 4 tig .. +3 = key blocks 2q, 2q + 1
-        const uint32_t w = e[2 * q] | (e[2 * q + 1] << 16);
+        const uint32_t w = __byte_perm(e[2 * q] | (e[2 * q + 1] << 16), 0u, 0x3120);   // (#411: V^T keys 0 8 1 9 ..; one-input PRMT)
         const uint32_t L0 = (uint32_t)(16 * q + 4 * tig);
         asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(rowA + (L0 ^ swz)), "r"(w) : "memory");
       }
@@ -6252,7 +6286,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const uint32_t swz = (uint32_t)((nrow >> 1) & 3) << 4;
 #pragma unroll
       for (int q = 0; q < 4; ++q) {   // q = 2 ch + hh: logical bytes 32 ch + 16 hh + 4 tig .. +3 = key blocks 2q, 2q + 1
-        const uint32_t w = e[2 * q] | (e[2 * q + 1] << 16);
+        const uint32_t w = __byte_perm(e[2 * q] | (e[2 * q + 1] << 16), 0u, 0x3120);   // (#411: V^T keys 0 8 1 9 ..; one-input PRMT)
         const uint32_t L0 = (uint32_t)(16 * q + 4 * tig);
         asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(rowA + (L0 ^ swz)), "r"(w) : "memory");
       }
@@ -7376,6 +7410,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   Q_COMPACT = false;                 //  every other kernel leaves the V^T-only / Blk32K-only guard untaken and the group runs again)
   const bool biasTArmed = V8T_BIAST && v8tBuf;   // (#333: the column producer wrote its bias transposed - only a BT kernel reads it right)
   V8T_BIAST = false;
+  // (fable, #333 for 16-bit: a transposed 16-bit column bias - every launch of this call must be a BT kernel)
+  struct BiasT16Guard {
+    bool armed; unsigned l0; unsigned slices; int n;
+    ~BiasT16Guard() {
+      if (armed && BIAST16_LAUNCHES - l0 != slices) {
+        fprintf(stderr, "flash90: transposed 16-bit column bias reached a kernel that reads the stock layout (n=%d)\n", n); lfExit(1);
+      }
+    }
+  } bt16G{ BIAST16, BIAST16_LAUNCHES, 0, n };
+  BIAST16 = false;
   struct V8TGuard {   // (V^T-only / Blk32K-only producers wrote no f16 K/V: every slice must take the kernel, else redo)
     bool only; unsigned l0; unsigned slices = 0;
     bool b32Only; unsigned b32Taken = 0;
@@ -7420,6 +7464,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const size_t per = perEnv > 0 ? (size_t)perEnv : (perEnv == 0 ? ((size_t)1 << 20) : (autoSlice ? autoPer : ((size_t)1 << 20)));
   for (size_t at = 0; at < rows; at += per) {
     ++v8tG.slices;
+    ++bt16G.slices;
     const size_t r = std::min(per, rows - at);
     Params p;
     const std::array<uint64_t, 3> dims = { (uint64_t)4 * W, (uint64_t)n, r };
@@ -7622,6 +7667,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               PV_HACC_USED = true;
               const int nTri = (4 - (qt1 % 4)) % 4;
               p.items = ((qt1 - 3 * nTri) / 4 + nTri) * rg4 * heads;
+              p.biasT = bt16G.armed;   // (fable, #333 for 16-bit)
               if (last <= 16) streamRows16_4x4<16>(p, sms, useRh, pvHaccMode16);
               else if (last <= 32) streamRows16_4x4<32>(p, sms, useRh, pvHaccMode16);
               else if (last <= 48) streamRows16_4x4<48>(p, sms, useRh, pvHaccMode16);

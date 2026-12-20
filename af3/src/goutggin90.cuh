@@ -782,7 +782,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       const bool qh = blk == 0 && p.qhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
       auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * p.qhs, f.y * p.qhs); } return w; };
       const bool b32k = !K8 && (blk == 1 || blk == 2) && p.blk32kOn && !(EDGE && isEdge);
-      const bool skipOld16 = b32k && p.blk32kOnly;
+      const bool v8Direct = (blk == 2 && p.v8t && !(EDGE && isEdge) && p.v8only);
+      const bool skipOld16 = (b32k && p.blk32kOnly) || v8Direct;
       if (!skipOld16) {
         uint32_t e0[16], e1[16];
 #pragma unroll
@@ -845,9 +846,42 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
       }
-      // (claude, PV8T column) the V tile once more as e4m3(V/16) V^T [128 channels][64 keys, permuted in 16s], 64B swizzle - the
-      // same epilogue as toutGin90K's (TT tiles only: the tile's 64 positions are 64 consecutive keys a0.. of column row b = ar)
-      if (blk == 2 && p.v8t && !(EDGE && isEdge)) {
+      // (claude / ChatGPT / gemini #411: PV8T column, keys in 0 8 1 9 2 10 .. order matching flash prmt 0x6240.
+      //  V8ONLY: packed straight from accumulators via 4 STSM.x4.trans per warp — no Ys f16 fill, no ldmatrix, no second read wait.)
+      if (v8Direct) {
+        const uint32_t ysA = su(Ys);
+#pragma unroll
+        for (int grp = 0; grp < 4; ++grp) {
+          uint32_t rg[4];
+#pragma unroll
+          for (int ii = 0; ii < 4; ++ii) {
+            const int nb = 4 * grp + ii;
+            uint32_t h0 = packH(vs * acc[4 * nb], vs * acc[4 * nb + 2]), h1 = packH(vs * acc[4 * nb + 1], vs * acc[4 * nb + 3]);
+            uint16_t e0, e1;
+            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h0) : "r"(h0), "r"(p.v8sc));
+            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h1) : "r"(h1), "r"(p.v8sc));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(e0) : "r"(h0));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(e1) : "r"(h1));
+            rg[ii] = (uint32_t)e0 | ((uint32_t)e1 << 16);
+          }
+          const uint32_t c = (uint32_t)(32 * grp + lane);
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                       :: "r"(ysA + c * 64u + ((uint32_t)(16 * wiw) ^ (((c >> 1) & 3u) << 4))), "r"(rg[0]), "r"(rg[1]), "r"(rg[2]), "r"(rg[3]) : "memory");
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + cw);
+        if (issuer) {
+          if (p.kv8p) {
+            const int z = (ar >> 2) * p.k8tT + (b0 / 64), r = ar & 3;
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(&p.mv8t), "r"(ysA), "r"(128 * r), "r"(8 * z + 4), "r"(0) : "memory");
+          } else {
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(&p.mv8t), "r"(ysA), "r"(0), "r"(2 * b0), "r"(ar) : "memory");
+          }
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
+      } else if (blk == 2 && p.v8t && !(EDGE && isEdge)) {
         uint32_t vr[32];
         const uint32_t ysA = su(Ys);
 #pragma unroll
@@ -879,7 +913,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           const uint32_t swz = (uint32_t)((c >> 1) & 3) << 4;
 #pragma unroll
           for (int qq = 0; qq < 4; ++qq)
-            asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(ysA + (uint32_t)c * 64u + ((uint32_t)(16 * qq + 4 * q) ^ swz)), "r"(e[2 * qq] | (e[2 * qq + 1] << 16)) : "memory");
+            asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(ysA + (uint32_t)c * 64u + ((uint32_t)(16 * qq + 4 * q) ^ swz)), "r"(__byte_perm(e[2 * qq] | (e[2 * qq + 1] << 16), 0u, 0x3120)) : "memory");   // (#411 key order 0 8 1 9 ..: the flash P uses prmt 0x6240; ChatGPT 0x3120 one-input form)
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + cw);
@@ -1017,6 +1051,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   fl90::Q_COMPACT = false;   // (#342: likewise its own dense Q)
   fl90::V8T_ONLY = false;
   fl90::V8T_BIAST = false;
+  fl90::BIAST16 = false;
   if (!on || tr || ob || go.qb || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
   static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
   static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
@@ -1307,8 +1342,13 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
           }
         }
       }
-      if (!(biasT && p.v8t)) p.swap = !p.swap;   // (#333 only with the V^T armed; the stock TT flip otherwise)
+      // (fable, #333 for 16-bit: the Blk32K column's transposed tiles scatter the stock bias 2 B at a time, 2.8 KB apart - 8% of
+      // this kernel at 1,400; kept in the tile's own order when the 16-bit BT flash is certain to read it. ChatGPT: only when
+      // the caller's swapBias is false - with true the stock flip below already is the tile's order)
+      const bool biasT16 = !want8t && wantBlk32k && p.blk32kOn && ttEnv < 0 && !FUSE_GIN.swapBias && fl90::biasT16Takes(n, 4);
+      if (!(biasT && p.v8t) && !biasT16) p.swap = !p.swap;   // (#333 only with the V^T armed; the stock TT flip otherwise)
       fl90::V8T_BIAST = biasT && p.v8t;
+      fl90::BIAST16 = biasT16;
     }
   }
   const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);

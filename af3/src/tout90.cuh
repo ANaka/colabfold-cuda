@@ -1476,7 +1476,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
-      } else if (blk == 2 && sV8t && !isEdge) {
+      } else if (blk == 2 && sV8t && !isEdge && !sV8only) {   // (#411: dead since the v8only V^T is packed from the accumulators below)
         // v8only: still need Ys populated for the ldmatrix.trans V^T path below (no global f16 V TMA store)
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
@@ -1514,7 +1514,44 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       // the keys of each 16 in the k32 A order (0 1 8 9 2 3 10 11 ..), 64B swizzle, one TMA store at (0, 128 t, i). Warp wiw = head
       // wiw: ldmatrix.trans of its 32 channels x 64 positions from the f16 tile above, then (after the f16 store has read Ys) 16 words
       // a thread into Ys[0, 8192).
-      if (blk == 2 && sV8t && !isEdge) {
+      // (claude / ChatGPT #411: the keys of each 16 now in the order 0 8 1 9 2 10 3 11 .. - the flash's P words use prmt 0x6240 to
+      // match, every V^T packer byte_perm 0x3120 of the old word. V8ONLY: packed straight from the accumulators - a lane holds keys (rl, rl + 8) of
+      // channels (8 nb + 2 q, + 1): one e4m3 pair a key pair, 4 STSM.x4.trans a warp, no f16 tile, no ldmatrix, no second read wait
+      // (the entry wait drained every store and nothing was committed since). Same arithmetic: f16(vs acc) x v8sc -> e4m3.)
+      if (blk == 2 && sV8t && !isEdge && sV8only) {
+        const uint32_t ysA = su(Ys);
+#pragma unroll
+        for (int grp = 0; grp < 4; ++grp) {
+          uint32_t rg[4];
+#pragma unroll
+          for (int ii = 0; ii < 4; ++ii) {
+            const int nb = 4 * grp + ii;
+            uint32_t h0 = packH(vs * acc[4 * nb], vs * acc[4 * nb + 2]), h1 = packH(vs * acc[4 * nb + 1], vs * acc[4 * nb + 3]);
+            uint16_t e0, e1;
+            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h0) : "r"(h0), "r"(p.v8sc));
+            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h1) : "r"(h1), "r"(p.v8sc));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(e0) : "r"(h0));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(e1) : "r"(h1));
+            rg[ii] = (uint32_t)e0 | ((uint32_t)e1 << 16);
+          }
+          const uint32_t c = (uint32_t)(32 * grp + lane);
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                       :: "r"(ysA + c * 64u + ((uint32_t)(16 * wiw) ^ (((c >> 1) & 3u) << 4))), "r"(rg[0]), "r"(rg[1]), "r"(rg[2]), "r"(rg[3]) : "memory");
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + wg);
+        if (issuer) {
+          if (sKv8p) {
+            const int z = (i >> 2) * p.k8tT + (j0 / 64), r = i & 3;
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(&p.mv8t), "r"(ysA), "r"(128 * r), "r"(8 * z + 4), "r"(0) : "memory");
+          } else {
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(&p.mv8t), "r"(ysA), "r"(0), "r"(2 * j0), "r"(i) : "memory");
+          }
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
+      } else if (blk == 2 && sV8t && !isEdge) {
         uint32_t vr[32];
         const uint32_t ysA = su(Ys);
 #pragma unroll
@@ -1546,7 +1583,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
           const uint32_t swz = (uint32_t)((c >> 1) & 3) << 4;
 #pragma unroll
           for (int qq = 0; qq < 4; ++qq)
-            asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(ysA + (uint32_t)c * 64u + ((uint32_t)(16 * qq + 4 * q) ^ swz)), "r"(e[2 * qq] | (e[2 * qq + 1] << 16)) : "memory");
+            asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(ysA + (uint32_t)c * 64u + ((uint32_t)(16 * qq + 4 * q) ^ swz)), "r"(__byte_perm(e[2 * qq] | (e[2 * qq + 1] << 16), 0u, 0x3120)) : "memory");
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
