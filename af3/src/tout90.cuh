@@ -2678,7 +2678,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
         for (int m = 0; m < 4; ++m) {
           pA[m] = gate2H(hacc[2 * m],     hacc[2 * (m + 4)],     hmA);
           pB[m] = gate2H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hmB);
-          if constexpr (PTRIM) { pA[m] &= 0xfff8fff8u; pB[m] &= 0xfff8fff8u; }
+          if constexpr (PTRIM) { pA[m] &= 0xfffcfffcu; pB[m] &= 0xfffcfffcu; }
         }
         const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
         const uint32_t at = uXY + ((mrow & 1) ? 8192u : 0u) + ch * 128u + (((2u * wiw) ^ (ch & 7u)) << 4);

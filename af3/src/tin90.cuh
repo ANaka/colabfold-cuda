@@ -736,7 +736,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             const int nb = m, ng = m + 4;
             pA[m] = gate2H(acc[2 * nb],     acc[2 * ng],     hmA);
             pB[m] = gate2H(acc[2 * nb + 1], acc[2 * ng + 1], hmB);
-            if constexpr (PTRIM && !F16OUT) { pA[m] &= 0xfff8fff8u; pB[m] &= 0xfff8fff8u; }
+            if constexpr (PTRIM && !F16OUT) { pA[m] &= 0xfffcfffcu; pB[m] &= 0xfffcfffcu; }
           }
           const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
           const uint32_t sw = tail ? 0u : (ch & 7u);
