@@ -2597,8 +2597,8 @@ template <class K> void smemAttrNamed(K kernel, size_t bytes, const char* name) 
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));
 }
 #define smemAttr(kernel, bytes) smemAttrNamed(kernel, (size_t)(bytes), #kernel)
-// 16-bit weights rounded to 10 - t mantissa bits (level 2, 16-bit runs only: "16-bit weights rounded to 7 mantissa bits" at the
-// default t = 3, bf16's precision in f16's range). A weight is the B operand of every tile GEMM that reads it, and the tensor
+// 16-bit weights rounded to 10 - t mantissa bits (level 2, 16-bit runs only: the diffusion's at t = 5 (5 mantissa bits kept),
+// the trunk's at t = 3 (7 bits, bf16's precision in f16's range)). A weight is the B operand of every tile GEMM that reads it, and the tensor
 // cores' switching energy falls with the B operand's bit activity (toys: f16 B with 7 mantissa bits -4% time at the cap); the
 // 16-bit diffusion is power-capped at every length, so that energy is time (GH200, 16-bit diffusion R1 S5 200: -1.85% at 600, -2.5%
 // at 1,000; H100 SXM R10: -0.4..-1.8% at each of the seven benchmark lengths). Round to nearest even on the f16 bits; zeros, infinities and NaNs kept; a magnitude that would round past
@@ -2617,19 +2617,20 @@ __device__ __forceinline__ half wRoundH(half h, int rnd) {
   const unsigned r = (u + ((1u << (t - 1)) - 1u) + ((u >> t) & 1u)) & ~((1u << t) - 1u) & 0xffffu;
   return ((r & 0x7c00u) == 0x7c00u || ((r & 0x7fffu) == 0 && (u & 0x7fffu) != 0)) ? h : __ushort_as_half((unsigned short)r);   // (no new zeros)
 }
-// t for the 16-bit diffusion's tile GEMM weights at a call site (1 QKVG, 2 OUT, 4 DOWN, 8 UP; 16 = the trunk's 16-bit pair
+// t for the 16-bit tile GEMM weights at a call site (diffusion: 1 QKVG, 2 OUT, 4 DOWN, 8 UP; 16 = the trunk's 16-bit pair
 // projection tiles, folds and the GT3 / tin packs, uniform t: GH200 R1 trunk -0.7% at 1,000, -0.9% at 1,400; R10 1,400 seeds
-// 11-14: trunk -0.64%, all-atom pLDDT 85.88 -> 86.23, no loss in that check; AF3_WROUND16_SITES=15 for the diffusion sites alone): AF3_WROUND16 = t (0..6, default 3,
-// 0 off; the diffusion sites), AF3_WROUND16_TRUNK = the trunk site's t (default 3), AF3_WROUND16_SITES = mask (default 31); 0 unless
+// 11-14: trunk -0.64%, all-atom pLDDT 85.88 -> 86.23, no loss in that check; AF3_WROUND16_SITES=15 for the diffusion sites alone): AF3_WROUND16 = t (0..6, default 5 since
+// C169: 5 mantissa bits kept; 0 off everywhere; the diffusion sites), AF3_WROUND16_TRUNK = the trunk site's t (default 3), AF3_WROUND16_SITES = mask (default 31); 0 unless
 // level 2 in a 16-bit process
 inline int wRound16(int site) {
-  static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 3; return v >= 0 && v <= 6 ? v : 0; }();
+  static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 6 ? v : 0; }();
   static const int tT = [] { const char* e = getenv("AF3_WROUND16_TRUNK"); const int v = e ? atoi(e) : 3; return v >= 0 && v <= 6 ? v : 0; }();
   static const int mask = getenv("AF3_WROUND16_SITES") ? atoi(getenv("AF3_WROUND16_SITES")) : 31;   // (16: the trunk site, default on since C168)
-  // #431 (ChatGPT): magnitude-dependent rounding, a weight of exponent e drops t + clamp(eref - e, 0, amax) bits; amax default 3 at
-  // the diffusion sites (1000 tokens, R1: diffusion -0.85% against uniform t = 3, RMS weight error ~0.23% against t = 4's 0.33%),
-  // 0 at the trunk site; AF3_WROUND16_ADAPT / AF3_WROUND16_ADAPT_TRUNK = amax (0..3, 0 = uniform), AF3_WROUND16_EREF = eref (-1)
-  static const int amaxD = getenv("AF3_WROUND16_ADAPT") ? std::min(std::max(atoi(getenv("AF3_WROUND16_ADAPT")), 0), 3) : 3;
+  // #431 (ChatGPT): magnitude-dependent rounding, a weight of exponent e drops t + clamp(eref - e, 0, amax) bits; opt-in since
+  // C169 (amax default 0 everywhere: uniform t = 5 measured faster on H100 SXM, -1.0..-1.1% diffusion at 1,000 / 1,400 against
+  // t = 3 + amax 3's -0.6..-0.8%; GH200 1,000 R10 seeds 11-14: all-atom pLDDT within 0.012 of t = 3);
+  // AF3_WROUND16_ADAPT / AF3_WROUND16_ADAPT_TRUNK = amax (0..3, 0 = uniform), AF3_WROUND16_EREF = eref (-1)
+  static const int amaxD = getenv("AF3_WROUND16_ADAPT") ? std::min(std::max(atoi(getenv("AF3_WROUND16_ADAPT")), 0), 3) : 0;
   // (QKVG: the V quarter is stored at 1/256 for the token attention's half accumulators (pairtrack qkvgWeightV256), so a fixed
   // eref puts every V weight at the clamp, t + 3 bits (~1.3% weight RMS error, ChatGPT 09:17, a weight-only observation);
   // AF3_WROUND16_ADAPT_QKVG = amax for the QKVG site alone, default: AF3_WROUND16_ADAPT's)

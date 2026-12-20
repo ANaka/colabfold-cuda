@@ -386,6 +386,7 @@ struct ParamsT {
   uint64_t xProp = 0, pOutProp = 0;
   float pOutFrac = 0.f;
   float e8hg = 0.5f, e8io = 1.f; // (AF3_GOUT_E8: 0.5/(4*swg) for gate tanh, 1/(2*swo) for Wout residual)
+  int bfStats = 0;           // (#433, ChatGPT: goutTrans3K's LayerNorm row moments as packed bf16x2 chains - 8-bit level 2; AF3_GT3_BFSTATS=0 off)
 };
 struct ParamsTE : ParamsT {
   CUtensorMap mxEdge, mpEdge;
@@ -1651,6 +1652,22 @@ TR90_DEVI float2 ldsF2(const float* p) {
 }
 // (AB: W1 from m1p, a quarter's gate and up in ONE m64n64k32 chain - half the n32 instructions, whose floor is 13.5 ns
 // against 18 for n64 - at the same 32 registers; the tanh no longer overlaps the up product)
+// #433 (ChatGPT): a row's moments over a lane's 16 packed bf16 pairs as two packed bf16x2 chains (even / odd nb: HADD2 for the
+// sum, HFMA2 for the sum of squares, 8 terms a chain), widened to f32 and combined; the shuffles, mean, variance and rsqrt stay
+// f32. 8-bit level 2 only (goutTrans3K: GH200 R2 trunk -0.45% at 1,000 and 1,400; bf16 RN unit roundoff 2^-8, accumulated over 8
+// terms; HADD2 lowers to a BF16 HFMA2). The uncentred variance fails when a row's |mean| is large against its sd (Fable's simulation:
+// rstd error 0.4% rms at |mean| / sd = 2, 9% at 10): the kernel recomputes a warp's moments in f32 when any of its rows has
+// mean^2 > 2 var. Retries and held frames (PV_HACC_OFF / HOLD) take the f32 moments.
+__device__ __forceinline__ void bfMoments16(const uint32_t (&x)[16], float& s, float& q) {
+  __nv_bfloat162 sa = __float2bfloat162_rn(0.f), sb = sa, qa = sa, qb = sa;
+#pragma unroll
+  for (int nb = 0; nb < 16; nb += 2) {
+    const __nv_bfloat162 u = *reinterpret_cast<const __nv_bfloat162*>(&x[nb]), w = *reinterpret_cast<const __nv_bfloat162*>(&x[nb + 1]);
+    sa = __hadd2(sa, u); qa = __hfma2(u, u, qa); sb = __hadd2(sb, w); qb = __hfma2(w, w, qb);
+  }
+  const float2 s1 = __bfloat1622float2(sa), s2 = __bfloat1622float2(sb), q1 = __bfloat1622float2(qa), q2 = __bfloat1622float2(qb);
+  s = (s1.x + s1.y) + (s2.x + s2.y); q = (q1.x + q1.y) + (q2.x + q2.y);
+}
 template <typename PT, bool AB = false, bool GO_E8 = false, bool W1H = false, bool W2RES = false>
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_constant__ PT p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1845,16 +1862,35 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         for (int nb = 0; nb < 16; ++nb) { y0[nb] = x0[nb]; y1[nb] = x1[nb]; }
       }
       float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
+      if (p.bfStats) { bfMoments16(x0, s0, q0); bfMoments16(x1, s1, q1); } else {
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float a = bflo(x0[nb]), b = bfhi(x0[nb]), c = bflo(x1[nb]), d = bfhi(x1[nb]);
         s0 += a + b; s1 += c + d;
         q0 = fmaf(a, a, q0); q0 = fmaf(b, b, q0); q1 = fmaf(c, c, q1); q1 = fmaf(d, d, q1);
       }
+      }
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
       q0 += __shfl_xor_sync(0xffffffffu, q0, 1); q0 += __shfl_xor_sync(0xffffffffu, q0, 2);
       q1 += __shfl_xor_sync(0xffffffffu, q1, 1); q1 += __shfl_xor_sync(0xffffffffu, q1, 2);
+      if (p.bfStats) {   // (#433 guard: a row whose mean is large against its spread loses the uncentred bf16 variance - recompute the warp in f32)
+        const float a0 = s0 * (1.f / gout90::C), a1 = s1 * (1.f / gout90::C);
+        const float v0 = fmaf(q0, 1.f / gout90::C, -a0 * a0), v1 = fmaf(q1, 1.f / gout90::C, -a1 * a1);
+        if (__any_sync(0xffffffffu, a0 * a0 > 2.f * v0 || a1 * a1 > 2.f * v1)) {
+          s0 = s1 = q0 = q1 = 0.f;
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const float a = bflo(x0[nb]), b = bfhi(x0[nb]), c = bflo(x1[nb]), d = bfhi(x1[nb]);
+            s0 += a + b; s1 += c + d;
+            q0 = fmaf(a, a, q0); q0 = fmaf(b, b, q0); q1 = fmaf(c, c, q1); q1 = fmaf(d, d, q1);
+          }
+          s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+          s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+          q0 += __shfl_xor_sync(0xffffffffu, q0, 1); q0 += __shfl_xor_sync(0xffffffffu, q0, 2);
+          q1 += __shfl_xor_sync(0xffffffffu, q1, 1); q1 += __shfl_xor_sync(0xffffffffu, q1, 2);
+        }
+      }
       const float m0 = s0 * (1.f / gout90::C), m1 = s1 * (1.f / gout90::C);
       const float i0 = rsqrtf(fmaxf(fmaf(q0, 1.f / gout90::C, -m0 * m0), 0.f) + p.eps), i1 = rsqrtf(fmaxf(fmaf(q1, 1.f / gout90::C, -m1 * m1), 0.f) + p.eps);
       const float n0 = -m0 * i0, n1 = -m1 * i1;
@@ -1970,6 +2006,17 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         if (ln == 0) barArrive(pEmpty);
       }
       float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
+      if (p.bfStats) {
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const uint32_t v0 = GO_E8 ? packB(fmaf(acc[4 * nb], p.e8io, bflo(x0[nb])),     fmaf(acc[4 * nb + 1], p.e8io, bfhi(x0[nb])))
+                                  : packB(bflo(x0[nb]) + acc[4 * nb],                  bfhi(x0[nb]) + acc[4 * nb + 1]);
+        const uint32_t v1 = GO_E8 ? packB(fmaf(acc[4 * nb + 2], p.e8io, bflo(x1[nb])), fmaf(acc[4 * nb + 3], p.e8io, bfhi(x1[nb])))
+                                  : packB(bflo(x1[nb]) + acc[4 * nb + 2],              bfhi(x1[nb]) + acc[4 * nb + 3]);
+        x0[nb] = v0; x1[nb] = v1;
+      }
+      bfMoments16(x0, s0, q0); bfMoments16(x1, s1, q1);
+      } else {
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t v0 = GO_E8 ? packB(fmaf(acc[4 * nb], p.e8io, bflo(x0[nb])),     fmaf(acc[4 * nb + 1], p.e8io, bfhi(x0[nb])))
@@ -1981,12 +2028,30 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         q0 = fmaf(bflo(v0), bflo(v0), q0); q0 = fmaf(bfhi(v0), bfhi(v0), q0);
         q1 = fmaf(bflo(v1), bflo(v1), q1); q1 = fmaf(bfhi(v1), bfhi(v1), q1);
       }
+      }
       __syncwarp();
       stTile128(uXw, x0, x1, wiw, ln);                 // (over X: this warp's own rows, read above by this warp)
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
       q0 += __shfl_xor_sync(0xffffffffu, q0, 1); q0 += __shfl_xor_sync(0xffffffffu, q0, 2);
       q1 += __shfl_xor_sync(0xffffffffu, q1, 1); q1 += __shfl_xor_sync(0xffffffffu, q1, 2);
+      if (p.bfStats) {   // (#433 guard: a row whose mean is large against its spread loses the uncentred bf16 variance - recompute the warp in f32)
+        const float a0 = s0 * (1.f / gout90::C), a1 = s1 * (1.f / gout90::C);
+        const float v0 = fmaf(q0, 1.f / gout90::C, -a0 * a0), v1 = fmaf(q1, 1.f / gout90::C, -a1 * a1);
+        if (__any_sync(0xffffffffu, a0 * a0 > 2.f * v0 || a1 * a1 > 2.f * v1)) {
+          s0 = s1 = q0 = q1 = 0.f;
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const float a = bflo(x0[nb]), b = bfhi(x0[nb]), c = bflo(x1[nb]), d = bfhi(x1[nb]);
+            s0 += a + b; s1 += c + d;
+            q0 = fmaf(a, a, q0); q0 = fmaf(b, b, q0); q1 = fmaf(c, c, q1); q1 = fmaf(d, d, q1);
+          }
+          s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+          s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+          q0 += __shfl_xor_sync(0xffffffffu, q0, 1); q0 += __shfl_xor_sync(0xffffffffu, q0, 2);
+          q1 += __shfl_xor_sync(0xffffffffu, q1, 1); q1 += __shfl_xor_sync(0xffffffffu, q1, 2);
+        }
+      }
       const float m0 = s0 * (1.f / gout90::C), m1 = s1 * (1.f / gout90::C);
       const float i0 = rsqrtf(fmaxf(fmaf(q0, 1.f / gout90::C, -m0 * m0), 0.f) + p.eps), i1 = rsqrtf(fmaxf(fmaf(q1, 1.f / gout90::C, -m1 * m1), 0.f) + p.eps);
       const float n0 = -m0 * i0, n1 = -m1 * i1;
@@ -2843,7 +2908,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     }
     p.ob = ob; p.qb = go.qb; p.gmG = go.gamma; p.btG = go.beta;
     p.gmT = ft.gmT; p.btT = ft.btT; p.b1 = ft.b1; p.b2 = ft.b2;
-    p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = tRow; p.tiles = nTiles; p.pairs = (nTiles + 1) / 2; p.eps = 1e-5f; p.tr = tr;
+    p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = tRow; p.tiles = nTiles; p.pairs = (nTiles + 1) / 2; p.eps = 1e-5f; p.tr = tr; { static const bool bfs = !(getenv("AF3_GT3_BFSTATS") && !atoi(getenv("AF3_GT3_BFSTATS"))); p.bfStats = bfs && fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD ? 1 : 0; }   // (#433: read by goutTrans3K only)
     p.pk = pkOn;
     static const bool haccOn = !(getenv("AF3_GT_HACC") && !atoi(getenv("AF3_GT_HACC")));   // (default on: minor approximations are fine on the fast path; --exact is the f32 one)
     p.hacc = haccOn;
