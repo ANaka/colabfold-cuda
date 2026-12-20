@@ -1910,6 +1910,7 @@ __global__ void addMsaColsK(float* msa, const float* x, int S, int n, int i0, in
   int c = (int)(t % Cm); size_t si = t / Cm; int ii = (int)(si % ni), s = (int)(si / ni);
   msa[((size_t)s * n + i0 + ii) * Cm + c] += x[t];
 }
+#include "msaatt8.cuh"
 template <class T>
 void msaAttentionSharded(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
@@ -2072,25 +2073,43 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   std::string wvg = concatColumns(pre + ".vg~stack", 1, {{pre + ".vProjection", Cm * Wd, false},
                                                          {pre + ".gatingQuery", Cm * Wd, false}});
   const void* Wvg; if constexpr (std::is_same_v<T, float>) Wvg = W(wvg); else Wvg = Wh(wvg);
+  // AF3's narrow MSA (f16, Cm 64, 8 heads of 8, the coverage mask): the values and the gate made straight into the head
+  // layout, and the gate, the output projection and the residual on the way out (msaatt8.cuh) - the v and gated tensors
+  // of Sc x n x 64 never written and read back. Chai-1's masked values, and any other width, take the GEMMs below
+  bool fused8 = false;
+  if constexpr (std::is_same_v<T, half>)
+    fused8 = !chaiMask && Cm == 64 && heads == 8 && d == 8 && !hasW(pre + ".outputProjectionBias");
   for (int s0 = 0; s0 < S; s0 += Sc) {
     int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * n;
     const T* lnc = lnBlocked ? lnBlock : ln + (size_t)s0 * n * Cm;
     if (lnBlocked) layerNorm2<float, T>(t.msa + (size_t)s0 * n * Cm, lnBlock, cr, Cm, pre + ".actNormScale", pre + ".actNormOffset");
-    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
-       (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
-       CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    if (chaiMask && std::is_same_v<T, half> && heads == 8 && d == 32 && sc <= 65535 && deepMsaChunk(S, cr)) {
-      msaMaskedHeads8K<<<dim3(ldw / 8, sc), 256, 0, STREAM>>>((const uint4*)v, t.msaMask + (size_t)s0 * n,
-                                                            (uint4*)vh, sc, n, ldw);
+    if (fused8) {
+      if constexpr (std::is_same_v<T, half>) {
+        const half* wv = static_cast<const half*>(Wvg);
+        msa8::runVgToHeads(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
+      }
     } else {
-      if (chaiMask) scaleRows<T>(v, t.msaMask + (size_t)s0 * n, cr, Wd);
-      msaVToHeads<T>(v, vh, sc, n, heads, d, ldw);
+      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
+         (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
+         CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      if (chaiMask && std::is_same_v<T, half> && heads == 8 && d == 32 && sc <= 65535 && deepMsaChunk(S, cr)) {
+        msaMaskedHeads8K<<<dim3(ldw / 8, sc), 256, 0, STREAM>>>((const uint4*)v, t.msaMask + (size_t)s0 * n,
+                                                              (uint4*)vh, sc, n, ldw);
+      } else {
+        if (chaiMask) scaleRows<T>(v, t.msaMask + (size_t)s0 * n, cr, Wd);
+        msaVToHeads<T>(v, vh, sc, n, heads, d, ldw);
+      }
     }
     // per head: O_h (n x sc*d) = W_h (n x n) V_h (n x sc*d); col-major O^T = V^T W^T
     // (K = ldw: the weights' padded columns and the values' padded rows are zero)
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, sc * d, n, ldw, &one, vh, cudaType<T>(), sc * d,
        (size_t)ldw * sc * d, wT, cudaType<T>(), ldw, (size_t)n * ldw, &zero, oh, cudaType<T>(), sc * d, (size_t)n * sc * d, heads,
        CUBLAS_COMPUTE_32F, algo));
+    if (fused8) {
+      if constexpr (std::is_same_v<T, half>)
+        msa8::runFromHeadsOut(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
+      continue;
+    }
     msaFromHeads<T>(oh, gate, gated, sc, n, heads, d);
     linear<T, float>(gated, t.msa + (size_t)s0 * n * Cm, cr, Wd, Cm, pre + ".outputProjection", false, 1.f);
   }
