@@ -2065,8 +2065,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // under chai-1's parallel transition, which reads the normalised MSA whole
   const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n : (size_t)(n + 7) / 8 * 8;
   const size_t wholeBytes = (size_t)t.Smax * ((size_t)4 * n + ldwPlan) * Wd * sizeof(T);
-  // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it)
-  const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg"});
+  // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it) - and with them the
+  // LayerNorm of the whole alignment, which an unblocked attention takes whole too: priced without it, Boltz-2's
+  // affinity pass on a 16 GB T4 (227 tokens) was granted 9.8 GB of 11.0 free, its 2 GB LayerNorm then took the rest,
+  // and the next pool allocation found 0.07 GB (an A100 under --memory=15 had answered no, by 0.2 GB)
+  const size_t lnWholeBytes = lnGiven ? 0 : (size_t)t.Smax * n * Cm * sizeof(T);
+  const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes + lnWholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg", "msaatt.ln"});
   const bool lnBlocked = blocked && !lnGiven && parallelTransition.empty()
                          && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"});
   T* ln = lnGiven;
