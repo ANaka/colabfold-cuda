@@ -267,7 +267,18 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   // block-major deal: at 400 its early-free SMs are worth more to the launches behind (even deal +2 ms there)
   const int stride = (int)gridDim.x * RR;
   const int first = (p.tiles <= 2 * stride && p.edgeRot != 3) ? (int)blockIdx.x + wg * (int)gridDim.x : (int)blockIdx.x * RR + wg;
-  const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
+  // (fable 12-20, leftover spread) A longer launch whose last round is at most half a tile a block keeps the block-major deal for its
+  // full rounds and gives leftover tile j to warpgroup 0 of block j: 400 tokens 8-bit = 2,800 tiles = 7 x 396 + 28, so 28 blocks run
+  // one warpgroup alone for one more tile instead of 10 blocks running a whole eighth round while 122 wait. Same tiles and arithmetic,
+  // only owners change; every barrier in the tile loop is the warpgroup's own. GH200 warm trunk R10, bytes equal: 400 8a2 -1.2 ms
+  // (n = 42), 600 -1.9 / -2.8 ms (8a2 / 16a2, n = 12), 640 0 / -2.7. Not with more leftover (800: 104 tiles, level to +0.2%), not
+  // in edge launches (their rotation owns each worker's last tile). AF3_TIN_EROT=3 keeps the old deal
+  const int qFull = p.tiles / stride, fLeft = p.tiles - qFull * stride;
+  int bodyS = p.tiles;
+  if constexpr (EDGE) { bodyS = p.body; }
+  const bool spread = p.tiles > 2 * stride && p.edgeRot != 3 && fLeft > 0 && 2 * fLeft <= (int)gridDim.x && p.tiles == bodyS;
+  const int nIter = spread ? qFull + ((wg == 0 && (int)blockIdx.x < fLeft) ? 1 : 0) : (first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0);
+  auto tileOf = [&](int k) { return (spread && k == qFull) ? qFull * stride + (int)blockIdx.x : first + k * stride; };
   const bool issuer = wiw == 0 && lane == 0;
   const CUtensorMap *maEdge = &p.ma, *mbEdge = &p.mb;
   int body = p.tiles;
@@ -295,7 +306,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     }
   };
   auto issue = [&](int k) {
-    const int t = first + k * stride, s = wg * NST + (k % NST);
+    const int t = tileOf(k), s = wg * NST + (k % NST);
     const bool tail = EDGE && (useErot ? (t >= erotLo && t < erotHi) : (t >= body));
     const int bt = (useErot && t >= erotHi) ? (t - edgeCnt) : t;
     int bq = 0, br = 0;
@@ -319,7 +330,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
   auto step = [&](int k, auto tailTag) {
     constexpr bool tail = decltype(tailTag)::value;
-    const int t = first + k * stride, s = wg * NST + (k % NST);
+    const int t = tileOf(k), s = wg * NST + (k % NST);
     const int bt = (useErot && t >= erotHi) ? (t - edgeCnt) : t;
     int bq = 0, br = 0;
     if constexpr (!tail) divTilesRow(bt, bq, br);

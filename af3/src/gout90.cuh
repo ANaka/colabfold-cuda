@@ -3081,6 +3081,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   };
   static const bool haccOnF16 = !(getenv("AF3_GT_HACC") && !atoi(getenv("AF3_GT_HACC")));
   static const int gt3F16EnvAll = getenv("AF3_GT3_F16") ? atoi(getenv("AF3_GT3_F16")) : -1;
+  const int gt3F16Min = (sms > 114) ? (lfmath::allowApprox2() ? 2400 : 3000) : 4500;
   const bool gt3F16ShortEdge = (sms > 114) && (n <= 250) && lfmath::allowApprox2();
   auto fillBase = [&](ParamsT& p, int tRow, int nTiles, bool edgePath = false) {
     p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -3092,7 +3093,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                        { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     if (gtWpack) {
       const bool abMode = gtFold && haccOnF16 && goutTrans3F16AbOn()
-          && ((gt3F16EnvAll > 0) || (gt3F16EnvAll < 0 && ((sms > 114 ? nTiles >= 3000 : nTiles >= 4500) || (edgePath && gt3F16ShortEdge))));
+          && ((gt3F16EnvAll > 0) || (gt3F16EnvAll < 0 && ((nTiles >= gt3F16Min) || (edgePath && gt3F16ShortEdge))));
       p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, getF16Ring(abMode ? 2 : (gtFold ? 1 : 0)), { 64, 3072, 1 }, { 128, 393216 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     } else if (!e8) {
       const int n1 = ft.relu ? tr90::I : 2 * tr90::I;
@@ -3230,8 +3231,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     } else if (ft.relu) {
       launchE(goutTrans90K<true, ParamsTE>, attrRE);
     } else if (gtFold) {
-      static const int gt3F16Env = getenv("AF3_GT3_F16") ? atoi(getenv("AF3_GT3_F16")) : -1;
-      const bool useGt3F16 = p.hacc && ((gt3F16Env > 0) || (gt3F16Env < 0 && ((sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500) || gt3F16ShortEdge)));
+      const bool useGt3F16 = p.hacc && ((gt3F16EnvAll > 0) || (gt3F16EnvAll < 0 && ((p.tiles >= gt3F16Min) || gt3F16ShortEdge)));
       if (useGt3F16) {
         static LF_TLS bool attr3FE = false, attr3FEAb = false;
         p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
@@ -3311,8 +3311,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   } else if (ft.relu) {
     launch(goutTrans90K<true, ParamsT>, attrR);
   } else if (gtFold) {
-    static const int gt3F16Env = getenv("AF3_GT3_F16") ? atoi(getenv("AF3_GT3_F16")) : -1;
-    const bool useGt3F16 = p.hacc && ((gt3F16Env > 0) || (gt3F16Env < 0 && (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500)));
+    const bool useGt3F16 = p.hacc && ((gt3F16EnvAll > 0) || (gt3F16EnvAll < 0 && (p.tiles >= gt3F16Min)));
     if (useGt3F16) {
       static LF_TLS bool attr3F = false, attr3FAb = false;
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
