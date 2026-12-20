@@ -984,15 +984,19 @@ __global__ void __launch_bounds__(64, 10)
 atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBias,
     const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
     const half* __restrict__ pairLogitsH, half* __restrict__ out, int queries, int heads, float scale, int subsets,
-    float outScale = 1.f, const uint16_t* __restrict__ packedIds = nullptr) {
+    float outScale = 1.f, const uint16_t* __restrict__ packedIds = nullptr, int ord = 0) {
   static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
   constexpr int LD = 32, HALF_K = KEYS / 2;
   __shared__ __align__(16) half Ks[KEYS * LD];
   __shared__ __align__(16) half Vs[KEYS * LD];
-  const int h = blockIdx.z, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int h = (ord == 1 || ord == 3) ? (int)blockIdx.x : (int)blockIdx.z;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const unsigned subu = (unsigned)subsets;
-  const unsigned sample = SUB_FIRST ? (unsigned)blockIdx.x : (unsigned)blockIdx.y;
-  const unsigned ss = SUB_FIRST ? (unsigned)blockIdx.y : (unsigned)blockIdx.x;
+  const unsigned sample = (ord == 1 || ord == 3) ? (unsigned)blockIdx.y
+                        : (SUB_FIRST ? (unsigned)blockIdx.x : (unsigned)blockIdx.y);
+  const unsigned ssRaw  = (ord == 1 || ord == 3) ? (unsigned)blockIdx.z
+                        : (SUB_FIRST ? (unsigned)blockIdx.y : (unsigned)blockIdx.x);
+  const unsigned ss = (ord == 1 || ord == 2) ? (subu - 1u - ssRaw) : ssRaw;
   const int s = (int)(sample * subu + ss);
   int kIdx[KEYS / 16];
   bool ok[KEYS / 16];
@@ -1263,7 +1267,7 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
 }
 
 // 12-CTA/SM Q4 online-softmax Hopper atom attention with half-pairLogits (uint2) + ex2.approx.f16x2 interleaved in P@V.
-template <int D, int KEYS, bool SUB_FIRST = true>
+template <int D, int KEYS, bool SUB_FIRST = true, bool DESC_H = false>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(64, 4)
 #else
@@ -1277,10 +1281,13 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
   constexpr int LD = 32, QK = 32;
   __shared__ __align__(16) half Ks[2][QK * LD];
   __shared__ __align__(16) half Vs[2][QK * LD];
-  const int h = blockIdx.z, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int h = DESC_H ? (int)blockIdx.x : (int)blockIdx.z;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const unsigned subu = (unsigned)subsets;
-  const unsigned sample = SUB_FIRST ? (unsigned)blockIdx.x : (unsigned)blockIdx.y;
-  const unsigned ss = SUB_FIRST ? (unsigned)blockIdx.y : (unsigned)blockIdx.x;
+  const unsigned sample = DESC_H ? (unsigned)blockIdx.y
+                        : (SUB_FIRST ? (unsigned)blockIdx.x : (unsigned)blockIdx.y);
+  const unsigned ss = DESC_H ? (subu - 1u - (unsigned)blockIdx.z)
+                    : (SUB_FIRST ? (unsigned)blockIdx.y : (unsigned)blockIdx.x);
   const int s = (int)(sample * subu + ss);
   int kIdx0[4];
 #pragma unroll
@@ -1615,14 +1622,26 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       }
       if (atomAttH2On() && !st.keyMasked) {
         const half* plH = reinterpret_cast<const half*>(bc.pairLogits) + (size_t)(part ? ATOM_S0 : 0) * heads * sh.queries * sh.keys;
-        const dim3 gridH2 = sf ? dim3((unsigned)NS, (unsigned)subs, (unsigned)heads)
-                               : dim3((unsigned)subs, (unsigned)NS, (unsigned)heads);
+        static const int atomOrdEnv = getenv("AF3_ATOM_ORD") ? atoi(getenv("AF3_ATOM_ORD")) : -1;
+        static const int atomOrdMin = getenv("AF3_ATOM_ORD_MIN") ? atoi(getenv("AF3_ATOM_ORD_MIN")) : 120;
+        const int atomOrd = (NS >= 2 && subs >= atomOrdMin)
+                          ? (atomOrdEnv >= 0 ? atomOrdEnv : 1) : 0;
+        const dim3 gridH2 = (atomOrd == 1 || atomOrd == 3)
+                          ? dim3((unsigned)heads, (unsigned)NS, (unsigned)subs)
+                          : (sf ? dim3((unsigned)NS, (unsigned)subs, (unsigned)heads)
+                                : dim3((unsigned)subs, (unsigned)NS, (unsigned)heads));
         if (useQ4) {
-          auto k = sf ? atomAttentionMMAQ4H2<32, 128, true> : atomAttentionMMAQ4H2<32, 128, false>;
-          if (pdl && fusedQkv && qBias != nullptr) pdlLaunch(k, gridH2, dim3(64), (size_t)0,
+          const bool q4DescH = (atomOrd == 1);
+          const dim3 gridQ4 = q4DescH ? dim3((unsigned)heads, (unsigned)NS, (unsigned)subs)
+                                      : (sf ? dim3((unsigned)NS, (unsigned)subs, (unsigned)heads)
+                                            : dim3((unsigned)subs, (unsigned)NS, (unsigned)heads));
+          auto k = q4DescH ? atomAttentionMMAQ4H2<32, 128, false, true>
+                           : (sf ? atomAttentionMMAQ4H2<32, 128, true, false>
+                                 : atomAttentionMMAQ4H2<32, 128, false, false>);
+          if (pdl && fusedQkv && qBias != nullptr) pdlLaunch(k, gridQ4, dim3(64), (size_t)0,
             (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
             plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale);
-          else k<<<gridH2, 64, 0, STREAM>>>(
+          else k<<<gridQ4, 64, 0, STREAM>>>(
             qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
             plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale);
         } else {
@@ -1640,10 +1659,10 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
                                   : atomAttentionMMA1WH2<32, 128, false, false, false, false>);
           if (pdl && fusedQkv && qBias != nullptr) pdlLaunch(k, gridH2, dim3(64), (size_t)0,
             (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
-            plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale, packedIds);
+            plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale, packedIds, atomOrd);
           else k<<<gridH2, 64, 0, STREAM>>>(
             qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
-            plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale, packedIds);
+            plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale, packedIds, atomOrd);
         }
       } else {
         auto k = useQ4 ? (sf ? atomAttentionMMAQ4<32, 128, true> : atomAttentionMMAQ4<32, 128, false>)
