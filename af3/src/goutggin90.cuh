@@ -76,6 +76,7 @@ struct ParamsGG {
   int k8tT = 0; bool k8tOn = false, kv8p = false;
   bool blk32kOn = false, blk32kOnly = false;
   uint32_t v8sc = 0x4c004c00u;
+  int x8 = 0;           // (#438B: gathered input is e4m3 [rows][n][128], 8 KiB SW128 TMA, 16B private LDSM order)
   CUtensorMap mv8t;
 };
 
@@ -273,6 +274,17 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   auto issueXId = [&](int t) {
     int ar, b0; bool isEdge;
     tileCoordsById(t, ar, b0, isEdge);
+    if (GO_E8 && p.x8) {
+      barExpect(xFull + cw, 8192);
+      if constexpr (EDGE) {
+        if (isEdge) {
+          tma3LoadHint(sXYu, &p.mxEdge, xFull + cw, 0, b0, ar, xPol);
+          return;
+        }
+      }
+      tma3LoadHint(sXYu, &p.mx, xFull + cw, 0, p.tt ? ar : ar * p.n + b0, p.tt ? b0 : 0, xPol);
+      return;
+    }
     barExpect(xFull + cw, L::HTILE);
     if constexpr (EDGE) {
       if (isEdge) {
@@ -312,9 +324,16 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   const uint32_t rl = 16 * wiw + g;
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
 
-  uint32_t xr0[16], xr1[16];   // the gathered tile's words, as phase 1b reads them
+  uint32_t xr0[16], xr1[16];   // the gathered tile's words, as phase 1b reads them (only 0..7 used when GO_E8 && p.x8)
   auto loadX = [&] {
-    ldTile128(xr0, xr1, sXYu, wiw, lane);
+    if (GO_E8 && p.x8) {
+      uint32_t e0[8], e1[8];
+      ldTile128E8Raw(e0, e1, sXYu, wiw, lane);
+#pragma unroll
+      for (int c = 0; c < 8; ++c) { xr0[c] = e0[c]; xr1[c] = e1[c]; }
+    } else {
+      ldTile128(xr0, xr1, sXYu, wiw, lane);
+    }
   };
   const bool pf = (RW == 2) && (p.pf != 0);
   for (int k = 0; DYN ? (tCur < p.tiles) : (k < nIter); ++k) {
@@ -419,10 +438,15 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         }
       }
       // Pin xr0/xr1 before wgWait0 so ptxas finishes loads/scales inside Wg's empty latency window.
-      asm volatile("" :: "r"(xr0[0]), "r"(xr0[1]), "r"(xr0[2]), "r"(xr0[3]), "r"(xr0[4]), "r"(xr0[5]), "r"(xr0[6]), "r"(xr0[7]),
-                         "r"(xr0[8]), "r"(xr0[9]), "r"(xr0[10]), "r"(xr0[11]), "r"(xr0[12]), "r"(xr0[13]), "r"(xr0[14]), "r"(xr0[15]),
-                         "r"(xr1[0]), "r"(xr1[1]), "r"(xr1[2]), "r"(xr1[3]), "r"(xr1[4]), "r"(xr1[5]), "r"(xr1[6]), "r"(xr1[7]),
-                         "r"(xr1[8]), "r"(xr1[9]), "r"(xr1[10]), "r"(xr1[11]), "r"(xr1[12]), "r"(xr1[13]), "r"(xr1[14]), "r"(xr1[15]) : "memory");
+      if (GO_E8 && p.x8) {
+        asm volatile("" :: "r"(xr0[0]), "r"(xr0[1]), "r"(xr0[2]), "r"(xr0[3]), "r"(xr0[4]), "r"(xr0[5]), "r"(xr0[6]), "r"(xr0[7]),
+                           "r"(xr1[0]), "r"(xr1[1]), "r"(xr1[2]), "r"(xr1[3]), "r"(xr1[4]), "r"(xr1[5]), "r"(xr1[6]), "r"(xr1[7]) : "memory");
+      } else {
+        asm volatile("" :: "r"(xr0[0]), "r"(xr0[1]), "r"(xr0[2]), "r"(xr0[3]), "r"(xr0[4]), "r"(xr0[5]), "r"(xr0[6]), "r"(xr0[7]),
+                           "r"(xr0[8]), "r"(xr0[9]), "r"(xr0[10]), "r"(xr0[11]), "r"(xr0[12]), "r"(xr0[13]), "r"(xr0[14]), "r"(xr0[15]),
+                           "r"(xr1[0]), "r"(xr1[1]), "r"(xr1[2]), "r"(xr1[3]), "r"(xr1[4]), "r"(xr1[5]), "r"(xr1[6]), "r"(xr1[7]),
+                           "r"(xr1[8]), "r"(xr1[9]), "r"(xr1[10]), "r"(xr1[11]), "r"(xr1[12]), "r"(xr1[13]), "r"(xr1[14]), "r"(xr1[15]) : "memory");
+      }
     }
 #endif
     wgWait0();
@@ -435,10 +459,25 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     }
 
-    // ---- Phase 1b: wait for sX (gathered), gate into af[8][4], run Wout WGMMA
+    // ---- Phase 1b: wait for sX (gathered), gate into af[8][4]/go8[4][4], run Wout WGMMA
+    uint32_t th0[GO_E8 ? 16 : 1], th1[GO_E8 ? 16 : 1];
+    if constexpr (GO_E8) {
+      // Pack + tanh 64 f32 gate accumulators -> 32 f16x2 BEFORE barWait(xFull) (-32 live regs across load).
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const uint32_t ga = packH(accA[4 * nb] * p.e8hg,     accA[4 * nb + 1] * p.e8hg);
+        const uint32_t gb = packH(accA[4 * nb + 2] * p.e8hg, accA[4 * nb + 3] * p.e8hg);
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th0[nb]) : "r"(ga));
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th1[nb]) : "r"(gb));
+      }
+    }
     if (!pf || k == 0) {
       barWait(xFull + cw, ph);
-      loadX();
+      if constexpr (GO_E8 && RW == 3) {
+        // RW == 3 never prefetches (pf == false): load directly into local registers below to minimize live regs.
+      } else {
+        loadX();
+      }
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
       if constexpr (!GO_E8) {
 #pragma unroll
@@ -473,26 +512,53 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     if constexpr (GO_E8) {
 #pragma unroll
       for (int e = 0; e < 4; ++e) { go8[e][0] = 0u; go8[e][1] = 0u; go8[e][2] = 0u; go8[e][3] = 0u; }
-    }
+      if (p.x8) {
+        uint32_t e0[8], e1[8];
+        if constexpr (RW == 3) {
+          ldTile128E8Raw(e0, e1, sXYu, wiw, lane);
+        } else {
 #pragma unroll
-    for (int nb = 0; nb < 16; ++nb) {
-      uint32_t ga, gb, ta, tb, outA, outB;
-      if constexpr (GO_E8) {
-        ga = packH(accA[4 * nb] * p.e8hg, accA[4 * nb + 1] * p.e8hg);
-        gb = packH(accA[4 * nb + 2] * p.e8hg, accA[4 * nb + 3] * p.e8hg);
+          for (int c = 0; c < 8; ++c) { e0[c] = xr0[c]; e1[c] = xr1[c]; }
+        }
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const uint32_t x0w = cvtE8Pair(e0[nb >> 1], nb & 1);
+          const uint32_t x1w = cvtE8Pair(e1[nb >> 1], nb & 1);
+          uint32_t outA, outB;
+          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outA) : "r"(x0w), "r"(th0[nb]));
+          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outB) : "r"(x1w), "r"(th1[nb]));
+          const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
+          go8[st][2 * hh]     |= e8x2h(outA) << sh;
+          go8[st][2 * hh + 1] |= e8x2h(outB) << sh;
+        }
       } else {
+        uint32_t x0l[16], x1l[16];
+        if constexpr (RW == 3) {
+          ldTile128(x0l, x1l, sXYu, wiw, lane);
+        } else {
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) { x0l[nb] = xr0[nb]; x1l[nb] = xr1[nb]; }
+        }
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          uint32_t outA, outB;
+          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outA) : "r"(x0l[nb]), "r"(th0[nb]));
+          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outB) : "r"(x1l[nb]), "r"(th1[nb]));
+          const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
+          go8[st][2 * hh]     |= e8x2h(outA) << sh;
+          go8[st][2 * hh + 1] |= e8x2h(outB) << sh;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        uint32_t ga, gb, ta, tb, outA, outB;
         asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ga) : "r"(packH(accA[4 * nb], accA[4 * nb + 1])), "r"(0x38003800u));
         asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(gb) : "r"(packH(accA[4 * nb + 2], accA[4 * nb + 3])), "r"(0x38003800u));
-      }
-      asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(ta) : "r"(ga));
-      asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tb) : "r"(gb));
-      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outA) : "r"(xr0[nb]), "r"(ta));
-      asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outB) : "r"(xr1[nb]), "r"(tb));
-      if constexpr (GO_E8) {
-        const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
-        go8[st][2 * hh]     |= e8x2h(outA) << sh;
-        go8[st][2 * hh + 1] |= e8x2h(outB) << sh;
-      } else {
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(ta) : "r"(ga));
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tb) : "r"(gb));
+        asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outA) : "r"(xr0[nb]), "r"(ta));
+        asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outB) : "r"(xr1[nb]), "r"(tb));
         af[nb >> 1][(nb & 1) * 2]     = outA;
         af[nb >> 1][(nb & 1) * 2 + 1] = outB;
       }
@@ -1095,6 +1161,22 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   return made[key] = d;
 }
 
+inline bool willGath8Gin(const half* Wout) {
+  static const bool on = !(getenv("AF3_FUSE_GOUT_GIN") && !atoi(getenv("AF3_FUSE_GOUT_GIN")));
+  static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
+  static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
+  static const bool ggSm = !(getenv("AF3_GG_SMEM") && !atoi(getenv("AF3_GG_SMEM")));
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+  static const bool ggFoldEnv = !(getenv("AF3_GG_FOLD") && !atoi(getenv("AF3_GG_FOLD")));
+#else
+  constexpr bool ggFoldEnv = false;
+#endif
+  if (!(on && k8on && q8on && FUSE_GIN.qs > 0.f && ggSm && ggFoldEnv && goutE8On() && !fl90::GATE_OUT.qb)) return false;
+  const fl90::GateOut& go = fl90::GATE_OUT;
+  auto wo8 = packGoE8(ptc::kMajor(Wout, C, C, wRound16(16)));
+  auto wg8 = packGoE8(foldZeroSumRows(go.Wq, gin90::NQ, 384, 128, go.gamma, go.beta));
+  return wo8.first != nullptr && wg8.first != nullptr;
+}
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   const fl90::GateOut& go = fl90::GATE_OUT;
@@ -1242,6 +1324,15 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       p.dynCtr = ctrRing + (ctrIdx++ & 63u);
     }
     if (k8 && q8) {
+      if (goE8 && (useDyn || ggFold) && go.out8) {
+        p.x8 = 1;
+        p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered,
+                          { (uint64_t)C, rows, 1 }, { (uint64_t)C, rows * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        p.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered,
+                              { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C },
+                              { 128, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        fl90::GATE_OUT.out8 = false;
+      }
       if (useDyn) {
         if (goE8 && ggK136) {
           static LF_TLS bool attr = false;
@@ -1417,6 +1508,17 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const bool ggK136 = ggK136Env && ggFold && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
   if (k8 && q8) {
     if (ggFold) {
+      if (goE8 && go.out8) {
+        p.x8 = 1;
+        if (p.tt) {
+          p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
+                            { (uint64_t)C, (uint64_t)n * C }, { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        } else {
+          p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered,
+                            { (uint64_t)C, rows, 1 }, { (uint64_t)C, rows * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        }
+        fl90::GATE_OUT.out8 = false;
+      }
       if (goE8 && ggK136 && (gg3WgEnv >= 2 || (gg3WgEnv == 1 && n >= 768))) {
         static LF_TLS bool attr = false;
         if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,S,F,E8,K136,3WG>"); attr = true; }

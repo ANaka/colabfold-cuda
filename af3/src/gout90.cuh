@@ -387,6 +387,7 @@ struct ParamsT {
   float pOutFrac = 0.f;
   float e8hg = 0.5f, e8io = 1.f; // (AF3_GOUT_E8: 0.5/(4*swg) for gate tanh, 1/(2*swo) for Wout residual)
   int bfStats = 0;           // (#433, ChatGPT: goutTrans3K's LayerNorm row moments as packed bf16x2 chains - 8-bit level 2; AF3_GT3_BFSTATS=0 off)
+  int x8 = 0;                // (#438B: gathered input is e4m3 [rows][n][128], 8 KiB SW128 TMA, 16B private LDSM order)
 };
 struct ParamsTE : ParamsT {
   CUtensorMap mxEdge, mpEdge;
@@ -605,6 +606,22 @@ TR90_DEVI void ldTile128(uint32_t (&a0)[16], uint32_t (&a1)[16], uint32_t base, 
                  : "=r"(a0[2 * k]), "=r"(a1[2 * k]), "=r"(a0[2 * k + 1]), "=r"(a1[2 * k + 1])
                  : "r"(rb + (uint32_t)(k >> 2) * 8192u + ((ch ^ rsw) << 4)) : "memory");
   }
+}
+TR90_DEVI void ldTile128E8Raw(uint32_t (&e0)[8], uint32_t (&e1)[8], uint32_t base, int wiw, int lane) {
+  const uint32_t row = (uint32_t)(16 * wiw + (lane & 15));
+  const uint32_t rsw = row & 7u, hi16 = (uint32_t)(lane >> 4), rb = base + row * 128u;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const uint32_t ch = (uint32_t)(2 * k) + hi16;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(e0[2 * k]), "=r"(e1[2 * k]), "=r"(e0[2 * k + 1]), "=r"(e1[2 * k + 1])
+                 : "r"(rb + ((ch ^ rsw) << 4)) : "memory");
+  }
+}
+TR90_DEVI uint32_t cvtE8Pair(uint32_t w, int hi) {
+  uint32_t r;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(r) : "h"((uint16_t)(hi ? (w >> 16) : w)));
+  return r;
 }
 TR90_DEVI void stTile128(uint32_t base, const uint32_t (&a0)[16], const uint32_t (&a1)[16], int wiw, int lane) {
   const uint32_t row = (uint32_t)(16 * wiw + (lane & 15));
@@ -1831,18 +1848,30 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       bool isEdge; int ar = 0, b0 = 0;
       tileOf(valid ? tIdx : (p.tiles - 1), isEdge, ar, b0);
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-      barExpect(xFull + cw, L::HTILE);
-      bool done = false;
-      if constexpr (EDGE) {
-        if (isEdge) {
-#pragma unroll
-          for (int sl = 0; sl < 2; ++sl) tma3LoadHint(uXw + sl * 8192, &p.mxEdge, xFull + cw, 64 * sl, b0, ar, xPol);
-          done = true;
+      if (GO_E8 && p.x8) {
+        barExpect(xFull + cw, 8192);
+        bool done = false;
+        if constexpr (EDGE) {
+          if (isEdge) {
+            tma3LoadHint(uXw, &p.mxEdge, xFull + cw, 0, b0, ar, xPol);
+            done = true;
+          }
         }
-      }
-      if (!done) {
-        tma3LoadHint(uXw, &p.mx, xFull + cw, 0, ar * p.n + b0, 0, xPol);
-        tma3LoadHint(uXw + 8192, &p.mx, xFull + cw, 64, ar * p.n + b0, 0, xPol);
+        if (!done) tma3LoadHint(uXw, &p.mx, xFull + cw, 0, ar * p.n + b0, 0, xPol);
+      } else {
+        barExpect(xFull + cw, L::HTILE);
+        bool done = false;
+        if constexpr (EDGE) {
+          if (isEdge) {
+#pragma unroll
+            for (int sl = 0; sl < 2; ++sl) tma3LoadHint(uXw + sl * 8192, &p.mxEdge, xFull + cw, 64 * sl, b0, ar, xPol);
+            done = true;
+          }
+        }
+        if (!done) {
+          tma3LoadHint(uXw, &p.mx, xFull + cw, 0, ar * p.n + b0, 0, xPol);
+          tma3LoadHint(uXw + 8192, &p.mx, xFull + cw, 64, ar * p.n + b0, 0, xPol);
+        }
       }
     }
     // ---- Phase 1a: LayerNorm 1 of the pair, the gate product
@@ -1936,34 +1965,63 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 #pragma unroll
       for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     }
-    // ---- Phase 1b: gate the gathered tile (read from XY via ldTile128), Wout
-    barWait(xFull + cw, it & 1);
+    // ---- Phase 1b: gate the gathered tile (read from XY via ldTile128 / ldTile128E8Raw), Wout
     if constexpr (GO_E8) {
+      // Pack + tanh 64 f32 gate accumulators -> 32 f16x2 BEFORE barWait(xFull) (-32 live regs across load).
+      uint32_t th0[16], th1[16];
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const uint32_t v0 = packH(p.e8hg * acc[4 * nb],     p.e8hg * acc[4 * nb + 1]);
+        const uint32_t v1 = packH(p.e8hg * acc[4 * nb + 2], p.e8hg * acc[4 * nb + 3]);
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th0[nb]) : "r"(v0));
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th1[nb]) : "r"(v1));
+      }
+      barWait(xFull + cw, it & 1);
 #pragma unroll
       for (int e = 0; e < 4; ++e) { go8[e][0] = 0u; go8[e][1] = 0u; go8[e][2] = 0u; go8[e][3] = 0u; }
-    }
-    {
+      if (p.x8) {
+        uint32_t e0[8], e1[8];
+        ldTile128E8Raw(e0, e1, uXw, wiw, ln);
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const uint32_t x0w = cvtE8Pair(e0[nb >> 1], nb & 1);
+          const uint32_t x1w = cvtE8Pair(e1[nb >> 1], nb & 1);
+          uint32_t g0, g1;
+          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g0) : "r"(x0w), "r"(th0[nb]));
+          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g1) : "r"(x1w), "r"(th1[nb]));
+          const int st = nb >> 2, hhi = (nb >> 1) & 1, sh = 16 * (nb & 1);
+          go8[st][2 * hhi]     |= e8x2h(g0) << sh;
+          go8[st][2 * hhi + 1] |= e8x2h(g1) << sh;
+        }
+      } else {
+        uint32_t xa[16], xb[16];
+        ldTile128(xa, xb, uXw, wiw, ln);
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          uint32_t g0, g1;
+          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g0) : "r"(xa[nb]), "r"(th0[nb]));
+          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g1) : "r"(xb[nb]), "r"(th1[nb]));
+          const int st = nb >> 2, hhi = (nb >> 1) & 1, sh = 16 * (nb & 1);
+          go8[st][2 * hhi]     |= e8x2h(g0) << sh;
+          go8[st][2 * hhi + 1] |= e8x2h(g1) << sh;
+        }
+      }
+    } else {
+      barWait(xFull + cw, it & 1);
       uint32_t xa[16], xb[16];
       ldTile128(xa, xb, uXw, wiw, ln);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const float gScale = GO_E8 ? p.e8hg : 0.5f;
-        const uint32_t v0 = packH(gScale * acc[4 * nb], gScale * acc[4 * nb + 1]);
-        const uint32_t v1 = packH(gScale * acc[4 * nb + 2], gScale * acc[4 * nb + 3]);
+        const uint32_t v0 = packH(0.5f * acc[4 * nb], 0.5f * acc[4 * nb + 1]);
+        const uint32_t v1 = packH(0.5f * acc[4 * nb + 2], 0.5f * acc[4 * nb + 3]);
         uint32_t t0, t1;
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
-        const __half2 h0 = GO_E8 ? *reinterpret_cast<const __half2*>(&xa[nb]) : __hmul2(*reinterpret_cast<const __half2*>(&xa[nb]), __float2half2_rn(0.5f));
-        const __half2 h1 = GO_E8 ? *reinterpret_cast<const __half2*>(&xb[nb]) : __hmul2(*reinterpret_cast<const __half2*>(&xb[nb]), __float2half2_rn(0.5f));
+        const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&xa[nb]), __float2half2_rn(0.5f));
+        const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&xb[nb]), __float2half2_rn(0.5f));
         const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&t0), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&t1), h1);
-        if constexpr (GO_E8) {
-          const int st = nb >> 2, hhi = (nb >> 1) & 1, sh = 16 * (nb & 1);
-          go8[st][2 * hhi] |= e8x2h(*reinterpret_cast<const uint32_t*>(&g0)) << sh;
-          go8[st][2 * hhi + 1] |= e8x2h(*reinterpret_cast<const uint32_t*>(&g1)) << sh;
-        } else {
-          af[nb >> 1][(nb & 1) * 2] = *reinterpret_cast<const uint32_t*>(&g0);
-          af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
-        }
+        af[nb >> 1][(nb & 1) * 2] = *reinterpret_cast<const uint32_t*>(&g0);
+        af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
       }
     }
     if constexpr (GO_E8) {
@@ -2812,6 +2870,44 @@ inline bool gt3Use(int tiles, int sms, bool edge = false, bool edge16 = false) {
   if (e200 && edge16 && sms == 132 && w2 == 3 && w3 == 2) return true;
   return w3 >= 3 && 143 * w3 < 100 * w2;
 }
+inline bool willGath8Trans(int n, const half* Wout) {
+  static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
+  static const bool edgeEnabled = !getenv("AF3_GOUT_TRANS_EDGE") || atoi(getenv("AF3_GOUT_TRANS_EDGE")) != 0;
+  static const bool e8On = fp8TriHopper() && !(getenv("AF3_GT_E8") && !atoi(getenv("AF3_GT_E8")));
+  static const bool pkOn = !(getenv("AF3_TR_PK") && !atoi(getenv("AF3_TR_PK")));
+  static const bool gtOptEnv = !(getenv("AF3_GT_OPT") && !atoi(getenv("AF3_GT_OPT")));
+  const FuseTrans& ft = FUSE_TRANS;
+  if (!enabled || !e8On || !gtOptEnv || !pkOn || !gt3Ab() || !goutE8On()) return false;
+  if (hasW("trunk.embedder.helicoContact") || ft.relu || ft.b1 || ft.b2 || fl90::GATE_OUT.qb) return false;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  const int rem = n & 63, bodyTilesRow = n / 64, tilesRow = (n + 63) / 64;
+  const int fullPairs = (n * tilesRow + 1) / 2;
+  const int transTiles = (int)(((size_t)n * n + tr90::BM - 1) / tr90::BM);
+  const int fWaves = (fullPairs + sms - 1) / sms, tWaves = (transTiles + sms - 1) / sms;
+  static const bool e32On = !(getenv("AF3_GT_E32") && !atoi(getenv("AF3_GT_E32")));
+  const int erQ = rem <= 16 ? 4 : 2;
+  static const int e48Env = getenv("AF3_GT_E48") ? atoi(getenv("AF3_GT_E48")) : -1;
+  const bool e48 = (e48Env > 0 || (e48Env < 0 && n >= 512)) && rem > 32 && rem <= 48;
+  const int fullEdgePairs = (n * bodyTilesRow + (e48 ? 3 * ((n + 3) / 4) : (n + erQ - 1) / erQ) + 1) / 2;
+  const int edgeWaves = (fullEdgePairs + sms - 1) / sms;
+  static const bool edgeOverUnfused = !(getenv("AF3_GT_EDGE_UNF") && !atoi(getenv("AF3_GT_EDGE_UNF")));
+  const bool edgeShape = edgeEnabled && rem > 0 && (rem <= 16 || (e32On && rem <= 32) || e48) && n >= 64;
+  const bool useEdge = edgeShape && (((edgeWaves < fWaves || (edgeWaves == fWaves && n >= 256)) && edgeWaves * 100 <= tWaves * 110) ||
+                                     (edgeOverUnfused && fWaves * 100 > tWaves * 110));
+  if (!useEdge && fWaves * 100 > tWaves * 110) return false;
+  bool use3 = false;
+  if (useEdge) {
+    const int er = (rem <= 16 || e48) ? 4 : 2;
+    const int tiles = n * bodyTilesRow + (e48 ? 3 * ((n + 3) / 4) : (n + er - 1) / er);
+    use3 = gt3Use(tiles, sms, true, er == 4 && !e48);
+  } else {
+    use3 = gt3Use(n * tilesRow, sms);
+  }
+  if (!use3) return false;
+  auto wo8 = packGoE8(ptc::kMajor(Wout, C, C));
+  auto wg8 = packGoE8(ptc::kMajor(fl90::GATE_OUT.Wq, C, gin90::NQ) + (size_t)384 * C);
+  return wo8.first != nullptr && wg8.first != nullptr;
+}
 inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
   static const bool edgeEnabled = !getenv("AF3_GOUT_TRANS_EDGE") || atoi(getenv("AF3_GOUT_TRANS_EDGE")) != 0;
@@ -3009,6 +3105,14 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
           p.e8hg = 0.5f / (4.f * wg8.second);
           p.e8io = 1.f / (2.f * wo8.second);
           goE8 = true;
+          if (go.out8) {
+            p.x8 = 1;
+            p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, { (uint64_t)C, rows, 1 }, { (uint64_t)C, rows * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+            p.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered,
+                                  { (uint64_t)C, (uint64_t)n, (uint64_t)rowCount },
+                                  { (uint64_t)C, (uint64_t)n * C }, { 128, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
+            fl90::GATE_OUT.out8 = false;
+          }
         }
       }
       static const bool w2Res = !(getenv("AF3_GT3_W2RES") && !atoi(getenv("AF3_GT3_W2RES")));
@@ -3084,6 +3188,11 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         p.e8hg = 0.5f / (4.f * wg8.second);
         p.e8io = 1.f / (2.f * wo8.second);
         goE8 = true;
+        if (go.out8) {
+          p.x8 = 1;
+          p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, { (uint64_t)C, rows, 1 }, { (uint64_t)C, rows * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+          fl90::GATE_OUT.out8 = false;
+        }
       }
     }
     static const bool w2Res = !(getenv("AF3_GT3_W2RES") && !atoi(getenv("AF3_GT3_W2RES")));

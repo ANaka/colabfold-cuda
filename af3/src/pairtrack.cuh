@@ -2329,6 +2329,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                     false, nullptr, r0 * n, r0 * n + prs);
         else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
+        {
+          static const bool gath8On = !(getenv("AF3_GATH8") && !atoi(getenv("AF3_GATH8")));
+          const half* wOutP = Wh(pre + ".outputProjection");
+          fl90::GATE_OUT.out8Want = gath8On && whole && fp8TriHopper() && lfmath::allowApprox2() &&
+                                    !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !f8 && PAIR16 && MASK_ALL_ONES &&
+                                    C == 128 && Wd == 128 && heads == 4 && !outBias && !gateBias &&
+                                    fl90::GATE_OUT.want && fl90::GATE_OUT.in && !fl90::GATE_OUT.out &&
+                                    n >= 64 && pairs >= (size_t)h90Min() * h90Min() &&
+                                    (tr ? (gout90::FUSE_TRANS.want && gout90::willGath8Trans(n, wOutP))
+                                        : (gout90::FUSE_GIN.want && gout90::willGath8Gin(wOutP)));
+        }
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
         if (gout90::FUSE_GIN.want) {
@@ -2341,9 +2352,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
         }
         if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);
-        else if (r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&
+        else if (!fl90::GATE_OUT.out8 && r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&
                  gridOutSets<128>(gathered, Wh(pre + ".outputProjection"), outBias, into(pair), n, 0, prs, tr)) {}
         else gridOut128(gathered, pre + ".outputProjection", into(pair), n, r0 * n, prs, tr, outBias);
+        if (fl90::GATE_OUT.out8) { fprintf(stderr, "grid attention: gathered8 unconsumed\n"); lfExit(1); }
         if (fl90::GATE_OUT.in && !fl90::GATE_OUT.out) { fprintf(stderr, "grid attention: gin90 wrote no gate and no kernel after it made one\n"); lfExit(1); }
         fl90::GATE_OUT = fl90::GateOut{};
       }
