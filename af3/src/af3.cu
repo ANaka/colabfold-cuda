@@ -683,7 +683,11 @@ static int foldMain(int argc, char** argv) {
       t.pass = pass;
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
+        // (the first pass sizes the capture too - merge review R04: the graph from the second pass, not the third, on every
+        // AF3-family model byte-identical, gate 49 ok; worth <1% of a fold on an A100)
+        SCRATCH_ASKED.clear();
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
+        recycledEagerly = true;
         afterPass(pass); if (converged(pass)) break; continue;
       }
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
