@@ -23,9 +23,10 @@ for x in src/*.cu; do
   if [ ! -f "$o" ] || [ $want_all -eq 1 ]; then do_c=1; fi
   for t in "${targets[@]}"; do [ "$t" = "$b" ] && do_c=1; done
   if [ $do_c -eq 1 ]; then
-    sc=2; [ "$b" = "af3" ] && sc=0
-    echo "  compiling $x ..."
-    nvcc -O1 -std=c++17 $archflags --split-compile $sc --default-stream per-thread --use_fast_math -c "$x" -o "$o" &
+    sc=2; psc=4
+    if [ "$b" = "af3" ] || [ $want_all -eq 0 -a ${#targets[@]} -le 2 ]; then sc=0; psc=0; fi
+    echo "  compiling $x (split-compile=$sc, ptxas=$psc) ..."
+    nvcc -O1 -std=c++17 $archflags --split-compile $sc -Xptxas --split-compile=$psc --default-stream per-thread --use_fast_math -c "$x" -o "$o" &
     pids+=($!)
   fi
 done

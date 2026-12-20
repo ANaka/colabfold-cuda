@@ -3810,7 +3810,8 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16Zy192P p) {
   const int rot9 = p.preW;
   const int bid = (int)blockIdx.x;
   const int rBase9 = bid % 9, cBase9 = bid / 9;
-  const int nMyTiles = rot9 ? ((rBase9 < p.mTiles) ? ((p.mTiles - 1 - rBase9) / 9 + 1) : 0)
+  const int nMyTiles = (rot9 == 1 || rot9 == 2)
+                            ? ((rBase9 < p.mTiles) ? ((p.mTiles - 1 - rBase9) / 9 + 1) : 0)
                             : ((bid < totalTiles) ? ((totalTiles - 1 - bid) / (int)gridDim.x + 1) : 0);
 
   if (tid == 0) {
@@ -3830,8 +3831,8 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16Zy192P p) {
       int u = 0;
       for (int it = 0; it < nMyTiles; ++it) {
         const int tile = bid + it * (int)gridDim.x;
-        const int nt = rot9 ? ((rot9 >= 2) ? ((cBase9 + 3 * it) % 12) : cBase9) : (tile / p.mTiles);
-        const int mt = rot9 ? (9 * it + rBase9) : (tile - nt * p.mTiles);
+        const int nt = (rot9 == 3) ? (tile % 12) : (rot9 ? ((rot9 == 2) ? ((cBase9 + 3 * it) % 12) : cBase9) : (tile / p.mTiles));
+        const int mt = (rot9 == 3) ? (tile / 12) : (rot9 ? (9 * it + rBase9) : (tile - nt * p.mTiles));
         const int m0 = mt * BM, n0 = nt * BN;
         if (u == 0) {
           if (nch > 0) {
@@ -3899,8 +3900,8 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16Zy192P p) {
   for (int it = 0; it < nMyTiles; ++it) {
     const bool hasNext = (it + 1) < nMyTiles;
     const int tile = bid + it * (int)gridDim.x;
-    const int nt = rot9 ? ((rot9 >= 2) ? ((cBase9 + 3 * it) % 12) : cBase9) : (tile / p.mTiles);
-    const int mt = rot9 ? (9 * it + rBase9) : (tile - nt * p.mTiles);
+    const int nt = (rot9 == 3) ? (tile % 12) : (rot9 ? ((rot9 == 2) ? ((cBase9 + 3 * it) % 12) : cBase9) : (tile / p.mTiles));
+    const int mt = (rot9 == 3) ? (tile / 12) : (rot9 ? (9 * it + rBase9) : (tile - nt * p.mTiles));
     const int m0 = mt * BM, n0 = nt * BN;
     uint32_t accH[64];
     float a0[64], a1[64];
@@ -4020,8 +4021,10 @@ f16Tile128x256WsPersistK(const __grid_constant__ F16Zy192P p) {
     asm volatile("{ .reg .pred pr; elect.sync _|pr, 0xffffffff; selp.u32 %0, 1, 0, pr; }\n" : "=r"(el));
     if (el) {
       int u = 0;
+      const int rm = (p.preW == 3);
       for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-        const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+        const int mt = rm ? (tile / 12) : (tile - (tile / p.mTiles) * p.mTiles);
+        const int nt = rm ? (tile - mt * 12) : (tile / p.mTiles);
         const int m0 = mt * BM, n0 = nt * BN;
         if (u == 0) {
           if (nch > 0) {
@@ -4082,9 +4085,11 @@ f16Tile128x256WsPersistK(const __grid_constant__ F16Zy192P p) {
   if (cw != 0) barSync256(myBar);
   int u = 0;
   const int nPairs = nch >> 1;
+  const int rm = (p.preW == 3);
   for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
     const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
-    const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+    const int mt = rm ? (tile / 12) : (tile - (tile / p.mTiles) * p.mTiles);
+    const int nt = rm ? (tile - mt * 12) : (tile / p.mTiles);
     const int m0 = mt * BM, n0 = nt * BN;
     uint32_t accH[64];
     float a0[64], a1[64];
@@ -4190,6 +4195,8 @@ DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, 
     makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, 128,
               CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
     p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = mt128;
+    static const int rmEnv = getenv("AF3_F16_RM") ? atoi(getenv("AF3_F16_RM")) : 1;
+    p.preW = (rmEnv > 0 && (N / BN) == 12) ? 3 : 0;
     const int total = p.mTiles * (N / BN);
     if (dgemm16HaccMask() & 1) {
       static LF_TLS bool a = false;
@@ -4214,13 +4221,14 @@ DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, 
     p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
     const int total = p.mTiles * (N / BN);
     static const int rot9Env = getenv("AF3_F16QKV_ROT9") ? atoi(getenv("AF3_F16QKV_ROT9")) : 2;
+    static const int rmEnv = getenv("AF3_F16_RM") ? atoi(getenv("AF3_F16_RM")) : 1;
     const int nGrp9 = (p.mTiles + 8) / 9;
     const int tail108 = (p.mTiles % 9) ? (p.mTiles % 9) * 12 : 108;
     const int tailSms = (total % sms) ? (total % sms) : sms;
-    const bool useRot9 = (rot9Env > 0) && (N / BN == 12) && sms >= 108 && total > sms
+    const bool useRot9 = (rot9Env == 1 || rot9Env == 2) && (N / BN == 12) && sms >= 108 && total > sms
                          && (nGrp9 <= (total + sms - 1) / sms)
                          && ((p.mTiles % 9) == 0 || tail108 <= tailSms + 12);
-    p.preW = useRot9 ? rot9Env : 0;
+    p.preW = useRot9 ? rot9Env : ((rmEnv > 0 && (N / BN) == 12) ? 3 : 0);
     const unsigned grid = (unsigned)(useRot9 ? 108 : std::min(total, sms));
     if (dgemm16HaccMask() & 1) {
       static LF_TLS bool a = false;

@@ -181,10 +181,10 @@ for port in "${ports[@]}"; do
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
   ( cd "$here/$port" && {
       subpids=()
-      $prio nvcc -O1 -std=c++17 $compileflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+      $prio nvcc -O1 -std=c++17 $compileflags --split-compile 0 -Xptxas --split-compile=0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
         -o "$out.o" >> "$log" 2>&1 & subpids+=($!)
       for x in ${others[@]+"${others[@]}"}; do
-        $prio nvcc -O1 -std=c++17 $compileflags --split-compile 2 --default-stream per-thread $fast "${cupti[@]}" \
+        $prio nvcc -O1 -std=c++17 $compileflags --split-compile 2 -Xptxas --split-compile=4 --default-stream per-thread $fast "${cupti[@]}" \
           ${defines[@]+"${defines[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 & subpids+=($!)
       done
       subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]

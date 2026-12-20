@@ -576,7 +576,7 @@ struct PParams {
   CUtensorMap tmX, tmW, tmO;
   half* out;
   uint32_t* outMeta;
-  int T, Hd, K, mTiles, nTiles, numTiles;
+  int T, Hd, K, mTiles, nTiles, numTiles, rot9;
   float scIn, scOut;
 };
 
@@ -932,6 +932,12 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
   const int tid = threadIdx.x, wg_all = tid >> 7, lane = tid & 31;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int totalTiles = p.numTiles;
+  const int rot9 = p.rot9;
+  const int bid = (int)blockIdx.x;
+  const int rBase9 = bid % 9, cBase9 = bid / 9;
+  const int nMyTiles = (rot9 == 1 || rot9 == 2)
+                            ? ((rBase9 < p.mTiles) ? ((p.mTiles - 1 - rBase9) / 9 + 1) : 0)
+                            : ((bid < totalTiles) ? ((totalTiles - 1 - bid) / (int)gridDim.x + 1) : 0);
 
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
@@ -947,8 +953,10 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
     asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el));
     if (el) {
       int u = 0;
-      for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-        const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+      for (int it = 0; it < nMyTiles; ++it) {
+        const int tile = bid + it * (int)gridDim.x;
+        const int nt = (rot9 == 3) ? (tile % 12) : (rot9 ? ((rot9 == 2) ? ((cBase9 + 3 * it) % 12) : cBase9) : (tile / p.mTiles));
+        const int mt = (rot9 == 3) ? (tile / 12) : (rot9 ? (9 * it + rBase9) : (tile - nt * p.mTiles));
         const int m0 = mt * BM, n0 = nt * BN;
         if (u == 0) {
           if (nch > 0) {
@@ -1001,7 +1009,7 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
     return;
   }
 
-  if ((int)blockIdx.x >= totalTiles) return;
+  if (nMyTiles <= 0) return;
   const int cw = __shfl_sync(~0u, wg_all - 1, 0), wiw = (tid >> 5) & 3;
   const int g = lane >> 2, tig = lane & 3;
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)cw * (uint32_t)(64 * BK * 2);
@@ -1010,9 +1018,11 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
   if (cw != 0) pp_bar_sync(myBar, 256);
   int u = 0;
   const int nPairs = nch >> 1;
-  for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-    const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
-    const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+  for (int it = 0; it < nMyTiles; ++it) {
+    const bool hasNext = (it + 1) < nMyTiles;
+    const int tile = bid + it * (int)gridDim.x;
+    const int nt = (rot9 == 3) ? (tile % 12) : (rot9 ? ((rot9 == 2) ? ((cBase9 + 3 * it) % 12) : cBase9) : (tile / p.mTiles));
+    const int mt = (rot9 == 3) ? (tile / 12) : (rot9 ? (9 * it + rBase9) : (tile - nt * p.mTiles));
     const int m0 = mt * BM, c0 = nt * HALF;
     uint32_t accH[64];
     auto issueH = [&](int s, auto sdTag) {
@@ -1105,8 +1115,10 @@ upSwigluF16_128x256WsPersistK(const __grid_constant__ PParams p) {
     asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el));
     if (el) {
       int u = 0;
+      const int rm = (p.rot9 == 3);
       for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-        const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+        const int mt = rm ? (tile / 12) : (tile - (tile / p.mTiles) * p.mTiles);
+        const int nt = rm ? (tile - mt * 12) : (tile / p.mTiles);
         const int m0 = mt * BM, n0 = nt * BN;
         if (u == 0) {
           if (nch > 0) {
@@ -1164,9 +1176,11 @@ upSwigluF16_128x256WsPersistK(const __grid_constant__ PParams p) {
   if (cw != 0) pp_bar_sync(myBar, 256);
   int u = 0;
   const int nPairs = nch >> 1;
+  const int rm = (p.rot9 == 3);
   for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
     const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
-    const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+    const int mt = rm ? (tile / 12) : (tile - (tile / p.mTiles) * p.mTiles);
+    const int nt = rm ? (tile - mt * 12) : (tile / p.mTiles);
     const int m0 = mt * BM, c0 = nt * HALF;
     uint32_t accH[64];
     auto issueH = [&](int s, auto sdTag) {
@@ -2676,9 +2690,19 @@ UPSW_IMPL void runF16_192x256(const half* x, const half* wPerm32, half* out, int
   makeMap2D128F16(&p.tmW, wPerm32, 2 * Hd, K, 128, BK);
   p.out = out; p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
+  static const int rot9Env = getenv("AF3_F16UP_ROT9") ? atoi(getenv("AF3_F16UP_ROT9")) : 1;
+  static const int rmEnv = getenv("AF3_F16_RM") ? atoi(getenv("AF3_F16_RM")) : 1;
+  const int nGrp9 = (p.mTiles + 8) / 9;
+  const int tail108 = (p.mTiles % 9) ? (p.mTiles % 9) * 12 : 108;
+  const int tailSms = (p.numTiles % sms) ? (p.numTiles % sms) : sms;
+  const bool useRot9 = (rot9Env == 1 || rot9Env == 2) && (p.nTiles == 12) && sms >= 108 && p.numTiles > sms
+                       && (nGrp9 <= (p.numTiles + sms - 1) / sms)
+                       && ((p.mTiles % 9) == 0 || tail108 <= tailSms + 12);
+  p.rot9 = useRot9 ? rot9Env : ((rmEnv > 0 && p.nTiles == 12) ? 3 : 0);
+  const unsigned grid = (unsigned)(useRot9 ? 108 : std::min(p.numTiles, sms));
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16_192x256WsPersistK<ST, 768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
-  pdlLaunch(upSwigluF16_192x256WsPersistK<ST, 768>, dim3((unsigned)std::min(p.numTiles, sms)), dim3(512), smem, p);
+  pdlLaunch(upSwigluF16_192x256WsPersistK<ST, 768>, dim3(grid), dim3(512), smem, p);
 }
 UPSW_IMPL void runF16_128x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd) {
   constexpr int BM = 128, BN = 256, BK = 64, ST = 4, HALF = 128;
@@ -2690,6 +2714,8 @@ UPSW_IMPL void runF16_128x256(const half* x, const half* wPerm32, half* out, int
   makeMap2D128F16(&p.tmW, wPerm32, 2 * Hd, K, 128, BK);
   p.out = out; p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
+  static const int rmEnv = getenv("AF3_F16_RM") ? atoi(getenv("AF3_F16_RM")) : 1;
+  p.rot9 = (rmEnv > 0 && p.nTiles == 12) ? 3 : 0;
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16_128x256WsPersistK<ST, 768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   pdlLaunch(upSwigluF16_128x256WsPersistK<ST, 768>, dim3((unsigned)std::min(p.numTiles, sms)), dim3(384), smem, p);
