@@ -104,6 +104,7 @@ struct ProcessSettings {
   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
   bool f32 = false;              // --f32 (left in argv for the port's parser): the float32 reference arm - no FP8 form
+  int approx = 0;                // --approx[=1|2]: the software approximations a fold may take (approxAllowed(): 0, none)
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
@@ -122,10 +123,32 @@ inline void noteFastRetired() {
   if (!said) fprintf(stderr, "--fast is retired (it named the default, the one precision path) and is ignored\n");
   said = true;
 }
-// A served job's precision flag, against its server's path (f32: started with --f32): 0 not one, 1 taken (it changes
-// nothing), -1 refused (said why). A job cannot switch the path: the weights and every buffer are laid out for it.
+// --approx, --approx=<0|1|2>: the level it names, else -1. 0 is the default - no software approximation of a function or
+// an algorithm (fast-math and the 16-bit activations are the precision path, not an approximation); 1 opts in to those
+// that passed their own gate, 2 to the experimental ones as well (and everything 1 takes). Orthogonal to --no-fp8,
+// refused with --f32 (the reference has none). A process's level, fixed at its start like --no-fp8: an approximation
+// may pick its kernels or lay out its weights by it, so a served job asks for the server's level or is refused.
+inline int approxFlagLevel(const char* f) {
+  if (!strcmp(f, "--approx")) return 1;
+  if (strncmp(f, "--approx=", 9) || !f[9] || f[10] || f[9] < '0' || f[9] > '2') return -1;
+  return f[9] - '0';
+}
+inline bool isApproxFlag(const char* f) { return !strcmp(f, "--approx") || !strncmp(f, "--approx=", 9); }
+// A served job's precision flag, against its server's path (f32: started with --f32; --approx: the level it was
+// started at): 0 not one, 1 taken (it changes nothing), -1 refused (said why). A job cannot switch the path: the
+// weights and every buffer are laid out for it.
 inline int jobPrecisionFlag(const std::string& f, bool f32) {
   if (f == "--fast") { noteFastRetired(); return 1; }
+  if (isApproxFlag(f.c_str())) {
+    int lv = approxFlagLevel(f.c_str());
+    if (lv < 0) { fprintf(stderr, "%s: --approx takes a level, 0, 1 or 2\n", f.c_str()); return -1; }
+    if (lv != processSettingsHeld().approx) {
+      fprintf(stderr, "%s: this server folds at --approx=%d - start one with %s for this fold\n", f.c_str(),
+              processSettingsHeld().approx, f.c_str());
+      return -1;
+    }
+    return 1;
+  }
   if (f != "--f32" && f != "--exact") return 0;   // (--exact: --f32's old name)
   if (!f32) { fprintf(stderr, "--f32: this server folds on the default path - start one with --f32 for this fold\n"); return -1; }
   return 1;
@@ -142,11 +165,18 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
     else if (!strcmp(argv[i], "--fast")) noteFastRetired();
     else if (!strcmp(argv[i], "--f32")) { s.f32 = true; argv[kept++] = argv[i]; }
     else if (!strcmp(argv[i], "--exact")) { s.f32 = true; argv[kept++] = const_cast<char*>("--f32"); }   // (--f32's old name)
+    else if (isApproxFlag(argv[i])) {
+      s.approx = approxFlagLevel(argv[i]);
+      if (s.approx < 0) { fprintf(stderr, "%s: --approx takes a level, 0, 1 or 2\n", argv[i]); exit(2); }
+    }
     else argv[kept++] = argv[i];
   }
+  if (s.f32 && s.approx > 0) { fprintf(stderr, "--approx=%d with --f32: the float32 reference takes no approximation\n", s.approx); exit(2); }
   argc = kept;
   argv[argc] = nullptr;
 }
+// May a fold take an approximation of this level (1: one that passed its own gate, 2: an experimental one)?
+inline bool approxAllowed(int level) { return proc().approx >= level; }
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap
 // here - 0.9 ms at 1 GB, 37 at 2, 145 at 4 - while the pool hands the same pages to the next stage's buffers, of
