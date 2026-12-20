@@ -238,10 +238,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   uint8_t* sP  = sPAll + cw * L::HTILE;
   uint8_t* sXY = sXYAll + cw * L::HTILE;
   const uint32_t sPu = su(sP), sXYu = su(sXY);
-  // (fable, even deal - tin90K's: launches of at most two rounds start warpgroup cw of block b at tile b + cw * grid, every block the same
-  // item count; 16-bit form at 200: 17.4 -> 16.1 ms a fold. AF3_GG_EVEN=0 keeps the block-major deal, which longer launches always use)
+  // (fable, even deal - tin90K's: launches of at most three rounds start warpgroup cw of block b at tile b + cw * grid, block counts differ
+  // by at most one; 16-bit form at 200: 17.4 -> 16.1 ms a fold. AF3_GG_EVEN=0 keeps the block-major deal, which longer launches always use.
+  // Three rounds, not two, since 12-20: the 16-bit form at 200 is 650 tiles (edge tiles in) on 264 slots = 2.46 rounds, where the
+  // block-major deal gave 61 blocks six tiles and 71 blocks four; even, 122 blocks run one warpgroup alone in the third round. Same
+  // tiles and arithmetic. GH200 16a2 200 warm trunk R10 136.66 -> 135.63 ms, 190 / 203 -0.9 / -1.2 ms, 216..320 level at 3, 4 or 6)
+  constexpr int EVEN_ROUNDS = 3;
   const int stride = (int)gridDim.x * L::RW;
-  const int first = (p.evenDeal && p.tiles <= 2 * stride) ? (int)blockIdx.x + cw * (int)gridDim.x : (int)blockIdx.x * L::RW + cw;
+  const int first = (p.evenDeal && p.tiles <= EVEN_ROUNDS * stride) ? (int)blockIdx.x + cw * (int)gridDim.x : (int)blockIdx.x * L::RW + cw;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
 
   auto tileCoordsById = [&](int t, int& ar, int& b0, bool& isEdge) {

@@ -989,8 +989,26 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
   constexpr int LD = 32, HALF_K = KEYS / 2;
   __shared__ __align__(16) half Ks[KEYS * LD];
   __shared__ __align__(16) half Vs[KEYS * LD];
-  const int h = blockIdx.z, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
-  const unsigned sample = (unsigned)blockIdx.x, ss = (unsigned)blockIdx.y, subu = (unsigned)subsets;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const unsigned subu = (unsigned)subsets;
+  int h;
+  unsigned sample, ss;
+  // (fable #376 ORD2 / claude q189 / chatgpt #490 / gemini: when S=5 and subsets >= 240 (L >= 1000), remap
+  //  (sample, ss, h) -> (h, sample, subsets - 1 - ss) to group the 4 heads per (sample, ss) and traverse subsets in
+  //  descending order after forward atomQkv90Ln2K / before forward atomFfn90Ln2K. Specializing on gridDim.x == 5u avoids
+  //  runtime variable division and leaves S=1 untouched; SXM R0 S5 200-step diffusion: -4.3/-5.7/-9.5 ms 16a2, -4.3/-3.1/-6.8 ms 8a2 at 1000/1200/1400.)
+  if (heads == 4 && gridDim.x == 5u && subsets >= 240) {
+    const unsigned lin = ((unsigned)blockIdx.z * (unsigned)gridDim.y + (unsigned)blockIdx.y) * 5u + (unsigned)blockIdx.x;
+    h = (int)(lin & 3u);
+    const unsigned t = lin >> 2;
+    const unsigned q = t / 5u;
+    ss = subu - 1u - q;
+    sample = t - q * 5u;
+  } else {
+    h = (int)blockIdx.z;
+    sample = (unsigned)blockIdx.x;
+    ss = (unsigned)blockIdx.y;
+  }
   const int s = (int)(sample * subu + ss);
   int kIdx[KEYS / 16];
   bool ok[KEYS / 16];
