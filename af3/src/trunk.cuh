@@ -398,6 +398,10 @@ struct Trunk {
   // every MSA-side memory choice is made against it, once: decided on a pass's own S, protenix's count (1 to P afresh each
   // pass) let a small early pass take a whole-rows lever whose room a later, larger one then lacked (Mol-1 on a GH200)
   int Smax = 0;
+  // the outer product mean's count, sum_s mask[s][i] mask[s][j]: the same in every MSA block of a pass (the pass's rows and
+  // mask are drawn before its stack), so made by the first block's and kept - where opm.norm is private (no shared slot);
+  // cleared at each stack's start (merge review R66)
+  bool opmNormHeld = false;
   bool slot = false, slotShuffle = true; int slotChains = 0; std::vector<int> slotChain; std::vector<uint8_t> slotOcc;
   // protenix's (msaNativeSample): a pass reads a row COUNT drawn from [1, P] - S changes pass to pass, the buffers hold
   // the whole pool - and its MC dropout on the recycled pair's projection (mcOn: decided once a seed, the fold sets it)
@@ -1489,7 +1493,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   // norm[i][j] = sum_s mask[s][i] mask[s][j]
   float* norm = scratch<float>("opm.norm", (size_t)n * n);
   const float one = 1.f, zero = 0.f;
-  CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, n, n, S, &one, t.msaMask, n, t.msaMask, n, &zero, norm, n));
+  const bool keep = !sharedFamily("opm.norm", (size_t)n * n * sizeof(float));     // (private: no other family writes it)
+  if (!(keep && t.opmNormHeld))
+    CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, n, n, S, &one, t.msaMask, n, t.msaMask, n, &zero, norm, n));
+  t.opmNormHeld = keep;
   bool after = M.flag("trunk.dialect.opmBiasAfterNorm");
   // a shallow alignment (a single sequence, a few rows): the output projection folded into the right operand
   // first, then one contraction with K = O x S - af2's outerProductMean has the measurement (whole AF2
@@ -2966,7 +2973,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     } else zIn = scratch<char>("trunk.zBeforeMsa", zBytes);
     CK(cudaMemcpyAsync(zIn, t.pair, zBytes, cudaMemcpyDefault, STREAM));
   }
+  t.opmNormHeld = false;
   for (int k = 0; k < msaBlocks; ++k) msaBlock<T>(t, k);
+  t.opmNormHeld = false;
   if (zIn && !zHost) WITH_PT(t.p16, pairAddK<PT, PT><<<blocks((zElems & 3) == 0 ? (zElems >> 2) : zElems), 256, 0, STREAM>>>(t.pair, reinterpret_cast<const PT*>(zIn), zElems));
   else if (zIn) WITH_PT(t.p16, {
     const size_t per = std::min(zElems, CHUNK);
