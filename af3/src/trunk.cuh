@@ -1385,6 +1385,7 @@ __global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O) {
 constexpr int OPM_SHALLOW = 128;
 // T: the projections and the contraction's inputs (f16 on the fast path, tensor cores, f32
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
+#include "opmin.cuh"
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
@@ -1402,9 +1403,23 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   const bool lnBlocked = !lnGiven && !roomFor((size_t)t.Smax * n * Cm * sizeof(T) + 2 * (size_t)t.Smax * n * O * sizeof(T)
                                               + contractBytes, {"opm.ln", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"});
   const size_t brows = lnBlocked ? std::max<size_t>(n, std::min(rows, (size_t)CHUNK / Cm / n * n)) : rows;
-  T* ln = lnGiven ? lnGiven : scratch<T>("opm.ln", brows * Cm);
+  // (f16, 64 channels to 32 + 32, unbiased, the LayerNorm not given: the LayerNorm, both projections and the mask in one
+  // kernel - opmin.cuh, merge review R45 - and no normalised copy of the MSA at all)
+  bool fusedIn = false;
+  if constexpr (std::is_same_v<T, half>)
+    fusedIn = !lnGiven && opmin::applies(Cm, O) && !hasW(pre + ".leftProjectionBias") && !hasW(pre + ".rightProjectionBias");
+  T* ln = lnGiven ? lnGiven : fusedIn ? nullptr : scratch<T>("opm.ln", brows * Cm);
   T* lr = scratch<T>("opm.lr", 2 * rows * O); T* L = lr; T* R = lr + rows * O;
-  {
+  if constexpr (std::is_same_v<T, half>) {
+    if (fusedIn) {
+      std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
+                                                           {pre + ".rightProjection", Cm * O, false}});
+      const half* wp = Wh(w);
+      opmin::run(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), wp, wp + (size_t)Cm * O,
+                 t.msaMask, L, R, rows);
+    }
+  }
+  if (!fusedIn) {
     std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                          {pre + ".rightProjection", Cm * O, false}});
     const void* Wp; if constexpr (std::is_same_v<T, float>) Wp = W(w); else Wp = Wh(w);
@@ -1422,7 +1437,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(L, W(pre + ".leftProjectionBias"), rows, O);
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(R, W(pre + ".rightProjectionBias"), rows, O);
   }
-  scaleRows<T>(L, t.msaMask, rows, O, R);
+  if (!fusedIn) scaleRows<T>(L, t.msaMask, rows, O, R);
   // norm[i][j] = sum_s mask[s][i] mask[s][j]
   float* norm = scratch<float>("opm.norm", (size_t)n * n);
   const float one = 1.f, zero = 0.f;
