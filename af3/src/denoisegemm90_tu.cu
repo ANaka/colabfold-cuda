@@ -42,6 +42,12 @@ void tu_launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, c
   gStream = stream; gPdl = usePdl;
   launchQkvHybrid(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
 }
+void tu_launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc,
+                       half* out, int M, int NQ, cudaStream_t stream, bool usePdl,
+                       uint8_t* vt, int ntok) {
+  gStream = stream; gPdl = usePdl;
+  launchQkvAllE8(x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
+}
 void tu_runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   runFp8Out(x8, w8, out, M, alpha, wsSmall);

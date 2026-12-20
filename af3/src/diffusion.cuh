@@ -757,7 +757,7 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
       const uint32_t hi = q2(sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y) | (q2(sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y) << 16);
       *(uint2*)((uint8_t*)out + (size_t)r * 768 + c) = make_uint2(lo, hi);
     } else {
-      *(uint4*)(out + (size_t)r * 768 + c) = o8;
+      if (out) *(uint4*)(out + (size_t)r * 768 + c) = o8;
       if constexpr (DUAL8) {
         const float y0 = sc0.x * n0x + sh0.x, y1 = sc0.y * n0y + sh0.y, y2v = sc1.x * n0z + sh1.x, y3 = sc1.y * n0w + sh1.y;
         const float y4 = sc2_.x * n1x + sh2_.x, y5 = sc2_.y * n1y + sh2_.y, y6 = sc3.x * n1z + sh3.x, y7 = sc3.y * n1w + sh3.y;
@@ -1109,7 +1109,6 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
     float mx = 0.f;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
-      uint2 packed;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
@@ -1119,9 +1118,13 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
         const float val = scv * norm + sh;
         ov[h][j] = val;
         mx = fmaxf(mx, fabsf(val));
-        reinterpret_cast<half*>(&packed)[j] = __float2half(val);
       }
-      *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
+      if (out) {
+        uint2 packed;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) reinterpret_cast<half*>(&packed)[j] = __float2half(ov[h][j]);
+        *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
+      }
     }
 #pragma unroll
     for (int o = 16; o; o >>= 1) { mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o)); }
@@ -1585,15 +1588,18 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
       for (int h = 0; h < 2; ++h) {
         const float* vv = reinterpret_cast<const float*>(&vu[sm][h]);
         float ov[4];
-        uint2 packed;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const float val = preSc[h][j] * ((vv[j] - mean) * inv) + preSh[h][j];
           ov[j] = val;
           mx = fmaxf(mx, fabsf(val));
-          reinterpret_cast<half*>(&packed)[j] = __float2half(val);
         }
-        *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
+        if (out) {
+          uint2 packed;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) reinterpret_cast<half*>(&packed)[j] = __float2half(ov[j]);
+          *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
+        }
         vu[sm][h] = make_float4(ov[0], ov[1], ov[2], ov[3]);
       }
 #pragma unroll
@@ -1770,18 +1776,23 @@ gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, in
       const float* v0 = reinterpret_cast<const float*>(&vu[sm][0]);
       const float* v1 = reinterpret_cast<const float*>(&vu[sm][1]);
       float o0[4], o1[4];
-      uint4 packed;
-      half* ph = reinterpret_cast<half*>(&packed);
       float mx = 0.f;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         o0[j] = preSc[j]     * ((v0[j] - mean) * inv) + preSh[j];
         o1[j] = preSc[j + 4] * ((v1[j] - mean) * inv) + preSh[j + 4];
         mx = fmaxf(mx, fmaxf(fabsf(o0[j]), fabsf(o1[j])));
-        ph[j]     = __float2half(o0[j]);
-        ph[j + 4] = __float2half(o1[j]);
       }
-      *reinterpret_cast<uint4*>(out + base) = packed;
+      if (out) {
+        uint4 packed;
+        half* ph = reinterpret_cast<half*>(&packed);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          ph[j]     = __float2half(o0[j]);
+          ph[j + 4] = __float2half(o1[j]);
+        }
+        *reinterpret_cast<uint4*>(out + base) = packed;
+      }
       vu[sm][0] = make_float4(o0[0], o0[1], o0[2], o0[3]);
       vu[sm][1] = make_float4(o1[0], o1[1], o1[2], o1[3]);
 #pragma unroll
@@ -1945,7 +1956,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             }
           }
           static const bool preCond2 = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
-          if (sampleGridOk && (!fp8TriHopper() || adalnS8) && (!A16 || (preCond2 && !out2))) {
+          if (sampleGridOk && (!fp8TriHopper() || adalnS8) && (!A16 || (preCond2 && !out2)) && (!ADALN_DUAL8 || (!out2 && preCond2))) {
             const bool preCond = preCond2;
             static const int preActEnv = getenv("AF3_PREACT") ? atoi(getenv("AF3_PREACT")) : -1;
             const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= (A16 ? 64 : 32) * tri90::smCount());
@@ -2591,6 +2602,10 @@ __global__ void scaleColScMulK(const float* __restrict__ src, float* __restrict_
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < nvg) dst[i] = (i < wd) ? (src[i] * mul) : src[i];
 }
+__global__ void scaleColScRangeK(const float* __restrict__ src, float* __restrict__ dst, int n, int lo, int hi, float mul) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = (i >= lo && i < hi) ? (src[i] * mul) : src[i];
+}
 __global__ void scaleQkvgV512K(const half* __restrict__ src, half* __restrict__ dst, int C, int wd) {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t total = (size_t)C * 4 * wd;
@@ -3006,7 +3021,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     // e4m3 at x16 for upSwiglu90K, the fused FP8 widening + SwiGLU. AF3_NR8=0 for the f16 path)
     // (AF3_QKV_HYB=1 [default on Hopper 8-bit]: single-launch hybrid QKVg — Q+K exact FP16, V+G per-row/per-channel FP8,
     //  with x8+xSc fused into gatedAddAdaLnSamplesK/VecK; AF3_DT_QKV8=1 global-scale e4m3 diagnostic)
-    bool nr8 = false, qkv8 = false, qkvHyb = false; uint8_t *nrTn8 = nullptr, *x8 = nullptr; float* xSc = nullptr;
+    bool nr8 = false, qkv8 = false, qkvHyb = false, qkvAllE8 = false; uint8_t *nrTn8 = nullptr, *x8 = nullptr; float* xSc = nullptr;
     const float qkv8Sc = []() { static const float s = getenv("AF3_QKV8_SC") ? (float)atof(getenv("AF3_QKV8_SC")) : 16.f; return s; }();
     bool kqNorm = hasW(B + ".queryLayerNormScale");
     bool useO8 = false, qkvOnly = false;
@@ -3015,6 +3030,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                              && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8"))) && !(getenv("AF3_UPSW90") && !atoi(getenv("AF3_UPSW90")));
       static const bool o8on = fp8TriHopper() && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
       static const int hybMode = getenv("AF3_QKV_HYB") ? atoi(getenv("AF3_QKV_HYB")) : 2;
+      static const int allE8Mode = getenv("AF3_QKV_ALL_E8") ? atoi(getenv("AF3_QKV_ALL_E8")) : 2;
       static const bool hybChai = !(getenv("AF3_QKV_HYB_CHAI") && !atoi(getenv("AF3_QKV_HYB_CHAI")));
       static const int q8m = (fp8TriHopper() && getenv("AF3_DT_QKV8")) ? atoi(getenv("AF3_DT_QKV8")) : 0;
       const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
@@ -3031,6 +3047,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       const bool hybSz = (hybMode >= 2) || (hybMode == 1 && krows <= 1500);
       qkvHyb = !qkv8 && fp8TriHopper() && hybSz && !tok && !shardedQ && C == 768 && Wd == 768 && krows >= 192 && grows >= 192
                && (ldr % 4) == 0 && (ldn % 4) == 0 && (!qkvOnly || hybChai);
+      qkvAllE8 = qkvHyb && ((allE8Mode >= 2) || (allE8Mode == 1 && lfmath::allowApprox()));
       if (qkv8 || qkvHyb) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
       if (qkvHyb) { xSc = scratch<float>("dt.x8sc", prows + 16); zeroOnce(xSc, (prows + 16) * sizeof(float)); }
     }
@@ -3041,7 +3058,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (nr8) ADALN_E8B = adaln8Scale();
         if (qkvHyb) { ADALN_DUAL8 = x8; ADALN_DUALSC = xSc; ADALN_DUAL_DONE = false; }
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
-                         at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : at(x, C), krows, C, n, false,
+                         at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n, false,
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), nr8 ? reinterpret_cast<T*>(nrTn8) : at(tn, C),
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
         dualDone = ADALN_DUAL_DONE;
@@ -3056,7 +3073,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           else        ADALN_ACT_BF = actBf;
         }
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
-                         at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : at(x, C), krows, C, n);
+                         at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n);
         dualDone = ADALN_DUAL_DONE;
         ADALN_E8 = 0.f; ADALN_DUAL8 = nullptr; ADALN_DUALSC = nullptr; ADALN_DUAL_DONE = false;
         ADALN_ACT_BF = nullptr; ADALN_ACT_BF_INIT = nullptr;
@@ -3075,7 +3092,54 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                             !qkvOnly && (int)krows == n * NS && tk90::vt8Takes(n, NS, heads);
     uint8_t* vtBlk = nullptr;
     const float vtBlkScale = useTokPv8t ? exp2f(8.f - (float)vt8K) : 0.f;
-    if (qkvHyb) {
+    if (qkvAllE8) {
+      if constexpr (std::is_same_v<T, half>) {
+        std::string wq = qkvOnly ? concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
+                                                                  {B + ".vProjection", Wd, false}})
+                                 : qkvgWeight(B, C, Wd, false);
+        const int NQ = qkvOnly ? 3 * Wd : 4 * Wd;
+        struct QkvAllE8Entry { uint8_t* w8 = nullptr; float* sc = nullptr; float* scV512 = nullptr; float* scVt = nullptr; };
+        static LF_TLS std::map<const half*, QkvAllE8Entry> qkvAllW8;
+        static LF_TLS const bool hookA = (FORGET_HOOKS.push_back([] {
+          for (auto& [k, v] : qkvAllW8) {
+            if (v.sc) CK(cudaFree(v.sc));
+            if (v.scV512) CK(cudaFree(v.scV512));
+            if (v.scVt) CK(cudaFree(v.scVt));
+          }
+          qkvAllW8.clear();
+        }), true);
+        (void)hookA;
+        const half* wPtr = Wh(wq);
+        const half* km = ptc::kMajor(wPtr, C, NQ);
+        auto& w8 = qkvAllW8[wPtr];
+        if (!w8.w8) {
+          w8.w8 = tri90_wpool8((size_t)NQ * C);
+          CK(cudaMalloc(&w8.sc, (size_t)NQ * sizeof(float)));
+          dgemm90::launchPackColW8(km, w8.w8, w8.sc, NQ, C);
+        }
+        if (useTokPv8t) {
+          if (!w8.scVt) {
+            CK(cudaMalloc(&w8.scVt, (size_t)NQ * sizeof(float)));
+            scaleColScRangeK<<<blocks(NQ), 256, 0, STREAM>>>(w8.sc, w8.scVt, NQ, 2 * Wd, 3 * Wd, exp2f((float)vt8K - 8.f));
+          }
+          const int nT64 = (n + 63) / 64;
+          const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
+          vtBlk = scratch<uint8_t>("dt.vt8", vtBytes);
+          static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, int, int, int>> vtShape;
+          auto& was = vtShape[vtBlk];
+          const auto now = std::make_tuple(SCRATCH_RELEASES + 1, n, NS, heads);
+          if (was != now) { CK(cudaMemsetAsync(vtBlk, 0, vtBytes, STREAM)); was = now; }
+        } else if (useTokV512 && !w8.scV512) {
+          CK(cudaMalloc(&w8.scV512, (size_t)NQ * sizeof(float)));
+          scaleColScRangeK<<<blocks(NQ), 256, 0, STREAM>>>(w8.sc, w8.scV512, NQ, 2 * Wd, 3 * Wd, 1.f / 512.f);
+        }
+        if (!dualDone) { fprintf(stderr, "diffusion: qkvAllE8 expected fused dual AdaLN\n"); lfExit(1); }
+        e8Sat("denoiser: QKV All-E8 AdaLN (per-row)", x8, (size_t)krows * C);
+        const float* useWSc = useTokPv8t ? w8.scVt : (useTokV512 ? w8.scV512 : w8.sc);
+        dgemm90::launchQkvAllE8(x8, w8.w8, xSc, useWSc, at(qkvg, NQ), (int)grows, NQ, vtBlk, useTokPv8t ? n : 0);
+        qkvEarly = true;
+      }
+    } else if (qkvHyb) {
       if constexpr (std::is_same_v<T, half>) {
         std::string wq = qkvOnly ? concatColumns(B + ".qkv~", C, {{B + ".qProjection", Wd, false}, {B + ".kProjection", Wd, false},
                                                                   {B + ".vProjection", Wd, false}})
