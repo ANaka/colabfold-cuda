@@ -2618,21 +2618,29 @@ __device__ __forceinline__ half wRoundH(half h, int rnd) {
   return ((r & 0x7c00u) == 0x7c00u || ((r & 0x7fffu) == 0 && (u & 0x7fffu) != 0)) ? h : __ushort_as_half((unsigned short)r);   // (no new zeros)
 }
 // t for the 16-bit diffusion's tile GEMM weights at a call site (1 QKVG, 2 OUT, 4 DOWN, 8 UP; 16 = the trunk's 16-bit pair
-// projection tiles, folds and the GT3 / tin packs, opt-in: AF3_WROUND16_SITES=31, GH200 R1: trunk -0.7% at 1,000, -0.9% at 1,400,
-// accuracy not yet cleared): AF3_WROUND16 = t (0..6, default 3,
-// 0 off), AF3_WROUND16_SITES = mask (default 15); 0 unless level 2 in a 16-bit process
+// projection tiles, folds and the GT3 / tin packs, uniform t: GH200 R1 trunk -0.7% at 1,000, -0.9% at 1,400; R10 1,400 seeds
+// 11-14: trunk -0.64%, all-atom pLDDT 85.88 -> 86.23, no loss in that check; AF3_WROUND16_SITES=15 for the diffusion sites alone): AF3_WROUND16 = t (0..6, default 3,
+// 0 off; the diffusion sites), AF3_WROUND16_TRUNK = the trunk site's t (default 3), AF3_WROUND16_SITES = mask (default 31); 0 unless
+// level 2 in a 16-bit process
 inline int wRound16(int site) {
   static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 3; return v >= 0 && v <= 6 ? v : 0; }();
-  static const int mask = getenv("AF3_WROUND16_SITES") ? atoi(getenv("AF3_WROUND16_SITES")) : 15;
+  static const int tT = [] { const char* e = getenv("AF3_WROUND16_TRUNK"); const int v = e ? atoi(e) : 3; return v >= 0 && v <= 6 ? v : 0; }();
+  static const int mask = getenv("AF3_WROUND16_SITES") ? atoi(getenv("AF3_WROUND16_SITES")) : 31;   // (16: the trunk site, default on since C168)
   // #431 (ChatGPT): magnitude-dependent rounding, a weight of exponent e drops t + clamp(eref - e, 0, amax) bits; amax default 3 at
   // the diffusion sites (1000 tokens, R1: diffusion -0.85% against uniform t = 3, RMS weight error ~0.23% against t = 4's 0.33%),
   // 0 at the trunk site; AF3_WROUND16_ADAPT / AF3_WROUND16_ADAPT_TRUNK = amax (0..3, 0 = uniform), AF3_WROUND16_EREF = eref (-1)
   static const int amaxD = getenv("AF3_WROUND16_ADAPT") ? std::min(std::max(atoi(getenv("AF3_WROUND16_ADAPT")), 0), 3) : 3;
+  // (QKVG: the V quarter is stored at 1/256 for the token attention's half accumulators (pairtrack qkvgWeightV256), so a fixed
+  // eref puts every V weight at the clamp, t + 3 bits (~1.3% weight RMS error, ChatGPT 09:17, a weight-only observation);
+  // AF3_WROUND16_ADAPT_QKVG = amax for the QKVG site alone, default: AF3_WROUND16_ADAPT's)
+  static const int amaxQ = getenv("AF3_WROUND16_ADAPT_QKVG") ? std::min(std::max(atoi(getenv("AF3_WROUND16_ADAPT_QKVG")), 0), 3) : amaxD;
   static const int amaxT = getenv("AF3_WROUND16_ADAPT_TRUNK") ? std::min(std::max(atoi(getenv("AF3_WROUND16_ADAPT_TRUNK")), 0), 3) : 0;
   static const int eref = getenv("AF3_WROUND16_EREF") ? std::min(std::max(atoi(getenv("AF3_WROUND16_EREF")), -8), 7) : -1;
   // (a PV_HACC_OFF / HOLD replay packs unrounded weights, as C165's diffusion wRnd: extra pack memory only on such a retry)
-  if (!t || !(mask & site) || !lfmath::allowApprox2() || fp8TriHopper() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return 0;
-  return t | (site & 15 ? amaxD : amaxT) << 4 | (eref + 8) << 6;
+  const int ts = site == 16 ? tT : t;   // (AF3_WROUND16=0 is the global off switch, the trunk's t included)
+  if (!t || !ts || !(mask & site) || !lfmath::allowApprox2() || fp8TriHopper() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return 0;
+  const int amax = site == 16 ? amaxT : site == 1 ? amaxQ : (site & 14) ? amaxD : 0;   // (other sites: uniform t)
+  return ts | amax << 4 | (eref + 8) << 6;
 }
 // a packed f16 weight buffer rounded in place on the packer's stream (packers whose final write is a layout kernel of their own)
 __global__ void wRoundInPlaceK(half* __restrict__ p, size_t n, int rnd) {
