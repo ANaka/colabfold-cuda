@@ -79,13 +79,21 @@ __global__ void __launch_bounds__(1024) centroidAugmentNoiseK(float* __restrict_
                                                               const float* __restrict__ mask, float* __restrict__ c,
                                                               const float* __restrict__ rot, const uint64_t* __restrict__ seeds,
                                                               uint32_t step, float injected, size_t atoms,
-                                                              float* __restrict__ noisyKeep = nullptr) {
+                                                              float* __restrict__ noisyKeep = nullptr,
+                                                              const float* __restrict__ denoised = nullptr, float scale = 0.f) {
   __shared__ float s[4][32];
   __shared__ float ck[3];
   size_t k = blockIdx.x;
   float* xs = x + k * atoms * 3;
   float* ns = noisy + k * atoms * 3;
   float* nk = noisyKeep ? noisyKeep + k * atoms * 3 : nullptr;
+  // (denoised: the step before's Euler update first, x = noisy + scale (noisy - D), eulerK's expression - each thread writes
+  // the atoms it reads again below, so no other thread's write is waited on; merge review R06)
+  if (denoised) {
+    const float* ds = denoised + k * atoms * 3;
+    for (size_t i = threadIdx.x; i < atoms * 3; i += blockDim.x) xs[i] = ns[i] + scale * (ns[i] - ds[i]);
+    __syncthreads();
+  }
   float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
   for (size_t i = threadIdx.x; i < atoms; i += blockDim.x)
     if (__ldg(mask + i)) { a0 += xs[i * 3]; a1 += xs[i * 3 + 1]; a2 += xs[i * 3 + 2]; a3 += 1; }
@@ -484,13 +492,15 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  const float* pendingD = nullptr; float pendingCoef = 0.f;     // (the step before's Euler update, not yet applied)
   for (int step = 1; step <= steps; ++step) {
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)
         ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
     centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
-                                                   dSeeds, (uint32_t)step, (float)injected, atoms);
+                                                   dSeeds, (uint32_t)step, (float)injected, atoms, nullptr, pendingD, pendingCoef);
+    pendingD = nullptr;
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
@@ -510,6 +520,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       multistepK<<<blocks(atoms * ns), 256, 0, STREAM>>>(dX, dNoisy, d, dPrev, dMask, dC,
                                                           dRot + (size_t)(step - 1) * ns * 12, (float)coef, (float)w,
                                                           atoms, atoms * ns);
+    else if (step < steps) { pendingD = d; pendingCoef = (float)coef; }     // (taken by the next step's centroid pass)
     else
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)coef, all3);
   }
