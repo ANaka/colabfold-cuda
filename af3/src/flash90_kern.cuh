@@ -78,6 +78,7 @@ struct Params {
   bool approx = false;       // (--approx: functional/algorithmic approximations, off by default)
   bool pv8t = false;         // (--approx PV8T: p.mg holds pre-transposed e4m3 V^T [rows][T*128][64] SW64)
   bool pv8tPack = false;     // (--approx AF3_PV8>=6: p.mg holds packed 16 KiB [K8 SW32 | V8T SW64] per (rg4, t, h))
+  bool biasT = false;        // (goutgGin90K wrote bias[h][k][q] contiguously with p.swap=false; consumer swaps TMA coords + ldmatrix.trans)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
 };
 
@@ -252,6 +253,9 @@ FL90_DEVI void mmaL(float (&d)[4], const uint32_t* a, uint64_t b) {
 }
 FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
+}
+FL90_DEVI void ldsm4x_t(uint32_t (&r)[4], uint32_t a) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 // OPUS 8ddb0da9: pure-FP16x2 (HFMA2+ALU) exp2(x) offloading 25% of saturated XU pipe (MUFU.EX2.F16) onto idle HFMA2+ALU pipes.
 // max 1 ULP vs MUFU.EX2.F16 across [-inf, +8], subnormal maxAbsErr 5.54e-8 (< hw 5.95e-8).

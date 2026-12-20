@@ -654,6 +654,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 }
 
 #include "atomffn90t.cuh"
+#include "atomffn90_2cta.cuh"
 #else
 inline int atomsTileN(size_t A, bool strictRows = false) {
   static const int sms = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();

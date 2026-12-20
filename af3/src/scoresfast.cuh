@@ -119,6 +119,8 @@ struct DsspAtom { float x, y, z, r; int res; };
 struct DsspCand { float x, y, z, r2, d; };
 
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC target("avx512f")
 __attribute__((target("avx512f"), optimize("O3"), noinline))
 inline int dsspFreeAvx512(const DotsTable& D, const DsspCand* cands, int nc, float radius) {
   int freeCnt = 0;
@@ -146,7 +148,10 @@ inline int dsspFreeAvx512(const DotsTable& D, const DsspCand* cands, int nc, flo
   }
   return freeCnt + ok;
 }
+#pragma GCC pop_options
 
+#pragma GCC push_options
+#pragma GCC target("avx2")
 __attribute__((target("avx2"), optimize("O3"), noinline))
 inline int dsspFreeAvx2(const DotsTable& D, const DsspCand* cands, int nc, float radius) {
   int freeCnt = 0;
@@ -174,6 +179,7 @@ inline int dsspFreeAvx2(const DotsTable& D, const DsspCand* cands, int nc, float
   }
   return freeCnt + ok;
 }
+#pragma GCC pop_options
 #endif
 
 AF3_HOST_O3 inline void dsspRange(const DsspAtom* pts, const uint64_t* cellKey, const int* head, const int* next,

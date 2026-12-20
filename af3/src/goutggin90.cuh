@@ -1423,7 +1423,7 @@ void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bo
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   const fl90::GateOut& go = fl90::GATE_OUT;
-  fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr;
+  fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false;
   if (!on || tr || ob || go.qb || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
   static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
   static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
@@ -1668,7 +1668,9 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       }
       const __half2 sc = __float2half2_rn(0.0625f / p.vs);
       p.v8sc = *reinterpret_cast<const uint32_t*>(&sc);
-      p.swap = !p.swap;
+      static const bool biasTOn = !(getenv("AF3_BIAS_T") && !atoi(getenv("AF3_BIAS_T")));
+      if (biasTOn && pack && !p.swap) { fl90::BIAS_T = true; }
+      else { p.swap = !p.swap; }
       p.tt = true;
       p.v8t = true;
       p.v8tOnly = (pv8 >= 5);
@@ -1685,7 +1687,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { 128, (uint64_t)n, (uint64_t)n },
                       { 256, (uint64_t)n * 256 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.kvPack = buf; p.kvT = T;
-    p.swap = !p.swap;
+    static const bool biasTOn16 = !(getenv("AF3_BIAS_T") && !atoi(getenv("AF3_BIAS_T"))) &&
+                                  !(getenv("AF3_FL16_BS3") && !atoi(getenv("AF3_FL16_BS3"))) &&
+                                  !(getenv("AF3_FL16_QWG") && !atoi(getenv("AF3_FL16_QWG")));
+    if (biasTOn16 && !p.swap) { fl90::BIAS_T = true; }
+    else { p.swap = !p.swap; }
     p.tt = true;
     fl90::KV16_BUF = buf; fl90::KV16_L = n; fl90::KV16_T = T;
   }

@@ -305,7 +305,7 @@ __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__
       for (int c = 0; c < NC; ++c) {
         const int pr = pos0 + c;
         if constexpr (C16) {
-          if (FULL || pr < Q) {
+          if (pr < Q) {
             qs5h[c] = __ldca(reinterpret_cast<const uint2*>(p.qScale16 + (size_t)pr * 128) + lane);
             qh5b[c] = __ldca(reinterpret_cast<const uint2*>(p.qShift16 + (size_t)pr * 128) + lane);
             ks5h[c] = __ldca(reinterpret_cast<const uint2*>(p.kScale16 + (size_t)pr * 128) + lane);
@@ -314,7 +314,7 @@ __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__
             qs5h[c] = qh5b[c] = ks5h[c] = kh5b[c] = make_uint2(0u, 0u);
           }
         } else {
-          if (FULL || pr < Q) {
+          if (pr < Q) {
             qs5[c] = __ldca(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
             qh5[c] = __ldca(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
             ks5[c] = __ldca(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
@@ -589,13 +589,13 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
       for (int c = 0; c < NC; ++c) {
         const int pr = pos0 + c;
         if constexpr (C16) {
-          if (FULL || pr < Q) {
+          if (pr < Q) {
             gPreH[c]  = __ldca(reinterpret_cast<const uint2*>(p.gate16  + (size_t)pr * 128) + lane);
             scPreH[c] = __ldca(reinterpret_cast<const uint2*>(p.scale16 + (size_t)pr * 128) + lane);
             shPreB[c] = __ldca(reinterpret_cast<const uint2*>(p.shift16 + (size_t)pr * 128) + lane);
           } else { gPreH[c] = scPreH[c] = shPreB[c] = make_uint2(0u, 0u); }
         } else {
-          if (FULL || pr < Q) {
+          if (pr < Q) {
             gPre[c]  = __ldca(reinterpret_cast<const float4*>(p.gate  + (size_t)pr * 128) + lane);
             scPre[c] = __ldca(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
             shPre[c] = __ldca(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
@@ -844,12 +844,12 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
     for (int c = 0; c < NC; ++c) {
       const int pr = pos0 + c;
       if constexpr (C16) {
-        if (FULL || pr < Q) {
+        if (pr < Q) {
           tg10H[c] = __ldg(reinterpret_cast<const uint2*>(p.tg16 + (size_t)pr * 128) + lane);
           pm10[c]  = p.postMask ? __ldg(p.postMask + pr) : 1.f;
         } else { tg10H[c] = make_uint2(0u, 0u); pm10[c] = 1.f; }
       } else {
-        if (FULL || pr < Q) {
+        if (pr < Q) {
           tg10[c] = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
           pm10[c] = p.postMask ? __ldg(p.postMask + pr) : 1.f;
         } else { tg10[c] = make_float4(0.f, 0.f, 0.f, 0.f); pm10[c] = 1.f; }

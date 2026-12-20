@@ -36,6 +36,45 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
   static const int tOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
   static const bool qkvPre = !(getenv("AF3_ATOM_QKVPRE") && !atoi(getenv("AF3_ATOM_QKVPRE")));
   static const bool fullEnv = !(getenv("AF3_ATOM_FULL") && !atoi(getenv("AF3_ATOM_FULL")));
+  static const int twoCtaEnv = getenv("AF3_ATOM_2CTA") ? atoi(getenv("AF3_ATOM_2CTA")) : 1;
+  static const bool haccEnvTop = !(getenv("AF3_ATOM_HACC") && !atoi(getenv("AF3_ATOM_HACC")));
+  static const int smsQ = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
+  const bool qkv2WaveWin = (((size_t)A + 63) / 64 + smsQ - 1) / smsQ * 64 < (((size_t)A + 79) / 80 + smsQ - 1) / smsQ * 80;
+  if (twoCtaEnv && tOn && qkvPre && haccEnvTop && !p.prevY && !p.prevAtt && A >= 64 &&
+      (preNormed || (q1 > 0 && A == 5 * q1)) && (twoCtaEnv >= 2 || qkv2WaveWin)) {
+    static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
+    static const bool s5Env = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
+    constexpr int NA = Qkv2Lay64::NA;
+    constexpr size_t SM = Qkv2Lay64::SMEM;
+    static LF_TLS bool attr2 = false;
+    if (!attr2) {
+      CK(cudaFuncSetAttribute((atomQkv90Ln2K<true,  true,  false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+      CK(cudaFuncSetAttribute((atomQkv90Ln2K<true,  false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+      CK(cudaFuncSetAttribute((atomQkv90Ln2K<false, true,  true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+      CK(cudaFuncSetAttribute((atomQkv90Ln2K<false, true,  true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+      CK(cudaFuncSetAttribute((atomQkv90Ln2K<false, false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+      CK(cudaFuncSetAttribute((atomQkv90Ln2K<false, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+      CK(cudaFuncSetAttribute((atomQkv90Ln2K<false, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+      attr2 = true;
+    }
+    const unsigned grid = (unsigned)((A + NA - 1) / NA);
+    const bool isS5 = s5Env && !preNormed && q1 > 0 && A == 5 * q1;
+    const bool isFull = fullEnv && ((A % NA) == 0) && (q1 >= NA / 16) && (((uintptr_t)p.qg & 15) == 0) && (((uintptr_t)p.kv & 15) == 0);
+    auto run2 = [&](auto k) {
+      if (pdl && !fresh) pdlLaunch(k, dim3(grid), dim3(512), SM, p);
+      else k<<<grid, 512, SM, STREAM>>>(p);
+    };
+    if (preNormed) {
+      if (isFull) run2(atomQkv90Ln2K<true, true, false, false>);
+      else        run2(atomQkv90Ln2K<true, false, false, false>);
+    } else if (isS5) {
+      if (isFull) run2(p.cond16 ? atomQkv90Ln2K<false, true, true, true>  : atomQkv90Ln2K<false, true, true, false>);
+      else        run2(p.cond16 ? atomQkv90Ln2K<false, false, true, true> : atomQkv90Ln2K<false, false, true, false>);
+    } else {
+      run2(atomQkv90Ln2K<false, false, false, false>);
+    }
+    return;
+  }
   if (tOn) {
     static const bool strict = getenv("AF3_AFFNT_STRICT") && atoi(getenv("AF3_AFFNT_STRICT"));
     const int na = (tOn == 80 || tOn == 96) ? tOn : atomsTileN((size_t)A, strict && p.prevAtt != nullptr);
