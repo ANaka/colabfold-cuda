@@ -1,6 +1,7 @@
 // The trunk: embedder, template stack, MSA stack, pairformer, distogram.
 // Transcribed from src/af3/trunk/{embedder,template,msa,pairformer,trunk}-reference.js.
 #pragma once
+#include <optional>
 #include "pairtrack.cuh"
 #include "sharded.cuh"
 #include "constraints.cuh"
@@ -2401,9 +2402,40 @@ __global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int he
     for (int h = 0; h < heads; ++h) pl[(size_t)h * pairs + p] += b;
   }
 }
+// The single track beside the next block's pair updates (merge review R51): after a block's pair logits are taken from its
+// pair, the rest of its track - attention over the single, its transition - reads only the single and those logits, and the next
+// block's pair updates never read the single. So the rest goes to a second stream (its own cuBLAS handle and workspace, its scratch
+// private under "side."), and the next block's track - or the stack's end - waits for it. The same kernels in the same order on
+// each buffer: the outputs byte-for-byte the unforked ones. Only where the logits are whole and small (SHARED_MIN) and the pair
+// not short of room, unsharded, no --stages.
+namespace sidetrack {
+inline LF_TLS bool ON = false;                        // (set by the pairformer stack around its blocks)
+inline LF_TLS cudaStream_t S = nullptr;
+inline LF_TLS cublasHandle_t H2 = nullptr;
+inline LF_TLS cudaEvent_t forkEv = nullptr, joinEv = nullptr;
+inline LF_TLS bool pending = false;
+inline void ensure() {
+  if (S) return;
+  CK(cudaStreamCreateWithFlags(&S, cudaStreamNonBlocking));
+  CB(cublasCreate(&H2)); CB(cublasSetStream(H2, S));
+  void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H2, ws, 64 << 20));   // (H's own size: the same algorithms)
+  CK(cudaEventCreateWithFlags(&forkEv, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&joinEv, cudaEventDisableTiming));
+}
+inline void join() { if (pending) { CK(cudaStreamWaitEvent(STREAM, joinEv, 0)); pending = false; } }
+struct Fork {       // the rest of the current scope on the second stream
+  cudaStream_t st; cublasHandle_t h;
+  Fork() : st(STREAM), h(H) {
+    CK(cudaEventRecord(forkEv, st)); CK(cudaStreamWaitEvent(S, forkEv, 0));
+    STREAM = S; H = H2;
+  }
+  ~Fork() { CK(cudaEventRecord(joinEv, S)); STREAM = st; H = h; pending = true; }
+};
+struct Private { Private() { SCRATCH_NS = "side."; } ~Private() { SCRATCH_NS = nullptr; } };
+}  // namespace sidetrack
 template <class T>
 void singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
                  const std::string& B, const float* extraBias = nullptr, int shardLo = -1) {
+  sidetrack::join();      // (the block before's track: it writes the single and reads the logits this one writes)
   // shardLo >= 0: several GPUs on a sharded pair (sharded.cuh) - `pair` is this rank's slab, rows from shardLo; the
   // query-row blocks are this rank's rows, their outputs all-gathered
   // a bf16 pair (PAIR16) is read here only for the pair logits; everything else is the f32 single
@@ -2492,6 +2524,9 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
     singleTransition();
     return;
   }
+  const bool side = sidetrack::ON && !STAGES && !parallel && pairs * heads * sizeof(float) < SHARED_MIN;
+  std::optional<sidetrack::Private> priv; std::optional<sidetrack::Fork> fork;
+  if (side) { sidetrack::ensure(); priv.emplace(); }
   float* pl = scratch<float>("st.pl", pairs * heads);
   bool fused = false, extraFused = false;
   if constexpr (std::is_same_v<T, half>) {
@@ -2522,6 +2557,7 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
     logitsLayoutK<<<blocks(pairs * heads), 256, 0, STREAM>>>(flat, pl, pairs, heads);
   }
   if (extraBias && !extraFused) addBiasHeadsK<<<blocks((pairs & 3) == 0 ? (pairs >> 2) : pairs), 256, 0, STREAM>>>(pl, extraBias, pairs, heads);
+  if (side) fork.emplace();        // (the pair read: the rest on the second stream)
   // the scores' and probabilities' rows padded to a multiple of 8 in f16, and P V's K with them (P's padded columns
   // and qkvg's padded rows zero): at a token count that is not one, cuBLAS took both GEMMs on its align-1 kernels
   const int ldn = std::is_same_v<T, half> ? (n + 7) / 8 * 8 : n;
@@ -2928,7 +2964,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     onSeam("single", t.single, (size_t)t.n * t.Cs);
     return;
   }
+  sidetrack::ON = !sharded(t) && !tight;
   for (int k = 0; k < blocks_; ++k) pairformerBlock<T>(t, k);
+  sidetrack::ON = false; sidetrack::join();
   PAIR16 = false;
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they

@@ -2045,7 +2045,11 @@ inline void scribbleSlots(const char* family, const std::string& name) {
   SCRIBBLE_LAST = family;
 }
 #endif
+// a prefix on every scratch name, the buffers private (no shared slot): work on a second stream beside the main one's
+// (trunk.cuh's single track, merge review R51)
+inline LF_TLS const char* SCRATCH_NS = nullptr;
 template <class T> T* scratch(const std::string& name, size_t n, bool fatal = true) {
+  if (SCRATCH_NS) return scratchNamed<T>(SCRATCH_NS + name, n, fatal);
   const char* family = sharedFamily(name, n * sizeof(T));
   if (!family) return scratchNamed<T>(name, n, fatal);
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
