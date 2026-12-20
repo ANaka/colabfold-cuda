@@ -952,7 +952,7 @@ __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ Par
   uint8_t* sC = sA + RST * RA_T;
   uint64_t* aFull = reinterpret_cast<uint64_t*>(sB + RB_USED);
   uint64_t* aEmpty = aFull + RST;
-  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   if (tid == 0) {
     pfTmaps(&p.ma, &p.ma4, &p.mb, &p.mb4, &p.mp96, &p.mp80, &p.mpA, &p.mpB, &p.mpC);
 #pragma unroll
