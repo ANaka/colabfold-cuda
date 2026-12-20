@@ -123,7 +123,7 @@ void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, 
 }
 
 void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
-                      bool goE8, bool gg3wg, const ParamsGG* pg, const ParamsGGE* pge, unsigned grid, cudaStream_t stream, bool usePdl) {
+                      bool goE8, bool gg3wg, bool qkvE8, const ParamsGG* pg, const ParamsGGE* pge, unsigned grid, cudaStream_t stream, bool usePdl) {
   auto go = [&](auto kern, bool& attr, size_t sm, const auto& pp) {
     lf_tu::setSmemOnce(kern, attr, sm, "gout90::goutgGin90K");
     lf_tu::launchPdl(kern, dim3(grid), dim3(LayGG::NTHR), sm, stream, usePdl, pp);
@@ -191,6 +191,12 @@ void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bo
   const bool pk = (p.kvPack != nullptr);
   if (k8 && q8) {
     if (goE8 && ggFold && ggHacc) {
+      if (qkvE8) {
+        // Always use K136 mma136e8 for QKV_E8 (REG:197 vs REG:255, eliminates sWb bias dot on both 8d and 8a)
+        if (pk) { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGG, true, true, false, false, true, true, true, 2, true>, a, LayGGE8::SMEM, p); }
+        else    { static LF_TLS bool a=false; go(goutgGin90K<true, true, ParamsGG, true, true, false, false, true, false, true, 2, true>, a, LayGGE8::SMEM, p); }
+        return;
+      }
       if (gg3wg) {
         if (ggK136) {
           if (pk) { static LF_TLS bool a=false; go3(goutgGin90K<true, true, ParamsGG, true, true, false, true, true, true, true, 3>, a, LayGG_<3>::K136_SMEM, p); }

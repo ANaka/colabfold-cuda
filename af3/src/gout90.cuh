@@ -742,6 +742,73 @@ inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
   cache[wKm] = { dst, sc };
   return { dst, sc };
 }
+__global__ void packQkvE8PrK(const half* __restrict__ src, int ldN, int n0,
+                             const float* __restrict__ g, const float* __restrict__ b,
+                             uint8_t* __restrict__ dstW, float* __restrict__ dstInvSc, float* __restrict__ dstBi) {
+  const int n = (int)blockIdx.x, k = (int)threadIdx.x;
+  const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
+  const float a = g[k] * w;
+  float mx = fabsf(a), bi = b[k] * w;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+    bi += __shfl_xor_sync(~0u, bi, o);
+  }
+  __shared__ float sMx[4], sBi[4], sA[128];
+  sA[k] = a;
+  if ((k & 31) == 0) { sMx[k >> 5] = mx; sBi[k >> 5] = bi; }
+  __syncthreads();
+  const float rowMx = fmaxf(fmaxf(sMx[0], sMx[1]), fmaxf(sMx[2], sMx[3]));
+  const float rowBi = sBi[0] + sBi[1] + sBi[2] + sBi[3];
+  const float sc = (rowMx > 0.f) ? (448.f / rowMx) : 1.f;
+  const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
+  const __nv_fp8_e4m3 e(sA[ch] * sc);
+  dstW[(size_t)n * 128u + k] = *reinterpret_cast<const uint8_t*>(&e);
+  if (k == 0) {
+    dstInvSc[n] = (rowMx > 0.f) ? (rowMx * (1.f / (448.f * 32.f))) : (1.f / 32.f);
+    dstBi[n] = rowBi;
+  }
+}
+struct QkvE8PrPack { const uint8_t* w; const float* invSc; const float* bi; };
+inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const float* g, const float* b) {
+  struct Key {
+    const half* w; int ldN, n0, N; const float *g, *b;
+    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b); }
+  };
+  static LF_TLS std::map<Key, QkvE8PrPack> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& kv : cache) {
+        CK(cudaFree(const_cast<uint8_t*>(kv.second.w)));
+        CK(cudaFree(const_cast<float*>(kv.second.invSc)));
+        CK(cudaFree(const_cast<float*>(kv.second.bi)));
+      }
+      cache.clear();
+    });
+    hooked = true;
+  }
+  const Key key{ src, ldN, n0, N, g, b };
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  uint8_t* dW = nullptr; float *dSc = nullptr, *dBi = nullptr;
+  CK(cudaMalloc(&dW, (size_t)N * 128u));
+  CK(cudaMalloc(&dSc, (size_t)N * sizeof(float)));
+  CK(cudaMalloc(&dBi, (size_t)N * sizeof(float)));
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap == cudaStreamCaptureStatusNone) {
+    packQkvE8PrK<<<N, 128, 0, STREAM>>>(src, ldN, n0, g, b, dW, dSc, dBi);
+  } else {
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreate(&side));
+    packQkvE8PrK<<<N, 128, 0, side>>>(src, ldN, n0, g, b, dW, dSc, dBi);
+    CK(cudaStreamSynchronize(side));
+  }
+  QkvE8PrPack res{ dW, dSc, dBi };
+  cache[key] = res;
+  return res;
+}
 #endif
 
 struct LayT3 {
