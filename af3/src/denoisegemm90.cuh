@@ -42,6 +42,9 @@ struct ZeroYP {
   float alphaBlk[4];     // (fp8ZeroYTileK<.., BLK = true>: the output scale of column block n0 / blkN - QKVG's four matrices each packed at its own power of two)
   int blkN;
   int ldOut;             // (BLK: the output's row stride)
+  uint8_t* qk8;          // (QK8: [row][2048] e4m3 Q/K with qBias & logit scale folded in, layout at MixP::qk8)
+  const float* qBias;
+  float qkS;
 };
 
 // (fable, AF3_QKVG8=3) fp8VtTileK: the token attention's V made in the other orientation, e4m3, for an e4m3 P x V in tok90
@@ -4050,7 +4053,7 @@ inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out
 //  being the kernel two back, which the one before waited for before letting dependents start. So nothing waits at the start and
 //  this grid's blocks run beside that kernel's on whatever SMs it leaves free; each block waits for it at its END instead, so
 //  that the kernel after this one, which waits for this grid alone, still finds both finished)
-template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = false>
+template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = false, bool QK8 = false>
 __global__ void __launch_bounds__(128 * NW, 1)
 fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -4205,9 +4208,54 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   }
   wgmma_wait<0>();
 
-  const float alpha = BLK ? p.alphaBlk[n0 / p.blkN] : p.alpha;
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+  if constexpr (QK8) {
+    static_assert(BLK, "fp8ZeroYTileK QK8 requires BLK");
+    if (n0 < 2 * p.blkN) {
+      const bool isQ = n0 < p.blkN;
+      const float alphaQ = p.alphaBlk[n0 / p.blkN] * p.qkS, qs = p.qkS;
+      const int cc0 = n0 - (isQ ? 0 : p.blkN) + tig * 8;
+      auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+      auto storeGrp = [&](const float* a, int gg, int colOff) {
+        const int cc = cc0 + colOff + gg * 32;
+        const int q6 = cc >> 3, head = q6 / 6, d = (q6 - head * 6) * 8, b = gg * 16;
+        const int ofs = head * 64 + d;
+        float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = b0;
+        if (isQ && p.qBias) {
+          const float2* qb = reinterpret_cast<const float2*>(p.qBias + cc);
+          const float2 v0 = __ldg(qb), v1 = __ldg(qb + 1), v2 = __ldg(qb + 2), v3 = __ldg(qb + 3);
+          b0 = make_float4(__fmul_rn(v0.x, qs), __fmul_rn(v0.y, qs), __fmul_rn(v1.x, qs), __fmul_rn(v1.y, qs));
+          b1 = make_float4(__fmul_rn(v2.x, qs), __fmul_rn(v2.y, qs), __fmul_rn(v3.x, qs), __fmul_rn(v3.y, qs));
+        }
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const int row = side ? r1 : r0, o = side ? 2 : 0;
+          if (row < p.M) {
+            const uint32_t w0 = e2(__fmaf_rn(a[b+o+0], alphaQ, b0.x),  __fmaf_rn(a[b+o+1], alphaQ, b0.y))
+                              | (e2(__fmaf_rn(a[b+o+4], alphaQ, b0.z),  __fmaf_rn(a[b+o+5], alphaQ, b0.w)) << 16);
+            const uint32_t w1 = e2(__fmaf_rn(a[b+o+8], alphaQ, b1.x),  __fmaf_rn(a[b+o+9], alphaQ, b1.y))
+                              | (e2(__fmaf_rn(a[b+o+12], alphaQ, b1.z), __fmaf_rn(a[b+o+13], alphaQ, b1.w)) << 16);
+            uint8_t* base = p.qk8 + (size_t)row * 2048 + (isQ ? 0 : 1024);
+            *reinterpret_cast<uint2*>(base + ofs) = make_uint2(w0, w1);
+          }
+        }
+      };
+      if constexpr (BN == 256) {
+#pragma unroll
+        for (int gg = 0; gg < 4; ++gg) storeGrp(acc, gg, 0);
+#pragma unroll
+        for (int gg = 0; gg < 4; ++gg) storeGrp(acc1, gg, 128);
+      } else {
+        constexpr int NG = BN / 32;
+#pragma unroll
+        for (int gg = 0; gg < NG; ++gg) storeGrp(acc, gg, 0);
+      }
+      if constexpr (LATE) { PDL_WAIT(); }
+      return;
+    }
+  }
+  const float alpha = BLK ? p.alphaBlk[n0 / p.blkN] : p.alpha;
 #pragma unroll
   for (int side = 0; side < 2; ++side) {
     const int row = side ? r1 : r0, o = side ? 2 : 0;
@@ -4278,6 +4326,26 @@ inline void launchFp8ZeroYTileBlk(const uint8_t* x8, const uint8_t* w8Perm32, ha
   for (int q = 0; q < N / blkN && q < 4; ++q) p.alphaBlk[q] = alphaBlk[q];
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
   pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX, true>, gr, dim3(128 * NW), smem, p);
+}
+
+// Decoupled QK8 variant of fp8ZeroYTileK<BLK=true> for 1-wave L=400 QKVG: writes [Q | K] tiles as e4m3 [row][2048]
+// (zero-padded 48->64 per head, qBias + logit scale folded in) while keeping [V | G] f16 in out.
+template <int NW, int BN, int ST, int KFIX = 0>
+inline void launchFp8ZeroYTileBlkQk8(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, int N, int K,
+                                     const float* alphaBlk, int blkN, uint8_t* qk8, const float* qBias, float qkS, int ldOut = 0) {
+  constexpr int BM = 64 * NW, BK = 128;
+  constexpr int smem = ST * (BM + BN) * BK + 128;
+  static_assert(smem <= 232448, "fp8ZeroYTileK smem");
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  ZeroYP p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 2 ? 128 : 96);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
+  p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alphaBlk[0]; p.blkN = blkN; p.ldOut = ldOut > 0 ? ldOut : N;
+  p.qk8 = qk8; p.qBias = qBias; p.qkS = qkS;
+  for (int q = 0; q < N / blkN && q < 4; ++q) p.alphaBlk[q] = alphaBlk[q];
+  const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
+  pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true>, gr, dim3(128 * NW), smem, p);
 }
 
 template <int NW, int BN, int ST, int KFIX = 0>

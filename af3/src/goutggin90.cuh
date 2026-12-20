@@ -782,7 +782,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       const bool qh = blk == 0 && p.qhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
       auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * p.qhs, f.y * p.qhs); } return w; };
       const bool b32k = !K8 && (blk == 1 || blk == 2) && p.blk32kOn && !(EDGE && isEdge);
-      const bool v8Direct = (blk == 2 && p.v8t && !(EDGE && isEdge) && p.v8only);
+      const bool v8Direct = !EDGE && (blk == 2 && p.v8t && p.v8only);
       const bool skipOld16 = (b32k && p.blk32kOnly) || v8Direct;
       if (!skipOld16) {
         uint32_t e0[16], e1[16];
@@ -881,7 +881,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
-      } else if (blk == 2 && p.v8t && !(EDGE && isEdge)) {
+      } else if (!EDGE && blk == 2 && p.v8t) {
         uint32_t vr[32];
         const uint32_t ysA = su(Ys);
 #pragma unroll

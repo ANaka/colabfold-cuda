@@ -3118,9 +3118,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             static const bool m4Wave = !(getenv("AF3_QKVG8_M4W") && !atoi(getenv("AF3_QKVG8_M4W")));
             const bool qk8Vt = qkvg8 && (qkvg8Mode == 4 || qkvg8Mode == 6) && vtTaken && (((uintptr_t)at(qkvg, 4 * Wd)) & 15) == 0 && dgemm90::perm32On()
                                && !(m4Wave && q8m192 * 12 <= q8sms && q8m192 * 16 > q8sms);
+            constexpr float QK8_S = 0.45632783f;       // sqrt(log2(e) / sqrt(48)) = 0.4563278345: in Q and in K
+            auto allocQk8 = [&]() -> uint8_t* {
+              const size_t qkBytes = prows * 2048;
+              uint8_t* buf = scratch<uint8_t>("dt.qk8", qkBytes);
+              static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, size_t, int>> qkShape;
+              auto& was = qkShape[buf];
+              const auto now = std::make_tuple(SCRATCH_RELEASES + 1, qkBytes, n);
+              // (cleared at first use and at every scratch generation, size, or n change. Not zeroOnce: its pointer cache spans
+              //  buffer names, so an address another buffer once held would pass as already clean - ChatGPT's review)
+              if (was != now) { CK(cudaMemsetAsync(buf, 0, qkBytes, STREAM)); was = now; }
+              return buf;
+            };
             if (vg8 || qk8Vt) {
               uint8_t* qk8 = nullptr;
-              constexpr float QK8_S = 0.45632783f;       // sqrt(log2(e) / sqrt(48)) = 0.4563278345: in Q and in K
               const half* wkm16 = dgemm90::kMajorPerm32(wqh, C, 4 * Wd);
               half* o16 = at(qkvg, 4 * Wd);
               // (=3 only where exact tok90 e4m3-V consumer runs; else =1. =5: as =3 with the [q | k] tiles e4m3 where V^T is taken)
@@ -3174,16 +3185,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 {
                   // (=6: [q | k] e4m3 into qk8; the 16 bytes after each head's 48 are zero from the buffer's first use on;
                   //  n >= 577 excludes tok90R3_pv8tK at 400 even when AF3_QKVG8_M4W=0)
-                  if (qkvg8Mode == 6 && heads == 16 && D == 48 && n >= 577) {
-                    const size_t qkBytes = prows * 2048;
-                    qk8 = scratch<uint8_t>("dt.qk8", qkBytes);
-                    static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, size_t>> qkShape;
-                    auto& was = qkShape[qk8];
-                    const auto now = std::make_tuple(SCRATCH_RELEASES + 1, qkBytes);
-                    // (cleared at first use and at every scratch generation or size change. Not zeroOnce: its pointer cache spans
-                    //  buffer names, so an address another buffer once held would pass as already clean - ChatGPT's review)
-                    if (was != now) { CK(cudaMemsetAsync(qk8, 0, qkBytes, STREAM)); was = now; }
-                  }
+                  if (qkvg8Mode == 6 && heads == 16 && D == 48 && n >= 577) qk8 = allocQk8();
                   mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 0, x8, (int)rows, w8.w, 4 * Wd, 0, w8.a, Wd, o16, (int)grows,
                                                               4 * Wd, C, liveRows, wv, vt, n, NS, heads, vtAlpha, 2 * Wd / 192, 3 * Wd / 192,
                                                               qk8, W(B + ".qBias"), QK8_S);
@@ -3247,6 +3249,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                   vtBlk = nullptr; vtBlkScale = 0.f;
                 }
               }
+            } else if (qkvg8Mode == 6 && useO8 && tokV256 && heads == 16 && D == 48 && q8Tile == 0 && tk90::qk8R3Takes(n, NS, heads)) {
+              uint8_t* qk8 = allocQk8();
+              half* o16 = at(qkvg, 4 * Wd);
+              dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
+              static const int qkExpandEnv = getenv("AF3_QK8_EXPAND") ? atoi(getenv("AF3_QK8_EXPAND")) : 0;
+              if (qkExpandEnv > 0)
+                pdlLaunch(qk8ExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)qk8, o16, 4 * Wd, heads, (const float*)W(B + ".qBias"), 1.f / QK8_S, (int)(qkExpandEnv > 1));
+              else { qkBlk = qk8; qkMustRun = true; }
             } else
             if (q8Tile == 3)      dgemm90::launchFp8ZeroYTileBlk<2, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
             else if (q8Tile == 1) dgemm90::launchFp8ZeroYTileBlk<2, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
