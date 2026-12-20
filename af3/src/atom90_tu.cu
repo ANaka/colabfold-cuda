@@ -251,4 +251,86 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
   }
 }
 
+void tu_launchQkvLnE8(const e8::QkvLnE8Params& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
+  static const bool s5Env = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
+  static const bool fullEnv = !(getenv("AF3_ATOM_FULL") && !atoi(getenv("AF3_ATOM_FULL")));
+  constexpr int NA = e8::QkvE8Lay64::NA;
+  constexpr size_t SM = e8::QkvE8Lay64::SMEM;
+  static LF_TLS bool attr = false;
+  if (!attr) {
+    CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<true,  true,  false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+    CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<true,  false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+    CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<false, true,  true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+    CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<false, true,  true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+    CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<false, false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+    CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<false, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+    CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<false, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
+    attr = true;
+  }
+  const unsigned grid = (unsigned)((A + NA - 1) / NA);
+  const bool isS5 = s5Env && !preNormed && q1 > 0 && A == 5 * q1;
+  const bool isFull = fullEnv && ((A % NA) == 0) && (q1 >= NA / 16) && (((uintptr_t)p.qg & 15) == 0) && (((uintptr_t)p.kv & 15) == 0);
+  auto run = [&](auto k) {
+    if (pdl && !fresh) pdlLaunch(k, dim3(grid), dim3(512), SM, p);
+    else k<<<grid, 512, SM, STREAM>>>(p);
+  };
+  if (preNormed) {
+    if (isFull) run(e8::atomQkv90LnE8K<true, true, false, false>);
+    else        run(e8::atomQkv90LnE8K<true, false, false, false>);
+  } else if (isS5) {
+    if (isFull) run(p.cond16 ? e8::atomQkv90LnE8K<false, true, true, true>  : e8::atomQkv90LnE8K<false, true, true, false>);
+    else        run(p.cond16 ? e8::atomQkv90LnE8K<false, false, true, true> : e8::atomQkv90LnE8K<false, false, true, false>);
+  } else {
+    run(e8::atomQkv90LnE8K<false, false, false, false>);
+  }
+}
+
+void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
+  static const bool s5Env = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
+  static const bool fullEnv = !(getenv("AF3_ATOM_FULL") && !atoi(getenv("AF3_ATOM_FULL")));
+  constexpr int NA = 64;
+  constexpr size_t SM0_0 = e8::FfnE8Lay64<false, false>::SMEM, SM0_1 = e8::FfnE8Lay64<false, true>::SMEM;
+  constexpr size_t SM1_0 = e8::FfnE8Lay64<true,  false>::SMEM, SM1_1 = e8::FfnE8Lay64<true,  true>::SMEM;
+  static LF_TLS bool attr = false;
+  if (!attr) {
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  true,  true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_1));
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  true,  true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_1));
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<false, true,  true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<false, true,  true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<false, false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<false, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<false, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
+    attr = true;
+  }
+  const unsigned grid = (unsigned)((A + NA - 1) / NA);
+  const bool isS5 = s5Env && q1 > 0 && A == 5 * q1;
+  const bool isFull = fullEnv && ((A % NA) == 0) && (q1 >= NA / 8);
+  auto run = [&](auto k, size_t sm) {
+    if (pdl && !fresh) pdlLaunch(k, dim3(grid), dim3(384), sm, p);
+    else k<<<grid, 384, sm, STREAM>>>(p);
+  };
+  if (hasTr2) {
+    if (isS5) {
+      if (isFull) { if (p.cond16) run(e8::atomFfn90LnE8K<true, true, true, true>, SM1_1);  else run(e8::atomFfn90LnE8K<true, true, true, false>, SM1_0); }
+      else        { if (p.cond16) run(e8::atomFfn90LnE8K<true, false, true, true>, SM1_1); else run(e8::atomFfn90LnE8K<true, false, true, false>, SM1_0); }
+    } else {
+      run(e8::atomFfn90LnE8K<true, false, false, false>, SM1_0);
+    }
+  } else {
+    if (isS5) {
+      if (isFull) { if (p.cond16) run(e8::atomFfn90LnE8K<false, true, true, true>, SM0_1);  else run(e8::atomFfn90LnE8K<false, true, true, false>, SM0_0); }
+      else        { if (p.cond16) run(e8::atomFfn90LnE8K<false, false, true, true>, SM0_1); else run(e8::atomFfn90LnE8K<false, false, true, false>, SM0_0); }
+    } else {
+      run(e8::atomFfn90LnE8K<false, false, false, false>, SM0_0);
+    }
+  }
+}
+
 }  // namespace affn90

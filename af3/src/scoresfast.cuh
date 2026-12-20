@@ -8,7 +8,7 @@
 #include <vector>
 
 #if defined(__x86_64__)
-#include <emmintrin.h>
+#include <immintrin.h>
 #elif defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -94,7 +94,7 @@ AF3_HOST_O3 inline bool hasClashFast(const std::vector<ScoreAtom>& atoms, const 
 }
 
 struct DotsTable {
-  alignas(32) float x[408], y[408], z[408];
+  alignas(64) float x[416], y[416], z[416];
   float wSum[402];
   DotsTable() {
     const int N = 200, P = 2 * N + 1;
@@ -108,7 +108,7 @@ struct DotsTable {
       y[idx] = std::cos(lon) * std::cos(lat);
       z[idx] = std::sin(lat);
     }
-    for (int idx = 401; idx < 408; ++idx) x[idx] = y[idx] = z[idx] = 0.f;
+    for (int idx = 401; idx < 416; ++idx) x[idx] = y[idx] = z[idx] = 0.f;
     const float weight = (4 * kPI) / 401;
     wSum[0] = 0.f;
     for (int k = 1; k <= 401; ++k) wSum[k] = wSum[k - 1] + weight;
@@ -118,9 +118,75 @@ struct DotsTable {
 struct DsspAtom { float x, y, z, r; int res; };
 struct DsspCand { float x, y, z, r2, d; };
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx512f"), optimize("O3"), noinline))
+inline int dsspFreeAvx512(const DotsTable& D, const DsspCand* cands, int nc, float radius) {
+  int freeCnt = 0;
+  const __m512 vrad = _mm512_set1_ps(radius);
+  for (int k = 0; k < 400; k += 16) {
+    const __m512 px = _mm512_mul_ps(_mm512_load_ps(D.x + k), vrad);
+    const __m512 py = _mm512_mul_ps(_mm512_load_ps(D.y + k), vrad);
+    const __m512 pz = _mm512_mul_ps(_mm512_load_ps(D.z + k), vrad);
+    __mmask16 alive = 0xFFFFu;
+    for (int c = 0; c < nc; ++c) {
+      const __m512 ex = _mm512_sub_ps(px, _mm512_set1_ps(cands[c].x));
+      const __m512 ey = _mm512_sub_ps(py, _mm512_set1_ps(cands[c].y));
+      const __m512 ez = _mm512_sub_ps(pz, _mm512_set1_ps(cands[c].z));
+      const __m512 d2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(ex, ex), _mm512_mul_ps(ey, ey)), _mm512_mul_ps(ez, ez));
+      alive = _mm512_mask_cmp_ps_mask(alive, _mm512_set1_ps(cands[c].r2), d2, _CMP_LT_OQ);
+      if (!alive) break;
+    }
+    freeCnt += __builtin_popcount((unsigned)alive);
+  }
+  const float px = D.x[400] * radius, py = D.y[400] * radius, pz = D.z[400] * radius;
+  int ok = 1;
+  for (int c = 0; c < nc; ++c) {
+    const float ex = px - cands[c].x, ey = py - cands[c].y, ez = pz - cands[c].z;
+    if (!(cands[c].r2 < ex * ex + ey * ey + ez * ez)) { ok = 0; break; }
+  }
+  return freeCnt + ok;
+}
+
+__attribute__((target("avx2"), optimize("O3"), noinline))
+inline int dsspFreeAvx2(const DotsTable& D, const DsspCand* cands, int nc, float radius) {
+  int freeCnt = 0;
+  const __m256 vrad = _mm256_set1_ps(radius);
+  for (int k = 0; k < 400; k += 8) {
+    const __m256 px = _mm256_mul_ps(_mm256_load_ps(D.x + k), vrad);
+    const __m256 py = _mm256_mul_ps(_mm256_load_ps(D.y + k), vrad);
+    const __m256 pz = _mm256_mul_ps(_mm256_load_ps(D.z + k), vrad);
+    int alive = 0xff;
+    for (int c = 0; c < nc; ++c) {
+      const __m256 ex = _mm256_sub_ps(px, _mm256_set1_ps(cands[c].x));
+      const __m256 ey = _mm256_sub_ps(py, _mm256_set1_ps(cands[c].y));
+      const __m256 ez = _mm256_sub_ps(pz, _mm256_set1_ps(cands[c].z));
+      const __m256 d2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(ex, ex), _mm256_mul_ps(ey, ey)), _mm256_mul_ps(ez, ez));
+      alive &= _mm256_movemask_ps(_mm256_cmp_ps(_mm256_set1_ps(cands[c].r2), d2, _CMP_LT_OQ));
+      if (!alive) break;
+    }
+    freeCnt += __builtin_popcount(alive);
+  }
+  const float px = D.x[400] * radius, py = D.y[400] * radius, pz = D.z[400] * radius;
+  int ok = 1;
+  for (int c = 0; c < nc; ++c) {
+    const float ex = px - cands[c].x, ey = py - cands[c].y, ez = pz - cands[c].z;
+    if (!(cands[c].r2 < ex * ex + ey * ey + ez * ez)) { ok = 0; break; }
+  }
+  return freeCnt + ok;
+}
+#endif
+
 AF3_HOST_O3 inline void dsspRange(const DsspAtom* pts, const uint64_t* cellKey, const int* head, const int* next,
                                   uint32_t hMask, float cellW, int lo, int hi, float* surface) {
   static const DotsTable D;
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+  static const int simdMode = [] {
+    if (getenv("AF3_SCORE_SIMD") && !atoi(getenv("AF3_SCORE_SIMD"))) return 0;
+    if (__builtin_cpu_supports("avx512f")) return 2;
+    if (__builtin_cpu_supports("avx2")) return 1;
+    return 0;
+  }();
+#endif
   const float kWater = 1.4f;
   auto cell = [&](float v) { return (long)std::floor(v / cellW); };
   std::vector<DsspCand> cands;
@@ -154,6 +220,14 @@ AF3_HOST_O3 inline void dsspRange(const DsspAtom* pts, const uint64_t* cellKey, 
       freeCnt = 401;
     } else {
 #if defined(__x86_64__)
+#if defined(__GNUC__) && !defined(__clang__)
+      if (simdMode == 2) {
+        freeCnt = dsspFreeAvx512(D, cands.data(), nc, radius);
+      } else if (simdMode == 1) {
+        freeCnt = dsspFreeAvx2(D, cands.data(), nc, radius);
+      } else
+#endif
+      {
       const __m128 vrad = _mm_set1_ps(radius);
       for (int k = 0; k < 400; k += 4) {
         const __m128 px = _mm_mul_ps(_mm_load_ps(D.x + k), vrad);
@@ -178,6 +252,7 @@ AF3_HOST_O3 inline void dsspRange(const DsspAtom* pts, const uint64_t* cellKey, 
           if (!(cands[c].r2 < ex * ex + ey * ey + ez * ez)) { ok = 0; break; }
         }
         freeCnt += ok;
+      }
       }
 #elif defined(__aarch64__)
       const float32x4_t vrad = vdupq_n_f32(radius);
@@ -294,7 +369,8 @@ inline StructureScores structureScoresFast(const std::vector<float>& x, const Fo
   static const bool fastOn = !(getenv("AF3_FAST_SCORE") && !atoi(getenv("AF3_FAST_SCORE")));
   if (!fastOn) return structureScores(x);
   const int hw = std::max(1, (int)std::thread::hardware_concurrency());
-  const int nt = std::max(1, std::min(parallelSamples > 1 ? 3 : hw, hw / std::max(1, parallelSamples)));
+  static const int perSmpCap = getenv("AF3_SCORE_THREADS") ? atoi(getenv("AF3_SCORE_THREADS")) : 6;
+  const int nt = std::max(1, std::min(parallelSamples > 1 ? perSmpCap : hw, hw / std::max(1, parallelSamples)));
   return { protenixScores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data()) : hasClashFast(fa.atoms, fa.chains, x.data()),
            fractionDisorderedFast(fa.atoms, fa.chains, x.data(), nt) };
 }

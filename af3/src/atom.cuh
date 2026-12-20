@@ -1534,6 +1534,9 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   static const bool upOn = !(getenv("AF3_AFFN90_UP") && !atoi(getenv("AF3_AFFN90_UP")));
   const bool canFuseFfn = std::is_same_v<T, half> && (!up || upOn) && (!st.noResidual || !up) && !part && Wd == 128 && affn90::useLn(C, I, R);
   bool fusedQkv = false;
+  static const int atomE8Mode = getenv("AF3_ATOM_E8") ? atoi(getenv("AF3_ATOM_E8")) : 2;
+  static const size_t atomE8MinA = getenv("AF3_ATOM_E8_MINA") ? (size_t)atol(getenv("AF3_ATOM_E8_MINA")) : (size_t)(175 * tri90::smCount());
+  const bool useAtomE8 = fp8TriHopper() && R >= atomE8MinA && ((atomE8Mode >= 2) || (atomE8Mode == 1 && lfmath::allowApprox()));
   if constexpr (std::is_same_v<T, half>) {
     if ((!st.noResidual || canFuseFfn) && !bc.chained && !part && affn90::useQkvLn(C, Wd, R)) {
       const bool qC16 = cond16 && !preNormed && bc.qScale16 != nullptr;
@@ -1542,7 +1545,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
                        (int)R, (int)q1, ADA_RAW ? 0.1f : 1e-5f, preNormed, prevAtt, prevAttGate,
                        qC16 ? bc.qScale16 : nullptr, qC16 ? bc.qShift16 : nullptr,
                        qC16 ? bc.kScale16 : nullptr, qC16 ? bc.kShift16 : nullptr,
-                       (qC16 && actIn16) ? actBf16All : nullptr, qC16, qC16 && actIn16);
+                       (qC16 && actIn16) ? actBf16All : nullptr, qC16, qC16 && actIn16, useAtomE8);
       fusedQkv = true;
     }
   }
@@ -1680,7 +1683,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
                     hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
                     tg, doFold ? foldMask : postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, st.noResidual, attOut, doFold, a16,
                     fC16 ? bc.zg16 : nullptr, fC16 ? bc.ffwScale16 : nullptr, fC16 ? bc.ffwShift16 : nullptr,
-                    fC16 ? bc.tg16 : nullptr, fC16 ? actBf16All : nullptr, fC16, fC16 && actIn16, fC16 && actOut16);
+                    fC16 ? bc.tg16 : nullptr, fC16 ? actBf16All : nullptr, fC16, fC16 && actIn16, fC16 && actOut16, useAtomE8);
       if (doFold) *didFold = true;
       if (a16 && didAct16Out) *didAct16Out = true;
       fusedFfn = true;
