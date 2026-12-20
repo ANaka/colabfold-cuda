@@ -239,8 +239,14 @@ void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bo
     if (goE8) { fprintf(stderr, "tu_launchGoutGin: goE8 requires ggFold && ggHacc\n"); exit(1); }
     if (ggFold && ggHacc) {
       if (ggK136) {
-        if (pk) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, true, true, true>, a, LayGG::K136_SMEM, p); }
-        else    { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, true, true, false>, a, LayGG::K136_SMEM, p); }
+        static const bool kvRnd = !(getenv("AF3_KV16_RND") && !atoi(getenv("AF3_KV16_RND")));
+        if (kvRnd) {
+          if (pk) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, true, true, true, false, 2, false, true>, a, LayGG::K136_SMEM, p); }
+          else    { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, true, true, false, false, 2, false, true>, a, LayGG::K136_SMEM, p); }
+        } else {
+          if (pk) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, true, true, true>, a, LayGG::K136_SMEM, p); }
+          else    { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, true, true, false>, a, LayGG::K136_SMEM, p); }
+        }
       } else {
         if (pk) { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, true, false, true>, a, LayGG::SMEM, p); }
         else    { static LF_TLS bool a=false; go(goutgGin90K<false, false, ParamsGG, true, true, false, true, false, false>, a, LayGG::SMEM, p); }

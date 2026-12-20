@@ -152,10 +152,17 @@ void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const
   } else {
     if (goE8) { fprintf(stderr, "toutGin90K: goE8 packed for 16b\n"); std::exit(1); }
     if (k136 && lm == 3) {
+      static const bool kvRnd = !(getenv("AF3_KV16_RND") && !atoi(getenv("AF3_KV16_RND")));
       if (tgHacc) {
-        if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 2, true>, a, "tout90::toutGin90K16<3,K136,P2,H>"); }
-        else if (pm == 1) { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 1, true>, a, "tout90::toutGin90K16<3,K136,P1,H>"); }
-        else              { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 0, true>, a, "tout90::toutGin90K16<3,K136,H>"); }
+        if (kvRnd) {
+          if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 2, true, false, false, true>, a, "tout90::toutGin90K16<3,K136,P2,H,R>"); }
+          else if (pm == 1) { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 1, true, false, false, true>, a, "tout90::toutGin90K16<3,K136,P1,H,R>"); }
+          else              { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 0, true, false, false, true>, a, "tout90::toutGin90K16<3,K136,H,R>"); }
+        } else {
+          if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 2, true>, a, "tout90::toutGin90K16<3,K136,P2,H>"); }
+          else if (pm == 1) { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 1, true>, a, "tout90::toutGin90K16<3,K136,P1,H>"); }
+          else              { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 0, true>, a, "tout90::toutGin90K16<3,K136,H>"); }
+        }
       } else {
         if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 2>, a, "tout90::toutGin90K16<3,K136,P2>"); }
         else if (pm == 1) { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 1>, a, "tout90::toutGin90K16<3,K136,P1>"); }

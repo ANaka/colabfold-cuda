@@ -34,11 +34,13 @@ __device__ __forceinline__ half roundF16Drop(half h, int dropBits) {
 }
 inline int f16WeightDropBits(int catBit) {
 #if defined(LF_AF3_MAIN_TU)
-  static const int wbits = getenv("AF3_F16_WBITS") ? atoi(getenv("AF3_F16_WBITS")) : 6;
-  static const int wmask = getenv("AF3_F16_WMASK") ? atoi(getenv("AF3_F16_WMASK")) : 7;
-  if (wbits <= 0 || wbits >= 10 || !(wmask & (1 << catBit))) return 0;
+  static const int wbits  = getenv("AF3_F16_WBITS") ? atoi(getenv("AF3_F16_WBITS")) : 6;
+  static const int wbitsD = getenv("AF3_F16_WBITS_DIFF") ? atoi(getenv("AF3_F16_WBITS_DIFF")) : 5;
+  static const int wmask  = getenv("AF3_F16_WMASK") ? atoi(getenv("AF3_F16_WMASK")) : 15;
+  const int wb = (catBit == 1 || catBit == 3) ? wbitsD : wbits;
+  if (wb <= 0 || wb >= 10 || !(wmask & (1 << catBit))) return 0;
   if (!lfmath::allowApprox() || fp8TriHopper() || fp8Tensor() || fl90::PV_HACC_HOLD || fl90::PV_HACC_OFF) return 0;
-  return 10 - wbits;
+  return 10 - wb;
 #else
   (void)catBit;
   return 0;
@@ -64,7 +66,7 @@ inline const half* kMajor(const half* w, int K, int N) {
     FORGET_HOOKS.push_back([] { for (half* p : slabs) CK(cudaFreeAsync(p, STREAM)); slabs.clear(); slabUsed = slabSize = 0; made.clear(); });
     hooked = true;
   }
-  const int drop = f16WeightDropBits(0);
+  const int drop = f16WeightDropBits((K == 768 || N == 768) ? 3 : 0);
   const auto key = std::make_tuple(w, Perm32, drop);
   auto it = made.find(key);
   if (it != made.end()) return it->second;

@@ -826,7 +826,19 @@ __device__ __forceinline__ void chainRS136e8_tt(float (&acc)[68], const uint32_t
 }
 #endif
 
-template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool HACC = false, bool GO_E8 = false, bool QKV_E8 = false>
+// Branchless NaN/overflow-safe half2 RNE mantissa rounding (drop DROP fraction bits, safe for DROP <= 6)
+template <int DROP>
+__device__ __forceinline__ uint32_t roundH2Rne(uint32_t u) {
+  if constexpr (DROP <= 0) return u;
+  constexpr uint32_t kHalf = ((1u << (DROP - 1)) - 1u) * 0x00010001u;
+  constexpr uint32_t kMask = (~((1u << DROP) - 1u) & 0xffffu) * 0x00010001u;
+  const __half2 h = *reinterpret_cast<const __half2*>(&u);
+  const __half2 lim = __float2half2_rn(64512.f);
+  const uint32_t r = (u + kHalf + ((u >> DROP) & 0x00010001u)) & kMask;
+  return __hblt2(__habs2(h), lim) ? r : u;
+}
+
+template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool HACC = false, bool GO_E8 = false, bool QKV_E8 = false, bool KV_RND = false>
 __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
   static_assert(!GO_E8 || (LM >= 2 && (HACC || QKV_E8)), "toutGin90K GO_E8 requires LM>=2 and HACC or QKV_E8");
@@ -1712,6 +1724,15 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
             r1 = packH(vs * acc[4 * nb0 + 2], vs * acc[4 * nb0 + 3]);
             r2 = packH(vs * acc[4 * nb1], vs * acc[4 * nb1 + 1]);
             r3 = packH(vs * acc[4 * nb1 + 2], vs * acc[4 * nb1 + 3]);
+          }
+          if constexpr (KV_RND && !K8 && !QKV_E8) {
+            if (blk == 1) {
+              r0 = roundH2Rne<2>(r0); r1 = roundH2Rne<2>(r1);
+              r2 = roundH2Rne<2>(r2); r3 = roundH2Rne<2>(r3);
+            } else if (blk == 2) {
+              r0 = roundH2Rne<5>(r0); r1 = roundH2Rne<5>(r1);
+              r2 = roundH2Rne<5>(r2); r3 = roundH2Rne<5>(r3);
+            }
           }
           asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
                        :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");

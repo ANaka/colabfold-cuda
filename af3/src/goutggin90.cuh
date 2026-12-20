@@ -212,7 +212,18 @@ TR90_DEVI void chainRS136e8(float (&acc)[68], const uint32_t (&af)[4][4], uint64
 }
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false, bool PACKED = false, bool GO_E8 = false, int RW = 2, bool QKV_E8 = false>
+template <int DROP>
+__device__ __forceinline__ uint32_t ggRoundH2Rne(uint32_t u) {
+  if constexpr (DROP <= 0) return u;
+  constexpr uint32_t kHalf = ((1u << (DROP - 1)) - 1u) * 0x00010001u;
+  constexpr uint32_t kMask = (~((1u << DROP) - 1u) & 0xffffu) * 0x00010001u;
+  const __half2 h = *reinterpret_cast<const __half2*>(&u);
+  const __half2 lim = __float2half2_rn(64512.f);
+  const uint32_t r = (u + kHalf + ((u >> DROP) & 0x00010001u)) & kMask;
+  return __hblt2(__habs2(h), lim) ? r : u;
+}
+
+template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false, bool PACKED = false, bool GO_E8 = false, int RW = 2, bool QKV_E8 = false, bool KV_RND = false>
 __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   static_assert(!K136 || FOLD, "goutgGin90K K136 requires FOLD");
@@ -1204,6 +1215,15 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             const int nb0 = 2 * u, nb1 = nb0 + 1;
             h0 = packH(vs * acc[4 * nb0], vs * acc[4 * nb0 + 1]); h1 = packH(vs * acc[4 * nb0 + 2], vs * acc[4 * nb0 + 3]);
             h2 = packH(vs * acc[4 * nb1], vs * acc[4 * nb1 + 1]); h3 = packH(vs * acc[4 * nb1 + 2], vs * acc[4 * nb1 + 3]);
+          }
+          if constexpr (KV_RND && !K8 && !QKV_E8) {
+            if (blk == 1) {
+              h0 = ggRoundH2Rne<2>(h0); h1 = ggRoundH2Rne<2>(h1);
+              h2 = ggRoundH2Rne<2>(h2); h3 = ggRoundH2Rne<2>(h3);
+            } else if (blk == 2) {
+              h0 = ggRoundH2Rne<5>(h0); h1 = ggRoundH2Rne<5>(h1);
+              h2 = ggRoundH2Rne<5>(h2); h3 = ggRoundH2Rne<5>(h3);
+            }
           }
           const uint32_t row = 16 * wiw + (lane & 15);
           const uint32_t ptr = pack16
