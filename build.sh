@@ -47,6 +47,13 @@ cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | hea
 arch="sm_$cc"; [ "$cc" = 100 ] && arch=sm_100a   # (a B200: the arch-specific target, which carries the tcgen05 kernels)
 [ "$cc" = 90 ] && arch=sm_90a     # (an H100/H200: the arch-specific target, which carries the wgmma kernels - ef2/src/triin90.cuh)
 archflags="-arch=$arch"
+# (an arch-specific target alone: -arch=sm_90a / sm_100a also runs the device front end a second time for plain compute_90 /
+# compute_100 PTX - a newer card's JIT fallback, with every wgmma / tcgen05 kernel compiled out, which a build for this card
+# never runs. On the Hopper merge of WARP that second pass was 720 s of the build's hour; nvcc --time, CUDA 12.8)
+case "$arch" in *a) archflags="-gencode arch=compute_${arch#sm_},code=$arch" ;; esac
+# ptxas on its own threads (nvcc's --split-compile is the NVVM optimiser's alone): the same SASS, kernel for kernel - 332 MB
+# of sm_90a PTX in 2,847 kernels took 560 s on one thread and 112 s on 30 (CUDA 12.8). From CUDA 12.4, where ptxas has it
+ptxsplit=(); nvcc --version | grep -qE "release (12\.([4-9]|[1-9][0-9])|1[3-9])" && ptxsplit=(-Xptxas --split-compile=0)
 if [ -n "$archs" ]; then           # every listed card's SASS, and the newest's PTX for a card newer still
   # (90 as sm_90a: the wgmma kernels, and 100 as sm_100a: the B200's tcgen05 kernels, as a build on the card itself
   # takes them - a plain sm_100 compiled every __CUDA_ARCH_FEAT_SM100_ALL body out, and flash_tc5's probe sent a B200 to
@@ -195,10 +202,10 @@ for port in "${ports[@]}"; do
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own: the CUDA backend in
   # omm/relax, the shared code in cpp/relax, both on its include path)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
-  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
       -o "$out.o" >> "$log" 2>&1 \
     && for x in ${others[@]+"${others[@]}"}; do inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax"); \
-         $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \
+         $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \
          ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
     && until [ ${#link[@]} = 0 ] || [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ]; do
          [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
