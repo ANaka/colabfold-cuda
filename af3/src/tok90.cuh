@@ -1495,15 +1495,14 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
           asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
           const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
           acc.scaleH(__low2half2(sch), __high2half2(sch));
-          if constexpr (!ONES) { const float2 scf = __half22float2(sch); l0 *= scf.x; l1 *= scf.y; }
         }
         thresholdH = __halves2half2(__float2half_rd(uf.x + 22.5f), __float2half_rd(uf.y + 22.5f));
         asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80408040u));
         peaks = uNew;
       }
+      static_assert(ONES, "tok90R3OneWaveK S192 requires ONES");
       const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
       const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
-      __half2 aSum[keys / 16], bSum[keys / 16];
       acc.fence();
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
@@ -1512,7 +1511,6 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
         z[1] = fl90::ex2h2Fold192s(z[1], b1);
         z[2] = fl90::ex2h2Fold192s(z[2], b0);
         z[3] = fl90::ex2h2Fold192s(z[3], b1);
-        if constexpr (!ONES) { aSum[kk] = __hadd2(asH2(z[0]), asH2(z[2])); bSum[kk] = __hadd2(asH2(z[1]), asH2(z[3])); }
         asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
       }
       wgFence();
@@ -1520,20 +1518,10 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       for (int kk = 0; kk < keys / 16; ++kk) {
         uint32_t* z = S + 4 * kk;
         const uint64_t dv64 = D64_HI | (uint64_t)(v64Lo + (uint32_t)(kk * 64));
-        const uint64_t dv32 = D32_HI | (uint64_t)(ONES ? (v32Lo + (uint32_t)kk * (32u - (32u << 16))) : (v32Lo + (uint32_t)(kk * 32)));
+        const uint64_t dv32 = D32_HI | (uint64_t)(v32Lo + (uint32_t)kk * (32u - (32u << 16)));
         acc.mma(z, dv64, dv32);
       }
       wgCommit();
-      if constexpr (!ONES) {
-        __half2 sa = aSum[0], sb = bSum[0];
-#pragma unroll
-        for (int kk = 1; kk < keys / 16; ++kk) { sa = __hadd2(sa, aSum[kk]); sb = __hadd2(sb, bSum[kk]); }
-        const float2 fa = __half22float2(sa), fb = __half22float2(sb);
-        float p0 = fa.x + fa.y, p1 = fb.x + fb.y;
-        p0 += __shfl_xor_sync(~0u, p0, 1); p0 += __shfl_xor_sync(~0u, p0, 2);
-        p1 += __shfl_xor_sync(~0u, p1, 1); p1 += __shfl_xor_sync(~0u, p1, 2);
-        l0 += p0; l1 += p1;
-      }
     }
   };
 

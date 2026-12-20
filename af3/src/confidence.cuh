@@ -830,9 +830,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   {
   Pair16Scope scope(p16);
   if (p16 && !CONF_HALF) { fprintf(stderr, "a bf16 confidence pair wants the f16 head (--fast)\n"); lfExit(1); }
-  for (int k = 0; k < nb; ++k)
+  static const bool guard = !(getenv("AF3_CONF_GUARD") && !atoi(getenv("AF3_CONF_GUARD")));   // (fl90::CONF_LAST_BLOCK, common.cuh)
+  struct LastScope { bool was; explicit LastScope(bool on) : was(fl90::CONF_LAST_BLOCK) { fl90::CONF_LAST_BLOCK = on; } ~LastScope() { fl90::CONF_LAST_BLOCK = was; } };
+  for (int k = 0; k < nb; ++k) {
+    LastScope last(guard && k + 1 == nb);
     if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
+  }
   }
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
   // apart rather than together

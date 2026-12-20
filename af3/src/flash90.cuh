@@ -191,7 +191,7 @@ inline int s16StreamLo() {
 inline bool s8LoWin(int n) { return s8NewRange(n) && n <= 576; }
 inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   PvHaccPlan pl{};
-  if (D != 32 || heads != 4 || n > 1400 || PV_HACC_OFF || PV_HACC_HOLD) return pl;
+  if (D != 32 || heads != 4 || n > flFastMax(k8) || PV_HACC_OFF || PV_HACC_HOLD) return pl;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (sms < 114) return pl;
   static const bool s600_4x2 = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
@@ -200,7 +200,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   const int qt1 = (n + BQ - 1) / BQ;
   if (qt1 < 4) return pl;
   if (!k8) {
-    if (n < (s600_4x2 ? std::min(577, s16StreamLo()) : 641) || n > 1400) return pl;
+    if (n < (s600_4x2 ? std::min(577, s16StreamLo()) : 641) || n > flFastMax(false)) return pl;
     if (s16Hole() && n >= 705 && n <= 768) return pl;
     static const bool lbOn = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
     if (lbOn && n >= 769 && n <= 832) return pl;
@@ -212,10 +212,10 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     if (mode == 3 && !lfmath::allowApprox()) mode = 2;
     if (mode < 1 || mode > 3) return pl;
     pl.mode = mode;
-    pl.use4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= 13 && n <= 1400);
+    pl.use4x3 = (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= 13 && n <= flFastMax(false));
   } else {
     if (!q8) return pl;
-    if (!((n >= 769 && n <= 1400) || s8NewRange(n) || (s600_4x2 && n >= 577 && n <= 640) || flS8_400(n))) return pl;
+    if (!((n >= 769 && n <= flFastMax(true)) || s8NewRange(n) || (s600_4x2 && n >= 577 && n <= 640) || flS8_400(n))) return pl;
     static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
     if (!s8_4x2Env) return pl;
     static const char* s8EfEnv = getenv("AF3_FL_S8_EF");
@@ -231,7 +231,8 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   }
   pl.liftK = (pl.mode == 3) ? 4 : 0;
   pl.vScaleK = pvHaccVScaleK() + pl.liftK;
-  pl.use195 = (pl.mode == 3) && use195Approx() && pl.vScaleK == 8;
+  pl.use195 = (pl.mode == 3) && use195Approx() && pl.vScaleK == 8 && !(CONF_LAST_BLOCK && !k8)   // (common.cuh CONF_LAST_BLOCK)
+              && !(k8 && n > fl195Max8());   // (claude q285-q297: 8-bit above fl195Max8, common.cuh)
   pl.use246 = (pl.mode == 2) && !approxExpAllowed() && use246Plain() && pl.vScaleK == 4;
   if (pl.use246) pl.vScaleK = 8;   // (V/256: the producers read the plan's vScale)
   return pl;
@@ -291,6 +292,7 @@ struct Params {
   bool kv8p = false;         // (Gemini/ChatGPT #332 KV8P: p.mk8t is packed 16 KiB SW_NONE [4h][RT][8192 K8 SW32 + 8192 V8T SW64])
   int kv8pAtRg = 0;          // (global 4-row group offset at >> 2 for sliced attention)
   unsigned* pvOvf = nullptr; // (#356: canonical device address of LF_FL_PVOVF; fits in trailing 28B padding)
+  float pv8Th = 4.5f;        // (claude: the PV8 steps' refresh offset, c + pv8Th + 1; 2.5 in the confidence head's last block, CONF_LAST_BLOCK)
 };
 static_assert(sizeof(CUtensorMap) == 128 &&
               ((alignof(CUtensorMap) == 64 && sizeof(Params) == 1088) ||
@@ -903,8 +905,7 @@ FL90_DEVI void mmaOLH8(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, ui
 }
 template <bool IS_FIRST, int N>
 FL90_DEVI void softmaxPV8(uint32_t (&S)[16], PVAcc<true>& acc, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad, uint32_t v8,
-                          uint64_t v8Hi = ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62)) {
-  constexpr float thOff = 4.5f;
+                          uint64_t v8Hi = ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62), float thOff = 4.5f) {
   __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
   for (int nb = 1; nb < N / 8; ++nb) {
@@ -3308,7 +3309,7 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
   if (useHacc < 0) {
     static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
     const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : ((s16EfEnv && approxOk) ? 0 : 2);
-    useHacc = (p.n <= 1400 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
+    useHacc = (p.n <= flFastMax(false) && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
   }
   if (useHacc >= 1) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n, p.use195); }
   else if (p.outSc != 1.f) { fprintf(stderr, "flash90: scaled V reached FP32 4x2 kernel (n=%d)\n", p.n); lfExit(1); }
@@ -5378,7 +5379,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (PV8) {
-        softmaxPV8<IS_FIRST, N>(S, acc, threshold, bFold, ovfBad, V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF), v8DescHi);
+        softmaxPV8<IS_FIRST, N>(S, acc, threshold, bFold, ovfBad, V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF), v8DescHi, p.pv8Th);
         return;
       }
       if constexpr (EXP_FMA == 24 && PV_HACC) {
@@ -5487,7 +5488,7 @@ inline void streamRows8_4x2(const Params& p, int sms, bool useRh, bool oddSolo =
   if (useHacc < 0) {
     static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
     const int pvHaccMode = pvHaccEnv ? atoi(pvHaccEnv) : ((s8EfEnv && approxOk) ? 0 : 2);
-    useHacc = (p.n <= 1400 && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
+    useHacc = (p.n <= flFastMax(true) && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvHaccMode : 0;
   }
   if (useHacc >= 1) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n, p.use195); }
   else if (p.outSc != 1.f) { fprintf(stderr, "flash90: scaled V reached FP32 4x2 kernel (n=%d)\n", p.n); lfExit(1); }
@@ -6366,7 +6367,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
                               auto firstTag, auto widthTag, auto lastTag) __attribute__((always_inline)) {
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
-      constexpr float thOff = 4.5f;
+      const float thOff = p.pv8Th;
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
@@ -6433,7 +6434,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       constexpr int NN = decltype(nextWidthTag)::value;
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
-      constexpr float thOff = 4.5f;
+      const float thOff = p.pv8Th;
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
@@ -6539,7 +6540,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       constexpr int NN = decltype(nextWidthTag)::value;
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
-      constexpr float thOff = 4.5f;
+      const float thOff = p.pv8Th;
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
@@ -6607,7 +6608,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (PV8) {
-        softmaxPV8<IS_FIRST, N>(S, acc, threshold, bFold, ovfBad, V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF), v8DescHi);
+        softmaxPV8<IS_FIRST, N>(S, acc, threshold, bFold, ovfBad, V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF), v8DescHi, p.pv8Th);
         return;
       }
       if constexpr (EXP_FMA == 24) {
@@ -6752,7 +6753,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           curS = nxtS; curPh = nxtPh;
         } else {
           if (lane == 0) barArrive(qEmpty);
-          softmaxPV8<decltype(firstTag)::value, decltype(curW)::value>(next, a3, thresh3, bFold3, ovfBad3, v8BS(curS, 3), v8DescHi);
+          softmaxPV8<decltype(firstTag)::value, decltype(curW)::value>(next, a3, thresh3, bFold3, ovfBad3, v8BS(curS, 3), v8DescHi, p.pv8Th);
           wgWait0(); fenceR(next); a3.fence();
           if (lane == 0) barArrive(empty + curS);
         }
@@ -7517,7 +7518,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         static const int  longEfEnv = getenv("AF3_LONG_EF") ? atoi(getenv("AF3_LONG_EF")) : 0;
         static const bool s16_4x2Env = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
         if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 &&
-            n >= (s600_4x2 ? std::min(577, s16StreamLo()) : 641) && (n <= 1400 || (long4x2On && s16_4x2Env))) {
+            n >= (s600_4x2 ? std::min(577, s16StreamLo()) : 641) && (n <= flFastMax(false) || (long4x2On && s16_4x2Env))) {
           const int last = (n - 1) % BK + 1;
           static const bool lbOn = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
           if (lbOn && n >= 769 && n <= 832 && (sms % 52 != 0 || rg4 % (sms / 52) == 0)) {
@@ -7616,7 +7617,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             // AF3_FL_4X4=0 disables, =1 forces across 961..1400; explicit AF3_FL_4X3=0|1|2 keeps 4x2/4x3 when AF3_FL_4X4 unset)
             static const int fl4x4Env = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
             const bool use4x4_16 = (fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && (qt1 % 4) != 1)) &&
-                                   fl4x3Env <= 0 && pvHaccMode16 >= 1 && n >= 961 && n <= 1400;
+                                   fl4x3Env <= 0 && pvHaccMode16 >= 1 && n >= 961 && n <= flFastMax(false);
             if (use4x4_16) {
               PV_HACC_USED = true;
               const int nTri = (4 - (qt1 % 4)) % 4;
@@ -7639,7 +7640,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               continue;
             }
             const bool oddSolo16 = sOddSolo && ((qt1 & 1) != 0);
-            const int ef16Ovr = (n > 1400 && !getenv("AF3_FL_S16_EF")) ? longEfEnv : -1;
+            const int ef16Ovr = (n > flFastMax(false) && !getenv("AF3_FL_S16_EF")) ? longEfEnv : -1;
             if (last <= 16) streamRows16_4x2<16>(p, sms, useRh, oddSolo16, pvHaccMode16, ef16Ovr);
             else if (last <= 32) streamRows16_4x2<32>(p, sms, useRh, oddSolo16, pvHaccMode16, ef16Ovr);
             else if (last <= 48) streamRows16_4x2<48>(p, sms, useRh, oddSolo16, pvHaccMode16, ef16Ovr);
@@ -7728,7 +7729,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             static const int  s8RhEnv   = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;
             static const int  s8L2pEnv  = getenv("AF3_FL_S8_4X2_L2P") ? atoi(getenv("AF3_FL_S8_4X2_L2P")) : -1;
             if (s8_4x2Env && sms >= 114 && heads == 4 &&
-                ((n >= 769 && (n <= 1400 || long4x2On)) || s8NewRange(n) || (s600_4x2 && n >= 577 && n <= 640) || s8Low) && qt1 >= 4) {
+                ((n >= 769 && (n <= flFastMax(true) || long4x2On)) || s8NewRange(n) || (s600_4x2 && n >= 577 && n <= 640) || s8Low) && qt1 >= 4) {
               const int last = (n - 1) % BK + 1;
               static const int fl4x3Env8 = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
               const PvHaccPlan pl8 = pvHaccPlan(n, heads, D, true, true);
@@ -7750,6 +7751,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               }
               p.outSc = pl8.outScale();
               p.use195 = pl8.use195;
+              p.pv8Th = CONF_LAST_BLOCK ? 2.5f : (p.n > 1400 ? 3.5f : 4.5f);   // (common.cuh CONF_LAST_BLOCK; above 1,400: fl195Max8)
               p.use246 = pl8.use246;
               p.kvf = kvFirst(true, pl8.mode == 3);
               vsg.ok = true;
@@ -7781,7 +7783,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 }
               };
               const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1) || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n) || s8Q4(n)))) &&
-                                    fl4x3Env8 <= 0 && pvHaccMode8 >= 1 && (n >= 769 || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n)) && n <= 1400;
+                                    fl4x3Env8 <= 0 && pvHaccMode8 >= 1 && (n >= 769 || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n)) && n <= flFastMax(true);
               if (use4x4_8) {
                 PV_HACC_USED = true;
                 armV8T(3);
@@ -7805,7 +7807,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 continue;
               }
               const bool oddSolo8 = sOddSolo && ((qt1 & 1) != 0);
-              const int ef8Ovr = (n > 1400 && !getenv("AF3_FL_S8_EF")) ? longEfEnv : -1;
+              const int ef8Ovr = (n > flFastMax(true) && !getenv("AF3_FL_S8_EF")) ? longEfEnv : -1;
               p.pv8t = false;
               if (!oddSolo8 && !biasTArmed) armV8T(5);   // (a transposed bias has no 4x2 reader: left untaken, the guard redoes the group)   // (AF3_PV8=5: the 4x2 kernel's V^T too - 577..768)
               if (last <= 16) streamRows8_4x2<16>(p, sms, useRh8, oddSolo8, pvHaccMode8, ef8Ovr);

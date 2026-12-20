@@ -184,6 +184,15 @@ inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
 }
 namespace fl90 {
 inline LF_TLS bool PV_HACC_OFF = false;
+// (claude, 2026-12-20) THE CONFIDENCE HEAD'S LAST PAIRFORMER BLOCK TAKES MORE HEADROOM (confidence.cuh sets this around it;
+// AF3_CONF_GUARD=0: off): every half-accumulator overflow traced on real inputs (1,200-1,408 tokens, bench and two-chain, 8a2
+// and 16a2, GH200 #1 / #2) was raised there - never in the trunk or the diffusion - and ran the whole seed group again
+// (FP32 accumulators: a 12-seed 1,400 16a2 job 28.6 s -> 58.6 s). Each was a real non-finite P x V accumulator word (Fable's
+// site / class trace): in 8-bit one product reaches P x |V| = 2^8.5 x 448 = 172 k at the c + 5.5 refresh. In that block the PV8
+// steps refresh at c + 3.5 (P <= 96: one product <= 43 k), and the 16-bit stream forms run without #195 (16x the numerator's
+// headroom): every traced hit gone (q290-q310), confidence time equal at 1,000 / 1,400 in both modes (q299, q310), scores
+// equal to 2 decimals. The group-end detector stays: sums are not bounded
+inline LF_TLS bool CONF_LAST_BLOCK = false;
 inline LF_TLS bool PV_HACC_HOLD = false;   // ...and for the fold being run only (the driver: --frames, several GPUs)
 // (claude, PV8T / ChatGPT #323) toutGin90K's e4m3 V^T tiles of the attention it just projected (V/16, keys permuted in 16s, 64B
 // swizzle, [L rows][T tiles][128 channels][64 B]): set by tout90::runGatedGin, taken (and cleared) by the next fl90::runR call
@@ -205,6 +214,32 @@ inline LF_TLS bool Q_COMPACT = false;
 inline int compactQEnv() { static const int v = getenv("AF3_COMPACT_Q") ? atoi(getenv("AF3_COMPACT_Q")) : 2; return v; }
 inline int blk32kEnv() { static const int v = getenv("AF3_BLK32K") ? atoi(getenv("AF3_BLK32K")) : 1; return v; }
 inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") && !atoi(getenv("AF3_BLK32K_ONLY"))); return v; }
+// (claude q280-q282, 2026-12-20) The upper bound of the HACC stream forms, by precision (at level 2 both 2,048).
+// 16-bit at level 2
+// goes to 2,048: two-chain jobs with their MSAs (len_1400 + len_200 / 400 / 600 chains), OB0 R3 S5 200 steps, GH200, 0 redo in
+// 10 seeds, trunk 1,600 5,381 -> 4,657 ms (-13.5%), 1,800 7,617 -> 6,300 (-17.3%), 2,000 9,767 -> 8,125 (-16.8%); pLDDT new - old
+// -0.31 +- 0.30 at 1,600 (6 seeds), +0.18 / +0.06 at 1,800 / 2,000 (2 seeds each), against a 1.4 8-bit / 16-bit gap there.
+// 8-bit at level 2 also goes to 2,048 (with more headroom above 1,400: fl195Max8 below).
+// 1,401..1,408 (Fable's map: +41% 8a2 trunk at 1,408 against 1,400) have 1,400's 22 tiles and padded span: both bounds start
+// at 1,408 at every level. AF3_FL_FAST_MAX8=1400 AF3_FL_FAST_MAX16=1400: exactly C158 (the clamps are 1,400); MAX8 above 1,408 scans
+inline int flFastMax(bool k8) {
+  static const int e8 = getenv("AF3_FL_FAST_MAX8") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX8"))) : -1;
+  static const int e16 = getenv("AF3_FL_FAST_MAX16") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX16"))) : -1;
+  const int e = k8 ? e8 : e16;
+  return e > 0 ? e : (lfmath::allowApprox2() ? 2048 : 1408);
+}
+// The 8-bit bound of #195 and the V^T-only tiles (one number for both: flash90 pvHaccPlan, v8tWindow): at level 2 the
+// fast bound (2,048), with the PV8 steps above 1,400 refreshing at c + 4.5, not c + 5.5 (flash90 p.pv8Th, half O and l), and
+// qt 25 / 29 (1,537..1,600, 1,793..1,856) on the 4x4 PV8 form too (s8Q4Mask bits 25 / 29), so no 8-bit job above 1,400 runs
+// the half-P #195 4x3 form, which overflowed at 1,600 / 1,800 (q285, q292). Drawn two-chain real-MSA jobs, 8a2 OB0 R3 S5 200,
+// one process a seed (q290-q297): 1,408 0 / 12 redo (c + 5.5: 5 / 12), 1,536 0 / 6 (3 / 6), 1,600 0 / 6 (2 / 6), 1,800 0 / 3,
+// 2,000 0 / 3; trunk against C158's forms 1,408 3,102 -> 2,257 ms, 1,600 4,430 -> 3,210, 1,800 (v4 5,103) -> 4,896; pLDDT paired
+// +0.91 (1,408), mean +0.95 (1,600). Without #195 (AF3_FL_195_MAX8=1400: 0 redo too) they run 11-14% slower than this
+inline int fl195Max8() {   // (only the override is cached: the default follows the job's level - ChatGPT)
+  static const char* raw = getenv("AF3_FL_195_MAX8");
+  static const int env = raw ? atoi(raw) : 0;
+  return raw ? env : flFastMax(true);
+}
 inline bool blk32kOn(int n) {
   static const bool ok = [] {
     for (const char* e : { "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_LB" })
@@ -214,7 +249,7 @@ inline bool blk32kOn(int n) {
   }();
   const int v = blk32kEnv();
   const int minN = (v >= 2) ? 769 : (lfmath::allowApprox() ? 1300 : 1200);
-  return v > 0 && ok && (n & 3) == 0 && n >= minN && n <= 1400;
+  return v > 0 && ok && (n & 3) == 0 && n >= minN && n <= flFastMax(false);
 }
 // (ChatGPT's preflight for V^T-only: the flash's stock dispatch, no override of its kernel choice or V scale, a #195 V/256 producer)
 inline bool v8onlySafe(float vs) {
@@ -259,7 +294,7 @@ inline bool flS8_4x4_600() { static const bool v = !(getenv("AF3_FL_S8_4X4_600")
 // 13, 16, 19, 22) are outside every new term: their dispatch and bytes are unchanged.
 inline int s8StreamLo() { static const int v = std::max(401, getenv("AF3_S8_LO") ? atoi(getenv("AF3_S8_LO")) : 401); return v; }
 inline int s8Lo4() { static const int v = std::max(getenv("AF3_S8_LO4") ? atoi(getenv("AF3_S8_LO4")) : 401, s8StreamLo()); return v; }
-inline unsigned s8Q4Mask() { static const unsigned v = getenv("AF3_S8_Q4") ? (unsigned)strtoul(getenv("AF3_S8_Q4"), nullptr, 0) : 0x22C000u; return v; }
+inline unsigned s8Q4Mask() { static const unsigned v = getenv("AF3_S8_Q4") ? (unsigned)strtoul(getenv("AF3_S8_Q4"), nullptr, 0) : 0x2222C000u; return v; }   // (bits 25 / 29: claude q297, fl195Max8)
 // (401..448: the 400 window's own stream form takes the multiples of 4 only (flS8_400: its e4m3 K / V planes need n % 4 == 0), so
 // three lengths of every four there ran the mixed / generic forms: GH200, C158 + this, 8a2 single-sequence crops, R1 S1 4 steps,
 // 2-pass trunk ms, ABAB: 401 79.6 -> 70.8 (-11%), 403 80.0 -> 70.9, 418 86.3 -> 75.4 (-13%), 430 86.3 -> 77.9, 447 91.9 -> 80.2
@@ -267,10 +302,11 @@ inline unsigned s8Q4Mask() { static const unsigned v = getenv("AF3_S8_Q4") ? (un
 // is level (386 / 390: +0.5..+1.0%))
 inline bool s8NewRange(int n) { return lfmath::allowApprox2() && n >= s8StreamLo() && n <= 768 && !(n >= 577 && n <= 640) && !(n <= 448 && (n & 3) == 0); }
 inline bool s8New4(int n) { return s8NewRange(n) && n >= s8Lo4(); }
-inline bool s8Q4(int n) { return lfmath::allowApprox2() && n >= 769 && n <= 1400 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u); }
+inline bool s8Q4(int n) { return lfmath::allowApprox2() && n >= 769 && n <= flFastMax(true) && (n + 63) / 64 < 32 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u); }   // (qt < 32: ChatGPT, the 32-bit mask)
 inline bool v8tWindow(int n, int pv8) {
+  if (n > fl195Max8()) return false;   // (ChatGPT 02:28: above fl195Max8 flash runs without #195, so armV8T cannot take V^T-only tiles)
   const int qt = (n + 63) / 64;
-  const bool w4 = pv8 >= 3 && ((n >= 769 && n <= 1400 && (qt == 13 || (n >= 961 && (qt % 4) != 1))) ||
+  const bool w4 = pv8 >= 3 && ((n >= 769 && n <= flFastMax(true) && (qt == 13 || (n >= 961 && (qt % 4) != 1))) ||
                                s8New4(n) || s8Q4(n) ||
                                flS8_400(n) ||
                                (flS8_4x4_600() && n >= 577 && n <= 640));

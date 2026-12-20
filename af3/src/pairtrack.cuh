@@ -2138,7 +2138,7 @@ inline int gridBiasStride(int n) {
   static const int env = getenv("AF3_GBIAS_ALIGN") ? atoi(getenv("AF3_GBIAS_ALIGN")) : 0;
   static const bool hop = hopperKernels();
   const int a = (env == 8 || env == 16 || env == 32 || env == 64) ? env
-              : (!hop || n > 1400) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 64;   // (default: Hopper, up to the measured 1,400)
+              : (!hop || n > std::min(fl90::flFastMax(true), 1408)) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 64;   // (Hopper, to 1,408 = 1,400's 22 tiles)
   // (claude: 64 halves - 128-byte rows - not 32: in Bench7 it moves only 600 (608 -> 640) and 800 (800 -> 832); 1000 / 1200 / 1400
   // were 128-byte rows at 32 already. H100 SXM ABAB, the same bytes: 600 8b / 16b -2.9 / -2.8 ms, 800 8b / 16b -6.5 / -10.1 ms;
   // GH200 800 8b -9.8, 600 16b -4.0)
