@@ -45,6 +45,7 @@ struct Params {
   int edgeRot = 0;
   int wLate = 0;
   uint32_t trMul = 0, trSh = 0;
+  uint32_t bfMask = 0xffffffffu;
 };
 inline void setTilesRow(Params& p, int tr) {
   p.tilesRow = tr;
@@ -400,6 +401,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             if constexpr (!FOLD) {
               if (!interleaved && p.bias) { bp = __ldg(reinterpret_cast<const float2*>(p.bias + blk * 128 + 8 * (off + nb) + 2 * q)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + blk * 128 + 8 * (off + nb) + 2 * q)); }
             }
+            auto maskBf2 = [&](uint32_t u) -> uint32_t {
+              if (p.bfMask == 0xffffffffu) return u;
+              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+            };
             if (p.pk && (FOLD || !p.bias)) {
               auto gate2 = [](float p0, float p1, float g0, float g1, uint32_t hm) {
                 uint32_t t, r;
@@ -408,11 +413,11 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
                 asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(r) : "r"(packB2(p0, p1)), "r"(t));
                 return r;
               };
-              pA[m] = gate2(accP[4 * nb], accP[4 * nbb + 1], gates[4 * nb], gates[4 * nbb + 1], hmA);
-              pB[m] = gate2(accP[4 * nb + 2], accP[4 * nbb + 3], gates[4 * nb + 2], gates[4 * nbb + 3], hmB);
+              pA[m] = maskBf2(gate2(accP[4 * nb], accP[4 * nbb + 1], gates[4 * nb], gates[4 * nbb + 1], hmA));
+              pB[m] = maskBf2(gate2(accP[4 * nb + 2], accP[4 * nbb + 3], gates[4 * nb + 2], gates[4 * nbb + 3], hmB));
             } else {
-              pA[m] = packB2((accP[4 * nb] + bp.x) * sg(gates[4 * nb] + bg.x) * mA, (accP[4 * nbb + 1] + bp.y) * sg(gates[4 * nbb + 1] + bg.y) * mA);
-              pB[m] = packB2((accP[4 * nb + 2] + bp.x) * sg(gates[4 * nb + 2] + bg.x) * mB, (accP[4 * nbb + 3] + bp.y) * sg(gates[4 * nbb + 3] + bg.y) * mB);
+              pA[m] = maskBf2(packB2((accP[4 * nb] + bp.x) * sg(gates[4 * nb] + bg.x) * mA, (accP[4 * nbb + 1] + bp.y) * sg(gates[4 * nbb + 1] + bg.y) * mA));
+              pB[m] = maskBf2(packB2((accP[4 * nb + 2] + bp.x) * sg(gates[4 * nb + 2] + bg.x) * mB, (accP[4 * nbb + 3] + bp.y) * sg(gates[4 * nbb + 3] + bg.y) * mB));
             }
           }
           if constexpr (SWZ) {
@@ -598,8 +603,12 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             const uint32_t pb = SWZ ? __byte_perm(acc[2 * nb + 1], acc[2 * nbb + 1], 0x7610u) : acc[2 * nb + 1];
             const uint32_t ga = SWZ ? __byte_perm(acc[2 * ng],     acc[2 * ngb],     0x7610u) : acc[2 * ng];
             const uint32_t gb = SWZ ? __byte_perm(acc[2 * ng + 1], acc[2 * ngb + 1], 0x7610u) : acc[2 * ng + 1];
-            pA[m] = gate2H(pa, ga, hmA);
-            pB[m] = gate2H(pb, gb, hmB);
+            auto maskBf2 = [&](uint32_t u) -> uint32_t {
+              if (p.bfMask == 0xffffffffu) return u;
+              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+            };
+            pA[m] = maskBf2(gate2H(pa, ga, hmA));
+            pB[m] = maskBf2(gate2H(pb, gb, hmB));
           }
           if constexpr (SWZ) {
             const uint32_t chLoc = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
@@ -787,18 +796,26 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
               asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(r) : "r"(packB2(p0, p1)), "r"(t));
               return r;
             };
+            auto maskBf2 = [&](uint32_t u) -> uint32_t {
+              if (p.bfMask == 0xffffffffu) return u;
+              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+            };
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
               const int nb = m, nbb = SWZ ? (nb ^ 1) : nb, ng = m + 4, ngb = SWZ ? (ng ^ 1) : ng;
-              pA[m] = gate2(acc[4 * nb], acc[4 * nbb + 1], acc[4 * ng], acc[4 * ngb + 1], hmA);
-              pB[m] = gate2(acc[4 * nb + 2], acc[4 * nbb + 3], acc[4 * ng + 2], acc[4 * ngb + 3], hmB);
+              pA[m] = maskBf2(gate2(acc[4 * nb], acc[4 * nbb + 1], acc[4 * ng], acc[4 * ngb + 1], hmA));
+              pB[m] = maskBf2(gate2(acc[4 * nb + 2], acc[4 * nbb + 3], acc[4 * ng + 2], acc[4 * ngb + 3], hmB));
             }
           } else {
+            auto maskBf2 = [&](uint32_t u) -> uint32_t {
+              if (p.bfMask == 0xffffffffu) return u;
+              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+            };
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
               const int nb = m, nbb = SWZ ? (nb ^ 1) : nb, ng = m + 4, ngb = SWZ ? (ng ^ 1) : ng;
-              pA[m] = packB2(acc[4 * nb] * sg(acc[4 * ng]) * mA, acc[4 * nbb + 1] * sg(acc[4 * ngb + 1]) * mA);
-              pB[m] = packB2(acc[4 * nb + 2] * sg(acc[4 * ng + 2]) * mB, acc[4 * nbb + 3] * sg(acc[4 * ngb + 3]) * mB);
+              pA[m] = maskBf2(packB2(acc[4 * nb] * sg(acc[4 * ng]) * mA, acc[4 * nbb + 1] * sg(acc[4 * ngb + 1]) * mA));
+              pB[m] = maskBf2(packB2(acc[4 * nb + 2] * sg(acc[4 * ng + 2]) * mB, acc[4 * nbb + 3] * sg(acc[4 * ngb + 3]) * mB));
             }
           }
           if constexpr (SWZ) {
@@ -1274,6 +1291,10 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
                     { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
   p.pk = tinPk;
+  static const int triBfMask = getenv("AF3_TRI_BF_MASK") ? atoi(getenv("AF3_TRI_BF_MASK")) : 1;
+  p.bfMask = (lfmath::allowApprox() && triBfMask > 0)
+      ? ((triBfMask == 4) ? 0xfffefffeu : (triBfMask >= 3) ? 0xfff8fff8u : 0xfffcfffcu)
+      : 0xffffffffu;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (L < Lp) {                              // (the padding rows are not tiles: zeroed once a buffer, as run's)
     static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;

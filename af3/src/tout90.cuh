@@ -1727,11 +1727,11 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
           }
           if constexpr (KV_RND && !K8 && !QKV_E8) {
             if (blk == 1) {
-              r0 = roundH2Rne<2>(r0); r1 = roundH2Rne<2>(r1);
-              r2 = roundH2Rne<2>(r2); r3 = roundH2Rne<2>(r3);
+              auto r4 = [](uint32_t u) { return (u + 0x00070007u + ((u >> 4) & 0x00010001u)) & 0xfff0fff0u; };
+              r0 = r4(r0); r1 = r4(r1); r2 = r4(r2); r3 = r4(r3);
             } else if (blk == 2) {
-              r0 = roundH2Rne<5>(r0); r1 = roundH2Rne<5>(r1);
-              r2 = roundH2Rne<5>(r2); r3 = roundH2Rne<5>(r3);
+              auto r5 = [](uint32_t u) { return (u + 0x000f000fu + ((u >> 5) & 0x00010001u)) & 0xffe0ffe0u; };
+              r0 = r5(r0); r1 = r5(r1); r2 = r5(r2); r3 = r5(r3);
             }
           }
           asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
@@ -2243,6 +2243,7 @@ struct ParamsTT16 {
   const uint8_t* prodPtr;
   uint16_t *a, *b;
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles;
+  uint32_t bfMask = 0xffffffffu;
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -2833,8 +2834,12 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
             asm("prmt.b32 %0, %1, %2, 0x7610;" : "=r"(b16) : "r"(hB[m]), "r"(hB[m ^ 1]));
             const float2 fa2 = __half22float2(*reinterpret_cast<const __half2*>(&a16));
             const float2 fb2 = __half22float2(*reinterpret_cast<const __half2*>(&b16));
-            pA[m] = packB(fa2.x, fa2.y);
-            pB[m] = packB(fb2.x, fb2.y);
+            auto maskBf2 = [&](uint32_t u) -> uint32_t {
+              if (p.bfMask == 0xffffffffu) return u;
+              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+            };
+            pA[m] = maskBf2(packB(fa2.x, fa2.y));
+            pB[m] = maskBf2(packB(fb2.x, fb2.y));
           }
           const uint32_t chLoc = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
           const uint32_t ch = 4u * (uint32_t)(off + n4) + chLoc;
@@ -2860,8 +2865,12 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
               asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(r) : "r"(packB(p0, p1)), "r"(t));
               return r;
             };
-            pA[m] = (mkA != 0.f) ? gate2(acc[4 * nb], acc[4 * nbb + 1], gates[4 * nb], gates[4 * nbb + 1], hmA) : 0u;
-            pB[m] = (mkB != 0.f) ? gate2(acc[4 * nb + 2], acc[4 * nbb + 3], gates[4 * nb + 2], gates[4 * nbb + 3], hmB) : 0u;
+            auto maskBf2 = [&](uint32_t u) -> uint32_t {
+              if (p.bfMask == 0xffffffffu) return u;
+              return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
+            };
+            pA[m] = (mkA != 0.f) ? maskBf2(gate2(acc[4 * nb], acc[4 * nbb + 1], gates[4 * nb], gates[4 * nbb + 1], hmA)) : 0u;
+            pB[m] = (mkB != 0.f) ? maskBf2(gate2(acc[4 * nb + 2], acc[4 * nbb + 3], gates[4 * nb + 2], gates[4 * nbb + 3], hmB)) : 0u;
 #else
             pA[m] = (mkA != 0.f) ? packB(acc[4 * nb] * sg(gates[4 * nb]) * mkA, acc[4 * nbb + 1] * sg(gates[4 * nbb + 1]) * mkA) : 0u;
             pB[m] = (mkB != 0.f) ? packB(acc[4 * nb + 2] * sg(gates[4 * nb + 2]) * mkB, acc[4 * nbb + 3] * sg(gates[4 * nbb + 3]) * mkB) : 0u;
@@ -2999,6 +3008,10 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   p.bodyTiles = L * p.bodyCols;
   p.edgeTiles = useEdge ? ((L + 3) / 4) : 0;
   p.tiles = p.bodyTiles + p.edgeTiles;
+  static const int triBfMask = getenv("AF3_TRI_BF_MASK") ? atoi(getenv("AF3_TRI_BF_MASK")) : 1;
+  p.bfMask = (lfmath::allowApprox() && triBfMask > 0)
+      ? ((triBfMask == 4) ? 0xfffefffeu : (triBfMask >= 3) ? 0xfff8fff8u : 0xfffcfffcu)
+      : 0xffffffffu;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT16::R - 1) / LayTT16::R, sms);
 #if defined(LF_AF3_MAIN_TU)

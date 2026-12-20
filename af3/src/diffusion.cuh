@@ -1106,7 +1106,7 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   float inv = rsqrtf(fmaxf((red[0].y + red[1].y + red[2].y) * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
   if constexpr (DUAL_Q8 && !Dual && !E8) {
     float ov[2][4];
-    float mx = 0.f;
+    uint32_t mxU = 0u;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
 #pragma unroll
@@ -1117,7 +1117,7 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
         const float sh = __half2float(reinterpret_cast<const half*>(&cond[0][2][h])[j]);
         const float val = scv * norm + sh;
         ov[h][j] = val;
-        mx = fmaxf(mx, fabsf(val));
+        mxU = max(mxU, __float_as_uint(val) & 0x7fffffffu);
       }
       if (out) {
         uint2 packed;
@@ -1126,13 +1126,18 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
         *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
       }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    mxU = __reduce_max_sync(~0u, mxU);
+#else
 #pragma unroll
-    for (int o = 16; o; o >>= 1) { mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o)); }
-    __shared__ float rmx[3];
-    if (!lane) rmx[warp] = mx;
+    for (int o = 16; o; o >>= 1) { mxU = max(mxU, __shfl_xor_sync(~0u, mxU, o)); }
+#endif
+    __shared__ uint32_t rmx[3];
+    if (!lane) rmx[warp] = mxU;
     __syncthreads();
-    const float rowMax = fmaxf(fmaxf(rmx[0], rmx[1]), rmx[2]);
-    const float sc = (rowMax > 1e-6f) ? (416.f / rowMax) : 1.f;
+    const uint32_t peak = max(max(rmx[0], rmx[1]), rmx[2]);
+    const float rowMax = __uint_as_float(peak);
+    const float sc = (peak >= 0x7f800000u) ? NAN : ((rowMax > 1e-6f) ? (416.f / rowMax) : 1.f);
     if (threadIdx.x == 0) dualSc[blockIdx.x * (size_t)period + token] = 1.f / sc;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -1317,7 +1322,7 @@ gatedAddAdaLnBundledK(float* __restrict__ act, const half* y, const half* gate, 
 // 1-warp-per-sample (32 thr = 24 elems/lane, 0 B SMEM, 0 CTA barriers) byte-exact bundled GAA (OPUS ec865ecc):
 // Uses 3 virtual warps (j=0..2 over v[2j], v[2j+1]) + level-by-level XOR 16,8,4,2 to match
 // gatedAddAdaLnBundledK bit-for-bit, with all 6 scale/shift loads hoisted before PDL_WAIT.
-template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT16 = false>
+template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT16 = false, int ADROP = 0>
 __global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : 4)
 gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period,
@@ -1454,6 +1459,17 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
         const float sh = __half2float(reinterpret_cast<const half*>(&shCond[h])[j]);
         reinterpret_cast<half*>(&packed)[j] = __float2half(scv * norm + sh);
       }
+      if constexpr (ADROP > 0) {
+        constexpr uint32_t kHalf = ((1u << (ADROP - 1)) - 1u) * 0x00010001u;
+        constexpr uint32_t kMask = (~((1u << ADROP) - 1u) & 0xffffu) * 0x00010001u;
+        const __half2 lim = __float2half2_rn(64512.f);
+        auto r2 = [&](uint32_t u) -> uint32_t {
+          const __half2 hv = *reinterpret_cast<const __half2*>(&u);
+          const uint32_t r = (u + kHalf + ((u >> ADROP) & 0x00010001u)) & kMask;
+          return __hblt2(__habs2(hv), lim) ? r : u;
+        };
+        packed.x = r2(packed.x); packed.y = r2(packed.y);
+      }
       *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
     }
   }
@@ -1577,13 +1593,13 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
     }
   }
   if constexpr (DUAL_Q8 && !E8) {
-    __shared__ float rmx[3][NS];
+    __shared__ uint32_t rmx[3][NS];
 #pragma unroll
     for (int sm = 0; sm < NS; ++sm) {
       const float mean = (red[0][sm].x + red[1][sm].x + red[2][sm].x) * (1.f / 768.f);
       const float inv = rsqrtf(fmaxf((red[0][sm].y + red[1][sm].y + red[2][sm].y) * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
       const size_t base = ((size_t)sm * period + token) * 768 + c;
-      float mx = 0.f;
+      uint32_t mxU = 0u;
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const float* vv = reinterpret_cast<const float*>(&vu[sm][h]);
@@ -1592,7 +1608,7 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
         for (int j = 0; j < 4; ++j) {
           const float val = preSc[h][j] * ((vv[j] - mean) * inv) + preSh[h][j];
           ov[j] = val;
-          mx = fmaxf(mx, fabsf(val));
+          mxU = max(mxU, __float_as_uint(val) & 0x7fffffffu);
         }
         if (out) {
           uint2 packed;
@@ -1602,15 +1618,20 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
         }
         vu[sm][h] = make_float4(ov[0], ov[1], ov[2], ov[3]);
       }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      mxU = __reduce_max_sync(~0u, mxU);
+#else
 #pragma unroll
-      for (int o = 16; o; o >>= 1) { mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o)); }
-      if (!lane) rmx[warp][sm] = mx;
+      for (int o = 16; o; o >>= 1) { mxU = max(mxU, __shfl_xor_sync(~0u, mxU, o)); }
+#endif
+      if (!lane) rmx[warp][sm] = mxU;
     }
     __syncthreads();
 #pragma unroll
     for (int sm = 0; sm < NS; ++sm) {
-      const float rowMax = fmaxf(fmaxf(rmx[0][sm], rmx[1][sm]), rmx[2][sm]);
-      const float sc = (rowMax > 1e-6f) ? (416.f / rowMax) : 1.f;
+      const uint32_t peak = max(max(rmx[0][sm], rmx[1][sm]), rmx[2][sm]);
+      const float rowMax = __uint_as_float(peak);
+      const float sc = (peak >= 0x7f800000u) ? NAN : ((rowMax > 1e-6f) ? (416.f / rowMax) : 1.f);
       if (threadIdx.x == 0) dualSc[(size_t)sm * period + token] = 1.f / sc;
       const size_t base = ((size_t)sm * period + token) * 768 + c;
 #pragma unroll
@@ -2030,8 +2051,12 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             static const int gaaW32Env = getenv("AF3_GAA_W32") ? atoi(getenv("AF3_GAA_W32")) : -1;
             const bool gaaW32 = gaaW32Env >= 0 ? (gaaW32Env != 0) : (period >= 384 && period > 2 * tri90::smCount());
             if (gaaW32 && preCond && !out2) {
-              if (!fp8TriHopper() || pdl8) pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true, A16>, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
-              else gatedAddAdaLnW32K<R, 1, false, true, A16><<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
+              static const int adSmEnv = getenv("AF3_ADALN_DROP_SM") ? atoi(getenv("AF3_ADALN_DROP_SM")) : 3;
+              const int adSm = (lfmath::allowApprox() && !fp8TriHopper() && !fp8Tensor() && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF) ? adSmEnv : 0;
+              if (adSm == 4 && (!fp8TriHopper() || pdl8))      pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true, A16, 4>, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
+              else if (adSm == 3 && (!fp8TriHopper() || pdl8)) pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true, A16, 3>, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
+              else if (!fp8TriHopper() || pdl8) pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true, A16, 0>, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
+              else gatedAddAdaLnW32K<R, 1, false, true, A16, 0><<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
               return;
             }
             static const int gaa480Env = getenv("AF3_GAA_480") ? atoi(getenv("AF3_GAA_480")) : -1;

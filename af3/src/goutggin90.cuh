@@ -1265,11 +1265,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
           if constexpr (KV_RND && !K8 && !QKV_E8) {
             if (blk == 1) {
-              h0 = ggRoundH2Rne<2>(h0); h1 = ggRoundH2Rne<2>(h1);
-              h2 = ggRoundH2Rne<2>(h2); h3 = ggRoundH2Rne<2>(h3);
+              auto r4 = [](uint32_t u) { return (u + 0x00070007u + ((u >> 4) & 0x00010001u)) & 0xfff0fff0u; };
+              h0 = r4(h0); h1 = r4(h1); h2 = r4(h2); h3 = r4(h3);
             } else if (blk == 2) {
-              h0 = ggRoundH2Rne<5>(h0); h1 = ggRoundH2Rne<5>(h1);
-              h2 = ggRoundH2Rne<5>(h2); h3 = ggRoundH2Rne<5>(h3);
+              auto r5 = [](uint32_t u) { return (u + 0x000f000fu + ((u >> 5) & 0x00010001u)) & 0xffe0ffe0u; };
+              h0 = r5(h0); h1 = r5(h1); h2 = r5(h2); h3 = r5(h3);
             }
           }
           const uint32_t row = 16 * wiw + (lane & 15);
