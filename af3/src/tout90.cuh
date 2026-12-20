@@ -1706,7 +1706,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
                      { (uint64_t)C * 2, (uint64_t)C * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   if (lm == 3) {                  // (q|k|v: rows 0..383 of Wq, K-major, zero-sum folded; the bias heads' 8 rows likewise)
     FUSE_GIN.vShift = gout90::qkvVShift(FUSE_GIN.vScale);   // (the folded 384-row path only: flash90 subtracts what was folded)
-    p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gout90::foldZeroSumRows(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, gout90::qkvKShift(), FUSE_GIN.vShift * (1.f / 32.f)),
+    p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gout90::foldZeroSumRows(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, gout90::qkvKShift(L, FUSE_GIN.vScale != 1.f), FUSE_GIN.vShift * (1.f / 32.f)),
                          { (uint64_t)C, 384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gout90::foldZeroSumRows(FUSE_GIN.Wb, 16, 0, 8, FUSE_GIN.g_gin, FUSE_GIN.b_gin),
                        { (uint64_t)C, 8, 1 }, { (uint64_t)C * 2, (uint64_t)8 * C * 2 }, { 64, 8, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

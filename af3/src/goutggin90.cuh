@@ -1027,18 +1027,27 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
 // switching energy, and under the 700 W cap that energy is time. Measured (GH200, 1,400 tokens, R10): trunk -0.73% 8-bit, -0.32%
 // 16-bit; top-ranked sample's mean CA pLDDT over seeds 11-14, 8-bit: 1,400 90.04 -> 90.02 (seed range 89.91-90.13), 600 90.56 ->
 // 90.53 (90.47-90.71). K leans positive after the shift, it is not guaranteed positive. The mode is the process's precision
-// (fp8TriHopper), c = AF3_KSHIFT8 / AF3_KSHIFT16 (0: off; outside 0..16 ignored), and a replay with the half-accumulator plans
+// (fp8TriHopper), c = AF3_KSHIFT8 / AF3_KSHIFT16 (0: off; outside 0..16 / 0..32 ignored), and a replay with the half-accumulator plans
 // off (PV_HACC_OFF / HOLD) runs unshifted (its own folded rows: the shift is in the key).
-inline float kshiftEnv(const char* name, float unset = 4.f) {
+// 16-bit K, 1,000-1,408 tokens with the half-accumulator plan: c = 11 (1,400 16a2 trunk: -0.26..-0.35% against c = 4 on GH200,
+// -0.27% on SXM; 22 measured -0.55% but the scores' half accumulators overflow from c ~ 40 there, so 11 keeps 4x headroom; no
+// gain at 600). AF3_KSHIFT16 = c everywhere (0..32, 0 honoured), or AF3_KSHIFT16_BIG (c, default 11) from AF3_KSHIFT16_BIGN
+// tokens (default 1,000), per call.
+inline float kshiftEnv(const char* name, float unset = 4.f, float cmax = 16.f) {
   const char* e = getenv(name);
   if (!e) return unset;
   const float c = (float)atof(e);
-  return std::isfinite(c) && c >= 0.f && c <= 16.f ? c : 0.f;
+  return std::isfinite(c) && c >= 0.f && c <= cmax ? c : 0.f;
 }
-inline float qkvKShift() {
-  static const float c16 = kshiftEnv("AF3_KSHIFT16"), c8 = kshiftEnv("AF3_KSHIFT8");
+inline float qkvKShift(int n, bool haccPlan) {
+  static const bool set16 = getenv("AF3_KSHIFT16") != nullptr;
+  static const float c16 = kshiftEnv("AF3_KSHIFT16", 4.f, 32.f), c8 = kshiftEnv("AF3_KSHIFT8");
+  static const float big = kshiftEnv("AF3_KSHIFT16_BIG", 11.f, 32.f);
+  static const int bigN = getenv("AF3_KSHIFT16_BIGN") ? atoi(getenv("AF3_KSHIFT16_BIGN")) : 1000;
   if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return 0.f;
-  return (fp8TriHopper() ? c8 : c16) * (1.f / 32.f);
+  if (fp8TriHopper()) return c8 * (1.f / 32.f);
+  // (the automatic larger shift only inside the measured window: the half-accumulator plan active and n <= 1,408)
+  return (set16 ? c16 : (n >= bigN && n <= 1408 && haccPlan ? big : c16)) * (1.f / 32.f);
 }
 // V shift (level 2, fable): the V channels (rows 256..383) raised the same way, so the producers store (V + c) x vScale and the
 // flash's larger product, P [V | 1], sees a positive narrow-range B operand too. The softmax weights sum to 1, so the output is
@@ -1119,7 +1128,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     if (ggFold) {
       const half* wgF = foldZeroSumRows(go.Wq, gin90::NQ, 384, 128, go.gamma, go.beta);
       vShiftC = qkvVShift(fl90::pvHaccVScale(n, 4, 32, k8, q8));   // (the folded 384-row path only)
-      const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, qkvKShift(), vShiftC * (1.f / 32.f));
+      const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, qkvKShift(n, fl90::pvHaccVScale(n, 4, 32, k8, q8) != 1.f), vShiftC * (1.f / 32.f));
       if (k8 && q8 && goutE8On()) {
         auto wo8 = packGoE8(woutKm);
         auto wg8 = packGoE8(wgF);
