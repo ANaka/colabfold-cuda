@@ -222,7 +222,9 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 template <class TA, class TP>
 inline void triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
                           cudaDataType ta, cudaDataType tp) {
-  int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
+  // a multiple of 16 for a bf16 contraction everywhere: on the A100 an odd multiple of 8 runs it 12-23% slower than the next
+  // multiple of 16 (af3's pairtrack.cuh)
+  int Lp = std::is_same_v<TA, __nv_bfloat16> ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
   // the Hopper path's planes padded to 16 tokens: cuBLAS's contraction is up to 5% faster on rows of a multiple of 32 bytes (a GH200 at
   // 1,410 MHz: 3,000 tokens 21.64 ms a call on 3,000-wide planes, 20.50 on 3,008; 2,500: 12.43 on 2,504, 12.19 on 2,512)
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
