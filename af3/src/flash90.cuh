@@ -139,6 +139,7 @@ inline LF_TLS bool V8T_PACK = false;
 inline LF_TLS const uint8_t* KV16_BUF = nullptr;
 inline LF_TLS int KV16_L = 0, KV16_T = 0;
 inline LF_TLS bool BIAS_T = false;
+inline LF_TLS float V_SHIFT = 0.f;
 // AF3_PV8: 0 off, 3 row PV8T, 4 row+col PV8T, 5 row+col PV8T + skip FP16 V stores, 6 (default) packed 16 KiB K8+V8T single-TMA.
 inline int pv8Level() {
   static const int v = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 6;
@@ -163,6 +164,14 @@ inline bool pv8tWillConsume(int n, int heads, int D) {
   if (!fl192s) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && pl.vScaleK > 0;
+}
+inline bool kv816PackWillConsume(int n, int heads, int D) {
+  static const bool on = !(getenv("AF3_KV816_PACK") && !atoi(getenv("AF3_KV816_PACK")));
+  if (!on || PV_HACC_OFF || PV_HACC_HOLD) return false;
+  if (D != 32 || heads != 4 || n < 577 || n > 2048) return false;
+  if (pv8tWillConsume(n, heads, D)) return false;
+  const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
+  return pl.use4x3 && pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
 }
 inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
@@ -1209,7 +1218,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const uint8_t* v8tBuf = V8T_BUF; const int v8tL = V8T_L, v8tT = V8T_T; const bool v8tPack = V8T_PACK;
   const uint8_t* kv16Buf = KV16_BUF; const int kv16L = KV16_L, kv16T = KV16_T;
   const bool biasT = BIAS_T;
-  V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false;
+  const float vShift = V_SHIFT;
+  V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false; V_SHIFT = 0.f;
   using L = RBLay<R, NST, D, false, false, false, false>;
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "flash90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
@@ -1439,6 +1449,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                   { 128, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, l2p);
                   p.pv8tPack = true;
                   p.biasT = biasT;
+                  p.vShift = vShift;
+                }
+                if (vShift != 0.f && p.vShift == 0.f) {
+                  fprintf(stderr, "flash90: unconsumed V_SHIFT=%g (n=%d)\n", vShift, n); lfExit(1);
                 }
                 const int qtp4 = (qt1 + 3) / 4;
                 p.items = qtp4 * rg4 * heads;
@@ -1598,6 +1612,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                      { 64, 32, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, kvL2);
                       p.pv8t = true;
                     }
+                  } else if (kv16Buf && kv16L == n && rows == (size_t)n && (at & 3) == 0 && kv816PackWillConsume(n, heads, D)) {
+                    const size_t rg4Slice = (r + 3) >> 2;
+                    p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                    reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 128u,
+                                    { 128, (uint64_t)n, r }, { 128, (uint64_t)n * 128u },
+                                    { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
+                    p.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, kv16Buf + (at >> 2) * (size_t)kv16T * 98304u,
+                                   { 128, (uint64_t)kv16T * 768, (uint64_t)rg4Slice }, { 128, (uint64_t)kv16T * 98304 },
+                                   { 128, 192, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, kvL2);
+                    p.pv8t = false;
+                    p.pv8tPack = true;
+                    p.biasT = biasT;
                   }
                   const int qtp4 = (qt1 + 3) / 4;
                   p.items = qtp4 * rg4 * heads;

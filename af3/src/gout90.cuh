@@ -627,7 +627,8 @@ TR90_DEVI void stTile128(uint32_t base, const uint32_t (&a0)[16], const uint32_t
 #if !defined(LF_GOUT90_TU)
 // Prepack F16 SwiGLU W1 [128][1024] + W2 [512][128] into one contiguous half[24][128][64] in ring order
 __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
-                                 const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
+                                 const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst,
+                                 float kShift = 0.f, float vShift = 0.f) {
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
   const float a = g[k] * w;
@@ -637,28 +638,32 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
   __shared__ float pA[4], pB[4];
   if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
   __syncthreads();
-  const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
+  const float ks = (n >= 128 && n < 256) ? (kShift * (1.f / 32.f))
+                 : (n >= 256 && n < 384) ? (vShift * (1.f / 32.f)) : 0.f;
+  const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C) + ks;
   dst[(size_t)n * C + k] = __float2half_rn(a + delta);
 }
-inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b) {
+inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kShift = 0.f, float vShift = 0.f) {
   struct Key {
-    const half* w; int ldN, n0, N; const float *g, *b;
-    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b); }
+    const half* w; int ldN, n0, N; const float *g, *b; int ksKey, vsKey;
+    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ksKey, vsKey) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ksKey, o.vsKey); }
   };
   static LF_TLS std::map<Key, half*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
-  const Key key{ src, ldN, n0, N, g, b };
+  const int ksKey = (int)llroundf(kShift * 256.f);
+  const int vsKey = (int)llroundf(vShift * 256.f);
+  const Key key{ src, ldN, n0, N, g, b, ksKey, vsKey };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
   half* d; CK(cudaMalloc(&d, (size_t)N * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d);
+  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kShift, vShift);
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
-    foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d);
+    foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d, kShift, vShift);
     CK(cudaStreamSynchronize(side));
   }
   return made[key] = d;
@@ -744,7 +749,8 @@ inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
 }
 __global__ void packQkvE8PrK(const half* __restrict__ src, int ldN, int n0,
                              const float* __restrict__ g, const float* __restrict__ b,
-                             uint8_t* __restrict__ dstW, float* __restrict__ dstInvSc, float* __restrict__ dstBi) {
+                             uint8_t* __restrict__ dstW, float* __restrict__ dstInvSc, float* __restrict__ dstBi,
+                             float kShift = 0.f) {
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
   const float a = g[k] * w;
@@ -766,14 +772,14 @@ __global__ void packQkvE8PrK(const half* __restrict__ src, int ldN, int n0,
   dstW[(size_t)n * 128u + k] = *reinterpret_cast<const uint8_t*>(&e);
   if (k == 0) {
     dstInvSc[n] = (rowMx > 0.f) ? (rowMx * (1.f / (448.f * 32.f))) : (1.f / 32.f);
-    dstBi[n] = rowBi;
+    dstBi[n] = rowBi + ((n >= 128 && n < 256) ? kShift : 0.f);
   }
 }
 struct QkvE8PrPack { const uint8_t* w; const float* invSc; const float* bi; };
-inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const float* g, const float* b) {
+inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kShift = 0.f) {
   struct Key {
-    const half* w; int ldN, n0, N; const float *g, *b;
-    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b); }
+    const half* w; int ldN, n0, N; const float *g, *b; int ksKey;
+    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ksKey) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ksKey); }
   };
   static LF_TLS std::map<Key, QkvE8PrPack> cache;
   static LF_TLS bool hooked = false;
@@ -788,7 +794,8 @@ inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const fl
     });
     hooked = true;
   }
-  const Key key{ src, ldN, n0, N, g, b };
+  const int ksKey = (int)llroundf(kShift * 256.f);
+  const Key key{ src, ldN, n0, N, g, b, ksKey };
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   uint8_t* dW = nullptr; float *dSc = nullptr, *dBi = nullptr;
@@ -798,16 +805,25 @@ inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const fl
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
-    packQkvE8PrK<<<N, 128, 0, STREAM>>>(src, ldN, n0, g, b, dW, dSc, dBi);
+    packQkvE8PrK<<<N, 128, 0, STREAM>>>(src, ldN, n0, g, b, dW, dSc, dBi, kShift);
   } else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
-    packQkvE8PrK<<<N, 128, 0, side>>>(src, ldN, n0, g, b, dW, dSc, dBi);
+    packQkvE8PrK<<<N, 128, 0, side>>>(src, ldN, n0, g, b, dW, dSc, dBi, kShift);
     CK(cudaStreamSynchronize(side));
   }
   QkvE8PrPack res{ dW, dSc, dBi };
   cache[key] = res;
   return res;
+}
+inline float pairKShift() {
+  static const float ks = getenv("AF3_KSHIFT") ? (float)atof(getenv("AF3_KSHIFT")) : 4.f;
+  return (lfmath::allowApprox() && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF) ? ks : 0.f;
+}
+inline float pairVShift(int n, int heads, int D) {
+  static const float vs = getenv("AF3_VSHIFT") ? (float)atof(getenv("AF3_VSHIFT")) : 4.f;
+  if (!lfmath::allowApprox() || fl90::PV_HACC_HOLD || fl90::PV_HACC_OFF) return 0.f;
+  return fl90::kv16PackWillConsume(n, heads, D) ? vs : 0.f;
 }
 #endif
 

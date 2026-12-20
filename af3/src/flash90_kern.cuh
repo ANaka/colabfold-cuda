@@ -79,6 +79,7 @@ struct Params {
   bool pv8t = false;         // (--approx PV8T: p.mg holds pre-transposed e4m3 V^T [rows][T*128][64] SW64)
   bool pv8tPack = false;     // (--approx AF3_PV8>=6: p.mg holds packed 16 KiB [K8 SW32 | V8T SW64] per (rg4, t, h))
   bool biasT = false;        // (goutgGin90K wrote bias[h][k][q] contiguously with p.swap=false; consumer swaps TMA coords + ldmatrix.trans)
+  float vShift = 0.f;        // (--approx 16b V shift folded into Wv; subtracted in writeOut4x4 after 1/l normalization)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
 };
 
