@@ -686,6 +686,10 @@ inline bool gaa16aW32Short(int period) {
   static const bool on = !(getenv("AF3_GAA_16A_W32_SHORT") && !atoi(getenv("AF3_GAA_16A_W32_SHORT")));
   return on && !fp8TriHopper() && diffActBf16On() && period <= 2 * tri90::smCount();
 }
+inline bool gaa8aW32Short(int period) {
+  static const bool on = !(getenv("AF3_GAA_8A_W32_SHORT") && !atoi(getenv("AF3_GAA_8A_W32_SHORT")));
+  return on && fp8TriHopper() && diffActBf16On() && period <= 2 * tri90::smCount();
+}
 inline bool actBf16Eligible(int n, int krows, int C, size_t ldr, size_t ldn, bool tok, bool noResidual) {
   if (!diffActBf16On() || tok || noResidual || !DT_DEFER_LAST || ADA_RAW) return false;
   if (C != 768 || krows != 5 * n || n < 195 || n > 65535 || (ldr & 3) || (ldn & 3)) return false;
@@ -1911,7 +1915,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               using A = cuda::access_property;
               const uint64_t aProp = static_cast<uint64_t>((gaaL2 != 0) ? A{A::persisting{}} : A{});
               static const int gaaW32Env = getenv("AF3_GAA_W32") ? atoi(getenv("AF3_GAA_W32")) : -1;
-              const bool gaaW32 = gaaW32Env >= 0 ? (gaaW32Env != 0) : (period >= 384 && period > 2 * tri90::smCount());
+              const bool gaaW32 = gaaW32Env >= 0 ? (gaaW32Env != 0) : ((period >= 384 && period > 2 * tri90::smCount()) || gaa8aW32Short(period));
               if (gaaW32 && preCond) {
                 if constexpr (!R) {
                   if (DT_ACT_BF16) {

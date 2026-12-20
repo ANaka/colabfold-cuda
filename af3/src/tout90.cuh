@@ -1450,7 +1450,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       }
       const float vs = blk == 2 ? p.vs : 1.f;   // (V only: an exact power of two, 1 = the bytes as before)
       auto rndW = [](uint32_t w) -> uint32_t {
-        if constexpr (KVRND && !K8 && blk == 1) return kvRndConst<2>(w);
+        if constexpr (KVRND && !K8 && blk == 1) return w & 0xfff0fff0u;   // (claude #460: K4 truncation - drops four low fraction bits. Only a common K offset cancels in softmax; the error differs per key, even within a binade. Zero low bits cut MMA operand energy, no guard ALU)
         else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
         else return w;
       };

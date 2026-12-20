@@ -573,34 +573,32 @@ __global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Pa
 #pragma unroll
       for (int i = 0; i < 64; ++i) accP[i] = 0u;
       int prevSl = 0;
-      for (int ks = 0; ks < nStepsS; ++ks) {
+      auto stepKs = [&](auto sdTag) {
+        constexpr int SD = decltype(sdTag)::value;
         const int sl = lrStep % NST;
         const uint32_t ph = (lrStep / NST) & 1;
         barWait(lrFull + sl, ph);
         const uint64_t dA = desc128(aBase0 + (uint32_t)(sl * Lay3::LRB));
         const uint64_t dB = desc128(bBase0 + (uint32_t)(sl * Lay3::LRB));
         wgFence();
-        if (ks == 0) {
-          mmaN256_f16<0>(accP, dA, dB);
-          mmaN256_f16<1>(accP, dA + 2ull, dB + 2ull);
-          mmaN256_f16<1>(accP, dA + 4ull, dB + 4ull);
-          mmaN256_f16<1>(accP, dA + 6ull, dB + 6ull);
-        } else {
-          mmaN256_f16<1>(accP, dA, dB);
-          mmaN256_f16<1>(accP, dA + 2ull, dB + 2ull);
-          mmaN256_f16<1>(accP, dA + 4ull, dB + 4ull);
-          mmaN256_f16<1>(accP, dA + 6ull, dB + 6ull);
-        }
+        mmaN256_f16<SD>(accP, dA, dB);
+        mmaN256_f16<1>(accP, dA + 2ull, dB + 2ull);
+        mmaN256_f16<1>(accP, dA + 4ull, dB + 4ull);
+        mmaN256_f16<1>(accP, dA + 6ull, dB + 6ull);
         wgCommit();
-        if (ks > 0) {
+        if constexpr (SD == 1) {
           wgWait<1>();
           if (wlead) barArrive(lrEmpty + prevSl);
         }
         prevSl = sl;
         ++lrStep;
+      };
+      if (nStepsS > 0) {
+        stepKs(std::integral_constant<int, 0>{});
+        for (int ks = 1; ks < nStepsS; ++ks) stepKs(std::integral_constant<int, 1>{});
+        wgWait<0>();
+        if (wlead) barArrive(lrEmpty + prevSl);
       }
-      wgWait<0>();
-      if (wlead) barArrive(lrEmpty + prevSl);
 
       uint32_t pk[64];
 #pragma unroll
@@ -612,9 +610,9 @@ __global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Pa
           pk[jl * 8 + 4 + db] = accP[cb * 2 + 1];
         }
 
-#pragma unroll
-      for (int b = 0; b < 4; ++b) {
-        if (cg > 0 || b > 0) asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+      auto stepB = [&](int b, auto sdTag) {
+        constexpr int SD = decltype(sdTag)::value;
+        if constexpr (SD == 1) asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
         if (wiw == b) {
           const int r = lane & 7, mq = lane >> 3;
           const uint32_t aLo = myP_u + (uint32_t)(r * 128 + ((mq ^ r) << 4));
@@ -638,21 +636,25 @@ __global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Pa
         const uint64_t dA = desc128(myP_u);
         const uint64_t dB = desc128(wBase0 + (uint32_t)(sl * Lay3::WB));
         wgFence();
-        if (cg == 0 && b == 0) {
-          mmaN128<0>(accOut, dA, dB);
-          mmaN128<1>(accOut, dA + 2ull, dB + 2ull);
-          mmaN128<1>(accOut, dA + 4ull, dB + 4ull);
-          mmaN128<1>(accOut, dA + 6ull, dB + 6ull);
-        } else {
-          mmaN128<1>(accOut, dA, dB);
-          mmaN128<1>(accOut, dA + 2ull, dB + 2ull);
-          mmaN128<1>(accOut, dA + 4ull, dB + 4ull);
-          mmaN128<1>(accOut, dA + 6ull, dB + 6ull);
-        }
+        mmaN128<SD>(accOut, dA, dB);
+        mmaN128<1>(accOut, dA + 2ull, dB + 2ull);
+        mmaN128<1>(accOut, dA + 4ull, dB + 4ull);
+        mmaN128<1>(accOut, dA + 6ull, dB + 6ull);
         wgCommit();
         wgWait<0>();
         if (wlead) barArrive(wEmpty + sl);
         ++wStep;
+      };
+      if (cg == 0) {
+        stepB(0, std::integral_constant<int, 0>{});
+        stepB(1, std::integral_constant<int, 1>{});
+        stepB(2, std::integral_constant<int, 1>{});
+        stepB(3, std::integral_constant<int, 1>{});
+      } else {
+        stepB(0, std::integral_constant<int, 1>{});
+        stepB(1, std::integral_constant<int, 1>{});
+        stepB(2, std::integral_constant<int, 1>{});
+        stepB(3, std::integral_constant<int, 1>{});
       }
     }
 

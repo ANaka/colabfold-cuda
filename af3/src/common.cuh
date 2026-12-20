@@ -2623,9 +2623,10 @@ __device__ __forceinline__ half wRoundH(half h, int rnd) {
 // C169: 5 mantissa bits kept; 0 off everywhere; the diffusion sites), AF3_WROUND16_TRUNK = the trunk site's t (default 3), AF3_WROUND16_SITES = mask (default 31); 0 unless
 // level 2 in a 16-bit process
 // KVRND16 + PTRIM16 (claude / Fable #439B / ChatGPT, level 2, 16-bit pair stack only):
-// - KVRND16: compile-time immediate packed RNE on f16x2 K (t=2) and V (t=5) at toutGin90K / goutgGin90K epilogues (Q identity),
-//   with ChatGPT's 3-op pair-wide finite/NaN guard (|x| < 64512 = 0x7be0).
-// - PTRIM16: compile-time 1-AND truncation (& 0xfff8fff8u, t=3, 4 kept bits) on bf16 triangle-mult a/b planes at tin90K P16
+// - KVRND16: compile-time 1-AND K4 truncation (& 0xfff0fff0u, drops 4 low fraction bits; shift 22 automatic at 1000..1408
+//   with haccPlan, shift 4 below; only a common K offset cancels in softmax) and packed RNE on f16x2 V (t=5) with ChatGPT's
+//   3-op pair-wide finite/NaN guard (|x| < 64512 = 0x7be0) at toutGin90K / goutgGin90K epilogues (Q identity).
+// - PTRIM16: compile-time 1-AND truncation (& 0xfffcfffcu, t=2, 5 kept bits) on bf16 triangle-mult a/b planes at tin90K P16
 //   and toutgTin90K16_3WG (LN_c absorbs the common gain).
 // - Both dispatched via template specializations (zero register/codegen overhead when off or below AF3_RND16_MIN, default 400).
 inline int rnd16Min() { static const int v = getenv("AF3_RND16_MIN") ? atoi(getenv("AF3_RND16_MIN")) : 400; return v; }
