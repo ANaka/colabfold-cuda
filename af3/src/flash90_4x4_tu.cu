@@ -2067,7 +2067,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   const bool useV8tPack = useV8t && p.pv8tPack;
   if (gatherE8 && !useV8tPack) { fprintf(stderr, "flash90_4x4: gatherE8 requires V8T_M == 2\n"); exit(1); }
   const int grid = std::min(p.items, sms);
-  const bool balOn = (flBal == 1) || (flBal == 2 && !useApprox);
+  const bool balOn = (flBal == 1) || (flBal == 2 && (!useApprox || p.n <= 448));
   BalSched bal = balOn ? computeBalSched(p.n, p.items, grid) : BalSched{};
   const int kvFirstVal = flKvFirst >= 0 ? flKvFirst : (useV8tPack ? 0 : 1);
   bal.kvFirst = (fl8_3w >= 2 || (fl8_3w == 1 && useApprox)) ? 3 : kvFirstVal;
@@ -2078,7 +2078,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   static const int fl8Pair8 = getenv("AF3_FL8_PAIR8") ? atoi(getenv("AF3_FL8_PAIR8")) : 1;
   static const int fl4x4Pdl = getenv("AF3_FL4X4_PDL") ? atoi(getenv("AF3_FL4X4_PDL")) : -1;
   const bool pdlUse = usePdl && (fl4x4Pdl >= 0 ? (fl4x4Pdl != 0) : (p.n < 900));
-  const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) : (p.n >= fl8QwgMinN);
+  const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) : (p.n >= fl8QwgMinN || (useV8tPack && p.n >= 385 && p.n <= 448));
   const int qt1 = (p.n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const bool usePair8Shape = (fl8Pair8 > 0) && !st.on && qt1 >= 10 && ((qt1 & 3) == 2) && rg4 >= 2 && ((rg4 & 1) == 0);
   const bool usePair8 = usePair8Shape && useV8tPack && (useQwg8 || fl8Pair8 >= 2 || qt1 == 10);

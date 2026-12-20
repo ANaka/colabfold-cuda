@@ -49,6 +49,21 @@ inline int pvHaccVScaleK() {
   static const int kEnv = getenv("AF3_FL_PV_VSCALE_K") ? atoi(getenv("AF3_FL_PV_VSCALE_K")) : 5;
   return kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
 }
+inline int pv8Level() {
+  static const int v = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 6;
+  return v;
+}
+inline bool fl8_4x4_400On() {
+  static const int v = getenv("AF3_FL8_4X4_400") ? atoi(getenv("AF3_FL8_4X4_400")) : 1;
+  return v != 0;
+}
+inline bool pv8ApproxOn() {
+#if defined(LF_FLASH90_TU)
+  return approxOn();
+#else
+  return lfmath::allowApprox();
+#endif
+}
 inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   PvHaccPlan pl{};
   if (D != 32 || heads != 4 || PV_HACC_OFF || PV_HACC_HOLD) return pl;
@@ -66,6 +81,17 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   static const int keepKvMaxN16 = getenv("AF3_FL_KEEPKV_MAX_N16") ? atoi(getenv("AF3_FL_KEEPKV_MAX_N16")) : 448;
   static const int keepKvMaxN8 = getenv("AF3_FL_KEEPKV_MAX_N8") ? atoi(getenv("AF3_FL_KEEPKV_MAX_N8")) : 448;
   if (keepKvHaccEnv != 0 && (!k8 || q8)) {
+    static const bool fl192s400 = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
+    if (k8 && q8 && pv8ApproxOn() && fl8_4x4_400On() && fl192s400 && pv8Level() >= 6 && n >= 385 && n <= 448) {
+      const int vk = pvHaccVScaleK();
+      if (vk > 0) {
+        pl.mode = 2;
+        pl.use4x3 = true;
+        pl.use4x4 = true;
+        pl.vScaleK = vk;
+        return pl;
+      }
+    }
     const int maxN = k8 ? keepKvMaxN8 : keepKvMaxN16;
     if (n >= keepKvMinN && n <= maxN) {
       pl.mode = 2;
@@ -141,10 +167,6 @@ inline LF_TLS int KV16_L = 0, KV16_T = 0;
 inline LF_TLS bool BIAS_T = false;
 inline LF_TLS float V_SHIFT = 0.f;
 // AF3_PV8: 0 off, 3 row PV8T, 4 row+col PV8T, 5 row+col PV8T + skip FP16 V stores, 6 (default) packed 16 KiB K8+V8T single-TMA.
-inline int pv8Level() {
-  static const int v = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 6;
-  return v;
-}
 inline bool kv16PackWillConsume(int n, int heads, int D) {
   static const bool on = !(getenv("AF3_KV16_PACK") && !atoi(getenv("AF3_KV16_PACK")));
   if (!on || PV_HACC_OFF || PV_HACC_HOLD) return false;
@@ -153,13 +175,10 @@ inline bool kv16PackWillConsume(int n, int heads, int D) {
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
 }
 inline bool pv8tWillConsume(int n, int heads, int D) {
-#if defined(LF_FLASH90_TU)
-  const bool ap = approxOn();
-#else
-  const bool ap = lfmath::allowApprox();
-#endif
+  const bool ap = pv8ApproxOn();
   if (pv8Level() < 3 || !ap || PV_HACC_OFF || PV_HACC_HOLD) return false;
-  if (D != 32 || heads != 4 || n < 577 || n > 2048) return false;
+  const int minN = fl8_4x4_400On() ? 385 : 577;
+  if (D != 32 || heads != 4 || n < minN || n > 2048) return false;
   static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
   if (!fl192s) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
@@ -1518,7 +1537,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               else mixedQueries<true, 11, 48>(p);
               continue;
             }
-            if (mixed) {
+            if (mixed && !(fl8_4x4_400On() && p.approx && n >= 385 && n <= 448)) {
               if (qt1 == 5 && (n - 1) % BK < 16) {
                 // OPUS 765f0560 FIXED5 (K8 && Q8): MIXED Q uses p.mk8, so reuse unused p.mq8 (tail K {32,16,1} SW32) and p.mg (tail V {32,16,1} SW64).
                 p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
@@ -1527,7 +1546,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               oddQueries<true>(p, qt1);
               continue;
             }
-            if (rb && n <= 512) {
+            if (rb && n <= 512 && !(fl8_4x4_400On() && p.approx && n >= 385 && n <= 448)) {
               // Measured on H100 PCIe. Both schedules use the same TMA boxes for a short final
               // key tile. Keep a separate dynamic shared-memory attribute for each specialization.
               auto resident = [&](auto paired, unsigned blocks) {
@@ -1574,7 +1593,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             static const int  s8RhEnv   = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;
             static const int  s8L2pEnv  = getenv("AF3_FL_S8_4X2_L2P") ? atoi(getenv("AF3_FL_S8_4X2_L2P")) : -1;
             if (s8_4x2Env && sms >= 114 && heads == 4 &&
-                ((n >= 769) || (s600_4x2 && n >= 577 && n <= 640)) && qt1 >= 4) {
+                ((n >= 769) || (s600_4x2 && n >= 577 && n <= 640) ||
+                 (fl8_4x4_400On() && p.approx && n >= 385 && n <= 448)) && qt1 >= 4) {
               const int last = (n - 1) % BK + 1;
               const PvHaccPlan pl8 = pvHaccPlan(n, heads, D, true, true);
               const bool use4x3_8 = pl8.use4x3;

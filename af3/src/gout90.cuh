@@ -2949,10 +2949,11 @@ inline bool gt3Ab() { static const bool on = !(getenv("AF3_GT3_AB") && !atoi(get
 inline bool gt3Use(int tiles, int sms) {
   static const int env = getenv("AF3_GT3") ? atoi(getenv("AF3_GT3")) : -1;
   if (env >= 0) return env != 0;
-  if (sms <= 114 && tiles < 4500) return false;
+  const bool ap = lfmath::allowApprox();
+  if (sms <= 114 && tiles < (ap ? 2400 : 4500)) return false;
   const int p2 = (tiles + 1) / 2, p3 = (tiles + 2) / 3;
   const int w2 = (p2 + sms - 1) / sms, w3 = (p3 + sms - 1) / sms;
-  return w3 >= 3 && 143 * w3 < 100 * w2;
+  return w3 >= 3 && (ap ? (136 * w3 < 100 * w2) : (143 * w3 < 100 * w2));
 }
 inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
