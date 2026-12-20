@@ -2468,6 +2468,7 @@ inline LF_TLS cudaStream_t S = nullptr;
 inline LF_TLS cublasHandle_t H2 = nullptr;
 inline LF_TLS cudaEvent_t forkEv = nullptr, joinEv = nullptr;
 inline LF_TLS bool pending = false;
+inline LF_TLS int slot = 0;                          // (the logits' slot the next forked track reads: R99)
 inline void ensure() {
   if (S) return;
   CK(cudaStreamCreateWithFlags(&S, cudaStreamNonBlocking));
@@ -2489,7 +2490,6 @@ struct Private { Private() { SCRATCH_NS = "side."; } ~Private() { SCRATCH_NS = n
 template <class T>
 void singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
                  const std::string& B, const float* extraBias = nullptr, int shardLo = -1) {
-  sidetrack::join();      // (the block before's track: it writes the single and reads the logits this one writes)
   // shardLo >= 0: several GPUs on a sharded pair (sharded.cuh) - `pair` is this rank's slab, rows from shardLo; the
   // query-row blocks are this rank's rows, their outputs all-gathered
   // a bf16 pair (PAIR16) is read here only for the pair logits; everything else is the f32 single
@@ -2514,6 +2514,7 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
   const bool sharded = shardLo >= 0;
   if (sharded && extraBias) { fprintf(stderr, "sharded pair: no extra single-attention bias\n"); lfExit(1); }
   if ((shortPair(pairs, C) && !extraBias) || sharded) {
+    sidetrack::join();      // (the block before's track, if one was forked: it writes the single this reads)
     int R = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)heads * n)));
     const int qlo = sharded ? shardLo : 0, qhi = sharded ? shardLo + sh::storedRows(n, mg::RANK) : n;
     float* pl = scratch<float>("st.pl", (size_t)heads * R * n);
@@ -2581,7 +2582,12 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
   const bool side = sidetrack::ON && !STAGES && !parallel && pairs * heads * sizeof(float) < SHARED_MIN;
   std::optional<sidetrack::Private> priv; std::optional<sidetrack::Fork> fork;
   if (side) { sidetrack::ensure(); priv.emplace(); }
-  float* pl = scratch<float>("st.pl", pairs * heads);
+  // (merge review R99: forked, the logits alternate between two slots - the block before's track may still read the other
+  // one - and this block waits for that track only after its logits, which read the pair, are taken: before the single
+  // is read. Unforked, it waits first, as the slot is the one every block shares)
+  else sidetrack::join();
+  float* pl = scratch<float>(side ? (sidetrack::slot ? "st.pl1" : "st.pl0") : "st.pl", pairs * heads);
+  if (side) sidetrack::slot ^= 1;
   bool fused = false, extraFused = false;
   if constexpr (std::is_same_v<T, half>) {
     if (C == 128 && heads == 16) {     // one kernel: LN, the projection, the head-major layout
@@ -2611,7 +2617,7 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
     logitsLayoutK<<<blocks(pairs * heads), 256, 0, STREAM>>>(flat, pl, pairs, heads);
   }
   if (extraBias && !extraFused) addBiasHeadsK<<<blocks((pairs & 3) == 0 ? (pairs >> 2) : pairs), 256, 0, STREAM>>>(pl, extraBias, pairs, heads);
-  if (side) fork.emplace();        // (the pair read: the rest on the second stream)
+  if (side) { sidetrack::join(); fork.emplace(); }      // (the pair read: the rest on the second stream, after the block before's)
   // the scores' and probabilities' rows padded to a multiple of 8 in f16, and P V's K with them (P's padded columns
   // and qkvg's padded rows zero): at a token count that is not one, cuBLAS took both GEMMs on its align-1 kernels
   const int ldn = std::is_same_v<T, half> ? (n + 7) / 8 * 8 : n;
