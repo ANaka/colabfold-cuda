@@ -2770,7 +2770,7 @@ inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* 
   const bool useVt = (vt != nullptr && ntok > 0 && nVgN == 8);
   const int nVtPerSmp = useVt ? ((ntok + BM_VG - 1) / BM_VG) : 0;
   const int nGRows = (M + BM_VG - 1) / BM_VG;
-  const bool vtContAuto = (M / std::max(ntok, 1)) * nVtPerSmp > nGRows + 3;
+  const bool vtContAuto = (M / std::max(ntok, 1)) * nVtPerSmp >= nGRows + 3;
   const bool vtCont = useVt && (PERSIST > 0) && ((ntok & 7) == 0) && (vtContEnv >= 0 ? (vtContEnv != 0) : vtContAuto);
   const int nVtBlocks = (useVt && !vtCont) ? (4 * (M / ntok) * nVtPerSmp) : 0;
   const int nGBlocks = (useVt && !vtCont) ? (4 * nGRows) : (nVgN * nGRows);
@@ -3157,6 +3157,7 @@ qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p) {
 DG90_IMPL void launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc,
                               half* out, int M, int NQ, uint8_t* vt = nullptr, int ntok = 0,
                               uint8_t* qk8 = nullptr, const float* qBiasSc = nullptr) {
+  static const int sms = [] { int d = 0, s = 114; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, d)); return s; }();
   constexpr int BM = 144, ST = 4;
   constexpr int smem = ST * (192 + BM) * 128 + 3 * 18432 + 256;
   const int nN = NQ / 192;
@@ -3164,7 +3165,7 @@ DG90_IMPL void launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float*
   const bool useVt = (vt != nullptr && ntok > 0 && nN == 16);
   const int nVtPerSmp = useVt ? ((ntok + BM - 1) / BM) : 0;
   const int nGRows = (M + BM - 1) / BM;
-  const bool vtContAuto = (M / std::max(ntok, 1)) * nVtPerSmp > nGRows + 3;
+  const bool vtContAuto = (M / std::max(ntok, 1)) * nVtPerSmp >= nGRows + 3;
   const bool vtCont = useVt && ((ntok & 7) == 0) && (vtContEnv >= 0 ? (vtContEnv != 0) : vtContAuto);
   const int nVtBlocks = (useVt && !vtCont) ? (4 * (M / ntok) * nVtPerSmp) : 0;
   const int nOtherBlocks = (useVt && !vtCont) ? ((nN - 4) * nGRows) : (nN * nGRows);
@@ -3187,7 +3188,6 @@ DG90_IMPL void launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float*
   p.krows = useVt ? ((M / ntok) * ntok) : M;
   p.vtCont = vtCont ? 1 : 0;
   p.nBlocks = nBlocks; p.nN = nN;
-  static const int sms = [] { int d = 0, s = 114; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, d)); return s; }();
   static LF_TLS bool attrAllE8 = false;
   if (!attrAllE8) {
     CK(cudaFuncSetAttribute(qkvAllE8_144WsPersistK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
