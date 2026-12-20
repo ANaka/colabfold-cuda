@@ -214,10 +214,10 @@ static_assert(LayG<2, 2>::SMEM <= 232448, "toutg90 shared memory");
 // LN(x) W = n(x) (diag(g) W) + (b W): a LayerNorm's scale folded into the weight after it, its offset into a bias (f32), so
 // the kernel normalises with one FMA an element and no scale/offset loads. (AF3_TOUT_FOLD=0: the scale and offset in the kernel)
 __global__ void foldLnK(const half* __restrict__ w, const float* __restrict__ g, const float* __restrict__ b, const float* __restrict__ bias0,
-                        half* __restrict__ t, float* __restrict__ bias) {
+                        half* __restrict__ t, float* __restrict__ bias, int dropBits = 0) {
   const int n = blockIdx.x, k = threadIdx.x;                         // a block an output column, a thread an input channel
   const float wk = __half2float(w[(size_t)k * C + n]);
-  t[(size_t)n * C + k] = __float2half_rn(g[k] * wk);                  // K-major: [n][k]
+  t[(size_t)n * C + k] = ptc::roundF16Drop(__float2half_rn(g[k] * wk), dropBits);                  // K-major: [n][k]
   float v = b[k] * wk;
 #pragma unroll
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
@@ -229,15 +229,16 @@ __global__ void foldLnK(const half* __restrict__ w, const float* __restrict__ g,
 struct Folded { const half* w; const float* bias; };
 // made once a (weight, scale) pair and forgotten with the other derived weights (the weights are the model's, never a job's)
 inline Folded foldLn(const half* w, const float* g, const float* b, const float* bias0) {
-  struct Key { const half* w; const float* g; const float* b; const float* z; bool operator<(const Key& o) const {
-    return std::tie(w, g, b, z) < std::tie(o.w, o.g, o.b, o.z); } };
+  struct Key { const half* w; const float* g; const float* b; const float* z; int drop; bool operator<(const Key& o) const {
+    return std::tie(w, g, b, z, drop) < std::tie(o.w, o.g, o.b, o.z, o.drop); } };
   static LF_TLS std::map<Key, std::pair<half*, float*>> made;       // (one allocation a pair: the weight, then its bias)
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second.first, STREAM)); made.clear(); });
     hooked = true;
   }
-  const Key key{ w, g, b, bias0 };
+  const int drop = ptc::f16WeightDropBits(2);
+  const Key key{ w, g, b, bias0, drop };
   auto it = made.find(key);
   if (it != made.end()) return { it->second.first, it->second.second };
   half* t;
@@ -246,11 +247,11 @@ inline Folded foldLn(const half* w, const float* g, const float* b, const float*
   // (outside a capture on the fold's stream, else on a stream of its own, waited for: ptc::kMajor's rule)
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldLnK<<<C, C, 0, STREAM>>>(w, g, b, bias0, t, bias);
+  if (cap == cudaStreamCaptureStatusNone) foldLnK<<<C, C, 0, STREAM>>>(w, g, b, bias0, t, bias, drop);
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
-    foldLnK<<<C, C, 0, side>>>(w, g, b, bias0, t, bias);
+    foldLnK<<<C, C, 0, side>>>(w, g, b, bias0, t, bias, drop);
     CK(cudaStreamSynchronize(side));
   }
   made[key] = { t, bias };
@@ -2044,11 +2045,13 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, lm >= 2 ? fg.w : ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                        { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   }
+  const bool wantRowV8tPack  = fl90::pv8Level() >= 6 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32);
   const bool wantRowKv16Pack = !FUSE_GIN.k8 && !useEdge && fl90::kv16PackWillConsume(L, FUSE_GIN.heads, 32);
   const float vShift16 = (wantRowKv16Pack && lm == 3) ? gout90::pairVShift(L, FUSE_GIN.heads, 32) : 0.f;
+  const float vShift8  = (wantRowV8tPack  && lm == 3) ? gout90::pairVShift8(L, FUSE_GIN.heads, 32) : 0.f;
   if (lm == 3) {
     if (goE8 && (tgQkvE8Env > 0 ? (tgQkvE8Env >= 2 || L >= 384) : false)) {
-      auto qkv8 = gout90::packQkvE8Pr(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, gout90::pairKShift());
+      auto qkv8 = gout90::packQkvE8Pr(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, gout90::pairKShift(), vShift8);
       auto wb8  = gout90::packQkvE8Pr(FUSE_GIN.Wb, 16, 0, 4, FUSE_GIN.g_gin, FUSE_GIN.b_gin);
       if (qkv8.w && wb8.w) {
         p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkv8.w,
@@ -2060,7 +2063,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       }
     }
     if (!qkvE8) {
-      const half* wqF = gout90::foldZeroSumRows(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, gout90::pairKShift(), vShift16);
+      const half* wqF = gout90::foldZeroSumRows(FUSE_GIN.Wq, gin90::NQ, 0, 384, FUSE_GIN.g_gin, FUSE_GIN.b_gin, FUSE_GIN.k8 ? gout90::pairKShift() : gout90::pairKShift16(L), FUSE_GIN.k8 ? vShift8 : vShift16);
       p.wbKm = gout90::foldZeroSumRows(FUSE_GIN.Wb, 16, 0, 8, FUSE_GIN.g_gin, FUSE_GIN.b_gin);
       p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wqF,
                            { (uint64_t)C, 384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -2121,6 +2124,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
         p.v8t = true;
         p.v8tOnly = (pv8 >= 5);
         fl90::V8T_BUF = buf; fl90::V8T_L = L; fl90::V8T_T = T; fl90::V8T_PACK = pack;
+        fl90::V_SHIFT = pack ? vShift8 : 0.f;
       }
     } else if (FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::kv816PackWillConsume(L, FUSE_GIN.heads, 32)) {
       const int T = (L + 63) / 64;

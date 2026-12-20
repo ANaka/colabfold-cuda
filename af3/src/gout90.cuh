@@ -628,7 +628,7 @@ TR90_DEVI void stTile128(uint32_t base, const uint32_t (&a0)[16], const uint32_t
 // Prepack F16 SwiGLU W1 [128][1024] + W2 [512][128] into one contiguous half[24][128][64] in ring order
 __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
                                  const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst,
-                                 float kShift = 0.f, float vShift = 0.f) {
+                                 float kShift = 0.f, float vShift = 0.f, int dropBits = 0) {
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
   const float a = g[k] * w;
@@ -641,49 +641,50 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
   const float ks = (n >= 128 && n < 256) ? (kShift * (1.f / 32.f))
                  : (n >= 256 && n < 384) ? (vShift * (1.f / 32.f)) : 0.f;
   const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C) + ks;
-  dst[(size_t)n * C + k] = __float2half_rn(a + delta);
+  dst[(size_t)n * C + k] = ptc::roundF16Drop(__float2half_rn(a + delta), dropBits);
 }
 inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kShift = 0.f, float vShift = 0.f) {
   struct Key {
-    const half* w; int ldN, n0, N; const float *g, *b; int ksKey, vsKey;
-    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ksKey, vsKey) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ksKey, o.vsKey); }
+    const half* w; int ldN, n0, N; const float *g, *b; int ksKey, vsKey, drop;
+    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ksKey, vsKey, drop) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ksKey, o.vsKey, o.drop); }
   };
   static LF_TLS std::map<Key, half*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
   const int ksKey = (int)llroundf(kShift * 256.f);
   const int vsKey = (int)llroundf(vShift * 256.f);
-  const Key key{ src, ldN, n0, N, g, b, ksKey, vsKey };
+  const int drop = ptc::f16WeightDropBits(2);
+  const Key key{ src, ldN, n0, N, g, b, ksKey, vsKey, drop };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
   half* d; CK(cudaMalloc(&d, (size_t)N * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kShift, vShift);
+  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kShift, vShift, drop);
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
-    foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d, kShift, vShift);
+    foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d, kShift, vShift, drop);
     CK(cudaStreamSynchronize(side));
   }
   return made[key] = d;
 }
 // Prepack F16 SwiGLU W1 [128][1024] + W2 [512][128] into one contiguous half[24][128][64] in ring order
-__global__ void packF16RingK(const half* __restrict__ w1, const half* __restrict__ w2, half* __restrict__ dst) {
+__global__ void packF16RingK(const half* __restrict__ w1, const half* __restrict__ w2, half* __restrict__ dst, int dropBits = 0) {
   const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   if (idx >= 24 * 128 * 64) return;
   const int slot = idx >> 13, rem = idx & 8191, r = rem >> 6, c = rem & 63;
   const int j = slot / 3, h = slot - 3 * j;
   if (h < 2) {
-    dst[idx] = w1[(size_t)(64 * (r >> 6) + c) * 1024 + (size_t)(h * 512 + 64 * j + (r & 63))];
+    dst[idx] = ptc::roundF16Drop(w1[(size_t)(64 * (r >> 6) + c) * 1024 + (size_t)(h * 512 + 64 * j + (r & 63))], dropBits);
   } else {
-    dst[idx] = w2[(size_t)(64 * j + c) * 128 + (size_t)r];
+    dst[idx] = ptc::roundF16Drop(w2[(size_t)(64 * j + c) * 128 + (size_t)r], dropBits);
   }
 }
 // Direct zero-sum shifted-LN (c = 0.25) pack for F16 SwiGLU ring: folds gmT/btT into W1 with zero extra allocation.
 // Launch <<<1536, 128>>>: blocks 0..1023 fold W1 column n across k=0..127; blocks 1024..1535 copy W2 unchanged.
 __global__ void packF16RingFoldK(const half* __restrict__ w1, const half* __restrict__ w2,
-                                 const float* __restrict__ gmT, const float* __restrict__ btT, half* __restrict__ dst) {
+                                 const float* __restrict__ gmT, const float* __restrict__ btT, half* __restrict__ dst, int dropBits = 0) {
   const int blk = (int)blockIdx.x, t = (int)threadIdx.x;
   if (blk < 1024) {
     const int n = blk, k = t;
@@ -696,10 +697,10 @@ __global__ void packF16RingFoldK(const half* __restrict__ w1, const half* __rest
     if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
     __syncthreads();
     const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / 128.f);
-    dst[(size_t)(3 * ((n >> 6) & 7) + (n >> 9)) * 8192 + (size_t)((k >> 6) * 64 + (n & 63)) * 64 + (k & 63)] = __float2half_rn(a + delta);
+    dst[(size_t)(3 * ((n >> 6) & 7) + (n >> 9)) * 8192 + (size_t)((k >> 6) * 64 + (n & 63)) * 64 + (k & 63)] = ptc::roundF16Drop(__float2half_rn(a + delta), dropBits);
   } else {
     const int k = blk - 1024, r = t;
-    dst[(size_t)(3 * (k >> 6) + 2) * 8192 + (size_t)64 * r + (k & 63)] = w2[(size_t)k * 128 + r];
+    dst[(size_t)(3 * (k >> 6) + 2) * 8192 + (size_t)64 * r + (k & 63)] = ptc::roundF16Drop(w2[(size_t)k * 128 + r], dropBits);
   }
 }
 // w [N][K] f16 (kMajor) -> out [rows of rowBytes]: row (n0 + n) holds K e4m3 bytes of w[n][k0 + perm(k)] x scale, zero-padded
@@ -750,7 +751,7 @@ inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
 __global__ void packQkvE8PrK(const half* __restrict__ src, int ldN, int n0,
                              const float* __restrict__ g, const float* __restrict__ b,
                              uint8_t* __restrict__ dstW, float* __restrict__ dstInvSc, float* __restrict__ dstBi,
-                             float kShift = 0.f) {
+                             float kShift = 0.f, float vShift = 0.f) {
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
   const float a = g[k] * w;
@@ -772,14 +773,15 @@ __global__ void packQkvE8PrK(const half* __restrict__ src, int ldN, int n0,
   dstW[(size_t)n * 128u + k] = *reinterpret_cast<const uint8_t*>(&e);
   if (k == 0) {
     dstInvSc[n] = (rowMx > 0.f) ? (rowMx * (1.f / (448.f * 32.f))) : (1.f / 32.f);
-    dstBi[n] = rowBi + ((n >= 128 && n < 256) ? kShift : 0.f);
+    const float sh = (n >= 128 && n < 256) ? kShift : ((n >= 256 && n < 384) ? vShift : 0.f);
+    dstBi[n] = rowBi + sh;
   }
 }
 struct QkvE8PrPack { const uint8_t* w; const float* invSc; const float* bi; };
-inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kShift = 0.f) {
+inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kShift = 0.f, float vShift = 0.f) {
   struct Key {
-    const half* w; int ldN, n0, N; const float *g, *b; int ksKey;
-    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ksKey) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ksKey); }
+    const half* w; int ldN, n0, N; const float *g, *b; int ksKey, vsKey;
+    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ksKey, vsKey) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ksKey, o.vsKey); }
   };
   static LF_TLS std::map<Key, QkvE8PrPack> cache;
   static LF_TLS bool hooked = false;
@@ -795,7 +797,8 @@ inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const fl
     hooked = true;
   }
   const int ksKey = (int)llroundf(kShift * 256.f);
-  const Key key{ src, ldN, n0, N, g, b, ksKey };
+  const int vsKey = (int)llroundf(vShift * 256.f);
+  const Key key{ src, ldN, n0, N, g, b, ksKey, vsKey };
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   uint8_t* dW = nullptr; float *dSc = nullptr, *dBi = nullptr;
@@ -805,11 +808,11 @@ inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const fl
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
-    packQkvE8PrK<<<N, 128, 0, STREAM>>>(src, ldN, n0, g, b, dW, dSc, dBi, kShift);
+    packQkvE8PrK<<<N, 128, 0, STREAM>>>(src, ldN, n0, g, b, dW, dSc, dBi, kShift, vShift);
   } else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
-    packQkvE8PrK<<<N, 128, 0, side>>>(src, ldN, n0, g, b, dW, dSc, dBi, kShift);
+    packQkvE8PrK<<<N, 128, 0, side>>>(src, ldN, n0, g, b, dW, dSc, dBi, kShift, vShift);
     CK(cudaStreamSynchronize(side));
   }
   QkvE8PrPack res{ dW, dSc, dBi };
@@ -820,10 +823,19 @@ inline float pairKShift() {
   static const float ks = getenv("AF3_KSHIFT") ? (float)atof(getenv("AF3_KSHIFT")) : 4.f;
   return (lfmath::allowApprox() && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF) ? ks : 0.f;
 }
+inline float pairKShift16(int n) {
+  static const float ks16 = getenv("AF3_KSHIFT16") ? (float)atof(getenv("AF3_KSHIFT16")) : 22.f;
+  return (lfmath::allowApprox() && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF && n >= 960) ? ks16 : pairKShift();
+}
 inline float pairVShift(int n, int heads, int D) {
   static const float vs = getenv("AF3_VSHIFT") ? (float)atof(getenv("AF3_VSHIFT")) : 4.f;
   if (!lfmath::allowApprox() || fl90::PV_HACC_HOLD || fl90::PV_HACC_OFF) return 0.f;
   return fl90::kv16PackWillConsume(n, heads, D) ? vs : 0.f;
+}
+inline float pairVShift8(int n, int heads, int D) {
+  static const float vs8 = getenv("AF3_VSHIFT8") ? (float)atof(getenv("AF3_VSHIFT8")) : 3.f;
+  if (vs8 == 0.f || !lfmath::allowApprox() || fl90::PV_HACC_HOLD || fl90::PV_HACC_OFF) return 0.f;
+  return (fl90::pv8Level() >= 6 && fl90::pv8tWillConsume(n, heads, D)) ? vs8 : 0.f;
 }
 #endif
 
@@ -2930,21 +2942,22 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   const bool gtOpt = gtOptEnv && !ft.relu && !go.qb && !ob && pkOn;
   const bool gtWpack = gtOpt && !e8 && gtWpackEnv;
   const bool gtFold = GT_ALU && gtWpack && gtFoldEnv;
-  static LF_TLS std::map<std::tuple<const half*, const half*, const float*, const float*>, half*> f16RingMade;
+  static LF_TLS std::map<std::tuple<const half*, const half*, const float*, const float*, int>, half*> f16RingMade;
   static LF_TLS bool f16RingHook = false;
   static LF_TLS cudaStream_t f16RingSide = nullptr;
   if (!f16RingHook) { FORGET_HOOKS.push_back([] { for (auto& kv : f16RingMade) CK(cudaFreeAsync(kv.second, STREAM)); f16RingMade.clear(); }); f16RingHook = true; }
   half* f16Ring = nullptr;
   if (gtWpack) {
-    auto key = std::make_tuple(ft.W1, ft.W2, gtFold ? ft.gmT : nullptr, gtFold ? ft.btT : nullptr);
+    const int drop = ptc::f16WeightDropBits(2);
+    auto key = std::make_tuple(ft.W1, ft.W2, gtFold ? ft.gmT : nullptr, gtFold ? ft.btT : nullptr, drop);
     half*& d = f16RingMade[key];
     if (!d) {
       CK(cudaMalloc(&d, (size_t)24 * 128 * 64 * sizeof(half)));
       cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
       CK(cudaStreamIsCapturing(STREAM, &cap));
       auto launchPack = [&](cudaStream_t st) {
-        if (gtFold) packF16RingFoldK<<<1536, 128, 0, st>>>(ft.W1, ft.W2, ft.gmT, ft.btT, d);
-        else        packF16RingK<<<(24 * 128 * 64 + 255) / 256, 256, 0, st>>>(ft.W1, ft.W2, d);
+        if (gtFold) packF16RingFoldK<<<1536, 128, 0, st>>>(ft.W1, ft.W2, ft.gmT, ft.btT, d, drop);
+        else        packF16RingK<<<(24 * 128 * 64 + 255) / 256, 256, 0, st>>>(ft.W1, ft.W2, d, drop);
       };
       if (cap == cudaStreamCaptureStatusNone) {
         launchPack(STREAM);

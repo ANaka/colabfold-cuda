@@ -21,18 +21,41 @@ constexpr int C = 128, NQ = 512, TM = 128;
 // the K-major weight copies (Wq is C x NQ row-major), made once a weight - ON THE DEVICE: the copy was a download, a host loop and
 // an upload, ~350 us of a stalled queue a weight, and a fold's first pass makes some five hundred of them (the Hopper kernels'
 // resident weights: a cold AlphaFold 3 fold spent ~100 ms there, and a cold AlphaFold 2 fold lost to it what gin90 gained)
+// Round finite FP16 to (10 - dropBits) fraction bits (RN-even); dropBits=3 -> exact 7-bit BF16 mantissa.
+__device__ __forceinline__ half roundF16Drop(half h, int dropBits) {
+  if (dropBits <= 0) return h;
+  uint16_t u = *reinterpret_cast<const uint16_t*>(&h);
+  if ((u & 0x7c00u) == 0x7c00u) return h;
+  const uint16_t mask = (uint16_t)((1u << dropBits) - 1u);
+  const uint16_t halfStep = (uint16_t)(1u << (dropBits - 1));
+  uint16_t r = (uint16_t)((u + (halfStep - 1u) + ((u >> dropBits) & 1u)) & ~mask);
+  if ((r & 0x7c00u) == 0x7c00u) r = (uint16_t)(u & ~mask);
+  return *reinterpret_cast<const half*>(&r);
+}
+inline int f16WeightDropBits(int catBit) {
+#if defined(LF_AF3_MAIN_TU)
+  static const int wbits = getenv("AF3_F16_WBITS") ? atoi(getenv("AF3_F16_WBITS")) : 6;
+  static const int wmask = getenv("AF3_F16_WMASK") ? atoi(getenv("AF3_F16_WMASK")) : 7;
+  if (wbits <= 0 || wbits >= 10 || !(wmask & (1 << catBit))) return 0;
+  if (!lfmath::allowApprox() || fp8TriHopper() || fp8Tensor() || fl90::PV_HACC_HOLD || fl90::PV_HACC_OFF) return 0;
+  return 10 - wbits;
+#else
+  (void)catBit;
+  return 0;
+#endif
+}
 template <bool Perm32 = false>
-__global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K, int N) {
+__global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K, int N, int dropBits = 0) {
   const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (unsigned)K * (unsigned)N) return;
   const unsigned n = e / (unsigned)K, k = e - n * (unsigned)K;
   const unsigned srcN = Perm32 ? ((n & ~31u) | (((n & 6u) << 2) | ((n >> 3) & 3u) << 1 | (n & 1u))) : n;
-  t[e] = w[(size_t)k * N + srcN];
+  t[e] = roundF16Drop(w[(size_t)k * N + srcN], dropBits);
 }
 template <bool Perm32 = false>
 inline const half* kMajor(const half* w, int K, int N) {
   // (a derived weight: forgotten with the others - ef2 warms up on weights still arriving, test/cuda-derived-caches)
-  static LF_TLS std::map<std::pair<const half*, bool>, half*> made;
+  static LF_TLS std::map<std::tuple<const half*, bool, int>, half*> made;
   static LF_TLS std::vector<half*> slabs;                  // (2 MB at a time: five hundred cudaMallocs were a cost of their own)
   static LF_TLS size_t slabUsed = 0, slabSize = 0;         // (of the last slab, in halves)
   static LF_TLS cudaStream_t side = nullptr;
@@ -41,7 +64,8 @@ inline const half* kMajor(const half* w, int K, int N) {
     FORGET_HOOKS.push_back([] { for (half* p : slabs) CK(cudaFreeAsync(p, STREAM)); slabs.clear(); slabUsed = slabSize = 0; made.clear(); });
     hooked = true;
   }
-  const auto key = std::make_pair(w, Perm32);
+  const int drop = f16WeightDropBits(0);
+  const auto key = std::make_tuple(w, Perm32, drop);
   auto it = made.find(key);
   if (it != made.end()) return it->second;
   const size_t need = ((size_t)K * N + 127) / 128 * 128;   // (256-byte steps: every copy 16-byte aligned for its tensor map)
@@ -55,10 +79,10 @@ inline const half* kMajor(const half* w, int K, int N) {
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
-  if (cap == cudaStreamCaptureStatusNone) kMajorK<Perm32><<<blocksN, 256, 0, STREAM>>>(w, d, K, N);
+  if (cap == cudaStreamCaptureStatusNone) kMajorK<Perm32><<<blocksN, 256, 0, STREAM>>>(w, d, K, N, drop);
   else {
     if (!side) CK(cudaStreamCreate(&side));
-    kMajorK<Perm32><<<blocksN, 256, 0, side>>>(w, d, K, N);
+    kMajorK<Perm32><<<blocksN, 256, 0, side>>>(w, d, K, N, drop);
     CK(cudaStreamSynchronize(side));
   }
   made[key] = d;

@@ -1586,9 +1586,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         STEP3_8_BS(tiles - 2, false, 64, false, true, LAST, true); ++u;
         STEP3_8_BS(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_8_BS
-        writeOut4x4<true>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u);
-        writeOut4x4<true>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u);
-        writeOut4x4<true>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u);
+        writeOut4x4<true, true>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0, ovfMask, 1u);
+        writeOut4x4<true, true>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1, ovfMask, 4u);
+        writeOut4x4<true, true>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2, ovfMask, 16u);
       } else {
       PVAcc4x4 a0{}, a1{}, a2{};
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
@@ -1631,9 +1631,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       STEP3_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP3_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_8
-      writeOut4x4<APPROX>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u);
+      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
+      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
+      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u);
       }
     } else if constexpr (QWG && V8T > 0) {
       const uint32_t qWgSlot = __shfl_sync(~0u, smBase + O_Q + (uint32_t)qs * Q_QUAD + (uint32_t)wg * Q_TILE, 0);
@@ -1693,10 +1693,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       STEP4_8_QWG(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP4_8_QWG
       const int qOut = q0 + wg * BQ;
-      writeOut4x4<APPROX>(p, row0, 0, h, qOut, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX>(p, row0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX>(p, row0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u);
-      writeOut4x4<APPROX>(p, row0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u);
+      writeOut4x4<APPROX, (V8T == 2)>(p, row0, 0, h, qOut, warp, g, tig, a0, ovfMask, 1u);
+      writeOut4x4<APPROX, (V8T == 2)>(p, row0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u);
+      writeOut4x4<APPROX, (V8T == 2)>(p, row0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u);
+      writeOut4x4<APPROX, (V8T == 2)>(p, row0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u);
     } else {
       PVAcc4x4 a0{}, a1{}, a2{}, a3{};
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
@@ -1742,10 +1742,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       STEP4_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP4_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP4_8
-      writeOut4x4<APPROX>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
-      writeOut4x4<APPROX>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
-      writeOut4x4<APPROX>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u);
-      writeOut4x4<APPROX>(p, row0, wg, h, q0 + 3 * BQ, warp, g, tig, a3, ovfMask, 64u);
+      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0, warp, g, tig, a0, ovfMask, 1u);
+      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1, ovfMask, 4u);
+      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2, ovfMask, 16u);
+      writeOut4x4<APPROX, (V8T == 2)>(p, row0, wg, h, q0 + 3 * BQ, warp, g, tig, a3, ovfMask, 64u);
     }
   }
 #endif

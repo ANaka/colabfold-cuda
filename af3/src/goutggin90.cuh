@@ -1467,6 +1467,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const bool wantGoE8 = k8 && q8 && ggFold && ggHacc && (ggE8Env != 0);
   const bool wantQkvE8 = wantGoE8 && !useEdge && (ggQkvE8Env > 0 ? (ggQkvE8Env >= 2 || n >= 384) : false);
   const float vShift16 = (wantColKv16Pack && ggFold) ? pairVShift(n, 4, 32) : 0.f;
+  const float vShift8  = (wantColV8t && pv8 >= 6 && ggFold) ? pairVShift8(n, 4, 32) : 0.f;
   bool goE8 = false, qkvE8 = false;
   auto fillBase = [&](ParamsGG& p, int tilesRow, int tiles) {
     p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered,
@@ -1491,7 +1492,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
           p.e8io = 1.f / (2.f * wo8.second);
           goE8 = true;
           if (wantQkvE8) {
-            auto qkv8 = packQkvE8Pr(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, pairKShift());
+            auto qkv8 = packQkvE8Pr(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, pairKShift(), vShift8);
             auto wb8  = packQkvE8Pr(FUSE_GIN.WbCol, 16, 0, 4, FUSE_GIN.gmQ, FUSE_GIN.btQ);
             if (qkv8.w && wb8.w) {
               p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkv8.w,
@@ -1509,7 +1510,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
                            { (uint64_t)C, 128, 1 }, { (uint64_t)C * 2, (uint64_t)128 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
       }
       if (!qkvE8) {
-        const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, pairKShift(), vShift16);
+        const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, k8 ? pairKShift() : pairKShift16(n), k8 ? vShift8 : vShift16);
         const half* wbF = foldZeroSumRows(FUSE_GIN.WbCol, 16, 0, 4, FUSE_GIN.gmQ, FUSE_GIN.btQ);
         p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wqF,
                              { (uint64_t)C, 384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1689,6 +1690,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       p.v8t = true;
       p.v8tOnly = (pv8 >= 5);
       fl90::V8T_BUF = buf; fl90::V8T_L = n; fl90::V8T_T = T; fl90::V8T_PACK = pack;
+      fl90::V_SHIFT = pack ? vShift8 : 0.f;
     }
   } else if (wantColKv816Pack) {
     const int T = (n + 63) / 64;

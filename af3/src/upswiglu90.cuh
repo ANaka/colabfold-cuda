@@ -2397,7 +2397,7 @@ upSwigluE8ZeroYPersistK(const __grid_constant__ CtParams p) {
 
 #if !defined(LF_UPSWIGLU90_TU)
 // Transpose [K][2*Hd] half -> [2*Hd][K] half interleaved in 16-row tiles ([8 gate, 8 val]), optional PERM32 for ZeroY STG.128
-__global__ void packUpW16CtK(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, bool perm = true) {
+__global__ void packUpW16CtK(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, bool perm = true, int dropBits = 0) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)2 * Hd * K;
   if (e >= tot) return;
@@ -2411,7 +2411,7 @@ __global__ void packUpW16CtK(const half* __restrict__ w, half* __restrict__ dst,
     const int t = row >> 4, sub = row & 15;
     col = (sub >> 3) * Hd + t * 8 + (sub & 7);
   }
-  dst[e] = w[(size_t)k * (2 * Hd) + col];
+  dst[e] = ptc::roundF16Drop(w[(size_t)k * (2 * Hd) + col], dropBits);
 }
 
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 16-row tiles, optional PERM64+32 for ZeroY STG.128+64
@@ -2440,7 +2440,7 @@ __global__ void packUpW8CtK(const half* __restrict__ w, uint8_t* __restrict__ ds
 }
 
 // Transpose [K][parts*Hd] half -> [parts*Hd][K] half interleaved in 32*parts-row tiles (exact, zero quantization)
-__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2, bool perm32 = false) {
+__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2, bool perm32 = false, int dropBits = 0) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
@@ -2450,7 +2450,7 @@ __global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, i
   const int r32 = sub & 31;
   const int p32 = perm32 ? (((r32 & 6) << 2) | ((r32 >> 3) << 1) | (r32 & 1)) : r32;
   const int col = (sub >> 5) * Hd + t * 32 + p32;
-  dst[e] = w[(size_t)k * (parts * Hd) + col];
+  dst[e] = ptc::roundF16Drop(w[(size_t)k * (parts * Hd) + col], dropBits);
 }
 
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 64-row blocks ([32 gate, 32 val])
@@ -2577,12 +2577,13 @@ inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool p
   static LF_TLS std::map<std::pair<const half*, int>, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  const int key = parts * 2 + (perm32 ? 1 : 0);
+  const int drop = ptc::f16WeightDropBits(1);
+  const int key = (drop << 4) | (parts * 2 + (perm32 ? 1 : 0));
   auto& dst = cache[std::make_pair(w, key)];
   if (!dst) {
     const size_t tot = (size_t)parts * Hd * K;
     dst = wpool<half>(tot);
-    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts, perm32);
+    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts, perm32, drop);
   }
   return dst;
 }
@@ -2714,26 +2715,28 @@ inline bool ctE8ZyOn() {
 }
 #if !defined(LF_UPSWIGLU90_TU)
 inline const half* packUpW16CtPlain(const half* w, int K, int Hd) {
-  static LF_TLS std::map<const half*, half*> cache;
+  static LF_TLS std::map<std::pair<const half*, int>, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  auto& dst = cache[w];
+  const int drop = ptc::f16WeightDropBits(1);
+  auto& dst = cache[std::make_pair(w, drop)];
   if (!dst) {
     const size_t tot = (size_t)2 * Hd * K;
     dst = wpool<half>(tot);
-    packUpW16CtK<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, false);
+    packUpW16CtK<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, false, drop);
   }
   return dst;
 }
 inline const half* packUpW16Ct(const half* w, int K, int Hd) {
-  static LF_TLS std::map<const half*, half*> cache;
+  static LF_TLS std::map<std::pair<const half*, int>, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  auto& dst = cache[w];
+  const int drop = ptc::f16WeightDropBits(1);
+  auto& dst = cache[std::make_pair(w, drop)];
   if (!dst) {
     const size_t tot = (size_t)2 * Hd * K;
     dst = wpool<half>(tot);
-    packUpW16CtK<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, ctF16ZyOn());
+    packUpW16CtK<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, ctF16ZyOn(), drop);
   }
   return dst;
 }

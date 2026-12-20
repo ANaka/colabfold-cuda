@@ -1606,6 +1606,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                       p.pv8t = true;
                       p.pv8tPack = true;
                       p.biasT = biasT;
+                      p.vShift = vShift;
                     } else if (!v8tPack) {
                       p.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, v8tBuf + at * (size_t)v8tT * 8192u,
                                      { 64, (uint64_t)v8tT * 128, (uint64_t)r }, { 64, (uint64_t)v8tT * 8192 },
@@ -1624,6 +1625,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     p.pv8t = false;
                     p.pv8tPack = true;
                     p.biasT = biasT;
+                  }
+                  if (vShift != 0.f && p.vShift == 0.f) {
+                    fprintf(stderr, "flash90: unconsumed 8b V_SHIFT=%g (n=%d)\n", vShift, n); lfExit(1);
                   }
                   const int qtp4 = (qt1 + 3) / 4;
                   p.items = qtp4 * rg4 * heads;
