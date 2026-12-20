@@ -21,15 +21,15 @@ constexpr int C = 128, NQ = 512, TM = 128;
 // the K-major weight copies (Wq is C x NQ row-major), made once a weight - ON THE DEVICE: the copy was a download, a host loop and
 // an upload, ~350 us of a stalled queue a weight, and a fold's first pass makes some five hundred of them (the Hopper kernels'
 // resident weights: a cold AlphaFold 3 fold spent ~100 ms there, and a cold AlphaFold 2 fold lost to it what gin90 gained)
-__global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K, int N) {
+__global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K, int N, int rnd = 0) {
   const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (unsigned)K * (unsigned)N) return;
   const unsigned n = e / (unsigned)K, k = e - n * (unsigned)K;
-  t[e] = w[(size_t)k * N + n];
+  t[e] = wRoundH(w[(size_t)k * N + n], rnd);
 }
-inline const half* kMajor(const half* w, int K, int N) {
+inline const half* kMajor(const half* w, int K, int N, int rnd = 0) {   // (rnd: wRound16's t, part of the key)
   // (a derived weight: forgotten with the others - ef2 warms up on weights still arriving, test/cuda-derived-caches)
-  static LF_TLS std::map<const half*, half*> made;
+  static LF_TLS std::map<std::pair<const half*, int>, half*> made;
   static LF_TLS std::vector<half*> slabs;                  // (2 MB at a time: five hundred cudaMallocs were a cost of their own)
   static LF_TLS size_t slabUsed = 0, slabSize = 0;         // (of the last slab, in halves)
   static LF_TLS cudaStream_t side = nullptr;
@@ -38,7 +38,7 @@ inline const half* kMajor(const half* w, int K, int N) {
     FORGET_HOOKS.push_back([] { for (half* p : slabs) CK(cudaFreeAsync(p, STREAM)); slabs.clear(); slabUsed = slabSize = 0; made.clear(); });
     hooked = true;
   }
-  auto it = made.find(w);
+  auto it = made.find({ w, rnd });
   if (it != made.end()) return it->second;
   const size_t need = ((size_t)K * N + 127) / 128 * 128;   // (256-byte steps: every copy 16-byte aligned for its tensor map)
   if (slabs.empty() || slabUsed + need > slabSize) {
@@ -51,13 +51,13 @@ inline const half* kMajor(const half* w, int K, int N) {
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
-  if (cap == cudaStreamCaptureStatusNone) kMajorK<<<blocksN, 256, 0, STREAM>>>(w, d, K, N);
+  if (cap == cudaStreamCaptureStatusNone) kMajorK<<<blocksN, 256, 0, STREAM>>>(w, d, K, N, rnd);
   else {
     if (!side) CK(cudaStreamCreate(&side));
-    kMajorK<<<blocksN, 256, 0, side>>>(w, d, K, N);
+    kMajorK<<<blocksN, 256, 0, side>>>(w, d, K, N, rnd);
     CK(cudaStreamSynchronize(side));
   }
-  made[w] = d;
+  made[{ w, rnd }] = d;
   return d;
 }
 // a K-major row of 128 f16 (256 B) into a 128B-swizzled [2 atoms][rows][128 B] region: 16-byte chunk c of row r

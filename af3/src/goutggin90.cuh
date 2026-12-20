@@ -1030,9 +1030,9 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
 // (fp8TriHopper), c = AF3_KSHIFT8 / AF3_KSHIFT16 (0: off; outside 0..16 / 0..32 ignored), and a replay with the half-accumulator plans
 // off (PV_HACC_OFF / HOLD) runs unshifted (its own folded rows: the shift is in the key).
 // 16-bit K, 1,000-1,408 tokens with the half-accumulator plan: c = 11 (1,400 16a2 trunk: -0.26..-0.35% against c = 4 on GH200,
-// -0.27% on SXM; 22 measured -0.55% but the scores' half accumulators overflow from c ~ 40 there, so 11 keeps 4x headroom; no
-// gain at 600). AF3_KSHIFT16 = c everywhere (0..32, 0 honoured), or AF3_KSHIFT16_BIG (c, default 11) from AF3_KSHIFT16_BIGN
-// tokens (default 1,000), per call.
+// -0.27% on SXM; 22 measured -0.55% but larger shifts >= 42.67 trigger flash90's integer peak range check at flash90.cuh:849-852,
+// so 11 keeps ~4x headroom; no gain at 600). AF3_KSHIFT16 = c everywhere (0..32, 0 honoured), or AF3_KSHIFT16_BIG (c, default 11)
+// from AF3_KSHIFT16_BIGN tokens (default 1,000), per call.
 inline float kshiftEnv(const char* name, float unset = 4.f, float cmax = 16.f) {
   const char* e = getenv(name);
   if (!e) return unset;

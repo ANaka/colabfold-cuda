@@ -2597,6 +2597,27 @@ template <class K> void smemAttrNamed(K kernel, size_t bytes, const char* name) 
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));
 }
 #define smemAttr(kernel, bytes) smemAttrNamed(kernel, (size_t)(bytes), #kernel)
+// 16-bit weights rounded to 10 - t mantissa bits (level 2, 16-bit runs only: "16-bit weights rounded to 7 mantissa bits" at the
+// default t = 3, bf16's precision in f16's range). A weight is the B operand of every tile GEMM that reads it, and the tensor
+// cores' switching energy falls with the B operand's bit activity (toys: f16 B with 7 mantissa bits -4% time at the cap); the
+// 16-bit diffusion is power-capped at every length, so that energy is time (preliminary combined Wh+trunk diag on GH200, R1 S5 200:
+// -1.2% at 600, -1.9% at 1,000). Round to nearest even on the f16 bits; zeros, infinities and NaNs kept; a magnitude that would round past
+// the largest finite half keeps its value. The rounded copies are separate cache entries (the callers key on t).
+__device__ __forceinline__ half wRoundH(half h, int t) {
+  if (t <= 0) return h;
+  const unsigned u = __half_as_ushort(h);
+  if ((u & 0x7c00u) == 0x7c00u) return h;
+  const unsigned r = (u + ((1u << (t - 1)) - 1u) + ((u >> t) & 1u)) & ~((1u << t) - 1u) & 0xffffu;
+  return (r & 0x7c00u) == 0x7c00u ? h : __ushort_as_half((unsigned short)r);
+}
+// t for the 16-bit diffusion's tile GEMM weights at a call site (1 QKVG, 2 OUT, 4 DOWN, 8 UP): AF3_WROUND16 = t (0..6, default 3,
+// 0 off), AF3_WROUND16_SITES = mask (default 15); 0 unless level 2 in a 16-bit process
+inline int wRound16(int site) {
+  static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 3; return v >= 0 && v <= 6 ? v : 0; }();
+  static const int mask = getenv("AF3_WROUND16_SITES") ? atoi(getenv("AF3_WROUND16_SITES")) : 15;
+  if (!t || !(mask & site) || !lfmath::allowApprox2() || fp8TriHopper()) return 0;
+  return t;
+}
 __global__ void toHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)x & 15) == 0) && (((uintptr_t)y & 7) == 0)) {

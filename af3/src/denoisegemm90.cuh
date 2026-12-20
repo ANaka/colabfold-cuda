@@ -2040,13 +2040,13 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
 
 // Output-channel 32-row permutation (j*8 + 2*q + b -> 8*q + 2*j + b): K-order exact, lets each lane
 // emit 8 contiguous output halves directly via uint4 STG.128 with zero shuffles in f16Tile256* kernels.
-__global__ void kMajorPerm32K(const half* __restrict__ w, half* __restrict__ t, int K, int N) {
+__global__ void kMajorPerm32K(const half* __restrict__ w, half* __restrict__ t, int K, int N, int rnd = 0) {
   const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (unsigned)K * (unsigned)N) return;
   const unsigned row = e / (unsigned)K, k = e - row * (unsigned)K;
   const unsigned r32 = row & 31u;
   const unsigned src = (row & ~31u) | (((r32 & 6u) << 2) | ((r32 >> 3) << 1) | (r32 & 1u));
-  t[e] = w[(size_t)k * N + src];
+  t[e] = wRoundH(w[(size_t)k * N + src], rnd);
 }
 inline bool perm32On() {
   static const bool on = !(getenv("AF3_PERM32") && !atoi(getenv("AF3_PERM32")));
@@ -2093,8 +2093,8 @@ inline bool dgHaccOn(int M, int N = 0) {
   return false;
 #endif
 }
-inline const half* kMajorPerm32(const half* w, int K, int N) {
-  static LF_TLS std::map<const half*, half*> made;
+inline const half* kMajorPerm32(const half* w, int K, int N, int rnd = 0) {   // (rnd: wRound16's t, part of the key)
+  static LF_TLS std::map<std::pair<const half*, int>, half*> made;
   static LF_TLS std::vector<half*> slabs;
   static LF_TLS size_t slabUsed = 0, slabSize = 0;
   static LF_TLS cudaStream_t side = nullptr;
@@ -2103,7 +2103,7 @@ inline const half* kMajorPerm32(const half* w, int K, int N) {
     FORGET_HOOKS.push_back([] { for (half* p : slabs) CK(cudaFreeAsync(p, STREAM)); slabs.clear(); slabUsed = slabSize = 0; made.clear(); });
     hooked = true;
   }
-  auto it = made.find(w);
+  auto it = made.find({ w, rnd });
   if (it != made.end()) return it->second;
   const size_t need = ((size_t)K * N + 127) / 128 * 128;
   if (slabs.empty() || slabUsed + need > slabSize) {
@@ -2114,13 +2114,13 @@ inline const half* kMajorPerm32(const half* w, int K, int N) {
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
-  if (cap == cudaStreamCaptureStatusNone) kMajorPerm32K<<<blocksN, 256, 0, STREAM>>>(w, d, K, N);
+  if (cap == cudaStreamCaptureStatusNone) kMajorPerm32K<<<blocksN, 256, 0, STREAM>>>(w, d, K, N, rnd);
   else {
     if (!side) CK(cudaStreamCreate(&side));
-    kMajorPerm32K<<<blocksN, 256, 0, side>>>(w, d, K, N);
+    kMajorPerm32K<<<blocksN, 256, 0, side>>>(w, d, K, N, rnd);
     CK(cudaStreamSynchronize(side));
   }
-  made[w] = d;
+  made[{ w, rnd }] = d;
   return d;
 }
 

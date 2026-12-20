@@ -2987,7 +2987,7 @@ upSwigluF16_2Wg256WsPersistK(const __grid_constant__ PParams p) {
 }
 
 // Transpose [K][parts*Hd] half -> [parts*Hd][K] half interleaved in 32*parts-row tiles (exact, zero quantization)
-__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2, bool perm32 = false) {
+__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2, bool perm32 = false, int rnd = 0) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
@@ -2997,7 +2997,7 @@ __global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, i
   const int r32 = sub & 31;
   const int p32 = perm32 ? (((r32 & 6) << 2) | ((r32 >> 3) << 1) | (r32 & 1)) : r32;
   const int col = (sub >> 5) * Hd + t * 32 + p32;
-  dst[e] = w[(size_t)k * (parts * Hd) + col];
+  dst[e] = wRoundH(w[(size_t)k * (parts * Hd) + col], rnd);
 }
 
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 64-row blocks ([32 gate, 32 val])
@@ -3302,16 +3302,16 @@ inline bool useF16(int T, int K, int Hd) {
   static const bool on = hopperKernels() && !(getenv("LF_UPSW90_F16") && !atoi(getenv("LF_UPSW90_F16")));
   return on && T >= 64 && K >= 64 && (K & 63) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
-inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool perm32 = false) {
+inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool perm32 = false, int rnd = 0) {   // (rnd: wRound16's t, in the key)
   static LF_TLS std::map<std::pair<const half*, int>, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  const int key = parts * 2 + (perm32 ? 1 : 0);
+  const int key = parts * 2 + (perm32 ? 1 : 0) + 16 * rnd;
   auto& dst = cache[std::make_pair(w, key)];
   if (!dst) {
     const size_t tot = (size_t)parts * Hd * K;
     dst = wpool<half>(tot);
-    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts, perm32);
+    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts, perm32, rnd);
   }
   return dst;
 }
