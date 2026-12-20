@@ -1489,9 +1489,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
     constexpr int PER = D / 8, ROWS_AT = 32 / PER;
 #pragma unroll
     for (int r0 = 0; r0 < 16 * MT; r0 += ROWS_AT) {
+      // (a width that does not divide the warp - 48: six lanes a row, five rows a step - leaves lanes 30 and 31 idle; they
+      // stored the next warp's rows from its staging before that warp had written them, and past the last warp's)
       int r = r0 + lane / PER, c = (lane % PER) * 8;
       int i = q0 + warp * 16 * MT + r;
-      if (live && i < n) *reinterpret_cast<uint4*>(out + rl * outRowStride + (size_t)i * outPosStride + h * D + c) = *reinterpret_cast<const uint4*>(Ys + r * (D + 8) + c);
+      if ((32 % PER == 0 || (lane < ROWS_AT * PER && r < 16 * MT)) && live && i < n) *reinterpret_cast<uint4*>(out + rl * outRowStride + (size_t)i * outPosStride + h * D + c) = *reinterpret_cast<const uint4*>(Ys + r * (D + 8) + c);
     }
   }
 }
@@ -1983,6 +1985,16 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   // (64-key tiles: their own shared memory checked - 66 KB double-buffered at 4 warps, past a 64 KB device)
   const int stages = flashRegStaged() ? 1 : 2;
   if constexpr (D == 48) {
+    // from ~1,300 tokens the denoiser's 48-wide heads through flashGrid2R's arithmetic (f16 scores seeded from the bias, the
+    // speculative softmax, two query tiles a warp - the Hopper token attention's (tok90) ideas on mma.sync): boltz2, five
+    // samples, the token attention's 4,800 calls 1,542 -> 1,477 ms at 1,348 tokens, 1,823 -> 1,656 at 1,490, 2,139 -> 1,952
+    // at 1,591, 2,731 -> 2,540 at 1,838, 4,880 -> 4,369 at 2,455; behind below (944 -> 975 at 1,033, 317 -> 330 at 536,
+    // 87 -> 102 at 228). Four warps of two tiles each: two-warp, 64-key, one-tile, two-row and non-speculative forms were slower
+    if (n >= 1280 && !mask && !FLASH_QHI && r0 == 0 && !tr && !flashRegStaged() && warps == 4 &&
+        fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>())) {
+      flashGrid2RRun<48, 4, 48, 2, 1, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+      return;
+    }
     if (n >= 1700 && warps == 4 && fitsSmem(stages * faStage<D, 4, FA_BK>())) {
       flashGridHalfAt<D, 4, FA_BK>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
       return;
