@@ -518,6 +518,62 @@ __global__ void edmCombineK(const float* xNoisy, const float* r, float* out, con
   if (t < n) out[t] = level[2] * xNoisy[t] + level[3] * r[t];
 }
 
+// The coordinate input and the decoder's output in one kernel each (merge review R62; the donor's coordsLinearAddK and
+// decoderOutEdm128K, opus-55-opt-h100 c5e708ff), both in exact f32 - the two GEMMs they replace (K = 6 with three zero
+// columns; N = 3) ran under --fast with their inputs rounded to f16 (gemm's COMPUTE_32F_FAST_16F):
+//   q = c0 + [x / denom | 0] @ coordsLinear            (a thread four of q's channels; Ca % 4 == 0)
+//   x_denoised = l2 x_noisy + l3 (LN(q) @ outputLinear) (a warp an atom, Ca == 128; the LayerNorm two-pass, as layerNormK)
+__global__ void coordsLinearAddK(const float* __restrict__ xNoisy, const float* __restrict__ level, const float* __restrict__ W,
+                                 const float* __restrict__ c0, float* __restrict__ q, int A, int Ca) {
+  const int c4 = Ca >> 2;
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)A * c4) return;
+  const int a = (int)(t / c4), c = (int)(t % c4);
+  const float inv = __ldg(level + 1);
+  const float rx = __ldg(xNoisy + (size_t)a * 3) * inv, ry = __ldg(xNoisy + (size_t)a * 3 + 1) * inv,
+              rz = __ldg(xNoisy + (size_t)a * 3 + 2) * inv;
+  const float4 w0 = __ldg(reinterpret_cast<const float4*>(W) + c), w1 = __ldg(reinterpret_cast<const float4*>(W + Ca) + c),
+               w2 = __ldg(reinterpret_cast<const float4*>(W + 2 * Ca) + c);
+  const float4 b = __ldg(reinterpret_cast<const float4*>(c0) + t);
+  reinterpret_cast<float4*>(q)[t] = make_float4(fmaf(rz, w2.x, fmaf(ry, w1.x, fmaf(rx, w0.x, b.x))),
+                                                fmaf(rz, w2.y, fmaf(ry, w1.y, fmaf(rx, w0.y, b.y))),
+                                                fmaf(rz, w2.z, fmaf(ry, w1.z, fmaf(rx, w0.z, b.z))),
+                                                fmaf(rz, w2.w, fmaf(ry, w1.w, fmaf(rx, w0.w, b.w))));
+}
+__global__ void decoderOutEdm128K(const float* __restrict__ q, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+                                  const float* __restrict__ W, const float* __restrict__ xNoisy, const float* __restrict__ level,
+                                  float* __restrict__ xDenoised, int A) {
+  const int a = blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (a >= A) return;
+  const int lane = threadIdx.x & 31;
+  float4 v = reinterpret_cast<const float4*>(q + (size_t)a * 128)[lane];
+  float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+  for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+  const float mean = sum * (1.f / 128.f);
+  v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+  float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+#pragma unroll
+  for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
+  const float inv = rsqrtf(ss * (1.f / 128.f) + 1e-5f);
+  v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+  if (lnScale) { const float4 sc = __ldg(reinterpret_cast<const float4*>(lnScale) + lane); v.x *= sc.x; v.y *= sc.y; v.z *= sc.z; v.w *= sc.w; }
+  if (lnOffset) { const float4 of = __ldg(reinterpret_cast<const float4*>(lnOffset) + lane); v.x += of.x; v.y += of.y; v.z += of.z; v.w += of.w; }
+  const float* w = W + (size_t)lane * 4 * 3;       // (outputLinear [128][3]: this lane's four rows)
+  float d[3];
+#pragma unroll
+  for (int k = 0; k < 3; ++k) d[k] = fmaf(v.w, __ldg(w + 9 + k), fmaf(v.z, __ldg(w + 6 + k), fmaf(v.y, __ldg(w + 3 + k), v.x * __ldg(w + k))));
+#pragma unroll
+  for (int o = 16; o; o >>= 1)
+#pragma unroll
+    for (int k = 0; k < 3; ++k) d[k] += __shfl_xor_sync(~0u, d[k], o);
+  if (lane == 0) {
+    const float l2 = __ldg(level + 2), l3 = __ldg(level + 3);
+#pragma unroll
+    for (int k = 0; k < 3; ++k) xDenoised[(size_t)a * 3 + k] = fmaf(l2, __ldg(xNoisy + (size_t)a * 3 + k), l3 * d[k]);
+  }
+}
+
 struct Denoiser {
   int T, A, Cz, Ct, heads, tokenBlocks, Si, atomBlocks;
   float sigma;
@@ -1043,11 +1099,16 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   conditioningSingle(d, single);
   singleProjections(d);
   if (check) checkOracle("diffusion conditioning single", single, (size_t)T * Ct, "o/cond/single");
-  float* r6 = scratch<float>("dn.r6", (size_t)A * 6);
-  coordsInputK<float><<<blocks((size_t)A * 6), 256, 0, STREAM>>>(xNoisy, d.level, r6, A);
   float* q = scratch<float>("dn.q", (size_t)A * Ca);
-  gemm(r6, F("diffusionAtomEncoder/coordsLinear"), q, A, 6, Ca);
-  addK<<<blocks((Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca), 256, 0, STREAM>>>(q, d.atoms.c0, (size_t)A * Ca);
+  if ((Ca & 3) == 0)
+    coordsLinearAddK<<<blocks((size_t)A * (Ca >> 2)), 256, 0, STREAM>>>(xNoisy, d.level, F("diffusionAtomEncoder/coordsLinear"),
+                                                                       d.atoms.c0, q, A, Ca);
+  else {
+    float* r6 = scratch<float>("dn.r6", (size_t)A * 6);
+    coordsInputK<float><<<blocks((size_t)A * 6), 256, 0, STREAM>>>(xNoisy, d.level, r6, A);
+    gemm(r6, F("diffusionAtomEncoder/coordsLinear"), q, A, 6, Ca);
+    addK<<<blocks((size_t)A * Ca), 256, 0, STREAM>>>(q, d.atoms.c0, (size_t)A * Ca);
+  }
   swaStack(ac, q, d.atoms.c0, "diffusionAtomEncoder", d.atomBlocks, DIFFUSION_HALF_WINDOW, d.encMod);
   float* tok = scratch<float>("dn.tok", (size_t)A * Ct);
   float* st = scratch<float>("dn.st", (size_t)T * Ct);
@@ -1084,6 +1145,11 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   }
   gatherTokensK<<<blocks((Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca), 256, 0, STREAM>>>(pt, Idev("atom_to_token"), ac.mask, q, A, Ca);
   swaStack(ac, q, d.atoms.c0, "diffusionAtomDecoder", d.atomBlocks, DIFFUSION_HALF_WINDOW, d.decMod);
+  if (Ca == 128) {
+    decoderOutEdm128K<<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(q, F("diffusionAtomDecoder/norm/scale"),
+      F("diffusionAtomDecoder/norm/offset"), F("diffusionAtomDecoder/outputLinear"), xNoisy, d.level, xDenoised, A);
+    return;
+  }
   layerNorm(q, q, A, Ca, F("diffusionAtomDecoder/norm/scale"), F("diffusionAtomDecoder/norm/offset"));
   float* r = scratch<float>("dn.r", (size_t)A * 3);
   gemm(q, F("diffusionAtomDecoder/outputLinear"), r, A, Ca, 3);
