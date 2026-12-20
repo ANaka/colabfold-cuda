@@ -2622,30 +2622,28 @@ __device__ __forceinline__ half wRoundH(half h, int rnd) {
 // 11-14: trunk -0.64%, all-atom pLDDT 85.88 -> 86.23, no loss in that check; AF3_WROUND16_SITES=15 for the diffusion sites alone): AF3_WROUND16 = t (0..6, default 5 since
 // C169: 5 mantissa bits kept; 0 off everywhere; the diffusion sites), AF3_WROUND16_TRUNK = the trunk site's t (default 3), AF3_WROUND16_SITES = mask (default 31); 0 unless
 // level 2 in a 16-bit process
-// KVRND16 (claude, level 2, 16-bit pair stack only): the triangle attention's f16 K / V (and optionally Q) words rounded to 10 - t
-// mantissa bits at their producers (toutGin90K / goutgGin90K epilogues) - flash's B operands, whose bit activity is part of the
-// tensor-core energy the 700 W cap meters. Packed RNE on f16x2 words: (w + 2^(t-1) - 1 + ((w >> t) & 0x00010001)) & mask, and a lane
-// pair with a lane at or above 64,512 in magnitude (or inf / NaN) keeps its unrounded bits (no new inf). Off: a = t = 0, m = ~0 (the word unchanged). GH200 1,400 16a2 R10 S5 200, 8 fresh
-// seeds: K2 V5 trunk -0.67%, all-atom pLDDT +0.10 +- 0.08 paired (K3 V3 +0.17, V5 alone +0.11); 1,000 seeds 11-14 -0.015.
-// AF3_KRND16 = t for K (default 2), AF3_VRND16 = t for V (default 5), AF3_QRND16 = t for Q (default 0); 0..6, 0 = off.
-struct KvRnd { uint32_t a = 0u, m = ~0u; int t = 0; };
-__device__ __forceinline__ uint32_t kvRndW(uint32_t w, const KvRnd& r) {
-  const uint32_t x = (w + r.a + ((w >> r.t) & (r.t ? 0x00010001u : 0u))) & r.m;
-  // (ChatGPT's pair guard: both lanes below 64,512 in magnitude - the first round-to-nearest midpoint to inf at the worst t = 6 -
-  //  keep the rounded pair; otherwise (an outlier, inf or NaN in either lane; NaN compares false) the original pair, so no carry
-  //  from a wrapped lane can leak)
-  return __hblt2(__habs2(*reinterpret_cast<const __half2*>(&w)), __half2half2(__ushort_as_half((unsigned short)0x7be0u))) ? x : w;
+// KVRND16 + PTRIM16 (claude / Fable #439B / ChatGPT, level 2, 16-bit pair stack only):
+// - KVRND16: compile-time immediate packed RNE on f16x2 K (t=2) and V (t=5) at toutGin90K / goutgGin90K epilogues (Q identity),
+//   with ChatGPT's 3-op pair-wide finite/NaN guard (|x| < 64512 = 0x7be0).
+// - PTRIM16: compile-time 1-AND truncation (& 0xfff8fff8u, t=3, 4 kept bits) on bf16 triangle-mult a/b planes at tin90K P16
+//   and toutgTin90K16_3WG (LN_c absorbs the common gain).
+// - Both dispatched via template specializations (zero register/codegen overhead when off or below AF3_RND16_MIN, default 400).
+inline int rnd16Min() { static const int v = getenv("AF3_RND16_MIN") ? atoi(getenv("AF3_RND16_MIN")) : 400; return v; }
+inline bool kvRnd16On(int n) {
+  static const bool on = !(getenv("AF3_KVRND16") && !atoi(getenv("AF3_KVRND16")));
+  return on && n >= rnd16Min() && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
-inline KvRnd kvRnd16(int which) {   // (0 Q, 1 K, 2 V)
-  static const int tq = getenv("AF3_QRND16") ? std::min(std::max(atoi(getenv("AF3_QRND16")), 0), 6) : 0;
-  static const int tk = getenv("AF3_KRND16") ? std::min(std::max(atoi(getenv("AF3_KRND16")), 0), 6) : 2;
-  static const int tv = getenv("AF3_VRND16") ? std::min(std::max(atoi(getenv("AF3_VRND16")), 0), 6) : 5;
-  const int t = which == 0 ? tq : which == 1 ? tk : tv;
-  KvRnd r;
-  if (!t || fp8TriHopper() || !lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return r;
-  const uint32_t h = (1u << (t - 1)) - 1u, m = (0xffffu << t) & 0xffffu;
-  r.a = h | h << 16; r.m = m | m << 16; r.t = t;
-  return r;
+inline bool pTrim16On(int n) {
+  static const bool on = !(getenv("AF3_PTRIM16") && !atoi(getenv("AF3_PTRIM16")));
+  return on && n >= rnd16Min() && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+}
+template <int T>
+__device__ __forceinline__ uint32_t kvRndConst(uint32_t w) {
+  if constexpr (T <= 0) return w;
+  constexpr uint32_t h = (1u << (T - 1)) - 1u, m = (0xffffu << T) & 0xffffu;
+  constexpr uint32_t a = h | (h << 16), mk = m | (m << 16);
+  const uint32_t x = (w + a + ((w >> T) & 0x00010001u)) & mk;
+  return __hblt2(__habs2(*reinterpret_cast<const __half2*>(&w)), __half2half2(__ushort_as_half((unsigned short)0x7be0u))) ? x : w;
 }
 inline int wRound16(int site) {
   static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 5; return v >= 0 && v <= 6 ? v : 0; }();

@@ -796,7 +796,6 @@ struct ParamsTG {
   float q8s;
   float qhs = 0.f;   // QH: the f16 queries' scale (0 = unscaled; flash90.cuh's QH)
   float vs = 1.f;   // (FUSE_GIN.vScale: the V epilogue's factor, a power of two)
-  KvRnd rq, rk, rv;   // (KVRND16: the f16 Q / K / V words' rounding, common.cuh)
   int pf = 0;   // (AF3_TG_PF: the next tile's product loaded as soon as this one is in registers, and into registers before the
                 // q / k / v / g epilogues take its buffer - its latency was 16% of the kernel's stall samples)
   uint32_t e8kg = 0x3F003F00u; float e8io = 1.f;   // (E8: 0.5 x 2^-swg as bf16x2, 2^-swo)
@@ -851,7 +850,7 @@ __device__ __forceinline__ void chainRS8(float (&ab)[4], const uint32_t (&ax)[KS
 }
 #endif
 
-template <bool K8, bool Q8, int LM = 0, bool E8 = false, bool NE = false, int SP = 0>   // LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
+template <bool K8, bool Q8, int LM = 0, bool E8 = false, bool NE = false, int SP = 0, bool KVRND = false>   // LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
 // (NE, ASTRA via ChatGPT: no edge tiles in this launch (p.edgeTiles == 0) - every edge branch compiled out, same arithmetic)
 __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
@@ -1384,7 +1383,8 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
 #endif
     // 6) Pipelined Q, K, V, bias WGMMAs (sY = dead sProd 16 KB!), prefetching next tile's sP during K/V
     float accB[64], ab[4];
-    auto epi = [&](int blk, float (&acc)[64], bool needWaitRead) {
+    auto epi = [&](auto blkTag, float (&acc)[64], bool needWaitRead) {
+      constexpr int blk = decltype(blkTag)::value;
       fenceF(acc);
       uint8_t* Ys = (K8 && Q8 && blk == 1) ? (sY + 8192) : sY;
       if (needWaitRead) {
@@ -1449,7 +1449,11 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         return;
       }
       const float vs = blk == 2 ? p.vs : 1.f;   // (V only: an exact power of two, 1 = the bytes as before)
-      const KvRnd& kr = blk == 0 ? p.rq : blk == 1 ? p.rk : p.rv;   // (KVRND16)
+      auto rndW = [](uint32_t w) -> uint32_t {
+        if constexpr (KVRND && !K8 && blk == 1) return kvRndConst<2>(w);
+        else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
+        else return w;
+      };
       const bool qh = blk == 0 && sQhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
       auto qhw = [&](uint32_t w) -> uint32_t { if (qh) { const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w)); w = packH(f.x * sQhs, f.y * sQhs); } return w; };
       const bool b32k = !K8 && (blk == 1 || blk == 2) && sB32 && !isEdge;
@@ -1458,8 +1462,8 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
           const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-          *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = kvRndW(qhw(packH(vs * acc[4 * nb], vs * acc[4 * nb + 1])), kr);
-          *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = kvRndW(qhw(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3])), kr);
+          *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = rndW(qhw(packH(vs * acc[4 * nb], vs * acc[4 * nb + 1])));
+          *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = rndW(qhw(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3])));
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
@@ -1502,8 +1506,8 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
           const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
-          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u) = kvRndW(packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]), kr);
-          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = kvRndW(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]), kr);
+          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u) = rndW(packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]));
+          *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = rndW(packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]));
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
@@ -1616,7 +1620,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       barSync(1 + wg);
     }
     wgWait1();
-    epi(0, accA, false);
+    epi(std::integral_constant<int, 0>{}, accA, false);
     if (issuer && k + 1 < nIter) {
       asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
       issueP(k + 1);
@@ -1624,11 +1628,11 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     wgFence();
     chainRS<2, WS>(accA, ax, wqlo, wqhi); wgCommit();
     wgWait1();
-    epi(1, accB, !(K8 && Q8));
+    epi(std::integral_constant<int, 1>{}, accB, !(K8 && Q8));
     wgFence();
     chainRS8(ab, ax, wblo, wbhi); wgCommit();
     wgWait1();
-    epi(2, accA, true);
+    epi(std::integral_constant<int, 2>{}, accA, true);
     wgWait0();
     fenceF(ab);
 #pragma unroll
@@ -1670,6 +1674,14 @@ inline void tgLaunchNE(unsigned grid, const ParamsTG& p) {   // (the no-edge for
       if (!attrS) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP"); attrS = true;
                     if (getenv("AF3_TG_SP_SHOW")) fprintf(stderr, "toutGin90K SP form taken (E8=%d)\n", (int)E8); }
       trunkPdlLaunch<1>(toutGin90K<K8, Q8, LM, E8, true, 1>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+      return;
+    }
+  }
+  if constexpr (!K8 && !Q8 && LM == 3 && !E8) {
+    if (kvRnd16On(p.L)) {
+      static LF_TLS bool attrKv = false;
+      if (!attrKv) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KV"); attrKv = true; }
+      trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, true>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
       return;
     }
   }
@@ -1748,7 +1760,6 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   FUSE_GIN.qh = false;
   if (!FUSE_GIN.k8 && FUSE_GIN.qhs > 0.f) { p.qhs = FUSE_GIN.qhs; FUSE_GIN.qh = true; }   // (QH)
   p.vs = FUSE_GIN.vScale;
-  p.rq = kvRnd16(0); p.rk = kvRnd16(1); p.rv = kvRnd16(2);
   { static const int pf = getenv("AF3_TG_PF") ? atoi(getenv("AF3_TG_PF")) : 1; p.pf = pf; }
   // (PV8T, #323: AF3_PV8=3) the attention's V once more as e4m3 V^T tiles for the PV8 flash, whole 64-key tiles only (no edge form)
   {
@@ -1859,7 +1870,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     if (!attr16) { smemAttrNamed((toutGin90K<false, false, 0>), (size_t)LayTG::SMEM, "tout90::toutGin90K16");
                    smemAttrNamed((toutGin90K<false, false, 1>), (size_t)LayTG::SMEM, "tout90::toutGin90K16");
                    smemAttrNamed((toutGin90K<false, false, 2>), (size_t)LayTG::SMEM, "tout90::toutGin90K16"); smemAttrNamed((toutGin90K<false, false, 3>), (size_t)LayTG::SMEM, "tout90::toutGin90K16"); attr16 = true; }
-    if (lm == 3) trunkPdlLaunch<1>(toutGin90K<false, false, 3>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+    if (lm == 3 && kvRnd16On(L)) {
+      static LF_TLS bool attr16Kv = false;
+      if (!attr16Kv) { smemAttrNamed((toutGin90K<false, false, 3, false, false, 0, true>), (size_t)LayTG::SMEM, "tout90::toutGin90K16_KV"); attr16Kv = true; }
+      trunkPdlLaunch<1>((toutGin90K<false, false, 3, false, false, 0, true>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+    } else if (lm == 3) trunkPdlLaunch<1>(toutGin90K<false, false, 3>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
     else if (lm == 2) trunkPdlLaunch<1>(toutGin90K<false, false, 2>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
     else if (lm == 1) trunkPdlLaunch<1>(toutGin90K<false, false, 1>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
     else trunkPdlLaunch<1>(toutGin90K<false, false, 0>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
@@ -2372,6 +2387,7 @@ __device__ __forceinline__ void tt16FenceR16(uint32_t (&a)[16]) {
 }
 #endif
 
+template <bool PTRIM = false>
 __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __grid_constant__ ParamsTT16_3 p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
@@ -2662,6 +2678,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
         for (int m = 0; m < 4; ++m) {
           pA[m] = gate2H(hacc[2 * m],     hacc[2 * (m + 4)],     hmA);
           pB[m] = gate2H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hmB);
+          if constexpr (PTRIM) { pA[m] &= 0xfff8fff8u; pB[m] &= 0xfff8fff8u; }
         }
         const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
         const uint32_t at = uXY + ((mrow & 1) ? 8192u : 0u) + ch * 128u + (((2u * wiw) ^ (ch & 7u)) << 4);
@@ -2756,9 +2773,15 @@ inline bool runGatedTin16_3WG(const __nv_bfloat16* prodT, const float* gc, const
   p.ob = fo.bias; p.gb = fg.bias; p.mask = FUSE_TIN16.mask;
   p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = L * p.tilesRow;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(toutgTin90K16_3WG, (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WG"); attr = true; }
-  trunkPdlLaunch<1>(toutgTin90K16_3WG, dim3((unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms)), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
+  if (pTrim16On(L)) {
+    static LF_TLS bool attrP = false;
+    if (!attrP) { smemAttrNamed(toutgTin90K16_3WG<true>, (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WG<PTRIM>"); attrP = true; }
+    trunkPdlLaunch<1>(toutgTin90K16_3WG<true>, dim3((unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms)), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
+  } else {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed(toutgTin90K16_3WG<false>, (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WG"); attr = true; }
+    trunkPdlLaunch<1>(toutgTin90K16_3WG<false>, dim3((unsigned)std::min((p.tiles + LayTT16_3::R - 1) / LayTT16_3::R, sms)), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, p);
+  }
   FUSE_TIN16.done = true;
   return true;
 }
