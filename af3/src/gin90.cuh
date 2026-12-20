@@ -310,9 +310,9 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
   // (the window from its first row: the stores' row coordinate is the row itself, clipped past the window by the map)
   if (!hopper || !pair16 || kv8 || vt8 || wlo != 0 || rows < (size_t)h90Min() * h90Min() || heads > 16 || (q0 + rows) >> 32) return false;
   Params p;
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wq, C, NQ), { (uint64_t)C, (uint64_t)NQ, 1 }, { (uint64_t)C * 2, (uint64_t)NQ * C * 2 },
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wq, C, NQ, wRound16(16)), { (uint64_t)C, (uint64_t)NQ, 1 }, { (uint64_t)C * 2, (uint64_t)NQ * C * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  if (bias) p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wb, C, 16), { (uint64_t)C, 16, 1 }, { (uint64_t)C * 2, (uint64_t)16 * C * 2 },
+  if (bias) p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wb, C, 16, wRound16(16)), { (uint64_t)C, 16, 1 }, { (uint64_t)C * 2, (uint64_t)16 * C * 2 },
                                { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   else p.mwb = p.mw;
   const size_t wRows = whi < rows ? whi : rows;

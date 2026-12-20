@@ -458,7 +458,7 @@ inline void run(const half* Lcg, const half* Rt, const half* Wout, const float* 
                     { (uint64_t)Sp, (uint64_t)(n * O), 1 },
                     { (uint64_t)Sp * 2, (uint64_t)n * O * Sp * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mW = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, O * O, C),
+  p.mW = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, O * O, C, wRound16(16)),
                     { (uint64_t)(O * O), (uint64_t)C, 1 },
                     { (uint64_t)(O * O) * 2, (uint64_t)C * O * O * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -720,7 +720,7 @@ inline void run3Wg(const half* Lcg, const half* Rt, const half* Wout, const floa
                     { (uint64_t)Sp, (uint64_t)(n * O), 1 },
                     { (uint64_t)Sp * 2, (uint64_t)n * O * Sp * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mW = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, O * O, C),
+  p.mW = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, O * O, C, wRound16(16)),
                     { (uint64_t)(O * O), (uint64_t)C, 1 },
                     { (uint64_t)(O * O) * 2, (uint64_t)C * O * O * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

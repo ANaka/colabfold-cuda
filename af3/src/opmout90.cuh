@@ -507,7 +507,7 @@ inline void run(const half* P, const half* Wout, const float* bias, const float*
   Params p{};
   p.mpIn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, P, { (uint64_t)O, (uint64_t)n, (uint64_t)(bi * O) },
                       { (uint64_t)O * 2, (uint64_t)n * O * 2 }, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, O * O, C), { (uint64_t)(O * O), (uint64_t)C, 1 },
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, O * O, C, wRound16(16)), { (uint64_t)(O * O), (uint64_t)C, 1 },
                     { (uint64_t)(O * O) * 2, (uint64_t)C * O * O * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
                     { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

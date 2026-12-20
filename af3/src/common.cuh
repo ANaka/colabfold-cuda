@@ -2600,23 +2600,44 @@ template <class K> void smemAttrNamed(K kernel, size_t bytes, const char* name) 
 // 16-bit weights rounded to 10 - t mantissa bits (level 2, 16-bit runs only: "16-bit weights rounded to 7 mantissa bits" at the
 // default t = 3, bf16's precision in f16's range). A weight is the B operand of every tile GEMM that reads it, and the tensor
 // cores' switching energy falls with the B operand's bit activity (toys: f16 B with 7 mantissa bits -4% time at the cap); the
-// 16-bit diffusion is power-capped at every length, so that energy is time (preliminary combined Wh+trunk diag on GH200, R1 S5 200:
-// -1.2% at 600, -1.9% at 1,000). Round to nearest even on the f16 bits; zeros, infinities and NaNs kept; a magnitude that would round past
+// 16-bit diffusion is power-capped at every length, so that energy is time (GH200, 16-bit diffusion R1 S5 200: -1.85% at 600, -2.5%
+// at 1,000; H100 SXM R10: -0.4..-1.8% at each of the seven benchmark lengths). Round to nearest even on the f16 bits; zeros, infinities and NaNs kept; a magnitude that would round past
 // the largest finite half keeps its value. The rounded copies are separate cache entries (the callers key on t).
-__device__ __forceinline__ half wRoundH(half h, int t) {
+__device__ __forceinline__ half wRoundH(half h, int rnd) {
+  // rnd = t | amax << 4 | (eref + 8) << 6: t base bits; amax > 0 (#431, ChatGPT): a weight of exponent e drops
+  // t + clamp(eref - e, 0, amax) bits (small weights rounded coarser, in absolute terms no worse than the large ones)
+  int t = rnd & 15;
   if (t <= 0) return h;
   const unsigned u = __half_as_ushort(h);
   if ((u & 0x7c00u) == 0x7c00u) return h;
+  if (const int amax = (rnd >> 4) & 3) {
+    const int e = (int)((u >> 10) & 31u) - 15, eref = ((rnd >> 6) & 15) - 8;
+    t += min(max(eref - e, 0), amax);
+  }
   const unsigned r = (u + ((1u << (t - 1)) - 1u) + ((u >> t) & 1u)) & ~((1u << t) - 1u) & 0xffffu;
-  return (r & 0x7c00u) == 0x7c00u ? h : __ushort_as_half((unsigned short)r);
+  return ((r & 0x7c00u) == 0x7c00u || ((r & 0x7fffu) == 0 && (u & 0x7fffu) != 0)) ? h : __ushort_as_half((unsigned short)r);   // (no new zeros)
 }
-// t for the 16-bit diffusion's tile GEMM weights at a call site (1 QKVG, 2 OUT, 4 DOWN, 8 UP): AF3_WROUND16 = t (0..6, default 3,
+// t for the 16-bit diffusion's tile GEMM weights at a call site (1 QKVG, 2 OUT, 4 DOWN, 8 UP; 16 = the trunk's 16-bit pair
+// projection tiles, folds and the GT3 / tin packs, opt-in: AF3_WROUND16_SITES=31, GH200 R1: trunk -0.7% at 1,000, -0.9% at 1,400,
+// accuracy not yet cleared): AF3_WROUND16 = t (0..6, default 3,
 // 0 off), AF3_WROUND16_SITES = mask (default 15); 0 unless level 2 in a 16-bit process
 inline int wRound16(int site) {
   static const int t = [] { const char* e = getenv("AF3_WROUND16"); const int v = e ? atoi(e) : 3; return v >= 0 && v <= 6 ? v : 0; }();
   static const int mask = getenv("AF3_WROUND16_SITES") ? atoi(getenv("AF3_WROUND16_SITES")) : 15;
-  if (!t || !(mask & site) || !lfmath::allowApprox2() || fp8TriHopper()) return 0;
-  return t;
+  // #431 (ChatGPT): magnitude-dependent rounding, a weight of exponent e drops t + clamp(eref - e, 0, amax) bits; amax default 3 at
+  // the diffusion sites (1000 tokens, R1: diffusion -0.85% against uniform t = 3, RMS weight error ~0.23% against t = 4's 0.33%),
+  // 0 at the trunk site; AF3_WROUND16_ADAPT / AF3_WROUND16_ADAPT_TRUNK = amax (0..3, 0 = uniform), AF3_WROUND16_EREF = eref (-1)
+  static const int amaxD = getenv("AF3_WROUND16_ADAPT") ? std::min(std::max(atoi(getenv("AF3_WROUND16_ADAPT")), 0), 3) : 3;
+  static const int amaxT = getenv("AF3_WROUND16_ADAPT_TRUNK") ? std::min(std::max(atoi(getenv("AF3_WROUND16_ADAPT_TRUNK")), 0), 3) : 0;
+  static const int eref = getenv("AF3_WROUND16_EREF") ? std::min(std::max(atoi(getenv("AF3_WROUND16_EREF")), -8), 7) : -1;
+  // (a PV_HACC_OFF / HOLD replay packs unrounded weights, as C165's diffusion wRnd: extra pack memory only on such a retry)
+  if (!t || !(mask & site) || !lfmath::allowApprox2() || fp8TriHopper() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return 0;
+  return t | (site & 15 ? amaxD : amaxT) << 4 | (eref + 8) << 6;
+}
+// a packed f16 weight buffer rounded in place on the packer's stream (packers whose final write is a layout kernel of their own)
+__global__ void wRoundInPlaceK(half* __restrict__ p, size_t n, int rnd) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) p[i] = wRoundH(p[i], rnd);
 }
 __global__ void toHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

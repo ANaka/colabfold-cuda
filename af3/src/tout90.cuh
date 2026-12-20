@@ -188,7 +188,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
   p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mt2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, { (uint64_t)C, plane, 1 }, { (uint64_t)C * 2, plane * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C, wRound16(16)), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = sc; p.beta = of; p.ob = ob; p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -211,10 +211,10 @@ static_assert(LayG<2, 2>::SMEM <= 232448, "toutg90 shared memory");
 // LN(x) W = n(x) (diag(g) W) + (b W): a LayerNorm's scale folded into the weight after it, its offset into a bias (f32), so
 // the kernel normalises with one FMA an element and no scale/offset loads. (AF3_TOUT_FOLD=0: the scale and offset in the kernel)
 __global__ void foldLnK(const half* __restrict__ w, const float* __restrict__ g, const float* __restrict__ b, const float* __restrict__ bias0,
-                        half* __restrict__ t, float* __restrict__ bias) {
+                        half* __restrict__ t, float* __restrict__ bias, int rnd = 0) {
   const int n = blockIdx.x, k = threadIdx.x;                         // a block an output column, a thread an input channel
   const float wk = __half2float(w[(size_t)k * C + n]);
-  t[(size_t)n * C + k] = __float2half_rn(g[k] * wk);                  // K-major: [n][k]
+  t[(size_t)n * C + k] = wRoundH(__float2half_rn(g[k] * wk), rnd);   // K-major: [n][k] (rnd: wRound16(16))
   float v = b[k] * wk;
 #pragma unroll
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
@@ -226,15 +226,16 @@ __global__ void foldLnK(const half* __restrict__ w, const float* __restrict__ g,
 struct Folded { const half* w; const float* bias; };
 // made once a (weight, scale) pair and forgotten with the other derived weights (the weights are the model's, never a job's)
 inline Folded foldLn(const half* w, const float* g, const float* b, const float* bias0) {
-  struct Key { const half* w; const float* g; const float* b; const float* z; bool operator<(const Key& o) const {
-    return std::tie(w, g, b, z) < std::tie(o.w, o.g, o.b, o.z); } };
+  struct Key { const half* w; const float* g; const float* b; const float* z; int rnd; bool operator<(const Key& o) const {
+    return std::tie(w, g, b, z, rnd) < std::tie(o.w, o.g, o.b, o.z, o.rnd); } };
   static LF_TLS std::map<Key, std::pair<half*, float*>> made;       // (one allocation a pair: the weight, then its bias)
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second.first, STREAM)); made.clear(); });
     hooked = true;
   }
-  const Key key{ w, g, b, bias0 };
+  const int rnd = wRound16(16);
+  const Key key{ w, g, b, bias0, rnd };
   auto it = made.find(key);
   if (it != made.end()) return { it->second.first, it->second.second };
   half* t;
@@ -243,11 +244,11 @@ inline Folded foldLn(const half* w, const float* g, const float* b, const float*
   // (outside a capture on the fold's stream, else on a stream of its own, waited for: ptc::kMajor's rule)
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldLnK<<<C, C, 0, STREAM>>>(w, g, b, bias0, t, bias);
+  if (cap == cudaStreamCaptureStatusNone) foldLnK<<<C, C, 0, STREAM>>>(w, g, b, bias0, t, bias, rnd);
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
-    foldLnK<<<C, C, 0, side>>>(w, g, b, bias0, t, bias);
+    foldLnK<<<C, C, 0, side>>>(w, g, b, bias0, t, bias, rnd);
     CK(cudaStreamSynchronize(side));
   }
   made[key] = { t, bias };
@@ -1713,9 +1714,9 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gout90::foldZeroSumRows(FUSE_GIN.Wb, 16, 0, 8, FUSE_GIN.g_gin, FUSE_GIN.b_gin),
                        { (uint64_t)C, 8, 1 }, { (uint64_t)C * 2, (uint64_t)8 * C * 2 }, { 64, 8, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   } else {
-  p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(FUSE_GIN.Wq, C, gin90::NQ), { (uint64_t)C, (uint64_t)gin90::NQ, 1 },
+  p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(FUSE_GIN.Wq, C, gin90::NQ, wRound16(16)), { (uint64_t)C, (uint64_t)gin90::NQ, 1 },
                        { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(FUSE_GIN.Wb, C, 16), { (uint64_t)C, 8, 1 },
+  p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(FUSE_GIN.Wb, C, 16, wRound16(16)), { (uint64_t)C, 8, 1 },
                      { (uint64_t)C * 2, (uint64_t)8 * C * 2 }, { 64, 8, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   }
   p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { (uint64_t)gin90::NQ, (uint64_t)L, (uint64_t)L },
@@ -2775,9 +2776,9 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   const uint64_t fast = C * 2, slow = fast * (uint64_t)L;
   p.mpE    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { slow, fast },
                         { 64, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mwo    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
+  p.mwo    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C, wRound16(16)), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                         { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mwg    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
+  p.mwg    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wg, C, C, wRound16(16)), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                         { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mwin   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_TIN16.packedWin, { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                         { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

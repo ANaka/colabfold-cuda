@@ -1008,7 +1008,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 
 // Zero-sum LayerNorm fold (c = 0.25): folds gamma and beta into K-major [N][C] half weight rows n0..n0+N-1.
 __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
-                                 const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst, float kshift, float vshift) {
+                                 const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst, float kshift, float vshift, int rnd = 0) {
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
   const float a = g[k] * w;
@@ -1019,7 +1019,7 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
   if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
   __syncthreads();
   const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
-  dst[(size_t)n * C + k] = __float2half_rn(a + delta + (n0 + n >= 128 && n0 + n < 256 ? kshift : n0 + n >= 256 && n0 + n < 384 ? vshift : 0.f));
+  dst[(size_t)n * C + k] = wRoundH(__float2half_rn(a + delta + (n0 + n >= 128 && n0 + n < 256 ? kshift : n0 + n >= 256 && n0 + n < 384 ? vshift : 0.f)), rnd);
 }
 // K shift (level 2): the attention's K channels of a folded q|k|v (rows 128..255) raised by c / 32 a weight, which raises every K
 // by c (the folded input sums to 32). Each query's logits move by the one constant q.c, so the softmax is unchanged in exact
@@ -1070,23 +1070,24 @@ inline float qkvVShift(float vScalePlan, int n, bool v8tPlan) {
 }
 inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kshift = 0.f, float vshift = 0.f) {
   struct Key {
-    const half* w; int ldN, n0, N; const float *g, *b; float ks, vs;   // (the K and V shifts are part of the key: shifted rows never share)
-    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ks, vs) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ks, o.vs); }
+    const half* w; int ldN, n0, N; const float *g, *b; float ks, vs; int rnd;   // (the K and V shifts and the rounding are part of the key)
+    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ks, vs, rnd) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ks, o.vs, o.rnd); }
   };
   static LF_TLS std::map<Key, half*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
-  const Key key{ src, ldN, n0, N, g, b, kshift, vshift };
+  const int rnd = wRound16(16);
+  const Key key{ src, ldN, n0, N, g, b, kshift, vshift, rnd };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
   half* d; CK(cudaMalloc(&d, (size_t)N * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kshift, vshift);
+  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kshift, vshift, rnd);
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
-    foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d, kshift, vshift);
+    foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d, kshift, vshift, rnd);
     CK(cudaStreamSynchronize(side));
   }
   return made[key] = d;
@@ -1126,7 +1127,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair,
                       { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
                       { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-    const half* woutKm = ptc::kMajor(Wout, C, C);
+    const half* woutKm = ptc::kMajor(Wout, C, C, wRound16(16));
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, woutKm,
                       { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     float vShiftC = 0.f;
@@ -1159,9 +1160,9 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
                            { (uint64_t)C, 384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
       p.wbKm = foldZeroSumRows(FUSE_GIN.WbCol, 16, 0, 4, FUSE_GIN.gmQ, FUSE_GIN.btQ);
     } else {
-      p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(go.Wq, C, gin90::NQ),
+      p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(go.Wq, C, gin90::NQ, wRound16(16)),
                          { (uint64_t)C, (uint64_t)gin90::NQ, 1 }, { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-      p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(FUSE_GIN.WqCol, C, gin90::NQ),
+      p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(FUSE_GIN.WqCol, C, gin90::NQ, wRound16(16)),
                            { (uint64_t)C, (uint64_t)gin90::NQ, 1 }, { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
       p.wbKm = ptc::kMajor(FUSE_GIN.WbCol, C, 16);
     }

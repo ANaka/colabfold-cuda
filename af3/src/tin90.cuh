@@ -1076,23 +1076,28 @@ __global__ void foldZeroSum4iK(const half* __restrict__ Wp, const half* __restri
 }
 inline const half* packed4iFolded(const half* Wp, const half* Wgate, const float* g, const float* b) {
   struct Key {
-    const half *wp, *wg; const float *g, *b;
-    bool operator<(const Key& o) const { return std::tie(wp, wg, g, b) < std::tie(o.wp, o.wg, o.g, o.b); }
+    const half *wp, *wg; const float *g, *b; int rnd;   // (rnd: wRound16(16), in the key)
+    bool operator<(const Key& o) const { return std::tie(wp, wg, g, b, rnd) < std::tie(o.wp, o.wg, o.g, o.b, o.rnd); }
   };
   static LF_TLS std::map<Key, half*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
-  const Key key{ Wp, Wgate, g, b };
+  const int rnd = wRound16(16);
+  const Key key{ Wp, Wgate, g, b, rnd };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
   half* d; CK(cudaMalloc(&d, (size_t)512 * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSum4iK<<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
+  if (cap == cudaStreamCaptureStatusNone) {
+    foldZeroSum4iK<<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
+    if (rnd) wRoundInPlaceK<<<(512 * C + 255) / 256, 256, 0, STREAM>>>(d, (size_t)512 * C, rnd);
+  }
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
     foldZeroSum4iK<<<512, C, 0, side>>>(Wp, Wgate, g, b, d);
+    if (rnd) wRoundInPlaceK<<<(512 * C + 255) / 256, 256, 0, side>>>(d, (size_t)512 * C, rnd);
     CK(cudaStreamSynchronize(side));
   }
   return made[key] = d;
@@ -1116,23 +1121,28 @@ __global__ void foldZeroSum4i64K(const half* __restrict__ Wp, const half* __rest
 template <bool HALF_G = false>
 inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const float* g, const float* b) {
   struct Key {
-    const half *wp, *wg; const float *g, *b;
-    bool operator<(const Key& o) const { return std::tie(wp, wg, g, b) < std::tie(o.wp, o.wg, o.g, o.b); }
+    const half *wp, *wg; const float *g, *b; int rnd;   // (rnd: wRound16(16), in the key)
+    bool operator<(const Key& o) const { return std::tie(wp, wg, g, b, rnd) < std::tie(o.wp, o.wg, o.g, o.b, o.rnd); }
   };
   static LF_TLS std::map<Key, half*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
-  const Key key{ Wp, Wgate, g, b };
+  const int rnd = wRound16(16);
+  const Key key{ Wp, Wgate, g, b, rnd };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
   half* d; CK(cudaMalloc(&d, (size_t)512 * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSum4i64K<HALF_G><<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
+  if (cap == cudaStreamCaptureStatusNone) {
+    foldZeroSum4i64K<HALF_G><<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
+    if (rnd) wRoundInPlaceK<<<(512 * C + 255) / 256, 256, 0, STREAM>>>(d, (size_t)512 * C, rnd);
+  }
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
     foldZeroSum4i64K<HALF_G><<<512, C, 0, side>>>(Wp, Wgate, g, b, d);
+    if (rnd) wRoundInPlaceK<<<(512 * C + 255) / 256, 256, 0, side>>>(d, (size_t)512 * C, rnd);
     CK(cudaStreamSynchronize(side));
   }
   return made[key] = d;

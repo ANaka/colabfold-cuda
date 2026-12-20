@@ -949,11 +949,11 @@ inline bool runMsaOutTrans64(const half* oh, const half* gate, const half* Wout,
   static const int env = getenv("AF3_MSA_OT") ? atoi(getenv("AF3_MSA_OT")) : 3;
   if (!hopper || !env || (getenv("AF3_TR90F32") && !atoi(getenv("AF3_TR90F32"))) || S < 64 || ((uintptr_t)msa & 15) || ((uintptr_t)oh & 15) || ((uintptr_t)gate & 15)) return false;
   MotP p;
-  p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W1, C64, 2 * I64), { (uint64_t)C64, (uint64_t)2 * I64, 1 },
+  p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W1, C64, 2 * I64, wRound16(16)), { (uint64_t)C64, (uint64_t)2 * I64, 1 },
                     { (uint64_t)C64 * 2, (uint64_t)2 * I64 * C64 * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W2, I64, C64), { (uint64_t)I64, (uint64_t)C64, 1 },
+  p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W2, I64, C64, wRound16(16)), { (uint64_t)I64, (uint64_t)C64, 1 },
                     { (uint64_t)I64 * 2, (uint64_t)C64 * I64 * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C64, C64), { (uint64_t)C64, (uint64_t)C64, 1 },
+  p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C64, C64, wRound16(16)), { (uint64_t)C64, (uint64_t)C64, 1 },
                     { (uint64_t)C64 * 2, (uint64_t)C64 * C64 * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mm = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT32, msa, { (uint64_t)C64, (uint64_t)n, (uint64_t)S },
                     { (uint64_t)C64 * 4, (uint64_t)n * C64 * 4 }, { 32, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1029,11 +1029,11 @@ inline bool run(bool pair16, float* x, size_t rows, int Cin, int Iin, const floa
                       CU_TENSOR_MAP_SWIZZLE_128B);
     p.inv = 1.f / (16.f * w.second);
   } else {
-    p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W1, C, 2 * I), { (uint64_t)C, (uint64_t)2 * I, 1 }, { (uint64_t)C * 2, (uint64_t)2 * I * C * 2 },
+    p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W1, C, 2 * I, wRound16(16)), { (uint64_t)C, (uint64_t)2 * I, 1 }, { (uint64_t)C * 2, (uint64_t)2 * I * C * 2 },
                       { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.inv = 1.f;
   }
-  p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W2, I, C), { (uint64_t)I, (uint64_t)C, 1 }, { (uint64_t)I * 2, (uint64_t)C * I * 2 },
+  p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W2, I, C, wRound16(16)), { (uint64_t)I, (uint64_t)C, 1 }, { (uint64_t)I * 2, (uint64_t)C * I * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   if (pair16) {
     p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1062,9 +1062,9 @@ inline bool run64(float* x, size_t rows, int Cin, int Iin, const float* lnScale,
   static const bool hopper = hopperKernels();
   if (!hopper || !f32On() || Cin != C64 || Iin != I64 || rows < (size_t)h90Min() * h90Min() || ((uintptr_t)x & 15)) return false;
   Params p;
-  p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W1, C64, 2 * I64), { (uint64_t)C64, (uint64_t)2 * I64, 1 },
+  p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W1, C64, 2 * I64, wRound16(16)), { (uint64_t)C64, (uint64_t)2 * I64, 1 },
                     { (uint64_t)C64 * 2, (uint64_t)2 * I64 * C64 * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W2, I64, C64), { (uint64_t)I64, (uint64_t)C64, 1 },
+  p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W2, I64, C64, wRound16(16)), { (uint64_t)I64, (uint64_t)C64, 1 },
                     { (uint64_t)I64 * 2, (uint64_t)C64 * I64 * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT32, x, { (uint64_t)C64, rows, 1 },
                     { (uint64_t)C64 * 4, rows * C64 * 4 }, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1090,9 +1090,9 @@ inline bool runRelu(bool pair16, float* x, size_t rows, int Cin, int Iin, const 
                     const float* b1, const float* b2) {
   if (!pair16 || !use(pair16, rows, Cin, Iin) || !b1 || !b2) return false;
   Params p;
-  p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W1, C, I), { (uint64_t)C, (uint64_t)I, 1 }, { (uint64_t)C * 2, (uint64_t)I * C * 2 },
+  p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W1, C, I, wRound16(16)), { (uint64_t)C, (uint64_t)I, 1 }, { (uint64_t)C * 2, (uint64_t)I * C * 2 },
                     { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W2, I, C), { (uint64_t)I, (uint64_t)C, 1 }, { (uint64_t)I * 2, (uint64_t)C * I * 2 },
+  p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W2, I, C, wRound16(16)), { (uint64_t)I, (uint64_t)C, 1 }, { (uint64_t)I * 2, (uint64_t)C * I * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.x = reinterpret_cast<__nv_bfloat16*>(x); p.xf = nullptr; p.gamma = lnScale; p.beta = lnOffset; p.inv = 1.f; p.b1 = b1; p.b2 = b2;

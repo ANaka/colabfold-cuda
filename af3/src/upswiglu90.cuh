@@ -3306,7 +3306,7 @@ inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool p
   static LF_TLS std::map<std::pair<const half*, int>, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  const int key = parts * 2 + (perm32 ? 1 : 0) + 16 * rnd;
+  const int key = parts * 2 + (perm32 ? 1 : 0) + 16 * rnd;   // (rnd < 2^10)
   auto& dst = cache[std::make_pair(w, key)];
   if (!dst) {
     const size_t tot = (size_t)parts * Hd * K;
