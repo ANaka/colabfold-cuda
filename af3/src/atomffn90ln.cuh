@@ -6,6 +6,7 @@
 //      + ffnUp + SwiGLU (+ optional UP gate) + ffnDown + either deferred f16 out OR in-place (act += out*tg)*postMask
 //      (384 threads, 0 spills; collapses all 6 encoder/decoder atom blocks into 3 kernels: atomQkv90LnK -> atomAttentionMMA -> atomFfn90LnK).
 #pragma once
+#include <functional>
 #include "../../ef2/src/atomffn90.cuh"
 
 namespace affn90 {
@@ -496,6 +497,397 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
   if (threadIdx.x == 0) __trap();
 #endif
 }
+
+struct QkvStParams : QkvLnParams {  // (#545: atomQkvSt90LnK, the start kernel's operands)
+  const float* stQ;                 // SRC 0: qStart [q1][128];              SRC 1: the encoder's skip rows [A][128]
+  const float* stX;                 // SRC 0: positions [NS][atoms][3];      SRC 1: the token projection [NS * tokens][128]
+  const int* stIdx;                 // [q1] gather index (SRC 1: token = index / dense)
+  const float *stGmask, *stQMask;   // [q1]
+  const float* stWp;                // SRC 0: [3][128]
+  size_t stN;                       // SRC 0: atoms a sample;                SRC 1: tokens
+  int stDense;
+};
+
+// atomQkvSt90LnK (fable 12-21, #545b / #545c): atomQkv90LnK<false, FAST64, S5, G306B> whose rows are not read but MADE here -
+// SRC 0: the encoder start (encoderStart2DK: act = qStart + qMask * (Wp . position)),
+// SRC 1: the decoder start (broadcastSkip2DK: act = (proj[token] + skip) * qMask),
+// then the start kernels' one-pass LayerNorm and the two conditioned rows, written straight into the tiles (and act to
+// memory, as the start kernel wrote it). The same expressions in the same order as the two kernels it replaces.
+template <int SRC>
+__global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__ QkvStParams p) {
+#if LF_TRI90
+  constexpr bool PRE_NORMED = false, FAST64 = true, S5 = true, G306B = true, COND16 = false, ACT16_IN = false;
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint8_t* sXq = smem;
+  uint8_t* sXk = sXq + SX_B;
+  uint8_t* sW = sXk + SX_B;
+  uint64_t* full = reinterpret_cast<uint64_t*>(sW + 4 * WUP_B);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wg = __shfl_sync(~0u, tid >> 7, 0);
+  if (tid == 0) {
+    if constexpr (FAST64) asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.tm_w));
+#pragma unroll
+    for (int s = 0; s < 4; ++s) { barInit(full + s, 1); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t st = su(sW + s * WUP_B);
+      barExpect(full + s, WUP_B);
+      tma3(st, &p.tm_w, full + s, 0, 0, s);
+      tma3(st + 16384u, &p.tm_w, full + s, 64, 0, s);
+    }
+  }
+  const int a0 = (int)blockIdx.x * 64;
+  {
+    const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
+    const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
+    if constexpr (PRE_NORMED) {
+      if constexpr (FAST64) { PDL_WAIT(); PDL_TRIGGER(); }
+      uint2 xq4[4], xk4[4];
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int row = a0 + warp * 4 + r;
+        if (row < p.A) {
+          xq4[r] = __ldg(reinterpret_cast<const uint2*>(p.xqIn + (size_t)row * 128) + lane);
+          xk4[r] = __ldg(reinterpret_cast<const uint2*>(p.xkIn + (size_t)row * 128) + lane);
+        } else {
+          xq4[r] = xk4[r] = make_uint2(0u, 0u);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int srow = warp * 4 + r;
+        const uint32_t off = slab * 8192u + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+        *reinterpret_cast<uint2*>(sXq + off) = xq4[r];
+        *reinterpret_cast<uint2*>(sXk + off) = xk4[r];
+      }
+    } else if constexpr (FAST64) {
+      constexpr int NC = S5 ? 2 : 4;
+      const int idx0 = a0 + warp * 4;
+      const int pos0 = S5 ? (idx0 / 5) : 0;
+      const int s0   = S5 ? (idx0 - pos0 * 5) : 0;
+      auto dpOf  = [&](int r) { return S5 ? ((s0 + r >= 5) ? 1 : 0) : r; };
+      auto posOf = [&](int r) { return S5 ? (pos0 + ((s0 + r >= 5) ? 1 : 0)) : 0; };
+      auto rowOf = [&](int r) {
+        if constexpr (S5) {
+          const int off = s0 + r, dp = (off >= 5) ? 1 : 0, samp = off - dp * 5;
+          return samp * p.q1 + pos0 + dp;
+        } else {
+          return idx0 + r;
+        }
+      };
+      auto liveOf = [&](int r) { return S5 ? (posOf(r) < p.q1) : (idx0 + r < p.A); };
+      auto selC = [&](const auto& arr, auto rTag) {
+        constexpr int r = decltype(rTag)::value;
+        if constexpr (!S5) return arr[r];
+        else if constexpr (r % 5 == 0) return arr[r / 5];
+        else return (s0 >= 5 - (r % 5)) ? arr[r / 5 + 1] : arr[r / 5];
+      };
+      int pr4[4];
+      float4 qs[COND16 ? 1 : NC], qh[COND16 ? 1 : NC], ks[COND16 ? 1 : NC], kh[COND16 ? 1 : NC];
+      uint4 qp16[COND16 ? NC : 1], kp16[COND16 ? NC : 1];
+      if constexpr (S5) {
+#pragma unroll
+        for (int d = 0; d < 2; ++d) {
+          const int pr = pos0 + d;
+          if ((!G306B || d == 0 || s0 >= 2) && pr < p.q1) {
+            if constexpr (COND16) {
+              qp16[d] = __ldca(p.qScSh16 + (size_t)pr * 32 + lane);
+              kp16[d] = __ldca(p.kScSh16 + (size_t)pr * 32 + lane);
+            } else {
+              qs[d] = __ldca(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
+              qh[d] = __ldca(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
+              ks[d] = __ldca(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
+              kh[d] = __ldca(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
+            }
+          } else {
+            if constexpr (COND16) { qp16[d] = kp16[d] = make_uint4(0u, 0u, 0u, 0u); }
+            else { qs[d] = qh[d] = ks[d] = kh[d] = make_float4(0.f, 0.f, 0.f, 0.f); }
+          }
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const int row = idx0 + r;
+          const unsigned u = (unsigned)row - __umulhi((unsigned)row, p.invQ) * (unsigned)p.q1;
+          const int pr = (row < p.q1) ? row : (int)(u >= (unsigned)p.q1 ? u - (unsigned)p.q1 : u);
+          pr4[r] = pr;
+          if (row < p.A) {
+            qs[r] = __ldca(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
+            qh[r] = __ldca(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
+            ks[r] = __ldca(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
+            kh[r] = __ldca(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
+          } else {
+            qs[r] = qh[r] = ks[r] = kh[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+          }
+        }
+      }
+      // (#545: the start kernel's operands. By position: mask, gather index, query mask (and qStart); SRC 1: the skip rows)
+      float gmS[2], qmS[2]; int aiS[2];
+      float4 q0S[2];
+      float4 skS[SRC == 1 ? 4 : 1];
+      float4 wp0 = make_float4(0.f, 0.f, 0.f, 0.f), wp1 = wp0, wp2 = wp0;
+#pragma unroll
+      for (int d = 0; d < 2; ++d) {
+        const int pr = pos0 + d;
+        gmS[d] = 0.f; qmS[d] = 0.f; aiS[d] = 0; q0S[d] = make_float4(0.f, 0.f, 0.f, 0.f);
+        if ((d == 0 || s0 >= 2) && pr < p.q1) {
+          gmS[d] = __ldg(p.stGmask + pr);
+          if (gmS[d] != 0.f) {
+            const int raw = __ldg(p.stIdx + pr);
+            if constexpr (SRC == 0) aiS[d] = raw;
+            else aiS[d] = (int)(p.stDense == 24 ? ((unsigned)raw / 24u) : ((unsigned)raw / (unsigned)p.stDense));
+          }
+          qmS[d] = __ldg(p.stQMask + pr);
+          if constexpr (SRC == 0) q0S[d] = __ldg(reinterpret_cast<const float4*>(p.stQ + (size_t)pr * 128) + lane);
+        }
+      }
+      if constexpr (SRC == 0) {
+        wp0 = __ldg(reinterpret_cast<const float4*>(p.stWp) + lane);
+        wp1 = __ldg(reinterpret_cast<const float4*>(p.stWp + 128) + lane);
+        wp2 = __ldg(reinterpret_cast<const float4*>(p.stWp + 256) + lane);
+      } else {
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+          skS[r] = liveOf(r) ? __ldg(reinterpret_cast<const float4*>(p.stQ + (size_t)rowOf(r) * 128) + lane) : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+      PDL_WAIT();
+      PDL_TRIGGER();
+      float4 v[4];
+      auto makeRow = [&](auto rTag) {
+        constexpr int r = decltype(rTag)::value;
+        v[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (liveOf(r)) {
+          const int off5 = s0 + r, samp = off5 - ((off5 >= 5) ? 5 : 0);
+          const float gm = selC(gmS, rTag), qm = selC(qmS, rTag);
+          const int ai = selC(aiS, rTag);
+          if constexpr (SRC == 0) {
+            const float4 qs0 = selC(q0S, rTag);
+            float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (gm != 0.f) {
+              const float* pp = p.stX + ((size_t)ai + (size_t)samp * p.stN) * 3;
+              const float p0 = __ldg(pp), p1 = __ldg(pp + 1), p2 = __ldg(pp + 2);
+              u.x = fmaf(p0, wp0.x, fmaf(p1, wp1.x, p2 * wp2.x));
+              u.y = fmaf(p0, wp0.y, fmaf(p1, wp1.y, p2 * wp2.y));
+              u.z = fmaf(p0, wp0.z, fmaf(p1, wp1.z, p2 * wp2.z));
+              u.w = fmaf(p0, wp0.w, fmaf(p1, wp1.w, p2 * wp2.w));
+            }
+            v[r] = make_float4(fmaf(u.x, qm, qs0.x), fmaf(u.y, qm, qs0.y), fmaf(u.z, qm, qs0.z), fmaf(u.w, qm, qs0.w));
+          } else {
+            const float4 u = (gm != 0.f)
+                ? __ldg(reinterpret_cast<const float4*>(p.stX + ((size_t)ai + (size_t)samp * p.stN) * 128) + lane)
+                : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 sk = skS[SRC == 1 ? r : 0];
+            v[r] = make_float4((u.x + sk.x) * qm, (u.y + sk.y) * qm, (u.z + sk.z) * qm, (u.w + sk.w) * qm);
+          }
+          reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v[r];
+        }
+      };
+      makeRow(std::integral_constant<int, 0>{}); makeRow(std::integral_constant<int, 1>{});
+      makeRow(std::integral_constant<int, 2>{}); makeRow(std::integral_constant<int, 3>{});
+      // the start kernels' one-pass LayerNorm (sum and sum of squares, the four rows' reductions in flight together)
+      float red[4], red2[4];
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        red[r]  = (v[r].x + v[r].y) + (v[r].z + v[r].w);
+        red2[r] = fmaf(v[r].x, v[r].x, fmaf(v[r].y, v[r].y, fmaf(v[r].z, v[r].z, v[r].w * v[r].w)));
+      }
+#pragma unroll
+      for (int o = 16; o; o >>= 1) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          red[r]  += __shfl_xor_sync(0xffffffffu, red[r], o);
+          red2[r] += __shfl_xor_sync(0xffffffffu, red2[r], o);
+        }
+      }
+      auto storeQk = [&](auto rTag) {
+        constexpr int r = decltype(rTag)::value;
+        const int srow = warp * 4 + r;
+        uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
+        if (liveOf(r)) {
+          const float4 a = selC(qs, rTag), b = selC(qh, rTag), c2 = selC(ks, rTag), dd = selC(kh, rTag);
+          const float mean = red[r] * (1.f / 128.f);
+          const float inv = rsqrtf(fmaxf(fmaf(-mean, mean, red2[r] * (1.f / 128.f)), 0.f) + 1e-5f);
+          const float mi = -mean * inv;
+          const float n0 = fmaf(v[r].x, inv, mi), n1 = fmaf(v[r].y, inv, mi), n2 = fmaf(v[r].z, inv, mi), n3 = fmaf(v[r].w, inv, mi);
+          const half2 q01 = __floats2half2_rn(fmaf(a.x, n0, b.x), fmaf(a.y, n1, b.y)), q23 = __floats2half2_rn(fmaf(a.z, n2, b.z), fmaf(a.w, n3, b.w));
+          const half2 k01 = __floats2half2_rn(fmaf(c2.x, n0, dd.x), fmaf(c2.y, n1, dd.y)), k23 = __floats2half2_rn(fmaf(c2.z, n2, dd.z), fmaf(c2.w, n3, dd.w));
+          hq = make_uint2(*reinterpret_cast<const uint32_t*>(&q01), *reinterpret_cast<const uint32_t*>(&q23));
+          hk = make_uint2(*reinterpret_cast<const uint32_t*>(&k01), *reinterpret_cast<const uint32_t*>(&k23));
+        }
+        const uint32_t off = slab * 8192u + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+        *reinterpret_cast<uint2*>(sXq + off) = hq;
+        *reinterpret_cast<uint2*>(sXk + off) = hk;
+      };
+      storeQk(std::integral_constant<int, 0>{}); storeQk(std::integral_constant<int, 1>{});
+      storeQk(std::integral_constant<int, 2>{}); storeQk(std::integral_constant<int, 3>{});
+    } else {
+      int pr4[4];
+      float4 v[4];
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int row = a0 + warp * 4 + r;
+        pr4[r] = (row < p.q1) ? row : (row % p.q1);
+        v[r] = (row < p.A) ? reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+      if (p.prevY) {
+        uint2 py4[4]; float4 pg4[4]; float pm4[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const int row = a0 + warp * 4 + r;
+          if (row < p.A) {
+            py4[r] = __ldg(reinterpret_cast<const uint2*>(p.prevY + (size_t)row * 128) + lane);
+            pg4[r] = __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr4[r] * 128) + lane);
+            pm4[r] = p.prevMask ? __ldg(p.prevMask + pr4[r]) : 1.f;
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const int row = a0 + warp * 4 + r;
+          if (row < p.A) {
+            const float4 yy = u2f4(py4[r]);
+            v[r].x += yy.x * pg4[r].x; v[r].y += yy.y * pg4[r].y;
+            v[r].z += yy.z * pg4[r].z; v[r].w += yy.w * pg4[r].w;
+            if (p.prevMask) {
+              v[r].x *= pm4[r]; v[r].y *= pm4[r]; v[r].z *= pm4[r]; v[r].w *= pm4[r];
+            }
+            reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v[r];
+          }
+        }
+      }
+      float4 qs4[4], qh4[4];
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int row = a0 + warp * 4 + r;
+        if (row < p.A) {
+          qs4[r] = __ldg(reinterpret_cast<const float4*>(p.qScale + (size_t)pr4[r] * 128) + lane);
+          qh4[r] = __ldg(reinterpret_cast<const float4*>(p.qShift + (size_t)pr4[r] * 128) + lane);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int srow = warp * 4 + r;
+        const int row = a0 + srow;
+        uint2 hq = make_uint2(0u, 0u);
+        if (row < p.A) {
+          float sum = (v[r].x + v[r].y) + (v[r].z + v[r].w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
+          const float mean = sum * (1.f / 128.f);
+          v[r].x -= mean; v[r].y -= mean; v[r].z -= mean; v[r].w -= mean;
+          float ss = (v[r].x * v[r].x + v[r].y * v[r].y) + (v[r].z * v[r].z + v[r].w * v[r].w);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
+          const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
+          v[r].x *= inv; v[r].y *= inv; v[r].z *= inv; v[r].w *= inv;
+          hq = make_uint2(pack2h(qs4[r].x * v[r].x + qh4[r].x, qs4[r].y * v[r].y + qh4[r].y),
+                          pack2h(qs4[r].z * v[r].z + qh4[r].z, qs4[r].w * v[r].w + qh4[r].w));
+        }
+        const uint32_t off = slab * 8192u + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+        *reinterpret_cast<uint2*>(sXq + off) = hq;
+      }
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int row = a0 + warp * 4 + r;
+        if (row < p.A) {
+          qs4[r] = __ldg(reinterpret_cast<const float4*>(p.kScale + (size_t)pr4[r] * 128) + lane);
+          qh4[r] = __ldg(reinterpret_cast<const float4*>(p.kShift + (size_t)pr4[r] * 128) + lane);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int srow = warp * 4 + r;
+        const int row = a0 + srow;
+        uint2 hk = make_uint2(0u, 0u);
+        if (row < p.A) {
+          hk = make_uint2(pack2h(qs4[r].x * v[r].x + qh4[r].x, qs4[r].y * v[r].y + qh4[r].y),
+                          pack2h(qs4[r].z * v[r].z + qh4[r].z, qs4[r].w * v[r].w + qh4[r].w));
+        }
+        const uint32_t off = slab * 8192u + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+        *reinterpret_cast<uint2*>(sXk + off) = hk;
+      }
+    }
+  }
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+  __syncthreads();
+
+  barWait(full + wg, 0);
+  const uint32_t sX_u = su(wg < 2 ? sXq : sXk);
+  const uint32_t st = su(sW + wg * WUP_B);
+  float acc[64];
+  fenceF(acc);
+  asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+  mmaSS128<0>(acc, desc128(sX_u + 0u),         desc128(st + 0u));
+  mmaSS128<1>(acc, desc128(sX_u + 32u),        desc128(st + 32u));
+  mmaSS128<1>(acc, desc128(sX_u + 64u),        desc128(st + 64u));
+  mmaSS128<1>(acc, desc128(sX_u + 96u),        desc128(st + 96u));
+  mmaSS128<1>(acc, desc128(sX_u + 8192u + 0u), desc128(st + 16384u + 0u));
+  mmaSS128<1>(acc, desc128(sX_u + 8192u + 32u),desc128(st + 16384u + 32u));
+  mmaSS128<1>(acc, desc128(sX_u + 8192u + 64u),desc128(st + 16384u + 64u));
+  mmaSS128<1>(acc, desc128(sX_u + 8192u + 96u),desc128(st + 16384u + 96u));
+  asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+  asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+  fenceF(acc);
+
+  const int wiw = warp & 3, g = lane >> 2, q = lane & 3;
+  const int rA = wiw * 16 + g, rB = rA + 8;
+  half* dstBase = (wg < 2) ? p.qg : p.kv;
+  const int colOff = (wg & 1) * 128;
+  if constexpr (FAST64) {
+    // Each WG stages into its own 32 KiB sW slice (SX_B=16 KiB <= WUP_B=32 KiB): WG-local barriers + 16B uint4 stores!
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+    uint32_t* myOut32 = reinterpret_cast<uint32_t*>(sW + wg * WUP_B);
+    const uint4* myOutU4 = reinterpret_cast<const uint4*>(sW + wg * WUP_B);
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      myOut32[rA * 64 + ((c ^ (rA & 7)) << 2) + q] = pack2h(acc[4 * c + 0], acc[4 * c + 1]);
+      myOut32[rB * 64 + ((c ^ (rB & 7)) << 2) + q] = pack2h(acc[4 * c + 2], acc[4 * c + 3]);
+    }
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+    const int col16 = lane & 15, sub = lane >> 4;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int srow = wiw * 16 + 2 * j + sub;
+      const int idx = a0 + srow;
+      if constexpr (S5 && !PRE_NORMED) {
+        const int pos = idx / 5, samp = idx - pos * 5;
+        if (pos < p.q1) {
+          const int row = samp * p.q1 + pos;
+          *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        }
+      } else {
+        if (idx < p.A) {
+          *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        }
+      }
+    }
+  } else {
+    __syncthreads(); // sW is now free for sOut!
+    uint32_t* myOut32 = reinterpret_cast<uint32_t*>(sW + wg * SX_B);
+    uint2* myOutU2 = reinterpret_cast<uint2*>(sW + wg * SX_B);
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      const int u2_idx = (c << 1) | (q >> 1);
+      myOut32[rA * 64 + ((u2_idx ^ (rA & 7)) << 1) + (q & 1)] = pack2h(acc[4 * c + 0], acc[4 * c + 1]);
+      myOut32[rB * 64 + ((u2_idx ^ (rB & 7)) << 1) + (q & 1)] = pack2h(acc[4 * c + 2], acc[4 * c + 3]);
+    }
+    if (wg == 0) asm volatile("bar.sync 2, 128;\n" ::: "memory");
+    else if (wg == 1) asm volatile("bar.sync 3, 128;\n" ::: "memory");
+    else if (wg == 2) asm volatile("bar.sync 4, 128;\n" ::: "memory");
+    else asm volatile("bar.sync 5, 128;\n" ::: "memory");
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      const int srow = wiw * 16 + r;
+      const int row = a0 + srow;
+      if (row < p.A) {
+        reinterpret_cast<uint2*>(dstBase + (size_t)row * 256 + colOff)[lane] = myOutU2[srow * 32 + (lane ^ (srow & 7))];
+      }
+    }
+  }
+#else
+  if (threadIdx.x == 0) __trap();
+#endif
+}
+
 
 // (UP: Boltz-2's conditioned transition; HAS_TR2: fuse Transition2 [128->128] into slice 0 of tm_up;
 //  FAST64: Hopper PDL + pre-PDL act/cond preload + REG_ACT + interleaved 2-pass LN + S5 sample-fastest 2.67x cond reuse)
@@ -2682,6 +3074,298 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
 #endif
 }
 
+// atomQkvSt90Ln2K (fable 12-21, #545b / #545c): atomQkvSt90LnK at two blocks an SM - atomQkv90Ln2K<false, false, false>
+// (f16 weights, f32 conditioning) whose rows are made here; SRC as there.
+template <int SRC>
+__global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant__ QkvStParams p) {
+#if LF_TRI90
+  constexpr bool PRE_NORMED = false, COND16 = false, ACT16_IN = false, E8 = false;
+  constexpr bool S5 = !PRE_NORMED;
+  static_assert(!PRE_NORMED || (!COND16 && !ACT16_IN), "atomQkv90Ln2K PRE_NORMED takes no conditioning");
+  static_assert(!E8 || !PRE_NORMED, "atomQkv90Ln2K E8 norms its own rows");
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint8_t* sXq = smem;
+  uint8_t* sXk = smem + Q2Lay::O_XK;
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + Q2Lay::O_BARS);     // [2]: a warpgroup's weight slot
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wg = __shfl_sync(~0u, tid >> 7, 0);
+  const uint32_t slot = su(smem) + (uint32_t)(wg ? Q2Lay::O_WB : Q2Lay::O_WA);
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.tm_w));
+    barInit(full, 1); barInit(full + 1, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {          // W_q -> warpgroup 0's slot, W_g -> warpgroup 1's
+      const uint32_t st = su(smem) + (uint32_t)(s ? Q2Lay::O_WB : Q2Lay::O_WA);
+      barExpect(full + s, WUP_B);
+      if constexpr (E8) {                  // W_q + W_k -> warpgroup 0's slot, W_g + W_v -> warpgroup 1's
+        tma3(st, &p.tm_w, full + s, 0, 0, s);
+        tma3(st + 16384u, &p.tm_w, full + s, 0, 0, 2 + s);
+      } else {
+        tma3(st, &p.tm_w, full + s, 0, 0, s);
+        tma3(st + 16384u, &p.tm_w, full + s, 64, 0, s);
+      }
+    }
+  }
+  const int a0 = (int)blockIdx.x * 64;
+  {
+    const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
+    const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
+    if constexpr (PRE_NORMED) {
+      PDL_WAIT(); PDL_TRIGGER();
+      uint2 xq8[8], xk8[8];
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int row = a0 + warp * 8 + r;
+        if (row < p.A) {
+          xq8[r] = __ldg(reinterpret_cast<const uint2*>(p.xqIn + (size_t)row * 128) + lane);
+          xk8[r] = __ldg(reinterpret_cast<const uint2*>(p.xkIn + (size_t)row * 128) + lane);
+        } else {
+          xq8[r] = xk8[r] = make_uint2(0u, 0u);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int srow = warp * 8 + r;
+        const uint32_t off = slab * 8192u + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+        *reinterpret_cast<uint2*>(sXq + off) = xq8[r];
+        *reinterpret_cast<uint2*>(sXk + off) = xk8[r];
+      }
+    } else {
+      // eight sample-fastest rows a warp: at most three positions (the third only when s0 >= 3)
+      constexpr int NC = 3;
+      const int idx0 = a0 + warp * 8;
+      const int pos0 = idx0 / 5;
+      const int s0   = idx0 - pos0 * 5;
+      auto dpOf  = [&](int r) { const int off = s0 + r; return (off >= 10) ? 2 : (off >= 5) ? 1 : 0; };
+      auto rowOf = [&](int r) { const int off = s0 + r, dp = (off >= 10) ? 2 : (off >= 5) ? 1 : 0, samp = off - dp * 5; return samp * p.q1 + pos0 + dp; };
+      auto liveOf = [&](int r) { return pos0 + dpOf(r) < p.q1; };
+      auto selC = [&](const auto& arr, auto rTag) {
+        constexpr int r = decltype(rTag)::value;
+        if constexpr (r % 5 == 0) return arr[r / 5];
+        else return (s0 >= 5 - (r % 5)) ? arr[r / 5 + 1] : arr[r / 5];
+      };
+      float4 qs[COND16 ? 1 : NC], qh[COND16 ? 1 : NC], ks[COND16 ? 1 : NC], kh[COND16 ? 1 : NC];
+      uint4 qp16[COND16 ? NC : 1], kp16[COND16 ? NC : 1];
+#pragma unroll
+      for (int d = 0; d < NC; ++d) {
+        const int pr = pos0 + d;
+        if ((d < 2 || s0 >= 3) && pr < p.q1) {
+          if constexpr (COND16) {
+            qp16[d] = __ldca(p.qScSh16 + (size_t)pr * 32 + lane);
+            kp16[d] = __ldca(p.kScSh16 + (size_t)pr * 32 + lane);
+          } else {
+            qs[d] = __ldca(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
+            qh[d] = __ldca(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
+          }
+        } else {
+          if constexpr (COND16) { qp16[d] = kp16[d] = make_uint4(0u, 0u, 0u, 0u); }
+          else { qs[d] = qh[d] = make_float4(0.f, 0.f, 0.f, 0.f); }
+        }
+      }
+      // (f32 conditioning: the k side is 24 registers - with a previous-block term to apply first it is loaded after that
+      //  step, when the term's 31 registers are free; without one, here with the q side)
+      auto loadK = [&]() __attribute__((always_inline)) {
+        if constexpr (!COND16) {
+#pragma unroll
+          for (int d = 0; d < NC; ++d) {
+            const int pr = pos0 + d;
+            if ((d < 2 || s0 >= 3) && pr < p.q1) {
+              ks[d] = __ldca(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
+              kh[d] = __ldca(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
+            } else {
+              ks[d] = kh[d] = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+          }
+        }
+      };
+      // (#545: the start kernel's operands. By position: mask, gather index, query mask (and qStart); SRC 1: the skip rows)
+      float gmS[NC], qmS[NC]; int aiS[NC];
+      float4 q0S[SRC == 0 ? NC : 1];
+      float4 skS[SRC == 1 ? 8 : 1];
+      float4 wp0 = make_float4(0.f, 0.f, 0.f, 0.f), wp1 = wp0, wp2 = wp0;
+#pragma unroll
+      for (int d = 0; d < NC; ++d) {
+        const int pr = pos0 + d;
+        gmS[d] = 0.f; qmS[d] = 0.f; aiS[d] = 0;
+        if constexpr (SRC == 0) { q0S[d] = make_float4(0.f, 0.f, 0.f, 0.f); }
+        if ((d < 2 || s0 >= 3) && pr < p.q1) {
+          gmS[d] = __ldg(p.stGmask + pr);
+          if (gmS[d] != 0.f) {
+            const int raw = __ldg(p.stIdx + pr);
+            if constexpr (SRC == 0) { aiS[d] = raw; }
+            else { aiS[d] = (int)(p.stDense == 24 ? ((unsigned)raw / 24u) : ((unsigned)raw / (unsigned)p.stDense)); }
+          }
+          qmS[d] = __ldg(p.stQMask + pr);
+          if constexpr (SRC == 0) { q0S[d] = __ldg(reinterpret_cast<const float4*>(p.stQ + (size_t)pr * 128) + lane); }
+        }
+      }
+      if constexpr (SRC == 0) {
+        wp0 = __ldg(reinterpret_cast<const float4*>(p.stWp) + lane);
+        wp1 = __ldg(reinterpret_cast<const float4*>(p.stWp + 128) + lane);
+        wp2 = __ldg(reinterpret_cast<const float4*>(p.stWp + 256) + lane);
+      } else {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          skS[r] = liveOf(r) ? __ldg(reinterpret_cast<const float4*>(p.stQ + (size_t)rowOf(r) * 128) + lane) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+      }
+      PDL_WAIT();
+      PDL_TRIGGER();
+      float4 v[8];
+      auto makeRow = [&](auto rTag) {
+        constexpr int r = decltype(rTag)::value;
+        v[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (liveOf(r)) {
+          const int off5 = s0 + r, samp = off5 - dpOf(r) * 5;
+          const float gm = selC(gmS, rTag), qm = selC(qmS, rTag);
+          const int ai = selC(aiS, rTag);
+          if constexpr (SRC == 0) {
+            const float4 qs0 = selC(q0S, rTag);
+            float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (gm != 0.f) {
+              const float* pp = p.stX + ((size_t)ai + (size_t)samp * p.stN) * 3;
+              const float p0 = __ldg(pp), p1 = __ldg(pp + 1), p2 = __ldg(pp + 2);
+              u.x = fmaf(p0, wp0.x, fmaf(p1, wp1.x, p2 * wp2.x));
+              u.y = fmaf(p0, wp0.y, fmaf(p1, wp1.y, p2 * wp2.y));
+              u.z = fmaf(p0, wp0.z, fmaf(p1, wp1.z, p2 * wp2.z));
+              u.w = fmaf(p0, wp0.w, fmaf(p1, wp1.w, p2 * wp2.w));
+            }
+            v[r] = make_float4(fmaf(u.x, qm, qs0.x), fmaf(u.y, qm, qs0.y), fmaf(u.z, qm, qs0.z), fmaf(u.w, qm, qs0.w));
+          } else {
+            const float4 u = (gm != 0.f)
+                ? __ldg(reinterpret_cast<const float4*>(p.stX + ((size_t)ai + (size_t)samp * p.stN) * 128) + lane)
+                : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 sk = skS[SRC == 1 ? r : 0];
+            v[r] = make_float4((u.x + sk.x) * qm, (u.y + sk.y) * qm, (u.z + sk.z) * qm, (u.w + sk.w) * qm);
+          }
+          reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v[r];
+        }
+      };
+      makeRow(std::integral_constant<int, 0>{}); makeRow(std::integral_constant<int, 1>{});
+      makeRow(std::integral_constant<int, 2>{}); makeRow(std::integral_constant<int, 3>{});
+      makeRow(std::integral_constant<int, 4>{}); makeRow(std::integral_constant<int, 5>{});
+      makeRow(std::integral_constant<int, 6>{}); makeRow(std::integral_constant<int, 7>{});
+      loadK();     // (the k side's 24 registers, once the start operands are dead)
+      // the start kernels' one-pass LayerNorm (sum and sum of squares, the eight rows' reductions in flight together)
+      float red[8], red2[8];
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        red[r]  = (v[r].x + v[r].y) + (v[r].z + v[r].w);
+        red2[r] = fmaf(v[r].x, v[r].x, fmaf(v[r].y, v[r].y, fmaf(v[r].z, v[r].z, v[r].w * v[r].w)));
+      }
+#pragma unroll
+      for (int o = 16; o; o >>= 1) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          red[r]  += __shfl_xor_sync(0xffffffffu, red[r], o);
+          red2[r] += __shfl_xor_sync(0xffffffffu, red2[r], o);
+        }
+      }
+      auto storeQk = [&](auto rTag) {
+        constexpr int r = decltype(rTag)::value;
+        const int srow = warp * 8 + r;
+        uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
+        if (liveOf(r)) {
+          const float4 a = selC(qs, rTag), b = selC(qh, rTag), c2 = selC(ks, rTag), dd = selC(kh, rTag);
+          const float mean = red[r] * (1.f / 128.f);
+          const float inv = rsqrtf(fmaxf(fmaf(-mean, mean, red2[r] * (1.f / 128.f)), 0.f) + 1e-5f);
+          const float mi = -mean * inv;
+          const float n0 = fmaf(v[r].x, inv, mi), n1 = fmaf(v[r].y, inv, mi), n2 = fmaf(v[r].z, inv, mi), n3 = fmaf(v[r].w, inv, mi);
+          const half2 q01 = __floats2half2_rn(fmaf(a.x, n0, b.x), fmaf(a.y, n1, b.y)), q23 = __floats2half2_rn(fmaf(a.z, n2, b.z), fmaf(a.w, n3, b.w));
+          const half2 k01 = __floats2half2_rn(fmaf(c2.x, n0, dd.x), fmaf(c2.y, n1, dd.y)), k23 = __floats2half2_rn(fmaf(c2.z, n2, dd.z), fmaf(c2.w, n3, dd.w));
+          hq = make_uint2(*reinterpret_cast<const uint32_t*>(&q01), *reinterpret_cast<const uint32_t*>(&q23));
+          hk = make_uint2(*reinterpret_cast<const uint32_t*>(&k01), *reinterpret_cast<const uint32_t*>(&k23));
+        }
+        const uint32_t off = slab * 8192u + (uint32_t)srow * 128u + ((gran ^ ((uint32_t)srow & 7u)) << 4) + sub;
+        *reinterpret_cast<uint2*>(sXq + off) = hq;
+        *reinterpret_cast<uint2*>(sXk + off) = hk;
+      };
+      storeQk(std::integral_constant<int, 0>{}); storeQk(std::integral_constant<int, 1>{});
+      storeQk(std::integral_constant<int, 2>{}); storeQk(std::integral_constant<int, 3>{});
+      storeQk(std::integral_constant<int, 4>{}); storeQk(std::integral_constant<int, 5>{});
+      storeQk(std::integral_constant<int, 6>{}); storeQk(std::integral_constant<int, 7>{});
+    }
+  }
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+  __syncthreads();
+
+  float acc[64];
+  auto product = [&](uint32_t sX_u, uint32_t wOff) __attribute__((always_inline)) {
+    fenceF(acc);
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+    if constexpr (E8) {
+      mmaQ128<0>(acc, desc128(sX_u + 0u),  desc128(slot + wOff + 0u));
+      mmaQ128<1>(acc, desc128(sX_u + 32u), desc128(slot + wOff + 32u));
+      mmaQ128<1>(acc, desc128(sX_u + 64u), desc128(slot + wOff + 64u));
+      mmaQ128<1>(acc, desc128(sX_u + 96u), desc128(slot + wOff + 96u));
+    } else {
+    mmaSS128<0>(acc, desc128(sX_u + 0u),         desc128(slot + 0u));
+    mmaSS128<1>(acc, desc128(sX_u + 32u),        desc128(slot + 32u));
+    mmaSS128<1>(acc, desc128(sX_u + 64u),        desc128(slot + 64u));
+    mmaSS128<1>(acc, desc128(sX_u + 96u),        desc128(slot + 96u));
+    mmaSS128<1>(acc, desc128(sX_u + 8192u + 0u), desc128(slot + 16384u + 0u));
+    mmaSS128<1>(acc, desc128(sX_u + 8192u + 32u),desc128(slot + 16384u + 32u));
+    mmaSS128<1>(acc, desc128(sX_u + 8192u + 64u),desc128(slot + 16384u + 64u));
+    mmaSS128<1>(acc, desc128(sX_u + 8192u + 96u),desc128(slot + 16384u + 96u));
+    }
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+    fenceF(acc);
+  };
+  const int wiw = warp & 3, g = lane >> 2, q = lane & 3;
+  const int rA = wiw * 16 + g, rB = rA + 8;
+  uint8_t* stg = smem + (wg ? 0 : Q2Lay::O_S);          // warpgroup 0: the spare tile; warpgroup 1: Xq, dead after the first pair
+  auto stageAndStore = [&](half* dstBase) __attribute__((always_inline)) {
+    const int colOff = wg * 128;
+    uint32_t* myOut32 = reinterpret_cast<uint32_t*>(stg);
+    const uint4* myOutU4 = reinterpret_cast<const uint4*>(stg);
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      myOut32[rA * 64 + ((c ^ (rA & 7)) << 2) + q] = pack2h(acc[4 * c + 0], acc[4 * c + 1]);
+      myOut32[rB * 64 + ((c ^ (rB & 7)) << 2) + q] = pack2h(acc[4 * c + 2], acc[4 * c + 3]);
+    }
+    __syncwarp();
+    const int col16 = lane & 15, sub = lane >> 4;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int srow = wiw * 16 + 2 * j + sub;
+      const int idx = a0 + srow;
+      if constexpr (S5) {
+        const int pos = idx / 5, samp = idx - pos * 5;
+        if (pos < p.q1) {
+          const int row = samp * p.q1 + pos;
+          *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        }
+      } else {
+        if (idx < p.A) {
+          *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        }
+      }
+    }
+  };
+
+  // first pair: q (warpgroup 0) and g (warpgroup 1) from Xq
+  barWait(full + wg, 0);
+  product(su(sXq), 0u);
+  if constexpr (!E8) {
+    if ((tid & 127) == 0) {      // the slot is free: W_k (warpgroup 0) / W_v (warpgroup 1)
+      barExpect(full + wg, WUP_B);
+      tma3(slot, &p.tm_w, full + wg, 0, 0, 2 + wg);
+      tma3(slot + 16384u, &p.tm_w, full + wg, 64, 0, 2 + wg);
+    }
+  }
+  __syncthreads();             // Xq is dead in both warpgroups
+  stageAndStore(p.qg);
+  // second pair: k and v from Xk (E8: their weights are the slot's second half, there since the start)
+  if constexpr (!E8) barWait(full + wg, 1);
+  product(su(sXk), E8 ? 16384u : 0u);
+  __syncwarp();   // the warp's row stores of the first output are issued
+  stageAndStore(p.kv);
+#else
+  if (threadIdx.x == 0) __trap();
+#endif
+}
+
 // (fable #538b) atomFfn90Ln2K<true, true, ACT16_IN, true, E8> on the fold path (p.out == nullptr), followed on the same 64
 // rows by the NEXT block's atomQkv90Ln2K<false, true, true, E8>: the bf16 rows this kernel has just stored are normed from
 // the registers, and the two warpgroups run the four projections as that kernel does (warpgroup 0: q then k, warpgroup 1:
@@ -3767,6 +4451,56 @@ inline void fuseAfterBlock() {
   if (FUSEQ.done && ++FUSEQ.age > 1) { fprintf(stderr, "atom Ffn + Qkv fusion: the fused Qkv was never claimed\n"); lfExit(1); }
 }
 
+// #545b / #545c (fable 12-21): the start kernel deferred into block 0's Qkv. The encoder / decoder hand their start launch
+// to startArm instead of making it; block 0's runQkvLn runs atomQkvSt90LnK when its own dispatch would take the one-wave
+// pre-normed atomQkv90LnK on exactly these rows, and on every other route launches the deferred start kernel first
+// (startFlush), so nothing changes there. startAfterBlock stops the run if a deferred start was never made.
+// AF3_ATOM_ST=0: never deferred.
+struct StartRec {
+  bool pending = false; int src = 0;
+  const float *stQ = nullptr, *stX = nullptr, *gmask = nullptr, *qMask = nullptr, *Wp = nullptr; const int* idx = nullptr;
+  size_t n = 0; int dense = 0;
+  float* act = nullptr; const float *s1 = nullptr, *h1 = nullptr, *s2 = nullptr, *h2 = nullptr;
+  const half *xq = nullptr, *xk = nullptr; int A = 0, q1 = 0;
+  std::function<void()> plain;
+};
+inline LF_TLS StartRec STARTQ;
+// (runQkvLn's rules for a pre-normed call, in its order: 1 = the one-wave atomQkv90LnK, 2 = atomQkv90Ln2K, 0 = anything else)
+inline int startRoute(int A, int q1, const half* qg, const half* kv) {
+  static const int tOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
+  static const int twoQ = getenv("AF3_ATOM_2XQ") ? atoi(getenv("AF3_ATOM_2XQ")) : 1;
+  static const bool atom64Opt = !(getenv("AF3_ATOM64_OPT") && !atoi(getenv("AF3_ATOM64_OPT")));
+  static const bool pdl64 = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
+  static const int sms = [] { int dv, n; CK(cudaGetDevice(&dv)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dv)); return n; }();
+  if (tOn && (tOn == 2 || atomsAsN((size_t)A))) return 0;
+  if (!atom64Opt || !pdl64 || q1 <= 0 || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
+  if (twoQ && (twoQ == 2 || (unsigned)((A + 63) / 64) > (unsigned)sms)) return 2;
+  return 1;
+}
+inline bool startOn() {
+  static const bool on = hopperKernels() && !(getenv("AF3_ATOM_ST") && !atoi(getenv("AF3_ATOM_ST")));
+  return on;
+}
+inline bool startArm(int src, const float* stQ, const float* stX, const int* idx, const float* gmask, const float* Wp, const float* qMask,
+                     size_t n, int dense, float* act, const float* s1, const float* h1, const float* s2, const float* h2,
+                     const half* xq, const half* xk, int A, int q1, const half* qg, const half* kv, std::function<void()> plain) {
+  if (STARTQ.pending) { fprintf(stderr, "atom start fusion: a deferred start kernel was never launched\n"); lfExit(1); }
+  if (!startOn() || !stQ || !stX || !idx || !gmask || !qMask || !act || !s1 || !h1 || !s2 || !h2 || !xq || !xk ||
+      (src == 0 && !Wp) || (src == 1 && dense <= 0) || startRoute(A, q1, qg, kv) == 0) return false;
+  StartRec& r = STARTQ;
+  r.pending = true; r.src = src; r.stQ = stQ; r.stX = stX; r.idx = idx; r.gmask = gmask; r.Wp = Wp; r.qMask = qMask; r.n = n; r.dense = dense;
+  r.act = act; r.s1 = s1; r.h1 = h1; r.s2 = s2; r.h2 = h2; r.xq = xq; r.xk = xk; r.A = A; r.q1 = q1; r.plain = std::move(plain);
+  return true;
+}
+inline void startFlush() {
+  if (!STARTQ.pending) return;
+  STARTQ.pending = false;
+  STARTQ.plain();
+}
+inline void startAfterBlock() {
+  if (STARTQ.pending) { fprintf(stderr, "atom start fusion: block 0 ran without its start kernel\n"); lfExit(1); }
+}
+
 inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const float* prevMask,
                      const float* qScale, const float* qShift, const float* kScale, const float* kShift,
                      const half* xqIn, const half* xkIn, half* qg, half* kv,
@@ -3793,6 +4527,11 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
     pw = wpool<half>((size_t)4 * 128 * 128);
     packAtomQkv4WK<<<(unsigned)(((size_t)4 * 128 * 128 + 255) / 256), 256, 0, STREAM>>>(wq, wg, wk, wv, pw);
   }
+  // (fable #545: block 0's start kernel rides this launch when it is the one-wave pre-normed kernel on the start's own rows)
+  const bool stGo = STARTQ.pending && preNormed && !prevY && !fresh && act == STARTQ.act && xqIn == STARTQ.xq && xkIn == STARTQ.xk &&
+                    qScale == STARTQ.s1 && qShift == STARTQ.h1 && kScale == STARTQ.s2 && kShift == STARTQ.h2 &&
+                    A == STARTQ.A && q1 == STARTQ.q1 && startRoute(A, q1, qg, kv) != 0;
+  if (!stGo) startFlush();
   static bool attr = false;
   if (!attr) {
     CK(cudaFuncSetAttribute(atomQkv90LnK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
@@ -3909,12 +4648,49 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
         else k8<<<grid64, Q2Lay::THREADS, Q2Lay::SMEM, STREAM>>>(p);
         return;
       }
+      if (stGo) {
+        static bool attrS2 = false;
+        if (!attrS2) {
+          auto setA = [](auto kf) {
+            CK(cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Q2Lay::SMEM));
+            CK(cudaFuncSetAttribute(kf, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+          };
+          setA(atomQkvSt90Ln2K<0>); setA(atomQkvSt90Ln2K<1>);
+          attrS2 = true;
+        }
+        if (!(pdl64 && preNormed) || startRoute(A, q1, qg, kv) != 2) { fprintf(stderr, "atom start fusion: route\n"); lfExit(1); }
+        const StartRec r = STARTQ;
+        STARTQ.pending = false;
+        QkvStParams ps{};
+        static_cast<QkvLnParams&>(ps) = p;
+        ps.stQ = r.stQ; ps.stX = r.stX; ps.stIdx = r.idx; ps.stGmask = r.gmask; ps.stQMask = r.qMask; ps.stWp = r.Wp; ps.stN = r.n; ps.stDense = r.dense;
+        if (r.src == 0) pdlLaunch(atomQkvSt90Ln2K<0>, dim3(grid64), dim3(Q2Lay::THREADS), (size_t)Q2Lay::SMEM, ps);
+        else            pdlLaunch(atomQkvSt90Ln2K<1>, dim3(grid64), dim3(Q2Lay::THREADS), (size_t)Q2Lay::SMEM, ps);
+        return;
+      }
       auto k2 = preNormed ? atomQkv90Ln2K<true, false, false>
               : (useCond16 ? (useAct16 ? atomQkv90Ln2K<false, true,  true> : atomQkv90Ln2K<false, true,  false>)
                            : (useAct16 ? atomQkv90Ln2K<false, false, true> : atomQkv90Ln2K<false, false, false>));
       if (useCond16 && useAct16 && fuseQkvRoute(A, q1, qg, kv) != 2) fuseMismatch();
       if (pdl64 && !fresh) pdlLaunch(k2, dim3(grid64), dim3(Q2Lay::THREADS), (size_t)Q2Lay::SMEM, p);
       else k2<<<grid64, Q2Lay::THREADS, Q2Lay::SMEM, STREAM>>>(p);
+      return;
+    }
+    if (stGo) {
+      static bool attrS = false;
+      if (!attrS) {
+        CK(cudaFuncSetAttribute(atomQkvSt90LnK<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
+        CK(cudaFuncSetAttribute(atomQkvSt90LnK<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
+        attrS = true;
+      }
+      if (!(pdl64 && preNormed) || startRoute(A, q1, qg, kv) != 1) { fprintf(stderr, "atom start fusion: route\n"); lfExit(1); }
+      const StartRec r = STARTQ;
+      STARTQ.pending = false;
+      QkvStParams ps{};
+      static_cast<QkvLnParams&>(ps) = p;
+      ps.stQ = r.stQ; ps.stX = r.stX; ps.stIdx = r.idx; ps.stGmask = r.gmask; ps.stQMask = r.qMask; ps.stWp = r.Wp; ps.stN = r.n; ps.stDense = r.dense;
+      if (r.src == 0) pdlLaunch(atomQkvSt90LnK<0>, dim3(grid64), dim3(512), (size_t)Q4LN_SMEM, ps);
+      else            pdlLaunch(atomQkvSt90LnK<1>, dim3(grid64), dim3(512), (size_t)Q4LN_SMEM, ps);
       return;
     }
     if (useCond16 && useAct16 && fuseQkvRoute(A, q1, qg, kv) != 1) fuseMismatch();

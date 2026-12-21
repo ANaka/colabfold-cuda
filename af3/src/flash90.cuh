@@ -7077,8 +7077,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         __half2 cOld = kLow;
         if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
         const float2 nf = __half22float2(both);
-        if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
-        if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+        if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= (0x00008000u >> r);   // (#546: one sticky word, row r at bits 15 - r / 31 - r)
+        if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= (0x80000000u >> r);
         const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
         if constexpr (!IS_FIRST) {
           uint32_t sc;
@@ -7254,7 +7254,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       PVAcc<true> a0{}, a1{}, a2{}, a3{};
       __half2 thresh0 = __float2half2_rn(-65504.f), thresh1 = __float2half2_rn(-65504.f);
       __half2 thresh2 = __float2half2_rn(-65504.f), thresh3 = __float2half2_rn(-65504.f);
-      uint32_t bFold0 = 0u, bFold1 = 0u, bFold2 = 0u, bFold3 = 0u, ovfBad0 = 0u, ovfBad1 = 0u, ovfBad2 = 0u, ovfBad3 = 0u;
+      uint32_t bFold0 = 0u, bFold1 = 0u, bFold2 = 0u, bFold3 = 0u, ovfAll = 0u;   // (#546: the four rows' overflow bits in one word)
       uint32_t carry[16], next[16], bias[8];
       int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
       barWait(full + curS, curPh);
@@ -7266,22 +7266,24 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       wgCommit();
       wgWait0(); fenceR(carry);
       auto runStep4BS = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
-        softmaxPV8BS(curS, 0, carry, next, bias, a0, thresh0, bFold0, ovfBad0, curS, 1, t, 0u, std::false_type{}, firstTag, curW, curW, curLast);
+        softmaxPV8BS(curS, 0, carry, next, bias, a0, thresh0, bFold0, ovfAll, curS, 1, t, 0u, std::false_type{}, firstTag, curW, curW, curLast);
         wgWait0(); fenceR(carry); fenceR(next); a0.fence();
-        softmaxPV8BS(curS, 1, next, carry, bias, a1, thresh1, bFold1, ovfBad1, curS, 2, t, 0u, std::false_type{}, firstTag, curW, curW, curLast);
+        softmaxPV8BS(curS, 1, next, carry, bias, a1, thresh1, bFold1, ovfAll, curS, 2, t, 0u, std::false_type{}, firstTag, curW, curW, curLast);
         wgWait0(); fenceR(next); fenceR(carry); a1.fence();
-        softmaxPV8BS(curS, 2, carry, next, bias, a2, thresh2, bFold2, ovfBad2, curS, 3, t, 0u, std::false_type{}, firstTag, curW, curW, curLast);
+        softmaxPV8BS(curS, 2, carry, next, bias, a2, thresh2, bFold2, ovfAll, curS, 3, t, 0u, std::false_type{}, firstTag, curW, curW, curLast);
         wgWait0(); fenceR(carry); fenceR(next); a2.fence();
         if constexpr (decltype(hasNext)::value) {
           const int nxtS = (curS + 1 == NST) ? 0 : curS + 1;
           const uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0);
-          softmaxPV8BS(curS, 3, next, carry, bias, a3, thresh3, bFold3, ovfBad3, nxtS, 0, t + 1, nxtPh, std::true_type{}, firstTag, curW, nxtW, nxtLast);
+          softmaxPV8BS(curS, 3, next, carry, bias, a3, thresh3, bFold3, ovfAll, nxtS, 0, t + 1, nxtPh, std::true_type{}, firstTag, curW, nxtW, nxtLast);
           wgWait0(); fenceR(next); fenceR(carry); a3.fence();
           if (lane == 0) barArrive(empty + curS);
           curS = nxtS; curPh = nxtPh;
         } else {
           if (lane == 0) barArrive(qEmpty);
-          softmaxPV8<decltype(firstTag)::value, decltype(curW)::value>(next, a3, thresh3, bFold3, ovfBad3, v8BS(curS, 3), v8DescHi, p.pv8Th);
+          uint32_t ovf3 = 0u;
+          softmaxPV8<decltype(firstTag)::value, decltype(curW)::value>(next, a3, thresh3, bFold3, ovf3, v8BS(curS, 3), v8DescHi, p.pv8Th);
+          ovfAll |= ovf3 >> 3;
           wgWait0(); fenceR(next); a3.fence();
           if (lane == 0) barArrive(empty + curS);
         }
@@ -7293,7 +7295,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       runStep4BS(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
       runStep4BS(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
       const int qw = P8 ? (int)(outRowQPack & 0xffffu) : (q0 + wg * BQ);
-      writeOut(qw, a0, ovfBad0, 0); writeOut(qw, a1, ovfBad1, 1); writeOut(qw, a2, ovfBad2, 2); writeOut(qw, a3, ovfBad3, 3);
+      writeOut(qw, a0, ovfAll & 0x80008000u, 0); writeOut(qw, a1, (ovfAll << 1) & 0x80008000u, 1); writeOut(qw, a2, (ovfAll << 2) & 0x80008000u, 2); writeOut(qw, a3, (ovfAll << 3) & 0x80008000u, 3);
     } else {
       PVAcc<true> a0{}, a1{}, a2{}, a3{};
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);

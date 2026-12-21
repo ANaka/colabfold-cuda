@@ -2747,9 +2747,24 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
       }
       static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
       if (diffBndOn && !ADA_RAW && C == 128 && xq && !chained && !tn && !chiral && !part && R == (size_t)NS * q1) {
-        pdlLaunch(encoderStart2DK<T>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
-          o.qStart, atomPositions, t2q.idx, t2q.mask, W(E + ".atomPositionsToFeatures"), o.qMask,
-          act, q1, atoms, s1, h1, s2, h2, xq, xk);
+        // (fable #545b: deferred into block 0's Qkv when that is the one-wave pre-normed kernel - affn90::startArm)
+        const float* WpS = W(E + ".atomPositionsToFeatures");
+        const float *qStartS = o.qStart, *qMaskS = o.qMask;
+        const int* idxS = t2q.idx; const float* gmS = t2q.mask;
+        auto plain = [=]() {
+          pdlLaunch(encoderStart2DK<T>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
+            qStartS, atomPositions, idxS, gmS, WpS, qMaskS, act, q1, atoms, s1, h1, s2, h2, xq, xk);
+        };
+        bool deferred = false;
+        if constexpr (std::is_same_v<T, half>) {
+          // (block 0's own Q / K buffers, looked up only once the cheap conditions hold: crossAttentionBlock's "ab.qgkv")
+          deferred = affn90::startOn() && !o.noResidual && o.heads * o.D == 128 && affn90::useQkvLn(C, o.heads * o.D, qRows) && [&] {
+            half* qgS = scratch<half>("ab.qgkv", 2 * qRows * 2 * 128);
+            return affn90::startArm(0, qStartS, atomPositions, idxS, gmS, WpS, qMaskS, atoms, sh.dense, act, s1, h1, s2, h2, xq, xk,
+                                    (int)qRows, (int)q1, qgS, qgS + qRows * 2 * 128, plain);
+          }();
+        }
+        if (!deferred) plain();
       } else if (ADA_RAW)
         encoderStartK<T, true><<<blocks((C & 3) == 0 ? (R * (C >> 2)) : (R * C)), 256, 0, STREAM>>>(
           o.qStart + r0 * C, atomPositions, t2q.idx + r0, t2q.mask + r0,
@@ -2810,6 +2825,7 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     affn90::fuseAfterBlock();
     prevFolded = folded;
     prevAct16 = wroteAct16;
+    if (b == 0) affn90::startAfterBlock();
   }
   o.skip = act;
   if (useAggr16) {

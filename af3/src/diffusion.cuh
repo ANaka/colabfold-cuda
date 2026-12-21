@@ -4280,8 +4280,23 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
     }
     static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
     if (diffBndOn && !ADA_RAW && C == 128 && xq && !chained && !tn && !part && R == (size_t)NS * q1) {
-      pdlLaunch(broadcastSkip2DK<T>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
-        proj, t2q.idx, t2q.mask, enc.skip, enc.qMask, act, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk);
+      // (fable #545c: deferred into block 0's Qkv when that is the one-wave pre-normed kernel - affn90::startArm)
+      const float *skipS = enc.skip, *qMaskS = enc.qMask;
+      const int* idxS = t2q.idx; const float* gmS = t2q.mask;
+      const int tokS = sh.tokens, denseS = sh.dense;
+      auto plain = [=]() {
+        pdlLaunch(broadcastSkip2DK<T>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
+          proj, idxS, gmS, skipS, qMaskS, act, q1, tokS, denseS, s1, h1, s2, h2, xq, xk);
+      };
+      bool deferred = false;
+      if constexpr (std::is_same_v<T, half>) {
+        deferred = affn90::startOn() && !st.noResidual && d.heads * d.D == 128 && affn90::useQkvLn(C, d.heads * d.D, qRows) && [&] {
+          half* qgS = scratch<half>("ab.qgkv", 2 * qRows * 2 * 128);
+          return affn90::startArm(1, skipS, proj, idxS, gmS, nullptr, qMaskS, (size_t)tokS, denseS, act, s1, h1, s2, h2, xq, xk,
+                                  (int)qRows, (int)q1, qgS, qgS + qRows * 2 * 128, plain);
+        }();
+      }
+      if (!deferred) plain();
     } else if (ADA_RAW)
       broadcastSkipK<T, true><<<blocks((C & 3) == 0 ? (R * (C >> 2)) : (R * C)), 256, 0, STREAM>>>(
         proj, t2q.idx + r0, t2q.mask + r0, enc.skip + r0 * C, enc.qMask + r0,
@@ -4326,6 +4341,7 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
                         (!last && actState) ? actState : nullptr,
                         (!last && actState) ? &wroteAct16 : nullptr);
     affn90::fuseAfterBlock();
+    if (b == 0) affn90::startAfterBlock();
     prevFolded = folded;
     prevAct16 = wroteAct16;
   }
