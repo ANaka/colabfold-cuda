@@ -22,6 +22,7 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 
 #define LF_ATOM90_TU 1
 #include "atomffn90ln.cuh"
+#include "atomatt90.cuh"
 
 namespace affn90 {
 
@@ -373,3 +374,51 @@ void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool 
 }
 
 }  // namespace affn90
+
+namespace atomatt90 {
+
+void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvAtomAll,
+                             const int* q2kIdx, const float* q2kMask, const int* consecBase,
+                             size_t q1, const half* pairLogitsH, half* out,
+                             int subsets, int heads, int ns, float scale, float outScale,
+                             int ord, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  struct Cache {
+    const half* kv = nullptr;
+    size_t q1 = 0;
+    int ns = 0;
+    CUtensorMap mk{};
+  };
+  static thread_local Cache cache{};
+  if (cache.kv != kvAtomAll || cache.q1 != q1 || cache.ns != ns) {
+    const int W2 = 2 * heads * 32;
+    cuuint64_t dims[3] = { (cuuint64_t)W2, (cuuint64_t)q1, (cuuint64_t)ns };
+    cuuint64_t strides[2] = { (cuuint64_t)W2 * 2ull, (cuuint64_t)q1 * (cuuint64_t)W2 * 2ull };
+    cuuint32_t box[3] = { 64u, 128u, 1u }, elem[3] = { 1u, 1u, 1u };
+    CUresult r = lf_tu::tmaEncoder()(&cache.mk, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<half*>(kvAtomAll),
+                                     dims, strides, box, elem, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                     CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                     CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r != CUDA_SUCCESS) { fprintf(stderr, "atomatt90: mk encode err %d\n", (int)r); exit(1); }
+    cache.kv = kvAtomAll; cache.q1 = q1; cache.ns = ns;
+  }
+  Params p{};
+  p.mk = cache.mk;
+  p.qg = qg; p.qBias = qBias; p.kvAtomAll = kvAtomAll;
+  p.q2kIdx = q2kIdx; p.q2kMask = q2kMask; p.consecBase = consecBase;
+  p.pairLogitsH = pairLogitsH; p.out = out;
+  p.q1 = q1; p.subsets = subsets; p.heads = heads;
+  p.scale = scale; p.outScale = outScale;
+  const int hp = heads >> 1;
+  if (ord == 0) {
+    const dim3 grid((unsigned)hp, (unsigned)ns, (unsigned)subsets);
+    if (usePdl) pdlLaunch(atomAtt2HDenseRsK<0>, grid, dim3(128), (size_t)0, p);
+    else atomAtt2HDenseRsK<0><<<grid, 128, 0, STREAM>>>(p);
+  } else {
+    const dim3 grid((unsigned)ns, (unsigned)subsets, (unsigned)hp);
+    if (usePdl) pdlLaunch(atomAtt2HDenseRsK<1>, grid, dim3(128), (size_t)0, p);
+    else atomAtt2HDenseRsK<1><<<grid, 128, 0, STREAM>>>(p);
+  }
+}
+
+}  // namespace atomatt90

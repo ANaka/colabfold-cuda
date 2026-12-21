@@ -4,6 +4,7 @@
 #pragma once
 #include "pairtrack.cuh"
 #include "atomffn90ln.cuh"   // (Hopper: the atom blocks' transition in one kernel)
+#include "atomatt90.cuh"     // (Hopper: two-head RS-mode WGMMA + structural-sparse PV atom attention)
 #include "../../plm/esm2.cuh"
 
 // The adaptive LayerNorm's two forms: AlphaFold 3's sigmoid(scale) * LN(x; eps 1e-5) + shift, and chai-1's
@@ -1622,6 +1623,19 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       }
       if (atomAttH2On() && !st.keyMasked) {
         const half* plH = reinterpret_cast<const half*>(bc.pairLogits) + (size_t)(part ? ATOM_S0 : 0) * heads * sh.queries * sh.keys;
+        static const int atomWgmmaEnv = getenv("AF3_ATOM_WGMMA") ? atoi(getenv("AF3_ATOM_WGMMA")) : 1;
+        const bool packedOnTop = atomU4On() && sh.subsets <= 1024;
+        if (atomWgmmaEnv > 0 && hopperKernels() && !part && heads == 4 && packedOnTop && q1 >= 128) {
+          const size_t fullPer = (size_t)sh.subsets * heads * 32 * 128;
+          const int* consecBase = reinterpret_cast<const int*>(
+              reinterpret_cast<const uint8_t*>(bc.pairLogits + fullPer / 2) + (size_t)sh.subsets * 128 * sizeof(uint16_t));
+          const int wOrd = (atomWgmmaEnv == 2) ? 0 : (atomWgmmaEnv == 3 ? 1 : (subs >= 180 ? 0 : 1));
+          atomatt90::tu_launchAtomAtt2HDense(
+              (const half*)qg, qBias, (const half*)kvAtomAll,
+              st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, consecBase,
+              q1, plH, gathered, subs, heads, NS, 1.f / sqrtf((float)D), outScale,
+              wOrd, STREAM, pdl && fusedQkv && qBias != nullptr && pdlOn());
+        } else {
         static const int atomOrdEnv = getenv("AF3_ATOM_ORD") ? atoi(getenv("AF3_ATOM_ORD")) : -1;
         static const int atomOrdMin = getenv("AF3_ATOM_ORD_MIN") ? atoi(getenv("AF3_ATOM_ORD_MIN")) : 120;
         const int atomOrd = (NS >= 2 && subs >= atomOrdMin)
@@ -1663,6 +1677,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           else k<<<gridH2, 64, 0, STREAM>>>(
             qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
             plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale, packedIds, atomOrd);
+        }
         }
       } else {
         auto k = useQ4 ? (sf ? atomAttentionMMAQ4<32, 128, true> : atomAttentionMMAQ4<32, 128, false>)
@@ -2322,6 +2337,24 @@ __global__ void packAtomPairLogitsMMAK_H2(const float* __restrict__ pl, const fl
   out[idx] = make_uint2(pack2(cl(b0.x + mb(qm0, km.x)), cl(b0.y + mb(qm0, km.y))),
                         pack2(cl(b1.x + mb(qm1, km.x)), cl(b1.y + mb(qm1, km.y))));
 }
+__global__ void computeAtomConsecK(const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask,
+                                   int* __restrict__ consecOut, int subsets) {
+  const int ss = (int)blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
+  const int lane = (int)(threadIdx.x & 31);
+  if (ss >= subsets) return;
+  const int base = __ldg(q2kIdx + (size_t)ss * 128);
+  bool ok = (base >= 0);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int k = lane + i * 32;
+    const size_t gk = (size_t)ss * 128 + (size_t)k;
+    const int qi = __ldg(q2kIdx + gk);
+    const float qm = __ldg(q2kMask + gk);
+    ok = ok && (qm != 0.f) && (qi == base + k);
+  }
+  const unsigned allOk = __all_sync(~0u, ok);
+  if (lane == 0) consecOut[ss] = allOk ? base : -1;
+}
 inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float* qMask, const float* kMask,
                                   int subsets, int heads, int D, int queries, int keys, bool keyMasked) {
   if (!ATOM_HALF || D != 32 || queries != 32 || keys != 128 || logits.empty()) return;
@@ -2330,10 +2363,15 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
   if (atomAttH2On() && !keyMasked) {
     const bool packIds = atomU4On() && subsets <= 1024;
     Gather q2k = packIds ? gatherOf("batch.queriesToKeys") : Gather{};
-    const size_t copyBytes = per * sizeof(half) + (packIds ? (size_t)subsets * 128 * sizeof(uint16_t) : 0);
+    const size_t copyBytes = per * sizeof(half) + (packIds ? ((size_t)subsets * 128 * sizeof(uint16_t) + (size_t)subsets * sizeof(int)) : 0);
     for (float* pl : logits) {
       packAtomPairLogitsMMAK_H2<<<blocks(per / 4), 256, 0, STREAM>>>(
         pl, qMask, kMask, reinterpret_cast<uint2*>(tmp), subsets, heads, keyMasked, q2k.idx, q2k.mask);
+      if (packIds) {
+        int* consecOut = reinterpret_cast<int*>(
+            reinterpret_cast<uint8_t*>(tmp) + per * sizeof(half) + (size_t)subsets * 128 * sizeof(uint16_t));
+        computeAtomConsecK<<<(unsigned)((subsets + 3) / 4), 128, 0, STREAM>>>(q2k.idx, q2k.mask, consecOut, subsets);
+      }
       CK(cudaMemcpyAsync(pl, tmp, copyBytes, cudaMemcpyDeviceToDevice, STREAM));
     }
     return;
