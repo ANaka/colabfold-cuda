@@ -467,6 +467,294 @@ adaLn2K(float* __restrict__ x, const float* __restrict__ s1, const float* __rest
     if (o3) o3[row * C + c] = fromF<TO>(s3[k] * n + h3[k]);
   }
 }
+// The atom attention as a warpgroup kernel (Hopper, --approx): one block = one warpgroup = one (sample, subset, head
+// pair). (fable; kernel body from gemini's standalone bench, key-window form after chatgpt's read of the inputs.)
+//   Q K^T: 4 x wgmma m64n128k16, A = [Q_h0 | 0 ; 0 | Q_h1] from registers, B = the key window's K rows of both heads,
+//          ONE TMA box [128 keys][64]; the packed pair bias is the accumulator's start.
+//   softmax: one pass over the 128 keys (the old kernel merges two halves of 64).
+//   P V:   8 x wgmma m64n64k16, P from registers, the V box read transposed; rows of head h0 own columns 0..31.
+// The fold constants (pair bias, q bias) are loaded in FRONT of the PDL wait: the blocks are placed while the projection
+// kernel drains, and loading them behind the wait costs the whole gain at 200 tokens (measured).
+// Masked keys: the old kernel zero-fills K and V of a masked key, which still takes softmax mass at bias 0. Here the
+// key table must be a window of consecutive atom rows (plan(), checked on the host for every job) and the tensor map
+// ends at the last live row, so the copy engine zero-fills exactly those rows. Not a window: the old kernel.
+// Not byte-identical to atomAttentionMMA1WH2 (summation order, one-pass softmax): --approx only.
+// HQK (level 2, opt-in): Q K^T accumulates in f16 with the stored half bias as the accumulator's start, and the row
+// max / subtract / exp run on half pairs: 96 registers, five blocks an SM.
+namespace atomwg {
+struct Params {
+  CUtensorMap mKv;        // halfs [256][live rows][samples], box [64][128][1], 128-byte swizzle
+  const half* qg; const float* qBias; const half* plH; half* out;
+  int subsets, kBase, kLo, kHi; float scale, outScale;
+};
+__device__ __forceinline__ uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+__device__ __forceinline__ void barInit(uint64_t* b, int n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(n) : "memory"); }
+__device__ __forceinline__ void barExpect(uint64_t* b, int bytes) { asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(su(b)), "r"(bytes) : "memory"); }
+__device__ __forceinline__ void barWait(uint64_t* b, int ph) {
+  uint32_t a = su(b);
+  asm volatile("{\n.reg .pred p;\nL_%=:\nmbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n@!p bra L_%=;\n}\n" :: "r"(a), "r"(ph) : "memory");
+}
+__device__ __forceinline__ void tma3(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+               :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+}
+__device__ __forceinline__ uint64_t desc128(uint32_t a) {
+  return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62);
+}
+__device__ __forceinline__ void wgFence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ void wgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ void wgWait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
+__device__ __forceinline__ uint32_t ex2h2(uint32_t x) { uint32_t r; asm("ex2.approx.f16x2 %0, %1;\n" : "=r"(r) : "r"(x)); return r; }
+__device__ __forceinline__ uint32_t hmax2(uint32_t a, uint32_t b) { uint32_t r; asm("max.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(a), "r"(b)); return r; }
+__device__ __forceinline__ uint32_t hsub2(uint32_t a, uint32_t b) { uint32_t r; asm("sub.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(a), "r"(b)); return r; }
+__device__ __forceinline__ uint32_t sg2(half2 x) {
+  uint32_t u = *reinterpret_cast<const uint32_t*>(&x), h, t, r;
+  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(u), "r"(0x38003800u));
+  asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
+  asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
+  return r;
+}
+__device__ __forceinline__ void mmaQK128(float* d, const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+               "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+               "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+               "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, "
+               "{%64,%65,%66,%67}, %68, 1, 1, 1, 0;\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
+                 "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
+                 "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
+                 "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]),
+                 "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]),
+                 "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]),
+                 "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]),
+                 "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+__device__ __forceinline__ void mmaPV64(float* d, const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+               "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, "
+               "{%32,%33,%34,%35}, %36, 1, 1, 1, 1;\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
+                 "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
+                 "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
+                 "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+__device__ __forceinline__ void mmaQK128H(uint32_t* d, const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, "
+               "{%32,%33,%34,%35}, %36, 1, 1, 1, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]), "+r"(d[16]), "+r"(d[17]), "+r"(d[18]), "+r"(d[19]), "+r"(d[20]), "+r"(d[21]), "+r"(d[22]), "+r"(d[23]), "+r"(d[24]), "+r"(d[25]), "+r"(d[26]), "+r"(d[27]), "+r"(d[28]), "+r"(d[29]), "+r"(d[30]), "+r"(d[31])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+template <bool HQK = false, int LB = 4>
+__global__ void __launch_bounds__(128, LB) atomAttentionWg90K(const __grid_constant__ Params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  extern __shared__ __align__(1024) uint8_t smem[];
+  const int tid = threadIdx.x;
+  const int wiw = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int sample = (int)blockIdx.x, ss = (int)blockIdx.y, hBase = (int)blockIdx.z * 2;
+  const int h = hBase + (wiw >> 1);
+  const uint32_t i0 = (uint32_t)(sample * p.subsets + ss) * 32u + (uint32_t)((wiw & 1) * 16 + g);
+  uint8_t* sK = smem;
+  uint8_t* sV = sK + 16384;
+  uint64_t* bK = reinterpret_cast<uint64_t*>(smem + 32768);
+  uint64_t* bV = bK + 1;
+  if (tid == 0) {
+    barInit(bK, 1); barInit(bV, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  // Fold constants, in front of the wait: the pair bias in accumulator-fragment order, and the q bias.
+  const uint2* pl2 = reinterpret_cast<const uint2*>(p.plH) + (((size_t)ss * 4 + h) * 32 + (wiw & 1) * 16) * 32 + lane;
+  float sv[HQK ? 1 : 64];
+  uint32_t sh[HQK ? 32 : 1];
+  if constexpr (HQK) {
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) { const uint2 u = __ldg(pl2 + nt * 32); sh[2 * nt] = u.x; sh[2 * nt + 1] = u.y; }
+  } else {
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+      const uint2 u = __ldg(pl2 + nt * 32);
+      __half2 h0, h1; memcpy(&h0, &u.x, 4); memcpy(&h1, &u.y, 4);
+      const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+      sv[4 * nt + 0] = f0.x; sv[4 * nt + 1] = f0.y; sv[4 * nt + 2] = f1.x; sv[4 * nt + 3] = f1.y;
+    }
+  }
+  float2 qbb[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) qbb[j] = __ldg(reinterpret_cast<const float2*>(p.qBias + h * 32 + tig * 2 + j * 8));
+  __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
+  if (tid == 0) {
+    const int ks = min(max(ss * 32 + p.kBase, p.kLo), p.kHi);
+    barExpect(bK, 16384);
+    tma3(su(sK), &p.mKv, bK, hBase * 32, ks, sample);
+    barExpect(bV, 16384);
+    tma3(su(sV), &p.mKv, bV, 128 + hBase * 32, ks, sample);
+  }
+  const half* qrow = p.qg + (size_t)i0 * 256 + h * 32 + tig * 2;
+  const float qs = p.scale * 1.4426950408889634f;
+  uint32_t qa[2][4];
+#pragma unroll
+  for (int k2 = 0; k2 < 2; ++k2) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const float2 qb = qbb[k2 * 2 + j];
+      const float2 fa = __half22float2(__ldg(reinterpret_cast<const half2*>(qrow + k2 * 16 + j * 8)));
+      const float2 fb = __half22float2(__ldg(reinterpret_cast<const half2*>(qrow + 8 * 256 + k2 * 16 + j * 8)));
+      qa[k2][j * 2]     = pack2((fa.x + qb.x) * qs, (fa.y + qb.y) * qs);
+      qa[k2][j * 2 + 1] = pack2((fb.x + qb.x) * qs, (fb.y + qb.y) * qs);
+    }
+  }
+  half2 ga[4], gb[4];
+#pragma unroll
+  for (int et = 0; et < 4; ++et) {
+    ga[et] = __ldg(reinterpret_cast<const half2*>(qrow + 128 + et * 8));
+    gb[et] = __ldg(reinterpret_cast<const half2*>(qrow + 8 * 256 + 128 + et * 8));
+  }
+  // Warps 0, 1 hold head h0's 32 query rows, warps 2, 3 head h1's: the other head's two k steps are zeros.
+  const bool topH = (wiw < 2);
+  uint32_t a0[4], a1[4], a2[4], a3[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    a0[j] = topH ? qa[0][j] : 0u; a1[j] = topH ? qa[1][j] : 0u;
+    a2[j] = topH ? 0u : qa[0][j]; a3[j] = topH ? 0u : qa[1][j];
+  }
+  barWait(bK, 0);
+  const uint32_t uK = su(sK);
+  uint32_t pa[8][4];
+  float l0 = 0.f, l1 = 0.f;
+  auto toH2 = [](uint32_t u) -> __half2 { __half2 r; memcpy(&r, &u, 4); return r; };
+  if constexpr (HQK) {
+#pragma unroll
+    for (int i = 0; i < 32; ++i) asm volatile("" : "+r"(sh[i]));
+    wgFence();
+    mmaQK128H(sh, a0, desc128(uK + 0));
+    mmaQK128H(sh, a1, desc128(uK + 32));
+    mmaQK128H(sh, a2, desc128(uK + 64));
+    mmaQK128H(sh, a3, desc128(uK + 96));
+    wgCommit();
+    wgWait0();
+#pragma unroll
+    for (int i = 0; i < 32; ++i) asm volatile("" : "+r"(sh[i]));
+    uint32_t x0 = sh[0], x1 = sh[1];
+#pragma unroll
+    for (int nt = 1; nt < 16; ++nt) { x0 = hmax2(x0, sh[2 * nt]); x1 = hmax2(x1, sh[2 * nt + 1]); }
+    const float2 e0 = __half22float2(toH2(x0)), e1 = __half22float2(toH2(x1));
+    float m0 = fmaxf(e0.x, e0.y), m1 = fmaxf(e1.x, e1.y);
+    m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 2));
+    m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 2));
+    const uint32_t mh0 = pack2(m0, m0), mh1 = pack2(m1, m1);
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      pa[t][0] = ex2h2(hsub2(sh[4 * t + 0], mh0));
+      pa[t][1] = ex2h2(hsub2(sh[4 * t + 1], mh1));
+      pa[t][2] = ex2h2(hsub2(sh[4 * t + 2], mh0));
+      pa[t][3] = ex2h2(hsub2(sh[4 * t + 3], mh1));
+      const float2 f0 = __half22float2(__hadd2(toH2(pa[t][0]), toH2(pa[t][2])));
+      const float2 f1 = __half22float2(__hadd2(toH2(pa[t][1]), toH2(pa[t][3])));
+      l0 += f0.x + f0.y; l1 += f1.x + f1.y;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 64; ++i) asm volatile("" : "+f"(sv[i]));
+    wgFence();
+    mmaQK128(sv, a0, desc128(uK + 0));
+    mmaQK128(sv, a1, desc128(uK + 32));
+    mmaQK128(sv, a2, desc128(uK + 64));
+    mmaQK128(sv, a3, desc128(uK + 96));
+    wgCommit();
+    wgWait0();
+#pragma unroll
+    for (int i = 0; i < 64; ++i) asm volatile("" : "+f"(sv[i]));
+    float m0 = -1e30f, m1 = -1e30f;
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+      m0 = fmaxf(m0, fmaxf(sv[4 * nt], sv[4 * nt + 1]));
+      m1 = fmaxf(m1, fmaxf(sv[4 * nt + 2], sv[4 * nt + 3]));
+    }
+    m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 2));
+    m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 2));
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      pa[t][0] = ex2h2(pack2(sv[8 * t + 0] - m0, sv[8 * t + 1] - m0));
+      pa[t][1] = ex2h2(pack2(sv[8 * t + 2] - m1, sv[8 * t + 3] - m1));
+      pa[t][2] = ex2h2(pack2(sv[8 * t + 4] - m0, sv[8 * t + 5] - m0));
+      pa[t][3] = ex2h2(pack2(sv[8 * t + 6] - m1, sv[8 * t + 7] - m1));
+      const float2 f0 = __half22float2(__hadd2(toH2(pa[t][0]), toH2(pa[t][2])));
+      const float2 f1 = __half22float2(__hadd2(toH2(pa[t][1]), toH2(pa[t][3])));
+      l0 += f0.x + f0.y; l1 += f1.x + f1.y;
+    }
+  }
+  barWait(bV, 0);
+  const uint32_t uV = su(sV);
+  float o[32] = {};
+#pragma unroll
+  for (int i = 0; i < 32; ++i) asm volatile("" : "+f"(o[i]));
+  wgFence();
+#pragma unroll
+  for (int t = 0; t < 8; ++t) mmaPV64(o, pa[t], desc128(uV + t * 2048));
+  wgCommit();
+  wgWait0();
+#pragma unroll
+  for (int i = 0; i < 32; ++i) asm volatile("" : "+f"(o[i]));
+  l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+  l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+  const float inv0 = fdividef(p.outScale, l0), inv1 = fdividef(p.outScale, l1);
+  uint32_t lo[4], hi[4];
+#pragma unroll
+  for (int et = 0; et < 4; ++et) {
+    const float x0 = topH ? o[4 * et] : o[16 + 4 * et], x1 = topH ? o[4 * et + 1] : o[16 + 4 * et + 1];
+    const float y0 = topH ? o[4 * et + 2] : o[16 + 4 * et + 2], y1 = topH ? o[4 * et + 3] : o[16 + 4 * et + 3];
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(lo[et]) : "r"(pack2(x0 * inv0, x1 * inv0)), "r"(sg2(ga[et])));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hi[et]) : "r"(pack2(y0 * inv1, y1 * inv1)), "r"(sg2(gb[et])));
+  }
+  // The warp's 16 rows x 32 columns go through the (dead) K tile to become two 16-byte stores a thread.
+  uint8_t* sOut = sK + wiw * 1024;
+  const uint32_t sm = su(sOut + (lane & 7) * 64 + ((lane >> 3) ^ ((lane >> 1) & 3)) * 16);
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};" :: "r"(sm), "r"(lo[0]), "r"(lo[1]), "r"(lo[2]), "r"(lo[3]) : "memory");
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};" :: "r"(sm + 512), "r"(hi[0]), "r"(hi[1]), "r"(hi[2]), "r"(hi[3]) : "memory");
+  __syncwarp();
+  const uint8_t* rp = sOut + g * 64 + (tig ^ ((g >> 1) & 3)) * 16;
+  *reinterpret_cast<uint4*>(p.out + (size_t)i0 * 128 + h * 32 + tig * 8) = *reinterpret_cast<const uint4*>(rp);
+  *reinterpret_cast<uint4*>(p.out + (size_t)(i0 + 8u) * 128 + h * 32 + tig * 8) = *reinterpret_cast<const uint4*>(rp + 512);
+#endif
+}
+// The key table as a window, one of two forms, checked on the host for every job (anything else: the old kernel):
+//  clamped: every key is live and key k of subset ss is atom row min(max(32 ss + kBase, 0), rows - 128) + k
+//           (what the featuriser writes: the window slides to stay inside the atoms);
+//  signed:  live key k of subset ss is row 32 ss + kBase + k and every masked key's row lies outside [0, rows),
+//           where the tensor map ends, so the copy engine zero-fills it as the old kernel's masked copies did.
+struct Plan { bool ok; int kBase, kLo, kHi, rows; };
+inline Plan plan(int subsets, int keys, int queries, size_t q1) {
+  const int* q2k = M.i("batch.queriesToKeys.indices"); const float* q2km = M.f("batch.queriesToKeys.mask");
+  const size_t n = (size_t)subsets * keys;
+  long rows = 0, c0 = 0; bool any = false, allLive = true;
+  for (size_t i = 0; i < n; ++i) {
+    const bool live = q2km[i] != 0.f && q2k[i] >= 0 && q2k[i] < 32768;
+    if (!live) { allLive = false; continue; }
+    rows = std::max(rows, (long)q2k[i] + 1);
+    if (!any) { any = true; c0 = (long)q2k[i] - (long)(i % keys) - (long)(i / keys) * queries; }
+  }
+  if (!any || (size_t)rows > q1) return { false, 0, 0, 0, 0 };
+  if (allLive && rows >= keys) {
+    const long cb = queries / 2 - keys / 2, hi = rows - keys;
+    bool okc = true;
+    for (size_t i = 0; i < n && okc; ++i)
+      okc = (long)q2k[i] == std::min(std::max((long)(i / keys) * queries + cb, 0L), hi) + (long)(i % keys);
+    if (okc) return { true, (int)cb, 0, (int)hi, (int)rows };
+  }
+  for (size_t i = 0; i < n; ++i) {
+    const long row = (long)(i / keys) * queries + c0 + (long)(i % keys);
+    const bool live = q2km[i] != 0.f && q2k[i] >= 0 && q2k[i] < 32768;
+    if (live ? (long)q2k[i] != row : (row >= 0 && row < rows)) return { false, 0, 0, 0, 0 };
+  }
+  return { true, (int)c0, -(1 << 30), 1 << 30, (int)rows };
+}
+}  // namespace atomwg
 struct AtomStep {
   Gather queriesToKeys;
   const float *qMask, *kMask;
@@ -1467,6 +1755,28 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
         static const int vec = getenv("AF3_ATOM_VEC") ? atoi(getenv("AF3_ATOM_VEC")) : 2;
         auto kH2 = packedOn ? (vec == 2 ? atomAttentionMMA1WH2<32, 128, true, true, true> : vec ? atomAttentionMMA1WH2<32, 128, true, true> : atomAttentionMMA1WH2<32, 128, true>)
                             : atomAttentionMMA1WH2<32, 128, false>;
+        // (fable) The warpgroup form, --approx 2, diffusion (several samples): where all its blocks are resident at
+        // once (one wave: samples x subsets x 2 head pairs <= 4 an SM, i.e. 200 tokens of the benchmark lengths; two
+        // GH200s: -1.5..-1.8 ms a fold of diffusion at 200 in both modes, R10 total -1.9 ms). AF3_ATOM_WG: 0 = off,
+        // 1 = that gate (default), 2 = the f32 form at every length, 3 = the f16-accumulator form, five blocks an
+        // SM, at every length (opt-in: GH200 -4.8..-5.1 ms at 600 / 1,000 8-bit, slower than the f32 form at 200 /
+        // 400; no accuracy cohort yet).
+        static const int attWg = getenv("AF3_ATOM_WG") ? atoi(getenv("AF3_ATOM_WG")) : 1;
+        static const int wgSms = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
+        atomwg::Plan wgPlan{ false, 0, 0, 0, 0 };
+        if (attWg > 0 && lfmath::allowApprox2() && pdl && fusedQkv && packedOn && heads == 4 && !part && qBias && NS > 1 &&
+            (attWg >= 2 || (long)NS * subs * 2 <= 4L * wgSms))
+          wgPlan = atomwg::plan(sh.subsets, sh.keys, sh.queries, q1);
+        if (wgPlan.ok) {
+          atomwg::Params wp{};
+          wp.mKv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, kvAtomAll, {256, (uint64_t)wgPlan.rows, (uint64_t)NS},
+                              {512, (uint64_t)q1 * 512}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+          wp.qg = (const half*)qg; wp.qBias = qBias; wp.plH = plH; wp.out = (half*)gathered;
+          wp.subsets = subs; wp.kBase = wgPlan.kBase; wp.kLo = wgPlan.kLo; wp.kHi = wgPlan.kHi;
+          wp.scale = 1.f / sqrtf((float)D); wp.outScale = outScale;
+          pdlLaunch(attWg == 3 ? atomwg::atomAttentionWg90K<true, 5> : atomwg::atomAttentionWg90K<false, 4>,
+                    dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(32768 + 64), wp);
+        } else
         if (pdl && fusedQkv) pdlLaunch(kH2, gridH2, dim3(64), (size_t)0,
           (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
           plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale, packedIds);

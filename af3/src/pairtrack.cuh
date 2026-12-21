@@ -2654,7 +2654,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
     static const int toutTin16Env = getenv("AF3_TOUT_TIN16") ? atoi(getenv("AF3_TOUT_TIN16")) : -1;
     static const int toutTin16_3wgEnv = getenv("AF3_TOUT_TIN16_3WG") ? atoi(getenv("AF3_TOUT_TIN16_3WG")) : -1;
-    static const int toutTin16MinN = getenv("AF3_TOUT_TIN16_MINN") ? atoi(getenv("AF3_TOUT_TIN16_MINN")) : 769;
+    static const int toutTin16MinNEnv = getenv("AF3_TOUT_TIN16_MINN") ? atoi(getenv("AF3_TOUT_TIN16_MINN")) : -1;
+    const int toutTin16MinN = toutTin16MinNEnv >= 0 ? toutTin16MinNEnv : (tout90::tt16HaccOn() && pTrim16On(n) ? 512 : 769);
     static const bool tin16P16Ok = !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
     static const bool tin16_3wgFlagsOk =
         tin3Env8 && tinFoldEnv8 &&
