@@ -1205,6 +1205,7 @@ inline Packed8 packed8(const std::string& pre, int C, int I, bool needW2) {
     p.s1 = mx1 > 0.f ? exp2f(floorf(log2f(448.f / mx1))) : 1.f;
     p.w1 = poolAllocT<uint8_t>(e1);
     packW1e4K<<<(unsigned)((e1 + 255) / 256), 256, 0, STREAM>>>(W1, p.w1, p.s1, C, I);
+    pdlMarkPack();
   }
   if (needW2 && !p.w2) {
     const half* W2 = Wh(pre + ".transition2");
@@ -1213,6 +1214,7 @@ inline Packed8 packed8(const std::string& pre, int C, int I, bool needW2) {
     p.s2 = mx2 > 0.f ? exp2f(floorf(log2f(448.f / mx2))) : 1.f;
     p.w2 = poolAllocT<uint8_t>(e2);
     packW2e4K<<<(unsigned)((e2 + 255) / 256), 256, 0, STREAM>>>(W2, p.w2, p.s2, I, C);
+    pdlMarkPack();
   }
   return p;
 }
@@ -1826,12 +1828,14 @@ inline Packed16H packed16H(const std::string& pre, int C, int I, bool needW2) {
     const size_t e1 = (size_t)2 * I * C;
     p.w1 = poolAllocT<half>(e1);
     packW1f16K<<<(unsigned)((e1 + 255) / 256), 256, 0, STREAM>>>(W1, p.w1, C, I);
+    pdlMarkPack();
   }
   if (needW2 && !p.w2) {
     const half* W2 = Wh(pre + ".transition2");
     const size_t e2 = (size_t)I * C;
     p.w2 = poolAllocT<half>(e2);
     packW2f16K<<<(unsigned)((e2 + 255) / 256), 256, 0, STREAM>>>(W2, p.w2, I, C);
+    pdlMarkPack();
   }
   return p;
 }

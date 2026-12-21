@@ -1028,6 +1028,7 @@ inline const half* packedConcat(const half* wpg, const half* Wg) {
   if (it != made.end()) return it->second;
   half* d; CK(cudaMalloc(&d, (size_t)640 * C * 2));
   packConcatK<<<(640 * C + 255) / 256, 256, 0, STREAM>>>(wpg, Wg, d);
+  pdlMarkPack();
   return made[wpg] = d;
 }
 // Zero-sum LayerNorm algebraic fold (OPUS 6bdf5731): (z + 0.25) W' = z (gamma*W) + sum(beta*W)
@@ -1061,7 +1062,7 @@ inline const half* packed4iFolded(const half* Wp, const half* Wgate, const float
   half* d; CK(cudaMalloc(&d, (size_t)512 * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSum4iK<<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
+  if (cap == cudaStreamCaptureStatusNone) { foldZeroSum4iK<<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d); pdlMarkPack(); }
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
@@ -1102,7 +1103,7 @@ inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const flo
   half* d; CK(cudaMalloc(&d, (size_t)512 * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSum4i64K<HALF_G><<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
+  if (cap == cudaStreamCaptureStatusNone) { foldZeroSum4i64K<HALF_G><<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d); pdlMarkPack(); }
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
@@ -1174,7 +1175,7 @@ bool tu_launchThreeE(bool p16, const EdgeParams& p, int sms, bool swz, bool fold
 void tu_launchTin2Wg(int mode, const Params* p, const EdgeParams* ep, int sms, cudaStream_t stream, bool usePdl);
 template <bool P16, class P>
 inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n64pp = false, bool hacc64 = false) {
-  const bool usePdl = pdlOn() && ((trunkPdlMask() & 1) != 0);
+  const bool usePdl = ((trunkPdlMask() & 1) != 0) && pdlUse();
   if constexpr (std::is_same_v<P, EdgeParams>) return tu_launchThreeE(P16, p, sms, swz, fold, n64pp, hacc64, STREAM, usePdl);
   else return tu_launchThreeP(P16, p, sms, swz, fold, n64pp, hacc64, STREAM, usePdl);
 }
@@ -1212,6 +1213,7 @@ inline const uint4* lnhPacked(const half* W, const float* g, const float* b) {
   if (cap != cudaStreamCaptureStatusNone) return nullptr;
   half* d; CK(cudaMalloc(&d, (size_t)16 * C * 2));
   lnhFoldK<<<16, C, 0, STREAM>>>(W, g, b, d);
+  pdlMarkPack();
   return reinterpret_cast<const uint4*>(made[key] = d);
 }
 struct LnhFuse {
@@ -1340,7 +1342,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
     return launchThreeSwzFold<true>(p, sms, tinSwz, tinFold, tinN64pp, useTin16Hacc);
   }
 #if defined(LF_AF3_MAIN_TU)
-  tu_launchTin2Wg(0, &p, nullptr, sms, STREAM, pdlOn() && ((trunkPdlMask() & 1) != 0));
+  tu_launchTin2Wg(0, &p, nullptr, sms, STREAM, ((trunkPdlMask() & 1) != 0) && pdlUse());
 #else
   static LF_TLS bool attr = false;
   constexpr int SM = Lay<false, 2, true>::SMEM;
@@ -1447,7 +1449,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
       if (tin3) return launchThreeSwzFold<false>(e, sms, tinSwz, tinFold);
 #if defined(LF_AF3_MAIN_TU)
-      tu_launchTin2Wg(3, nullptr, &e, sms, STREAM, pdlOn() && ((trunkPdlMask() & 1) != 0));
+      tu_launchTin2Wg(3, nullptr, &e, sms, STREAM, ((trunkPdlMask() & 1) != 0) && pdlUse());
 #else
       static LF_TLS bool attrE = false;
       if (!attrE) { smemAttrNamed((tin90K<false, 3, EdgeParams>), (size_t)SM, "tin90K<edge>"); attrE = true; }
@@ -1457,7 +1459,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     }
     if (tin3) return launchThreeSwzFold<false>(p, sms, tinSwz, tinFold, useTin8Hacc, useTin8Hacc);
 #if defined(LF_AF3_MAIN_TU)
-    tu_launchTin2Wg(2, &p, nullptr, sms, STREAM, pdlOn() && ((trunkPdlMask() & 1) != 0));
+    tu_launchTin2Wg(2, &p, nullptr, sms, STREAM, ((trunkPdlMask() & 1) != 0) && pdlUse());
 #else
     trunkPdlLaunch<0>(tin90K<false, 3>, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SM, p);
 #endif

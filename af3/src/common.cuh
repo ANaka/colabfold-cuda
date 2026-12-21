@@ -2080,9 +2080,19 @@ inline bool pdlOn() {
   static const bool on = ccOf() >= 90 && !(getenv("AF3_PDL") && !atoi(getenv("AF3_PDL")));
   return on;
 }
+// Cold first-pack PDL ordering guard (CUDA §4.5.2): any weight packer that runs on STREAM marks PDL_PACK_PENDING;
+// the next PDL launch clears it and launches ordinarily so pre-PDL_WAIT() TMA weight loads never race the packer.
+// Warm calls and captured graphs never trigger packers, so warm overhead is a single TLS bool check.
+inline LF_TLS bool PDL_PACK_PENDING = false;
+inline void pdlMarkPack() { PDL_PACK_PENDING = true; }
+inline bool pdlUse() {
+  if (!pdlOn()) return false;
+  if (PDL_PACK_PENDING) { PDL_PACK_PENDING = false; return false; }
+  return true;
+}
 template <class... KA, class... A>
 inline void pdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
-  if (!pdlOn()) { k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...); return; }
+  if (!pdlUse()) { k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...); return; }
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = STREAM;
   cudaLaunchAttribute at[1];

@@ -81,7 +81,7 @@ inline const half* kMajor(const half* w, int K, int N) {
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
-  if (cap == cudaStreamCaptureStatusNone) kMajorK<Perm32><<<blocksN, 256, 0, STREAM>>>(w, d, K, N, drop);
+  if (cap == cudaStreamCaptureStatusNone) { kMajorK<Perm32><<<blocksN, 256, 0, STREAM>>>(w, d, K, N, drop); pdlMarkPack(); }
   else {
     if (!side) CK(cudaStreamCreate(&side));
     kMajorK<Perm32><<<blocksN, 256, 0, side>>>(w, d, K, N, drop);

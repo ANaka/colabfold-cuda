@@ -1334,7 +1334,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
           if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
         };
-        const bool usePdl3 = pdlOn() && ((trunkPdlMask() & (1 << 3)) != 0);
+#if defined(LF_FLASH90_TU)
+        const bool usePdl3 = (trunkPdlMask() & (1 << 3)) != 0;
+#else
+        const bool usePdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
+#endif
 #if defined(LF_AF3_MAIN_TU) || defined(LF_FLASH90_TU)
         if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4) {
           const PvHaccPlan plKv16 = pvHaccPlan(n, heads, D, false, false);
@@ -2365,7 +2369,7 @@ template <class OT, int D = 32>
 void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
          size_t ors, size_t ops) {
   constexpr bool bf16 = std::is_same_v<OT, __nv_bfloat16>;
-  const bool usePdl3 = pdlOn() && ((trunkPdlMask() & (1 << 3)) != 0);
+  const bool usePdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
   const bool ap = approxExpAllowed();
   if constexpr (D == 32) tu_run32(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
   else if constexpr (D == 16) tu_run16(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
@@ -2375,7 +2379,7 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
 template <int D>
 void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
                size_t ors, size_t ops, float outSc) {
-  const bool usePdl3 = pdlOn() && ((trunkPdlMask() & (1 << 3)) != 0);
+  const bool usePdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
   const bool ap = approxExpAllowed();
   if constexpr (D == 32) tu_runGated8_32(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap);
   else tu_runGated8_64(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap);

@@ -738,6 +738,7 @@ static int foldMain(int argc, char** argv) {
       }
       if (!trunkGraph) {
         cudaGraph_t g;
+        PDL_PACK_PENDING = false;
         CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
         recyclePass();
         CK(cudaStreamEndCapture(STREAM, &g));

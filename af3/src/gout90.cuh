@@ -745,6 +745,7 @@ inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
   uint8_t* dst = nullptr;
   CK(cudaMalloc(&dst, 128 * 128));
   packE8K<<<(unsigned)((128 * 128 + 255) / 256), 256, 0, STREAM>>>(wKm, dst, sc, 128, 128, 128, 0, 128);
+  pdlMarkPack();
   cache[wKm] = { dst, sc };
   return { dst, sc };
 }
@@ -809,6 +810,7 @@ inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const fl
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
     packQkvE8PrK<<<N, 128, 0, STREAM>>>(src, ldN, n0, g, b, dW, dSc, dBi, kShift, vShift);
+    pdlMarkPack();
   } else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
@@ -3018,6 +3020,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       };
       if (cap == cudaStreamCaptureStatusNone) {
         launchPack(STREAM);
+        pdlMarkPack();
       } else {
         if (!f16RingSide) CK(cudaStreamCreate(&f16RingSide));
         launchPack(f16RingSide);
@@ -3093,6 +3096,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
           packE8K<<<(unsigned)((32 * C + 255) / 256), 256, 0, STREAM>>>(k1 + ((size_t)u * tr90::I + 32 * b) * C, m.w1p + ((size_t)64 * b + 32 * u) * C, m.s1, 32, C, C, 0, C);
       for (int j = 0; j < NH / 2; ++j)      // (step j: [C outputs][the step's 128 hidden])
         packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2 + (size_t)j * C * 128, m.s2, C, 128, tr90::I, 128 * j, 128);
+      pdlMarkPack();
     }
     w8 = m;
   }
@@ -3132,7 +3136,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     static const bool w1hOn = !(getenv("AF3_GT3_W1H") && !atoi(getenv("AF3_GT3_W1H")));
     static const int gt3E8Env = getenv("AF3_GT3_E8") ? atoi(getenv("AF3_GT3_E8")) : 1;
     const bool useW1h = lfmath::allowApprox() && w1hOn;
-    const bool usePdl = pdlOn() && ((trunkPdlMask() & 32) != 0);
+    const bool usePdl = ((trunkPdlMask() & 32) != 0) && pdlUse();
     if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
       bool goE8 = false;
       if (gt3Ab() && gt3E8Env != 0) {
@@ -3202,7 +3206,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     static const bool w1hOn = !(getenv("AF3_GT3_W1H") && !atoi(getenv("AF3_GT3_W1H")));
     static const int gt3E8Env = getenv("AF3_GT3_E8") ? atoi(getenv("AF3_GT3_E8")) : 1;
     const bool useW1h = lfmath::allowApprox() && w1hOn;
-    const bool usePdl = pdlOn() && ((trunkPdlMask() & 32) != 0);
+    const bool usePdl = ((trunkPdlMask() & 32) != 0) && pdlUse();
     if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
       bool goE8 = false;
       if (gt3Ab() && gt3E8Env != 0) {

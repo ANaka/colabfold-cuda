@@ -3272,7 +3272,7 @@ DG90_IMPL void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M,
   } else if (M > 2160 && M <= 2736 && fp8Exact144()) {
     launchFp8NoPw<2, 144, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
   } else {
-    if ((e1w & 2) && M <= 2016) launchFp8NoPw<2, 112, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
+    if ((e1w & 2) && M <= 2128) launchFp8NoPw<2, 112, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
     else                        launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 768, alpha);
   }
 }
@@ -3301,7 +3301,7 @@ DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M
   } else if (M > 2160 && M <= 2736 && fp8Exact144()) {
     launchFp8NoPw<2, 144, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
   } else {
-    if ((e1w & 2) && M <= 2016) launchFp8NoPw<2, 112, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+    if ((e1w & 2) && M <= 2128) launchFp8NoPw<2, 112, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
     else                        launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 1536, alpha);
   }
 }
@@ -5392,10 +5392,10 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
     if ((exact1wMask & 1) && M > 896 && M <= 1008 && K == 1536) {
       launchF16Ct<1, 112, 9, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc); return; // 12x9 = 108 CTAs (L=200 DOWN)
     }
-    if ((exact1wMask & 2) && M > 1920 && M <= 2016) {
+    if ((exact1wMask & 2) && M > 1920 && M <= 2128) {
       if (K == 768) launchF16Ct<2, 112, 7, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
       else          launchF16Ct<2, 112, 7, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
-      return; // 6x18 = 108 CTAs (L=400 OUT/DOWN)
+      return; // 6x18=108 or 6x19=114 CTAs (L=400..425 OUT/DOWN)
     }
     if ((exact1wMask & 4) && M > 2736 && M <= 3040) {
       if (K == 768) launchF16Ct<2, 160, 6, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
@@ -5432,7 +5432,7 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
     if (m128 * 6 <= sms) { go1w(std::integral_constant<int, 2>{}, std::integral_constant<int, 128>{}, std::integral_constant<int, 6>{}); return; }
     if (m128 * 4 <= sms) { go1w(std::integral_constant<int, 2>{}, std::integral_constant<int, 192>{}, std::integral_constant<int, 5>{}); return; }
     if (m128 * 3 <= sms) { go1w(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{}, std::integral_constant<int, 4>{}); return; }
-    if (mixZeroYOn()) {
+    if (mixZeroYOn() && (K == 768 || alpha == 1.f)) {
       const int u = (M + 63) / 64, y = 3 * u - 2 * sms, xMix = 3 * sms - 4 * u;
       if (y > 0 && xMix > 0) {
         if (hacc) {
@@ -5852,45 +5852,45 @@ void tu_launchF16Ct(int NW, int BM, int ST, int CTA_SM, bool SCALE, int KFIX,
                     const half* x, const half* wKMajor, half* out, int M, int N, int K,
                     float alpha, bool hacc, cudaStream_t stream, bool usePdl);
 
-inline void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K) { tu_launchPackColW8(wKM, w8, wSc, N, K, STREAM); }
+inline void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K) { tu_launchPackColW8(wKM, w8, wSc, N, K, STREAM); pdlMarkPack(); }
 inline void launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K) { tu_launchQuantRowE4(x, x8, xSc, M, K, STREAM); }
 inline void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
                             const float* xSc, const float* wSc, half* out, int M, int NQ,
                             uint8_t* vt = nullptr, int ntok = 0) {
-  tu_launchQkvHybrid(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, STREAM, pdlOn(), vt, ntok);
+  tu_launchQkvHybrid(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, STREAM, pdlUse(), vt, ntok);
 }
 inline void launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc,
                            half* out, int M, int NQ, uint8_t* vt = nullptr, int ntok = 0,
                            uint8_t* qk8 = nullptr, const float* qBiasSc = nullptr) {
-  tu_launchQkvAllE8(x8, w8, xSc, wSc, out, M, NQ, STREAM, pdlOn(), vt, ntok, qk8, qBiasSc);
+  tu_launchQkvAllE8(x8, w8, xSc, wSc, out, M, NQ, STREAM, pdlUse(), vt, ntok, qk8, qBiasSc);
 }
 inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
-  tu_runFp8Out(x8, w8, out, M, alpha, wsSmall, STREAM, pdlOn());
+  tu_runFp8Out(x8, w8, out, M, alpha, wsSmall, STREAM, pdlUse());
 }
 inline void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
-  tu_runFp8Down(x8, w8, out, M, alpha, STREAM, pdlOn());
+  tu_runFp8Down(x8, w8, out, M, alpha, STREAM, pdlUse());
 }
 inline void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
-  tu_runF16Qkv(x, wKMajor, out, M, STREAM, pdlOn());
+  tu_runF16Qkv(x, wKMajor, out, M, STREAM, pdlUse());
 }
 inline void runF16QkvChai(const half* x, const half* wKMajor, half* out, int M) {
-  tu_runF16QkvChai(x, wKMajor, out, M, STREAM, pdlOn());
+  tu_runF16QkvChai(x, wKMajor, out, M, STREAM, pdlUse());
 }
 inline void runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha = 1.f) {
-  tu_runF16Out(x, wKMajor, out, M, alpha, STREAM, pdlOn());
+  tu_runF16Out(x, wKMajor, out, M, alpha, STREAM, pdlUse());
 }
 inline void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
-  tu_launchF16ZeroY192(x, wKMajor, out, M, N, K, STREAM, pdlOn());
+  tu_launchF16ZeroY192(x, wKMajor, out, M, N, K, STREAM, pdlUse());
 }
 inline void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
-  tu_launchF16ZeroY192Out(x, wKMajor, out, M, N, K, alpha, hacc, STREAM, pdlOn());
+  tu_launchF16ZeroY192Out(x, wKMajor, out, M, N, K, alpha, hacc, STREAM, pdlUse());
 }
 inline void launchF16SpDown(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc = true) {
-  tu_launchF16SpDown(xComp, meta, wKMajor, out, M, N, K, hacc, STREAM, pdlOn());
+  tu_launchF16SpDown(xComp, meta, wKMajor, out, M, N, K, hacc, STREAM, pdlUse());
 }
 template <int NW, int BM, int ST, int CTA_SM, bool SCALE = false, int KFIX = 0>
 inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
-  tu_launchF16Ct(NW, BM, ST, CTA_SM, SCALE, KFIX, x, wKMajor, out, M, N, K, alpha, hacc, STREAM, pdlOn());
+  tu_launchF16Ct(NW, BM, ST, CTA_SM, SCALE, KFIX, x, wKMajor, out, M, N, K, alpha, hacc, STREAM, pdlUse());
 }
 #endif
 

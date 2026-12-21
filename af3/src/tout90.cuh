@@ -247,7 +247,7 @@ inline Folded foldLn(const half* w, const float* g, const float* b, const float*
   // (outside a capture on the fold's stream, else on a stream of its own, waited for: ptc::kMajor's rule)
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldLnK<<<C, C, 0, STREAM>>>(w, g, b, bias0, t, bias, drop);
+  if (cap == cudaStreamCaptureStatusNone) { foldLnK<<<C, C, 0, STREAM>>>(w, g, b, bias0, t, bias, drop); pdlMarkPack(); }
   else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
@@ -2174,7 +2174,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   static const int tgK136Env = getenv("AF3_TG_K136") ? atoi(getenv("AF3_TG_K136")) : -1;
   const bool tgK136 = lfmath::allowApprox() && lm == 3 && (tgK136Env != 0);
 #if defined(LF_AF3_MAIN_TU)
-  tu_launchToutGin(FUSE_GIN.k8 && FUSE_GIN.q8, lm, tgK136, goE8, qkvE8, p, grid, STREAM, pdlOn() && ((trunkPdlMask() & 2) != 0));
+  tu_launchToutGin(FUSE_GIN.k8 && FUSE_GIN.q8, lm, tgK136, goE8, qkvE8, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
 #else
   if (FUSE_GIN.k8 && FUSE_GIN.q8) {
     if (tgK136) {
@@ -3014,7 +3014,7 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT16::R - 1) / LayTT16::R, sms);
 #if defined(LF_AF3_MAIN_TU)
-  tu_launchToutTin16(useEdge, fold, p, grid, STREAM, pdlOn() && ((trunkPdlMask() & 2) != 0));
+  tu_launchToutTin16(useEdge, fold, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
 #else
   if (useEdge) {
     static LF_TLS bool attrE = false;
@@ -3131,6 +3131,7 @@ inline Win8 packedWin8(const half* Wp, const half* Wgate) {
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
     packWin8ColK<<<512, C, 0, STREAM>>>(Wp, Wgate, buf, scalesF);
+    pdlMarkPack();
   } else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
@@ -3757,7 +3758,7 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT8::R - 1) / LayTT8::R, sms);
 #if defined(LF_AF3_MAIN_TU)
-  tu_launchToutTin8(useEdge, goE8, p, grid, STREAM, pdlOn() && ((trunkPdlMask() & 2) != 0));
+  tu_launchToutTin8(useEdge, goE8, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
 #else
   if (useEdge) {
     if (goE8) {
@@ -3822,7 +3823,7 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
   }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
 #if defined(LF_AF3_MAIN_TU)
-  tu_launchToutG(R, NST, fold, p, sms, STREAM, pdlOn() && ((trunkPdlMask() & 2) != 0));
+  tu_launchToutG(R, NST, fold, p, sms, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
 #else
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((toutg90K<R, NST, false>), (size_t)LY::SMEM, "tout90::toutg90K"); smemAttrNamed((toutg90K<R, NST, true>), (size_t)LY::SMEM, "tout90::toutg90K"); attr = true; }

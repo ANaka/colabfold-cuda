@@ -3562,6 +3562,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
           w8.first = tri90_wpool8(e);
           tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+          pdlMarkPack();
         }
         fp8GemmTN(NQ, (int)grows, C, 1.f / (qkv8Sc * w8.second), w8.first, C, 0, x8, C, 0, qkvg, NQ, 0, 1, CUDA_R_16F);
       }
@@ -3706,6 +3707,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
           w8.first = tri90_wpool8(e);
           tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+          pdlMarkPack();
         }
         e8Sat("denoiser: attention output x2", o8, (size_t)krows * Wd);
         const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
@@ -3741,7 +3743,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         ADALN_E8 = 0.f;
         ADALN_ACT_BF = nullptr;
         e8Sat("denoiser: transition AdaLN (adaln8Scale)", tn8, (size_t)krows * C);
-        if (!up && dOn && fuseOn && I == 1536 && upsw90::useCtE8((int)krows, C, I)) {
+        if (!up && dOn && fuseOn && I == 1536 && upsw90::useE8_128x256((int)krows, C, I)) {
+          auto wUp = upsw90::packUpW8_256(Wh(w1), C, I);
+          upsw90::runE8_128x256(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale);
+          upSw90Done = true;
+        } else if (!up && dOn && fuseOn && I == 1536 && upsw90::useE8_192x256((int)krows, C, I)) {
+          auto wUp = upsw90::packUpW8_256(Wh(w1), C, I);
+          upsw90::runE8_192x256(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale);
+          upSw90Done = true;
+        } else if (!up && dOn && fuseOn && I == 1536 && upsw90::useCtE8((int)krows, C, I)) {
           auto wUp = upsw90::packUpW8Ct(Wh(w1), C, I);
           upsw90::runCtE8(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale);
           upSw90Done = true;
@@ -3767,6 +3777,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
             w8.first = tri90_wpool8(e);
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+            pdlMarkPack();
           }
           fp8GemmTN(N, (int)grows, C, 1.f / (adaln8Scale() * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
         }
@@ -3876,6 +3887,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
             w8.first = tri90_wpool8(e);
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+            pdlMarkPack();
           }
           if (!upSw90Done) {
             SWIGLU_E8 = downScale;
@@ -5189,6 +5201,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
     if (f.graph) CK(cudaGraphExecDestroy(f.graph));
     cudaGraph_t g;
+    PDL_PACK_PENDING = false;
     CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
     denoiseCore(f, positionsNoisy, noiseLevel);
     CK(cudaStreamEndCapture(STREAM, &g));

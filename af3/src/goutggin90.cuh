@@ -1662,7 +1662,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #if defined(LF_AF3_MAIN_TU)
     static const int ggK136Env = getenv("AF3_GG_K136") ? atoi(getenv("AF3_GG_K136")) : -1;
     const bool ggK136 = lfmath::allowApprox() && ggFold && (ggK136Env >= 0 ? (ggK136Env != 0) : true);
-    tu_launchGoutGin(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, false, false, nullptr, &p, grid, STREAM, pdlOn() && ((trunkPdlMask() & 16) != 0));
+    tu_launchGoutGin(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, false, false, nullptr, &p, grid, STREAM, ((trunkPdlMask() & 16) != 0) && pdlUse());
 #else
     if (k8 && q8) {
       if (useDyn && ggHacc) {
@@ -1816,7 +1816,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
             (int)k8, (int)q8, (int)goE8, (int)ggFold, (int)ggHacc, (int)qkvE8, (int)(p.kvPack != nullptr));
     lfExit(1);
   }
-  tu_launchGoutGin(false, k8, q8, ggSm, ggFold, false, ggHacc, ggK136_2, goE8, gg3wg, qkvE8, &p, nullptr, grid, STREAM, pdlOn() && ((trunkPdlMask() & 16) != 0), go.gatherE8);
+  tu_launchGoutGin(false, k8, q8, ggSm, ggFold, false, ggHacc, ggK136_2, goE8, gg3wg, qkvE8, &p, nullptr, grid, STREAM, ((trunkPdlMask() & 16) != 0) && pdlUse(), go.gatherE8);
 #else
   const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
   if (k8 && q8) {

@@ -1634,7 +1634,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                            lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
                            Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt16, Rt16, S, Sp16, n, Cm,
                            lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
-                           (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr, STREAM, pdlOn(),
+                           (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr, STREAM, pdlUse(),
                            np16, scL, scR);
     }
   } else if (fusedIn) {
@@ -1696,7 +1696,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       if (opm16_3Wg) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
       opmFused90::tu_runFused(Lt16, Rt16, ptc::kMajor(Wh(pre + ".outputW"), O * O, C),
                               W(pre + ".outputB"), norm, pairBase(t), n, Sp16, down, up, after,
-                              STREAM, pdlOn(), opm16_3Wg, ovf);
+                              STREAM, pdlUse(), opm16_3Wg, ovf);
       return;
     }
   }

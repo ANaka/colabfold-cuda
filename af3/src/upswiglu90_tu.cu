@@ -70,5 +70,13 @@ void tu_runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int 
   gStream = stream; gPdl = usePdl;
   runCtE8(x8, w8, out8, T, K, Hd, scIn, scOut, allowPdl);
 }
+void tu_runE8_192x256(const uint8_t* x8, const uint8_t* w8Perm64, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  runE8_192x256(x8, w8Perm64, out8, T, K, Hd, scIn, scOut, allowPdl);
+}
+void tu_runE8_128x256(const uint8_t* x8, const uint8_t* w8Perm64, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  runE8_128x256(x8, w8Perm64, out8, T, K, Hd, scIn, scOut, allowPdl);
+}
 
 }  // namespace upsw90
