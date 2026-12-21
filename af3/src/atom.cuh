@@ -1650,10 +1650,11 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
                           const float* foldMaskAll = nullptr, bool* didFold = nullptr,
                           half* act16Out = nullptr, bool* didAct16Out = nullptr,
                           const __nv_bfloat16* actStateIn = nullptr, __nv_bfloat16* actStateOut = nullptr,
-                          bool* didActStateOut = nullptr) {
+                          bool* didActStateOut = nullptr, bool skipAct32 = false, bool* didSkipAct32 = nullptr) {
   if (didFold) *didFold = false;
   if (didAct16Out) *didAct16Out = false;
   if (didActStateOut) *didActStateOut = false;
+  if (didSkipAct32) *didSkipAct32 = false;
   size_t q1 = (size_t)sh.subsets * sh.queries;                  // one sample's query rows
   size_t qRows = q1 * NS;
   int Wd = heads * D;
@@ -1685,13 +1686,19 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   T* kvAtomAll = qgBase + qRows * 2 * Wd;        // (the key gather reads it by absolute row)
   T* kvAtom = kvAtomAll + r0 * 2 * Wd;
   bool fusedQkv = false;
+  bool didStAct16 = false;
   if constexpr (std::is_same_v<T, half>) {
     if (!st.noResidual && !bc.chained && !part && affn90::useQkvLn(C, Wd, R)) {
-      const bool ok16 = lfmath::allowApprox() && !fl90::PV_HACC_OFF && !ADA_RAW && !preNormed && !prevY;
+      const bool stPending = preNormed && affn90::STARTQ.pending && affn90::atomSt16On();
+      const bool ok16 = lfmath::allowApprox() && !fl90::PV_HACC_OFF && !ADA_RAW && !prevY && (!preNormed || stPending);
+      static const bool foldOnQ = !(getenv("AF3_ATOM_FOLD") && !atoi(getenv("AF3_ATOM_FOLD")));
+      const bool canStAct16 = stPending && ok16 && actStateOut != nullptr && hasTr2 && !hasW(B + ".ffwAToB") &&
+                              Wd == 128 && affn90::useLn(C, C * 2, R) && !(deferAdd && (!foldOnQ || didFold == nullptr));
       affn90::runQkvLn(act, prevY, prevGate, prevMask, qScale, qShift, kScale, kShift, xq, xk, qg, kvAtom,
                        Wh(B + ".qProjection"), Wh(B + ".gatingQuery"), Wh(B + ".kProjection"), Wh(B + ".vProjection"),
                        (int)R, (int)q1, ADA_RAW ? 0.1f : 1e-5f, preNormed,
-                       ok16 ? bc.qScSh16 : nullptr, ok16 ? bc.kScSh16 : nullptr, ok16 ? actStateIn : nullptr);
+                       ok16 ? bc.qScSh16 : nullptr, ok16 ? bc.kScSh16 : nullptr, ok16 ? actStateIn : nullptr,
+                       canStAct16 ? actStateOut : nullptr, &didStAct16);
       fusedQkv = true;
     }
   }
@@ -1826,11 +1833,13 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       const bool doFold = deferAdd && foldOn && didFold != nullptr && !up;
       half* a16 = (!deferAdd && act16Out) ? act16Out : nullptr;
       const bool ok16 = lfmath::allowApprox() && !fl90::PV_HACC_OFF && !ADA_RAW && hasTr2 && !up && !(deferAdd && !doFold);
+      const __nv_bfloat16* ffnActIn16 = didStAct16 ? actStateOut : actStateIn;
       affn90::runLn(act, gathered, zg, ffwScale, ffwShift, (deferAdd && !doFold) ? projected : nullptr,
                     hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
                     tg, doFold ? foldMask : postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, doFold, a16,
                     ok16 ? bc.ffwScSh16 : nullptr, ok16 ? bc.zg16 : nullptr, ok16 ? bc.tg16 : nullptr,
-                    ok16 ? actStateIn : nullptr, ok16 ? actStateOut : nullptr, ok16 ? didActStateOut : nullptr);
+                    ok16 ? ffnActIn16 : nullptr, ok16 ? actStateOut : nullptr, ok16 ? didActStateOut : nullptr,
+                    ok16 && skipAct32, didSkipAct32);
       if (doFold) *didFold = true;
       if (a16 && didAct16Out) *didAct16Out = true;
       fusedFfn = true;
@@ -1866,8 +1875,8 @@ inline void crossAttentionBlock(float* act, const AtomStep& st, const AtomBlockC
                                 const float* foldMask = nullptr, bool* didFold = nullptr,
                                 half* act16Out = nullptr, bool* didAct16Out = nullptr,
                                 const __nv_bfloat16* actStateIn = nullptr, __nv_bfloat16* actStateOut = nullptr,
-                                bool* didActStateOut = nullptr) {
-  if (ATOM_HALF) crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold, act16Out, didAct16Out, actStateIn, actStateOut, didActStateOut);
+                                bool* didActStateOut = nullptr, bool skipAct32 = false, bool* didSkipAct32 = nullptr) {
+  if (ATOM_HALF) crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold, act16Out, didAct16Out, actStateIn, actStateOut, didActStateOut, skipAct32, didSkipAct32);
   else crossAttentionBlockT<float>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold);
 }
 
@@ -2492,6 +2501,7 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
 struct EncoderOut {
   float* tokenAct;        // [tokens][perToken]
   float* skip;            // [queryRows][C]
+  half* skip16 = nullptr; // #588: optional [queryRows][C] f16 skip (enc.aggr.x16) when Encoder block 2 skips redundant f32 act store
   float *qMask, *kMask, *qCond, *kCond, *pair;
   float *qUid, *kUid;       // each query's and key's reference space (chai's decoder masks by it too)
   float* qStart;            // the activation's start: qCond, or (preTrunkQuery) it before the trunk term
@@ -2627,7 +2637,8 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
   o.noResidual = M.flag(E + ".blocks.0.diffusionNoResidual");
   packAtomPairLogitsMMA(logits, o.qMask, o.kMask, sh.subsets, o.heads, o.D, sh.queries, sh.keys, o.keyMasked);
   for (int b = 0; b < nblocks; ++b)
-    o.blocks.push_back(prepareAtomBlock(E + ".blocks." + std::to_string(b), o.qCond, qRows, C, logits[b], trunkSingle != nullptr, b > 0));
+    o.blocks.push_back(prepareAtomBlock(E + ".blocks." + std::to_string(b), o.qCond, qRows, C, logits[b], trunkSingle != nullptr,
+                                        b > 0 || (affn90::startOn() && affn90::atomSt16On())));
   return o;
 }
 // rf3's chirality signal: per atom, d/dx of sum over its centres of (improper dihedral - ideal)^2,
@@ -2817,6 +2828,9 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     if (ok) actState = scratch<__nv_bfloat16>("ab.act16", qRows * C);
   }
   bool prevAct16 = false;
+  bool didSkipAct32 = false;
+  const bool wantSkip16 = affn90::atomSt16On() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !ADA_RAW &&
+                          fuseHalve && useAggr16 && actState != nullptr && !o.noResidual;
   for (size_t b = 0; b < o.blocks.size(); ++b) {
     bool last = b + 1 == o.blocks.size();
     const float* prevGate = (b > 0 && !prevFolded) ? o.blocks[b - 1].tg : nullptr;
@@ -2836,13 +2850,15 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
                         (last && fuseHalve && useAggr16) ? &didAct16 : nullptr,
                         prevAct16 ? actState : nullptr,
                         (!last && actState) ? actState : nullptr,
-                        (!last && actState) ? &wroteAct16 : nullptr);
+                        (!last && actState) ? &wroteAct16 : nullptr,
+                        last && wantSkip16 && prevAct16, last ? &didSkipAct32 : nullptr);
     affn90::fuseAfterBlock();
     prevFolded = folded;
     prevAct16 = wroteAct16;
     if (b == 0) affn90::startAfterBlock();
   }
-  o.skip = act;
+  o.skip = didSkipAct32 ? nullptr : act;
+  o.skip16 = (didAct16 && wantSkip16) ? act16 : nullptr;
   if (useAggr16) {
     half* projected = scratch<half>("enc.aggr16", qRows * o.perToken);
     if (!didAct16) halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, act16, qRows * C / 4);

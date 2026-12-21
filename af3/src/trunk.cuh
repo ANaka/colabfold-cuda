@@ -405,6 +405,7 @@ struct Trunk {
   // protenix's (msaNativeSample): a pass reads a row COUNT drawn from [1, P] - S changes pass to pass, the buffers hold
   // the whole pool - and its MC dropout on the recycled pair's projection (mcOn: decided once a seed, the fold sets it)
   bool native = false, mcOn = false; uint32_t mcThreshold = 0; float mcScale = 1.f;
+  bool prevRow = false;                // (#581: t.prevPair is ONE zero row - prevPairOneRow)
   int* queryDrawn = nullptr;                     // (device: 1 when this pass's row 0 is the pool's query)
   int* hostRows = nullptr; float* hostDeletion = nullptr; float* hostMask = nullptr; int* hostQuery = nullptr;
   // Boltz-2's msa_paired a cell (batch.msaPairedBits: bit 17 of each pool cell, boltz_pool.h), widened with the rows a
@@ -427,6 +428,20 @@ inline bool sharded(const Trunk& t) { return t.shardLo >= 0; }
 inline bool recycleFromPair(const Trunk& t) {
   static const bool copyOn = getenv("AF3_RECYCLE_COPY") && atoi(getenv("AF3_RECYCLE_COPY"));
   return !copyOn && !t.inPlaceRecycle && !t.mcOn && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C);
+}
+// (claude #581, ChatGPT: where the recycle term is read from the pair itself (recycleFromPair) the only reader of t.prevPair
+// is pass 0's zero row (embed), so it is allocated as that one row - (n x n - 1) x C x (bf16 ? 2 : 4) B less a fold (0.50 GB at 1,400 tokens, bf16).
+// Not with MC dropout (its pass reads every row; mcOn is decided per fold, so the model's rate decides here), nor with the
+// trunk oracle's z_before_prev stage. t.prevRow records the choice with the buffer; a path that would read a whole
+// prevPair stops loudly. AF3_PREVPAIR_ROW=0 off)
+inline bool prevPairOneRow(const Trunk& t) {
+  static const bool on = !(getenv("AF3_PREVPAIR_ROW") && !atoi(getenv("AF3_PREVPAIR_ROW")));
+  return on && t.mcThreshold == 0 && recycleFromPair(t) && !M.has("oracle.trunk.stages.z_before_prev");
+}
+inline void prevRowWhole(const Trunk& t, const char* where) {
+  if (!t.prevRow) return;
+  fprintf(stderr, "internal: %s needs the whole recycled pair, which was allocated as one row (AF3_PREVPAIR_ROW=0)\n", where);
+  lfExit(1);
 }
 // several GPUs on a sharded pair, short of room: this rank's share of the pair parked in host memory (PARK_HOST) and
 // its shared buffer given back - collective, every rank alike (the choice is the agreed room's) - and brought home
@@ -601,9 +616,13 @@ inline void usePair16(Trunk& t, bool on) {
   }
   // (made here whenever it is missing: a pair kept bf16 past the trunk - TRUNK_PAIR16 - gives prevPair back at the
   // trunk's end, and memset on the null pointer was "CUDA invalid argument" on every fold after the first)
-  if (!t.prevPair && !t.inPlaceRecycle)
-    t.prevPair = on ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(pc)) : poolAlloc(pc);
-  CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0, (sharded(t) ? heldPairs(t) * t.C : pc) * e, STREAM));
+  if (!t.prevPair && !t.inPlaceRecycle) {
+    t.prevRow = !sharded(t) && prevPairOneRow(t);
+    const size_t pe = t.prevRow ? (size_t)t.C : pc;
+    t.prevPair = on ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(pe)) : poolAlloc(pe);
+  }
+  CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0,
+                     (!t.inPlaceRecycle && t.prevRow ? (size_t)t.C : sharded(t) ? heldPairs(t) * t.C : pc) * e, STREAM));
 }
 // ...and back to f32 when the trunk is done: the heads, the diffusion and the confidence head read an f32 pair, and
 // the recycled pair is not needed again this fold
@@ -730,9 +749,11 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   // on a card short of room the recycled pair is the pair itself, re-embedded in place (embed): no second
   // pair-sized tensor - 9 GB at 4192 tokens - and the first pass starts from a zeroed pair
   t.inPlaceRecycle = shortPair(pairs, t.C);
-  t.prevPair = t.inPlaceRecycle ? nullptr : t.p16 ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(pairs * t.C)) : poolAlloc(pairs * t.C);
+  t.prevRow = !t.inPlaceRecycle && prevPairOneRow(t);
+  const size_t prevElems = t.prevRow ? (size_t)t.C : pairs * t.C;
+  t.prevPair = t.inPlaceRecycle ? nullptr : t.p16 ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(prevElems)) : poolAlloc(prevElems);
   t.prevSingle = dalloc((size_t)t.n * t.Cs);
-  CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0, pairs * t.C * e, STREAM));
+  CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0, (t.inPlaceRecycle ? pairs * t.C : prevElems) * e, STREAM));
   }
   CK(cudaMemsetAsync(t.prevSingle, 0, (size_t)t.n * t.Cs * 4, STREAM));
   if (targetFeatDev) {
@@ -1307,6 +1328,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     // protenix's MC dropout masks the projected term element by element, so it is projected into its own rows,
     // dropped, then added - not the first pass's broadcast row, nor projected straight into the pair
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
+    prevRowWhole(t, "the MC-dropout recycle term");
     const size_t rowsPer = std::max<size_t>(1, std::min(pairs, CHUNK / C));
     float* prev = scratch<float>("emb.prevproj", rowsPer * C);
     T* lnc = scratch<T>("emb.prevlnc", rowsPer * C);
@@ -1341,6 +1363,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     onSeam("z_before_prev", t.pair, pairs * C);
     linearIntoPair<T>(ln, t.pair, t.p16, 0, pairs, C, C, E + "prevEmbedding");
   } else {
+    prevRowWhole(t, "the copied recycle term");
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
     onSeam("z_before_prev", t.pair, pairs * C);
     for (size_t r0 = 0; r0 < pairs; r0 += per) {

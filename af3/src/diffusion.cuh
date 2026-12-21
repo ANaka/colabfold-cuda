@@ -4208,14 +4208,14 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
 // Sample-swizzled 2D PDL fast path for AF3 broadcastSkip (C=128, !RAW, xq/xk pre-norm, !chained):
 // grid=(NS, (q1+7)/8) shares s1/h1/s2/h2/idx/gmask/qMask across all NS samples in L2, preloads step-invariant inputs +
 // encoder skip before PDL_WAIT(), fires PDL_TRIGGER() for downstream atomQkv90LnTK TMA weight loads, and uses 1-pass LN.
-template <class TO>
+template <class TO, bool SKIP16 = false>
 __global__ void __launch_bounds__(256, 6)
 broadcastSkip2DK(const float* __restrict__ proj, const int* __restrict__ idx, const float* __restrict__ gmask,
                  const float* __restrict__ skip, const float* __restrict__ qMask, float* __restrict__ act,
                  size_t q1, int tokens, int dense,
                  const float* __restrict__ s1, const float* __restrict__ h1,
                  const float* __restrict__ s2, const float* __restrict__ h2,
-                 TO* __restrict__ xq, TO* __restrict__ xk) {
+                 TO* __restrict__ xq, TO* __restrict__ xk, const half* __restrict__ skip16 = nullptr) {
   const size_t k = (size_t)blockIdx.x;
   const size_t gq = (size_t)blockIdx.y * 8 + (size_t)(threadIdx.x >> 5);
   const int lane = threadIdx.x & 31, c = lane << 2;
@@ -4230,7 +4230,14 @@ broadcastSkip2DK(const float* __restrict__ proj, const int* __restrict__ idx, co
       const unsigned raw = (unsigned)__ldg(idx + gq);
       tok = dense == 24 ? (raw / 24u) : (raw / (unsigned)dense);
     }
-    sk = __ldg(reinterpret_cast<const float4*>(skip + outOff));
+    if constexpr (SKIP16) {
+      const uint2 skH = __ldg(reinterpret_cast<const uint2*>(skip16 + outOff));
+      const float2 s01 = __half22float2(*reinterpret_cast<const __half2*>(&skH.x));
+      const float2 s23 = __half22float2(*reinterpret_cast<const __half2*>(&skH.y));
+      sk = make_float4(s01.x, s01.y, s23.x, s23.y);
+    } else {
+      sk = __ldg(reinterpret_cast<const float4*>(skip + outOff));
+    }
     qm = __ldg(qMask + gq);
     const size_t kb = gq * 128 + c;
     a  = __ldg(reinterpret_cast<const float4*>(s1 + kb));
@@ -4268,7 +4275,8 @@ __global__ void broadcastSkipK(const float* __restrict__ proj, const int* __rest
                                const float* __restrict__ s1 = nullptr, const float* __restrict__ h1 = nullptr,
                                const float* __restrict__ s2 = nullptr, const float* __restrict__ h2 = nullptr,
                                TO* __restrict__ xq = nullptr, TO* __restrict__ xk = nullptr, bool chained = false,
-                               const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ tn = nullptr) {
+                               const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ tn = nullptr,
+                               const half* __restrict__ skip16 = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2);
@@ -4284,7 +4292,15 @@ __global__ void broadcastSkipK(const float* __restrict__ proj, const int* __rest
     const unsigned tok = dense == 24 ? ((unsigned)__ldg(idx + gq) / 24u) : ((unsigned)__ldg(idx + gq) / (unsigned)dense);
     float4 v = __ldg(gmask + gq) != 0 ? __ldg(reinterpret_cast<const float4*>(proj + ((size_t)tok + k * tokens) * C + c))
                                       : make_float4(0.f, 0.f, 0.f, 0.f);
-    float4 sk = __ldg(reinterpret_cast<const float4*>(skip + (t << 2)));
+    float4 sk;
+    if (skip16) {
+      const uint2 skH = __ldg(reinterpret_cast<const uint2*>(skip16 + (t << 2)));
+      const float2 s01 = __half22float2(*reinterpret_cast<const __half2*>(&skH.x));
+      const float2 s23 = __half22float2(*reinterpret_cast<const __half2*>(&skH.y));
+      sk = make_float4(s01.x, s01.y, s23.x, s23.y);
+    } else {
+      sk = __ldg(reinterpret_cast<const float4*>(skip + (t << 2)));
+    }
     float qm = __ldg(qMask + gq);
     float4 act4 = make_float4((v.x + sk.x) * qm, (v.y + sk.y) * qm, (v.z + sk.z) * qm, (v.w + sk.w) * qm);
     *(float4*)(act + (t << 2)) = act4;
@@ -4327,7 +4343,7 @@ __global__ void broadcastSkipK(const float* __restrict__ proj, const int* __rest
   size_t gq = rows <= q1 ? q : (q < (1ull << 32) ? (unsigned)q % (unsigned)q1 : q % q1);
   size_t k = rows <= q1 ? 0 : (q < (1ull << 32) ? (unsigned)q / (unsigned)q1 : q / q1);
   float v = gmask[gq] != 0 ? proj[((size_t)((unsigned)idx[gq] / (unsigned)dense) + k * tokens) * C + c] : 0.f;
-  act[t] = (v + skip[t]) * qMask[gq];
+  act[t] = (v + (skip16 ? __half2float(skip16[t]) : skip[t])) * qMask[gq];
 }
 // upd[row] = LN(act[row] * qMask) W, W (C, 3): scaleByRowK, layerNormSlowK and linear in one pass
 template <class TY = float>
@@ -4414,7 +4430,8 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
   packAtomPairLogitsMMA(logits, enc.qMask, enc.kMask, sh.subsets, d.heads, d.D, sh.queries, sh.keys,
                         M.flag(Dd + ".blocks.0.keyMaskedAtomAttention"));
   for (int b = 0; b < nblocks; ++b)
-    d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b], true, b > 0));
+    d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b], true,
+                                        b > 0 || (affn90::startOn() && affn90::atomSt16On())));
   return d;
 }
 // Step-boundary fusion hooks (AF3_STEP_FUSE=1): let sampler.cuh's while-loop fuse scalePositionsK into
@@ -4471,29 +4488,36 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
     if (diffBndOn && !ADA_RAW && C == 128 && xq && !chained && !tn && !part && R == (size_t)NS * q1) {
       // (fable #545c: deferred into block 0's Qkv when that is the one-wave pre-normed kernel - affn90::startArm)
       const float *skipS = enc.skip, *qMaskS = enc.qMask;
+      const half* skip16S = enc.skip16;
       const int* idxS = t2q.idx; const float* gmS = t2q.mask;
       const int tokS = sh.tokens, denseS = sh.dense;
       auto plain = [=]() {
-        pdlLaunch(broadcastSkip2DK<T>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
-          proj, idxS, gmS, skipS, qMaskS, act, q1, tokS, denseS, s1, h1, s2, h2, xq, xk);
+        if (skip16S)
+          pdlLaunch(broadcastSkip2DK<T, true>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
+            proj, idxS, gmS, skipS, qMaskS, act, q1, tokS, denseS, s1, h1, s2, h2, xq, xk, skip16S);
+        else
+          pdlLaunch(broadcastSkip2DK<T, false>, dim3((unsigned)NS, (unsigned)((q1 + 7) / 8)), dim3(256), 0,
+            proj, idxS, gmS, skipS, qMaskS, act, q1, tokS, denseS, s1, h1, s2, h2, xq, xk, (const half*)nullptr);
       };
       bool deferred = false;
       if constexpr (std::is_same_v<T, half>) {
         deferred = affn90::startOn() && !st.noResidual && d.heads * d.D == 128 && affn90::useQkvLn(C, d.heads * d.D, qRows) && [&] {
           half* qgS = scratch<half>("ab.qgkv", 2 * qRows * 2 * 128);
           return affn90::startArm(1, skipS, proj, idxS, gmS, nullptr, qMaskS, (size_t)tokS, denseS, act, s1, h1, s2, h2, xq, xk,
-                                  (int)qRows, (int)q1, qgS, qgS + qRows * 2 * 128, plain);
+                                  (int)qRows, (int)q1, qgS, qgS + qRows * 2 * 128, plain, skip16S);
         }();
       }
       if (!deferred) plain();
     } else if (ADA_RAW)
       broadcastSkipK<T, true><<<blocks((C & 3) == 0 ? (R * (C >> 2)) : (R * C)), 256, 0, STREAM>>>(
-        proj, t2q.idx + r0, t2q.mask + r0, enc.skip + r0 * C, enc.qMask + r0,
-        act + r0 * C, R, C, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk, chained, s3, h3, tn);
+        proj, t2q.idx + r0, t2q.mask + r0, enc.skip ? enc.skip + r0 * C : nullptr, enc.qMask + r0,
+        act + r0 * C, R, C, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk, chained, s3, h3, tn,
+        enc.skip16 ? enc.skip16 + r0 * C : nullptr);
     else
       broadcastSkipK<T, false><<<blocks((C & 3) == 0 ? (R * (C >> 2)) : (R * C)), 256, 0, STREAM>>>(
-        proj, t2q.idx + r0, t2q.mask + r0, enc.skip + r0 * C, enc.qMask + r0,
-        act + r0 * C, R, C, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk, chained, s3, h3, tn);
+        proj, t2q.idx + r0, t2q.mask + r0, enc.skip ? enc.skip + r0 * C : nullptr, enc.qMask + r0,
+        act + r0 * C, R, C, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk, chained, s3, h3, tn,
+        enc.skip16 ? enc.skip16 + r0 * C : nullptr);
   };
   if (ATOM_HALF) launchSkip(half{}); else launchSkip(0.f);
   bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
