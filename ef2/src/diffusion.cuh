@@ -1091,7 +1091,9 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
 
 // one denoiser call: x_noisy [A, 3] at the noise level in d.level -> x_denoised [A, 3]; nothing here
 // reads the host, so the sampler captures it once and replays it at every level
-inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoised, bool check = false) {
+// part: 0 the whole step; 1 its conditioning alone (the single at this noise level and every block's projections of it:
+// no coordinate enters, so the samples of one trunk share it); 2 the rest, for one sample's coordinates
+inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoised, bool check = false, int part = 0) {
   struct Restore { bool was = GEMM16; ~Restore() { GEMM16 = was; } } restore;
   GEMM16 = FAST;
   int T = d.T, A = d.A, Ct = d.Ct; const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
@@ -1105,17 +1107,19 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
 #define LF_EF2_FORK 1
 #endif
   constexpr int forkOn = LF_EF2_FORK;
-  const bool fork = sideForCapture(forkOn && !check && GEMM16 && Ct == 768 && d.wAda && d.wOut);   // (singleProjections' f16 form)
+  // (a whole step only: the samples walked together (part 1, 2) run on their own streams, sampler.cuh)
+  const bool fork = sideForCapture(forkOn && part == 0 && !check && GEMM16 && Ct == 768 && d.wAda && d.wOut);   // (singleProjections' f16 form)
   if (fork) {
     CK(cudaEventRecord(sideStream().ev[0], STREAM));
     Side side(sideStream().ev[0], sideStream().ev[1]);
     conditioningSingle(d, single);
     singleProjections(d);
     side.join(false);
-  } else {
+  } else if (part != 2) {
     conditioningSingle(d, single);
     singleProjections(d);
   }
+  if (part == 1) return;
   if (check) checkOracle("diffusion conditioning single", single, (size_t)T * Ct, "o/cond/single");
   float* q = scratch<float>("dn.q", (size_t)A * Ca);
   if ((Ca & 3) == 0)
