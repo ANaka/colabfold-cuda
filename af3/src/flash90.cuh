@@ -1112,7 +1112,9 @@ inline void streamRows16_D16_4x4(const Params& p, int sms) {
   if (p2.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { p2.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
 #endif
   static const int d16EfEnv = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : -1;
-  const int d16Ef = p2.approx ? (d16EfEnv >= 0 ? d16EfEnv : (p2.pvOvf ? 19 : 17)) : 0;
+  static const bool d16EfShort = getenv("AF3_FL_D16_EF_SHORT") && atoi(getenv("AF3_FL_D16_EF_SHORT"));
+  const bool allowD16Approx = p2.approx && (p2.n >= 577 || d16EfShort);
+  const int d16Ef = allowD16Approx ? (d16EfEnv >= 0 ? d16EfEnv : (p2.pvOvf ? 19 : 17)) : 0;
   constexpr size_t SMEM = 215104;
   auto go = [&](auto efTag) {
     auto kernel = streamRows16_D16_4x4K<LAST, decltype(efTag)::value>;
@@ -1133,7 +1135,9 @@ inline void streamRows16_D16_4x2(const Params& p, int sms) {
   if (p2.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { p2.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
 #endif
   static const int d16EfEnv = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : -1;
-  const int d16Ef = p2.approx ? (d16EfEnv >= 0 ? d16EfEnv : (p2.pvOvf ? 19 : 17)) : 0;
+  static const bool d16EfShort = getenv("AF3_FL_D16_EF_SHORT") && atoi(getenv("AF3_FL_D16_EF_SHORT"));
+  const bool allowD16Approx = p2.approx && (p2.n >= 577 || d16EfShort);
+  const int d16Ef = allowD16Approx ? (d16EfEnv >= 0 ? d16EfEnv : (p2.pvOvf ? 19 : 17)) : 0;
   constexpr size_t SMEM = 198752;
   auto go = [&](auto efTag) {
     auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
@@ -2124,7 +2128,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       // - qt <= 10 (n >= 128): resident bias BT=10 NST=4
       static const bool d16Opt = !(getenv("AF3_FL_D16_OPT") && !atoi(getenv("AF3_FL_D16_OPT")));
       static const int d16_4x4 = getenv("AF3_FL_D16_4X4") ? atoi(getenv("AF3_FL_D16_4X4")) : 1;
-      static const int d16_4x2 = getenv("AF3_FL_D16_4X2") ? atoi(getenv("AF3_FL_D16_4X2")) : 2; // 0=off, 1=qt==16, 2=qt>=16
+      static const int d16_4x4MinQt = getenv("AF3_FL_D16_4X4_MINQT") ? atoi(getenv("AF3_FL_D16_4X4_MINQT")) : 9;
+      static const int d16_4x2 = getenv("AF3_FL_D16_4X2") ? atoi(getenv("AF3_FL_D16_4X2")) : 2; // 0=off, 1=qt==16, 2=qt>=7
       static const bool d16Rb = !(getenv("AF3_FL_D16_RB") && !atoi(getenv("AF3_FL_D16_RB")));
       static const bool rb16 = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
       const int qt = (n + BK - 1) / BK;
@@ -2132,7 +2137,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       if constexpr (std::is_same_v<OT, half>) {
         if (d16Opt && sms >= 114 && qt >= 7) {
           const int rg4 = (int)((r + 3) / 4);
-          if (d16_4x4 && qt >= 9) {
+          if (d16_4x4 && qt >= d16_4x4MinQt) {
             const int qtp4 = (qt + 3) / 4;
             p.items = heads * rg4 * qtp4;
             p.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, dims, strides, { 16u, 64u, 4u },
@@ -2153,7 +2158,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             else                 streamRows16_D16_4x4<BK>(p, sms);
             continue;
           }
-          if ((d16_4x2 == 1 && qt == 16) || (d16_4x2 >= 2 && qt >= 16)) {
+          if ((d16_4x2 == 1 && qt == 16) || (d16_4x2 >= 2 && qt >= 7)) {
             const int qtp16 = (qt + 1) / 2;
             p.items = heads * rg4 * qtp16;
             p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, dims, strides, { 16u, 64u, 4u },

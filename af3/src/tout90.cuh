@@ -853,11 +853,11 @@ __device__ __forceinline__ void loadProdE8Fa(uint32_t (&fa)[KS][4], uint32_t stB
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(fa[ks1][3]) : "h"((uint16_t)(p3 >> 16)));
   }
 }
-__device__ __forceinline__ uint32_t normH2ToE8x2(uint32_t xH2, uint32_t negM2, uint32_t r2) {
+__device__ __forceinline__ uint32_t normH2ToE8x2(uint32_t xH2, uint32_t neg4M2, uint32_t r4_2) {
   uint32_t d, sc;
   uint16_t e;
-  asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(d) : "r"(xH2), "r"(negM2));
-  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(sc) : "r"(d), "r"(r2));
+  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(d) : "r"(xH2), "r"(0x44004400u), "r"(neg4M2));
+  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(sc) : "r"(d), "r"(r4_2));
   asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(sc));
   return (uint32_t)e;
 }
@@ -1276,10 +1276,10 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         const float rB = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + prodEps);
         const float mArA = -mA * rA, mBrB = -mB * rB;
         if constexpr (GO_E8) {
-          const uint32_t negMA2 = PROD_E8 ? packH(-mA, -mA) : 0u;
-          const uint32_t negMB2 = PROD_E8 ? packH(-mB, -mB) : 0u;
-          const uint32_t rA2 = PROD_E8 ? packH(fminf(rA, 65504.f), fminf(rA, 65504.f)) : 0u;
-          const uint32_t rB2 = PROD_E8 ? packH(fminf(rB, 65504.f), fminf(rB, 65504.f)) : 0u;
+          const uint32_t negMA2 = PROD_E8 ? packH(-4.f * mA, -4.f * mA) : 0u;
+          const uint32_t negMB2 = PROD_E8 ? packH(-4.f * mB, -4.f * mB) : 0u;
+          const uint32_t rA2 = PROD_E8 ? packH(fminf(0.25f * rA, 65504.f), fminf(0.25f * rA, 65504.f)) : 0u;
+          const uint32_t rB2 = PROD_E8 ? packH(fminf(0.25f * rB, 65504.f), fminf(0.25f * rB, 65504.f)) : 0u;
 #pragma unroll
           for (int s = 0; s < 4; ++s) {
 #pragma unroll
@@ -3527,10 +3527,10 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K8(const __grid_constant__ P
       const float rB = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + prodEps);
       const float mArA = -mA * rA, mBrB = -mB * rB;
       if constexpr (GO_E8) {
-        const uint32_t negMA2 = PROD_E8 ? packH(-mA, -mA) : 0u;
-        const uint32_t negMB2 = PROD_E8 ? packH(-mB, -mB) : 0u;
-        const uint32_t rA2 = PROD_E8 ? packH(fminf(rA, 65504.f), fminf(rA, 65504.f)) : 0u;
-        const uint32_t rB2 = PROD_E8 ? packH(fminf(rB, 65504.f), fminf(rB, 65504.f)) : 0u;
+        const uint32_t negMA2 = PROD_E8 ? packH(-4.f * mA, -4.f * mA) : 0u;
+        const uint32_t negMB2 = PROD_E8 ? packH(-4.f * mB, -4.f * mB) : 0u;
+        const uint32_t rA2 = PROD_E8 ? packH(fminf(0.25f * rA, 65504.f), fminf(0.25f * rA, 65504.f)) : 0u;
+        const uint32_t rB2 = PROD_E8 ? packH(fminf(0.25f * rB, 65504.f), fminf(0.25f * rB, 65504.f)) : 0u;
 #pragma unroll
         for (int st = 0; st < 4; ++st) {
 #pragma unroll

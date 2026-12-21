@@ -2917,20 +2917,37 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       const uint32_t v128Lo = vd128_0 + sD;
       [[maybe_unused]] __half2 a[keys / 16], b[keys / 16];
       acc.fence();
+      if constexpr (APPROX && MAT_L) {
 #pragma unroll
-      for (int kk = 0; kk < keys / 16; ++kk) {
-        uint32_t* z = S + 4 * kk;
-        z[0] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[0], p0h, bf0);
-        z[1] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[1], p1h, bf1);
-        z[2] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[2], p0h, bf0);
-        z[3] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[3], p1h, bf1);
-        if constexpr (!MAT_L) {
-          a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
-          b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
+        for (int kk = 0; kk < keys / 16; ++kk) {
+          uint32_t* z = S + 4 * kk;
+          z[0] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[0], p0h, bf0);
+          z[1] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[1], p1h, bf1);
+          z[2] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[2], p0h, bf0);
+          z[3] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[3], p1h, bf1);
+          asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
         }
-        asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
         wgFence();
-        acc.mma128(z, D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128)));
+#pragma unroll
+        for (int kk = 0; kk < keys / 16; ++kk) {
+          acc.mma128(S + 4 * kk, D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128)));
+        }
+      } else {
+#pragma unroll
+        for (int kk = 0; kk < keys / 16; ++kk) {
+          uint32_t* z = S + 4 * kk;
+          z[0] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[0], p0h, bf0);
+          z[1] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[1], p1h, bf1);
+          z[2] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[2], p0h, bf0);
+          z[3] = tokExpSub<PV_HACC && PEAKS, APPROX>(z[3], p1h, bf1);
+          if constexpr (!MAT_L) {
+            a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
+            b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
+          }
+          asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
+          wgFence();
+          acc.mma128(z, D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128)));
+        }
       }
       wgCommit();
       if constexpr (!MAT_L) {
