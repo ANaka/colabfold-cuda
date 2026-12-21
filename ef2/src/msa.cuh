@@ -448,7 +448,7 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
     msaOuterProductMean(zi, m, maskD, S, T, Cm, C, Bn + "outerProductMean/");
     if (M.has("f/" + Bn + "pairWeightedAveraging/value")) {
       msaPairWeightedAveraging(m, zi, S, T, Cm, C, Bn + "pairWeightedAveraging/");
-      rowsTransition(m, R, Cm, Bn + "msaTransition/");
+      msaTransition(m, R, Cm, Bn + "msaTransition/");
     }
     trunkBlock(zi, pmask, T, C, "msaEncoder/blocks", b);
   }

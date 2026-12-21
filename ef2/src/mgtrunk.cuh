@@ -188,7 +188,7 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
       mg::allGather(gS, (size_t)lo * S * Cm * 4, (size_t)rowsN * S * Cm * 4);
       mg::fence();                                   // (every rank's tokens of G written)
       msaFromGatherK<<<blocks(R * Cm), 256, 0, STREAM>>>(G, m, S, T, Cm);
-      rowsTransition(m, R, Cm, Bn + "msaTransition/");
+      msaTransition(m, R, Cm, Bn + "msaTransition/");
     }
     mg::fence();                                     // (every rank's rows of the pair written: the triangle reads them all)
     shardedBlocksEf2(eS, held, T, C, "msaEncoder/blocks", b, b + 1);

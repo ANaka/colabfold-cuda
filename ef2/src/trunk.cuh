@@ -214,6 +214,31 @@ inline void rowsTransition(float* x, size_t P, int C, const std::string& Tn) {
   }
 }
 inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { rowsTransition(pair, (size_t)L * L, C, Tn); }
+// the MSA encoder's 128-channel MSA transition (ESMFold2.1's: 128 -> 512 -> 128 over S x T f32 rows) in af3's one kernel - the LN,
+// the widening, SwiGLU and the narrowing with the residual, f16 operands and f32 sums, the [rows, 2I] widening and [rows, I] gated
+// rows never written (~7.4 GB of a 5CAJ fold with its alignment; the GH200 branch's 1dc76fb5: the MSA encoder 14.8 -> 10.1 ms
+// with its OPM change, trunk 137 -> 121 ms). Elsewhere, and in --f32, rowsTransition
+inline void msaTransition(float* m, size_t R, int Cm, const std::string& Tn) {
+  const int I = (int)dimOf("f/" + Tn + "transition2", 0);
+  if (FAST && Cm == 128 && I % 16 == 0) {
+    constexpr int WARPS = 4, NC = 16, NST = 2;
+    constexpr int R2 = 16 * WARPS * 2, R1 = 16 * WARPS;
+    const size_t sm2 = (size_t)R2 * (128 + 8) * 2 + NST * ftStage<128, NC, false>();
+    const size_t sm1 = (size_t)R1 * (128 + 8) * 2 + NST * ftStage<128, NC, false>();
+    auto run = [&](auto mt, size_t smem) {
+      constexpr int MT = decltype(mt)::value, RB = 16 * WARPS * MT;
+      constexpr auto kern = fusedTransitionK<128, WARPS, false, MT, NC, float, NST>;
+      const half* w1t = transitionW1Tiles<false>(Fh(Tn + "transition1"), 128, I, NC);
+      static LF_TLS bool attr = false;
+      if (!attr) { smemAttr(kern, (int)smem); attr = true; }
+      kern<<<(unsigned)((R + RB - 1) / RB), 32 * WARPS, smem, STREAM>>>(m, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
+                                                                     w1t, Fh(Tn + "transition2"), R, I, nullptr, nullptr);
+    };
+    if ((R + R2 - 1) / R2 >= MIN_BLOCKS && fitsSmem(sm2)) { run(std::integral_constant<int, 2>{}, sm2); return; }
+    if (fitsSmem(sm1)) { run(std::integral_constant<int, 1>{}, sm1); return; }
+  }
+  rowsTransition(m, R, Cm, Tn);
+}
 // the 256-channel block on the fused kernels (fused256.cuh): triInK -> the f16 contraction -> triangleOutK,
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)
 #include "../../af3/src/tricontract.cuh"
