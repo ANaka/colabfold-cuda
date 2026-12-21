@@ -331,6 +331,162 @@ inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, 
 inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
   fp8GemmTN(np, np, np, alpha, b, ld, (long long)cs, a, ld, (long long)cs, p, ld, (long long)cs, C, CUDA_R_8F_E4M3, 0.f, 1);
 }
+
+// ---- (#611b) Per-site scaled E4M3 triangle contraction (passes 1..10, --approx=2) ----
+__global__ void triP8UpdateScalesK(const float* __restrict__ dAmax, float* __restrict__ dScale,
+                                   float* __restrict__ dEpsScaled, int nSlots, float target) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= nSlots) return;
+  float am = dAmax[i];
+  float s = 1.f;
+  if (am > 0.f && isfinite(am)) {
+    int e = (int)floorf(log2f(target / am));
+    if (e < -30) e = -30;
+    if (e >  30) e =  30;
+    s = ldexpf(1.f, e);
+  }
+  dScale[i] = s;
+  dEpsScaled[i] = 1e-5f * s * s;
+}
+struct TriP8State {
+  static constexpr int MAX_SLOTS = 128;
+  float* dAmax = nullptr;
+  float* dScale = nullptr;
+  float* dEpsScaled = nullptr;
+  bool pass0Ran[MAX_SLOTS] = {};
+  int pass = 0;
+  bool inTrunk = false;
+};
+inline TriP8State& triP8() { static LF_TLS TriP8State st; return st; }
+inline int triP8Mode() {
+  // 0 = off, 1 = rolling AMAX_D (pass 1 target 2^6, pass 2..10 target 2^7), 2 = frozen pass-0 scale (pass 1..10 target 2^6, amax=0, default)
+  static const int v = getenv("AF3_TRI_P8") ? atoi(getenv("AF3_TRI_P8")) : 2;
+  return v;
+}
+inline void triP8Ensure() {
+  auto& st = triP8();
+  if (!st.dAmax) {
+    CK(cudaMalloc(&st.dAmax, TriP8State::MAX_SLOTS * sizeof(float)));
+    CK(cudaMalloc(&st.dScale, TriP8State::MAX_SLOTS * sizeof(float)));
+    CK(cudaMalloc(&st.dEpsScaled, TriP8State::MAX_SLOTS * sizeof(float)));
+    CK(cudaMemset(st.dAmax, 0, TriP8State::MAX_SLOTS * sizeof(float)));
+    float ones[TriP8State::MAX_SLOTS], eps[TriP8State::MAX_SLOTS];
+    for (int i = 0; i < TriP8State::MAX_SLOTS; ++i) { ones[i] = 1.f; eps[i] = 1e-5f; }
+    CK(cudaMemcpy(st.dScale, ones, sizeof(ones), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(st.dEpsScaled, eps, sizeof(eps), cudaMemcpyHostToDevice));
+  }
+}
+inline void triP8BeginFold(bool eligible) {
+  auto& st = triP8();
+  for (int i = 0; i < TriP8State::MAX_SLOTS; ++i) st.pass0Ran[i] = false;
+  if (!eligible || triP8Mode() <= 0 || !hopperKernels()) { st.inTrunk = false; return; }
+  triP8Ensure();
+  st.pass = 0;
+  st.inTrunk = true;
+  CK(cudaMemsetAsync(st.dAmax, 0, TriP8State::MAX_SLOTS * sizeof(float), STREAM));
+}
+inline void triP8EndFold() { triP8().inTrunk = false; }
+inline void triP8OnPass(int pass) {
+  auto& st = triP8();
+  st.pass = pass;
+  const int mode = triP8Mode();
+  if (mode <= 0 || !st.inTrunk || !st.dAmax) return;
+  if (pass == 1) {
+    triP8UpdateScalesK<<<1, TriP8State::MAX_SLOTS, 0, STREAM>>>(st.dAmax, st.dScale, st.dEpsScaled, TriP8State::MAX_SLOTS, 64.f);
+  } else if (pass >= 2 && mode == 1) {
+    triP8UpdateScalesK<<<1, TriP8State::MAX_SLOTS, 0, STREAM>>>(st.dAmax, st.dScale, st.dEpsScaled, TriP8State::MAX_SLOTS, 128.f);
+  }
+}
+inline int triP8Slot(const std::string& pre, bool outgoing) {
+  if (pre.rfind("trunk.pairformerBlocks.", 0) == 0) {
+    const int k = atoi(pre.c_str() + 23);
+    if (k >= 0 && k < 56) return k * 2 + (outgoing ? 0 : 1);
+  } else if (pre.rfind("trunk.msaBlocks.", 0) == 0) {
+    const int k = atoi(pre.c_str() + 16);
+    if (k >= 0 && k < 8) return 112 + k * 2 + (outgoing ? 0 : 1);
+  }
+  return -1;
+}
+inline bool triContractTN8Scaled(int np, size_t cs, int C, float alpha, const void* a, const void* b,
+                                 uint8_t* p, int m, int slot, bool withAmax, bool warmOnly = false) {
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; bool valid; };
+  struct AlgoEntry { cublasLtMatmulAlgo_t algo; bool valid; };
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<int, int, size_t, int, int>, AlgoEntry> algos;
+  static LF_TLS std::map<std::tuple<int, int, size_t, int, int, int>, Plan> plans;
+  if (!lt) CB(cublasLtCreate(&lt));
+  const int mm = m > 0 ? m : np;
+  auto pKey = std::make_tuple(mm, np, cs, C, slot, (int)withAmax);
+  auto it = plans.find(pKey);
+  if (it == plans.end()) {
+    triP8Ensure();
+    auto& st = triP8();
+    Plan pl{};
+    CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    int8_t fa = 1;
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fa, sizeof(fa)));
+    float* dSc = st.dScale + slot;
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &dSc, sizeof(dSc)));
+    if (withAmax) {
+      float* dAm = st.dAmax + slot;
+      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, &dAm, sizeof(dAm)));
+    }
+    auto mkLay = [&](cudaDataType dt) {
+      cublasLtMatrixLayout_t l; CB(cublasLtMatrixLayoutCreate(&l, dt, mm, mm, np));
+      int batch = C; long long stride = (long long)cs;
+      CB(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+      CB(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
+      return l;
+    };
+    pl.la = mkLay(CUDA_R_8F_E4M3); pl.lb = mkLay(CUDA_R_8F_E4M3);
+    pl.lc = mkLay(CUDA_R_16BF);    pl.ld = mkLay(CUDA_R_8F_E4M3);
+    auto aKey = std::make_tuple(mm, np, cs, C, (int)withAmax);
+    auto ait = algos.find(aKey);
+    if (ait == algos.end()) {
+      static const int tileEnv = getenv("AF3_TC8_P8_TILE") ? atoi(getenv("AF3_TC8_P8_TILE")) : -1;
+      const int wantTile = tileEnv >= 0 ? tileEnv
+                         : (mm == 400) ? 268 : (mm == 608) ? 30 : (mm == 800) ? 30
+                         : (mm == 1024) ? (withAmax ? 201 : 20)
+                         : (mm == 1200) ? 201 : (mm == 1408) ? 201 : 0;
+      cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+      size_t ws = 0;
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+      cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+      cublasStatus_t stH = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got);
+      CB(cublasLtMatmulPreferenceDestroy(pref));
+      int pick = -1;
+      if (stH == CUBLAS_STATUS_SUCCESS && got > 0) {
+        for (int i = 0; i < got; ++i) {
+          if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+          uint32_t splitk = 1; size_t sz = 0;
+          if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS || splitk > 1) continue;
+          if (pick < 0) pick = i;
+          if (wantTile) {
+            uint32_t tile = 0;
+            if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS && tile == (uint32_t)wantTile) {
+              pick = i; break;
+            }
+          }
+        }
+      }
+      AlgoEntry ae{};
+      if (pick >= 0) { ae.algo = res[pick].algo; ae.valid = true; }
+      ait = algos.emplace(aKey, ae).first;
+    }
+    pl.algo = ait->second.algo;
+    pl.valid = ait->second.valid;
+    it = plans.emplace(pKey, pl).first;
+  }
+  const Plan& pl = it->second;
+  if (!pl.valid) return false;
+  if (warmOnly) return true;
+  const float zero = 0.f;
+  CB(cublasLtMatmul(lt, pl.op, &alpha, b, pl.la, a, pl.lb, &zero, nullptr, pl.lc, p, pl.ld, &pl.algo, nullptr, 0, STREAM));
+  return true;
+}
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const __nv_bfloat16* a,
                             const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
   const float zero = 0.f;

@@ -1380,17 +1380,47 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool fuseTin8 = outgoing && tout90::canFuseTin8(n, np8, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                                 W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                                                 Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"));
+          const int p8ModeCfg = triP8Mode();
+          const bool p8ConsumerOk = fuseTin8 || tout90::canProdP8Gin(n, np8);
+          const int p8Slot = (p8ModeCfg > 0 && triP8().inTrunk && n >= 384 && p8ConsumerOk &&
+                              lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)
+                             ? triP8Slot(pre, outgoing) : -1;
+          int p8Step = 0;
+          if (p8Slot >= 0) {
+            if (triP8().pass == 0) p8Step = 1;
+            else if (triP8().pass0Ran[p8Slot]) p8Step = 2;
+          }
+          const bool p8WithAmax = (p8ModeCfg == 1);
+          const void* cA = (outgoing && !fuseTin8) ? (const void*)a8 : (const void*)b8;
+          const void* cB = (outgoing && !fuseTin8) ? (const void*)b8 : (const void*)a8;
           if (!outgoing) tin90::stLateIs(6);
-          if (outgoing && !fuseTin8) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true, n, false, mC);
-          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true, n, false, mC);
+          if (p8Step == 2) {
+            if (!triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, false)) {
+              p8Step = 0;
+              triContractTN(np8, cs8, C, alpha, cA, cB, pb, true, n, false, mC);
+            }
+          } else {
+            if (p8Step == 1 && !triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, true)) p8Step = 0;
+            triContractTN(np8, cs8, C, alpha, cA, cB, pb, true, n, false, mC);
+          }
           if (!outgoing) tin90::stLateIs(5);
           if (fuseTin8) {
             tout90::FUSE_TIN8.a8 = (uint8_t*)a8; tout90::FUSE_TIN8.b8 = (uint8_t*)b8;
           }
+          if (p8Step == 1)      tout90::PROD_P8 = { 1, triP8().dAmax + p8Slot, nullptr, false };
+          else if (p8Step == 2) tout90::PROD_P8 = { 2, nullptr, triP8().dEpsScaled + p8Slot, false };
+          else                  tout90::PROD_P8 = {};
           tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                            W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                            Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8);
+          const bool p8Ran = tout90::PROD_P8.ran;
+          tout90::PROD_P8 = {};
           tout90::E8_WANT = false;
+          if (p8Step == 1 && p8Ran) triP8().pass0Ran[p8Slot] = true;
+          if (p8Step == 2 && !p8Ran) {
+            fprintf(stderr, "AF3_TRI_P8: E4M3 prod consumer did not run (n=%d np=%d slot=%d)\n", n, np8, p8Slot);
+            lfExit(1);
+          }
           if (fuseTin8 && !tout90::FUSE_TIN8.done) {
             fprintf(stderr, "tout90::FUSE_TIN8 armed with transposed contraction but did not run\n"); lfExit(1);
           }

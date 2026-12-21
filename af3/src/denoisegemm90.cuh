@@ -2525,6 +2525,7 @@ f16ZeroY1WgN96K(const __grid_constant__ ZeroYP p) {
       }
     }
   }
+  __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
   if (tid == 0) {
@@ -2541,7 +2542,6 @@ f16ZeroY1WgN96K(const __grid_constant__ ZeroYP p) {
       }
     }
   }
-  __syncthreads();
 
   const uint64_t dA0 = desc_sw128(smem_u32(sA));
   const uint64_t dB0 = desc_sw128(smem_u32(sB));
@@ -2642,6 +2642,7 @@ f16ZeroY2WgN96K(const __grid_constant__ ZeroYP p) {
       }
     }
   }
+  __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
   if (tid == 0) {
@@ -2658,7 +2659,6 @@ f16ZeroY2WgN96K(const __grid_constant__ ZeroYP p) {
       }
     }
   }
-  __syncthreads();
 
   const uint64_t dA0 = desc_sw128(smem_u32(sA) + (uint32_t)wg * (uint32_t)(64 * BK * 2));
   const uint64_t dB0 = desc_sw128(smem_u32(sB));
@@ -2758,6 +2758,7 @@ f16Tile192ZeroYK(const __grid_constant__ F16N256P p) {
       tma_load_2d(sB + 96 * BK * 2, &p.tmW, bars + 0, 0, n0 + 96);
     }
   }
+  __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
   if (tid == 0) {
@@ -2772,7 +2773,6 @@ f16Tile192ZeroYK(const __grid_constant__ F16N256P p) {
       }
     }
   }
-  __syncthreads();
 
   const uint64_t dA0 = desc_sw128(smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK * 2));
   const uint64_t dB0 = desc_sw128(smem_u32(sB));

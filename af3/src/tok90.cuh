@@ -1595,11 +1595,11 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       wgWait0();
       acc.fence();
       __syncthreads();
-      if (tid == 0) issueTileS(3, 0, true);
       s = 1;
       barWait(full + 1, 0);
       stCur = su(smem) + L::STAGE;
       loadAndQK(Scur, stCur, 1);
+      if (tid == 0) issueTileS(3, 0, true);  // #624: behind the QK wait
       wgWait0();
 #pragma unroll 1
       for (int t = 1; t < 5; ++t) {
@@ -1618,35 +1618,36 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
               __syncwarp();
             }
           }
-          if (tid == 0) {
-            if (t < 3) {
-              issueTileS(t + 3, s, true);
-            } else {
-              const uint32_t stT = su(smem);
-              barExpect(full, (uint32_t)(actWgs * L::BIAS_T + (QK8 ? (1024 + L::KV_T) : (2 * L::KV_T))));
-              tma3(stT,              &p.mbT, full, 6 * BK, qg0 * BQ,       h);
-              tma3(stT + L::BIAS_T,  &p.mbT, full, 6 * BK, (qg0 + 1) * BQ, h);
-              if (actWgs == 3) tma3(stT + 2 * L::BIAS_T, &p.mbT, full, 6 * BK, (qg0 + 2) * BQ, h);
-              if constexpr (QK8) {
-                tma3(stT + R * L::BIAS_T,        &p.mq32T, full, 1024 + h * 64,  6 * BK, row);
-                tma3(stT + R * L::BIAS_T + 1024, &p.mqT,   full, 2 * Wd + h * D, 6 * BK, row);
-              } else {
-                tma3(stT + R * L::BIAS_T,                      &p.mq32T, full, Wd + h * D,        6 * BK,         row);
-                tma3(stT + R * L::BIAS_T + L::PL32_T,          &p.mqT,   full, Wd + h * D + 32,   6 * BK,         row);
-                tma3(stT + R * L::BIAS_T + L::KV_T,            &p.mq32T, full, 2 * Wd + h * D,    6 * BK,         row);
-                tma3(stT + R * L::BIAS_T + L::KV_T + L::PL32_T,&p.mqT,   full, 2 * Wd + h * D + 32, 6 * BK,       row);
-              }
-              barExpect(qFull + 1, (uint32_t)(actWgs * KV_B));
-              tma3(su(smem) + LayR3W3::TAIL_BYTES,        &p.mg, qFull + 1, 3 * Wd + h * D, qg0 * BQ,       row);
-              tma3(su(smem) + LayR3W3::TAIL_BYTES + KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 1) * BQ, row);
-              if (actWgs == 3) tma3(su(smem) + LayR3W3::TAIL_BYTES + 2 * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 2) * BQ, row);
-            }
-          }
         }
+        const int sOld = s;
         if (++s == 3) { s = 0; ph ^= 1; }
         barWait(full + s, ph);
         stCur = su(smem) + s * L::STAGE;
         loadAndQK(Scur, stCur, t + 1);
+        if (t <= 3 && tid == 0) {  // #624: behind the QK wait
+          if (t < 3) {
+            issueTileS(t + 3, sOld, true);
+          } else {
+            const uint32_t stT = su(smem);
+            barExpect(full, (uint32_t)(actWgs * L::BIAS_T + (QK8 ? (1024 + L::KV_T) : (2 * L::KV_T))));
+            tma3(stT,              &p.mbT, full, 6 * BK, qg0 * BQ,       h);
+            tma3(stT + L::BIAS_T,  &p.mbT, full, 6 * BK, (qg0 + 1) * BQ, h);
+            if (actWgs == 3) tma3(stT + 2 * L::BIAS_T, &p.mbT, full, 6 * BK, (qg0 + 2) * BQ, h);
+            if constexpr (QK8) {
+              tma3(stT + R * L::BIAS_T,        &p.mq32T, full, 1024 + h * 64,  6 * BK, row);
+              tma3(stT + R * L::BIAS_T + 1024, &p.mqT,   full, 2 * Wd + h * D, 6 * BK, row);
+            } else {
+              tma3(stT + R * L::BIAS_T,                      &p.mq32T, full, Wd + h * D,        6 * BK,         row);
+              tma3(stT + R * L::BIAS_T + L::PL32_T,          &p.mqT,   full, Wd + h * D + 32,   6 * BK,         row);
+              tma3(stT + R * L::BIAS_T + L::KV_T,            &p.mq32T, full, 2 * Wd + h * D,    6 * BK,         row);
+              tma3(stT + R * L::BIAS_T + L::KV_T + L::PL32_T,&p.mqT,   full, 2 * Wd + h * D + 32, 6 * BK,       row);
+            }
+            barExpect(qFull + 1, (uint32_t)(actWgs * KV_B));
+            tma3(su(smem) + LayR3W3::TAIL_BYTES,        &p.mg, qFull + 1, 3 * Wd + h * D, qg0 * BQ,       row);
+            tma3(su(smem) + LayR3W3::TAIL_BYTES + KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 1) * BQ, row);
+            if (actWgs == 3) tma3(su(smem) + LayR3W3::TAIL_BYTES + 2 * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + 2) * BQ, row);
+          }
+        }
         wgWait0();
       }
       pvFromS192(Scur, stCur, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
@@ -4772,11 +4773,6 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     constexpr int keys = decltype(keysTag)::value;
     constexpr int FIRST_M = decltype(firstTag)::value;
     constexpr int LAST_M = decltype(lastTag)::value;
-    if (t + 2 < tiles) {
-      int ns = cs + 2; if (ns >= NST) ns -= NST;
-      if (t >= 1) barWait(empty + ns, ((t + 2) / NST - 1) & 1);
-      issueStage(ns, t + 2);
-    }
     uint32_t S[keys / 4];
     barWait(full + cs, cph);
     const uint32_t bS = su(smem) + cStOff + bOffStage;
@@ -4808,7 +4804,13 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     } else {
       mmaS_SS(S, dq0, dk0); mmaS_SS(S, dq1, dk1); mmaS_SS(S, dq2, dk2);
     }
-    wgCommit(); wgWait0(); fenceR(S);
+    wgCommit();
+    if (t + 2 < tiles) {
+      int ns = cs + 2; if (ns >= NST) ns -= NST;
+      if (t >= 1) barWait(empty + ns, ((t + 2) / NST - 1) & 1);
+      issueStage(ns, t + 2);  // #627b: behind the QK wait
+    }
+    wgWait0(); fenceR(S);
     const uint32_t v128Lo = vd128_0 + cSD;
     if constexpr (S192) {
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -5810,11 +5812,6 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
     constexpr int keys = decltype(keysTag)::value;
     constexpr int FIRST_M = decltype(firstTag)::value;
     constexpr int LAST_M = decltype(lastTag)::value;
-    if (t + 2 < tiles) {
-      int ns = cs + 2; if (ns >= NST) ns -= NST;
-      if (t >= 1) barWait(empty + ns, ((t + 2) / NST - 1) & 1);
-      issueStage(ns, t + 2);
-    }
     uint32_t S[keys / 4];
     barWait(full + cs, cph);
     const uint32_t bS = su(smem) + cStOff + bOffStage;
@@ -5848,7 +5845,13 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
       else if constexpr (keys == 48) { mmaS48_SS(S, dq0, dk0); mmaS48_SS(S, dq1, dk1); mmaS48_SS(S, dq2, dk2); }
       else { mmaS_SS(S, dq0, dk0); mmaS_SS(S, dq1, dk1); mmaS_SS(S, dq2, dk2); }
     }
-    wgCommit(); wgWait0(); fenceR(S);
+    wgCommit();
+    if (t + 2 < tiles) {
+      int ns = cs + 2; if (ns >= NST) ns -= NST;
+      if (t >= 1) barWait(empty + ns, ((t + 2) / NST - 1) & 1);
+      issueStage(ns, t + 2);  // #627b: behind the QK wait
+    }
+    wgWait0(); fenceR(S);
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
     for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
@@ -8501,7 +8504,6 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
   PDL_WAIT(); PDL_TRIGGER();
 
   if (wg == 6) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
     if (lane == 0) {
       const int pw = (tid >> 5) & 3;
       const uint32_t qg = su(smem) + L::Q_OFF;
@@ -8623,7 +8625,6 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
     return;
   }
 
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 80;\n" ::: "memory");
   if (isSpill && wg >= 4) return;
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
