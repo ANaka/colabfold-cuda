@@ -31,6 +31,7 @@ struct F16N256P {
   half* out;
   int M, N, K, mTiles, liveM;
   int ld;                // (f16Tile192_3WgWsPersistK<.., LD = true>: the output's row stride, where it is wider than N)
+  const void* warm;      // (#643: any byte of this kernel's weights, read once before the PDL wait to warm the constant bank; may be null)
 };
 
 struct ZeroYP {
@@ -45,6 +46,7 @@ struct ZeroYP {
   uint8_t* qk8;          // (QK8: [row][2048] e4m3 Q/K with qBias & logit scale folded in, layout at MixP::qk8)
   const float* qBias;
   float qkS;
+  const void* warm;      // (#643: any byte of this kernel's weights, read once before the PDL wait to warm the constant bank; may be null)
 };
 
 // (fable, AF3_QKVG8=3) fp8VtTileK: the token attention's V made in the other orientation, e4m3, for an e4m3 P x V in tok90
@@ -2526,6 +2528,21 @@ f16ZeroY1WgN96K(const __grid_constant__ ZeroYP p) {
     }
   }
   __syncthreads();
+  // (#643: this kernel's first global access is its output store, so its epilogue used to miss two constant-bank lines -
+  //  the global-memory descriptor and the out / M / N / alpha line of the params - with the products done or in flight.
+  //  One lane of the last warp, never a TMA issuer, fetches both before the PDL wait, while the previous kernel runs:
+  //  it reads p.M and one byte of this kernel's own weights (static during a fold) and parks the xor in a private spare
+  //  word behind the barriers that nothing reads. Byte-identical)
+  static_assert(ST * 8 <= 96, "#643 spare word");
+  if (tid == 128 - 1) {
+    uint32_t t643 = (uint32_t)p.M;
+    if (p.warm != nullptr) {
+      uint32_t w643;
+      asm volatile("ld.global.u8 %0, [%1];\n" : "=r"(w643) : "l"(p.warm) : "memory");
+      t643 ^= w643;
+    }
+    asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(smem_u32(sm) + (uint32_t)(ST * SB + 96)), "r"(t643) : "memory");
+  }
   PDL_WAIT();
   PDL_TRIGGER();
   if (tid == 0) {
@@ -2643,6 +2660,21 @@ f16ZeroY2WgN96K(const __grid_constant__ ZeroYP p) {
     }
   }
   __syncthreads();
+  // (#643: this kernel's first global access is its output store, so its epilogue used to miss two constant-bank lines -
+  //  the global-memory descriptor and the out / M / N / alpha line of the params - with the products done or in flight.
+  //  One lane of the last warp, never a TMA issuer, fetches both before the PDL wait, while the previous kernel runs:
+  //  it reads p.M and one byte of this kernel's own weights (static during a fold) and parks the xor in a private spare
+  //  word behind the barriers that nothing reads. Byte-identical)
+  static_assert(ST * 8 <= 96, "#643 spare word");
+  if (tid == 256 - 1) {
+    uint32_t t643 = (uint32_t)p.M;
+    if (p.warm != nullptr) {
+      uint32_t w643;
+      asm volatile("ld.global.u8 %0, [%1];\n" : "=r"(w643) : "l"(p.warm) : "memory");
+      t643 ^= w643;
+    }
+    asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(smem_u32(sm) + (uint32_t)(ST * SB + 96)), "r"(t643) : "memory");
+  }
   PDL_WAIT();
   PDL_TRIGGER();
   if (tid == 0) {
@@ -2759,6 +2791,21 @@ f16Tile192ZeroYK(const __grid_constant__ F16N256P p) {
     }
   }
   __syncthreads();
+  // (#643: this kernel's first global access is its output store, so its epilogue used to miss two constant-bank lines -
+  //  the global-memory descriptor and the out / M / N / alpha line of the params - with the products done or in flight.
+  //  One lane of the last warp, never a TMA issuer, fetches both before the PDL wait, while the previous kernel runs:
+  //  it reads p.M and one byte of this kernel's own weights (static during a fold) and parks the xor in a private spare
+  //  word behind the barriers that nothing reads. Byte-identical)
+  static_assert(ST * 8 <= 96, "#643 spare word");
+  if (tid == 256 - 1) {
+    uint32_t t643 = (uint32_t)p.M;
+    if (p.warm != nullptr) {
+      uint32_t w643;
+      asm volatile("ld.global.u8 %0, [%1];\n" : "=r"(w643) : "l"(p.warm) : "memory");
+      t643 ^= w643;
+    }
+    asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(smem_u32(sm) + (uint32_t)(ST * SB + 96)), "r"(t643) : "memory");
+  }
   PDL_WAIT();
   PDL_TRIGGER();
   if (tid == 0) {
@@ -3985,6 +4032,7 @@ inline void launchF16ZeroY1WgN96(const half* x, const half* wKMajorPerm32, half*
   constexpr int BM = 64, BN = 96, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
   ZeroYP p{};
+  p.warm = wKMajorPerm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, BN);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = 1.f; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
@@ -4005,6 +4053,7 @@ inline void launchF16ZeroY2WgN96(const half* x, const half* wKMajorPerm32, half*
   constexpr int BM = 128, BN = 96, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
   ZeroYP p{};
+  p.warm = wKMajorPerm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, BN);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = 1.f; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
@@ -4030,6 +4079,7 @@ inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16Tile192ZeroYK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
     F16N256P p{};
+    p.warm = wKMajorPerm32;
     makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
     makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 96);
     p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
@@ -4040,6 +4090,7 @@ inline void launchF16Tile192(const half* x, const half* wKMajorPerm32, half* out
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(f16Tile192ZeroYK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   F16N256P p{};
+  p.warm = wKMajorPerm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
@@ -4115,6 +4166,23 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   float2 qbPre = make_float2(0.f, 0.f);   // (float2: the original loads assume only 8-byte alignment of qBias)
   const bool qbStage = QK8 && p.qBias != nullptr && n0 < p.blkN && tid < BN / 2;
   if constexpr (QK8) { if (qbStage) qbPre = __ldg(reinterpret_cast<const float2*>(p.qBias + n0) + tid); }
+  if constexpr (!LATE) {
+    // (#643: this kernel's first global access is its output store, so its epilogue used to miss two constant-bank lines -
+    //  the global-memory descriptor and the out / M / N / alpha line of the params - with the products done or in flight.
+    //  One lane of the last warp, never a TMA issuer, fetches both before the PDL wait, while the previous kernel runs:
+    //  it reads p.M and one byte of this kernel's own weights (static during a fold) and parks the xor in a private spare
+    //  word behind the barriers that nothing reads. Byte-identical)
+    static_assert((NW > 1 ? 2 : 1) * ST * 8 <= 96, "#643 spare word");
+    if (tid == 128 * NW - 1) {
+      uint32_t t643 = (uint32_t)p.M;
+      if (p.warm != nullptr) {
+        uint32_t w643;
+        asm volatile("ld.global.u8 %0, [%1];\n" : "=r"(w643) : "l"(p.warm) : "memory");
+        t643 ^= w643;
+      }
+      asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(smem_u32(sm) + (uint32_t)(ST * SB + 96)), "r"(t643) : "memory");
+    }
+  }
   if constexpr (!LATE) { PDL_WAIT(); }
   PDL_TRIGGER();
   if constexpr (QK8) { if (qbStage) reinterpret_cast<float2*>(sQb)[tid] = qbPre; }
@@ -4310,6 +4378,7 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8Perm32, half*
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   ZeroYP p{};
+  p.warm = w8Perm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 1 ? 64 : NW == 2 ? 128 : 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alpha;
@@ -4328,6 +4397,7 @@ inline void launchFp8ZeroYTileBlk(const uint8_t* x8, const uint8_t* w8Perm32, ha
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   ZeroYP p{};
+  p.warm = w8Perm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 2 ? 128 : 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alphaBlk[0]; p.blkN = blkN; p.ldOut = ldOut > 0 ? ldOut : N;
@@ -4347,6 +4417,7 @@ inline void launchFp8ZeroYTileBlkQk8(const uint8_t* x8, const uint8_t* w8Perm32,
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   ZeroYP p{};
+  p.warm = w8Perm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 2 ? 128 : 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alphaBlk[0]; p.blkN = blkN; p.ldOut = ldOut > 0 ? ldOut : N;

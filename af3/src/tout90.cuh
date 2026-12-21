@@ -277,6 +277,8 @@ __device__ __forceinline__ void e8Frag(uint32_t (&a8)[4][4], const uint32_t (&a)
 template <int N4>
 __device__ __forceinline__ void loadProdE8Sw64(uint32_t (&raw8)[N4][4], uint32_t uProd, int wiw, int lane) {
   const int m = lane >> 3, r8 = lane & 7;
+  const uint32_t m0 = (lane >= 16) ? 0x7531u : 0x6420u;
+  const uint32_t m1 = (lane >= 16) ? 0x6420u : 0x7531u;
 #pragma unroll
   for (int k32 = 0; k32 < 4; ++k32) {
     const uint32_t ch = 32u * k32 + 8u * m + r8;
@@ -284,10 +286,10 @@ __device__ __forceinline__ void loadProdE8Sw64(uint32_t (&raw8)[N4][4], uint32_t
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(uProd + 64u * ch + 16u * ((uint32_t)wiw ^ ((ch >> 1) & 3u))) : "memory");
-    raw8[k32][0] = __byte_perm(r0, r1, 0x6420u);
-    raw8[k32][1] = __byte_perm(r0, r1, 0x7531u);
-    raw8[k32][2] = __byte_perm(r2, r3, 0x6420u);
-    raw8[k32][3] = __byte_perm(r2, r3, 0x7531u);
+    raw8[k32][0] = __byte_perm(r0, r1, m0);
+    raw8[k32][1] = __byte_perm(r0, r1, m1);
+    raw8[k32][2] = __byte_perm(r2, r3, m0);
+    raw8[k32][3] = __byte_perm(r2, r3, m1);
   }
 }
 __device__ __forceinline__ float2 e4x2ToF2(uint16_t e2) {
@@ -332,18 +334,17 @@ __device__ __forceinline__ void lnProdE8ToFa8(uint32_t (&fa8)[NF][4], uint32_t (
     q8[j][2] = norm4(raw8[j][2], rA, mArA);
     q8[j][3] = norm4(raw8[j][3], rB, mBrB);
   }
-  const int srcA = ((g >> 1) << 2) | q, srcB = (((g >> 1) + 4) << 2) | q;
+  const int src0 = (((g >> 1) + ((g & 1) << 2)) << 2) | q;
+  const int src1 = src0 ^ 16;
   const bool isOdd = (g & 1) != 0;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const uint32_t e0A = __shfl_sync(~0u, q8[j][0], srcA), o0A = __shfl_sync(~0u, q8[j][1], srcA);
-    const uint32_t e0B = __shfl_sync(~0u, q8[j][0], srcB), o0B = __shfl_sync(~0u, q8[j][1], srcB);
-    const uint32_t e1A = __shfl_sync(~0u, q8[j][2], srcA), o1A = __shfl_sync(~0u, q8[j][3], srcA);
-    const uint32_t e1B = __shfl_sync(~0u, q8[j][2], srcB), o1B = __shfl_sync(~0u, q8[j][3], srcB);
-    fa8[j][0] = isOdd ? o0A : e0A;
-    fa8[j][1] = isOdd ? o0B : e0B;
-    fa8[j][2] = isOdd ? o1A : e1A;
-    fa8[j][3] = isOdd ? o1B : e1B;
+    const uint32_t v0A = __shfl_sync(~0u, q8[j][0], src0), v0B = __shfl_sync(~0u, q8[j][1], src1);
+    const uint32_t v1A = __shfl_sync(~0u, q8[j][2], src0), v1B = __shfl_sync(~0u, q8[j][3], src1);
+    fa8[j][0] = isOdd ? v0B : v0A;
+    fa8[j][1] = isOdd ? v0A : v0B;
+    fa8[j][2] = isOdd ? v1B : v1A;
+    fa8[j][3] = isOdd ? v1A : v1B;
   }
 }
 template <int NK>
@@ -3696,12 +3697,12 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           if (issuer) {
             store3(&p.ma, uXY, j0, i, 64 * blk); store3(&p.mb, uXY + 8192u, j0, i, 64 * blk);
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-            if constexpr (pc == 3) {
-              if (k + 1 < nIter) {
-                asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
-                issueP(k + 1);
-              }
-            }
+          }
+        }
+        if constexpr (pc == 1) {     // (#647, ChatGPT 20:10: the next pair tile's load issued two plane groups earlier; only the pair write is outstanding here)
+          if (issuer && k + 1 < nIter) {
+            asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+            issueP(k + 1);
           }
         }
       };
