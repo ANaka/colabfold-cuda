@@ -54,6 +54,7 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | 0f0ee9d7 | warp-eval 367ba66f, f0478716; hopper-sync 8c7215aa | Hopper | Protenix-2 / Chai-1 (256-channel pair) triangle and transition on ESMFold2's tri90 kernels, 16-bit, no FP8. H100: Protenix-2 trunk -21% / -17% / -9% (8oij, 9g2g, 8z9q), Chai-1 -7% / level; per chain vs `--f32` unchanged, confidences within 0.01; IntelliFold-2 and ESMFold2 byte-identical. `LF_HOPPER256=0` |
 | 12a5b17e | GH200 1dc76fb5 | all | ESMFold2.1's 128-channel MSA transition in af3's fused kernel. A100 5CAJ+MSA: MSA encoder 174 -> 34 ms; vs `--f32` unchanged |
 | 4132e1d2 | A100 branch's msapwa (as a kernel choice) | A100, sm_86 | MSA averaging's per-head GEMM on cuBLASLt 256x64 (32-wide heads). Boltz-2 9g2g trunk -4.5% (A100), -3.0% (A10G); Chai-1 -1.8% (A10G); byte-identical. `LF_PWA_LT=0` |
+| bc3cff82 | GH200 fe3907de | all | ESMFold2's MSA encoder: outer product and pair-weighted averaging on f16 operands, f32 sums, `--f32` byte-unchanged. Every GEMM writes f32 (a process's first f16-output cuBLAS GEMM cost 127 ms cold). A100 ef2.1 5CAJ+MSA: encoder 34 -> 28 ms, trunk 475 -> 455 ms; vs `--f32` 0.005-0.017 A. `LF_EF2_MSA16=0` |
 
 Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
 
