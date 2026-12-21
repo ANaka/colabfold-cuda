@@ -1394,6 +1394,168 @@ __global__ void addScaledK(float* y, const float* x, float s, size_t n) {
   }
   if (i < n) y[i] += s * x[i];
 }
+// ---------------------------------------------------------------- the template stack on the 128-channel chain (fable #556)
+// Level 2, 8-bit: the template stack's 64-channel blocks run through the fused 128-channel pair chain. The activation is
+// laid out twice ([x | x], bf16 - the same 256 bytes a pair as its 64 f32 channels, in place) and every weight is padded
+// so that each update writes the same value into both copies:
+//   - a LayerNorm over a duplicated row has the row's own mean and variance (scale and offset duplicated);
+//   - inputs are read from the first copy (zero rows for the second), outputs written to both (columns duplicated);
+//   - the triangle's 64 hidden channels are duplicated, so its centre LayerNorm sees [y | y];
+//   - the attention's four heads of 16 become four of 32 with zero q / k / v / gate columns, q times sqrt 2 (the chain
+//     divides by sqrt 32);
+//   - the transition's hidden 2 x 64 sits in the first quarter of 4 x 128. The 8-bit transition keeps its hidden layer
+//     as e4m3 at x4 (112 at most) and the stack's last block reaches thousands there (its output is the stack's largest
+//     term, rms ~2,000 before the output LayerNorm), so the linear half of transition1 is carried at 1/32 and
+//     transition2 at 32: the same product, a hidden layer good to 3,584.
+// The same arithmetic in exact numbers; in practice the chain's own precision (bf16 activation, e4m3 products) - each
+// block's output is 2-4% (relative L2) from the old path's, the chain's 8-bit noise. Not bit-identical: level 2 only.
+// GH200, OpenBind-0 R10 8a2, trunk: 200 -2.0%, 400 -1.1%, 600 -1.3%, 800 -1.5%, 1,000 -1.2%.
+// Taken only by a job without templates (noTemplate, below): with a real template the 8-bit chain moves the confidence
+// one way (Claude q553, 24 paired seeds: 5caj -0.23 pLDDT, 1tim in two slots -0.13; jobs with empty slots only: level
+// over 48 seeds at 200 / 400 / 600), so a job with one keeps the old path for every slot, its empty ones too.
+// AF3_TMPL_PAD=0: off (=2: also where the card's 8-bit triangle forms are off). AF3_TMPL_PAD_MAXN / _MINN: the token range.
+// AF3_TMPL_PAD_REAL=1: a job with templates too, its transition on the 16-bit form (gout90::E8_HOLD: with that the
+// confidence stays level, 8 paired seeds: 5caj -0.00 pLDDT, 1tim in two slots +0.08); =2: the e4m3 transition (a diagnostic).
+namespace tpad {
+__global__ void __launch_bounds__(256, 8) dupToBf16K(float* __restrict__ x0, size_t rows) {
+  const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  float* x = x0 + row * 64;
+  const float2 v = *reinterpret_cast<const float2*>(x + 2 * lane);      // (every lane reads its two channels...)
+  __syncwarp();                                                         // (...before any lane writes)
+  const __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
+  __nv_bfloat162* y = reinterpret_cast<__nv_bfloat162*>(x);
+  y[lane] = h; y[32 + lane] = h;
+}
+__global__ void __launch_bounds__(256, 8) undupToF32K(float* __restrict__ x0, size_t rows) {
+  const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  float* x = x0 + row * 64;
+  const __nv_bfloat162 h = reinterpret_cast<const __nv_bfloat162*>(x)[lane];   // (the first copy)
+  __syncwarp();
+  float2 v; v.x = __bfloat162float(h.x); v.y = __bfloat162float(h.y);
+  *reinterpret_cast<float2*>(x + 2 * lane) = v;
+}
+constexpr float HIDDEN = 1.f / 32.f;        // (the transition's hidden layer, above)
+inline std::string prefix(const std::string& P, int b) { return P + "pad128.blocks." + std::to_string(b); }
+// dst[r][c] = scale * cs[c] * src[rmap[r]][cmap[c]], zero where a map says -1; made on the host from the device's own copy
+inline void put(const std::string& dst, const std::string& src, int R1, int C1, const std::vector<int>& rmap,
+                const std::vector<int>& cmap, float scale = 1.f, const std::vector<float>* cs = nullptr) {
+  std::vector<float> h((size_t)R1 * C1), d(rmap.size() * cmap.size(), 0.f);
+  CK(cudaMemcpy(h.data(), W(src), h.size() * 4, cudaMemcpyDeviceToHost));
+  for (size_t r = 0; r < rmap.size(); ++r) {
+    if (rmap[r] < 0) continue;
+    for (size_t c = 0; c < cmap.size(); ++c)
+      if (cmap[c] >= 0) d[r * cmap.size() + c] = scale * (cs ? (*cs)[c] : 1.f) * h[(size_t)rmap[r] * C1 + cmap[c]];
+  }
+  float* dev = dalloc(d.size());
+  CK(cudaMemcpy(dev, d.data(), d.size() * 4, cudaMemcpyHostToDevice));
+  deviceWeight(dst, dev, d.size());
+}
+// every weight the padding reads, at the stack's own shapes (AlphaFold 3's and OpenBind-0's): anything else keeps the old path
+inline bool shapesOk(const std::string& B) {
+  auto is = [&](const std::string& k, size_t n) { return hasW(B + k) && lenW(B + k) == n; };
+  for (const char* tm : { ".triangleMultiplicationOutgoing", ".triangleMultiplicationIncoming" }) {
+    const std::string T = tm;
+    if (!is(T + ".projection", 64 * 128) || !is(T + ".gate", 64 * 128) || !is(T + ".gatingLinear", 64 * 64) ||
+        !is(T + ".outputProjection", 64 * 64) || !is(T + ".leftNormInputScale", 64) || !is(T + ".leftNormInputOffset", 64) ||
+        !is(T + ".centerNormScale", 64) || !is(T + ".centerNormOffset", 64)) return false;
+  }
+  for (const char* at : { ".pairAttention1", ".pairAttention2" }) {
+    const std::string A = at;
+    if (!M.has(B + A + ".heads") || !M.has(B + A + ".dimension")) return false;
+    if ((int)M.meta(B + A + ".heads") != 4 || (int)M.meta(B + A + ".dimension") != 16) return false;
+    if (!is(A + ".qProjection", 64 * 64) || !is(A + ".kProjection", 64 * 64) || !is(A + ".vProjection", 64 * 64) ||
+        !is(A + ".gatingQuery", 64 * 64) || !is(A + ".outputProjection", 64 * 64) || !is(A + ".pairBiasProjection", 64 * 4) ||
+        !is(A + ".actNormScale", 64) || !is(A + ".actNormOffset", 64)) return false;
+    if (hasW(B + A + ".gatingQueryBias") || hasW(B + A + ".outputProjectionBias")) return false;
+  }
+  return is(".pairTransition.transition1", 64 * 256) && is(".pairTransition.transition2", 128 * 64) &&
+         is(".pairTransition.inputLayerNormScale", 64) && is(".pairTransition.inputLayerNormOffset", 64);
+}
+// the padded weights of block b under prefix(P, b), made once (and again after forgetDerivedWeights); never under a capture
+inline bool ensure(const std::string& P, int nb) {
+  bool have = true;
+  for (int b = 0; b < nb; ++b) have = have && WLEN.count(prefix(P, b) + ".pairTransition.transition2") > 0;
+  if (have) return true;
+  if (capturingNow()) return false;
+  for (int b = 0; b < nb; ++b) if (!shapesOk(P + "blocks." + std::to_string(b))) return false;
+  CK(cudaStreamSynchronize(STREAM));
+  std::vector<int> one{0}, id4{0, 1, 2, 3}, dup(128), first(128), hid2(256), heads(128), t1c(1024), t2r(512);
+  std::vector<float> t1s(1024);
+  for (int c = 0; c < 128; ++c) { dup[c] = c & 63; first[c] = c < 64 ? c : -1; heads[c] = (c & 31) < 16 ? (c >> 5) * 16 + (c & 31) : -1; }
+  for (int c = 0; c < 256; ++c) hid2[c] = 2 * ((c >> 1) & 63) + (c & 1);                 // (a / b interleaved: hidden channel c >> 1)
+  for (int c = 0; c < 1024; ++c) { const int j = c & 511; t1c[c] = j < 128 ? (c >> 9) * 128 + j : -1; t1s[c] = c >= 512 ? HIDDEN : 1.f; }
+  for (int r = 0; r < 512; ++r) t2r[r] = r < 128 ? r : -1;
+  for (int b = 0; b < nb; ++b) {
+    const std::string S = P + "blocks." + std::to_string(b), D = prefix(P, b);
+    for (const char* tm : { ".triangleMultiplicationOutgoing", ".triangleMultiplicationIncoming" }) {
+      const std::string T = tm;
+      for (const char* k : { ".leftNormInputScale", ".leftNormInputOffset", ".centerNormScale", ".centerNormOffset" })
+        put(D + T + k, S + T + k, 1, 64, one, dup);
+      put(D + T + ".projection", S + T + ".projection", 64, 128, first, hid2);
+      put(D + T + ".gate", S + T + ".gate", 64, 128, first, hid2);
+      put(D + T + ".gatingLinear", S + T + ".gatingLinear", 64, 64, first, dup);
+      put(D + T + ".outputProjection", S + T + ".outputProjection", 64, 64, first, dup);
+    }
+    for (const char* at : { ".pairAttention1", ".pairAttention2" }) {
+      const std::string A = at;
+      put(D + A + ".actNormScale", S + A + ".actNormScale", 1, 64, one, dup);
+      put(D + A + ".actNormOffset", S + A + ".actNormOffset", 1, 64, one, dup);
+      put(D + A + ".qProjection", S + A + ".qProjection", 64, 64, heads, first, sqrtf(2.f));     // (stored (out, in))
+      put(D + A + ".kProjection", S + A + ".kProjection", 64, 64, heads, first);
+      put(D + A + ".gatingQuery", S + A + ".gatingQuery", 64, 64, heads, first);
+      put(D + A + ".vProjection", S + A + ".vProjection", 64, 64, first, heads);                 // (stored (in, out))
+      put(D + A + ".outputProjection", S + A + ".outputProjection", 64, 64, heads, dup);
+      put(D + A + ".pairBiasProjection", S + A + ".pairBiasProjection", 64, 4, first, id4);
+      M.index[D + A + ".heads"] = Entry{'m', 0, 0, 4., 0};
+      M.index[D + A + ".dimension"] = Entry{'m', 0, 0, 32., 0};
+    }
+    const std::string R = ".pairTransition";
+    put(D + R + ".inputLayerNormScale", S + R + ".inputLayerNormScale", 1, 64, one, dup);
+    put(D + R + ".inputLayerNormOffset", S + R + ".inputLayerNormOffset", 1, 64, one, dup);
+    put(D + R + ".transition1", S + R + ".transition1", 64, 256, first, t1c, 1.f, &t1s);
+    put(D + R + ".transition2", S + R + ".transition2", 128, 64, t2r, dup, 1.f / HIDDEN);
+  }
+  return true;
+}
+// No slot of the job carries a template: asked of the whole job, every slot whatever its weight, never of the slot at hand
+// (a real slot of the standard features has its distogram; the fused sparse features can carry one without - refused)
+inline bool noTemplate(const std::string& P) {
+  if (M.flag(P + "fused") || !M.has("template.passes")) return false;
+  for (int k = 0; k < (int)M.meta("template.passes"); ++k)
+    if (M.has("template." + std::to_string(k) + ".distogramBin")) return false;
+  return true;
+}
+inline int realMode() { static const int m = getenv("AF3_TMPL_PAD_REAL") ? atoi(getenv("AF3_TMPL_PAD_REAL")) : 0; return m; }
+template <class T>
+inline bool on(const Trunk& t, const std::string& P, int nb, int Ct, int Cq, bool tight, bool outer) {
+  if constexpr (!std::is_same_v<T, half>) return false;
+  static const int mode = getenv("AF3_TMPL_PAD") ? atoi(getenv("AF3_TMPL_PAD")) : 1;
+  static const int maxN = getenv("AF3_TMPL_PAD_MAXN") ? atoi(getenv("AF3_TMPL_PAD_MAXN")) : 1408;
+  static const int minN = getenv("AF3_TMPL_PAD_MINN") ? atoi(getenv("AF3_TMPL_PAD_MINN")) : 128;
+  if (!mode || !lfmath::allowApprox2() || Ct != 64 || Cq != 128 || !t.p16 || PAIR16 || tight || outer || sharded(t) || nb <= 0) return false;
+  if (t.n < minN || t.n > maxN || !hopperKernels() || !bf16Tensor() || (!fp8TriHopper() && mode < 2)) return false;
+  if (RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED || tin90::LNH.want || M.flag("trunk.dialect.parallelPairformer")) return false;
+  if (!realMode() && !noTemplate(P)) return false;
+  return ensure(P, nb);
+}
+template <class T>
+inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb) {
+  const unsigned grid = (unsigned)((pairs + 7) / 8);
+  dupToBf16K<<<grid, 256, 0, STREAM>>>(act, pairs);
+  {
+    // (both put back as they were at the scope's end, whichever way it is left)
+    struct Held { bool p16 = PAIR16, e8 = gout90::E8_HOLD; ~Held() { PAIR16 = p16; gout90::E8_HOLD = e8; } } held;
+    PAIR16 = true;
+    gout90::E8_HOLD = realMode() == 1 && !noTemplate(P);
+    for (int b = 0; b < nb; ++b) pairUpdates<T>(act, t.pairMask, t.n, 128, prefix(P, b), t.swap, t.divide, 4, false);
+  }
+  undupToF32K<<<grid, 256, 0, STREAM>>>(act, pairs);
+}
+}  // namespace tpad
 template <class T>
 void templateEmbedding(Trunk& t, float* out) {
   int n = t.n, Cq = t.C;
@@ -1515,7 +1677,10 @@ void templateEmbedding(Trunk& t, float* out) {
     // it - 12,350 tokens on 4 ran out here)
     const bool shareParked = live == 1 && tight && out == t.pair && sharded(t);
     if (shareParked) { parkShare(t); out = nullptr; }
-    for (int b = 0; b < nb; ++b) {
+    // (fable #556: the blocks through the 128-channel chain on a duplicated activation - tpad, above)
+    const bool padRun = !shareParked && !parked && tpad::on<T>(t, P, nb, Ct, Cq, tight, outer);
+    if (padRun) tpad::run<T>(t, act, pairs, P, nb);
+    for (int b = 0; b < (padRun ? 0 : nb); ++b) {
       std::string B = P + "blocks." + std::to_string(b);
       int factor = (int)(lenW(B + ".pairTransition.transition1") / ((size_t)Ct * Ct * 2));
       if (M.flag("trunk.dialect.parallelPairformer"))        // chai: its parallel pair-only iteration

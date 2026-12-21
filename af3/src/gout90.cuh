@@ -361,6 +361,9 @@ struct FuseTrans {
   bool useEdge = false;
 };
 inline LF_TLS FuseTrans FUSE_TRANS;
+// (fable #556: the caller holds the transition off its e4m3 form for the updates it launches meanwhile - the template stack's
+// blocks of a job with templates; asked by willGath8Trans too, so the attention before it hands over the matching form)
+inline LF_TLS bool E8_HOLD = false;
 
 struct LayT {
   static constexpr int NCWG = 2, NTHR = (1 + NCWG) * 128, HTILE = 16384, NSLOT = 4;
@@ -2976,7 +2979,7 @@ inline bool willGath8Trans(int n, const half* Wout) {
   static const bool pkOn = !(getenv("AF3_TR_PK") && !atoi(getenv("AF3_TR_PK")));
   static const bool gtOptEnv = !(getenv("AF3_GT_OPT") && !atoi(getenv("AF3_GT_OPT")));
   const FuseTrans& ft = FUSE_TRANS;
-  if (!enabled || !e8On || !gtOptEnv || !pkOn || !gt3Ab() || !goutE8On()) return false;
+  if (!enabled || !e8On || E8_HOLD || !gtOptEnv || !pkOn || !gt3Ab() || !goutE8On()) return false;
   if (hasW("trunk.embedder.helicoContact") || ft.relu || ft.b1 || ft.b2 || fl90::GATE_OUT.qb) return false;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int rem = n & 63, bodyTilesRow = n / 64, tilesRow = (n + 63) / 64;
@@ -3043,7 +3046,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   const FuseTrans& ft = FUSE_TRANS;
   static const bool e8On = fp8TriHopper() && !(getenv("AF3_GT_E8") && !atoi(getenv("AF3_GT_E8")));
   const bool e8Model = !hasW("trunk.embedder.helicoContact");      // (Helico carries its contact table; asked each call - a server may change models)
-  const bool e8 = e8On && e8Model && !ft.relu && !ft.b1 && !ft.b2;
+  // (E8_HOLD holds the transition's operands only: the gate and output projection's e4m3 form - goutE8On - is not held)
+  const bool e8 = e8On && !E8_HOLD && e8Model && !ft.relu && !ft.b1 && !ft.b2;
   static const bool pkOn = !(getenv("AF3_TR_PK") && !atoi(getenv("AF3_TR_PK")));
   static const bool gtOptEnv = !(getenv("AF3_GT_OPT") && !atoi(getenv("AF3_GT_OPT")));
   static const bool gtWpackEnv = !(getenv("AF3_GT_WPACK") && !atoi(getenv("AF3_GT_WPACK")));
