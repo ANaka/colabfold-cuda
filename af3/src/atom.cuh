@@ -2203,13 +2203,19 @@ __global__ void halveRowsK(const float* __restrict__ x, half* __restrict__ y, si
 // #515 (claude 12-20): ENC_ACT16_ARM - the diffusion step's aggregation also writes the token transformer's bf16 copy of act
 // (dt.act16, the same RN rounding as f32ToBf16K), so the transformer skips its f32ToBf16K launch. ENC_ACT16 = where it wrote.
 inline LF_TLS bool ENC_ACT16_ARM = false;
+inline LF_TLS bool ENC_ACT16_F16_ARM = false;
+inline LF_TLS bool ENC_ACT16_IS_F16 = false;
 inline LF_TLS __nv_bfloat16* ENC_ACT16 = nullptr;
 inline LF_TLS size_t ENC_ACT16_N = 0;
 // #516 (claude 12-20, ChatGPT's idea): ENC_AGG_LN - set by the diffusion step when the token transformer's block-0 adaptive LN
 // (gatedAddAdaLnVecK, y = null) can run inside the aggregation; returns true when it launched the fused form instead
+// #545a1 (fable 12-21): ENC_AGG_PROJ - set by the diffusion step: projectAtomFeaturesForAggr as PDL wgmma tiles; returns true
+// when it launched them in place of the cuBLAS GEMM
+inline LF_TLS bool (*ENC_AGG_PROJ)(const half* x, half* out, size_t rows, int K, int N, const std::string& w) = nullptr;
 inline LF_TLS bool (*ENC_AGG_LN)(dim3 grid, dim3 block, const half* projected, const int* idx, const float* gmask,
                                  const float* atomMask, float* out, int tokens, int dense, int Cp, size_t q1,
                                  const float* snProj, __nv_bfloat16* out16) = nullptr;
+template <bool ACT_F16 = false>
 __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int* __restrict__ idx,
                   const float* __restrict__ gmask, const float* __restrict__ atomMask,
                   float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj,
@@ -2260,11 +2266,20 @@ __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int
   float4* dst = reinterpret_cast<float4*>(out) + (size_t)token * (cp8 << 1) + (c8 << 1);
   dst[0] = r0; dst[1] = r1;
   if (out16) {
-    const __nv_bfloat162 b0 = __floats2bfloat162_rn(r0.x, r0.y), b1 = __floats2bfloat162_rn(r0.z, r0.w);
-    const __nv_bfloat162 b2 = __floats2bfloat162_rn(r1.x, r1.y), b3 = __floats2bfloat162_rn(r1.z, r1.w);
     uint4 u;
-    u.x = *reinterpret_cast<const uint32_t*>(&b0); u.y = *reinterpret_cast<const uint32_t*>(&b1);
-    u.z = *reinterpret_cast<const uint32_t*>(&b2); u.w = *reinterpret_cast<const uint32_t*>(&b3);
+    if constexpr (ACT_F16) {
+      const __half2 h0 = __floats2half2_rn(r0.x * 0.015625f, r0.y * 0.015625f);
+      const __half2 h1 = __floats2half2_rn(r0.z * 0.015625f, r0.w * 0.015625f);
+      const __half2 h2 = __floats2half2_rn(r1.x * 0.015625f, r1.y * 0.015625f);
+      const __half2 h3 = __floats2half2_rn(r1.z * 0.015625f, r1.w * 0.015625f);
+      u.x = *reinterpret_cast<const uint32_t*>(&h0); u.y = *reinterpret_cast<const uint32_t*>(&h1);
+      u.z = *reinterpret_cast<const uint32_t*>(&h2); u.w = *reinterpret_cast<const uint32_t*>(&h3);
+    } else {
+      const __nv_bfloat162 b0 = __floats2bfloat162_rn(r0.x, r0.y), b1 = __floats2bfloat162_rn(r0.z, r0.w);
+      const __nv_bfloat162 b2 = __floats2bfloat162_rn(r1.x, r1.y), b3 = __floats2bfloat162_rn(r1.z, r1.w);
+      u.x = *reinterpret_cast<const uint32_t*>(&b0); u.y = *reinterpret_cast<const uint32_t*>(&b1);
+      u.z = *reinterpret_cast<const uint32_t*>(&b2); u.w = *reinterpret_cast<const uint32_t*>(&b3);
+    }
     reinterpret_cast<uint4*>(out16)[(size_t)token * cp8 + c8] = u;
   }
 }
@@ -2831,7 +2846,8 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   if (useAggr16) {
     half* projected = scratch<half>("enc.aggr16", qRows * o.perToken);
     if (!didAct16) halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, act16, qRows * C / 4);
-    linear<half, half>(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
+    if (!(ENC_AGG_PROJ && ENC_AGG_PROJ(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr")))
+      linear<half, half>(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
     const size_t rows = (size_t)sh.tokens * NS;
     o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
     static const bool stepFuse = !(getenv("AF3_STEP_FUSE") && !atoi(getenv("AF3_STEP_FUSE")));
@@ -2839,14 +2855,16 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     if (stepFuse && (o.perToken & 7) == 0 && sh.dense <= 32 && (o.perToken >> 3) >= 32 && (o.perToken >> 3) <= 1024) {
       const dim3 gridAg((unsigned)sh.tokens, (unsigned)NS);
       __nv_bfloat16* out16 = nullptr;
-      if (ENC_ACT16_ARM) { out16 = scratch<__nv_bfloat16>("dt.act16", rows * o.perToken); ENC_ACT16 = out16; ENC_ACT16_N = rows * o.perToken; }
+      if (ENC_ACT16_ARM) { out16 = scratch<__nv_bfloat16>("dt.act16", rows * o.perToken); ENC_ACT16 = out16; ENC_ACT16_N = rows * o.perToken; ENC_ACT16_IS_F16 = ENC_ACT16_F16_ARM; }
       if (diffBndOn && ENC_AGG_LN && ENC_AGG_LN(gridAg, dim3((unsigned)(o.perToken >> 3)), projected, q2t.idx, q2t.mask,
             Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16)) {
       } else if (diffBndOn) {
-        pdlLaunch(aggregateGatherHK8, gridAg, dim3((unsigned)(o.perToken >> 3)), 0, projected, q2t.idx, q2t.mask,
+        auto ka = (out16 && ENC_ACT16_F16_ARM) ? aggregateGatherHK8<true> : aggregateGatherHK8<false>;
+        pdlLaunch(ka, gridAg, dim3((unsigned)(o.perToken >> 3)), 0, projected, q2t.idx, q2t.mask,
           Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
       } else {
-        aggregateGatherHK8<<<gridAg, (unsigned)(o.perToken >> 3), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
+        auto ka = (out16 && ENC_ACT16_F16_ARM) ? aggregateGatherHK8<true> : aggregateGatherHK8<false>;
+        ka<<<gridAg, (unsigned)(o.perToken >> 3), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
           Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
       }
     } else {
