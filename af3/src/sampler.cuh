@@ -1034,6 +1034,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       stepTab[step - 1] = { (float)injected, (float)coef };
     }
     // Step 1 eagerly (allocates every denoiser buffer).
+    DT_LN_PLAN = DtLnPlan{}; DT_LN_USED = DtLnPlan{}; DT_LN_BY_AGG = false; DT_LN_CAPTURE = false;   // (#516: no plan crosses folds)
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
     const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
     if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
@@ -1103,6 +1104,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const size_t q1 = (size_t)atomShape().subsets * atomShape().queries;
       DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
       CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+      DT_LN_CAPTURE = true;
       for (int bodyStep = 0; bodyStep < bodySteps; ++bodyStep) {
       static const bool bridgeOn = !(getenv("AF3_CENTROID_BRIDGE") && !atoi(getenv("AF3_CENTROID_BRIDGE")));
       const float4* bridgePartial = (bridgeOn && fuseStep && diffBndOn) ? dPartial : nullptr;
@@ -1150,6 +1152,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             dX, dNoisy, dOut, dMask, dC, dStepTab, dLoopState, dLoopState + 1, stopAt, atoms, 0.f, condH);
       }
       }
+      DT_LN_CAPTURE = false;
       CK(cudaStreamEndCapture(STREAM, &bodyGraph));
       cudaGraphExec_t exec = nullptr;
       CK(cudaGraphInstantiate(&exec, outer, 0));

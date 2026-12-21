@@ -326,7 +326,7 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
     fl90::GATE_OUT.k8 = k8on;
     fl90::GATE_OUT.in = true; fl90::GATE_OUT.Wq = Wq; fl90::GATE_OUT.gamma = lnScale; fl90::GATE_OUT.beta = lnOffset; fl90::GATE_OUT.qb = qb;
     const bool willQ8 = k8on && fl90::GATE_OUT.qs > 0.f;
-    p.vs = fl90::pvHaccVScale(n, 4, 32, k8on, willQ8);
+    p.vs = fl90::pvHaccVScale(n, 4, 32, k8on, willQ8, wRows == (size_t)n * (size_t)n && q0 == 0);
     fl90::GATE_OUT.vScale = p.vs;
     using L = Lay<2, 3>;
     p.tiles = (int)((rows + L::BM - 1) / L::BM);

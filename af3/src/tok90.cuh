@@ -7068,6 +7068,13 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  // #519 (ChatGPT, after ASTRA): the bias is made before the steps (p.biasPre): its first tile - the producer's first
+  // request in both forms, slot 0 / bFull[0], (key tile 0, qt0, h) - is asked for before the PDL wait
+  const bool bPre0 = p.biasPre;
+  if (bPre0 && tid == 640) {
+    barExpect(bFull, BIAS_B);
+    tma3(su(smem), &p.mb, bFull, 0, qt0 * BQ, h);
+  }
   PDL_WAIT(); PDL_TRIGGER();
 
   if (wg == 5) {
@@ -7107,8 +7114,10 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
               const uint32_t bph = (bu >> 2) & 1u;
               if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
               const int qt = (tq == 0) ? qt0 : ((tq == 1) ? qt1 : qt2);
-              barExpect(bFull + bs, BIAS_B);
-              tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt * BQ, h);
+              if (!(bPre0 && bu == 0)) {
+                barExpect(bFull + bs, BIAS_B);
+                tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt * BQ, h);
+              }
               ++bu;
             }
           }
@@ -7193,8 +7202,10 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
             for (int tq = 0; tq < 3; ++tq) {
               if (t > 0) barWait(bEmpty + tq, bph ^ 1u);
               const int qt = (tq == 0) ? qt0 : ((tq == 1) ? qt1 : qt2);
-              barExpect(bFull + tq, BIAS_B);
-              tma3(su(smem) + (uint32_t)tq * BIAS_B, &p.mb, bFull + tq, t * BK, qt * BQ, h);
+              if (!(bPre0 && t == 0 && tq == 0)) {
+                barExpect(bFull + tq, BIAS_B);
+                tma3(su(smem) + (uint32_t)tq * BIAS_B, &p.mb, bFull + tq, t * BK, qt * BQ, h);
+              }
             }
           } else {
             for (int tq = 0; tq < 2; ++tq) {
@@ -7213,8 +7224,10 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
             const uint32_t bph = (bu >> 2) & 1u;
             if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
             const int qt = (tq == 0) ? qt0 : ((tq == 1) ? qt1 : qt2);
-            barExpect(bFull + bs, BIAS_B);
-            tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt * BQ, h);
+            if (!(bPre0 && bu == 0)) {
+              barExpect(bFull + bs, BIAS_B);
+              tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt * BQ, h);
+            }
             ++bu;
           }
         }
@@ -8824,6 +8837,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                      { 128ull, (uint64_t)nT64 * (uint64_t)VT_RAW },
                      { 128u, 24u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
     pv.vtScale = TOK90_VT8_SCALE;
+    {   // (#519: only tok90_5s3q_pv8tK reads it among the VT8 kernels this branch launches)
+      static const bool biasPre5 = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE"))) &&
+                                   !(getenv("AF3_TOK_BPRE5") && !atoi(getenv("AF3_TOK_BPRE5")));
+      pv.biasPre = biasPre5 && TOK90_BIASPRE;
+    }
     TOK90_VT8_RAN = true;
     const bool useQk8 = (TOK90_QK8 != nullptr);
     if (useQk8) {

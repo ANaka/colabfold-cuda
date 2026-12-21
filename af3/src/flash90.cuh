@@ -191,11 +191,41 @@ inline int s16StreamLo() {
 }
 // (below the 600 window the resident / mixed 8-bit forms step aside for the stream forms, as they do at 400)
 inline bool s8LoWin(int n) { return s8NewRange(n) && n <= 576; }
-inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
+// (#517, gemini) Half-precision PV accumulators (mmaOLH + #195 V/256 + #230 integer-peak fast rescale) in flash90K
+// for L=400 16-bit oddQueries (CL2 BT=14, 385..400, LAST<=16). Strictly level 2 (allowApprox2());
+// AF3_FL90_HACC=0 restores the legacy FP32-PV specialization byte-identically.
+inline bool fl90HaccEnv() {
+  static const bool on = !(getenv("AF3_FL90_HACC") && !atoi(getenv("AF3_FL90_HACC")));
+  return on;
+}
+inline bool fl90Hacc16Cl2Ok(int sms);
+inline bool fl90Hacc16(int n, int sms) {
+  if (!fl90HaccEnv() || !lfmath::allowApprox2() || PV_HACC_OFF || PV_HACC_HOLD || CONF_LAST_BLOCK) return false;
+  if (!useShort192s() || !use195Approx() || pvHaccVScaleK() != 4) return false;
+  if (sms < 114 || (sms & 1) != 0) return false;
+  if (n < 385 || n > 400 || n >= s16StreamLo() || ((n - 1) % BK) >= 16) return false;
+  static const bool okEnv = [] {
+    if (getenv("AF3_FL_PER") || getenv("AF3_FL_PV_HACC")) return false;
+    if (getenv("AF3_FL_MIXED") && !atoi(getenv("AF3_FL_MIXED"))) return false;
+    if (getenv("AF3_FL_RB")    && !atoi(getenv("AF3_FL_RB")))    return false;
+    if (getenv("AF3_FL_NST4")  && !atoi(getenv("AF3_FL_NST4")))  return false;
+    if (getenv("AF3_FL_CL2")   && !atoi(getenv("AF3_FL_CL2")))   return false;
+    if (getenv("AF3_FL_PIPE")  && !atoi(getenv("AF3_FL_PIPE")))  return false;
+    if (getenv("AF3_FL_PEAKS") && !atoi(getenv("AF3_FL_PEAKS"))) return false;
+    const int erel = getenv("AF3_FL_EREL") ? atoi(getenv("AF3_FL_EREL")) : 1;
+    return erel >= 1;
+  }();
+  return okEnv && fl90Hacc16Cl2Ok(sms);
+}
+inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8, bool whole = true) {
   PvHaccPlan pl{};
   if (D != 32 || heads != 4 || n > flFastMax(k8) || PV_HACC_OFF || PV_HACC_HOLD) return pl;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (sms < 114) return pl;
+  if (!k8 && whole && fl90Hacc16(n, sms)) {
+    pl.mode = 3; pl.liftK = 4; pl.vScaleK = 8; pl.use195 = true;
+    return pl;
+  }
   static const bool s600_4x2 = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
   static const char* pvHaccEnv = getenv("AF3_FL_PV_HACC");
   static const int fl4x3Env = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
@@ -275,8 +305,8 @@ inline int rowItems(int n, int rows, int heads, bool k8, bool q8) {
   const int qtp = pl.use4x3 ? ((qt1 + 2) / 3) : ((qt1 + 1) / 2);
   return ((rows + 3) / 4) * heads * qtp;
 }
-inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
-  return pvHaccPlan(n, heads, D, k8, q8).vScale();
+inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8, bool whole = true) {
+  return pvHaccPlan(n, heads, D, k8, q8, whole).vScale();
 }
 inline void checkPvHaccScale(float outSc, int n, bool use195 = false) {
   const int vsk = pvHaccVScaleK();
@@ -1084,9 +1114,10 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PIPE = false, bool PEAKS = false, int EXP_FMA = 0, bool EARLY_REL = false>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PIPE = false, bool PEAKS = false, int EXP_FMA = 0, bool EARLY_REL = false, bool HACC_PV_T = false>
 __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_GATE && !RB && !KEEP_KV) || (PIPE && LONG_BIAS) || (PIPE && RB && QQ && NO_GATE && !K8) || (PIPE && D == 16)) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
+  static_assert(!HACC_PV_T || (D == 32 && EXP_FMA == 24 && ((K8 && !GATED) || NO_GATE)), "flash90 HACC_PV_T requires D=32 EF24 noGate");
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   static_assert(!CL2 || MIXED, "flash90 CL2 requires MIXED");
   static_assert(!PIPE || (MIXED && NST == 4 && SHORT_K && TAIL_K == 16 && R == 4 && D == 32)
@@ -1115,7 +1146,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   uint64_t* qEmpty = qFull + QSLOTS;
   uint64_t* bBar = qEmpty + QSLOTS;
   uint64_t* bEmpty = bBar + 1;
-  const int tid = threadIdx.x, wg = K8 ? __shfl_sync(~0u, tid >> 7, 0) : (tid >> 7), lane = tid & 31, n = p.n;
+  static_assert(!HACC_PV_T || L::ZERO_Y, "flash90 HACC_PV_T requires ZERO_Y");
+  const int tid = threadIdx.x, wg = (K8 || HACC_PV_T) ? __shfl_sync(~0u, tid >> 7, 0) : (tid >> 7), lane = tid & 31, n = p.n;
   const int QT = ((n + BQ - 1) / BQ + TQ - 1) / TQ, RG = (p.rows + RR - 1) / RR;
   const int tiles = (MIXED && TAIL_K == 16) ? (BT / 2) : ((n + BK - 1) / BK);
   const int Wd = (MIXED ? 4 : p.heads) * D;
@@ -1136,9 +1168,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     if constexpr (CL2) barExpect(bBar, queryTiles * biasPlaneBytes);
   }
-  {   // the ones operand (any layout: every element is 1)
+  {   // the ones operand (any layout: every element is 1, or 1/256 under #195 HACC_PV_T)
     uint32_t* o = reinterpret_cast<uint32_t*>(smem + L::O_ONES);
-    for (int i = tid; i < 512; i += L::THREADS) o[i] = 0x3C003C00u;
+    const uint32_t onesW = HACC_PV_T ? 0x1C001C00u : 0x3C003C00u;
+    for (int i = tid; i < 512; i += L::THREADS) o[i] = onesW;
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   }
   __syncthreads();
@@ -1453,6 +1486,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   const uint32_t startStepS = ((uint32_t)stageBytes >> 4) - ((uint32_t)stageBytes << 12);
   auto runConsumer = [&](auto shortTag) {
   constexpr bool shortQuery = decltype(shortTag)::value;
+  constexpr bool HACC_PV = (!shortQuery && HACC_PV_T);
   constexpr bool MASK_BIAS = RB && (K8 || D == 16 || fixed5 || fixed || LONG_BIAS || (QQ && NO_GATE && !K8));
   auto maskBias = [&] {
     if constexpr (MASK_BIAS) {
@@ -1589,10 +1623,30 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
     }
     if (lane == 0) barArrive(qEmpty + qsl);
     float o[D / 2 < 16 ? 16 : D / 2], l[4];
+    uint32_t oh[HACC_PV ? 8 : 1], lh[HACC_PV ? 2 : 1];
+    if constexpr (HACC_PV) {
 #pragma unroll
-    for (int i = 0; i < (D / 2 < 16 ? 16 : D / 2); ++i) o[i] = 0.f;
+      for (int i = 0; i < 8; ++i) oh[i] = 0u;
+      lh[0] = 0u; lh[1] = 0u;
+    } else {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) l[i] = 0.f;
+      for (int i = 0; i < (D / 2 < 16 ? 16 : D / 2); ++i) o[i] = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) l[i] = 0.f;
+    }
+    auto fenceAcc = [&]() {
+      if constexpr (HACC_PV) { fenceH8(oh); fenceH2(lh); }
+      else { fenceF(o); fenceF(l); }
+    };
+    auto scaleAccH = [&](__half2 c0h, __half2 c1h) {
+#pragma unroll
+      for (int et = 0; et < 4; ++et) {
+        oh[2 * et]     = asU32(__hmul2(asH2(oh[2 * et]), c0h));
+        oh[2 * et + 1] = asU32(__hmul2(asH2(oh[2 * et + 1]), c1h));
+      }
+      lh[0] = asU32(__hmul2(asH2(lh[0]), c0h));
+      lh[1] = asU32(__hmul2(asH2(lh[1]), c1h));
+    };
     __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
     __half2 peaks = __float2half2_rn(-INFINITY), threshold{};
     uint32_t bFold = 0u, ovfBad = 0u;
@@ -1713,12 +1767,21 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
           const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
           if constexpr (FIRST_MODE != 1) {
             if (FIRST_MODE == 0 || t > 0) {
-              const float2 of = __half22float2(__hmax2(cOld, kLow));
-              const float2 cf = __half22float2(__hmax2(cNew, kLow));
-              const float c0 = exp2f(of.x - cf.x), c1 = exp2f(of.y - cf.y);
+              if constexpr (HACC_PV) {
+                uint32_t sc;
+                asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+                    : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+                asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+                const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+                scaleAccH(__low2half2(sch), __high2half2(sch));
+              } else {
+                const float2 of = __half22float2(__hmax2(cOld, kLow));
+                const float2 cf = __half22float2(__hmax2(cNew, kLow));
+                const float c0 = exp2f(of.x - cf.x), c1 = exp2f(of.y - cf.y);
 #pragma unroll
-              for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
-              l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+                for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
+                l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+              }
             }
           }
           threshold = __hadd2(cNew, kOff);
@@ -1807,7 +1870,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
             mmaOL16(l, o, S + 4 * kk, vd);
           } else {
             const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
-            mmaOL(l, o, S + 4 * kk, vd);
+            if constexpr (HACC_PV) mmaOLH(lh, oh, S + 4 * kk, vd);
+            else mmaOL(l, o, S + 4 * kk, vd);
           }
         } else {
           const uint64_t vd = (3ull << 62) | (16ull << 32) | (start + (uint32_t)kk * (32u - (32u << 16)));
@@ -1836,7 +1900,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
       }
       if constexpr (EXP_FMA == 24 || EXP_FMA == 25) {
         const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
-        fenceF(o); fenceF(l);
+        fenceAcc();
         auto doExp = [&](auto kkTag) {
           constexpr int kk = decltype(kkTag)::value;
           S[4 * kk + 0] = (EXP_FMA == 25) ? ex2h2Fold279(S[4 * kk + 0], b0) : ex2h2Fold192s(S[4 * kk + 0], b0);
@@ -1887,7 +1951,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
       }
       wgCommit();
       wgWait0();
-      fenceR(S); fenceF(o); fenceF(l);
+      fenceR(S); fenceAcc();
       if (lane == 0) barArrive(empty + s);
     };
     if constexpr (PIPE && !shortQuery) {
@@ -2032,12 +2096,21 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
             const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
             if constexpr (FIRST_MODE != 1) {
               if (FIRST_MODE == 0 || t > 0) {
-                const float2 of = __half22float2(__hmax2(cOld, kLow));
-                const float2 cf = __half22float2(__hmax2(cNew, kLow));
-                const float c0 = exp2f(of.x - cf.x), c1 = exp2f(of.y - cf.y);
+                if constexpr (HACC_PV) {
+                  uint32_t sc;
+                  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+                      : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+                  asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+                  const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+                  scaleAccH(__low2half2(sch), __high2half2(sch));
+                } else {
+                  const float2 of = __half22float2(__hmax2(cOld, kLow));
+                  const float2 cf = __half22float2(__hmax2(cNew, kLow));
+                  const float c0 = exp2f(of.x - cf.x), c1 = exp2f(of.y - cf.y);
 #pragma unroll
-                for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
-                l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+                  for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
+                  l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+                }
               }
             }
             threshold = __hadd2(cNew, kOff);
@@ -2119,7 +2192,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
             ? (startBaseFixed + (uint32_t)s * ((2u * KV_ROW >> 4) - (2u * KV_ROW << 12)))
             : HOIST_START ? (startBaseS + (uint32_t)s * startStepS)
                           : ((vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12));
-        fenceF(o); fenceF(l);
+        fenceAcc();
         if constexpr (EXP_FMA == 24 || EXP_FMA == 25) {
           const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
           auto doExpP = [&](auto kkTag) {
@@ -2136,7 +2209,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
               mmaOL16(l, o, S + 4 * kk, vd);
             } else {
               const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
-              mmaOL(l, o, S + 4 * kk, vd);
+              if constexpr (HACC_PV) mmaOLH(lh, oh, S + 4 * kk, vd);
+              else mmaOL(l, o, S + 4 * kk, vd);
             }
           };
           doExpP(std::integral_constant<int, 0>{});
@@ -2166,7 +2240,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
             mmaOL16(l, o, S + 4 * kk, vd);
           } else {
             const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
-            mmaOL(l, o, S + 4 * kk, vd);
+            if constexpr (HACC_PV) mmaOLH(lh, oh, S + 4 * kk, vd);
+            else mmaOL(l, o, S + 4 * kk, vd);
           }
         };
         doKkPipe(std::integral_constant<int, 0>{});
@@ -2191,7 +2266,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
           loadQK(t + 1, u + 1, nxtS, nxtPh, next, nextWidth, nextLastTag);
           if constexpr (EARLY_REL) {
             asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-            fenceR(S); fenceF(o); fenceF(l);
+            fenceR(S); fenceAcc();
             if (lane == 0) barArrive(relBar);
             wgWait0();
             fenceR(next);
@@ -2207,7 +2282,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
           fenceR(S);
         }
         if constexpr (!EARLY_REL || N2 == 0) {
-          fenceF(o); fenceF(l);
+          fenceAcc();
           if (lane == 0) barArrive(relBar);
         }
       };
@@ -2312,8 +2387,42 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
         atomicExch(&LF_FL_PVOVF, 1u);
     }
     // o / l under the gate, stored as whole 16-byte pieces (direct 4-shuffle register-to-global for 2B OT, D=32/64)
-    const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[0];
-    const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[2];
+    if constexpr (HACC_PV) {
+      const float inv0 = p.outSc / __low2float(asH2(lh[0]));
+      const float inv1 = p.outSc / __low2float(asH2(lh[1]));
+      uint32_t hBad = 0u;
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const float inv = side ? inv1 : inv0;
+        const int i = q0 + warp * 16 + side * 8 + g;
+        uint32_t r[4];
+        uint32_t m = expCarry2(lh[side]);
+#pragma unroll
+        for (int e4 = 0; e4 < 4; ++e4) {
+          const uint32_t hw = oh[2 * e4 + side];
+          m |= expCarry2(hw);
+          const float2 fv = __half22float2(asH2(hw));
+          const half2 h2 = __floats2half2_rn(fv.x * inv - p.vsub, fv.y * inv - p.vsub);
+          r[e4] = *reinterpret_cast<const uint32_t*>(&h2);
+        }
+        if (live && i < n && ((m & 0x80008000u) || !isfinite(inv))) hBad = 1u;
+        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
+        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
+        const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
+        const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
+        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
+        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
+        if (live && i < n) {
+          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+          *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
+                                    + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
+        }
+      }
+      if (hBad) atomicExch(&LF_FL_PVOVF, 1u);
+      continue;
+    }
+    const float inv0 = (HACC_PV_T ? 256.f : (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f)) / l[0];
+    const float inv1 = (HACC_PV_T ? 256.f : (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f)) / l[2];
     if constexpr (L::ZERO_Y) {
       auto cv = [](float x, float y) -> uint32_t {
         if constexpr (std::is_same_v<OT, half>) {
@@ -2356,7 +2465,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
             const int et = blk * 4 + e4;
             const int pos = 4 * et + 2 * side;
             if constexpr ((K8 && !GATED) || NO_GATE) {
-              r[e4] = cv(o[pos] * inv, o[pos + 1] * inv);
+              if constexpr (HACC_PV_T) r[e4] = cv(o[pos] * inv - p.vsub, o[pos + 1] * inv - p.vsub);
+              else                     r[e4] = cv(o[pos] * inv, o[pos + 1] * inv);
             } else if constexpr (GATED && K8 && Q8) {
               auto e4toF2 = [](uint32_t u16) -> float2 {
                 uint32_t h2;
@@ -2557,11 +2667,12 @@ inline void mixedQueriesN(const Params& p, int sms) {
     if constexpr (NST == 4) {
       static const bool cl2Env = !(getenv("AF3_FL_CL2") && !atoi(getenv("AF3_FL_CL2")));
       if (cl2Env && (blocks & 1u) == 0u) {
-        auto launchCl2 = [&](auto peaksTag, auto expTag, auto erelTag) -> bool {
+        auto launchCl2 = [&](auto peaksTag, auto expTag, auto erelTag, auto haccTag) -> bool {
           constexpr bool usePeaks = decltype(peaksTag)::value;
           constexpr int expFma = decltype(expTag)::value;
           constexpr bool useErel = decltype(erelTag)::value;
-          auto kCl2 = flash90K<4, NST, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, true, usePipe, usePeaks, expFma, useErel>;
+          constexpr bool useHacc = decltype(haccTag)::value;
+          auto kCl2 = flash90K<4, NST, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, true, usePipe, usePeaks, expFma, useErel, useHacc>;
           static LF_TLS int cl2Ok = -1;
           if (cl2Ok < 0) {
             int dev = 0, clSup = 0; CK(cudaGetDevice(&dev));
@@ -2600,25 +2711,32 @@ inline void mixedQueriesN(const Params& p, int sms) {
           if constexpr (E8 || TILES <= 7) {
             if (useShort192s()) {
               PV_HACC_USED = true;
-              if (useErel) return launchCl2(peaksTag, std::integral_constant<int, 24>{}, std::true_type{});
-              return launchCl2(peaksTag, std::integral_constant<int, 24>{}, std::false_type{});
+              if constexpr (!E8 && TILES == 7 && LAST == 16 && usePipe) {
+                if (p.use195 && useErel) return launchCl2(peaksTag, std::integral_constant<int, 24>{}, std::true_type{}, std::true_type{});
+              }
+              if (useErel) return launchCl2(peaksTag, std::integral_constant<int, 24>{}, std::true_type{}, std::false_type{});
+              return launchCl2(peaksTag, std::integral_constant<int, 24>{}, std::false_type{}, std::false_type{});
             }
           }
           const int expFma = approxExpAllowed() ? expFmaEnv : 0;
           if (expFma >= 2) {
-            if (useErel) return launchCl2(peaksTag, std::integral_constant<int, 2>{}, std::true_type{});
-            return launchCl2(peaksTag, std::integral_constant<int, 2>{}, std::false_type{});
+            if (useErel) return launchCl2(peaksTag, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{});
+            return launchCl2(peaksTag, std::integral_constant<int, 2>{}, std::false_type{}, std::false_type{});
           }
-          if (expFma == 1) return launchCl2(peaksTag, std::integral_constant<int, 1>{}, std::false_type{});
-          if (useErel) return launchCl2(peaksTag, std::integral_constant<int, 0>{}, std::true_type{});
-          return launchCl2(peaksTag, std::integral_constant<int, 0>{}, std::false_type{});
+          if (expFma == 1) return launchCl2(peaksTag, std::integral_constant<int, 1>{}, std::false_type{}, std::false_type{});
+          if (useErel) return launchCl2(peaksTag, std::integral_constant<int, 0>{}, std::true_type{}, std::false_type{});
+          return launchCl2(peaksTag, std::integral_constant<int, 0>{}, std::false_type{}, std::false_type{});
         };
         if constexpr (LAST == 16 && usePipe) {
-          if (peaksEnv ? dispatchExp(std::true_type{}) : launchCl2(std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{})) return;
+          if (peaksEnv ? dispatchExp(std::true_type{}) : launchCl2(std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{}, std::false_type{})) return;
         } else {
-          if (launchCl2(std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{})) return;
+          if (launchCl2(std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{}, std::false_type{})) return;
         }
       }
+    }
+    if (p.use195) {
+      fprintf(stderr, "flash90: HACC_PV_T CL2 launch unavailable for scaled V (n=%d)\n", p.n);
+      lfExit(1);
     }
     trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
@@ -2628,6 +2746,27 @@ inline void mixedQueriesN(const Params& p, int sms) {
     if (pipeEnv) { launchMode(std::true_type{}); return; }
   }
   launchMode(std::false_type{});
+}
+inline bool fl90Hacc16Cl2Ok(int sms) {
+  static LF_TLS int ok = -1;
+  if (ok >= 0) return ok == 1;
+  ok = 0;
+  int dev = 0, clSup = 0; CK(cudaGetDevice(&dev));
+  CK(cudaDeviceGetAttribute(&clSup, cudaDevAttrClusterLaunch, dev));
+  if (!clSup || (sms & 1) != 0) return false;
+  using Layout = RBLay<4, 4, 32, false, false, false, true, false, 14, 0, true, false, false, true, 2, true, 16>;
+  auto kCl2 = flash90K<4, 4, half, 1, 32, false, false, false, true, false, false, true, 14, false, 0, 16, true, false, false, true, true, true, true, 24, true, true>;
+  CK(cudaFuncSetAttribute(kCl2, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+  cudaLaunchConfig_t ocfg{};
+  ocfg.gridDim = dim3((unsigned)sms); ocfg.blockDim = dim3(Layout::THREADS);
+  ocfg.dynamicSmemBytes = Layout::BYTES; ocfg.stream = STREAM;
+  cudaLaunchAttribute oa[1]{};
+  oa[0].id = cudaLaunchAttributeClusterDimension;
+  oa[0].val.clusterDim.x = 2; oa[0].val.clusterDim.y = 1; oa[0].val.clusterDim.z = 1;
+  ocfg.attrs = oa; ocfg.numAttrs = 1;
+  int active = 0;
+  if (cudaOccupancyMaxActiveClusters(&active, kCl2, &ocfg) == cudaSuccess && active >= sms / 2) ok = 1;
+  return ok == 1;
 }
 template <bool E8, int TILES, int LAST = 16>
 inline void mixedQueries(const Params& p, int sms) {
@@ -3674,6 +3813,71 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         }
         wgCommit();
       };
+      // (#513, chatgpt's step / fable's build: a triple's second cell fused with the middle row's Q K^T, full steps only. Once
+      // the second row's logits are usable, PV0 is the only group in flight; it is retired after the peak check (not after PV1's
+      // commit), the middle row's bias is asked for (LDSM into C, the registers PV0 read) before the 16 exponential words, and
+      // the four PV1 products go out with the two Q K^T products of the middle row in ONE commit. The same products on the same
+      // operands, each accumulator's order unchanged: the same bytes. One fewer commit and fence a step; one wait 1 becomes a wait 0.)
+      auto softmaxPVT1F = [&](int t, int r, int s, uint32_t (&S)[16], uint32_t (&C)[16], PVAcc<true>& accPrev, PVAcc<true>& acc,
+                              __half2& threshold, uint32_t& bFold, uint32_t& ovfPack, uint32_t qbLo, int rB,
+                              auto firstTag) __attribute__((always_inline)) {
+        constexpr bool IS_FIRST = decltype(firstTag)::value;
+        constexpr int N = 64, cellIdx = 1;
+        const uint32_t sBaseR = startBaseS + (uint32_t)r * startStepR;
+        __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
+#pragma unroll
+        for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+        if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
+          __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+          both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+          both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+          const float thOff = p.use195 ? 8.5f : 4.5f;
+          const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
+          __half2 cOld = kLow;
+          if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
+          const float2 nf = __half22float2(both);
+          if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfPack |= (1u << (2 * cellIdx));
+          if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfPack |= (2u << (2 * cellIdx));
+          const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+          if constexpr (!IS_FIRST) {
+            uint32_t sc;
+            asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+                : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+            asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+            const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+            acc.scaleH(__low2half2(sch), __high2half2(sch));
+          }
+          threshold = __hadd2(cNew, kOff);
+          bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
+        }
+        wgWait0(); fenceR(C); accPrev.fence();                 // (PV0 retired: C and the first row's accumulator are free)
+        loadBiasT(1, t, s, C, W64, std::false_type{});
+        const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
+        const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
+        constexpr uint32_t VD_DN = (64u << 16) - 64u;
+        const uint32_t vMin = (sBaseR + (uint32_t)s * startStepS - (uint32_t)(N / 16 - 1) * VD_DN) & 0x3fffffffu;
+        const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
+        acc.fence();
+#pragma unroll
+        for (int kk = 0; kk < N / 16; ++kk) {
+          S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
+          S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
+          S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
+          S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+          asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+        }
+        fenceR(C); wgFence();
+#pragma unroll
+        for (int kk = 0; kk < N / 16; ++kk) {
+          const uint64_t vd = vdMin + (uint64_t)((uint32_t)(N / 16 - 1 - kk) * VD_DN);
+          acc.mma(S + 4 * kk, vd);
+        }
+        const uint32_t kdLo = kd0Lo + (uint32_t)s * (STG >> 4) + (uint32_t)rB * (KV_ROW >> 4);
+        const uint64_t kd0 = KD_HI | (uint64_t)kdLo, kd1 = KD_HI | (uint64_t)(kdLo + 2u);
+        const uint64_t qa0 = KD_HI | (uint64_t)qbLo, qa1 = KD_HI | (uint64_t)(qbLo + 2u);
+        mmaS_SS(C, qa0, kd0); mmaS_SS(C, qa1, kd1);
+        wgCommit();
+      };
       auto unpackOvf = [&](uint32_t ovfPack, int c) __attribute__((always_inline)) -> uint32_t {
         uint32_t m = 0u;
         if (ovfPack & (1u << (2 * c))) m |= 0x00008000u;
@@ -3756,11 +3960,15 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           softmaxPVT(0, rA0, curS, carry, a0, thresh0, bFold0, ovfPack, firstTag, curW);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(biasA);
-          softmaxPVT(1, rA0 + 1, curS, biasA, a1, thresh1, bFold1, ovfPack, firstTag, curW);
-          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-          fenceR(carry); a0.fence();
-          loadBiasT(1, t, curS, carry, curW, curLast);
-          issueQKT(qdBLo, wgU, curS, carry, curW);
+          if constexpr (N == 64 && !decltype(curLast)::value) {
+            softmaxPVT1F(t, rA0 + 1, curS, biasA, carry, a0, a1, thresh1, bFold1, ovfPack, qdBLo, wgU, firstTag);
+          } else {
+            softmaxPVT(1, rA0 + 1, curS, biasA, a1, thresh1, bFold1, ovfPack, firstTag, curW);
+            asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+            fenceR(carry); a0.fence();
+            loadBiasT(1, t, curS, carry, curW, curLast);
+            issueQKT(qdBLo, wgU, curS, carry, curW);
+          }
           wgWait0(); fenceR(biasA); a1.fence(); fenceR(carry);
           if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty); }
           softmaxPVT(2, wgU, curS, carry, a2, thresh2, bFold2, ovfPack, firstTag, curW);
@@ -7830,6 +8038,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             if (qt1 == 9)
               p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                                  { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+          }
+          if (fl90Hacc16(n, sms) && r == (size_t)n) {
+            const PvHaccPlan plM = pvHaccPlan(n, heads, D, false, false);
+            if (fabsf(vScale - plM.vScale()) > 1e-12f) {
+              fprintf(stderr, "flash90: V-scale mismatch 16b oddQueries (producer=%g expected=%g n=%d)\n", vScale, plM.vScale(), n);
+              lfExit(1);
+            }
+            p.use195 = true; p.outSc = plM.outScale(); p.vsub = vShift;
+            vsg.ok = true; vshg.ok = true;
           }
           oddQueries<false>(p, qt1, sms);
           continue;

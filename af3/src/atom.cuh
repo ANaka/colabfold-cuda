@@ -1880,9 +1880,20 @@ __global__ void halveRowsK(const float* __restrict__ x, half* __restrict__ y, si
 }
 // Warp-0 active-atom SMEM pack + 96-thread uint4 (8-half) gather: skips ~16/24 empty padding atoms per token.
 // Preloads step-invariant active atom index table and snProj before PDL_WAIT().
+// #515 (claude 12-20): ENC_ACT16_ARM - the diffusion step's aggregation also writes the token transformer's bf16 copy of act
+// (dt.act16, the same RN rounding as f32ToBf16K), so the transformer skips its f32ToBf16K launch. ENC_ACT16 = where it wrote.
+inline LF_TLS bool ENC_ACT16_ARM = false;
+inline LF_TLS __nv_bfloat16* ENC_ACT16 = nullptr;
+inline LF_TLS size_t ENC_ACT16_N = 0;
+// #516 (claude 12-20, ChatGPT's idea): ENC_AGG_LN - set by the diffusion step when the token transformer's block-0 adaptive LN
+// (gatedAddAdaLnVecK, y = null) can run inside the aggregation; returns true when it launched the fused form instead
+inline LF_TLS bool (*ENC_AGG_LN)(dim3 grid, dim3 block, const half* projected, const int* idx, const float* gmask,
+                                 const float* atomMask, float* out, int tokens, int dense, int Cp, size_t q1,
+                                 const float* snProj, __nv_bfloat16* out16) = nullptr;
 __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int* __restrict__ idx,
                   const float* __restrict__ gmask, const float* __restrict__ atomMask,
-                  float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj) {
+                  float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj,
+                  __nv_bfloat16* __restrict__ out16) {
   __shared__ int sIdx[32];
   __shared__ int sN;
   __shared__ float sCnt;
@@ -1928,6 +1939,14 @@ __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int
   }
   float4* dst = reinterpret_cast<float4*>(out) + (size_t)token * (cp8 << 1) + (c8 << 1);
   dst[0] = r0; dst[1] = r1;
+  if (out16) {
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(r0.x, r0.y), b1 = __floats2bfloat162_rn(r0.z, r0.w);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(r1.x, r1.y), b3 = __floats2bfloat162_rn(r1.z, r1.w);
+    uint4 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&b0); u.y = *reinterpret_cast<const uint32_t*>(&b1);
+    u.z = *reinterpret_cast<const uint32_t*>(&b2); u.w = *reinterpret_cast<const uint32_t*>(&b3);
+    reinterpret_cast<uint4*>(out16)[(size_t)token * cp8 + c8] = u;
+  }
 }
 __global__ void aggregateGatherHK(const half* __restrict__ projected, const int* __restrict__ idx,
                  const float* __restrict__ gmask, const float* __restrict__ atomMask,
@@ -2477,12 +2496,16 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
     if (stepFuse && (o.perToken & 7) == 0 && sh.dense <= 32 && (o.perToken >> 3) >= 32 && (o.perToken >> 3) <= 1024) {
       const dim3 gridAg((unsigned)sh.tokens, (unsigned)NS);
-      if (diffBndOn) {
+      __nv_bfloat16* out16 = nullptr;
+      if (ENC_ACT16_ARM) { out16 = scratch<__nv_bfloat16>("dt.act16", rows * o.perToken); ENC_ACT16 = out16; ENC_ACT16_N = rows * o.perToken; }
+      if (diffBndOn && ENC_AGG_LN && ENC_AGG_LN(gridAg, dim3((unsigned)(o.perToken >> 3)), projected, q2t.idx, q2t.mask,
+            Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16)) {
+      } else if (diffBndOn) {
         pdlLaunch(aggregateGatherHK8, gridAg, dim3((unsigned)(o.perToken >> 3)), 0, projected, q2t.idx, q2t.mask,
-          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
       } else {
         aggregateGatherHK8<<<gridAg, (unsigned)(o.perToken >> 3), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
       }
     } else {
       aggregateGatherHK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,

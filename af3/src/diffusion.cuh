@@ -674,6 +674,7 @@ struct DtLastRes { const half* y; const half* g; int ld; int period; bool pendin
 inline LF_TLS DtLastRes DT_LAST_RES{};
 inline LF_TLS bool DT_DEFER_LAST = false;
 inline LF_TLS __nv_bfloat16* DT_ACT_BF16 = nullptr;
+inline LF_TLS bool DT_ACT16_WANT = false;   // (#515: the last token transformer took the bf16 act copy: arm the aggregation)
 inline bool diffActBf16On() {
   static const bool on = !(getenv("AF3_DIFF_ACT_BF16") && !atoi(getenv("AF3_DIFF_ACT_BF16")));
   return on && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
@@ -1991,6 +1992,129 @@ inline LF_TLS uint8_t* ADALN_X8 = nullptr;    // (set around a call: the W32 f16
 inline LF_TLS bool ADALN_X8_DONE = false;
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
+// #516: aggregateGatherHK8 (atom.cuh) + #515's bf16 copy + the token transformer's block-0 adaptive LN, i.e.
+// gatedAddAdaLnVecK<half, half, false, 6, E8> with y = null on row r = token (period = tokens), the same arithmetic in the
+// same order; the conditioning (precomputed table only) is read after the PDL wait
+template <bool E8>
+__global__ void __launch_bounds__(96, 8) aggregateGatherLnHK8(const half* __restrict__ projected, const int* __restrict__ idx,
+                  const float* __restrict__ gmask, const float* __restrict__ atomMask,
+                  float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj,
+                  __nv_bfloat16* __restrict__ out16, const half* __restrict__ scale, const half* __restrict__ shift, int lds,
+                  void* __restrict__ lnOut, float e8) {
+  constexpr bool RAW = false;
+  __shared__ int sIdx[32];
+  __shared__ int sN;
+  __shared__ float sCnt;
+  __shared__ float2 red3[3];
+  const unsigned tok = blockIdx.x, k = blockIdx.y, token = k * (unsigned)tokens + tok;
+  const unsigned c8 = threadIdx.x, cp8 = (unsigned)(Cp >> 3);
+  const size_t g0 = (size_t)tok * dense;
+  if (c8 < 32u) {
+    const bool inD = (int)c8 < dense;
+    const float m = inD ? __ldg(atomMask + g0 + c8) : 0.f;
+    const bool act = inD && (m != 0.f) && (__ldg(gmask + g0 + c8) != 0.f);
+    const unsigned bm = __ballot_sync(0xffffffffu, act);
+    float cnt = m;
+    for (int o = 16; o; o >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, o);
+    if (act) sIdx[__popc(bm & ((1u << c8) - 1u))] = __ldg(idx + g0 + c8);
+    if (c8 == 0u) { sN = __popc(bm); sCnt = cnt; }
+  }
+  float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), a1 = a0;
+  if (snProj) {
+    const float4* sp = reinterpret_cast<const float4*>(snProj) + (size_t)tok * (cp8 << 1) + (c8 << 1);
+    a0 = __ldg(sp); a1 = __ldg(sp + 1);
+  }
+  __syncthreads();
+  const int nAct = sN;
+  const float count = sCnt;
+  PDL_WAIT();
+  PDL_TRIGGER();
+  float4 sum0 = make_float4(0.f, 0.f, 0.f, 0.f), sum1 = make_float4(0.f, 0.f, 0.f, 0.f);
+  const uint4* proj8 = reinterpret_cast<const uint4*>(projected) + (size_t)k * q1 * cp8 + c8;
+  for (int a = 0; a < nAct; ++a) {
+    const uint4 u = __ldg(proj8 + (size_t)sIdx[a] * cp8);
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u.w));
+    sum0.x += fmaxf(f0.x, 0.f); sum0.y += fmaxf(f0.y, 0.f); sum0.z += fmaxf(f1.x, 0.f); sum0.w += fmaxf(f1.y, 0.f);
+    sum1.x += fmaxf(f2.x, 0.f); sum1.y += fmaxf(f2.y, 0.f); sum1.z += fmaxf(f3.x, 0.f); sum1.w += fmaxf(f3.y, 0.f);
+  }
+  float4 x0 = count > 0.f ? make_float4(sum0.x / count, sum0.y / count, sum0.z / count, sum0.w / count) : make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 x1 = count > 0.f ? make_float4(sum1.x / count, sum1.y / count, sum1.z / count, sum1.w / count) : make_float4(0.f, 0.f, 0.f, 0.f);
+  if (snProj) {
+    x0.x += a0.x; x0.y += a0.y; x0.z += a0.z; x0.w += a0.w;
+    x1.x += a1.x; x1.y += a1.y; x1.z += a1.z; x1.w += a1.w;
+  }
+  float4* dst = reinterpret_cast<float4*>(out) + (size_t)token * (cp8 << 1) + (c8 << 1);
+  dst[0] = x0; dst[1] = x1;
+  if (out16) {
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(x0.x, x0.y), b1 = __floats2bfloat162_rn(x0.z, x0.w);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(x1.x, x1.y), b3 = __floats2bfloat162_rn(x1.z, x1.w);
+    uint4 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&b0); u.y = *reinterpret_cast<const uint32_t*>(&b1);
+    u.z = *reinterpret_cast<const uint32_t*>(&b2); u.w = *reinterpret_cast<const uint32_t*>(&b3);
+    reinterpret_cast<uint4*>(out16)[(size_t)token * cp8 + c8] = u;
+  }
+  // the block-0 LN: gatedAddAdaLnVecK's NW == 6 half path, y = null, r = token, pr = tok, c = 8 c8
+  { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
+    if (oN | oR) { scale += oN; shift += oN; } }
+  const unsigned r = token, pr = tok;
+  const int c = (int)c8 * 8;
+  uint4 sc8 = __ldg(reinterpret_cast<const uint4*>(scale + (size_t)pr * lds + c));
+  uint4 sh8 = __ldg(reinterpret_cast<const uint4*>(shift + (size_t)pr * lds + c));
+  float s = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+  float ss = (x0.x * x0.x + x0.y * x0.y + x0.z * x0.z + x0.w * x0.w) +
+             (x1.x * x1.x + x1.y * x1.y + x1.z * x1.z + x1.w * x1.w);
+  for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+  if ((threadIdx.x & 31) == 0) red3[threadIdx.x >> 5] = make_float2(s, ss);
+  const half2* sc2 = (const half2*)&sc8; const half2* sh2 = (const half2*)&sh8;
+  float2 sc0 = __half22float2(sc2[0]), sc1 = __half22float2(sc2[1]), sc2_ = __half22float2(sc2[2]), sc3 = __half22float2(sc2[3]);
+  float2 sh0 = __half22float2(sh2[0]), sh1 = __half22float2(sh2[1]), sh2_ = __half22float2(sh2[2]), sh3 = __half22float2(sh2[3]);
+  auto adaH = [](float v) { return RAW ? v : sigmH(v); };
+  sc0 = make_float2(adaH(sc0.x), adaH(sc0.y)); sc1 = make_float2(adaH(sc1.x), adaH(sc1.y));
+  sc2_ = make_float2(adaH(sc2_.x), adaH(sc2_.y)); sc3 = make_float2(adaH(sc3.x), adaH(sc3.y));
+  __syncthreads();
+  float2 r0 = red3[0], r1 = red3[1], r2 = red3[2];
+  float invC = 1.f / 768.f, mean = (r0.x + r1.x + r2.x) * invC;
+  float inv = rsqrtf(fmaxf((r0.y + r1.y + r2.y) * invC - mean * mean, 0.f) + ADA_EPS);
+  float n0x = (x0.x - mean) * inv, n0y = (x0.y - mean) * inv, n0z = (x0.z - mean) * inv, n0w = (x0.w - mean) * inv;
+  float n1x = (x1.x - mean) * inv, n1y = (x1.y - mean) * inv, n1z = (x1.z - mean) * inv, n1w = (x1.w - mean) * inv;
+  if constexpr (E8) {
+    auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * e8, b * e8)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+    const uint32_t lo = q2(sc0.x * n0x + sh0.x, sc0.y * n0y + sh0.y) | (q2(sc1.x * n0z + sh1.x, sc1.y * n0w + sh1.y) << 16);
+    const uint32_t hi = q2(sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y) | (q2(sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y) << 16);
+    *(uint2*)((uint8_t*)lnOut + (size_t)r * 768 + c) = make_uint2(lo, hi);
+  } else {
+    uint4 o8; half2* o2 = (half2*)&o8;
+    o2[0] = __floats2half2_rn(sc0.x * n0x + sh0.x, sc0.y * n0y + sh0.y);
+    o2[1] = __floats2half2_rn(sc1.x * n0z + sh1.x, sc1.y * n0w + sh1.y);
+    o2[2] = __floats2half2_rn(sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y);
+    o2[3] = __floats2half2_rn(sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y);
+    *(uint4*)((half*)lnOut + (size_t)r * 768 + c) = o8;
+  }
+}
+struct DtLnPlan {
+  const half* scale = nullptr; const half* shift = nullptr; int lds = 0; void* out = nullptr; float e8 = 0.f; size_t n = 0; bool valid = false;
+  bool same(const DtLnPlan& o) const { return valid && o.valid && scale == o.scale && shift == o.shift && lds == o.lds && out == o.out && e8 == o.e8 && n == o.n; }
+};
+inline LF_TLS DtLnPlan DT_LN_PLAN{};      // (published by the last token transformer's block 0: what its LN took)
+inline LF_TLS DtLnPlan DT_LN_USED{};      // (what this step's aggregation ran it with)
+inline LF_TLS bool DT_LN_BY_AGG = false;
+inline LF_TLS bool DT_LN_CAPTURE = false;   // (#516 arms only inside the sampler's captured step body: sampler.cuh)
+inline bool aggLnLaunch(dim3 grid, dim3 block, const half* projected, const int* idx, const float* gmask, const float* atomMask,
+                        float* out, int tokens, int dense, int Cp, size_t q1, const float* snProj, __nv_bfloat16* out16) {
+  const DtLnPlan p = DT_LN_PLAN;
+  if (!p.valid || Cp != 768 || block.x != 96u || p.n != (size_t)grid.x * grid.y * 768) return false;
+  if (p.e8 > 0.f)
+    pdlLaunch(aggregateGatherLnHK8<true>, grid, block, 0, projected, idx, gmask, atomMask, out, tokens, dense, Cp, q1, snProj, out16,
+              p.scale, p.shift, p.lds, p.out, p.e8);
+  else
+    pdlLaunch(aggregateGatherLnHK8<false>, grid, block, 0, projected, idx, gmask, atomMask, out, tokens, dense, Cp, q1, snProj, out16,
+              p.scale, p.shift, p.lds, p.out, p.e8);
+  DT_LN_USED = p; DT_LN_BY_AGG = true;
+  return true;
+}
 template <class TO, class TI>
 void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* scale, const TI* shift,
                    int lds, TO* out, int rows, int C, int period, bool noRes = false,
@@ -3078,8 +3202,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   DT_ACT_BF16 = nullptr;
   if (actBf16Shape) {
     DT_ACT_BF16 = scratch<__nv_bfloat16>("dt.act16", (size_t)krows * C);
-    f32ToBf16K<<<blocks(((size_t)krows * C + 3) >> 2), 256, 0, STREAM>>>(act, DT_ACT_BF16, (size_t)krows * C);
+    if (!(ENC_ACT16 == DT_ACT_BF16 && ENC_ACT16_N == (size_t)krows * C))
+      f32ToBf16K<<<blocks(((size_t)krows * C + 3) >> 2), 256, 0, STREAM>>>(act, DT_ACT_BF16, (size_t)krows * C);
   }
+  DT_ACT16_WANT = actBf16Shape; ENC_ACT16 = nullptr; ENC_ACT16_N = 0;
   for (int b = 0; b < tc.nblocks; ++b) {
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
     const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + (size_t)b * 2 * C;
@@ -3170,6 +3296,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       } else if (!prevFused) {
         if (qkvg8) ADALN_E8 = 16.f;
         if (vg8) { ADALN_X8 = x8; ADALN_X8_DONE = false; }
+        bool lnDone = false;
+        if constexpr (std::is_same_v<T, half>) {
+          if (b == 0) {     // (#516: the block-0 LN as the aggregation ran it, or the plan for the next step's aggregation)
+            DtLnPlan cur;
+            cur.scale = at(g, ldn); cur.shift = at(g + C, ldn); cur.lds = ldn;
+            cur.out = qkvg8 ? (void*)x8 : (void*)at(x, C); cur.e8 = ADALN_E8; cur.n = (size_t)krows * C;
+            cur.valid = preG && !tok && !noResidual && !ADA_RAW && !vg8 && ADALN_E8B == 0.f && C == 768 && krows == (int)rows &&
+                        NS == 5 && (ldn % 8) == 0 && (ldr % 4) == 0 && (((uintptr_t)cur.out) & 15) == 0 &&
+                        DT_LN_CAPTURE && cur.scale == DT_PRE_GN;
+            lnDone = DT_LN_BY_AGG && cur.same(DT_LN_USED);
+            DT_LN_PLAN = cur; DT_LN_BY_AGG = false; DT_LN_USED = DtLnPlan{};
+          }
+        }
+        if (!lnDone)
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, qkvg8 ? reinterpret_cast<T*>(x8) : at(x, C), krows, C, n);
         ADALN_E8 = 0.f;
@@ -4909,7 +5049,16 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     DT_PHASE = 0;
     side.join(false);
   }
+  static const bool agg16On = !(getenv("AF3_AGG16") && !atoi(getenv("AF3_AGG16")));
+  ENC_ACT16 = nullptr; ENC_ACT16_N = 0;
+  ENC_ACT16_ARM = agg16On && DT_ACT16_WANT && !needTap && !tok && DIFF_HALF && diffActBf16On() && NS == 5 && perToken == 768 &&
+                  n >= 195 && n <= 65535 && dec16On();
+  static const bool aggLnOn = !(getenv("AF3_AGGLN") && !atoi(getenv("AF3_AGGLN")));
+  DT_LN_BY_AGG = false; DT_LN_USED = DtLnPlan{};
+  ENC_AGG_LN = (ENC_ACT16_ARM && aggLnOn && DT_LN_CAPTURE && DT_LN_PLAN.valid && DT_PRE_ON && DT_PRE_GN &&
+                DT_LN_PLAN.scale == DT_PRE_GN) ? aggLnLaunch : nullptr;
   encoderStep("diffusion.encoder", f.enc, scaled, needTap ? nullptr : snProj); stage("d.encoder");
+  ENC_ACT16_ARM = false; ENC_AGG_LN = nullptr;
   if (fork) { CK(cudaStreamWaitEvent(STREAM, sideStream().ev[1], 0)); DT_PHASE = 2; }
   ATOM_S0 = ATOM_S1 = 0;
   size_t rows = (size_t)n * NS, np = (size_t)n * perToken, rp = rows * perToken;
