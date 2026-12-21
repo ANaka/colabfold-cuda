@@ -206,6 +206,7 @@ atomAtt2HDenseRsK(const __grid_constant__ Params p) {
     barWait(barK, 0);
   } else {
     cpWait<0>();
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncthreads();
   }
 

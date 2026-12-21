@@ -113,7 +113,10 @@ __device__ __forceinline__ void cpAsync16_ca(uint32_t dst, const void* src) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src) : "memory");
 }
 __device__ __forceinline__ void cpAsyncCommit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
-template <int N> __device__ __forceinline__ void cpAsyncWait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
+template <int N> __device__ __forceinline__ void cpAsyncWait() {
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+}
 __device__ __forceinline__ int sw128_off(int row, int col32) { int g4 = col32 >> 2, sg4 = g4 ^ (row & 7); return row * 32 + (sg4 << 2) + (col32 & 3); }
 __device__ __forceinline__ int sw128_h_off(int row, int col64) { int g8 = col64 >> 3, sg8 = g8 ^ (row & 7); return row * 64 + (sg8 << 3) + (col64 & 7); }
 template <int N> __device__ __forceinline__ void fenceF(float (&a)[N]) {
@@ -330,7 +333,7 @@ __global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constan
           sm.gBuf[wg][kc][off1 + 0] = (u[4 * nb + 2] * ::sigm(u[4 * nb + 2])) * u[32 + 4 * nb + 2];
           sm.gBuf[wg][kc][off1 + 1] = (u[4 * nb + 3] * ::sigm(u[4 * nb + 3])) * u[32 + 4 * nb + 3];
         }
-        cpAsyncWait<1>(); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncthreads();
+        cpAsyncWait<1>(); __syncthreads();
         { const uint64_t da = desc_sw128(gBaseU + 0 * 8192u), db = desc_sw128(wBase1);
           if constexpr (s > 0) fenceF(x);
           wgFence(); wgmma_tf32_n128k8<(s == 0 ? 0 : 1)>(x, da, db); wgmma_tf32_n128k8<1>(x, da+2, db+2); wgmma_tf32_n128k8<1>(x, da+4, db+4); wgmma_tf32_n128k8<1>(x, da+6, db+6); wgCommit(); }
@@ -338,9 +341,9 @@ __global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constan
         cpAsyncWait<0>(); __syncthreads();
         { const uint64_t da = desc_sw128(gBaseU + 1 * 8192u), db = desc_sw128(wBase2);
           wgFence(); wgmma_tf32_n128k8<1>(x, da, db); wgmma_tf32_n128k8<1>(x, da+2, db+2); wgmma_tf32_n128k8<1>(x, da+4, db+4); wgmma_tf32_n128k8<1>(x, da+6, db+6); wgCommit(); }
-        wgWait1(); __syncthreads();
+        wgWait0(); __syncthreads();
         if constexpr (s + 1 < 4) { loadW128(sm.wBuf[1], p.W1[k] + (s + 1) * 4 * 128 * 32 + 128 * 32, tid); cpAsyncCommit(); }
-        wgWait0(); fenceF(x);
+        fenceF(x);
       };
       doSlice(std::integral_constant<int, 0>{}); doSlice(std::integral_constant<int, 1>{});
       doSlice(std::integral_constant<int, 2>{}); doSlice(std::integral_constant<int, 3>{});
@@ -394,7 +397,7 @@ __global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constan
         *reinterpret_cast<half2*>(pn + sw128_h_off(r0, c64)) = __floats2half2_rn(n00 * ts.x, n01 * ts.y);
         *reinterpret_cast<half2*>(pn + sw128_h_off(r1, c64)) = __floats2half2_rn(n10 * ts.x, n11 * ts.y);
       }
-      cpAsyncWait<1>(); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncthreads();
+      cpAsyncWait<1>(); __syncthreads();
       float d16[8]; wgFence();
       { const uint64_t da = desc_sw128(aBaseU + 0 * 8192u), db = desc_sw128(wBase0);
         wgmma_tf32_n16k8<0>(d16, da, db); wgmma_tf32_n16k8<1>(d16, da+2, db+2); wgmma_tf32_n16k8<1>(d16, da+4, db+4); wgmma_tf32_n16k8<1>(d16, da+6, db+6); }
