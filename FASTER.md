@@ -3,9 +3,13 @@
 Main plus the speedups that passed review, one commit each, before any goes to main. Not a release, and not the retired
 `--fast` flag. Each commit is also kept as a patch against main, so any one can be taken alone.
 
-Every commit here is portable CUDA: it runs on every card main supports (T4 through B200), and was checked on them.
-WARP's Hopper-only work is evaluated separately on the `warp-eval` branch; a piece of it comes here only after it has
-its own reviewed commit.
+Every commit runs on every card main supports (T4 through B200). A commit may take a faster route on one GPU family
+(Hopper's wgmma kernels, an Ampere-only kernel choice); everywhere else it leaves the existing path untouched, and each such
+route says which cards it is measured on and has a `--define=...=0` to turn it off. WARP's whole Hopper stack is
+evaluated separately on the `warp-eval` branch; a piece of it comes here only after it has its own reviewed commit.
+
+Rebuilt 2026-12-21 on main c820358c from the reviewed commits (the earlier tip is d5231245). The other agents' branches
+were surveyed for what else to take; what was taken is under "Branch survey 2" below.
 
 ## What each commit must show
 
@@ -33,10 +37,25 @@ its own reviewed commit.
 | R67 | K-major weight transpose on the device |
 | R80 | scratch ownership checked (AF3, ESMFold2) |
 | R12 | token attention with flashGrid2R's arithmetic (from ~1,300 tokens) |
-| R71, R71b | triangle contraction padded to 16 (AF3; AF2, ESMFold2) |
+| R71b | triangle contraction padded to 16 (AF2, ESMFold2; AF3's R71 left out) |
 | R119 | MSA attention's room check counts its LayerNorm (fixes a T4 out-of-memory) |
 | R120 | build: one device front-end pass for sm_90a/sm_100a, ptxas threads (H100 build ~2x faster, same SASS) |
 | R55 | colabfold-cpp: Protenix clash count through a grid |
+| #81 | skips: the PDE nothing reads, the last MSA block's MSA update, modules whose output weights are exactly zero, mask-ones rows |
+| #82 | Chai-1's grouped outer product on f16 operands, with R45's front end kept |
+| #78 | ESMFold2: the samples of one trunk walked together, as many at once as the card holds |
+
+## Branch survey 2 (2026-12-21)
+
+| commit | from | GPUs | what, measured |
+|---|---|---|---|
+| 74182a47 | NEON 450aa28a | Hopper | glu90 transition in one chunk where its rows fit; H100 bytes identical |
+| 48763925 | GH200 0c9f54f6 | all | the single track forks to its side stream only while a graph is captured (the eager fork slowed GH200 diffusion 198 -> 214 ms); H100 bytes identical |
+| 0f0ee9d7 | warp-eval 367ba66f, f0478716; hopper-sync 8c7215aa | Hopper | Protenix-2 / Chai-1 (256-channel pair) triangle and transition on ESMFold2's tri90 kernels, 16-bit, no FP8. H100: Protenix-2 trunk -21% / -17% / -9% (8oij, 9g2g, 8z9q), Chai-1 -7% / level; per chain vs `--f32` unchanged, confidences within 0.01; IntelliFold-2 and ESMFold2 byte-identical. `LF_HOPPER256=0` |
+| 12a5b17e | GH200 1dc76fb5 | all | ESMFold2.1's 128-channel MSA transition in af3's fused kernel. A100 5CAJ+MSA: MSA encoder 174 -> 34 ms; vs `--f32` unchanged |
+| 4132e1d2 | A100 branch's msapwa (as a kernel choice) | A100, sm_86 | MSA averaging's per-head GEMM on cuBLASLt 256x64 (32-wide heads). Boltz-2 9g2g trunk -4.5% (A100), -3.0% (A10G); Chai-1 -1.8% (A10G); byte-identical. `LF_PWA_LT=0` |
+
+Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
