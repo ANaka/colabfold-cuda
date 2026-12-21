@@ -90,7 +90,7 @@ void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaSt
   }
 }
 
-void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8) {
   static const bool tgHacc = !(getenv("AF3_TG_HACC") && !atoi(getenv("AF3_TG_HACC")));
   const int pm = (p.kvPack && p.edgeTiles == 0) ? 2 : (p.edgeTiles == 0 ? 1 : 0);
   auto go = [&](auto kern, bool& a, const char* nm) {
@@ -107,6 +107,12 @@ void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const
   };
   if (k8q8) {
     if (qkvE8 && lm == 3 && goE8) {
+      if (prodE8) {
+        if (pm == 2)      { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true, false, true>, a, "tout90::toutGin90K8<3,P2,QE8,PE8>"); }
+        else if (pm == 1) { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 1, false, true, true, false, true>, a, "tout90::toutGin90K8<3,P1,QE8,PE8>"); }
+        else              { fprintf(stderr, "toutGin90K: prodE8 requires edgeTiles==0\n"); std::exit(1); }
+        return;
+      }
       if (pm == 2)      { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 2, false, true, true>, a, "tout90::toutGin90K8<3,P2,QE8>"); }
       else if (pm == 1) { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 1, false, true, true>, a, "tout90::toutGin90K8<3,P1,QE8>"); }
       else              { static LF_TLS bool a = false; goQ(toutGin90K<true, true, 3, true, 0, false, true, true>, a, "tout90::toutGin90K8<3,QE8>"); }
@@ -219,9 +225,10 @@ void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned g
   }
 }
 
-void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8) {
   static const bool tt8Hacc = !(getenv("AF3_TT8_HACC") && !atoi(getenv("AF3_TT8_HACC")));
   if (useEdge) {
+    if (prodE8) { fprintf(stderr, "toutgTin90K8: prodE8 requires !useEdge\n"); std::exit(1); }
     if (goE8) {
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((toutgTin90K8<true, false, true>), a, (size_t)LayTT8E8::SMEM, "tout90::toutgTin90K8<E,E8>");
@@ -236,7 +243,11 @@ void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned gri
       lf_tu::launchPdl((toutgTin90K8<true>), dim3(grid), dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM, stream, usePdl, p);
     }
   } else {
-    if (goE8) {
+    if (goE8 && prodE8) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutgTin90K8<false, false, true, true>), a, (size_t)LayTT8E8::SMEM, "tout90::toutgTin90K8<E8,PE8>");
+      lf_tu::launchPdl((toutgTin90K8<false, false, true, true>), dim3(grid), dim3(LayTT8E8::NTHR), (size_t)LayTT8E8::SMEM, stream, usePdl, p);
+    } else if (goE8) {
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((toutgTin90K8<false, false, true>), a, (size_t)LayTT8E8::SMEM, "tout90::toutgTin90K8<E8>");
       lf_tu::launchPdl((toutgTin90K8<false, false, true>), dim3(grid), dim3(LayTT8E8::NTHR), (size_t)LayTT8E8::SMEM, stream, usePdl, p);

@@ -635,7 +635,8 @@ void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaSt
 #if !defined(LF_TOUT90_TU)
 template <int R = 2, int NST = 2>
 inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, const float* bc, const float* gi, const float* bi,
-                     const half* Wout, const half* Wg, float* pair, int L, int Lp, const float* ob = nullptr, const float* gb = nullptr);
+                     const half* Wout, const half* Wg, float* pair, int L, int Lp, const float* ob = nullptr, const float* gb = nullptr,
+                     bool prodE8 = false, float* prodScalePtr = nullptr);
 #endif
 
 // ---- fused toutg90K(in) + gin90K(row) (128-ch pairformer, 8-bit K8+Q8 & 16-bit --no-fp8):
@@ -729,6 +730,7 @@ struct ParamsTG {
   float e8hg = 0.f, e8io = 0.f;
   const uint8_t* wb8Km = nullptr;
   const float *e8Sc = nullptr, *e8Bi = nullptr, *wb8Sc = nullptr, *wb8Bi = nullptr;
+  float* scalePtr = nullptr;
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -824,6 +826,62 @@ __device__ __forceinline__ void chainRS136e8_tt(float (&acc)[68], const uint32_t
   gout90::mma136e8<64, 1>(acc, af[2], lo, hi);
   gout90::mma136e8<96, 1>(acc, af[3], lo, hi);
 }
+__device__ __forceinline__ void loadProdE8Fa(uint32_t (&fa)[KS][4], uint32_t stBase, int wiw, int lane, int g, int q) {
+  const int src0 = ((g >> 1) << 2) | q, src1 = src0 + 16;
+  const uint32_t sel = (g & 1) ? 0x7531u : 0x6420u;
+#pragma unroll
+  for (int st = 0; st < 4; ++st) {
+    const uint32_t ch = (uint32_t)(32 * st + lane);
+    const uint32_t addr = stBase + ch * 64u + (((uint32_t)wiw ^ ((ch >> 1) & 3u)) << 4);
+    uint32_t r0, r1, r2, r3;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr) : "memory");
+    const uint32_t r0a = __shfl_sync(~0u, r0, src0), r0b = __shfl_sync(~0u, r0, src1);
+    const uint32_t r1a = __shfl_sync(~0u, r1, src0), r1b = __shfl_sync(~0u, r1, src1);
+    const uint32_t r2a = __shfl_sync(~0u, r2, src0), r2b = __shfl_sync(~0u, r2, src1);
+    const uint32_t r3a = __shfl_sync(~0u, r3, src0), r3b = __shfl_sync(~0u, r3, src1);
+    const uint32_t p0 = __byte_perm(r0a, r0b, sel), p1 = __byte_perm(r1a, r1b, sel);
+    const uint32_t p2 = __byte_perm(r2a, r2b, sel), p3 = __byte_perm(r3a, r3b, sel);
+    const int ks0 = 2 * st, ks1 = ks0 + 1;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(fa[ks0][0]) : "h"((uint16_t)(p0 & 0xffffu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(fa[ks0][1]) : "h"((uint16_t)(p0 >> 16)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(fa[ks0][2]) : "h"((uint16_t)(p1 & 0xffffu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(fa[ks0][3]) : "h"((uint16_t)(p1 >> 16)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(fa[ks1][0]) : "h"((uint16_t)(p2 & 0xffffu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(fa[ks1][1]) : "h"((uint16_t)(p2 >> 16)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(fa[ks1][2]) : "h"((uint16_t)(p3 & 0xffffu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(fa[ks1][3]) : "h"((uint16_t)(p3 >> 16)));
+  }
+}
+__device__ __forceinline__ uint32_t normH2ToE8x2(uint32_t xH2, uint32_t negM2, uint32_t r2) {
+  uint32_t d, sc;
+  uint16_t e;
+  asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(d) : "r"(xH2), "r"(negM2));
+  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(sc) : "r"(d), "r"(r2));
+  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(sc));
+  return (uint32_t)e;
+}
+__device__ __forceinline__ void updateProdPeak(uint32_t& peak, const uint32_t (&fa)[KS][4]) {
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+    asm("max.NaN.xorsign.abs.bf16x2 %0, %0, %1;\n" : "+r"(peak) : "r"(fa[ks][0]));
+    asm("max.NaN.xorsign.abs.bf16x2 %0, %0, %1;\n" : "+r"(peak) : "r"(fa[ks][1]));
+    asm("max.NaN.xorsign.abs.bf16x2 %0, %0, %1;\n" : "+r"(peak) : "r"(fa[ks][2]));
+    asm("max.NaN.xorsign.abs.bf16x2 %0, %0, %1;\n" : "+r"(peak) : "r"(fa[ks][3]));
+  }
+}
+__device__ __forceinline__ void commitProdPeak(float* scalePtr, uint32_t peak, int lane) {
+  uint32_t mag = max(peak & 0x7fffu, (peak >> 16) & 0x7fffu);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) mag = max(mag, __shfl_xor_sync(~0u, mag, off));
+  if (lane == 0) {
+    const int exp = (mag >= 0x7f80u) ? 255 : (int)((mag + 127u) >> 7);
+    int scExp = 260 - exp;
+    if (scExp < 80) scExp = 80;
+    if (scExp > 144) scExp = 144;
+    atomicMin(reinterpret_cast<int*>(scalePtr), scExp << 23);
+  }
+}
 #endif
 
 // Branchless NaN/overflow-safe half2 RNE mantissa rounding (drop DROP fraction bits, safe for DROP <= 6)
@@ -838,11 +896,12 @@ __device__ __forceinline__ uint32_t roundH2Rne(uint32_t u) {
   return __hblt2(__habs2(h), lim) ? r : u;
 }
 
-template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool HACC = false, bool GO_E8 = false, bool QKV_E8 = false, bool KV_RND = false>
+template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool HACC = false, bool GO_E8 = false, bool QKV_E8 = false, bool KV_RND = false, bool PROD_E8 = false>
 __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
   static_assert(!GO_E8 || (LM >= 2 && (HACC || QKV_E8)), "toutGin90K GO_E8 requires LM>=2 and HACC or QKV_E8");
   static_assert(!QKV_E8 || (GO_E8 && K8 && Q8 && LM == 3 && !HACC && K136), "toutGin90K QKV_E8 constraints");
+  static_assert(!PROD_E8 || (QKV_E8 && PACK_M >= 1), "toutGin90K PROD_E8 constraints");
   using namespace tr90;
   using LY = std::conditional_t<QKV_E8, LayTGQ8, std::conditional_t<GO_E8, LayTGE8, LayTG>>;
   constexpr bool NO_EDGE = (PACK_M >= 1);
@@ -988,7 +1047,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     const int t = tileOf(k);
     const int yb = QKV_E8 ? (wg * 2 + (k & 1)) : wg;
     const uint32_t dstY = st0 + (QKV_E8 ? ((uint32_t)(k & 1) * 16384u) : 0u);
-    barExpect(fullProd + yb, 16384);
+    barExpect(fullProd + yb, PROD_E8 ? 8192 : 16384);
     if constexpr (!NO_EDGE) {
       if (t >= p.bodyTiles) {
         const int i0 = (t - p.bodyTiles) * 4, j0 = p.bodyCols * 64;
@@ -1019,6 +1078,10 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
 
   uint32_t fa[KS][4];
   auto loadFaFrom = [&](uint32_t stBase, bool edge) {
+    if constexpr (PROD_E8) {
+      loadProdE8Fa(fa, stBase, wiw, lane, g, q);
+      return;
+    }
     const int m = lane >> 3, r8 = lane & 7;
     if constexpr (!NO_EDGE) {
       if (edge) {
@@ -1042,6 +1105,10 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     }
   };
   const bool pf = !QKV_E8 && (p.pf != 0);
+  const float prodSc = PROD_E8 ? __ldg(p.scalePtr) : 1.f;
+  const float prodEps = PROD_E8 ? (1e-5f * prodSc * prodSc) : 1e-5f;
+  const bool doProdCal = !PROD_E8 && QKV_E8 && (p.scalePtr != nullptr);
+  uint32_t prodPeak = 0u;
 
   for (int k = 0; k < nIter; ++k) {
     const int t = tileOf(k);
@@ -1180,32 +1247,56 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     uint32_t go8o[GO_E8 ? 4 : 1][4];
     {
       if constexpr (LM >= 2) {
+        if constexpr (!PROD_E8 && QKV_E8) {
+          if (doProdCal) updateProdPeak(prodPeak, fa);
+        }
         float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
-          const float a0 = bflo(fa[ks][0]), a1 = bfhi(fa[ks][0]), a2 = bflo(fa[ks][2]), a3 = bfhi(fa[ks][2]);
-          const float b0 = bflo(fa[ks][1]), b1 = bfhi(fa[ks][1]), b2 = bflo(fa[ks][3]), b3 = bfhi(fa[ks][3]);
-          sa += (a0 + a1) + (a2 + a3); va = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, va))));
-          sb += (b0 + b1) + (b2 + b3); vb = fmaf(b0, b0, fmaf(b1, b1, fmaf(b2, b2, fmaf(b3, b3, vb))));
+          if constexpr (PROD_E8) {
+            const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&fa[ks][0]));
+            const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&fa[ks][2]));
+            const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&fa[ks][1]));
+            const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&fa[ks][3]));
+            sa += (p0.x + p0.y) + (p2.x + p2.y); va = fmaf(p0.x, p0.x, fmaf(p0.y, p0.y, fmaf(p2.x, p2.x, fmaf(p2.y, p2.y, va))));
+            sb += (p1.x + p1.y) + (p3.x + p3.y); vb = fmaf(p1.x, p1.x, fmaf(p1.y, p1.y, fmaf(p3.x, p3.x, fmaf(p3.y, p3.y, vb))));
+          } else {
+            const float a0 = bflo(fa[ks][0]), a1 = bfhi(fa[ks][0]), a2 = bflo(fa[ks][2]), a3 = bfhi(fa[ks][2]);
+            const float b0 = bflo(fa[ks][1]), b1 = bfhi(fa[ks][1]), b2 = bflo(fa[ks][3]), b3 = bfhi(fa[ks][3]);
+            sa += (a0 + a1) + (a2 + a3); va = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, va))));
+            sb += (b0 + b1) + (b2 + b3); vb = fmaf(b0, b0, fmaf(b1, b1, fmaf(b2, b2, fmaf(b3, b3, vb))));
+          }
         }
         sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
         sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
         va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
         vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
         const float mA = sa * (1.f / tout90::C), mB = sb * (1.f / tout90::C);
-        const float rA = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + 1e-5f);
-        const float rB = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + 1e-5f);
+        const float rA = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + prodEps);
+        const float rB = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + prodEps);
         const float mArA = -mA * rA, mBrB = -mB * rB;
         if constexpr (GO_E8) {
+          const uint32_t negMA2 = PROD_E8 ? packH(-mA, -mA) : 0u;
+          const uint32_t negMB2 = PROD_E8 ? packH(-mB, -mB) : 0u;
+          const uint32_t rA2 = PROD_E8 ? packH(fminf(rA, 65504.f), fminf(rA, 65504.f)) : 0u;
+          const uint32_t rB2 = PROD_E8 ? packH(fminf(rB, 65504.f), fminf(rB, 65504.f)) : 0u;
 #pragma unroll
           for (int s = 0; s < 4; ++s) {
 #pragma unroll
             for (int hh = 0; hh < 2; ++hh) {
               const int ks = 2 * s + hh;
-              const uint32_t ea0 = tt8E8x2(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
-              const uint32_t ea1 = tt8E8x2(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
-              const uint32_t eb0 = tt8E8x2(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
-              const uint32_t eb1 = tt8E8x2(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+              uint32_t ea0, ea1, eb0, eb1;
+              if constexpr (PROD_E8) {
+                ea0 = normH2ToE8x2(fa[ks][0], negMA2, rA2);
+                ea1 = normH2ToE8x2(fa[ks][2], negMA2, rA2);
+                eb0 = normH2ToE8x2(fa[ks][1], negMB2, rB2);
+                eb1 = normH2ToE8x2(fa[ks][3], negMB2, rB2);
+              } else {
+                ea0 = tt8E8x2(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
+                ea1 = tt8E8x2(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
+                eb0 = tt8E8x2(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
+                eb1 = tt8E8x2(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+              }
               go8o[s][2 * hh]     = ea0 | (ea1 << 16);
               go8o[s][2 * hh + 1] = eb0 | (eb1 << 16);
             }
@@ -2010,16 +2101,19 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       issueProd(k + Y_NST);
     }
   }
+  if constexpr (!PROD_E8 && QKV_E8) {
+    if (doProdCal && nIter > 0) commitProdPeak(p.scalePtr, prodPeak, lane);
+  }
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
 #else
-void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl);
+void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8 = false);
 #endif
 
 #if !defined(LF_TOUT90_TU)
 inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float* bc, const float* gi, const float* bi,
-                        const half* Wout, const half* Wg, float* pair, int L, int Lp) {
+                        const half* Wout, const half* Wg, float* pair, int L, int Lp, bool prodE8 = false, float* prodScalePtr = nullptr) {
   static const bool hopper = hopperKernels();
   if (!hopper || !FUSE_GIN.want || L < h90TriMin() || Lp % 8 || FUSE_GIN.heads != 4) return false;
   if (FUSE_GIN.k8 && !FUSE_GIN.q8) return false;
@@ -2027,10 +2121,16 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   const bool wantRowV8tPre = fl90::pv8Level() >= 6 && FUSE_GIN.k8 && FUSE_GIN.q8 && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32);
   const bool useEdge = !wantRowV8tPre && ((L % 64) >= 1 && (L % 64) <= 16);
   ParamsTG p{};
-  p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
-                       { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mprodE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
-                        { 16, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  if (prodE8) {
+    p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp, plane },
+                         { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_64B);
+  } else {
+    p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                         { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mprodE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                          { 16, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  }
+  p.scalePtr = prodScalePtr;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                     { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mpE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
@@ -2174,7 +2274,10 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   static const int tgK136Env = getenv("AF3_TG_K136") ? atoi(getenv("AF3_TG_K136")) : -1;
   const bool tgK136 = lfmath::allowApprox() && lm == 3 && (tgK136Env != 0);
 #if defined(LF_AF3_MAIN_TU)
-  tu_launchToutGin(FUSE_GIN.k8 && FUSE_GIN.q8, lm, tgK136, goE8, qkvE8, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
+  if (prodE8 && !(FUSE_GIN.k8 && FUSE_GIN.q8 && lm == 3 && goE8 && qkvE8 && !useEdge)) {
+    fprintf(stderr, "tout90::runGatedGin: prodE8 armed without QKV_E8/no-edge path\n"); lfExit(1);
+  }
+  tu_launchToutGin(FUSE_GIN.k8 && FUSE_GIN.q8, lm, tgK136, goE8, qkvE8, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse(), prodE8);
 #else
   if (FUSE_GIN.k8 && FUSE_GIN.q8) {
     if (tgK136) {
@@ -3085,6 +3188,7 @@ struct ParamsTT8 {
   uint8_t *a, *b;
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles;
   float e8hg = 0.f, e8io = 0.f;
+  float* scalePtr = nullptr;
 };
 
 #if !defined(LF_TOUT90_TU)
@@ -3144,9 +3248,10 @@ inline Win8 packedWin8(const half* Wp, const half* Wgate) {
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
-template <bool EDGE, bool HACC = false, bool GO_E8 = false>
+template <bool EDGE, bool HACC = false, bool GO_E8 = false, bool PROD_E8 = false>
 __global__ void __launch_bounds__(256, 1) toutgTin90K8(const __grid_constant__ ParamsTT8 p) {
 #if LF_GIN90
+  static_assert(!PROD_E8 || (GO_E8 && !EDGE), "toutgTin90K8 PROD_E8 constraints");
   using namespace tr90;
   using L = std::conditional_t<GO_E8, LayTT8E8, LayTT8>;
   constexpr int R = L::R, NST = L::NST, P_NST = GO_E8 ? NST : 1;
@@ -3262,7 +3367,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K8(const __grid_constant__ P
     const int ps = k & 1;
     const int bidx = wg * NST + ps;
     const uint32_t dst = su(smem + L::SPROD_O + bidx * 16384);
-    barExpect(fullProd + bidx, 16384);
+    barExpect(fullProd + bidx, PROD_E8 ? 8192 : 16384);
     if constexpr (EDGE) {
       if (isEdge) {
 #pragma unroll
@@ -3285,6 +3390,10 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K8(const __grid_constant__ P
   const uint32_t wolo = (uint32_t)dwo, wohi = (uint32_t)(dwo >> 32);
   const uint32_t wglo = (uint32_t)dwg, wghi = (uint32_t)(dwg >> 32);
   const uint32_t winlo = (uint32_t)dwin, winhi = (uint32_t)(dwin >> 32);
+  const float prodSc = PROD_E8 ? __ldg(p.scalePtr) : 1.f;
+  const float prodEps = PROD_E8 ? (1e-5f * prodSc * prodSc) : 1e-5f;
+  const bool doProdCal = !PROD_E8 && GO_E8 && (p.scalePtr != nullptr);
+  uint32_t prodPeak = 0u;
 
   for (int k = 0; k < nIter; ++k) {
     int j, i0; bool isEdge;
@@ -3366,51 +3475,79 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K8(const __grid_constant__ P
     uint32_t fa[KS][4];
     uint32_t go8o[GO_E8 ? 4 : 1][4];
     {
-      const int m = lane >> 3, r8 = lane & 7;
-      if (isEdge) {
-        const uint32_t baseE = sYu + wiw * 4096u + ((uint32_t)(m & 1) << 4);
-#pragma unroll
-        for (int ks = 0; ks < KS; ++ks) {
-          const uint32_t ch = 16 * ks + 8 * (m >> 1) + r8;
-          asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                       : "=r"(fa[ks][0]), "=r"(fa[ks][1]), "=r"(fa[ks][2]), "=r"(fa[ks][3])
-                       : "r"(baseE + ch * 32u) : "memory");
-        }
+      if constexpr (PROD_E8) {
+        loadProdE8Fa(fa, sYu, wiw, lane, g, q);
       } else {
+        const int m = lane >> 3, r8 = lane & 7;
+        if (isEdge) {
+          const uint32_t baseE = sYu + wiw * 4096u + ((uint32_t)(m & 1) << 4);
 #pragma unroll
-        for (int ks = 0; ks < KS; ++ks) {
-          const uint32_t ch = 16 * ks + 8 * (m >> 1) + r8, chunk = 2 * wiw + (m & 1);
-          asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                       : "=r"(fa[ks][0]), "=r"(fa[ks][1]), "=r"(fa[ks][2]), "=r"(fa[ks][3])
-                       : "r"(sYu + ch * 128 + ((chunk ^ (ch & 7)) << 4)) : "memory");
+          for (int ks = 0; ks < KS; ++ks) {
+            const uint32_t ch = 16 * ks + 8 * (m >> 1) + r8;
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(fa[ks][0]), "=r"(fa[ks][1]), "=r"(fa[ks][2]), "=r"(fa[ks][3])
+                         : "r"(baseE + ch * 32u) : "memory");
+          }
+        } else {
+#pragma unroll
+          for (int ks = 0; ks < KS; ++ks) {
+            const uint32_t ch = 16 * ks + 8 * (m >> 1) + r8, chunk = 2 * wiw + (m & 1);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(fa[ks][0]), "=r"(fa[ks][1]), "=r"(fa[ks][2]), "=r"(fa[ks][3])
+                         : "r"(sYu + ch * 128 + ((chunk ^ (ch & 7)) << 4)) : "memory");
+          }
+        }
+        if constexpr (GO_E8) {
+          if (doProdCal) updateProdPeak(prodPeak, fa);
         }
       }
       float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        const float a0 = bflo(fa[ks][0]), a1 = bfhi(fa[ks][0]), a2 = bflo(fa[ks][2]), a3 = bfhi(fa[ks][2]);
-        const float b0 = bflo(fa[ks][1]), b1 = bfhi(fa[ks][1]), b2 = bflo(fa[ks][3]), b3 = bfhi(fa[ks][3]);
-        sa += (a0 + a1) + (a2 + a3); va = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, va))));
-        sb += (b0 + b1) + (b2 + b3); vb = fmaf(b0, b0, fmaf(b1, b1, fmaf(b2, b2, fmaf(b3, b3, vb))));
+        if constexpr (PROD_E8) {
+          const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&fa[ks][0]));
+          const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&fa[ks][2]));
+          const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&fa[ks][1]));
+          const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&fa[ks][3]));
+          sa += (p0.x + p0.y) + (p2.x + p2.y); va = fmaf(p0.x, p0.x, fmaf(p0.y, p0.y, fmaf(p2.x, p2.x, fmaf(p2.y, p2.y, va))));
+          sb += (p1.x + p1.y) + (p3.x + p3.y); vb = fmaf(p1.x, p1.x, fmaf(p1.y, p1.y, fmaf(p3.x, p3.x, fmaf(p3.y, p3.y, vb))));
+        } else {
+          const float a0 = bflo(fa[ks][0]), a1 = bfhi(fa[ks][0]), a2 = bflo(fa[ks][2]), a3 = bfhi(fa[ks][2]);
+          const float b0 = bflo(fa[ks][1]), b1 = bfhi(fa[ks][1]), b2 = bflo(fa[ks][3]), b3 = bfhi(fa[ks][3]);
+          sa += (a0 + a1) + (a2 + a3); va = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, va))));
+          sb += (b0 + b1) + (b2 + b3); vb = fmaf(b0, b0, fmaf(b1, b1, fmaf(b2, b2, fmaf(b3, b3, vb))));
+        }
       }
       sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
       sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
       va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
       vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
       const float mA = sa * (1.f / tout90::C), mB = sb * (1.f / tout90::C);
-      const float rA = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + 1e-5f);
-      const float rB = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + 1e-5f);
+      const float rA = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mA, mA, va * (1.f / tout90::C)), 0.f) + prodEps);
+      const float rB = (GO_E8 ? 32.f : 1.f) * rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + prodEps);
       const float mArA = -mA * rA, mBrB = -mB * rB;
       if constexpr (GO_E8) {
+        const uint32_t negMA2 = PROD_E8 ? packH(-mA, -mA) : 0u;
+        const uint32_t negMB2 = PROD_E8 ? packH(-mB, -mB) : 0u;
+        const uint32_t rA2 = PROD_E8 ? packH(fminf(rA, 65504.f), fminf(rA, 65504.f)) : 0u;
+        const uint32_t rB2 = PROD_E8 ? packH(fminf(rB, 65504.f), fminf(rB, 65504.f)) : 0u;
 #pragma unroll
         for (int st = 0; st < 4; ++st) {
 #pragma unroll
           for (int hh = 0; hh < 2; ++hh) {
             const int ks = 2 * st + hh;
-            const uint32_t ea0 = tt8E8x2(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
-            const uint32_t ea1 = tt8E8x2(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
-            const uint32_t eb0 = tt8E8x2(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
-            const uint32_t eb1 = tt8E8x2(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+            uint32_t ea0, ea1, eb0, eb1;
+            if constexpr (PROD_E8) {
+              ea0 = normH2ToE8x2(fa[ks][0], negMA2, rA2);
+              ea1 = normH2ToE8x2(fa[ks][2], negMA2, rA2);
+              eb0 = normH2ToE8x2(fa[ks][1], negMB2, rB2);
+              eb1 = normH2ToE8x2(fa[ks][3], negMB2, rB2);
+            } else {
+              ea0 = tt8E8x2(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
+              ea1 = tt8E8x2(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
+              eb0 = tt8E8x2(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
+              eb1 = tt8E8x2(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+            }
             go8o[st][2 * hh]     = ea0 | (ea1 << 16);
             go8o[st][2 * hh + 1] = eb0 | (eb1 << 16);
           }
@@ -3673,11 +3810,14 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K8(const __grid_constant__ P
       issueProd(k + NST);
     }
   }
+  if constexpr (!PROD_E8 && GO_E8) {
+    if (doProdCal && nIter > 0) commitProdPeak(p.scalePtr, prodPeak, lane);
+  }
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
 #else
-void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl);
+void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8 = false);
 #endif
 
 #if !defined(LF_TOUT90_TU)
@@ -3691,8 +3831,29 @@ inline bool canFuseTin8(int L, int Lp) {
   return hopper && fold && FUSE_TIN8.want && FUSE_TIN8.L == L && FUSE_TIN8.Lp == Lp && L >= h90TriMin() && (Lp % 16) == 0;
 }
 
+inline bool canConsumeProdE8(int L, int Lp, bool outgoing) {
+  static const bool hopper = hopperKernels();
+  if (!hopper || L < h90TriMin() || (Lp % 16) != 0) return false;
+  if ((L % 64) >= 1 && (L % 64) <= 16) return false;
+  if (outgoing) {
+    static const int tt8E8Env = getenv("AF3_TT8_E8") ? atoi(getenv("AF3_TT8_E8")) : 1;
+    return tt8E8Env != 0 && canFuseTin8(L, Lp);
+  }
+#if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
+  static const int lmRaw = getenv("AF3_TOUTGIN_LM") ? atoi(getenv("AF3_TOUTGIN_LM")) : 3;
+  static const int lm = (lmRaw == 0 || lmRaw == 2 || lmRaw == 3) ? lmRaw : 0;
+#else
+  constexpr int lm = 0;
+#endif
+  static const int tgE8Env = getenv("AF3_TG_E8") ? atoi(getenv("AF3_TG_E8")) : 1;
+  static const int tgQkvE8Env = getenv("AF3_TG_QKVE8") ? atoi(getenv("AF3_TG_QKVE8")) : 1;
+  static const bool tgHaccHost = !(getenv("AF3_TG_HACC") && !atoi(getenv("AF3_TG_HACC")));
+  const bool qkvE8 = tgQkvE8Env > 0 && (tgQkvE8Env >= 2 || L >= 384);
+  return FUSE_GIN.want && FUSE_GIN.heads == 4 && FUSE_GIN.k8 && FUSE_GIN.q8 && lm == 3 && tgHaccHost && tgE8Env != 0 && qkvE8;
+}
+
 inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const float* bc, const float* gi, const float* bi,
-                         const half* Wout, const half* Wg, float* pair, int L, int Lp) {
+                         const half* Wout, const half* Wg, float* pair, int L, int Lp, bool prodE8 = false, float* prodScalePtr = nullptr) {
   if (!canFuseTin8(L, Lp) || !FUSE_TIN8.a8 || !FUSE_TIN8.b8) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
   if (L < Lp) {
@@ -3708,10 +3869,16 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   const Folded fo = foldLn(Wout, gc, bc, nullptr), fg = foldLn(Wg, gi, bi, nullptr);
   const Win8 w8 = packedWin8(FUSE_TIN8.Wp, FUSE_TIN8.Wgate);
   ParamsTT8 p{};
-  p.mprod  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prodT, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
-                        { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mprodE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prodT, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
-                        { 16, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  if (prodE8) {
+    p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prodT, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp, plane },
+                         { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_64B);
+  } else {
+    p.mprod  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prodT, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                          { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mprodE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prodT, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                          { 16, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  }
+  p.scalePtr = prodScalePtr;
   p.mp     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                         { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   const uint64_t fast = C * 2, slow = fast * (uint64_t)L;
@@ -3760,7 +3927,10 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT8::R - 1) / LayTT8::R, sms);
 #if defined(LF_AF3_MAIN_TU)
-  tu_launchToutTin8(useEdge, goE8, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
+  if (prodE8 && !(goE8 && !useEdge)) {
+    fprintf(stderr, "tout90::runGatedTin8: prodE8 armed without GO_E8/no-edge path\n"); lfExit(1);
+  }
+  tu_launchToutTin8(useEdge, goE8, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse(), prodE8);
 #else
   if (useEdge) {
     if (goE8) {
@@ -3790,12 +3960,14 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
 
 template <int R, int NST>
 inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, const float* bc, const float* gi, const float* bi,
-                     const half* Wout, const half* Wg, float* pair, int L, int Lp, const float* ob, const float* gb) {
+                     const half* Wout, const half* Wg, float* pair, int L, int Lp, const float* ob, const float* gb,
+                     bool prodE8, float* prodScalePtr) {
   static const bool hopper = hopperKernels();
   if (!hopper || !pair16 || L < h90TriMin() || Lp % 8) return false;
   if (FUSE_TIN16.want && !ob && !gb && runGatedTin16(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp)) return true;
-  if (FUSE_TIN8.want && !ob && !gb && runGatedTin8(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp)) return true;
-  if (FUSE_GIN.want && !ob && !gb && runGatedGin(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp)) return true;
+  if (FUSE_TIN8.want && !ob && !gb && runGatedTin8(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, prodE8, prodScalePtr)) return true;
+  if (FUSE_GIN.want && !ob && !gb && runGatedGin(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, prodE8, prodScalePtr)) return true;
+  if (prodE8) { fprintf(stderr, "tout90::runGated: prodE8 fell through to BF16 toutg90K\n"); lfExit(1); }
   using LY = LayG<R, NST>;
   const uint64_t plane = (uint64_t)Lp * Lp;
   ParamsG p;

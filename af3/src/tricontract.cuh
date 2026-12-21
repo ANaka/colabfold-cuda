@@ -78,13 +78,14 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 // (TN) an FP8 GEMM takes, batched over `batch` at the given strides; f32 accumulation. A plan a shape, cached
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f,
-                      bool fastAccum = true, bool pickAlgo = true, float* amaxD = nullptr) {
+                      bool fastAccum = true, bool pickAlgo = true, float* amaxD = nullptr, const float* dScalePtr = nullptr) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS float* dScale1 = nullptr;
   static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, bool, bool>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-  const bool useAmax = (amaxD != nullptr) && (ct == CUDA_R_8F_E4M3 || ct == CUDA_R_8F_E5M2);
+  const bool fp8Out = (ct == CUDA_R_8F_E4M3 || ct == CUDA_R_8F_E5M2);
+  const bool useAmax = (amaxD != nullptr) && fp8Out;
   auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct, fastAccum, useAmax);
   auto it = plans.find(key);
   if (it == plans.end()) {
@@ -99,14 +100,15 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
       int8_t fa = 1;
       CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fa, sizeof(fa)));
     }
-    const bool fp8Out = (ct == CUDA_R_8F_E4M3 || ct == CUDA_R_8F_E5M2);
     if (fp8Out) {
-      if (!dScale1) {
+      const float* sPtr = dScalePtr ? dScalePtr : dScale1;
+      if (!sPtr) {
         CK(cudaMalloc(&dScale1, sizeof(float)));
         float one = 1.f;
         CK(cudaMemcpy(dScale1, &one, sizeof(float), cudaMemcpyHostToDevice));
+        sPtr = dScale1;
       }
-      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &dScale1, sizeof(dScale1)));
+      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &sPtr, sizeof(sPtr)));
       if (useAmax) {
         CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, &amaxD, sizeof(amaxD)));
       }
@@ -123,13 +125,19 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(STREAM, &cap);
-    const bool canTime = pickOn && pickAlgo && beta == 0.f && cap == cudaStreamCaptureStatusNone;
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     static const int tile8Env = getenv("AF3_TC8_LT_TILE") ? atoi(getenv("AF3_TC8_LT_TILE")) : -1;
+    static const int tile8E4Env = getenv("AF3_TC8_E4_TILE") ? atoi(getenv("AF3_TC8_E4_TILE")) : -1;
     const bool contr8 = batch == 128 && m == n && n == k && lda == m && ldb == m && ldc == m &&
                         sA == (long long)m * m && sB == sA && sC == sA && ct == CUDA_R_16BF;
+    const bool contr8E4 = batch == 128 && m == n && n == k && lda == ldb && lda == ldc &&
+                          sA == (long long)lda * lda && sB == sA && sC == sA && ct == CUDA_R_8F_E4M3;
+    const int wantTile8E4 = contr8E4 ? (tile8E4Env >= 0 ? tile8E4Env :
+        (m == 1408 && lda == 1408 ? 201 : m == 1200 && lda == 1280 ? 201 : m == 1024 && lda == 1024 ? 201 :
+         m == 800 && lda == 800 ? 30 : m == 608 && lda == 608 ? 30 : 0)) : 0;
     const int wantTile8 = contr8 ? (tile8Env >= 0 ? tile8Env :
-        (m == 1200 ? 244 : m == 1008 ? 24 : m == 800 ? 421 : m == 528 ? 201 : m == 400 ? 220 : 0)) : 0;
+        (m == 1200 ? 244 : m == 1008 ? 24 : m == 800 ? 421 : m == 528 ? 201 : m == 400 ? 220 : 0)) : wantTile8E4;
+    const bool canTime = pickOn && pickAlgo && !wantTile8E4 && beta == 0.f && cap == cudaStreamCaptureStatusNone;
     if (canTime || !pickAlgo) {
       size_t wsLim = 32 << 20;
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
@@ -179,6 +187,16 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;
+  if (fp8Out) {
+    const float* sPtr = dScalePtr ? dScalePtr : dScale1;
+    if (!sPtr) {
+      CK(cudaMalloc(&dScale1, sizeof(float)));
+      float one = 1.f;
+      CK(cudaMemcpy(dScale1, &one, sizeof(float), cudaMemcpyHostToDevice));
+      sPtr = dScale1;
+    }
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &sPtr, sizeof(sPtr)));
+  }
   if (useAmax) CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, &amaxD, sizeof(amaxD)));
   void* ws = pl.ws ? scratch<unsigned char>("tri.fp8ws", pl.ws) : nullptr;
   const void* cPtr = (beta == 0.f) ? nullptr : Cm;
@@ -253,8 +271,9 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
 inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0) {
   triContractTN(np, np, cs, np, cs, C, alpha, a, b, p, fp8, L);
 }
-inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p, cudaDataType ct = CUDA_R_8F_E4M3) {
-  fp8GemmTN(np, np, np, alpha, b, ld, (long long)cs, a, ld, (long long)cs, p, ld, (long long)cs, C, ct);
+inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p,
+                           cudaDataType ct = CUDA_R_8F_E4M3, const float* dScalePtr = nullptr) {
+  fp8GemmTN(np, np, np, alpha, b, ld, (long long)cs, a, ld, (long long)cs, p, ld, (long long)cs, C, ct, 0.f, true, true, nullptr, dScalePtr);
 }
 inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
   triContractTN8(np, np, cs, C, alpha, a, b, p);

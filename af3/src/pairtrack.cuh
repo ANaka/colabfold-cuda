@@ -307,6 +307,56 @@ inline std::string qkvgWeight(const std::string& pre, int C, int Wd, bool transp
                                           {pre + ".vProjection", Wd, false}, {pre + ".gatingQuery", Wd, transposedQkg}});
 }
 
+// Pass-0 frozen-scale E4M3 triangle product state (--approx only, AF3_TRI_PROD8: 0 off, 1 out TT8, 2 in TG, 3 both).
+struct TriProdE8State {
+  static constexpr int MAX_SITES = 256;
+  float* dScales = nullptr;
+  std::unordered_map<std::string, int> siteMap;
+  int pass = 0;
+  int mode = 3;
+  bool enabled = false;
+  void beginPass(int p, bool allow) {
+    static const int env = getenv("AF3_TRI_PROD8") ? atoi(getenv("AF3_TRI_PROD8")) : 3;
+    enabled = allow && env > 0 && lfmath::allowApprox();
+    mode = env;
+    pass = p;
+    if (!enabled) return;
+    if (pass == 0) {
+      siteMap.clear();
+      if (!dScales) {
+        CK(cudaMalloc(&dScales, MAX_SITES * sizeof(float)));
+        static LF_TLS bool hooked = false;
+        if (!hooked) {
+          FORGET_HOOKS.push_back([this] {
+            if (dScales) { CK(cudaFree(dScales)); dScales = nullptr; }
+            siteMap.clear();
+          });
+          hooked = true;
+        }
+      }
+      CK(cudaMemsetAsync(dScales, 0x7f, MAX_SITES * sizeof(float), STREAM));
+    }
+  }
+  float* lookupOrAdd(const std::string& key, bool& useE8) {
+    useE8 = false;
+    if (!enabled || !dScales) return nullptr;
+    if (pass == 0) {
+      auto it = siteMap.find(key);
+      if (it != siteMap.end()) return dScales + it->second;
+      if ((int)siteMap.size() >= MAX_SITES) return nullptr;
+      const int idx = (int)siteMap.size();
+      siteMap.emplace(key, idx);
+      return dScales + idx;
+    }
+    auto it = siteMap.find(key);
+    if (it == siteMap.end()) return nullptr;
+    useE8 = true;
+    return dScales + it->second;
+  }
+  void end() { enabled = false; }
+};
+inline LF_TLS TriProdE8State TRI_PROD8;
+
 // ---------------------------------------------------------------- triangle multiplication
 // a, b from [rows][4C] = [projection | gate], the INTERLEAVED split (channel ch's halves
 // are 2ch and 2ch+1), masked, written channel-major (c, pairs) through shared memory.
@@ -1395,15 +1445,23 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           e8Sat("trunk: triangle planes x1, 128 channels", b8, cs8 * C, cs8, (size_t)np8, (size_t)n);
           const bool fuseTin8 = outgoing && tout90::canFuseTin8(n, np8);
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : np8;
-          if (outgoing && !fuseTin8) triContractTN(mC, np8, cs8, np8, cs8, C, alpha, a8, b8, pb, true, n);
-          else triContractTN(mC, np8, cs8, np8, cs8, C, alpha, b8, a8, pb, true, n);
+          const bool prodE8Dir = outgoing ? ((TRI_PROD8.mode & 1) != 0) : ((TRI_PROD8.mode & 2) != 0);
+          bool useProdE8 = false;
+          float* prodScPtr = (TRI_PROD8.enabled && prodE8Dir && n > 528 && tout90::canConsumeProdE8(n, np8, outgoing))
+                                 ? TRI_PROD8.lookupOrAdd(pre, useProdE8)
+                                 : nullptr;
+          const void* lhs = (outgoing && !fuseTin8) ? (const void*)a8 : (const void*)b8;
+          const void* rhs = (outgoing && !fuseTin8) ? (const void*)b8 : (const void*)a8;
+          if (useProdE8) triContractTN8(mC, np8, cs8, C, alpha, lhs, rhs, reinterpret_cast<uint8_t*>(pb), CUDA_R_8F_E4M3, prodScPtr);
+          else triContractTN(mC, np8, cs8, np8, cs8, C, alpha, lhs, rhs, pb, true, n);
           if (!outgoing && tin90::LNH.deferMode == 4) tin90::lnhFlushDeferred();
           if (fuseTin8) {
             tout90::FUSE_TIN8.a8 = (uint8_t*)a8; tout90::FUSE_TIN8.b8 = (uint8_t*)b8;
           }
           if (!tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                 W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                                Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8)) {
+                                Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8,
+                                nullptr, nullptr, useProdE8, prodScPtr)) {
             fprintf(stderr, "tin90::run ran and tout90::runGated did not\n"); lfExit(1);
           }
           if (fuseTin8 && !tout90::FUSE_TIN8.done) {

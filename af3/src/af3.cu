@@ -718,10 +718,12 @@ static int foldMain(int argc, char** argv) {
       if (pass == 0) {
         static const bool cap1 = !(getenv("AF3_CAP1") && !atoi(getenv("AF3_CAP1")));
         if (cap1) SCRATCH_ASKED.clear();
+        TRI_PROD8.beginPass(0, fast && t.C == 128 && t.n > 528 && lastPass > 0);
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         if (cap1) recycledEagerly = true;
         afterPass(pass); if (converged(pass)) break; continue;
       }
+      TRI_PROD8.beginPass(pass, fast && t.C == 128 && t.n > 528 && lastPass > 0);
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
       // as the launches grow: a first fold breaks even at 7 recycles there - AF3's 10 gain 6 ms - and
       // at 3 from ~200 tokens, so the graph is taken where it measured a gain)
@@ -754,6 +756,7 @@ static int foldMain(int argc, char** argv) {
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       afterPass(pass); if (converged(pass)) break;
     }
+    TRI_PROD8.end();
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     CK(cudaDeviceSynchronize());
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
