@@ -2676,7 +2676,11 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
     logitsLayoutK<<<blocks(pairs * heads), 256, 0, STREAM>>>(flat, pl, pairs, heads);
   }
   if (extraBias && !extraFused) addBiasHeadsK<<<blocks((pairs & 3) == 0 ? (pairs >> 2) : pairs), 256, 0, STREAM>>>(pl, extraBias, pairs, heads);
-  if (side) { sidetrack::join(); fork.emplace(); }      // (the pair read: the rest on the second stream, after the block before's)
+  // (the pair read: the rest on the second stream, after the block before's - only while a graph is captured: an eager
+  // pass's kernels on a second stream made every later replayed node ~0.34 us slower for the rest of the fold on a GH200,
+  // AF3 diffusion 198 -> 214.5 ms at 256 tokens; the GH200 branch's 0c9f54f6. Eager, the same kernels on the main stream,
+  // the same private scratch: the same bytes)
+  if (side && capturingNow()) { sidetrack::join(); fork.emplace(); }
   // the scores' and probabilities' rows padded to a multiple of 8 in f16, and P V's K with them (P's padded columns
   // and qkvg's padded rows zero): at a token count that is not one, cuBLAS took both GEMMs on its align-1 kernels
   const int ldn = std::is_same_v<T, half> ? (n + 7) / 8 * 8 : n;
