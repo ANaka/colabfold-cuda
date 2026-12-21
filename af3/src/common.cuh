@@ -2083,21 +2083,21 @@ inline bool pdlOn() {
 // Cold first-pack PDL ordering guard (CUDA §4.5.2): any weight packer that runs on STREAM marks its stream pending;
 // the next PDL launch on that stream clears it and launches ordinarily so pre-PDL_WAIT() TMA weight loads never race the packer.
 // Tracking per-stream (main + side) prevents side-stream forks from losing or leaking pending pack ordering.
-inline LF_TLS cudaStream_t PDL_PACK_STREAM[2] = { nullptr, nullptr };
-inline LF_TLS bool PDL_PACK_PENDING[2] = { false, false };
-inline void pdlClearPack() { PDL_PACK_PENDING[0] = PDL_PACK_PENDING[1] = false; }
+inline LF_TLS cudaStream_t PDL_PACK_STREAM[4] = { nullptr, nullptr, nullptr, nullptr };
+inline LF_TLS bool PDL_PACK_PENDING[4] = { false, false, false, false };
+inline void pdlClearPack() { for (int i = 0; i < 4; ++i) PDL_PACK_PENDING[i] = false; }
 inline void pdlMarkPack() {
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 4; ++i) {
     if (PDL_PACK_PENDING[i] && PDL_PACK_STREAM[i] == STREAM) return;
   }
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 4; ++i) {
     if (!PDL_PACK_PENDING[i]) { PDL_PACK_STREAM[i] = STREAM; PDL_PACK_PENDING[i] = true; return; }
   }
   PDL_PACK_STREAM[0] = STREAM; PDL_PACK_PENDING[0] = true;
 }
 inline bool pdlUse() {
   if (!pdlOn()) return false;
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 4; ++i) {
     if (PDL_PACK_PENDING[i] && PDL_PACK_STREAM[i] == STREAM) {
       PDL_PACK_PENDING[i] = false;
       return false;

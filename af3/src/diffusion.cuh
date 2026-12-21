@@ -2231,7 +2231,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if (sampleGridOk && (!fp8TriHopper() || adalnS8) && (!A16 || (preCond2 && !out2)) && (!ADALN_DUAL8 || (!out2 && preCond2))) {
             const bool preCond = preCond2;
             static const int preActEnv = getenv("AF3_PREACT") ? atoi(getenv("AF3_PREACT")) : -1;
-            const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= (A16 ? 64 : 32) * tri90::smCount());
+            const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= (A16 ? 64 : 48) * tri90::smCount());
             static const int gaaL2 = getenv("AF3_GAA_L2") ? atoi(getenv("AF3_GAA_L2")) : -1;
             using A = cuda::access_property;
             const uint64_t aProp = static_cast<uint64_t>((gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? A{A::persisting{}} : A{});

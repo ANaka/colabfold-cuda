@@ -1588,6 +1588,11 @@ void templateEmbedding(Trunk& t, float* out) {
   float* oh = scratch<float>("tmpl.onehot", (size_t)n * 31);
   float* rc = scratch<float>("tmpl.rc", 2 * (size_t)n * Ct); float* row = rc, *col = rc + (size_t)n * Ct;
   int nb = 0; while (M.has(P + "blocks." + std::to_string(nb) + ".pairTransition.transition1")) ++nb;
+  bool anyRealTmpl = fused;
+  for (int kp = 0; kp < passes && !anyRealTmpl; ++kp) {
+    std::string Sp = "template." + std::to_string(kp) + ".";
+    if (M.meta(Sp + "repeat") != 0. && M.has(Sp + "distogramBin")) anyRealTmpl = true;
+  }
   for (int k = 0; k < passes; ++k) {
     std::string S = "template." + std::to_string(k) + ".";
     float repeat = (float)M.meta(S + "repeat");
@@ -1631,7 +1636,7 @@ void templateEmbedding(Trunk& t, float* out) {
     if constexpr (std::is_same_v<T, half>) {
       static const int tmplC128Mask = getenv("AF3_TMPL_C128") ? atoi(getenv("AF3_TMPL_C128")) : 1;
       const bool modeOk = fp8TriHopper() ? ((tmplC128Mask & 1) != 0) : ((tmplC128Mask & 2) != 0);
-      if (lfmath::allowApprox() && modeOk && hopperKernels() && bf16Tensor() && Ct == 64 && nb > 0 &&
+      if (lfmath::allowApprox() && modeOk && !anyRealTmpl && hopperKernels() && bf16Tensor() && Ct == 64 && nb > 0 &&
           !tight && !sharded(t) && !M.flag("trunk.dialect.parallelPairformer") &&
           n >= h90Min() && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && !shortPair(pairs, 128)) {
         bool ok = true;
@@ -1922,6 +1927,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   int Bi = (int)std::max<size_t>(1, std::min<size_t>((size_t)(qhi - qlo), chunkLim / per));
   if (fusedOut90 && Bi > (int)std::max<size_t>(1, (size_t)CHUNK / per) && !roomFor((size_t)Bi * per * sizeof(T), {"opm.Pt"}))
     Bi = (int)std::max<size_t>(1, std::min<size_t>((size_t)(qhi - qlo), (size_t)CHUNK / per));
+  if (fusedOut90 && opm8 && Bi < qhi - qlo) {
+    const int rowsN = qhi - qlo, Bi4 = Bi & ~3;
+    if (Bi4 >= 4 && (rowsN + Bi4 - 1) / Bi4 == (rowsN + Bi - 1) / Bi) Bi = Bi4;
+  }
   T* P = scratch<T>("opm.Pt", (size_t)Bi * per);     // in T: the permute rounded it to T anyway
   T* Pp = fusedOut90 ? nullptr : scratch<T>("opm.Pp", (size_t)Bi * per);
   float* X = fusedOut90 ? nullptr : scratch<float>("opm.X", (size_t)Bi * n * C);
