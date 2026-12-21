@@ -1944,13 +1944,30 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // (Hopper FP8 e4m3 OPM: gopm::inK8 fuses LN + L/R proj + mask + transpose + e4m3 quant directly into
   // [n*O][Sp] for fp8GemmTN; AF3_OPM8=0 keeps the f16 path)
   bool opm8 = false;
-  int Sp8 = 0;
+  bool opm8Fused = false;
+  int Sp8 = 0, nPad8_8 = 0;
+  opmOut90::E8W opmW8{ nullptr, nullptr };
+  static const bool opmP8Env = !(getenv("AF3_OPM_P8") && !atoi(getenv("AF3_OPM_P8")));
   if constexpr (std::is_same_v<T, half>) {
     static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
     opm8 = opm8On && S > OPM_SHALLOW && !hasW(pre + ".leftProjectionBias") && gopm::hasPlain8(Cm, O, lnGiven != nullptr);
     // (pad contracted MSA length to 64: avoids cuBLASLt FP8 kernel drop on non-64-multiple k, RTXPRO6000 d21e53f; AF3_OPM8_PAD=16 off)
     static const int pad8 = [] { const int v = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64; return (v > 0 && v % 16 == 0) ? v : 64; }();   // (a positive multiple of 16: the 16-byte row stores)
     if (opm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
+    if (opm8 && opmP8Env && !lnGiven && !sharded(t) && !hasW(pre + ".rightProjectionBias")
+        && opmOut90::canRun(t.p16, n, O, C) && opm16Fused90::canRun8(t.p16, n, S, Cm, O, C)) {
+      const int spF = ((S + 127) / 128) * 128;
+      const int npF = ((n + 7) / 8) * 8;
+      if (roomFor((size_t)(npF + n) * O * spF, {"opm.lr8"})) {
+        opmOut90::E8W trialW = opmOut90::e8Weight(Wh(pre + ".outputW"));
+        if (trialW.w != nullptr) {
+          opmW8 = trialW;
+          opm8Fused = true;
+          Sp8 = spF;
+          nPad8_8 = npF;
+        }
+      }
+    }
   }
   // (64 MSA channels to 32 + 32, f16: the LayerNorm, the stacked projection and the mask in one kernel - gopmin.cuh)
   bool fusedIn = false;
@@ -1973,16 +1990,26 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   T* L = lr; T* R = lr ? (opm16Fused ? (lr + (size_t)nPad8 * O * Sp16) : (lr + rows * O)) : nullptr;
   if (opm8) {
     if constexpr (std::is_same_v<T, half>) {
-      uint8_t* lr8 = scratch<uint8_t>("opm.lr8", (size_t)2 * n * O * Sp8);
-      Lt8 = lr8; Rt8 = lr8 + (size_t)n * O * Sp8;
+      uint8_t* lr8 = scratch<uint8_t>("opm.lr8", opm8Fused ? ((size_t)(nPad8_8 + n) * O * Sp8) : ((size_t)2 * n * O * Sp8));
+      Lt8 = lr8; Rt8 = lr8 + (size_t)(opm8Fused ? nPad8_8 : n) * O * Sp8;
       std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                            {pre + ".rightProjection", Cm * O, false}});
-      gopm::runPlain8(t.msa, lnGiven,
-                      lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
-                      lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
-                      Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, 4.f,
-                      lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
-                      (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr);
+      if (opm8Fused) {
+        const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+        const int extra = shift > 5 ? (shift - 5) : 0;
+        const int shL = extra / 2, shR = extra - shL;
+        const float scL = std::ldexp(1.f, -shL), scR = std::ldexp(1.f, -shR);
+        gopm::runPlain8Trans(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
+                             Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, nPad8_8, scL, scR,
+                             lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr);
+      } else {
+        gopm::runPlain8(t.msa, lnGiven,
+                        lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
+                        lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
+                        Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, 4.f,
+                        lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
+                        (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr);
+      }
     }
   } else if (fusedIn) {
     if constexpr (std::is_same_v<T, half>) {
@@ -2076,6 +2103,20 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   }
   // in blocks of query rows i: P[(i,c),(j,e)] = sum_s L[s,i,c] R[s,j,e]
   if constexpr (std::is_same_v<T, half>) {
+    if (opm8Fused) {
+      const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+      const int extra = shift > 5 ? (shift - 5) : 0;
+      static const float pDiv = [] {
+        const float v = getenv("AF3_OPM_P8_DIV") ? (float)atof(getenv("AF3_OPM_P8_DIV")) : 8.f;
+        return std::isfinite(v) && v > 0.f ? v : 8.f;
+      }();
+      const float pScale = std::ldexp(1.f, -(shift - extra)) / pDiv;
+      const float up = std::ldexp(1.f, shift) * pDiv;
+      static LF_TLS unsigned* ovf = nullptr;
+      if (!ovf) { void* a = nullptr; CK(cudaGetSymbolAddress(&a, fl90::LF_FL_PVOVF)); ovf = (unsigned*)a; }
+      opm16Fused90::run8(Lt8, Rt8, opmW8, W(pre + ".outputB"), norm, pairBase(t), n, nPad8_8, Sp8, pScale, up, after, ovf);
+      return;
+    }
     if (opm16Fused) {
       const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
       const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
@@ -2089,8 +2130,6 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   size_t per = (size_t)n * O * O;
   bool fusedOut90 = false;
   if constexpr (std::is_same_v<T, half>) fusedOut90 = !sharded(t) && opmOut90::canRun(t.p16, n, O, C);
-  static const bool opmP8Env = !(getenv("AF3_OPM_P8") && !atoi(getenv("AF3_OPM_P8")));
-  opmOut90::E8W opmW8{ nullptr, nullptr };
   if constexpr (std::is_same_v<T, half>)
     if (opm8 && fusedOut90 && opmP8Env && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)
       opmW8 = opmOut90::e8Weight(Wh(pre + ".outputW"));
