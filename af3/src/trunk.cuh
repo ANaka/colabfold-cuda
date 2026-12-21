@@ -1727,10 +1727,11 @@ inline bool on(const Trunk& t, const std::string& P, int nb, int Ct, int Cq, boo
   if (!realMode() && !noTemplate(P)) return false;
   return ensure(P, nb);
 }
+// (inBf16 / outBf16, #656c / #656d: the fused entry has written the duplicated bf16 activation / the fused exit reads it)
 template <class T>
-inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb) {
+inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb, bool inBf16 = false, bool outBf16 = false) {
   const unsigned grid = (unsigned)((pairs + 7) / 8);
-  dupToBf16K<<<grid, 256, 0, STREAM>>>(act, pairs);
+  if (!inBf16) dupToBf16K<<<grid, 256, 0, STREAM>>>(act, pairs);
   {
     // (both put back as they were at the scope's end, whichever way it is left)
     struct Held { bool p16 = PAIR16, e8 = gout90::E8_HOLD; ~Held() { PAIR16 = p16; gout90::E8_HOLD = e8; } } held;
@@ -1738,7 +1739,7 @@ inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb
     gout90::E8_HOLD = realMode() == 1 && !noTemplate(P);
     for (int b = 0; b < nb; ++b) pairUpdates<T>(act, t.pairMask, t.n, 128, prefix(P, b), t.swap, t.divide, 4, false);
   }
-  undupToF32K<<<grid, 256, 0, STREAM>>>(act, pairs);
+  if (!outBf16) undupToF32K<<<grid, 256, 0, STREAM>>>(act, pairs);
 }
 }  // namespace tpad
 // ---- (#656: fable host driver, Gemini's kernels in tmpl64.cuh, ChatGPT's layout review) the template stack on native
@@ -1749,10 +1750,11 @@ inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb
 //   -> D16 flash (columns) -> goutTrans64
 // (the 128-channel chain's order and plane conventions: prod_T for the fused outgoing half, natural for the incoming), and
 // the result goes back to f32 for the stack's exit. Same maths as the old path at 16-bit precision; not the same bytes.
-// AF3_TMPL64=0 off (the default while under test), =1 on, =2 on with a check (the old path on a copy, relative L2 after
+// AF3_TMPL64=0 off, =1 on (default in 16a2), =2 on with a check (the old path on a copy, relative L2 after
 // every block - an eager pass only).
 #define TMPL64_AF3_HOST
 #include "tmpl64.cuh"
+#include "tmpl64_glue.cuh"
 namespace t64 {
 __global__ void __launch_bounds__(256, 8) pairToBf16K(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, size_t rows) {
   const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -1785,7 +1787,7 @@ inline bool on(const Trunk& t, const std::string& P, int nb, int Ct, int Cq, boo
   // (8-bit level 2 keeps the padded 128-channel e4m3 chain (tpad): it is the faster one there, this path +2.5 ms of trunk at
   // 600 tokens R10 on a GH200. AF3_TMPL64=3 takes this path in both modes)
   if (fp8TriHopper() && mode() != 3) return false;
-  static const int maxN = getenv("AF3_TMPL64_MAXN") ? atoi(getenv("AF3_TMPL64_MAXN")) : 1408;    // (2.3 GB of scratch at 1,400; not sized past it)
+  static const int maxN = getenv("AF3_TMPL64_MAXN") ? atoi(getenv("AF3_TMPL64_MAXN")) : 1408;    // (1.524 GB of scratch at 1,400 with alias on, 2.282 GB off; not sized past it)
   if (t.n < 128 || t.n > maxN || !hopperKernels() || !bf16Tensor() || !MASK_ALL_ONES) return false;
   if (RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED || tin90::LNH.want || M.flag("trunk.dialect.parallelPairformer")) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;       // (an overflow replay: the old path)
@@ -1793,8 +1795,66 @@ inline bool on(const Trunk& t, const std::string& P, int nb, int Ct, int Cq, boo
   for (int b = 0; b < nb; ++b) if (!tpad::shapesOk(P + "blocks." + std::to_string(b))) return false;
   return true;
 }
+// (#656c / #656d: the stack's exit and entry in one kernel each - Gemini's tmplExit64K / tmplEntry64K, tmpl64_glue.cuh.
+// Exit: LN, repeat, relu(x / templates), the 64 -> 128 projection and the add into the bf16 pair, read from the stack's
+// bf16 activation (was: cast to f32, tmplNormReluK, four TF32 GEMMs into an f32 chunk, four pair adds). Entry: LN(pair),
+// the 128 -> 64 query projection, the row and column terms, written bf16 (was: LN to f16, a GEMM to f32, addRowColumnK,
+// the cast). f32 LayerNorms and f32 sums as before; f16 operands on the tensor cores, their order of summation differs.
+// AF3_TMPL64_EXIT / AF3_TMPL64_ENTRY: 0 off, 1 on (default), 2 on with a check against the old
+// kernels (an eager pass only))
+inline int exitMode() { static const int m = getenv("AF3_TMPL64_EXIT") ? atoi(getenv("AF3_TMPL64_EXIT")) : 1; return m; }
+inline int entryMode() { static const int m = getenv("AF3_TMPL64_ENTRY") ? atoi(getenv("AF3_TMPL64_ENTRY")) : 1; return m; }
+inline __nv_bfloat16* pairBuf(size_t pairs) { return scratch<__nv_bfloat16>("tmpl.t64.pair", pairs * 64); }
+// (the exit's check: sum (a - b)^2 and sum (b - base)^2, the error against the size of the update)
+__global__ void diffUpdK(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, const __nv_bfloat16* __restrict__ base,
+                         size_t n, double* __restrict__ acc) {
+  double d2 = 0., u2 = 0.;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const double x = __bfloat162float(a[i]), y = __bfloat162float(b[i]), z = __bfloat162float(base[i]);
+    d2 += (x - y) * (x - y); u2 += (y - z) * (y - z);
+  }
+  atomicAdd(acc, d2); atomicAdd(acc + 1, u2);
+}
+inline void report(const char* what, size_t elems) {
+  double* acc = scratch<double>("tmpl.t64.acc", 2);
+  double h[2];
+  CK(cudaMemcpyAsync(h, acc, 16, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  fprintf(stderr, "t64 %s check: rel L2 %.3e (ref rms %.4g)\n", what, sqrt(h[0] / (h[1] > 0. ? h[1] : 1.)), sqrt(h[1] / (double)elems));
+}
+inline void entryCheck(const float* act, size_t pairs) {      // (act: the old entry's f32 activation)
+  float* mine = scratch<float>("tmpl.t64.mine", pairs * 64);
+  double* acc = scratch<double>("tmpl.t64.acc", 2);
+  pairToF32K<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(pairBuf(pairs), mine, pairs);
+  CK(cudaMemsetAsync(acc, 0, 16, STREAM));
+  diffSqK<<<1024, 256, 0, STREAM>>>(mine, act, pairs * 64, acc);
+  report("entry", pairs * 64);
+}
+inline void exitFused(Trunk& t, float* act, size_t pairs, const std::string& P, float repeat, float invT) {
+  using B16 = __nv_bfloat16;
+  B16* p64 = pairBuf(pairs);
+  B16* pair = reinterpret_cast<B16*>(t.pair);
+  const bool chk = exitMode() == 2 && !capturingNow();
+  B16 *base = nullptr, *refp = nullptr;
+  if (chk) {            // (the old exit on a copy of the pair; act is free here, the stack's result lives in p64)
+    base = scratch<B16>("tmpl.t64.xbase", pairs * 128); refp = scratch<B16>("tmpl.t64.xref", pairs * 128);
+    CK(cudaMemcpyAsync(base, pair, pairs * 128 * 2, cudaMemcpyDeviceToDevice, STREAM));
+    CK(cudaMemcpyAsync(refp, pair, pairs * 128 * 2, cudaMemcpyDeviceToDevice, STREAM));
+    pairToF32K<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(p64, act, pairs);
+    tmplNormReluK<64><<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, invT);
+    linearIntoPair<float>(act, reinterpret_cast<float*>(refp), true, 0, pairs, 64, 128, P + "outputLinear");
+  }
+  tmpl64_glue::launchExit64<false>(p64, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), Wh(P + "outputLinear"), pair, repeat, invT, pairs);
+  if (chk) {
+    double* acc = scratch<double>("tmpl.t64.acc", 2);
+    CK(cudaMemsetAsync(acc, 0, 16, STREAM));
+    diffUpdK<<<1024, 256, 0, STREAM>>>(pair, refp, base, pairs * 128, acc);
+    report("exit", pairs * 128);
+  }
+}
+// (inBf16: the entry kernel has written the bf16 activation; outBf16: the exit kernel reads it - no casts)
 template <class T>
-inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb) {
+inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb, bool inBf16 = false, bool outBf16 = false) {
   using B16 = __nv_bfloat16;
   const int n = t.n;
   const int Lp = trianglePlaneSize(n, 64);
@@ -1821,8 +1881,9 @@ inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb
   const bool check = mode() == 2 && !capturingNow();
   float* ref = check ? scratch<float>("tmpl.t64.ref", pairs * 64) : nullptr;
   float* mine = check ? scratch<float>("tmpl.t64.mine", pairs * 64) : nullptr;
-  if (check) CK(cudaMemcpyAsync(ref, act, pairs * 64 * 4, cudaMemcpyDeviceToDevice, STREAM));
-  pairToBf16K<<<grid, 256, 0, STREAM>>>(act, p64, pairs);
+  if (check && !inBf16) CK(cudaMemcpyAsync(ref, act, pairs * 64 * 4, cudaMemcpyDeviceToDevice, STREAM));
+  if (check && inBf16) pairToF32K<<<grid, 256, 0, STREAM>>>(p64, ref, pairs);
+  if (!inBf16) pairToBf16K<<<grid, 256, 0, STREAM>>>(act, p64, pairs);
   for (int blk = 0; blk < nb; ++blk) {
     const std::string B = P + "blocks." + std::to_string(blk);
     const std::string TO = B + ".triangleMultiplicationOutgoing", TI = B + ".triangleMultiplicationIncoming";
@@ -1865,7 +1926,7 @@ inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb
               sqrt(h[1] / ((double)pairs * 64)));
     }
   }
-  pairToF32K<<<grid, 256, 0, STREAM>>>(p64, act, pairs);
+  if (!outBf16) pairToF32K<<<grid, 256, 0, STREAM>>>(p64, act, pairs);
 }
 }  // namespace t64
 template <class T>
@@ -1950,11 +2011,21 @@ void templateEmbedding(Trunk& t, float* out) {
   float* rc = scratch<float>("tmpl.rc", 2 * (size_t)n * Ct); float* row = rc, *col = rc + (size_t)n * Ct;
   int nb = 0; while (M.has(P + "blocks." + std::to_string(nb) + ".pairTransition.transition1")) ++nb;
   bool reluDone = false;     // (#316: the sum already relu'd and divided)
+  bool exitDone = false;     // (#656c: and projected into the pair)
+  // (#656: nothing in the gate depends on the slot, so the pass's entry can know it)
+  const bool want64 = !parked && t64::on<T>(t, P, nb, Ct, Cq, tight, outer);
+  const bool wantPad = !want64 && !parked && tpad::on<T>(t, P, nb, Ct, Cq, tight, outer);
   for (int k = 0; k < passes; ++k) {
     std::string S = "template." + std::to_string(k) + ".";
     float repeat = (float)M.meta(S + "repeat");
     if (repeat == 0.f) continue;                // a slot weighed zero (boltz2's empty ones)
-    if (tight || queryDirect) queryInto(act);
+    // (#656d: the query term, the row and column terms and the cast to bf16 in one kernel where the native 64-channel
+    // stack runs, the query is made per pass and the slot has no template geometry - real templates keep the old entry)
+    const bool entry64 = (want64 || wantPad) && t64::entryMode() && queryDirect && !fused && !M.has(S + "distogramBin") && !hasW(P + "templateFeatureBias")
+                         && t.p16 && pairSrc == t.pair && lenW(P + "templatePairEmbedding8") == (size_t)Cq * Ct;
+    const bool entryChk = entry64 && want64 && t64::entryMode() == 2 && !capturingNow();
+    if (entry64 && !entryChk) {}
+    else if (tight || queryDirect) queryInto(act);
     else CK(cudaMemcpyAsync(act, query, pairs * Ct * 4, cudaMemcpyDeviceToDevice, STREAM));
     if (fused) {
       // the exporter's sparse rows scattered back into the dense [pairs, width] matrix, then the same projection
@@ -1969,7 +2040,14 @@ void templateEmbedding(Trunk& t, float* out) {
       onehotK<<<blocks((size_t)n * 31), 256, 0, STREAM>>>(Idev(S + "aatype"), oh, n, 31);   // on the device: capturable
       linear<float, float>(oh, row, n, 31, Ct, P + "templatePairEmbedding2");
       linear<float, float>(oh, col, n, 31, Ct, P + "templatePairEmbedding3");
-      addRowColumnK<<<blocks((Ct & 3) == 0 ? (pairs * (Ct >> 2)) : (pairs * Ct)), 256, 0, STREAM>>>(actBase, row, col, n, Ct, hf * Ct, (hf + pairs) * Ct);
+      if (entry64 && want64) tmpl64_glue::launchEntry64<false, false>(reinterpret_cast<const __nv_bfloat16*>(t.pair), W(P + "queryEmbeddingNormScale"),
+                             W(P + "queryEmbeddingNormOffset"), Wh(P + "templatePairEmbedding8"), row, col, nullptr, t64::pairBuf(pairs), n, pairs);
+      // (the pad: [y | y] in bf16, the size of the f32 activation it replaces, written where tpad::run expects it)
+      if (entry64 && wantPad) tmpl64_glue::launchEntry64<true, false>(reinterpret_cast<const __nv_bfloat16*>(t.pair), W(P + "queryEmbeddingNormScale"),
+                             W(P + "queryEmbeddingNormOffset"), Wh(P + "templatePairEmbedding8"), row, col, nullptr,
+                             reinterpret_cast<__nv_bfloat16*>(act), n, pairs);
+      if (!entry64 || entryChk) addRowColumnK<<<blocks((Ct & 3) == 0 ? (pairs * (Ct >> 2)) : (pairs * Ct)), 256, 0, STREAM>>>(actBase, row, col, n, Ct, hf * Ct, (hf + pairs) * Ct);
+      if (entryChk) t64::entryCheck(act, pairs);
       if (M.has(S + "distogramBin")) {
         int bins = (int)(lenW(P + "templatePairEmbedding0") / Ct);
         if (M.len(S + "distogramBin") != allPairs || (int)M.meta(S + "distogramBins") != bins) {
@@ -1991,10 +2069,14 @@ void templateEmbedding(Trunk& t, float* out) {
     if (shareParked) { parkShare(t); out = nullptr; }
     // (fable #556: the blocks through the 128-channel chain on a duplicated activation - tpad, above)
     // (#656: the blocks on the native 64-channel kernels - t64, above; it goes first where both apply)
-    const bool run64 = !shareParked && !parked && t64::on<T>(t, P, nb, Ct, Cq, tight, outer);
-    if (run64) t64::run<T>(t, act, pairs, P, nb);
-    const bool padRun = !run64 && !shareParked && !parked && tpad::on<T>(t, P, nb, Ct, Cq, tight, outer);
-    if (padRun) tpad::run<T>(t, act, pairs, P, nb);
+    const bool run64 = !shareParked && want64;
+    // (#656c: the fused exit under #316's conditions - one pass that counts, unmasked - into the trunk's own bf16 pair)
+    const bool padRun = !run64 && !shareParked && wantPad;
+    const bool exit64 = (run64 || padRun) && t64::exitMode() && live == 1 && out == t.pair && t.p16 && !(getenv("AF3_TMPL_NR") && !atoi(getenv("AF3_TMPL_NR")))
+                        && !(M.flag("trunk.dialect.chaiTemplates") && (M.has(S + "coverageMask2d") || M.has(S + "pseudoBetaMask2d")))
+                        && lenW(P + "outputLinear") == (size_t)Ct * Cq;
+    if (run64) t64::run<T>(t, act, pairs, P, nb, entry64, exit64);
+    if (padRun) tpad::run<T>(t, act, pairs, P, nb, entry64, exit64);
     for (int b = 0; b < (padRun || run64 ? 0 : nb); ++b) {
       std::string B = P + "blocks." + std::to_string(b);
       int factor = (int)(lenW(B + ".pairTransition.transition1") / ((size_t)Ct * Ct * 2));
@@ -2012,10 +2094,17 @@ void templateEmbedding(Trunk& t, float* out) {
     static const bool tmplNR = !(getenv("AF3_TMPL_NR") && !atoi(getenv("AF3_TMPL_NR")));
     const bool chaiMask = M.flag("trunk.dialect.chaiTemplates") && (M.has(S + "coverageMask2d") || M.has(S + "pseudoBetaMask2d"));
     const bool fusedNR = tmplNR && live == 1 && !parked && !tight && !sharded(t) && !chaiMask && (Ct == 64 || Ct == 128);
+    if (exit64 && !fusedNR) { fprintf(stderr, "t64: the fused exit without the fused norm\n"); lfExit(1); }
     if (fusedNR) {
       const unsigned nb = (unsigned)((pairs + 7) / 8);
       const float s = 1.f / (1e-7f + templates);
-      if (Ct == 64) tmplNormReluK<64><<<nb, 256, 0, STREAM>>>(act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, s);
+      if (exit64 && run64) { t64::exitFused(t, act, pairs, P, repeat, s); exitDone = true; }
+      else if (exit64) {      // (the pad's: the first copy of [y | y])
+        tmpl64_glue::launchExit64<true>(reinterpret_cast<const __nv_bfloat16*>(act), W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"),
+                                        Wh(P + "outputLinear"), reinterpret_cast<__nv_bfloat16*>(t.pair), repeat, s, pairs);
+        exitDone = true;
+      }
+      else if (Ct == 64) tmplNormReluK<64><<<nb, 256, 0, STREAM>>>(act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, s);
       else tmplNormReluK<128><<<nb, 256, 0, STREAM>>>(act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, s);
       reluDone = true;
       continue;     // (live == 1: the pass loop's last that counts - nothing below applies to it)
@@ -2052,7 +2141,7 @@ void templateEmbedding(Trunk& t, float* out) {
   if (summed16) linearIntoPair<half>(summed16, out, t.p16 && out == t.pair, 0, pairs, Ct, Cq, P + "outputLinear");
   else {
     if (!reluDone) reluScaleK<<<blocks(((pairs * Ct) & 3) == 0 ? ((pairs * Ct) >> 2) : (pairs * Ct)), 256, 0, STREAM>>>(summed, 1.f / (1e-7f + templates), pairs * Ct);
-    linearIntoPair<float>(summed, out, t.p16 && out == t.pair, 0, pairs, Ct, Cq, P + "outputLinear");
+    if (!exitDone) linearIntoPair<float>(summed, out, t.p16 && out == t.pair, 0, pairs, Ct, Cq, P + "outputLinear");
   }
   if (tight) releaseScratch({ "p16." });     // (not held into the next pass's template stack, which binds there)
   if (giveBack) { mg::release({ "sh.tz", "sh.bg", "sh.biasg" }); if (zTBytes) t.zTS = &mg::shared("sh.zT", zTBytes); }
