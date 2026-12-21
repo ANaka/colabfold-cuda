@@ -2208,7 +2208,8 @@ template <int LAST>
 static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, bool usePdl) {
   constexpr size_t SMEM = 198704;
   static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
-  static const bool flSplit16 = getenv("AF3_FL_SPLIT16") ? (atoi(getenv("AF3_FL_SPLIT16")) != 0) : false;
+  static const int flSplit16Env = getenv("AF3_FL_SPLIT16") ? atoi(getenv("AF3_FL_SPLIT16")) : -1;
+  const bool flSplit16 = (flSplit16Env >= 0) ? (flSplit16Env != 0) : (sms >= 132);
   static const int fl16KvFirst = getenv("AF3_FL16_KVFIRST") ? atoi(getenv("AF3_FL16_KVFIRST")) : 1;
   static const int fl16_3w = getenv("AF3_FL16_3W") ? atoi(getenv("AF3_FL16_3W")) : (sms >= 132 ? 1 : 0);
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
@@ -2341,7 +2342,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   BalSched bal = balOn ? computeBalSched(p.n, p.items, grid) : BalSched{};
   const int kvFirstVal = flKvFirst >= 0 ? flKvFirst : (useV8tPack ? 0 : 1);
   bal.kvFirst = (fl8_3w >= 2 || (fl8_3w == 1 && useApprox)) ? 3 : kvFirstVal;
-  const bool doSplit8 = (flSplit8 >= 0) ? (flSplit8 != 0) : useV8tPack;
+  const bool doSplit8 = (flSplit8 >= 0) ? (flSplit8 != 0) : (useV8tPack || sms >= 132);
   SplitTail st = doSplit8 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   static const int fl8_1f = getenv("AF3_FL8_1F") ? atoi(getenv("AF3_FL8_1F")) : 1;
   static const int fl8Qwg = getenv("AF3_FL8_QWG") ? atoi(getenv("AF3_FL8_QWG")) : -1;

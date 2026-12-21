@@ -1382,6 +1382,53 @@ __global__ void extract128Bf16To64F32K(const __nv_bfloat16* __restrict__ src, fl
   float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&in2.y));
   reinterpret_cast<float4*>(dst + r * 64)[c4] = make_float4(a.x, a.y, b.x, b.y);
 }
+// Fused template entry: addRowColumnK + (BF16 convert or 64->128 BF16 duplicate), byte-exact.
+template <bool Pad>
+__global__ void __launch_bounds__(256, 8) templateEntry64K(
+    const float* __restrict__ query, const float* __restrict__ row, const float* __restrict__ col,
+    __nv_bfloat16* __restrict__ out, int n) {
+  const size_t p = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const size_t total = (size_t)n * n;
+  if (p >= total) return;
+  const int lane = threadIdx.x & 31;
+  const int i = (int)(p / (size_t)n), j = (int)(p - (size_t)i * (size_t)n);
+  const float2 a = reinterpret_cast<const float2*>(query)[p * 32 + lane];
+  const float2 r = reinterpret_cast<const float2*>(row)[(size_t)j * 32 + lane];
+  const float2 c = reinterpret_cast<const float2*>(col)[(size_t)i * 32 + lane];
+  const __nv_bfloat162 h = __floats2bfloat162_rn(a.x + (r.x + c.x), a.y + (r.y + c.y));
+  auto dst = reinterpret_cast<__nv_bfloat162*>(out) + p * (Pad ? 64 : 32);
+  dst[lane] = h;
+  if constexpr (Pad) dst[lane + 32] = h;
+}
+// Fused single-live-template exit: optional BF16/stride-128 read + 64-ch LayerNorm + repeat + ReLU(divisor), byte-exact.
+template <class T, int Stride = 64>
+__global__ void __launch_bounds__(256, 8) templateExit64K(
+    const T* __restrict__ in, float* __restrict__ out, size_t rows,
+    const float* __restrict__ scale, const float* __restrict__ offset, float repeat, float divisor) {
+  const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const int lane = threadIdx.x & 31;
+  float x[2], sum = 0.f, sq = 0.f;
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    x[k] = toF(in[row * Stride + lane + 32 * k]);
+    sum += x[k];
+    sq += x[k] * x[k];
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    sum += __shfl_xor_sync(~0u, sum, o);
+    sq += __shfl_xor_sync(~0u, sq, o);
+  }
+  const float mean = sum / 64.f, inv = rsqrtf(sq / 64.f - mean * mean + 1e-5f);
+  __syncwarp();
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const int c = lane + 32 * k;
+    const float v = (x[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c);
+    out[row * 64 + c] = fmaxf(0.f, (repeat * v) * divisor);
+  }
+}
 __global__ void tmplDupVec64K(const float* src, float* dst, float s) {
   int i = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < 128) dst[i] = s * src[i & 63];
@@ -1593,12 +1640,40 @@ void templateEmbedding(Trunk& t, float* out) {
     std::string Sp = "template." + std::to_string(kp) + ".";
     if (M.meta(Sp + "repeat") != 0. && M.has(Sp + "distogramBin")) anyRealTmpl = true;
   }
+  static const bool tmplFuseIo = !(getenv("AF3_TMPL_FUSE_IO") && !atoi(getenv("AF3_TMPL_FUSE_IO")));
+  bool canUseC128 = false;
+  if constexpr (std::is_same_v<T, half>) {
+    static const int tmplC128Mask = getenv("AF3_TMPL_C128") ? atoi(getenv("AF3_TMPL_C128")) : 1;
+    const bool modeOk = fp8TriHopper() ? ((tmplC128Mask & 1) != 0) : ((tmplC128Mask & 2) != 0);
+    if (lfmath::allowApprox() && modeOk && !anyRealTmpl && hopperKernels() && bf16Tensor() && Ct == 64 && nb > 0 &&
+        !tight && !sharded(t) && !M.flag("trunk.dialect.parallelPairformer") &&
+        n >= h90Min() && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && !shortPair(pairs, 128)) {
+      bool ok = true;
+      for (int b = 0; b < nb && ok; ++b) {
+        const std::string B = P + "blocks." + std::to_string(b);
+        ok = M.has(B + ".pairAttention1.heads") && (int)M.meta(B + ".pairAttention1.heads") == 4 &&
+             (int)M.meta(B + ".pairAttention1.dimension") == 16 &&
+             hasW(B + ".pairTransition.transition1") && lenW(B + ".pairTransition.transition1") == (size_t)2 * 64 * 128 &&
+             lenW(B + ".triangleMultiplicationOutgoing.projection") == (size_t)2 * 64 * 64 &&
+             lenW(B + ".triangleMultiplicationIncoming.projection") == (size_t)2 * 64 * 64 &&
+             !hasW(B + ".pairAttention1.gatingQueryBias") && !hasW(B + ".pairAttention1.outputProjectionBias") &&
+             !hasW(B + ".pairAttention2.gatingQueryBias") && !hasW(B + ".pairAttention2.outputProjectionBias") &&
+             !isDeadTriangle(B + ".triangleMultiplicationOutgoing") && !isDeadTriangle(B + ".triangleMultiplicationIncoming") &&
+             !isDeadGridAttention(B + ".pairAttention1") && !isDeadGridAttention(B + ".pairAttention2") &&
+             !isDeadTransition(B + ".pairTransition");
+      }
+      if (ok && ensureTemplateC128Weights(P, nb)) canUseC128 = true;
+    }
+  }
+  bool fusedExit = false;
   for (int k = 0; k < passes; ++k) {
     std::string S = "template." + std::to_string(k) + ".";
     float repeat = (float)M.meta(S + "repeat");
     if (repeat == 0.f) continue;                // a slot weighed zero (boltz2's empty ones)
     if (tight || queryDirect) queryInto(act);
     else CK(cudaMemcpyAsync(act, query, pairs * Ct * 4, cudaMemcpyDeviceToDevice, STREAM));
+    const bool simpleEntry = tmplFuseIo && canUseC128 && !fused && !M.has(S + "distogramBin") &&
+                             !hasW(P + "templateFeatureBias") && !outer && hf == 0;
     if (fused) {
       // the exporter's sparse rows scattered back into the dense [pairs, width] matrix, then the same projection
       int K = (int)M.meta(S + "featuresK");
@@ -1612,17 +1687,19 @@ void templateEmbedding(Trunk& t, float* out) {
       onehotK<<<blocks((size_t)n * 31), 256, 0, STREAM>>>(Idev(S + "aatype"), oh, n, 31);   // on the device: capturable
       linear<float, float>(oh, row, n, 31, Ct, P + "templatePairEmbedding2");
       linear<float, float>(oh, col, n, 31, Ct, P + "templatePairEmbedding3");
-      addRowColumnK<<<blocks((Ct & 3) == 0 ? (pairs * (Ct >> 2)) : (pairs * Ct)), 256, 0, STREAM>>>(actBase, row, col, n, Ct, hf * Ct, (hf + pairs) * Ct);
-      if (M.has(S + "distogramBin")) {
-        int bins = (int)(lenW(P + "templatePairEmbedding0") / Ct);
-        if (M.len(S + "distogramBin") != allPairs || (int)M.meta(S + "distogramBins") != bins) {
-          fprintf(stderr, "%sdistogram: %zu pairs of %d bins, not %zu of %d\n", S.c_str(), M.len(S + "distogramBin"),
-                  (int)M.meta(S + "distogramBins"), allPairs, bins); lfExit(1);
+      if (!simpleEntry) {
+        addRowColumnK<<<blocks((Ct & 3) == 0 ? (pairs * (Ct >> 2)) : (pairs * Ct)), 256, 0, STREAM>>>(actBase, row, col, n, Ct, hf * Ct, (hf + pairs) * Ct);
+        if (M.has(S + "distogramBin")) {
+          int bins = (int)(lenW(P + "templatePairEmbedding0") / Ct);
+          if (M.len(S + "distogramBin") != allPairs || (int)M.meta(S + "distogramBins") != bins) {
+            fprintf(stderr, "%sdistogram: %zu pairs of %d bins, not %zu of %d\n", S.c_str(), M.len(S + "distogramBin"),
+                    (int)M.meta(S + "distogramBins"), allPairs, bins); lfExit(1);
+          }
+          templateGeometryK<<<blocks((Ct & 3) == 0 ? (pairs * (Ct >> 2)) : (pairs * Ct)), 256, 0, STREAM>>>(actBase, Idev(S + "distogramBin"), Fdev(S + "pseudoBetaMask2d"),
+            Fdev(S + "unitVector"), Fdev(S + "backboneMask2d"), W(P + "templatePairEmbedding0"), W(P + "templatePairEmbedding1"),
+            W(P + "templatePairEmbedding4"), W(P + "templatePairEmbedding5"), W(P + "templatePairEmbedding6"),
+            W(P + "templatePairEmbedding7"), hf + pairs, Ct, hf * Ct);
         }
-        templateGeometryK<<<blocks((Ct & 3) == 0 ? (pairs * (Ct >> 2)) : (pairs * Ct)), 256, 0, STREAM>>>(actBase, Idev(S + "distogramBin"), Fdev(S + "pseudoBetaMask2d"),
-          Fdev(S + "unitVector"), Fdev(S + "backboneMask2d"), W(P + "templatePairEmbedding0"), W(P + "templatePairEmbedding1"),
-          W(P + "templatePairEmbedding4"), W(P + "templatePairEmbedding5"), W(P + "templatePairEmbedding6"),
-          W(P + "templatePairEmbedding7"), hf + pairs, Ct, hf * Ct);
       }
     }
     // chai-1's fused projection's bias, once on the stack's input (af3-any-model FUSED_TEMPLATE_FEATURE_BIAS)
@@ -1632,40 +1709,25 @@ void templateEmbedding(Trunk& t, float* out) {
     // it - 12,350 tokens on 4 ran out here)
     const bool shareParked = live == 1 && tight && out == t.pair && sharded(t);
     if (shareParked) { parkShare(t); out = nullptr; }
+    const bool chaiMask = M.flag("trunk.dialect.chaiTemplates") && (M.has(S + "coverageMask2d") || M.has(S + "pseudoBetaMask2d"));
+    const bool canFuseExit = tmplFuseIo && Ct == 64 && live == 1 && !outer && !parked && !shareParked && !chaiMask;
+    const float divisor = 1.f / (1e-7f + templates);
     bool usedC128 = false;
+    __nv_bfloat16* act128 = nullptr;
     if constexpr (std::is_same_v<T, half>) {
-      static const int tmplC128Mask = getenv("AF3_TMPL_C128") ? atoi(getenv("AF3_TMPL_C128")) : 1;
-      const bool modeOk = fp8TriHopper() ? ((tmplC128Mask & 1) != 0) : ((tmplC128Mask & 2) != 0);
-      if (lfmath::allowApprox() && modeOk && !anyRealTmpl && hopperKernels() && bf16Tensor() && Ct == 64 && nb > 0 &&
-          !tight && !sharded(t) && !M.flag("trunk.dialect.parallelPairformer") &&
-          n >= h90Min() && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && !shortPair(pairs, 128)) {
-        bool ok = true;
-        for (int b = 0; b < nb && ok; ++b) {
-          const std::string B = P + "blocks." + std::to_string(b);
-          ok = M.has(B + ".pairAttention1.heads") && (int)M.meta(B + ".pairAttention1.heads") == 4 &&
-               (int)M.meta(B + ".pairAttention1.dimension") == 16 &&
-               hasW(B + ".pairTransition.transition1") && lenW(B + ".pairTransition.transition1") == (size_t)2 * 64 * 128 &&
-               lenW(B + ".triangleMultiplicationOutgoing.projection") == (size_t)2 * 64 * 64 &&
-               lenW(B + ".triangleMultiplicationIncoming.projection") == (size_t)2 * 64 * 64 &&
-               !hasW(B + ".pairAttention1.gatingQueryBias") && !hasW(B + ".pairAttention1.outputProjectionBias") &&
-               !hasW(B + ".pairAttention2.gatingQueryBias") && !hasW(B + ".pairAttention2.outputProjectionBias") &&
-               !isDeadTriangle(B + ".triangleMultiplicationOutgoing") && !isDeadTriangle(B + ".triangleMultiplicationIncoming") &&
-               !isDeadGridAttention(B + ".pairAttention1") && !isDeadGridAttention(B + ".pairAttention2") &&
-               !isDeadTransition(B + ".pairTransition");
+      if (canUseC128) {
+        act128 = scratch<__nv_bfloat16>("tmpl.act128", pairs * 128);
+        if (simpleEntry) templateEntry64K<true><<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(act, row, col, act128, n);
+        else dup64To128Bf16K<<<blocks(pairs * 16), 256, 0, STREAM>>>(act, act128, pairs);
+        const bool was16 = PAIR16;
+        PAIR16 = true;
+        for (int b = 0; b < nb; ++b) {
+          std::string B128 = P + "blocks." + std::to_string(b) + "~c128";
+          pairUpdates<T>(reinterpret_cast<float*>(act128), t.pairMask, n, 128, B128, t.swap, t.divide, 4, false);
         }
-        if (ok && ensureTemplateC128Weights(P, nb)) {
-          __nv_bfloat16* act128 = scratch<__nv_bfloat16>("tmpl.act128", pairs * 128);
-          dup64To128Bf16K<<<blocks(pairs * 16), 256, 0, STREAM>>>(act, act128, pairs);
-          const bool was16 = PAIR16;
-          PAIR16 = true;
-          for (int b = 0; b < nb; ++b) {
-            std::string B128 = P + "blocks." + std::to_string(b) + "~c128";
-            pairUpdates<T>(reinterpret_cast<float*>(act128), t.pairMask, n, 128, B128, t.swap, t.divide, 4, false);
-          }
-          PAIR16 = was16;
-          extract128Bf16To64F32K<<<blocks(pairs * 16), 256, 0, STREAM>>>(act128, act, pairs);
-          usedC128 = true;
-        }
+        PAIR16 = was16;
+        if (!canFuseExit) extract128Bf16To64F32K<<<blocks(pairs * 16), 256, 0, STREAM>>>(act128, act, pairs);
+        usedC128 = true;
       }
     }
     if (!usedC128) {
@@ -1679,6 +1741,14 @@ void templateEmbedding(Trunk& t, float* out) {
         else { TIGHT_STACK = tight; pairUpdates<T>(act, t.pairMask, n, Ct, B, t.swap, t.divide, factor, tight); TIGHT_STACK = false; }
       }
     }
+    if (canFuseExit) {
+      if (usedC128) templateExit64K<__nv_bfloat16, 128><<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(
+          act128, act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, divisor);
+      else templateExit64K<float, 64><<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(
+          act, act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, divisor);
+      fusedExit = true;
+      continue;
+    }
     if (outer) addK<<<blocks(pairs * Ct), 256, 0, STREAM>>>(act, before, pairs * Ct);
     // in place: act is the pass's own and is written afresh by the next (one warp a row, each lane
     // reading an element before writing it)
@@ -1686,7 +1756,7 @@ void templateEmbedding(Trunk& t, float* out) {
     // chai masks each template's output by template_mask_i & template_mask_j: a resolved, aligned residue both ends, the
     // CB or not and across chains (its trunk ANDs template_input_masks with token_pair_mask only) - coverageMask2d from
     // the featuriser; an export from before it carries only the pseudo-beta mask (CB both ends, same chain)
-    if (M.flag("trunk.dialect.chaiTemplates") && (M.has(S + "coverageMask2d") || M.has(S + "pseudoBetaMask2d"))) {
+    if (chaiMask) {
       const std::string mask = S + (M.has(S + "coverageMask2d") ? "coverageMask2d" : "pseudoBetaMask2d");
       scaleRowsK<float><<<blocks(pairs * Ct), 256, 0, STREAM>>>(act, Fdev(mask) + hf, pairs, Ct);
     }
@@ -1713,7 +1783,7 @@ void templateEmbedding(Trunk& t, float* out) {
   // divided by every slot (not the real ones), relu, projected (parked: already, and from f16)
   if (summed16) linearIntoPair<half>(summed16, out, t.p16 && out == t.pair, 0, pairs, Ct, Cq, P + "outputLinear");
   else {
-    reluScaleK<<<blocks(((pairs * Ct) & 3) == 0 ? ((pairs * Ct) >> 2) : (pairs * Ct)), 256, 0, STREAM>>>(summed, 1.f / (1e-7f + templates), pairs * Ct);
+    if (!fusedExit) reluScaleK<<<blocks(((pairs * Ct) & 3) == 0 ? ((pairs * Ct) >> 2) : (pairs * Ct)), 256, 0, STREAM>>>(summed, 1.f / (1e-7f + templates), pairs * Ct);
     linearIntoPair<float>(summed, out, t.p16 && out == t.pair, 0, pairs, Ct, Cq, P + "outputLinear");
   }
   if (tight) releaseScratch({ "p16." });     // (not held into the next pass's template stack, which binds there)
