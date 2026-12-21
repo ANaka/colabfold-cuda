@@ -4335,7 +4335,7 @@ __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8(const __grid_con
 }
 
 // ---- (#544, Gemini/ChatGPT) HACC + zero-reload fy + 4x m64n128k32 Win form of toutgTin90K8 ----
-// Strictly gated on allowApprox2() && !PV_HACC_OFF && !PV_HACC_HOLD && L >= AF3_TT8_MIN (default 768; AF3_TT8_HACC=0 off).
+// Strictly gated on allowApprox2() && !PV_HACC_OFF && !PV_HACC_HOLD && L >= AF3_TT8_MIN (default 384; AF3_TT8_HACC=0 off).
 // Cuts QGMMA count in half (48 -> 24, all full N=128 f16-accum) and eliminates all 8 ldmatrix.x4 reloads of sP.
 template <int PROD_MODE = 0>
 __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8H(const __grid_constant__ ParamsTT8 p) {
@@ -4700,7 +4700,7 @@ inline int tt8HaccEnv() {
   return v;
 }
 inline int tt8HaccMin() {
-  static const int v = [] { const char* s = getenv("AF3_TT8_MIN"); return s ? atoi(s) : 768; }();
+  static const int v = [] { const char* s = getenv("AF3_TT8_MIN"); return s ? atoi(s) : 384; }();
   return v;
 }
 

@@ -8756,7 +8756,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       static const bool rb16 = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
       const int qt = (n + BK - 1) / BK;
       const int last = (n - 1) % BK + 1;
-      if (d16Opt && sms >= 114 && qt >= 7) {
+      // (#653, claude q620) The 4x2 stream form from 4 query tiles (193 tokens) at level 2, where the resident forms ran below 16:
+      // GH200 16a2 warm trunk R10: 200 -0.55 ms (8/8 pairs), 400 -1.2, 600 -2.2, 800 -10.5 (-0.5%). It takes the 2-op exp fold, so
+      // the bytes change: other levels, a PV_HACC_OFF / HOLD replay and AF3_FL_D16_4X2=0/1 or AF3_FL_D16_PIPE=0 keep the old bound,
+      // whatever AF3_FL_D16_4X2_MINQT (4..16 at level 2; 16: as before) says
+      static const int d16_4x2 = getenv("AF3_FL_D16_4X2") ? atoi(getenv("AF3_FL_D16_4X2")) : 2; // 0=off, 1=QT16, 2=QT>=d16MinQt
+      static const int d16MinQtEnv = getenv("AF3_FL_D16_4X2_MINQT") ? std::min(16, std::max(4, atoi(getenv("AF3_FL_D16_4X2_MINQT")))) : 4;
+      const int d16MinQt = (use192sLevel2() && d16Pipe && d16_4x2 >= 2) ? d16MinQtEnv : 16;
+      if (d16Opt && sms >= 114 && qt >= std::min(7, d16MinQt)) {
         const int pairs = heads * qt;
         const int sets = pairs > 0 ? (sms / pairs) : 0;
         const int spare = sms - sets * pairs;
@@ -8789,8 +8796,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           else if (last <= 48) launchLongRb(btTag, nstTag, std::integral_constant<int, 48>{});
           else launchLongRb(btTag, nstTag, std::integral_constant<int, BK>{});
         };
-        static const int d16_4x2 = getenv("AF3_FL_D16_4X2") ? atoi(getenv("AF3_FL_D16_4X2")) : 2; // 0=off, 1=QT16, 2=QT>=16
-        if (d16Pipe && ((d16_4x2 == 1 && qt == 16) || (d16_4x2 >= 2 && qt >= 16))) {
+        if (d16Pipe && ((d16_4x2 == 1 && qt == 16) || (d16_4x2 >= 2 && qt >= d16MinQt))) {
           static const int d16KvL2p = getenv("AF3_FL_D16_KVL2P") ? atoi(getenv("AF3_FL_D16_KVL2P")) : 3;
           const int qtp16 = (qt + 1) / 2;
           p.items = heads * rg4 * qtp16;

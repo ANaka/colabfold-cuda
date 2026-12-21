@@ -448,7 +448,7 @@ inline bool triContractTN8Scaled(int np, size_t cs, int C, float alpha, const vo
     if (ait == algos.end()) {
       static const int tileEnv = getenv("AF3_TC8_P8_TILE") ? atoi(getenv("AF3_TC8_P8_TILE")) : -1;
       const int wantTile = tileEnv >= 0 ? tileEnv
-                         : (mm == 400) ? 268 : (mm == 608) ? 30 : (mm == 800) ? 30
+                         : (mm == 416) ? 268 : (mm == 608) ? 30 : (mm == 800) ? 30
                          : (mm == 1024) ? 201
                          : (mm == 1200) ? 201 : (mm == 1408) ? 201 : 0;
       cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));

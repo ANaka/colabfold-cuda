@@ -4140,6 +4140,7 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   };
 
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));   // (#646: the X map's descriptor used to be fetched at the first X request, after the PDL wait)
 #pragma unroll
     for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
     if constexpr (NW > 1) {
