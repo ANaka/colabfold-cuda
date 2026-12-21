@@ -5034,19 +5034,23 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
         acc.fence();
         if constexpr (LAST == 48 && ROW_HEADS) {
+          // GROUP 2 (ASTRA / fable): the exps of two 16-key groups, one fence, their two PVs; then the next two
 #pragma unroll
-          for (int kk = 0; kk < N / 16; ++kk) {
-            S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-            S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-            S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-            S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
-            asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
-          }
-          wgFence();
+          for (int g2 = 0; g2 < N / 16; g2 += 2) {
 #pragma unroll
-          for (int kk = 0; kk < N / 16; ++kk) {
-            const uint64_t vd = vdMin + (uint64_t)((uint32_t)(3 - r) * VD_RDN + (uint32_t)(3 - kk) * VD_DN);
-            acc.mma(S + 4 * kk, vd);
+            for (int kk = g2; kk < g2 + 2 && kk < N / 16; ++kk) {
+              S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
+              S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
+              S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
+              S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+              asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+            }
+            wgFence();
+#pragma unroll
+            for (int kk = g2; kk < g2 + 2 && kk < N / 16; ++kk) {
+              const uint64_t vd = vdMin + (uint64_t)((uint32_t)(3 - r) * VD_RDN + (uint32_t)(3 - kk) * VD_DN);
+              acc.mma(S + 4 * kk, vd);
+            }
           }
         } else {
 #pragma unroll
@@ -7644,10 +7648,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) {
-        if constexpr (EXP_FMA == 25) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+        if constexpr ((EXP_FMA == 25 || EXP_FMA == 27)) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
         else { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
       }
-      if constexpr (EXP_FMA == 25) {
+      if constexpr ((EXP_FMA == 25 || EXP_FMA == 27)) {
         if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
@@ -7676,10 +7680,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
         fenceF(o); fenceF(l);
         auto doExp = [&](auto kkTag) {
           constexpr int kk = decltype(kkTag)::value;
-          S[4 * kk + 0] = ex2h2Fold279(S[4 * kk + 0], b0);
-          S[4 * kk + 2] = ex2h2Fold279(S[4 * kk + 2], b0);
-          S[4 * kk + 1] = ex2h2Fold279(S[4 * kk + 1], b1);
-          S[4 * kk + 3] = ex2h2Fold279(S[4 * kk + 3], b1);
+          S[4 * kk + 0] = (EXP_FMA == 27) ? ex2h2Fold192s(S[4 * kk + 0], b0) : ex2h2Fold279(S[4 * kk + 0], b0);
+          S[4 * kk + 2] = (EXP_FMA == 27) ? ex2h2Fold192s(S[4 * kk + 2], b0) : ex2h2Fold279(S[4 * kk + 2], b0);
+          S[4 * kk + 1] = (EXP_FMA == 27) ? ex2h2Fold192s(S[4 * kk + 1], b1) : ex2h2Fold279(S[4 * kk + 1], b1);
+          S[4 * kk + 3] = (EXP_FMA == 27) ? ex2h2Fold192s(S[4 * kk + 3], b1) : ex2h2Fold279(S[4 * kk + 3], b1);
           asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         };
         doExp(std::integral_constant<int, 0>{});
@@ -7779,7 +7783,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
     ++u;
     const bool live = row0 + wg < p.rows;
     auto writeOut = [&](int qOff, const float (&o)[8], const float (&l)[4], const uint32_t (&ga)[2], const uint32_t (&gb)[2], uint32_t ovfBad) {
-      if constexpr (EXP_FMA == 25) {
+      if constexpr ((EXP_FMA == 25 || EXP_FMA == 27)) {
         const int i0 = qOff + warp * 16 + g, i1 = i0 + 8;
         if (live && ((i0 < n && (ovfBad & 0x00008000u)) || (i1 < n && (ovfBad & 0x80000000u))))
           atomicExch(&LF_FL_PVOVF, 1u);
@@ -7817,9 +7821,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
 template <int LAST>
 inline void streamRows16_D16_4x2(const Params& p, int sms) {
   static const int d16EfEnv = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : 14;
-  const int legEf = (d16EfEnv == 24 || d16EfEnv == 25) ? 0 : d16EfEnv;
-  const int d16Ef = use279Approx() ? 25 : (approxExpAllowed() ? legEf : 0);
-  if (d16Ef == 25) PV_HACC_USED = true;
+  const int legEf = (d16EfEnv == 24 || d16EfEnv == 25 || d16EfEnv == 27) ? 0 : d16EfEnv;   // (27 is never an env choice)
+  // #573: level 2 takes the 2-op fold of the main stream kernels (EF 27 = 25 with ex2h2Fold192s; AF3_FL_D16_FOLD2=0: 25)
+  static const bool d16Fold2 = !(getenv("AF3_FL_D16_FOLD2") && !atoi(getenv("AF3_FL_D16_FOLD2")));
+  const int d16Ef = use279Approx() ? ((d16Fold2 && use192sLevel2()) ? 27 : 25) : (approxExpAllowed() ? legEf : 0);
+  if (d16Ef == 25 || d16Ef == 27) PV_HACC_USED = true;
   constexpr size_t SMEM = 198752;
   auto go = [&](auto efTag) {
     auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
@@ -7827,7 +7833,8 @@ inline void streamRows16_D16_4x2(const Params& p, int sms) {
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
     trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
-  if (d16Ef == 25)      go(std::integral_constant<int, 25>{});
+  if (d16Ef == 27)      go(std::integral_constant<int, 27>{});
+  else if (d16Ef == 25) go(std::integral_constant<int, 25>{});
   else if (d16Ef == 16) go(std::integral_constant<int, 16>{});
   else if (d16Ef == 14) go(std::integral_constant<int, 14>{});
   else                  go(std::integral_constant<int, 0>{});

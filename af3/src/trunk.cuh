@@ -1079,6 +1079,138 @@ __global__ void pairRowsF32K(const __nv_bfloat16* pair, float* out, size_t n) {
   if (i < n) out[i] = __bfloat162float(pair[i]);
 }
 
+// (claude #572) the recycled pair's embedding in one kernel (passes 1+, recycleFromPair, a bf16 pair, C = 128, half LN, AF3's
+// relative encoding): pair[r] = bf16(bf16(bf16(left[i] + right[j]) + LN(pair[r]) W) + rel(i, j)) - outerSumK, the LayerNorm,
+// the projection + pairAddK and relativeEncodingK in their order and their roundings, with one read and one write of the
+// pair instead of seven. The projection's f32 sum runs on mma.sync (f16 x f16 -> f32, cuBLAS's operands; its order of
+// summation differs). AF3_EMB572=0: the old kernels.
+namespace emb572 {
+// (v2: the CTA's smem is one image made once a weight - W^T in f16 at padded rows, the 139 x C table and the LN's scale /
+// offset - copied by uint4; a warp takes 32 rows as two m16 blocks sharing each B fragment, the 128 outputs in two halves)
+constexpr int C = 128, WARPS = 12, ROWS = 32, LDA = C + 8, NPOS = 139;
+constexpr size_t IMG = (size_t)C * LDA * 2 + (size_t)NPOS * C * 4 + 2 * (size_t)C * 4;
+constexpr size_t SMEM = IMG + (size_t)WARPS * ROWS * LDA * 2;
+__device__ __forceinline__ float bfr(float v) { return __bfloat162float(__float2bfloat16(v)); }
+__global__ void makeImageK(const __half* __restrict__ Wp, const float* __restrict__ Wpos, const float* __restrict__ lnS,
+                           const float* __restrict__ lnO, uint8_t* img) {
+  __half* wt = reinterpret_cast<__half*>(img);
+  float* pos = reinterpret_cast<float*>(img + (size_t)C * LDA * 2);
+  float* so = pos + NPOS * C;
+  const int e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e < C * LDA) { const int o = e / LDA, k = e % LDA; wt[e] = k < C ? Wp[k * C + o] : __float2half(0.f); }
+  if (e < NPOS * C) pos[e] = Wpos[e];
+  if (e < C) { so[e] = lnS[e]; so[C + e] = lnO[e]; }
+}
+__global__ void __launch_bounds__(WARPS * 32, 1)
+recycleEmbedK(__nv_bfloat16* pair, const float* __restrict__ left, const float* __restrict__ right, const uint8_t* __restrict__ img,
+              const int* __restrict__ residueIndex, const int* __restrict__ tokenIndex, const int* __restrict__ asymId,
+              const int* __restrict__ entityId, const int* __restrict__ symId, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  extern __shared__ __align__(16) uint8_t smem[];
+  for (int e = threadIdx.x; e < (int)(IMG / 16); e += blockDim.x) reinterpret_cast<uint4*>(smem)[e] = reinterpret_cast<const uint4*>(img)[e];
+  const __half* sWt = reinterpret_cast<const __half*>(smem);
+  const float* sPos = reinterpret_cast<const float*>(smem + (size_t)C * LDA * 2);
+  const float* sS = sPos + NPOS * C;
+  const float* sO = sS + C;
+  __half* sA = reinterpret_cast<__half*>(smem + IMG);
+  __syncthreads();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  __half* a = sA + warp * ROWS * LDA;
+  uint32_t* a32 = reinterpret_cast<uint32_t*>(a);
+  const size_t rows = (size_t)n * n, tiles = (rows + ROWS - 1) / ROWS;
+  constexpr int MAXI = 32, MAXC = 2, PB = 2 * MAXI + 2;
+  const float4 sc = *reinterpret_cast<const float4*>(sS + 4 * lane), of = *reinterpret_cast<const float4*>(sO + 4 * lane);
+  for (size_t tile = (size_t)blockIdx.x * WARPS + warp; tile < tiles; tile += (size_t)gridDim.x * WARPS) {
+    const size_t r0 = tile * ROWS;
+#pragma unroll
+    for (int q = 0; q < ROWS / 16; ++q) {
+      uint2 raw[16];
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        const size_t R = r0 + 16 * q + r;
+        raw[r] = R < rows ? *reinterpret_cast<const uint2*>(pair + R * C + 4 * lane) : make_uint2(0u, 0u);
+      }
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[r].x));
+        const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[r].y));
+        float s = (x01.x + x01.y) + (x23.x + x23.y);
+        float ss = (x01.x * x01.x + x01.y * x01.y) + (x23.x * x23.x + x23.y * x23.y);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+        const float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+        const __half2 y01 = __floats2half2_rn((x01.x - mean) * inv * sc.x + of.x, (x01.y - mean) * inv * sc.y + of.y);
+        const __half2 y23 = __floats2half2_rn((x23.x - mean) * inv * sc.z + of.z, (x23.y - mean) * inv * sc.w + of.w);
+        uint2 yv; yv.x = *reinterpret_cast<const uint32_t*>(&y01); yv.y = *reinterpret_cast<const uint32_t*>(&y23);
+        *reinterpret_cast<uint2*>(a + (16 * q + r) * LDA + 4 * lane) = yv;
+      }
+    }
+    __syncwarp();
+#pragma unroll
+    for (int nh = 0; nh < 2; ++nh) {
+      float acc[2][8][4];
+#pragma unroll
+      for (int mb = 0; mb < 2; ++mb)
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) { acc[mb][nt][0] = acc[mb][nt][1] = acc[mb][nt][2] = acc[mb][nt][3] = 0.f; }
+#pragma unroll
+      for (int kk = 0; kk < 8; ++kk) {
+        uint32_t af[2][4];
+#pragma unroll
+        for (int mb = 0; mb < 2; ++mb) {
+          const int rb = 16 * mb;
+          af[mb][0] = a32[((rb + g) * LDA + 16 * kk + 2 * t) >> 1];
+          af[mb][1] = a32[((rb + g + 8) * LDA + 16 * kk + 2 * t) >> 1];
+          af[mb][2] = a32[((rb + g) * LDA + 16 * kk + 2 * t + 8) >> 1];
+          af[mb][3] = a32[((rb + g + 8) * LDA + 16 * kk + 2 * t + 8) >> 1];
+        }
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          const uint32_t* bw = reinterpret_cast<const uint32_t*>(sWt + (64 * nh + 8 * nt + g) * LDA + 16 * kk + 2 * t);
+          const uint32_t b0 = bw[0], b1 = bw[4];
+#pragma unroll
+          for (int mb = 0; mb < 2; ++mb)
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                         : "+f"(acc[mb][nt][0]), "+f"(acc[mb][nt][1]), "+f"(acc[mb][nt][2]), "+f"(acc[mb][nt][3])
+                         : "r"(af[mb][0]), "r"(af[mb][1]), "r"(af[mb][2]), "r"(af[mb][3]), "r"(b0), "r"(b1));
+        }
+      }
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const int mb = q >> 1, h = q & 1;
+        const size_t R = r0 + 16 * mb + g + 8 * h;
+        if (R >= rows) continue;
+        const int i = (int)(R / n), j = (int)(R % n);
+        auto clampI = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
+        const bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
+        const int offset = clampI(residueIndex[i] - residueIndex[j] + MAXI, 2 * MAXI);
+        const int c0 = sameChain ? offset : 2 * MAXI + 1;
+        const bool sameResidue = sameChain && residueIndex[i] == residueIndex[j];
+        const int tokenOffset = clampI(tokenIndex[i] - tokenIndex[j] + MAXI, 2 * MAXI);
+        const int c1 = PB + (sameResidue ? tokenOffset : 2 * MAXI + 1);
+        const int relChain = clampI(symId[i] - symId[j] + MAXC, 2 * MAXC);
+        const int c3 = PB * 2 + 1 + (sameEntity ? relChain : 2 * MAXC + 1);
+        const float* lr = left + (size_t)i * C;
+        const float* rr = right + (size_t)j * C;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          const int o = 64 * nh + 8 * nt + 2 * t;
+          const float2 l = __ldg(reinterpret_cast<const float2*>(lr + o)), r = __ldg(reinterpret_cast<const float2*>(rr + o));
+          const float2 w0 = *reinterpret_cast<const float2*>(sPos + c0 * C + o), w1 = *reinterpret_cast<const float2*>(sPos + c1 * C + o);
+          const float2 w3 = *reinterpret_cast<const float2*>(sPos + c3 * C + o);
+          float vx = w0.x + w1.x + w3.x, vy = w0.y + w1.y + w3.y;
+          if (sameEntity) { const float2 we = *reinterpret_cast<const float2*>(sPos + (PB * 2) * C + o); vx += we.x; vy += we.y; }
+          const float px = bfr(bfr(l.x + r.x) + acc[mb][nt][2 * h]), py = bfr(bfr(l.y + r.y) + acc[mb][nt][2 * h + 1]);
+          *reinterpret_cast<__nv_bfloat162*>(pair + R * C + o) = __floats2bfloat162_rn(px + vx, py + vy);
+        }
+      }
+    }
+    __syncwarp();
+  }
+#endif
+}
+}   // namespace emb572
+
 // The embedder up to and including the template term. `onSeam` sees the pair after each.
 template <class T>
 void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam) {
@@ -1111,6 +1243,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     ConstraintTable ct = chai1ConstraintTable("chai.trunk", E + "chaiRestraintTrunk", 0, C);
     WITH_PT(t.p16, addConstraintTable<PT>(t.pair, ct, 0, pairs, C));
   };
+  bool relDone572 = false;     // (claude #572: the relative encoding already in the fused recycle embedding)
   if (chai && t.pass == 0) {
     // chai's first pass recycles z_init itself (chai1.py seeds the carry with the initial representation):
     // z = z_init + prev_embedding(LN(z_init)), z_init = left + right + the relative encoding - row by row in place
@@ -1152,6 +1285,23 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   bool tight = shortPair(pairs, C);
   size_t per = tight ? std::max<size_t>(1, std::min(pairs, CHUNK / C)) : pairs;
   T* ln = scratch<T>("emb.prevln", per * C);
+  static const bool emb572On = !(getenv("AF3_EMB572") && !atoi(getenv("AF3_EMB572")));
+  bool emb572Ok = emb572On && t.pass >= 0 && !tight && recycleFromPair(t) && hopperKernels() && fitsSmem(emb572::SMEM) &&
+                  t.p16 && std::is_same_v<T, half> && C == emb572::C && !chai && !t.mcOn && !sharded(t) &&
+                        lenW(E + "positionActivations") == (size_t)emb572::NPOS * C && lenW(E + "prevEmbedding") == (size_t)C * C;
+  uint8_t* im572 = nullptr;
+  if (emb572Ok) {
+    // (one fixed buffer, made outside a capture - pass 0 runs eager; the image itself is rebuilt from this job's weights
+    // right before every fused launch, so nothing is keyed on an address that a later input could reuse)
+    static LF_TLS uint8_t* buf572 = nullptr;
+    if (!buf572) {
+      cudaStreamCaptureStatus cap572 = cudaStreamCaptureStatusNone;
+      CK(cudaStreamIsCapturing(STREAM, &cap572));
+      if (cap572 == cudaStreamCaptureStatusNone) CK(cudaMalloc(&buf572, emb572::IMG));
+    }
+    im572 = buf572;
+    emb572Ok = im572 != nullptr;
+  }
   if (t.p16 && !tight) scratch<float>("p16.tmp", std::max<size_t>(1, std::min(per, CHUNK / C)) * C);
   if (t.mcOn) {
     // protenix's MC dropout masks the projected term element by element, so it is projected into its own rows,
@@ -1173,6 +1323,18 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     layerNormPairRows<T>(t.prevPair, t.p16, 0, ln, 1, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
     linear<T, float>(ln, prev0, 1, C, C, E + "prevEmbedding");
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C, prev0));
+  } else if (t.pass > 0 && !tight && recycleFromPair(t) && emb572Ok) {
+    static LF_TLS const bool attr572 = [] { CK(cudaFuncSetAttribute(emb572::recycleEmbedK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)emb572::SMEM)); return true; }();
+    (void)attr572;
+    static LF_TLS const int sms572 = [] { int dev, k; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&k, cudaDevAttrMultiProcessorCount, dev)); return k; }();
+    const size_t tiles572 = (pairs + emb572::ROWS - 1) / emb572::ROWS;
+    const unsigned grid572 = (unsigned)std::min<size_t>((size_t)sms572, (tiles572 + emb572::WARPS - 1) / emb572::WARPS);
+    emb572::makeImageK<<<(unsigned)((emb572::NPOS * C + 255) / 256), 256, 0, STREAM>>>(Wh(E + "prevEmbedding"), W(E + "positionActivations"),
+      W(E + "prevEmbeddingNormScale"), W(E + "prevEmbeddingNormOffset"), im572);
+    emb572::recycleEmbedK<<<grid572, emb572::WARPS * 32, emb572::SMEM, STREAM>>>(reinterpret_cast<__nv_bfloat16*>(t.pair), left, right, im572,
+      Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
+      Idev("batch.features.entityId"), Idev("batch.features.symId"), n);
+    relDone572 = true;
   } else if (t.pass > 0 && !tight && recycleFromPair(t)) {
     layerNormPairRows<T>(t.pair, t.p16, 0, ln, pairs, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
@@ -1191,7 +1353,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   }
   onSeam("z_after_prev", t.pair, pairs * C);
   if (chai) { if (t.pass > 0) chaiRelEnc(); }      // (the first pass added it before the recycle term)
-  else WITH_PT(t.p16, relativeEncodingK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(
+  else if (!relDone572) WITH_PT(t.p16, relativeEncodingK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(
     Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
     Idev("batch.features.entityId"), Idev("batch.features.symId"), W(E + "positionActivations"),
     base, n, C, 32, 2, hf * C, (hf + hp) * C));
@@ -1927,11 +2089,28 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   size_t per = (size_t)n * O * O;
   bool fusedOut90 = false;
   if constexpr (std::is_same_v<T, half>) fusedOut90 = !sharded(t) && opmOut90::canRun(t.p16, n, O, C);
+  static const bool opmP8Env = !(getenv("AF3_OPM_P8") && !atoi(getenv("AF3_OPM_P8")));
+  opmOut90::E8W opmW8{ nullptr, nullptr };
+  if constexpr (std::is_same_v<T, half>)
+    if (opm8 && fusedOut90 && opmP8Env && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)
+      opmW8 = opmOut90::e8Weight(Wh(pre + ".outputW"));
+  // (the redo is armed by the launch below - PV_HACC_USED - and refused where the driver can't redo: PV_HACC_HOLD, ChatGPT 10:18)
+  const bool opmP8 = opmW8.w != nullptr;
   size_t chunkLim = fusedOut90 ? (size_t)CHUNK * 2 : (size_t)CHUNK;
+  // (claude #570, ChatGPT's: the e4m3 P is one byte an element, so the same 256 MiB holds twice the rows - and the
+  // rows are dealt evenly over the chunks (a 1,400-token block ran 15 chunks of 93 rows and one of 5); AF3_OPM_P8_CHUNK=0 off)
+  static const bool p8Chunk = !(getenv("AF3_OPM_P8_CHUNK") && !atoi(getenv("AF3_OPM_P8_CHUNK")));
+  const bool p8c = opmP8 && p8Chunk;
+  const size_t pElem = p8c ? 1 : sizeof(T);
+  if (p8c) chunkLim = (size_t)CHUNK * 4;
   int Bi = (int)std::max<size_t>(1, std::min<size_t>((size_t)(qhi - qlo), chunkLim / per));
-  if (fusedOut90 && Bi > (int)std::max<size_t>(1, (size_t)CHUNK / per) && !roomFor((size_t)Bi * per * sizeof(T), {"opm.Pt"}))
-    Bi = (int)std::max<size_t>(1, std::min<size_t>((size_t)(qhi - qlo), (size_t)CHUNK / per));
-  T* P = scratch<T>("opm.Pt", (size_t)Bi * per);     // in T: the permute rounded it to T anyway
+  if (fusedOut90 && Bi > (int)std::max<size_t>(1, (size_t)CHUNK * (p8c ? 2 : 1) / per) && !roomFor((size_t)Bi * per * pElem, {"opm.Pt"}))
+    Bi = (int)std::max<size_t>(1, std::min<size_t>((size_t)(qhi - qlo), (size_t)CHUNK * (p8c ? 2 : 1) / per));
+  if (p8c) {
+    const int rowsQ = qhi - qlo, chunks = (rowsQ + Bi - 1) / Bi;
+    Bi = std::min(Bi, ((rowsQ + chunks - 1) / chunks + 7) / 8 * 8);
+  }
+  T* P = scratch<T>("opm.Pt", p8c ? ((size_t)Bi * per + 1) / 2 : (size_t)Bi * per);     // in T: the permute rounded it to T anyway
   T* Pp = fusedOut90 ? nullptr : scratch<T>("opm.Pp", (size_t)Bi * per);
   float* X = fusedOut90 ? nullptr : scratch<float>("opm.X", (size_t)Bi * n * C);
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
@@ -1941,13 +2120,6 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // scaled down by the power of two that holds it at 32 rows' magnitude, and its f32 projection back up.
   const int shift = (std::is_same_v<T, half> && S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
   const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
-  static const bool opmP8Env = !(getenv("AF3_OPM_P8") && !atoi(getenv("AF3_OPM_P8")));
-  opmOut90::E8W opmW8{ nullptr, nullptr };
-  if constexpr (std::is_same_v<T, half>)
-    if (opm8 && fusedOut90 && opmP8Env && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)
-      opmW8 = opmOut90::e8Weight(Wh(pre + ".outputW"));
-  // (the redo is armed by the launch below - PV_HACC_USED - and refused where the driver can't redo: PV_HACC_HOLD, ChatGPT 10:18)
-  const bool opmP8 = opmW8.w != nullptr;
   for (int i0 = qlo; i0 < qhi; i0 += Bi) {
     int bi = std::min(Bi, qhi - i0);
     // row-major P (bi*O x n*O) = L_blk^T R where L_blk is [S][bi*O] with row stride n*O.
