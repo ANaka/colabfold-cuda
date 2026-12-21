@@ -2086,6 +2086,55 @@ void msaAttentionSharded(Trunk& t, const std::string& pre) {
 // `parallelTransition`: chai-1's MSA transition, which reads the same MSA as the weighted averaging (chai-lab's
 // msa + transition(msa) + pwa(msa); af3-any-model 7cc3165) - run in place once the whole MSA's LayerNorm is taken,
 // before any of the averaging is added
+#ifndef LF_PWA_LT
+#define LF_PWA_LT 1
+#endif
+// the MSA's per-head weighted sum, O_h^T (sd x n) = V_h^T (sd x ldw) W_h^T (ldw x n), on Ampere (sm_80, sm_86) with 32-wide heads
+// (Boltz-2, RoseTTAFold3, Chai-1) to 640 tokens: cuBLASLt's 256x64 candidate, where cuBLAS's own pick was its 64x64 kernel -
+// measured on its shapes, 536 tokens x 489 rows a chunk 1.05 -> 0.50 ms a call, 261: 0.52 -> 0.34, 130: 0.43 -> 0.31; past
+// ~1,000 tokens and at 8-wide heads level or slower, so not taken there. On sm_86 (an A10G) wider: 130 tokens 1.13 -> 0.62,
+// 261: 1.61 -> 0.74, 536: 1.82 -> 1.11, 1,033: 2.46 -> 1.86 - to 1,100 tokens there. Ada (an L40S) level, Hopper not taken. f16 operands, f32 sums as before, in another
+// order (not byte-identical: the accuracy tier). The pick is the heuristic's first 256x64, split-K-1 candidate - fixed for a
+// card and a cuBLAS, no timing - and no workspace, so the call is captured in the trunk's graph as it is. Elsewhere, and on
+// a cuBLAS that offers no such candidate, the call it was. Off: --define=LF_PWA_LT=0
+inline bool pwaWeightedSum(const half* vh, const half* wT, half* oh, int sd, int n, int ldw, int heads, int d) {
+  const int cc = ccOf();
+  if (!LF_PWA_LT || d != 32 || !((cc == 80 && n <= 640) || (cc == 86 && n <= 1100))) return false;
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; bool ok; };
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<int, int, int, int>, Plan> plans;
+  if (!lt) CB(cublasLtCreate(&lt));
+  auto it = plans.find({sd, n, ldw, heads});
+  if (it == plans.end()) {
+    Plan pl{};
+    CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    CB(cublasLtMatrixLayoutCreate(&pl.a, CUDA_R_16F, sd, ldw, sd));
+    CB(cublasLtMatrixLayoutCreate(&pl.b, CUDA_R_16F, ldw, n, ldw));
+    CB(cublasLtMatrixLayoutCreate(&pl.c, CUDA_R_16F, sd, n, sd));
+    auto batch = [&](cublasLtMatrixLayout_t l, long long stride) {
+      CB(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &heads, sizeof(heads)));
+      CB(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
+    };
+    batch(pl.a, (long long)ldw * sd); batch(pl.b, (long long)n * ldw); batch(pl.c, (long long)n * sd);
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws = 0;
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    cublasLtMatmulHeuristicResult_t res[32]; int got = 0;
+    if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.a, pl.b, pl.c, pl.c, pref, 32, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    for (int i = 0; i < got && !pl.ok; ++i) {
+      int tile = 0, splitk = 1; size_t sz;
+      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
+      if (res[i].state == CUBLAS_STATUS_SUCCESS && splitk <= 1 && tile == CUBLASLT_MATMUL_TILE_256x64) { pl.algo = res[i].algo; pl.ok = true; }
+    }
+    it = plans.emplace(std::make_tuple(sd, n, ldw, heads), pl).first;
+  }
+  if (!it->second.ok) return false;
+  const Plan& pl = it->second; const float one = 1.f, zero = 0.f;
+  CB(cublasLtMatmul(lt, pl.op, &one, vh, pl.a, wT, pl.b, &zero, oh, pl.c, oh, pl.c, &pl.algo, nullptr, 0, STREAM));
+  return true;
+}
 template <class T>
 void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelTransition = "", T* lnGiven = nullptr) {
   if (sharded(t)) {
@@ -2206,9 +2255,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     }
     // per head: O_h (n x sc*d) = W_h (n x n) V_h (n x sc*d); col-major O^T = V^T W^T
     // (K = ldw: the weights' padded columns and the values' padded rows are zero)
-    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, sc * d, n, ldw, &one, vh, cudaType<T>(), sc * d,
-       (size_t)ldw * sc * d, wT, cudaType<T>(), ldw, (size_t)n * ldw, &zero, oh, cudaType<T>(), sc * d, (size_t)n * sc * d, heads,
-       CUBLAS_COMPUTE_32F, algo));
+    bool lt = false;
+    if constexpr (std::is_same_v<T, half>) lt = pwaWeightedSum(vh, wT, oh, sc * d, n, ldw, heads, d);
+    if (!lt)
+      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, sc * d, n, ldw, &one, vh, cudaType<T>(), sc * d,
+         (size_t)ldw * sc * d, wT, cudaType<T>(), ldw, (size_t)n * ldw, &zero, oh, cudaType<T>(), sc * d, (size_t)n * sc * d, heads,
+         CUBLAS_COMPUTE_32F, algo));
     if (fused) {
       if constexpr (std::is_same_v<T, half>) {
         if (d == 8) msa8::runFromHeadsOut<8>(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
