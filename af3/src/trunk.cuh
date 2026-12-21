@@ -1768,12 +1768,18 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // [n*O][Sp] for fp8GemmTN; AF3_OPM8=0 keeps the f16 path)
   bool opm8 = false, opm8Fused = false;
   int Sp8 = 0, np8 = 0;
+  static const int opmP8Env = getenv("AF3_OPM_P8") ? atoi(getenv("AF3_OPM_P8")) : 1;
+  static const float opmP8Sc = [] {
+    const char* s = getenv("AF3_OPM_P8_SC");
+    const float v = s ? (float)atof(s) : 0.125f;
+    return (v > 0.f && std::isfinite(v)) ? v : 0.125f;
+  }();
   if constexpr (std::is_same_v<T, half>) {
     static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
     opm8 = opm8On && S > OPM_SHALLOW && !hasW(pre + ".leftProjectionBias") && gopm::hasPlain8(Cm, O, lnGiven != nullptr);
     static const bool opm8FusedOn = !(getenv("AF3_OPM8_FUSED") && !atoi(getenv("AF3_OPM8_FUSED")));
     if (opm8 && opm8FusedOn && hopperKernels()
-        && opmFused90::canRun(t.p16, n, S, Cm, O, C, hasW(pre + ".leftProjectionBias"), sharded(t))
+        && opmFused90::canRunShape(t.p16, n, S, Cm, O, C, hasW(pre + ".leftProjectionBias"), sharded(t))
         && (lnGiven || Cm == 64)) {
       Sp8 = (S + 127) & ~127;
       np8 = (n + 15) & ~15;
@@ -1809,7 +1815,11 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   T* ln = (lnGiven || fusedIn || opm8 || opm16Fused) ? lnGiven : scratch<T>("opm.ln", brows * Cm);
   uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
   half* Lt16 = nullptr; half* Rt16 = nullptr;
-  static const float opm8Sc = getenv("AF3_OPM8_SC") ? (float)atof(getenv("AF3_OPM8_SC")) : 4.f;
+  static const float opm8Sc = [] {
+    const char* s = getenv("AF3_OPM8_SC");
+    const float v = s ? (float)atof(s) : 4.f;
+    return (v > 0.f && std::isfinite(v)) ? v : 4.f;
+  }();
   T* lr = (opm8 || opm16Fused) ? nullptr : scratch<T>("opm.lr", 2 * rows * O);
   T* L = lr; T* R = lr ? lr + rows * O : nullptr;
   if (opm8Fused) {
@@ -1913,8 +1923,6 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     if (reuseNorm) t.opmNormPass = t.pass;
   }
   bool after = M.flag("trunk.dialect.opmBiasAfterNorm");
-  static const int opmP8Env = getenv("AF3_OPM_P8") ? atoi(getenv("AF3_OPM_P8")) : 1;
-  static const float opmP8Sc = getenv("AF3_OPM_P8_SC") ? (float)atof(getenv("AF3_OPM_P8_SC")) : 0.125f;
   auto getOpmW8 = [&](const half* weight, const uint8_t*& w8Ptr, float& w8Sc) -> bool {
     static std::map<const half*, std::pair<uint8_t*, float>> opmW8Cache;
     static const bool hook = (FORGET_HOOKS.push_back([] { opmW8Cache.clear(); }), true);
@@ -2256,7 +2264,11 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
     if (gopm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
   }
   uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
-  static const float opm8Sc = getenv("AF3_OPM8_SC") ? (float)atof(getenv("AF3_OPM8_SC")) : 4.f;
+  static const float opm8Sc = [] {
+    const char* s = getenv("AF3_OPM8_SC");
+    const float v = s ? (float)atof(s) : 4.f;
+    return (v > 0.f && std::isfinite(v)) ? v : 4.f;
+  }();
   half* Lg = nullptr; half* Rg = nullptr;
   if (gopm8) {
     lever("gopm.whole", 2 * (size_t)(t.Smax + 64) * n * O, {"gopm.lr8"});

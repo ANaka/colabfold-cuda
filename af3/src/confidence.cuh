@@ -836,9 +836,17 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   {
   Pair16Scope scope(p16);
   if (p16 && !CONF_HALF) { fprintf(stderr, "a bf16 confidence pair wants the f16 head (--fast)\n"); lfExit(1); }
+  static const bool confForkOn = !(getenv("AF3_CONF_ST_FORK") && !atoi(getenv("AF3_CONF_ST_FORK")));
+  const bool prevFork = ST_FORK, prevEager = ST_EAGER_LOOP;
+  const bool useConfFork = confForkOn && CONF_HALF && p16 && nb > 1 && mg::WORLD == 1 && !STAGES && !shortPair(pairs, C);
+  if (useConfFork) { ST_FORK = true; ST_EAGER_LOOP = true; }
   for (int k = 0; k < nb; ++k)
     if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
+  if (useConfFork) {
+    if (tin90::LNH.want) tin90::lnhStandalone();
+    ST_FORK = prevFork; ST_EAGER_LOOP = prevEager; singleTrackJoin();
+  }
   }
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
   // apart rather than together

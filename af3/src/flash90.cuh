@@ -567,6 +567,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
     float o0[8] = {}, l0[4] = {}, o1[8] = {}, l1[4] = {};
     __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
     __half2 peaks1 = __float2half2_rn(-65504.f), thresh1 = __float2half2_rn(-65504.f);
+    uint32_t bFold0 = 0u, bFold1 = 0u;
     auto loadQK_Q = [&](int tq, int t, int s, uint32_t ph, uint32_t (&S)[16], auto widthTag, auto lastTag) {
       constexpr int N = decltype(widthTag)::value;
       constexpr bool IS_LAST = decltype(lastTag)::value;
@@ -601,18 +602,29 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
       wgCommit();
     };
     auto softmaxPV = [&](int s, uint32_t (&S)[16], float (&o)[8], float (&l)[4],
-                         __half2& peaks, __half2& threshold, auto firstTag, auto widthTag) {
+                         __half2& peaks, __half2& threshold, uint32_t& bFold, auto firstTag, auto widthTag) {
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
+      constexpr bool FOLD2 = (EXP_FMA == 19);
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-      for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      if (IS_FIRST || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
-        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-        both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-        both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-        both = __hmax2(both, peaks);
+      for (int nb = 1; nb < N / 8; ++nb) {
+        if constexpr (FOLD2) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+        else                 { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+      }
+      const bool trig = FOLD2
+          ? (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold))))
+          : (IS_FIRST || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold))));
+      if (trig) {
+        __half2 both = FOLD2 ? __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1))
+                             : __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        both = FOLD2 ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)) : __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+        both = FOLD2 ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2)) : __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+        both = FOLD2 ? __hmax2_nan(both, peaks) : __hmax2(both, peaks);
         const float2 nf = __half22float2(both);
+        if constexpr (FOLD2) {
+          if (!(nf.x <= 65472.f && nf.y <= 65472.f) && p.pvOvf) atomicExch(p.pvOvf, 1u);
+        }
         if constexpr (!IS_FIRST) {
           const float2 of = __half22float2(peaks);
           const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
@@ -620,22 +632,33 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
           for (int et = 0; et < 2; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
           l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
         }
-        threshold = __halves2half2(__float2half_rd(nf.x + 8.f), __float2half_rd(nf.y + 8.f));
+        constexpr float TH = FOLD2 ? 7.f : 8.f;
+        threshold = __halves2half2(__float2half_rd(nf.x + TH), __float2half_rd(nf.y + TH));
         peaks = both;
+        if constexpr (FOLD2) bFold = foldB192s(asU32(peaks));
       }
       const __half2 p0 = __low2half2(peaks), p1 = __high2half2(peaks);
+      const uint32_t bf0 = FOLD2 ? __byte_perm(bFold, bFold, 0x1010) : 0u;
+      const uint32_t bf1 = FOLD2 ? __byte_perm(bFold, bFold, 0x3232) : 0u;
       const uint32_t start = startBaseS + (uint32_t)s * startStepS;
       fenceF(o); fenceF(l);
       auto doKk = [&](auto kkTag) {
         constexpr int kk = decltype(kkTag)::value;
-        const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
-        const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
-        const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
-        const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-        S[4 * kk + 0] = evalExpH2<EXP_FMA, kk, 0>(d0);
-        S[4 * kk + 2] = evalExpH2<EXP_FMA, kk, 2>(d2);
-        S[4 * kk + 1] = evalExpH2<EXP_FMA, kk, 1>(d1);
-        S[4 * kk + 3] = evalExpH2<EXP_FMA, kk, 3>(d3);
+        if constexpr (FOLD2) {
+          S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], bf0);
+          S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], bf0);
+          S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], bf1);
+          S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], bf1);
+        } else {
+          const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
+          const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
+          const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
+          const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
+          S[4 * kk + 0] = evalExpH2<EXP_FMA, kk, 0>(d0);
+          S[4 * kk + 2] = evalExpH2<EXP_FMA, kk, 2>(d2);
+          S[4 * kk + 1] = evalExpH2<EXP_FMA, kk, 1>(d1);
+          S[4 * kk + 3] = evalExpH2<EXP_FMA, kk, 3>(d3);
+        }
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         wgFence();
         const uint64_t vd = (3ull << 62) | (16ull << 32) | (start + (uint32_t)kk * (32u - (32u << 16)));
@@ -656,11 +679,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
     wgWait0();
     fenceR(carry);
     auto runStep = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) {
-      softmaxPV(curS, carry, o0, l0, peaks0, thresh0, firstTag, curW);
+      softmaxPV(curS, carry, o0, l0, peaks0, thresh0, bFold0, firstTag, curW);
       loadQK_Q(1, t, curS, curPh, next, curW, curLast);
       wgWait0();
       fenceR(carry); fenceR(next); fenceF(o0); fenceF(l0);
-      softmaxPV(curS, next, o1, l1, peaks1, thresh1, firstTag, curW);
+      softmaxPV(curS, next, o1, l1, peaks1, thresh1, bFold1, firstTag, curW);
       if constexpr (decltype(hasNext)::value) {
         const int nxtS = (curS + 1) & 3;
         const uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0);
@@ -889,18 +912,29 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
       wgCommit();
     };
     auto softmaxPV = [&](int s, uint32_t (&S)[16], float (&o)[8], float (&l)[4],
-                         __half2& peaks, __half2& threshold, auto firstTag, auto widthTag) {
+                         __half2& peaks, __half2& threshold, uint32_t& bFold, auto firstTag, auto widthTag) {
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
+      constexpr bool FOLD2 = (EXP_FMA == 19);
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-      for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      if (IS_FIRST || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
-        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-        both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-        both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-        both = __hmax2(both, peaks);
+      for (int nb = 1; nb < N / 8; ++nb) {
+        if constexpr (FOLD2) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+        else                 { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+      }
+      const bool trig = FOLD2
+          ? (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold))))
+          : (IS_FIRST || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold))));
+      if (trig) {
+        __half2 both = FOLD2 ? __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1))
+                             : __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        both = FOLD2 ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)) : __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+        both = FOLD2 ? __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2)) : __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+        both = FOLD2 ? __hmax2_nan(both, peaks) : __hmax2(both, peaks);
         const float2 nf = __half22float2(both);
+        if constexpr (FOLD2) {
+          if (!(nf.x <= 65472.f && nf.y <= 65472.f) && p.pvOvf) atomicExch(p.pvOvf, 1u);
+        }
         if constexpr (!IS_FIRST) {
           const float2 of = __half22float2(peaks);
           const float c0 = exp2f(of.x - nf.x), c1 = exp2f(of.y - nf.y);
@@ -908,22 +942,33 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
           for (int et = 0; et < 2; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
           l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
         }
-        threshold = __halves2half2(__float2half_rd(nf.x + 8.f), __float2half_rd(nf.y + 8.f));
+        constexpr float TH = FOLD2 ? 7.f : 8.f;
+        threshold = __halves2half2(__float2half_rd(nf.x + TH), __float2half_rd(nf.y + TH));
         peaks = both;
+        if constexpr (FOLD2) bFold = foldB192s(asU32(peaks));
       }
       const __half2 p0 = __low2half2(peaks), p1 = __high2half2(peaks);
+      const uint32_t bf0 = FOLD2 ? __byte_perm(bFold, bFold, 0x1010) : 0u;
+      const uint32_t bf1 = FOLD2 ? __byte_perm(bFold, bFold, 0x3232) : 0u;
       const uint32_t start = startBaseS + (uint32_t)s * startStepS;
       fenceF(o); fenceF(l);
       auto doKk = [&](auto kkTag) {
         constexpr int kk = decltype(kkTag)::value;
-        const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
-        const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
-        const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
-        const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-        S[4 * kk + 0] = evalExpH2<EXP_FMA, kk, 0>(d0);
-        S[4 * kk + 2] = evalExpH2<EXP_FMA, kk, 2>(d2);
-        S[4 * kk + 1] = evalExpH2<EXP_FMA, kk, 1>(d1);
-        S[4 * kk + 3] = evalExpH2<EXP_FMA, kk, 3>(d3);
+        if constexpr (FOLD2) {
+          S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], bf0);
+          S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], bf0);
+          S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], bf1);
+          S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], bf1);
+        } else {
+          const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
+          const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
+          const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
+          const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
+          S[4 * kk + 0] = evalExpH2<EXP_FMA, kk, 0>(d0);
+          S[4 * kk + 2] = evalExpH2<EXP_FMA, kk, 2>(d2);
+          S[4 * kk + 1] = evalExpH2<EXP_FMA, kk, 1>(d1);
+          S[4 * kk + 3] = evalExpH2<EXP_FMA, kk, 3>(d3);
+        }
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         wgFence();
         const uint64_t vd = (3ull << 62) | (16ull << 32) | (start + (uint32_t)kk * (32u - (32u << 16)));
@@ -971,18 +1016,19 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
       __half2 peaks0 = __float2half2_rn(-65504.f), thresh0 = __float2half2_rn(-65504.f);
       __half2 peaks1 = __float2half2_rn(-65504.f), thresh1 = __float2half2_rn(-65504.f);
       __half2 peaks2 = __float2half2_rn(-65504.f), thresh2 = __float2half2_rn(-65504.f);
+      uint32_t bFold0 = 0u, bFold1 = 0u, bFold2 = 0u;
       uint32_t carry[16], next[16];
       int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
       loadQK_Q(0, 0, curS, curPh, qd0, carry, W64, std::false_type{});
       wgWait0(); fenceR(carry);
       auto step3 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) {
-        softmaxPV(curS, carry, o0, l0, peaks0, thresh0, firstTag, curW);
+        softmaxPV(curS, carry, o0, l0, peaks0, thresh0, bFold0, firstTag, curW);
         loadQK_Q(1, t, curS, curPh, qd1, next, curW, curLast);
         wgWait0(); fenceR(carry); fenceR(next); fenceF(o0); fenceF(l0);
-        softmaxPV(curS, next, o1, l1, peaks1, thresh1, firstTag, curW);
+        softmaxPV(curS, next, o1, l1, peaks1, thresh1, bFold1, firstTag, curW);
         loadQK_Q(2, t, curS, curPh, qd2, carry, curW, curLast);
         wgWait0(); fenceR(next); fenceR(carry); fenceF(o1); fenceF(l1);
-        softmaxPV(curS, carry, o2, l2, peaks2, thresh2, firstTag, curW);
+        softmaxPV(curS, carry, o2, l2, peaks2, thresh2, bFold2, firstTag, curW);
         if constexpr (decltype(hasNext)::value) {
           int nxtS = curS + 1; uint32_t nxtPh = curPh; if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
           loadQK_Q(0, t + 1, nxtS, nxtPh, qd0, next, nxtW, nxtLast);
@@ -1012,21 +1058,22 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
       __half2 peaks1 = __float2half2_rn(-65504.f), thresh1 = __float2half2_rn(-65504.f);
       __half2 peaks2 = __float2half2_rn(-65504.f), thresh2 = __float2half2_rn(-65504.f);
       __half2 peaks3 = __float2half2_rn(-65504.f), thresh3 = __float2half2_rn(-65504.f);
+      uint32_t bFold0 = 0u, bFold1 = 0u, bFold2 = 0u, bFold3 = 0u;
       uint32_t carry[16], next[16];
       int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
       loadQK_Q(0, 0, curS, curPh, qd0, carry, W64, std::false_type{});
       wgWait0(); fenceR(carry);
       auto step4 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) {
-        softmaxPV(curS, carry, o0, l0, peaks0, thresh0, firstTag, curW);
+        softmaxPV(curS, carry, o0, l0, peaks0, thresh0, bFold0, firstTag, curW);
         loadQK_Q(1, t, curS, curPh, qd1, next, curW, curLast);
         wgWait0(); fenceR(carry); fenceR(next); fenceF(o0); fenceF(l0);
-        softmaxPV(curS, next, o1, l1, peaks1, thresh1, firstTag, curW);
+        softmaxPV(curS, next, o1, l1, peaks1, thresh1, bFold1, firstTag, curW);
         loadQK_Q(2, t, curS, curPh, qd2, carry, curW, curLast);
         wgWait0(); fenceR(next); fenceR(carry); fenceF(o1); fenceF(l1);
-        softmaxPV(curS, carry, o2, l2, peaks2, thresh2, firstTag, curW);
+        softmaxPV(curS, carry, o2, l2, peaks2, thresh2, bFold2, firstTag, curW);
         loadQK_Q(3, t, curS, curPh, qd3, next, curW, curLast);
         wgWait0(); fenceR(carry); fenceR(next); fenceF(o2); fenceF(l2);
-        softmaxPV(curS, next, o3, l3, peaks3, thresh3, firstTag, curW);
+        softmaxPV(curS, next, o3, l3, peaks3, thresh3, bFold3, firstTag, curW);
         if constexpr (decltype(hasNext)::value) {
           int nxtS = curS + 1; uint32_t nxtPh = curPh; if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
           loadQK_Q(0, t + 1, nxtS, nxtPh, qd0, carry, nxtW, nxtLast);
@@ -1058,30 +1105,44 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
 }
 template <int LAST>
 inline void streamRows16_D16_4x4(const Params& p, int sms) {
+  Params p2 = p;
+#ifdef LF_D16_PVOVF
+  p2.pvOvf = d16PvOvf();
+#elif !defined(LF_FLASH90_TU)
+  if (p2.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { p2.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
+#endif
   static const int d16EfEnv = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : -1;
-  const int d16Ef = p.approx ? (d16EfEnv >= 0 ? d16EfEnv : 17) : 0;
+  const int d16Ef = p2.approx ? (d16EfEnv >= 0 ? d16EfEnv : (p2.pvOvf ? 19 : 17)) : 0;
   constexpr size_t SMEM = 215104;
   auto go = [&](auto efTag) {
     auto kernel = streamRows16_D16_4x4K<LAST, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p2.items, sms)), dim3(640), SMEM, p2);
   };
-  if (d16Ef == 17) go(std::integral_constant<int, 17>{});
+  if (d16Ef == 19 && p2.pvOvf) go(std::integral_constant<int, 19>{});
+  else if (d16Ef == 17 || d16Ef == 19) go(std::integral_constant<int, 17>{});
   else             go(std::integral_constant<int, 0>{});
 }
 template <int LAST>
 inline void streamRows16_D16_4x2(const Params& p, int sms) {
+  Params p2 = p;
+#ifdef LF_D16_PVOVF
+  p2.pvOvf = d16PvOvf();
+#elif !defined(LF_FLASH90_TU)
+  if (p2.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { p2.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
+#endif
   static const int d16EfEnv = getenv("AF3_FL_D16_EF") ? atoi(getenv("AF3_FL_D16_EF")) : -1;
-  const int d16Ef = p.approx ? (d16EfEnv >= 0 ? d16EfEnv : 17) : 0;
+  const int d16Ef = p2.approx ? (d16EfEnv >= 0 ? d16EfEnv : (p2.pvOvf ? 19 : 17)) : 0;
   constexpr size_t SMEM = 198752;
   auto go = [&](auto efTag) {
     auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p2.items, sms)), dim3(640), SMEM, p2);
   };
-  if (d16Ef == 17)      go(std::integral_constant<int, 17>{});
+  if (d16Ef == 19 && p2.pvOvf) go(std::integral_constant<int, 19>{});
+  else if (d16Ef == 17 || d16Ef == 19) go(std::integral_constant<int, 17>{});
   else if (d16Ef == 16) go(std::integral_constant<int, 16>{});
   else if (d16Ef == 14) go(std::integral_constant<int, 14>{});
   else                  go(std::integral_constant<int, 0>{});
@@ -2357,7 +2418,7 @@ inline void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* o
 void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
               const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx);
 void tu_run16(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
-              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx);
+              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
 void tu_run64(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
               const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx);
 void tu_runGated8_32(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
@@ -2372,7 +2433,11 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
   const bool usePdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
   const bool ap = approxExpAllowed();
   if constexpr (D == 32) tu_run32(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
-  else if constexpr (D == 16) tu_run16(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
+  else if constexpr (D == 16) {
+    unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
+    if (ovf) PV_HACC_USED = true;
+    tu_run16(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap, ovf);
+  }
   else tu_run64(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
 }
 

@@ -949,7 +949,6 @@ __global__ void __launch_bounds__(512, 1) opm16Fused3WgK(const __grid_constant__
 #pragma unroll
     for (int i = 0; i < 64; ++i) accY[i] = 0.f;
     fence64(accY);
-    uint32_t mxBits = 0u;
 
     for (int cb = 0; cb < 4; ++cb) {
       uint32_t accP[64];

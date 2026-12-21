@@ -659,7 +659,7 @@ static int foldMain(int argc, char** argv) {
 #if CUDART_VERSION >= 12040
       static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
       ST_EAGER_LOOP = diffLoopOn && GRAPHS && !STAGES && framesDir.empty() && diffusion.motifFile.empty() && !diffusion.multistep &&
-                      !M.flag("trunk.dialect.realignSampler") && steps >= 2 && mg::WORLD == 1 && !proc().noFp8;
+                      !M.flag("trunk.dialect.realignSampler") && steps >= 2 && mg::WORLD == 1;
 #else
       ST_EAGER_LOOP = false;
 #endif

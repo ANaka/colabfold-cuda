@@ -36,10 +36,14 @@ void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMa
                     int n, int Sp, float down, float up, bool after,
                     cudaStream_t stream, bool usePdl, unsigned* pvOvf);
 
+inline bool canRunShape(bool pair16, int n, int S, int Cm, int O, int C, bool hasBias, bool sharded) {
+  return pair16 && !sharded && !hasBias && O == 32 && C == 128 &&
+         (Cm == 64 || Cm == 128 || Cm == 192) && n >= 192 && S > 128;
+}
+
 inline bool canRun(bool pair16, int n, int S, int Cm, int O, int C, bool hasBias, bool sharded) {
   static const bool on = !(getenv("AF3_OPM16_FUSED") && !atoi(getenv("AF3_OPM16_FUSED")));
-  return on && pair16 && !sharded && !hasBias && O == 32 && C == 128 &&
-         (Cm == 64 || Cm == 128 || Cm == 192) && n >= 192 && S > 128;
+  return on && canRunShape(pair16, n, S, Cm, O, C, hasBias, sharded);
 }
 
 inline bool canRun3Wg(bool approxOk, int n) {
