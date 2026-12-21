@@ -273,6 +273,18 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8, bool who
 // streamRows16_4x4K: runR's stock dispatch (no override of its kernel choice), the 4x4 window's own conditions, and the two
 // softmax forms the BT kernels are built for (plain exps, or the level-1+ HACC mode 3; the Blk32K call's row-major items).
 // The producer (goutgGin90K's Blk32K transposed tiles) writes its bias transposed only when this holds.
+// (claude #620, q600 / q601, ChatGPT 16:18: off-grid 16-bit Blk32K lengths whose last key tile is 33..48 wide run the RH=false
+// streamRows16_4x4K<48, false, ..> body, which ptxas serializes (C7512: one wait a product). The RH=true body keeps its groups:
+// GH200 16a2 R2 trunk 1,384 2152 -> 2108 ms, 1,392 2257 -> 2208 (-2.1%), byte-identical; last 16 / 32 (1,360 / 1,376) and on-grid
+// 1,400 (last 56) are faster with RH=false and keep it. Level 2 only (measured there); AF3_BLK32K_RH=0/1 still forces either way.
+// One predicate for both sides: the RH=true consumer has no transposed-bias form, so the producer then writes the stock layout)
+// (ChatGPT 16:34: only where the 4x4 form runs - qt % 4 != 1; the 4x3 LAST48 bodies at qt 21 / 25 / 29 are grouped - and only in the
+// EF24 softmax the measurement ran: mode 3 with approximate exps)
+inline bool blk32kRhAuto(int n) {
+  const int last = (n - 1) % BK + 1, qt1 = (n + BQ - 1) / BQ;
+  if (last <= 32 || last > 48 || (qt1 % 4) == 1 || !lfmath::allowApprox2() || !approxExpAllowed()) return false;
+  return pvHaccPlan(n, 4, 32, false, false).mode == 3;
+}
 inline bool biasT16Takes(int n, int heads) {
   static const bool ok = [] {
     for (const char* e : { "AF3_FL_4X3", "AF3_FL_4X4", "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_S16_RH", "AF3_FL_LB", "AF3_FL_PV_HACC",
@@ -281,6 +293,7 @@ inline bool biasT16Takes(int n, int heads) {
     return true;
   }();
   if (!ok || !biasT16Env() || heads != 4) return false;
+  if (blk32kRhAuto(n)) return false;
   const int qt1 = (n + BQ - 1) / BQ;
   if (n < 961 || n > flFastMax(false) || (qt1 % 4) == 1) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, 32, false, false);
@@ -3381,6 +3394,31 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       wgCommit();
     };
     if constexpr (BS4X2) {
+      // #623a (gemini, adapted from fable #622): hold both Q rows in registers (16 regs) -> 100% register-A HGMMA_RS QK + immediate qEmpty release (bit-exact, 0 spills, 0 C7512).
+      uint32_t qRegA[2][4], qRegB[2][4];
+      {
+        const int rr = warp * 16 + (lane & 15);
+        const int sw = (rr >> 1) & 3;
+        ldsm4x(qRegA[0], qAAddr + (uint32_t)(rr * 64 + 16 * ((0 + (lane >> 4)) ^ sw)));
+        ldsm4x(qRegA[1], qAAddr + (uint32_t)(rr * 64 + 16 * ((2 + (lane >> 4)) ^ sw)));
+        ldsm4x(qRegB[0], qBAddr + (uint32_t)(rr * 64 + 16 * ((0 + (lane >> 4)) ^ sw)));
+        ldsm4x(qRegB[1], qBAddr + (uint32_t)(rr * 64 + 16 * ((2 + (lane >> 4)) ^ sw)));
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        __syncwarp();
+        if (lane == 0) barArrive(qEmpty + qSlot);
+        fenceR(qRegA[0]); fenceR(qRegA[1]); fenceR(qRegB[0]); fenceR(qRegB[1]);
+      }
+      auto runQK4x2_RS = [&](const uint32_t (&qReg)[2][4], uint32_t kdBase, int s, uint32_t (&S)[16], auto widthTag) __attribute__((always_inline)) {
+        constexpr int N = decltype(widthTag)::value;
+        fenceR(S); wgFence();
+        const uint32_t kdLo = kdBase + (uint32_t)s * (STG >> 4);
+        const uint64_t kd0 = KD_HI | (uint64_t)kdLo, kd1 = KD_HI | (uint64_t)(kdLo + 2u);
+        if constexpr (N == 16) { mmaSTail(*reinterpret_cast<uint32_t(*)[4]>(S), qReg[0], kd0); mmaSTail(*reinterpret_cast<uint32_t(*)[4]>(S), qReg[1], kd1); }
+        else if constexpr (N == 32) { mmaSHalf(*reinterpret_cast<uint32_t(*)[8]>(S), qReg[0], kd0); mmaSHalf(*reinterpret_cast<uint32_t(*)[8]>(S), qReg[1], kd1); }
+        else if constexpr (N == 48) { mmaS48(*reinterpret_cast<uint32_t(*)[12]>(S), qReg[0], kd0); mmaS48(*reinterpret_cast<uint32_t(*)[12]>(S), qReg[1], kd1); }
+        else { mmaS(S, qReg[0], kd0); mmaS(S, qReg[1], kd1); }
+        wgCommit();
+      };
       auto runStepBS = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext) {
         constexpr int N = decltype(curW)::value;
         const int curS = (int)(u % NST);
@@ -3391,16 +3429,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
 #pragma unroll
         for (int i = 0; i < N / 4; ++i)
           asm volatile("mov.b32 %0, %1;" : "=r"(next[i]) : "r"(carry[i]));
-        runQK4x2(qd0_0, qd0_1, kdALo, curS, carry, curW);
-        runQK4x2(qd1_0, qd1_1, kdBLo, curS, next, curW);
+        runQK4x2_RS(qRegA, kdALo, curS, carry, curW);
+        runQK4x2_RS(qRegB, kdBLo, curS, next, curW);
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
         fenceR(carry);
         softmaxPV(curS, startBaseA, carry, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW);
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
         fenceR(next);
-        if constexpr (!decltype(hasNext)::value) {
-          if (lane == 0) barArrive(qEmpty + qSlot);
-        }
         softmaxPV(curS, startBaseB, next, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW);
         wgWait0();
         fenceR(carry); fenceR(next); a0.fence(); a1.fence();
@@ -8148,7 +8183,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const bool useBlk32k = use4x2 && blk32kBuf && blk32kL == n && rows == (size_t)n && (at & 3u) == 0 && (r & 3u) == 0;
           static const int b32RhEnv = getenv("AF3_BLK32K_RH") ? atoi(getenv("AF3_BLK32K_RH")) : -1;
           static const int b32L2pEnv = getenv("AF3_BLK32K_L2P") ? atoi(getenv("AF3_BLK32K_L2P")) : 0;
-          const bool useRh = useBlk32k ? (b32RhEnv >= 0 ? (b32RhEnv != 0) : false)
+          const bool useRh = useBlk32k ? (b32RhEnv >= 0 ? (b32RhEnv != 0) : blk32kRhAuto(n))
                                        : ((s16RhEnv >= 0) ? (s16RhEnv != 0) : (use4x3_16 || n <= 1280));
           const int s16L2p = (s16L2pEnv >= 0) ? s16L2pEnv : ((approxExpAllowed() && sms >= 132 && n > 1344) ? 0 : (s16L2Mid ? 2 : (useRh ? 3 : 1)));
           const CUtensorMapL2promotion l2p = l2pEnum(useBlk32k ? b32L2pEnv : s16L2p);
@@ -8206,7 +8241,13 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             static const bool flP8_600 = getenv("AF3_FL_P8_600") && atoi(getenv("AF3_FL_P8_600"));
             const bool useP8_600 = flP8_600 && fl4x3Env <= 0 && pvHaccMode16 == 3 && lfmath::allowApprox() && approxExpAllowed() &&
                                    n >= 577 && n <= 640 && (qt1 % 4) == 2 && (r % 8) == 0;
-            const bool use4x4_16 = (((fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && (qt1 % 4) != 1)) &&
+            // (claude #621, Fable y350 / y351 + ChatGPT 16:18: the LAST64 4x3 body, streamRows16_4x3K<64, ..>, is the one ptxas serializes
+            // (C7512); off-grid 16a2 lengths that land on it (last key tile > 48 at qt 13..15 and 17 / 21: 817-832, 881-896, 945-960,
+            // 1,073-1,088, 1,329-1,344) take the grouped 4x4 form from 961 (even at qt % 4 == 1) and the 4x2 form below it. GH200 16a2
+            // R2 S5 trunk, byte-identical: 1,088 -2.4%, 1,344 -3.1%, 960 -1.0%. Level 2 only, either env switch keeps the old choice)
+            const bool avoid4x3L64 = last > 48 && fl4x3Env < 0 && fl4x4Env < 0 && use4x3_16 && pvHaccMode16 == 3 && approxExpAllowed() &&
+                                     lfmath::allowApprox2();
+            const bool use4x4_16 = (((fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && ((qt1 % 4) != 1 || avoid4x3L64))) &&
                                      fl4x3Env <= 0 && pvHaccMode16 >= 1 && n >= 961 && n <= flFastMax(false)) || useP8_600);
             if (use4x4_16) {
               PV_HACC_USED = true;
@@ -8219,7 +8260,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               else streamRows16_4x4<BK>(p, sms, useRh, pvHaccMode16);
               continue;
             }
-            if (use4x3_16) {   // (three FP32 accumulators do not fit: else the 4x2 forms)
+            if (use4x3_16 && !avoid4x3L64) {   // (three FP32 accumulators do not fit: else the 4x2 forms)
               PV_HACC_USED = true;
               const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
               const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;

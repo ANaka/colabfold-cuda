@@ -832,10 +832,28 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   if (p16 && !CONF_HALF) { fprintf(stderr, "a bf16 confidence pair wants the f16 head (--fast)\n"); lfExit(1); }
   static const bool guard = !(getenv("AF3_CONF_GUARD") && !atoi(getenv("AF3_CONF_GUARD")));   // (fl90::CONF_LAST_BLOCK, common.cuh)
   struct LastScope { bool was; explicit LastScope(bool on) : was(fl90::CONF_LAST_BLOCK) { fl90::CONF_LAST_BLOCK = on; } ~LastScope() { fl90::CONF_LAST_BLOCK = was; } };
+  // (#608 claude, from NEON X154 / Fable R517, ChatGPT 15:50: the head's blocks fork the single track as the trunk's do. Only where
+  // the fold's diffusion is one loop graph (ST_EAGER_LOOP: 8-bit level 2 - the eager second-stream launch no longer slows the next
+  // fold's replayed steps; 16-bit keeps its CAP1 form unforked), unsharded, no --stages; AF3_CONF_ST_FORK=0 off, AF3_ST_FORK=0 too.
+  // The last block's track drains INSIDE its CONF_LAST_BLOCK scope, as the unforked head runs it)
+  static const int cfEnv = getenv("AF3_CONF_ST_FORK") ? atoi(getenv("AF3_CONF_ST_FORK")) : -1;
+  static const bool stForkOff = (getenv("AF3_ST_FORK") && !atoi(getenv("AF3_ST_FORK"))) || (getenv("AF3_ST_EAGER") && !atoi(getenv("AF3_ST_EAGER")));
+  // (ChatGPT 15:52: ST_EAGER_LOOP has no approximation check, so level 2 is asked here - the fork changes the head's rounding
+  // (LNH-fused logits), pLDDT up to .02 - and the trunk's own fork conditions: p16, more than one block, a pair not short)
+  const bool cfFork = CONF_HALF && p16 && nb > 1 && ST_EAGER_LOOP && lfmath::allowApprox2() && hopperKernels() && mg::WORLD == 1 &&
+                      !STAGES && !shortPair((size_t)n * n, C) && !stForkOff && (cfEnv >= 0 ? cfEnv != 0 : n >= 961);
+  // (v3, Gemini SXM 16:38: the following job's diffusion paid +2.4 ms at 600 (4/4) and the job total +0.6 ms at 200, while 1,000 /
+  // 1,400 won -1.6 / -4.5 ms with clean diffusion: forked by default from 961 tokens; AF3_CONF_ST_FORK=1 forces it at any length)
+  struct ForkScope { bool was; explicit ForkScope(bool on) : was(ST_FORK) { if (on) ST_FORK = true; } ~ForkScope() { ST_FORK = was; } } forkScope(cfFork);
   for (int k = 0; k < nb; ++k) {
     LastScope last(guard && k + 1 == nb);
     if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
+    if (cfFork && k + 1 == nb) {
+      if (tin90::LNH.want) tin90::lnhStandalone();     // (the last block's logits: no next block to take them)
+      tin90::stLateFlush();
+      ST_FORK = false; singleTrackJoin();
+    }
   }
   }
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
