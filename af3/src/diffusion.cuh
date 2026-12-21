@@ -4312,6 +4312,11 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
     const float* prevAttGate = (b > 0 && st.noResidual) ? d.blocks[b - 1].zg : nullptr;
     const float* prevMask = (b > 0 && !prevFolded && maskPerBlock) ? enc.qMask : nullptr;
     bool folded = false, wroteAct16 = false;
+    if (!last && actState) {        // (fable #538: the next block's Qkv may ride this block's Ffn)
+      const std::string nb = Dd + ".blocks." + std::to_string(b + 1);
+      half* qgF = scratch<half>("ab.qgkv", 2 * qRows * 2 * 128);
+      affn90::fuseArm(Wh(nb + ".qProjection"), d.blocks[b + 1].qScSh16, d.blocks[b + 1].kScSh16, qgF, qgF + qRows * 2 * 128, actState);
+    }
     crossAttentionBlock(act, st, d.blocks[b], sh, C, d.heads, d.D, Dd + ".blocks." + std::to_string(b),
                         prevGate, prevMask, true, nullptr,
                         prevAttGate, b == 0 && preNorm0,
@@ -4320,6 +4325,7 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
                         prevAct16 ? actState : nullptr,
                         (!last && actState) ? actState : nullptr,
                         (!last && actState) ? &wroteAct16 : nullptr);
+    affn90::fuseAfterBlock();
     prevFolded = folded;
     prevAct16 = wroteAct16;
   }

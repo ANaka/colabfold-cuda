@@ -4109,8 +4109,15 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
       loadB(0, 0);
     }
   }
+  // (claude #540: QK8's q bias is a fold constant: the Q column tiles stage their BN floats in smem behind the barriers
+  //  BEFORE the wait, so the epilogue reads smem instead of exposing an L2 load after the main loop; byte-identical)
+  float* sQb = reinterpret_cast<float*>(sm + ST * SB + 128);
+  float2 qbPre = make_float2(0.f, 0.f);   // (float2: the original loads assume only 8-byte alignment of qBias)
+  const bool qbStage = QK8 && p.qBias != nullptr && n0 < p.blkN && tid < BN / 2;
+  if constexpr (QK8) { if (qbStage) qbPre = __ldg(reinterpret_cast<const float2*>(p.qBias + n0) + tid); }
   if constexpr (!LATE) { PDL_WAIT(); }
   PDL_TRIGGER();
+  if constexpr (QK8) { if (qbStage) reinterpret_cast<float2*>(sQb)[tid] = qbPre; }
   if (tid == 0) {
     if (nch > 0) loadA(0, 0);
     if constexpr (NW > 1) {
@@ -4224,8 +4231,8 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
         const int ofs = head * 64 + d;
         float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = b0;
         if (isQ && p.qBias) {
-          const float2* qb = reinterpret_cast<const float2*>(p.qBias + cc);
-          const float2 v0 = __ldg(qb), v1 = __ldg(qb + 1), v2 = __ldg(qb + 2), v3 = __ldg(qb + 3);
+          const float2* qb = reinterpret_cast<const float2*>(sQb + (cc - n0));
+          const float2 v0 = qb[0], v1 = qb[1], v2 = qb[2], v3 = qb[3];
           b0 = make_float4(__fmul_rn(v0.x, qs), __fmul_rn(v0.y, qs), __fmul_rn(v1.x, qs), __fmul_rn(v1.y, qs));
           b1 = make_float4(__fmul_rn(v2.x, qs), __fmul_rn(v2.y, qs), __fmul_rn(v3.x, qs), __fmul_rn(v3.y, qs));
         }
@@ -4335,7 +4342,7 @@ template <int NW, int BN, int ST, int KFIX = 0>
 inline void launchFp8ZeroYTileBlkQk8(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, int N, int K,
                                      const float* alphaBlk, int blkN, uint8_t* qk8, const float* qBias, float qkS, int ldOut = 0) {
   constexpr int BM = 64 * NW, BK = 128;
-  constexpr int smem = ST * (BM + BN) * BK + 128;
+  constexpr int smem = ST * (BM + BN) * BK + 128 + BN * 4;   // (+ #540's staged q bias)
   static_assert(smem <= 232448, "fp8ZeroYTileK smem");
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }

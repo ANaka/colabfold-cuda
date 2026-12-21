@@ -2793,6 +2793,11 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     const float* prevAttGate = (b > 0 && o.noResidual) ? o.blocks[b - 1].zg : nullptr;
     const float* prevMask = (b > 0 && !prevFolded && maskPerBlock) ? o.qMask : nullptr;
     bool folded = false, wroteAct16 = false;
+    if (!last && actState) {        // (fable #538: the next block's Qkv may ride this block's Ffn)
+      const std::string nb = E + ".blocks." + std::to_string(b + 1);
+      half* qgF = scratch<half>("ab.qgkv", 2 * qRows * 2 * 128);
+      affn90::fuseArm(Wh(nb + ".qProjection"), o.blocks[b + 1].qScSh16, o.blocks[b + 1].kScSh16, qgF, qgF + qRows * 2 * 128, actState);
+    }
     crossAttentionBlock(act, st, o.blocks[b], sh, C, o.heads, o.D, E + ".blocks." + std::to_string(b),
                         prevGate, prevMask, !last, last ? o.qMask : nullptr,
                         prevAttGate, b == 0 && preNorm0,
@@ -2802,6 +2807,7 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
                         prevAct16 ? actState : nullptr,
                         (!last && actState) ? actState : nullptr,
                         (!last && actState) ? &wroteAct16 : nullptr);
+    affn90::fuseAfterBlock();
     prevFolded = folded;
     prevAct16 = wroteAct16;
   }
