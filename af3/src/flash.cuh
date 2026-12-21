@@ -1995,6 +1995,30 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
       flashGrid2RRun<48, 4, 48, 2, 1, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
       return;
     }
+    // an A100 below 1,700 tokens (the A100 branch's 9b66c302 and d39dc470, after the RTX PRO 6000 agent's 09f1963 and c2201d8,
+    // each counted for this card; not on others, where it was not measured):
+    // - several samples: four warps a block are four blocks an SM on 48-key tiles; where five warps (80 queries, three an SM)
+    //   take the call in fewer waves they are taken - 300 tokens x 5 samples, 400 blocks on 324 resident -> 320: AlphaFold 3's
+    //   diffusion 1,034.9 -> 1,014.5 ms; where the waves are the same five warps lose (195 tokens +0.8%, 384 +0.9%) and are not
+    // - 64-key tiles where they pad the keys no further than 48-key ones: AlphaFold 3's diffusion 607.0 -> 594.8 ms at 512
+    //   tokens, 1,078.8 -> 1,059.5 at 1,024; Chai-1 405.2 -> 382.6 at 512; level to 261, behind at 450 (512 keys' work for 480),
+    //   which the rule leaves on 48. Off: --define=LF_TOK_A100=0
+#ifndef LF_TOK_A100
+#define LF_TOK_A100 1
+#endif
+    if (LF_TOK_A100 && ccOf() == 80 && n < 1700 && warps == 4 && stages == 2 && !FLASH_QHI) {
+      const bool bk64 = (n + 63) / 64 * 64 <= (n + 47) / 48 * 48 && fitsSmem(2 * faStage<D, 4, 64>());
+      if (rows > 1 && fitsSmem(2 * faStage<D, 5, 48>())) {
+        static const size_t sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return (size_t)v; }();
+        auto waves = [&](int q, int perSm) { return ((size_t)((n + q - 1) / q) * rows * heads + perSm * sms - 1) / (perSm * sms); };
+        if (waves(80, 3) < waves(64, bk64 ? 3 : 4)) { flashGridHalfRun<D, 5, 48, false, 3>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias); return; }
+      }
+      if (bk64) {
+        if (rows * (size_t)n >= 4096) flashGridHalfRun<D, 4, 64, false, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
+        else flashGridHalfRun<D, 4, 64, false, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
+        return;
+      }
+    }
     if (n >= 1700 && warps == 4 && fitsSmem(stages * faStage<D, 4, FA_BK>())) {
       flashGridHalfAt<D, 4, FA_BK>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
       return;
@@ -2063,8 +2087,18 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
       flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     return true;
   }
+  // (64 wide - Chai-1, IntelliFold-2: two query tiles a warp over 32-key tiles. Chai-1's trunk against <4, 48, 1, 1>: 378.1 ->
+  // 375.9 ms at 256 tokens, 1452 -> 1427 at 512, 7227 -> 6944 at 1,024; <4, 48, 2, 1> 1440 and 7054, <4, 32, 1, 1> 1447 and
+  // 7160, <2, 32, 2, 2> 1446 and 7066, <2, 48, 2, 2> 1451 and 7163; behind: <4, 64, 1, 1>, <4, 16, 2, 1>, <4, 48, 2, 2>,
+  // <2, 48, 2, 1>, <4, 32, 3, 1> and <4, 32, 4, 1>)
+  // ...from 768 tokens here: on this tree's A100, Chai-1's trunk 1,306.5 -> 1,313.1 ms at 439 tokens and level at 536, 70.3 ->
+  // 68.3 s at 2,199; below it the one-tile 48-key form (with the speculative softmax, the A100 branch's b47fc932)
+  if (D == 64 && rows >= 16 && n >= 768 && fitsSmem(2 * fa2Stage<64, 4, 32, 2, 1>())) {
+    flashGrid2RRun<64, 4, 32, 2, 1, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+    return true;
+  }
   if (D == 64 && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
-    flashGrid2RRun<64, 4, 48, 1, 1, false, false, OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+    flashGrid2RRun<64, 4, 48, 1, 1, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     return true;
   }
   return false;
