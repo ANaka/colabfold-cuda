@@ -5122,8 +5122,10 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     wgCommit();
   };
   auto doSoftPV = [&](uint32_t v128Lo, auto& S, TokPvAcc<PV_HACC, MAT_L>& acc, __half2& peaks, __half2& threshold,
-                      uint32_t& bFold, float& l0, float& l1, auto keysTag, auto firstTag) __attribute__((always_inline)) {
+                      uint32_t& bFold, float& l0, float& l1, auto keysTag, auto firstTag, auto waitVTag,
+                      int vSlotW, uint32_t vPhW) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
+    constexpr bool WAIT_V = decltype(waitVTag)::value;
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
     for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
@@ -5144,6 +5146,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
         b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
       }
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
+      if constexpr (WAIT_V) { if (kk == 0) barWait(kvFull + vSlotW, vPhW); }
       wgFence();
       acc.mma128(z, D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128)));
     }
@@ -5185,11 +5188,10 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       runQKSlot(dqB_0, kdB_0, kSD, S1, keysTag);
     }
     wgWait1(); fenceR(S0);
-    barWait(kvFull + vSlot, vPh);
-    doSoftPV(kdA_0 + vSD, S0, acc0, peaks0, thresh0, bFold0, l0a, l1a, keysTag, firstTag);
+    doSoftPV(kdA_0 + vSD, S0, acc0, peaks0, thresh0, bFold0, l0a, l1a, keysTag, firstTag, std::true_type{}, vSlot, vPh);
     wgWait1(); fenceR(S1);
     if (lane == 0) barArrive(kvEmpty + kSlot);
-    doSoftPV(kdB_0 + vSD, S1, acc1, peaks1, thresh1, bFold1, l0b, l1b, keysTag, firstTag);
+    doSoftPV(kdB_0 + vSD, S1, acc1, peaks1, thresh1, bFold1, l0b, l1b, keysTag, firstTag, std::false_type{}, 0, 0u);
     wgWait0(); fenceR(S0); fenceR(S1); acc0.fence(); acc1.fence();
     if (lane == 0) barArrive(kvEmpty + vSlot);
   };

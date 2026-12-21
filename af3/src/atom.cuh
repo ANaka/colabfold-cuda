@@ -1630,11 +1630,13 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           const int* consecBase = reinterpret_cast<const int*>(
               reinterpret_cast<const uint8_t*>(bc.pairLogits + fullPer / 2) + (size_t)sh.subsets * 128 * sizeof(uint16_t));
           const int wOrd = (atomWgmmaEnv == 2) ? 0 : (atomWgmmaEnv == 3 ? 1 : (subs >= 180 ? 0 : 1));
+          static const bool atomAttHaccEnv = !(getenv("AF3_ATOM_ATT_HACC") && !atoi(getenv("AF3_ATOM_ATT_HACC")));
+          const bool atomAttHacc = lfmath::allowApprox() && atomAttHaccEnv;
           atomatt90::tu_launchAtomAtt2HDense(
               (const half*)qg, qBias, (const half*)kvAtomAll,
               st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, consecBase,
               q1, plH, gathered, subs, heads, NS, 1.f / sqrtf((float)D), outScale,
-              wOrd, STREAM, pdl && fusedQkv && qBias != nullptr && pdlOn());
+              wOrd, STREAM, pdl && fusedQkv && qBias != nullptr && pdlOn(), atomAttHacc);
         } else {
         static const int atomOrdEnv = getenv("AF3_ATOM_ORD") ? atoi(getenv("AF3_ATOM_ORD")) : -1;
         static const int atomOrdMin = getenv("AF3_ATOM_ORD_MIN") ? atoi(getenv("AF3_ATOM_ORD_MIN")) : 120;

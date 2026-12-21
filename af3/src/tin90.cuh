@@ -1227,8 +1227,8 @@ inline LF_TLS LnhFuse LNH;
 inline int stDeferMode(bool fp8, int n) {
   static const int env = getenv("AF3_ST_DEFER") ? atoi(getenv("AF3_ST_DEFER")) : -1;
   if (env >= 0) return env;
-  if (!fp8) return n > 1300 ? 4 : (n >= 576 ? 2 : 0);
-  return n >= 768 ? 4 : 0;
+  if (!fp8) return n >= 768 ? 4 : (n >= 576 ? 2 : 0);
+  return n >= 576 ? 4 : 0;
 }
 inline void lnhFlushDeferred() {
   if (LNH.deferredFork) {

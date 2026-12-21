@@ -794,7 +794,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     if (!inPlace && trunkPairRead) trunkPairRead();
   } else {
   static const bool confDirectInit = !(getenv("AF3_CONF_DIRECT_INIT") && !atoi(getenv("AF3_CONF_DIRECT_INIT")));
-  const bool useDirect128 = confDirectInit && !inPlace && p16 && C == 128 && !M.flag("trunk.dialect.confidenceGlobalNorm");
+  const bool useDirect128 = confDirectInit && !inPlace && !trunkPairRead && p16 && C == 128 && !M.flag("trunk.dialect.confidenceGlobalNorm");
   if (!inPlace && !useDirect128) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
   if (!inPlace && !useDirect128 && trunkPairRead) trunkPairRead();
   CK(cudaMemcpyAsync(single, trunkSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));

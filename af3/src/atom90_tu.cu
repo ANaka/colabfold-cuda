@@ -381,7 +381,7 @@ void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvA
                              const int* q2kIdx, const float* q2kMask, const int* consecBase,
                              size_t q1, const half* pairLogitsH, half* out,
                              int subsets, int heads, int ns, float scale, float outScale,
-                             int ord, cudaStream_t stream, bool usePdl) {
+                             int ord, cudaStream_t stream, bool usePdl, bool hacc) {
   gStream = stream; gPdl = usePdl;
   struct Cache {
     const half* kv = nullptr;
@@ -410,6 +410,24 @@ void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvA
   p.q1 = q1; p.subsets = subsets; p.heads = heads;
   p.scale = scale; p.outScale = outScale;
   const int hp = heads >> 1;
+  if (hacc) {
+    static thread_local bool carved = false;
+    if (!carved) {
+      cudaFuncSetAttribute(atomAtt2HDenseRsHaccK<0>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+      cudaFuncSetAttribute(atomAtt2HDenseRsHaccK<1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+      carved = true;
+    }
+    if (ord == 0) {
+      const dim3 grid((unsigned)hp, (unsigned)ns, (unsigned)subsets);
+      if (usePdl) pdlLaunch(atomAtt2HDenseRsHaccK<0>, grid, dim3(128), (size_t)0, p);
+      else atomAtt2HDenseRsHaccK<0><<<grid, 128, 0, STREAM>>>(p);
+    } else {
+      const dim3 grid((unsigned)ns, (unsigned)subsets, (unsigned)hp);
+      if (usePdl) pdlLaunch(atomAtt2HDenseRsHaccK<1>, grid, dim3(128), (size_t)0, p);
+      else atomAtt2HDenseRsHaccK<1><<<grid, 128, 0, STREAM>>>(p);
+    }
+    return;
+  }
   if (ord == 0) {
     const dim3 grid((unsigned)hp, (unsigned)ns, (unsigned)subsets);
     if (usePdl) pdlLaunch(atomAtt2HDenseRsK<0>, grid, dim3(128), (size_t)0, p);

@@ -3005,7 +3005,8 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   p.prodPtr = reinterpret_cast<const uint8_t*>(prodT);
   p.a = reinterpret_cast<uint16_t*>(FUSE_TIN16.a16); p.b = reinterpret_cast<uint16_t*>(FUSE_TIN16.b16);
   p.L = L; p.Lp = Lp;
-  p.bodyCols = useEdge ? (L / 64) : ((Lp + 63) / 64);
+  static const bool tt8Lcols = !(getenv("AF3_TT8_LCOLS") && !atoi(getenv("AF3_TT8_LCOLS")));
+  p.bodyCols = useEdge ? (L / 64) : (tt8Lcols ? ((L + 63) / 64) : ((Lp + 63) / 64));
   p.bodyTiles = L * p.bodyCols;
   p.edgeTiles = useEdge ? ((L + 3) / 4) : 0;
   p.tiles = p.bodyTiles + p.edgeTiles;
@@ -3751,7 +3752,8 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   p.scales = w8.scales;
   p.a = FUSE_TIN8.a8; p.b = FUSE_TIN8.b8;
   p.L = L; p.Lp = Lp;
-  p.bodyCols = useEdge ? (L / 64) : ((Lp + 63) / 64);
+  static const bool tt8Lcols = !(getenv("AF3_TT8_LCOLS") && !atoi(getenv("AF3_TT8_LCOLS")));
+  p.bodyCols = useEdge ? (L / 64) : (tt8Lcols ? ((L + 63) / 64) : ((Lp + 63) / 64));
   p.bodyTiles = L * p.bodyCols;
   p.edgeTiles = useEdge ? ((L + 3) / 4) : 0;
   p.tiles = p.bodyTiles + p.edgeTiles;
