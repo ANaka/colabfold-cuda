@@ -263,7 +263,7 @@ FL90_DEVI void loadBias4x4(int tq, int s, uint32_t bBase0, uint32_t bBase1, uint
   if constexpr (N >= 48) { ld(bBase2 + bStg); S[8] = r4[0]; S[9] = r4[1]; S[10] = r4[2]; S[11] = r4[3]; }
   if constexpr (N >= 64) { ld(bBase3 + bStg); S[12] = r4[0]; S[13] = r4[1]; S[14] = r4[2]; S[15] = r4[3]; }
 }
-template <int N, bool IS_FIRST, bool APPROX, bool ONE_FENCE = false, int PRE_TQ = 0, int STG = 0, bool BIAS_T = false>
+template <int N, bool IS_FIRST, bool APPROX, int FENCE_MODE = 0, int PRE_TQ = 0, int STG = 0, bool BIAS_T = false>
 FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
                                 uint32_t (&S)[16], PVAcc4x4& acc, __half2& peaks, __half2& threshold,
                                 uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo,
@@ -308,7 +308,7 @@ FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
       loadBias4x4<N, STG, BIAS_T>(preTq, s, bBase0, bBase1, bBase2, bBase3, nextS);
     }
     acc.fence();
-    if constexpr (ONE_FENCE) {
+    if constexpr (FENCE_MODE == 1) {
 #pragma unroll
       for (int kk = 0; kk < N / 16; ++kk) {
         S[4 * kk + 0] = ex2h2FoldA64_4(S[4 * kk + 0], b0);
@@ -321,6 +321,28 @@ FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
 #pragma unroll
       for (int kk = 0; kk < N / 16; ++kk) {
         acc.mma(S + 4 * kk, vdLast + (uint64_t)(N / 16 - 1 - kk) * 0x003fffc0ull);
+      }
+    } else if constexpr (FENCE_MODE == 2) {
+#pragma unroll
+      for (int kk = 0; kk < N / 16; kk += 2) {
+        S[4 * kk + 0] = ex2h2FoldA64_4(S[4 * kk + 0], b0);
+        S[4 * kk + 2] = ex2h2FoldA64_4(S[4 * kk + 2], b0);
+        S[4 * kk + 1] = ex2h2FoldA64_4(S[4 * kk + 1], b1);
+        S[4 * kk + 3] = ex2h2FoldA64_4(S[4 * kk + 3], b1);
+        asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+        if (kk + 1 < N / 16) {
+          const int k1 = kk + 1;
+          S[4 * k1 + 0] = ex2h2FoldA64_4(S[4 * k1 + 0], b0);
+          S[4 * k1 + 2] = ex2h2FoldA64_4(S[4 * k1 + 2], b0);
+          S[4 * k1 + 1] = ex2h2FoldA64_4(S[4 * k1 + 1], b1);
+          S[4 * k1 + 3] = ex2h2FoldA64_4(S[4 * k1 + 3], b1);
+          asm volatile("" : "+r"(S[4 * k1 + 0]), "+r"(S[4 * k1 + 1]), "+r"(S[4 * k1 + 2]), "+r"(S[4 * k1 + 3]) :: "memory");
+        }
+        wgFence();
+        acc.mma(S + 4 * kk, vdLast + (uint64_t)(N / 16 - 1 - kk) * 0x003fffc0ull);
+        if (kk + 1 < N / 16) {
+          acc.mma(S + 4 * (kk + 1), vdLast + (uint64_t)(N / 16 - 2 - kk) * 0x003fffc0ull);
+        }
       }
     } else {
 #pragma unroll
@@ -1229,7 +1251,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       uint32_t bias[16], carry[16];
       int curS = (int)(u & 1u); uint32_t curPh = (u >> 1) & 1u;
       barWait(full + curS, curPh);
-      if constexpr (PAIR8 && LAST == 64) {
+      constexpr bool USE_PAIR_OV = PAIR8 && LAST == 64;
+      constexpr bool USE_PAIR_G2 = !SPLIT && !PAIR8 && LAST == 48;
+      if constexpr (USE_PAIR_OV || USE_PAIR_G2) {
         if constexpr (BS3) loadBiasMaskXor4x4<64, false, STG, BIAS_T>(0, bSlot, curS, n, tig, bBase0, carry);
         else               loadBiasMask4x4<64, false, STG, BIAS_T>(0, bSlot, curS, n, tig, bBase0, bBase1, bBase2, bBase3, carry);
       } else {
@@ -1241,16 +1265,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       }
 #define STEP4_16_QWG(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
         const uint64_t vdTile3 = ((2ull << 62) | (32ull << 32)) | (uint64_t)(vStart3 + (uint32_t)curS * startStepS + (uint32_t)(CW / 16 - 1) * (64u - (64u << 16))); \
-        if constexpr (PAIR8 && LAST == 64) { \
+        if constexpr (USE_PAIR_OV) { \
           copyBias4x4<CW>(carry, bias); \
           issueQK16_4x4<CW, STG>(curS, kdBase0,            qWgAddr,          carry); \
           issueQK16_4x4<CW, STG>(curS, kdBase0 + KD_RSTEP, qWgAddr + 4096u,  bias); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(carry); \
-          softmaxPV_4x4_vd<CW, FIRST, APPROX, true, 0, STG, BIAS_T>(curS, vdTile3 + 3ull * V_RPOS, carry, a0, peaksD, thresh0, bFold0, ovfMask, 1u, bias); \
+          softmaxPV_4x4_vd<CW, FIRST, APPROX, 1, 0, STG, BIAS_T>(curS, vdTile3 + 3ull * V_RPOS, carry, a0, peaksD, thresh0, bFold0, ovfMask, 1u, bias); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(bias); \
-          softmaxPV_4x4_vd<CW, FIRST, APPROX, true, 0, STG, BIAS_T>(curS, vdTile3 + 2ull * V_RPOS, bias, a1, peaksD, thresh1, bFold1, ovfMask, 4u, carry); \
+          softmaxPV_4x4_vd<CW, FIRST, APPROX, 1, 0, STG, BIAS_T>(curS, vdTile3 + 2ull * V_RPOS, bias, a1, peaksD, thresh1, bFold1, ovfMask, 4u, carry); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(carry); a0.fence(); \
           if constexpr (BS3) loadBiasMaskXor4x4<CW, CLAST, STG, BIAS_T>(T_IDX, bSlot, curS, n, tig, bBase0, carry); \
@@ -1261,11 +1285,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           issueQK16_4x4<CW, STG>(curS, kdBase0 + 3u * KD_RSTEP, qWgAddr + 12288u, bias); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(carry); \
-          softmaxPV_4x4_vd<CW, FIRST, APPROX, true, 0, STG, BIAS_T>(curS, vdTile3 + V_RPOS, carry, a2, peaksD, thresh2, bFold2, ovfMask, 16u, bias); \
+          softmaxPV_4x4_vd<CW, FIRST, APPROX, 1, 0, STG, BIAS_T>(curS, vdTile3 + V_RPOS, carry, a2, peaksD, thresh2, bFold2, ovfMask, 16u, bias); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(bias); \
           if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty); } \
-          softmaxPV_4x4_vd<CW, FIRST, APPROX, true, 0, STG, BIAS_T>(curS, vdTile3, bias, a3, peaksD, thresh3, bFold3, ovfMask, 64u, carry); \
+          softmaxPV_4x4_vd<CW, FIRST, APPROX, 1, 0, STG, BIAS_T>(curS, vdTile3, bias, a3, peaksD, thresh3, bFold3, ovfMask, 64u, carry); \
           if constexpr (HASNXT) { \
             int nxtS = curS ^ 1; uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0); \
             asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
@@ -1279,6 +1303,38 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           } else { \
             wgWait0(); fenceR(carry); a2.fence(); fenceR(bias); a3.fence(); \
             if (lane == 0) barArrive(empty + curS); \
+          } \
+        } else if constexpr (USE_PAIR_G2) { \
+          copyBias4x4<CW>(carry, bias); \
+          issueQK16_4x4<CW, STG>(curS, kdBase0,            qWgAddr,          carry); \
+          issueQK16_4x4<CW, STG>(curS, kdBase0 + KD_RSTEP, qWgAddr + 4096u,  bias); \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+          fenceR(carry); \
+          softmaxPV_4x4_vd<CW, FIRST, APPROX, 2, 0, STG, BIAS_T>(curS, vdTile3 + 3ull * V_RPOS, carry, a0, peaksD, thresh0, bFold0, ovfMask, 1u, bias); \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+          fenceR(bias); \
+          softmaxPV_4x4_vd<CW, FIRST, APPROX, 2, 0, STG, BIAS_T>(curS, vdTile3 + 2ull * V_RPOS, bias, a1, peaksD, thresh1, bFold1, ovfMask, 4u, carry); \
+          wgWait0(); fenceR(carry); a0.fence(); fenceR(bias); a1.fence(); \
+          if constexpr (BS3) loadBiasMaskXor4x4<CW, CLAST, STG, BIAS_T>(T_IDX, bSlot, curS, n, tig, bBase0, carry); \
+          else               loadBiasMask4x4<CW, CLAST, STG, BIAS_T>(T_IDX, bSlot, curS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
+          copyBias4x4<CW>(carry, bias); \
+          issueQK16_4x4<CW, STG>(curS, kdBase0 + 2u * KD_RSTEP, qWgAddr + 8192u,  carry); \
+          issueQK16_4x4<CW, STG>(curS, kdBase0 + 3u * KD_RSTEP, qWgAddr + 12288u, bias); \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+          fenceR(carry); \
+          softmaxPV_4x4_vd<CW, FIRST, APPROX, 2, 0, STG, BIAS_T>(curS, vdTile3 + V_RPOS, carry, a2, peaksD, thresh2, bFold2, ovfMask, 16u, bias); \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+          fenceR(bias); \
+          if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty); } \
+          softmaxPV_4x4_vd<CW, FIRST, APPROX, 2, 0, STG, BIAS_T>(curS, vdTile3, bias, a3, peaksD, thresh3, bFold3, ovfMask, 64u, carry); \
+          wgWait0(); fenceR(carry); a2.fence(); fenceR(bias); a3.fence(); \
+          if (lane == 0) barArrive(empty + curS); \
+          if constexpr (HASNXT) { \
+            int nxtS = curS ^ 1; uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0); \
+            barWait(full + nxtS, nxtPh); \
+            if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, carry); \
+            else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
+            curS = nxtS; curPh = nxtPh; \
           } \
         } else { \
           softmaxPV_4x4_vd<CW, FIRST, APPROX, false, 0, STG, BIAS_T>(curS, vdTile3 + 3ull * V_RPOS, carry, a0, peaksD, thresh0, bFold0, ovfMask, 1u, bias); \

@@ -23,6 +23,8 @@ struct Params {
   CUtensorMap mp;            // pair bf16 [n][n][channels]: dims {channels, n, n}, box {64, 64, 1}, 128B swizzle
   const float* bias;
   const float* norm;
+  float* amaxD;
+  unsigned* ovf;
   int i0, bi, n, tilesRow, tiles, pairs;
   float up;
   bool after;
@@ -31,6 +33,51 @@ struct Params {
 #if LF_GIN90
 TR90_DEVI uint64_t desc64(uint32_t a) {
   return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
+}
+TR90_DEVI uint64_t desc32(uint32_t a) {
+  return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62);
+}
+template <int OFFA, int OFFB, int SD>
+TR90_DEVI void mmaSS128E8(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 la, lb;\n.reg .b64 da, db;\n"
+      "add.u32 la, %64, %68;\nmov.b64 da, {la, %65};\n"
+      "add.u32 lb, %66, %69;\nmov.b64 db, {lb, %67};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+      "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, da, db, 0, 1, 1;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]),
+        "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]),
+        "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]),
+        "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]),
+        "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]),
+        "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47]),
+        "=f"(d[48]), "=f"(d[49]), "=f"(d[50]), "=f"(d[51]), "=f"(d[52]), "=f"(d[53]), "=f"(d[54]), "=f"(d[55]),
+        "=f"(d[56]), "=f"(d[57]), "=f"(d[58]), "=f"(d[59]), "=f"(d[60]), "=f"(d[61]), "=f"(d[62]), "=f"(d[63])
+      : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "n"(OFFA >> 4), "n"(OFFB >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 la, lb;\n.reg .b64 da, db;\n"
+      "add.u32 la, %64, %68;\nmov.b64 da, {la, %65};\n"
+      "add.u32 lb, %66, %69;\nmov.b64 db, {lb, %67};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+      "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, da, db, 1, 1, 1;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
+        "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
+        "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
+        "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]),
+        "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]),
+        "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]),
+        "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]),
+        "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+      : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "n"(OFFA >> 4), "n"(OFFB >> 4));
+  }
 }
 template <int OFFA, int OFFB, int SD>
 TR90_DEVI void mmaSS128(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
@@ -77,11 +124,12 @@ TR90_DEVI void mmaSS128(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo
 #endif
 
 // Assign one block row per 128 output channels (last row writes 64 cols when Channels % 128 == 64, e.g. 320 / 448).
-template <int Channels>
+template <int Channels, bool E8 = false>
 __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   constexpr int Groups = (Channels + C - 1) / C;
   constexpr bool HALF_LAST = (Channels % C) != 0;
+  constexpr int NCG = E8 ? 4 : 8;
   using namespace tr90;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sW = smem + Lay::W_O;
@@ -102,6 +150,13 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
 
   for (int i = tid; i < opmOut90::C; i += NTHR) sBias[i] = (ch + i < Channels) ? p.bias[ch + i] : 0.f;
   if (tid == 0) {
+    if constexpr (E8) {
+      if (blockIdx.x == 0 && blockIdx.y == 0 && p.amaxD && p.ovf) {
+        const float ax = *p.amaxD;
+        *p.amaxD = 0.f;
+        if (!(ax <= 448.f)) atomicOr(p.ovf, 1u);
+      }
+    }
     for (int s = 0; s < 2; ++s) {
       barInit(pFull + s, 1); barInit(pEmpty + s, NCWG);
       barInit(inFull + s, 1); barInit(inEmpty + s, 4 * NCWG);
@@ -138,7 +193,7 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
       uint32_t u = 0;
       for (int it = 0; it < nIter; ++it) {
         const int pr = first + it * stride;
-        for (int cg = 0; cg < 8; ++cg, ++u) {
+        for (int cg = 0; cg < NCG; ++cg, ++u) {
           const int is = u & 1;
           if (u >= 2) barWait(inEmpty + is, ((u - 2) >> 1) & 1);
           barExpect(inFull + is, NCWG * 16384);
@@ -148,21 +203,21 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
             const int bi_i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
             const uint32_t dst = su(sIn) + (uint32_t)((is * NCWG + c) * 16384);
             asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                         :: "r"(dst), "l"(&p.mpIn), "r"(su(inFull + is)), "r"(0), "r"(j0), "r"(bi_i * 32 + 4 * cg) : "memory");
+                         :: "r"(dst), "l"(&p.mpIn), "r"(su(inFull + is)), "r"(0), "r"(j0), "r"(bi_i * 32 + (E8 ? 8 : 4) * cg) : "memory");
           }
         }
       }
     } else if (warp == 2 && lane == 0) {
-      const uint32_t total = (uint32_t)nIter * 8;
+      const uint32_t total = (uint32_t)nIter * NCG;
       for (uint32_t u = 0; u < total; ++u) {
         const int ws = (int)(u % NSLOT_W);
         const uint32_t ph = u / NSLOT_W;
         if (ph > 0) barWait(wEmpty + ws, (ph - 1) & 1);
-        const int cg = (int)(u & 7);
+        const int cg = (int)(u & (NCG - 1));
         const uint32_t dst = su(sW) + (uint32_t)(ws * 32768);
         barExpect(wFull + ws, 32768);
-        tma3(dst, &p.mw, wFull + ws, 128 * cg, ch);
-        tma3(dst + 16384, &p.mw, wFull + ws, 128 * cg + 64, ch);
+        tma3(dst, &p.mw, wFull + ws, (E8 ? 256 : 128) * cg, ch);
+        tma3(dst + 16384, &p.mw, wFull + ws, (E8 ? 256 : 128) * cg + (E8 ? 128 : 64), ch);
       }
     }
     __syncwarp();
@@ -187,24 +242,37 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
 
     float acc[64];
 #pragma unroll
-    for (int cg = 0; cg < 8; ++cg, ++u) {
+    for (int cg = 0; cg < NCG; ++cg, ++u) {
       const int is = u & 1, ws = (int)(u % NSLOT_W);
       barWait(inFull + is, (u >> 1) & 1);
       barWait(wFull + ws, (u / NSLOT_W) & 1);
-      const uint64_t da = desc64(su(sIn) + (uint32_t)((is * NCWG + cw) * 16384));
+      const uint64_t da = E8 ? desc32(su(sIn) + (uint32_t)((is * NCWG + cw) * 16384))
+                             : desc64(su(sIn) + (uint32_t)((is * NCWG + cw) * 16384));
       const uint64_t db = desc(su(sW) + (uint32_t)(ws * 32768));
       const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
       const uint32_t blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
       wgFence();
-      if (cg == 0) mmaSS128<0, 0, 0>(acc, alo, ahi, blo, bhi);
-      else         mmaSS128<0, 0, 1>(acc, alo, ahi, blo, bhi);
-      mmaSS128<32, 32, 1>(acc, alo, ahi, blo, bhi);
-      mmaSS128<4096, 64, 1>(acc, alo, ahi, blo, bhi);
-      mmaSS128<4096 + 32, 96, 1>(acc, alo, ahi, blo, bhi);
-      mmaSS128<8192, 16384, 1>(acc, alo, ahi, blo, bhi);
-      mmaSS128<8192 + 32, 16384 + 32, 1>(acc, alo, ahi, blo, bhi);
-      mmaSS128<12288, 16384 + 64, 1>(acc, alo, ahi, blo, bhi);
-      mmaSS128<12288 + 32, 16384 + 96, 1>(acc, alo, ahi, blo, bhi);
+      if constexpr (E8) {
+        if (cg == 0) mmaSS128E8<0, 0, 0>(acc, alo, ahi, blo, bhi);
+        else         mmaSS128E8<0, 0, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128E8<2048, 32, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128E8<4096, 64, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128E8<6144, 96, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128E8<8192, 16384, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128E8<10240, 16416, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128E8<12288, 16448, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128E8<14336, 16480, 1>(acc, alo, ahi, blo, bhi);
+      } else {
+        if (cg == 0) mmaSS128<0, 0, 0>(acc, alo, ahi, blo, bhi);
+        else         mmaSS128<0, 0, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128<32, 32, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128<4096, 64, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128<4096 + 32, 96, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128<8192, 16384, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128<8192 + 32, 16384 + 32, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128<12288, 16384 + 64, 1>(acc, alo, ahi, blo, bhi);
+        mmaSS128<12288 + 32, 16384 + 96, 1>(acc, alo, ahi, blo, bhi);
+      }
       wgCommit();
       wgWait0();
       __syncwarp();
@@ -284,8 +352,33 @@ inline void run(const half* P, const half* Wout, const float* bias, const float*
   p.up = up; p.after = after;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(opmOut90K<Channels>, (size_t)Lay::SMEM, "opmOut90::opmOut90K"); attr = true; }
+  if (!attr) { smemAttrNamed((opmOut90K<Channels, false>), (size_t)Lay::SMEM, "opmOut90::opmOut90K"); attr = true; }
   const dim3 grid(std::min(p.pairs, std::max(1, sms / Groups)), Groups);
-  opmOut90K<Channels><<<grid, NTHR, Lay::SMEM, STREAM>>>(p);
+  opmOut90K<Channels, false><<<grid, NTHR, Lay::SMEM, STREAM>>>(p);
+}
+
+template <int Channels = 128>
+inline void run8(const uint8_t* P8, const uint8_t* W8, const float* bias, const float* norm, float* pair,
+                 int i0, int bi, int n, float up, bool after, float* amaxD = nullptr, unsigned* ovf = nullptr) {
+  constexpr int Groups = (Channels + C - 1) / C;
+  Params p{};
+  p.mpIn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, P8, { (uint64_t)O, (uint64_t)n, (uint64_t)(bi * O) },
+                      { (uint64_t)O, (uint64_t)n * O }, { 32, 64, 8 }, CU_TENSOR_MAP_SWIZZLE_32B);
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, W8, { (uint64_t)(O * O), (uint64_t)Channels, 1 },
+                    { (uint64_t)(O * O), (uint64_t)Channels * O * O }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)Channels, (uint64_t)n, (uint64_t)n },
+                    { (uint64_t)Channels * 2, (uint64_t)n * Channels * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.bias = bias; p.norm = norm;
+  p.amaxD = amaxD; p.ovf = ovf;
+  p.i0 = i0; p.bi = bi; p.n = n;
+  p.tilesRow = (n + 63) / 64;
+  p.tiles = bi * p.tilesRow;
+  p.pairs = (p.tiles + 1) / 2;
+  p.up = up; p.after = after;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed((opmOut90K<Channels, true>), (size_t)Lay::SMEM, "opmOut90::opmOut90E8K"); attr = true; }
+  const dim3 grid(std::min(p.pairs, std::max(1, sms / Groups)), Groups);
+  opmOut90K<Channels, true><<<grid, NTHR, Lay::SMEM, STREAM>>>(p);
 }
 }  // namespace opmOut90

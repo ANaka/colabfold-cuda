@@ -1733,6 +1733,13 @@ __global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O) {
   int s = (int)(t % S); size_t r = t / S; int c = (int)(r % O); int i = (int)(r / O);
   out[t] = lt[((size_t)s * L + i) * O + c];
 }
+__global__ void opmOutW8K(const half* km, uint8_t* out, float sc, size_t n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) {
+    __nv_fp8_e4m3 e(__half2float(km[t]) * sc);
+    out[t] = *reinterpret_cast<const uint8_t*>(&e);
+  }
+}
 constexpr int OPM_SHALLOW = 128;
 // T: the projections and the contraction's inputs (f16 on the fast path, tensor cores, f32
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
@@ -1922,16 +1929,65 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // in blocks of query rows i: P[(i,c),(j,e)] = sum_s L[s,i,c] R[s,j,e]
   size_t per = (size_t)n * O * O;
   bool fusedOut90 = false;
-  if constexpr (std::is_same_v<T, half>) fusedOut90 = !sharded(t) && opmOut90::canRun(t.p16, n, O, C);
-  size_t chunkLim = fusedOut90 ? (size_t)CHUNK * 2 : (size_t)CHUNK;
-  int Bi = (int)std::max<size_t>(1, std::min<size_t>((size_t)(qhi - qlo), chunkLim / per));
-  if (fusedOut90 && Bi > (int)std::max<size_t>(1, (size_t)CHUNK / per) && !roomFor((size_t)Bi * per * sizeof(T), {"opm.Pt"}))
-    Bi = (int)std::max<size_t>(1, std::min<size_t>((size_t)(qhi - qlo), (size_t)CHUNK / per));
-  if (fusedOut90 && opm8 && Bi < qhi - qlo) {
-    const int rowsN = qhi - qlo, Bi4 = Bi & ~3;
-    if (Bi4 >= 4 && (rowsN + Bi4 - 1) / Bi4 == (rowsN + Bi - 1) / Bi) Bi = Bi4;
+  bool opmP8 = false;
+  const uint8_t* opmW8Ptr = nullptr;
+  float opmW8Sc = 1.f;
+  static const int opmP8Env = getenv("AF3_OPM_P8") ? atoi(getenv("AF3_OPM_P8")) : 1;
+  static const float opmP8Sc = getenv("AF3_OPM_P8_SC") ? (float)atof(getenv("AF3_OPM_P8_SC")) : 0.125f;
+  if constexpr (std::is_same_v<T, half>) {
+    fusedOut90 = !sharded(t) && opmOut90::canRun(t.p16, n, O, C);
+    if (fusedOut90 && opm8 && opmP8Env > 0 && !fl90::PV_HACC_OFF) {
+      const half* weight = Wh(pre + ".outputW");
+      static std::map<const half*, std::pair<uint8_t*, float>> opmW8Cache;
+      static const bool hook = (FORGET_HOOKS.push_back([] { opmW8Cache.clear(); }), true);
+      (void)hook;
+      auto itW = opmW8Cache.find(weight);
+      if (itW != opmW8Cache.end()) {
+        opmW8Ptr = itW->second.first; opmW8Sc = itW->second.second; opmP8 = (opmW8Ptr != nullptr);
+      } else {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CK(cudaStreamIsCapturing(STREAM, &cap));
+        if (cap == cudaStreamCaptureStatusNone) {
+          const half* km = ptc::kMajor(weight, O * O, C);
+          const size_t nw = (size_t)C * O * O;
+          const float mx = tri90::absMaxH(km, nw);
+          const float sc = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+          uint8_t* w8 = tri90_wpool8(nw);
+          opmOutW8K<<<blocks(nw), 256, 0, STREAM>>>(km, w8, sc, nw);
+          opmW8Cache[weight] = { w8, sc };
+          opmW8Ptr = w8; opmW8Sc = sc; opmP8 = true;
+        }
+      }
+    }
   }
-  T* P = scratch<T>("opm.Pt", (size_t)Bi * per);     // in T: the permute rounded it to T anyway
+  const int rowsN = qhi - qlo;
+  int Bi = 1;
+  if (opmP8) {
+    auto balBi = [&](int cap) -> int {
+      if (cap >= rowsN) return rowsN;
+      const int nCh = (rowsN + cap - 1) / cap;
+      const int even = (rowsN + nCh - 1) / nCh;
+      const int a4 = (even + 3) & ~3;
+      if (a4 <= cap && (rowsN + a4 - 1) / a4 == nCh) return a4;
+      const int c4 = cap & ~3;
+      return (c4 >= 4 && (rowsN + c4 - 1) / c4 == nCh) ? c4 : cap;
+    };
+    const int capHi = (int)std::max<size_t>(1, std::min<size_t>((size_t)rowsN, ((size_t)CHUNK * 2 * sizeof(half)) / per));
+    const int capLo = (int)std::max<size_t>(1, std::min<size_t>((size_t)rowsN, ((size_t)CHUNK * sizeof(half)) / per));
+    Bi = balBi(capHi);
+    if (Bi > capLo && !roomFor((size_t)Bi * per, {"opm.Pt"})) Bi = balBi(capLo);
+  } else {
+    size_t chunkLim = fusedOut90 ? (size_t)CHUNK * 2 : (size_t)CHUNK;
+    Bi = (int)std::max<size_t>(1, std::min<size_t>((size_t)rowsN, chunkLim / per));
+    if (fusedOut90 && Bi > (int)std::max<size_t>(1, (size_t)CHUNK / per) && !roomFor((size_t)Bi * per * sizeof(T), {"opm.Pt"}))
+      Bi = (int)std::max<size_t>(1, std::min<size_t>((size_t)rowsN, (size_t)CHUNK / per));
+    if (fusedOut90 && opm8 && Bi < rowsN) {
+      const int Bi4 = Bi & ~3;
+      if (Bi4 >= 4 && (rowsN + Bi4 - 1) / Bi4 == (rowsN + Bi - 1) / Bi) Bi = Bi4;
+    }
+  }
+  uint8_t* P8 = opmP8 ? scratch<uint8_t>("opm.Pt", (size_t)Bi * per) : nullptr;
+  T* P = opmP8 ? nullptr : scratch<T>("opm.Pt", (size_t)Bi * per);     // in T: the permute rounded it to T anyway
   T* Pp = fusedOut90 ? nullptr : scratch<T>("opm.Pp", (size_t)Bi * per);
   float* X = fusedOut90 ? nullptr : scratch<float>("opm.X", (size_t)Bi * n * C);
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
@@ -1941,11 +1997,24 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // scaled down by the power of two that holds it at 32 rows' magnitude, and its f32 projection back up.
   const int shift = (std::is_same_v<T, half> && S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
   const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
+  float* opmAmaxD = nullptr;
+  unsigned* opmOvf = nullptr;
+  if (opmP8) {
+    static LF_TLS float* dAmax = nullptr;
+    if (!dAmax) { CK(cudaMalloc(&dAmax, sizeof(float))); CK(cudaMemset(dAmax, 0, sizeof(float))); }
+    opmAmaxD = dAmax;
+    opmOvf = fl90::pvOvfDev();
+    fl90::PV_HACC_USED = true;
+  }
   for (int i0 = qlo; i0 < qhi; i0 += Bi) {
     int bi = std::min(Bi, qhi - i0);
     // row-major P (bi*O x n*O) = L_blk^T R where L_blk is [S][bi*O] with row stride n*O.
     // col-major: P^T (n*O x bi*O) = R^T(op N on R as (n*O x S), ld n*O) * L_blk (op T)
-    if (opm8) {
+    if (opmP8) {
+      const bool opmPick = !(t.native && t.drawn);
+      fp8GemmTN(n * O, bi * O, Sp8, (down * opmP8Sc) / (opm8Sc * opm8Sc), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P8, n * O, 0, 1, CUDA_R_8F_E4M3, 0.f, true, opmPick, opmAmaxD);
+      e8Sat("trunk: opm P8", P8, (size_t)bi * per);
+    } else if (opm8) {
       // Variable-row MSA draws (Protenix-2 / OpenDDE / Mol-1) change K = Sp8 every pass: skip the 8-algo
       // online timing loop so cuBLASLt picks its #1 32 MiB workspace kernel directly without 16 benchmark GEMMs.
       const bool opmPick = !(t.native && t.drawn);
@@ -1955,6 +2024,17 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                       L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
     }
     if constexpr (std::is_same_v<T, half>) {
+      if (opmP8) {
+        const float* bias = W(pre + ".outputB");
+        const float up8 = up / (opmP8Sc * opmW8Sc);
+        if (C == 512)      opmOut90::run8<512>(P8, opmW8Ptr, bias, norm, pairBase(t), i0, bi, n, up8, after, opmAmaxD, opmOvf);
+        else if (C == 448) opmOut90::run8<448>(P8, opmW8Ptr, bias, norm, pairBase(t), i0, bi, n, up8, after, opmAmaxD, opmOvf);
+        else if (C == 384) opmOut90::run8<384>(P8, opmW8Ptr, bias, norm, pairBase(t), i0, bi, n, up8, after, opmAmaxD, opmOvf);
+        else if (C == 320) opmOut90::run8<320>(P8, opmW8Ptr, bias, norm, pairBase(t), i0, bi, n, up8, after, opmAmaxD, opmOvf);
+        else if (C == 256) opmOut90::run8<256>(P8, opmW8Ptr, bias, norm, pairBase(t), i0, bi, n, up8, after, opmAmaxD, opmOvf);
+        else               opmOut90::run8<128>(P8, opmW8Ptr, bias, norm, pairBase(t), i0, bi, n, up8, after, opmAmaxD, opmOvf);
+        continue;
+      }
       if (fusedOut90) {
         const half* weight = Wh(pre + ".outputW");
         const float* bias = W(pre + ".outputB");

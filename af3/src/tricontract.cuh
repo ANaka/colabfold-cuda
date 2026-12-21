@@ -78,13 +78,14 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 // (TN) an FP8 GEMM takes, batched over `batch` at the given strides; f32 accumulation. A plan a shape, cached
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f,
-                      bool fastAccum = true, bool pickAlgo = true) {
+                      bool fastAccum = true, bool pickAlgo = true, float* amaxD = nullptr) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS float* dScale1 = nullptr;
-  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, bool>, Plan> plans;
+  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, bool, bool>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct, fastAccum);
+  const bool useAmax = (amaxD != nullptr) && (ct == CUDA_R_8F_E4M3 || ct == CUDA_R_8F_E5M2);
+  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct, fastAccum, useAmax);
   auto it = plans.find(key);
   if (it == plans.end()) {
     static const bool faOn = !(getenv("LF_FP8_FA") && !atoi(getenv("LF_FP8_FA")));
@@ -106,6 +107,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
         CK(cudaMemcpy(dScale1, &one, sizeof(float), cudaMemcpyHostToDevice));
       }
       CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &dScale1, sizeof(dScale1)));
+      if (useAmax) {
+        CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, &amaxD, sizeof(amaxD)));
+      }
     }
     auto layout = [&](cudaDataType t, int rows, int cols, int ld, long long stride) {
       cublasLtMatrixLayout_t l; CB(cublasLtMatrixLayoutCreate(&l, t, rows, cols, ld));
@@ -170,10 +174,12 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
         if (ms < bestMs) { bestMs = ms; pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; }
       }
       CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+      if (useAmax) CK(cudaMemsetAsync(amaxD, 0, sizeof(float), STREAM));
     }
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;
+  if (useAmax) CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, &amaxD, sizeof(amaxD)));
   void* ws = pl.ws ? scratch<unsigned char>("tri.fp8ws", pl.ws) : nullptr;
   const void* cPtr = (beta == 0.f) ? nullptr : Cm;
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
