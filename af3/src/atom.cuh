@@ -549,13 +549,15 @@ __device__ __forceinline__ void mmaQK128H(uint32_t* d, const uint32_t* a, uint64
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]), "+r"(d[16]), "+r"(d[17]), "+r"(d[18]), "+r"(d[19]), "+r"(d[20]), "+r"(d[21]), "+r"(d[22]), "+r"(d[23]), "+r"(d[24]), "+r"(d[25]), "+r"(d[26]), "+r"(d[27]), "+r"(d[28]), "+r"(d[29]), "+r"(d[30]), "+r"(d[31])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
-template <bool HQK = false, int LB = 4>
+template <bool HQK = false, int LB = 4, bool ORD0 = false>
 __global__ void __launch_bounds__(128, LB) atomAttentionWg90K(const __grid_constant__ Params p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t smem[];
   const int tid = threadIdx.x;
   const int wiw = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
-  const int sample = (int)blockIdx.x, ss = (int)blockIdx.y, hBase = (int)blockIdx.z * 2;
+  const int sample = ORD0 ? (int)blockIdx.y : (int)blockIdx.x;
+  const int ss     = ORD0 ? (p.subsets - 1 - (int)blockIdx.z) : (int)blockIdx.y;
+  const int hBase  = (ORD0 ? (int)blockIdx.x : (int)blockIdx.z) * 2;
   const int h = hBase + (wiw >> 1);
   const uint32_t i0 = (uint32_t)(sample * p.subsets + ss) * 32u + (uint32_t)((wiw & 1) * 16 + g);
   uint8_t* sK = smem;
@@ -1755,17 +1757,21 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
         static const int vec = getenv("AF3_ATOM_VEC") ? atoi(getenv("AF3_ATOM_VEC")) : 2;
         auto kH2 = packedOn ? (vec == 2 ? atomAttentionMMA1WH2<32, 128, true, true, true> : vec ? atomAttentionMMA1WH2<32, 128, true, true> : atomAttentionMMA1WH2<32, 128, true>)
                             : atomAttentionMMA1WH2<32, 128, false>;
-        // (fable) The warpgroup form, --approx 2, diffusion (several samples): where all its blocks are resident at
-        // once (one wave: samples x subsets x 2 head pairs <= 4 an SM, i.e. 200 tokens of the benchmark lengths; two
-        // GH200s: -1.5..-1.8 ms a fold of diffusion at 200 in both modes, R10 total -1.9 ms). AF3_ATOM_WG: 0 = off,
-        // 1 = that gate (default), 2 = the f32 form at every length, 3 = the f16-accumulator form, five blocks an
-        // SM, at every length (opt-in: GH200 -4.8..-5.1 ms at 600 / 1,000 8-bit, slower than the f32 form at 200 /
-        // 400; no accuracy cohort yet).
+        // (fable + gemini) The warpgroup form, --approx 2, diffusion (several samples):
+        //   - one-wave (samples x subsets x 2 <= 4 an SM, i.e. 200 tokens): f32 4/SM ORD1 (dim3(NS, subs, 2)).
+        //   - multi-wave (400..1400 tokens, guarded on !PV_HACC_OFF && !PV_HACC_HOLD): f16 5/SM native 3D ORD0
+        //     (dim3(2, NS, subs), heads fastest, descending ss: SXM R0 S5 T200 -1.3..-8.3 ms 8a2, -2.7..-5.7 ms 16a2, 12/12).
+        // AF3_ATOM_WG: 0 = off, 1 = default (f32 ORD1 at one-wave, f16 ORD0 at multi-wave),
+        //   2 = f32 ORD1 everywhere, 3 = f16 ORD1 everywhere, 6 = f32 ORD0 everywhere, 7 = f16 ORD0 everywhere.
         static const int attWg = getenv("AF3_ATOM_WG") ? atoi(getenv("AF3_ATOM_WG")) : 1;
         static const int wgSms = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
+        const bool oneWave = (long)NS * subs * 2 <= 4L * wgSms;
+        const bool haccOk = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+        const bool wgWantF16 = (attWg == 3 || attWg == 7 || (attWg == 1 && !oneWave));
+        const bool wgUseOrd0 = (attWg == 6 || attWg == 7 || (attWg == 1 && !oneWave));
         atomwg::Plan wgPlan{ false, 0, 0, 0, 0 };
         if (attWg > 0 && lfmath::allowApprox2() && pdl && fusedQkv && packedOn && heads == 4 && !part && qBias && NS > 1 &&
-            (attWg >= 2 || (long)NS * subs * 2 <= 4L * wgSms))
+            (!wgWantF16 || haccOk))
           wgPlan = atomwg::plan(sh.subsets, sh.keys, sh.queries, q1);
         if (wgPlan.ok) {
           atomwg::Params wp{};
@@ -1774,8 +1780,12 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           wp.qg = (const half*)qg; wp.qBias = qBias; wp.plH = plH; wp.out = (half*)gathered;
           wp.subsets = subs; wp.kBase = wgPlan.kBase; wp.kLo = wgPlan.kLo; wp.kHi = wgPlan.kHi;
           wp.scale = 1.f / sqrtf((float)D); wp.outScale = outScale;
-          pdlLaunch(attWg == 3 ? atomwg::atomAttentionWg90K<true, 5> : atomwg::atomAttentionWg90K<false, 4>,
-                    dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(32768 + 64), wp);
+          if (wgUseOrd0)
+            pdlLaunch(wgWantF16 ? atomwg::atomAttentionWg90K<true, 5, true> : atomwg::atomAttentionWg90K<false, 4, true>,
+                      dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(32768 + 64), wp);
+          else
+            pdlLaunch(wgWantF16 ? atomwg::atomAttentionWg90K<true, 5, false> : atomwg::atomAttentionWg90K<false, 4, false>,
+                      dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(32768 + 64), wp);
         } else
         if (pdl && fusedQkv) pdlLaunch(kH2, gridH2, dim3(64), (size_t)0,
           (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
