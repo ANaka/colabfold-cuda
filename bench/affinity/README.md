@@ -55,7 +55,8 @@ same compounds and alignments with a single seed (42). The first fold used 3 rec
 the pocket fold 5 recycles and 3 samples. Both used 200 diffusion steps.
 
 Each target ran on one NVIDIA H100 with eight AMD EPYC 9654 cores and 96 GB of host memory
-on TSUBAME 4.0. We built `cf-af3` at `dad4a98` with the fast pocket switch using CUDA 13.1.1
+on TSUBAME 4.0. Neither `cf-af3` run used FP8 on the H100.
+We built `cf-af3` at `dad4a98` with the fast pocket switch using CUDA 13.1.1
 (`-O1 -arch=sm_90a --use_fast_math --default-stream per-thread`). We used Boltz-2 weights from `af3-any-model` at `e576f94a`.
 
 We timed all three runs on the same GPU in blocks of 50 compounds, varying the order

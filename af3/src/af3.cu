@@ -202,6 +202,11 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "--embeddings-only requires no frames, no server and no distogram\n"); return 1;
   }
   if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
+  if (fastAffinity && !serveDir.empty()) {
+    fprintf(stderr, "--fast-affinity: a job's flag, not the server's: give it to each job (cf-af3 --server=<dir> --affinity=<chain> --fast-affinity)\n");
+    return 1;
+  }
+  if (fastAffinity && affinityChain.empty()) { fprintf(stderr, "--fast-affinity: needs --affinity=<chain>\n"); return 1; }
   if (!affinityChain.empty()) {
     // Boltz-2's affinity: genuine Boltz-2 runs a second inference over its first prediction's best structure, cropped
     // around the ligand (cpp/featurise/boltz_affinity.h) - featurised again from the flags the input's featurisation
@@ -1477,6 +1482,7 @@ static int foldMain(int argc, char** argv) {
       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
       seedGiven = jobSeed; seedNow = jobSeed ? seed : seedArg;
+      if (fastAffinity && affinityChain.empty()) { fprintf(stderr, "--fast-affinity: needs --affinity=<chain>\n"); return 1; }
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};
       int seg = (int)M.segs.size();
