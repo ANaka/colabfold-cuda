@@ -2,6 +2,7 @@
 // Transcribed from cpu/af3/diffusion/diffusion-sampler.js.
 #pragma once
 #include <charconv>
+#include "matrixjson.cuh"
 #include "diffusion.cuh"
 #include "../../cpp/af3/src/rigid.cuh"
 #include "../../cpp/structure.h"   // (chainLabel: the job's chain ids)
@@ -711,7 +712,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
       s.reserve((size_t)(i1 - i0) * n * 7 + 16);
       for (int i = i0; i < i1; ++i) {
         s += i ? ",\n  [" : "[";
-        for (int c = 0; c < n; ++c) { if (c) s += ", "; fixed2to(s, m[(size_t)i * n + c]); }
+        matrixjson::appendRow(s, m.data() + (size_t)i * n, n);      // (fixed2to's bytes: matrixjson.cuh)
         s += "]";
       }
     };
