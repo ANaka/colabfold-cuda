@@ -2694,6 +2694,7 @@ upSwigluE8_128x256WsPersistK(const __grid_constant__ PParams p) {
   __syncthreads();
 
   if (wg_all == 0) {
+    setmaxnreg_dec<32>();
     if (tid >= 32) return;
     unsigned el;
     asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el));
@@ -2742,6 +2743,7 @@ upSwigluE8_128x256WsPersistK(const __grid_constant__ PParams p) {
     return;
   }
 
+  setmaxnreg_inc<232>();
   if ((int)blockIdx.x >= totalTiles) return;
   const int cw = __shfl_sync(~0u, wg_all - 1, 0), wiw = (tid >> 5) & 3;
   const int g = lane >> 2, tig = lane & 3;

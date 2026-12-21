@@ -597,6 +597,30 @@ TR90_DEVI void mma64e8hz(uint32_t (&d)[16], const uint32_t (&a)[4], uint32_t lo,
       "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15])
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
 }
+template <int OFF>
+TR90_DEVI void mma128e8h(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1;\n}\n"
+    : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+      "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]),
+      "+r"(d[16]), "+r"(d[17]), "+r"(d[18]), "+r"(d[19]), "+r"(d[20]), "+r"(d[21]), "+r"(d[22]), "+r"(d[23]),
+      "+r"(d[24]), "+r"(d[25]), "+r"(d[26]), "+r"(d[27]), "+r"(d[28]), "+r"(d[29]), "+r"(d[30]), "+r"(d[31])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
+template <int OFF>
+TR90_DEVI void mma128e8hz(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 0, 1, 1;\n}\n"
+    : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]),
+      "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15]),
+      "=r"(d[16]), "=r"(d[17]), "=r"(d[18]), "=r"(d[19]), "=r"(d[20]), "=r"(d[21]), "=r"(d[22]), "=r"(d[23]),
+      "=r"(d[24]), "=r"(d[25]), "=r"(d[26]), "=r"(d[27]), "=r"(d[28]), "=r"(d[29]), "=r"(d[30]), "=r"(d[31])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
 TR90_DEVI uint32_t e8x2(float lo, float hi) { uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(r) : "f"(lo), "f"(hi)); return (uint32_t)r; }
 TR90_DEVI uint32_t e8x2h(uint32_t h2) { uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(r) : "r"(h2)); return (uint32_t)r; }
 TR90_DEVI void ldTile128(uint32_t (&a0)[16], uint32_t (&a1)[16], uint32_t base, int wiw, int lane) {
@@ -2273,23 +2297,29 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
     }
     }
     wgCommit();
-    wgWait0();
-    fenceF(acc);
-    if constexpr (GO_E8) {
-#pragma unroll
-      for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
-    } else {
-#pragma unroll
-      for (int e = 0; e < 8; ++e) fenceR4(af[e]);
-    }
-    // ---- the residual: the pair again from its slab (then released to the next tile's load), y into XY, LayerNorm 2 into e4m3
+    // ---- the residual: overlap pair SMEM reload + pEmpty release with Wout WGMMA when GO_E8 frees 16 regs
     uint32_t af8[4][4] = {};
     {
       uint32_t x0[16], x1[16];
-      ldTile128(x0, x1, uPw, wiw, ln);
-      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (generic reads before the next tile's TMA overwrite)
-      __syncwarp();
-      if (ln == 0) barArrive(pEmpty);
+      if constexpr (GO_E8) {
+        ldTile128(x0, x1, uPw, wiw, ln);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (generic reads before the next tile's TMA overwrite)
+        __syncwarp();
+        if (ln == 0) barArrive(pEmpty);
+      }
+      wgWait0();
+      fenceF(acc);
+      if constexpr (GO_E8) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+        ldTile128(x0, x1, uPw, wiw, ln);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        __syncwarp();
+        if (ln == 0) barArrive(pEmpty);
+      }
       float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
       const float io = GO_E8 ? p.e8io : 1.f;
 #pragma unroll
@@ -2333,6 +2363,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       const uint32_t hInvU = *reinterpret_cast<const uint32_t*>(&hInvH);
       const uint32_t uInvU = *reinterpret_cast<const uint32_t*>(&uInvH);
       uint32_t hf8[4] = {0u, 0u, 0u, 0u};              // (outside the quarters: read by the W2 step in flight until the next wait)
+      uint32_t hf8b[4] = {0u, 0u, 0u, 0u};
       if constexpr (W2RES) { if (it == 0) barWait(readyW2, 0); }
 #pragma unroll 1
       for (int j = 0; j < NHW; ++j, w += (W2RES ? 0 : 3)) {
@@ -2350,6 +2381,56 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         else                 d3 = desc(sWu + s3 * 16384);
         const uint32_t lo1 = (uint32_t)d1, hi1 = (uint32_t)(d1 >> 32), lo2 = (uint32_t)d2, hi2 = (uint32_t)(d2 >> 32);
         const uint32_t lo3 = (uint32_t)d3, hi3 = (uint32_t)(d3 >> 32);
+        if constexpr (AB && W1H) {
+          auto halfStep = [&](auto HC) {
+            constexpr int H = decltype(HC)::value;
+            if constexpr (W2RES && H == 1) barWait(wFull + 1, ph2);
+            const uint32_t lo = H == 0 ? lo1 : lo2, hi = H == 0 ? hi1 : hi2;
+            uint32_t ab[32];
+            wgFence();
+            mma128e8hz<0>(ab, af8[0], lo, hi); mma128e8h<32>(ab, af8[1], lo, hi);
+            mma128e8h<64>(ab, af8[2], lo, hi); mma128e8h<96>(ab, af8[3], lo, hi);
+            wgCommit();
+            wgWait0();
+            fenceR32(ab);
+            fenceR4(hf8);
+            fenceR4(hf8b);
+            if constexpr (!W2RES && H == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
+            if constexpr (H == 0) { __syncwarp(); if (lane == 0) barArrive(wEmpty + s1); }
+            if constexpr (H == 1) { __syncwarp(); if (lane == 0) barArrive(wEmpty + s2); }
+            uint32_t e8a[8], e8b[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+              uint32_t hg, th, sl, u4, pr;
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hg) : "r"(ab[e]), "r"(hInvU));
+              asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(hg));
+              asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(hg), "r"(th));
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(u4) : "r"(ab[8 + e]), "r"(uInvU));
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(pr) : "r"(sl), "r"(u4));
+              e8a[e] = e8x2h(pr);
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hg) : "r"(ab[16 + e]), "r"(hInvU));
+              asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(hg));
+              asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(hg), "r"(th));
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(u4) : "r"(ab[24 + e]), "r"(uInvU));
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(pr) : "r"(sl), "r"(u4));
+              e8b[e] = e8x2h(pr);
+            }
+            hf8[0]  = e8a[0] | (e8a[2] << 16); hf8[1]  = e8a[1] | (e8a[3] << 16);
+            hf8[2]  = e8a[4] | (e8a[6] << 16); hf8[3]  = e8a[5] | (e8a[7] << 16);
+            hf8b[0] = e8b[0] | (e8b[2] << 16); hf8b[1] = e8b[1] | (e8b[3] << 16);
+            hf8b[2] = e8b[4] | (e8b[6] << 16); hf8b[3] = e8b[5] | (e8b[7] << 16);
+            fenceR4(hf8);
+            fenceR4(hf8b);
+            if constexpr (!W2RES && H == 0) barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
+            wgFence();
+            if constexpr (H == 0) { downFirstE8<0>(acc, hf8, lo3, hi3, j); mma128e8<32, 1>(acc, hf8b, lo3, hi3); }
+            else                  { mma128e8<64, 1>(acc, hf8, lo3, hi3);    mma128e8<96, 1>(acc, hf8b, lo3, hi3); }
+            wgCommit();
+          };
+          halfStep(std::integral_constant<int, 0>{});
+          halfStep(std::integral_constant<int, 1>{});
+          continue;
+        }
         auto quarter = [&](auto QC) {
           constexpr int Q = decltype(QC)::value;
           if constexpr (AB) {
@@ -2447,6 +2528,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       wgWait0();
       fenceF(acc);
       fenceR4(hf8);
+      if constexpr (AB && W1H) fenceR4(hf8b);
     }
     if constexpr (!W2RES) {
       __syncwarp();

@@ -5201,7 +5201,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
     if (f.graph) CK(cudaGraphExecDestroy(f.graph));
     cudaGraph_t g;
-    PDL_PACK_PENDING = false;
+    pdlClearPack();
     CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
     denoiseCore(f, positionsNoisy, noiseLevel);
     CK(cudaStreamEndCapture(STREAM, &g));

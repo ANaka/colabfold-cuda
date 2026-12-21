@@ -1361,6 +1361,154 @@ __global__ void addScaledK(float* y, const float* x, float s, size_t n) {
   }
   if (i < n) y[i] += s * x[i];
 }
+__global__ void dup64To128Bf16K(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t pairs) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= pairs * 16) return;
+  size_t r = t >> 4;
+  int c4 = (int)(t & 15);
+  float4 v = reinterpret_cast<const float4*>(src + r * 64)[c4];
+  __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y), b = __floats2bfloat162_rn(v.z, v.w);
+  uint2 o = make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
+  reinterpret_cast<uint2*>(dst + r * 128)[c4] = o;
+  reinterpret_cast<uint2*>(dst + r * 128 + 64)[c4] = o;
+}
+__global__ void extract128Bf16To64F32K(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, size_t pairs) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= pairs * 16) return;
+  size_t r = t >> 4;
+  int c4 = (int)(t & 15);
+  uint2 in2 = reinterpret_cast<const uint2*>(src + r * 128)[c4];
+  float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&in2.x));
+  float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&in2.y));
+  reinterpret_cast<float4*>(dst + r * 64)[c4] = make_float4(a.x, a.y, b.x, b.y);
+}
+__global__ void tmplDupVec64K(const float* src, float* dst, float s) {
+  int i = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < 128) dst[i] = s * src[i & 63];
+}
+__global__ void tmplBlockDiag64K(const float* src, float* dst) {
+  int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= 128 * 128) return;
+  int r = t >> 7, c = t & 127;
+  dst[t] = ((r < 64) == (c < 64)) ? src[(r & 63) * 64 + (c & 63)] : 0.f;
+}
+__global__ void tmplTriInterleaved64K(const float* src, float* dst) {
+  int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= 128 * 256) return;
+  int r = t >> 8, col = t & 255, c = col >> 1, ab = col & 1;
+  dst[t] = ((r < 64) == (c < 64)) ? src[(r & 63) * 128 + ((c & 63) << 1) + ab] : 0.f;
+}
+__global__ void tmplHeadTrans64K(const float* src, float* dst, float s) {
+  int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= 128 * 128) return;
+  int row = t >> 7, c = t & 127, h = row >> 5, d = row & 31;
+  dst[t] = ((d < 16) == (c < 64)) ? (s * src[(h * 16 + (d & 15)) * 64 + (c & 63)]) : 0.f;
+}
+__global__ void tmplVProj64K(const float* src, float* dst) {
+  int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= 128 * 128) return;
+  int c = t >> 7, col = t & 127, h = col >> 5, d = col & 31;
+  dst[t] = ((c < 64) == (d < 16)) ? src[(c & 63) * 64 + h * 16 + (d & 15)] : 0.f;
+}
+__global__ void tmplBias64K(const float* src, float* dst) {
+  int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= 128 * 4) return;
+  int c = t >> 2, h = t & 3;
+  dst[t] = 0.5f * src[(c & 63) * 4 + h];
+}
+__global__ void tmplTrans1_64K(const float* src, float* dst) {
+  int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= 128 * 1024) return;
+  int c = t >> 10, col = t & 1023, gv = col >> 9, i = col & 511;
+  float v = 0.f;
+  if (c < 64 && i < 128) v = src[c * 256 + gv * 128 + i];
+  else if (c >= 64 && i >= 128 && i < 256) v = src[(c - 64) * 256 + gv * 128 + (i - 128)];
+  dst[t] = v;
+}
+__global__ void tmplTrans2_64K(const float* src, float* dst) {
+  int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= 512 * 128) return;
+  int i = t >> 7, c = t & 127;
+  float v = 0.f;
+  if (i < 128 && c < 64) v = src[i * 64 + c];
+  else if (i >= 128 && i < 256 && c >= 64) v = src[(i - 128) * 64 + (c - 64)];
+  dst[t] = v;
+}
+inline bool ensureTemplateC128Weights(const std::string& P, int nb) {
+  static LF_TLS std::set<std::string> built;
+  static LF_TLS std::vector<float*> allocs;
+  static LF_TLS std::vector<std::string> wKeys, mKeys;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (float* p : allocs) if (p) CK(cudaFreeAsync(p, STREAM));
+      for (const auto& k : wKeys) { WF.erase(k); WLEN.erase(k); }
+      for (const auto& k : mKeys) M.index.erase(k);
+      allocs.clear(); wKeys.clear(); mKeys.clear(); built.clear();
+    });
+    hooked = true;
+  }
+  if (built.count(P)) return true;
+  if (capturingNow()) return false;
+  auto allocReg = [&](const std::string& k, size_t n) -> float* {
+    float* p = poolAllocT<float>(n);
+    allocs.push_back(p);
+    wKeys.push_back(k);
+    deviceWeight(k, p, n);
+    return p;
+  };
+  const float invSqrt2 = 0.7071067811865475244f;
+  for (int b = 0; b < nb; ++b) {
+    const std::string B = P + "blocks." + std::to_string(b);
+    const std::string B128 = B + "~c128";
+    for (const char* tri : { ".triangleMultiplicationOutgoing", ".triangleMultiplicationIncoming" }) {
+      const std::string srcP = B + tri, dstP = B128 + tri;
+      for (const char* v : { ".leftNormInputScale", ".leftNormInputOffset", ".centerNormScale", ".centerNormOffset" }) {
+        float* d = allocReg(dstP + v, 128);
+        tmplDupVec64K<<<1, 128, 0, STREAM>>>(W(srcP + v), d, 1.f);
+      }
+      for (const char* w : { ".projection", ".gate" }) {
+        float* d = allocReg(dstP + w, 128 * 256);
+        tmplTriInterleaved64K<<<blocks(128 * 256), 256, 0, STREAM>>>(W(srcP + w), d);
+      }
+      for (const char* w : { ".outputProjection", ".gatingLinear" }) {
+        float* d = allocReg(dstP + w, 128 * 128);
+        tmplBlockDiag64K<<<blocks(128 * 128), 256, 0, STREAM>>>(W(srcP + w), d);
+      }
+    }
+    for (const char* att : { ".pairAttention1", ".pairAttention2" }) {
+      const std::string srcP = B + att, dstP = B128 + att;
+      for (const char* v : { ".actNormScale", ".actNormOffset" }) {
+        float* d = allocReg(dstP + v, 128);
+        tmplDupVec64K<<<1, 128, 0, STREAM>>>(W(srcP + v), d, 1.f);
+      }
+      { float* d = allocReg(dstP + ".qProjection", 128 * 128); tmplHeadTrans64K<<<blocks(128 * 128), 256, 0, STREAM>>>(W(srcP + ".qProjection"), d, invSqrt2); }
+      { float* d = allocReg(dstP + ".kProjection", 128 * 128); tmplHeadTrans64K<<<blocks(128 * 128), 256, 0, STREAM>>>(W(srcP + ".kProjection"), d, 1.f); }
+      { float* d = allocReg(dstP + ".gatingQuery", 128 * 128); tmplHeadTrans64K<<<blocks(128 * 128), 256, 0, STREAM>>>(W(srcP + ".gatingQuery"), d, 1.f); }
+      { float* d = allocReg(dstP + ".vProjection", 128 * 128); tmplVProj64K<<<blocks(128 * 128), 256, 0, STREAM>>>(W(srcP + ".vProjection"), d); }
+      { float* d = allocReg(dstP + ".pairBiasProjection", 128 * 4); tmplBias64K<<<blocks(128 * 4), 256, 0, STREAM>>>(W(srcP + ".pairBiasProjection"), d); }
+      { float* d = allocReg(dstP + ".outputProjection", 128 * 128); tmplHeadTrans64K<<<blocks(128 * 128), 256, 0, STREAM>>>(W(srcP + ".outputProjection"), d, 1.f); }
+    }
+    {
+      const std::string hk = B128 + ".pairAttention1.heads", dk = B128 + ".pairAttention1.dimension";
+      M.index[hk] = Entry{'m', 0, 0, 4.0, -1, 0, -1};
+      M.index[dk] = Entry{'m', 0, 0, 32.0, -1, 0, -1};
+      mKeys.push_back(hk); mKeys.push_back(dk);
+    }
+    {
+      const std::string srcP = B + ".pairTransition", dstP = B128 + ".pairTransition";
+      for (const char* v : { ".inputLayerNormScale", ".inputLayerNormOffset" }) {
+        float* d = allocReg(dstP + v, 128);
+        tmplDupVec64K<<<1, 128, 0, STREAM>>>(W(srcP + v), d, 1.f);
+      }
+      { float* d = allocReg(dstP + ".transition1", 128 * 1024); tmplTrans1_64K<<<blocks(128 * 1024), 256, 0, STREAM>>>(W(srcP + ".transition1"), d); }
+      { float* d = allocReg(dstP + ".transition2", 512 * 128); tmplTrans2_64K<<<blocks(512 * 128), 256, 0, STREAM>>>(W(srcP + ".transition2"), d); }
+    }
+  }
+  pdlMarkPack();
+  built.insert(P);
+  return true;
+}
 template <class T>
 void templateEmbedding(Trunk& t, float* out) {
   int n = t.n, Cq = t.C;
@@ -1479,14 +1627,52 @@ void templateEmbedding(Trunk& t, float* out) {
     // it - 12,350 tokens on 4 ran out here)
     const bool shareParked = live == 1 && tight && out == t.pair && sharded(t);
     if (shareParked) { parkShare(t); out = nullptr; }
-    for (int b = 0; b < nb; ++b) {
-      std::string B = P + "blocks." + std::to_string(b);
-      int factor = (int)(lenW(B + ".pairTransition.transition1") / ((size_t)Ct * Ct * 2));
-      if (M.flag("trunk.dialect.parallelPairformer"))        // chai: its parallel pair-only iteration
-        parallelPairUpdates<T>(act, t.pairMask, n, Ct, B, t.swap, t.divide, factor, { PairUpdate::TriOut, PairUpdate::TriIn,
-          PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition });
-      else if (sharded(t)) sh::pairUpdates<T>(*actS, actTS, "sh.tzT" + std::to_string(Ct), t.pairMask, n, Ct, B, t.swap, t.divide, factor);
-      else { TIGHT_STACK = tight; pairUpdates<T>(act, t.pairMask, n, Ct, B, t.swap, t.divide, factor, tight); TIGHT_STACK = false; }
+    bool usedC128 = false;
+    if constexpr (std::is_same_v<T, half>) {
+      static const int tmplC128Mask = getenv("AF3_TMPL_C128") ? atoi(getenv("AF3_TMPL_C128")) : 1;
+      const bool modeOk = fp8TriHopper() ? ((tmplC128Mask & 1) != 0) : ((tmplC128Mask & 2) != 0);
+      if (lfmath::allowApprox() && modeOk && hopperKernels() && bf16Tensor() && Ct == 64 && nb > 0 &&
+          !tight && !sharded(t) && !M.flag("trunk.dialect.parallelPairformer") &&
+          n >= h90Min() && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && !shortPair(pairs, 128)) {
+        bool ok = true;
+        for (int b = 0; b < nb && ok; ++b) {
+          const std::string B = P + "blocks." + std::to_string(b);
+          ok = M.has(B + ".pairAttention1.heads") && (int)M.meta(B + ".pairAttention1.heads") == 4 &&
+               (int)M.meta(B + ".pairAttention1.dimension") == 16 &&
+               hasW(B + ".pairTransition.transition1") && lenW(B + ".pairTransition.transition1") == (size_t)2 * 64 * 128 &&
+               lenW(B + ".triangleMultiplicationOutgoing.projection") == (size_t)2 * 64 * 64 &&
+               lenW(B + ".triangleMultiplicationIncoming.projection") == (size_t)2 * 64 * 64 &&
+               !hasW(B + ".pairAttention1.gatingQueryBias") && !hasW(B + ".pairAttention1.outputProjectionBias") &&
+               !hasW(B + ".pairAttention2.gatingQueryBias") && !hasW(B + ".pairAttention2.outputProjectionBias") &&
+               !isDeadTriangle(B + ".triangleMultiplicationOutgoing") && !isDeadTriangle(B + ".triangleMultiplicationIncoming") &&
+               !isDeadGridAttention(B + ".pairAttention1") && !isDeadGridAttention(B + ".pairAttention2") &&
+               !isDeadTransition(B + ".pairTransition");
+        }
+        if (ok && ensureTemplateC128Weights(P, nb)) {
+          __nv_bfloat16* act128 = scratch<__nv_bfloat16>("tmpl.act128", pairs * 128);
+          dup64To128Bf16K<<<blocks(pairs * 16), 256, 0, STREAM>>>(act, act128, pairs);
+          const bool was16 = PAIR16;
+          PAIR16 = true;
+          for (int b = 0; b < nb; ++b) {
+            std::string B128 = P + "blocks." + std::to_string(b) + "~c128";
+            pairUpdates<T>(reinterpret_cast<float*>(act128), t.pairMask, n, 128, B128, t.swap, t.divide, 4, false);
+          }
+          PAIR16 = was16;
+          extract128Bf16To64F32K<<<blocks(pairs * 16), 256, 0, STREAM>>>(act128, act, pairs);
+          usedC128 = true;
+        }
+      }
+    }
+    if (!usedC128) {
+      for (int b = 0; b < nb; ++b) {
+        std::string B = P + "blocks." + std::to_string(b);
+        int factor = (int)(lenW(B + ".pairTransition.transition1") / ((size_t)Ct * Ct * 2));
+        if (M.flag("trunk.dialect.parallelPairformer"))        // chai: its parallel pair-only iteration
+          parallelPairUpdates<T>(act, t.pairMask, n, Ct, B, t.swap, t.divide, factor, { PairUpdate::TriOut, PairUpdate::TriIn,
+            PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition });
+        else if (sharded(t)) sh::pairUpdates<T>(*actS, actTS, "sh.tzT" + std::to_string(Ct), t.pairMask, n, Ct, B, t.swap, t.divide, factor);
+        else { TIGHT_STACK = tight; pairUpdates<T>(act, t.pairMask, n, Ct, B, t.swap, t.divide, factor, tight); TIGHT_STACK = false; }
+      }
     }
     if (outer) addK<<<blocks(pairs * Ct), 256, 0, STREAM>>>(act, before, pairs * Ct);
     // in place: act is the pass's own and is written afresh by the next (one warp a row, each lane
