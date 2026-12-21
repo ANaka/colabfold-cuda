@@ -4787,7 +4787,7 @@ __global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_
     else                           { mmaS_SS(S, dq0, dk0);     mmaS_SS(S, dq0 + 2ull, dk0 + 2ull);     mmaS_SS(S, dq0 + 4ull, dk0 + 4ull); }
     wgCommit();
   };
-  auto doSoftPV = [&](uint32_t v128Lo, auto& S, auto keysTag, auto firstTag) __attribute__((always_inline)) {
+  auto doSoftPV = [&](uint32_t v128Lo, int vSlot, uint32_t vPh, auto& S, auto keysTag, auto firstTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
@@ -4808,6 +4808,7 @@ __global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_
         a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
         b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
       }
+      if (kk == 0) barWait(kvFull + vSlot, vPh);
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
       wgFence();
       acc.mma128(z, D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128)));
@@ -4833,8 +4834,7 @@ __global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_
     const int vSlot = cks; const uint32_t vPh = ckph; advCK();
     const int kSlotN = cks; const uint32_t kPhN = ckph; advCK();
     const int bSlotN = (t + 1) & 1; const uint32_t bPhN = (uint32_t)(((t + 1) >> 1) & 1);
-    barWait(kvFull + vSlot, vPh);
-    doSoftPV(kd0 + (uint32_t)vSlot * KV_D, Scur, curKeysTag, firstTag);
+    doSoftPV(kd0 + (uint32_t)vSlot * KV_D, vSlot, vPh, Scur, curKeysTag, firstTag);
     loadBiasSlot(bSlotN, bPhN, t + 1, Snxt, nxtKeysTag, nxtLastTag);
     barWait(kvFull + kSlotN, kPhN);
     runQKSlot((uint32_t)kSlotN * KV_D, Snxt, nxtKeysTag);
@@ -4845,8 +4845,7 @@ __global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_
   };
   auto doFinalPV = [&](auto& SL, auto lastKeysTag) __attribute__((always_inline)) {
     const int vSlot = cks; const uint32_t vPh = ckph; advCK();
-    barWait(kvFull + vSlot, vPh);
-    doSoftPV(kd0 + (uint32_t)vSlot * KV_D, SL, lastKeysTag, std::integral_constant<int, 0>{});
+    doSoftPV(kd0 + (uint32_t)vSlot * KV_D, vSlot, vPh, SL, lastKeysTag, std::integral_constant<int, 0>{});
     wgWait0(); fenceR(SL); acc.fence();
     if (lane == 0) barArrive(kvEmpty + vSlot);
   };
@@ -7591,14 +7590,10 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s1q::BYTES)); ready = true; }
           pdlLaunch(kernel, dim3((unsigned)p.items), dim3(Lay5s1q::THREADS), (size_t)Lay5s1q::BYTES, p);
         };
-        if constexpr (AP) {
-          go(std::integral_constant<int, 64>{});
-        } else {
-          if (last <= 16)      go(std::integral_constant<int, 16>{});
-          else if (last <= 32) go(std::integral_constant<int, 32>{});
-          else if (last <= 48) go(std::integral_constant<int, 48>{});
-          else                 go(std::integral_constant<int, 64>{});
-        }
+        if (last <= 16)      go(std::integral_constant<int, 16>{});
+        else if (last <= 32) go(std::integral_constant<int, 32>{});
+        else if (last <= 48) go(std::integral_constant<int, 48>{});
+        else                 go(std::integral_constant<int, 64>{});
       };
       if (p.e8 > 0.f) { if (useAp) launch5s1(std::true_type{}, std::true_type{}); else launch5s1(std::true_type{}, std::false_type{}); }
       else            { if (useAp) launch5s1(std::false_type{}, std::true_type{}); else launch5s1(std::false_type{}, std::false_type{}); }

@@ -1253,7 +1253,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       int curS = (int)(u & 1u); uint32_t curPh = (u >> 1) & 1u;
       barWait(full + curS, curPh);
       constexpr bool USE_PAIR_OV = PAIR8 && LAST == 64;
-      constexpr bool USE_PAIR_G2 = !SPLIT && !PAIR8 && LAST == 48;
+      constexpr bool USE_PAIR_G2 = !SPLIT && !PAIR8 && (LAST == 48 || LAST == 32);
       if constexpr (USE_PAIR_OV || USE_PAIR_G2) {
         if constexpr (BS3) loadBiasMaskXor4x4<64, false, STG, BIAS_T>(0, bSlot, curS, n, tig, bBase0, carry);
         else               loadBiasMask4x4<64, false, STG, BIAS_T>(0, bSlot, curS, n, tig, bBase0, bBase1, bBase2, bBase3, carry);
@@ -1472,7 +1472,7 @@ template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, int V8T = 0, bool O
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal, const __grid_constant__ SplitTail st) {
 #if LF_FL90
   static_assert(V8T == 0 || APPROX, "V8T requires APPROX");
-  static_assert(!PAIR8 || (!SPLIT && ((V8T == 2 && QWG) || (V8T == 0 && !APPROX && !QWG))), "PAIR8 requires V8T==2+QWG or 8d !APPROX");
+  static_assert(!PAIR8 || (!SPLIT && ((V8T == 2 && QWG) || (V8T == 0 && !APPROX))), "PAIR8 requires V8T==2+QWG or 8d !APPROX");
   constexpr int D = 32, NST = 3, QSLOTS = (V8T > 0) ? 2 : 1;
   constexpr int K_BLK = 4 * BK * D;
   constexpr int V_ROW = (V8T == 1) ? 2560 : ((V8T == 2) ? 2048 : 4096);
@@ -2031,6 +2031,80 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, outRow0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u);
       writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, outRow0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u);
       writeOut4x4<APPROX, (V8T == 2), GATHER_E8>(p, outRow0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u);
+    } else if constexpr (QWG && V8T == 0 && !APPROX) {
+      const int wgU = __shfl_sync(~0u, wg, 0);
+      const int bSlot = (PAIR8 && isPair) ? (wgU & 1) : wgU;
+      const uint32_t kvOff = (PAIR8 && isPair && wgU >= 2) ? (uint32_t)KV1_OFF : (uint32_t)KV0_OFF;
+      const uint32_t qWgAddr = __shfl_sync(~0u, smBase + O_Q + (uint32_t)wgU * Q_TILE, 0);
+      const uint32_t kBase0 = __shfl_sync(~0u, smBase + kvOff, 0);
+      const uint32_t kdBase0 = (uint32_t)desc32(kBase0);
+      constexpr uint32_t KD_RSTEP = 2048u >> 4;
+      const uint32_t vBase3 = kBase0 + K_BLK + 3u * 4096u;
+      const uint32_t vStart3 = __shfl_sync(~0u, (vBase3 >> 4) + ((su(smem + O_ONES) - vBase3) << 12), 0);
+      constexpr uint64_t V_RPOS8 = 0x00ffff00ull;
+      PVAcc4x4 a0{}, a1{}, a2{}, a3{};
+      __half2 peaks0 = __float2half2_rn(-65504.f), peaks1 = __float2half2_rn(-65504.f);
+      __half2 peaks2 = __float2half2_rn(-65504.f), peaks3 = __float2half2_rn(-65504.f);
+      __half2 thresh0 = __float2half2_rn(-65504.f), thresh1 = __float2half2_rn(-65504.f);
+      __half2 thresh2 = __float2half2_rn(-65504.f), thresh3 = __float2half2_rn(-65504.f);
+      uint32_t bFold0 = 0u, bFold1 = 0u, bFold2 = 0u, bFold3 = 0u, ovfMask = 0u;
+      uint32_t bias[16], carry[16];
+      int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
+      barWait(full + curS, curPh);
+      loadBiasMask4x4<64, false, STG, BIAS_T>(0, bSlot, curS, n, tig, bBase0, bBase1, bBase2, bBase3, carry);
+#define STEP4_8D_QWG(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
+        const uint64_t vdTile3 = ((2ull << 62) | (32ull << 32)) | (uint64_t)(vStart3 + (uint32_t)curS * startStepS + (uint32_t)(CW / 16 - 1) * (64u - (64u << 16))); \
+        copyBias4x4<CW>(carry, bias); \
+        issueQK8_4x4<CW, STG, false>(curS, kdBase0,            qWgAddr,          carry); \
+        issueQK8_4x4<CW, STG, false>(curS, kdBase0 + KD_RSTEP, qWgAddr + 2048u,  bias); \
+        asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+        fenceR(carry); \
+        softmaxPV_4x4_vd<CW, FIRST, false, 1, 0, STG, BIAS_T>(curS, vdTile3 + 3ull * V_RPOS8, carry, a0, peaks0, thresh0, bFold0, ovfMask, 1u, bias); \
+        asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+        fenceR(bias); \
+        softmaxPV_4x4_vd<CW, FIRST, false, 1, 0, STG, BIAS_T>(curS, vdTile3 + 2ull * V_RPOS8, bias, a1, peaks1, thresh1, bFold1, ovfMask, 4u, carry); \
+        asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+        fenceR(carry); a0.fence(); \
+        loadBiasMask4x4<CW, CLAST, STG, BIAS_T>(T_IDX, bSlot, curS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
+        wgWait0(); fenceR(bias); a1.fence(); \
+        copyBias4x4<CW>(carry, bias); \
+        issueQK8_4x4<CW, STG, false>(curS, kdBase0 + 2u * KD_RSTEP, qWgAddr + 4096u,  carry); \
+        issueQK8_4x4<CW, STG, false>(curS, kdBase0 + 3u * KD_RSTEP, qWgAddr + 6144u,  bias); \
+        asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+        fenceR(carry); \
+        softmaxPV_4x4_vd<CW, FIRST, false, 1, 0, STG, BIAS_T>(curS, vdTile3 + V_RPOS8, carry, a2, peaks2, thresh2, bFold2, ovfMask, 16u, bias); \
+        asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+        fenceR(bias); \
+        if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty + qs); } \
+        softmaxPV_4x4_vd<CW, FIRST, false, 1, 0, STG, BIAS_T>(curS, vdTile3, bias, a3, peaks3, thresh3, bFold3, ovfMask, 64u, carry); \
+        if constexpr (HASNXT) { \
+          int nxtS = curS + 1; uint32_t nxtPh = curPh; if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; } \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+          fenceR(carry); a2.fence(); \
+          barWait(full + nxtS, nxtPh); \
+          loadBiasMask4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
+          wgWait0(); fenceR(bias); a3.fence(); \
+          if (lane == 0) barArrive(empty + curS); \
+          curS = nxtS; curPh = nxtPh; \
+        } else { \
+          wgWait0(); fenceR(carry); a2.fence(); fenceR(bias); a3.fence(); \
+          if (lane == 0) barArrive(empty + curS); \
+        } \
+      } while (0)
+      STEP4_8D_QWG(0, true, 64, false, true, 64, false); ++u;
+#pragma unroll 1
+      for (int t = 1; t < tiles - 2; ++t, ++u) {
+        STEP4_8D_QWG(t, false, 64, false, true, 64, false);
+      }
+      STEP4_8D_QWG(tiles - 2, false, 64, false, true, LAST, true); ++u;
+      STEP4_8D_QWG(tiles - 1, false, LAST, true, false, LAST, true); ++u;
+#undef STEP4_8D_QWG
+      const int outRow0 = row0 + ((PAIR8 && isPair && wgU >= 2) ? 4 : 0);
+      const int qOut = q0 + bSlot * BQ;
+      writeOut4x4<false, false, false>(p, outRow0, 0, h, qOut, warp, g, tig, a0, ovfMask, 1u);
+      writeOut4x4<false, false, false>(p, outRow0, 1, h, qOut, warp, g, tig, a1, ovfMask, 4u);
+      writeOut4x4<false, false, false>(p, outRow0, 2, h, qOut, warp, g, tig, a2, ovfMask, 16u);
+      writeOut4x4<false, false, false>(p, outRow0, 3, h, qOut, warp, g, tig, a3, ovfMask, 64u);
     } else {
       const uint32_t kdLoB = (PAIR8 && isPair) ? kd1Lo : kd0Lo;
       const uint32_t startBaseSB = (PAIR8 && isPair) ? startBaseS1 : startBaseS;
@@ -2309,10 +2383,20 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
       return;
     }
     if constexpr (V8T_M == 0 && !decltype(apTag)::value) {
+      static const int fl8dQwg = getenv("AF3_FL8D_QWG") ? atoi(getenv("AF3_FL8D_QWG")) : 1;
       auto goBt0 = [&](auto btTag) {
         constexpr bool BT = decltype(btTag)::value;
         if constexpr (!decltype(spTag)::value) {
           if (usePair8_8d) {
+            if constexpr (LAST == 64) {
+              if (fl8dQwg > 0) {
+                auto k = streamRows8_4x4K<64, decltype(rhTag)::value, false, false, 0, false, true, BT, false, true>;
+                static thread_local bool ready = false;
+                setSmemOnce4(k, ready, SMEM8D_P8);
+                launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8D_P8, p, bal, st, stream, pdlUse);
+                return;
+              }
+            }
             auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, false, false, 0, false, false, BT, false, true>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM8D_P8);
