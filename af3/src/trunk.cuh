@@ -3453,6 +3453,22 @@ inline void singleTrackJoin() {
   singleTrackJoinSlot(0); singleTrackJoinSlot(1);
   ST_SLOT = 0;
 }
+// (claude q534, AF3_CAPSPLIT=k: the captured recycle pass in TWO graphs, cut at the k-th forked block's join - both streams joined,
+// no LNH armed, no late fork pending. Part A is instantiated and launched as soon as it is captured, so the card runs it while the
+// host captures part B: at 200 tokens the whole pass's capture + instantiate (~7 ms host) outlasted pass 0's GPU work and left the
+// card idle ~2 ms before the first replay (Fable's host timeline). Replays launch A then B, the same kernels in the same order)
+inline LF_TLS int CAP_SPLIT_AT = -1, CAP_SPLIT_CNT = 0;
+inline LF_TLS cudaGraphExec_t CAP_SPLIT_A = nullptr;
+inline LF_TLS bool CAP_SPLIT_FAIL = false;
+inline void capSplitCut() {
+  cudaGraph_t g;
+  CK(cudaStreamEndCapture(STREAM, &g));
+  const cudaError_t made = cudaGraphInstantiate(&CAP_SPLIT_A, g, 0);
+  CK(cudaGraphDestroy(g));
+  if (made == cudaErrorMemoryAllocation) { cudaGetLastError(); CAP_SPLIT_A = nullptr; CAP_SPLIT_FAIL = true; }   // (nothing ran: the caller redoes the whole pass)
+  else { CK(made); if (!CAP_SPLIT_FAIL) CK(cudaGraphLaunch(CAP_SPLIT_A, STREAM)); }
+  CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+}
 template <class T>
 void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
                          const std::string& B, const float* extraBias) {
@@ -3499,6 +3515,8 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
     const int slot = ST_SLOT;
     if (lag) singleTrackJoinSlot(slot);      // (AF3_ST_LAG: the track of block b - 2 read this parity's logits last)
     else singleTrackJoin();                  // (the block before's track still reads the logits this one writes)
+    if (!lag && CAP_SPLIT_AT > 0 && ++CAP_SPLIT_CNT == CAP_SPLIT_AT && capturingNow() &&
+        !ST_PENDING && !ST_PEND2[0] && !ST_PEND2[1] && !tin90::LNH.want && !tin90::ST_LATE_FN) capSplitCut();   // (q534: nothing in flight)
     struct SlotFlip { bool on; ~SlotFlip() { if (on) ST_SLOT ^= 1; } } slotFlip{ lag };
     auto forkRest = [=](float* pl) {
       CK(cudaEventRecord(stEvent(0), STREAM));

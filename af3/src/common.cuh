@@ -217,7 +217,7 @@ inline LF_TLS bool BLK32K_ONLY = false;
 //  (8a KV8P + V^T-only, 16-bit Blk32K-only), it writes them dense instead: e4m3 128 B / f16 256 B a pair; =2 also puts the
 //  K/V scratch right after them in the same buffer (no second allocation). Set by the producer, taken (and cleared) by runR.)
 inline LF_TLS bool Q_COMPACT = false;
-inline int compactQEnv() { static const int v = getenv("AF3_COMPACT_Q") ? atoi(getenv("AF3_COMPACT_Q")) : 2; return v; }
+inline int compactQEnv() { static const int v = getenv("AF3_COMPACT_Q") ? atoi(getenv("AF3_COMPACT_Q")) : 3; return v; }
 inline int blk32kEnv() { static const int v = getenv("AF3_BLK32K") ? atoi(getenv("AF3_BLK32K")) : 1; return v; }
 inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") && !atoi(getenv("AF3_BLK32K_ONLY"))); return v; }
 // (claude q280-q282, 2026-12-20) The upper bound of the HACC stream forms, by precision (at level 2 both 2,048).

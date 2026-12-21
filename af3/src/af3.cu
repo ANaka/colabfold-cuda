@@ -689,6 +689,7 @@ static int foldMain(int argc, char** argv) {
 #endif
     }
     cudaGraphExec_t trunkGraph = nullptr;
+    cudaGraphExec_t trunkGraphA = nullptr;     // (q534 AF3_CAPSPLIT: the pass's first part, launched before trunkGraph)
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
     // contacts-PP-of-NN.u8, n*n bytes, probability * 255
@@ -767,24 +768,46 @@ static int foldMain(int argc, char** argv) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
       }
+      bool justCaptured = false;
       if (!trunkGraph) {
+        // (default: short folds only - q534 / q535, C189 GH200 R10, bytes equal everywhere: 200 8a2 trunk -2.4 ms, 160 -3.0, 200 16a2
+        // and 400 / 600 level, 1400 8a2 -1.9, 1400 16a2 +5.3 (4/4): the pass's GPU work hides the capture there. AF3_CAPSPLIT=k forces
+        // the cut at the k-th forked block, 0 = one graph)
+        static const int capSplitEnv = getenv("AF3_CAPSPLIT") ? atoi(getenv("AF3_CAPSPLIT")) : -1;
+        // (ChatGPT: part A's exec stays live while part B instantiates, so near the card's limit A could fit and A + B not - and
+        // half a pass cannot be redone. The split is taken only with 1 GiB free; the whole-pass graph keeps its eager fallback)
+        const int capSplit = [&] {
+          const int k = capSplitEnv >= 0 ? capSplitEnv : t.n <= 320 ? 24 : 0;
+          if (k <= 0) return 0;
+          size_t fr = 0, tot = 0;
+          return cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr >= ((size_t)1 << 30) ? k : 0;
+        }();
         cudaGraph_t g;
+        CAP_SPLIT_AT = shardGraph ? -1 : capSplit; CAP_SPLIT_CNT = 0; CAP_SPLIT_A = nullptr; CAP_SPLIT_FAIL = false;
         CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
         recyclePass();
         CK(cudaStreamEndCapture(STREAM, &g));
-        const cudaError_t made = cudaGraphInstantiate(&trunkGraph, g, 0);
+        CAP_SPLIT_AT = -1; trunkGraphA = CAP_SPLIT_A;
+        const cudaError_t made = CAP_SPLIT_FAIL ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&trunkGraph, g, 0);
         CK(cudaGraphDestroy(g));
+        if (made == cudaErrorMemoryAllocation && trunkGraphA) {     // (q534: part A already ran - cannot redo half a pass)
+          fprintf(stderr, "AF3_CAPSPLIT: part B of the trunk graph did not fit\n"); lfExit(1);
+        }
         if (made == cudaErrorMemoryAllocation && !shardGraph) {     // (room for the pass's buffers, but not for its graph too)
           cudaGetLastError(); trunkGraph = nullptr; graphRefused = true;
           t.pass = pass;     // (the capture advanced it, and ran nothing)
           recyclePass(); afterPass(pass); if (converged(pass)) break; continue;
         }
         CK(made);
+        justCaptured = true;
+        if (capSplitEnv > 0) fprintf(stderr, "AF3_CAPSPLIT %d: trunk graph in %d part(s)\n", capSplit, trunkGraphA ? 2 : 1);
       }
+      if (trunkGraphA && !justCaptured) CK(cudaGraphLaunch(trunkGraphA, STREAM));
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       afterPass(pass); if (converged(pass)) break;
     }
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
+    if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
     CK(cudaDeviceSynchronize());
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
     // rows), and on CASP17 12er (947 tokens, 10,000 rows) the trunk's 32.75 GB of MSA-sized scratch, taken while the
