@@ -797,6 +797,30 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #include "tricontract.cuh"
 #include "triingemm.cuh"
 #include "fp8host.cuh"
+// ...and, for the family's 256-channel models (Protenix-2, Chai-1; IntelliFold-2 is 512), ESMFold2's Hopper kernels: its trunk is this
+// pairformer at 256 channels, the weights under the same names after the block's prefix (warp-eval's 367ba66f, f0478716). Its
+// headers find their weights through TRI90_F / TRI90_FH and allocate them from wpool: ESMFold2's build brings its own (ef2/src/ops.cuh)
+#ifndef LF_EF2_BUILD
+#define TRI90_F(n) W(n)
+#define TRI90_FH(n) Wh(n)
+template <class T> T* wpool(size_t n) {      // (the packed weights: kept for the process, forgotten with the derived weights' maps)
+  static LF_TLS char* chunk = nullptr; static LF_TLS size_t used = 0, have = 0;
+  const size_t bytes = (n * sizeof(T) + 255) / 256 * 256;
+  if (used + bytes > have) { have = std::max<size_t>(bytes, (size_t)16 << 20); CK(cudaMalloc(&chunk, have)); used = 0; }
+  T* p = (T*)(chunk + used); used += bytes; return p;
+}
+#endif
+#include "flash_tc5.cuh"   // (tc5a::map3)
+#include "../../ef2/src/pair90.cuh"
+// Hopper at 256 channels on a bf16 pair, not redirected (Chai-1's parallel updates add into another buffer: those keep the wide
+// kernels), from 256 tokens: the input kernel on wgmma writing bf16 planes, the bf16 contraction (f32 accumulation), the
+// output kernel making the gate itself and adding into the pair - as ESMFold2's trunk runs them. 16-bit storage, f32 sums
+#ifndef LF_HOPPER256
+#define LF_HOPPER256 1
+#endif
+inline bool hopperTriangle256(int n, int C, int HW, float* pair) {
+  return LF_HOPPER256 && C == tri90::CZ && HW == C && PAIR16 && tri90::use(n) && into(pair) == pair && !fp8Tensor();
+}
 
 // ---------------------------------------------------------------- the triangle multiplication in blocks
 // A RECTANGLE of the padded pair space - rows [i0, i0 + I), columns [j0, j0 + J) - with q = (i - i0) J
@@ -1166,6 +1190,26 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // ~100 KB an SM too, measured on Colab's RTX PRO 6000 (sm_120): the triangle's two kernels 742 -> 615 ms of a
     // 988-token fold, the trunk 3185 -> 3063 ms, and -1% of a 2,964-token pass. A T4 (64 KB) keeps the narrow ones; an
     // L4 (100 KB) takes the streaming ones, unmeasured
+    if (hopperTriangle256(n, C, HW, pair)) {
+      // (ESMFold2's trunk's Hopper path, ef2/src/trunk.cuh triangle256As: planes padded to 16; on padded planes the incoming
+      // direction read transposed, so both contract in cuBLAS's faster form, over the tokens alone)
+      const int Lp = (n + 15) / 16 * 16; const size_t plane = (size_t)Lp * Lp;
+      __nv_bfloat16* ta = scratch<__nv_bfloat16>("tri.ab90", 2 * plane * C);
+      __nv_bfloat16* tb = ta + plane * C;
+      __nv_bfloat16* tp = scratch<__nv_bfloat16>("tri.pbf", plane * C);
+      const bool transposed = Lp != n && !outgoing;
+      tri90::triIn(pair, mask, pre + ".", ta, nullptr, n, Lp, transposed);
+      if (Lp != n) {
+        const __nv_bfloat16 *A = transposed ? tb : ta, *B = transposed ? ta : tb;
+        const int Le = (n + 7) / 8 * 8;
+        if (outgoing || transposed) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, Le, Le, Le, alpha, B, Lp, plane, A, Lp, plane, tp, Lp, plane, C);
+        else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, Le, Le, Le, alpha, A, Lp, plane, B, Lp, plane, tp, Lp, plane, C);
+      } else {
+        triContractBf16(outgoing, Lp, plane, C, alpha, ta, tb, tp, true);
+      }
+      tri90::triOutGated(tp, pair, n, Lp, pre + ".");
+      return;
+    }
     static const bool wide128 = [] {
       int dev, perSm = 0; CK(cudaGetDevice(&dev));
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
@@ -1354,6 +1398,14 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   // (an FP8 card at 128 channels: the transition on e4m3 MMAs, fp8host.cuh's SwiGLU form, else the f16 fused kernel)
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
+  // (Hopper, 256 channels widened to 1,024 - Protenix-2, Chai-1 - on a bf16 pair: ESMFold2's whole transition in one
+  // wgmma kernel, f16 operands and f32 sums, the [rows, 1,024] gated activation never written; hopper-sync's 8c7215aa, 1.24x the
+  // two-kernel form on an H100 PCIe)
+  if constexpr (std::is_same_v<T, half>)
+    if (LF_HOPPER256 && !xnGiven && !RESIDUAL_INTO && PAIR16 && C == tri90::CZ && tri90::useTrans(rows, I) && !fp8Tensor()) {
+      tri90::transition(x, rows, pre + ".");
+      return;
+    }
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use(C, I, rows)) {
     // Hopper, a bf16 pair: the widening as a wgmma GEMM with the LayerNorm folded into it (glu90.cuh), then the second GEMM into the
     // pair as below. Rows a chunk within the same 512M-element budget for the [rows, I] gated activation
