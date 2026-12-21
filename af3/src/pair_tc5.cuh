@@ -40,6 +40,11 @@ inline const half* kMajor(const half* w, int K, int N, int rnd = 0) {   // (rnd:
   }
   auto it = made.find({ w, rnd });
   if (it != made.end()) return it->second;
+  // Detect capture before slab allocation: cudaMalloc and side-stream sync require relaxed capture mode on the calling thread.
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  cudaStreamCaptureMode savedMode = cudaStreamCaptureModeRelaxed;
+  if (cap != cudaStreamCaptureStatusNone) CK(cudaThreadExchangeStreamCaptureMode(&savedMode));
   const size_t need = ((size_t)K * N + 127) / 128 * 128;   // (256-byte steps: every copy 16-byte aligned for its tensor map)
   if (slabs.empty() || slabUsed + need > slabSize) {
     half* sl; slabSize = std::max(need, (size_t)1 << 20);
@@ -47,15 +52,14 @@ inline const half* kMajor(const half* w, int K, int N, int rnd = 0) {   // (rnd:
   }
   half* d = slabs.back() + slabUsed; slabUsed += need;
   // on the fold's own stream, in order with whatever made w and whatever reads the copy - unless that stream is capturing a
-  // graph (the copy must not be replayed with it): then on a stream of its own, waited for
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  CK(cudaStreamIsCapturing(STREAM, &cap));
+  // graph (the copy must not be replayed with it): then on a nonblocking stream of its own, waited for
   const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
   if (cap == cudaStreamCaptureStatusNone) kMajorK<<<blocksN, 256, 0, STREAM>>>(w, d, K, N, rnd);
   else {
-    if (!side) CK(cudaStreamCreate(&side));
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     kMajorK<<<blocksN, 256, 0, side>>>(w, d, K, N, rnd);
     CK(cudaStreamSynchronize(side));
+    CK(cudaThreadExchangeStreamCaptureMode(&savedMode));
   }
   made[{ w, rnd }] = d;
   return d;

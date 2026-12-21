@@ -5707,11 +5707,19 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  // #521 (ChatGPT): wg0 always owns stage 0's bias slot (decodeRole600: tmaKind 1); its first request, (0, tmaCoord, h) at
+  // stage 0, before the wait. The other leaders still arrive on full[0] after it, so the stage cannot complete early.
+  const bool bPre0 = p.biasPre && tid == 0 && rl.active && rl.tmaKind == 1;
+  if (bPre0) {
+    barExpect(full + 0, BIAS_B);
+    tma3(su(smem) + rl.tmaSlot * BIAS_B, &p.mb, full + 0, 0, rl.tmaCoord * BQ, h);
+  }
   PDL_WAIT(); PDL_TRIGGER();
   if (!rl.active) return;
 
   auto issueStage = [&](int s, int t) __attribute__((always_inline)) {
     if (!wgLead) return;
+    if (bPre0 && s == 0 && t == 0) return;
     const uint32_t st = su(smem) + (uint32_t)s * (uint32_t)L::STAGE;
     if (rl.tmaKind == 1) {
       barExpect(full + s, BIAS_B);
@@ -8485,6 +8493,12 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  // #521: the 128 regular CTAs' first bias request (bFull[0], slot 0, (0, qt0, hReg)) before the wait; spill CTAs stock
+  const bool bPre0 = p.biasPre && !isSpill;
+  if (bPre0 && tid == 768) {
+    barExpect(bFull + 0, BIAS_B);
+    tma3(su(smem) + 0u, &p.mb, bFull + 0, 0, qt0 * BQ, hReg);
+  }
   PDL_WAIT(); PDL_TRIGGER();
 
   if (wg == 6) {
@@ -8553,8 +8567,10 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
             const uint32_t bph = (uint32_t)((t >> 1) & 1);
             const int s0 = p2 * 3 + 0, s1 = p2 * 3 + 1, s2 = p2 * 3 + 2;
             if (t >= 2) barWait(bEmpty + s0, bph ^ 1u);
-            barExpect(bFull + s0, BIAS_B);
-            tma3(su(smem) + (uint32_t)s0 * BIAS_B, &p.mb, bFull + s0, t * BK, qt0 * BQ, hReg);
+            if (!(bPre0 && t == 0)) {
+              barExpect(bFull + s0, BIAS_B);
+              tma3(su(smem) + (uint32_t)s0 * BIAS_B, &p.mb, bFull + s0, t * BK, qt0 * BQ, hReg);
+            }
             if (t >= 2) barWait(bEmpty + s1, bph ^ 1u);
             barExpect(bFull + s1, BIAS_B);
             tma3(su(smem) + (uint32_t)s1 * BIAS_B, &p.mb, bFull + s1, t * BK, qt1 * BQ, hReg);
