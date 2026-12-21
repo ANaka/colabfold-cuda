@@ -1741,6 +1741,133 @@ inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb
   undupToF32K<<<grid, 256, 0, STREAM>>>(act, pairs);
 }
 }  // namespace tpad
+// ---- (#656: fable host driver, Gemini's kernels in tmpl64.cuh, ChatGPT's layout review) the template stack on native
+// 64-channel fused kernels. The stack's blocks are ordinary pair blocks at 64 channels (heads 4 x 16, transition 64 -> 128
+// -> 64); until now they ran on the old generic kernels (16-bit) or padded to 128 channels through the 8-bit chain (tpad,
+// above). Here the pass's f32 activation is taken to bf16 [n][n][64] in its own buffer, every block runs
+//   tin64 -> contract(b, a) -> toutgTin64 -> contract(b', a') -> toutGin64 -> D16 flash (rows) -> goutgGin64
+//   -> D16 flash (columns) -> goutTrans64
+// (the 128-channel chain's order and plane conventions: prod_T for the fused outgoing half, natural for the incoming), and
+// the result goes back to f32 for the stack's exit. Same maths as the old path at 16-bit precision; not the same bytes.
+// AF3_TMPL64=0 off (the default while under test), =1 on, =2 on with a check (the old path on a copy, relative L2 after
+// every block - an eager pass only).
+#define TMPL64_AF3_HOST
+#include "tmpl64.cuh"
+namespace t64 {
+__global__ void __launch_bounds__(256, 8) pairToBf16K(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, size_t rows) {
+  const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  const float2 v = *reinterpret_cast<const float2*>(x + row * 64 + 2 * lane);
+  reinterpret_cast<__nv_bfloat162*>(y + row * 64)[lane] = __floats2bfloat162_rn(v.x, v.y);
+}
+__global__ void __launch_bounds__(256, 8) pairToF32K(const __nv_bfloat16* __restrict__ y, float* __restrict__ x, size_t rows) {
+  const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  const __nv_bfloat162 h = reinterpret_cast<const __nv_bfloat162*>(y + row * 64)[lane];
+  *reinterpret_cast<float2*>(x + row * 64 + 2 * lane) = __bfloat1622float2(h);
+}
+// (the check: sum (a - b)^2 and sum b^2 over n elements, two doubles)
+__global__ void diffSqK(const float* __restrict__ a, const float* __restrict__ b, size_t n, double* __restrict__ acc) {
+  double d2 = 0., b2 = 0.;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const double x = a[i], y = b[i];
+    d2 += (x - y) * (x - y); b2 += y * y;
+  }
+  atomicAdd(acc, d2); atomicAdd(acc + 1, b2);
+}
+inline int mode() { static const int m = getenv("AF3_TMPL64") ? atoi(getenv("AF3_TMPL64")) : 1; return m; }
+template <class T>
+inline bool on(const Trunk& t, const std::string& P, int nb, int Ct, int Cq, bool tight, bool outer) {
+  if constexpr (!std::is_same_v<T, half>) return false;
+  if (!mode() || !lfmath::allowApprox2() || Ct != 64 || Cq != 128 || !t.p16 || PAIR16 || tight || outer || sharded(t) || nb <= 0) return false;
+  // (8-bit level 2 keeps the padded 128-channel e4m3 chain (tpad): it is the faster one there, this path +2.5 ms of trunk at
+  // 600 tokens R10 on a GH200. AF3_TMPL64=3 takes this path in both modes)
+  if (fp8TriHopper() && mode() != 3) return false;
+  static const int maxN = getenv("AF3_TMPL64_MAXN") ? atoi(getenv("AF3_TMPL64_MAXN")) : 1408;    // (2.3 GB of scratch at 1,400; not sized past it)
+  if (t.n < 128 || t.n > maxN || !hopperKernels() || !bf16Tensor() || !MASK_ALL_ONES) return false;
+  if (RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED || tin90::LNH.want || M.flag("trunk.dialect.parallelPairformer")) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;       // (an overflow replay: the old path)
+  if (flashRegStaged() || FLASH_QHI || !fl90::use(t.n, (size_t)t.n)) return false;
+  for (int b = 0; b < nb; ++b) if (!tpad::shapesOk(P + "blocks." + std::to_string(b))) return false;
+  return true;
+}
+template <class T>
+inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb) {
+  using B16 = __nv_bfloat16;
+  const int n = t.n;
+  const int Lp = trianglePlaneSize(n, 64);
+  const size_t cs = (size_t)Lp * Lp;
+  const int mC = triangleContractM(n) < Lp ? triangleContractM(n) : 0;
+  const float alpha = t.divide ? 1.f / n : 1.f;
+  const int stride = gridBiasStride(n);
+  B16* p64 = scratch<B16>("tmpl.t64.pair", pairs * 64);
+  half* bias = scratch<half>("tmpl.t64.bias", (size_t)4 * n * stride);
+  // (ChatGPT: two shared regions, by lifetime in stream order. {a, b} then the attention's QKVG: each contraction has read
+  // its planes before toutGin64 / goutgGin64 write QKVG, and the flash has read QKVG before the next planes are written.
+  // The product then the gathered rows: toutGin64 has read the product before the flash writes, goutTrans64 the gathered
+  // rows before the next contraction. 0.76 GB less at 1,400 tokens. Never the product with a / b, never QKVG with the
+  // gathered rows. AF3_TMPL64_ALIAS=0: seven separate buffers)
+  static const bool alias = !(getenv("AF3_TMPL64_ALIAS") && !atoi(getenv("AF3_TMPL64_ALIAS")));
+  uint16_t* r1 = alias ? scratch<uint16_t>("tmpl.t64.ab", std::max<size_t>(2 * 64 * cs, 256 * pairs)) : nullptr;
+  uint16_t* r2 = alias ? scratch<uint16_t>("tmpl.t64.pg", std::max<size_t>(cs, pairs) * 64) : nullptr;
+  B16* a = alias ? reinterpret_cast<B16*>(r1) : scratch<B16>("tmpl.t64.a", cs * 64);
+  B16* b = alias ? reinterpret_cast<B16*>(r1) + cs * 64 : scratch<B16>("tmpl.t64.b", cs * 64);
+  half* qkvg = alias ? reinterpret_cast<half*>(r1) : scratch<half>("tmpl.t64.qkvg", pairs * 256);
+  B16* pr = alias ? reinterpret_cast<B16*>(r2) : scratch<B16>("tmpl.t64.prod", cs * 64);
+  half* gath = alias ? reinterpret_cast<half*>(r2) : scratch<half>("tmpl.t64.gath", pairs * 64);
+  const unsigned grid = (unsigned)((pairs + 7) / 8);
+  const bool check = mode() == 2 && !capturingNow();
+  float* ref = check ? scratch<float>("tmpl.t64.ref", pairs * 64) : nullptr;
+  float* mine = check ? scratch<float>("tmpl.t64.mine", pairs * 64) : nullptr;
+  if (check) CK(cudaMemcpyAsync(ref, act, pairs * 64 * 4, cudaMemcpyDeviceToDevice, STREAM));
+  pairToBf16K<<<grid, 256, 0, STREAM>>>(act, p64, pairs);
+  for (int blk = 0; blk < nb; ++blk) {
+    const std::string B = P + "blocks." + std::to_string(blk);
+    const std::string TO = B + ".triangleMultiplicationOutgoing", TI = B + ".triangleMultiplicationIncoming";
+    const std::string A1 = B + ".pairAttention1", A2 = B + ".pairAttention2", TR = B + ".pairTransition";
+    tmpl64::launchTin64(p64, Wh(TO + ".projection"), Wh(TO + ".gate"), W(TO + ".leftNormInputScale"), W(TO + ".leftNormInputOffset"),
+                        a, b, n, Lp, false);
+    triContractTN(Lp, cs, 64, alpha, b, a, pr, false, 0, false, mC);            // (prod_T, as the fused 128-channel chain's)
+    tmpl64::launchToutgTin64(pr, p64, W(TO + ".centerNormScale"), W(TO + ".centerNormOffset"), Wh(TO + ".outputProjection"),
+                             W(TO + ".leftNormInputScale"), W(TO + ".leftNormInputOffset"), Wh(TO + ".gatingLinear"),
+                             Wh(TI + ".projection"), Wh(TI + ".gate"), W(TI + ".leftNormInputScale"), W(TI + ".leftNormInputOffset"),
+                             a, b, n, Lp);
+    triContractTN(Lp, cs, 64, alpha, b, a, pr, false, 0, false, mC);            // (transposed planes: the natural product)
+    tmpl64::launchToutGin64(pr, p64, W(TI + ".centerNormScale"), W(TI + ".centerNormOffset"), Wh(TI + ".outputProjection"),
+                            W(TI + ".leftNormInputScale"), W(TI + ".leftNormInputOffset"), Wh(TI + ".gatingLinear"),
+                            W(A1 + ".actNormScale"), W(A1 + ".actNormOffset"),
+                            Wh(A1 + ".qProjection"), Wh(A1 + ".kProjection"), Wh(A1 + ".vProjection"), Wh(A1 + ".gatingQuery"),
+                            Wh(A1 + ".pairBiasProjection"), qkvg, bias, n, Lp, stride);
+    if (!flashGrid2RDirect<half>(qkvg, bias, stride, nullptr, gath, n, 4, 16, (size_t)n, 0.25f, false)) {
+      fprintf(stderr, "t64: no D16 attention for %d tokens\n", n); lfExit(1);
+    }
+    tmpl64::launchGoutgGin64(gath, p64, Wh(A1 + ".outputProjection"), W(A2 + ".actNormScale"), W(A2 + ".actNormOffset"),
+                             Wh(A2 + ".qProjection"), Wh(A2 + ".kProjection"), Wh(A2 + ".vProjection"), Wh(A2 + ".gatingQuery"),
+                             Wh(A2 + ".pairBiasProjection"), qkvg, bias, n, stride, t.swap);
+    if (!flashGrid2RDirect<half>(qkvg, bias, stride, nullptr, gath, n, 4, 16, (size_t)n, 0.25f, false)) {
+      fprintf(stderr, "t64: no D16 attention for %d tokens\n", n); lfExit(1);
+    }
+    tmpl64::launchGoutTrans64(gath, p64, Wh(A2 + ".outputProjection"), W(TR + ".inputLayerNormScale"), W(TR + ".inputLayerNormOffset"),
+                              Wh(TR + ".transition1"), Wh(TR + ".transition2"), n, true);
+    if (check) {
+      const int factor = (int)(lenW(TR + ".transition1") / ((size_t)64 * 64 * 2));
+      pairUpdates<T>(ref, t.pairMask, n, 64, B, t.swap, t.divide, factor, false);
+      pairToF32K<<<grid, 256, 0, STREAM>>>(p64, mine, pairs);
+      double* acc = scratch<double>("tmpl.t64.acc", 2);
+      CK(cudaMemsetAsync(acc, 0, 16, STREAM));
+      diffSqK<<<1024, 256, 0, STREAM>>>(mine, ref, pairs * 64, acc);
+      double h[2];
+      CK(cudaMemcpyAsync(h, acc, 16, cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      fprintf(stderr, "t64 check: block %d rel L2 %.3e (ref rms %.4g)\n", blk, sqrt(h[0] / (h[1] > 0. ? h[1] : 1.)),
+              sqrt(h[1] / ((double)pairs * 64)));
+    }
+  }
+  pairToF32K<<<grid, 256, 0, STREAM>>>(p64, act, pairs);
+}
+}  // namespace t64
 template <class T>
 void templateEmbedding(Trunk& t, float* out) {
   int n = t.n, Cq = t.C;
@@ -1863,9 +1990,12 @@ void templateEmbedding(Trunk& t, float* out) {
     const bool shareParked = live == 1 && tight && out == t.pair && sharded(t);
     if (shareParked) { parkShare(t); out = nullptr; }
     // (fable #556: the blocks through the 128-channel chain on a duplicated activation - tpad, above)
-    const bool padRun = !shareParked && !parked && tpad::on<T>(t, P, nb, Ct, Cq, tight, outer);
+    // (#656: the blocks on the native 64-channel kernels - t64, above; it goes first where both apply)
+    const bool run64 = !shareParked && !parked && t64::on<T>(t, P, nb, Ct, Cq, tight, outer);
+    if (run64) t64::run<T>(t, act, pairs, P, nb);
+    const bool padRun = !run64 && !shareParked && !parked && tpad::on<T>(t, P, nb, Ct, Cq, tight, outer);
     if (padRun) tpad::run<T>(t, act, pairs, P, nb);
-    for (int b = 0; b < (padRun ? 0 : nb); ++b) {
+    for (int b = 0; b < (padRun || run64 ? 0 : nb); ++b) {
       std::string B = P + "blocks." + std::to_string(b);
       int factor = (int)(lenW(B + ".pairTransition.transition1") / ((size_t)Ct * Ct * 2));
       if (M.flag("trunk.dialect.parallelPairformer"))        // chai: its parallel pair-only iteration
