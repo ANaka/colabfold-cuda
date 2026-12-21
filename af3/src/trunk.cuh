@@ -1766,14 +1766,26 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   const size_t brows = lnBlocked ? std::max<size_t>(n, std::min(rows, (size_t)CHUNK / Cm / n * n)) : rows;
   // (Hopper FP8 e4m3 OPM: gopm::inK8 fuses LN + L/R proj + mask + transpose + e4m3 quant directly into
   // [n*O][Sp] for fp8GemmTN; AF3_OPM8=0 keeps the f16 path)
-  bool opm8 = false;
-  int Sp8 = 0;
+  bool opm8 = false, opm8Fused = false;
+  int Sp8 = 0, np8 = 0;
   if constexpr (std::is_same_v<T, half>) {
     static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
     opm8 = opm8On && S > OPM_SHALLOW && !hasW(pre + ".leftProjectionBias") && gopm::hasPlain8(Cm, O, lnGiven != nullptr);
-    // (pad contracted MSA length to 64: avoids cuBLASLt FP8 kernel drop on non-64-multiple k, RTXPRO6000 d21e53f; AF3_OPM8_PAD=16 off)
-    static const int pad8 = [] { const int v = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64; return (v > 0 && v % 16 == 0) ? v : 64; }();
-    if (opm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
+    static const bool opm8FusedOn = !(getenv("AF3_OPM8_FUSED") && !atoi(getenv("AF3_OPM8_FUSED")));
+    if (opm8 && opm8FusedOn && hopperKernels()
+        && opmFused90::canRun(t.p16, n, S, Cm, O, C, hasW(pre + ".leftProjectionBias"), sharded(t))
+        && (lnGiven || Cm == 64)) {
+      Sp8 = (S + 127) & ~127;
+      np8 = (n + 15) & ~15;
+      const size_t lr8Bytes = (size_t)2 * np8 * O * Sp8;
+      if (roomFor(lr8Bytes, {"opm.lr8", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"}))
+        opm8Fused = true;
+    }
+    if (opm8 && !opm8Fused) {
+      // (pad contracted MSA length to 64: avoids cuBLASLt FP8 kernel drop on non-64-multiple k, RTXPRO6000 d21e53f; AF3_OPM8_PAD=16 off)
+      static const int pad8 = [] { const int v = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64; return (v > 0 && v % 16 == 0) ? v : 64; }();
+      Sp8 = (S + pad8 - 1) / pad8 * pad8;
+    }
   }
   // (Hopper 16-bit 128-pair / 192-pair fused OPM: contraction + output projection + bf16 pair update in one kernel)
   bool opm16Fused = false, opm16_3Wg = false;
@@ -1800,7 +1812,22 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   static const float opm8Sc = getenv("AF3_OPM8_SC") ? (float)atof(getenv("AF3_OPM8_SC")) : 4.f;
   T* lr = (opm8 || opm16Fused) ? nullptr : scratch<T>("opm.lr", 2 * rows * O);
   T* L = lr; T* R = lr ? lr + rows * O : nullptr;
-  if (opm8) {
+  if (opm8Fused) {
+    if constexpr (std::is_same_v<T, half>) {
+      releaseScratch({"opm.lr", "opm.Pt", "opm.Pp", "opm.X"});
+      uint8_t* lr8 = scratch<uint8_t>("opm.lr8", (size_t)2 * np8 * O * Sp8);
+      Lt8 = lr8; Rt8 = lr8 + (size_t)np8 * O * Sp8;
+      std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
+                                                           {pre + ".rightProjection", Cm * O, false}});
+      opmFused90::tu_runIn8(t.msa, lnGiven,
+                            lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
+                            lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
+                            Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, opm8Sc,
+                            lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
+                            (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr, STREAM, pdlUse(), np8);
+      e8Sat("trunk: outer product operands (opm8Sc)", lr8, (size_t)2 * np8 * O * Sp8);
+    }
+  } else if (opm8) {
     if constexpr (std::is_same_v<T, half>) {
       uint8_t* lr8 = scratch<uint8_t>("opm.lr8", (size_t)2 * n * O * Sp8);
       Lt8 = lr8; Rt8 = lr8 + (size_t)n * O * Sp8;
@@ -1886,7 +1913,47 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     if (reuseNorm) t.opmNormPass = t.pass;
   }
   bool after = M.flag("trunk.dialect.opmBiasAfterNorm");
+  static const int opmP8Env = getenv("AF3_OPM_P8") ? atoi(getenv("AF3_OPM_P8")) : 1;
+  static const float opmP8Sc = getenv("AF3_OPM_P8_SC") ? (float)atof(getenv("AF3_OPM_P8_SC")) : 0.125f;
+  auto getOpmW8 = [&](const half* weight, const uint8_t*& w8Ptr, float& w8Sc) -> bool {
+    static std::map<const half*, std::pair<uint8_t*, float>> opmW8Cache;
+    static const bool hook = (FORGET_HOOKS.push_back([] { opmW8Cache.clear(); }), true);
+    (void)hook;
+    auto itW = opmW8Cache.find(weight);
+    if (itW != opmW8Cache.end()) {
+      w8Ptr = itW->second.first; w8Sc = itW->second.second; return w8Ptr != nullptr;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CK(cudaStreamIsCapturing(STREAM, &cap));
+    if (cap != cudaStreamCaptureStatusNone) return false;
+    const half* km = ptc::kMajor(weight, O * O, C);
+    const size_t nw = (size_t)C * O * O;
+    const float mx = tri90::absMaxH(km, nw);
+    const float sc = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+    uint8_t* w8 = tri90_wpool8(nw);
+    opmOutW8K<<<blocks(nw), 256, 0, STREAM>>>(km, w8, sc, nw);
+    opmW8Cache[weight] = { w8, sc };
+    w8Ptr = w8; w8Sc = sc; return true;
+  };
   if constexpr (std::is_same_v<T, half>) {
+    if (opm8Fused) {
+      const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+      const half* weight = Wh(pre + ".outputW");
+      const uint8_t* w8Ptr = nullptr; float w8Sc = 1.f;
+      if (opmP8Env > 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && getOpmW8(weight, w8Ptr, w8Sc)) {
+        const float downP8 = (std::ldexp(1.f, -shift) * opmP8Sc) / (opm8Sc * opm8Sc);
+        const float upP8 = std::ldexp(1.f, shift) / (opmP8Sc * w8Sc);
+        fl90::PV_HACC_USED = true;
+        opmFused90::tu_runFused8P8(Lt8, Rt8, w8Ptr, W(pre + ".outputB"), norm, pairBase(t), n, Sp8,
+                                   downP8, upP8, after, STREAM, pdlUse(), fl90::pvOvfDev());
+      } else {
+        const float down = std::ldexp(1.f, -shift) / (opm8Sc * opm8Sc), up = std::ldexp(1.f, shift);
+        opmFused90::tu_runFused8(Lt8, Rt8, ptc::kMajor(weight, O * O, C),
+                                 W(pre + ".outputB"), norm, pairBase(t), n, Sp8, down, up, after,
+                                 STREAM, pdlUse());
+      }
+      return;
+    }
     if (opm16Fused) {
       const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
       const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
@@ -1932,33 +1999,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   bool opmP8 = false;
   const uint8_t* opmW8Ptr = nullptr;
   float opmW8Sc = 1.f;
-  static const int opmP8Env = getenv("AF3_OPM_P8") ? atoi(getenv("AF3_OPM_P8")) : 1;
-  static const float opmP8Sc = getenv("AF3_OPM_P8_SC") ? (float)atof(getenv("AF3_OPM_P8_SC")) : 0.125f;
   if constexpr (std::is_same_v<T, half>) {
     fusedOut90 = !sharded(t) && opmOut90::canRun(t.p16, n, O, C);
-    if (fusedOut90 && opm8 && opmP8Env > 0 && !fl90::PV_HACC_OFF) {
-      const half* weight = Wh(pre + ".outputW");
-      static std::map<const half*, std::pair<uint8_t*, float>> opmW8Cache;
-      static const bool hook = (FORGET_HOOKS.push_back([] { opmW8Cache.clear(); }), true);
-      (void)hook;
-      auto itW = opmW8Cache.find(weight);
-      if (itW != opmW8Cache.end()) {
-        opmW8Ptr = itW->second.first; opmW8Sc = itW->second.second; opmP8 = (opmW8Ptr != nullptr);
-      } else {
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        CK(cudaStreamIsCapturing(STREAM, &cap));
-        if (cap == cudaStreamCaptureStatusNone) {
-          const half* km = ptc::kMajor(weight, O * O, C);
-          const size_t nw = (size_t)C * O * O;
-          const float mx = tri90::absMaxH(km, nw);
-          const float sc = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-          uint8_t* w8 = tri90_wpool8(nw);
-          opmOutW8K<<<blocks(nw), 256, 0, STREAM>>>(km, w8, sc, nw);
-          opmW8Cache[weight] = { w8, sc };
-          opmW8Ptr = w8; opmW8Sc = sc; opmP8 = true;
-        }
-      }
-    }
+    if (fusedOut90 && opm8 && opmP8Env > 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)
+      opmP8 = getOpmW8(Wh(pre + ".outputW"), opmW8Ptr, opmW8Sc);
   }
   const int rowsN = qhi - qlo;
   int Bi = 1;

@@ -20,6 +20,22 @@ void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
                  cudaStream_t stream, bool usePdl,
                  bool use3Wg = false, unsigned* pvOvf = nullptr);
 
+void tu_runIn8(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
+               const half* wl, const half* wr, const float* mask,
+               uint8_t* Lt8, uint8_t* Rt8, int S, int Sp, int n, int Cm, float scale8,
+               half* lnAtt, const float* lnS1, const float* lnO1,
+               cudaStream_t stream, bool usePdl, int nPad = 0);
+
+void tu_runFused8(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
+                  const float* bias, const float* norm, float* pair,
+                  int n, int Sp, float down, float up, bool after,
+                  cudaStream_t stream, bool usePdl);
+
+void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMajor,
+                    const float* bias, const float* norm, float* pair,
+                    int n, int Sp, float down, float up, bool after,
+                    cudaStream_t stream, bool usePdl, unsigned* pvOvf);
+
 inline bool canRun(bool pair16, int n, int S, int Cm, int O, int C, bool hasBias, bool sharded) {
   static const bool on = !(getenv("AF3_OPM16_FUSED") && !atoi(getenv("AF3_OPM16_FUSED")));
   return on && pair16 && !sharded && !hasBias && O == 32 && C == 128 &&
