@@ -88,10 +88,11 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | 52a072cb | ours, on WARP's 4x4 kernel | Hopper, 114 SMs and up, from 513 tokens (OpenDDE's refiner, two tokens a residue, from ~257 residues) | Mol-1's and OpenDDE's gated grid attention on the 4x4 kernel, 16-bit and 8-bit, and the column pass's rows in one chunk (where a fifth of the card holds them: Mol-1's 448-channel MSA blocks stop short of 1,400 tokens on 80 GB, KITE's count). H100, whole fold (16-bit / `--fp8` / `--fp8 --approx`): OpenDDE -6 / -4 / -8% at 600 tokens, -8 / -10 / -14% at 1,000, -8 / -13 / -19% at 1,400; Mol-1 -3 / -3 / -6%, -8 / -9 / -13%, -6 / -10 / -15%. Mean pLDDT within 0.05. Mol-1 at 1,200 tokens, `--approx`, four seeds: lDDT to `--f32` inside the domains 0.991 (before: 0.992). `LF_GATED_4X4=0`, `LF_GRID_WHOLE=0` |
 | 3dc00872 | WARP's finding | all | A fold from a job or sequence whose input directory was deleted before it was first read waited for ever, in af3, af2 and ef2; it now ends with a sentence. On PRs #93 and cpp #64 for main |
 | 8888fb5c | KITE's finding | all | A `--batch` whose job queue was deleted before its server first opened it waited for ever; it now ends with a sentence. On PRs #93 and cpp #64 for main |
+| 6271e734 | NEON X172's, KITE's and WARP's findings | all | A result file that could not be written (a full disk) ends the job with its name in every port: af2 and ef2 left a cut-off structure and exited 0. A server's unwritten `.done` read as a success. On PR #83 for main |
 
 Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
 
-## The Hopper merge (`faster-hopper`, 2026-12-22)
+## The Hopper merge (`faster-hopper`, 2026-12-22; that branch is retired, `faster` holds all of it)
 
 NEON's d98124f5. 16-bit is the default, `--fp8` asks for the 8-bit kernels, and GEMMs that accumulate in f16 ask for `--approx`.
 NEON's environment knobs are folded to the choice they had; its host-side output and confidence work is not in yet.
