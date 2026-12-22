@@ -335,7 +335,8 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   // TA = __nv_fp8_e4m3 writes 1-byte e4m3 operands with 16-byte uint4 stores and tr = !outgoing so C = 384/512 take
   // fp8GemmTN: 12.3 ms vs 21.9 ms/pass on OpenDDE and 12.7 ms vs 21.8 ms/pass on IntelliFold-2 on RTX PRO 6000)
   constexpr size_t smem = triInGemmSmem();
-  if (C < 384 || !fitsSmem(smem)) return false;
+  // (whole 128-column tiles of the gating linear: a width that is not a multiple of 128 - Mol-1's 448 - takes triIn256K)
+  if (C < 384 || C % 128 != 0 || !fitsSmem(smem)) return false;
   const half* Wg = triInGemmWeights(pre, C);
   size_t pp = (size_t)np * np, rowTiles = (pp + 127) / 128;
   constexpr int NT = C / 32 + C / 128;

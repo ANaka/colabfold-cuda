@@ -754,7 +754,9 @@ inline size_t wideTriOutSmemReal(int C) {
   };
   switch (C) {
     case 128: return at(std::integral_constant<int, 128>{});
+    case 320: return at(std::integral_constant<int, 320>{});
     case 384: return at(std::integral_constant<int, 384>{});
+    case 448: return at(std::integral_constant<int, 448>{});
     case 512: return at(std::integral_constant<int, 512>{});
     default: return at(std::integral_constant<int, 256>{});
   }
@@ -767,7 +769,9 @@ template <class F> void wideWidth256(int C, F f) {
 template <class F> void wideWidth(int C, F f) {
   switch (C) {
     case 128: f(std::integral_constant<int, 128>{}); break;
+    case 320: f(std::integral_constant<int, 320>{}); break;
     case 384: f(std::integral_constant<int, 384>{}); break;
+    case 448: f(std::integral_constant<int, 448>{}); break;
     case 512: f(std::integral_constant<int, 512>{}); break;
     default: f(std::integral_constant<int, 256>{});
   }
@@ -932,9 +936,15 @@ inline std::string operandWeight(const std::string& pre, int C, int side) {
 // into a bf16 product; the output kernel (centre norm, output projection, gate, residual) over the rectangle - where
 // the blocks ran an LN, a GEMM and a transposing gate pass a chunk, and the centre norm, two GEMMs, a second LN and a
 // gated add on the way out. a, b and the product bf16 as the whole form's
+// (Mol-1's pair is 320 channels in its pairformer and 448 in its MSA and pair-mixer blocks: --define=LF_TRI_MOL1=0 keeps
+// their triangles on the unfused path, the LN, a [C, 4C] GEMM, the gate, an f16 contraction into f32, the centre norm, two
+// GEMMs and a gated add)
+#ifndef LF_TRI_MOL1
+#define LF_TRI_MOL1 1
+#endif
+inline bool wideTriWidth(int C) { return C == 128 || C == 256 || C == 384 || C == 512 || (LF_TRI_MOL1 && (C == 320 || C == 448)); }
 inline bool blockedFused(int n, int C) {
-  return bf16Tensor() && n >= FUSED_WIDE_MIN_TOKENS &&
-         (C == 128 || C == 256 || C == 384 || C == 512) && fitsSmem(wideTriFitsSmem(C));
+  return bf16Tensor() && n >= FUSED_WIDE_MIN_TOKENS && wideTriWidth(C) && fitsSmem(wideTriFitsSmem(C));
 }
 // ...and FP8 where the card has FP8 tensor instructions (fp8Tensor): b and each block's a e4m3, both directions in the
 // outgoing GEMM's layout (TN) - the incoming one's operands read transposed (RectMap::T: b' whole, a' a block of
@@ -1218,7 +1228,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     bool narrowFused = C == 128 && !wide128 && triFusedFits<__nv_bfloat16>();
     // (384 and 512 channels - OpenDDE, IntelliFold-2 - too: their unfused triangle was the LN, a [C, 4C] GEMM, the gate,
     // the centre norm, two GEMMs and a gated add)
-    bool wide = HW == C && (C == 256 || C == 384 || C == 512 || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
+    bool wide = HW == C && ((C != 128 && wideTriWidth(C)) || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
     if (n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
       // contraction into f32, then the centre norm, the output projection, the gate and the residual

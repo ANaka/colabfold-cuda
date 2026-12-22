@@ -421,6 +421,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
 #pragma unroll
     for (int d = 0; d < 8; ++d) {
       int ks = ks0 + d, k = ks * 16 + 2 * tig;
+      // (a width that is not a multiple of 128 - Mol-1's 320 and 448 - ends inside a group of eight: past KS is past the
+      // fragments and past the channels; compile-time after the unroll, so the 128-multiples' code is unchanged)
+      if (ks >= KS) break;
       xa[ks][0] = pack2(nrm(ra, ma, ia, k), nrm(ra, ma, ia, k + 1));
       xa[ks][1] = pack2(nrm(rb, mb, ib, k), nrm(rb, mb, ib, k + 1));
       xa[ks][2] = pack2(nrm(ra, ma, ia, k + 8), nrm(ra, ma, ia, k + 9));
