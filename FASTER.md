@@ -76,6 +76,11 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | 9d434eed | ours (a fault of 12a5b17e) | Hopper, 256 tokens and up | The gated triangle output's layer norm had no epsilon: a comment put mid-line in 12a5b17e took `p.eps = 1e-5f` with it. ESMFold2 folded 5CAJ on an H100 to NaN in 19 of 40 runs, 17 structures; with it 30 of 30 the same at 200-522 tokens, and 5CAJ the atoms from before 12a5b17e. ESMFold2 results made on such a card with `faster` between the two commits should be redone. Protenix-2, Chai-1 and IntelliFold-2 use the kernel in 16-bit too, but showed no harm: one structure in 12 of 12 folds each at 400 and 600 tokens (3 recycles, 20 steps), pLDDT within 0.01 of the merge's. main never had it |
 | the `faster-hopper` merge | NEON d98124f5, with fixes from WARP's, KITE's, CARBON's and VBIO's reviews | Hopper | NEON's H100 kernels for the trunk, the denoiser, the confidence head and ESMFold2. See below |
 | 8ec5e3e9 | ours (a fault of R71b) | A100 and the other bf16 cards | ESMFold2's and ColabFold's triangle planes padded to 16 from 640 tokens only. A100: ESMFold2-Fast's trunk -8% at 200 tokens, -5% at 232; ColabFold's fold -3.4% and -6.7%; other lengths tried within about 2%. Last bits move at some lengths; at `--f32` level over 32 folds; ef2 and af2 gates ok |
+| 5304a15d | WARP opus-55-opt-h100 (21e9e65c, d871ad5c, c7f55ae2, 31857d90) | all | ESMFold2's five samples denoised as one batch (at most five at once, as many as the card holds; one sample takes the same path), and the confidence head's input built once a fold. A100, ESMFold2-Fast, five samples: sampler 970 -> 643 ms at 400 tokens, 2,479 -> 1,510 at 1,000; confidence 1,271 -> 709 at 1,000. H100 sampler 2.4-2.8x. Distance to `--f32` as before (6 seeds). A sample no longer has the bytes of its own one-sample fold (cuBLAS picks kernels by row count: 0.02-0.06 A, one case 0.27), so the gate compares those to a tolerance; served and batched folds stay byte-exact |
+| 753598c3 | ours, and NEON e155dcd5's fence | Hopper | ESMFold2's denoiser stays 16-bit under `--fp8`: WARP's 8-bit steps moved samples 2-3 A from `--f32` at 400 tokens for 0-60 ms. The flash rows' missing async-proxy fence: AF3's outputs byte-identical (28 of 28 cases, four models, Boltz-2's 8-bit apart: next row but one) |
+| a6e34b4a | NEON neon-opt-h100 | Hopper, `--fp8` (16-bit: 1-3%) | ESMFold2's trunk with the triangle's product in FP8 and its output fused with the next step. H100, ESMFold2-Fast's trunk 663 -> 466 ms at 400 tokens, 4,232 -> 2,808 at 1,000, 8,587 -> 5,607 at 1,400; pLDDT within 0.25 of 16-bit (6 seeds, six lengths), within 0.55 at 21 lengths from 80 to 1,290 (3 seeds). Left out: `triOutTransIn8`, which broke folds at lengths that need no padding (800 tokens: pLDDT 32) |
+| a866c232 | VBIO's finding on WARP's branch | Hopper, `--fp8`, Boltz-2 | Token attention's queries and keys stay f16 on Boltz-2: 8-bit ones cost 0.6-1.3 pLDDT at 400-1,400 tokens (8 seeds); now within 0.3 of 16-bit from 600 tokens, 0.1-0.5 under at 400, for about 1% of a fold. Six other models showed no difference and keep them |
+| 64c177e8 | ours | all | ESMFold2: a sample's files written on a thread while the next is scored, the best one's PAE file copied. Byte-identical. A100, five samples: confidence 741 -> 601 ms at 1,000 tokens |
 
 Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
 
@@ -90,14 +95,20 @@ before the fixes below.
 | model | 16-bit | 16-bit `--approx` | `--fp8` | `--fp8 --approx` |
 |---|---|---|---|---|
 | OpenBind-0 | 1.78 | 2.04 | 2.20 | 2.69 |
-| Boltz-2 | 1.66 | 1.85 | 2.19 | to be measured again (1.17 with every fold run twice) |
+| Boltz-2 | 1.68 | 1.86 | 2.18 | 2.54 |
 | RosettaFold3 | 1.69 | 1.86 | 1.98 | 2.17 |
 | Chai-1 | 1.87 | 1.89 | 3.08 | 3.12 |
-| OpenDDE | 1.31 | 1.39 | 1.77 | 1.80 |
-| Mol-1 | 1.41 | 1.49 | 1.61 (before its 8-bit route) | 1.61 (same) |
+| OpenDDE | 1.32 | 1.40 | 1.77 | 1.80 |
+| Mol-1 | 1.40 | 1.48 | 1.89 | 1.90 |
 | Protenix-2 | 1.28 | 1.30 | 1.86 | 1.89 |
+| ESMFold2-Fast, 5 samples | 1.51 (1.64 to 1,000 tokens) | - | 2.26 (2.38) | - |
+| ESMFold2, 5 samples | 1.47 (1.57) | - | 2.04 (2.12) | - |
+| ESMFold2-Fast, 1 sample | 1.22 (1.26) | - | 1.80 (1.78) | - |
 
-**The 8-bit modes have not been through FoldBench**: Boltz-2's pLDDT falls by up to 2.5 under `--fp8`.
+Boltz-2's 8-bit columns are at a866c232's change, Mol-1, OpenDDE and Boltz-2's 16-bit at 61c0d976. ESMFold2: 21 passes, 134 steps, wall time,
+measured before 64c177e8; its five-sample baseline is 28175e1d's one-sample fold plus four more of its samplers and confidence heads.
+
+**The 8-bit modes have not been through FoldBench.**
 
 Since NEON's commit:
 - Mol-1's 8-bit triangle input takes NEON's wide kernel (a guard of ours kept it out): 464 -> 271 ms at that step.
