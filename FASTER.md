@@ -70,6 +70,7 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | ebdeff52 | fable-a100 129c74ce + e67eb7e (A12) | sm_80/90/100 (4 blocks an SM) | flashGrid2R's P V accumulated in f16 (AT16, attention-internal) where an SM holds four 48-key blocks; 100 KB cards keep f32. A100 trunk Boltz-2 -1.7..-2.4%, Protenix-2 -2.1%; B200 Protenix-2 -5.5%, Mol-1 -6.5%; H100 8g86 -1.1%. Per chain vs --f32 within 0.3 A (4 targets); 8g86 seed spread PASS; gate 0 moved |
 | 6cca5e92 | fable-a100 62f3d2f1 + d15b1293 (A10, msapwal) | sm_8x (not Hopper), <= 512 tokens | MSA pair-weighted averaging on the normed rows, the whole step one kernel (SO, f32 accumulation). Deep-MSA trunks: A100 Boltz-2 -4..-5%, Chai-1 -6%; L40S -17..-19%; A10G -3..-7%. Per chain at --f32 level; 8t48 seed spread PASS; gate: the affinity entry re-recorded (seed-discrete) |
 | (the two commits after 6cca5e92) | ours (PR #83 on main) | all | AF2 FP8 MSA GEMM: null C at beta 0 (CUDA 13.4 refused C = Y with an e4m3 output); the sampler's output files closed through closeOut. Byte-identical |
+| (the commit after 8eaaac9e) | ours | all | ESMFold2: cuBLAS and cuBLASLt warmed on a thread while the weights upload (af3.cu's cublasWarm). A process's first f16-in cuBLASLt GEMM loaded its kernels mid-trunk: 53 ms on an H100. ESMFold2.1 5CAJ first job: H200 LM 419-741 -> 169-226 ms, trunk 130-142 -> 81-105 ms; A100 LM 382 -> 106 ms. Byte-identical; ef2 gate ok. `LF_EF2_CUBLAS_WARM=0`: none |
 
 Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
 
