@@ -1353,8 +1353,14 @@ void templateEmbedding(Trunk& t, float* out) {
       linear<T, float>(ln, dst + r0 * Ct, r, Cq, Ct, P + (fused ? "zProjection" : "templatePairEmbedding8"));
     }
   };
-  float* query = tight ? nullptr : scratch<float>("tmpl.query", pairs * Ct);
-  if (!tight) queryInto(query);
+  // (opus, warp 8832b630: one pass that counts - the query projected straight into its activation in the loop, never kept
+  // and copied; pairs x Ct f32 less and a copy a pass. Several: kept and copied into each. --define=LF_TMPL_QDIRECT=0: kept)
+#ifndef LF_TMPL_QDIRECT
+#define LF_TMPL_QDIRECT 1
+#endif
+  const bool queryDirect = LF_TMPL_QDIRECT && !tight && live == 1 && !sharded(t);
+  float* query = tight || queryDirect ? nullptr : scratch<float>("tmpl.query", pairs * Ct);
+  if (!tight && !queryDirect) queryInto(query);
   // (sharded: act and its z^T twin in shared buffers, for the stack's transposes)
   mg::Shared *actS = nullptr, *actTS = nullptr;
   if (sharded(t)) {
@@ -1374,7 +1380,7 @@ void templateEmbedding(Trunk& t, float* out) {
     std::string S = "template." + std::to_string(k) + ".";
     float repeat = (float)M.meta(S + "repeat");
     if (repeat == 0.f) continue;                // a slot weighed zero (boltz2's empty ones)
-    if (tight) queryInto(act);
+    if (tight || queryDirect) queryInto(act);
     else CK(cudaMemcpyAsync(act, query, pairs * Ct * 4, cudaMemcpyDeviceToDevice, STREAM));
     if (fused) {
       // the exporter's sparse rows scattered back into the dense [pairs, width] matrix, then the same projection
