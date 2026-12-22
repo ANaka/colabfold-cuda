@@ -3514,7 +3514,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool qkvEarly = false;
     const bool useTokV512 = std::is_same_v<T, half> && !qkvOnly && !shardedQ && !tok && !kqNorm && !qkv8 &&
                             MASK_ALL_ONES && (tc.stride % 8 == 0) && tk90::use(n, NS) && tk90::wantV512(n, heads, D, NS);
-    static const int tokPv8tEnv = 1;
+    // (off: token attention's e4m3 V^T, --fp8 --approx at five samples. Its kernels hold a row's peak at -2048, under which
+    //  Boltz-2's first step sums no weight at all, so every fold ran twice; at -8192 none does, and pLDDT is still 0.9-2.4 below
+    //  the f16 V's on Boltz-2 and 0.05-0.35 on OpenBind-0 (12 seeds, 400-1,400 tokens) for 0.5-2% of a fold)
+    static const int tokPv8tEnv = 0;
     static const int tokPv8tB0 = 1;
     static const int vt8K = 2;
     static const int tokQk8Env = 1;
