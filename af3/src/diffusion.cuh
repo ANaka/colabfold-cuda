@@ -3459,7 +3459,6 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                              && true;
       static const bool o8on = fp8TriHopper();
       static const int hybMode = 2;
-      static const int allE8Mode = 2;
       static const bool hybChai = true;
       static const int q8m = 0;
       const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
@@ -3476,7 +3475,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       const bool hybSz = (hybMode >= 2) || (hybMode == 1 && krows <= 1500);
       qkvHyb = !qkv8 && fp8TriHopper() && hybSz && !tok && !shardedQ && C == 768 && Wd == 768 && krows >= 192 && grows >= 192
                && (ldr % 4) == 0 && (ldn % 4) == 0 && (!qkvOnly || hybChai);
-      qkvAllE8 = qkvHyb && ((allE8Mode >= 2) || (allE8Mode == 1 && lfmath::allowApprox()));
+      // ...and Q and K e4m3 with them, but on Boltz-2 (the up-gated transition's model), which keeps them f16: its pLDDT fell by
+      // 0.6 - 1.3 at 400 - 1,400 tokens and comes back to within 0.3 of the 16-bit mode's from 600 (0.1 - 0.5 under at 400) for 1% of a fold
+      // (H100, 8 seeds a length; VBIO's and WARP's finding). RoseTTAFold3, Chai-1, OpenDDE, Protenix-2, IntelliFold-2: no difference
+      qkvAllE8 = qkvHyb && !anyUp;
       if (qkv8 || qkvHyb) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
       if (qkvHyb) { xSc = scratch<float>("dt.x8sc", prows + 16); zeroOnce(xSc, (prows + 16) * sizeof(float)); }
     }
