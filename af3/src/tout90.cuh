@@ -1549,11 +1549,14 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
         xMaxA = fmaxf(xMaxA, __shfl_xor_sync(~0u, xMaxA, 1)); xMaxA = fmaxf(xMaxA, __shfl_xor_sync(~0u, xMaxA, 2));
         xMinB = fminf(xMinB, __shfl_xor_sync(~0u, xMinB, 1)); xMinB = fminf(xMinB, __shfl_xor_sync(~0u, xMinB, 2));
         xMaxB = fmaxf(xMaxB, __shfl_xor_sync(~0u, xMaxB, 1)); xMaxB = fmaxf(xMaxB, __shfl_xor_sync(~0u, xMaxB, 2));
-        const float mxA = fmaxf(fmaxf(fabsf(fmaf(xMaxA, rA, mArA)), fabsf(fmaf(xMinA, rA, mArA))), 1e-6f);
-        const float mxB = fmaxf(fmaxf(fabsf(fmaf(xMaxB, rB, mBrB)), fabsf(fmaf(xMinB, rB, mBrB))), 1e-6f);
+        // (Alex Naka / ChatGPT / Gemini: guard equal-extrema constant BF16 rows so 0.25 -> +127 without +128 -> -128 wrap)
+        const bool eqA = (xMinA == xMaxA), eqB = (xMinB == xMaxB);
+        const float mxA = eqA ? 0.25f : fmaxf(fmaxf(fabsf(fmaf(xMaxA, rA, mArA)), fabsf(fmaf(xMinA, rA, mArA))), 1e-6f);
+        const float mxB = eqB ? 0.25f : fmaxf(fmaxf(fabsf(fmaf(xMaxB, rB, mBrB)), fabsf(fmaf(xMinB, rB, mBrB))), 1e-6f);
         const float scA = 127.f / mxA, scB = 127.f / mxB;
         const float invA = mxA * (1.f / 127.f), invB = mxB * (1.f / 127.f);
-        const float rAs = rA * scA, mAs = mArA * scA, rBs = rB * scB, mBs = mBrB * scB;
+        const float rAs = eqA ? 0.f : (rA * scA), mAs = eqA ? 127.f : (mArA * scA);
+        const float rBs = eqB ? 0.f : (rB * scB), mBs = eqB ? 127.f : (mBrB * scB);
         uint32_t ax8[4][4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -3248,7 +3251,9 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   if (FUSE_GIN.k8 && !FUSE_GIN.q8) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
   static const int pv8_e = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 5;
-  const bool useEdge = (PROD_P8.mode == 0) && ((L % 64) >= 1 && (L % 64) <= 16) && !(pv8_e >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && fl90::flS8_400(L));
+  const bool whole721 = (FUSE_GIN.k8 && FUSE_GIN.q8 && pv8_e >= 3 && fl90::edgeV8T(L) && fl90::pvHaccPlan(L, 4, 32, true, true).mode == 3) ||
+                        (!FUSE_GIN.k8 && !FUSE_GIN.q8 && fl90::edgeB32(L) && fl90::pvHaccPlan(L, 4, 32, false, false).mode == 3);   // (#721, as in runGateGin)
+  const bool useEdge = (PROD_P8.mode == 0) && ((L % 64) >= 1 && (L % 64) <= 16) && !(pv8_e >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && fl90::flS8_400(L)) && !whole721;
   ParamsTG p{};
   p.dAmax = PROD_P8.dAmax;
   p.dEpsScaled = PROD_P8.dEpsScaled;
@@ -3337,11 +3342,14 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       const bool k8t = kv8p || fl90::k8tOn(L);
       // (#342: only the e4m3 Q is left in the qkvg rows under KV8P + V^T-only - write it dense, 128 B a pair)
       const bool cq = fl90::compactQEnv() > 0 && kv8p && fl90::v8onlyEnv() && !fl90::PV_HACC_HOLD && fl90::v8onlySafe(p.vs) && L >= 256;
+      const int L4 = kv8p ? fl90::kv8pRows(L) : L;      // (#722: the packed boxes are counted over whole groups of four rows)
+      if (kv8p && cq && fl90::compactQEnv() >= 2) fl90::kv8pRoom(L, T);
       uint8_t* buf = (cq && fl90::compactQEnv() >= 2) ? reinterpret_cast<uint8_t*>(FUSE_GIN.out) + (size_t)128 * L * L
-                   : fl90::v8tScratch(0, (size_t)(1 + (int)k8t) * L * T * 8192u);   // (V^T, plus K8T when AF3_K8T=1 or AF3_KV8P=1)
+                   : fl90::v8tScratch(0, (size_t)(1 + (int)k8t) * L4 * T * 8192u);   // (V^T, plus K8T when AF3_K8T=1 or AF3_KV8P=1)
       if (buf) {
         if (kv8p) {
-          const uint64_t RT = (uint64_t)(L >> 2) * (uint64_t)T;
+          const uint64_t RT = (uint64_t)(L4 >> 2) * (uint64_t)T;
+          fl90::kv8pPadFill(buf, L, T);
           p.mk8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf, { 128, 32 * RT, 4 }, { 512, 16384 * RT },
                               { 128, 4, 4 }, CU_TENSOR_MAP_SWIZZLE_NONE);
           p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf, { 512, 8 * RT, 4 }, { 2048, 16384 * RT },

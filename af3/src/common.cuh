@@ -324,9 +324,52 @@ inline bool k8tOn(int n) {   // (ChatGPT: whole groups of four rows and the stoc
   return k8tEnv() && (n & 3) == 0 && noPer;
 }
 inline bool kv8pEnv() { static const bool v = !(getenv("AF3_KV8P") && !atoi(getenv("AF3_KV8P"))); return v; }   // (#332 packed 16 KiB single-box K8+V8T, default on)
+// (fable #722, off-grid generality, not a score item) The packed box of a row group holds FOUR rows' K and V^T, so the form was
+// for whole groups only, n % 4 == 0 - and three lengths in four lost with it everything built on it in the 8-bit level-2 trunk:
+// the packed K / V^T read of both attentions, the dense Q, the frozen 8-bit product and the half-accumulator, 3-warpgroup,
+// int8-weights form of the outgoing side's projection (tout90 canProdP8Gin, tgLaunchNE's SP forms). One token past a multiple
+// of 4 cost +5.0 / +10.8 / +6.3 / +5.7% of the trunk at 621 / 801 / 1,001 / 1,333 tokens (GH200, 8a2 R10, against the length
+// below). Now a partial last group has its box too: the boxes are counted over kv8pRows(n) = n rounded up to 4 in both
+// producers' maps and scratch (tout90 tgLaunch, goutggin90) and in the attention's map (flash90 armV8T). No kernel and no tile
+// count changes. The producers write the real rows' quarters of that box as before; the missing rows' quarters are never
+// written, and the attention kernels read them with the box and drop what they compute from them: they have always walked
+// (rows + 3) / 4 groups, each row has its own accumulators and overflow bits, and writeOut stores a row and raises the redo
+// flag only under live = row < p.rows (the same code path a partial last group takes in the unpacked layout). Checked with
+// AF3_KV8P_PAD_FILL below: 0x7f (e4m3 NaN) and 0x7e (the largest finite) in those quarters give the same output bytes and no
+// redo. With the half-accumulator forms off (AF3_TG_HACC=0) the output is byte-identical to AF3_KV8P_PAD=0, so the layout
+// itself changes nothing; the remaining difference is the forms every multiple of 4 already runs. The template stack keeps
+// its own (n & 3) test (trunk.cuh tmpl64::ok8: its kernels write whole groups), which leaves about +1% of the trunk at these
+// lengths. Level 2 only, and up to 1,408 tokens (AF3_KV8P_PAD_MAX: the lengths above have no confidence check of their own
+// yet). AF3_KV8P_PAD=0: whole groups only, as before.
+// Room, AF3_COMPACT_Q >= 2 (the boxes follow the dense Q inside the qkvg rows): 128 n^2 + 16,384 * kv8pRows(n) * T bytes, at
+// most 128 n^2 + 256 (n + 3)(n + 63), inside the rows' 512 (n^2 + 128) elements for every n >= 136 (the dense Q needs
+// n >= 256); kv8pRoom stops loudly otherwise.
+inline bool kv8pPadEnv() { static const bool v = !(getenv("AF3_KV8P_PAD") && !atoi(getenv("AF3_KV8P_PAD"))); return v; }
+inline int kv8pPadMax() { static const int v = getenv("AF3_KV8P_PAD_MAX") ? atoi(getenv("AF3_KV8P_PAD_MAX")) : 1408; return v; }
+inline int kv8pRows(int n) { return (n + 3) & ~3; }
 inline bool kv8pOn(int n) {
   static const bool noPer = !getenv("AF3_FL_PER");
-  return kv8pEnv() && (n & 3) == 0 && noPer;
+  return kv8pEnv() && noPer && ((n & 3) == 0 || (kv8pPadEnv() && n <= kv8pPadMax() && lfmath::allowApprox2()));
+}
+inline void kv8pRoom(int n, int T) {
+  if ((size_t)128 * n * n + (size_t)16384 * kv8pRows(n) * T > (size_t)512 * ((size_t)n * n + 128)) {
+    fprintf(stderr, "kv8p: the packed K / V^T boxes of %d tokens do not fit behind the dense Q\n", n); lfExit(1);
+  }
+}
+// (#722 diagnostic, AF3_KV8P_PAD_FILL=<byte>: 0x7f e4m3 NaN, 0x7e the largest finite e4m3. Before a producer runs, every byte
+// of the last row group's boxes of all four heads ([head][row group][key tile][16 KiB]): the real rows' quarters are then
+// written over, the missing rows' keep it. Unset: nothing is launched)
+__global__ void kv8pFillK(uint32_t* __restrict__ p, size_t words, uint32_t w) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < words) p[i] = w;
+}
+inline void kv8pPadFill(uint8_t* buf, int n, int T) {
+  static const int fill = getenv("AF3_KV8P_PAD_FILL") ? (int)strtol(getenv("AF3_KV8P_PAD_FILL"), nullptr, 0) : -1;
+  if (fill < 0 || (n & 3) == 0) return;
+  const size_t RT = (size_t)(kv8pRows(n) >> 2) * (size_t)T, words = (size_t)4096 * (size_t)T;
+  for (int h = 0; h < 4; ++h)
+    kv8pFillK<<<(unsigned)((words + 255) / 256), 256, 0, STREAM>>>(
+        reinterpret_cast<uint32_t*>(buf + (size_t)16384 * ((size_t)h * RT + RT - (size_t)T)), words, 0x01010101u * (uint32_t)(fill & 255));
 }
 inline bool biasTEnv() { static const bool v = !(getenv("AF3_BIAST") && !atoi(getenv("AF3_BIAST"))); return v; }   // (#333, default on)
 inline bool v8onlyEnv() { static const bool v = !(getenv("AF3_V8ONLY") && !atoi(getenv("AF3_V8ONLY"))); return v; }   // (default on: SXM 600 -31ms, 1000 -84ms, 1400 -194ms)
@@ -369,6 +412,21 @@ inline bool v8tWindow(int n, int pv8) {
                                (flS8_4x4_600() && n >= 577 && n <= 640));
   const bool w2 = pv8 >= 5 && ((n >= 577 && n <= 640) || (n >= 833 && n <= 896));
   return w4 || w2;
+}
+// (#721) A tail of 1..16 columns gives the pair projections their edge tiles, and those write no V^T tiles: the attention behind
+// them then runs the 8-bit 4x4 form on the plain planes. 385..448 already keeps whole tiles for that reason (flS8_400). The
+// same for every other length of the V^T window with whole groups of four rows; level 2 only. Not above 1,408 tokens: the V shift
+// ends there and the attention's 8-bit V then costs confidence (GH200, crops of a 2,048-token job, on - off by seed: 2,000 tokens
+// pLDDT -0.44 +- 0.16, 11 of 12 seeds down; 1,808 -0.29 +- 0.18; another rounding of the same path +0.04 / +0.05).
+// AF3_EDGE_V8T=0: edge tiles
+inline bool edgeV8T(int n) {
+  static const bool on = !(getenv("AF3_EDGE_V8T") && !atoi(getenv("AF3_EDGE_V8T")));
+  return on && n > 448 && n <= 1408 && (n & 63) >= 1 && (n & 63) <= 16 && lfmath::allowApprox2() && !PV_HACC_OFF && !PV_HACC_HOLD && kv8pOn(n) && v8tWindow(n, 4);
+}
+// (#721, the 16-bit half: the Blk32K tiles - level 2: from 1,300 tokens - are not written by edge tiles either. AF3_EDGE_B32=0)
+inline bool edgeB32(int n) {
+  static const bool on = !(getenv("AF3_EDGE_B32") && !atoi(getenv("AF3_EDGE_B32")));
+  return on && (n & 63) >= 1 && (n & 63) <= 16 && lfmath::allowApprox2() && !PV_HACC_OFF && !PV_HACC_HOLD && blk32kOn(n);
 }
 inline uint8_t* v8tScratch(int slot, size_t need) {   // (slot 0: the row attention's V^T, 1: the column's)
   static LF_TLS uint8_t* buf[2] = { nullptr, nullptr };

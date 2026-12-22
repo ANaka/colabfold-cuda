@@ -94,6 +94,37 @@ inline float* fp8OpmAmax() {
   if (!a) { CK(cudaMalloc(&a, sizeof(float))); CK(cudaMemset(a, 0, sizeof(float))); }
   return a;
 }
+// (fable + claude #717 / #717b, off-grid generality, not a score item: tile 201 (176x128, 64x5 stages at 16 bits, 128x5 at 8 -
+// the tile 1,200 and 1,408 already run) for a contraction at a width NOBODY MEASURED, where the heuristic offers it. One helper
+// for the three contraction plan sites (bf16ContractLt, fp8GemmTN, triContractTN8Scaled); each site decides the range and
+// that no measured tile and no AF3_*_TILE dial applies, and keeps its own request and its own first pick when this returns
+// false. A request of its own: 16 candidates, zero workspace, split-K 1. Tile ids belong to a cuBLASLt build, so only on the
+// two versions the id was mapped on - 12.8.4 (fable, GH200) and 13.1.1 (claude; the H100 SXM box reports the same number);
+// offEnv 0: never, 2: on whatever the library. AF3_TC16_LT_SAY=1 prints each decision once a plan)
+inline bool ltOffGridTile201(cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
+                             cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld, int offEnv, const char* site, int m,
+                             cublasLtMatmulAlgo_t* algo) {
+  static const size_t ltVer = cublasLtGetVersion();
+  static const bool say = getenv("AF3_TC16_LT_SAY") && atoi(getenv("AF3_TC16_LT_SAY"));
+  if (!(offEnv >= 2 || (offEnv == 1 && (ltVer == 120804 || ltVer == 130101)))) return false;
+  cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+  size_t ws = 0;
+  CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+  cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+  if (cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, ld, pref, 16, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+  CB(cublasLtMatmulPreferenceDestroy(pref));
+  bool took = false;
+  for (int i = 0; i < got && !took; ++i) {
+    if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+    uint32_t tile = 0, splitk = 0; size_t sz = 0;
+    if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) != CUBLAS_STATUS_SUCCESS ||
+        tile != 201u) continue;
+    if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
+        splitk <= 1) { *algo = res[i].algo; took = true; }
+  }
+  if (say) fprintf(stderr, "lt off-grid %s m %d: tile 201 %s (cuBLASLt %zu)\n", site, m, took ? "taken" : "not offered, the site's own pick", ltVer);
+  return took;
+}
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f, int opKind = 0) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
@@ -101,6 +132,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, int, int>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
   static const int tile8Env = getenv("AF3_TC8_LT_TILE") ? atoi(getenv("AF3_TC8_LT_TILE")) : -1;
+  static const int off8Env = getenv("AF3_TC8_LT_OFFGRID") ? atoi(getenv("AF3_TC8_LT_OFFGRID")) : 1;      // (#717b, see ltOffGridTile201)
   static const bool tc8FaEnv = !(getenv("AF3_TC8_FA") && !atoi(getenv("AF3_TC8_FA")));
   static const bool opm8FaEnv = !(getenv("AF3_OPM8_FA") && !atoi(getenv("AF3_OPM8_FA")));
   static const bool tc8T1408Env = !(getenv("AF3_TC8_T1408") && !atoi(getenv("AF3_TC8_T1408")));
@@ -166,6 +198,17 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     pl.ld = fp8Out ? layout(ct, m, n, ldc, sC) : pl.lc;
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+    // (#717b: the 8-bit contraction between the measured widths, which took a coop tile there. Fold timer, 8a2 trunk, R10, 201 against
+    // the first candidate: 12.8.4 GH200 (fable) 1,376 -1.03%, 1,392 -0.75%; 13.1.1 GH200 (claude) 1,216 -1.04%, 1,360 -0.45%, 1,376 -0.56%,
+    // 1,392 -0.69%, and 1,040 -0.47%, 1,056 -0.52%, 1,184 -0.45%, 1,168 / 1,232 level; bytes equal on both. 1,344 LOSES on both (+0.40% /
+    // +0.70%) though the profile has the kernel faster, and is left out; so is 1,152, where 12.8.4 offers 201 at one of the two sites
+    // only and 13.1.1 at neither. 1024 < m < 1408 with no tile named above (1200 names its own); everything else runs the loop below
+    // as before.
+    // Only the form that was timed: the triangle contraction with FAST_ACCUM and a bf16 output (8a2) - fast and ct are in the plan's
+    // key, and 128 planes with fast = 1 is that contraction alone, so no other caller can meet this plan (chatgpt's review))
+    if (contr8 && fast && ct == CUDA_R_16BF && wantTile == 0 && tile8Env < 0 && m > 1024 && m < 1408 && m != 1344 && m != 1152 && off8Env > 0 &&
+        ltOffGridTile201(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, off8Env, "fp8GemmTN", m, &pl.algo)) { pl.ws = 0; got = 1; }
+    else
     for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {      // (no workspace where one suffices: a CUDA graph captures it as it is)
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
       if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
@@ -303,20 +346,8 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
     static const int offEnv = getenv("AF3_TC16_LT_OFFGRID") ? atoi(getenv("AF3_TC16_LT_OFFGRID")) : 1;
     static const bool sayEnv = getenv("AF3_TC16_LT_SAY") && atoi(getenv("AF3_TC16_LT_SAY"));
     static const size_t ltVer = cublasLtGetVersion();
-    const bool offList = wantTile == 0 && tileEnv < 0 && np > 1008 && np < 1408 && np != 1200 &&
-                         (offEnv >= 2 || (offEnv == 1 && (ltVer == 120804 || ltVer == 130101)));
-    if (offList) {
-      cublasLtMatmulHeuristicResult_t res16[16]; int got16 = 0;
-      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, 16, res16, &got16) != CUBLAS_STATUS_SUCCESS) got16 = 0;
-      for (int i = 0; i < got16 && !pl.ok; ++i) {
-        if (res16[i].state != CUBLAS_STATUS_SUCCESS || res16[i].workspaceSize != 0) continue;
-        uint32_t tile = 0, splitk = 0; size_t sz = 0;
-        if (cublasLtMatmulAlgoConfigGetAttribute(&res16[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) != CUBLAS_STATUS_SUCCESS ||
-            tile != 201u) continue;
-        if (cublasLtMatmulAlgoConfigGetAttribute(&res16[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
-            splitk <= 1) { pl.algo = res16[i].algo; pl.ok = true; }
-      }
-    }
+    const bool offList = wantTile == 0 && tileEnv < 0 && np > 1008 && np < 1408 && np != 1200 && offEnv > 0;
+    if (offList) pl.ok = ltOffGridTile201(lt, pl.op, pl.l, pl.l, pl.l, pl.l, offEnv, "bf16ContractLt", np, &pl.algo);
     const bool offTook = pl.ok;
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     // (no heuristic for the shape - NOT_SUPPORTED - is a plan that falls back, not an error; a split-K pick is passed over)
@@ -339,7 +370,7 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
       uint32_t tile = 0; size_t sz = 0;
       if (pl.ok) cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
       fprintf(stderr, "tc16 cuBLASLt %zu: np %d ld %d -> %s tile %u%s\n", ltVer, np, ld, pl.ok ? "plan" : "no plan", tile,
-              offTook ? " (off-grid 201)" : offList ? " (off-grid: 201 not offered, old request)" : wantTile ? " (measured tile asked)" : "");
+              offTook ? " (off-grid 201)" : offList ? " (off-grid: 201 not taken, old request)" : wantTile ? " (measured tile asked)" : "");
     }
     it = plans.emplace(std::make_tuple(np, ld, cs, C), pl).first;
   }
@@ -489,6 +520,7 @@ inline bool triContractTN8Scaled(int np, size_t cs, int C, float alpha, const vo
     auto ait = algos.find(aKey);
     if (ait == algos.end()) {
       static const int tileEnv = getenv("AF3_TC8_P8_TILE") ? atoi(getenv("AF3_TC8_P8_TILE")) : -1;
+      static const int off8Env = getenv("AF3_TC8_LT_OFFGRID") ? atoi(getenv("AF3_TC8_LT_OFFGRID")) : 1;      // (#717b, see ltOffGridTile201)
       const int wantTile = tileEnv >= 0 ? tileEnv
                          : (mm == 416) ? 268 : (mm == 608) ? 30 : (mm == 800) ? 30
                          : (mm == 1024) ? 201
@@ -515,7 +547,10 @@ inline bool triContractTN8Scaled(int np, size_t cs, int C, float alpha, const vo
         }
       }
       AlgoEntry ae{};
-      if (pick >= 0) { ae.algo = res[pick].algo; ae.valid = true; }
+      // (#717b: as in fp8GemmTN - a width between 1,024 and 1,408 with no tile of its own, 1,152 and 1,344 apart, takes tile 201 where it is offered)
+      if (wantTile == 0 && tileEnv < 0 && mm > 1024 && mm < 1408 && mm != 1344 && mm != 1152 && off8Env > 0 &&
+          ltOffGridTile201(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, off8Env, withAmax ? "triContractTN8Scaled amax" : "triContractTN8Scaled", mm, &ae.algo)) ae.valid = true;
+      else if (pick >= 0) { ae.algo = res[pick].algo; ae.valid = true; }
       ait = algos.emplace(aKey, ae).first;
     }
     pl.algo = ait->second.algo;

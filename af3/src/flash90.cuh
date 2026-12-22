@@ -407,6 +407,8 @@ struct Params {
   unsigned* pvOvf = nullptr; // (#356: canonical device address of LF_FL_PVOVF; fits in trailing 28B padding)
   float pv8Th = 4.5f;        // (claude: the PV8 steps' refresh offset, c + pv8Th + 1; 2.5 in the confidence head's last block, CONF_LAST_BLOCK)
   bool out8 = false;         // (#438B: write gathered directly as e4m3 [rows][n][128], 16B private LDSM order)
+  uint8_t mProd = 0;         // (#723: streamRows16_4x4K, tail 33..48: bias / KV / Q from three producer warps, see flMultiProd48; in the tail
+                             //  padding: every older field keeps its offset)
 };
 static_assert(sizeof(CUtensorMap) == 128 &&
               ((alignof(CUtensorMap) == 64 && sizeof(Params) == 1088) ||
@@ -4935,7 +4937,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   // (Fable dual-warp TMA law + ChatGPT single-mbarrier count=2): separate cold bias / hot KV / Q onto 3 producer warps
   // for EXP_FMA==24 at n>=1152 (16a 1200/1400); EXP_FMA!=24 (plain 16b) stays single-warp byte-identical.
   constexpr bool MULTI_PROD = (EF == 24 && (LAST == 48 || LAST == 64));
-  const bool multiProd = MULTI_PROD && (LAST == 64 || n >= 1152);
+  const bool multiProd = MULTI_PROD && (LAST == 64 || p.mProd);
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, multiProd ? 2 : 1); barInit(empty + s, 16); }
     barInit(qFull, 1); barInit(qEmpty, 16);
@@ -6105,10 +6107,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #endif
 }
 
+// (#723) From how many tokens on the 16-bit 4x4 kernel with a tail of 33..48 keys splits its producer over three warps
+inline bool flMultiProd48(int n) {
+  static const int lo = getenv("AF3_FL_MP48_MIN") ? atoi(getenv("AF3_FL_MP48_MIN")) : 961;
+  return n >= lo;
+}
 template <int LAST>
 inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, bool hPair = false) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
   Params ps = p;
+  ps.mProd = flMultiProd48(ps.n) ? 1 : 0;   // (#723)
   ps.bHint = (uint8_t)(biasHintMode() & 1);   // (fable #673)
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
   constexpr size_t SMEM = 198656 + 6 * 8;
@@ -9634,7 +9642,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 if (v8tBuf && v8tL == n && rows == (size_t)n && pv8Level() >= lvl && pvHaccMode8 == 3 && p.use195 && p.outSc == 1.f) {
                   if (kv8pOn(n)) {
                     if ((at & 3) != 0) return;
-                    const uint64_t RT = (uint64_t)(v8tL >> 2) * (uint64_t)v8tT;
+                    const uint64_t RT = (uint64_t)(kv8pRows(v8tL) >> 2) * (uint64_t)v8tT;      // (#722: a partial last group has its box)
                     p.k8t = true; p.kv8p = true; p.kv8pAtRg = (int)(at >> 2);
                     p.mk8t = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, v8tBuf, { 128, 128 * RT, 4 },
                                      { 128, 16384 * RT }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, kvL2);

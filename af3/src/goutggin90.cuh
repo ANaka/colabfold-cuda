@@ -881,11 +881,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       xMaxA = fmaxf(xMaxA, __shfl_xor_sync(~0u, xMaxA, 1)); xMaxA = fmaxf(xMaxA, __shfl_xor_sync(~0u, xMaxA, 2));
       xMinB = fminf(xMinB, __shfl_xor_sync(~0u, xMinB, 1)); xMinB = fminf(xMinB, __shfl_xor_sync(~0u, xMinB, 2));
       xMaxB = fmaxf(xMaxB, __shfl_xor_sync(~0u, xMaxB, 1)); xMaxB = fmaxf(xMaxB, __shfl_xor_sync(~0u, xMaxB, 2));
-      const float mxA = fmaxf(fmaxf(fabsf(fmaf(xMaxA, i0, mi0)), fabsf(fmaf(xMinA, i0, mi0))), 1e-6f);
-      const float mxB = fmaxf(fmaxf(fabsf(fmaf(xMaxB, i1, mi1)), fabsf(fmaf(xMinB, i1, mi1))), 1e-6f);
+      // (Alex Naka / ChatGPT / Gemini: guard equal-extrema constant BF16 rows so 0.25 -> +127 without +128 -> -128 wrap)
+      const bool eqA = (xMinA == xMaxA), eqB = (xMinB == xMaxB);
+      const float mxA = eqA ? 0.25f : fmaxf(fmaxf(fabsf(fmaf(xMaxA, i0, mi0)), fabsf(fmaf(xMinA, i0, mi0))), 1e-6f);
+      const float mxB = eqB ? 0.25f : fmaxf(fmaxf(fabsf(fmaf(xMaxB, i1, mi1)), fabsf(fmaf(xMinB, i1, mi1))), 1e-6f);
       const float scA = 127.f / mxA, scB = 127.f / mxB;
       const float invA = mxA * (1.f / 127.f), invB = mxB * (1.f / 127.f);
-      const float rAs = i0 * scA, mAs = mi0 * scA, rBs = i1 * scB, mBs = mi1 * scB;
+      const float rAs = eqA ? 0.f : (i0 * scA), mAs = eqA ? 127.f : (mi0 * scA);
+      const float rBs = eqB ? 0.f : (i1 * scB), mBs = eqB ? 127.f : (mi1 * scB);
       uint32_t ax8[4][4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -2000,7 +2003,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const int wavesPlain = (n * ((n + 63) / 64) + LayGG::RW * sms - 1) / (LayGG::RW * sms);
   const int wavesEdge  = (n * (n / 64) + (n + 3) / 4 + LayGG::RW * sms - 1) / (LayGG::RW * sms);
   static const int pv8_e = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 5;
-  const bool useEdge = (tail >= 1 && tail <= 16 && n >= 64 && wavesEdge < wavesPlain) && !(pv8_e >= 4 && k8 && q8 && fl90::flS8_400(n));
+  // (#721: whole tiles only where the attention behind takes the tiles they allow: the transposed-tile items on, a mode-3 plan)
+  static const bool ttOff_e = getenv("AF3_GG_TT") && atoi(getenv("AF3_GG_TT")) == 0;
+  const bool whole721 = !ttOff_e && ((k8 && q8 && pv8_e >= 4 && fl90::edgeV8T(n) && fl90::pvHaccPlan(n, 4, 32, true, true).mode == 3) ||
+                                     (!k8 && !q8 && fl90::edgeB32(n) && fl90::pvHaccPlan(n, 4, 32, false, false).mode == 3));
+  const bool useEdge = (tail >= 1 && tail <= 16 && n >= 64 && wavesEdge < wavesPlain) && !(pv8_e >= 4 && k8 && q8 && fl90::flS8_400(n)) && !whole721;
   static const bool ggSm = !(getenv("AF3_GG_SMEM") && !atoi(getenv("AF3_GG_SMEM")));
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
   static const bool ggFoldEnv = !(getenv("AF3_GG_FOLD") && !atoi(getenv("AF3_GG_FOLD")));
@@ -2434,11 +2441,14 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
         const bool k8t = kv8p || fl90::k8tOn(n);
         // (#342: only the e4m3 Q is left in the qkvg rows under KV8P + V^T-only - write it dense, 128 B a pair)
         const bool cq = fl90::compactQEnv() > 0 && kv8p && fl90::v8onlyEnv() && fl90::v8onlySafe(p.vs) && n >= 256;
+        const int n4 = kv8p ? fl90::kv8pRows(n) : n;      // (#722: the packed boxes are counted over whole groups of four rows)
+        if (kv8p && cq && fl90::compactQEnv() >= 2) fl90::kv8pRoom(n, T);
         uint8_t* buf = (cq && fl90::compactQEnv() >= 2) ? reinterpret_cast<uint8_t*>(FUSE_GIN.out) + (size_t)128 * n * n
-                     : fl90::v8tScratch(0, (size_t)(1 + (int)k8t) * n * T * 8192u);   // (V^T, plus K8T when AF3_K8T=1 or AF3_KV8P=1)
+                     : fl90::v8tScratch(0, (size_t)(1 + (int)k8t) * n4 * T * 8192u);   // (V^T, plus K8T when AF3_K8T=1 or AF3_KV8P=1)
         if (buf) {
           if (kv8p) {
-            const uint64_t RT = (uint64_t)(n >> 2) * (uint64_t)T;
+            const uint64_t RT = (uint64_t)(n4 >> 2) * (uint64_t)T;
+            fl90::kv8pPadFill(buf, n, T);
             p.mk8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf, { 128, 32 * RT, 4 }, { 512, 16384 * RT },
                                 { 128, 4, 4 }, CU_TENSOR_MAP_SWIZZLE_NONE);
             p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf, { 512, 8 * RT, 4 }, { 2048, 16384 * RT },

@@ -266,8 +266,15 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         gb[et] = QKV ? 0u : *reinterpret_cast<const uint32_t*>(Qs + BQ * D + (ql + 8) * D + e);
       }
     };
-    if constexpr (!SINGLE) loadGate();
-    if (!SINGLE && lane == 0) barArrive(qEmpty + (k & 1));
+    if constexpr (!SINGLE) {
+      loadGate();
+      // (#724, CARBON's static finding, ChatGPT 12-22 17:51: the slot goes back to the TMA producer, which refills it two items
+      // later - every lane's Q and gate loads are done, in the async proxy's view too, before the elected lane arrives; the
+      // pattern of the one-item kernels below. SINGLE does not cycle the slot)
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      __syncwarp();
+      if (lane == 0) barArrive(qEmpty + (k & 1));
+    }
     float o0[16], o1[8];
 #pragma unroll
     for (int i = 0; i < 16; ++i) o0[i] = 0.f;
@@ -8069,6 +8076,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
     runQKVT(qd64_0 + qStep, qd32_0 + qStep, kd64_0, kd32_0, kSD, S, keysTag);
     wgWait0(); fenceR(S);
     if constexpr (E8) {
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (#724: the bias tile was read by plain loads; the release is to a TMA refill)
       __syncwarp();
       if (lane == 0) barArrive(bEmpty + bs);
     }
@@ -8342,6 +8350,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     else if constexpr (keys == 48) { mmaS48_SS(S, qd0, dk0);   mmaS48_SS(S, qd1, dk0 + 2ull);   mmaS48_SS(S, qd2, dk0 + 4ull); }
     else                           { mmaS_SS(S, qd0, dk0);     mmaS_SS(S, qd1, dk0 + 2ull);     mmaS_SS(S, qd2, dk0 + 4ull); }
     wgCommit(); wgWait0(); fenceR(S);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (#724, as above: plain bias loads, then the release to a TMA refill)
     __syncwarp();
     if (lane == 0) barArrive(bEmpty + bs);
     if (ksRel >= 0 && lane == 0) barArrive(kvEmpty + ksRel);
