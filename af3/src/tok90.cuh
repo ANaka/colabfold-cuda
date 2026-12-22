@@ -9616,7 +9616,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     else                 go62(std::integral_constant<int, 64>{});
     return;
   }
-  if (tok5s3q16Env > 0 && rows == 5 && heads == 16 && QT == 22 && last > 48 && sms >= 128 && usePvHacc && tokApMode == 2 && p.e8 == 0.f) {
+  if (tok5s3q16Env > 0 && rows == 5 && heads == 16 && QT >= 20 && QT <= 22 && last > 48 && sms >= 128 && usePvHacc && tokApMode == 2 && p.e8 == 0.f) {
     const int nPair = (3 - (QT % 3)) % 3, perH = (QT - 2 * nPair) / 3 + nPair;
     p.items = heads * perH;
     p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));

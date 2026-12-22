@@ -1431,7 +1431,7 @@ gatedAddAdaLnBundledK(float* __restrict__ act, const half* y, const half* gate, 
 // Uses 3 virtual warps (j=0..2 over v[2j], v[2j+1]) + level-by-level XOR 16,8,4,2 to match
 // gatedAddAdaLnBundledK bit-for-bit, with all 6 scale/shift loads hoisted (either before PDL_WAIT
 // when PRE_ALL=true, or batched before reduction when PRE_ALL=false) to prevent late-load serialization.
-template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT_BF16 = false, bool V8 = false, bool MB5 = false, bool E8X = false, bool FAST_A2 = false, bool ACT_F16 = false>
+template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT_BF16 = false, bool V8 = false, bool MB5 = false, bool E8X = false, bool FAST_A2 = false, bool ACT_F16 = false, bool BCAST = false>
 __global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : (MB5 ? 5 : 4))
 gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period,
@@ -1488,10 +1488,54 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
     const bool inBounds = (K_TOK == 1) || (token < (size_t)period);
     const unsigned c0 = (unsigned)(lane * 8);
     const unsigned base = ((unsigned)sample * (unsigned)period + (unsigned)token) * 768u + c0;
+    auto sigmH2c = [](__half2 x, __half2 c) __attribute__((always_inline)) -> __half2 {
+      const __half2 h05 = __float2half2_rn(0.5f);
+      __half2 hx = __hmul2(x, h05);
+      uint32_t t;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+      asm("tanh.approx.f16x2 %0, %1;" : "=r"(t) : "r"(*reinterpret_cast<const uint32_t*>(&hx)));
+#else
+      const float2 fx = __half22float2(hx);
+      const __half2 th = __floats2half2_rn(tanhf(fx.x), tanhf(fx.y));
+      t = *reinterpret_cast<const uint32_t*>(&th);
+#endif
+      return __hfma2(c, *reinterpret_cast<const __half2*>(&t), c);
+    };
+    auto sigmH2u4c = [&](uint4 u, __half2 c) __attribute__((always_inline)) -> uint4 {
+      __half2* hh = reinterpret_cast<__half2*>(&u);
+      hh[0] = sigmH2c(hh[0], c); hh[1] = sigmH2c(hh[1], c); hh[2] = sigmH2c(hh[2], c); hh[3] = sigmH2c(hh[3], c);
+      return u;
+    };
     float4 v0[ACT_F16 ? 1 : 3], v1[ACT_F16 ? 1 : 3];
     uint4 aRaw[(MB5 || ACT_F16) ? 3 : 1];
     uint4 gCond[3], scCond[3], shCond[3];
-    if (inBounds) {
+    if constexpr (BCAST && K_TOK == 1 && ACT_F16 && FAST_A2) {
+      // (Danial Gharaie, pre-transformed SMEM conditioning broadcast: 3 warps load/transform gate/scale/shift once -> 5 warps read pre-PDL; bit-exact)
+      __shared__ uint4 sCond[3][3][32];
+      const __half2 h05_64 = __float2half2_rn(0.5f / 64.f), h05 = __float2half2_rn(0.5f);
+#pragma unroll
+      for (int h = 0; h < 3; ++h) aRaw[h] = ldAct8Raw(base + h * 256);
+      if (warp == 0) {
+#pragma unroll
+        for (int h = 0; h < 3; ++h)
+          sCond[0][h][lane] = sigmH2u4c(__ldca(reinterpret_cast<const uint4*>(gate + token * (unsigned)ldg + c0 + h * 256)), h05_64);
+      } else if (warp == 1) {
+#pragma unroll
+        for (int h = 0; h < 3; ++h)
+          sCond[1][h][lane] = sigmH2u4c(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0 + h * 256)), h05);
+      } else if (warp == 2) {
+#pragma unroll
+        for (int h = 0; h < 3; ++h)
+          sCond[2][h][lane] = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + h * 256));
+      }
+      __syncthreads();
+#pragma unroll
+      for (int h = 0; h < 3; ++h) {
+        gCond[h]  = sCond[0][h][lane];
+        scCond[h] = sCond[1][h][lane];
+        shCond[h] = sCond[2][h][lane];
+      }
+    } else if (inBounds) {
 #pragma unroll
       for (int h = 0; h < 3; ++h) {
         if constexpr (MB5 || ACT_F16) aRaw[h] = ldAct8Raw(base + h * 256);
@@ -1506,24 +1550,6 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
     if (!inBounds) return;
     if constexpr (FAST_A2 && ACT_F16) {
       // #514 (ChatGPT/Gemini): dt.act16 stored as FP16 x (1/64) -> zero BF16 unpack/pack, HFMA2 add + centered overflow-safe HFMA2 norm!
-      auto sigmH2c = [](__half2 x, __half2 c) __attribute__((always_inline)) -> __half2 {
-        const __half2 h05 = __float2half2_rn(0.5f);
-        __half2 hx = __hmul2(x, h05);
-        uint32_t t;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-        asm("tanh.approx.f16x2 %0, %1;" : "=r"(t) : "r"(*reinterpret_cast<const uint32_t*>(&hx)));
-#else
-        const float2 fx = __half22float2(hx);
-        const __half2 th = __floats2half2_rn(tanhf(fx.x), tanhf(fx.y));
-        t = *reinterpret_cast<const uint32_t*>(&th);
-#endif
-        return __hfma2(c, *reinterpret_cast<const __half2*>(&t), c);
-      };
-      auto sigmH2u4c = [&](uint4 u, __half2 c) __attribute__((always_inline)) -> uint4 {
-        __half2* hh = reinterpret_cast<__half2*>(&u);
-        hh[0] = sigmH2c(hh[0], c); hh[1] = sigmH2c(hh[1], c); hh[2] = sigmH2c(hh[2], c); hh[3] = sigmH2c(hh[3], c);
-        return u;
-      };
       auto cvtE8x4 = [](__half2 a, __half2 b) __attribute__((always_inline)) -> uint32_t {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         uint16_t lo, hi;
@@ -1542,7 +1568,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
       float s = 0.f, ss = 0.f;
 #pragma unroll
       for (int h = 0; h < 3; ++h) {
-        const uint4 gS = sigmH2u4c(gCond[h], h05_64);
+        const uint4 gS = (BCAST && K_TOK == 1) ? gCond[h] : sigmH2u4c(gCond[h], h05_64);
         const __half2* g2 = reinterpret_cast<const __half2*>(&gS);
         const __half2* y2 = reinterpret_cast<const __half2*>(&upd[h]);
         __half2* a2 = reinterpret_cast<__half2*>(&aRaw[h]);
@@ -1573,7 +1599,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
       const __half2 invH2 = __float2half2_rn(inv), meanH2 = __float2half2_rn(mean), e8h2 = __float2half2_rn(e8);
 #pragma unroll
       for (int h = 0; h < 3; ++h) {
-        const uint4 scS = sigmH2u4c(scCond[h], h05);
+        const uint4 scS = (BCAST && K_TOK == 1) ? scCond[h] : sigmH2u4c(scCond[h], h05);
         const __half2* sc2 = reinterpret_cast<const __half2*>(&scS);
         const __half2* sh2 = reinterpret_cast<const __half2*>(&shCond[h]);
         const __half2* a2 = reinterpret_cast<const __half2*>(&aRaw[h]);
@@ -2330,9 +2356,15 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                     static const bool gaaA2Env = !(getenv("AF3_GAA_A2") && !atoi(getenv("AF3_GAA_A2")));
                     const bool gaaA2 = gaaA2Env && lfmath::allowApprox2();
                     if (DT_ACT_F16 && !(v8 && gaaA2)) { fprintf(stderr, "DT_ACT_F16 requires W32K V8 FAST_A2 (e8)\n"); lfExit(1); }
+                    static const int gaaBcastEnv = getenv("AF3_GAA_BCAST") ? atoi(getenv("AF3_GAA_BCAST")) : -1;
+                    const int smC = tri90::smCount();
+                    const int gRowsC16 = (int)(((size_t)5 * period + 15) & ~(size_t)15);
+                    const bool gaaBcast8 = DT_ACT_F16 && gaaR72 && (gaaBcastEnv >= 0 ? (gaaBcastEnv != 0)
+                        : (period >= 384 && period <= 409 && ((gRowsC16 + 127) / 128) * 8 <= smC));
                     auto k = DT_ACT_F16
-                               ? (gaaR72 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true>
-                                         : gatedAddAdaLnW32K<false, 1, true, true, true, true, false, false, true, true>)
+                               ? (gaaBcast8 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, true>
+                                            : (gaaR72 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true>
+                                                      : gatedAddAdaLnW32K<false, 1, true, true, true, true, false, false, true, true>))
                                : (v8 ? (gaaA2 ? (gaaR72 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true>
                                                         : gatedAddAdaLnW32K<false, 1, true, true, true, true, false, false, true>)
                                               : (gaaR72 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true>
@@ -2427,9 +2459,13 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                   static const bool gaaA2Env = !(getenv("AF3_GAA_A2") && !atoi(getenv("AF3_GAA_A2")));
                   const bool gaaA2 = gaaA2Env && lfmath::allowApprox2();
                   if (DT_ACT_F16 && !(v8 && gaaA2)) { fprintf(stderr, "DT_ACT_F16 requires W32K V8 FAST_A2 (f16)\n"); lfExit(1); }
+                  static const int gaaBcastEnv16 = getenv("AF3_GAA_BCAST") ? atoi(getenv("AF3_GAA_BCAST")) : -1;
+                  const bool gaaBcast16 = DT_ACT_F16 && gaaR72 && (gaaBcastEnv16 >= 0 ? (gaaBcastEnv16 != 0)
+                      : (period >= 360 && period <= 5 * tri90::smCount()));
                   auto k = DT_ACT_F16
-                             ? (gaaR72 ? gatedAddAdaLnW32K<false, 1, false, true, true, true, true, false, true, true>
-                                       : gatedAddAdaLnW32K<false, 1, false, true, true, true, false, false, true, true>)
+                             ? (gaaBcast16 ? gatedAddAdaLnW32K<false, 1, false, true, true, true, true, false, true, true, true>
+                                           : (gaaR72 ? gatedAddAdaLnW32K<false, 1, false, true, true, true, true, false, true, true>
+                                                     : gatedAddAdaLnW32K<false, 1, false, true, true, true, false, false, true, true>))
                              : (v8 ? (gaaA2 ? (gaaR72 ? gatedAddAdaLnW32K<false, 1, false, true, true, true, true, false, true>
                                                       : gatedAddAdaLnW32K<false, 1, false, true, true, true, false, false, true>)
                                             : (gaaR72 ? gatedAddAdaLnW32K<false, 1, false, true, true, true, true>
@@ -3700,7 +3736,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             } else if (qkvg8Mode == 6 && useO8 && tokV256 && heads == 16 && D == 48 && q8Tile == 0 && tk90::qk8R3Takes(n, NS, heads)) {
               uint8_t* qk8 = allocQk8();
               half* o16 = at(qkvg, 4 * Wd);
-              dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
+              static const int qkv8Nw4 = getenv("AF3_QKVG8_NW4") ? atoi(getenv("AF3_QKVG8_NW4")) : 1;
+              if (qkv8Nw4 && grows > 1920 && grows <= 2048)
+                dgemm90::launchFp8ZeroYTileBlkQk8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
+              else
+                dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
               static const int qkExpandEnv = getenv("AF3_QK8_EXPAND") ? atoi(getenv("AF3_QK8_EXPAND")) : 0;
               if (qkExpandEnv > 0)
                 pdlLaunch(qk8ExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)qk8, o16, 4 * Wd, heads, (const float*)W(B + ".qBias"), 1.f / QK8_S, (int)(qkExpandEnv > 1));
