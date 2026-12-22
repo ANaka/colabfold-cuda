@@ -1755,6 +1755,8 @@ inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb
 #define TMPL64_AF3_HOST
 #include "tmpl64.cuh"
 #include "tmpl64_glue.cuh"
+#define TMPL64_8B_AF3_HOST
+#include "tmpl64_8b.cuh"
 namespace t64 {
 __global__ void __launch_bounds__(256, 8) pairToBf16K(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, size_t rows) {
   const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -1780,13 +1782,46 @@ __global__ void diffSqK(const float* __restrict__ a, const float* __restrict__ b
   atomicAdd(acc, d2); atomicAdd(acc + 1, b2);
 }
 inline int mode() { static const int m = getenv("AF3_TMPL64") ? atoi(getenv("AF3_TMPL64")) : 1; return m; }
+// ---- (#656-8b: fable host wiring, Gemini's kernels in tmpl64_8b.cuh, ChatGPT's storage / scale audit) the same stack in the
+// 8-bit level-2 arm: tin64K8 -> 64-channel e4m3 contraction (bf16 product) -> toutgTin64K8 -> contraction -> toutGin64K8 ->
+// the 8-bit pair attention (rows) -> goutgGin64K8 -> the attention (columns) -> goutTrans64K8. The planes are e4m3 as the
+// 128-channel chain's; the attention is the one that chain runs (streamRows8_4x4K: e4m3 Q written dense at 128 B a pair, the
+// 16 real channels of a head in a 32-wide head's first half; packed e4m3 K / V^T tiles; f16 bias), so its operands arrive
+// exactly as tout90 / goutggin90 hand them over, and its output comes back e4m3 (128 B a pair) or f16.
+//   AF3_TMPL64_8B       0 off, 1 on (default), 2 on with the check of AF3_TMPL64=2
+//   AF3_TMPL64_8B_OUT8  0: ask the attention for f16 gathered rows (default 1: e4m3 where its 4x4 form writes them)
+//   AF3_TMPL64_8B_REAL  1: also for jobs with real templates (default: those keep the old path, as tpad's rule)
+//   AF3_TMPL_PATH       1: one stderr line a pass saying which path the template stack took
+inline int mode8() { static const int m = getenv("AF3_TMPL64_8B") ? atoi(getenv("AF3_TMPL64_8B")) : 1; return m; }
+inline bool out8Env() { static const bool v = !(getenv("AF3_TMPL64_8B_OUT8") && !atoi(getenv("AF3_TMPL64_8B_OUT8"))); return v; }
+inline bool real8Env() { static const bool v = getenv("AF3_TMPL64_8B_REAL") && atoi(getenv("AF3_TMPL64_8B_REAL")) > 0; return v; }
+inline bool pathEnv() { static const bool v = getenv("AF3_TMPL_PATH") && atoi(getenv("AF3_TMPL_PATH")) > 0; return v; }
+inline bool eight() { return fp8TriHopper() && mode() != 3; }      // (the 8-bit arm, and not forced onto the 16-bit kernels)
+// The preflight, asked before anything is written: the 8-bit kernels write ONLY the dense e4m3 Q and the packed K / V^T
+// tiles, which only the 4x4 V^T stream form of the attention reads (flash90 runR: armV8T(3) under use4x4_8). So the length
+// must be one that form takes by the attention's own predicates (common.cuh v8tWindow at PV8 level 3..4 = the 4x4 window
+// alone, kv8pOn: whole groups of four rows; v8onlySafe: the stock dispatch, no override, a V / 256 plan) and the plan must
+// be the #195 one the V^T tiles are written for (mode 3, V / 256, output scale 1). 200 tokens and every length outside the
+// window keep tpad. A miss after this would still be caught (runR's V8TGuard: the seed group runs again with PV_HACC_OFF,
+// where this path is off).
+inline bool ok8(const Trunk& t, const std::string& P) {
+  const int n = t.n;
+  if (!mode8() || (n & 3) != 0 || n < 256) return false;
+  if (!real8Env() && !tpad::noTemplate(P)) return false;
+  if (fl90::pv8Level() < 3 || !fl90::v8tWindow(n, 4)) return false;
+  if (!fl90::kv8pOn(n) || !fl90::v8onlyEnv() || !fl90::v8onlySafe(1.f / 256.f) || fl90::compactQEnv() <= 0) return false;
+  if (fl90::CONF_LAST_BLOCK) return false;
+  const fl90::PvHaccPlan pl = fl90::pvHaccPlan(n, 4, 32, true, true);
+  return pl.mode == 3 && pl.use195 && pl.vScale() == 1.f / 256.f && pl.outScale() == 1.f;
+}
 template <class T>
 inline bool on(const Trunk& t, const std::string& P, int nb, int Ct, int Cq, bool tight, bool outer) {
   if constexpr (!std::is_same_v<T, half>) return false;
   if (!mode() || !lfmath::allowApprox2() || Ct != 64 || Cq != 128 || !t.p16 || PAIR16 || tight || outer || sharded(t) || nb <= 0) return false;
-  // (8-bit level 2 keeps the padded 128-channel e4m3 chain (tpad): it is the faster one there, this path +2.5 ms of trunk at
-  // 600 tokens R10 on a GH200. AF3_TMPL64=3 takes this path in both modes)
-  if (fp8TriHopper() && mode() != 3) return false;
+  // (8-bit level 2: this path's 16-bit kernels lose to the padded 128-channel e4m3 chain (tpad) there, +2.5 ms of trunk at
+  // 600 tokens R10 on a GH200 - AF3_TMPL64=3 still takes them in both modes. #656-8b: the 8-bit kernels where ok8 allows;
+  // anything else keeps tpad, decided here)
+  if (eight() && !ok8(t, P)) return false;
   static const int maxN = getenv("AF3_TMPL64_MAXN") ? atoi(getenv("AF3_TMPL64_MAXN")) : 1408;    // (1.524 GB of scratch at 1,400 with alias on, 2.282 GB off; not sized past it)
   if (t.n < 128 || t.n > maxN || !hopperKernels() || !bf16Tensor() || !MASK_ALL_ONES) return false;
   if (RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED || tin90::LNH.want || M.flag("trunk.dialect.parallelPairformer")) return false;
@@ -1852,9 +1887,108 @@ inline void exitFused(Trunk& t, float* act, size_t pairs, const std::string& P, 
     report("exit", pairs * 128);
   }
 }
+// (#656-8b, see ok8 above. Two shared regions as the 16-bit form's: {a, b} (e4m3, 64 planes each) then the attention's
+// operands (Q at 128 B a pair, behind it the K / V^T tiles); the bf16 product then the gathered rows. The gathered rows are
+// sized for the f16 form (256 B a pair) whatever is asked: the attention decides e4m3 or f16 a call, and is asked after)
+template <class T>
+inline void run8(Trunk& t, float* act, size_t pairs, const std::string& P, int nb, bool inBf16, bool outBf16) {
+  using B16 = __nv_bfloat16;
+  const int n = t.n;
+  const int Lp = trianglePlaneSize(n, 64);
+  const size_t cs = (size_t)Lp * Lp;
+  const int mC = triangleContractM(n) < Lp ? triangleContractM(n) : 0;
+  const float alpha = t.divide ? 1.f / n : 1.f;
+  const int stride = gridBiasStride(n);
+  const int kT = (n + 63) / 64;
+  const size_t qBytes = (size_t)128 * pairs, kvBytes = (size_t)16384 * (size_t)(n >> 2) * (size_t)kT * 4;
+  B16* p64 = pairBuf(pairs);
+  half* bias = scratch<half>("tmpl.t64.bias", (size_t)4 * n * stride);
+  static const bool alias = !(getenv("AF3_TMPL64_ALIAS") && !atoi(getenv("AF3_TMPL64_ALIAS")));
+  uint8_t* r1 = alias ? scratch<uint8_t>("tmpl.t64.ab8", std::max<size_t>(2 * 64 * cs, qBytes + kvBytes)) : nullptr;
+  uint8_t* r2 = alias ? scratch<uint8_t>("tmpl.t64.pg8", std::max<size_t>(2 * 64 * cs, 256 * pairs)) : nullptr;
+  uint8_t* a = alias ? r1 : scratch<uint8_t>("tmpl.t64.a8", cs * 64);
+  uint8_t* b = alias ? r1 + cs * 64 : scratch<uint8_t>("tmpl.t64.b8", cs * 64);
+  uint8_t* q8 = alias ? r1 : scratch<uint8_t>("tmpl.t64.q8", qBytes + kvBytes);
+  uint8_t* kv8 = q8 + qBytes;
+  B16* pr = alias ? reinterpret_cast<B16*>(r2) : scratch<B16>("tmpl.t64.prod8", cs * 64);
+  uint8_t* gath = alias ? r2 : scratch<uint8_t>("tmpl.t64.gath8", 256 * pairs);
+  const unsigned grid = (unsigned)((pairs + 7) / 8);
+  const bool check = (mode() == 2 || mode8() == 2) && !capturingNow();
+  float* ref = check ? scratch<float>("tmpl.t64.ref", pairs * 64) : nullptr;
+  float* mine = check ? scratch<float>("tmpl.t64.mine", pairs * 64) : nullptr;
+  if (check && !inBf16) CK(cudaMemcpyAsync(ref, act, pairs * 64 * 4, cudaMemcpyDeviceToDevice, STREAM));
+  if (check && inBf16) pairToF32K<<<grid, 256, 0, STREAM>>>(p64, ref, pairs);
+  if (!inBf16) pairToBf16K<<<grid, 256, 0, STREAM>>>(act, p64, pairs);
+  // (the attention's hand-over state is this scope's alone: put back as it was however the scope is left)
+  struct Held { fl90::GateOut g = fl90::GATE_OUT; ~Held() { fl90::GATE_OUT = g; } } held;
+  const float qs = 1.f / sqrtf(32.f) * LOG2E;           // (the attention's score scale at its 32-wide heads; the kernels fold
+  const float q8s = 0.25f * qs;                         //  the sqrt(2) of the real 16-wide head into the queries)
+  const float vs = fl90::pvHaccPlan(n, 4, 32, true, true).vScale();
+  // what tout90 / goutggin90 and the grid driver set before the 8-bit attention: e4m3 keys and queries at this scale, V^T-only
+  // tiles (V / 16) of this length, dense queries, the gate left to the output kernel; taken (and cleared) by runR
+  auto attend = [&]() -> bool {
+    fl90::GATE_OUT = fl90::GateOut{};
+    fl90::GATE_OUT.want = true; fl90::GATE_OUT.in = true; fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true;
+    fl90::GATE_OUT.qs = qs; fl90::GATE_OUT.vScale = vs; fl90::GATE_OUT.vShift = 0.f;
+    fl90::GATE_OUT.out8Want = out8Env();
+    fl90::V8T_BUF = kv8; fl90::V8T_L = n; fl90::V8T_T = kT; fl90::V8T_ONLY = true; fl90::V8T_BIAST = false;
+    fl90::Q_COMPACT = true;
+    fl90::BLK32K_BUF = nullptr; fl90::BLK32K_ONLY = false; fl90::BIAST16 = false;
+    if (!flashGrid2RDirect<half>(reinterpret_cast<const half*>(q8), bias, stride, nullptr, reinterpret_cast<half*>(gath), n, 4, 32,
+                                 (size_t)n, 1.f / sqrtf(32.f), false)) {
+      fprintf(stderr, "t64: no 8-bit attention for %d tokens\n", n); lfExit(1);
+    }
+    return fl90::GATE_OUT.out8;                         // (e4m3 gathered rows, 128 B a pair; else f16, 256 B)
+  };
+  bool o8Row = false, o8Col = false;
+  for (int blk = 0; blk < nb; ++blk) {
+    const std::string B = P + "blocks." + std::to_string(blk);
+    const std::string TO = B + ".triangleMultiplicationOutgoing", TI = B + ".triangleMultiplicationIncoming";
+    const std::string A1 = B + ".pairAttention1", A2 = B + ".pairAttention2", TR = B + ".pairTransition";
+    tmpl64_8b::launchTin64_8(p64, Wh(TO + ".projection"), Wh(TO + ".gate"), W(TO + ".leftNormInputScale"), W(TO + ".leftNormInputOffset"),
+                             a, b, n, Lp, cs, false);
+    triContractTN(Lp, cs, 64, alpha, b, a, pr, true, n, false, mC);             // (prod_T, as the fused 128-channel chain's)
+    tmpl64_8b::launchToutgTin64_8(pr, p64, W(TO + ".centerNormScale"), W(TO + ".centerNormOffset"), Wh(TO + ".outputProjection"),
+                                  W(TO + ".leftNormInputScale"), W(TO + ".leftNormInputOffset"), Wh(TO + ".gatingLinear"),
+                                  Wh(TI + ".projection"), Wh(TI + ".gate"), W(TI + ".leftNormInputScale"), W(TI + ".leftNormInputOffset"),
+                                  a, b, n, Lp, cs);
+    triContractTN(Lp, cs, 64, alpha, b, a, pr, true, n, false, mC);             // (transposed planes: the natural product)
+    tmpl64_8b::launchToutGin64_8(pr, p64, W(TI + ".centerNormScale"), W(TI + ".centerNormOffset"), Wh(TI + ".outputProjection"),
+                                 W(TI + ".leftNormInputScale"), W(TI + ".leftNormInputOffset"), Wh(TI + ".gatingLinear"),
+                                 W(A1 + ".actNormScale"), W(A1 + ".actNormOffset"),
+                                 Wh(A1 + ".qProjection"), Wh(A1 + ".kProjection"), Wh(A1 + ".vProjection"), Wh(A1 + ".gatingQuery"),
+                                 Wh(A1 + ".pairBiasProjection"), q8, kv8, bias, q8s, n, Lp, cs, stride);
+    o8Row = attend();
+    tmpl64_8b::launchGoutgGin64_8(gath, o8Row, p64, W(A1 + ".actNormScale"), W(A1 + ".actNormOffset"), Wh(A1 + ".gatingQuery"),
+                                  Wh(A1 + ".outputProjection"), W(A2 + ".actNormScale"), W(A2 + ".actNormOffset"),
+                                  Wh(A2 + ".qProjection"), Wh(A2 + ".kProjection"), Wh(A2 + ".vProjection"), Wh(A2 + ".gatingQuery"),
+                                  Wh(A2 + ".pairBiasProjection"), q8, kv8, bias, q8s, n, stride, t.swap);
+    o8Col = attend();
+    tmpl64_8b::launchGoutTrans64_8(gath, o8Col, p64, W(A2 + ".actNormScale"), W(A2 + ".actNormOffset"), Wh(A2 + ".gatingQuery"),
+                                   Wh(A2 + ".outputProjection"), W(TR + ".inputLayerNormScale"), W(TR + ".inputLayerNormOffset"),
+                                   Wh(TR + ".transition1"), Wh(TR + ".transition2"), n);
+    if (check) {
+      const int factor = (int)(lenW(TR + ".transition1") / ((size_t)64 * 64 * 2));
+      pairUpdates<T>(ref, t.pairMask, n, 64, B, t.swap, t.divide, factor, false);
+      pairToF32K<<<grid, 256, 0, STREAM>>>(p64, mine, pairs);
+      double* acc = scratch<double>("tmpl.t64.acc", 2);
+      CK(cudaMemsetAsync(acc, 0, 16, STREAM));
+      diffSqK<<<1024, 256, 0, STREAM>>>(mine, ref, pairs * 64, acc);
+      double h[2];
+      CK(cudaMemcpyAsync(h, acc, 16, cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      fprintf(stderr, "t64-8b check: block %d rel L2 %.3e (ref rms %.4g)\n", blk, sqrt(h[0] / (h[1] > 0. ? h[1] : 1.)),
+              sqrt(h[1] / ((double)pairs * 64)));
+    }
+  }
+  if (pathEnv()) fprintf(stderr, "template path: t64-8b gathered rows %s, columns %s (n=%d, %d blocks)\n", o8Row ? "e4m3" : "f16",
+                         o8Col ? "e4m3" : "f16", n, nb);
+  if (!outBf16) pairToF32K<<<grid, 256, 0, STREAM>>>(p64, act, pairs);
+}
 // (inBf16: the entry kernel has written the bf16 activation; outBf16: the exit kernel reads it - no casts)
 template <class T>
 inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb, bool inBf16 = false, bool outBf16 = false) {
+  if (eight()) { run8<T>(t, act, pairs, P, nb, inBf16, outBf16); return; }
   using B16 = __nv_bfloat16;
   const int n = t.n;
   const int Lp = trianglePlaneSize(n, 64);
@@ -2075,6 +2209,8 @@ void templateEmbedding(Trunk& t, float* out) {
     const bool exit64 = (run64 || padRun) && t64::exitMode() && live == 1 && out == t.pair && t.p16 && !(getenv("AF3_TMPL_NR") && !atoi(getenv("AF3_TMPL_NR")))
                         && !(M.flag("trunk.dialect.chaiTemplates") && (M.has(S + "coverageMask2d") || M.has(S + "pseudoBetaMask2d")))
                         && lenW(P + "outputLinear") == (size_t)Ct * Cq;
+    if (t64::pathEnv()) fprintf(stderr, "template path: slot %d %s (n=%d, entry %d, exit %d)\n", k,
+                                run64 ? (t64::eight() ? "t64-8b" : "t64") : padRun ? "tpad" : "old", t.n, (int)entry64, (int)exit64);
     if (run64) t64::run<T>(t, act, pairs, P, nb, entry64, exit64);
     if (padRun) tpad::run<T>(t, act, pairs, P, nb, entry64, exit64);
     for (int b = 0; b < (padRun || run64 ? 0 : nb); ++b) {
