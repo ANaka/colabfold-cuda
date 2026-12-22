@@ -1818,7 +1818,10 @@ inline bool fall16(int n) {
 // where this path is off).
 inline bool ok8(const Trunk& t, const std::string& P) {
   const int n = t.n;
-  if (!mode8() || (n & 3) != 0 || n < 256) return false;
+  // (fable #722b: a partial last row group has its box in the template kernels' maps too - kv8pOn below decides, as for the
+  // 128-channel producers; AF3_KV8P_PAD_TMPL=0: whole groups only here)
+  static const bool padT = !(getenv("AF3_KV8P_PAD_TMPL") && !atoi(getenv("AF3_KV8P_PAD_TMPL")));
+  if (!mode8() || ((n & 3) != 0 && !padT) || n < 256) return false;
   if (!real8Env() && !tpad::noTemplate(P)) return false;
   if (fl90::pv8Level() < 3 || !fl90::v8tWindow(n, 4)) return false;
   if (!fl90::kv8pOn(n) || !fl90::v8onlyEnv() || !fl90::v8onlySafe(1.f / 256.f) || fl90::compactQEnv() <= 0) return false;
@@ -1912,7 +1915,7 @@ inline void run8(Trunk& t, float* act, size_t pairs, const std::string& P, int n
   const float alpha = t.divide ? 1.f / n : 1.f;
   const int stride = gridBiasStride(n);
   const int kT = (n + 63) / 64;
-  const size_t qBytes = (size_t)128 * pairs, kvBytes = (size_t)16384 * (size_t)(n >> 2) * (size_t)kT * 4;
+  const size_t qBytes = (size_t)128 * pairs, kvBytes = (size_t)16384 * (size_t)(fl90::kv8pRows(n) >> 2) * (size_t)kT * 4;   // (#722b: boxes over n rounded up to 4)
   B16* p64 = pairBuf(pairs);
   half* bias = scratch<half>("tmpl.t64.bias", (size_t)4 * n * stride);
   static const bool alias = !(getenv("AF3_TMPL64_ALIAS") && !atoi(getenv("AF3_TMPL64_ALIAS")));

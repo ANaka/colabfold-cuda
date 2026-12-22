@@ -1493,7 +1493,8 @@ inline void launchToutGin64_8(const __nv_bfloat16* prod, __nv_bfloat16* pair,
                               float q8s, int n, int Lp, size_t planeStride, int stride) {
   constexpr int R = 3, NST = 2;
   const int T = (n + 63) / 64;
-  const uint64_t RT = (uint64_t)(n >> 2) * (uint64_t)T;
+  const uint64_t RT = (uint64_t)(fl90::kv8pRows(n) >> 2) * (uint64_t)T;   // (#722b: a partial last group has its box)
+  fl90::kv8pPadFill(kv8pOut, n, T);
   ToutGin64_8Params p{};
   p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)n, (uint64_t)n, 64 },
                        { (uint64_t)Lp * 2, (uint64_t)planeStride * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1531,7 +1532,8 @@ inline void launchGoutgGin64_8(const void* gathered, bool isOut8, __nv_bfloat16*
                                uint8_t* q8Out2, uint8_t* kv8pOut2, half* biasOut2,
                                float q8s, int n, int stride, bool swapBias) {
   const int T = (n + 63) / 64;
-  const uint64_t RT = (uint64_t)(n >> 2) * (uint64_t)T;
+  const uint64_t RT = (uint64_t)(fl90::kv8pRows(n) >> 2) * (uint64_t)T;   // (#722b)
+  fl90::kv8pPadFill(kv8pOut2, n, T);
   GoutgGin64_8Params p{};
   if (isOut8) {
     p.mgath = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, { 128, (uint64_t)n, (uint64_t)n },

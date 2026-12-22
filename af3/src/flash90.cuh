@@ -9061,12 +9061,16 @@ inline void streamRows16_D16_4x2(const Params& p, int sms) {
   static const bool d16Fold2 = !(getenv("AF3_FL_D16_FOLD2") && !atoi(getenv("AF3_FL_D16_FOLD2")));
   const int d16Ef = use279Approx() ? ((d16Fold2 && use192sLevel2()) ? 27 : 25) : (approxExpAllowed() ? legEf : 0);
   if (d16Ef == 25 || d16Ef == 27) PV_HACC_USED = true;
-  static const int d16_4x4 = getenv("AF3_FL_D16_4X4") ? atoi(getenv("AF3_FL_D16_4X4")) : 1; // 0=off, 1=on (level 2, qt>=19)
-  static const int d16_4x4MinQt = getenv("AF3_FL_D16_4X4_MINQT") ? atoi(getenv("AF3_FL_D16_4X4_MINQT")) : 19;
+  // (gemini + claude q733t 12-22: qt==13 added to >=19 - H100 SXM 800 16a2 R10 n=12 ABBA -5.05 TOT / -3.95 TRK 10/12,
+  //  q733t natural chains +.0001 +- .0001, 0 redos; qt==16 / 1000 stays off (+1.90 ms 3/12 TRK); explicit MINQT overrides)
+  static const int d16_4x4 = getenv("AF3_FL_D16_4X4") ? atoi(getenv("AF3_FL_D16_4X4")) : 1; // 0=off, 1=on (level 2, qt==13 or qt>=19)
+  static const char* d16MinQtEnv = getenv("AF3_FL_D16_4X4_MINQT");
+  static const int d16_4x4MinQt = d16MinQtEnv ? atoi(d16MinQtEnv) : 19;
   const int qt1 = (p.n + BQ - 1) / BQ;
   const int nTrip = (4 - (qt1 & 3)) & 3;
   const int nQuad = (qt1 - 3 * nTrip) >> 2;
-  if (d16Ef == 27 && d16_4x4 > 0 && !PV_HACC_OFF && !PV_HACC_HOLD && qt1 >= d16_4x4MinQt && nQuad >= 0) {
+  const bool d16QtOk = d16MinQtEnv ? (qt1 >= d16_4x4MinQt) : (qt1 == 13 || qt1 >= d16_4x4MinQt);
+  if (d16Ef == 27 && d16_4x4 > 0 && !PV_HACC_OFF && !PV_HACC_HOLD && d16QtOk && nQuad >= 0) {
     Params p4 = p;
     const int qtp = nQuad + nTrip;
     const int rg4 = (p.rows + 3) >> 2;

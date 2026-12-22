@@ -8076,7 +8076,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
     runQKVT(qd64_0 + qStep, qd32_0 + qStep, kd64_0, kd32_0, kSD, S, keysTag);
     wgWait0(); fenceR(S);
     if constexpr (E8) {
-      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (#724: the bias tile was read by plain loads; the release is to a TMA refill)
+      // (no proxy fence here: the bias rows are accumulator inputs of the QK wgmma this warp has just waited for, so every load is done)
       __syncwarp();
       if (lane == 0) barArrive(bEmpty + bs);
     }
@@ -8350,7 +8350,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     else if constexpr (keys == 48) { mmaS48_SS(S, qd0, dk0);   mmaS48_SS(S, qd1, dk0 + 2ull);   mmaS48_SS(S, qd2, dk0 + 4ull); }
     else                           { mmaS_SS(S, qd0, dk0);     mmaS_SS(S, qd1, dk0 + 2ull);     mmaS_SS(S, qd2, dk0 + 4ull); }
     wgCommit(); wgWait0(); fenceR(S);
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (#724, as above: plain bias loads, then the release to a TMA refill)
+    // (no proxy fence here: the bias rows are accumulator inputs of the QK wgmma this warp has just waited for, so every load is done)
     __syncwarp();
     if (lane == 0) barArrive(bEmpty + bs);
     if (ksRel >= 0 && lane == 0) barArrive(kvEmpty + ksRel);
