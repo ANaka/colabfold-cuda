@@ -4982,8 +4982,8 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             CK(cudaMemcpyAsync(pw.dInvSc, &invSc, sizeof(float), cudaMemcpyHostToDevice, STREAM));
             condW8TransK<<<blocks(ne), 256, 0, STREAM>>>(wr, pw.w, sc, Cc, ldr);
           }
-          uint32_t* dMaxBits = scratch<uint32_t>("pre.rawMax", 4);
-          float* dInvScX = reinterpret_cast<float*>(dMaxBits + 1);
+          uint32_t* dMaxBits = scratch<uint32_t>("pre.rawMax", 8);
+          float* dInvScX = reinterpret_cast<float*>(dMaxBits + 4);     // (cuBLASLt 13.0 refuses a scale pointer off 16 bytes beside a bias)
           uint32_t* dNormBits = dMaxBits + 2;
           uint8_t* cond8 = scratch<uint8_t>("pre.cond8", rows * Cc);
           CK(cudaMemsetAsync(dMaxBits, 0, 4 * sizeof(uint32_t), STREAM));
@@ -5014,7 +5014,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         } else {
           half* condT = scratch<half>("pre.condT", rows * Cc);
           if (wantF16Pre) {
-            uint32_t* dBounds = scratch<uint32_t>("pre.rawMax", 4);
+            uint32_t* dBounds = scratch<uint32_t>("pre.rawMax", 8);
             CK(cudaMemsetAsync(dBounds, 0, 4 * sizeof(uint32_t), STREAM));
             preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, nullptr, rows, Cc, condT, dBounds + 2, dBounds + 3);
             uint32_t hB[2] = { 0, 0 };
