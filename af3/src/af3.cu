@@ -632,6 +632,11 @@ static int foldMain(int argc, char** argv) {
   fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty();
   bool pvRedo = false;                 // this pass of the loop is a group's second run
   int pvRedone = 0;                    // ...and how many groups of this fold had one (the fold's line says so)
+  int trunkLatch = 0;                  // (claude, AF3_PV_TRUNK_REDO: a trunk of this fold overflowed)
+  // (a ligand's rows are what overflows a trunk: 6 of 6 NAD / FAD / NAP jobs from the first pass on, 0 of 60 protein chains, q674..q676)
+  static const bool pass0Check = !(getenv("AF3_PV_PASS0") && !atoi(getenv("AF3_PV_PASS0")));
+  bool hasLigand = false;
+  if (pass0Check && M.has("batch.isLigand")) { const int* lg = M.i("batch.isLigand"); for (int i = 0; i < t.n && !hasLigand; ++i) hasLigand = lg[i] != 0; }
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
     bool pvOverflow = false;           // this run of the group overflowed: nothing of it is kept
@@ -643,7 +648,13 @@ static int foldMain(int argc, char** argv) {
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
     }
-    if (gi > 0 || t.p16 != want16 || pvRedo) {   // a fresh fold (or seed, or a second run): the trunk restarts from zero recycled state
+    if (gi == 0 && !pvRedo) trunkLatch = 0;
+    int trunkRedo = fl90::PV_HACC_OFF ? 0 : trunkLatch;   // (a group-level hit's hold, kept for the fold's later seeds, dominates: ChatGPT)
+                                       // (claude, AF3_PV_TRUNK_REDO: this group's trunk overflowed and is being run again, alone. 1: only pass 0 in the safe forms, 2: all of it)
+    double trunkThrownMs = 0;          // ...and the time of the run thrown away (the fold's trunk time includes it)
+    if (trunkRedo && !pvRedo) fl90::PV_HACC_OFF = true;   // (an earlier seed's trunk of this fold overflowed: this one starts in the safe forms)
+  trunkAgain:
+    if (gi > 0 || t.p16 != want16 || pvRedo || trunkRedo) {   // a fresh fold (or seed, or a second run): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
       if (!t.pair && !want16) t.pair = dalloc(pp);     // (left parked by the last fold)
       usePair16(t, want16);   // (in place, the pair is the recycled one; zeroed)
@@ -662,7 +673,7 @@ static int foldMain(int argc, char** argv) {
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     size_t pairs = (size_t)t.n * t.n;
     const bool profiling = profile;
-    if (profiling && gi == 0 && !pvRedo) prof::start();
+    if (profiling && gi == 0 && !pvRedo && !trunkRedo) prof::start();
     ++SCORE_ATOMS_GEN; ++PDB_TPL_GEN;                 // (this fold's input: its atoms and PDB template are read once)
     auto f0 = clock();
     // A recycle pass is ~1000 launches with identical shapes and pointers, so from the second pass on
@@ -727,6 +738,16 @@ static int foldMain(int argc, char** argv) {
       passesRun = pass + 1;
       return true;
     };
+    auto trunkRedoAllowed = [&] {
+      static const bool on = !(getenv("AF3_PV_TRUNK_REDO") && !atoi(getenv("AF3_PV_TRUNK_REDO")));
+      return on && mg::WORLD == 1 && framesDir.empty() && !fl90::PV_HACC_OFF;
+    };
+    auto startTrunkRedo = [&](const char* where, int level) {
+      fprintf(stderr, "warning: seed %llu: half-precision accumulators overflowed in %s; running the trunk again with FP32 accumulators and "
+              "native math%s\n", (unsigned long long)seedGroups[gi][0], where, level == 1 ? " in its first pass" : "");
+      trunkThrownMs += ms(f0, clock());
+      trunkRedo = trunkLatch = level; fl90::PV_HACC_OFF = true; ++pvRedone;
+    };
     LEVERS.clear(); MEM_PHASE = "trunk";
     SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
     LEVER_FLOOR = SCRATCH_DIRECT ? (size_t)t.n * t.n * t.C * 2 : 0;
@@ -754,6 +775,10 @@ static int foldMain(int argc, char** argv) {
         if (cap1) SCRATCH_ASKED.clear();
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         if (cap1) recycledEagerly = true;
+        // (Fable: the cell that trips it, a dinucleotide's ligand atom pair, is out of range in pass 0 only: the later passes go back to the
+        // fast forms, and pass 1 runs eagerly, since pass 0 sized the safe forms' scratch and not theirs. A later hit: level 2, below)
+        if (trunkRedo == 1 && !pvRedo) { fl90::PV_HACC_OFF = false; recycledEagerly = false; }
+        if (hasLigand && !trunkRedo) fl90::pvPeekAsync();   // (the flag's copy, read before the first replay below: the capture hides the wait)
         afterPass(pass); if (converged(pass)) break; continue;
       }
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
@@ -768,7 +793,10 @@ static int foldMain(int argc, char** argv) {
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
-        recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
+        recyclePass(); recycledEagerly = true;
+        // (Fable, y663 kras5 16a2: a job can hit in pass 1 too, after the safe pass 0; found here, not after the last pass)
+        if (pass == 1 && pass < lastPass && hasLigand && trunkRedo == 1 && !pvRedo) fl90::pvPeekAsync();
+        afterPass(pass); if (converged(pass)) break; continue;
       }
       bool justCaptured = false;
       if (!trunkGraph) {
@@ -804,6 +832,13 @@ static int foldMain(int argc, char** argv) {
         justCaptured = true;
         if (capSplitEnv > 0) fprintf(stderr, "AF3_CAPSPLIT %d: trunk graph in %d part(s)\n", capSplit, trunkGraphA ? 2 : 1);
       }
+      if (justCaptured && hasLigand && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvPeekHit()) {   // (pass 0 overflowed: only it is thrown away)
+        CK(cudaDeviceSynchronize());
+        CK(cudaGraphExecDestroy(trunkGraph)); if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
+        triP8EndFold(); (void)fl90::pvTrunkOverflowed();
+        if (trunkRedo) startTrunkRedo("the trunk's second pass", 2); else startTrunkRedo("the trunk's first pass", 1);
+        goto trunkAgain;
+      }
       if (trunkGraphA && !justCaptured) CK(cudaGraphLaunch(trunkGraphA, STREAM));
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       afterPass(pass); if (converged(pass)) break;
@@ -812,6 +847,17 @@ static int foldMain(int argc, char** argv) {
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
     CK(cudaDeviceSynchronize());
+    // (claude, 2026-12-20) A TRUNK THAT OVERFLOWED IS RUN AGAIN AT ONCE, ALONE: the flag is read here as well as at the
+    // group's end, and a hit runs only the trunk again (FP32 accumulators and native math, from zero recycled state, its
+    // own capture), then gives the diffusion and the head their half-accumulator forms back - their own overflow is still
+    // the group's check below, which runs the whole group again as before. Before this a trunk hit was found only after
+    // the diffusion and the head had run on the thrown-away trunk, and the second run's diffusion took the FP32 forms
+    // too: Fable's two-chain 1,400 input, 12 samples, 33 s fold -> 58 s. AF3_PV_TRUNK_REDO=0: the group check only
+    {
+      if (trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvTrunkOverflowed()) { startTrunkRedo("the trunk", 2); goto trunkAgain; }
+      if (trunkRedo && !pvRedo) fl90::PV_HACC_OFF = false;
+      fl90::PV_TRUNK_REDONE = trunkRedo && !pvRedo;
+    }
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
     // rows), and on CASP17 12er (947 tokens, 10,000 rows) the trunk's 32.75 GB of MSA-sized scratch, taken while the
     // card had the room, left the distogram's contacts 0.27 GB short on a 40 GB A100 (pairToF32 releases it only for
@@ -1667,7 +1713,7 @@ static int foldMain(int argc, char** argv) {
       if (!pvOverflow && bestSeed == seedGroups[gi][0]) rename((name + ".part").c_str(), name.c_str());
       else unlink((name + ".part").c_str());
     }
-    trunkMs += ms(f0, f1);
+    trunkMs += ms(f0, f1) + trunkThrownMs;
     if (lastGroup && !pvOverflow && !framesDir.empty()) {
       frames.finish();
       printf("frames: %d written, %d dropped\n", frames.written, TAP().dropped);

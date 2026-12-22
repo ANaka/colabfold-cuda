@@ -93,7 +93,7 @@ inline unsigned* pvOvfPtr() {
   }
   return PV_OVF_PTR;
 }
-inline void resetJobPvHacc() {
+inline void resetJobPvHacc() { PV_TRUNK_REDONE = false;
   PV_HACC_OFF = false;
   PV_HACC_USED = false;
   V8T_MISS = false;
@@ -117,6 +117,38 @@ inline bool pvOverflowed() {
   if (force > 0) { --force; v = 1u; }
   if (v) { const unsigned z = 0u; CK(cudaMemcpyToSymbol(LF_FL_PVOVF, &z, sizeof z)); }
   return v != 0u;
+}
+// (claude, AF3_PV_TRUNK_REDO, af3.cu) The same read at the trunk's end: V8T_MISS or the device flag, which it ALWAYS leaves
+// clear (a V8T_MISS hit too, so nothing stale reaches the group's own read after the second trunk), and its own test
+// injector, AF3_PV_FORCE_TRUNK_OVF=<count> (the group's AF3_PV_FORCE_OVF stays the group's)
+inline bool pvTrunkOverflowed() {
+  bool hit = V8T_MISS; V8T_MISS = false;
+  if (!hit && (!PV_HACC_USED || PV_HACC_OFF)) return false;
+  unsigned v = 0u;
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaMemcpyFromSymbol(&v, LF_FL_PVOVF, sizeof v));
+  static LF_TLS int force = getenv("AF3_PV_FORCE_TRUNK_OVF") ? atoi(getenv("AF3_PV_FORCE_TRUNK_OVF")) : 0;
+  if (force > 0) { --force; v = 1u; }
+  if (v || hit) { const unsigned z = 0u; CK(cudaMemcpyToSymbol(LF_FL_PVOVF, &z, sizeof z)); }
+  return hit || v != 0u;
+}
+// (claude, AF3_PV_PASS0, af3.cu) the flag copied behind the work queued so far, without a wait; read once that copy is done
+inline LF_TLS unsigned* PV_PEEK = nullptr;
+inline LF_TLS cudaEvent_t PV_PEEK_EV = nullptr;
+inline LF_TLS bool PV_PEEK_ARMED = false;
+inline void pvPeekAsync() {
+  PV_PEEK_ARMED = false;
+  if (!PV_HACC_USED || PV_HACC_OFF) return;
+  if (!PV_PEEK) { CK(cudaMallocHost(&PV_PEEK, sizeof(unsigned))); CK(cudaEventCreate(&PV_PEEK_EV)); }
+  CK(cudaMemcpyAsync(PV_PEEK, pvOvfPtr(), sizeof(unsigned), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaEventRecord(PV_PEEK_EV, STREAM)); PV_PEEK_ARMED = true;
+}
+inline bool pvPeekHit() {
+  if (!PV_PEEK_ARMED) return false;
+  PV_PEEK_ARMED = false; CK(cudaEventSynchronize(PV_PEEK_EV));
+  static LF_TLS int force = getenv("AF3_PV_FORCE_PASS0") ? atoi(getenv("AF3_PV_FORCE_PASS0")) : 0;
+  if (force > 0) { --force; return true; }
+  return *PV_PEEK != 0u;
 }
 // Single source of truth for PV_HACC + 4x3/4x4 + power-of-two V-scaling (2^-k, default k=4 -> 1/16; k=8 -> 1/256 with
 // #192s+#189 liftK=4 under --approx): shared by V-producers (pvHaccVScale) and flash90's runR() dispatch so producer and

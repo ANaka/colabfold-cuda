@@ -3446,7 +3446,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
       }
       static const char* qkvg8Str = getenv("AF3_QKVG8");
-      qkvg8Mode = qkvg8Str ? atoi(qkvg8Str) : (af3OwnQ8 == 1 ? (lfmath::allowApprox2() ? 6 : 3) : 0);
+      qkvg8Mode = qkvg8Str ? atoi(qkvg8Str) : (af3OwnQ8 == 1 ? (lfmath::allowApprox2() && !fl90::PV_TRUNK_REDONE ? 6 : 3) : 0);
       static const int qkvg8Min = getenv("AF3_QKVG8_MIN") ? atoi(getenv("AF3_QKVG8_MIN")) : 0;       // (rows below which it stays f16)
       // (=1: V and the gate only. Q and K stay f16 from the f16 x; the LN writes x a second time, e4m3, where its W32 form runs)
       // (fable: between 1,025 and 1,536 rows neither one-wave form runs and the persistent 192 x 192 mix loses to the f16 kernel -
