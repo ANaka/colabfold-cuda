@@ -220,8 +220,12 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 // the widening, SwiGLU and the narrowing with the residual, f16 operands and f32 sums, the [rows, 2I] widening and [rows, I] gated
 // rows never written (~7.4 GB of a 5CAJ fold with its alignment; the GH200 branch's 1dc76fb5: the MSA encoder 14.8 -> 10.1 ms
 // with its OPM change, trunk 137 -> 121 ms). Elsewhere, and in --f32, rowsTransition
-inline void msaTransition(float* m, size_t R, int Cm, const std::string& Tn) {
+template <class TM>            // (TM: f32 rows, or bf16 - msa16.cuh - which have no form but these kernels)
+inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
+  constexpr bool B16 = std::is_same_v<TM, __nv_bfloat16>;
   const int I = (int)dimOf("f/" + Tn + "transition2", 0);
+  if constexpr (B16) if (tr90::run(true, reinterpret_cast<float*>(m), R, Cm, I, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
+                                   Fh(Tn + "transition1"), Fh(Tn + "transition2"))) return;      // (Hopper)
   if (FAST && Cm == 128 && I % 16 == 0) {
     constexpr int WARPS = 4, NC = 16, NST = 2;
     constexpr int R2 = 16 * WARPS * 2, R1 = 16 * WARPS;
@@ -229,17 +233,18 @@ inline void msaTransition(float* m, size_t R, int Cm, const std::string& Tn) {
     const size_t sm1 = (size_t)R1 * (128 + 8) * 2 + NST * ftStage<128, NC, false>();
     auto run = [&](auto mt, size_t smem) {
       constexpr int MT = decltype(mt)::value, RB = 16 * WARPS * MT;
-      constexpr auto kern = fusedTransitionK<128, WARPS, false, MT, NC, float, NST>;
+      constexpr auto kern = fusedTransitionK<128, WARPS, false, MT, NC, TM, NST>;
       const half* w1t = transitionW1Tiles<false>(Fh(Tn + "transition1"), 128, I, NC);
       static LF_TLS bool attr = false;
       if (!attr) { smemAttr(kern, (int)smem); attr = true; }
-      kern<<<(unsigned)((R + RB - 1) / RB), 32 * WARPS, smem, STREAM>>>(m, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
+      kern<<<(unsigned)((R + RB - 1) / RB), 32 * WARPS, smem, STREAM>>>(reinterpret_cast<float*>(m), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
                                                                      w1t, Fh(Tn + "transition2"), R, I, nullptr, nullptr);
     };
     if ((R + R2 - 1) / R2 >= MIN_BLOCKS && fitsSmem(sm2)) { run(std::integral_constant<int, 2>{}, sm2); return; }
     if (fitsSmem(sm1)) { run(std::integral_constant<int, 1>{}, sm1); return; }
   }
-  rowsTransition(m, R, Cm, Tn);
+  if constexpr (B16) { fprintf(stderr, "ef2: no bf16 MSA transition for %d -> %d channels here\n", Cm, I); lfExit(1); }
+  else rowsTransition(m, R, Cm, Tn);
 }
 // the 256-channel block on the fused kernels (fused256.cuh): triInK -> the f16 contraction -> triangleOutK,
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)
