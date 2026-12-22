@@ -392,6 +392,7 @@ struct Trunk {
   float *pair, *single, *msa, *targetFeat, *pairMask, *seqMask, *msaMask;
   float *prevPair, *prevSingle;
   bool inPlaceRecycle = false;         // the recycled pair is t.pair (makeTrunk)
+  bool prevRow = false;                // t.prevPair is one zero row (prevPairOneRow)
   bool p16 = false;                    // t.pair and t.prevPair hold bf16 (usePair16): AF3's own activation precision
   int* msaRows; float* deletion;
   // the per-pass MSA draw (drawMsa, shared/af3/msa-draw.js): the featuriser's whole pool (P rows) stays on the host and
@@ -423,6 +424,26 @@ struct Trunk {
   mg::Shared *zS = nullptr, *zTS = nullptr;
 };
 inline bool sharded(const Trunk& t) { return t.shardLo >= 0; }
+#ifndef LF_RECYCLE_FROM_PAIR
+#define LF_RECYCLE_FROM_PAIR 1
+#endif
+// (opus, warp 8832b630) a recycle pass's LayerNorm of the last pass's pair read from the pair itself, before the pass's outer
+// sum overwrites it - the same values the copy into prevPair made before every recycle pass. Where the whole pair's LN fits
+// (not short of room), no MC dropout (its own branch), not in place, not sharded. --define=LF_RECYCLE_FROM_PAIR=0: the copy
+inline bool recycleFromPair(const Trunk& t) {
+  return LF_RECYCLE_FROM_PAIR && !t.inPlaceRecycle && !t.mcOn && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C);
+}
+// (claude #581) ...and then prevPair's only reader is pass 0's zero row, so it is allocated as that one row: (n x n - 1) x C
+// elements less a fold, 0.50 GB at 1,400 tokens in bf16. Not with MC dropout (a model with a rate: its passes read every row)
+// nor the trunk oracle's z_before_prev stage; a path that would read a whole prevPair stops loudly (prevRowWhole)
+inline bool prevPairOneRow(const Trunk& t) {
+  return t.mcThreshold == 0 && recycleFromPair(t) && !M.has("oracle.trunk.stages.z_before_prev");
+}
+inline void prevRowWhole(const Trunk& t, const char* where) {
+  if (!t.prevRow) return;
+  fprintf(stderr, "internal: %s needs the whole recycled pair, which was allocated as one row (--define=LF_RECYCLE_FROM_PAIR=0)\n", where);
+  lfExit(1);
+}
 // several GPUs on a sharded pair, short of room: this rank's share of the pair parked in host memory (PARK_HOST) and
 // its shared buffer given back - collective, every rank alike (the choice is the agreed room's) - and brought home
 inline LF_TLS size_t SHARE_PARKED = 0;          // (the shared buffer's bytes, while parked)
@@ -596,9 +617,13 @@ inline void usePair16(Trunk& t, bool on) {
   }
   // (made here whenever it is missing: a pair kept bf16 past the trunk - TRUNK_PAIR16 - gives prevPair back at the
   // trunk's end, and memset on the null pointer was "CUDA invalid argument" on every fold after the first)
-  if (!t.prevPair && !t.inPlaceRecycle)
-    t.prevPair = on ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(pc)) : poolAlloc(pc);
-  CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0, (sharded(t) ? heldPairs(t) * t.C : pc) * e, STREAM));
+  if (!t.prevPair && !t.inPlaceRecycle) {
+    t.prevRow = !sharded(t) && prevPairOneRow(t);
+    const size_t pe = t.prevRow ? (size_t)t.C : pc;
+    t.prevPair = on ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(pe)) : poolAlloc(pe);
+  }
+  CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0,
+                     (!t.inPlaceRecycle && t.prevRow ? (size_t)t.C : sharded(t) ? heldPairs(t) * t.C : pc) * e, STREAM));
 }
 // ...and back to f32 when the trunk is done: the heads, the diffusion and the confidence head read an f32 pair, and
 // the recycled pair is not needed again this fold
@@ -697,9 +722,11 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   // on a card short of room the recycled pair is the pair itself, re-embedded in place (embed): no second
   // pair-sized tensor - 9 GB at 4192 tokens - and the first pass starts from a zeroed pair
   t.inPlaceRecycle = shortPair(pairs, t.C);
-  t.prevPair = t.inPlaceRecycle ? nullptr : t.p16 ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(pairs * t.C)) : poolAlloc(pairs * t.C);
+  t.prevRow = !t.inPlaceRecycle && prevPairOneRow(t);
+  const size_t prevElems = t.prevRow ? (size_t)t.C : pairs * t.C;
+  t.prevPair = t.inPlaceRecycle ? nullptr : t.p16 ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(prevElems)) : poolAlloc(prevElems);
   t.prevSingle = dalloc((size_t)t.n * t.Cs);
-  CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0, pairs * t.C * e, STREAM));
+  CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0, (t.inPlaceRecycle ? pairs * t.C : prevElems) * e, STREAM));
   }
   CK(cudaMemsetAsync(t.prevSingle, 0, (size_t)t.n * t.Cs * 4, STREAM));
   if (targetFeatDev) {
@@ -1056,6 +1083,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     // protenix's MC dropout masks the projected term element by element, so it is projected into its own rows,
     // dropped, then added - not the first pass's broadcast row, nor projected straight into the pair
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
+    prevRowWhole(t, "the MC-dropout recycle term");
     const size_t rowsPer = std::max<size_t>(1, std::min(pairs, CHUNK / C));
     float* prev = scratch<float>("emb.prevproj", rowsPer * C);
     T* lnc = scratch<T>("emb.prevlnc", rowsPer * C);
@@ -1067,12 +1095,19 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
       WITH_PT(t.p16, pairAddK<PT, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(
         reinterpret_cast<float*>(reinterpret_cast<PT*>(t.pair) + r0 * C), prev, elems));
     }
+  } else if (t.pass > 0 && !tight && recycleFromPair(t)) {
+    // (the last pass's pair is t.pair until the outer sum below: its LN first, then the sum, then the projection added)
+    layerNormPairRows<T>(t.pair, t.p16, 0, ln, pairs, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
+    WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
+    onSeam("z_before_prev", t.pair, pairs * C);
+    linearIntoPair<T>(ln, t.pair, t.p16, 0, pairs, C, C, E + "prevEmbedding");
   } else if (t.pass == 0 && !M.has("oracle.trunk.stages.z_before_prev")) {
     float* prev0 = scratch<float>("emb.prev0", C);
     layerNormPairRows<T>(t.prevPair, t.p16, 0, ln, 1, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
     linear<T, float>(ln, prev0, 1, C, C, E + "prevEmbedding");
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C, prev0));
   } else {
+    prevRowWhole(t, "the copied recycle term");
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
     onSeam("z_before_prev", t.pair, pairs * C);
     for (size_t r0 = 0; r0 < pairs; r0 += per) {
