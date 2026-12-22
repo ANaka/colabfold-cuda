@@ -430,13 +430,13 @@ inline void medBias2Q(const Params& p, int sms) {
   else if (ef == 6) go(std::integral_constant<int, 6>{});
   else go(std::integral_constant<int, 0>{});
 }
-// OPUS f2c31a65: 2Q resident bias for 193..256 16-bit (4 tiles, L=200): NO_GATE, NST=4, QSLOTS=2, PIPE, PEAKS, PDL.
-template <int LAST>
+// 2Q resident bias for 193..256 (4 tiles, L=200): 16-bit (NO_GATE) & 8-bit (K8/Q8), NST=4, QSLOTS=2, PIPE, PEAKS, PRE_MASK, PDL.
+template <bool E8, int LAST>
 inline void shortBias200(const Params& p, unsigned blocks) {
-  using Layout = RBLay<4, 4, 32, false, true, false, true, false, 4, 0, true, false, false, false, 2, LAST>;
+  using Layout = RBLay<4, 4, 32, E8, true, E8, true, false, 4, 0, !E8, false, false, false, 2, LAST>;
   static_assert(Layout::BYTES <= 232448, "flash90 shortBias200 smem");
   auto go = [&](auto efTag) {
-    auto kernel = flash90K<4, 4, half, 1, 32, false, true, false, true, false, false, LAST < BK, 4, false, 0, LAST, true, false, false, false, false, true, decltype(efTag)::value>;
+    auto kernel = flash90K<4, 4, half, 1, 32, E8, true, E8, true, false, false, LAST < BK, 4, false, 0, LAST, !E8, false, false, false, false, true, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -444,8 +444,10 @@ inline void shortBias200(const Params& p, unsigned blocks) {
     }
     trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
-  if (p.approx) go(std::integral_constant<int, 17>{});
-  else          go(std::integral_constant<int, 0>{});
+  if constexpr (!E8) {
+    if (p.approx) { go(std::integral_constant<int, 17>{}); return; }
+  }
+  go(std::integral_constant<int, 0>{});
 }
 // OPUS ca76ec26 / 30143ced: Template-stack D=16 R=4 rows x TQ=2 query tiles (4D grouped K+V TMA, register Q/G, NST=4, QSLOTS=2, 198,752 B, EF14).
 template <int LAST, int EXP_FMA = 0>
@@ -1462,10 +1464,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (s200Qq && rb && sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= 193 && n <= 256 && nc <= sms && rg2 >= 1) {
           const int last = (n - 1) % BK + 1;
           const unsigned blocks = (unsigned)std::min((long long)nc * rg2, (long long)sms);
-          if (last <= 16) shortBias200<16>(p, blocks);
-          else if (last <= 32) shortBias200<32>(p, blocks);
-          else if (last <= 48) shortBias200<48>(p, blocks);
-          else shortBias200<BK>(p, blocks);
+          if (last <= 16) shortBias200<false, 16>(p, blocks);
+          else if (last <= 32) shortBias200<false, 32>(p, blocks);
+          else if (last <= 48) shortBias200<false, 48>(p, blocks);
+          else shortBias200<false, BK>(p, blocks);
           continue;
         }
         static const bool s600_4x2 = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
@@ -1640,6 +1642,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 p.mg  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims,  strides,  { (uint32_t)D, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
               }
               oddQueries<true>(p, qt1);
+              continue;
+            }
+            static const int s200_8Env = getenv("AF3_FL_200_8") ? atoi(getenv("AF3_FL_200_8")) : 1;
+            if (s200_8Env > 0 && rb && sms >= 114 && heads == 4 && n >= 193 && n <= 256 && nc <= sms && rg2 >= 1) {
+              const int last = (n - 1) % BK + 1;
+              const unsigned blocks = (unsigned)std::min((long long)nc * rg2, (long long)sms);
+              if (last <= 16) shortBias200<true, 16>(p, blocks);
+              else if (last <= 32) shortBias200<true, 32>(p, blocks);
+              else if (last <= 48) shortBias200<true, 48>(p, blocks);
+              else shortBias200<true, BK>(p, blocks);
               continue;
             }
             if (rb && n <= 512 && !(fl8_4x4_400On() && p.approx && n >= 385 && n <= 448)) {

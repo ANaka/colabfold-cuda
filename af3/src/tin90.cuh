@@ -39,7 +39,7 @@ struct Params {
   const float* bias;         // (AlphaFold 2's: the projection's [2 C], the gate's [2 C], the gating linear's [C], in the weights' column order; or null)
   int L, Lp, tilesRow, tiles; bool T;
   bool pk = false;
-  const uint4* lnhW = nullptr; float* lnhOut = nullptr; long long lnhStride = 0;
+  const uint4* lnhW = nullptr; float* lnhOut = nullptr; half* lnhOut16 = nullptr; long long lnhStride = 0;
   int pdlTrig = 0;
   int rowShift = 0;
   int edgeRot = 0;
@@ -565,11 +565,21 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
         if (row < p.L) {
           const size_t posA = p.T ? (size_t)jA * p.L + row : (size_t)row * p.L + jA;
           const size_t posB = p.T ? (size_t)jB * p.L + row : (size_t)row * p.L + jB;
+          if (p.lnhOut16) {
+            constexpr float L2E = 1.4426950408889634f;
 #pragma unroll
-          for (int nb = 0; nb < 2; ++nb) {
-            float* o = p.lnhOut + (size_t)(8 * nb + 2 * q) * (size_t)p.lnhStride;
-            if (jA < p.L) { o[posA] = la[nb][0]; o[(size_t)p.lnhStride + posA] = la[nb][1]; }
-            if (jB < p.L) { o[posB] = la[nb][2]; o[(size_t)p.lnhStride + posB] = la[nb][3]; }
+            for (int nb = 0; nb < 2; ++nb) {
+              half* o = p.lnhOut16 + (size_t)(8 * nb + 2 * q) * (size_t)p.lnhStride;
+              if (jA < p.L) { o[posA] = __float2half_rn(la[nb][0] * L2E); o[(size_t)p.lnhStride + posA] = __float2half_rn(la[nb][1] * L2E); }
+              if (jB < p.L) { o[posB] = __float2half_rn(la[nb][2] * L2E); o[(size_t)p.lnhStride + posB] = __float2half_rn(la[nb][3] * L2E); }
+            }
+          } else {
+#pragma unroll
+            for (int nb = 0; nb < 2; ++nb) {
+              float* o = p.lnhOut + (size_t)(8 * nb + 2 * q) * (size_t)p.lnhStride;
+              if (jA < p.L) { o[posA] = la[nb][0]; o[(size_t)p.lnhStride + posA] = la[nb][1]; }
+              if (jB < p.L) { o[posB] = la[nb][2]; o[(size_t)p.lnhStride + posB] = la[nb][3]; }
+            }
           }
         }
       }
@@ -1219,7 +1229,7 @@ inline const uint4* lnhPacked(const half* W, const float* g, const float* b) {
 struct LnhFuse {
   bool want = false;
   const half* W = nullptr; const float *g = nullptr, *b = nullptr;
-  float* out = nullptr; size_t stride = 0;
+  float* out = nullptr; half* out16 = nullptr; size_t stride = 0;
   std::function<void()> fork, standalone, deferredFork;
   int deferMode = 0;
 };
@@ -1243,7 +1253,7 @@ inline bool lnhTake(bool fuses, Params& p) {
   if (!LNH.want) return false;
   const uint4* w = fuses ? lnhPacked(LNH.W, LNH.g, LNH.b) : nullptr;
   if (!w) { lnhStandalone(); return false; }
-  p.lnhW = w; p.lnhOut = LNH.out; p.lnhStride = (long long)LNH.stride;
+  p.lnhW = w; p.lnhOut = LNH.out; p.lnhOut16 = LNH.out16; p.lnhStride = (long long)LNH.stride;
   return true;
 }
 struct LnhForkAfter {

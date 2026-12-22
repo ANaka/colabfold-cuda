@@ -7,6 +7,7 @@
 #include "tmpl64.cuh"
 #include "upswiglu90.cuh"
 #include "msapwa90.cuh"
+#include "st90.cuh"
 #include "sharded.cuh"
 #include "constraints.cuh"
 #include "../../cpp/featurise/msa_draw.h"
@@ -3695,6 +3696,12 @@ __global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int he
     for (int h = 0; h < heads; ++h) pl[(size_t)h * pairs + p] += b;
   }
 }
+inline bool st90Eligible(bool pair16, int n, int C, int heads, int d, const float* seqMask) {
+  static const int env = getenv("AF3_ST90") ? atoi(getenv("AF3_ST90")) : 1;
+  static const bool lnhOn = !(getenv("AF3_LNH90") && !atoi(getenv("AF3_LNH90")));
+  return env > 0 && lnhOn && hopperKernels() && pair16 && C == 128 && heads == 16 && d == 24 &&
+         (!seqMask || MASK_ALL_ONES) && (n & 7) == 0 && n >= std::max(64, h90Min()) && n <= 4096;
+}
 // phase 1: only the pair logits (the one read of the pair), returned; phase 2: the rest, from `plGiven` - the whole-pair
 // form's two halves, for the trunk's second stream (pairformerBlockAt)
 template <class T>
@@ -3814,22 +3821,34 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     return nullptr;
   }
   static LF_TLS size_t stPlStride = 0;
-  const size_t plStride = (pairs + 3) & ~size_t(3);
+  static LF_TLS bool stPl16 = false;
+  const bool useSt90 = std::is_same_v<T, half> && st90Eligible(pair16, n, C, heads, d, seqMask);
+  const size_t plStride = useSt90 ? ((pairs + 7) & ~size_t(7)) : ((pairs + 3) & ~size_t(3));
+  const size_t plElemsF32 = useSt90 ? ((plStride * heads + 1) >> 1) : (plStride * heads);
   static const bool stForkLong = !(getenv("AF3_ST_FORK_LONG") && !atoi(getenv("AF3_ST_FORK_LONG")));
-  const bool ownLogits = stForkLong && (phase == 1 || phase == 3) && sharedFamily("st.pl", plStride * heads * sizeof(float));
-  float* pl = phase == 2 ? plGiven : ownLogits ? scratchNamed<float>("st.pl.side", plStride * heads)
-                                               : scratch<float>("st.pl", plStride * heads);
+  const bool ownLogits = stForkLong && (phase == 1 || phase == 3) && sharedFamily("st.pl", plElemsF32 * sizeof(float));
+  float* pl = phase == 2 ? plGiven : ownLogits ? scratchNamed<float>("st.pl.side", plElemsF32)
+                                               : scratch<float>("st.pl", plElemsF32);
   if (phase == 3) {
     stPlStride = plStride == pairs ? 0 : plStride;
+    stPl16 = useSt90;
     return pl;
   }
   bool fused = false, extraFused = false;
   if (phase != 2) {
   stPlStride = 0;
+  stPl16 = false;
   if constexpr (std::is_same_v<T, half>) {
     if (C == 128 && heads == 16) {     // one kernel: LN, the projection, the head-major layout
-      if (lnh90::run(pair16, pair, W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"),
-                     Wh(B + ".singlePairLogitsProjection"), pl, pairs, extraBias, plStride)) {
+      if (useSt90) {
+        if (!lnh90::run16(pair16, pair, W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"),
+                          Wh(B + ".singlePairLogitsProjection"), reinterpret_cast<half*>(pl), pairs, extraBias, plStride)) {
+          fprintf(stderr, "st90: lnh90::run16 refused eligible single-track block (n=%d)\n", n); lfExit(1);
+        }
+        stPlStride = plStride == pairs ? 0 : plStride;
+        stPl16 = true;
+      } else if (lnh90::run(pair16, pair, W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"),
+                            Wh(B + ".singlePairLogitsProjection"), pl, pairs, extraBias, plStride)) {
         stPlStride = plStride == pairs ? 0 : plStride;
       } else {
         PAIR16 = pair16;
@@ -3876,6 +3895,18 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   linear<T, T>(nrm, qkvg, n, Cs, 4 * Wd, qkvgWeight(A, Cs, Wd, false));
   const size_t qbElems = vecQ ? (size_t)n * (Wd >> 3) : (size_t)n * Wd;
   if constexpr (std::is_same_v<T, half>) {
+    if (stPl16) {
+      if (!useSt90) { fprintf(stderr, "st90: half pair logits reached ineligible consumer (n=%d)\n", n); lfExit(1); }
+      stPl16 = false;
+      T* o = scratch<T>("st.o", (size_t)n * Wd);
+      if (!st90::run(qkvg, W(A + ".qBias"), reinterpret_cast<const half*>(pl), stPlStride ? stPlStride : pairs, o,
+                     n, heads, 1.f / sqrtf((float)d), gateBias)) {
+        fprintf(stderr, "st90: tu_run refused half pair logits (n=%d)\n", n); lfExit(1);
+      }
+      linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
+      singleTransition();
+      return nullptr;
+    }
     static const bool stFused = !(getenv("AF3_ST_FUSED") && !atoi(getenv("AF3_ST_FUSED")));
     static const bool stStream = !(getenv("AF3_ST_STREAM") && !atoi(getenv("AF3_ST_STREAM")));
     static const bool stPersOn = !(getenv("AF3_ST_PERS") && !atoi(getenv("AF3_ST_PERS")));
@@ -4024,10 +4055,14 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
       if (lnhTinWanted(C, extraBias, B)) {
         float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 3);
         const size_t pairs = (size_t)n * n;
+        const bool useSt90Tin = st90Eligible(PAIR16, n, C, (int)M.meta(B + ".singleAttention.heads"),
+                                             (int)M.meta(B + ".singleAttention.dimension"), seqMask);
         tin90::LNH.want = true;
         tin90::LNH.W = Wh(B + ".singlePairLogitsProjection");
         tin90::LNH.g = W(B + ".singlePairLogitsNormScale"); tin90::LNH.b = W(B + ".singlePairLogitsNormOffset");
-        tin90::LNH.out = pl; tin90::LNH.stride = (pairs + 3) & ~size_t(3);
+        tin90::LNH.out = useSt90Tin ? nullptr : pl;
+        tin90::LNH.out16 = useSt90Tin ? reinterpret_cast<half*>(pl) : nullptr;
+        tin90::LNH.stride = useSt90Tin ? ((pairs + 7) & ~size_t(7)) : ((pairs + 3) & ~size_t(3));
         tin90::LNH.fork = [=]() { forkRest(pl); };
         tin90::LNH.standalone = [=]() { forkRest(singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1)); };
         return;

@@ -17,6 +17,7 @@ struct Params {
   long long rows; int tiles;
 };
 
+template <bool OUT16 = false>
 __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
@@ -53,6 +54,7 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
   const uint64_t dw = desc(su(sW));
   const uint32_t wlo = (uint32_t)dw, whi = (uint32_t)(dw >> 32);
   float* Ys = reinterpret_cast<float*>(smem + Y_O + wg * YS);      // [16 heads][64 rows]
+  half* Ys16 = reinterpret_cast<half*>(smem + Y_O + wg * YS);      // [16 heads][64 rows] f16 (OUT16)
   for (int k = 0; k < nIter; ++k) {
     const int t = first + k * stride, s = wg * 2 + (k & 1);
     const uint32_t st = su(smem) + s * STG;
@@ -130,14 +132,22 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
 #pragma unroll
     for (int nb = 0; nb < 2; ++nb) {
       const int h = 8 * nb + 2 * q;
-      Ys[h * 64 + rl] = acc[4 * nb] + bA; Ys[(h + 1) * 64 + rl] = acc[4 * nb + 1] + bA;
-      Ys[h * 64 + rl + 8] = acc[4 * nb + 2] + bB; Ys[(h + 1) * 64 + rl + 8] = acc[4 * nb + 3] + bB;
+      if constexpr (OUT16) {
+        constexpr float L2E = 1.4426950408889634f;
+        Ys16[h * 64 + rl]       = __float2half_rn((acc[4 * nb]     + bA) * L2E);
+        Ys16[(h + 1) * 64 + rl] = __float2half_rn((acc[4 * nb + 1] + bA) * L2E);
+        Ys16[h * 64 + rl + 8]       = __float2half_rn((acc[4 * nb + 2] + bB) * L2E);
+        Ys16[(h + 1) * 64 + rl + 8] = __float2half_rn((acc[4 * nb + 3] + bB) * L2E);
+      } else {
+        Ys[h * 64 + rl] = acc[4 * nb] + bA; Ys[(h + 1) * 64 + rl] = acc[4 * nb + 1] + bA;
+        Ys[h * 64 + rl + 8] = acc[4 * nb + 2] + bB; Ys[(h + 1) * 64 + rl + 8] = acc[4 * nb + 3] + bB;
+      }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + wg);
     if (issuer) {
       asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                   :: "l"(&p.mo), "r"(su(Ys)), "r"(t * 64), "r"(0), "r"(0) : "memory");
+                   :: "l"(&p.mo), "r"(su(OUT16 ? (void*)Ys16 : (void*)Ys)), "r"(t * 64), "r"(0), "r"(0) : "memory");
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
   }
@@ -160,8 +170,25 @@ inline bool run(bool pair16, const float* x, const float* scale, const float* of
   p.gamma = scale; p.beta = offset; p.rowBias = rowBias; p.rows = (long long)rows; p.tiles = (int)((rows + 63) / 64);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(lnh90K, (size_t)SMEM, "lnh90::lnh90K"); attr = true; }
-  trunkPdlLaunch<6>(lnh90K, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SMEM, p);
+  if (!attr) { smemAttrNamed(lnh90K<false>, (size_t)SMEM, "lnh90::lnh90K"); attr = true; }
+  trunkPdlLaunch<6>(lnh90K<false>, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SMEM, p);
+  return true;
+}
+inline bool run16(bool pair16, const float* x, const float* scale, const float* offset, const half* W, half* out, size_t rows, const float* rowBias, size_t outStride) {
+  static const bool hopper = hopperKernels();
+  static const bool on = !(getenv("AF3_LNH90") && !atoi(getenv("AF3_LNH90")));
+  const size_t stride = outStride ? outStride : rows;
+  if (!on || !hopper || !pair16 || rows < (size_t)h90Min() * h90Min() || (stride & 7) || (rows >> 31)) return false;
+  Params p;
+  p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, { rows, (uint64_t)N, 1 }, { stride * 2, stride * N * 2 }, { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W, C, N), { (uint64_t)C, (uint64_t)N, 1 }, { (uint64_t)C * 2, (uint64_t)N * C * 2 },
+                    { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.gamma = scale; p.beta = offset; p.rowBias = rowBias; p.rows = (long long)rows; p.tiles = (int)((rows + 63) / 64);
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  static LF_TLS bool attr16 = false;
+  if (!attr16) { smemAttrNamed(lnh90K<true>, (size_t)SMEM, "lnh90::lnh90K<f16>"); attr16 = true; }
+  trunkPdlLaunch<6>(lnh90K<true>, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SMEM, p);
   return true;
 }
 inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias) {
