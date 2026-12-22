@@ -717,7 +717,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     auto ln = SCRATCH.find("conf.ln");
     if (ln != SCRATCH.end() && ln->second.first) return false;     // (held from the sample before: they fitted)
     size_t f, tt; deviceMemInfo(&f, &tt);
-    return f < pairs * ((size_t)C + 2 * 64 + 4) * sizeof(float) + spareKept(tt, 20);    // (LN, two sets of logits, the maps)
+    // (LN, two sets of logits, the maps; and the symmetrised pair a PDE projected from z + z^T reads: conf.sym)
+    const size_t wide = needPde && M.flag("trunk.dialect.preSymmetrisedPde") ? 2 * (size_t)C : (size_t)C;
+    return f < pairs * (wide + 2 * 64 + 5) * sizeof(float) + spareKept(tt, 20);
   }();
   if (shortPair(pairs, C) || headsTight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "p16." });
   memReport("confidence: blocks done");
