@@ -81,7 +81,7 @@ struct ParamsGG {
   // out once more as e4m3 V^T (mv8t, toutGin90K's row layout). The bias's (i, j) roles flip with p.swap on the host
   bool tt = false, v8t = false, tto = false, v8only = false;   // (tto: TT tiles b-fastest - concurrent tiles share an a-block: AF3_GG_TTO)
   CUtensorMap mk8t;     // (K8T: e4m3 K; Blk32K when !K8: f16 [rg4*4+h][8*T][64][32] SW64)
-  int k8tT = 0; bool k8tOn = false, kv8p = false;
+  int k8tT = 0; bool k8tOn = false, kv8p = false, qPk = false;
   bool blk32kOn = false, blk32kOnly = false;
   uint32_t v8sc = 0x4c004c00u;
   int x8 = 0;           // (#438B: gathered input is e4m3 [rows][n][128], 8 KiB SW128 TMA, 16B private LDSM order)
@@ -914,15 +914,18 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       if (K8 && (blk == 1 || (Q8 && blk == 0))) {
         const float sc8 = blk ? 4.f : p.q8s;
         const uint32_t sw = (uint32_t)(rl & 7);
+            const bool pkQ = blk == 0 && p.qPk;   // (fable #664b: [head][pos][32], 32-byte swizzle)
+            const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
         const bool k8t = blk == 1 && p.v8t && p.k8tOn && !(EDGE && isEdge), skipOld = k8t && p.v8only;
         if (!skipOld) {
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
-          const uint32_t off = (((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
+          const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
+                                     : ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
           const __nv_fp8x2_e4m3 e0(make_float2(sc8 * acc[4 * nb],     sc8 * acc[4 * nb + 1])),
                                 e1(make_float2(sc8 * acc[4 * nb + 2], sc8 * acc[4 * nb + 3]));
-          *reinterpret_cast<uint16_t*>(Ys + rl * 128 + off)       = *reinterpret_cast<const uint16_t*>(&e0);
-          *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 128 + off) = *reinterpret_cast<const uint16_t*>(&e1);
+          *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = *reinterpret_cast<const uint16_t*>(&e0);
+          *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = *reinterpret_cast<const uint16_t*>(&e1);
         }
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -936,10 +939,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                   tma3StoreHint(&p.mo8Edge, su(Ys) + (uint32_t)(r * 2048), 256 * blk, ar + r, b0, qkvPol);
               }
             } else {
-              tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+              { if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol); }
             }
           } else {
-            tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+            { if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol); }
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           if constexpr (DYN) {
@@ -1155,18 +1162,21 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             const float sc8 = blk ? 4.f : p.q8s;
             const uint32_t scH = packH(sc8, sc8);
             const uint32_t sw = (uint32_t)(rl & 7);
+            const bool pkQ = blk == 0 && p.qPk;   // (fable #664b: [head][pos][32], 32-byte swizzle)
+            const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
             const bool k8t = blk == 1 && p.v8t && p.k8tOn && !(EDGE && isEdge), skipOld = k8t && p.v8only;
             if (!skipOld) {
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
-                const uint32_t off = (((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
+                const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
+                                     : ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
                 uint32_t h0, h1; uint16_t e0, e1;
                 asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scH));
                 asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scH));
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(h0));
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(h1));
-                *reinterpret_cast<uint16_t*>(Ys + rl * 128 + off)       = e0;
-                *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 128 + off) = e1;
+                *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
+                *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
               }
             }
             asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -1180,10 +1190,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                       tma3StoreHint(&p.mo8Edge, su(Ys) + (uint32_t)(r * 2048), 256 * blk, ar + r, b0, qkvPol);
                   }
                 } else {
-                  tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+                  { if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol); }
                 }
               } else {
-                tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+                { if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+              else tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol); }
               }
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
               if constexpr (DYN) {
@@ -1573,6 +1587,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const fl90::GateOut& go = fl90::GATE_OUT;
   fl90::V8T_BUF = nullptr;   // (PV8T: only this call's own V^T reaches the column flash)
   fl90::Q_COMPACT = false;   // (#342: likewise its own dense Q)
+  fl90::Q_PACKED = false;
   fl90::V8T_ONLY = false;
   fl90::V8T_BIAST = false;
   fl90::BIAST16 = false;
@@ -1914,6 +1929,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
             p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 128, (uint64_t)n, (uint64_t)n },
                                { 128, (uint64_t)n * 128 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
             fl90::Q_COMPACT = true;
+            if (fl90::qPackedOn(n) && !useEdge) {   // (fable #664b)
+              p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)n, (uint64_t)n, 4 },
+                                 { 32, (uint64_t)n * 32, (uint64_t)n * n * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
+              p.qPk = true; fl90::Q_PACKED = true;
+            }
           }
         }
       } else if (wantBlk32k) {

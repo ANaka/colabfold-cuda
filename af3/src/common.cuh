@@ -217,6 +217,19 @@ inline LF_TLS bool BLK32K_ONLY = false;
 //  (8a KV8P + V^T-only, 16-bit Blk32K-only), it writes them dense instead: e4m3 128 B / f16 256 B a pair; =2 also puts the
 //  K/V scratch right after them in the same buffer (no second allocation). Set by the producer, taken (and cleared) by runR.)
 inline LF_TLS bool Q_COMPACT = false;
+// (fable #664b: the dense e4m3 queries stored head-major, [head][row][pos][32]. Interleaved, the four heads' 32 B cells
+// share a 128 B line and four CTAs (one a head) each fetch it: 251 MB of Q cost 0.50 GB of DRAM reads a launch at 1,400
+// tokens; as 2 KiB runs a head they cost about their size. GH200 1,400 8a2, same bytes: trunk of 3 passes 1487.2 ->
+// 1480.5 ms; level at 1,000. Set by the producer beside Q_COMPACT, taken and cleared by runR; only the 4x4 V^T stream
+// kernel reads it - any other reader of a packed buffer exits)
+inline LF_TLS bool Q_PACKED = false;
+// (the gate: from LO tokens up - AF3_Q_PACKED=0 off, =n another first length, 1 = every length the layout can serve.
+// Whole 8-row groups only: a head's rows follow the previous head's at once, so the reader's second 4-row box must
+// never run past row n. No edge tiles (tail 0 or > 32), the 4x4 reader's lengths (key tiles % 4 != 1, 961..1,408))
+inline bool qPackedOn(int n) {
+  static const int lo = getenv("AF3_Q_PACKED") ? atoi(getenv("AF3_Q_PACKED")) : 1345;
+  return lo > 0 && n >= lo && n >= 961 && n <= 1408 && (n & 7) == 0 && ((n + 63) / 64) % 4 != 1 && ((n % 64) == 0 || (n % 64) > 32);
+}
 inline int compactQEnv() { static const int v = getenv("AF3_COMPACT_Q") ? atoi(getenv("AF3_COMPACT_Q")) : 3; return v; }
 inline int blk32kEnv() { static const int v = getenv("AF3_BLK32K") ? atoi(getenv("AF3_BLK32K")) : 1; return v; }
 inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") && !atoi(getenv("AF3_BLK32K_ONLY"))); return v; }

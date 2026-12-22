@@ -339,6 +339,7 @@ struct Params {
   CUtensorMap mk8t;          // (K8T, #332) the producer's e4m3 K blocks [rg][h][t][4 rows][64 keys][32 B]: box {32, 256, 1}, 32B swizzle
   CUtensorMap mv8t;          // (PV8T, #323) toutGin's e4m3 V^T tiles [row][tile * 128 + h * 32 + d][64 keys, permuted]: box {64, 32, 1}, 64B swizzle
   bool pv8t = false;
+  int qHp = 0;               // (fable #664b: packed dense Q - a head's rows start qHp rows after the previous head's; 0: interleaved)
   void* out; const float* qBias;
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale, outSc;
@@ -6631,14 +6632,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
           if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
           barExpect(qFull, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
-          tma3(qDst,              &p.mq8, qFull, h * D, q0,          row0);
-          tma3(qDst + Q_TILE,     &p.mq8, qFull, h * D, q0 + BQ,     row0);
+          tma3(qDst,              &p.mq8, qFull, (p.qHp ? 0 : h * D), q0,          row0 + h * p.qHp);
+          tma3(qDst + Q_TILE,     &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + BQ,     row0 + h * p.qHp);
           if (P8 && isPair) {   // (slots [q0 | q0 + 1] of rows 0..3, then of rows 4..7)
-            tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0,      row0 + 4);
-            tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + BQ, row0 + 4);
+            tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0,      row0 + 4 + h * p.qHp);
+            tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + BQ, row0 + 4 + h * p.qHp);
           } else {
-            tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
-            if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
+            tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + 2 * BQ, row0 + h * p.qHp);
+            if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + 3 * BQ, row0 + h * p.qHp);
           }
         }
       }
@@ -6651,14 +6652,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         barExpect(qFull, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
-        tma3(qDst,          &p.mq8, qFull, h * D, q0,      row0);
-        tma3(qDst + Q_TILE, &p.mq8, qFull, h * D, q0 + BQ, row0);
+        tma3(qDst,          &p.mq8, qFull, (p.qHp ? 0 : h * D), q0,      row0 + h * p.qHp);
+        tma3(qDst + Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + BQ, row0 + h * p.qHp);
         if (P8 && isPair) {   // (slots [q0 | q0 + 1] of rows 0..3, then of rows 4..7)
-          tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0,      row0 + 4);
-          tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + BQ, row0 + 4);
+          tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0,      row0 + 4 + h * p.qHp);
+          tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + BQ, row0 + 4 + h * p.qHp);
         } else {
-          tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
-          if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
+          tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + 2 * BQ, row0 + h * p.qHp);
+          if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + 3 * BQ, row0 + h * p.qHp);
         }
         const uint32_t stgBytes = P8 ? (uint32_t)(4 * BIAS_B + K_BLK) + V_TX   // (P8: 4 bias + one box, or 2 bias + two boxes - the same bytes)
                                     : (isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG) - (uint32_t)V_BLK + V_TX;
@@ -7968,6 +7969,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   BLK32K_ONLY = false;
   const bool qCompact = Q_COMPACT;   // (#342: the producer wrote the queries dense - only the KV8P / Blk32K kernels read them so;
   Q_COMPACT = false;                 //  every other kernel leaves the V^T-only / Blk32K-only guard untaken and the group runs again)
+  const bool qPacked = Q_PACKED;     // (fable #664b)
+  Q_PACKED = false;
   const bool biasTArmed = V8T_BIAST && v8tBuf;   // (#333: the column producer wrote its bias transposed - only a BT kernel reads it right)
   V8T_BIAST = false;
   // (fable, #333 for 16-bit: a transposed 16-bit column bias - every launch of this call must be a BT kernel)
@@ -8391,6 +8394,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               static const int fl4x4Env8 = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
               auto armV8T = [&](int lvl) {   // (PV8T: the producer's e4m3 V^T tiles of this attention, if it wrote them)
                 p.pv8t = false; p.biasT = false; p.kv8p = false; p.kv8pAtRg = 0;
+                p.qHp = 0;
                 if (v8tBuf && v8tL == n && rows == (size_t)n && pv8Level() >= lvl && pvHaccMode8 == 3 && p.use195 && p.outSc == 1.f) {
                   if (kv8pOn(n)) {
                     if ((at & 3) != 0) return;
@@ -8398,6 +8402,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     p.k8t = true; p.kv8p = true; p.kv8pAtRg = (int)(at >> 2);
                     p.mk8t = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, v8tBuf, { 128, 128 * RT, 4 },
                                      { 128, 16384 * RT }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, kvL2);
+                    if (qCompact && qPacked) {   // (fable #664b: [head][row][pos][32]; this slice's rows of head h at row h * n + row)
+                      p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<const uint8_t*>(qkvg) + at * n * 32,
+                                      { 32, (uint64_t)n, (uint64_t)3 * n + r }, { 32, (uint64_t)n * 32 }, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
+                      p.qHp = n;
+                    } else
                     if (qCompact)
                       p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<const uint8_t*>(qkvg) + at * n * 128,
                                       { 128, (uint64_t)n, r }, { 128, (uint64_t)n * 128 }, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
@@ -8417,9 +8426,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               };
               const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1) || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n) || s8Q4(n)))) &&
                                     fl4x3Env8 <= 0 && pvHaccMode8 >= 1 && (n >= 769 || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n)) && n <= flFastMax(true);
+              if (qPacked && !use4x4_8) { fprintf(stderr, "flash90: packed Q (AF3_Q_PACKED) has no reader for %d tokens\n", n); lfExit(1); }
               if (use4x4_8) {
                 PV_HACC_USED = true;
                 armV8T(3);
+                if (qPacked && !p.qHp) { fprintf(stderr, "flash90: packed Q (AF3_Q_PACKED) not taken at %d tokens\n", n); lfExit(1); }
                 p.out8 = GATE_OUT.out8Want && GATE_OUT.in && !GATE_OUT.out && at == 0 && r == rows && rows == (size_t)n && heads == 4 && D == 32;
                 if (p.out8) GATE_OUT.out8 = true;
                 const int nTri = (4 - (qt1 % 4)) % 4;

@@ -1796,7 +1796,19 @@ inline int mode8() { static const int m = getenv("AF3_TMPL64_8B") ? atoi(getenv(
 inline bool out8Env() { static const bool v = !(getenv("AF3_TMPL64_8B_OUT8") && !atoi(getenv("AF3_TMPL64_8B_OUT8"))); return v; }
 inline bool real8Env() { static const bool v = getenv("AF3_TMPL64_8B_REAL") && atoi(getenv("AF3_TMPL64_8B_REAL")) > 0; return v; }
 inline bool pathEnv() { static const bool v = getenv("AF3_TMPL_PATH") && atoi(getenv("AF3_TMPL_PATH")) > 0; return v; }
+// (AF3_TMPL64_POISON=1, a diagnostic: every scratch region of the two drivers below is filled with 0xFF bytes - NaN as bf16,
+// f16 and e4m3 - right before its writer, so a read of a cell nothing wrote shows in the first fold, whatever was there)
+inline bool poisonEnv() { static const bool v = getenv("AF3_TMPL64_POISON") && atoi(getenv("AF3_TMPL64_POISON")) > 0; return v; }
+inline void poison(void* p, size_t bytes) { if (poisonEnv()) CK(cudaMemsetAsync(p, 0xFF, bytes, STREAM)); }
 inline bool eight() { return fp8TriHopper() && mode() != 3; }      // (the 8-bit arm, and not forced onto the 16-bit kernels)
+// (the 8-bit arm at a length its 8-bit kernels do not take - 200 tokens, off the attention's 4x4 window: the 16-bit kernels
+// below in place of tpad where measured faster. Jobs without a real template only, as tpad. AF3_TMPL64_FALL16=0: tpad as
+// before; =lo:hi: another window)
+inline bool fall16(int n) {
+  static const int lo = [] { const char* e = getenv("AF3_TMPL64_FALL16"); return e ? atoi(e) : 193; }();
+  static const int hi = [] { const char* e = getenv("AF3_TMPL64_FALL16"); const char* c = e ? strchr(e, ':') : nullptr; return c ? atoi(c + 1) : (e ? 0 : 576); }();
+  return lo > 0 && n >= lo && n <= hi;
+}
 // The preflight, asked before anything is written: the 8-bit kernels write ONLY the dense e4m3 Q and the packed K / V^T
 // tiles, which only the 4x4 V^T stream form of the attention reads (flash90 runR: armV8T(3) under use4x4_8). So the length
 // must be one that form takes by the attention's own predicates (common.cuh v8tWindow at PV8 level 3..4 = the 4x4 window
@@ -1821,7 +1833,7 @@ inline bool on(const Trunk& t, const std::string& P, int nb, int Ct, int Cq, boo
   // (8-bit level 2: this path's 16-bit kernels lose to the padded 128-channel e4m3 chain (tpad) there, +2.5 ms of trunk at
   // 600 tokens R10 on a GH200 - AF3_TMPL64=3 still takes them in both modes. #656-8b: the 8-bit kernels where ok8 allows;
   // anything else keeps tpad, decided here)
-  if (eight() && !ok8(t, P)) return false;
+  if (eight() && !ok8(t, P) && !(fall16(t.n) && (real8Env() || tpad::noTemplate(P)))) return false;
   static const int maxN = getenv("AF3_TMPL64_MAXN") ? atoi(getenv("AF3_TMPL64_MAXN")) : 1408;    // (1.524 GB of scratch at 1,400 with alias on, 2.282 GB off; not sized past it)
   if (t.n < 128 || t.n > maxN || !hopperKernels() || !bf16Tensor() || !MASK_ALL_ONES) return false;
   if (RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED || tin90::LNH.want || M.flag("trunk.dialect.parallelPairformer")) return false;
@@ -1945,24 +1957,32 @@ inline void run8(Trunk& t, float* act, size_t pairs, const std::string& P, int n
     const std::string B = P + "blocks." + std::to_string(blk);
     const std::string TO = B + ".triangleMultiplicationOutgoing", TI = B + ".triangleMultiplicationIncoming";
     const std::string A1 = B + ".pairAttention1", A2 = B + ".pairAttention2", TR = B + ".pairTransition";
+    poison(a, cs * 64); poison(b, cs * 64);
     tmpl64_8b::launchTin64_8(p64, Wh(TO + ".projection"), Wh(TO + ".gate"), W(TO + ".leftNormInputScale"), W(TO + ".leftNormInputOffset"),
                              a, b, n, Lp, cs, false);
+    poison(pr, cs * 64 * 2);
     triContractTN(Lp, cs, 64, alpha, b, a, pr, true, n, false, mC);             // (prod_T, as the fused 128-channel chain's)
+    poison(a, cs * 64); poison(b, cs * 64);
     tmpl64_8b::launchToutgTin64_8(pr, p64, W(TO + ".centerNormScale"), W(TO + ".centerNormOffset"), Wh(TO + ".outputProjection"),
                                   W(TO + ".leftNormInputScale"), W(TO + ".leftNormInputOffset"), Wh(TO + ".gatingLinear"),
                                   Wh(TI + ".projection"), Wh(TI + ".gate"), W(TI + ".leftNormInputScale"), W(TI + ".leftNormInputOffset"),
                                   a, b, n, Lp, cs);
+    poison(pr, cs * 64 * 2);
     triContractTN(Lp, cs, 64, alpha, b, a, pr, true, n, false, mC);             // (transposed planes: the natural product)
+    poison(q8, qBytes + kvBytes); poison(bias, (size_t)4 * n * stride * 2);
     tmpl64_8b::launchToutGin64_8(pr, p64, W(TI + ".centerNormScale"), W(TI + ".centerNormOffset"), Wh(TI + ".outputProjection"),
                                  W(TI + ".leftNormInputScale"), W(TI + ".leftNormInputOffset"), Wh(TI + ".gatingLinear"),
                                  W(A1 + ".actNormScale"), W(A1 + ".actNormOffset"),
                                  Wh(A1 + ".qProjection"), Wh(A1 + ".kProjection"), Wh(A1 + ".vProjection"), Wh(A1 + ".gatingQuery"),
                                  Wh(A1 + ".pairBiasProjection"), q8, kv8, bias, q8s, n, Lp, cs, stride);
+    poison(gath, 256 * pairs);
     o8Row = attend();
+    poison(q8, qBytes + kvBytes); poison(bias, (size_t)4 * n * stride * 2);
     tmpl64_8b::launchGoutgGin64_8(gath, o8Row, p64, W(A1 + ".actNormScale"), W(A1 + ".actNormOffset"), Wh(A1 + ".gatingQuery"),
                                   Wh(A1 + ".outputProjection"), W(A2 + ".actNormScale"), W(A2 + ".actNormOffset"),
                                   Wh(A2 + ".qProjection"), Wh(A2 + ".kProjection"), Wh(A2 + ".vProjection"), Wh(A2 + ".gatingQuery"),
                                   Wh(A2 + ".pairBiasProjection"), q8, kv8, bias, q8s, n, stride, t.swap);
+    poison(gath, 256 * pairs);
     o8Col = attend();
     tmpl64_8b::launchGoutTrans64_8(gath, o8Col, p64, W(A2 + ".actNormScale"), W(A2 + ".actNormOffset"), Wh(A2 + ".gatingQuery"),
                                    Wh(A2 + ".outputProjection"), W(TR + ".inputLayerNormScale"), W(TR + ".inputLayerNormOffset"),
@@ -1988,7 +2008,7 @@ inline void run8(Trunk& t, float* act, size_t pairs, const std::string& P, int n
 // (inBf16: the entry kernel has written the bf16 activation; outBf16: the exit kernel reads it - no casts)
 template <class T>
 inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb, bool inBf16 = false, bool outBf16 = false) {
-  if (eight()) { run8<T>(t, act, pairs, P, nb, inBf16, outBf16); return; }
+  if (eight() && ok8(t, P)) { run8<T>(t, act, pairs, P, nb, inBf16, outBf16); return; }
   using B16 = __nv_bfloat16;
   const int n = t.n;
   const int Lp = trianglePlaneSize(n, 64);
@@ -2022,25 +2042,33 @@ inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb
     const std::string B = P + "blocks." + std::to_string(blk);
     const std::string TO = B + ".triangleMultiplicationOutgoing", TI = B + ".triangleMultiplicationIncoming";
     const std::string A1 = B + ".pairAttention1", A2 = B + ".pairAttention2", TR = B + ".pairTransition";
+    poison(a, cs * 64 * 2); poison(b, cs * 64 * 2);
     tmpl64::launchTin64(p64, Wh(TO + ".projection"), Wh(TO + ".gate"), W(TO + ".leftNormInputScale"), W(TO + ".leftNormInputOffset"),
                         a, b, n, Lp, false);
+    poison(pr, cs * 64 * 2);
     triContractTN(Lp, cs, 64, alpha, b, a, pr, false, 0, false, mC);            // (prod_T, as the fused 128-channel chain's)
+    poison(a, cs * 64 * 2); poison(b, cs * 64 * 2);
     tmpl64::launchToutgTin64(pr, p64, W(TO + ".centerNormScale"), W(TO + ".centerNormOffset"), Wh(TO + ".outputProjection"),
                              W(TO + ".leftNormInputScale"), W(TO + ".leftNormInputOffset"), Wh(TO + ".gatingLinear"),
                              Wh(TI + ".projection"), Wh(TI + ".gate"), W(TI + ".leftNormInputScale"), W(TI + ".leftNormInputOffset"),
                              a, b, n, Lp);
+    poison(pr, cs * 64 * 2);
     triContractTN(Lp, cs, 64, alpha, b, a, pr, false, 0, false, mC);            // (transposed planes: the natural product)
+    poison(qkvg, pairs * 256 * 2); poison(bias, (size_t)4 * n * stride * 2);
     tmpl64::launchToutGin64(pr, p64, W(TI + ".centerNormScale"), W(TI + ".centerNormOffset"), Wh(TI + ".outputProjection"),
                             W(TI + ".leftNormInputScale"), W(TI + ".leftNormInputOffset"), Wh(TI + ".gatingLinear"),
                             W(A1 + ".actNormScale"), W(A1 + ".actNormOffset"),
                             Wh(A1 + ".qProjection"), Wh(A1 + ".kProjection"), Wh(A1 + ".vProjection"), Wh(A1 + ".gatingQuery"),
                             Wh(A1 + ".pairBiasProjection"), qkvg, bias, n, Lp, stride);
+    poison(gath, pairs * 64 * 2);
     if (!flashGrid2RDirect<half>(qkvg, bias, stride, nullptr, gath, n, 4, 16, (size_t)n, 0.25f, false)) {
       fprintf(stderr, "t64: no D16 attention for %d tokens\n", n); lfExit(1);
     }
+    poison(qkvg, pairs * 256 * 2); poison(bias, (size_t)4 * n * stride * 2);
     tmpl64::launchGoutgGin64(gath, p64, Wh(A1 + ".outputProjection"), W(A2 + ".actNormScale"), W(A2 + ".actNormOffset"),
                              Wh(A2 + ".qProjection"), Wh(A2 + ".kProjection"), Wh(A2 + ".vProjection"), Wh(A2 + ".gatingQuery"),
                              Wh(A2 + ".pairBiasProjection"), qkvg, bias, n, stride, t.swap);
+    poison(gath, pairs * 64 * 2);
     if (!flashGrid2RDirect<half>(qkvg, bias, stride, nullptr, gath, n, 4, 16, (size_t)n, 0.25f, false)) {
       fprintf(stderr, "t64: no D16 attention for %d tokens\n", n); lfExit(1);
     }
@@ -2210,7 +2238,7 @@ void templateEmbedding(Trunk& t, float* out) {
                         && !(M.flag("trunk.dialect.chaiTemplates") && (M.has(S + "coverageMask2d") || M.has(S + "pseudoBetaMask2d")))
                         && lenW(P + "outputLinear") == (size_t)Ct * Cq;
     if (t64::pathEnv()) fprintf(stderr, "template path: slot %d %s (n=%d, entry %d, exit %d)\n", k,
-                                run64 ? (t64::eight() ? "t64-8b" : "t64") : padRun ? "tpad" : "old", t.n, (int)entry64, (int)exit64);
+                                run64 ? (t64::eight() && t64::ok8(t, P) ? "t64-8b" : "t64") : padRun ? "tpad" : "old", t.n, (int)entry64, (int)exit64);
     if (run64) t64::run<T>(t, act, pairs, P, nb, entry64, exit64);
     if (padRun) tpad::run<T>(t, act, pairs, P, nb, entry64, exit64);
     for (int b = 0; b < (padRun || run64 ? 0 : nb); ++b) {
