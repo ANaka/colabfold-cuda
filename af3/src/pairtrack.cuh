@@ -2273,6 +2273,7 @@ struct GridJoinState {
   __nv_bfloat16* g16 = nullptr;
   size_t colOff = 0;
   float sc8 = 4.f;
+  size_t rows = 0;      // the rows a chunk the first half settled on; the second takes the same
 };
 inline LF_TLS GridJoinState GRID_JOIN;
 
@@ -2528,7 +2529,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // (the joined pair of attentions writes both halves of one gathered tensor, so it wants every row in one chunk: under the
   // cap below that ended at 724 tokens, 2^19 pairs)
   size_t maxR = GRID_JOIN.want ? (size_t)n : shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
-  R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+  // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
+  if (GRID_JOIN.want && GRID_JOIN.rows) R = GRID_JOIN.rows;
+  else R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+  if (GRID_JOIN.want) GRID_JOIN.rows = R;
   float scale = 1.f / sqrtf((float)D);
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
@@ -2744,7 +2748,7 @@ inline bool gridAttentionJoined256(float* src, float* dst, const float* mask, in
     RESIDUAL_UNTRANSPOSED = false;
     gridAttention<half>(src, mask, n, C, heads, D, preRow, false, swapBias);
     const bool ok1 = GRID_JOIN.done8;
-    GRID_JOIN = GridJoinState{true, false, false, g8, nullptr, (size_t)Wd, std::get<3>(entry)};
+    GRID_JOIN = GridJoinState{true, false, false, g8, nullptr, (size_t)Wd, std::get<3>(entry), GRID_JOIN.rows};
     RESIDUAL_UNTRANSPOSED = true;
     gridAttention<half>(src, mask, n, C, heads, D, preCol, true, swapBias);
     const bool ok2 = GRID_JOIN.done8;
@@ -2781,7 +2785,7 @@ inline bool gridAttentionJoined256(float* src, float* dst, const float* mask, in
   RESIDUAL_UNTRANSPOSED = false;
   gridAttention<half>(src, mask, n, C, heads, D, preRow, false, swapBias);
   const bool ok1 = GRID_JOIN.done16;
-  GRID_JOIN = GridJoinState{true, false, false, nullptr, g16, (size_t)Wd, 0.f};
+  GRID_JOIN = GridJoinState{true, false, false, nullptr, g16, (size_t)Wd, 0.f, GRID_JOIN.rows};
   RESIDUAL_UNTRANSPOSED = true;
   gridAttention<half>(src, mask, n, C, heads, D, preCol, true, swapBias);
   const bool ok2 = GRID_JOIN.done16;
