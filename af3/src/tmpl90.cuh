@@ -33,9 +33,9 @@ TR90_DEVI uint32_t packH2(float a, float b) {
 #endif
 
 // Fused template entry: pair BF16 [pairs, 128] -> LN(128) -> FP16 * W_zProj [128, 64] + optional (row[j] + col[i])
-// -> Pad=true: duplicated BF16 [pairs, 128]; Pad=false: FP32 [pairs, 64].
+// -> OutMode=0: FP32 [pairs, 64]; OutMode=1: duplicated BF16 [pairs, 128]; OutMode=2: native BF16 [pairs, 64].
 // 256 threads (2 WGs), ~49 KB SMEM.
-template <bool Pad>
+template <int OutMode>
 __global__ void __launch_bounds__(256, 2)
 entryProj64K(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ gamma, const float* __restrict__ beta,
              const half* __restrict__ wKM, const float* __restrict__ row, const float* __restrict__ col,
@@ -59,6 +59,7 @@ entryProj64K(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ g
     *reinterpret_cast<uint4*>(sW + ks * 8192 + nr * 128 + ((cc ^ (nr & 7)) << 4)) = wv;
   }
   if (tid < 128) { sG[tid] = gamma[tid]; sB[tid] = beta[tid]; }
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   float gm[8], bt[8];
 #pragma unroll
@@ -136,7 +137,7 @@ entryProj64K(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ g
     const int i1 = (r1 < total) ? (int)(r1 / (size_t)n) : 0;
     const int j1 = (r1 < total) ? (int)(r1 - (size_t)i1 * (size_t)n) : 0;
     tr90::barSync(1 + wg);
-    if constexpr (Pad) {
+    if constexpr (OutMode == 1 || OutMode == 2) {
       __nv_bfloat16* sOutB = reinterpret_cast<__nv_bfloat16*>(sXwg);
 #pragma unroll
       for (int nb = 0; nb < 8; ++nb) {
@@ -171,9 +172,13 @@ entryProj64K(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ g
           const int nb = idx & 7;
           const int snb = nb ^ (r & 7);
           const uint4 bv = *reinterpret_cast<const uint4*>(sOutB + r * 64 + snb * 8);
-          uint4* dst = reinterpret_cast<uint4*>(out) + rGlob * 16;
-          dst[nb] = bv;
-          dst[8 + nb] = bv;
+          if constexpr (OutMode == 1) {
+            uint4* dst = reinterpret_cast<uint4*>(out) + rGlob * 16;
+            dst[nb] = bv;
+            dst[8 + nb] = bv;
+          } else {
+            reinterpret_cast<uint4*>(out)[rGlob * 8 + nb] = bv;
+          }
         }
       }
     } else {
@@ -247,6 +252,7 @@ exitProj64K(const InT* __restrict__ in, const float* __restrict__ scale, const f
     *reinterpret_cast<uint4*>(sW + nr * 128 + ((cc ^ (nr & 7)) << 4)) = wv;
   }
   if (tid < 64) { sG[tid] = scale[tid]; sB[tid] = offset[tid]; }
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
 
   uint8_t* sXwg = sX + wg * 16384;
@@ -365,16 +371,16 @@ inline int smCount() {
   return sms;
 }
 
-template <bool Pad>
+template <int OutMode>
 inline void launchEntryProj64(const __nv_bfloat16* pair, const float* gamma, const float* beta,
                               const half* W, const float* row, const float* col, void* out, int n) {
   constexpr size_t SMEM = 49152 + 1024;
   static LF_TLS bool ready = false;
-  if (!ready) { CK(cudaFuncSetAttribute(entryProj64K<Pad>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+  if (!ready) { CK(cudaFuncSetAttribute(entryProj64K<OutMode>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
   const half* wKM = ptc::kMajor(W, 128, 64);
   const int tiles = (int)(((size_t)n * n + 127) / 128);
   const int grid = std::min(tiles, smCount() * 2);
-  entryProj64K<Pad><<<(unsigned)grid, 256, SMEM, STREAM>>>(pair, gamma, beta, wKM, row, col, out, n, tiles);
+  entryProj64K<OutMode><<<(unsigned)grid, 256, SMEM, STREAM>>>(pair, gamma, beta, wKM, row, col, out, n, tiles);
 }
 
 template <class InT, int Stride>

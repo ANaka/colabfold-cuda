@@ -3,6 +3,8 @@
 #pragma once
 #include "pairtrack.cuh"
 #include "tmpl90.cuh"
+#define TMPL64_AF3_HOST
+#include "tmpl64.cuh"
 #include "upswiglu90.cuh"
 #include "msapwa90.cuh"
 #include "sharded.cuh"
@@ -1644,28 +1646,40 @@ void templateEmbedding(Trunk& t, float* out) {
   static const bool tmplFuseIo = !(getenv("AF3_TMPL_FUSE_IO") && !atoi(getenv("AF3_TMPL_FUSE_IO")));
   static const bool tmplProjEntry = !(getenv("AF3_TMPL_PROJ_ENTRY") && !atoi(getenv("AF3_TMPL_PROJ_ENTRY")));
   static const bool tmplProjExit = !(getenv("AF3_TMPL_PROJ_EXIT") && !atoi(getenv("AF3_TMPL_PROJ_EXIT")));
-  bool canUseC128 = false;
+  bool canUseC128 = false, canUseTmpl64 = false;
   if constexpr (std::is_same_v<T, half>) {
+    auto tmpl64ShapesOk = [&]() -> bool {
+      for (int b = 0; b < nb; ++b) {
+        const std::string B = P + "blocks." + std::to_string(b);
+        const bool ok = M.has(B + ".pairAttention1.heads") && (int)M.meta(B + ".pairAttention1.heads") == 4 &&
+                        (int)M.meta(B + ".pairAttention1.dimension") == 16 &&
+                        hasW(B + ".pairTransition.transition1") && lenW(B + ".pairTransition.transition1") == (size_t)2 * 64 * 128 &&
+                        lenW(B + ".triangleMultiplicationOutgoing.projection") == (size_t)2 * 64 * 64 &&
+                        lenW(B + ".triangleMultiplicationIncoming.projection") == (size_t)2 * 64 * 64 &&
+                        !hasW(B + ".pairAttention1.gatingQueryBias") && !hasW(B + ".pairAttention1.outputProjectionBias") &&
+                        !hasW(B + ".pairAttention2.gatingQueryBias") && !hasW(B + ".pairAttention2.outputProjectionBias") &&
+                        !isDeadTriangle(B + ".triangleMultiplicationOutgoing") && !isDeadTriangle(B + ".triangleMultiplicationIncoming") &&
+                        !isDeadGridAttention(B + ".pairAttention1") && !isDeadGridAttention(B + ".pairAttention2") &&
+                        !isDeadTransition(B + ".pairTransition");
+        if (!ok) return false;
+      }
+      return nb > 0;
+    };
+    const bool shapes64Ok = (Ct == 64 && nb > 0 && hopperKernels() && bf16Tensor()) ? tmpl64ShapesOk() : false;
     static const int tmplC128Mask = getenv("AF3_TMPL_C128") ? atoi(getenv("AF3_TMPL_C128")) : 1;
     const bool modeOk = fp8TriHopper() ? ((tmplC128Mask & 1) != 0) : ((tmplC128Mask & 2) != 0);
-    if (lfmath::allowApprox() && modeOk && !anyRealTmpl && hopperKernels() && bf16Tensor() && Ct == 64 && nb > 0 &&
+    if (lfmath::allowApprox() && modeOk && !anyRealTmpl && shapes64Ok &&
         !tight && !sharded(t) && !M.flag("trunk.dialect.parallelPairformer") &&
         n >= h90Min() && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && !shortPair(pairs, 128)) {
-      bool ok = true;
-      for (int b = 0; b < nb && ok; ++b) {
-        const std::string B = P + "blocks." + std::to_string(b);
-        ok = M.has(B + ".pairAttention1.heads") && (int)M.meta(B + ".pairAttention1.heads") == 4 &&
-             (int)M.meta(B + ".pairAttention1.dimension") == 16 &&
-             hasW(B + ".pairTransition.transition1") && lenW(B + ".pairTransition.transition1") == (size_t)2 * 64 * 128 &&
-             lenW(B + ".triangleMultiplicationOutgoing.projection") == (size_t)2 * 64 * 64 &&
-             lenW(B + ".triangleMultiplicationIncoming.projection") == (size_t)2 * 64 * 64 &&
-             !hasW(B + ".pairAttention1.gatingQueryBias") && !hasW(B + ".pairAttention1.outputProjectionBias") &&
-             !hasW(B + ".pairAttention2.gatingQueryBias") && !hasW(B + ".pairAttention2.outputProjectionBias") &&
-             !isDeadTriangle(B + ".triangleMultiplicationOutgoing") && !isDeadTriangle(B + ".triangleMultiplicationIncoming") &&
-             !isDeadGridAttention(B + ".pairAttention1") && !isDeadGridAttention(B + ".pairAttention2") &&
-             !isDeadTransition(B + ".pairTransition");
-      }
-      if (ok && ensureTemplateC128Weights(P, nb)) canUseC128 = true;
+      if (ensureTemplateC128Weights(P, nb)) canUseC128 = true;
+    }
+    static const int tmpl64Env = getenv("AF3_TMPL64") ? atoi(getenv("AF3_TMPL64")) : 1;
+    static const int tmpl64MaxN = getenv("AF3_TMPL64_MAXN") ? atoi(getenv("AF3_TMPL64_MAXN")) : 1408;
+    if (tmpl64Env > 0 && !canUseC128 && lfmath::allowApprox() && shapes64Ok &&
+        Cq == 128 && t.p16 && !PAIR16 && !tight && !outer && !sharded(t) &&
+        n >= 128 && n <= tmpl64MaxN && MASK_ALL_ONES && !M.flag("trunk.dialect.parallelPairformer") &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !flashRegStaged() && !FLASH_QHI && fl90::use(n, (size_t)n)) {
+      canUseTmpl64 = true;
     }
   }
   bool fusedExit = false, fusedExitProj = false;
@@ -1675,7 +1689,8 @@ void templateEmbedding(Trunk& t, float* out) {
     if (repeat == 0.f) continue;                // a slot weighed zero (boltz2's empty ones)
     const bool simpleEntryBase = !fused && !M.has(S + "distogramBin") && !hasW(P + "templateFeatureBias") && !outer && hf == 0;
     const bool doProjEntry = std::is_same_v<T, half> && tmplProjEntry && hopperKernels() && t.p16 && !parked &&
-                             queryDirect && Cq == 128 && Ct == 64 && simpleEntryBase;
+                             queryDirect && Cq == 128 && Ct == 64 && simpleEntryBase &&
+                             lenW(P + "templatePairEmbedding8") == (size_t)Cq * Ct;
     const bool simpleEntry = !doProjEntry && tmplFuseIo && canUseC128 && simpleEntryBase;
     if (!doProjEntry) {
       if (tight || queryDirect) queryInto(act);
@@ -1719,14 +1734,16 @@ void templateEmbedding(Trunk& t, float* out) {
     const bool chaiMask = M.flag("trunk.dialect.chaiTemplates") && (M.has(S + "coverageMask2d") || M.has(S + "pseudoBetaMask2d"));
     const bool canFuseExit = tmplFuseIo && Ct == 64 && live == 1 && !outer && !parked && !shareParked && !chaiMask;
     const bool doProjExit = std::is_same_v<T, half> && lfmath::allowApprox() && tmplProjExit && hopperKernels() &&
-                            t.p16 && out == t.pair && Cq == 128 && canFuseExit;
+                            t.p16 && out == t.pair && Cq == 128 && canFuseExit &&
+                            lenW(P + "outputLinear") == (size_t)Ct * Cq;
     const float divisor = 1.f / (1e-7f + templates);
-    bool usedC128 = false;
+    bool usedC128 = false, usedTmpl64 = false;
     __nv_bfloat16* act128 = nullptr;
+    __nv_bfloat16* p64 = nullptr;
     if constexpr (std::is_same_v<T, half>) {
       if (canUseC128) {
         act128 = scratch<__nv_bfloat16>("tmpl.act128", pairs * 128);
-        if (doProjEntry) tmpl90::launchEntryProj64<true>(
+        if (doProjEntry) tmpl90::launchEntryProj64<1>(
             reinterpret_cast<const __nv_bfloat16*>(pairSrc), W(P + "queryEmbeddingNormScale"), W(P + "queryEmbeddingNormOffset"),
             Wh(P + (fused ? "zProjection" : "templatePairEmbedding8")), row, col, act128, n);
         else if (simpleEntry) templateEntry64K<true><<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(act, row, col, act128, n);
@@ -1740,13 +1757,64 @@ void templateEmbedding(Trunk& t, float* out) {
         PAIR16 = was16;
         if (!canFuseExit) extract128Bf16To64F32K<<<blocks(pairs * 16), 256, 0, STREAM>>>(act128, act, pairs);
         usedC128 = true;
+      } else if (canUseTmpl64) {
+        using B16 = __nv_bfloat16;
+        p64 = scratch<B16>("tmpl.t64.pair", pairs * 64);
+        if (doProjEntry) tmpl90::launchEntryProj64<2>(
+            reinterpret_cast<const B16*>(pairSrc), W(P + "queryEmbeddingNormScale"), W(P + "queryEmbeddingNormOffset"),
+            Wh(P + (fused ? "zProjection" : "templatePairEmbedding8")), row, col, p64, n);
+        else toBf16K<<<blocks(pairs * 64), 256, 0, STREAM>>>(act, p64, pairs * 64);
+        const int Lp = trianglePlaneSize(n);
+        const size_t cs = (size_t)Lp * Lp;
+        const int mC = triangleContractM(n) < Lp ? triangleContractM(n) : Lp;
+        const float alpha = t.divide ? 1.f / n : 1.f;
+        const int stride = gridBiasStride(n);
+        half* bias = scratch<half>("tmpl.t64.bias", (size_t)4 * n * stride);
+        uint16_t* r1 = scratch<uint16_t>("tmpl.t64.ab", std::max<size_t>(2 * 64 * cs, 256 * pairs));
+        uint16_t* r2 = scratch<uint16_t>("tmpl.t64.pg", std::max<size_t>(cs, pairs) * 64);
+        B16* a = reinterpret_cast<B16*>(r1);
+        B16* b = a + cs * 64;
+        half* qkvg = reinterpret_cast<half*>(r1);
+        B16* pr = reinterpret_cast<B16*>(r2);
+        half* gath = reinterpret_cast<half*>(r2);
+        for (int blk = 0; blk < nb; ++blk) {
+          const std::string B = P + "blocks." + std::to_string(blk);
+          const std::string TO = B + ".triangleMultiplicationOutgoing", TI = B + ".triangleMultiplicationIncoming";
+          const std::string A1 = B + ".pairAttention1", A2 = B + ".pairAttention2", TR = B + ".pairTransition";
+          tmpl64::launchTin64(p64, Wh(TO + ".projection"), Wh(TO + ".gate"), W(TO + ".leftNormInputScale"), W(TO + ".leftNormInputOffset"),
+                              a, b, n, Lp, false);
+          triContractTN(mC, Lp, cs, Lp, cs, 64, alpha, b, a, pr, false);
+          tmpl64::launchToutgTin64(pr, p64, W(TO + ".centerNormScale"), W(TO + ".centerNormOffset"), Wh(TO + ".outputProjection"),
+                                   W(TO + ".leftNormInputScale"), W(TO + ".leftNormInputOffset"), Wh(TO + ".gatingLinear"),
+                                   Wh(TI + ".projection"), Wh(TI + ".gate"), W(TI + ".leftNormInputScale"), W(TI + ".leftNormInputOffset"),
+                                   a, b, n, Lp);
+          triContractTN(mC, Lp, cs, Lp, cs, 64, alpha, b, a, pr, false);
+          tmpl64::launchToutGin64(pr, p64, W(TI + ".centerNormScale"), W(TI + ".centerNormOffset"), Wh(TI + ".outputProjection"),
+                                  W(TI + ".leftNormInputScale"), W(TI + ".leftNormInputOffset"), Wh(TI + ".gatingLinear"),
+                                  W(A1 + ".actNormScale"), W(A1 + ".actNormOffset"),
+                                  Wh(A1 + ".qProjection"), Wh(A1 + ".kProjection"), Wh(A1 + ".vProjection"), Wh(A1 + ".gatingQuery"),
+                                  Wh(A1 + ".pairBiasProjection"), qkvg, bias, n, Lp, stride);
+          if (!flashGrid2RDirect<half>(qkvg, bias, stride, nullptr, gath, n, 4, 16, (size_t)n, 0.25f, false)) {
+            fprintf(stderr, "tmpl64: no D16 attention for %d tokens\n", n); lfExit(1);
+          }
+          tmpl64::launchGoutgGin64(gath, p64, Wh(A1 + ".outputProjection"), W(A2 + ".actNormScale"), W(A2 + ".actNormOffset"),
+                                   Wh(A2 + ".qProjection"), Wh(A2 + ".kProjection"), Wh(A2 + ".vProjection"), Wh(A2 + ".gatingQuery"),
+                                   Wh(A2 + ".pairBiasProjection"), qkvg, bias, n, stride, t.swap);
+          if (!flashGrid2RDirect<half>(qkvg, bias, stride, nullptr, gath, n, 4, 16, (size_t)n, 0.25f, false)) {
+            fprintf(stderr, "tmpl64: no D16 attention for %d tokens\n", n); lfExit(1);
+          }
+          tmpl64::launchGoutTrans64(gath, p64, Wh(A2 + ".outputProjection"), W(TR + ".inputLayerNormScale"), W(TR + ".inputLayerNormOffset"),
+                                    Wh(TR + ".transition1"), Wh(TR + ".transition2"), n, true);
+        }
+        if (!canFuseExit) pairRowsF32K<<<blocks((pairs * 64) >> 2), 256, 0, STREAM>>>(p64, act, pairs * 64);
+        usedTmpl64 = true;
       } else if (doProjEntry) {
-        tmpl90::launchEntryProj64<false>(
+        tmpl90::launchEntryProj64<0>(
             reinterpret_cast<const __nv_bfloat16*>(pairSrc), W(P + "queryEmbeddingNormScale"), W(P + "queryEmbeddingNormOffset"),
             Wh(P + (fused ? "zProjection" : "templatePairEmbedding8")), row, col, act, n);
       }
     }
-    if (!usedC128) {
+    if (!usedC128 && !usedTmpl64) {
       for (int b = 0; b < nb; ++b) {
         std::string B = P + "blocks." + std::to_string(b);
         int factor = (int)(lenW(B + ".pairTransition.transition1") / ((size_t)Ct * Ct * 2));
@@ -1761,6 +1829,9 @@ void templateEmbedding(Trunk& t, float* out) {
       if (usedC128) tmpl90::launchExitProj64<__nv_bfloat16, 128>(
           act128, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"),
           Wh(P + "outputLinear"), reinterpret_cast<__nv_bfloat16*>(out), pairs, repeat, divisor);
+      else if (usedTmpl64) tmpl90::launchExitProj64<__nv_bfloat16, 64>(
+          p64, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"),
+          Wh(P + "outputLinear"), reinterpret_cast<__nv_bfloat16*>(out), pairs, repeat, divisor);
       else tmpl90::launchExitProj64<float, 64>(
           act, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"),
           Wh(P + "outputLinear"), reinterpret_cast<__nv_bfloat16*>(out), pairs, repeat, divisor);
@@ -1771,6 +1842,8 @@ void templateEmbedding(Trunk& t, float* out) {
     if (canFuseExit) {
       if (usedC128) templateExit64K<__nv_bfloat16, 128><<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(
           act128, act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, divisor);
+      else if (usedTmpl64) templateExit64K<__nv_bfloat16, 64><<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(
+          p64, act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, divisor);
       else templateExit64K<float, 64><<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(
           act, act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, divisor);
       fusedExit = true;

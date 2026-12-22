@@ -5061,39 +5061,38 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   const int sB  = (wg == 4) ? 4 : (sA + 1);
   const bool sameQ = (wg < 4);
   const uint32_t kdA_0 = (uint32_t)(((smBase + (uint32_t)(L::KV_OFF + sA * L::PLANE128)) >> 4) & 0x3fffu);
-  const uint32_t kdB_0 = (uint32_t)(((smBase + (uint32_t)(L::KV_OFF + sB * L::PLANE128)) >> 4) & 0x3fffu);
   const uint32_t qABaseU = smBase + (uint32_t)(L::Q_OFF + tqA * L::KV_SLOT + sA * L::PLANE128);
   const uint32_t qBBaseU = smBase + (uint32_t)(L::Q_OFF + tqB * L::KV_SLOT + sB * L::PLANE128);
-  const uint64_t dqA_0 = D128_HI | (uint64_t)((qABaseU >> 4) & 0x3fffu);
-  const uint64_t dqB_0 = D128_HI | (uint64_t)((qBBaseU >> 4) & 0x3fffu);
+  const uint32_t qaLo = (qABaseU >> 4) & 0x3fffu;
+  const uint32_t qbLo = (qBBaseU >> 4) & 0x3fffu;
   const int ql = warp * 16 + g;
   const float* qb = p.qBias ? (p.qBias + h * D) : nullptr;
-  uint8_t* qp0 = smem + L::Q_OFF + wg * L::PLANE128;
-  uint8_t* qp1 = qp0 + L::KV_SLOT;
-  half* Ys = reinterpret_cast<half*>(qp0 + warp * 1536);
-
-  barWait(qFull, 0);
-  auto scaleQ128 = [&](uint8_t* qp) __attribute__((always_inline)) {
-    const int ltid = tid & 127;
+  {
+    uint8_t* qp0 = smem + L::Q_OFF + wg * L::PLANE128;
+    uint8_t* qp1 = qp0 + L::KV_SLOT;
+    barWait(qFull, 0);
+    auto scaleQ128 = [&](uint8_t* qp) __attribute__((always_inline)) {
+      const int ltid = tid & 127;
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-      const int sec = ltid + 128 * j;
-      const int r = sec / 6, c = sec - r * 6;
-      const int pChunk = c ^ (r & 7);
-      uint4* ptr = reinterpret_cast<uint4*>(qp + r * 128 + (pChunk << 4));
-      uint4 v = *ptr;
-      uint32_t* u4 = reinterpret_cast<uint32_t*>(&v);
+      for (int j = 0; j < 3; ++j) {
+        const int sec = ltid + 128 * j;
+        const int r = sec / 6, c = sec - r * 6;
+        const int pChunk = c ^ (r & 7);
+        uint4* ptr = reinterpret_cast<uint4*>(qp + r * 128 + (pChunk << 4));
+        uint4 v = *ptr;
+        uint32_t* u4 = reinterpret_cast<uint32_t*>(&v);
 #pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        float2 f = __half22float2(asH2(u4[k]));
-        if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + c * 8 + 2 * k)); f.x += qbv.x; f.y += qbv.y; }
-        u4[k] = pack2(f.x * qs, f.y * qs);
+        for (int k = 0; k < 4; ++k) {
+          float2 f = __half22float2(asH2(u4[k]));
+          if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + c * 8 + 2 * k)); f.x += qbv.x; f.y += qbv.y; }
+          u4[k] = pack2(f.x * qs, f.y * qs);
+        }
+        *ptr = v;
       }
-      *ptr = v;
-    }
-  };
-  scaleQ128(qp0);
-  scaleQ128(qp1);
+    };
+    scaleQ128(qp0);
+    scaleQ128(qp1);
+  }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   asm volatile("barrier.cta.sync 1, 640;\n" ::: "memory");
 
@@ -5128,9 +5127,10 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       }
     }
   };
-  auto runQKSlot = [&](uint64_t qa0, uint32_t kdBase, uint32_t kSD, auto& S, auto keysTag) __attribute__((always_inline)) {
+  auto runQKSlot = [&](uint32_t qLo, uint32_t kdBase, uint32_t kSD, auto& S, auto keysTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value;
     fenceR(S); wgFence();
+    const uint64_t qa0 = D128_HI | (uint64_t)qLo;
     const uint64_t dk0 = D128_HI | (uint64_t)(kdBase + kSD);
     if constexpr (keys == 16)      { mmaSTail_SS(S, qa0, dk0); mmaSTail_SS(S, qa0 + 2ull, dk0 + 2ull); mmaSTail_SS(S, qa0 + 4ull, dk0 + 4ull); }
     else if constexpr (keys == 32) { mmaSHalf_SS(S, qa0, dk0); mmaSHalf_SS(S, qa0 + 2ull, dk0 + 2ull); mmaSHalf_SS(S, qa0 + 4ull, dk0 + 4ull); }
@@ -5190,19 +5190,20 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     const int vSlot = cks; const uint32_t vPh = ckph; advCK();
     const uint32_t kSD = (uint32_t)kSlot * KV_D, vSD = (uint32_t)vSlot * KV_D;
     const uint32_t bph = (uint32_t)(t & 1);
+    const uint32_t kdB_0 = kdA_0 + (sameQ ? (uint32_t)(L::PLANE128 >> 4) : 0u);
     uint32_t S0[keys / 4], S1[keys / 4];
     barWait(kvFull + kSlot, kPh);
     if (sameQ) {
       loadBiasSlot(tqA, bph, t, S0, keysTag, lastTag, true);
 #pragma unroll
       for (int i = 0; i < keys / 4; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(S1[i]) : "r"(S0[i]));
-      runQKSlot(dqA_0, kdA_0, kSD, S0, keysTag);
-      runQKSlot(dqB_0, kdB_0, kSD, S1, keysTag);
+      runQKSlot(qaLo, kdA_0, kSD, S0, keysTag);
+      runQKSlot(qbLo, kdB_0, kSD, S1, keysTag);
     } else {
       loadBiasSlot(0, bph, t, S0, keysTag, lastTag, true);
-      runQKSlot(dqA_0, kdA_0, kSD, S0, keysTag);
+      runQKSlot(qaLo, kdA_0, kSD, S0, keysTag);
       loadBiasSlot(1, bph, t, S1, keysTag, lastTag, true);
-      runQKSlot(dqB_0, kdB_0, kSD, S1, keysTag);
+      runQKSlot(qbLo, kdB_0, kSD, S1, keysTag);
     }
     wgWait1(); fenceR(S0);
     doSoftPV(kdA_0 + vSD, S0, acc0, peaks0, thresh0, bFold0, l0a, l1a, keysTag, firstTag, std::true_type{}, vSlot, vPh);
@@ -5221,6 +5222,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
 
   // Sync all 5 consumer WGs before reusing Q_OFF for Ys epilogue staging.
   asm volatile("barrier.cta.sync 1, 640;\n" ::: "memory");
+  half* Ys = reinterpret_cast<half*>(smem + L::Q_OFF + wg * L::PLANE128 + warp * 1536);
   auto writeOut = [&](int outRow, int qOff, const half* Gs, TokPvAcc<PV_HACC, MAT_L>& acc, __half2 peaks, float l0, float l1) __attribute__((always_inline)) {
     acc.template checkOvf<APPROX>(p.pvOvf);
     if constexpr (MAT_L) {

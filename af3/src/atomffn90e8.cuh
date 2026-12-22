@@ -293,9 +293,10 @@ __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__
       if constexpr (!S5) return idx0 + r;
       else { const int d = (rem0 + r >= 5) ? 1 : 0, smp = (rem0 + r) - 5 * d; return smp * p.q1 + pos0 + d; }
     };
+    const bool warpOk = S5 && ((p.q1 & 31) == 0);
     auto okOf = [&](int r) {
       if constexpr (FULL) return true;
-      else return (idx0 + r) < p.A;
+      else return warpOk ? (idx0 < p.A) : ((idx0 + r) < p.A);
     };
     float4 qs5[C16 ? 1 : NC], qh5[C16 ? 1 : NC], ks5[C16 ? 1 : NC], kh5[C16 ? 1 : NC];
     uint2 qs5h[C16 ? NC : 1], qh5b[C16 ? NC : 1], ks5h[C16 ? NC : 1], kh5b[C16 ? NC : 1];
@@ -430,7 +431,10 @@ __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__
     const int pos = idx / 5, smp = idx - pos * 5;
     return smp * p.q1 + pos;
   };
-  if (FULL || (a0 + NA <= p.A && (((uintptr_t)dstBase & 15) == 0))) {
+  if constexpr (!FULL && S5) {
+    if (((p.q1 & 31) == 0) && (a0 + w4 * 16 >= p.A)) return;
+  }
+  if (FULL || (((a0 + NA <= p.A) || (S5 && ((p.q1 & 31) == 0))) && (((uintptr_t)dstBase & 15) == 0))) {
     const int halfSide = (lane & 15) >> 3;
     const int gCol = lane & 7;
     const int col8 = (lane & 15) * 8;
@@ -552,9 +556,10 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
     if constexpr (!S5) return idx0 + r;
     else { const int u = rem0 + r, d = (u >= 10) ? 2 : ((u >= 5) ? 1 : 0), smp = u - 5 * d; return smp * p.q1 + pos0 + d; }
   };
+  const bool warpOk = S5 && ((p.q1 & 31) == 0);
   auto okOf = [&](int r) {
     if constexpr (FULL) return true;
-    else return (idx0 + r) < p.A;
+    else return warpOk ? (idx0 < p.A) : ((idx0 + r) < p.A);
   };
   float4 gPre[C16 ? 1 : NC], scPre[C16 ? 1 : NC], shPre[C16 ? 1 : NC];
   uint2 gPreH[C16 ? NC : 1], scPreH[C16 ? NC : 1], shPreB[C16 ? NC : 1];
