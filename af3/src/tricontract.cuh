@@ -17,11 +17,29 @@
 // tile, 15 stages) runs the whole batch at 260-277 - a 6,916-token fold's blocks (6928 x 872 x 6928, 128 channels) 135
 // -> 39 ms, np 5000 whole 88 -> 29 ms per 32 channels, level at np 2976. A plan a shape, cached; the choice is
 // cuBLASLt's own list, never a timing
+// ...and where that one-channel plan starts, by card. The A10G (8.6) and the L40S (8.9) run cuBLAS's batched pick far below
+// their peak from np ~1,200 and ~1,400, where the one-channel pick does not: an A10G at 128 channels np 1,200 8.50 -> 7.64 ms,
+// 1,504 17.6 -> 13.2, 2,000 44.3 -> 31.5; an L40S np 1,408 4.87 -> 4.49 ms, 2,000 16.2 -> 11.6 (256 channels 33.7 -> 23.0),
+// both arms the same at every np from 1,200 / 1,400 to 2,112, 128 and 256 channels (standalone, 2026-12-22). Below those it is
+// mixed (an L40S's np 1,312 4.6% slower), and an A100 or H100 gains nothing at any np, so they keep 1e10.
+// --define=LF_TC_ONE_CARD=0: 1e10 on every card
+#ifndef LF_TC_ONE_CARD
+#define LF_TC_ONE_CARD 1
+#endif
+inline double oneChannelFrom() {
+  static const double from = [] {
+    const int cc = ccOf();
+    if (LF_TC_ONE_CARD && cc == 86) return 1.7e9;      // np 1,200 (1.73e9) on; 1,104 (1.35e9) off
+    if (LF_TC_ONE_CARD && cc == 89) return 2.7e9;      // np 1,400 (2.74e9) on; 1,312 (2.26e9) off
+    return 1e10;
+  }();
+  return from;
+}
 inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn, int k, float alpha,
                       const __nv_bfloat16* A, int lda, long long sA, const __nv_bfloat16* B, int ldb, long long sB,
                       __nv_bfloat16* Cm, int ldc, long long sC, int batch) {
   const float zero = 0.f;
-  if ((double)m * nn * k >= 1e10) {
+  if ((double)m * nn * k >= oneChannelFrom()) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; bool ok; };
     static LF_TLS cublasLtHandle_t lt = nullptr;
     static LF_TLS std::map<std::tuple<int, int, int, int, int, int, int, int, long long, long long, long long, int>, Plan> plans;
@@ -124,7 +142,7 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
                             const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
   const float zero = 0.f;
   const bool window = np >= 200 && np <= 352;
-  if (window || (planAll && (double)np * np * np < 1e10)) {
+  if (window || (planAll && (double)np * np * np < oneChannelFrom())) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
     static LF_TLS cublasLtHandle_t lt = nullptr;
     static LF_TLS std::map<std::tuple<int, bool, int, size_t>, Plan> plans;     // the plan holds the batch and its stride
