@@ -5,6 +5,8 @@
 //   ef2 <input dir> --weights=<dir> --esmc-weights=<dir> [--out=fold.pdb]   (af3-any-model's esmfold2/<name> and
 //                                                                              lm/esmc*.bin.zst, read as published)
 //   ef2 <input dir> --weights=<dir> [--oracle=<dir>] ...   (a float32 export in model.idx/model.bin, for the oracles)
+#include <future>
+#include <memory>
 #include <thread>
 #include "../../cpp/featurise/standalone_api.h"
 #include "inference.cuh"
@@ -621,18 +623,30 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   std::vector<std::string> contactText;
   if (!warm && !contacts.empty() && mg::RANK == 0) contactText = matrixText2(contacts.data(), T);
   int best = 0;
-  auto scored = [&](int k, Confidence&& c) {   // (sample k's confidences: written beside --out, the best kept as conf)
-    if (NSAMP == 1) { conf = std::move(c); return; }
+  const OutputFeatures outFt(T, A);
+  auto sampleOut = [&](int k) { return confidenceStem(out) + "_sample" + std::to_string(k) + out.substr(confidenceStem(out).size()); };
+  // (a sample's files are formatted and written on a thread while the next one is scored: 42 ms each at 1,000 tokens)
+  std::shared_ptr<Confidence> bestConf; std::future<void> writing;
+  auto written = [&] {
+    if (!writing.valid()) return;
+    try { writing.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+  };
+  auto scored = [&](int k, Confidence&& scoredNow) {   // (sample k's confidences: written beside --out, the best kept as conf)
+    if (NSAMP == 1) { conf = std::move(scoredNow); return; }
+    auto held = std::make_shared<Confidence>(std::move(scoredNow)); const Confidence& c = *held;
     say("  sample %d: mean pLDDT %.2f  pTM %.4f", k, 100 * c.meanPlddt, c.ptm);
     if (chains) say("  ipTM %.4f", c.iptm);
     say("  ranking %.4f\n", rankScore(c));
     if (mg::RANK == 0) {
-      std::string nm = confidenceStem(out) + "_sample" + std::to_string(k) + out.substr(confidenceStem(out).size());
-      std::vector<float> bk(A); for (int a = 0; a < A; ++a) bk[a] = 100.f * c.plddtAtom[a];
-      try { writeStructure(o.dir, nm, k ? moreCoords[k - 1] : coords, bk, T); writeConfidences(nm, T, c, contactText); }
-      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+      written();
+      writing = std::async(std::launch::async, [&, k, held, names = chainNames()] {
+        chainNames() = names;                  // (a thread's own)
+        std::vector<float> bk(A); for (int a = 0; a < A; ++a) bk[a] = 100.f * held->plddtAtom[a];
+        writeStructure(o.dir, sampleOut(k), k ? moreCoords[k - 1] : coords, bk, outFt);
+        writeConfidences(sampleOut(k), T, *held, contactText, outFt);
+      });
     }
-    if (k == 0 || rankScore(c) > rankScore(conf)) { conf = std::move(c); best = k; }
+    if (k == 0 || rankScore(c) > rankScore(*bestConf)) { bestConf = held; best = k; }
   };
   if (split) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
     unparkShareEf2(T, C, shareKept);
@@ -657,6 +671,8 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     }
   }
   if (NSAMP > 1) {
+    written();
+    conf = std::move(*bestConf);
     say("best: sample %d\n", best);
     if (best) coords = moreCoords[best - 1];
   }
@@ -667,7 +683,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   say("mean pLDDT %.2f  pTM %.4f", 100 * conf.meanPlddt, conf.ptm);
   if (chains) say("  ipTM %.4f", conf.iptm);
   say("\n");
-  try { if (!warm) { writeStructure(o.dir, out, coords, bf, T); writeConfidences(out, T, conf, contactText); } }   // (a structure it cannot write: named, and the job ends - #6)
+  try { if (!warm) { writeStructure(o.dir, out, coords, bf, outFt); writeConfidences(out, T, conf, contactText, outFt, NSAMP > 1 ? sampleOut(best) : ""); } }   // (a structure it cannot write: named, and the job ends - #6)
   catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
   say("-> %s\n", out.c_str());
   // everything given back, so a warm-up leaves the real fold the card it had

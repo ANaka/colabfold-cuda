@@ -498,17 +498,24 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
 #include "../../cpp/structure.h"
 
 // Use full chain and component identities for mmCIF; PDB keeps its legacy layout.
+// The features the output files are written from, read off the device once a fold: the writers then run on any thread
+struct OutputFeatures {
+  std::vector<int> asym, res, mol, a2t; std::vector<float> refPos;
+  OutputFeatures(int T, int A) : asym(T), res(T), mol(T), a2t(A), refPos((size_t)A * 3) {
+    CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(res.data(), Idev("residue_index"), T * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(mol.data(), Idev("mol_type"), T * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(a2t.data(), Idev("atom_to_token"), (size_t)A * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(refPos.data(), W("ref_pos"), (size_t)A * 12, cudaMemcpyDeviceToHost));
+  }
+};
 inline void writeStructure(const std::string& dir, const std::string& out, const std::vector<float>& x,
-                           const std::vector<float>& bfactor, int tokens) {
+                           const std::vector<float>& bfactor, const OutputFeatures& ft) {
   if (!cifPath(out)) { writePdb(dir + "/pdb.template", out, x, &bfactor); return; }
   std::ifstream in(dir + "/pdb.template");
   if (!in) throw std::runtime_error("Missing " + dir + "/pdb.template");
   std::vector<float> slots;
   auto atoms = pdbAtoms(in, &slots);
-  std::vector<int> a2t(x.size() / 3), asym(tokens), molecule(tokens);
-  CK(cudaMemcpy(a2t.data(), Idev("atom_to_token"), a2t.size() * sizeof(int), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(asym.data(), Idev("asym_id"), tokens * sizeof(int), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(molecule.data(), Idev("mol_type"), tokens * sizeof(int), cudaMemcpyDeviceToHost));
   std::ifstream cf(dir + "/components.txt");
   std::map<int, std::string> components;
   for (int from, count; cf >> from >> count;) {
@@ -518,11 +525,11 @@ inline void writeStructure(const std::string& dir, const std::string& out, const
   for (size_t i = 0; i < atoms.size(); ++i) {
     auto& a = atoms[i];
     a.slot = (size_t)std::lround(slots[i * 3]) * 1000 + (size_t)std::lround(slots[i * 3 + 1]);
-    int token = a2t.at(a.slot);
-    a.chain = chainLabel(asym.at(token) + 1);
+    int token = ft.a2t.at(a.slot);
+    a.chain = chainLabel(ft.asym.at(token) + 1);
     // pdb.template already carries authored residue IDs. Positional features
     // may use a separate topology-derived map and must not rename output atoms.
-    a.molecule = molecule.at(token) + 1;
+    a.molecule = ft.mol.at(token) + 1;
     if (components.count(token)) a.comp = components.at(token);
   }
   try { writeCif(out, x, bfactor.data(), atoms, pdbLinks(dir + "/pdb.template")); }   // (a file it cannot write: named, and the job ends - #6)

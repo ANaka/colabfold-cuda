@@ -646,15 +646,22 @@ inline std::string confidenceStem(const std::string& pdb) {
   return pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb))
            ? pdb.substr(0, pdb.size() - 4) : pdb;
 }
-inline void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<std::string>& contacts = {}) {     // (contacts: matrixText2's pieces, one text for every sample)
+// contacts: matrixText2's pieces, one text for every sample. paeFrom: a sample's --out already written with these confidences,
+// whose _confidences.json (it names no file) is copied rather than formatted again
+inline void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<std::string>& contacts,
+                             const OutputFeatures& ft, const std::string& paeFrom = "") {
   const std::string stem = confidenceStem(pdb);
-  std::vector<int> asym(T), res(T);
-  CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(res.data(), Idev("residue_index"), T * 4, cudaMemcpyDeviceToHost));
+  const std::vector<int>&asym = ft.asym, &res = ft.res;
   auto chainId = [](int a) { return chainLabel(a); };   // (the job's own ids: structure.h)
   bool chains = false; for (int t = 1; t < T; ++t) chains |= asym[t] != asym[0];
   int first = *std::min_element(asym.begin(), asym.end());     // (EF2 counts chains and residues from 0;
-  FILE* f = openOut(stem + "_confidences.json", "w");    //  the PDB from A and 1)
+                                                               //  the PDB from A and 1)
+  std::error_code copied = std::make_error_code(std::errc::no_such_file_or_directory);
+  if (!paeFrom.empty()) std::filesystem::copy_file(confidenceStem(paeFrom) + "_confidences.json", stem + "_confidences.json",
+                                                   std::filesystem::copy_options::overwrite_existing, copied);
+  FILE* f;
+  if (copied) {
+  f = openOut(stem + "_confidences.json", "w");
   {
     auto put = [&](const std::string& s) { fwrite(s.data(), 1, s.size(), f); };
     put("{\"pae\": ");
@@ -669,6 +676,7 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
   for (int i = 0; i < T; ++i) fprintf(f, "%s%d", i ? ", " : "", res[i] + 1);
   fprintf(f, "]}\n");
   fclose(f);
+  }
   // 🔴 THE CHAIN-LEVEL FIELDS, AS ALPHAFOLD 3 DEFINES THEM (cpp/featurise/ptm.h, every port's): chain_pair_iptm off
   // its INTERFACE term (d0 from the pair's own chains, tmInterfaceK - summed per chain on the device), anchored on the
   // tokens with frames; chain_ptm its diagonal; chain_iptm the mean of a chain's row (iptm_xchain). ESM's own reference
@@ -681,10 +689,9 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
   std::vector<char> frame;
   {   // a NONPOLYMER token (ESM's mol_type 3) is one atom: its reference position the frame rule's
     const int A = (int)conf.atomToken.size();
-    std::vector<int> mol(T), lig(T); std::vector<float> pos((size_t)T * 3, 0.f), refPos((size_t)A * 3);
+    std::vector<int> lig(T); std::vector<float> pos((size_t)T * 3, 0.f);
     std::vector<char> live(T, 0);
-    CK(cudaMemcpy(mol.data(), Idev("mol_type"), T * 4, cudaMemcpyDeviceToHost));
-    if (A) CK(cudaMemcpy(refPos.data(), W("ref_pos"), (size_t)A * 12, cudaMemcpyDeviceToHost));
+    const std::vector<int>& mol = ft.mol; const std::vector<float>& refPos = ft.refPos;
     for (int t = 0; t < T; ++t) lig[t] = mol[t] == 3;
     for (int a2 = 0; a2 < A; ++a2) {
       const int t = conf.atomToken[a2];
