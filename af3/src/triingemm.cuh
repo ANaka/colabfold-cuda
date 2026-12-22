@@ -420,8 +420,10 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       return true;
     }
   }
-  // (whole 128-column tiles of the gating linear: a width that is not a multiple of 128 - Mol-1's 448 - takes triIn256K)
-  if (C < 384 || C % 128 != 0 || !fitsSmem(smem)) return false;
+  // (whole 128-column tiles of the gating linear: a width that is not a multiple of 128 - Mol-1's 448 - takes triIn256K,
+  // but on a Hopper card in 8-bit, whose tinw90 takes 320 and 448 of a bf16 pair below)
+  const bool wide90 = (C == 320 || C == 448) && PAIR16 && tinw90::enabled();
+  if (!wide90 && (C < 384 || C % 128 != 0)) return false;
   const half* Wg = triInGemmWeights(pre, C);
   size_t pp = (size_t)np * np, rowTiles = (pp + 127) / 128;
   constexpr int NT = C / 32 + (C + 127) / 128;
