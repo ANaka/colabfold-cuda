@@ -198,8 +198,9 @@ def samples_arm():
                             for x, y in zip(side(a), side(b)))
     sample = lambda pdb, k: pdb[:-4] + f"_sample{k}.pdb"
     # the samples are one batch, and cuBLAS picks its kernels by the batch's rows: across N a sample moves by rounding
-    # (0.02 - 0.06 A over 200 - 1,000 tokens, as far as from --f32), where a served or batched fold keeps every byte
-    def near(a, b, rmsd=0.15, plddt=0.3):
+    # (0.02 - 0.06 A over 200 - 1,000 tokens, 0.17 on 6MRR, whose samples are 0.04 - 1.0 A from --f32's), where a served or
+    # batched fold keeps every byte
+    def near(a, b, rmsd=0.3, plddt=0.3):
         rows = [[(l[12:26], [float(l[30 + 8 * i:38 + 8 * i]) for i in range(3)], float(l[60:66]))
                  for l in open(f) if l.startswith(("ATOM", "HETATM"))] for f in (a, b)]
         if not rows[0] or [x[0] for x in rows[0]] != [x[0] for x in rows[1]]: return False
