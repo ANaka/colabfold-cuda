@@ -135,7 +135,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   }
   if (opts.lmDropout < 0) opts.lmDropout = EF2_FOLD_LM_DROPOUT;
   // --samples=N: N diffusion samples from the one trunk. Sample k is the sampler from seed + (k << 32), so sample 0 is
-  // the one-sample fold bit for bit; each is scored by the whole confidence head (below), the best written as --out
+  // the one-sample fold (to rounding: the samples are one batch, sampleBatch); each is scored by the whole confidence head (below), the best written as --out
   const int NSAMP = warm ? 1 : o.samples;
   if (NSAMP > 1 && (!oracle.empty() || !FRAMES_DIR.empty() || embeddingsOnly)) {
     fprintf(stderr, "--samples=N: one sample with %s\n", !oracle.empty() ? "--oracle" : !FRAMES_DIR.empty() ? "--frames" : "--embeddings-only");
@@ -565,7 +565,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   }
   std::vector<uint64_t> sampleSeeds;            // (samples 1 ..: the same denoiser, the sampler's seed + (k << 32))
   for (int k = 0; k < NSAMP; ++k) sampleSeeds.push_back(seed + ((uint64_t)k << 32));
-  std::vector<std::vector<float>> moreCoords = sampleMany(dn, sampler, sampleSeeds, &stepsRun);   // (walked together)
+  std::vector<std::vector<float>> moreCoords = sampleBatch(dn, sampler, sampleSeeds, &stepsRun);
   std::vector<float> coords = std::move(moreCoords[0]);
   moreCoords.erase(moreCoords.begin());
   FRAME_HOOK = nullptr;
@@ -618,6 +618,8 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (pairBytes) CK(cudaMemcpy(pairAt, snap, pairBytes, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(xd, moreCoords[k - 1].data(), (size_t)A * 12, cudaMemcpyHostToDevice));
   };
+  std::vector<std::string> contactText;
+  if (!warm && !contacts.empty() && mg::RANK == 0) contactText = matrixText2(contacts.data(), T);
   int best = 0;
   auto scored = [&](int k, Confidence&& c) {   // (sample k's confidences: written beside --out, the best kept as conf)
     if (NSAMP == 1) { conf = std::move(c); return; }
@@ -627,7 +629,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (mg::RANK == 0) {
       std::string nm = confidenceStem(out) + "_sample" + std::to_string(k) + out.substr(confidenceStem(out).size());
       std::vector<float> bk(A); for (int a = 0; a < A; ++a) bk[a] = 100.f * c.plddtAtom[a];
-      try { writeStructure(o.dir, nm, k ? moreCoords[k - 1] : coords, bk, T); writeConfidences(nm, T, c, contacts); }
+      try { writeStructure(o.dir, nm, k ? moreCoords[k - 1] : coords, bk, T); writeConfidences(nm, T, c, contactText); }
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     }
     if (k == 0 || rankScore(c) > rankScore(conf)) { conf = std::move(c); best = k; }
@@ -643,13 +645,15 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     mg::finish();
     mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
   } else {
-    if (!EF2_Z16) { pairAt = z; pairBytes = (size_t)T * T * C * 4; }
+    SharedConfPair shared;
+    if (!EF2_Z16) shared.prepare(T, C, NSAMP);
+    if (!EF2_Z16 && !shared.pair) { pairAt = z; pairBytes = (size_t)T * T * C * 4; }
     snapshot();
     for (int k = 0; k < NSAMP; ++k) {
       if (k) restore(k);
       if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
       scored(k, confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept, !warm && opts.scores,
-                               keepPair && EF2_Z16));   // (z is read by nothing after)
+                               keepPair && EF2_Z16, shared.pair ? &shared : nullptr));   // (z is read by nothing after)
     }
   }
   if (NSAMP > 1) {
@@ -663,7 +667,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   say("mean pLDDT %.2f  pTM %.4f", 100 * conf.meanPlddt, conf.ptm);
   if (chains) say("  ipTM %.4f", conf.iptm);
   say("\n");
-  try { if (!warm) { writeStructure(o.dir, out, coords, bf, T); writeConfidences(out, T, conf, contacts); } }   // (a structure it cannot write: named, and the job ends - #6)
+  try { if (!warm) { writeStructure(o.dir, out, coords, bf, T); writeConfidences(out, T, conf, contactText); } }   // (a structure it cannot write: named, and the job ends - #6)
   catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
   say("-> %s\n", out.c_str());
   // everything given back, so a warm-up leaves the real fold the card it had

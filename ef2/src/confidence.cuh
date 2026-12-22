@@ -100,7 +100,7 @@ __global__ void outerProductK(const float* __restrict__ a, const float* __restri
 // a warp a pair: its distance and bucket once (a ballot over the edges), then the row 16 bytes a lane - an
 // element a thread took the distance and walked every edge for each of the C channels (12 ms of a 1,044-token
 // confidence head's 194; C a multiple of 4)
-__global__ void distanceEmbedK(float* z, const float* x, const int* rep, const float* edges, int nEdges,
+__global__ void distanceEmbedK(const float* base, float* z, const float* x, const int* rep, const float* edges, int nEdges,
                                const float* table, int T, int C, __nv_bfloat16* z16Out = nullptr) {
   size_t ij = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5; int lane = threadIdx.x & 31;
   if (ij >= (size_t)T * T) return;
@@ -110,11 +110,12 @@ __global__ void distanceEmbedK(float* z, const float* x, const int* rep, const f
   float d = sqrtf(dx * dx + dy * dy + dz * dz);
   int bucket = 0;
   for (int e0 = 0; e0 < nEdges; e0 += 32) bucket += __popc(__ballot_sync(~0u, e0 + lane < nEdges && d > edges[e0 + lane]));
+  const float4* src = reinterpret_cast<const float4*>(base + ij * C);     // (base may be z)
   float4* row = reinterpret_cast<float4*>(z + ij * C);
   const float4* tb = reinterpret_cast<const float4*>(table + (size_t)bucket * C);
   uint2* row16 = z16Out ? reinterpret_cast<uint2*>(z16Out + ij * C) : nullptr;
   for (int c = lane; c < C / 4; c += 32) {
-    float4 v = row[c], w = tb[c];
+    float4 v = src[c], w = tb[c];
     v.x += w.x; v.y += w.y; v.z += w.z; v.w += w.w;
     row[c] = v;
     if (row16) {
@@ -351,10 +352,26 @@ inline std::vector<float> pairChainsIptm(const ptm::Layout& L, const double* row
   return scores;
 }
 
+// Several samples of one trunk (WARP's ConfidenceBatch, opus-55-opt-h100 31857d90): the head's input but for a sample's own distances -
+// the trunk pair normalised, the single, bond and outer-product terms - is built once, over the trunk's z, and each sample adds its
+// distances into `pair`, where its blocks' residual waits. The same sums in the same order: a sample's bytes are the lone head's.
+// Only where the head runs its bf16 form with the room for one more pair; elsewhere the caller copies z out and back (ef2.cu).
+#ifndef LF_EF2_CONF_SHARED
+#define LF_EF2_CONF_SHARED 1       // (build.sh ef2 --define=LF_EF2_CONF_SHARED=0: every sample builds it)
+#endif
+struct SharedConfPair {
+  float* pair = nullptr; bool built = false;
+  void prepare(int T, int C, int samples) {
+    const size_t P = (size_t)T * T;
+    if (!LF_EF2_CONF_SHARED || samples < 2 || shortPair(P, C) || !ef2Pair16(T, C) || !roomFor(P * C * 6)) return;
+    pair = scratch<float>("cfkeep.pair", P * C);        // (a name no block's releaseScratch takes)
+  }
+};
+
 // consume: the trunk's z is read by nothing after this call - on a card short of room the head then works in it
 inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float* sInputs, int Si, const float* xDevice,
                                  bool check, bool consume = false, __nv_bfloat16* z16Kept = nullptr, bool pairScores = false,
-                                 bool keepPair = false) {
+                                 bool keepPair = false, SharedConfPair* shared = nullptr) {
   // keepPair (--samples, ef2.cu): the EF2_Z16 trunk pair (z16Kept or PARK_HOST) is left as it came, for the next sample's
   // call - the head's stack built beside it rather than over it, and its residual rebuilt from it a chunk at a time when
   // it is added back rather than stored (the same kernels on the same chunks: the same bits)
@@ -380,8 +397,9 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   // (tight only where the device lacks the room for the two pair-sized tensors the roomy form holds: parking
   // the residual on the host was 1.17 s of a 1,044-token fold on a 40 GB A100 - a 1.1 GB pinned allocation
   // and a copy each way - with 30 GB free)
-  bool tight = shortPair(P, C) && !roomFor(2 * P * C * 4), inPlace = consume;
-  singles();                    // (after the room is measured, as before)
+  bool tight = !shared && shortPair(P, C) && !roomFor(2 * P * C * 4), inPlace = consume;
+  const bool build = !shared || !shared->built;
+  if (build) singles();                    // (after the room is measured, as before)
   // EF2_Z16 (zTrunk null: the trunk's bf16 pair parked in PARK_HOST): the head's pair built a chunk of token rows at
   // a time - normalised, its single and distance terms added, the sum kept (bf16) as the residual -
   // into a bf16 stack its blocks run on in place; then a chunk at a time again, the residual added back, the pooling
@@ -469,26 +487,30 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     else CK(cudaFree(stack));
     releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.residRows", "cf.prodc", "cf.z16" });
   }
-  float* z = !zTrunk ? nullptr : inPlace ? const_cast<float*>(zTrunk) : dalloc(P * C);
+  float* z = shared ? shared->pair : !zTrunk ? nullptr : inPlace ? const_cast<float*>(zTrunk) : dalloc(P * C);
   if (zTrunk) {
+  float* base = shared ? const_cast<float*>(zTrunk) : z;
+  size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (4 * (size_t)C));
+  if (build) {
   if (C == 256) {
     confZNorm256K<<<(unsigned)((P + 7) / 8), 256, 0, STREAM>>>(
-        zTrunk, z, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"),
+        zTrunk, base, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"),
         relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, 0, P, T, false);
   } else {
-    layerNorm(zTrunk, z, P, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
-    confZK<<<blocks(P * C), 256, 0, STREAM>>>(z, relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, T, C);
+    layerNorm(zTrunk, base, P, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
+    confZK<<<blocks(P * C), 256, 0, STREAM>>>(base, relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, T, C);
   }
-  size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (4 * (size_t)C));
   float* prod = scratch<float>("cf.prod", chunk * C);
   for (size_t p0 = 0; p0 < P; p0 += chunk) {
     size_t n = std::min(chunk, P - p0);
     outerProductK<<<blocks((C & 3) == 0 ? n * (size_t)(C >> 2) : n * C), 256, 0, STREAM>>>(l, rr, prod, p0, n, T, C);
-    gemm(prod, F("confidence/sToZProdOut"), z + p0 * C, n, C, C, 1.f);
+    gemm(prod, F("confidence/sToZProdOut"), base + p0 * C, n, C, C, 1.f);
+  }
+  if (shared) shared->built = true;
   }
   const bool p16Conf = !tight && !check && ef2Pair16(T, C);
   __nv_bfloat16* p16 = p16Conf ? scratch<__nv_bfloat16>("ef2.p16", P * C) : nullptr;
-  distanceEmbedK<<<blocks(P * 32), 256, 0, STREAM>>>(z, xDevice, Idev("distogram_atom_idx"), F("confidence/boundaries"),
+  distanceEmbedK<<<blocks(P * 32), 256, 0, STREAM>>>(base, z, xDevice, Idev("distogram_atom_idx"), F("confidence/boundaries"),
     (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), T, C, p16);
   // z + trunk(z) - on a card short of room z waits in pinned host memory while the blocks run on it in place,
   // then comes back a chunk at a time and is added (the same sum: one more pair-sized tensor not on the card)
@@ -622,7 +644,7 @@ inline std::string confidenceStem(const std::string& pdb) {
   return pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb))
            ? pdb.substr(0, pdb.size() - 4) : pdb;
 }
-inline void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<float>& contacts = {}) {
+inline void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<std::string>& contacts = {}) {     // (contacts: matrixText2's pieces, one text for every sample)
   const std::string stem = confidenceStem(pdb);
   std::vector<int> asym(T), res(T);
   CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
@@ -632,10 +654,10 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
   int first = *std::min_element(asym.begin(), asym.end());     // (EF2 counts chains and residues from 0;
   FILE* f = openOut(stem + "_confidences.json", "w");    //  the PDB from A and 1)
   {
-    std::string j = "{\"pae\": ";
-    appendMatrix2(j, conf.pae.data(), T);
-    if (!contacts.empty()) { j += ",\n \"contact_probs\": "; appendMatrix2(j, contacts.data(), T); }
-    fwrite(j.data(), 1, j.size(), f);
+    auto put = [&](const std::string& s) { fwrite(s.data(), 1, s.size(), f); };
+    put("{\"pae\": ");
+    for (const auto& s : matrixText2(conf.pae.data(), T)) put(s);
+    if (!contacts.empty()) { put(",\n \"contact_probs\": "); for (const auto& s : contacts) put(s); }
   }
   fprintf(f, ",\n \"token_plddts\": [");
   for (int i = 0; i < T; ++i) fprintf(f, "%s%.2f", i ? ", " : "", 100.f * conf.plddtToken[i]);

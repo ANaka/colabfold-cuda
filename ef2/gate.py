@@ -13,8 +13,8 @@
              its own cold fold: what a fresh process cannot see (state one job leaves the next).
   batch    - the fold cases again as one --batch, with a line that cannot be read among them: each held to its
              own cold fold, the broken line reported by its number and skipped, the batch exiting 1 (served.py).
-  samples  - --samples=N on a chain and a complex: sample 0 byte for byte the one-sample fold (PDB and both JSONs),
-             --out the best sample, sample 1 the same at N = 2 and 3; then N = 3 on a resident server and in a
+  samples  - --samples=N on a chain and a complex: sample 0 the one-sample fold and sample 1 the same at N = 2 and 3, both to
+             rounding (one batch: cuBLAS picks by its rows), --out the best sample byte for byte; then N = 3 on a resident server and in a
              --batch, each held to its cold N = 3 fold (served.py).
 
     python3 ef2/gate.py                 # both arms against the baseline
@@ -197,6 +197,15 @@ def samples_arm():
     same = lambda a, b: all(os.path.exists(x) and os.path.exists(y) and open(x, "rb").read() == open(y, "rb").read()
                             for x, y in zip(side(a), side(b)))
     sample = lambda pdb, k: pdb[:-4] + f"_sample{k}.pdb"
+    # the samples are one batch, and cuBLAS picks its kernels by the batch's rows: across N a sample moves by rounding
+    # (0.02 - 0.06 A over 200 - 1,000 tokens, as far as from --f32), where a served or batched fold keeps every byte
+    def near(a, b, rmsd=0.15, plddt=0.3):
+        rows = [[(l[12:26], [float(l[30 + 8 * i:38 + 8 * i]) for i in range(3)], float(l[60:66]))
+                 for l in open(f) if l.startswith(("ATOM", "HETATM"))] for f in (a, b)]
+        if not rows[0] or [x[0] for x in rows[0]] != [x[0] for x in rows[1]]: return False
+        n = len(rows[0])
+        d2 = sum((p - q) ** 2 for x, y in zip(*rows) for p, q in zip(x[1], y[1])) / n
+        return d2 ** 0.5 <= rmsd and abs(sum(x[2] - y[2] for x, y in zip(*rows))) / n <= plddt
     cases = [c for c in fold_cases() if c[0] in SAMPLES_CASES]
     cold3 = {}
     for name, inputs, _ in cases:
@@ -210,9 +219,9 @@ def samples_arm():
         if not bad:
             one, three, two = outs[1][0], outs[3][0], outs[2][0]
             best = re.search(r"best: sample (\d+)", outs[3][1])
-            for what, ok in (("sample 0 is the one-sample fold", same(one, sample(three, 0))),
+            for what, ok in (("sample 0 is the one-sample fold, to rounding", near(one, sample(three, 0))),
                              ("--out is the best sample", bool(best) and same(three, sample(three, int(best.group(1))))),
-                             ("sample 1 the same at N = 2 and 3", same(sample(two, 1), sample(three, 1))),
+                             ("sample 1 the same at N = 2 and 3, to rounding", near(sample(two, 1), sample(three, 1))),
                              ("the samples differ", not same(sample(three, 0), sample(three, 1)))):
                 if not ok: bad.append(what)
             cold3[name] = three
