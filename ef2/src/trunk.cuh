@@ -244,9 +244,45 @@ inline void msaTransition(float* m, size_t R, int Cm, const std::string& Tn) {
 #include "../../af3/src/tricontract.cuh"
 #include "fp8tri.cuh"
 #include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
+// --fp8 on a Hopper card (fp8TriHopper): the triangle's planes e4m3 and, where the output kernel takes it (outputMode 3: 256 tokens and
+// up), its product too - the kernels the AF3 port and the Hopper branches share (pair90.cuh, triin90.cuh; NEON's neon-opt-h100 form)
+struct Tri8 {
+  int Lp = 0, ld = 0; size_t plane = 0; float scale = 1.f;     // the contraction's square, the planes' row stride, a plane's bytes
+  explicit Tri8(int L) {
+    Lp = (L + 15) / 16 * 16;
+    // (every row on a sector of its own - the 64-byte swizzle's from 512 - without widening the contraction)
+    ld = Lp == L && L % 8 == 0 ? Lp : Lp < 512 ? (Lp + 31) & ~31 : (Lp + 63) & ~63;
+    if (tri90::outputMode(L) != 3) ld = Lp;                     // (a bf16 product: the planes as wide as it)
+    plane = (size_t)Lp * ld;
+    // (the product grows with the length: a power of two under 1 / (2 L), which neither clips it nor rounds the small ones to zero)
+    int64_t span = 256; while (L > span + span / 8) span *= 2;
+    scale = 1.f / (2.f * (float)span);
+  }
+};
+inline bool tri8On(int L, int C) { return C == tri90::CZ && PAIR16 && fp8TriHopper() && !fp8Tensor() && tri90::use(L); }
+// one triangle of it. fuse: the pair transition that follows; true where the output kernel ran that too
+inline bool triangle8(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing, const std::string& fuse) {
+  const Tri8 t(L);
+  uint8_t* a = scratch<uint8_t>("ftri.ab90f8", 2 * t.plane * C); uint8_t* b = a + t.plane * C;
+  // (both directions in the outgoing layout, the incoming one's pair read transposed)
+  tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, nullptr, L, t.Lp, !outgoing, true, t.ld);
+  const uint8_t *x = outgoing ? a : b, *y = outgoing ? b : a;
+  if (tri90::outputMode(L) == 3) {
+    uint8_t* prod = scratch<uint8_t>("ftri.prod8", t.plane * C);
+    triContractTN8(t.Lp, t.ld, t.plane, C, t.scale, x, y, prod);
+    if (!fuse.empty() && tri90::triOutTrans8(prod, pair, L, t.Lp, Tn, fuse, t.scale, t.ld)) return true;
+    tri90::triOutGated8(prod, pair, L, t.Lp, Tn, t.scale, t.ld);
+    return false;
+  }
+  __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.prod", t.plane * C);
+  triContractTN(t.Lp, t.plane, C, 1.f, x, y, prod, true);
+  if (!fuse.empty() && tri90::triOutTrans(prod, pair, L, t.Lp, Tn, fuse)) return true;
+  tri90::triOutGated(prod, pair, L, t.Lp, Tn);
+  return false;
+}
 template <class TA, class TP>
-inline void triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
-                          cudaDataType ta, cudaDataType tp) {
+inline bool triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
+                          cudaDataType ta, cudaDataType tp, const std::string& fuse) {      // (true: the output kernel ran transition `fuse` too)
   // from 640 tokens a multiple of 16 for a bf16 contraction, as af3's (pairtrack.cuh): on the A100 the contraction is slower on an
   // odd multiple of 8. Below, the wider plane costs the fused kernels as much or more (A100, ESMFold2-Fast's trunk: 684 ms
   // against 630 at 200 tokens, 861 against 819 at 232, within 1% at most others)
@@ -285,7 +321,7 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
       // 152 ms of a 783-token fold, the fold 684 -> 674; 8-warp blocks lost, 167. dev/ef2.md)
       if (ccMajor() == 12) triangleOut<4, TP, F8, 32>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp);
       else triangleOut<4, TP, F8>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp);
-      return;
+      return false;
     }
   }
   TA *a, *b;
@@ -330,20 +366,24 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
   }
   if constexpr (std::is_same_v<TP, __nv_bfloat16>) {
     if (done) {
-      if (PAIR16) tri90::triOutGated(prod, pair, L, Lp, Tn);
+      if (PAIR16) {
+        if (!fuse.empty() && tri90::triOutTrans16(prod, pair, L, Lp, Tn, fuse)) return true;
+        tri90::triOutGated(prod, pair, L, Lp, Tn);
+      }
       else tri90::triOut(prod, t2, pair, L, Lp, Tn);
-      return;
+      return false;
     }
   }
   triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
+  return false;
 }
 inline bool bf16Mma() {          // bf16 MMA: Ampere on (a T4's contraction stays f16 into f32)
   static int major = ccMajor();
   return major >= 8;
 }
-inline void triangle256(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
-  if (bf16Mma()) triangle256As<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing, CUDA_R_16BF, CUDA_R_16BF);
-  else triangle256As<half, float>(pair, mask, L, C, Tn, outgoing, CUDA_R_16F, CUDA_R_32F);
+inline bool triangle256(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing, const std::string& fuse = "") {
+  if (bf16Mma()) return triangle256As<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing, CUDA_R_16BF, CUDA_R_16BF, fuse);
+  return triangle256As<half, float>(pair, mask, L, C, Tn, outgoing, CUDA_R_16F, CUDA_R_32F, fuse);
 }
 #include "transf8.cuh"
 // pair (bf16) += x (f32), four elements a thread: a T4's down projection, f32 a chunk of rows, into its 16-bit pair
@@ -664,6 +704,30 @@ inline void triangleBlockedFusedEf2(float* pair, const float* mask, int L, int C
   if (bf16Mma()) triangleBlockedFusedAs<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing);
   else triangleBlockedFusedAs<half, float>(pair, mask, L, C, Tn, outgoing);
 }
+// Blocks [from, to) of an all-ones-mask pair with the product e4m3, each kernel doing one triangle's output and the next step's input on
+// the tile it holds: outgoing output + incoming input (triOutIn8), incoming output + transition (triOutTrans8). NEON's third, that
+// and the next block's outgoing input as one, is left out: 1% at 800 tokens, none at 1,000. False: not here
+inline bool blocks8(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to) {
+  if (!(tri8On(L, C) && tri90::outputMode(L) == 3 && mask == tri90::ONES_MASK)) return false;
+  const Tri8 t(L);
+  uint8_t* a = scratch<uint8_t>("ftri.ab90f8", 2 * t.plane * C); uint8_t* b8 = a + t.plane * C;
+  uint8_t* prod = scratch<uint8_t>("ftri.prod8", t.plane * C);
+  auto B = [&](int b) { return prefix + "/" + std::to_string(b) + "/"; };
+  auto in = [&](int b) { tri90::triIn(pair, nullptr, B(b) + "triangleMultiplicationOutgoing/", a, nullptr, L, t.Lp, false, true, t.ld); };
+  in(from);
+  for (int b = from; b < to; ++b) {
+    const std::string tOut = B(b) + "triangleMultiplicationOutgoing/", tIn = B(b) + "triangleMultiplicationIncoming/", tTr = B(b) + "pairTransition/";
+    triContractTN8(t.Lp, t.ld, t.plane, C, t.scale, b8, a, prod);       // (b, a swapped: the outgoing product transposed, as triOutIn8 reads it)
+    if (!tri90::triOutIn8(prod, pair, a, L, t.Lp, tOut, tIn, t.scale, t.ld)) { fprintf(stderr, "ef2: triOutIn8 refused a pair blocks8 took\n"); lfExit(1); }
+    triContractTN8(t.Lp, t.ld, t.plane, C, t.scale, b8, a, prod);
+    if (!tri90::triOutTrans8(prod, pair, L, t.Lp, tIn, tTr, t.scale, t.ld)) {
+      tri90::triOutGated8(prod, pair, L, t.Lp, tIn, t.scale, t.ld);
+      transition256(pair, (size_t)L * L, C, tTr);
+    }
+    if (b + 1 < to) in(b + 1);
+  }
+  return true;
+}
 inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::string& prefix, int b) {
   std::string B = prefix + "/" + std::to_string(b) + "/";
   // on a card short of room, the triangles in output blocks where the whole forms would not fit with room
@@ -673,7 +737,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     // (Hopper's kernels on a bf16 pair hold the a/b planes and the product alone - three plane-sized bf16 buffers, on planes padded to 16)
     const bool hop = C == tri90::CZ && tri90::use(L) && PAIR16 && bf16Mma() && !fp8Tensor();
     const size_t plane16 = (size_t)((L + 15) / 16 * 16) * ((L + 15) / 16 * 16);
-    if (hop ? !roomFor(3 * plane16 * C * 2, { "ftri.ab90", "ftri.prod" })
+    if (hop ? !roomFor(3 * plane16 * C * 2, { "ftri.ab90", "ftri.ab90f8", "ftri.prod", "ftri.prod8" })
             : !roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri." });
       if (C == 256 && L >= fused256MinTokens() && fused256Fits() &&
@@ -693,9 +757,16 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
   // 4 passes - 68 tokens 43.2 ms unfused against 52.7 fused; 92: 71.5 / 58.3; 195: 201 / 190;
   // 261: 368 / 320; 476: 1131 / 953
   if (FAST && C == 256 && L >= fused256MinTokens() && fused256Fits()) {
+    if (tri8On(L, C)) {
+      if (blocks8(pair, mask, L, C, prefix, b, b + 1)) return;
+      triangle8(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true, "");
+      if (!triangle8(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false, B + "pairTransition/"))
+        transition256(pair, (size_t)L * L, C, B + "pairTransition/");
+      return;
+    }
     triangle256(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
-    triangle256(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
-    transition256(pair, (size_t)L * L, C, B + "pairTransition/");
+    if (!triangle256(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false, B + "pairTransition/"))
+      transition256(pair, (size_t)L * L, C, B + "pairTransition/");
     return;
   }
   if (FAST) {
@@ -885,9 +956,14 @@ inline bool ef2Pair16(int L, int C) {
 inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,
                         bool p16In = false, bool p16Out = true, const char* buf = "ef2.p16") {
   if (from >= to) return;
+  tri90::invalidateZeroPlane();         // (the 8-bit planes' padding is zeroed once: whatever used their scratch since wrote over it)
+  auto blocks16 = [&](float* p) {
+    if (FAST && L >= fused256MinTokens() && fused256Fits() && !shortPair((size_t)L * L, C) && blocks8(p, mask, L, C, prefix, from, to)) return;
+    for (int b = from; b < to; ++b) trunkBlock(p, mask, L, C, prefix, b);
+  };
   if (EF2_Z16) {                 // (the pair already bf16: the blocks in place)
     PAIR16 = true;
-    for (int b = from; b < to; ++b) trunkBlock(pair, mask, L, C, prefix, b);
+    blocks16(pair);
     PAIR16 = false;
     return;
   }
@@ -896,7 +972,7 @@ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std:
   __nv_bfloat16* p16 = scratch<__nv_bfloat16>(buf, n);
   if (!p16In) ef2ToBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(pair, p16, n);
   PAIR16 = true;
-  for (int b = from; b < to; ++b) trunkBlock(reinterpret_cast<float*>(p16), mask, L, C, prefix, b);
+  blocks16(reinterpret_cast<float*>(p16));
   PAIR16 = false;
   if (p16Out) ef2FromBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(p16, pair, n);
 }

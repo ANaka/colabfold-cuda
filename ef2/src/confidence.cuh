@@ -449,6 +449,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     if (resid) CK(cudaMemcpyAsync(resid, stack, P * C * 2, cudaMemcpyDefault, STREAM));
     float* mask = scratch<float>("trunk.mask", P);
     fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);
+    tri90::ONES_MASK = mask; tri90::invalidateZeroPlane();
     PAIR16 = true;
     for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b)
       trunkBlock(reinterpret_cast<float*>(stack), mask, T, C, "confidence/blocks", b);
@@ -516,6 +517,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   // then comes back a chunk at a time and is added (the same sum: one more pair-sized tensor not on the card)
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);
+  tri90::ONES_MASK = mask; tri90::invalidateZeroPlane();     // (as foldingTrunk: a mask the Hopper kernels need not read, and the 8-bit planes' padding afresh)
   if (p16Conf) {
     PAIR16 = true;
     for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b)
