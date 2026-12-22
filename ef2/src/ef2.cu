@@ -792,25 +792,31 @@ static int foldMain(int argc, char** argv) {
   std::thread cublasWarm([] {
     if (!LF_EF2_CUBLAS_WARM) return;
     if (mg::WORLD > 1) CK(cudaSetDevice(mg::RANK));     // (a new thread starts on GPU 0)
-    cublasHandle_t h; cublasLtHandle_t lt; cudaStream_t s;
-    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS || cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS ||
-        cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return;
+    // (whatever could not be made - a card with no room left - skips the warm-up and gives back what was)
+    struct Res {
+      cublasHandle_t h = nullptr; cublasLtHandle_t lt = nullptr; cudaStream_t s = nullptr; void* buf = nullptr;
+      ~Res() { if (buf) cudaFree(buf); if (h) cublasDestroy(h); if (lt) cublasLtDestroy(lt); if (s) cudaStreamDestroy(s); }
+    } w;
+    if (cublasCreate(&w.h) != CUBLAS_STATUS_SUCCESS || cublasLtCreate(&w.lt) != CUBLAS_STATUS_SUCCESS ||
+        cudaStreamCreateWithFlags(&w.s, cudaStreamNonBlocking) != cudaSuccess || cudaMalloc(&w.buf, (size_t)3 << 20) != cudaSuccess) return;
+    cublasHandle_t h = w.h; cublasLtHandle_t lt = w.lt; cudaStream_t s = w.s; void* buf = w.buf;
     cublasSetStream(h, s);
-    void* buf; if (cudaMalloc(&buf, (size_t)3 << 20) != cudaSuccess) return;
     char* b = (char*)buf; const float one = 1.f, zero = 0.f;
     // cuBLASLt, f16 operands, f32 and f16 outputs (ops.cuh's ltGemm: the trunk's recycle and the projections' gemmHPre)
     for (cudaDataType yt : {CUDA_R_32F, CUDA_R_16F}) {
-      cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc;
-      if (cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) break;
-      cublasLtMatrixLayoutCreate(&la, CUDA_R_16F, 256, 128, 256);
-      cublasLtMatrixLayoutCreate(&lb, CUDA_R_16F, 128, 512, 128);
-      cublasLtMatrixLayoutCreate(&lc, yt, 256, 512, 256);
-      cublasLtMatmulPreference_t pref; cublasLtMatmulPreferenceCreate(&pref);
+      cublasLtMatmulDesc_t op = nullptr; cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+      cublasLtMatmulPreference_t pref = nullptr;
+      const bool made = cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&la, CUDA_R_16F, 256, 128, 256) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&lb, CUDA_R_16F, 128, 512, 128) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&lc, yt, 256, 512, 256) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS;
       cublasLtMatmulHeuristicResult_t res; int got = 0;
-      if (cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 1, &res, &got) == CUBLAS_STATUS_SUCCESS && got && !res.workspaceSize)
+      if (made && cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 1, &res, &got) == CUBLAS_STATUS_SUCCESS && got && !res.workspaceSize)
         cublasLtMatmul(lt, op, &one, b, la, b + (1 << 20), lb, &zero, b + (2 << 20), lc, b + (2 << 20), lc, &res.algo, nullptr, 0, s);
-      cublasLtMatmulPreferenceDestroy(pref); cublasLtMatrixLayoutDestroy(la); cublasLtMatrixLayoutDestroy(lb);
-      cublasLtMatrixLayoutDestroy(lc); cublasLtMatmulDescDestroy(op);
+      if (pref) cublasLtMatmulPreferenceDestroy(pref);
+      for (auto l : {la, lb, lc}) if (l) cublasLtMatrixLayoutDestroy(l);
+      if (op) cublasLtMatmulDescDestroy(op);
     }
     // cuBLAS: f16 into f16 and f32, f32 on TF32, and the bf16 batched contraction
     cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 512, 512, 128, &one, b, CUDA_R_16F, 512, b + (1 << 20), CUDA_R_16F, 128, &zero,
@@ -824,7 +830,6 @@ static int foldMain(int argc, char** argv) {
                                  CUDA_R_16BF, 96, 9216, &zero, b + (2 << 20), CUDA_R_16BF, 96, 9216, 8, CUBLAS_COMPUTE_32F,
                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     cudaStreamSynchronize(s);
-    cudaFree(buf); cublasDestroy(h); cublasLtDestroy(lt); cudaStreamDestroy(s);
   });
   struct JoinAtExit { std::thread& t; ~JoinAtExit() { if (t.joinable()) t.join(); } } joinWarm{cublasWarm};
   auto tCtx = std::chrono::steady_clock::now();

@@ -69,7 +69,8 @@ __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln,
 #pragma unroll
     for (int p = threadIdx.x; p < SG * KC * CM / 8; p += HW * 32) {
       const int q = p % (CM / 8), row = p / (CM / 8), j = k0 + row % KC, s = s0 + row / KC;
-      // (mask [S][n], or null: a value row it zeroes - chai-1's - is a key not read)
+      // (mask [S][n], or null: a value row it zeroes - chai-1's - is a key not read. Zeros and ones only: a fractional
+      // one would count as 1 here, where msaMaskedHeads8K multiplies by it)
       const bool ok = s < S && j < n && (!mask || mask[(size_t)s * n + j] != 0.f);
       cpAsync16(db + row * LDB + q * 16, ln + ((size_t)(ok ? s : 0) * n + (ok ? j : 0)) * CM + q * 8, ok);
     }
