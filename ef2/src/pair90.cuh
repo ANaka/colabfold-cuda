@@ -639,7 +639,8 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
                 CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gi = TRI90_F(Tn + "leftNormInputScale"); p.bi = TRI90_F(Tn + "leftNormInputOffset"); p.go = TRI90_F(Tn + "centerNormScale"); p.bo = TRI90_F(Tn + "centerNormOffset");
-  p.pair = pair; p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.nc + BJ - 1) / BJ); p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j;   // (the live grid: the padded one's extra tiles stored nothing - the GH200 branch's 1dc76fb5) p.eps = 1e-5f;
+  p.pair = pair; p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.nc + BJ - 1) / BJ); p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j; p.eps = 1e-5f;
+  // (the live grid: the padded one's extra tiles stored nothing - the GH200 branch's 1dc76fb5)
   const unsigned grid = (unsigned)std::min(p.num_tiles, smCount());
   static bool attr = false;
   if (!attr) { smemAttrNamed(triOutG90K, (size_t)G_SMEM, "tri90::triOutG90K"); attr = true; }
