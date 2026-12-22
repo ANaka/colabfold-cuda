@@ -73,8 +73,43 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | 07bff985 | ours | all | ESMFold2: cuBLAS and cuBLASLt warmed on a thread while the weights upload (af3.cu's cublasWarm). A process's first f16-in cuBLASLt GEMM loaded its kernels mid-trunk: 53 ms on an H100. ESMFold2.1 5CAJ first job, A100, same card: LM 382-391 -> 106 ms, trunk level. On Hopper before and after ran on different cards, so no ratio is claimed: before, an H100, LM 419-741 and trunk 130-142 ms; after, an H200, LM 169-226 and trunk 81-105 ms. Byte-identical; ef2 gate ok. `LF_EF2_CUBLAS_WARM=0`: none |
 | 6a6358e7, its parent | WARP's reviews of ebdeff52, 6cca5e92, 07bff985 (PR #85 on main) | AF2; AF3's pair attention on sm_80/90/100 | flashGrid2R's f16 P V accumulators overflowed to inf when the speculative softmax kept a maximum 8 stale (V = 32, 2,112 keys and up, on a stress input): they refresh past a rise of 4 (`LF_SPEC_RISE16`). A100 trunk +0.1-0.3%; AF2's 1BRS model 5 case 0.388 -> 0.237 A, f32 0.245. ESMFold2's warm-up thread frees what it made on a failure (byte-identical) |
 | 7bc4d0df | ours (FoldBench, Mol-1) | cards short of room | The confidence blocks' scratch given back where the heads' whole forms do not fit beside it. Mol-1 at 1,033 tokens with a deep alignment (8ivx, 8vyl) ran out of memory on a 40 GB A100, where main folds both; both fold again. Atoms unchanged on Mol-1 and Boltz-2 at 600 tokens |
+| 9d434eed | ours (a fault of 12a5b17e) | Hopper, 256 tokens and up | The gated triangle output's layer norm had no epsilon: a comment put mid-line in 12a5b17e took `p.eps = 1e-5f` with it. ESMFold2 folded 5CAJ on an H100 to NaN in 19 of 40 runs, 17 structures; with it 30 of 30 the same at 200-522 tokens, and 5CAJ the atoms from before 12a5b17e. Protenix-2, Chai-1 and IntelliFold-2 use the kernel in 16-bit: H100-class results made with `faster` between the two commits should be redone. main never had it |
+| the `faster-hopper` merge | NEON d98124f5, with fixes from WARP's, KITE's, CARBON's and VBIO's reviews | Hopper | NEON's H100 kernels for the trunk, the denoiser, the confidence head and ESMFold2. See below |
 
 Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
+
+## The Hopper merge (`faster-hopper`, 2026-12-22)
+
+NEON's d98124f5. 16-bit is the default, `--fp8` asks for the 8-bit kernels, and GEMMs that accumulate in f16 ask for `--approx`.
+NEON's environment knobs are folded to the choice they had; its host-side output and confidence work is not in yet.
+
+H100, warm, 200-1,400 tokens, 11 passes, 5 samples, 200 steps (RosettaFold3 50): geometric mean over 28175e1d. Measured at a34f4071,
+before the fixes below.
+
+| model | 16-bit | 16-bit `--approx` | `--fp8` | `--fp8 --approx` |
+|---|---|---|---|---|
+| OpenBind-0 | 1.78 | 2.04 | 2.20 | 2.69 |
+| Boltz-2 | 1.66 | 1.85 | 2.19 | to be measured again (1.17 with every fold run twice) |
+| RosettaFold3 | 1.69 | 1.86 | 1.98 | 2.17 |
+| Chai-1 | 1.87 | 1.89 | 3.08 | 3.12 |
+| OpenDDE | 1.31 | 1.39 | 1.77 | 1.80 |
+| Mol-1 | 1.41 | 1.49 | 1.61 (before its 8-bit route) | 1.61 (same) |
+| Protenix-2 | 1.28 | 1.30 | 1.86 | 1.89 |
+
+**The 8-bit modes have not been through FoldBench**: Boltz-2's pLDDT falls by up to 2.5 under `--fp8`.
+
+Since NEON's commit:
+- Mol-1's 8-bit triangle input takes NEON's wide kernel (a guard of ours kept it out): 464 -> 271 ms at that step.
+- Token attention's 8-bit V^T (PV8T) is off. It made NaNs in Boltz-2's first denoiser block, so every `--fp8 --approx` fold at five
+  samples ran twice; mended (VBIO's and WARP's peak limit) it still costs pLDDT on Boltz-2 and OpenBind-0 for 0.5-2% of a fold.
+- gin256's two 16-bit kernels wait for every store before a tile that commits none (WARP). Atoms unchanged; no wrong output was seen.
+- The joined pair attention settles its row count once (KITE). The stop it could end in was not reproduced at 132 memory limits.
+- The 8-bit pair projection's scale sits on 16 bytes (CARBON, for CUDA 13.0; not tried there).
+
+Checks at 61c0d976. A100: af3, ef2 and af2 gates pass. H100, against the A100's baseline: af2 passes; ef2 moves 6mrr, 1qys and 5caj, as
+main does on that card, and two bond scores were missing (their reference downloads fail at random; main loses some too); af3 moves
+Boltz-2's affinity case, whose mean distance from `--f32` over 12 seeds is -0.039 here and -0.040 before the merge. ESMFold2 gives one
+structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
