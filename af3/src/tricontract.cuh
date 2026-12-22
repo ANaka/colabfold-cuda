@@ -421,6 +421,7 @@ __global__ void triP8UpdateScalesK(const float* __restrict__ dAmax, float* __res
   dScale[i] = s;
   dEpsScaled[i] = 1e-5f * s * s;
 }
+namespace tci8 { inline void beginFold(bool inTrunk, int lastPass, int n); inline void endFold(); inline void flushScales(); }      // (fable #727, below)
 struct TriP8State {
   static constexpr int MAX_SLOTS = 128;
   float* dAmax = nullptr;
@@ -449,21 +450,23 @@ inline void triP8Ensure() {
     CK(cudaMemcpy(st.dEpsScaled, eps, sizeof(eps), cudaMemcpyHostToDevice));
   }
 }
-inline void triP8BeginFold(bool eligible) {
+inline void triP8BeginFold(bool eligible, int lastPass = 99, int n = 0) {
   auto& st = triP8();
   for (int i = 0; i < TriP8State::MAX_SLOTS; ++i) st.pass0Ran[i] = false;
-  if (!eligible || triP8Mode() <= 0 || !hopperKernels()) { st.inTrunk = false; return; }
+  if (!eligible || triP8Mode() <= 0 || !hopperKernels()) { st.inTrunk = false; tci8::beginFold(false, lastPass, n); return; }
   triP8Ensure();
   st.pass = 0;
   st.inTrunk = true;
   CK(cudaMemsetAsync(st.dAmax, 0, TriP8State::MAX_SLOTS * sizeof(float), STREAM));
+  tci8::beginFold(true, lastPass, n);
 }
-inline void triP8EndFold() { triP8().inTrunk = false; }
+inline void triP8EndFold() { tci8::endFold(); triP8().inTrunk = false; }
 inline void triP8OnPass(int pass) {
   auto& st = triP8();
   st.pass = pass;
   const int mode = triP8Mode();
   if (mode <= 0 || !st.inTrunk || !st.dAmax) return;
+  if (pass == 2) tci8::flushScales();     // (before the pass is captured)
   if (pass == 1) {
     triP8UpdateScalesK<<<1, TriP8State::MAX_SLOTS, 0, STREAM>>>(st.dAmax, st.dScale, st.dEpsScaled, TriP8State::MAX_SLOTS, 64.f);
   } else if (pass >= 2 && mode == 1) {
@@ -564,6 +567,393 @@ inline bool triContractTN8Scaled(int np, size_t cs, int C, float alpha, const vo
   CB(cublasLtMatmul(lt, pl.op, &alpha, b, pl.la, a, pl.lb, &zero, nullptr, pl.lc, p, pl.ld, &pl.algo, nullptr, 0, STREAM));
   return true;
 }
+// ---- (fable #727) int8 triangle contraction through cuBLASLt, passes 2..10 of --approx=2. Default on; AF3_TC_I8=0: the e4m3 call ----
+// (claude #730) The operand codes are DITHERED: a zero-mean offset within half a code before the rounding, independent between the two
+// planes. Plain rounding sends every operand below half a code to 0, the same way in every pass: a bias the sum over k keeps (pLDDT
+// -2..-4 at 1,000-1,400 tokens, ligand-CA lDDT -.014); with the offsets the mean of a product is right and the error averages out.
+// The library's s8 x s8 -> s8 plan (compute 32I, scale 32F) runs the same tiles as the e4m3 call above and costs 6-10% less a
+// contraction at the measured widths (toy fable-lt8i.cu, both cards: int8 products draw less power, and these calls run at the power
+// cap). The planes need a scale a channel, the product one alpha a call:
+//   pass 0   as today (bf16 product, #611b's site scale from its amax); the int8 plan is made here, outside any capture.
+//   pass 1   as today (e4m3 planes, e4m3 product), eagerly; after each site's contraction measK reads every AF3_TC_I8_SUB-th row
+//            (default 8) of the two operand planes and of the product, live n x n only, and keeps the largest e4m3 magnitude of each
+//            channel; scaleK turns the three ranges (x AF3_TC_I8_MARGIN, default 1.25) into
+//              scaleA[c], scaleB[c]   code = round(value x scale), saturating
+//              rangeD[c]              value = code x rangeD, in the units #611b's e4m3 product has (true x dScale: dEpsScaled stays)
+//              alphaLt                the library's alpha, on the device
+//            under the range gauge: scaleA_c x scaleB_c x range of the product_c is ONE number for the site (the operand scales are
+//            derated by the square root of the excess), so one alpha puts every channel's product on its own full int8 range.
+//            All three vectors are f16-representable, so a reader / writer that holds them as halves uses exactly these numbers.
+//   pass 2.. int8 planes, int8 product, frozen scales. The trunk graph is captured at pass 2 under the switch (af3.cu).
+// site(slot) is the ONE predicate for writer, contraction and reader.
+// Writers and readers: tout90's fused toutgTin90K8H<3> (Claude) reads the outgoing site's int8 product and writes the incoming
+// site's int8 planes (PROD_P8 mode 3). Wherever no int8 kernel is armed, convK converts planes the e4m3 producers wrote (mode 0)
+// and the int8 product to #611b's e4m3 for the e4m3 reader (mode 1), in place: reference forms, one more rounding each.
+// AF3_TC_I8_CONV=1: no int8 kernel is armed at all, only the conversions.
+namespace tci8 {
+constexpr int S = TriP8State::MAX_SLOTS, CH = 128;
+inline int on() { static const int v = getenv("AF3_TC_I8") ? atoi(getenv("AF3_TC_I8")) : 1; return v; }
+inline int sub() { static const int v = getenv("AF3_TC_I8_SUB") ? std::max(1, atoi(getenv("AF3_TC_I8_SUB"))) : 8; return v; }
+inline float quantEnv() { static const float v = getenv("AF3_TC_I8_Q") ? (float)atof(getenv("AF3_TC_I8_Q")) : 0.5f; return v; }
+inline int sayLevel() { static const int v = getenv("AF3_TC_I8_SAY") ? atoi(getenv("AF3_TC_I8_SAY")) : 0; return v; }
+inline float margin() { static const float v = getenv("AF3_TC_I8_MARGIN") ? (float)atof(getenv("AF3_TC_I8_MARGIN")) : 1.25f; return v; }
+// (609: at 600 tokens the fold timers are level - the int8 call wins what the int8 writer / reader and the eager measuring pass
+// cost - so the form starts at the 800 width, where it is -0.7% a fold; -1.2% at 1,000, -1.7% at 1,200 / 1,400, GH200 12.8.4)
+inline bool sayEnv() { static const bool v = getenv("AF3_TC_I8_SAY") && atoi(getenv("AF3_TC_I8_SAY")); return v; }
+inline int minN() { static const int v = getenv("AF3_TC_I8_MINN") ? atoi(getenv("AF3_TC_I8_MINN")) : 609; return v; }
+inline int convOnly() { static const int v = getenv("AF3_TC_I8_CONV") ? atoi(getenv("AF3_TC_I8_CONV")) : 0; return v; }
+struct SiteBits { uint32_t w[(S + 31) / 32]; };
+struct State {
+  float *scA = nullptr, *scB = nullptr, *rD = nullptr;     // [S][CH]
+  float* alphaLt = nullptr;                                 // [S], then one zero (the library's beta)
+  uint32_t* mx = nullptr;                                   // [S][3][CH]: largest e4m3 magnitude byte of plane A, B, D in pass 1
+  bool fold = false, planOk[S] = {}, measured[S] = {};
+  bool planesS8[S] = {};                                    // (this pass: the previous site's kernel wrote this site's planes as int8)
+  bool kernOk[S] = {};                                      // (pass 1: this site's writer and reader took the forms that have int8 instances)
+  SiteBits pend = {}; int pendN = 0; float pendAlpha = 0.f;  // (measured in pass 1, scales not computed yet: flushScales)
+  long calls = 0, sites = 0;
+};
+inline State& st() { static LF_TLS State s; return s; }
+inline void ensure() {
+  auto& s = st();
+  if (s.scA) return;
+  CK(cudaMalloc(&s.scA, (size_t)S * CH * 4)); CK(cudaMalloc(&s.scB, (size_t)S * CH * 4)); CK(cudaMalloc(&s.rD, (size_t)S * CH * 4));
+  CK(cudaMalloc(&s.alphaLt, (size_t)(S + 1) * 4)); CK(cudaMalloc(&s.mx, (size_t)S * 3 * CH * 4));
+  CK(cudaMemset(s.scA, 0, (size_t)S * CH * 4)); CK(cudaMemset(s.scB, 0, (size_t)S * CH * 4)); CK(cudaMemset(s.rD, 0, (size_t)S * CH * 4));
+  CK(cudaMemset(s.alphaLt, 0, (size_t)(S + 1) * 4)); CK(cudaMemset(s.mx, 0, (size_t)S * 3 * CH * 4));
+}
+inline void beginFold(bool inTrunk, int lastPass, int n) {
+  auto& s = st();
+  for (int i = 0; i < S; ++i) { s.planOk[i] = false; s.measured[i] = false; s.planesS8[i] = false; s.kernOk[i] = false; }
+  s.calls = 0; s.sites = 0; s.pend = {}; s.pendN = 0;
+  // (the frozen site scale: rangeD is in its units. A fold of fewer than three passes has no int8 pass: it keeps today's capture)
+  s.fold = on() > 0 && inTrunk && triP8Mode() == 2 && lastPass >= 2 && n >= minN();     // (below minN nothing is allocated or armed)
+  if (s.fold) ensure();
+}
+inline void endFold() {
+  static const bool say = getenv("AF3_TC_I8_SAY") && atoi(getenv("AF3_TC_I8_SAY"));
+  auto& s = st();
+  if (say && s.fold) fprintf(stderr, "tci8: %ld int8 contraction launches from the host (a captured pass counts once), %ld sites measured\n", s.calls, s.sites);
+  s.fold = false;
+}
+// (af3.cu: pass 1 runs eagerly and measures, the captured pass is pass 2)
+inline bool foldOn() { return st().fold && triP8().inTrunk; }
+// (pass 1 runs eagerly only when pass 0 found a plan for some site: a fold with none keeps today's capture at pass 1)
+inline bool measuring() {
+  if (!foldOn()) return false;
+  for (int i = 0; i < S; ++i) if (st().planOk[i]) return true;
+  return false;
+}
+// THE predicate: this site's operand planes and product are int8 in the pass the host is launching now. Both sites of a block
+// (slots 2k, 2k + 1) or neither: the outgoing site's fused kernel writes the incoming site's planes. A site qualifies when pass 0
+// found the plan, pass 1 measured it, and pass 1's writer and reader went through the forms that hold int8 instances (learn) -
+// so no conversion pass runs outside AF3_TC_I8_CONV=1, and a width whose kernels take another form keeps e4m3.
+inline bool base(int slot) {
+  return slot >= 0 && slot < S && foldOn() && triP8().pass >= 2 && triP8().pass0Ran[slot] && st().planOk[slot] && st().measured[slot] &&
+         (convOnly() || st().kernOk[slot]);
+}
+inline bool site(int slot) { return base(slot) && base(slot ^ 1); }
+inline void learn(int slot, bool writerAble, bool readerAble) {
+  if (slot >= 0 && slot < S && foldOn() && triP8().pass == 1) st().kernOk[slot] = writerAble && readerAble;
+}
+inline void gavePlanes(int slot) { if (slot >= 0 && slot < S) st().planesS8[slot] = true; }
+inline bool takePlanes(int slot) { if (slot < 0 || slot >= S) return false; const bool v = st().planesS8[slot]; st().planesS8[slot] = false; return v; }
+inline const float* scaleA(int slot) { return st().scA + (size_t)slot * CH; }     // (goes with the a8 buffer)
+inline const float* scaleB(int slot) { return st().scB + (size_t)slot * CH; }     // (goes with the b8 buffer)
+inline const float* rangeD(int slot) { return st().rD + (size_t)slot * CH; }
+
+__device__ __forceinline__ float e4m3mag(uint32_t b) {     // (the magnitude of an e4m3 code; the NaN code reads as the largest finite)
+  b &= 127u; if (b == 127u) b = 126u;
+  const int E = (int)(b >> 3), m = (int)(b & 7u);
+  return E ? ldexpf(1.f + (float)m * 0.125f, E - 7) : (float)m * (1.f / 512.f);
+}
+__device__ __forceinline__ uint8_t toE4(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  unsigned short r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(0.f), "f"(v)); return (uint8_t)(r & 0xff);
+#else
+  (void)v; return 0;      // (never launched below Hopper: beginFold follows triP8BeginFold's hopperKernels())
+#endif
+}
+// One block a (plane, channel): the largest magnitude byte over the live columns of every sub-th row. Eight codes a load; the
+// byte-wise maximum of two words whose bytes are below 128 needs no carries: (v | 0x80) - m has its top bit set where v >= m.
+__global__ void measK(const uint8_t* __restrict__ a, const uint8_t* __restrict__ b, const uint8_t* __restrict__ d,
+                      size_t cs, int np, int n, int sub, uint32_t* __restrict__ mx) {
+  constexpr uint64_t H = 0x8080808080808080ull;
+  const int pl = blockIdx.x / CH, c = blockIdx.x % CH;
+  const uint8_t* x = (pl == 0 ? a : pl == 1 ? b : d) + (size_t)c * cs;
+  const int wpr = (n + 7) >> 3, rows = (n + sub - 1) / sub;
+  const uint64_t tail = (n & 7) ? ((1ull << ((n & 7) * 8)) - 1ull) : ~0ull;
+  uint64_t m = 0;
+  for (int i = threadIdx.x; i < rows * wpr; i += blockDim.x) {
+    const int r = (i / wpr) * sub, w = i % wpr;
+    uint64_t v = *reinterpret_cast<const uint64_t*>(x + (size_t)r * np + (size_t)w * 8) & ~H;
+    if (w == wpr - 1) v &= tail;
+    const uint64_t ge = (((v | H) - m) & H) >> 7;
+    const uint64_t k = ge * 0xffull;
+    m = (v & k) | (m & ~k);
+  }
+  uint32_t t = 0;
+  for (int k = 0; k < 8; ++k) t = max(t, (uint32_t)((m >> (8 * k)) & 0xffull));
+  for (int o = 16; o > 0; o >>= 1) t = max(t, __shfl_xor_sync(0xffffffffu, t, o));
+  __shared__ uint32_t red[32];
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = t;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    for (int k = 1; k < (int)(blockDim.x >> 5); ++k) t = max(t, red[k]);
+    mx[pl * CH + c] = t;
+  }
+}
+// One block, a thread a channel.
+// (block b does slot b; bit b of `sites` clear = nothing measured there, its scales stay)
+__global__ void scaleK(const uint32_t* __restrict__ mxAll, float* __restrict__ sAAll, float* __restrict__ sBAll, float* __restrict__ rDAll,
+                       float* __restrict__ alphaAll, const float* __restrict__ dScaleAll, const float alpha, const float mg, const float quant,
+                       const SiteBits sites) {
+  const int slot = (int)blockIdx.x;
+  if (!((sites.w[slot >> 5] >> (slot & 31)) & 1u)) return;
+  const uint32_t* mx = mxAll + (size_t)slot * 3 * CH;
+  float* sA = sAAll + (size_t)slot * CH; float* sB = sBAll + (size_t)slot * CH; float* rD = rDAll + (size_t)slot * CH;
+  float* alphaLt = alphaAll + slot; const float* dScale = dScaleAll + slot;
+  __shared__ float red[CH];
+  __shared__ float tgt[2];
+  __shared__ float cst[CH];
+  const int c = threadIdx.x;
+  // (a channel that is silent in the sampled rows of pass 1 takes the site's largest range of that plane: coarse codes if it
+  // wakes up in a later pass, never a product decoded as zero. ok is false only when a whole plane is zero - chatgpt's review)
+  float mA = 0.f, mB = 0.f, mD = 0.f;
+  for (int i = 0; i < CH; ++i) { mA = fmaxf(mA, e4m3mag(mx[i])); mB = fmaxf(mB, e4m3mag(mx[CH + i])); mD = fmaxf(mD, e4m3mag(mx[2 * CH + i])); }
+  float a0 = e4m3mag(mx[c]), b0 = e4m3mag(mx[CH + c]), d0 = e4m3mag(mx[2 * CH + c]);
+  if (a0 == 0.f) a0 = mA;
+  if (b0 == 0.f) b0 = mB;
+  if (d0 == 0.f) d0 = mD;
+  const float aa = mg * a0, ab = mg * b0, ad = mg * d0;
+  const bool ok = aa > 0.f && ab > 0.f && ad > 0.f;
+  float sa = ok ? 127.f / aa : 1.f, sb = ok ? 127.f / ab : 1.f, rd = 0.f;
+  const float g = sa * sb * ad;
+  red[c] = ok ? g : 3.0e38f;
+  __syncthreads();
+  // The one number a site, G: a channel with g above it gives up operand codes (each operand by sqrt(G / g)), a channel below
+  // it gives up product codes (by g / G). AF3_TC_I8_Q, default .5 = the median g; 0 = the smallest g, every loss on the operands (the form gated first);
+  // (0, 1] = that quantile of g over the live channels; -1 = G^3 = gmin^2 x gmax (chatgpt: the same worst code use on all
+  // three planes); -2 = the channel's g that minimises sum[2 max(1, g_i / G) + max(1, (G / g_i)^2)] (chatgpt's noise proxy:
+  // equal weight on the relative rounding of A, B and D)
+  int live = 0, rank = 0;
+  float gmin = 3.0e38f, gmax = 0.f, cost = 0.f;
+  for (int i = 0; i < CH; ++i) {
+    const float gi = red[i];
+    if (gi < 3.0e38f) {
+      ++live; gmin = fminf(gmin, gi); gmax = fmaxf(gmax, gi);
+      if (ok) {
+        if (gi < g || (gi == g && i < c)) ++rank;
+        const float up = fminf(g / gi, 1.0e15f);
+        cost += 2.f * fmaxf(1.f, gi / g) + fmaxf(1.f, up * up);
+      }
+    }
+  }
+  cst[c] = ok ? cost : 3.0e38f;
+  if (c == 0) tgt[0] = 3.0e38f;
+  __syncthreads();
+  if (quant >= 0.f && ok && rank == (int)(fminf(quant, 1.f) * (float)(live - 1) + 0.5f)) tgt[0] = g;
+  __syncthreads();
+  float G = tgt[0];
+  if (quant <= -1.5f) {
+    int best = 0; float bc = 3.0e38f;
+    for (int i = 0; i < CH; ++i) if (cst[i] < bc) { bc = cst[i]; best = i; }
+    G = red[best];
+  } else if (quant < 0.f) G = live ? cbrtf(gmin) * cbrtf(gmin) * cbrtf(gmax) : 3.0e38f;
+  __syncthreads();     // (red is reused below)
+  if (ok) {
+    // (scales stay finite in f16 whatever the margin; rd from the two rounded scales, so scaleA x scaleB x rangeD is the same
+    // number in every channel to rd's own rounding: = ad / 127 where the operands gave way, larger where the product does)
+    const float r = g >= G ? sqrtf(G / g) : 1.f;
+    sa = __half2float(__float2half(fminf(sa * r, 32768.f))); sb = __half2float(__float2half(fminf(sb * r, 32768.f)));
+    rd = __half2float(__float2half(G * (1.f / 127.f) / (sa * sb)));
+  }
+  sA[c] = sa; sB[c] = sb; rD[c] = rd;
+  // code_D x rangeD = dScale x alpha x sum(code_A code_B) / (scaleA scaleB): the same number for every live channel up to the f16
+  // rounding of the three vectors (2^-10), so their mean
+  red[c] = (ok && sa > 0.f && sb > 0.f && rd > 0.f) ? dScale[0] * alpha / (sa * sb * rd) : 0.f;
+  __syncthreads();
+  if (c == 0) {
+    double s = 0.; int k = 0;
+    for (int i = 0; i < CH; ++i) if (red[i] != 0.f) { s += (double)red[i]; ++k; }
+    alphaLt[0] = k ? (float)(s / k) : 0.f;
+  }
+}
+// Fallback conversions, in place over the C planes, 16 codes a thread (the plane size is a multiple of 16); zero stays zero.
+// toE = false: e4m3 -> s8 (x scale, round, saturate); toE = true: s8 -> e4m3 (x range). One more rounding than a kernel that
+// writes / reads int8 itself, and a pass over the planes: only where no int8 writer / reader ran.
+__device__ __forceinline__ float e4mag(uint32_t b) {     // (8 + m) x 2^(E - 10), or m x 2^-9 for E = 0
+  const uint32_t E = (b >> 3) & 15u, m = b & 7u;
+  return (float)((E ? 8u : 0u) + m) * __int_as_float((117u + (E ? E : 1u)) << 23);
+}
+__global__ void convK(uint8_t* __restrict__ x, size_t total, size_t cs, const float* __restrict__ sc, bool toE, float dith, uint32_t seed) {
+  const size_t w = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 16;
+  if (w >= total) return;
+  const float s = sc[w / cs];
+  uint64_t* p = reinterpret_cast<uint64_t*>(x + w);
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const uint64_t v = p[h]; uint64_t o = 0;
+    // (claude #730: dithered rounding. A zero-mean offset a position, independent between the two planes: E[code] = value, so the
+    // small operand values that plain rounding drops keep their mean in the sum over k)
+    uint64_t z = 0;
+    if (dith != 0.f && !toE) {
+      z = ((uint64_t)(w / 8 + h) + 1) * 0x9E3779B97F4A7C15ull + (uint64_t)seed * 0xD1B54A32D192ED03ull;
+      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; z ^= z >> 31;
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const uint32_t b = (uint32_t)(v >> (8 * k)) & 255u; uint32_t r;
+      if (toE) r = (uint32_t)toE4((float)(int8_t)b * s);
+      else {
+        if (dith != 0.f) {
+          const float d = dith * (((float)((uint32_t)(z >> (8 * k)) & 255u) + 0.5f) * (1.f / 256.f) - 0.5f), m = e4mag(b) * s;
+          r = (b & 127u) ? (uint32_t)(int)fmaxf(fminf(rintf(((b & 128u) ? -m : m) + d), 127.f), -127.f) & 255u : 0u;
+        } else {
+        const int q = (int)fminf(rintf(e4mag(b) * s), 127.f);
+        r = (uint32_t)((b & 128u) ? -q : q) & 255u;
+        }
+      }
+      o |= (uint64_t)r << (8 * k);
+    }
+    p[h] = o;
+  }
+}
+inline void conv(void* x, int C, size_t cs, const float* sc, bool toE, uint32_t seed = 0) {
+  static const float dith = getenv("AF3_TC_I8_DITH") ? (float)atof(getenv("AF3_TC_I8_DITH")) : 1.f;
+  const size_t total = (size_t)C * cs;
+  convK<<<(unsigned)((total / 16 + 255) / 256), 256, 0, STREAM>>>((uint8_t*)x, total, cs, sc, toE, dith, seed);
+}
+struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool valid; uint32_t tile; };
+// The plan for this geometry, or nullptr. 128 channels, rows a multiple of eight bytes (measK's loads), planes of sixteen (convK).
+// Tile: from the library's own list for this shape (16 candidates, no workspace, no split-K), the first id of an ordered
+// preference list that is offered (AF3_TC_I8_PREF, default below: the two ids that beat the e4m3 tile), else none and
+// the site keeps e4m3 (at 1,296 tokens the ids 31 and 184 lose to it; AF3_TC_I8_ANY=1: the first offered). Integer accumulation: every tile gives the same bytes, the choice is speed only.
+// AF3_TC_I8_TILE=<id> forces one id (not listed = no plan)
+inline const std::vector<int>& prefIds() {
+  static const std::vector<int> v = [] {
+    std::vector<int> r;
+    const char* e = getenv("AF3_TC_I8_PREF");
+    for (const char* p = e ? e : "201,30"; *p;) { r.push_back(atoi(p)); while (*p && *p != ',') ++p; if (*p) ++p; }
+    return r;
+  }();
+  return v;
+}
+inline const Plan* plan(cublasLtHandle_t& ltOut, int np, size_t cs, int C, int m) {
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<int, int, size_t, int>, Plan> plans;
+  if (!lt) CB(cublasLtCreate(&lt));
+  ltOut = lt;
+  const int mm = m > 0 ? m : np;
+  auto key = std::make_tuple(mm, np, cs, C);
+  auto it = plans.find(key);
+  if (it == plans.end()) {
+    Plan pl{};
+    static const int tileEnv = getenv("AF3_TC_I8_TILE") ? atoi(getenv("AF3_TC_I8_TILE")) : -1;
+    static const bool anyEnv = getenv("AF3_TC_I8_ANY") && atoi(getenv("AF3_TC_I8_ANY"));
+    if (C == CH && (np & 7) == 0 && (cs & 15) == 0) {
+      CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32I, CUDA_R_32F));
+      cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+      cublasLtPointerMode_t pm = CUBLASLT_POINTER_MODE_DEVICE;     // (alpha is written on the device in pass 1 and read by the captured call)
+      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof(pm)));
+      CB(cublasLtMatrixLayoutCreate(&pl.l, CUDA_R_8I, mm, mm, np));
+      int batch = C; long long stride = (long long)cs;
+      CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+      CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
+      cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+      size_t ws = 0;
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+      cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+      const cublasStatus_t stH = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, 16, res, &got);
+      CB(cublasLtMatmulPreferenceDestroy(pref));
+      uint32_t ids[16]; bool okI[16];
+      for (int i = 0; i < 16; ++i) {
+        okI[i] = false; ids[i] = 0;
+        if (stH != CUBLAS_STATUS_SUCCESS || i >= got || res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+        uint32_t splitk = 1; size_t sz = 0;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS || splitk > 1) continue;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &ids[i], sizeof(ids[i]), &sz) != CUBLAS_STATUS_SUCCESS) continue;
+        okI[i] = true;
+      }
+      int pick = -1;
+      // (the widths timed one by one keep their id: 608 / 800 -> 30, 1,024 / 1,200 / 1,408 -> 201, GH200 12.8.4)
+      const int timed = (mm == 608 || mm == 800) ? 30 : (mm == 1024 || mm == 1200 || mm == 1408) ? 201 : 0;
+      if (tileEnv >= 0) { for (int i = 0; i < 16 && pick < 0; ++i) if (okI[i] && ids[i] == (uint32_t)tileEnv) pick = i; }
+      else {
+        for (int i = 0; timed && i < 16 && pick < 0; ++i) if (okI[i] && ids[i] == (uint32_t)timed) pick = i;
+        for (size_t k = 0; k < prefIds().size() && pick < 0; ++k)
+          for (int i = 0; i < 16 && pick < 0; ++i) if (okI[i] && ids[i] == (uint32_t)prefIds()[k]) pick = i;
+        for (int i = 0; anyEnv && i < 16 && pick < 0; ++i) if (okI[i]) pick = i;
+      }
+      if (pick >= 0) { pl.algo = res[pick].algo; pl.tile = ids[pick]; pl.valid = true; }
+      if (sayEnv()) {
+        fprintf(stderr, "tci8: width %d (rows %d): tile %d of [", mm, np, pick >= 0 ? (int)ids[pick] : -1);
+        for (int i = 0; i < 16; ++i) if (okI[i]) fprintf(stderr, " %u", ids[i]);
+        fprintf(stderr, " ]\n");
+      }
+    }
+    it = plans.emplace(key, pl).first;
+  }
+  return it->second.valid ? &it->second : nullptr;
+}
+// pass 0: is there a plan (made here, never inside a capture)
+inline void warm(int np, size_t cs, int C, int m, int slot, int n) {
+  if (!foldOn() || slot < 0 || slot >= S) return;
+  cublasLtHandle_t lt;
+  st().planOk[slot] = n >= minN() && plan(lt, np, cs, C, m) != nullptr;
+}
+// pass 1, after this site's e4m3 contraction: the three ranges and the scales. a8 / b8 are the BUFFERS (scaleA goes with a8)
+inline void flushScales() {
+  auto& s = st();
+  if (!s.pendN) return;
+  scaleK<<<S, CH, 0, STREAM>>>(s.mx, s.scA, s.scB, s.rD, s.alphaLt, triP8().dScale, s.pendAlpha, margin(), quantEnv(), s.pend);
+  s.pend = {}; s.pendN = 0;
+}
+inline void measure(int np, size_t cs, int C, int n, const void* a8, const void* b8, const void* d8, int slot, float alpha) {
+  auto& s = st();
+  if (!foldOn() || slot < 0 || slot >= S || !s.planOk[slot] || triP8().pass != 1) return;
+  uint32_t* mx = s.mx + (size_t)slot * 3 * CH;
+  measK<<<3 * CH, 1024, 0, STREAM>>>((const uint8_t*)a8, (const uint8_t*)b8, (const uint8_t*)d8, cs, np, n, sub(), mx);
+  // (the scales are first read in pass 2, so all sites are done by one launch at its start: flushScales. A site with another alpha,
+  // and the diagnostic below, launch at once)
+  if (s.pendN && alpha != s.pendAlpha) flushScales();
+  s.pend.w[slot >> 5] |= 1u << (slot & 31); ++s.pendN; s.pendAlpha = alpha;
+  if (sayLevel() >= 2) flushScales();
+  s.measured[slot] = true; ++s.sites;
+  if (sayLevel() >= 2) {     // (diagnostic, synchronises: the largest code each channel's planes and product can reach)
+    static LF_TLS std::vector<uint32_t> hm(3 * CH);
+    static LF_TLS std::vector<float> ha(CH), hb(CH), hd(CH);
+    CK(cudaStreamSynchronize(STREAM));
+    CK(cudaMemcpy(hm.data(), mx, 3 * CH * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ha.data(), s.scA + (size_t)slot * CH, CH * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hb.data(), s.scB + (size_t)slot * CH, CH * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hd.data(), s.rD + (size_t)slot * CH, CH * sizeof(float), cudaMemcpyDeviceToHost));
+    auto mag = [](uint32_t b) { b &= 127u; if (b == 127u) b = 126u; const int E = (int)(b >> 3), m = (int)(b & 7u); return E ? std::ldexp(1.f + (float)m * 0.125f, E - 7) : (float)m * (1.f / 512.f); };
+    std::vector<float> pa, pb, pd;
+    for (int i = 0; i < CH; ++i) if (hd[i] > 0.f) {
+      pa.push_back(mag(hm[i]) * ha[i]); pb.push_back(mag(hm[CH + i]) * hb[i]); pd.push_back(mag(hm[2 * CH + i]) / hd[i]);
+    }
+    auto q = [](std::vector<float>& v, double f) { if (v.empty()) return 0.f; std::sort(v.begin(), v.end()); return v[(size_t)(f * (v.size() - 1))]; };
+    fprintf(stderr, "tci8 site %3d: live %3zu | peak code A min %.1f q10 %.1f med %.1f | B min %.1f q10 %.1f med %.1f | D min %.1f q10 %.1f med %.1f\n",
+            slot, pd.size(), q(pa, 0.), q(pa, .1), q(pa, .5), q(pb, 0.), q(pb, .1), q(pb, .5), q(pd, 0.), q(pd, .1), q(pd, .5));
+  }
+}
+// passes 2..: a, b in the order of the e4m3 call above (cA, cB); a8 / b8 the buffers. convPlanes: the planes are e4m3 still;
+// convD: the reader is the e4m3 one
+inline void contract(int np, size_t cs, int C, const void* a, const void* b, void* a8, void* b8, void* p, int m, int slot,
+                     bool convPlanes, bool convD) {
+  auto& s = st();
+  cublasLtHandle_t lt;
+  const Plan* pl = plan(lt, np, cs, C, m);
+  if (!pl || !site(slot)) { fprintf(stderr, "tci8::contract without a plan or outside its predicate (slot %d)\n", slot); lfExit(1); }
+  if (convPlanes) { conv(a8, C, cs, scaleA(slot), false, 1u + 2u * (uint32_t)slot); conv(b8, C, cs, scaleB(slot), false, 2u + 2u * (uint32_t)slot); }
+  CB(cublasLtMatmul(lt, pl->op, s.alphaLt + slot, b, pl->l, a, pl->l, s.alphaLt + S, p, pl->l, p, pl->l, &pl->algo, nullptr, 0, STREAM));
+  if (convD) conv(p, C, cs, rangeD(slot), true);
+  ++s.calls;
+}
+}  // namespace tci8
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const __nv_bfloat16* a,
                             const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
   const float zero = 0.f;

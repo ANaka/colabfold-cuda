@@ -845,7 +845,7 @@ static int foldMain(int argc, char** argv) {
     LEVER_FLOOR = SCRATCH_DIRECT ? (size_t)t.n * t.n * t.C * 2 : 0;
     ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
-    triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
+    triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, lastPass, t.n);
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
       // no host code - so from the second replay on every pass drew the CAPTURED pass's rows again (passes 4-9 of a
@@ -883,6 +883,9 @@ static int foldMain(int argc, char** argv) {
       const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
+          // (fable #727, AF3_TC_I8: pass 1 measures the int8 contraction's ranges on the e4m3 forms, so it runs eagerly and pass 2 -
+          // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
+          (!trunkGraph && pass == 1 && tci8::measuring()) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true;

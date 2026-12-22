@@ -181,6 +181,8 @@ struct EdgeParams : Params {
   uint8_t *a, *b;
   int body;
 };
+// (#727: the int8 planes of the s8 x s8 contraction: code = plane value x i8A / i8B of its channel, float[128] each)
+struct ParamsI8 : Params {};   // (a tag; the two pointers travel in gamma and beta, which the folded forms never read: fields behind Params sit at different offsets on the host and on the device)
 __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
 __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
@@ -188,6 +190,8 @@ template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
+  constexpr bool I8 = std::is_same_v<P, ParamsI8>;
+  static_assert(!I8 || E8, "tin90 int8 planes: the E8 HACC form only");
   static_assert(!E8 || (N64PP && FOLD && PK && HACC && !P16 && RR == 3 && !GATE), "tin90 E8: the 8-bit HACC form only");
   using namespace tr90;
   using LY = Lay<GATE, NST, P16 && RR != 3, RR, E8>;      // (three warpgroups: the 16-bit planes staged in the tile's stage alone)
@@ -324,6 +328,13 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n" :: "l"(m), "r"(src), "r"(c0), "r"(c1), "r"(c2) : "memory");
   };
   if (issuer) for (int k = 0; k < NST && k < nIter; ++k) issue(k);
+  // (#727) [128] words behind the barriers: a channel's two plane scales as f16 (A, B), halved; read behind PDL_WAIT, while the
+  // first tiles are on their way
+  [[maybe_unused]] uint32_t* sHs = reinterpret_cast<uint32_t*>(smem + LY::SMEM);
+  if constexpr (I8) {
+    if (tid < 128) sHs[tid] = packH((0.5f / 252.875f) * p.gamma[tid], (0.5f / 252.875f) * p.beta[tid]);
+    __syncthreads();
+  }
   if (p.wLate <= 0) barWait(wBar, 0);
   const uint64_t dw = desc(su(sW));
   const uint32_t wlo = (uint32_t)dw, whi = (uint32_t)(dw >> 32);
@@ -719,6 +730,9 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       // (LNH: the logits first - mma.sync on fa may not run while a wgmma reading fa is in flight - their stores left to drain)
       lnhLogits();
       if (k == 0 && p.wLate > 0) barWait(wBar, 0);
+    // (claude #730: dithered rounding. dK[m] = d - 126.4375 in both halves (A plane, B plane), d uniform in [-.5, .5], drawn once a step
+    //  for the four channel groups: ten bits read as the half 1024 + r, one FMA; the mean of d is 0 after the half rounding)
+    uint32_t dK[4] = {0u, 0u, 0u, 0u};
       if constexpr (N64PP && FOLD && PK && HACC) {
         auto planes64H = [&](auto pcTag, uint32_t (&acc)[16]) {
           constexpr int pc = decltype(pcTag)::value, Gp = pc >> 1, n4 = (pc & 1) * 4, blk = pc >> 2;
@@ -778,11 +792,31 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
               asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(r));
               return e;
             };
+            // (#727, as toutgTin90K8H<3>: clamp, back to code units plus the offset dc (#730), then + 1536, where an f16 step is 1)
+            auto gateI8H = [](uint32_t p2, uint32_t g2, uint32_t hs, uint32_t dc) -> uint32_t {
+              uint32_t t, r;
+              asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(g2));
+              asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hs));
+              asm("fma.rn.sat.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(p2), "r"(t), "r"(0x38003800u));      // .5 + code / 252.875, clamped
+              asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(r), "r"(0x5be75be7u), "r"(dc));              // code + d, fine near zero
+              asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(r), "r"(0x66006600u));                          // 1536 + rounded: the low byte
+              return r;
+            };
+            if constexpr (I8) {
+#pragma unroll
+              for (int m = 0; m < 4; ++m) {
+                const uint32_t hs = sHs[16 * pc + 4 * m + q];
+                const uint32_t rA = gateI8H(acc[2 * m],     acc[2 * (m + 4)], hs, dK[m]);
+                const uint32_t rB = gateI8H(acc[2 * m + 1], acc[2 * (m + 4) + 1], hs, dK[m ^ 1]);
+                wAB[m] = __byte_perm(rA, rB, 0x6420u);
+              }
+            } else {
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
               const uint16_t eA = gateE8H(acc[2 * m],     acc[2 * (m + 4)],     hmA);
               const uint16_t eB = gateE8H(acc[2 * m + 1], acc[2 * (m + 4) + 1], hmB);
               wAB[m] = (uint32_t)eA | ((uint32_t)eB << 16);
+            }
             }
             uint32_t pk[4];
 #pragma unroll
@@ -822,6 +856,22 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           }
           uint32_t fa8[4][4];
           tinE8Frag(fa8, fa);
+          if constexpr (I8) {      // (the mask is 0 or 1: on the operand's two rows, before the products)
+#pragma unroll
+            for (int jj = 0; jj < 4; ++jj) {
+              fa8[jj][0] = mA > 0.f ? fa8[jj][0] : 0u; fa8[jj][2] = mA > 0.f ? fa8[jj][2] : 0u;
+              fa8[jj][1] = mB > 0.f ? fa8[jj][1] : 0u; fa8[jj][3] = mB > 0.f ? fa8[jj][3] : 0u;
+            }
+      // (the seed: position, lane - so A and B rows differ - and the row's own codes, so the offsets change from pass to pass)
+      uint32_t dS = ((uint32_t)i * 0x9E3779B1u) ^ ((uint32_t)jA * 0x85EBCA77u) ^ ((uint32_t)lane * 0xC2B2AE3Du);
+      dS ^= (fa8[0][0] ^ fa8[2][1]) * 0x27D4EB2Fu;
+      dS ^= dS >> 15; dS *= 0x2C1B3C6Du; dS ^= dS >> 12; dS *= 0x297A2D39u; dS ^= dS >> 15;
+#pragma unroll
+      for (int m = 0; m < 4; ++m) {
+        const uint32_t u = ((dS * (0x9E3779B1u + 0x3C6EF372u * (uint32_t)m)) & 0x03ff03ffu) | 0x64006400u;
+        asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(dK[m]) : "r"(u), "r"(0x142b142bu), "r"(0xd800d800u));
+      }
+          }
 #pragma unroll
           for (int jj = 0; jj < 4; ++jj) fenceR4(fa8[jj]);
           wgFence(); prod64E8<0>(accAH, fa8, wlo, whi); wgCommit();
@@ -1608,6 +1658,8 @@ inline bool edge513() {
   static const int env = getenv("AF3_TIN_EDGE513") ? atoi(getenv("AF3_TIN_EDGE513")) : -1;
   return env >= 0 ? env != 0 : !lfmath::allowApprox2();
 }
+struct I8Out { const float *a = nullptr, *b = nullptr; bool ran = false, able = false; };      // (the caller arms a and b; ran: this launch wrote int8; able (fable): this launch came through the path that holds the int8 instance)
+inline LF_TLS I8Out I8OUT;
 inline bool tinE8On() {     // (8-bit --approx; AF3_TIN_E8=0 off; a group run again after a half-accumulator overflow runs without)
   static const bool env = !getenv("AF3_TIN_E8") || atoi(getenv("AF3_TIN_E8")) != 0;
   return env && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
@@ -1765,6 +1817,19 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
           static LF_TLS bool readyE83 = false;
           if (!readyE83) { smemAttrNamed((tin90K<false, 3, Params, false, 3, true, true, true, true, true, false, false, true>), (size_t)SME3, "tin90K<3wg,e8,hacc,nst3>"); readyE83 = true; }
           trunkPdlLaunch<0>(tin90K<false, 3, Params, false, 3, true, true, true, true, true, false, false, true>, dim3(grid), dim3(384), (size_t)SME3, p);
+          return true;
+        }
+        I8OUT.able = lfmath::allowApprox2() && !fl90::PV_HACC_HOLD;
+        if (I8OUT.a && I8OUT.b && lfmath::allowApprox2() && !fl90::PV_HACC_HOLD) {      // (#727; otherwise e4m3 as before and I8OUT.ran stays false)
+          constexpr int SMI = Lay<false, 2, false, 3, true>::SMEM + 512;
+          static_assert(SMI <= 232448, "tin90 int8 planes shared memory");
+          ParamsI8 pi{};
+          static_cast<Params&>(pi) = p; pi.gamma = I8OUT.a; pi.beta = I8OUT.b;
+          auto k = tin90K<false, 2, ParamsI8, false, 3, true, true, true, true, true, false, false, true>;
+          static LF_TLS bool readyI8 = false;
+          if (!readyI8) { smemAttrNamed(k, (size_t)SMI, "tin90K<3wg,e8,hacc,i8>"); readyI8 = true; }
+          trunkPdlLaunch<0>(k, dim3(grid), dim3(384), (size_t)SMI, pi);
+          I8OUT.ran = true;
           return true;
         }
         constexpr int SME = Lay<false, 2, false, 3, true>::SMEM;

@@ -1371,10 +1371,17 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         const bool skipTin8 = !outgoing && tout90::FUSE_TIN8.done &&
                               tout90::FUSE_TIN8.a8 == (uint8_t*)a8 && tout90::FUSE_TIN8.b8 == (uint8_t*)b8;
         if (!outgoing) tout90::FUSE_TIN8 = {};
+        // (fable #727: tin90::run sits in the condition below, so its int8 writer is armed here, on the site's predicate; the
+        // block checks it against p8Slot's. I8OUT is cleared on both ways out)
+        const int i8Early = (C == 128 && tci8::foldOn()) ? triP8Slot(pre, outgoing) : -1;
+        tin90::I8OUT = {};
+        if (tci8::site(i8Early) && !skipTin8 && !tci8::convOnly()) { tin90::I8OUT.a = tci8::scaleA(i8Early); tin90::I8OUT.b = tci8::scaleB(i8Early); }
         // (a Hopper card at 128 channels: tin90 without t2 + tout90::runGated - eliminates the t2 write & read)
         if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
             (skipTin8 || tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                     Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing))) {
+          const bool tinI8 = tin90::I8OUT.ran, tinAble = skipTin8 || tin90::I8OUT.able;
+          tin90::I8OUT = {};
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : 0;    // (the padded row stride: trianglePlaneSize)
           tout90::E8_WANT = true;      // (E8, tout90.cuh: the 8-bit triangle's Wo / Wg in e4m3 under --approx)
           const bool fuseTin8 = outgoing && tout90::canFuseTin8(n, np8, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
@@ -1394,13 +1401,27 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const void* cA = (outgoing && !fuseTin8) ? (const void*)a8 : (const void*)b8;
           const void* cB = (outgoing && !fuseTin8) ? (const void*)b8 : (const void*)a8;
           if (!outgoing) tin90::stLateIs(6);
-          if (p8Step == 2) {
+          // (fable #727, AF3_TC_I8: from pass 2 the planes and the product of a measured site are int8 - tricontract.cuh, tci8. One
+          // predicate, tci8::site; where no int8 writer / reader is armed tci8 converts in place around the e4m3 kernels)
+          const bool i8Now = p8Step == 2 && tci8::site(p8Slot);
+          // (readers: the fused kernel of an outgoing site reads its int8 product and writes the INCOMING site's planes as int8 -
+          // the predicate holds for both sites of a block or neither; any other site has the plain int8 reader. Writers: tin90
+          // (armed above) or that fused kernel. Planes that are int8 at a site that is not would be read as e4m3: loud exit)
+          const bool i8Fused = i8Now && fuseTin8 && !tci8::convOnly();
+          const bool i8Reader = i8Now && !fuseTin8 && !tci8::convOnly();
+          const bool i8Given = tci8::foldOn() && tci8::takePlanes(triP8Slot(pre, outgoing));
+          const bool i8Planes = tinI8 || (i8Given && skipTin8);
+          if ((tinI8 || i8Given) && !(i8Now && i8Planes)) { fprintf(stderr, "AF3_TC_I8: int8 planes at a site that is not int8 (n=%d slot=%d)\n", n, p8Slot); lfExit(1); }
+          if (i8Now) {
+            tci8::contract(np8, cs8, C, cA, cB, a8, b8, pb, mC, p8Slot, !i8Planes, !(i8Fused || i8Reader));
+          } else if (p8Step == 2) {
             if (!triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, false)) {
               p8Step = 0;
               triContractTN(np8, cs8, C, alpha, cA, cB, pb, true, n, false, mC);
-            }
+            } else tci8::measure(np8, cs8, C, n, a8, b8, pb, p8Slot, alpha);     // (pass 1 only, and only with a plan)
           } else {
             if (p8Step == 1 && !triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, true)) p8Step = 0;
+            if (p8Step == 1) tci8::warm(np8, cs8, C, mC, p8Slot, n);
             triContractTN(np8, cs8, C, alpha, cA, cB, pb, true, n, false, mC);
           }
           if (!outgoing) tin90::stLateIs(5);
@@ -1408,15 +1429,20 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             tout90::FUSE_TIN8.a8 = (uint8_t*)a8; tout90::FUSE_TIN8.b8 = (uint8_t*)b8;
           }
           if (p8Step == 1)      tout90::PROD_P8 = { 1, triP8().dAmax + p8Slot, nullptr, false };
+          else if (i8Fused)     tout90::PROD_P8 = { 3, nullptr, triP8().dEpsScaled + p8Slot, false,
+                                                   tci8::scaleA(p8Slot + 1), tci8::scaleB(p8Slot + 1), tci8::rangeD(p8Slot) };
+          else if (i8Reader)    tout90::PROD_P8 = { 3, nullptr, triP8().dEpsScaled + p8Slot, false, nullptr, nullptr, tci8::rangeD(p8Slot) };
           else if (p8Step == 2) tout90::PROD_P8 = { 2, nullptr, triP8().dEpsScaled + p8Slot, false };
           else                  tout90::PROD_P8 = {};
           tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                            W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                            Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8);
           const bool p8Ran = tout90::PROD_P8.ran;
+          if (p8Step == 2) tci8::learn(p8Slot, tinAble, tout90::PROD_P8.i8Able);     // (pass 1 only)
           tout90::PROD_P8 = {};
           tout90::E8_WANT = false;
           if (p8Step == 1 && p8Ran) triP8().pass0Ran[p8Slot] = true;
+          if (i8Fused && p8Ran) tci8::gavePlanes(p8Slot + 1);
           if (p8Step == 2 && !p8Ran) {
             fprintf(stderr, "AF3_TRI_P8: E4M3 prod consumer did not run (n=%d np=%d slot=%d)\n", n, np8, p8Slot);
             lfExit(1);
@@ -1426,6 +1452,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           }
           return;
         }
+        tin90::I8OUT = {};
         half* t2 = scratch<half>("tri.t2whole", cs8 * C);
         RectMap rm; rm.T = !outgoing;
         wideWidth(C, [&](auto width) {
