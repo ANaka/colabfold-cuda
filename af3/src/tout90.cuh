@@ -1641,7 +1641,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
           }
         }
         const uint32_t sw = (uint32_t)(rl & 7);
-        const bool pkQ = (blk == 0) && p.qPk;
+        const bool pkQ = PACKED && (blk == 0) && p.qPk;
         const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
         if constexpr (QKV_E8) {
           const float4* sbB = sQkvSB + blk * 64;
@@ -1762,10 +1762,17 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       }
       if (blk == 0 && p.q16s != 0.f) {
         const float q16s = p.q16s;
+        const bool pkQ16 = PACKED && !K8 && p.qPk;
+        const uint32_t row = 16u * wiw + ((uint32_t)lane & 15u);
+        const uint32_t n0 = (uint32_t)lane >> 4;
+        const uint32_t qA = pkQ16
+            ? (row * 64u + ((n0 ^ ((row >> 1) & 3u)) << 4))
+            : (row * 128u + ((n0 ^ (row & 7u)) << 4));
+        const uint32_t qB = qA ^ (pkQ16 ? 4096u : 64u);
+        const uint32_t ysu = su(Ys);
 #pragma unroll
         for (int np = 0; np < 8; ++np) {
-          const uint32_t mm = (uint32_t)lane >> 3, nbm = 2u * np + (mm >> 1), row = 16u * wiw + 8u * (mm & 1u) + (lane & 7u);
-          const uint32_t addr = su(Ys) + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4);
+          const uint32_t addr = ysu + ((((np & 2) ? qB : qA) ^ ((np & 1) ? 32u : 0u)) + ((np & 4) ? 8192u : 0u));
           uint32_t r0, r1, r2, r3;
           if constexpr (EPI_H) {
             auto scH2 = [&](uint32_t w) -> uint32_t {
@@ -1787,13 +1794,17 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
                        :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
         }
       } else {
-        const bool pack16 = PACKED && (K8 ? (!p.v8t && blk == 2) : (blk != 0));
+        const bool pack16 = PACKED && (K8 ? (!p.v8t && blk == 2) : (blk != 0 || p.qPk));
+        const uint32_t row = 16u * wiw + ((uint32_t)lane & 15u);
+        const uint32_t n0 = (uint32_t)lane >> 4;
+        const uint32_t qA = pack16
+            ? (row * 64u + ((n0 ^ ((row >> 1) & 3u)) << 4))
+            : (row * 128u + ((n0 ^ (row & 7u)) << 4));
+        const uint32_t qB = qA ^ (pack16 ? 4096u : 64u);
+        const uint32_t ysu = su(Ys);
 #pragma unroll
         for (int np = 0; np < 8; ++np) {
-          const uint32_t mm = (uint32_t)lane >> 3, nbm = 2u * np + (mm >> 1), row = 16u * wiw + 8u * (mm & 1u) + (lane & 7u);
-          const uint32_t addr = pack16
-              ? (su(Ys) + (nbm >> 2) * 4096u + row * 64u + (((nbm & 3u) ^ ((row >> 1) & 3u)) << 4))
-              : (su(Ys) + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4));
+          const uint32_t addr = ysu + ((((np & 2) ? qB : qA) ^ ((np & 1) ? 32u : 0u)) + ((np & 4) ? 8192u : 0u));
           uint32_t r0, r1, r2, r3;
           if constexpr (QKV_E8) {
             const int nb0 = 2 * np, nb1 = nb0 + 1;
@@ -1876,10 +1887,15 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
           }
         }
         if (!doneMo) {
-          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                       :: "l"(&p.mo), "r"(su(Ys)), "r"(blk * 128), "r"(j0), "r"(i) : "memory");
-          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                       :: "l"(&p.mo), "r"(su(Ys) + 8192u), "r"(blk * 128 + 64), "r"(j0), "r"(i) : "memory");
+          if (PACKED && !K8 && blk == 0 && p.qPk) {
+            asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                         :: "l"(&p.mo), "r"(su(Ys)), "r"(0), "r"(j0), "r"(i), "r"(0) : "memory");
+          } else {
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(&p.mo), "r"(su(Ys)), "r"(blk * 128), "r"(j0), "r"(i) : "memory");
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(&p.mo), "r"(su(Ys) + 8192u), "r"(blk * 128 + 64), "r"(j0), "r"(i) : "memory");
+          }
         }
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       }
@@ -2174,8 +2190,8 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, lm >= 2 ? fg.w : ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                        { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   }
-  const bool wantRowV8tPack  = fl90::pv8Level() >= 6 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32);
-  const bool wantRowKv16Pack = !FUSE_GIN.k8 && !useEdge && fl90::kv16PackWillConsume(L, FUSE_GIN.heads, 32);
+  const bool wantRowV8tPack  = lm == 3 && fl90::pv8Level() >= 6 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32);
+  const bool wantRowKv16Pack = lm == 3 && !FUSE_GIN.k8 && !useEdge && fl90::kv16PackWillConsume(L, FUSE_GIN.heads, 32);
   const float vShift16 = (wantRowKv16Pack && lm == 3) ? gout90::pairVShift(L, FUSE_GIN.heads, 32) : 0.f;
   const float vShift8  = (wantRowV8tPack  && lm == 3) ? gout90::pairVShift8(L, FUSE_GIN.heads, 32) : 0.f;
   if (lm == 3) {
@@ -2233,7 +2249,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     const int pv8 = fl90::pv8Level();
     if (pv8 >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32)) {
       const int T = (L + 63) / 64;
-      const bool pack = (pv8 >= 6);
+      const bool pack = (pv8 >= 6) && (lm == 3);
       const int rg4 = (L + 3) >> 2;
       const size_t qBytes = ((size_t)L * L * 128u + 1023u) & ~1023u;
       uint8_t* buf = pack ? (reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes) : fl90::v8tScratch((size_t)L * T * 8192u);
@@ -2261,7 +2277,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
         fl90::V8T_BUF = buf; fl90::V8T_L = L; fl90::V8T_T = T; fl90::V8T_PACK = pack;
         fl90::V_SHIFT = pack ? vShift8 : 0.f;
       }
-    } else if (FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::kv816PackWillConsume(L, FUSE_GIN.heads, 32)) {
+    } else if (lm == 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::kv816PackWillConsume(L, FUSE_GIN.heads, 32)) {
       const int T = (L + 63) / 64;
       const size_t qBytes = ((size_t)L * L * 128u + 1023u) & ~1023u;
       uint8_t* buf = reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes;
@@ -2279,8 +2295,14 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       const int T = (L + 63) / 64;
       const size_t qBytes = ((size_t)L * L * 256u + 1023u) & ~1023u;
       uint8_t* buf = reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes;
-      p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { 128, (uint64_t)L, (uint64_t)L },
-                        { 256, (uint64_t)L * 256 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+      if (fl90::q16PackedOn(L)) {
+        p.mo = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { 32, (uint64_t)L, (uint64_t)L, 4 },
+                          { 64, (uint64_t)L * 64, (uint64_t)L * L * 64 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_64B);
+        p.qPk = true; fl90::Q_PACKED = true;
+      } else {
+        p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { 128, (uint64_t)L, (uint64_t)L },
+                          { 256, (uint64_t)L * 256 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+      }
       p.kvPack = buf; p.kvT = T;
       fl90::KV16_BUF = buf; fl90::KV16_L = L; fl90::KV16_T = T; fl90::V_SHIFT = vShift16;
     }

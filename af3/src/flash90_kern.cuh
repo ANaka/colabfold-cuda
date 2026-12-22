@@ -80,9 +80,9 @@ struct Params {
   bool pv8t = false;         // (--approx PV8T: p.mg holds pre-transposed e4m3 V^T [rows][T*128][64] SW64)
   bool pv8tPack = false;     // (--approx AF3_PV8>=6: p.mg holds packed 16 KiB [K8 SW32 | V8T SW64] per (rg4, t, h))
   bool biasT = false;        // (goutgGin90K wrote bias[h][k][q] contiguously with p.swap=false; consumer swaps TMA coords + ldmatrix.trans)
-  uint8_t bHint = 0;         // (16b streamRows16_4x4K: bit0 = bias L2 evict_last, bit1 = Q L2 evict_first)
+  uint8_t bHint = 0;         // (16b streamRows16_4x4K: 1 = bias L2 evict_last)
   uint8_t qHint = 0;         // (8b streamRows8_4x4K: 1 = Q L2 evict_first, 2 = + bias L2 evict_last)
-  int qHp = 0;               // (head-major packed E4M3 Q: row stride per head; 0 = interleaved [row][pos][128])
+  int qHp = 0;               // (head-major packed Q: row stride per head; 0 = interleaved [row][pos][4*D])
   float vShift = 0.f;        // (--approx 16b V shift folded into Wv; subtracted in writeOut4x4 after 1/l normalization)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
 };
