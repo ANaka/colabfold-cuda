@@ -158,6 +158,7 @@ inline void closeOut(FILE* f, const std::string& path) {
 // defaults). Nothing changes them afterwards.
 struct ProcessSettings {
   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
+  bool fp8Asked = false;         // --fp8: cf-af3's 8-bit mode on a Hopper card (fp8TriHopper), which runs 16-bit unless asked
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
   bool f32 = false;              // --f32 (left in argv for the port's parser): the float32 reference arm - no FP8 form
   int approx = 0;                // --approx[=1|2]: the software approximations a fold may take (approxAllowed(): 0, none)
@@ -209,14 +210,38 @@ inline int jobPrecisionFlag(const std::string& f, bool f32) {
   if (!f32) { fprintf(stderr, "--f32: this server folds on the default path - start one with --f32 for this fold\n"); return -1; }
   return 1;
 }
+// The Hopper kernels' spelling of the --approx level (approxAllowed, below): allowApprox, a software approximation or a GEMM summing
+// in f16; allowLegacyApprox, those a port has always run - the AF2 and ESMFold2 builds', whose kernels predate the flag
+#include "hacc.h"
+namespace lfmath {
+inline bool MANAGED = false;                        // (cf-af3 sets it: every approximation of its asks for --approx)
+inline bool allowApprox() { return processSettingsHeld().approx > 0; }
+inline bool allowLegacyApprox() { return !MANAGED || allowApprox(); }
+}
+namespace fl90 {
+inline uint8_t* v8tScratch(size_t need) {
+  static LF_TLS uint8_t* buf = nullptr;
+  static LF_TLS size_t cap = 0;
+  if (need > cap && !capturingNow()) {
+    uint8_t* nb = nullptr;
+    if (cudaMalloc(&nb, need) == cudaSuccess) {
+      if (buf) CK(cudaFree(buf));
+      buf = nb; cap = need;
+    } else {
+      cudaGetLastError();
+    }
+  }
+  return need <= cap ? buf : nullptr;
+}
+}
 inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
   lf::canonicalWeightsArgs(argc, argv);
   ProcessSettings& s = processSettingsHeld();
   s.noFp8 = !fp8ByDefault;
   int kept = 1;
   for (int i = 1; i < argc; ++i) {
-    if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
-    else if (!fp8ByDefault && !strcmp(argv[i], "--fp8")) s.noFp8 = false;
+    if (!strcmp(argv[i], "--no-fp8")) { s.noFp8 = true; s.fp8Asked = false; }
+    else if (!strcmp(argv[i], "--fp8")) { s.noFp8 = false; s.fp8Asked = true; }
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
     else if (!strcmp(argv[i], "--fast")) noteFastRetired();
     else if (!strcmp(argv[i], "--f32")) { s.f32 = true; argv[kept++] = argv[i]; }
@@ -1655,6 +1680,21 @@ inline void releaseScratch() {
 // 12.8 s at 765. AF2 and ESMFold2 (0) keep the 64th until measured. Under it the trunk gives each stage's scratch
 // back between stages, which costs the recycles their graph and a reallocation a pass.
 inline LF_TLS double SHORT_PAIR_TIMES = 0;
+// AF3 on its fast single-GPU path with a bf16 pair (pairStays16 with --fast's keep16, AlphaFold 3's own dialect, 128
+// pair channels): SHORT_PAIR_FAST_TIMES (8x), with SHORT_PAIR_COLD_KEEP held back on a process's first fold (OPUS #200).
+constexpr double SHORT_PAIR_FAST_TIMES = 8;
+inline LF_TLS size_t SHORT_PAIR_COLD_KEEP = 0;
+inline double shortPairTimesFor(bool qualifies, size_t n = 0, size_t atoms = 0) {
+  if (!qualifies) return 18;
+  const double pairBytes = (double)n * n * 128 * 4, extra = atoms > 8 * n ? (double)(atoms - 8 * n) * 67e3 : 0;
+  return SHORT_PAIR_FAST_TIMES + (pairBytes > 0 ? extra / pairBytes : 0);
+}
+inline bool af3OwnDialect() {
+  for (const char* f : { "groupedOuterProduct", "msaDoubleAddPair", "pairMixer", "protenixScores", "if2ProfileMsa",
+                         "structuralTokens", "perAtomHeadsByRank" })
+    if (M.flag(std::string("trunk.dialect.") + f)) return false;
+  return true;
+}
 // several GPUs: the room every rank decides by, the least of theirs taken at one point of the fold (af3.cu) - each
 // measuring its own at its own first ask, 10,127 tokens on 8 x A100 had rank 0 at 26.1 GB and the rest at 29.3, and a
 // rank that alone takes the short-of-room paths (the trunk not captured, its exchange buffers given back - collective)
@@ -1675,7 +1715,7 @@ inline LF_TLS int SHORT_PAIR_SHARE = 1;
 inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
-  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
+  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES + SHORT_PAIR_COLD_KEEP;
   return f > keep ? f - keep : 0;
 }
 // (the memory levers' record: see lever, below)
@@ -1692,6 +1732,7 @@ inline LF_TLS const char* MEM_PHASE = "setup";
 // measured 58.4 GB where 9oeg cold measures 73.3, took every short-of-room path, and folded pTM 0.5025 against 0.4711)
 inline LF_TLS size_t SHORT_PAIR_OWN = 0;
 inline bool shortPair(size_t pairs, int C) {
+  { static const bool forced = false; if (forced) return true; }     // (a test aid: every short-of-room path at any size)
   if (SHORT_PAIR_TIMES > 0) {
     size_t& own = SHORT_PAIR_OWN;
     if (!SHORT_PAIR_ROOM && !own) {
@@ -1747,6 +1788,34 @@ inline void releaseScratch(std::initializer_list<const char*> names) {
     scratchFree(slot.first); slot = {nullptr, 0};
   }
   if (synced) pages::keepCardFree();
+}
+// Stream-ordered release for single-stream scratch (on STREAM only): frees cudaMallocFromPoolAsync buffers via
+// cudaFreeAsync(p, STREAM) without stalling the host on lfDeviceSynchronize(), while preserving exact pool reuse and
+// addresses. Falls back to synchronous releaseScratch() if any matching buffer is in pages::BUFS (SCRATCH_DIRECT).
+inline void releaseScratchStream(std::initializer_list<const char*> names) {
+  static const bool on = true;
+  if (!on) { releaseScratch(names); return; }
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  if (capturing != cudaStreamCaptureStatusNone) return;
+  std::set<std::string> slots, kept;
+  for (auto& [name, k] : SHARED_SLOT) {
+    if (scratchNameMatches(name, names)) slots.insert("slot." + std::to_string(k));
+    else if (SLOT_CAPTURED.count(k)) kept.insert("slot." + std::to_string(k));
+  }
+  for (auto& k : kept) slots.erase(k);
+  for (auto& [name, slot] : SCRATCH) {
+    if (!slot.first) continue;
+    if (!scratchNameMatches(name, names) && !slots.count(name)) continue;
+    if (pages::BUFS.count(slot.first)) { releaseScratch(names); return; }
+  }
+  bool any = false;
+  for (auto& [name, slot] : SCRATCH) {
+    if (!slot.first) continue;
+    if (!scratchNameMatches(name, names) && !slots.count(name)) continue;
+    if (!any) { any = true; ++SCRATCH_RELEASES; ++MEM_GEN; }
+    CK(cudaFreeAsync(slot.first, STREAM));
+    slot = {nullptr, 0};
+  }
 }
 // Whether `bytes` more would fit on the card now with an eighth of it to spare - for the memory levers that
 // cost time (blocked contractions, recomputed biases), which only a short card should pay. Scratch held
@@ -1916,6 +1985,84 @@ inline bool hopperKernels() {
   if (ccOf() != 90) return false;
   cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, hopperProbeK));
   return a.maxThreadsPerBlock == 32;
+}
+// PROGRAMMATIC DEPENDENT LAUNCH (Hopper, opus-55-opt-h100): a kernel launched by pdlLaunch may start while the kernel before it
+// on the stream drains; it must PDL_WAIT() before it touches any global memory an earlier kernel wrote or reads (and before any
+// write an earlier kernel could still read). Its PDL_TRIGGER() lets the NEXT pdlLaunch'd kernel start - placed after the wait, so
+// at most one kernel runs ahead. Both are no-ops in a kernel launched the ordinary way. AF3_PDL=0: every launch ordinary.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+#define PDL_TRIGGER() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#else
+#define PDL_WAIT() do {} while (0)
+#define PDL_TRIGGER() do {} while (0)
+#endif
+inline bool pdlOn() {
+  static const bool on = ccOf() >= 90;
+  return on;
+}
+// Cold first-pack PDL ordering guard (CUDA §4.5.2): any weight packer that runs on STREAM marks its stream pending;
+// the next PDL launch on that stream clears it and launches ordinarily so pre-PDL_WAIT() TMA weight loads never race the packer.
+// Tracking per-stream (main + side) prevents side-stream forks from losing or leaking pending pack ordering.
+inline LF_TLS cudaStream_t PDL_PACK_STREAM[4] = { nullptr, nullptr, nullptr, nullptr };
+inline LF_TLS bool PDL_PACK_PENDING[4] = { false, false, false, false };
+inline void pdlClearPack() { for (int i = 0; i < 4; ++i) PDL_PACK_PENDING[i] = false; }
+inline void pdlMarkPack() {
+  for (int i = 0; i < 4; ++i) {
+    if (PDL_PACK_PENDING[i] && PDL_PACK_STREAM[i] == STREAM) return;
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (!PDL_PACK_PENDING[i]) { PDL_PACK_STREAM[i] = STREAM; PDL_PACK_PENDING[i] = true; return; }
+  }
+  PDL_PACK_STREAM[0] = STREAM; PDL_PACK_PENDING[0] = true;
+}
+inline bool pdlUse() {
+  if (!pdlOn()) return false;
+  for (int i = 0; i < 4; ++i) {
+    if (PDL_PACK_PENDING[i] && PDL_PACK_STREAM[i] == STREAM) {
+      PDL_PACK_PENDING[i] = false;
+      return false;
+    }
+  }
+  return true;
+}
+template <class... KA, class... A>
+inline void pdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
+  if (!pdlUse()) { k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...); return; }
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = STREAM;
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at; cfg.numAttrs = 1;
+  CK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
+}
+inline int trunkPdlMask() {
+  static const int m = [] {
+    if (!pdlOn()) return 0;
+    return 62;
+  }();
+  return m;
+}
+template <int BIT, class... KA, class... A>
+inline void trunkPdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
+  if (trunkPdlMask() & (1 << BIT)) pdlLaunch(k, grid, block, smem, std::forward<A>(args)...);
+  else k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...);
+}
+// A Hopper card's triangle multiplication alone on e4m3 operands: the a and b planes written e4m3 by the f16-MMA input kernel (half
+// their bytes) and contracted by cuBLASLt's FP8 GEMM - the one FP8 form that gained on a GH200 (fp8Tensor's note: the contraction 43 ms
+// of a 1,024-residue fold ahead, flash8 and the e4m3 input and transition kernels behind). --no-fp8 turns it off as it does the rest
+// the Hopper pair kernels' floor in tokens (a pair of h90Min() x h90Min() rows): the EXACT ones - flash90, gin90, gout90, trans90,
+// lnh90, gin256 and the 256-channel transition. It was 192, measured only from above: on a GH200 the trunk at 96 / 128 / 160
+// tokens is 48.8 / 54.9 / 77.4 ms at 192 and 44.4 / 47.5 / 66.1 at 64, level at 64 itself. (tin90 / tout90 - the triangle's e4m3
+// planes, h90TriMin() - were held at 192 because the gate's glycan case read pLDDT 44.1 for 45.9 with them. That case is seed
+// noise: over six seeds 44.0-47.1 as shipped, 43.4-46.5 with them, 42.8-47.2 in the EXACT arm, means 45.4 / 45.1 / 45.1. So they
+// are at 64 too, the trunk 38.7 / 41.1 / 59.8 ms.)
+inline int h90TriMin() { static const int m = 64; return m; }
+inline int h90Min() { static const int m = 64; return m; }
+inline bool fp8TriHopper() {
+  static const bool on = proc().fp8Asked && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
+  return on;
 }
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
@@ -2252,6 +2399,35 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
+// LF_E8_SAT=1 (GH200 62bbeb0): count e4m3 bytes at the format's ceiling (+-448: 0x7E / 0xFE) on device.
+__global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long long* __restrict__ out, size_t plane, size_t rowLen, size_t liveRows) {
+  unsigned long long c = 0, t = 0;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    if (plane && (i % plane) / rowLen >= liveRows) continue;
+    ++t; c += ((p[i] & 0x7Fu) == 0x7Eu);
+  }
+  if (c) atomicAdd(out, c);
+  if (t) atomicAdd(out + 1, t);
+}
+inline std::map<std::string, unsigned long long*>& e8SatSites() { static std::map<std::string, unsigned long long*> m; return m; }
+inline bool e8SatOn() { static const bool on = false; return on; }
+inline void e8Sat(const char* site, const void* p, size_t n, size_t plane = 0, size_t rowLen = 1, size_t liveRows = 0) {
+  if (!e8SatOn() || !p || !n) return;
+  unsigned long long*& d = e8SatSites()[site];
+  if (!d) { CK(cudaMalloc(&d, 16)); CK(cudaMemsetAsync(d, 0, 16, STREAM)); }
+  e8SatK<<<(unsigned)std::min<size_t>((n + 255) / 256, 4096), 256, 0, STREAM>>>(reinterpret_cast<const uint8_t*>(p), n, d, plane, rowLen, liveRows);
+}
+inline void e8SatReport() {
+  if (!e8SatOn()) return;
+  CK(cudaStreamSynchronize(STREAM));
+  for (auto& [site, d] : e8SatSites()) {
+    unsigned long long v[2] = { 0, 0 };
+    CK(cudaMemcpy(v, d, 16, cudaMemcpyDeviceToHost));
+    fprintf(stderr, "e8sat %-44s %12llu of %14llu bytes at the ceiling (%.3g ppm)%s\n", site.c_str(), v[0], v[1], v[1] ? 1e6 * (double)v[0] / (double)v[1] : 0.0,
+            v[0] ? "  <-- CLIPPED" : "");
+    CK(cudaMemsetAsync(d, 0, 16, STREAM));
+  }
+}
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;
 inline LF_TLS std::map<std::string, size_t> WLEN;
@@ -3066,15 +3242,28 @@ inline void writeWhole(const std::string& path, const void* data, size_t bytes) 
 // a square matrix as the confidence files write it - rows "[a, b, ...]" joined by ",\n  ", two decimals - into j
 // (std::to_chars's fixed precision rounds as "%.2f" does; a fprintf a number was 27 ms of a 261 x 261 matrix)
 inline void appendMatrix2(std::string& j, const float* m, int L) {
+  // (...and the rows formatted on a few threads from 128 a side, each into its own string, joined in order: the same bytes.
+  // Two 261 x 261 matrices were 6.2 ms of an ESMFold2 job on one thread, the card idle behind them)
+  auto rows = [m, L](int i0, int i1, std::string& o) {
+    o.reserve((size_t)(i1 - i0) * L * 7 + 16);
+    for (int i = i0; i < i1; ++i) {
+      o += i ? ",\n  [" : "[";
+      for (int c = 0; c < L; ++c) {
+        if (c) o += ", ";
+        char b[64]; auto r = std::to_chars(b, b + sizeof b, m[(size_t)i * L + c], std::chars_format::fixed, 2); o.append(b, r.ptr);
+      }
+      o += "]";
+    }
+  };
   j.reserve(j.size() + (size_t)L * L * 7 + 16);
   j += "[";
-  for (int i = 0; i < L; ++i) {
-    j += i ? ",\n  [" : "[";
-    for (int c = 0; c < L; ++c) {
-      if (c) j += ", ";
-      char b[64]; auto r = std::to_chars(b, b + sizeof b, m[(size_t)i * L + c], std::chars_format::fixed, 2); j.append(b, r.ptr);
-    }
-    j += "]";
+  const int nt = L >= 128 ? (int)std::min<unsigned>(8, std::max<unsigned>(1, std::thread::hardware_concurrency())) : 1;
+  if (nt <= 1) rows(0, L, j);
+  else {
+    std::vector<std::string> parts(nt); std::vector<std::thread> th;
+    for (int t = 0; t < nt; ++t) th.emplace_back(rows, (int)((long long)L * t / nt), (int)((long long)L * (t + 1) / nt), std::ref(parts[t]));
+    for (auto& x : th) x.join();
+    for (auto& s : parts) j += s;
   }
   j += "]";
 }

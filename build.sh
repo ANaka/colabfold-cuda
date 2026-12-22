@@ -65,6 +65,11 @@ if [ -n "$archs" ]; then           # every listed card's SASS, and the newest's 
   archflags+=" -gencode arch=compute_${archs##* },code=compute_${archs##* }"
   arch="sm_${archs// /,sm_}"; cc="multi"
 fi
+# Native sm_90a emits only sm_90a SASS (skipping duplicate compute_90 PTX pass; use --archs=... for portable PTX).
+if [ "$arch" = sm_90a ] && [ -z "$archs" ]; then
+  archflags="-gencode arch=compute_90a,code=sm_90a"
+fi
+compileflags="$archflags"
 rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
 # CUPTI's header (af3/src/profile.cuh; the library itself is loaded only for --profile): NVIDIA's runfile and .deb
 # toolkits put it in <cuda>/extras/CUPTI/include, which nvcc does not search; a conda toolkit has it in include/.
@@ -172,6 +177,8 @@ for port in "${ports[@]}"; do
   # for that stamp, so a featuriser compiling beside it is never linked half-built or stale)
   extra=(); link=("$sobj"); linkstamp="$sobj.stamp"; linkwant="$fstamp"
   [ "$port" != plm ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
+  # AF3 includes ESMFold2's Hopper pair kernels via pairtrack.cuh and its atom FFN via atomffn90ln.cuh.
+  [ "$port" != af3 ] || extra=("$here"/ef2/src/{triin90,pair90,atomffn90}.cuh)
   [ "$port" != msap ] || { extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu); link=(); }
   # (mfold is Qwen3 on ef2's gemm and swiglu, so their headers are its sources too; it links no featuriser)
   [ "$port" != mfold ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
@@ -185,7 +192,7 @@ for port in "${ports[@]}"; do
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
-  stamp="$arch $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
+  stamp="$arch $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
     $(includes "$here/$port"/src/*.cu "${extra[@]}") | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
@@ -202,11 +209,20 @@ for port in "${ports[@]}"; do
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own: the CUDA backend in
   # omm/relax, the shared code in cpp/relax, both on its include path)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
-  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
-      -o "$out.o" >> "$log" 2>&1 \
-    && for x in ${others[@]+"${others[@]}"}; do inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax"); \
-         $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \
-         ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
+  # (a port's units side by side, as many at once as the machine has cores: AF3's Hopper kernels are twenty of them, each
+  # empty for another card)
+  ( cd "$here/$port" && {
+      subpids=(); cores=$(nproc 2>/dev/null || echo 2)
+      $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+        -o "$out.o" >> "$log" 2>&1 & subpids+=($!)
+      for x in ${others[@]+"${others[@]}"}; do
+        while [ "$(jobs -rp | wc -l)" -ge "$cores" ]; do sleep 0.2; done
+        inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
+        $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \
+          ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 & subpids+=($!)
+      done
+      subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]
+    } \
     && until [ ${#link[@]} = 0 ] || [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ]; do
          [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
          grep -q "FAILED rfd4p-featurise" "$log" 2>/dev/null && [ "$port" = rfd4p ] && { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }

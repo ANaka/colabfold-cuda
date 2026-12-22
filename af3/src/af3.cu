@@ -1,3 +1,4 @@
+#define LF_AF3_MAIN_TU 1       // (the Hopper kernels of the *_tu.cu units declared here, not compiled again)
 // AlphaFold 3 in CUDA - the driver.
 //
 //   af3 <data-dir> --weights=<dir> --family=<model> [--out=fold.pdb] ...
@@ -251,7 +252,8 @@ static int foldMain(int argc, char** argv) {
   const bool haveWeights = !bundleDir.empty();
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
-  const bool keep16 = fast && ptc::ready();   // (pairStays16)
+  // (...and on Hopper, whose pair kernels - flash90, gin90, gout90, tin90, tout90, trans90, lnh90 - take a bf16 pair alone)
+  const bool keep16 = fast && (ptc::ready() || hopperKernels());   // (pairStays16)
   if (af3Defaults && modelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
   if (af3Defaults || modelDefaults) {
     bool setR = false, setS = false, setSteps = false;
@@ -590,23 +592,37 @@ static int foldMain(int argc, char** argv) {
   std::vector<float> x, bestContact;
   std::vector<std::string> ranking;
   FrameStreamer frames;
+  // 🔴 A SEED GROUP WHOSE ATTENTION OVERFLOWED IS RUN AGAIN (Hopper). flash90's P V in half accumulators (fl90::PV_HACC) can
+  // overflow on a row no bound of ours excludes, and what it then writes may be finite and wrong, so nothing downstream can
+  // tell: the kernels raise a device flag instead, read here after a batch's host work (fl90::pvOverflowed). Raised, nothing of
+  // the group is kept, f32 accumulators are set for the rest of this fold, and the group runs again from its inputs as a later
+  // seed's starts - zero recycled state, its own captures. The times printed include the run thrown away, and say so. Several
+  // GPUs (the ranks leave after the trunk), --frames (streamed as the steps run) and --embeddings-only (no samples) keep f32 accumulators from the start.
+  fl90::resetJobPvHacc();
+  fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty() || embeddingsOnly;
+  bool pvRedo = false; int pvRedone = 0;
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
+    bool pvOverflow = false;
     t.drawSeed = (uint32_t)seedGroups[gi][0];     // (the high word is the sample's index, sampleSeed: not the trunk's)
     t.mcOn = mcPossible && lf::mcDropoutApplies(t.drawSeed, mcOdds);
     if (t.mcOn) printf("trunk: protenix's MC dropout on the recycled pair (seed %llu)\n", (unsigned long long)t.drawSeed);
-    if (gi == 0) {
+    if (gi == 0 && !pvRedo) {
       foldStart = std::chrono::steady_clock::now();
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
     }
-    if (gi > 0 || t.p16 != want16) {   // a fresh fold (or seed): the trunk restarts from zero recycled state
+    if (gi > 0 || pvRedo || t.p16 != want16) {   // a fresh fold (or seed, or a group run again): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
       if (!t.pair && !want16) t.pair = dalloc(pp);     // (left parked by the last fold)
       usePair16(t, want16);   // (in place, the pair is the recycled one; zeroed)
       CK(cudaMemsetAsync(t.prevSingle, 0, (size_t)t.n * t.Cs * 4, STREAM));
       t.pass = 0;
     }
+    // (what the groups before this one left, which a group thrown away goes back to: empty for a fold's first)
+    const auto keptScore = std::make_tuple(bestScore, best, bestSeed, bestSS); const size_t keptRanked = ranking.size();
+    const ConfidenceOut keptConf = conf; const std::vector<float> keptX = x, keptContact = bestContact, keptAffX = affinityX;
+    const auto keptAffIptm = affinityIptm;
     std::function<void(const char*, const float*, size_t)> none = [](const char*, const float*, size_t) {};
     // an input carrying the trunk's oracle (LocalFold's export-model.mjs --oracle) has its first pass's seams checked
     // against it - what the trunk-only mode (no --fold, removed) did; a fold's input carries none
@@ -634,6 +650,9 @@ static int foldMain(int argc, char** argv) {
       CK(cudaMemcpyAsync(t.prevSingle, t.single, (size_t)t.n * t.Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
       if (fast) runTrunk<half>(t, none); else runTrunk<float>(t, none);
     };
+    // (the sampler's while loop, sampler.cuh: its eager step alone on the second stream costs nothing after it)
+    ST_EAGER_LOOP = CUDART_VERSION >= 12040 && hopperKernels() && GRAPHS && !STAGES && framesDir.empty() && diffusion.motifFile.empty() &&
+                    !diffusion.multistep && !M.flag("trunk.dialect.realignSampler") && steps >= 2 && mg::WORLD == 1;
     cudaGraphExec_t trunkGraph = nullptr;
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
@@ -689,10 +708,12 @@ static int foldMain(int argc, char** argv) {
         // (the first pass sizes the capture too - merge review R04: the graph from the second pass, not the third, on every
         // AF3-family model byte-identical, gate 49 ok; worth <1% of a fold on an A100)
         SCRATCH_ASKED.clear();
+        TRI_PROD8.beginPass(0, fast && t.C == 128 && t.n > 528 && lastPass > 0);
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         recycledEagerly = true;
         afterPass(pass); if (converged(pass)) break; continue;
       }
+      TRI_PROD8.beginPass(pass, fast && t.C == 128 && t.n > 528 && lastPass > 0);
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
       // as the launches grow: a first fold breaks even at 7 recycles there - AF3's 10 gain 6 ms - and
       // at 3 from ~200 tokens, so the graph is taken where it measured a gain)
@@ -709,6 +730,7 @@ static int foldMain(int argc, char** argv) {
       }
       if (!trunkGraph) {
         cudaGraph_t g;
+        pdlClearPack();
         CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
         recyclePass();
         CK(cudaStreamEndCapture(STREAM, &g));
@@ -724,6 +746,7 @@ static int foldMain(int argc, char** argv) {
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       afterPass(pass); if (converged(pass)) break;
     }
+    TRI_PROD8.end();
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     CK(cudaDeviceSynchronize());
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
@@ -852,7 +875,7 @@ static int foldMain(int argc, char** argv) {
     // ...and where parking it would make room for every block's biases held whole and keeping it would not, it is
     // parked for them: the biases are worth more (8,192 tokens on the GH200: diffusion 82.4 -> 42.9 s with the pair
     // parked and the biases held, where the pair kept had left the biases a super block at a time)
-    const size_t pairB = pairs * t.C * (TRUNK_PAIR16 ? 2 : 4), prepB = diffusionPrepBytes(pairs), biasB = diffusionBiasBytes(nD);
+    const size_t pairB = pairs * t.C * (TRUNK_PAIR16 ? 2 : 4), prepB = diffusionPrepBytes(pairs, t.n), biasB = diffusionBiasBytes(nD);
     const bool biasesIfParked = roomFor(othersReserved("diff.pairOnCard") + prepB + (biasB > pairB ? biasB - pairB : 0));
     if (!structural && !sharded(t) && keptLo < 0 && DIFF_HALF && hasW("diffusion.encoder.embedTrunkPairCond") && shortPair(pairs, t.C) &&
         parkWorthIt("diff.pairOnCard", pairB + prepB + (biasesIfParked ? biasB : 0))) {
@@ -987,7 +1010,7 @@ static int foldMain(int argc, char** argv) {
     }
     std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
       return (const float*)denoiseStep(df, noisy, tHat, dLevel);
-    }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt) : std::vector<float>();
+    }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt, &df) : std::vector<float>();
     if (dealt) {
       const size_t per = mask.size() * 3;
       mg::Shared& xS = mg::shared("sh.xs", perBatch * per * 4);
@@ -1267,6 +1290,13 @@ static int foldMain(int argc, char** argv) {
     CONF_REUSE = false; CONF_HELD = false;
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
     for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    if (fl90::pvOverflowed()) {
+      if (pvRedo) { fprintf(stderr, "attention accumulators overflowed in a group's second run\n"); lfExit(1); }
+      fprintf(stderr, "warning: seed %llu: the attention's half-precision accumulators overflowed; running this seed%s again with "
+              "f32 accumulators\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
+      fl90::PV_HACC_OFF = true; ++pvRedone; pvOverflow = true;
+      break;
+    }
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
@@ -1288,19 +1318,23 @@ static int foldMain(int argc, char** argv) {
     }
     }
     for (auto& name : pending) {
-      if (bestSeed == seedGroups[gi][0]) rename((name + ".part").c_str(), name.c_str());
+      if (!pvOverflow && bestSeed == seedGroups[gi][0]) rename((name + ".part").c_str(), name.c_str());
       else unlink((name + ".part").c_str());
     }
     trunkMs += ms(f0, f1);
-    if (lastGroup && !framesDir.empty()) {
+    if (lastGroup && !pvOverflow && !framesDir.empty()) {
       frames.finish();
       printf("frames: %d written, %d dropped\n", frames.written, TAP().dropped);
     }
-    if (lastGroup && many && out != "/dev/null") {        // AlphaFold 3's ranking_scores.csv
+    if (lastGroup && !pvOverflow && many && out != "/dev/null") {        // AlphaFold 3's ranking_scores.csv
       FILE* rf = openOut(stem + "_ranking_scores.csv", "w");
       fprintf(rf, "seed,sample,ranking_score\n");
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
       fclose(rf);
+    }
+    if (pvOverflow) {
+      std::tie(bestScore, best, bestSeed, bestSS) = keptScore; ranking.resize(keptRanked);
+      conf = keptConf; x = keptX; bestContact = keptContact; affinityX = keptAffX; affinityIptm = keptAffIptm;
     }
     if (structural) {
       DIFF_EXTRA_BIAS = nullptr;
@@ -1308,8 +1342,8 @@ static int foldMain(int argc, char** argv) {
     }
     auto f2 = clock();
     auto f3 = f2;
-    if (lastGroup && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
-    if (lastGroup && affinityPass) {     // the affinity head, on this pass's trunk and its best-ipTM sample (affinity.cuh)
+    if (lastGroup && !pvOverflow && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
+    if (lastGroup && !pvOverflow && affinityPass) {     // the affinity head, on this pass's trunk and its best-ipTM sample (affinity.cuh)
       const int n = t.n;
       if (affinityX.empty()) { fprintf(stderr, "Boltz-2's affinity pass: no sample has an ipTM to choose by\n"); lfExit(1); }
       if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
@@ -1336,7 +1370,7 @@ static int foldMain(int argc, char** argv) {
       CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(dev)); CK(cudaFree(sAff));
       affinityDone = true;
     }
-    if (lastGroup) {      // (the fold's outputs, once its every seed has run)
+    if (lastGroup && !pvOverflow) {      // (the fold's outputs, once its every seed has run)
     std::vector<size_t> order;
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
@@ -1351,13 +1385,16 @@ static int foldMain(int argc, char** argv) {
       char ip[32] = ""; if (conf.iptm == conf.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", conf.iptm);
       printf("mean pLDDT %.2f  pTM %.4f%s  -> %s\n", conf.meanPlddt, conf.ptm, ip, out.c_str());
     }
-    printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms\n",
+    printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms%s\n",
            trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
-           seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));
+           seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3),
+           pvRedone ? " (pv-redo: includes a run thrown away)" : "");
     if (profiling) prof::stop(40);
     }
     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
     df.preSingle = df.preSnProj = nullptr;
+    pvRedo = pvOverflow;
+    if (pvOverflow) --gi;      // (the same group again)
     releaseScratch();      // the next fold's trunk starts from the card it had
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an
     // illegal address on every fold after the first - a batch's next input, a served job - since before the tcgen05 work)
@@ -1519,7 +1556,9 @@ static int foldMain(int argc, char** argv) {
 // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `af3 <featurised dir> ...` and `af3 - --serve=<dir>` as before
 int main(int argc, char** argv) {
+  lfmath::MANAGED = true;
   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+  haccFlag() = lfmath::allowApprox();
   // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)
   for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--score-pdb=", 12)) return scorePdbMain(argv[i] + 12);
   {

@@ -9,6 +9,12 @@
 //                    through shared memory 32 output columns at a time
 #pragma once
 #include "fusedtriangle.cuh"
+#include "tout90.cuh"      // (Hopper: the triangle output kernel on wgmma)
+#include "toutw90.cuh"     // (Hopper: wide-pair 384/512-ch triangle output on wgmma)
+#ifndef TOUT90_R
+#define TOUT90_R 2
+#define TOUT90_NST 2
+#endif
 
 // ---------------------------------------------------------------- the transition's widening
 // A block is 16 WARPS rows; the LN'd rows stay in registers as MMA A fragments; W1's [gate | value]
@@ -295,8 +301,18 @@ template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01
 }
 // TP: the product's type in memory - f32, or bf16 (ESMFold2's: the contraction writes half the bytes and
 // this reads half; the tile is bf16 either way)
+// (opus: the 64-channel template stack's fused triangle kernels held to more 4-warp blocks an SM - at 109-120 registers they ran
+// 4: occupancy 25%, DRAM 33-52% on a GH200 at 522 tokens. Swept 4/6/8, GH200 us a call at 522 / 261: the input kernel 106.6 /
+// 34.0 -> 99.0 / 28.7 at 6 (8 spills: 164 / 51); the output kernel 99.4 / 30.8 -> 77.9 / 25.4 at 8. fusedTransitionK<64> kept
+// at its own 3: 6 and 8 were level and +60%. Not the BIAS forms - AF2's - unmeasured)
+#ifndef OPUS_C64_MINB_IN
+#define OPUS_C64_MINB_IN 6
+#endif
+#ifndef OPUS_C64_MINB_OUT
+#define OPUS_C64_MINB_OUT 8
+#endif
 template <int C, int WARPS, class TT = float, int NC = 32, class TP = float, bool BIAS = false, class PT = float,
-          int MINB = (C <= 128 && WARPS == 4 && NC == 16) ? 4 : (C == 256 && WARPS == 4 && NC == 16) ? 3 : (C <= 128 && WARPS == 4) ? 2 : 1,
+          int MINB = (C == 64 && WARPS == 4 && NC == 16 && !BIAS) ? OPUS_C64_MINB_OUT : (C <= 128 && WARPS == 4 && NC == 16) ? 4 : (C == 256 && WARPS == 4 && NC == 16) ? 3 : (C <= 128 && WARPS == 4) ? 2 : 1,
           class T2 = half>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, (C <= 128 && WARPS == 4) ? 2 : 1)
@@ -420,6 +436,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   for (int ks0 = 0; ks0 < KS; ks0 += 8) {
 #pragma unroll
     for (int d = 0; d < 8; ++d) {
+      if (ks0 + d >= KS) break;           // (a last group short of 8 - 64, 320 and 448 channels: xa and the tile end at KS)
       int ks = ks0 + d, k = ks * 16 + 2 * tig;
       // (a width that is not a multiple of 128 - Mol-1's 320 and 448 - ends inside a group of eight: past KS is past the
       // fragments and past the channels; compile-time after the unroll, so the 128-multiples' code is unchanged)
@@ -595,7 +612,7 @@ template <int C, int WARPS, class TA = half, int XROUNDS = 1, bool BIAS = false,
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, fitBlocks((C == 128 && WARPS == 4 && MT == 2) ? 2 : 1, triIn256Smem<TA>(C, WARPS, XROUNDS, MT)))
 #else
-__global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, triIn256Smem<TA>(C, WARPS, XROUNDS, MT)))
+__global__ void __launch_bounds__(WARPS * 32, fitBlocks((C == 64 && WARPS == 4 && MT == 2 && XROUNDS == 1 && !BIAS) ? OPUS_C64_MINB_IN : MINB, triIn256Smem<TA>(C, WARPS, XROUNDS, MT)))
 #endif
 triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
@@ -1155,6 +1172,12 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   // (a B200: pair_tc5.cuh; tc false: the mma.sync forms there too - test_pair_tc5 compares the two)
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && !wtIn && ptc::triOutTcRun(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;
+  // (a Hopper card: tout90.cuh)
+  if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
+    if (tc && !rm.J && Wout && tout90::run<TOUT90_R, TOUT90_NST>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;      // (with a bias: AlphaFold 2's)
+  // (a Hopper card: toutw90.cuh, wide pairs 320 / 384 / 448 / 512 channels)
+  if constexpr ((C == 320 || C == 384 || C == 448 || C == 512) && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
+    if (tc && !rm.J && !ob && Wout && toutw90::run<C>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp)) return;
   if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's forms, below, alone take one)
     if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); lfExit(1); }
   if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); lfExit(1); }
@@ -1193,7 +1216,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   {
     constexpr size_t smem = triangleOutSmem<C, WARPS, __nv_bfloat16, NCO, TP>();
     constexpr bool vec = sizeof(TP) == 2;                       // the padded rows (triangleOutK's VEC)
-    constexpr int MB = NCO != 16 ? (C == 256 && WARPS == 4 ? 2 : 1) : (C <= 128 && WARPS == 4) ? 4 : (C == 256 && WARPS == 4) ? 3 : 1;   // (the kernel's own default at NC 16)
+    constexpr int MB = NCO != 16 ? (C == 256 && WARPS == 4 ? 2 : 1) : (C == 64 && WARPS == 4) ? OPUS_C64_MINB_OUT : (C <= 128 && WARPS == 4) ? 4 : (C == 256 && WARPS == 4) ? 3 : 1;   // (the kernel's own default at NC 16)
     const half* wtG = NCO == 16 ? wt : triangleOutTiles(Wout, C, NCO);
     size_t rows = rm.J ? rm.size : vec ? (size_t)Lp * Lp : P;
     WITH_PAIR_T(

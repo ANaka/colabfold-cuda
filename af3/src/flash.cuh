@@ -1934,6 +1934,8 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR>), bytes); attr = true; }
   flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
 }
+#include "flash90.cuh"
+#include "tok90.cuh"
 // the register-staged form (see flashGridHalf's REG) where the device has no cp.async - before Ampere, a T4
 inline bool flashRegStaged() { return ccMajor() < 8; }
 // several GPUs on a sharded pair (the diffusion transformer's token attention): this rank's queries [FLASH_QLO,
@@ -1962,6 +1964,14 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
     return;
   }
   if constexpr (!REG && D == 32 && WARPS == 4 && BK == 48) {   // (the unmasked kernel reads no r0)
+    if (fl90::use(n, rows)) {    // (a Hopper card: flash90.cuh, identical to the bit)
+      fl90::run<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D);
+      return;
+    }
+    if (fl90::GATE_OUT.in && fl90::GATE_OUT.vScale != 1.f) {
+      fprintf(stderr, "flashGrid: scaled V (%g) reached non-flash90 fallback (n=%d, rows=%zu)\n", fl90::GATE_OUT.vScale, n, rows);
+      lfExit(1);
+    }
     // (AF3's family: the f16-accumulator form at every size where an SM holds four of its blocks - flashGrid2RDirect's note)
     if constexpr (!LF_ACC16) {
       if (flash2RA16()) { flashGrid2RRun<D, 2, 48, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
@@ -1999,6 +2009,11 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   if (FLASH_QHI && D == 32 && flashRegStaged()) {        // (flash2R1Strided below computes every query)
     fprintf(stderr, "flashGridHalfLaunch: a query range does not take the register-staged 32-wide form\n"); lfExit(1);
   }
+  // a Hopper card, the denoiser's 48-wide heads, the grid unmasked and whole: tok90.cuh, the wgmma form (ahead of the split form too:
+  // 4.8 us a call at 70 tokens and 5.4 at 192, where flashGridHalf is 6.8 and 8.0)
+  if constexpr (D == 48) {
+    if (!mask && !r0 && !FLASH_QHI && stride % 8 == 0 && tk90::use(n, rows)) { tk90::run(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+  }
   if (!FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
       fitsSmem(4 * 2 * fsStage<D>() + 4 * 16 * 8)) {        // (the split's four warps' own buffers: 67 KB at D 48, past a T4's 64)
     flashSplitHalfAt<D, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
@@ -2015,6 +2030,15 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   // (64-key tiles: their own shared memory checked - 66 KB double-buffered at 4 warps, past a 64 KB device)
   const int stages = flashRegStaged() ? 1 : 2;
   if constexpr (D == 48) {
+    // a Hopper card (227 KB an SM: four of the 64-key blocks where an A100 holds three): 64-key tiles at every length - a GH200,
+    // us a call against the 48-key form's, one sample: 256 tokens 10.9 / 11.8, 512 15.7 / 16.7, 1,024 32.3 / 36.6; five samples:
+    // 256 15.6 / 17.3, 512 42.0 / 44.2 - and from ~4,000 token rows the registers held to four blocks an SM (1,024 x 5: 119.7
+    // against 127.2, where the unheld form is 134.7)
+    if (FA_BK == 64 && ccOf() == 90 && warps == 4 && stages == 2 && !FLASH_QHI) {
+      if (rows * (size_t)n >= 4096) flashGridHalfRun<D, 4, 64, false, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
+      else flashGridHalfRun<D, 4, 64, false, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
+      return;
+    }
     // from ~1,300 tokens the denoiser's 48-wide heads through flashGrid2R's arithmetic (f16 scores seeded from the bias, the
     // speculative softmax, two query tiles a warp - the Hopper token attention's (tok90) ideas on mma.sync): boltz2, five
     // samples, the token attention's 4,800 calls 1,542 -> 1,477 ms at 1,348 tokens, 1,823 -> 1,656 at 1,490, 2,139 -> 1,952
@@ -2065,6 +2089,9 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
       // 6,000 (256 rows); output relRMS 3.7e-4 from the f32-score kernel's (the 32-wide form's was 3.9e-4)
       if constexpr (D == 16) {
         if (!flashRegStaged() && !mask && rows >= 32) {   // (unmasked, r0 and tr unread)
+          if (fl90::use(n, rows)) {      // (a Hopper card: flash90.cuh at 16-wide heads - 0.282 against 0.429 ms a call at 512 tokens, 1.78 against 3.00 at 1,024)
+            fl90::run<half, 16>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D); break;
+          }
           flashGrid2RRun<16, 2, 48, 2, 2>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); break;
         }
       }
@@ -2074,6 +2101,9 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
         if (!mask && flash2R1Strided(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) break;
       }
       if constexpr (D == 64) {
+        if (!flashRegStaged() && !mask && !FLASH_QHI && rows >= 64 && fl90::use(n, rows)) {
+          fl90::run<half, 64>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D); break;
+        }
         if (!flashRegStaged() && !mask && !FLASH_QHI && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
           flashGrid2RRun<64, 4, 48, 1, 1>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); break;
         }
@@ -2106,8 +2136,16 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
   const size_t W = (size_t)heads * D;
   const size_t rs = (size_t)n * 4 * W, ps = 4 * W;
   const size_t ors = trOut ? W : (size_t)n * W, ops = trOut ? (size_t)n * W : W;
+  if (D == 16 && rows >= 32 && fl90::use(n, rows)) {      // (a Hopper card: flash90.cuh's 16-wide form)
+    fl90::run<OT, 16>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
+    return true;
+  }
   if (D == 16 && rows >= 32 && fitsSmem(2 * fa2Stage<16, 2, 48, 2, 2>())) {
     flashGrid2RRun<16, 2, 48, 2, 2, false, false, OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+    return true;
+  }
+  if (D == 32 && fl90::use(n, rows)) {      // a Hopper card: the same arithmetic on wgmma and TMA (flash90.cuh), identical to the bit
+    fl90::run<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
     return true;
   }
   if (D == 32 && fitsSmem(2 * fa2Stage<32, 2, 48, 2, 2>())) {
@@ -2125,6 +2163,12 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
       flashGrid2RRun<32, 2, 64, 2, 2, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     else
       flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+    return true;
+  }
+  // (a Hopper card: flash90.cuh's 64-wide form - chai-1's warm trunk on a GH200 174 -> 164 ms at 256 tokens, 749 -> 671 at 512,
+  // 5CAJ 0.02 A from the fold beside it)
+  if (D == 64 && rows >= 64 && fl90::use(n, rows)) {
+    fl90::run<OT, 64>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
     return true;
   }
   // (64 wide - Chai-1, IntelliFold-2: two query tiles a warp over 32-key tiles. Chai-1's trunk against <4, 48, 1, 1>: 378.1 ->

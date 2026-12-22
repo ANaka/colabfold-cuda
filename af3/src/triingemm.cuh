@@ -14,12 +14,14 @@
 // ch, 2ch + 1 b's (the [projection | gate] matrix's interleave, as triIn256K reads it).
 #pragma once
 #include "fused256.cuh"
+#include "tinw90.cuh"       // (Hopper: the wide pair's input on wgmma - a weight tile resident a block)
 
 // LN of the padded plane's rows into f16 (a padding row is LN(0) = the offset, as triIn256K computes it);
 // TR: read pair transposed (row (i, j) takes pair (j, i), for the incoming FP8/TN triangle contraction);
 // 8/16-byte vectorised loads and stores for K % 4 == 0 (C 384/512 in bf16 or float: opendde lnPlaneK<384> 9.3 -> 7.7 ms,
 // intellifold2 lnPlaneK<512> 43.7 -> 41.4 ms on 5CAJ)
-template <int C, class PT, bool TR = false>
+// E8 (C a multiple of 128): the plane written e4m3 at x16, a byte an element - tinw90's operand, with no f16 plane between
+template <int C, class PT, bool TR = false, bool E8 = false>
 __global__ void __launch_bounds__(256, 6)
 lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, const float* __restrict__ sc,
          const float* __restrict__ of) {
@@ -73,10 +75,58 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
         float4 sc4 = __ldg(reinterpret_cast<const float4*>(sc + ch + 4 * e));
         float4 of4 = __ldg(reinterpret_cast<const float4*>(of + ch + 4 * e));
         int b = kk * VEC + 4 * e;
+        if constexpr (E8) {
+          const __nv_fp8x2_e4m3 q0(make_float2(((v[b] - mean) * inv * sc4.x + of4.x) * 16.f, ((v[b + 1] - mean) * inv * sc4.y + of4.y) * 16.f));
+          const __nv_fp8x2_e4m3 q1(make_float2(((v[b + 2] - mean) * inv * sc4.z + of4.z) * 16.f, ((v[b + 3] - mean) * inv * sc4.w + of4.w) * 16.f));
+          reinterpret_cast<uint32_t*>(&o4)[e] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&q0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&q1)) << 16);
+        } else {
         oh[2 * e]     = __floats2half2_rn((v[b] - mean) * inv * sc4.x + of4.x, (v[b + 1] - mean) * inv * sc4.y + of4.y);
         oh[2 * e + 1] = __floats2half2_rn((v[b + 2] - mean) * inv * sc4.z + of4.z, (v[b + 3] - mean) * inv * sc4.w + of4.w);
+        }
       }
+      if constexpr (E8) {
+        if constexpr (VEC == 8) *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + q * C + ch) = make_uint2(reinterpret_cast<uint32_t*>(&o4)[0], reinterpret_cast<uint32_t*>(&o4)[1]);
+        else *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(out) + q * C + ch) = reinterpret_cast<uint32_t*>(&o4)[0];
+      } else
       *reinterpret_cast<OutVT*>(yp + ch) = o4;
+    }
+    return;
+  }
+  if constexpr (K % 2 == 0 && !std::is_same_v<PT, float>) {
+    constexpr int KK = K / 2;
+    float v[K], s = 0.f;
+    if (real) {
+      const PT* xp = reinterpret_cast<const PT*>(pair) + pr * C;
+#pragma unroll
+      for (int kk = 0; kk < KK; ++kk) {
+        const uint32_t u2 = __ldg(reinterpret_cast<const uint32_t*>(xp + (lane + 32 * kk) * 2));
+        const float2 f = ld2f(reinterpret_cast<const PT*>(&u2));
+        v[kk * 2 + 0] = f.x; v[kk * 2 + 1] = f.y;
+        s += f.x + f.y;
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < K; ++k) v[k] = 0.f;
+    }
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    float mean = s / C, qd = 0.f;
+#pragma unroll
+    for (int k = 0; k < K; ++k) { float d = v[k] - mean; qd += d * d; }
+    for (int o = 16; o; o >>= 1) qd += __shfl_xor_sync(~0u, qd, o);
+    float inv = rsqrtf(qd / C + 1e-5f);
+#pragma unroll
+    for (int kk = 0; kk < KK; ++kk) {
+      const int ch = (lane + 32 * kk) * 2;
+      const float2 sc2 = __ldg(reinterpret_cast<const float2*>(sc + ch));
+      const float2 of2 = __ldg(reinterpret_cast<const float2*>(of + ch));
+      const float y0 = (v[kk * 2 + 0] - mean) * inv * sc2.x + of2.x;
+      const float y1 = (v[kk * 2 + 1] - mean) * inv * sc2.y + of2.y;
+      if constexpr (E8) {
+        const __nv_fp8x2_e4m3 q0(make_float2(y0 * 16.f, y1 * 16.f));
+        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out) + q * C + ch) = *reinterpret_cast<const uint16_t*>(&q0);
+      } else {
+        *reinterpret_cast<half2*>(out + q * C + ch) = __floats2half2_rn(y0, y1);
+      }
     }
     return;
   }
@@ -90,7 +140,15 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
   for (int o = 16; o; o >>= 1) qd += __shfl_xor_sync(~0u, qd, o);
   float inv = rsqrtf(qd / C + 1e-5f);
 #pragma unroll
-  for (int k = 0; k < K; ++k) out[q * C + lane + 32 * k] = __float2half((v[k] - mean) * inv * sc[lane + 32 * k] + of[lane + 32 * k]);
+  for (int k = 0; k < K; ++k) {
+    const float y = (v[k] - mean) * inv * sc[lane + 32 * k] + of[lane + 32 * k];
+    if constexpr (E8) {
+      const __nv_fp8_e4m3 q8(y * 16.f);
+      reinterpret_cast<uint8_t*>(out)[q * C + lane + 32 * k] = *reinterpret_cast<const uint8_t*>(&q8);
+    } else {
+      out[q * C + lane + 32 * k] = __float2half(y);
+    }
+  }
 }
 
 // shared layouts: the A stage [128 rows][32 k] halves, 64-byte rows, chunk ^ ((row >> 1) & 3); the B stage
@@ -212,7 +270,7 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
-  constexpr int KC = C / 32, NAB = C / 32, NT = NAB + C / 128, LDT = sizeof(TA) == 1 ? 80 : 72;
+  constexpr int KC = C / 32, NAB = C / 32, NT = NAB + (C + 127) / 128, LDT = sizeof(TA) == 1 ? 80 : 72;
   extern __shared__ __align__(16) unsigned char smem[];
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   int wm = warp & 1, wn = warp >> 1;
@@ -291,6 +349,7 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
       size_t r0 = t2At(q0), r1 = t2At(q1);
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
+        if (c0 + j * 8 >= C) continue;      // (a width not a multiple of 128 - Mol-1's 448 and 320: the last tile's padding)
         if (q0 < pp) *reinterpret_cast<half2*>(t2 + r0 * C + c0 + j * 8) = __floats2half2_rn(acc[mi][j][0], acc[mi][j][1]);
         if (q1 < pp) *reinterpret_cast<half2*>(t2 + r1 * C + c0 + j * 8) = __floats2half2_rn(acc[mi][j][2], acc[mi][j][3]);
       }
@@ -300,32 +359,41 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 
 // [NT][C][128] tiles from the [C][2C] projection and gate matrices and the [C][C] gating linear (see above)
 __global__ void triInGemmPackK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wgl,
-                               int C, half* __restrict__ out) {
+                               int C, half* __restrict__ out, bool direct) {
   size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  int NAB = C / 32, NT = NAB + C / 128;
+  int NAB = C / 32, NT = NAB + (C + 127) / 128;
   if (e >= (size_t)NT * C * 128) return;
   int cl = (int)(e % 128); size_t rest = e / 128; int k = (int)(rest % C), t = (int)(rest / C);
+  // Hopper TMA reads K contiguously. Rearrange the final gate so
+  // each lane can store eight consecutive halves in a single vector.
+  size_t dst = e;
+  if (direct) {
+    dst = ((size_t)t * 128 + cl) * C + k;
+    if (t >= NAB) cl = (cl & ~31) + ((cl >> 1) & 3) * 8 + ((cl >> 3) & 3) * 2 + (cl & 1);
+  }
   half v;
   if (t < NAB) {
     int seg = cl >> 5, i = cl & 31;
     int p = t * 64 + (seg >> 1) * 32 + i;                         // the projection column (seg 0, 2) or its gate's (1, 3)
     v = (seg & 1 ? Wgate : Wp)[(size_t)k * 2 * C + p];
   } else {
-    v = Wgl[(size_t)k * C + (t - NAB) * 128 + cl];
+    const int col = (t - NAB) * 128 + cl;
+    v = col < C ? Wgl[(size_t)k * C + col] : __float2half(0.f);
   }
-  out[e] = v;
+  out[dst] = v;
 }
-inline const half* triInGemmWeights(const std::string& pre, int C) {
+inline const half* triInGemmWeights(const std::string& pre, int C, bool direct = false) {
   // (a derived weight: forgotten with the others - see Wbf in common.cuh for what a kept one cost)
   static LF_TLS std::map<std::string, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : cache) CK(cudaFreeAsync(p, STREAM)); cache.clear(); }); hooked = true; }
-  auto it = cache.find(pre);
+  const auto key = direct ? pre + ".tin16" : pre;
+  auto it = cache.find(key);
   if (it != cache.end()) return it->second;
-  size_t nel = (size_t)(C / 32 + C / 128) * C * 128;
+  size_t nel = (size_t)(C / 32 + (C + 127) / 128) * C * 128;
   half* w = poolAllocT<half>(nel);
-  triInGemmPackK<<<blocks(nel), 256, 0, STREAM>>>(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, w);
-  return cache[pre] = w;
+  triInGemmPackK<<<blocks(nel), 256, 0, STREAM>>>(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, w, direct);
+  return cache[key] = w;
 }
 template <int C, class TA>
 inline bool triInGemm(const float* pair, const float* mask, const float* sc, const float* of, const std::string& pre, TA* a, TA* b,
@@ -335,19 +403,64 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   // TA = __nv_fp8_e4m3 writes 1-byte e4m3 operands with 16-byte uint4 stores and tr = !outgoing so C = 384/512 take
   // fp8GemmTN: 12.3 ms vs 21.9 ms/pass on OpenDDE and 12.7 ms vs 21.8 ms/pass on IntelliFold-2 on RTX PRO 6000)
   constexpr size_t smem = triInGemmSmem();
+  if (!fitsSmem(smem)) return false;
+  if constexpr ((C == 320 || C == 384 || C == 448) && std::is_same_v<TA, __nv_bfloat16>) {
+    if (tinw90::enabled16() && np % 8 == 0 && cs == (size_t)np * np && n >= h90TriMin()) {
+      const half* w = triInGemmWeights(pre, C, true);
+      static const int lnMode = 2;
+      const bool fuseLn = PAIR16 && (lnMode == 1 || (lnMode == 2 && !tr));
+      if (fuseLn) {
+        tinw90::run16<C>(nullptr, w, mask, a, b, t2, n, np, tr, reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
+        return true;
+      }
+      half* x = scratch<half>("tri.lnplane", cs * C);
+      if (tr) { WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of)); }
+      else    { WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of)); }
+      tinw90::run16<C>(x, w, mask, a, b, t2, n, np, tr);
+      return true;
+    }
+  }
   // (whole 128-column tiles of the gating linear: a width that is not a multiple of 128 - Mol-1's 448 - takes triIn256K)
   if (C < 384 || C % 128 != 0 || !fitsSmem(smem)) return false;
   const half* Wg = triInGemmWeights(pre, C);
   size_t pp = (size_t)np * np, rowTiles = (pp + 127) / 128;
-  constexpr int NT = C / 32 + C / 128;
+  constexpr int NT = C / 32 + (C + 127) / 128;
   half* X = scratch<half>("tri.lnplane", pp * C);
   dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
   if (tr) {
+    if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
+      static const int ln8Mode = -1;
+      static const bool fp8_256 = true;
+      if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
+        tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1,
+                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
+        return true;
+      }
+      if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
+        WITH_PAIR_T(lnPlaneK<C, PT, true, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
+        tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1);
+        return true;
+      }
+    }
     WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     static LF_TLS bool attrT = false;
     if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
     triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
   } else {
+    if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
+      static const int ln8Mode = -1;
+      static const bool fp8_256 = true;
+      if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || ln8Mode == 2 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
+        tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1,
+                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
+        return true;
+      }
+      if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
+        WITH_PAIR_T(lnPlaneK<C, PT, false, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
+        tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1);
+        return true;
+      }
+    }
     WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInGemmK<C, TA, false>), (int)smem); attr = true; }
