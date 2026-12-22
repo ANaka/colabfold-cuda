@@ -701,14 +701,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
         loadQK_Q(0, t + 1, nxtS, nxtPh, carry, nxtW, nxtLast);
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
         fenceR(next); fenceF(o1); fenceF(l1);
-        if (lane == 0) barArrive(empty + curS);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS);
         wgWait0();
         fenceR(carry);
         curS = nxtS; curPh = nxtPh;
       } else {
         wgWait0();
         fenceR(next); fenceF(o1); fenceF(l1);
-        if (lane == 0) barArrive(empty + curS);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS);
       }
     };
     runStep(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
@@ -1045,13 +1045,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
           loadQK_Q(0, t + 1, nxtS, nxtPh, qd0, next, nxtW, nxtLast);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(carry); fenceF(o2); fenceF(l2);
-          if (lane == 0) barArrive(empty + curS);
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS);
           wgWait0(); fenceR(next);
           for (int i = 0; i < 16; ++i) carry[i] = next[i];
           curS = nxtS; curPh = nxtPh;
         } else {
           wgWait0(); fenceR(carry); fenceF(o2); fenceF(l2);
-          if (lane == 0) barArrive(empty + curS);
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS);
         }
       };
       step3(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
@@ -1090,12 +1090,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
           loadQK_Q(0, t + 1, nxtS, nxtPh, qd0, carry, nxtW, nxtLast);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(next); fenceF(o3); fenceF(l3);
-          if (lane == 0) barArrive(empty + curS);
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS);
           wgWait0(); fenceR(carry);
           curS = nxtS; curPh = nxtPh;
         } else {
           wgWait0(); fenceR(next); fenceF(o3); fenceF(l3);
-          if (lane == 0) barArrive(empty + curS);
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS);
         }
       };
       step4(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;

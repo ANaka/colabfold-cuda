@@ -1181,7 +1181,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     }
     if constexpr (!OPT) {
       __syncwarp();
-      if (lane == 0) barArrive(xEmpty);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(xEmpty);
     }
 #endif
     wgWait0();
@@ -1243,7 +1243,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     }
 #if !GT_XE
     __syncwarp();
-    if (lane == 0) barArrive(xEmpty);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(xEmpty);
 #endif
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
@@ -1257,7 +1257,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #if GT_XE
     if constexpr (OPT) {
       __syncwarp();
-      if (lane == 0) barArrive(xEmpty);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(xEmpty);
     }
 #endif
     wgWait0();

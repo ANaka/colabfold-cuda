@@ -3291,6 +3291,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
       if (++sw == 3) { sw = 0; sph ^= 1; }
 
       if (elect) tma_wait_read0();
+      fence_proxy_async();                    // (sZ was read by ldmatrix: ordered before the TMA load over it)
       named_bar_sync(bar, 128);
       if (lane == 0) mbar_arrive(zEmpty);
 

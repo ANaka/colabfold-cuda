@@ -913,7 +913,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
         }
         fence_proxy_async();
         if (elect) {
-          if constexpr (I8) { tma_wait_read0(); } else { tma_wait_read2(); }
+          tma_wait_read0();               // (two buffers: the store two blocks back must have read this one before it is written again)
         }
         named_bar_sync(bar, 128);
         if (elect) { tma_store_3d(&p.tm_t2, sbufp, 64 * g, jw, iw); tma_commit(); }

@@ -1193,11 +1193,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             barWait(full + nxtS, nxtPh); \
             loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, tqA, nxtS, n, tig, bBase0, biasA); \
             wgWait0(); fenceR(carry); a2.fence(); \
-            if (lane == 0) barArrive(empty + curS); \
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
             curS = nxtS; curPh = nxtPh; \
           } else { \
             wgWait0(); fenceR(carry); a2.fence(); \
-            if (lane == 0) barArrive(empty + curS); \
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           } \
         } while (0)
         STEP3_16_BS(0, true, 64, false, true, 64, false); ++u;
@@ -1244,13 +1244,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           loadQK16_4x4<NW, NLAST, STG, false, BIAS_T>(0, (T_IDX) + 1, nxtS, nxtPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0_0, qd0_1, next); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(carry); a2.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           wgWait0(); fenceR(next); \
           for (int i = 0; i < 16; ++i) { carry[i] = next[i]; } \
           curS = nxtS; curPh = nxtPh; \
         } else { \
           wgWait0(); fenceR(carry); a2.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
       STEP3_16(0, true, 64, false, true, 64, false); ++u;
@@ -1332,11 +1332,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, carry); \
             else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
             wgWait0(); fenceR(bias); a3.fence(); \
-            if (lane == 0) barArrive(empty + curS); \
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
             curS = nxtS; curPh = nxtPh; \
           } else { \
             wgWait0(); fenceR(carry); a2.fence(); fenceR(bias); a3.fence(); \
-            if (lane == 0) barArrive(empty + curS); \
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           } \
         } else if constexpr (USE_PAIR_G2) { \
           copyBias4x4<CW>(carry, bias); \
@@ -1392,7 +1392,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             int nxtS = curS ^ 1; uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0); \
             if constexpr (NLAST) { \
               wgWait0(); fenceR(carry); a3.fence(); \
-              if (lane == 0) barArrive(empty + curS); \
+              asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
               barWait(full + nxtS, nxtPh); \
               if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bias); \
               else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, bias); \
@@ -1401,7 +1401,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bias); \
               else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, bias); \
               wgWait0(); fenceR(carry); a3.fence(); \
-              if (lane == 0) barArrive(empty + curS); \
+              asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
             } \
             copyBias4x4<NW>(bias, carry); \
             issueQK16_4x4<NW, STG>(nxtS, kdBase0, qWgAddr, carry); \
@@ -1409,7 +1409,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             curS = nxtS; curPh = nxtPh; \
           } else { \
             wgWait0(); fenceR(carry); a3.fence(); \
-            if (lane == 0) barArrive(empty + curS); \
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           } \
         } \
       } while (0)
@@ -1471,12 +1471,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           loadQK16_4x4<NW, NLAST, STG, false, BIAS_T>(0, (T_IDX) + 1, nxtS, nxtPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0_0, qd0_1, carry); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(next); a3.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           wgWait0(); fenceR(carry); \
           curS = nxtS; curPh = nxtPh; \
         } else { \
           wgWait0(); fenceR(next); a3.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
       STEP4_16(0, true, 64, false, true, 64, false); ++u;
@@ -1942,11 +1942,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             barWait(full + nxtS, nxtPh); \
             loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, tqA, nxtS, n, tig, bBase0, biasA); \
             wgWait0(); fenceR(carry); a2.fence(); \
-            if (lane == 0) barArrive(empty + curS); \
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
             curS = nxtS; curPh = nxtPh; \
           } else { \
             wgWait0(); fenceR(carry); a2.fence(); \
-            if (lane == 0) barArrive(empty + curS); \
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           } \
         } while (0)
         STEP3_8_BS(0, true, 64, false, true, 64, false); ++u;
@@ -1985,13 +1985,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           loadQK8_4x4<NW, NLAST, STG, false, false, BIAS_T>(0, (T_IDX) + 1, nxtS, nxtPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0, next); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(carry); a2.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           wgWait0(); fenceR(next); \
           for (int i = 0; i < 16; ++i) { carry[i] = next[i]; } \
           curS = nxtS; curPh = nxtPh; \
         } else { \
           wgWait0(); fenceR(carry); a2.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
       STEP3_8(0, true, 64, false, true, 64, false); ++u;
@@ -2050,12 +2050,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           issueQK8_4x4<NW, STG, false>(nxtS, kdBase0, qWgSlot, carry); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(next); a3.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           wgWait0(); fenceR(carry); \
           curS = nxtS; curPh = nxtPh; \
         } else { \
           wgWait0(); fenceR(next); a3.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
       STEP4_8_QWG(0, true, 64, false, true, 64, false); ++u;
@@ -2126,7 +2126,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         softmaxPV_4x4_vd<CW, FIRST, false, (USE_PAIR_G2_8D ? 2 : 1), 0, STG, BIAS_T>(curS, vdTile3, bias, a3, peaks3, thresh3, bFold3, ovfMask, 64u, carry); \
         if constexpr (USE_PAIR_G2_8D) { \
           wgWait0(); fenceR(carry); a2.fence(); fenceR(bias); a3.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           if constexpr (HASNXT) { \
             int nxtS = curS + 1; uint32_t nxtPh = curPh; if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; } \
             barWait(full + nxtS, nxtPh); \
@@ -2140,11 +2140,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           barWait(full + nxtS, nxtPh); \
           loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, carry); \
           wgWait0(); fenceR(bias); a3.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           curS = nxtS; curPh = nxtPh; \
         } else { \
           wgWait0(); fenceR(carry); a2.fence(); fenceR(bias); a3.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
       STEP4_8D_QWG(0, true, 64, false, true, 64, false); ++u;
@@ -2194,12 +2194,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           loadQK8_4x4<NW, NLAST, STG, false, false, BIAS_T>(0, (T_IDX) + 1, nxtS, nxtPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0, carry); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(next); a3.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
           wgWait0(); fenceR(carry); \
           curS = nxtS; curPh = nxtPh; \
         } else { \
           wgWait0(); fenceR(next); a3.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
       STEP4_8(0, true, 64, false, true, 64, false); ++u;

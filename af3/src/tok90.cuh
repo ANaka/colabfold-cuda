@@ -563,7 +563,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       }
     };
     if constexpr (!SINGLE) loadGate();
-    if (!SINGLE && lane == 0) barArrive(qEmpty + (k & 1));
+    if (!SINGLE) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); } if (!SINGLE && lane == 0) barArrive(qEmpty + (k & 1));
     float o0[16], o1[8];
 #pragma unroll
     for (int i = 0; i < 16; ++i) o0[i] = 0.f;
@@ -1048,7 +1048,7 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
     loadAndQK(Snxt, stNxt, t + 1);
     wgWait1();
     fenceF(o0); fenceF(o1);
-    if (lane == 0) barArrive(empty + sCur);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + sCur);
     wgWait0();
     softmaxAndScale(Snxt, t + 1);
 #pragma unroll
@@ -2815,12 +2815,12 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
     if (!active) {
       for (int t = 0; t < tiles; ++t) {
         barWait(full + cs, cph);
-        if (lane == 0) barArrive(empty + cs);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + cs);
         advC(cs, cph, cStOff, cSD);
       }
       barWait(gFull, k & 1);
       asm volatile("barrier.cta.sync 1, 512;\n" ::: "memory");
-      if (lane == 0) barArrive(qEmpty);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(qEmpty);
       continue;
     }
 
@@ -3645,7 +3645,7 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
     if (!active) {
       for (int t = 0; t < tiles; ++t) {
         barWait(full + cs, cph);
-        if (lane == 0) barArrive(empty + cs);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + cs);
         advC(cs, cph, cStOff, cSD);
       }
       if (lane == 0) barArrive(qEmpty);
@@ -3822,7 +3822,7 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
         wgWait0(); fenceR(S);
         pvFromS(S, cSD, keysTag, firstTag);
         wgWait0(); fenceR(S); acc.fence();
-        if (lane == 0) barArrive(empty + cs);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + cs);
         advC(cs, cph, cStOff, cSD);
       };
       doStep(0, std::integral_constant<int, BK>{}, F1, L0);
@@ -4012,7 +4012,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
         issueStage(ns, t + 2);
       }
       barWait(full + cs, cph);
-      if (lane == 0) barArrive(empty + cs);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + cs);
       if (++cs == NST) { cs = 0; cph ^= 1u; }
     }
     return;
@@ -4158,7 +4158,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
       l0 += p0; l1 += p1;
     }
     wgWait0(); fenceR(S); acc.fence();
-    if (lane == 0) barArrive(empty + cs);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + cs);
     if (++cs == NST) { cs = 0; cph ^= 1u; cStOff = 0u; cSD = 0u; } else { cStOff += STAGE_B; cSD += STAGE_D; }
   };
   doStep(0, std::integral_constant<int, BK>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
@@ -4531,13 +4531,13 @@ __global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __
         uint32_t next[N2 / 4];
         loadQK(t + 1, ns, nph, nStOff, nSD, next, nxtW, nxtLastTag);
         wgWait1(); fenceR(S); acc.fence();
-        if (lane == 0) barArrive(empty + cs);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + cs);
         wgWait0(); fenceR(next);
 #pragma unroll
         for (int i = 0; i < N2 / 4; ++i) carry[i] = next[i];
       } else {
         wgWait0(); fenceR(S); acc.fence();
-        if (lane == 0) barArrive(empty + cs);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + cs);
       }
       cs = ns; cph = nph; cStOff = nStOff; cSD = nSD;
     };
@@ -4564,7 +4564,7 @@ __global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __
       wgWait0(); fenceR(S);
       pvFromS(S, cSD, keysTag, firstTag);
       wgWait0(); fenceR(S); acc.fence();
-      if (lane == 0) barArrive(empty + cs);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + cs);
       if (wgLead && t == tiles - 3) {
         const int hh = (int)((tmaPack >> 13) & 31u), qt = (int)((tmaPack >> 18) & 63u), rw = (int)((tmaPack >> 24) & 7u);
         barWait(empty + cs, cph);
@@ -6208,7 +6208,7 @@ __global__ void __launch_bounds__(Lay6WgVT_T<QK8>::THREADS, 1) tok90_6wg_pv8tK(c
     barWait(qFull, k & 1);
     if (!active) {
       for (int t = 0; t < tiles; ++t) {
-        barWait(full + cs, cph); __syncwarp(); if (lane == 0) barArrive(empty + cs);
+        barWait(full + cs, cph); __syncwarp(); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + cs);
         if (++cs == NST) { cs = 0; cph ^= 1u; cStOff = 0u; cSD = 0u; } else { cStOff += STAGE_B; cSD += STAGE_D; }
       }
       barWait(gFull, k & 1); __syncwarp(); if (lane == 0) barArrive(qEmpty);
@@ -6326,7 +6326,7 @@ __global__ void __launch_bounds__(Lay6WgVT_T<QK8>::THREADS, 1) tok90_6wg_pv8tK(c
       mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
       if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
       wgCommit(); wgWait0(); fenceR14(acc);
-      if (lane == 0) barArrive(empty + cs);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + cs);
       if (++cs == NST) { cs = 0; cph ^= 1u; cStOff = 0u; cSD = 0u; } else { cStOff += STAGE_B; cSD += STAGE_D; }
     };
     doStep(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
