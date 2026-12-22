@@ -2529,6 +2529,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // (the joined pair of attentions writes both halves of one gathered tensor, so it wants every row in one chunk: under the
   // cap below that ended at 724 tokens, 2^19 pairs)
   size_t maxR = GRID_JOIN.want ? (size_t)n : shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
+  // (a Hopper card's fused form: a column direction with every row in one chunk writes its output where the pair wants it,
+  // for the one GEMM into the pair, where a part of the rows took an f16 output, its own GEMM and a scatter - OpenDDE and Mol-1
+  // above 724 tokens. Held to a fifth of the card, about 1,440 tokens at 384 channels on 80 GB)
+#ifndef LF_GRID_WHOLE
+#define LF_GRID_WHOLE 1
+#endif
+  constexpr bool gridWhole = LF_GRID_WHOLE;
+  if (gridWhole && gFused && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n <= cardBytes() / 5) maxR = n;
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
   if (GRID_JOIN.want && GRID_JOIN.rows) R = GRID_JOIN.rows;
   else R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
@@ -2573,6 +2581,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         g256K8 = fp8TriHopper() && q8On && (D == 32 || D == 64) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
         fl90::GATE_OUT = fl90::GateOut{};
         if (g256K8) { fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true; }
+        // (V at 2^-5 for the 4 x 4 kernel's 16-bit sums: only where runGated8 below, or the bf16 output's flash90, is what reads it)
+        const bool gated8 = PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || (r0 == 0 && rows == (size_t)n)) && C % 16 == 0 && Wd % 16 == 0 &&
+                            prs <= (size_t)INT_MAX;
+        const bool gated16 = gated8 && !fp8TriHopper() && ginw90::mode16() >= 2 && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
+        const float vs = !g256 && ((g256K8 && gated8) || gated16) ? fl90::gated4x4VScale(n, heads, D) : 1.f;
+        fl90::GATE_OUT.vScale = vs;
         const bool first = r0 == 0;
         const std::string bp = pre + ".pairBiasProjection";
         if (g256) {
@@ -2584,14 +2598,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         } else {
           made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), C, 4 * Wd, gateBias, qkvgOut, n,
                              first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(bp), first ? bias : nullptr, heads, stride,
-                             tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f);
+                             tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs);
           if (!made) { fprintf(stderr, "grid attention: ginw90 refused a chunk it had taken\n"); lfExit(1); }
         }
       }
     }
     auto endG256K8 = [&]() {
       if (g256K8 && !fl90::GATE_OUT.att) { fprintf(stderr, "grid attention: gin256 wrote K8/Q8 but flash90 did not consume it\n"); lfExit(1); }
-      if (g256K8) fl90::GATE_OUT = fl90::GateOut{};
+      if (fl90::GATE_OUT.vScale != 1.f && !fl90::GATE_OUT.att) { fprintf(stderr, "grid attention: scaled V was not read by the kernel it was scaled for\n"); lfExit(1); }
+      if (g256K8 || fl90::GATE_OUT.vScale != 1.f) fl90::GATE_OUT = fl90::GateOut{};
     };
     if (!made) {
       linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);

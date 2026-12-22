@@ -35,6 +35,7 @@ struct Params {
   const unsigned* mxQBits;
   const unsigned* mxBBits;
   float qScaleLog2e;
+  float vs = 1.f;            // (V written as vs x V: flash90's 16-bit sums of the gated 4 x 4 kernel)
   size_t q0, rows, wRows;
   int n, heads, stride, tiles;
   bool tr, swap;
@@ -865,6 +866,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
   const unsigned n = (unsigned)p.n;
   const float scQ = scaleOf(p.mxQBits), inv = 1.f / (16.f * scQ);
   const float invQ = inv * (p.qScaleLog2e * 0.25f), invK = inv * 4.f, invG = inv * 16.f;
+  const float invV = K8Q8 ? inv * p.vs : inv;   // (with 8-bit Q, K and G this store writes V alone)
   const float invB = p.bias ? (1.4426950408889634f / (16.f * scaleOf(p.mxBBits))) : 0.f;
   uint32_t w = 0, eb = 0, ordStep = 0;
 
@@ -1039,8 +1041,8 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
             const float2 bv = __ldg(reinterpret_cast<const float2*>(p.qb + loc0 + 8 * c + 2 * q));
             b0 = bv.x; b1 = bv.y;
           }
-          hA[c] = pack_h2(fmaf(acc[4 * cc], inv, b0), fmaf(acc[4 * cc + 1], inv, b1));
-          hB[c] = pack_h2(fmaf(acc[4 * cc + 2], inv, b0), fmaf(acc[4 * cc + 3], inv, b1));
+          hA[c] = pack_h2(fmaf(acc[4 * cc], invV, b0), fmaf(acc[4 * cc + 1], invV, b1));
+          hB[c] = pack_h2(fmaf(acc[4 * cc + 2], invV, b0), fmaf(acc[4 * cc + 3], invV, b1));
         }
         if (elect) { tma_wait_read1(); }
         named_bar_sync(bar, 128);
@@ -1507,6 +1509,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
         const int col0 = 256 * b + 64 * h;
         const bool gate = (p.qb != nullptr) && (col0 >= 3 * C);
         const int gateOff = col0 - 3 * C;
+        const float m = (col0 >= 2 * C && col0 < 3 * C) ? p.vs : 1.f;
         uint8_t* sbuf = sStage + (cw * STGN + (eb % STGN)) * STG_BUF;
         ++eb;
         const uint32_t sb_u = smem_u32(sbuf);
@@ -1519,8 +1522,8 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
             const float2 bv = __ldg(reinterpret_cast<const float2*>(p.qb + gateOff + 8 * c + 2 * q));
             b0 = bv.x; b1 = bv.y;
           }
-          hA[c] = pack_h2(acc[4 * cc] + b0, acc[4 * cc + 1] + b1);
-          hB[c] = pack_h2(acc[4 * cc + 2] + b0, acc[4 * cc + 3] + b1);
+          hA[c] = pack_h2(fmaf(acc[4 * cc], m, b0), fmaf(acc[4 * cc + 1], m, b1));
+          hB[c] = pack_h2(fmaf(acc[4 * cc + 2], m, b0), fmaf(acc[4 * cc + 3], m, b1));
         }
         if (elect) {
           if constexpr (STGN == 1) { tma_wait_all(); }
@@ -1589,6 +1592,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
       const int col0 = 256 * b + 64 * h;
       const bool gate = (p.qb != nullptr) && (col0 >= 3 * C);
       const int gateOff = col0 - 3 * C;
+      const uint32_t vsH = (p.vs != 1.f && col0 >= 2 * C && col0 < 3 * C) ? pack_h2(p.vs, p.vs) : 0u;
       uint8_t* sbuf = sStage + (cw * STGN + (eb % STGN)) * STG_BUF;
       ++eb;
       const uint32_t sb_u = smem_u32(sbuf);
@@ -1604,6 +1608,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
         } else {
           hA[c] = accH[2 * cc];
           hB[c] = accH[2 * cc + 1];
+          if (vsH != 0u) { asm("mul.rn.f16x2 %0, %0, %1;\n" : "+r"(hA[c]) : "r"(vsH)); asm("mul.rn.f16x2 %0, %0, %1;\n" : "+r"(hB[c]) : "r"(vsH)); }
         }
       }
       if (elect) {
@@ -1887,11 +1892,12 @@ inline bool use(int C, int NQ, size_t rows, int heads) {
 
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int C, int NQ,
                 const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias,
-                int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f) {
+                int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f) {
   if ((C != 320 && C != 384 && C != 448 && C != 512) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) return false;
   const int CP = (C + 127) & ~127;
   const int NQp = 4 * CP;
   const size_t wRows = whi < rows ? whi : rows;
+  if (vs != 1.f && (fp8TriHopper() ? !(qScaleLog2e > 0.f) : mode16() < 2)) { fprintf(stderr, "ginw90: scaled V asked of a writer without it\n"); lfExit(1); }
   if (!fp8TriHopper()) {
     const bool use256 = (mode16() >= 2);
     if (use256) {
@@ -1917,7 +1923,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       p.q0 = q0; p.rows = rows; p.wRows = wRows;
       p.n = n; p.heads = heads; p.stride = stride;
       p.tiles = (int)((rows + BM - 1) / BM);
-      p.tr = tr; p.swap = swap;
+      p.tr = tr; p.swap = swap; p.vs = vs;
       const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
       static const bool hacc = haccAllowed();
       launchF16_256TU(C, grid, hacc, p, STREAM);
@@ -1976,7 +1982,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     }
     p.pair = reinterpret_cast<const __nv_bfloat16*>(pair);
     p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
-    p.mxQBits = pw.mx; p.mxBBits = pw.mx + 1; p.qScaleLog2e = qScaleLog2e;
+    p.mxQBits = pw.mx; p.mxBBits = pw.mx + 1; p.qScaleLog2e = qScaleLog2e; p.vs = vs;
     p.q0 = q0; p.rows = rows; p.wRows = wRows;
     p.n = n; p.heads = heads; p.stride = stride;
     p.tiles = (int)((rows + BM - 1) / BM);

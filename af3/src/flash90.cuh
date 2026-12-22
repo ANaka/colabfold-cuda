@@ -201,6 +201,16 @@ inline bool kv816PackWillConsume(int n, int heads, int D) {
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
 }
+// The gated 8-bit attentions' 4 x 4 kernel (Mol-1, OpenDDE: more than four heads): the V scale its writer must use, 1 where flash90K runs.
+inline float gated4x4VScale(int n, int heads, int D) {
+#ifndef LF_GATED_4X4
+#define LF_GATED_4X4 1
+#endif
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  constexpr int lo = 513;   // (H100: even at 400 tokens, -3 to -7% of a fold at 600, -7 to -13% at 1,000)
+  if (!LF_GATED_4X4 || D != 32 || heads <= 4 || sms < 114 || n < lo || n > 2047 || PV_HACC_OFF || PV_HACC_HOLD || pvHaccVScaleK() != 5) return 1.f;
+  return ldexpf(1.f, -5);
+}
 inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
 }
@@ -2300,9 +2310,41 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 // rows = tokens; 2,048 at 512 rows; test_flash90): 256 0.070 / 0.083, 384 0.179 / 0.205, 512 0.351 / 0.419, 768 0.983 / 1.202,
 // 1,024 2.139 / 2.622, 2,048 3.840 / 5.247 - the outputs identical to the bit. (One to three rows a block and two to four blocks
 // an SM were level or behind at every length: 512 0.367-0.391, 1,024 2.33-2.49; a ring of two at four rows 0.391 / 2.40.)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_FLASH90_TU)
+// Gated f16 Q, K, V and G at more than four heads (Mol-1, OpenDDE), V at GATE_OUT.vScale: the 4 x 4 kernel, bf16 out through the gates.
+inline void runGated16(const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale, size_t ors, size_t ops) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (stride % 8 || rows > (size_t)1 << 20) { fprintf(stderr, "flash90: gated 4 x 4: bias stride %d, %zu rows\n", stride, rows); lfExit(1); }
+  GATE_OUT.att = true;
+  const size_t W = (size_t)heads * 32;
+  const bool rowHeads = (sms >= 132 && n <= 1400) || n <= 1280;
+  const auto l2 = l2pEnum(rowHeads ? 3 : 1), qL2 = l2pEnum(rowHeads ? 3 : 0);
+  Params p{};
+  const cuuint64_t shape[] = {(uint64_t)W, (uint64_t)n, 4, rows}, pitch[] = {(uint64_t)4 * W * 2, (uint64_t)W * 2, (uint64_t)n * 4 * W * 2};
+  const cuuint32_t box[] = {32, BK, 2, 4}, step[] = {1, 1, 1, 1};
+  const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4, const_cast<half*>(qkvg), shape, pitch, box, step,
+      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B, l2, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 gated K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
+  p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, { (uint64_t)4 * W, (uint64_t)n, rows }, { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 },
+                  { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2);
+  p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads }, { (uint64_t)stride * 2, (uint64_t)n * stride * 2 },
+                 { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(n > 1024 ? 0 : 3));
+  p.out = out; p.outRowStride = ors; p.outPosStride = ops;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.outSc = 1.f / GATE_OUT.vScale; p.approx = approxExpAllowed();
+  p.gate8 = reinterpret_cast<const uint8_t*>(qkvg);
+  p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+  p.items = ((n + BQ - 1) / BQ + 3) / 4 * (int)((rows + 3) / 4) * heads;
+  launchStreamRows16_4x4TU(p, sms, (n - 1) % BK + 1, rowHeads, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+}
+#endif
 template <class OT, int D = 32>
 void runImpl(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
          size_t ors, size_t ops) {
+#if defined(LF_AF3_MAIN_TU) || defined(LF_FLASH90_TU)
+  if constexpr (D == 32 && std::is_same_v<OT, __nv_bfloat16>) {
+    if (GATE_OUT.vScale != 1.f && !GATE_OUT.in && !GATE_OUT.k8) { runGated16(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops); return; }
+  }
+#endif
   // (64-wide heads - chai-1's: an 8 KB K or V tile, two rows a block)
   if constexpr (D == 64) runR<2, 3, OT, 1, D>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
   else runR<4, 3, OT, 1, D>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
@@ -2342,7 +2384,25 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
     const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
     const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
     const bool useShort = shortTail(sms) && n >= 128 && (n - 1) % BK < 16;
+    if (GATE_OUT.vScale != 1.f && (D != 32 || GATE_OUT.vScale != gated4x4VScale(n, heads, D))) { fprintf(stderr, "flash90: scaled V reached the unscaled gated kernels (n=%d)\n", n); lfExit(1); }
     if constexpr (D == 32) {
+#if defined(LF_AF3_MAIN_TU) || defined(LF_FLASH90_TU)
+      if (GATE_OUT.vScale != 1.f) {
+        const bool useRh = n <= 1400;
+        const auto l2 = l2pEnum(useRh ? 3 : 1), bL2 = l2pEnum(n > 1024 ? 0 : 3);
+        p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, l2);
+        p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, l2pEnum(useRh ? 3 : 0));
+        p.mq  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, l2);
+        p.mb  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                        { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
+        p.outSc = 1.f / GATE_OUT.vScale; p.e8Sc = outSc;
+        p.gate8 = reinterpret_cast<const uint8_t*>(qkvg + at * n * 4 * W);
+        p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+        p.items = ((qt1 + 3) / 4) * rg4 * heads;
+        launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+        continue;
+      }
+#endif
       static const bool mixedGOn8 = true;
       if (mixedGOn8 && rb && sms >= 114 && (n - 1) % BK < 16 && (qt1 == 5 || qt1 == 7 || qt1 == 9)) {
         const bool ok = (qt1 == 5) ? mixedQueriesGated<true, uint8_t, 5>(p, sms)
