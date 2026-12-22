@@ -166,6 +166,14 @@ inline LF_TLS const uint8_t* KV16_BUF = nullptr;
 inline LF_TLS int KV16_L = 0, KV16_T = 0;
 inline LF_TLS bool BIAS_T = false;
 inline LF_TLS float V_SHIFT = 0.f;
+inline LF_TLS bool Q_PACKED = false;
+inline bool qPackedOn(int n) {
+  static const int lo = getenv("AF3_Q_PACKED") ? atoi(getenv("AF3_Q_PACKED")) : 1345;
+  return lo > 0 && n >= lo && n <= 1408 && (n & 7) == 0;
+}
+inline int qHintMode() { static const int v = getenv("AF3_Q_HINT") ? atoi(getenv("AF3_Q_HINT")) : 1; return v; }
+inline int qOrderMode() { static const int v = getenv("AF3_Q_ORDER") ? atoi(getenv("AF3_Q_ORDER")) : 1; return v; }
+inline int bHintMode() { static const int v = getenv("AF3_B_HINT") ? atoi(getenv("AF3_B_HINT")) : 1; return v; }
 // AF3_PV8: 0 off, 3 row PV8T, 4 row+col PV8T, 5 row+col PV8T + skip FP16 V stores, 6 (default) packed 16 KiB K8+V8T single-TMA.
 inline bool kv16PackWillConsume(int n, int heads, int D) {
   static const bool on = !(getenv("AF3_KV16_PACK") && !atoi(getenv("AF3_KV16_PACK")));
@@ -1303,7 +1311,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const uint8_t* kv16Buf = KV16_BUF; const int kv16L = KV16_L, kv16T = KV16_T;
   const bool biasT = BIAS_T;
   const float vShift = V_SHIFT;
-  V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false; V_SHIFT = 0.f;
+  const bool qPacked = Q_PACKED;
+  V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false; V_SHIFT = 0.f; Q_PACKED = false;
   using L = RBLay<R, NST, D, false, false, false, false>;
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "flash90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
@@ -1340,7 +1349,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                        : (slice8 && n >= 960 && n <= 1200) ? (size_t)256
                        : (slice8 && n > 1200 && n <= 1400) ? (size_t)360
                        : ((size_t)1 << 20);
-  const size_t per = perEnv > 0 ? (size_t)perEnv : (perEnv == 0 ? ((size_t)1 << 20) : autoPer);
+  const size_t rawPer = perEnv > 0 ? (size_t)perEnv : (perEnv == 0 ? ((size_t)1 << 20) : autoPer);
+  const size_t per = (rawPer < rows && (rawPer & 3) && ((v8tBuf && v8tPack) || kv16Buf)) ? ((size_t)1 << 20) : rawPer;
   const size_t posS = ips ? ips : 4 * W;
   const size_t rowS = irs ? irs : (size_t)n * 4 * W;
   for (size_t at = 0; at < rows; at += per) {
@@ -1544,6 +1554,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 }
                 const int qtp4 = (qt1 + 3) / 4;
                 p.items = qtp4 * rg4 * heads;
+                const int bh = bHintMode();
+                p.bHint = (uint8_t)((bh >= 2 || (bh == 1 && p.approx && n >= 1152)) ? 1 : 0);
                 launchStreamRows16_4x4TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
               } else {
                 const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
@@ -1685,10 +1697,20 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   if (v8tBuf && v8tL == n && rows == (size_t)n && pv8tWillConsume(n, heads, D)) {
                     if (v8tPack && (at & 3) == 0) {
                       const size_t rg4Slice = (r + 3) >> 2;
-                      p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,
-                                      reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 128u,
-                                      { 128, (uint64_t)n, r }, { 128, (uint64_t)n * 128u },
-                                      { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
+                      if (qPacked) {
+                        const auto qL2Pk = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : 0);
+                        p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                        reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 32u,
+                                        { 32, (uint64_t)n, (uint64_t)3 * n + r }, { 32, (uint64_t)n * 32u },
+                                        { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2Pk);
+                        p.qHp = n;
+                        p.qHint = (uint8_t)qHintMode();
+                      } else {
+                        p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                        reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 128u,
+                                        { 128, (uint64_t)n, r }, { 128, (uint64_t)n * 128u },
+                                        { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
+                      }
                       p.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, v8tBuf + (at >> 2) * (size_t)v8tT * 65536u,
                                      { 128, (uint64_t)v8tT * 512, (uint64_t)rg4Slice }, { 128, (uint64_t)v8tT * 65536 },
                                      { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, kvL2);
@@ -1704,10 +1726,20 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     }
                   } else if (kv16Buf && kv16L == n && rows == (size_t)n && (at & 3) == 0 && kv816PackWillConsume(n, heads, D)) {
                     const size_t rg4Slice = (r + 3) >> 2;
-                    p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,
-                                    reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 128u,
-                                    { 128, (uint64_t)n, r }, { 128, (uint64_t)n * 128u },
-                                    { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
+                    if (qPacked) {
+                      const auto qL2Pk = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : 0);
+                      p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                      reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 32u,
+                                      { 32, (uint64_t)n, (uint64_t)3 * n + r }, { 32, (uint64_t)n * 32u },
+                                      { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2Pk);
+                      p.qHp = n;
+                      p.qHint = (uint8_t)qHintMode();
+                    } else {
+                      p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                      reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 128u,
+                                      { 128, (uint64_t)n, r }, { 128, (uint64_t)n * 128u },
+                                      { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
+                    }
                     p.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, kv16Buf + (at >> 2) * (size_t)kv16T * 98304u,
                                    { 128, (uint64_t)kv16T * 768, (uint64_t)rg4Slice }, { 128, (uint64_t)kv16T * 98304 },
                                    { 128, 192, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, kvL2);
@@ -1717,6 +1749,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   }
                   if (vShift != 0.f && p.vShift == 0.f) {
                     fprintf(stderr, "flash90: unconsumed 8b V_SHIFT=%g (n=%d)\n", vShift, n); lfExit(1);
+                  }
+                  if (qPacked && p.qHp == 0) {
+                    fprintf(stderr, "flash90: unconsumed 8b Q_PACKED (n=%d)\n", n); lfExit(1);
                   }
                   const int qtp4 = (qt1 + 3) / 4;
                   p.items = qtp4 * rg4 * heads;
@@ -1728,7 +1763,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     p.out = reinterpret_cast<uint8_t*>(out) + at * ors;
                     GATE_OUT.gatherE8 = true;
                   }
-                  launchStreamRows8_4x4TU(p, sms, last, useRh8, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3);
+                  const bool useRh8Run = (p.qHp > 0 && qOrderMode() != 0 && s8RhEnv < 0) ? false : useRh8;
+                  launchStreamRows8_4x4TU(p, sms, last, useRh8Run, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3);
                 } else {
                   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                   const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;

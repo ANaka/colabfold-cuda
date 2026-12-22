@@ -83,7 +83,7 @@ struct ParamsGG {
   float pOutFrac = 0.f;
   int pf = 0;
   uint32_t* dynCtr = nullptr;
-  bool tt = false, v8t = false, v8tOnly = false;
+  bool tt = false, v8t = false, v8tOnly = false, qPk = false;
   uint32_t v8sc = 0x3c003c00u;
   CUtensorMap mv8t;
   uint8_t* kvPack = nullptr;
@@ -1083,6 +1083,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
         }
         const uint32_t sw = (uint32_t)(rl & 7);
+        const bool pkQ = (blk == 0) && p.qPk;
+        const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
         if constexpr (QKV_E8) {
           const float4* sbB = sQkvSB + blk * 64;
 #pragma unroll
@@ -1091,9 +1093,10 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             uint16_t e0, e1;
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(e0) : "f"(fmaf(acc[4 * nb],     sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 1], sb.y, sb.w)));
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(e1) : "f"(fmaf(acc[4 * nb + 2], sb.x, sb.z)), "f"(fmaf(acc[4 * nb + 3], sb.y, sb.w)));
-            const uint32_t off = (((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
-            *reinterpret_cast<uint16_t*>(Ys + rl * 128 + off)       = e0;
-            *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 128 + off) = e1;
+            const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
+                                     : ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
           }
         } else if constexpr (HACC) {
           const float sc8 = blk ? 4.f : p.q8s;
@@ -1101,24 +1104,26 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
-            const uint32_t off = (((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
+            const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
+                                     : ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
             uint32_t s0, s1; uint16_t e0, e1;
             asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s0) : "r"(acc[2 * nb]), "r"(sc2));
             asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s1) : "r"(acc[2 * nb + 1]), "r"(sc2));
             asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(s0));
             asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(s1));
-            *reinterpret_cast<uint16_t*>(Ys + rl * 128 + off)       = e0;
-            *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 128 + off) = e1;
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
           }
         } else {
           const float sc8 = blk ? 4.f : p.q8s;
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
-            const uint32_t off = (((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
+            const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
+                                     : ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
             const __nv_fp8x2_e4m3 e0(make_float2(sc8 * acc[4 * nb],     sc8 * acc[4 * nb + 1])),
                                   e1(make_float2(sc8 * acc[4 * nb + 2], sc8 * acc[4 * nb + 3]));
-            *reinterpret_cast<uint16_t*>(Ys + rl * 128 + off)       = *reinterpret_cast<const uint16_t*>(&e0);
-            *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 128 + off) = *reinterpret_cast<const uint16_t*>(&e1);
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = *reinterpret_cast<const uint16_t*>(&e0);
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = *reinterpret_cast<const uint16_t*>(&e1);
           }
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -1135,10 +1140,12 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                 }
               }
             } else {
-              tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+              if (pkQ) tma4StoreHint(&p.mo8, su(Ys), 0, b0, ar, 0, qkvPol);
+              else     tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
             }
           } else {
-            tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+            if (pkQ) tma4StoreHint(&p.mo8, su(Ys), 0, b0, ar, 0, qkvPol);
+            else     tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           if constexpr (DYN) {
@@ -1502,7 +1509,7 @@ void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bo
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   const fl90::GateOut& go = fl90::GATE_OUT;
-  fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f;
+  fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false;
   if (!on || tr || ob || go.qb || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
   static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
   static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
@@ -1748,8 +1755,14 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { (uint64_t)gin90::NQ, (uint64_t)n, (uint64_t)n },
                         { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
       if (pack) {
-        p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 128, (uint64_t)n, (uint64_t)n },
-                           { 128, (uint64_t)n * 128 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        if (fl90::qPackedOn(n)) {
+          p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)n, (uint64_t)n, 4 },
+                             { 32, (uint64_t)n * 32, (uint64_t)n * n * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
+          p.qPk = true; fl90::Q_PACKED = true;
+        } else {
+          p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 128, (uint64_t)n, (uint64_t)n },
+                             { 128, (uint64_t)n * 128 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        }
         p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf + 8192, { 512, 4, (uint64_t)rg4 * T * 4 },
                             { 2048, 16384 }, { 128, 4, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
         p.kvPack = buf; p.kvT = T;
@@ -1778,8 +1791,14 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
                       { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
                       { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 128, (uint64_t)n, (uint64_t)n },
-                       { 128, (uint64_t)n * 128 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    if (fl90::qPackedOn(n)) {
+      p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)n, (uint64_t)n, 4 },
+                         { 32, (uint64_t)n * 32, (uint64_t)n * n * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
+      p.qPk = true; fl90::Q_PACKED = true;
+    } else {
+      p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 128, (uint64_t)n, (uint64_t)n },
+                         { 128, (uint64_t)n * 128 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    }
     p.kvPack = buf; p.kvT = T;
     static const bool biasTOn8 = !(getenv("AF3_BIAS_T") && !atoi(getenv("AF3_BIAS_T")));
     if (biasTOn8 && !lfmath::allowApprox() && !p.swap) { fl90::BIAS_T = true; }

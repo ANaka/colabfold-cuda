@@ -80,6 +80,9 @@ struct Params {
   bool pv8t = false;         // (--approx PV8T: p.mg holds pre-transposed e4m3 V^T [rows][T*128][64] SW64)
   bool pv8tPack = false;     // (--approx AF3_PV8>=6: p.mg holds packed 16 KiB [K8 SW32 | V8T SW64] per (rg4, t, h))
   bool biasT = false;        // (goutgGin90K wrote bias[h][k][q] contiguously with p.swap=false; consumer swaps TMA coords + ldmatrix.trans)
+  uint8_t bHint = 0;         // (16b streamRows16_4x4K: bit0 = bias L2 evict_last, bit1 = Q L2 evict_first)
+  uint8_t qHint = 0;         // (8b streamRows8_4x4K: 1 = Q L2 evict_first, 2 = + bias L2 evict_last)
+  int qHp = 0;               // (head-major packed E4M3 Q: row stride per head; 0 = interleaved [row][pos][128])
   float vShift = 0.f;        // (--approx 16b V shift folded into Wv; subtracted in writeOut4x4 after 1/l normalization)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
 };
@@ -101,6 +104,15 @@ FL90_DEVI void barWait(uint64_t* b, uint32_t phase) {
 FL90_DEVI void tma3(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
                :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+}
+FL90_DEVI void tma3H(bool hint, uint64_t pol, uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+  if (hint) {
+    asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+                 :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
+  } else {
+    asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+                 :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+  }
 }
 FL90_DEVI void tma3Mcast(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint16_t mask) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
