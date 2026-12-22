@@ -212,7 +212,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
           return idx0 + r;
         }
       };
-      auto liveOf = [&](int r) { return S5 ? (posOf(r) < p.q1) : (idx0 + r < p.A); };
+      auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
       auto selC = [&](const auto& arr, auto rTag) {
         constexpr int r = decltype(rTag)::value;
         if constexpr (!S5) return arr[r];
@@ -612,7 +612,7 @@ __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__
           return idx0 + r;
         }
       };
-      auto liveOf = [&](int r) { return S5 ? (posOf(r) < p.q1) : (idx0 + r < p.A); };
+      auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
       auto selC = [&](const auto& arr, auto rTag) {
         constexpr int r = decltype(rTag)::value;
         if constexpr (!S5) return arr[r];
@@ -1043,7 +1043,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
       return idx0 + r;
     }
   };
-  auto liveOf = [&](int r) { return S5 ? (posOf(r) < p.q1) : (idx0 + r < p.A); };
+  auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
   auto selF = [&](const auto& arr, auto rTag) {
     constexpr int r = decltype(rTag)::value;
     if constexpr (!S5) return arr[r];
@@ -1685,7 +1685,7 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
       return idx0 + r;
     }
   };
-  auto liveOf = [&](int r) { return S5 ? (posOf(r) < p.q1) : (idx0 + r < p.A); };
+  auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
   auto selF = [&](const auto& arr, auto rTag) {
     constexpr int r = decltype(rTag)::value;
     if constexpr (!S5) return arr[r];
@@ -2442,7 +2442,7 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
       return idx0 + r;
     }
   };
-  auto liveOf = [&](int r) { return S5 ? (posOf(r) < p.q1) : (idx0 + r < p.A); };
+  auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
   auto selF = [&](const auto& arr, auto rTag) {
     constexpr int r = decltype(rTag)::value;
     if constexpr (!S5) return arr[r];
@@ -2891,7 +2891,7 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
       const int s0   = idx0 - pos0 * 5;
       auto dpOf  = [&](int r) { const int off = s0 + r; return (off >= 10) ? 2 : (off >= 5) ? 1 : 0; };
       auto rowOf = [&](int r) { const int off = s0 + r, dp = (off >= 10) ? 2 : (off >= 5) ? 1 : 0, samp = off - dp * 5; return samp * p.q1 + pos0 + dp; };
-      auto liveOf = [&](int r) { return pos0 + dpOf(r) < p.q1; };
+      auto liveOf = [&](int) { return idx0 < p.A; };
       auto selC = [&](const auto& arr, auto rTag) {
         constexpr int r = decltype(rTag)::value;
         if constexpr (r % 5 == 0) return arr[r / 5];
@@ -3183,7 +3183,7 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
       const int s0   = idx0 - pos0 * 5;
       auto dpOf  = [&](int r) { const int off = s0 + r; return (off >= 10) ? 2 : (off >= 5) ? 1 : 0; };
       auto rowOf = [&](int r) { const int off = s0 + r, dp = (off >= 10) ? 2 : (off >= 5) ? 1 : 0, samp = off - dp * 5; return samp * p.q1 + pos0 + dp; };
-      auto liveOf = [&](int r) { return pos0 + dpOf(r) < p.q1; };
+      auto liveOf = [&](int) { return idx0 < p.A; };
       auto selC = [&](const auto& arr, auto rTag) {
         constexpr int r = decltype(rTag)::value;
         if constexpr (r % 5 == 0) return arr[r / 5];
@@ -3515,7 +3515,7 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
       return idx0 + r;
     }
   };
-  auto liveOf = [&](int r) { return S5 ? (posOf(r) < p.q1) : (idx0 + r < p.A); };
+  auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
   auto selF = [&](const auto& arr, auto rTag) {
     constexpr int r = decltype(rTag)::value;
     if constexpr (!S5) return arr[r];
@@ -4115,7 +4115,7 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2XK(const __grid_constant__
       return idx0 + r;
     }
   };
-  auto liveOf = [&](int r) { return S5 ? (posOf(r) < p.q1) : (idx0 + r < p.A); };
+  auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
   auto selF = [&](const auto& arr, auto rTag) {
     constexpr int r = decltype(rTag)::value;
     if constexpr (!S5) return arr[r];
@@ -4514,7 +4514,7 @@ inline int fuseQkvRoute(int A, int q1, const half* qg, const half* kv) {
   static const int sms = [] { int dv, n; CK(cudaGetDevice(&dv)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dv)); return n; }();
   static const bool e8QEnv = fp8TriHopper() && !(getenv("AF3_ATOM_QKV_E8") && !atoi(getenv("AF3_ATOM_QKV_E8")));
   if (tOn && (tOn == 2 || atomsAsN((size_t)A))) return 0;
-  if (!atom64Opt || !s5Env64 || q1 <= 0 || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
+  if (!atom64Opt || !s5Env64 || q1 <= 0 || (q1 % 8) != 0 || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
   if (twoQ && (twoQ == 2 || (unsigned)((A + 63) / 64) > (unsigned)sms)) return (e8QEnv && lfmath::allowApprox2()) ? 3 : 2;
   return 1;
 }
@@ -4549,7 +4549,7 @@ inline int startRoute(int A, int q1, const half* qg, const half* kv) {
   static const bool pdl64 = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
   static const int sms = [] { int dv, n; CK(cudaGetDevice(&dv)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dv)); return n; }();
   if (tOn && (tOn == 2 || atomsAsN((size_t)A))) return 0;
-  if (!atom64Opt || !pdl64 || q1 <= 0 || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
+  if (!atom64Opt || !pdl64 || q1 <= 0 || (q1 % 8) != 0 || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
   if (twoQ && (twoQ == 2 || (unsigned)((A + 63) / 64) > (unsigned)sms)) return 2;
   return 1;
 }
@@ -4674,7 +4674,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   static const bool s5Env64 = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
   const unsigned grid64 = (unsigned)((A + 63) / 64);
   if (atom64Opt && (((uintptr_t)qg & 15) == 0) && (((uintptr_t)kv & 15) == 0)) {
-    const bool useS5 = s5Env64 && !preNormed && q1 > 0 && A == 5 * q1;
+    const bool useS5 = s5Env64 && !preNormed && q1 > 0 && A == 5 * q1 && (q1 % 8) == 0;
     const bool useCond16 = useS5 && !prevY && qScSh16 != nullptr && kScSh16 != nullptr;
     const bool useAct16  = useS5 && !prevY && act16 != nullptr;
     const bool useG306b  = useS5 && (atomG306bOn() || useCond16 || useAct16);
@@ -4867,7 +4867,7 @@ inline bool canAtom64S5Chain(size_t A, size_t q1, const void* qg = nullptr, cons
   static const bool foldOn = !(getenv("AF3_ATOM_FOLD") && !atoi(getenv("AF3_ATOM_FOLD")));
   if (!useQkvLn(128, 128, A) || !useLn(128, 256, A)) return false;
   if (!atom64Opt || !s5Env64 || !foldOn) return false;
-  if (q1 == 0 || A != 5 * q1) return false;
+  if (q1 == 0 || (q1 % 8) != 0 || A != 5 * q1) return false;   // (the S5 kernels test one row of 8 for all: idx0 < A)
   const bool tAsN = atomsAsN(A);
   if ((qkvTOn && (qkvTOn == 2 || tAsN)) || (ffnTOn && (ffnTOn == 2 || tAsN))) return false;
   if (qg && (((uintptr_t)qg & 15) != 0)) return false;
@@ -5002,7 +5002,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
     static const bool pdl64 = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
     static const bool s5Env64 = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
     if (atom64Opt) {
-      const bool useS5 = s5Env64 && q1 > 0 && A == 5 * q1;
+      const bool useS5 = s5Env64 && q1 > 0 && A == 5 * q1 && (q1 % 8) == 0;
       const bool useCond16 = useS5 && hasTr2 && !out && scSh16 != nullptr && gate16 != nullptr && tg16 != nullptr;
       const bool useAct16In  = useS5 && hasTr2 && !out && actIn16 != nullptr;
       const bool useAct16Out = useS5 && hasTr2 && !out && actOut16 != nullptr;

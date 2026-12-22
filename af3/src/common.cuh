@@ -230,6 +230,10 @@ inline bool qPackedOn(int n) {
   static const int lo = getenv("AF3_Q_PACKED") ? atoi(getenv("AF3_Q_PACKED")) : 1345;
   return lo > 0 && n >= lo && n >= 961 && n <= 1408 && (n & 7) == 0 && ((n + 63) / 64) % 4 != 1 && ((n % 64) == 0 || (n % 64) > 32);
 }
+// (fable #664c: L2 eviction hints on the packed Q reader - AF3_Q_HINT 0 off, 1 (default) Q requests evict_first,
+// 2 = 1 + bias requests evict_last; #670: AF3_Q_ORDER 0 off, 1 (default) head-major item order; see streamRows8_4x4K in flash90.cuh)
+inline int qHintMode() { static const int v = getenv("AF3_Q_HINT") ? atoi(getenv("AF3_Q_HINT")) : 1; return v < 0 ? 0 : (v > 2 ? 2 : v); }
+inline int qOrderMode() { static const int v = getenv("AF3_Q_ORDER") ? atoi(getenv("AF3_Q_ORDER")) : 1; return v != 0 ? 1 : 0; }
 inline int compactQEnv() { static const int v = getenv("AF3_COMPACT_Q") ? atoi(getenv("AF3_COMPACT_Q")) : 3; return v; }
 inline int blk32kEnv() { static const int v = getenv("AF3_BLK32K") ? atoi(getenv("AF3_BLK32K")) : 1; return v; }
 inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") && !atoi(getenv("AF3_BLK32K_ONLY"))); return v; }
