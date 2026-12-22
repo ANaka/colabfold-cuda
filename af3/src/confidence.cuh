@@ -710,7 +710,16 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   }
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
   // apart rather than together
-  if (shortPair(pairs, C)) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." });
+  // (and where the pair is not short of room but the heads' whole forms do not fit beside the stack's scratch: Mol-1's
+  // 448-wide blocks hold 19 GB of it at 1,033 tokens, and the heads' LayerNorm was 1.9 GB short on a 40 GB A100. The
+  // heads' own go back at the end then, or the next sample's blocks meet them)
+  const bool headsTight = !shortPair(pairs, C) && [&] {
+    auto ln = SCRATCH.find("conf.ln");
+    if (ln != SCRATCH.end() && ln->second.first) return false;     // (held from the sample before: they fitted)
+    size_t f, tt; deviceMemInfo(&f, &tt);
+    return f < pairs * ((size_t)C + 2 * 64 + 4) * sizeof(float) + spareKept(tt, 20);    // (LN, two sets of logits, the maps)
+  }();
+  if (shortPair(pairs, C) || headsTight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "p16." });
   memReport("confidence: blocks done");
   // the error bins: 64 of them up to 31 A, the last one step past the second-to-last
   const int NB = 64; double step = 31.0 / (NB - 2);
@@ -851,6 +860,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   finishConfidencePlddt(out, n, dense);
   confidenceTm(out, tmHost, std::move(chainHost), seqMask, n);
   if (tmOthers) { ConfidenceOut own; confidenceTm(own, download(tmOthers, pairs), {}, seqMask, n); out.iptm = own.iptm; }
+  if (headsTight) releaseScratch({ "conf.ln", "conf.ln2", "conf.own", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
   return out;
 }
 
