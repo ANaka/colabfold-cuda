@@ -73,6 +73,11 @@
   "ptm": "0.8093",
   "rmsd": 0.578
  },
+ "chai1-5caj-msa": {
+  "plddt": 93.77,
+  "ptm": "0.9627",
+  "rmsd": 1.594
+ },
  "helico-5caj-contacts": {
   "plddt": 90.73,
   "ptm": "0.9318",
@@ -112,6 +117,11 @@
   "plddt": 86.87,
   "ptm": "0.8316",
   "rmsd": 1.869
+ },
+ "protenix2-5caj-msa": {
+  "plddt": 94.89,
+  "ptm": "0.9618",
+  "rmsd": 2.117
  },
  "protenix2-6mrr": {
   "plddt": 87.6,

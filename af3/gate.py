@@ -109,6 +109,10 @@ def cases():
     # a deep alignment whose rows are drawn afresh every pass, the staging one host buffer: a pass that did not wait for the
     # last one's copy read a later pass's rows, and nothing here saw it (every other drawn case is AF3's own weights)
     out.append(("openbind0-5caj-msa", "openbind0", [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
+    # 256 tokens and up: a Hopper card runs the 256-channel models' triangle on ESMFold2's kernels there, which no shorter
+    # case reaches - a parameter left unset in one gave NaNs and a new structure every run, and this gate passed
+    for m in ("protenix2", "chai1"):
+        out.append((f"{m}-5caj-msa", m, [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
     # Boltz-2's binding affinity (--affinity): the binder's SMILES standardised, the first fold's best sample cropped
     # to 256 tokens around it (223 of 292 here), the crop folded again with its own alignment rows, then the head
     # (--affinity is the featuriser's flag as well as the fold's: it standardises the binder and records the input's flags)
