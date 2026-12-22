@@ -2048,6 +2048,10 @@ __global__ void addMsaColsK(float* msa, const float* x, int S, int n, int i0, in
   msa[((size_t)s * n + i0 + ii) * Cm + c] += x[t];
 }
 #include "msaatt8.cuh"
+#ifndef LF_PWAL
+#define LF_PWAL 1
+#endif
+#include "msapwal.cuh"
 template <class T>
 void msaAttentionSharded(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
@@ -2264,13 +2268,16 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   }
   int Sc = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * std::max(Wd, Cm)))) : S;
   T* lnBlock = lnBlocked ? scratch<T>("msaatt.ln", (size_t)Sc * n * Cm) : nullptr;
+  // (the whole step in one kernel - the sum taken on the normed rows, no projected values, gate or gated sums ever written -
+  // where the card and the head shape have it: msapwal.cuh, fable-a100 62f3d2f1 / d15b1293)
+  const bool fusedAll = LF_PWAL && std::is_same_v<T, half> && !hasW(pre + ".outputProjectionBias") && pwal::has(Cm, heads, d, n);
   // (fused: the gate alone at msaatt.vg's base, no gated; the GEMMs: v then gate in msaatt.vg, and gated)
-  T* vg = scratch<T>("msaatt.vg", (size_t)(fused ? 1 : 2) * Sc * n * Wd);
+  T* vg = fusedAll ? nullptr : scratch<T>("msaatt.vg", (size_t)(fused ? 1 : 2) * Sc * n * Wd);
   T* v = fused ? nullptr : vg;
-  T* gate = fused ? vg : vg + (size_t)Sc * n * Wd;
-  T* vh = scratch<T>("msaatt.vh", (size_t)Sc * ldw * Wd);
-  T* oh = scratch<T>("msaatt.oh", (size_t)Sc * n * Wd);
-  T* gated = fused ? nullptr : scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
+  T* gate = fusedAll ? nullptr : fused ? vg : vg + (size_t)Sc * n * Wd;
+  T* vh = fusedAll ? nullptr : scratch<T>("msaatt.vh", (size_t)Sc * ldw * Wd);
+  T* oh = fusedAll ? nullptr : scratch<T>("msaatt.oh", (size_t)Sc * n * Wd);
+  T* gated = fused || fusedAll ? nullptr : scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   std::string wvg = concatColumns(pre + ".vg~stack", 1, {{pre + ".vProjection", Cm * Wd, false},
@@ -2280,6 +2287,16 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * n;
     const T* lnc = lnBlocked ? lnBlock : ln + (size_t)s0 * n * Cm;
     if (lnBlocked) layerNorm2<float, T>(t.msa + (size_t)s0 * n * Cm, lnBlock, cr, Cm, pre + ".actNormScale", pre + ".actNormOffset");
+    if (fusedAll) {
+      if constexpr (std::is_same_v<T, half>) {
+        const std::string wo = pre + ".outputProjection";
+        if (lenW(wo) != (size_t)Wd * Cm) { fprintf(stderr, "%s has %zu elements, not %d x %d\n", wo.c_str(), lenW(wo), Wd, Cm); lfExit(1); }
+        const half* wvg = static_cast<const half*>(Wvg);
+        pwal::run(lnc, wT, wvg, wvg + (size_t)Cm * Wd, Wh(wo), t.msa + (size_t)s0 * n * Cm, sc, n, ldw, d,
+                  chaiMask ? t.msaMask + (size_t)s0 * n : nullptr);     // (chai-1's values zeroed by the alignment's mask)
+      }
+      continue;
+    }
     if (fused) {
       if constexpr (std::is_same_v<T, half>) {
         const half* wv = static_cast<const half*>(Wvg);
