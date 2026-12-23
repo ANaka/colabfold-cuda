@@ -652,7 +652,8 @@ __global__ void outerMaskK(const float* __restrict__ seq, float* __restrict__ pm
 // come from the pool and go back when the passes are done. Held to the fold's end they were its largest tensor where a model reads its
 // whole alignment: Mol-1 at 2,199 tokens with 15,569 rows, 26.3 GB beside a confidence head that was then refused 2.2 on a 48 GB L40S
 inline void trunkMsa(Trunk& t) { if (!t.msa) t.msa = poolAlloc((size_t)t.Smax * t.n * t.Cm); }
-inline void releaseTrunkMsa(Trunk& t) { if (t.msa) { CK(cudaFreeAsync(t.msa, STREAM)); t.msa = nullptr; ++MEM_GEN; } }
+// (freeEither waits for the free: one still queued is "used" when the next decision asks what is free, and that answer is kept)
+inline void releaseTrunkMsa(Trunk& t) { if (t.msa) { freeEither(t.msa); t.msa = nullptr; } }
 // wantPair16: the fold will hold its pair in bf16 where every stack takes it (af3.cu's want16) - allocated so here, never
 // as an f32 pair first: that pair was 24.5 GB at 6,916 tokens, a transient peak, and 51 GB at 10,000 does not allocate
 inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc = nullptr);
