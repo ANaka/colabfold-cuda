@@ -75,7 +75,8 @@ GW90_DEVI void mbar_wait(uint64_t* b, uint32_t ph) {
   uint32_t a = smem_u32(b);
   asm volatile("{\n.reg .pred p;\nL_WAIT:\nmbarrier.try_wait.parity.shared.b64 p, [%0], %1, 10000000;\n@!p bra L_WAIT;\n}\n" :: "r"(a), "r"(ph) : "memory");
 }
-GW90_DEVI void named_bar_sync(int id, int cnt) { asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(cnt) : "memory"); }
+// (barrier.cta, not bar.sync: bar.sync is the .aligned form, which PTX allows only when every thread of the block runs it)
+GW90_DEVI void named_bar_sync(int id, int cnt) { asm volatile("barrier.cta.sync %0, %1;\n" :: "r"(id), "r"(cnt) : "memory"); }
 GW90_DEVI void fence_proxy_async() { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
 GW90_DEVI void wgmma_fence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 GW90_DEVI void wgmma_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }

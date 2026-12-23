@@ -365,7 +365,7 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
       chainSS<true>(b, dxa, smem_desc(w2));
       wgmma_commit();
       if constexpr (TMA) {
-        if (!cw || j + 1 < TIK / BH) asm volatile("bar.arrive %0, 256;" :: "r"(4 - cw) : "memory");
+        if (!cw || j + 1 < TIK / BH) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(4 - cw) : "memory");
       }
       wgmma_wait1();                                      // a retired (and the previous slice's down projection before it)
       fence_regs(a);
@@ -628,7 +628,7 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
       wgmma_fence();
       chainSS128_8(ab, dxa, smem_desc(w1));
       wgmma_commit();
-      if (!cw || j + 1 < TIK / BH) asm volatile("bar.arrive %0, 256;" :: "r"(4 - cw) : "memory");
+      if (!cw || j + 1 < TIK / BH) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(4 - cw) : "memory");
       wgmma_wait0();
       fence_regs(ab);
       __syncwarp();
@@ -2013,7 +2013,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90K(const __grid_const
       if (cw || !first) named_bar_sync(3 + cw, 256);
       mbar_wait(twFull + s1, ((s1 ? t : 0) + w1 / 3) & 1);
       wgmma_fence(); chainSS128_8(ab, dxa, dw1); wgmma_commit();
-      if (!cw || j + 1 < TIK / BH) asm volatile("bar.arrive %0, 256;" :: "r"(4 - cw) : "memory");
+      if (!cw || j + 1 < TIK / BH) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(4 - cw) : "memory");
       wgmma_wait0(); fence_regs(ab);
       __syncwarp();
       if (lane == 0) {
@@ -2716,7 +2716,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         wgmma_fence();
         chainSS128_8(ab, dxa, smem_desc(w1));
         wgmma_commit();
-        if (!cw || j + 1 < TI / BH) asm volatile("bar.arrive %0, 256;" :: "r"(5 - cw) : "memory");
+        if (!cw || j + 1 < TI / BH) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(5 - cw) : "memory");
         wgmma_wait0();
         fence_regs(ab);
         __syncwarp();
@@ -3811,7 +3811,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
         wgmma_fence();
         chainSS0(b, dxa, smem_desc(sW_u + 32768));
         wgmma_commit();
-        if (!cw || j + 1 < NHC) asm volatile("bar.arrive %0, 256;" :: "r"(5 - cw) : "memory");
+        if (!cw || j + 1 < NHC) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(5 - cw) : "memory");
         wgmma_wait1();
         fence_regs(a);
         __syncwarp();

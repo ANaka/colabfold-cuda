@@ -46,7 +46,7 @@ TMPL64_DEVI void barWait(uint64_t* b, uint32_t ph) {
   asm volatile("{\n.reg .pred p;\nL_WAIT_%=:\nmbarrier.try_wait.parity.shared.b64 p, [%0], %1;\n@!p bra L_WAIT_%=;\n}\n"
                :: "r"(su(b)), "r"(ph) : "memory");
 }
-TMPL64_DEVI void barSync(int id) { asm volatile("bar.sync %0, 128;\n" :: "r"(id) : "memory"); }
+TMPL64_DEVI void barSync(int id) { asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(id) : "memory"); }
 TMPL64_DEVI void wgFence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 TMPL64_DEVI void wgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 TMPL64_DEVI void wgWait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }

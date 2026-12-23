@@ -1421,7 +1421,7 @@ fp8WsCtK(const __grid_constant__ CtP p) {
     }
   }
   wgmma_wait<0>();
-  asm volatile("bar.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
+  asm volatile("barrier.cta.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
 
   constexpr int NBLK = (BM + 63) / 64;
   uint8_t* sOutBase = sm + wg * (NBLK * 8192);
@@ -1453,7 +1453,7 @@ fp8WsCtK(const __grid_constant__ CtP p) {
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  asm volatile("bar.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
+  asm volatile("barrier.cta.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
   if (wiw == 0 && lane == 0) {
 #pragma unroll
     for (int rb = 0; rb < NBLK; ++rb) {
@@ -1659,7 +1659,7 @@ f16WsCtK(const __grid_constant__ CtP p) {
       }
     }
     wgmma_wait<0>();
-    asm volatile("bar.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
+    asm volatile("barrier.cta.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
     const __half2 al2 = __float2half2_rn(al);
 #pragma unroll
     for (int rb = 0; rb < NBLK; ++rb) {
@@ -1699,7 +1699,7 @@ f16WsCtK(const __grid_constant__ CtP p) {
       }
     }
     wgmma_wait<0>();
-    asm volatile("bar.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
+    asm volatile("barrier.cta.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
 #pragma unroll
     for (int rb = 0; rb < NBLK; ++rb) {
       const int rOff = rb * 64, rLim = (BM - rOff) < 64 ? (BM - rOff) : 64, n16 = rLim >> 4;
@@ -1740,7 +1740,7 @@ f16WsCtK(const __grid_constant__ CtP p) {
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  asm volatile("bar.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
+  asm volatile("barrier.cta.sync 1, %0;\n" :: "n"(128 * NW) : "memory");
   if (wiw == 0 && lane == 0) {
 #pragma unroll
     for (int rb = 0; rb < NBLK; ++rb) {

@@ -46,7 +46,7 @@ MP90_DEVI void wgmma_fence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "m
 MP90_DEVI void wgmma_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 MP90_DEVI void wgmma_wait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
 MP90_DEVI void wgmma_wait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
-MP90_DEVI void named_bar_sync(int id, int n) { __syncwarp(); asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(n) : "memory"); }
+MP90_DEVI void named_bar_sync(int id, int n) { __syncwarp(); asm volatile("barrier.cta.sync %0, %1;\n" :: "r"(id), "r"(n) : "memory"); }
 MP90_DEVI float tanhf_(float x) { float y; asm("tanh.approx.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
 MP90_DEVI float sigm255(float g) { return fmaf(127.5f, tanhf_(0.5f * g), 127.5f); }
 MP90_DEVI float sigm1(float g) { return fmaf(0.5f, tanhf_(0.5f * g), 0.5f); }

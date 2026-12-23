@@ -2683,7 +2683,7 @@ __global__ void __launch_bounds__(512, 1) pairBiasAll6K(const half* __restrict__
       cpAsync16(As + r * LDA + c, pn + ((size_t)ii * n + (j < n ? j : 0)) * CZ + c, j < n);
     }
     cpCommit(); cpWait<0>();
-    asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
     uint32_t xa[KS][4];
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks)
@@ -2709,7 +2709,7 @@ __global__ void __launch_bounds__(512, 1) pairBiasAll6K(const half* __restrict__
         Os[o * LDO + r0] = __float2half(l0 ? acc[nt][0] * LOG2E : 0.f); Os[(o + 1) * LDO + r0] = __float2half(l0 ? acc[nt][1] * LOG2E : 0.f);
         Os[o * LDO + r1] = __float2half(l1 ? acc[nt][2] * LOG2E : 0.f); Os[(o + 1) * LDO + r1] = __float2half(l1 ? acc[nt][3] * LOG2E : 0.f);
       }
-      asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
       for (int t = ltid; t < O * 8; t += 128) {
         int o = t / 8, c = (t % 8) * 8, j = j0 + c;
         int b = sb * 4 + (o / heads), h = o % heads;
@@ -2718,7 +2718,7 @@ __global__ void __launch_bounds__(512, 1) pairBiasAll6K(const half* __restrict__
         *reinterpret_cast<uint4*>(dst + ((size_t)h * rowsB + ii) * stride + j) =
           *reinterpret_cast<const uint4*>(Os + o * LDO + c);
       }
-      asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
     }
   }
 }

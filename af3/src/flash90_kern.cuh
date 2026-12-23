@@ -1053,7 +1053,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         }
       }
     }
-    asm volatile("bar.sync 1, 512;" ::: "memory");
+    asm volatile("barrier.cta.sync 1, 512;" ::: "memory");
   };
   constexpr bool earlyMask = MIXED && RB && !mg && BT <= 18 && SHORT_K && (K8 || BT == 18);
   if constexpr (earlyMask) {

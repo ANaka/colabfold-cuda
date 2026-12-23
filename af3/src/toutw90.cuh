@@ -1250,7 +1250,7 @@ toutW90F16V2K(const __grid_constant__ Params p) {
       const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
       stsm_x4(slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), r0, r1, r2, r3);
     }
-    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
     if (wiw == 0 && lane == 0 && sl + 2 < NSL) {
       mbar_expect(myBP + cur, 8192);
       tma_load_3d(mySProd + cur * 8192, &p.mprod, myBP + cur, myJ0, myI, (sl + 2) * 64);
@@ -1411,7 +1411,7 @@ toutW90Fp8V2K(const __grid_constant__ Params p) {
       const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
       stsm_x4(slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), r0, r1, r2, r3);
     }
-    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
     if (wiw == 0 && lane == 0 && sl + 2 < NSL) {
       mbar_expect(myBP + cur, 8192);
       tma_load_3d(mySProd + cur * 8192, &p.mprod, myBP + cur, myJ0, myI, (sl + 2) * 64);
@@ -1455,7 +1455,7 @@ toutW90Fp8V2K(const __grid_constant__ Params p) {
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) { e0[ks] = 0u; e1[ks] = 0u; }
       }
-      if (sl8 == 0 && half2 == 0) { asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory"); }
+      if (sl8 == 0 && half2 == 0) { asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory"); }
       uint8_t* dst = sA_wg + sl8 * 8192;
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
@@ -1466,7 +1466,7 @@ toutW90Fp8V2K(const __grid_constant__ Params p) {
         *reinterpret_cast<uint16_t*>(dst + oA0 + 1024) = (uint16_t)(e1[ks] & 0xffffu);
         *reinterpret_cast<uint16_t*>(dst + oA1 + 1024) = (uint16_t)(e1[ks] >> 16);
       }
-      asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
