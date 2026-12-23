@@ -2527,7 +2527,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // at 8,300 tokens, the template stack's attention 1,072 launches a pass, and capping at 256 split n = 261 (5CAJ, Wd 256)
   // into 256 + 5 rows and OpenDDE's n = 522 structural subtokens into 256 + 256 + 10 rows (protenix2 trunk 747.8 -> 704.3 ms,
   // opendde trunk 1288.2 -> 1228.1 ms, intellifold2 trunk 1937.3 -> 1891.9 ms)
-  const size_t perRow = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8));
+  const bool wide8 = std::is_same_v<T, half> && !gFused && D == 32 && PAIR16 && !outBias && MASK_ALL_ONES && !GRID_JOIN.want &&
+                     !FLASH_QHI && wideE8Attn(n, C);
+  // (wide8: k and v in e4m3 and v again transposed, and the output projection's own rows)
+  const size_t perRow = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
   // (the joined pair of attentions writes both halves of one gathered tensor, so it wants every row in one chunk: under the
   // cap below that ended at 724 tokens, 2^19 pairs)
   size_t maxR = GRID_JOIN.want ? (size_t)n : shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
@@ -2627,7 +2630,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;
       const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
-      if (PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
+      if (!wide8 && PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
         static const bool gridOut8 = fp8TriHopper();
         if (gridOut8 && g256K8 && !m && (D == 32 || D == 64) && (C % 16) == 0 && (Wd % 16) == 0 && prs <= (size_t)INT_MAX) {
           // Chai-1 reaches the E4M3 ceiling at 8 above ~500 tokens (H100A 8a82e3a); use 4 for Chai-1, 8 elsewhere.
@@ -2696,8 +2699,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
     }
     T* gathered = scratch<T>("grid.gathered", prs * Wd);
-    flashGrid<T>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D,
-                 r0, rows, tr, scale);       // (no mask when every token is real: the unmasked kernel)
+    bool wideDone = false;
+    if constexpr (std::is_same_v<T, half>) if (wide8) {
+      uint8_t* kv8 = scratch<uint8_t>("grid.kv8", prs * 2 * Wd);
+      packKv8K<<<blocks(prs * Wd / 8), 256, 0, STREAM>>>(qkvgOut, kv8, kv8 + prs * Wd, prs, Wd);
+      flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
+      wideDone = true;
+    }
+    if (!wideDone)
+      flashGrid<T>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D,
+                   r0, rows, tr, scale);       // (no mask when every token is real: the unmasked kernel)
     endG256K8();
     if (!tr && !outBias) {
       linearIntoPairRows<T>(gathered, into(pair), r0 * n, prs, Wd, C, pre + ".outputProjection");

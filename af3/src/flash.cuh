@@ -1688,6 +1688,18 @@ __global__ void __launch_bounds__(256) fp8VtK(const uint8_t* __restrict__ V8, ui
     *reinterpret_cast<uint4*>(Vt8 + (r * W + hd) * (size_t)NK + k0 + p0) = make_uint4(w[0], w[1], w[2], w[3]);
   }
 }
+// K8 and V8 (e4m3, [pair][W]) out of a projection's f16 q, k, v, gate ([pair][4W]): the wide pair's, whose projection is cuBLAS's
+__global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8, uint8_t* __restrict__ V8, size_t pairs, int W) {
+#if LF_FP8_DEVICE
+  const size_t u = (size_t)blockIdx.x * blockDim.x + threadIdx.x; const int W8 = W / 8;      // (eight channels a thread, K and V)
+  if (u >= pairs * W8) return;
+  const size_t p = u / W8; const int c = (int)(u % W8) * 8;
+  const half* s = qkvg + p * (4 * (size_t)W) + W + c;
+  const uint4 k = *reinterpret_cast<const uint4*>(s), v = *reinterpret_cast<const uint4*>(s + W);
+  *reinterpret_cast<uint2*>(K8 + p * W + c) = make_uint2(e4m3x2(k.x) | e4m3x2(k.y) << 16, e4m3x2(k.z) | e4m3x2(k.w) << 16);
+  *reinterpret_cast<uint2*>(V8 + p * W + c) = make_uint2(e4m3x2(v.x) | e4m3x2(v.y) << 16, e4m3x2(v.z) | e4m3x2(v.w) << 16);
+#endif
+}
 template <int WARPS, int BK, int MT, int RR, bool SPEC = false>
 __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
     const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
@@ -1897,6 +1909,17 @@ inline bool fp8Attn() {
   }();
   return on;
 }
+// the wide pair's attention on 8-bit keys and values too (OpenDDE's 384 channels, Protenix-2's 256), where the B200's tensor cores
+// take it (flash_tc5.cuh), under --approx, from WIDE_E8_MIN rows (OpenDDE's structural stage has more rows than tokens): B200, OpenDDE +2.3% of a fold at 400 tokens, -0.7% at 600, -3.3%
+// at 800, -7.1% at 1,200; Protenix-2 -1.5%, -3.3% and -8.2%. FoldBench, 138 interfaces a model: OpenDDE +0.7 points, Protenix-2 +1.4.
+// No other width: Mol-1 (320 and 448) lost 0.014 of its mean DockQ (p = 0.001).
+// Not flash8 itself: on an L40S OpenDDE's trunk was 550 ms of 4,784 slower at 400 tokens and 210 of 36,529 at 1,000.
+// (--define=LF_WIDE_E8=0: flashGrid2R in 16 bits, as the default mode; a Hopper card has its own - ginw90)
+#ifndef LF_WIDE_E8
+#define LF_WIDE_E8 1
+#endif
+constexpr int WIDE_E8_MIN = 600;
+inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && (C == 384 || C == 256) && lfmath::allowApprox() && fp8Attn() && tc5a::ready(); }
 // flash8's speculative softmax (flashGrid2R's SPEC) from 1,024 tokens: on a Colab L4 (--bench-grid, 256 rows) 20% slower
 // at 512 (3.47 against 2.88 ms), 2.6% faster at 1,024 (20.70 / 21.26) and 3.2% at 2,048 (126.2 / 130.5); 6MRR, 5CAJ
 // and 1TIM self-templated 0.014 A from the folds without it, every crystal RMSD within 0.006 A of its own.
