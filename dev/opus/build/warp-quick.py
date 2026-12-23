@@ -1967,7 +1967,9 @@ def zy16_expand(files, wide=False):
             continue
         h = launch(name)
         src += h
-        excise(h)
+        # Direct QKVG calls to these four launchers remain in the base object.
+        if name not in ("launchF16Tile192", "launchF16Tile256", "launchF16Tile192_3Wg", "launchF16Tile192x256_3Wg"):
+            excise(h)
     for k in ["runF16OutZy", "runF16DownZy"]:
         h = block(s, "inline void " + k + "(", "\n}")
         proto = h.split("{", 1)[0].strip()
