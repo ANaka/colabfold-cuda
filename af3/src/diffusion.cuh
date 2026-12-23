@@ -4690,10 +4690,9 @@ inline PreGWBound preGWeightBound(const half* W, const half* bias, int M, int K)
   cache[key] = b;
   return b;
 }
-inline bool preGF16Active() {
+inline bool preGF16Active() {      // (sums held in f16: --approx alone, as every other GEMM's)
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
-  static const bool on = true;
-  return on && hopperKernels() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  return haccAllowed() && hopperKernels() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #else
   return false;
 #endif

@@ -1561,9 +1561,8 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   static const bool upOn = true;
   const bool canFuseFfn = std::is_same_v<T, half> && (!up || upOn) && (!st.noResidual || !up) && !part && Wd == 128 && affn90::useLn(C, I, R);
   bool fusedQkv = false;
-  static const int atomE8Mode = 2;
   static const size_t atomE8MinA = (size_t)(175 * tri90::smCount());
-  const bool useAtomE8 = fp8TriHopper() && R >= atomE8MinA && ((atomE8Mode >= 2) || (atomE8Mode == 1 && lfmath::allowApprox()));
+  const bool useAtomE8 = fp8TriHopper() && lfmath::allowApprox() && R >= atomE8MinA;     // (its products sum in f16)
   if constexpr (std::is_same_v<T, half>) {
     if ((!st.noResidual || canFuseFfn) && !bc.chained && !part && affn90::useQkvLn(C, Wd, R)) {
       const bool qC16 = cond16 && !preNormed && bc.qScale16 != nullptr;
