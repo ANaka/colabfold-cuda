@@ -2397,6 +2397,15 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
                         { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
         p.outSc = 1.f / GATE_OUT.vScale; p.e8Sc = outSc;
         p.gate8 = reinterpret_cast<const uint8_t*>(qkvg + at * n * 4 * W);
+        if (GATE_OUT.kvPack) {
+          if (at || r != rows || r != (size_t)n || !p.approx) { fprintf(stderr, "flash90: packed keys and values for a part of the rows\n"); lfExit(1); }
+          const uint64_t KT = ((uint64_t)n + 63) / 64;
+          p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg, { (uint64_t)2 * W, (uint64_t)n, r }, { (uint64_t)2 * W, (uint64_t)n * 2 * W }, { 32, 64, 4 },
+                          CU_TENSOR_MAP_SWIZZLE_32B, l2pEnum(useRh ? 3 : 0));
+          p.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, GATE_OUT.kvPack, { 128, KT * heads * 128, (uint64_t)rg4 }, { 128, KT * heads * 16384 }, { 128, 128, 1 },
+                         CU_TENSOR_MAP_SWIZZLE_NONE, l2);
+          p.pv8t = p.pv8tPack = true;
+        }
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
         p.items = ((qt1 + 3) / 4) * rg4 * heads;
         launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0);

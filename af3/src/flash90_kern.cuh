@@ -61,6 +61,7 @@ struct GateOut {
   bool q16Pre = false;       // (producer wrote f16 queries already prescaled by qs with preserved half rounding)
   bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)
   float vScale = 1.f;        // (V written as vScale x V for PV_HACC headroom, undone in flash90 PV_HACC write-out; 1 whenever unscaled)
+  const uint8_t* kvPack = nullptr;   // (ginw90 wrote keys and values as the gated 4 x 4 kernel's blocks, queries and gates [pair][2 W])
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 inline LF_TLS GateOut GATE_OUT;
@@ -85,6 +86,7 @@ struct Params {
   int qHp = 0;               // (head-major packed Q: row stride per head; 0 = interleaved [row][pos][4*D])
   float vShift = 0.f;        // (--approx 16b V shift folded into Wv; subtracted in writeOut4x4 after 1/l normalization)
   const uint8_t* gate8 = nullptr;   // (gated 4 x 4: qkvg's rows as bytes, a row [n][8 W], the gates e4m3 x16 in its last quarter's head)
+  // (with pv8tPack: a pair's queries and gates alone, [2 W], the gates its second half)
   float e8Sc = 1.f;                 // (gated 4 x 4: the e4m3 output's scale)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
 };

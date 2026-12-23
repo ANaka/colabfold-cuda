@@ -807,7 +807,7 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       const bool on = live && i < p.n;
       const size_t W8 = (size_t)p.heads * 32;
       uint2 gw = make_uint2(0u, 0u);
-      if (on) gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * 8 * W8 + 6 * W8 + h * 32 + tig * 8);
+      if (on) gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * (VSUB ? 2 : 8) * W8 + (VSUB ? 1 : 6) * W8 + h * 32 + tig * 8);
       gw = lanes4x4(tig, gw.x, gw.y);
       const float num = inv * p.e8Sc;
       uint32_t e[4];
@@ -1584,7 +1584,7 @@ template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, int V8T = 0, bool O
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal, const __grid_constant__ SplitTail st) {
 #if LF_FL90
   static_assert(V8T == 0 || APPROX, "V8T requires APPROX");
-  static_assert(!GATED || (V8T == 0 && !GATHER_E8), "gated outputs come with f16 V");
+  static_assert(!GATED || (V8T != 1 && !GATHER_E8), "gated outputs come with f16 V or the packed e4m3 V");
   static_assert(!PAIR8 || (!SPLIT && ((V8T == 2 && QWG) || (V8T == 0 && !APPROX))), "PAIR8 requires V8T==2+QWG or 8d !APPROX");
   constexpr int D = 32, NST = 3, QSLOTS = (V8T > 0) ? 2 : 1;
   constexpr int K_BLK = 4 * BK * D;
@@ -1607,7 +1607,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + QSLOTS;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
-  const int n = p.n, heads = p.heads, Wd = heads * D, tiles = (n + BK - 1) / BK;
+  const int n = p.n, heads = p.heads, Wd = heads * D, tiles = (n + BK - 1) / BK, KVH = GATED ? heads : 4;
   const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const int qtp = (qt1 + 3) / 4;
   const int nQuad = qt1 - 3 * qtp;
@@ -1809,8 +1809,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             const uint32_t st = su(smem) + (uint32_t)s * STG;
             barExpect(full + s, kvBytes);
             if constexpr (V8T == 2) {
-              tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * 4 + h) * 128, row0 >> 2);
-              if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * 4 + h) * 128, (row0 >> 2) + 1); }
+              tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * KVH + h) * 128, row0 >> 2);
+              if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * KVH + h) * 128, (row0 >> 2) + 1); }
             } else if (V8T == 0 && p.pv8tPack) {
               tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * 4 + h) * 192, row0 >> 2);
               if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * 4 + h) * 192, (row0 >> 2) + 1); }
@@ -1877,8 +1877,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             }
           };
           if constexpr (V8T == 2) {
-            tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * 4 + h) * 128, row0 >> 2);
-            if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * 4 + h) * 128, (row0 >> 2) + 1); }
+            tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * KVH + h) * 128, row0 >> 2);
+            if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * KVH + h) * 128, (row0 >> 2) + 1); }
             issueB();
           } else {
             issueB();
@@ -2459,7 +2459,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) : (p.n >= fl8QwgMinN || (useV8tPack && p.n >= 385 && p.n <= 448));
   const int qt1 = (p.n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const bool usePair8Shape = (fl8Pair8 > 0) && !st.on && qt1 >= 10 && ((qt1 & 3) == 2) && rg4 >= 2 && ((rg4 & 1) == 0);
-  const bool usePair8 = usePair8Shape && useV8tPack && (useQwg8 || fl8Pair8 >= 2 || qt1 == 10);
+  const bool usePair8 = usePair8Shape && useV8tPack && (useQwg8 || p.gate8 || fl8Pair8 >= 2 || qt1 == 10);
   const bool usePair8_8d = usePair8Shape && !useApprox && qt1 >= 14;
   const int gridP8 = (usePair8 || usePair8_8d) ? std::min((rg4 >> 1) * p.heads * (2 * ((qt1 - 2) >> 2) + 1), sms) : grid;
   constexpr size_t SMEM8T_P8 = 227408, SMEM8D_P8 = 231552;
@@ -2470,7 +2470,14 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
     };
     auto goG = [&](auto rhTag) {
       constexpr bool RH = decltype(rhTag)::value;
-      static thread_local bool r0 = false, r1 = false, r2 = false, r3 = false, r4 = false;
+      static thread_local bool r0 = false, r1 = false, r2 = false, r3 = false, r4 = false, r6 = false, r7 = false, r8 = false;
+      if (useV8tPack) {     // (the packed keys and e4m3 values: OpenBind-0's kernel body, its gates read as before)
+        constexpr bool F1 = LAST == 16 || LAST == 48;
+        if (usePair8)      launch(streamRows8_4x4K<LAST, RH, true, false, 2, F1, true, false, false, true, true>, gridP8, SMEM8T_P8, r6);
+        else if (st.on)    launch(streamRows8_4x4K<LAST, RH, true, true, 2, F1, true, false, false, false, true>, grid, SMEM8T, r7);
+        else               launch(streamRows8_4x4K<LAST, RH, true, false, 2, F1, true, false, false, false, true>, grid, SMEM8T, r8);
+        return;
+      }
       if (useApprox) { if (st.on) launch(streamRows8_4x4K<LAST, RH, true, true, 0, false, false, false, false, false, true>, grid, SMEM, r0);
                        else       launch(streamRows8_4x4K<LAST, RH, true, false, 0, false, false, false, false, false, true>, grid, SMEM, r1); return; }
       if (usePair8_8d) { launch(streamRows8_4x4K<LAST, RH, false, false, 0, false, LAST == 64, false, false, true, true>, gridP8, SMEM8D_P8, r2); return; }

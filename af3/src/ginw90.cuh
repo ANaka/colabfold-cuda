@@ -39,6 +39,8 @@ struct Params {
   size_t q0, rows, wRows;
   int n, heads, stride, tiles;
   bool tr, swap;
+  CUtensorMap tm_vt;           // (PACK: the values' halves of the blocks, as words [block][4][512], a 4 KB box: two heads)
+  uint8_t* kvPack = nullptr;
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -95,6 +97,9 @@ GW90_DEVI void tma_wait_read1() { asm volatile("cp.async.bulk.wait_group.read 1;
 GW90_DEVI void tma_wait_all() { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
 GW90_DEVI void stsm_x4(uint32_t a, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
   asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(a), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+}
+GW90_DEVI void bulk_store(uint64_t d, uint32_t s, uint32_t bytes) {
+  asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;\n" :: "l"(d), "r"(s), "r"(bytes) : "memory");
 }
 template <int N> GW90_DEVI void fence_regs(float (&a)[N]) {
 #pragma unroll
@@ -800,7 +805,9 @@ static_assert(smemBytes8_256<320>() <= 232448 && smemBytes8_256<384>() <= 232448
               smemBytes8_256<448>() <= 232448 && smemBytes8_256<512>() <= 232448, "ginw90 e8 256 shared memory");
 
 // 8-bit Hopper WGMMA (m64n256k32.f32.e4m3.e4m3 + m64n16k32 bias, zero section padding, 8-lane LDG.128/STS.64 LN).
-template <int C, bool K8Q8, bool PP = false>
+// PACK (--approx, the gated 4 x 4 attention): a tile is 64 keys of one row, not 64 pairs in line. Keys and values go to the attention's own
+// 16 KB blocks, [row / 4][key tile][head]: four rows' e4m3 keys x4, then their e4m3 values / 16, transposed. Queries and gates: [pair][2 C] e4m3.
+template <int C, bool K8Q8, bool PP = false, bool PACK = false>
 __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int CP = (C + 127) & ~127;
@@ -824,6 +831,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
     prefetch_map(&p.tm_w); prefetch_map(&p.tm_o);
     if constexpr (K8Q8) { prefetch_map(&p.tm_o8); }
     if (p.bias) { prefetch_map(&p.tm_wb); }
+    if constexpr (PACK) { prefetch_map(&p.tm_vt); }
   }
   __syncthreads();
 
@@ -866,13 +874,14 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
   const unsigned n = (unsigned)p.n;
   const float scQ = scaleOf(p.mxQBits), inv = 1.f / (16.f * scQ);
   const float invQ = inv * (p.qScaleLog2e * 0.25f), invK = inv * 4.f, invG = inv * 16.f;
-  const float invV = K8Q8 ? inv * p.vs : inv;   // (with 8-bit Q, K and G this store writes V alone)
+  const float invV = PACK ? inv * 0.0625f : K8Q8 ? inv * p.vs : inv;   // (with 8-bit Q, K and G this store writes V alone)
   const float invB = p.bias ? (1.4426950408889634f / (16.f * scaleOf(p.mxBBits))) : 0.f;
   uint32_t w = 0, eb = 0, ordStep = 0;
 
   for (int t = 0; t < nIter; ++t) {
     const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * BM;
     const size_t wg0 = row0 + 64 * cw;
+    const unsigned KT = (n + 63u) / 64u, wt = (unsigned)(wg0 >> 6), prow = PACK ? wt / KT : 0u, kt = PACK ? wt - prow * KT : 0u;
     if (t > 0) named_bar_sync(bar, 128);
 
     // ---- 8-lane/row LDG.128 -> STS.64 fused bf16->e4m3 LayerNorm (4 rows/warp in parallel, zero STS.16!)
@@ -882,8 +891,12 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
       for (int u4 = 0; u4 < 16; u4 += 4) {
         const size_t qq = base + u4 + sg;
         size_t src = p.q0 + qq;
-        if (p.tr) { const unsigned U = (unsigned)src, a = U / n; src = (size_t)(U - a * n) * n + a; }
-        const bool ok = qq < p.rows;
+        bool ok = qq < p.rows;
+        if constexpr (PACK) {
+          const unsigned tok = kt * 64u + 16u * wiw + u4 + sg;
+          ok = tok < n && prow < n;
+          src = p.tr ? (size_t)tok * n + prow : (size_t)prow * n + tok;
+        } else if (p.tr) { const unsigned U = (unsigned)src, a = U / n; src = (size_t)(U - a * n) * n + a; }
         const __nv_bfloat16* rp = p.pair + src * C;
         float v[NSL64][8];
         float s = 0.f, ss = 0.f;
@@ -1021,15 +1034,54 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
 #pragma unroll
             for (int c2 = 0; c2 < 2; ++c2) {
               const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
-              stsm_x4(sb_u + (uint32_t)srow * 64u + ((gran ^ sw64) << 4),
+              const uint32_t at = PACK && sec == 1 ? (uint32_t)c2 * 2048u + (uint32_t)srow * 32u + (((uint32_t)(mtx >> 1) ^ (((uint32_t)srow >> 2) & 1u)) << 4)
+                                                   : (uint32_t)srow * 64u + ((gran ^ sw64) << 4);
+              stsm_x4(sb_u + at,
                       pA[2 * c2], pB[2 * c2], pA[2 * c2 + 1], pB[2 * c2 + 1]);
             }
             fence_proxy_async();
             named_bar_sync(bar, 128);
+            if constexpr (PACK) {
+              if (elect) {
+                if (sec != 1) tma_store_3d(&p.tm_o8, sbuf, (sec == 0 ? 0 : C) + loc0, (int)(kt * 64u), (int)prow);
+                else if (prow < n) {
+                  const uint64_t d = (uint64_t)(p.kvPack + (((size_t)(prow >> 2) * KT + kt) * p.heads + (loc0 >> 5)) * 16384u + (prow & 3u) * 2048u);
+                  bulk_store(d, sb_u, 2048u); bulk_store(d + 16384u, sb_u + 2048u, 2048u);
+                }
+                tma_commit();
+              }
+              continue;
+            }
             const int col8 = (sec == 0) ? loc0 : (sec == 1 ? (2 * C + loc0) : (6 * C + loc0));
             if (elect) { tma_store_3d(&p.tm_o8, sbuf, col8, (int)wg0, 0); tma_commit(); }
             continue;
           }
+        }
+        if constexpr (PACK) {       // (a head's 32 channels x 64 keys of e4m3, 2 KB, 64 B swizzled, one head after the other; the keys in the order a
+          // register fragment of 8-bit weights holds them - 0 1 8 9 2 3 10 11 ... of each 16 - as goutgGin90K writes its own)
+          uint32_t v8[8];
+#pragma unroll
+          for (int c = 0; c < 8; ++c) {
+            const int cc = 8 * h + c;
+            v8[c] = cvt_e4x2(acc[4 * cc] * invV, acc[4 * cc + 1] * invV) | (cvt_e4x2(acc[4 * cc + 2] * invV, acc[4 * cc + 3] * invV) << 16);
+          }
+          if (elect) { tma_wait_read1(); }
+          named_bar_sync(bar, 128);
+          const uint32_t kOff = (uint32_t)(16 * wiw + 4 * (g >> 1));
+#pragma unroll
+          for (int c = 0; c < 8; ++c) {
+            const uint32_t o = __shfl_xor_sync(0xffffffffu, v8[c], 4);
+            const uint32_t u = (g & 1) ? __byte_perm(o, v8[c], 0x7351u) : __byte_perm(v8[c], o, 0x6240u);
+            const uint32_t chan = (uint32_t)(8 * (c & 3) + 2 * q + (g & 1));
+            asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(sb_u + (uint32_t)(c >> 2) * 2048u + chan * 64u + (kOff ^ (((chan >> 1) & 3u) << 4))), "r"(u) : "memory");
+          }
+          fence_proxy_async();
+          named_bar_sync(bar, 128);
+          if (elect) {
+            tma_store_3d(&p.tm_vt, sbuf, (int)((prow & 3u) * 128u), 0, (int)(((prow >> 2) * KT + kt) * (unsigned)p.heads) + (loc0 >> 5));
+            tma_commit();
+          }
+          continue;
         }
         const bool gate = !K8Q8 && (sec == 3) && (p.qb != nullptr);
         uint32_t hA[8], hB[8];
@@ -1063,8 +1115,14 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
         const size_t row = wg0 + 16 * wiw + g + 8 * rr;
-        if (row >= p.rows) { continue; }
-        const unsigned Q = (unsigned)(p.q0 + row), qa = Q / n, qb_ = Q - qa * n;
+        unsigned qa, qb_;
+        if constexpr (PACK) {
+          qa = prow; qb_ = kt * 64u + 16u * wiw + g + 8u * rr;
+          if (qb_ >= n || qa >= n) { continue; }
+        } else {
+          if (row >= p.rows) { continue; }
+          const unsigned Q = (unsigned)(p.q0 + row); qa = Q / n; qb_ = Q - qa * n;
+        }
         const unsigned a = p.tr ? qb_ : qa, b_ = p.tr ? qa : qb_;
         const size_t i = p.swap ? b_ : a, jj = p.swap ? a : b_;
 #pragma unroll
@@ -1814,7 +1872,11 @@ GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Par
   auto go = [&](auto cTag) {
     constexpr int CC = decltype(cTag)::value;
     constexpr int sm = smemBytes8_256<CC>();
-    if (k8q8) {
+    if (p.kvPack) {
+      static LF_TLS bool ak = false;
+      lf_tu::setSmemOnce((ginw90K256<CC, true, true, true>), ak, (size_t)sm, "ginw90::ginw90K256<C,1,PP,PACK>");
+      ginw90K256<CC, true, true, true><<<grid, NTHR, sm, stream>>>(p);
+    } else if (k8q8) {
       if (pp) {
         static LF_TLS bool ap = false;
         lf_tu::setSmemOnce((ginw90K256<CC, true, true>), ap, (size_t)sm, "ginw90::ginw90K256<C,1,PP>");
@@ -1892,7 +1954,7 @@ inline bool use(int C, int NQ, size_t rows, int heads) {
 
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int C, int NQ,
                 const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias,
-                int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f) {
+                int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr) {
   if ((C != 320 && C != 384 && C != 448 && C != 512) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) return false;
   const int CP = (C + 127) & ~127;
   const int NQp = 4 * CP;
@@ -1987,6 +2049,14 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     p.n = n; p.heads = heads; p.stride = stride;
     p.tiles = (int)((rows + BM - 1) / BM);
     p.tr = tr; p.swap = swap;
+    if (kvPack) {
+      const size_t KT = ((size_t)n + 63) / 64, N = (size_t)n;
+      if (!k8q8 || q0 || rows != N * N || wRows != rows || heads * 32 != C) { fprintf(stderr, "ginw90: packed keys and values asked for a part of the pair\n"); lfExit(1); }
+      p.kvPack = kvPack;
+      p.tiles = (int)((N * KT + 1) / 2); p.wRows = (size_t)p.tiles * BM;
+      p.tm_o8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * C), N, N}, {(uint64_t)(2 * C), N * 2 * C}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+      p.tm_vt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, kvPack + 8192, {512, 4, (uint64_t)((N + 3) / 4) * KT * heads}, {2048, 16384}, {128, 4, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    }
     const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
     static const bool pp = true;
     launchE4_256TU(C, grid, k8q8, pp, p, STREAM);
