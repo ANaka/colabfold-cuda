@@ -2937,9 +2937,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // it before updating the MSA in place, avoiding the full normalized half copy.
   const size_t elem90 = use90_16 ? 2u : 1u;
   const size_t np90 = use90_16 ? (size_t)((n + 63) & ~63) : (size_t)((n + 31) & ~31);
-  const size_t whole90 = (size_t)t.Smax * (np90 + (size_t)2 * n) * Wd * elem90;
+  const size_t row90 = (np90 + (size_t)2 * n) * Wd * elem90, whole90 = (size_t)t.Smax * row90;
+  // (at most a fifth of the card in one block of rows, each row its own: whole, a deep alignment of a long input took what the block's
+  // other steps need - Boltz-2's 8oqr, 16,350 rows x 2,455 tokens, held 62 GB of an H100 and its outer product had no 5)
+  const size_t cap90 = std::max<size_t>(64, cardBytes() / 5 / row90 & ~(size_t)63), most90 = std::min<size_t>(t.Smax, cap90) * row90;
   const bool defer = use90 && !lnGiven && !parallelTransition.empty() && Cm == 64 && chaiMask && tri90::smCount() == 114 &&
-                     !blocked && roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"});
+                     !blocked && whole90 <= cardBytes() / 3 && roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"});
   const bool lnBlocked = ((use90 || cm8Ln) && !lnGiven && parallelTransition.empty())
                          || (blocked && !lnGiven && parallelTransition.empty()
                              && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"}));
@@ -2984,8 +2987,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   }
   if constexpr (std::is_same_v<T, half>) {
     if (use90) {
-      const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"}));
-      int Sc90 = blk90 ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / (np90 * Wd * elem90))) : S;
+      const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(most90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"}));
+      int Sc90 = blk90 ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / (np90 * Wd * elem90))) : defer ? S : (int)std::min<size_t>(S, cap90);
       if (use90_16) mpwa90::runF16(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
       else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
       if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
