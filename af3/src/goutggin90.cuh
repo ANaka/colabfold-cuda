@@ -1972,7 +1972,8 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
 }
 
 inline bool willGath8Gin(const half* Wout) {
-  static const bool on = !(getenv("AF3_FUSE_GOUT_GIN") && !atoi(getenv("AF3_FUSE_GOUT_GIN")));
+  static const bool on = !(getenv("AF3_FUSE_GOUT_GIN") && !atoi(getenv("AF3_FUSE_GOUT_GIN"))) &&
+                         !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));   // (runGateGin's own switch: off = nobody reads the E4M3 tile)
   static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
   static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
   static const bool ggSm = !(getenv("AF3_GG_SMEM") && !atoi(getenv("AF3_GG_SMEM")));

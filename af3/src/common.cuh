@@ -280,6 +280,16 @@ inline int fl195Max8() {   // (only the override is cached: the default follows 
   static const int env = raw ? atoi(raw) : 0;
   return raw ? env : flFastMax(true);
 }
+inline bool p6_16On() {
+  static const bool off = getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"));
+  return lfmath::allowApprox2() && !off;
+}
+// (#789 / #792) 16-bit level-2 P6 LAST48 ROW_HEADS lengths pairing Blk32K + biasT16 + Q16_PACKED:
+// 1,000 (SPLIT + Q6) and 1,185..1,280 with last key tile 33..48 (HPAIR at 1,200).
+inline bool blk32kRhP6Win(int n) {
+  const int last = (n - 1) % 64 + 1;
+  return p6_16On() && last > 32 && last <= 48 && (n == 1000 || (n >= 1185 && n <= 1280));
+}
 inline bool blk32kOn(int n) {
   static const bool ok = [] {
     for (const char* e : { "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_LB" })
@@ -289,14 +299,15 @@ inline bool blk32kOn(int n) {
   }();
   const int v = blk32kEnv();
   const int minN = (v >= 2) ? 769 : (lfmath::allowApprox() ? 1300 : 1200);
-  return v > 0 && ok && (n & 3) == 0 && n >= minN && n <= flFastMax(false);
+  return v > 0 && ok && (n & 3) == 0 && (n >= minN || blk32kRhP6Win(n)) && n <= flFastMax(false);
 }
 // 16-bit head-major packed Q (SW64) for streamRows16_4x4K (port of NEON a5331177):
 // SXM 700W OB0 R10 ABBA at 1,400 (--approx=2 --no-fp8, 0/6 .cif diffs): -21.20 ms total (-22.85 ms trunk).
 // Preflight checks streamRows16_4x4K consumer eligibility (like biasT16Takes) so runtime overrides cannot
 // cause a producer/consumer mismatch. Default >=1281 (under --approx=2, blk32kOn gates >=1300).
 inline bool q16PackedOn(int n) {
-  static const int lo = getenv("AF3_Q16_PACKED") ? atoi(getenv("AF3_Q16_PACKED")) : 1281;
+  static const char* raw = getenv("AF3_Q16_PACKED");
+  static const int lo = raw ? atoi(raw) : 1281;
   static const bool ok = [] {
     for (const char* e : { "AF3_FL_4X3", "AF3_FL_4X4", "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_LB", "AF3_FL_PV_HACC", "AF3_FL_S16_EF",
                            "AF3_FL_192S", "AF3_FL_195", "AF3_FL_246", "AF3_FL_EX2", "AF3_FL_S16_RH", "AF3_BLK32K_RH" })
@@ -307,8 +318,10 @@ inline bool q16PackedOn(int n) {
   // (claude #718: 4k + 2 query tiles with a last key tile of 1..16 run streamRows16_4x3K, which has no packed-Q reader: flash90.cuh
   // short16To4x3. Excluded here by length alone, whatever the threshold override says)
   if ((qt1 % 4) == 2 && (n - 1) % 64 < 16) return false;
-  return ok && lfmath::approxManaged() && !PV_HACC_OFF && !PV_HACC_HOLD && lo > 0 && n >= lo && n >= 1089 && n <= 1408 && n <= flFastMax(false) &&
-         (n & 7) == 0 && (qt1 % 4) != 1 && qt1 != 16;
+  const bool rhP6 = !raw && blk32kRhP6Win(n);
+  return ok && lfmath::approxManaged() && !PV_HACC_OFF && !PV_HACC_HOLD &&
+         ((lo > 0 && n >= lo && n >= 1089 && qt1 != 16) || rhP6) &&
+         n <= 1408 && n <= flFastMax(false) && (n & 7) == 0 && (qt1 % 4) != 1;
 }
 // (ChatGPT's preflight for V^T-only: the flash's stock dispatch, no override of its kernel choice or V scale, a #195 V/256 producer)
 inline bool v8onlySafe(float vs) {

@@ -2807,7 +2807,8 @@ static_assert(LayR4_128::BYTES <= 232448 && LayR4_128T<true>::BYTES <= 232448, "
 static_assert(LayR4_128T<true>::STAGE % 1024 == 0 && LayR4_128T<true>::OFF_T3 % 1024 == 0 && (3 * LayR4_128T<true>::BIAS_T) % 1024 == 0,
               "tok90R4_128ctaK: SW128 K / V tiles need 1,024-B aligned bases");
 
-template <bool E8, int AP_MODE = 0, bool W128 = false>
+// (fable #780, T80: keys 128..207 as ONE 80-key stage, three steps instead of four; S192 + ONES one-box form only. AF3_TOK_T80=0: off)
+template <bool E8, int AP_MODE = 0, bool W128 = false, bool T80 = false>
 __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const __grid_constant__ R2TailParams p) {
   constexpr bool APPROX = (AP_MODE > 0);
   constexpr bool S192 = (AP_MODE >= 2);
@@ -2830,6 +2831,18 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   const int row = shareKV ? blk : (sBase + wg);
   const int q0 = qt * BQ;
   const bool bPre = p.biasPre;
+  // (fable #780: keys 128..207 as ONE 80-key stage. The 16-key tail's bias, K and V land behind t2's inside the 51,200 B the two
+  //  stages hold today: [bias 64 x (3 | 1)][bias 16 x (3 | 1)][K 80 rows][V 80 rows] (per sample in the unshared blocks); every
+  //  K / V base stays 1,024-B aligned, so the two boxes of a tile read as one SW128 operand of 80 rows.)
+  constexpr bool M80 = T80;
+  static_assert(!T80 || (W128 && S192 && ONES), "tok90R4_128ctaK T80 is built for the S192 + ONES one-box form");
+  constexpr int K80 = 80 * 128;
+  auto b80T = [&](int i) -> uint32_t { return (uint32_t)(2 * L::STAGE + (shareKV ? 3 * BIAS_B + i * L::BIAS_T : BIAS_B)); };
+  auto k80 = [&](int s) -> uint32_t { return (uint32_t)(2 * L::STAGE + (shareKV ? 3 * BIAS_B + 3 * L::BIAS_T : BIAS_B + L::BIAS_T + s * 2 * K80)); };
+  static_assert(!M80 || ((2 * L::STAGE + 3 * BIAS_B + 3 * L::BIAS_T) % 1024 == 0 && (2 * L::STAGE + BIAS_B + L::BIAS_T) % 1024 == 0 && K80 % 1024 == 0),
+                "tok90R4_128ctaK #780: 80-row K / V bases must be 1,024-B aligned");
+  static_assert(!M80 || (3 * BIAS_B + 3 * L::BIAS_T + 2 * K80 == L::STAGE + L::TAIL && BIAS_B + L::BIAS_T + 4 * K80 == L::STAGE + L::TAIL),
+                "tok90R4_128ctaK #780: the merged stage must fit the two stages' bytes");
   if constexpr (ONES) {
     if constexpr (!W128) {
       if (tid < 128) reinterpret_cast<uint32_t*>(smem + L::ONES)[tid] = 0x1c001c00u;
@@ -2840,7 +2853,10 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       for (int idx = tid; idx < nV * 208; idx += L::THREADS) {
         const int sv = idx / 208, rr = idx - sv * 208;
         int rowV; uint32_t base;
-        if (rr < 192) {
+        if (M80 && rr >= 128) {
+          rowV = rr - 128;
+          base = k80(sv) + (uint32_t)K80;
+        } else if (rr < 192) {
           rowV = rr & 63;
           base = (uint32_t)((rr >> 6) * L::STAGE + (shareKV ? 3 * BIAS_B : BIAS_B + sv * 2 * L::KVP) + L::KVP);
         } else {
@@ -2874,10 +2890,10 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       }
     }
     if (shareKV) {
-      const uint32_t kv = st + 3 * BIAS_B;
+      const uint32_t kv = (M80 && t == 2) ? su(smem) + k80(0) : st + 3 * BIAS_B;
       if constexpr (W128) {
         tma3(kv,          &p.mq32, full + t, Wd + h * D,     t * BK, blk);
-        tma3(kv + L::KVP, &p.mq32, full + t, 2 * Wd + h * D, t * BK, blk);
+        tma3(kv + (uint32_t)((M80 && t == 2) ? K80 : L::KVP), &p.mq32, full + t, 2 * Wd + h * D, t * BK, blk);
       } else {
       tma3(kv,               &p.mq32, full + t, Wd + h * D,          t * BK, blk);
       tma3(kv + PL32,        &p.mq,   full + t, Wd + h * D + 32,     t * BK, blk);
@@ -2886,10 +2902,10 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       }
     } else {
       for (int s = 0; s < nAct; ++s) {
-        const uint32_t kv = st + BIAS_B + (uint32_t)(s * 2 * L::KVP);
+        const uint32_t kv = (M80 && t == 2) ? su(smem) + k80(s) : st + BIAS_B + (uint32_t)(s * 2 * L::KVP);
         if constexpr (W128) {
           tma3(kv,          &p.mq32, full + t, Wd + h * D,     t * BK, sBase + s);
-          tma3(kv + L::KVP, &p.mq32, full + t, 2 * Wd + h * D, t * BK, sBase + s);
+          tma3(kv + (uint32_t)((M80 && t == 2) ? K80 : L::KVP), &p.mq32, full + t, 2 * Wd + h * D, t * BK, sBase + s);
         } else {
         tma3(kv,               &p.mq32, full + t, Wd + h * D,          t * BK, sBase + s);
         tma3(kv + PL32,        &p.mq,   full + t, Wd + h * D + 32,     t * BK, sBase + s);
@@ -2903,6 +2919,15 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
     const uint32_t stT = su(smem) + (uint32_t)L::OFF_T3;
     if (needBias) {
       barExpect(full + 3, tailStageBytes);
+      if constexpr (M80) {
+        if (shareKV) {
+          tma3(su(smem) + b80T(0), &p.mbT, full + 3, 3 * BK, 0 * BQ, h);
+          tma3(su(smem) + b80T(1), &p.mbT, full + 3, 3 * BK, 1 * BQ, h);
+          tma3(su(smem) + b80T(2), &p.mbT, full + 3, 3 * BK, 3 * BQ, h);
+        } else {
+          tma3(su(smem) + b80T(0), &p.mbT, full + 3, 3 * BK, 2 * BQ, h);
+        }
+      } else
       if (shareKV) {
         tma3(stT + 0 * L::BIAS_T, &p.mbT, full + 3, 3 * BK, 0 * BQ, h);
         tma3(stT + 1 * L::BIAS_T, &p.mbT, full + 3, 3 * BK, 1 * BQ, h);
@@ -2912,10 +2937,10 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       }
     }
     if (shareKV) {
-      const uint32_t kv = stT + 3 * L::BIAS_T;
+      const uint32_t kv = M80 ? su(smem) + k80(0) + 64u * 128u : stT + 3 * L::BIAS_T;
       if constexpr (W128) {
         tma3(kv,            &p.mq32T, full + 3, Wd + h * D,     3 * BK, blk);
-        tma3(kv + L::KVP_T, &p.mq32T, full + 3, 2 * Wd + h * D, 3 * BK, blk);
+        tma3(kv + (uint32_t)(M80 ? K80 : L::KVP_T), &p.mq32T, full + 3, 2 * Wd + h * D, 3 * BK, blk);
       } else {
       tma3(kv,                       &p.mq32T, full + 3, Wd + h * D,          3 * BK, blk);
       tma3(kv + L::PL32_T,           &p.mqT,   full + 3, Wd + h * D + 32,     3 * BK, blk);
@@ -2924,10 +2949,10 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       }
     } else {
       for (int s = 0; s < nAct; ++s) {
-        const uint32_t kv = stT + L::BIAS_T + (uint32_t)(s * 2 * L::KVP_T);
+        const uint32_t kv = M80 ? su(smem) + k80(s) + 64u * 128u : stT + L::BIAS_T + (uint32_t)(s * 2 * L::KVP_T);
         if constexpr (W128) {
           tma3(kv,            &p.mq32T, full + 3, Wd + h * D,     3 * BK, sBase + s);
-          tma3(kv + L::KVP_T, &p.mq32T, full + 3, 2 * Wd + h * D, 3 * BK, sBase + s);
+          tma3(kv + (uint32_t)(M80 ? K80 : L::KVP_T), &p.mq32T, full + 3, 2 * Wd + h * D, 3 * BK, sBase + s);
         } else {
         tma3(kv,                       &p.mq32T, full + 3, Wd + h * D,          3 * BK, sBase + s);
         tma3(kv + L::PL32_T,           &p.mqT,   full + 3, Wd + h * D + 32,     3 * BK, sBase + s);
@@ -2964,6 +2989,15 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       }
       const uint32_t stT = su(smem) + (uint32_t)L::OFF_T3;
       barExpect(full + 3, tailStageBytes);
+      if constexpr (M80) {
+        if (shareKV) {
+          tma3(su(smem) + b80T(0), &p.mbT, full + 3, 3 * BK, 0 * BQ, h);
+          tma3(su(smem) + b80T(1), &p.mbT, full + 3, 3 * BK, 1 * BQ, h);
+          tma3(su(smem) + b80T(2), &p.mbT, full + 3, 3 * BK, 3 * BQ, h);
+        } else {
+          tma3(su(smem) + b80T(0), &p.mbT, full + 3, 3 * BK, 2 * BQ, h);
+        }
+      } else
       if (shareKV) {
         tma3(stT + 0 * L::BIAS_T, &p.mbT, full + 3, 3 * BK, 0 * BQ, h);
         tma3(stT + 1 * L::BIAS_T, &p.mbT, full + 3, 3 * BK, 1 * BQ, h);
@@ -3207,6 +3241,46 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   acc.fence();
   if constexpr (S192) pvFromS192(S1, st1, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
   else { softmaxAndScale(S1, 1); issuePVAndSumL(S1, st1); }
+  uint32_t S3[4];
+  if constexpr (M80) {
+    barWait(full + 2, 0);
+    barWait(full + 3, 0);
+    uint32_t S8[20];
+    const uint32_t bS = st2 + (shareKV ? (uint32_t)(wg * BIAS_B) : 0u);
+    const uint32_t bT = su(smem) + b80T(shareKV ? wg : 0);
+    const uint32_t kS = su(smem) + k80(shareKV ? 0 : wg);
+#pragma unroll
+    for (int nb = 0; nb < 8; nb += 2) {
+      uint32_t r4[4];
+      ldsm4x(r4, bS + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+      S8[2 * nb] = r4[0]; S8[2 * nb + 1] = r4[1]; S8[2 * nb + 2] = r4[2]; S8[2 * nb + 3] = r4[3];
+    }
+    {
+      uint32_t r4[4];
+      ldsm4x(r4, bT + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
+      S8[16] = r4[0]; S8[17] = r4[1]; S8[18] = r4[2]; S8[19] = r4[3];
+    }
+#pragma unroll
+    for (int nb = 0; nb < 2; ++nb) {
+      const int jg = 3 * BK + nb * 8 + tig * 2;
+      if (jg >= n) { S8[16 + 2 * nb] = (S8[16 + 2 * nb] & 0xFFFF0000u) | 0xFC00u; S8[17 + 2 * nb] = (S8[17 + 2 * nb] & 0xFFFF0000u) | 0xFC00u; }
+      if (jg + 1 >= n) { S8[16 + 2 * nb] = (S8[16 + 2 * nb] & 0xFFFFu) | 0xFC000000u; S8[17 + 2 * nb] = (S8[17 + 2 * nb] & 0xFFFFu) | 0xFC000000u; }
+    }
+    fenceR(S8); wgFence();
+    const uint64_t dk = desc128(kS);
+#pragma unroll
+    for (int ks = 0; ks < 3; ++ks)
+      asm volatile("wgmma.mma_async.sync.aligned.m64n80k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19}, {%20,%21,%22,%23}, %24, 1, 1, 1, 0;\n"
+                   : "+r"(S8[0]), "+r"(S8[1]), "+r"(S8[2]), "+r"(S8[3]), "+r"(S8[4]), "+r"(S8[5]), "+r"(S8[6]), "+r"(S8[7]), "+r"(S8[8]), "+r"(S8[9]),
+                     "+r"(S8[10]), "+r"(S8[11]), "+r"(S8[12]), "+r"(S8[13]), "+r"(S8[14]), "+r"(S8[15]), "+r"(S8[16]), "+r"(S8[17]), "+r"(S8[18]), "+r"(S8[19])
+                   : "r"(qa[ks][0]), "r"(qa[ks][1]), "r"(qa[ks][2]), "r"(qa[ks][3]), "l"(dk + (uint64_t)(2 * ks)));
+    wgCommit();
+    wgWait0();
+    acc.fence();
+    fenceR(S8);
+    tokSoftmaxPV192s<80, 0, ONES, true>(S8, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, (uint32_t)desc128(kS + (uint32_t)K80), 0u,
+                                        q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+  } else {
   barWait(full + 2, 0);
   loadAndQK(S0, st2, 2);
   wgWait0();
@@ -3214,15 +3288,15 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   if constexpr (S192) pvFromS192(S0, st2, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
   else { softmaxAndScale(S0, 2); issuePVAndSumL(S0, st2); }
   barWait(full + 3, 0);
-  uint32_t S3[4];
   loadAndQK(S3, st3, 3);
   wgWait0();
   acc.fence();
+  }
   const uint32_t gSu = su(smem) + (uint32_t)(L::GGS + wg * KV_B);
   uint32_t ga[6], gb[6];
   float inv0, inv1;
   if constexpr (S192) {
-    pvFromS192(S3, st3, std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{});
+    if constexpr (!M80) pvFromS192(S3, st3, std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{});
     barWait(gFull, 0);
 #pragma unroll
     for (int ks = 0; ks < 3; ++ks) {
@@ -3375,6 +3449,21 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
       R2TailParams pw = pt;
       pw.mq32  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
       pw.mq32T = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
+      if constexpr (AP == 2) {
+        // (fable #780: the 80-key last stage; not byte-identical to the four-stage form (the running peak is updated once for
+        //  keys 128..207), so it lives in the level-2 instance only and has its own switch)
+        static const bool tokT80 = !(getenv("AF3_TOK_T80") && !atoi(getenv("AF3_TOK_T80")));
+        if (tokT80) {
+          auto k80 = tok90R4_128ctaK<E8, AP, true, true>;
+          static LF_TLS bool ready80 = false;
+          if (!ready80) {
+            CK(cudaFuncSetAttribute(k80, cudaFuncAttributeMaxDynamicSharedMemorySize, smemStep196));
+            ready80 = true;
+          }
+          pdlLaunch(k80, grid128, dim3(LayR4_128::THREADS), (size_t)smemStep196, pw);
+          return;
+        }
+      }
       auto k = tok90R4_128ctaK<E8, AP, true>;
       static LF_TLS bool readyW = false;
       if (!readyW) {
