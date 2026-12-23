@@ -4,6 +4,7 @@
 #pragma once
 #include "pairtrack.cuh"
 #include "../../plm/esm2.cuh"
+#include "../../plm/export.cuh"
 
 // The adaptive LayerNorm's two forms: AlphaFold 3's sigmoid(scale) * LN(x; eps 1e-5) + shift, and chai-1's
 // (scale + 1) * LN(x; eps 0.1) + shift (af3-any-model diffusion_transformer.py's chai adaLN: the conditioning is
@@ -1594,18 +1595,24 @@ inline EncoderOut atomEncoder(const std::string& E, const std::string& refPrefix
   return o;
 }
 
-// target_feat: [aatype one-hot 31 | profile 31 | deletion mean | atom features 384]
+// target_feat: [aatype one-hot 31 | profile 31 | deletion mean | atom features 384], 447 columns - and under
+// targetDnClass (Protenix-2, Mol-1, OpenDDE) 449: on a DNA token the unknown's (class 30) restype and profile entries
+// MOVE to two trailing columns, 447 and 448, which the walk's joined DN rows read (af3_weights.h withDnRows;
+// af3-any-model's model.hf3_dn_columns). `isDna` is null for the 447.
 __global__ void targetFeatK(const int* aatype, const float* profile, const float* delMean, const float* atom,
-                            float* out, int tokens) {
-  int width = 31 * 2 + 1 + 384;
+                            const int* isDna, float* out, int tokens) {
+  const int width = 31 * 2 + 1 + 384 + (isDna ? 2 : 0);
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * width) return;
   int token = (int)(t / width), c = (int)(t % width);
+  const bool dna = isDna && isDna[token];
   float v;
-  if (c < 31) v = aatype[token] == c ? 1.f : 0.f;
-  else if (c < 62) v = profile[token * 31 + (c - 31)];
+  if (c < 31) v = aatype[token] == c && !(dna && c == 30) ? 1.f : 0.f;
+  else if (c < 62) v = dna && c == 61 ? 0.f : profile[token * 31 + (c - 31)];
   else if (c == 62) v = delMean[token];
-  else v = atom[(size_t)token * 384 + (c - 63)];
+  else if (c < 447) v = atom[(size_t)token * 384 + (c - 63)];
+  else if (c == 447) v = dna && aatype[token] == 30 ? 1.f : 0.f;
+  else v = dna ? profile[token * 31 + 30] : 0.f;
   out[t] = v;
 }
 // boltz2's target_feat: the atom encoder's 384 columns PLUS six bias-free projections (restype,
@@ -1614,7 +1621,7 @@ __global__ void targetFeatK(const int* aatype, const float* profile, const float
 __global__ void targetFeatSumK(float* tf, const int* aatype, const float* profile, const float* delMean,
                                const int* isDna, const int* isRna, const int* isLigand, const int* isModified,
                                const float* wRes, const float* wProf, const float* wMol, const float* wMethod,
-                               const float* wMod, const float* dnRes, const float* dnProf, int tokens, int C) {
+                               const float* wMod, const float* dnRes, const float* dnProf, int method, int tokens, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * C) return;
   int token = (int)(t / C), c = (int)(t % C);
@@ -1628,7 +1635,7 @@ __global__ void targetFeatSumK(float* tf, const int* aatype, const float* profil
   // (a flag the batch does not carry is false everywhere)
   int mol = isLigand && isLigand[token] ? 3 : isRna && isRna[token] ? 2 : isDna && isDna[token] ? 1 : 0;
   v += wMol[mol * C + c];
-  v += wMethod[1 * C + c];                      // x-ray diffraction, the default method
+  v += wMethod[method * C + c];                 // x-ray diffraction (1) unless the batch says (Boltz's affinity pass: "other", 4)
   v += wMod[(isModified && isModified[token] ? 1 : 0) * C + c];
   tf[t] += v;                                   // cyclic: no cyclic chains, so its term is zero
 }
@@ -1661,7 +1668,7 @@ __global__ void gatherEsmRowsK(const float* rows, const int* tokenRow, float* ou
   int token = (int)(t / E), r = tokenRow[token];
   out[t] = r < 0 ? 0.f : rows[(size_t)r * E + t % E];
 }
-inline float* esmEmbeddings(int tokens, int& E) {
+inline float* esmEmbeddings(int tokens, int& E, const std::string& plmOut) {
   esm2::Tower tw = esm2::tower();
   E = tw.C;
   const int* ids = M.i("esm.ids"); const int* lens = M.i("esm.chainLengths"); size_t chains = M.len("esm.chainLengths");
@@ -1676,11 +1683,12 @@ inline float* esmEmbeddings(int tokens, int& E) {
     esm2::embedChain(tw, d, L, rows + row * E);
     row += L; at += L + 2;
   }
+  if (!plmOut.empty()) savePlmRows(plmOut, rows, E, std::vector<int>(lens, lens + chains), false);
   float* out = scratch<float>("esm.emb", (size_t)tokens * E);
   gatherEsmRowsK<<<blocks((size_t)tokens * E), 256, 0, STREAM>>>(rows, Idev("esm.tokenRow"), out, tokens, E);
   return out;
 }
-inline float* buildTargetFeat() {
+inline float* buildTargetFeat(const std::string& plmOut = {}) {
   int tokens = (int)M.meta("batch.tokens");
   if (M.flag("trunk.dialect.chaiTokenEmbedding")) {
     // s_cat = [pooled atoms (384) | token features (384)]; the trunk's target_feat = s_cat W_trunk and the
@@ -1699,8 +1707,8 @@ inline float* buildTargetFeat() {
     } else {
       // ESM2 3B here (plm/esm2.cuh): each protein chain alone, its rows gathered onto the tokens, zeros elsewhere
       if (!M.has("esm.ids")) { fprintf(stderr, "chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids\n"); lfExit(1); }
-      if (!M.has("e/esm2/embed/weights")) { fprintf(stderr, "chai-1 reads ESM2: give af3 --esm-bundle=<a directory holding af3-any-model's lm/esm2.bin.zst>\n"); lfExit(1); }
-      esm = esmEmbeddings(tokens, E);
+      if (!M.has("e/esm2/embed/weights")) { fprintf(stderr, "chai-1 reads ESM2: give af3 --esm-weights=<a directory holding af3-any-model's lm/esm2.bin.zst>\n"); lfExit(1); }
+      esm = esmEmbeddings(tokens, E, plmOut);
     }
     linear<float, float>(esm, feat, tokens, E, C, P + "esmWeights", false, 1.f);
     releaseScratch({ "esm2.", "esm." });
@@ -1727,12 +1735,20 @@ inline float* buildTargetFeat() {
     targetFeatSumK<<<blocks((size_t)tokens * C), 256, 0, STREAM>>>(tf, Idev("batch.aatype"), Fdev("batch.profile"),
       Fdev("batch.deletionMean"), flagDev("batch.isDna"), flagDev("batch.isRna"), flagDev("batch.isLigand"), flagDev("batch.isModified"),
       W(S + "resType"), W(S + "msaProfile"), W(S + "molType"), W(S + "method"), W(S + "modified"),
-      hasW(S + "dnResType") ? W(S + "dnResType") : nullptr, hasW(S + "dnMsaProfile") ? W(S + "dnMsaProfile") : nullptr, tokens, C);
+      hasW(S + "dnResType") ? W(S + "dnResType") : nullptr, hasW(S + "dnMsaProfile") ? W(S + "dnMsaProfile") : nullptr,
+      M.has("batch.method") ? (int)M.meta("batch.method") : 1, tokens, C);
     return tf;
   }
+  // (the width the trunk's projections were read at: 447, or 449 with the DNA unknown's rows joined on)
+  const bool dn = M.flag("trunk.dialect.targetDnClass");
+  const int F = 447 + (dn ? 2 : 0);
+  if ((int)M.meta("trunk.embedder.targetFeatWidth") != F) {
+    fprintf(stderr, "target_feat is %d columns and the trunk reads %d\n", F, (int)M.meta("trunk.embedder.targetFeatWidth")); lfExit(1);
+  }
+  if (dn && !M.has("batch.isDna")) { fprintf(stderr, "a 449-wide target_feat reads batch.isDna, which this input does not carry\n"); lfExit(1); }
   EncoderOut e = atomEncoder("targetFeat.encoder", "targetFeat.reference", nullptr, nullptr, nullptr);
-  float* tf = scratch<float>("targetFeat", (size_t)tokens * 447);
-  targetFeatK<<<blocks((size_t)tokens * 447), 256, 0, STREAM>>>(Idev("batch.aatype"), Fdev("batch.profile"),
-    Fdev("batch.deletionMean"), e.tokenAct, tf, tokens);
+  float* tf = scratch<float>("targetFeat", (size_t)tokens * F);
+  targetFeatK<<<blocks((size_t)tokens * F), 256, 0, STREAM>>>(Idev("batch.aatype"), Fdev("batch.profile"),
+    Fdev("batch.deletionMean"), e.tokenAct, dn ? Idev("batch.isDna") : nullptr, tf, tokens);
   return tf;
 }

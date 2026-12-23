@@ -122,6 +122,7 @@ The default is none (single sequence).
 | `--msa-server=<url>` | another MMseqs2 server (your own) for `--search` and `--search-templates`, in place of https://api.colabfold.com |
 | `--a3m=<a.a3m>[,<b.a3m>]` | one alignment per protein chain |
 | `--paired-a3m=<...>` | a complex's paired rows |
+| `--pair-by=species\|taxid` | pair one `--a3m` a chain by organism, as AlphaFold-Multimer does (cf-af2's README) |
 | `--max-msa=1024` | the rows a trunk pass reads, drawn afresh each pass; the default and the limit are 1024 (AlphaFold 3's `num_msa`), 1280 for OpenDDE and 16384 for Boltz-2. Chai-1, Protenix-2 and Mol-1 can read their whole alignment unless this is below 1024 |
 
 ### Templates
@@ -178,11 +179,14 @@ than fetched. Folds are byte-identical either way.
 | `--update=`, `--schedule=`, `--no-churn` | `exponential`, `geometric` | the diffusion step and noise schedule. `--update=euler --schedule=karras` is AlphaFold 3's own sampler; `--no-churn` drops the noise injection. Chai-1's default is the exponential step on its own schedule |
 | `--af3-defaults` | | AlphaFold 3's own run settings where the command sets neither: 10 recycles, 5 samples |
 | `--msa-draw=slot\|pass` | `slot` | the alignment rows a trunk pass reads. `slot`: AlphaFold 3's fresh draw of 1,024 rows each pass (Chai-1: its first rows), then every chain whose part of a drawn row is all gaps takes that part from one of its own unused rows that has residues - paired rows stay whole. `pass`: AlphaFold 3's own draw, which leaves a chain with few homologs beside deep ones out of most passes (CASP17's 9oef/9oeg antigen: 13 rows beside 10-14k, antigen DockQ ~0.03 under every model's own draw, 0.5-0.7 slot-drawn). Protenix keeps its own draw either way |
-| `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5, Protenix-2 and OpenDDE 10 passes (`--recycles=9`) / 5, all 200 steps. Any other model is refused by name |
+| `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5 with its second-order sampler (`--chai-second-order`, chai-lab's `DiffusionConfig.second_order`), Protenix-2, OpenDDE, OpenDDE-v2 and Helico 10 passes (`--recycles=9`) / 5, Mol-1 20 passes (`--recycles=19`) / 5, IntelliFold-2 10 recycles (11 passes) / 5, OpenBind-0 3 recycles (4 passes) / 5, all 200 steps, and RoseTTAFold3 10 passes / 5 at 50 steps. Every model has a row |
 | `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. An atomised residue is one token an atom: that includes a ligand-bonded one in OpenBind-0 and RF3, and an X in RF3. `--motif-until` stops it below that noise level |
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
+| `--save-plm-embeddings` | | save [per-residue ESM2 states for Chai-1](../plm/README.md#during-folding) for a single local job |
 | `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
-| `--exact` | | float32 throughout; slower. The default fast path stores in f16/bf16 on the tensor cores and accumulates in float32 |
+| `--affinity=<chain>` | | `boltz2`: that ligand chain's binding affinity, as genuine Boltz-2 2.2.1 predicts it. After the fold, a second pass folds the best sample cropped to the 256 tokens nearest the ligand (Boltz's `AffinityCropper`, featurised again in `cpp/featurise/boltz_affinity.h`: method "other", no templates, the whole alignment) at Boltz's affinity settings - 5 recycles, 200 steps, 3 samples - and Boltz-2's two affinity modules read its trunk and its best-ipTM sample. Takes a job or a sequence, one GPU, and a blob that carries the head (af3-any-model `e576f94a` on). On a resident server it is each job's flag (`cf-af3 --server=<dir> --affinity=<chain> ...`), not the server's; a featurised directory takes it when `af3-featurise` was given the same `--affinity=<chain>`, which records the input's flags in `affinity.args` for the second featurisation. In a `--batch`, give it on a line, or on the command for every line that names none (one target, many ligands). An mmCIF job takes it as a JSON job does. Not on several GPUs |
+| `--pair-precision=fp32` | | keep the trunk pair and recycled pair in FP32 with `--embeddings-only`. This doubles storage for these buffers relative to BF16. Fast mode and FP8 settings still apply. Pair-dependent kernels can change. |
+| `--embeddings-only` | | write the same trunk arrays as `--save-embeddings` and skip diffusion and confidence scoring (one GPU, seed and sample, without server, frames or distogram output) |
 | `--no-fp8` | | on a card with FP8 (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where the FP8 forms measured slower and are off), skip the FP8 matrix products, an approximation, and fold as an A100 does. Elsewhere it changes nothing |
 | `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1` or `opendde` |
 | `--memory=<GB>` | | hold the fold to this much device memory; the memory-saving paths for large inputs take over sooner |
@@ -202,16 +206,15 @@ than fetched. Folds are byte-identical either way.
 
 ### Many folds
 
-- `--batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags>`, quoted as a shell would; the command's
-  own input and fold flags apply to every line) in one process. The weights load once, every fold after the first is
-  warm, and each line is featurised while the ones before it fold - three folds in 2.4 s where three commands take
-  4.4. Each input's outputs are byte-identical to folding it alone.
-- `--serve=<dir> [--model=<model>]` stays up with that model's weights on the device (stop it with Ctrl-C). Each
-  `./cf-af3 --server=<dir> --job=... --out=...` then hands its input to the server, waits, and exits with the
-  server's status - 6MRR in 0.46-0.52 s a command, against ~1.5 s starting both each time. A served job may set
-  `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--defaults`, `--af3-defaults`, `--msa-draw`, `--recycle-tolerance`,
-  `--save-*`, `--chai-second-order`, `--motif` and `--frames`; any other flag, another model or precision, or a
-  server that is not running is refused. The outputs are byte-identical either way.
+`--batch`, `--serve` and `--server` work as for every port ([Many folds](../README.md#many-folds)).
+
+- `--batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags> [its own settings]`) in one process -
+  three folds in 1.0 s where three commands take 2.4. A line that fails is reported and skipped, and the batch exits 1.
+- `--serve=<dir> [--model=<model>]` stays up with that model's weights on the device (stop it with Ctrl-C);
+  `./cf-af3 --server=<dir> --job=... --out=...` folds 6MRR on it in about 0.2 s a command.
+- A batch line or a served job may set `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--sigma-max`,
+  `--defaults`, `--af3-defaults`, `--msa-draw`, `--recycle-tolerance`, `--save-*`, `--chai-second-order`, `--motif`
+  and `--frames`. The outputs are byte-identical to folding each input alone.
 - One exception, for both: later folds in a process count about 1 GB less room than the first. An input just under the
   size at which the memory-saving paths take over may therefore take them, and differ by their rounding. One near
   the card's limit may be refused though it folds alone.
@@ -229,6 +232,7 @@ For `--out=fold.pdb`:
 | `fold_ranking_scores.csv` | seed, sample, ranking score |
 | `fold.a3m` | the searched alignment (`--search`) |
 | `fold_single_embeddings.npy`, `fold_pair_embeddings.npy` | `--save-embeddings`: the trunk's last pass (the best sample's seed), tokens x single width and tokens x tokens x pair width (384 and 128 for AlphaFold 3) |
+| `fold_affinity.json` | `--affinity`: Boltz's `affinity_pred_value` (log10 of IC50 in uM) and `affinity_probability_binary`, the two modules' average, and each module's (`..._value1`, `..._binary1`, `2`) |
 | `fold_distogram.npy` | `--save-distogram`: tokens x tokens x bins, the head's probabilities (the best sample's seed) |
 
 Chains are named A, B, C, ... in the job's order, polymers before ligands, whatever ids the job gave them.

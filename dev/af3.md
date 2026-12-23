@@ -9,7 +9,7 @@ since have been removed (the section says so where it was).
 
 ### Chai-1 experimental macrocycle offsets (2026-12-12)
 
-Ported `/home/a/Development/python/chai-lab`'s active `cyclic_chains` change (`a9d19e3`, with the argument and
+Ported chai-lab's experimental `cyclic_chains` change (`a9d19e3`, with the argument and
 validation fixes `b60a5bd`/`f2d3218`). Its earlier automatic terminal bond and 4 Å contact restraint were reverted
 (`e5d3b18`, `1bee5c6`); the remaining test asserting those features is stale. This port therefore changes only
 RelativeSequenceSeparation, at both `chaiRelativeEncodingK` and `chaiStructurePairK`, in their vector and scalar
@@ -31,10 +31,12 @@ c++ -std=c++17 -O2 -ffp-contract=off cpp/featurise/chai_cyclic_test.cpp -o /tmp/
 ```
 
 These cover the source rounding rule and bins, linear controls, independent homomer copies, mixed complexes,
-atomized modifications, numbering, explicit contacts/bonds, and invalid selectors. This development host has a
-CUDA toolkit but no working GPU driver; CUDA compilation is checked, while prediction quality and closure geometry
-still require a GPU run. Shared C++ edits live inside the `cpp/` submodule and must be committed there before
-publishing a parent pin.
+atomized modifications, numbering, explicit contacts/bonds, and invalid selectors. A local GPU smoke test on an
+RTX 4060 ran five predictions of the synthetic peptide `GASGFTLPGY` with three trunk passes and 200 diffusion steps.
+The predicted terminal C-N distances were 1.29-1.35 Å; this checks closure for that input, not prediction accuracy
+against an experimental structure. ESM2 embeddings were computed separately using the native kernels and supplied
+through the existing precomputed-embedding input to fit the available memory. A matched linear control and the
+full AF3 gate remain separate validation steps. Shared C++ edits live inside the public `cpp/` submodule.
 
 The guide's own development detail, moved here as it stood; the user facts it carried are in the README.
 
@@ -185,7 +187,7 @@ its sequence 1.0 s, 5CAJ with its alignment 1.7 s. By hand:
 ```
 bash build.sh af3                       # cf-af3, the featuriser linked in (cpp/featurise/standalone.o)
 cpp/featurise/af3-featurise in --no-weights --family=af3 --job=<job.json>   # or --sequence=<SEQ> [--a3m=...]
-./cf-af3 in --bundle=<weights dir>/af3am-af3 --family=af3 --fold --out=fold.pdb      # --exact: the float32 path
+./cf-af3 in --weights=<weights dir>/af3am-af3 --family=af3 --fold --out=fold.pdb      # --exact: the float32 path
 python3 af3/score.py fold.pdb fixtures/5caj-crystal.pdb A
 ```
 
@@ -195,8 +197,8 @@ structural stage. Writing them wants the reference's dumps and float32 weights, 
 `cuda/af3/export-model.mjs --oracle`) and not published.
 
 🔴 **NO MAP FILE: THE WEIGHTS ARE WALKED FROM THE BUNDLE** (cpp/featurise/af3_weights.h, the port of
-shared/af3/weights/weights.js and diffusion-weights.js, with the dialect table generated from
-shared/af3/dialect.js by tools/gen-native-featuriser-tables.mjs). `--family=<m>` names the dialect; the
+shared/af3/weights/weights.js and diffusion-weights.js, with the dialect table, cpp/featurise/dialects.inc, kept in
+colabfold-cpp and held to af3-any-model's model_config.py by featurise/check_dialects.py). `--family=<m>` names the dialect; the
 walk reads the bundle's tensor names and shapes and says which slice of which tensor each native weight
 is - zeros, ones, or a per-block LayerNorm scale folded into its projection as the page's loader folds
 it - so a re-exported bundle needs nothing regenerated. It replaced `af3/maps/*.map`, which a
@@ -223,7 +225,7 @@ SEP 0.074 / 0.108).
 
 **Chai-1** (`--family=chai1`) folds through the same binary on af3-any-model's conventions (the
 `chai*` flags in shared/af3/dialect.js), and takes two things nobody else does: ESM2 3B's embeddings,
-computed in the fold from af3-any-model's `lm/esm2.bin.zst` (`--esm-bundle=<its directory>`, within
+computed in the fold from af3-any-model's `lm/esm2.bin.zst` (`--esm-weights=<its directory>`, within
 1.0e-2 of the float32 model, its int8 codes resident), and chai-lab's structure token-pair weights,
 which af3-any-model's converter drops and its chai1 blobs now carry (dev/tools/export_chai1_structure_pair.py
 reads them out of chai-lab, dev/tools/add_chai1_structure_to_blob.py adds them). Against af3-any-model at f32, every trunk seam
@@ -621,7 +623,7 @@ af3-6mrr 0.515 A / 87.57 where int5 gives 0.550 / 87.39; the kitchen sink 79.04 
 
 ## Other AF3-lineage models
 
-`--model=<name>` on `fold` (or `--bundle=` on the exporter, `--oracle-model=<name>` for its own
+`--model=<name>` on `fold` (or `--bundle=` on the JavaScript exporter, `--oracle-model=<name>` for its own
 oracles) folds the other checkpoints the page offers, through the same dialect flags:
 
 | model | against its own af3-any-model oracles | 6MRR from its sequence | 5CAJ + its crystal |

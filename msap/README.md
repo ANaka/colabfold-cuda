@@ -41,7 +41,7 @@ draws a subsample of 512 rows (see "The subsample" below).
 | `--out=<dir>` | required | the output directory |
 | `--weights=<dir>` | `weights/` beside the binary | the exported weights |
 | `--depth=N` | 512 | the subsample's depth (the reference's default) |
-| `--cov=N --qid=N` | 70, 15 | the rows kept before the greedy subsample: % coverage of the query and % identity to it, counted as hhfilter counts them. The defaults are the authors' notebook's; its README example uses qid 30, which reads the same on 5CAJ, 1TIM and 5K9P |
+| `--cov=N --qid=N` | 70, 15 | minimum coverage and query identity before greedy selection. Both accept decimal percentages from 0 to 100 inclusive (e.g. `--qid=12.5`). The defaults follow the authors' notebook. Their README example uses `--qid=30` |
 | `--chain-breaks=i,j` | none | the residue each chain after the first starts at. A ColabFold `#len1,len2` header gives them too. The token index is shifted by 100 from each break on, as the reference does |
 | `--embeddings` | off | also write `query.npy` and `pair.npy` |
 | `--contacts-only` | off | stop after layer 18 (0-based; 19 of the 22 layers run): the same contacts, about 15% faster (no logits, no embeddings) |
@@ -55,13 +55,12 @@ Advanced options:
 
 | flag | |
 |---|---|
-| `--exact` | every activation float32, ~4x slower. The default is the fast path: f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 (`--fast` is accepted and is the default) |
 | `--no-fp8` | on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them |
 | `--mem` | device memory in use at each phase, and the largest scratch buffers |
 | `--stages` | each stage's time |
 | `--oracle=<dump dir> --check` | compare every stage against a reference dump (see "Checking it") |
 
-`--conservation` and `--jacobian` need the fast path and a whole pass: they do not run with `--exact`,
+`--conservation` and `--jacobian` need the fast path and a whole pass: they do not run with `--f32`,
 `--contacts-only` or `--check`. `--contacts-only` does not run with `--embeddings` or `--check`.
 
 ## Output
@@ -110,14 +109,19 @@ The reference (`MSA_Pairformer.dataset.MSA`) does two things:
 1. It runs hhfilter (`-id 90 -diff N -cov 70 -qid 30 -qsc -20`).
 2. It then greedily adds the row with the largest mean Hamming distance to the rows already chosen, until it has N rows.
 
-Here, step 1 keeps rows with coverage ≥ 70% and identity to the query ≥ 15% (`--cov`, `--qid`, the authors' notebook's defaults), using msa-tools' `filter` ([sokrypton/msa-tools](https://github.com/sokrypton/msa-tools)). Step 2 is the reference's own greedy, on the device with integer sums. It takes 40-72 ms for up to 21,008 rows.
+Here, step 1 adapts [msa-tools](https://github.com/sokrypton/msa-tools)' filter. It always keeps the query.
+Other rows need coverage ≥ 70% and query identity ≥ 15% by default. Both thresholds use exact integer comparisons.
+Coverage is the fraction of columns occupied by a non-gap in the row. Identity is the fraction of those residues
+matching the query. A query gap counts as a mismatch. An all-gap row has zero identity.
+
+Step 2 is the reference's own greedy, on the device with integer sums. It takes 40-72 ms for up to 21,008 rows.
 
 hhfilter's `-id 90 -diff` is left out. The table is the reference model's top-L long-range Cβ contacts (|i-j| ≥ 24, Cβ < 8 Å against the crystal), with top-L/2 in brackets:
 
 | subsample | 5CAJ | 1TIM | 5K9P |
 |---|---|---|---|
 | the reference's (hhfilter + greedy) | 0.885 (0.946) | 0.891 (0.959) | 0.853 (0.892) |
-| this one | 0.858 (0.954) | 0.895 (0.943) | 0.813 (0.919) |
+| this port before exact thresholding | 0.858 (0.954) | 0.895 (0.943) | 0.813 (0.919) |
 | the alignment's first 512 rows | 0.724 | 0.781 | 0.240 |
 
 The greedy stage does the selecting. A redundancy cut before it is quadratic in the depth.

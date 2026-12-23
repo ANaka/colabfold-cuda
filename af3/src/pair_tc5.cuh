@@ -26,10 +26,29 @@ inline const half* kMajor(const half* w, int K, int N) {
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : made) CK(cudaFreeAsync(p, STREAM)); made.clear(); }); hooked = true; }
   auto it = made.find(w);
   if (it != made.end()) return it->second;
+  // (a call can come inside the trunk's graph capture: a pass that is captured is not always the first to meet the weight
+  // - under a card short of room its blocks' sizes change pass to pass, and the path with them (9g2g, 536 tokens, boltz2
+  // under --memory=14: "operation not permitted when stream is capturing"). There the copy is made outside the graph:
+  // on a stream of its own, waited for, with the thread's capture mode relaxed for the allocation and the waits.
+  // The weight it reads was written before the capture began)
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  const bool capturing = cap != cudaStreamCaptureStatusNone;
+  static LF_TLS cudaStream_t side = nullptr;
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  if (capturing) {
+    CK(cudaThreadExchangeStreamCaptureMode(&mode));
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+  }
   std::vector<half> h((size_t)K * N), t((size_t)K * N);
-  CK(cudaMemcpy(h.data(), w, h.size() * 2, cudaMemcpyDeviceToHost));
+  if (capturing) { CK(cudaMemcpyAsync(h.data(), w, h.size() * 2, cudaMemcpyDeviceToHost, side)); CK(cudaStreamSynchronize(side)); }
+  else CK(cudaMemcpy(h.data(), w, h.size() * 2, cudaMemcpyDeviceToHost));
   for (int k = 0; k < K; ++k) for (int n = 0; n < N; ++n) t[(size_t)n * K + k] = h[(size_t)k * N + n];
-  half* d; CK(cudaMalloc(&d, t.size() * 2)); CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
+  half* d; CK(keptMalloc(&d, t.size() * 2));
+  if (capturing) {
+    CK(cudaMemcpyAsync(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice, side)); CK(cudaStreamSynchronize(side));
+    CK(cudaThreadExchangeStreamCaptureMode(&mode));   // (the thread's own mode back)
+  } else CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
   made[w] = d;
   return d;
 }
@@ -106,7 +125,7 @@ __device__ __forceinline__ void tmaStore3(const CUtensorMap* map, const void* sr
 __device__ __forceinline__ void bulkCommit() { asm volatile("cp.async.bulk.commit_group;" ::: "memory"); }
 template <int N> __device__ __forceinline__ void bulkWaitRead() { asm volatile("cp.async.bulk.wait_group.read %0;" :: "n"(N) : "memory"); }
 template <int N> __device__ __forceinline__ void bulkWait() { asm volatile("cp.async.bulk.wait_group %0;" :: "n"(N) : "memory"); }
-__device__ __forceinline__ void epiSync() { asm volatile("bar.sync 1, 128;" ::: "memory"); }   // (warps 4-7)
+__device__ __forceinline__ void epiSync() { asm volatile("barrier.cta.sync 1, 128;" ::: "memory"); }   // (warps 4-7)
 
 __global__ void __launch_bounds__(320, 1) gridInTc(const __grid_constant__ CUtensorMap mapP, const __grid_constant__ CUtensorMap mapO,
     const __grid_constant__ CUtensorMap mapK, const __grid_constant__ CUtensorMap mapV, const float* __restrict__ lnScale,
@@ -568,7 +587,7 @@ inline const half* w1Chunks(const half* W1) {
   CK(cudaMemcpy(h.data(), W1, h.size() * 2, cudaMemcpyDeviceToHost));
   for (int p = 0; p < NCH; ++p) for (int r = 0; r < 128; ++r) for (int k = 0; k < C; ++k)
     t[((size_t)p * 128 + r) * C + k] = h[(size_t)k * 2 * I + (r < HC ? HC * p + r : I + HC * p + r - HC)];
-  half* d; CK(cudaMalloc(&d, t.size() * 2)); CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
+  half* d; CK(keptMalloc(&d, t.size() * 2)); CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
   return made[W1] = d;
 }
 inline const half* w2Chunks(const half* W2) {
@@ -580,11 +599,11 @@ inline const half* w2Chunks(const half* W2) {
   CK(cudaMemcpy(h.data(), W2, h.size() * 2, cudaMemcpyDeviceToHost));
   for (int p = 0; p < NCH; ++p) for (int o = 0; o < C; ++o) for (int k = 0; k < HC; ++k)
     t[((size_t)p * C + o) * HC + k] = h[(size_t)(HC * p + k) * C + o];
-  half* d; CK(cudaMalloc(&d, t.size() * 2)); CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
+  half* d; CK(keptMalloc(&d, t.size() * 2)); CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
   return made[W2] = d;
 }
 }  // namespace trs
-__device__ __forceinline__ void epi8Sync() { asm volatile("bar.sync 2, 256;" ::: "memory"); }   // (warps 4-11)
+__device__ __forceinline__ void epi8Sync() { asm volatile("barrier.cta.sync 2, 256;" ::: "memory"); }   // (warps 4-11)
 __device__ __forceinline__ uint32_t clusterRank() { uint32_t r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
 __device__ __forceinline__ void clusterSync() { asm volatile("barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 // a TMA load multicast to the cluster's CTAs in mask: the data at dst's offset in each, completing on m's offset in each
@@ -984,7 +1003,7 @@ namespace tout {
 // shared memory: [2 stages] { the product tile, then the normalised A 32 KB; t2 32 KB; the pair tile 32 KB }; Wout 32 KB
 struct Lay { static constexpr uint32_t STG = 98304, A = 0, T2 = 32768, PR = 65536, W = 2 * STG, OB = W + 32768, LN = OB + 512, BAR = LN + 1024, BYTES = BAR + 256; };
 }
-__device__ __forceinline__ void lnSync() { asm volatile("bar.sync 3, 128;" ::: "memory"); }   // (warps 2-5)
+__device__ __forceinline__ void lnSync() { asm volatile("barrier.cta.sync 3, 128;" ::: "memory"); }   // (warps 2-5)
 __global__ void __launch_bounds__(320, 1) triOutTc(const __grid_constant__ CUtensorMap mapProd, const __grid_constant__ CUtensorMap mapT2,
     const __grid_constant__ CUtensorMap mapP, const float* __restrict__ cnScale, const float* __restrict__ cnOffset, const half* __restrict__ WoT,
     const float* __restrict__ ob, int L, int Lp) {

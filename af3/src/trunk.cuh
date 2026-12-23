@@ -585,7 +585,7 @@ inline void usePair16(Trunk& t, bool on) {
   if ((on != t.p16 || !t.pair) && sharded(t)) { fprintf(stderr, "a sharded pair stays bf16\n"); lfExit(1); }
   if (on != t.p16 || !t.pair) {
     const bool shared = mg::splitting(t.pair);     // (several GPUs: the shared pair has f32's room, and is kept)
-    if (t.pair && !shared) { CK(cudaFree(t.pair)); ++MEM_GEN; }
+    if (t.pair && !shared) freeEither(t.pair);
     if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); ++MEM_GEN; t.prevPair = nullptr; }
     if (!shared) t.pair = on ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>(pc)) : dalloc(pc);
     t.p16 = on;
@@ -615,6 +615,12 @@ __global__ void outerMaskK(const float* __restrict__ seq, float* __restrict__ pm
 // wantPair16: the fold will hold its pair in bf16 where every stack takes it (af3.cu's want16) - allocated so here, never
 // as an f32 pair first: that pair was 24.5 GB at 6,916 tokens, a transient peak, and 51 GB at 10,000 does not allocate
 inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc = nullptr);
+// The MSA stack's activations, Smax x n x Cm in f32 (a native draw's S changes pass to pass): each pass embeds them afresh (embed) and nothing after the trunk reads them, so they
+// come from the pool and go back when the passes are done. Held to the fold's end they were its largest tensor where a model reads its
+// whole alignment: Mol-1 at 2,199 tokens with 15,569 rows, 26.3 GB beside a confidence head that was then refused 2.2 on a 48 GB L40S
+inline void trunkMsa(Trunk& t) { if (!t.msa) t.msa = poolAlloc((size_t)t.Smax * t.n * t.Cm); }
+// (freeEither waits for the free: one still queued is "used" when the next decision asks what is free, and that answer is kept)
+inline void releaseTrunkMsa(Trunk& t) { if (t.msa) { freeEither(t.msa); t.msa = nullptr; } }
 inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false, const float* targetFeatDev = nullptr) {
   Trunk t{};
   t.n = (int)M.meta("batch.tokens");
@@ -689,7 +695,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
     CK(cudaMemsetAsync(t.pair, 0, slab, STREAM));
   } else {
   t.pair = pairAlloc(); t.single = dalloc((size_t)t.n * t.Cs);
-  t.msa = dalloc((size_t)t.S * t.n * t.Cm);
+  trunkMsa(t);
   // on a card short of room the recycled pair is the pair itself, re-embedded in place (embed): no second
   // pair-sized tensor - 9 GB at 4192 tokens - and the first pass starts from a zeroed pair
   t.inPlaceRecycle = shortPair(pairs, t.C);
@@ -795,9 +801,10 @@ inline void freeTrunk(Trunk& t) {
     for (void* p : {(void*)t.hostRows, (void*)t.hostDeletion, (void*)t.hostMask, (void*)t.hostQuery}) CK(cudaFreeHost(p));
     if (t.hostPaired) { CK(cudaFreeHost(t.hostPaired)); t.hostPaired = nullptr; }
   }
-  for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.msa, (void*)t.targetFeat, (void*)t.pairMask,
+  releaseTrunkMsa(t);
+  for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.targetFeat, (void*)t.pairMask,
                   (void*)t.prevSingle})
-    if (p) { CK(cudaFree(p)); ++MEM_GEN; }
+    if (p) freeEither(p);
   t = Trunk{};
 }
 
@@ -1497,6 +1504,17 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
 // [S][n][G][K], times the MSA mask; P[i,j,g,k,l] = sum_s L[s,i,g,k] R[s,j,g,l] - NOT divided by any count;
 // P = LN(P; eps 0.1, scale, offset) over its G*K*K; pair += P Wout + b. f32 throughout: the sum grows with
 // the alignment's depth before the norm.
+// A half warp reads one row of eight groups, two float4s per group.
+__global__ void groupMajor8K(const float4* L, const float4* R, const float* mask, float4* Lg, float4* Rg, size_t chunkRows, size_t rows) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t row = t / 16;
+  if (row >= chunkRows) return;
+  size_t dst = ((t / 2 % 8) * rows + row) * 2 + t % 2;
+  float4 l = L[t], r = R[t];
+  float m = mask[row];
+  Lg[dst] = make_float4(l.x * m, l.y * m, l.z * m, l.w * m);
+  Rg[dst] = make_float4(r.x * m, r.y * m, r.z * m, r.w * m);
+}
 // [S][n][G*K] * msaMask[S][n] -> [G][S][n][K] for both L and R in one pass
 __global__ void groupMajorDualK(const float* __restrict__ L, const float* __restrict__ R, const float* __restrict__ mask,
                                 float* __restrict__ Lg, float* __restrict__ Rg, int S, int n, int G, int K) {
@@ -1618,6 +1636,10 @@ __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __
   size_t dst = (((size_t)g * S + s0 + s) * n + i) * K + k;
   Lg[dst] = L[t] * m; Rg[dst] = R[t] * m;
 }
+// Even a deep MSA can end in a short chunk that favors the original kernels.
+inline bool deepMsaChunk(int msaDepth, size_t chunkPositions) {
+  return msaDepth >= 1024 && chunkPositions >= (1u << 17);
+}
 inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   int O = (int)M.meta(pre + ".outerChannels"), G = (int)M.meta(pre + ".groups"), K = O / G, per = G * K * K;
@@ -1640,7 +1662,12 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
     layerNorm2<float, float>(t.msa + (size_t)s0 * n * Cm, ln, cr, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
     linear<float, float>(ln, L, cr, Cm, O, pre + ".leftProjection");
     linear<float, float>(ln, R, cr, Cm, O, pre + ".rightProjection");
-    if (!blocked) groupMajorDualK<<<blocks((K & 3) == 0 ? (rows * O >> 2) : rows * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, S, n, G, K);
+    if (G == 8 && O == 64 && deepMsaChunk(S, cr)) {
+      // L and R are chunk-local. The output group stride spans all S rows.
+      size_t offset = (size_t)s0 * n;
+      groupMajor8K<<<blocks(cr * 16), 256, 0, STREAM>>>((const float4*)L, (const float4*)R, t.msaMask + offset,
+                                                       (float4*)(Lg + offset * K), (float4*)(Rg + offset * K), cr, rows);
+    } else if (!blocked) groupMajorDualK<<<blocks((K & 3) == 0 ? (rows * O >> 2) : rows * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, S, n, G, K);
     else groupMajorDualRowsK<<<blocks(cr * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, s0, sc, S, n, G, K);
   }
   int Bi = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * per * 2 + (size_t)n * C)));
@@ -1769,6 +1796,20 @@ __global__ void keyMaskK(const float* msaMask, float* keyMask, int S, int n) {
   int j = blockIdx.x * blockDim.x + threadIdx.x; if (j >= n) return;
   float m = 0; for (int s = 0; s < S; ++s) m = fmaxf(m, msaMask[(size_t)s * n + j]);
   keyMask[j] = m;
+}
+// One warp masks and packs eight 32-wide heads for one (sequence, token).
+__global__ void msaMaskedHeads8K(const uint4* v, const float* mask, uint4* out, int S, int n, int np) {
+  int j = blockIdx.x * 8 + threadIdx.x / 32, s = blockIdx.y, c = threadIdx.x % 32;
+  uint4 val = make_uint4(0, 0, 0, 0);
+  if (j < n) {
+    size_t row = (size_t)s * n + j;
+    val = v[row * 32 + c];
+    half2 mh = __float2half2_rn(mask[row]);
+    half2* h = reinterpret_cast<half2*>(&val);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) h[k] = __hmul2(h[k], mh);
+  }
+  out[(((size_t)(c / 4) * np + j) * S + s) * 4 + c % 4] = val;
 }
 template <class T>
 __global__ void msaVToHeadsK(const T* v, T* out, int S, int n, int heads, int d, int np) {
@@ -2035,8 +2076,13 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
        (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
        CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    if (chaiMask) scaleRows<T>(v, t.msaMask + (size_t)s0 * n, cr, Wd);
-    msaVToHeads<T>(v, vh, sc, n, heads, d, ldw);
+    if (chaiMask && std::is_same_v<T, half> && heads == 8 && d == 32 && sc <= 65535 && deepMsaChunk(S, cr)) {
+      msaMaskedHeads8K<<<dim3(ldw / 8, sc), 256, 0, STREAM>>>((const uint4*)v, t.msaMask + (size_t)s0 * n,
+                                                            (uint4*)vh, sc, n, ldw);
+    } else {
+      if (chaiMask) scaleRows<T>(v, t.msaMask + (size_t)s0 * n, cr, Wd);
+      msaVToHeads<T>(v, vh, sc, n, heads, d, ldw);
+    }
     // per head: O_h (n x sc*d) = W_h (n x n) V_h (n x sc*d); col-major O^T = V^T W^T
     // (K = ldw: the weights' padded columns and the values' padded rows are zero)
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, sc * d, n, ldw, &one, vh, cudaType<T>(), sc * d,

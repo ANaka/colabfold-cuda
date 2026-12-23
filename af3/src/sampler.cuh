@@ -4,6 +4,7 @@
 #include <charconv>
 #include "diffusion.cuh"
 #include "../../cpp/af3/src/rigid.cuh"
+#include "../../cpp/structure.h"   // (chainLabel: the job's chain ids)
 #include "frames.cuh"
 #include <random>
 #include <condition_variable>
@@ -556,7 +557,17 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   int n = (int)M.meta("batch.tokens"), dense = (int)M.meta("batch.dense");
   const int* aatype = M.i("batch.aatype"); const int* names = M.i("batch.refAtomNameChars");
   const int* elem = M.i("batch.refElement"); const float* mask = M.f("batch.predDenseAtomMask");
-  const int* chain = M.i("batch.asymId"); const int* resIdx = M.i("batch.residueIndex");
+  // (the chains as written: rf3's batch.asymId numbers its units by their ids as text, so asym N is not the Nth
+  // chain of the job when its ids are out of order - batch.outputAsymId is)
+  const int* chain = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId"); const int* resIdx = M.i("batch.residueIndex");
+  // (as the featuriser's pdb.h writes template.pdb: the job's ids when every one is a single letter, else the
+  // positional letters - pdb.js's, not A again at 27)
+  bool ownIds = !chainNames().empty();
+  for (auto& id : chainNames()) ownIds &= id.size() == 1;
+  auto chainChar = [&](int asym) {
+    return ownIds && asym >= 1 && asym <= (int)chainNames().size() ? chainNames()[asym - 1][0]
+      : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[(asym - 1) % 62];
+  };
   FILE* f = openOut(path, "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
   int serial = 1;
@@ -578,7 +589,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
     const char* res = aatype[t] >= 0 && aatype[t] < 20 ? RES[aatype[t]] : "UNK";
     fprintf(f, "ATOM  %5d %-4s %3s %c%4d    %8.3f%8.3f%8.3f%6.2f%6.2f          %2s\n", serial++ % 100000,
             strlen(name) < 4 ? (std::string(" ") + name).c_str() : name, res,
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[(chain[t] - 1) % 62],     // (pdb.js's: not A again at 27)
+            chainChar(chain[t]),     // (pdb.js's: not A again at 27)
             resIdx[t], x[i * 3], x[i * 3 + 1], x[i * 3 + 2], 1.0, bfactors ? bfactors[i] : 0.0, el);
   }
   fprintf(f, "END\n");
@@ -649,8 +660,7 @@ struct FrameStreamer {
       } else { out += line; out += '\n'; }
     }
     char name[64]; snprintf(name, sizeof name, "/frame-%04d.pdb", step);
-    writeWhole(dir + name, out.data(), out.size());
-    ++written;
+    if (writeWhole(dir + name, out.data(), out.size())) ++written;
   }
   void finish() { FRAME_HOOK = nullptr; TAP().drain(); }
 };
@@ -673,10 +683,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
   const int* res = M.i("batch.residueIndex");
   const float* seq = M.f("batch.seqMask");
-  auto chainId = [](int a) {
-    std::string id; for (a = a - 1; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; }
-    return id;
-  };
+  auto chainId = [](int a) { return chainLabel(a); };   // (the job's own ids: structure.h)
   // into one buffer and out in one write: a fprintf a number was 27 ms of every sample's file (two 261 x 261
   // matrices); std::to_chars's fixed precision rounds exactly as "%.2f" does, so the bytes are the same
   std::string j;

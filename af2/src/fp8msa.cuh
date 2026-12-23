@@ -23,7 +23,7 @@ using F8 = __nv_fp8_e4m3;
 // Each is undone by the next GEMM's alpha (an f16 or bf16 output) or carried by the bias (an e4m3 one)
 constexpr float XN_SCALE = 16.f, MID_SCALE = 8.f;
 inline bool on() {
-  static const bool v = (fp8Tensor() || LF_FP8_EMULATE) && !proc().noFp8;     // (--no-fp8: the emulated forms too)
+  static const bool v = (fp8Tensor() || LF_FP8_EMULATE) && !proc().noFp8 && !proc().f32;     // (--no-fp8 and --f32: the emulated forms too)
   return v;
 }
 __global__ void absMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
@@ -338,7 +338,7 @@ __global__ void __launch_bounds__(WM * 64, 1) transition8K(float* __restrict__ x
       *reinterpret_cast<unsigned short*>(Hs + swH(wm * 16 + g, c)) = __nv_cvt_float2_to_fp8x2(lo, __NV_SATFINITE, __NV_E4M3);
       *reinterpret_cast<unsigned short*>(Hs + swH(wm * 16 + g + 8, c)) = __nv_cvt_float2_to_fp8x2(hi, __NV_SATFINITE, __NV_E4M3);
     }
-    asm volatile("bar.sync %0, 64;" ::"r"(1 + wm) : "memory");     // the pair's two halves
+    asm volatile("barrier.cta.sync %0, 64;" ::"r"(1 + wm) : "memory");     // the pair's two halves
     uint32_t pa[4];
     ldsm4(pa, Hs + swH(wm * 16 + (lane & 15), (lane >> 4) * 16));
 #pragma unroll
