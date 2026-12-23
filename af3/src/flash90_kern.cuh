@@ -96,6 +96,9 @@ struct Params {
 FL90_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 FL90_DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory"); }
 FL90_DEVI void barArrive(uint64_t* b) { asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0];\n}\n" :: "r"(su(b)) : "memory"); }
+// Before a buffer this warp read with ordinary loads (ld.shared, ldmatrix) is given back to the TMA: the TMA is another proxy, and PTX
+// orders its next write after those reads only through this fence. (wgmma's own reads need none.)
+FL90_DEVI void readsDone() { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); }
 FL90_DEVI void barExpect(uint64_t* b, uint32_t bytes) {
   asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n}\n" :: "r"(su(b)), "r"(bytes) : "memory");
 }
@@ -1263,6 +1266,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if (t > 0) {
           wgWait0();
           fenceF(o); fenceF(l);
+          if constexpr (!RB) readsDone();
           if (lane == 0) {
             const int prevS = panel ? ((t - 1) < panel ? ((t - 1) & 3) : ((t - 1) - panel + 4))
                             : long13 ? ((t - 1) % NST)
@@ -1305,7 +1309,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       fenceR(S);
       if constexpr (shortQuery) {
         if (warp != 0) {
-          if (lane == 0) barArrive(empty + s);
+          if constexpr (!RB) readsDone();
+        if (lane == 0) barArrive(empty + s);
           return;
         }
       }
@@ -1421,10 +1426,12 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       if constexpr (!overlap || N < BK) {
         wgWait0();
         fenceF(o); fenceF(l);
+        if constexpr (!RB) readsDone();
         if (lane == 0) barArrive(empty + s);
       } else if (lastStreamTile) {
         wgWait0();
         fenceF(o); fenceF(l);
+        if constexpr (!RB) readsDone();
         if (lane == 0) barArrive(empty + s);
       }
     };

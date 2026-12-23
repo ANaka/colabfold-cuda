@@ -1441,7 +1441,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty); } \
           softmaxPV_4x4_vd<CW, FIRST, APPROX, 2, 0, STG, BIAS_T>(curS, vdTile3, bias, a3, peaks3, thresh3, bFold3, ovfMask, 64u, carry); \
           wgWait0(); fenceR(carry); a2.fence(); fenceR(bias); a3.fence(); \
-          if (lane == 0) barArrive(empty + curS); \
+          readsDone(); if (lane == 0) barArrive(empty + curS); \
           if constexpr (HASNXT) { \
             int nxtS = curS ^ 1; uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0); \
             barWait(full + nxtS, nxtPh); \

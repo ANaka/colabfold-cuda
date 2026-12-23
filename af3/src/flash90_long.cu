@@ -422,7 +422,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
             loadQK0(t + 1, nxtS, nxtPh, c1, nxtW, nxtLast);
             asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
             fenceR(c0); fenceAcc(as);
-            if (lane == 0) barArrive(empty + curS);
+            readsDone(); if (lane == 0) barArrive(empty + curS);
             wgWait0();
             fenceR(c1);
 #pragma unroll
@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           } else {
             wgWait0();
             fenceR(c0); fenceAcc(as);
-            if (lane == 0) barArrive(empty + curS);
+            readsDone(); if (lane == 0) barArrive(empty + curS);
           }
         };
         runSolo(0, std::true_type{}, W64, std::true_type{}, W64, std::false_type{});
@@ -581,14 +581,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         loadQK_Q(0, t + 1, nxtS, nxtPh, carry, nxtW, nxtLast);
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
         fenceR(next); fenceAcc(a1);
-        if (lane == 0) barArrive(empty + curS);
+        readsDone(); if (lane == 0) barArrive(empty + curS);
         wgWait0();
         fenceR(carry);
         curS = nxtS; curPh = nxtPh;
       } else {
         wgWait0();
         fenceR(next); fenceAcc(a1);
-        if (lane == 0) barArrive(empty + curS);
+        readsDone(); if (lane == 0) barArrive(empty + curS);
       }
     };
     runStep(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
@@ -954,7 +954,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
             loadQK0(t + 1, nxtS, nxtPh, c1, nxtW, nxtLast);
             asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
             fenceR(c0); fenceAcc(as);
-            if (lane == 0) barArrive(empty + curS);
+            readsDone(); if (lane == 0) barArrive(empty + curS);
             wgWait0();
             fenceR(c1);
 #pragma unroll
@@ -963,7 +963,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
           } else {
             wgWait0();
             fenceR(c0); fenceAcc(as);
-            if (lane == 0) barArrive(empty + curS);
+            readsDone(); if (lane == 0) barArrive(empty + curS);
           }
         };
         runSolo(0, std::true_type{}, W64, std::true_type{}, W64, std::false_type{});
@@ -1105,14 +1105,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
         loadQK_Q(0, t + 1, nxtS, nxtPh, carry, nxtW, nxtLast);
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
         fenceR(next); fenceAcc(a1);
-        if (lane == 0) barArrive(empty + curS);
+        readsDone(); if (lane == 0) barArrive(empty + curS);
         wgWait0();
         fenceR(carry);
         curS = nxtS; curPh = nxtPh;
       } else {
         wgWait0();
         fenceR(next); fenceAcc(a1);
-        if (lane == 0) barArrive(empty + curS);
+        readsDone(); if (lane == 0) barArrive(empty + curS);
       }
     };
     runStep(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
@@ -1580,12 +1580,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           loadQK_Q(0, t + 1, nxtS, nxtPh, carry, nxtW, nxtLast);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(next); a1.fence();
-          if (lane == 0) barArrive(empty + curS);
+          readsDone(); if (lane == 0) barArrive(empty + curS);
           wgWait0(); fenceR(carry);
           curS = nxtS; curPh = nxtPh;
         } else {
           wgWait0(); fenceR(next); a1.fence();
-          if (lane == 0) barArrive(empty + curS);
+          readsDone(); if (lane == 0) barArrive(empty + curS);
         }
       };
       runStep2(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
@@ -1619,14 +1619,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           loadQK_Q(0, t + 1, nxtS, nxtPh, next, nxtW, nxtLast);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(carry); a2.fence();
-          if (lane == 0) barArrive(empty + curS);
+          readsDone(); if (lane == 0) barArrive(empty + curS);
           wgWait0(); fenceR(next);
 #pragma unroll
           for (int i = 0; i < 16; ++i) { carry[i] = next[i]; }
           curS = nxtS; curPh = nxtPh;
         } else {
           wgWait0(); fenceR(carry); a2.fence();
-          if (lane == 0) barArrive(empty + curS);
+          readsDone(); if (lane == 0) barArrive(empty + curS);
         }
       };
       runStep3(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
@@ -1911,12 +1911,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
           loadQK_Q(0, t + 1, nxtS, nxtPh, carry, nxtW, nxtLast);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(next); a1.fence();
-          if (lane == 0) barArrive(empty + curS);
+          readsDone(); if (lane == 0) barArrive(empty + curS);
           wgWait0(); fenceR(carry);
           curS = nxtS; curPh = nxtPh;
         } else {
           wgWait0(); fenceR(next); a1.fence();
-          if (lane == 0) barArrive(empty + curS);
+          readsDone(); if (lane == 0) barArrive(empty + curS);
         }
       };
       runStep2(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
@@ -1950,14 +1950,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
           loadQK_Q(0, t + 1, nxtS, nxtPh, next, nxtW, nxtLast);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(carry); a2.fence();
-          if (lane == 0) barArrive(empty + curS);
+          readsDone(); if (lane == 0) barArrive(empty + curS);
           wgWait0(); fenceR(next);
 #pragma unroll
           for (int i = 0; i < 16; ++i) { carry[i] = next[i]; }
           curS = nxtS; curPh = nxtPh;
         } else {
           wgWait0(); fenceR(carry); a2.fence();
-          if (lane == 0) barArrive(empty + curS);
+          readsDone(); if (lane == 0) barArrive(empty + curS);
         }
       };
       runStep3(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;

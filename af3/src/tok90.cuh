@@ -681,7 +681,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       uint32_t Scur[16];
       loadAndQK(Scur, stCur, 0);
       wgWait0();
-      if (spl && lane == 0) barArrive(empty + sCur);
+      if (spl) { readsDone(); if (lane == 0) barArrive(empty + sCur); }
       softmaxAndScale(Scur, 0);
       for (int t = 0; t < fullTiles; ++t, ++u) {
         if (spl) barWait(fullV + sCur, (u / NST) & 1);
@@ -694,9 +694,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
           loadAndQK(Snxt, stNxt, t + 1);
           wgWait1();
           fenceF(o0); fenceF(o1);
+          if (!spl) readsDone();
           if (lane == 0) barArrive((spl ? emptyV : empty) + sCur);
           wgWait0();
-          if (spl && lane == 0) barArrive(empty + sNxt);
+          if (spl) { readsDone(); if (lane == 0) barArrive(empty + sNxt); }
           softmaxAndScale(Snxt, t + 1);
 #pragma unroll
           for (int i = 0; i < 16; ++i) Scur[i] = Snxt[i];
@@ -704,6 +705,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         } else {
           wgWait0();
           fenceF(o0); fenceF(o1);
+          if (!spl) readsDone();
           if (lane == 0) barArrive((spl ? emptyV : empty) + sCur);
         }
       }
@@ -715,13 +717,14 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         uint32_t S[16];
         loadAndQK(S, st, t);
         wgWait0();
-        if (spl && lane == 0) barArrive(empty + s);
+        if (spl) { readsDone(); if (lane == 0) barArrive(empty + s); }
         softmaxAndScale(S, t);
         if (spl) barWait(fullV + s, (u / NST) & 1);
         issuePVAndSumL(S, st);
         wgWait0();
         fenceF(o0); fenceF(o1);
-        if (lane == 0) barArrive((spl ? emptyV : empty) + s);
+        if (!spl) readsDone();
+          if (lane == 0) barArrive((spl ? emptyV : empty) + s);
       }
     }
     if constexpr (SHORT_K) {
@@ -733,13 +736,14 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       uint32_t S[4];
       loadAndQK(S, st, fullTiles);
       wgWait0();
-      if (spl && lane == 0) barArrive(empty + s);
+      if (spl) { readsDone(); if (lane == 0) barArrive(empty + s); }
       softmaxAndScale(S, fullTiles);
       if (spl) barWait(fullV + s, (u / NST) & 1);
       issuePVAndSumL(S, st);
       wgWait0();
       fenceF(o0); fenceF(o1);
-      if (lane == 0) barArrive((spl ? emptyV : empty) + s);
+      if (!spl) readsDone();
+          if (lane == 0) barArrive((spl ? emptyV : empty) + s);
       ++u;
     }
     if constexpr (SINGLE) loadGate();
@@ -2810,6 +2814,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       }
     }
     __syncwarp();
+    readsDone();
     if (lane == 0) barArrive(qRead);
 
     if (!active) {
@@ -2992,7 +2997,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
           if constexpr (EREL) {
             wgWait1();
             fenceR(S); acc.fence();
-            if (lane == 0) barArrive(relBar);
+            readsDone(); if (lane == 0) barArrive(relBar);
             wgWait0();
             fenceR(next);
           } else {
@@ -3007,7 +3012,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
         }
         if constexpr (!EREL || N2 == 0) {
           acc.fence();
-          if (lane == 0) barArrive(relBar);
+          readsDone(); if (lane == 0) barArrive(relBar);
         }
         cs = ns; cph = nph; cStOff = nStOff; cSD = nSD;
       };
@@ -3031,7 +3036,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
         pvFromS(S, cSD, keysTag, firstTag);
         wgWait0();
         fenceR(S); acc.fence();
-        if (lane == 0) barArrive(relBar);
+        readsDone(); if (lane == 0) barArrive(relBar);
         advC(cs, cph, cStOff, cSD);
       };
       doStep(0, std::integral_constant<int, BK>{}, F1, L0);
@@ -3340,7 +3345,7 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
       pvFromS(S, cSD, keysTag, firstTag);
       wgWait0();
       fenceR(S); acc.fence();
-      if (lane == 0) barArrive(relBar);
+      readsDone(); if (lane == 0) barArrive(relBar);
       advC(cs, cph, cStOff, cSD);
     };
     doStep(0, std::integral_constant<int, BK>{}, F1, L0);
@@ -3797,13 +3802,13 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
           uint32_t next[N2 / 4];
           loadQK(t + 1, ns, nph, nStOff, nSD, next, nxtW, nxtLastTag);
           wgWait1(); fenceR(S); acc.fence();
-          if (lane == 0) barArrive(relBar);
+          readsDone(); if (lane == 0) barArrive(relBar);
           wgWait0(); fenceR(next);
 #pragma unroll
           for (int i = 0; i < N2 / 4; ++i) carry[i] = next[i];
         } else {
           wgWait0(); fenceR(S); acc.fence();
-          if (lane == 0) barArrive(relBar);
+          readsDone(); if (lane == 0) barArrive(relBar);
         }
         cs = ns; cph = nph; cStOff = nStOff; cSD = nSD;
       };
