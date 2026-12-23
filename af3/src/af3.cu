@@ -21,6 +21,7 @@
 #include "diffusion.cuh"
 #include "sampler.cuh"
 #include "../../cpp/af3/src/scores.cuh"
+#include "scoresfast.cuh"
 #include "confidence.cuh"
 #include "affinity.cuh"
 #include "structural.cuh"
@@ -605,7 +606,7 @@ static int foldMain(int argc, char** argv) {
   double diffMs = 0, confMs = 0, bestScore = -1e30, trunkMs = 0; int best = 0; uint64_t bestSeed = seedList[0];
   StructureScores bestSS{ false, 0.0 };
   ConfidenceOut conf;
-  std::vector<float> x, bestContact;
+  std::vector<float> x, bestContact; std::string bestPath;      // (bestPath: the best sample's own file, with several)
   std::vector<std::string> ranking;
   FrameStreamer frames;
   // 🔴 A SEED GROUP WHOSE ATTENTION OVERFLOWED IS RUN AGAIN (Hopper). flash90's P V in half accumulators (fl90::PV_HACC) can
@@ -626,7 +627,7 @@ static int foldMain(int argc, char** argv) {
     if (gi == 0 && !pvRedo) {
       foldStart = std::chrono::steady_clock::now();
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
-      conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
+      conf = ConfidenceOut{}; x.clear(); bestContact.clear(); bestPath.clear(); ranking.clear();
     }
     if (gi > 0 || pvRedo || t.p16 != want16) {   // a fresh fold (or seed, or a group run again): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
@@ -638,7 +639,8 @@ static int foldMain(int argc, char** argv) {
     // (what the groups before this one left, which a group thrown away goes back to: empty for a fold's first)
     const auto keptScore = std::make_tuple(bestScore, best, bestSeed, bestSS); const size_t keptRanked = ranking.size();
     const ConfidenceOut keptConf = conf; const std::vector<float> keptX = x, keptContact = bestContact, keptAffX = affinityX;
-    const auto keptAffIptm = affinityIptm;
+    const auto keptAffIptm = affinityIptm; const std::string keptPath = bestPath;
+    bool bestHere = false;        // (the best sample so far is this group's)
     std::function<void(const char*, const float*, size_t)> none = [](const char*, const float*, size_t) {};
     // an input carrying the trunk's oracle (LocalFold's export-model.mjs --oracle) has its first pass's seams checked
     // against it - what the trunk-only mode (no --fold, removed) did; a fold's input carries none
@@ -830,6 +832,14 @@ static int foldMain(int argc, char** argv) {
     // (out == "/dev/null": no confidences file is written unless many samples write their own)
     const bool needContact = !embeddingsOnly && out != "/dev/null";
     std::vector<float> contact = (sharded(t) || !needContact) ? std::vector<float>() : contactProbabilities(t);
+    // ...and their text, the same in every sample's file: rendered once, on a thread beside the diffusion (each sample's
+    // writer rendered its own, half of what the fold waited for after its last confidence head)
+    std::shared_future<std::vector<std::string>> contactText;
+    auto renderContacts = [&] {
+      if (!contact.empty() && !contactText.valid())
+        contactText = std::async(std::launch::async, [&contact, n = t.n] { return matrixText2(contact.data(), n); }).share();
+    };
+    renderContacts();
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
@@ -948,6 +958,9 @@ static int foldMain(int argc, char** argv) {
     };
     prepare();
     releaseConcatCopies(); memReport("diffusion prepared");
+    // (the input's atoms and chains, which the scores and the files read: template.pdb parsed while the GPU samples)
+    std::future<void> atomsRead;
+    if (!structural) atomsRead = std::async(std::launch::async, [ids = chainNames()] { chainNames() = ids; foldAtoms(); });
     // --samples=N: N diffusion samples off one trunk (AF3 runs five) for every seed, each through the
     // confidence head and ranked by AF3's ranking score (src/scores.cuh). A seed's samples run as one
     // batch through the denoiser, sample k of seed s seeded sampleSeed(s, k); the best of them all is
@@ -1188,7 +1201,20 @@ static int foldMain(int argc, char** argv) {
                         StructureScores ss; double score; };
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
-    foldAtoms();                     // (built here, before any thread reads it)
+    if (atomsRead.valid()) atomsRead.get();
+    const FoldAtoms& inputAtoms = foldAtoms();                     // (built here, before any thread reads it)
+    renderContacts();                // (a sharded pair's, read above)
+    // the clash and disorder terms need the coordinates alone: every sample's on a thread from here, beside the heads
+    std::vector<std::future<StructureScores>> scoring;
+    if (!structural)                 // (OpenDDE's read the residues' atoms, gathered below)
+      for (size_t k = 0; k < cn; ++k)
+        scoring.push_back(std::async(std::launch::async, [&xs, &inputAtoms, k, cn, atoms3] {
+          return scoresfast::structureScoresFast(std::vector<float>(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3), inputAtoms, (int)cn);
+        }));
+    // (the files' atom order, every sample's the same: the first structure written gives it, and a later sample's two files then
+    // need not wait for each other)
+    auto orderOut = std::make_shared<std::promise<std::vector<size_t>>>();
+    const std::shared_future<std::vector<size_t>> atomOrder = orderOut->get_future().share();
     CONF_REUSE = true; CONF_HELD = false;      // (the samples' heads share their target_feat projections: confidence.cuh)
     for (int k = 0; k < (int)cn; ++k) {
       const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
@@ -1295,15 +1321,30 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, ids = chainNames()] {
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, contactText, &inputAtoms, cn, orderOut, atomOrder,
+                                                         scores = structural ? std::future<StructureScores>() : std::move(scoring[k]),
+                                                         ids = chainNames()]() mutable {
         chainNames() = ids;  // The writer thread has its own chain labels.
-        dp->ss = structureScores(dp->xk);              // AF3's clash and disorder terms, this sample's
+        // (the PAE's text beside the structure's file)
+        std::future<std::vector<std::string>> paeText;
+        if (many && dp->path != "/dev/null")
+          paeText = std::async(std::launch::async, [dp, n] { return matrixText2(dp->ck.pae.data(), n); });
+        // AF3's clash and disorder terms, this sample's
+        dp->ss = scores.valid() ? scores.get() : scoresfast::structureScoresFast(dp->xk, inputAtoms, (int)cn);
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
-        auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+        std::future<void> structure = std::async(std::launch::async, [&] {
+          chainNames() = ids;
+          try {
+            auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+            if (dp->k == 0) orderOut->set_value(std::move(order));
+          } catch (...) { if (dp->k == 0) orderOut->set_exception(std::current_exception()); throw; }
+        });
         if (dp->path != "/dev/null")
-          writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered);
+          writeConfidences(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
+                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
+                           contactText.valid() ? &contactText.get() : nullptr, paeText.get());
+        structure.get();
       }));
     }
     CONF_REUSE = false; CONF_HELD = false;
@@ -1332,9 +1373,14 @@ static int foldMain(int argc, char** argv) {
       }
       if (dp->score > bestScore || x.empty()) {
         bestScore = dp->score; best = dp->sk; bestSeed = dp->sd; conf = std::move(dp->ck); x = std::move(dp->xk); bestSS = dp->ss;
-        bestContact = contact;           // (its own trunk's: one a seed)
+        bestPath = dp->path; bestHere = true;
       }
     }
+    }
+    // (the best's contact map is its own trunk's, one a seed: taken once the group is ranked - nothing below reads this group's)
+    if (bestHere && !pvOverflow) {
+      if (contactText.valid()) contactText.wait();
+      bestContact = std::move(contact);
     }
     for (auto& name : pending) {
       if (pvOverflow || bestSeed != seedGroups[gi][0]) unlink((name + ".part").c_str());
@@ -1355,7 +1401,7 @@ static int foldMain(int argc, char** argv) {
     }
     if (pvOverflow) {
       std::tie(bestScore, best, bestSeed, bestSS) = keptScore; ranking.resize(keptRanked);
-      conf = keptConf; x = keptX; bestContact = keptContact; affinityX = keptAffX; affinityIptm = keptAffIptm;
+      conf = keptConf; x = keptX; bestContact = keptContact; bestPath = keptPath; affinityX = keptAffX; affinityIptm = keptAffIptm;
     }
     if (structural) {
       DIFF_EXTRA_BIAS = nullptr;
@@ -1395,8 +1441,12 @@ static int foldMain(int argc, char** argv) {
     std::vector<size_t> order;
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
-    if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
-                                             conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+    // (with several samples the best one's files are these already, but for the structure's name: copied, not rendered again)
+    const std::string bestStem = many && bestPath != "/dev/null" ? bestPath.substr(0, bestPath.size() - ext.size()) : std::string();
+    if (out != "/dev/null" && (bestStem.empty() || !copyWhole(bestStem + "_summary_confidences.json", stem + "_summary_confidences.json") ||
+                               !copyWhole(bestStem + "_confidences.json", stem + "_confidences.json")))
+      writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
+                       conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     if (STAGES) {
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;

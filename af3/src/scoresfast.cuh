@@ -1,3 +1,5 @@
+// the ranking score's clash and disorder terms (cpp/af3/src/scores.cuh's, their answers) with the surface's test points in
+// vectors, a flat hash of cells, and the file's three decimals rounded without printing them
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -371,8 +373,6 @@ inline double fractionDisorderedFast(const std::vector<ScoreAtom>& atoms, const 
 }
 
 inline StructureScores structureScoresFast(const std::vector<float>& x, const FoldAtoms& fa, int parallelSamples = 1) {
-  static const bool fastOn = true;
-  if (!fastOn) return structureScores(x);
   const int hw = std::max(1, (int)std::thread::hardware_concurrency());
   static const int perSmpCap = 6;
   const int nt = std::max(1, std::min(parallelSamples > 1 ? perSmpCap : hw, hw / std::max(1, parallelSamples)));

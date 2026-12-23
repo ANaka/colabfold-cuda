@@ -156,6 +156,24 @@ inline void closeOut(FILE* f, const std::string& path) {
   const bool bad = ferror(f) != 0;
   if (fclose(f) != 0 || bad) { fprintf(stderr, "Error: cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
 }
+// one written file's bytes under a second name, by the kernel; false where it cannot (the caller writes that file itself, and
+// says what is wrong with it)
+inline bool copyWhole(const std::string& from, const std::string& to) {
+  struct stat a, b;
+  const int in = open(from.c_str(), O_RDONLY | O_CLOEXEC);
+  if (in < 0) return false;
+  bool ok = fstat(in, &a) == 0 && S_ISREG(a.st_mode) &&
+            (stat(to.c_str(), &b) != 0 || (S_ISREG(b.st_mode) && !(a.st_dev == b.st_dev && a.st_ino == b.st_ino)));
+  const int fd = ok ? open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666) : -1;
+  ok = fd >= 0;
+  for (off_t left = ok ? a.st_size : 0; ok && left > 0;) {
+    const ssize_t n = copy_file_range(in, nullptr, fd, nullptr, (size_t)left, 0);
+    ok = n > 0; left -= ok ? n : 0;
+  }
+  if (fd >= 0 && close(fd) != 0) ok = false;
+  close(in);
+  return ok;
+}
 // ---------------------------------------------------------------- process settings
 // What a command line fixes for the whole process: taken OUT of argv by processSettings(), the first statement of every
 // port's main - before --gpus forks the ranks (each inherits them) and before anything reads one - and read through

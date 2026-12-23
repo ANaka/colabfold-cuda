@@ -1382,7 +1382,8 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
                              const std::vector<float>& plddt, const std::vector<float>& pae,
                              const std::vector<float>& tmTerm, const std::vector<float>& contact,
                              double ptm, double iptm, double ranking, double meanPlddt,
-                             bool hasClash, double fractionDisordered) {
+                             bool hasClash, double fractionDisordered,
+                             const std::vector<std::string>* contactText = nullptr, std::vector<std::string> paeText = {}) {
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" ||
                                             pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
@@ -1401,46 +1402,32 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
     char b[64]; auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::fixed, 2); s.append(b, r.ptr);
   };
   auto fixed2 = [&](float v) { fixed2to(j, v); };
-  auto matrix = [&](const std::vector<float>& m) {
-    j += "[";
-    parts.push_back(std::move(j));
-    j = std::string();
-    const int workers = (int)std::max<size_t>(1, std::min<size_t>({ (size_t)std::max(1u, std::thread::hardware_concurrency()),
-                                                                     16, (size_t)n / 64 }));
-    const size_t first = parts.size();
-    parts.resize(first + workers);
-    auto rows = [&](int w) {
-      std::string& s = parts[first + w];
-      const int i0 = (int)((size_t)n * w / workers), i1 = (int)((size_t)n * (w + 1) / workers);
-      s.reserve((size_t)(i1 - i0) * n * 7 + 16);
-      for (int i = i0; i < i1; ++i) {
-        s += i ? ",\n  [" : "[";
-        matrixjson::appendRow(s, m.data() + (size_t)i * n, n);      // (fixed2to's bytes: matrixjson.cuh)
-        s += "]";
-      }
-    };
-    std::vector<std::thread> pool;
-    for (int w = 1; w < workers; ++w) pool.emplace_back(rows, w);
-    rows(0);
-    for (auto& t : pool) t.join();
-    j += "]";
-  };
+  std::vector<const std::string*> shared;       // (parts' twin: a piece the caller holds, or null)
+  auto cut = [&] { parts.push_back(std::move(j)); shared.push_back(nullptr); j = std::string(); };
+  auto matrix = [&](std::vector<std::string> text) { cut(); for (auto& p : text) { parts.push_back(std::move(p)); shared.push_back(nullptr); } };
   j += "{\"atom_chain_ids\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; j += "\"" + chainId(asym[order[k] / dense]) + "\""; }
   j += "],\n \"atom_plddts\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; fixed2(plddt[order[k]]); }
   j += "],\n";
-  if (!contact.empty()) { j += " \"contact_probs\": "; matrix(contact); j += ",\n"; }
-  j += " \"pae\": "; matrix(pae);
+  if (!contact.empty()) {
+    j += " \"contact_probs\": ";
+    if (contactText) { cut(); for (auto& p : *contactText) { parts.emplace_back(); shared.push_back(&p); } }
+    else matrix(matrixText2(contact.data(), n));
+    j += ",\n";
+  }
+  j += " \"pae\": "; matrix(paeText.empty() ? matrixText2(pae.data(), n) : std::move(paeText));
   j += ",\n \"token_chain_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += "\"" + chainId(asym[i]) + "\""; }
   j += "],\n \"token_res_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += std::to_string(res[i]); }
   j += "]}\n";
-  parts.push_back(std::move(j));
-  FILE* f = openOut(stem + "_confidences.json", "w");
-  for (const std::string& part : parts) fwrite(part.data(), 1, part.size(), f);
-  closeOut(f, stem + "_confidences.json");
+  cut();
+  std::future<void> writing = std::async(std::launch::async, [&] {      // (beside the summary: 13 MB at 1,000 tokens)
+    FILE* f = openOut(stem + "_confidences.json", "w");
+    for (size_t k = 0; k < parts.size(); ++k) { const std::string& p = shared[k] ? *shared[k] : parts[k]; fwrite(p.data(), 1, p.size(), f); }
+    closeOut(f, stem + "_confidences.json");
+  });
 
   // the chains, by asym id; chain_pair_iptm, chain_ptm and chain_iptm as AlphaFold 3 defines them (cpp/featurise/ptm.h,
   // every port's): tmTerm the INTERFACE term (confidence.cuh's tmChainK), anchored on the tokens with frames
@@ -1453,7 +1440,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   else { cs.pair.assign((size_t)nc * nc, NAN); cs.ptm.assign(nc, NAN); cs.iptm.assign(nc, NAN); }
   const std::vector<double>& chainPtm = cs.ptm; const std::vector<double>& chainIptm = cs.iptm; const std::vector<double>& pairIptm = cs.pair;
   auto num = [](FILE* f, double v) { if (std::isfinite(v)) fprintf(f, "%.2f", v); else fprintf(f, "null"); };
-  f = openOut(stem + "_summary_confidences.json", "w");
+  FILE* f = openOut(stem + "_summary_confidences.json", "w");
   // chain_ids: one entry per CHAIN, in the order of chain_pair_iptm and chain_ptm (AlphaFold 3 since
   // google-deepmind/alphafold3 97de3b2; one per token before it) - token_chain_ids is the per-token list
   fprintf(f, "{\n  \"chain_ids\": [");
@@ -1509,9 +1496,10 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
     }
     // the minimum PAE over ordered pairs, row in one chain and column in the other; only a token with a frame has a row
     std::vector<double> mn((size_t)nc * nc, INFINITY);
+    std::vector<int> at(n);
+    for (int i = 0; i < n; ++i) at[i] = (int)(std::find(chains.begin(), chains.end(), asym[i]) - chains.begin());
     for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) {
-      int a = (int)(std::find(chains.begin(), chains.end(), asym[i]) - chains.begin());
-      int b = (int)(std::find(chains.begin(), chains.end(), asym[j]) - chains.begin());
+      const int a = at[i], b = at[j];
       if (frame[i] && a < nc && b < nc) mn[(size_t)a * nc + b] = std::min(mn[(size_t)a * nc + b], (double)pae[(size_t)i * n + j]);
     }
     fprintf(f, "  \"chain_pair_pae_min\": [");
@@ -1527,4 +1515,5 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
             fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
   }
   closeOut(f, stem + "_summary_confidences.json");
+  writing.get();
 }
