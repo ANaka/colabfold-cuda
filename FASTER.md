@@ -104,6 +104,20 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | 677ef28d | WARP's packing | Hopper, `--fp8 --approx` | The gated grid attention reads its values packed. From 513 tokens (OpenDDE's refiner, two tokens a residue, from ~257 residues): atoms change there and nowhere else. H100: OpenDDE 10,187 -> 9,840 ms at 1,000 tokens, level at 400; Mol-1 7,410 -> 7,128 at 1,000. `LF_GRID_PACK=0` |
 | d0b84abf | CZ, KITE | all | A file that cannot be written or renamed is said, never passed over: embeddings and distograms end the job, a `--frames` file is left out. cpp 7d6143b does the same for the features a fold reads. |
 | 47551be2 | CZ | scoring | `score.py` scores a run of one seed and one sample, Boltz-2's default. Every Boltz-2 result here was scored with it; it had not been committed. |
+| 787cd008 | CZ | Hopper | Two shared-memory slots of flash90 are fenced before the TMA load that refills them. Same bytes. |
+| 04900bfd | CZ, KITE | Hopper, FP8 cards | 48 barriers that only part of a block runs are the unaligned `barrier.cta`, as the PTX manual asks. Same bytes on H100, B200, L40S, A100. OpenDDE at 1,000 tokens on an H100 +0.3% in 16-bit, +0.6% under `--fp8`; the other models level. |
+| ef7668c8 | CZ, KITE | Hopper | lnh90: every warp has read a tile's stage before the next tile is loaded over it. Same bytes. |
+| df714791 | PLUMB | L40S, B200, `--approx` | The denoiser's projections in 8 bits, as on Hopper. L40S: OpenBind-0 2,433 -> 2,023 ms at 400 tokens, 12,265 -> 11,110 at 1,000; OpenDDE 8,295 -> 7,510 at 400; Mol-1, Chai-1, RosettaFold3 -2 to -9%. B200: OpenBind-0 -6%, OpenDDE -5% at 400. FoldBench on an L40S against 16-bit: +0.72 [-0.75, +2.18], passes. Without `--approx` a B200's bytes change in the last bits (one bias kernel). `LF_DIFF_E8=0` |
+| 4e0dff43 | CZ | `--serve` | A job's `--seed` wins over the server's `--seeds`. PR #108 on main. |
+| ed7f7b40 | CZ | short of memory | The diffusion keeps as many super blocks' biases as fit, not all or none. OpenDDE, 2,199 tokens, L40S, `--approx`, ten steps: 3,666 -> 2,300 ms, and 1,149 with the two pool changes below. PR #109 on main. |
+| 51aade6e | CZ, KITE | `--serve` | A job that cannot be read, removed or logged is an error by name. PR #107 on main. |
+| 899a2b6f | PLUMB | all | Small kept buffers ask the pools for their idle memory. OpenDDE `--approx`, 10 recycles, 2,199 tokens folds on a 48 GB L40S, where it ended out of memory. PR #118 on main, with the next row and the pool row. |
+| f00cf756 | KITE | all | The trunk's MSA activations go back when its passes are done, and (a later commit, WARP's review) that free is waited for. In use after the trunk at 1,000 tokens: Mol-1 11.6 -> 5.6 GB, Protenix-2 8.8 -> 4.8, Chai-1 8.4 -> 6.4. Mol-1 at 2,199 tokens and 15,569 MSA rows folds on a 48 GB L40S. |
+| 5022e7eb | PLUMB | all | `cudaFree` of pool memory leaves the pool counting it as used for the rest of the process; such a pair is now freed through its stream. OpenDDE, 2,199 tokens, L40S: 7.4 GB seen as free again. |
+| 6f653239 | CZ | Hopper, `--fp8`, Boltz-2 | Its query and key projection sums in f32 unless `--approx` is given, as the policy has it. H100: no cost at 400 or 1,000 tokens. `--fp8`'s atoms change a little; the other modes' do not. |
+| 173fc6c6 | CZ | ESMFold2 | The atom attention's gate wrote over an input it declares restrict. Same atoms. |
+| 5c4f4353 | CZ | scoring | A target folded again is scored on its new structure, not its old one. |
+| 1dfb6c55 | c7e6e6b3, WARP, MAIZE | cards with cp.async (not Hopper, which had it) | A 64-channel model's MSA transition in one kernel. Trunk on an A100, five passes, 400 / 1,000 tokens: Boltz-2 -9.2 / -3.8%, Chai-1 -5.2 / -1.9%, RosettaFold3 -4.6 / -0.8%. B200: Boltz-2 -4.1 / -2.7%. L40S: OpenBind-0 -2.8 / -1.2%. Atoms change; over six seeds the median distance to `--f32` is 0.43 / 0.15 / 0.39 A where it was 0.43 / 0.20 / 0.50 (OpenBind-0, Chai-1, Boltz-2), pLDDT within 0.03. Two gate baselines re-recorded. |
 
 Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
 
