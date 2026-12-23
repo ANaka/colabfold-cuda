@@ -183,6 +183,8 @@ Checks at 61c0d976. A100: af3, ef2 and af2 gates pass. H100, against the A100's 
 main does on that card, and two bond scores were missing (their reference downloads fail at random; main loses some too); af3 moves
 Boltz-2's affinity case, whose mean distance from `--f32` over 12 seeds is -0.039 here and -0.040 before the merge. ESMFold2 gives one
 structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
+| f5416f27 | PLUMB | Hopper | The held-weights transition (338d07e9) below 317 tokens too; it ran from 100,000 rows only. Same bytes. Whole folds at 200 / 300 tokens: IntelliFold-2 -3.5 / -4%, Mol-1 -4 / -3%, OpenDDE -3 / -3%; Chai-1 and Protenix-2 level. |
+| b1a76cb8 | KITE's finding | AlphaFold 2, Hopper | The outer product's memory request counts what its fused form holds. Same bytes. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
