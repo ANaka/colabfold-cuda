@@ -2216,6 +2216,22 @@ gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate
   }
 }
 
+// (the five samples of a token in one block, written for Hopper with nothing of Hopper's in it: Blackwell too - a B200's diffusion -10 ms of 420 at 400 tokens -
+// and Ada where the residual is bf16, which the Ampere form above does not read; with an f32 one that form is 7 to 19 ms a fold ahead there.
+// --define=LF_ADA_TOKGRID=0: Hopper alone; 1: not Ada)
+#ifndef LF_ADA_TOKGRID
+#define LF_ADA_TOKGRID 2
+#endif
+inline bool adaTokGrid(bool a16) {
+  static const int cc = ccOf();
+  return hopperKernels() || (LF_ADA_TOKGRID && cc >= 100) || (LF_ADA_TOKGRID > 1 && a16 && cc == 89);
+}
+// (--approx on an FP8 card that is not a Hopper: the denoiser's query/key/value/gate, up and down projections e4m3 through cuBLASLt, as --fp8 has them
+// on a Hopper. L40S, 5,000 rows, us a call: 108 -> 54, 108 -> 54, 60 -> 29. --define=LF_DIFF_E8=0: f16)
+#ifndef LF_DIFF_E8
+#define LF_DIFF_E8 1
+#endif
+inline bool diffE8Lt() { return LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox(); }
 // (gate, scale and shift shared by the samples: row r reads row r % period)
 template <class TO, class TI>
 void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* scale, const TI* shift,
@@ -2234,7 +2250,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           // (five samples a token on Ampere: the H100A agent's b2da581 as the A100 branch's 6bde9c03 opened it - adjacent blocks
           // the same token's samples, its conditioning read once in cache; 7.34 -> 6.41 us a call, byte-identical)
           if constexpr (!A16)
-            if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 && rows == 5 * period && ccMajor() == 8) {
+            if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 && rows == 5 * period && ccMajor() == 8 && !(ADALN_E8 > 0.f)) {
               auto kernel = out2 ? gatedAddAdaLnSamples80K<R, true> : gatedAddAdaLnSamples80K<R, false>;
               kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
                                                          scale2, shift2, out2, y2, gate2);
@@ -2243,7 +2259,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           static const bool adalnS8 = true;
           static const bool pdl8 = true;
           const bool sampleGridOk = y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
-                                    rows == 5 * period && hopperKernels() && tri90::smCount() >= 114;
+                                    rows == 5 * period && adaTokGrid(A16) && tri90::smCount() >= 114;
           if constexpr (!A16) {
             if (ADALN_E8 > 0.f && ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, true, true><<<rows, th, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8, ADALN_E8B); return; }
           }
@@ -3477,7 +3493,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       nr8 = on && noResidual && !tok && !shardedQ && C == 768 && I == 1536 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
-      qkv8 = (q8m == 1) && !tok && !shardedQ && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
+      qkv8 = (q8m == 1 || (diffE8Lt() && !anyUp)) && !tok && !shardedQ && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
       // Hybrid FP16 Q/K + per-row/col E4M3 V/G via 144x192 warp-specialized persistent kernel (M > 1344)
       // and token-grid 8-channel dual AdaLN writer beats full-FP16 persistent QKV across L=400..1400.
       const bool hybSz = (hybMode >= 2) || (hybMode == 1 && krows <= 1500);
@@ -3844,7 +3860,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       static const bool on = fp8TriHopper();
       static const bool dOn = fp8TriHopper();
       static const bool fuseOn = true;
-      if (on && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
+      if ((on || diffE8Lt()) && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
         uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
         zeroOnce(tn8, prows * C);
         ADALN_E8 = adaln8Scale();
@@ -3984,7 +4000,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool down8 = sp24Done;
       if constexpr (std::is_same_v<T, half>) {
         static const bool on = fp8TriHopper();
-        if (on && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
+        if ((on || diffE8Lt()) && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
           static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
           static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
           (void)hook;
