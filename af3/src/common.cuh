@@ -2754,8 +2754,8 @@ __device__ __forceinline__ half wRoundH(half h, int rnd) {
 // - KVRND16: compile-time 1-AND K4 truncation (& 0xfff0fff0u, drops 4 low fraction bits; shift 22 automatic at 1000..1408
 //   with haccPlan, shift 4 below; only a common K offset cancels in softmax) and packed RNE on f16x2 V (t=5) with ChatGPT's
 //   3-op pair-wide finite/NaN guard (|x| < 64512 = 0x7be0) at toutGin90K / goutgGin90K epilogues (Q identity).
-// - PTRIM16: compile-time 1-AND truncation (& 0xfffcfffcu, t=2, 5 kept bits) on bf16 triangle-mult a/b planes at tin90K P16
-//   and toutgTin90K16_3WG (LN_c absorbs the common gain).
+// - PTRIM16: guarded t=3 half-up on magnitude (4 kept bf16 fraction bits; keeps nonfinites nonfinite and preserves signed zero)
+//   on bf16 triangle-mult a/b planes at tin90K P16 and toutgTin90K16_3WG (#734b; LN_c absorbs the common gain).
 // - Both dispatched via template specializations (zero register/codegen overhead when off or below AF3_RND16_MIN, default 400).
 inline int rnd16Min() { static const int v = getenv("AF3_RND16_MIN") ? atoi(getenv("AF3_RND16_MIN")) : 400; return v; }
 inline bool kvRnd16On(int n) {

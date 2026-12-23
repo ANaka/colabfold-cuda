@@ -681,9 +681,34 @@ inline bool diffActBf16On() {
   static const bool on = !(getenv("AF3_DIFF_ACT_BF16") && !atoi(getenv("AF3_DIFF_ACT_BF16")));
   return on && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
 }
+// (fable, off-grid #738, 12-23) The lower token bound of the bf16-activation path and of the forms that come with it (the
+// per-sample AdaLN grid, the 16-bit encoder hand-off). It was 195: the window was cut around the 200-token benchmark length and
+// nothing in these forms needs it (gemini 12-23: no structural bound; the R4 attention form is a different matter and keeps its
+// 193..208 window). Below it a job ran the older forms, which cost the same GPU kernel time but overlap less from kernel to
+// kernel, so a 160-token job spent LONGER in diffusion than a 200-token one. Measured, GH200, R1 S5 200, diffusion, old bound ->
+// this one, level 2 8-bit | 16-bit: 192 tokens -12.9% | -8.6%, 176 -12.6% | -8.5%, 160 -12.3% | -8.1%, 144 -12.5% | -7.5%,
+// 128 -9.1% | -0.8%, 112 -9.4% | +0.5%, 96 -8.5% | +0.3%, 80 -10.5% | -8.0%, 64 -11.1% | -6.3%. Not byte-identical to the older
+// forms. Same seed and sample against them on inputs with an alignment (64..192 residues, two seeds x five samples): CA RMSD
+// 0.08..0.12 A 8-bit and 0.01..0.03 A 16-bit at 100..192 residues, where the old path's own samples lie 0.4..1.7 A apart.
+// Level 2 only: plain and --approx=1 jobs keep the old bound and their bytes. No benchmark length is below 195.
+// AF3_ACT16_MINN: the bound under level 2 (default 64, floor 32; 195 = as before).
+inline int actBf16MinN() {
+  static const int lo = getenv("AF3_ACT16_MINN") ? std::max(atoi(getenv("AF3_ACT16_MINN")), 32) : 64;
+  return lfmath::allowApprox2() ? std::min(lo, 195) : 195;
+}
 inline bool gaaBf16V8On() {
   static const bool on = !(getenv("AF3_GAA_BF16_V8") && !atoi(getenv("AF3_GAA_BF16_V8")));
   return on;
+}
+// (fable, off-grid #741, 12-23) The W32K AdaLN form ran up to 2 x SMs tokens (the short branch) and from 384 tokens; in between
+// (265..383 on 132 SMs) jobs fell back to the Bundled form. The 384 was the edge of the 400-token window, not a limit of the
+// form. Level 2 closes the gap: GH200, R1 S5 200, diffusion, 8-bit | 16-bit: 270 tokens -1.7% | level, 280 -1.3% | -0.7%,
+// 300 -0.8% | -0.5%, 320 -3.5% | -3.2%, 340 -2.7% | -2.7%, 360 -2.1% | -3.9%, 383 -2.8% | -3.0%. Not byte-identical to the
+// Bundled form (same seed + sample CA RMSD 0.10 A 8-bit, 0.02 A 16-bit on the 261-residue domain, old samples 0.4..0.6 A apart).
+// Plain and --approx=1 jobs keep 384 and their bytes. AF3_GAA_W32_MIDN=384: as before.
+inline int gaaW32MidN() {
+  static const int lo = getenv("AF3_GAA_W32_MIDN") ? atoi(getenv("AF3_GAA_W32_MIDN")) : 0;
+  return lfmath::allowApprox2() ? std::min(lo, 384) : 384;
 }
 inline bool gaa16aW32Short(int period) {
   static const bool on = !(getenv("AF3_GAA_16A_W32_SHORT") && !atoi(getenv("AF3_GAA_16A_W32_SHORT")));
@@ -695,7 +720,7 @@ inline bool gaa8aW32Short(int period) {
 }
 inline bool actBf16Eligible(int n, int krows, int C, size_t ldr, size_t ldn, bool tok, bool noResidual) {
   if (!diffActBf16On() || tok || noResidual || !DT_DEFER_LAST || ADA_RAW) return false;
-  if (C != 768 || krows != 5 * n || n < 195 || n > 65535 || (ldr & 3) || (ldn & 3)) return false;
+  if (C != 768 || krows != 5 * n || n < actBf16MinN() || n > 65535 || (ldr & 3) || (ldn & 3)) return false;
   if (!hopperKernels() || tri90::smCount() < 114) return false;
   static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
   static const bool adalnS8 = !(getenv("AF3_ADALN_S8") && !atoi(getenv("AF3_ADALN_S8")));
@@ -704,7 +729,7 @@ inline bool actBf16Eligible(int n, int krows, int C, size_t ldr, size_t ldn, boo
   if (!preCond || !adalnS8 || gaaTok != 0 || ctlnEnv) return false;
   static const int gaaW32Env = getenv("AF3_GAA_W32") ? atoi(getenv("AF3_GAA_W32")) : -1;
   static const int gaa480Env = getenv("AF3_GAA_480") ? atoi(getenv("AF3_GAA_480")) : -1;
-  const bool gaaW32 = gaaW32Env >= 0 ? (gaaW32Env != 0) : ((n >= 384 && n > 2 * tri90::smCount()) || gaa16aW32Short(n));
+  const bool gaaW32 = gaaW32Env >= 0 ? (gaaW32Env != 0) : ((n >= gaaW32MidN() && n > 2 * tri90::smCount()) || gaa16aW32Short(n));
   if (gaaW32) return true;
   const int gaa480_e8 = gaa480Env >= 0 ? gaa480Env : ((krows > 1536 && (n + 1) / 2 <= 2 * tri90::smCount()) ? 2 : 0);
   const int gaa480_f16 = gaa480Env >= 0 ? gaa480Env
@@ -734,7 +759,7 @@ inline bool actF16Eligible(int n, int krows, int C, size_t ldr, size_t ldn, bool
   static const bool gaaA2Env = !(getenv("AF3_GAA_A2") && !atoi(getenv("AF3_GAA_A2")));
   if (!gaaA2Env) return false;
   static const int gaaW32Env = getenv("AF3_GAA_W32") ? atoi(getenv("AF3_GAA_W32")) : -1;
-  const bool gaaW32 = gaaW32Env >= 0 ? (gaaW32Env != 0) : ((n >= 384 && n > 2 * tri90::smCount()) || (fp8TriHopper() ? gaa8aW32Short(n) : gaa16aW32Short(n)));
+  const bool gaaW32 = gaaW32Env >= 0 ? (gaaW32Env != 0) : ((n >= gaaW32MidN() && n > 2 * tri90::smCount()) || (fp8TriHopper() ? gaa8aW32Short(n) : gaa16aW32Short(n)));
   return gaaW32;
 }
 __global__ void f32ToF16ScaleK(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
@@ -2416,7 +2441,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
         if constexpr (std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
           static const bool adalnS8 = !(getenv("AF3_ADALN_S8") && !atoi(getenv("AF3_ADALN_S8")));
           static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
-          const bool sampleGridOk = y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
+          const bool sampleGridOk = y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= actBf16MinN() && period <= 65535 &&
                                     rows == 5 * period && hopperKernels() && tri90::smCount() >= 114;
           if (ADALN_E8 > 0.f) {
             if (sampleGridOk && !out2 && adalnS8) {
@@ -2435,7 +2460,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               using A = cuda::access_property;
               const uint64_t aProp = static_cast<uint64_t>((gaaL2 != 0) ? A{A::persisting{}} : A{});
               static const int gaaW32Env = getenv("AF3_GAA_W32") ? atoi(getenv("AF3_GAA_W32")) : -1;
-              const bool gaaW32 = DT_ACT_F16 || (gaaW32Env >= 0 ? (gaaW32Env != 0) : ((period >= 384 && period > 2 * tri90::smCount()) || gaa8aW32Short(period)));
+              const bool gaaW32 = DT_ACT_F16 || (gaaW32Env >= 0 ? (gaaW32Env != 0) : ((period >= gaaW32MidN() && period > 2 * tri90::smCount()) || gaa8aW32Short(period)));
               if (gaaW32 && preCond) {
                 if constexpr (!R) {
                   if (DT_ACT_BF16) {
@@ -2550,7 +2575,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             using A = cuda::access_property;
             const uint64_t aProp = static_cast<uint64_t>((gaaL2 != 0) ? A{A::persisting{}} : A{});
             static const int gaaW32Env = getenv("AF3_GAA_W32") ? atoi(getenv("AF3_GAA_W32")) : -1;
-            const bool gaaW32 = DT_ACT_F16 || (gaaW32Env >= 0 ? (gaaW32Env != 0) : ((period >= 384 && period > 2 * tri90::smCount()) || gaa16aW32Short(period)));
+            const bool gaaW32 = DT_ACT_F16 || (gaaW32Env >= 0 ? (gaaW32Env != 0) : ((period >= gaaW32MidN() && period > 2 * tri90::smCount()) || gaa16aW32Short(period)));
             if (gaaW32 && preCond && !out2) {
               if constexpr (!R) {
                 if (DT_ACT_BF16) {
@@ -5991,7 +6016,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   static const bool agg16On = !(getenv("AF3_AGG16") && !atoi(getenv("AF3_AGG16")));
   ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false;
   ENC_ACT16_ARM = agg16On && DT_ACT16_WANT && !needTap && !tok && DIFF_HALF && diffActBf16On() && NS == 5 && perToken == 768 &&
-                  n >= 195 && n <= 65535 && dec16On();
+                  n >= actBf16MinN() && n <= 65535 && dec16On();
   ENC_ACT16_F16_ARM = ENC_ACT16_ARM && DT_ACT16_F16_WANT && actF16On() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
   static const bool aggLnOn = !(getenv("AF3_AGGLN") && !atoi(getenv("AF3_AGGLN")));
   DT_LN_BY_AGG = false; DT_LN_USED = DtLnPlan{};

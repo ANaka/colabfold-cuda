@@ -4484,7 +4484,11 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
         for (int m = 0; m < 4; ++m) {
           pA[m] = gate2H(hacc[2 * m],     hacc[2 * (m + 4)],     hmA);
           pB[m] = gate2H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hmB);
-          if constexpr (PTRIM) { pA[m] &= 0xfffcfffcu; pB[m] &= 0xfffcfffcu; }
+          if constexpr (PTRIM) {
+            // #734b: t3 half-up on magnitude (4 kept bf16 fraction bits), guarded for finite FP16-derived BF16 (keeps nonfinites nonfinite and preserves signed zero)
+            const uint32_t dA = (pA[m] ^ (pA[m] >> 1)) & 0x20002000u; pA[m] = (pA[m] + (dA >> 11)) & 0xfff8fff8u;
+            const uint32_t dB = (pB[m] ^ (pB[m] >> 1)) & 0x20002000u; pB[m] = (pB[m] + (dB >> 11)) & 0xfff8fff8u;
+          }
         }
         const uint32_t ch = 4u * (uint32_t)(8 * (Gp & 1) + n4 + (lane >> 3)) + mch;
         const uint32_t at = uXY + ((mrow & 1) ? 8192u : 0u) + ch * 128u + (((2u * wiw) ^ (ch & 7u)) << 4);

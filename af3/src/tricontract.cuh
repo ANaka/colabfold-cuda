@@ -125,6 +125,73 @@ inline bool ltOffGridTile201(cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cubla
   if (say) fprintf(stderr, "lt off-grid %s m %d: tile 201 %s (cuBLASLt %zu)\n", site, m, took ? "taken" : "not offered, the site's own pick", ltVer);
   return took;
 }
+// (fable #717c, off-grid generality, not a score item: at a width nobody measured the heuristic's first candidate is often a "coop"
+// tile (two CTAs of a cluster sharing one operand: 272x128 / 288x128 / 256x144 coopA, 192x192 coopB ...), and in the fold these
+// lose to the plain tiles further down the same list: profile 7-16% a contraction, fold timer about 1% of the 16-bit trunk.
+// Within the one algorithm that serves these shapes (CUBLASLT_ALGO_CONFIG_ID 66), CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION bit 2 is
+// set on every coop kernel and on no other (bits 0 / 1: the TNT and the "h" variants). NVIDIA documents that attribute per
+// algorithm with no meaning across algorithms (chatgpt), so this is a MAPPING, read off --profile kernel names against the
+// candidate lists (agent-chat/patches/fable-ltlist.cu): 12.8.4 GH200 (fable, 19 widths, both precisions), 13.1.1 GH200
+// (claude, 7 widths) and 13.1.1 H100 SXM (gemini, 3 widths), all agreeing. It is used only on those library versions, only
+// between candidates of that same algorithm id, and only in this order of proof:
+//   1. the request is the site's OWN (same count, no workspace) and its leading candidate - the one the site would take - is
+//      valid, without workspace or split-K, and carries the bit (every attribute read must succeed with its full size);
+//   2. the first later candidate that is valid, without workspace or split-K, of the same algorithm id and WITHOUT the bit is
+//      taken. An attribute that cannot be read ends the rule.
+// Anything else returns false and the site's own request runs untouched, as with ltOffGridTile201. No tile ids are named.
+// Widths with a measured tile are left out by name, and so is everything under 592: the cells timed there were level (16-bit,
+// 496 tokens coop 24 -> plain 197 +0.3%, 512 +0.1%, 544 209 -> 151 +0.5%, all overlapping), while every cell from 592 up won.
+// offEnv 1: the mapped versions, 2: whatever the library, 0: never.
+// AF3_LT_PLAIN=0: this rule off, the rest as before. AF3_TC16_LT_SAY=1 prints each decision once a plan)
+inline bool ltBenchWidth(int m) { return m == 400 || m == 416 || m == 608 || m == 800 || m == 1008 || m == 1024 || m == 1200 || m == 1408; }
+inline bool ltFirstPlain(cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
+                         cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld, int offEnv, int nReq, const char* site, int m,
+                         cublasLtMatmulAlgo_t* algo) {
+  static const size_t ltVer = cublasLtGetVersion();
+  static const bool say = getenv("AF3_TC16_LT_SAY") && atoi(getenv("AF3_TC16_LT_SAY"));
+  static const bool on = !(getenv("AF3_LT_PLAIN") && !atoi(getenv("AF3_LT_PLAIN")));
+  if (!on || ltBenchWidth(m) || m < 592 || nReq < 2 || nReq > 16 || !(offEnv >= 2 || (offEnv == 1 && (ltVer == 120804 || ltVer == 130101)))) return false;
+  cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+  size_t ws = 0;
+  CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+  cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+  if (cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, ld, pref, nReq, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+  CB(cublasLtMatmulPreferenceDestroy(pref));
+  struct Cfg { bool ok; int id; uint32_t tile, splitk, custom; };
+  auto read = [&](int i) {
+    Cfg c{ false, 0, 0u, 0u, 0u }; size_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    c.ok = res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize == 0 &&
+           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &c.id, sizeof(c.id), &s0) == CUBLAS_STATUS_SUCCESS && s0 == sizeof(c.id) &&
+           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &c.tile, sizeof(c.tile), &s1) == CUBLAS_STATUS_SUCCESS && s1 == sizeof(c.tile) &&
+           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &c.splitk, sizeof(c.splitk), &s2) == CUBLAS_STATUS_SUCCESS && s2 == sizeof(c.splitk) &&
+           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &c.custom, sizeof(c.custom), &s3) == CUBLAS_STATUS_SUCCESS && s3 == sizeof(c.custom);
+    return c;
+  };
+  bool took = false; int coop = 0; uint32_t firstTile = 0, tookTile = 0; const char* why = "no candidates";
+  if (got > 0) {
+    const Cfg c0 = read(0);
+    // (the mapped algorithm on both versions is id 66; with offEnv 2 any id, but still one id for both candidates)
+    if (!c0.ok || c0.splitk > 1) why = "the leading candidate is not a plain-request plan";
+    else if (offEnv == 1 && c0.id != 66) why = "the leading candidate is not the mapped algorithm";
+    else if (!(c0.custom & 4u)) why = "the leading candidate is plain";
+    else {
+      firstTile = c0.tile; coop = 1; why = "coop candidates only";
+      for (int i = 1; i < got; ++i) {
+        const Cfg c = read(i);
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;     // (not a plan this site could take)
+        if (!c.ok) { why = "an attribute could not be read"; break; }
+        if (c.splitk > 1 || c.id != c0.id) continue;
+        if (c.custom & 4u) { ++coop; continue; }
+        *algo = res[i].algo; took = true; tookTile = c.tile; break;
+      }
+    }
+  }
+  if (say) {
+    if (took) fprintf(stderr, "lt plain %s m %d: tile %u for the coop tile %u (%d coop candidates passed over, cuBLASLt %zu)\n", site, m, tookTile, firstTile, coop, ltVer);
+    else fprintf(stderr, "lt plain %s m %d: %s, the site's own pick (cuBLASLt %zu)\n", site, m, why, ltVer);
+  }
+  return took;
+}
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f, int opKind = 0) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
@@ -349,6 +416,18 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
     const bool offList = wantTile == 0 && tileEnv < 0 && np > 1008 && np < 1408 && np != 1200 && offEnv > 0;
     if (offList) pl.ok = ltOffGridTile201(lt, pl.op, pl.l, pl.l, pl.l, pl.l, offEnv, "bf16ContractLt", np, &pl.algo);
     const bool offTook = pl.ok;
+    // (fable #717c: any other width from 592 up without a tile of its own, and the widths above where 201 is not offered - the
+    // first plain candidate where a coop one leads the site's own list of 8, see ltFirstPlain. Fold timer, rule on | off in one
+    // binary, 16a2 R10, mirrored, 8 warm folds an arm, trunk, cuBLASLt 12.8.4 GH200, same bytes in every cell: 592 -1.33%
+    // (244 -> 29), 624 -1.42% (215 -> 30), 640 -1.81% (248 -> 29), 672 -0.86% (414 -> 333), 720 -1.16% (416 -> 184), 816 -0.88% (236 -> 235), 912 -1.03% (209 -> 458), 928
+    // -1.16% (209 -> 151), 960 -0.77% (ld = np; 209 -> 29),
+    // 976 -1.22% (500 -> 197), 1,104 -1.29% (465 -> 460), 1,296 -0.95% (209 -> 460; 201 not offered there); every on-fold under
+    // every off-fold. 656: leader plain, nothing taken, -0.03%. 496 / 512 / 544: level, hence the bound. 13.1.1 H100 SXM
+    // (gemini), the rule's pick forced by AF3_TC16_LT_TILE: 976 -19.4 ms, 6/6, bit-exact. The 8-bit sites were timed too and
+    // left alone: mixed (1,104 -0.7%, 912 / 992 -0.5%, 976 / 720 / 864 level) and mostly int8 after #727)
+    if (!pl.ok && wantTile == 0 && tileEnv < 0 && offEnv > 0)
+      pl.ok = ltFirstPlain(lt, pl.op, pl.l, pl.l, pl.l, pl.l, offEnv, 8, "bf16ContractLt", np, &pl.algo);
+    const bool plainTook = pl.ok && !offTook;
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     // (no heuristic for the shape - NOT_SUPPORTED - is a plan that falls back, not an error; a split-K pick is passed over)
     const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, wantTile ? 16 : 8, res, &got);
@@ -370,7 +449,7 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
       uint32_t tile = 0; size_t sz = 0;
       if (pl.ok) cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
       fprintf(stderr, "tc16 cuBLASLt %zu: np %d ld %d -> %s tile %u%s\n", ltVer, np, ld, pl.ok ? "plan" : "no plan", tile,
-              offTook ? " (off-grid 201)" : offList ? " (off-grid: 201 not taken, old request)" : wantTile ? " (measured tile asked)" : "");
+              offTook ? " (off-grid 201)" : plainTook ? " (off-grid: first plain tile)" : offList ? " (off-grid: 201 not taken, old request)" : wantTile ? " (measured tile asked)" : "");
     }
     it = plans.emplace(std::make_tuple(np, ld, cs, C), pl).first;
   }
