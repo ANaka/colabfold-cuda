@@ -46,7 +46,7 @@ TMPL64_DEVI void barWait(uint64_t* b, uint32_t ph) {
   asm volatile("{\n.reg .pred p;\nL_WAIT_%=:\nmbarrier.try_wait.parity.shared.b64 p, [%0], %1;\n@!p bra L_WAIT_%=;\n}\n"
                :: "r"(su(b)), "r"(ph) : "memory");
 }
-TMPL64_DEVI void barSync(int id) { asm volatile("bar.sync %0, 128;\n" :: "r"(id) : "memory"); }
+TMPL64_DEVI void barSync(int id) { __syncwarp(); asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(id) : "memory"); }
 TMPL64_DEVI void wgFence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 TMPL64_DEVI void wgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 TMPL64_DEVI void wgWait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
@@ -607,6 +607,7 @@ __global__ void __launch_bounds__(R * 128, 1) gin64K(const __grid_constant__ Gin
     barWait(full + s, (uint32_t)((k / NST) & 1));
     uint32_t fa[KS][4];
     loadLn64(fa, su(smem) + L::P_O + (uint32_t)s * L::P_STG, sG, sB, wiw, lane, q);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (#757b: the slot's reads before its TMA refill)
     barSync(1 + wg);
     if (issuer && k + NST < nIter) issueP(k + NST);
 #pragma unroll
@@ -719,6 +720,7 @@ __global__ void __launch_bounds__(R * 128, 1) tin64K(const __grid_constant__ Tin
 
     uint32_t fa[KS][4];
     loadLn64(fa, su(smem) + L::P_O + (uint32_t)s * L::P_STG, sG, sB, wiw, lane, q);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (#757b: the slot's reads before its TMA refill)
     barSync(1 + wg);
     if (issuer && k + NST < nIter) issueP(k + NST);
 #pragma unroll

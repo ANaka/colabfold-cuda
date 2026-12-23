@@ -2119,6 +2119,9 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
     issueFull(2, 2, !bPre);
   }
   if (tid == 32) {
+    // (fable #766, CZ: every consumer thread has read its Q fragment from these bytes through the generic proxy and passed the
+    //  barrier above; one proxy fence in the issuing thread orders those reads before the TMA write into the same bytes)
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barExpect(qFull + 1, (uint32_t)(nAct * KV_B));
     for (int w = 0; w < nAct; ++w)
       tma3(su(smem) + (uint32_t)(L::QGS + w * KV_B), &p.mg, qFull + 1, 3 * Wd + h * D, bQtOf(wgBOf(w)) * BQ, sRowOf(wgSOf(w)));
@@ -6526,7 +6529,12 @@ __global__ void __launch_bounds__(384, 2) tok90R3_pv8tK(const __grid_constant__ 
     qa[ks][2] = sc2(r4[2], qb1); qa[ks][3] = sc2(r4[3], qb1);
   }
   asm volatile("bar.sync 1, %0;\n" :: "r"(actWgs * 128) : "memory");
-  if (tid == 0) issueFullS(2, 2, true);
+  if (tid == 0) {
+    // (fable #766, CZ: every consumer thread has read its Q fragment from these bytes through the generic proxy and passed the
+    //  barrier above; one proxy fence in the issuing thread orders those reads before the TMA write into the same bytes)
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    issueFullS(2, 2, true);
+  }
 
   uint32_t acc[14];
 #pragma unroll

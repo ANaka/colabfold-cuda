@@ -7424,9 +7424,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           kvPre = 0;
           {
             int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-            if ((FZ ? 1 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+            if ((FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
               const uint32_t bBytesN = pairN ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) + (P8_KVB_BIAS ? (uint32_t)K_BLK + V_TX : 0u) : (uint32_t)(4 * BIAS_B);
-              const int lim = (FZ ? 1 : p.kvf) < NST - 1 ? (FZ ? 1 : p.kvf) : NST - 1;
+              const int lim = (FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) < NST - 1 ? (FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) : NST - 1;
 #pragma unroll 1
               for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
                 const int s = (int)(u % NST);
@@ -7475,8 +7475,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           kvPre = 0;
           {
             int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-            if ((FZ ? 1 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
-              const int lim = (FZ ? 1 : p.kvf) < NST - 1 ? (FZ ? 1 : p.kvf) : NST - 1;
+            if ((FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+              const int lim = (FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) < NST - 1 ? (FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) : NST - 1;
 #pragma unroll 1
               for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
                 const int s = (int)(u % NST);
@@ -7579,10 +7579,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         kvPre = 0;
         {   // KV-first: the next item's first stages, into their ordinary slots, before the wait for the query slot
           int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-          if ((FZ ? 1 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+          if ((FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
             const uint32_t stgBytesN = P8 ? (uint32_t)(4 * BIAS_B + K_BLK) + V_TX
                                          : (pairN ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG) - (uint32_t)V_BLK + V_TX;
-            const int lim = (FZ ? 1 : p.kvf) < NST - 1 ? (FZ ? 1 : p.kvf) : NST - 1;
+            const int lim = (FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) < NST - 1 ? (FZ ? (QSLOTS == 2 ? 0 : 1) : p.kvf) : NST - 1;
 #pragma unroll 1
             for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
               const int s = (int)(u % NST);
@@ -8300,8 +8300,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 // 4,677.6 -> 4,670.2 ms (-8.45 paired, 7/8); 600 -2.5 (4/6), 800 +1.1, 1,000 -0.65, 1,400 +2.25 (1/8). GH200: level at 1,200 / 1,400.
 // AF3_FL8_QS2=1 every length, 0 never
 inline bool flQ8Slots2(int n, int lastKeys) {
+  (void)lastKeys;
   static const int env = getenv("AF3_FL8_QS2") ? atoi(getenv("AF3_FL8_QS2")) : -1;
-  return env >= 0 ? env != 0 : (lastKeys == 48 && n >= 1089 && n <= 1408);
+  const int qt1 = (n + BQ - 1) / BQ;
+  return env >= 0 ? env != 0 : (n >= 577 && n <= 1408 && qt1 != 16);
 }
 template <int LAST>
 inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
@@ -8314,7 +8316,12 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   constexpr size_t SMEM8T = 3 * 51200 + 2048 + 32768 + 8 * 8;   // (V8T: 188480)
   constexpr size_t QS2_MORE = 32768 + 2 * 8;                    // (#720: the second Q slot and its two barriers: 221,264, P8 227,408)
   auto launchQS = [&](auto oneSlot, auto twoSlots, auto oneFz, auto twoFz, size_t smem1, auto tag) {   // (tag: one ready flag a kernel pair)
-    const bool two = flQ8Slots2(ps.n, LAST), fz = flFrozen8(ps, LAST);
+    const bool two = flQ8Slots2(ps.n, LAST);
+    // (#770 / #763f, found and measured by Danial Gharaie: with two Q slots both the frozen and ordinary kernels run faster
+    //  without the KV-first stage; explicit AF3_KVF=1 drops out of frozen so the override still forces kvf=1.)
+    static const bool kvfSet = getenv("AF3_KVF") != nullptr;
+    const bool fz = flFrozen8(ps, LAST) && !(two && kvfSet && ps.kvf != 0);
+    if (two && !fz && !kvfSet) ps.kvf = 0;
     auto kernel = fz ? (two ? twoFz : oneFz) : (two ? twoSlots : oneSlot);
     const size_t smem = smem1 + (two ? QS2_MORE : 0);
     static LF_TLS bool ready[4] = {false, false, false, false};

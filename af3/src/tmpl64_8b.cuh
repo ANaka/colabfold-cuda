@@ -89,7 +89,7 @@ TMPL64_8B_DEVI void barWait(uint64_t* b, uint32_t ph) {
   asm volatile("{\n.reg .pred p;\nL_%=:\nmbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n@!p bra L_%=;\n}\n"
                :: "r"(su(b)), "r"(ph) : "memory");
 }
-TMPL64_8B_DEVI void barSync(int id) { asm volatile("bar.sync %0, 128;\n" :: "r"(id) : "memory"); }
+TMPL64_8B_DEVI void barSync(int id) { __syncwarp(); asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(id) : "memory"); }
 TMPL64_8B_DEVI void tma3(uint32_t dst, const CUtensorMap* m, uint64_t* b, int c0, int c1, int c2 = 0) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes "
                "[%0], [%1, {%3, %4, %5}], [%2];\n"
@@ -627,6 +627,7 @@ tin64K8(const __grid_constant__ Tin64_8Params p) {
 
     uint32_t fa[KS][4];
     loadLn64(fa, su(smem) + L::P_O + (uint32_t)s * L::P_STG, sG, sB, wiw, lane, q);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (#757b: the slot's reads before its TMA refill)
     barSync(1 + wg);
     if (issuer && k + NST < nIter) issueP(k + NST);
 #pragma unroll
@@ -1337,6 +1338,7 @@ goutTrans64K8(const __grid_constant__ GoutTrans64_8Params p) {
       fg[ks][hi2 + 0] = y0;
       fg[ks][hi2 + 1] = y1;
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (#757b: the slot's reads before its TMA refill)
     barSync(1 + wg);
     if (issuer && k + NST < nIter) issueTile(k + NST);
 
