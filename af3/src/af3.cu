@@ -1,4 +1,5 @@
 #define LF_AF3_MAIN_TU 1       // (the Hopper kernels of the *_tu.cu units declared here, not compiled again)
+#define LF_FLASH90_LINKED 1    // (flash90's units linked in: flash90.cuh launches theirs)
 // AlphaFold 3 in CUDA - the driver.
 //
 //   af3 <data-dir> --weights=<dir> --family=<model> [--out=fold.pdb] ...

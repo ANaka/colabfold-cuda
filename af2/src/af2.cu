@@ -11,6 +11,7 @@
 #define LF_ACC16 1                // the flash, grid output and transition kernels accumulate in f16 (af3/src/flash.cuh)
 // ...and its output: stdout, stderr and printf through the thread's job log when --multi's serveJobs has set one
 // (lfio::log, af3/src/common.cuh), the process's otherwise - every system header that names them first
+#define LF_FLASH90_LINKED 1    // (af3's flash90*.cu units are linked in - build.sh - and flash90.cuh launches theirs)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -814,6 +815,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     previous37 = std::move(now);
     return stop;
   };
+  // (Hopper: the triangle attention's P V in half accumulators can overflow - af3.cu, "A SEED GROUP WHOSE ATTENTION OVERFLOWED". The
+  // kernels raise a flag, read here once the passes are done: raised, the fold runs again from its zero recycled state in f32
+  // accumulators. An oracle, --frames and the embeddings, written as the passes run, take f32 accumulators from the start.)
+  fl90::resetJobPvHacc();
+  fl90::PV_HACC_HOLD = !oracle.empty() || writeFrames || saveEmbeddings;
+  for (bool again = true; again;) {
+  again = false;
   for (int pass = 0; pass < passes; ++pass) {
     bool check = pass == 0 && !oracle.empty();
     // The graph captures mask addresses, never RNG state. Refill on the
@@ -843,6 +851,16 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     if (settled(pass)) break;
   }
   CK(cudaStreamSynchronize(STREAM));
+  if (fl90::pvOverflowed()) {
+    if (tapPasses) TAP().shrink((size_t)64 << 20);     // (the discarded passes' lines out first)
+    fprintf(stderr, "warning: the attention's half-precision accumulators overflowed; folding again with f32 accumulators\n");
+    fl90::PV_HACC_OFF = again = true;
+    if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear(); }
+    CK(cudaMemset(prevRow, 0, (size_t)L * 256 * 4)); CK(cudaMemset(tight ? t.pair : prevPair, 0, pairs * 128 * 4));
+    CK(cudaMemset(prevPos, 0, (size_t)L * 37 * 3 * 4));
+    previous37.clear(); lastPassPos->clear(); converged = -1; ran = passes;
+  }
+  }
   double foldMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
   if (tapPasses) TAP().shrink((size_t)64 << 20);   // (every pass's line and files out before the fold says it is done)
   // the fold's own buffers (scratch is kept for the next fold, by name): a served process folds many
