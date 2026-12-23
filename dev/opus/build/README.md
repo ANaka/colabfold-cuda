@@ -16,6 +16,12 @@ This checks the launchers against the current source with Python 3.10+ and the i
 in `warp-quick.py` in the same patch. Use `--dispatcher tt16` to check just one route.
 A successful parse alone cannot establish that the generated CUDA compiles.
 
+To test launch geometry in the six flash dispatchers, run `python3 -B dev/opus/build/check-flash-bounds.py`.
+This needs a C++17 compiler but no GPU or CUDA toolkit. It uses CPU stand-ins to check that only
+the selected kernel is checked before setting its attribute, including on a warm call. The 4x2
+and D16 launchers keep their fixed 640-thread geometry. Changing
+the launch bound and matching the launch size alone does not make a kernel safe at the new size.
+
 ## Make the first split
 
 Use GCC with C++17, GNU binutils including `c++filt`, and the CUDA toolkit with `nvcc`,

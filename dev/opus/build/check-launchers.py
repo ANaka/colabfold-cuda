@@ -23,6 +23,7 @@ def extract(q, files, route):
     else:
         if route == "tok3":
             q["tok3_check"](files, files)
+        q["flash_bound_change"](files, files, route)
         q["stage_dispatch"](files, route)
 
 

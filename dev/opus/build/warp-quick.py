@@ -388,12 +388,17 @@ def trunk_launchers(c):
     return src
 
 
-def flash_kernel_call(s, mode8):
+def flash_kernel_call(s, mode8, params="ps"):
     """Match only the direct bit-3 call using this dispatcher's precision and length."""
     if "trunkPdlLaunchMask" not in s:
         return r"trunkPdlLaunch<3>\(kernel, "
     mode = "true" if mode8 else "false"
-    return r"trunkPdlLaunchMask<3>\(trunkPdlMask\(" + mode + r", ps\.n\), kernel, "
+    return r"trunkPdlLaunchMask<3>\(trunkPdlMask\(" + mode + r", " + params + r"\.n\), kernel, "
+
+
+def flash_bs83_call(selector):
+    return (r"auto kernel = streamRows8_4x3bsK<[^;\n]+>;\s+static LF_TLS bool ready = false;[^\n]*\n[^\n]*\n\s*"
+            + flash_kernel_call(selector, True) + r"[^\n;]*?, dim3\(512\), \w+, ps\);")
 
 
 def flash8_addition(s):
@@ -419,8 +424,7 @@ def flash8_addition(s):
     require("AF3_BS83" not in stripped.replace(selector, ""), "BS83 switch used outside flash8")
     require(k + "<" in selector and "__launch_bounds__(512, 1)" in s[a:d], "Missing BS83 entry")
     require(bool(guard) == ("#if AF3_BS83" in selector), "Inconsistent BS83 default")
-    require(re.search(r"auto kernel = streamRows8_4x3bsK<[^;\n]+>;\s+static LF_TLS bool ready = false;[^\n]*\n[^\n]*\n\s*" + flash_kernel_call(selector, True) + r"[^\n;]*?, dim3\(512\), \w+, ps\);", selector),
-            "Check BS83 thread count")
+    require(re.search(flash_bs83_call(selector), selector), "Check BS83 thread count")
     return stripped, guard + s[a:d].rstrip() + ";\n", guard, [k]
 
 
@@ -4022,7 +4026,8 @@ class ObjectBank:
 
 def flash_bound_change(base, inp, route):
     """Keep the original fingerprint rules except the one thread count in the active kernel."""
-    if route not in ("flash16x3", "flash8x3", "flash8", "flash16"):
+    fixed = route in ("flash16x2", "flashd16")
+    if not fixed and route not in ("flash16x3", "flash8x3", "flash8", "flash16"):
         return inp, None
     n, _, (fun,), (k,) = STAGE_ROUTES[route]
     previous = get(base, n)
@@ -4030,17 +4035,36 @@ def flash_bound_change(base, inp, route):
     a, b, _ = span(previous, k)
     x, y, _ = span(current, k)
     before, after = previous[a:b], current[x:y]
-    if before == after:
-        return inp, None
     pattern = r"__launch_bounds__\((512|640), 1\)"
     m, t = re.search(pattern, before), re.search(pattern, after)
-    require(m and t and m[1] != t[1] and after.replace(t[0], m[0], 1) == before,
-            "Only a 512/640 launch bound can change in a flash declaration")
-    # Require the known direct launch form. Other launch sites need a normal build.
+    require(m and t, "Unknown flash block size")
+    if fixed:
+        require(before == after and t[1] == "640", "This flash dispatcher requires a fixed block size of 640")
+
+    # The fingerprint excludes the launcher body. Check every site even if the
+    # declaration is unchanged, including the separate p4 launch in flashd16.
     launcher = block(current, "template <int LAST>\ninline void " + fun + "(", "\n}")
-    calls = re.findall(r"(?m)^[ \t]*" + flash_kernel_call(launcher, route.startswith("flash8")) + r"[^\n;]*?, dim3\((\d+)\), \w+, ps\);[ \t]*$", launcher)
+    if route == "flash8" and "streamRows8_4x3bsK<" in launcher:
+        # BS83 has its own 512-thread declaration, checked by flash8_addition.
+        require(before == after, "Use a fresh split to change block size with BS83")
+        launcher, found = re.subn(flash_bs83_call(launcher), "", launcher)
+        require(found == 1, "Unknown BS83 block size")
+    call = flash_kernel_call(launcher, route.startswith("flash8"), "p" if fixed else "ps")
+    arg = "p4?" if route == "flashd16" else "p" if fixed else "ps"
+    calls = re.findall(r"(?m)^[ \t]*" + call + r"[^\n;]*?, dim3\((\d+)\), \w+, " + arg + r"\);[ \t]*$", launcher)
     require(calls and set(calls) == {t[1]} and len(calls) == launcher.count("trunkPdlLaunch")
-            == launcher.count("auto kernel = " + k + "<") == launcher.count(k + "<"),
+            and "<<<" not in launcher and "pdlLaunch(" not in launcher,
+            "Each flash launcher must use the declared block size")
+    if before == after:
+        return inp, None
+    require(m[1] != t[1] and after.replace(t[0], m[0], 1) == before,
+            "Only a 512/640 launch bound can change in a flash declaration")
+    # Frozen kernels and Q-slot alternatives are pointer choices, not extra launches.
+    direct = launcher.count("auto kernel = " + k + "<")
+    frozen = launcher.count("auto frozen = " + k + "<")
+    slots = re.findall(r"(?m)^[ \t]*launchQS\((" + k + r"<[^;\n]+)\);[ \t]*$", launcher) if route == "flash8" else []
+    refs = direct + frozen + sum(args.count(k + "<") for args in slots)
+    require(len(calls) == direct + bool(slots) and refs == launcher.count(k + "<"),
             "Each flash launcher must use the declared block size")
     clean = inp.copy()
     clean["af3/src/flash90.cuh"] = (current[:x] + before + current[y:]).encode()
@@ -4048,12 +4072,47 @@ def flash_bound_change(base, inp, route):
 
 
 def guarded_flash_host(host, count):
-    # A launcher may contain old, unselected specializations which expect another number of
-    # warps. Check the post-link function address BEFORE setting any attributes or launching.
+    # A focused rebuild may leave other specializations on the old block size. Validate
+    # the final pointer, before setting any attributes, including on a warm ready flag.
     guard = 'extern "C" void warp_check_block_size(const void *);\n'
-    s, found = re.subn(r"(?m)^([ \t]*auto kernel = streamRows\w+<[^;\n]+>;)[ \t]*$",
-                       r"\1\n    warp_check_block_size(reinterpret_cast<const void*>(kernel));", host)
-    require(found == count, "Missing launch-geometry check")
+    check = "warp_check_block_size(reinterpret_cast<const void*>(kernel));"
+
+    def instrument(m):
+        indent, body = m.groups()
+        lines = [line.strip() for line in body.splitlines()]
+        direct = re.fullmatch(r"auto kernel = streamRows\w+<[^;]+>;", lines[0])
+        if not direct:
+            require(lines[0] in (
+                "auto kernel = two ? twoSlots : oneSlot;",
+                "auto kernel = fz ? (two ? twoFz : oneFz) : (two ? twoSlots : oneSlot);",
+            ), "Unknown flash slot selector")
+        if not any("frozen" in line for line in lines):
+            # The ordinary and launchQS paths assign kernel only once.
+            require(body.count("kernel") == 2 and body.count("cudaFuncSetAttribute(kernel,") == 1,
+                    "Unknown flash kernel use")
+            return indent + body.replace("\n", "\n" + indent + check + "\n", 1)
+
+        # C226 sets the ordinary attribute before it decides whether to replace kernel.
+        # Select first and keep the two ready flags, indexed by the same decision.
+        require(direct and len(lines) >= 9, "Incomplete frozen flash selector")
+        init, flag, attr, cond, alt, fflag, fattr, swap, end = lines[:9]
+        suffix = lines[9:]
+        require(flag == "static LF_TLS bool ready = false;"
+                and re.fullmatch(r"if \(!ready\) \{ CK\(cudaFuncSetAttribute\(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, \(int\)\w+\)\); ready = true; \}", attr)
+                and re.fullmatch(r"if constexpr \(flFz\((?:EF|decltype\(efTag\)::value)\) >= 100\) if \(flFrozen16\(ps, true\)\) \{", cond)
+                and re.fullmatch(r"auto frozen = streamRows16_4x[34]K<[^;]+>;", alt)
+                and fflag == flag.replace("ready", "readyFz")
+                and fattr == attr.replace("ready", "readyFz").replace("kernel", "frozen")
+                and swap == "kernel = frozen;" and end == "}"
+                and suffix in ([], ["++BIAST16_LAUNCHES;"], ["if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;"]),
+                "Unknown frozen flash selector")
+        return "".join(indent + line + "\n" for line in [
+            init, "bool useFrozen = false;", cond, "  " + alt, "  " + swap, "  useFrozen = true;", end,
+            check, "static LF_TLS bool readyFlags[2] = {};", "bool &ready = readyFlags[useFrozen];", attr, *suffix,
+        ])
+
+    s, found = re.subn(r"(?ms)^([ \t]*)(auto kernel = .*?)(?=^\1trunkPdlLaunch)", instrument, host)
+    require(found == count == host.count("auto kernel = "), "Missing launch-geometry check")
     return guard + s
 
 
