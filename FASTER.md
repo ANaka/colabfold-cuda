@@ -92,9 +92,18 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | 7fb316fe | ours, found by FoldBench on an H100 | Hopper | A deep alignment of a long input ran an H100 out of memory: the alignment-attention kernels took all its rows at once (Boltz-2's 8oqr, 2,455 tokens x 16,350 rows: 62 GB). At most a fifth of the card now, in blocks of rows. 8oqr folds with Boltz-2, RoseTTAFold3 and Chai-1; atoms the same on four other deep targets |
 | fcb8de8a | KITE's finding | all | A server whose job's `.done` could not be renamed into place left its client waiting; it now ends and says why |
 | 10fd7254 | NEON X172 and X173 | Hopper | Load order, deferred waits and wider fused forms in the 4x4 attention, the token attention, the output writer and the conditioning; the attention launches ahead of the kernel before it only below 385 tokens, the 128-channel output writers to 512. Atoms the same in seven models. OpenBind-0 5-15 ms a fold faster at 600-800 tokens; no clear change elsewhere |
-| d539b027 | MAIZE's and AZML-NEON's measurements, WARP's guard | all | The diffusion's conditioning table is made a few steps at a time once it would take an eighth of the card: 17.8 -> 0.2-0.5 GB at 400 tokens, 35.6 -> 1 GB at 800. No cost measured on whole folds. A100 atoms the same; an H100's move, no further from `--f32` than before |
+| d539b027 | MAIZE's and AZML-NEON's measurements, WARP's guard | all | The diffusion's conditioning table is made a few steps at a time once it would take an eighth of the card: 17.8 -> 0.2-0.5 GB at 400 tokens, 35.6 -> 1 GB at 800. No cost measured on whole folds. A100 atoms the same; an H100's move, no further from `--f32` than before. On an L40S (MAIZE): same bytes at 200 to 800 tokens, 33 GB less at 800, about 10 ms more at 200 |
 | 67ed69a5 | PLUMB | T4 | af3 builds for sm_75 again (not since fd06203a: a bf16 conversion only Ampere on has). T4 folds of three models score as 28175e1d's and take 3 to 7% less time. A100 gates pass. |
 | 61a8624b | KITE | all | A `--batch` that cannot hand its server a job ends with the reason, where it waited for ever. |
+| e61d0636 | CZ, WARP | scoring | `pool.py` takes each target's one top-ranked sample for all of its interfaces, and several seeds. No verdict given earlier changes. |
+| fae70c51 | KITE | all | `bioemu2` stops waiting for an input that was removed. cpp 66fa96a: a file cut short by a full disk is an error, where the run said it had worked. |
+| e3920d0c | KITE | build; B200 most | nvcc's optimiser in one piece on every build machine: the same source gave different kernels on 8 and 96 cores. Same bytes. B200 against 8 pieces: Mol-1 -5 to -6%, OpenDDE -3%, OpenBind-0 -1%; H100 and A100 level. An H100 build takes 17 minutes for 10. |
+| c775270a | PLUMB | Hopper | Two GEMMs that summed in f16 by default are `--approx`'s alone, as every other. Times within 0.2%. The default's and `--fp8`'s atoms change a little; `--approx`'s do not. |
+| d68d5852 | PLUMB | all | A LayerNorm's variance is never below zero (16 places); ESMFold2's outgoing triangle fences before a TMA load reuses its slot. |
+| ffca5b15 | PLUMB | H100 SXM, H200 | The 256-channel 16-bit triangle's Hopper kernels asked for exactly 114 SMs, an H100 PCIe. On 132 SMs, 16-bit, 5 passes, 400 / 1,000 tokens: Chai-1 1,200 -> 1,054 / 6,149 -> 5,255 ms, Protenix-2 1,456 -> 1,348 / 8,286 -> 7,440. Atoms change; mean pLDDT within 0.01 of the code before and 0.08 of `--f32`, both models, 400 and 1,000 tokens. |
+| 677ef28d | WARP's packing | Hopper, `--fp8 --approx` | The gated grid attention reads its values packed. From 513 tokens (OpenDDE's refiner, two tokens a residue, from ~257 residues): atoms change there and nowhere else. H100: OpenDDE 10,187 -> 9,840 ms at 1,000 tokens, level at 400; Mol-1 7,410 -> 7,128 at 1,000. `LF_GRID_PACK=0` |
+| d0b84abf | CZ, KITE | all | A file that cannot be written or renamed is said, never passed over: embeddings and distograms end the job, a `--frames` file is left out. cpp 7d6143b does the same for the features a fold reads. |
+| 47551be2 | CZ | scoring | `score.py` scores a run of one seed and one sample, Boltz-2's default. Every Boltz-2 result here was scored with it; it had not been committed. |
 
 Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
 
@@ -122,7 +131,15 @@ before the fixes below.
 Boltz-2's 8-bit columns are at a866c232's change, Mol-1, OpenDDE and Boltz-2's 16-bit at 61c0d976. ESMFold2: 21 passes, 134 steps, wall time,
 measured before 64c177e8; its five-sample baseline is 28175e1d's one-sample fold plus four more of its samplers and confidence heads.
 
-**The 8-bit modes have not been through FoldBench.**
+FoldBench, seven models, H100, seed 42, 966 interfaces: the change in the share with DockQ >= 0.23 against the 16-bit default, in points,
+with its 95% interval. A mode passes if the whole interval is above -2.
+
+| mode | change | |
+|---|---|---|
+| 16-bit `--approx` | +0.21 [-0.64, +1.14] | passes |
+| `--fp8 --approx` | 0.00 [-1.17, +1.17] | passes |
+| `--fp8 --approx`, packed values (677ef28d) | +0.52 [-0.63, +1.68] | passes |
+| `--fp8`, seeds 42 and 101, 1,932 interfaces | -0.16 [-1.24, +0.94] | passes (seed 42 alone: -0.62 [-2.01, +0.76], a miss by 0.01) |
 
 Since NEON's commit:
 - Mol-1's 8-bit triangle input takes NEON's wide kernel (a guard of ours kept it out): 464 -> 271 ms at that step.
