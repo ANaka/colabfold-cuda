@@ -185,6 +185,12 @@ Boltz-2's affinity case, whose mean distance from `--f32` over 12 seeds is -0.03
 structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | f5416f27 | PLUMB | Hopper | The held-weights transition (338d07e9) below 317 tokens too; it ran from 100,000 rows only. Same bytes. Whole folds at 200 / 300 tokens: IntelliFold-2 -3.5 / -4%, Mol-1 -4 / -3%, OpenDDE -3 / -3%; Chai-1 and Protenix-2 level. |
 | b1a76cb8 | KITE's finding | AlphaFold 2, Hopper | The outer product's memory request counts what its fused form holds. Same bytes. |
+| ae71011d | PLUMB | B200 | The wide pair transition's widening (256-512 channels) on tcgen05, two blocks a tensor core: 1.7-1.9x glu80's kernel. Whole folds at 1,000 tokens: Mol-1 -8% (same bytes), IntelliFold-2 -5%, OpenDDE -4%, Protenix-2 -3%, Chai-1 -1%. Against `--f32` as close as before at 400 and 800 tokens, two seeds. |
+| fdeff418 | WARP's suggestion | Hopper, 128+ SMs | The 5-sample token attention in one wave at 961-1,024 tokens too. Same bytes. OpenBind-0's diffusion at 1,000 tokens 1,174 -> 1,134 ms. |
+| 18ac86f8 | WARP's idea | all cards | A fold's scores, contact map text and files beside the GPU's work: the time outside the printed stages 120 -> 58 ms at 1,000 tokens, 16 -> 7 at 200 (A100, 5 samples). Same files. |
+| 22dd38f5 | GENIE | Hopper | Mol-1's pair-logits LayerNorm and head projection in one kernel at 320/448 channels. |
+| f3a98a44 | GENIE | Hopper, 8-bit | The wide triangle output's product slabs in a deeper ring. With the row above, Mol-1 at 1,000 tokens -2 to -3%. Same bytes. |
+| 1602c7ed | QWEN3, KITE | non-Hopper, 128 channels | The whole triangle asks for the memory its own form holds (6 or 8 bytes a pair and channel, not 10), so a card just short of room no longer goes to blocks: A10G at 3,400 tokens -2.5%; QWEN3, RTX 4500 Ada at 2,800-3,000, -5 to -9%. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
