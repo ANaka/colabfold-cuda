@@ -404,8 +404,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   int ra = warp * 16 + g, rb = ra + 8;
   float ma = 0.f, ia = 0.f, mb = 0.f, ib = 0.f;
   if constexpr (VEC) {
+    // (VST too: its tile is the 16-column form's, and it is the form cf-ef2 launches for a bf16 pair)
 #if defined(LF_EF2_STATS8) && LF_EF2_STATS8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
-    if constexpr (C == 256 && WARPS == 4 && NC == 16 && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
+    if constexpr (C == 256 && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
       // Assign each group a different row pair. Reproduce the original 32-lane
       // reduction tree: each lane owns the sums that used to meet at xor 16
       // (and xor 8 for groups of eight), in the original order.
