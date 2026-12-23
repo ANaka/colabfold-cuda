@@ -449,6 +449,7 @@ inline LF_TLS size_t MEM_BALLAST = 0;
 // it does not (AF2, ESMFold2) - an eighth of the card kept 5 GB spare on a 40 GB A100 and 12 on a 96 GB card, which at
 // 256 tokens declined three whole forms of under 1 GB together with 4 GB free (1.03x that fold)
 inline LF_TLS size_t MEM_RESERVE = 0;
+// (the fraction counts only where MEM_RESERVE is 0: under AF3's families every caller's, foldFits' too, is the fixed amount)
 inline size_t spareKept(size_t total, int fraction) { return MEM_RESERVE ? MEM_RESERVE : total / fraction; }
 // 🔴 ON A GPU THAT SHARES THE HOST'S MEMORY (a DGX Spark's GB10: cudaDevAttrIntegrated) cudaMemGetInfo's free memory is
 // Linux's MemFree, which leaves out the file cache the kernel gives back on demand - 52.9 GB "free" with 124 GB
