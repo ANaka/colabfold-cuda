@@ -118,6 +118,7 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | 173fc6c6 | CZ | ESMFold2 | The atom attention's gate wrote over an input it declares restrict. Same atoms. |
 | 5c4f4353 | CZ | scoring | A target folded again is scored on its new structure, not its old one. |
 | 1dfb6c55 | c7e6e6b3, WARP, MAIZE | cards with cp.async (not Hopper, which had it) | A 64-channel model's MSA transition in one kernel. Trunk on an A100, five passes, 400 / 1,000 tokens: Boltz-2 -9.2 / -3.8%, Chai-1 -5.2 / -1.9%, RosettaFold3 -4.6 / -0.8%. B200: Boltz-2 -4.1 / -2.7%. L40S: OpenBind-0 -2.8 / -1.2%. Atoms change; over six seeds the median distance to `--f32` is 0.43 / 0.15 / 0.39 A where it was 0.43 / 0.20 / 0.50 (OpenBind-0, Chai-1, Boltz-2), pLDDT within 0.03. Two gate baselines re-recorded. |
+| 40de2105 | MAIZE, PLUMB | L40S, RTX PRO 6000 / RTX 50, B200 | The 128-channel pair transition sums in 16 bits; 8-bit only under `--approx`, never on a B200. B200 at 1,000 tokens, five passes: OpenBind-0 3,338 -> 3,066 ms, Boltz-2 4,697 -> 4,323, RosettaFold3 3,468 -> 3,186. L40S: OpenBind-0 +1.8%, Boltz-2 +1.5%; same bytes under `--approx`. The 8-bit kernel pushed pTM up against the 16-bit one (+0.015 over ten proteins, +0.007 over ten more). FoldBench not run yet. |
 
 Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
 
