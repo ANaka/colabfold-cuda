@@ -648,6 +648,11 @@ __global__ void outerMaskK(const float* __restrict__ seq, float* __restrict__ pm
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij < (size_t)n * n) pm[ij] = seq[ij / (unsigned)n] * seq[ij % (unsigned)n];
 }
+// The MSA stack's activations, Smax x n x Cm in f32 (Smax: a native draw's S changes pass to pass): each pass embeds them afresh (embed) and nothing after the trunk reads them, so they
+// come from the pool and go back when the passes are done. Held to the fold's end they were its largest tensor where a model reads its
+// whole alignment: Mol-1 at 2,199 tokens with 15,569 rows, 26.3 GB beside a confidence head that was then refused 2.2 on a 48 GB L40S
+inline void trunkMsa(Trunk& t) { if (!t.msa) t.msa = poolAlloc((size_t)t.Smax * t.n * t.Cm); }
+inline void releaseTrunkMsa(Trunk& t) { if (t.msa) { CK(cudaFreeAsync(t.msa, STREAM)); t.msa = nullptr; ++MEM_GEN; } }
 // wantPair16: the fold will hold its pair in bf16 where every stack takes it (af3.cu's want16) - allocated so here, never
 // as an f32 pair first: that pair was 24.5 GB at 6,916 tokens, a transient peak, and 51 GB at 10,000 does not allocate
 inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc = nullptr);
@@ -753,7 +758,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
     CK(cudaMemsetAsync(t.pair, 0, slab, STREAM));
   } else {
   t.pair = pairAlloc(); t.single = dalloc((size_t)t.n * t.Cs);
-  t.msa = dalloc((size_t)t.S * t.n * t.Cm);
+  trunkMsa(t);
   // on a card short of room the recycled pair is the pair itself, re-embedded in place (embed): no second
   // pair-sized tensor - 9 GB at 4192 tokens - and the first pass starts from a zeroed pair
   t.inPlaceRecycle = shortPair(pairs, t.C);
@@ -912,7 +917,8 @@ inline void freeTrunk(Trunk& t) {
     for (void* p : {(void*)t.hostRows, (void*)t.hostDeletion, (void*)t.hostMask, (void*)t.hostQuery}) if (p) CK(cudaFreeHost(p));
     if (t.hostPaired) { CK(cudaFreeHost(t.hostPaired)); t.hostPaired = nullptr; }
   }
-  for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.msa, (void*)t.targetFeat, (void*)t.pairMask,
+  releaseTrunkMsa(t);
+  for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.targetFeat, (void*)t.pairMask,
                   (void*)t.prevSingle})
     if (p) { CK(cudaFree(p)); ++MEM_GEN; }
   t = Trunk{};
