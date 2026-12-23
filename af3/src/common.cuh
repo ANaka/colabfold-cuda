@@ -33,6 +33,7 @@
 #include <sstream>
 #include <thread>
 #include <mutex>
+#include "bf16x2.cuh"
 // LF_TLS: thread_local in a binary that runs several folds on threads of one process (af2's --multi, which
 // defines it before including this), nothing anywhere else - AF3's helper threads read these as the process's
 #ifndef LF_TLS

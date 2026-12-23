@@ -76,7 +76,7 @@ TMPL64_DEVI uint32_t packH2(float lo, float hi) {
   uint32_t r; asm("cvt.rn.f16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r;
 }
 TMPL64_DEVI uint32_t packB2(float lo, float hi) {
-  uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r;
+  return cvtBf16x2(hi, lo);
 }
 TMPL64_DEVI void fenceR4(uint32_t (&a)[4]) {
   asm volatile("" : "+r"(a[0]), "+r"(a[1]), "+r"(a[2]), "+r"(a[3]) :: "memory");

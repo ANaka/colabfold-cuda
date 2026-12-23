@@ -238,8 +238,7 @@ __global__ void packAtomCond16K(const float* __restrict__ qs, const float* __res
   };
   auto toB = [](float4 v) -> uint2 {
     uint2 u;
-    asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(v.y), "f"(v.x));
-    asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.y) : "f"(v.w), "f"(v.z));
+    u.x = cvtBf16x2(v.y, v.x); u.y = cvtBf16x2(v.w, v.z);
     return u;
   };
   reinterpret_cast<uint2*>(qs16)[i] = toH(reinterpret_cast<const float4*>(qs)[i]);

@@ -663,7 +663,7 @@ inline LF_TLS half *DT_PRE_GN = nullptr, *DT_PRE_GR = nullptr;
 inline bool dtAct16On() {
   static const int env = -1;
   if (env >= 0) return env != 0;
-  return lfmath::allowApprox();
+  return bf16Kernels() && lfmath::allowApprox();
 }
 inline void dtCondOffZero() {
   static const unsigned long long z[2] = {0, 0};
@@ -717,10 +717,10 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
       }
       if constexpr (ACT16) {
         uint4 ub;
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(ub.x) : "f"(u0.y), "f"(u0.x));
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(ub.y) : "f"(u0.w), "f"(u0.z));
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(ub.z) : "f"(u1.y), "f"(u1.x));
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(ub.w) : "f"(u1.w), "f"(u1.z));
+        ub.x = cvtBf16x2(u0.y, u0.x);
+        ub.y = cvtBf16x2(u0.w, u0.z);
+        ub.z = cvtBf16x2(u1.y, u1.x);
+        ub.w = cvtBf16x2(u1.w, u1.z);
         *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(act) + (size_t)r * 768 + c) = ub;
       } else {
         *(float4*)(act + (size_t)r * 768 + c) = u0;
@@ -730,10 +730,10 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
     } else if constexpr (!ACT16) {
       if (actBfInit) {
         uint4 ub;
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(ub.x) : "f"(x0.y), "f"(x0.x));
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(ub.y) : "f"(x0.w), "f"(x0.z));
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(ub.z) : "f"(x1.y), "f"(x1.x));
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(ub.w) : "f"(x1.w), "f"(x1.z));
+        ub.x = cvtBf16x2(x0.y, x0.x);
+        ub.y = cvtBf16x2(x0.w, x0.z);
+        ub.z = cvtBf16x2(x1.y, x1.x);
+        ub.w = cvtBf16x2(x1.w, x1.z);
         *reinterpret_cast<uint4*>(actBfInit + (size_t)r * 768 + c) = ub;
       }
     }
@@ -1037,8 +1037,8 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
 #endif
     if constexpr (ACT16) {
       uint2 u;
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(r.y), "f"(r.x));
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.y) : "f"(r.w), "f"(r.z));
+      u.x = cvtBf16x2(r.y, r.x);
+      u.y = cvtBf16x2(r.w, r.z);
       uint2* ptr = reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(act) + off);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
       asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;\n"
@@ -1280,8 +1280,8 @@ gatedAddAdaLnBundledK(float* __restrict__ act, const half* y, const half* gate, 
 #endif
     if constexpr (ACT16) {
       uint2 u;
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(r.y), "f"(r.x));
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.y) : "f"(r.w), "f"(r.z));
+      u.x = cvtBf16x2(r.y, r.x);
+      u.y = cvtBf16x2(r.w, r.z);
       uint2* ptr = reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(act) + off);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
       asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;\n"
@@ -1408,8 +1408,8 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
 #endif
     if constexpr (ACT16) {
       uint2 u;
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(r.y), "f"(r.x));
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.y) : "f"(r.w), "f"(r.z));
+      u.x = cvtBf16x2(r.y, r.x);
+      u.y = cvtBf16x2(r.w, r.z);
       uint2* ptr = reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(act) + off);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
       asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;\n"
@@ -1564,8 +1564,8 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
 #endif
     if constexpr (ACT16) {
       uint2 u;
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(r.y), "f"(r.x));
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.y) : "f"(r.w), "f"(r.z));
+      u.x = cvtBf16x2(r.y, r.x);
+      u.y = cvtBf16x2(r.w, r.z);
       uint2* ptr = reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(act) + off);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
       asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;\n"
@@ -1860,10 +1860,10 @@ gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, in
 #endif
     if constexpr (ACT16) {
       uint4 u;
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(r0.y), "f"(r0.x));
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.y) : "f"(r0.w), "f"(r0.z));
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.z) : "f"(r1.y), "f"(r1.x));
-      asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.w) : "f"(r1.w), "f"(r1.z));
+      u.x = cvtBf16x2(r0.y, r0.x);
+      u.y = cvtBf16x2(r0.w, r0.z);
+      u.z = cvtBf16x2(r1.y, r1.x);
+      u.w = cvtBf16x2(r1.w, r1.z);
       uint4* ptr = reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(act) + off);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
       asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;\n"
@@ -4932,8 +4932,8 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     const size_t bytes = rows * (size_t)(ldn + ldr) * 2 + rows * (size_t)Ca * 4;
     // The products of every level at once are rows x 221 KB - 8.2 / 24.7 / 57.7 GiB at 200 / 600 / 1,400 tokens and 200
     // levels. Where that does not fit they are made a few levels at a time instead (a window: preGFill) - a body of the
-    // sampler's loop, or one step of a host-driven sampler - by the same GEMMs on the same rows, so the fold's bytes are
-    // the whole table's, in 0.17 / 0.49 / 1.15 GiB at four steps a body. The whole table stays the choice where an eighth
+    // sampler's loop, or one step of a host-driven sampler - by the same GEMMs on the same rows (the fold's bytes
+    // are the whole table's on an A100; an H100's cuBLAS can pick another kernel for the shorter rows, and the last bits then move), in 0.17 / 0.49 / 1.15 GiB at four steps a body. The whole table stays the choice where an eighth
     // of the card holds it (its few wide GEMMs cost less than the window's two hundred narrow ones); a larger one filled the card
     // for that little (41 GB in use at 800 tokens on a 46 GB L40S - MAIZE; the byte count KITE's).
     const bool ltForm = preGLtOn && (Cc & 31) == 0 && (ldn & 15) == 0 && (ldr & 15) == 0;

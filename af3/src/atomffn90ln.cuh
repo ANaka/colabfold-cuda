@@ -6,6 +6,7 @@
 //      + ffnUp + SwiGLU (+ optional UP gate) + ffnDown + either deferred f16 out OR in-place (act += out*tg)*postMask
 //      (384 threads, 0 spills; collapses all 6 encoder/decoder atom blocks into 3 kernels: atomQkv90LnK -> atomAttentionMMA -> atomFfn90LnK).
 #pragma once
+#include "bf16x2.cuh"
 #include "../../ef2/src/atomffn90.cuh"
 
 namespace affn90 {
@@ -62,8 +63,7 @@ __device__ __forceinline__ float4 bf2f4(uint2 u) {
 }
 __device__ __forceinline__ uint2 f42bf2(float4 v) {
   uint2 u;
-  asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.x) : "f"(v.y), "f"(v.x));
-  asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(u.y) : "f"(v.w), "f"(v.z));
+  u.x = cvtBf16x2(v.y, v.x); u.y = cvtBf16x2(v.w, v.z);
   return u;
 }
 
