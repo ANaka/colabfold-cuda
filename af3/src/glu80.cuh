@@ -13,6 +13,8 @@
 // STAGES in shared memory, mma.sync m16n8k16 bf16.
 #pragma once
 #include <cuda_bf16.h>
+#include "pair_tc5.cuh"
+#include "glu_tc5.cuh"
 
 namespace glu80 {
 constexpr int BM = 128, BN = 128, BK = 32, LDS = BK + 8, NTHR = 256, STAGES = 4;
@@ -254,6 +256,7 @@ inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::str
   const Folded f = folded(pre, C, I);
   float2* st = scratch<float2>("glu80.stats", rows);
   rowStatsK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(x, st, (long long)rows, C, 1e-5f);
+  if constexpr (std::is_same_v<OT, __nv_bfloat16>) if (glutc::run(x, rows, C, I, f.w, f.cs, f.bs, st, gated)) return;   // (the B200)
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed(upK<OT>, (size_t)SMEM, "glu80::upK"); attr = true; }
   upK<OT><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, SMEM, STREAM>>>(x, f.w, st, f.cs, f.bs, gated,
