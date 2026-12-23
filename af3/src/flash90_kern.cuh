@@ -1185,10 +1185,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       }
     };
     loadGate();
-    if constexpr (QSLOTS == 1 || !MIXED || fixed5) {
-      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      __syncwarp();
-    }
+    // (every lane's reads of the slot done, and ordered before the TMA load that refills it - CZ)
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    __syncwarp();
     if (lane == 0) barArrive(qEmpty + qsl);
     float o[D / 2 < 16 ? 16 : D / 2], l[4];
 #pragma unroll
@@ -1386,6 +1385,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), p1)));
         }
         warpPV16<N>(o, l, S, vS, lane);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");      // (the values were read by plain loads - CZ)
         __syncwarp();
         if (lane == 0) barArrive(empty + s);
         return;
