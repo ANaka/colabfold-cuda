@@ -19,7 +19,8 @@ inline std::map<std::string, std::pair<double, int>> byName;   // name -> (ns, c
 inline std::vector<std::pair<uint64_t, uint64_t>> intervals;
 inline double summed = 0;
 inline size_t untimed = 0;
-inline bool on = false;
+inline CUptiResult (*getDropped)(CUcontext, uint32_t, size_t*) = nullptr;
+inline bool on = false, partial = false;
 inline void CUPTIAPI bufferRequested(uint8_t** buffer, size_t* size, size_t* maxRecords) {
   *size = 8 << 20; *buffer = (uint8_t*)aligned_alloc(8, *size); *maxRecords = 0;
 }
@@ -32,7 +33,8 @@ inline std::string shortName(const char* mangled) {
 }
 inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_t, size_t validSize) {
   CUpti_Activity* record = nullptr;
-  while (getNextRecord(buffer, validSize, &record) == CUPTI_SUCCESS) {
+  CUptiResult status;
+  while ((status = getNextRecord(buffer, validSize, &record)) == CUPTI_SUCCESS) {
     if (record->kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL || record->kind == CUPTI_ACTIVITY_KIND_KERNEL) {
       auto* k = (CUpti_ActivityKernel5*)record;
       if (!on) continue;
@@ -46,6 +48,7 @@ inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_
       intervals.emplace_back(start, end);
     }
   }
+  if (on && status != CUPTI_ERROR_MAX_LIMIT_REACHED) partial = true;
   free(buffer);
 }
 inline void init() {
@@ -59,15 +62,26 @@ inline void init() {
   registerCallbacks = (decltype(registerCallbacks))dlsym(lib, "cuptiActivityRegisterCallbacks");
   enable = (decltype(enable))dlsym(lib, "cuptiActivityEnable");
   flushAll = (decltype(flushAll))dlsym(lib, "cuptiActivityFlushAll");
+  getDropped = (decltype(getDropped))dlsym(lib, "cuptiActivityGetNumDroppedRecords");
   if (!getNextRecord || !registerCallbacks || !enable || !flushAll) { fprintf(stderr, "--profile: this CUPTI lacks the activity API\n"); lfExit(1); }
   registerCallbacks(bufferRequested, bufferCompleted);
   enable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
 }
-inline void start() { flushAll(0); byName.clear(); intervals.clear(); summed = 0; untimed = 0; on = true; }
+inline void start() {
+  partial = flushAll(0) != CUPTI_SUCCESS;
+  // Reading the global counter resets it. Discard drops before this profiling window.
+  size_t ignored = 0;
+  if (getDropped && getDropped(nullptr, 0, &ignored) != CUPTI_SUCCESS) partial = true;
+  byName.clear(); intervals.clear(); summed = 0; untimed = 0; on = true;
+}
 inline void stop(int top = 25) {
   CK(cudaDeviceSynchronize());
-  flushAll(0);
+  if (flushAll(0) != CUPTI_SUCCESS) partial = true;
   on = false;
+  size_t dropped = 0;
+  if (getDropped && getDropped(nullptr, 0, &dropped) != CUPTI_SUCCESS) partial = true;
+  if (partial) fprintf(stderr, "--profile: partial trace due to a CUPTI activity error\n");
+  if (dropped) fprintf(stderr, "--profile: partial trace, CUPTI dropped %zu activity records\n", dropped);
   std::vector<std::pair<std::string, std::pair<double, int>>> rows(byName.begin(), byName.end());
   std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.second.first > b.second.first; });
   // Records can arrive out of order. Count overlap once for busy time, once per kernel for the table.
