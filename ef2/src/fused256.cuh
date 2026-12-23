@@ -48,9 +48,9 @@ void triangleOut(const TP* prod, const float* sc, const float* of, const half* W
       return;
     }
 #if LF_EF2_OUT32
-    // an A100, bf16: the same four warps with 32-column weight stages and no output stage (triangleOutK's VST)
+    // an A100 or an A10G, bf16: the same four warps with 32-column weight stages and no output stage (triangleOutK's VST)
     if constexpr (WARPS == 4 && NC == 16) {
-      if (PAIR16 && !rm.J && !rm.T && Wout && ccOf() == 80) {
+      if (PAIR16 && !rm.J && !rm.T && Wout && (ccOf() == 80 || ccOf() == 86)) {
         constexpr auto kern = triangleOutK<256, 4, TP, 32, TP, false, TP, 3, T2, true>;
         constexpr size_t bytes = triangleOutSmem<256, 4, TP, 16, TP>();
         static LF_TLS int ptx = 0;                               // (the image that loaded: a build for sm_75 alone holds no such kernel)
