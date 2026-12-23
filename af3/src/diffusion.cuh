@@ -3723,6 +3723,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool qkvg8 = false, vg8 = false; uint8_t* x8 = nullptr;
     const uint8_t* vtBlk = nullptr; float vtBlkScale = 0.f; bool vtMustRun = false;      // (=3: this block's V^T e4m3, for tok90)
     const uint8_t* qkBlk = nullptr; bool qkMustRun = false;                              // (=6: this block's e4m3 Q / K, for tok90)
+    const uint8_t* g8Blk = nullptr; bool g8MustRun = false;                              // (#815: this block's u8 sigmoid(gate), for tok90)
     int qkvg8Mode = 0;
     if constexpr (std::is_same_v<T, half>) {
       static int af3OwnQ8 = -1;
@@ -3890,6 +3891,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             };
             if (vg8 || qk8Vt) {
               uint8_t* qk8 = nullptr;
+              uint8_t* g8 = nullptr;
               const half* wkm16 = dgemm90::kMajorPerm32(wqh, C, 4 * Wd);
               half* o16 = at(qkvg, 4 * Wd);
               // (=3 only where exact tok90 e4m3-V consumer runs; else =1. =5: as =3 with the [q | k] tiles e4m3 where V^T is taken)
@@ -3945,9 +3947,22 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                   // (=6: [q | k] e4m3 into qk8; the 16 bytes after each head's 48 are zero from the buffer's first use on;
                   //  n >= 577 excludes tok90R3_pv8tK at 400 even when AF3_QKVG8_M4W=0)
                   if (qkvg8Mode == 6 && heads == 16 && D == 48 && n >= 577) qk8 = allocQk8();
+                  static const int qkExpandEnvG = getenv("AF3_QK8_EXPAND") ? atoi(getenv("AF3_QK8_EXPAND")) : 0;
+                  static const int vtExpandEnvG = getenv("AF3_VT8_EXPAND") ? atoi(getenv("AF3_VT8_EXPAND")) : 0;
+                  if (qk8 && useO8 && qkExpandEnvG == 0 && vtExpandEnvG == 0 && !shardedQ
+                      && b < (int)tc.bias8.size() && tc.bias8[b] != nullptr
+                      && tc.stride8 >= tc.stride && (tc.stride8 & 63) == 0
+                      && tk90::g8Takes(n, NS, heads)) {
+                    const size_t g8Bytes = prows * Wd;
+                    g8 = scratch<uint8_t>("dt.g8", g8Bytes);
+                    static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, size_t, int>> g8Shape;
+                    auto& was = g8Shape[g8];
+                    const auto now = std::make_tuple(SCRATCH_RELEASES + 1, g8Bytes, n);
+                    if (was != now) { CK(cudaMemsetAsync(g8, 0, g8Bytes, STREAM)); was = now; }
+                  }
                   mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 0, x8, (int)rows, w8.w, 4 * Wd, 0, w8.a, Wd, o16, (int)grows,
                                                               4 * Wd, C, liveRows, wv, vt, n, NS, heads, vtAlpha, 2 * Wd / 192, 3 * Wd / 192,
-                                                              qk8, W(B + ".qBias"), QK8_S);
+                                                              qk8, W(B + ".qBias"), QK8_S, g8);
                 }
                 else if (q8Mode == 3)
                   mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 2 * Wd, x8, (int)rows, wg8, Wd, 3 * Wd, w8.a + 3, Wd, o16, (int)grows,
@@ -3997,6 +4012,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                   pdlLaunch(qk8ExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)qk8, o16, 4 * Wd, heads, (const float*)W(B + ".qBias"), 1.f / QK8_S, (int)(qkExpandEnv > 1));
                 else { qkBlk = qk8; qkMustRun = true; }
               }
+              if (g8 && mixed) { g8Blk = g8; g8MustRun = true; }
               if (q8Mode == 3 || (q8Mode == 4 && mixed)) {
                 vtBlk = vt; vtBlkScale = exp2f((float)-vtK) * (tokV256 ? 256.f : 1.f);
                 // (AF3_VT8_EXPAND, default 0: tok90_{6,5}wg_pv8tK reads tk90::TOK90_VT8 and must set TOK90_VT8_RAN; 1 = DIAG stand-in expand)
@@ -4130,6 +4146,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       tk90::TOK90_QK8 = qkBlk; tk90::TOK90_QK8_RAN = false;
       tk90::TOK90_BIAS8 = (!shardedQ && b < (int)tc.bias8.size()) ? tc.bias8[b] : nullptr;
       tk90::TOK90_BIAS8_STRIDE = tk90::TOK90_BIAS8 ? tc.stride8 : 0;
+      tk90::TOK90_G8 = g8Blk; tk90::TOK90_G8_RAN = false;
       o8 = nullptr;
       if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
@@ -4158,8 +4175,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
       tk90::TOK90_QK8 = nullptr;
       tk90::TOK90_BIAS8 = nullptr; tk90::TOK90_BIAS8_STRIDE = 0;
+      tk90::TOK90_G8 = nullptr;
       if (qkMustRun && !tk90::TOK90_QK8_RAN) { fprintf(stderr, "diffusion: the token attention did not read the e4m3 Q / K it was given (AF3_QKVG8=6, AF3_QK8_EXPAND=0)\n"); lfExit(1); }
       if (vtMustRun && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: the token attention did not read the e4m3 V^T it was given (AF3_QKVG8=3)\n"); lfExit(1); }
+      if (g8MustRun && !tk90::TOK90_G8_RAN) { fprintf(stderr, "diffusion: the token attention did not read the u8 gate it was given (AF3_TOK_G8)\n"); lfExit(1); }
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
       if (shardedQ && !tok) {   // every rank's query rows of o, each sample's
         mg::fence();

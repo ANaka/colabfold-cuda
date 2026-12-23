@@ -4653,6 +4653,7 @@ struct MixP {
   uint8_t* qk8;              // kind 3: [row][2048] e4m3, Q of head h at h * 64 + [0, 48), K at 1024 + h * 64 + [0, 48); the 16 B
   const float* qBias;        //         after each head are never written (zero). Q has qBias added; both are stored x qkS, so that
   float qkS;                 //         Q8 . K8 is the logit in log2 units (qkS^2 = log2(e) / sqrt(48)) with no consumer arithmetic
+  uint8_t* g8;               // (#815) kind 1 gate: [row][blkN] uint8_t round_even(255 * sigmoid(gate)), nullptr = f16 out
   int ntok, nT64, heads, samples;   // kind 2
   const int32_t* seg; int vtCont;
   float alphaVt;
@@ -4838,19 +4839,54 @@ mixTile192PersistK(const __grid_constant__ MixP p) {
       runTile(acc, 3, step8, [&](auto& a) {
         const float alpha = p.alphaBlk[n0 / p.blkN];
         const int r0 = m0 + cw * 64 + wiw * 16 + g, r1 = r0 + 8;
+        if (p.g8 && n0 >= 3 * p.blkN) {
+          const float ah = 0.5f * alpha;
+          // (#815, ChatGPT exact 1-FMA oracle): s = 0.5*tanh.approx.f16x2(0.5*x) + 0.5 in [0, 1],
+          // u = fma.rn.f16x2(s, 255.0h, 1024.0h) in [0x6400..0x64FF] -> exact nearest-even u8 in low byte.
+          constexpr uint32_t kHalf = 0x38003800u; // (0.5h, 0.5h)
+          constexpr uint32_t k255  = 0x5bf85bf8u; // (255.0h, 255.0h)
+          constexpr uint32_t k1024 = 0x64006400u; // (1024.0h, 1024.0h)
+          auto enc2 = [&](float x0, float x1) __attribute__((always_inline)) -> uint32_t {
+            uint32_t h = pack_h2(x0 * ah, x1 * ah), th, sv, u;
+            asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h));
+            asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(sv) : "r"(th), "r"(kHalf));
+            asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(u) : "r"(sv), "r"(k255), "r"(k1024));
+            return u;
+          };
 #pragma unroll
-        for (int side = 0; side < 2; ++side) {
-          const int row = side ? r1 : r0, o = side ? 2 : 0;
-          if (row < p.M) {
-            half* dst = p.out + (size_t)row * p.ld + p.col8 + n0 + tig * 8;
+          for (int side = 0; side < 2; ++side) {
+            const int row = side ? r1 : r0, o = side ? 2 : 0;
+            if (row < p.M) {
+              uint8_t* dst8 = p.g8 + (size_t)row * p.blkN + (n0 - 3 * p.blkN) + tig * 8;
 #pragma unroll
-            for (int gg = 0; gg < 6; ++gg) {
-              const int b = gg * 16;
-              *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
-                pack_h2(a[b+o+0] * alpha,  a[b+o+1] * alpha),
-                pack_h2(a[b+o+4] * alpha,  a[b+o+5] * alpha),
-                pack_h2(a[b+o+8] * alpha,  a[b+o+9] * alpha),
-                pack_h2(a[b+o+12] * alpha, a[b+o+13] * alpha));
+              for (int gg = 0; gg < 6; ++gg) {
+                const int b = gg * 16;
+                uint32_t u01 = enc2(a[b+o+0],  a[b+o+1]);
+                uint32_t u45 = enc2(a[b+o+4],  a[b+o+5]);
+                uint32_t u89 = enc2(a[b+o+8],  a[b+o+9]);
+                uint32_t ucd = enc2(a[b+o+12], a[b+o+13]);
+                uint32_t w0, w1;
+                asm("prmt.b32 %0, %1, %2, 0x6420;\n" : "=r"(w0) : "r"(u01), "r"(u45));
+                asm("prmt.b32 %0, %1, %2, 0x6420;\n" : "=r"(w1) : "r"(u89), "r"(ucd));
+                *reinterpret_cast<uint2*>(dst8 + gg * 32) = make_uint2(w0, w1);
+              }
+            }
+          }
+        } else {
+#pragma unroll
+          for (int side = 0; side < 2; ++side) {
+            const int row = side ? r1 : r0, o = side ? 2 : 0;
+            if (row < p.M) {
+              half* dst = p.out + (size_t)row * p.ld + p.col8 + n0 + tig * 8;
+#pragma unroll
+              for (int gg = 0; gg < 6; ++gg) {
+                const int b = gg * 16;
+                *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
+                  pack_h2(a[b+o+0] * alpha,  a[b+o+1] * alpha),
+                  pack_h2(a[b+o+4] * alpha,  a[b+o+5] * alpha),
+                  pack_h2(a[b+o+8] * alpha,  a[b+o+9] * alpha),
+                  pack_h2(a[b+o+12] * alpha, a[b+o+13] * alpha));
+              }
             }
           }
         }
@@ -4964,7 +5000,7 @@ template <int ST>
 inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16, const uint8_t* x8, int xRows, const uint8_t* w8, int n8, int col8,
                                     const float* alpha8, int blkN, half* out, int M, int ld, int K, int liveM,
                                     const uint8_t* wv8, uint8_t* vt, int ntok, int samples, int heads, float alphaVt,
-                                    int skipLo = 0, int skipHi = 0, uint8_t* qk8 = nullptr, const float* qBias = nullptr, float qkS = 1.f) {
+                                    int skipLo = 0, int skipHi = 0, uint8_t* qk8 = nullptr, const float* qBias = nullptr, float qkS = 1.f, uint8_t* g8 = nullptr) {
   // (qk8: w8's column tiles below 2 blkN - [q | k] - become kind 3 tiles, stored e4m3 into qk8 instead of f16 into out)
   // (skipLo, skipHi: column tiles of w8 that get no kind 1 tile - AF3_QKVG8=4, where w8 is [q | k | v | gate] and V is made
   //  as V^T by the kind 2 tiles. n16 = 0: no f16 tile at all)
@@ -5099,7 +5135,7 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
   p.out = out; p.vt = vt; p.tab = tb.dev; p.maxT = tb.maxT; p.M = M; p.liveM = (liveM > 0 && liveM < M) ? liveM : M; p.ld = ld;
   p.col8 = col8; p.blkN = blkN;
   for (int q = 0; q < 4; ++q) p.alphaBlk[q] = alpha8[std::min(q, n8 / blkN - 1)];
-  p.qk8 = qk8; p.qBias = qBias; p.qkS = qkS;
+  p.qk8 = qk8; p.qBias = qBias; p.qkS = qkS; p.g8 = g8;
   p.ntok = ntok; p.nT64 = (ntok + 63) / 64; p.heads = heads; p.samples = samples; p.alphaVt = alphaVt;
   p.seg = tb.dev + (size_t)grid * tb.maxT; p.vtCont = vtCont ? 1 : 0;
   if (dgHaccOn(M, ld)) {

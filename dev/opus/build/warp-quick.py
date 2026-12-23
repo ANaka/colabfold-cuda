@@ -2222,6 +2222,7 @@ extern std::vector<std::function<void()>> FORGET_HOOKS;
     # The transposed V launcher optionally emits E4M3 queries and keys.
     spec = re.sub(r"\b((?:uint8_t\*[ \t]+qk8|const float\*[ \t]+qBias))[ \t]*=[ \t]*nullptr(?=\s*[,)])", r"\1", spec)
     spec = re.sub(r"\b(float[ \t]+qkS)[ \t]*=[ \t]*1\.f(?=\s*[,)])", r"\1", spec)
+    spec = re.sub(r"\b(uint8_t\*[ \t]+g8)[ \t]*=[ \t]*nullptr(?=\s*[,)])", r"\1", spec)
     # Optional signed Q/K route. The primary declaration and the fingerprint
     # keep all five defaults. Only the explicit specialization omits them.
     spec = re.sub(
@@ -2583,6 +2584,13 @@ def tok_expand(files, short=False, vt=False, r4=False):
             require(
                 s.count("inline LF_TLS " + declaration + ";") == 1,
                 "Unexpected storage or type for the 8-bit bias token state",
+            )
+            src += "extern " + declaration.split(" = ")[0] + ";\n"
+    if not vt and not r4 and "TOK90_G8" in s:
+        for declaration in ("const uint8_t* TOK90_G8 = nullptr", "bool TOK90_G8_RAN = false"):
+            require(
+                s.count("inline LF_TLS " + declaration + ";") == 1,
+                "Unexpected storage or type for the 8-bit gate token state",
             )
             src += "extern " + declaration.split(" = ")[0] + ";\n"
     src += "bool tokPvHaccEnv();\nbool tok192aEnv();\nint tok2x2PipeEnv();\nbool tok7wg600Env();\nint tokDeviceSms();\nbool vt8_7wgOn();\nbool vt8Takes(int,int,int);\nCUtensorMapL2promotion tokKvL2p(int);\nCUtensorMapL2promotion tokBL2p(int);\n"
