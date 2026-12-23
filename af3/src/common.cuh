@@ -2344,7 +2344,9 @@ inline void serveJobs(const std::string& dir, const char* name,
     FILE* df = fopen((base + ".done.tmp").c_str(), "w");
     if (!df) gone();
     fprintf(df, "%d\n", code); closeOut(df, base + ".done");      // (unwritten, the server ends: its clients see it gone)
-    rename((base + ".done.tmp").c_str(), (base + ".done").c_str());
+    if (rename((base + ".done.tmp").c_str(), (base + ".done").c_str()) != 0) {
+      fprintf(stderr, "Error: cannot write %s.done: %s\n", base.c_str(), strerror(errno)); lfExit(1);
+    }
   }
 }
 // --mem: device memory in use at a phase boundary, and the largest scratch buffers
