@@ -1255,6 +1255,16 @@ static int foldMain(int argc, char** argv) {
         lever("diff.batchAll", (runs.size() - perBatch) * (size_t)8192 * nD * dense))
       perBatch = runs.size();
     if (sharded(t) && runs.size() > 10) { fprintf(stderr, "a sharded pair: ten seed x sample runs at most yet\n"); return 1; }
+    // (fable #773) A GROUP IS TAKEN ONCE ITS LAST BATCH HAS PASSED the overflow read below. The read is a batch's, and a
+    // group of several batches (ten runs as two fives, #750; more than ten runs) kept only the LAST batch's answer: a hit
+    // in an earlier batch dropped that batch's lines and ranking rows, left its files from the run that overflowed,
+    // switched the later batches to FP32 accumulators and never ran the group again; a hit in a later batch ran the group
+    // again with the earlier batches' lines, rows and best already taken once. Now a hit ends the group's first run
+    // where it is read, and a group's lines, rows and best wait here until its every batch has passed (the best of a
+    // group, then of the fold: the first of equals, as one loop over all of them chose).
+    std::vector<std::string> gLines, gRanking;
+    double gBestScore = -1e30; int gBest = 0; uint64_t gBestSeed = 0; StructureScores gBestSS{ false, 0.0 };
+    ConfidenceOut gConf; std::vector<float> gX;
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
     const size_t cn = std::min(perBatch, runs.size() - c0);
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
@@ -1859,6 +1869,10 @@ static int foldMain(int argc, char** argv) {
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
     for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     pvOverflow = fl90::pvOverflowed();
+    {   // (#773 test injector, AF3_PV_FORCE_BATCH=<index>: a hit that was not one at that batch of a group's first run)
+      static const int forceBatch = getenv("AF3_PV_FORCE_BATCH") ? atoi(getenv("AF3_PV_FORCE_BATCH")) : -1;
+      if (forceBatch >= 0 && !pvOverflow && !pvRedo && fl90::PV_HACC_USED && !fl90::PV_HACC_OFF && c0 == (size_t)forceBatch * perBatch) pvOverflow = true;
+    }
     if (pvOverflow) {
       if (pvRedo) { fprintf(stderr, "half-precision accumulators overflowed in a group's second run\n"); lfExit(1); }
       unsigned tMask = 0u; int tMax = 0;
@@ -1873,21 +1887,31 @@ static int foldMain(int argc, char** argv) {
       fprintf(stderr, "warning: seed %llu: half-precision accumulators overflowed; running this seed%s again with "
               "FP32 accumulators and native math\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
       fl90::PV_HACC_OFF = true; ++pvRedone;
+      break;                         // (#773: the group's later batches are not run; the whole group runs again)
     }
-    bool bestHere = false;
-    if (!pvOverflow)
-    for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
+    for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before - held for the group, #773)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
         char ip[32] = ""; if (dp->ck.iptm == dp->ck.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", dp->ck.iptm);
-        printf("  seed %llu sample %d: mean pLDDT %.2f  pTM %.4f%s  ranking %.4f -> %s\n", (unsigned long long)dp->sd,
-               dp->sk, dp->ck.meanPlddt, dp->ck.ptm, ip, dp->score, dp->path.c_str());
+        char head[160]; snprintf(head, sizeof head, "  seed %llu sample %d: mean pLDDT %.2f  pTM %.4f%s  ranking %.4f -> ", (unsigned long long)dp->sd,
+                                 dp->sk, dp->ck.meanPlddt, dp->ck.ptm, ip, dp->score);
+        gLines.push_back(std::string(head) + dp->path + "\n");
         char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)dp->sd, dp->sk, dp->score);
-        ranking.push_back(row);
+        gRanking.push_back(row);
       }
       if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
-      if (dp->score > bestScore || x.empty()) {
-        bestScore = dp->score; best = dp->sk; bestSeed = dp->sd; conf = std::move(dp->ck); x = std::move(dp->xk); bestSS = dp->ss;
+      if (dp->score > gBestScore || gX.empty()) {
+        gBestScore = dp->score; gBest = dp->sk; gBestSeed = dp->sd; gConf = std::move(dp->ck); gX = std::move(dp->xk); gBestSS = dp->ss;
+      }
+    }
+    }
+    {
+    bool bestHere = false;
+    if (!pvOverflow) {               // (#773: every batch of the group has passed - its lines, its rows, and its best against the fold's)
+      for (auto& l : gLines) fputs(l.c_str(), stdout);
+      for (auto& r : gRanking) ranking.push_back(std::move(r));
+      if (!gX.empty() && (gBestScore > bestScore || x.empty())) {
+        bestScore = gBestScore; best = gBest; bestSeed = gBestSeed; conf = std::move(gConf); x = std::move(gX); bestSS = gBestSS;
         bestHere = true;
       }
     }

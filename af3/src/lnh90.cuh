@@ -118,8 +118,7 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
                    : "r"(fa[ks][0]), "r"(fa[ks][1]), "r"(fa[ks][2]), "r"(fa[ks][3]), "r"(wlo), "r"(whi), "r"(off));
     }
     wgCommit();
-    if (issuer) {                          // (this tile's loads are in registers: the stage's next tile; and the last store has read Ys)
-      if (k + 2 < nIter) issue(k + 2);
+    if (issuer) {                          // (the last store has read Ys)
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
     }
     wgWait0();
@@ -143,6 +142,7 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + wg);
     if (issuer) {
+      if (k + 2 < nIter) issue(k + 2);     // (#768, reported by Zhen Cao: the stage's next tile only here - the fence and barrier above cover all four warps' reads of this one)
       asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                    :: "l"(&p.mo), "r"(su(Ys)), "r"(t * 64), "r"(0), "r"(0) : "memory");
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");

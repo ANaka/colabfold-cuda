@@ -1719,8 +1719,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
     loadGate();
     if constexpr (QSLOTS == 1 || !MIXED || fixed5) {
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      __syncwarp();
     }
+    __syncwarp();   // (#767, reported by Zhen Cao: lane 0 gives the slot back for the whole warp - every lane's Q / gate reads come first)
     if (lane == 0) barArrive(qEmpty + qsl);
     float o[D / 2 < 16 ? 16 : D / 2], l[4];
     uint32_t oh[HACC_PV ? 8 : 1], lh[HACC_PV ? 2 : 1];

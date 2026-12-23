@@ -2703,6 +2703,10 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
         }
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      // (fable #774, CZ: the hidden tile is 32 lanes' stores, each lane's own proxy fence, and ONE arrival by lane 0. The
+      //  compiled code is straight-line from the tensor wait to the arrival, so the lanes cannot be apart there today;
+      //  the warp rendezvous makes that a property of the source: lane 0 arrives after every lane's stores and fence)
+      __syncwarp();
       if (lane == 0) barArrive(hf + s);
     }
   } else {
@@ -3792,6 +3796,10 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
         }
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      // (fable #774, CZ: the hidden tile is 32 lanes' stores, each lane's own proxy fence, and ONE arrival by lane 0. The
+      //  compiled code is straight-line from the tensor wait to the arrival, so the lanes cannot be apart there today;
+      //  the warp rendezvous makes that a property of the source: lane 0 arrives after every lane's stores and fence)
+      __syncwarp();
       if (lane == 0) barArrive(hf + s);
     }
   } else {
@@ -4365,6 +4373,10 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2XK(const __grid_constant__
         *reinterpret_cast<uint32_t*>(hS + rBE * 128 + ((cc ^ (rBE & 7)) << 4) + qE * 4) = pack2h(sw(2), sw(3));
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      // (fable #774, CZ: the hidden tile is 32 lanes' stores, each lane's own proxy fence, and ONE arrival by lane 0. The
+      //  compiled code is straight-line from the tensor wait to the arrival, so the lanes cannot be apart there today;
+      //  the warp rendezvous makes that a property of the source: lane 0 arrives after every lane's stores and fence)
+      __syncwarp();
       if (lane == 0) barArrive(hf + s);
     }
   } else {
