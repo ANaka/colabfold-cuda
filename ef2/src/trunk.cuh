@@ -1059,10 +1059,16 @@ inline bool pairFitsTimes(size_t pairs, int C, double times) {
 // pair (5.5-6.2x measured beside the weights at 3,000-3,500 tokens; 8x sent a warm server's 3,000-token job, and every 3,500-token one, down the f32 paths): measured on a GH200 with the pair f32 and bf16 alike, 45.2 GB at 2,500 tokens and 61.3 at 3,000 (6.7x a 9.2 GB pair, weights
 // included - the f32 pair is held either way), where the 18x of the short-of-room paths (ef2.cu) kept 2,500 tokens and up f32 and off
 // those kernels: the trunk 9.54 -> 8.24 s at 2,500, 14.43 -> 12.48 s at 3,000, pLDDT 24.75 / 24.74, 25.54 / 25.52 (2026-12-06)
+// On the other cards by 8x (K, KangchengHou: the 18x of the short-of-room paths, which are af3's, sent a 40 GB A100 down the row-split form
+// from 1,317 tokens with a third of the card free). The peak of a 5-sample fold with 7,907 rows there, weights and context included: 21.4 GB at
+// 1,340 tokens, 30.8 at 1,800, 34.5 at 1,950, of a room of 31.9 GB beside the weights; the trunk -34% at each. LF_EF2_ROOM=18 is the old line.
+#ifndef LF_EF2_ROOM
+#define LF_EF2_ROOM 8
+#endif
 inline bool ef2Pair16(int L, int C) {
   if (!(FAST && C == 256 && L >= fused256MinTokens() && fused256Big() && bf16Mma())) return false;
   static const bool hopper = hopperKernels();
-  return hopper ? pairFitsTimes((size_t)L * L, C, 6) : !shortPair((size_t)L * L, C);
+  return pairFitsTimes((size_t)L * L, C, hopper ? 6 : LF_EF2_ROOM);
 }
 inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,
                         bool p16In = false, bool p16Out = true, const char* buf = "ef2.p16") {

@@ -363,7 +363,7 @@ struct SharedConfPair {
   float* pair = nullptr; bool built = false;
   void prepare(int T, int C, int samples) {
     const size_t P = (size_t)T * T;
-    if (!LF_EF2_CONF_SHARED || samples < 2 || shortPair(P, C) || !ef2Pair16(T, C) || !roomFor(P * C * 6)) return;
+    if (!LF_EF2_CONF_SHARED || samples < 2 || !ef2Pair16(T, C) || !roomFor(P * C * 6)) return;
     pair = scratch<float>("cfkeep.pair", P * C);        // (a name no block's releaseScratch takes)
   }
 };
