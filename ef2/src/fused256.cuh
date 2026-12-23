@@ -47,6 +47,26 @@ void triangleOut(const TP* prod, const float* sc, const float* of, const half* W
         triOutWK<256, 4, 2, TP, PT><<<(unsigned)((plane + 63) / 64), 256, smem, STREAM>>>(prod, sc, of, wt, t2, pair, L, Lp, plane));
       return;
     }
+#if LF_EF2_OUT32
+    // an A100, bf16: the same four warps with 32-column weight stages and no output stage (triangleOutK's VST)
+    if constexpr (WARPS == 4 && NC == 16) {
+      if (PAIR16 && !rm.J && !rm.T && Wout && ccOf() == 80) {
+        constexpr auto kern = triangleOutK<256, 4, TP, 32, TP, false, TP, 3, T2, true>;
+        constexpr size_t bytes = triangleOutSmem<256, 4, TP, 16, TP>();
+        static LF_TLS int ptx = 0;                               // (the image that loaded: a build for sm_75 alone holds no such kernel)
+        if (!ptx) {
+          cudaFuncAttributes a{};
+          CK(cudaFuncGetAttributes(&a, kern));
+          ptx = a.ptxVersion;
+          if (ptx >= 80) smemAttrNamed(kern, bytes, "triangleOutK<VST>");
+        }
+        if (ptx >= 80) {
+          kern<<<(unsigned)((plane + 63) / 64), 128, bytes, STREAM>>>(prod, sc, of, triangleOutTiles(Wout, 256, 32), t2, pair, L, Lp, nullptr, rm);
+          return;
+        }
+      }
+    }
+#endif
   }
   triangleOutRun<256, WARPS, TP, T2, NC>(prod, sc, of, Wout, t2, pair, L, Lp, nullptr, rm);
 }

@@ -305,6 +305,15 @@ template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01
 // 4: occupancy 25%, DRAM 33-52% on a GH200 at 522 tokens. Swept 4/6/8, GH200 us a call at 522 / 261: the input kernel 106.6 /
 // 34.0 -> 99.0 / 28.7 at 6 (8 spills: 164 / 51); the output kernel 99.4 / 30.8 -> 77.9 / 25.4 at 8. fusedTransitionK<64> kept
 // at its own 3: 6 and 8 were level and +60%. Not the BIAS forms - AF2's - unmeasured)
+// (lane t of a quad holds w[n] = tile n's columns 2 t, 2 t + 1; afterwards w[s] = tile t's columns 2 s, 2 s + 1)
+__device__ __forceinline__ void triangleOutTranspose(uint32_t (&w)[4], int lane) {
+  const bool o1 = lane & 1, o2 = lane & 2;
+  uint32_t r0 = __shfl_xor_sync(~0u, o1 ? w[0] : w[1], 1), r1 = __shfl_xor_sync(~0u, o1 ? w[2] : w[3], 1);
+  if (o1) { w[0] = r0; w[2] = r1; } else { w[1] = r0; w[3] = r1; }
+  uint32_t s0 = __shfl_xor_sync(~0u, o2 ? w[0] : w[2], 2), s1 = __shfl_xor_sync(~0u, o2 ? w[1] : w[3], 2);
+  if (o2) { w[0] = s0; w[1] = s1; } else { w[2] = s0; w[3] = s1; }
+}
+
 #ifndef OPUS_C64_MINB_IN
 #define OPUS_C64_MINB_IN 6
 #endif
@@ -313,7 +322,7 @@ template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01
 #endif
 template <int C, int WARPS, class TT = float, int NC = 32, class TP = float, bool BIAS = false, class PT = float,
           int MINB = (C == 64 && WARPS == 4 && NC == 16 && !BIAS) ? OPUS_C64_MINB_OUT : (C <= 128 && WARPS == 4 && NC == 16) ? 4 : (C == 256 && WARPS == 4 && NC == 16) ? 3 : (C <= 128 && WARPS == 4) ? 2 : 1,
-          class T2 = half>
+          class T2 = half, bool VST = false>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, (C <= 128 && WARPS == 4) ? 2 : 1)
 #else
@@ -332,7 +341,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDP = R + (VEC ? 8 : 0), KS = C / 16;
   static_assert(VEC || (R & 31) == 0, "the unpadded tile's XOR swizzle permutes 32-row banks");
   constexpr size_t STAGE = (size_t)C * NC * 2;
-  constexpr size_t PS = triangleOutSmem<C, WARPS, TT, NC, TP>() - (VEC ? 2 * (size_t)R * 4 + 2 * (size_t)C * 4 : 0);
+  // (VST: nothing staged behind the stages, which then fit the tile's own bytes at 32 columns as well)
+  constexpr size_t PS = VST ? (size_t)C * LDP * sizeof(TT) : triangleOutSmem<C, WARPS, TT, NC, TP>() - (VEC ? 2 * (size_t)R * 4 + 2 * (size_t)C * 4 : 0);
+  static_assert(!VST || (VEC && 2 * STAGE <= PS), "VST: the stages inside the tile");
   extern __shared__ __align__(16) unsigned char smem[];
   TT* Ps = (TT*)smem;                                         // [C][LDP], then the weight stages
   float* stat = VEC ? (float*)(smem + PS) : nullptr;          // [R] mean, [R] 1/sd (VEC; !VEC keeps them in registers per warp)
@@ -510,6 +521,66 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   RegStage<ITER> next;                // (sm_75: the next chunk's weights held in registers across this chunk)
 #endif
   issue(0, 0);
+  if constexpr (VST && !LF_REG_STAGES) {                      // (sm_75 compiles no body for it and never launches it)
+    // VST: four lanes exchange column pairs in registers, so a lane owns eight adjacent channels of two rows and its gate load,
+    // residual load and store are 16 bytes each. Nothing is staged for the output: two 32-column weight stages fit the tile's bytes
+    static_assert(!BIAS && NC == 32 && std::is_same_v<PT, __nv_bfloat16> && std::is_same_v<T2, half>, "the A100's form");
+    const PT* pr2[2]; const T2* gr2[2]; bool live[2];           // rows g and g + 8, columns 8 tig on
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const size_t row = row0 + warp * 16 + g + 8 * h, pr = pairAt(row);
+      live[h] = pr != SIZE_MAX;
+      pr2[h] = reinterpret_cast<const PT*>(pair) + (live[h] ? pr : 0) * C + tig * 8;
+      gr2[h] = t2 + (live[h] ? paddedAt(row) : 0) * C + tig * 8;
+    }
+    const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+    for (int n = 0; n < C / NC; ++n) {
+      uint4 pw[2], gw[2];
+#pragma unroll
+      for (int h = 0; h < 2; ++h)                                // (before the MMAs, which cover their latency)
+        if (live[h]) {
+          gw[h] = *reinterpret_cast<const uint4*>(gr2[h] + n * NC);
+          pw[h] = *reinterpret_cast<const uint4*>(pr2[h] + n * NC);
+        }
+      cpWait<0>();
+      __syncthreads();
+      if (n + 1 < C / NC) issue(n + 1, (n & 1) ^ 1);
+      const half* w = Ws(n & 1);
+      float acc[4][4] = {};
+      uint32_t fb[2][4];
+      ldsm4t(fb[0], w + stageSw<NC>(kl, cl));
+#pragma unroll
+      for (int s = 0; s < 2 * KS; ++s) {
+        const int cur = s & 1, m = 2 * (s & 1);
+        if (s + 1 < 2 * KS) ldsm4t(fb[cur ^ 1], w + stageSw<NC>(((s + 1) >> 1) * 16 + kl, ((s + 1) & 1) * 16 + cl));
+        mma16816(acc[m], xa[s >> 1], fb[cur][0], fb[cur][1]);
+        mma16816(acc[m + 1], xa[s >> 1], fb[cur][2], fb[cur][3]);
+      }
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        uint32_t ov[2][4];                                       // [e][s]: column 2 s + e of the lane's eight
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+#pragma unroll
+          for (int s = 0; s < 4; ++s) ov[e][s] = __float_as_uint(acc[s][2 * h + e]);
+          triangleOutTranspose(ov[e], lane);                     // (every lane, padding rows' too)
+        }
+        if (!live[h]) continue;
+        const uint32_t gs[4] = {gw[h].x, gw[h].y, gw[h].z, gw[h].w}, ps[4] = {pw[h].x, pw[h].y, pw[h].z, pw[h].w};
+        uint32_t o[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const float2 g2 = __half22float2(*reinterpret_cast<const half2*>(&gs[s]));
+          float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ps[s]));
+          v.x += __uint_as_float(ov[0][s]) * sigmH(g2.x); v.y += __uint_as_float(ov[1][s]) * sigmH(g2.y);
+          const __nv_bfloat162 b = __floats2bfloat162_rn(v.x, v.y);
+          o[s] = *reinterpret_cast<const uint32_t*>(&b);
+        }
+        *reinterpret_cast<uint4*>(const_cast<PT*>(pr2[h]) + n * NC) = make_uint4(o[0], o[1], o[2], o[3]);
+      }
+    }
+    return;
+  }
   // the output chunk, staged so the gate and the residual go out 16 bytes a thread, a row's 32 columns
   // contiguous (a fragment's own stores are 8 bytes a row, eight rows a warp)
   constexpr int LDO = NC + 4, LPR = 32 / (NC / 4), PER = 16 / LPR;
