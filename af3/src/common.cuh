@@ -394,6 +394,22 @@ template <class P> cudaError_t devMalloc(P** p, size_t bytes) {
   if (e == cudaErrorMemoryAllocation && (poolIdle() || pages::idle())) { cudaGetLastError(); trimPool(); pages::trim(); e = lfMalloc((void**)p, bytes); }
   return e;
 }
+// ...and for a small buffer kept for the process (a kernel's packed weights, a scale, a counter), first made wherever its kernel first
+// runs, which may be inside a graph capture: there nothing may wait for the device, so only what the pools can give back without one. From
+// the plain cudaMalloc 16 MB was refused with 11 GB idle in the pools: OpenDDE at 2,199 tokens on an L40S, "out of memory"
+template <class P> cudaError_t keptMalloc(P** p, size_t bytes) {
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  if (capturing == cudaStreamCaptureStatusNone) return devMalloc(p, bytes);
+  ++MEM_GEN;
+  cudaError_t e = lfMalloc((void**)p, bytes);
+  if (e == cudaErrorMemoryAllocation && (poolIdle() || pages::idle())) {
+    cudaGetLastError(); CK(cudaMemPoolTrimTo(scratchPool(), 0)); CK(cudaMemPoolTrimTo(heldPool(), 0));
+    for (auto h : pages::IDLE) pages::calls().release(h);
+    pages::IDLE.clear();
+    e = lfMalloc((void**)p, bytes);
+  }
+  return e;
+}
 
 // ---------------------------------------------------------------- the exported model
 struct Entry { char kind; size_t offset, length; double value; int seg; size_t devOffset = 0; int rec = -1; };
@@ -1776,6 +1792,13 @@ inline LF_TLS bool TRUNK_PAIR16 = false;
 // OpenDDE's structural pair, held in bf16 on the fast path (structural.cuh) - read by the conditioning a chunk at a time
 inline LF_TLS bool DIFF_PAIR16 = false;
 inline bool parkWorthIt(const char* name, size_t bytes) { return !lever(name, bytes); }   // (kept on the card: the lever's yes)
+// A buffer that may be a pool's or the driver's, given back to whichever it came from. cudaFree takes a pool's too, but the pool then counts
+// it as used for the rest of the process (cudaMemPoolAttrUsedMemCurrent), so its idle pages were missing from every "how much is
+// free": OpenDDE at 2,199 tokens on a 48 GB L40S parked a 7.4 GB pair and had no more room for it
+inline void freeEither(void* p) {
+  CK(lfDeviceSynchronize());
+  CK(cudaFreeAsync(p, STREAM)); CK(cudaStreamSynchronize(STREAM)); ++MEM_GEN;
+}
 inline void parkToHost(float*& dev, size_t bytes) {
   if (PARK_HAVE < bytes) {
     if (PARK_HOST) CK(lfFreeHost(PARK_HOST));
@@ -1787,7 +1810,7 @@ inline void parkToHost(float*& dev, size_t bytes) {
   }
   CK(cudaMemcpyAsync(PARK_HOST, dev, bytes, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
-  CK(lfFree(dev)); dev = nullptr; ++MEM_GEN;
+  freeEither(dev); dev = nullptr;
 }
 inline void unparkFromHost(float*& dev, size_t bytes) {
   dev = dallocT<float>(bytes / 4);

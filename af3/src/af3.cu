@@ -554,7 +554,7 @@ static int foldMain(int argc, char** argv) {
     } else {
     const size_t pc = (size_t)t.n * t.n * t.C;
     mg::Shared& sp = mg::shared("trunk.pair", pc * 4);          // (f32's room: the pair may be held either way)
-    CK(cudaFree(t.pair)); t.pair = (float*)sp.local;
+    freeEither(t.pair); t.pair = (float*)sp.local;
     CK(cudaMemsetAsync(t.pair, 0, pc * 4, STREAM));
     mg::SPLIT = &sp;
     printf("trunk: the pair updates over %d GPUs\n", mg::WORLD);
@@ -673,6 +673,7 @@ static int foldMain(int argc, char** argv) {
       passesRun = pass + 1;
       return true;
     };
+    if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
     LEVERS.clear(); MEM_PHASE = "trunk";
     SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
     LEVER_FLOOR = SCRATCH_DIRECT ? (size_t)t.n * t.n * t.C * 2 : 0;
@@ -735,6 +736,7 @@ static int foldMain(int argc, char** argv) {
       mg::finish();
       mg::WORLD = 1; SHORT_PAIR_SHARE = 1;
     }
+    if (!sharded(t)) releaseTrunkMsa(t);
     memReport("trunk: passes done");
     // 🔴 THE PAIR STAYS bf16 PAST THE TRUNK on a card short of room, where every reader after it takes bf16 rows
     // (the distogram's contacts, the streamed diffusion preparation, the confidence head): the f32 pair it was widened
@@ -879,7 +881,7 @@ static int foldMain(int argc, char** argv) {
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)
-    if (keptLo >= 0) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(t.pair)); t.pair = nullptr; df.trunkPair = nullptr; }
+    if (keptLo >= 0) { CK(cudaStreamSynchronize(STREAM)); freeEither(t.pair); t.pair = nullptr; df.trunkPair = nullptr; }
     // ...and the pair-sized tensors only the preparation reads, given back before the steps: the
     // transformer's and the encoder's pair LayerNorms and the per-super-block logits (1.4 GB at 1048
     // tokens, held through every step). Not the conditioning's chunk buffers (dc.f2*, pt.*): they are
