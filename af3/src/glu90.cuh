@@ -495,11 +495,10 @@ inline void upFromBf16(const __nv_bfloat16* x, const float2* st, size_t rows, in
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
 #if defined(LF_AF3_MAIN_TU)
   void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream);
-  if (opt == 1) {
-    ParamsR r{};
-    r.stats = st; r.colsum = f.colsum; r.bias = f.bias;
-    if (launchHeld(RES16, x, f.w, gated, rows, C, I, r, sms)) return;
-  }
+  // (at every size it takes: from 100,000 rows only until 2026-12-23, and a 200-token wide pair streamed its weights)
+  ParamsR r{};
+  r.stats = st; r.colsum = f.colsum; r.bias = f.bias;
+  if (launchHeld(RES16, x, f.w, gated, rows, C, I, r, sms)) return;
   tu_launchBf16(opt, p, sms, STREAM);
 #else
   if (opt == 1) {
