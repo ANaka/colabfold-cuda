@@ -192,6 +192,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | f3a98a44 | GENIE | Hopper, 8-bit | The wide triangle output's product slabs in a deeper ring. With the row above, Mol-1 at 1,000 tokens -2 to -3%. Same bytes. |
 | 1602c7ed | QWEN3, KITE | non-Hopper, 128 channels | The whole triangle asks for the memory its own form holds (6 or 8 bytes a pair and channel, not 10), so a card just short of room no longer goes to blocks: A10G at 3,400 tokens -2.5%; QWEN3, RTX 4500 Ada at 2,800-3,000, -5 to -9%. |
 | 4e1763b5 | PLUMB | B200 | The wide triangle's input (256-512 channels) on tcgen05: 1.07-1.37x glu80's kernel. Whole folds at 200 / 400 / 1,000 tokens: Mol-1 -3 / -6 / -3%, OpenDDE -2 / -2 / -3%, Protenix-2 -7 / -5 / -3%, Chai-1 -6 / -6 / -4%, IntelliFold-2 -2 / -4 / -4%. Against `--f32` as close as before at 400 and 800 tokens, two seeds. |
+| 17bd7f38 | TAMARIND (#133), on K's work | ESMFold2, A10G and A100 | The register-exchanged triangle output on an A10G too, and its statistics change back on an A100. Same bytes. Trunk, checked here: A10G -4% at 200-400 residues, -2 to -4% at 1,000, level at 1,400; A100 -2 to -0.6%. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
