@@ -1475,7 +1475,10 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
       const bool e8 = fp8TriHopper(), p8 = e8 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
       const int Sp = e8 ? (rowsN + 127) / 128 * 128 : (rowsN + 63) / 64 * 64, Lp = (L + 15) / 16 * 16;
       const size_t one = (size_t)Lp * O * Sp;
-      if (roomFor(one * 2 * (e8 ? 1 : 2), {"fopm.P"})) {
+      // (what this form itself holds counted, not the product of the form below: every block of a fold decides alike - KITE's finding)
+      const size_t ask = one * 2 * (e8 ? 1 : 2) + (norm ? 0 : (size_t)L * L * 4);
+      if (e8 ? (norm ? roomFor(ask, {"fopm.fl8", "fopm.fr8"}) : roomFor(ask, {"fopm.fl8", "fopm.fr8", "fopm.count"}))
+             : (norm ? roomFor(ask, {"fopm.fl16", "fopm.fr16"}) : roomFor(ask, {"fopm.fl16", "fopm.fr16", "fopm.count"}))) {
         const float* nm = norm;
         if (!nm) {
           float* c = scratch<float>("fopm.count", (size_t)L * L);
