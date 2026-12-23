@@ -89,6 +89,9 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | 3dc00872 | WARP's finding | all | A fold from a job or sequence whose input directory was deleted before it was first read waited for ever, in af3, af2 and ef2; it now ends with a sentence. On PRs #93 and cpp #64 for main |
 | 8888fb5c | KITE's finding | all | A `--batch` whose job queue was deleted before its server first opened it waited for ever; it now ends with a sentence. On PRs #93 and cpp #64 for main |
 | 6271e734 | NEON X172's, KITE's and WARP's findings | all | A result file that could not be written (a full disk) ends the job with its name in every port: af2 and ef2 left a cut-off structure and exited 0. A server's unwritten `.done` read as a success. On PR #83 for main |
+| 7fb316fe | ours, found by FoldBench on an H100 | Hopper | A deep alignment of a long input ran an H100 out of memory: the alignment-attention kernels took all its rows at once (Boltz-2's 8oqr, 2,455 tokens x 16,350 rows: 62 GB). At most a fifth of the card now, in blocks of rows. 8oqr folds with Boltz-2, RoseTTAFold3 and Chai-1; atoms the same on four other deep targets |
+| fcb8de8a | KITE's finding | all | A server whose job's `.done` could not be renamed into place left its client waiting; it now ends and says why |
+| 10fd7254 | NEON X172 and X173 | Hopper | Load order, deferred waits and wider fused forms in the 4x4 attention, the token attention, the output writer and the conditioning; the attention launches ahead of the kernel before it only below 385 tokens, the 128-channel output writers to 512. Atoms the same in seven models. OpenBind-0 5-15 ms a fold faster at 600-800 tokens; no clear change elsewhere |
 
 Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
 
