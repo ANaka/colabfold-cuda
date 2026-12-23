@@ -8400,7 +8400,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       return;
     }
     const bool want5s2q = (tok5s2qEnv >= 2 && QT >= 7) ||
-                          (tok5s2qEnv == 1 && QT == 13);
+                          (tok5s2qEnv == 1 && (QT == 13 || (QT == 16 && sms >= 128)));     // (16: 8 pairs x 16 heads, one wave)
     if (want5s2q) {
       p.biasPre = biasPreH && biasPre5sH && TOK90_BIASPRE;
       const int qPairs = (QT + 1) / 2;
