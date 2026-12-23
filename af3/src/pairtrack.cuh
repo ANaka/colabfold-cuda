@@ -5,6 +5,11 @@
 #include "common.cuh"
 #include "multigpu.cuh"
 
+// a device's shared memory an SM, bytes
+inline int maxSharedPerSm() {
+  static const int b = [] { int d, v = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor, d)); return v; }();
+  return b;
+}
 // Where a pair update adds its residual: its own input (nullptr, every model) or, for chai-1's parallel
 // block (trunk.cuh's parallelPairUpdates), the block's running sum - so an update reads the pair ENTERING the
 // block and adds into another buffer, with no copy of it. Every residual add of the three updates below
@@ -1364,8 +1369,20 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // (TIGHT_STACK: a narrower stack - the template's 64 channels - on a trunk short of room, where its own pair is
     // under the threshold but the card is not: its whole form, 1.5 GB at 1530 tokens, was what ran out)
     // (multi-GPU: the blocked form, whose blocks the ranks share)
-    if (TIGHT_STACK || mg::splitting(pair) || !lever("tri.whole", 5 * cs * C * 2, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" })) {
-      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" });
+    // (what is asked for is what the form that runs holds. At 128 channels off Hopper, on a card with bf16 tensor instructions: two
+    // e4m3 planes, the bf16 product and the f16 gate, 6 bytes a padded pair and channel, or 8 with the planes in bf16; else 10, two
+    // f16 planes, an f32 product and the gate. 10 for all of them sent a 24 GB card to the blocks where the whole form fitted:
+    // KITE's count, QWEN3's measurement)
+    const bool planes128 = std::is_same_v<T, half> && C == 128 && n >= FUSED_WIDE_MIN_TOKENS && bf16Tensor() && !hopperKernels() &&
+                           maxSharedPerSm() >= 96 * 1024 && fitsSmem(wideTriFitsSmem(C));
+    const size_t npWhole = planes128 && fp8Tensor() ? (size_t)trianglePlaneSize(n) : (size_t)np;
+    const size_t planeBytes = !planes128 ? 10 : fp8Tensor() ? 6 : 8;
+    const size_t askWhole = planeBytes * npWhole * npWhole * C;
+    const bool whole = !TIGHT_STACK && !mg::splitting(pair) &&
+        (planes128 && fp8Tensor() ? lever("tri.whole", askWhole, { "tri.a8", "tri.b8", "tri.pbf", "tri.t2whole" })
+                                  : lever("tri.whole", askWhole, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" }));
+    if (!whole) {
+      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole", "tri.a8", "tri.b8" });
       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
       return;
     }
@@ -1399,11 +1416,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // ~100 KB an SM too, measured on Colab's RTX PRO 6000 (sm_120): the triangle's two kernels 742 -> 615 ms of a
     // 988-token fold, the trunk 3185 -> 3063 ms, and -1% of a 2,964-token pass. A T4 (64 KB) keeps the narrow ones; an
     // L4 (100 KB) takes the streaming ones, unmeasured
-    static const bool wide128 = [] {
-      int dev, perSm = 0; CK(cudaGetDevice(&dev));
-      CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-      return perSm >= 96 * 1024 && bf16Tensor();
-    }();
+    const bool wide128 = maxSharedPerSm() >= 96 * 1024 && bf16Tensor();
     bool narrowFused = C == 128 && !wide128 && triFusedFits<__nv_bfloat16>();
     // (384 and 512 channels - OpenDDE, IntelliFold-2 - too: their unfused triangle was the LN, a [C, 4C] GEMM, the gate,
     // the centre norm, two GEMMs and a gated add)
