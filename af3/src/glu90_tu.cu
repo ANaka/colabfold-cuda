@@ -24,6 +24,7 @@ inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_
 
 #define LF_GLU90_TU 1
 #include "glu90.cuh"
+#include "glu90res.cuh"
 
 namespace glu90 {
 
@@ -42,6 +43,12 @@ void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream) {
     if (!attr) { smemAttrNamed(glu90K, (size_t)SMEM, "glu90::glu90K"); attr = true; }
     glu90K<<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM, stream>>>(p);
   }
+}
+
+bool tu_launchRes(int form, int C, const ParamsR& p, int sms, cudaStream_t stream) {
+  gStream = stream;
+  return form == RES16 ? launchResAny<RES16>(C, p, sms, stream) : form == RES8 ? launchResAny<RES8>(C, p, sms, stream)
+                                                                              : launchResAny<RES8OUT8>(C, p, sms, stream);
 }
 
 void tu_launchFp8Up(bool out8, int C, Params8& p, size_t rows, int sms, cudaStream_t stream) {

@@ -19,6 +19,9 @@
 #ifndef LF_GLU90_OPT
 #define LF_GLU90_OPT 1
 #endif
+#ifndef LF_GLU90_RES
+#define LF_GLU90_RES 1      // 0: the widenings stream their weights (glu90KOpt, glu90Fp8CoopK)
+#endif
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -48,6 +51,15 @@ struct Params {
   const float* bias;         // [2I] beta W1
   __nv_bfloat16* out;        // [rows][I]
   long long rows; int I, kc, tiles_n, tiles_m, num_tiles;
+};
+
+// The weights held in shared memory (glu90res.cuh), the same bytes
+enum ResForm { RES16 = 0, RES8 = 1, RES8OUT8 = 2 };                   // bf16 in and out; e4m3 in, bf16 or e4m3 out
+struct ParamsR {
+  CUtensorMap tm_x, tm_w, tm_o;      // boxes: x {KB, M}, w {KB, 64}, out {64 bf16 or 128 e4m3, 64}; all SW128
+  const float2* stats; const float *colsum, *bias;                    // RES16: the folded LayerNorm (Params)
+  float inv1, hsc;                                                    // e4m3: Params8's
+  long long rows; int I, groups, q, left, R1, tiles_m;
 };
 
 #define G90_DEVI __device__ __forceinline__
@@ -425,6 +437,26 @@ inline bool use(int C, int I, size_t rows) {
   return hopper && C % 64 == 0 && C <= 512 && I % HN == 0 && rows >= 16384;
 }
 
+#if defined(LF_AF3_MAIN_TU)
+bool tu_launchRes(int form, int C, const ParamsR& p, int sms, cudaStream_t stream);
+#endif
+// The held-weights widening of rows [rows][C] at x by the tile-ordered weights at w (both bf16, or both e4m3) into out, if it takes the call
+inline bool launchHeld(int form, const void* x, const void* w, void* out, size_t rows, int C, int I, ParamsR p, int sms) {
+#if LF_GLU90_RES && defined(LF_AF3_MAIN_TU)
+  const bool f16 = form == RES16, o8 = form == RES8OUT8;
+  const uint64_t e = f16 ? 2 : 1, eo = o8 ? 1 : 2;
+  const CUtensorMapDataType t = f16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_UINT8;
+  p.tm_x = tc5a::map3(t, x, {(uint64_t)C, rows, 1}, {C * e, rows * C * e}, {f16 ? 64u : 128u, f16 && C > 320 ? 128u : 64u, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_w = tc5a::map3(t, w, {(uint64_t)C, (uint64_t)2 * I, 1}, {C * e, (uint64_t)2 * I * C * e}, {f16 ? 64u : 128u, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_o = tc5a::map3(o8 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, out, {(uint64_t)I, rows, 1}, {I * eo, rows * I * eo},
+                      {o8 ? 128u : 64u, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.rows = (long long)rows; p.I = I;
+  return tu_launchRes(form, C, p, sms, STREAM);
+#else
+  return false;
+#endif
+}
+
 struct Folded { __nv_bfloat16* w; float* colsum; float* bias; };
 inline Folded folded(const std::string& pre, int C, int I) {
   static LF_TLS std::map<std::string, Folded> cache;
@@ -463,6 +495,11 @@ inline void upFromBf16(const __nv_bfloat16* x, const float2* st, size_t rows, in
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
 #if defined(LF_AF3_MAIN_TU)
   void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream);
+  if (opt == 1) {
+    ParamsR r{};
+    r.stats = st; r.colsum = f.colsum; r.bias = f.bias;
+    if (launchHeld(RES16, x, f.w, gated, rows, C, I, r, sms)) return;
+  }
   tu_launchBf16(opt, p, sms, STREAM);
 #else
   if (opt == 1) {
@@ -1264,7 +1301,9 @@ inline void up8Bf16(const __nv_bfloat16* x, size_t rows, int C, int I, const std
   p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM - 1) / BM);
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  launchFp8Up<false>(p, C, rows, sms);
+  ParamsR r{};
+  r.inv1 = p.inv1;
+  if (!launchHeld(RES8, x8, w.w1, gated, rows, C, I, r, sms)) launchFp8Up<false>(p, C, rows, sms);
 }
 
 inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I, const std::string& pre,
@@ -1292,7 +1331,9 @@ inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int
   p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM - 1) / BM);
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  launchFp8Up<true>(p, C, rows, sms);
+  ParamsR r{};
+  r.inv1 = p.inv1; r.hsc = hsc;
+  if (!launchHeld(RES8OUT8, x8, w.w1, gated8, rows, C, I, r, sms)) launchFp8Up<true>(p, C, rows, sms);
   fp8GemmTN(C, (int)rows, I, 1.f / (hsc * w.s2), w.w2, I, 0, gated8, I, 0, dst, C, 0, 1, CUDA_R_16BF, 1.f);
 }
 
@@ -1318,7 +1359,9 @@ inline void upDown8Float(const float* x, float* dst, size_t rows, int C, int I, 
   p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM - 1) / BM);
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  launchFp8Up<true>(p, C, rows, sms);
+  ParamsR r{};
+  r.inv1 = p.inv1; r.hsc = hsc;
+  if (!launchHeld(RES8OUT8, x8, w.w1, gated8, rows, C, I, r, sms)) launchFp8Up<true>(p, C, rows, sms);
   fp8GemmTN(C, (int)rows, I, 1.f / (hsc * w.s2), w.w2, I, 0, gated8, I, 0, dst, C, 0, 1, CUDA_R_32F, 1.f);
 }
 #endif
