@@ -17,7 +17,13 @@ constexpr int DDE_ROLES = 7;
 // template stack does on a trunk short of room (TIGHT_STACK): the whole form's answer (lever "tri.whole") was given
 // for the trunk's smaller pair, and OpenDDE at 512 tokens under a T4's 15 GB took its confidence triangle's whole
 // planes on it and ran out in the fifth (2026-12-01). With the room kept beside a whole form raised to its pair's
+#ifndef LF_DDE_ROOM
+#define LF_DDE_ROOM 8      // (18: the trunk's)
+#endif
+// Short of room is 8 times the structural pair here, where the trunk's 18 counts its MSA stack and templates, which this stage has
+// not: from ~1,000 tokens on 80 GB the refiner and the confidence head ran blocked with most of the card free
 struct StructuralRoom {
+  struct Times { double was = SHORT_PAIR_TIMES; Times() { SHORT_PAIR_TIMES = std::min<double>(was, LF_DDE_ROOM); } ~Times() { SHORT_PAIR_TIMES = was; } } times;
   FloorFor floor; bool was;
   StructuralRoom(size_t pairs, int C) : floor(pairs, C), was(TIGHT_STACK) { TIGHT_STACK = TIGHT_STACK || shortPair(pairs, C); }
   ~StructuralRoom() { TIGHT_STACK = was; }
