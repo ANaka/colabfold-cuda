@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-ROUTES = ("flash16", "flash16x3", "flash8", "flash8x3")
+ROUTES = ("flash16", "flash16x3", "flash8", "flash8x3", "flash16x2", "flashd16")
 
 # Use a recording guard to catch both an early check of an unused pointer and a
 # check after an attribute call. Each setup function has its own static ready flags.
@@ -79,10 +79,32 @@ def cases(q, base, route):
     changed = launcher.replace(f"dim3({old})", f"dim3({new})")
     trial = {**base, key: decl.replace(launcher, changed).encode()}
     bounds = q["flash_bound_change"]
+    # Changing the declaration alone, one call alone or all calls alone must fail.
     reject(bounds, base, {**base, key: decl.encode()}, route)
-    mixed = changed.replace(f"dim3({new})", f"dim3({old})", 1)
-    if mixed != launcher:
-        reject(bounds, base, {**base, key: decl.replace(launcher, mixed).encode()}, route)
+    sites = list(re.finditer(r"dim3\(" + old + r"\)", launcher))
+    assert sites
+    for site in sites:
+        one = launcher[:site.start()] + f"dim3({new})" + launcher[site.end():]
+        reject(bounds, base, {**base, key: text.replace(launcher, one).encode()}, route)
+    if len(sites) > 1:
+        reject(bounds, base, {**base, key: text.replace(launcher, changed).encode()}, route)
+        reject(bounds, base, {**base, key: decl.replace(launcher, one).encode()}, route)
+
+    # Host-only selector edits must still work without rebuilding the device kernels.
+    marker, toggle = {
+        "flash8": ("flQ8Slots2(ps.n, LAST)", "!flQ8Slots2(ps.n, LAST)"),
+        "flashd16": ("d16Ef == 27", "d16Ef != 27"),
+    }.get(route, ("if (useRh)", "if (!useRh)"))
+    edited = launcher.replace(marker, toggle, 1)
+    assert edited != launcher, f"{route} selector test needs updating"
+    inputs = {**base, key: text.replace(launcher, edited).encode()}
+    assert bounds(base, inputs, route) == (inputs, None)
+    host, fingerprint = q["stage_dispatch"](inputs, route)
+    assert toggle in host and fingerprint == q["stage_dispatch"](base, route)[1]
+
+    if route in ("flash16x2", "flashd16"):
+        reject(bounds, base, trial, route)
+        return
     clean, (_, _, count) = bounds(base, trial, route)
     assert q["stage_dispatch"](clean, route)[1] == q["stage_dispatch"](base, route)[1]
     host, _ = q["stage_dispatch"](trial, route)
@@ -123,7 +145,7 @@ def main():
         src.write_text(PRELUDE + "".join(functions) + "int main(){\n" + "".join(calls) + "}\n")
         subprocess.run(["c++", "-std=c++17", str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
-    print(f"Passed {len(calls)} flash setup checks across {len(ROUTES)} dispatchers.")
+    print(f"Passed {len(calls)} setup checks and block-size checks on {len(ROUTES)} dispatchers.")
 
 
 if __name__ == "__main__":
