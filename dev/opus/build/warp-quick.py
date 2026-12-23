@@ -1952,7 +1952,10 @@ def zy16_expand(files, wide=False):
             h = block(s, prefix + name + "(", "\n}")
             require("inline " not in h[7:], "Multifunction region " + name)
             src += h
-            excise(h)
+            # These predicates also feed callers outside both ZeroY dispatchers.
+            # Emit their private copies, but require a fresh split if they change.
+            if name not in ("dgHaccEligible", "dgHaccOn", "dgHaccShortN96Eligible", "zy2N96On"):
+                excise(h)
     for k in kernels:
         if k + "(" not in s:
             continue
