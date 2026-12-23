@@ -2550,7 +2550,7 @@ def tok_expand(files, short=False, vt=False, r4=False):
     src += "bool tokPvHaccEnv();\nbool tok192aEnv();\nint tok2x2PipeEnv();\nbool tok7wg600Env();\nint tokDeviceSms();\nbool vt8_7wgOn();\nbool vt8Takes(int,int,int);\nCUtensorMapL2promotion tokKvL2p(int);\nCUtensorMapL2promotion tokBL2p(int);\n"
     src += block(s, "inline CUtensorMap tokMap3(", "\n}") + block(s, "inline bool tokMap4(", "\n}")
     if vt:
-        # Keep the original one-wave dispatch. Override only its V-transposed launcher.
+        # Keep the original one-wave dispatch. Allow edits to the V-transposed launcher body.
         for marker in ("static constexpr int VT_RAW =", "static constexpr int VT_SLAB ="):
             src += block(s, marker, ";")
         for marker in ("struct LayR3W {", "struct R3VtParams : R2TailParams {", "struct LayR3VT {"):
@@ -2562,11 +2562,12 @@ def tok_expand(files, short=False, vt=False, r4=False):
         src += fun.replace("inline void launchR3Pv8t(", "inline void warp_stage_launchR3Pv8t(", 1)
         src += "void launchR3Pv8t(const R2TailParams& pt, dim3 grid) {warp_stage_launchR3Pv8t(pt, grid); }\n}\n"
         clean = files.copy()
-        clean["af3/src/tok90.cuh"] = (s[:j] + s[z:]).encode()
+        decl = fun.partition("{")[0] + ";\n"
+        clean["af3/src/tok90.cuh"] = (s[:j] + s[z:]).replace(fun, decl, 1).encode()
         return src, fp(clean)
     if r4:
         # Keep the 80-CTA fallback and its layout bound to the original split.
-        # Only the existing ten R4_128 bodies may change. Retain the launcher ABI.
+        # Allow the launcher body and the existing ten R4_128 bodies. Keep their signatures.
         src += "extern bool TOK90_BIASPRE;\nbool useTokShortApprox();\nbool tokS192ShortOn();\n"
         src += block(s, "struct LayR4W {")
         a, b, _ = span(s, "tok90R4OneWaveK")
@@ -2583,7 +2584,8 @@ def tok_expand(files, short=False, vt=False, r4=False):
         src += fun.replace("inline void runR4OneWave(", "inline void warp_stage_runR4OneWave(",1)
         src += proto + " {warp_stage_runR4OneWave(qkvg,bias,stride,out,n,heads,rows,scale,qBias);}\n}\n"
         clean = files.copy()
-        clean["af3/src/tok90.cuh"] = (s[:j] + s[z:]).encode()
+        decl = fun.partition("{")[0] + ";\n"
+        clean["af3/src/tok90.cuh"] = (s[:j] + s[z:]).replace(fun, decl, 1).encode()
         return src, fp(clean)
     if short:
         # Strong replacement restricted to the seven-tile specialization. Retain the
