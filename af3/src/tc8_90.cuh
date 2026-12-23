@@ -823,6 +823,57 @@ constexpr int RC = 64 * NEMAX * 2;                                              
 constexpr int SMEMR = RB_ALL + RST * RA_T + RC;
 static_assert(SMEMR <= 232448 && (RB_T % 1024) == 0 && ((NEMAX / 2 * 128) % 1024) == 0 && ((NEMAX / 2 * 32) % 256) == 0,
               "tc16::contractRK shared memory");
+#if LF_TC8
+// (#747: the third warpgroup's narrow forms - 16 or 32 columns where the plane ends by 208 / 224)
+TC8_DEVI void m16a(float (&d)[8], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n16k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7}, %8, %9, 0, 1, 1, 0, 0;\n"
+    : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7])
+    : "l"(da), "l"(db));
+}
+TC8_DEVI void m16b(float (&d)[8], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n16k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7}, %8, %9, 1, 1, 1, 0, 0;\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+    : "l"(da), "l"(db));
+}
+TC8_DEVI void m16aH(float (&d)[8], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, %8, %9, 0, 1, 1, 0, 0;\n"
+    : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7])
+    : "l"(da), "l"(db));
+}
+TC8_DEVI void m16bH(float (&d)[8], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, %8, %9, 1, 1, 1, 0, 0;\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+    : "l"(da), "l"(db));
+}
+TC8_DEVI void m32a(float (&d)[16], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, %16, %17, 0, 1, 1, 0, 0;\n"
+    : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15])
+    : "l"(da), "l"(db));
+}
+TC8_DEVI void m32b(float (&d)[16], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, %16, %17, 1, 1, 1, 0, 0;\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
+    : "l"(da), "l"(db));
+}
+TC8_DEVI void m32aH(float (&d)[16], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, %16, %17, 0, 1, 1, 0, 0;\n"
+    : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15])
+    : "l"(da), "l"(db));
+}
+TC8_DEVI void m32bH(float (&d)[16], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, %16, %17, 1, 1, 1, 0, 0;\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
+    : "l"(da), "l"(db));
+}
+#endif
 struct ParamsR { CUtensorMap ma, ma4, mb, mb4, mp96, mp80, mpA, mpB, mpC; int items, R; float alpha; int trig, sw, nst, ne; };
 #if LF_TC8
 // one warpgroup's N columns of every item of its block (H: the operands f16)
@@ -855,15 +906,21 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
             const uint64_t da = desc128(a0 + ks * 32), db = desc128(b0 + ks * 32);
             if constexpr (H) {
               if constexpr (N == 96) { if (kt == 0 && ks == 0) { m96aH(d, da, db); } else { m96bH(d, da, db); } }
-              else { if (kt == 0 && ks == 0) { m80aH(d, da, db); } else { m80bH(d, da, db); } }
+              else if constexpr (N == 80) { if (kt == 0 && ks == 0) { m80aH(d, da, db); } else { m80bH(d, da, db); } }
+              else if constexpr (N == 32) { if (kt == 0 && ks == 0) { m32aH(d, da, db); } else { m32bH(d, da, db); } }
+              else { if (kt == 0 && ks == 0) { m16aH(d, da, db); } else { m16bH(d, da, db); } }
             } else {
               if constexpr (N == 96) { if (kt == 0 && ks == 0) { m96a(d, da, db); } else { m96b(d, da, db); } }
-              else { if (kt == 0 && ks == 0) { m80a(d, da, db); } else { m80b(d, da, db); } }
+              else if constexpr (N == 80) { if (kt == 0 && ks == 0) { m80a(d, da, db); } else { m80b(d, da, db); } }
+              else if constexpr (N == 32) { if (kt == 0 && ks == 0) { m32a(d, da, db); } else { m32b(d, da, db); } }
+              else { if (kt == 0 && ks == 0) { m16a(d, da, db); } else { m16b(d, da, db); } }
             }
           }
         } else {
-          if constexpr (H) { if constexpr (N == 96) { m96bH(d, desc32(a0), desc32(bw4)); } else { m80bH(d, desc32(a0), desc32(bw4)); } }
-          else { if constexpr (N == 96) { m96b(d, desc32(a0), desc32(bw4)); } else { m80b(d, desc32(a0), desc32(bw4)); } }
+          if constexpr (N >= 80) {      // (the narrow forms run with KT 4 only: no fifth k tile)
+            if constexpr (H) { if constexpr (N == 96) { m96bH(d, desc32(a0), desc32(bw4)); } else { m80bH(d, desc32(a0), desc32(bw4)); } }
+            else { if constexpr (N == 96) { m96b(d, desc32(a0), desc32(bw4)); } else { m80b(d, desc32(a0), desc32(bw4)); } }
+          }
         }
         asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
         if (kt >= 1) {
@@ -901,7 +958,9 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
         for (int j = 0; j < NR / 4; j += 2) {
           const int jj = j + mj;
           uint32_t addr;
-          if (j < 8) { addr = rowA + (uint32_t)(((jj & 7) ^ mi) << 4); }
+          if constexpr (N == 16) { addr = su(myC) + row * 32u + (uint32_t)(((jj & 1) ^ (mi >> 2)) << 4); }      // (one 32B box)
+          else if constexpr (N == 32) { addr = su(myC) + row * 64u + (uint32_t)(((jj & 3) ^ (mi >> 1)) << 4); } // (one 64B box)
+          else if (j < 8) { addr = rowA + (uint32_t)(((jj & 7) ^ mi) << 4); }
           else {
             if constexpr (N == 96) { addr = rowB + (uint32_t)(((jj & 3) ^ (mi >> 1)) << 4); }
             else { addr = rowB + (uint32_t)(((jj & 1) ^ (mi >> 2)) << 4); }
@@ -912,7 +971,7 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
                        :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
         }
       };
-      if (p.sw) {
+      if (N < 80 || p.sw) {
         if (al == 1.f) { stageSw([](float x) { return x; }); }
         else { stageSw([al](float x) { return al * x; }); }
       } else {
@@ -924,7 +983,10 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
       // (rows past ne: the map clips them. Every box starts inside it - ne > 256 for KT 5; for KT 4 (192 < ne <= 256) all but
       // WG2's second, at column 256, which is not stored)
       if (lead) {
-        if (p.sw) {
+        if constexpr (N < 80) {      // (#747: the narrow forms' one box - 16 columns by mpC, 32 by mpB; always swizzled)
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(N == 32 ? &p.mpB : &p.mpC), "r"(su(myC)), "r"(col0), "r"(rb * 64), "r"(c) : "memory");
+        } else if (p.sw) {
           asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                        :: "l"(&p.mpA), "r"(su(myC)), "r"(col0), "r"(rb * 64), "r"(c) : "memory");
           if (KT == 5 || col0 + 64 < p.ne) {    // (KT 4: WG2's second box would start at column 256, past the plane)
@@ -943,8 +1005,11 @@ TC8_DEVI void ringWg(const ParamsR& p, uint32_t sA_u, uint32_t bw, uint32_t bw4,
   if (lead) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 }
 #endif
-template <bool H, int KT>
+// (N2, #747: the third warpgroup's columns - 80; 16 or 32 where the plane ends by column 208 / 224 (KT 4), so that it multiplies
+// the live columns only: at a 208 plane 64 of its 80 were zeros, 23% of the kernel's products)
+template <bool H, int KT, int N2 = 80>
 __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ ParamsR p) {
+  static_assert(N2 == 80 || ((N2 == 16 || N2 == 32) && KT == 4), "tc16::contractRK: narrow third warpgroup with KT 4 only");
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sB = smem;
@@ -1007,16 +1072,25 @@ __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ Par
   uint8_t* myC = sC + 64 * col0 * 2;
   const bool lead = (wiw == 0 && lane == 0);
   if (wg < 2) { ringWg<96, H, KT>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
-  else { ringWg<80, H, KT>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
+  else { ringWg<N2, H, KT>(p, su(sA), bw, bw4, aFull, aEmpty, myC, wg, col0, wiw, lane >> 2, lane & 3, lead); }
 #endif
 }
 // where contract() applies, and where it runs contractRK (every box of it starts inside the planes: at ne > 256 (KT 5) the k tile
 // at 256, the row block at 256, b's second box at 136, the columns at 192; at 192 < ne <= 256 (KT 4, AF3_TC16_RS) the k tile and
 // row block at 192, b's second box at 136, the columns at 192, the store box at 256 skipped)
+// (#744, fable 12-23: from 193, where the ring forms start (ringApplies). Planes of 160..192 ran contractK until now; the
+// library's batched bf16 GEMM the caller falls back to (nvjet_tst_192x192_64x4_1x1 with cuBLAS 12.8) does that contraction in
+// 3.5 ms where contractK took 8.3 (192 tokens, four passes) and returned the SAME BYTES in every case measured - 150 / 160 /
+// 176 / 192 tokens, level 2, plain and --approx=1 16-bit: 16-bit trunk -9..-12% at 145..192 tokens. contractK stays for
+// the ring's off switches (AF3_TC16_R / AF3_TC16_RS = 0). AF3_TC16_LO=160: as before)
+inline int contractLo() {
+  static const int lo = getenv("AF3_TC16_LO") ? std::max(atoi(getenv("AF3_TC16_LO")), 160) : 193;
+  return lo;
+}
 inline bool applies(int ne, int ld) {
   static const int env = getenv("AF3_TC16") ? atoi(getenv("AF3_TC16")) : 1;
   static const bool hopper = hopperKernels();
-  return env && hopper && ne <= NEMAX && ne >= 160 && ld % 8 == 0 && ld >= ne;
+  return env && hopper && ne <= NEMAX && ne >= contractLo() && ld % 8 == 0 && ld >= ne;
 }
 inline bool ringApplies(int ne, int ld) {
   static const int envR = getenv("AF3_TC16_R") ? atoi(getenv("AF3_TC16_R")) : 1;
@@ -1078,7 +1152,22 @@ inline bool contract(int ne, int ld, size_t cs, int C, float alpha, const __nv_b
       if (half) { pdlLaunch(contractRK<true, 5>, gr, dim3(512), (size_t)SMEMR, q); }
       else { pdlLaunch(contractRK<false, 5>, gr, dim3(512), (size_t)SMEMR, q); }
     } else {
-      if (half) { pdlLaunch(contractRK<true, 4>, gr, dim3(512), (size_t)SMEMR, q); }
+      // (#747: planes ending by column 208 / 224 - jobs of 193..208 / 209..224 tokens - with the narrow third warpgroup; the
+      // same products of the live columns in the same order: same bytes. AF3_TC16_N2=0: off)
+      static const int envN2 = getenv("AF3_TC16_N2") ? atoi(getenv("AF3_TC16_N2")) : 1;
+      static LF_TLS bool attrN = false;
+      if (envN2 && ne <= 224 && !attrN) {
+        smemAttrNamed(contractRK<false, 4, 16>, (size_t)SMEMR, "tc16::contractRK4n16"); smemAttrNamed(contractRK<true, 4, 16>, (size_t)SMEMR, "tc16::contractRK4n16<half>");
+        smemAttrNamed(contractRK<false, 4, 32>, (size_t)SMEMR, "tc16::contractRK4n32"); smemAttrNamed(contractRK<true, 4, 32>, (size_t)SMEMR, "tc16::contractRK4n32<half>");
+        attrN = true;
+      }
+      if (envN2 && ne <= 208) {
+        if (half) { pdlLaunch(contractRK<true, 4, 16>, gr, dim3(512), (size_t)SMEMR, q); }
+        else { pdlLaunch(contractRK<false, 4, 16>, gr, dim3(512), (size_t)SMEMR, q); }
+      } else if (envN2 && ne <= 224) {
+        if (half) { pdlLaunch(contractRK<true, 4, 32>, gr, dim3(512), (size_t)SMEMR, q); }
+        else { pdlLaunch(contractRK<false, 4, 32>, gr, dim3(512), (size_t)SMEMR, q); }
+      } else if (half) { pdlLaunch(contractRK<true, 4>, gr, dim3(512), (size_t)SMEMR, q); }
       else { pdlLaunch(contractRK<false, 4>, gr, dim3(512), (size_t)SMEMR, q); }
     }
     return true;

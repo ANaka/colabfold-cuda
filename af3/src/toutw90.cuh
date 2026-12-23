@@ -616,6 +616,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
     w8.second = poolAllocT<unsigned>(16);
     CK(cudaMemsetAsync(w8.second, 0, 64, STREAM));
     absMaxK<<<256, 256, 0, STREAM>>>(Wout, w8.second, e);
+    packMark();
     packW8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(Wout, w8.first, C, w8.second);
   }
   p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, C, C, (size_t)C, 128, 128);

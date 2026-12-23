@@ -253,6 +253,7 @@ inline Folded folded(const std::string& pre, int C, int I) {
   auto it = cache.find(pre);
   if (it != cache.end()) return it->second;
   Folded f{poolAllocT<__nv_bfloat16>((size_t)2 * I * C), poolAllocT<float>((size_t)2 * I), poolAllocT<float>((size_t)2 * I)};
+  packMark();
   foldK<<<(unsigned)((2 * I + 127) / 128), 128, 0, STREAM>>>(Wh(pre + ".transition1"), W(pre + ".inputLayerNormScale"),
                                                                W(pre + ".inputLayerNormOffset"), C, I, f.w, f.colsum, f.bias);
   return cache[pre] = f;
@@ -632,6 +633,7 @@ inline Packed8 packed8(const std::string& pre, int C, int I, bool needW2) {
     const float mx1 = tri90::absMaxH(W1, e1);
     p.s1 = mx1 > 0.f ? exp2f(floorf(log2f(448.f / mx1))) : 1.f;
     p.w1 = poolAllocT<uint8_t>(e1);
+    packMark();
     packW1e4K<<<(unsigned)((e1 + 255) / 256), 256, 0, STREAM>>>(W1, p.w1, p.s1, C, I);
   }
   if (needW2 && !p.w2) {
@@ -640,6 +642,7 @@ inline Packed8 packed8(const std::string& pre, int C, int I, bool needW2) {
     const float mx2 = tri90::absMaxH(W2, e2);
     p.s2 = mx2 > 0.f ? exp2f(floorf(log2f(448.f / mx2))) : 1.f;
     p.w2 = poolAllocT<uint8_t>(e2);
+    packMark();
     packW2e4K<<<(unsigned)((e2 + 255) / 256), 256, 0, STREAM>>>(W2, p.w2, p.s2, I, C);
   }
   return p;

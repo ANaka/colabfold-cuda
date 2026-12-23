@@ -1156,6 +1156,7 @@ inline const half* packed4iFolded(const half* Wp, const half* Wgate, const float
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
+    packMark();
     foldZeroSum4iK<<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
     if (rnd) wRoundInPlaceK<<<(512 * C + 255) / 256, 256, 0, STREAM>>>(d, (size_t)512 * C, rnd);
   }
@@ -1201,6 +1202,7 @@ inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const flo
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
+    packMark();
     foldZeroSum4i64K<HALF_G><<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d);
     if (rnd) wRoundInPlaceK<<<(512 * C + 255) / 256, 256, 0, STREAM>>>(d, (size_t)512 * C, rnd);
   }
@@ -1243,6 +1245,7 @@ inline const half* packedConcat(const half* wpg, const half* Wg) {
   auto it = made.find(wpg);
   if (it != made.end()) return it->second;
   half* d; CK(cudaMalloc(&d, (size_t)640 * C * 2));
+  packMark();
   packConcatK<<<(640 * C + 255) / 256, 256, 0, STREAM>>>(wpg, Wg, d);
   return made[wpg] = d;
 }
@@ -1279,6 +1282,7 @@ inline const uint4* lnhPacked(const half* W, const float* g, const float* b) {
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap != cudaStreamCaptureStatusNone) return nullptr;
   half* d; CK(cudaMalloc(&d, (size_t)16 * C * 2));
+  packMark();
   lnhFoldK<<<16, C, 0, STREAM>>>(W, g, b, d);
   return reinterpret_cast<const uint4*>(made[key] = d);
 }
@@ -1630,10 +1634,12 @@ inline const uint8_t* tinE8Weight(const half* w) {
   // until none does. No runtime change; AF3_TIN_E8_COMP=0: plain round-to-nearest, v3's bytes)
   static const bool comp = !(getenv("AF3_TIN_E8_COMP") && !atoi(getenv("AF3_TIN_E8_COMP")));
   if (!comp) {
+    packMark();
     tinPackE8K<<<512, C, 0, STREAM>>>(w, d);
     return made[w] = d;
   }
   static const bool packThread = getenv("AF3_TIN_E8_PACKT") && atoi(getenv("AF3_TIN_E8_PACKT"));
+  packMark();
   if (packThread) tinPackE8CompK<<<512 / 128, 128, 0, STREAM>>>(w, d);
   else tinPackE8CompWK<<<512 / 8, 256, 0, STREAM>>>(w, d);
   if (getenv("AF3_DIAG_TINW5CMP")) {   // (DIAG: the device pack against the host reference greedy, byte for byte)

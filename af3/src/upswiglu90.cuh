@@ -3072,12 +3072,24 @@ inline int packMode8(int T, int K, int Hd, const void* out8, bool allowPers = tr
   }
   return use2Wg8(T, allowPers) ? 2 : 0;
 }
+// (fable, off-grid #742, 12-23) The 256-column 16-bit up-projection form with permuted weights (which also opens the 192-column
+// form) asked for a grid of at least two thirds of the SMs: 180 tokens x 5 samples on 132 SMs, the edge of the 200-token window.
+// Below it the 128-column form ran. Level 2 drops the test: 16-bit diffusion -6% at 90..179 tokens (GH200). The permuted weights
+// sum in another order, so the bytes differ (same seed + sample CA RMSD 0.005..0.014 A on aligned inputs); plain and --approx=1
+// jobs therefore keep the test and their bytes. The two users of the threshold, the weight choice (use256F16) and the dispatch
+// (runF16), read it from here so they cannot disagree. (The dispatch alone, without the permuted weights, gives the same bytes
+// but LOSES 5% in plain 16-bit at 96..128 tokens: do not split them.) AF3_UP_FILL=<CTAs>: a fixed threshold (88 = as before
+// on 132 SMs).
+inline int up256FillMin(int sms) {
+  static const int env = getenv("AF3_UP_FILL") ? atoi(getenv("AF3_UP_FILL")) : -1;
+  return env >= 0 ? env : (lfmath::allowApprox2() ? 0 : (sms * 2) / 3);
+}
 inline bool use256F16(int T, int Hd, const void* out) {
   static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
   static const bool use256 = !(getenv("AF3_UPSW_N256") && !atoi(getenv("AF3_UPSW_N256")));
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   return perm32On() && use2Wg && use256 && T > 448 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
-         ((T + 127) / 128) * (Hd / 128) >= (sms * 2) / 3;
+         ((T + 127) / 128) * (Hd / 128) >= up256FillMin(sms);
 }
 
 inline bool use(int T, int K, int Hd) {
@@ -3096,6 +3108,7 @@ inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int par
     const float mx = tri90::absMaxH(w, tot);
     w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
     w8.first = wpool<uint8_t>(tot);
+    packMark();
     packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts, mode);
   }
   return w8;
@@ -3311,6 +3324,7 @@ inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool p
   if (!dst) {
     const size_t tot = (size_t)parts * Hd * K;
     dst = wpool<half>(tot);
+    packMark();
     packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts, perm32, rnd);
   }
   return dst;
@@ -3553,7 +3567,7 @@ inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd
   static const bool use256 = !(getenv("AF3_UPSW_N256") && !atoi(getenv("AF3_UPSW_N256")));
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (use2Wg && use256 && T > 448 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
-      ((T + 127) / 128) * (Hd / 128) >= (sms * 2) / 3) {
+      ((T + 127) / 128) * (Hd / 128) >= up256FillMin(sms)) {
     if (K == 768) launch2Wg256F16<4, 768>(x, w, out, T, K, Hd, perm32);
     else          launch2Wg256F16<4, 0>(x, w, out, T, K, Hd, perm32);
   }

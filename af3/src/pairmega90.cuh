@@ -501,6 +501,7 @@ inline void ensurePacked() {
     CK(cudaMalloc(&PW.Wbias, 3 * 2 * 128 * 64 * sizeof(half)));
     CK(cudaMalloc(&PW.dBiasPtrs, 24 * sizeof(half*)));
   }
+  packMark();
   packW0K<<<(139 * 128 + 255) / 256, 256, 0, STREAM>>>(
     w0, W(P + ".pairCondInitialNormScale"), Wopt(P + ".pairCondInitialNormOffset"),
     PW.W0_main, PW.W_rel, PW.V_scale, PW.V_off);

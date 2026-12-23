@@ -1008,6 +1008,7 @@ inline std::pair<const uint8_t*, float> w1e4(const half* W1) {
   float mx = 0.f; for (half v : h) mx = std::max(mx, fabsf(__half2float(v)));
   const float scale = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
   uint8_t* d; CK(cudaMalloc(&d, (size_t)2 * I * C));
+  packMark();
   packW1e4K<<<(2 * I * C + 255) / 256, 256, 0, STREAM>>>(w1t, d, scale);
   made[W1] = { d, scale };
   return { d, scale };

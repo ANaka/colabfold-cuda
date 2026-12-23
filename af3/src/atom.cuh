@@ -283,6 +283,7 @@ inline AtomBlockCache prepareAtomBlock(const std::string& B, const float* qCond,
     c.ffwScSh16 = scratch<uint4>(B + ".fs16", n4);
     c.zg16 = scratch<half>(B + ".zg16", qRows * C);
     c.tg16 = scratch<half>(B + ".tg16", qRows * C);
+    packMark();
     packAtomScSh16K<<<blocks(n4), 256, 0, STREAM>>>(c.ffwScale, c.ffwShift, c.ffwScSh16, n4);
     packAtomHalf16K<<<blocks(n4), 256, 0, STREAM>>>(c.zg, c.zg16, n4);
     packAtomHalf16K<<<blocks(n4), 256, 0, STREAM>>>(c.tg, c.tg16, n4);

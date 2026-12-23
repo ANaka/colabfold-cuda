@@ -3025,6 +3025,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
         // [scale | shift] for this block's (slot 0) attention or (slot 1) transition LN, the LN
         // scale folded in; the scale's bias in the bias row
         // (chai's adaLN: the conditioning not normalised - a scale of ones folded - and the scale's +1 as its bias)
+        packMark();
         foldCondK<<<blocks((size_t)Cc * C), 256, 0, STREAM>>>(wn + (size_t)b * 4 * C + slot * 2 * C, ldn,
           ADA_RAW ? ones(Cc) : W(pre + "SingleCondLayerNormScale"), W(pre + "SingleCondScaleWeights"), W(pre + "SingleCondBias"),
           Cc, C);
@@ -3471,6 +3472,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const float mx = tri90::absMaxH(km, e);
             w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
             w8.first = tri90_wpool8(ep);
+            packMark();
             condW8K<<<blocks(ep), 256, 0, STREAM>>>(km, w8.first, w8.second, (size_t)N, Ca, Kp);
           }
           return w8;
@@ -3707,6 +3709,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           static const int qkv256 = getenv("AF3_QKV_256") ? atoi(getenv("AF3_QKV_256")) : 1;
           static const int qkvWs522 = getenv("AF3_DG_WS522") ? atoi(getenv("AF3_DG_WS522")) : 1;
           static const bool qkv200 = !(getenv("AF3_QKV256_200") && !atoi(getenv("AF3_QKV256_200")));
+          // (fable, off-grid #742, 12-23) The lower row bound of the hand 16-bit q/k/v/g tile. It was 960 rows (189 tokens x 5
+          // samples), the edge of the 200-token window; below it jobs ran f16CtK and a 176-token job spent MORE time in 16-bit
+          // diffusion than a 192-token one (247 against 225 ms). Same bytes from either kernel in every cell measured (64..176
+          // tokens, five precision modes). GH200, R1 S5 200, 16-bit level 2, diffusion: 176 tokens -5.8%, 160 -6.3%, 144 -3.3%,
+          // 128 -3.5%, 112 -4.2%; 96 tokens (480 rows) +0.4% and 64 tokens +3.5%, hence 560 padded rows (109 tokens up).
+          // AF3_QKV_HAND_LO=960: as before.
+          static const int qkvHandLo = getenv("AF3_QKV_HAND_LO") ? std::max(atoi(getenv("AF3_QKV_HAND_LO")), 64) : 560;
           const int liveRows = (!tok && mg::WORLD == 1) ? (int)rows : (int)grows;
           if (!qDone && (qkvg8 || vg8)) {
             struct Q8 { uint8_t* w = nullptr; float a[4]; };
@@ -3723,6 +3732,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 const float mx = tri90::absMaxH(km + q * e, e);
                 const float sc = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
                 w8.a[q] = 1.f / (16.f * sc);
+                packMark();
                 tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km + q * e, w8.w + q * e, sc, e);
               }
             }
@@ -3784,6 +3794,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 uint8_t*& wvp = packedVt[wqh];
                 if (!wvp) {
                   wvp = tri90_wpool8((size_t)Wd * C);
+                  packMark();
                   vtPackWK<<<(unsigned)(((size_t)Wd * C + 255) / 256), 256, 0, STREAM>>>(wqh, wvp, C, 4 * Wd, 2 * Wd, Wd, 1.f / (16.f * w8.a[2]));
                 }
                 wv = wvp;
@@ -3898,7 +3909,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (!qDone && !getenv("AF3_QKV_HAND") && qkv256 && hopperKernels() && dgemm90::useBm128() &&
               (dgemm90::stageMask() & 4) &&
               C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
-              grows >= (qkv200 ? 960u : 1025u) && grows <= 1408) {
+              grows >= (qkv200 ? (unsigned)qkvHandLo : 1025u) && grows <= 1408) {
             const bool p32 = dgemm90::perm32On();
             const half* wkm = p32 ? dgemm90::kMajorPerm32(Wh(wq), C, 4 * Wd, wRnd(1)) : ptc::kMajor(Wh(wq), C, 4 * Wd, wRnd(1));
             static const bool qkv192 = !(getenv("AF3_QKV192") && !atoi(getenv("AF3_QKV192")));
@@ -4060,6 +4071,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const float mx = tri90::absMaxH(km, e);
             w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
             w8.first = tri90_wpool8(e);
+            packMark();
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
           }
           const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
@@ -4075,6 +4087,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const float mx = tri90::absMaxH(km, e);
             w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
             w8.first = tri90_wpool8(e);
+            packMark();
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
           }
           const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
@@ -4149,6 +4162,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const float mx = tri90::absMaxH(km, e);
             w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
             w8.first = tri90_wpool8(e);
+            packMark();
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
           }
           fp8GemmTN(N, (int)grows, C, 1.f / (16.f * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
@@ -4209,6 +4223,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               const float mx = tri90::absMaxH(km, e);
               w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
               w8.first = tri90_wpool8(e);
+              packMark();
               tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
             }
             const float downAlpha = 1.f / (downScale * w8.second);
@@ -4224,6 +4239,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               const float mx = tri90::absMaxH(km, e);
               w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
               w8.first = tri90_wpool8(e);
+              packMark();
               tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
             }
             const float downAlpha = 1.f / (downScale * w8.second);
@@ -5760,6 +5776,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             pw.w = tri90_wpool8(ne);
             CK(cudaMalloc(&pw.dInvSc, sizeof(float)));
             CK(cudaMemcpyAsync(pw.dInvSc, &invSc, sizeof(float), cudaMemcpyHostToDevice, STREAM));
+            packMark();
             condW8TransK<<<blocks(ne), 256, 0, STREAM>>>(wr, pw.w, sc, Cc, ldr);
           }
           uint32_t* dMaxBits = scratch<uint32_t>("pre.rawMax", 8);
@@ -5791,6 +5808,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
                 cn8Sc = scratch<float>("pre.cn8Sc", rows);
                 constexpr size_t SMEM_PACKW = (32 * 385 + 384 + 8 * 32) * sizeof(float);
                 prewn8::preWn8GaugeK<<<1, 384, 0, STREAM>>>(wMax.dMaxBits, dXMaxBits, dGauge, dInvG);
+                packMark();
                 prewn8::preWn8PackWK<<<(unsigned)(ldn / 32), 256, SMEM_PACKW, STREAM>>>(wn, dInvG, wn8, wn8Sc, ldn);
                 prewn8::preWn8PackXK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(cn, dGauge, cn8, cn8Sc, rows);
               }

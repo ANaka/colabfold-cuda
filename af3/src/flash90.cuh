@@ -3316,7 +3316,7 @@ inline bool launchQ6FoldCl2(const Params& p, unsigned blocks) {
   at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   at[1].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at;
-  cfg.numAttrs = (trunkPdlMask(false, p.n) & (1 << 3)) ? 2 : 1;
+  cfg.numAttrs = ((trunkPdlMask(false, p.n) & (1 << 3)) && pdlNow()) ? 2 : 1;
   CK(cudaLaunchKernelEx(&cfg, k, p));
   return true;
 }
@@ -3378,7 +3378,7 @@ inline void mixedQueriesN(const Params& p, int sms) {
           at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
           at[1].val.programmaticStreamSerializationAllowed = 1;
           cfg.attrs = at;
-          cfg.numAttrs = (trunkPdlMask(E8, p.n) & (1 << 3)) ? 2 : 1;
+          cfg.numAttrs = ((trunkPdlMask(E8, p.n) & (1 << 3)) && pdlNow()) ? 2 : 1;
           CK(cudaLaunchKernelEx(&cfg, kCl2, p));
           return true;
         };

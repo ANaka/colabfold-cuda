@@ -718,6 +718,7 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
     w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
     w8.first = wpool<uint8_t>(e + (size_t)128 * CZ);
     CK(cudaMemsetAsync(w8.first + e, 0, (size_t)128 * CZ, STREAM));
+    packMark();
     if (k8q8) packGridBytesK<<<NQ, CZ, 0, STREAM>>>(km, w8.first, w8.second, NQ);
     else transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
     transW1e4K<<<(unsigned)((eb + 255) / 256), 256, 0, STREAM>>>(kb, w8.first + e, w8.second, eb);

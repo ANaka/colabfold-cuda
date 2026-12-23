@@ -56,6 +56,7 @@ inline const E4& weight(const std::string& key, const half* w, int in, int out) 
   if (it != c.end()) return it->second;
   E4 r; const float s = scaleOf(w, (size_t)in * out, r.inv);
   F8* o = poolAllocT<F8>((size_t)in * out);
+  packMark();
   f8aToF8TK<<<blocks((size_t)in * out), 256, 0, STREAM>>>(w, o, in, out, s);
   r.wt = o;
   return c[key] = r;
@@ -68,6 +69,7 @@ inline const E4& triTiles8(const std::string& key, const half* wt, int C) {
   const size_t n = (size_t)5 * C * C;
   E4 r; const float s = scaleOf(wt, n, r.inv);
   F8* o = poolAllocT<F8>(n);
+  packMark();
   f8aTriTilesK<<<blocks(n), 256, 0, STREAM>>>(wt, o, C, s);
   r.wt = o;
   return c[key] = r;

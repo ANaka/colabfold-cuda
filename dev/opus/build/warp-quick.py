@@ -656,6 +656,7 @@ UP_EXTRA = "upSwigluE8ZeroYPersistK"
 UP_SHIM = """
 cudaStream_t qbuild_stream() { return STREAM; }
 bool qbuild_pdl_on() { return pdlOn(); }
+bool qbuild_pdl_now() { return pdlNow(); }
 void qbuild_check(cudaError_t result) { CK(result); }
 void qbuild_map(CUtensorMap* m, const void* p, int r, int c, int br, int bc) {
   upsw90::makeMap2D128(m, p, r, c, br, bc);
@@ -697,11 +698,13 @@ def upsplit(files, cold, active):
 #include <utility>
 extern cudaStream_t qbuild_stream();
 extern bool qbuild_pdl_on();
+extern bool qbuild_pdl_now();
 extern void qbuild_check(cudaError_t);
 extern void qbuild_map(CUtensorMap*,const void*,int,int,int,int);
 #define CK(x) do { qbuild_check(x); } while(0)
 #define STREAM qbuild_stream()
 #define pdlOn qbuild_pdl_on
+#define pdlNow qbuild_pdl_now
 #define makeMap2D128 qbuild_map
 #define pdlLaunch qbuild_pdl_launch
 """
@@ -1821,6 +1824,7 @@ def zy16_host(s):
 extern cudaStream_t STREAM;
 [[noreturn]] void lfExit(int);
 bool pdlOn();
+bool pdlNow();
 bool hopperKernels();
 using half = __half;
 #define LF_FL90 1
@@ -2785,6 +2789,7 @@ extern std::vector<std::function<void()>> FORGET_HOOKS;
 [[noreturn]] void lfExit(int);
 template<class T> T* wpool(size_t);
 bool pdlOn();
+bool pdlNow();
 namespace tri90 {int smCount();}
 """
     )
@@ -3800,6 +3805,7 @@ def stage_dispatch(files, route):
 extern cudaStream_t STREAM;
 [[noreturn]] void lfExit(int);
 bool pdlOn();
+bool pdlNow();
 using half = __half;
 """
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")

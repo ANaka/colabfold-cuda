@@ -759,6 +759,7 @@ inline std::pair<uint8_t*, float> packGoE8(const half* wKm) {
   const float sw = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
   uint8_t* dst = nullptr;
   CK(cudaMalloc(&dst, 128 * 128));
+  packMark();
   packE8K<<<64, 256, 0, STREAM>>>(wKm, dst, sw, 128, 128, 128, 0, 128);
   return cache[wKm] = { dst, sw };
 }
@@ -3077,6 +3078,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         if (rnd) wRoundInPlaceK<<<(24 * 128 * 64 + 255) / 256, 256, 0, st>>>(d, (size_t)24 * 128 * 64, rnd);
       };
       if (cap == cudaStreamCaptureStatusNone) {
+        packMark();
         launchPack(STREAM);
       } else {
         if (!f16RingSide) CK(cudaStreamCreate(&f16RingSide));
@@ -3147,6 +3149,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       };
       m.s1 = scaleOf(k1, (size_t)n1 * C); m.s2 = scaleOf(k2, (size_t)C * tr90::I);
       CK(cudaMalloc(&m.w1, (size_t)n1 * C)); CK(cudaMalloc(&m.w2, (size_t)(NH / 2) * C * 128));
+      packMark();
       packE8K<<<(unsigned)(((size_t)n1 * C + 255) / 256), 256, 0, STREAM>>>(k1, m.w1, m.s1, n1, C, C, 0, C);
       // (goutTrans3K AB: row 64 b + 32 u + t <- W1 row u * I + 32 b + t, gate u = 0, up u = 1)
       CK(cudaMalloc(&m.w1p, (size_t)n1 * C));

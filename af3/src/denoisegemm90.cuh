@@ -2116,6 +2116,7 @@ inline const half* kMajorPerm32(const half* w, int K, int N, int rnd = 0) {   //
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
+  packMark();
   if (cap == cudaStreamCaptureStatusNone) kMajorPerm32K<<<blocksN, 256, 0, STREAM>>>(w, d, K, N, rnd);
   else {
     if (!side) CK(cudaStreamCreate(&side));
@@ -2275,7 +2276,7 @@ inline void pdlLaunchCl2D(K k, dim3 grid, dim3 cl, dim3 block, size_t smem, A&&.
   at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   at[1].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at;
-  cfg.numAttrs = pdlOn() ? 2 : 1;
+  cfg.numAttrs = pdlNow() ? 2 : 1;
   CK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
 }
 

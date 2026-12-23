@@ -205,6 +205,7 @@ inline Folded folded(const std::string& pre, int C, int I) {
   auto it = cache.find(pre);
   if (it != cache.end()) return it->second;
   Folded f{poolAllocT<__nv_bfloat16>((size_t)2 * I * C), poolAllocT<float>((size_t)2 * I), poolAllocT<float>((size_t)2 * I)};
+  packMark();
   foldK<<<(unsigned)((2 * I + 127) / 128), 128, 0, STREAM>>>(Wh(pre + ".transition1"), W(pre + ".inputLayerNormScale"),
                                                                W(pre + ".inputLayerNormOffset"), C, I, f.w, f.cs, f.bs);
   return cache[pre] = f;

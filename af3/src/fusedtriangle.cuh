@@ -270,6 +270,7 @@ inline const half* triInTiles(const half* Wp, const half* Wgate, const half* Wg,
   }
   half* out = chunks.back() + used; used += n;
   size_t n8 = (size_t)5 * C * C / 8;
+  packMark();
   tileTriIn3K<<<(unsigned)((n8 + 255) / 256), 256, 0, STREAM>>>(Wp, Wgate, Wg, C, NC, out);
   return tiles[{Wp, NC}] = out;
 }

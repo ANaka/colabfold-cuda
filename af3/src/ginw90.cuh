@@ -484,6 +484,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     CK(cudaMemsetAsync(pw.w8 + eQ, 0, (size_t)128 * C, STREAM));
     absMaxK<<<std::min<unsigned>(256u, (unsigned)((eQ + 255) / 256)), 256, 0, STREAM>>>(Wq, eQ, pw.mx);
     absMaxK<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, STREAM>>>(Wb, eB, pw.mx + 1);
+    packMark();
     packTransposeE4K<<<std::min<unsigned>(512u, (unsigned)((eQ + 255) / 256)), 256, 0, STREAM>>>(Wq, pw.w8, C, NQ, pw.mx, k8q8);
     packTransposeE4K<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, STREAM>>>(Wb, pw.w8 + eQ, C, heads, pw.mx + 1);
   }

@@ -963,6 +963,7 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     pw.WgSw = wpool<half>(wHalf);
     pw.WoutSw = wpool<uint8_t>(wHalf);
     pw.dInvScale = wpool<float>(1);
+    packMark();
     if (Cm == 64) packMsaWeightsK<64><<<1, 256, 0, STREAM>>>(Wv, Wg, Wout, gamma, pw.WvSw, pw.WgSw, pw.WoutSw, pw.dInvScale);
     else          packMsaWeightsK<128><<<1, 256, 0, STREAM>>>(Wv, Wg, Wout, gamma, pw.WvSw, pw.WgSw, pw.WoutSw, pw.dInvScale);
   }
@@ -1848,6 +1849,7 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
     pw.WvSw = wpool<half>(wHalf);
     pw.WgSw = wpool<half>(wHalf);
     pw.WoutSw = wpool<half>(wHalf);
+    packMark();
     if (Cm == 64) packMsaWeights16K<64><<<1, 256, 0, STREAM>>>(Wv, Wg, Wout, pw.WvSw, pw.WgSw, pw.WoutSw);
     else          packMsaWeights16K<128><<<1, 256, 0, STREAM>>>(Wv, Wg, Wout, pw.WvSw, pw.WgSw, pw.WoutSw);
   }

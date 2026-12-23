@@ -653,6 +653,7 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
     w8.first = poolAllocT<uint8_t>(e); w8.second = poolAllocT<unsigned>(16);
     CK(cudaMemsetAsync(w8.second, 0, 64, STREAM));
     absMaxK<<<256, 256, 0, STREAM>>>(wTiles, w8.second, e);
+    packMark();
     packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wTiles, w8.first, C, LY::NT, w8.second, direct);
   }
   Params p;

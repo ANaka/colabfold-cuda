@@ -54,6 +54,7 @@ inline const half* kMajor(const half* w, int K, int N, int rnd = 0) {   // (rnd:
   // on the fold's own stream, in order with whatever made w and whatever reads the copy - unless that stream is capturing a
   // graph (the copy must not be replayed with it): then on a nonblocking stream of its own, waited for
   const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
+  packMark();
   if (cap == cudaStreamCaptureStatusNone) kMajorK<<<blocksN, 256, 0, STREAM>>>(w, d, K, N, rnd);
   else {
     if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));

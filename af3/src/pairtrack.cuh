@@ -941,6 +941,7 @@ inline std::string operandWeight(const std::string& pre, int C, int side) {
   std::string key = pre + ".operand" + std::to_string(side) + "~";
   if (!WF.count(key) && !WH.count(key)) {
     float* d = dalloc((size_t)C * 2 * C);
+    packMark();
     operandWeightK<<<blocks((size_t)C * 2 * C), 256, 0, STREAM>>>(W(pre + ".projection"), W(pre + ".gate"), d, C, side);
     deviceWeight(key, d, (size_t)C * 2 * C);
   }
@@ -2581,6 +2582,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             const float mx = tri90::absMaxH(wo, e);
             w8.second = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
             w8.first = poolAllocT<uint8_t>(e);
+            packMark();
             glu90::packW2e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wo, w8.first, w8.second, Wd, C);
           }
           fp8GemmTN(C, (int)prs, Wd, 1.f / (gridOut8Sc * w8.second), w8.first, Wd, 0, g8, Wd, 0,

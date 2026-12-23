@@ -1369,6 +1369,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       auto rndW = [](uint32_t w) -> uint32_t {
         if constexpr (KVRND && !K8 && blk == 1) return w & 0xfff0fff0u;   // (claude #460: K4 truncation - drops four low fraction bits. Only a common K offset cancels in softmax; the error differs per key, even within a binade. Zero low bits cut MMA operand energy, no guard ALU)
         else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
+        else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<6>(w);
         else return w;
       };
       const bool qh = blk == 0 && p.qhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
@@ -1679,6 +1680,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         auto xformH = [&](uint32_t w) -> uint32_t {
           if constexpr (blk == 0) {
             if (qh) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(qhsH));
+            if constexpr (!K8 && KVRND) return kvRndConst<6>(w);
             return w;
           } else if constexpr (blk == 1) {
             if constexpr (!K8 && KVRND) return w & 0xfff0fff0u;
@@ -1958,6 +1960,7 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   half* d; CK(cudaMalloc(&d, (size_t)N * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
+  packMark();
   if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kshift, vshift, rnd);
   else {
     static LF_TLS cudaStream_t side = nullptr;

@@ -2355,9 +2355,25 @@ inline bool pdlOn() {
   static const bool on = ccOf() >= 90 && !(getenv("AF3_PDL") && !atoi(getenv("AF3_PDL")));
   return on;
 }
+// A kernel launched with the PDL attribute may start before the writes of the kernel in front of it are visible, also when that one
+// never triggers (its trigger is implicit at block exit), and the TMA-fed kernels request their weights before PDL_WAIT(). So a weight
+// packed just now on STREAM (a cache miss: once a process or a job) must not be read by an early start: every packer calls packMark(),
+// and the next PDL launch on the stream goes out the ordinary way. A launch being captured keeps its attribute: captured packs run on
+// a side stream that is waited for, and a graph starts after everything in front of it. (Gemini's audit; ChatGPT: the rule in the CUDA
+// guide, and the first guard of this kind, #545a1.) AF3_PACK_PDL=1: as before
+inline LF_TLS std::set<cudaStream_t> PACK_FRESH;      // (the streams a pack went out on: the single track switches STREAM)
+inline void packMark() { PACK_FRESH.insert(STREAM); }
+inline bool pdlNow() {
+  if (!pdlOn()) return false;
+  if (PACK_FRESH.empty() || !PACK_FRESH.erase(STREAM)) return true;
+  static const bool old = getenv("AF3_PACK_PDL") && atoi(getenv("AF3_PACK_PDL"));
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  return old || cap != cudaStreamCaptureStatusNone;
+}
 template <class... KA, class... A>
 inline void pdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
-  if (!pdlOn()) { k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...); return; }
+  if (!pdlNow()) { k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...); return; }
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = STREAM;
   cudaLaunchAttribute at[1];
@@ -2752,8 +2768,9 @@ __device__ __forceinline__ half wRoundH(half h, int rnd) {
 // level 2 in a 16-bit process
 // KVRND16 + PTRIM16 (claude / Fable #439B / ChatGPT, level 2, 16-bit pair stack only):
 // - KVRND16: compile-time 1-AND K4 truncation (& 0xfff0fff0u, drops 4 low fraction bits; shift 22 automatic at 1000..1408
-//   with haccPlan, shift 4 below; only a common K offset cancels in softmax) and packed RNE on f16x2 V (t=5) with ChatGPT's
-//   3-op pair-wide finite/NaN guard (|x| < 64512 = 0x7be0) at toutGin90K / goutgGin90K epilogues (Q identity).
+//   with haccPlan, shift 4 below; only a common K offset cancels in softmax) and guarded packed RNE on f16x2 V (t=5) and Q
+//   (t=6, four fraction bits, #739b) with ChatGPT's 3-op pair-wide finite/NaN guard (|x| < 64512 = 0x7be0) at toutGin90K /
+//   goutgGin90K epilogues.
 // - PTRIM16: guarded t=3 half-up on magnitude (4 kept bf16 fraction bits; keeps nonfinites nonfinite and preserves signed zero)
 //   on bf16 triangle-mult a/b planes at tin90K P16 and toutgTin90K16_3WG (#734b; LN_c absorbs the common gain).
 // - Both dispatched via template specializations (zero register/codegen overhead when off or below AF3_RND16_MIN, default 400).
@@ -3050,6 +3067,7 @@ inline void buildConcat(const std::string& key) {
       }
       off += p.width;
     }
+    packMark();
     concatIntoK<float><<<dim3((unsigned)((total + 31) / 32), (unsigned)((C + 31) / 32)), dim3(32, 8), 0, STREAM>>>(spec, d);
     for (size_t i = 0; i < parts.size(); ++i) {
       const auto& p = parts[i];
@@ -3073,6 +3091,7 @@ inline void buildConcat(const std::string& key) {
         fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); lfExit(1);
       }
       const float* wp = W(p.name);
+      packMark();
       if (p.transposed) transposeIntoK<<<blocks((size_t)C * p.width), 256, 0, STREAM>>>(wp, d + off, C, p.width, total);
       else CK(cudaMemcpy2DAsync(d + off, total * 4, wp, p.width * 4, p.width * 4, C, cudaMemcpyDeviceToDevice, STREAM));
       if (CONCAT.count(p.name)) {
@@ -3115,6 +3134,7 @@ inline half* buildConcatHalf(const std::string& key) {
       }
       off += p.width;
     }
+    packMark();
     if (!anyTr && !anyScale && parts.size() == 2 && total == 16 && spec.src[0] && !spec.src[1]) {
       concatPad16HK<<<blocks((size_t)C * 16), 256, 0, STREAM>>>(spec.src[0], d, C, spec.width[0]);
     } else if (!anyTr && !anyScale && allVec8) {
@@ -3147,6 +3167,7 @@ inline half* buildConcatHalf(const std::string& key) {
         fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); lfExit(1);
       }
       const half* wp = Wh(p.name);
+      packMark();
       if (p.transposed) transposeIntoHK<<<blocks((size_t)C * p.width), 256, 0, STREAM>>>(wp, d + off, C, p.width, total);
       else CK(cudaMemcpy2DAsync(d + off, total * 2, wp, p.width * 2, p.width * 2, C, cudaMemcpyDeviceToDevice, STREAM));
       if (CONCAT.count(p.name)) {
@@ -3217,6 +3238,7 @@ inline const half* segmentHalf(const std::string& k) {
     CK(devMalloc(&mirror, std::max<size_t>(total, 1) * 2));
     size_t* table = poolAllocT<size_t>(n * 3);
     if (n) CK(cudaMemcpyAsync(table, htab.data(), n * 3 * sizeof(size_t), cudaMemcpyHostToDevice, STREAM));
+    packMark();
     for (size_t first = 0; first < n; first += 65535) {
       unsigned count = (unsigned)std::min<size_t>(65535, n - first);
       convertTableK<<<dim3(8, count), 256, 0, STREAM>>>(s.device, (half*)mirror, table + first,
@@ -3274,6 +3296,7 @@ inline const __nv_bfloat16* Wbf(const std::string& k) {
   __nv_bfloat16* b = cap == cudaStreamCaptureStatusNone ? poolAllocT<__nv_bfloat16>(n) : dallocT<__nv_bfloat16>(n);
   if (cap == cudaStreamCaptureStatusNone) pooled.insert(b);
   size_t nbf = ((n & 3) == 0 && (((uintptr_t)f & 15) == 0) && (((uintptr_t)b & 7) == 0)) ? (n >> 2) : n;
+  packMark();
   toBf16WK<<<blocks(nbf), 256, 0, STREAM>>>(f, b, n);
   return cache[k] = b;
 }
@@ -3291,6 +3314,7 @@ inline const half* Wh(const std::string& k) {
   half* h = cap == cudaStreamCaptureStatusNone ? poolAllocT<half>(n) : dallocT<half>(n);
   if (cap == cudaStreamCaptureStatusNone) WH_POOL.insert(h);
   size_t nh = ((n & 3) == 0 && (((uintptr_t)f & 15) == 0) && (((uintptr_t)h & 7) == 0)) ? (n >> 2) : n;
+  packMark();
   toHalfK<<<blocks(nh), 256, 0, STREAM>>>(f, h, n);
   // a concatenation's f32 copy given back at the next phase boundary (buildConcat makes it again if
   // asked) - AF3's peak 7.06 -> 6.57 GB at 262 tokens. Queued, not freed here: a cudaFree drains the

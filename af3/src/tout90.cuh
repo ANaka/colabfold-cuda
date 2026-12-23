@@ -244,6 +244,7 @@ inline Folded foldLn(const half* w, const float* g, const float* b, const float*
   // (outside a capture on the fold's stream, else on a stream of its own, waited for: ptc::kMajor's rule)
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
+  packMark();
   if (cap == cudaStreamCaptureStatusNone) foldLnK<<<C, C, 0, STREAM>>>(w, g, b, bias0, t, bias, rnd);
   else {
     static LF_TLS cudaStream_t side = nullptr;
@@ -923,6 +924,7 @@ inline E8W e8Weight(const half* w) {
   if (!std::isfinite(mx)) return made[w] = E8W{};   // (a non-finite folded weight: this weight stays on the f16 path)
   const int e = mx > 0.f ? (int)std::floor(std::log2(448.f / mx)) : 0;
   CK(cudaMalloc(&buf, (size_t)C * C));
+  packMark();
   toutPackE8K<<<C, C, 0, STREAM>>>(w, buf, std::ldexp(1.f, e));
   return made[w] = E8W{ buf, std::ldexp(1.f, -e) };
 }
@@ -2023,6 +2025,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           if (qh)     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(qhH));
           if constexpr (KVRND && !K8 && blk == 1) return w & 0xfff0fff0u;
           else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
+          else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<6>(w);
           else return w;
         };
         const bool b32k = !K8 && (blk == 1 || blk == 2) && sB32 && !isEdge;
@@ -2773,6 +2776,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
       auto rndW = [](uint32_t w) -> uint32_t {
         if constexpr (KVRND && !K8 && blk == 1) return w & 0xfff0fff0u;   // (claude #460: K4 truncation - drops four low fraction bits. Only a common K offset cancels in softmax; the error differs per key, even within a binade. Zero low bits cut MMA operand energy, no guard ALU)
         else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
+        else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<6>(w);
         else return w;
       };
       const bool qh = blk == 0 && sQhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)

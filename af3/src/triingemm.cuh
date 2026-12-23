@@ -346,6 +346,7 @@ inline const half* triInGemmWeights(const std::string& pre, int C, bool direct =
   if (it != cache.end()) return it->second;
   size_t nel = (size_t)(C / 32 + (C + 127) / 128) * C * 128;
   half* w = poolAllocT<half>(nel);
+  packMark();
   triInGemmPackK<<<blocks(nel), 256, 0, STREAM>>>(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, w, direct);
   return cache[key] = w;
 }
