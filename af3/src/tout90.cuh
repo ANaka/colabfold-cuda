@@ -3191,6 +3191,7 @@ struct FuseTin8 {
   const half *Wp = nullptr, *Wgate = nullptr;
   uint8_t *a8 = nullptr, *b8 = nullptr;
   int L = 0, Lp = 0;
+  const uint8_t* win8 = nullptr;      // (tinE8Weight's, where toutgTin90K8H runs)
 };
 inline LF_TLS FuseTin8 FUSE_TIN8;
 
@@ -3230,6 +3231,29 @@ struct ParamsTT8 {
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles;
   float e8hg = 0.f, e8io = 0.f;
   float* scalePtr = nullptr;
+};
+
+// toutgTin90K8 with f16 sums, under --approx (touttin90h.cuh): three warpgroups, each with its own 16 KB of pair, 16 of product and 8 of planes
+#ifndef LF_TT8H
+#define LF_TT8H 1      // (build.sh af3 --define=LF_TT8H=0: f32 sums under --approx too)
+#endif
+struct LayTT8H {
+  static constexpr int R = 3, WG_SZ = 40960;
+  static constexpr int WO_O  = R * WG_SZ;        // e4m3, 16 KB
+  static constexpr int WG_O  = WO_O + 16384;     // 16 KB
+  static constexpr int WIN_O = WG_O + 16384;     // 64 KB
+  static constexpr int F_O   = WIN_O + 65536;    // the two bias vectors, f16
+  static constexpr int BAR_O = F_O + 1024;
+  static constexpr int SMEM  = BAR_O + (2 * R + 2) * 8 + 16;
+  static constexpr int NTHR  = R * 128;
+};
+static_assert(LayTT8H::SMEM <= 232448, "toutgTin90K8H shared memory");
+struct ParamsTT8H {
+  CUtensorMap mprod, mp, mwo, mwg, mwin, ma, mb;
+  const float *ob, *gb, *mask;
+  float* scalePtr;
+  int L, Lp, tilesRow, tiles;
+  float e8hg, e8io;
 };
 
 #if !defined(LF_TOUT90_TU)
@@ -3285,6 +3309,89 @@ inline Win8 packedWin8(const half* Wp, const half* Wgate) {
     CK(cudaStreamSynchronize(side));
   }
   return made[key] = Win8{ buf, reinterpret_cast<const float4*>(scalesF) };
+}
+// The incoming weight for touttin90h.cuh: packed4iFolded64<true>'s [512][128] f16 in e4m3 at scale 1, its K in packE8K's order. The kernel's
+// operand is z + 1/4 with z a normed row (mean 0, |z|^2 near 128), so a row's rounding errors d add z.d + sum(d) / 4, and the second
+// term is the same at every position. So from round-to-nearest each row steps to the neighbouring code that most lowers
+// (128 / 127) |d|^2 + (1/16 - 1/127) (sum d)^2, until none does. A warp a row. (opus-55-opt-h100's tinPackE8CompWK)
+// (an e4m3 value's index in increasing order, -126..126)
+__host__ __device__ __forceinline__ int tinE8Idx(__nv_fp8_e4m3 e) { const int c = (int)e.__x; return (c & 0x80) ? -(c & 0x7F) : (c & 0x7F); }
+__host__ __device__ __forceinline__ double tinE8Val(int i) {
+  const int m = i < 0 ? -i : i, ex = m >> 3, f = m & 7;
+  const double v = ex ? ldexp(1.0 + f * 0.125, ex - 7) : f * 0.001953125;
+  return i < 0 ? -v : v;
+}
+__host__ __device__ __forceinline__ uint8_t tinE8Code(int i) { return (uint8_t)(i < 0 ? (0x80 | -i) : i); }
+__global__ void __launch_bounds__(256) tinPackE8CompWK(const half* __restrict__ w, uint8_t* __restrict__ out) {
+  const int lane = threadIdx.x & 31, n = (int)(blockIdx.x * 8 + (threadIdx.x >> 5));
+  const double kD = 128.0 / 127.0, kS = 1.0 / 16 - 1.0 / 127;
+  int ti[4]; double wv[4], dl[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    wv[j] = __half2float(w[(size_t)n * 128 + lane + 32 * j]);
+    ti[j] = tinE8Idx(__nv_fp8_e4m3((float)wv[j])); dl[j] = tinE8Val(ti[j]) - wv[j];
+  }
+  double S = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    for (int l = 0; l < 32; ++l) S += __shfl_sync(0xffffffffu, dl[j], l);
+  for (int it = 0; it < 4 * 128; ++it) {
+    const int dir = S > 0 ? -1 : 1;
+    double best = 0; int bk = 1 << 30;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int t2 = ti[j] + dir;
+      if (t2 < -126 || t2 > 126) continue;
+      const double d2 = tinE8Val(t2) - wv[j];
+      const double dJ = kD * (d2 * d2 - dl[j] * dl[j]) + kS * ((S - dl[j] + d2) * (S - dl[j] + d2) - S * S);
+      if (dJ < best) { best = dJ; bk = lane + 32 * j; }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+      const double ob = __shfl_xor_sync(0xffffffffu, best, o); const int ok = __shfl_xor_sync(0xffffffffu, bk, o);
+      if (ob < best || (ob == best && ok < bk)) { best = ob; bk = ok; }
+    }
+    if (bk == (1 << 30)) break;
+    double nS = 0;
+    if ((bk & 31) == lane) {
+      const int j = bk >> 5;
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) if (jj == j) {
+        const int bt = ti[jj] + dir; const double d2 = tinE8Val(bt) - wv[jj];
+        nS = S + (d2 - dl[jj]); dl[jj] = d2; ti[jj] = bt;
+      }
+    }
+    S = __shfl_sync(0xffffffffu, nS, bk & 31);
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int k = lane + 32 * j, ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
+    const int v0 = __shfl_sync(0xffffffffu, ti[0], ch & 31), v1 = __shfl_sync(0xffffffffu, ti[1], ch & 31);
+    const int v2 = __shfl_sync(0xffffffffu, ti[2], ch & 31), v3 = __shfl_sync(0xffffffffu, ti[3], ch & 31);
+    const int t = (ch >> 5) == 0 ? v0 : (ch >> 5) == 1 ? v1 : (ch >> 5) == 2 ? v2 : v3;
+    out[(size_t)n * 128 + k] = tinE8Code(t);
+  }
+}
+inline const uint8_t* tinE8Weight(const half* w) {
+  static LF_TLS std::map<const half*, uint8_t*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
+  auto it = made.find(w);
+  if (it != made.end()) return it->second;
+  uint8_t* d = nullptr;
+  CK(keptMalloc(&d, (size_t)512 * C));
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap == cudaStreamCaptureStatusNone) {
+    tinPackE8CompWK<<<512 / 8, 256, 0, STREAM>>>(w, d);
+    pdlMarkPack();
+  } else {
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+    tinPackE8CompWK<<<512 / 8, 256, 0, side>>>(w, d);
+    CK(cudaStreamSynchronize(side));
+  }
+  return made[w] = d;
 }
 #endif
 
@@ -3859,6 +3966,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K8(const __grid_constant__ P
 }
 #else
 void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8 = false);
+void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t stream, bool usePdl);
 #endif
 
 #if !defined(LF_TOUT90_TU)
@@ -3906,7 +4014,7 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
       CK(cudaMemsetAsync(FUSE_TIN8.b8, 0, plane * C, STREAM));
     }
   }
-  const bool useEdge = (L % 64) >= 1 && (L % 64) <= 16;
+  const bool useEdge = !FUSE_TIN8.win8 && (L % 64) >= 1 && (L % 64) <= 16;   // (toutgTin90K8H has no edge kernel: the last column a whole tile)
   const Folded fo = foldLn(Wout, gc, bc, nullptr), fg = foldLn(Wg, gi, bi, nullptr);
   const Win8 w8 = packedWin8(FUSE_TIN8.Wp, FUSE_TIN8.Wgate);
   ParamsTT8 p{};
@@ -3968,10 +4076,22 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT8::R - 1) / LayTT8::R, sms);
 #if defined(LF_AF3_MAIN_TU)
+  const bool usePdl = ((trunkPdlMask() & 2) != 0) && pdlUse();
+  if (FUSE_TIN8.win8 && goE8 && !useEdge) {
+    ParamsTT8H h{};
+    h.mprod = p.mprod; h.mp = p.mp; h.mwo = p.mwo; h.mwg = p.mwg; h.ma = p.ma; h.mb = p.mb;
+    h.mwin = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.win8, { (uint64_t)C, 512, 1 }, { (uint64_t)C, (uint64_t)512 * C }, { 128, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    h.ob = p.ob; h.gb = p.gb; h.mask = p.mask; h.scalePtr = p.scalePtr;
+    h.L = L; h.Lp = Lp; h.tilesRow = p.bodyCols; h.tiles = p.tiles;
+    h.e8hg = p.e8hg * 32.f; h.e8io = p.e8io * 32.f;      // (the rows at scale 1 here, 32 there)
+    tu_launchToutTin8H(prodE8 ? 2 : p.scalePtr ? 1 : 0, h, sms, STREAM, usePdl);
+    FUSE_TIN8.done = true;
+    return true;
+  }
   if (prodE8 && !(goE8 && !useEdge)) {
     fprintf(stderr, "tout90::runGatedTin8: prodE8 armed without GO_E8/no-edge path\n"); lfExit(1);
   }
-  tu_launchToutTin8(useEdge, goE8, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse(), prodE8);
+  tu_launchToutTin8(useEdge, goE8, p, grid, STREAM, usePdl, prodE8);
 #else
   if (useEdge) {
     if (goE8) {

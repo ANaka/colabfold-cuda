@@ -2915,6 +2915,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         tout90::FUSE_TIN8 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
                               MASK_ALL_ONES ? nullptr : mask, Wh(inPre + ".projection"), Wh(inPre + ".gate"),
                               nullptr, nullptr, n, np8 };
+#if defined(LF_AF3_MAIN_TU)
+        static const bool f16Sums = LF_TT8H && haccAllowed();
+        if (f16Sums && n >= 384)
+          tout90::FUSE_TIN8.win8 = tout90::tinE8Weight(tin90::packed4iFolded64<true>(tout90::FUSE_TIN8.Wp, tout90::FUSE_TIN8.Wgate,
+                                                                                     tout90::FUSE_TIN8.g_in, tout90::FUSE_TIN8.b_in));
+#endif
       }
     }
   }

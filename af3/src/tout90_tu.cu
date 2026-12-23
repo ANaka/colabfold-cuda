@@ -62,6 +62,10 @@ TR90_DEVI void mma136e8(float (&d)[68], const uint32_t (&a)[4], uint32_t lo, uin
 #include "tout90.cuh"
 
 namespace tout90 {
+#include "touttin90h.cuh"
+}
+
+namespace tout90 {
 
 void tu_launchTout(int R, int NST, const Params& p, int sms, cudaStream_t stream) {
   if (R == 2 && NST == 2) {
@@ -223,6 +227,20 @@ void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned g
       lf_tu::launchPdl((toutgTin90K16<false, false>), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
     }
   }
+}
+
+void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t stream, bool usePdl) {
+  using LY = LayTT8H;
+  const dim3 grid((unsigned)std::min((p.tiles + LY::R - 1) / LY::R, sms));
+  auto run = [&](auto mode, const char* name) {
+    constexpr int PM = decltype(mode)::value;
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce(toutgTin90K8H<PM>, a, (size_t)LY::SMEM, name);
+    lf_tu::launchPdl(toutgTin90K8H<PM>, grid, dim3(LY::NTHR), (size_t)LY::SMEM, stream, usePdl, p);
+  };
+  if (prodMode == 2) run(std::integral_constant<int, 2>{}, "tout90::toutgTin90K8H<2>");
+  else if (prodMode == 1) run(std::integral_constant<int, 1>{}, "tout90::toutgTin90K8H<1>");
+  else run(std::integral_constant<int, 0>{}, "tout90::toutgTin90K8H<0>");
 }
 
 void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8) {
