@@ -4933,14 +4933,16 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     // The products of every level at once are rows x 221 KB - 8.2 / 24.7 / 57.7 GiB at 200 / 600 / 1,400 tokens and 200
     // levels. Where that does not fit they are made a few levels at a time instead (a window: preGFill) - a body of the
     // sampler's loop, or one step of a host-driven sampler - by the same GEMMs on the same rows, so the fold's bytes are
-    // the whole table's, in 0.17 / 0.49 / 1.15 GiB at four steps a body. The whole table stays the choice where it fits:
-    // its few wide GEMMs are ~2 ms a fold cheaper than the window's two hundred narrow ones (400-1,200 tokens, GH200).
-    // AF3_PRE_G_WIN=0: never a window; =n: a window of n levels (at least a body's) even where the table fits
-    static const int preGWinEnv = -1;
+    // the whole table's, in 0.17 / 0.49 / 1.15 GiB at four steps a body. The whole table stays the choice where an eighth
+    // of the card holds it (its few wide GEMMs cost less than the window's two hundred narrow ones); a larger one filled the card
+    // for that little (41 GB in use at 800 tokens on a 46 GB L40S - MAIZE; the byte count KITE's).
     const bool ltForm = preGLtOn && (Cc & 31) == 0 && (ldn & 15) == 0 && (ldr & 15) == 0;
-    const bool winForm = ltForm && Cc == Cs && preGWinEnv != 0;
-    const int winLevels = std::min(S, std::max({ 1, preGWinEnv, f.preWinWant }));
-    int win = winForm && preGWinEnv > 0 ? winLevels : 0;
+    const bool winForm = ltForm && Cc == Cs;
+    const int winLevels = std::min(S, std::max(1, f.preWinWant));
+#ifndef LF_PREG_CAP
+#define LF_PREG_CAP 8
+#endif
+    int win = winForm && winLevels < S && LF_PREG_CAP && bytes > cardBytes() / LF_PREG_CAP ? winLevels : 0;
     // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
     auto winBytes = [&](int w) { return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca) * 2 + rows * (size_t)Ca * 4; };
     bool take = false;
