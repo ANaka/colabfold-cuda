@@ -2986,11 +2986,128 @@ struct TransformerCache {
   bool oneBlock = false;               // ...or, at the card's limit, one block's biases, refreshed block by block
   std::vector<float*> pairLogits;      // [h][i][j] per block
   std::vector<half*> biasHalf;         // the same, f16, log2(e)-scaled, rows padded: the flash kernel's
-  int stride = 0;
+  std::vector<uint8_t*> bias8;         // (#790) 8-bit code-1 row-max-relative bias, 16B-interleaved for SW64 tok90
+  int stride = 0, stride8 = 0;
   std::string wNorm, wRaw;             // synthetic weight names
   float *bNorm, *bRaw;                 // the matching biases (zero where none)
 };
 inline LF_TLS TransformerCache TCACHE;
+
+struct Bias8Pack24 {
+  const half* in[24];
+  uint8_t* out[24];
+};
+__device__ __forceinline__ uint8_t encodeBiasCode1Byte(float a) {
+  if (!(a < 62.f)) return 0xFFu;
+  if (a < 0.0009765625f) return 0x00u;
+  const uint32_t b = __float_as_uint(a);
+  uint32_t r = (b + 0x3FFFFu + ((b >> 19) & 1u)) & ~0x7FFFFu;
+  if (r > 0x42780000u) r = 0x42780000u;
+  return (uint8_t)((r - 0x3A800000u) >> 19);
+}
+// (#790) One warp per [h, i] row, 4 warps/CTA, registers-only two-pass (single HBM read, coalesced 16B uint4 writes).
+// Covers stride8 <= 1536 (3 chunks of 16 elements per lane).
+__global__ void __launch_bounds__(128, 4)
+encodeBiasCode1K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf) {
+  const int b = (int)blockIdx.y;
+  const int row = (int)blockIdx.x * 4 + (int)(threadIdx.x >> 5);
+  if (row >= 16 * n) return;
+  const int lane = (int)(threadIdx.x & 31);
+  const half* src = bp.in[b] + (size_t)row * stride;
+  uint8_t* dst = bp.out[b] + (size_t)row * stride8;
+  uint4 lo[3], hi[3];
+  float mx = -INFINITY;
+  bool bad = false;
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int j0 = (k * 32 + lane) * 16;
+    if (j0 < stride8) {
+      lo[k] = (j0 + 8 <= stride) ? *reinterpret_cast<const uint4*>(src + j0) : make_uint4(0u, 0u, 0u, 0u);
+      hi[k] = (j0 + 16 <= stride) ? *reinterpret_cast<const uint4*>(src + j0 + 8) : make_uint4(0u, 0u, 0u, 0u);
+      const half* h0 = reinterpret_cast<const half*>(&lo[k]);
+      const half* h1 = reinterpret_cast<const half*>(&hi[k]);
+#pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        if (j0 + m < n) {
+          const float v = __half2float(h0[m]);
+          if (!(v <= 65504.f)) bad = true;
+          else if (v > mx) mx = v;
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        if (j0 + 8 + m < n) {
+          const float v = __half2float(h1[m]);
+          if (!(v <= 65504.f)) bad = true;
+          else if (v > mx) mx = v;
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float o = __shfl_xor_sync(0xFFFFFFFFu, mx, off);
+    if (o > mx) mx = o;
+  }
+  if (__any_sync(0xFFFFFFFFu, bad) || !(mx > -INFINITY)) {
+    if (ovf && lane == 0) atomicExch(ovf, 1u);
+  }
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int j0 = (k * 32 + lane) * 16;
+    if (j0 < stride8) {
+      const half* h0 = reinterpret_cast<const half*>(&lo[k]);
+      const half* h1 = reinterpret_cast<const half*>(&hi[k]);
+      uint8_t u[16];
+#pragma unroll
+      for (int m = 0; m < 8; ++m)
+        u[m] = (j0 + m < n) ? encodeBiasCode1Byte(mx - __half2float(h0[m])) : 0xFFu;
+#pragma unroll
+      for (int m = 0; m < 8; ++m)
+        u[8 + m] = (j0 + 8 + m < n) ? encodeBiasCode1Byte(mx - __half2float(h1[m])) : 0xFFu;
+      const uint32_t w0 = (uint32_t)u[0] | ((uint32_t)u[1] << 8) | ((uint32_t)u[8]  << 16) | ((uint32_t)u[9]  << 24);
+      const uint32_t w1 = (uint32_t)u[2] | ((uint32_t)u[3] << 8) | ((uint32_t)u[10] << 16) | ((uint32_t)u[11] << 24);
+      const uint32_t w2 = (uint32_t)u[4] | ((uint32_t)u[5] << 8) | ((uint32_t)u[12] << 16) | ((uint32_t)u[13] << 24);
+      const uint32_t w3 = (uint32_t)u[6] | ((uint32_t)u[7] << 8) | ((uint32_t)u[14] << 16) | ((uint32_t)u[15] << 24);
+      *reinterpret_cast<uint4*>(dst + j0) = make_uint4(w0, w1, w2, w3);
+    }
+  }
+}
+inline void encodeAllBias8(TransformerCache& tc, int n) {
+  tc.bias8.clear(); tc.stride8 = 0;
+  static const bool tokB8On = !(getenv("AF3_TOK_B8") && !atoi(getenv("AF3_TOK_B8")));
+  size_t held8 = 0;
+  for (auto& [k, v] : SCRATCH) if (!k.compare(0, 6, "dt.b8.")) held8 += v.second;
+  const bool eligible = tokB8On && DIFF_HALF && hopperKernels() && fp8TriHopper() && lfmath::allowApprox2()
+                        && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD
+                        && sh::DLO < 0 && tc.nblocks == 24 && tc.heads == 16 && !tc.oneBlock && tc.pn16 == nullptr
+                        && (int)tc.biasHalf.size() == 24 && tc.biasHalf[0] != nullptr
+                        && (tc.stride & 7) == 0 && tk90::tokB8Takes(n, tc.heads);
+  const int stride8 = (tc.stride + 63) & ~63;
+  if (!eligible || stride8 > 1536) {
+    if (held8 > 0) releaseScratch({ "dt.b8." });
+    return;
+  }
+  const size_t need8 = (size_t)24 * 16 * n * stride8;
+  const size_t delta8 = need8 > held8 ? need8 - held8 : 0;
+  // Reserve diffusionStep working headroom (~1.47 GB at 1,400) so the optional byte plane never triggers an OOM on tight cards.
+  const size_t stepHeadroom = (size_t)n * 1024u * 1024u;
+  if (!lever("diff.bias8", delta8 + stepHeadroom)) {
+    if (held8 > 0) releaseScratch({ "dt.b8." });
+    return;
+  }
+  tc.bias8.assign(24, nullptr);
+  Bias8Pack24 bp{};
+  for (int b = 0; b < 24; ++b) {
+    tc.bias8[b] = scratch<uint8_t>("dt.b8." + std::to_string(b), (size_t)16 * n * stride8);
+    bp.in[b] = tc.biasHalf[b];
+    bp.out[b] = tc.bias8[b];
+  }
+  tc.stride8 = stride8;
+  fl90::PV_HACC_USED = true;
+  const int rowsTotal = 16 * n;
+  encodeBiasCode1K<<<dim3((unsigned)((rowsTotal + 3) / 4), 24u), 128, 0, STREAM>>>(bp, n, tc.stride, stride8, fl90::pvOvfPtr());
+}
 
 inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr) {
   const std::string T = "diffusion.transformer";
@@ -3056,6 +3173,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
   const int dbAlign = (dbShort >= 16 && n <= 288 && (dbShort == 16 || dbShort == 32 || dbShort == 64)) ? dbShort : 8;
   tc.stride = (n + dbAlign - 1) / dbAlign * dbAlign;
   tc.pn16 = nullptr; tc.kept = 0; tc.oneBlock = false;      // (an earlier fold's, in a resident process)
+  tc.bias8.clear(); tc.stride8 = 0;
   // (recomputing costs a step time - 2.3 s of a 2096-token fold - so only where every block's biases would
   // not fit with room to spare)
   // a streamed preparation hands the LayerNorm'd pair in f16 (pairCond null): the biases are made from it,
@@ -3145,6 +3263,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
         if (streamAll && mg::WORLD == 1 && sh::DLO < 0) releaseScratchStream({ "dt.pn16" });
         else releaseScratch({ "dt.pn16" });
         tc.pn16 = nullptr;
+        if (rowsB == n && sh::DLO < 0) encodeAllBias8(tc, n);
       }  // every one kept: the f16 pair given back
       return;
     }
@@ -3187,7 +3306,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
       if (DIFF_EXTRA_BIAS) addExtraBiasK<<<blocks((size_t)heads * pairs), 256, 0, STREAM>>>(tc.pairLogits[b], DIFF_EXTRA_BIAS, pairs, heads);
     }
   }
+  tc.perSuper = perSuper; tc.heads = heads; tc.Cz = Cz;
   tc.n = n; tc.ready = true;
+  if (DIFF_HALF && sh::DLO < 0) encodeAllBias8(tc, n);
 }
 
 // q and k LayerNormed over each token's whole heads x dimension row, two-pass, scale and offset
@@ -4007,6 +4128,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // loses 4.5 pLDDT. AF3_OUT8=0 for the f16 projection)
       tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
       tk90::TOK90_QK8 = qkBlk; tk90::TOK90_QK8_RAN = false;
+      tk90::TOK90_BIAS8 = (!shardedQ && b < (int)tc.bias8.size()) ? tc.bias8[b] : nullptr;
+      tk90::TOK90_BIAS8_STRIDE = tk90::TOK90_BIAS8 ? tc.stride8 : 0;
       o8 = nullptr;
       if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
@@ -4034,6 +4157,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
       tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
       tk90::TOK90_QK8 = nullptr;
+      tk90::TOK90_BIAS8 = nullptr; tk90::TOK90_BIAS8_STRIDE = 0;
       if (qkMustRun && !tk90::TOK90_QK8_RAN) { fprintf(stderr, "diffusion: the token attention did not read the e4m3 Q / K it was given (AF3_QKVG8=6, AF3_QK8_EXPAND=0)\n"); lfExit(1); }
       if (vtMustRun && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: the token attention did not read the e4m3 V^T it was given (AF3_QKVG8=3)\n"); lfExit(1); }
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
@@ -4904,6 +5028,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
       f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
       ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
       f.dec = prepareDecoder(f.enc);
+      encodeAllBias8(TCACHE, n);
       return f;
     }
   }
