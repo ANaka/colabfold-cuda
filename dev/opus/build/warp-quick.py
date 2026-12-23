@@ -1952,7 +1952,10 @@ def zy16_expand(files, wide=False):
             h = block(s, prefix + name + "(", "\n}")
             require("inline " not in h[7:], "Multifunction region " + name)
             src += h
-            excise(h)
+            # These predicates also feed callers outside both ZeroY dispatchers.
+            # Emit their private copies, but require a fresh split if they change.
+            if name not in ("dgHaccEligible", "dgHaccOn", "dgHaccShortN96Eligible", "zy2N96On"):
+                excise(h)
     for k in kernels:
         if k + "(" not in s:
             continue
@@ -1964,7 +1967,9 @@ def zy16_expand(files, wide=False):
             continue
         h = launch(name)
         src += h
-        excise(h)
+        # Direct QKVG calls to these four launchers remain in the base object.
+        if name not in ("launchF16Tile192", "launchF16Tile256", "launchF16Tile192_3Wg", "launchF16Tile192x256_3Wg"):
+            excise(h)
     for k in ["runF16OutZy", "runF16DownZy"]:
         h = block(s, "inline void " + k + "(", "\n}")
         proto = h.split("{", 1)[0].strip()
