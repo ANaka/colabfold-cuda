@@ -128,6 +128,8 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | 19030211 | K (KangchengHou) | A100, cf-ef2 | The triangle output's LayerNorm statistics are read without shared-memory bank conflicts. Same bytes. ESMFold2's trunk -1.0% at 400 tokens, -0.9% at 1,000. `--define=LF_EF2_STATS8=0`. |
 | 99b467b1 | K (KangchengHou) | A100, cf-ef2 | The pair transition's widening runs as four warps of two row tiles and stores 16 bytes a lane. Same bytes. ESMFold2's trunk another -3.0% at 400 tokens, -3.1% at 1,000. `--define=LF_EF2_UP2=0`. |
 | 14c22121 | PLUMB | Blackwell, `--approx` | The grid attention of a 256- or 384-channel pair (Protenix-2, OpenDDE) takes 8-bit keys and values from 600 rows (OpenDDE's refiner has two rows a residue). B200, whole folds at 1,000 / 1,200 tokens: OpenDDE -5.9 / -7.1%, Protenix-2 -7.1 / -8.2%. FoldBench, seed 42: OpenDDE +0.72 points of acceptable interfaces, Protenix-2 +1.45. Mol-1 lost 0.0143 mean DockQ (p = 0.001) and keeps 16 bits. `--define=LF_WIDE_E8=0`. |
+| 05e5b284 | K (KangchengHou) | every card, cf-ef2 `--lm-dropout=0` | Without language-model dropout the language model's pair encoder reads the same input every pass, so it runs once a fold. Same bytes. A100, 21 passes, trunk at 400 / 1,000 tokens: ESMFold2 -6.2 / -6.2%, ESMFold2-Fast -13.7 / -13.6%. The released default keeps its dropout and is unchanged. |
+| 7519ed5b | K (KangchengHou) | A100, cf-ef2 | The triangle's output kernel exchanges its rows in registers and stores 16 bytes a lane. Same bytes in 16 folds. ESMFold2's trunk -6.7% at 150 tokens, -4.0% at 400, -3.9% at 1,000. `--define=LF_EF2_OUT32=0`. |
 
 Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
 
