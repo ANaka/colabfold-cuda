@@ -1937,6 +1937,7 @@ GW90_API void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, c
 void launchPackF16TU(const half* Wq, const half* Wb, half* w16, int C, int NQ, int heads, int secPad, size_t eQ, cudaStream_t stream);
 void launchPackE4TU(const half* Wq, const half* Wb, uint8_t* w8, unsigned* mx, int C, int NQ, int heads, int secPad, size_t eQ, size_t eQp, bool k8q8, cudaStream_t stream);
 void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream);
+void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);      // (ginw90pp.cuh)
 void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_t stream);
 void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream);
 void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream_t stream);
@@ -2003,6 +2004,14 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       p.tr = tr; p.swap = swap; p.vs = vs;
       const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
       static const bool hacc = haccAllowed();
+#if defined(LF_AF3_MAIN_TU)
+      if (!hacc) {      // 32-bit sums: the warpgroups take 128-column blocks in turns
+        p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
+                            {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+        launchF16TurnTU(C, grid, p, STREAM);
+        return true;
+      }
+#endif
       launchF16_256TU(C, grid, hacc, p, STREAM);
       return true;
     }
