@@ -10,6 +10,9 @@
 #include <thread>
 #include "../../cpp/featurise/standalone_api.h"
 #include "../../cpp/featurise/run_flags.h"
+#ifndef LF_EF2_STATS8
+#define LF_EF2_STATS8 1      // (fused256.cuh: the A100's 256-channel triangle output, its statistics read bank by bank)
+#endif
 #include "inference.cuh"
 #include "run_policy.h"
 #include "../../plm/export.cuh"

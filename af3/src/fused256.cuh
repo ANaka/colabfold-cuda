@@ -393,6 +393,51 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   int ra = warp * 16 + g, rb = ra + 8;
   float ma = 0.f, ia = 0.f, mb = 0.f, ib = 0.f;
   if constexpr (VEC) {
+#if defined(LF_EF2_STATS8) && LF_EF2_STATS8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    if constexpr (C == 256 && WARPS == 4 && NC == 16 && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
+      // Assign each group a different row pair. Reproduce the original 32-lane
+      // reduction tree: each lane owns the sums that used to meet at xor 16
+      // (and xor 8 for groups of eight), in the original order.
+      constexpr int W = 8, G = 32 / W;
+      auto reduce = [&](float (&s)[G]) {
+#pragma unroll
+        for (int d = G / 2; d; d >>= 1)
+#pragma unroll
+          for (int j = 0; j < d; ++j) s[j] += s[j + d];
+        float v = s[0];
+#pragma unroll
+        for (int d = W / 2; d; d >>= 1) v += __shfl_xor_sync(~0u, v, d, W);
+        return v;
+      };
+      for (int base = 0; base < R; base += 2 * WARPS * G) {
+        const int r = base + 2 * (warp * G + lane / W);
+        uint32_t words[G][C / 32];
+#pragma unroll
+        for (int j = 0; j < G; ++j)
+#pragma unroll
+          for (int k = 0; k < C / 32; ++k)
+            words[j][k] = *reinterpret_cast<const uint32_t*>(Ps + (lane % W + W * j + 32 * k) * LDP + r);
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float sum[G] = {}, sq[G] = {};
+#pragma unroll
+          for (int j = 0; j < G; ++j)
+#pragma unroll
+            for (int k = 0; k < C / 32; ++k) sum[j] += (float)reinterpret_cast<const TT*>(&words[j][k])[e];
+          const float mean = reduce(sum) / C;
+#pragma unroll
+          for (int j = 0; j < G; ++j)
+#pragma unroll
+            for (int k = 0; k < C / 32; ++k) {
+              float x = (float)reinterpret_cast<const TT*>(&words[j][k])[e] - mean;
+              sq[j] += x * x;
+            }
+          const float var = reduce(sq) / C;
+          if (lane % W == 0) { stat[r + e] = mean; stat[R + r + e] = rsqrtf(var + 1e-5f); }
+        }
+      }
+    } else
+#endif
     for (int r = 2 * warp; r < R; r += 2 * WARPS) {
       float va[C / 32], vb[C / 32];
 #pragma unroll
