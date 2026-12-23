@@ -80,8 +80,9 @@ for pdb_id in targets:
     for r in rows:
         name = r.get("file") or (f"{pdb_id}_seed{r['seed']}_sample{r['sample']}.cif" if several else f"{pdb_id}_sample{r['sample']}.cif")
         dst = os.path.join(post, f"{pdb_id}_seed{r['seed']}_sample{r['sample']}.cif")
-        if not os.path.exists(dst):
-            postprocess(os.path.join(d, name), dst)
+        src = os.path.join(d, name)
+        if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(src):     # (a target folded again since: its new structure)
+            postprocess(src, dst)
         refs.append({"pdb_id": pdb_id, "seed": r["seed"], "sample": r["sample"], "ranking_score": r["ranking_score"],
                      "prediction_path": dst})
 with open(os.path.join(ev, NAME, "prediction_reference.csv"), "w", newline="") as f:
