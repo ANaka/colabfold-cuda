@@ -2351,7 +2351,12 @@ def flash_expand(files, route):
     src += s[i:j].rstrip() + ";\n"
     normalized = s[:j] + s[z:]
     fun = block(s, "template <int LAST>\ninline void " + name + "(", "\n}")
-    src += flash_selector_decl(s, fun, route)
+    selector = flash_selector_decl(s, fun, route)
+    if route == "flash8" and "qPackedOn(" in selector:
+        marker = "inline bool qPackedOn(int n) {"
+        require(c.count(marker) == 1, "Unknown packed query policy")
+        src += block(c, marker, "\n}")
+    src += selector
     if "biasHintMode(" in fun:
         # Keep the dispatcher's exact bit selection and the base header's AF3_B_HINT default.
         helper = re.findall(r"(?m)^inline int biasHintMode\(\) *\{[^{}\n]*\}[ \t]*$", c)
