@@ -65,12 +65,20 @@ refs = []
 for pdb_id in targets:
     d = os.path.join(run, "pred", pdb_id)
     ranks = os.path.join(d, f"{pdb_id}_ranking_scores.csv")
-    if not os.path.exists(ranks):
+    top = os.path.join(d, f"{pdb_id}.cif")
+    if os.path.exists(ranks):
+        rows = list(csv.DictReader(open(ranks)))
+    elif os.path.exists(top):
+        # (one seed and one sample - Boltz-2's own default: cf-af3 writes the fold alone, with no ranking table)
+        seeds = json.load(open(os.path.join(run, "run.json")))["seeds"]
+        summ = os.path.join(d, f"{pdb_id}_summary_confidences.json")
+        score = json.load(open(summ)).get("ranking_score", 1.0) if os.path.exists(summ) else 1.0
+        rows = [{"seed": seeds if seeds.isdigit() else "0", "sample": "0", "ranking_score": score, "file": top}]
+    else:
         continue                                   # (not folded: counted as unscored)
-    rows = list(csv.DictReader(open(ranks)))
     several = len({r["seed"] for r in rows}) > 1
     for r in rows:
-        name = f"{pdb_id}_seed{r['seed']}_sample{r['sample']}.cif" if several else f"{pdb_id}_sample{r['sample']}.cif"
+        name = r.get("file") or (f"{pdb_id}_seed{r['seed']}_sample{r['sample']}.cif" if several else f"{pdb_id}_sample{r['sample']}.cif")
         dst = os.path.join(post, f"{pdb_id}_seed{r['seed']}_sample{r['sample']}.cif")
         if not os.path.exists(dst):
             postprocess(os.path.join(d, name), dst)
