@@ -489,17 +489,17 @@ inline void ensurePacked() {
     hooked = true;
   }
   if (!PW.W0_main) {
-    CK(cudaMalloc(&PW.W0_main, 4 * 128 * 32 * sizeof(float)));
-    CK(cudaMalloc(&PW.W_rel,   139 * 128 * sizeof(float)));
-    CK(cudaMalloc(&PW.V_scale, 128 * sizeof(float)));
-    CK(cudaMalloc(&PW.V_off,   128 * sizeof(float)));
+    CK(keptMalloc(&PW.W0_main, 4 * 128 * 32 * sizeof(float)));
+    CK(keptMalloc(&PW.W_rel,   139 * 128 * sizeof(float)));
+    CK(keptMalloc(&PW.V_scale, 128 * sizeof(float)));
+    CK(keptMalloc(&PW.V_off,   128 * sizeof(float)));
     for (int k = 0; k < 2; ++k) {
-      CK(cudaMalloc(&PW.W1[k], 4 * 4 * 128 * 32 * sizeof(float)));
-      CK(cudaMalloc(&PW.W2[k], 4 * 2 * 128 * 32 * sizeof(float)));
+      CK(keptMalloc(&PW.W1[k], 4 * 4 * 128 * 32 * sizeof(float)));
+      CK(keptMalloc(&PW.W2[k], 4 * 2 * 128 * 32 * sizeof(float)));
     }
-    CK(cudaMalloc(&PW.Wtp,   4 * 16 * 32 * sizeof(float)));
-    CK(cudaMalloc(&PW.Wbias, 3 * 2 * 128 * 64 * sizeof(half)));
-    CK(cudaMalloc(&PW.dBiasPtrs, 24 * sizeof(half*)));
+    CK(keptMalloc(&PW.Wtp,   4 * 16 * 32 * sizeof(float)));
+    CK(keptMalloc(&PW.Wbias, 3 * 2 * 128 * 64 * sizeof(half)));
+    CK(keptMalloc(&PW.dBiasPtrs, 24 * sizeof(half*)));
   }
   packW0K<<<(139 * 128 + 255) / 256, 256, 0, STREAM>>>(
     w0, W(P + ".pairCondInitialNormScale"), Wopt(P + ".pairCondInitialNormOffset"),

@@ -2198,7 +2198,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   unsigned* opmOvf = nullptr;
   if (opmP8) {
     static LF_TLS float* dAmax = nullptr;
-    if (!dAmax) { CK(cudaMalloc(&dAmax, sizeof(float))); CK(cudaMemset(dAmax, 0, sizeof(float))); }
+    if (!dAmax) { CK(keptMalloc(&dAmax, sizeof(float))); CK(cudaMemset(dAmax, 0, sizeof(float))); }
     opmAmaxD = dAmax;
     opmOvf = fl90::pvOvfDev();
     fl90::PV_HACC_USED = true;

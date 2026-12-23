@@ -510,6 +510,22 @@ template <class P> cudaError_t devMalloc(P** p, size_t bytes) {
   if (e == cudaErrorMemoryAllocation && (poolIdle() || pages::idle())) { cudaGetLastError(); trimPool(); pages::trim(); e = lfMalloc((void**)p, bytes); }
   return e;
 }
+// ...and for a small buffer kept for the process (a kernel's packed weights, a scale, a counter), first made wherever its kernel first
+// runs, which may be inside a graph capture: there nothing may wait for the device, so only what the pools can give back without one. From
+// the plain cudaMalloc 16 MB was refused with 11 GB idle in the pools: OpenDDE at 2,199 tokens on an L40S, "out of memory"
+template <class P> cudaError_t keptMalloc(P** p, size_t bytes) {
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  if (capturing == cudaStreamCaptureStatusNone) return devMalloc(p, bytes);
+  ++MEM_GEN;
+  cudaError_t e = lfMalloc((void**)p, bytes);
+  if (e == cudaErrorMemoryAllocation && (poolIdle() || pages::idle())) {
+    cudaGetLastError(); CK(cudaMemPoolTrimTo(scratchPool(), 0)); CK(cudaMemPoolTrimTo(heldPool(), 0));
+    for (auto h : pages::IDLE) pages::calls().release(h);
+    pages::IDLE.clear();
+    e = lfMalloc((void**)p, bytes);
+  }
+  return e;
+}
 
 // ---------------------------------------------------------------- the exported model
 struct Entry { char kind; size_t offset, length; double value; int seg; size_t devOffset = 0; int rec = -1; };
@@ -2453,7 +2469,7 @@ inline bool e8SatOn() { static const bool on = false; return on; }
 inline void e8Sat(const char* site, const void* p, size_t n, size_t plane = 0, size_t rowLen = 1, size_t liveRows = 0) {
   if (!e8SatOn() || !p || !n) return;
   unsigned long long*& d = e8SatSites()[site];
-  if (!d) { CK(cudaMalloc(&d, 16)); CK(cudaMemsetAsync(d, 0, 16, STREAM)); }
+  if (!d) { CK(keptMalloc(&d, 16)); CK(cudaMemsetAsync(d, 0, 16, STREAM)); }
   e8SatK<<<(unsigned)std::min<size_t>((n + 255) / 256, 4096), 256, 0, STREAM>>>(reinterpret_cast<const uint8_t*>(p), n, d, plane, rowLen, liveRows);
 }
 inline void e8SatReport() {
@@ -3022,7 +3038,7 @@ inline void scanZeroWeights(int seg) {
   }
   if (cand.empty()) return;
   int* dFlags = nullptr;
-  CK(cudaMalloc(&dFlags, cand.size() * sizeof(int)));
+  CK(keptMalloc(&dFlags, cand.size() * sizeof(int)));
   CK(cudaMemsetAsync(dFlags, 0, cand.size() * sizeof(int), STREAM));
   for (size_t idx = 0; idx < cand.size(); ++idx) {
     size_t n = M.at(cand[idx]).length;

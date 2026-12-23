@@ -1679,7 +1679,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       static LF_TLS uint32_t ctrIdx = 0;
       static LF_TLS bool hooked = false;
       if (!hooked) { FORGET_HOOKS.push_back([] { if (ctrRing) { CK(cudaFreeAsync(ctrRing, STREAM)); ctrRing = nullptr; } ctrIdx = 0; }); hooked = true; }
-      if (!ctrRing) { CK(cudaMalloc(&ctrRing, 64 * sizeof(uint32_t))); CK(cudaMemset(ctrRing, 0, 64 * sizeof(uint32_t))); }
+      if (!ctrRing) { CK(keptMalloc(&ctrRing, 64 * sizeof(uint32_t))); CK(cudaMemset(ctrRing, 0, 64 * sizeof(uint32_t))); }
       p.dynCtr = ctrRing + (ctrIdx++ & 63u);
     }
 #if defined(LF_AF3_MAIN_TU)

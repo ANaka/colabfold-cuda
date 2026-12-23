@@ -998,7 +998,7 @@ inline const half* packed(const half* Wp, const half* Wgate, const half* Wg) {
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
   auto it = made.find(Wp);
   if (it != made.end()) return it->second;
-  half* d; CK(cudaMalloc(&d, (size_t)640 * C * 2));
+  half* d; CK(keptMalloc(&d, (size_t)640 * C * 2));
   CK(cudaMemcpyAsync(d, ptc::kMajor(Wp, C, 2 * C), (size_t)256 * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   CK(cudaMemcpyAsync(d + (size_t)256 * C, ptc::kMajor(Wgate, C, 2 * C), (size_t)256 * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   CK(cudaMemcpyAsync(d + (size_t)512 * C, ptc::kMajor(Wg, C, C), (size_t)128 * C * 2, cudaMemcpyDeviceToDevice, STREAM));
@@ -1012,7 +1012,7 @@ inline const half* packed4(const half* Wp, const half* Wgate) {
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
   auto it = made.find(Wp);
   if (it != made.end()) return it->second;
-  half* d; CK(cudaMalloc(&d, (size_t)512 * C * 2));
+  half* d; CK(keptMalloc(&d, (size_t)512 * C * 2));
   const half* proj = ptc::kMajor(Wp, C, 2 * C);
   const half* gate = ptc::kMajor(Wgate, C, 2 * C);
   constexpr int rows = Interleaved ? 64 : 256;
@@ -1036,7 +1036,7 @@ inline const half* packedConcat(const half* wpg, const half* Wg) {
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
   auto it = made.find(wpg);
   if (it != made.end()) return it->second;
-  half* d; CK(cudaMalloc(&d, (size_t)640 * C * 2));
+  half* d; CK(keptMalloc(&d, (size_t)640 * C * 2));
   packConcatK<<<(640 * C + 255) / 256, 256, 0, STREAM>>>(wpg, Wg, d);
   pdlMarkPack();
   return made[wpg] = d;
@@ -1069,7 +1069,7 @@ inline const half* packed4iFolded(const half* Wp, const half* Wgate, const float
   const Key key{ Wp, Wgate, g, b };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
-  half* d; CK(cudaMalloc(&d, (size_t)512 * C * 2));
+  half* d; CK(keptMalloc(&d, (size_t)512 * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) { foldZeroSum4iK<<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d); pdlMarkPack(); }
@@ -1110,7 +1110,7 @@ inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const flo
   const Key key{ Wp, Wgate, g, b };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
-  half* d; CK(cudaMalloc(&d, (size_t)512 * C * 2));
+  half* d; CK(keptMalloc(&d, (size_t)512 * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) { foldZeroSum4i64K<HALF_G><<<512, C, 0, STREAM>>>(Wp, Wgate, g, b, d); pdlMarkPack(); }
@@ -1221,7 +1221,7 @@ inline const uint4* lnhPacked(const half* W, const float* g, const float* b) {
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap != cudaStreamCaptureStatusNone) return nullptr;
-  half* d; CK(cudaMalloc(&d, (size_t)16 * C * 2));
+  half* d; CK(keptMalloc(&d, (size_t)16 * C * 2));
   lnhFoldK<<<16, C, 0, STREAM>>>(W, g, b, d);
   pdlMarkPack();
   return reinterpret_cast<const uint4*>(made[key] = d);

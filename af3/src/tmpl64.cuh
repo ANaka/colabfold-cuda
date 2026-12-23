@@ -1497,7 +1497,7 @@ inline const half* cachedKMajor64(const half* src) {
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : m) CK(cudaFreeAsync(e.second, STREAM)); m.clear(); }); hooked = true; }
   auto it = m.find(src);
   if (it != m.end()) return it->second;
-  half* d = nullptr; CK(cudaMalloc(&d, 64 * 64 * 2));
+  half* d = nullptr; CK(keptMalloc(&d, 64 * 64 * 2));
   runPackSafe([&](cudaStream_t st) { packKMajor64K<<<16, 256, 0, st>>>(src, d); });
   return m[src] = d;
 }
@@ -1510,7 +1510,7 @@ inline const half* cachedTriPg64(const half* wp, const half* wg) {
   const Key key{ wp, wg };
   auto it = m.find(key);
   if (it != m.end()) return it->second;
-  half* d = nullptr; CK(cudaMalloc(&d, 256 * 64 * 2));
+  half* d = nullptr; CK(keptMalloc(&d, 256 * 64 * 2));
   runPackSafe([&](cudaStream_t st) { packTriPg64K<<<64, 256, 0, st>>>(wp, wg, d); });
   return m[key] = d;
 }
@@ -1523,7 +1523,7 @@ inline const half* cachedQkvg64(const half* wq, const half* wk, const half* wv, 
   const Key key{ wq, wk, wv, wg };
   auto it = m.find(key);
   if (it != m.end()) return it->second;
-  half* d = nullptr; CK(cudaMalloc(&d, 256 * 64 * 2));
+  half* d = nullptr; CK(keptMalloc(&d, 256 * 64 * 2));
   runPackSafe([&](cudaStream_t st) { packQkvg64K<<<64, 256, 0, st>>>(wq, wk, wv, wg, d); });
   return m[key] = d;
 }
@@ -1534,7 +1534,7 @@ inline const half* cachedBias64(const half* wb) {
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : m) CK(cudaFreeAsync(e.second, STREAM)); m.clear(); }); hooked = true; }
   auto it = m.find(wb);
   if (it != m.end()) return it->second;
-  half* d = nullptr; CK(cudaMalloc(&d, 8 * 64 * 2));
+  half* d = nullptr; CK(keptMalloc(&d, 8 * 64 * 2));
   runPackSafe([&](cudaStream_t st) { packBias64K<<<2, 256, 0, st>>>(wb, d); });
   return m[wb] = d;
 }
@@ -1545,7 +1545,7 @@ inline const half* cachedTransW1_64(const half* w1) {
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : m) CK(cudaFreeAsync(e.second, STREAM)); m.clear(); }); hooked = true; }
   auto it = m.find(w1);
   if (it != m.end()) return it->second;
-  half* d = nullptr; CK(cudaMalloc(&d, 256 * 64 * 2));
+  half* d = nullptr; CK(keptMalloc(&d, 256 * 64 * 2));
   runPackSafe([&](cudaStream_t st) { packTransW1_64K<<<64, 256, 0, st>>>(w1, d); });
   return m[w1] = d;
 }
@@ -1556,7 +1556,7 @@ inline const __nv_bfloat16* cachedTransW2_64(const half* w2) {
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : m) CK(cudaFreeAsync(e.second, STREAM)); m.clear(); }); hooked = true; }
   auto it = m.find(w2);
   if (it != m.end()) return it->second;
-  __nv_bfloat16* d = nullptr; CK(cudaMalloc(&d, 128 * 64 * 2));
+  __nv_bfloat16* d = nullptr; CK(keptMalloc(&d, 128 * 64 * 2));
   runPackSafe([&](cudaStream_t st) { packTransW2_64K<<<32, 256, 0, st>>>(w2, d); });
   return m[w2] = d;
 }

@@ -3580,17 +3580,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         auto& w8 = qkvAllW8[wPtr];
         if (!w8.w8) {
           w8.w8 = tri90_wpool8((size_t)NQ * C);
-          CK(cudaMalloc(&w8.sc, (size_t)NQ * sizeof(float)));
+          CK(keptMalloc(&w8.sc, (size_t)NQ * sizeof(float)));
           dgemm90::launchPackColW8(km, w8.w8, w8.sc, NQ, C);
         }
         if (useTokQk8) {
           const float qkScale = sqrtf(rsqrtf((float)D) * LOG2E);
           if (!w8.scVtQk8) {
-            CK(cudaMalloc(&w8.scVtQk8, (size_t)NQ * sizeof(float)));
+            CK(keptMalloc(&w8.scVtQk8, (size_t)NQ * sizeof(float)));
             scaleColScQkVtK<<<blocks(NQ), 256, 0, STREAM>>>(w8.sc, w8.scVtQk8, NQ, Wd, qkScale, exp2f((float)vt8K - 8.f));
           }
           if (!w8.qBiasSc && hasW(B + ".qBias")) {
-            CK(cudaMalloc(&w8.qBiasSc, (size_t)Wd * sizeof(float)));
+            CK(keptMalloc(&w8.qBiasSc, (size_t)Wd * sizeof(float)));
             scaleVecF32K<<<blocks(Wd), 256, 0, STREAM>>>(W(B + ".qBias"), w8.qBiasSc, Wd, qkScale);
           }
           const int nT64 = (n + 63) / 64;
@@ -3604,7 +3604,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           zeroOnce(qk8Buf, prows * 2048);
         } else if (useTokPv8t) {
           if (!w8.scVt) {
-            CK(cudaMalloc(&w8.scVt, (size_t)NQ * sizeof(float)));
+            CK(keptMalloc(&w8.scVt, (size_t)NQ * sizeof(float)));
             scaleColScRangeK<<<blocks(NQ), 256, 0, STREAM>>>(w8.sc, w8.scVt, NQ, 2 * Wd, 3 * Wd, exp2f((float)vt8K - 8.f));
           }
           const int nT64 = (n + 63) / 64;
@@ -3615,7 +3615,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const auto now = std::make_tuple(SCRATCH_RELEASES + 1, n, NS, heads);
           if (was != now) { CK(cudaMemsetAsync(vtBlk, 0, vtBytes, STREAM)); was = now; }
         } else if (useTokV512 && !w8.scV512) {
-          CK(cudaMalloc(&w8.scV512, (size_t)NQ * sizeof(float)));
+          CK(keptMalloc(&w8.scV512, (size_t)NQ * sizeof(float)));
           scaleColScRangeK<<<blocks(NQ), 256, 0, STREAM>>>(w8.sc, w8.scV512, NQ, 2 * Wd, 3 * Wd, 1.f / 512.f);
         }
         if (!dualDone) { fprintf(stderr, "diffusion: qkvAllE8 expected fused dual AdaLN\n"); lfExit(1); }
@@ -3647,12 +3647,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         auto& w8 = qkvHybW8[wPtr];
         if (!w8.w8) {
           w8.w8 = tri90_wpool8((size_t)NVG * C);
-          CK(cudaMalloc(&w8.sc, (size_t)NVG * sizeof(float)));
+          CK(keptMalloc(&w8.sc, (size_t)NVG * sizeof(float)));
           dgemm90::launchPackColW8(km + (size_t)(2 * Wd) * C, w8.w8, w8.sc, NVG, C);
         }
         if (useTokPv8t) {
           if (!w8.scVt) {
-            CK(cudaMalloc(&w8.scVt, (size_t)NVG * sizeof(float)));
+            CK(keptMalloc(&w8.scVt, (size_t)NVG * sizeof(float)));
             scaleColScMulK<<<blocks(NVG), 256, 0, STREAM>>>(w8.sc, w8.scVt, NVG, Wd, exp2f((float)vt8K - 8.f));
           }
           const int nT64 = (n + 63) / 64;
@@ -3663,7 +3663,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const auto now = std::make_tuple(SCRATCH_RELEASES + 1, n, NS, heads);
           if (was != now) { CK(cudaMemsetAsync(vtBlk, 0, vtBytes, STREAM)); was = now; }
         } else if (useTokV512 && !w8.scV512) {
-          CK(cudaMalloc(&w8.scV512, (size_t)NVG * sizeof(float)));
+          CK(keptMalloc(&w8.scV512, (size_t)NVG * sizeof(float)));
           scaleColScV512K<<<blocks(NVG), 256, 0, STREAM>>>(w8.sc, w8.scV512, NVG, Wd);
         }
         if (!dualDone)
@@ -5011,7 +5011,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             const float sc = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
             const float invSc = 1.f / sc;
             pw.w = tri90_wpool8(ne);
-            CK(cudaMalloc(&pw.dInvSc, sizeof(float)));
+            CK(keptMalloc(&pw.dInvSc, sizeof(float)));
             CK(cudaMemcpyAsync(pw.dInvSc, &invSc, sizeof(float), cudaMemcpyHostToDevice, STREAM));
             condW8TransK<<<blocks(ne), 256, 0, STREAM>>>(wr, pw.w, sc, Cc, ldr);
           }

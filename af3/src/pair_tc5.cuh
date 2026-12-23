@@ -86,7 +86,7 @@ inline const half* kMajor(const half* w, int K, int N) {
   const size_t need = ((size_t)K * N + 127) / 128 * 128;   // (256-byte steps: every copy 16-byte aligned for its tensor map)
   if (slabs.empty() || slabUsed + need > slabSize) {
     half* sl; slabSize = std::max(need, (size_t)1 << 20);
-    CK(cudaMalloc(&sl, slabSize * 2)); slabs.push_back(sl); slabUsed = 0;
+    CK(keptMalloc(&sl, slabSize * 2)); slabs.push_back(sl); slabUsed = 0;
   }
   half* d = slabs.back() + slabUsed; slabUsed += need;
   const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
@@ -632,7 +632,7 @@ inline const half* w1Chunks(const half* W1) {
   CK(cudaMemcpy(h.data(), W1, h.size() * 2, cudaMemcpyDeviceToHost));
   for (int p = 0; p < NCH; ++p) for (int r = 0; r < 128; ++r) for (int k = 0; k < C; ++k)
     t[((size_t)p * 128 + r) * C + k] = h[(size_t)k * 2 * I + (r < HC ? HC * p + r : I + HC * p + r - HC)];
-  half* d; CK(cudaMalloc(&d, t.size() * 2)); CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
+  half* d; CK(keptMalloc(&d, t.size() * 2)); CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
   return made[W1] = d;
 }
 inline const half* w2Chunks(const half* W2) {
@@ -644,7 +644,7 @@ inline const half* w2Chunks(const half* W2) {
   CK(cudaMemcpy(h.data(), W2, h.size() * 2, cudaMemcpyDeviceToHost));
   for (int p = 0; p < NCH; ++p) for (int o = 0; o < C; ++o) for (int k = 0; k < HC; ++k)
     t[((size_t)p * C + o) * HC + k] = h[(size_t)(HC * p + k) * C + o];
-  half* d; CK(cudaMalloc(&d, t.size() * 2)); CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
+  half* d; CK(keptMalloc(&d, t.size() * 2)); CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
   return made[W2] = d;
 }
 }  // namespace trs

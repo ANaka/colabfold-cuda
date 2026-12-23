@@ -685,7 +685,7 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   const Key key{ src, ldN, n0, N, g, b, ksKey, vsKey, drop };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
-  half* d; CK(cudaMalloc(&d, (size_t)N * C * 2));
+  half* d; CK(keptMalloc(&d, (size_t)N * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kShift, vShift, drop);
@@ -762,7 +762,7 @@ inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
   }
   auto it = cache.find(wKm);
   if (it != cache.end()) return it->second;
-  if (!dMx) CK(cudaMalloc(&dMx, sizeof(int)));
+  if (!dMx) CK(keptMalloc(&dMx, sizeof(int)));
   CK(cudaMemsetAsync(dMx, 0, sizeof(int), STREAM));
   absMaxBitsK<<<(unsigned)((128 * 128 + 255) / 256), 256, 0, STREAM>>>(wKm, 128 * 128, dMx);
   int bits = 0;
@@ -771,7 +771,7 @@ inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
   float v = 0.f; memcpy(&v, &bits, 4);
   const float sc = v > 0.f ? exp2f(floorf(log2f(448.f / v))) : 1.f;
   uint8_t* dst = nullptr;
-  CK(cudaMalloc(&dst, 128 * 128));
+  CK(keptMalloc(&dst, 128 * 128));
   packE8K<<<(unsigned)((128 * 128 + 255) / 256), 256, 0, STREAM>>>(wKm, dst, sc, 128, 128, 128, 0, 128);
   pdlMarkPack();
   cache[wKm] = { dst, sc };
@@ -831,9 +831,9 @@ inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const fl
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   uint8_t* dW = nullptr; float *dSc = nullptr, *dBi = nullptr;
-  CK(cudaMalloc(&dW, (size_t)N * 128u));
-  CK(cudaMalloc(&dSc, (size_t)N * sizeof(float)));
-  CK(cudaMalloc(&dBi, (size_t)N * sizeof(float)));
+  CK(keptMalloc(&dW, (size_t)N * 128u));
+  CK(keptMalloc(&dSc, (size_t)N * sizeof(float)));
+  CK(keptMalloc(&dBi, (size_t)N * sizeof(float)));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
@@ -3128,7 +3128,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     auto key = std::make_tuple(ft.W1, ft.W2, gtFold ? ft.gmT : nullptr, gtFold ? ft.btT : nullptr, drop);
     half*& d = f16RingMade[key];
     if (!d) {
-      CK(cudaMalloc(&d, (size_t)24 * 128 * 64 * sizeof(half)));
+      CK(keptMalloc(&d, (size_t)24 * 128 * 64 * sizeof(half)));
       cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
       CK(cudaStreamIsCapturing(STREAM, &cap));
       auto launchPack = [&](cudaStream_t st) {
@@ -3196,7 +3196,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       const int n1 = 2 * tr90::I, NH = tr90::I / tr90::BH;
       const half* k1 = ptc::kMajor(ft.W1, C, n1); const half* k2 = ptc::kMajor(ft.W2, tr90::I, C);
       auto scaleOf = [&](const half* w, size_t cnt) {
-        static LF_TLS int* mx = nullptr; if (!mx) CK(cudaMalloc(&mx, 4));
+        static LF_TLS int* mx = nullptr; if (!mx) CK(keptMalloc(&mx, 4));
         CK(cudaMemsetAsync(mx, 0, 4, STREAM));
         absMaxBitsK<<<(unsigned)((cnt + 255) / 256), 256, 0, STREAM>>>(w, cnt, mx);
         int bits = 0; CK(cudaMemcpyAsync(&bits, mx, 4, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
@@ -3204,10 +3204,10 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         return v > 0.f ? exp2f(floorf(log2f(448.f / v))) : 1.f;
       };
       m.s1 = scaleOf(k1, (size_t)n1 * C); m.s2 = scaleOf(k2, (size_t)C * tr90::I);
-      CK(cudaMalloc(&m.w1, (size_t)n1 * C)); CK(cudaMalloc(&m.w2, (size_t)(NH / 2) * C * 128));
+      CK(keptMalloc(&m.w1, (size_t)n1 * C)); CK(keptMalloc(&m.w2, (size_t)(NH / 2) * C * 128));
       packE8K<<<(unsigned)(((size_t)n1 * C + 255) / 256), 256, 0, STREAM>>>(k1, m.w1, m.s1, n1, C, C, 0, C);
       // (goutTrans3K AB: row 64 b + 32 u + t <- W1 row u * I + 32 b + t, gate u = 0, up u = 1)
-      CK(cudaMalloc(&m.w1p, (size_t)n1 * C));
+      CK(keptMalloc(&m.w1p, (size_t)n1 * C));
       for (int b = 0; b < tr90::I / 32; ++b)
         for (int u = 0; u < 2; ++u)
           packE8K<<<(unsigned)((32 * C + 255) / 256), 256, 0, STREAM>>>(k1 + ((size_t)u * tr90::I + 32 * b) * C, m.w1p + ((size_t)64 * b + 32 * u) * C, m.s1, 32, C, C, 0, C);

@@ -242,7 +242,7 @@ inline Folded foldLn(const half* w, const float* g, const float* b, const float*
   auto it = made.find(key);
   if (it != made.end()) return { it->second.first, it->second.second };
   half* t;
-  CK(cudaMalloc(&t, (size_t)C * C * 2 + (size_t)C * 4));
+  CK(keptMalloc(&t, (size_t)C * C * 2 + (size_t)C * 4));
   float* bias = reinterpret_cast<float*>(t + C * C);
   // (outside a capture on the fold's stream, else on a stream of its own, waited for: ptc::kMajor's rule)
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -3271,7 +3271,7 @@ inline Win8 packedWin8(const half* Wp, const half* Wgate) {
   auto it = made.find(key);
   if (it != made.end()) return it->second;
   uint8_t* buf = nullptr;
-  CK(cudaMalloc(&buf, (size_t)512 * C + (size_t)512 * sizeof(float)));
+  CK(keptMalloc(&buf, (size_t)512 * C + (size_t)512 * sizeof(float)));
   float* scalesF = reinterpret_cast<float*>(buf + (size_t)512 * C);
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));

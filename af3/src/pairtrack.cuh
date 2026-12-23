@@ -324,7 +324,7 @@ struct TriProdE8State {
     if (pass == 0) {
       siteMap.clear();
       if (!dScales) {
-        CK(cudaMalloc(&dScales, MAX_SITES * sizeof(float)));
+        CK(keptMalloc(&dScales, MAX_SITES * sizeof(float)));
         static LF_TLS bool hooked = false;
         if (!hooked) {
           FORGET_HOOKS.push_back([this] {
@@ -878,7 +878,7 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 template <class T> T* wpool(size_t n) {
   static LF_TLS char* chunk = nullptr; static LF_TLS size_t used = 0, have = 0;
   const size_t bytes = (n * sizeof(T) + 255) / 256 * 256;
-  if (used + bytes > have) { have = std::max<size_t>(bytes, (size_t)16 << 20); CK(cudaMalloc(&chunk, have)); used = 0; }
+  if (used + bytes > have) { have = std::max<size_t>(bytes, (size_t)16 << 20); CK(keptMalloc(&chunk, have)); used = 0; }
   T* p = (T*)(chunk + used); used += bytes; return p;
 }
 #endif

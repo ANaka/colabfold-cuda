@@ -121,7 +121,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     if (fp8Out) {
       const float* sPtr = dScalePtr ? dScalePtr : dScale1;
       if (!sPtr) {
-        CK(cudaMalloc(&dScale1, sizeof(float)));
+        CK(keptMalloc(&dScale1, sizeof(float)));
         float one = 1.f;
         CK(cudaMemcpy(dScale1, &one, sizeof(float), cudaMemcpyHostToDevice));
         sPtr = dScale1;
@@ -208,7 +208,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   if (fp8Out) {
     const float* sPtr = dScalePtr ? dScalePtr : dScale1;
     if (!sPtr) {
-      CK(cudaMalloc(&dScale1, sizeof(float)));
+      CK(keptMalloc(&dScale1, sizeof(float)));
       float one = 1.f;
       CK(cudaMemcpy(dScale1, &one, sizeof(float), cudaMemcpyHostToDevice));
       sPtr = dScale1;

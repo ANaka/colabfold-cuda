@@ -1244,7 +1244,7 @@ __global__ void absMaxHK(const half* __restrict__ w, size_t n, unsigned* __restr
 }
 inline float absMaxH(const half* w, size_t n) {
   static LF_TLS unsigned* d = nullptr;
-  if (!d) CK(cudaMalloc(&d, 4));
+  if (!d) CK(keptMalloc(&d, 4));
   CK(cudaMemsetAsync(d, 0, 4, STREAM));
   absMaxHK<<<(unsigned)std::min<size_t>((n + 255) / 256, 1024), 256, 0, STREAM>>>(w, n, d);
   unsigned bits = 0;
