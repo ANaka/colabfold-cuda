@@ -885,8 +885,8 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
         qkv, a.valid, a.nValid, ctx, C, std::min(halfWindow, (int)A1), 1.f / sqrtf(32.f), 0, A0);
   float* gate = scratch<float>("atom.gate", A * C);
   gemm(xm, F(B + "attnGate"), gate, A, C, C);
-  gateLiveK<float><<<blocks(acVec), 256, 0, STREAM>>>(ctx, gate, a.mask, ctx, A, C, 0, (size_t)A0);
-  gemm(ctx, F(B + "attnOut"), att, A, C, C);
+  gateLiveK<float><<<blocks(acVec), 256, 0, STREAM>>>(ctx, gate, a.mask, xm, A, C, 0, (size_t)A0);     // (xm: read for the last time just above)
+  gemm(xm, F(B + "attnOut"), att, A, C, C);
   rmsModulateK<float><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xm, (int)A, C, 3, 4, att, 2, nullptr, A0);
   float* h = scratch<float>("atom.h", A * 2 * a.hidden); float* g = scratch<float>("atom.g", A * a.hidden);
   gemm(xm, F(B + "ffnUp"), h, A, C, 2 * a.hidden);
