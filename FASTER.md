@@ -92,6 +92,7 @@ were surveyed for what else to take; what was taken is under "Branch survey 2" b
 | 7fb316fe | ours, found by FoldBench on an H100 | Hopper | A deep alignment of a long input ran an H100 out of memory: the alignment-attention kernels took all its rows at once (Boltz-2's 8oqr, 2,455 tokens x 16,350 rows: 62 GB). At most a fifth of the card now, in blocks of rows. 8oqr folds with Boltz-2, RoseTTAFold3 and Chai-1; atoms the same on four other deep targets |
 | fcb8de8a | KITE's finding | all | A server whose job's `.done` could not be renamed into place left its client waiting; it now ends and says why |
 | 10fd7254 | NEON X172 and X173 | Hopper | Load order, deferred waits and wider fused forms in the 4x4 attention, the token attention, the output writer and the conditioning; the attention launches ahead of the kernel before it only below 385 tokens, the 128-channel output writers to 512. Atoms the same in seven models. OpenBind-0 5-15 ms a fold faster at 600-800 tokens; no clear change elsewhere |
+| d539b027 | MAIZE's and AZML-NEON's measurements, WARP's guard | all | The diffusion's conditioning table is made a few steps at a time once it would take an eighth of the card: 17.8 -> 0.2-0.5 GB at 400 tokens, 35.6 -> 1 GB at 800. No cost measured on whole folds. A100 atoms the same; an H100's move, no further from `--f32` than before |
 
 Gates on the A100: af3 0 moved / 0 failed, ef2 ok, af2 ok.
 
