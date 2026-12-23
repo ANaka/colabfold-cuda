@@ -204,9 +204,12 @@ def samples_arm():
         rows = [[(l[12:26], [float(l[30 + 8 * i:38 + 8 * i]) for i in range(3)], float(l[60:66]))
                  for l in open(f) if l.startswith(("ATOM", "HETATM"))] for f in (a, b)]
         if not rows[0] or [x[0] for x in rows[0]] != [x[0] for x in rows[1]]: return False
+        if not all(os.path.exists(f) and os.path.getsize(f) for x in (a, b) for f in side(x)): return False
         n = len(rows[0])
         d2 = sum((p - q) ** 2 for x, y in zip(*rows) for p, q in zip(x[1], y[1])) / n
-        return d2 ** 0.5 <= rmsd and abs(sum(x[2] - y[2] for x, y in zip(*rows))) / n <= plddt
+        d, dp = d2 ** 0.5, sum(abs(x[2] - y[2]) for x, y in zip(*rows)) / n
+        if not (d <= rmsd and dp <= plddt): print(f"  {os.path.basename(a)} / {os.path.basename(b)}: {d:.3f} A, pLDDT {dp:.3f} an atom")
+        return d <= rmsd and dp <= plddt
     cases = [c for c in fold_cases() if c[0] in SAMPLES_CASES]
     cold3 = {}
     for name, inputs, _ in cases:
