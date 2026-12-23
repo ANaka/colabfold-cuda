@@ -1664,7 +1664,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       barWait(full + 1, 0);
       stCur = su(smem) + L::STAGE;
       loadAndQK(Scur, stCur, 1);
-      if (tid == 0) issueTileS(3, 0, true);  // #624: behind the QK wait
+      if (tid == 0) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); issueTileS(3, 0, true); }  // #624: behind the QK wait
       wgWait0();
 #pragma unroll 1
       for (int t = 1; t < 5; ++t) {
@@ -1690,6 +1690,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
         stCur = su(smem) + s * L::STAGE;
         loadAndQK(Scur, stCur, t + 1);
         if (t <= 3 && tid == 0) {  // #624: behind the QK wait
+          if (t < 3 || !QK8) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
           if (t < 3) {
             issueTileS(t + 3, sOld, true);
           } else {
@@ -2223,17 +2224,17 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
   doPV(S0, st0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{});
 
   barWait(full + 1, 0); loadAndQK(S1, st1, 1); wgWait1(); acc.fence(); syncAct();
-  if (tid == 0) issueFull(3, 0, true);
+  if (tid == 0) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); issueFull(3, 0, true); }
   wgWait0();
   doPV(S1, st1, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
 
   barWait(full + 2, 0); loadAndQK(S0, st2, 2); wgWait1(); acc.fence(); syncAct();
-  if (tid == 0) issueFull(4, 1, true);
+  if (tid == 0) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); issueFull(4, 1, true); }
   wgWait0();
   doPV(S0, st2, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
 
   barWait(full + 0, 1); loadAndQK(S1, st0, 3); wgWait1(); acc.fence(); syncAct();
-  if (tid == 0) issueFull(5, 2, true);
+  if (tid == 0) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); issueFull(5, 2, true); }
   wgWait0();
   doPV(S1, st0, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
 
@@ -9243,6 +9244,8 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
   constexpr bool B8 = (LAST_W >= 100);
   constexpr int LW = LAST_W % 100;
   constexpr int B_STR = B8 ? 4096 : BIAS_B;
+  uint64_t polB = 0;   // (#799: the bias boxes leave L2 first, so the fresh Q / K / V / gate lines stay; the 8-bit plane only)
+  if constexpr (B8) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polB));
   static_assert(LW == 16 || LW == 32 || LW == 48 || LW == 64, "tok90_6wg2q_pv8tK LAST_W");
   extern __shared__ uint8_t smem_raw_6wg2qv[];
   uint8_t* smem = smem_raw_6wg2qv + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw_6wg2qv) & 1023u)) & 1023u);
@@ -9290,7 +9293,7 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
   const bool bPre0 = p.biasPre && !isSpill;
   if (bPre0 && tid == 768) {
     barExpect(bFull + 0, B_STR);
-    tma3(su(smem) + 0u, &p.mb, bFull + 0, 0, qt0 * BQ, hReg);
+    tma3H(B8, polB, su(smem) + 0u, &p.mb, bFull + 0, 0, qt0 * BQ, hReg);
   }
   PDL_WAIT(); PDL_TRIGGER();
 
@@ -9309,7 +9312,7 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
             for (int j = 0; j < 4; ++j) {
               if (t > 0) barWait(bEmpty + j, prevPh);
               barExpect(bFull + j, B_STR);
-              tma3(su(smem) + (uint32_t)j * B_STR, &p.mb, bFull + j, t * BK, 18 * BQ, baseH + j);
+              tma3H(B8, polB, su(smem) + (uint32_t)j * B_STR, &p.mb, bFull + j, t * BK, 18 * BQ, baseH + j);
             }
           }
           const uint32_t ku = (uint32_t)tiles;
@@ -9361,14 +9364,14 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
             if (t >= 2) barWait(bEmpty + s0, bph ^ 1u);
             if (!(bPre0 && t == 0)) {
               barExpect(bFull + s0, B_STR);
-              tma3(su(smem) + (uint32_t)s0 * B_STR, &p.mb, bFull + s0, t * BK, qt0 * BQ, hReg);
+              tma3H(B8, polB, su(smem) + (uint32_t)s0 * B_STR, &p.mb, bFull + s0, t * BK, qt0 * BQ, hReg);
             }
             if (t >= 2) barWait(bEmpty + s1, bph ^ 1u);
             barExpect(bFull + s1, B_STR);
-            tma3(su(smem) + (uint32_t)s1 * B_STR, &p.mb, bFull + s1, t * BK, qt1 * BQ, hReg);
+            tma3H(B8, polB, su(smem) + (uint32_t)s1 * B_STR, &p.mb, bFull + s1, t * BK, qt1 * BQ, hReg);
             if (t >= 2) barWait(bEmpty + s2, bph ^ 1u);
             barExpect(bFull + s2, B_STR);
-            tma3(su(smem) + (uint32_t)s2 * B_STR, &p.mb, bFull + s2, t * BK, qt2 * BQ, hReg);
+            tma3H(B8, polB, su(smem) + (uint32_t)s2 * B_STR, &p.mb, bFull + s2, t * BK, qt2 * BQ, hReg);
           }
           uint32_t ku = (uint32_t)tiles;
           const int gs0 = (int)(ku % (uint32_t)NKV);

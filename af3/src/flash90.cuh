@@ -316,6 +316,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8, bool who
 // (ChatGPT 16:34: only where the 4x4 form runs - qt % 4 != 1; the 4x3 LAST48 bodies at qt 21 / 25 / 29 are grouped - and only in the
 // EF24 softmax the measurement ran: mode 3 with approximate exps)
 inline bool blk32kRhAuto(int n) {
+  if (fl4x3B32On(n)) return true;
   const int last = (n - 1) % BK + 1, qt1 = (n + BQ - 1) / BQ;
   if (last <= 32 || last > 48 || (qt1 % 4) == 1 || !lfmath::allowApprox2() || !approxExpAllowed()) return false;
   return pvHaccPlan(n, 4, 32, false, false).mode == 3;
@@ -342,6 +343,10 @@ inline bool biasT16Takes(int n, int heads) {
   }();
   if (!ok || !biasT16Env() || heads != 4) return false;
   if (short16To4x3(n)) return false;
+  if (fl4x3B32On(n)) {
+    const PvHaccPlan pl = pvHaccPlan(n, heads, 32, false, false);
+    return pl.mode == 3 && lfmath::allowApprox2() && approxExpAllowed();
+  }
   // (#789 / #792: ROW_HEADS LAST48 BT consumers exist for EF28 / P6 only; AF3_P6_16=0 keeps stock bias layout)
   if (blk32kRhAuto(n) && !p6_16On()) return false;
   const int qt1 = (n + BQ - 1) / BQ;
@@ -425,7 +430,7 @@ static_assert(sizeof(CUtensorMap) == 128 &&
 // the call has that value; any other call (the confidence head's last block, a switch turned by hand) runs the ordinary instance.
 // p.kv8p stays a run-time read in the 8-bit consumers: as a literal there ptxas serialises the products (17 -> 48 waits, 1,400
 // tokens +92 ms). AF3_FL_FZ: 1 the 16-bit kernels, 2 the 8-bit one, 3 both, 0 off.
-constexpr int flFz(int ef) { return (ef == 24 || ef == 26 || ef == 28 || ef == 30) ? ef + 100 : ef; }
+constexpr int flFz(int ef) { const int r = ef % 200; return (r == 24 || r == 26 || r == 28 || r == 30) ? ef + 100 : ef; }
 inline int flFzMode() { static const int v = getenv("AF3_FL_FZ") ? atoi(getenv("AF3_FL_FZ")) : 3; return v; }
 inline bool flFrozen16(const Params& p, bool stream) {   // (stream: 4x3 / 4x4, which also read kvf and bHint)
   return (flFzMode() & 1) && p.use195 && !p.use246 && p.qPre && (!stream || (p.kvf == 0 && p.bHint == 1));
@@ -4248,7 +4253,10 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
 // NST=3, QSLOTS=1, 223,296 B SMEM; decomposes qt1 = 3*nTrip + 2*nPair (zero dummy tiles, -20%..-30% KV passes across 600..1400).
 template <int LAST, bool ROW_HEADS, int EXPF = 16>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constant__ Params p) {
-  constexpr int EXP_FMA = EXPF % 100; constexpr bool FZ = EXPF >= 100;   // (#756: see flFrozen16 / flFrozen8)
+  constexpr bool QPK = (EXPF >= 400);
+  constexpr bool BT  = (((EXPF % 400) / 200) != 0);
+  constexpr int EF_RAW = EXPF % 200;
+  constexpr int EXP_FMA = EF_RAW % 100; constexpr bool FZ = EF_RAW >= 100;   // (#756: see flFrozen16 / flFrozen8)
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 1;
   constexpr bool P6 = (EXP_FMA == 28);
@@ -4262,6 +4270,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
   constexpr int O_BARS = O_Q + QSLOTS * Q_TRIPLE;  // 223232
   constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8; // 223296 <= 232448
   static_assert(TOTAL_B <= 232448, "streamRows16_4x3K smem");
+  const int KVF = (EF_RAW == 128 && LAST == 32) ? 1 : FZ ? 0 : (int)p.kvf;   // (#807, KITE / ANaka: 800 tokens: the next item's first stage before the wait for its query slot; EF_RAW covers both stock 128 and #802 328/528/728)
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full   = reinterpret_cast<uint64_t*>(smem + O_BARS);
   uint64_t* empty  = full + NST;
@@ -4330,10 +4339,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+        const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
         barExpect(qFull, isPair ? (uint32_t)(2 * Q_TILE) : (uint32_t)Q_TRIPLE);
-        tma3(qDst,          &p.mq8, qFull, h * D, q0,      row0);
-        tma3(qDst + Q_TILE, &p.mq8, qFull, h * D, q0 + BQ, row0);
-        if (!isPair) tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
+        tma3(qDst,          &p.mq8, qFull, qC0, q0,      qR0);
+        tma3(qDst + Q_TILE, &p.mq8, qFull, qC0, q0 + BQ, qR0);
+        if (!isPair) tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
         const uint32_t stgBytes = isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
 #pragma unroll 1
         for (int t = kvPre; t < tiles; ++t, ++u) {
@@ -4341,26 +4351,26 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
-          tma3B(st,          &p.mb, full + s, t * BK, q0,      h);
-          tma3B(st + BIAS_B, &p.mb, full + s, t * BK, q0 + BQ, h);
-          if (!isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
+          tma3B(st,          &p.mb, full + s, BT ? q0          : t * BK, BT ? t * BK : q0,          h);
+          tma3B(st + BIAS_B, &p.mb, full + s, BT ? (q0 + BQ)   : t * BK, BT ? t * BK : (q0 + BQ),   h);
+          if (!isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0 + 2 * BQ) : t * BK, BT ? t * BK : (q0 + 2 * BQ), h);
           loadKv4(st + 3 * BIAS_B, p, full + s, h, t, row0);
         }
         kvPre = 0;
         {   // KV-first: the next item's first stages, into their ordinary slots, before the wait for the query slot
           int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-          if ((FZ ? 0 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+          if (KVF > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
             const uint32_t stgBytesN = pairN ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
-            const int lim = (FZ ? 0 : p.kvf) < NST - 1 ? (FZ ? 0 : p.kvf) : NST - 1;
+            const int lim = KVF < NST - 1 ? KVF : NST - 1;
 #pragma unroll 1
             for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
               const int s = (int)(u % NST);
               if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
               const uint32_t st = su(smem) + (uint32_t)s * STG;
               barExpect(full + s, stgBytesN);
-              tma3B(st,          &p.mb, full + s, pre * BK, q0n,      hn);
-              tma3B(st + BIAS_B, &p.mb, full + s, pre * BK, q0n + BQ, hn);
-              if (!pairN) tma3B(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
+              tma3B(st,          &p.mb, full + s, BT ? q0n          : pre * BK, BT ? pre * BK : q0n,          hn);
+              tma3B(st + BIAS_B, &p.mb, full + s, BT ? (q0n + BQ)   : pre * BK, BT ? pre * BK : (q0n + BQ),   hn);
+              if (!pairN) tma3B(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0n + 2 * BQ) : pre * BK, BT ? pre * BK : (q0n + 2 * BQ), hn);
               loadKv4(st + 3 * BIAS_B, p, full + s, hn, pre, row0n);
             }
           }
@@ -4374,7 +4384,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 15), bkb = lane >> 4;
   const uint32_t smBase = su(smem);
-  const uint32_t bBase0 = smBase + ((uint32_t)brow * 128u + (((uint32_t)(0 + bkb) ^ ((uint32_t)brow & 7u)) << 4));
+  const uint32_t btRow = (uint32_t)(8 * (lane >> 4) + (lane & 7)), btCol = (uint32_t)(2 * warp + ((lane >> 3) & 1));
+  const uint32_t bBase0 = BT ? smBase + btRow * 128u + ((btCol ^ (uint32_t)(lane & 7)) << 4)
+                             : smBase + ((uint32_t)brow * 128u + (((uint32_t)(0 + bkb) ^ ((uint32_t)brow & 7u)) << 4));
   constexpr bool USE_BS16_4X3 = (
 #if !defined(AF3_BS16) || AF3_BS16
     true
@@ -4382,6 +4394,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     false
 #endif
     && EF == 24);
+  static_assert(!BT || USE_BS16_4X3, "4x3 BT requires bias-stationary (AF3_BS16)");
   const uint32_t q0Off = USE_BS16_4X3 ? 0u : (O_Q + (uint32_t)wg * 4096u);
   const uint32_t q0Addr = USE_BS16_4X3 ? 0u : __shfl_sync(~0u, smBase + q0Off, 0);
   const uint32_t q1Addr = USE_BS16_4X3 ? 0u : (q0Addr + Q_TILE), q2Addr = USE_BS16_4X3 ? 0u : (q0Addr + 2u * Q_TILE);
@@ -4474,14 +4487,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         constexpr bool IS_LAST = decltype(lastTag)::value;
         const uint32_t bStg = (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
         auto loadB = [&](int off, uint32_t addr) __attribute__((always_inline)) {
-          uint32_t r4[4]; ldsm4x(r4, addr);
+          uint32_t r4[4]; if constexpr (BT) ldsm4xT(r4, addr); else ldsm4x(r4, addr);
           S[off] = r4[0]; S[off + 1] = r4[1]; S[off + 2] = r4[2]; S[off + 3] = r4[3];
         };
         const uint32_t b0Addr = bBase0 + bStg;
         loadB(0, b0Addr);
-        if constexpr (N >= 32) { uint32_t a; asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0Addr)); loadB(4, a); }
-        if constexpr (N >= 48) { uint32_t a; asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
-        if constexpr (N >= 64) { uint32_t a; asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
+        if constexpr (N >= 32) { uint32_t a; if constexpr (BT) a = b0Addr + 2048u; else asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0Addr)); loadB(4, a); }
+        if constexpr (N >= 48) { uint32_t a; if constexpr (BT) a = b0Addr + 4096u; else asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
+        if constexpr (N >= 64) { uint32_t a; if constexpr (BT) a = b0Addr + 6144u; else asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
         if constexpr (IS_LAST) {
           const int baseJ = t * BK + 2 * tig;
 #pragma unroll
@@ -4934,9 +4947,19 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
       kernel = frozen;
     }
     trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+    if constexpr (((decltype(efTag)::value % 400) / 200) != 0) ++BIAST16_LAUNCHES;
   };
   static const bool p6Off = getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"));
   auto goEf = [&](auto rhTag) {
+#if !defined(AF3_BS16) || AF3_BS16
+    if constexpr (LAST == 32 && decltype(rhTag)::value) {
+      if (approxExpAllowed() && mode == 3 && lfmath::allowApprox2() && !p6Off && (ps.biasT || ps.qHp)) {
+        if (ps.biasT && ps.qHp) { go(rhTag, std::integral_constant<int, 628>{}); return; }
+        if (ps.qHp)             { go(rhTag, std::integral_constant<int, 428>{}); return; }
+        if (ps.biasT)           { go(rhTag, std::integral_constant<int, 228>{}); return; }
+      }
+    }
+#endif
     if (!approxExpAllowed())                                go(rhTag, std::integral_constant<int, 0>{});
     else if (mode == 3 && lfmath::allowApprox2() && !p6Off) go(rhTag, std::integral_constant<int, 28>{});
     else if (mode == 3 && lfmath::allowApprox())            go(rhTag, std::integral_constant<int, 24>{});
@@ -4970,7 +4993,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   //  two banks, tiles 2 / 3 one, each half with its own barriers: the next item's tiles 0 / 1 land while this item runs.
   //  The tail's triples (split16Item) read across the halves: all four warpgroups wait for both and release both, 16 arrivals a half
   //  either way - a quad's eight warps arrive with 2)
-  constexpr bool Q6 = SPLIT && EF == 24 && LAST == 48;
+  constexpr bool Q6 = SPLIT && EF == 24 && LAST == 48 && AF3_BS16;   // (Zhen Cao: only the bias-stationary body releases the three banks)
   // (#786: the next step's bias before a step's last softmax, as in the 8-bit kernel. ptxas serialises the LAST 64 and the query-major bodies
   //  with it, C7512; with Q6 the two spill 24 B and lose)
   constexpr bool EARLY_B = ROW_HEADS && LAST == 48 && !SPLIT;
@@ -5298,6 +5321,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     false
 #endif
     && EF == 24 && (LAST == 48 || LAST == 64 || (P8 && LAST == 32)));
+  static_assert(!Q6 || USE_BS16, "Q6 requires bias-stationary (AF3_BS16)");
   constexpr bool USE_BS16_3 = USE_BS16;
   const uint32_t q0Off = USE_BS16_3 ? 0u : (O_Q + (uint32_t)wg * 4096u);
   const uint32_t q0Addr = USE_BS16_3 ? 0u : __shfl_sync(~0u, smBase + q0Off, 0);
@@ -6110,7 +6134,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #pragma unroll
             for (int i = 0; i < 16; ++i) { if constexpr ((ROW_HEADS || P8) && LAST != 64) asm volatile("mov.b32 %0, %1;" : "=r"(carry[i]) : "r"(biasReg[i])); else carry[i] = biasReg[i]; }
             issueQK_BS(3, curS, carry);
-            if constexpr (EARLY_B && decltype(hasNext)::value) {   // (#786: the next step's bias before this step's last softmax, not after its P x V; biasReg is free from here)
+            if constexpr (EARLY_B && !decltype(firstTag)::value && decltype(hasNext)::value) {   // (not in the first step: it spills 12 B there, ANaka) (#786: the next step's bias before this step's last softmax, not after its P x V; biasReg is free from here)
               const int nS = (curS + 1 == NST) ? 0 : curS + 1;
               barWait(full + nS, curPh ^ (uint32_t)(nS == 0));
               wgWait0(); fenceR(carry);
@@ -6124,7 +6148,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             }
             softmaxPV_BS(3, curS, carry, a3, peaks3, thresh3, bFold3, ovfPack, firstTag, curW);
             if constexpr (decltype(hasNext)::value) {
-              if constexpr (EARLY_B) {
+              if constexpr (EARLY_B && !decltype(firstTag)::value) {
                 wgWait0(); fenceR(carry); a3.fence();
                 if (lane == 0) barArrive(empty + curS);
                 int cS = curS; asm volatile("" : "+r"(cS));
@@ -6238,7 +6262,11 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
   constexpr size_t SMEM = 198656 + 6 * 8;
   auto goSplit = [&](auto efTag, auto btTag, auto qpkTag) {
     constexpr bool BTV = decltype(btTag)::value, QPV = decltype(qpkTag)::value;
+#if !defined(AF3_BS16) || AF3_BS16
     constexpr size_t SMEM = decltype(efTag)::value == 0 ? 198656 + 6 * 8 : 231424 + 10 * 8;   // (#788: six query tiles in the bias-stationary body)
+#else
+    constexpr size_t SMEM = 198656 + 6 * 8;
+#endif
     ps.mProd = 1;
     auto kernel = streamRows16_4x4K<LAST, true, decltype(efTag)::value, true, BTV, false, QPV>;
     static LF_TLS bool ready = false;
@@ -9738,8 +9766,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             const bool short4x3 = fl4x3Env < 0 && fl4x4Env < 0 && use4x3_16 && heads == 4 && pvHaccMode16 == 3 && short16To4x3(n);   // (claude #718)
             const bool use4x4_16 = !short4x3 && (((fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && ((qt1 % 4) != 1 || avoid4x3L64))) &&
                                      fl4x3Env <= 0 && pvHaccMode16 >= 1 && n >= 961 && n <= flFastMax(false)) || useP8_600);
-            if (qPacked && (!use4x4_16 || !p.qHp)) {
-              fprintf(stderr, "flash90: 16b packed Q (AF3_Q16_PACKED) not taken at %d tokens (use4x4=%d qHp=%d)\n", n, (int)use4x4_16, p.qHp);
+            const bool use4x3_qpk = !use4x4_16 && use4x3_16 && !avoid4x3L64 && fl4x3B32On(n);
+            if (qPacked && ((!use4x4_16 && !use4x3_qpk) || !p.qHp)) {
+              fprintf(stderr, "flash90: 16b packed Q (AF3_Q16_PACKED) not taken at %d tokens (use4x4=%d use4x3=%d qHp=%d)\n", n, (int)use4x4_16, (int)use4x3_qpk, p.qHp);
               lfExit(1);
             }
             if (use4x4_16) {
@@ -9766,6 +9795,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
               const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
               p.items = qtp3 * rg4 * heads;
+              p.biasT = bt16G.armed;
               if (last <= 16) streamRows16_4x3<16>(p, sms, useRh, pvHaccMode16);
               else if (last <= 32) streamRows16_4x3<32>(p, sms, useRh, pvHaccMode16);
               else if (last <= 48) streamRows16_4x3<48>(p, sms, useRh, pvHaccMode16);

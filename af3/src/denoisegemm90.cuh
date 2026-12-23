@@ -32,6 +32,7 @@ struct F16N256P {
   int M, N, K, mTiles, liveM;
   int ld;                // (f16Tile192_3WgWsPersistK<.., LD = true>: the output's row stride, where it is wider than N)
   const void* warm;      // (#643: any byte of this kernel's weights, read once before the PDL wait to warm the constant bank; may be null)
+  int qLast;             // (#806, f16Tile256WsPersistK: 1 = the Q|K|V|gate projection's tiles in column order gate, V, K, Q)
 };
 
 struct ZeroYP {
@@ -1688,7 +1689,9 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
       int u = 0;
       for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
         // nt-outer: Wave 1 reads only ~6 weight columns shared 21-way across SMs (halves cold DRAM B reads vs mt-outer!).
-        const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
+        const bool rmo = p.N == 3072 && p.K == 768; int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;
+      if (p.qLast) { const int slot = tile / p.mTiles, ks = slot / (768 / BN); nt = (3 - ks) * (768 / BN) + (slot - ks * (768 / BN)); mt = tile - slot * p.mTiles; }   // (#806: gate, V, K, Q)
+         // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
         const int m0 = mt * BM, n0 = nt * BN;
         if (u == 0) {
           // PRE_W=1: preload 1 W stage before PDL_WAIT (4.1 vs 16.5 MiB burst)
@@ -1803,7 +1806,9 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
     const int nPairs = nch >> 1;
     for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
       const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
-      const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
+      const bool rmo = p.N == 3072 && p.K == 768; int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;
+      if (p.qLast) { const int slot = tile / p.mTiles, ks = slot / (768 / BN); nt = (3 - ks) * (768 / BN) + (slot - ks * (768 / BN)); mt = tile - slot * p.mTiles; }   // (#806: gate, V, K, Q)
+         // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
       const int m0 = mt * BM, n0 = nt * BN;
       if constexpr (HACC) {
         uint32_t acc[64];
@@ -1878,7 +1883,9 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
     // Specialized KFIX=768, ST=4 (12 chunks -> phase flips each tile): unroll 4 with wgmma_wait<2> keeping 2-3 groups in flight.
     int phase = 0;
     for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-      const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
+      const bool rmo = p.N == 3072 && p.K == 768; int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;
+      if (p.qLast) { const int slot = tile / p.mTiles, ks = slot / (768 / BN); nt = (3 - ks) * (768 / BN) + (slot - ks * (768 / BN)); mt = tile - slot * p.mTiles; }   // (#806: gate, V, K, Q)
+         // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
       const int m0 = mt * BM, n0 = nt * BN;
       float acc[128];
       mbar_wait(full + 0, phase);
@@ -1904,7 +1911,9 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
     static_assert(ST >= 3, "f16Tile256WsPersistK wgmma_wait<2> requires ST >= 3");
     int u = 0;
     for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-      const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
+      const bool rmo = p.N == 3072 && p.K == 768; int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;
+      if (p.qLast) { const int slot = tile / p.mTiles, ks = slot / (768 / BN); nt = (3 - ks) * (768 / BN) + (slot - ks * (768 / BN)); mt = tile - slot * p.mTiles; }   // (#806: gate, V, K, Q)
+         // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
       const int m0 = mt * BM, n0 = nt * BN;
       float acc[128];
       {
@@ -2177,6 +2186,14 @@ inline void launchF16Tile256Persist(const half* x, const half* wKMajor, half* ou
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BN);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
+  // (#806, fable; the question was ChatGPT's) The token attention asks for ALL of Q at launch and then reads K / V a key tile at
+  // a time. Row-major order (#475) leaves the last sample's rows of all four kinds as the newest lines in L2; with the tiles
+  // in column order gate, V, K, Q the last rounds write Q and K. At 1,400 tokens (five rounds on 132 SMs) the attention
+  // launch then reads 95.8 MB from DRAM, not 100.1 (natural-state ncu), and takes 88.5 us, not 90.0: 16a2 diffusion -8.7 / -9.4 /
+  // -7.3 ms (-0.6 %) in three GH200 screens; Q written in the middle rounds is +4..+6 ms. Level or worse at 600-1,200, where
+  // other forms run: those keep their order. Same tiles, same arithmetic, same bytes. AF3_QKVG16_QLAST=0: row-major as before.
+  static const bool qLastEnv = !(getenv("AF3_QKVG16_QLAST") && !atoi(getenv("AF3_QKVG16_QLAST")));
+  p.qLast = (qLastEnv && N == 3072 && K == 768 && M >= 5 * 1344 && M <= 5 * 1408) ? 1 : 0;
   const int total = p.mTiles * (N / BN);
   static const bool f16Pp = !(getenv("AF3_F16_PP") && !atoi(getenv("AF3_F16_PP")));
   static const bool p256Hacc = !(getenv("AF3_F16_P256_HACC") && !atoi(getenv("AF3_F16_P256_HACC")));

@@ -575,6 +575,30 @@ TR90_DEVI void mma64e8hz(uint32_t (&d)[16], const uint32_t (&a)[4], uint32_t lo,
       "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15])
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
 }
+template <int OFF>
+TR90_DEVI void mma128e8hz(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 0, 1, 1;\n}\n"
+    : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]),
+      "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15]),
+      "=r"(d[16]), "=r"(d[17]), "=r"(d[18]), "=r"(d[19]), "=r"(d[20]), "=r"(d[21]), "=r"(d[22]), "=r"(d[23]),
+      "=r"(d[24]), "=r"(d[25]), "=r"(d[26]), "=r"(d[27]), "=r"(d[28]), "=r"(d[29]), "=r"(d[30]), "=r"(d[31])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
+template <int OFF>
+TR90_DEVI void mma128e8h(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1;\n}\n"
+    : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+      "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]),
+      "+r"(d[16]), "+r"(d[17]), "+r"(d[18]), "+r"(d[19]), "+r"(d[20]), "+r"(d[21]), "+r"(d[22]), "+r"(d[23]),
+      "+r"(d[24]), "+r"(d[25]), "+r"(d[26]), "+r"(d[27]), "+r"(d[28]), "+r"(d[29]), "+r"(d[30]), "+r"(d[31])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
 template <int OFF, int SD = 1>
 TR90_DEVI void mma128e8(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
   if constexpr (SD == 0) {
@@ -1938,7 +1962,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
     }
     // ---- Phase 1a: LayerNorm 1 of the pair, the gate product
     barWait(pFull, it & 1);
-    constexpr bool KEEP_P8 = (GO_E8 && W1H && W2RES);
+    constexpr bool KEEP_P8 = false;
     uint32_t af[8][4];
     uint32_t go8[4][4] = {};
     uint32_t y0[KEEP_P8 ? 16 : 1], y1[KEEP_P8 ? 16 : 1];
@@ -2091,11 +2115,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
       wgFence();
       chainRS128e8(acc, go8, desc(su(sWout)));
-      wgCommit();
-      wgWait0();
-      fenceF(acc);
-#pragma unroll
-      for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
+      wgCommit();                                      // (waited for below: the pair is read again beside it)
     } else {
 #pragma unroll
       for (int e = 0; e < 8; ++e) fenceR4(af[e]);
@@ -2124,6 +2144,11 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (generic reads before the next tile's TMA overwrite)
         __syncwarp();
         if (ln == 0) barArrive(pEmpty);
+      }
+      if constexpr (GO_E8) {
+        wgWait0(); fenceF(acc);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
       }
       float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
       if (p.bfStats) {
@@ -2230,6 +2255,61 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
           hf8[2 * hh + 1] = e8x2h(pr[2 * c0 + 1]) | (e8x2h(pr[2 * c1 + 1]) << 16);
         }
       };
+      if constexpr (W2RES) {
+        // (BIO-RAT: W1 as two 128-wide products a step - a weight slot's two gate | up column pairs at once - instead of four 64-wide
+        //  ones; the W2 products of one half stay in flight while the next half's W1 is issued. Same operands, same order into acc.)
+        uint32_t wide[32], hfA[4] = {0u, 0u, 0u, 0u}, hfB[4] = {0u, 0u, 0u, 0u};
+        const uint32_t sW1 = su(smem + L::WR_O), sW2 = su(smem + L::W2_O);
+        auto act4 = [&](const uint32_t* ab, uint32_t (&out)[4]) __attribute__((always_inline)) {   // (pack each pair of results at once)
+#pragma unroll
+          for (int hh = 0; hh < 2; ++hh) {
+#pragma unroll
+            for (int side = 0; side < 2; ++side) {
+              uint32_t r = 0u;
+#pragma unroll
+              for (int c = 0; c < 2; ++c) {
+                const int e = 4 * hh + 2 * c + side;
+                uint32_t qv, uv, th, rv, pv;
+                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(qv) : "r"(ab[e]), "r"(hinv1U));
+                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(uv) : "r"(ab[8 + e]), "r"(inv14U));
+                asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(qv));
+                asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(rv) : "r"(qv), "r"(th));
+                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(pv) : "r"(rv), "r"(uv));
+                const __half2 av = __habs2(*reinterpret_cast<const __half2*>(&pv));
+                if (hh == 0) mxPv0 = __hmax2_nan(mxPv0, av); else mxPv1 = __hmax2_nan(mxPv1, av);
+                r |= e8x2h(pv) << (16 * c);
+              }
+              out[2 * hh + side] = r;
+            }
+          }
+        };
+#pragma unroll 1
+        for (int j = 0; j < NHW; ++j) {
+          const uint32_t ph = (uint32_t)(j & 1);
+          const uint64_t d3 = desc(sW2 + (uint32_t)j * 16384u);
+          const uint32_t lo3 = (uint32_t)d3, hi3 = (uint32_t)(d3 >> 32);
+#pragma unroll
+          for (int H = 0; H < 2; ++H) {
+            barWait(wFull + H, ph);
+            const uint64_t dw = desc(sW1 + (uint32_t)H * 16384u);
+            const uint32_t lo = (uint32_t)dw, hi = (uint32_t)(dw >> 32);
+            wgFence();
+            mma128e8hz<0>(wide, af8[0], lo, hi); mma128e8h<32>(wide, af8[1], lo, hi);
+            mma128e8h<64>(wide, af8[2], lo, hi); mma128e8h<96>(wide, af8[3], lo, hi);
+            wgCommit();
+            wgWait0(); fenceR32(wide); fenceR4(hfA); fenceR4(hfB);
+            __syncwarp(); if (lane == 0) barArrive(wEmpty + H);
+            act4(wide, hfA); act4(wide + 16, hfB);
+            fenceR4(hfA); fenceR4(hfB);
+            if (H == 0 && it == 0 && j == 0) barWait(readyW2, 0);
+            wgFence();
+            if (H == 0) { downFirstE8<0>(acc, hfA, lo3, hi3, j); mma128e8<32, 1>(acc, hfB, lo3, hi3); }
+            else        { mma128e8<64, 1>(acc, hfA, lo3, hi3);   mma128e8<96, 1>(acc, hfB, lo3, hi3); }
+            wgCommit();
+          }
+        }
+        wgWait0(); fenceR4(hfA); fenceR4(hfB);
+      } else {
       constexpr auto O0 = std::integral_constant<int, 0>{};
       constexpr auto O1 = std::integral_constant<int, 8192>{};
 #pragma unroll 1
@@ -2271,6 +2351,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         __syncwarp(); if (lane == 0) barArrive(wEmpty + s2);
         actPack(ab1); fenceR4(hf8);
         wgFence(); mma128e8<96, 1>(acc, hf8, lo3, hi3); wgCommit();
+      }
       }
       const __half2 finPv = __hmax2_nan(mxPv0, mxPv1);
       if (fl90::expCarry2(*reinterpret_cast<const uint32_t*>(&finPv)) & 0x80008000u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
