@@ -797,9 +797,14 @@ __global__ void scaleK(const uint32_t* __restrict__ mxAll, float* __restrict__ s
   __shared__ float cst[CH];
   const int c = threadIdx.x;
   // (a channel that is silent in the sampled rows of pass 1 takes the site's largest range of that plane: coarse codes if it
-  // wakes up in a later pass, never a product decoded as zero. ok is false only when a whole plane is zero - chatgpt's review)
+  // wakes up in a later pass, never a product decoded as zero - chatgpt's review)
   float mA = 0.f, mB = 0.f, mD = 0.f;
   for (int i = 0; i < CH; ++i) { mA = fmaxf(mA, e4m3mag(mx[i])); mB = fmaxf(mB, e4m3mag(mx[CH + i])); mD = fmaxf(mD, e4m3mag(mx[2 * CH + i])); }
+  // (#751, CZ's review: a plane with no live code at all in the sampled rows takes the full e4m3 range - coarse codes that cannot
+  //  clip - instead of scales of zero, which would decode the site's products as zero in every later pass)
+  if (mA == 0.f) mA = 448.f;
+  if (mB == 0.f) mB = 448.f;
+  if (mD == 0.f) mD = 448.f;
   float a0 = e4m3mag(mx[c]), b0 = e4m3mag(mx[CH + c]), d0 = e4m3mag(mx[2 * CH + c]);
   if (a0 == 0.f) a0 = mA;
   if (b0 == 0.f) b0 = mB;
@@ -840,6 +845,13 @@ __global__ void scaleK(const uint32_t* __restrict__ mxAll, float* __restrict__ s
     G = red[best];
   } else if (quant < 0.f) G = live ? cbrtf(gmin) * cbrtf(gmin) * cbrtf(gmax) : 3.0e38f;
   __syncthreads();     // (red is reused below)
+  // (#751, CZ's review: rd is multiplied with codes up to 128 in f16, so it is kept well below 511: rd = G / (127 sa sb) where the
+  //  product gives way, so G <= 500 x 127 x the smallest sa sb (500 before the scales are rounded). Reached only by a channel ~100 times quieter than the median one;
+  //  the operands of the others then carry the difference)
+  cst[c] = ok ? fminf(sa, 32768.f) * fminf(sb, 32768.f) : 3.0e38f;      // (with the caps they get below: chatgpt)
+  __syncthreads();
+  { float m = 3.0e38f; for (int i = 0; i < CH; ++i) m = fminf(m, cst[i]); G = fminf(G, fminf(500.f * 127.f * m, 3.0e38f)); }
+  __syncthreads();
   if (ok) {
     // (scales stay finite in f16 whatever the margin; rd from the two rounded scales, so scaleA x scaleB x rangeD is the same
     // number in every channel to rd's own rounding: = ad / 127 where the operands gave way, larger where the product does)
@@ -1015,6 +1027,8 @@ inline void measure(int np, size_t cs, int C, int n, const void* a8, const void*
       pa.push_back(mag(hm[i]) * ha[i]); pb.push_back(mag(hm[CH + i]) * hb[i]); pd.push_back(mag(hm[2 * CH + i]) / hd[i]);
     }
     auto q = [](std::vector<float>& v, double f) { if (v.empty()) return 0.f; std::sort(v.begin(), v.end()); return v[(size_t)(f * (v.size() - 1))]; };
+    { float rm = 0.f, zz = 0.f; for (int i = 0; i < CH; ++i) { rm = std::max(rm, hd[i]); zz += (hm[i] == 0) + (hm[CH + i] == 0) + (hm[2 * CH + i] == 0); }
+      fprintf(stderr, "tci8 site %3d: largest rd %.4g, silent channels of the three planes %.0f\n", slot, rm, zz); }
     fprintf(stderr, "tci8 site %3d: live %3zu | peak code A min %.1f q10 %.1f med %.1f | B min %.1f q10 %.1f med %.1f | D min %.1f q10 %.1f med %.1f\n",
             slot, pd.size(), q(pa, 0.), q(pa, .1), q(pa, .5), q(pb, 0.), q(pb, .1), q(pb, .5), q(pd, 0.), q(pd, .1), q(pd, .5));
   }

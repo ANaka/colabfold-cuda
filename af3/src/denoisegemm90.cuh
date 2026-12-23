@@ -5615,8 +5615,8 @@ inline void runFp8OutZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, i
     launchFp8ZeroY2WgN64<6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (M <= 1408) launchFp8ZeroY1Wg<6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (use522Ct(M)) launchFp8ZeroY2Wg<5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
-  else if (((M + 191) / 192) * 8 <= smCount()) launchFp8ZeroYTile<3, 96,  5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
-  else if (((M + 127) / 128) * 4 <= smCount()) launchFp8ZeroYTile<2, 192, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+  else if (((M + 191) / 192) * 8 <= smCount()) launchFp8ZeroYTile<3, 96,  6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+  else if (((M + 127) / 128) * 4 <= smCount()) launchFp8ZeroYTile<2, 192, 5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (((M + 127) / 128) * 3 <= smCount()) launchFp8ZeroYTile<2, 256, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (((M + 191) / 192) * 4 <= smCount()) launchFp8ZeroYTile<3, 192, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else                                         launchFp8ZeroYTile<3, 256, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
@@ -5632,8 +5632,8 @@ inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, 
   }
   else if (M <= 1408) launchFp8ZeroY1Wg<8, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (use522Ct(M)) launchFp8ZeroY2Wg<5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
-  else if (((M + 191) / 192) * 8 <= smCount()) launchFp8ZeroYTile<3, 96,  5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
-  else if (((M + 127) / 128) * 4 <= smCount()) launchFp8ZeroYTile<2, 192, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+  else if (((M + 191) / 192) * 8 <= smCount()) launchFp8ZeroYTile<3, 96,  6, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+  else if (((M + 127) / 128) * 4 <= smCount()) launchFp8ZeroYTile<2, 192, 5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 127) / 128) * 3 <= smCount()) launchFp8ZeroYTile<2, 256, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 191) / 192) * 4 <= smCount()) launchFp8ZeroYTile<3, 192, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else                                         launchFp8ZeroYTile<3, 256, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
@@ -5649,7 +5649,7 @@ inline void runF16OutZy(const half* x, const half* wPerm32, half* out, int M, in
     else                                                  launchF16ZeroY2Wg<5, 768>(x, wPerm32, out, M, 768, 768);
   }
   else if (useZy192(M))   launchF16ZeroY192x96<6, 768>(x, wPerm32, out, M, 768, 768, liveM);
-  else if (((M + 127) / 128) * 4 <= smCount()) launchF16Tile192<4, 768>(x, wPerm32, out, M, 768, 768, liveM);
+  else if (((M + 127) / 128) * 4 <= smCount()) launchF16Tile192<5, 768>(x, wPerm32, out, M, 768, 768, liveM);
   else if (((M + 127) / 128) * 3 <= smCount()) launchF16Tile256<4, 768>(x, wPerm32, out, M, 768, 768, true, liveM);
   else if (((M + 191) / 192) * 4 <= smCount()) launchF16Tile192_3Wg<4, 768>(x, wPerm32, out, M, 768, 768, liveM);
   else                                         launchF16Tile192x256_3Wg<4, 768>(x, wPerm32, out, M, 768, 768, liveM);
@@ -5665,7 +5665,7 @@ inline void runF16DownZy(const half* x, const half* wPerm32, half* out, int M, i
     else                                                  launchF16ZeroY2Wg<5, 1536>(x, wPerm32, out, M, 768, 1536);
   }
   else if (useZy192(M))   launchF16ZeroY192x96<6, 1536>(x, wPerm32, out, M, 768, 1536, liveM);
-  else if (((M + 127) / 128) * 4 <= smCount()) launchF16Tile192<4, 1536>(x, wPerm32, out, M, 768, 1536, liveM);
+  else if (((M + 127) / 128) * 4 <= smCount()) launchF16Tile192<5, 1536>(x, wPerm32, out, M, 768, 1536, liveM);
   else if (((M + 127) / 128) * 3 <= smCount()) launchF16Tile256<4, 1536>(x, wPerm32, out, M, 768, 1536, true, liveM);
   else if (((M + 191) / 192) * 4 <= smCount()) launchF16Tile192_3Wg<4, 1536>(x, wPerm32, out, M, 768, 1536, liveM);
   else                                         launchF16Tile192x256_3Wg<4, 1536>(x, wPerm32, out, M, 768, 1536, liveM);

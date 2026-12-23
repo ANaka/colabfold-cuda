@@ -447,7 +447,13 @@ inline bool canRun(bool pair16, int n, int S, int cm, int oCh, int cCh) {
   //  384 -7.15/-6.60 (6/6 TRK), q733t natural chains -.0000 +- .0000, 0 redos. Explicit AF3_OPM16_FUSED_MINN overrides)
   static const char* minNEnv = getenv("AF3_OPM16_FUSED_MINN");
   const int minN = minNEnv ? atoi(minNEnv) : (canRun3Wg() ? 200 : 385);
-  return on && hopper && pair16 && n >= minN && S >= 256 && cm == 64 && oCh == O && cCh == C;
+  // (fable #748, rows: 256 dates from the unfused cuBLAS forms. Under level 2 the 3-warpgroup form runs from 33 rows: it beats
+  //  the shallow form (trunk.cuh OPM_SHALLOW, K = O x S cuBLAS contraction, ~0.2 ms a row a trunk at 400 tokens) from ~20-32 rows
+  //  and the unfused deep form at 129..255. GH200 R10 trunk at 400 tokens: 8a2 65 / 97 / 128 rows -3.0 / -4.6 / -6.4%, 16a2
+  //  65 / 97 / 129 / 193 rows -2.0 / -3.3 / -1.2 / -1.5%. Plain and --approx=1 keep 256. AF3_OPM16_FUSED_MINS=256: as before)
+  static const int minSEnv = getenv("AF3_OPM16_FUSED_MINS") ? atoi(getenv("AF3_OPM16_FUSED_MINS")) : 0;
+  const int minS = minSEnv > 0 ? minSEnv : ((lfmath::allowApprox2() && canRun3Wg()) ? 33 : 256);
+  return on && hopper && pair16 && n >= minN && S >= minS && cm == 64 && oCh == O && cCh == C;
 }
 
 inline void run(const half* Lcg, const half* Rt, const half* Wout, const float* bias, const float* norm,

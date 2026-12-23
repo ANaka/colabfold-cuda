@@ -2488,7 +2488,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // first, then one contraction with K = O x S - af2's outerProductMean has the measurement (whole AF2
   // fold at 500 residues 18% faster on one row, the forms crossing between 128 and 256 rows)
   if constexpr (std::is_same_v<T, half>) {
-    if (S <= OPM_SHALLOW) {
+    // (fable #748: !opm16Fused - the fused 16-bit form may now take 33..128 rows at level 2, and it wrote L / R transposed and
+    //  padded; this branch reads the plain [S][n][O] layout. One predicate for the producer above and this reader)
+    if (S <= OPM_SHALLOW && !opm16Fused) {
       const half* Wo = Wh(pre + ".outputW");            // [O*O][C]: a c's rows contiguous
       half* Tc = scratch<half>("opm.T", (size_t)O * rows * C);
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, C, (int)rows, O, &one, Wo, CUDA_R_16F, C, (long long)O * C,

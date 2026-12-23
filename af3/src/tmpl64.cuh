@@ -699,9 +699,11 @@ __global__ void __launch_bounds__(R * 128, 1) tin64K(const __grid_constant__ Tin
     barWait(full + s, (uint32_t)((k / NST) & 1));
 
     if (row >= p.n) {
-      if (issuer && k + NST < nIter) issueP(k + NST);
       if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       barSync(1 + wg);
+      // (#757, CZ's review: only once all four warps are past barWait. A padded row's slot is refilled by an arrival alone, so the
+      //  barrier could run a full phase ahead of a late warp, whose parity test then waits forever)
+      if (issuer && k + NST < nIter) issueP(k + NST);
       // Zero 8 KiB in sA and store to both ma and mb
       uint4* zA = reinterpret_cast<uint4*>(smem + L::AB_O + (wg * 2) * L::AB_STG);
       for (int i = (tid & 127); i < 512; i += 128) zA[i] = make_uint4(0u, 0u, 0u, 0u);
@@ -865,9 +867,11 @@ __global__ void __launch_bounds__(R * 128, 1) toutgTin64K(const __grid_constant_
     barWait(full + s, (uint32_t)((k / NST) & 1));
 
     if (col >= p.n) {
-      if (issuer && k + NST < nIter) issueTile(k + NST);
       if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       barSync(1 + wg);
+      // (#757, CZ's review: only once all four warps are past barWait. A padded row's slot is refilled by an arrival alone, so the
+      //  barrier could run a full phase ahead of a late warp, whose parity test then waits forever)
+      if (issuer && k + NST < nIter) issueTile(k + NST);
       uint4* zA = reinterpret_cast<uint4*>(smem + L::AB_O + (wg * 2) * L::AB_STG);
       for (int i = (tid & 127); i < 512; i += 128) zA[i] = make_uint4(0u, 0u, 0u, 0u);
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");

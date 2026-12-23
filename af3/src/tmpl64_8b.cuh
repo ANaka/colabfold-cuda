@@ -608,9 +608,11 @@ tin64K8(const __grid_constant__ Tin64_8Params p) {
     barWait(full + s, (uint32_t)((k / NST) & 1));
 
     if (row >= p.n) {
-      if (issuer && k + NST < nIter) issueP(k + NST);
       if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       barSync(1 + wg);
+      // (#757, CZ's review: only once all four warps are past barWait. A padded row's slot is refilled by an arrival alone, so the
+      //  barrier could run a full phase ahead of a late warp, whose parity test then waits forever)
+      if (issuer && k + NST < nIter) issueP(k + NST);
       uint4* zA = reinterpret_cast<uint4*>(sA);
       for (int i = (tid & 127); i < 256; i += 128) zA[i] = make_uint4(0u, 0u, 0u, 0u);
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -763,9 +765,11 @@ toutgTin64K8(const __grid_constant__ ToutgTin64_8Params p) {
     barWait(full + s, (uint32_t)((k / NST) & 1));
 
     if (j >= p.n) {
-      if (issuer && k + NST < nIter) issueTile(k + NST);
       if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       barSync(1 + wg);
+      // (#757, CZ's review: only once all four warps are past barWait. A padded row's slot is refilled by an arrival alone, so the
+      //  barrier could run a full phase ahead of a late warp, whose parity test then waits forever)
+      if (issuer && k + NST < nIter) issueTile(k + NST);
       uint4* zA = reinterpret_cast<uint4*>(sA);
       for (int idx = (tid & 127); idx < 256; idx += 128) zA[idx] = make_uint4(0u, 0u, 0u, 0u);
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");

@@ -1183,10 +1183,41 @@ static int foldMain(int argc, char** argv) {
       }
     }
     };
+    // (fable #750) BATCHES OF FIVE in the 8-bit level-2 mode: the Hopper denoiser's fast forms are built for exactly five
+    // samples (one warp a sample in the gated add, five consumer groups in the token attention, the bf16 activation
+    // plane, the atom S5 forms); any other count falls back to the general kernels and breaks the launch chain 48
+    // times a step, so that four samples cost 16-24% MORE than five and ten 2.1-3.0x five (200 ... 1,400 tokens).
+    // Samples are independent rows, each with its own seed (sampleSeed), so the batch size is free: where the runs
+    // make whole fives they go through the denoiser five at a time, a last batch of four as five with its last row
+    // once more (the same seed - the same walk, bit for bit), the copy dropped before anything reads it. So 4, 9, 10,
+    // 14, 15, ... samples; every other count runs as before: a remainder batch of 1-3 pays a whole launch chain of its
+    // own (6 = 5 + 1 costs 30% more at 200 tokens and 1% more at 641, though 7% less at 800). Where: only at lengths
+    // whose token attention HAS a five-sample form (the kernels' own predicates: 193-208, 385-400 and 577-1,408
+    // tokens). Not in the 16-bit mode, where five samples lead four by 1-6% on the benchmark lengths but LOSE off them
+    // (640 / 641 tokens: +2 / +5%; 300: +8%). Not on several GPUs, a sharded pair, structural tokens, chai's sampler,
+    // --frames or --motif. AF3_DIFF_FIVES=0: batches as before; =2: also prints how far the dropped copy was from its
+    // original; =3: without the release before a later batch; =4: in the 16-bit mode too (for measurements).
+    static const int fivesEnv = getenv("AF3_DIFF_FIVES") ? atoi(getenv("AF3_DIFF_FIVES")) : 1;
+    bool fives = false;
+#ifndef LF_EF2_BUILD
+    // (the parent guard is the 8-bit denoiser's own - fp8TriHopper, 114 SMs, the half-accumulator forms not switched off by
+    // an overflow redo or held - so that no other card, build or retry precision is sent down the path measured here)
+    if (fivesEnv > 0 && lfmath::allowApprox2() && (fp8TriHopper() || (fivesEnv == 4 && hopperKernels())) &&
+        tri90::smCount() >= 114 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && mg::WORLD == 1 &&
+        !sharded(t) && keptLo < 0 && !structural && framesDir.empty() && diffusion.motifFile.empty() &&
+        !M.flag("trunk.dialect.chaiSampler") && M.has("diffusion.transformer.heads")) {
+      const int heads5 = (int)M.meta("diffusion.transformer.heads"), sms5 = tk90::tokDeviceSms();
+      const bool has5 = (tk90::tokUse2x2(nD, heads5, 5, sms5) && nD <= 1408) || tk90::tokUseR3_400(nD, heads5, 5, sms5) ||
+                        tk90::tokUseR4_200(nD, heads5, 5, sms5);
+      const size_t all = seedGroups[gi].size() * (size_t)samples;
+      fives = has5 && (all % 5 == 0 || all % 5 == 4);
+    }
+#endif
     {   // (fable #712: the first batch's random frames, drawn on a worker while the preparation is launched)
       std::vector<uint64_t> first;
-      const size_t most = std::max<size_t>(samples, 10);
+      const size_t most = fives ? 5 : std::max<size_t>(samples, 10);
       for (uint64_t s : seedGroups[gi]) for (int k = 0; k < samples && first.size() < most; ++k) first.push_back(sampleSeed(s, k));
+      if (fives && first.size() == 4) first.push_back(first.back());   // (#750: the run loop's first batch, its copy included)
       if (!M.flag("trunk.dialect.chaiSampler")) sampleFramesAhead(steps, first);
     }
     prepare();
@@ -1219,7 +1250,8 @@ static int foldMain(int argc, char** argv) {
     std::vector<std::pair<uint64_t, int>> runs;
     for (uint64_t s : seedGroups[gi]) for (int k = 0; k < samples; ++k) runs.push_back({ s, k });
     size_t perBatch = std::max<size_t>(samples, 10);
-    if (runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
+    if (fives) perBatch = 5;                   // (#750)
+    else if (runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
         lever("diff.batchAll", (runs.size() - perBatch) * (size_t)8192 * nD * dense))
       perBatch = runs.size();
     if (sharded(t) && runs.size() > 10) { fprintf(stderr, "a sharded pair: ten seed x sample runs at most yet\n"); return 1; }
@@ -1233,6 +1265,10 @@ static int foldMain(int argc, char** argv) {
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
       }
+      // (#750: the heads' scratch of the batch before goes first. It stood beside this batch's preparation and steps
+      // until the release before this batch's own heads - 3.8 GB at 1,400 tokens, which put ten samples as two fives
+      // above the old batch of ten)
+      if (fives && fivesEnv != 3) releaseScratch();
       prepare();
     }
     auto s0 = clock();
@@ -1249,6 +1285,9 @@ static int foldMain(int argc, char** argv) {
     const bool dealt = (keptLo >= 0 || repl) && mg::WORLD > 1 && cn > 1;
     std::vector<uint64_t> mySeeds;
     for (size_t k = 0; k < cn; ++k) if (!dealt || (int)(k % mg::WORLD) == mg::RANK) mySeeds.push_back(seeds[k]);
+    // (#750: four as five where the fifth row has room - the lever's per-run estimate, as diff.batchAll's)
+    const bool pad5 = fives && !dealt && cn == 4 && lever("diff.fives", (size_t)8192 * nD * dense);
+    if (pad5) mySeeds.push_back(mySeeds.back());
     NS = (int)mySeeds.size();
     // --motif=<file>: "<token> <atom> <x> <y> <z>" lines, each named atom of that token found among its dense slots
     DiffusionOptions dopt = diffusion;
@@ -1285,6 +1324,17 @@ static int foldMain(int argc, char** argv) {
     std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
       return (const float*)denoiseStep(df, noisy, tHat, dLevel);
     }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt, &df) : std::vector<float>();
+    if (pad5) {                                // (#750: the copy goes; nothing below sees a fifth sample)
+      const size_t per = mask.size() * 3;
+      if (xs.size() != 5 * per) { fprintf(stderr, "#750: the sampler returned %zu values for five samples of %zu\n", xs.size(), per); return 1; }
+      if (fivesEnv == 2) {
+        float worst = 0;
+        for (size_t i = 0; i < per; ++i) worst = std::max(worst, std::fabs(xs[3 * per + i] - xs[4 * per + i]));
+        fprintf(stderr, "#750: a batch of four ran as five; the copy's largest distance from its original %g A\n", worst);
+      }
+      xs.resize(cn * per);
+      NS = (int)cn;
+    }
     if (dealt) {
       const size_t per = mask.size() * 3;
       mg::Shared& xS = mg::shared("sh.xs", perBatch * per * 4);
