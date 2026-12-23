@@ -93,7 +93,10 @@ inline void stop(int top = 25) {
   }
   const double span = intervals.empty() ? 0 : (double)(last - intervals.front().first);
   if (untimed) fprintf(stderr, "--profile: skipped timing for %zu kernel calls without valid timestamps\n", untimed);
-  printf("GPU kernel time %.1f ms over a %.1f ms span (%.0f%% busy):\n", summed / 1e6, span / 1e6, span ? 100. * covered / span : 0.);
+  if (span)
+    printf("GPU kernel time %.1f ms over a %.1f ms span (%.0f%% busy):\n", summed / 1e6, span / 1e6, 100. * covered / span);
+  else
+    printf("GPU kernel time %.1f ms (coverage unavailable):\n", summed / 1e6);
   for (int i = 0; i < (int)rows.size() && i < top; ++i)
     printf("  %8.2f ms %5.1f%% %7d  %s\n", rows[i].second.first / 1e6, summed ? 100 * rows[i].second.first / summed : 0.,
            rows[i].second.second, rows[i].first.substr(0, 90).c_str());
