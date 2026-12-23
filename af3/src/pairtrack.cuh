@@ -769,6 +769,10 @@ inline void linearIntoPairRows(const T* X, float* pair, size_t r0, size_t rows, 
 // gets; these stream their weights in narrower steps, two blocks an SM. Below ~80 tokens their tiles leave
 // the device idle (ESMFold2's measurement), and a T4's 64 KB fits none of them.
 constexpr int FUSED_WIDE_MIN_TOKENS = 80;
+namespace glu80 {     // (glu80.cuh, included below)
+bool triWide(const float* pair, const float* mask, const float* scale, const float* offset, const half* Wp, const half* Wgate, const half* Wl,
+             uint8_t* a8, uint8_t* b8, half* t2, int n, int np, size_t cs, int C, bool T);
+}
 // ...and at OpenDDE's 384 and IntelliFold-2's 512 too, now. They fit one block an SM there and once lost to the unfused
 // path (262 tokens: trunk 2160 against 1925 ms, 3360 against 2821); re-measured 2026-10-07 on the kernels as they stand,
 // each wins on its own - see dev/af3.md, "The wider pair tracks" (the unfused arm removed in 40aeaf6)
@@ -1498,6 +1502,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool tcIn = CC == 128 &&
             ptc::triInTcRun(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                             Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, !outgoing);
+          // (...and wide_tc5.cuh's triWideTc from 256 channels)
+          const bool tcWide = CC >= 256 && PAIR16 &&
+            glu80::triWide(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
+                           Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, CC, !outgoing);
           // (an FP8 card: the input kernel itself on e4m3 MMAs, fp8host.cuh - triIn256K's form at 128 channels, half its
           // fragments and stage bytes; the f16-MMA kernels where that form does not apply)
           // ...writing the output gate t2 e4m3 as well (half the bytes the output kernel, at the memory, reads back: AF2's
@@ -1513,7 +1521,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool in90 = !tcIn && !in8 && CC == 128 &&
             tin90::run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                        Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, !outgoing);
-          if (!tcIn && !in8 && !in90 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+          if (!tcIn && !tcWide && !in8 && !in90 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             wideWarps<CC>(C, [&](auto warps) {

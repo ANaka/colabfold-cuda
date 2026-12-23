@@ -14,7 +14,7 @@
 #pragma once
 #include <cuda_bf16.h>
 #include "pair_tc5.cuh"
-#include "glu_tc5.cuh"
+#include "wide_tc5.cuh"
 
 namespace glu80 {
 constexpr int BM = 128, BN = 128, BK = 32, LDS = BK + 8, NTHR = 256, STAGES = 4;
@@ -202,6 +202,18 @@ __global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restric
   for (int c = l; c < C / 8; c += 32) q += sum8(xr[c], mean, true);
   for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
   if (l == 0) st[row] = make_float2(mean, rsqrtf(q / C + eps));
+}
+
+// a wide bf16 pair's triangle input on the B200's tensor cores (wide_tc5.cuh's triWideTc), its statistics first; true where it ran
+inline bool triWide(const float* pair, const float* mask, const float* scale, const float* offset, const half* Wp, const half* Wgate, const half* Wl,
+                    uint8_t* a8, uint8_t* b8, half* t2, int n, int np, size_t cs, int C, bool T) {
+  if (!glutc::triUse(n, np, cs, C)) return false;
+  const size_t rows = (size_t)n * n;
+  float2* st = scratch<float2>("tri.stats", rows);
+  rowStatsK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), st, (long long)rows, C, 1e-5f);
+  CK(cudaGetLastError());
+  glutc::triRun(pair, st, mask, scale, offset, Wp, Wgate, Wl, a8, b8, t2, n, np, cs, C, T);
+  return true;
 }
 
 // gamma W1 bf16 in the kernel's column order, its columns' sums (of those bf16 values) and beta W1: a thread an output column. Column
