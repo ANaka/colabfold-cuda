@@ -2552,6 +2552,8 @@ def tok_expand(files, short=False, vt=False, r4=False):
     tc = get(files, "flash_tc5")
     require("#define LF_TLS\n" in c, "Unexpected driver storage model for STREAM")
     src = zy16_host(s) + "#include <type_traits>\n#include <array>\n#include <cstddef>\n"
+    if not vt and not r4 and "lfmath::allowApprox2" in s:
+        src += level2_guard(c)
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
     src += "\nnamespace tc5a {\n" + block(tc, "using EncodeFn =", ";") + "EncodeFn encoder();\n}\n"
@@ -2574,6 +2576,13 @@ def tok_expand(files, short=False, vt=False, r4=False):
             require(
                 s.count("inline LF_TLS " + declaration + ";") == 1,
                 "Unexpected storage or type for the E4M3 token state",
+            )
+            src += "extern " + declaration.split(" = ")[0] + ";\n"
+    if not vt and not r4 and "TOK90_BIAS8" in s:
+        for declaration in ("const uint8_t* TOK90_BIAS8 = nullptr", "int TOK90_BIAS8_STRIDE = 0"):
+            require(
+                s.count("inline LF_TLS " + declaration + ";") == 1,
+                "Unexpected storage or type for the 8-bit bias token state",
             )
             src += "extern " + declaration.split(" = ")[0] + ";\n"
     src += "bool tokPvHaccEnv();\nbool tok192aEnv();\nint tok2x2PipeEnv();\nbool tok7wg600Env();\nint tokDeviceSms();\nbool vt8_7wgOn();\nbool vt8Takes(int,int,int);\nCUtensorMapL2promotion tokKvL2p(int);\nCUtensorMapL2promotion tokBL2p(int);\n"
