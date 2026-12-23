@@ -57,11 +57,11 @@
   "rmsd": 0.394
  },
  "boltz2-5caj-atp-affinity": {
-  "affinity": -0.1449,
-  "binder": 0.3117,
-  "plddt": 95.57,
-  "ptm": "0.9618",
-  "rmsd": 1.744
+  "affinity": -0.1421,
+  "binder": 0.3305,
+  "plddt": 95.58,
+  "ptm": "0.9621",
+  "rmsd": 1.763
  },
  "boltz2-5caj-template": {
   "plddt": 97.76,
@@ -124,9 +124,9 @@
   "rmsd": 2.117
  },
  "protenix2-6mrr": {
-  "plddt": 87.66,
-  "ptm": "0.8816",
-  "rmsd": 1.502
+  "plddt": 87.64,
+  "ptm": "0.8812",
+  "rmsd": 0.649
  },
  "rosettafold3-6mrr": {
   "plddt": 81.45,
