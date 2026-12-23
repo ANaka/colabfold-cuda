@@ -405,6 +405,103 @@ __global__ void addIntoBf16K(const float4* __restrict__ x, uint2* __restrict__ p
   *h1 = __floats2bfloat162_rn(b.x + v.z, b.y + v.w);
   pair[i] = u;
 }
+#ifndef LF_EF2_UP2
+#define LF_EF2_UP2 1      // (build.sh ef2 --define=LF_EF2_UP2=0: the 8-warp widening on an A100 too)
+#endif
+
+#if LF_EF2_UP2
+// Four lanes each hold two values from each of four tiles. Transpose the
+// four words so each lane can write eight consecutive BF16 values.
+__device__ __forceinline__ void ef2Transpose4(uint32_t (&w)[4], int lane) {
+  const bool o1 = lane & 1, o2 = lane & 2;
+  uint32_t r0 = __shfl_xor_sync(~0u, o1 ? w[0] : w[1], 1), r1 = __shfl_xor_sync(~0u, o1 ? w[2] : w[3], 1);
+  if (o1) { w[0] = r0; w[2] = r1; } else { w[1] = r0; w[3] = r1; }
+  uint32_t s0 = __shfl_xor_sync(~0u, o2 ? w[0] : w[2], 2), s1 = __shfl_xor_sync(~0u, o2 ? w[1] : w[3], 2);
+  if (o2) { w[0] = s0; w[1] = s1; } else { w[2] = s0; w[3] = s1; }
+}
+
+// Specialize transitionUpK for the SM80 BF16 trunk. Two tiles per warp
+// reuse the weight fragments and keep the original 128 rows per block.
+__global__ void __launch_bounds__(128, 2)
+ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale,
+    const float* __restrict__ lnOffset, const half* __restrict__ W1t, __nv_bfloat16* __restrict__ gated, size_t rows, int I) {
+  constexpr int C = 256, WARPS = 4, MT = 2, NC = 32, KS = C / 16, LDX = C + 8;
+  constexpr int RW = 16 * MT, R = RW * WARPS, STAGE = 2 * C * NC * sizeof(half);
+  constexpr int NTH = WARPS * 32;
+  auto sw = [](int k, int c) { return stageSw<NC>(k, c); };
+  extern __shared__ __align__(16) unsigned char smem[];
+  half* Xs = (half*)smem;
+  unsigned char* stages = smem;
+  auto Wa = [&](int s) { return (half*)(stages + s * STAGE); };
+  auto Wb = [&](int s) { return Wa(s) + C * NC; };
+  int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  size_t row0 = (size_t)blockIdx.x * R;
+  int chunks = I / NC;
+  constexpr int ITER = (C * (NC / 8) + NTH - 1) / NTH;
+  const int k0 = (int)threadIdx.x / (NC / 8), c0_ = ((int)threadIdx.x % (NC / 8)) * 8, sw0 = sw(k0, c0_);
+  auto stage = [&](int j, int st, auto&& op) {
+    half *a = Wa(st) + sw0, *b = Wb(st) + sw0;
+    const half* base = W1t + ((size_t)(j * NC / 32) * C + k0) * 32 + (j * NC) % 32 + c0_;   // (32-column tiles)
+#pragma unroll
+    for (int it = 0; it < ITER; ++it) {
+      if ((C * (NC / 8)) % NTH != 0 && it * NTH + (int)threadIdx.x >= C * (NC / 8)) break;
+      const half* src = base + (size_t)it * (NTH / (NC / 8)) * 32;
+      int off = it * (NTH / (NC / 8)) * NC;
+      op(2 * it, a + off, src);
+      op(2 * it + 1, b + off, src + (size_t)C * I);
+    }
+  };
+  auto issue = [&](int j, int st) { stage(j, st, [](int, half* d, const half* s) { cpAsync16(d, s, true); }); cpCommit(); };
+  uint32_t xa[MT][KS][4];
+  lnRowsToShared<C, R, WARPS, __nv_bfloat16>(x, [&](int r) { size_t row = row0 + r; return row < rows ? row : SIZE_MAX; },
+                                    lnScale, lnOffset, Xs, LDX, warp, lane);
+  __syncthreads();
+#pragma unroll
+  for (int m = 0; m < MT; ++m)
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) ldsm4(xa[m][ks], Xs + (warp * RW + m * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
+  __syncthreads();                    // every warp has its fragments: the stages may overwrite the rows
+  issue(0, 0);
+  for (int j = 0; j < chunks; ++j) {
+    int st = j & 1;
+    cpWait<0>();
+    __syncthreads();
+    if (j + 1 < chunks) issue(j + 1, st ^ 1);
+    const half *a = Wa(st), *b = Wb(st);
+    float ha[MT][NC / 8][4] = {}, hb[MT][NC / 8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+#pragma unroll
+      for (int n2 = 0; n2 < NC / 16; ++n2) {
+        uint32_t fa[4], fb[4];
+        int k = ks * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), c = n2 * 16 + (lane >> 4) * 8;
+        ldsm4t(fa, a + sw(k, c));
+        ldsm4t(fb, b + sw(k, c));
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+          mma16816(ha[m][2 * n2], xa[m][ks], fa[0], fa[1]); mma16816(ha[m][2 * n2 + 1], xa[m][ks], fa[2], fa[3]);
+          mma16816(hb[m][2 * n2], xa[m][ks], fb[0], fb[1]); mma16816(hb[m][2 * n2 + 1], xa[m][ks], fb[2], fb[3]);
+        }
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      size_t r0 = row0 + warp * RW + m * 16 + g, r1 = r0 + 8;
+      uint32_t w0[4], w1[4];
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        auto gate = [&](int e) { float v = ha[m][nt][e]; return v * sigmH(v) * hb[m][nt][e]; };
+        __nv_bfloat162 p = __floats2bfloat162_rn(gate(0), gate(1)), q = __floats2bfloat162_rn(gate(2), gate(3));
+        w0[nt] = *reinterpret_cast<uint32_t*>(&p); w1[nt] = *reinterpret_cast<uint32_t*>(&q);
+      }
+      ef2Transpose4(w0, lane); ef2Transpose4(w1, lane);
+      int c = j * NC + tig * 8;
+      if (r0 < rows) *reinterpret_cast<uint4*>(gated + r0 * I + c) = make_uint4(w0[0], w0[1], w0[2], w0[3]);
+      if (r1 < rows) *reinterpret_cast<uint4*>(gated + r1 * I + c) = make_uint4(w1[0], w1[1], w1[2], w1[3]);
+    }
+  }
+}
+#endif
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
   // an H100/H200 from 256 x 256 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
@@ -576,6 +673,13 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
         if (!attrU) { smemAttr((transitionUpSK<256, 4, 2, B16, B16>), (int)smemU); attrU = true; }
         transitionUpSK<256, 4, 2, B16, B16><<<(unsigned)((r + 63) / 64), 256, smemU, STREAM>>>(
           reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
+#if LF_EF2_UP2
+      } else if (ccOf() == 80 && I % 32 == 0) {
+        static bool attr2 = false;
+        if (!attr2) { smemAttr((ef2TransitionUp2K), (int)smem); attr2 = true; }
+        ef2TransitionUp2K<<<(unsigned)((r + R - 1) / R), 32 * 4, smem, STREAM>>>(
+          reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
+#endif
       } else
       transitionUpK<256, WU, 32, 1, B16, B16><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
         reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
