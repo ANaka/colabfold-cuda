@@ -1109,13 +1109,6 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if (u >= NST) barWait(empty + s, ((u >> 1) - 1u) & 1u);
           const uint32_t stgAddr = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
-          auto tmaB = [&](uint32_t d, int qc) { if constexpr (BIAS_T) tma3B(d, &p.mb, full + s, qc, t * BK, h); else tma3B(d, &p.mb, full + s, t * BK, qc, h); };
-          tmaB(stgAddr,              q0);
-          tmaB(stgAddr + BIAS_B,     q0 + BQ);
-          if (!isPair) {
-            tmaB(stgAddr + 2 * BIAS_B, q0 + 2 * BQ);
-            if (!isTrip) tmaB(stgAddr + 3 * BIAS_B, q0 + 3 * BQ);
-          }
           auto tmaKv = [&](uint32_t dst, int rBase) {
             if (p.pv8tPack) {
               tma3(dst, &p.mk8, full + s, 0, (t * 4 + h) * 256, rBase >> 2);
@@ -1128,6 +1121,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           };
           tmaKv(stgAddr + KV0_OFF, row0);
           if constexpr (PAIR8) { if (isPair) tmaKv(stgAddr + KV1_OFF, row0 + 4); }
+          auto tmaB = [&](uint32_t d, int qc) { if constexpr (BIAS_T) tma3B(d, &p.mb, full + s, qc, t * BK, h); else tma3B(d, &p.mb, full + s, t * BK, qc, h); };
+          tmaB(stgAddr,              q0);
+          tmaB(stgAddr + BIAS_B,     q0 + BQ);
+          if (!isPair) {
+            tmaB(stgAddr + 2 * BIAS_B, q0 + 2 * BQ);
+            if (!isTrip) tmaB(stgAddr + 3 * BIAS_B, q0 + 3 * BQ);
+          }
           ++u;
         };
         const int tStart = (k > 0 && st.kvFirst) ? 1 : 0;
@@ -1868,29 +1868,35 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
           auto tmaB = [&](uint32_t d, int qc) { if constexpr (BIAS_T) tma3H(hintB, polB, d, &p.mb, full + s, qc, t * BK, h); else tma3H(hintB, polB, d, &p.mb, full + s, t * BK, qc, h); };
-          tmaB(st,              q0);
-          tmaB(st + BIAS_B,     q0 + BQ);
-          if (!isPair) {
-            tmaB(st + 2 * BIAS_B, q0 + 2 * BQ);
-            if (!isTrip) tmaB(st + 3 * BIAS_B, q0 + 3 * BQ);
-          }
+          auto issueB = [&]() {
+            tmaB(st,              q0);
+            tmaB(st + BIAS_B,     q0 + BQ);
+            if (!isPair) {
+              tmaB(st + 2 * BIAS_B, q0 + 2 * BQ);
+              if (!isTrip) tmaB(st + 3 * BIAS_B, q0 + 3 * BQ);
+            }
+          };
           if constexpr (V8T == 2) {
             tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * 4 + h) * 128, row0 >> 2);
             if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * 4 + h) * 128, (row0 >> 2) + 1); }
-          } else if (V8T == 0 && p.pv8tPack) {
-            tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * 4 + h) * 192, row0 >> 2);
-            if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * 4 + h) * 192, (row0 >> 2) + 1); }
+            issueB();
           } else {
-            tma3(st + KV0_OFF, &p.mk8, full + s, 2 * Wd + h*D, t * BK, row0);
-            if constexpr (V8T == 1) {
-#pragma unroll
-              for (int r = 0; r < 4; ++r) tma3(st + KV0_OFF + K_BLK + r * V_ROW, &p.mg, full + s, 0, t * 128 + h * D, row0 + r);
+            issueB();
+            if (V8T == 0 && p.pv8tPack) {
+              tma3(st + KV0_OFF, &p.mg, full + s, 0, (t * 4 + h) * 192, row0 >> 2);
+              if constexpr (PAIR8) { if (isPair) tma3(st + KV1_OFF, &p.mg, full + s, 0, (t * 4 + h) * 192, (row0 >> 2) + 1); }
             } else {
-              tma3(st + KV0_OFF + K_BLK, &p.mq, full + s, 2 * Wd + h*D, t * BK, row0);
-              if constexpr (PAIR8) {
-                if (isPair) {
-                  tma3(st + KV1_OFF,         &p.mk8, full + s, 2 * Wd + h*D, t * BK, row0 + 4);
-                  tma3(st + KV1_OFF + K_BLK, &p.mq,  full + s, 2 * Wd + h*D, t * BK, row0 + 4);
+              tma3(st + KV0_OFF, &p.mk8, full + s, 2 * Wd + h*D, t * BK, row0);
+              if constexpr (V8T == 1) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) tma3(st + KV0_OFF + K_BLK + r * V_ROW, &p.mg, full + s, 0, t * 128 + h * D, row0 + r);
+              } else {
+                tma3(st + KV0_OFF + K_BLK, &p.mq, full + s, 2 * Wd + h*D, t * BK, row0);
+                if constexpr (PAIR8) {
+                  if (isPair) {
+                    tma3(st + KV1_OFF,         &p.mk8, full + s, 2 * Wd + h*D, t * BK, row0 + 4);
+                    tma3(st + KV1_OFF + K_BLK, &p.mq,  full + s, 2 * Wd + h*D, t * BK, row0 + 4);
+                  }
                 }
               }
             }
@@ -2172,7 +2178,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       uint32_t bias[16], carry[16];
       int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
       barWait(full + curS, curPh);
-      constexpr bool USE_PAIR_G2_8D = !SPLIT && !PAIR8 && LAST == 48;
+      constexpr bool USE_PAIR_G2_8D = !SPLIT && !PAIR8 && (LAST == 48 || LAST == 16);
       loadBiasMaskXor4x4<64, false, STG, BIAS_T>(0, bSlot, curS, n, tig, bBase0, carry);
 #define STEP4_8D_QWG(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
         const uint64_t vdTile3 = ((2ull << 62) | (32ull << 32)) | (uint64_t)(vStart3 + (uint32_t)curS * startStepS + (uint32_t)(CW / 16 - 1) * (64u - (64u << 16))); \
@@ -2321,7 +2327,7 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   static const int fl16Bs3 = 1;
   static const int fl16Pair8 = 1;
   static const int fl4x4Pdl = -1;
-  const bool pdlUse = usePdl && (fl4x4Pdl >= 0 ? (fl4x4Pdl != 0) : (p.n < 900));
+  const bool pdlUse = usePdl && (fl4x4Pdl >= 0 ? (fl4x4Pdl != 0) : (p.n < 385));
   const bool useQwg = useApprox && (fl16Qwg >= 0 ? (fl16Qwg != 0) : (p.n >= fl16QwgMinN));
   const bool useBs3 = useQwg && (fl16Bs3 != 0);
   const int qt1 = (p.n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
@@ -2449,7 +2455,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   static const int fl8QwgMinN = 700;
   static const int fl8Pair8 = 1;
   static const int fl4x4Pdl = -1;
-  const bool pdlUse = usePdl && (fl4x4Pdl >= 0 ? (fl4x4Pdl != 0) : (p.n < 900));
+  const bool pdlUse = usePdl && (fl4x4Pdl >= 0 ? (fl4x4Pdl != 0) : (p.n < 385));
   const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) : (p.n >= fl8QwgMinN || (useV8tPack && p.n >= 385 && p.n <= 448));
   const int qt1 = (p.n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const bool usePair8Shape = (fl8Pair8 > 0) && !st.on && qt1 >= 10 && ((qt1 & 3) == 2) && rg4 >= 2 && ((rg4 & 1) == 0);
@@ -2575,8 +2581,8 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
             launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8D_P8, p, bal, st, stream, pdlUse);
             return;
           }
-          if constexpr (LAST == 48) {
-            if (fl8dQwgG2 > 0 && p.n >= 577) {
+          if constexpr (LAST == 48 || LAST == 16) {
+            if (fl8dQwgG2 > 0 && p.n >= (LAST == 48 ? 577 : 385)) {
               auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, false, false, 0, false, true, BT, false, false>;
               static thread_local bool ready = false;
               setSmemOnce4(k, ready, SM);

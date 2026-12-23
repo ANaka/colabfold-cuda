@@ -2251,9 +2251,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             static const bool preCond = true;
             if (sampleGridOk && !out2 && adalnS8 && (!A16 || preCond)) {
               static const int preActEnv = -1;
-              const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= (A16 ? 64 : 32) * tri90::smCount());
+              const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= (A16 ? 64 : 48) * tri90::smCount());
               static const int gaaTokEnv = -1;
-              const int gaaTok = gaaTokEnv >= 0 ? gaaTokEnv : ((A16 && period > 448) ? 1 : 0);
+              const int gaaTok = gaaTokEnv >= 0 ? gaaTokEnv : (period > 448 ? 1 : 0);
               static const int gaaL2 = -1;
               using A = cuda::access_property;
               const uint64_t aProp = static_cast<uint64_t>((gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? A{A::persisting{}} : A{});
@@ -2337,7 +2337,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if (sampleGridOk && (!fp8TriHopper() || adalnS8) && (!A16 || (preCond2 && !out2)) && (!ADALN_DUAL8 || (!out2 && preCond2))) {
             const bool preCond = preCond2;
             static const int preActEnv = -1;
-            const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= (A16 ? 64 : 48) * tri90::smCount());
+            const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= (A16 ? 64 : 56) * tri90::smCount());
             static const int gaaL2 = -1;
             using A = cuda::access_property;
             const uint64_t aProp = static_cast<uint64_t>((gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? A{A::persisting{}} : A{});
