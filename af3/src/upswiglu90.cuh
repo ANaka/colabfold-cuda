@@ -1228,6 +1228,283 @@ upSwigluE8ZeroY128x256PersistK(const __grid_constant__ PParams p) {
 #endif
 }
 
+// (#822: 192-row PERM64 mode-2 FP8 UpSwiGLU family — pure 192x256 persistent + mixed 192x256/192x192 with KITE paired STG.128 stores
+//  and ANaka/DANIAL/WARP max-wide closed-form schedule W = (sms/4)*R - 2*m192 for R in {2, 3}. Reuses existing mode-2 PERM64 pack,
+//  Reuses physical mode 2, selects it instead of mode 3 at T=7041..7296. Tested bit-exact vs 128x256PersistK. AF3_UP8_MIX=0 disables.)
+struct UpMixP {
+  CUtensorMap tmX, tmW256, tmW192;
+  uint8_t* out8;
+  int live, W, S, P, sms;
+  uint32_t invW, invS;
+  float scIn, scOut;
+};
+inline uint32_t up8FastInv(int d) { return (uint32_t)(((UINT64_C(1) << 32) + (uint64_t)d - 1ull) / (uint64_t)d); }
+
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+template <int O>
+__device__ __forceinline__ uint2 up8Group8(const float* a, float hs, float cc) {
+  auto sv = [&](float x, float y) {
+    const float v = x * cc;
+    return fmaf(tanhf_(x * hs), v, v) * y;
+  };
+  auto pair = [&](int i) {
+    return (uint32_t)pack_e4m3x2(sv(a[i], a[i + 16]), sv(a[i + 1], a[i + 17]));
+  };
+  return make_uint2(pair(O) | (pair(O + 4) << 16), pair(O + 8) | (pair(O + 12) << 16));
+}
+
+template <int Width> struct UpMixFrag;
+template <> struct UpMixFrag<192> { float lo[96]; };
+template <> struct UpMixFrag<256> { float lo[64], hi[64]; };
+
+template <int O, int N>
+__device__ __forceinline__ void up8WriteMix(uint8_t* out, int live, int row, int nt, int tig,
+                                            const UpMixFrag<N>& acc, float hs, float cc, int pos, uint2& carry) {
+  static_assert(N == 192 || N == 256, "up8WriteMix N");
+  if (row >= live) return;
+  uint8_t* d = out + (size_t)row * 1536 + tig * 16;
+  const uint2 x = up8Group8<O>(acc.lo, hs, cc);
+  const uint2 y = up8Group8<O>(acc.lo + 32, hs, cc);
+  if constexpr (N == 256) {
+    const uint2 z = up8Group8<O>(acc.hi, hs, cc);
+    const uint2 w = up8Group8<O>(acc.hi + 32, hs, cc);
+    *reinterpret_cast<uint4*>(d + nt * 128)      = make_uint4(x.x, x.y, y.x, y.y);
+    *reinterpret_cast<uint4*>(d + nt * 128 + 64) = make_uint4(z.x, z.y, w.x, w.y);
+  } else {
+    const uint2 z = up8Group8<O>(acc.lo + 64, hs, cc);
+    uint8_t* p = d + (nt >> 1) * 192;
+    if (pos) {
+      *reinterpret_cast<uint4*>(p + 64)  = make_uint4(carry.x, carry.y, x.x, x.y);
+      *reinterpret_cast<uint4*>(p + 128) = make_uint4(y.x, y.y, z.x, z.y);
+    } else {
+      *reinterpret_cast<uint4*>(p) = make_uint4(x.x, x.y, y.x, y.y);
+      carry = z;
+    }
+  }
+}
+#endif
+
+// Pure 192x256 persistent FP8 ZeroY SwiGLU (3 consumer WGs + 1 TMA producer WG, PP on, AllWarps=true, PERM64 mode-2).
+// Beats 128x256 & 192x192 wherever w192x256 <= 2 && w192x256 < min(w256, w192) (e.g. S=11 1w vs 2w, S=17..22 2w vs 3w).
+template <int KFIX = 768>
+__global__ void __launch_bounds__(512, 1)
+upSwigluE8ZeroY192x256PersistK(const __grid_constant__ PParams p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  static_assert(KFIX == 768, "upSwigluE8ZeroY192x256PersistK KFIX=768");
+  constexpr int AB = 192 * 128, BB = 256 * 128, SB = AB + BB, ST = 4;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* A = sm;
+  uint8_t* B = sm + ST * AB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(B + ST * BB);
+  uint64_t* empty = full + ST;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int c = (int)blockIdx.x, mTiles = p.mTiles, count = p.numTiles;
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 12); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+  if (wg == 3) {
+    setmaxnreg_dec<32>();
+    if (tid != 384) return;
+    unsigned u = 0;
+    for (int tile = c; tile < count; tile += (int)gridDim.x) {
+      const int m0 = (tile % mTiles) * 192, n0 = (tile / mTiles) * 256;
+#pragma unroll 1
+      for (int k = 0; k < 6; ++k, ++u) {
+        const unsigned s = u & 3u;
+        if (u >= ST) mbar_wait(empty + s, ((u >> 2) - 1u) & 1u);
+        mbar_expect(full + s, SB);
+        tma_load_2d(B + s * BB, &p.tmW, full + s, k * 128, n0);
+        if (u == 0) { PDL_WAIT(); PDL_TRIGGER(); }
+        tma_load_2d(A + s * AB, &p.tmX, full + s, k * 128, m0);
+      }
+    }
+    return;
+  }
+  setmaxnreg_inc<160>();
+  const uint32_t a = smem_u32(A) + (uint32_t)wg * 64 * 128, b = smem_u32(B);
+  const int mine = wg + 1, next = (wg == 2 ? 1 : wg + 2);
+  const bool release = (lane == 0);
+  if (c >= count) return;
+  if (wg) pp_bar_sync(mine, 256);
+  unsigned u = 0;
+  const float hs = 0.5f * p.scIn, cc = 0.5f * p.scIn * p.scIn * p.scOut;
+  for (int tile = c; tile < count; tile += (int)gridDim.x) {
+    const int m0 = (tile % mTiles) * 192, nt = tile / mTiles;
+    const bool more = (tile + (int)gridDim.x < count);
+    float a0[64], a1[64];
+    auto chunk = [&](auto scale) {
+      constexpr int sd = decltype(scale)::value;
+      const unsigned s = u & 3u;
+      mbar_wait(full + s, (u >> 2) & 1u);
+      const uint64_t da = desc_sw128(a + s * AB), db = desc_sw128(b + s * BB), db1 = db + 1024;
+      wgmma_fence();
+      wgmma_ss_n128k32_e4m3<sd>(a0, da + 0, db + 0);
+      wgmma_ss_n128k32_e4m3<sd>(a1, da + 0, db1 + 0);
+      wgmma_ss_n128k32_e4m3<1>(a0, da + 2, db + 2);
+      wgmma_ss_n128k32_e4m3<1>(a1, da + 2, db1 + 2);
+      wgmma_ss_n128k32_e4m3<1>(a0, da + 4, db + 4);
+      wgmma_ss_n128k32_e4m3<1>(a1, da + 4, db1 + 4);
+      wgmma_ss_n128k32_e4m3<1>(a0, da + 6, db + 6);
+      wgmma_ss_n128k32_e4m3<1>(a1, da + 6, db1 + 6);
+      wgmma_commit();
+      ++u;
+    };
+    auto pair = [&](auto scale, bool last) {
+      chunk(scale);
+      chunk(std::integral_constant<int, 1>{});
+      wgmma_wait1();
+      if (release) mbar_arrive(empty + ((u - 2u) & 3u));
+      if (!last || wg < 2 || more) pp_bar_arrive(next, 256);
+      wgmma_wait0();
+      if (release) mbar_arrive(empty + ((u - 1u) & 3u));
+      if (!last) pp_bar_sync(mine, 256);
+    };
+    pair(std::integral_constant<int, 0>{}, false);
+    pair(std::integral_constant<int, 1>{}, false);
+    pair(std::integral_constant<int, 1>{}, true);
+    const int row = m0 + 64 * wg + 16 * wiw + (lane >> 2);
+    const int tig = lane & 3;
+    auto st = [&](int r, auto oTag) {
+      constexpr int O = decltype(oTag)::value;
+      if (r >= p.T) return;
+      uint8_t* d = p.out8 + (size_t)r * p.Hd + nt * 128 + tig * 16;
+      const uint2 x = up8Group8<O>(a0, hs, cc), y = up8Group8<O>(a0 + 32, hs, cc);
+      const uint2 z = up8Group8<O>(a1, hs, cc), w = up8Group8<O>(a1 + 32, hs, cc);
+      *reinterpret_cast<uint4*>(d)      = make_uint4(x.x, x.y, y.x, y.y);
+      *reinterpret_cast<uint4*>(d + 64) = make_uint4(z.x, z.y, w.x, w.y);
+    };
+    st(row, std::integral_constant<int, 0>{});
+    st(row + 8, std::integral_constant<int, 2>{});
+    if (more) pp_bar_sync(mine, 256);
+  }
+#endif
+}
+
+// Mixed-width 192x256 + paired 192x192 persistent FP8 ZeroY SwiGLU (RFIX in {2, 3}, Hd == 1536, K == 768, PERM64 mode-2).
+// Block c in [0..sms-1]: paired=(c<P) does (RFIX-1) wide 256-col tiles + 1 narrow 192-col pair; unpaired does RFIX wide tiles.
+template <int RFIX>
+__global__ void __launch_bounds__(512, 1)
+upSwigluE8Mix192K(const __grid_constant__ UpMixP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  static_assert(RFIX == 2 || RFIX == 3, "upSwigluE8Mix192K RFIX");
+  constexpr int AB = 192 * 128, BB = 256 * 128, ST = 4;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* A = sm;
+  uint8_t* B = sm + ST * AB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(B + ST * BB);
+  uint64_t* empty = full + ST;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int c = (int)blockIdx.x;
+  if (c >= p.sms) return;
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n"
+                 :: "l"(&p.tmX), "l"(&p.tmW256), "l"(&p.tmW192));
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 12); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+  const int W = p.W, S = p.S, P = p.P, sms = p.sms;
+  const uint32_t invW = p.invW, invS = p.invS;
+  auto visitU = [&](auto&& emit) {
+    const bool paired = (c < P);
+    const int wCnt = paired ? (RFIX - 1) : RFIX;
+#pragma unroll 1
+    for (int q = 0; q < wCnt; ++q) {
+      const int t = (q < RFIX - 1) ? (c + q * sms) : ((RFIX - 1) * sms + (c - P));
+      const int col = (int)__umulhi((uint32_t)t, invW);
+      const int strip = t - col * W;
+      emit(std::integral_constant<int, 256>{}, strip, col, paired || (q + 1 < wCnt), -1);
+    }
+    if (paired) {
+      const int pairIdx = (int)__umulhi((uint32_t)c, invS);
+      const int strip = W + (c - pairIdx * S);
+#pragma unroll 1
+      for (int pos = 0; pos < 2; ++pos)
+        emit(std::integral_constant<int, 192>{}, strip, 2 * pairIdx + pos, pos == 0, pos);
+    }
+  };
+  if (wg == 3) {
+    setmaxnreg_dec<32>();
+    if (tid != 384) return;
+    unsigned u = 0;
+    auto load = [&](auto tag, int m, int n) {
+      constexpr int N = decltype(tag)::value;
+      const CUtensorMap* Wm = (N == 256) ? &p.tmW256 : &p.tmW192;
+#pragma unroll 1
+      for (int k = 0; k < 6; ++k, ++u) {
+        const unsigned s = u & 3u;
+        if (u >= ST) mbar_wait(empty + s, ((u >> 2) - 1u) & 1u);
+        mbar_expect(full + s, AB + N * 128);
+        tma_load_2d(B + s * BB, Wm, full + s, k * 128, n);
+        if (u == 0) { PDL_WAIT(); PDL_TRIGGER(); }
+        tma_load_2d(A + s * AB, &p.tmX, full + s, k * 128, m);
+      }
+    };
+    visitU([&](auto tag, int strip, int col, bool, int) { load(tag, strip * 192, col * decltype(tag)::value); });
+    return;
+  }
+  setmaxnreg_inc<160>();
+  const uint32_t a = smem_u32(A) + (uint32_t)wg * 64 * 128, b = smem_u32(B);
+  const int mine = wg + 1, next = (wg == 2 ? 1 : wg + 2);
+  const bool release = (lane == 0);
+  if (wg) pp_bar_sync(mine, 256);
+  unsigned u = 0;
+  uint2 carry0{}, carry1{};
+  const float hs = 0.5f * p.scIn, cc = 0.5f * p.scIn * p.scIn * p.scOut;
+  visitU([&](auto tag, int strip, int nt, bool more, int pos) {
+    constexpr int N = decltype(tag)::value;
+    UpMixFrag<N> acc;
+    auto chunk = [&](auto scale) {
+      constexpr int sd = decltype(scale)::value;
+      const unsigned s = u & 3u;
+      mbar_wait(full + s, (u >> 2) & 1u);
+      const uint64_t da = desc_sw128(a + s * AB), db = desc_sw128(b + s * BB);
+      wgmma_fence();
+      if constexpr (N == 256) {
+        const uint64_t db1 = db + 1024;
+        wgmma_ss_n128k32_e4m3<sd>(acc.lo, da + 0, db + 0);
+        wgmma_ss_n128k32_e4m3<sd>(acc.hi, da + 0, db1 + 0);
+        wgmma_ss_n128k32_e4m3<1>(acc.lo, da + 2, db + 2);
+        wgmma_ss_n128k32_e4m3<1>(acc.hi, da + 2, db1 + 2);
+        wgmma_ss_n128k32_e4m3<1>(acc.lo, da + 4, db + 4);
+        wgmma_ss_n128k32_e4m3<1>(acc.hi, da + 4, db1 + 4);
+        wgmma_ss_n128k32_e4m3<1>(acc.lo, da + 6, db + 6);
+        wgmma_ss_n128k32_e4m3<1>(acc.hi, da + 6, db1 + 6);
+      } else {
+        wgmma_ss_n192k32_e4m3<sd>(acc.lo, da + 0, db + 0);
+        wgmma_ss_n192k32_e4m3<1>(acc.lo, da + 2, db + 2);
+        wgmma_ss_n192k32_e4m3<1>(acc.lo, da + 4, db + 4);
+        wgmma_ss_n192k32_e4m3<1>(acc.lo, da + 6, db + 6);
+      }
+      wgmma_commit();
+      ++u;
+    };
+    auto pair = [&](auto scale, bool last) {
+      chunk(scale);
+      chunk(std::integral_constant<int, 1>{});
+      wgmma_wait1();
+      if (release) mbar_arrive(empty + ((u - 2u) & 3u));
+      if (!last || wg < 2 || more) pp_bar_arrive(next, 256);
+      wgmma_wait0();
+      if (release) mbar_arrive(empty + ((u - 1u) & 3u));
+      if (!last) pp_bar_sync(mine, 256);
+    };
+    pair(std::integral_constant<int, 0>{}, false);
+    pair(std::integral_constant<int, 1>{}, false);
+    pair(std::integral_constant<int, 1>{}, true);
+    const int row = strip * 192 + 64 * wg + 16 * wiw + (lane >> 2);
+    up8WriteMix<0>(p.out8, p.live, row, nt, lane & 3, acc, hs, cc, pos, carry0);
+    up8WriteMix<2>(p.out8, p.live, row + 8, nt, lane & 3, acc, hs, cc, pos, carry1);
+    if (more) pp_bar_sync(mine, 256);
+  });
+#endif
+}
+
 // Persistent 4-stage 192x192 FP8 ZeroY SwiGLU (512 thr, setmaxnreg 32/160, REG:128 BAR:1 STACK:0, PERM64+32 STG.128+64, MT_INNER).
 template <int KFIX = 0, bool PP = false>
 __global__ void __launch_bounds__(512, 1)
@@ -3052,6 +3329,26 @@ inline bool ow128On() { static const bool on = !(getenv("AF3_UP8_OW128") && !ato
 //  +9.5 ms) and the 2-WG form stays. AF3_UP8_OW256=0 off)
 inline bool ow256On() { static const bool on = !(getenv("AF3_UP8_OW256") && !atoi(getenv("AF3_UP8_OW256"))); return on; }
 inline bool ow256Takes(int T, int K, int Hd, int sms) { return ow256On() && K == 768 && T > 1536 && ((T + 255) / 256) * (Hd / 96) <= sms; }
+inline bool up8MixOn() { static const bool on = !(getenv("AF3_UP8_MIX") && !atoi(getenv("AF3_UP8_MIX"))); return on; }
+inline int up8MixPlan(int T, int K, int Hd, int sms, int& outW, int& outS, int& outP) {
+  if (!up8MixOn() || sms != 132 || K != 768 || Hd != 1536 || T <= 1536 || ow256Takes(T, K, Hd, sms)) return 0;
+  const int m192 = (T + 191) / 192, m128 = (T + 127) / 128;
+  const int w192 = (m192 * 16 + sms - 1) / sms, w256 = (m128 * 12 + sms - 1) / sms;
+  const int wCur = std::min(w256, w192);
+  const int w192x256 = (m192 * 12 + sms - 1) / sms;
+  if (w192x256 <= 2 && w192x256 < wCur) return 1;
+  const int R = wCur - 2;
+  if ((R == 2 || R == 3) && (sms % 4) == 0 && sms >= 128) {
+    const int W = (sms / 4) * R - 2 * m192;
+    const int S = m192 - W;
+    const int P = 8 * S;
+    if (W >= 2 && S >= 2 && P <= sms && 12 * W == R * sms - P) {
+      outW = W; outS = S; outP = P;
+      return R;
+    }
+  }
+  return 0;
+}
 inline int packMode8(int T, int K, int Hd, const void* out8, bool allowPers = true) {
   static const int ctMode = getenv("AF3_UPSW8_CT") ? atoi(getenv("AF3_UPSW8_CT")) : 1;
   static const bool up8_256 = !(getenv("AF3_UP8_256") && !atoi(getenv("AF3_UP8_256")));
@@ -3063,6 +3360,8 @@ inline int packMode8(int T, int K, int Hd, const void* out8, bool allowPers = tr
     if (ow256Takes(T, K, Hd, smsP)) return 3;
     if (up8_256 && K == 768 && (Hd & 127) == 0) {
       static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+      int mw = 0, ms = 0, mp = 0;
+      if (up8MixPlan(T, K, Hd, sms, mw, ms, mp) > 0) return 4;
       const int t192 = ((T + 191) / 192) * (Hd / 96);
       const int t256 = ((T + 127) / 128) * (Hd / 128);
       const int w192 = (t192 + sms - 1) / sms, w256 = (t256 + sms - 1) / sms;
@@ -3271,6 +3570,43 @@ inline void launchCtE8_128x256(const uint8_t* x8, const uint8_t* w8, uint8_t* ou
   constexpr int smem = 4 * (128 + 256) * 128 + 256;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
+  int mw = 0, ms = 0, mp = 0;
+  if (const int plan = up8MixPlan(T, K, Hd, sms, mw, ms, mp)) {
+    constexpr int smemMix = 4 * (192 + 256) * 128 + 256;
+    static_assert(smemMix <= 232448, "upSwigluE8Mix192K smem");
+    if (plan == 1) {
+      PParams p{};
+      makeMap2D128(&p.tmW, w8, 2 * Hd, K, 256, 128);
+      makeMap2D128(&p.tmX, x8, T, K, 192, 128);
+      p.out8 = out8; p.T = T; p.Hd = Hd; p.K = K; p.scIn = scIn; p.scOut = scOut;
+      p.mTiles = (T + 191) / 192; p.nTiles = Hd / 128; p.numTiles = p.mTiles * p.nTiles;
+      static LF_TLS bool attr192 = false;
+      if (!attr192) { CK(cudaFuncSetAttribute(upSwigluE8ZeroY192x256PersistK<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemMix)); attr192 = true; }
+      const unsigned gr = (unsigned)std::min(p.numTiles, sms);
+      if (pdl8) pdlLaunch(upSwigluE8ZeroY192x256PersistK<768>, dim3(gr), dim3(512), smemMix, p);
+      else upSwigluE8ZeroY192x256PersistK<768><<<gr, 512, smemMix, STREAM>>>(p);
+      return;
+    }
+    UpMixP pm{};
+    makeMap2D128(&pm.tmX,    x8, T,      K, 192, 128);
+    makeMap2D128(&pm.tmW256, w8, 2 * Hd, K, 256, 128);
+    makeMap2D128(&pm.tmW192, w8, 2 * Hd, K, 192, 128);
+    pm.out8 = out8; pm.live = T; pm.W = mw; pm.S = ms; pm.P = mp; pm.sms = sms;
+    pm.invW = up8FastInv(mw); pm.invS = up8FastInv(ms);
+    pm.scIn = scIn; pm.scOut = scOut;
+    if (plan == 2) {
+      static LF_TLS bool attrM2 = false;
+      if (!attrM2) { CK(cudaFuncSetAttribute(upSwigluE8Mix192K<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemMix)); attrM2 = true; }
+      if (pdl8) pdlLaunch(upSwigluE8Mix192K<2>, dim3((unsigned)sms), dim3(512), smemMix, pm);
+      else upSwigluE8Mix192K<2><<<(unsigned)sms, 512, smemMix, STREAM>>>(pm);
+    } else {
+      static LF_TLS bool attrM3 = false;
+      if (!attrM3) { CK(cudaFuncSetAttribute(upSwigluE8Mix192K<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemMix)); attrM3 = true; }
+      if (pdl8) pdlLaunch(upSwigluE8Mix192K<3>, dim3((unsigned)sms), dim3(512), smemMix, pm);
+      else upSwigluE8Mix192K<3><<<(unsigned)sms, 512, smemMix, STREAM>>>(pm);
+    }
+    return;
+  }
   PParams p{};
   makeMap2D128(&p.tmW, w8, 2 * Hd, K, 256, 128);
   makeMap2D128(&p.tmX, x8, T, K, 128, 128);

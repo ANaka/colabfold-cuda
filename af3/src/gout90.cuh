@@ -3057,6 +3057,10 @@ inline bool gt3Use(int tiles, int sms, bool edge = false, bool edge16 = false) {
   if (e200 && edge16 && sms == 132 && w2 == 3 && w3 == 2) return true;
   return w3 >= 3 && 143 * w3 < 100 * w2;
 }
+// (#819, claude) Where the wave count sent the 2-D form to the unfused path and no edge form exists (177..183, 225, 289..290,
+// 317..318, 353..367 tokens on 132 SMs) the 2-D form runs: the count leaves out the second kernel and its pair round trip.
+// Level 2 only. AF3_GT_NOSPLIT=0: the count alone
+inline bool gtNeverSplit() { static const bool on = !(getenv("AF3_GT_NOSPLIT") && !atoi(getenv("AF3_GT_NOSPLIT"))); return on && lfmath::allowApprox2(); }
 inline bool willGath8Trans(int n, const half* Wout) {
   static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
   static const bool edgeEnabled = !getenv("AF3_GOUT_TRANS_EDGE") || atoi(getenv("AF3_GOUT_TRANS_EDGE")) != 0;
@@ -3081,7 +3085,7 @@ inline bool willGath8Trans(int n, const half* Wout) {
   const bool edgeShape = edgeEnabled && rem > 0 && (rem <= 16 || (e32On && rem <= 32) || e48) && n >= 64;
   const bool useEdge = edgeShape && (((edgeWaves < fWaves || (edgeWaves == fWaves && n >= 256)) && edgeWaves * 100 <= tWaves * 110) ||
                                      (edgeOverUnfused && fWaves * 100 > tWaves * 110));
-  if (!useEdge && fWaves * 100 > tWaves * 110) return false;
+  if (!useEdge && fWaves * 100 > tWaves * 110 && !gtNeverSplit()) return false;
   bool use3 = false;
   if (useEdge) {
     const int er = (rem <= 16 || e48) ? 4 : 2;
@@ -3123,7 +3127,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     const bool edgeShape = edgeEnabled && rem > 0 && (rem <= 16 || (e32On && rem <= 32) || e48) && n >= 64;
     const bool useEdge = edgeShape && (((edgeWaves < fWaves || (edgeWaves == fWaves && n >= 256)) && edgeWaves * 100 <= tWaves * 110) ||
                                        (edgeOverUnfused && fWaves * 100 > tWaves * 110));
-    if (!useEdge && fWaves * 100 > tWaves * 110) return false;
+    if (!useEdge && fWaves * 100 > tWaves * 110 && !gtNeverSplit()) return false;
     FUSE_TRANS.active = true;
     FUSE_TRANS.useEdge = useEdge;
   } else if (!FUSE_TRANS.active) return false;

@@ -267,7 +267,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8, bool who
   const int qt1 = (n + BQ - 1) / BQ;
   if (qt1 < 4) return pl;
   if (!k8) {
-    if (n < (s600_4x2 ? std::min(577, s16StreamLo()) : 641) || n > flFastMax(false)) return pl;
+    if ((n < (s600_4x2 ? std::min(577, s16StreamLo()) : 641) && !(s600_4x2 && streamLow(n))) || n > flFastMax(false)) return pl;
     if (s16Hole() && n >= 705 && n <= 768) return pl;
     static const bool lbOn = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
     if (lbOn && n >= 769 && n <= 832) return pl;
@@ -9576,7 +9576,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                            (qt1 == 5 || qt1 == 7 || qt1 == 9);
         static const bool s600_4x2 = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
         // (the 16-bit use only steps aside for the stream window's low end: 'mixed' is read again by the 8-bit branch below)
-        if (mixed && p.noGate && !GATE_OUT.k8 && !(s600_4x2 && n >= s16StreamLo() && n <= 576)) {
+        if (mixed && p.noGate && !GATE_OUT.k8 && !(s600_4x2 && ((n >= s16StreamLo() && n <= 576) || streamLow(n)))) {
           if ((qt1 == 9 || qt1 == 5) && (n - 1) % BK < 16) {
             // FIXED16 / FIXED5 (!K8 && !Q8): reuse unused mk8 (tail K/V {32,16,1} SW64) and mq8 (qt1==9 tail bias {16,64,1} SW32).
             p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
@@ -9645,7 +9645,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         static const int  longEfEnv = getenv("AF3_LONG_EF") ? atoi(getenv("AF3_LONG_EF")) : 0;
         static const bool s16_4x2Env = !(getenv("AF3_FL_S16_4X2") && !atoi(getenv("AF3_FL_S16_4X2")));
         if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 &&
-            n >= (s600_4x2 ? std::min(577, s16StreamLo()) : 641) && (n <= flFastMax(false) || (long4x2On && s16_4x2Env))) {
+            (n >= (s600_4x2 ? std::min(577, s16StreamLo()) : 641) || (s600_4x2 && streamLow(n))) && (n <= flFastMax(false) || (long4x2On && s16_4x2Env))) {
           const int last = (n - 1) % BK + 1;
           static const bool lbOn = (getenv("AF3_FL_LB") && atoi(getenv("AF3_FL_LB")));
           if (lbOn && n >= 769 && n <= 832 && (sms % 52 != 0 || rg4 % (sms / 52) == 0)) {
