@@ -1151,6 +1151,11 @@ inline void launchFp8Up(Params8& p, size_t rows, int sms) {
   if (!attrOld) { smemAttrNamed((glu90Fp8K<OUT8>), (size_t)SM_OLD, OUT8 ? "glu90::glu90Fp8K<e4m3>" : "glu90::glu90Fp8K<bf16>"); attrOld = true; }
   glu90Fp8K<OUT8><<<(unsigned)std::min(p.num_tiles, sms), NTHR, SM_OLD, STREAM>>>(p);
 }
+template <bool OUT8>
+inline void launchFp8Up(Params8& p, int C, size_t rows, int sms) {   // (the callers' form, in a build of one unit: cf-ef2's)
+  p.halfLast = LF_GLU_KTAIL && (C % F8_KC) == 64;
+  launchFp8Up<OUT8>(p, rows, sms);
+}
 #else
 void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream);
 void tu_launchFp8Up(bool out8, int C, Params8& p, size_t rows, int sms, cudaStream_t stream);
