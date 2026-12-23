@@ -4,7 +4,8 @@ acceptable interfaces (top-ranked sample, DockQ >= 0.23) must have its whole 95%
 
   python3 bench/foldbench/pool.py <default run>:<mode run> [<default run>:<mode run> ...]
 
-One pair of scored run folders (score.py's) per model. The interval is a paired percentile bootstrap: 20,000 resamples
+One pair of scored run folders (score.py's) per model; a model run at several seeds, one folder a seed, is
+<default>,<default>:<mode>,<mode>, its seeds' interfaces counted together and resampled with their target. The interval is a paired percentile bootstrap: 20,000 resamples
 of the targets within each model, both runs of a pair on the same targets, the models then pooled over interfaces."""
 import csv, os, sys
 import numpy as np
@@ -15,31 +16,39 @@ CUT, MARGIN, DRAWS = 0.23, -2.0, 20000
 
 
 def top(run):
-    """(target, chain, chain) -> DockQ of the sample the model ranks first (ties: the lowest seed, then sample)"""
-    best = {}
+    """(target, chain, chain) -> DockQ in the one sample the model ranks first of the target (ties: the lowest seed, then
+    sample); an interface that sample has no score for is reported, never taken from another sample"""
+    best, out, seen = {}, {}, set()
+    for r in csv.DictReader(open(os.path.join(run, "eval/run/prediction_reference.csv"))):
+        rank = (-float(r["ranking_score"]), int(float(r["seed"])), int(float(r["sample"])))
+        if r["pdb_id"] not in best or rank < best[r["pdb_id"]]: best[r["pdb_id"]] = rank
     for f in FILES:
         p = os.path.join(run, "eval/run/raw", f)
         if not os.path.exists(p): continue
         for r in csv.DictReader(open(p)):
-            if not r["dockq_score"] or not 0 <= float(r["dockq_score"]) <= 1: continue
             k = (r["pdb_id"], r["interface_chain_id_1"], r["interface_chain_id_2"])
-            rank = (-float(r["ranking_score"]), float(r["seed"]), float(r["sample"]))
-            if k not in best or rank < best[k][0]: best[k] = (rank, float(r["dockq_score"]))
-    return {k: v[1] for k, v in best.items()}
+            seen.add(k)
+            if (int(float(r["seed"])), int(float(r["sample"]))) != best[k[0]][1:]: continue
+            if r["dockq_score"] and 0 <= float(r["dockq_score"]) <= 1: out[k] = float(r["dockq_score"])
+    if seen - out.keys(): print(f"  {os.path.basename(run)}: no DockQ in the top sample for {len(seen - out.keys())} interfaces: {sorted(seen - out.keys())[:4]}")
+    return out
 
 
 def main(pairs):
     rng, models = np.random.default_rng(0), []
     for p in pairs:
         a, b = p.split(":")
-        A, B = top(a), top(b)
-        keys = sorted(A.keys() & B.keys())
-        if not keys: sys.exit(f"{p}: no interface scored in both")
-        if len(keys) != len(A.keys() | B.keys()):
-            print(f"  {os.path.basename(b)}: {len(A.keys() | B.keys()) - len(keys)} interfaces scored in one run only, left out")
+        a, b = a.split(","), b.split(",")
+        if len(a) != len(b): sys.exit(f"{p}: as many default runs as mode runs")
+        A, B = ({k + (i,): v for i, r in enumerate(rs) for k, v in top(r).items()} for rs in (a, b))
+        b = b[0]
+        keys = sorted(A.keys() | B.keys())
+        if not A.keys() & B.keys(): sys.exit(f"{p}: no interface scored in both")
+        if len(keys) != len(A.keys() & B.keys()):         # (an unscored one is no acceptable one: dropping it would hide a loss)
+            print(f"  {os.path.basename(b)}: {len(keys) - len(A.keys() & B.keys())} interfaces scored in one run only, counted as not acceptable in the other")
         targets = sorted({k[0] for k in keys}); at = {t: i for i, t in enumerate(targets)}
         x = np.zeros((len(targets), 3))                       # interfaces, acceptable by default, acceptable in the mode
-        for k in keys: x[at[k[0]]] += (1, A[k] >= CUT, B[k] >= CUT)
+        for k in keys: x[at[k[0]]] += (1, A.get(k, 0) >= CUT, B.get(k, 0) >= CUT)
         s = np.stack([x[rng.integers(len(x), size=(1000, len(x)))].sum(1) for _ in range(DRAWS // 1000)]).reshape(-1, 3)
         models.append((os.path.basename(b), x.sum(0), s))
     def line(name, t, s):
