@@ -101,7 +101,11 @@ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, co
 // the pair transition x += SwiGLU(LN(x) W1) W2 at C 128 through pairTransition8K's SwiGLU form; false where it does not apply
 inline bool transition8(float* x, size_t rows, int C, int I, const std::string& pre) {
   constexpr int WM = 8;
-  if (!on() || C != 128 || I % 32 || !fitsSmem(transition8Smem(WM))) return false;
+  // (--approx only, and never on a B200. Its e4m3 first product pushes pTM up: against the f16 kernel, OpenBind-0 on an L40S,
+  // three seeds, +0.015 over ten mid-confidence FoldBench proteins (up in 9) and +0.007 over ten more (up in 8). The f16
+  // kernel costs an L40S 1-2% of a fold; on a B200 its own (pair_tc5.cuh) is the faster of the two: OpenBind-0 at 1,000 tokens
+  // 3,338 -> 3,066 ms, five passes)
+  if (!on() || !haccAllowed() || ccMajor() == 10 || C != 128 || I % 32 || !fitsSmem(transition8Smem(WM))) return false;
   const E4& w1 = weight(pre + ".transition1#8", Wh(pre + ".transition1"), C, 2 * I);     // [2 I][C]: a's rows then b's
   launchTransition8(PAIR16, WM, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1.wt, Wh(pre + ".transition2"), rows, I,
                     w1.inv / XN_SCALE, STREAM);
