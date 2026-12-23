@@ -67,6 +67,6 @@ inline void stop(int top = 25) {
   printf("GPU kernel time %.1f ms over a %.1f ms span (%.0f%% busy):\n", busy / 1e6, span / 1e6, 100 * busy / span);
   for (int i = 0; i < (int)rows.size() && i < top; ++i)
     printf("  %8.2f ms %5.1f%% %7d  %s\n", rows[i].second.first / 1e6, 100 * rows[i].second.first / busy,
-           rows[i].second.second, rows[i].first.substr(0, 90).c_str());
+           rows[i].second.second, rows[i].first.c_str());
 }
 }  // namespace prof

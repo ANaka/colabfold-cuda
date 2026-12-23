@@ -2290,7 +2290,8 @@ def flash_expand(files, route):
         if "flFastMax(" in launch:
             require(c.count("inline int flFastMax(bool k8) {") == 1, "Unknown flFastMax definition")
             limit = block(c, "inline int flFastMax(bool k8) {", "\n}")
-    if level2 or "lfmath::allowApprox2()" in limit:
+    fun_chk = block(s, "template <int LAST>\ninline void " + STAGE_ROUTES[route][2][0] + "(", "\n}")
+    if level2 or "lfmath::allowApprox2()" in limit or "lfmath::allowApprox2()" in fun_chk:
         # Keep the optional C144 level distinct from a bare --approx.
         src += level2_guard(c)
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
@@ -2310,6 +2311,20 @@ def flash_expand(files, route):
         + block(s, "inline bool fillSplit16(", "\n}")
         + limit
     )
+    if any(k in fun_chk for k in ("flFz(", "flFzMode(", "flFrozen16(", "flFrozen8(")):
+        require(
+            s.count("constexpr int flFz(") == 1
+            and s.count("inline int flFzMode()") == 1
+            and s.count("inline bool flFrozen16(") == 1
+            and s.count("inline bool flFrozen8(") == 1,
+            "Unknown frozen-stream helper definitions in flash90.cuh",
+        )
+        src += (
+            block(s, "constexpr int flFz(", "}")
+            + block(s, "inline int flFzMode()", "}")
+            + block(s, "inline bool flFrozen16(", "\n}")
+            + block(s, "inline bool flFrozen8(", "\n}")
+        )
     if route in ("flash16", "flash16x2", "flash16x3"):
         src += flash_body_switches(s, STAGE_ROUTES[route][3][0])
     if route == "flash16" and "++BIAST16_LAUNCHES" in s:

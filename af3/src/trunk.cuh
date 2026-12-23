@@ -1159,7 +1159,7 @@ recycleEmbedK(__nv_bfloat16* pair, const float* __restrict__ left, const float* 
         float ss = (x01.x * x01.x + x01.y * x01.y) + (x23.x * x23.x + x23.y * x23.y);
 #pragma unroll
         for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-        const float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+        const float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
         const __half2 y01 = __floats2half2_rn((x01.x - mean) * inv * sc.x + of.x, (x01.y - mean) * inv * sc.y + of.y);
         const __half2 y23 = __floats2half2_rn((x23.x - mean) * inv * sc.z + of.z, (x23.y - mean) * inv * sc.w + of.w);
         uint2 yv; yv.x = *reinterpret_cast<const uint32_t*>(&y01); yv.y = *reinterpret_cast<const uint32_t*>(&y23);
@@ -1475,7 +1475,7 @@ tmplNormReluK(float* __restrict__ x0, size_t rows, const float* __restrict__ sca
   for (int k = 0; k < K; ++k) { sm += xv[k]; ss += xv[k] * xv[k]; }
 #pragma unroll
   for (int o = 16; o; o >>= 1) { sm += __shfl_xor_sync(~0u, sm, o); ss += __shfl_xor_sync(~0u, ss, o); }
-  float mean = sm / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+  float mean = sm / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
 #pragma unroll
   for (int k = 0; k < K; ++k) {
     int c = lane + k * 32;

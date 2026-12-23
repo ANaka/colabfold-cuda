@@ -467,7 +467,7 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
       barSync(1 + wg);
       if (wt == 0) {
         if (wg == 0) {
-          barArrive(d0 + st);
+          if (both) barArrive(d0 + st);              // (d0 is the second warpgroup's turn: no arrival where it has no row tile - CZ's review)
           if (!both && w + 2 < L) issueW(w + 2);     // (alone on this row-tile pair: refill here)
         } else if (w + 2 < L) issueW(w + 2);         // the stage's last reader refills it
         if (t == LY::NT - 1 && it + 1 < nItMe) issueA(it + 1);

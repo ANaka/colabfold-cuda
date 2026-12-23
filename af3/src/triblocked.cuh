@@ -18,7 +18,7 @@ __global__ void rect2LayerNormK(const float* pair, const float* mask, half* out,
   float s = 0, ss = 0;
   for (int c = lane; c < C; c += 32) { float v = x ? x[c] : 0.f; s += v; ss += v * v; }
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-  float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+  float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
   for (int c = lane; c < C; c += 32) out[row * C + c] = __float2half(((x ? x[c] : 0.f) - mean) * inv * scale[c] + offset[c]);
   if (lane == 0 && m) m[row] = p != SIZE_MAX ? (mask ? mask[p] : 1.f) : 0.f;
 }
@@ -50,7 +50,7 @@ __global__ void rect2CenterNormK(const float* prod, half* out, size_t q0, size_t
   if (ty == 0) {
     float a = 0, b = 0;
     for (int k = 0; k < 8; ++k) { a += ps[k][tx]; b += pss[k][tx]; }
-    float mu = a / C; mean[tx] = mu; inv[tx] = rsqrtf(b / C - mu * mu + 1e-5f);
+    float mu = a / C; mean[tx] = mu; inv[tx] = rsqrtf(fmaxf(b / C - mu * mu, 0.f) + 1e-5f);
   }
   __syncthreads();
   for (int ry = ty; ry < 32; ry += 8) {

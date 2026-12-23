@@ -3939,7 +3939,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const int w256 = ((((int)grows + 127) / 128) * 12 + sms - 1) / sms;
             const int w192x256 = (m192 * 12 + sms - 1) / sms;
             const int hybW = (16 * m192 - 3 * sms + 3) / 4;
-            if (p32 && qkv192x256 && sms >= 132 && m192 * 12 <= sms && w256 >= 2)
+            // (fable #755, ChatGPT #386, Claude q224) where the 192x192 form itself fits ONE round (m192 * 16 tiles on the
+            // card: rows 1,409..1,536 on 132 SMs = 282-307 tokens at five samples) it is taken instead of the 192x256
+            // form: 128 tiles of 192x192 against 96 of 192x256, a quarter less work on the busiest SM for the same
+            // round. The same kernels AF3_192X256=0 selects there, same bytes. AF3_192_ONE=0: the 192x256 form as before.
+            static const bool one192 = !(getenv("AF3_192_ONE") && !atoi(getenv("AF3_192_ONE")));
+            if (p32 && qkv192x256 && sms >= 132 && m192 * 12 <= sms && w256 >= 2 && !(one192 && qkv192_3wg && w192 == 1))
               dgemm90::launchF16Tile192x256_3Wg<4, 768>(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, liveRows);
             else if (p32 && qkv192_3wg && sms >= 132 && w192 <= (af3W192Three() ? 3 : 2) && w192 < w256) {
               if (ws192 && (af3W192Three() ? w192 >= 2 : w192 == 2))

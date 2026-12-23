@@ -415,6 +415,20 @@ static_assert(sizeof(CUtensorMap) == 128 &&
                (alignof(CUtensorMap) == 128 && sizeof(Params) == 1152)),
               "fl90::Params size");
 
+// (#756) The run-time switches of the 4-row stream kernels hold one value on nearly every call. An instance with EXPF = EXP_FMA + 100
+// has them as literals: same arithmetic, same bytes, 15-35% fewer instructions in the 96-register bodies. Taken only when every field of
+// the call has that value; any other call (the confidence head's last block, a switch turned by hand) runs the ordinary instance.
+// p.kv8p stays a run-time read in the 8-bit consumers: as a literal there ptxas serialises the products (17 -> 48 waits, 1,400
+// tokens +92 ms). AF3_FL_FZ: 1 the 16-bit kernels, 2 the 8-bit one, 3 both, 0 off.
+constexpr int flFz(int ef) { return (ef == 24 || ef == 26 || ef == 28 || ef == 30) ? ef + 100 : ef; }
+inline int flFzMode() { static const int v = getenv("AF3_FL_FZ") ? atoi(getenv("AF3_FL_FZ")) : 3; return v; }
+inline bool flFrozen16(const Params& p, bool stream) {   // (stream: 4x3 / 4x4, which also read kvf and bHint)
+  return (flFzMode() & 1) && p.use195 && !p.use246 && p.qPre && (!stream || (p.kvf == 0 && p.bHint == 1));
+}
+inline bool flFrozen8(const Params& p, int last) {
+  return (flFzMode() & 2) && p.use195 && !p.use246 && p.kvf == 1 && p.k8t && p.kv8p && !p.bHint && p.out8 && (last <= 32 || (p.qHint == 1 && p.qOrd == 1));
+}
+
 inline void fillTailBal(Params& p, int sms, int w, int qtp, int nFull) {
   p.tailP = 0x7fffffff;
   static const bool on = !(getenv("AF3_FL_TAIL_BAL") && !atoi(getenv("AF3_FL_TAIL_BAL")));
@@ -888,18 +902,30 @@ FL90_DEVI uint32_t evalExpH2(uint32_t d) {
 // Computes 16 * 2^(S - (c + 1)) directly from raw score pair S and exact b = fma.rn.f16x2(-c, 2^-18, 1152*2^-24) (0x0480, c = ceil(max)).
 // Fable S1: explicit shf.l.clamp.b32 routes all 16 shifts to Unit L (SHF.L.U32.HI) instead of ptxas emitting 12 IMAD.SHL on Unit M
 // (100% bit-identical to r << 4; -20.6/-15.5/-22.3 ms on 1000/1200/1400 GH200 #2).
+// (#745 P6, compile-time literal variant): P6=true keeps 4 mantissa bits in P (16*(s-c+18)<<6) on 16-bit --approx=2;
+// P6=false is the exact P4 (6 mantissa bits) fold used everywhere else (approx 0/1, 8-bit, holds/redos, AF3_P6_16=0).
+template <bool P6 = false>
 FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
   uint32_t r, q;
-  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00400040u), "r"(b));
-  asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(q) : "r"(r));
+  if constexpr (P6) {
+    asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00100010u), "r"(b));
+    asm("shf.l.clamp.b32 %0, 0, %1, 6;" : "=r"(q) : "r"(r));
+  } else {
+    asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00400040u), "r"(b));
+    asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(q) : "r"(r));
+  }
   return q;
 }
 // Fable / ChatGPT #230 (integer peak): x is the row's INTEGER peak c = ceil(row maximum), and the addend is 1216 - 64 = 0x0480, so the
 // fold sits one unit above c (1..2 above the true maximum: fewer rescales) and b = (1152 - 64 c) x 2^-24 is exact for every |c| <= 1025
-// (a multiple of 64; the old 0x04be on a raw peak rounded).
+// (a multiple of 64; the old 0x04be on a raw peak rounded). For P6, b = (288 - 16 c) x 2^-24 is exact for every |c| <= 1025.
+template <bool P6 = false>
 FL90_DEVI uint32_t foldB192s(uint32_t x) {
   uint32_t b;
-  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80408040u), "r"(0x04800480u));
+  if constexpr (P6)
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80108010u), "r"(0x01200120u));
+  else
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80408040u), "r"(0x04800480u));
   return b;
 }
 // ChatGPT #279: 4-op two-phase piecewise-linear exp2 for FP32-accum flash90K / streamRows16_D16_4x2K (0.655 pp interior TV).
@@ -923,7 +949,7 @@ FL90_DEVI uint32_t ex2h2Fold279(uint32_t s, uint32_t b) {
 // a softmax step (140 -> 56 in streamRows16_4x4K), HGMMA / DEPBAR unchanged. GH200 warm trunk, --approx 16b: 1400 -0.28%,
 // 1000 -0.56%, 600 -0.15%. The 8-bit kernels were neutral (left as they were), and the same change LOSES with the native exps
 // (plain 1400 16b +0.38%, 1000 +0.78%): their longer exps want the per-quartet overlap.
-template <bool IS_FIRST, int N, bool ONE_FENCE = false>
+template <bool IS_FIRST, int N, bool ONE_FENCE = false, bool P6 = false>
 FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
                              __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
                              uint32_t startBaseS, uint32_t startStepS, float thOff = 4.5f) {
@@ -968,7 +994,7 @@ FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
       acc.scaleH(__low2half2(sch), __high2half2(sch));
     }
     threshold = __hadd2(cNew, kOff);
-    bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
+    bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
     peaks = cNew;
   }
   const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
@@ -977,10 +1003,10 @@ FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
   acc.fence();
   auto doKk = [&](auto kkTag) __attribute__((always_inline)) {
     constexpr int kk = decltype(kkTag)::value;
-    S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-    S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-    S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-    S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+    S[4 * kk + 0] = ex2h2Fold192s<P6>(S[4 * kk + 0], b0);
+    S[4 * kk + 2] = ex2h2Fold192s<P6>(S[4 * kk + 2], b0);
+    S[4 * kk + 1] = ex2h2Fold192s<P6>(S[4 * kk + 1], b1);
+    S[4 * kk + 3] = ex2h2Fold192s<P6>(S[4 * kk + 3], b1);
     asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
     if constexpr (!ONE_FENCE) {
       wgFence();
@@ -3640,6 +3666,8 @@ template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool
 __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 2;
+  constexpr bool P6 = (EXP_FMA == 28);
+  constexpr int EF = P6 ? 24 : EXP_FMA;
   constexpr int KV_ROW = BK * D * 4;              // 8192 B (4096 K + 4096 V)
   constexpr int STG = 2 * BIAS_B + 4 * KV_ROW;    // 49152 B/stage (2 bias + 4 rows K/V)
   constexpr int Q_TILE = 4 * BQ * D * 2;          // 16384 B (4 rows x 64x32 half)
@@ -3662,7 +3690,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((PV_HACC && EXP_FMA == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((PV_HACC && EXP_FMA == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -3798,7 +3826,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + rOff) * p.outRowStride
                                     + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
           if constexpr (PV_HACC) {
-            if (acc.overflowed(side) || (EXP_FMA == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(p.pvOvf, 1u); }
+            if (acc.overflowed(side) || (EF == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(p.pvOvf, 1u); }
           }
         }
       }
@@ -3853,8 +3881,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         auto softmaxPV0 = [&](int s, uint32_t (&S)[16], auto firstTag, auto widthTag) {
           constexpr bool IS_FIRST = decltype(firstTag)::value;
           constexpr int N = decltype(widthTag)::value;
-          if constexpr (EXP_FMA == 24 && PV_HACC) {
-            softmaxPV192s<IS_FIRST, N, true>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
+          if constexpr (EF == 24 && PV_HACC) {
+            softmaxPV192s<IS_FIRST, N, true, P6>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
             return;
           }
           constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -3942,7 +3970,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         continue;
       }
     }
-    constexpr bool BS4X2 = (PV_HACC && EXP_FMA == 24 && AF3_BS16);
+    constexpr bool BS4X2 = (PV_HACC && EF == 24 && AF3_BS16);
     if (!p.qPre) {       // (QH)
       scaleQTile(q0Off);
       scaleQTile(q0Off + Q_TILE);
@@ -4012,8 +4040,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
                          __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad, auto firstTag, auto widthTag) {
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
-      if constexpr (EXP_FMA == 24 && PV_HACC) {
-        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, vStartBase, startStepS, p.use195 ? 8.5f : 4.5f);
+      if constexpr (EF == 24 && PV_HACC) {
+        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, vStartBase, startStepS, p.use195 ? 8.5f : 4.5f);
         return;
       }
       constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -4188,8 +4216,10 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
     trunkPdlLaunchMask<3>(trunkPdlMask(false, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
+  static const bool p6Off = getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"));
   auto goEf = [&](auto rhTag, auto soloTag) {
-    if (useHacc == 3 && lfmath::allowApprox()) go(rhTag, std::integral_constant<int, 24>{}, soloTag, std::true_type{});
+    if (useHacc == 3 && lfmath::allowApprox2() && !p6Off) go(rhTag, std::integral_constant<int, 28>{}, soloTag, std::true_type{});
+    else if (useHacc == 3 && lfmath::allowApprox())       go(rhTag, std::integral_constant<int, 24>{}, soloTag, std::true_type{});
     else if (useHacc == 2)                     go(rhTag, std::integral_constant<int, 16>{}, soloTag, std::true_type{});
     else if (useHacc == 1)                     go(rhTag, std::integral_constant<int, 14>{}, soloTag, std::true_type{});
     else if (s16Ef == 14)  go(rhTag, std::integral_constant<int, 14>{}, soloTag, std::false_type{});
@@ -4211,10 +4241,13 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
 }
 // 16-bit R=4 rows x TQ=3 query tiles (enabled by PV_HACC: S(16) + 3*PVAcc<true>(30) = 46 regs < 56 FP32 4x2).
 // NST=3, QSLOTS=1, 223,296 B SMEM; decomposes qt1 = 3*nTrip + 2*nPair (zero dummy tiles, -20%..-30% KV passes across 600..1400).
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 16>
+template <int LAST, bool ROW_HEADS, int EXPF = 16>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constant__ Params p) {
+  constexpr int EXP_FMA = EXPF % 100; constexpr bool FZ = EXPF >= 100;   // (#756: see flFrozen16 / flFrozen8)
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 1;
+  constexpr bool P6 = (EXP_FMA == 28);
+  constexpr int EF = P6 ? 24 : EXP_FMA;
   constexpr int KV_ROW = BK * D * 4;               // 8192 B (4096 K + 4096 V)
   constexpr int STG = 3 * BIAS_B + 4 * KV_ROW;     // 57344 B/stage (3 bias + 4 rows K/V)
   constexpr int Q_TILE = 4 * BQ * D * 2;           // 16384 B (4 rows x 64x32 half)
@@ -4240,7 +4273,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EXP_FMA == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((EXP_FMA == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? ((FZ ? true : p.use195) ? 0x1c001c00u : 0x2c002c00u) : ((EXP_FMA == 0 && (FZ ? false : p.use246)) ? 0x2c002c00u : 0x3c003c00u);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -4278,7 +4311,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     // (fable #673, as in streamRows16_4x4K: keep the bias plane in L2 while the K / V stream passes)
     auto tma3B = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
-      if (p.bHint) {
+      if ((FZ ? 1 : p.bHint)) {
         asm volatile("{\n .reg .b64 pol;\n createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
                      " cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], pol;\n}\n"
                      :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
@@ -4311,9 +4344,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         kvPre = 0;
         {   // KV-first: the next item's first stages, into their ordinary slots, before the wait for the query slot
           int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-          if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+          if ((FZ ? 0 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
             const uint32_t stgBytesN = pairN ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
-            const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+            const int lim = (FZ ? 0 : p.kvf) < NST - 1 ? (FZ ? 0 : p.kvf) : NST - 1;
 #pragma unroll 1
             for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
               const int s = (int)(u % NST);
@@ -4343,7 +4376,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 #else
     false
 #endif
-    && EXP_FMA == 24);
+    && EF == 24);
   const uint32_t q0Off = USE_BS16_4X3 ? 0u : (O_Q + (uint32_t)wg * 4096u);
   const uint32_t q0Addr = USE_BS16_4X3 ? 0u : __shfl_sync(~0u, smBase + q0Off, 0);
   const uint32_t q1Addr = USE_BS16_4X3 ? 0u : (q0Addr + Q_TILE), q2Addr = USE_BS16_4X3 ? 0u : (q0Addr + 2u * Q_TILE);
@@ -4377,7 +4410,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
       }
     };
-    if (!p.qPre) {       // (QH)
+    if (!(FZ ? true : p.qPre)) {       // (QH)
       if constexpr (USE_BS16_4X3) {
         if (isPair) {
           const uint32_t bsTq = (uint32_t)(wg >> 1), rA = (uint32_t)((wg & 1) * 2);
@@ -4419,7 +4452,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)rowIdx * p.outRowStride
                                     + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
           bad |= expCarry2(acc.sideSum(r, side));
-          if constexpr (EXP_FMA == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
+          if constexpr (EF == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
         }
       }
       if (bad & 0x80008000u) { atomicExch(p.pvOvf, 1u); }
@@ -4481,7 +4514,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = p.use195 ? 8.5f : 4.5f;
+          const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -4498,7 +4531,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
             acc.scaleH(__low2half2(sch), __high2half2(sch));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
         }
         const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
         const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -4512,10 +4545,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         acc.fence();
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
-          S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-          S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-          S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-          S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+          S[4 * kk + 0] = ex2h2Fold192s<P6>(S[4 * kk + 0], b0);
+          S[4 * kk + 2] = ex2h2Fold192s<P6>(S[4 * kk + 2], b0);
+          S[4 * kk + 1] = ex2h2Fold192s<P6>(S[4 * kk + 1], b1);
+          S[4 * kk + 3] = ex2h2Fold192s<P6>(S[4 * kk + 3], b1);
           asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         }
         wgFence();
@@ -4544,7 +4577,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = p.use195 ? 8.5f : 4.5f;
+          const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -4561,7 +4594,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
             acc.scaleH(__low2half2(sch), __high2half2(sch));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
         }
         wgWait0(); fenceR(C); accPrev.fence();                 // (PV0 retired: C and the first row's accumulator are free)
         loadBiasT(1, t, s, C, W64, std::false_type{});
@@ -4573,10 +4606,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         acc.fence();
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
-          S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-          S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-          S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-          S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+          S[4 * kk + 0] = ex2h2Fold192s<P6>(S[4 * kk + 0], b0);
+          S[4 * kk + 2] = ex2h2Fold192s<P6>(S[4 * kk + 2], b0);
+          S[4 * kk + 1] = ex2h2Fold192s<P6>(S[4 * kk + 1], b1);
+          S[4 * kk + 3] = ex2h2Fold192s<P6>(S[4 * kk + 3], b1);
           asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         }
         fenceR(C); wgFence();
@@ -4749,8 +4782,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
                          __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad, auto firstTag, auto widthTag) {
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
-      if constexpr (EXP_FMA == 24) {
-        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
+      if constexpr (EF == 24) {
+        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? 8.5f : 4.5f);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -4766,7 +4799,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           const float2 of = __half22float2(peaks);
           acc.scale(exp2f(of.x - nf.x), exp2f(of.y - nf.y));
         }
-        const float th246 = (EXP_FMA == 0 && p.use246) ? 8.5f : 4.5f;   // (#246)
+        const float th246 = (EXP_FMA == 0 && (FZ ? false : p.use246)) ? 8.5f : 4.5f;   // (#246)
         threshold = __halves2half2(__float2half_rd(nf.x + th246), __float2half_rd(nf.y + th246));
         peaks = both;
       }
@@ -4889,11 +4922,19 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
     auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+    if constexpr (flFz(decltype(efTag)::value) >= 100) if (flFrozen16(ps, true)) {
+      auto frozen = streamRows16_4x3K<LAST, decltype(rhTag)::value, flFz(decltype(efTag)::value)>;
+      static LF_TLS bool readyFz = false;
+      if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFz = true; }
+      kernel = frozen;
+    }
     trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
+  static const bool p6Off = getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"));
   auto goEf = [&](auto rhTag) {
-    if (!approxExpAllowed())                     go(rhTag, std::integral_constant<int, 0>{});
-    else if (mode == 3 && lfmath::allowApprox()) go(rhTag, std::integral_constant<int, 24>{});
+    if (!approxExpAllowed())                                go(rhTag, std::integral_constant<int, 0>{});
+    else if (mode == 3 && lfmath::allowApprox2() && !p6Off) go(rhTag, std::integral_constant<int, 28>{});
+    else if (mode == 3 && lfmath::allowApprox())            go(rhTag, std::integral_constant<int, 24>{});
     else if (mode == 1)                          go(rhTag, std::integral_constant<int, 14>{});
     else                                         go(rhTag, std::integral_constant<int, 16>{});
   };
@@ -4905,12 +4946,14 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
 // exchanged and read by ldmatrix.trans, as streamRows8_4x4K's BT form does)
 // (fable, ChatGPT #676: HPAIR = the row-major items with heads 0 + 1 in one sweep over the row groups and 2 + 3 in the next - same
 // (row group, head, query tile) items, other order; a wave then holds two heads' bias and K / V instead of four. Host: headPairOn)
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, bool SPLIT = false, bool BT = false, bool HPAIR = false, bool QPK = false>
+template <int LAST, bool ROW_HEADS, int EXPF = 16, bool SPLIT = false, bool BT = false, bool HPAIR = false, bool QPK = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
+  constexpr int EXP_FMA = EXPF % 100; constexpr bool FZ = EXPF >= 100;   // (#756: see flFrozen16 / flFrozen8)
 #if LF_FL90
-  static_assert(!HPAIR || (ROW_HEADS && !SPLIT && !BT && EXP_FMA == 24), "HPAIR: the plain row-major EF24 body only");
-  constexpr bool P8 = (EXP_FMA == 26);
-  constexpr int EF = P8 ? 24 : EXP_FMA;
+  static_assert(!HPAIR || (ROW_HEADS && !SPLIT && !BT && (EXP_FMA == 24 || EXP_FMA == 28)), "HPAIR: the plain row-major EF24 body only");
+  constexpr bool P6 = (EXP_FMA == 28 || EXP_FMA == 30);
+  constexpr bool P8 = (EXP_FMA == 26 || EXP_FMA == 30);
+  constexpr int EF = (P8 || P6) ? 24 : EXP_FMA;
   constexpr int D = 32, NST = 2, QSLOTS = 1;
   constexpr int KV_ROW = BK * D * 4;               // 8192 B (4096 K + 4096 V)
   constexpr int STG = (P8 ? 6 : 4) * BIAS_B + 4 * KV_ROW; // 81920 B (P8: 2B+KVB/2B+KVA) or 65536 B
@@ -4943,7 +4986,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((EF == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? ((FZ ? true : p.use195) ? 0x1c001c00u : 0x2c002c00u) : ((EF == 0 && (FZ ? false : p.use246)) ? 0x2c002c00u : 0x3c003c00u);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -5050,9 +5093,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             if constexpr (LAST != 64) {
               kvPre = 0;
               int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-              if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+              if ((FZ ? 0 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
                 const uint32_t bBytesN = pairN ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) : (uint32_t)(4 * BIAS_B);
-                const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+                const int lim = (FZ ? 0 : p.kvf) < NST - 1 ? (FZ ? 0 : p.kvf) : NST - 1;
 #pragma unroll 1
                 for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
                   const int s = (int)(u % NST);
@@ -5069,7 +5112,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           }
           };
           if constexpr (HPAIR) feedB(std::true_type{});
-          else if (p.bHint) feedB(std::true_type{});
+          else if ((FZ ? 1 : p.bHint)) feedB(std::true_type{});
           else feedB(std::false_type{});
         } else if (pt == 32) {
           uint32_t u = 0; int kvPre = 0;
@@ -5089,9 +5132,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             if constexpr (LAST != 64) {
               kvPre = 0;
               int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-              if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+              if ((FZ ? 0 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
                 const uint32_t kvBytesN = (P8 && pairN) ? (uint32_t)(8 * KV_ROW) : kvBytes4;
-                const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+                const int lim = (FZ ? 0 : p.kvf) < NST - 1 ? (FZ ? 0 : p.kvf) : NST - 1;
 #pragma unroll 1
                 for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
                   const int s = (int)(u % NST);
@@ -5173,10 +5216,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           //  excluding LAST==64 restores STACK:0 byte-identical SASS to C117 while keeping -14.1 ms at 1000 16p LAST==48.)
           kvPre = 0;
           int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-          if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+          if ((FZ ? 0 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
             const uint32_t stgBytesN = P8 ? (pairN ? (uint32_t)(2 * BIAS_B + 8 * KV_ROW) : (uint32_t)(4 * BIAS_B + 4 * KV_ROW))
                                           : (pairN ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG);
-            const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+            const int lim = (FZ ? 0 : p.kvf) < NST - 1 ? (FZ ? 0 : p.kvf) : NST - 1;
 #pragma unroll 1
             for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
               const int s = (int)(u % NST);
@@ -5195,7 +5238,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       }
       };
       if constexpr (HPAIR) feedS(std::true_type{});
-      else if (p.bHint) feedS(std::true_type{});
+      else if ((FZ ? 1 : p.bHint)) feedS(std::true_type{});
       else feedS(std::false_type{});
     }
     return;
@@ -5248,7 +5291,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
       }
     };
-    if (!p.qPre) {       // (QH)
+    if (!(FZ ? true : p.qPre)) {       // (QH)
       if ((P8 || !isPair) && USE_BS16) {
         const uint32_t qBsOff = O_Q + (uint32_t)wg * Q_TILE;
         scaleQTile(qBsOff);
@@ -5384,7 +5427,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-        const float thOff = p.use195 ? 8.5f : 4.5f;
+        const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
         const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
         __half2 cOld = kLow;
         if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -5401,7 +5444,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           acc.scaleH(__low2half2(sch), __high2half2(sch));
         }
         threshold = __hadd2(cNew, kOff);
-        bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
+        bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
         peaks = cNew;
       }
       // 2. Issue 4x LDSM for next Q-tile RIGHT BEFORE 16x ex2h2Fold192s + 4x PV!
@@ -5415,10 +5458,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       acc.fence();
 #pragma unroll
       for (int kk = 0; kk < N / 16; ++kk) {
-        S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-        S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-        S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-        S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+        S[4 * kk + 0] = ex2h2Fold192s<P6>(S[4 * kk + 0], b0);
+        S[4 * kk + 2] = ex2h2Fold192s<P6>(S[4 * kk + 2], b0);
+        S[4 * kk + 1] = ex2h2Fold192s<P6>(S[4 * kk + 1], b1);
+        S[4 * kk + 3] = ex2h2Fold192s<P6>(S[4 * kk + 3], b1);
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
       }
       wgFence();
@@ -5435,8 +5478,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                          __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad, auto firstTag, auto widthTag) __attribute__((always_inline)) {
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
-      if constexpr (EXP_FMA == 24) {
-        softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
+      if constexpr (EXP_FMA == 24 || EXP_FMA == 28) {
+        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? 8.5f : 4.5f);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -5452,7 +5495,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           const float2 of = __half22float2(peaks);
           acc.scale(exp2f(of.x - nf.x), exp2f(of.y - nf.y));
         }
-        const float th246 = (EXP_FMA == 0 && p.use246) ? 8.5f : 4.5f;   // (#246)
+        const float th246 = (EXP_FMA == 0 && (FZ ? false : p.use246)) ? 8.5f : 4.5f;   // (#246)
         threshold = __halves2half2(__float2half_rd(nf.x + th246), __float2half_rd(nf.y + th246));
         peaks = both;
       }
@@ -5538,7 +5581,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
             both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
             both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-            const float thOff = p.use195 ? 8.5f : 4.5f;
+            const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
             const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
             __half2 cOld = kLow;
             if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -5555,7 +5598,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               acc.scaleH(__low2half2(sch), __high2half2(sch));
             }
             threshold = __hadd2(cNew, kOff);
-            bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
+            bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
           }
           const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
           const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -5563,10 +5606,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           acc.fence();
 #pragma unroll
           for (int kk = 0; kk < N / 16; ++kk) {
-            S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-            S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-            S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-            S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+            S[4 * kk + 0] = ex2h2Fold192s<P6>(S[4 * kk + 0], b0);
+            S[4 * kk + 2] = ex2h2Fold192s<P6>(S[4 * kk + 2], b0);
+            S[4 * kk + 1] = ex2h2Fold192s<P6>(S[4 * kk + 1], b1);
+            S[4 * kk + 3] = ex2h2Fold192s<P6>(S[4 * kk + 3], b1);
             asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
           }
           wgFence();
@@ -5644,7 +5687,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       loadQK_Q(0, 0, curS, curPh, carry, W64, std::false_type{});
       wgWait0(); fenceR(carry);
       auto runStep3 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
-        if constexpr (EXP_FMA == 24) {
+        if constexpr (EXP_FMA == 24 || EXP_FMA == 28) {
           softmaxPVPreB(1, t, curS, carry, next, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW, curLast);
           wgWait0(); fenceR(carry); fenceR(next); a0.fence();
           softmaxPVPreB(2, t, curS, next, carry, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW, curLast);
@@ -5741,7 +5784,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const uint32_t sBaseR = startBaseBs + (uint32_t)r * startStepR;
         if constexpr (!BS16_INTERLEAVE) {
           uint32_t ovfTmp = 0u;
-          softmaxPV192s<IS_FIRST, N, true>(s, S, acc, peaks, threshold, bFold, ovfTmp, sBaseR, startStepS, p.use195 ? 8.5f : 4.5f);
+          softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfTmp, sBaseR, startStepS, (FZ ? true : p.use195) ? 8.5f : 4.5f);
           if (ovfTmp) {
             if (ovfTmp & 0x00008000u) ovfPack |= (1u << (2 * r));
             if (ovfTmp & 0x80000000u) ovfPack |= (2u << (2 * r));
@@ -5755,7 +5798,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = p.use195 ? 8.5f : 4.5f;
+          const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -5772,7 +5815,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             acc.scaleH(__low2half2(sch), __high2half2(sch));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
         }
         const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
         const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -5787,10 +5830,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           for (int g2 = 0; g2 < N / 16; g2 += 2) {
 #pragma unroll
             for (int kk = g2; kk < g2 + 2 && kk < N / 16; ++kk) {
-              S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-              S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-              S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-              S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+              S[4 * kk + 0] = ex2h2Fold192s<P6>(S[4 * kk + 0], b0);
+              S[4 * kk + 2] = ex2h2Fold192s<P6>(S[4 * kk + 2], b0);
+              S[4 * kk + 1] = ex2h2Fold192s<P6>(S[4 * kk + 1], b1);
+              S[4 * kk + 3] = ex2h2Fold192s<P6>(S[4 * kk + 3], b1);
               asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
             }
             wgFence();
@@ -5803,10 +5846,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         } else {
 #pragma unroll
           for (int kk = 0; kk < N / 16; ++kk) {
-            S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-            S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-            S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-            S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+            S[4 * kk + 0] = ex2h2Fold192s<P6>(S[4 * kk + 0], b0);
+            S[4 * kk + 2] = ex2h2Fold192s<P6>(S[4 * kk + 2], b0);
+            S[4 * kk + 1] = ex2h2Fold192s<P6>(S[4 * kk + 1], b1);
+            S[4 * kk + 3] = ex2h2Fold192s<P6>(S[4 * kk + 3], b1);
             asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
             wgFence();
             const uint64_t vd = vdMin + (uint64_t)((uint32_t)(3 - r) * VD_RDN + (uint32_t)(3 - kk) * VD_DN);
@@ -5939,7 +5982,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                 __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
                 both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
                 both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-                const float thOff = p.use195 ? 8.5f : 4.5f;
+                const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
                 const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
                 __half2 cOld = kLow;
                 if constexpr (!IS_FIRST) { cOld = __hsub2(thresh2, kOff); both = __hmax2_nan(both, cOld); }
@@ -5956,7 +5999,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                   a2.scaleH(__low2half2(sch), __high2half2(sch));
                 }
                 thresh2 = __hadd2(cNew, kOff);
-                bFold2 = foldB192s(asU32(__hmax2(cNew, kLow)));
+                bFold2 = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
               }
               const uint32_t b0 = asU32(__low2half2(asH2(bFold2)));
               const uint32_t b1 = asU32(__high2half2(asH2(bFold2)));
@@ -5966,10 +6009,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               a2.fence(); fenceR(biasReg);
 #pragma unroll
               for (int kk = 0; kk < N / 16; ++kk) {
-                carry[4 * kk + 0] = ex2h2Fold192s(carry[4 * kk + 0], b0);
-                carry[4 * kk + 2] = ex2h2Fold192s(carry[4 * kk + 2], b0);
-                carry[4 * kk + 1] = ex2h2Fold192s(carry[4 * kk + 1], b1);
-                carry[4 * kk + 3] = ex2h2Fold192s(carry[4 * kk + 3], b1);
+                carry[4 * kk + 0] = ex2h2Fold192s<P6>(carry[4 * kk + 0], b0);
+                carry[4 * kk + 2] = ex2h2Fold192s<P6>(carry[4 * kk + 2], b0);
+                carry[4 * kk + 1] = ex2h2Fold192s<P6>(carry[4 * kk + 1], b1);
+                carry[4 * kk + 3] = ex2h2Fold192s<P6>(carry[4 * kk + 3], b1);
                 asm volatile("" : "+r"(carry[4 * kk + 0]), "+r"(carry[4 * kk + 1]), "+r"(carry[4 * kk + 2]), "+r"(carry[4 * kk + 3]) :: "memory");
                 wgFence();
                 const uint64_t vd = vdMin + (uint64_t)(1u * VD_RDN + (uint32_t)(3 - kk) * VD_DN);
@@ -6068,7 +6111,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       wgWait0(); fenceR(carry);
       // (four query tiles: carry / next alternate, so the next step's first tile lands in carry with no copy)
       auto runStep4 = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
-        if constexpr (EXP_FMA == 24) {
+        if constexpr (EXP_FMA == 24 || EXP_FMA == 28) {
           softmaxPVPreB(1, t, curS, carry, next, a0, peaks0, thresh0, bFold0, ovfBad0, firstTag, curW, curLast);
           wgWait0(); fenceR(carry); fenceR(next); a0.fence();
           softmaxPVPreB(2, t, curS, next, carry, a1, peaks1, thresh1, bFold1, ovfBad1, firstTag, curW, curLast);
@@ -6125,16 +6168,25 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
   ps.mProd = flMultiProd48(ps.n) ? 1 : 0;   // (#723)
   ps.bHint = (uint8_t)(biasHintMode() & 1);   // (fable #673)
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
+  static const bool p6Off = getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"));
+  const bool useP6 = lfmath::allowApprox2() && !p6Off;
   constexpr size_t SMEM = 198656 + 6 * 8;
   auto goSplit = [&](auto efTag) {
     auto kernel = streamRows16_4x4K<LAST, true, decltype(efTag)::value, true>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+    if constexpr (flFz(decltype(efTag)::value) >= 100) if (flFrozen16(ps, true)) {
+      auto frozen = streamRows16_4x4K<LAST, true, flFz(decltype(efTag)::value), true>;
+      static LF_TLS bool readyFz = false;
+      if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFz = true; }
+      kernel = frozen;
+    }
     trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   if constexpr (LAST == 48) {
     if (!ps.qHp && useRh && (!approxExpAllowed() || (mode == 3 && lfmath::allowApprox())) && fillSplit16(ps, sms, qt1)) {
       if (!approxExpAllowed()) goSplit(std::integral_constant<int, 0>{});
+      else if (useP6)          goSplit(std::integral_constant<int, 28>{});
       else                     goSplit(std::integral_constant<int, 24>{});
       return;
     }
@@ -6146,15 +6198,26 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
       constexpr size_t SMEM_P8 = 231424 + 6 * 8;
       ps.items = ps.heads * (ps.rows / 8) * (2 * (qt1 / 4) + 1);
       auto launchP8 = [&](auto rhTag, auto btTag) {
-        auto goP8 = [&](auto qpkTag) {
-          auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, 26, false, decltype(btTag)::value, false, decltype(qpkTag)::value>;
+        constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value;   // (GCC 11 rejects decltype(rhTag)::value inside the nested if constexpr below)
+        auto goP8 = [&](auto efTag, auto qpkTag) {
+          auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value, false, decltype(btTag)::value, false, decltype(qpkTag)::value>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_P8)); ready = true; }
+          if constexpr (flFz(decltype(efTag)::value) >= 100) if (flFrozen16(ps, true)) {
+            auto frozen = streamRows16_4x4K<LAST, RHV, flFz(decltype(efTag)::value), false, BTV, false, decltype(qpkTag)::value>;
+            static LF_TLS bool readyFz = false;
+            if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_P8)); readyFz = true; }
+            kernel = frozen;
+          }
           if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
           trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_P8, ps);
         };
-        if (ps.qHp) goP8(std::true_type{});
-        else        goP8(std::false_type{});
+        auto goP8Q = [&](auto efTag) {
+          if (ps.qHp) goP8(efTag, std::true_type{});
+          else        goP8(efTag, std::false_type{});
+        };
+        if (useP6) goP8Q(std::integral_constant<int, 30>{});
+        else       goP8Q(std::integral_constant<int, 26>{});
       };
       if (useRh) launchP8(std::true_type{}, std::false_type{});
       else if (ps.biasT) launchP8(std::false_type{}, std::true_type{});
@@ -6165,12 +6228,20 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
 #endif
   fillTailBal(ps, sms, 3, nTrip + nPair, nTrip);
   auto go = [&](auto rhTag, auto efTag) {
-    if constexpr (!decltype(rhTag)::value && (decltype(efTag)::value == 0 || decltype(efTag)::value == 24)) {
+    constexpr int EF = decltype(efTag)::value;
+    constexpr bool IS_EF24 = (EF == 24 || EF == 28);
+    if constexpr (!decltype(rhTag)::value && (EF == 0 || IS_EF24)) {
       if (ps.biasT) {   // (fable, #333 for 16-bit: BT forms exist for the Blk32K call's row-major items + plain / mode-3 exps only - biasT16Takes)
         auto launchBT = [&](auto qpkTag) {
-          auto kernel = streamRows16_4x4K<LAST, false, decltype(efTag)::value, false, true, false, decltype(qpkTag)::value>;
+          auto kernel = streamRows16_4x4K<LAST, false, EF, false, true, false, decltype(qpkTag)::value>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+          if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
+            auto frozen = streamRows16_4x4K<LAST, false, flFz(EF), false, true, false, decltype(qpkTag)::value>;
+            static LF_TLS bool readyFz = false;
+            if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFz = true; }
+            kernel = frozen;
+          }
           ++BIAST16_LAUNCHES;
           trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
         };
@@ -6179,20 +6250,32 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
         return;
       }
     }
-    if constexpr (decltype(rhTag)::value && decltype(efTag)::value == 24) {
+    if constexpr (decltype(rhTag)::value && IS_EF24) {
       if (hPair) {   // (fable, ChatGPT #676: the pair-order instance; anything else reached with hPair set runs the stock order)
-        auto kernel = streamRows16_4x4K<LAST, true, 24, false, false, true>;
+        auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+        if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
+          auto frozen = streamRows16_4x4K<LAST, true, flFz(EF), false, false, true>;
+          static LF_TLS bool readyFz = false;
+          if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFz = true; }
+          kernel = frozen;
+        }
         trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
         return;
       }
     }
-    if constexpr (decltype(efTag)::value == 0 || decltype(efTag)::value == 24) {
+    if constexpr (EF == 0 || IS_EF24) {
       if (ps.qHp) {
-        auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value, false, false, false, true>;
+        auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, EF, false, false, false, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+        if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
+          auto frozen = streamRows16_4x4K<LAST, decltype(rhTag)::value, flFz(EF), false, false, false, true>;
+          static LF_TLS bool readyFz = false;
+          if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFz = true; }
+          kernel = frozen;
+        }
         trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
         return;
       }
@@ -6201,10 +6284,17 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+    if constexpr (flFz(decltype(efTag)::value) >= 100) if (flFrozen16(ps, true)) {
+      auto frozen = streamRows16_4x4K<LAST, decltype(rhTag)::value, flFz(decltype(efTag)::value)>;
+      static LF_TLS bool readyFz = false;
+      if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFz = true; }
+      kernel = frozen;
+    }
     trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goEf = [&](auto rhTag) {
     if (!approxExpAllowed())                     go(rhTag, std::integral_constant<int, 0>{});
+    else if (mode == 3 && useP6)                 go(rhTag, std::integral_constant<int, 28>{});
     else if (mode == 3 && lfmath::allowApprox()) go(rhTag, std::integral_constant<int, 24>{});
     else if (mode == 1)                          go(rhTag, std::integral_constant<int, 14>{});
     else                                         go(rhTag, std::integral_constant<int, 16>{});
@@ -7131,8 +7221,9 @@ inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
 #endif
 // (claude, ChatGPT #154) 8-bit 4 rows x 4 query tiles: streamRows8_4x3K with a fourth tile, NST=3 (56 KiB stages)
 template <bool V> struct HintTag { static constexpr bool value = V; };
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, bool SPLIT = false, bool PV8 = false, bool V8T = false, bool BT = false, int QSL = 1>
+template <int LAST, bool ROW_HEADS, int EXPF = 16, bool SPLIT = false, bool PV8 = false, bool V8T = false, bool BT = false, int QSL = 1>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
+  constexpr int EXP_FMA = EXPF % 100; constexpr bool FZ = EXPF >= 100;   // (#756: see flFrozen16 / flFrozen8)
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = QSL;
   // (fable, ChatGPT #477, mirroring Gemini's 16-bit P8: EXP_FMA == 26 is the EXP_FMA 24 kernel for QT = 4q + 2 with no triples - a group of
@@ -7185,10 +7276,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((EF == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? ((FZ ? true : p.use195) ? 0x1c001c00u : 0x2c002c00u) : ((EF == 0 && (FZ ? false : p.use246)) ? 0x2c002c00u : 0x3c003c00u);
   if constexpr (V8T) {   // the '|1' rows 32..39 of every stage's four V tiles (3 x 4 x 512 B)
     if (tid < 512) {
-      if (p.kv8p) {
+      if ((FZ ? true : p.kv8p)) {
 #pragma unroll
         for (int s = 0; s < NST; ++s)
         {
@@ -7222,8 +7313,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   // (fable #664b / #664c / #670 / #673: the packed dense Q exists only where the last key tile is wider than 32, so the
   //  <16> / <32> bodies carry none of its paths)
   const int qHpK = (LAST > 32) ? p.qHp : 0;
-  const bool qOrdK = (LAST > 32) && p.qOrd, qHintK = (LAST > 32) && p.qHint >= 1;
-  const bool bHintK = p.bHint || ((LAST > 32) && p.qHint >= 2);
+  const bool qOrdK = (LAST > 32) && (FZ ? 1 : p.qOrd), qHintK = (LAST > 32) && (FZ ? 1 : p.qHint) >= 1;
+  const bool bHintK = (FZ ? 0 : p.bHint) || ((LAST > 32) && (FZ ? 1 : p.qHint) >= 2);
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
     const int c = (int)blockIdx.x;
     if constexpr (P8) {   // (item order as Gemini's 16-bit P8: per (8-row group, head) q quads on rows 0..3, q on rows 4..7, the pair item)
@@ -7333,9 +7424,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           kvPre = 0;
           {
             int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-            if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+            if ((FZ ? 1 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
               const uint32_t bBytesN = pairN ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) + (P8_KVB_BIAS ? (uint32_t)K_BLK + V_TX : 0u) : (uint32_t)(4 * BIAS_B);
-              const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+              const int lim = (FZ ? 1 : p.kvf) < NST - 1 ? (FZ ? 1 : p.kvf) : NST - 1;
 #pragma unroll 1
               for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
                 const int s = (int)(u % NST);
@@ -7369,11 +7460,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
             const uint32_t st = su(smem) + (uint32_t)s * STG;
             barExpect(full + s, (P8 && !P8_KVB_BIAS && isPair) ? 2u * kvBytes : kvBytes);
-            if (V8T && p.kv8p) {
+            if (V8T && (FZ ? true : p.kv8p)) {
               tma3(st + KV0, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0 >> 2)) * tiles + t), h);
               if constexpr (P8 && !P8_KVB_BIAS) if (isPair) tma3(st + 2 * BIAS_B, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0 >> 2) + 1) * tiles + t), h);
             } else {
-              if (V8T && p.k8t) tma3(st + KV0, &p.mk8t, full + s, 0, 0, ((row0 >> 2) * 4 + h) * tiles + t);
+              if (V8T && (FZ ? true : p.k8t)) tma3(st + KV0, &p.mk8t, full + s, 0, 0, ((row0 >> 2) * 4 + h) * tiles + t);
               else tma3(st + KV0, &p.mk8, full + s, 2 * Wd + h*D, t * BK, row0);
               if constexpr (V8T) {
 #pragma unroll
@@ -7384,19 +7475,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           kvPre = 0;
           {
             int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-            if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
-              const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+            if ((FZ ? 1 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+              const int lim = (FZ ? 1 : p.kvf) < NST - 1 ? (FZ ? 1 : p.kvf) : NST - 1;
 #pragma unroll 1
               for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
                 const int s = (int)(u % NST);
                 if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
                 const uint32_t st = su(smem) + (uint32_t)s * STG;
                 barExpect(full + s, (P8 && !P8_KVB_BIAS && pairN) ? 2u * kvBytes : kvBytes);
-                if (V8T && p.kv8p) {
+                if (V8T && (FZ ? true : p.kv8p)) {
                   tma3(st + KV0, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0n >> 2)) * tiles + pre), hn);
               if constexpr (P8 && !P8_KVB_BIAS) if (pairN) tma3(st + 2 * BIAS_B, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0n >> 2) + 1) * tiles + pre), hn);
                 } else {
-                  if (V8T && p.k8t) tma3(st + KV0, &p.mk8t, full + s, 0, 0, ((row0n >> 2) * 4 + hn) * tiles + pre);
+                  if (V8T && (FZ ? true : p.k8t)) tma3(st + KV0, &p.mk8t, full + s, 0, 0, ((row0n >> 2) * 4 + hn) * tiles + pre);
                   else tma3(st + KV0, &p.mk8, full + s, 2 * Wd + hn*D, pre * BK, row0n);
                   if constexpr (V8T) {
 #pragma unroll
@@ -7473,11 +7564,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           if (!P8 || !isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h, HT);
           if (!isPair) tma3B(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h, HT);
           }
-          if (V8T && p.kv8p) {
+          if (V8T && (FZ ? true : p.kv8p)) {
             tma3(st + KV0, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0 >> 2)) * tiles + t), h);
               if constexpr (P8) if (isPair) tma3(st + 2 * BIAS_B, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0 >> 2) + 1) * tiles + t), h);
           } else {
-            if (V8T && p.k8t) tma3(st + KV0, &p.mk8t, full + s, 0, 0, ((row0 >> 2) * 4 + h) * tiles + t);
+            if (V8T && (FZ ? true : p.k8t)) tma3(st + KV0, &p.mk8t, full + s, 0, 0, ((row0 >> 2) * 4 + h) * tiles + t);
             else tma3(st + KV0,       &p.mk8, full + s, 2 * Wd + h*D, t * BK,      row0);
             if constexpr (V8T) {
 #pragma unroll
@@ -7488,10 +7579,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         kvPre = 0;
         {   // KV-first: the next item's first stages, into their ordinary slots, before the wait for the query slot
           int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-          if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+          if ((FZ ? 1 : p.kvf) > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
             const uint32_t stgBytesN = P8 ? (uint32_t)(4 * BIAS_B + K_BLK) + V_TX
                                          : (pairN ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG) - (uint32_t)V_BLK + V_TX;
-            const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+            const int lim = (FZ ? 1 : p.kvf) < NST - 1 ? (FZ ? 1 : p.kvf) : NST - 1;
 #pragma unroll 1
             for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
               const int s = (int)(u % NST);
@@ -7509,11 +7600,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
               if (!P8 || !pairN) tma3B(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn, HT);
               if (!pairN) tma3B(st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn, HT);
               }
-              if (V8T && p.kv8p) {
+              if (V8T && (FZ ? true : p.kv8p)) {
                 tma3(st + KV0, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0n >> 2)) * tiles + pre), hn);
               if constexpr (P8) if (pairN) tma3(st + 2 * BIAS_B, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0n >> 2) + 1) * tiles + pre), hn);
               } else {
-                if (V8T && p.k8t) tma3(st + KV0, &p.mk8t, full + s, 0, 0, ((row0n >> 2) * 4 + hn) * tiles + pre);
+                if (V8T && (FZ ? true : p.k8t)) tma3(st + KV0, &p.mk8t, full + s, 0, 0, ((row0n >> 2) * 4 + hn) * tiles + pre);
                 else tma3(st + KV0,       &p.mk8, full + s, 2 * Wd + hn*D, pre * BK,      row0n);
                 if constexpr (V8T) {
 #pragma unroll
@@ -7620,7 +7711,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         uint32_t r[4];
 #pragma unroll
         for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
-        if (p.out8) {
+        if ((FZ ? true : p.out8)) {
           uint16_t b[4];
 #pragma unroll
           for (int et = 0; et < 4; ++et) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[et]) : "r"(r[et]));
@@ -7978,7 +8069,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         return;
       }
       if constexpr (EF == 24) {
-        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
+        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? 8.5f : 4.5f);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -7994,7 +8085,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           const float2 of = __half22float2(peaks);
           acc.scale(exp2f(of.x - nf.x), exp2f(of.y - nf.y));
         }
-        const float th246 = (EF == 0 && p.use246) ? 8.5f : 4.5f;   // (#246)
+        const float th246 = (EF == 0 && (FZ ? false : p.use246)) ? 8.5f : 4.5f;   // (#246)
         threshold = __halves2half2(__float2half_rd(nf.x + th246), __float2half_rd(nf.y + th246));
         peaks = both;
       }
@@ -8222,12 +8313,12 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   constexpr size_t SMEM = 206848 + 8 * 8;
   constexpr size_t SMEM8T = 3 * 51200 + 2048 + 32768 + 8 * 8;   // (V8T: 188480)
   constexpr size_t QS2_MORE = 32768 + 2 * 8;                    // (#720: the second Q slot and its two barriers: 221,264, P8 227,408)
-  auto launchQS = [&](auto oneSlot, auto twoSlots, size_t smem1, auto tag) {   // (tag: one ready flag a kernel pair)
-    const bool two = flQ8Slots2(ps.n, LAST);
-    auto kernel = two ? twoSlots : oneSlot;
+  auto launchQS = [&](auto oneSlot, auto twoSlots, auto oneFz, auto twoFz, size_t smem1, auto tag) {   // (tag: one ready flag a kernel pair)
+    const bool two = flQ8Slots2(ps.n, LAST), fz = flFrozen8(ps, LAST);
+    auto kernel = fz ? (two ? twoFz : oneFz) : (two ? twoSlots : oneSlot);
     const size_t smem = smem1 + (two ? QS2_MORE : 0);
-    static LF_TLS bool ready[2] = {false, false};
-    if (!ready[two]) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); ready[two] = true; }
+    static LF_TLS bool ready[4] = {false, false, false, false};
+    if (!ready[two + 2 * fz]) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); ready[two + 2 * fz] = true; }
     trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), smem, ps);
   };
   auto goSplit = [&](auto efTag) {
@@ -8242,10 +8333,10 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
       else if (mode == 3 && lfmath::allowApprox() && pv8Env() && ps.use195 && ps.outSc == 1.f) {   // (PV8, the split arm)
         if (ps.pv8t && ps.biasT) {
           ++V8T_LAUNCHES;
-          launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, true, 1>, streamRows8_4x4K<LAST, true, 24, true, true, true, true, 2>, SMEM8T, std::integral_constant<int, 0>{});
+          launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, true, 1>, streamRows8_4x4K<LAST, true, 24, true, true, true, true, 2>, streamRows8_4x4K<LAST, true, 124, true, true, true, true, 1>, streamRows8_4x4K<LAST, true, 124, true, true, true, true, 2>, SMEM8T, std::integral_constant<int, 0>{});
         } else if (ps.pv8t) {
           ++V8T_LAUNCHES;
-          launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, false, 1>, streamRows8_4x4K<LAST, true, 24, true, true, true, false, 2>, SMEM8T, std::integral_constant<int, 4>{});
+          launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, false, 1>, streamRows8_4x4K<LAST, true, 24, true, true, true, false, 2>, streamRows8_4x4K<LAST, true, 124, true, true, true, false, 1>, streamRows8_4x4K<LAST, true, 124, true, true, true, false, 2>, SMEM8T, std::integral_constant<int, 4>{});
         } else {
         constexpr size_t SMEM8 = 207872 + 8 * 2560;
         auto kernel = streamRows8_4x4K<LAST, true, 24, true, true>;
@@ -8269,7 +8360,7 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
       ps.items = ps.heads * (ps.rows / 8) * (2 * (qt1 / 4) + 1);
       ++V8T_LAUNCHES;
       auto launchP8 = [&](auto rhTag, auto btTag) {
-        launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 2>, SMEM_P8, std::integral_constant<int, 8 + (decltype(rhTag)::value ? 1 : 0) + (decltype(btTag)::value ? 2 : 0)>{});
+        launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 2>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 126, false, true, true, decltype(btTag)::value, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 126, false, true, true, decltype(btTag)::value, 2>, SMEM_P8, std::integral_constant<int, 8 + (decltype(rhTag)::value ? 1 : 0) + (decltype(btTag)::value ? 2 : 0)>{});
       };
       if (useRh) { if (ps.biasT) launchP8(std::true_type{}, std::true_type{}); else launchP8(std::true_type{}, std::false_type{}); }
       else       { if (ps.biasT) launchP8(std::false_type{}, std::true_type{}); else launchP8(std::false_type{}, std::false_type{}); }
@@ -8287,12 +8378,12 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   auto goPv8 = [&](auto rhTag) {   // (PV8: #195's output scale 1 and V/256 producer; 207872 + 8 x 2560 B)
     if (ps.pv8t && ps.biasT) {
       ++V8T_LAUNCHES;
-      launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, true, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, true, 2>, SMEM8T, std::integral_constant<int, 12 + (decltype(rhTag)::value ? 1 : 0)>{});
+      launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, true, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, true, 2>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, true, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, true, 2>, SMEM8T, std::integral_constant<int, 12 + (decltype(rhTag)::value ? 1 : 0)>{});
       return;
     }
     if (ps.pv8t) {
       ++V8T_LAUNCHES;
-      launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, false, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, false, 2>, SMEM8T, std::integral_constant<int, 16 + (decltype(rhTag)::value ? 1 : 0)>{});
+      launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, false, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, false, 2>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, false, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, false, 2>, SMEM8T, std::integral_constant<int, 16 + (decltype(rhTag)::value ? 1 : 0)>{});
       return;
     }
     constexpr size_t SMEM8 = 207872 + 8 * 2560;

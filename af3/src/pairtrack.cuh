@@ -35,7 +35,7 @@ layerNormK(const TI* __restrict__ in, TO* __restrict__ out, size_t rows, int C, 
     for (int k = 0; k < K; ++k) { s += xv[k]; ss += xv[k] * xv[k]; }
 #pragma unroll
     for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-    float mean = s / C_CONST, inv = rsqrtf(ss / C_CONST - mean * mean + 1e-5f);
+    float mean = s / C_CONST, inv = rsqrtf(fmaxf(ss / C_CONST - mean * mean, 0.f) + 1e-5f);
 #pragma unroll
     for (int k = 0; k < K; ++k) {
       int c = lane + k * 32;
@@ -50,7 +50,7 @@ layerNormK(const TI* __restrict__ in, TO* __restrict__ out, size_t rows, int C, 
   float s = 0, ss = 0;
   for (int c = lane; c < C; c += 32) { float v = toF(x[c]); s += v; ss += v * v; }
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-  float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+  float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
   for (int c = lane; c < C; c += 32)
     y[c] = fromF<TO>((toF(x[c]) - mean) * inv * __ldg(scale + c) + __ldg(offset + c));
 }
@@ -97,7 +97,7 @@ layerNormDualK(const TI* __restrict__ in, TO* __restrict__ out0, TO* __restrict_
     for (int k = 0; k < K; ++k) { s += xv[k]; ss += xv[k] * xv[k]; }
 #pragma unroll
     for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-    float mean = s / C_CONST, inv = rsqrtf(ss / C_CONST - mean * mean + 1e-5f);
+    float mean = s / C_CONST, inv = rsqrtf(fmaxf(ss / C_CONST - mean * mean, 0.f) + 1e-5f);
 #pragma unroll
     for (int k = 0; k < K; ++k) {
       int c = lane + k * 32;
@@ -113,7 +113,7 @@ layerNormDualK(const TI* __restrict__ in, TO* __restrict__ out0, TO* __restrict_
   float s = 0, ss = 0;
   for (int c = lane; c < C; c += 32) { float v = toF(x[c]); s += v; ss += v * v; }
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-  float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+  float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
   for (int c = lane; c < C; c += 32) {
     float nrm = (toF(x[c]) - mean) * inv;
     y0[c] = fromF<TO>(nrm * __ldg(scale0 + c) + __ldg(offset0 + c));
@@ -517,7 +517,7 @@ centerNormK(const float* __restrict__ prod, TO* __restrict__ out, size_t r0, siz
 #pragma unroll 8
       for (int c = 0; c < CC; ++c) { float v = T_[c * 33 + tx]; a += v; b += v * v; }
     }
-    float m = a / CC; mean[tx] = m; inv[tx] = rsqrtf(b / CC - m * m + 1e-5f);
+    float m = a / CC; mean[tx] = m; inv[tx] = rsqrtf(fmaxf(b / CC - m * m, 0.f) + 1e-5f);
   }
   __syncthreads();
   float m0 = mean[ty], m1 = mean[ty + 8], m2 = mean[ty + 16], m3 = mean[ty + 24];
@@ -613,7 +613,7 @@ __global__ void centerNormStreamK(const float* prod, TO* out, size_t r0, size_t 
   if (ty == 0) {
     float a = 0, b = 0;
     for (int k = 0; k < 8; ++k) { a += ps[k][tx]; b += pss[k][tx]; }
-    float m = a / C; mean[tx] = m; inv[tx] = rsqrtf(b / C - m * m + 1e-5f);
+    float m = a / C; mean[tx] = m; inv[tx] = rsqrtf(fmaxf(b / C - m * m, 0.f) + 1e-5f);
   }
   __syncthreads();
   for (int ry = ty; ry < 32; ry += 8) {
@@ -868,7 +868,7 @@ __global__ void rectLayerNormK(const float* pair, const float* mask, TO* out, fl
   float s = 0, ss = 0;
   for (int c = lane; c < C; c += 32) { float v = live ? pairLd<PT>(pair, p * C + c) : 0.f; s += v; ss += v * v; }
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-  float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+  float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
   for (int c = lane; c < C; c += 32)
     out[row * C + c] = fromF<TO>(((live ? pairLd<PT>(pair, p * C + c) : 0.f) - mean) * inv * scale[c] + offset[c]);
   if (lane == 0 && m) m[row] = p != SIZE_MAX ? (mask ? mask[p] : 1.f) : 0.f;
@@ -908,7 +908,7 @@ __global__ void rectCenterNormK(const float* prod, TO* out, size_t q0, size_t cn
   if (ty == 0) {
     float a = 0, b = 0;
     for (int k = 0; k < 8; ++k) { a += ps[k][tx]; b += pss[k][tx]; }
-    float mu = a / C; mean[tx] = mu; inv[tx] = rsqrtf(b / C - mu * mu + 1e-5f);
+    float mu = a / C; mean[tx] = mu; inv[tx] = rsqrtf(fmaxf(b / C - mu * mu, 0.f) + 1e-5f);
   }
   __syncthreads();
   // out[row][c]: each warp row of the block writes a row's channels; the reads of prod are strided by
@@ -2026,7 +2026,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
           }
         }
         for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-        float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+        float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
 #pragma unroll
         for (int kk = 0; kk < KK; ++kk) {
           int ch = (lane + 32 * kk) * VEC;
@@ -2071,7 +2071,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
 #pragma unroll
         for (int k = 0; k < K; ++k) { s += v[b][k]; ss += v[b][k] * v[b][k]; }
         for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-        float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+        float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
         half hv[K];
 #pragma unroll
         for (int k = 0; k < K; ++k) hv[k] = __float2half((v[b][k] - mean) * inv * sc[k] + of[k]);
@@ -2105,7 +2105,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
 #pragma unroll
         for (int k = 0; k < K; ++k) { s += v[b][k]; ss += v[b][k] * v[b][k]; }
         for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-        float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+        float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
         half hv[K];
 #pragma unroll
         for (int k = 0; k < K; ++k) hv[k] = row < rows ? __float2half((v[b][k] - mean) * inv * sc[k] + of[k]) : __float2half(0.f);

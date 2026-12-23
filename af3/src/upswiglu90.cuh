@@ -3401,7 +3401,10 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
   if (useP522 && sms >= 132 && p.numTiles > sms && fast16 && perm32 && upHacc) {
     const int m192 = (T + 191) / 192;
     const int w256 = (p.numTiles + sms - 1) / sms;
-    if (up192x256 && (Hd % 128) == 0) {
+    // (fable #755: not where the 192x192 form below fits one round - see diffusion.cuh's QKV + gate dispatch. AF3_192_ONE=0: as before)
+    static const bool one192 = !(getenv("AF3_192_ONE") && !atoi(getenv("AF3_192_ONE")));
+    const bool fits192 = one192 && up192_3wg && (Hd % 96) == 0 && m192 * (Hd / 96) <= sms && 1 < w256;
+    if (up192x256 && (Hd % 128) == 0 && !fits192) {
       const int n256 = Hd / 128;
       if (m192 * n256 <= sms) {
         constexpr int smem3 = 4 * (192 * BK * 2 + 256 * BK * 2) + 128;
