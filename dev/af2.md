@@ -581,6 +581,21 @@ launched; the arm was removed in 4224eb4):
 
 (Found on branch argon-ptx, Round 5 Module 6, and ported.)
 
+### A monomer's template pair stack, once a fold (2026-12-24)
+
+The monomer's template pair stack (two blocks a template, 64 channels) reads the templates' features, the pair mask and
+the weights, never the pair, so every pass made the same representations. Pass 0 keeps them and later passes run only
+the attention against their own pair. They are kept in `tmplheld.*`, which is in no shared family: the f32
+representations with several templates (L^2 * 64 * 4 bytes each), the f16 values alone with one. `held` is set from the
+pass number, so nothing crosses a fold. The multimer's stack reads the query pair, `--use-dropout` draws new masks each
+pass and a card short of memory gives the buffers back, so those three run every pass as before.
+`--define=LF_AF2_TMPL_ONCE=0` turns it off.
+
+Every output byte for byte the parent's. Warm folds of four passes on an A100, no alignment: 261 residues 294.5 -> 290.5 ms
+with one template and 318.3 -> 300.1 with four, 1,000 residues 4764 -> 4668 and 5212 -> 4824. With an alignment the
+Evoformer's MSA stack dominates and the gain is 0.3-3.5%. The gate's monomer template cases fold with `--recycles=0`, so
+they never reach the reuse.
+
 ### What hand-written PTX taught (branch argon-ptx, 2026-10-25/26)
 
 Four rounds on branch argon-ptx rewrote the fold's kernels in inline PTX, tuned on an A10. On this A100 they bought 0-4%
