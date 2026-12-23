@@ -37,7 +37,7 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
     for (int k = 0; k < 2; ++k) { s += xv[k]; ss += xv[k] * xv[k]; }
 #pragma unroll
     for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-    const float mean = s / CM, inv = rsqrtf(ss / CM - mean * mean + 1e-5f);
+    const float mean = s / CM, inv = rsqrtf(fmaxf(ss / CM - mean * mean, 0.f) + 1e-5f);
     y[lane] = __float2half_rn((xv[0] - mean) * inv * s0 + o0);
     y[lane + 32] = __float2half_rn((xv[1] - mean) * inv * s1 + o1);
   }

@@ -125,7 +125,7 @@ __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowO
 #pragma unroll
           for (int k = 0; k < K; ++k) ss += v[k] * v[k];
           for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
-          inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+          inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
         } else {
           float q = 0.f;
 #pragma unroll
@@ -176,7 +176,7 @@ __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowO
 #pragma unroll
         for (int k = 0; k < K; ++k) ss += v[k] * v[k];
         for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
-        inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+        inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
       } else {
         float q = 0.f;
 #pragma unroll

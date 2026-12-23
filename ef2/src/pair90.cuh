@@ -2620,6 +2620,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #pragma unroll
       for (int ks = 0; ks < KS / 2; ++ks) fence_regs(ez[ks]);
     }
+    // (X's slot is loaded again by TMA once m1Done is met: this group's plain reads of it first. The borrowed slot has its own above)
+    if constexpr (EARLY_X || (!P8 && !BORROW_X)) if (cw == 1) fence_proxy_async();
     __syncwarp();
     if (lane == 0) mbar_arrive(m1Done);
     named_bar_sync(3, 256);

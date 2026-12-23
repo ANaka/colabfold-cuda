@@ -390,7 +390,7 @@ msaVg8K(const float* __restrict__ msa, const half* __restrict__ lnIn,
           ss[0] += __shfl_xor_sync(~0u, ss[0], d);
         }
         const float mean = sum[0] / 64;
-        const float inv = rsqrtf(ss[0] / 64 - mean * mean + 1e-5f);
+        const float inv = rsqrtf(fmaxf(ss[0] / 64 - mean * mean, 0.f) + 1e-5f);
 #pragma unroll
         for (int k = 0; k < N; ++k) {
           const int c = col + k * LANES;
@@ -1302,7 +1302,7 @@ msaVg16K(const float* __restrict__ msa, const half* __restrict__ lnIn,
           ss[0] += __shfl_xor_sync(~0u, ss[0], d);
         }
         const float mean = sum[0] / 64;
-        const float inv = rsqrtf(ss[0] / 64 - mean * mean + 1e-5f);
+        const float inv = rsqrtf(fmaxf(ss[0] / 64 - mean * mean, 0.f) + 1e-5f);
 #pragma unroll
         for (int k = 0; k < N; ++k) {
           const int c = col + k * LANES;

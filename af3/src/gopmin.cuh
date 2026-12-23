@@ -68,7 +68,7 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
 #pragma unroll
       for (int c = 0; c < 32; ++c) { s += xv[c]; ss += xv[c] * xv[c]; }
       s += __shfl_xor_sync(~0u, s, 1); ss += __shfl_xor_sync(~0u, ss, 1);
-      const float mean = s / CM, inv = r < rows ? rsqrtf(ss / CM - mean * mean + 1e-5f) : 0.f;
+      const float mean = s / CM, inv = r < rows ? rsqrtf(fmaxf(ss / CM - mean * mean, 0.f) + 1e-5f) : 0.f;
       half2* y = reinterpret_cast<half2*>(As + lr * LDA + hf * 64);
       half2* yl = reinterpret_cast<half2*>(Asl + lr * LDA + hf * 64);
 #pragma unroll

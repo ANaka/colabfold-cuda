@@ -35,7 +35,7 @@ layerNormK(const TI* __restrict__ in, TO* __restrict__ out, size_t rows, int C, 
     for (int k = 0; k < K; ++k) { s += xv[k]; ss += xv[k] * xv[k]; }
 #pragma unroll
     for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-    float mean = s / C_CONST, inv = rsqrtf(ss / C_CONST - mean * mean + 1e-5f);
+    float mean = s / C_CONST, inv = rsqrtf(fmaxf(ss / C_CONST - mean * mean, 0.f) + 1e-5f);
 #pragma unroll
     for (int k = 0; k < K; ++k) {
       int c = lane + k * 32;
@@ -50,7 +50,7 @@ layerNormK(const TI* __restrict__ in, TO* __restrict__ out, size_t rows, int C, 
   float s = 0, ss = 0;
   for (int c = lane; c < C; c += 32) { float v = toF(x[c]); s += v; ss += v * v; }
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-  float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+  float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
   for (int c = lane; c < C; c += 32)
     y[c] = fromF<TO>((toF(x[c]) - mean) * inv * __ldg(scale + c) + __ldg(offset + c));
 }
@@ -98,7 +98,7 @@ layerNormDualK(const TI* __restrict__ in, TO* __restrict__ out0, TO* __restrict_
     for (int k = 0; k < K; ++k) { s += xv[k]; ss += xv[k] * xv[k]; }
 #pragma unroll
     for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-    float mean = s / C_CONST, inv = rsqrtf(ss / C_CONST - mean * mean + 1e-5f);
+    float mean = s / C_CONST, inv = rsqrtf(fmaxf(ss / C_CONST - mean * mean, 0.f) + 1e-5f);
 #pragma unroll
     for (int k = 0; k < K; ++k) {
       int c = lane + k * 32;
@@ -114,7 +114,7 @@ layerNormDualK(const TI* __restrict__ in, TO* __restrict__ out0, TO* __restrict_
   float s = 0, ss = 0;
   for (int c = lane; c < C; c += 32) { float v = toF(x[c]); s += v; ss += v * v; }
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-  float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+  float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
   for (int c = lane; c < C; c += 32) {
     float nrm = (toF(x[c]) - mean) * inv;
     y0[c] = fromF<TO>(nrm * __ldg(scale0 + c) + __ldg(offset0 + c));
@@ -908,7 +908,7 @@ __global__ void rectLayerNormK(const float* pair, const float* mask, TO* out, fl
   float s = 0, ss = 0;
   for (int c = lane; c < C; c += 32) { float v = live ? pairLd<PT>(pair, p * C + c) : 0.f; s += v; ss += v * v; }
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-  float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+  float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
   for (int c = lane; c < C; c += 32)
     out[row * C + c] = fromF<TO>(((live ? pairLd<PT>(pair, p * C + c) : 0.f) - mean) * inv * scale[c] + offset[c]);
   if (lane == 0 && m) m[row] = p != SIZE_MAX ? (mask ? mask[p] : 1.f) : 0.f;
@@ -2093,7 +2093,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
           }
         }
         for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-        float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+        float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
 #pragma unroll
         for (int kk = 0; kk < KK; ++kk) {
           int ch = (lane + 32 * kk) * VEC;
@@ -2138,7 +2138,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
 #pragma unroll
         for (int k = 0; k < K; ++k) { s += v[b][k]; ss += v[b][k] * v[b][k]; }
         for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-        float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+        float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
         half hv[K];
 #pragma unroll
         for (int k = 0; k < K; ++k) hv[k] = __float2half((v[b][k] - mean) * inv * sc[k] + of[k]);
@@ -2172,7 +2172,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
 #pragma unroll
         for (int k = 0; k < K; ++k) { s += v[b][k]; ss += v[b][k] * v[b][k]; }
         for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-        float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
+        float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
         half hv[K];
 #pragma unroll
         for (int k = 0; k < K; ++k) hv[k] = row < rows ? __float2half((v[b][k] - mean) * inv * sc[k] + of[k]) : __float2half(0.f);
