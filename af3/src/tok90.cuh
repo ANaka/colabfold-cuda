@@ -6833,6 +6833,22 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  const bool bPre0 = p.biasPre && item < p.items && (!C468 || !isSpill);
+  if (bPre0 && tid == 640) {
+    if constexpr (C468) {
+      for (int j = 0; j < nBias468; ++j) {
+        barExpect(bFull + j, BIAS_B);
+        tma3(su(smem) + (uint32_t)j * BIAS_B, &p.mb, bFull + j, 0, (qMin + j) * BQ, hReg);
+      }
+    } else {
+      const int h0 = item / qPairs, loc0 = item - h0 * qPairs;
+      const int qt0p = loc0 * 2, qt1p = (qt0p + 1 < QT) ? (qt0p + 1) : qt0p;
+      barExpect(bFull + 0, BIAS_B);
+      tma3(su(smem) + 0u, &p.mb, bFull + 0, 0, qt0p * BQ, h0);
+      barExpect(bFull + 1, BIAS_B);
+      tma3(su(smem) + (uint32_t)BIAS_B, &p.mb, bFull + 1, 0, qt1p * BQ, h0);
+    }
+  }
   PDL_WAIT(); PDL_TRIGGER();
 
   if (item >= p.items) return;
@@ -6898,10 +6914,12 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
             barExpect(kvFull + ks, L::KV_TX);
             tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mq32, kvFull + ks, Wd + hReg * D, t * BK, 0);
             advK();
-            for (int j = 0; j < nBias468; ++j) {
-              if (t > 0) barWait(bEmpty + j, (uint32_t)((t - 1) & 1));
-              barExpect(bFull + j, BIAS_B);
-              tma3(su(smem) + (uint32_t)j * BIAS_B, &p.mb, bFull + j, t * BK, (qMin + j) * BQ, hReg);
+            if (!(bPre0 && t == 0)) {
+              for (int j = 0; j < nBias468; ++j) {
+                if (t > 0) barWait(bEmpty + j, (uint32_t)((t - 1) & 1));
+                barExpect(bFull + j, BIAS_B);
+                tma3(su(smem) + (uint32_t)j * BIAS_B, &p.mb, bFull + j, t * BK, (qMin + j) * BQ, hReg);
+              }
             }
             if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
             barExpect(kvFull + ks, L::KV_TX);
@@ -6946,22 +6964,28 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
         tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mq32, kvFull + ks, Wd + h * D, t * BK, 0);
         advK();
         if constexpr (BS) {
-          if (t > 0) barWait(bEmpty + 0, (uint32_t)((t - 1) & 1));
-          barExpect(bFull + 0, BIAS_B);
-          tma3(su(smem) + 0u, &p.mb, bFull + 0, t * BK, qt0 * BQ, h);
-          if (t > 0) barWait(bEmpty + 1, (uint32_t)((t - 1) & 1));
-          barExpect(bFull + 1, BIAS_B);
-          tma3(su(smem) + (uint32_t)BIAS_B, &p.mb, bFull + 1, t * BK, qt1 * BQ, h);
+          if (!(bPre0 && t == 0)) {
+            if (t > 0) barWait(bEmpty + 0, (uint32_t)((t - 1) & 1));
+            barExpect(bFull + 0, BIAS_B);
+            tma3(su(smem) + 0u, &p.mb, bFull + 0, t * BK, qt0 * BQ, h);
+            if (t > 0) barWait(bEmpty + 1, (uint32_t)((t - 1) & 1));
+            barExpect(bFull + 1, BIAS_B);
+            tma3(su(smem) + (uint32_t)BIAS_B, &p.mb, bFull + 1, t * BK, qt1 * BQ, h);
+          }
         } else {
           // B0
           if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
-          barExpect(bFull + bs, BIAS_B);
-          tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt0 * BQ, h);
+          if (!(bPre0 && t == 0)) {
+            barExpect(bFull + bs, BIAS_B);
+            tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt0 * BQ, h);
+          }
           advB();
           // B1
           if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
-          barExpect(bFull + bs, BIAS_B);
-          tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt1 * BQ, h);
+          if (!(bPre0 && t == 0)) {
+            barExpect(bFull + bs, BIAS_B);
+            tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt1 * BQ, h);
+          }
           advB();
         }
         // 1x {48,64,5} SW128 box for V (holes [48,56) hold permanent ONES!)
@@ -8182,6 +8206,18 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  const int itemPre = (int)blockIdx.x;
+  const bool bPre0 = p.biasPre && itemPre < p.items;
+  if (bPre0 && tid == 640) {
+    const int h0 = itemPre / perH, loc0 = itemPre - h0 * perH;
+    const bool isPair0 = (loc0 >= nTri);
+    const int qt0p = isPair0 ? (nTri * 3 + (loc0 - nTri) * 2) : (loc0 * 3);
+    const int qt1p = (qt0p + 1 < QT) ? (qt0p + 1) : qt0p;
+    barExpect(bFull + 0, BIAS_B);
+    tma3(su(smem) + 0u, &p.mb, bFull + 0, 0, qt0p * BQ, h0);
+    barExpect(bFull + 1, BIAS_B);
+    tma3(su(smem) + (uint32_t)BIAS_B, &p.mb, bFull + 1, 0, qt1p * BQ, h0);
+  }
   PDL_WAIT(); PDL_TRIGGER();
 
   const int item = (int)blockIdx.x;
@@ -8232,16 +8268,20 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
         {
           const int bs = (int)(bu & 1u); const uint32_t bph = (bu >> 1) & 1u;
           if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
-          barExpect(bFull + bs, BIAS_B);
-          tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt0 * BQ, h);
+          if (!(bPre0 && t == 0)) {
+            barExpect(bFull + bs, BIAS_B);
+            tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt0 * BQ, h);
+          }
           ++bu;
         }
         // B1(t)
         {
           const int bs = (int)(bu & 1u); const uint32_t bph = (bu >> 1) & 1u;
           if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
-          barExpect(bFull + bs, BIAS_B);
-          tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt1 * BQ, h);
+          if (!(bPre0 && t == 0)) {
+            barExpect(bFull + bs, BIAS_B);
+            tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt1 * BQ, h);
+          }
           ++bu;
         }
         // V(t) — issued BEFORE B2(t) so consumer Q0 can release B0(t) and wait V(t) cleanly (NB=2 acyclic DAG!)
@@ -8583,10 +8623,19 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
       barInit(bFull + 3, 1); barInit(bEmpty + 3, 12);
       for (int s = 0; s < NKV; ++s) { barInit(kvFull + s, 1); barInit(kvEmpty + s, 24); }
     }
-    barInit(qFull, 1); barInit(g0Full, 1); barInit(g1Full, 1);
+    barInit(qFull, 4); barInit(g0Full, 1); barInit(g1Full, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  const bool bPre0 = p.biasPre && !isSpill;
+  if (bPre0 && tid == 768) {
+    barExpect(bFull + 0, BIAS_B);
+    tma3(su(smem) + 0u, &p.mb, bFull + 0, 0, qt0 * BQ, hReg);
+    barExpect(bFull + 1, BIAS_B);
+    tma3(su(smem) + (uint32_t)BIAS_B, &p.mb, bFull + 1, 0, qt1 * BQ, hReg);
+    barExpect(bFull + 2, BIAS_B);
+    tma3(su(smem) + 2u * (uint32_t)BIAS_B, &p.mb, bFull + 2, 0, qt2 * BQ, hReg);
+  }
   PDL_WAIT(); PDL_TRIGGER();
 
   if (wg == 6) {
@@ -8601,12 +8650,11 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
         tma3(dst + 4096u, &p.mq, qFull, hq * D + 32, qt * BQ, s);
       };
       if (isSpill) {
+        barExpect(qFull, KV_B);
+        ldQ1(2 * pw, baseH + pw, 18, 4);
         if (pw == 0) {
           uint32_t ku = 0; int ks = 0; uint32_t kph = 0;
           auto advK = [&]() __attribute__((always_inline)) { ++ku; if (++ks == NKV) { ks = 0; kph ^= 1u; } };
-          barExpect(qFull, 4 * KV_B);
-#pragma unroll
-          for (int j = 0; j < 4; ++j) ldQ1(2 * j, baseH + j, 18, 4);
           for (int t = 0; t < tiles; ++t) {
             if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
             barExpect(kvFull + ks, 4 * KV_B);
@@ -8638,16 +8686,22 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
       } else {
         const bool wg4HasB = (bReg < 6);
         if (pw == 0) {
-          uint32_t ku = 0; int ks = 0; uint32_t kph = 0;
-          auto advK = [&]() __attribute__((always_inline)) { ++ku; if (++ks == NKV) { ks = 0; kph ^= 1u; } };
-          barExpect(qFull, (uint32_t)((wg4HasB ? 12 : 11) * KV_B));
-          ldQ1(0, hReg, qt0, 0); ldQ1(1, hReg, qt0, 1);
-          ldQ1(2, hReg, qt0, 2); ldQ1(3, hReg, qt0, 3);
-          ldQ1(4, hReg, qt1, 0); ldQ1(5, hReg, qt1, 1);
-          ldQ1(6, hReg, qt1, 2); ldQ1(7, hReg, qt1, 3);
-          ldQ1(8, hReg, qt2, e0);
+          barExpect(qFull, 3 * KV_B);
+          ldQ1(0, hReg, qt0, 0); ldQ1(1, hReg, qt0, 1); ldQ1(2, hReg, qt0, 2);
+        } else if (pw == 1) {
+          barExpect(qFull, 3 * KV_B);
+          ldQ1(3, hReg, qt0, 3); ldQ1(4, hReg, qt1, 0); ldQ1(5, hReg, qt1, 1);
+        } else if (pw == 2) {
+          barExpect(qFull, 3 * KV_B);
+          ldQ1(6, hReg, qt1, 2); ldQ1(7, hReg, qt1, 3); ldQ1(8, hReg, qt2, e0);
+        } else {
+          barExpect(qFull, (uint32_t)((wg4HasB ? 3 : 2) * KV_B));
           if (wg4HasB) ldQ1(9, hReg, qt2, e0 + 1);
           ldQ1(10, hReg, qt0, 4); ldQ1(11, hReg, qt1, 4);
+        }
+        if (pw == 0) {
+          uint32_t ku = 0; int ks = 0; uint32_t kph = 0;
+          auto advK = [&]() __attribute__((always_inline)) { ++ku; if (++ks == NKV) { ks = 0; kph ^= 1u; } };
           for (int t = 0; t < tiles; ++t) {
             if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
             barExpect(kvFull + ks, L::KV_TX);
@@ -8684,17 +8738,23 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
             const uint32_t prevPh = (uint32_t)((t - 1) & 1);
             const int s0 = (rIdx == 2) ? 3 : rIdx;
             if (ru >= 3u) barWait(bEmpty + s0, rPh ^ 1u);
-            barExpect(bFull + s0, BIAS_B);
-            tma3(su(smem) + (uint32_t)s0 * BIAS_B, &p.mb, bFull + s0, t * BK, qt0 * BQ, hReg);
+            if (!(bPre0 && t == 0)) {
+              barExpect(bFull + s0, BIAS_B);
+              tma3(su(smem) + (uint32_t)s0 * BIAS_B, &p.mb, bFull + s0, t * BK, qt0 * BQ, hReg);
+            }
             advR3();
             const int s1 = (rIdx == 2) ? 3 : rIdx;
             if (ru >= 3u) barWait(bEmpty + s1, rPh ^ 1u);
-            barExpect(bFull + s1, BIAS_B);
-            tma3(su(smem) + (uint32_t)s1 * BIAS_B, &p.mb, bFull + s1, t * BK, qt1 * BQ, hReg);
+            if (!(bPre0 && t == 0)) {
+              barExpect(bFull + s1, BIAS_B);
+              tma3(su(smem) + (uint32_t)s1 * BIAS_B, &p.mb, bFull + s1, t * BK, qt1 * BQ, hReg);
+            }
             advR3();
             if (t > 0) barWait(bEmpty + 2, prevPh);
-            barExpect(bFull + 2, BIAS_B);
-            tma3(su(smem) + 2u * (uint32_t)BIAS_B, &p.mb, bFull + 2, t * BK, qt2 * BQ, hReg);
+            if (!(bPre0 && t == 0)) {
+              barExpect(bFull + 2, BIAS_B);
+              tma3(su(smem) + 2u * (uint32_t)BIAS_B, &p.mb, bFull + 2, t * BK, qt2 * BQ, hReg);
+            }
           }
         }
       }
@@ -9373,6 +9433,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                       { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokBL2p(n));
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
   p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); TOK90_RAN = true;
+  {
+    static const bool biasPre16 = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE"))) &&
+                                  !(getenv("AF3_TOK_BPRE16") && !atoi(getenv("AF3_TOK_BPRE16")));
+    p.biasPre = biasPre16 && TOK90_BIASPRE;
+  }
   const int QT = (n + BQ - 1) / BQ, QGN2 = (QT + 1) / 2, QGN4 = (QT + 3) / 4;
   const int origItems = heads * (2 * QGN2 + QGN4);
   const int last = (n - 1) % BK + 1;

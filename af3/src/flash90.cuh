@@ -52,6 +52,9 @@ inline int kvFirst(bool k8, bool approx) {
   return env >= 0 ? env : ((k8 || !approx) ? 1 : 0);
 }
 inline bool qhOn() { static const bool on = !(getenv("AF3_QH") && !atoi(getenv("AF3_QH"))); return on; }
+// (#771, from Zhen Cao's report: the softmax reads a stage's bias / keys with ordinary loads, the next TMA write to that stage goes
+//  through the async proxy. The barrier orders the threads, a fence in the issuing thread (after `barWait(empty + s, ..)`) orders the two proxies. GH200, 8-bit
+//  4x4 kernel, 800-1,400 tokens: -0.6 .. +1.3 ms a fold, level; same bytes.)
 struct GateOut {
   bool want = false, in = false, att = false, out = false;
   bool out8Want = false, out8 = false;   // (#438B: gathered written directly as e4m3 [n][n][128])
@@ -3752,7 +3755,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
 #pragma unroll 1
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = (int)(u % NST);
-          if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+          if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
           tma3(st, &p.mb, full + s, t * BK, q0, h);
@@ -4333,7 +4336,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 #pragma unroll 1
         for (int t = kvPre; t < tiles; ++t, ++u) {
           const int s = (int)(u % NST);
-          if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+          if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
           tma3B(st,          &p.mb, full + s, t * BK, q0,      h);
@@ -4350,7 +4353,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 #pragma unroll 1
             for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
               const int s = (int)(u % NST);
-              if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+              if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
               const uint32_t st = su(smem) + (uint32_t)s * STG;
               barExpect(full + s, stgBytesN);
               tma3B(st,          &p.mb, full + s, pre * BK, q0n,      hn);
@@ -5082,7 +5085,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #pragma unroll 1
             for (int t = (LAST != 64 ? kvPre : 0); t < tiles; ++t, ++u) {
               const int s = (int)(u % NST);
-              if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+              if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
               const uint32_t st = su(smem) + (uint32_t)s * STG;
               barExpect(full + s, bBytes);
               tma3B(st, &p.mb, full + s, BT ? (q0) : (t * BK), BT ? (t * BK) : (q0), h, HT);
@@ -5099,7 +5102,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #pragma unroll 1
                 for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
                   const int s = (int)(u % NST);
-                  if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+                  if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
                   const uint32_t st = su(smem) + (uint32_t)s * STG;
                   barExpect(full + s, bBytesN);
                   tma3B(st, &p.mb, full + s, BT ? (q0n) : (pre * BK), BT ? (pre * BK) : (q0n), hn, HT);
@@ -5114,7 +5117,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if constexpr (HPAIR) feedB(std::true_type{});
           else if ((FZ ? 1 : p.bHint)) feedB(std::true_type{});
           else feedB(std::false_type{});
-        } else if (pt == 32) {
+        } else if (pt == 32) {   // (#771: no fence here - this kernel reads K / V only through wgmma, the same proxy as the TMA write)
           uint32_t u = 0; int kvPre = 0;
           int q0, row0, h; bool isPair;
           constexpr uint32_t kvBytes4 = (uint32_t)(4 * KV_ROW);
@@ -5201,7 +5204,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #pragma unroll 1
         for (int t = (LAST != 64 ? kvPre : 0); t < tiles; ++t, ++u) {
           const int s = (int)(u % NST);
-          if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+          if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
           tma3B(st, &p.mb, full + s, BT ? (q0) : (t * BK), BT ? (t * BK) : (q0), h, HT);
@@ -5223,7 +5226,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #pragma unroll 1
             for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
               const int s = (int)(u % NST);
-              if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+              if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
               const uint32_t st = su(smem) + (uint32_t)s * STG;
               barExpect(full + s, stgBytesN);
               tma3B(st, &p.mb, full + s, BT ? (q0n) : (pre * BK), BT ? (pre * BK) : (q0n), hn, HT);
@@ -6419,7 +6422,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
 #pragma unroll 1
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = (int)(u & 3u);
-          if (u >= NST) barWait(empty + s, ((u >> 2) - 1u) & 1u);
+          if (u >= NST) { barWait(empty + s, ((u >> 2) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
           tma3(st,                    &p.mb,  full + s, t * BK,        q0,     h);
@@ -6944,7 +6947,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
 #pragma unroll 1
         for (int t = kvPre; t < tiles; ++t, ++u) {
           const int s = (int)(u & 3u);
-          if (u >= NST) barWait(empty + s, ((u >> 2) - 1u) & 1u);
+          if (u >= NST) { barWait(empty + s, ((u >> 2) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
           tma3(st,                    &p.mb,  full + s, t * BK,       q0,          h);
@@ -6962,7 +6965,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
 #pragma unroll 1
             for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
               const int s = (int)(u & 3u);
-              if (u >= NST) barWait(empty + s, ((u >> 2) - 1u) & 1u);
+              if (u >= NST) { barWait(empty + s, ((u >> 2) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
               const uint32_t st = su(smem) + (uint32_t)s * STG;
               barExpect(full + s, stgBytesN);
               tma3(st,                    &p.mb,  full + s, pre * BK,       q0n,          hn);
@@ -7405,7 +7408,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #pragma unroll 1
           for (int t = kvPre; t < tiles; ++t, ++u) {
             const int s = (int)(u % NST);
-            if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+            if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
             const uint32_t st = su(smem) + (uint32_t)s * STG;
             barExpect(full + s, bBytes);
             if constexpr (BT) {
@@ -7430,7 +7433,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #pragma unroll 1
               for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
                 const int s = (int)(u % NST);
-                if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+                if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
                 const uint32_t st = su(smem) + (uint32_t)s * STG;
                 barExpect(full + s, bBytesN);
                 if constexpr (BT) {
@@ -7457,7 +7460,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #pragma unroll 1
           for (int t = kvPre; t < tiles; ++t, ++u) {
             const int s = (int)(u % NST);
-            if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+            if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
             const uint32_t st = su(smem) + (uint32_t)s * STG;
             barExpect(full + s, (P8 && !P8_KVB_BIAS && isPair) ? 2u * kvBytes : kvBytes);
             if (V8T && (FZ ? true : p.kv8p)) {
@@ -7480,7 +7483,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #pragma unroll 1
               for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
                 const int s = (int)(u % NST);
-                if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+                if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
                 const uint32_t st = su(smem) + (uint32_t)s * STG;
                 barExpect(full + s, (P8 && !P8_KVB_BIAS && pairN) ? 2u * kvBytes : kvBytes);
                 if (V8T && (FZ ? true : p.kv8p)) {
@@ -7550,7 +7553,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #pragma unroll 1
         for (int t = kvPre; t < tiles; ++t, ++u) {
           const int s = (int)(u % NST);
-          if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+          if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
           if constexpr (BT) {   // (#333: the column producer's bias, stored [h][key][query] - tiles fetched transposed)
@@ -7586,7 +7589,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #pragma unroll 1
             for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
               const int s = (int)(u % NST);
-              if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+              if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
               const uint32_t st = su(smem) + (uint32_t)s * STG;
               barExpect(full + s, stgBytesN);
               if constexpr (BT) {
@@ -8299,11 +8302,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 // warp; the 64-key tail has a warp for Q alone already). Same bytes. H100 SXM, R10 S5 T200, medians, warm folds: 1,200 tokens
 // 4,677.6 -> 4,670.2 ms (-8.45 paired, 7/8); 600 -2.5 (4/6), 800 +1.1, 1,000 -0.65, 1,400 +2.25 (1/8). GH200: level at 1,200 / 1,400.
 // AF3_FL8_QS2=1 every length, 0 never
+// (#775: 16 query tiles only with the packed Q)
 inline bool flQ8Slots2(int n, int lastKeys) {
   (void)lastKeys;
   static const int env = getenv("AF3_FL8_QS2") ? atoi(getenv("AF3_FL8_QS2")) : -1;
   const int qt1 = (n + BQ - 1) / BQ;
-  return env >= 0 ? env != 0 : (n >= 577 && n <= 1408 && qt1 != 16);
+  return env >= 0 ? env != 0 : (n >= 577 && n <= 1408 && (qt1 != 16 || qPackedOn(n)));
 }
 template <int LAST>
 inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
@@ -8477,7 +8481,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
 #pragma unroll 1
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = (int)(u & 3u);
-          if (u >= NST) barWait(empty + s, ((u >> 2) - 1u) & 1u);
+          if (u >= NST) { barWait(empty + s, ((u >> 2) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, STG);
           tma3(st,          &p.mb, full + s, t * BK, q0, h);
@@ -8832,7 +8836,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
 #pragma unroll 1
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = (int)(u % NST);
-          if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+          if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, bBytes);
           tma3B(st + 0 * BIAS_B, full + s, t * BK, q0,          h);
@@ -8848,7 +8852,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
 #pragma unroll 1
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = (int)(u % NST);
-          if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+          if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, 4u * (uint32_t)KV_ROW);
           asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "

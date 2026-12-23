@@ -230,9 +230,11 @@ inline LF_TLS bool Q_PACKED = false;
 // Whole 8-row groups only: a head's rows follow the previous head's at once, so the reader's second 4-row box must
 // never run past row n. No edge tiles (tail 0 or > 32), the 4x4 reader's lengths (key tiles % 4 != 1, 961..1,408))
 // (first length 1,345 -> 1089 once the head-major item order #670 rides on the packed layout: GH200 8a2 trunk of 3
-// passes, same bytes, 1,144 -1.6, 1,200 -4.6, 1,256 -5.2, 1,280 -5.0 ms; 1,000 / 1,024 level or slower, they stay interleaved)
+// passes, same bytes, 1,144 -1.6, 1,200 -4.6, 1,256 -5.2, 1,280 -5.0 ms; 1,000 / 1,024 level or slower)
+// (claude #775: 1089 -> 961, which adds 993..1,024. With ONE Q slot packing was level there and so were two slots alone; the pair
+//  pays: 1,000 tokens 8a2 R10 S5, GH200, n = 24: packed -1.6, two slots -1.3, both -9.9 ms of 2,508, same bytes)
 inline bool qPackedOn(int n) {
-  static const int lo = getenv("AF3_Q_PACKED") ? atoi(getenv("AF3_Q_PACKED")) : 1089;
+  static const int lo = getenv("AF3_Q_PACKED") ? atoi(getenv("AF3_Q_PACKED")) : 961;
   return lo > 0 && n >= lo && n >= 961 && n <= 1408 && (n & 7) == 0 && ((n + 63) / 64) % 4 != 1 && ((n % 64) == 0 || (n % 64) > 32);
 }
 // (fable #664c: L2 eviction hints on the packed Q reader - AF3_Q_HINT 0 off, 1 (default) Q requests evict_first,

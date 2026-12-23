@@ -4391,7 +4391,7 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8Perm32, half*
   if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   ZeroYP p{};
   p.warm = w8Perm32;
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 1 ? 64 : NW == 2 ? 128 : 96);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 1 ? 64 : (NW == 3 ? 96 : 128));
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
@@ -5619,7 +5619,11 @@ inline void runFp8OutZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, i
   else if (((M + 127) / 128) * 4 <= smCount()) launchFp8ZeroYTile<2, 192, 5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (((M + 127) / 128) * 3 <= smCount()) launchFp8ZeroYTile<2, 256, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (((M + 191) / 192) * 4 <= smCount()) launchFp8ZeroYTile<3, 192, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
-  else                                         launchFp8ZeroYTile<3, 256, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+  else {
+    static const bool z8_4192 = !(getenv("AF3_ZY8_4X192") && !atoi(getenv("AF3_ZY8_4X192")));
+    if (z8_4192 && ((M + 255) / 256) * 4 <= smCount()) launchFp8ZeroYTile<4, 192, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+    else                                               launchFp8ZeroYTile<3, 256, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+  }
 }
 inline bool useFp8DownZy(int M, int K, int N, const half* out) {
   return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct(M) || useZy261(M) || useZy1wLong8(M)) && zy522On();
@@ -5636,7 +5640,11 @@ inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, 
   else if (((M + 127) / 128) * 4 <= smCount()) launchFp8ZeroYTile<2, 192, 5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 127) / 128) * 3 <= smCount()) launchFp8ZeroYTile<2, 256, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 191) / 192) * 4 <= smCount()) launchFp8ZeroYTile<3, 192, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
-  else                                         launchFp8ZeroYTile<3, 256, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+  else {
+    static const bool z8_4192 = !(getenv("AF3_ZY8_4X192") && !atoi(getenv("AF3_ZY8_4X192")));
+    if (z8_4192 && ((M + 255) / 256) * 4 <= smCount()) launchFp8ZeroYTile<4, 192, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+    else                                               launchFp8ZeroYTile<3, 256, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+  }
 }
 inline bool useF16OutZy(int M, int K, int N, const half* out) {
   return (stageMask() & 8) && K == 768 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct(M) || useZy261(M) || useZy192(M) || useZy1wLong(M)) && zy522On();
