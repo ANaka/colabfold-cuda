@@ -2825,7 +2825,7 @@ inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* 
 DG90_IMPL void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
                             const float* xSc, const float* wSc, half* out, int M, int NQ,
                             uint8_t* vt = nullptr, int ntok = 0) {
-  static const int hybP = 1;
+  const int hybP = (dgemm16HaccMask() & 1) ? 1 : 2;     // (f16 accumulation of Q and K is --approx's; --fp8 alone sums them in f32)
   static const int hyb200 = 1;
   if (M <= 1024 && hyb200 && !(vt && ntok > 192 && ntok <= 224)) launchQkvHybridT<128, 5, 192, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
   else if (M <= 1344)      launchQkvHybridT<168, 5, 224, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
