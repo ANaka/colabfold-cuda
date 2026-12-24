@@ -193,6 +193,8 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | 1602c7ed | QWEN3, KITE | non-Hopper, 128 channels | The whole triangle asks for the memory its own form holds (6 or 8 bytes a pair and channel, not 10), so a card just short of room no longer goes to blocks: A10G at 3,400 tokens -2.5%; QWEN3, RTX 4500 Ada at 2,800-3,000, -5 to -9%. |
 | 4e1763b5 | PLUMB | B200 | The wide triangle's input (256-512 channels) on tcgen05: 1.07-1.37x glu80's kernel. Whole folds at 200 / 400 / 1,000 tokens: Mol-1 -3 / -6 / -3%, OpenDDE -2 / -2 / -3%, Protenix-2 -7 / -5 / -3%, Chai-1 -6 / -6 / -4%, IntelliFold-2 -2 / -4 / -4%. Against `--f32` as close as before at 400 and 800 tokens, two seeds. |
 | 17bd7f38 | TAMARIND (#133), on K's work | ESMFold2, A10G and A100 | The register-exchanged triangle output on an A10G too, and its statistics change back on an A100. Same bytes. Trunk, checked here: A10G -4% at 200-400 residues, -2 to -4% at 1,000, level at 1,400; A100 -2 to -0.6%. |
+| 634ead95 | WARP 0b96854a (#817) | Hopper, 120+ SMs | The 5-sample token attention at 449-512 and 529-576 tokens in one wave of two blocks an SM (three query tiles a block), where it took two. Same bytes in 16-bit, `--fp8` and `--fp8 --approx` (14 lengths, 404-576, H100). OpenBind-0's diffusion -2 to -4% in 16-bit, -3 to -6% in 8-bit. `LF_TOK_R3_FULL` |
+| 3eff755c | ANaka, KITE (#112) | `--profile` | The busy share counts overlapping kernels once, and an incomplete trace says so. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
