@@ -266,25 +266,106 @@ struct Tri8 {
     scale = 1.f / (2.f * (float)span);
   }
 };
+__global__ void bf16AbsMaxK(const __nv_bfloat16* __restrict__ p, size_t n, float* __restrict__ out) {
+  float mx = 0.f;
+  const size_t n8 = n >> 3;
+  const uint4* p4 = reinterpret_cast<const uint4*>(p);
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += (size_t)gridDim.x * blockDim.x) {
+    uint4 v = p4[i];
+    uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[k]));
+      mx = fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ float sm[8];
+  if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = mx;
+  __syncthreads();
+  if (threadIdx.x < 8) {
+    float v = sm[threadIdx.x];
+    for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffu, v, o));
+    if (threadIdx.x == 0 && v > 0.f) atomicMax(reinterpret_cast<int*>(out), __float_as_int(v));
+  }
+}
+
+// Per-fold dynamic E4M3 triangle-product scaling for full ESMFold2 under --fp8:
+// Pass 0 (and 1-pass coda) runs exact BF16 prod + records per-block absmax; passes 1..N (and confidence samples 1..N-1)
+// run E4M3 prod8 at power-of-2 scale 2^floor(log2(224 / max(amax, 1e-3))) clamped to [2^-20, 2^20].
+struct ProdCalState {
+  static constexpr int MAX_T = 512;
+  float* dAmax = nullptr;
+  std::map<std::string, int> idx;
+  std::vector<float> scale;
+  int resolvedN = 0;
+  void reset() { idx.clear(); scale.clear(); resolvedN = 0; }
+  void ensureBuf() { if (!dAmax) CK(keptMalloc(&dAmax, MAX_T * sizeof(float))); }
+  bool needsCal(const std::string& key) const {
+    return tri90::fullProdCal() && idx.find(key) == idx.end();
+  }
+  void resolvePending() {
+    int n = (int)scale.size();
+    if (n <= resolvedN) return;
+    std::vector<float> h(n - resolvedN, 0.f);
+    CK(cudaMemcpyAsync(h.data(), dAmax + resolvedN, (n - resolvedN) * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    for (int i = resolvedN; i < n; ++i) {
+      float amax = fmaxf(h[i - resolvedN], 1e-3f);
+      float sc = exp2f(floorf(log2f(224.f / amax)));
+      scale[i] = fminf(fmaxf(sc, exp2f(-20.f)), exp2f(20.f));
+    }
+    resolvedN = n;
+  }
+  std::tuple<bool, float, float*> pick(const std::string& key, float defaultScale) {
+    if (!tri90::fullProdCal()) return {false, defaultScale, nullptr};
+    ensureBuf();
+    auto it = idx.find(key);
+    if (it == idx.end()) {
+      int id = (int)scale.size();
+      if (id >= MAX_T) return {true, 1.f, nullptr};
+      idx[key] = id; scale.push_back(0.f);
+      CK(cudaMemsetAsync(dAmax + id, 0, sizeof(float), STREAM));
+      return {true, 1.f, dAmax + id};
+    }
+    if (scale[it->second] == 0.f) resolvePending();
+    return {false, scale[it->second], nullptr};
+  }
+};
+inline ProdCalState& prodCalState() { static ProdCalState s; return s; }
+inline float ef2CnScale() { return tri90::fullProdCal() ? 4.f : 16.f; }
+inline float ef2SwScale(const std::string& Tn) {
+  if (!tri90::fullProdCal()) return 4.f;
+  if (!Tn.compare(0, 11, "msaEncoder/") || !Tn.compare(0, 11, "confidence/")) return 0.125f;
+  return 0.5f;
+}
+
 inline bool tri8On(int L, int C) { return C == tri90::CZ && PAIR16 && fp8TriHopper() && !fp8Tensor() && tri90::use(L); }
 // one triangle of it. fuse: the pair transition that follows; true where the output kernel ran that too
 inline bool triangle8(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing, const std::string& fuse) {
   const Tri8 t(L);
-  uint8_t* a = scratch<uint8_t>("ftri.ab90f8", 2 * t.plane * C); uint8_t* b = a + t.plane * C;
-  // (both directions in the outgoing layout, the incoming one's pair read transposed)
-  tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, nullptr, L, t.Lp, !outgoing, true, t.ld);
-  const uint8_t *x = outgoing ? a : b, *y = outgoing ? b : a;
-  if (tri90::outputMode(L) == 3) {
+  const bool wantP8 = (tri90::outputMode(L) == 3);
+  const float cns = ef2CnScale(), sws = fuse.empty() ? 4.f : ef2SwScale(fuse);
+  auto [useBf16Cal, sc, amaxP] = wantP8 ? prodCalState().pick(Tn, t.scale) : std::make_tuple(true, 1.f, (float*)nullptr);
+  if (wantP8 && !useBf16Cal) {
+    uint8_t* a = scratch<uint8_t>("ftri.ab90f8", 2 * t.plane * C); uint8_t* b = a + t.plane * C;
+    tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, nullptr, L, t.Lp, !outgoing, true, t.ld);
+    const uint8_t *x = outgoing ? a : b, *y = outgoing ? b : a;
     uint8_t* prod = scratch<uint8_t>("ftri.prod8", t.plane * C);
-    triContractTN8(t.Lp, t.ld, t.plane, C, t.scale, x, y, prod);
-    if (!fuse.empty() && tri90::triOutTrans8(prod, pair, L, t.Lp, Tn, fuse, t.scale, t.ld)) return true;
-    tri90::triOutGated8(prod, pair, L, t.Lp, Tn, t.scale, t.ld);
+    triContractTN8(t.Lp, t.ld, t.plane, C, sc, x, y, prod);
+    if (!fuse.empty() && tri90::triOutTrans8(prod, pair, L, t.Lp, Tn, fuse, sc, t.ld, cns, sws)) return true;
+    tri90::triOutGated8(prod, pair, L, t.Lp, Tn, sc, t.ld, cns);
     return false;
   }
-  __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.prod", t.plane * C);
-  triContractTN(t.Lp, t.plane, C, 1.f, x, y, prod, true);
-  if (!fuse.empty() && tri90::triOutTrans(prod, pair, L, t.Lp, Tn, fuse)) return true;
-  tri90::triOutGated(prod, pair, L, t.Lp, Tn);
+  const size_t plane16 = (size_t)t.Lp * t.Lp;
+  uint8_t* a = scratch<uint8_t>("ftri.ab90f8", 2 * plane16 * C); uint8_t* b = a + plane16 * C;
+  tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, nullptr, L, t.Lp, !outgoing, true, t.Lp);
+  const uint8_t *x = outgoing ? a : b, *y = outgoing ? b : a;
+  __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.prod", plane16 * C);
+  triContractTN(t.Lp, plane16, C, 1.f, x, y, prod, true);
+  if (amaxP) bf16AbsMaxK<<<256, 256, 0, STREAM>>>(prod, plane16 * C, amaxP);
+  if (!fuse.empty() && tri90::triOutTrans(prod, pair, L, t.Lp, Tn, fuse, cns, sws)) return true;
+  tri90::triOutGated(prod, pair, L, t.Lp, Tn, nullptr, nullptr, cns);
   return false;
 }
 template <class TA, class TP>
@@ -505,7 +586,7 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
   // an H100/H200 from 256 x 256 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
-  if (C == tri90::CZ && tri90::useTrans(P, I)) { tri90::transition(pair, P, Tn); return; }
+  if (C == tri90::CZ && tri90::useTrans(P, I)) { tri90::transition(pair, P, Tn, true, nullptr, tri90::TI, ef2SwScale(Tn)); return; }
   // whole waves of transitionUpK within ~64 MB of widened rows (see transitionUpWaveRows) - or 1 GB where the card
   // has the room: fewer, larger down-projection GEMMs, which cuBLAS runs on a faster kernel past ~100k rows. The
   // trunk at 988 tokens 2556 -> 2485 ms (-2.8%), at 494 601 -> 598, at 261 194 -> 193, byte-identical on all three
@@ -820,19 +901,25 @@ inline void triangleBlockedFusedEf2(float* pair, const float* mask, int L, int C
 // and the next block's outgoing input as one, is left out: 1% at 800 tokens, none at 1,000. False: not here
 inline bool blocks8(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to) {
   if (!(tri8On(L, C) && tri90::outputMode(L) == 3 && mask == tri90::ONES_MASK)) return false;
+  auto B = [&](int b) { return prefix + "/" + std::to_string(b) + "/"; };
+  if (prodCalState().needsCal(B(from) + "triangleMultiplicationOutgoing/")) return false;
   const Tri8 t(L);
+  const float cns = ef2CnScale();
   uint8_t* a = scratch<uint8_t>("ftri.ab90f8", 2 * t.plane * C); uint8_t* b8 = a + t.plane * C;
   uint8_t* prod = scratch<uint8_t>("ftri.prod8", t.plane * C);
-  auto B = [&](int b) { return prefix + "/" + std::to_string(b) + "/"; };
   auto in = [&](int b) { tri90::triIn(pair, nullptr, B(b) + "triangleMultiplicationOutgoing/", a, nullptr, L, t.Lp, false, true, t.ld); };
   in(from);
   for (int b = from; b < to; ++b) {
     const std::string tOut = B(b) + "triangleMultiplicationOutgoing/", tIn = B(b) + "triangleMultiplicationIncoming/", tTr = B(b) + "pairTransition/";
-    triContractTN8(t.Lp, t.ld, t.plane, C, t.scale, b8, a, prod);       // (b, a swapped: the outgoing product transposed, as triOutIn8 reads it)
-    if (!tri90::triOutIn8(prod, pair, a, L, t.Lp, tOut, tIn, t.scale, t.ld)) { fprintf(stderr, "ef2: triOutIn8 refused a pair blocks8 took\n"); lfExit(1); }
-    triContractTN8(t.Lp, t.ld, t.plane, C, t.scale, b8, a, prod);
-    if (!tri90::triOutTrans8(prod, pair, L, t.Lp, tIn, tTr, t.scale, t.ld)) {
-      tri90::triOutGated8(prod, pair, L, t.Lp, tIn, t.scale, t.ld);
+    auto [calO, scO, amaxO] = prodCalState().pick(tOut, t.scale);
+    (void)calO; (void)amaxO;
+    triContractTN8(t.Lp, t.ld, t.plane, C, scO, b8, a, prod);       // (b, a swapped: the outgoing product transposed, as triOutIn8 reads it)
+    if (!tri90::triOutIn8(prod, pair, a, L, t.Lp, tOut, tIn, scO, t.ld, cns)) { fprintf(stderr, "ef2: triOutIn8 refused a pair blocks8 took\n"); lfExit(1); }
+    auto [calI, scI, amaxI] = prodCalState().pick(tIn, t.scale);
+    (void)calI; (void)amaxI;
+    triContractTN8(t.Lp, t.ld, t.plane, C, scI, b8, a, prod);
+    if (!tri90::triOutTrans8(prod, pair, L, t.Lp, tIn, tTr, scI, t.ld, cns, ef2SwScale(tTr))) {
+      tri90::triOutGated8(prod, pair, L, t.Lp, tIn, scI, t.ld, cns);
       transition256(pair, (size_t)L * L, C, tTr);
     }
     if (b + 1 < to) in(b + 1);

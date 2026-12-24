@@ -170,6 +170,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   auto mem = [&](const char* at) { if (!warm) memReport(at); };
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   int T = (int)M.meta("meta/tokens");
+  prodCalState().reset();
   buildBonds(T);
   // (af3-any-model's ESM-C blob carries no header: its shapes say the tower - 80 blocks of 2560, heads of 64)
   // (through towerKey: a float32 export names the same tower c/blocks/<k>/...)
