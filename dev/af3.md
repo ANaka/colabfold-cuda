@@ -410,6 +410,13 @@ interleaved rounds against the tree before:
 | the three forms, the transition hybrid | 77-79 | 180-182 | 696 | 209-211 |
 | **the triangle input and the hybrid transition, the grid form off (shipped)** | 77-80 | **187-188** | **705** | **215-218** |
 
+On a B200 the 128-channel pair transition is off that list since 2026-12-23: its products take f16 inputs (f32 sums), because the 16-bit
+kernel (`pair_tc5.cuh`) is the faster one there, about 8% of a fold at 1,000 tokens on OpenBind-0, Boltz-2 and RoseTTAFold 3. FoldBench, 8-bit ->
+16-bit, acceptable interfaces: 966 (three models, up to three seeds), -0.31 points [-1.94, +1.49]; one seed alone read -1.45 [-3.20, 0.00], and two
+more did not hold it. Every other FP8 card keeps the e4m3 form, which is faster there: 16-bit costs a fold 2-2.6% on an RTX 5090, 1.5-1.9% on an
+L40S and 0.9-2.1% on an RTX 4500 Ada. The e4m3 form does push pTM up against the 16-bit one (OpenBind-0 on an L40S, +0.015 over ten mid-confidence
+proteins, up in 9), with no change in the structures: 276 interfaces, 0.00 points [-1.89, +2.18].
+
 Per kernel at 522 tokens, of the 4-pass fold: the triangle input 88 -> 55 ms, the transition 72 -> 46 (all-e4m3), the
 grid input 87 -> 74 (its epilogue - the flash layout, k and v e4m3 - is most of what is left, as AlphaFold 2 found).
 

@@ -214,10 +214,31 @@ inline int approxFlagLevel(const char* f) {
   return f[9] - '0';
 }
 inline bool isApproxFlag(const char* f) { return !strcmp(f, "--approx") || !strncmp(f, "--approx=", 9); }
+inline bool fp8Tensor();
+inline int ccOf();
+// 🔴 A JOB'S --no-fp8, --fp8 AND --mem: the process's own flags, which a client (--server=) used to take out of its
+// OWN argv (processSettings) and so never sent - `cf-af3 --server=<dir> --no-fp8` folded with FP8 and said nothing
+// (reported by Anthropic). A client sends them now and the server answers here: taken where the server already folds
+// that way, refused by name where it does not (a job cannot switch it: the server's kernels and weights are chosen for
+// it), and --mem, a whole process's report, is the server's.
+inline int jobProcessFlag(const std::string& f) {
+  if (f == "--no-fp8") {
+    if (fp8Tensor() || proc().fp8Asked) { fprintf(stderr, "--no-fp8: this server folds with FP8 forms on this card - start one with --no-fp8 for this fold\n"); return -1; }
+    return 1;      // (the server's own --no-fp8, its --f32, or a card with no FP8 form: the fold it would be anyway)
+  }
+  if (f == "--fp8") {      // (a Hopper card folds in 8-bit where its server was started with --fp8; the other FP8 cards unless --no-fp8)
+    if (proc().fp8Asked) return 1;
+    if (proc().noFp8 || ccOf() == 90) { fprintf(stderr, "--fp8: this server folds without the 8-bit mode - start one with --fp8 for this fold\n"); return -1; }
+    return 1;
+  }
+  if (f == "--mem") { fprintf(stderr, "--mem: a report of the whole server's device memory - start the server with --mem\n"); return -1; }
+  return 0;
+}
 // A served job's precision flag, against its server's path (f32: started with --f32; --approx: the level it was
 // started at): 0 not one, 1 taken (it changes nothing), -1 refused (said why). A job cannot switch the path: the
 // weights and every buffer are laid out for it.
 inline int jobPrecisionFlag(const std::string& f, bool f32) {
+  if (int p = jobProcessFlag(f)) return p;
   if (f == "--fast") { noteFastRetired(); return 1; }
   if (isApproxFlag(f.c_str())) {
     int lv = approxFlagLevel(f.c_str());
@@ -261,9 +282,14 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
   lf::canonicalWeightsArgs(argc, argv);
   ProcessSettings& s = processSettingsHeld();
   s.noFp8 = !fp8ByDefault;
+  // a client (--server=<dir>) folds nothing itself: the process's flags are its job's, left in argv to be sent to the
+  // server, which takes or refuses each (jobProcessFlag)
+  bool client = false;
+  for (int i = 1; i < argc; ++i) client |= !strncmp(argv[i], "--server=", 9);
   int kept = 1;
   for (int i = 1; i < argc; ++i) {
-    if (!strcmp(argv[i], "--no-fp8")) { s.noFp8 = true; s.fp8Asked = false; }
+    if (client && (!strcmp(argv[i], "--no-fp8") || !strcmp(argv[i], "--fp8") || !strcmp(argv[i], "--mem") || isApproxFlag(argv[i]))) argv[kept++] = argv[i];
+    else if (!strcmp(argv[i], "--no-fp8")) { s.noFp8 = true; s.fp8Asked = false; }
     else if (!strcmp(argv[i], "--fp8")) { s.noFp8 = false; s.fp8Asked = true; }
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
     else if (!strcmp(argv[i], "--fast")) noteFastRetired();

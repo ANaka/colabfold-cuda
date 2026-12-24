@@ -15,6 +15,7 @@ A baseline is this machine's: a fold does not reproduce to the digit on another 
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -207,6 +208,51 @@ def served_seeds():
         log.close()
 
 
+def command_seeds():
+    """🔴 A COMMAND'S --seed WINS OVER A JOB'S modelSeeds IN --batch AND --serve, AS IN ONE FOLD: the server a batch starts
+    with the command's flags, and `--serve --seed=N`, folded a job naming modelSeeds at the job's seed, with only the
+    conformers at N (reported by Anthropic, 2026-12). Each must be the cold `--job --seed=1` fold, atom for atom; and a
+    batch line's own --seed wins over the command's. Returns a problem, or None."""
+    binary, job = os.path.join(REPO, "cf-af3"), os.path.join(FIX, "af3-jobs", "ubiquitin_monomer.json")   # (modelSeeds 42)
+    root = os.path.join(TMP, "command-seeds")
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root)
+    atoms = lambda pdb: [l for l in open(pdb) if l.startswith("ATOM")]
+    def fold(*args):
+        p = subprocess.run([binary, *args], capture_output=True, text=True)
+        if p.returncode:
+            raise RuntimeError(f"{' '.join(args)}: exit {p.returncode}: {(p.stdout + p.stderr).strip()[-200:]}")
+    try:
+        for seed in (1, 7):
+            fold(f"--job={job}", "--steps=25", f"--seed={seed}", f"--out={root}/cold{seed}.pdb")
+        lines = os.path.join(root, "lines.txt")
+        open(lines, "w").write(f"{root}/batch1.pdb --job={job}\n{root}/batch7.pdb --job={job} --seed=7\n")
+        fold(f"--batch={lines}", "--steps=25", "--seed=1")
+        serve = os.path.join(root, "q")
+        log = open(os.path.join(root, "server.log"), "w")
+        server = subprocess.Popen([binary, f"--serve={serve}", "--steps=25", "--seed=1"], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            for _ in range(600):
+                if server.poll() is not None or "serving" in open(log.name).read():
+                    break
+                time.sleep(0.1)
+            if server.poll() is not None:
+                return "the resident server did not start: " + open(log.name).read().strip()[-200:]
+            fold(f"--server={serve}", f"--job={job}", f"--out={root}/served1.pdb")
+        finally:
+            server.terminate()
+            server.wait()
+    except RuntimeError as e:
+        return str(e)
+    if atoms(f"{root}/batch1.pdb") != atoms(f"{root}/cold1.pdb"):
+        return "--batch --seed=1 over a job with modelSeeds is not the cold --job --seed=1 fold"
+    if atoms(f"{root}/batch7.pdb") != atoms(f"{root}/cold7.pdb"):
+        return "a --batch line's own --seed=7 did not win over the command's --seed=1"
+    if atoms(f"{root}/served1.pdb") != atoms(f"{root}/cold1.pdb"):
+        return "a job with modelSeeds on a --serve --seed=1 server is not the cold --job --seed=1 fold"
+    return None
+
+
 def served_arm():
     """The cases again on one resident server a model, as python/localfold/worker.py runs it (--fold), each
     held to its own cold fold above (served.py) - a model's server folds everything of that model in the gate's
@@ -304,6 +350,9 @@ def main():
         os.makedirs(TMP, exist_ok=True)
         problem = served_seeds()
         print(f"{'served seeds':22s} " + ("ok" if problem is None else "FAILED: " + problem), flush=True)
+        failed += problem is not None
+        problem = command_seeds()
+        print(f"{'command seeds':22s} " + ("ok" if problem is None else "FAILED: " + problem), flush=True)
         failed += problem is not None
     if not only or "served" in only:
         failed += served_arm()
