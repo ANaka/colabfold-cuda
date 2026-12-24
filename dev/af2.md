@@ -587,7 +587,8 @@ The monomer's template pair stack (two blocks a template, 64 channels) reads the
 the weights, never the pair, so every pass made the same representations. Pass 0 keeps them and later passes run only
 the attention against their own pair. They are kept in `tmplheld.*`, which is in no shared family: the f32
 representations with several templates (L^2 * 64 * 4 bytes each), the f16 values alone with one. `held` is set from the
-pass number, so nothing crosses a fold. The multimer's stack reads the query pair, `--use-dropout` draws new masks each
+pass number and the buffer is given back at the fold's end (the warm-up fold's too), so nothing crosses a fold: kept by
+name like other scratch, a server held it through every later fold, 1 GB after one of 1,000 residues and four templates. The multimer's stack reads the query pair, `--use-dropout` draws new masks each
 pass and a card short of memory gives the buffers back, so those three run every pass as before.
 `--define=LF_AF2_TMPL_ONCE=0` turns it off.
 

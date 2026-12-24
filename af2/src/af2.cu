@@ -875,6 +875,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     for (float* p : {t.msa, t.extra, t.pair, t.pairMask, prevRow, prevPair, prevPos, single}) CK(lfFree(p));
     if (graph) CK(cudaGraphExecDestroy(graph));
     SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
+    // (and the template pair stack's result, the one large buffer no other module's scratch shares: 1 GB at 1,000 residues with four
+    // templates, which a served process would hold through every later fold, whether that one reads it or not)
+    releaseScratchStream({ "tmplheld." });
   };
   if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
