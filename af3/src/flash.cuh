@@ -1016,8 +1016,34 @@ template <int D, int WARPS, int BK, int MT = 2, int RR = 1> __host__ __device__ 
 // (an FP8 part runs flash8 below instead, through the pair track: e4m3 MMAs, half of these)
 // OT: the output's type - f16, or bf16 (af2's bf16 MSA, whose output projection then reads bf16)
 // A16: the f16 P V accumulators (LF_ACC16's, a form's own choice: AF3's pair attention takes them below ~1,800 tokens)
+// GeForce Blackwell (sm_120 RTX 5090 / sm_121 GB10, 100 KB SMEM/SM): clamp launch_bounds via fitBlocks so A16's
+// 4-block request does not cap registers at 128 on 2-block-SMEM cards (188 regs, 0 spills at BK=48; 149 regs, 0 spills,
+// 3 blk/SM at BK=32). 0: off (bit-exact base); 1: BK=48 A16 (2 blk/SM); 2: BK=32 A16 (3 blk/SM).
+#ifndef LF_FA2_A16_SM12
+#define LF_FA2_A16_SM12 1
+#endif
+template <int D, int WARPS, int BK, int MT, int RR, bool ONE, bool A16>
+constexpr int fa2LaunchMinBlocks() {
+  constexpr int want = (!ONE && WARPS * RR == 4 && D == 8 && BK <= 64) ? 4
+      : (A16 && !ONE && WARPS * RR == 4 && D == 32 && BK == 48 && MT == 2) ? 4
+      : (!ONE && WARPS * RR == 4 && WARPS * MT <= 4 && (BK <= 48 || (BK == 64 && D <= 32)) && (D <= 32 || (D == 64 && MT == 1))) ? 3 : 1;
+#if LF_FA2_A16_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+  if constexpr (A16 && !ONE && D == 32 && WARPS == 2 && RR == 2 && MT == 2 && (BK == 48 || BK == 32)) {
+    constexpr size_t stBytes = (ONE ? 1 : 2) * fa2Stage<D, WARPS, BK, MT, RR>();
+    constexpr size_t ysBytes = (size_t)WARPS * RR * 16 * MT * (D + 8) * 2;
+    return fitBlocks(want, stBytes > ysBytes ? stBytes : ysBytes);
+  }
+#endif
+  return want;
+}
+#if LF_FA2_A16_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+static_assert(fa2LaunchMinBlocks<32, 2, 48, 2, 2, false, true>() == 2, "sm_12x BK=48 A16 seats 2 blocks/SM");
+static_assert(fa2LaunchMinBlocks<32, 2, 32, 2, 2, false, true>() == 3, "sm_12x BK=32 A16 seats 3 blocks/SM");
+static_assert(fa2LaunchMinBlocks<8, 2, 64, 2, 2, false, true>() == 4, "sm_12x AF2 D=8 BK=64 keeps 4");
+static_assert(fa2LaunchMinBlocks<32, 2, 64, 2, 2, false, true>() == 3, "sm_12x AF2 D=32 BK=64 keeps 3");
+#endif
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
-__global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D == 8 && BK <= 64) ? 4 : (A16 && !ONE && WARPS * RR == 4 && D == 32 && BK == 48 && MT == 2) ? 4 : (!ONE && WARPS * RR == 4 && WARPS * MT <= 4 && (BK <= 48 || (BK == 64 && D <= 32)) && (D <= 32 || (D == 64 && MT == 1))) ? 3 : 1) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
+__global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, BK, MT, RR, ONE, A16>()) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
     size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
   // strides in elements: a grid row's qkvg, a position's within it, and the output's - the dense layout is
@@ -1575,9 +1601,12 @@ inline bool flash2RWideKeys() {
 // (512 rows, n keys) 0.280 / 0.293 at 261, 0.445 / 0.481 at 330, 0.928 / 0.999 at 600, 1.897 / 1.928 at 900, 1.193 / 1.134
 // at 700 (64 there)
 // (fable 129c74ce / e67eb7e) The f16 P V accumulators (A16) where an SM holds FOUR blocks of the 48-key form (an A100's 164 KB,
-// an H100's 228 when it does not run flash90). On a 100 KB card (sm_86/89/120: two blocks either way) the form is the register
-// squeeze without the blocks - an RTX PRO 6000's Protenix-2 at 512 tokens 327 -> 435 ms of the fold - so it keeps the f32
-// accumulators there. Attention-internal f16 accumulation (the precision policy's allowance). --define=LF_FA2_A16=0: never
+// an H100's 228 when it does not run flash90). On older 100 KB cards (sm_86/sm_89, or sm_120/sm_121 JIT'd from older PTX
+// without fitBlocks clamping where minBlocks=4 squeezed registers to 128 and spilled 16 B, taking RTX PRO 6000 Protenix-2
+// at 512 tokens 327 -> 435 ms) it keeps the f32 accumulators. On GeForce/Workstation Blackwell (cc 120 RTX 5090 / PRO 6000,
+// cc 121 GB10) compiled natively (ptxVersion >= 120), fitBlocks relaxes A16 launch_bounds to 2 blk/SM (188 regs, 0 spills,
+// BK=48) or 3 blk/SM (149 regs, 0 spills, BK=32). Attention-internal f16 accumulation (the precision policy's allowance).
+// --define=LF_FA2_A16=0: never; --define=LF_FA2_A16_SM12=0: off on sm_12x
 #ifndef LF_FA2_A16
 #define LF_FA2_A16 1
 #endif
@@ -1586,7 +1615,18 @@ inline bool flash2RA16() {
     int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
     const size_t block = std::max(2 * fa2Stage<32, 2, 48, 2, 2>(), (size_t)2 * 2 * 16 * 2 * (32 + 8) * 2);
-    return LF_FA2_A16 && (size_t)perSm >= 4 * (block + 1024);
+    if (!LF_FA2_A16) return false;
+    if ((size_t)perSm >= 4 * (block + 1024)) return true;
+    if constexpr (LF_FA2_A16_SM12 != 0) {
+      const int cc = ccOf();
+      if (cc == 120 || cc == 121) {
+        // Prove native sm_120/sm_121 device code with fitBlocks was compiled in (not sm_89/sm_90 PTX with minBlocks=4).
+        cudaFuncAttributes attr;
+        CK(cudaFuncGetAttributes(&attr, flashGrid2R<32, 2, 48, 2, 2, false, false, half, true, true>));
+        return attr.ptxVersion >= 120;
+      }
+    }
+    return false;
   }();
   return on;
 }
@@ -1995,9 +2035,14 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
       fprintf(stderr, "flashGrid: scaled V (%g) reached non-flash90 fallback (n=%d, rows=%zu)\n", fl90::GATE_OUT.vScale, n, rows);
       lfExit(1);
     }
-    // (AF3's family: the f16-accumulator form at every size where an SM holds four of its blocks - flashGrid2RDirect's note)
+    // (AF3's family: the f16-accumulator form where an SM holds four of its blocks, or natively on sm_120/sm_121 - flashGrid2RDirect's note)
     if constexpr (!LF_ACC16) {
-      if (flash2RA16()) { flashGrid2RRun<D, 2, 48, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+      if (flash2RA16()) {
+        if constexpr (LF_FA2_A16_SM12 == 2) {
+          if (ccOf() == 120 || ccOf() == 121) { flashGrid2RRun<D, 2, 32, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+        }
+        flashGrid2RRun<D, 2, 48, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return;
+      }
     }
     if (flash2RWideKeysFor(n)) flashGrid2RRun<D, 2, 64, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     else flashGrid2RRun<D, 2, BK, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
@@ -2178,6 +2223,12 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     // (the accumulator's rounding grows with the keys). Its order stays the default: the heads back to back (sw < 0) loses at 2,048
     if constexpr (!LF_ACC16) {
       if (flash2RA16()) {
+        if constexpr (LF_FA2_A16_SM12 == 2) {
+          if (ccOf() == 120 || ccOf() == 121) {
+            flashGrid2RRun<32, 2, 32, 2, 2, false, false, OT, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+            return true;
+          }
+        }
         flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
         return true;
       }
