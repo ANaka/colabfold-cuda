@@ -18,7 +18,7 @@ void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
                  const float* bias, const float* norm, float* pair,
                  int n, int Sp, float down, float up, bool after,
                  cudaStream_t stream, bool usePdl,
-                 bool use3Wg = false, unsigned* pvOvf = nullptr);
+                 bool use3Wg = false, unsigned* pvOvf = nullptr, float* keep = nullptr);
 
 void tu_runIn8(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
                const half* wl, const half* wr, const float* mask,
@@ -29,12 +29,12 @@ void tu_runIn8(const float* msa, const half* lnIn, const float* lnS, const float
 void tu_runFused8(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
                   const float* bias, const float* norm, float* pair,
                   int n, int Sp, float down, float up, bool after,
-                  cudaStream_t stream, bool usePdl);
+                  cudaStream_t stream, bool usePdl, float* keep = nullptr);
 
 void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMajor,
                     const float* bias, const float* norm, float* pair,
                     int n, int Sp, float down, float up, bool after,
-                    cudaStream_t stream, bool usePdl, unsigned* pvOvf);
+                    cudaStream_t stream, bool usePdl, unsigned* pvOvf, float* keep = nullptr);
 
 inline bool canRunShape(bool pair16, int n, int S, int Cm, int O, int C, bool hasBias, bool sharded) {
   return pair16 && !sharded && !hasBias && O == 32 && C == 128 &&
