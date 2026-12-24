@@ -910,7 +910,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     const size_t wide = needPde && M.flag("trunk.dialect.preSymmetrisedPde") ? 2 * (size_t)C : (size_t)C;
     return f < pairs * (wide + 2 * 64 + 5) * sizeof(float) + spareKept(tt, 20);
   }();
-  if (shortPair(pairs, C) || headsTight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "p16." });
+  if (shortPair(pairs, C) || headsTight) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "p16.", "attn." });
   memReport("confidence: blocks done");
   // the error bins: 64 of them up to 31 A, the last one step past the second-to-last
   static const bool confOptOn = true;
