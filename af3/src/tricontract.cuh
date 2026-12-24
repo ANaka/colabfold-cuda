@@ -184,7 +184,8 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     // contr8M, so they never time; with no entry they take the heuristic's first candidate.
     const bool tbl8M = contr8M && (batch == 320 || batch == 448);
     const int wantTile8M = tbl8M ? (tile8MEnv >= 0 ? tile8MEnv :
-        (m == 400 ? 266 : m == 304 ? 243 : m == 416 ? 184 : m == 432 ? 184 : m == 496 ? 201 :
+        (m == 304 ? 243 : m == 320 ? 30 : m == 336 ? 251 : m == 352 ? 201 : m == 368 ? 32 :
+         m == 384 ? 28 : m == 400 ? 266 : m == 416 ? 184 : m == 432 ? 184 : m == 496 ? 201 :
          m == 528 ? 460 : m == 608 ? 30 : m == 800 ? 465 : m == 1024 ? 20 :
          m == 1280 ? 29 : m == 1408 ? 201 : 0)) : 0;
     const int wantTile8 = contr8 ? (tile8Env >= 0 ? tile8Env :
