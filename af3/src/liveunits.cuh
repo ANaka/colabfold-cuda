@@ -19,6 +19,7 @@
 //
 // Compile-time: build.sh --define=LF_LIVE_UNITS=0 keeps every unit (the control build).
 #pragma once
+#include "liveplanes.cuh"
 #ifndef LF_LIVE_UNITS
 #define LF_LIVE_UNITS 1
 #endif
@@ -167,11 +168,7 @@ inline void compactTransitions(int seg, bool f32) {
 // pair, and only its first planes(pre) planes need contracting. The norm's mean and variance are over all C planes, as before.
 //
 // Planes are dropped as units are, by eps(): of the product's variance and of the energy written to any one output channel.
-inline LF_TLS std::map<std::string, int> PLANES;      // a triangle's name -> the planes to contract, a multiple of 64
-inline int planes(const std::string& pre, int C) {
-  auto it = PLANES.find(pre);
-  return it == PLANES.end() ? C : it->second;
-}
+// (PLANES and planes(pre, C): liveplanes.cuh)
 // p[k]: plane k's size (the product of its operands' mean squares; a's column is the projection's 2 k, b's 2 k + 1); e[k] the same
 // through the centre scale
 __global__ void planeEnergyK(const float* __restrict__ Wp, const float* __restrict__ gamma, const float* __restrict__ beta,

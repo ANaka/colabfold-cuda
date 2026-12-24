@@ -14,6 +14,7 @@
 // ch, 2ch + 1 b's (the [projection | gate] matrix's interleave, as triIn256K reads it).
 #pragma once
 #include "fused256.cuh"
+#include "liveplanes.cuh"
 #include "tinw90.cuh"       // (Hopper: the wide pair's input on wgmma - a weight tile resident a block)
 
 // LN of the padded plane's rows into f16 (a padding row is LN(0) = the offset, as triIn256K computes it);
