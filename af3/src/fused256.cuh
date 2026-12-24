@@ -314,6 +314,13 @@ __device__ __forceinline__ void triangleOutTranspose(uint32_t (&w)[4], int lane)
   if (o2) { w[0] = s0; w[1] = s1; } else { w[2] = s0; w[3] = s1; }
 }
 
+// sm_120/sm_121 (GeForce Blackwell, 100 KB SMEM): register-exchanged 32-column triangleOutK<VST> (half the weight
+// stages/barriers, zero SMEM output staging, 16 B coalesced bf16 pair loads/stores, half & e4m3 gate support) plus
+// conflict-free 8-lane row stats (C=128/256). Bit-exact; --define=LF_TRIOUT_VST12=0 restores baseline.
+#ifndef LF_TRIOUT_VST12
+#define LF_TRIOUT_VST12 1
+#endif
+
 #ifndef OPUS_C64_MINB_IN
 #define OPUS_C64_MINB_IN 6
 #endif
@@ -405,8 +412,10 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   float ma = 0.f, ia = 0.f, mb = 0.f, ib = 0.f;
   if constexpr (VEC) {
     // (VST too: its tile is the 16-column form's, and it is the form cf-ef2 launches for a bf16 pair)
-#if defined(LF_EF2_STATS8) && LF_EF2_STATS8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
-    if constexpr (C == 256 && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
+#if (defined(LF_EF2_STATS8) && LF_EF2_STATS8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800) || \
+    (LF_TRIOUT_VST12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))
+    if constexpr ((C == 256 || (C == 128 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))) &&
+                  WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
       // Assign each group a different row pair. Reproduce the original 32-lane
       // reduction tree: each lane owns the sums that used to meet at xor 16
       // (and xor 8 for groups of eight), in the original order.
@@ -524,8 +533,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   issue(0, 0);
   if constexpr (VST && !LF_REG_STAGES) {                      // (sm_75 compiles no body for it and never launches it)
     // VST: four lanes exchange column pairs in registers, so a lane owns eight adjacent channels of two rows and its gate load,
-    // residual load and store are 16 bytes each. Nothing is staged for the output: two 32-column weight stages fit the tile's bytes
-    static_assert(!BIAS && NC == 32 && std::is_same_v<PT, __nv_bfloat16> && std::is_same_v<T2, half>, "the A100's form");
+    // residual load and store are 16 bytes each (8 bytes for e4m3 gate). Nothing is staged for the output: two 32-column weight stages fit the tile's bytes
+    static_assert(!BIAS && NC == 32 && std::is_same_v<PT, __nv_bfloat16> && (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>), "the A100/Blackwell VST form");
+    using G8 = std::conditional_t<sizeof(T2) == 1, uint2, uint4>;
     const PT* pr2[2]; const T2* gr2[2]; bool live[2];           // rows g and g + 8, columns 8 tig on
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -536,11 +546,11 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     }
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
     for (int n = 0; n < C / NC; ++n) {
-      uint4 pw[2], gw[2];
+      uint4 pw[2]; G8 gw[2];
 #pragma unroll
       for (int h = 0; h < 2; ++h)                                // (before the MMAs, which cover their latency)
         if (live[h]) {
-          gw[h] = *reinterpret_cast<const uint4*>(gr2[h] + n * NC);
+          gw[h] = *reinterpret_cast<const G8*>(gr2[h] + n * NC);
           pw[h] = *reinterpret_cast<const uint4*>(pr2[h] + n * NC);
         }
       cpWait<0>();
@@ -567,11 +577,19 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
           triangleOutTranspose(ov[e], lane);                     // (every lane, padding rows' too)
         }
         if (!live[h]) continue;
-        const uint32_t gs[4] = {gw[h].x, gw[h].y, gw[h].z, gw[h].w}, ps[4] = {pw[h].x, pw[h].y, pw[h].z, pw[h].w};
+        const uint32_t ps[4] = {pw[h].x, pw[h].y, pw[h].z, pw[h].w};
         uint32_t o[4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
-          const float2 g2 = __half22float2(*reinterpret_cast<const half2*>(&gs[s]));
+          float2 g2;
+          if constexpr (sizeof(T2) == 1) {
+            const uint32_t gwS = s < 2 ? gw[h].x : gw[h].y;
+            __nv_fp8x2_e4m3 e; e.__x = (__nv_fp8x2_storage_t)((gwS >> ((s & 1) * 16)) & 0xffffu);
+            g2 = float2(e);
+          } else {
+            const uint32_t gs[4] = {gw[h].x, gw[h].y, gw[h].z, gw[h].w};
+            g2 = __half22float2(*reinterpret_cast<const half2*>(&gs[s]));
+          }
           float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ps[s]));
           v.x += __uint_as_float(ov[0][s]) * sigmH(g2.x); v.y += __uint_as_float(ov[1][s]) * sigmH(g2.y);
           const __nv_bfloat162 b = __floats2bfloat162_rn(v.x, v.y);
@@ -1299,6 +1317,29 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
     if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); lfExit(1); }
   if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); lfExit(1); }
   constexpr int R = 16 * WARPS;
+#if LF_TRIOUT_VST12 && !LF_REG_STAGES
+  if constexpr ((C == 128 || C == 256 || C == 320 || C == 384 || C == 448) &&
+                WARPS == 4 && (NCO == 16 || NCO == 32) && std::is_same_v<TP, __nv_bfloat16> &&
+                (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>)) {
+    if (PAIR16 && !ob && !wtIn && Wout && (ccOf() == 120 || ccOf() == 121)) {
+      constexpr int MB12 = C == 128 ? 4 : C <= 320 ? 2 : 1;
+      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, __nv_bfloat16, MB12, T2, true>;
+      constexpr size_t bytes = triangleOutSmem<C, 4, __nv_bfloat16, 16, __nv_bfloat16>();
+      static LF_TLS const int ptx = [] {
+        cudaFuncAttributes a{};
+        CK(cudaFuncGetAttributes(&a, kern));
+        if (a.ptxVersion >= 80) smemAttrNamed(kern, bytes, "triangleOutK<VST>");
+        return a.ptxVersion;
+      }();
+      if (ptx >= 80) {
+        const size_t rows = rm.J ? rm.size : (size_t)Lp * Lp;
+        kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
+          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm);
+        return;
+      }
+    }
+  }
+#endif
   size_t P = (size_t)L * L;
   const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, ob && sizeof(TP) == 4 ? 32 : 16);
   if constexpr (C <= 128) {
