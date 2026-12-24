@@ -3097,11 +3097,20 @@ inline const float* Fdev(const std::string& k) {     // non-weight float inputs 
 #ifndef LF_DEAD_SKIP
 #define LF_DEAD_SKIP 1
 #endif
+// GENIE: the magnitude at or below which a weight is treated as contributing nothing. 0 keeps the
+// exact-zero test above, which is byte-exact and is the default. A positive cutoff is a numerical
+// approximation - it must be reported, and each affected model needs its own accuracy check against
+// stock. Mol-1 carries 48 single attentions and 42 of 48 transitions at ~1e-33; Protenix-2 18 and 14;
+// OpenDDE 8 attentions. Those run every pass and round away (PLUMB, 2026-12-24).
+// build.sh af3 --define=LF_DEAD_EPS=1e-25f
+#ifndef LF_DEAD_EPS
+#define LF_DEAD_EPS 0.f
+#endif
 __global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t stride = (size_t)gridDim.x * blockDim.x;
   for (; i < n; i += stride)
-    if (!(w[i] == 0.f)) { *out = 1; return; }      // (a NaN is not zero)
+    if (!(fabsf(w[i]) <= LF_DEAD_EPS)) { *out = 1; return; }      // (a NaN is not <= eps, so it is not zero; eps 0 == the old w[i] == 0.f)
 }
 inline LF_TLS std::map<std::string, int> ZERO_WEIGHTS;     // a weight found all zero, and the segment it was read from
 inline bool isZeroWeight(const std::string& name) {
