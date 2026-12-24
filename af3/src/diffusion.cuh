@@ -4816,11 +4816,16 @@ inline void dtap(const char* name, const float* d, size_t n) {
   if (M.has(k) && M.len(k) == n) check((std::string("  ") + name).c_str(), d, n, k);
 }
 // projection, and the one super block of biases a lazy transformer keeps (a step remakes the rest)
-inline size_t diffusionPrepBytes(size_t pairs, int n) {
+// `lazyBiases`: the preparation's own bias set, one super block of it, made as each step reaches a block
+// (dt.bhL0..perSuper-1, prepareTransformer). It does not exist when every super block is held instead: there
+// every block takes a dt.bh of its own, which is what diffusionBiasBytes counts, so a caller that is about to
+// ask for the whole held set must pass false or it asks for one super block twice
+inline size_t diffusionPrepBytes(size_t pairs, int n, bool lazyBiases = true) {
   const std::string T = "diffusion.transformer";
   size_t Cz = (size_t)M.meta("diffusion.conditioning.pairChannels"), Cp = (size_t)M.meta("diffusion.encoder.pairChannels");
   size_t heads = (size_t)M.meta(T + ".heads"), perSuper = (size_t)M.meta(T + ".blocksPerSuperBlock");
-  return pairs * (Cz * 2 + Cp * 4) + perSuper * heads * (size_t)n * (size_t)diffusionBiasStride(n, (int)heads) * 2;
+  return pairs * (Cz * 2 + Cp * 4)
+       + (lazyBiases ? perSuper * heads * (size_t)n * (size_t)diffusionBiasStride(n, (int)heads) * 2 : 0);
 }
 // every block's pair logits held whole (what diff.biasesHeld asks): f16, `heads` per block, including row padding
 inline size_t diffusionBiasBytes(size_t n) {

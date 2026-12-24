@@ -927,9 +927,15 @@ static int foldMain(int argc, char** argv) {
     // parked for them: the biases are worth more (8,192 tokens on the GH200: diffusion 82.4 -> 42.9 s with the pair
     // parked and the biases held, where the pair kept had left the biases a super block at a time)
     const size_t pairB = pairs * t.C * (TRUNK_PAIR16 ? 2 : 4), prepB = diffusionPrepBytes(pairs, t.n), biasB = diffusionBiasBytes(nD);
+    // ...the same preparation with every super block held instead of one made a step at a time: the held set is
+    // biasB below, so the lazy one is not there to be asked for as well
+    const size_t prepHeldB = diffusionPrepBytes(pairs, t.n, false);
+    // (the probe keeps prepB: until it answers, the biases are the lazy set, and lowering it here would make the
+    // ask below jump from the pair alone to the whole held set on a card that was keeping the pair - two flip
+    // windows in opposite directions, KITE)
     const bool biasesIfParked = roomFor(othersReserved("diff.pairOnCard") + prepB + (biasB > pairB ? biasB - pairB : 0));
     if (!structural && !sharded(t) && keptLo < 0 && DIFF_HALF && hasW("diffusion.encoder.embedTrunkPairCond") && shortPair(pairs, t.C) &&
-        parkWorthIt("diff.pairOnCard", pairB + prepB + (biasesIfParked ? biasB : 0))) {
+        parkWorthIt("diff.pairOnCard", pairB + (biasesIfParked ? prepHeldB + biasB : prepB))) {
       // (the room asked for is the pair's AND what the preparation will hold beside it - asked for the pair alone, a
       // 6,916-token fold kept its 12.2 GB bf16 pair on the device and ran out in the preparation)
       parkToHost(t.pair, pairB); dP = nullptr;
