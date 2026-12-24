@@ -592,6 +592,60 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   // the block's k-th work item: (query tile or pair, first row, head)
   const int NC = RB ? p.heads * QT : 1, cmb0 = RB ? (int)(blockIdx.x % NC) : 0, jj0 = RB ? (int)(blockIdx.x / NC) : 0;
   const int JJ0 = RB ? ((int)gridDim.x - cmb0 + NC - 1) / NC : 1;
+#ifndef LF_FL_DIVFREE
+#define LF_FL_DIVFREE 1
+#endif
+#if LF_FL_DIVFREE
+  // Precompute per-CTA SPLIT_TAIL bounds once with unsigned arithmetic (eliminates signed in-loop divisions & spills).
+  // Strictly gated on !MIXED && !LONG_BIAS && !KEEP_KV so LONG_BIAS+SPLIT_TAIL (L=600) keeps its exact LONG_BIAS schedule.
+  constexpr bool isSplitTail = RB && SPLIT_TAIL && !MIXED && !LONG_BIAS && !KEEP_KV;
+  int qtFix = 0, stH0 = 0, stRg0 = 0, stNIter = 0, stTailPerH = 0;
+  bool stIsTail = false;
+  if constexpr (isSplitTail) {
+    const unsigned uG = (unsigned)gridDim.x / (unsigned)QT;
+    const unsigned uB = (unsigned)blockIdx.x;
+    qtFix = (int)(uB % (unsigned)QT);
+    const unsigned uGrp = uB / (unsigned)QT;
+    const unsigned uH = (unsigned)p.heads;
+    const unsigned uQ = uG / uH;
+    if (uGrp < uG && uQ > 0u) {
+      const unsigned uRem = uG - uQ * uH;
+      if (uRem == 0u) {
+        const unsigned set = uGrp / uH;
+        stH0 = (int)(uGrp - set * uH);
+        const int r0 = (int)(((unsigned)RG * set) / uQ);
+        const int r1 = (int)(((unsigned)RG * (set + 1u)) / uQ);
+        stRg0 = r0; stNIter = r1 - r0;
+      } else {
+        const unsigned mF = (uH * (unsigned)RG) / uG;
+        const unsigned mC = (mF + 1u <= (unsigned)RG / uQ) ? (mF + 1u) : mF;
+        const unsigned tF = (uH * ((unsigned)RG - uQ * mF) + uRem - 1u) / uRem;
+        const unsigned tC = (uH * ((unsigned)RG - uQ * mC) + uRem - 1u) / uRem;
+        const unsigned mainPer = ((mC > tC ? mC : tC) < (mF > tF ? mF : tF)) ? mC : mF;
+        const unsigned mEnd = uQ * mainPer;
+        const unsigned tPerH = (unsigned)RG - mEnd;
+        stTailPerH = (int)tPerH;
+        if (uGrp < uQ * uH) {
+          const unsigned set = uGrp / uH;
+          stH0 = (int)(uGrp - set * uH);
+          stRg0 = (int)(set * mainPer);
+          stNIter = (int)mainPer;
+        } else {
+          const unsigned tTot = uH * tPerH;
+          const unsigned tIdx = uGrp - uQ * uH;
+          const unsigned it0 = (tTot * tIdx) / uRem;
+          const unsigned it1 = (tTot * (tIdx + 1u)) / uRem;
+          stNIter = (int)(it1 - it0);
+          if (stNIter > 0 && tPerH > 0u) {
+            stH0 = (int)(it0 / tPerH);
+            stRg0 = (int)(mEnd + (it0 - (unsigned)stH0 * tPerH));
+            stIsTail = true;
+          }
+        }
+      }
+    }
+  }
+#else
   const int G = SPLIT_TAIL ? ((int)gridDim.x / QT) : 1;
   const int qtFix = SPLIT_TAIL ? ((int)blockIdx.x % QT) : 0;
   const int grp = SPLIT_TAIL ? ((int)blockIdx.x / QT) : 0;
@@ -608,6 +662,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   const int tIdx = SPLIT_TAIL ? (grp - Q * p.heads) : 0;
   const int tIt0 = (SPLIT_TAIL && rem > 0) ? (tailTot * tIdx) / rem : 0;
   const int tIt1 = (SPLIT_TAIL && rem > 0) ? (tailTot * (tIdx + 1)) / rem : 0;
+#endif
   // Spread complete (query tile, head) sets across the card (H100A 04f2748).
   const int pairs = p.heads * QT, sets = LONG_BIAS ? (int)gridDim.x / pairs : 0;
   const int mainBlocks = sets * pairs, spare = (int)gridDim.x - mainBlocks;
@@ -717,6 +772,16 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       cmb = 0;
       return (int)kk < QT;
     } else if constexpr (RB && SPLIT_TAIL) {
+#if LF_FL_DIVFREE
+      if ((int)kk >= stNIter) return false;
+      qt = qtFix;
+      int rg = stRg0 + (int)kk, hh = stH0;
+      if (stIsTail) {
+        while (rg >= RG) { rg -= stTailPerH; ++hh; }
+      }
+      h = hh; row0 = rg * RR; cmb = hh;
+      return true;
+#else
       if (grp >= G) return false;
       if (rem == 0) {
         const int set = grp / p.heads;
@@ -742,6 +807,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         qt = qtFix; row0 = rg * RR; cmb = h;
         return true;
       }
+#endif
     } else if constexpr (RB) {
       const int rg = jj0 + (int)kk * JJ0;
       qt = cmb0 % QT; h = cmb0 / QT; row0 = rg * RR; cmb = cmb0;
@@ -1465,11 +1531,22 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
     }
     if constexpr (RB && reloadBias) {
-      int nqt, nrow0, nh, ncmb;
-      if (!itemAt(k + 1, nqt, nrow0, nh, ncmb) || ncmb != curCmb) {
-        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-        __syncwarp();
-        if (lane == 0) barArrive(bEmpty);
+#if LF_FL_DIVFREE
+      if constexpr (isSplitTail) {
+        if (stIsTail && ((int)k + 1 >= stNIter || row0 + RR >= p.rows)) {
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          __syncwarp();
+          if (lane == 0) barArrive(bEmpty);
+        }
+      } else
+#endif
+      {
+        int nqt, nrow0, nh, ncmb;
+        if (!itemAt(k + 1, nqt, nrow0, nh, ncmb) || ncmb != curCmb) {
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          __syncwarp();
+          if (lane == 0) barArrive(bEmpty);
+        }
       }
     }
     if constexpr (shortQuery) { if (warp != 0) continue; }
