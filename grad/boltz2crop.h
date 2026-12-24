@@ -29,12 +29,19 @@ struct Token { int asym, res; std::array<double, 3> c; bool resolved; int atoms;
 // the chain pairs (low, high) with present atoms within `cutoff` of each other - a 5 A grid
 inline std::vector<std::pair<int, int>> interfaces(const std::vector<std::array<double, 3>>& x, const std::vector<int>& chain,
                                                    double cutoff = 5.0) {
+  if (!(cutoff > 0.0) || !std::isfinite(cutoff)) return {};
+  auto finitePt = [&](const std::array<double, 3>& p) {
+    return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
+           std::fabs(p[0] / cutoff) < 1e15 && std::fabs(p[1] / cutoff) < 1e15 && std::fabs(p[2] / cutoff) < 1e15;
+  };
   auto cell = [&](double v) { return (int64_t)std::floor(v / cutoff); };
   auto key = [](int64_t a, int64_t b, int64_t c) { return (a & 0x1fffff) | (b & 0x1fffff) << 21 | (c & 0x1fffff) << 42; };
   std::unordered_map<int64_t, std::vector<int>> grid;
-  for (int i = 0; i < (int)x.size(); ++i) grid[key(cell(x[i][0]), cell(x[i][1]), cell(x[i][2]))].push_back(i);
+  const size_t n = std::min(x.size(), chain.size());
+  for (size_t i = 0; i < n; ++i) if (finitePt(x[i])) grid[key(cell(x[i][0]), cell(x[i][1]), cell(x[i][2]))].push_back((int)i);
   std::set<std::pair<int, int>> out;
-  for (int i = 0; i < (int)x.size(); ++i) {
+  for (size_t i = 0; i < n; ++i) {
+    if (!finitePt(x[i])) continue;
     const int64_t a = cell(x[i][0]), b = cell(x[i][1]), c = cell(x[i][2]);
     for (int64_t da = -1; da <= 1; ++da) for (int64_t db = -1; db <= 1; ++db) for (int64_t dc = -1; dc <= 1; ++dc) {
       auto it = grid.find(key(a + da, b + db, c + dc));
@@ -85,6 +92,7 @@ inline std::vector<int> crop(const Entry& E,
                              std::pair<int, int> iface = {-1, -1}, int minNeighbourhood = 0, int maxNeighbourhood = 40) {
   const auto& tok = E.tok; const auto& chains = E.chains; const auto& ifaces = E.ifaces;
   std::vector<int> sizes; for (int s = minNeighbourhood; s <= maxNeighbourhood; s += 2) sizes.push_back(s);
+  if (sizes.empty()) throw std::invalid_argument("Empty neighbourhood size range");
   const int neighbourhood = sizes[draw((int)sizes.size())];
   std::vector<int> valid; for (int t = 0; t < (int)tok.size(); ++t) if (tok[t].resolved) valid.push_back(t);
   if (valid.empty()) throw std::runtime_error("No valid tokens in structure");
@@ -117,10 +125,15 @@ inline std::vector<int> crop(const Entry& E,
   if (chain >= 0) query = pickChain(chain);
   else if (iface.first >= 0) query = pickInterface(iface);
   else if (!ifaces.empty()) query = pickInterface(ifaces[draw((int)ifaces.size())]);
-  else query = pickChain(chains[draw((int)chains.size())]);
+  else if (!chains.empty()) query = pickChain(chains[draw((int)chains.size())]);
+  else query = pickFrom(valid);
   // the resolved tokens by their distance from the query (numpy's argsort: stable here, which agrees but on exact ties)
   std::vector<std::pair<double, int>> order;
-  for (int t : valid) order.push_back({dist(tok[t].c, tok[query].c), t});
+  for (int t : valid) {
+    const double d = dist(tok[t].c, tok[query].c);
+    if (!std::isfinite(d)) throw std::runtime_error("Non-finite token coordinate");
+    order.push_back({d, t});
+  }
   std::stable_sort(order.begin(), order.end(), [](const auto& p, const auto& q) { return p.first < q.first; });
   std::map<int, std::vector<int>> byChain; for (int t = 0; t < (int)tok.size(); ++t) byChain[tok[t].asym].push_back(t);
   std::set<int> cropped; long atoms = 0;
