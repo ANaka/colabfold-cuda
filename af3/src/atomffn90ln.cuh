@@ -4529,6 +4529,54 @@ inline bool atomG306bOn() {
   static const bool on = !(getenv("AF3_ATOM_G306B") && !atoi(getenv("AF3_ATOM_G306B")));
   return on;
 }
+// (fable #903, 12-24: atomsAsN dates from 12-19 and prices the 64-row kernels of that day, each on its own, one block an SM.
+//  Since then the 64-row kernels of a five-sample atom stack run as ONE chain under --approx (canAtom64S5Chain: bf16 state,
+//  fused Ffn + Qkv, single track, two blocks an SM), and a single kernel on 80-atom tiles is enough to break it. No benchmark
+//  length fires atomsAsN on 132 SMs (their rows sit just outside all of its intervals), so it was never priced again.
+//  Measured on 132 SMs, the chain against the 80-atom kernels, diffusion time, no-MSA inputs inside the intervals, by the
+//  number of waves of 80-atom tiles:
+//    f16 chain (16-bit level 2 / --approx, 8-bit --approx): one wave +0.8..+1.2 pct (the 80-atom kernels win), two waves a
+//      tie (-0.4..+0.4 by mode), three -0.7..-2.0, five -1.4..-1.7, six -1.6;
+//    8-bit level 2, chain with the e4m3 Qkv and the f16 Ffn (see atomFfnKeepsF16): one wave +0.7, two -1.4, three -2.8;
+//    no chain (plain modes): +2.2..+2.7 at one and two waves, level at three: atomsAsN is right there.
+//  So: where the chain can run, the 80-atom kernels stay up to TWO waves if the chain would run f16 forms (a tie keeps the
+//  route and the bytes it has) and up to ONE wave at 8-bit level 2. Everywhere else atomsAsN as before: plain modes, shapes
+//  that are not five full samples, q1 not a multiple of 8, the chain's switches off. atomChainShape repeats the conditions
+//  of the chain that can be asked here (its callers in atom.cuh / diffusion.cuh add ATOM_HALF, the model's block layout and
+//  "not a part": a stack that fails only those gets 64-row kernels without the chain inside the intervals).
+//  One function for the five places that have to agree: three in the Qkv dispatch, the Ffn dispatch, canAtom64S5Chain.
+//  AF3_ATOM_TRULE=0: atomsAsN everywhere, the rule before #903; =1: this rule on any card. Default: on with 132 SMs only -
+//  all of the above was measured there; on other SM counts the intervals move (on 114 / 120 SMs onto benchmark lengths) and
+//  nobody has timed either rule, so atomsAsN stays until someone does.)
+inline bool atomChainShape(size_t A, size_t q1) {
+  static const bool on = !(getenv("AF3_ATOM64_OPT") && !atoi(getenv("AF3_ATOM64_OPT"))) && !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")))
+                      && !(getenv("AF3_ATOM_FOLD") && !atoi(getenv("AF3_ATOM_FOLD")));
+  return on && atomAct16On() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && q1 != 0 && (q1 % 8) == 0 && A == 5 * q1;
+}
+inline int atomRuleSms() {
+  static const int sms = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
+  return sms;
+}
+inline bool atomRuleOn() {
+  static const bool on = getenv("AF3_ATOM_TRULE") ? atoi(getenv("AF3_ATOM_TRULE")) != 0 : atomRuleSms() == 132;
+  return on;
+}
+inline bool atomsAsNRule(size_t A, size_t q1) {
+  if (!atomsAsN(A)) return false;
+  if (!atomRuleOn() || !atomChainShape(A, q1)) return true;
+  static const bool fp8 = fp8TriHopper();
+  const bool e8Forms = fp8 && lfmath::allowApprox2();        // (the level is a job's, not the process's: asked at every call)
+  return (A + 79) / 80 <= (e8Forms ? 1u : 2u) * (size_t)atomRuleSms();
+}
+// (#903: rows inside atomsAsN's intervals have never run the e4m3 atom Ffn - the 80-atom kernel has no such form. Where the
+//  rule above now sends them to the 64-row chain they keep the f16 Ffn: Claude's paired screen (17 ligand jobs, 12-24) found
+//  the e4m3 Ffn there widens the backbone bond scatter from .006 to .017 A, as #869 describes for every other length, and
+//  whether that form stays the default is the owner's open question. Costs about 1 pct of diffusion of the 3.9 the chain
+//  gains at three waves. AF3_ATOM_FFN_E8=2: the e4m3 Ffn there too.)
+inline bool atomFfnKeepsF16(size_t A) {
+  static const bool force8 = getenv("AF3_ATOM_FFN_E8") && atoi(getenv("AF3_ATOM_FFN_E8")) == 2;
+  return !force8 && atomRuleOn() && atomsAsN(A);
+}
 
 inline bool useQkvLn(int C, int Wd, size_t A) {
   static const bool on = hopperKernels() && !(getenv("AF3_AQKV90") && !atoi(getenv("AF3_AQKV90")));
@@ -4568,7 +4616,7 @@ inline int fuseQkvRoute(int A, int q1, const half* qg, const half* kv) {
   static const bool s5Env64 = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
   static const int sms = [] { int dv, n; CK(cudaGetDevice(&dv)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dv)); return n; }();
   static const bool e8QEnv = fp8TriHopper() && !(getenv("AF3_ATOM_QKV_E8") && !atoi(getenv("AF3_ATOM_QKV_E8")));
-  if (tOn && (tOn == 2 || atomsAsN((size_t)A))) return 0;
+  if (tOn && (tOn == 2 || atomsAsNRule((size_t)A, (size_t)(q1 > 0 ? q1 : 0)))) return 0;
   if (!atom64Opt || !s5Env64 || q1 <= 0 || (q1 % 8) != 0 || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
   if (twoQ && (twoQ == 2 || (unsigned)((A + 63) / 64) > (unsigned)sms)) return (e8QEnv && lfmath::allowApprox2()) ? 3 : 2;
   return 1;
@@ -4603,7 +4651,7 @@ inline int startRoute(int A, int q1, const half* qg, const half* kv) {
   static const bool atom64Opt = !(getenv("AF3_ATOM64_OPT") && !atoi(getenv("AF3_ATOM64_OPT")));
   static const bool pdl64 = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
   static const int sms = [] { int dv, n; CK(cudaGetDevice(&dv)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dv)); return n; }();
-  if (tOn && (tOn == 2 || atomsAsN((size_t)A))) return 0;
+  if (tOn && (tOn == 2 || atomsAsNRule((size_t)A, (size_t)(q1 > 0 ? q1 : 0)))) return 0;
   if (!atom64Opt || !pdl64 || q1 <= 0 || (q1 % 8) != 0 || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
   if (twoQ && (twoQ == 2 || (unsigned)((A + 63) / 64) > (unsigned)sms)) return 2;
   return 1;
@@ -4698,7 +4746,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   static const int tOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
   static const bool qkvPre = !(getenv("AF3_ATOM_QKVPRE") && !atoi(getenv("AF3_ATOM_QKVPRE")));
   static const bool fullEnv = !(getenv("AF3_ATOM_FULL") && !atoi(getenv("AF3_ATOM_FULL")));
-  if (tOn && (tOn == 2 || atomsAsN((size_t)A))) {
+  if (tOn && (tOn == 2 || atomsAsNRule((size_t)A, (size_t)(q1 > 0 ? q1 : 0)))) {
     static bool attrT = false;
     if (!attrT) {
       CK(cudaFuncSetAttribute(atomQkv90LnTK<false, 80, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM));
@@ -4923,7 +4971,7 @@ inline bool canAtom64S5Chain(size_t A, size_t q1, const void* qg = nullptr, cons
   if (!useQkvLn(128, 128, A) || !useLn(128, 256, A)) return false;
   if (!atom64Opt || !s5Env64 || !foldOn) return false;
   if (q1 == 0 || (q1 % 8) != 0 || A != 5 * q1) return false;   // (the S5 kernels test one row of 8 for all: idx0 < A)
-  const bool tAsN = atomsAsN(A);
+  const bool tAsN = atomsAsNRule(A, q1);
   if ((qkvTOn && (qkvTOn == 2 || tAsN)) || (ffnTOn && (ffnTOn == 2 || tAsN))) return false;
   if (qg && (((uintptr_t)qg & 15) != 0)) return false;
   if (kv && (((uintptr_t)kv & 15) != 0)) return false;
@@ -5011,7 +5059,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   static const bool sactOn = !(getenv("AF3_ATOM_SACT") && !atoi(getenv("AF3_ATOM_SACT")));
   static const bool fullEnv = !(getenv("AF3_ATOM_FULL") && !atoi(getenv("AF3_ATOM_FULL")));
   static const bool regActEnv = !(getenv("AF3_ATOM_REGACT") && !atoi(getenv("AF3_ATOM_REGACT")));
-  if (!up && tOn && (tOn == 2 || atomsAsN((size_t)A))) {
+  if (!up && tOn && (tOn == 2 || atomsAsNRule((size_t)A, (size_t)(q1 > 0 ? q1 : 0)))) {
     using L0 = TLay<80, false, false>; using L1 = TLay<80, true, false>;
     using L0S = TLay<80, false, true>; using L1S = TLay<80, true, true>;
     using L0R = TLay<80, false, true, true>; using L1R = TLay<80, true, true, true>;
@@ -5097,7 +5145,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
         // (fable 12-19, level 2 only and never under --no-fp8: the up and down products e4m3. AF3_ATOM_FFN_E8=0: the f16 form; AF3_ATOM_FFN_HS: the
         //  scale of the hidden tile, a power of two)
         static const bool e8Env = fp8TriHopper() && !(getenv("AF3_ATOM_FFN_E8") && !atoi(getenv("AF3_ATOM_FFN_E8")));
-        const bool e8On = e8Env && lfmath::allowApprox2();  // (the level is a job's, not the process's: asked at every dispatch)
+        const bool e8On = e8Env && lfmath::allowApprox2() && !atomFfnKeepsF16((size_t)A);  // (the level is a job's, not the process's: asked at every dispatch)
         if (e8On && useCond16) {
           static const float hS = [] {                    // (a power of two from 1/16 to 64; anything else is the default)
             const float v = getenv("AF3_ATOM_FFN_HS") ? (float)atof(getenv("AF3_ATOM_FFN_HS")) : 4.f;
