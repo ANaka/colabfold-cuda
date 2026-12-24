@@ -5,8 +5,10 @@
 #include "src/flash.cuh"
 static uint8_t e8(float x) { return __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3); }
 int main() {
-  constexpr int D = 48, heads = 16, W = heads * D; constexpr size_t PAD = 1 << 16; constexpr uint8_t CAN = 0xA5;
-  CK(cudaStreamCreate(&STREAM)); const float scale = 1.f / sqrtf(48.f); int bad = 0;
+  constexpr int D = 48, heads = 16, W = heads * D; constexpr size_t PAD = 128 * W; constexpr uint8_t CAN = 0xA5;
+  const float scale = 1.f / sqrtf(48.f);     // (STREAM stays the per-thread default: the uploads and the canaries are ordered before the kernels)
+  int bad = flashGrid2ROut8For(639, 5) || flashGrid2ROut8For(1279, 1);     // (below the crossovers: flashGridHalf's)
+  if (bad) printf("dispatch below the crossover  FAIL\n");
   const int cs[][2] = {{640, 5}, {1000, 5}, {1279, 5}, {1280, 5}, {1281, 5}, {1281, 2}, {1281, 1}, {1400, 5}};
   for (auto& c : cs) {
     const int n = c[0], stride = (n + 7) / 8 * 8; const size_t rows = c[1], out = rows * n * W;
