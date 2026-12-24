@@ -1228,7 +1228,25 @@ inline int trianglePlaneSize(int n) {
   const int g = triangle8LdGran();
   if (g != 0 && n >= 512 && hopperKernels() && fp8TriHopper()) {
     if (g > 0) return (m + g - 1) / g * g;
-    if (m == 1200) return 1280;
+    // 1,200 is a bad plane and padding away from it is right: its best plan runs 7.7-9.1% slower
+    // than 1,280's at 256, 320 and 448 channels. 1,216 is the cheaper way out of it. It is the
+    // smallest plane above 1,200 whose rows are 128-byte aligned (1,216 x 2 = 2,432 = 19 x 128),
+    // which is what the line above this one rounds to 64 for, and it is faster than 1,280 as well
+    // as smaller - 5.4-5.6% on the contraction at all three widths, and 9.75% less pair area.
+    // lt8Tile already carries 1,216 -> 201, in H16 and H8 both, and 201 is what it times fastest
+    // here at every width. Contraction, H100 SXM 700W / CUDA 13.0, best plan a shape, us a call:
+    //        C=256   C=320   C=448
+    //   1200 758.62  939.12 1314.46
+    //   1216 657.70  823.12 1143.99
+    //   1280 695.49  871.61 1211.47
+    // In the fold, Mol-1 at 1,200 tokens, --fp8 --approx, A B B A, warm mean of calls 2-3, one
+    // binary this constant apart, two H100s: -1.82%, -1.56%, -1.54%, -1.64% - -1.64% over four
+    // blocks, 4 of 4 negative, and every cif byte-identical (the padded rows are masked, so the
+    // plane does not reach the output). The other planes this rule produces were checked the same
+    // way and none of them wants moving: 1,008 -> 1,024 is right (1,024 faster by 8.1-9.2%), and
+    // 608 and 1,408 are already the smallest and the fastest of their neighbours.
+    // Hopper's e4m3 triangle path only; C=128's 1,200-inside-1,280 stride is lt8Tile's own rule.
+    if (m == 1200) return 1216;
   }
   return m;
 }
