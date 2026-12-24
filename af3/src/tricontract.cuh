@@ -176,8 +176,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     // first candidate, which is a fixed choice. Tiles measured on H100 SXM 700W / CUDA 13.0,
     // --family=mol1 --fp8 --approx; hopper-gated, so other cards keep the previous path.
     static const int tile8MEnv = -1;
-    const bool contr8M = LF_TRI_LT_PIN && hopperKernels() &&
-                         (batch == 256 || batch == 320 || batch == 384 || batch == 448) &&
+    // (and any other batch: a layer with idle planes contracts only its live ones, liveunits.cuh, a count of 64s that differs from
+    // layer to layer)
+    const bool contr8M = LF_TRI_LT_PIN && hopperKernels() && batch >= 64 && batch % 64 == 0 && batch != 128 &&
                          m == n && n == k && lda == m && ldb == m && ldc == m &&
                          sA == (long long)m * m && sB == sA && sC == sA && ct == CUDA_R_16BF;
     // Only 320 and 448 are measured, so only they may look up a tile. 256 and 384 are still inside

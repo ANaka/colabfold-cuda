@@ -37,11 +37,11 @@ inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_
 namespace tinw90 {
 
 void tu_run16(int C, const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr,
-              const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, cudaStream_t stream) {
+              const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, int live, cudaStream_t stream) {
   gStream = stream;
-  if (C == 320) run16<320>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf);
-  else if (C == 384) run16<384>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf);
-  else run16<448>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf);
+  if (C == 320) run16<320>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live);
+  else if (C == 384) run16<384>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live);
+  else run16<448>(x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live);
 }
 
 }  // namespace tinw90

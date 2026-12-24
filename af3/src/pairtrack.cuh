@@ -4,6 +4,7 @@
 #pragma once
 #include "common.cuh"
 #include "multigpu.cuh"
+#include "liveunits.cuh"      // the wide models' hidden channels that add nothing
 
 // a device's shared memory an SM, bytes
 inline int maxSharedPerSm() {
@@ -1255,18 +1256,20 @@ inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const
                             bool outgoing, float alpha, float* residual, float* output = nullptr) {
   constexpr int C = tri90::CZ;
   const size_t plane = (size_t)np * np;
+  const int K = live::planes(pre, C);
   auto* a = scratch<__nv_bfloat16>("tri.abf", 2 * plane * C);
   auto* b = a + plane * C;
   auto* prod = scratch<__nv_bfloat16>("tri.pbf", plane * C);
   const bool transpose = !outgoing && np != n;
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", a, nullptr, n, np, transpose);
   if (np == n) {
-    triContractBf16(outgoing, np, plane, C, alpha, a, b, prod);
+    triContractBf16(outgoing, np, plane, K, alpha, a, b, prod);
   } else {
     const int le = (n + 7) / 8 * 8;
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, le, le, le, alpha, transpose ? a : b, np, plane,
-              transpose ? b : a, np, plane, prod, np, plane, C);
+              transpose ? b : a, np, plane, prod, np, plane, K);
   }
+  toutw90::zeroPlanes(prod, plane, K, C);
   tri90::triOutGated(prod, pair, n, np, pre + ".", residual, output);
 }
 
@@ -1279,11 +1282,13 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
   const int ld8 = (ldAlign && np8 != n && tri90::smCount() == 114)
                     ? (np8 < 512 ? ((np8 + 31) & ~31) : ((np8 + 63) & ~63)) : np8;
   const size_t csA = (size_t)np8 * ld8, csC = (size_t)np8 * np8;
+  const int K = live::planes(pre, C);
   uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * csA * C);
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true, ld8);
   e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * csA * C, csA, (size_t)ld8, (size_t)n);
-  if (outgoing) triContractTN(np8, ld8, csA, np8, csC, C, 1.f, ab8, ab8 + csA * C, pb, true);
-  else triContractTN(np8, ld8, csA, np8, csC, C, 1.f, ab8 + csA * C, ab8, pb, true);
+  if (outgoing) triContractTN(np8, ld8, csA, np8, csC, K, 1.f, ab8, ab8 + csA * C, pb, true);
+  else triContractTN(np8, ld8, csA, np8, csC, K, 1.f, ab8 + csA * C, ab8, pb, true);
+  toutw90::zeroPlanes(pb, csC, K, C);
   tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
 }
 // Fused dual parallel triangles (Chai-1): compute both outgoing and incoming contractions off src,
@@ -1535,12 +1540,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             });
           }
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
-          if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, f8);
-          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, f8);
+          const int K = live::planes(pre, C);
+          if (outgoing) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
+          else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8);
           if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                                                        Wh(pre + ".outputProjection"), t2q, into(pair), n, np8);
+                                                                        Wh(pre + ".outputProjection"), t2q, into(pair), n, np8, nullptr, {}, nullptr, true, K);
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                                     Wh(pre + ".outputProjection"), t2, into(pair), n, np8);
+                                                     Wh(pre + ".outputProjection"), t2, into(pair), n, np8, nullptr, {}, nullptr, true, K);
         });
         return;
       }
@@ -1595,9 +1601,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                   pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, RectMap{}));
             });
           }
-          triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb);
+          const int K = live::planes(pre, C);
+          triContractBf16(outgoing, np, cs, K, alpha, ab, bb, pb);
           triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                                Wh(pre + ".outputProjection"), t2, into(pair), n, np);
+                                                Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, {}, nullptr, true, K);
         });
         return;
       }
