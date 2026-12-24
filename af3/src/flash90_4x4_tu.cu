@@ -67,6 +67,9 @@ struct BalSched {
 #ifndef LF_FL16_HP
 #define LF_FL16_HP 1
 #endif
+#ifndef LF_FL_DIVFREE
+#define LF_FL_DIVFREE 1
+#endif
 
 struct SplitTail {
   int on = 0, K = 0, qHeavy = 0, X = 0, S = 0, unsplitQ = 0, qtp = 0, groups = 0, kvFirst = 1, headPair = 0;
@@ -1686,6 +1689,22 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const int item = (int)blockIdx.x + k * G;
       if (item >= totalItemsP8) return false;
       int sg, qi;
+#if LF_FL_DIVFREE
+      const unsigned grp = (unsigned)item / (unsigned)perSgP8;
+      qi = item - (int)grp * perSgP8;
+      if constexpr (ROW_HEADS) {
+        if (heads == 4) { sg = (int)(grp >> 2); h = (int)(grp & 3u); }
+        else { sg = (int)(grp / (unsigned)heads); h = (int)grp - sg * heads; }
+      } else {
+        if (heads == 4) {
+          const int g = (int)grp;
+          const int hi = (g >= 2 * rg8), r = g - hi * (2 * rg8), lo = (r >= rg8);
+          h = 2 * hi + lo; sg = r - lo * rg8;
+        } else {
+          h = (int)(grp / (unsigned)rg8); sg = (int)grp - h * rg8;
+        }
+      }
+#else
       if constexpr (ROW_HEADS) {
         const int hp = heads * perSgP8;
         sg = item / hp; const int rem = item - sg * hp;
@@ -1695,6 +1714,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         h = item / sp; const int rem = item - h * sp;
         sg = rem / perSgP8; qi = rem - sg * perSgP8;
       }
+#endif
       if (qi < perRowP8) {
         isPair = false; isTrip = p8Rem1 && (qi == qFullP8); row0 = (sg << 3); q0 = (qi << 2) * BQ;
       } else if (qi < 2 * perRowP8) {
@@ -1737,7 +1757,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         isTrip = false;
       }
       if constexpr (ROW_HEADS) {
+#if LF_FL_DIVFREE
+        if (heads == 4) { row0 = (grp >> 2) * 4; h = grp & 3; }
+        else { const int rg = (int)((unsigned)grp / (unsigned)heads); h = grp - rg * heads; row0 = rg * 4; }
+#else
         const int rg = grp / heads; h = grp - rg * heads; row0 = rg * 4;
+#endif
       } else {
         h = grp / rg4; const int rg = grp - h * rg4; row0 = rg * 4;
       }
@@ -1785,6 +1810,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       }
       int qi;
       if constexpr (ROW_HEADS) {
+#if LF_FL_DIVFREE
+        const unsigned gu = (unsigned)item / (unsigned)qtp;
+        const int g = (int)gu;
+        qi = item - g * qtp;
+        if (st.headPair && heads == 4) {
+          const int hi = (g >= 2 * rg4), x = g - hi * (2 * rg4);
+          row0 = 4 * (x >> 1); h = (hi << 1) + (x & 1);
+        } else if (heads == 4) {
+          row0 = (int)(gu >> 2) * 4; h = (int)(gu & 3u);
+        } else {
+          const int rg = (int)(gu / (unsigned)heads); h = g - rg * heads; row0 = rg * 4;
+        }
+#else
         const int g = item / qtp;
         qi = item - g * qtp;
         if (st.headPair && heads == 4) {
@@ -1793,6 +1831,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         } else {
           const int rg = g / heads; h = g - rg * heads; row0 = rg * 4;
         }
+#endif
       } else {
         const int hq = rg4 * qtp;
         h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
