@@ -1221,10 +1221,14 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
       if constexpr (HACC) {     // (here, before e4m3's saturation or a gate's sigmoid could hide an Inf or a NaN)
         const auto live = [&](size_t row) { return row < rows && row >= wlo && row - wlo < wRows; };
         const bool a = live(tileRow0 + g), b = live(tileRow0 + g + 8);
-        const auto past = [](uint32_t h) { return (h & 0x7C00u) == 0x7C00u || (h & 0x7C000000u) == 0x7C000000u; };
-        bool bad = false;
+        uint32_t ca = 0u, cb = 0u, zero = 0u;      // 0 x a finite value adds nothing, 0 x an Inf or a NaN leaves a NaN there: an instruction for two values
+        asm volatile("" : "+r"(zero));
 #pragma unroll
-        for (int nt = 0; nt < NC / 8; ++nt) bad |= (a && past(acc[mt][nt][0])) || (b && past(acc[mt][nt][1]));
+        for (int nt = 0; nt < NC / 8; ++nt) {
+          asm("fma.rn.f16x2 %0, %1, %2, %0;" : "+r"(ca) : "r"(acc[mt][nt][0]), "r"(zero));
+          asm("fma.rn.f16x2 %0, %1, %2, %0;" : "+r"(cb) : "r"(acc[mt][nt][1]), "r"(zero));
+        }
+        const bool bad = (a && (ca & 0x7FFF7FFFu)) || (b && (cb & 0x7FFF7FFFu));
         if (bad && pvOvf) atomicExch(pvOvf, 1u);
       }
       if (kv8 && j * NC >= WQ && j * NC < 3 * WQ) {        // k or v: e4m3, 8 bytes a lane
