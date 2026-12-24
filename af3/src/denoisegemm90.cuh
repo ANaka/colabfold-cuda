@@ -2232,10 +2232,33 @@ inline bool use522Ct(int M) {
   static const bool on = !(getenv("AF3_522_CT") && !atoi(getenv("AF3_522_CT")));
   return on && M > 1536 && ((M + 127) / 128) * 6 <= smCount();
 }
+// (#831 Part A: close the 8-bit Out/Down dead gap at M in 1,409..1,536 = 282..307 tokens x 5, where
+//  useZy261 stops at 1408 and use522Ct starts at 1537. 128x96 (96 CTAs) beats fp8CtK<192,6> by -1.6..-2.5%
+//  diffusion (Fable y960, md5 equal in every arm; f32 sums). AF3_522_LO8=0 off; AF3_522_CT=0 also off.)
+inline bool use522Ct8(int M) {
+  static const bool on522 = !(getenv("AF3_522_CT") && !atoi(getenv("AF3_522_CT")));
+  static const bool lo8 = !(getenv("AF3_522_LO8") && !atoi(getenv("AF3_522_LO8")));
+  return use522Ct(M) || (on522 && lo8 && M > 1408 && M <= 1536 && ((M + 127) / 128) * 6 <= smCount());
+}
 inline bool zy522On();
 inline bool zy2N96On() {
   static const bool on = !(getenv("AF3_ZY2_N96") && !atoi(getenv("AF3_ZY2_N96")));
   return on;
+}
+// (#831 Part B: close the 16a2 Out/Down dead gap at M in 1,409..1,536 = 282..307 tokens x 5, where
+//  useZy261 stops at 1408 and use522Ct starts at 1537. Isolated to the 4 F16 ZeroY sites; strictly
+//  requires level-2 16a2 + HACC short N96 eligible (preserving PV_HACC_HOLD/retry) + 128x96 1-wave
+//  (96 <= smCount(), never falling back to 72-CTA 128x128). AF3_522_LO16=0 off; AF3_522_CT=0 also off.)
+inline bool use522Ct16(int M) {
+  if (use522Ct(M)) return true;
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  static const bool on522 = !(getenv("AF3_522_CT") && !atoi(getenv("AF3_522_CT")));
+  static const bool lo16 = !(getenv("AF3_522_LO16") && !atoi(getenv("AF3_522_LO16")));
+  return on522 && lo16 && M > 1408 && M <= 1536 && zy2N96On() && ((M + 127) / 128) * 8 <= smCount()
+         && lfmath::allowApprox2() && dgHaccShortN96Eligible(M, 768);
+#else
+  return false;
+#endif
 }
 inline bool useCt400(int M) {
   static const bool on = !(getenv("AF3_CT400") && !atoi(getenv("AF3_CT400")));
@@ -5645,7 +5668,7 @@ inline bool zy522On() {
   return on && perm32On();
 }
 inline bool useFp8OutZy(int M, int K, int N, const half* out) {
-  return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct(M) || useZy261(M) || useZy1wLong8(M)) && zy522On();
+  return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct8(M) || useZy261(M) || useZy1wLong8(M)) && zy522On();
 }
 // (96-column tiles where they put one tile on more SMs than the forms below: 64 x 96 through 1,024 rows (16 x 8 = 128 CTAs at 200
 //  tokens, where the 128 x 64 / 64 x 128 forms have 96), 128 x 96 for 1,537..2,048 rows (128 CTAs at 400, 128 x 128 has 96).
@@ -5653,7 +5676,7 @@ inline bool useFp8OutZy(int M, int K, int N, const half* out) {
 inline int zy8N96(int M) {
   static const int on = getenv("AF3_ZY8_N96") ? atoi(getenv("AF3_ZY8_N96")) : 3;
   if ((on & 1) && M >= ZY_LO && M <= 1408 && ((M + 63) / 64) * 8 <= smCount()) return 1;
-  if ((on & 2) && M > 1536 && use522Ct(M) && ((M + 127) / 128) * 8 <= smCount()) return 2;
+  if ((on & 2) && M > 1408 && use522Ct8(M) && ((M + 127) / 128) * 8 <= smCount()) return 2;
   return 0;
 }
 inline void runFp8OutZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha) {
@@ -5667,7 +5690,7 @@ inline void runFp8OutZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, i
   else if (M <= 1408 && out8N64 && ((M + 127) / 128) * 12 <= smCount())
     launchFp8ZeroY2WgN64<6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (M <= 1408) launchFp8ZeroY1Wg<6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
-  else if (use522Ct(M)) launchFp8ZeroY2Wg<5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+  else if (use522Ct8(M)) launchFp8ZeroY2Wg<5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (((M + 191) / 192) * 8 <= smCount()) launchFp8ZeroYTile<3, 96,  6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (((M + 127) / 128) * 4 <= smCount()) launchFp8ZeroYTile<2, 192, 5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (((M + 127) / 128) * 3 <= smCount()) launchFp8ZeroYTile<2, 256, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
@@ -5679,7 +5702,7 @@ inline void runFp8OutZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, i
   }
 }
 inline bool useFp8DownZy(int M, int K, int N, const half* out) {
-  return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct(M) || useZy261(M) || useZy1wLong8(M)) && zy522On();
+  return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct8(M) || useZy261(M) || useZy1wLong8(M)) && zy522On();
 }
 inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha) {
   if (const int n96 = zy8N96(M)) {
@@ -5688,7 +5711,7 @@ inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, 
     else          launchFp8ZeroYTile<2, 96, 5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   }
   else if (M <= 1408) launchFp8ZeroY1Wg<8, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
-  else if (use522Ct(M)) launchFp8ZeroY2Wg<5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+  else if (use522Ct8(M)) launchFp8ZeroY2Wg<5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 191) / 192) * 8 <= smCount()) launchFp8ZeroYTile<3, 96,  6, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 127) / 128) * 4 <= smCount()) launchFp8ZeroYTile<2, 192, 5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 127) / 128) * 3 <= smCount()) launchFp8ZeroYTile<2, 256, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
@@ -5700,12 +5723,12 @@ inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, 
   }
 }
 inline bool useF16OutZy(int M, int K, int N, const half* out) {
-  return (stageMask() & 8) && K == 768 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct(M) || useZy261(M) || useZy192(M) || useZy1wLong(M)) && zy522On();
+  return (stageMask() & 8) && K == 768 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct16(M) || useZy261(M) || useZy192(M) || useZy1wLong(M)) && zy522On();
 }
 inline void runF16OutZy(const half* x, const half* wPerm32, half* out, int M, int liveM = -1) {
   if (useZy64x96(M))      launchF16ZeroY1WgN96<8, 768>(x, wPerm32, out, M, 768, 768, liveM);
   else if (M <= 1408)     launchF16ZeroY1Wg<8, 768>(x, wPerm32, out, M, 768, 768);
-  else if (use522Ct(M)) {
+  else if (use522Ct16(M)) {
     if (zy2N96On() && ((M + 127) / 128) * 8 <= smCount()) launchF16ZeroY2WgN96<6, 768>(x, wPerm32, out, M, 768, 768, liveM);
     else                                                  launchF16ZeroY2Wg<5, 768>(x, wPerm32, out, M, 768, 768);
   }
@@ -5716,12 +5739,12 @@ inline void runF16OutZy(const half* x, const half* wPerm32, half* out, int M, in
   else                                         launchF16Tile192x256_3Wg<4, 768>(x, wPerm32, out, M, 768, 768, liveM);
 }
 inline bool useF16DownZy(int M, int K, int N, const half* out) {
-  return K == 1536 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct(M) || useZy261(M) || useZy192(M) || useZy1wLongDown(M)) && zy522On();
+  return K == 1536 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct16(M) || useZy261(M) || useZy192(M) || useZy1wLongDown(M)) && zy522On();
 }
 inline void runF16DownZy(const half* x, const half* wPerm32, half* out, int M, int liveM = -1) {
   if (useZy64x96(M))      launchF16ZeroY1WgN96<8, 1536>(x, wPerm32, out, M, 768, 1536, liveM);
   else if (M <= 1408)     launchF16ZeroY1Wg<8, 1536>(x, wPerm32, out, M, 768, 1536);
-  else if (use522Ct(M)) {
+  else if (use522Ct16(M)) {
     if (zy2N96On() && ((M + 127) / 128) * 8 <= smCount()) launchF16ZeroY2WgN96<6, 1536>(x, wPerm32, out, M, 768, 1536, liveM);
     else                                                  launchF16ZeroY2Wg<5, 1536>(x, wPerm32, out, M, 768, 1536);
   }

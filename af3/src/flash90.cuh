@@ -6296,9 +6296,13 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
 #if !defined(AF3_BS16) || AF3_BS16
   static const bool flP8 = !(getenv("AF3_FL_P8") && !atoi(getenv("AF3_FL_P8")));
   if constexpr (LAST == 64 || LAST == 32) {
-    if (flP8 && (qt1 % 4) == 2 && (ps.rows % 8) == 0 && mode == 3 && lfmath::allowApprox() && approxExpAllowed()) {
+    // (claude #825: any row count in the row-major form - its item map never reads the group count, rows past the end are zero-filled by the
+    // TMA and never written (writeOutRow's live test) - where rows % 8 == 0 kept seven lengths in eight of 4q + 2 on the 4x4 + 4x3 mix.
+    // The head-major form divides by rows / 8 in the kernel and keeps whole groups. AF3_FL_P8_ANY=0: as before)
+    static const bool p8AnyRows = !(getenv("AF3_FL_P8_ANY") && !atoi(getenv("AF3_FL_P8_ANY")));
+    if (flP8 && (qt1 % 4) == 2 && ((ps.rows % 8) == 0 || (p8AnyRows && useRh && !ps.qHp && !ps.biasT)) && mode == 3 && lfmath::allowApprox() && approxExpAllowed()) {
       constexpr size_t SMEM_P8 = 231424 + 6 * 8;
-      ps.items = ps.heads * (ps.rows / 8) * (2 * (qt1 / 4) + 1);
+      ps.items = ps.heads * ((ps.rows + 7) / 8) * (2 * (qt1 / 4) + 1);
       auto launchP8 = [&](auto rhTag, auto btTag) {
         constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value;   // (GCC 11 rejects decltype(rhTag)::value inside the nested if constexpr below)
         auto goP8 = [&](auto efTag, auto qpkTag) {
@@ -9778,8 +9782,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.biasT = bt16G.armed;   // (fable, #333 for 16-bit)
               // (ChatGPT #676, built by fable: head pairs in the plain row-major EF24 body - not P8 (qt1 % 4 == 2), not SPLIT (qt1 == 16),
               // not Blk32K, not a transposed bias. Q goes to 128 B promotion: two of the four heads of a 256 B line are live)
+              // (claude #825: a short last row group runs too - rg4 rounds up and the pair order only moves whole (row group, head) items;
+              // the r % 4 test kept three lengths in four of 1,153..1,280 on the stock order. AF3_H_PAIR_ANY=0: as before)
+              static const bool hPairAnyRows = !(getenv("AF3_H_PAIR_ANY") && !atoi(getenv("AF3_H_PAIR_ANY")));
               const bool hPair = useRh && (!p.qHp || p.biasT) && (!useBlk32k || (last > 32 && last <= 48 && p.biasT && p6_16On())) &&
-                                 heads == 4 && (r & 3u) == 0 && (qt1 % 4) != 2 && qt1 != 16 &&
+                                 heads == 4 && ((r & 3u) == 0 || hPairAnyRows) && (qt1 % 4) != 2 && qt1 != 16 &&
                                  pvHaccMode16 == 3 && lfmath::allowApprox() && approxExpAllowed() && (biasHintMode() & 1) && headPairOn(n);
               if (hPair && !useBlk32k && flQL2pEnv < 0)
                 p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, {32, 64, 4u},

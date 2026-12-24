@@ -10340,9 +10340,13 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   }
   static const int tok5s2qEnv = getenv("AF3_TOK_5S2Q") ? atoi(getenv("AF3_TOK_5S2Q")) : 1;
   static const int tok5s2q800 = getenv("AF3_TOK_5S2Q_800") ? atoi(getenv("AF3_TOK_5S2Q_800")) : 2;
+  // (#823: generalize 16a2 5s2q to QT==15 and QT in {11,12,14} when last<=48; excludes last>48 where 2x2 wins)
+  static const int tok5s2qGen = getenv("AF3_TOK_5S2Q_GEN") ? atoi(getenv("AF3_TOK_5S2Q_GEN")) : 1;
+  const bool qt5s2qGen = tok5s2qGen > 0 && p.e8 == 0.f && tokApMode == 2 &&
+                         (QT == 15 || ((QT == 11 || QT == 12 || QT == 14) && last <= 48));
   const bool use5s2q = tok5s2qEnv > 0 && rows == 5 && heads == 16 && sms >= 128 && usePvHacc &&
                        (tokApMode == 2 || tokApMode == 0) &&
-                       (QT == 16 || (tok5s2q800 > 0 && QT == 13 && (tokApMode == 0 || tok5s2q800 >= 2)));
+                       (QT == 16 || (tok5s2q800 > 0 && QT == 13 && (tokApMode == 0 || tok5s2q800 >= 2)) || qt5s2qGen);
   if (use5s2q) {
     static const int tok468Env = getenv("AF3_TOK_468") ? atoi(getenv("AF3_TOK_468")) : 1;
     if (tok468Env > 0 && QT == 13 && sms >= 132 && tokApMode == 2 && p.e8 == 0.f) {
