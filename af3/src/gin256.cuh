@@ -21,6 +21,7 @@ struct QParams {
   CUtensorMap tm_w;          // Wq K-major e4m3 [NQ + 128 (n)][CZ (k)], the bias heads' 16 rows after NQ: box {128, 128, 1}, 128B swizzle
   float inv;                 // 1 / (16 x Wq's scale)
   float invQ, invK;          // K8Q8: inv * (scale * LOG2E / 4) for Q, inv * 4 for K
+  float invV;                // inv times the scale the attention wants its values at (flash90.cuh's GATE_OUT.vScale)
   CUtensorMap tm_o;          // out f16 [window rows][NQ]: box {64, 64, 1}, 128B swizzle (two 64-col halves per 128-col block)
   CUtensorMap tm_o8;         // K8Q8: out bytes [window rows][2 * NQ]: box {128, 64, 1}, 128B swizzle (Q, K, G e4m3 blocks)
   const __nv_bfloat16* pair; const float* gamma; const float* beta; const float* qb; half* bias;
@@ -262,6 +263,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
         ++eb;
         const uint32_t sb_u = smem_u32(sbuf);
         const bool gate = CHECK_GATE && p.qb && 128 * b >= p.gate0;
+        const float inv = 2 * b >= NB && 128 * b < p.gate0 ? p.invV : p.inv;
         const int mtx = lane >> 3, srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -276,8 +278,8 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
                 b0 = bv.x; b1 = bv.y;
               }
             }
-            hA[c] = pack_h2(fmaf(acc[4 * c0], p.inv, b0), fmaf(acc[4 * c0 + 1], p.inv, b1));
-            hB[c] = pack_h2(fmaf(acc[4 * c0 + 2], p.inv, b0), fmaf(acc[4 * c0 + 3], p.inv, b1));
+            hA[c] = pack_h2(fmaf(acc[4 * c0], inv, b0), fmaf(acc[4 * c0 + 1], inv, b1));
+            hB[c] = pack_h2(fmaf(acc[4 * c0 + 2], inv, b0), fmaf(acc[4 * c0 + 3], inv, b1));
           }
 #pragma unroll
           for (int c2 = 0; c2 < 4; ++c2) {
@@ -409,6 +411,7 @@ struct Q16Params {
   half* bias;
   size_t q0, rows, wRows;
   int n, heads, stride, tiles, gate0;
+  float vs;                  // the values' scale (GATE_OUT.vScale)
   bool tr, swap;
 };
 
@@ -619,6 +622,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q1
       uint8_t* sbuf = sStage + cw * 16384 + rh * 8192;
       const uint32_t sb_u = smem_u32(sbuf);
       const bool gate = p.qb && 64 * b >= p.gate0;
+      const float m = 96 * b >= p.gate0 && 64 * b < p.gate0 ? p.vs : 1.f;
       uint32_t hA[8], hB[8];
 #pragma unroll
       for (int c = 0; c < 8; ++c) {
@@ -627,8 +631,8 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q1
           const float2 bv = *reinterpret_cast<const float2*>(p.qb + (64 * b - p.gate0) + 8 * c + 2 * q);
           b0 = bv.x; b1 = bv.y;
         }
-        hA[c] = pack_h2(acc[4 * c] + b0, acc[4 * c + 1] + b1);
-        hB[c] = pack_h2(acc[4 * c + 2] + b0, acc[4 * c + 3] + b1);
+        hA[c] = pack_h2(acc[4 * c] * m + b0, acc[4 * c + 1] * m + b1);
+        hB[c] = pack_h2(acc[4 * c + 2] * m + b0, acc[4 * c + 3] * m + b1);
       }
       if (elect) {      // (two slots in turn, so one store may be pending; the last tile's half without rows commits none: drain them all)
         if (wg0 + 64 < p.wRows) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
@@ -854,6 +858,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
         uint8_t* sbuf = sStage + cw * 16384 + hh * 8192;
         const uint32_t sb_u = smem_u32(sbuf);
         const bool gate = p.qb && 64 * b64 >= p.gate0;
+        const float m = 96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 1.f;
         uint32_t hA[8], hB[8];
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
@@ -862,8 +867,8 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
             const float2 bv = *reinterpret_cast<const float2*>(p.qb + (64 * b64 - p.gate0) + 8 * c + 2 * q);
             b0 = bv.x; b1 = bv.y;
           }
-          hA[c] = pack_h2(a[4 * c] + b0, a[4 * c + 1] + b1);
-          hB[c] = pack_h2(a[4 * c + 2] + b0, a[4 * c + 3] + b1);
+          hA[c] = pack_h2(a[4 * c] * m + b0, a[4 * c + 1] * m + b1);
+          hB[c] = pack_h2(a[4 * c + 2] * m + b0, a[4 * c + 3] * m + b1);
         }
         if (elect) {      // (as above: a group past the last row commits nothing, and must not write under the tile before's stores)
           if (wg0 < p.wRows) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
@@ -934,7 +939,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
 }
 
 inline bool gridIn256F16(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
-                         int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi) {
+                         int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi, float vs) {
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;
   static LF_TLS std::map<const half*, half*> packed16;
   static LF_TLS bool hooked = false;
@@ -958,7 +963,7 @@ inline bool gridIn256F16(const float* pair, const float* lnScale, const float* l
   p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, wRows, 1}, {(uint64_t)NQ * 2, wRows * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.pair = reinterpret_cast<const __nv_bfloat16*>(pair); p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
   p.q0 = q0; p.rows = rows; p.wRows = wRows;
-  p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap; p.gate0 = 3 * (NQ / 4);
+  p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap; p.gate0 = 3 * (NQ / 4); p.vs = vs;
   if (useW128) {
     p.tiles = (int)((rows + W128_BM - 1) / W128_BM);
     static LF_TLS bool attrW128 = false;
@@ -1001,8 +1006,8 @@ inline bool gridIn256Use(int NQ, size_t rows, int heads) {
 }
 inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
                       int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi,
-                      float qScaleLog2e = 0.f) {
-  if (!fp8TriHopper()) return gridIn256F16(pair, lnScale, lnOffset, Wq, NQ, gateBias, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, whi);
+                      float qScaleLog2e = 0.f, float vs = 1.f) {
+  if (!fp8TriHopper()) return gridIn256F16(pair, lnScale, lnOffset, Wq, NQ, gateBias, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, whi, vs);
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;   // (gridIn256Use says whether the card and the build have it)
   static std::map<const half*, std::pair<uint8_t*, float>> packed8[2];       // (by the weight, as ptc::kMajor's: forgotten with it)
   static const bool hook = (FORGET_HOOKS.push_back([] { packed8[0].clear(); packed8[1].clear(); }), true);
@@ -1027,6 +1032,7 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
   p.inv = 1.f / (16.f * w8.second);
   p.invQ = p.inv * (qScaleLog2e * 0.25f);
   p.invK = p.inv * 4.f;
+  p.invV = p.inv * vs;
   const size_t wRows = whi < rows ? whi : rows;
   p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, wRows, 1}, {(uint64_t)NQ * 2, wRows * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   if (k8q8) p.tm_o8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)NQ * 2, wRows, 1}, {(uint64_t)NQ * 2, wRows * NQ * 2}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
