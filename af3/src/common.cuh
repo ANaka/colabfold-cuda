@@ -3117,17 +3117,24 @@ inline const float* Fdev(const std::string& k) {     // non-weight float inputs 
 // confidence head, the confidence heads' pair attentions and one block's triangles in Protenix-2, OpenDDE and Helico.
 // Scanned when a file reaches the device (scanZeroWeights(seg): the weights at start-up, an input's directory after
 // its load), and each answer is the segment's it was read from: a name another segment holds now (a server's next job,
-// a batch's next input) is read afresh, never answered from a model before. Exactly zero, not small: a weight of
-// 1e-30 still moves a sum, and the skip must leave every output byte as it was.
+// a batch's next input) is read afresh, never answered from a model before. The skip must leave every output byte
+// as it was: zero, or so small (LF_DEAD_WEIGHT) that the update rounds away.
 // Compile-time: build.sh --define=LF_DEAD_SKIP=0 runs every module (the control build).
 #ifndef LF_DEAD_SKIP
 #define LF_DEAD_SKIP 1
+#endif
+// Weight decay leaves some at 1e-33 instead: all 48 single attentions of Mol-1's trunk and 42 of the 48 transitions after them,
+// 18 and 14 of Protenix-2's 48, 8 of OpenDDE's attentions, and most of the three confidence heads' pair attentions. A weight of
+// at most 1e-25 on activations of 1e6 over a layer's 1,536 units sums to 2e-16, under half a unit in the last place of any f32
+// residual over 3e-9: the module is computed and its output rounds away. (0: exactly zero alone.)
+#ifndef LF_DEAD_WEIGHT
+#define LF_DEAD_WEIGHT 1e-25f
 #endif
 __global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t stride = (size_t)gridDim.x * blockDim.x;
   for (; i < n; i += stride)
-    if (!(w[i] == 0.f)) { *out = 1; return; }      // (a NaN is not zero)
+    if (!(fabsf(w[i]) <= LF_DEAD_WEIGHT)) { *out = 1; return; }      // (a NaN is not zero)
 }
 inline LF_TLS std::map<std::string, int> ZERO_WEIGHTS;     // a weight found all zero, and the segment it was read from
 inline bool isZeroWeight(const std::string& name) {
