@@ -1042,8 +1042,9 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
     uint8_t* __restrict__ kv8 = nullptr,         // kv8: k and v written e4m3 here instead (flash8's K8, then V8, rows x NQ/4 each)
     uint8_t* __restrict__ vt8 = nullptr,         // vt8 (with kv8): v instead straight into flash8's transposed form - fp8VtK's,
                                                  // [grid row][dim][NK], each 64-key group in vtPerm64's order, its padding zero
-    size_t wlo = 0, size_t whi = SIZE_MAX) {     // q, k, v and gate for rows [wlo, whi) only (out, kv8 and vt8 from wlo, whole
+    size_t wlo = 0, size_t whi = SIZE_MAX,       // q, k, v and gate for rows [wlo, whi) only (out, kv8 and vt8 from wlo, whole
                                                  // grid rows); every row's LN, and its bias where `bias` - see gridInRaw
+    unsigned* __restrict__ pvOvf = nullptr) {    // HACC: set where a sum of a live row passed FP16's range (fl90::pvOverflowed)
   constexpr int R = 16 * WARPS * MT, XR = 16 * WARPS, NTH = 32 * WARPS, LDX = C + 8, NC = NCI, LDW = NC + 8, KS = C / 16;   // NC: weight columns a stage
   extern __shared__ __align__(16) unsigned char smem[];
   // stage 0 of Wst sits at smem[0 .. C*LDW); Xs sits right after stage 0 during the prologue (aliasing stage 1 of Wst + YsBase,
@@ -1217,6 +1218,15 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
       }
       __syncwarp();
       size_t tileRow0 = row0 + (warp * MT + mt) * 16;
+      if constexpr (HACC) {     // (here, before e4m3's saturation or a gate's sigmoid could hide an Inf or a NaN)
+        const auto live = [&](size_t row) { return row < rows && row >= wlo && row - wlo < wRows; };
+        const bool a = live(tileRow0 + g), b = live(tileRow0 + g + 8);
+        const auto past = [](uint32_t h) { return (h & 0x7C00u) == 0x7C00u || (h & 0x7C000000u) == 0x7C000000u; };
+        bool bad = false;
+#pragma unroll
+        for (int nt = 0; nt < NC / 8; ++nt) bad |= (a && past(acc[mt][nt][0])) || (b && past(acc[mt][nt][1]));
+        if (bad && pvOvf) atomicExch(pvOvf, 1u);
+      }
       if (kv8 && j * NC >= WQ && j * NC < 3 * WQ) {        // k or v: e4m3, 8 bytes a lane
         const bool isV = j * NC >= 2 * WQ;
         uint8_t* dst = kv8 + (isV ? wRows * WQ : (size_t)0) + (j * NC) % WQ;
@@ -1896,6 +1906,14 @@ gridOutSK(const half* __restrict__ gathered, const half* __restrict__ Wout, floa
 #define GO_QUARTERS 1
 #endif
 constexpr int GI_WARPS = 8, GO_WARPS = 8;
+#if LF_GRID_IN_H16
+// the sticky overflow word, fetched in an eager step (none while a capture runs and no step has yet: the FP32 form then)
+inline unsigned* gridInOvf() {
+  static LF_TLS unsigned* d = nullptr;
+  if (!d && !capturingNow()) d = fl90::pvOvfDev();
+  return d;
+}
+#endif
 // the launchers on raw pointers (AF2 calls these with its own weights and biases), then AF3's by name
 template <int WARPS, int NCI = 64, int C = 128, int MT = 1>
 void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
@@ -1905,13 +1923,15 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   size_t smem = gridInSmem(WARPS, NCI, C);
 #if LF_GRID_IN_H16
   if constexpr (MT == 1) {
-    if (ccOf() == 120 && lfmath::allowApprox() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
+    unsigned* ovf = ccOf() == 120 && lfmath::allowApprox() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD ? gridInOvf() : nullptr;
+    if (ovf) {
+      fl90::PV_HACC_USED = true;
       constexpr int MB = gridInMinB(C, WARPS, NCI, MT);
       WITH_PAIR_T(
         static LF_TLS bool attrH = false;
         if (!attrH) { smemAttr((gridInK<C, NQ, WARPS, PT, NCI, MT, MB, true>), (int)smem); attrH = true; }
         gridInK<C, NQ, WARPS, PT, NCI, MT, MB, true><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-          pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi));
+          pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi, ovf));
       return;
     }
   }
