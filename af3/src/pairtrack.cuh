@@ -2799,7 +2799,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // (V at 2^-5 for the 4 x 4 kernel's 16-bit sums: only where runGated8 below, or the bf16 output's flash90, is what reads it)
         const bool gated8 = PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || (r0 == 0 && rows == (size_t)n)) && C % 16 == 0 && Wd % 16 == 0 &&
                             prs <= (size_t)INT_MAX;
-        const bool gated16 = gated8 && !fp8TriHopper() && ginw90::mode16() >= 2 && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
+        const bool gated16 = gated8 && !fp8TriHopper() && (g256 || ginw90::mode16() >= 2) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
 #ifndef LF_G256_4X4
 #define LF_G256_4X4 1        // (the 4 x 4 kernel on 256 channels' eight 32-wide heads, Protenix-2's; Chai-1's are 64 wide)
 #endif
