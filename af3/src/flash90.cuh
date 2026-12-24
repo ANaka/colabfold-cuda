@@ -1328,22 +1328,52 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   // the block's k-th work item: (query tile or pair, first row, head)
   const int NC = RB ? p.heads * QT : 1, cmb0 = RB ? (int)(blockIdx.x % NC) : 0, jj0 = RB ? (int)(blockIdx.x / NC) : 0;
   const int JJ0 = RB ? ((int)gridDim.x - cmb0 + NC - 1) / NC : 1;
-  const int G = SPLIT_TAIL ? ((int)gridDim.x / QT) : 1;
-  const int qtFix = SPLIT_TAIL ? ((int)blockIdx.x % QT) : 0;
-  const int grp = SPLIT_TAIL ? ((int)blockIdx.x / QT) : 0;
-  const int Q = SPLIT_TAIL ? (G / p.heads) : 1;
-  const int rem = SPLIT_TAIL ? (G - Q * p.heads) : 0;
-  const int mainPerF = (SPLIT_TAIL && rem > 0) ? (int)(((long long)p.heads * RG) / G) : 0;
-  const int mainPerC = (SPLIT_TAIL && rem > 0) ? ((mainPerF + 1 <= RG / Q) ? (mainPerF + 1) : mainPerF) : 0;
-  const int tailMaxF = (SPLIT_TAIL && rem > 0) ? (p.heads * (RG - Q * mainPerF) + rem - 1) / rem : 0;
-  const int tailMaxC = (SPLIT_TAIL && rem > 0) ? (p.heads * (RG - Q * mainPerC) + rem - 1) / rem : 0;
-  const int mainPer = (SPLIT_TAIL && rem > 0) ? ((mainPerC > tailMaxC ? mainPerC : tailMaxC) < (mainPerF > tailMaxF ? mainPerF : tailMaxF) ? mainPerC : mainPerF) : 0;
-  const int mainEnd = (SPLIT_TAIL && rem > 0) ? (Q * mainPer) : RG;
-  const int tailPerH = (SPLIT_TAIL && rem > 0) ? (RG - mainEnd) : 0;
-  const int tailTot = (SPLIT_TAIL && rem > 0) ? (p.heads * tailPerH) : 0;
-  const int tIdx = SPLIT_TAIL ? (grp - Q * p.heads) : 0;
-  const int tIt0 = (SPLIT_TAIL && rem > 0) ? (tailTot * tIdx) / rem : 0;
-  const int tIt1 = (SPLIT_TAIL && rem > 0) ? (tailTot * (tIdx + 1)) / rem : 0;
+  // Precompute per-CTA SPLIT_TAIL bounds once with unsigned arithmetic (eliminates 23 signed in-loop divisions, -14 regs)
+  int qtFix = 0, stH0 = 0, stRg0 = 0, stNIter = 0, stTailPerH = 0;
+  bool stIsTail = false;
+  if constexpr (RB && SPLIT_TAIL) {
+    const unsigned uG = (unsigned)gridDim.x / (unsigned)QT;
+    const unsigned uB = (unsigned)blockIdx.x;
+    qtFix = (int)(uB % (unsigned)QT);
+    const unsigned uGrp = uB / (unsigned)QT;
+    if (uGrp < uG) {
+      const unsigned uH = (unsigned)p.heads;
+      const unsigned uQ = uG / uH, uRem = uG - uQ * uH;
+      if (uRem == 0u) {
+        const unsigned set = uGrp / uH;
+        stH0 = (int)(uGrp - set * uH);
+        const int r0 = (int)(((unsigned)RG * set) / uQ);
+        const int r1 = (int)(((unsigned)RG * (set + 1u)) / uQ);
+        stRg0 = r0; stNIter = r1 - r0;
+      } else {
+        const unsigned mF = (uH * (unsigned)RG) / uG;
+        const unsigned mC = (mF + 1u <= (unsigned)RG / uQ) ? (mF + 1u) : mF;
+        const unsigned tF = (uH * ((unsigned)RG - uQ * mF) + uRem - 1u) / uRem;
+        const unsigned tC = (uH * ((unsigned)RG - uQ * mC) + uRem - 1u) / uRem;
+        const unsigned mainPer = ((mC > tC ? mC : tC) < (mF > tF ? mF : tF)) ? mC : mF;
+        const unsigned mEnd = uQ * mainPer;
+        const unsigned tPerH = (unsigned)RG - mEnd;
+        stTailPerH = (int)tPerH;
+        if (uGrp < uQ * uH) {
+          const unsigned set = uGrp / uH;
+          stH0 = (int)(uGrp - set * uH);
+          stRg0 = (int)(set * mainPer);
+          stNIter = (int)mainPer;
+        } else {
+          const unsigned tTot = uH * tPerH;
+          const unsigned tIdx = uGrp - uQ * uH;
+          const unsigned it0 = (tTot * tIdx) / uRem;
+          const unsigned it1 = (tTot * (tIdx + 1u)) / uRem;
+          stNIter = (int)(it1 - it0);
+          if (stNIter > 0 && tPerH > 0u) {
+            stH0 = (int)(it0 / tPerH);
+            stRg0 = (int)(mEnd + (it0 - (unsigned)stH0 * tPerH));
+            stIsTail = true;
+          }
+        }
+      }
+    }
+  }
   // Spread complete (query tile, head) sets across the card (H100A 04f2748).
   const int pairs = p.heads * QT, sets = LONG_BIAS ? (int)gridDim.x / pairs : 0;
   const int mainBlocks = sets * pairs, spare = (int)gridDim.x - mainBlocks;
@@ -1391,31 +1421,14 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
       cmb = 0;
       return (int)kk < QT;
     } else if constexpr (RB && SPLIT_TAIL) {
-      if (grp >= G) return false;
-      if (rem == 0) {
-        const int set = grp / p.heads;
-        h = grp - set * p.heads;
-        const int r0 = (RG * set) / Q, r1 = (RG * (set + 1)) / Q;
-        const int rg = r0 + (int)kk;
-        if (rg >= r1) return false;
-        qt = qtFix; row0 = rg * RR; cmb = h;
-        return true;
+      if ((int)kk >= stNIter) return false;
+      qt = qtFix;
+      int rg = stRg0 + (int)kk, hh = stH0;
+      if (stIsTail) {
+        while (rg >= RG) { rg -= stTailPerH; ++hh; }
       }
-      if (grp < Q * p.heads) {
-        if ((int)kk >= mainPer) return false;
-        const int set = grp / p.heads;
-        h = grp - set * p.heads;
-        const int rg = set * mainPer + (int)kk;
-        qt = qtFix; row0 = rg * RR; cmb = h;
-        return true;
-      } else {
-        const int it = tIt0 + (int)kk;
-        if (it >= tIt1) return false;
-        h = it / tailPerH;
-        const int rg = mainEnd + (it - h * tailPerH);
-        qt = qtFix; row0 = rg * RR; cmb = h;
-        return true;
-      }
+      h = hh; row0 = rg * RR; cmb = hh;
+      return true;
     } else if constexpr (RB) {
       const int rg = jj0 + (int)kk * JJ0;
       qt = cmb0 % QT; h = cmb0 / QT; row0 = rg * RR; cmb = cmb0;
@@ -2518,8 +2531,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
       for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{}, F_RT, L_RT);
     }
     if constexpr (RB && SPLIT_TAIL) {
-      int nqt, nrow0, nh, ncmb;
-      if (!itemAt(k + 1, nqt, nrow0, nh, ncmb) || ncmb != curCmb) {
+      if (stIsTail && ((int)k + 1 >= stNIter || row0 + RR >= p.rows)) {
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncwarp();
         if (lane == 0) barArrive(bEmpty);
@@ -7643,7 +7655,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       }
       const int rg8 = (p.rows + 7) / 8;   // (#890: a partial last group runs too - its rows past p.rows load zeros and are never written)
       int g8;
-      if (!ROW_HEADS || (heads == 4 && qOrdK)) { h = grp / rg8; g8 = grp - h * rg8; }
+      if (!ROW_HEADS || (heads == 4 && qOrdK)) {
+        if (heads == 4) {
+          const int hi = (grp >= 2 * rg8), r = grp - hi * (2 * rg8), lo = (r >= rg8);
+          h = 2 * hi + lo; g8 = r - lo * rg8;
+        } else { h = grp / rg8; g8 = grp - h * rg8; }
+      } else if (heads == 4) { g8 = grp >> 2; h = grp & 3; }
       else { g8 = grp / heads; h = grp - g8 * heads; }
       isPair = (kd == nQ);
       if (kd < nQ) { const int hf = (kd >= qF - 1) ? 1 : 0; row0 = g8 * 8 + hf * 4; q0 = (kd - hf * (qF - 1)) * 4 * BQ; }
@@ -7664,16 +7681,27 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       }
       int g8, qi;
       if constexpr (ROW_HEADS) {
-        g8 = item / (heads * p8PerG8); const int rem = item - g8 * (heads * p8PerG8);
-        h = rem / p8PerG8; qi = rem - h * p8PerG8;
-        if (heads == 4 && qOrdK) {   // (fable #670, P8 form)
-          const int g = 4 * g8 + h;
-          h = g / p8Rg8; g8 = g - h * p8Rg8;
+        const unsigned grp = (unsigned)item / (unsigned)p8PerG8;
+        qi = item - (int)grp * p8PerG8;
+        if (heads == 4 && qOrdK) {   // (fable #670, P8 form + KITE two-tier)
+          const int g = (int)grp;
+          const int hi = (g >= 2 * p8Rg8), r = g - hi * (2 * p8Rg8), lo = (r >= p8Rg8);
+          h = 2 * hi + lo; g8 = r - lo * p8Rg8;
+        } else if (heads == 4) {
+          g8 = (int)(grp >> 2); h = (int)(grp & 3u);
+        } else {
+          g8 = (int)(grp / (unsigned)heads); h = (int)grp - g8 * heads;
         }
       } else {
-        const int hq = p8Rg8 * p8PerG8;
-        h = item / hq; const int rem = item - h * hq;
-        g8 = rem / p8PerG8; qi = rem - g8 * p8PerG8;
+        const unsigned grp = (unsigned)item / (unsigned)p8PerG8;
+        qi = item - (int)grp * p8PerG8;
+        if (heads == 4) {
+          const int g = (int)grp;
+          const int hi = (g >= 2 * p8Rg8), r = g - hi * (2 * p8Rg8), lo = (r >= p8Rg8);
+          h = 2 * hi + lo; g8 = r - lo * p8Rg8;
+        } else {
+          h = (int)(grp / (unsigned)p8Rg8); g8 = (int)grp - h * p8Rg8;
+        }
       }
       if (qi < p8FullQ) { isPair = false; row0 = g8 * 8; q0 = qi * 4 * BQ; }
       else if (qi < 2 * p8FullQ) { isPair = false; row0 = g8 * 8 + 4; q0 = (qi - p8FullQ) * 4 * BQ; }
@@ -7682,9 +7710,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     }
     if constexpr (SPLIT) {
       if (!split16Item(p, k, c, G, heads, q0, row0, h, isPair)) return false;
-      if (heads == 4 && qOrdK) {   // (fable #670, SPLIT form: row0 = 4 * row group, so 4 * rg + h = row0 + h)
+      if (heads == 4 && qOrdK) {   // (fable #670 + KITE two-tier, SPLIT form: row0 = 4 * rg, g = 4 * rg + h < 4 * rg4)
         const int g = row0 + h;
-        h = g / rg4; row0 = 4 * (g - h * rg4);
+        const int hi = (g >= 2 * rg4), r = g - hi * (2 * rg4), lo = (r >= rg4);
+        h = 2 * hi + lo; row0 = 4 * (r - lo * rg4);
       }
       return true;
     }
@@ -7699,11 +7728,17 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     }
     int qi;
     if constexpr (ROW_HEADS) {
-      const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
-      h = rem / qtp; qi = rem - h * qtp; row0 = rg * 4;
-      if (heads == 4 && qOrdK) {   // (fable #670: head-major - the same (row group, head) pairs, one head of the bias plane live at a time)
-        const int g = 4 * rg + h;
-        h = g / rg4; row0 = 4 * (g - h * rg4);
+      const unsigned grp = (unsigned)item / (unsigned)qtp;
+      qi = item - (int)grp * qtp;
+      if (heads == 4 && qOrdK) {   // (fable #670 + KITE two-tier: head-major, grp = 4 * rg + h < 4 * rg4)
+        const int g = (int)grp;
+        const int hi = (g >= 2 * rg4), r = g - hi * (2 * rg4), lo = (r >= rg4);
+        h = 2 * hi + lo; row0 = 4 * (r - lo * rg4);
+      } else if (heads == 4) {
+        row0 = (int)(grp >> 2) * 4; h = (int)(grp & 3u);
+      } else {
+        const int rg = (int)(grp / (unsigned)heads);
+        h = (int)grp - rg * heads; row0 = rg * 4;
       }
     } else {
       const int hq = rg4 * qtp;
