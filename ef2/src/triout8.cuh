@@ -6,7 +6,9 @@
 #include <cuda_fp8.h>
 
 #ifndef LF_EF2_PROD8_SM12
-#define LF_EF2_PROD8_SM12 1
+// (off: FoldBench, RTX PRO 6000, --approx against the bf16 product. Acceptable interfaces, points: ESMFold2 -0.56 [-2.12, +0.61]
+// over two seeds, ESMFold2-Fast -0.83 [-3.03, +0.81] over four, where the bound is -2; mean DockQ -0.003 and -0.005, inside its bound)
+#define LF_EF2_PROD8_SM12 0
 #endif
 
 namespace to8sm12 {
