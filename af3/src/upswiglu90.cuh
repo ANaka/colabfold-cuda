@@ -314,6 +314,66 @@ __device__ __forceinline__ void wgmma_ss_n128k16_f16(float (&d)[64], uint64_t da
   }
 }
 template <int SD>
+__device__ __forceinline__ void wgmma_ss_n256k16_f16(float (&d)[128], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n256k16.f32.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+      "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,"
+      "%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75,%76,%77,%78,%79,"
+      "%80,%81,%82,%83,%84,%85,%86,%87,%88,%89,%90,%91,%92,%93,%94,%95,"
+      "%96,%97,%98,%99,%100,%101,%102,%103,%104,%105,%106,%107,%108,%109,%110,%111,"
+      "%112,%113,%114,%115,%116,%117,%118,%119,%120,%121,%122,%123,%124,%125,%126,%127}, %128, %129, 0, 1, 1, 0, 0;\n"
+      : "=f"(d[0]),"=f"(d[1]),"=f"(d[2]),"=f"(d[3]),"=f"(d[4]),"=f"(d[5]),"=f"(d[6]),"=f"(d[7]),
+        "=f"(d[8]),"=f"(d[9]),"=f"(d[10]),"=f"(d[11]),"=f"(d[12]),"=f"(d[13]),"=f"(d[14]),"=f"(d[15]),
+        "=f"(d[16]),"=f"(d[17]),"=f"(d[18]),"=f"(d[19]),"=f"(d[20]),"=f"(d[21]),"=f"(d[22]),"=f"(d[23]),
+        "=f"(d[24]),"=f"(d[25]),"=f"(d[26]),"=f"(d[27]),"=f"(d[28]),"=f"(d[29]),"=f"(d[30]),"=f"(d[31]),
+        "=f"(d[32]),"=f"(d[33]),"=f"(d[34]),"=f"(d[35]),"=f"(d[36]),"=f"(d[37]),"=f"(d[38]),"=f"(d[39]),
+        "=f"(d[40]),"=f"(d[41]),"=f"(d[42]),"=f"(d[43]),"=f"(d[44]),"=f"(d[45]),"=f"(d[46]),"=f"(d[47]),
+        "=f"(d[48]),"=f"(d[49]),"=f"(d[50]),"=f"(d[51]),"=f"(d[52]),"=f"(d[53]),"=f"(d[54]),"=f"(d[55]),
+        "=f"(d[56]),"=f"(d[57]),"=f"(d[58]),"=f"(d[59]),"=f"(d[60]),"=f"(d[61]),"=f"(d[62]),"=f"(d[63]),
+        "=f"(d[64]),"=f"(d[65]),"=f"(d[66]),"=f"(d[67]),"=f"(d[68]),"=f"(d[69]),"=f"(d[70]),"=f"(d[71]),
+        "=f"(d[72]),"=f"(d[73]),"=f"(d[74]),"=f"(d[75]),"=f"(d[76]),"=f"(d[77]),"=f"(d[78]),"=f"(d[79]),
+        "=f"(d[80]),"=f"(d[81]),"=f"(d[82]),"=f"(d[83]),"=f"(d[84]),"=f"(d[85]),"=f"(d[86]),"=f"(d[87]),
+        "=f"(d[88]),"=f"(d[89]),"=f"(d[90]),"=f"(d[91]),"=f"(d[92]),"=f"(d[93]),"=f"(d[94]),"=f"(d[95]),
+        "=f"(d[96]),"=f"(d[97]),"=f"(d[98]),"=f"(d[99]),"=f"(d[100]),"=f"(d[101]),"=f"(d[102]),"=f"(d[103]),
+        "=f"(d[104]),"=f"(d[105]),"=f"(d[106]),"=f"(d[107]),"=f"(d[108]),"=f"(d[109]),"=f"(d[110]),"=f"(d[111]),
+        "=f"(d[112]),"=f"(d[113]),"=f"(d[114]),"=f"(d[115]),"=f"(d[116]),"=f"(d[117]),"=f"(d[118]),"=f"(d[119]),
+        "=f"(d[120]),"=f"(d[121]),"=f"(d[122]),"=f"(d[123]),"=f"(d[124]),"=f"(d[125]),"=f"(d[126]),"=f"(d[127])
+      : "l"(da), "l"(db));
+  } else {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n256k16.f32.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+      "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,"
+      "%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75,%76,%77,%78,%79,"
+      "%80,%81,%82,%83,%84,%85,%86,%87,%88,%89,%90,%91,%92,%93,%94,%95,"
+      "%96,%97,%98,%99,%100,%101,%102,%103,%104,%105,%106,%107,%108,%109,%110,%111,"
+      "%112,%113,%114,%115,%116,%117,%118,%119,%120,%121,%122,%123,%124,%125,%126,%127}, %128, %129, 1, 1, 1, 0, 0;\n"
+      : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+        "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+        "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+        "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+        "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+        "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+        "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),
+        "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),
+        "+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67]),"+f"(d[68]),"+f"(d[69]),"+f"(d[70]),"+f"(d[71]),
+        "+f"(d[72]),"+f"(d[73]),"+f"(d[74]),"+f"(d[75]),"+f"(d[76]),"+f"(d[77]),"+f"(d[78]),"+f"(d[79]),
+        "+f"(d[80]),"+f"(d[81]),"+f"(d[82]),"+f"(d[83]),"+f"(d[84]),"+f"(d[85]),"+f"(d[86]),"+f"(d[87]),
+        "+f"(d[88]),"+f"(d[89]),"+f"(d[90]),"+f"(d[91]),"+f"(d[92]),"+f"(d[93]),"+f"(d[94]),"+f"(d[95]),
+        "+f"(d[96]),"+f"(d[97]),"+f"(d[98]),"+f"(d[99]),"+f"(d[100]),"+f"(d[101]),"+f"(d[102]),"+f"(d[103]),
+        "+f"(d[104]),"+f"(d[105]),"+f"(d[106]),"+f"(d[107]),"+f"(d[108]),"+f"(d[109]),"+f"(d[110]),"+f"(d[111]),
+        "+f"(d[112]),"+f"(d[113]),"+f"(d[114]),"+f"(d[115]),"+f"(d[116]),"+f"(d[117]),"+f"(d[118]),"+f"(d[119]),
+        "+f"(d[120]),"+f"(d[121]),"+f"(d[122]),"+f"(d[123]),"+f"(d[124]),"+f"(d[125]),"+f"(d[126]),"+f"(d[127])
+      : "l"(da), "l"(db));
+  }
+}
+template <int SD>
 __device__ __forceinline__ void wgmma_ss_n192k16_f16(float (&d)[96], uint64_t da, uint64_t db) {
   if constexpr (SD == 0) {
     asm volatile(
@@ -1435,13 +1495,23 @@ struct CtParams {
   int spL2 = 1;
 };
 
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+template <int BN, int SD> __device__ __forceinline__ void stepF(float (&d)[BN / 2], uint64_t da, uint64_t db) {
+  if constexpr (BN == 256) wgmma_ss_n256k16_f16<SD>(d, da, db); else wgmma_ss_n192k16_f16<SD>(d, da, db);
+}
+template <int BN, int SD> __device__ __forceinline__ void stepH(uint32_t (&d)[BN / 4], uint64_t da, uint64_t db) {
+  if constexpr (BN == 256) wgmma_ss_n256k16_f16h<SD>(d, da, db); else wgmma_ss_n192k16_f16h<SD>(d, da, db);
+}
+#endif
+
 // ZeroY 3-WG FP16 C = X @ W^T fused SwiGLU (BM=192, BN=192 -> 96 cols, BK=64, ST=4, 192 KB SMEM, REG:132 STACK:0):
 // PERM32 weight layout in packUpW16CtK gives zero-shuffle direct STG.128 (0 extra VRAM, 100% bit-exact).
-template <int KFIX = 0, bool PERM32 = true, bool HACC = false, int SP24 = 0>
-__global__ void __launch_bounds__(384, 1)
+template <int KFIX = 0, bool PERM32 = true, bool HACC = false, int SP24 = 0, int NW = 3, int BN = 192>
+__global__ void __launch_bounds__(128 * NW, 1)
 upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int BM = 192, BN = 192, BK = 64, ST = 4;
+  static_assert((BN == 192 || BN == 256) && (BN == 192 || SP24 == 0), "upSwigluF16ZeroYK tile");
+  constexpr int BM = 64 * NW, BK = 64, ST = 4;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
@@ -1482,20 +1552,20 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
   }
 
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2), sB_u = smem_u32(sB);
-  float acc[96];
-  uint32_t accH[48];
+  float acc[BN / 2];
+  uint32_t accH[BN / 4];
   mbar_wait(bars + 0, 0);
   wgmma_fence();
   if constexpr (HACC) {
-    wgmma_ss_n192k16_f16h<0>(accH, desc_sw128(sA_u),      desc_sw128(sB_u));
-    wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(sA_u) + 2ull), (desc_sw128(sB_u) + 2ull));
-    wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(sA_u) + 4ull), (desc_sw128(sB_u) + 4ull));
-    wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(sA_u) + 6ull), (desc_sw128(sB_u) + 6ull));
+    stepH<BN, 0>(accH, desc_sw128(sA_u),      desc_sw128(sB_u));
+    stepH<BN, 1>(accH, (desc_sw128(sA_u) + 2ull), (desc_sw128(sB_u) + 2ull));
+    stepH<BN, 1>(accH, (desc_sw128(sA_u) + 4ull), (desc_sw128(sB_u) + 4ull));
+    stepH<BN, 1>(accH, (desc_sw128(sA_u) + 6ull), (desc_sw128(sB_u) + 6ull));
   } else {
-    wgmma_ss_n192k16_f16<0>(acc, desc_sw128(sA_u),      desc_sw128(sB_u));
-    wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(sA_u) + 2ull), (desc_sw128(sB_u) + 2ull));
-    wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(sA_u) + 4ull), (desc_sw128(sB_u) + 4ull));
-    wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(sA_u) + 6ull), (desc_sw128(sB_u) + 6ull));
+    stepF<BN, 0>(acc, desc_sw128(sA_u),      desc_sw128(sB_u));
+    stepF<BN, 1>(acc, (desc_sw128(sA_u) + 2ull), (desc_sw128(sB_u) + 2ull));
+    stepF<BN, 1>(acc, (desc_sw128(sA_u) + 4ull), (desc_sw128(sB_u) + 4ull));
+    stepF<BN, 1>(acc, (desc_sw128(sA_u) + 6ull), (desc_sw128(sB_u) + 6ull));
   }
   wgmma_commit();
   auto stepCh = [&](int ch) {
@@ -1504,15 +1574,15 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
     const uint32_t aU = sA_u + (uint32_t)(cur * AB), bU = sB_u + (uint32_t)(cur * BB);
     wgmma_fence();
     if constexpr (HACC) {
-      wgmma_ss_n192k16_f16h<1>(accH, desc_sw128(aU),      desc_sw128(bU));
-      wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(aU) + 2ull), (desc_sw128(bU) + 2ull));
-      wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(aU) + 4ull), (desc_sw128(bU) + 4ull));
-      wgmma_ss_n192k16_f16h<1>(accH, (desc_sw128(aU) + 6ull), (desc_sw128(bU) + 6ull));
+      stepH<BN, 1>(accH, desc_sw128(aU),      desc_sw128(bU));
+      stepH<BN, 1>(accH, (desc_sw128(aU) + 2ull), (desc_sw128(bU) + 2ull));
+      stepH<BN, 1>(accH, (desc_sw128(aU) + 4ull), (desc_sw128(bU) + 4ull));
+      stepH<BN, 1>(accH, (desc_sw128(aU) + 6ull), (desc_sw128(bU) + 6ull));
     } else {
-      wgmma_ss_n192k16_f16<1>(acc, desc_sw128(aU),      desc_sw128(bU));
-      wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(aU) + 2ull), (desc_sw128(bU) + 2ull));
-      wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(aU) + 4ull), (desc_sw128(bU) + 4ull));
-      wgmma_ss_n192k16_f16<1>(acc, (desc_sw128(aU) + 6ull), (desc_sw128(bU) + 6ull));
+      stepF<BN, 1>(acc, desc_sw128(aU),      desc_sw128(bU));
+      stepF<BN, 1>(acc, (desc_sw128(aU) + 2ull), (desc_sw128(bU) + 2ull));
+      stepF<BN, 1>(acc, (desc_sw128(aU) + 4ull), (desc_sw128(bU) + 4ull));
+      stepF<BN, 1>(acc, (desc_sw128(aU) + 6ull), (desc_sw128(bU) + 6ull));
     }
     wgmma_commit();
     const int oldCh = ch - 1, ref = oldCh + ST;
@@ -1575,7 +1645,7 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
     }
   } else {
 #pragma unroll
-  for (int gg = 0; gg < 3; ++gg) {
+  for (int gg = 0; gg < BN / 64; ++gg) {
     const int b = gg * 32;
 #pragma unroll
     for (int side = 0; side < 2; ++side) {
@@ -2124,11 +2194,12 @@ upSwigluE8CtK(const __grid_constant__ CtParams p) {
 
 // Original ZeroY 3-WG FP8 C = X @ W^T fused SwiGLU (BM=192, BN=192 -> 96 FP8 cols, BK=128, ST=4, REG:128 BAR:1 STACK:0):
 // PERM64+32 weight layout writes 64 cols via 1x STG.128 + 32 cols via 1x STG.64 per row (0 STS.U8, 0 barriers, 0 TMA store!).
-template <int KFIX = 0>
-__global__ void __launch_bounds__(384, 1)
+// (BM_: 128 rows, two warp groups, or 256, four - WARP's one-wave forms, 2fa5efd8: where 192-row tiles leave SMs idle or take a second round)
+template <int KFIX = 0, int BM_ = 192>
+__global__ void __launch_bounds__(BM_ * 2, 1)
 upSwigluE8ZeroYK(const __grid_constant__ CtParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int BM = 192, BN = 192, BK = 128, ST = 4;
+  constexpr int BM = BM_, BN = 192, BK = 128, ST = 4;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
@@ -3137,6 +3208,27 @@ UPSW_IMPL void runF16_3(const half* x, const half* w, half* out, int T, int K, i
 }
 #endif
 
+#ifndef LF_UP_ONE_WAVE
+#define LF_UP_ONE_WAVE 1       // (the widening's tiles that put a block on an SM each, below; 0: 192 x 192 and the forms before)
+#endif
+// The 16-bit widening's one-wave tiles beside 192 x 192 (WARP's f16ZeroY forms, here with f32 sums): 1 = 128 rows x 96 columns out (132 SMs: to
+// 1,024 rows), 2 = 192 x 128 (to 2,112), 0 = neither. A Hopper card's: the caller asks
+inline int oneWaveF16(int T, int K, int Hd) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (!LF_UP_ONE_WAVE || K != 768 || Hd != 1536 || T <= 512) return 0;      // (300 rows: 1% slower)
+  if ((T + 127) / 128 * 16 <= sms) return 1;
+  if (T > 1536 && (T + 191) / 192 * 12 <= sms) return 2;
+  return 0;
+}
+// The rows a tile (by 192 columns, 96 of the output) that put every tile of an 8-bit widening on an SM of its own: 128 where the two-warp-group
+// form's 64-column tiles (24 a row strip) outnumber the SMs, 256 where 192-row tiles take a second round. 0: neither
+inline int oneWaveE8(int T, int K, int Hd) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (!LF_UP_ONE_WAVE || K != 768 || Hd != 1536) return 0;
+  if (T > 448 && (T + 127) / 128 * 16 <= sms && (T + 127) / 128 * 24 > sms) return 128;
+  if (T > 1536 && (T + 255) / 256 * 16 <= sms) return 256;
+  return 0;
+}
 #if !defined(LF_UPSWIGLU90_TU)
 inline bool ctWaveOk(int T, int Hd, int minPct = 85) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -3160,7 +3252,7 @@ inline bool useCtF16(int T, int K, int Hd) {
 inline bool useCtE8(int T, int K, int Hd) {
   static const bool on = fp8TriHopper();
   static const int minPct = 75;
-  return on && T >= 960 && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd, minPct);
+  return on && (oneWaveE8(T, K, Hd) || (T >= 960 && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd, minPct)));
 }
 #endif
 inline bool ctF16ZyOn() {
@@ -3202,7 +3294,7 @@ inline const half* packUpW16Ct(const half* w, int K, int Hd) {
 }
 inline bool useE8_128x256(int T, int K, int Hd) {
   static const int on = 1;
-  if (on <= 0 || !fp8TriHopper() || K != 768 || Hd != 1536 || T <= 1536) return false;
+  if (on <= 0 || !fp8TriHopper() || K != 768 || Hd != 1536 || T <= 1536 || oneWaveE8(T, K, Hd)) return false;
   if (on >= 2) return true;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int m128 = (T + 127) / 128, m192 = (T + 191) / 192;
@@ -3214,7 +3306,7 @@ inline bool useE8_128x256(int T, int K, int Hd) {
 inline bool useE8_192x256(int T, int K, int Hd) {
   static const int on = 1;
   static const int tie = 0;
-  if (on <= 0 || !fp8TriHopper() || K != 768 || Hd != 1536 || T <= 1536) return false;
+  if (on <= 0 || !fp8TriHopper() || K != 768 || Hd != 1536 || T <= 1536 || oneWaveE8(T, K, Hd)) return false;
   if (on >= 2) return true;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int mTiles = (T + 191) / 192;
@@ -3283,7 +3375,31 @@ UPSW_IMPL void runExactCtF16(const half* x, const half* wPlain, half* out, int T
   if (T <= 1008) launchExactCtF16<3, 144, 5>(x, wPlain, out, T, K, Hd, allowPdl);
   else           launchExactCtF16<4, 224, 3>(x, wPlain, out, T, K, Hd, allowPdl);
 }
+template <int NW, int BN>
+inline void launchOneWaveF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool usePdl) {
+  constexpr int smem = 4 * (64 * NW + BN) * 64 * 2 + 256;
+  static_assert(smem <= 232448, "upSwigluF16ZeroYK smem");
+  CtParams p{};
+  makeMap2D128F16(&p.tmW, w, 2 * Hd, K, BN, 64);
+  makeMap2D128F16(&p.tmX, x, T, K, 64 * NW, 64);
+  p.out = out; p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 64 * NW - 1) / (64 * NW); p.scIn = 1.f; p.scOut = 1.f; p.preW = 1;
+  const dim3 gr((unsigned)p.mTiles, (unsigned)(2 * Hd / BN));
+  auto go = [&](auto haccTag) {
+    constexpr bool H = decltype(haccTag)::value;
+    static LF_TLS bool attr = false;
+    if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYK<768, true, H, 0, NW, BN>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+    if (usePdl) pdlLaunch(upSwigluF16ZeroYK<768, true, H, 0, NW, BN>, gr, dim3(128 * NW), smem, p);
+    else upSwigluF16ZeroYK<768, true, H, 0, NW, BN><<<gr, 128 * NW, smem, STREAM>>>(p);
+  };
+  static const bool upHacc = haccAllowed();
+  if (upHacc) go(std::true_type{}); else go(std::false_type{});
+}
 UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl = true) {
+  if (const int f = oneWaveF16(T, K, Hd); f && (((uintptr_t)out & 15) == 0)) {
+    if (f == 1) launchOneWaveF16<2, 192>(x, w, out, T, K, Hd, allowPdl);
+    else        launchOneWaveF16<3, 256>(x, w, out, T, K, Hd, allowPdl);
+    return;
+  }
   constexpr int smem = 4 * (192 + 192) * 64 * 2 + 256;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool persOn = true;
@@ -3488,6 +3604,25 @@ UPSW_IMPL void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
     makeMap2D128(&p.tmX, x8, T, K, 192, 128);
     static const int upPreW = 1;
     p.out = reinterpret_cast<half*>(out8); p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 191) / 192; p.scIn = scIn; p.scOut = scOut;
+    if (const int bm = oneWaveE8(T, K, Hd)) {
+      p.preW = upPreW; p.mTiles = (T + bm - 1) / bm;
+      makeMap2D128(&p.tmX, x8, T, K, bm, 128);
+      const dim3 g1((unsigned)p.mTiles, (unsigned)(Hd / 96));
+      auto go = [&](auto kern, int threads, int bytes) {
+        if (usePdl) pdlLaunch(kern, g1, dim3((unsigned)threads), (size_t)bytes, p);
+        else kern<<<g1, threads, bytes, STREAM>>>(p);
+      };
+      constexpr int sm128 = 4 * (128 + 192) * 128 + 256, sm256 = 4 * (256 + 192) * 128 + 256;
+      static LF_TLS bool attr128 = false, attr256 = false;
+      if (bm == 128) {
+        if (!attr128) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYK<768, 128>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm128)); attr128 = true; }
+        go(upSwigluE8ZeroYK<768, 128>, 256, sm128);
+      } else {
+        if (!attr256) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYK<768, 256>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm256)); attr256 = true; }
+        go(upSwigluE8ZeroYK<768, 256>, 512, sm256);
+      }
+      return;
+    }
     const int tiles = p.mTiles * (Hd / 96);
     static const int upRot7Env = 1;
     const bool useRot7 = persOn && tiles > sms && (upRot7Env > 0) && (Hd / 96 == 16) && sms >= 112

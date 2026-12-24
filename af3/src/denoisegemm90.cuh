@@ -4652,7 +4652,7 @@ __global__ void __launch_bounds__(128 * NW, 1)
 f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(NW == 1 || NW == 2 || NW == 3, "f16ZeroYTileK NW");
-  static_assert(BN == 128 || BN == 192 || BN == 256, "f16ZeroYTileK BN");
+  static_assert(BN == 96 || BN == 128 || BN == 192 || BN == 256, "f16ZeroYTileK BN");
   constexpr int BM = 64 * NW, BK = 64, AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
@@ -4754,7 +4754,12 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
       constexpr int SD = decltype(sdTag)::value;
       wgmma_fence();
       const uint64_t dA = desc_sw128(a0), dB = desc_sw128(b0);
-      if constexpr (BN == 128) {
+      if constexpr (BN == 96) {
+        wgmma_f16_n96<SD>(acc, dA,        dB);
+        wgmma_f16_n96<1> (acc, dA + 2ull, dB + 2ull);
+        wgmma_f16_n96<1> (acc, dA + 4ull, dB + 4ull);
+        wgmma_f16_n96<1> (acc, dA + 6ull, dB + 6ull);
+      } else if constexpr (BN == 128) {
         wgmma_f16_n128<SD>(acc, dA,        dB);
         wgmma_f16_n128<1> (acc, dA + 2ull, dB + 2ull);
         wgmma_f16_n128<1> (acc, dA + 4ull, dB + 4ull);
@@ -5389,9 +5394,22 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
   }
 }
 
+#ifndef LF_OUT_ONE_WAVE
+#define LF_OUT_ONE_WAVE 1      // (96-column output tiles where they make one wave: WARP's f16ZeroY1WgN96K and 2WgN96K, here with f32 sums)
+#endif
 DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const int exact1wMask = 31;
+  // 96-column tiles where eight of them a row of blocks still make one wave (132 SMs: to 1,024 rows by 64, 2,048 by 128)
+  if (LF_OUT_ONE_WAVE && alpha == 1.f && N == 768 && (K == 768 || K == 1536) && (((uintptr_t)out & 15) == 0)) {
+    auto go96 = [&](auto nwTag, auto stTag) {
+      constexpr int NW = decltype(nwTag)::value, ST = decltype(stTag)::value;
+      if (hacc) { if (K == 768) launchF16ZeroYTile<NW, 96, ST, 768, false, true>(x, wKMajor, out, M, N, K, 1.f);  else launchF16ZeroYTile<NW, 96, ST, 1536, false, true>(x, wKMajor, out, M, N, K, 1.f); }
+      else      { if (K == 768) launchF16ZeroYTile<NW, 96, ST, 768, false, false>(x, wKMajor, out, M, N, K, 1.f); else launchF16ZeroYTile<NW, 96, ST, 1536, false, false>(x, wKMajor, out, M, N, K, 1.f); }
+    };
+    if ((M + 63) / 64 * 8 <= sms)                { go96(std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}); return; }
+    if (M > 1536 && (M + 127) / 128 * 8 <= sms)  { go96(std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}); return; }
+  }
   if (exact1wMask && alpha == 1.f && N == 768 && (K == 768 || K == 1536)) {
     if ((exact1wMask & 1) && M > 896 && M <= 1008 && K == 1536) {
       launchF16Ct<1, 112, 9, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc); return; // 12x9 = 108 CTAs (L=200 DOWN)
@@ -5741,6 +5759,8 @@ inline bool useF16Out(int M, int K, int N, bool scaled = false) {
 inline const bool OUT152 = true;
 DG90_IMPL void runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha = 1.f) {
   const bool h = (dgemm16HaccMask() & 2) != 0;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (LF_OUT_ONE_WAVE && alpha == 1.f && (M + 63) / 64 * 8 <= sms) { launchF16ZeroY192Out(x, wKMajor, out, M, 768, 768, 1.f, h); return; }
   if ((M > 2736 && dgemmLongOn(M)) || (M > 1536 && M <= 2160 && out1w400On())) {
     launchF16ZeroY192Out(x, wKMajor, out, M, 768, 768, alpha, h);
     return;

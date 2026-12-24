@@ -3961,6 +3961,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const bool dh = (dgemm90::dgemm16HaccMask() & 4) != 0;
           dgemm90::launchF16SpDown(hComp, hMeta, ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, dh);
           upSwF16Done = sp24Done = true;
+        } else if (!up8 && !tok && C == 768 && I == 1536 && down8Off && !up && hopperKernels() && upsw90::oneWaveF16((int)grows, C, I) &&
+                   (((uintptr_t)at(gated, I) & 15) == 0)) {
+          upsw90::runCtF16(at(tn, C), upsw90::packUpW16Ct(Wh(w1), C, I), at(gated, I), (int)grows, C, I, !bfork);
+          upSwF16Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    down8Off &&
                    !up && upsw90::useExactCtF16((int)grows, C, I)) {
