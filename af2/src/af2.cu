@@ -585,7 +585,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       }
     }
     for (int b = 0; b < mainBlocks; ++b) {
-      evoformerBlock(t, false, b, main.block(b));
+      evoformerBlock(t, false, b, main.block(b), b + 1 == mainBlocks && !check);
       if (check && b == 0) {
         checkOracle("evoformer block 0 msa", t.msa, (size_t)t.N * L * 256, "o/evo1/msa");
         checkOracle("evoformer block 0 pair", t.pair, pairs * 128, "o/evo1/pair");

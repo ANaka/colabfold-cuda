@@ -24,6 +24,7 @@ struct Trunk {
   // all ones (no padding, no absent row): the flash kernel then skips the mask altogether
   bool msaOnes = false, extraOnes = false, extraZeros = false, pairOnes = false;
   float* msa16 = nullptr;       // the main stack's MSA in bf16 while its blocks run (MSA16), else null
+  size_t msaLive = 0;           // the last main block's: how many of the MSA's leading [N, L] rows anything reads after it (0: all)
 };
 // MSA16: the main stack's MSA held in bf16 through its blocks (AlphaFold 2's own precision, global_config.bfloat16):
 // its LayerNorms read half the bytes and its three residual adds - the row and column attention's output projections
@@ -701,6 +702,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
 inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
                                const float* msaMask) {
   int L = t.L; size_t rows = (size_t)rowsN * L;
+  const size_t live = t.msaLive ? std::min(rows, t.msaLive) : rows;      // (the rows whose update is read: every row attends still)
   std::string A = S + "msa_column_attention";
   if (MSA16 && msa == t.msa16) {
     // (as attentionCoreAcross, its MSA, output and output projection bf16 - or f16)
@@ -723,8 +725,8 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/vg", attnVgWeight(w, C), C, 2 * Wp), vg, CUDA_R_16F, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f, 1.f / f8m::XN_SCALE);
         F8* xt = scratch<F8>(F8_TR_LN, rows * C);
         outLn256<B16, F8, B16, true>((const B16*)vg, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C),
-                                     P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
-        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+                                     P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
         return;
       }
       half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
@@ -738,8 +740,8 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
                          (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
         if (emit) {
           F8* xt = scratch<F8>(F8_TR_LN, rows * C);
-          outLn256<B16, F8, half>(oh, w.out, P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
-          EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+          outLn256<B16, F8, half>(oh, w.out, P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
+          EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
           return;
         }
         ltGemm(oh, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(A + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
@@ -751,8 +753,8 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       if (emit) {
         F8* xt = scratch<F8>(F8_TR_LN, rows * C);
         outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
-                          P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
-        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+                          P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
         return;
       }
       ltGemm(o, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(A + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
@@ -782,8 +784,8 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       ltGemm(xn, attnVgWeight(w, C), vg, true, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f);
       B16* xt = scratch<B16>(TR_LN, rows * C);
       outLn256<B16, B16, B16, true>((const B16*)vg, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C),
-                                    P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
-      EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+                                    P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
+      EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
       return;
     }
     half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
@@ -798,8 +800,8 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
         B16* xt = scratch<B16>(TR_LN, rows * C);
         outLn256<B16, B16, half>(oh, w.out, P(A + "/attention/output_b", blk), m16,
-                                 P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
-        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+                                 P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
         return;
       }
       ltGemm(oh, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(A + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
@@ -812,8 +814,8 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
       B16* xt = scratch<B16>(TR_LN, rows * C);
       outLn256<B16, B16>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
-                         P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
-      EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+                         P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
+      EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
       return;
     }
     ltGemm(o, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(A + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
@@ -874,6 +876,8 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   addBiasSwapInto(msa, out, P(A + "/attention/output_b", blk), rowsN, L, C, true);
 }
 
+// a transition's rows at a time where its widened rows are written: ~128 MB of them
+inline size_t transitionChunk(int I) { return std::max<size_t>(32768, ((size_t)128 << 20) / (2 * (size_t)(I + 8))); }
 inline void transition(float* x, size_t rows, int C, const std::string& T, int blk) {
   int I = (int)dimW(T + "/transition1/weights", blk < 0 ? 1 : 2);     // 4C in the stacks, 2C in the template's
   // at 128 channels (the pair stacks) af3's fused transition, its ReLU-with-bias form: the LayerNorm'd
@@ -904,7 +908,7 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
     // slower: af3's transitionUpK in a ReLU-with-bias form, writing these augmented rows, 182.8 ms
     // over 5CAJ's 576 calls against 117.8 for the LN plus this GEMM it replaced, and 181.6 at two tiles a
     // warp. At 256 channels its m16-a-warp MMAs read each weight fragment for one MMA; cuBLAS does better.)
-    size_t chunk = std::min(rows, std::max<size_t>(32768, ((size_t)128 << 20) / (2 * (size_t)(I + 8))));
+    size_t chunk = std::min(rows, transitionChunk(I));
     // (on sm_12x the MSA16 stack's MSA transition in one kernel, af3's fusedTransitionSplit256: 2.41 -> 2.00 ms a
     // call at 1,000 residues x 508 rows on an RTX PRO 6000; slower on an A100, which keeps the two GEMMs below)
     // (the FP8 tensor cores' one-kernel form first, fp8msa.cuh: the LN'd rows as the column attention emitted them)
@@ -2288,6 +2292,9 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
   // (multimer takes the outer product first, so nothing reads the extra rows after the last extra block's: the main stack has an MSA of
   // its own and the next pass embeds the extra rows afresh. Monomer's outer product comes last and reads them)
   const bool skipMsa = extraStack && (t.extraZeros || (last && t.opmFirst));
+  // (...and of the last main block's MSA only the first sequence is read, by the single representation and the next pass: its column
+  // attention's output and its transition write a transition's chunk of rows, every kernel's form as it is for them all)
+  t.msaLive = !extraStack && last && t.opmFirst ? std::max<size_t>(t.L, transitionChunk((int)dimW(S + "msa_transition/transition1/weights", 2))) : 0;
   if (t.opmFirst) { PAIR16 = AF2_P16; outerProductMean(t, S, blk, msa, rowsN, C, mask); PAIR16 = false; }
   if (!skipMsa) {
     PAIR16 = AF2_P16;
@@ -2295,8 +2302,9 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
     PAIR16 = false;
     if (extraStack) msaColumnGlobalAttention(t, S, blk, msa, rowsN, C, mask);
     else msaColumnAttention(t, S, blk, msa, rowsN, C, H, D, mask);
-    transition(msa, (size_t)rowsN * t.L, C, S + "msa_transition", blk);
+    transition(msa, t.msaLive ? std::min((size_t)rowsN * t.L, t.msaLive) : (size_t)rowsN * t.L, C, S + "msa_transition", blk);
   }
+  t.msaLive = 0;
   PAIR16 = AF2_P16;
   if (!t.opmFirst) outerProductMean(t, S, blk, msa, rowsN, C, mask);
   // (a Hopper card: the column attention's output kernel runs the pair transition too where the tile counts allow it, gout90.cuh's
