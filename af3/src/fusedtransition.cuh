@@ -854,6 +854,9 @@ void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const
     fusedTransitionK<C, WARPS, RELU, MT, NC, PT, NST><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       x, lnScale, lnOffset, w1t, W2, rows, I, b1, b2));
 }
+#ifndef LF_TRANS16_SM12
+#define LF_TRANS16_SM12 1
+#endif
 #ifndef FT_ONE_STAGE
 #define FT_ONE_STAGE 1
 #endif
@@ -879,9 +882,18 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
   // tokens (--bench-trans), bit-identical; where it does not fit (a T4) or the input is small, the one-tile forms
   // AF2's (ReLU) on sm_12x: one tile a warp on SIXTEEN warps, 256 rows a block (94 KB), each weight stage spread over
   // twice the rows - an RTX PRO 6000's 1,000-residue pair transition 1.20 -> 0.94 ms a call (--bench-pair: two tiles
-  // on 4 warps 1.19, one tile on 8 1.03), bit-identical. AF3's SwiGLU form there is unmeasured and keeps the rule below
+  // on 4 warps 1.19, one tile on 8 1.03), bit-identical
   if constexpr (RELU) {
     if (ccMajor() == 12 && (rows + 255) / 256 >= MIN_BLOCKS && fitsSmem((size_t)256 * (128 + 8) * 2 + 2 * ftStage<128, 16, RELU>())) {
+      fusedTransitionAt<16, RELU, 1, 16>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
+      return true;
+    }
+  } else if (LF_TRANS16_SM12 && ccOf() == 120) {
+    // AF3's (SwiGLU) on sm_120: the same form, 7.6-9.4% less than one tile on 4 warps at 292, 324, 372, 400, 1,000 and 1,400
+    // tokens on an RTX PRO 4000. Its blocks are four times fewer, so a part-filled last wave costs more: from four blocks an
+    // SM, where the worst length measured is level (268 tokens, +0.8%). Not sm_121: a GB10 is slower with it (below)
+    static const size_t sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return (size_t)v; }();
+    if ((rows + 255) / 256 >= 4 * sms && fitsSmem((size_t)256 * (128 + 8) * 2 + 2 * ftStage<128, 16, RELU>())) {
       fusedTransitionAt<16, RELU, 1, 16>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
       return true;
     }
