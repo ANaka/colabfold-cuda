@@ -559,7 +559,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("embed pair", t.pair, pairs * 128, "o/embed/pair");
     }
     for (int b = 0; b < extraBlocks; ++b) {
-      evoformerBlock(t, true, b, extra.block(b));
+      evoformerBlock(t, true, b, extra.block(b), b + 1 == extraBlocks);
       if (check && b == 0) checkOracle("extra block 0 pair", t.pair, pairs * 128, "o/extra1/pair");
     }
     if (check) checkOracle("extra stack pair", t.pair, pairs * 128, "o/extra/pair");

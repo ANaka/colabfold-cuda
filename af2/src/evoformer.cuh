@@ -2278,14 +2278,16 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
 }
 
 // one Evoformer iteration of a stack: S is "evoformer/evoformer_iteration/" or ".../extra_msa_stack/"
-inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned char* keep) {
+inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned char* keep, bool last = false) {
   const std::string S = extraStack ? "evoformer/extra_msa_stack/" : "evoformer/evoformer_iteration/";
   float* msa = extraStack ? t.extra : MSA16 ? t.msa16 : t.msa;
   int rowsN = extraStack ? t.E : t.N + t.T, C = extraStack ? 64 : 256;
   const float* mask = extraStack ? t.extraMask : t.msaMask;
   std::string R = S + "msa_row_attention_with_pair_bias/attention/query_w";
   int H = (int)dimW(R, 2), D = (int)dimW(R, 3);
-  const bool skipMsa = extraStack && t.extraZeros;
+  // (multimer takes the outer product first, so nothing reads the extra rows after the last extra block's: the main stack has an MSA of
+  // its own and the next pass embeds the extra rows afresh. Monomer's outer product comes last and reads them)
+  const bool skipMsa = extraStack && (t.extraZeros || (last && t.opmFirst));
   if (t.opmFirst) { PAIR16 = AF2_P16; outerProductMean(t, S, blk, msa, rowsN, C, mask); PAIR16 = false; }
   if (!skipMsa) {
     PAIR16 = AF2_P16;
