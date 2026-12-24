@@ -2244,7 +2244,7 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
             bf16Of(PH(S + "msa_transition/transition1/weights", b), (size_t)C * I);
             bf16Of(w2, (size_t)(I + 8) * C);
             biasForBf16(P(S + "msa_transition/transition1/bias", b), I);
-            msatr90::warm(PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b), C, I);
+            if (!f8m::on()) msatr90::warm(PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b), C, I);
           }
         }
       }
