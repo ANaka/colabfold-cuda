@@ -2627,8 +2627,8 @@ inline bool aggLnLaunch(dim3 grid, dim3 block, const half* projected, const int*
 // SH_COND=true stages sigmoid(scale) and shift once across 2 warps into 3 KiB SMEM, cutting register
 // footprint 54 -> 44/46 regs (48 regs/thr after 256-reg warp rounding = 8 CTAs/SM = 1,056 CTAs/wave
 // on 132 SM, 912 on 114 SM, vs 7 CTAs/SM = 924 / 798 without SH_COND; verified via cuda_occupancy.h).
-template <bool E8, bool SH_COND = false>
-__global__ void __launch_bounds__(160, SH_COND ? 8 : 7)
+template <bool E8, bool SH_COND = false, int LB_SH = 8>
+__global__ void __launch_bounds__(160, SH_COND ? LB_SH : 7)
 adaLnNoResW32K(const half* __restrict__ act, const half* __restrict__ scale, const half* __restrict__ shift,
                int lds, half* __restrict__ out, int period, float e8, uint64_t aProp) {
   bool x8mix = false;                           // (#867)
@@ -2763,12 +2763,29 @@ template <bool E8>
 inline void launchAdaLnNoRes(bool usePdl, const half* act, const half* scale, const half* shift,
                              int lds, half* out, int period, float e8, uint64_t aProp) {
   static const int shEnv = getenv("AF3_FUSE_SHCOND") ? atoi(getenv("AF3_FUSE_SHCOND")) : 1;
+  static const int lb11Env = getenv("AF3_FUSE_LB11") ? atoi(getenv("AF3_FUSE_LB11")) : 1;
   const int sm = tri90::smCount();
   const int w7 = (period + 7 * sm - 1) / (7 * sm);
   const int w8 = (period + 8 * sm - 1) / (8 * sm);
+  if constexpr (!E8) {
+    // (Danial Gharaie #8032732636: LB=11 compiles 16-bit SH_COND into 32 regs / 0 spill = 12 CTAs/SM -> 1 wave up to 12*SM;
+    //  require w12 < w8 so (7*SM, 8*SM] keeps 46-reg LB=8 when both fit in one wave)
+    if (lb11Env > 0) {
+      const int w12 = (period + 12 * sm - 1) / (12 * sm);
+      const bool useSh11 = (shEnv >= 2) || (shEnv == 1 && w12 < w8);
+      if (useSh11) {
+        auto ks = adaLnNoResW32K<false, true, 11>;
+        static LF_TLS bool cSet11 = false;
+        if (!cSet11) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); cSet11 = true; }
+        if (usePdl) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, act, scale, shift, lds, out, period, e8, aProp);
+        else        ks<<<(unsigned)period, 160, 0, STREAM>>>(act, scale, shift, lds, out, period, e8, aProp);
+        return;
+      }
+    }
+  }
   const bool useSh = (shEnv >= 2) || (shEnv == 1 && w8 < w7);
   if (useSh) {
-    auto ks = adaLnNoResW32K<E8, true>;
+    auto ks = adaLnNoResW32K<E8, true, 8>;
     static LF_TLS bool cSet = false;
     if (!cSet) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); cSet = true; }
     // (#867: the handshake sits AT the launch of a kernel that honours a negative e8 - adaLnNoResW32K<true, *> - and nowhere
@@ -2779,9 +2796,9 @@ inline void launchAdaLnNoRes(bool usePdl, const half* act, const half* scale, co
     return;
   }
   const float e8w = E8 ? adalnE8Mix(e8) : e8;       // (#867, as above)
-  if (usePdl) pdlLaunch(adaLnNoResW32K<E8, false>, dim3((unsigned)period), dim3(160), 0,
+  if (usePdl) pdlLaunch(adaLnNoResW32K<E8, false, 8>, dim3((unsigned)period), dim3(160), 0,
                         act, scale, shift, lds, out, period, e8w, aProp);
-  else        adaLnNoResW32K<E8, false><<<(unsigned)period, 160, 0, STREAM>>>(
+  else        adaLnNoResW32K<E8, false, 8><<<(unsigned)period, 160, 0, STREAM>>>(
                         act, scale, shift, lds, out, period, e8w, aProp);
 }
 

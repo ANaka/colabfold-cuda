@@ -39,6 +39,7 @@ struct F16N256P {
   int ldg;               // (FUSE_RES: gate row stride in halfs)
   int period;            // (FUSE_RES: tokens per sample, row % period -> token)
   uint64_t aProp;        // (FUSE_RES: L2::cache_hint persisting property for act)
+  int nFast;             // (#885: 1 = N-fastest dim3(nTiles, mTiles) when M > N and nTiles is odd so CL12 cannot run)
 };
 
 struct ZeroYP {
@@ -60,7 +61,18 @@ struct ZeroYP {
   int ldg;               // (FUSE_RES: gate row stride in halfs)
   int period;            // (FUSE_RES: tokens per sample, row % period -> token)
   uint64_t aProp;        // (FUSE_RES: L2::cache_hint persisting property for act)
+  int nFast;             // (#885: 1 = N-fastest dim3(nTiles, mTiles) when M > N and nTiles is odd so CL12 cannot run)
 };
+
+inline bool zyCl12On() {
+  static const bool on = !(getenv("AF3_ZY_CL12") && !atoi(getenv("AF3_ZY_CL12")));
+  return on;
+}
+
+inline bool zyNFastOn() {
+  static const bool on = !(getenv("AF3_ZY_NFAST") && !atoi(getenv("AF3_ZY_NFAST")));
+  return on;
+}
 
 struct FuseResP {
   half* act;
@@ -1796,7 +1808,7 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
-  const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
+  const int mt = (int)(p.nFast ? blockIdx.y : blockIdx.x), nt = (int)(p.nFast ? blockIdx.x : blockIdx.y);
   const int m0 = mt * BM, n0 = nt * BN;
 
   if (tid == 0) {
@@ -2418,7 +2430,9 @@ inline void launchF16Tile256(const half* x, const half* wKMajor, half* out, int 
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BN);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
-  const dim3 grid((unsigned)p.mTiles, (unsigned)(N / BN));
+  const bool nf = zyNFastOn() && N == 768 && M > N && ((N / BN) & 1);
+  p.nFast = nf ? 1 : 0;
+  const dim3 grid = nf ? dim3((unsigned)(N / BN), (unsigned)p.mTiles) : dim3((unsigned)p.mTiles, (unsigned)(N / BN));
   if (perm32) {
     // (after Astra dfe95c76: preloading 1 W stage instead of all 4 before PDL_WAIT trims initial burst 16.5 -> 4.1 MiB -> -2.4 ms 16b / -1.85 ms 8b diff)
     static const int preW = getenv("AF3_PREW_N") ? atoi(getenv("AF3_PREW_N")) : 1;
@@ -2464,7 +2478,9 @@ inline void launchF16Tile256FuseRes(const half* x, const half* wKMajor, half* ou
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BN);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = fr.liveM;
   p.act = fr.act; p.gate = fr.gate; p.dtOff = fr.dtOff; p.ldg = fr.ldg; p.period = fr.period; p.aProp = fr.aProp;
-  pdlLaunch(fn, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(256), smem, p);
+  const bool nf = zyNFastOn() && N == 768 && M > N && ((N / BN) & 1);
+  p.nFast = nf ? 1 : 0;
+  pdlLaunch(fn, nf ? dim3((unsigned)(N / BN), (unsigned)p.mTiles) : dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(256), smem, p);
 }
 
 // #854: 4-round uniform-work strict Q-last persistent FP16 QKVG (132 SMs: M in 6721..7040 = L=1345..1408 at 5 samples,
@@ -3100,15 +3116,18 @@ inline void launchF16ZeroY192x96(const half* x, const half* wKMajorPerm32, half*
   p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
   dim3 gr((unsigned)(N / BN), (unsigned)((M + BM - 1) / BM));
   static const bool hacc192x96 = !(getenv("AF3_DG_HACC_192X96") && !atoi(getenv("AF3_DG_HACC_192X96")));
+  const bool useCl = zyCl12On() && (gr.x % 2) == 0;
   if (hacc192x96 && dgHaccOn(M, N)) {
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16ZeroY192x96K<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
-    pdlLaunch(f16ZeroY192x96K<ST, KFIX, true>, gr, dim3(384), smem, p);
+    if (useCl) pdlLaunchCl2D(f16ZeroY192x96K<ST, KFIX, true>, gr, dim3(2, 1, 1), dim3(384), smem, p);
+    else       pdlLaunch(f16ZeroY192x96K<ST, KFIX, true>, gr, dim3(384), smem, p);
     return;
   }
   static LF_TLS bool attrSet = false;
   if (!attrSet) { CK(cudaFuncSetAttribute(f16ZeroY192x96K<ST, KFIX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
-  pdlLaunch(f16ZeroY192x96K<ST, KFIX, false>, gr, dim3(384), smem, p);
+  if (useCl) pdlLaunchCl2D(f16ZeroY192x96K<ST, KFIX, false>, gr, dim3(2, 1, 1), dim3(384), smem, p);
+  else       pdlLaunch(f16ZeroY192x96K<ST, KFIX, false>, gr, dim3(384), smem, p);
 }
 
 // 1-WG FP16 X @ W^T (BM=64, BN=96, BK=64, ST=8, 128 thr, 164 KiB SMEM) with PERM32 weights + ZeroY direct STG.128 + PRE_W + PDL + HACC.
@@ -3629,10 +3648,6 @@ f16Tile192_3WgZeroYK(const __grid_constant__ F16N256P p) {
 #endif
 }
 
-inline bool zyCl12On() {
-  static const bool on = !(getenv("AF3_ZY_CL12") && !atoi(getenv("AF3_ZY_CL12")));
-  return on;
-}
 
 template <int ST, int KFIX = 0>
 inline void launchF16Tile192_3Wg(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM = -1) {
@@ -3692,7 +3707,7 @@ f16Tile192x256_3WgZeroYK(const __grid_constant__ F16N256P p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
-  const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
+  const int m0 = (int)(p.nFast ? blockIdx.y : blockIdx.x) * BM, n0 = (int)(p.nFast ? blockIdx.x : blockIdx.y) * BN;
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
 
   if (tid == 0) {
@@ -3815,7 +3830,8 @@ inline void launchF16Tile192x256_3Wg(const half* x, const half* wKMajorPerm32, h
     makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
     makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
     p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
-    pdlLaunch(f16Tile192x256_3WgZeroYK<ST, KFIX, true>, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(384), smem, p);
+    const bool nf = zyNFastOn() && N == 768 && M > N && ((N / BN) & 1); p.nFast = nf ? 1 : 0;
+    pdlLaunch(f16Tile192x256_3WgZeroYK<ST, KFIX, true>, nf ? dim3((unsigned)(N / BN), (unsigned)p.mTiles) : dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(384), smem, p);
     return;
   }
   static LF_TLS bool attr = false;
@@ -3824,7 +3840,8 @@ inline void launchF16Tile192x256_3Wg(const half* x, const half* wKMajorPerm32, h
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
-  pdlLaunch(f16Tile192x256_3WgZeroYK<ST, KFIX>, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(384), smem, p);
+  const bool nf = zyNFastOn() && N == 768 && M > N && ((N / BN) & 1); p.nFast = nf ? 1 : 0;
+  pdlLaunch(f16Tile192x256_3WgZeroYK<ST, KFIX>, nf ? dim3((unsigned)(N / BN), (unsigned)p.mTiles) : dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(384), smem, p);
 }
 
 template <int ST, int KFIX = 0>
@@ -3841,7 +3858,8 @@ inline void launchF16Tile192x256_3WgFuseRes(const half* x, const half* wKMajorPe
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = fr.liveM;
   p.act = fr.act; p.gate = fr.gate; p.dtOff = fr.dtOff; p.ldg = fr.ldg; p.period = fr.period; p.aProp = fr.aProp;
-  pdlLaunch(fn, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(384), smem, p);
+  const bool nf = zyNFastOn() && N == 768 && M > N && ((N / BN) & 1); p.nFast = nf ? 1 : 0;
+  pdlLaunch(fn, nf ? dim3((unsigned)(N / BN), (unsigned)p.mTiles) : dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(384), smem, p);
 }
 
 // Persistent warp-specialized 3-math-WG + 1-TMA-WG FP16 192x256 ZeroY GEMM (512 thr, setmaxnreg 32/160, ST=4 = 224.125 KiB).
@@ -4772,7 +4790,7 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   uint8_t* sB = sm + ST * AB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
-  const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
+  const int m0 = (int)(p.nFast ? blockIdx.y : blockIdx.x) * BM, n0 = (int)(p.nFast ? blockIdx.x : blockIdx.y) * BN;
   const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
 
   auto loadB = [&](int s, int ch) {
@@ -5057,8 +5075,10 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8Perm32, half*
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
-  if (zyCl12On() && (gr.y % 2) == 0) pdlLaunchCl2D(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(1, 2, 1), dim3(128 * NW), smem, p);
-  else                               pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(128 * NW), smem, p);
+  const bool nf = zyNFastOn() && N == 768 && M > N && ((gr.y & 1u) != 0u); p.nFast = nf ? 1 : 0;
+  if (nf)                                 pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX>, dim3(gr.y, gr.x), dim3(128 * NW), smem, p);
+  else if (zyCl12On() && (gr.y % 2) == 0) pdlLaunchCl2D(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(1, 2, 1), dim3(128 * NW), smem, p);
+  else                                    pdlLaunch(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(128 * NW), smem, p);
 }
 
 template <int NW, int BN, int ST, int KFIX = 0>
@@ -5078,8 +5098,10 @@ inline void launchFp8ZeroYTileFuseRes(const uint8_t* x8, const uint8_t* w8Perm32
   p.liveM = fr.liveM; p.act = fr.act; p.gate = fr.gate; p.dtOff = fr.dtOff;
   p.ldg = fr.ldg; p.period = fr.period; p.aProp = fr.aProp;
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
-  if (zyCl12On() && (gr.y % 2) == 0) pdlLaunchCl2D(fn, gr, dim3(1, 2, 1), dim3(128 * NW), smem, p);
-  else                               pdlLaunch(fn, gr, dim3(128 * NW), smem, p);
+  const bool nf = zyNFastOn() && N == 768 && M > N && ((gr.y & 1u) != 0u); p.nFast = nf ? 1 : 0;
+  if (nf)                                 pdlLaunch(fn, dim3(gr.y, gr.x), dim3(128 * NW), smem, p);
+  else if (zyCl12On() && (gr.y % 2) == 0) pdlLaunchCl2D(fn, gr, dim3(1, 2, 1), dim3(128 * NW), smem, p);
+  else                                    pdlLaunch(fn, gr, dim3(128 * NW), smem, p);
 }
 
 // (fable, AF3_QKVG8) the same kernel with one output scale per `blkN` columns: the token attention's [q | k | v | gate] projection

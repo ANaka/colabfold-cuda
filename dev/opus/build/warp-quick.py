@@ -480,6 +480,22 @@ def flash_device_block(s):
     raise ValueError("Missing end of flash helper guard")
 
 
+def zstream_header(files):
+    key = "af3/src/zstream.cuh"
+    if key not in files:
+        return ""
+    pat = r"(?m)^[ \t]*#ifndef[ \t]+AF3_Z_F16[ \t]*\n[ \t]*#define[ \t]+AF3_Z_F16[ \t]+([01])[ \t]*(?://[^\n]*)?\n[ \t]*#endif[ \t]*$"
+    vals = {}
+    for unit in ("af3/src/af3.cu", "af3/src/fp8pair.cu"):
+        m = re.findall(pat, files[unit].decode())
+        require(len(m) == 1, f"Missing or ambiguous AF3_Z_F16 default in {unit}")
+        vals[unit] = m[0]
+    require(len(set(vals.values())) == 1, f"Mismatched AF3_Z_F16 defaults: {vals}")
+    val = next(iter(vals.values()))
+    z = re.sub(r"(?m)^[ \t]*#pragma[ \t]+once[ \t]*\n?", "", files[key].decode())
+    return f"#ifndef AF3_Z_F16\n#define AF3_Z_F16 {val}\n#endif\n" + z + "\n"
+
+
 def pre(files):
     f = get(files, "flash90")
     c = get(files, "common")
@@ -495,6 +511,8 @@ def pre(files):
 #include <array>
 #include <type_traits>
 """
+        + zstream_header(files)
+        + block(c, "#ifndef LF_TLS", "#endif")
         + block(
             c,
             c[c.rindex("#if ", 0, c.index("#define PDL_WAIT()")) : c.index("#define PDL_WAIT()")],
@@ -1873,14 +1891,17 @@ def shared_zy_floor(s):
 
 
 def shared_zy_config(s):
-    """Include the original cluster switch. Its users span dispatchers, so a change requires a fresh split."""
-    key = "inline bool zyCl12On("
-    if key not in s:
-        return ""
-    require(s.count(key) == 1, "Duplicate cluster switch")
-    code = block(s, key, "\n}")
-    require("inline " not in code[len(key):], "Unsupported cluster switch")
-    return code.replace("zyCl12On(", "warp_stage_zyCl12On(")
+    """Include the original cluster and N-fast switches. Their users span dispatchers, so a change requires a fresh split."""
+    out = []
+    for name in ("zyCl12On", "zyNFastOn"):
+        key = f"inline bool {name}("
+        if key not in s:
+            continue
+        require(s.count(key) == 1, f"Duplicate {name} switch")
+        code = block(s, key, "\n}")
+        require("inline " not in code[len(key):], f"Unsupported {name} switch")
+        out.append(code.replace(f"{name}(", f"warp_stage_{name}("))
+    return "\n".join(out)
 
 
 def zy16_expand(files, wide=False):
@@ -1991,6 +2012,7 @@ def zy16_expand(files, wide=False):
     src += "}\n"
     rename = launches + [
         "zyCl12On",
+        "zyNFastOn",
         "dgHaccEligible",
         "dgHaccOn",
         "dgHaccShortN96Eligible",
@@ -3951,7 +3973,7 @@ using half = __half;
         adjust(body, body.split("{", 1)[0].rstrip() + ";\n", key)
     src += "}\n"
     # Launch helpers must not coalesce with prior weak instantiations with different bodies or static guards.
-    src = re.sub(r"\b(launchFp8ZeroY(?:2WgN64|2Wg|1Wg|Tile)|zy8N96|zyCl12On)\b", r"warp_stage_\1", src)
+    src = re.sub(r"\b(launchFp8ZeroY(?:2WgN64|2Wg|1Wg|Tile)|zy8N96|zyCl12On|zyNFastOn)\b", r"warp_stage_\1", src)
     sanitized = files.copy()
     sanitized["af3/src/" + n + ".cuh"] = normalized.encode()
     return src, fp(sanitized)
