@@ -3108,11 +3108,13 @@ inline LF_TLS TransformerCache TCACHE;
 #ifndef LF_DIFF_BIAS_E8
 #define LF_DIFF_BIAS_E8 1
 #endif
+inline LF_TLS bool DIFF_BIAS_E8_ROWS5 = false;
 inline bool diffBiasE8On(int n, int heads, int perSuper, int nblocks, int Cz) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads; (void)perSuper; (void)nblocks; (void)Cz; return false;
 #else
   return LF_DIFF_BIAS_E8 && DIFF_HALF && hopperKernels() && fp8Denoiser() && lfmath::allowApprox() &&
+         DIFF_BIAS_E8_ROWS5 && !ADA_RAW && tri90::smCount() >= 114 &&
          !DIFF_EXTRA_BIAS && !M.flag("trunk.dialect.structuralTokens") &&
          mg::WORLD == 1 && sh::DLO < 0 && MASK_ALL_ONES &&
          n >= 577 && heads == 16 && perSuper == 4 && nblocks == 24 && Cz == 128 &&
@@ -3876,7 +3878,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     static const int vt8K = 2;
     static const int tokQk8Env = 1;
     const bool useTokPv8t = std::is_same_v<T, half> && tokPv8tEnv && (b > 0 || tokPv8tB0) && qkvHyb && useTokV512 &&
-                            !qkvOnly && (int)krows == n * NS && tk90::vt8Takes(n, NS, heads);
+                            !tc.biasIsE8 && !qkvOnly && (int)krows == n * NS && tk90::vt8Takes(n, NS, heads);
     const bool useTokQk8 = std::is_same_v<T, half> && tokQk8Env && useTokPv8t && qkvAllE8 && useO8 && !kqNorm;
     uint8_t* vtBlk = nullptr;
     uint8_t* qk8Buf = nullptr;

@@ -8860,7 +8860,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     }
   }
   static const int tok7wg600 = 1;
-  if ((tok7wg600 >= 2 || (tok7wg600 == 1 && sms >= 128)) && rows == 5 && heads == 16 && QT == 10) {
+  if (!(TOK90_BIAS_E8 && !usePvHacc) && (tok7wg600 >= 2 || (tok7wg600 == 1 && sms >= 128)) && rows == 5 && heads == 16 && QT == 10) {
     SixWgParams p7{};
     static_cast<Params&>(p7) = p;
     p7.items = 128; p7.qkvg = qkvg;
@@ -9070,6 +9070,10 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
     static const int tok6wg = (sms >= 132 ? 2 : (sms >= 114 ? 3 : 0));
     if (tok2x2 && sms >= 114 && rows == 5 && heads == 16 && (n >= 577 || (n >= 385 && n <= 448 && tok6wg > 0 && tok6wg400)))
       return run2x2(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+  }
+  if (TOK90_BIAS_E8) {
+    fprintf(stderr, "tok90: E4M3 bias reached FP16-only fallback (rows=%zu n=%d heads=%d qkv=%d)\n", rows, n, heads, (int)QKV);
+    lfExit(1);
   }
   // Five samples at 16 heads give 80 items per query tile. With R=2, MB=2,
   // two query warpgroups share K+V TMA tiles (halving K/V L2 traffic), and
