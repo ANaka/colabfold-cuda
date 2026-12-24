@@ -795,7 +795,7 @@ static int foldMain(int argc, char** argv) {
     TRI_PROD8.end();
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     CK(cudaDeviceSynchronize());
-    if (t.opm0Have) { releaseScratch({ "keep894." }); opm0::reset(t); }
+    if (t.opm0Have || t.opm0U) { releaseScratch({ "keep894." }); SCRATCH_ASKED.erase("keep894.u"); SCRATCH_ASKED.erase("keep894.ln"); t.opm0U = nullptr; t.opm0Ln = nullptr; opm0::reset(t); }
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
     // rows), and on CASP17 12er (947 tokens, 10,000 rows) the trunk's 32.75 GB of MSA-sized scratch, taken while the
     // card had the room, left the distogram's contacts 0.27 GB short on a 40 GB A100 (pairToF32 releases it only for

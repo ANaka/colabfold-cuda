@@ -1967,11 +1967,21 @@ template <class T> inline Plan plan(const Trunk& t, int k, bool updateFirst) {
   return p;
 }
 inline void begin(Trunk& t) { t.opm0Have = false; t.opm0Mode = -1; }
+inline void drop(Trunk& t) {
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  if (capturing == cudaStreamCaptureStatusNone) {
+    releaseScratch({ "keep894." });
+    SCRATCH_ASKED.erase("keep894.u");
+    SCRATCH_ASKED.erase("keep894.ln");
+  }
+  t.opm0U = nullptr; t.opm0Ln = nullptr;
+  t.opm0Have = false; t.opm0LnHave = false; t.opm0NoRoom = true;
+}
 inline float* plane(Trunk& t) {
   const size_t bytes = (size_t)t.n * t.n * t.C * sizeof(float);
   if (roomFor(16 * bytes, {"keep894.u"})) t.opm0U = scratchNamed<float>("keep894.u", (size_t)t.n * t.n * t.C, false);
   else t.opm0U = nullptr;
-  if (!t.opm0U) t.opm0NoRoom = true;
+  if (!t.opm0U) drop(t);
   return t.opm0U;
 }
 inline void kept(Trunk& t, bool flag) {
@@ -1979,12 +1989,12 @@ inline void kept(Trunk& t, bool flag) {
   if (flag && !t.opm0Ovf) t.opm0Ovf = fl90::pvOvfDev();
 }
 template <class T> inline void done(Trunk& t, uint32_t sg, const T* lnAtt) {
-  if (t.opm0Mode < 0) return;
+  if (t.opm0Mode < 0) { if (t.opm0U) drop(t); return; }
   t.opm0LnHave = false;
   if (lnAtt) {
     const size_t count = (size_t)t.S * t.n * t.Cm;
     T* ln = scratchNamed<T>("keep894.ln", count, false);
-    if (!ln) { t.opm0NoRoom = true; return; }
+    if (!ln) { drop(t); return; }
     CK(cudaMemcpyAsync(ln, lnAtt, count * sizeof(T), cudaMemcpyDeviceToDevice, STREAM));
     t.opm0Ln = ln; t.opm0LnHave = true;
   }
