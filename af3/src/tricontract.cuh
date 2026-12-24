@@ -137,6 +137,12 @@ inline int lt8Tile(int m, int n, int k, int lda, bool e8) {
   const auto find = [&](const auto& t) { for (const auto& e : t) if (e[0] == m) return (int)e[1]; return 0; };
   return cc == 90 ? (e8 ? find(H8) : find(H16)) : (e8 ? find(B8) : find(B16));
 }
+// The workspace of cuBLASLt's FP8 plans, held from the first eager product on whether that one wants it or not: a captured pass can
+// take a plan its eager pass did not - the triangle's e4m3 product, whose scales the first pass finds - and cannot allocate. At 529
+// to 544 tokens that plan alone wants one, while the eager product there is tc8's own kernel: every --fp8 --approx fold of a
+// 128-channel model on Hopper stopped. So triContractTN asks for it too, before its kernels
+constexpr size_t FP8LT_WS = 1 << 20;
+inline void fp8LtHold() { (void)scratch<unsigned char>("tri.fp8ws", FP8LT_WS); }
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f,
                       bool fastAccum = true, float* amaxD = nullptr, const float* dScalePtr = nullptr) {
@@ -192,11 +198,12 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     int pick = -1;
     for (int i = 0; i < got && pick < 0; ++i) {
       uint32_t tile = 0, splitk = 1; size_t sz = 0;
-      if (want && res[i].state == CUBLAS_STATUS_SUCCESS &&
+      if (want && res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= FP8LT_WS &&
           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
           tile == (uint32_t)want && splitk <= 1) pick = i;
     }
+    for (int i = 0; i < got && pick < 0; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= FP8LT_WS) pick = i;
     for (int i = 0; i < got && pick < 0; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS) pick = i;
     if (pick < 0) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
     pl.algo = res[pick].algo; pl.ws = res[pick].workspaceSize;
@@ -214,7 +221,8 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &sPtr, sizeof(sPtr)));
   }
   if (useAmax) CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, &amaxD, sizeof(amaxD)));
-  void* ws = pl.ws ? scratch<unsigned char>("tri.fp8ws", pl.ws) : nullptr;
+  if (!capturingNow()) fp8LtHold();
+  void* ws = pl.ws ? scratch<unsigned char>("tri.fp8ws", std::max(pl.ws, FP8LT_WS)) : nullptr;
   const void* cPtr = (beta == 0.f) ? nullptr : Cm;
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
@@ -281,6 +289,7 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, y, ldA, csA, x, ldA, csA, p, ldC, csC, C);
     return;
   }
+  if (!capturingNow()) fp8LtHold();
   if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p, L)) return;
   fp8GemmTN(np, np, np, alpha, b, ldA, (long long)csA, a, ldA, (long long)csA, p, ldC, (long long)csC, C);
 }
