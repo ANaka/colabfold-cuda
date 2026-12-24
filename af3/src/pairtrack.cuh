@@ -2683,8 +2683,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // GEMM the short-of-room path ran instead - and the f16 keys and queries flash90 then had to take - were the whole of
   // Protenix-2's fall from 1.52x of main at 2,048 tokens to 1.31x at 3,072 on a GH200. AF3_G256_STREAM=0 for that path)
   static const bool g256Stream = true;
+// (--fp8 --approx, Protenix-2's eight 32-wide heads where the 4 x 4 kernel runs: ginw90 instead of gin256, for its packed keys
+// and values. Every other mode, length and card keeps gin256: ginw90 has no 16-bit form at 256 channels)
+#ifndef LF_G256_W90
+#define LF_G256_W90 1
+#endif
   if constexpr (std::is_same_v<T, half>) {
-    g256 = C == tri90::CZ && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
+    const bool packs256 = LF_G256_W90 && C == tri90::CZ && heads * 32 == C && D == 32 && fp8TriHopper() && lfmath::allowApprox() && MASK_ALL_ONES &&
+                          fl90::gated4x4VScale(n, heads, D) != 1.f && ginw90::use(C, 4 * Wd, pairs, heads);
+    g256 = C == tri90::CZ && !packs256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
     gw90 = !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
   }
   const bool gFused = g256 || gw90;
