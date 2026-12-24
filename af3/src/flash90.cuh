@@ -1331,7 +1331,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   // Precompute per-CTA SPLIT_TAIL bounds once with unsigned arithmetic (eliminates 23 signed in-loop divisions, -14 regs)
   int qtFix = 0, stH0 = 0, stRg0 = 0, stNIter = 0, stTailPerH = 0;
   bool stIsTail = false;
-  if constexpr (RB && SPLIT_TAIL) {
+  constexpr bool ST_DEAL = RB && SPLIT_TAIL && !MIXED && !LONG_BIAS && !KEEP_KV;     // (itemAt's own order: LONG_BIAS deals first)
+  if constexpr (ST_DEAL) {
     const unsigned uG = (unsigned)gridDim.x / (unsigned)QT;
     const unsigned uB = (unsigned)blockIdx.x;
     qtFix = (int)(uB % (unsigned)QT);
@@ -2531,7 +2532,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
       for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{}, F_RT, L_RT);
     }
     if constexpr (RB && SPLIT_TAIL) {
-      if (stIsTail && ((int)k + 1 >= stNIter || row0 + RR >= p.rows)) {
+      bool last;                         // (the head ends with this item: the producer waits for bEmpty before the next head's bias)
+      if constexpr (ST_DEAL) { last = stIsTail && ((int)k + 1 >= stNIter || row0 + RR >= p.rows); }
+      else { int nqt, nrow0, nh, ncmb; last = !itemAt(k + 1, nqt, nrow0, nh, ncmb) || ncmb != curCmb; }
+      if (last) {
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncwarp();
         if (lane == 0) barArrive(bEmpty);
