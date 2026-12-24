@@ -20,6 +20,7 @@ record is copied byte for byte. The records go through af3-any-model's own encod
 import argparse
 import io
 import json
+import os
 import pathlib
 import sys
 
@@ -68,9 +69,18 @@ def main():
         for (s, n), v in values.items():
             out.write(params.encode_record(s, n, v.astype(dtype)))
         data = zstandard.ZstdCompressor(level=19, threads=-1).compress(out.getvalue())
-        path.write_bytes(data)
         check = list(params.read_records(io.BytesIO(zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)).read())))
-        assert len(check) == len(kept) + len(values)
+        if len(check) != len(kept) + len(values):
+            raise RuntimeError('%s: round-trip record count mismatch (%d != %d)'
+                               % (path, len(check), len(kept) + len(values)))
+        tmp = path.with_name(path.name + '.part')
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+        except BaseException:
+            if tmp.exists():
+                tmp.unlink()
+            raise
         print('%s: %d records kept, %d added as %s, %.1f MB' % (path, len(kept), len(values), np.dtype(dtype).name,
                                                                len(data) / 1e6))
 
