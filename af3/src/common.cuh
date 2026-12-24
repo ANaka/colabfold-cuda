@@ -197,6 +197,9 @@ inline LF_TLS bool PV_HACC_HOLD = false;   // ...and for the fold being run only
 // (claude) this seed's trunk overflowed and was run again alone: its diffusion takes AF3_QKVG8 3 (f16 [q | k], e4m3 V + gate)
 // for 6; the whole-seed second run had all of it f16 - ligand-CA lDDT of 7 NAD / FAD / NAP / heme jobs -.026 +- .006 with 6, +.007 +- .010 with 3 (q680)
 inline LF_TLS bool PV_TRUNK_REDONE = false;
+// (claude #836) this fold's 16-bit K shift stays at 4 (gout90::qkvKShift): set by the driver for every fold, true where the job holds
+// tokens that are not standard protein, and from a trunk's first overflow on whatever the job is (Fable's rule: by the measured overflow)
+inline LF_TLS bool KSHIFT_SMALL = false;
 // (claude, PV8T / ChatGPT #323) toutGin90K's e4m3 V^T tiles of the attention it just projected (V/16, keys permuted in 16s, 64B
 // swizzle, [L rows][T tiles][128 channels][64 B]): set by tout90::runGatedGin, taken (and cleared) by the next fl90::runR call
 inline LF_TLS const uint8_t* V8T_BUF = nullptr;

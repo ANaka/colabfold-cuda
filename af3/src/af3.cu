@@ -725,10 +725,22 @@ static int foldMain(int argc, char** argv) {
   bool pvRedo = false;                 // this pass of the loop is a group's second run
   int pvRedone = 0;                    // ...and how many groups of this fold had one (the fold's line says so)
   int trunkLatch = 0;                  // (claude, AF3_PV_TRUNK_REDO: a trunk of this fold overflowed)
+  int trunkFull = 0;                   // (#836: seeds of this fold that needed the whole FP32 trunk)
   // (a ligand's rows are what overflows a trunk: 6 of 6 NAD / FAD / NAP jobs from the first pass on, 0 of 60 protein chains, q674..q676)
   static const bool pass0Check = !(getenv("AF3_PV_PASS0") && !atoi(getenv("AF3_PV_PASS0")));
   bool hasLigand = false;
   if (pass0Check && M.has("batch.isLigand")) { const int* lg = M.i("batch.isLigand"); for (int i = 0; i < t.n && !hasLigand; ++i) hasLigand = lg[i] != 0; }
+  // (claude #836: the 16-bit K shift's small value for this fold. AF3_KSHIFT16_LIG=1: the token classes are not looked at)
+  static const bool kshiftByToken = !(getenv("AF3_KSHIFT16_LIG") && atoi(getenv("AF3_KSHIFT16_LIG")));
+  fl90::KSHIFT_SMALL = false;
+  static const bool kshiftDrop = !(getenv("AF3_KSHIFT16_DROP") && !atoi(getenv("AF3_KSHIFT16_DROP")));
+  if (kshiftByToken) for (const char* k : { "batch.isLigand", "batch.isDna", "batch.isRna", "batch.isModified" })
+    if (M.has(k)) { const int* v = M.i(k); for (int i = 0; i < t.n && !fl90::KSHIFT_SMALL; ++i) fl90::KSHIFT_SMALL = v[i] != 0; }
+  // (a protein job under the large shift is looked at after pass 0 too: its overflow is then one pass thrown away, not the trunk)
+  const bool earlyLook = hasLigand || (pass0Check && kshiftDrop && gout90::kShiftBigWindow(t.n));
+  // (...and after every replayed pass. AF3_PV_ROLL=0: only pass 0 and the end of the trunk)
+  static const bool rollOn = !(getenv("AF3_PV_ROLL") && !atoi(getenv("AF3_PV_ROLL")));
+  const bool rollLook = rollOn && earlyLook;
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
     bool pvOverflow = false;           // this run of the group overflowed: nothing of it is kept
@@ -740,12 +752,13 @@ static int foldMain(int argc, char** argv) {
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
     }
-    if (gi == 0 && !pvRedo) trunkLatch = 0;
+    if (gi == 0 && !pvRedo) trunkLatch = trunkFull = 0;
     int trunkRedo = fl90::PV_HACC_OFF ? 0 : trunkLatch;   // (a group-level hit's hold, kept for the fold's later seeds, dominates: ChatGPT)
                                        // (claude, AF3_PV_TRUNK_REDO: this group's trunk overflowed and is being run again, alone. 1: only pass 0 in the safe forms, 2: all of it)
     double trunkThrownMs = 0;          // ...and the time of the run thrown away (the fold's trunk time includes it)
     if (trunkRedo && !pvRedo) fl90::PV_HACC_OFF = true;   // (an earlier seed's trunk of this fold overflowed: this one starts in the safe forms)
   trunkAgain:
+    fl90::pvRollReset();
     if (gi > 0 || t.p16 != want16 || pvRedo || trunkRedo) {   // a fresh fold (or seed, or a second run): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
       if (!t.pair && !want16) t.pair = dalloc(pp);     // (left parked by the last fold)
@@ -838,7 +851,14 @@ static int foldMain(int argc, char** argv) {
       fprintf(stderr, "warning: seed %llu: half-precision accumulators overflowed in %s; running the trunk again with FP32 accumulators and "
               "native math%s\n", (unsigned long long)seedGroups[gi][0], where, level == 1 ? " in its first pass" : "");
       trunkThrownMs += ms(f0, clock());
-      trunkRedo = trunkLatch = level; fl90::PV_HACC_OFF = true; ++pvRedone;
+      // (#836: ONE seed's late overflow does not send every later seed to the FP32 trunk, ~1.7x a half-accumulator one: they start as this
+      // one did, and the second such seed latches it. A first-pass hit latches at once, it is the job's. 8-bit keeps the latch at the first:
+      // a latched seed's diffusion takes AF3_QKVG8 3, which ligands need after a hit, PV_TRUNK_REDONE. AF3_PV_LATCH2=n: at the n-th, both)
+      static const int latchEnv = getenv("AF3_PV_LATCH2") ? std::max(1, atoi(getenv("AF3_PV_LATCH2"))) : 0;
+      const int latchAt = latchEnv ? latchEnv : fp8TriHopper() ? 1 : 2;
+      if (level < 2 || ++trunkFull >= latchAt) trunkLatch = level;
+      trunkRedo = level; fl90::PV_HACC_OFF = true; ++pvRedone;
+      if (kshiftDrop) fl90::KSHIFT_SMALL = true;      // (#836: the passes after a repeated first pass take the small shift)
     };
     LEVERS.clear(); MEM_PHASE = "trunk";
     SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
@@ -870,7 +890,7 @@ static int foldMain(int argc, char** argv) {
         // (Fable: the cell that trips it, a dinucleotide's ligand atom pair, is out of range in pass 0 only: the later passes go back to the
         // fast forms, and pass 1 runs eagerly, since pass 0 sized the safe forms' scratch and not theirs. A later hit: level 2, below)
         if (trunkRedo == 1 && !pvRedo) { fl90::PV_HACC_OFF = false; recycledEagerly = false; }
-        if (hasLigand && !trunkRedo) fl90::pvPeekAsync();   // (the flag's copy, read before the first replay below: the capture hides the wait)
+        if (earlyLook && !trunkRedo) fl90::pvPeekAsync();   // (the flag's copy, read before the first replay below: the capture hides the wait)
         afterPass(pass); if (converged(pass)) break; continue;
       }
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
@@ -890,7 +910,7 @@ static int foldMain(int argc, char** argv) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true;
         // (Fable, y663 kras5 16a2: a job can hit in pass 1 too, after the safe pass 0; found here, not after the last pass)
-        if (pass == 1 && pass < lastPass && hasLigand && trunkRedo == 1 && !pvRedo) fl90::pvPeekAsync();
+        if (pass == 1 && pass < lastPass && earlyLook && trunkRedo == 1 && !pvRedo) fl90::pvPeekAsync();
         afterPass(pass); if (converged(pass)) break; continue;
       }
       bool justCaptured = false;
@@ -927,15 +947,24 @@ static int foldMain(int argc, char** argv) {
         justCaptured = true;
         if (capSplitEnv > 0) fprintf(stderr, "AF3_CAPSPLIT %d: trunk graph in %d part(s)\n", capSplit, trunkGraphA ? 2 : 1);
       }
-      if (justCaptured && hasLigand && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvPeekHit()) {   // (pass 0 overflowed: only it is thrown away)
+      if (justCaptured && earlyLook && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvPeekHit()) {   // (pass 0 overflowed: only it is thrown away)
         CK(cudaDeviceSynchronize());
         CK(cudaGraphExecDestroy(trunkGraph)); if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
         triP8EndFold(); (void)fl90::pvTrunkOverflowed();
         if (trunkRedo) startTrunkRedo("the trunk's second pass", 2); else startTrunkRedo("the trunk's first pass", 1);
         goto trunkAgain;
       }
+      if (rollLook && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {   // (#836: a later pass overflowed)
+        CK(cudaDeviceSynchronize());
+        CK(cudaGraphExecDestroy(trunkGraph)); if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
+        triP8EndFold(); (void)fl90::pvTrunkOverflowed();
+        const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
+        startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
+        goto trunkAgain;
+      }
       if (trunkGraphA && !justCaptured) CK(cudaGraphLaunch(trunkGraphA, STREAM));
       CK(cudaGraphLaunch(trunkGraph, STREAM));
+      if (rollLook) fl90::pvRollArm(pass);
       afterPass(pass); if (converged(pass)) break;
     }
     triP8EndFold();
@@ -949,7 +978,11 @@ static int foldMain(int argc, char** argv) {
     // the diffusion and the head had run on the thrown-away trunk, and the second run's diffusion took the FP32 forms
     // too: Fable's two-chain 1,400 input, 12 samples, 33 s fold -> 58 s. AF3_PV_TRUNK_REDO=0: the group check only
     {
-      if (trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvTrunkOverflowed()) { startTrunkRedo("the trunk", 2); goto trunkAgain; }
+      if (trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvTrunkOverflowed()) {
+        // (#836: a later pass overflowed under the large K shift: once more with the small one in the half forms, then the FP32 trunk)
+        const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
+        startTrunkRedo("the trunk", smaller ? 1 : 2); goto trunkAgain;
+      }
       if (trunkRedo && !pvRedo) fl90::PV_HACC_OFF = false;
       fl90::PV_TRUNK_REDONE = trunkRedo && !pvRedo;
     }

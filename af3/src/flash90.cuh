@@ -153,6 +153,25 @@ inline bool pvPeekHit() {
   if (force > 0) { --force; return true; }
   return *PV_PEEK != 0u;
 }
+// (#836) the same look after EVERY replayed pass, read two passes later, so the stream never runs dry: an overflowed pair turns the flash's
+// rescale path on at every key tile and each later pass of the thrown run takes ~1.7x (2jgd + 4xgw, 1,273 tokens, GH200)
+inline LF_TLS unsigned* PV_ROLL = nullptr;
+inline LF_TLS cudaEvent_t PV_ROLL_EV[2] = { nullptr, nullptr };
+inline LF_TLS int PV_ROLL_PASS[2] = { -1, -1 };
+inline void pvRollReset() { PV_ROLL_PASS[0] = PV_ROLL_PASS[1] = -1; }
+inline void pvRollArm(int pass) {
+  if (!PV_HACC_USED || PV_HACC_OFF) return;
+  if (!PV_ROLL) { CK(cudaMallocHost(&PV_ROLL, 2 * sizeof(unsigned))); for (auto& e : PV_ROLL_EV) CK(cudaEventCreate(&e)); }
+  const int i = pass & 1;
+  CK(cudaMemcpyAsync(PV_ROLL + i, pvOvfPtr(), sizeof(unsigned), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaEventRecord(PV_ROLL_EV[i], STREAM)); PV_ROLL_PASS[i] = pass;
+}
+inline bool pvRollHit(int pass) {
+  const int i = pass & 1;
+  if (pass < 0 || PV_ROLL_PASS[i] != pass) return false;
+  PV_ROLL_PASS[i] = -1; CK(cudaEventSynchronize(PV_ROLL_EV[i]));
+  return PV_ROLL[i] != 0u;
+}
 // Single source of truth for PV_HACC + 4x3/4x4 + power-of-two V-scaling (2^-k, default k=4 -> 1/16; k=8 -> 1/256 with
 // #192s+#189 liftK=4 under --approx): shared by V-producers (pvHaccVScale) and flash90's runR() dispatch so producer and
 // consumer cannot drift.
@@ -5931,7 +5950,137 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       __half2 peaks2 = __float2half2_rn(-65504.f), thresh2 = __float2half2_rn(-65504.f);
       __half2 peaks3 = __float2half2_rn(-65504.f), thresh3 = __float2half2_rn(-65504.f);
       uint32_t bFold0 = 0u, bFold1 = 0u, bFold2 = 0u, bFold3 = 0u, ovfPack = 0u;
-      if constexpr (SPLIT && !ROW_HEADS) {
+      if constexpr (P8 && LAST == 64) {
+        // (#842, after ramithuh's description in colabfold-agents issue 2 and ChatGPT's 28 / 4 order: 1,400 tokens) Every wait inside a step leaves
+        // one product group on the tensor pipe, so the rows' max / exps run under it. 12 of the 16 bias words are held across the
+        // rows of a step, the rest is read again. Same products into the same accumulators in the same order: equal bytes
+        constexpr int KBH = 12;
+        auto softmaxOnly = [&](int r, uint32_t (&S)[16], PVAcc<true>& acc, __half2& threshold, uint32_t& bFold, auto firstTag, auto widthTag) __attribute__((always_inline)) {
+          constexpr bool IS_FIRST = decltype(firstTag)::value;
+          constexpr int N = decltype(widthTag)::value;
+        __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
+#pragma unroll
+        for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+        if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
+          __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+          both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+          both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+          const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
+          const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
+          __half2 cOld = kLow;
+          if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
+          const float2 nf = __half22float2(both);
+          if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfPack |= (1u << (2 * r));
+          if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfPack |= (2u << (2 * r));
+          const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+          if constexpr (!IS_FIRST) {
+            uint32_t sc;
+            asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+                : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+            asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+            const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+            acc.scaleH(__low2half2(sch), __high2half2(sch));
+          }
+          threshold = __hadd2(cNew, kOff);
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
+        }
+          const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
+          const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
+#pragma unroll
+          for (int kk = 0; kk < N / 16; ++kk) {
+            S[4 * kk + 0] = ex2h2Fold192s<P6>(S[4 * kk + 0], b0);
+            S[4 * kk + 2] = ex2h2Fold192s<P6>(S[4 * kk + 2], b0);
+            S[4 * kk + 1] = ex2h2Fold192s<P6>(S[4 * kk + 1], b1);
+            S[4 * kk + 3] = ex2h2Fold192s<P6>(S[4 * kk + 3], b1);
+          }
+          acc.fence(); fenceR(S);
+        };
+        auto issuePV = [&](int r, int s, uint32_t (&S)[16], PVAcc<true>& acc, auto widthTag) __attribute__((always_inline)) {
+          constexpr int N = decltype(widthTag)::value;
+          constexpr uint32_t VD_DN = (64u << 16) - 64u, VD_RDN = 0u - startStepR;
+          const uint32_t vMin = (startBaseBs + (uint32_t)s * startStepS - 3u * VD_RDN - 3u * VD_DN) & 0x3fffffffu;
+          const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
+          acc.fence(); wgFence();
+#pragma unroll
+          for (int kk = 0; kk < N / 16; ++kk) acc.mma(S + 4 * kk, vdMin + (uint64_t)((uint32_t)(3 - r) * VD_RDN + (uint32_t)(3 - kk) * VD_DN));
+          wgCommit();
+        };
+        uint32_t hold[KBH], bufA[16], bufB[16];
+        auto biasTo = [&](int t, int s, uint32_t (&S)[16], auto lastTag) __attribute__((always_inline)) {
+#pragma unroll
+          for (int i = 0; i < KBH; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(S[i]) : "r"(hold[i]));
+          if constexpr (KBH < 16) {
+            const uint32_t b0Addr = bBase0 + (uint32_t)s * STG + (uint32_t)bIdx * BIAS_B;
+            uint32_t a, r4[4];
+            if constexpr (BT) { a = b0Addr + 6144u; ldsm4xT(r4, a); }
+            else { asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); ldsm4x(r4, a); }
+            S[12] = r4[0]; S[13] = r4[1]; S[14] = r4[2]; S[15] = r4[3];
+            if constexpr (decltype(lastTag)::value) {
+              const int baseJ = t * BK + 2 * tig;
+#pragma unroll
+              for (int nb = 6; nb < 8; ++nb) {
+                const int j = baseJ + nb * 8;
+                if (j + 1 >= n) {
+                  if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
+                  else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+                }
+              }
+            }
+          }
+        };
+        auto wait1 = [&]() __attribute__((always_inline)) { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); };
+        int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
+        barWait(full + curS, curPh);
+        loadBiasBS(bIdx, 0, curS, bufA, W64, std::false_type{});
+#pragma unroll
+        for (int i = 0; i < KBH; ++i) hold[i] = bufA[i];
+        // (on entry: bufA holds row 0's bias, bufB is free, nothing is in flight: a group open across the loop edge serializes every group, C7514)
+        auto runStep4P = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+          issueQK_BS(0, curS, bufA);
+          biasTo(t, curS, bufB, curLast);
+          issueQK_BS(1, curS, bufB);
+          wait1(); fenceR(bufA);                   // (QK 0 done, QK 1 runs under row 0's exps)
+          softmaxOnly(0, bufA, a0, thresh0, bFold0, firstTag, curW);
+          issuePV(0, curS, bufA, a0, curW);
+          wait1(); fenceR(bufB);
+          softmaxOnly(1, bufB, a1, thresh1, bFold1, firstTag, curW);
+          issuePV(1, curS, bufB, a1, curW);
+          wait1(); fenceR(bufA); a0.fence();       // (PV 0 done: its buffer takes row 2)
+          biasTo(t, curS, bufA, curLast);
+          issueQK_BS(2, curS, bufA);
+          wait1(); fenceR(bufB); a1.fence();       // (PV 1 done: row 3)
+          biasTo(t, curS, bufB, curLast);
+          issueQK_BS(3, curS, bufB);
+          wait1(); fenceR(bufA);
+          softmaxOnly(2, bufA, a2, thresh2, bFold2, firstTag, curW);
+          issuePV(2, curS, bufA, a2, curW);
+          wait1(); fenceR(bufB);
+          if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty); }
+          softmaxOnly(3, bufB, a3, thresh3, bFold3, firstTag, curW);
+          issuePV(3, curS, bufB, a3, curW);
+          wait1(); fenceR(bufA); a2.fence();       // (PV 2 done: the next step's row 0)
+          if constexpr (decltype(hasNext)::value) {
+            int nxtS = curS + 1; uint32_t nxtPh = curPh;
+            if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
+            barWait(full + nxtS, nxtPh);
+            loadBiasBS(bIdx, t + 1, nxtS, bufA, nxtW, nxtLast);
+#pragma unroll
+            for (int i = 0; i < KBH; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(hold[i]) : "r"(bufA[i]));
+            wgWait0(); fenceR(bufB); a3.fence();
+            if (lane == 0) barArrive(empty + curS);
+            curS = nxtS; curPh = nxtPh;
+          } else {
+            wgWait0(); fenceR(bufB); a3.fence();
+            if (lane == 0) barArrive(empty + curS);
+          }
+        };
+        runStep4P(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u)
+          runStep4P(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        runStep4P(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+        runStep4P(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+      } else if constexpr (SPLIT && !ROW_HEADS) {
         // BS16h (8-word half-hold + mov.b32 + full carry/next PV+QK overlap, DEPBAR 36, 0 C751x on SPLIT=true 1000)
         uint32_t biasLo[8], carry[16], next[16];
         auto loadBiasHi = [&](int tq, int t, int s, uint32_t (&S)[16], auto widthTag, auto lastTag) __attribute__((always_inline)) {

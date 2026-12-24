@@ -1916,6 +1916,11 @@ inline float kshiftEnv(const char* name, float unset = 4.f, float cmax = 16.f) {
   const float c = (float)atof(e);
   return std::isfinite(c) && c >= 0.f && c <= cmax ? c : 0.f;
 }
+inline bool kShiftBigWindow(int n) {     // (#836: the 16-bit K shift is above its small value for this fold's n)
+  static const bool set16 = getenv("AF3_KSHIFT16") != nullptr;
+  static const int bigN = getenv("AF3_KSHIFT16_BIGN") ? atoi(getenv("AF3_KSHIFT16_BIGN")) : 1000;
+  return !set16 && lfmath::allowApprox2() && !fp8TriHopper() && n >= bigN && n <= 1408 && !fl90::KSHIFT_SMALL;
+}
 inline float qkvKShift(int n, bool haccPlan) {
   static const bool set16 = getenv("AF3_KSHIFT16") != nullptr;
   static const float c16 = kshiftEnv("AF3_KSHIFT16", 4.f, 32.f), c8 = kshiftEnv("AF3_KSHIFT8");
@@ -1924,7 +1929,10 @@ inline float qkvKShift(int n, bool haccPlan) {
   if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return 0.f;
   if (fp8TriHopper()) return c8 * (1.f / 32.f);
   // (the automatic larger shift only inside the measured window: the half-accumulator plan active and n <= 1,408)
-  return (set16 ? c16 : (n >= bigN && n <= 1408 && haccPlan ? big : c16)) * (1.f / 32.f);
+  // (claude #836) ...and only for jobs of standard protein: c = 22 leaves the range guard ~1.9x of room and a ligand's logits use it up - all
+  // five ligand complexes of 1,136..1,327 tokens tried ran their first pass AND then the whole trunk again (GH200 16a2, one seed, R10 S5,
+  // total 8.7..17.5 s -> 6.0..8.6 s with c = 4, 0 redos; the shift itself is worth ~0.4% of the trunk). fl90::KSHIFT_SMALL, by the driver
+  return (set16 ? c16 : (n >= bigN && n <= 1408 && haccPlan && !fl90::KSHIFT_SMALL ? big : c16)) * (1.f / 32.f);
 }
 // V shift (level 2, fable): the V channels (rows 256..383) raised the same way, so the producers store (V + c) x vScale and the
 // flash's larger product, P [V | 1], sees a positive narrow-range B operand too. The softmax weights sum to 1, so the output is
