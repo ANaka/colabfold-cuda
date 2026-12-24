@@ -419,6 +419,11 @@ struct Trunk {
   // protenix's (msaNativeSample): a pass reads a row COUNT drawn from [1, P] - S changes pass to pass, the buffers hold
   // the whole pool - and its MC dropout on the recycled pair's projection (mcOn: decided once a seed, the fold sets it)
   bool native = false, mcOn = false; uint32_t mcThreshold = 0; float mcScale = 1.f;
+  // block 0's outer product update, kept from an eager pass and re-added on later passes when no MSA row is redrawn
+  // (opm0U: f32 addend [n][n][C], opm0Ln: attention LayerNorm of the same rows, named trunk scratch).
+  float* opm0U = nullptr; void* opm0Ln = nullptr; unsigned* opm0Ovf = nullptr;
+  uint64_t opm0Rel = 0; uint32_t opm0Sig = 0; int opm0Mode = -1;
+  bool opm0Have = false, opm0LnHave = false, opm0Flag = false, opm0NoRoom = false, opm0Later = false;
   int* queryDrawn = nullptr;                     // (device: 1 when this pass's row 0 is the pool's query)
   int* hostRows = nullptr; float* hostDeletion = nullptr; float* hostMask = nullptr; int* hostQuery = nullptr;
   // Boltz-2's msa_paired a cell (batch.msaPairedBits: bit 17 of each pool cell, boltz_pool.h), widened with the rows a
@@ -1910,9 +1915,94 @@ constexpr int OPM_SHALLOW = 128;
 #include "msaatt8cm.cuh"
 #include "msapwal.cuh"
 #include "opmfused90.cuh"
+#ifndef LF_OPM0_HOIST
+#define LF_OPM0_HOIST 1
+#endif
+template <class PT>
+__global__ void opm0ReplayK(float* pair, const float* __restrict__ u, size_t total4, unsigned* ovf) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= total4) return;
+  const size_t at = t << 2;
+  const float4 v = *reinterpret_cast<const float4*>(u + at);
+  if constexpr (std::is_same_v<PT, float>) {
+    const float4 p4 = *reinterpret_cast<const float4*>(pair + at);
+    *reinterpret_cast<float4*>(pair + at) = make_float4(p4.x + v.x, p4.y + v.y, p4.z + v.z, p4.w + v.w);
+  } else if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+    const uint2 u2 = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(pair) + at);
+    const float2 q0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u2.x));
+    const float2 q1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u2.y));
+    const __nv_bfloat162 o0 = __floats2bfloat162_rn(q0.x + v.x, q0.y + v.y);
+    const __nv_bfloat162 o1 = __floats2bfloat162_rn(q1.x + v.z, q1.y + v.w);
+    const uint2 r = make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+    *reinterpret_cast<uint2*>(reinterpret_cast<PT*>(pair) + at) = r;
+    if (ovf && ((((r.x & 0x7f807f80u) + 0x00800080u) | ((r.y & 0x7f807f80u) + 0x00800080u)) & 0x80008000u))
+      atomicExch(ovf, 1u);
+  } else {
+    const uint2 u2 = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(pair) + at);
+    const float2 q0 = __half22float2(*reinterpret_cast<const half2*>(&u2.x));
+    const float2 q1 = __half22float2(*reinterpret_cast<const half2*>(&u2.y));
+    const half2 o0 = __floats2half2_rn(q0.x + v.x, q0.y + v.y);
+    const half2 o1 = __floats2half2_rn(q1.x + v.z, q1.y + v.w);
+    *reinterpret_cast<uint2*>(reinterpret_cast<PT*>(pair) + at) = make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+  }
+}
+namespace opm0 {
+inline bool usable(const Trunk& t) {
+  return LF_OPM0_HOIST && !t.drawn && !t.native && !t.mcOn && !sharded(t) && mg::WORLD == 1 && (t.C & 3) == 0 && !t.opm0NoRoom
+         && !shortPair((size_t)t.n * t.n, t.C) && !M.flag("trunk.dialect.chaiMsaFeatures")
+         && !M.flag("trunk.dialect.groupedOuterProduct");
+}
+template <class T> inline uint32_t sig(const Trunk& t) {
+  return 1u | (std::is_same_v<T, half> ? 2u : 0u) | (t.p16 ? 4u : 0u) | (fl90::PV_HACC_OFF ? 8u : 0u)
+         | (fl90::PV_HACC_HOLD ? 16u : 0u) | (lfmath::allowApprox() ? 32u : 0u) | (fp8TriHopper() ? 64u : 0u);
+}
+struct Plan { bool replay = false, keep = false; uint32_t sig = 0; };
+template <class T> inline Plan plan(const Trunk& t, int k, bool updateFirst) {
+  Plan p;
+  if (k != 0 || updateFirst || !usable(t)) return p;
+  p.sig = sig<T>(t);
+  if (t.opm0Have && t.opm0Sig == p.sig && t.opm0Rel == SCRATCH_RELEASES) { p.replay = true; return p; }
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  p.keep = capturing == cudaStreamCaptureStatusNone && t.opm0Later;
+  return p;
+}
+inline void begin(Trunk& t) { t.opm0Have = false; t.opm0Mode = -1; }
+inline float* plane(Trunk& t) {
+  const size_t bytes = (size_t)t.n * t.n * t.C * sizeof(float);
+  if (roomFor(16 * bytes, {"keep894.u"})) t.opm0U = scratchNamed<float>("keep894.u", (size_t)t.n * t.n * t.C, false);
+  else t.opm0U = nullptr;
+  if (!t.opm0U) t.opm0NoRoom = true;
+  return t.opm0U;
+}
+inline void kept(Trunk& t, bool flag) {
+  t.opm0Mode = 0; t.opm0Flag = flag;
+  if (flag && !t.opm0Ovf) t.opm0Ovf = fl90::pvOvfDev();
+}
+template <class T> inline void done(Trunk& t, uint32_t sg, const T* lnAtt) {
+  if (t.opm0Mode < 0) return;
+  t.opm0LnHave = false;
+  if (lnAtt) {
+    const size_t count = (size_t)t.S * t.n * t.Cm;
+    T* ln = scratchNamed<T>("keep894.ln", count, false);
+    if (!ln) { t.opm0NoRoom = true; return; }
+    CK(cudaMemcpyAsync(ln, lnAtt, count * sizeof(T), cudaMemcpyDeviceToDevice, STREAM));
+    t.opm0Ln = ln; t.opm0LnHave = true;
+  }
+  t.opm0Sig = sg; t.opm0Rel = SCRATCH_RELEASES; t.opm0Have = true;
+}
+inline void replay(Trunk& t) {
+  const size_t total4 = (size_t)t.n * t.n * (size_t)(t.C >> 2);
+  if (t.opm0Flag) fl90::PV_HACC_USED = true;
+  WITH_PT(t.p16, opm0ReplayK<PT><<<blocks(total4), 256, 0, STREAM>>>(pairBase(t), t.opm0U, total4, t.opm0Flag ? t.opm0Ovf : nullptr));
+}
+inline void reset(Trunk& t) { t.opm0Have = false; t.opm0NoRoom = false; }
+inline void pass(Trunk& t, int pass, int lastPass) { if (pass == 0) reset(t); t.opm0Later = pass < lastPass; }
+}  // namespace opm0
+
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
-                      T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "") {
+                      T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "",
+                      bool keep0 = false) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   const int qlo = sharded(t) ? t.shardLo : 0, qhi = sharded(t) ? t.shardLo + t.shardRows : n;   // (the rows written)
   int O = (int)M.meta(pre + ".outerChannels");
@@ -2108,13 +2198,17 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
         const float downP8 = (std::ldexp(1.f, -shift) * opmP8Sc) / (opm8Sc * opm8Sc);
         const float upP8 = std::ldexp(1.f, shift) / (opmP8Sc * w8Sc);
         fl90::PV_HACC_USED = true;
+        float* keep = keep0 ? opm0::plane(t) : nullptr;
         opmFused90::tu_runFused8P8(Lt8, Rt8, w8Ptr, W(pre + ".outputB"), norm, pairBase(t), n, Sp8,
-                                   downP8, upP8, after, STREAM, pdlUse(), fl90::pvOvfDev());
+                                   downP8, upP8, after, STREAM, pdlUse(), fl90::pvOvfDev(), keep);
+        if (keep) opm0::kept(t, true);
       } else {
         const float down = std::ldexp(1.f, -shift) / (opm8Sc * opm8Sc), up = std::ldexp(1.f, shift);
+        float* keep = keep0 ? opm0::plane(t) : nullptr;
         opmFused90::tu_runFused8(Lt8, Rt8, ptc::kMajor(weight, O * O, C),
                                  W(pre + ".outputB"), norm, pairBase(t), n, Sp8, down, up, after,
-                                 STREAM, pdlUse());
+                                 STREAM, pdlUse(), keep);
+        if (keep) opm0::kept(t, false);
       }
       return;
     }
@@ -2123,9 +2217,11 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
       unsigned* ovf = nullptr;
       if (opm16_3Wg) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
+      float* keep = keep0 ? opm0::plane(t) : nullptr;
       opmFused90::tu_runFused(Lt16, Rt16, ptc::kMajor(Wh(pre + ".outputW"), O * O, C),
                               W(pre + ".outputB"), norm, pairBase(t), n, Sp16, down, up, after,
-                              STREAM, pdlUse(), opm16_3Wg, ovf);
+                              STREAM, pdlUse(), opm16_3Wg, ovf, keep);
+      if (keep) opm0::kept(t, opm16_3Wg);
       return;
     }
   }
@@ -2148,12 +2244,14 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       int K = O * S;
       int Bi = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * C)));
       float* X = scratch<float>("opm.X", (size_t)Bi * n * C);
+      float* keep = keep0 ? opm0::plane(t) : nullptr;
       for (int i0 = qlo; i0 < qhi; i0 += Bi) {                 // (a sharded pair: its held rows)
         int bi = std::min(Bi, qhi - i0);
         CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, n * C, bi, K, &one, Tc, CUDA_R_16F, n * C, Lt + (size_t)i0 * K,
                         CUDA_R_16F, K, &zero, X, CUDA_R_32F, n * C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-        WITH_PT(t.p16, opmAddK<PT><<<blocks((C & 3) == 0 ? ((size_t)bi * n * (C >> 2)) : ((size_t)bi * n * C)), 256, 0, STREAM>>>(pairBase(t), X, W(pre + ".outputB"), norm, i0, bi, n, C, after));
+        WITH_PT(t.p16, opmAddK<PT><<<blocks((C & 3) == 0 ? ((size_t)bi * n * (C >> 2)) : ((size_t)bi * n * C)), 256, 0, STREAM>>>(pairBase(t), X, W(pre + ".outputB"), norm, i0, bi, n, C, after, 1.f, 0.f, keep));
       }
+      if (keep) opm0::kept(t, false);
       return;
     }
   }
@@ -2214,6 +2312,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     opmOvf = fl90::pvOvfDev();
     fl90::PV_HACC_USED = true;
   }
+  float* keepFallback = (keep0 && !opmP8 && !fusedOut90) ? opm0::plane(t) : nullptr;
   for (int i0 = qlo; i0 < qhi; i0 += Bi) {
     int bi = std::min(Bi, qhi - i0);
     // row-major P (bi*O x n*O) = L_blk^T R where L_blk is [S][bi*O] with row stride n*O.
@@ -2225,7 +2324,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       fp8GemmTN(n * O, bi * O, Sp8, down / (opm8Sc * opm8Sc), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F, 0.f, true);
     } else {
       bool done = false;
-      if constexpr (std::is_same_v<T, half>) done = gemm16Lt(true, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O, P, n * O, 24);
+      if constexpr (std::is_same_v<T, half>) done = bi * O >= 1000 && gemm16Lt(true, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O, P, n * O, 24);
       if (!done) CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
                                  L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
     }
@@ -2263,8 +2362,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     linear<T, float>(Pp, X, (size_t)bi * n, O * O, C, pre + ".outputW");
     if (shift) scaleK<<<blocks((((size_t)bi * n * C) & 3) == 0 ? ((size_t)bi * n * C) >> 2 : (size_t)bi * n * C), 256, 0, STREAM>>>(X, up, (size_t)bi * n * C);
     WITH_PT(t.p16, opmAddK<PT><<<blocks((C & 3) == 0 ? ((size_t)bi * n * (C >> 2)) : ((size_t)bi * n * C)), 256, 0, STREAM>>>(pairBase(t), X, W(pre + ".outputB"), norm, i0, bi, n,
-                                                           C, after));
+                                                           C, after, 1.f, 0.f, keepFallback));
   }
+  if (keepFallback) opm0::kept(t, false);
 }
 // chai-1's GROUPED outer product (af3-any-model modules.py): x = LN(m); L, R = x Wl, x Wr reshaped
 // [S][n][G][K], times the MSA mask; P[i,j,g,k,l] = sum_s L[s,i,g,k] R[s,j,g,l] - NOT divided by any count;
@@ -3142,7 +3242,12 @@ void msaBlock(Trunk& t, int k, bool last) {
   // on the last MSA block msaAttention does not run, so skip computing lnAtt: in FP8 let gopm8::inK8 fuse LN in-register,
   // in 16-bit fuse msa -> (lnAtt [if !last], L, R) in gopm8::inK16Dual, eliminating the lnOpm HBM round-trip.)
   static const int msaLastLnOpt = 1;
-  if (!updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
+  const opm0::Plan hoist = opm0::plan<T>(t, k, updateFirst);
+  if (hoist.replay) {
+    opm0::replay(t); stage("msa.opm");
+    lnAtt = t.opm0LnHave ? reinterpret_cast<T*>(t.opm0Ln) : nullptr;
+  }
+  if (!hoist.replay && !updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
       && roomFor(2 * (size_t)t.Smax * t.n * t.Cm * sizeof(T), {"opm.ln", "msaatt.ln"})) {
     size_t rows = (size_t)t.S * t.n;
     bool opm8FuseLast = false;
@@ -3180,10 +3285,12 @@ void msaBlock(Trunk& t, int k, bool last) {
       }
     }
   }
-  if (!updateFirst) {
+  if (!updateFirst && !hoist.replay) {
+    if (hoist.keep) opm0::begin(t);
     outerProductMean<T>(t, B + ".outerProductMean", lnOpm, lnAttFuse,
                         lnAttFuse ? (B + ".msaAttention1.actNormScale") : "",
-                        lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "");
+                        lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "", hoist.keep);
+    if (hoist.keep) opm0::done<T>(t, hoist.sig, last ? nullptr : lnAtt);
     stage("msa.opm");
   }
   // Preserve the outer product's input and normalization path. In
