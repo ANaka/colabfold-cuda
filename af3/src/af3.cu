@@ -733,7 +733,7 @@ static int foldMain(int argc, char** argv) {
     if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
     LEVERS.clear(); MEM_PHASE = "trunk";
     SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
-    LEVER_FLOOR = SCRATCH_DIRECT ? (size_t)t.n * t.n * t.C * 2 : 0;
+    LEVER_FLOOR = SCRATCH_DIRECT ? blockedTriBFloor(t.n, t.C, fast) : 0;
     ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
     for (int pass = 0; pass <= lastPass; ++pass) {
@@ -917,6 +917,7 @@ static int foldMain(int argc, char** argv) {
     // each phase gets the whole card: the trunk's scratch given back before the diffusion (held to the end, 1044 tokens
     // peaked at 21.3 GB with the trunk's 8 GB of it)
     MEM_PHASE = "diffusion";
+    LEVER_FLOOR = 0;
     releaseScratch();
     // on a card short of room the trunk's pair waits in host memory from here to the confidence head: the
     // streamed preparation reads it a chunk of rows at a time and the sampler not at all
@@ -1005,6 +1006,8 @@ static int foldMain(int argc, char** argv) {
     const size_t cn = std::min(perBatch, runs.size() - c0);
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
     if (c0 > 0) {
+      MEM_PHASE = "diffusion";
+      LEVER_FLOOR = 0;
       if (keptLo >= 0) { fprintf(stderr, "several GPUs: ten seed x sample runs at most yet\n"); return 1; }
       if (df.graph) CK(cudaGraphExecDestroy(df.graph));
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
@@ -1144,9 +1147,16 @@ static int foldMain(int argc, char** argv) {
       if (!TRUNK_PAIR16) pairToF32(t);
       if (contact.empty()) contact = contactProbabilities(t);
     }
+    auto enterConfidencePhase = [&]() {
+      MEM_PHASE = "confidence";
+      const int confC = structural ? (int)M.meta("ddeConfidence.pairChannels", t.C)
+                                   : (int)M.meta("confidence.pairChannels", t.C);
+      LEVER_FLOOR = SCRATCH_DIRECT ? blockedTriBFloor(t.n, confC, CONF_HALF) : 0;
+    };
     if (repl && mg::WORLD > 1) {
       auto sc0 = clock();
       if (cn > 1) {
+        enterConfidencePhase();
         if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));    // (parked for the sampler)
         dealConfidence(t.pair);
         releaseConcatCopies();
@@ -1158,6 +1168,7 @@ static int foldMain(int argc, char** argv) {
       mg::WORLD = 1;
     }
     if (sharded(t)) {
+      enterConfidencePhase();
       GRAPHS = false;
       releaseScratch();                // (the sampler's: the heads allocate theirs beside the slab)
       df.trunkPair = nullptr;
@@ -1207,7 +1218,7 @@ static int foldMain(int argc, char** argv) {
     NS = 1;
     releaseConcatCopies(); memReport("diffusion");
     diffMs += ms(s0, clock());
-    MEM_PHASE = "confidence";
+    enterConfidencePhase();
     releaseScratch();
     CHIRALITY = Chirality{};     // (rf3's index was scratch: the next batch of samples builds it again)
     size_t atoms3 = mask.size() * 3;

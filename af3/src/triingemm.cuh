@@ -427,7 +427,6 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   const half* Wg = triInGemmWeights(pre, C);
   size_t pp = (size_t)np * np, rowTiles = (pp + 127) / 128;
   constexpr int NT = C / 32 + (C + 127) / 128;
-  half* X = scratch<half>("tri.lnplane", pp * C);
   dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
   if (tr) {
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
@@ -444,6 +443,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
         return true;
       }
     }
+    half* X = scratch<half>("tri.lnplane", pp * C);
     WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     static LF_TLS bool attrT = false;
     if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
@@ -463,6 +463,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
         return true;
       }
     }
+    half* X = scratch<half>("tri.lnplane", pp * C);
     WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInGemmK<C, TA, false>), (int)smem); attr = true; }
