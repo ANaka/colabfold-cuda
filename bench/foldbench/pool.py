@@ -51,12 +51,26 @@ def top(run, listed=None):
     return out
 
 
+def paired_by_seed(a, b):
+    """two lists of runs, the second in the order that puts each seed beside the same seed: a missing score's place in the
+    union of interfaces depends on which runs are paired. Runs of other seeds stay as listed, and are named."""
+    def seeds(run):
+        with open(os.path.join(run, "eval/run/prediction_reference.csv")) as fp:
+            return tuple(sorted({int(float(r["seed"])) for r in csv.DictReader(fp)}))
+    sa, sb = [seeds(r) for r in a], [seeds(r) for r in b]
+    if sa == sb: return b
+    if sorted(sa) == sorted(sb) and len(set(sb)) == len(sb): return [b[sb.index(s)] for s in sa]
+    print(f"  {os.path.basename(os.path.normpath(b[0]))}: seeds {sa} against {sb}, paired as listed")
+    return b
+
+
 def main(pairs):
     rng, models = np.random.default_rng(0), []
     for p in pairs:
         a, b = p.split(":")
         a, b = a.split(","), b.split(",")
         if len(a) != len(b): sys.exit(f"{p}: as many default runs as mode runs")
+        b = paired_by_seed(a, b)
         listed = [set() for _ in a]      # (each seed's interfaces, in either run)
         A, B = ({k + (i,): v for i, r in enumerate(rs) for k, v in top(r, listed[i]).items()} for rs in (a, b))
         b = os.path.normpath(b[0])

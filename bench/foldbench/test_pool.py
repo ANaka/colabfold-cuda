@@ -65,6 +65,17 @@ class PoolTopTests(unittest.TestCase):
             self.assertEqual(pool.top(run, listed), {("8xyz", "A", "B"): 0.60})
             self.assertEqual(listed, {("8abc", "A", "B"), ("8xyz", "A", "B")})
 
+    def test_runs_are_paired_by_seed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = {}
+            for arm in "ab":
+                for seed in (0, 1):
+                    runs[arm, seed] = os.path.join(tmp, f"{arm}{seed}")
+                    _write_run(runs[arm, seed], [["8abc", str(seed), "0", "0.9"]], [["8abc", "A", "B", str(seed), "0", "0.6"]])
+            a = [runs["a", 0], runs["a", 1]]
+            self.assertEqual(pool.paired_by_seed(a, [runs["b", 1], runs["b", 0]]), [runs["b", 0], runs["b", 1]])
+            self.assertEqual(pool.paired_by_seed(a[:1], [runs["b", 1]]), [runs["b", 1]])
+
 
 if __name__ == "__main__":
     unittest.main()
