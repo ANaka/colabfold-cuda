@@ -2014,6 +2014,20 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
 
 // ---------------------------------------------------------------- grid attention kernels
 #include "flash.cuh"
+#if LF_PTRANS8H_SM12
+namespace f8a {
+inline unsigned* pvHaccAcquire() {
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return nullptr;
+  static LF_TLS unsigned* ovf = nullptr;
+  if (!ovf) {
+    if (capturingNow()) return nullptr;
+    ovf = fl90::pvOvfDev();
+  }
+  fl90::PV_HACC_USED = true;
+  return ovf;
+}
+}  // namespace f8a
+#endif
 
 // act[r][j] = norm[j][r] for the column direction, 16 bytes a thread (C * elem a multiple of 16)
 __global__ void gatherTransposedK(const void* normV, void* actV, int n, int C, size_t r0, size_t R,

@@ -53,6 +53,35 @@ __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, 
 #else
 #define LF_P8_DEVICE 0
 #endif
+// GeForce Blackwell (sm_120 RTX 5090 / sm_121 GB10): 2x-rate f16-accum e4m3/f16 MMAs for SwiGLU pair transition
+// (--approx only; --define=LF_PTRANS8H_SM12=0 restores base bit-exact).
+#ifndef LF_PTRANS8H_SM12
+#define LF_PTRANS8H_SM12 1
+#endif
+#if LF_PTRANS8H_SM12 && LF_P8_DEVICE && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#define LF_P8H_DEVICE 1
+__device__ __forceinline__ void mma8h(uint32_t* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+    : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void mma16816h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+    : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t swigluH2(uint32_t a, uint32_t b, __half2 hsa, __half2 hsb) {
+  const __half2 h05 = __float2half2_rn(0.5f);
+  const __half2 va = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&a), hsa), hsb);
+  const __half2 vb = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&b), hsa), hsb);
+  const __half2 vx = __hmul2(va, h05);
+  uint32_t t;
+  asm("tanh.approx.f16x2 %0, %1;" : "=r"(t) : "r"(*reinterpret_cast<const uint32_t*>(&vx)));
+  const __half2 sig = __hfma2(h05, *reinterpret_cast<const __half2*>(&t), h05);
+  const __half2 res = __hmul2(__hmul2(va, sig), vb);
+  return *reinterpret_cast<const uint32_t*>(&res);
+}
+#else
+#define LF_P8H_DEVICE 0
+#endif
 __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
   uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
@@ -681,5 +710,145 @@ __global__ void __launch_bounds__(WM * 64, WM == 4 ? 2 : 1) pairTransition8K(flo
   }
 #endif
 }
+
+#if LF_PTRANS8H_SM12
+// GeForce Blackwell (sm_120/sm_121) register-direct SwiGLU pair transition (C=128, I%32==0, --approx only):
+// Exploits the exact register-layout identity between mma8h D-fragment and mma16816h A-fragment to pass the SwiGLU
+// intermediate straight from W1 to W2 in registers (zero Hsh SMEM, zero warp-pair barrier, 32 KB SMEM -> 2 blk/SM =
+// 16 warps/SM). Uses XN_SCALE_H=1.0, exact two-pass vectorized LayerNorm, split normal-range s1, and an epilogue
+// non-finite check wired to fl90::pvOvfDev() so any FP16 overflow triggers af3.cu's clean f32 pvRedo fallback.
+constexpr float XN_SCALE_H = 1.f;
+template <class PT>
+__global__ void __launch_bounds__(256, 2) pairTransition8hK(float* __restrict__ xf, const float* __restrict__ lnScale,
+    const float* __restrict__ lnOffset, const F8* __restrict__ W1t, const half* __restrict__ W2h, size_t rows, int I,
+    float s1, unsigned* __restrict__ pvOvf) {
+#if LF_P8H_DEVICE
+  constexpr int C = 128, NC = 32, WARPS = 8, R = 16 * WARPS, NTH = 32 * WARPS;
+  constexpr size_t STG = (size_t)2 * NC * C + (size_t)NC * C * 2;          // 16 KB/stage -> 32 KB total (2 blk/SM)
+  static_assert(STG == 16384 && (size_t)WARPS * 16 * 32 * 4 <= STG && (size_t)WARPS * 16 * 64 * 4 <= 2 * STG, "smem layout");
+  extern __shared__ __align__(16) unsigned char sm[];
+  const int tid = (int)threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t = lane & 3;
+  const size_t row0 = (size_t)blockIdx.x * R + (size_t)w * 16;
+  const bool warpLive = row0 < rows;
+  uint32_t* Xw = reinterpret_cast<uint32_t*>(sm + STG) + w * 16 * 32;      // prologue LN lives in stage 1 while stage 0 loads
+  auto w2h = [](int k, int c) { return k * C + (c ^ ((k & 7) << 3)); };
+  auto load = [&](int c) {
+    unsigned char* S = sm + (c & 1) * STG;
+    half* S2 = reinterpret_cast<half*>(S + 2 * NC * C);
+#pragma unroll
+    for (int it = 0; it < (NC * (C / 16)) / NTH; ++it) {
+      const int u = it * NTH + tid, nn = u / (C / 16), col = (u % (C / 16)) * 16;
+      cpAsync16(S + swx8(nn, col), W1t + ((size_t)c * NC + nn) * C + col, true);
+      cpAsync16(S + NC * C + swx8(nn, col), W1t + ((size_t)I + (size_t)c * NC + nn) * C + col, true);
+    }
+#pragma unroll
+    for (int it = 0; it < (NC * (C / 8)) / NTH; ++it) {
+      const int u = it * NTH + tid, kk = u / (C / 8), col = (u % (C / 8)) * 8;
+      cpAsync16(S2 + w2h(kk, col), W2h + ((size_t)c * NC + kk) * C + col, true);
+    }
+    cpCommit();
+  };
+  load(0);
+  uint32_t xa[4][4];
+  if (warpLive) {
+    float sc[4], of[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { sc[i] = lnScale[4 * lane + i] * XN_SCALE_H; of[i] = lnOffset[4 * lane + i] * XN_SCALE_H; }
+#pragma unroll 4
+    for (int r = 0; r < 16; ++r) {
+      uint32_t q = 0;
+      if (row0 + r < rows) {
+        const float4 v = pairLd4<PT>(xf, (row0 + r) * C + 4 * lane);
+        float s = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+        const float mean = s * (1.f / 128.f);
+        const float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+        float var = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
+        const float rstd = rsqrtf(var * (1.f / 128.f) + 1e-5f);
+        const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(d0 * rstd * sc[0] + of[0], d1 * rstd * sc[1] + of[1]), __NV_SATFINITE, __NV_E4M3);
+        const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(d2 * rstd * sc[2] + of[2], d3 * rstd * sc[3] + of[3]), __NV_SATFINITE, __NV_E4M3);
+        q = lo | (hi << 16);
+      }
+      Xw[r * 32 + lane] = q;
+    }
+    __syncwarp();
+#pragma unroll
+    for (int kt = 0; kt < 4; ++kt) {
+      xa[kt][0] = Xw[g * 32 + 8 * kt + t];       xa[kt][1] = Xw[(g + 8) * 32 + 8 * kt + t];
+      xa[kt][2] = Xw[g * 32 + 8 * kt + 4 + t];   xa[kt][3] = Xw[(g + 8) * 32 + 8 * kt + 4 + t];
+    }
+  }
+  uint32_t acch[16][2] = {};
+  const float sa = s1 < 1e-3f ? 0.015625f : 1.f;
+  const __half2 hsa = __float2half2_rn(sa), hsb = __float2half2_rn(s1 / sa);
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  const int nch = I / NC;
+  for (int c = 0; c < nch; ++c) {
+    cpWait<0>();
+    __syncthreads();
+    if (c + 1 < nch) load(c + 1);
+    if (!warpLive) continue;
+    const unsigned char* S = sm + (c & 1) * STG;
+    const half* S2 = reinterpret_cast<const half*>(S + 2 * NC * C);
+    uint32_t ha[4][2] = {}, hb[4][2] = {};
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+      for (int k2 = 0; k2 < 2; ++k2) {
+        uint32_t fb[4];
+        const int rowB = nt * 8 + (lane & 7), colB = k2 * 64 + (lane >> 3) * 16;
+        ldsm4(fb, S + swx8(rowB, colB));
+        mma8h(ha[nt], xa[2 * k2], fb[0], fb[1]); mma8h(ha[nt], xa[2 * k2 + 1], fb[2], fb[3]);
+        ldsm4(fb, S + NC * C + swx8(rowB, colB));
+        mma8h(hb[nt], xa[2 * k2], fb[0], fb[1]); mma8h(hb[nt], xa[2 * k2 + 1], fb[2], fb[3]);
+      }
+    }
+    uint32_t pa[2][4];
+#pragma unroll
+    for (int tt = 0; tt < 2; ++tt)
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        pa[tt][j] = swigluH2(ha[2 * tt + (j >> 1)][j & 1], hb[2 * tt + (j >> 1)][j & 1], hsa, hsb);
+#pragma unroll
+    for (int tt = 0; tt < 2; ++tt)
+#pragma unroll
+      for (int et = 0; et < 16; et += 2) {
+        uint32_t vb[4];
+        ldsm4t(vb, S2 + w2h(tt * 16 + kl, et * 8 + cl));
+        mma16816h(acch[et], pa[tt], vb[0], vb[1]); mma16816h(acch[et + 1], pa[tt], vb[2], vb[3]);
+      }
+  }
+  __syncthreads();
+  if (!warpLive) return;
+  uint32_t* St = reinterpret_cast<uint32_t*>(sm) + w * 16 * 64;
+#pragma unroll
+  for (int n = 0; n < 16; ++n) {
+    St[g * 64 + 4 * n + t] = acch[n][0];
+    St[(g + 8) * 64 + 4 * n + t] = acch[n][1];
+  }
+  __syncwarp();
+  bool ovf = false;
+#pragma unroll 4
+  for (int r = 0; r < 16; ++r) {
+    if (row0 + r >= rows) break;
+    const uint2 d = *reinterpret_cast<const uint2*>(&St[r * 64 + 2 * lane]);
+    if (((d.x & 0x7C00u) == 0x7C00u) || ((d.x & 0x7C000000u) == 0x7C000000u) ||
+        ((d.y & 0x7C00u) == 0x7C00u) || ((d.y & 0x7C000000u) == 0x7C000000u)) {
+      ovf = true;
+      continue;
+    }
+    const float2 d0 = __half22float2(*reinterpret_cast<const __half2*>(&d.x));
+    const float2 d1 = __half22float2(*reinterpret_cast<const __half2*>(&d.y));
+    float4 v = pairLd4<PT>(xf, (row0 + r) * C + 4 * lane);
+    v.x += d0.x; v.y += d0.y; v.z += d1.x; v.w += d1.y;
+    pairSt4<PT>(xf, (row0 + r) * C + 4 * lane, v);
+  }
+  if (__any_sync(0xFFFFFFFFu, ovf) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
+#endif
+}
+#endif
 
 }  // namespace f8k

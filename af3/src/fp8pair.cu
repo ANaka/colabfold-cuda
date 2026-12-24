@@ -58,4 +58,33 @@ void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, co
   if (wm == 8) { if (pairBf16) go(std::integral_constant<int, 8>{}, BF{}); else go(std::integral_constant<int, 8>{}, FL{}); }
   else { if (pairBf16) go(std::integral_constant<int, 4>{}, BF{}); else go(std::integral_constant<int, 4>{}, FL{}); }
 }
+bool transition8hReady() {
+#if LF_PTRANS8H_SM12
+  static_assert(f8a::XN_SCALE_H == f8k::XN_SCALE_H, "XN_SCALE_H mismatch between host and device");
+  static thread_local const bool ready = [] {
+    cudaFuncAttributes a{};
+    return cudaFuncGetAttributes(&a, pairTransition8hK<__nv_bfloat16>) == cudaSuccess && a.ptxVersion >= 120;
+  }();
+  return ready;
+#else
+  return false;
+#endif
+}
+void launchTransition8h(bool pairBf16, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,
+                        const half* W2h, size_t rows, int I, float s1, unsigned* pvOvf, cudaStream_t stream) {
+#if LF_PTRANS8H_SM12
+  if (rows == 0 || I <= 0) return;
+  const size_t smem = transition8hSmem();
+  auto go = [&](auto ptag) {
+    using PT = typename decltype(ptag)::type;
+    static thread_local bool done = false;
+    smemOnce(pairTransition8hK<PT>, done, smem);
+    pairTransition8hK<PT><<<(unsigned)((rows + 127) / 128), 256, smem, stream>>>(x, lnScale, lnOffset, W1t, W2h, rows, I, s1, pvOvf);
+  };
+  struct BF { using type = __nv_bfloat16; }; struct FL { using type = float; };
+  if (pairBf16) go(BF{}); else go(FL{});
+#else
+  (void)pairBf16; (void)x; (void)lnScale; (void)lnOffset; (void)W1t; (void)W2h; (void)rows; (void)I; (void)s1; (void)pvOvf; (void)stream;
+#endif
+}
 }  // namespace f8a
