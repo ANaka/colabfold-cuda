@@ -2438,7 +2438,16 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   static const int flBal = 2;
   static const int flSplit8 = -1;
   static const int flKvFirst = -1;
-  static const int fl8_3w = (sms >= 132 ? 1 : 0);
+  // GENIE: the packed 4x4 path's two-producer staging (use3w, through bal.kvFirst == 3). 50e568eb
+  // added that form and 94e4207b kept it from 132 SMs up, both measured on OpenBind-0. Mol-1 does
+  // not want it on an H100 SXM. One binary a constant apart, Bench7 on real bundles, A B B A,
+  // warm mean of calls 2-3, --fp8 --approx, every cif byte-identical. Per length, mean of the
+  // A B B A blocks (negative = this form off is faster), blocks negative out of blocks run:
+  //   200 -0.34% 4/5 | 400 -0.04% 2/5 | 600 -0.54% 7/7 | 800 -0.21% 3/3 | 1000 -0.20% 4/4
+  //   1200 +0.03% 1/4 | 1400 -0.20% 3/3   - 24 of 31 blocks negative, -0.21% over the seven.
+  // Clear at 600-1000 and 1400, level at 400 and 1200. Other models were not measured here, so
+  // if one of them still wants the two-producer form this wants a gate rather than this default.
+  static const int fl8_3w = 0;
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   const bool useV8t = useApprox && p.pv8t;
   const bool useV8tPack = useV8t && p.pv8tPack;
