@@ -12,6 +12,12 @@
 #define LF_TRI_LT_PIN 2
 #endif
 
+// Print the plan each (plane, C) settles on, to measure a new width before giving it a table entry.
+// Off in shipped builds and compiled out entirely, so it costs nothing and reads no environment.
+#ifndef LF_TRI_LT_DUMP
+#define LF_TRI_LT_DUMP 0
+#endif
+
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
 // 84.7 us at np 264 (261 tokens), 83 against 111 at 336, 31 against 39 at 200 - and level at 360
@@ -246,8 +252,8 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
       CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
       if (useAmax) CK(cudaMemsetAsync(amaxD, 0, sizeof(float), STREAM));
     }
-    static const int ltDump = [] { const char* e = getenv("AF3_LT_DUMP"); return e ? atoi(e) : 0; }();
-    if (ltDump) {
+#if LF_TRI_LT_DUMP
+    {
       uint32_t tile = 0, splitk = 0, aid = 0; size_t sz = 0;
       cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
       cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
@@ -257,6 +263,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
               m, n, k, batch, lda, ldb, ldc, (int)ct, (int)canTime, wantTile8, (int)pinMatched,
               tile, aid, splitk, pl.ws, got, pick, nMatch, (int)timedRan);
     }
+#else
+    (void)pinMatched; (void)nMatch; (void)timedRan;
+#endif
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;
