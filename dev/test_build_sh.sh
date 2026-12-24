@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Offline pure-CPU test for build.sh argument handling, CPU-only featurise mode, and rfd4p probe failure handling.
+# Runs in an isolated temp directory with stubbed g++/nvcc (no GPU or CUDA toolkit required).
+set -euo pipefail
+
+BUILD_SH="${1:-$(cd "$(dirname "$0")/.." && pwd)/build.sh}"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+tr -d '\r' < "$BUILD_SH" > "$TMP/clean_build.sh"
+bash -n "$TMP/clean_build.sh"
+
+make_sandbox() {
+  local root="$1"
+  mkdir -p "$root/cpp/featurise" "$root/cpp/rfd4p/featurise" "$root/cpp/rfd4p/src" "$root/bin"
+  touch "$root/cpp/featurise/featurise.cpp" "$root/cpp/featurise/standalone.cpp" \
+        "$root/cpp/featurise/a.h" "$root/cpp/featurise/a.inc" \
+        "$root/cpp/rfd4p/featurise/featurise.cpp" "$root/cpp/rfd4p/featurise/a.h" \
+        "$root/cpp/rfd4p/featurise/a.inc" "$root/cpp/rfd4p/featurise/assign-probe.cpp" \
+        "$root/cpp/rfd4p/featurise/superpose-probe.cpp" \
+        "$root/cpp/rfd4p/src/assign.h" "$root/cpp/rfd4p/src/superpose.h" \
+        "$root/cpp/rfd4p/src/schedule.h" "$root/cpp/rfd4p/src/metrics_tags.h"
+  # Redirect marker/log to the temp sandbox so we never touch /tmp/localfold-cuda-build*.
+  sed "s|/tmp/localfold-cuda-build|$root/build-marker|g" "$TMP/clean_build.sh" > "$root/build.sh"
+  chmod +x "$root/build.sh"
+}
+
+# 1. CPU-only `build.sh featurise` with no nvcc on PATH must succeed with zero nvcc errors on stderr.
+SB1="$TMP/sb1"
+make_sandbox "$SB1"
+cat > "$SB1/bin/g++" <<'EOF'
+#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
+done
+[ -n "$out" ] && { : > "$out"; chmod +x "$out"; }
+EOF
+chmod +x "$SB1/bin/g++"
+err1="$SB1/stderr.txt"
+PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise 2>"$err1"
+if grep -q "nvcc" "$err1"; then
+  echo "FAIL: CPU-only build.sh featurise emitted nvcc error: $(cat "$err1")" >&2
+  exit 1
+fi
+
+# 2. Failure compiling assign-probe.cpp must fail `build.sh featurise` rather than being swallowed.
+SB2="$TMP/sb2"
+make_sandbox "$SB2"
+cat > "$SB2/bin/g++" <<'EOF'
+#!/usr/bin/env bash
+out=""
+for arg in "$@"; do
+  case "$arg" in *assign-probe.cpp) echo "simulated probe error" >&2; exit 1 ;; esac
+done
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
+done
+[ -n "$out" ] && { : > "$out"; chmod +x "$out"; }
+EOF
+chmod +x "$SB2/bin/g++"
+if PATH="$SB2/bin:/usr/bin:/bin" bash "$SB2/build.sh" featurise >/dev/null 2>&1; then
+  echo "FAIL: assign-probe compile failure was silently swallowed" >&2
+  exit 1
+fi
+
+# 3. `--archs="75 80 "` (trailing space) and `--archs="75 90a"` must emit valid portable PTX targets.
+SB3="$TMP/sb3"
+make_sandbox "$SB3"
+mkdir -p "$SB3/af3/src" "$SB3/ef2/src" "$SB3/cpp/af3/src" "$SB3/cpp/bioemu2/src" "$SB3/plm"
+touch "$SB3/af3/src/af3.cu" "$SB3/af3/src/a.cuh" "$SB3/af3/src/a.h" \
+      "$SB3/ef2/src/a.inc" "$SB3/ef2/src/triin90.cuh" "$SB3/ef2/src/pair90.cuh" "$SB3/ef2/src/atomffn90.cuh" \
+      "$SB3/cpp/a.h" "$SB3/cpp/af3/src/a.cuh" "$SB3/cpp/bioemu2/src/a.h" "$SB3/plm/a.cuh"
+cp "$SB1/bin/g++" "$SB3/bin/g++"
+cat > "$SB3/bin/nvcc" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+  echo "Cuda compilation tools, release 12.8, V12.8.0"
+  exit 0
+fi
+echo "NVCC_ARGS: $*" >> "$(dirname "$0")/nvcc.log"
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
+done
+[ -n "$out" ] && { : > "$out"; chmod +x "$out"; }
+EOF
+chmod +x "$SB3/bin/nvcc"
+
+PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="75 80 " af3 >/dev/null 2>&1
+if grep -q "compute_," "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_80,code=compute_80" "$SB3/bin/nvcc.log"; then
+  echo "FAIL: trailing space in --archs broke gencode: $(cat "$SB3/bin/nvcc.log")" >&2
+  exit 1
+fi
+
+: > "$SB3/bin/nvcc.log"
+rm -f "$SB3/cf-af3" "$SB3/cf-af3.arch"
+PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="75 90a" af3 >/dev/null 2>&1
+if grep -q "code=compute_90a" "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_90,code=compute_90" "$SB3/bin/nvcc.log"; then
+  echo "FAIL: --archs=75 90a emitted non-portable PTX: $(cat "$SB3/bin/nvcc.log")" >&2
+  exit 1
+fi
+
+echo "PASS test_build_sh"

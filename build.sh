@@ -36,9 +36,14 @@ for a in "$@"; do
     *) ports+=("$a") ;;
   esac
 done
-for a in $archs; do
-  case "$a" in *[!0-9a]*|'') echo "--archs= takes compute capabilities like \"75 80 90\", not '$a'" >&2; exit 1 ;; esac
-done
+arch_list=()
+if [ -n "$archs" ]; then
+  read -r -a arch_list <<< "$archs"
+  [ ${#arch_list[@]} -gt 0 ] || { echo "--archs= takes compute capabilities like \"75 80 90\", not '$archs'" >&2; exit 1; }
+  for a in "${arch_list[@]}"; do
+    case "$a" in *[!0-9a]*|'') echo "--archs= takes compute capabilities like \"75 80 90\", not '$a'" >&2; exit 1 ;; esac
+  done
+fi
 [ ${#ports[@]} -gt 0 ] || ports=(af3 af2 ef2)
 for port in "${ports[@]}"; do      # (named before anything is forked: a typo must not leave half a build running)
   case "$port" in af3|af2|plm|ef2|msap|mfold|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, plm, ef2, msap, mfold, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
@@ -51,22 +56,25 @@ archflags="-arch=$arch"
 # compute_100 PTX - a newer card's JIT fallback, with every wgmma / tcgen05 kernel compiled out, which a build for this card
 # never runs. On the Hopper merge of WARP that second pass was 720 s of the build's hour; nvcc --time, CUDA 12.8)
 case "$arch" in *a) archflags="-gencode arch=compute_${arch#sm_},code=$arch" ;; esac
-# ptxas on its own threads (nvcc's --split-compile is the NVVM optimiser's alone): the same SASS, kernel for kernel - 332 MB
-# of sm_90a PTX in 2,847 kernels took 560 s on one thread and 112 s on 30 (CUDA 12.8). From CUDA 12.4, where ptxas has it
-ptxsplit=(); nvcc --version | grep -qE "release (12\.([4-9]|[1-9][0-9])|1[3-9])" && ptxsplit=(-Xptxas --split-compile=0)
-if [ -n "$archs" ]; then           # every listed card's SASS, and the newest's PTX for a card newer still
+if [ ${#arch_list[@]} -gt 0 ]; then           # every listed card's SASS, and the newest's PTX for a card newer still
   # (90 as sm_90a: the wgmma kernels, and 100 as sm_100a: the B200's tcgen05 kernels, as a build on the card itself
   # takes them - a plain sm_100 compiled every __CUDA_ARCH_FEAT_SM100_ALL body out, and flash_tc5's probe sent a B200 to
   # the generic kernels; the PTX for newer cards below stays plain compute_<last>, which an arch-specific kernel is
   # never launched from)
   # (--threads 0 compiles the architectures in parallel; the LINK goes without it, because CUDA 13.0's parallel device
   # link of more than one object loses its own temp file: "nvlink fatal: Could not read file ..._dlink.reg.c")
-  archflags="--threads 0"; for a in $archs; do t=$a; [ "$a" = 90 ] && t=90a; [ "$a" = 100 ] && t=100a; archflags+=" -gencode arch=compute_$t,code=sm_$t"; done
-  archflags+=" -gencode arch=compute_${archs##* },code=compute_${archs##* }"
-  arch="sm_${archs// /,sm_}"; cc="multi"
+  archflags="--threads 0"; arch_names=()
+  for a in "${arch_list[@]}"; do
+    t=$a; [ "$a" = 90 ] && t=90a; [ "$a" = 100 ] && t=100a
+    archflags+=" -gencode arch=compute_$t,code=sm_$t"
+    arch_names+=("sm_$a")
+  done
+  last_ptx="${arch_list[${#arch_list[@]}-1]%a}"
+  archflags+=" -gencode arch=compute_${last_ptx},code=compute_${last_ptx}"
+  arch="$(IFS=,; echo "${arch_names[*]}")"; cc="multi"
 fi
 # Native sm_90a emits only sm_90a SASS (skipping duplicate compute_90 PTX pass; use --archs=... for portable PTX).
-if [ "$arch" = sm_90a ] && [ -z "$archs" ]; then
+if [ "$arch" = sm_90a ] && [ ${#arch_list[@]} -eq 0 ]; then
   archflags="-gencode arch=compute_90a,code=sm_90a"
 fi
 # nvcc's own optimiser in one piece: with --split-compile 0 it is cut in as many as the machine has cores, and the same source
@@ -77,6 +85,9 @@ rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
 # CUPTI's header (af3/src/profile.cuh; the library itself is loaded only for --profile): NVIDIA's runfile and .deb
 # toolkits put it in <cuda>/extras/CUPTI/include, which nvcc does not search; a conda toolkit has it in include/.
 cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
+# ptxas on its own threads (nvcc's --split-compile is the NVVM optimiser's alone): the same SASS, kernel for kernel - 332 MB
+# of sm_90a PTX in 2,847 kernels took 560 s on one thread and 112 s on 30 (CUDA 12.8). From CUDA 12.4, where ptxas has it
+ptxsplit=(); [ -n "$nvcc_bin" ] && "$nvcc_bin" --version | grep -qE "release (12\.([4-9]|[1-9][0-9])|1[3-9])" && ptxsplit=(-Xptxas --split-compile=0)
 for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
   [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$root/extras/CUPTI/include"); break; }
 done
@@ -121,22 +132,24 @@ rfstamp="$(cat "$here"/cpp/rfd4p/featurise/*.cpp "$here"/cpp/rfd4p/featurise/*.h
   "$here"/cpp/rfd4p/src/metrics_tags.h \
   "$here"/cpp/featurise/*.h \
   | sha256sum | cut -c1-16)"
-if [ ! -x "$rfbin" ] || [ "$(cat "$rfbin.stamp" 2>/dev/null)" != "$rfstamp" ]; then
+rfobj="$here/cpp/rfd4p/featurise/featurise.o"
+if [ ! -x "$rfbin" ] || [ ! -f "$rfobj" ] || [ "$(cat "$rfbin.stamp" 2>/dev/null)" != "$rfstamp" ]; then
   # ...and the same code as an object the fold links, by the same g++ with the same flags, so a
   # `--job` fold reads the featuriser's own bytes.
   # (and the assignment probe beside it, which the gate diffs against output.js's own solver)
+  rm -f "$rfbin.stamp"
   ( g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/assign-probe.cpp" \
-      -o "$here/cpp/rfd4p/featurise/assign-probe" >> "$log" 2>&1; \
-    g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/superpose-probe.cpp" \
-      -o "$here/cpp/rfd4p/featurise/superpose-probe" >> "$log" 2>&1; \
-    g++ -std=c++17 -O2 -ffp-contract=off "$here/cpp/rfd4p/featurise/featurise.cpp" -ldl -o "$rfbin.building" \
+      -o "$here/cpp/rfd4p/featurise/assign-probe" >> "$log" 2>&1 \
+    && g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/superpose-probe.cpp" \
+      -o "$here/cpp/rfd4p/featurise/superpose-probe" >> "$log" 2>&1 \
+    && g++ -std=c++17 -O2 -ffp-contract=off "$here/cpp/rfd4p/featurise/featurise.cpp" -ldl -o "$rfbin.building" \
       >> "$log" 2>&1 \
     && g++ -std=c++17 -O2 -ffp-contract=off -DRFD4P_FEATURISE_NO_MAIN \
-         -c "$here/cpp/rfd4p/featurise/featurise.cpp" -o "$here/cpp/rfd4p/featurise/featurise.o" \
+         -c "$here/cpp/rfd4p/featurise/featurise.cpp" -o "$rfobj.building" \
          >> "$log" 2>&1 \
-    && mv "$rfbin.building" "$rfbin" && echo "$rfstamp" > "$rfbin.stamp" \
+    && mv "$rfbin.building" "$rfbin" && mv "$rfobj.building" "$rfobj" && echo "$rfstamp" > "$rfbin.stamp" \
     && echo "built rfd4p-featurise" >> "$log" \
-    || { echo "FAILED rfd4p-featurise" >> "$log"; exit 1; } ) &
+    || { echo "FAILED rfd4p-featurise" >> "$log"; echo failed > "$rfbin.stamp"; exit 1; } ) &
   pids+=($!)
 fi
 # (no GPU: the featurisers still build, the ports cannot)
@@ -195,8 +208,9 @@ for port in "${ports[@]}"; do
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
-  stamp="$arch split$nvccsplit $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
-    $(includes "$here/$port"/src/*.cu "${extra[@]}") | sha256sum | cut -c1-16)"
+  mapfile -t inc_files < <(includes "$here/$port"/src/*.cu ${extra[@]+"${extra[@]}"})
+  stamp="$arch split$nvccsplit $rpath_dir ${cupti[*]+${cupti[*]}} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
+    ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
     echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2; exit 1; fi
@@ -215,16 +229,17 @@ for port in "${ports[@]}"; do
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu" "$here"/af3/src/flash90*.cu "$here"/af3/src/opmfused90_tu.cu)
   # (a port's units side by side, as many at once as the machine has cores: AF3's Hopper kernels are twenty of them, each
   # empty for another card)
+  objs=(); for x in ${others[@]+"${others[@]}"}; do objs+=("$out.$(basename "$x" .cu).o"); done
   ( cd "$here/$port" && {
       subpids=(); cores=$(nproc 2>/dev/null || echo 2)
-      $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+      $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} -c src/$port.cu \
         -o "$out.o" >> "$log" 2>&1 & subpids+=($!)
       for x in ${others[@]+"${others[@]}"}; do
         while [ "$(jobs -rp | wc -l)" -ge "$cores" ]; do sleep 0.2; done
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
         case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; esac
-        $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast "${cupti[@]}" \
+        $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
           ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 & subpids+=($!)
       done
       subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]
@@ -233,7 +248,7 @@ for port in "${ports[@]}"; do
          [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
          grep -q "FAILED rfd4p-featurise" "$log" 2>/dev/null && [ "$port" = rfd4p ] && { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
          sleep 1; done \
-    && nvcc ${archflags/--threads 0/} "$out.o" $(for x in ${others[@]+"${others[@]}"}; do printf '%s ' "$out.$(basename "$x" .cu).o"; done) "${link[@]}" -lcublas -lcublasLt -ldl "${rpath[@]}" -o "$out.building" >> "$log" 2>&1 \
+    && nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1 \
     && rm -f "$out.o" "$out".*.o && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
     || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
   pids+=($!)
