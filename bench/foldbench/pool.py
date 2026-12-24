@@ -23,14 +23,18 @@ def _score_key(raw):
     return -v if math.isfinite(v) else math.inf
 
 
-def top(run):
+def top(run, listed=None):
     """(target, chain, chain) -> DockQ in the one sample the model ranks first of the target (ties: the lowest seed, then
-    sample); an interface that sample has no score for is reported, never taken from another sample"""
+    sample); an interface that sample has no score for is reported, never taken from another sample, and so is every
+    interface of a target none of whose samples has a finite ranking score. Every interface the run lists is added to `listed`"""
     best, out, seen = {}, {}, set()
     with open(os.path.join(run, "eval/run/prediction_reference.csv")) as fp:
         for r in csv.DictReader(fp):
             rank = (_score_key(r["ranking_score"]), int(float(r["seed"])), int(float(r["sample"])))
             if r["pdb_id"] not in best or rank < best[r["pdb_id"]]: best[r["pdb_id"]] = rank
+    unranked = sorted(t for t, rank in best.items() if rank[0] == math.inf)
+    for t in unranked: del best[t]      # (no sample of it has a finite score: the model ranked none first, so none stands in)
+    if unranked: print(f"  {os.path.basename(os.path.normpath(run))}: {len(unranked)} targets without a finite ranking score, counted as unscored: {unranked[:4]}")
     for f in FILES:
         p = os.path.join(run, "eval/run/raw", f)
         if not os.path.exists(p): continue
@@ -42,6 +46,7 @@ def top(run):
                 if r["dockq_score"]:
                     v = float(r["dockq_score"])
                     if math.isfinite(v) and 0 <= v <= 1: out[k] = v
+    if listed is not None: listed |= seen
     if seen - out.keys(): print(f"  {os.path.basename(os.path.normpath(run))}: no DockQ in the top sample for {len(seen - out.keys())} interfaces: {sorted(seen - out.keys())[:4]}")
     return out
 
@@ -52,12 +57,15 @@ def main(pairs):
         a, b = p.split(":")
         a, b = a.split(","), b.split(",")
         if len(a) != len(b): sys.exit(f"{p}: as many default runs as mode runs")
-        A, B = ({k + (i,): v for i, r in enumerate(rs) for k, v in top(r).items()} for rs in (a, b))
+        listed = [set() for _ in a]      # (each seed's interfaces, in either run)
+        A, B = ({k + (i,): v for i, r in enumerate(rs) for k, v in top(r, listed[i]).items()} for rs in (a, b))
         b = os.path.normpath(b[0])
         keys = sorted(A.keys() | B.keys())
         if not A.keys() & B.keys(): sys.exit(f"{p}: no interface scored in both")
         if len(keys) != len(A.keys() & B.keys()):         # (an unscored one is no acceptable one: dropping it would hide a loss)
             print(f"  {os.path.basename(b)}: {len(keys) - len(A.keys() & B.keys())} interfaces scored in one run only, counted as not acceptable in the other")
+        neither = {k + (i,) for i, ks in enumerate(listed) for k in ks} - set(keys)
+        if neither: print(f"  {os.path.basename(b)}: {len(neither)} interfaces scored in neither run, left out: {sorted(neither)[:4]}")
         targets = sorted({k[0] for k in keys}); at = {t: i for i, t in enumerate(targets)}
         x = np.zeros((len(targets), 3))                       # interfaces, acceptable by default, acceptable in the mode
         for k in keys: x[at[k[0]]] += (1, A.get(k, 0) >= CUT, B.get(k, 0) >= CUT)

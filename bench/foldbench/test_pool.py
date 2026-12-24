@@ -54,6 +54,17 @@ class PoolTopTests(unittest.TestCase):
             got = pool.top(run + os.sep)
             self.assertEqual(got, {("8abc", "A", "B"): 0.60})
 
+    def test_target_without_a_finite_ranking_is_unscored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, listed = os.path.join(tmp, "mode-run"), set()
+            _write_run(
+                run,
+                ref_rows=[["8abc", "0", "0", "nan"], ["8abc", "1", "0", ""], ["8xyz", "0", "0", "0.90"]],
+                raw_rows=[["8abc", "A", "B", "0", "0", "0.30"], ["8xyz", "A", "B", "0", "0", "0.60"]],
+            )
+            self.assertEqual(pool.top(run, listed), {("8xyz", "A", "B"): 0.60})
+            self.assertEqual(listed, {("8abc", "A", "B"), ("8xyz", "A", "B")})
+
 
 if __name__ == "__main__":
     unittest.main()
