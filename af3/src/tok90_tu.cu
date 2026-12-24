@@ -47,7 +47,7 @@ namespace tk90 {
 void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
             float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
             bool* ranOut, cudaStream_t stream, bool usePdl, bool approx, bool v512,
-            const uint8_t* vt8, float vt8Scale, bool* vt8RanOut, const uint8_t* qk8) {
+            const uint8_t* vt8, float vt8Scale, bool* vt8RanOut, const uint8_t* qk8, bool biasE8) {
   gStream = stream; gPdl = usePdl;
   TOK90_E8 = e8;
   TOK90_BIASPRE = biasPre;
@@ -59,10 +59,11 @@ void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out,
   TOK90_VT8_SCALE = vt8Scale;
   TOK90_VT8_RAN = false;
   TOK90_QK8 = qk8;
+  TOK90_BIAS_E8 = biasE8;
   TOK90_RAN = false;
   if (qkv) run<true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   else     run<false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
-  TOK90_VT8 = nullptr; TOK90_VT8_SCALE = 0.f; TOK90_QK8 = nullptr;
+  TOK90_VT8 = nullptr; TOK90_VT8_SCALE = 0.f; TOK90_QK8 = nullptr; TOK90_BIAS_E8 = false;
   if (ranOut) *ranOut = TOK90_RAN;
   if (vt8RanOut) *vt8RanOut = TOK90_VT8_RAN;
 }

@@ -926,6 +926,7 @@ static int foldMain(int argc, char** argv) {
     MEM_PHASE = "diffusion";
     LEVER_FLOOR = 0;
     releaseScratch();
+    DIFF_BIAS_E8_ROWS5 = (seedGroups[gi].size() * (size_t)samples == 5);
     // on a card short of room the trunk's pair waits in host memory from here to the confidence head: the
     // streamed preparation reads it a chunk of rows at a time and the sampler not at all
     // (only where the preparation streams: the f16 path, and an encoder that takes the pair's projection)
@@ -1514,6 +1515,7 @@ static int foldMain(int argc, char** argv) {
     }
     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
     df.preSingle = df.preSnProj = nullptr;
+    DIFF_BIAS_E8_ROWS5 = false;
     pvRedo = pvOverflow;
     if (pvOverflow) --gi;      // (the same group again)
     releaseScratch();      // the next fold's trunk starts from the card it had
