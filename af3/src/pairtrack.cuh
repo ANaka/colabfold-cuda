@@ -1347,6 +1347,9 @@ inline bool triangle256Dual(float* pair, const float* mask, int n, int np8,
   tri90::triOutDual(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".");
   return false;
 }
+#ifndef LF_TRI64_WIDE_SM89
+#define LF_TRI64_WIDE_SM89 1
+#endif
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {
@@ -1443,7 +1446,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // Template-stack C=64 triangles on Hopper via fused wide BF16 path (AF3_TRI64_WIDE=0 restores unfused).
     static const bool tri64Wide = true;
     bool wide = HW == C && ((C != 128 && wideTriWidth(C)) || (C == 128 && !narrowFused) ||
-                            (C == 64 && tri64Wide && hopperKernels())) && fitsSmem(wideTriFitsSmem(C));
+                            (C == 64 && tri64Wide && (hopperKernels() || (LF_TRI64_WIDE_SM89 && ccOf() == 89)))) && fitsSmem(wideTriFitsSmem(C));
     if (n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
       // contraction into f32, then the centre norm, the output projection, the gate and the residual
