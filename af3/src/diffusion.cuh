@@ -3142,7 +3142,11 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
       size_t held = 0;
       for (auto& [k, v] : SCRATCH) if (!k.compare(0, 5, "dt.bh")) held += v.second;
       const size_t need = (size_t)tc.nblocks * heads * n * tc.stride * 2;
-      if (lever("diff.biasesHeld", need > held ? need - held : 0)) {
+      // (asked before the encoder's pair projection, 16 channels in f32, and the encoder's and decoder's own buffers exist, which the
+      // streamed preparation makes first - 1.8 GB beside it at 2,560 tokens, by the atom: 4,096 tokens in 24 GB took every block's biases
+      // and ran out in the decoder. Without the room for all of it the streamed preparation asks again, of what is left)
+      const size_t after = pairs * 16 * 4 + (size_t)n * 720000;
+      if (roomFor((need > held ? need - held : 0) + after) && lever("diff.biasesHeld", need > held ? need - held : 0)) {
         tc.perSuper = perSuper; tc.heads = heads; tc.Cz = Cz;
         tc.pairLogits.assign(tc.nblocks, nullptr);
         tc.biasHalf.assign(tc.nblocks, nullptr);
