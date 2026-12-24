@@ -591,8 +591,21 @@ inline bool tokUse2x2(int n, int heads, size_t rows, int sms) {
 inline bool tokUseR3_400(int n, int heads, size_t rows, int sms) {
   return tokR3Env() && tokR3_400Env() && sms >= 132 && rows == 5 && heads == 16 && n >= 385 && n <= 400;
 }
+// (fable #824: the four-query-tile one-wave kernel also with a FULL last key tile. tok90R4_128ctaK<.., FT> keeps stage 3 as a
+//  fourth 64-key stage (keys >= n masked, the tensor maps clip at n) where the compact form holds a 16-key tile, so the window
+//  is no longer "193..208" but "four query tiles": 193..256. Same block deal: 128 blocks, one an SM, at most three warpgroups
+//  a block, where the generic two-query form has four on its busiest SMs. Bytes equal to the generic kernel in the plain
+//  modes and wherever the S192 route is off. The S192 + ONES route of the window is NOT extended to the new range by default:
+//  AF3_TOK_R4_FULL_S192=1 does that at level 2 only and changes bytes there (needs the paired gate).
+//  AF3_TOK_R4_FULL=0: off, 193..208 as before. The full-tail form exists only in the 128-block kernel, so the extension
+//  requires AF3_TOK_R4_128 on (ChatGPT's review: the legacy 80-block body cannot cover a long tail).)
+inline bool tokR4FullEnv()     { static const bool v = !(getenv("AF3_TOK_R4_FULL") && !atoi(getenv("AF3_TOK_R4_FULL"))); return v; }
+inline bool tokR4FullS192Env() { static const bool v = getenv("AF3_TOK_R4_FULL_S192") && atoi(getenv("AF3_TOK_R4_FULL_S192")) > 0; return v; }
+inline bool tokR4_128Env()     { static const bool v = !(getenv("AF3_TOK_R4_128") && atoi(getenv("AF3_TOK_R4_128")) <= 0); return v; }
+inline bool tokR4LongTail(int n) { return (n + 63) / 64 == 4 && n - 3 * 64 > 16; }   // four 64-key tiles, more than 16 keys in the last
 inline bool tokUseR4_200(int n, int heads, size_t rows, int sms) {
-  return tokR4_200Env() && sms >= 132 && rows == 5 && heads == 16 && n >= 193 && n <= 208;
+  return tokR4_200Env() && sms >= 132 && rows == 5 && heads == 16 && (n + 63) / 64 == 4 &&
+         (!tokR4LongTail(n) || (tokR4FullEnv() && tokR4_128Env()));
 }
 inline bool tokS192On() {
   static const bool on = !(getenv("AF3_TOK_S192") && !atoi(getenv("AF3_TOK_S192")));
@@ -614,7 +627,7 @@ inline bool tokV256Eligible(int n, int heads, size_t rows) {
   if (tokUse2x2(n, heads, rows, sms) && n <= 1408)
     return tokPvHaccEnv() && tok192aEnv() && tok2x2PipeEnv() >= 1;
   if (tokUseR4_200(n, heads, rows, sms) || tokUseR3_400(n, heads, rows, sms))
-    return tokS192ShortOn();
+    return tokS192ShortOn() && (!tokR4LongTail(n) || (tokR4FullS192Env() && lfmath::allowApprox2()));   // (#824: see tokR4FullEnv)
   return false;
 #endif
 }
@@ -3192,7 +3205,7 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
 //  reserved a row, 16-B chunk c of row r at chunk c ^ (r & 7), the two spare chunks untouched (patches/fable-tma96.cu), which is
 //  the layout an SW128 descriptor reads: QK takes the three K slices at +0 / +2 / +4, and PV is ONE m64n48 wgmma instead of
 //  n32 + n16. A tile then holds 8,192 B (tail 2,048 B) of shared memory for 6,144 (1,536) B of data.)
-template <bool W = false> struct LayR4_128T {
+template <bool W = false, bool FT = false> struct LayR4_128T {   // (fable #824, FT: stage 3 is a full 64-key stage)
   static constexpr int BIAS_T = BQ * 16 * 2;                     // 2,048 B
   static constexpr int PL32_T = 16 * 32 * 2;                     // 1,024 B
   static constexpr int PL16_T = 16 * 16 * 2;                     //   512 B
@@ -3200,7 +3213,7 @@ template <bool W = false> struct LayR4_128T {
   static constexpr int KVP    = W ? 64 * 128 : KV_B;             // shared memory a K or V tile holds: 8,192 / 6,144 B
   static constexpr int KVP_T  = W ? 16 * 128 : KV_T;             //                       the tail's: 2,048 / 1,536 B
   static constexpr int STAGE  = 3 * BIAS_B + 2 * KVP;            // 36,864 B (>= BIAS_B + 4*KV_B = 32,768 B); W: 40,960 B
-  static constexpr int TAIL   = 3 * BIAS_T + 2 * KVP_T;          //  9,216 B (>= BIAS_T + 4*KV_T =  8,192 B); W: 10,240 B
+  static constexpr int TAIL   = FT ? STAGE : 3 * BIAS_T + 2 * KVP_T;   //  9,216 B (>= BIAS_T + 4*KV_T =  8,192 B); W: 10,240 B; FT: a full stage
   static constexpr int OFF_T3 = 3 * STAGE;                       // 110,592 B
   static constexpr int QGS    = OFF_T3 + TAIL;                   // 119,808 B
   static constexpr int GGS    = QGS + 3 * KV_B;                  // 138,240 B
@@ -3211,19 +3224,22 @@ template <bool W = false> struct LayR4_128T {
 };
 using LayR4_128 = LayR4_128T<false>;
 static_assert(LayR4_128::BYTES <= 232448 && LayR4_128T<true>::BYTES <= 232448, "tok90R4_128ctaK smem");
+static_assert(LayR4_128T<false, true>::BYTES <= 232448 && LayR4_128T<true, true>::BYTES <= 232448, "tok90R4_128ctaK full-tail smem");
+static_assert(LayR4_128T<true, true>::QGS % 1024 == 0, "tok90R4_128ctaK full-tail: stage 3 ends on a 1,024-B boundary");
 static_assert(LayR4_128T<true>::STAGE % 1024 == 0 && LayR4_128T<true>::OFF_T3 % 1024 == 0 && (3 * LayR4_128T<true>::BIAS_T) % 1024 == 0,
               "tok90R4_128ctaK: SW128 K / V tiles need 1,024-B aligned bases");
 
 // (fable #780, T80: keys 128..207 as ONE 80-key stage, three steps instead of four; S192 + ONES one-box form only. AF3_TOK_T80=0: off)
-template <bool E8, int AP_MODE = 0, bool W128 = false, bool T80 = false>
+template <bool E8, int AP_MODE = 0, bool W128 = false, bool T80 = false, bool FT = false>
 __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const __grid_constant__ R2TailParams p) {
+  static_assert(!FT || !T80, "tok90R4_128ctaK: the full-tail form has no 80-key merged stage");
   constexpr bool APPROX = (AP_MODE > 0);
   constexpr bool S192 = (AP_MODE >= 2);
   constexpr bool ONES = (AP_MODE >= 2);
   constexpr bool PV_HACC = S192;
 #if LF_FL90
   static_assert(!W128 || AP_MODE == 0 || AP_MODE == 2, "tok90R4_128ctaK: the one-box K / V form is built for the plain and the S192 + ONES paths");
-  using L = LayR4_128T<W128>;
+  using L = LayR4_128T<W128, FT>;
   constexpr int Wd = 16 * D;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
@@ -3257,13 +3273,14 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
     if constexpr (W128) {
       // the eight ones of every V row live in the row's spare chunk (logical chunk 6 -> chunk 6 ^ (row & 7)); TMA leaves it alone
       const int nV = shareKV ? 1 : nAct;
-      for (int idx = tid; idx < nV * 208; idx += L::THREADS) {
-        const int sv = idx / 208, rr = idx - sv * 208;
+      constexpr int VROWS = FT ? 256 : 208;   // (#824: V rows that carry ones; the full-tail form has four full stages)
+      for (int idx = tid; idx < nV * VROWS; idx += L::THREADS) {
+        const int sv = idx / VROWS, rr = idx - sv * VROWS;
         int rowV; uint32_t base;
         if (M80 && rr >= 128) {
           rowV = rr - 128;
           base = k80(sv) + (uint32_t)K80;
-        } else if (rr < 192) {
+        } else if (rr < (FT ? 256 : 192)) {
           rowV = rr & 63;
           base = (uint32_t)((rr >> 6) * L::STAGE + (shareKV ? 3 * BIAS_B : BIAS_B + sv * 2 * L::KVP) + L::KVP);
         } else {
@@ -3323,6 +3340,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
     }
   };
   auto issueTailKV = [&](bool needBias) {
+    if constexpr (FT) { issueFullKV(3, needBias); return; }   // (#824: stage 3 as a full stage; the maps clip at n, the rest arrives as zeros)
     const uint32_t stT = su(smem) + (uint32_t)L::OFF_T3;
     if (needBias) {
       barExpect(full + 3, tailStageBytes);
@@ -3383,7 +3401,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     if (bPre) {
 #pragma unroll
-      for (int t = 0; t < 3; ++t) {
+      for (int t = 0; t < (FT ? 4 : 3); ++t) {
         const uint32_t st = su(smem) + (uint32_t)(t * L::STAGE);
         barExpect(full + t, fullStageBytes);
         if (shareKV) {
@@ -3394,6 +3412,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
           tma3(st, &p.mb, full + t, t * BK, 2 * BQ, h);
         }
       }
+      if constexpr (!FT) {
       const uint32_t stT = su(smem) + (uint32_t)L::OFF_T3;
       barExpect(full + 3, tailStageBytes);
       if constexpr (M80) {
@@ -3411,6 +3430,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
         tma3(stT + 2 * L::BIAS_T, &p.mbT, full + 3, 3 * BK, 3 * BQ, h);
       } else {
         tma3(stT, &p.mbT, full + 3, 3 * BK, 2 * BQ, h);
+      }
       }
     }
   }
@@ -3497,12 +3517,14 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
         S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
       }
     }
-    if constexpr (keys < BK) {
+    if constexpr (keys < BK || FT) {
+      if (keys < BK || t == 3) {   // (#824: the full-tail form masks keys >= n in stage 3, as the compact tile does)
 #pragma unroll
-      for (int nb = 0; nb < keys / 8; ++nb) {
-        const int jg = t * BK + nb * 8 + tig * 2;
-        if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
-        if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+        for (int nb = 0; nb < keys / 8; ++nb) {
+          const int jg = t * BK + nb * 8 + tig * 2;
+          if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
+          if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+        }
       }
     }
     fenceR(S); wgFence();
@@ -3648,7 +3670,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   acc.fence();
   if constexpr (S192) pvFromS192(S1, st1, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
   else { softmaxAndScale(S1, 1); issuePVAndSumL(S1, st1); }
-  uint32_t S3[4];
+  uint32_t S3[FT ? 16 : 4];
   if constexpr (M80) {
     barWait(full + 2, 0);
     barWait(full + 3, 0);
@@ -3703,7 +3725,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   uint32_t ga[6], gb[6];
   float inv0, inv1;
   if constexpr (S192) {
-    if constexpr (!M80) pvFromS192(S3, st3, std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{});
+    if constexpr (!M80) pvFromS192(S3, st3, std::integral_constant<int, FT ? 64 : 16>{}, std::integral_constant<int, 0>{});
     barWait(gFull, 0);
 #pragma unroll
     for (int ks = 0; ks < 3; ++ks) {
@@ -3839,6 +3861,13 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
     auto go128 = [&](auto e8Tag, auto apTag) {
       constexpr bool E8 = decltype(e8Tag)::value;
       constexpr int AP = decltype(apTag)::value;
+      if (tokR4LongTail(n)) {   // (fable #824: more than 16 keys in the last tile -> the full-tail instance)
+        auto kf = tok90R4_128ctaK<E8, AP, false, false, true>;
+        static LF_TLS bool readyF = false;
+        if (!readyF) { CK(cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LayR4_128T<false, true>::BYTES)); readyF = true; }
+        pdlLaunch(kf, grid128, dim3(LayR4_128::THREADS), (size_t)LayR4_128T<false, true>::BYTES, pt);
+        return;
+      }
       auto k = tok90R4_128ctaK<E8, AP>;
       static LF_TLS bool ready128 = false;
       if (!ready128) {
@@ -3856,6 +3885,13 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
       R2TailParams pw = pt;
       pw.mq32  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
       pw.mq32T = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
+      if (tokR4LongTail(n)) {   // (fable #824: more than 16 keys in the last tile -> the full-tail one-box instance)
+        auto kf = tok90R4_128ctaK<E8, AP, true, false, true>;
+        static LF_TLS bool readyWF = false;
+        if (!readyWF) { CK(cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LayR4_128T<true, true>::BYTES)); readyWF = true; }
+        pdlLaunch(kf, grid128, dim3(LayR4_128::THREADS), (size_t)LayR4_128T<true, true>::BYTES, pw);
+        return;
+      }
       if constexpr (AP == 2) {
         // (fable #780: the 80-key last stage; not byte-identical to the four-stage form (the running peak is updated once for
         //  keys 128..207), so it lives in the level-2 instance only and has its own switch)

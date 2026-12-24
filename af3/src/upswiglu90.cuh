@@ -1284,6 +1284,143 @@ __device__ __forceinline__ void up8WriteMix(uint8_t* out, int live, int row, int
 }
 #endif
 
+// (#828: KITE #8010039308, DANIAL #8012123679 + #8012970991 idle __syncwarp(), adapted from ANaka 59dfc78a wide tile & PERM64 store)
+// Mode 4 on 132 SMs (T in 5185..5632, L=1037..1126): each CTA processes 192 + 192 + 128 rows x 256 cols, reloading W per band.
+struct HeightP {
+  CUtensorMap tmX, tmW256, tmX128;
+  uint8_t* out8;
+  int live;
+  float scIn, scOut;
+};
+constexpr int heightBytes = 4 * (192 + 256) * 128 + 256;
+static_assert(heightBytes <= 232448, "upSwigluE8HeightK smem");
+
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+template <int O> __device__ __forceinline__ uint2 heightGroup8(const float* a, float hs, float cc) {
+  auto sv = [&](float x, float y) {
+    const float v = x * cc;
+    return fmaf(tanhf_(x * hs), v, v) * y;
+  };
+  auto pair = [&](int i) { return (uint32_t)pack_e4m3x2(sv(a[i], a[i + 16]), sv(a[i + 1], a[i + 17])); };
+  return make_uint2(pair(O) | (pair(O + 4) << 16), pair(O + 8) | (pair(O + 12) << 16));
+}
+struct HeightAcc {
+  float lo[64], hi[64];
+};
+template <int O>
+__device__ __forceinline__ void heightStore(const HeightP& p, int row, int nt, int tig, const HeightAcc& acc, float hs, float cc) {
+  if (row >= p.live) return;
+  uint8_t* d = p.out8 + (size_t)row * 1536 + nt * 128 + tig * 16;
+  const uint2 x = heightGroup8<O>(acc.lo, hs, cc);
+  const uint2 y = heightGroup8<O>(acc.lo + 32, hs, cc);
+  const uint2 z = heightGroup8<O>(acc.hi, hs, cc);
+  const uint2 w = heightGroup8<O>(acc.hi + 32, hs, cc);
+  *reinterpret_cast<uint4*>(d) = make_uint4(x.x, x.y, y.x, y.y);
+  *reinterpret_cast<uint4*>(d + 64) = make_uint4(z.x, z.y, w.x, w.y);
+}
+#endif
+
+template <int KFIX> __global__ void __launch_bounds__(512, 1) upSwigluE8HeightK(const __grid_constant__ HeightP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  static_assert(KFIX == 768, "upSwigluE8HeightK KFIX=768");
+  constexpr int AB = 192 * 128, BB = 256 * 128, ST = 4;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* A = sm;
+  uint8_t* B = sm + ST * AB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(B + ST * BB);
+  uint64_t* empty = full + ST;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int c = (int)blockIdx.x;
+  if (c >= 132) return;
+  const int strip = c % 11, nt = c / 11;
+  constexpr int tiles = 3;
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n" :: "l"(&p.tmX), "l"(&p.tmW256), "l"(&p.tmX128));
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 12); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+  if (wg == 3) {
+    setmaxnreg_dec<32>();
+    if (tid != 384) return;
+    unsigned u = 0;
+#pragma unroll 1
+    for (int tile = 0; tile < tiles; ++tile) {
+      const bool tail = tile == 2;
+      const int m = tail ? 4224 + 128 * strip : 2112 * tile + 192 * strip;
+      const CUtensorMap* X = tail ? &p.tmX128 : &p.tmX;
+#pragma unroll 1
+      for (int k = 0; k < KFIX / 128; ++k, ++u) {
+        const unsigned slot = u & 3;
+        if (u >= ST) mbar_wait(empty + slot, ((u >> 2) - 1) & 1);
+        mbar_expect(full + slot, BB + (tail ? 128 * 128 : AB));
+        tma_load_2d(B + slot * BB, &p.tmW256, full + slot, k * 128, nt * 256);
+        if (u == 0) { PDL_WAIT(); PDL_TRIGGER(); }
+        tma_load_2d(A + slot * AB, X, full + slot, k * 128, m);
+      }
+    }
+    return;
+  }
+  setmaxnreg_inc<160>();
+  const uint32_t a = smem_u32(A) + (uint32_t)wg * 64 * 128, b = smem_u32(B);
+  const int mine = wg + 1, next = (wg == 2 ? 1 : wg + 2);
+  const bool release = lane == 0;
+  if (wg) pp_bar_sync(mine, 256);
+  unsigned u = 0;
+#pragma unroll 1
+  for (int tile = 0; tile < tiles; ++tile) {
+    const bool tail = tile == 2;
+    const int m = tail ? 4224 + 128 * strip : 2112 * tile + 192 * strip;
+    const bool active = !tail || wg < 2;
+    HeightAcc acc;
+    auto chunk = [&](auto scale) {
+      constexpr int sd = decltype(scale)::value;
+      const unsigned s = u & 3;
+      mbar_wait(full + s, (u >> 2) & 1);
+      if (active) {
+        const uint64_t da = desc_sw128(a + s * AB), db = desc_sw128(b + s * BB);
+        wgmma_fence();
+        const uint64_t db1 = db + 1024;
+        auto& a0 = acc.lo;
+        auto& a1 = acc.hi;
+        wgmma_ss_n128k32_e4m3<sd>(a0, da + 0, db + 0);
+        wgmma_ss_n128k32_e4m3<sd>(a1, da + 0, db1 + 0);
+        wgmma_ss_n128k32_e4m3<1>(a0, da + 2, db + 2);
+        wgmma_ss_n128k32_e4m3<1>(a1, da + 2, db1 + 2);
+        wgmma_ss_n128k32_e4m3<1>(a0, da + 4, db + 4);
+        wgmma_ss_n128k32_e4m3<1>(a1, da + 4, db1 + 4);
+        wgmma_ss_n128k32_e4m3<1>(a0, da + 6, db + 6);
+        wgmma_ss_n128k32_e4m3<1>(a1, da + 6, db1 + 6);
+        wgmma_commit();
+      }
+      ++u;
+    };
+    auto pair = [&](auto scale, bool last) {
+      chunk(scale);
+      chunk(std::integral_constant<int, 1>{});
+      if (active) wgmma_wait1();
+      else __syncwarp();  // All idle lanes finish both parity waits before lane 0 releases either slot.
+      if (release) mbar_arrive(empty + ((u - 2) & 3));
+      if (!last || wg < 2 || !tail) pp_bar_arrive(next, 256);
+      if (active) wgmma_wait0();
+      if (release) mbar_arrive(empty + ((u - 1) & 3));
+      if (!last) pp_bar_sync(mine, 256);
+    };
+    pair(std::integral_constant<int, 0>{}, false);
+    pair(std::integral_constant<int, 1>{}, false);
+    pair(std::integral_constant<int, 1>{}, true);
+    if (active) {
+      const int row = m + 64 * wg + 16 * wiw + (lane >> 2);
+      const float hs = 0.5f * p.scIn, cc = 0.5f * p.scIn * p.scIn * p.scOut;
+      heightStore<0>(p, row, nt, lane & 3, acc, hs, cc);
+      heightStore<2>(p, row + 8, nt, lane & 3, acc, hs, cc);
+    }
+    if (!tail) pp_bar_sync(mine, 256);
+  }
+#endif
+}
+
 // Pure 192x256 persistent FP8 ZeroY SwiGLU (3 consumer WGs + 1 TMA producer WG, PP on, AllWarps=true, PERM64 mode-2).
 // Beats 128x256 & 192x192 wherever w192x256 <= 2 && w192x256 < min(w256, w192) (e.g. S=11 1w vs 2w, S=17..22 2w vs 3w).
 template <int KFIX = 768>
@@ -3349,6 +3486,17 @@ inline int up8MixPlan(int T, int K, int Hd, int sms, int& outW, int& outS, int& 
   }
   return 0;
 }
+// (fable #821, form found by KITE: the hole between the 2-WG form and the forms above. The 2-WG form's 128-row tiles fit two
+//  blocks an SM only up to 11 strips x 24 = 264 blocks; from there (1,409 rows on 132 SMs) it starts a second round, while the
+//  192 x 192 one-wave form (mode 3's pack, 8 x 16 = 128 blocks up to 1,536 rows) fits. A rule on tile fit, no length:
+//  1,409..1,536 rows on 132 SMs = 282..307 tokens x 5. OB0 8a2 diffusion on a GH200, 290 / 305 tokens: 245.4 -> 233.7 and
+//  248.3 -> 235.5 ms (-4.8 / -5.1 %), same bytes; the 256 x 192 form (96 blocks) gives half of that there. Only measured on
+//  132 SMs and at Hd 1536, so only there (ChatGPT: another Hd would admit other rows). AF3_UP8_OW192_LOW=0 off)
+inline bool ow192LowOn() { static const bool on = !(getenv("AF3_UP8_OW192_LOW") && !atoi(getenv("AF3_UP8_OW192_LOW"))); return on; }
+inline bool ow192LowTakes(int T, int K, int Hd, int sms) {
+  return ow192LowOn() && sms >= 132 && K == 768 && Hd == 1536 &&
+         ((T + 127) / 128) * (Hd / 64) > 2 * sms && ((T + 191) / 192) * (Hd / 96) <= sms;
+}
 inline int packMode8(int T, int K, int Hd, const void* out8, bool allowPers = true) {
   static const int ctMode = getenv("AF3_UPSW8_CT") ? atoi(getenv("AF3_UPSW8_CT")) : 1;
   static const bool up8_256 = !(getenv("AF3_UP8_256") && !atoi(getenv("AF3_UP8_256")));
@@ -3356,8 +3504,9 @@ inline int packMode8(int T, int K, int Hd, const void* out8, bool allowPers = tr
   // (the one-wave 128 x 192 form, mode 3's pack: where its tiles fit the SMs and the 2-WG form's do not - 200 tokens x 5)
   const bool ow128 = ow128On() && K == 768 && T > 448 && ((T + 127) / 128) * (Hd / 96) <= smsP && ((T + 127) / 128) * (Hd / 64) > smsP;
   if (ctMode > 0 && UPSW_OPT && perm32On() && allowPers && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 &&
-      (((uintptr_t)out8 & 15) == 0) && (ctMode >= 2 ? T >= 960 : (T > 1536 || ow128 || ow256Takes(T, K, Hd, smsP)))) {
+      (((uintptr_t)out8 & 15) == 0) && (ctMode >= 2 ? T >= 960 : (T > 1536 || ow128 || ow256Takes(T, K, Hd, smsP) || ow192LowTakes(T, K, Hd, smsP)))) {
     if (ow256Takes(T, K, Hd, smsP)) return 3;
+    if (ow192LowTakes(T, K, Hd, smsP)) return 3;   // (#821: the 192 x 192 one-wave form; launchCtE8 takes it when its tiles fit the SMs)
     if (up8_256 && K == 768 && (Hd & 127) == 0) {
       static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
       int mw = 0, ms = 0, mp = 0;
@@ -3607,7 +3756,33 @@ inline void launchCtE8_128x256(const uint8_t* x8, const uint8_t* w8, uint8_t* ou
     }
     return;
   }
-  PParams p{};
+  // (#828: KITE/DANIAL/ANaka 192+192+128 height schedule on 132 SMs, T in 5185..5632; zero overlap with #822)
+  static const bool up8Height = !(getenv("AF3_UP8_HEIGHT") && !atoi(getenv("AF3_UP8_HEIGHT")));
+  if (up8Height && T >= 5185 && T <= 5632 && K == 768 && Hd == 1536 && sms == 132 && (((uintptr_t)out8 & 15) == 0)) {
+    static LF_TLS const bool fitsH = [] {
+      int dev, major, capacity;
+      CK(cudaGetDevice(&dev));
+      CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+      CK(cudaDeviceGetAttribute(&capacity, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+      return major == 9 && capacity >= heightBytes;
+    }();
+    if (fitsH) {
+      HeightP q{};
+      makeMap2D128(&q.tmW256, w8, 2 * Hd, K, 256, 128);
+      makeMap2D128(&q.tmX, x8, T, K, 192, 128);
+      makeMap2D128(&q.tmX128, x8, T, K, 128, 128);
+      q.out8 = out8; q.live = T; q.scIn = scIn; q.scOut = scOut;
+      static LF_TLS bool readyH = false;
+      if (!readyH) {
+        CK(cudaFuncSetAttribute(upSwigluE8HeightK<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, heightBytes));
+        readyH = true;
+      }
+      if (pdl8) pdlLaunch(upSwigluE8HeightK<768>, dim3(132), dim3(512), heightBytes, q);
+      else upSwigluE8HeightK<768><<<132, 512, heightBytes, STREAM>>>(q);
+      return;
+    }
+  }
+    PParams p{};
   makeMap2D128(&p.tmW, w8, 2 * Hd, K, 256, 128);
   makeMap2D128(&p.tmX, x8, T, K, 128, 128);
   p.out8 = out8; p.T = T; p.Hd = Hd; p.K = K; p.scIn = scIn; p.scOut = scOut;
@@ -3793,7 +3968,9 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
       }
     }
     if (hyb1000 && Hd == 1536 && KFIX == 768 && w256 >= 4) {
-      const int wideRows = (16 * m192 - 3 * sms + 3) / 4;
+      // (#827: generalize 3*sms -> (w256-1)*sms; keeps wideRows*12 <= sms so 132-SM w256==5 adds m192=34,35 = L=1268..1344)
+      static const bool hybGen = !(getenv("AF3_HYB_GEN") && !atoi(getenv("AF3_HYB_GEN")));
+      const int wideRows = (16 * m192 - (hybGen ? (w256 - 1) : 3) * sms + 3) / 4;
       if (wideRows >= 1 && wideRows * 12 <= sms && m192 > wideRows) {
         constexpr int smem3 = 4 * (192 * BK * 2 + 256 * BK * 2) + 128;
         static_assert(smem3 <= 232448, "upSwigluF16_Hyb192_256WsPersistK smem");

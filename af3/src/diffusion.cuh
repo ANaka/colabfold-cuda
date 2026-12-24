@@ -3865,10 +3865,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             //  AF3_QKVG8_TILE=0: 192 x 256; 1: 128 x 256; 2: 192 x 192; 3: 128 x 192)
             static const int q8TileEnv = getenv("AF3_QKVG8_TILE") ? atoi(getenv("AF3_QKVG8_TILE")) : -1;
             const int q8m192 = ((int)grows + 191) / 192, q8m128 = ((int)grows + 127) / 128, q8sms = dgemm90::smCount();
+            // (fable #826: where no form fits one wave - 192 x 256 holds 49,152 f32 accumulators, the SM's register file, so one wave ends
+            //  at q8m192 * 12 <= SMs - the busiest SM does two rounds whatever the tiling. Two rounds of 128 x 256 (32,768 outputs
+            //  each) are less than two of 192 x 192 (36,864) as long as they are still two: q8m128 * 12 <= 2 * SMs. Rows 2,113..2,816
+            //  on 132 SMs (423..563 tokens x 5): GH200 OB0 8a2 diffusion -0.9..-2.9 ms in 7 of 7 lengths (mean -0.5 %), same products,
+            //  same bytes. AF3_QKVG8_TWO128=0 off)
+            static const bool q8Two128 = !(getenv("AF3_QKVG8_TWO128") && !atoi(getenv("AF3_QKVG8_TWO128")));
             const int q8Tile = q8TileEnv >= 0 ? q8TileEnv
                              : q8m128 * 16 <= q8sms ? 3
                              : q8m128 * 12 <= q8sms ? 1
-                             : ((q8m192 * 12 <= q8sms && q8m192 * 16 > q8sms) ? 0 : 2);
+                             : (q8m192 * 12 <= q8sms && q8m192 * 16 > q8sms) ? 0
+                             : (q8Two128 && q8m192 * 12 > q8sms && q8m128 * 12 <= 2 * q8sms) ? 1 : 2;
             // (=4 where tok90 reads V^T: the mixed kernel's branch below with every tile e4m3; else the plain e4m3 projection, as =2)
             const bool vtTaken = tokV256 && tk90::vt8Takes(n, NS, heads);
             // (not where the plain e4m3 grid is ONE wave of 192 x 256 tiles and the mixed kernel's 192 x 192 tiles + V^T are two:
@@ -4075,7 +4082,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const int w192 = (m192 * 16 + sms - 1) / sms;
             const int w256 = ((((int)grows + 127) / 128) * 12 + sms - 1) / sms;
             const int w192x256 = (m192 * 12 + sms - 1) / sms;
-            const int hybW = (16 * m192 - 3 * sms + 3) / 4;
+            // (#827: generalize 3*sms -> (w256-1)*sms; matches upswiglu90.cuh)
+            static const bool hybGen = !(getenv("AF3_HYB_GEN") && !atoi(getenv("AF3_HYB_GEN")));
+            const int hybW = (16 * m192 - (hybGen ? (w256 - 1) : 3) * sms + 3) / 4;
             // (fable #755, ChatGPT #386, Claude q224) where the 192x192 form itself fits ONE round (m192 * 16 tiles on the
             // card: rows 1,409..1,536 on 132 SMs = 282-307 tokens at five samples) it is taken instead of the 192x256
             // form: 128 tiles of 192x192 against 96 of 192x256, a quarter less work on the busiest SM for the same
