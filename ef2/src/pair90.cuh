@@ -22,7 +22,7 @@ constexpr int STG_LD = 36, STG_WARP = 16 * STG_LD * 4;            // a warp's ep
 constexpr int O_SMEM = 2 * 64 * CZ * 2 + CZ * CZ * 2 + 2 * CZ * 4 + 128;   // the product tile, W_out resident, the centre norm's affine
 static_assert(O_SMEM <= 232448, "output kernel shared memory");
 
-struct TParams { CUtensorMap tm_w1, tm_w2, tm_o; const void* x; const float* gamma; const float* beta; long long P; int num_tiles; float eps; float inv; float inv2; void* dst; };   // inv2: W8's down projection, 1 / (4 x W2's scale)
+struct TParams { CUtensorMap tm_w1, tm_w2, tm_o; const void* x; const float* gamma; const float* beta; long long P; int num_tiles; float eps; float inv; float inv2; float swScale; void* dst; };   // inv2: W8's down projection, 1 / (swScale x W2's scale)
 struct OParams { CUtensorMap tm_x, tm_wo; const half* t2; void* pair; const float* gamma; const float* beta; int L, Lp, tiles_j, num_tiles; float eps; };
 
 #if LF_TRI90
@@ -316,7 +316,7 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
           if (j > 0) mbar_arrive(wEmpty + (w - 1) % T_NSLOT);
           mbar_arrive(wEmpty + s1);
         }
-        const float hinv = 0.5f * p.inv, hsi = 2.f * p.inv * p.inv;   // (p.inv is an exact power of 2: folded scales are bit-exact)
+        const float hinv = 0.5f * p.inv, hsi = 0.5f * p.swScale * p.inv * p.inv;   // (p.inv, swScale are exact powers of 2: folded scales are bit-exact)
         // the gated slice e4m3 at x4 (saturating at +-112) in the k32 fragment's registers
         uint32_t hf[2][4];
 #pragma unroll
@@ -542,7 +542,7 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
   float gm[8], bt[8];
 #pragma unroll
   for (int e = 0; e < 8; ++e) { gm[e] = sG[8 * lane + e]; bt[e] = sB[8 * lane + e]; }
-  const float hinv = 0.5f * p.inv, hsi = 2.f * p.inv * p.inv;   // (p.inv is an exact power of 2: folded scales are bit-exact)
+  const float hinv = 0.5f * p.inv, hsi = 0.5f * p.swScale * p.inv * p.inv;   // (p.inv, swScale are exact powers of 2: folded scales are bit-exact)
   uint32_t w = 0;
   for (int t = 0; t < nIter; ++t) {
     const long long row0 = ((long long)blockIdx.x + (long long)t * gridDim.x) * T_BM;
@@ -807,7 +807,7 @@ constexpr int G_OUT = 2048;                                     // a consumer wa
 constexpr int G_SMEM = 2 * 64 * CZ * 2 + BMT * CZ * 2 + G_NSLOT * G_SLOT + 8 * G_OUT + 4 * CZ * 4 + 256;   // (18 barriers: 144 bytes)
 static_assert(G_SMEM <= 232448, "gated output kernel shared memory");
 struct GParams { CUtensorMap tm_x, tm_z, tm_w, tm_o, tm_w8; const float *gi, *bi, *go, *bo; void* pair; int nr, nc, tiles_j, num_tiles; float eps, epsX;
-                 const __nv_bfloat16* dst; float invG, invP; };   // (triin90.cuh's grid(); dst: the residual's own pair where it is not the one read - chai-1's parallel updates)
+                 const __nv_bfloat16* dst; float invG, invP, cnScale; };   // (triin90.cuh's grid(); dst: the residual's own pair where it is not the one read - chai-1's parallel updates)
 #if LF_TRI90
 template <int OFF, int SD = 1>
 T90_DEVI void mma32r(float (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
@@ -1075,7 +1075,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
       fence_proxy_async();
       __syncwarp();
       if (lane == 0) mbar_arrive(xEmpty);
-      ln_regs8_p8(ex, sGo, sBo, lane, p.epsX);
+      ln_regs8_p8(ex, sGo, sBo, lane, p.epsX, p.cnScale);
     } else if constexpr (E8P) {
       uint32_t fxTmp[KS][4];
 #pragma unroll
@@ -1088,7 +1088,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
       fence_proxy_async();
       __syncwarp();
       if (lane == 0) mbar_arrive(xEmpty);
-      ln_regs8(ex, fxTmp, sGo, sBo, lane, p.eps);
+      ln_regs8(ex, fxTmp, sGo, sBo, lane, p.eps, p.cnScale);
     } else {
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
@@ -1254,20 +1254,23 @@ inline TransW& getTransW(const std::string& Tn, int TI, bool need8) {
 #ifndef LF_EF2_FULL_KEEP16
 #define LF_EF2_FULL_KEEP16 1
 #endif
-// The full ESMFold2 (the one with an MSA encoder) under --fp8 keeps the triangle's product and the pair transition in 16-bit; ESMFold2-Fast
-// takes both in FP8. 78 FoldBench complexes, 180 interfaces, eight seeds against the 16-bit default's eight: acceptable interfaces
-// +0.49 points [-0.65, +1.79] and mean DockQ +0.001 [-0.005, +0.008] so; both in FP8 -2.6 [-8.1, +1.2] and -0.024 (three seeds); the
-// transition alone in 16-bit -0.42 [-2.77, +1.41], the product alone -0.006 DockQ [-0.021, +0.009]. H100, 1,000 tokens, the trunk:
-// 16-bit 10.6 s, so 8.5 s, all FP8 6.3 s
-inline bool fullKeeps16() {
+#ifndef LF_EF2_PROD_CAL
+#define LF_EF2_PROD_CAL 1
+#endif
+// Full ESMFold2 (meta/msaBlocks > 0) under --fp8: with LF_EF2_PROD_CAL=1, runs full FP8 (E4M3 prod8 + W8 transition)
+// using wider centerNorm (x4) and SwiGLU (x0.5 trunk/lm/coda, x0.125 msaEncoder/confidence) E4M3 ranges plus pass-0 BF16
+// prod calibration (2^floor(log2(224/amax))) for passes 1..N. With --define=LF_EF2_PROD_CAL=0, falls back to 1ce20972's
+// 16-bit prod + W16 pair transition (fullKeeps16). ESMFold2-Fast and AF3 models are unchanged.
+inline bool isFullEf2() {
 #ifdef LF_EF2_BUILD
-  static const bool on = LF_EF2_FULL_KEEP16 && M.has("meta/msaBlocks") && M.meta("meta/msaBlocks") > 0;
-  return on;
+  return M.has("meta/msaBlocks") && M.meta("meta/msaBlocks") > 0;
 #else
   return false;
 #endif
 }
-inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true, float* dst = nullptr, int TI = tri90::TI) {
+inline bool fullProdCal() { return LF_EF2_PROD_CAL && isFullEf2(); }
+inline bool fullKeeps16() { return LF_EF2_FULL_KEEP16 && !LF_EF2_PROD_CAL && isFullEf2(); }
+inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true, float* dst = nullptr, int TI = tri90::TI, float swScale = 4.f) {
   const bool w8 = allowF8 && PAIR16 && fp8TriHopper() && !fullKeeps16();
   const TransW& tw = getTransW(Tn, TI, w8);
   using tc5a::map3;
@@ -1277,11 +1280,11 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
   p.tm_w2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw.w2, {(uint64_t)TI, (uint64_t)CZ, 1}, {(uint64_t)TI * 2, (uint64_t)CZ * TI * 2},
                  {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.x = pair; p.dst = dst == pair ? nullptr : dst; p.gamma = TRI90_F(Tn + "inputLayerNormScale"); p.beta = TRI90_F(Tn + "inputLayerNormOffset");
-  p.P = (long long)P; p.num_tiles = (int)((P + T_BM - 1) / T_BM); p.eps = 1e-5f; p.inv = 1.f;
+  p.P = (long long)P; p.num_tiles = (int)((P + T_BM - 1) / T_BM); p.eps = 1e-5f; p.inv = 1.f; p.swScale = swScale;
   // (the e4m3 up-projections where the card's FP8 forms are on - a bf16 pair on Hopper; --no-fp8 off)
   if (w8) {
     p.tm_w2 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w2e, {(uint64_t)TI, (uint64_t)CZ, 1}, {(uint64_t)TI, (uint64_t)CZ * TI}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
-    p.inv2 = 1.f / (4.f * tw.s2);
+    p.inv2 = 1.f / (swScale * tw.s2);
     p.tm_w1 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w1e, {(uint64_t)CZ, (uint64_t)2 * TI, 1}, {(uint64_t)CZ, (uint64_t)2 * TI * CZ}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.inv = 1.f / (16.f * tw.s1);
   }
@@ -1364,7 +1367,7 @@ inline int outputMode(int L) {
 #endif
   return 1;
 }
-inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn, float* dst = nullptr, float* output = nullptr) {
+inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn, float* dst = nullptr, float* output = nullptr, float cnScale = 16.f) {
   if (dst == pair) dst = nullptr;
   const int e8 = outputMode(L);
   const TriOutW& tw = getTriOutW(Tn, e8 != 0);
@@ -1404,7 +1407,7 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   };
   if (e8) {
     p.tm_w8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.invG = 1.f / (16.f * tw.sg); p.invP = 1.f / (16.f * tw.sp);
+    p.invG = 1.f / (16.f * tw.sg); p.invP = 1.f / (cnScale * tw.sp); p.cnScale = cnScale;
     // 193-207 rows on H100 PCIe: pack the last 16 columns into 8x16 tiles (392 -> 319 tiles = 3 waves).
     // Above 207 the unswizzled 32B prod reads cost more than the saved wave in memory-bound triOutG90K.
     if (edgeOutOn && (e8 == 1 || e8 == 3) && !dst && !output && sms == 114 && L > 192 && L < 208 && rem > 0 && rem <= 16 && edgeWaves < fullWaves) {
@@ -2173,7 +2176,7 @@ T90_DEVI void mma64s_sd(float (&d)[32], uint32_t alo, uint32_t ahi, uint32_t blo
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
-inline void triOutGated8(const uint8_t* prod8, float* pair, int L, int Lp, const std::string& Tn, float pScale, int ld = 0) {
+inline void triOutGated8(const uint8_t* prod8, float* pair, int L, int Lp, const std::string& Tn, float pScale, int ld = 0, float cnScale = 16.f) {
   const bool customLd = ld > Lp;
   const Grid gd = customLd ? Grid{(uint64_t)L, (uint64_t)L, (uint64_t)Lp, (uint64_t)Lp} : grid(L, Lp);
   const uint64_t pld = customLd ? (uint64_t)ld : gd.pc;
@@ -2189,7 +2192,7 @@ inline void triOutGated8(const uint8_t* prod8, float* pair, int L, int Lp, const
   p.go = TRI90_F(Tn + "centerNormScale"); p.bo = TRI90_F(Tn + "centerNormOffset");
   p.pair = pair; p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.nc + BJ - 1) / BJ);
   p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j; p.eps = 1e-5f; p.epsX = 1e-5f * pScale * pScale;
-  p.invG = 1.f / (16.f * tw.sg); p.invP = 1.f / (16.f * tw.sp);
+  p.invG = 1.f / (16.f * tw.sg); p.invP = 1.f / (cnScale * tw.sp); p.cnScale = cnScale;
   const unsigned grid = (unsigned)std::min(p.num_tiles, smCount());
   constexpr size_t bytes = G_SMEM;
   static bool attrP8 = false;
@@ -2210,7 +2213,7 @@ struct FParams {
   CUtensorMap tm_x, tm_z, tm_w, tm_w8, tm_w1, tm_w2, tm_o;
   const float *gi, *bi, *go, *bo, *gt, *bt;
   int nr, nc, tiles_j, num_tiles;
-  float eps, epsX, invG, invP, inv1, inv2;
+  float eps, epsX, invG, invP, inv1, inv2, cnScale, swScale;
 };
 struct FTailParams : FParams {
   CUtensorMap tm_tx, tm_tz, tm_to;
@@ -2472,7 +2475,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   const uint64_t dxa = smem_desc(sX_u + (uint32_t)(cw * 8192));
   const int rho0 = 64 * cw + 16 * wiw, bar = 1 + cw;
   const bool elect = wiw == 0 && lane == 0;
-  const float hinvG = 0.5f * p.invG, hinvP = 0.5f * p.invP, hinv1 = 0.5f * p.inv1, hsi1 = 2.f * p.inv1 * p.inv1;
+  const float hinvG = 0.5f * p.invG, hinvP = 0.5f * p.invP, hinv1 = 0.5f * p.inv1, hsi1 = 0.5f * p.swScale * p.inv1 * p.inv1;
   uint32_t p1c = 0, w1c = 0, w2c = 0;
   for (int t = 0; t < nIter; ++t) {
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
@@ -2503,8 +2506,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           const uint32_t offset = isEdge ? ((uint32_t)(ch & 63) * 64u + col) : swz64((uint32_t)(ch & 63), col);
           ldsm_x4_t(ex[k], xb + (uint32_t)(ch >> 6) * 4096u + offset);
         }
-        if constexpr (FAST_LN) { ln_regs8_p8_fast(ex, sGo, sBo, lane, p.epsX); }
-        else { ln_regs8_p8(ex, sGo, sBo, lane, p.epsX); }
+        if constexpr (FAST_LN) { ln_regs8_p8_fast(ex, sGo, sBo, lane, p.epsX, p.cnScale); }
+        else { ln_regs8_p8(ex, sGo, sBo, lane, p.epsX, p.cnScale); }
       } else if constexpr (E8P) {
         uint32_t fxTmp[KS][4];
 #pragma unroll
@@ -2514,7 +2517,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           const uint32_t offset = isEdge ? (uint32_t)(ch & 63) * 128u + col : swz128((uint32_t)(ch & 63), col);
           ldsm_x4_t(fxTmp[ks], xb + (uint32_t)(ch >> 6) * 8192u + offset);
         }
-        ln_regs8(ex, fxTmp, sGo, sBo, lane, p.eps);
+        ln_regs8(ex, fxTmp, sGo, sBo, lane, p.eps, p.cnScale);
       } else {
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
@@ -2826,9 +2829,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #endif
 }
 
-inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN) {
+inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float cnScale = 16.f, float swScale = 4.f) {
   const int e8 = outputMode(L);
-  static const bool enabled = !fullKeeps16();      // (its transition is in FP8)
+  const bool enabled = !fullKeeps16();      // (its transition is in FP8)
   if (!(enabled && (e8 == 1 || e8 == 3) && PAIR16 && fp8TriHopper() && use(L))) return false;
   const bool e8p = (e8 == 3);
   const Grid gd = grid(L, Lp);
@@ -2861,7 +2864,7 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     p.go = TRI90_F(TriN + "centerNormScale"); p.bo = TRI90_F(TriN + "centerNormOffset");
     p.gt = TRI90_F(TransN + "inputLayerNormScale"); p.bt = TRI90_F(TransN + "inputLayerNormOffset");
     p.nr = (int)gd.nr; p.nc = (int)gd.nc;
-    p.eps = 1e-5f; p.epsX = 1e-5f; p.invG = 1.f / (16.f * ow.sg); p.invP = 1.f / (16.f * ow.sp); p.inv1 = 1.f / (16.f * tw.s1); p.inv2 = 1.f / (4.f * tw.s2);
+    p.eps = 1e-5f; p.epsX = 1e-5f; p.invG = 1.f / (16.f * ow.sg); p.invP = 1.f / (cnScale * ow.sp); p.inv1 = 1.f / (16.f * tw.s1); p.inv2 = 1.f / (swScale * tw.s2); p.cnScale = cnScale; p.swScale = swScale;
   };
   if (useEdge) {
     FEdgeParams p{};
@@ -2929,8 +2932,8 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   return true;
 }
 
-inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float pScale, int ld = 0) {
-  static const bool enabled = !fullKeeps16();      // (its transition is in FP8)
+inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float pScale, int ld = 0, float cnScale = 16.f, float swScale = 4.f) {
+  const bool enabled = !fullKeeps16();      // (its transition is in FP8)
   if (!(enabled && PAIR16 && fp8TriHopper() && use(L))) return false;
   const bool customLd = ld > Lp;
   const Grid gd = customLd ? Grid{(uint64_t)L, (uint64_t)L, (uint64_t)Lp, (uint64_t)Lp} : grid(L, Lp);
@@ -2943,9 +2946,9 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
   static const bool edgeOtOn = true;
   static const bool earlyXOn = true;
 #ifdef LF_EF2_BUILD
-  static const bool fastLn = true;
+  constexpr bool fastLn = true;
 #else
-  static const bool fastLn = false;
+  constexpr bool fastLn = false;
 #endif
   const int rem = L & 63;
   const int edge_body = ((L + 1) / 2) * (L / BJ);
@@ -2969,7 +2972,7 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
     p.go = TRI90_F(TriN + "centerNormScale"); p.bo = TRI90_F(TriN + "centerNormOffset");
     p.gt = TRI90_F(TransN + "inputLayerNormScale"); p.bt = TRI90_F(TransN + "inputLayerNormOffset");
     p.nr = (int)gd.nr; p.nc = (int)gd.nc;
-    p.eps = 1e-5f; p.epsX = 1e-5f * pScale * pScale; p.invG = 1.f / (16.f * ow.sg); p.invP = 1.f / (16.f * ow.sp); p.inv1 = 1.f / (16.f * tw.s1); p.inv2 = 1.f / (4.f * tw.s2);
+    p.eps = 1e-5f; p.epsX = 1e-5f * pScale * pScale; p.invG = 1.f / (16.f * ow.sg); p.invP = 1.f / (cnScale * ow.sp); p.inv1 = 1.f / (16.f * tw.s1); p.inv2 = 1.f / (swScale * tw.s2); p.cnScale = cnScale; p.swScale = swScale;
   };
   if (useEdge) {
     FEdgeParams p{};
@@ -2984,11 +2987,11 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
       k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
     };
     if (earlyXOn && sms == 114 && L <= 9 * BJ) {
-      if (fastLn) launchE(triOutTrans90K<2, FEdgeParams, true, true, true, true>);
-      else        launchE(triOutTrans90K<2, FEdgeParams, true, true, true, false>);
+      if constexpr (fastLn) launchE(triOutTrans90K<2, FEdgeParams, true, true, true, true>);
+      else                  launchE(triOutTrans90K<2, FEdgeParams, true, true, true, false>);
     } else {
-      if (fastLn) launchE(triOutTrans90K<2, FEdgeParams, true, true, false, true>);
-      else        launchE(triOutTrans90K<2, FEdgeParams, true, true, false, false>);
+      if constexpr (fastLn) launchE(triOutTrans90K<2, FEdgeParams, true, true, false, true>);
+      else                  launchE(triOutTrans90K<2, FEdgeParams, true, true, false, false>);
     }
     return true;
   }
@@ -3001,8 +3004,8 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
       if (attrs.insert((const void*)k).second) smemAttrNamed(k, (size_t)F_SMEM, "tri90::triOutTrans90K<e8,p8>");
       k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
     };
-    if (fastLn) launchP(triOutTrans90K<0, FParams, true, true, false, true>);
-    else        launchP(triOutTrans90K<0, FParams, true, true, false, false>);
+    if constexpr (fastLn) launchP(triOutTrans90K<0, FParams, true, true, false, true>);
+    else                  launchP(triOutTrans90K<0, FParams, true, true, false, false>);
     return true;
   }
   const int body_i = L & ~1, body_j = L & ~63;
@@ -3039,7 +3042,7 @@ struct OIParams {
   CUtensorMap tm_x, tm_z, tm_zo, tm_w_out, tm_w_in, tm_ab;
   const float *gi, *bi, *go, *bo, *gin, *bin;
   int n, tiles_i, num_tiles;
-  float eps, epsX, invG, invP, invIn;
+  float eps, epsX, invG, invP, invIn, cnScale, lnScale;
 };
 struct OIEParams : OIParams {
   CUtensorMap tm_xe, tm_ze, tm_zoe, tm_abe;
@@ -3205,8 +3208,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
       fence_proxy_async();
       __syncwarp();
       if (lane == 0) mbar_arrive(xEmpty);
-      if constexpr (FAST_LN) { ln_regs8_p8_fast(ex, sGo, sBo, lane, p.epsX); }
-      else { ln_regs8_p8(ex, sGo, sBo, lane, p.epsX); }
+      if constexpr (FAST_LN) { ln_regs8_p8_fast(ex, sGo, sBo, lane, p.epsX, p.cnScale); }
+      else { ln_regs8_p8(ex, sGo, sBo, lane, p.epsX, p.cnScale); }
 
       mbar_wait(zFull, t & 1);
       uint32_t ez[KS / 2][4];
@@ -3276,16 +3279,16 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
       uint32_t fe[KS / 2][4];
       {
         if constexpr (FORWARD) {
-          if constexpr (FAST_LN) { ln_regs8_fast(fe, fa, sGin, sBin, lane, p.eps); }
-          else { ln_regs8(fe, fa, sGin, sBin, lane, p.eps); }
+          if constexpr (FAST_LN) { ln_regs8_fast(fe, fa, sGin, sBin, lane, p.eps, p.lnScale); }
+          else { ln_regs8(fe, fa, sGin, sBin, lane, p.eps, p.lnScale); }
         } else {
           uint32_t faTmp[KS][4];
           const int row = rho0 + r8 + ((m & 1) ? 8 : 0);
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks)
             ldsm_x4(faTmp[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
-          if constexpr (FAST_LN) { ln_regs8_fast(fe, faTmp, sGin, sBin, lane, p.eps); }
-          else { ln_regs8(fe, faTmp, sGin, sBin, lane, p.eps); }
+          if constexpr (FAST_LN) { ln_regs8_fast(fe, faTmp, sGin, sBin, lane, p.eps, p.lnScale); }
+          else { ln_regs8(fe, faTmp, sGin, sBin, lane, p.eps, p.lnScale); }
         }
       }
 
@@ -3375,7 +3378,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
 }
 
 inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int Lp,
-                      const std::string& OutN, const std::string& InN, float pScale, int ld = 0) {
+                      const std::string& OutN, const std::string& InN, float pScale, int ld = 0, float cnScale = 16.f, float lnScale = 16.f) {
   static const bool enabled = true;
   static const bool i8 = false;
   if (!(enabled && !i8 && PAIR16 && fp8TriHopper() && use(L) && outputMode(L) == 3)) return false;
@@ -3400,8 +3403,9 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
     p.gin = TRI90_F(InN + "leftNormInputScale");  p.bin = TRI90_F(InN + "leftNormInputOffset");
     p.n = L;
     p.eps = 1e-5f; p.epsX = 1e-5f * pScale * pScale;
-    p.invG = 1.f / (16.f * ow.sg); p.invP = 1.f / (16.f * ow.sp);
-    p.invIn = 1.f / (16.f * w8In.second);
+    p.invG = 1.f / (16.f * ow.sg); p.invP = 1.f / (cnScale * ow.sp);
+    p.invIn = 1.f / (lnScale * w8In.second);
+    p.cnScale = cnScale; p.lnScale = lnScale;
   };
   const int sms = smCount();
   const int rem = L & 63;
@@ -3410,9 +3414,9 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
   const int edge_tiles = edge_body + (L + 7) / 8;
   static const bool edgeOiOn = true;
 #ifdef LF_EF2_BUILD
-  static const bool fastLn = true;
+  constexpr bool fastLn = true;
 #else
-  static const bool fastLn = false;
+  constexpr bool fastLn = false;
 #endif
   if (edgeOiOn && L > 192 && rem > 0 && rem <= 16 && Lp >= (L / BJ) * BJ + 16 &&
       (edge_tiles + sms - 1) / sms < (full_tiles + sms - 1) / sms) {
@@ -3432,10 +3436,13 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
       k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, OI_SMEM, STREAM>>>(p);
     };
     const bool fwd = (sms == 114 && L >= 320);
-    if (fwd && fastLn)       launch(triOutIn90K<OIEParams, true, true>);
-    else if (fwd)            launch(triOutIn90K<OIEParams, true, false>);
-    else if (fastLn)         launch(triOutIn90K<OIEParams, false, true>);
-    else                     launch(triOutIn90K<OIEParams, false, false>);
+    if constexpr (fastLn) {
+      if (fwd) launch(triOutIn90K<OIEParams, true, true>);
+      else     launch(triOutIn90K<OIEParams, false, true>);
+    } else {
+      if (fwd) launch(triOutIn90K<OIEParams, true, false>);
+      else     launch(triOutIn90K<OIEParams, false, false>);
+    }
     return true;
   }
   OIParams p{};
@@ -3447,8 +3454,8 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
     if (attrs.insert((const void*)k).second) smemAttrNamed(k, (size_t)OI_SMEM, "tri90::triOutIn90K");
     k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, OI_SMEM, STREAM>>>(p);
   };
-  if (fastLn) launch(triOutIn90K<OIParams, false, true>);
-  else        launch(triOutIn90K<OIParams, false, false>);
+  if constexpr (fastLn) launch(triOutIn90K<OIParams, false, true>);
+  else                  launch(triOutIn90K<OIParams, false, false>);
   return true;
 }
 
