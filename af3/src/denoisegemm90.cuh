@@ -4212,7 +4212,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16Zy192P p) {
     if constexpr (!HACC) { asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory"); }
     if (tid >= 32) return;
     unsigned el;
-    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el));
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el) :: "memory");
     if (el) {
       int u = 0;
       for (int it = 0; it < nMyTiles; ++it) {
@@ -4404,7 +4404,7 @@ f16Tile128x256WsPersistK(const __grid_constant__ F16Zy192P p) {
     if constexpr (!HACC) { asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory"); }
     if (tid >= 32) return;
     unsigned el;
-    asm volatile("{ .reg .pred pr; elect.sync _|pr, 0xffffffff; selp.u32 %0, 1, 0, pr; }\n" : "=r"(el));
+    asm volatile("{ .reg .pred pr; elect.sync _|pr, 0xffffffff; selp.u32 %0, 1, 0, pr; }\n" : "=r"(el) :: "memory");
     if (el) {
       int u = 0;
       const int rm = (p.preW == 3);

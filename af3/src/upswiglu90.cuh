@@ -1040,7 +1040,7 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
   if (wg_all == 0) {
     if (tid >= 32) return;
     unsigned el;
-    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el));
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el) :: "memory");
     if (el) {
       int u = 0;
       for (int it = 0; it < nMyTiles; ++it) {
@@ -1202,7 +1202,7 @@ upSwigluF16_128x256WsPersistK(const __grid_constant__ PParams p) {
   if (wg_all == 0) {
     if (tid >= 32) return;
     unsigned el;
-    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el));
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el) :: "memory");
     if (el) {
       int u = 0;
       const int rm = (p.rot9 == 3);
