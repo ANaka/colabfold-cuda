@@ -117,8 +117,8 @@ __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Param
       uint32_t* r0 = reinterpret_cast<uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
       uint32_t* r1 = r0 + 8 * 128 / 4;
       const uint32_t x0 = *r0, x1 = *r1;
-      *r0 = packB(bflo(x0) + (acc[4 * nb] + b.x), bfhi(x0) + (acc[4 * nb + 1] + b.y));
-      *r1 = packB(bflo(x1) + (acc[4 * nb + 2] + b.x), bfhi(x1) + (acc[4 * nb + 3] + b.y));
+      *r0 = zs::pk(zs::lo(x0) + (acc[4 * nb] + b.x), zs::hi(x0) + (acc[4 * nb + 1] + b.y));
+      *r1 = zs::pk(zs::lo(x1) + (acc[4 * nb + 2] + b.x), zs::hi(x1) + (acc[4 * nb + 3] + b.y));
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + wg);
@@ -219,7 +219,7 @@ __global__ void __launch_bounds__(RG * 128, 1) goutg90K(const __grid_constant__ 
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
         x0[nb] = r0[0]; x1[nb] = r0[8 * 128 / 4];
-        s0 += bflo(x0[nb]) + bfhi(x0[nb]); s1 += bflo(x1[nb]) + bfhi(x1[nb]);
+        s0 += zs::lo(x0[nb]) + zs::hi(x0[nb]); s1 += zs::lo(x1[nb]) + zs::hi(x1[nb]);
       }
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
@@ -227,7 +227,7 @@ __global__ void __launch_bounds__(RG * 128, 1) goutg90K(const __grid_constant__ 
       float v0 = 0.f, v1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const float a = bflo(x0[nb]) - m0, b = bfhi(x0[nb]) - m0, c = bflo(x1[nb]) - m1, d = bfhi(x1[nb]) - m1;
+        const float a = zs::lo(x0[nb]) - m0, b = zs::hi(x0[nb]) - m0, c = zs::lo(x1[nb]) - m1, d = zs::hi(x1[nb]) - m1;
         v0 = fmaf(a, a, v0); v0 = fmaf(b, b, v0); v1 = fmaf(c, c, v1); v1 = fmaf(d, d, v1);
       }
       v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
@@ -236,8 +236,8 @@ __global__ void __launch_bounds__(RG * 128, 1) goutg90K(const __grid_constant__ 
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float2 gm = *reinterpret_cast<const float2*>(sGm + 8 * nb + 2 * q), bt = *reinterpret_cast<const float2*>(sBt + 8 * nb + 2 * q);
-        af[nb >> 1][(nb & 1) * 2] = packH(fmaf((bflo(x0[nb]) - m0) * i0, gm.x, bt.x), fmaf((bfhi(x0[nb]) - m0) * i0, gm.y, bt.y));
-        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((bflo(x1[nb]) - m1) * i1, gm.x, bt.x), fmaf((bfhi(x1[nb]) - m1) * i1, gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2] = packH(fmaf((zs::lo(x0[nb]) - m0) * i0, gm.x, bt.x), fmaf((zs::hi(x0[nb]) - m0) * i0, gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((zs::lo(x1[nb]) - m1) * i1, gm.x, bt.x), fmaf((zs::hi(x1[nb]) - m1) * i1, gm.y, bt.y));
       }
     }
     float acc[64];
@@ -284,8 +284,8 @@ __global__ void __launch_bounds__(RG * 128, 1) goutg90K(const __grid_constant__ 
       uint32_t* r0 = reinterpret_cast<uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
       uint32_t* r1 = r0 + 8 * 128 / 4;
       const uint32_t x0 = *r0, x1 = *r1;
-      *r0 = packB(bflo(x0) + (acc[4 * nb] + b.x), bfhi(x0) + (acc[4 * nb + 1] + b.y));
-      *r1 = packB(bflo(x1) + (acc[4 * nb + 2] + b.x), bfhi(x1) + (acc[4 * nb + 3] + b.y));
+      *r0 = zs::pk(zs::lo(x0) + (acc[4 * nb] + b.x), zs::hi(x0) + (acc[4 * nb + 1] + b.y));
+      *r1 = zs::pk(zs::lo(x1) + (acc[4 * nb + 2] + b.x), zs::hi(x1) + (acc[4 * nb + 3] + b.y));
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + wg);
@@ -984,7 +984,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         ldTile128(x0, x1, su(sPw), wiw, lane);
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
-          const float a = bflo(x0[nb]), b = bfhi(x0[nb]), c = bflo(x1[nb]), d = bfhi(x1[nb]);
+          const float a = zs::lo(x0[nb]), b = zs::hi(x0[nb]), c = zs::lo(x1[nb]), d = zs::hi(x1[nb]);
           s0 += a + b; s1 += c + d;
           q0 = fmaf(a, a, q0); q0 = fmaf(b, b, q0); q1 = fmaf(c, c, q1); q1 = fmaf(d, d, q1);
         }
@@ -993,7 +993,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         for (int nb = 0; nb < 16; ++nb) {
           const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sPw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
           x0[nb] = r0[0]; x1[nb] = r0[8 * 128 / 4];
-          const float a = bflo(x0[nb]), b = bfhi(x0[nb]), c = bflo(x1[nb]), d = bfhi(x1[nb]);
+          const float a = zs::lo(x0[nb]), b = zs::hi(x0[nb]), c = zs::lo(x1[nb]), d = zs::hi(x1[nb]);
           s0 += a + b; s1 += c + d;
           q0 = fmaf(a, a, q0); q0 = fmaf(b, b, q0); q1 = fmaf(c, c, q1); q1 = fmaf(d, d, q1);
         }
@@ -1008,8 +1008,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float2 gm = *reinterpret_cast<const float2*>(sGmG + 8 * nb + 2 * q), bt = *reinterpret_cast<const float2*>(sBtG + 8 * nb + 2 * q);
-        af[nb >> 1][(nb & 1) * 2] = packH(fmaf(fmaf(bflo(x0[nb]), i0, n0), gm.x, bt.x), fmaf(fmaf(bfhi(x0[nb]), i0, n0), gm.y, bt.y));
-        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(fmaf(bflo(x1[nb]), i1, n1), gm.x, bt.x), fmaf(fmaf(bfhi(x1[nb]), i1, n1), gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2] = packH(fmaf(fmaf(zs::lo(x0[nb]), i0, n0), gm.x, bt.x), fmaf(fmaf(zs::hi(x0[nb]), i0, n0), gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(fmaf(zs::lo(x1[nb]), i1, n1), gm.x, bt.x), fmaf(fmaf(zs::hi(x1[nb]), i1, n1), gm.y, bt.y));
       }
     } else {
       float s0 = 0.f, s1 = 0.f;
@@ -1017,7 +1017,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sPw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
         x0[nb] = r0[0]; x1[nb] = r0[8 * 128 / 4];
-        s0 += bflo(x0[nb]) + bfhi(x0[nb]); s1 += bflo(x1[nb]) + bfhi(x1[nb]);
+        s0 += zs::lo(x0[nb]) + zs::hi(x0[nb]); s1 += zs::lo(x1[nb]) + zs::hi(x1[nb]);
       }
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
@@ -1025,7 +1025,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       float v0 = 0.f, v1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const float a = bflo(x0[nb]) - m0, b = bfhi(x0[nb]) - m0, c = bflo(x1[nb]) - m1, d = bfhi(x1[nb]) - m1;
+        const float a = zs::lo(x0[nb]) - m0, b = zs::hi(x0[nb]) - m0, c = zs::lo(x1[nb]) - m1, d = zs::hi(x1[nb]) - m1;
         v0 = fmaf(a, a, v0); v0 = fmaf(b, b, v0); v1 = fmaf(c, c, v1); v1 = fmaf(d, d, v1);
       }
       v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
@@ -1034,8 +1034,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float2 gm = *reinterpret_cast<const float2*>(sGmG + 8 * nb + 2 * q), bt = *reinterpret_cast<const float2*>(sBtG + 8 * nb + 2 * q);
-        af[nb >> 1][(nb & 1) * 2] = packH(fmaf((bflo(x0[nb]) - m0) * i0, gm.x, bt.x), fmaf((bfhi(x0[nb]) - m0) * i0, gm.y, bt.y));
-        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((bflo(x1[nb]) - m1) * i1, gm.x, bt.x), fmaf((bfhi(x1[nb]) - m1) * i1, gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2] = packH(fmaf((zs::lo(x0[nb]) - m0) * i0, gm.x, bt.x), fmaf((zs::hi(x0[nb]) - m0) * i0, gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((zs::lo(x1[nb]) - m1) * i1, gm.x, bt.x), fmaf((zs::hi(x1[nb]) - m1) * i1, gm.y, bt.y));
       }
     }
     float acc[64];
@@ -1159,23 +1159,23 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       if constexpr (OPT && E8 && GT_ALU) {
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
-          const uint32_t v0 = packB(bflo(x0[nb]) + acc[4 * nb],     bfhi(x0[nb]) + acc[4 * nb + 1]);
-          const uint32_t v1 = packB(bflo(x1[nb]) + acc[4 * nb + 2], bfhi(x1[nb]) + acc[4 * nb + 3]);
+          const uint32_t v0 = zs::pk(zs::lo(x0[nb]) + acc[4 * nb],     zs::hi(x0[nb]) + acc[4 * nb + 1]);
+          const uint32_t v1 = zs::pk(zs::lo(x1[nb]) + acc[4 * nb + 2], zs::hi(x1[nb]) + acc[4 * nb + 3]);
           y0[nb] = v0; y1[nb] = v1;
-          s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
-          q0 = fmaf(bflo(v0), bflo(v0), q0); q0 = fmaf(bfhi(v0), bfhi(v0), q0);
-          q1 = fmaf(bflo(v1), bflo(v1), q1); q1 = fmaf(bfhi(v1), bfhi(v1), q1);
+          s0 += zs::lo(v0) + zs::hi(v0); s1 += zs::lo(v1) + zs::hi(v1);
+          q0 = fmaf(zs::lo(v0), zs::lo(v0), q0); q0 = fmaf(zs::hi(v0), zs::hi(v0), q0);
+          q1 = fmaf(zs::lo(v1), zs::lo(v1), q1); q1 = fmaf(zs::hi(v1), zs::hi(v1), q1);
         }
       } else if constexpr (OPT && !E8 && !RELU) {
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
-          const uint32_t v0 = packB(bflo(x0[nb]) + acc[4 * nb],     bfhi(x0[nb]) + acc[4 * nb + 1]);
-          const uint32_t v1 = packB(bflo(x1[nb]) + acc[4 * nb + 2], bfhi(x1[nb]) + acc[4 * nb + 3]);
+          const uint32_t v0 = zs::pk(zs::lo(x0[nb]) + acc[4 * nb],     zs::hi(x0[nb]) + acc[4 * nb + 1]);
+          const uint32_t v1 = zs::pk(zs::lo(x1[nb]) + acc[4 * nb + 2], zs::hi(x1[nb]) + acc[4 * nb + 3]);
           y0[nb] = v0; y1[nb] = v1;
-          s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
+          s0 += zs::lo(v0) + zs::hi(v0); s1 += zs::lo(v1) + zs::hi(v1);
           if constexpr (GT_ALU) {
-            q0 = fmaf(bflo(v0), bflo(v0), q0); q0 = fmaf(bfhi(v0), bfhi(v0), q0);
-            q1 = fmaf(bflo(v1), bflo(v1), q1); q1 = fmaf(bfhi(v1), bfhi(v1), q1);
+            q0 = fmaf(zs::lo(v0), zs::lo(v0), q0); q0 = fmaf(zs::hi(v0), zs::hi(v0), q0);
+            q1 = fmaf(zs::lo(v1), zs::lo(v1), q1); q1 = fmaf(zs::hi(v1), zs::hi(v1), q1);
           }
         }
         stTile128(su(sPw), y0, y1, wiw, lane);
@@ -1186,14 +1186,14 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           uint32_t* r0 = reinterpret_cast<uint32_t*>(sPw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
           uint32_t* r1 = r0 + 8 * 128 / 4;
           const uint32_t rx0 = *r0, rx1 = *r1;
-          const uint32_t v0 = packB(bflo(rx0) + (acc[4 * nb] + b.x), bfhi(rx0) + (acc[4 * nb + 1] + b.y));
-          const uint32_t v1 = packB(bflo(rx1) + (acc[4 * nb + 2] + b.x), bfhi(rx1) + (acc[4 * nb + 3] + b.y));
+          const uint32_t v0 = zs::pk(zs::lo(rx0) + (acc[4 * nb] + b.x), zs::hi(rx0) + (acc[4 * nb + 1] + b.y));
+          const uint32_t v1 = zs::pk(zs::lo(rx1) + (acc[4 * nb + 2] + b.x), zs::hi(rx1) + (acc[4 * nb + 3] + b.y));
           *r0 = v0; *r1 = v1;
           y0[nb] = v0; y1[nb] = v1;
-          s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
+          s0 += zs::lo(v0) + zs::hi(v0); s1 += zs::lo(v1) + zs::hi(v1);
           if constexpr (GT_ALU) {
-            q0 = fmaf(bflo(v0), bflo(v0), q0); q0 = fmaf(bfhi(v0), bfhi(v0), q0);
-            q1 = fmaf(bflo(v1), bflo(v1), q1); q1 = fmaf(bfhi(v1), bfhi(v1), q1);
+            q0 = fmaf(zs::lo(v0), zs::lo(v0), q0); q0 = fmaf(zs::hi(v0), zs::hi(v0), q0);
+            q1 = fmaf(zs::lo(v1), zs::lo(v1), q1); q1 = fmaf(zs::hi(v1), zs::hi(v1), q1);
           }
         }
       }
@@ -1209,12 +1209,12 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         for (int nb = 0; nb < 16; ++nb) {
           float a0, a1, c0, c1;
           if constexpr (FOLD) {
-            a0 = fmaf(bflo(y0[nb]), i0, n0); a1 = fmaf(bfhi(y0[nb]), i0, n0);
-            c0 = fmaf(bflo(y1[nb]), i1, n1); c1 = fmaf(bfhi(y1[nb]), i1, n1);
+            a0 = fmaf(zs::lo(y0[nb]), i0, n0); a1 = fmaf(zs::hi(y0[nb]), i0, n0);
+            c0 = fmaf(zs::lo(y1[nb]), i1, n1); c1 = fmaf(zs::hi(y1[nb]), i1, n1);
           } else {
             const float2 gm = *reinterpret_cast<const float2*>(sGmT + 8 * nb + 2 * q), bt = *reinterpret_cast<const float2*>(sBtT + 8 * nb + 2 * q);
-            a0 = fmaf(fmaf(bflo(y0[nb]), i0, n0), gm.x, bt.x); a1 = fmaf(fmaf(bfhi(y0[nb]), i0, n0), gm.y, bt.y);
-            c0 = fmaf(fmaf(bflo(y1[nb]), i1, n1), gm.x, bt.x); c1 = fmaf(fmaf(bfhi(y1[nb]), i1, n1), gm.y, bt.y);
+            a0 = fmaf(fmaf(zs::lo(y0[nb]), i0, n0), gm.x, bt.x); a1 = fmaf(fmaf(zs::hi(y0[nb]), i0, n0), gm.y, bt.y);
+            c0 = fmaf(fmaf(zs::lo(y1[nb]), i1, n1), gm.x, bt.x); c1 = fmaf(fmaf(zs::hi(y1[nb]), i1, n1), gm.y, bt.y);
           }
           if constexpr (E8) {
             const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
@@ -1229,7 +1229,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       float v0 = 0.f, v1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const float a = bflo(y0[nb]) - m0, b = bfhi(y0[nb]) - m0, c = bflo(y1[nb]) - m1, d = bfhi(y1[nb]) - m1;
+        const float a = zs::lo(y0[nb]) - m0, b = zs::hi(y0[nb]) - m0, c = zs::lo(y1[nb]) - m1, d = zs::hi(y1[nb]) - m1;
         v0 = fmaf(a, a, v0); v0 = fmaf(b, b, v0); v1 = fmaf(c, c, v1); v1 = fmaf(d, d, v1);
       }
       v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
@@ -1240,11 +1240,11 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         const float2 gm = *reinterpret_cast<const float2*>(sGmT + 8 * nb + 2 * q), bt = *reinterpret_cast<const float2*>(sBtT + 8 * nb + 2 * q);
         if constexpr (E8) {
           const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
-          af8[st][2 * hh] |= e8x2(16.f * fmaf((bflo(y0[nb]) - m0) * i0, gm.x, bt.x), 16.f * fmaf((bfhi(y0[nb]) - m0) * i0, gm.y, bt.y)) << sh;
-          af8[st][2 * hh + 1] |= e8x2(16.f * fmaf((bflo(y1[nb]) - m1) * i1, gm.x, bt.x), 16.f * fmaf((bfhi(y1[nb]) - m1) * i1, gm.y, bt.y)) << sh;
+          af8[st][2 * hh] |= e8x2(16.f * fmaf((zs::lo(y0[nb]) - m0) * i0, gm.x, bt.x), 16.f * fmaf((zs::hi(y0[nb]) - m0) * i0, gm.y, bt.y)) << sh;
+          af8[st][2 * hh + 1] |= e8x2(16.f * fmaf((zs::lo(y1[nb]) - m1) * i1, gm.x, bt.x), 16.f * fmaf((zs::hi(y1[nb]) - m1) * i1, gm.y, bt.y)) << sh;
         } else {
-        af[nb >> 1][(nb & 1) * 2] = packH(fmaf((bflo(y0[nb]) - m0) * i0, gm.x, bt.x), fmaf((bfhi(y0[nb]) - m0) * i0, gm.y, bt.y));
-        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((bflo(y1[nb]) - m1) * i1, gm.x, bt.x), fmaf((bfhi(y1[nb]) - m1) * i1, gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2] = packH(fmaf((zs::lo(y0[nb]) - m0) * i0, gm.x, bt.x), fmaf((zs::hi(y0[nb]) - m0) * i0, gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((zs::lo(y1[nb]) - m1) * i1, gm.x, bt.x), fmaf((zs::hi(y1[nb]) - m1) * i1, gm.y, bt.y));
         }
       }
       }
@@ -1585,8 +1585,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     if constexpr (OPT && E8 && GT_ALU) {
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        y0[nb] = packB(bflo(y0[nb]) + acc[4 * nb],     bfhi(y0[nb]) + acc[4 * nb + 1]);
-        y1[nb] = packB(bflo(y1[nb]) + acc[4 * nb + 2], bfhi(y1[nb]) + acc[4 * nb + 3]);
+        y0[nb] = zs::pk(zs::lo(y0[nb]) + acc[4 * nb],     zs::hi(y0[nb]) + acc[4 * nb + 1]);
+        y1[nb] = zs::pk(zs::lo(y1[nb]) + acc[4 * nb + 2], zs::hi(y1[nb]) + acc[4 * nb + 3]);
       }
       stTile128(su(sPw), y0, y1, wiw, lane);
     } else if constexpr (OPT && !E8 && !RELU) {
@@ -1594,8 +1594,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       ldTile128(res0, res1, su(sPw), wiw, lane);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        res0[nb] = packB(bflo(res0[nb]) + acc[4 * nb],     bfhi(res0[nb]) + acc[4 * nb + 1]);
-        res1[nb] = packB(bflo(res1[nb]) + acc[4 * nb + 2], bfhi(res1[nb]) + acc[4 * nb + 3]);
+        res0[nb] = zs::pk(zs::lo(res0[nb]) + acc[4 * nb],     zs::hi(res0[nb]) + acc[4 * nb + 1]);
+        res1[nb] = zs::pk(zs::lo(res1[nb]) + acc[4 * nb + 2], zs::hi(res1[nb]) + acc[4 * nb + 3]);
       }
       stTile128(su(sPw), res0, res1, wiw, lane);
     } else {
@@ -1606,8 +1606,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         const uint32_t rx0 = *r0, rx1 = *r1;
         float2 b2 = make_float2(0.f, 0.f);
         if constexpr (RELU) b2 = __ldg(reinterpret_cast<const float2*>(p.b2 + 8 * nb + 2 * q));
-        *r0 = packB(bflo(rx0) + (acc[4 * nb] + b2.x), bfhi(rx0) + (acc[4 * nb + 1] + b2.y));
-        *r1 = packB(bflo(rx1) + (acc[4 * nb + 2] + b2.x), bfhi(rx1) + (acc[4 * nb + 3] + b2.y));
+        *r0 = zs::pk(zs::lo(rx0) + (acc[4 * nb] + b2.x), zs::hi(rx0) + (acc[4 * nb + 1] + b2.y));
+        *r1 = zs::pk(zs::lo(rx1) + (acc[4 * nb + 2] + b2.x), zs::hi(rx1) + (acc[4 * nb + 3] + b2.y));
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -1720,6 +1720,13 @@ TR90_DEVI float2 ldsF2(const float* p) {
 // rstd error 0.4% rms at |mean| / sd = 2, 9% at 10): the kernel recomputes a warp's moments in f32 when any of its rows has
 // mean^2 > 2 var. Retries and held frames (PV_HACC_OFF / HOLD) take the f32 moments.
 __device__ __forceinline__ void bfMoments16(const uint32_t (&x)[16], float& s, float& q) {
+  if constexpr (zs::F16) {   // (#875: the packed chains square in the storage format; half overflows there, so f32 moments)
+    float ss = 0.f, qq = 0.f;
+#pragma unroll
+    for (int nb = 0; nb < 16; ++nb) { const float a = zs::lo(x[nb]), b = zs::hi(x[nb]); ss += a + b; qq = fmaf(a, a, fmaf(b, b, qq)); }
+    s = ss; q = qq;
+    return;
+  }
   __nv_bfloat162 sa = __float2bfloat162_rn(0.f), sb = sa, qa = sa, qb = sa;
 #pragma unroll
   for (int nb = 0; nb < 16; nb += 2) {
@@ -1980,7 +1987,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       if (p.bfStats) { bfMoments16(x0, s0, q0); bfMoments16(x1, s1, q1); } else {
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const float a = bflo(x0[nb]), b = bfhi(x0[nb]), c = bflo(x1[nb]), d = bfhi(x1[nb]);
+        const float a = zs::lo(x0[nb]), b = zs::hi(x0[nb]), c = zs::lo(x1[nb]), d = zs::hi(x1[nb]);
         s0 += a + b; s1 += c + d;
         q0 = fmaf(a, a, q0); q0 = fmaf(b, b, q0); q1 = fmaf(c, c, q1); q1 = fmaf(d, d, q1);
       }
@@ -1996,7 +2003,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
           s0 = s1 = q0 = q1 = 0.f;
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
-            const float a = bflo(x0[nb]), b = bfhi(x0[nb]), c = bflo(x1[nb]), d = bfhi(x1[nb]);
+            const float a = zs::lo(x0[nb]), b = zs::hi(x0[nb]), c = zs::lo(x1[nb]), d = zs::hi(x1[nb]);
             s0 += a + b; s1 += c + d;
             q0 = fmaf(a, a, q0); q0 = fmaf(b, b, q0); q1 = fmaf(c, c, q1); q1 = fmaf(d, d, q1);
           }
@@ -2012,8 +2019,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float2 gm = ldsF2(sGmG + 8 * nb + 2 * q), bt = ldsF2(sBtG + 8 * nb + 2 * q);
-        const float a0 = fmaf(fmaf(bflo(x0[nb]), i0, n0), gm.x, bt.x), a1 = fmaf(fmaf(bfhi(x0[nb]), i0, n0), gm.y, bt.y);
-        const float c0 = fmaf(fmaf(bflo(x1[nb]), i1, n1), gm.x, bt.x), c1 = fmaf(fmaf(bfhi(x1[nb]), i1, n1), gm.y, bt.y);
+        const float a0 = fmaf(fmaf(zs::lo(x0[nb]), i0, n0), gm.x, bt.x), a1 = fmaf(fmaf(zs::hi(x0[nb]), i0, n0), gm.y, bt.y);
+        const float c0 = fmaf(fmaf(zs::lo(x1[nb]), i1, n1), gm.x, bt.x), c1 = fmaf(fmaf(zs::hi(x1[nb]), i1, n1), gm.y, bt.y);
         if constexpr (GO_E8) {
           const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
           go8[st][2 * hh] |= e8x2(a0, a1) << sh;
@@ -2154,24 +2161,24 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       if (p.bfStats) {
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t v0 = GO_E8 ? packB(fmaf(acc[4 * nb], p.e8io, bflo(x0[nb])),     fmaf(acc[4 * nb + 1], p.e8io, bfhi(x0[nb])))
-                                  : packB(bflo(x0[nb]) + acc[4 * nb],                  bfhi(x0[nb]) + acc[4 * nb + 1]);
-        const uint32_t v1 = GO_E8 ? packB(fmaf(acc[4 * nb + 2], p.e8io, bflo(x1[nb])), fmaf(acc[4 * nb + 3], p.e8io, bfhi(x1[nb])))
-                                  : packB(bflo(x1[nb]) + acc[4 * nb + 2],              bfhi(x1[nb]) + acc[4 * nb + 3]);
+        const uint32_t v0 = GO_E8 ? zs::pk(fmaf(acc[4 * nb], p.e8io, zs::lo(x0[nb])),     fmaf(acc[4 * nb + 1], p.e8io, zs::hi(x0[nb])))
+                                  : zs::pk(zs::lo(x0[nb]) + acc[4 * nb],                  zs::hi(x0[nb]) + acc[4 * nb + 1]);
+        const uint32_t v1 = GO_E8 ? zs::pk(fmaf(acc[4 * nb + 2], p.e8io, zs::lo(x1[nb])), fmaf(acc[4 * nb + 3], p.e8io, zs::hi(x1[nb])))
+                                  : zs::pk(zs::lo(x1[nb]) + acc[4 * nb + 2],              zs::hi(x1[nb]) + acc[4 * nb + 3]);
         x0[nb] = v0; x1[nb] = v1;
       }
       bfMoments16(x0, s0, q0); bfMoments16(x1, s1, q1);
       } else {
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t v0 = GO_E8 ? packB(fmaf(acc[4 * nb], p.e8io, bflo(x0[nb])),     fmaf(acc[4 * nb + 1], p.e8io, bfhi(x0[nb])))
-                                  : packB(bflo(x0[nb]) + acc[4 * nb],                  bfhi(x0[nb]) + acc[4 * nb + 1]);
-        const uint32_t v1 = GO_E8 ? packB(fmaf(acc[4 * nb + 2], p.e8io, bflo(x1[nb])), fmaf(acc[4 * nb + 3], p.e8io, bfhi(x1[nb])))
-                                  : packB(bflo(x1[nb]) + acc[4 * nb + 2],              bfhi(x1[nb]) + acc[4 * nb + 3]);
+        const uint32_t v0 = GO_E8 ? zs::pk(fmaf(acc[4 * nb], p.e8io, zs::lo(x0[nb])),     fmaf(acc[4 * nb + 1], p.e8io, zs::hi(x0[nb])))
+                                  : zs::pk(zs::lo(x0[nb]) + acc[4 * nb],                  zs::hi(x0[nb]) + acc[4 * nb + 1]);
+        const uint32_t v1 = GO_E8 ? zs::pk(fmaf(acc[4 * nb + 2], p.e8io, zs::lo(x1[nb])), fmaf(acc[4 * nb + 3], p.e8io, zs::hi(x1[nb])))
+                                  : zs::pk(zs::lo(x1[nb]) + acc[4 * nb + 2],              zs::hi(x1[nb]) + acc[4 * nb + 3]);
         x0[nb] = v0; x1[nb] = v1;
-        s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
-        q0 = fmaf(bflo(v0), bflo(v0), q0); q0 = fmaf(bfhi(v0), bfhi(v0), q0);
-        q1 = fmaf(bflo(v1), bflo(v1), q1); q1 = fmaf(bfhi(v1), bfhi(v1), q1);
+        s0 += zs::lo(v0) + zs::hi(v0); s1 += zs::lo(v1) + zs::hi(v1);
+        q0 = fmaf(zs::lo(v0), zs::lo(v0), q0); q0 = fmaf(zs::hi(v0), zs::hi(v0), q0);
+        q1 = fmaf(zs::lo(v1), zs::lo(v1), q1); q1 = fmaf(zs::hi(v1), zs::hi(v1), q1);
       }
       }
       __syncwarp();
@@ -2187,7 +2194,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
           s0 = s1 = q0 = q1 = 0.f;
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
-            const float a = bflo(x0[nb]), b = bfhi(x0[nb]), c = bflo(x1[nb]), d = bfhi(x1[nb]);
+            const float a = zs::lo(x0[nb]), b = zs::hi(x0[nb]), c = zs::lo(x1[nb]), d = zs::hi(x1[nb]);
             s0 += a + b; s1 += c + d;
             q0 = fmaf(a, a, q0); q0 = fmaf(b, b, q0); q1 = fmaf(c, c, q1); q1 = fmaf(d, d, q1);
           }
@@ -2203,8 +2210,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float2 gm = ldsF2(sGmT + 8 * nb + 2 * q), bt = ldsF2(sBtT + 8 * nb + 2 * q);
-        const float a0 = fmaf(fmaf(bflo(x0[nb]), i0, n0), gm.x, bt.x), a1 = fmaf(fmaf(bfhi(x0[nb]), i0, n0), gm.y, bt.y);
-        const float c0 = fmaf(fmaf(bflo(x1[nb]), i1, n1), gm.x, bt.x), c1 = fmaf(fmaf(bfhi(x1[nb]), i1, n1), gm.y, bt.y);
+        const float a0 = fmaf(fmaf(zs::lo(x0[nb]), i0, n0), gm.x, bt.x), a1 = fmaf(fmaf(zs::hi(x0[nb]), i0, n0), gm.y, bt.y);
+        const float c0 = fmaf(fmaf(zs::lo(x1[nb]), i1, n1), gm.x, bt.x), c1 = fmaf(fmaf(zs::hi(x1[nb]), i1, n1), gm.y, bt.y);
         const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
         af8[st][2 * hh] |= e8x2(a0, a1) << sh;
         af8[st][2 * hh + 1] |= e8x2(c0, c1) << sh;
@@ -2465,11 +2472,11 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         if constexpr (W1H) {
-          x0[nb] = packB(fmaf(acc[4 * nb], p.inv2, bflo(x0[nb])),     fmaf(acc[4 * nb + 1], p.inv2, bfhi(x0[nb])));
-          x1[nb] = packB(fmaf(acc[4 * nb + 2], p.inv2, bflo(x1[nb])), fmaf(acc[4 * nb + 3], p.inv2, bfhi(x1[nb])));
+          x0[nb] = zs::pk(fmaf(acc[4 * nb], p.inv2, zs::lo(x0[nb])),     fmaf(acc[4 * nb + 1], p.inv2, zs::hi(x0[nb])));
+          x1[nb] = zs::pk(fmaf(acc[4 * nb + 2], p.inv2, zs::lo(x1[nb])), fmaf(acc[4 * nb + 3], p.inv2, zs::hi(x1[nb])));
         } else {
-          x0[nb] = packB(bflo(x0[nb]) + acc[4 * nb],     bfhi(x0[nb]) + acc[4 * nb + 1]);
-          x1[nb] = packB(bflo(x1[nb]) + acc[4 * nb + 2], bfhi(x1[nb]) + acc[4 * nb + 3]);
+          x0[nb] = zs::pk(zs::lo(x0[nb]) + acc[4 * nb],     zs::hi(x0[nb]) + acc[4 * nb + 1]);
+          x1[nb] = zs::pk(zs::lo(x1[nb]) + acc[4 * nb + 2], zs::hi(x1[nb]) + acc[4 * nb + 3]);
         }
       }
       stTile128(uXw, x0, x1, wiwE, lnE);
@@ -2711,7 +2718,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const float a = bflo(x0[nb]), b = bfhi(x0[nb]), c = bflo(x1[nb]), d = bfhi(x1[nb]);
+        const float a = zs::lo(x0[nb]), b = zs::hi(x0[nb]), c = zs::lo(x1[nb]), d = zs::hi(x1[nb]);
         s0 += a + b; s1 += c + d;
         q0 = fmaf(a, a, q0); q0 = fmaf(b, b, q0); q1 = fmaf(c, c, q1); q1 = fmaf(d, d, q1);
       }
@@ -2725,8 +2732,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float2 gm = ldsF2(sGmG + 8 * nb + 2 * q), bt = ldsF2(sBtG + 8 * nb + 2 * q);
-        af[nb >> 1][(nb & 1) * 2] = packH(fmaf(fmaf(bflo(x0[nb]), i0, n0), gm.x, bt.x), fmaf(fmaf(bfhi(x0[nb]), i0, n0), gm.y, bt.y));
-        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(fmaf(bflo(x1[nb]), i1, n1), gm.x, bt.x), fmaf(fmaf(bfhi(x1[nb]), i1, n1), gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2] = packH(fmaf(fmaf(zs::lo(x0[nb]), i0, n0), gm.x, bt.x), fmaf(fmaf(zs::hi(x0[nb]), i0, n0), gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(fmaf(zs::lo(x1[nb]), i1, n1), gm.x, bt.x), fmaf(fmaf(zs::hi(x1[nb]), i1, n1), gm.y, bt.y));
       }
     }
     float acc[64];
@@ -2812,17 +2819,17 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
         if constexpr (HACC_W2) {
           const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
           const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
-          v0 = packB(bflo(x0[nb]) + f0.x, bfhi(x0[nb]) + f0.y);
-          v1 = packB(bflo(x1[nb]) + f1.x, bfhi(x1[nb]) + f1.y);
+          v0 = zs::pk(zs::lo(x0[nb]) + f0.x, zs::hi(x0[nb]) + f0.y);
+          v1 = zs::pk(zs::lo(x1[nb]) + f1.x, zs::hi(x1[nb]) + f1.y);
         } else {
-          v0 = packB(bflo(x0[nb]) + acc[4 * nb],     bfhi(x0[nb]) + acc[4 * nb + 1]);
-          v1 = packB(bflo(x1[nb]) + acc[4 * nb + 2], bfhi(x1[nb]) + acc[4 * nb + 3]);
+          v0 = zs::pk(zs::lo(x0[nb]) + acc[4 * nb],     zs::hi(x0[nb]) + acc[4 * nb + 1]);
+          v1 = zs::pk(zs::lo(x1[nb]) + acc[4 * nb + 2], zs::hi(x1[nb]) + acc[4 * nb + 3]);
         }
         x0[nb] = v0; x1[nb] = v1;
         if constexpr (KEEP_P16) { y0[nb] = v0; y1[nb] = v1; }
-        s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
-        q0 = fmaf(bflo(v0), bflo(v0), q0); q0 = fmaf(bfhi(v0), bfhi(v0), q0);
-        q1 = fmaf(bflo(v1), bflo(v1), q1); q1 = fmaf(bfhi(v1), bfhi(v1), q1);
+        s0 += zs::lo(v0) + zs::hi(v0); s1 += zs::lo(v1) + zs::hi(v1);
+        q0 = fmaf(zs::lo(v0), zs::lo(v0), q0); q0 = fmaf(zs::hi(v0), zs::hi(v0), q0);
+        q1 = fmaf(zs::lo(v1), zs::lo(v1), q1); q1 = fmaf(zs::hi(v1), zs::hi(v1), q1);
       }
       if constexpr (!KEEP_P16) {
         __syncwarp();
@@ -2837,8 +2844,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       const float n0 = fmaf(-m0, i0, 0.25f), n1 = fmaf(-m1, i1, 0.25f);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(bflo(x0[nb]), i0, n0), fmaf(bfhi(x0[nb]), i0, n0));
-        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(bflo(x1[nb]), i1, n1), fmaf(bfhi(x1[nb]), i1, n1));
+        af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(zs::lo(x0[nb]), i0, n0), fmaf(zs::hi(x0[nb]), i0, n0));
+        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(zs::lo(x1[nb]), i1, n1), fmaf(zs::hi(x1[nb]), i1, n1));
       }
     }
 #pragma unroll
@@ -2987,12 +2994,12 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
         if constexpr (HACC_W2) {
           const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
           const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
-          x0[nb] = packB(bflo(x0[nb]) + f0.x, bfhi(x0[nb]) + f0.y);
-          x1[nb] = packB(bflo(x1[nb]) + f1.x, bfhi(x1[nb]) + f1.y);
-          ovf |= ((x0[nb] & 0x7f807f80u) + 0x00800080u) | ((x1[nb] & 0x7f807f80u) + 0x00800080u);
+          x0[nb] = zs::pk(zs::lo(x0[nb]) + f0.x, zs::hi(x0[nb]) + f0.y);
+          x1[nb] = zs::pk(zs::lo(x1[nb]) + f1.x, zs::hi(x1[nb]) + f1.y);
+          ovf |= zs::nonfinite2(x0[nb]) | zs::nonfinite2(x1[nb]);
         } else {
-          x0[nb] = packB(bflo(x0[nb]) + acc[4 * nb],     bfhi(x0[nb]) + acc[4 * nb + 1]);
-          x1[nb] = packB(bflo(x1[nb]) + acc[4 * nb + 2], bfhi(x1[nb]) + acc[4 * nb + 3]);
+          x0[nb] = zs::pk(zs::lo(x0[nb]) + acc[4 * nb],     zs::hi(x0[nb]) + acc[4 * nb + 1]);
+          x1[nb] = zs::pk(zs::lo(x1[nb]) + acc[4 * nb + 2], zs::hi(x1[nb]) + acc[4 * nb + 3]);
         }
       }
       if constexpr (HACC_W2) { if (valid && (ovf & 0x80008000u)) atomicExch(&fl90::LF_FL_PVOVF, 1u); }

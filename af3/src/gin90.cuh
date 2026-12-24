@@ -8,6 +8,7 @@
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <utility>
+#include "zstream.cuh"   // (#875: the pair stream's storage format)
 
 namespace gin90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -146,7 +147,7 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
         const uint4 x = raw[u];
-        float v[8] = {bflo(x.x), bfhi(x.x), bflo(x.y), bfhi(x.y), bflo(x.z), bfhi(x.z), bflo(x.w), bfhi(x.w)};
+        float v[8] = {zs::lo(x.x), zs::hi(x.x), zs::lo(x.y), zs::hi(x.y), zs::lo(x.z), zs::hi(x.z), zs::lo(x.w), zs::hi(x.w)};
         float s = 0.f;
 #pragma unroll
         for (int e = 0; e < 8; ++e) s += v[e];

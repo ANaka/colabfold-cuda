@@ -18,7 +18,7 @@ struct Params {
   CUtensorMap mW;      // kMajor(Wout) [128][1024]:  dims {1024, 128, 1},   box {64, 128, 1}, 128B swizzle
   const float* bias;
   const float* norm;
-  __nv_bfloat16* pair;
+  zs::T* pair;
   int n, Sp, tilesI, tilesJ, tiles;
   float down, up;
   bool after;
@@ -395,13 +395,13 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
     const float inv0 = 1.f / (p.after ? fmaxf(n0, 1.f) : (1e-3f + n0));
     const float inv1 = 1.f / (p.after ? fmaxf(n1, 1.f) : (1e-3f + n1));
     if (ok0) {
-      __nv_bfloat16* dst = p.pair + ((size_t)i0 * p.n + j0) * C;
+      zs::T* dst = p.pair + ((size_t)i0 * p.n + j0) * C;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const int col = nb * 8 + tig * 2;
         const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
-        const __nv_bfloat162 cur = *reinterpret_cast<const __nv_bfloat162*>(dst + col);
-        const float2 cf = __bfloat1622float2(cur);
+        const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
+        const float2 cf = zs::up2(cur);
         float v0, v1;
         if (p.after) {
           v0 = p.up * accOut[nb * 4 + 0] * inv0 + bv.x;
@@ -410,17 +410,17 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
           v0 = (bv.x + p.up * accOut[nb * 4 + 0]) * inv0;
           v1 = (bv.y + p.up * accOut[nb * 4 + 1]) * inv0;
         }
-        *reinterpret_cast<__nv_bfloat162*>(dst + col) = __floats2bfloat162_rn(cf.x + v0, cf.y + v1);
+        *reinterpret_cast<zs::T2*>(dst + col) = zs::pk2(cf.x + v0, cf.y + v1);
       }
     }
     if (ok1) {
-      __nv_bfloat16* dst = p.pair + ((size_t)i1 * p.n + j1) * C;
+      zs::T* dst = p.pair + ((size_t)i1 * p.n + j1) * C;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const int col = nb * 8 + tig * 2;
         const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
-        const __nv_bfloat162 cur = *reinterpret_cast<const __nv_bfloat162*>(dst + col);
-        const float2 cf = __bfloat1622float2(cur);
+        const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
+        const float2 cf = zs::up2(cur);
         float v2, v3;
         if (p.after) {
           v2 = p.up * accOut[nb * 4 + 2] * inv1 + bv.x;
@@ -429,7 +429,7 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
           v2 = (bv.x + p.up * accOut[nb * 4 + 2]) * inv1;
           v3 = (bv.y + p.up * accOut[nb * 4 + 3]) * inv1;
         }
-        *reinterpret_cast<__nv_bfloat162*>(dst + col) = __floats2bfloat162_rn(cf.x + v2, cf.y + v3);
+        *reinterpret_cast<zs::T2*>(dst + col) = zs::pk2(cf.x + v2, cf.y + v3);
       }
     }
   }
@@ -473,7 +473,7 @@ inline void run(const half* Lcg, const half* Rt, const half* Wout, const float* 
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.bias = bias;
   p.norm = norm;
-  p.pair = reinterpret_cast<__nv_bfloat16*>(pair);
+  p.pair = reinterpret_cast<zs::T*>(pair);
   p.n = n;
   p.Sp = Sp;
   p.tilesI = (n + 15) / 16;
@@ -678,33 +678,33 @@ __global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Pa
     const float inv1 = 1.f / (p.after ? fmaxf(n1, 1.f) : (1e-3f + n1));
     uint32_t ovf = 0u;
     if (ok0) {
-      __nv_bfloat16* dst = p.pair + ((size_t)i0 * p.n + j0) * C;
+      zs::T* dst = p.pair + ((size_t)i0 * p.n + j0) * C;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const int col = nb * 8 + tig * 2;
         const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
-        const __nv_bfloat162 cur = *reinterpret_cast<const __nv_bfloat162*>(dst + col);
-        const float2 cf = __bfloat1622float2(cur);
+        const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
+        const float2 cf = zs::up2(cur);
         float v0 = p.after ? (p.up * accOut[nb * 4 + 0] * inv0 + bv.x) : ((bv.x + p.up * accOut[nb * 4 + 0]) * inv0);
         float v1 = p.after ? (p.up * accOut[nb * 4 + 1] * inv0 + bv.y) : ((bv.y + p.up * accOut[nb * 4 + 1]) * inv0);
-        const __nv_bfloat162 res = __floats2bfloat162_rn(cf.x + v0, cf.y + v1);
-        ovf |= (*reinterpret_cast<const uint32_t*>(&res) & 0x7f807f80u) + 0x00800080u;
-        *reinterpret_cast<__nv_bfloat162*>(dst + col) = res;
+        const zs::T2 res = zs::pk2(cf.x + v0, cf.y + v1);
+        ovf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
+        *reinterpret_cast<zs::T2*>(dst + col) = res;
       }
     }
     if (ok1) {
-      __nv_bfloat16* dst = p.pair + ((size_t)i1 * p.n + j1) * C;
+      zs::T* dst = p.pair + ((size_t)i1 * p.n + j1) * C;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const int col = nb * 8 + tig * 2;
         const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
-        const __nv_bfloat162 cur = *reinterpret_cast<const __nv_bfloat162*>(dst + col);
-        const float2 cf = __bfloat1622float2(cur);
+        const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
+        const float2 cf = zs::up2(cur);
         float v2 = p.after ? (p.up * accOut[nb * 4 + 2] * inv1 + bv.x) : ((bv.x + p.up * accOut[nb * 4 + 2]) * inv1);
         float v3 = p.after ? (p.up * accOut[nb * 4 + 3] * inv1 + bv.y) : ((bv.y + p.up * accOut[nb * 4 + 3]) * inv1);
-        const __nv_bfloat162 res = __floats2bfloat162_rn(cf.x + v2, cf.y + v3);
-        ovf |= (*reinterpret_cast<const uint32_t*>(&res) & 0x7f807f80u) + 0x00800080u;
-        *reinterpret_cast<__nv_bfloat162*>(dst + col) = res;
+        const zs::T2 res = zs::pk2(cf.x + v2, cf.y + v3);
+        ovf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
+        *reinterpret_cast<zs::T2*>(dst + col) = res;
       }
     }
     if (ovf & 0x80008000u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
@@ -737,7 +737,7 @@ inline void run3Wg(const half* Lcg, const half* Rt, const half* Wout, const floa
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.bias = bias;
   p.norm = norm;
-  p.pair = reinterpret_cast<__nv_bfloat16*>(pair);
+  p.pair = reinterpret_cast<zs::T*>(pair);
   p.n = n;
   p.Sp = Sp;
   p.tilesI = (n + 23) / 24;
@@ -772,7 +772,7 @@ struct Params8 {
   const float* bias;
   const float* norm;
   const float* wScaleInv;
-  __nv_bfloat16* pair;
+  zs::T* pair;
   unsigned* ovf;
   int n, Sp, tilesI, tilesJ, tiles;
   float pScale, up;
@@ -1032,33 +1032,33 @@ __global__ void __launch_bounds__(512) opm8Fused3WgK(const __grid_constant__ Par
     const float inv0 = 1.f / (p.after ? fmaxf(n0, 1.f) : (1e-3f + n0));
     const float inv1 = 1.f / (p.after ? fmaxf(n1, 1.f) : (1e-3f + n1));
     if (ok0) {
-      __nv_bfloat16* dst = p.pair + ((size_t)i0 * p.n + j0) * C;
+      zs::T* dst = p.pair + ((size_t)i0 * p.n + j0) * C;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const int col = nb * 8 + tig * 2;
         const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
-        const __nv_bfloat162 cur = *reinterpret_cast<const __nv_bfloat162*>(dst + col);
-        const float2 cf = __bfloat1622float2(cur);
+        const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
+        const float2 cf = zs::up2(cur);
         float v0 = p.after ? (outScale * accOut[nb * 4 + 0] * inv0 + bv.x) : ((bv.x + outScale * accOut[nb * 4 + 0]) * inv0);
         float v1 = p.after ? (outScale * accOut[nb * 4 + 1] * inv0 + bv.y) : ((bv.y + outScale * accOut[nb * 4 + 1]) * inv0);
-        const __nv_bfloat162 res = __floats2bfloat162_rn(cf.x + v0, cf.y + v1);
-        bfOvf |= (*reinterpret_cast<const uint32_t*>(&res) & 0x7f807f80u) + 0x00800080u;
-        *reinterpret_cast<__nv_bfloat162*>(dst + col) = res;
+        const zs::T2 res = zs::pk2(cf.x + v0, cf.y + v1);
+        bfOvf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
+        *reinterpret_cast<zs::T2*>(dst + col) = res;
       }
     }
     if (ok1) {
-      __nv_bfloat16* dst = p.pair + ((size_t)i1 * p.n + j1) * C;
+      zs::T* dst = p.pair + ((size_t)i1 * p.n + j1) * C;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const int col = nb * 8 + tig * 2;
         const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
-        const __nv_bfloat162 cur = *reinterpret_cast<const __nv_bfloat162*>(dst + col);
-        const float2 cf = __bfloat1622float2(cur);
+        const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
+        const float2 cf = zs::up2(cur);
         float v2 = p.after ? (outScale * accOut[nb * 4 + 2] * inv1 + bv.x) : ((bv.x + outScale * accOut[nb * 4 + 2]) * inv1);
         float v3 = p.after ? (outScale * accOut[nb * 4 + 3] * inv1 + bv.y) : ((bv.y + outScale * accOut[nb * 4 + 3]) * inv1);
-        const __nv_bfloat162 res = __floats2bfloat162_rn(cf.x + v2, cf.y + v3);
-        bfOvf |= (*reinterpret_cast<const uint32_t*>(&res) & 0x7f807f80u) + 0x00800080u;
-        *reinterpret_cast<__nv_bfloat162*>(dst + col) = res;
+        const zs::T2 res = zs::pk2(cf.x + v2, cf.y + v3);
+        bfOvf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
+        *reinterpret_cast<zs::T2*>(dst + col) = res;
       }
     }
   }
@@ -1097,7 +1097,7 @@ inline void run8(const uint8_t* Lcg8, const uint8_t* Rt8, const opmOut90::E8W& w
   p.bias = bias;
   p.norm = norm;
   p.wScaleInv = w8.inv;
-  p.pair = reinterpret_cast<__nv_bfloat16*>(pair);
+  p.pair = reinterpret_cast<zs::T*>(pair);
   p.ovf = ovf;
   p.n = n;
   p.Sp = Sp;

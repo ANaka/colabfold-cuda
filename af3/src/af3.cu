@@ -4,6 +4,10 @@
 //
 // Reads <data-dir>/model.{idx,bin} (cpp/featurise/af3-featurise) and folds it: the fast path by default, --exact the
 // float32 one; a seam the input carries an oracle for is checked on the way.
+// (#875: AF3's pair stream is f16, zstream.cuh. The same line in af3.cu and fp8pair.cu: the two units share the pair. -DAF3_Z_F16=0: bf16)
+#ifndef AF3_Z_F16
+#define AF3_Z_F16 1
+#endif
 #include "../../cpp/featurise/standalone_api.h"
 #include "../../cpp/featurise/run_defaults.h"
 #include <dirent.h>
@@ -142,6 +146,24 @@ inline bool pairStays16(int n, int C, bool fast, bool keep16) {
                      shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels"))));
 }
 
+// (#875) is a value of the 16-bit pair Inf or NaN? One pass over it, 8 elements a thread and step
+__global__ void pairNonfiniteK(const uint4* __restrict__ pair, size_t quads, uint32_t* __restrict__ hit) {
+  uint32_t bad = 0;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < quads; i += (size_t)gridDim.x * blockDim.x) {
+    const uint4 v = pair[i];
+    bad |= zs::nonfinite2(v.x) | zs::nonfinite2(v.y) | zs::nonfinite2(v.z) | zs::nonfinite2(v.w);
+  }
+  if (bad & 0x80008000u) atomicExch(hit, 1u);
+}
+static bool pairNonfinite(const float* pair, size_t elems) {
+  if (elems & 7) { fprintf(stderr, "pairNonfinite: %zu elements\n", elems); lfExit(1); }
+  uint32_t* hit = scratch<uint32_t>("z.nonfinite", 1); uint32_t v = 0;
+  CK(cudaMemsetAsync(hit, 0, 4, STREAM));
+  const size_t quads = elems / 8;
+  pairNonfiniteK<<<(unsigned)std::min<size_t>(2112, (quads + 255) / 256), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(pair), quads, hit);
+  CK(cudaMemcpyAsync(&v, hit, 4, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
+  return v != 0;
+}
 // several GPUs on a sharded pair, at the trunk's or the sampler's end: every rank's rows onto rank 0 into a whole bf16
 // pair, every shared buffer given back (collectively), the other ranks gone; rank 0 folds on alone
 static void pairOntoRank0(Trunk& t) {
@@ -688,7 +710,7 @@ static int foldMain(int argc, char** argv) {
   const bool mcPossible = t.mcThreshold > 0 && mcOdds > 0;
   // the fold's pair in bf16 where every stack takes it (pair16Eligible)
   const bool want16 = fast && pair16Eligible(t);
-  if (want16) printf("trunk: the pair in bf16\n");
+  if (want16) printf("trunk: the pair in %s\n", BF16_PAIR ? "bf16" : zs::NAME);
   // 🔴 A TRUNK A SEED, WHERE THE TRUNK DEPENDS ON THE SEED. AlphaFold 3 runs its whole model once a seed, so every
   // seed's trunk draws its own MSA rows each pass (shared/af3/msa-draw.js); one trunk for every seed was the first
   // seed's draws under all of them. Where nothing is drawn - an alignment no deeper than the rows a pass reads, chai-1,
@@ -741,6 +763,7 @@ static int foldMain(int argc, char** argv) {
   // (...and after every replayed pass. AF3_PV_ROLL=0: only pass 0 and the end of the trunk)
   static const bool rollOn = !(getenv("AF3_PV_ROLL") && !atoi(getenv("AF3_PV_ROLL")));
   const bool rollLook = rollOn && earlyLook;
+  bool zWide = false;                  // (#875: this fold's pair left f16's range: f32 from there on)
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
     bool pvOverflow = false;           // this run of the group overflowed: nothing of it is kept
@@ -752,17 +775,21 @@ static int foldMain(int argc, char** argv) {
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
     }
-    if (gi == 0 && !pvRedo) { trunkLatch = trunkFull = 0; fl90::PV_BLK_SAFE = -1; }
+    if (gi == 0 && !pvRedo) { zWide = false; trunkLatch = trunkFull = 0; fl90::PV_BLK_SAFE = -1; }
+    const bool groupHold = fl90::PV_HACC_OFF;      // (#875: this group's second run, or a later seed after one: the overflow flag is not read any more)
     int trunkRedo = fl90::PV_HACC_OFF ? 0 : trunkLatch;   // (a group-level hit's hold, kept for the fold's later seeds, dominates: ChatGPT)
                                        // (claude, AF3_PV_TRUNK_REDO: this group's trunk overflowed and is being run again, alone. 1: only pass 0 in the safe forms, 2: all of it)
     double trunkThrownMs = 0;          // ...and the time of the run thrown away (the fold's trunk time includes it)
     if (trunkRedo && !pvRedo) fl90::PV_HACC_OFF = true;   // (an earlier seed's trunk of this fold overflowed: this one starts in the safe forms)
   trunkAgain:
     fl90::pvRollReset();
-    if (gi > 0 || t.p16 != want16 || pvRedo || trunkRedo) {   // a fresh fold (or seed, or a second run): the trunk restarts from zero recycled state
+    // (#875: an f16 pair ends at 65,504 where bf16 did not. Only a pair FOUND non-finite at the trunk's end, below, is run in f32:
+    // the usual overflow is an accumulator's, which the FP32 forms cure at 16 bits, and an f32 trunk is ~1.8x one of those)
+    const bool runP16 = want16 && !zWide;
+    if (gi > 0 || t.p16 != runP16 || pvRedo || trunkRedo) {   // a fresh fold (or seed, or a second run): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
-      if (!t.pair && !want16) t.pair = dalloc(pp);     // (left parked by the last fold)
-      usePair16(t, want16);   // (in place, the pair is the recycled one; zeroed)
+      if (!t.pair && !runP16) t.pair = dalloc(pp);     // (left parked by the last fold)
+      usePair16(t, runP16);   // (in place, the pair is the recycled one; zeroed)
       CK(cudaMemsetAsync(t.prevSingle, 0, (size_t)t.n * t.Cs * 4, STREAM));
       t.pass = 0;
     }
@@ -989,6 +1016,18 @@ static int foldMain(int argc, char** argv) {
         // (#836: a later pass overflowed under the large K shift: once more with the small one in the half forms, then the FP32 trunk)
         const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
         startTrunkRedo("the trunk", smaller ? 1 : 2); goto trunkAgain;
+      }
+      // (#875: an f16 pair is looked at itself, once a trunk: the flag above says an accumulator's overflow, and nothing in the trunk reads
+      // the last block's stores. An inf stays in its cell as inf or NaN through every later update and pass. Not a slab's rows)
+      if (zs::F16 && !BF16_PAIR && t.p16 && !sharded(t) && pairNonfinite(t.pair, pairs * t.C)) {
+        const bool room = mg::WORLD == 1 && framesDir.empty() && !shortPair(pairs, t.C);
+        fprintf(stderr, "%s: seed %llu: the pair left f16's range%s\n", room ? "warning" : "Error", (unsigned long long)seedGroups[gi][0],
+                room ? "; running the trunk again with an f32 pair" : ", and there is no room (or no single GPU) for an f32 one");
+        if (!room) lfExit(1);
+        trunkThrownMs += ms(f0, clock()); ++pvRedone;
+        zWide = true; fl90::PV_HACC_OFF = true;
+        if (!pvRedo && !groupHold) trunkRedo = 2;
+        goto trunkAgain;
       }
       if (trunkRedo && !pvRedo) fl90::PV_HACC_OFF = false;
       fl90::PV_TRUNK_REDONE = (trunkRedo || fl90::PV_BLK_REDONE) && !pvRedo;      // (#848: a repeated block too, the diffusion keeps the form it had)
@@ -1503,7 +1542,7 @@ static int foldMain(int argc, char** argv) {
         SHORT_PAIR_SHARE = 1;                 // (the one-GPU head, the whole pair: bf16 only where it is short of room)
         const bool p16 = shortPair(nn, t.C);
         float* head = whole;
-        if (!p16) { head = dalloc(pc); fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(whole), head, pc); }
+        if (!p16) { head = dalloc(pc); WITH_P16(fromBf16K<PT><<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const PT*>(whole), head, pc)); }
         const bool was16 = TRUNK_PAIR16; TRUNK_PAIR16 = p16;
         dealConfidence(head);
         TRUNK_PAIR16 = was16; SHORT_PAIR_SHARE = W;
@@ -1832,7 +1871,7 @@ static int foldMain(int argc, char** argv) {
         if (TRUNK_PAIR16) {          // (the head reads an f32 pair)
           const size_t pc = (size_t)t.n * t.n * t.C;
           widened = dalloc(pc);
-          fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(t.pair), widened, pc);
+          WITH_P16(fromBf16K<PT><<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const PT*>(t.pair), widened, pc));
           resPair = widened;
         }
         DdeConfidence dc = ddeConfidence(resPair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,

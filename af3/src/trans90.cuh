@@ -14,6 +14,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <utility>
+#include "zstream.cuh"   // (#875: the pair stream's storage format)
 
 namespace tr90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -291,7 +292,7 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
         const uint4 x = raw[u];
-        float v[8] = {bflo(x.x), bfhi(x.x), bflo(x.y), bfhi(x.y), bflo(x.z), bfhi(x.z), bflo(x.w), bfhi(x.w)};
+        float v[8] = {zs::lo(x.x), zs::hi(x.x), zs::lo(x.y), zs::hi(x.y), zs::lo(x.z), zs::hi(x.z), zs::lo(x.w), zs::hi(x.w)};
         float s = 0.f;
 #pragma unroll
         for (int e = 0; e < 8; ++e) { s += v[e]; }
@@ -494,8 +495,8 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
         uint32_t* r0 = reinterpret_cast<uint32_t*>(sR + (nb >> 3) * 16384 + swz(trow, (uint32_t)((nb & 7) * 16)) + 4 * q);
         uint32_t* r1 = r0 + 8 * 128 / 4;
         const uint32_t x0 = *r0, x1 = *r1;
-        *r0 = packB(bflo(x0) + (out[4 * nb] + b2.x), bfhi(x0) + (out[4 * nb + 1] + b2.y));
-        *r1 = packB(bflo(x1) + (out[4 * nb + 2] + b2.x), bfhi(x1) + (out[4 * nb + 3] + b2.y));
+        *r0 = zs::pk(zs::lo(x0) + (out[4 * nb] + b2.x), zs::hi(x0) + (out[4 * nb + 1] + b2.y));
+        *r1 = zs::pk(zs::lo(x1) + (out[4 * nb + 2] + b2.x), zs::hi(x1) + (out[4 * nb + 3] + b2.y));
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");

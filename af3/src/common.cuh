@@ -3,6 +3,7 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
+#include "zstream.cuh"
 #include <cerrno>
 #include <charconv>
 #include <dirent.h>
@@ -3427,21 +3428,24 @@ inline const float* Fdev(const std::string& k) {     // non-weight float inputs 
 // The activations' storage type is T throughout a stage: float for the precise path that
 // is checked against AF3, half for the fast one. Residual streams stay f32 either way.
 template <class T> constexpr cudaDataType cudaType() {
-  return std::is_same_v<T, float> ? CUDA_R_32F : std::is_same_v<T, __nv_bfloat16> ? CUDA_R_16BF : CUDA_R_16F;
+  return std::is_same_v<T, float> ? CUDA_R_32F : std::is_same_v<T, __nv_bfloat16> ? CUDA_R_16BF : std::is_same_v<T, zs::T> ? zs::CUDA_TYPE : CUDA_R_16F;
 }
 template <class T> __device__ __forceinline__ float toF(T v) {
   if constexpr (std::is_same_v<T, float>) return v;
   else if constexpr (std::is_same_v<T, __nv_bfloat16>) return __bfloat162float(v);
+  else if constexpr (std::is_same_v<T, zs::T>) return zs::toF(v);
   else return __half2float(v);
 }
 template <class T> __device__ __forceinline__ T fromF(float v) {
   if constexpr (std::is_same_v<T, float>) return v;
   else if constexpr (std::is_same_v<T, __nv_bfloat16>) return __float2bfloat16(v);
+  else if constexpr (std::is_same_v<T, zs::T>) return zs::fromF(v);
   else return __float2half(v);
 }
 // two adjacent elements of a 16-bit tensor as floats, bf16 or f16
 template <class T> __device__ __forceinline__ float2 ld2f(const T* p) {
   if constexpr (std::is_same_v<T, __nv_bfloat16>) return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p));
+  else if constexpr (std::is_same_v<T, zs::T>) return zs::up2(*reinterpret_cast<const zs::T2*>(p));
   else return __half22float2(*reinterpret_cast<const half2*>(p));
 }
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }

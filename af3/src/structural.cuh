@@ -111,8 +111,8 @@ __global__ void scatterPairK(PT* pair, const float* gathered, const float* proje
     if constexpr (std::is_same_v<PT, float>) {
       *reinterpret_cast<float4*>(pair + (size_t)ij * C + c) = v;
     } else {
-      __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
-      uint2 w; w.x = *reinterpret_cast<uint32_t*>(&lo); w.y = *reinterpret_cast<uint32_t*>(&hi);
+      const auto lo = zs::pack<PT>(v.x, v.y), hi = zs::pack<PT>(v.z, v.w);
+      uint2 w; w.x = *reinterpret_cast<const uint32_t*>(&lo); w.y = *reinterpret_cast<const uint32_t*>(&hi);
       *reinterpret_cast<uint2*>(pair + (size_t)ij * C + c) = w;
     }
     return;
@@ -121,7 +121,7 @@ __global__ void scatterPairK(PT* pair, const float* gathered, const float* proje
   if (t >= rows * C) return;
   size_t r = t / C; int c = (int)(t % C);
   int ij = order[r];
-  pair[(size_t)ij * C + c] = (PT)(gathered[t] + projected[t] + eSame[sameParent[ij] * C + c] + eTwin[twin[ij] * C + c]
+  pair[(size_t)ij * C + c] = fromF<PT>(gathered[t] + projected[t] + eSame[sameParent[ij] * C + c] + eTwin[twin[ij] * C + c]
                                 + ePrev[prev[ij] * C + c] + eNext[next[ij] * C + c] + eType[type[ij] * C + c]);
 }
 __global__ void attentionBiasK(float* bias, const int* sameParent, const int* twin, const int* prev, const int* next,
@@ -178,8 +178,9 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   if (lenW(E + "pairBlockProj") != (size_t)DDE_ROLES * DDE_ROLES * C * C) { fprintf(stderr, "pairBlockProj is not 49 x C x C\n"); lfExit(1); }
   // the structural pair in bf16 on the fast path, as the trunk's (PAIR16): half the bytes of the stage's largest tensor -
   // 18 GB of 36 at 4,204 structural tokens (OpenDDE-v2's CASP17 9yrq) - and the refiner's blocks on their bf16 forms
+  zPairSet(C);
   s.pair16 = fast;
-  s.pair = dalloc(fast ? (pairs * C + 1) / 2 : pairs * C);
+  s.pair = dalloc(s.pair16 ? (pairs * C + 1) / 2 : pairs * C);
   const int *sp = Idev("structural.sameParent"), *tw = Idev("structural.twin"), *pv = Idev("structural.prevBackbone"),
             *nx = Idev("structural.nextBackbone"), *ty = Idev("structural.rolePairType");
   // the sorted pairs whole, or - where two f32 [pairs, C] work buffers do not fit beside the pair they build (12.2 GB
@@ -203,7 +204,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
         W(E + "sameParentEmbedding"), W(E + "sameResidueTwinEmbedding"), W(E + "prevBbChainEmbedding"),
         W(E + "nextBbChainEmbedding"), W(E + "rolePairTypeEmbedding"), n, C, cnt);
     };
-    if (s.pair16) scatter(reinterpret_cast<__nv_bfloat16*>(s.pair)); else scatter(s.pair);
+    WITH_PT(s.pair16, scatter(reinterpret_cast<PT*>(s.pair)));
   }
   s.bias = dalloc(pairs);
   attentionBiasK<<<blocks(pairs), 256, 0, STREAM>>>(s.bias, sp, tw, pv, nx, ty, W(E + "attnBiasSameParent"),

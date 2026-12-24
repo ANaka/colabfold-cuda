@@ -77,8 +77,8 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
       float sa = 0.f, sb = 0.f;
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        sa += (bflo(fa[ks][0]) + bfhi(fa[ks][0])) + (bflo(fa[ks][2]) + bfhi(fa[ks][2]));
-        sb += (bflo(fa[ks][1]) + bfhi(fa[ks][1])) + (bflo(fa[ks][3]) + bfhi(fa[ks][3]));
+        sa += (zs::lo(fa[ks][0]) + zs::hi(fa[ks][0])) + (zs::lo(fa[ks][2]) + zs::hi(fa[ks][2]));
+        sb += (zs::lo(fa[ks][1]) + zs::hi(fa[ks][1])) + (zs::lo(fa[ks][3]) + zs::hi(fa[ks][3]));
       }
       sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
       sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
@@ -87,10 +87,10 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
         float d;
-        d = bflo(fa[ks][0]) - meanA; va = fmaf(d, d, va); d = bfhi(fa[ks][0]) - meanA; va = fmaf(d, d, va);
-        d = bflo(fa[ks][2]) - meanA; va = fmaf(d, d, va); d = bfhi(fa[ks][2]) - meanA; va = fmaf(d, d, va);
-        d = bflo(fa[ks][1]) - meanB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][1]) - meanB; vb = fmaf(d, d, vb);
-        d = bflo(fa[ks][3]) - meanB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][3]) - meanB; vb = fmaf(d, d, vb);
+        d = zs::lo(fa[ks][0]) - meanA; va = fmaf(d, d, va); d = zs::hi(fa[ks][0]) - meanA; va = fmaf(d, d, va);
+        d = zs::lo(fa[ks][2]) - meanA; va = fmaf(d, d, va); d = zs::hi(fa[ks][2]) - meanA; va = fmaf(d, d, va);
+        d = zs::lo(fa[ks][1]) - meanB; vb = fmaf(d, d, vb); d = zs::hi(fa[ks][1]) - meanB; vb = fmaf(d, d, vb);
+        d = zs::lo(fa[ks][3]) - meanB; vb = fmaf(d, d, vb); d = zs::hi(fa[ks][3]) - meanB; vb = fmaf(d, d, vb);
       }
       va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
       vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
@@ -100,10 +100,10 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
         const int k0 = 16 * ks + 2 * q;
         const float2 g0 = *reinterpret_cast<const float2*>(sG + k0), c0 = *reinterpret_cast<const float2*>(sB + k0);
         const float2 g1 = *reinterpret_cast<const float2*>(sG + k0 + 8), c1 = *reinterpret_cast<const float2*>(sB + k0 + 8);
-        fa[ks][0] = packH(fmaf((bflo(fa[ks][0]) - meanA) * rA, g0.x, c0.x), fmaf((bfhi(fa[ks][0]) - meanA) * rA, g0.y, c0.y));
-        fa[ks][1] = packH(fmaf((bflo(fa[ks][1]) - meanB) * rB, g0.x, c0.x), fmaf((bfhi(fa[ks][1]) - meanB) * rB, g0.y, c0.y));
-        fa[ks][2] = packH(fmaf((bflo(fa[ks][2]) - meanA) * rA, g1.x, c1.x), fmaf((bfhi(fa[ks][2]) - meanA) * rA, g1.y, c1.y));
-        fa[ks][3] = packH(fmaf((bflo(fa[ks][3]) - meanB) * rB, g1.x, c1.x), fmaf((bfhi(fa[ks][3]) - meanB) * rB, g1.y, c1.y));
+        fa[ks][0] = packH(fmaf((zs::lo(fa[ks][0]) - meanA) * rA, g0.x, c0.x), fmaf((zs::hi(fa[ks][0]) - meanA) * rA, g0.y, c0.y));
+        fa[ks][1] = packH(fmaf((zs::lo(fa[ks][1]) - meanB) * rB, g0.x, c0.x), fmaf((zs::hi(fa[ks][1]) - meanB) * rB, g0.y, c0.y));
+        fa[ks][2] = packH(fmaf((zs::lo(fa[ks][2]) - meanA) * rA, g1.x, c1.x), fmaf((zs::hi(fa[ks][2]) - meanA) * rA, g1.y, c1.y));
+        fa[ks][3] = packH(fmaf((zs::lo(fa[ks][3]) - meanB) * rB, g1.x, c1.x), fmaf((zs::hi(fa[ks][3]) - meanB) * rB, g1.y, c1.y));
       }
     }
 #pragma unroll

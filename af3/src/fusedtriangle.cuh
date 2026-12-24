@@ -31,36 +31,48 @@ inline LF_TLS bool PAIR16 = false;
 inline void needF32Pair(const char* where) {
   if (PAIR16) { fprintf(stderr, "%s has no bf16-pair form: the stack should have kept the pair f32\n", where); lfExit(1); }
 }
-// ...and with the flag given (the trunk's pair outside its pair-track updates: t.p16)
-#define WITH_PT(flag, ...) do { if (flag) { using PT = __nv_bfloat16; __VA_ARGS__; } else { using PT = float; __VA_ARGS__; } } while (0)
+// (#875) which 16-bit format the pair behind PAIR16 has in an f16 build: bf16 where this is set (zPairSet: every width but 128, every card
+// but Hopper). Nothing to choose in a bf16 build
+inline LF_TLS bool BF16_PAIR = false;
+// (#875) a path that adds a bf16 product to the pair in cuBLAS, or reads the pair as bf16: not for an f16 stream
+inline void bf16PairOnly(const char* where) {
+  if (zs::F16 && !BF16_PAIR) { fprintf(stderr, "%s takes a bf16 pair, the stream is f16 (AF3_Z_F16)\n", where); lfExit(1); }
+}
+// (PT: the pair's element. WITH_PT with the flag given - the trunk's pair outside its pair-track updates, t.p16; WITH_P16: a 16-bit pair known)
+#define WITH_P16(...) do { if (zs::F16 && BF16_PAIR) { using PT = __nv_bfloat16; __VA_ARGS__; } else { using PT = zs::T; __VA_ARGS__; } } while (0)
+#define WITH_PT(flag, ...) do { if (flag) WITH_P16(__VA_ARGS__); else { using PT = float; __VA_ARGS__; } } while (0)
 template <class PT> __device__ __forceinline__ void pairSt(float* p, size_t i, float v) { reinterpret_cast<PT*>(p)[i] = fromF<PT>(v); }
-#define WITH_PAIR_T(...) do { if (PAIR16) { using PT = __nv_bfloat16; __VA_ARGS__; } else { using PT = float; __VA_ARGS__; } } while (0)
+#define WITH_PAIR_T(...) WITH_PT(PAIR16, __VA_ARGS__)
 template <class PT> __device__ __forceinline__ float pairLd(const float* p, size_t i) {
   return (float)reinterpret_cast<const PT*>(p)[i];
 }
+__device__ __forceinline__ __nv_bfloat16 pairLdg(const __nv_bfloat16* p) { return __ldg(p); }
+#if AF3_Z_F16
+__device__ __forceinline__ zs::T pairLdg(const zs::T* p) { return zs::ldg(p); }
+#endif
 template <class PT> __device__ __forceinline__ float4 pairLd4(const float* p, size_t i) {
   if constexpr (std::is_same_v<PT, float>) return *reinterpret_cast<const float4*>(p + i);
   else {
     uint2 w = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(p) + i);
-    float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&w.x)), b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&w.y));
+    float2 a = zs::unpack<PT>(&w.x), b = zs::unpack<PT>(&w.y);
     return make_float4(a.x, a.y, b.x, b.y);
   }
 }
 template <class PT> __device__ __forceinline__ void pairSt4(float* p, size_t i, float4 v) {
   if constexpr (std::is_same_v<PT, float>) *reinterpret_cast<float4*>(p + i) = v;
   else {
-    __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y), b = __floats2bfloat162_rn(v.z, v.w);
-    uint2 w; w.x = *reinterpret_cast<uint32_t*>(&a); w.y = *reinterpret_cast<uint32_t*>(&b);
+    const auto a = zs::pack<PT>(v.x, v.y), b = zs::pack<PT>(v.z, v.w);
+    uint2 w; w.x = *reinterpret_cast<const uint32_t*>(&a); w.y = *reinterpret_cast<const uint32_t*>(&b);
     *reinterpret_cast<uint2*>(reinterpret_cast<PT*>(p) + i) = w;
   }
 }
 template <class PT> __device__ __forceinline__ float2 pairLd2(const float* p, size_t i) {
   if constexpr (std::is_same_v<PT, float>) return *reinterpret_cast<const float2*>(p + i);
-  else return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(reinterpret_cast<const PT*>(p) + i));
+  else return zs::unpack<PT>(reinterpret_cast<const PT*>(p) + i);
 }
 template <class PT> __device__ __forceinline__ void pairSt2(float* p, size_t i, float2 v) {
   if constexpr (std::is_same_v<PT, float>) *reinterpret_cast<float2*>(p + i) = v;
-  else *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<PT*>(p) + i) = __floats2bfloat162_rn(v.x, v.y);
+  else *reinterpret_cast<typename zs::Pk<PT>::T2*>(reinterpret_cast<PT*>(p) + i) = zs::pack<PT>(v.x, v.y);
 }
 #ifndef LN_VEC16
 #define LN_VEC16 1
@@ -162,7 +174,7 @@ __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowO
       size_t row = rowOf(warp + (base + b) * WARPS);
       const PT* xp = reinterpret_cast<const PT*>(x) + (row != SIZE_MAX ? row * C + lane : 0);
 #pragma unroll
-      for (int k = 0; k < K; ++k) w[b][k] = row != SIZE_MAX ? xp[32 * k] : PT(0.f);
+      for (int k = 0; k < K; ++k) w[b][k] = row != SIZE_MAX ? xp[32 * k] : zs::zero<PT>();
     }
 #pragma unroll
     for (int b = 0; b < B; ++b) {
@@ -1464,7 +1476,7 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
       float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + cl0), v;
       if constexpr (PF) v = pv[hh][i];
       else {
-        const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].x)), hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].y));
+        const float2 lo = zs::unpack<PT>(&pv[hh][i].x), hi = zs::unpack<PT>(&pv[hh][i].y);
         v = make_float4(lo.x, lo.y, hi.x, hi.y);
       }
       if (ob) {
@@ -1587,7 +1599,7 @@ gridOutPK(const half* __restrict__ gathered, const half* __restrict__ Wout,
         float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + cl0), v;
         if constexpr (PF) { v = pv[hh][i]; }
         else {
-          const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].x)), hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].y));
+          const float2 lo = zs::unpack<PT>(&pv[hh][i].x), hi = zs::unpack<PT>(&pv[hh][i].y);
           v = make_float4(lo.x, lo.y, hi.x, hi.y);
         }
         if (ob) {
@@ -1843,7 +1855,7 @@ gridOutSK(const half* __restrict__ gathered, const half* __restrict__ Wout, floa
     float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + (lane % LR) * 4), v;
     if constexpr (PF) { v = pv[i]; }
     else {
-      const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[i].x)), hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[i].y));
+      const float2 lo = zs::unpack<PT>(&pv[i].x), hi = zs::unpack<PT>(&pv[i].y);
       v = make_float4(lo.x, lo.y, hi.x, hi.y);
     }
     if (ob) {

@@ -1,10 +1,16 @@
 // AF3's unit of the pair track's e4m3 kernels (fp8kern.cuh): gridIn8K, triIn8K without biases, pairTransition8K's SwiGLU
 // form - a translation unit of its own (a kernel's code depends on the size of the unit it is compiled in: dev/af2.md).
 // The host side (fp8host.cuh, in af3.cu's unit) prepares the weights and calls the launchers below.
+// (#875: AF3's pair stream is f16, zstream.cuh. The same line in af3.cu and fp8pair.cu: the two units share the pair. -DAF3_Z_F16=0: bf16)
+#ifndef AF3_Z_F16
+#define AF3_Z_F16 1
+#endif
 #include "fp8kern.cuh"
 #include "fp8pair.h"
 namespace f8a {
 using namespace f8k;
+static thread_local bool PAIR_BF16 = false;                 // (#875: the 16-bit pair is bf16 in an f16 build - fusedtriangle.cuh's BF16_PAIR)
+void pairIsBf16(bool on) { PAIR_BF16 = on; }
 template <class K> static void smemOnce(K kernel, bool& done, size_t bytes) {
   if (!done) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes); done = true; }
 }
@@ -19,9 +25,9 @@ void launchGridIn8(bool pairBf16, int warps, const float* pair, const float* lnS
     gridIn8K<WARPS, PT><<<(unsigned)((rows + 16 * WARPS - 1) / (16 * WARPS)), 32 * WARPS, smem, stream>>>(
       pair, lnScale, lnOffset, W8, alpha, out, n, q0, rows, tr, Wb8, alphaB, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi);
   };
-  struct BF { using type = __nv_bfloat16; }; struct FL { using type = float; };
-  if (warps == 8) { if (pairBf16) go(std::integral_constant<int, 8>{}, BF{}); else go(std::integral_constant<int, 8>{}, FL{}); }
-  else { if (pairBf16) go(std::integral_constant<int, 4>{}, BF{}); else go(std::integral_constant<int, 4>{}, FL{}); }
+  struct BF { using type = zs::T; }; struct BO { using type = __nv_bfloat16; }; struct FL { using type = float; };
+  if (warps == 8) { if (pairBf16 && zs::F16 && PAIR_BF16) go(std::integral_constant<int, 8>{}, BO{}); else if (pairBf16) go(std::integral_constant<int, 8>{}, BF{}); else go(std::integral_constant<int, 8>{}, FL{}); }
+  else { if (pairBf16 && zs::F16 && PAIR_BF16) go(std::integral_constant<int, 4>{}, BO{}); else if (pairBf16) go(std::integral_constant<int, 4>{}, BF{}); else go(std::integral_constant<int, 4>{}, FL{}); }
 }
 void launchTriIn8(bool pairBf16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wt8,
                   float alpha, __nv_fp8_e4m3* a, __nv_fp8_e4m3* b, void* t2, bool t2e4m3, int n, int np, size_t cs, Rect rm,
@@ -34,8 +40,9 @@ void launchTriIn8(bool pairBf16, const float* pair, const float* mask, const flo
     smemOnce(triIn8K<PT, T2, false>, done, smem);
     triIn8K<PT, T2, false><<<(unsigned)((cs + 127) / 128), 128, smem, stream>>>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, (T2*)t2, n, np, cs, nullptr, r);
   };
-  struct BF { using type = __nv_bfloat16; }; struct FL { using type = float; }; struct TH { using type = half; }; struct T8 { using type = F8; };
-  if (pairBf16) { if (t2e4m3) go(BF{}, T8{}); else go(BF{}, TH{}); }
+  struct BF { using type = zs::T; }; struct BO { using type = __nv_bfloat16; }; struct FL { using type = float; }; struct TH { using type = half; }; struct T8 { using type = F8; };
+  if (pairBf16 && zs::F16 && PAIR_BF16) { if (t2e4m3) go(BO{}, T8{}); else go(BO{}, TH{}); }
+  else if (pairBf16) { if (t2e4m3) go(BF{}, T8{}); else go(BF{}, TH{}); }
   else { if (t2e4m3) go(FL{}, T8{}); else go(FL{}, TH{}); }
 }
 size_t transition8Smem(int wm) {
@@ -54,8 +61,8 @@ void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, co
     smemOnce(pairTransition8K<WM, PT, true>, done, smem);
     pairTransition8K<WM, PT, true><<<(unsigned)((rows + 16 * WM - 1) / (16 * WM)), 64 * WM, smem, stream>>>(x, lnScale, lnOffset, W1t, W2t, rows, I, nullptr, nullptr, s1, s2);
   };
-  struct BF { using type = __nv_bfloat16; }; struct FL { using type = float; };
-  if (wm == 8) { if (pairBf16) go(std::integral_constant<int, 8>{}, BF{}); else go(std::integral_constant<int, 8>{}, FL{}); }
-  else { if (pairBf16) go(std::integral_constant<int, 4>{}, BF{}); else go(std::integral_constant<int, 4>{}, FL{}); }
+  struct BF { using type = zs::T; }; struct BO { using type = __nv_bfloat16; }; struct FL { using type = float; };
+  if (wm == 8) { if (pairBf16 && zs::F16 && PAIR_BF16) go(std::integral_constant<int, 8>{}, BO{}); else if (pairBf16) go(std::integral_constant<int, 8>{}, BF{}); else go(std::integral_constant<int, 8>{}, FL{}); }
+  else { if (pairBf16 && zs::F16 && PAIR_BF16) go(std::integral_constant<int, 4>{}, BO{}); else if (pairBf16) go(std::integral_constant<int, 4>{}, BF{}); else go(std::integral_constant<int, 4>{}, FL{}); }
 }
 }  // namespace f8a

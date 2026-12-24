@@ -469,7 +469,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       }
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const float a0 = bflo(x0[nb]), a1 = bfhi(x0[nb]), b0 = bflo(x1[nb]), b1 = bfhi(x1[nb]);
+        const float a0 = zs::lo(x0[nb]), a1 = zs::hi(x0[nb]), b0 = zs::lo(x1[nb]), b1 = zs::hi(x1[nb]);
         s0 += a0 + a1; v0 = fmaf(a0, a0, fmaf(a1, a1, v0));
         s1 += b0 + b1; v1 = fmaf(b0, b0, fmaf(b1, b1, v1));
       }
@@ -486,11 +486,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         for (int nb = 0; nb < 16; ++nb) {
           if constexpr (GO_E8) {
             const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
-            go8[st][2 * hh]     |= e8x2(fmaf(bflo(x0[nb]), i0, mi0), fmaf(bfhi(x0[nb]), i0, mi0)) << sh;
-            go8[st][2 * hh + 1] |= e8x2(fmaf(bflo(x1[nb]), i1, mi1), fmaf(bfhi(x1[nb]), i1, mi1)) << sh;
+            go8[st][2 * hh]     |= e8x2(fmaf(zs::lo(x0[nb]), i0, mi0), fmaf(zs::hi(x0[nb]), i0, mi0)) << sh;
+            go8[st][2 * hh + 1] |= e8x2(fmaf(zs::lo(x1[nb]), i1, mi1), fmaf(zs::hi(x1[nb]), i1, mi1)) << sh;
           } else {
-            af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(bflo(x0[nb]), i0, mi0), fmaf(bfhi(x0[nb]), i0, mi0));
-            af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(bflo(x1[nb]), i1, mi1), fmaf(bfhi(x1[nb]), i1, mi1));
+            af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(zs::lo(x0[nb]), i0, mi0), fmaf(zs::hi(x0[nb]), i0, mi0));
+            af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(zs::lo(x1[nb]), i1, mi1), fmaf(zs::hi(x1[nb]), i1, mi1));
           }
         }
       } else {
@@ -499,8 +499,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       for (int nb = 0; nb < 16; ++nb) {
         const float2 gm = SM ? *reinterpret_cast<const float2*>(sGmG + 8 * nb + 2 * q) : __ldg(reinterpret_cast<const float2*>(p.gmG + 8 * nb + 2 * q));
         const float2 bt = SM ? *reinterpret_cast<const float2*>(sBtG + 8 * nb + 2 * q) : __ldg(reinterpret_cast<const float2*>(p.btG + 8 * nb + 2 * q));
-        af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(fmaf(bflo(x0[nb]), i0, mi0), gm.x, bt.x), fmaf(fmaf(bfhi(x0[nb]), i0, mi0), gm.y, bt.y));
-        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(fmaf(bflo(x1[nb]), i1, mi1), gm.x, bt.x), fmaf(fmaf(bfhi(x1[nb]), i1, mi1), gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(fmaf(zs::lo(x0[nb]), i0, mi0), gm.x, bt.x), fmaf(fmaf(zs::hi(x0[nb]), i0, mi0), gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(fmaf(zs::lo(x1[nb]), i1, mi1), gm.x, bt.x), fmaf(fmaf(zs::hi(x1[nb]), i1, mi1), gm.y, bt.y));
       }
       }
 #else
@@ -508,14 +508,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
         x0[nb] = r0[0]; x1[nb] = r0[8 * 128 / 4];
-        s0 += bflo(x0[nb]) + bfhi(x0[nb]); s1 += bflo(x1[nb]) + bfhi(x1[nb]);
+        s0 += zs::lo(x0[nb]) + zs::hi(x0[nb]); s1 += zs::lo(x1[nb]) + zs::hi(x1[nb]);
       }
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
       const float m0 = s0 * (1.f / 128.f), m1 = s1 * (1.f / 128.f);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const float a = bflo(x0[nb]) - m0, b = bfhi(x0[nb]) - m0, c = bflo(x1[nb]) - m1, d = bfhi(x1[nb]) - m1;
+        const float a = zs::lo(x0[nb]) - m0, b = zs::hi(x0[nb]) - m0, c = zs::lo(x1[nb]) - m1, d = zs::hi(x1[nb]) - m1;
         v0 = fmaf(a, a, v0); v0 = fmaf(b, b, v0); v1 = fmaf(c, c, v1); v1 = fmaf(d, d, v1);
       }
       v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
@@ -525,8 +525,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       for (int nb = 0; nb < 16; ++nb) {
         const float2 gm = __ldg(reinterpret_cast<const float2*>(p.gmG + 8 * nb + 2 * q));
         const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btG + 8 * nb + 2 * q));
-        af[nb >> 1][(nb & 1) * 2]     = packH(fmaf((bflo(x0[nb]) - m0) * i0, gm.x, bt.x), fmaf((bfhi(x0[nb]) - m0) * i0, gm.y, bt.y));
-        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((bflo(x1[nb]) - m1) * i1, gm.x, bt.x), fmaf((bfhi(x1[nb]) - m1) * i1, gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2]     = packH(fmaf((zs::lo(x0[nb]) - m0) * i0, gm.x, bt.x), fmaf((zs::hi(x0[nb]) - m0) * i0, gm.y, bt.y));
+        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((zs::lo(x1[nb]) - m1) * i1, gm.x, bt.x), fmaf((zs::hi(x1[nb]) - m1) * i1, gm.y, bt.y));
       }
 #endif
     }
@@ -740,28 +740,28 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     for (int nb = 0; nb < 16; ++nb) {
       uint32_t n0, n1;
       if constexpr (GO_E8) {
-        n0 = packB(fmaf(accA[4 * nb], p.e8io, bflo(x0[nb])),     fmaf(accA[4 * nb + 1], p.e8io, bfhi(x0[nb])));
-        n1 = packB(fmaf(accA[4 * nb + 2], p.e8io, bflo(x1[nb])), fmaf(accA[4 * nb + 3], p.e8io, bfhi(x1[nb])));
+        n0 = zs::pk(fmaf(accA[4 * nb], p.e8io, zs::lo(x0[nb])),     fmaf(accA[4 * nb + 1], p.e8io, zs::hi(x0[nb])));
+        n1 = zs::pk(fmaf(accA[4 * nb + 2], p.e8io, zs::lo(x1[nb])), fmaf(accA[4 * nb + 3], p.e8io, zs::hi(x1[nb])));
       } else if constexpr (HACC16) {
         const float2 o0 = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb]));
         const float2 o1 = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb + 1]));
-        n0 = packB(bflo(x0[nb]) + o0.x, bfhi(x0[nb]) + o0.y);
-        n1 = packB(bflo(x1[nb]) + o1.x, bfhi(x1[nb]) + o1.y);
+        n0 = zs::pk(zs::lo(x0[nb]) + o0.x, zs::hi(x0[nb]) + o0.y);
+        n1 = zs::pk(zs::lo(x1[nb]) + o1.x, zs::hi(x1[nb]) + o1.y);
       } else {
-        n0 = packB(bflo(x0[nb]) + accA[4 * nb],     bfhi(x0[nb]) + accA[4 * nb + 1]);
-        n1 = packB(bflo(x1[nb]) + accA[4 * nb + 2], bfhi(x1[nb]) + accA[4 * nb + 3]);
+        n0 = zs::pk(zs::lo(x0[nb]) + accA[4 * nb],     zs::hi(x0[nb]) + accA[4 * nb + 1]);
+        n1 = zs::pk(zs::lo(x1[nb]) + accA[4 * nb + 2], zs::hi(x1[nb]) + accA[4 * nb + 3]);
       }
       p0[nb] = n0; p1[nb] = n1;
       if constexpr (QKV8) {
         if (nb == 0) { mnA = n0; mxA_b = n0; mnB = n1; mxB_b = n1; }
         else {
-          asm("min.bf16x2 %0, %0, %1;\n" : "+r"(mnA)   : "r"(n0));
-          asm("max.bf16x2 %0, %0, %1;\n" : "+r"(mxA_b) : "r"(n0));
-          asm("min.bf16x2 %0, %0, %1;\n" : "+r"(mnB)   : "r"(n1));
-          asm("max.bf16x2 %0, %0, %1;\n" : "+r"(mxB_b) : "r"(n1));
+          mnA = zs::min2(mnA, n0);
+          mxA_b = zs::max2(mxA_b, n0);
+          mnB = zs::min2(mnB, n1);
+          mxB_b = zs::max2(mxB_b, n1);
         }
       }
-      const float a0 = bflo(n0), a1 = bfhi(n0), b0v = bflo(n1), b1v = bfhi(n1);
+      const float a0 = zs::lo(n0), a1 = zs::hi(n0), b0v = zs::lo(n1), b1v = zs::hi(n1);
       s0 += a0 + a1; s1 += b0v + b1v;
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
       v0 = fmaf(a0, a0, fmaf(a1, a1, v0));
@@ -875,8 +875,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       const float i0 = rsqrtf(fmaxf(fmaf(-m0, m0, v0 * (1.f / 128.f)), 0.f) + 1e-5f);
       const float i1 = rsqrtf(fmaxf(fmaf(-m1, m1, v1 * (1.f / 128.f)), 0.f) + 1e-5f);
       const float mi0 = fmaf(-m0, i0, 0.25f), mi1 = fmaf(-m1, i1, 0.25f);
-      float xMinA = fminf(bflo(mnA), bfhi(mnA)), xMaxA = fmaxf(bflo(mxA_b), bfhi(mxA_b));
-      float xMinB = fminf(bflo(mnB), bfhi(mnB)), xMaxB = fmaxf(bflo(mxB_b), bfhi(mxB_b));
+      float xMinA = fminf(zs::lo(mnA), zs::hi(mnA)), xMaxA = fmaxf(zs::lo(mxA_b), zs::hi(mxA_b));
+      float xMinB = fminf(zs::lo(mnB), zs::hi(mnB)), xMaxB = fmaxf(zs::lo(mxB_b), zs::hi(mxB_b));
       xMinA = fminf(xMinA, __shfl_xor_sync(~0u, xMinA, 1)); xMinA = fminf(xMinA, __shfl_xor_sync(~0u, xMinA, 2));
       xMaxA = fmaxf(xMaxA, __shfl_xor_sync(~0u, xMaxA, 1)); xMaxA = fmaxf(xMaxA, __shfl_xor_sync(~0u, xMaxA, 2));
       xMinB = fminf(xMinB, __shfl_xor_sync(~0u, xMinB, 1)); xMinB = fminf(xMinB, __shfl_xor_sync(~0u, xMinB, 2));
@@ -892,10 +892,10 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       uint32_t ax8[4][4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        ax8[j][0] = ggPackS8x4(bflo(p0[4 * j]),     bfhi(p0[4 * j]),     bflo(p0[4 * j + 1]), bfhi(p0[4 * j + 1]), rAs, mAs);
-        ax8[j][1] = ggPackS8x4(bflo(p1[4 * j]),     bfhi(p1[4 * j]),     bflo(p1[4 * j + 1]), bfhi(p1[4 * j + 1]), rBs, mBs);
-        ax8[j][2] = ggPackS8x4(bflo(p0[4 * j + 2]), bfhi(p0[4 * j + 2]), bflo(p0[4 * j + 3]), bfhi(p0[4 * j + 3]), rAs, mAs);
-        ax8[j][3] = ggPackS8x4(bflo(p1[4 * j + 2]), bfhi(p1[4 * j + 2]), bflo(p1[4 * j + 3]), bfhi(p1[4 * j + 3]), rBs, mBs);
+        ax8[j][0] = ggPackS8x4(zs::lo(p0[4 * j]),     zs::hi(p0[4 * j]),     zs::lo(p0[4 * j + 1]), zs::hi(p0[4 * j + 1]), rAs, mAs);
+        ax8[j][1] = ggPackS8x4(zs::lo(p1[4 * j]),     zs::hi(p1[4 * j]),     zs::lo(p1[4 * j + 1]), zs::hi(p1[4 * j + 1]), rBs, mBs);
+        ax8[j][2] = ggPackS8x4(zs::lo(p0[4 * j + 2]), zs::hi(p0[4 * j + 2]), zs::lo(p0[4 * j + 3]), zs::hi(p0[4 * j + 3]), rAs, mAs);
+        ax8[j][3] = ggPackS8x4(zs::lo(p1[4 * j + 2]), zs::hi(p1[4 * j + 2]), zs::lo(p1[4 * j + 3]), zs::hi(p1[4 * j + 3]), rBs, mBs);
         fenceR4(ax8[j]);
       }
       auto epiStoreS8 = [&](auto blkTag, int32_t (&acc)[64], bool needWait, bool startNextP) {
@@ -1143,13 +1143,13 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         const int c = 8 * nb + 2 * q;
         uint32_t h0, h1;
         if constexpr (FOLD) {
-          h0 = packH(fmaf(bflo(p0[nb]), i0, mi0), fmaf(bfhi(p0[nb]), i0, mi0));
-          h1 = packH(fmaf(bflo(p1[nb]), i1, mi1), fmaf(bfhi(p1[nb]), i1, mi1));
+          h0 = packH(fmaf(zs::lo(p0[nb]), i0, mi0), fmaf(zs::hi(p0[nb]), i0, mi0));
+          h1 = packH(fmaf(zs::lo(p1[nb]), i1, mi1), fmaf(zs::hi(p1[nb]), i1, mi1));
         } else {
           const float2 gm = SM ? *reinterpret_cast<const float2*>(sGmQ + c) : __ldg(reinterpret_cast<const float2*>(p.gmQ + c));
           const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btQ + c));
-          h0 = packH(fmaf(fmaf(bflo(p0[nb]), i0, mi0), gm.x, bt.x), fmaf(fmaf(bfhi(p0[nb]), i0, mi0), gm.y, bt.y));
-          h1 = packH(fmaf(fmaf(bflo(p1[nb]), i1, mi1), gm.x, bt.x), fmaf(fmaf(bfhi(p1[nb]), i1, mi1), gm.y, bt.y));
+          h0 = packH(fmaf(fmaf(zs::lo(p0[nb]), i0, mi0), gm.x, bt.x), fmaf(fmaf(zs::hi(p0[nb]), i0, mi0), gm.y, bt.y));
+          h1 = packH(fmaf(fmaf(zs::lo(p1[nb]), i1, mi1), gm.x, bt.x), fmaf(fmaf(zs::hi(p1[nb]), i1, mi1), gm.y, bt.y));
         }
         af[nb >> 1][(nb & 1) * 2]     = h0;
         af[nb >> 1][(nb & 1) * 2 + 1] = h1;
@@ -1180,7 +1180,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       const float m0 = s0 * (1.f / 128.f), m1 = s1 * (1.f / 128.f);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const float a = bflo(p0[nb]) - m0, b = bfhi(p0[nb]) - m0, c = bflo(p1[nb]) - m1, d = bfhi(p1[nb]) - m1;
+        const float a = zs::lo(p0[nb]) - m0, b = zs::hi(p0[nb]) - m0, c = zs::lo(p1[nb]) - m1, d = zs::hi(p1[nb]) - m1;
         v0 = fmaf(a, a, v0); v0 = fmaf(b, b, v0); v1 = fmaf(c, c, v1); v1 = fmaf(d, d, v1);
       }
       v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
@@ -1192,8 +1192,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         const int c = 8 * nb + 2 * q;
         const float2 gm = __ldg(reinterpret_cast<const float2*>(p.gmQ + c));
         const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btQ + c));
-        const uint32_t h0 = packH(fmaf((bflo(p0[nb]) - m0) * i0, gm.x, bt.x), fmaf((bfhi(p0[nb]) - m0) * i0, gm.y, bt.y));
-        const uint32_t h1 = packH(fmaf((bflo(p1[nb]) - m1) * i1, gm.x, bt.x), fmaf((bfhi(p1[nb]) - m1) * i1, gm.y, bt.y));
+        const uint32_t h0 = packH(fmaf((zs::lo(p0[nb]) - m0) * i0, gm.x, bt.x), fmaf((zs::hi(p0[nb]) - m0) * i0, gm.y, bt.y));
+        const uint32_t h1 = packH(fmaf((zs::lo(p1[nb]) - m1) * i1, gm.x, bt.x), fmaf((zs::hi(p1[nb]) - m1) * i1, gm.y, bt.y));
         af[nb >> 1][(nb & 1) * 2]     = h0;
         af[nb >> 1][(nb & 1) * 2 + 1] = h1;
         const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));

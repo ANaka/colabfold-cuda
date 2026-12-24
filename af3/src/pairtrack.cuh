@@ -641,19 +641,19 @@ constexpr size_t NEVER_WHOLE = ~(size_t)0;     // (transition's rowsMost: always
 template <class T, class PT = float>
 __global__ void __launch_bounds__(256, 6)
 gatedAddK(float* pair, const T* proj, const T* gate, size_t n) {
-  if constexpr (std::is_same_v<T, half> && std::is_same_v<PT, __nv_bfloat16>) {
+  if constexpr (std::is_same_v<T, half> && !std::is_same_v<PT, float>) {
     if ((n & 7) == 0) {
       size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
       if (i >= (n >> 3)) return;
       uint4 p = reinterpret_cast<uint4*>(pair)[i], pr = reinterpret_cast<const uint4*>(proj)[i],
             gt = reinterpret_cast<const uint4*>(gate)[i];
-      __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&p);
+      auto* pp = reinterpret_cast<typename zs::Pk<PT>::T2*>(&p);
       const half2* pr2 = reinterpret_cast<const half2*>(&pr);
       const half2* gt2 = reinterpret_cast<const half2*>(&gt);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        float2 x = __bfloat1622float2(pp[k]), a = __half22float2(pr2[k]), g = __half22float2(gt2[k]);
-        pp[k] = __floats2bfloat162_rn(x.x + a.x * sigm(g.x), x.y + a.y * sigm(g.y));
+        float2 x = zs::unpack<PT>(pp + k), a = __half22float2(pr2[k]), g = __half22float2(gt2[k]);
+        pp[k] = zs::pack<PT>(x.x + a.x * sigm(g.x), x.y + a.y * sigm(g.y));
       }
       reinterpret_cast<uint4*>(pair)[i] = p;
       return;
@@ -676,20 +676,21 @@ gatedAddK(float* pair, const T* proj, const T* gate, size_t n) {
 }
 // ---- the pair's rows in either element type (PAIR16): a row's address, a LayerNorm of rows, a product added in
 inline float* pairRow(float* pair, size_t row, int C) {
-  return PAIR16 ? reinterpret_cast<float*>(reinterpret_cast<__nv_bfloat16*>(pair) + row * C) : pair + row * C;
+  return PAIR16 ? reinterpret_cast<float*>(reinterpret_cast<zs::T*>(pair) + row * C) : pair + row * C;
 }
 inline const float* pairRow(const float* pair, size_t row, int C) { return pairRow(const_cast<float*>(pair), row, C); }
 // pair16[r] += h[r] for rows of C halves (the bf16 pair's row-direction grid output, after its f16 GEMM)
+template <class PT>
 __global__ void __launch_bounds__(256, 6)
-addHalfToBf16K(__nv_bfloat16* pair, const half* h, size_t n8) {
+addHalfToBf16K(PT* pair, const half* h, size_t n8) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n8) return;
   uint4 p = reinterpret_cast<uint4*>(pair)[i], a = reinterpret_cast<const uint4*>(h)[i];
-  __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&p); const half2* aa = reinterpret_cast<const half2*>(&a);
+  auto* pp = reinterpret_cast<typename zs::Pk<PT>::T2*>(&p); const half2* aa = reinterpret_cast<const half2*>(&a);
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
-    float2 x = __bfloat1622float2(pp[k]), y = __half22float2(aa[k]);
-    pp[k] = __floats2bfloat162_rn(x.x + y.x, x.y + y.y);
+    float2 x = zs::unpack<PT>(pp + k), y = __half22float2(aa[k]);
+    pp[k] = zs::pack<PT>(x.x + y.x, x.y + y.y);
   }
   reinterpret_cast<uint4*>(pair)[i] = p;
 }
@@ -700,7 +701,7 @@ inline void rowOut16(const half* gathered, float* pair, size_t rows, int Wd, int
   for (size_t r0 = 0; r0 < rows; r0 += per) {
     size_t r = std::min(per, rows - r0);
     linear<half, half>(gathered + r0 * Wd, o, r, Wd, C, w);
-    addHalfToBf16K<<<blocks(r * C / 8), 256, 0, STREAM>>>(reinterpret_cast<__nv_bfloat16*>(pair) + r0 * C, o, r * C / 8);
+    WITH_P16(addHalfToBf16K<PT><<<blocks(r * C / 8), 256, 0, STREAM>>>(reinterpret_cast<PT*>(pair) + r0 * C, o, r * C / 8));
   }
 }
 // LN of pair rows [r0, r0 + rows) into out (the pair f32 or, under PAIR16, bf16)
@@ -1647,7 +1648,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     linear<T, T>(centred, t1, rows, HW, C, pre + ".outputProjection");
     linear<T, T>(norm + r0 * C, t2, rows, C, C, pre + ".gatingLinear");
     WITH_PAIR_T(
-      size_t gw = std::is_same_v<T, half> && std::is_same_v<PT, __nv_bfloat16> && ((rows * C) & 7) == 0 ? (rows * C) >> 3
+      size_t gw = std::is_same_v<T, half> && !std::is_same_v<PT, float> && ((rows * C) & 7) == 0 ? (rows * C) >> 3
                 : std::is_same_v<T, half> && std::is_same_v<PT, float> && ((rows * C) & 3) == 0 ? (rows * C) >> 2 : rows * C;
       gatedAddK<T, PT><<<blocks(gw), 256, 0, STREAM>>>(pairRow(into(pair), r0, C), t1, t2, rows * C));
   }
@@ -1695,6 +1696,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
       uint8_t* gated8 = scratch<uint8_t>("tr.gated8", chunk * I);
       for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
         size_t r = std::min(rowsPer, rows - r0);
+        bf16PairOnly("a pair GEMM");
         glu90::upDown8(reinterpret_cast<const B16*>(pairRow(x, r0, C)), reinterpret_cast<B16*>(pairRow(into(x), r0, C)),
                        r, C, I, pre, x8, gated8);
       }
@@ -1702,7 +1704,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
       B16* gated = scratch<B16>("tr.gatedbf", chunk * I);
       for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
         size_t r = std::min(rowsPer, rows - r0);
+        bf16PairOnly("a pair GEMM");
         glu90::up8Bf16(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, x8, gated);
+        bf16PairOnly("a pair GEMM");
         linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
       }
     }
@@ -1716,7 +1720,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
     for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
       size_t r = std::min(rowsPer, rows - r0);
+      bf16PairOnly("a pair GEMM");
       glu90::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
+      bf16PairOnly("a pair GEMM");
       linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
     }
     return;
@@ -1757,6 +1763,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
               size_t r = std::min(rowsPer, rows - r0);
               transitionUpK<CC, WU, NC, XR, B16, B16, MB><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
                 pairRow(x, r0, C), W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1t, gated, r, I);
+              bf16PairOnly("a pair GEMM");
               linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
             }
             return;
@@ -1809,7 +1816,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
     for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
       size_t r = std::min(rowsPer, rows - r0);
+      bf16PairOnly("a pair GEMM");
       glu80::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
+      bf16PairOnly("a pair GEMM");
       linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
     }
     return;
@@ -1884,7 +1893,7 @@ inline std::string paddedColumns(const std::string& w, int C, int k, int kp) {
 template <class PT = float, class TO = float>
 __global__ void __launch_bounds__(256, 6)
 addGridK(float* __restrict__ pair, const TO* __restrict__ out, int n, int C, size_t r0, size_t R, bool tr) {
-  if constexpr (std::is_same_v<PT, __nv_bfloat16> && std::is_same_v<TO, half>) {
+  if constexpr (!std::is_same_v<PT, float> && std::is_same_v<TO, half>) {
     if ((C & 7) == 0) {
       int c8 = C >> 3;
       size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1901,12 +1910,12 @@ addGridK(float* __restrict__ pair, const TO* __restrict__ out, int n, int C, siz
         idx8 = to * (size_t)c8 + c;
       }
       uint4 p = reinterpret_cast<uint4*>(pair)[idx8], a = reinterpret_cast<const uint4*>(out)[t];
-      __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&p);
+      auto* pp = reinterpret_cast<typename zs::Pk<PT>::T2*>(&p);
       const half2* aa = reinterpret_cast<const half2*>(&a);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        float2 x = __bfloat1622float2(pp[k]), y = __half22float2(aa[k]);
-        pp[k] = __floats2bfloat162_rn(x.x + y.x, x.y + y.y);
+        float2 x = zs::unpack<PT>(pp + k), y = __half22float2(aa[k]);
+        pp[k] = zs::pack<PT>(x.x + y.x, x.y + y.y);
       }
       reinterpret_cast<uint4*>(pair)[idx8] = p;
       return;
@@ -2552,7 +2561,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;
       const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
-      if (PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
+      if (PAIR16 && (!zs::F16 || BF16_PAIR) && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {     // (its GEMMs add bf16 products into the pair; an f16 stream takes the f16 product and addGridK below)
         static const bool gridOut8 = fp8TriHopper() && !(getenv("AF3_GRID_OUT8") && !atoi(getenv("AF3_GRID_OUT8")));
         if (gridOut8 && n >= 128 && g256K8 && !m && (D == 32 || D == 64) && (C % 16) == 0 && (Wd % 16) == 0 && prs <= (size_t)INT_MAX) {
           // Chai-1 reaches the E4M3 ceiling at 8. Select per model, keeping
@@ -2585,6 +2594,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             packMark();
             glu90::packW2e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wo, w8.first, w8.second, Wd, C);
           }
+          bf16PairOnly("a pair GEMM");
           fp8GemmTN(C, (int)prs, Wd, 1.f / (gridOut8Sc * w8.second), w8.first, Wd, 0, g8, Wd, 0,
                     pairRow(into(pair), r0 * n, C), C, 0, 1, CUDA_R_16BF, 1.f);
           continue;
@@ -2593,6 +2603,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         B16* g16 = scratch<B16>("grid.gathered", prs * Wd);
         if (flashGrid2RDirect<B16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
           endG256K8();
+          bf16PairOnly("a pair GEMM");
           linear<B16, B16>(g16, reinterpret_cast<B16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
           continue;
         }
@@ -2632,7 +2643,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (PAIR16 && !outBias) {     // (a bf16 pair: the product in f16, added where it belongs)
         T* o16 = scratch<T>("grid.out16", prs * C);
         linear<T, T>(gathered, o16, prs, Wd, C, pre + ".outputProjection");
-        addGridK<__nv_bfloat16, T><<<blocks((C & 7) == 0 ? prs * C / 8 : prs * C / 4), 256, 0, STREAM>>>(into(pair), o16, n, C, r0, rows, tr);
+        WITH_P16(addGridK<PT, T><<<blocks((C & 7) == 0 ? prs * C / 8 : prs * C / 4), 256, 0, STREAM>>>(into(pair), o16, n, C, r0, rows, tr));
         continue;
       }
     }
@@ -2648,6 +2659,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 // 128-channel fused triangle (or, where that does not fit, the streaming one from FUSED_WIDE_MIN_TOKENS), the fused
 // grid attention and the fused transition - and nothing takes the big-input or parallel paths (the f32 pair's arm on
 // the fast path removed in 40aeaf6: --exact is the f32 path)
+// (#875) the 16-bit format of a fold's pair, by its width and the card: an f16 stream has the 128-channel Hopper kernels only; the wide
+// tracks add bf16 products to the pair in cuBLAS, and pair_tc5's kernels are bf16 throughout. Called where a pair is made
+inline bool zPairBf16(int C) { return zs::F16 && !(C == 128 && hopperKernels() && !ptc::ready()); }
+inline void zPairSet(int C) { BF16_PAIR = zPairBf16(C); f8a::pairIsBf16(BF16_PAIR); }
 inline bool pairBf16Ok(int n, int C, const std::string& B0) {
   // the wider tracks (256, 384, 512): their streaming triangle, the unfused one, the 256-channel and unfused
   // transitions and the unfused grid attention all take a bf16 pair - their big-input forms too (the blocked

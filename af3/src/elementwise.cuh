@@ -408,6 +408,9 @@ layerNormVK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, const flo
       if constexpr (std::is_same_v<TO, half>) {
         half2 h0 = __floats2half2_rn(a0, b0), h1 = __floats2half2_rn(a1, b1);
         out2.x = *reinterpret_cast<uint32_t*>(&h0); out2.y = *reinterpret_cast<uint32_t*>(&h1);
+      } else if constexpr (std::is_same_v<TO, zs::T>) {
+        zs::T2 h0 = zs::pk2(a0, b0), h1 = zs::pk2(a1, b1);
+        out2.x = *reinterpret_cast<uint32_t*>(&h0); out2.y = *reinterpret_cast<uint32_t*>(&h1);
       } else {
         __nv_bfloat162 h0 = __floats2bfloat162_rn(a0, b0), h1 = __floats2bfloat162_rn(a1, b1);
         out2.x = *reinterpret_cast<uint32_t*>(&h0); out2.y = *reinterpret_cast<uint32_t*>(&h1);
@@ -417,6 +420,7 @@ layerNormVK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, const flo
       float a = (v[k][0] - mean) * inv * sc[k][0] + of[k][0], b = (v[k][1] - mean) * inv * sc[k][1] + of[k][1];
       if constexpr (RELU) { a = fmaxf(a, 0.f); b = fmaxf(b, 0.f); }
       if constexpr (std::is_same_v<TO, half>) *reinterpret_cast<half2*>(y + row * C + c) = __floats2half2_rn(a, b);
+      else if constexpr (std::is_same_v<TO, zs::T>) *reinterpret_cast<zs::T2*>(y + row * C + c) = zs::pk2(a, b);
       else *reinterpret_cast<__nv_bfloat162*>(y + row * C + c) = __floats2bfloat162_rn(a, b);
     }
   }
@@ -546,6 +550,11 @@ __global__ void opmAddK(float* pair, const float* x, const float* bias, const fl
     if constexpr (std::is_same_v<PT, float>) {
       float4 p4 = *reinterpret_cast<const float4*>(pair + at);
       *reinterpret_cast<float4*>(pair + at) = make_float4(p4.x + v.x, p4.y + v.y, p4.z + v.z, p4.w + v.w);
+    } else if constexpr (std::is_same_v<PT, zs::T>) {
+      uint2 u2 = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(pair) + at);
+      const float2 q0 = zs::up2(*reinterpret_cast<const zs::T2*>(&u2.x)), q1 = zs::up2(*reinterpret_cast<const zs::T2*>(&u2.y));
+      zs::T2 o0 = zs::pk2(q0.x + v.x, q0.y + v.y), o1 = zs::pk2(q1.x + v.z, q1.y + v.w);
+      *reinterpret_cast<uint2*>(reinterpret_cast<PT*>(pair) + at) = make_uint2(*reinterpret_cast<uint32_t*>(&o0), *reinterpret_cast<uint32_t*>(&o1));
     } else if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
       uint2 u2 = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(pair) + at);
       float2 q0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u2.x));

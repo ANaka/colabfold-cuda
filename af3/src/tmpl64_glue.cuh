@@ -96,7 +96,7 @@ struct ExitParams {
   const float* lnScale;        // [64] outputLayerNormScale
   const float* lnOffset;       // [64] outputLayerNormOffset
   const half* Wout;            // [64, 128] row-major Wh("outputLinear")
-  __nv_bfloat16* pair;         // [pairs, 128] read-modify-write
+  zs::T* pair;         // [pairs, 128] read-modify-write
   float rep;                   // slot repeat
   float invT;                  // 1.f / (1e-7f + templates)
   size_t pairs;
@@ -168,10 +168,10 @@ tmplExit64K(const __grid_constant__ ExitParams p) {
         constexpr size_t strideIn = IN_DUP128 ? 128 : 64;
         raw = *reinterpret_cast<const uint4*>(p.x64 + gr * strideIn + c0);
       }
-      const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
-      const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
-      const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
-      const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+      const float2 f0 = IN_DUP128 ? zs::up2(*reinterpret_cast<const zs::T2*>(&raw.x)) : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));   // (the pad's activation is a stream of the 128-channel kernels)
+      const float2 f1 = IN_DUP128 ? zs::up2(*reinterpret_cast<const zs::T2*>(&raw.y)) : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));   // (the pad's activation is a stream of the 128-channel kernels)
+      const float2 f2 = IN_DUP128 ? zs::up2(*reinterpret_cast<const zs::T2*>(&raw.z)) : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));   // (the pad's activation is a stream of the 128-channel kernels)
+      const float2 f3 = IN_DUP128 ? zs::up2(*reinterpret_cast<const zs::T2*>(&raw.w)) : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));   // (the pad's activation is a stream of the 128-channel kernels)
       float sm1 = (f0.x + f0.y) + (f1.x + f1.y) + (f2.x + f2.y) + (f3.x + f3.y);
       float sm2 = f0.x*f0.x + f0.y*f0.y + f1.x*f1.x + f1.y*f1.y + f2.x*f2.x + f2.y*f2.y + f3.x*f3.x + f3.y*f3.y;
 #pragma unroll
@@ -232,13 +232,13 @@ tmplExit64K(const __grid_constant__ ExitParams p) {
     const int q = lane & 3;
     auto addHalf = [&](int lr, int halfIdx) {
       if (r0 + lr >= p.pairs) return;
-      __nv_bfloat162* sRow = reinterpret_cast<__nv_bfloat162*>(sm.sOut[wg]) + lr * 64;
+      zs::T2* sRow = reinterpret_cast<zs::T2*>(sm.sOut[wg]) + lr * 64;
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        float2 p0 = __bfloat1622float2(sRow[4 * j + q]);
-        sRow[4 * j + q] = __floats2bfloat162_rn(p0.x + acc0[4 * j + 2 * halfIdx + 0], p0.y + acc0[4 * j + 2 * halfIdx + 1]);
-        float2 p1 = __bfloat1622float2(sRow[32 + 4 * j + q]);
-        sRow[32 + 4 * j + q] = __floats2bfloat162_rn(p1.x + acc1[4 * j + 2 * halfIdx + 0], p1.y + acc1[4 * j + 2 * halfIdx + 1]);
+        float2 p0 = zs::up2(sRow[4 * j + q]);
+        sRow[4 * j + q] = zs::pk2(p0.x + acc0[4 * j + 2 * halfIdx + 0], p0.y + acc0[4 * j + 2 * halfIdx + 1]);
+        float2 p1 = zs::up2(sRow[32 + 4 * j + q]);
+        sRow[32 + 4 * j + q] = zs::pk2(p1.x + acc1[4 * j + 2 * halfIdx + 0], p1.y + acc1[4 * j + 2 * halfIdx + 1]);
       }
     };
     addHalf(lr0, 0);
@@ -264,7 +264,7 @@ tmplExit64K(const __grid_constant__ ExitParams p) {
 // #656d: Fused Template ENTRY (bf16 pair -> LN -> 128->64 + row[j]+col[i] [+ bias] [+ geom] -> bf16 [64 or dup128])
 // =========================================================================
 struct EntryParams {
-  const __nv_bfloat16* pair;   // [pairs, 128]
+  const zs::T* pair;   // [pairs, 128]
   const float* lnScale;        // [128] queryEmbeddingNormScale
   const float* lnOffset;       // [128] queryEmbeddingNormOffset
   const half* Wz;              // [128, 64] row-major Wh("templatePairEmbedding8" / "zProjection")
@@ -364,10 +364,10 @@ tmplEntry64K(const __grid_constant__ EntryParams p) {
       if (gr < p.pairs) {
         raw = *reinterpret_cast<const uint4*>(p.pair + gr * 128 + c0);
       }
-      const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
-      const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
-      const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
-      const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+      const float2 f0 = zs::up2(*reinterpret_cast<const zs::T2*>(&raw.x));
+      const float2 f1 = zs::up2(*reinterpret_cast<const zs::T2*>(&raw.y));
+      const float2 f2 = zs::up2(*reinterpret_cast<const zs::T2*>(&raw.z));
+      const float2 f3 = zs::up2(*reinterpret_cast<const zs::T2*>(&raw.w));
       float sm1 = (f0.x + f0.y) + (f1.x + f1.y) + (f2.x + f2.y) + (f3.x + f3.y);
       float sm2 = f0.x*f0.x + f0.y*f0.y + f1.x*f1.x + f1.y*f1.y + f2.x*f2.x + f2.y*f2.y + f3.x*f3.x + f3.y*f3.y;
 #pragma unroll
@@ -443,7 +443,7 @@ tmplEntry64K(const __grid_constant__ EntryParams p) {
           v0 += pbp * sm.gW[0][c]   + u0 * sm.gW[1][c]   + u1 * sm.gW[2][c]   + u2 * sm.gW[3][c]   + bbp * sm.gW[4][c];
           v1 += pbp * sm.gW[0][c+1] + u0 * sm.gW[1][c+1] + u1 * sm.gW[2][c+1] + u2 * sm.gW[3][c+1] + bbp * sm.gW[4][c+1];
         }
-        sRow[4 * j + q] = __floats2bfloat162_rn(v0, v1);
+        if constexpr (OUT_DUP128) reinterpret_cast<zs::T2*>(sRow)[4 * j + q] = zs::pk2(v0, v1); else sRow[4 * j + q] = __floats2bfloat162_rn(v0, v1);
       }
     };
     finishRow(lr0, 0);
@@ -476,7 +476,7 @@ tmplEntry64K(const __grid_constant__ EntryParams p) {
 // Separate LF_TLS smemAttrNamed per specialization, capture-safe (matches tmpl64.cuh:1614!)
 template <bool IN_DUP128>
 inline void launchExit64(const __nv_bfloat16* x64, const float* lnScale, const float* lnOffset,
-                         const half* Wout, __nv_bfloat16* pair, float rep, float invT, size_t pairs) {
+                         const half* Wout, zs::T* pair, float rep, float invT, size_t pairs) {
   static LF_TLS bool attrSet = false;
   if (!attrSet) {
     smemAttrNamed(tmplExit64K<IN_DUP128>, sizeof(ExitSmem),
@@ -491,7 +491,7 @@ inline void launchExit64(const __nv_bfloat16* x64, const float* lnScale, const f
 }
 
 template <bool OUT_DUP128, bool HAS_GEOM = false>
-inline void launchEntry64(const __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,
+inline void launchEntry64(const zs::T* pair, const float* lnScale, const float* lnOffset,
                           const half* Wz, const float* row, const float* col, const float* bias,
                           __nv_bfloat16* out, int n, size_t pairs,
                           const int* bin = nullptr, const float* pb = nullptr, const float* uv = nullptr, const float* bb = nullptr,

@@ -7,6 +7,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 namespace f8a {
+void pairIsBf16(bool on);     // (#875) the 16-bit pair of the calls below is bf16, in a build whose stream is f16
 struct Rect { int i0 = 0, J = 0, j0 = 0; size_t size = 0; bool T = false; int ab0 = 0, ab1 = -1; };
 // gridInK's form at C 128, NQ 512, NC 64 columns a stage (64 x 128 bytes), one row tile a warp
 constexpr size_t gridIn8Smem(int warps) {

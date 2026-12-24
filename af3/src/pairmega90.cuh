@@ -19,7 +19,7 @@ struct PackWeights {
 inline LF_TLS PackWeights PW;
 
 struct Params {
-  const __nv_bfloat16* trunk16;
+  const zs::T* trunk16;
   const int *res, *tok, *asym, *ent, *sym;
   const float *sc0, *of0, *V_scale, *V_off, *W_rel, *W0_main;
   const float *scT[2], *ofT[2], *W1[2], *W2[2];
@@ -224,7 +224,7 @@ __global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constan
     const int ii = tile / nJ, j0 = (tile - ii * nJ) * 128;
     const size_t rowBase = (size_t)ii * p.n;
     {
-      __nv_bfloat16* t16S = reinterpret_cast<__nv_bfloat16*>(&sm.xBuf[0][0]);
+      zs::T* t16S = reinterpret_cast<zs::T*>(&sm.xBuf[0][0]);
       const uint32_t t16Base = su(t16S);
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
@@ -261,8 +261,8 @@ __global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constan
         }
         nOnes = __shfl_sync(~0u, nOnes, 0);
         uint2 raw = *reinterpret_cast<const uint2*>(t16S + lr * 128 + col);
-        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
-        float2 f0 = __bfloat1622float2(b2[0]), f1 = __bfloat1622float2(b2[1]);
+        const zs::T2* b2 = reinterpret_cast<const zs::T2*>(&raw);
+        float2 f0 = zs::up2(b2[0]), f1 = zs::up2(b2[1]);
         float s = (f0.x + f0.y) + (f1.x + f1.y);
         for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
         s += (float)nOnes; const float mean = s * (1.f / 267.f);
@@ -519,7 +519,7 @@ inline void ensurePacked() {
   PW.keyW0 = w0;
 }
 
-inline void run(const __nv_bfloat16* trunk16, float* tp, half* const* hostBiasPtrs, int n, int stride) {
+inline void run(const zs::T* trunk16, float* tp, half* const* hostBiasPtrs, int n, int stride) {
   ensurePacked();
   CK(cudaMemcpyAsync(PW.dBiasPtrs, hostBiasPtrs, 24 * sizeof(half*), cudaMemcpyHostToDevice, STREAM));
   const std::string P = "diffusion.conditioning", E = "diffusion.encoder", T = "diffusion.transformer";

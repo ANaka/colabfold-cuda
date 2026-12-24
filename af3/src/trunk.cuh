@@ -90,17 +90,19 @@ void parallelPairUpdates(float* pair, const float* mask, int n, int C, const std
   }
 }
 
-__global__ void toBf16K(const float* x, __nv_bfloat16* y, size_t n) {
+template <class PT = zs::T>
+__global__ void toBf16K(const float* x, PT* y, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) y[i] = __float2bfloat16(x[i]);
+  if (i < n) y[i] = fromF<PT>(x[i]);
 }
-__global__ void fromBf16K(const __nv_bfloat16* x, float* y, size_t n) {
+template <class PT>
+__global__ void fromBf16K(const PT* x, float* y, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0) {
-    if (i < (n >> 2)) reinterpret_cast<float4*>(y)[i] = pairLd4<__nv_bfloat16>(reinterpret_cast<const float*>(x), i << 2);
+    if (i < (n >> 2)) reinterpret_cast<float4*>(y)[i] = pairLd4<PT>(reinterpret_cast<const float*>(x), i << 2);
     return;
   }
-  if (i < n) y[i] = __bfloat162float(x[i]);
+  if (i < n) y[i] = toF(x[i]);
 }
 // ---------------------------------------------------------------- embedder
 // pair[i][j] = left[i] + right[j] (+ optional constant row prev0[c] on pass 0)
@@ -116,11 +118,11 @@ __global__ void outerSumK(const float* left, const float* right, float* pair, in
     float4 s = make_float4(l.x + r.x, l.y + r.y, l.z + r.z, l.w + r.w);
     if (prev0) {
       float4 p0 = __ldg(reinterpret_cast<const float4*>(prev0 + c));
-      if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
-        s.x = __bfloat162float(__float2bfloat16(s.x)) + p0.x;
-        s.y = __bfloat162float(__float2bfloat16(s.y)) + p0.y;
-        s.z = __bfloat162float(__float2bfloat16(s.z)) + p0.z;
-        s.w = __bfloat162float(__float2bfloat16(s.w)) + p0.w;
+      if constexpr (!std::is_same_v<PT, float>) {
+        s.x = toF(fromF<PT>(s.x)) + p0.x;
+        s.y = toF(fromF<PT>(s.y)) + p0.y;
+        s.z = toF(fromF<PT>(s.z)) + p0.z;
+        s.w = toF(fromF<PT>(s.w)) + p0.w;
       } else {
         s.x += p0.x; s.y += p0.y; s.z += p0.z; s.w += p0.w;
       }
@@ -132,7 +134,7 @@ __global__ void outerSumK(const float* left, const float* right, float* pair, in
   int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / n), j = (int)(ij % n);
   float s = left[(size_t)i * C + c] + right[(size_t)j * C + c];
   if (prev0) {
-    if constexpr (std::is_same_v<PT, __nv_bfloat16>) s = __bfloat162float(__float2bfloat16(s)) + prev0[c];
+    if constexpr (!std::is_same_v<PT, float>) s = toF(fromF<PT>(s)) + prev0[c];
     else s += prev0[c];
   }
   pairSt<PT>(pair, t, s);
@@ -612,7 +614,7 @@ inline void usePair16(Trunk& t, bool on) {
     const bool shared = mg::splitting(t.pair);     // (several GPUs: the shared pair has f32's room, and is kept)
     if (t.pair && !shared) { CK(cudaFree(t.pair)); ++MEM_GEN; }
     if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); ++MEM_GEN; t.prevPair = nullptr; }
-    if (!shared) t.pair = on ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>(pc)) : dalloc(pc);
+    if (!shared) t.pair = on ? reinterpret_cast<float*>(dallocT<zs::T>(pc)) : dalloc(pc);
     t.p16 = on;
   }
   // (made here whenever it is missing: a pair kept bf16 past the trunk - TRUNK_PAIR16 - gives prevPair back at the
@@ -620,7 +622,7 @@ inline void usePair16(Trunk& t, bool on) {
   if (!t.prevPair && !t.inPlaceRecycle) {
     t.prevRow = !sharded(t) && prevPairOneRow(t);
     const size_t pe = t.prevRow ? (size_t)t.C : pc;
-    t.prevPair = on ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(pe)) : poolAlloc(pe);
+    t.prevPair = on ? reinterpret_cast<float*>(poolAllocT<zs::T>(pe)) : poolAlloc(pe);
   }
   CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0,
                      (!t.inPlaceRecycle && t.prevRow ? (size_t)t.C : sharded(t) ? heldPairs(t) * t.C : pc) * e, STREAM));
@@ -633,7 +635,7 @@ inline void pairToF32(Trunk& t) {
   if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch();   // (near the card's limit: the trunk's scratch first)
   if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); t.prevPair = nullptr; ++MEM_GEN; }
   float* f = poolAlloc(pc);
-  fromBf16K<<<blocks((pc & 3) == 0 ? (pc >> 2) : pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(t.pair), f, pc);
+  WITH_P16(fromBf16K<PT><<<blocks((pc & 3) == 0 ? (pc >> 2) : pc), 256, 0, STREAM>>>(reinterpret_cast<const PT*>(t.pair), f, pc));
   CK(cudaFreeAsync(t.pair, STREAM)); t.pair = f; ++MEM_GEN;
   t.p16 = false;
 }
@@ -725,9 +727,10 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   t.swap = M.flag("trunk.dialect.swapTransposedBias");
   t.divide = M.flag("trunk.dialect.triangleMulDivideByLength");
   size_t pairs = (size_t)t.n * t.n;
+  zPairSet(t.C);
   t.p16 = wantPair16 && pair16Eligible(t);
   const size_t e = t.p16 ? 2 : 4;
-  auto pairAlloc = [&] { return t.p16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>(pairs * t.C)) : dalloc(pairs * t.C); };
+  auto pairAlloc = [&] { return t.p16 ? reinterpret_cast<float*>(dallocT<zs::T>(pairs * t.C)) : dalloc(pairs * t.C); };
   if (mg::WORLD > 1 && sh::ON) {
     // several GPUs on a sharded pair: this rank's slab and its z^T twin (shared), the MSA shared for its all-gathers,
     // the recycled pair the pair itself
@@ -752,7 +755,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   t.inPlaceRecycle = shortPair(pairs, t.C);
   t.prevRow = !t.inPlaceRecycle && prevPairOneRow(t);
   const size_t prevElems = t.prevRow ? (size_t)t.C : pairs * t.C;
-  t.prevPair = t.inPlaceRecycle ? nullptr : t.p16 ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(prevElems)) : poolAlloc(prevElems);
+  t.prevPair = t.inPlaceRecycle ? nullptr : t.p16 ? reinterpret_cast<float*>(poolAllocT<zs::T>(prevElems)) : poolAlloc(prevElems);
   t.prevSingle = dalloc((size_t)t.n * t.Cs);
   CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0, (t.inPlaceRecycle ? pairs * t.C : prevElems) * e, STREAM));
   }
@@ -1059,8 +1062,7 @@ inline void helicoContacts(float* pair, size_t pairs, int C, const std::string& 
 template <class TO>
 inline void layerNormPairRows(const float* pair, bool p16, size_t r0, TO* out, size_t rows, int C, const std::string& scale,
                               const std::string& offset) {
-  if (p16) layerNorm2<__nv_bfloat16, TO>(reinterpret_cast<const __nv_bfloat16*>(pair) + r0 * C, out, rows, C, scale, offset);
-  else layerNorm2<float, TO>(pair + r0 * C, out, rows, C, scale, offset);
+  WITH_PT(p16, layerNorm2<PT, TO>(reinterpret_cast<const PT*>(pair) + r0 * C, out, rows, C, scale, offset));
 }
 template <class PT, class TX>
 __global__ void pairAddK(float* pair, const TX* x, size_t n, const float* bias = nullptr, int C = 0) {
@@ -1084,21 +1086,22 @@ inline void linearIntoPair(const T* X, float* pair, bool p16, size_t r0, size_t 
   if (!p16) { linear<T, float>(X, pair + r0 * C, rows, in, C, w, false, 1.f); return; }
   size_t per = std::max<size_t>(1, std::min(rows, CHUNK / C));
   float* tmp = scratch<float>("p16.tmp", per * C);
-  __nv_bfloat16* base = reinterpret_cast<__nv_bfloat16*>(pair) + r0 * C;
+  zs::T* base = reinterpret_cast<zs::T*>(pair) + r0 * C;
   for (size_t a = 0; a < rows; a += per) {
     size_t r = std::min(per, rows - a), elems = r * C;
     linear<T, float>(X + a * in, tmp, r, in, C, w);
-    pairAddK<__nv_bfloat16, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(reinterpret_cast<float*>(base + a * C), tmp, elems);
+    WITH_P16(pairAddK<PT, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(reinterpret_cast<float*>(base + a * C), tmp, elems));
   }
 }
 // pair rows as f32, into a chunk (a reader with no bf16 form: the distogram)
-__global__ void pairRowsF32K(const __nv_bfloat16* pair, float* out, size_t n) {
+template <class PT>
+__global__ void pairRowsF32K(const PT* pair, float* out, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0) {
-    if (i < (n >> 2)) reinterpret_cast<float4*>(out)[i] = pairLd4<__nv_bfloat16>(reinterpret_cast<const float*>(pair), i << 2);
+    if (i < (n >> 2)) reinterpret_cast<float4*>(out)[i] = pairLd4<PT>(reinterpret_cast<const float*>(pair), i << 2);
     return;
   }
-  if (i < n) out[i] = __bfloat162float(pair[i]);
+  if (i < n) out[i] = toF(pair[i]);
 }
 
 // (claude #572) the recycled pair's embedding in one kernel (passes 1+, recycleFromPair, a bf16 pair, C = 128, half LN, AF3's
@@ -1112,7 +1115,7 @@ namespace emb572 {
 constexpr int C = 128, WARPS = 12, ROWS = 32, LDA = C + 8, NPOS = 139;
 constexpr size_t IMG = (size_t)C * LDA * 2 + (size_t)NPOS * C * 4 + 2 * (size_t)C * 4;
 constexpr size_t SMEM = IMG + (size_t)WARPS * ROWS * LDA * 2;
-__device__ __forceinline__ float bfr(float v) { return __bfloat162float(__float2bfloat16(v)); }
+__device__ __forceinline__ float bfr(float v) { return zs::toF(zs::fromF(v)); }
 __global__ void makeImageK(const __half* __restrict__ Wp, const float* __restrict__ Wpos, const float* __restrict__ lnS,
                            const float* __restrict__ lnO, uint8_t* img) {
   __half* wt = reinterpret_cast<__half*>(img);
@@ -1124,7 +1127,7 @@ __global__ void makeImageK(const __half* __restrict__ Wp, const float* __restric
   if (e < C) { so[e] = lnS[e]; so[C + e] = lnO[e]; }
 }
 __global__ void __launch_bounds__(WARPS * 32, 1)
-recycleEmbedK(__nv_bfloat16* pair, const float* __restrict__ left, const float* __restrict__ right, const uint8_t* __restrict__ img,
+recycleEmbedK(zs::T* pair, const float* __restrict__ left, const float* __restrict__ right, const uint8_t* __restrict__ img,
               const int* __restrict__ residueIndex, const int* __restrict__ tokenIndex, const int* __restrict__ asymId,
               const int* __restrict__ entityId, const int* __restrict__ symId, int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1154,8 +1157,8 @@ recycleEmbedK(__nv_bfloat16* pair, const float* __restrict__ left, const float* 
       }
 #pragma unroll
       for (int r = 0; r < 16; ++r) {
-        const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[r].x));
-        const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[r].y));
+        const float2 x01 = zs::up2(*reinterpret_cast<const zs::T2*>(&raw[r].x));
+        const float2 x23 = zs::up2(*reinterpret_cast<const zs::T2*>(&raw[r].y));
         float s = (x01.x + x01.y) + (x23.x + x23.y);
         float ss = (x01.x * x01.x + x01.y * x01.y) + (x23.x * x23.x + x23.y * x23.y);
 #pragma unroll
@@ -1223,7 +1226,7 @@ recycleEmbedK(__nv_bfloat16* pair, const float* __restrict__ left, const float* 
           float vx = w0.x + w1.x + w3.x, vy = w0.y + w1.y + w3.y;
           if (sameEntity) { const float2 we = *reinterpret_cast<const float2*>(sPos + (PB * 2) * C + o); vx += we.x; vy += we.y; }
           const float px = bfr(bfr(l.x + r.x) + acc[mb][nt][2 * h]), py = bfr(bfr(l.y + r.y) + acc[mb][nt][2 * h + 1]);
-          *reinterpret_cast<__nv_bfloat162*>(pair + R * C + o) = __floats2bfloat162_rn(px + vx, py + vy);
+          *reinterpret_cast<zs::T2*>(pair + R * C + o) = zs::pk2(px + vx, py + vy);
         }
       }
     }
@@ -1354,7 +1357,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     const unsigned grid572 = (unsigned)std::min<size_t>((size_t)sms572, (tiles572 + emb572::WARPS - 1) / emb572::WARPS);
     emb572::makeImageK<<<(unsigned)((emb572::NPOS * C + 255) / 256), 256, 0, STREAM>>>(Wh(E + "prevEmbedding"), W(E + "positionActivations"),
       W(E + "prevEmbeddingNormScale"), W(E + "prevEmbeddingNormOffset"), im572);
-    emb572::recycleEmbedK<<<grid572, emb572::WARPS * 32, emb572::SMEM, STREAM>>>(reinterpret_cast<__nv_bfloat16*>(t.pair), left, right, im572,
+    emb572::recycleEmbedK<<<grid572, emb572::WARPS * 32, emb572::SMEM, STREAM>>>(reinterpret_cast<zs::T*>(t.pair), left, right, im572,
       Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
       Idev("batch.features.entityId"), Idev("batch.features.symId"), n);
     relDone572 = true;
@@ -1610,8 +1613,8 @@ __global__ void __launch_bounds__(256, 8) dupToBf16K(float* __restrict__ x0, siz
   float* x = x0 + row * 64;
   const float2 v = *reinterpret_cast<const float2*>(x + 2 * lane);      // (every lane reads its two channels...)
   __syncwarp();                                                         // (...before any lane writes)
-  const __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
-  __nv_bfloat162* y = reinterpret_cast<__nv_bfloat162*>(x);
+  const zs::T2 h = zs::pk2(v.x, v.y);
+  zs::T2* y = reinterpret_cast<zs::T2*>(x);
   y[lane] = h; y[32 + lane] = h;
 }
 __global__ void __launch_bounds__(256, 8) undupToF32K(float* __restrict__ x0, size_t rows) {
@@ -1619,9 +1622,9 @@ __global__ void __launch_bounds__(256, 8) undupToF32K(float* __restrict__ x0, si
   const int lane = threadIdx.x & 31;
   if (row >= rows) return;
   float* x = x0 + row * 64;
-  const __nv_bfloat162 h = reinterpret_cast<const __nv_bfloat162*>(x)[lane];   // (the first copy)
+  const zs::T2 h = reinterpret_cast<const zs::T2*>(x)[lane];   // (the first copy)
   __syncwarp();
-  float2 v; v.x = __bfloat162float(h.x); v.y = __bfloat162float(h.y);
+  const float2 v = zs::up2(h);
   *reinterpret_cast<float2*>(x + 2 * lane) = v;
 }
 constexpr float HIDDEN = 1.f / 32.f;        // (the transition's hidden layer, above)
@@ -1735,8 +1738,8 @@ inline void run(Trunk& t, float* act, size_t pairs, const std::string& P, int nb
   if (!inBf16) dupToBf16K<<<grid, 256, 0, STREAM>>>(act, pairs);
   {
     // (both put back as they were at the scope's end, whichever way it is left)
-    struct Held { bool p16 = PAIR16, e8 = gout90::E8_HOLD; ~Held() { PAIR16 = p16; gout90::E8_HOLD = e8; } } held;
-    PAIR16 = true;
+    struct Held { bool p16 = PAIR16, zb = BF16_PAIR, e8 = gout90::E8_HOLD; ~Held() { PAIR16 = p16; BF16_PAIR = zb; gout90::E8_HOLD = e8; } } held;
+    PAIR16 = true; BF16_PAIR = zPairBf16(128);
     gout90::E8_HOLD = realMode() == 1 && !noTemplate(P);
     for (int b = 0; b < nb; ++b) pairUpdates<T>(act, t.pairMask, t.n, 128, prefix(P, b), t.swap, t.divide, 4, false);
   }
@@ -1857,11 +1860,11 @@ inline int exitMode() { static const int m = getenv("AF3_TMPL64_EXIT") ? atoi(ge
 inline int entryMode() { static const int m = getenv("AF3_TMPL64_ENTRY") ? atoi(getenv("AF3_TMPL64_ENTRY")) : 1; return m; }
 inline __nv_bfloat16* pairBuf(size_t pairs) { return scratch<__nv_bfloat16>("tmpl.t64.pair", pairs * 64); }
 // (the exit's check: sum (a - b)^2 and sum (b - base)^2, the error against the size of the update)
-__global__ void diffUpdK(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, const __nv_bfloat16* __restrict__ base,
+__global__ void diffUpdK(const zs::T* __restrict__ a, const zs::T* __restrict__ b, const zs::T* __restrict__ base,
                          size_t n, double* __restrict__ acc) {
   double d2 = 0., u2 = 0.;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
-    const double x = __bfloat162float(a[i]), y = __bfloat162float(b[i]), z = __bfloat162float(base[i]);
+    const double x = zs::toF(a[i]), y = zs::toF(b[i]), z = zs::toF(base[i]);
     d2 += (x - y) * (x - y); u2 += (y - z) * (y - z);
   }
   atomicAdd(acc, d2); atomicAdd(acc + 1, u2);
@@ -1884,11 +1887,11 @@ inline void entryCheck(const float* act, size_t pairs) {      // (act: the old e
 inline void exitFused(Trunk& t, float* act, size_t pairs, const std::string& P, float repeat, float invT) {
   using B16 = __nv_bfloat16;
   B16* p64 = pairBuf(pairs);
-  B16* pair = reinterpret_cast<B16*>(t.pair);
+  zs::T* pair = reinterpret_cast<zs::T*>(t.pair);
   const bool chk = exitMode() == 2 && !capturingNow();
-  B16 *base = nullptr, *refp = nullptr;
+  zs::T *base = nullptr, *refp = nullptr;
   if (chk) {            // (the old exit on a copy of the pair; act is free here, the stack's result lives in p64)
-    base = scratch<B16>("tmpl.t64.xbase", pairs * 128); refp = scratch<B16>("tmpl.t64.xref", pairs * 128);
+    base = scratch<zs::T>("tmpl.t64.xbase", pairs * 128); refp = scratch<zs::T>("tmpl.t64.xref", pairs * 128);
     CK(cudaMemcpyAsync(base, pair, pairs * 128 * 2, cudaMemcpyDeviceToDevice, STREAM));
     CK(cudaMemcpyAsync(refp, pair, pairs * 128 * 2, cudaMemcpyDeviceToDevice, STREAM));
     pairToF32K<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(p64, act, pairs);
@@ -2206,12 +2209,12 @@ void templateEmbedding(Trunk& t, float* out) {
       onehotK<<<blocks((size_t)n * 31), 256, 0, STREAM>>>(Idev(S + "aatype"), oh, n, 31);   // on the device: capturable
       linear<float, float>(oh, row, n, 31, Ct, P + "templatePairEmbedding2");
       linear<float, float>(oh, col, n, 31, Ct, P + "templatePairEmbedding3");
-      if (entry64 && want64) tmpl64_glue::launchEntry64<false, false>(reinterpret_cast<const __nv_bfloat16*>(t.pair), W(P + "queryEmbeddingNormScale"),
+      if (entry64 && want64) tmpl64_glue::launchEntry64<false, false>(reinterpret_cast<const zs::T*>(t.pair), W(P + "queryEmbeddingNormScale"),
                              W(P + "queryEmbeddingNormOffset"), Wh(P + "templatePairEmbedding8"), row, col, nullptr, t64::pairBuf(pairs), n, pairs);
       // (the pad: [y | y] in bf16, the size of the f32 activation it replaces, written where tpad::run expects it)
-      if (entry64 && wantPad) tmpl64_glue::launchEntry64<true, false>(reinterpret_cast<const __nv_bfloat16*>(t.pair), W(P + "queryEmbeddingNormScale"),
+      if (entry64 && wantPad) tmpl64_glue::launchEntry64<true, false>(reinterpret_cast<const zs::T*>(t.pair), W(P + "queryEmbeddingNormScale"),
                              W(P + "queryEmbeddingNormOffset"), Wh(P + "templatePairEmbedding8"), row, col, nullptr,
-                             reinterpret_cast<__nv_bfloat16*>(act), n, pairs);
+                             reinterpret_cast<__nv_bfloat16*>(act), n, pairs);     // (the stream's element: OUT_DUP128)
       if (!entry64 || entryChk) addRowColumnK<<<blocks((Ct & 3) == 0 ? (pairs * (Ct >> 2)) : (pairs * Ct)), 256, 0, STREAM>>>(actBase, row, col, n, Ct, hf * Ct, (hf + pairs) * Ct);
       if (entryChk) t64::entryCheck(act, pairs);
       if (M.has(S + "distogramBin")) {
@@ -2269,7 +2272,7 @@ void templateEmbedding(Trunk& t, float* out) {
       if (exit64 && run64) { t64::exitFused(t, act, pairs, P, repeat, s); exitDone = true; }
       else if (exit64) {      // (the pad's: the first copy of [y | y])
         tmpl64_glue::launchExit64<true>(reinterpret_cast<const __nv_bfloat16*>(act), W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"),
-                                        Wh(P + "outputLinear"), reinterpret_cast<__nv_bfloat16*>(t.pair), repeat, s, pairs);
+                                        Wh(P + "outputLinear"), reinterpret_cast<zs::T*>(t.pair), repeat, s, pairs);
         exitDone = true;
       }
       else if (Ct == 64) tmplNormReluK<64><<<nb, 256, 0, STREAM>>>(act, pairs, W(P + "outputLayerNormScale"), W(P + "outputLayerNormOffset"), repeat, s);
@@ -4335,7 +4338,7 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     for (int i0 = qlo; i0 < qhi; i0 += R) {
       int r = std::min(R, qhi - i0); size_t rows = (size_t)r * n;
       const size_t pr = (size_t)(i0 - qlo) * n * C;                  // (the slab's rows from qlo)
-      const float* prow = pair16 ? reinterpret_cast<const float*>(reinterpret_cast<const __nv_bfloat16*>(pair) + pr)
+      const float* prow = pair16 ? reinterpret_cast<const float*>(reinterpret_cast<const zs::T*>(pair) + pr)
                                  : pair + pr;                        // (a bf16 pair's rows are C halves)
       bool fusedHeads = false;
       if constexpr (std::is_same_v<T, half>) {
@@ -4354,10 +4357,8 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
       }
       if (!fusedHeads) {
         if (!flat) { flat = scratch<float>("st.flat", (size_t)heads * R * n); ln = scratch<T>("st.ln", (size_t)R * n * C); }
-        if (pair16)        // (a bf16 pair's rows, normed by the kernel that reads them)
-          layerNorm2<__nv_bfloat16, T>(reinterpret_cast<const __nv_bfloat16*>(prow), ln, rows, C, B + ".singlePairLogitsNormScale",
-                                       B + ".singlePairLogitsNormOffset");
-        else layerNorm2<float, T>(prow, ln, rows, C, B + ".singlePairLogitsNormScale", B + ".singlePairLogitsNormOffset");
+        WITH_PT(pair16, layerNorm2<PT, T>(reinterpret_cast<const PT*>(prow), ln, rows, C, B + ".singlePairLogitsNormScale",       // (a 16-bit pair's rows,
+                                          B + ".singlePairLogitsNormOffset"));                                                   // normed by the kernel that reads them)
         linear<T, float>(ln, flat, rows, C, heads, B + ".singlePairLogitsProjection");
         logitsLayoutK<<<blocks(rows * heads), 256, 0, STREAM>>>(flat, pl, rows, heads);
       }
@@ -4808,7 +4809,7 @@ inline void distogramHalfP(const float* pair, bool p16, float* half_, size_t row
   float* f = scratch<float>("disto.f32", per * C);
   for (size_t r0 = 0; r0 < rows; r0 += per) {
     size_t r = std::min(per, rows - r0), elems = r * C;
-    pairRowsF32K<<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair) + r0 * C, f, elems);
+    WITH_P16(pairRowsF32K<PT><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(reinterpret_cast<const PT*>(pair) + r0 * C, f, elems));
     distogramHalf(f, half_ + r0 * bins, r, C, bins);
   }
 }
@@ -4933,7 +4934,7 @@ inline std::vector<float> contactProbabilities(Trunk& t) {
     for (size_t r0 = 0; r0 < (size_t)n; r0 += R) {
       size_t r = std::min(R, (size_t)n - r0), rows = r * n;
       const int e = t.p16 ? 2 : 4;
-      const float* own = t.p16 ? reinterpret_cast<const float*>(reinterpret_cast<const __nv_bfloat16*>(t.pair) + r0 * n * C)
+      const float* own = t.p16 ? reinterpret_cast<const float*>(reinterpret_cast<const zs::T*>(t.pair) + r0 * n * C)
                                : t.pair + r0 * n * C;
       distogramHalfP(own, t.p16, a, rows, C, bins);
       gatherTransposedK<<<blocks(rows * C * e / 16), 256, 0, STREAM>>>(t.pair, rowsT, n, C, r0, r, e);
@@ -4973,7 +4974,7 @@ inline bool contactProbabilitiesAsync(Trunk& t, ContactAsyncBuf& buf, size_t& ou
     for (size_t r0 = 0; r0 < (size_t)n; r0 += R) {
       size_t r = std::min(R, (size_t)n - r0), rows = r * n;
       const int e = t.p16 ? 2 : 4;
-      const float* own = t.p16 ? reinterpret_cast<const float*>(reinterpret_cast<const __nv_bfloat16*>(t.pair) + r0 * n * C)
+      const float* own = t.p16 ? reinterpret_cast<const float*>(reinterpret_cast<const zs::T*>(t.pair) + r0 * n * C)
                                : t.pair + r0 * n * C;
       distogramHalfP(own, t.p16, a, rows, C, bins);
       gatherTransposedK<<<blocks(rows * C * e / 16), 256, 0, STREAM>>>(t.pair, rowsT, n, C, r0, r, e);
@@ -5019,8 +5020,8 @@ inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
   float* a = scratch<float>("disto.half", R * n * bins); float* b = scratch<float>("disto.halfT", R * n * bins);
   for (size_t r0 = 0; r0 < (size_t)t.shardRows; r0 += R) {
     size_t r = std::min(R, (size_t)t.shardRows - r0), rows = r * n;
-    distogramHalfP(reinterpret_cast<const float*>(reinterpret_cast<const __nv_bfloat16*>(t.pair) + r0 * n * C), true, a, rows, C, bins);
-    distogramHalfP(reinterpret_cast<const float*>(reinterpret_cast<const __nv_bfloat16*>(zT.local) + r0 * n * C), true, b, rows, C, bins);
+    distogramHalfP(reinterpret_cast<const float*>(reinterpret_cast<const zs::T*>(t.pair) + r0 * n * C), true, a, rows, C, bins);
+    distogramHalfP(reinterpret_cast<const float*>(reinterpret_cast<const zs::T*>(zT.local) + r0 * n * C), true, b, rows, C, bins);
     addK<<<blocks(rows * bins), 256, 0, STREAM>>>(a, b, rows * bins);
     if (distogramSymScale() != 1.f) scaleK<<<blocks(rows * bins), 256, 0, STREAM>>>(a, distogramSymScale(), rows * bins);
     contactProbsK<<<blocks(rows), 256, 0, STREAM>>>(a, contactBins + hf + r0 * n, t.pairMask + hf + r0 * n,

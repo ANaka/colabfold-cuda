@@ -235,8 +235,8 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
         v0 = (b.x + p.up * acc[4 * nb]) * invA;     v1 = (b.y + p.up * acc[4 * nb + 1]) * invA;
         v2 = (b.x + p.up * acc[4 * nb + 2]) * invB; v3 = (b.y + p.up * acc[4 * nb + 3]) * invB;
       }
-      *r0 = packB(bflo(x0) + v0, bfhi(x0) + v1);
-      *r1 = packB(bflo(x1) + v2, bfhi(x1) + v3);
+      *r0 = zs::st2(zs::lo(x0) + v0, zs::hi(x0) + v1);
+      *r1 = zs::st2(zs::lo(x1) + v2, zs::hi(x1) + v3);
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
@@ -440,8 +440,8 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90E8K(const __grid_constant__ P
         v0 = (b.x + up * acc[4 * nb]) * invA;     v1 = (b.y + up * acc[4 * nb + 1]) * invA;
         v2 = (b.x + up * acc[4 * nb + 2]) * invB; v3 = (b.y + up * acc[4 * nb + 3]) * invB;
       }
-      *r0 = packB(bflo(x0) + v0, bfhi(x0) + v1);
-      *r1 = packB(bflo(x1) + v2, bfhi(x1) + v3);
+      *r0 = zs::st2(zs::lo(x0) + v0, zs::hi(x0) + v1);
+      *r1 = zs::st2(zs::lo(x1) + v2, zs::hi(x1) + v3);
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
