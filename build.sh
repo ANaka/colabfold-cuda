@@ -87,7 +87,7 @@ rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
 cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
 # ptxas on its own threads (nvcc's --split-compile is the NVVM optimiser's alone): the same SASS, kernel for kernel - 332 MB
 # of sm_90a PTX in 2,847 kernels took 560 s on one thread and 112 s on 30 (CUDA 12.8). Probe ptxas directly (12.6 lacks it).
-ptxsplit=(); [ -n "$nvcc_bin" ] && "$(dirname "$nvcc_bin")/ptxas" --help 2>&1 | grep -q -- --split-compile && ptxsplit=(-Xptxas --split-compile=0)
+ptxsplit=(); [ -n "$nvcc_bin" ] && case "$("$(dirname "$nvcc_bin")/ptxas" --help 2>&1)" in *--split-compile*) ptxsplit=(-Xptxas --split-compile=0) ;; esac
 for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
   [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$root/extras/CUPTI/include"); break; }
 done
