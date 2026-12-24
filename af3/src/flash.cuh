@@ -258,7 +258,7 @@ constexpr uint32_t ONES_H2 = 0x3C003C00u;      // half2(1, 1)
 // copy; af2 runs it. Without it the addressing is the dense [rows][positions][4W] layout's, in the
 // same 32-bit arithmetic as always (the strides would cost registers the dense form has none to spare).
 template <int D, int WARPS, bool MASKED = true, int BK = FA_BK, bool REG = false,
-          int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1, bool STRIDED = false>
+          int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1, bool STRIDED = false, bool OUT8 = false>
 __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, const float* __restrict__ mask, half* __restrict__ out, int n, int heads, size_t r0, bool tr, float scale,
     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0, size_t outPosStride = 0,
@@ -569,7 +569,8 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
     }
   }
   if (!warpLive) return;
-  float inv0 = 1.f / lsum0, inv1 = 1.f / lsum2;
+  static_assert(!OUT8 || GATE_SM, "OUT8 requires GATE_SM");
+  const float inv0 = (OUT8 ? 2.f : 1.f) / lsum0, inv1 = (OUT8 ? 2.f : 1.f) / lsum2;
   if constexpr (GATE_SM) {
     cpWait<0>();
     __syncwarp();
@@ -587,7 +588,21 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
 #pragma unroll
     for (int k = 0; k < G_PER; ++k) {
       int u = k * 32 + lane, rq = u / PER, c = (u % PER) * 8, i = q0 + warp * 16 + rq;
-      if (i < QN) *reinterpret_cast<uint4*>(out + outAt(i) + c) = *reinterpret_cast<const uint4*>(G + rq * LDK + c);
+      if (i < QN) {
+        if constexpr (OUT8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+          auto e2 = [](uint32_t h) -> uint32_t {
+            __half2_raw r; r.x = (unsigned short)(h & 0xFFFFu); r.y = (unsigned short)(h >> 16);
+            return __nv_cvt_halfraw2_to_fp8x2(r, __NV_SATFINITE, __NV_E4M3);
+          };
+          const uint4 h = *reinterpret_cast<const uint4*>(G + rq * LDK + c);
+          uint8_t* out8 = reinterpret_cast<uint8_t*>(out);
+          *reinterpret_cast<uint2*>(out8 + outAt(i) + c) = make_uint2(e2(h.x) | (e2(h.y) << 16), e2(h.z) | (e2(h.w) << 16));
+#endif
+        } else {
+          *reinterpret_cast<uint4*>(out + outAt(i) + c) = *reinterpret_cast<const uint4*>(G + rq * LDK + c);
+        }
+      }
     }
     return;
   } else {
@@ -2006,6 +2021,25 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
   setFlashSmem<D, WARPS, false, BK, REG, MINB>();
   flashGridHalf<D, WARPS, false, BK, REG, MINB><<<grid, 32 * WARPS, bytes, STREAM>>>(
     qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias, 0, 0, 0, 0, FLASH_QLO, FLASH_QHI, FLASH_BIAS_ROWS);
+}
+inline bool flashGridHalfOut8Ready() {
+  static const bool ok = [] {
+    if (!fp8Tensor()) return false;
+    cudaFuncAttributes a{};
+    CK(cudaFuncGetAttributes(&a, flashGridHalf<48, 4, false, 48, false, 4, false, true>));
+    return a.ptxVersion >= 89;
+  }();
+  return ok;
+}
+inline void flashGridHalfOut8(const half* qkvg, const half* bias, int stride, uint8_t* out8,
+                              int n, int heads, size_t rows, float scale, const float* qBias) {
+  constexpr int D = 48, WARPS = 4, BK = 48, MINB = 4;
+  dim3 grid((n + 16 * WARPS - 1) / (16 * WARPS), (unsigned)(rows * heads));
+  const int bytes = 2 * faStage<D, WARPS, BK>();
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttr((flashGridHalf<D, WARPS, false, BK, false, MINB, false, true>), bytes); attr = true; }
+  flashGridHalf<D, WARPS, false, BK, false, MINB, false, true><<<grid, 32 * WARPS, bytes, STREAM>>>(
+    qkvg, bias, stride, nullptr, reinterpret_cast<half*>(out8), n, heads, 0, false, scale, qBias, 0, 0, 0, 0, 0, 0, 0);
 }
 template <int D, int WARPS, int BK = FA_BK>
 void flashGridHalfAt(const half* qkvg, const half* bias, int stride, const float* mask, half* out,

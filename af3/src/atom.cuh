@@ -1648,8 +1648,9 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           const int* consecBase = reinterpret_cast<const int*>(
               reinterpret_cast<const uint8_t*>(bc.pairLogits + fullPer / 2) + (size_t)sh.subsets * 128 * sizeof(uint16_t));
           const int wOrd = (atomWgmmaEnv == 2) ? 0 : (atomWgmmaEnv == 3 ? 1 : (subs >= 180 ? 0 : 1));
-          static const bool atomAttHaccEnv = true;
-          const bool atomAttHacc = lfmath::allowApprox() && atomAttHaccEnv;
+          // (not in the input embedder: its queries and keys reach 2,000, Q K^T passes 65,504 with some ligands, nothing there
+          // raises the overflow flag and the fold's retry does not run it again - pLDDT 93 -> 28 with a ligand 032)
+          const bool atomAttHacc = lfmath::allowApprox() && B.compare(0, 11, "targetFeat.") != 0;
           atomatt90::tu_launchAtomAtt2HDense(
               (const half*)qg, qBias, (const half*)kvAtomAll,
               st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, consecBase,

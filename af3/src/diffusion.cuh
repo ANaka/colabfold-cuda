@@ -3480,7 +3480,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool nr8 = false, qkv8 = false, qkvHyb = false, qkvAllE8 = false; uint8_t *nrTn8 = nullptr, *x8 = nullptr; float* xSc = nullptr;
     const float qkv8Sc = []() { static const float s = 16.f; return s; }();
     bool kqNorm = hasW(B + ".queryLayerNormScale");
-    bool useO8 = false, qkvOnly = false;
+    bool useO8 = false, useO8Lt = false, qkvOnly = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool on = fp8TriHopper() && true && true
                              && true;
@@ -3488,8 +3488,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       static const int hybMode = 2;
       static const bool hybChai = true;
       static const int q8m = 0;
+#ifndef LF_DIFF_OUT_E8
+#define LF_DIFF_OUT_E8 1
+#endif
       const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
-      useO8 = o8on && tokenAttention;
+      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && ccOf() == 120 && !tok && !shardedQ && MASK_ALL_ONES &&
+                D == 48 && C == 768 && Wd == 768 && tc.stride % 8 == 0 && !FLASH_QHI && n < 1280 &&
+                krows >= 64 && NS <= (size_t)(65535 / heads) && fitsSmem(2 * faStage<48, 4, 48>()) &&
+                flashGridHalfOut8Ready() && !(NS == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108);
+      useO8 = (o8on && tokenAttention) || useO8Lt;
       // Chai-1's loader synthesizes a zero gatingQuery. Keep sigmoid(0) in tok90
       // and project just the three live matrices into contiguous rows.
       qkvOnly = tokenAttention && ADA_RAW && !kqNorm && grows > 1024 && tri90::smCount() == 114;
@@ -3769,7 +3776,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // output projection below. 5CAJ is 0.02 A from the exact fold with it; emulated at x0.5 to x8 the same; x16 clips and
       // loses 4.5 pLDDT. AF3_OUT8=0 for the f16 projection)
       o8 = nullptr;
-      if (useO8) {
+      if (useO8Lt) {
+        o8 = scratch<uint8_t>("dt.o8", prows * Wd);
+        zeroOnce(o8, prows * Wd);
+        flashGridHalfOut8(qkvg, tc.biasHalf[b], tc.stride, o8, n, heads, NS, 1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+      } else if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
         tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false; tk90::TOK90_V512 = useTokV512;
@@ -3961,6 +3972,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const bool dh = (dgemm90::dgemm16HaccMask() & 4) != 0;
           dgemm90::launchF16SpDown(hComp, hMeta, ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, dh);
           upSwF16Done = sp24Done = true;
+        } else if (!up8 && !tok && C == 768 && I == 1536 && down8Off && !up && hopperKernels() && upsw90::oneWaveF16((int)grows, C, I) &&
+                   (((uintptr_t)at(gated, I) & 15) == 0)) {
+          upsw90::runCtF16(at(tn, C), upsw90::packUpW16Ct(Wh(w1), C, I), at(gated, I), (int)grows, C, I, !bfork);
+          upSwF16Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    down8Off &&
                    !up && upsw90::useExactCtF16((int)grows, C, I)) {

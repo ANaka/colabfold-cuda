@@ -1251,8 +1251,24 @@ inline TransW& getTransW(const std::string& Tn, int TI, bool need8) {
   }
   return w;
 }
+#ifndef LF_EF2_FULL_KEEP16
+#define LF_EF2_FULL_KEEP16 1
+#endif
+// The full ESMFold2 (the one with an MSA encoder) under --fp8 keeps the triangle's product and the pair transition in 16-bit; ESMFold2-Fast
+// takes both in FP8. 78 FoldBench complexes, 180 interfaces, eight seeds against the 16-bit default's eight: acceptable interfaces
+// +0.49 points [-0.65, +1.79] and mean DockQ +0.001 [-0.005, +0.008] so; both in FP8 -2.6 [-8.1, +1.2] and -0.024 (three seeds); the
+// transition alone in 16-bit -0.42 [-2.77, +1.41], the product alone -0.006 DockQ [-0.021, +0.009]. H100, 1,000 tokens, the trunk:
+// 16-bit 10.6 s, so 8.5 s, all FP8 6.3 s
+inline bool fullKeeps16() {
+#ifdef LF_EF2_BUILD
+  static const bool on = LF_EF2_FULL_KEEP16 && M.has("meta/msaBlocks") && M.meta("meta/msaBlocks") > 0;
+  return on;
+#else
+  return false;
+#endif
+}
 inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true, float* dst = nullptr, int TI = tri90::TI) {
-  const bool w8 = allowF8 && PAIR16 && fp8TriHopper();
+  const bool w8 = allowF8 && PAIR16 && fp8TriHopper() && !fullKeeps16();
   const TransW& tw = getTransW(Tn, TI, w8);
   using tc5a::map3;
   TParams p;
@@ -1344,7 +1360,7 @@ inline int outputMode(int L) {
 #ifdef LF_EF2_BUILD
   // ESMFold2 on Hopper (>= 114 SMs) packs both gate and output projection in E4M3 from 256 tokens
   // (keep short inputs on mode 1 per H100A's 24-seed 83-token 6MRR GOL audit).
-  if (L >= 256 && smCount() >= 114) return 3;
+  if (L >= 256 && smCount() >= 114 && !fullKeeps16()) return 3;
 #endif
   return 1;
 }
@@ -2812,7 +2828,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 
 inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN) {
   const int e8 = outputMode(L);
-  static const bool enabled = true;
+  static const bool enabled = !fullKeeps16();      // (its transition is in FP8)
   if (!(enabled && (e8 == 1 || e8 == 3) && PAIR16 && fp8TriHopper() && use(L))) return false;
   const bool e8p = (e8 == 3);
   const Grid gd = grid(L, Lp);
@@ -2914,7 +2930,7 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
 }
 
 inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float pScale, int ld = 0) {
-  static const bool enabled = true;
+  static const bool enabled = !fullKeeps16();      // (its transition is in FP8)
   if (!(enabled && PAIR16 && fp8TriHopper() && use(L))) return false;
   const bool customLd = ld > Lp;
   const Grid gd = customLd ? Grid{(uint64_t)L, (uint64_t)L, (uint64_t)Lp, (uint64_t)Lp} : grid(L, Lp);

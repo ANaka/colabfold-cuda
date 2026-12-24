@@ -2299,29 +2299,35 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
 #endif
 }
 
-struct LayL112 {
+#ifndef LF_TOK_L112_FULL
+#define LF_TOK_L112_FULL 1
+#endif
+// (FT: the fourth key tile whole, 209-256 tokens - WARP's #824. Its stage is 49,152 B like the others, which leaves no room for a gate
+// beside the queries: the gate loads into the queries' place once every warp group has read them)
+template <bool FT = false> struct LayL112T {
   static constexpr int R = 3, THREADS = R * 128;
   static constexpr int PL32_T = 16 * 32 * 2, KV_T = 16 * D * 2, BIAS_T = BQ * 16 * 2;
   static constexpr int STAGE = 2 * BIAS_B + 4 * KV_B128;        // 49,152 B SMEM (2 bias + 2 sample K/V SW128)
   static constexpr int STAGE_TX = 2 * BIAS_B + 4 * KV_B;        // 40,960 B TMA payload
   static constexpr int STAGE_2_TX = 2 * BIAS_B + 2 * KV_B;      // 28,672 B TMA payload (2-WG CTA b==6)
-  static constexpr int TAIL_STAGE = 2 * BIAS_T + 4 * KV_T128;   // 12,288 B SMEM
+  static constexpr int TAIL_STAGE = FT ? STAGE : 2 * BIAS_T + 4 * KV_T128;   // 12,288 B SMEM
   static constexpr int TAIL_STAGE_TX = 2 * BIAS_T + 4 * KV_T;   // 10,240 B TMA payload
   static constexpr int TAIL_STAGE_2_TX = 2 * BIAS_T + 2 * KV_T; //  7,168 B TMA payload
   static constexpr int OFF_T3 = 3 * STAGE;                      // 147,456 B
   static constexpr int QGS = OFF_T3 + TAIL_STAGE;               // 159,744 B: Q (3 * 6144 = 18,432 B)
-  static constexpr int GGS = QGS + R * KV_B;                    // 178,176 B: G (3 * 6144 = 18,432 B)
+  static constexpr int GGS = FT ? QGS : QGS + R * KV_B;         // 178,176 B: G (3 * 6144 = 18,432 B)
   static constexpr int BARS = GGS + R * KV_B;                   // 196,608 B: 4 full + qFull + gFull = 6 bars
-  static constexpr int BYTES = BARS + 256;                      // 196,864 B <= 232,448 B
+  static constexpr int BYTES = BARS + 256;                      // 196,864 B <= 232,448 B; FT: 215,296
 };
+using LayL112 = LayL112T<false>;
 
 // 112-CTA L-shape 3-WG token attention for 4-tile lengths (193..208, e.g. L=200) with 5 samples x 16 heads:
 // 7 CTAs/head x 16 heads = 112 CTAs (98.2% of 114 SMs, vs 80 CTAs in tok90R4OneWaveK).
 // Six 3-WG L-shaped CTAs share both bias and K/V across (sA,qA), (sB,qA), (sA,qB); seventh 2-WG CTA covers (4,1),(4,2).
-template <bool E8, bool PV_HACC = false, bool APPROX = false>
+template <bool E8, bool PV_HACC = false, bool APPROX = false, bool FT = false>
 __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2TailParams p) {
 #if LF_FL90
-  using L = LayL112;
+  using L = LayL112T<FT>;
   constexpr int Wd = 16 * D;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
@@ -2363,6 +2369,7 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
     }
   };
   auto issueTailKV = [&](bool needBias) {
+    if constexpr (FT) { issueFullKV(3, needBias); return; }      // (the maps clip at n: keys past it arrive as zeros, masked below)
     const uint32_t stT = su(smem) + (uint32_t)L::OFF_T3;
     if (needBias) {
       barExpect(full + 3, (uint32_t)(isTwo ? L::TAIL_STAGE_2_TX : L::TAIL_STAGE_TX));
@@ -2388,30 +2395,44 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     if (bPre) {
 #pragma unroll
-      for (int t = 0; t < 3; ++t) {
+      for (int t = 0; t < (FT ? 4 : 3); ++t) {
         const uint32_t st = su(smem) + (uint32_t)(t * L::STAGE);
         barExpect(full + t, (uint32_t)(isTwo ? L::STAGE_2_TX : L::STAGE_TX));
         tma3(st,          &p.mb, full + t, t * BK, qA * BQ, h);
         tma3(st + BIAS_B, &p.mb, full + t, t * BK, qB * BQ, h);
       }
-      const uint32_t stT = su(smem) + (uint32_t)L::OFF_T3;
-      barExpect(full + 3, (uint32_t)(isTwo ? L::TAIL_STAGE_2_TX : L::TAIL_STAGE_TX));
-      tma3(stT,             &p.mbT, full + 3, 3 * BK, qA * BQ, h);
-      tma3(stT + L::BIAS_T, &p.mbT, full + 3, 3 * BK, qB * BQ, h);
+      if constexpr (!FT) {
+        const uint32_t stT = su(smem) + (uint32_t)L::OFF_T3;
+        barExpect(full + 3, (uint32_t)(isTwo ? L::TAIL_STAGE_2_TX : L::TAIL_STAGE_TX));
+        tma3(stT,             &p.mbT, full + 3, 3 * BK, qA * BQ, h);
+        tma3(stT + L::BIAS_T, &p.mbT, full + 3, 3 * BK, qB * BQ, h);
+      }
     }
   }
   if constexpr (PV_HACC && APPROX) {
 #pragma unroll
-    for (int t = 0; t < 3; ++t) {
+    for (int t = 0; t < (FT ? 4 : 3); ++t) {
       uint32_t* v0 = reinterpret_cast<uint32_t*>(smem + t * L::STAGE + 2 * BIAS_B + KV_B128);
       uint32_t* v1 = reinterpret_cast<uint32_t*>(smem + t * L::STAGE + 2 * BIAS_B + 3 * KV_B128);
       for (int i = tid; i < KV_B128 / 4; i += L::THREADS) { v0[i] = 0x18001800u; v1[i] = 0x18001800u; }
     }
+    if constexpr (!FT) {
     uint32_t* vt0 = reinterpret_cast<uint32_t*>(smem + L::OFF_T3 + 2 * L::BIAS_T + KV_T128);
     uint32_t* vt1 = reinterpret_cast<uint32_t*>(smem + L::OFF_T3 + 2 * L::BIAS_T + 3 * KV_T128);
     for (int i = tid; i < KV_T128 / 4; i += L::THREADS) { vt0[i] = 0x18001800u; vt1[i] = 0x18001800u; }
+    }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   }
+  auto issueGate = [&]() {
+    barExpect(gFull, (uint32_t)((isTwo ? 2 : 3) * KV_B));
+    tma3(su(smem) + L::GGS, &p.mg, gFull, 3 * Wd + h * D, qA * BQ, sA);
+    if (isTwo) {
+      tma3(su(smem) + L::GGS + KV_B, &p.mg, gFull, 3 * Wd + h * D, qB * BQ, sA);
+    } else {
+      tma3(su(smem) + L::GGS + KV_B,     &p.mg, gFull, 3 * Wd + h * D, qA * BQ, sB);
+      tma3(su(smem) + L::GGS + 2 * KV_B, &p.mg, gFull, 3 * Wd + h * D, qB * BQ, sA);
+    }
+  };
   __syncthreads();
   if (isTwo && wg == 2) return;
   PDL_WAIT(); PDL_TRIGGER();
@@ -2428,14 +2449,7 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
     issueFullKV(1, !bPre);
     issueFullKV(2, !bPre);
     issueTailKV(!bPre);
-    barExpect(gFull, (uint32_t)((isTwo ? 2 : 3) * KV_B));
-    tma3(su(smem) + L::GGS, &p.mg, gFull, 3 * Wd + h * D, qA * BQ, sA);
-    if (isTwo) {
-      tma3(su(smem) + L::GGS + KV_B, &p.mg, gFull, 3 * Wd + h * D, qB * BQ, sA);
-    } else {
-      tma3(su(smem) + L::GGS + KV_B,     &p.mg, gFull, 3 * Wd + h * D, qA * BQ, sB);
-      tma3(su(smem) + L::GGS + 2 * KV_B, &p.mg, gFull, 3 * Wd + h * D, qB * BQ, sA);
-    }
+    if constexpr (!FT) issueGate();
   }
 
   const float qs = p.scale * LOG2E;
@@ -2454,6 +2468,12 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
     };
     qa[ks][0] = sc2(r4[0], qb0); qa[ks][1] = sc2(r4[1], qb0);
     qa[ks][2] = sc2(r4[2], qb1); qa[ks][3] = sc2(r4[3], qb1);
+  }
+
+  if constexpr (FT) {      // (every warp group has its queries in registers: their place takes the gate)
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    asm volatile("barrier.cta.sync 0, %0;\n" :: "r"(isTwo ? 256 : 384) : "memory");
+    if (tid == 0) issueGate();
   }
 
   constexpr bool MAT_L = PV_HACC && APPROX;
@@ -2479,7 +2499,7 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
         S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
       }
     }
-    if constexpr (keys < BK) {
+    if constexpr (keys < BK || FT) if (keys < BK || t == 3) {
 #pragma unroll
       for (int nb = 0; nb < keys / 8; ++nb) {
         const int jg = t * BK + nb * 8 + tig * 2;
@@ -2576,7 +2596,7 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
 
   issuePVAndSumL(S0, st2);
   barWait(full + 3, 0);
-  uint32_t S3[4];
+  uint32_t S3[FT ? 16 : 4];
   loadAndQK(S3, st3, 3);
   wgWait0();
   acc.fence();
@@ -2685,6 +2705,14 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
   const dim3 grid((unsigned)heads, (unsigned)rows, 1u);
   auto go = [&](auto e8Tag, auto haTag, auto apTag) {
     constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haTag)::value, AP = decltype(apTag)::value;
+    if (useL112 && n > 208) {
+      static_assert(LayL112T<true>::BYTES <= 232448, "tok90L112K shared memory, the last key tile whole");
+      auto k = tok90L112K<E8, HA, AP, true>;
+      static LF_TLS bool readyFull = false;
+      if (!readyFull) { CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LayL112T<true>::BYTES)); readyFull = true; }
+      pdlLaunch(k, dim3((unsigned)(heads * 7), 1u, 1u), dim3(LayL112::THREADS), (size_t)LayL112T<true>::BYTES, pt);
+      return;
+    }
     if (useL112) {
       static_assert(LayL112::BYTES <= 232448, "tok90L112K shared memory");
       auto k = tok90L112K<E8, HA, AP>;
@@ -8969,7 +8997,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
       if (LF_TOK_R3_FULL && (qt == 8 || (qt == 9 && n > 528)) && 3 * heads * (int)rows <= sms * 2)
         return runR3Full(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
       static const bool tokR4_200 = true;
-      if (tokR4_200 && sms >= 114 && n >= 193 && n <= 208)
+      if (tokR4_200 && sms >= 114 && n >= 193 && n <= (LF_TOK_L112_FULL ? 256 : 208))
         return runR4OneWave(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
       if (tokR2 && n >= 193 && n <= 576) {
         const int items = ((n + BQ - 1) / BQ + 1) / 2 * heads * (int)rows;

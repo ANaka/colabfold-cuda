@@ -2041,7 +2041,7 @@ inline bool hopperKernels() {
 // PROGRAMMATIC DEPENDENT LAUNCH (Hopper, opus-55-opt-h100): a kernel launched by pdlLaunch may start while the kernel before it
 // on the stream drains; it must PDL_WAIT() before it touches any global memory an earlier kernel wrote or reads (and before any
 // write an earlier kernel could still read). Its PDL_TRIGGER() lets the NEXT pdlLaunch'd kernel start - placed after the wait, so
-// at most one kernel runs ahead. Both are no-ops in a kernel launched the ordinary way. AF3_PDL=0: every launch ordinary.
+// at most one kernel runs ahead. Both are no-ops in a kernel launched the ordinary way.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
 #define PDL_TRIGGER() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")

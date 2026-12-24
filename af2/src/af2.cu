@@ -54,6 +54,10 @@ inline FILE* processErr() { return stderr; }
 #include <thread>
 #include <cerrno>
 #include "templates.cuh"
+// (AlphaFold 2 monomers with templates: the template pair stack runs in the first pass only; 0: in every pass)
+#ifndef LF_AF2_TMPL_ONCE
+#define LF_AF2_TMPL_ONCE 1
+#endif
 #ifdef AF2_DROPOUT_TEST
 #include "dropout_test.cuh"
 #endif
@@ -528,6 +532,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     main.reserve("dropout.main", L, 128, 256, mainBlocks);
     if (monomerTemplates) tmpl.reserve("dropout.template", L, 64, 0, templates * monomerTemplateBlocks());
   }
+  const bool tmplOnce = LF_AF2_TMPL_ONCE && monomerTemplates && !dropout.enabled && !tight;
   if (warm) passes = 1;
   StructureOut so{};
   float* plddtLogits = nullptr; float* paeLogits = nullptr;
@@ -538,7 +543,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   auto rest = [&](bool check, int pass) {
     memReport("embedded");
     if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes);
-    else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, t.pairOnes, tmpl);
+    // (the monomer's template pair stack once a fold: pass 0 makes the representations, the passes after it and their graph
+    // read them. Not under dropout, which draws the stack new masks every pass, nor on a card short of room)
+    else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, t.pairOnes, tmpl, tmplOnce, tmplOnce && pass > 0);
     if (tight) releaseScratch({ "tmpl.", "mtmpl." });      // (the triangle, attention and transition buffers cannot reuse these slots)
     if (t.T > 0) {
       templateRows(L, t.T, multimer, t.msa + (size_t)t.N * L * 256, const_cast<float*>(t.msaMask) + (size_t)t.N * L);
@@ -868,6 +875,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     for (float* p : {t.msa, t.extra, t.pair, t.pairMask, prevRow, prevPair, prevPos, single}) CK(lfFree(p));
     if (graph) CK(cudaGraphExecDestroy(graph));
     SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
+    // (and the template pair stack's result, the one large buffer no other module's scratch shares: 1 GB at 1,000 residues with four
+    // templates, which a served process would hold through every later fold, whether that one reads it or not)
+    releaseScratchStream({ "tmplheld." });
   };
   if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
