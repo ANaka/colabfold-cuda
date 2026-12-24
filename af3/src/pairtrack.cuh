@@ -1396,9 +1396,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     const size_t askWhole = planeBytes * npWhole * npWhole * C;
     const bool whole = !TIGHT_STACK && !mg::splitting(pair) &&
         (planes128 && fp8Tensor() ? lever("tri.whole", askWhole, { "tri.a8", "tri.b8", "tri.pbf", "tri.t2whole" })
-                                  : lever("tri.whole", askWhole, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" }));
+                                  : lever("tri.whole", askWhole, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole" }));
     if (!whole) {
-      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole", "tri.a8", "tri.b8", "tri.lnplane" });
+      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole", "tri.a8", "tri.b8", "tri.lnplane" });
       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
       return;
     }
@@ -3071,7 +3071,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       return !shortPair(pairs, C) ||
           (!TIGHT_STACK && !mg::splitting(pair) &&
            lever("tri.whole", 5 * (size_t)np8Tri * np8Tri * C * 2,
-                 { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" }));
+                 { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole" }));
     };
     if (toutTin16On && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
         !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
