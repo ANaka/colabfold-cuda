@@ -7530,7 +7530,6 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   //  on either half, the 8-row pair 8..9 and a triple 10..12 on either half: 7 items for 8. A triple is told by its q0, isPair stays the pair)
   constexpr bool P8T = (EXP_FMA == 27);
   constexpr bool P8 = (EXP_FMA == 26) || P8T;
-  auto isTri = [](bool pr, int q) { return P8T && !pr && q >= 10 * BQ; };
   constexpr int EF = P8 ? 24 : EXP_FMA;
   static_assert(!P8 || (PV8 && V8T && !SPLIT), "P8 is a PV8 V8T form");
   constexpr bool P8_KVB_BIAS = P8;   // (the pair item's second K / V box is requested by the BIAS producer warp, which has two requests to spare there: one cold box an issuer - the issuer-queue law)
@@ -7559,6 +7558,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;   // (warp-uniform for ptxas, Gemini wgU: R2UR 134 -> 109; GH200 R10 8a2 kernel 1400 -13.4, 1000 -8.9, 800 0 ms a fold, bytes equal)
   const int n = p.n, heads = p.heads, Wd = heads * D, tiles = (n + BK - 1) / BK;
   const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
+  // (#890: the 4q + 1 form for any q - its triple starts at query tile 4 (q - 1) + 2 = qt1 - 3; 13 tiles: 10)
+  const int triQ0 = (qt1 - 3) * BQ;
+  auto isTri = [triQ0](bool pr, int q) { return P8T && !pr && q >= triQ0; };
   // (claude, #154) quads, then triples: qt1 = 4 nQuad + 3 nTrip (below: nTrip = the QUAD count, nPair = the TRIPLE
   // count, isPair = a triple item - the 4x3 names kept so the diff stays small)
   const int nPair = (4 - (qt1 % 4)) % 4;
@@ -7614,11 +7616,21 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
     const int c = (int)blockIdx.x;
     if constexpr (P8T) {   // (132 SMs, 4 heads: tailP waves in item order, 78 units an SM in 21 of them; 800 rows: the last 28 + 7 x 132 items dealt 6 + 1, 5 + 2 or 3 + 5)
+      // (#890: by rule for any 4q + 1 tiles - per (8-row group, head) q - 1 quads on either half, the 8-row pair at tile 4 (q - 1), a triple
+      //  at tile 4 (q - 1) + 2 on either half: 2 q + 1 items where the 4x4 + single mix has 2 q + 2. 13 tiles: 4 + 1 + 2 = 7 as before.
+      //  p.tailHA != 0 is #791's hand-made deal for 800 rows on 132 SMs; every other case deals whole waves rotated as the 4q + 2 form does)
+      const int qF = qt1 / 4, nQ = 2 * (qF - 1), per = nQ + 3;
       int grp, kd;
-      if (k < p.tailP) { const int item = k * G + c; grp = item / 7; kd = item - 7 * grp; }
+      if (p.tailHA == 0) {
+        const int fullWaves = p.items / G;
+        int item;
+        if (k < fullWaves) { const int b = (rotMode == 0) ? c : ((c + k * rotMode) % G); item = b + k * G; }
+        else { item = c + k * G; if (item >= p.items) return false; }
+        grp = item / per; kd = item - per * grp;
+      }
+      else if (k < p.tailP) { const int item = k * G + c; grp = item / 7; kd = item - 7 * grp; }
       else {
         const int a = p.tailHA, d = p.tailHB, tc = G - a - d, r = k - p.tailP;   // (SMs of the 6 + 1, 5 + 2 and 3 + 5 classes)
-        if (a == 0) return false;
         const int cls = c < a ? 0 : (c < a + d ? 1 : 2);
         const int nb = cls == 0 ? 6 : (cls == 1 ? 5 : 3), nt = cls == 0 ? 1 : (cls == 1 ? 2 : 5);
         if (r >= nb + nt) return false;
@@ -7629,18 +7641,18 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           grp = g0 + (j >> 1); kd = 5 + (j & 1);
         }
       }
-      const int rg8 = p.rows / 8;
+      const int rg8 = (p.rows + 7) / 8;   // (#890: a partial last group runs too - its rows past p.rows load zeros and are never written)
       int g8;
       if (!ROW_HEADS || (heads == 4 && qOrdK)) { h = grp / rg8; g8 = grp - h * rg8; }
       else { g8 = grp / heads; h = grp - g8 * heads; }
-      isPair = (kd == 4);
-      if (kd < 4) { row0 = g8 * 8 + (kd >> 1) * 4; q0 = (kd & 1) * 4 * BQ; }
-      else if (kd == 4) { row0 = g8 * 8; q0 = 8 * BQ; }
-      else { row0 = g8 * 8 + (kd - 5) * 4; q0 = 10 * BQ; }
+      isPair = (kd == nQ);
+      if (kd < nQ) { const int hf = (kd >= qF - 1) ? 1 : 0; row0 = g8 * 8 + hf * 4; q0 = (kd - hf * (qF - 1)) * 4 * BQ; }
+      else if (kd == nQ) { row0 = g8 * 8; q0 = 2 * nQ * BQ; }
+      else { row0 = g8 * 8 + (kd - nQ - 1) * 4; q0 = triQ0; }
       return true;
     }
     if constexpr (P8) {   // (item order as Gemini's 16-bit P8: per (8-row group, head) q quads on rows 0..3, q on rows 4..7, the pair item)
-      const int p8FullQ = qt1 / 4, p8PerG8 = 2 * p8FullQ + 1, p8Rg8 = p.rows / 8;
+      const int p8FullQ = qt1 / 4, p8PerG8 = 2 * p8FullQ + 1, p8Rg8 = (p.rows + 7) / 8;   // (#890: with the partial last group)
       const int fullWaves = p.items / G;
       int item;
       if (k < fullWaves) {
@@ -8682,12 +8694,14 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
 #if !defined(AF3_BS8) || AF3_BS8
   // (fable, ChatGPT #477 / Gemini's 16-bit P8 mirrored: QT = 4q + 2 with whole 8-row groups runs quads + one 8 x 2 pair item, no triples.
   //  Same arithmetic, byte-identical. AF3_FL_P8_8=0: the 4x4 + 4x3 mix)
-  static const bool flP8 = !(getenv("AF3_FL_P8_8") && !atoi(getenv("AF3_FL_P8_8")));
-  if constexpr (LAST == 64 || LAST == 32) {
-    if (flP8 && (qt1 % 4) == 2 && (ps.rows % 8) == 0 && approxExpAllowed() && mode == 3 && lfmath::allowApprox() && pv8Env() && ps.use195 &&
+  static const int flP8 = getenv("AF3_FL_P8_8") ? atoi(getenv("AF3_FL_P8_8")) : 1;   // (#890: 2 = only where the last key tile is 64 or 32 wide, as before)
+  {
+    // (#890, as claude #825 on the 16-bit side: any row count - rows past the end of the last 8-row group are zero-filled by the TMA and
+    //  never written (writeOut's live test); the kernel's head-major map counts the partial group too)
+    if (flP8 && (flP8 != 2 || ((LAST == 64 || LAST == 32) && (ps.rows % 8) == 0)) && (qt1 % 4) == 2 && approxExpAllowed() && mode == 3 && lfmath::allowApprox() && pv8Env() && ps.use195 &&
         ps.outSc == 1.f && ps.pv8t && ps.kv8p) {
       constexpr size_t SMEM_P8 = 3 * 53248 + 2048 + 32768 + 8 * 8;   // (194,624)
-      ps.items = ps.heads * (ps.rows / 8) * (2 * (qt1 / 4) + 1);
+      ps.items = ps.heads * ((ps.rows + 7) / 8) * (2 * (qt1 / 4) + 1);
       ++V8T_LAUNCHES;
       auto launchP8 = [&](auto rhTag, auto btTag) {
         launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 2>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 126, false, true, true, decltype(btTag)::value, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 126, false, true, true, decltype(btTag)::value, 2>, SMEM_P8, std::integral_constant<int, 8 + (decltype(rhTag)::value ? 1 : 0) + (decltype(btTag)::value ? 2 : 0)>{});
@@ -8698,14 +8712,18 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
     }
   }
   // (#791) 785..800 tokens, 13 query tiles: seven items per eight rows where the 4x4 + 4x3 mix has eight (AF3_FL_P8T=0 off)
-  static const bool flP8T = !(getenv("AF3_FL_P8T") && !atoi(getenv("AF3_FL_P8T")));
-  if constexpr (LAST == 32) {
-    if (flP8T && qt1 == 13 && (ps.rows == 792 || ps.rows == 800) && ps.heads == 4 && sms == 132 && approxExpAllowed() && mode == 3 && lfmath::allowApprox() &&
+  // (#890: by rule - any 4 q + 1 query tiles with a last key tile of 16 or 32 takes the form (a partial last 8-row group included), 2 q + 1 items an (8-row group, head) for 2 q + 2.
+  //  The hand-made deal of 800 rows on 132 SMs stays; every other case deals whole waves. AF3_FL_P8T: 0 off, 2 = only #791's two cases)
+  static const int flP8T = getenv("AF3_FL_P8T") ? atoi(getenv("AF3_FL_P8T")) : 1;
+  if constexpr (LAST <= 32) {   // (measured, in-build duel w187: with a 64-wide last key tile the form loses 1 pct of the trunk at 568 / 824 tokens, so those keep the mix)
+    const bool deal800 = LAST == 32 && qt1 == 13 && ps.rows == 800 && ps.heads == 4 && sms == 132;
+    const bool old791 = deal800 || (LAST == 32 && qt1 == 13 && ps.rows == 792 && ps.heads == 4 && sms == 132);
+    if (flP8T && (old791 || (flP8T != 2 && (qt1 % 4) == 1 && qt1 >= 5)) && approxExpAllowed() && mode == 3 && lfmath::allowApprox() &&
         pv8Env() && ps.use195 && ps.outSc == 1.f && ps.pv8t && ps.kv8p) {
       constexpr size_t SMEM_P8 = 3 * 53248 + 2048 + 32768 + 8 * 8;
-      ps.items = ps.heads * (ps.rows / 8) * 7;
-      if (ps.rows == 792) { ps.tailP = 21; ps.tailHA = ps.tailHB = 0; }
-      else { ps.tailP = 14; ps.tailHA = 76; ps.tailHB = 28; }
+      ps.items = ps.heads * ((ps.rows + 7) / 8) * (2 * (qt1 / 4) + 1);
+      if (deal800) { ps.tailP = 14; ps.tailHA = 76; ps.tailHB = 28; }
+      else { ps.tailP = (ps.items + std::min(ps.items, sms) - 1) / std::min(ps.items, sms); ps.tailHA = ps.tailHB = 0; }
       ++V8T_LAUNCHES;
       auto launchT = [&](auto rhTag, auto btTag) {
         constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value;
