@@ -7,7 +7,7 @@ acceptable interfaces (top-ranked sample, DockQ >= 0.23) must have its whole 95%
 One pair of scored run folders (score.py's) per model; a model run at several seeds, one folder a seed, is
 <default>,<default>:<mode>,<mode>, its seeds' interfaces counted together and resampled with their target. The interval is a paired percentile bootstrap: 20,000 resamples
 of the targets within each model, both runs of a pair on the same targets, the models then pooled over interfaces."""
-import csv, os, sys
+import csv, math, os, sys
 import numpy as np
 
 FILES = ("interface_protein_protein_ost.csv", "interface_antibody_antigen_ost.csv", "interface_protein_peptide_ost.csv",
@@ -15,22 +15,34 @@ FILES = ("interface_protein_protein_ost.csv", "interface_antibody_antigen_ost.cs
 CUT, MARGIN, DRAWS = 0.23, -2.0, 20000
 
 
+def _score_key(raw):
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return math.inf
+    return -v if math.isfinite(v) else math.inf
+
+
 def top(run):
     """(target, chain, chain) -> DockQ in the one sample the model ranks first of the target (ties: the lowest seed, then
     sample); an interface that sample has no score for is reported, never taken from another sample"""
     best, out, seen = {}, {}, set()
-    for r in csv.DictReader(open(os.path.join(run, "eval/run/prediction_reference.csv"))):
-        rank = (-float(r["ranking_score"]), int(float(r["seed"])), int(float(r["sample"])))
-        if r["pdb_id"] not in best or rank < best[r["pdb_id"]]: best[r["pdb_id"]] = rank
+    with open(os.path.join(run, "eval/run/prediction_reference.csv")) as fp:
+        for r in csv.DictReader(fp):
+            rank = (_score_key(r["ranking_score"]), int(float(r["seed"])), int(float(r["sample"])))
+            if r["pdb_id"] not in best or rank < best[r["pdb_id"]]: best[r["pdb_id"]] = rank
     for f in FILES:
         p = os.path.join(run, "eval/run/raw", f)
         if not os.path.exists(p): continue
-        for r in csv.DictReader(open(p)):
-            k = (r["pdb_id"], r["interface_chain_id_1"], r["interface_chain_id_2"])
-            seen.add(k)
-            if (int(float(r["seed"])), int(float(r["sample"]))) != best[k[0]][1:]: continue
-            if r["dockq_score"] and 0 <= float(r["dockq_score"]) <= 1: out[k] = float(r["dockq_score"])
-    if seen - out.keys(): print(f"  {os.path.basename(run)}: no DockQ in the top sample for {len(seen - out.keys())} interfaces: {sorted(seen - out.keys())[:4]}")
+        with open(p) as fp:
+            for r in csv.DictReader(fp):
+                k = (r["pdb_id"], r["interface_chain_id_1"], r["interface_chain_id_2"])
+                seen.add(k)
+                if k[0] not in best or (int(float(r["seed"])), int(float(r["sample"]))) != best[k[0]][1:]: continue
+                if r["dockq_score"]:
+                    v = float(r["dockq_score"])
+                    if math.isfinite(v) and 0 <= v <= 1: out[k] = v
+    if seen - out.keys(): print(f"  {os.path.basename(os.path.normpath(run))}: no DockQ in the top sample for {len(seen - out.keys())} interfaces: {sorted(seen - out.keys())[:4]}")
     return out
 
 
@@ -41,7 +53,7 @@ def main(pairs):
         a, b = a.split(","), b.split(",")
         if len(a) != len(b): sys.exit(f"{p}: as many default runs as mode runs")
         A, B = ({k + (i,): v for i, r in enumerate(rs) for k, v in top(r).items()} for rs in (a, b))
-        b = b[0]
+        b = os.path.normpath(b[0])
         keys = sorted(A.keys() | B.keys())
         if not A.keys() & B.keys(): sys.exit(f"{p}: no interface scored in both")
         if len(keys) != len(A.keys() & B.keys()):         # (an unscored one is no acceptable one: dropping it would hide a loss)
