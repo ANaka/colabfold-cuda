@@ -64,6 +64,19 @@ inline bool pv8ApproxOn() {
   return lfmath::allowApprox();
 #endif
 }
+// The pair attention's streamed kernels (4 x 2, 4 x 3, 4 x 4) by length: one rule for the plan, its writers and the dispatch.
+// Their windows were the benchmark lengths' (577..640 and 769 up in 8-bit, 577..704 and 769 up in 16-bit), and the lengths between ran
+// kernels that hold a head's keys whole (WARP's s8NewRange / s16StreamLo, C158 on, found the same). H100, OpenBind-0's trunk over 11 passes:
+//   8-bit, --approx  450..512 -16 to -22%, 528..576 -24 to -27%, 642..768 -26 to -32% (its 4 x 4 form on V^T; 385..448 ran it already)
+//   8-bit            450..512 -1 to -6%, 528..576 -8 to -11%, 642..768 -10 to -14%. Below 449: level
+//   16-bit           450..512 -5 to -7%, 528..576 -8 to -10%, 720..768 -7 to -10%; 321..448 (4 x 2) -1 to -3% with the same atoms
+constexpr int STREAM_MIN8 = 449, STREAM_MIN16 = 321;
+constexpr int STREAM_4X4_QT = 8;       // (the 4 x 4 form from this many query tiles: 449 tokens)
+#ifndef LF_STREAM_PACK_MIN
+#define LF_STREAM_PACK_MIN 577         // (K and V packed four rows a box by the kernels before, from this length)
+#endif
+inline bool stream8(int n) { return n >= STREAM_MIN8; }
+inline bool stream16(int n) { return n >= STREAM_MIN16; }
 inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   PvHaccPlan pl{};
   if (D != 32 || heads != 4 || PV_HACC_OFF || PV_HACC_HOLD) return pl;
@@ -92,7 +105,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
       }
     }
     const int maxN = k8 ? keepKvMaxN8 : keepKvMaxN16;
-    if (n >= keepKvMinN && n <= maxN) {
+    if (n >= keepKvMinN && n <= maxN && !(k8 ? stream8(n) : stream16(n))) {
       pl.mode = 2;
       pl.useKeepKV = true;
       pl.vScaleK = pvHaccVScaleK();
@@ -101,9 +114,8 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   }
 #endif
   if (!k8) {
-    if (n < (s600_4x2 ? 577 : 641)) return pl;
+    if (!stream16(n)) return pl;
     if (sms == 114 && n >= 769 && n <= 784) return pl; // long13Half path
-    if (n >= 705 && n <= 768) return pl;               // keepKV path
     static const bool lbOn = false;
     if (lbOn && n >= 769 && n <= 832) return pl;       // balancedQueries path
     static const int s16_4x2Env = 1;
@@ -111,8 +123,8 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     const int mode4x3 = 2;
     static const int fl4x3MinQt = 13;
     static const int fl4x4Env = 1;
-    static const int fl4x4MinQt = 10;
-    const bool want4x4 = (fl4x4Env > 0) && qt1 >= 9 && (fl4x4Env >= 2 || (qt1 >= fl4x4MinQt && (n <= 1400 || long4x3On)));
+    static const int fl4x4MinQt = STREAM_4X4_QT;
+    const bool want4x4 = (fl4x4Env > 0) && qt1 >= fl4x4MinQt && (fl4x4Env >= 2 || n <= 1400 || long4x3On);
     const bool want4x3 = want4x4 || (fl4x3Env > 0) || (fl4x3Env < 0 && qt1 >= fl4x3MinQt && (n <= 1400 || long4x3On));
     if (want4x3 && (mode4x3 == 1 || mode4x3 == 2)) {
       pl.mode = (fl4x3Env > 0) ? fl4x3Env : mode4x3;
@@ -131,13 +143,13 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     return pl;
   } else {
     if (!q8) return pl;
-    if (!(n >= 769 || (s600_4x2 && n >= 577 && n <= 640))) return pl;
+    if (!stream8(n)) return pl;
     static const bool s8_4x2Env = true;
     if (!s8_4x2Env) return pl;
     const int mode4x3 = 2;
     static const int fl8_4x4Env = 1;
-    static const int fl8_4x4MinQt = 10;
-    const bool want8_4x4 = (fl8_4x4Env > 0) && qt1 >= 9 && (fl8_4x4Env >= 2 || (qt1 >= fl8_4x4MinQt && (n <= 1400 || long4x3On)));
+    static const int fl8_4x4MinQt = STREAM_4X4_QT;
+    const bool want8_4x4 = (fl8_4x4Env > 0) && qt1 >= fl8_4x4MinQt && (fl8_4x4Env >= 2 || n <= 1400 || long4x3On);
     const bool want4x3 = want8_4x4 || (fl4x3Env > 0) || (fl4x3Env < 0 && n >= 961 && (n <= 1400 || long4x3On));
     if (want4x3 && (mode4x3 == 1 || mode4x3 == 2)) {
       pl.mode = (fl4x3Env > 0) ? fl4x3Env : mode4x3;
@@ -179,7 +191,7 @@ inline int bHintMode() { static const int v = 1; return v; }
 inline bool kv16PackWillConsume(int n, int heads, int D) {
   static const bool on = true;
   if (!on || PV_HACC_OFF || PV_HACC_HOLD) return false;
-  if (D != 32 || heads != 4 || n < 577 || n > 2048) return false;
+  if (D != 32 || heads != 4 || n < LF_STREAM_PACK_MIN || n > 2048) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, false, false);
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
 }
@@ -196,7 +208,7 @@ inline bool pv8tWillConsume(int n, int heads, int D) {
 inline bool kv816PackWillConsume(int n, int heads, int D) {
   static const bool on = true;
   if (!on || PV_HACC_OFF || PV_HACC_HOLD) return false;
-  if (D != 32 || heads != 4 || n < 577 || n > 2048) return false;
+  if (D != 32 || heads != 4 || n < LF_STREAM_PACK_MIN || n > 2048) return false;
   if (pv8tWillConsume(n, heads, D)) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
@@ -1447,7 +1459,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           }
         }
 #endif
-        if ((mixed || long13Half) && p.noGate && !GATE_OUT.k8) {
+        if ((mixed || long13Half) && p.noGate && !GATE_OUT.k8 && !(n <= 576 && stream16(n))) {
           if ((n - 1) % BK < 16) {
             // H100A 04b3289e / 615b126f / 115d4ef6: 4D combined K+V transfer ({32, height, 2, 1} SW64) in idle mk8 (full) and mg (16-key tail).
             kv4(p.mk8, BK);
@@ -1496,7 +1508,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           else tenTiles<false, 48>(p, sms);
           continue;
         }
-        if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= (s600_4x2 ? 577 : 641)) {
+        if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && stream16(n)) {
           const int last = (n - 1) % BK + 1;
           static const bool lbOn = false;
           if (lbOn && n >= 769 && n <= 832) {
@@ -1506,17 +1518,6 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             launchBalancedQueriesTU(p, sms, false, STREAM, usePdl3);
 #else
             balancedQueries<false>(p, sms);
-#endif
-            continue;
-          }
-          if (n >= 705 && n <= 768) {
-#if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
-            launchKeepKVTU(p, false, last, STREAM, usePdl3);
-#else
-            if (last <= 16) keepKV<false, 16>(p);
-            else if (last <= 32) keepKV<false, 32>(p);
-            else if (last <= 48) keepKV<false, 48>(p);
-            else keepKV<false, BK>(p);
 #endif
             continue;
           }
@@ -1636,13 +1637,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             }
 #endif
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-            if (mixedOn && rb && sms == 114 && heads == 4 && r == (size_t)n && qt1 == 11 && n <= 688) {
-              if (n <= 656) mixedQueries<true, 11>(p);
-              else if (n <= 672) mixedQueries<true, 11, 32>(p);
-              else mixedQueries<true, 11, 48>(p);
-              continue;
-            }
-            if (mixed && !(fl8_4x4_400On() && p.approx && n >= 385 && n <= 448)) {
+            if (mixed && !(fl8_4x4_400On() && p.approx && n >= 385 && n <= 448) && !(n <= 576 && stream8(n))) {
               if (qt1 == 5 && (n - 1) % BK < 16) {
                 // OPUS 765f0560 FIXED5 (K8 && Q8): MIXED Q uses p.mk8, so reuse unused p.mq8 (tail K {32,16,1} SW32) and p.mg (tail V {32,16,1} SW64).
                 p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
@@ -1661,7 +1656,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               else shortBias200<true, BK>(p, blocks);
               continue;
             }
-            if (rb && n <= 512 && !(fl8_4x4_400On() && p.approx && n >= 385 && n <= 448)) {
+            if (rb && n <= 512 && !(fl8_4x4_400On() && p.approx && n >= 385 && n <= 448) && !stream8(n)) {
               // Measured on H100 PCIe. Both schedules use the same TMA boxes for a short final
               // key tile. Keep a separate dynamic shared-memory attribute for each specialization.
               auto resident = [&](auto paired, unsigned blocks) {
@@ -1708,7 +1703,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             static const int  s8RhEnv   = -1;
             static const int  s8L2pEnv  = -1;
             if (s8_4x2Env && sms >= 114 && heads == 4 &&
-                ((n >= 769) || (s600_4x2 && n >= 577 && n <= 640) ||
+                (stream8(n) ||
                  (fl8_4x4_400On() && p.approx && n >= 385 && n <= 448)) && qt1 >= 4) {
               const int last = (n - 1) % BK + 1;
               const PvHaccPlan pl8 = pvHaccPlan(n, heads, D, true, true);
