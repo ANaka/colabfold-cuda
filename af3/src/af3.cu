@@ -1280,7 +1280,7 @@ static int foldMain(int argc, char** argv) {
           resPair = widened;
         }
         DdeConfidence dc = ddeConfidence(resPair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,
-                                         t.n, dense, t.n, false, true);
+                                         t.n, dense, t.n, false, true, /*needPde=*/false);
         if (widened) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(widened)); }
         ck.plddt = std::move(dc.plddt);
         ck.pae = std::move(dc.pae); ck.pde = std::move(dc.pde);

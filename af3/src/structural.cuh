@@ -24,9 +24,11 @@ constexpr int DDE_ROLES = 7;
 // not: from ~1,000 tokens on 80 GB the refiner and the confidence head ran blocked with most of the card free
 struct StructuralRoom {
   struct Times { double was = SHORT_PAIR_TIMES; Times() { SHORT_PAIR_TIMES = std::min<double>(was, LF_DDE_ROOM); } ~Times() { SHORT_PAIR_TIMES = was; } } times;
-  FloorFor floor; bool was;
-  StructuralRoom(size_t pairs, int C) : floor(pairs, C), was(TIGHT_STACK) { TIGHT_STACK = TIGHT_STACK || shortPair(pairs, C); }
-  ~StructuralRoom() { TIGHT_STACK = was; }
+  FloorFor floor; bool clearWhole;
+  StructuralRoom(size_t pairs, int C) : floor(pairs, C), clearWhole(shortPair(pairs, C)) {
+    if (clearWhole) LEVERS.erase("tri.whole");
+  }
+  ~StructuralRoom() { if (clearWhole) LEVERS.erase("tri.whole"); }
 };
 inline void swapBatch() {
   std::vector<std::string> keys;
@@ -300,7 +302,8 @@ __global__ void slotMajorK(const float* w, float* out, int slots, int C, int bin
 struct DdeConfidence { std::vector<float> plddt, pae, pde, tmTerm, tmChain; };
 inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refinedSingle, const float* sInputs,
                                    const float* coords, const float* seqMask, const float* pairMask, const float* bias,
-                                   int n, int dense, int tmTokens, bool consume = false, bool residueTokens = false) {
+                                   int n, int dense, int tmTokens, bool consume = false, bool residueTokens = false,
+                                   bool needPde = true) {
   const std::string P = "ddeConfidence.";
   int C = (int)M.meta(P + "pairChannels"), Cs = (int)M.meta(P + "singleChannels"), F = (int)M.meta(P + "singleInputChannels");
   int bins = (int)M.meta(P + "distanceBins"), paeBins = (int)M.meta(P + "paeBins"), pdeBins = (int)M.meta(P + "pdeBins");
@@ -340,12 +343,13 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
   // LayerNorm'd pair whole were two more f32 copies of the pair beside it and the refined one, 7.7 GB each at 1150
   // residues (2236 structural tokens), which is what ran out of a 40 GB card
   DdeConfidence out;
-  int NB = std::max(paeBins, pdeBins);
+  int NB = needPde ? std::max(paeBins, pdeBins) : paeBins;
   const size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * std::max(C, NB))));
   float* ln = scratch<float>("dc.ln", R * n * C);
-  float* sym = scratch<float>("dc.sym", R * n * C);
+  float* sym = needPde ? scratch<float>("dc.sym", R * n * C) : nullptr;
   float* logits = scratch<float>("dc.logits", R * n * NB);
-  float* pde = scratch<float>("dc.pde", pairs); float* pae = scratch<float>("dc.pae", pairs);
+  float* pde = needPde ? scratch<float>("dc.pde", pairs) : nullptr;
+  float* pae = scratch<float>("dc.pae", pairs);
   float* tm = scratch<float>("dc.tm", pairs);
   float* tmc = scratch<float>("dc.tmChain", pairs);
   auto centresFor = [](int nb) {
@@ -372,24 +376,32 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
     const int* parent = M.i("structural.parent"); const int* asym = M.i("batch.asymId"); const float* rseq = M.f("batch.seqMask");
     std::vector<int> chainRes(nRes); for (int r = 0; r < nRes; ++r) chainRes[r] = rseq[r] > 0 ? asym[r] : -1;
     ChainTm residues = chainTmTables(chainRes.data(), rseq, nRes, paeC.data(), paeBins, "dc.res");   // (the tables: residue counts)
-    std::vector<int> resOf(nRes, -1);
-    CK(cudaMemcpy(resOf.data(), residues.chainOf, nRes * sizeof(int), cudaMemcpyDeviceToHost));
-    std::vector<int> of(n);
-    for (int i = 0; i < n; ++i) of[i] = residueTokens ? resOf[i] : parent[i] >= 0 && parent[i] < nRes ? resOf[parent[i]] : -1;
     ct = residues;
-    ct.chainOf = scratch<int>("dc.chainOf", n);
-    CK(cudaMemcpy(ct.chainOf, of.data(), n * sizeof(int), cudaMemcpyHostToDevice));
+    if (!residueTokens) {
+      std::vector<int> resOf(nRes, -1);
+      CK(cudaMemcpy(resOf.data(), residues.chainOf, nRes * sizeof(int), cudaMemcpyDeviceToHost));
+      std::vector<int> of(n);
+      for (int i = 0; i < n; ++i) of[i] = parent[i] >= 0 && parent[i] < nRes ? resOf[parent[i]] : -1;
+      ct.chainOf = scratch<int>("dc.chainOf", n);
+      CK(cudaMemcpyAsync(ct.chainOf, of.data(), n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    }
   }
   for (size_t r0 = 0; r0 < (size_t)n; r0 += R) {
     size_t r = std::min(R, (size_t)n - r0), rows = r * n, p0 = r0 * n;
-    symmetriseRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(pair, sym, n, C, r0, r);
-    layerNorm2<float, float>(sym, ln, rows, C, P + "pdeLnScale", P + "pdeLnOffset");
-    linear<float, float>(ln, logits, rows, C, pdeBins, P + "pde");
-    expectationK<<<blocks(rows), 256, 0, STREAM>>>(logits, pde + p0, nullptr, rows, pdeBins, dPde, 0, 1.f);
+    if (needPde) {
+      symmetriseRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(pair, sym, n, C, r0, r);
+      layerNorm2<float, float>(sym, ln, rows, C, P + "pdeLnScale", P + "pdeLnOffset");
+      linear<float, float>(ln, logits, rows, C, pdeBins, P + "pde");
+      expectationK<<<blocks(rows), 256, 0, STREAM>>>(logits, pde + p0, nullptr, rows, pdeBins, dPde, 0, 1.f);
+    }
     layerNorm2<float, float>(pair + p0 * C, ln, rows, C, P + "paeLnScale", P + "paeLnOffset");
     linear<float, float>(ln, logits, rows, C, paeBins, P + "pae");
-    expectationK<<<blocks(rows), 256, 0, STREAM>>>(logits, pae + p0, nullptr, rows, paeBins, dPae, 0, 1.f, tm + p0, dPer);
-    tmChainK<<<blocks(rows), 256, 0, STREAM>>>(logits, tmc + p0, rows, p0, n, paeBins, ct.chainOf, ct.nc, ct.tables);
+    if (paeBins == 64) {
+      expectationTmChain64K<<<blocks(rows), 256, 0, STREAM>>>(logits, pae + p0, nullptr, rows, p0, n, dPae, tm + p0, dPer, tmc + p0, ct.chainOf, ct.nc, ct.tables);
+    } else {
+      expectationK<<<blocks(rows), 256, 0, STREAM>>>(logits, pae + p0, nullptr, rows, paeBins, dPae, 0, 1.f, tm + p0, dPer);
+      tmChainK<<<blocks(rows), 256, 0, STREAM>>>(logits, tmc + p0, rows, p0, n, paeBins, ct.chainOf, ct.nc, ct.tables);
+    }
   }
   // pLDDT per atom: the token's normalised single against the matrix of the atom's dense slot
   std::string wk = P + "plddtWeight~slotMajor";
@@ -404,8 +416,9 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
   linear<float, float>(sln, pl, n, Cs, slots * PB, wk);
   float* plddt = scratch<float>("dc.plddt", (size_t)n * slots);
   expectationK<<<blocks((size_t)n * slots), 256, 0, STREAM>>>(pl, plddt, nullptr, (size_t)n * slots, PB, dpc, 0, 100.f);
-  out.pde.resize(pairs); out.pae.resize(pairs); out.tmTerm.resize(pairs); out.tmChain.resize(pairs); out.plddt.resize((size_t)n * slots);
-  CK(cudaMemcpyAsync(out.pde.data(), pde, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  if (needPde) out.pde.resize(pairs);
+  out.pae.resize(pairs); out.tmTerm.resize(pairs); out.tmChain.resize(pairs); out.plddt.resize((size_t)n * slots);
+  if (needPde) CK(cudaMemcpyAsync(out.pde.data(), pde, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(out.pae.data(), pae, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(out.tmTerm.data(), tm, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(out.tmChain.data(), tmc, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
