@@ -8,6 +8,7 @@
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <utility>
+#include "gridbias90.cuh"
 
 namespace gin90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -355,7 +356,7 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
     fl90::GATE_OUT.in = true; fl90::GATE_OUT.Wq = Wq; fl90::GATE_OUT.gamma = lnScale; fl90::GATE_OUT.beta = lnOffset; fl90::GATE_OUT.qb = qb;
     const bool q8 = k8on && fl90::GATE_OUT.qs > 0.f;
     p.vs = fl90::GATE_OUT.vScale = fl90::pvHaccVScale(n, 4, 32, k8on, q8);
-    const bool q16Pre = !k8on && !qb && fl90::GATE_OUT.qs > 0.f && fl90::q16PreWant(n, heads, 32, false);
+    const bool q16Pre = !k8on && (!qb || gridbias90::enabled()) && fl90::GATE_OUT.qs > 0.f && fl90::q16PreWant(n, heads, 32, false);
     fl90::GATE_OUT.q16Pre = q16Pre;
     p.q16s = q16Pre ? fl90::GATE_OUT.qs : 0.f;
     using L = Lay<2, 3>;

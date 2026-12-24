@@ -2379,7 +2379,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const size_t last = n % R ? n % R : R;
         const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half);
         static const bool chainAll = true;
-        if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) && !outBias && !gateBias &&
+        if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
+            ((!outBias && !gateBias) || gridbias90::enabled()) &&
             lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered"}))
           R = n;
       }
@@ -2468,14 +2469,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                     false, nullptr, r0 * n, r0 * n + prs);
         else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
-        fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && !outBias && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&
+        fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && (!outBias || gridbias90::enabled()) && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&
                                       fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && lfmath::allowApprox() &&
                                       gout90::canConsumeGatherE8(n, tr, outBias != nullptr, gateBias != nullptr);
         fl90::GATE_OUT.gatherE8 = false;
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
         if (gout90::FUSE_GIN.want) {
-          if (!tr && whole && fl90::GATE_OUT.want && fl90::GATE_OUT.att && !f8 && PAIR16 && !outBias) {
+          if (!tr && whole && fl90::GATE_OUT.want && fl90::GATE_OUT.att && !f8 && PAIR16 && (!outBias || gridbias90::enabled())) {
             gout90::FUSE_GIN.out = qkvgOut;
             gout90::FUSE_GIN.bias = bias;
             gout90::FUSE_GIN.stride = stride;
@@ -2886,8 +2887,8 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
   bool narrow = triFusedFits<__nv_bfloat16>();
   bool wide = n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(wideTriFitsSmem(128));
   std::string A = B0 + ".pairAttention1";
-  // (a grid attention with biases - rf3's gating query and output projection - runs the unfused kernels, which take a
-  // bf16 pair as the wide tracks' do: the output bias is added in f32 and the sum laid into the pair by addGridK<PT>)
+  // Biased grid attention supports a bf16 pair too: the output bias is added in
+  // f32 before the residual and bf16 rounding (addGridK, or the Hopper chain).
   const bool biased = hasW(A + ".gatingQueryBias") || hasW(A + ".outputProjectionBias");
   bool grid = biased || (gridFusedFits() &&
               (int)M.meta(A + ".heads") * (int)M.meta(A + ".dimension") == 128 && (int)M.meta(A + ".heads") <= 16);
@@ -2985,8 +2986,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                (size_t)heads * n * (size_t)gridBiasStride(n) * sizeof(half);
           static const bool chainAll = true;
           if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
-              !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
-              !hasW(pre + ".pairAttention2.gatingQueryBias") &&
+              (gridbias90::enabled() ||
+               (!hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
+                !hasW(pre + ".pairAttention2.gatingQueryBias"))) &&
               lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))
             R = n;
         }
@@ -3001,6 +3003,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           const float qs = (q8 || (!k8 && fl90::q16PreWant(n, heads, D, false))) ? (1.f / sqrtf((float)D) * LOG2E) : 0.f;
           tout90::FUSE_GIN = { true, false, k8, q8, false, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
                                Wh(qkvg), Wh(wb), tgQkvg, tgBias, heads, stride, qs };
+          // Only Q/K/V are produced here. The gate bias is handed to gout90 by
+          // gridAttention; it must not be added to these projections.
         }
       }
     }
@@ -3019,11 +3023,15 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const std::string colPre = pre + ".pairAttention2";
       if (!isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
           !mg::splitting(pair) && PAIR16 && C == 128 && heads == 4 && D == 32 && !RESIDUAL_INTO && MASK_ALL_ONES &&
-          !hasW(colPre + ".gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias")) {
+          (gridbias90::enabled() ||
+           (!hasW(colPre + ".gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias")))) {
         std::string colQkvg = qkvgWeight(colPre, C, heads * D, true);
         std::string colWb = paddedColumns(colPre + ".pairBiasProjection", C, heads, 16);
         gout90::FUSE_GIN = {};
         gout90::FUSE_GIN.want = true;
+        gout90::FUSE_GIN.biasChain = gridbias90::enabled() &&
+            (hasW(pre + ".pairAttention1.gatingQueryBias") || hasW(pre + ".pairAttention1.outputProjectionBias") ||
+             hasW(colPre + ".gatingQueryBias") || hasW(colPre + ".outputProjectionBias"));
         gout90::FUSE_GIN.swapBias = swap;
         gout90::FUSE_GIN.gmQ = W(colPre + ".actNormScale");
         gout90::FUSE_GIN.btQ = W(colPre + ".actNormOffset");

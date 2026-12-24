@@ -17,6 +17,7 @@ struct FuseGin {
   int stride = 0;
   float qs = 0.f;
   float vScale = 1.f;
+  bool biasChain = false;  // includes a bias on the following attention
 };
 inline LF_TLS FuseGin FUSE_GIN;
 
@@ -233,7 +234,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   static_assert(!X_E8 || QKV_E8, "goutgGin90K X_E8 requires QKV_E8");
   using namespace tr90;
   using L = LayGG_<RW>;
-  constexpr bool EDGE = std::is_same_v<PT, ParamsGGE>;
+  constexpr bool EDGE = std::is_base_of_v<ParamsGGE, PT>;
+  constexpr bool BIASED = gridbias90::biased<PT>;
   static_assert(!QKV_E8 || !EDGE, "goutgGin90K QKV_E8 non-edge only");
   constexpr int NST_BUF = QKV_E8 ? 2 : 1;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -581,7 +583,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
     if constexpr (pfStatic) {
     if (pf && k > 0) {
-      if constexpr (!GO_E8) {
+      if constexpr (!GO_E8 && !BIASED) {
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
           asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(g0[nb]) : "r"(g0[nb]), "r"(0x38003800u));
@@ -602,7 +604,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         barWait(xFull + bs, ph);
         loadX();
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
-        if constexpr (!GO_E8) {
+        if constexpr (!GO_E8 && !BIASED) {
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
             asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(g0[nb]) : "r"(g0[nb]), "r"(0x38003800u));
@@ -643,7 +645,69 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     }
 
     // ---- Phase 1b: gate preloaded sXY (g0/g1) into go8/af, run Wout WGMMA
-    if constexpr (GO_E8) {
+    if constexpr (BIASED) {
+      // goutg90K's order: FP32 projection + gate bias, sigmoid, multiply,
+      // then round the gated value. Q/K/V carry no gatingQueryBias.
+      if constexpr (RW == 3) barWait(xFull + cw, ph);
+      if constexpr (GO_E8) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) for (int j = 0; j < 4; ++j) go8[e][j] = 0u;
+      }
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        uint32_t xa, xb;
+        if constexpr (RW == 3) {
+          const uint32_t* r = reinterpret_cast<const uint32_t*>(sXY0 + cur * L::HTILE + (nb >> 3) * 8192 + swz(rl, (nb & 7) * 16) + 4 * q);
+          xa = r[0]; xb = r[8 * 128 / 4];
+        } else if constexpr (X_E8) {
+          const uint16_t a = (uint16_t)(g0[nb >> 1] >> (16 * (nb & 1)));
+          const uint16_t b = (uint16_t)(g1[nb >> 1] >> (16 * (nb & 1)));
+          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(xa) : "h"(a));
+          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(xb) : "h"(b));
+        } else { xa = g0[nb]; xb = g1[nb]; }
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&xa));
+        const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&xb));
+        float2 ga, gb;
+        if constexpr (HACC && !GO_E8) {
+          ga = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb]));
+          gb = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb + 1]));
+        } else {
+          const float sc = GO_E8 ? 2.f * p.e8hg : 1.f;
+          ga = make_float2(__fmul_rn(accA[4 * nb], sc), __fmul_rn(accA[4 * nb + 1], sc));
+          gb = make_float2(__fmul_rn(accA[4 * nb + 2], sc), __fmul_rn(accA[4 * nb + 3], sc));
+        }
+        const int c = 8 * nb + 2 * q;
+        const float mul = GO_E8 ? 2.f : 1.f;  // undone by e8io after Wout
+        const uint32_t oa = packH(mul * (a.x * sg(gridbias90::add(ga.x, p.gateBias, c))),
+                                  mul * (a.y * sg(gridbias90::add(ga.y, p.gateBias, c + 1))));
+        const uint32_t ob = packH(mul * (b.x * sg(gridbias90::add(gb.x, p.gateBias, c))),
+                                  mul * (b.y * sg(gridbias90::add(gb.y, p.gateBias, c + 1))));
+        if constexpr (GO_E8) {
+          const int st = nb >> 2, hh = (nb >> 1) & 1, sh = 16 * (nb & 1);
+          go8[st][2 * hh] |= e8x2h(oa) << sh;
+          go8[st][2 * hh + 1] |= e8x2h(ob) << sh;
+        } else {
+          af[nb >> 1][(nb & 1) * 2] = oa;
+          af[nb >> 1][(nb & 1) * 2 + 1] = ob;
+        }
+      }
+      if constexpr (GO_E8) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
+        wgFence(); chainRS128e8(accA, go8, dwOut); wgCommit(); wgWait0(); fenceF(accA);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+        wgFence();
+        if constexpr (HACC) { chainRS128H(accAH, af, dwOut); } else { chainRS128(accA, af, dwOut); }
+        wgCommit(); wgWait0();
+        if constexpr (HACC) { fenceU(accAH); } else { fenceF(accA); }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+      }
+    } else if constexpr (GO_E8) {
       if constexpr (RW == 3) {
         barWait(xFull + cw, ph);
 #pragma unroll
@@ -784,7 +848,22 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       uint32_t n0, n1;
-      if constexpr (GO_E8) {
+      if constexpr (BIASED) {
+        float2 a, b;
+        if constexpr (HACC && !GO_E8) {
+          a = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb]));
+          b = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb + 1]));
+        } else {
+          a = make_float2(accA[4 * nb], accA[4 * nb + 1]);
+          b = make_float2(accA[4 * nb + 2], accA[4 * nb + 3]);
+        }
+        const float sc = GO_E8 ? p.e8io : 1.f;
+        const int c = 8 * nb + 2 * q;
+        n0 = packB(gridbias90::residual(bflo(x0[nb]), a.x, sc, p.outBias, c),
+                   gridbias90::residual(bfhi(x0[nb]), a.y, sc, p.outBias, c + 1));
+        n1 = packB(gridbias90::residual(bflo(x1[nb]), b.x, sc, p.outBias, c),
+                   gridbias90::residual(bfhi(x1[nb]), b.y, sc, p.outBias, c + 1));
+      } else if constexpr (GO_E8) {
         n0 = packB(fmaf(accA[4 * nb], p.e8io, bflo(x0[nb])),     fmaf(accA[4 * nb + 1], p.e8io, bfhi(x0[nb])));
         n1 = packB(fmaf(accA[4 * nb + 2], p.e8io, bflo(x1[nb])), fmaf(accA[4 * nb + 3], p.e8io, bfhi(x1[nb])));
       } else if constexpr (HACC) {
@@ -960,6 +1039,32 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     if constexpr (!K136) {
       // Overlap full 4-head bias dot (128 fma.rn.f16x2 + 16 LDS.128) + shuffle + global scatter behind Q + K WGMMAs!
       // Reading af read-only while Q/K WGMMAs are in flight is legal in Hopper PTX and frees 8 regs across Q/K launch.
+      float bA[4], bB[4];
+      if constexpr (BIASED && !HACC && !GO_E8) {
+        // The newly admitted non-approx path must not inherit the old f16
+        // accumulation of the four pair-bias dot products.
+#pragma unroll
+        for (int h = 0; h < 4; ++h) { bA[h] = 0.f; bB[h] = 0.f; }
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const int c = 8 * nb + 2 * q;
+          const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&af[nb >> 1][(nb & 1) * 2]));
+          const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&af[nb >> 1][(nb & 1) * 2 + 1]));
+#pragma unroll
+          for (int h = 0; h < 4; ++h) {
+            const uint32_t w = SM ? reinterpret_cast<const uint32_t*>(sWb)[(c >> 1) * 4 + h]
+                                  : *reinterpret_cast<const uint32_t*>(sWb + h * 128 + c);
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w));
+            bA[h] = fmaf(a.x, f.x, fmaf(a.y, f.y, bA[h]));
+            bB[h] = fmaf(b.x, f.x, fmaf(b.y, f.y, bB[h]));
+          }
+        }
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+          bA[h] += __shfl_xor_sync(~0u, bA[h], 1); bA[h] += __shfl_xor_sync(~0u, bA[h], 2);
+          bB[h] += __shfl_xor_sync(~0u, bB[h], 1); bB[h] += __shfl_xor_sync(~0u, bB[h], 2);
+        }
+      } else {
       uint32_t bA2[4] = {}, bB2[4] = {};
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
@@ -985,7 +1090,6 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
         }
       }
-      float bA[4], bB[4];
 #pragma unroll
       for (int h = 0; h < 4; ++h) {
         const float2 fa2 = __half22float2(*reinterpret_cast<const __half2*>(&bA2[h]));
@@ -994,6 +1098,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         sA += __shfl_xor_sync(0xffffffffu, sA, 1); sA += __shfl_xor_sync(0xffffffffu, sA, 2);
         sB += __shfl_xor_sync(0xffffffffu, sB, 1); sB += __shfl_xor_sync(0xffffffffu, sB, 2);
         bA[h] = sA; bB[h] = sB;
+      }
       }
       const float myA = (q == 0) ? bA[0] : (q == 1) ? bA[1] : (q == 2) ? bA[2] : bA[3];
       const float myB = (q == 0) ? bB[0] : (q == 1) ? bB[1] : (q == 2) ? bB[2] : bB[3];
@@ -1519,6 +1624,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 #else
 void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
                       bool goE8, bool gg3wg, bool qkvE8, const ParamsGG* pg, const ParamsGGE* pge, unsigned grid, cudaStream_t stream, bool usePdl, bool gatherE8 = false);
+#if LF_RF3_FUSE
+void tu_launchGoutGinBias(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
+                          bool goE8, bool gg3wg, bool qkvE8, const ParamsGG* pg, const ParamsGGE* pge, unsigned grid,
+                          cudaStream_t stream, bool usePdl, bool gatherE8, const float* gateBias, const float* outBias);
+#endif
 #endif
 
 #if !defined(LF_GOUT90_TU)
@@ -1526,7 +1636,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   static const bool on = true;
   const fl90::GateOut& go = fl90::GATE_OUT;
   fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false;
-  if (!on || tr || ob || go.qb || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
+  if (!on || tr || ((ob || go.qb) && !gridbias90::enabled()) || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
   static const bool k8on = fp8TriHopper();
   static const bool q8on = true;
   const bool k8 = k8on;
@@ -1537,10 +1647,13 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #else
   constexpr bool ggFoldEnv = false;
 #endif
+  const bool biased = gridbias90::enabled() && (go.qb || ob || FUSE_GIN.biasChain);
+  // LN folding is algebraic, as on the unbiased path. HACC/GO_E8 stay opt-in;
+  // the biased specialization keeps gate, output and pair-bias sums in FP32.
   const bool ggFold = ggFoldEnv && ggSm && (!k8 || q8);
   static const int ggHaccEnv = haccAllowed() ? 1 : 0;
   const bool ggHacc = (ggHaccEnv >= 2) || (ggHaccEnv == 1 && n >= 256);
-  const bool canPackCol = ggFold && ggHacc;
+  const bool canPackCol = (ggFold && ggHacc) || biased;
   const int pv8 = fl90::pv8Level();
   const bool wantColV8t = canPackCol && (pv8 >= 4) && k8 && q8 && fl90::pv8tWillConsume(n, 4, 32);
   const bool wantColKv816Pack = canPackCol && !wantColV8t && k8 && q8 && fl90::kv816PackWillConsume(n, 4, 32);
@@ -1685,6 +1798,10 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #if defined(LF_AF3_MAIN_TU)
     static const int ggK136Env = -1;
     const bool ggK136 = lfmath::allowApprox() && ggFold && (ggK136Env >= 0 ? (ggK136Env != 0) : true);
+#if LF_RF3_FUSE
+    if (biased) tu_launchGoutGinBias(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, false, false, nullptr, &p, grid, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse(), false, go.qb ? go.qb + 384 : nullptr, ob);
+    else
+#endif
     tu_launchGoutGin(true, k8, q8, ggSm, ggFold, useDyn, ggHacc, ggK136, goE8, false, false, nullptr, &p, grid, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse());
 #else
     if (k8 && q8) {
@@ -1857,6 +1974,10 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
             (int)k8, (int)q8, (int)goE8, (int)ggFold, (int)ggHacc, (int)qkvE8, (int)(p.kvPack != nullptr));
     lfExit(1);
   }
+#if LF_RF3_FUSE
+  if (biased) tu_launchGoutGinBias(false, k8, q8, ggSm, ggFold, false, ggHacc, ggK136_2, goE8, gg3wg, qkvE8, &p, nullptr, grid, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse(), go.gatherE8, go.qb ? go.qb + 384 : nullptr, ob);
+  else
+#endif
   tu_launchGoutGin(false, k8, q8, ggSm, ggFold, false, ggHacc, ggK136_2, goE8, gg3wg, qkvE8, &p, nullptr, grid, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse(), go.gatherE8);
 #else
   const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
