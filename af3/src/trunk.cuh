@@ -4595,6 +4595,12 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   int mixer = 0; while (M.has("trunk.pairMixerBlocks." + std::to_string(mixer) + ".singleChannels")) ++mixer;
   if (!mixer) onSeam("trunk_in_single", t.single, (size_t)t.n * t.Cs);    // (Mol-1's is after its PairMixer, as the reference taps it)
   PAIR16 = t.p16;                // (the pair's storage is bf16 for the whole fold: t.p16)
+  // (...and a Hopper card, measured on a GH200 - AF3_ST_FORK=0/1 on any card)
+  static const int stForkEnv = -1;
+  // (on Hopper it forks only inside a captured pass - singleTrack's caller: an eager launch on the second stream cost the
+  // diffusion 17 ms a fold there. Whole folds on a GH200, off / on: AlphaFold 3 337.6 / 335.7 ms at 261 tokens, 640.7 / 639.4 at
+  // 512; Boltz-2 401.7 / 398.0 and 783.8 / 782.2; nothing below 200 tokens, where the pass is not captured)
+  ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
   if (mixer) {
     // Mol-1: eight PairMixer blocks at the pair's width, then the pairformer at its own narrower one between two
     // bias-free adapters - the narrow pair a buffer of its own, the full pair rewritten from it after
@@ -4614,6 +4620,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     onSeam("trunk_out_pair", narrow, pairs * Cn);
     pairWidthLinear<T>(narrow, t.pair, t.p16, pairs, Cn, t.C, "trunk.trunkPairOut");
     PAIR16 = false;
+    ST_FORK = false;
     memReport("  trunk: pairformer");
     // (given back only where a pass gives its stages' scratch back: a recycle pass may be a captured graph)
     if (tight) releaseScratch({ "trunk.narrowPair", "pw.", "tri.", "trib.", "grid.", "tr.", "st." });
@@ -4621,12 +4628,6 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     onSeam("single", t.single, (size_t)t.n * t.Cs);
     return;
   }
-  // (...and a Hopper card, measured on a GH200 - AF3_ST_FORK=0/1 on any card)
-  static const int stForkEnv = -1;
-  // (on Hopper it forks only inside a captured pass - singleTrack's caller: an eager launch on the second stream cost the
-  // diffusion 17 ms a fold there. Whole folds on a GH200, off / on: AlphaFold 3 337.6 / 335.7 ms at 261 tokens, 640.7 / 639.4 at
-  // 512; Boltz-2 401.7 / 398.0 and 783.8 / 782.2; nothing below 200 tokens, where the pass is not captured)
-  ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
   int k = 0;
   if constexpr (std::is_same_v<T, half>) {
     // Chai-1 reads the block input five times. Preserve it until singleTrack

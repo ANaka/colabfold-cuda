@@ -1389,14 +1389,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // e4m3 planes, the bf16 product and the f16 gate, 6 bytes a padded pair and channel, or 8 with the planes in bf16; else 10, two
     // f16 planes, an f32 product and the gate. 10 for all of them sent a 24 GB card to the blocks where the whole form fitted:
     // KITE's count, QWEN3's measurement)
-    const bool planes128 = std::is_same_v<T, half> && C == 128 && n >= FUSED_WIDE_MIN_TOKENS && bf16Tensor() && !hopperKernels() &&
-                           maxSharedPerSm() >= 96 * 1024 && fitsSmem(wideTriFitsSmem(C));
-    const size_t npWhole = planes128 && fp8Tensor() ? (size_t)trianglePlaneSize(n) : (size_t)np;
-    const size_t planeBytes = !planes128 ? 10 : fp8Tensor() ? 6 : 8;
+    const bool planesFused = std::is_same_v<T, half> && wideTriWidth(C) && n >= FUSED_WIDE_MIN_TOKENS && bf16Tensor() && !hopperKernels() &&
+                             maxSharedPerSm() >= 96 * 1024 && fitsSmem(wideTriFitsSmem(C));
+    const bool fp8Whole = planesFused && C == 128 && fp8Tensor();
+    const size_t npWhole = fp8Whole ? (size_t)trianglePlaneSize(n) : (size_t)np;
+    const size_t planeBytes = !planesFused ? 10 : fp8Whole ? 6 : 8;
     const size_t askWhole = planeBytes * npWhole * npWhole * C;
     const bool whole = !TIGHT_STACK && !mg::splitting(pair) &&
-        (planes128 && fp8Tensor() ? lever("tri.whole", askWhole, { "tri.a8", "tri.b8", "tri.pbf", "tri.t2whole" })
-                                  : lever("tri.whole", askWhole, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole" }));
+        (fp8Whole ? lever("tri.whole", askWhole, { "tri.a8", "tri.b8", "tri.pbf", "tri.t2whole" })
+                  : lever("tri.whole", askWhole, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole" }));
     if (!whole) {
       releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole", "tri.a8", "tri.b8", "tri.lnplane" });
       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
@@ -2144,7 +2145,8 @@ template <int C, int WARPS, class PT = float,
           int MINB = C <= 64 ? 6 : C == 128 ? 5 : C == 256 ? 4 : C == 384 ? 3 : 2>
 __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __restrict__ x, const float* __restrict__ scale,
     const float* __restrict__ offset, const half* __restrict__ Wp, half* __restrict__ norm, float* __restrict__ out,
-    size_t rows, int heads, int ntr) {
+    size_t rows, int heads, int ntr, half* __restrict__ biasOut = nullptr, int biasN = 0, int biasStride = 0,
+    bool biasSwap = false, float biasScale = 1.f) {
   constexpr int N = 16, R = 16 * WARPS, KS = C / 16, K = C / 32;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem; half* Ws = Xs + R * C;
@@ -2341,17 +2343,37 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
     Os[(h + 1) * LDO + r0] = acc[nt][1]; Os[(h + 1) * LDO + r1] = acc[nt][3];
   }
   __syncthreads();
-  for (int h = warp; h < heads; h += WARPS) {
+  if (biasOut) {
+    const unsigned nu = (unsigned)biasN;
+    for (int h = warp; h < heads; h += WARPS) {
 #pragma unroll
-    for (int r = lane; r < R; r += 32)
-      if (row0 + r < rows) out[(size_t)h * rows + row0 + r] = Os[h * LDO + r];
+      for (int r = lane; r < R; r += 32) {
+        const size_t row = row0 + r;
+        if (row < rows) {
+          const unsigned ru = (unsigned)row, i = ru / nu, j = ru - i * nu;
+          const unsigned bi = biasSwap ? j : i, bj = biasSwap ? i : j;
+          half* dstRow = biasOut + ((size_t)h * nu + bi) * biasStride;
+          dstRow[bj] = __float2half(biasScale * Os[h * LDO + r]);
+          if (biasStride > biasN && bj + 1 == nu) {
+            for (int pj = biasN; pj < biasStride; ++pj) dstRow[pj] = __float2half(0.f);
+          }
+        }
+      }
+    }
+  } else {
+    for (int h = warp; h < heads; h += WARPS) {
+#pragma unroll
+      for (int r = lane; r < R; r += 32)
+        if (row0 + r < rows) out[(size_t)h * rows + row0 + r] = Os[h * LDO + r];
+    }
   }
 }
 template <int C> constexpr size_t lnNormHeadsSmem(int warps) { return (size_t)16 * warps * C * 2 + (size_t)C * 16 * 2; }
 // norm + head-major raw bias for C 64/256/384/512 (false: not this width, or the device's shared memory); ntr > 0: the
 // norm written transposed over an ntr x ntr grid (the column direction's rows, which a gather pass otherwise makes)
 inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, int C, int heads,
-                        const std::string& scaleName, const std::string& offsetName, const std::string& projName, int ntr = 0) {
+                        const std::string& scaleName, const std::string& offsetName, const std::string& projName, int ntr = 0,
+                        half* biasOut = nullptr, int biasN = 0, int biasStride = 0, bool biasSwap = false, float biasScale = 1.f) {
   if (heads > 16) return false;
   auto runW = [&](auto width, auto warpsTag) -> bool {
     constexpr int CC = decltype(width)::value, WARPS = decltype(warpsTag)::value, R = 16 * WARPS;   // (8 warps: no faster; 2 warps: 48 KB at C 512 on T4)
@@ -2363,7 +2385,7 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
       static LF_TLS bool attr = false;
       if (!attr) { smemAttr((lnNormHeadsK<CC, WARPS, PT>), (int)smem); attr = true; }
       lnNormHeadsK<CC, WARPS, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-        pair, W(scaleName), W(offsetName), Wh(wb), norm, raw, rows, heads, ntr));
+        pair, W(scaleName), W(offsetName), Wh(wb), norm, raw, rows, heads, ntr, biasOut, biasN, biasStride, biasSwap, biasScale));
     return true;
   };
   auto run = [&](auto width) -> bool {
@@ -2386,8 +2408,9 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
   }
 }
 inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, int C, int heads, const std::string& pre,
-                        int ntr = 0) {
-  return lnNormHeads(pair, norm, raw, rows, C, heads, pre + ".actNormScale", pre + ".actNormOffset", pre + ".pairBiasProjection", ntr);
+                        int ntr = 0, half* biasOut = nullptr, int biasN = 0, int biasStride = 0, bool biasSwap = false, float biasScale = 1.f) {
+  return lnNormHeads(pair, norm, raw, rows, C, heads, pre + ".actNormScale", pre + ".actNormOffset", pre + ".pairBiasProjection", ntr,
+                     biasOut, biasN, biasStride, biasSwap, biasScale);
 }
 // the pair's row `row` (of C channels) as a float* base in whichever storage PAIR16 says it has
 // Grid attention over the pair, rows (tr = false) or columns (tr = true), residual added.
@@ -2657,8 +2680,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
              return smHolds(gi8::minBlocks<CW>(), gi8::smem<CW>()) && gi8::fills<CW>(pairs); });
   const unsigned char* wq8 = nullptr;
   T* norm = streamNorm || gFused || i8In ? nullptr : scratch<T>("grid.norm", pairs * C);
-  float* raw = gFused ? nullptr : scratch<float>("grid.rawbias", pairs * heads);
-  bool headMajor = false, normTransposed = false;
+  int stride = gridBiasStride(n);
+  constexpr bool fast = std::is_same_v<T, half>;
+  T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
+  float* raw = i8In ? scratch<float>("grid.rawbias", pairs * heads) : nullptr;      // (the forms below that write no bias of their own ask for it)
+  bool headMajor = false, normTransposed = false, biasFused = false;
   if (gFused) {
   } else if (i8In) {
     const std::string qk = qkvgWeight(pre, C, Wd, true), wb = paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
@@ -2668,14 +2694,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   } else if (!streamNorm) {
     if constexpr (std::is_same_v<T, half>) {
       normTransposed = tr;
-      headMajor = lnNormHeads(pair, norm, raw, pairs, C, heads, pre, normTransposed ? n : 0);
+      biasFused = lnNormHeads(pair, norm, nullptr, pairs, C, heads, pre, normTransposed ? n : 0,
+                              bias, n, stride, tr && swapBias, LOG2E);
+      headMajor = biasFused;
       normTransposed = normTransposed && headMajor;
     }
     if (!headMajor) {
+      raw = scratch<float>("grid.rawbias", pairs * heads);
       lnPairRows<T>(pair, 0, norm, pairs, C, pre + ".actNormScale", pre + ".actNormOffset");
       linear<T, float>(norm, raw, pairs, C, heads, pre + ".pairBiasProjection");
     }
   } else {
+    raw = scratch<float>("grid.rawbias", pairs * heads);
     size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / C));
     T* lnc = scratch<T>("grid.normChunk", per * C);
     for (size_t r0 = 0; r0 < pairs; r0 += per) {
@@ -2685,9 +2715,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       linear<T, float>(lnc, raw + r0 * heads, r, C, heads, pre + ".pairBiasProjection");
     }
   }
-  int stride = gridBiasStride(n);
-  constexpr bool fast = std::is_same_v<T, half>;
-  T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
   auto layBias = [&] {
     if (headMajor)
       biasLayoutHeadMajorK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
@@ -2696,7 +2723,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       biasLayoutK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
         raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
   };
-  if (!gFused && !i8In) layBias();      // (the INT8 form's raw bias comes with its first chunk's launch)
+  if (!gFused && !i8In && !biasFused) layBias();      // (the INT8 form's raw bias comes with its first chunk's launch)
   std::string qkvg = qkvgWeight(pre, C, Wd, true);
   const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
   const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;

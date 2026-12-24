@@ -17,12 +17,13 @@
 #include "wide_tc5.cuh"
 
 namespace glu80 {
-constexpr int BM = 128, BN = 128, BK = 32, LDS = BK + 8, NTHR = 256, STAGES = 4;
+constexpr int BM = 128, BN = 128, BK = 32, LDS = BK, NTHR = 256, STAGES = 5;
 constexpr int STAGE_ELEMS = (BM + BN) * LDS;
-constexpr int SMEM = STAGES * STAGE_ELEMS * 2;          // the [rows][k] and [columns][k] tiles a stage, bf16: 80 KB
+constexpr int SMEM = STAGES * STAGE_ELEMS * 2;          // 5 stages x (BM + BN) x 32 bf16, XOR-swizzled: 80 KB (0 bank conflicts)
 
 #define G80_DEVI __device__ __forceinline__
 G80_DEVI uint32_t su32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+G80_DEVI int sw32(int row, int c8) { return row * LDS + (c8 ^ (((row >> 1) & 3) << 3)); }
 // 🔴 cp.async IS sm_80's: the helpers are guarded like flash.cuh's, or every build that includes this file for a T4
 // (sm_75 - the wheel, Colab's T4) dies in ptxas. glu80::use() never launches this kernel below cc 8, so the T4 branch
 // traps rather than emulating.
@@ -77,23 +78,33 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
                                                OT* __restrict__ out, long long rows, int C, int I) {
   extern __shared__ __align__(16) uint8_t smem[];
   __nv_bfloat16* sm = reinterpret_cast<__nv_bfloat16*>(smem);        // [STAGES][(BM + BN) rows][LDS]: the pair's rows, then W's
-  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, wm = warp % 4, wn = warp / 4;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp & 3, wn = warp >> 2;
   const long long m0 = (long long)blockIdx.y * BM;
   const int n0 = blockIdx.x * BN, kc = C / BK;
-  // a stage: (BM + BN) rows of BK channels in 16-byte pieces, four a row - a thread's pieces tid + NTHR p
+  // a stage: (BM + BN) rows of BK channels in 16-byte pieces, four a row - hoist thread-invariant addresses & swizzles
+  constexpr int NP = (BM + BN) * 4 / NTHR;
+  const int c8 = 8 * (tid & 3);
+  int dstOff[NP];
+  const __nv_bfloat16* gBase[NP];
+  bool valid[NP];
+#pragma unroll
+  for (int p = 0; p < NP; ++p) {
+    const int piece = tid + NTHR * p, row = piece >> 2;
+    dstOff[p] = sw32(row, c8);
+    if (row < BM) {
+      const long long r = m0 + row;
+      valid[p] = (r < rows);
+      gBase[p] = x + (valid[p] ? r : 0) * C + c8;
+    } else {
+      valid[p] = true;
+      gBase[p] = wt + (size_t)(n0 + row - BM) * C + c8;
+    }
+  }
   auto issue = [&](int k) {
     __nv_bfloat16* s = sm + (k % STAGES) * STAGE_ELEMS;
+    const size_t kOff = (size_t)k * BK;
 #pragma unroll
-    for (int p = 0; p < (BM + BN) * 4 / NTHR; ++p) {
-      const int piece = tid + NTHR * p, row = piece / 4, c8 = 8 * (piece % 4);
-      const uint32_t dst = su32(s + row * LDS + c8);
-      if (row < BM) {
-        const long long r = m0 + row;
-        cp16(dst, x + (r < rows ? r : 0) * C + k * BK + c8, r < rows);
-      } else {
-        cp16(dst, wt + (size_t)(n0 + row - BM) * C + k * BK + c8, true);
-      }
-    }
+    for (int p = 0; p < NP; ++p) cp16(su32(s + dstOff[p]), gBase[p] + kOff, valid[p]);
   };
   float acc[2][8][4];
 #pragma unroll
@@ -102,6 +113,8 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
     for (int j = 0; j < 8; ++j)
 #pragma unroll
       for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.f;
+  const int aRow0 = wm * 32 + (lane & 15), aColBase = (lane >> 4) * 8;
+  const int bRowBase = wn * 64 + (lane & 7) + 8 * (lane >> 4), bColBase = ((lane >> 3) & 1) * 8;
 #pragma unroll
   for (int s = 0; s < STAGES - 1; ++s) { if (s < kc) issue(s); cp_commit(); }
   for (int k = 0; k < kc; ++k) {
@@ -115,28 +128,43 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
     for (int kk = 0; kk < BK; kk += 16) {
       uint32_t a[2][4];
 #pragma unroll
-      for (int i = 0; i < 2; ++i) ldsm4(a[i], su32(sA + (wm * 32 + i * 16 + (lane % 16)) * LDS + kk + (lane / 16) * 8));
+      for (int i = 0; i < 2; ++i) ldsm4(a[i], su32(sA + sw32(aRow0 + i * 16, kk + aColBase)));
+      uint32_t b[2][4];
+      ldsm4(b[0], su32(sB + sw32(bRowBase, kk + bColBase)));
 #pragma unroll
-      for (int jj = 0; jj < 4; ++jj) {                // two n8 tiles a ldmatrix: rows (lane % 8) + 8 (lane / 16), k half (lane / 8) % 2
-        uint32_t b[4];
-        ldsm4(b, su32(sB + (wn * 64 + jj * 16 + (lane % 8) + 8 * (lane / 16)) * LDS + kk + ((lane / 8) % 2) * 8));
+      for (int jj = 0; jj < 4; ++jj) {                // two n8 tiles a ldmatrix, double-buffered across mma
+        if (jj + 1 < 4) ldsm4(b[(jj + 1) & 1], su32(sB + sw32(bRowBase + (jj + 1) * 16, kk + bColBase)));
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-          if constexpr (PLAIN || HX) { mmaH(acc[i][2 * jj], a[i], b[0], b[1]); mmaH(acc[i][2 * jj + 1], a[i], b[2], b[3]); }
-          else { mma(acc[i][2 * jj], a[i], b[0], b[1]); mma(acc[i][2 * jj + 1], a[i], b[2], b[3]); }
+          if constexpr (PLAIN || HX) {
+            mmaH(acc[i][2 * jj], a[i], b[jj & 1][0], b[jj & 1][1]);
+            mmaH(acc[i][2 * jj + 1], a[i], b[jj & 1][2], b[jj & 1][3]);
+          } else {
+            mma(acc[i][2 * jj], a[i], b[jj & 1][0], b[jj & 1][1]);
+            mma(acc[i][2 * jj + 1], a[i], b[jj & 1][2], b[jj & 1][3]);
+          }
         }
       }
     }
   }
   cp_wait<0>();
   // the epilogue: n8 tiles 0-3 the a columns, 4-7 their b; rows g and g + 8 of each m16, columns 2 (lane % 4) and + 1
-  const int g = lane / 4, q = 2 * (lane % 4);
+  const int g = lane >> 2, q = 2 * (lane & 3);
   // (the gated rows through a warp's 16 x 32 tile in the finished stages' memory and 16-byte stores - ti8w's form, the RTX
   // PRO 6000 agent's 3cd92b7 - where a thread stored each pair with a four-byte store)
   __syncthreads();
   constexpr int LDO = 80;
   static_assert((NTHR / 32) * 16 * LDO <= SMEM, "the output tiles fit in the stages");
-  uint8_t* Os = smem + (size_t)(threadIdx.x >> 5) * 16 * LDO;
+  uint8_t* Os = smem + (size_t)warp * 16 * LDO;
+  float2 ca[4], cb[4], ba[4], bb[4];
+  if constexpr (!PLAIN) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int na = n0 + wn * 64 + j * 8 + q, nb = na + 32;
+      ca[j] = *reinterpret_cast<const float2*>(cs + na); cb[j] = *reinterpret_cast<const float2*>(cs + nb);
+      ba[j] = *reinterpret_cast<const float2*>(bs + na); bb[j] = *reinterpret_cast<const float2*>(bs + nb);
+    }
+  }
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
     const long long r0 = m0 + wm * 32 + i * 16 + g;
@@ -144,7 +172,6 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
     if constexpr (!PLAIN) { s0 = r0 < rows ? st[r0] : make_float2(0.f, 0.f); s1 = r0 + 8 < rows ? st[r0 + 8] : make_float2(0.f, 0.f); }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const int na = n0 + wn * 64 + j * 8 + q, nb = na + 32;
       float h[4];
       if constexpr (PLAIN) {
 #pragma unroll
@@ -153,13 +180,11 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
           h[e] = ya * sigm(ya) * (BS64 ? acc[i][j + 4][e] * (1.f / 64.f) : acc[i][j + 4][e]);
         }
       } else {
-        const float2 ca = *reinterpret_cast<const float2*>(cs + na), cb = *reinterpret_cast<const float2*>(cs + nb);
-        const float2 ba = *reinterpret_cast<const float2*>(bs + na), bb = *reinterpret_cast<const float2*>(bs + nb);
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
           const float2 s = e < 2 ? s0 : s1;
-          const float ya = fmaf(s.y, acc[i][j][e] - s.x * ((e & 1) ? ca.y : ca.x), (e & 1) ? ba.y : ba.x);
-          const float yb = fmaf(s.y, acc[i][j + 4][e] - s.x * ((e & 1) ? cb.y : cb.x), (e & 1) ? bb.y : bb.x);
+          const float ya = fmaf(s.y, acc[i][j][e] - s.x * ((e & 1) ? ca[j].y : ca[j].x), (e & 1) ? ba[j].y : ba[j].x);
+          const float yb = fmaf(s.y, acc[i][j + 4][e] - s.x * ((e & 1) ? cb[j].y : cb[j].x), (e & 1) ? bb[j].y : bb[j].x);
           h[e] = ya * sigm(ya) * yb;
         }
       }
@@ -171,7 +196,7 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
     const int hc0 = blockIdx.x * (BN / 2) + wn * 32;
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
-      const int p = lane + k * 32, orow = p / 4, oc = (p % 4) * 16;
+      const int p = lane + k * 32, orow = p >> 2, oc = (p & 3) * 16;
       if (rb + orow < rows)
         *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(out) + ((size_t)(rb + orow) * I + hc0) * 2 + oc) = *reinterpret_cast<const uint4*>(Os + orow * LDO + oc);
     }
@@ -179,10 +204,10 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
   }
 }
 
-// the rows' LayerNorm statistics, (mean, rstd): a warp a row, 8 channels a load, any C a multiple of 8 (the second pass from L1)
+// the rows' LayerNorm statistics, (mean, rstd): a warp a row, 8 channels a load, any C a multiple of 8 (cached in regs for C <= 512)
 __global__ void rowStatsK(const P16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps) {
   const long long row = (long long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-  const int l = threadIdx.x % 32;
+  const int l = threadIdx.x & 31;
   if (row >= rows) return;
   const uint4* xr = reinterpret_cast<const uint4*>(x + row * C);
   auto sum8 = [](uint4 u, float m, bool sq) {
@@ -196,12 +221,28 @@ __global__ void rowStatsK(const P16* __restrict__ x, float2* __restrict__ st, lo
     }
     return s;
   };
+  const int n8 = C >> 3;
+  if (n8 <= 64) {
+    const uint4 v0 = (l < n8) ? xr[l] : make_uint4(0, 0, 0, 0);
+    const uint4 v1 = (l + 32 < n8) ? xr[l + 32] : make_uint4(0, 0, 0, 0);
+    float s = 0.f;
+    if (l < n8) s += sum8(v0, 0.f, false);
+    if (l + 32 < n8) s += sum8(v1, 0.f, false);
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    const float mean = s / C;
+    float q = 0.f;
+    if (l < n8) q += sum8(v0, mean, true);
+    if (l + 32 < n8) q += sum8(v1, mean, true);
+    for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    if (l == 0) st[row] = make_float2(mean, rsqrtf(q / C + eps));
+    return;
+  }
   float s = 0.f;
-  for (int c = l; c < C / 8; c += 32) s += sum8(xr[c], 0.f, false);
+  for (int c = l; c < n8; c += 32) s += sum8(xr[c], 0.f, false);
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
   const float mean = s / C;
   float q = 0.f;
-  for (int c = l; c < C / 8; c += 32) q += sum8(xr[c], mean, true);
+  for (int c = l; c < n8; c += 32) q += sum8(xr[c], mean, true);
   for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
   if (l == 0) st[row] = make_float2(mean, rsqrtf(q / C + eps));
 }
