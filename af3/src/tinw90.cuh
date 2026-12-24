@@ -466,7 +466,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
   }
   __syncthreads();
   if (group == 0) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (tid == 0) {
       for (int i = 0; i < count * SLOTS_PER_IT; ++i) {
         const int s = i & 1;
@@ -494,7 +494,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
   const int wg = group - 1, wt = tid & 127, warp = wt >> 5, lane = wt & 31;
   auto lnToSmem = [&](int row0, int s0, int s1) {
     if constexpr (FUSE_LN) {
@@ -810,7 +810,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
     asm volatile("barrier.cluster.arrive.release.aligned;\n barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
   }
   if (group == 0) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (tid == 0) {
       if constexpr (ORD) { barArrive(order + 0); }
       for (int i = 0; i < count * SLOTS_PER_IT; ++i) {
@@ -844,7 +844,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
   const int wg = group - 1, wt = tid & 127, warp = wt >> 5, lane = wt & 31;
   auto lnToSmem = [&](int row0, int s0, int s1) {
     auto bflo = [](uint32_t u) { return __uint_as_float((u & 0xffffu) << 16); };
@@ -1642,7 +1642,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ 
   }
   __syncthreads();
   if (group == 0) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (tid == 0) {
       int wIdx = 0;
       for (int it = 0; it < count; ++it) {
@@ -1663,7 +1663,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ 
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
   const int wg = group - 1, wt = tid & 127, warp = wt >> 5, lane = wt & 31, g = lane >> 2;
   const uint32_t sA_u = su(sA0 + wg * L::A_WG);
   const uint32_t sW_u = su(sW);
@@ -1818,7 +1818,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
   }
   __syncthreads();
   if (group == 0) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (tid == 0) {
       barArrive(order + 0);
       int wIdx = 0;
@@ -1846,7 +1846,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
   const int wg = group - 1, wt = tid & 127, warp = wt >> 5, lane = wt & 31, g = lane >> 2;
   const uint32_t sA_u = su(sA0 + wg * L::A_WG);
   const uint32_t sW_u = su(sW);

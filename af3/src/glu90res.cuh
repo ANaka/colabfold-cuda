@@ -71,8 +71,8 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
-  if (wg == 0) asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
-  else         asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  if (wg == 0) asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+  else         asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
   const int own = p.q * p.groups, id = blockIdx.x;
   // this block's segments: (group, first row tile, stride, count); one, or the leftover blocks' stretch of every group's tail
   const int tail = p.tiles_m - p.R1;

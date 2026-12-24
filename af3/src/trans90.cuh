@@ -84,7 +84,7 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
   }
   __syncthreads();
   if (wg == 0) {                      // ---- the weights: W1a_j, W1b_j, W2_j for every slice of every tile
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
     if (tid == 0) {
       constexpr int PER = (W8 || RELU) ? 2 : 3;
       const uint32_t total = (uint32_t)nIter * NHC * PER;
@@ -108,7 +108,7 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
   const int cw = wg - 1, wiw = (tid >> 5) & 3, g = lane >> 2, q = lane & 3;
   const uint32_t sXu = su(sX), sWu = su(sW);
   const uint64_t dxa = desc(sXu + (uint32_t)(cw * 8192));
