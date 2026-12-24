@@ -142,6 +142,9 @@ inline int lt8Tile(int m, int n, int k, int lda, bool e8) {
 // to 544 tokens that plan alone wants one, while the eager product there is tc8's own kernel: every --fp8 --approx fold of a
 // 128-channel model on Hopper stopped. So triContractTN asks for it too, before its kernels
 constexpr size_t FP8LT_WS = 1 << 20;
+// The eager hold is a preference. If no plan fits, the fallback can use the full limit.
+constexpr size_t TRI_FP8_WS_LIMIT = 32u << 20;
+static_assert(FP8LT_WS <= TRI_FP8_WS_LIMIT);
 inline void fp8LtHold() { (void)scratch<unsigned char>("tri.fp8ws", FP8LT_WS); }
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f,
@@ -190,7 +193,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     pl.ld = fp8Out ? layout(ct, m, n, ldc, sC) : pl.lc;
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
-    size_t wsLim = 32 << 20;     // (the offers ask for a few bytes; ws below is a scratch buffer)
+    size_t wsLim = TRI_FP8_WS_LIMIT;     // (the offers ask for a few bytes; ws below is a scratch buffer)
     CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
     cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got);
     CB(cublasLtMatmulPreferenceDestroy(pref));

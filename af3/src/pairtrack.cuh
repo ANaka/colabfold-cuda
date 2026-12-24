@@ -1347,6 +1347,34 @@ inline bool triangle256Dual(float* pair, const float* mask, int n, int np8,
   tri90::triOutDual(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".");
   return false;
 }
+// Called both before arming the Hopper fusion and by triangle itself. Both
+// directions use the same planes even when the input kernel runs separately.
+template <class T>
+inline bool triangleWhole(float* pair, int n, int C, int np) {
+  if (TIGHT_STACK || mg::splitting(pair)) return false;
+  const bool wide = std::is_same_v<T, half> && wideTriWidth(C) && n >= FUSED_WIDE_MIN_TOKENS && bf16Tensor() &&
+                    maxSharedPerSm() >= 96 * 1024 && fitsSmem(wideTriFitsSmem(C));
+  const bool hopper = wide && hopperKernels();
+  if (hopper && C == 128 && PAIR16 && into(pair) == pair && n >= h90TriMin() && !SCRATCH_NS) {
+    const size_t ld = trianglePlaneSize(n, C), plane = ld * ld * C;
+    // tin90::run/run16 require a multiple of 16. Both return through runGated
+    // before allocating t2whole. Budget the cuBLASLt fallback workspace too.
+    if (ld % 16 == 0 && fp8TriHopper())
+      return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
+                                            {"tri.fp8ws", TRI_FP8_WS_LIMIT} });
+    if (ld % 16 == 0 && !fp8Tensor())
+      return leverForScratch("tri.whole", { {"tri.abf16", 2 * plane}, {"tri.bbf16", 2 * plane}, {"tri.pbf", 2 * plane} });
+  }
+  // Preserve the off-Hopper estimate including the f16 gate (KITE, QWEN3).
+  // Count the smaller FP8 planes only at C=128.
+  const bool planesFused = wide && !hopper;
+  if (planesFused && C == 128 && fp8Tensor()) {
+    const size_t ld = trianglePlaneSize(n, C);
+    return lever("tri.whole", 6 * ld * ld * C, { "tri.a8", "tri.b8", "tri.pbf", "tri.t2whole" });
+  }
+  return lever("tri.whole", (planesFused ? 8 : 10) * (size_t)np * np * C,
+               { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole" });
+}
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {
@@ -1388,20 +1416,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // (TIGHT_STACK: a narrower stack - the template's 64 channels - on a trunk short of room, where its own pair is
     // under the threshold but the card is not: its whole form, 1.5 GB at 1530 tokens, was what ran out)
     // (multi-GPU: the blocked form, whose blocks the ranks share)
-    // (what is asked for is what the form that runs holds. At 128 channels off Hopper, on a card with bf16 tensor instructions: two
-    // e4m3 planes, the bf16 product and the f16 gate, 6 bytes a padded pair and channel, or 8 with the planes in bf16; else 10, two
-    // f16 planes, an f32 product and the gate. 10 for all of them sent a 24 GB card to the blocks where the whole form fitted:
-    // KITE's count, QWEN3's measurement)
-    const bool planesFused = std::is_same_v<T, half> && wideTriWidth(C) && n >= FUSED_WIDE_MIN_TOKENS && bf16Tensor() && !hopperKernels() &&
-                             maxSharedPerSm() >= 96 * 1024 && fitsSmem(wideTriFitsSmem(C));
-    const bool fp8Whole = planesFused && C == 128 && fp8Tensor();
-    const size_t npWhole = fp8Whole ? (size_t)trianglePlaneSize(n, C) : (size_t)np;
-    const size_t planeBytes = !planesFused ? 10 : fp8Whole ? 6 : 8;
-    const size_t askWhole = planeBytes * npWhole * npWhole * C;
-    const bool whole = !TIGHT_STACK && !mg::splitting(pair) &&
-        (fp8Whole ? lever("tri.whole", askWhole, { "tri.a8", "tri.b8", "tri.pbf", "tri.t2whole" })
-                  : lever("tri.whole", askWhole, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole" }));
-    if (!whole) {
+    if (!triangleWhole<T>(pair, n, C, np)) {
       releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole", "tri.a8", "tri.b8", "tri.lnplane" });
       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
       return;
@@ -3101,10 +3116,11 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     const size_t pairs = (size_t)n * n;
     const int np8Tri = trianglePlaneSize(n, C);
     auto triWholeOk = [&]() {
-      return !shortPair(pairs, C) ||
-          (!TIGHT_STACK && !mg::splitting(pair) &&
-           lever("tri.whole", 5 * (size_t)np8Tri * np8Tri * C * 2,
-                 { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole" }));
+      if (!shortPair(pairs, C)) return true;
+      // triangle checks HW == C before asking. Do the same before fusion.
+      return lenW(pre + ".triangleMultiplicationOutgoing.projection") == (size_t)2 * C * C &&
+             lenW(pre + ".triangleMultiplicationIncoming.projection") == (size_t)2 * C * C &&
+             triangleWhole<T>(pair, n, C, np8Tri);
     };
     if (toutTin16On && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
         !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
