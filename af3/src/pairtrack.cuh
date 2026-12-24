@@ -1957,9 +1957,13 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
           CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
           return (size_t)perSm < 2 * (transitionUpSmem<256, 8, 32, 1>() + 1024);
         }();
-        if (oneBlock && CC == 256 && fitsSmem(transitionUpSmem<CC, 8, 16, 4>()))
-          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
-        else if (fitsSmem(transitionUpSmem<CC, 8, 32, 1>()))
+        if constexpr (CC == 256) {
+          if (oneBlock && fitsSmem(transitionUpSmem<CC, 8, 16, 4>())) {
+            runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+            return;
+          }
+        }
+        if (fitsSmem(transitionUpSmem<CC, 8, 32, 1>()))
           runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 32>{}, std::integral_constant<int, 1>{}, I0{});
         else if (fitsSmem(transitionUpSmem<CC, 8, 16, 4>()))
           runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, I0{});
