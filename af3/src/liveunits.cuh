@@ -220,7 +220,8 @@ __global__ void updateSizeK(const float* __restrict__ Wo, const double* __restri
 }
 // SPENT TRIANGLES: weight decay has taken whole updates too. Of 104 triangle multiplications a pass of Mol-1 ten write no channel an
 // update over 1e-3, and of Protenix-2's 96 eight, one of OpenDDE's (the others' largest channel 0.1 to 16) - under what a 16-bit
-// pair holds of a value of one. Their output projection is zeroed, which makes them dead modules (common.cuh). Not in the --f32 arm.
+// pair holds of a value of one. Their output projection is zeroed, which makes them dead modules (common.cuh). Small, not
+// zero: it moves the last bits of a fold, so under --approx alone.
 #ifndef LF_SPENT_RMS
 #define LF_SPENT_RMS 1e-3
 #endif
@@ -272,7 +273,7 @@ inline void orderPlanes(int seg, bool f32) {
 #ifdef LF_LIVE_UNITS_LOG
     fprintf(stderr, "update size: %s %.3g\n", l.pre.c_str(), top);
 #endif
-    if (top < LF_SPENT_RMS) {
+    if (lfmath::allowApprox() && top < LF_SPENT_RMS) {
       CK(cudaMemsetAsync(const_cast<float*>(M.dev(l.pre + ".outputProjection")), 0, (size_t)C * C * 4, STREAM));
       continue;
     }
