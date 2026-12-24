@@ -16,6 +16,15 @@ This checks the launchers against the current source with Python 3.10+ and the i
 in `warp-quick.py` in the same patch. Use `--dispatcher tt16` to check just one route.
 A successful parse alone cannot establish that the generated CUDA compiles.
 
+Run `python3 -B "$tools/check-launchers.py" --compile` to catch missing declarations
+in the generated host code. This needs `nvcc`, `g++`, `nm` and `cuobjdump` on PATH.
+It uses the quick builder's compiler flags and discards each object after compilation.
+No GPU or prebuilt split is needed. Repeat `--dispatcher` to select several routes.
+
+Object compilation alone cannot check split compatibility or resolve external symbols.
+Use `--relink /path/to/split` for the full launcher listing checks against a matching
+split. A final link is still needed to verify symbol resolution.
+
 To test launch geometry in the six flash dispatchers, run `python3 -B dev/opus/build/check-flash-bounds.py`.
 This needs a C++17 compiler but no GPU or CUDA toolkit. It uses CPU stand-ins to check that only
 the selected kernel is checked before setting its attribute, including on a warm call. The 4x2

@@ -1915,7 +1915,7 @@ def zy16_expand(files, wide=False):
 
     i = s.index("inline void makeMap2D(")
     src += s[i : s.index("{", i)].removeprefix("inline ").rstrip() + ";\n"
-    src += "int smCount();\nbool use522Ct(int);\nbool useZy192(int);\n"
+    src += "int smCount();\nbool use522Ct(int);\nbool use522Ct16(int);\nbool useZy192(int);\n"
     src += block(s, "template <typename K, typename... A>\ninline void pdlLaunchCl2D", "\n}")
     src += shared_zy_floor(s)
     if wide:
@@ -2332,7 +2332,7 @@ def flash_expand(files, route):
         )
     if route in ("flash16", "flash16x2", "flash16x3"):
         src += flash_body_switches(s, STAGE_ROUTES[route][3][0])
-    if route == "flash16" and "++BIAST16_LAUNCHES" in s:
+    if route in ("flash16", "flash16x3") and "++BIAST16_LAUNCHES" in fun_chk:
         require("inline LF_TLS unsigned BIAST16_LAUNCHES = 0;" in c, "Unexpected transposed-bias launch counter")
         src += "extern LF_TLS unsigned BIAST16_LAUNCHES;\n"
     if route == "flashd16":
@@ -2632,6 +2632,8 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         # Keep the 80-CTA fallback and its layout bound to the original split.
         # Allow the launcher body and the existing ten R4_128 bodies. Keep their signatures.
         src += "extern bool TOK90_BIASPRE;\nbool useTokShortApprox();\nbool tokS192ShortOn();\n"
+        if "inline bool tokR4LongTail(" in s:
+            src += block(s, "inline bool tokR4LongTail(", "}").replace("inline bool tokR4LongTail(", "static inline bool tokR4LongTail(", 1)
         src += block(s, "struct LayR4W {")
         a, b, _ = span(s, "tok90R4OneWaveK")
         src += s[a:b].rstrip() + ";\n"
@@ -2667,6 +2669,9 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
             require(s.count("\n" + signature + " {") == 1 and "tok90R400_128ctaK<" not in fun,
                     "Expected the C209 single-instance 400-token kernel")
             src += block(s, "struct LayR400_128 {") + signature + ";\n"
+        if "tok90R400_128E8K" in fun:
+            ea, eb, _ = span(s, "tok90R400_128E8K")
+            src += block(s, "template <bool B8>\nstruct LayR400_128E8 {") + s[ea:eb].rstrip() + ";\n"
         i, j, z = span(s, "tok90R3OneWaveK")
         src += s[i:j].rstrip() + ";\n"
         src += (
@@ -2706,6 +2711,8 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         src += s[i:j].rstrip() + ";\n"
     s, declared, _, _ = variant_block(s, "tok90")
     src += tok_host_declarations(declared)
+    if "inline int tok5s3qGenEnv(" in s:
+        src += block(s, "inline int tok5s3qGenEnv(", "}").replace("inline int tok5s3qGenEnv(", "static inline int tok5s3qGenEnv(", 1)
     fun = block(s, "inline void run2x2(", "\n}")
     src += tok_epi_decl(s, fun)
     decl = fun.split("{", 1)[0].removeprefix("inline ")
@@ -3907,7 +3914,7 @@ using half = __half;
         definition = block(s, "struct ZeroYP {")
         # Kernel declarations need a known parameter type.
         src = src.replace("namespace " + ns + " {\n", "namespace " + ns + " {\n" + definition)
-        src += decl("makeMap2D") + "int smCount();\nbool use522Ct(int);\n"
+        src += decl("makeMap2D") + "int smCount();\nbool use522Ct(int);\nbool use522Ct8(int);\n"
         src += block(s, "template <typename K, typename... A>\ninline void pdlLaunchCl2D", "\n}")
         src += shared_zy_floor(s) + shared_zy_config(s)
         for suffix in ["2Wg", "1Wg", "2WgN64", "Tile"]:
