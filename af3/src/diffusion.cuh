@@ -783,6 +783,29 @@ inline void dtCondOffZero() {
   static const unsigned long long z[2] = {0, 0};
   CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, z, sizeof z, 0, cudaMemcpyHostToDevice, STREAM));
 }
+// (#855b, fable, sample counts below five; not a score item) Every tuned form of this dispatcher asks rows == 5 * period, so a job
+// with 1..4 samples ran gatedAddAdaLnVecK (one block a row) for all 48 calls of a step. gatedAddAdaLnW32K with one token a block
+// is one warp a sample (sample = warp, row = sample * period + token; no shared memory, no block barrier), so a block of
+// 32 * S threads is the same kernel on S samples. Float activations only (the bf16 / f16 activation state is armed for five
+// samples); the call must have y, a residual and one output, as in the five-sample route. The kernel reads act and the
+// conditioning before its PDL wait: act is written by the AdaLN kernels and ctln90 only, and a GEMM always stands between two
+// of them (the call without y at block 0, straight after the aggregation, is not taken); bytes with AF3_PDL=0 are equal.
+// Not byte-identical to the VecK form (another summation order): level 2 only, plain and --approx=1 jobs keep their bytes.
+// OB0 warm diffusion ms, GH200, VecK -> this: 8a2 one sample 200 tokens 170.9 -> 167.5, 300 173.5 -> 162.2, 400 192.1 -> 182.4,
+// 600 227.7 -> 212.6; three samples 175.8 -> 169.2, 205.0 -> 189.2, 277.9 -> 256.8, 408.6 -> 377.6; 16a2 one sample 184.6 ->
+// 178.4, 199.5 -> 191.6, 228.6 -> 223.8, 271.4 -> 260.6; four samples 229.3 -> 214.1, 306.3 -> 287.1, -, 594.6 -> 563.5.
+// Same seed, same sample, CA RMSD VecK to this 0.004 A (16-bit) / 0.08 A (8-bit) at 200 tokens, where the same sample of a
+// five-sample job is 0.007 / 0.07 A away. AF3_GAA_W32_NS=0: off (the switch only turns it off: the level is the command line's).
+inline bool gaaW32NsOk(size_t rows, int period, bool hasY, bool noRes, bool hasOut2, bool hasY2) {
+  static const bool on = !(getenv("AF3_GAA_W32_NS") && !atoi(getenv("AF3_GAA_W32_NS")));
+  static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
+  if (!on || !lfmath::allowApprox2() || !preCond || !hasY || noRes || hasOut2 || hasY2 || DT_ACT_BF16 || DT_ACT_F16) return false;
+  if (period < actBf16MinN() || period > 65535 || (rows % (size_t)period) != 0) return false;
+  const size_t ns = rows / (size_t)period;
+  return ns >= 1 && ns <= 4 && hopperKernels() && tri90::smCount() >= 114;
+}
+// (#855a, fable: the one AdaLN kernel that was launched without PDL. AF3_GAA_VEC_PDL=0: plain launches, as before)
+inline bool gaaVecPdl() { static const bool v = !(getenv("AF3_GAA_VEC_PDL") && !atoi(getenv("AF3_GAA_VEC_PDL"))); return v; }
 template <class TO, class TI, bool RAW = false, int NW = 0, bool E8 = false, bool E8B = false>
 __global__ void __launch_bounds__((NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96 : (NW ? NW * 32 : 1024),
                                   (NW == 6 || NW == 3) ? 8 : 1)
@@ -791,6 +814,8 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
                   int C, int period, bool noRes = false,
                   const TI* __restrict__ scale2 = nullptr, const TI* __restrict__ shift2 = nullptr, TO* __restrict__ out2 = nullptr,
                   const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr, float e8 = 0.f) {
+  PDL_WAIT();   // (#855a, fable: launched under PDL below; a plain launch passes this at once. An explicit trigger here was
+                //  level at 200..400 and +1..3 % at 600 tokens, so the next kernel starts when this one ends)
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) { scale += oN; shift += oN; if (scale2) { scale2 += oN; shift2 += oN; } if (gate) gate += oR; if (gate2) gate2 += oR; } }
   if constexpr (NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
@@ -2429,9 +2454,12 @@ inline bool aggLnLaunch(dim3 grid, dim3 block, const half* projected, const int*
   return true;
 }
 // AdaLN-only companion for ZeroY FUSE_RES: preceding GEMM already updated FP16 act in-place,
-// so this kernel skips y/gate loads, gate sigmoid, and act stores (<= 56 regs, 0 B stack, 7 CTAs/SM, bit-exact).
-template <bool E8>
-__global__ void __launch_bounds__(160, 7)
+// so this kernel skips y/gate loads, gate sigmoid, and act stores (0 B stack, bit-exact).
+// SH_COND=true stages sigmoid(scale) and shift once across 2 warps into 3 KiB SMEM, cutting register
+// footprint 54 -> 44/46 regs (48 regs/thr after 256-reg warp rounding = 8 CTAs/SM = 1,056 CTAs/wave
+// on 132 SM, 912 on 114 SM, vs 7 CTAs/SM = 924 / 798 without SH_COND; verified via cuda_occupancy.h).
+template <bool E8, bool SH_COND = false>
+__global__ void __launch_bounds__(160, SH_COND ? 8 : 7)
 adaLnNoResW32K(const half* __restrict__ act, const half* __restrict__ scale, const half* __restrict__ shift,
                int lds, half* __restrict__ out, int period, float e8, uint64_t aProp) {
   uint64_t aPol = 0;
@@ -2461,12 +2489,27 @@ adaLnNoResW32K(const half* __restrict__ act, const half* __restrict__ scale, con
   auto sigmU4 = [&](uint4 u) __attribute__((always_inline)) -> uint4 {
     return make_uint4(sigmU32(u.x), sigmU32(u.y), sigmU32(u.z), sigmU32(u.w));
   };
-  const uint4 sc0 = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0)));
-  const uint4 sc1 = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0 + 256)));
-  const uint4 sc2 = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0 + 512)));
-  const uint4 sh0 = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0));
-  const uint4 sh1 = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + 256));
-  const uint4 sh2 = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + 512));
+  __shared__ uint4 sCond[SH_COND ? 2 : 1][SH_COND ? 3 : 1][SH_COND ? 32 : 1];
+  uint4 sc0{}, sc1{}, sc2{}, sh0{}, sh1{}, sh2{};
+  if constexpr (SH_COND) {
+    if (warp == 0) {
+      sCond[0][0][lane] = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0)));
+      sCond[0][1][lane] = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0 + 256)));
+      sCond[0][2][lane] = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0 + 512)));
+    } else if (warp == 1) {
+      sCond[1][0][lane] = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0));
+      sCond[1][1][lane] = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + 256));
+      sCond[1][2][lane] = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + 512));
+    }
+    __syncthreads();
+  } else {
+    sc0 = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0)));
+    sc1 = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0 + 256)));
+    sc2 = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0 + 512)));
+    sh0 = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0));
+    sh1 = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + 256));
+    sh2 = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + 512));
+  }
   PDL_WAIT();
   PDL_TRIGGER();
   auto ldAct = [&](const half* p16) __attribute__((always_inline)) -> uint4 {
@@ -2532,17 +2575,36 @@ adaLnNoResW32K(const half* __restrict__ act, const half* __restrict__ scale, con
       *reinterpret_cast<uint4*>(out + off) = packed;
     }
   };
-  emitU4(base, a0, sc0, sh0);
-  emitU4(base + 256, a1, sc1, sh1);
-  emitU4(base + 512, a2, sc2, sh2);
+  if constexpr (SH_COND) {
+    emitU4(base,       a0, sCond[0][0][lane], sCond[1][0][lane]);
+    emitU4(base + 256, a1, sCond[0][1][lane], sCond[1][1][lane]);
+    emitU4(base + 512, a2, sCond[0][2][lane], sCond[1][2][lane]);
+  } else {
+    emitU4(base, a0, sc0, sh0);
+    emitU4(base + 256, a1, sc1, sh1);
+    emitU4(base + 512, a2, sc2, sh2);
+  }
 }
 
 template <bool E8>
 inline void launchAdaLnNoRes(bool usePdl, const half* act, const half* scale, const half* shift,
                              int lds, half* out, int period, float e8, uint64_t aProp) {
-  if (usePdl) pdlLaunch(adaLnNoResW32K<E8>, dim3((unsigned)period), dim3(160), 0,
+  static const int shEnv = getenv("AF3_FUSE_SHCOND") ? atoi(getenv("AF3_FUSE_SHCOND")) : 1;
+  const int sm = tri90::smCount();
+  const int w7 = (period + 7 * sm - 1) / (7 * sm);
+  const int w8 = (period + 8 * sm - 1) / (8 * sm);
+  const bool useSh = (shEnv >= 2) || (shEnv == 1 && w8 < w7);
+  if (useSh) {
+    auto ks = adaLnNoResW32K<E8, true>;
+    static LF_TLS bool cSet = false;
+    if (!cSet) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); cSet = true; }
+    if (usePdl) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, act, scale, shift, lds, out, period, e8, aProp);
+    else        ks<<<(unsigned)period, 160, 0, STREAM>>>(act, scale, shift, lds, out, period, e8, aProp);
+    return;
+  }
+  if (usePdl) pdlLaunch(adaLnNoResW32K<E8, false>, dim3((unsigned)period), dim3(160), 0,
                         act, scale, shift, lds, out, period, e8, aProp);
-  else        adaLnNoResW32K<E8><<<(unsigned)period, 160, 0, STREAM>>>(
+  else        adaLnNoResW32K<E8, false><<<(unsigned)period, 160, 0, STREAM>>>(
                         act, scale, shift, lds, out, period, e8, aProp);
 }
 
@@ -2667,9 +2729,20 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                                   scale2, shift2, out2, y2, gate2, ADALN_E8, aProp);
               return;
             }
-            gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return;
+            if (adalnS8 && ADALN_E8B == 0.f && !ADALN_X8 && gaaW32NsOk((size_t)rows, period, y != nullptr, noRes, out2 != nullptr, y2 != nullptr)) {   // (#855b)
+              static const int gaaL2n = getenv("AF3_GAA_L2") ? atoi(getenv("AF3_GAA_L2")) : -1;
+              using AN = cuda::access_property;
+              const uint64_t aPropN = static_cast<uint64_t>((gaaL2n != 0) ? AN{AN::persisting{}} : AN{});
+              const unsigned thN = 32u * (unsigned)((size_t)rows / (size_t)period);
+              if (pdl8) pdlLaunch(gatedAddAdaLnW32K<R, 1, true, true>, dim3((unsigned)period), dim3(thN), 0, act, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aPropN, (uint8_t*)nullptr);
+              else gatedAddAdaLnW32K<R, 1, true, true><<<(unsigned)period, thN, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aPropN, (uint8_t*)nullptr);
+              return;
+            }
+            { if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 6, true>, dim3(rows), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8);
+              else gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); } return;
           }
-          if (ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B); return; }
+          if (ADALN_E8B > 0.f && out2) { if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 6, false, true>, dim3(rows), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B);
+            else gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B); return; }
           if (sampleGridOk && (!fp8TriHopper() || adalnS8)) {
             static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
             static const int preActEnv = getenv("AF3_PREACT") ? atoi(getenv("AF3_PREACT")) : -1;
@@ -2807,10 +2880,22 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                         scale2, shift2, out2, y2, gate2, 0.f, aProp);
             return;
           }
+          if ((!fp8TriHopper() || adalnS8) && ADALN_E8B == 0.f && !ADALN_X8 && gaaW32NsOk((size_t)rows, period, y != nullptr, noRes, out2 != nullptr, y2 != nullptr)) {   // (#855b)
+            static const int gaaL2n = getenv("AF3_GAA_L2") ? atoi(getenv("AF3_GAA_L2")) : -1;
+            using AN = cuda::access_property;
+            const uint64_t aPropN = static_cast<uint64_t>((gaaL2n != 0) ? AN{AN::persisting{}} : AN{});
+            const unsigned thN = 32u * (unsigned)((size_t)rows / (size_t)period);
+            if (!fp8TriHopper() || pdl8) pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true>, dim3((unsigned)period), dim3(thN), 0, act, y, gate, ldg, scale, shift, lds, out, period, 0.f, aPropN, (uint8_t*)nullptr);
+            else gatedAddAdaLnW32K<R, 1, false, true><<<(unsigned)period, thN, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period, 0.f, aPropN, (uint8_t*)nullptr);
+            return;
+          }
         }
-        gatedAddAdaLnVecK<TO, TI, R, 6><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2);
-      } else if (C == 384) gatedAddAdaLnVecK<TO, TI, R, 3><<<rows, 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2);
-      else gatedAddAdaLnVecK<TO, TI, R, 0><<<rows, C / 4, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
+        if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 6>, dim3(rows), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, 0.f);
+        else gatedAddAdaLnVecK<TO, TI, R, 6><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2);
+      } else if (C == 384) { if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 3>, dim3(rows), dim3(96), 0, act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2, 0.f);
+        else gatedAddAdaLnVecK<TO, TI, R, 3><<<rows, 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2); }
+      else { if (gaaVecPdl()) pdlLaunch(gatedAddAdaLnVecK<TO, TI, R, 0>, dim3(rows), dim3(C / 4), 0, act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2, 0.f);
+        else gatedAddAdaLnVecK<TO, TI, R, 0><<<rows, C / 4, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2); }
     };
     if (ADA_RAW) launch(std::true_type{});
     else launch(std::false_type{});

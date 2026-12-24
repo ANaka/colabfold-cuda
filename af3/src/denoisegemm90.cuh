@@ -404,6 +404,252 @@ __device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, 
     dgMarkOvf(dgExpCarry2(*reinterpret_cast<const uint32_t*>(&fin)));
   }
 }
+
+__device__ __forceinline__ uint32_t dgFuseSigmU32(uint32_t raw, __half2 h05, __half2 h05_64) {
+  __half2 hx = __hmul2(*reinterpret_cast<const __half2*>(&raw), h05);
+  uint32_t t;
+  asm("tanh.approx.f16x2 %0, %1;" : "=r"(t) : "r"(*reinterpret_cast<const uint32_t*>(&hx)));
+  __half2 r = __hfma2(h05_64, *reinterpret_cast<const __half2*>(&t), h05_64);
+  return *reinterpret_cast<const uint32_t*>(&r);
+}
+__device__ __forceinline__ uint32_t dgFuseHfmaU32(uint32_t y, uint32_t gv, uint32_t a) {
+  __half2 r = __hfma2(*reinterpret_cast<const __half2*>(&y),
+                      *reinterpret_cast<const __half2*>(&gv),
+                      *reinterpret_cast<const __half2*>(&a));
+  return *reinterpret_cast<const uint32_t*>(&r);
+}
+__device__ __forceinline__ uint4 dgFuseLdAct(const half* ap, uint64_t aPol) {
+  uint4 u;
+  asm volatile("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;\n"
+               : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(ap), "l"(aPol) : "memory");
+  return u;
+}
+__device__ __forceinline__ void dgFuseStAct(half* ap, uint4 u, uint64_t aPol) {
+  asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1,%2,%3,%4}, %5;\n"
+               :: "l"(ap), "r"(u.x), "r"(u.y), "r"(u.z), "r"(u.w), "l"(aPol) : "memory");
+}
+__device__ __forceinline__ int dgFuseRowTok(int row, int period) {
+  int tok = row;
+  const int p2 = period << 1;
+  if (tok >= p2) tok -= p2;
+  if (tok >= p2) tok -= p2;
+  if (tok >= period) tok -= period;
+  return tok;
+}
+__device__ __forceinline__ void dgFuseHaccOne(const uint32_t* acc, int gg, int o, half* aRow,
+                                              uint4 a, uint4 gv, __half2& mx, bool first,
+                                              __half2 h05, __half2 h05_64, uint64_t aPol) {
+  const int b = gg * 8;
+  const uint32_t w0 = acc[b + o + 0], w1 = acc[b + o + 2], w2 = acc[b + o + 4], w3 = acc[b + o + 6];
+  if (first) { mx = dgLeafMaxAbs(w0, w1); mx = dgStepMaxAbs(mx, w2, w3); }
+  else       { mx = dgStepMaxAbs(mx, w0, w1); mx = dgStepMaxAbs(mx, w2, w3); }
+  a.x = dgFuseHfmaU32(w0, dgFuseSigmU32(gv.x, h05, h05_64), a.x);
+  a.y = dgFuseHfmaU32(w1, dgFuseSigmU32(gv.y, h05, h05_64), a.y);
+  a.z = dgFuseHfmaU32(w2, dgFuseSigmU32(gv.z, h05, h05_64), a.z);
+  a.w = dgFuseHfmaU32(w3, dgFuseSigmU32(gv.w, h05, h05_64), a.w);
+  dgFuseStAct(aRow + gg * 32, a, aPol);
+}
+// High-MLP chunk-pipelined FUSE_RES epilogue for FP16 HACC ZeroY tiles (zero lambdas -> 0 B stack at -O1):
+// - 256-thread tiles (255-reg cap): MLP=4 (half row, BN=256).
+// - 384-thread tiles (168-reg cap): MLP=2 (128B cache-line pairs, BN=192 or BN=256).
+template <int BN, int MLP, class P>
+__device__ __forceinline__ void dgFuseResF16Hacc(const uint32_t* acc, const P& p,
+                                                 int m0, int n0, int wg, int wiw, int lane) {
+  static_assert(BN == 192 || BN == 256, "dgFuseResF16Hacc supports BN=192 or 256");
+  static_assert(MLP == 2 || MLP == 4, "dgFuseResF16Hacc MLP");
+  constexpr int NC = (BN / 32) / MLP;
+  const int g = lane >> 2, tig = lane & 3;
+  const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+  uint64_t aPol = 0;
+  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(p.aProp));
+  const half* gateBase = p.gate + (p.dtOff ? p.dtOff[1] : 0ull);
+  const __half2 h05 = __float2half2_rn(0.5f), h05_64 = __float2half2_rn(0.5f / 64.f);
+  const bool ok0 = r0 < p.liveM, ok1 = r1 < p.liveM;
+  half* act0 = ok0 ? p.act + (size_t)r0 * 768 + n0 + tig * 8 : nullptr;
+  half* act1 = ok1 ? p.act + (size_t)r1 * 768 + n0 + tig * 8 : nullptr;
+  const half* gate0 = ok0 ? gateBase + (size_t)dgFuseRowTok(r0, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
+  const half* gate1 = ok1 ? gateBase + (size_t)dgFuseRowTok(r1, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
+
+  uint4 pa[MLP], pg[MLP];
+  if (ok0) {
+#pragma unroll
+    for (int k = 0; k < MLP; ++k) {
+      pa[k] = dgFuseLdAct(act0 + k * 32, aPol);
+      pg[k] = __ldca(reinterpret_cast<const uint4*>(gate0 + k * 32));
+    }
+  }
+  wgmma_wait<0>();
+  if (ok0) {
+    __half2 mx0{};
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+      uint4 na[MLP], ng[MLP];
+      if (c + 1 < NC) {
+        const int off = (c + 1) * MLP * 32;
+#pragma unroll
+        for (int k = 0; k < MLP; ++k) {
+          na[k] = dgFuseLdAct(act0 + off + k * 32, aPol);
+          ng[k] = __ldca(reinterpret_cast<const uint4*>(gate0 + off + k * 32));
+        }
+      } else if (ok1) {
+#pragma unroll
+        for (int k = 0; k < MLP; ++k) {
+          na[k] = dgFuseLdAct(act1 + k * 32, aPol);
+          ng[k] = __ldca(reinterpret_cast<const uint4*>(gate1 + k * 32));
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < MLP; ++k)
+        dgFuseHaccOne(acc, c * MLP + k, 0, act0, pa[k], pg[k], mx0, (c == 0 && k == 0), h05, h05_64, aPol);
+      if (c + 1 < NC || ok1) {
+#pragma unroll
+        for (int k = 0; k < MLP; ++k) { pa[k] = na[k]; pg[k] = ng[k]; }
+      }
+    }
+    dgMarkOvf(dgExpCarry2(*reinterpret_cast<const uint32_t*>(&mx0)));
+  } else if (ok1) {
+#pragma unroll
+    for (int k = 0; k < MLP; ++k) {
+      pa[k] = dgFuseLdAct(act1 + k * 32, aPol);
+      pg[k] = __ldca(reinterpret_cast<const uint4*>(gate1 + k * 32));
+    }
+  }
+  if (ok1) {
+    __half2 mx1{};
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+      uint4 na[MLP], ng[MLP];
+      if (c + 1 < NC) {
+        const int off = (c + 1) * MLP * 32;
+#pragma unroll
+        for (int k = 0; k < MLP; ++k) {
+          na[k] = dgFuseLdAct(act1 + off + k * 32, aPol);
+          ng[k] = __ldca(reinterpret_cast<const uint4*>(gate1 + off + k * 32));
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < MLP; ++k)
+        dgFuseHaccOne(acc, c * MLP + k, 1, act1, pa[k], pg[k], mx1, (c == 0 && k == 0), h05, h05_64, aPol);
+      if (c + 1 < NC) {
+#pragma unroll
+        for (int k = 0; k < MLP; ++k) { pa[k] = na[k]; pg[k] = ng[k]; }
+      }
+    }
+    dgMarkOvf(dgExpCarry2(*reinterpret_cast<const uint32_t*>(&mx1)));
+  }
+}
+// High-MLP FUSE_RES epilogue for FP8 3-WG 192-column ZeroY tile (168-reg cap).
+// Packs float acc[96] -> packed f16x2 yH0[24]+yH1[24] (48 regs) right after wgmma_wait<0>() (bit-identical),
+// eliminating C239's 16 B stack spill on <3,192,4,1536> (REG=148, STK=0; <3,192,4,768> REG=131, STK=0).
+template <int NW, int BN>
+__device__ __forceinline__ void dgFuseResFp8(const float* acc, const ZeroYP& p,
+                                             int m0, int n0, int wg, int wiw, int lane) {
+  static_assert(NW == 3 && BN == 192, "dgFuseResFp8 supports 3-WG BN=192");
+  constexpr int MLP = 2, NG = BN / 32, NC = NG / MLP;
+  const int g = lane >> 2, tig = lane & 3;
+  const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+  const float alpha = p.alpha;
+  const bool ok0 = r0 < p.liveM, ok1 = r1 < p.liveM;
+  uint64_t aPol = 0;
+  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(p.aProp));
+  const half* gateBase = p.gate + (p.dtOff ? p.dtOff[1] : 0ull);
+  half* act0 = ok0 ? p.act + (size_t)r0 * 768 + n0 + tig * 8 : nullptr;
+  half* act1 = ok1 ? p.act + (size_t)r1 * 768 + n0 + tig * 8 : nullptr;
+  const half* gate0 = ok0 ? gateBase + (size_t)dgFuseRowTok(r0, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
+  const half* gate1 = ok1 ? gateBase + (size_t)dgFuseRowTok(r1, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
+  uint4 pa[MLP], pg[MLP];
+  if (ok0) {
+#pragma unroll
+    for (int k = 0; k < MLP; ++k) {
+      pa[k] = dgFuseLdAct(act0 + k * 32, aPol);
+      pg[k] = __ldca(reinterpret_cast<const uint4*>(gate0 + k * 32));
+    }
+  }
+  wgmma_wait<0>();
+  uint32_t yH0[NG * 4];
+  uint32_t yH1[NG * 4];
+#pragma unroll
+  for (int gg = 0; gg < NG; ++gg) {
+    const int b = gg * 16;
+    yH0[gg*4+0] = pack_h2(acc[b+0]  * alpha, acc[b+1]  * alpha);
+    yH0[gg*4+1] = pack_h2(acc[b+4]  * alpha, acc[b+5]  * alpha);
+    yH0[gg*4+2] = pack_h2(acc[b+8]  * alpha, acc[b+9]  * alpha);
+    yH0[gg*4+3] = pack_h2(acc[b+12] * alpha, acc[b+13] * alpha);
+    yH1[gg*4+0] = pack_h2(acc[b+2]  * alpha, acc[b+3]  * alpha);
+    yH1[gg*4+1] = pack_h2(acc[b+6]  * alpha, acc[b+7]  * alpha);
+    yH1[gg*4+2] = pack_h2(acc[b+10] * alpha, acc[b+11] * alpha);
+    yH1[gg*4+3] = pack_h2(acc[b+14] * alpha, acc[b+15] * alpha);
+  }
+  const __half2 h05 = __float2half2_rn(0.5f), h05_64 = __float2half2_rn(0.5f / 64.f);
+  if (ok0) {
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+      uint4 na[MLP], ng[MLP];
+      if (c + 1 < NC) {
+        const int off = (c + 1) * MLP * 32;
+#pragma unroll
+        for (int k = 0; k < MLP; ++k) {
+          na[k] = dgFuseLdAct(act0 + off + k * 32, aPol);
+          ng[k] = __ldca(reinterpret_cast<const uint4*>(gate0 + off + k * 32));
+        }
+      } else if (ok1) {
+#pragma unroll
+        for (int k = 0; k < MLP; ++k) {
+          na[k] = dgFuseLdAct(act1 + k * 32, aPol);
+          ng[k] = __ldca(reinterpret_cast<const uint4*>(gate1 + k * 32));
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < MLP; ++k) {
+        const int gg = c * MLP + k;
+        uint4 a = pa[k], gv = pg[k];
+        a.x = dgFuseHfmaU32(yH0[gg*4+0], dgFuseSigmU32(gv.x, h05, h05_64), a.x);
+        a.y = dgFuseHfmaU32(yH0[gg*4+1], dgFuseSigmU32(gv.y, h05, h05_64), a.y);
+        a.z = dgFuseHfmaU32(yH0[gg*4+2], dgFuseSigmU32(gv.z, h05, h05_64), a.z);
+        a.w = dgFuseHfmaU32(yH0[gg*4+3], dgFuseSigmU32(gv.w, h05, h05_64), a.w);
+        dgFuseStAct(act0 + gg * 32, a, aPol);
+      }
+      if (c + 1 < NC || ok1) {
+#pragma unroll
+        for (int k = 0; k < MLP; ++k) { pa[k] = na[k]; pg[k] = ng[k]; }
+      }
+    }
+  } else if (ok1) {
+#pragma unroll
+    for (int k = 0; k < MLP; ++k) {
+      pa[k] = dgFuseLdAct(act1 + k * 32, aPol);
+      pg[k] = __ldca(reinterpret_cast<const uint4*>(gate1 + k * 32));
+    }
+  }
+  if (ok1) {
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+      uint4 na[MLP], ng[MLP];
+      if (c + 1 < NC) {
+        const int off = (c + 1) * MLP * 32;
+#pragma unroll
+        for (int k = 0; k < MLP; ++k) {
+          na[k] = dgFuseLdAct(act1 + off + k * 32, aPol);
+          ng[k] = __ldca(reinterpret_cast<const uint4*>(gate1 + off + k * 32));
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < MLP; ++k) {
+        const int gg = c * MLP + k;
+        uint4 a = pa[k], gv = pg[k];
+        a.x = dgFuseHfmaU32(yH1[gg*4+0], dgFuseSigmU32(gv.x, h05, h05_64), a.x);
+        a.y = dgFuseHfmaU32(yH1[gg*4+1], dgFuseSigmU32(gv.y, h05, h05_64), a.y);
+        a.z = dgFuseHfmaU32(yH1[gg*4+2], dgFuseSigmU32(gv.z, h05, h05_64), a.z);
+        a.w = dgFuseHfmaU32(yH1[gg*4+3], dgFuseSigmU32(gv.w, h05, h05_64), a.w);
+        dgFuseStAct(act1 + gg * 32, a, aPol);
+      }
+      if (c + 1 < NC) {
+#pragma unroll
+        for (int k = 0; k < MLP; ++k) { pa[k] = na[k]; pg[k] = ng[k]; }
+      }
+    }
+  }
+}
 template <int SD>
 __device__ __forceinline__ void wgmma_f16h_n96(uint32_t (&d)[24], uint64_t da, uint64_t db) {
   if constexpr (SD == 0) {
@@ -1536,7 +1782,7 @@ fp8ZeroY2WgN64K(const __grid_constant__ ZeroYP p) {
 
 // Wide-N 2-WG FP16 C = X @ W^T (BM=128, BN=256, BK=64, ST=4, CTA_SM=1, 192 KB SMEM) with PDL weight preload,
 // early PDL_TRIGGER() for downstream attention, and ZeroY direct STG.128 epilogue (zero-shuffle when PERM32=true).
-template <int ST, int KFIX = 0, bool PERM32 = false, int PRE_W = ST, bool HACC = false>
+template <int ST, int KFIX = 0, bool PERM32 = false, int PRE_W = ST, bool HACC = false, bool FUSE_RES = false>
 __global__ void __launch_bounds__(256, 1)
 f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1624,6 +1870,10 @@ f16Tile256ZeroYK(const __grid_constant__ F16N256P p) {
     for (int ch = 1; ch < (KFIX >> 6); ++ch) stepCh(ch);
   } else {
     for (int ch = 1; ch < nch; ++ch) stepCh(ch);
+  }
+  if constexpr (FUSE_RES && PERM32 && HACC) {
+    dgFuseResF16Hacc<256, 4>(acc, p, m0, n0, wg, wiw, lane);
+    return;
   }
   wgmma_wait<0>();
 
@@ -2199,6 +2449,22 @@ inline void launchF16Tile256(const half* x, const half* wKMajor, half* out, int 
     if (!attrSet) { CK(cudaFuncSetAttribute(f16Tile256ZeroYK<ST, KFIX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
     pdlLaunch(f16Tile256ZeroYK<ST, KFIX, false>, grid, dim3(256), smem, p);
   }
+}
+
+template <int ST, int KFIX = 0>
+inline void launchF16Tile256FuseRes(const half* x, const half* wKMajor, half* out, int M, int N, int K, const FuseResP& fr) {
+  constexpr int BM = 128, BN = 256, BK = 64;
+  constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
+  using KFn = decltype(&f16Tile256ZeroYK<ST, KFIX, true, 1, true, true>);
+  KFn fn = f16Tile256ZeroYK<ST, KFIX, true, 1, true, true>;
+  static LF_TLS bool a1H = false;
+  if (!a1H) { CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a1H = true; }
+  F16N256P p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, BM);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BN);
+  p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = fr.liveM;
+  p.act = fr.act; p.gate = fr.gate; p.dtOff = fr.dtOff; p.ldg = fr.ldg; p.period = fr.period; p.aProp = fr.aProp;
+  pdlLaunch(fn, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(256), smem, p);
 }
 
 // #854: 4-round uniform-work strict Q-last persistent FP16 QKVG (132 SMs: M in 6721..7040 = L=1345..1408 at 5 samples,
@@ -3242,117 +3508,6 @@ f16Tile192ZeroYK(const __grid_constant__ F16N256P p) {
 
 // 3-WG FP16 X @ W^T (BM=192, BN=192, BK=64, ST=4, 384 thr, 192 KiB SMEM <= 196 KiB) with PERM32 + ZeroY STG.128 + PRE_W=1 + PDL.
 // ChatGPT #46: drops QKVG waves 3->2 at L=600 (256 vs 288 tiles) and 5->4 at L=1200 (512 vs 564 tiles).
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-template <int BN>
-__device__ __forceinline__ void dgFuseResF16Hacc(const uint32_t* acc, const F16N256P& p,
-                                                 int m0, int n0, int wg, int wiw, int lane) {
-  static_assert(BN == 192 || BN == 256, "dgFuseResF16Hacc supports BN=192 or BN=256");
-  constexpr int NP = BN / 64; // 3 pairs for BN=192, 4 pairs for BN=256
-  const int g = lane >> 2, tig = lane & 3;
-  const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
-  uint64_t aPol = 0;
-  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(p.aProp));
-  const half* gateBase = p.gate + (p.dtOff ? p.dtOff[1] : 0ull);
-  const __half2 h05 = __float2half2_rn(0.5f), h05_64 = __float2half2_rn(0.5f / 64.f);
-  auto sigmU32 = [&](uint32_t raw) __attribute__((always_inline)) -> uint32_t {
-    __half2 hx = __hmul2(*reinterpret_cast<const __half2*>(&raw), h05);
-    uint32_t t;
-    asm("tanh.approx.f16x2 %0, %1;" : "=r"(t) : "r"(*reinterpret_cast<const uint32_t*>(&hx)));
-    __half2 r = __hfma2(h05_64, *reinterpret_cast<const __half2*>(&t), h05_64);
-    return *reinterpret_cast<const uint32_t*>(&r);
-  };
-  auto hfmaU32 = [](uint32_t y, uint32_t gv, uint32_t a) __attribute__((always_inline)) -> uint32_t {
-    __half2 r = __hfma2(*reinterpret_cast<const __half2*>(&y),
-                        *reinterpret_cast<const __half2*>(&gv),
-                        *reinterpret_cast<const __half2*>(&a));
-    return *reinterpret_cast<const uint32_t*>(&r);
-  };
-  auto ldAct = [&](const half* ap) __attribute__((always_inline)) -> uint4 {
-    uint4 u;
-    asm volatile("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;\n"
-                 : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(ap), "l"(aPol) : "memory");
-    return u;
-  };
-  auto stAct = [&](half* ap, uint4 u) __attribute__((always_inline)) -> void {
-    asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1,%2,%3,%4}, %5;\n"
-                 :: "l"(ap), "r"(u.x), "r"(u.y), "r"(u.z), "r"(u.w), "l"(aPol) : "memory");
-  };
-  auto rowTok = [&](int row) __attribute__((always_inline)) -> int {
-    int tok = row;
-    const int p2 = p.period << 1;
-    if (tok >= p2) tok -= p2;
-    if (tok >= p2) tok -= p2;
-    if (tok >= p.period) tok -= p.period;
-    return tok;
-  };
-  const bool ok0 = r0 < p.liveM, ok1 = r1 < p.liveM;
-  half* act0 = ok0 ? p.act + (size_t)r0 * 768 + n0 + tig * 8 : nullptr;
-  half* act1 = ok1 ? p.act + (size_t)r1 * 768 + n0 + tig * 8 : nullptr;
-  const half* gate0 = ok0 ? gateBase + (size_t)rowTok(r0) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
-  const half* gate1 = ok1 ? gateBase + (size_t)rowTok(r1) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
-
-  // Prefetch pair 0 of side 0 BEFORE wgmma_wait<0>()!
-  uint4 pa0{}, pa1{}, pg0{}, pg1{};
-  if (ok0) {
-    pa0 = ldAct(act0 + 0);  pg0 = __ldca(reinterpret_cast<const uint4*>(gate0 + 0));
-    pa1 = ldAct(act0 + 32); pg1 = __ldca(reinterpret_cast<const uint4*>(gate0 + 32));
-  }
-  wgmma_wait<0>();
-
-  auto emitPair = [&](half* aRow, int pairIdx, int o, uint4 aL, uint4 gL, uint4 aR, uint4 gR, __half2& mx) __attribute__((always_inline)) -> void {
-    auto fuseOne = [&](int gg, uint4 a, uint4 gv, bool first) __attribute__((always_inline)) -> void {
-      const int b = gg * 8;
-      const uint32_t w0 = acc[b + o + 0], w1 = acc[b + o + 2], w2 = acc[b + o + 4], w3 = acc[b + o + 6];
-      if (first) { mx = dgLeafMaxAbs(w0, w1); mx = dgStepMaxAbs(mx, w2, w3); }
-      else       { mx = dgStepMaxAbs(mx, w0, w1); mx = dgStepMaxAbs(mx, w2, w3); }
-      a.x = hfmaU32(w0, sigmU32(gv.x), a.x);
-      a.y = hfmaU32(w1, sigmU32(gv.y), a.y);
-      a.z = hfmaU32(w2, sigmU32(gv.z), a.z);
-      a.w = hfmaU32(w3, sigmU32(gv.w), a.w);
-      stAct(aRow + gg * 32, a);
-    };
-    fuseOne(pairIdx * 2,     aL, gL, pairIdx == 0);
-    fuseOne(pairIdx * 2 + 1, aR, gR, false);
-  };
-  if (ok0) {
-    __half2 mx0{};
-#pragma unroll
-    for (int pr = 0; pr < NP; ++pr) {
-      uint4 na0{}, na1{}, ng0{}, ng1{};
-      if (pr + 1 < NP) {
-        const int off = (pr + 1) * 64;
-        na0 = ldAct(act0 + off);      ng0 = __ldca(reinterpret_cast<const uint4*>(gate0 + off));
-        na1 = ldAct(act0 + off + 32); ng1 = __ldca(reinterpret_cast<const uint4*>(gate0 + off + 32));
-      } else if (ok1) {
-        na0 = ldAct(act1 + 0);  ng0 = __ldca(reinterpret_cast<const uint4*>(gate1 + 0));
-        na1 = ldAct(act1 + 32); ng1 = __ldca(reinterpret_cast<const uint4*>(gate1 + 32));
-      }
-      emitPair(act0, pr, 0, pa0, pg0, pa1, pg1, mx0);
-      if (pr + 1 < NP || ok1) { pa0 = na0; pa1 = na1; pg0 = ng0; pg1 = ng1; }
-    }
-    dgMarkOvf(dgExpCarry2(*reinterpret_cast<const uint32_t*>(&mx0)));
-  } else if (ok1) {
-    pa0 = ldAct(act1 + 0);  pg0 = __ldca(reinterpret_cast<const uint4*>(gate1 + 0));
-    pa1 = ldAct(act1 + 32); pg1 = __ldca(reinterpret_cast<const uint4*>(gate1 + 32));
-  }
-  if (ok1) {
-    __half2 mx1{};
-#pragma unroll
-    for (int pr = 0; pr < NP; ++pr) {
-      uint4 na0{}, na1{}, ng0{}, ng1{};
-      if (pr + 1 < NP) {
-        const int off = (pr + 1) * 64;
-        na0 = ldAct(act1 + off);      ng0 = __ldca(reinterpret_cast<const uint4*>(gate1 + off));
-        na1 = ldAct(act1 + off + 32); ng1 = __ldca(reinterpret_cast<const uint4*>(gate1 + off + 32));
-      }
-      emitPair(act1, pr, 1, pa0, pg0, pa1, pg1, mx1);
-      if (pr + 1 < NP) { pa0 = na0; pa1 = na1; pg0 = ng0; pg1 = ng1; }
-    }
-    dgMarkOvf(dgExpCarry2(*reinterpret_cast<const uint32_t*>(&mx1)));
-  }
-}
-#endif
-
 template <int ST, int KFIX = 0, bool HACC = false, bool FUSE_RES = false>
 __global__ void __launch_bounds__(384, 1)
 f16Tile192_3WgZeroYK(const __grid_constant__ F16N256P p) {
@@ -3443,7 +3598,7 @@ f16Tile192_3WgZeroYK(const __grid_constant__ F16N256P p) {
     for (int ch = 1; ch < nch; ++ch) stepCh(ch);
   }
   if constexpr (FUSE_RES && HACC) {
-    dgFuseResF16Hacc<192>(acc, p, m0, n0, wg, wiw, lane);
+    dgFuseResF16Hacc<192, 2>(acc, p, m0, n0, wg, wiw, lane);
     return;
   }
   wgmma_wait<0>();
@@ -3617,7 +3772,7 @@ f16Tile192x256_3WgZeroYK(const __grid_constant__ F16N256P p) {
     for (int ch = 1; ch < nch; ++ch) stepCh(ch);
   }
   if constexpr (FUSE_RES && HACC) {
-    dgFuseResF16Hacc<256>(acc, p, m0, n0, wg, wiw, lane);
+    dgFuseResF16Hacc<256, 2>(acc, p, m0, n0, wg, wiw, lane);
     return;
   }
   wgmma_wait<0>();
@@ -4800,104 +4955,9 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
   if constexpr (FUSE_RES) {
-    // Software-pipelined 3x192 epilogue: issue initial act + gate loads BEFORE wgmma_wait<0>() so
-    // global/L2 latency overlaps the final WGMMA drain, processing 128B cache-line pairs.
-    uint64_t aPol = 0;
-    asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(p.aProp));
-    const half* gateBase = p.gate + (p.dtOff ? p.dtOff[1] : 0ull);
-    const __half2 h05 = __float2half2_rn(0.5f), h05_64 = __float2half2_rn(0.5f / 64.f);
-    const float alpha = p.alpha;
-    auto sigmU32 = [&](uint32_t raw) __attribute__((always_inline)) -> uint32_t {
-      __half2 hx = __hmul2(*reinterpret_cast<const __half2*>(&raw), h05);
-      uint32_t t;
-      asm("tanh.approx.f16x2 %0, %1;" : "=r"(t) : "r"(*reinterpret_cast<const uint32_t*>(&hx)));
-      __half2 r = __hfma2(h05_64, *reinterpret_cast<const __half2*>(&t), h05_64);
-      return *reinterpret_cast<const uint32_t*>(&r);
-    };
-    auto hfmaU32 = [](uint32_t y, uint32_t g, uint32_t a) __attribute__((always_inline)) -> uint32_t {
-      __half2 r = __hfma2(*reinterpret_cast<const __half2*>(&y),
-                          *reinterpret_cast<const __half2*>(&g),
-                          *reinterpret_cast<const __half2*>(&a));
-      return *reinterpret_cast<const uint32_t*>(&r);
-    };
     static_assert(!FUSE_RES || (NW == 3 && BN == 192),
                   "fp8ZeroYTileK FUSE_RES requires 3-WG 192-column tile");
-    auto ldAct = [&](const half* ap) __attribute__((always_inline)) -> uint4 {
-      uint4 u;
-      asm volatile("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;\n"
-                   : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(ap), "l"(aPol) : "memory");
-      return u;
-    };
-    auto stAct = [&](half* ap, uint4 u) __attribute__((always_inline)) -> void {
-      asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1,%2,%3,%4}, %5;\n"
-                   :: "l"(ap), "r"(u.x), "r"(u.y), "r"(u.z), "r"(u.w), "l"(aPol) : "memory");
-    };
-    auto rowTok = [&](int row) __attribute__((always_inline)) -> int {
-      int tok = row;
-      const int p2 = p.period << 1;
-      if (tok >= p2) tok -= p2;
-      if (tok >= p2) tok -= p2;
-      if (tok >= p.period) tok -= p.period;
-      return tok;
-    };
-    const bool ok0 = r0 < p.liveM, ok1 = r1 < p.liveM;
-    half* act0 = ok0 ? p.act + (size_t)r0 * 768 + n0 + tig * 8 : nullptr;
-    half* act1 = ok1 ? p.act + (size_t)r1 * 768 + n0 + tig * 8 : nullptr;
-    const half* gate0 = ok0 ? gateBase + (size_t)rowTok(r0) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
-    const half* gate1 = ok1 ? gateBase + (size_t)rowTok(r1) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
-
-    // 3x192 double-buffered 128B cache-line pair pipelining (prefetch pair 0 BEFORE wgmma_wait<0>()).
-    uint4 pa0{}, pa1{}, pg0{}, pg1{};
-    if (ok0) {
-      pa0 = ldAct(act0 + 0);  pg0 = __ldca(reinterpret_cast<const uint4*>(gate0 + 0));
-      pa1 = ldAct(act0 + 32); pg1 = __ldca(reinterpret_cast<const uint4*>(gate0 + 32));
-    }
-    wgmma_wait<0>();
-    constexpr int NP = 3; // 192 / 64 = 3 pairs
-    auto emitPair = [&](half* aRow, int pairIdx, int o, uint4 aL, uint4 gL, uint4 aR, uint4 gR) __attribute__((always_inline)) -> void {
-      auto fuseOne = [&](int gg, uint4 a, uint4 gv) __attribute__((always_inline)) -> void {
-        const int b = gg * 16;
-        a.x = hfmaU32(pack_h2(acc[b+o+0]  * alpha, acc[b+o+1]  * alpha), sigmU32(gv.x), a.x);
-        a.y = hfmaU32(pack_h2(acc[b+o+4]  * alpha, acc[b+o+5]  * alpha), sigmU32(gv.y), a.y);
-        a.z = hfmaU32(pack_h2(acc[b+o+8]  * alpha, acc[b+o+9]  * alpha), sigmU32(gv.z), a.z);
-        a.w = hfmaU32(pack_h2(acc[b+o+12] * alpha, acc[b+o+13] * alpha), sigmU32(gv.w), a.w);
-        stAct(aRow + gg * 32, a);
-      };
-      fuseOne(pairIdx * 2,     aL, gL);
-      fuseOne(pairIdx * 2 + 1, aR, gR);
-    };
-    if (ok0) {
-#pragma unroll
-      for (int pr = 0; pr < NP; ++pr) {
-        uint4 na0{}, na1{}, ng0{}, ng1{};
-        if (pr + 1 < NP) {
-          const int off = (pr + 1) * 64;
-          na0 = ldAct(act0 + off);      ng0 = __ldca(reinterpret_cast<const uint4*>(gate0 + off));
-          na1 = ldAct(act0 + off + 32); ng1 = __ldca(reinterpret_cast<const uint4*>(gate0 + off + 32));
-        } else if (ok1) {
-          na0 = ldAct(act1 + 0);  ng0 = __ldca(reinterpret_cast<const uint4*>(gate1 + 0));
-          na1 = ldAct(act1 + 32); ng1 = __ldca(reinterpret_cast<const uint4*>(gate1 + 32));
-        }
-        emitPair(act0, pr, 0, pa0, pg0, pa1, pg1);
-        if (pr + 1 < NP || ok1) { pa0 = na0; pa1 = na1; pg0 = ng0; pg1 = ng1; }
-      }
-    } else if (ok1) {
-      pa0 = ldAct(act1 + 0);  pg0 = __ldca(reinterpret_cast<const uint4*>(gate1 + 0));
-      pa1 = ldAct(act1 + 32); pg1 = __ldca(reinterpret_cast<const uint4*>(gate1 + 32));
-    }
-    if (ok1) {
-#pragma unroll
-      for (int pr = 0; pr < NP; ++pr) {
-        uint4 na0{}, na1{}, ng0{}, ng1{};
-        if (pr + 1 < NP) {
-          const int off = (pr + 1) * 64;
-          na0 = ldAct(act1 + off);      ng0 = __ldca(reinterpret_cast<const uint4*>(gate1 + off));
-          na1 = ldAct(act1 + off + 32); ng1 = __ldca(reinterpret_cast<const uint4*>(gate1 + off + 32));
-        }
-        emitPair(act1, pr, 2, pa0, pg0, pa1, pg1);
-        if (pr + 1 < NP) { pa0 = na0; pa1 = na1; pg0 = ng0; pg1 = ng1; }
-      }
-    }
+    dgFuseResFp8<NW, BN>(acc, p, m0, n0, wg, wiw, lane);
     if constexpr (LATE) { PDL_WAIT(); }
     return;
   }
@@ -6305,18 +6365,20 @@ inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, 
     else                                               launchFp8ZeroYTile<3, 256, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   }
 }
-inline bool canFp8FuseRes3x192(int M) {
-  if (zy8N96(M) || M <= 1408 || use522Ct(M)) return false;
-  if (((M + 191) / 192) * 8 <= smCount()) return false;
-  if (((M + 127) / 128) * 4 <= smCount()) return false;
-  if (((M + 127) / 128) * 3 <= smCount()) return false;
-  return ((M + 191) / 192) * 4 <= smCount();
-}
 template <int KFIX>
 inline bool runFp8ZyFuseRes(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha, const FuseResP& fr) {
-  if (!canFp8FuseRes3x192(M)) return false;
-  launchFp8ZeroYTileFuseRes<3, 192, 4, KFIX>(x8, w8Perm32, out, M, 768, KFIX, alpha, fr);
-  return true;
+  if (zy8N96(M) || M <= 1408 || use522Ct8(M)) return false;
+  const int sms = smCount();
+  if (((M + 191) / 192) * 8 <= sms) return false;
+  if (((M + 127) / 128) * 4 <= sms) return false;
+  if (((M + 127) / 128) * 3 <= sms) return false;
+  static const int mask = getenv("AF3_FUSE_ZY_MASK8") ? (int)strtol(getenv("AF3_FUSE_ZY_MASK8"), nullptr, 0) : 0x20;
+  if (((M + 191) / 192) * 4 <= sms) {
+    if (!(mask & 0x20)) return false;
+    launchFp8ZeroYTileFuseRes<3, 192, 4, KFIX>(x8, w8Perm32, out, M, 768, KFIX, alpha, fr);
+    return true;
+  }
+  return false;
 }
 inline bool runFp8OutZyFuseRes(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha, const FuseResP& fr) {
   return runFp8ZyFuseRes<768>(x8, w8Perm32, out, M, alpha, fr);
@@ -6324,16 +6386,25 @@ inline bool runFp8OutZyFuseRes(const uint8_t* x8, const uint8_t* w8Perm32, half*
 inline bool runFp8DownZyFuseRes(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha, const FuseResP& fr) {
   return runFp8ZyFuseRes<1536>(x8, w8Perm32, out, M, alpha, fr);
 }
-inline bool canF16FuseRes3Wg(int M) {
-  if (!dgHaccOn(M, 768)) return false;
-  if (useZy64x96(M) || M <= 1408 || use522Ct(M) || useZy192(M)) return false;
-  return ((M + 127) / 128) * 4 > smCount() && ((M + 127) / 128) * 3 > smCount();
-}
 template <int KFIX>
 inline bool runF16ZyFuseRes(const half* x, const half* wPerm32, half* out, int M, const FuseResP& fr) {
-  if (!canF16FuseRes3Wg(M)) return false;
-  if (((M + 191) / 192) * 4 <= smCount()) launchF16Tile192_3WgFuseRes<4, KFIX>(x, wPerm32, out, M, 768, KFIX, fr);
-  else                                    launchF16Tile192x256_3WgFuseRes<4, KFIX>(x, wPerm32, out, M, 768, KFIX, fr);
+  if (!dgHaccOn(M, 768) || useZy64x96(M) || M <= 1408 || use522Ct16(M) || useZy192(M)) return false;
+  static const int mask = getenv("AF3_FUSE_ZY_MASK16") ? (int)strtol(getenv("AF3_FUSE_ZY_MASK16"), nullptr, 0) : 0x70;
+  static const int preW = getenv("AF3_PREW_N") ? atoi(getenv("AF3_PREW_N")) : 1;
+  const int sms = smCount();
+  if (((M + 127) / 128) * 4 <= sms) return false;
+  if (((M + 127) / 128) * 3 <= sms) {
+    if (!(mask & 0x10) || preW != 1) return false;
+    launchF16Tile256FuseRes<4, KFIX>(x, wPerm32, out, M, 768, KFIX, fr);
+    return true;
+  }
+  if (((M + 191) / 192) * 4 <= sms) {
+    if (!(mask & 0x20)) return false;
+    launchF16Tile192_3WgFuseRes<4, KFIX>(x, wPerm32, out, M, 768, KFIX, fr);
+    return true;
+  }
+  if (!(mask & 0x40)) return false;
+  launchF16Tile192x256_3WgFuseRes<4, KFIX>(x, wPerm32, out, M, 768, KFIX, fr);
   return true;
 }
 inline bool runF16OutZyFuseRes(const half* x, const half* wPerm32, half* out, int M, const FuseResP& fr) {
