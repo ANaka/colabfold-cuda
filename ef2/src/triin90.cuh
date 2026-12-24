@@ -57,10 +57,11 @@ struct Params {
   const float* mask;     // [n][n] f32 or null
   const float* gamma; const float* beta;
   int nr, nc, tiles_j, num_tiles;   // the pair as nr rows of nc tokens (n x n, or flat: n * n / 64 rows of 64 - host's grid())
-  float inv;                         // W8: 1 / (16 x the weights' scale)
+  float inv;                         // W8: 1 / (lnScale x the weights' scale)
   const float* cinv;                 // I8: the s8 weights' inverse scale an output row, [NAB * 64]
   int mt;                            // the pair read transposed (the incoming direction's planes): the mask then at [j][i]
   float eps;
+  float lnScale;                     // W8 input LayerNorm E4M3 scale (default 16.f)
 };
 
 #define T90_DEVI __device__ __forceinline__
@@ -417,7 +418,7 @@ T90_DEVI void ln_regs(uint32_t (&fa)[KS][4], const float* sG, const float* sB, i
 // one row, and this thread's eight values of a 32-k step - k = 2 q, 2 q + 1 and those + 8, + 16, + 24 - go to it in that order. So
 // the hardware's k position 16 h + 4 t + j holds channel 16 h + 8 (j >> 1) + 2 t + (j & 1) of the step: W8's k axis is packed in
 // the same order (pack8K), and a dot product does not care
-T90_DEVI void ln_regs8(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], const float* sG, const float* sB, int lane, float eps) {
+T90_DEVI void ln_regs8(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], const float* sG, const float* sB, int lane, float eps, float actScale = 16.f) {
   const int q = lane & 3;
   float sa = 0.f, sb = 0.f;
 #pragma unroll
@@ -435,25 +436,24 @@ T90_DEVI void ln_regs8(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], c
     d = bflo(fa[ks][1]) - mB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][1]) - mB; vb = fmaf(d, d, vb);
     d = bflo(fa[ks][3]) - mB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][3]) - mB; vb = fmaf(d, d, vb);
   }
-  const float rA = 16.f * rsqrtf_(quad_sum(va) * (1.f / CZ) + eps), rB = 16.f * rsqrtf_(quad_sum(vb) * (1.f / CZ) + eps);
+  const float rA = actScale * rsqrtf_(quad_sum(va) * (1.f / CZ) + eps), rB = actScale * rsqrtf_(quad_sum(vb) * (1.f / CZ) + eps);
   auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
     const int k0 = 16 * ks + 2 * q;
     const float2 g0 = lds64f(smem_u32(sG) + 4u * k0), c0 = lds64f(smem_u32(sB) + 4u * k0);
     const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
-    // (the offset times 16 with the rest: x16 is the fragment's scale)
-    const uint32_t a = e2(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, 16.f * c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, 16.f * c0.y)) |
-                       (e2(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, 16.f * c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, 16.f * c1.y)) << 16);
-    const uint32_t b = e2(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, 16.f * c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, 16.f * c0.y)) |
-                       (e2(fmaf((bflo(fa[ks][3]) - mB) * rB, g1.x, 16.f * c1.x), fmaf((bfhi(fa[ks][3]) - mB) * rB, g1.y, 16.f * c1.y)) << 16);
+    const uint32_t a = e2(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, actScale * c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, actScale * c0.y)) |
+                       (e2(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, actScale * c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, actScale * c1.y)) << 16);
+    const uint32_t b = e2(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, actScale * c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, actScale * c0.y)) |
+                       (e2(fmaf((bflo(fa[ks][3]) - mB) * rB, g1.x, actScale * c1.x), fmaf((bfhi(fa[ks][3]) - mB) * rB, g1.y, actScale * c1.y)) << 16);
     fe[ks >> 1][(ks & 1) * 2] = a; fe[ks >> 1][(ks & 1) * 2 + 1] = b;
   }
 }
 // LayerNorm of 256 e4m3 channels loaded by 8x ldsm_x4_t from [64 ch][64 tok] SWIZZLE_64B (or edge SWIZZLE_NONE).
 // Input fe[k][mat] holds ch = 32*k + 8*mat + 2*q + {0,1}, bytes (0,2)=tok 2*g, bytes (1,3)=tok 2*g+1.
 // Converted in-place to wgmma m64n*k32 e4m3 fragment order: tok g (slots 0,2) and tok g+8 (slots 1,3).
-T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const float* sB, int lane, float epsX) {
+T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const float* sB, int lane, float epsX, float actScale = 16.f) {
   const int g = lane >> 2, q = lane & 3;
   auto e4f2 = [](uint32_t u16) -> float2 {
     uint32_t h2;
@@ -485,8 +485,8 @@ T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const floa
       d = b.x - mB; vb = fmaf(d, d, vb); d = b.y - mB; vb = fmaf(d, d, vb);
     }
   }
-  const float rA = 16.f * rsqrtf_(quad_sum(va) * (1.f / CZ) + epsX);
-  const float rB = 16.f * rsqrtf_(quad_sum(vb) * (1.f / CZ) + epsX);
+  const float rA = actScale * rsqrtf_(quad_sum(va) * (1.f / CZ) + epsX);
+  const float rB = actScale * rsqrtf_(quad_sum(vb) * (1.f / CZ) + epsX);
   auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
   const int srcA = ((g >> 1) << 2) | q;
   const int srcB = srcA + 16;
@@ -500,10 +500,10 @@ T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const floa
       const uint32_t u0 = fe[k][2 * h], u1 = fe[k][2 * h + 1];
       const float2 a0 = e4f2(__byte_perm(u0, 0u, 0x0020u)), a1 = e4f2(__byte_perm(u1, 0u, 0x0020u));
       const float2 b0 = e4f2(__byte_perm(u0, 0u, 0x0031u)), b1 = e4f2(__byte_perm(u1, 0u, 0x0031u));
-      const uint32_t ev = e2(fmaf((a0.x - mA) * rA, g0.x, 16.f * c0.x), fmaf((a0.y - mA) * rA, g0.y, 16.f * c0.y)) |
-                         (e2(fmaf((a1.x - mA) * rA, g1.x, 16.f * c1.x), fmaf((a1.y - mA) * rA, g1.y, 16.f * c1.y)) << 16);
-      const uint32_t od = e2(fmaf((b0.x - mB) * rB, g0.x, 16.f * c0.x), fmaf((b0.y - mB) * rB, g0.y, 16.f * c0.y)) |
-                         (e2(fmaf((b1.x - mB) * rB, g1.x, 16.f * c1.x), fmaf((b1.y - mB) * rB, g1.y, 16.f * c1.y)) << 16);
+      const uint32_t ev = e2(fmaf((a0.x - mA) * rA, g0.x, actScale * c0.x), fmaf((a0.y - mA) * rA, g0.y, actScale * c0.y)) |
+                         (e2(fmaf((a1.x - mA) * rA, g1.x, actScale * c1.x), fmaf((a1.y - mA) * rA, g1.y, actScale * c1.y)) << 16);
+      const uint32_t od = e2(fmaf((b0.x - mB) * rB, g0.x, actScale * c0.x), fmaf((b0.y - mB) * rB, g0.y, actScale * c0.y)) |
+                         (e2(fmaf((b1.x - mB) * rB, g1.x, actScale * c1.x), fmaf((b1.y - mB) * rB, g1.y, actScale * c1.y)) << 16);
       const uint32_t sAe = __shfl_sync(0xffffffffu, ev, srcA), sAo = __shfl_sync(0xffffffffu, od, srcA);
       const uint32_t sBe = __shfl_sync(0xffffffffu, ev, srcB), sBo = __shfl_sync(0xffffffffu, od, srcB);
       fe[k][2 * h]     = (g & 1) ? sAo : sAe;
@@ -517,7 +517,7 @@ T90_DEVI uint32_t cvt_e4m3x2_f32_i(float a, float b) {
   return (uint32_t)r;
 }
 // Single-pass E[x^2]-m^2 LayerNorm + direct PTX cvt.rn.satfinite.e4m3x2.f32 (eliminates second pass over 64 regs + f16 intermediate).
-T90_DEVI void ln_regs8_fast(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], const float* sG, const float* sB, int lane, float eps) {
+T90_DEVI void ln_regs8_fast(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], const float* sG, const float* sB, int lane, float eps, float actScale = 16.f) {
   const int q = lane & 3;
   float sa = 0.f, sb = 0.f, sa2 = 0.f, sb2 = 0.f;
 #pragma unroll
@@ -530,21 +530,21 @@ T90_DEVI void ln_regs8_fast(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][
     sb2 = fmaf(b0, b0, fmaf(b1, b1, fmaf(b2, b2, fmaf(b3, b3, sb2))));
   }
   const float mA = quad_sum(sa) * (1.f / CZ), mB = quad_sum(sb) * (1.f / CZ);
-  const float rA = 16.f * rsqrtf_(fmaxf(0.f, quad_sum(sa2) * (1.f / CZ) - mA * mA) + eps);
-  const float rB = 16.f * rsqrtf_(fmaxf(0.f, quad_sum(sb2) * (1.f / CZ) - mB * mB) + eps);
+  const float rA = actScale * rsqrtf_(fmaxf(0.f, quad_sum(sa2) * (1.f / CZ) - mA * mA) + eps);
+  const float rB = actScale * rsqrtf_(fmaxf(0.f, quad_sum(sb2) * (1.f / CZ) - mB * mB) + eps);
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
     const int k0 = 16 * ks + 2 * q;
     const float2 g0 = lds64f(smem_u32(sG) + 4u * k0), c0 = lds64f(smem_u32(sB) + 4u * k0);
     const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
-    const uint32_t a = cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, 16.f * c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, 16.f * c0.y)) |
-                       (cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, 16.f * c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, 16.f * c1.y)) << 16);
-    const uint32_t b = cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, 16.f * c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, 16.f * c0.y)) |
-                       (cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][3]) - mB) * rB, g1.x, 16.f * c1.x), fmaf((bfhi(fa[ks][3]) - mB) * rB, g1.y, 16.f * c1.y)) << 16);
+    const uint32_t a = cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, actScale * c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, actScale * c0.y)) |
+                       (cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, actScale * c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, actScale * c1.y)) << 16);
+    const uint32_t b = cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, actScale * c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, actScale * c0.y)) |
+                       (cvt_e4m3x2_f32_i(fmaf((bflo(fa[ks][3]) - mB) * rB, g1.x, actScale * c1.x), fmaf((bfhi(fa[ks][3]) - mB) * rB, g1.y, actScale * c1.y)) << 16);
     fe[ks >> 1][(ks & 1) * 2] = a; fe[ks >> 1][(ks & 1) * 2 + 1] = b;
   }
 }
-T90_DEVI void ln_regs8_p8_fast(uint32_t (&fe)[KS / 2][4], const float* sG, const float* sB, int lane, float epsX) {
+T90_DEVI void ln_regs8_p8_fast(uint32_t (&fe)[KS / 2][4], const float* sG, const float* sB, int lane, float epsX, float actScale = 16.f) {
   const int g = lane >> 2, q = lane & 3;
   auto e4f2 = [](uint32_t u16) -> float2 {
     uint32_t h2;
@@ -564,8 +564,8 @@ T90_DEVI void ln_regs8_p8_fast(uint32_t (&fe)[KS / 2][4], const float* sG, const
     }
   }
   const float mA = quad_sum(sa) * (1.f / CZ), mB = quad_sum(sb) * (1.f / CZ);
-  const float rA = 16.f * rsqrtf_(fmaxf(0.f, quad_sum(sa2) * (1.f / CZ) - mA * mA) + epsX);
-  const float rB = 16.f * rsqrtf_(fmaxf(0.f, quad_sum(sb2) * (1.f / CZ) - mB * mB) + epsX);
+  const float rA = actScale * rsqrtf_(fmaxf(0.f, quad_sum(sa2) * (1.f / CZ) - mA * mA) + epsX);
+  const float rB = actScale * rsqrtf_(fmaxf(0.f, quad_sum(sb2) * (1.f / CZ) - mB * mB) + epsX);
   const int srcA = ((g >> 1) << 2) | q, srcB = srcA + 16;
 #pragma unroll
   for (int k = 0; k < KS / 2; ++k) {
@@ -577,10 +577,10 @@ T90_DEVI void ln_regs8_p8_fast(uint32_t (&fe)[KS / 2][4], const float* sG, const
       const uint32_t u0 = fe[k][2 * h], u1 = fe[k][2 * h + 1];
       const float2 a0 = e4f2(__byte_perm(u0, 0u, 0x0020u)), a1 = e4f2(__byte_perm(u1, 0u, 0x0020u));
       const float2 b0 = e4f2(__byte_perm(u0, 0u, 0x0031u)), b1 = e4f2(__byte_perm(u1, 0u, 0x0031u));
-      const uint32_t ev = cvt_e4m3x2_f32_i(fmaf((a0.x - mA) * rA, g0.x, 16.f * c0.x), fmaf((a0.y - mA) * rA, g0.y, 16.f * c0.y)) |
-                         (cvt_e4m3x2_f32_i(fmaf((a1.x - mA) * rA, g1.x, 16.f * c1.x), fmaf((a1.y - mA) * rA, g1.y, 16.f * c1.y)) << 16);
-      const uint32_t od = cvt_e4m3x2_f32_i(fmaf((b0.x - mB) * rB, g0.x, 16.f * c0.x), fmaf((b0.y - mB) * rB, g0.y, 16.f * c0.y)) |
-                         (cvt_e4m3x2_f32_i(fmaf((b1.x - mB) * rB, g1.x, 16.f * c1.x), fmaf((b1.y - mB) * rB, g1.y, 16.f * c1.y)) << 16);
+      const uint32_t ev = cvt_e4m3x2_f32_i(fmaf((a0.x - mA) * rA, g0.x, actScale * c0.x), fmaf((a0.y - mA) * rA, g0.y, actScale * c0.y)) |
+                         (cvt_e4m3x2_f32_i(fmaf((a1.x - mA) * rA, g1.x, actScale * c1.x), fmaf((a1.y - mA) * rA, g1.y, actScale * c1.y)) << 16);
+      const uint32_t od = cvt_e4m3x2_f32_i(fmaf((b0.x - mB) * rB, g0.x, actScale * c0.x), fmaf((b0.y - mB) * rB, g0.y, actScale * c0.y)) |
+                         (cvt_e4m3x2_f32_i(fmaf((b1.x - mB) * rB, g1.x, actScale * c1.x), fmaf((b1.y - mB) * rB, g1.y, actScale * c1.y)) << 16);
       const uint32_t sAe = __shfl_sync(0xffffffffu, ev, srcA), sAo = __shfl_sync(0xffffffffu, od, srcA);
       const uint32_t sBe = __shfl_sync(0xffffffffu, ev, srcB), sBo = __shfl_sync(0xffffffffu, od, srcB);
       fe[k][2 * h]     = (g & 1) ? sAo : sAe;
@@ -815,7 +815,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
       const int mat = lane >> 3, r8 = lane & 7, row = rho0 + r8 + ((mat & 1) ? 8 : 0);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) ldsm_x4(fa[ks], sA_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((mat & 2) ? 8 : 0)) * 2)));
-      if constexpr (I8) ln_regs8i(fe, fa, sG, sBt, lane, p.eps, riA, riB); else ln_regs8(fe, fa, sG, sBt, lane, p.eps);
+      if constexpr (I8) ln_regs8i(fe, fa, sG, sBt, lane, p.eps, riA, riB); else ln_regs8(fe, fa, sG, sBt, lane, p.eps, p.lnScale);
     } else if constexpr (ZF32) ln_rows32(fa, sA_u, rowA, rowB, sG, sBt, lane, p.eps);
     else ln_frag(fa, sA_u, rho0, sG, sBt, lane, p.eps);
     fence_proxy_async();                  // the generic-proxy reads above before the producer's TMA refill of the tile
@@ -1076,8 +1076,8 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
       __syncwarp();
       if (lane == 0) mbar_arrive(aEmpty);
       if constexpr (I8) { ln_regs8i(fe, fa, sG, sBt, lane, p.eps, riA, riB); }
-      else if constexpr (FAST_LN) { ln_regs8_fast(fe, fa, sG, sBt, lane, p.eps); }
-      else { ln_regs8(fe, fa, sG, sBt, lane, p.eps); }
+      else if constexpr (FAST_LN) { ln_regs8_fast(fe, fa, sG, sBt, lane, p.eps, p.lnScale); }
+      else { ln_regs8(fe, fa, sG, sBt, lane, p.eps, p.lnScale); }
     }
     const float riAm = HAS_MASK ? riA : (riA * mA), riBm = HAS_MASK ? riB : (riB * mB);
     const float invA = HAS_MASK ? p.inv : (p.inv * mA), invB = HAS_MASK ? p.inv : (p.inv * mB);
@@ -1331,7 +1331,7 @@ inline void zeroPlaneOnce(void* ab, int n, int np, int ld = 0) {
   if (zeroedPlanes().insert(std::make_tuple((const void*)ab, n, np, pld)).second)
     CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * (size_t)np * (size_t)pld, STREAM));
 }
-inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false, int ld = 0) {
+inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false, int ld = 0, float lnScale = 16.f) {
   if (transpose && (t2 || (!f8 && grid(n, np).nc == 64))) { fprintf(stderr, "triin90: a transposed read takes the square grid and no t2\n"); lfExit(1); }
   if (f8 && (t2 || !PAIR16)) { fprintf(stderr, "triin90: e4m3 planes take a bf16 pair and no t2\n"); lfExit(1); }
   half* wp = getTriInW16(Tn);
@@ -1367,7 +1367,8 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
                         {128, 256, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   else p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)NBLK * 64, 1}, {(uint64_t)CZ * 2, (uint64_t)NBLK * 64 * CZ * 2},
                 {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.inv = w8 ? 1.f / (16.f * w8->second) : 1.f;
+  p.inv = w8 ? 1.f / (lnScale * w8->second) : 1.f;
+  p.lnScale = lnScale;
   if (f8) p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {pld, gd.pr, (uint64_t)2 * CZ}, {pld, pld * gd.pr}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
   else p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {64, 1, 32}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_t2 = p.tm_ab;       // (with no t2 it is only prefetched, and driver 535 refuses to encode a null address)
@@ -1444,9 +1445,9 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
       e.tm_edge = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {pld, gd.pr, 2 * CZ}, {pld, pld * gd.pr},
                        {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
 #ifdef LF_EF2_BUILD
-      static const bool fastLn = true;
+      constexpr bool fastLn = true;
 #else
-      static const bool fastLn = false;
+      constexpr bool fastLn = false;
 #endif
       auto launchEdge = [&](auto k) {
         static std::set<const void*> attrs;
@@ -1454,11 +1455,11 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
         k<<<sms, NTHR, smemW8<false>(), STREAM>>>(e);
       };
       if (n >= 300) {
-        if (fastLn) launchEdge(triIn90W8K<false, false, InEdgeParams, true, true>);
-        else        launchEdge(triIn90W8K<false, false, InEdgeParams, true, false>);
+        if constexpr (fastLn) launchEdge(triIn90W8K<false, false, InEdgeParams, true, true>);
+        else                  launchEdge(triIn90W8K<false, false, InEdgeParams, true, false>);
       } else {
-        if (fastLn) launchEdge(triIn90W8K<false, false, InEdgeParams, false, true>);
-        else        launchEdge(triIn90W8K<false, false, InEdgeParams, false, false>);
+        if constexpr (fastLn) launchEdge(triIn90W8K<false, false, InEdgeParams, false, true>);
+        else                  launchEdge(triIn90W8K<false, false, InEdgeParams, false, false>);
       }
       return;
     }
@@ -1471,18 +1472,18 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   };
   const bool gate = t2 != nullptr;
 #ifdef LF_EF2_BUILD
-  static const bool fastLn = true;
+  constexpr bool fastLn = true;
 #else
-  static const bool fastLn = false;
+  constexpr bool fastLn = false;
 #endif
 #define T90_LAUNCH(M, Z, G) launch(triIn90K<M, Z, G>, smemOf<Z>())
   if (f8 && w8s) { if (mask) launch(triIn90W8K<true, true>, smemW8<true>()); else launch(triIn90W8K<false, true>, smemW8<true>()); }
   else if (f8 && !mask && sms == 114 && n >= 300) {
-    if (fastLn) launch(triIn90W8K<false, false, Params, true, true>, smemW8<false>());
-    else        launch(triIn90W8K<false, false, Params, true, false>, smemW8<false>());
+    if constexpr (fastLn) launch(triIn90W8K<false, false, Params, true, true>, smemW8<false>());
+    else                  launch(triIn90W8K<false, false, Params, true, false>, smemW8<false>());
   } else if (f8) {
-    if (mask) { if (fastLn) launch(triIn90W8K<true, false, Params, false, true>, smemW8<false>()); else launch(triIn90W8K<true, false, Params, false, false>, smemW8<false>()); }
-    else      { if (fastLn) launch(triIn90W8K<false, false, Params, false, true>, smemW8<false>()); else launch(triIn90W8K<false, false, Params, false, false>, smemW8<false>()); }
+    if (mask) { if constexpr (fastLn) launch(triIn90W8K<true, false, Params, false, true>, smemW8<false>()); else launch(triIn90W8K<true, false, Params, false, false>, smemW8<false>()); }
+    else      { if constexpr (fastLn) launch(triIn90W8K<false, false, Params, false, true>, smemW8<false>()); else launch(triIn90W8K<false, false, Params, false, false>, smemW8<false>()); }
   }
   else if (z16) {
     if (gate) { if (mask) T90_LAUNCH(true, false, true); else T90_LAUNCH(false, false, true); }
