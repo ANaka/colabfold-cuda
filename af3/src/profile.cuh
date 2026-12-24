@@ -1,5 +1,5 @@
 // --profile: CUPTI's activity API records every kernel's start and end on the device; a table
-// of GPU time by kernel name (and the share of the wall the device was busy) for the warm fold.
+// of summed time by name and the fraction of the first-to-last span covered by at least one recorded kernel.
 // CUPTI is LOADED when --profile asks for it (dlopen), never linked: a fold needs no CUPTI, and a prebuilt binary
 // (the wheel) must not depend on a library only the profiler reads.
 #pragma once
@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace prof {
 inline CUptiResult (*getNextRecord)(uint8_t*, size_t, CUpti_Activity**) = nullptr;
@@ -15,8 +16,11 @@ inline CUptiResult (*registerCallbacks)(CUpti_BuffersCallbackRequestFunc, CUpti_
 inline CUptiResult (*enable)(CUpti_ActivityKind) = nullptr;
 inline CUptiResult (*flushAll)(uint32_t) = nullptr;
 inline std::map<std::string, std::pair<double, int>> byName;   // name -> (ns, calls)
-inline uint64_t first = UINT64_MAX, last = 0; inline double busy = 0;
-inline bool on = false;
+inline std::vector<std::pair<uint64_t, uint64_t>> intervals;
+inline double summed = 0;
+inline size_t untimed = 0;
+inline CUptiResult (*getDropped)(CUcontext, uint32_t, size_t*) = nullptr;
+inline bool on = false, partial = false;
 inline void CUPTIAPI bufferRequested(uint8_t** buffer, size_t* size, size_t* maxRecords) {
   *size = 8 << 20; *buffer = (uint8_t*)aligned_alloc(8, *size); *maxRecords = 0;
 }
@@ -29,16 +33,22 @@ inline std::string shortName(const char* mangled) {
 }
 inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_t, size_t validSize) {
   CUpti_Activity* record = nullptr;
-  while (getNextRecord(buffer, validSize, &record) == CUPTI_SUCCESS) {
+  CUptiResult status;
+  while ((status = getNextRecord(buffer, validSize, &record)) == CUPTI_SUCCESS) {
     if (record->kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL || record->kind == CUPTI_ACTIVITY_KIND_KERNEL) {
       auto* k = (CUpti_ActivityKernel5*)record;
       if (!on) continue;
       auto& e = byName[shortName(k->name)];
-      e.first += (double)(k->end - k->start); e.second += 1;
-      busy += (double)(k->end - k->start);
-      first = std::min<uint64_t>(first, k->start); last = std::max<uint64_t>(last, k->end);
+      ++e.second;
+      // CUPTI uses (0, 0) for an unavailable timestamp. Count the call without extending the span.
+      const uint64_t start = k->start, end = k->end;
+      if (!end || end < start) { ++untimed; continue; }
+      const double ns = (double)(end - start);
+      e.first += ns; summed += ns;
+      intervals.emplace_back(start, end);
     }
   }
+  if (on && status != CUPTI_ERROR_MAX_LIMIT_REACHED) partial = true;
   free(buffer);
 }
 inline void init() {
@@ -52,21 +62,43 @@ inline void init() {
   registerCallbacks = (decltype(registerCallbacks))dlsym(lib, "cuptiActivityRegisterCallbacks");
   enable = (decltype(enable))dlsym(lib, "cuptiActivityEnable");
   flushAll = (decltype(flushAll))dlsym(lib, "cuptiActivityFlushAll");
+  getDropped = (decltype(getDropped))dlsym(lib, "cuptiActivityGetNumDroppedRecords");
   if (!getNextRecord || !registerCallbacks || !enable || !flushAll) { fprintf(stderr, "--profile: this CUPTI lacks the activity API\n"); lfExit(1); }
   registerCallbacks(bufferRequested, bufferCompleted);
   enable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
 }
-inline void start() { flushAll(0); byName.clear(); busy = 0; first = UINT64_MAX; last = 0; on = true; }
+inline void start() {
+  partial = flushAll(0) != CUPTI_SUCCESS;
+  // Reading the global counter resets it. Discard drops before this profiling window.
+  size_t ignored = 0;
+  if (getDropped && getDropped(nullptr, 0, &ignored) != CUPTI_SUCCESS) partial = true;
+  byName.clear(); intervals.clear(); summed = 0; untimed = 0; on = true;
+}
 inline void stop(int top = 25) {
   CK(cudaDeviceSynchronize());
-  flushAll(0);
+  if (flushAll(0) != CUPTI_SUCCESS) partial = true;
   on = false;
+  size_t dropped = 0;
+  if (getDropped && getDropped(nullptr, 0, &dropped) != CUPTI_SUCCESS) partial = true;
+  if (partial) fprintf(stderr, "--profile: partial trace due to a CUPTI activity error\n");
+  if (dropped) fprintf(stderr, "--profile: partial trace, CUPTI dropped %zu activity records\n", dropped);
   std::vector<std::pair<std::string, std::pair<double, int>>> rows(byName.begin(), byName.end());
   std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.second.first > b.second.first; });
-  double span = last > first ? (double)(last - first) : 1;
-  printf("GPU kernel time %.1f ms over a %.1f ms span (%.0f%% busy):\n", busy / 1e6, span / 1e6, 100 * busy / span);
+  // Records can arrive out of order. Count overlap once for busy time, once per kernel for the table.
+  std::sort(intervals.begin(), intervals.end());
+  uint64_t covered = 0, last = 0;
+  for (auto [start, end] : intervals) if (end > last) {
+    covered += end - std::max(last, start);
+    last = end;
+  }
+  const double span = intervals.empty() ? 0 : (double)(last - intervals.front().first);
+  if (untimed) fprintf(stderr, "--profile: skipped timing for %zu kernel calls without valid timestamps\n", untimed);
+  if (span)
+    printf("GPU kernel time %.1f ms over a %.1f ms span (%.0f%% busy):\n", summed / 1e6, span / 1e6, 100. * covered / span);
+  else
+    printf("GPU kernel time %.1f ms (coverage unavailable):\n", summed / 1e6);
   for (int i = 0; i < (int)rows.size() && i < top; ++i)
-    printf("  %8.2f ms %5.1f%% %7d  %s\n", rows[i].second.first / 1e6, 100 * rows[i].second.first / busy,
+    printf("  %8.2f ms %5.1f%% %7d  %s\n", rows[i].second.first / 1e6, summed ? 100 * rows[i].second.first / summed : 0.,
            rows[i].second.second, rows[i].first.c_str());
 }
 }  // namespace prof
