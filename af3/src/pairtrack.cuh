@@ -2604,6 +2604,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         static const bool q8on = true;
         if (fl90::GATE_OUT.want && (q8on || fl90::q16PreWant(n, heads, D, false))) fl90::GATE_OUT.qs = 1.f / sqrtf((float)D) * LOG2E;
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
+        // (sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From 240 tokens: a grid
+        // row's last tile is padded to 16 keys, which cost more than the pass at 161, 209 and 225 on an RTX PRO 4000)
+        bool vtDone = f8 && LF_GRID_VT16 && ccMajor() == 12 && Wd == 128 && n >= 240;
+        uint8_t* vt8 = vtDone ? scratch<uint8_t>("attn.vt8", rows * Wd * ((n + 63) / 64 * 64)) : nullptr;
         if (fusedRowGin && whole) {
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
@@ -2633,17 +2637,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           gout90::FUSE_GIN = {};
         } else if (whole &&     // (a small pair, every row in this chunk: the projection in warp sets)
             gridInSets(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), gateBias ? gateBias - 3 * C : nullptr,
-                       qkvgOut, n, pairs, tr, Wh(wb), bias, heads, stride, kv8, C, 4 * Wd, tr && swapBias)) {}
+                       qkvgOut, n, pairs, tr, Wh(wb), bias, heads, stride, kv8, C, 4 * Wd, tr && swapBias)) vtDone = false;
         else if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
-                    false, nullptr, r0 * n, r0 * n + prs);
-        else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
+                    false, vt8, r0 * n, r0 * n + prs);
+        else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, false, vt8);
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && (!outBias || gridbias90::enabled()) && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&
                                       fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && lfmath::allowApprox() &&
                                       gout90::canConsumeGatherE8(n, tr, outBias != nullptr, gateBias != nullptr);
         fl90::GATE_OUT.gatherE8 = false;
-        if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
+        if (f8) flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
         if (gout90::FUSE_GIN.want) {
           if (!tr && whole && fl90::GATE_OUT.want && fl90::GATE_OUT.att && !f8 && PAIR16 && (!outBias || gridbias90::enabled())) {

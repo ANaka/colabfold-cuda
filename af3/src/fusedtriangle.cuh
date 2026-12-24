@@ -1034,7 +1034,8 @@ constexpr int gridInMinB(int C, int WARPS, int NCI, int MT) {
        : (((WARPS == 8 && NCI == 64 && MT == 1) || (WARPS == 4 && NCI == 32 && MT == 2)) && (C == 128 || C == 64)) ? 2 : 1;
 }
 template <int C, int NQ, int WARPS, class PT = float, int NCI = 64, int MT = 1,
-          int MINB = gridInMinB(C, WARPS, NCI, MT), bool HACC = false>
+          int MINB = gridInMinB(C, WARPS, NCI, MT), bool HACC = false,
+          bool VT16 = false>   // VT16 (with vt8, whole grid rows): a tile's 16 rows are 16 aligned keys of one grid row, so v is stored 16 bytes at a time
 __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, NCI, C))) gridInK(const float* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wq, half* __restrict__ out, int n, size_t q0,
     size_t rows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap,
@@ -1055,6 +1056,17 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
   half* Wbs = Wst;                                                 // [C][24], the bias projection (reuses Wst after chunks)
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   size_t row0 = (size_t)blockIdx.x * R;
+  static_assert(!VT16 || (MT == 1 && NCI == 64), "VT16: one 16-row tile a warp, 64 columns a stage");
+  // the first row of 16-row tile t of the block, and how many of its rows are there (VT16: a grid row's last tile is short)
+  auto tileAt = [&](int t, int& len) -> size_t {
+    len = 16;
+    if constexpr (VT16) {
+      const unsigned T = blockIdx.x * (unsigned)(R / 16) + t, per = ((unsigned)n + 15) / 16, gr = T / per, p0 = (T - gr * per) * 16;
+      if (p0 + 16 > (unsigned)n) len = n - p0;
+      return (size_t)gr * n + p0;
+    } else return row0 + t * 16;
+  };
+  int tileLen; const size_t tile0 = tileAt(warp, tileLen);
   constexpr int ITER = (C * (NC / 8) + NTH - 1) / NTH;
   const int k0 = (int)threadIdx.x / (NC / 8), c0 = ((int)threadIdx.x % (NC / 8)) * 8;
   const int wOff0 = k0 * LDW + c0;
@@ -1078,7 +1090,9 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
   for (int mt = 0; mt < MT; ++mt) {
     if (mt > 0) __syncthreads();
     lnRowsToShared<C, XR, WARPS, PT>(pair, [&](int r) {
-        size_t q = row0 + (MT == 1 ? r : ((r >> 4) * MT + mt) * 16 + (r & 15));
+        size_t q;
+        if constexpr (VT16) { int len; q = tileAt(r >> 4, len) + (r & 15); if ((r & 15) >= len) return (size_t)SIZE_MAX; }
+        else q = row0 + (MT == 1 ? r : ((r >> 4) * MT + mt) * 16 + (r & 15));
         if (q >= rows) return (size_t)SIZE_MAX;
         size_t Q = q0 + q;
         if (!tr) return Q;
@@ -1098,7 +1112,9 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
   const int chunks = NQ / NC;
   const size_t wRows = (whi < rows ? whi : rows) - wlo;
   // a block of rows wholly outside the window: its LN'd rows to the bias alone (block-uniform, so its barriers are)
-  if (row0 >= wlo + wRows || row0 + R <= wlo) {
+  size_t blk0 = row0, blk1 = row0 + R;
+  if constexpr (VT16) { int len; blk0 = tileAt(0, len); blk1 = tileAt(R / 16 - 1, len) + 16; }
+  if (blk0 >= wlo + wRows || blk1 <= wlo) {
     if (!bias) return;
     cpWait<0>();
     __syncthreads();
@@ -1217,10 +1233,10 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
         }
       }
       __syncwarp();
-      size_t tileRow0 = row0 + (warp * MT + mt) * 16;
+      size_t tileRow0 = VT16 ? tile0 : row0 + (warp * MT + mt) * 16;
       if constexpr (HACC) {     // (here, before e4m3's saturation or a gate's sigmoid could hide an Inf or a NaN)
-        const auto live = [&](size_t row) { return row < rows && row >= wlo && row - wlo < wRows; };
-        const bool a = live(tileRow0 + g), b = live(tileRow0 + g + 8);
+        const auto live = [&](int r) { const size_t row = tileRow0 + r; return row < rows && row >= wlo && row - wlo < wRows && (!VT16 || r < tileLen); };
+        const bool a = live(g), b = live(g + 8);
         uint32_t ca = 0u, cb = 0u, zero = 0u;      // 0 x a finite value adds nothing, 0 x an Inf or a NaN leaves a NaN there: an instruction for two values
         asm volatile("" : "+r"(zero));
 #pragma unroll
@@ -1231,7 +1247,34 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
         const bool bad = (a && (ca & 0x7FFF7FFFu)) || (b && (cb & 0x7FFF7FFFu));
         if (bad && pvOvf) atomicExch(pvOvf, 1u);
       }
-      if (kv8 && j * NC >= WQ && j * NC < 3 * WQ) {        // k or v: e4m3, 8 bytes a lane
+      if (VT16 && j * NC >= 2 * WQ && j * NC < 3 * WQ) {
+        // v: a lane takes two columns down the tile's 16 keys, vtPerm64's order - word w is keys 2w, 2w+1, 2w+8, 2w+9
+        if (tile0 < rows && tile0 >= wlo && tile0 - wlo < wRows) {
+          const unsigned nk = ((unsigned)n + 63u) & ~63u, tr0 = (unsigned)(tile0 - wlo), gr = tr0 / (unsigned)n, p0 = tr0 - gr * (unsigned)n;
+          uint32_t b[16];
+#pragma unroll
+          for (int i = 0; i < 16; ++i) {
+            const uint32_t x = *reinterpret_cast<const uint32_t*>(Ys + i * LDW + lane * 2);
+            __half2_raw f; f.x = (unsigned short)(x & 0xFFFF); f.y = (unsigned short)(x >> 16);
+            b[i] = i < tileLen ? (uint32_t)__nv_cvt_halfraw2_to_fp8x2(f, __NV_SATFINITE, __NV_E4M3) : 0u;
+          }
+          uint32_t w0[4], w1[4];
+#pragma unroll
+          for (int w = 0; w < 4; ++w) {
+            const uint32_t x0 = b[2 * w], x1 = b[2 * w + 1], x2 = b[2 * w + 8], x3 = b[2 * w + 9];
+            w0[w] = (x0 & 0xFF) | (x1 & 0xFF) << 8 | (x2 & 0xFF) << 16 | (x3 & 0xFF) << 24;
+            w1[w] = (x0 >> 8 & 0xFF) | (x1 >> 8 & 0xFF) << 8 | (x2 >> 8 & 0xFF) << 16 | (x3 >> 8 & 0xFF) << 24;
+          }
+          uint8_t* col = vt8 + ((size_t)gr * WQ + (j * NC) % WQ + lane * 2) * nk;
+          *reinterpret_cast<uint4*>(col + p0) = make_uint4(w0[0], w0[1], w0[2], w0[3]);
+          *reinterpret_cast<uint4*>(col + nk + p0) = make_uint4(w1[0], w1[1], w1[2], w1[3]);
+          if (p0 + 16 >= (unsigned)n)                  // (a grid row's last tile zeroes the padding)
+            for (unsigned q = p0 + 16; q < nk; q += 16) {
+              *reinterpret_cast<uint4*>(col + q) = make_uint4(0, 0, 0, 0);
+              *reinterpret_cast<uint4*>(col + nk + q) = make_uint4(0, 0, 0, 0);
+            }
+        }
+      } else if (kv8 && j * NC >= WQ && j * NC < 3 * WQ) {        // k or v: e4m3, 8 bytes a lane
         const bool isV = j * NC >= 2 * WQ;
         uint8_t* dst = kv8 + (isV ? wRows * WQ : (size_t)0) + (j * NC) % WQ;
         auto e2 = [](uint32_t h) -> uint32_t {
@@ -1242,7 +1285,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
         for (int i = 0; i < 16 * (NC / 8) / 32; ++i) {
           int r = i * (32 / (NC / 8)) + lane / (NC / 8), c = (lane % (NC / 8)) * 8;
           size_t row = tileRow0 + r;
-          if (row < rows && row >= wlo && row - wlo < wRows) {
+          if (row < rows && row >= wlo && row - wlo < wRows && (!VT16 || r < tileLen)) {
             row -= wlo;
             uint4 h = *reinterpret_cast<const uint4*>(Ys + r * LDW + c);
             uint2 v8 = make_uint2(e2(h.x) | e2(h.y) << 16, e2(h.z) | e2(h.w) << 16);
@@ -1265,7 +1308,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
         for (int i = 0; i < 16 * (NC / 8) / 32; ++i) {
           int r = i * (32 / (NC / 8)) + r_base;
           size_t row = tileRow0 + r;
-          if (row < rows && row >= wlo && row - wlo < wRows)
+          if (row < rows && row >= wlo && row - wlo < wRows && (!VT16 || r < tileLen))
             *reinterpret_cast<uint4*>(out + (row - wlo) * NQ + j * NC + c_out) = *reinterpret_cast<const uint4*>(Ys + r * LDW + c_out);
         }
       }
@@ -1330,8 +1373,8 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
         }
         __syncwarp();
         int r = lane & 15;
-        size_t q = row0 + (warp * MT + mt) * 16 + r;
-        if (q < rows) {
+        size_t q = (VT16 ? tile0 : row0 + (warp * MT + mt) * 16) + r;
+        if (q < rows && (!VT16 || r < tileLen)) {
           unsigned Q = (unsigned)(q0 + q), qa = Q / (unsigned)n, qb = Q - qa * (unsigned)n;
           size_t base = (size_t)qa * stride + qb, hStep = (size_t)n * stride;
           for (int h = lane >> 4; h < heads; h += 2) bias[h * hStep + base] = Ys[h * 20 + r];
@@ -1340,11 +1383,11 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
     } else {
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
-        size_t r0 = row0 + (warp * MT + mt) * 16 + g;
+        size_t r0 = (VT16 ? tile0 : row0 + (warp * MT + mt) * 16) + g;
 #pragma unroll
         for (int half8 = 0; half8 < 2; ++half8) {
           size_t q = r0 + half8 * 8;
-          if (q >= rows) continue;
+          if (q >= rows || (VT16 && g + half8 * 8 >= tileLen)) continue;
           unsigned Q = (unsigned)(q0 + q), qa = Q / (unsigned)n, qb = Q - qa * (unsigned)n;
           unsigned a = tr ? qb : qa, b = tr ? qa : qb;               // p = (a, b)
           size_t i = swap ? b : a, jj = swap ? a : b;
@@ -1919,31 +1962,51 @@ inline unsigned* gridInOvf() {
 }
 #endif
 // the launchers on raw pointers (AF2 calls these with its own weights and biases), then AF3's by name
+#ifndef LF_GRID_VT16
+#define LF_GRID_VT16 1
+#endif
 template <int WARPS, int NCI = 64, int C = 128, int MT = 1>
 void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
               int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap,
               uint8_t* kv8 = nullptr, uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX) {
-  constexpr int NQ = 4 * C, R = 16 * WARPS * MT;
+  constexpr int NQ = 4 * C, R = 16 * WARPS * MT, MB = gridInMinB(C, WARPS, NCI, MT);
   size_t smem = gridInSmem(WARPS, NCI, C);
+  // v in flash8's transposed form, 16 bytes at a time (whole grid rows, each padded to 16 keys)
+  constexpr bool V16 = LF_GRID_VT16 && C == 128 && WARPS == 8 && NCI == 64 && MT == 1;
+  const bool vt16 = V16 && vt8 && kv8 && ccMajor() == 12 && n >= 240 && q0 % n == 0 && rows % n == 0 && wlo % n == 0;
+  const unsigned blocksIn = vt16 ? (unsigned)((rows / n * (((size_t)n + 15) / 16) + WARPS - 1) / WARPS) : (unsigned)((rows + R - 1) / R);
 #if LF_GRID_IN_H16
   if constexpr (MT == 1) {
     unsigned* ovf = ccOf() == 120 && lfmath::allowApprox() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD ? gridInOvf() : nullptr;
     if (ovf) {
       fl90::PV_HACC_USED = true;
-      constexpr int MB = gridInMinB(C, WARPS, NCI, MT);
       WITH_PAIR_T(
+        if constexpr (V16) if (vt16) {
+          static LF_TLS bool attrHV = false;
+          if (!attrHV) { smemAttr((gridInK<C, NQ, WARPS, PT, NCI, MT, MB, true, true>), (int)smem); attrHV = true; }
+          gridInK<C, NQ, WARPS, PT, NCI, MT, MB, true, true><<<blocksIn, 32 * WARPS, smem, STREAM>>>(
+            pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi, ovf);
+          return;
+        }
         static LF_TLS bool attrH = false;
         if (!attrH) { smemAttr((gridInK<C, NQ, WARPS, PT, NCI, MT, MB, true>), (int)smem); attrH = true; }
-        gridInK<C, NQ, WARPS, PT, NCI, MT, MB, true><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+        gridInK<C, NQ, WARPS, PT, NCI, MT, MB, true><<<blocksIn, 32 * WARPS, smem, STREAM>>>(
           pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi, ovf));
       return;
     }
   }
 #endif
   WITH_PAIR_T(
+    if constexpr (V16) if (vt16) {
+      static LF_TLS bool attr16 = false;
+      if (!attr16) { smemAttr((gridInK<C, NQ, WARPS, PT, NCI, MT, MB, false, true>), (int)smem); attr16 = true; }
+      gridInK<C, NQ, WARPS, PT, NCI, MT, MB, false, true><<<blocksIn, 32 * WARPS, smem, STREAM>>>(
+        pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi);
+      return;
+    }
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((gridInK<C, NQ, WARPS, PT, NCI, MT>), (int)smem); attr = true; }
-    gridInK<C, NQ, WARPS, PT, NCI, MT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+    gridInK<C, NQ, WARPS, PT, NCI, MT><<<blocksIn, 32 * WARPS, smem, STREAM>>>(
       pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi));
 }
 inline size_t gridOutSmem(int warps, int C = 128) { return (size_t)C * (C + 8) * 2 + (size_t)16 * warps * (C + 8) * 2; }
