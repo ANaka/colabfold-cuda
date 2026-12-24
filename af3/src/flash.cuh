@@ -1766,6 +1766,12 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
   *reinterpret_cast<uint2*>(V8 + p * W + c) = make_uint2(e4m3x2(v.x) | e4m3x2(v.y) << 16, e4m3x2(v.z) | e4m3x2(v.w) << 16);
 #endif
 }
+// flash8's one barrier a tile and staged 16-byte epilogue: sm_120 only (an L40S's trunk was 0.5-1% slower with the epilogue)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#define F8_STAGED 1
+#else
+#define F8_STAGED 0
+#endif
 template <int WARPS, int BK, int MT, int RR, bool SPEC = false>
 __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
     const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
@@ -1844,8 +1850,15 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
   issue(0, 0);
   for (int tile = 0; tile < tiles; ++tile) {
     int st = tile & 1;
+#if F8_STAGED
+    // (one barrier a tile: past it every warp is done with the tile before, so its stage can take the next one)
+    cpWait<0>();
+    __syncthreads();
+    if (tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1);
+#else
     if (tile + 1 < tiles) { issue((tile + 1) * BK, st ^ 1); cpWait<1>(); } else cpWait<0>();
     __syncthreads();
+#endif
     const uint8_t* Ks = Kst(st); const uint8_t* Vs = Vst(st); const half* Bs = Bst(st);
     uint32_t sh[MT][BK / 8][2];                                        // the scores, starting from the bias
 #pragma unroll
@@ -1937,8 +1950,12 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
         for (int mt = 0; mt < MT; ++mt) { mma8f(o[mt][et], pa[mt], vb[0], vb[1]); mma8f(o[mt][et + 1], pa[mt], vb[2], vb[3]); }
       }
     }
+#if !F8_STAGED
     __syncthreads();
+#endif
   }
+#if F8_STAGED
+  __syncthreads();
   // out = O / l * sigmoid(gate): a warp stages its rows' O / l in the stages' memory (free after the last tile), then a
   // lane loads the gate and stores the output 16 bytes at a time - floats, so nothing is rounded twice
   constexpr int ES = D * 4 + 32, EW = 16 * ES;                         // (32 bytes of padding a row, against bank conflicts)
@@ -1971,6 +1988,28 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     }
     __syncwarp();
   }
+#else
+  // out = O / l * sigmoid(gate)
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
+    float l0 = lsum[mt][0], l1 = lsum[mt][2];
+#pragma unroll
+    for (int et = 0; et < D / 8; ++et) {
+      int e = et * 8 + tig * 2;
+      if (live && i0 < n) {
+        float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i0 * (4 * W) + 3 * W + e));
+        *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
+          __floats2half2_rn(o[mt][et][0] / l0 / (1.f + __expf(-a.x)), o[mt][et][1] / l0 / (1.f + __expf(-a.y)));
+      }
+      if (live && i1 < n) {
+        float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i1 * (4 * W) + 3 * W + e));
+        *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) =
+          __floats2half2_rn(o[mt][et][2] / l1 / (1.f + __expf(-a.x)), o[mt][et][3] / l1 / (1.f + __expf(-a.y)));
+      }
+    }
+  }
+#endif
 #endif
 }
 // GeForce Blackwell (sm_120 RTX 5090 / sm_121 GB10): f16-accum P@V + lsum flash8 (--approx only).
