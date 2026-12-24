@@ -150,9 +150,10 @@ __global__ void __launch_bounds__(NTHR, 1) gluTc(const __grid_constant__ Params 
             const __nv_bfloat162 h = __floats2bfloat162_rn(a0 * sigm(a0) * b0, a1 * sigm(a1) * b1);
             w[e / 2] = *reinterpret_cast<const uint32_t*>(&h);
           }
-          if (in)
+          if (in) {
 #pragma unroll
             for (int u = 0; u < 4; ++u) reinterpret_cast<uint4*>(o + 32 * j)[u] = make_uint4(w[4 * u], w[4 * u + 1], w[4 * u + 2], w[4 * u + 3]);
+          }
         }
       }
       asm volatile("barrier.cta.sync 1, 128;" ::: "memory");     // (the sums and betas are the next group's from here)
@@ -386,12 +387,13 @@ __global__ void __launch_bounds__(TRI_NTHR, 1) triWideTc(const __grid_constant__
           for (int bit = 1; bit < 32; bit <<= 1) {
             const bool up = lane & bit;
 #pragma unroll
-            for (int q0 = 0; q0 < 32; ++q0) if (!(q0 & bit))
+            for (int q0 = 0; q0 < 32; ++q0) if (!(q0 & bit)) {
 #pragma unroll
               for (int e = 0; e < 4; ++e) {
                 const uint32_t got = __shfl_xor_sync(0xffffffffu, up ? w[q0][e] : w[q0 | bit][e], bit);
                 if (up) w[q0][e] = got; else w[q0 | bit][e] = got;
               }
+            }
           }
           // (now piece `lane` of every row of the warp's 32)
           if (c0 + 8 * lane >= p.C || i >= p.np) continue;
