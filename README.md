@@ -120,14 +120,17 @@ that once:
   ```
 
   `./cf-af2 --batch=lines.txt --model=model_1_multimer_v3` folds them on one warm process, each line featurised
-  while the ones before it fold. Each output is byte-identical to folding that line alone. A line that cannot be
-  read or featurised is reported by its line number and skipped; the rest fold, and the batch exits 1.
+  while the ones before it fold (a few lines ahead at most, each line's input removed once it is folded). Each output
+  is byte-identical to folding that line alone. A line that cannot be read or featurised is reported by its line
+  number and skipped; the rest fold, and the batch exits 1. `--frames` goes on the lines it is for, a folder each.
 - `--serve=<dir>` stays up with the model's weights on the device. Each `./cf-<port> --server=<dir> --job=...
   --out=...` then featurises its input, hands it to the server, waits, and exits with the server's status: about 0.1-0.4 s a
   command for a small protein, and byte-identical to a cold fold.
 - A batch line and a served job may set the same settings: the ones that change a fold but not the loaded model
   (`--seed`, `--steps`, `--samples`, `--recycles`, sampler flags and the like - each port's `--help` lists its own).
-  Anything else, another model or precision, or a server of another port is refused by name.
+  Anything else, another model or precision, or a server of another port is refused by name. A served job's
+  `--no-fp8` (or BioEmu2's `--fp8`) is taken where the server already folds that way and refused otherwise; the
+  server's own `--seed` is every job's that names none, over the job's `modelSeeds`, as in a single fold.
 
 ## Speed
 
