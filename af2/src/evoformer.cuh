@@ -10,6 +10,7 @@
 #include "fp8pair.cuh"
 #include "dropout.cuh"
 #include "msatr90.cuh"     // (Hopper: the MSA transition fused, from the emitted LayerNorm)
+#include "msatr90_fp8.cuh" // (Hopper: FP8 MSA transition fused, from the emitted e4m3 LayerNorm)
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -907,9 +908,12 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
     size_t chunk = std::min(rows, std::max<size_t>(32768, ((size_t)128 << 20) / (2 * (size_t)(I + 8))));
     // (on sm_12x the MSA16 stack's MSA transition in one kernel, af3's fusedTransitionSplit256: 2.41 -> 2.00 ms a
     // call at 1,000 residues x 508 rows on an RTX PRO 6000; slower on an A100, which keeps the two GEMMs below)
-    // (the FP8 tensor cores' one-kernel form first, fp8msa.cuh: the LN'd rows as the column attention emitted them)
-    if (MSA16 && !MSA16_HALF && C == 256 && I == 4 * C && f8m::on() &&
-        f8m::transition256(T + "#" + std::to_string(blk), x, (const f8m::F8*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows), rows, I,
+    // (the FP8 tensor cores' one-kernel form first, fp8msa.cuh: take the emitted e4m3 LN once so Hopper msatr90f8 /
+    // the cuBLASLt fallback below still receives it when transition256 declines)
+    const bool msa16F8 = MSA16 && !MSA16_HALF && C == 256 && I == 4 * C && f8m::on();
+    const f8m::F8* emittedF8 = msa16F8 ? (const f8m::F8*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows) : nullptr;
+    if (msa16F8 &&
+        f8m::transition256(T + "#" + std::to_string(blk), x, emittedF8, rows, I,
                            P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                            PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                            P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
@@ -927,11 +931,14 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
       // the FP8 tensor cores' form (fp8msa.cuh): both layers e4m3 x e4m3, the intermediate e4m3 at MID_SCALE, the residual bf16
       if constexpr (BF) if (f8m::on()) {
         using f8m::F8;
-        const F8* emitted = (const F8*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows);
-        F8* xh8 = scratch<F8>("ftr.xn8", chunk * C);
-        F8* mid8 = scratch<F8>("ftr.mid8", chunk * (size_t)I * 2);     // (twice its size: an e4m3 output's unread 16-bit C layout)
+        const F8* emitted = emittedF8;
         const f8m::W& w1 = f8m::weight(T + "#" + std::to_string(blk) + "/w1", PH(T + "/transition1/weights", blk), C, I);
         const f8m::W& w2 = f8m::weight(T + "#" + std::to_string(blk) + "/w2", PH(T + "/transition2/weights", blk), I, C);
+        if (msatr90f8::run(reinterpret_cast<__nv_bfloat16*>(x16), emitted, rows, w1, w2,
+                           P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+          return;
+        F8* xh8 = scratch<F8>("ftr.xn8", chunk * C);
+        F8* mid8 = scratch<F8>("ftr.mid8", chunk * (size_t)I * 2);     // (twice its size: an e4m3 output's unread 16-bit C layout)
         const float* b1 = f8m::scaledBias(P(T + "/transition1/bias", blk), I, f8m::MID_SCALE);
         for (size_t r0 = 0; r0 < rows; r0 += chunk) {
           size_t r = std::min(chunk, rows - r0);
@@ -2245,6 +2252,10 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
             bf16Of(w2, (size_t)(I + 8) * C);
             biasForBf16(P(S + "msa_transition/transition1/bias", b), I);
             if (!f8m::on()) msatr90::warm(PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b), C, I);
+            else if (msatr90f8::on() && C == 256 && I == 1024) {
+              f8m::weight(S + "msa_transition#" + std::to_string(b) + "/w1", PH(S + "msa_transition/transition1/weights", b), C, I);
+              msatr90f8::warm(f8m::weight(S + "msa_transition#" + std::to_string(b) + "/w2", PH(S + "msa_transition/transition2/weights", b), I, C));
+            }
           }
         }
       }
