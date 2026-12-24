@@ -52,6 +52,239 @@ inline const half* transitionW1Tiles(const half* W1, int C, int I, int NC) {
   return tiles[{W1, NC}] = out;
 }
 
+#ifndef LF_FTRANS16H_SM12
+#define LF_FTRANS16H_SM12 1
+#endif
+#if LF_FTRANS16H_SM12
+// GeForce Blackwell (sm_120 RTX 5090 / sm_121 GB10): 2x-rate HMMA.16816.F16 SwiGLU pair transition (--approx only).
+// 8 warps/blk x 2 blk/SM = 16 warps/SM (48 KB dynamic SMEM overlapping LN Xs with 2x24 KB NC=32 weight stages),
+// double-buffered ldsm4t pipelines, 5-op tanh.approx.f16x2 0.125*silu(a)*b pre-scale + 8x epilogue rescale with
+// non-finite check wired to fl90::pvOvfDev(). --define=LF_FTRANS16H_SM12=0 restores base bit-exact.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+__device__ __forceinline__ void fth12Cp16(uint32_t dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+}
+__device__ __forceinline__ void fth12Ldsm4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr) : "memory");
+}
+__device__ __forceinline__ void fth12Ldsm4t(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr) : "memory");
+}
+__device__ __forceinline__ void fth12MmaH(uint32_t& d0, uint32_t& d1, const uint32_t* a,
+                                          uint32_t b0, uint32_t b1, uint32_t c0, uint32_t c1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};"
+               : "=r"(d0), "=r"(d1)
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(c0), "r"(c1));
+}
+// 0.125 * silu(a) * b in f16x2 (0x3800 = 0.5h, 0x3000 = 0.125h -> 8x FP16 headroom on both pa and W2 acc).
+__device__ __forceinline__ uint32_t fth12Swiglu8(uint32_t a, uint32_t b) {
+  uint32_t r;
+  asm("{\n\t.reg .b32 h, th, s, bs;\n\t"
+      "mul.f16x2 h, %1, %3;\n\t"
+      "tanh.approx.f16x2 th, h;\n\t"
+      "fma.rn.f16x2 s, h, th, h;\n\t"
+      "mul.f16x2 bs, %2, %4;\n\t"
+      "mul.f16x2 %0, s, bs;\n\t}"
+      : "=r"(r) : "r"(a), "r"(b), "r"(0x38003800u), "r"(0x30003000u));
+  return r;
+}
+__device__ __forceinline__ float fth12WarpSum(float v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+__device__ __forceinline__ void fth12Issue(uint32_t st, const half* __restrict__ W1t, const half* __restrict__ W2,
+                                           int I, int j, int tid) {
+  constexpr int NC = 32, W1B = 128 * NC * 2;
+  const size_t src0 = (size_t)j * 128 * NC;
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    const int idx = tid + q * 256;
+    const size_t so = src0 + (size_t)idx * 8;
+    const int k1 = idx >> 2, c1 = (idx & 3) * 8;
+    const uint32_t d1 = st + 2u * (uint32_t)stageSw<NC>(k1, c1);
+    fth12Cp16(d1, W1t + so);
+    fth12Cp16(d1 + W1B, W1t + (size_t)128 * I + so);
+    const int k2 = idx >> 4, c2 = (idx & 15) * 8;
+    fth12Cp16(st + 2 * W1B + 2u * (uint32_t)w2Sw<128>(k2, c2), W2 + so);
+  }
+  cpCommit();
+}
+#endif
+
+template <class PT>
+__global__ void __launch_bounds__(256, 2)
+fusedTransitionH16Sm12K(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+                        const half* __restrict__ W1t, const half* __restrict__ W2, size_t rows, int I,
+                        unsigned* __restrict__ pvOvf) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+  constexpr int C = 128, NC = 32, W1B = C * NC * 2, STAGE = 3 * W1B;
+  static_assert(2 * STAGE == 49152 && (size_t)8 * 16 * C * 2 <= 2 * STAGE, "48 KB dynamic smem for 2 blk/SM");
+  extern __shared__ __align__(16) unsigned char ft16hSm[];
+  const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5, l15 = lane & 15;
+  const uint32_t sb = (uint32_t)__cvta_generic_to_shared(ft16hSm);
+  const size_t row0 = (size_t)blockIdx.x * 128 + (size_t)warp * 16;
+  const bool warpLive = row0 < rows;
+
+  if (warpLive) {
+    const float s0 = lnScale[lane * 4 + 0], s1 = lnScale[lane * 4 + 1];
+    const float s2 = lnScale[lane * 4 + 2], s3 = lnScale[lane * 4 + 3];
+    const float o0 = lnOffset[lane * 4 + 0], o1 = lnOffset[lane * 4 + 1];
+    const float o2 = lnOffset[lane * 4 + 2], o3 = lnOffset[lane * 4 + 3];
+#pragma unroll 4
+    for (int i = 0; i < 16; ++i) {
+      const size_t r = row0 + i;
+      uint32_t p0 = 0u, p1 = 0u;
+      if (r < rows) {
+        const float4 v = pairLd4<PT>(x, r * C + lane * 4);
+        const float mean = fth12WarpSum((v.x + v.y) + (v.z + v.w)) * (1.f / 128.f);
+        const float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+        const float var = fth12WarpSum((d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3)) * (1.f / 128.f);
+        const float rstd = rsqrtf(var + 1e-5f);
+        p0 = pack2(d0 * rstd * s0 + o0, d1 * rstd * s1 + o1);
+        p1 = pack2(d2 * rstd * s2 + o2, d3 * rstd * s3 + o3);
+      }
+      *reinterpret_cast<uint2*>(ft16hSm + 2 * w2Sw<128>(warp * 16 + i, lane * 4)) = make_uint2(p0, p1);
+    }
+    __syncwarp();
+  }
+
+  const uint32_t w2Lane = (uint32_t)l15 * 256u + ((uint32_t)((lane >> 4) ^ (lane & 7)) << 4);
+  const uint32_t w1Lane = 2u * (uint32_t)stageSw<NC>(l15, (lane >> 4) * 8);
+  uint32_t xa[8][4];
+  if (warpLive) {
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+      fth12Ldsm4(xa[s][0], xa[s][1], xa[s][2], xa[s][3], sb + (uint32_t)warp * 4096u + (w2Lane ^ ((uint32_t)s << 5)));
+  }
+  __syncthreads();
+
+  const int nJ = I / NC;
+  fth12Issue(sb, W1t, W2, I, 0, tid);
+  uint32_t acch[16][2];
+#pragma unroll
+  for (int n = 0; n < 16; ++n) acch[n][0] = acch[n][1] = 0u;
+
+  for (int j = 0; j < nJ; ++j) {
+    cpWait<0>();
+    __syncthreads();
+    if (j + 1 < nJ) fth12Issue(sb + (uint32_t)((j + 1) & 1) * STAGE, W1t, W2, I, j + 1, tid);
+    if (!warpLive) continue;
+    const uint32_t st = sb + (uint32_t)(j & 1) * STAGE;
+
+#pragma unroll 1
+    for (int t = 0; t < 2; ++t) {
+      uint32_t ha[2][2] = {{0u, 0u}, {0u, 0u}}, hb[2][2] = {{0u, 0u}, {0u, 0u}};
+      const uint32_t a1 = st + (w1Lane ^ ((uint32_t)t << 5));
+      uint32_t ba[2][4], bb[2][4];
+      fth12Ldsm4t(ba[0][0], ba[0][1], ba[0][2], ba[0][3], a1);
+      fth12Ldsm4t(bb[0][0], bb[0][1], bb[0][2], bb[0][3], a1 + W1B);
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        const int cur = s & 1;
+        if (s + 1 < 8) {
+          fth12Ldsm4t(ba[cur ^ 1][0], ba[cur ^ 1][1], ba[cur ^ 1][2], ba[cur ^ 1][3], a1 + (uint32_t)(s + 1) * (16 * NC * 2));
+          fth12Ldsm4t(bb[cur ^ 1][0], bb[cur ^ 1][1], bb[cur ^ 1][2], bb[cur ^ 1][3], a1 + W1B + (uint32_t)(s + 1) * (16 * NC * 2));
+        }
+        fth12MmaH(ha[0][0], ha[0][1], xa[s], ba[cur][0], ba[cur][1], ha[0][0], ha[0][1]);
+        fth12MmaH(ha[1][0], ha[1][1], xa[s], ba[cur][2], ba[cur][3], ha[1][0], ha[1][1]);
+        fth12MmaH(hb[0][0], hb[0][1], xa[s], bb[cur][0], bb[cur][1], hb[0][0], hb[0][1]);
+        fth12MmaH(hb[1][0], hb[1][1], xa[s], bb[cur][2], bb[cur][3], hb[1][0], hb[1][1]);
+      }
+      uint32_t pa[4];
+      pa[0] = fth12Swiglu8(ha[0][0], hb[0][0]);
+      pa[1] = fth12Swiglu8(ha[0][1], hb[0][1]);
+      pa[2] = fth12Swiglu8(ha[1][0], hb[1][0]);
+      pa[3] = fth12Swiglu8(ha[1][1], hb[1][1]);
+
+      const uint32_t a2 = st + 2 * W1B + (uint32_t)t * 4096u;
+      uint32_t vb[2][4];
+      fth12Ldsm4t(vb[0][0], vb[0][1], vb[0][2], vb[0][3], a2 + w2Lane);
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        const int cur = q & 1;
+        if (q + 1 < 8)
+          fth12Ldsm4t(vb[cur ^ 1][0], vb[cur ^ 1][1], vb[cur ^ 1][2], vb[cur ^ 1][3], a2 + (w2Lane ^ ((uint32_t)(q + 1) << 5)));
+        fth12MmaH(acch[2 * q][0], acch[2 * q][1], pa, vb[cur][0], vb[cur][1], acch[2 * q][0], acch[2 * q][1]);
+        fth12MmaH(acch[2 * q + 1][0], acch[2 * q + 1][1], pa, vb[cur][2], vb[cur][3], acch[2 * q + 1][0], acch[2 * q + 1][1]);
+      }
+    }
+  }
+  __syncthreads();
+  if (!warpLive) return;
+
+  unsigned char* const ws = ft16hSm + warp * 4096;
+  const int g = lane >> 2, tq = lane & 3;
+#pragma unroll
+  for (int n = 0; n < 16; ++n) {
+    const int off = ((n ^ g) << 4) + tq * 4;
+    *reinterpret_cast<uint32_t*>(ws + g * 256 + off) = acch[n][0];
+    *reinterpret_cast<uint32_t*>(ws + (g + 8) * 256 + off) = acch[n][1];
+  }
+  __syncwarp();
+  bool ovf = false;
+#pragma unroll 4
+  for (int i = 0; i < 16; ++i) {
+    const size_t r = row0 + i;
+    if (r >= rows) break;
+    const uint2 hv = *reinterpret_cast<const uint2*>(ws + i * 256 + (((lane >> 1) ^ (i & 7)) << 4) + (lane & 1) * 8);
+    if (((hv.x & 0x7C00u) == 0x7C00u) || ((hv.x & 0x7C000000u) == 0x7C000000u) ||
+        ((hv.y & 0x7C00u) == 0x7C00u) || ((hv.y & 0x7C000000u) == 0x7C000000u)) {
+      ovf = true;
+      continue;
+    }
+    const float2 h0 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
+    const float2 h1 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
+    float4 v = pairLd4<PT>(x, r * C + lane * 4);
+    v.x = fmaf(h0.x, 8.f, v.x); v.y = fmaf(h0.y, 8.f, v.y);
+    v.z = fmaf(h1.x, 8.f, v.z); v.w = fmaf(h1.y, 8.f, v.w);
+    pairSt4<PT>(x, r * C + lane * 4, v);
+  }
+  if (__any_sync(0xffffffffu, ovf) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
+#endif
+}
+
+inline bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const float* lnScale, const float* lnOffset,
+                                   const half* W1, const half* W2) {
+  constexpr size_t SMEM = 49152;
+  if (C != 128 || I <= 0 || (I % 32) != 0 || rows == 0 || !x || !lnScale || !lnOffset || !W1 || !W2 ||
+      !lfmath::allowApprox() || !haccAllowed() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD ||
+      (ccOf() != 120 && ccOf() != 121) || !fitsSmem(SMEM) ||
+      (((uintptr_t)W1 | (uintptr_t)W2) & 15) || (((uintptr_t)x) & (PAIR16 ? 7 : 15)))
+    return false;
+  static LF_TLS int ready = -1;
+  static LF_TLS unsigned* ovf12 = nullptr;
+  static LF_TLS bool attrBf = false, attrF = false;
+  if (ready < 0) {
+    if (capturingNow()) return false;
+    cudaFuncAttributes a{}, b{};
+    ready = (cudaFuncGetAttributes(&a, fusedTransitionH16Sm12K<__nv_bfloat16>) == cudaSuccess && a.ptxVersion >= 120 &&
+             cudaFuncGetAttributes(&b, fusedTransitionH16Sm12K<float>) == cudaSuccess && b.ptxVersion >= 120) ? 1 : 0;
+  }
+  if (!ready) return false;
+  if (!ovf12) {
+    if (capturingNow()) return false;
+    ovf12 = fl90::pvOvfDev();
+    if (!ovf12) return false;
+  }
+  bool& attr = PAIR16 ? attrBf : attrF;
+  if (!attr) {
+    if (capturingNow()) return false;
+    if (PAIR16) smemAttr((fusedTransitionH16Sm12K<__nv_bfloat16>), (int)SMEM);
+    else smemAttr((fusedTransitionH16Sm12K<float>), (int)SMEM);
+    attr = true;
+  }
+  const half* w1t = transitionW1Tiles<false>(W1, 128, I, 32);
+  fl90::PV_HACC_USED = true;
+  WITH_PAIR_T(
+    fusedTransitionH16Sm12K<PT><<<(unsigned)((rows + 127) / 128), 256, SMEM, STREAM>>>(
+      x, lnScale, lnOffset, w1t, W2, rows, I, ovf12));
+  return true;
+}
+#endif
+
 // RELU: AlphaFold 2's transition - x += ReLU(LN(x) W1 + b1) W2 + b2, W1 [C][I] (one half, not SwiGLU's two);
 // without it the kernel is AF3's. MT: 16-row tiles a warp - at 2 every weight fragment read from shared
 // memory feeds two MMAs instead of one (the kernel is bound by those reads at MT 1); NC: intermediate
@@ -700,6 +933,10 @@ inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::stri
   // (a small pair: four warp sets - transitionSets)
   if (transitionSets<false>(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                             Wh(pre + ".transition1"), Wh(pre + ".transition2"), nullptr, nullptr)) return true;
+#if LF_FTRANS16H_SM12
+  if (fusedTransitionH16Sm12(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                             Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
+#endif
   return fusedTransitionRaw(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                             Wh(pre + ".transition1"), Wh(pre + ".transition2"));
 }
