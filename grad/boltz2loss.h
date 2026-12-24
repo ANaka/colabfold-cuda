@@ -184,6 +184,8 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
 
 // ---------------------------------------------------------------- distogram (distogram_loss, one conformer)
 inline int edgeBin(double v, double lo, double hi, int K) {      // (v > linspace(lo, hi, K - 1)).sum()
+  if (K <= 1) return 0;
+  if (K == 2) return v > lo ? 1 : 0;
   int b = 0; for (int k = 0; k < K - 1; ++k) b += v > lo + (hi - lo) * k / (K - 2);
   return b;
 }
@@ -241,6 +243,14 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
   return sum / den;
 }
 
+inline int errBin(double e, int K) {
+  if (K <= 1) return 0;
+  if (!(e >= 0)) return K - 1;
+  const double scaled = e * K / 32.0;
+  if (!std::isfinite(scaled) || scaled >= K - 1) return K - 1;
+  return std::max(0, (int)std::floor(scaled));
+}
+
 // PDE: logits [n * n * K]
 template <class R> inline double pdeLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
                                           const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
@@ -254,7 +264,7 @@ template <class R> inline double pdeLoss(const Layout& B, const std::vector<doub
       if (!ok[i] || !ok[j]) continue;
       const double e = std::fabs(dist(xt, B.rep[i], B.rep[j]) - dist(x, B.rep[i], B.rep[j]));
       const size_t ij = (size_t)i * n + j;
-      part += crossEntropy(logits + ij * K, K, std::min(K - 1, (int)std::floor(e * K / 32.0)), scale / den, g ? g + ij * K : nullptr);
+      part += crossEntropy(logits + ij * K, K, errBin(e, K), scale / den, g ? g + ij * K : nullptr);
     }
     return part;
   });
@@ -341,7 +351,7 @@ template <class R> inline double paeLoss(const Layout& B, const std::vector<doub
         inFrame(xt, fg[i], fg[j][1], a); inFrame(x, fp[i], fp[j][1], b);
         const double e = std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]) + 1e-8);
         const size_t ij = (size_t)i * n + j;
-        part += crossEntropy(logits + ij * K, K, std::min(K - 1, (int)std::floor(e * K / 32.0)), scale / den, g ? g + ij * K : nullptr);
+        part += crossEntropy(logits + ij * K, K, errBin(e, K), scale / den, g ? g + ij * K : nullptr);
       }
     }
     return part;
