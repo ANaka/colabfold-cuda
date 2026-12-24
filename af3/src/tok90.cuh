@@ -5940,7 +5940,8 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     doStep(t, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
   doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
 
-  // Sync all 5 consumer WGs before reusing Q_OFF for Ys epilogue staging.
+  // Sync all 5 consumer WGs and fence async WGMMA reads before reusing Q_OFF for Ys epilogue staging.
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   asm volatile("barrier.cta.sync 1, 640;\n" ::: "memory");
   half* Ys = reinterpret_cast<half*>(smem + L::Q_OFF + wg * L::PLANE128 + warp * 1536);
   auto writeOut = [&](int outRow, int qOff, const half* Gs, TokPvAcc<PV_HACC, MAT_L>& acc, __half2 peaks, float l0, float l1) __attribute__((always_inline)) {

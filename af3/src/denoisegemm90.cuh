@@ -3181,7 +3181,7 @@ qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p) {
     hasPendingStore = true;
   }
   if (hasPendingStore && wiw == 0 && lane == 0) {
-    asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+    asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
   }
 #endif
 }
