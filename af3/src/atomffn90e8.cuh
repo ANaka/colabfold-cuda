@@ -407,6 +407,7 @@ __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__
   mmaE8h64<1>(acc1H, dSt + 512u + 6u,   dSx + 6u);
   asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
   asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   fenceR(acc0H); fenceR(acc1H);
   // Each WG reuses its own 16 KiB sW slice as two 8 KiB SWIZZLE_128B halves: WG-local barrier only!
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
@@ -872,6 +873,7 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
     }
   }
   asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   fenceR(o0H); fenceR(o1H);
   if (prevS >= 0 && lane == 0) barArrive(empty + prevS);
 
