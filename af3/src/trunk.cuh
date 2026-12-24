@@ -1,6 +1,7 @@
 // The trunk: embedder, template stack, MSA stack, pairformer, distogram.
 // Transcribed from src/af3/trunk/{embedder,template,msa,pairformer,trunk}-reference.js.
 #pragma once
+#include <climits>
 #include "pairtrack.cuh"
 #include "upswiglu90.cuh"
 #include "msapwa90.cuh"
@@ -2332,6 +2333,15 @@ constexpr int OPM_SHALLOW = 128;
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
 #include "gopmin.cuh"
 #include "msaatt8.cuh"
+// (#864, claude) how many of the fused 8-bit outer product's `shift` powers of two go into its inputs, not onto its sums: those are f16 accumulators
+// over all MSA rows, and on job mixtures above 1,408 tokens the last MSA block's ran past 65504 (three of three such jobs lost the trunk there; a larger
+// divisor AF3_OPM_P8_DIV does nothing, it comes after the sums). Above that length one power more: at 1,024 rows the e4m3 P's 448 binds first then,
+// at 1.75x the old reach. AF3_OPM8_ROOM=<k>: k more at every length
+inline int opm8Room(int n) {
+  static const int env = getenv("AF3_OPM8_ROOM") ? std::min(30, std::max(0, atoi(getenv("AF3_OPM8_ROOM")))) : -1;
+  return env >= 0 ? env : n > 1408 ? 1 : 0;
+}
+inline int opm8Extra(int shift, int n) { return std::min(shift, std::max(0, shift - 5) + opm8Room(n)); }
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                       T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "") {
@@ -2405,7 +2415,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                                                            {pre + ".rightProjection", Cm * O, false}});
       if (opm8Fused) {
         const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
-        const int extra = shift > 5 ? (shift - 5) : 0;
+        const int extra = opm8Extra(shift, n);
         const int shL = extra / 2, shR = extra - shL;
         const float scL = std::ldexp(1.f, -shL), scR = std::ldexp(1.f, -shR);
         gopm::runPlain8Trans(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
@@ -2518,7 +2528,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   if constexpr (std::is_same_v<T, half>) {
     if (opm8Fused) {
       const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
-      const int extra = shift > 5 ? (shift - 5) : 0;
+      const int extra = opm8Extra(shift, n);
       static const float pDiv = [] {
         const float v = getenv("AF3_OPM_P8_DIV") ? (float)atof(getenv("AF3_OPM_P8_DIV")) : 8.f;
         return std::isfinite(v) && v > 0.f ? v : 8.f;
@@ -5168,8 +5178,23 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     }
   }
   for (; k < blocks_; ++k) {
+    if (k == fl90::PV_BLK_SAFE && !tight && !fl90::PV_HACC_OFF && PAIR16 && !sharded(t)) {      // (#858)
+      const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
+      fl90::PV_HACC_OFF = true;
+      pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, shortPair((size_t)t.n * t.n, t.C));
+      fl90::PV_HACC_OFF = false;
+      scheduleSingleTrack<T>(t.pair, t.single, t.seqMask, t.n, t.C, t.Cs, B, nullptr);
+      continue;
+    }
     if (k == fl90::PV_BLK_LOOK && !tight && pairformerBlockLooked<T>(t, k)) continue;      // (#848)
+    // (#857) 16-bit above 1,024 tokens: the last block's pair attention with 16x the numerator's room (no #195), as the confidence head's last block
+    // (common.cuh CONF_LAST_BLOCK): every protein job that lost its trunk overflowed first in this block, identical chains from 1,200 tokens on.
+    // No time on clean folds (1,200 / 1,400). AF3_TRUNK_GUARD=<n>: above n tokens; =0: off
+    static const int guardN = getenv("AF3_TRUNK_GUARD") ? (atoi(getenv("AF3_TRUNK_GUARD")) > 0 ? atoi(getenv("AF3_TRUNK_GUARD")) : INT_MAX) : 1024;
+    const bool was = fl90::CONF_LAST_BLOCK;
+    fl90::CONF_LAST_BLOCK = was || (k == blocks_ - 1 && t.n > guardN && !fp8TriHopper() && lfmath::allowApprox2());
     pairformerBlock<T>(t, k);
+    fl90::CONF_LAST_BLOCK = was;
   }
   if (tin90::LNH.want) tin90::lnhStandalone();     // (the last block's logits: no next block to take them)
   tin90::stLateFlush();

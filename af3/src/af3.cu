@@ -752,7 +752,7 @@ static int foldMain(int argc, char** argv) {
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
     }
-    if (gi == 0 && !pvRedo) trunkLatch = trunkFull = 0;
+    if (gi == 0 && !pvRedo) { trunkLatch = trunkFull = 0; fl90::PV_BLK_SAFE = -1; }
     int trunkRedo = fl90::PV_HACC_OFF ? 0 : trunkLatch;   // (a group-level hit's hold, kept for the fold's later seeds, dominates: ChatGPT)
                                        // (claude, AF3_PV_TRUNK_REDO: this group's trunk overflowed and is being run again, alone. 1: only pass 0 in the safe forms, 2: all of it)
     double trunkThrownMs = 0;          // ...and the time of the run thrown away (the fold's trunk time includes it)
@@ -887,10 +887,12 @@ static int foldMain(int argc, char** argv) {
         if (cap1) SCRATCH_ASKED.clear();
         // (#848: AF3_PV_BLK=<block>, -1 off. A job with a ligand, first attempt of the trunk only)
         static const int blkEnv = getenv("AF3_PV_BLK") ? atoi(getenv("AF3_PV_BLK")) : 17;
-        fl90::PV_BLK_REDONE = false;
-        fl90::PV_BLK_LOOK = (hasLigand && fast && earlyLook && !trunkRedo && !pvRedo && trunkRedoAllowed()) ? blkEnv : -1;
+        fl90::PV_BLK_REDONE = fl90::PV_BLK_SAFE >= 0;     // (an earlier seed's hit: the block starts in the safe forms, no look)
+        fl90::PV_BLK_LOOK = (fl90::PV_BLK_SAFE < 0 && hasLigand && fast && earlyLook && !trunkRedo && !pvRedo && trunkRedoAllowed()) ? blkEnv : -1;
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         fl90::PV_BLK_LOOK = -1;
+        static const bool blkSafe = !(getenv("AF3_PV_BLK_SAFE") && !atoi(getenv("AF3_PV_BLK_SAFE")));     // (#858)
+        if (blkSafe && fl90::PV_BLK_REDONE) fl90::PV_BLK_SAFE = blkEnv;
         if (cap1) recycledEagerly = true;
         // (Fable: the cell that trips it, a dinucleotide's ligand atom pair, is out of range in pass 0 only: the later passes go back to the
         // fast forms, and pass 1 runs eagerly, since pass 0 sized the safe forms' scratch and not theirs. A later hit: level 2, below)

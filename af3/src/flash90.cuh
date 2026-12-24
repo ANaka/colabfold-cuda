@@ -179,6 +179,9 @@ inline bool pvRollHit(int pass) {
 // looks after the pass and later stay: they catch any other block
 inline LF_TLS int PV_BLK_LOOK = -1;
 inline LF_TLS bool PV_BLK_REDONE = false;
+// (#858) ...and once that block was repeated its pair updates keep the FP32 forms in every later pass and seed of the fold: the same logit comes
+// back over the limit in later passes (above 1,408 tokens, both modes), which threw the whole trunk away. One block of 48; the captured pass has it
+inline LF_TLS int PV_BLK_SAFE = -1;
 inline unsigned pvFlagNow() {
   unsigned v = 0u;
   CK(cudaStreamSynchronize(STREAM)); CK(cudaMemcpyFromSymbol(&v, LF_FL_PVOVF, sizeof v));

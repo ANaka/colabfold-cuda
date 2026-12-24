@@ -1949,7 +1949,11 @@ inline float qkvVShift(float vScalePlan, int n, bool v8tPlan) {
   static const float big8 = kshiftEnv("AF3_VSHIFT8_BIG", 3.f);
   static const int min8 = getenv("AF3_VSHIFT8_MINN") ? atoi(getenv("AF3_VSHIFT8_MINN")) : 577;
   if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || vScalePlan == 1.f) return 0.f;
-  if (!fp8TriHopper()) return c16;
+  // (#857, claude) 16-bit: not above 1,408 tokens either (as the 8-bit c = 3 below). The shift adds c x vScale to every term of the half P x V sums, and on
+  // longer rows the last pairformer block's column attention ran out of the half range: Inf in the pair, the trunk thrown away and run again in
+  // FP32 (4 of 8 protein-only mixtures of 1,461..1,857 tokens, 2 seeds R10: trunk 72 s for ~20). AF3_VSHIFT16 set: at every length, as before
+  static const bool set16 = getenv("AF3_VSHIFT16") != nullptr;
+  if (!fp8TriHopper()) return set16 || n <= 1408 ? c16 : 0.f;
   if (set8) return c8;
   return (v8tPlan && n >= min8 && n <= 1408) ? big8 : 0.f;
 }
