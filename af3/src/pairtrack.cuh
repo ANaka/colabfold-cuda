@@ -1833,6 +1833,23 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
             // pair - no f16 product and add pass
             using B16 = __nv_bfloat16;
             B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
+#if LF_AF3_UP2
+            if constexpr (CC == 256 && WU == 8 && NC == 32 && XR == 1) {
+              if (ccOf() == 80 && (I & 31) == 0) {
+                constexpr size_t smem2 = transitionUpSmem<256, 4, 32, 1, 2>();
+                static_assert(smem2 == smem, "MT=2 row footprint matches 8-warp smem");
+                static LF_TLS bool attr2 = false;
+                if (!attr2) { smemAttr((transitionUpK<256, 4, 32, 1, B16, B16, 2, 2>), (int)smem2); attr2 = true; }
+                for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+                  size_t r = std::min(rowsPer, rows - r0);
+                  transitionUpK<256, 4, 32, 1, B16, B16, 2, 2><<<(unsigned)((r + 127) / 128), 128, smem2, STREAM>>>(
+                    pairRow(x, r0, C), W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1t, gated, r, I);
+                  linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
+                }
+                return;
+              }
+            }
+#endif
             static LF_TLS bool attr = false;
             if (!attr) { smemAttr((transitionUpK<CC, WU, NC, XR, B16, B16, MB>), (int)smem); attr = true; }
             for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
