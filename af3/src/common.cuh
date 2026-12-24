@@ -2101,6 +2101,17 @@ inline void trunkPdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem,
   if (trunkPdlMask() & (1 << BIT)) pdlLaunch(k, grid, block, smem, std::forward<A>(args)...);
   else k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...);
 }
+// --fp8 on an Ampere card (compute capability 8.0 to 8.8): its INT8 tensor instructions (mma.sync m16n8k32 s8, twice the f16 rate) where a
+// kernel has that form. Asked for alone: the default stays 16-bit there
+static __global__ void int8ProbeK() {}
+inline bool int8Asked() {
+  static const bool on = [] {
+    if (!proc().fp8Asked || proc().noFp8 || proc().f32 || ccOf() < 80 || ccOf() >= 89) return false;
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, int8ProbeK));
+    return a.ptxVersion >= 80;        // (not a T4's build run on this card)
+  }();
+  return on;
+}
 // A Hopper card's triangle multiplication alone on e4m3 operands: the a and b planes written e4m3 by the f16-MMA input kernel (half
 // their bytes) and contracted by cuBLASLt's FP8 GEMM - the one FP8 form that gained on a GH200 (fp8Tensor's note: the contraction 43 ms
 // of a 1,024-residue fold ahead, flash8 and the e4m3 input and transition kernels behind). --no-fp8 turns it off as it does the rest
@@ -2508,6 +2519,22 @@ inline void e8SatReport() {
             v[0] ? "  <-- CLIPPED" : "");
     CK(cudaMemsetAsync(d, 0, 16, STREAM));
   }
+}
+// a weight packed s8 once, by name (forgotten with the derived weights)
+template <class Pack> inline const unsigned char* i8Packed(const std::string& key, size_t bytes, Pack&& pack) {
+  static LF_TLS std::map<std::string, unsigned char*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  unsigned char* d; CK(cudaMalloc(&d, bytes));
+  pack(d);
+  return made.emplace(key, d).first->second;
+}
+// (an SM that holds `blocksAnSm` blocks of `bytes` shared memory each: an A100's 164 KB, not an sm_86 card's 100)
+inline bool smHolds(int blocksAnSm, size_t bytes) {
+  static const int perSm = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return v; }();
+  return (size_t)perSm >= blocksAnSm * (bytes + 1024);
 }
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;

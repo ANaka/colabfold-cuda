@@ -502,6 +502,7 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
   }
 }
 #endif
+#include "transi8.cuh"
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
   // an H100/H200 from 256 x 256 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
@@ -654,6 +655,27 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
         CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, C, (int)r, I, &oneM, w2, CUDA_R_16BF, C, gm,
                         CUDA_R_16BF, I, &oneM, rows, CUDA_R_16BF, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       }
+      return;
+    }
+    // --fp8 on an Ampere card (int8Fast): the whole transition in one kernel on the INT8 tensor cores (transi8.cuh's ti8f) - the
+    // widened rows never written, so no scratch and no chunks of rows either
+    // (where an SM holds three of its blocks - an A100's 164 KB; an sm_86 card's 100 KB keeps the two-kernel form below)
+    static const bool fusedI8 = [] {
+      int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
+      CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
+      return (size_t)perSm >= 3 * (ti8f::smem() + 1024);
+    }();
+    if (int8Fast() && fusedI8 && C == ti8::C && I % ti8f::NC == 0 && fitsSmem(ti8f::smem())) {
+      static std::map<std::string, const unsigned char*> wqCache;
+      static const bool wqHook = (FORGET_HOOKS.push_back([] { wqCache.clear(); }), true);
+      (void)wqHook;
+      auto qit = wqCache.find(Tn);
+      if (qit == wqCache.end()) {
+        unsigned char* d = wpool<unsigned char>(ti8f::packedBytes(I));
+        ti8f::pack(Fh(Tn + "transition1"), Fh(Tn + "transition2"), d, I);
+        qit = wqCache.emplace(Tn, d).first;
+      }
+      ti8f::run<B16>(pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), qit->second, P, I);
       return;
     }
     B16* g = scratch<B16>("ftr.gbf", std::min(P, chunk) * I);

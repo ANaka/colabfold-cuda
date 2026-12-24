@@ -3,6 +3,13 @@
 #pragma once
 #include "fast.cuh"
 #include "../../af3/src/fused256.cuh"
+#include "trii8.cuh"
+// --fp8 on an Ampere card, ESMFold2-Fast alone: the full model (the one with an MSA encoder) stays in 16-bit there, its INT8 trunk just
+// outside the accuracy rule on FoldBench, as its FP8 one is with fixed scales (pair90.cuh's fullKeeps16)
+inline bool int8Fast() {
+  static const bool on = int8Asked() && !(M.has("meta/msaBlocks") && M.meta("meta/msaBlocks") > 0);
+  return on;
+}
 
 // ---------------------------------------------------------------- launchers
 // The fused 256-channel kernels from 80 tokens - from 60 where their small-pair forms in warp sets (triInSK, triOutWK,
@@ -114,6 +121,41 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
             pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr));
         return;
       }
+    }
+  }
+  // --fp8 on an Ampere card (int8Fast) whose SM holds four of its blocks (an A100): the plain form on the INT8 tensor cores
+  // (trii8.cuh) - the kernel 0.90 -> 0.65 ms at 512 residues, 3.50 -> 2.49 at 1,024; a, b and t2 within 8e-3 of the f16 form's
+  if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<T2, half>) {
+    static const bool four = [] {
+      int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
+      CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
+      return (size_t)perSm >= 4 * (tri8::smem() + 1024);
+    }();
+    if (int8Fast() && four && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && (!rm.J || !rm.stride || rm.stride == rm.size) && (a || b)) {
+      static std::map<std::string, const unsigned char*> wqCache;
+      static const bool wqHook = (FORGET_HOOKS.push_back([] { wqCache.clear(); }), true);
+      (void)wqHook;
+      auto qit = wqCache.find(Tn);
+      if (qit == wqCache.end()) {
+        unsigned char* d = wpool<unsigned char>(tri8::packedBytes());
+        tri8::pack(wt, d);
+        qit = wqCache.emplace(Tn, d).first;
+      }
+      const unsigned char* wq = qit->second;
+      // (one plane a launch - the blocked triangle's b, then a: that plane's own tiles, half the a/b steps)
+      const unsigned char* wq1 = nullptr;
+      if (!a || !b) {
+        const std::string key = Tn + (b ? "~b" : "~a");
+        auto it1 = wqCache.find(key);
+        if (it1 == wqCache.end()) {
+          unsigned char* d = wpool<unsigned char>(tri8::packedOneBytes());
+          tri8::packOne(wt, d, b != nullptr);
+          it1 = wqCache.emplace(key, d).first;
+        }
+        wq1 = it1->second;
+      }
+      WITH_PAIR_T(tri8::run<PT, TA>(pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wq, a, b, t2, n, np, cs, rm, wq1));
+      return;
     }
   }
   WITH_PAIR_T(                    // (the pair f32, or bf16 under PAIR16: see trunk.cuh's EF2_P16)
