@@ -2664,8 +2664,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // GEMM the short-of-room path ran instead - and the f16 keys and queries flash90 then had to take - were the whole of
   // Protenix-2's fall from 1.52x of main at 2,048 tokens to 1.31x at 3,072 on a GH200. AF3_G256_STREAM=0 for that path)
   static const bool g256Stream = true;
+// GENIE: 1 routes the 256-channel pair through ginw90 instead of gin256, so the grid attention reaches
+// flash90's streamed 4 x 4 kernel with the packed K/V form. The blocker was never a width: it is the
+// explicit `!g256` on the scaled V at the `vs` line below (QWEN3). The gated4x4VScale test keeps
+// gin256 wherever that kernel cannot exist - below 513 tokens, above 2047, D != 32, heads <= 4,
+// under 114 SMs - so those lengths stay byte for byte as they are. 0 restores today's behaviour.
+#ifndef LF_G256_W90
+#define LF_G256_W90 1
+#endif
   if constexpr (std::is_same_v<T, half>) {
-    g256 = C == tri90::CZ && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
+    g256 = C == tri90::CZ && !(LF_G256_W90 && fl90::gated4x4VScale(n, heads, D) != 1.f) && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
     gw90 = !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
   }
   const bool gFused = g256 || gw90;

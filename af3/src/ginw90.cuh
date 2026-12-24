@@ -4,6 +4,7 @@
 // into one persistent TMA+wgmma kernel, optionally writing K8/Q8/G8 directly into flash90's gated e4m3 path.
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
+#include <cstdlib>
 #include "tu_common.cuh"
 
 namespace ginw90 {
@@ -1863,6 +1864,9 @@ GW90_API void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, 
       ginw90F16K256<CC, false><<<grid, NTHR, sm, stream>>>(p);
     }
   };
+  // GENIE: 256 reaches ginw90 only through launchE4_256TU (ginw90K256). Any other dispatcher would fall
+  // through its unguarded `else go(<512>)` and read 512 channels from a 256-channel row.
+  if (C == 256) { fprintf(stderr, "ginw90: C=256 is only supported on the E4 256 route\n"); std::abort(); }
   if (C == 320) go(std::integral_constant<int, 320>{});
   else if (C == 384) go(std::integral_constant<int, 384>{});
   else if (C == 448) go(std::integral_constant<int, 448>{});
@@ -1877,6 +1881,9 @@ GW90_API void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_
     lf_tu::setSmemOnce((ginw90F16K<CC>), a, (size_t)sm, "ginw90::ginw90F16K<C>");
     ginw90F16K<CC><<<grid, NTHR, sm, stream>>>(p);
   };
+  // GENIE: 256 reaches ginw90 only through launchE4_256TU (ginw90K256). Any other dispatcher would fall
+  // through its unguarded `else go(<512>)` and read 512 channels from a 256-channel row.
+  if (C == 256) { fprintf(stderr, "ginw90: C=256 is only supported on the E4 256 route\n"); std::abort(); }
   if (C == 320) go(std::integral_constant<int, 320>{});
   else if (C == 384) go(std::integral_constant<int, 384>{});
   else if (C == 448) go(std::integral_constant<int, 448>{});
@@ -1907,7 +1914,8 @@ GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Par
       ginw90K256<CC, false, false><<<grid, NTHR, sm, stream>>>(p);
     }
   };
-  if (C == 320) go(std::integral_constant<int, 320>{});
+  if (C == 256) go(std::integral_constant<int, 256>{});      // GENIE: Protenix-2 (ginw90K256 NSL = C/64 is in bounds at 256)
+  else if (C == 320) go(std::integral_constant<int, 320>{});
   else if (C == 384) go(std::integral_constant<int, 384>{});
   else if (C == 448) go(std::integral_constant<int, 448>{});
   else go(std::integral_constant<int, 512>{});
@@ -1927,6 +1935,9 @@ GW90_API void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, c
       ginw90K<CC, false><<<grid, NTHR, sm, stream>>>(p);
     }
   };
+  // GENIE: 256 reaches ginw90 only through launchE4_256TU (ginw90K256). Any other dispatcher would fall
+  // through its unguarded `else go(<512>)` and read 512 channels from a 256-channel row.
+  if (C == 256) { fprintf(stderr, "ginw90: C=256 is only supported on the E4 256 route\n"); std::abort(); }
   if (C == 320) go(std::integral_constant<int, 320>{});
   else if (C == 384) go(std::integral_constant<int, 384>{});
   else if (C == 448) go(std::integral_constant<int, 448>{});
@@ -1961,7 +1972,7 @@ inline int mode16() {
 inline bool use(int C, int NQ, size_t rows, int heads) {
   static const bool on8 = fp8TriHopper();
   const int m16 = mode16();
-  const bool ok8 = on8 && (C == 320 || C == 384 || C == 448 || C == 512);
+  const bool ok8 = on8 && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512);
   const bool ok16 = (m16 >= 2 && (C == 320 || C == 384 || C == 448 || C == 512)) ||
                     (m16 == 1 && (C == 320 || C == 448 || (C == 384 && rows <= 100000)));
   return (ok8 || ok16) && PAIR16 && NQ == 4 * C &&
@@ -1971,7 +1982,7 @@ inline bool use(int C, int NQ, size_t rows, int heads) {
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int C, int NQ,
                 const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias,
                 int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr) {
-  if ((C != 320 && C != 384 && C != 448 && C != 512) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) return false;
+  if ((C != 256 && C != 320 && C != 384 && C != 448 && C != 512) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) return false;
   const int CP = (C + 127) & ~127;
   const int NQp = 4 * CP;
   const size_t wRows = whi < rows ? whi : rows;
