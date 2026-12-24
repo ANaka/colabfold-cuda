@@ -2523,7 +2523,11 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
-// LF_E8_SAT=1 (GH200 62bbeb0): count e4m3 bytes at the format's ceiling (+-448: 0x7E / 0xFE) on device.
+// a test build (build.sh --define=LF_E8_SAT=1) counts the e4m3 bytes at the format's ceiling (+-448: 0x7E / 0xFE) of each
+// site that calls e8Sat, on the device, and prints them at the end of a fold; the shipped binary has neither
+#ifndef LF_E8_SAT
+#define LF_E8_SAT 0
+#endif
 __global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long long* __restrict__ out, size_t plane, size_t rowLen, size_t liveRows) {
   unsigned long long c = 0, t = 0;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
@@ -2534,7 +2538,7 @@ __global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long lo
   if (t) atomicAdd(out + 1, t);
 }
 inline std::map<std::string, unsigned long long*>& e8SatSites() { static std::map<std::string, unsigned long long*> m; return m; }
-inline bool e8SatOn() { static const bool on = false; return on; }
+inline bool e8SatOn() { return LF_E8_SAT; }
 inline void e8Sat(const char* site, const void* p, size_t n, size_t plane = 0, size_t rowLen = 1, size_t liveRows = 0) {
   if (!e8SatOn() || !p || !n) return;
   unsigned long long*& d = e8SatSites()[site];
