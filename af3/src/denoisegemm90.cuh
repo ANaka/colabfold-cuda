@@ -3669,12 +3669,16 @@ DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M
 // ZeroY 3-WG FP16 C = X @ W^T (BM=192, BN=192, BK=64, ST=4, 192 KB SMEM, REG:122 STACK:0, C751x=0):
 // 1+1 boxR=192 TMA loads, PDL weight preload, early PDL_TRIGGER() for tok90, and 4-shuffle ZeroY direct STG.128.
 // Exact 1-wave (112 CTAs) at 261 tokens on 114-SM Hopper (AF3_QKV_ZY=1 default).
+#ifndef LF_ZY_NFAST
+#define LF_ZY_NFAST 1
+#endif
 struct F16Zy192P {
   CUtensorMap tmX, tmW;
   half* out;
   int M, N, K, mTiles;
   float alpha;
   int preW = 4;
+  int nFast = 0;
 };
 
 template <int KFIX = 0, bool PERM32 = true, bool SCALE = false, bool HACC = false>
@@ -5188,7 +5192,7 @@ fp8ZeroYTileK(const __grid_constant__ F16Zy192P p) {
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
-  const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
+  const int m0 = (int)(p.nFast ? blockIdx.y : blockIdx.x) * BM, n0 = (int)(p.nFast ? blockIdx.x : blockIdx.y) * BN;
   auto loadB = [&](int s, int ch) {
     tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
   };
@@ -5311,8 +5315,11 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8, half* out, 
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.alpha = alpha; p.preW = preW;
   static LF_TLS bool a = false;
   if (!a) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-  const dim3 gr((unsigned)p.mTiles, (unsigned)(N / BN));
-  const int clY = ((zyCl12Mask() & 1) && (gr.y & 1u) == 0) ? 2 : 1;
+  const int nTiles = N / BN;
+  const bool nf = LF_ZY_NFAST && N == 768 && M > N && (nTiles & 1);
+  p.nFast = nf ? 1 : 0;
+  const dim3 gr = nf ? dim3((unsigned)nTiles, (unsigned)p.mTiles) : dim3((unsigned)p.mTiles, (unsigned)nTiles);
+  const int clY = (!nf && (zyCl12Mask() & 1) && (gr.y & 1u) == 0) ? 2 : 1;
   clusterLaunch2D(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(128 * NW), smem, 1, clY, true, p);
 }
 
@@ -5330,7 +5337,7 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
-  const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
+  const int m0 = (int)(p.nFast ? blockIdx.y : blockIdx.x) * BM, n0 = (int)(p.nFast ? blockIdx.x : blockIdx.y) * BN;
   auto loadB = [&](int s, int ch) {
     tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
   };
@@ -5514,8 +5521,11 @@ inline void launchF16ZeroYTile(const half* x, const half* wKMajor, half* out, in
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.alpha = alpha; p.preW = preW;
   static LF_TLS bool a = false;
   if (!a) { CK(cudaFuncSetAttribute(f16ZeroYTileK<NW, BN, ST, KFIX, SCALE, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-  const dim3 gr((unsigned)p.mTiles, (unsigned)(N / BN));
-  const int clY = ((zyCl12Mask() & 2) && (gr.y & 1u) == 0) ? 2 : 1;
+  const int nTiles = N / BN;
+  const bool nf = LF_ZY_NFAST && N == 768 && M > N && (nTiles & 1);
+  p.nFast = nf ? 1 : 0;
+  const dim3 gr = nf ? dim3((unsigned)nTiles, (unsigned)p.mTiles) : dim3((unsigned)p.mTiles, (unsigned)nTiles);
+  const int clY = (!nf && (zyCl12Mask() & 2) && (gr.y & 1u) == 0) ? 2 : 1;
   clusterLaunch2D(f16ZeroYTileK<NW, BN, ST, KFIX, SCALE, HACC>, gr, dim3(128 * NW), smem, 1, clY, true, p);
 }
 
