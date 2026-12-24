@@ -174,8 +174,11 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
                          (batch == 256 || batch == 320 || batch == 384 || batch == 448) &&
                          m == n && n == k && lda == m && ldb == m && ldc == m &&
                          sA == (long long)m * m && sB == sA && sC == sA && ct == CUDA_R_16BF;
-    const int wantTile8M = contr8M ? (tile8MEnv >= 0 ? tile8MEnv :
-        (m == 304 ? 243 : m == 608 ? 30 : m == 800 ? 465 : m == 1024 ? 20 :
+    // Only 320 and 448 are measured, so only they may look up a tile. 256 and 384 are still inside
+    // contr8M, so they never time; with no entry they take the heuristic's first candidate.
+    const bool tbl8M = contr8M && (batch == 320 || batch == 448);
+    const int wantTile8M = tbl8M ? (tile8MEnv >= 0 ? tile8MEnv :
+        (m == 400 ? 266 : m == 304 ? 243 : m == 608 ? 30 : m == 800 ? 465 : m == 1024 ? 20 :
          m == 1280 ? 29 : m == 1408 ? 201 : 0)) : 0;
     const int wantTile8 = contr8 ? (tile8Env >= 0 ? tile8Env :
         (m == 1200 ? 244 : m == 1008 ? 24 : m == 800 ? 421 : m == 528 ? 201 : m == 400 ? 220 : 0))
@@ -221,7 +224,8 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
       }
     }
     pl.algo = res[pick].algo; pl.ws = res[pick].workspaceSize;
-    if (canTime && got > 1) {
+    const bool timedRan = canTime && got > 1;
+    if (timedRan) {
       size_t maxWs = 0;
       for (int i = 0; i < got; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize > maxWs) maxWs = res[i].workspaceSize;
       void* tmpWs = maxWs ? scratch<unsigned char>("tri.fp8ws", maxWs) : nullptr;
@@ -237,7 +241,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
           CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &res[i].algo, w, res[i].workspaceSize, STREAM));
         CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
         float ms = 1e9f; CK(cudaEventElapsedTime(&ms, e0, e1));
-        if (ms < bestMs) { bestMs = ms; pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; }
+        if (ms < bestMs) { bestMs = ms; pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; pick = i; }
       }
       CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
       if (useAmax) CK(cudaMemsetAsync(amaxD, 0, sizeof(float), STREAM));
@@ -249,9 +253,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
       cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
       cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_ID, &aid, sizeof(aid), &sz);
       fprintf(stderr, "LTPLAN m=%d n=%d k=%d batch=%d lda=%d ldb=%d ldc=%d ct=%d timed=%d want=%d matched=%d "
-                      "tile=%u algo=%u splitk=%u ws=%zu got=%d pick=%d nmatch=%d\n",
+                      "tile=%u algo=%u splitk=%u ws=%zu got=%d pick=%d nmatch=%d ran=%d\n",
               m, n, k, batch, lda, ldb, ldc, (int)ct, (int)canTime, wantTile8, (int)pinMatched,
-              tile, aid, splitk, pl.ws, got, pick, nMatch);
+              tile, aid, splitk, pl.ws, got, pick, nMatch, (int)timedRan);
     }
     it = plans.emplace(key, pl).first;
   }
