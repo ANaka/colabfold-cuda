@@ -228,9 +228,9 @@ inline int jobProcessFlag(const std::string& f) {
     if (fp8Tensor() || proc().fp8Asked) { fprintf(stderr, "--no-fp8: this server folds with FP8 forms on this card - start one with --no-fp8 for this fold\n"); return -1; }
     return 1;      // (the server's own --no-fp8, its --f32, or a card with no FP8 form: the fold it would be anyway)
   }
-  if (f == "--fp8") {      // (a Hopper card folds in 8-bit where its server was started with --fp8; the other FP8 cards unless --no-fp8)
+  if (f == "--fp8") {      // (a Hopper or an Ampere card folds in 8-bit where its server was started with --fp8; the other FP8 cards unless --no-fp8)
     if (proc().fp8Asked) return 1;
-    if (proc().noFp8 || ccOf() == 90) { fprintf(stderr, "--fp8: this server folds without the 8-bit mode - start one with --fp8 for this fold\n"); return -1; }
+    if (proc().noFp8 || ccOf() == 90 || (ccOf() >= 80 && ccOf() < 89)) { fprintf(stderr, "--fp8: this server folds without the 8-bit mode - start one with --fp8 for this fold\n"); return -1; }
     return 1;
   }
   if (f == "--mem") { fprintf(stderr, "--mem: a report of the whole server's device memory - start the server with --mem\n"); return -1; }

@@ -30,4 +30,7 @@ __device__ __forceinline__ float absMax4(const half* p) {
 
 // float(n) for |n| < 2^22 with no conversion instruction (the GH200 branch's)
 __device__ __forceinline__ float fi(int n) { return __uint_as_float((uint32_t)(n + 0x400000) | 0x4B000000u) - 12582912.f; }
+// ...and for a sum of C products of two s8: 256 x 127^2 is under 2^22, wider sums are not (found by CUBE), and past it fi is
+// wrong or a NaN. The same bits wherever fi holds
+template <int C> __device__ __forceinline__ float fiC(int n) { if constexpr (C <= 256) return fi(n); else return (float)n; }
 }  // namespace ti8

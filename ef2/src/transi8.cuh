@@ -247,7 +247,7 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
       auto gate = [&](int e) {
         const float ri = e < 2 ? invA : invB;
                 auto fi = [](int n) { return __uint_as_float((uint32_t)(n + 0x400000) | 0x4B000000u) - 12582912.f; };   // (float(n), |n| < 2^22)
-        const float va = fi(ha[nt][e]) * (ri * ((e & 1) ? ia.y : ia.x)), vb = fi(hb[nt][e]) * (ri * ((e & 1) ? ib.y : ib.x));
+        const float va = ti8::fiC<C>(ha[nt][e]) * (ri * ((e & 1) ? ia.y : ia.x)), vb = ti8::fiC<C>(hb[nt][e]) * (ri * ((e & 1) ? ib.y : ib.x));
         return va * sigmH(va) * vb;
       };
       const int c = j * NC + cn;

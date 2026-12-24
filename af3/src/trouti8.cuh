@@ -173,10 +173,10 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
         const float2 ip = *reinterpret_cast<const float2*>(invP + nt * 8 + tig * 2), iq = *reinterpret_cast<const float2*>(invQ + nt * 8 + tig * 2);
         const float r0 = invR[mt][0], r1 = invR[mt][1];
         const int c = nt * 8 + tig * 2;
-        *reinterpret_cast<float2*>(Os + g * LDO + c) = make_float2(ti8::fi(pI[mt][nt][0]) * (r0 * ip.x), ti8::fi(pI[mt][nt][1]) * (r0 * ip.y));
-        *reinterpret_cast<float2*>(Os + (g + 8) * LDO + c) = make_float2(ti8::fi(pI[mt][nt][2]) * (r1 * ip.x), ti8::fi(pI[mt][nt][3]) * (r1 * ip.y));
-        *reinterpret_cast<float2*>(Os + g * LDO + 16 + c) = make_float2(ti8::fi(qI[mt][nt][0]) * (r0 * iq.x), ti8::fi(qI[mt][nt][1]) * (r0 * iq.y));
-        *reinterpret_cast<float2*>(Os + (g + 8) * LDO + 16 + c) = make_float2(ti8::fi(qI[mt][nt][2]) * (r1 * iq.x), ti8::fi(qI[mt][nt][3]) * (r1 * iq.y));
+        *reinterpret_cast<float2*>(Os + g * LDO + c) = make_float2(ti8::fiC<C>(pI[mt][nt][0]) * (r0 * ip.x), ti8::fiC<C>(pI[mt][nt][1]) * (r0 * ip.y));
+        *reinterpret_cast<float2*>(Os + (g + 8) * LDO + c) = make_float2(ti8::fiC<C>(pI[mt][nt][2]) * (r1 * ip.x), ti8::fiC<C>(pI[mt][nt][3]) * (r1 * ip.y));
+        *reinterpret_cast<float2*>(Os + g * LDO + 16 + c) = make_float2(ti8::fiC<C>(qI[mt][nt][0]) * (r0 * iq.x), ti8::fiC<C>(qI[mt][nt][1]) * (r0 * iq.y));
+        *reinterpret_cast<float2*>(Os + (g + 8) * LDO + 16 + c) = make_float2(ti8::fiC<C>(qI[mt][nt][2]) * (r1 * iq.x), ti8::fiC<C>(qI[mt][nt][3]) * (r1 * iq.y));
       }
       __syncwarp();
 #pragma unroll

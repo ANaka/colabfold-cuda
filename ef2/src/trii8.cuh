@@ -137,8 +137,8 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
           const float ri = invR[mt][e >> 1];
-          p[mt][nt][e] = ti8::fi(pI[mt][nt][e]) * (ri * ((e & 1) ? ip.y : ip.x));
-          q[mt][nt][e] = ti8::fi(qI[mt][nt][e]) * (ri * ((e & 1) ? iq.y : iq.x));
+          p[mt][nt][e] = ti8::fiC<C>(pI[mt][nt][e]) * (ri * ((e & 1) ? ip.y : ip.x));
+          q[mt][nt][e] = ti8::fiC<C>(qI[mt][nt][e]) * (ri * ((e & 1) ? iq.y : iq.x));
         }
       }
     }

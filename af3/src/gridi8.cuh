@@ -123,8 +123,8 @@ rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const
             const int hd = nt * 8 + 2 * tig + e;
             if (hd >= heads) continue;
             const float sc = e ? ip.y : ip.x;
-            if (pa != SIZE_MAX) raw[pa * heads + hd] = ti8::fi(pI[mt][nt][e]) * (invR[mt][0] * sc);
-            if (pb != SIZE_MAX) raw[pb * heads + hd] = ti8::fi(pI[mt][nt][2 + e]) * (invR[mt][1] * sc);
+            if (pa != SIZE_MAX) raw[pa * heads + hd] = ti8::fiC<C>(pI[mt][nt][e]) * (invR[mt][0] * sc);
+            if (pb != SIZE_MAX) raw[pb * heads + hd] = ti8::fiC<C>(pI[mt][nt][2 + e]) * (invR[mt][1] * sc);
           }
         }
       }
@@ -137,10 +137,10 @@ rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const
         const float2 ip = *reinterpret_cast<const float2*>(invP + nt * 8 + tig * 2), iq = *reinterpret_cast<const float2*>(invQ + nt * 8 + tig * 2);
         const float r0 = invR[mt][0], r1 = invR[mt][1];
         int c8p = (nt ^ sw0) * 8 + tig * 2, c8q = ((nt + 2) ^ sw0) * 8 + tig * 2;
-        *reinterpret_cast<half2*>(Ys + g * 32 + c8p) = __floats2half2_rn(ti8::fi(pI[mt][nt][0]) * (r0 * ip.x), ti8::fi(pI[mt][nt][1]) * (r0 * ip.y));
-        *reinterpret_cast<half2*>(Ys + (g + 8) * 32 + c8p) = __floats2half2_rn(ti8::fi(pI[mt][nt][2]) * (r1 * ip.x), ti8::fi(pI[mt][nt][3]) * (r1 * ip.y));
-        *reinterpret_cast<half2*>(Ys + g * 32 + c8q) = __floats2half2_rn(ti8::fi(qI[mt][nt][0]) * (r0 * iq.x), ti8::fi(qI[mt][nt][1]) * (r0 * iq.y));
-        *reinterpret_cast<half2*>(Ys + (g + 8) * 32 + c8q) = __floats2half2_rn(ti8::fi(qI[mt][nt][2]) * (r1 * iq.x), ti8::fi(qI[mt][nt][3]) * (r1 * iq.y));
+        *reinterpret_cast<half2*>(Ys + g * 32 + c8p) = __floats2half2_rn(ti8::fiC<C>(pI[mt][nt][0]) * (r0 * ip.x), ti8::fiC<C>(pI[mt][nt][1]) * (r0 * ip.y));
+        *reinterpret_cast<half2*>(Ys + (g + 8) * 32 + c8p) = __floats2half2_rn(ti8::fiC<C>(pI[mt][nt][2]) * (r1 * ip.x), ti8::fiC<C>(pI[mt][nt][3]) * (r1 * ip.y));
+        *reinterpret_cast<half2*>(Ys + g * 32 + c8q) = __floats2half2_rn(ti8::fiC<C>(qI[mt][nt][0]) * (r0 * iq.x), ti8::fiC<C>(qI[mt][nt][1]) * (r0 * iq.y));
+        *reinterpret_cast<half2*>(Ys + (g + 8) * 32 + c8q) = __floats2half2_rn(ti8::fiC<C>(qI[mt][nt][2]) * (r1 * iq.x), ti8::fiC<C>(qI[mt][nt][3]) * (r1 * iq.y));
       }
       __syncwarp();
 #pragma unroll
