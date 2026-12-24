@@ -29,12 +29,13 @@ def extract(q, files, route):
 def compile_object(q, toolchain, host):
     """Compile one generated translation unit with the quick builder's flags."""
     with tempfile.TemporaryDirectory(prefix="warp-check-") as tmp:
-        Path(tmp, "launcher.cu").write_text(q["launcher_diagnostics"](host), encoding="utf-8")
-        cmd = [toolchain.nvcc, *toolchain.flags, "-c", "launcher.cu", "-o", "launcher.o"]
-        proc = subprocess.run(cmd, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-        if proc.returncode:
-            raise RuntimeError(proc.stdout.strip() or f"nvcc exited {proc.returncode}")
+        cu = Path(tmp, "launcher.cu")
         obj = Path(tmp, "launcher.o")
+        cu.write_text(q["launcher_diagnostics"](host), encoding="utf-8")
+        try:
+            q["capture"]([toolchain.nvcc, *toolchain.flags, "-c", str(cu), "-o", str(obj)])
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(exc.output.strip() or f"nvcc exited {exc.returncode}") from exc
         if not obj.is_file() or not obj.stat().st_size:
             raise RuntimeError("nvcc produced no launcher object")
 
@@ -69,7 +70,9 @@ def main():
             base = args.relink.resolve(strict=True)
             if files != q["snapshot"](base):
                 parser.error("Split and source files differ. Use a matching split or omit --relink.")
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except subprocess.CalledProcessError as exc:
+        parser.error(exc.output.strip() or str(exc))
+    except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
 
     failed = []
