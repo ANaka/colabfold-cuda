@@ -1965,9 +1965,9 @@ inline bool lever(const char* name, size_t bytes, std::initializer_list<const ch
   return yes;
 }
 // how many rows of `perRow` bytes (up to `most`) what is free allows, `keep` of the card left spare
-inline size_t leverRows(const char* name, size_t perRow, size_t most, size_t keep) {
+inline size_t leverRows(const char* name, size_t perRow, size_t most, size_t keep, bool includeFloor = true) {
   size_t f, t; deviceMemInfo(&f, &t);
-  const size_t taken = keep + othersReserved(name) + LEVER_FLOOR;     // (a chunk sized to the room leaves the block's b room: LEVER_FLOOR)
+  const size_t taken = keep + othersReserved(name) + (includeFloor ? LEVER_FLOOR : 0); // (a chunk sized to the room leaves the block's b room: LEVER_FLOOR)
   const size_t spare = f > taken ? f - taken : 0;
   const size_t rows = std::min(spare / std::max<size_t>(perRow, 1), most);
   if (proc().mem) fprintf(stderr, "  memory rows %s: %zu of %zu\n", name, rows, most);

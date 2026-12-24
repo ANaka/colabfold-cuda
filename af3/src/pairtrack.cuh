@@ -1018,6 +1018,12 @@ inline bool wideTriWidth(int C) { return C == 128 || C == 256 || C == 384 || C =
 inline bool blockedFused(int n, int C) {
   return bf16Tensor() && n >= FUSED_WIDE_MIN_TOKENS && wideTriWidth(C) && fitsSmem(wideTriFitsSmem(C));
 }
+// Size of the fixed operand `b` kept live across blocks in triangleBlocked* (used as LEVER_FLOOR).
+inline size_t blockedTriBFloor(int n, int C, bool fast) {
+  const bool fp8 = fast && blockedFused(n, C) && fp8Tensor();
+  const int np = (fp8 || n >= 640) ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
+  return (size_t)np * np * C * (fp8 ? 1 : fast ? 2 : 4);
+}
 // ...and FP8 where the card has FP8 tensor instructions (fp8Tensor): b and each block's a e4m3, both directions in the
 // outgoing GEMM's layout (TN) - the incoming one's operands read transposed (RectMap::T: b' whole, a' a block of
 // z^T's rows, which are z's columns), its t2 rows landing at their own pair's place in the block - on a plane and blocks
@@ -1032,7 +1038,7 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
   int width = (int)std::max<size_t>(16, std::min<size_t>(np, (CHUNK / C) / np / 16 * 16));
   {
     const size_t perRow = (size_t)np * C * (sizeof(TQ) + 4);   // a, the product, t2
-    width = (int)std::max<size_t>(width, std::min<size_t>(np, leverRows("tri.blockRows", perRow, 1024, spareKept(cardBytes(), 16)) / 16 * 16));
+    width = (int)std::max<size_t>(width, std::min<size_t>(np, leverRows("tri.blockRows", perRow, 1024, spareKept(cardBytes(), 16), false) / 16 * 16));
   }
   TQ* a = scratch<TQ>("trib.aq", (size_t)width * np * C);
   B16* prod = scratch<B16>("trib.pbf", (size_t)width * np * C);
@@ -1096,7 +1102,7 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
   int width = (int)std::max<size_t>(8, std::min<size_t>(np, (CHUNK / C) / np / 8 * 8));
   {
     const size_t perRow = (size_t)np * C * 6;
-    width = (int)std::max<size_t>(width, std::min<size_t>(np, leverRows("tri.blockRows", perRow, 1024, spareKept(cardBytes(), 64)) / 8 * 8));
+    width = (int)std::max<size_t>(width, std::min<size_t>(np, leverRows("tri.blockRows", perRow, 1024, spareKept(cardBytes(), 64), false) / 8 * 8));
   }
   // ...and narrower where the card refuses that: the free memory counts the pool's idle pages, and pages idle among a
   // stage's live buffers cannot be one block's - OpenDDE's refiner at 1,768 residues (3,384 structural tokens) on a
@@ -1172,7 +1178,7 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
   int width = (int)std::max<size_t>(8, std::min<size_t>(np, (CHUNK / C) / np / 8 * 8));
   {
     const size_t perRow = (size_t)np * C * (sizeof(T) + 4);    // a and prod, a row each
-    width = (int)std::max<size_t>(width, std::min<size_t>(np, leverRows("tri.blockRows", perRow, 1024, spareKept(cardBytes(), 16)) / 8 * 8));
+    width = (int)std::max<size_t>(width, std::min<size_t>(np, leverRows("tri.blockRows", perRow, 1024, spareKept(cardBytes(), 16), false) / 8 * 8));
   }
   T* a = scratch<T>("trib.a", (size_t)width * np * C);
   float* prod = scratch<float>("trib.prod", (size_t)width * np * C);
@@ -1392,7 +1398,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         (planes128 && fp8Tensor() ? lever("tri.whole", askWhole, { "tri.a8", "tri.b8", "tri.pbf", "tri.t2whole" })
                                   : lever("tri.whole", askWhole, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" }));
     if (!whole) {
-      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole", "tri.a8", "tri.b8" });
+      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole", "tri.a8", "tri.b8", "tri.lnplane" });
       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
       return;
     }
