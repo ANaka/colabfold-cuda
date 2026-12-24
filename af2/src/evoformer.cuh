@@ -2246,8 +2246,10 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
           AttnW cw = attnWeights(S + "msa_column_attention/attention", b, C);
           attnVgWeight(cw, C);
           if (!MSA16_HALF) {
-            bf16Of(rw.out, (size_t)rw.H * rw.Dp * C);
-            bf16Of(cw.out, (size_t)cw.H * cw.Dp * C);
+            const __nv_bfloat16* rwo = bf16Of(rw.out, (size_t)rw.H * rw.Dp * C);
+            const __nv_bfloat16* cwo = bf16Of(cw.out, (size_t)cw.H * cw.Dp * C);
+            if (C == 256 && rw.H * rw.Dp == 256) outln90::warm(rwo);
+            if (C == 256 && cw.H * cw.Dp == 256) outln90::warm(cwo);
             bf16Of(PH(S + "msa_transition/transition1/weights", b), (size_t)C * I);
             bf16Of(w2, (size_t)(I + 8) * C);
             biasForBf16(P(S + "msa_transition/transition1/bias", b), I);
