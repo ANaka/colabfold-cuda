@@ -125,16 +125,26 @@ for i, pdb_id in enumerate(sorted(tasks)):
         failed.append((pdb_id, f"{type(e).__name__}: {e}"))
         continue
     job["name"] = pdb_id
-    json.dump(job, open(os.path.join(args.out, "jobs", f"{pdb_id}.json"), "w"), indent=1)
+    job_path = os.path.join(args.out, "jobs", f"{pdb_id}.json")
+    job_part = job_path + ".part"
+    with open(job_part, "w") as jf:
+        json.dump(job, jf, indent=1)
+    os.replace(job_part, job_path)
     rows.append({"pdb_id": pdb_id, "tasks": " ".join(sorted(tasks[pdb_id])), **describe(job),
                  "bonded_pairs": len(job.get("bondedAtomPairs") or [])})
     if (i + 1) % 100 == 0:
         print(f"{i + 1} / {len(tasks)}", flush=True)
 
-with open(os.path.join(args.out, "manifest.csv"), "w", newline="") as f:
-    w = csv.DictWriter(f, fieldnames=list(rows[0]))
-    w.writeheader()
-    w.writerows(rows)
 print(f"{len(rows)} jobs written, {len(failed)} failed")
 for pdb_id, why in failed:
     print(f"  FAILED {pdb_id}: {why[:200]}")
+if rows:
+    manifest_path = os.path.join(args.out, "manifest.csv")
+    manifest_part = manifest_path + ".part"
+    with open(manifest_part, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    os.replace(manifest_part, manifest_path)
+if failed or not rows:
+    sys.exit(1)
