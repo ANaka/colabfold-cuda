@@ -2222,6 +2222,11 @@ gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate
 #ifndef LF_ADA_TOKGRID
 #define LF_ADA_TOKGRID 2
 #endif
+// sm_121 (GB10, 48 SMs): unlock 5-sample token-grouped gatedAddAdaLn kernels (gatedAddAdaLnW32K / BundledK / TokK /
+// SamplesK) that were gated out only by smCount() >= 114. --define=LF_ADA_GB10=0 restores baseline.
+#ifndef LF_ADA_GB10
+#define LF_ADA_GB10 1
+#endif
 inline bool adaTokGrid(bool a16) {
   static const int cc = ccOf();
   return hopperKernels() || (LF_ADA_TOKGRID && cc >= 100) || (LF_ADA_TOKGRID > 1 && a16 && cc == 89);
@@ -2259,7 +2264,8 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           static const bool adalnS8 = true;
           static const bool pdl8 = true;
           const bool sampleGridOk = y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
-                                    rows == 5 * period && adaTokGrid(A16) && tri90::smCount() >= 114;
+                                    rows == 5 * period && adaTokGrid(A16) &&
+                                    (tri90::smCount() >= 114 || (LF_ADA_GB10 && ccOf() == 121));
           if constexpr (!A16) {
             if (ADALN_E8 > 0.f && ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, true, true><<<rows, th, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8, ADALN_E8B); return; }
           }
