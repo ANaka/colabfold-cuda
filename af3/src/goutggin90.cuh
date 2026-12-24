@@ -351,14 +351,32 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   const int first = (p.evenDeal && p.tiles <= EVEN_ROUNDS * stride) ? (int)blockIdx.x + cw * (int)gridDim.x : (int)blockIdx.x * L::RW + cw;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
 
+  const uint32_t tcDiv = (!EDGE && p.tto) ? (uint32_t)p.n : (uint32_t)p.tilesRow;
+  const uint32_t tcMul = (!GO_E8) ? (0xffffffffu / tcDiv) : 0u;
   auto tileCoordsById = [&](int t, int& ar, int& b0, bool& isEdge) {
     if constexpr (EDGE) {
       if (t < p.bodyTiles) { isEdge = true; ar = t * 4; b0 = p.tilesRow * 64; return; }
-      const int tb = t - p.bodyTiles;
-      isEdge = false; ar = tb / p.tilesRow; b0 = (tb % p.tilesRow) * 64; return;
+      const uint32_t tb = (uint32_t)(t - p.bodyTiles);
+      uint32_t q, r;
+      if constexpr (!GO_E8) {
+        q = __umulhi(tb, tcMul); r = tb - q * tcDiv;
+        if (r >= tcDiv) { ++q; r -= tcDiv; }
+      } else {
+        q = tb / tcDiv; r = tb - q * tcDiv;
+      }
+      isEdge = false; ar = (int)q; b0 = (int)r * 64; return;
     }
-    if (p.tto) { isEdge = false; ar = t % p.n; b0 = (t / p.n) * 64; return; }
-    isEdge = false; ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
+    const uint32_t ut = (uint32_t)t;
+    uint32_t q, r;
+    if constexpr (!GO_E8) {
+      q = __umulhi(ut, tcMul); r = ut - q * tcDiv;
+      if (r >= tcDiv) { ++q; r -= tcDiv; }
+    } else {
+      q = ut / tcDiv; r = ut - q * tcDiv;
+    }
+    isEdge = false;
+    if (p.tto) { ar = (int)r; b0 = (int)q * 64; }
+    else { ar = (int)q; b0 = (int)r * 64; }
   };
   auto tileCoords = [&](int k, int& ar, int& b0, bool& isEdge) {
     tileCoordsById(first + k * stride, ar, b0, isEdge);
@@ -743,10 +761,17 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         n0 = zs::pk(fmaf(accA[4 * nb], p.e8io, zs::lo(x0[nb])),     fmaf(accA[4 * nb + 1], p.e8io, zs::hi(x0[nb])));
         n1 = zs::pk(fmaf(accA[4 * nb + 2], p.e8io, zs::lo(x1[nb])), fmaf(accA[4 * nb + 3], p.e8io, zs::hi(x1[nb])));
       } else if constexpr (HACC16) {
-        const float2 o0 = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb]));
-        const float2 o1 = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb + 1]));
-        n0 = zs::pk(zs::lo(x0[nb]) + o0.x, zs::hi(x0[nb]) + o0.y);
-        n1 = zs::pk(zs::lo(x1[nb]) + o1.x, zs::hi(x1[nb]) + o1.y);
+        if constexpr (zs::F16) {
+          const __half2 h0 = __hadd2(*reinterpret_cast<const __half2*>(&x0[nb]), *reinterpret_cast<const __half2*>(&accAH[2 * nb]));
+          const __half2 h1 = __hadd2(*reinterpret_cast<const __half2*>(&x1[nb]), *reinterpret_cast<const __half2*>(&accAH[2 * nb + 1]));
+          n0 = *reinterpret_cast<const uint32_t*>(&h0);
+          n1 = *reinterpret_cast<const uint32_t*>(&h1);
+        } else {
+          const float2 o0 = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb]));
+          const float2 o1 = __half22float2(*reinterpret_cast<const __half2*>(&accAH[2 * nb + 1]));
+          n0 = zs::pk(zs::lo(x0[nb]) + o0.x, zs::hi(x0[nb]) + o0.y);
+          n1 = zs::pk(zs::lo(x1[nb]) + o1.x, zs::hi(x1[nb]) + o1.y);
+        }
       } else {
         n0 = zs::pk(zs::lo(x0[nb]) + accA[4 * nb],     zs::hi(x0[nb]) + accA[4 * nb + 1]);
         n1 = zs::pk(zs::lo(x1[nb]) + accA[4 * nb + 2], zs::hi(x1[nb]) + accA[4 * nb + 3]);

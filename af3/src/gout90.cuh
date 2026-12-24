@@ -2575,7 +2575,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
     if constexpr (EDGE) {
       if (t >= p.bodyTiles) { isEdge = true; edgeAt(p, t - p.bodyTiles, ar, b0); return; }
     }
-    ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
+    const uint32_t ut = (uint32_t)t, d = (uint32_t)p.tilesRow;
+    const uint32_t q = ut / d;
+    ar = (int)q; b0 = (int)(ut - q * d) * 64;
   };
 
   if (wg == 0) {
@@ -2758,27 +2760,49 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
     else fenceF(acc);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
-    barWait(xFull + cw, it & 1);
     {
-      uint32_t xa[16], xb[16];
-      ldTile128(xa, xb, uXw, wiw, ln);
-      const __half2 hh = __float2half2_rn(0.5f);
+      if constexpr (HACC_W2 && !EDGE) {
 #pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        uint32_t v0, v1, t0, t1;
-        if constexpr (HACC_W2) {
+        for (int nb = 0; nb < 16; ++nb) {
+          uint32_t v0, v1;
           asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(v0) : "r"(accH[2 * nb]), "r"(0x38003800u));
           asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(v1) : "r"(accH[2 * nb + 1]), "r"(0x38003800u));
-        } else {
-          v0 = packH(0.5f * acc[4 * nb], 0.5f * acc[4 * nb + 1]);
-          v1 = packH(0.5f * acc[4 * nb + 2], 0.5f * acc[4 * nb + 3]);
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(accH[2 * nb]) : "r"(v0));
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(accH[2 * nb + 1]) : "r"(v1));
         }
-        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
-        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
-        const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&xa[nb]), hh), h1 = __hmul2(*reinterpret_cast<const __half2*>(&xb[nb]), hh);
-        const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&t0), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&t1), h1);
-        af[nb >> 1][(nb & 1) * 2] = *reinterpret_cast<const uint32_t*>(&g0);
-        af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
+        barWait(xFull + cw, it & 1);
+        uint32_t xa[16], xb[16];
+        ldTile128(xa, xb, uXw, wiw, ln);
+        const __half2 hh = __float2half2_rn(0.5f);
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&xa[nb]), hh), h1 = __hmul2(*reinterpret_cast<const __half2*>(&xb[nb]), hh);
+          const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&accH[2 * nb]), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&accH[2 * nb + 1]), h1);
+          af[nb >> 1][(nb & 1) * 2] = *reinterpret_cast<const uint32_t*>(&g0);
+          af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
+        }
+      } else {
+        barWait(xFull + cw, it & 1);
+        uint32_t xa[16], xb[16];
+        ldTile128(xa, xb, uXw, wiw, ln);
+        const __half2 hh = __float2half2_rn(0.5f);
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          uint32_t v0, v1, t0, t1;
+          if constexpr (HACC_W2) {
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(v0) : "r"(accH[2 * nb]), "r"(0x38003800u));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(v1) : "r"(accH[2 * nb + 1]), "r"(0x38003800u));
+          } else {
+            v0 = packH(0.5f * acc[4 * nb], 0.5f * acc[4 * nb + 1]);
+            v1 = packH(0.5f * acc[4 * nb + 2], 0.5f * acc[4 * nb + 3]);
+          }
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
+          const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&xa[nb]), hh), h1 = __hmul2(*reinterpret_cast<const __half2*>(&xb[nb]), hh);
+          const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&t0), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&t1), h1);
+          af[nb >> 1][(nb & 1) * 2] = *reinterpret_cast<const uint32_t*>(&g0);
+          af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
+        }
       }
     }
 #pragma unroll
@@ -2817,10 +2841,17 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       for (int nb = 0; nb < 16; ++nb) {
         uint32_t v0, v1;
         if constexpr (HACC_W2) {
-          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
-          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
-          v0 = zs::pk(zs::lo(x0[nb]) + f0.x, zs::hi(x0[nb]) + f0.y);
-          v1 = zs::pk(zs::lo(x1[nb]) + f1.x, zs::hi(x1[nb]) + f1.y);
+          if constexpr (zs::F16) {
+            const __half2 h0 = __hadd2(*reinterpret_cast<const __half2*>(&x0[nb]), *reinterpret_cast<const __half2*>(&accH[2 * nb]));
+            const __half2 h1 = __hadd2(*reinterpret_cast<const __half2*>(&x1[nb]), *reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
+            v0 = *reinterpret_cast<const uint32_t*>(&h0);
+            v1 = *reinterpret_cast<const uint32_t*>(&h1);
+          } else {
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
+            v0 = zs::pk(zs::lo(x0[nb]) + f0.x, zs::hi(x0[nb]) + f0.y);
+            v1 = zs::pk(zs::lo(x1[nb]) + f1.x, zs::hi(x1[nb]) + f1.y);
+          }
         } else {
           v0 = zs::pk(zs::lo(x0[nb]) + acc[4 * nb],     zs::hi(x0[nb]) + acc[4 * nb + 1]);
           v1 = zs::pk(zs::lo(x1[nb]) + acc[4 * nb + 2], zs::hi(x1[nb]) + acc[4 * nb + 3]);
@@ -2992,10 +3023,17 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         if constexpr (HACC_W2) {
-          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
-          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
-          x0[nb] = zs::pk(zs::lo(x0[nb]) + f0.x, zs::hi(x0[nb]) + f0.y);
-          x1[nb] = zs::pk(zs::lo(x1[nb]) + f1.x, zs::hi(x1[nb]) + f1.y);
+          if constexpr (zs::F16) {
+            const __half2 h0 = __hadd2(*reinterpret_cast<const __half2*>(&x0[nb]), *reinterpret_cast<const __half2*>(&accH[2 * nb]));
+            const __half2 h1 = __hadd2(*reinterpret_cast<const __half2*>(&x1[nb]), *reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
+            x0[nb] = *reinterpret_cast<const uint32_t*>(&h0);
+            x1[nb] = *reinterpret_cast<const uint32_t*>(&h1);
+          } else {
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
+            x0[nb] = zs::pk(zs::lo(x0[nb]) + f0.x, zs::hi(x0[nb]) + f0.y);
+            x1[nb] = zs::pk(zs::lo(x1[nb]) + f1.x, zs::hi(x1[nb]) + f1.y);
+          }
           ovf |= zs::nonfinite2(x0[nb]) | zs::nonfinite2(x1[nb]);
         } else {
           x0[nb] = zs::pk(zs::lo(x0[nb]) + acc[4 * nb],     zs::hi(x0[nb]) + acc[4 * nb + 1]);
