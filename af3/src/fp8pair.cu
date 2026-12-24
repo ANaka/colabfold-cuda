@@ -59,11 +59,11 @@ void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, co
   else { if (pairBf16) go(std::integral_constant<int, 4>{}, BF{}); else go(std::integral_constant<int, 4>{}, FL{}); }
 }
 bool transition8hReady() {
-#if LF_PTRANS8H_SM12
+#if LF_PTRANS8H_SM12 && !LF_PAIR_FP16
   static_assert(f8a::XN_SCALE_H == f8k::XN_SCALE_H, "XN_SCALE_H mismatch between host and device");
   static thread_local const bool ready = [] {
     cudaFuncAttributes a{};
-    return cudaFuncGetAttributes(&a, pairTransition8hK<__nv_bfloat16>) == cudaSuccess && a.ptxVersion >= 120;
+    return cudaFuncGetAttributes(&a, pairTransition8hK<__nv_bfloat16>) == cudaSuccess && ((a.ptxVersion == 89 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208) || a.ptxVersion >= 120);
   }();
   return ready;
 #else

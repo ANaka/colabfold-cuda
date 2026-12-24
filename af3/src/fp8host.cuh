@@ -110,14 +110,12 @@ inline bool transition8(float* x, size_t rows, int C, int I, const std::string& 
   // 3,338 -> 3,066 ms, five passes)
   if (!on() || !haccAllowed() || ccMajor() == 10 || C != 128 || I % 32 || !fitsSmem(transition8Smem(WM))) return false;
   const E4& w1 = weight(pre + ".transition1#8", Wh(pre + ".transition1"), C, 2 * I);     // [2 I][C]: a's rows then b's
-#if LF_PTRANS8H_SM12
-  if (lfmath::allowApprox() && (ccOf() == 120 || ccOf() == 121) && fitsSmem(transition8hSmem())) {
+#if LF_PTRANS8H_SM12 && !LF_PAIR_FP16
+  if (lfmath::allowApprox() && (ccOf() == 89 || ccOf() == 120 || ccOf() == 121) && fitsSmem(transition8hSmem()) && transition8hReady()) {
     if (unsigned* ovf = pvHaccAcquire()) {
-      if (transition8hReady()) {
-        launchTransition8h(PAIR16, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
-                           w1.wt, Wh(pre + ".transition2"), rows, I, w1.inv / XN_SCALE_H, ovf, STREAM);
-        return true;
-      }
+      launchTransition8h(PAIR16, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                         w1.wt, Wh(pre + ".transition2"), rows, I, w1.inv / XN_SCALE_H, ovf, STREAM);
+      return true;
     }
   }
 #endif
