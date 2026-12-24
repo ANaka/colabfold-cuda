@@ -250,6 +250,7 @@ inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)
 #include "../../af3/src/tricontract.cuh"
 #include "fp8tri.cuh"
+#include "triout8.cuh"
 #include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
 // --fp8 on a Hopper card (fp8TriHopper): the triangle's planes e4m3 and, where the output kernel takes it (outputMode 3: 256 tokens and
 // up), its product too - the kernels the AF3 port and the Hopper branches share (pair90.cuh, triin90.cuh; NEON's neon-opt-h100 form)
@@ -317,8 +318,8 @@ struct ProdCalState {
     }
     resolvedN = n;
   }
-  std::tuple<bool, float, float*> pick(const std::string& key, float defaultScale) {
-    if (!tri90::fullProdCal()) return {false, defaultScale, nullptr};
+  std::tuple<bool, float, float*> pick(const std::string& key, float defaultScale, bool forceCal = false) {
+    if (!forceCal && !tri90::fullProdCal()) return {false, defaultScale, nullptr};
     ensureBuf();
     auto it = idx.find(key);
     if (it == idx.end()) {
@@ -332,7 +333,7 @@ struct ProdCalState {
     return {false, scale[it->second], nullptr};
   }
 };
-inline ProdCalState& prodCalState() { static ProdCalState s; return s; }
+inline ProdCalState& prodCalState() { static LF_TLS ProdCalState s; return s; }
 inline float ef2CnScale() { return tri90::fullProdCal() ? 4.f : 16.f; }
 inline float ef2SwScale(const std::string& Tn) {
   if (!tri90::fullProdCal()) return 4.f;
@@ -401,6 +402,26 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       if (!f8t::triIn(Tn, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), a, b, t2q, L, Lp, plane, rm, C))
         triIn256<F8, F8>(pair, mask, Tn, a, b, t2q, L, Lp, plane, rm);
       TP* prod = scratch<TP>("ftri.prod", plane * C);
+#if LF_EF2_PROD8_SM12
+      // sm_120 only (tuned/verified on RTX 5090; recycled trunk/lmEncoder blocks only so 1-pass stages pay no calibration cost).
+      // Reuses the mutually exclusive ftri.prod slot (2*plane*C >= plane*C bytes) to preserve roomFor OOM budgeting.
+      const bool recycles = (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/"));
+      if (PAIR16 && C == 256 && ccOf() == 120 && lfmath::allowApprox() && recycles && to8sm12::ready(Lp)) {
+        auto [useBf16Cal, sc, amaxP] = prodCalState().pick(Tn, 1.f, true);
+        if (!useBf16Cal) {
+          uint8_t* prod8 = reinterpret_cast<uint8_t*>(prod);
+          if (outgoing) triContractTN8(Lp, plane, C, sc, a, b, prod8);
+          else triContractTN8(Lp, plane, C, sc, b, a, prod8);
+          to8sm12::run(prod8, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp, sc);
+          return false;
+        }
+        if (outgoing) triContractTN(Lp, plane, C, 1.f, a, b, prod, true);
+        else triContractTN(Lp, plane, C, 1.f, b, a, prod, true);
+        if (amaxP) bf16AbsMaxK<<<256, 256, 0, STREAM>>>(prod, plane * C, amaxP);
+        triangleOut<4, TP, F8, 32>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp);
+        return false;
+      }
+#endif
       // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with a', b' the transposed operands, sum_k b'[i][k] a'[j][k])
       if (outgoing) triContractTN(Lp, plane, C, 1.f, a, b, prod, true);
       else triContractTN(Lp, plane, C, 1.f, b, a, prod, true);
