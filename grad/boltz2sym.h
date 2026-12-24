@@ -199,15 +199,20 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
       for (size_t i = tokenStart[k2]; i < tokenStart[k2 + 1]; ++i) byName[P.name[(size_t)keep[k2] * D + atoms[i].s]] = i;
     }
     const auto& namings = pit->second;
+    if (namings.empty() || namings[0].empty()) continue;
+    const size_t width = namings[0].size();
+    std::vector<const std::vector<std::string>*> valid;
+    for (const auto& nm : namings) if (nm.size() == width) valid.push_back(&nm);
+    if (valid.empty()) continue;
     std::vector<size_t> cols;
-    for (size_t q = 0; q < namings[0].size(); ++q) {
+    for (size_t q = 0; q < width; ++q) {
       bool all = true;
-      for (const auto& nm : namings) all = all && byName.count(nm[q]);
+      for (const auto* nm : valid) all = all && byName.count((*nm)[q]);
       if (all) cols.push_back(q);
     }
     std::vector<Alt> alts;
-    for (const auto& nm : namings) {
-      Alt a; for (size_t q : cols) a.push_back({byName[namings[0][q]], byName[nm[q]]});
+    for (const auto* nm : valid) {
+      Alt a; for (size_t q : cols) a.push_back({byName[(*valid[0])[q]], byName[(*nm)[q]]});
       alts.push_back(a);
     }
     if (!cols.empty()) groups.push_back(alts);
