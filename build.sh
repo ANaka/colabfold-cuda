@@ -86,8 +86,9 @@ rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
 # toolkits put it in <cuda>/extras/CUPTI/include, which nvcc does not search; a conda toolkit has it in include/.
 cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
 # ptxas on its own threads (nvcc's --split-compile is the NVVM optimiser's alone): the same SASS, kernel for kernel - 332 MB
-# of sm_90a PTX in 2,847 kernels took 560 s on one thread and 112 s on 30 (CUDA 12.8). From CUDA 12.4, where ptxas has it
-ptxsplit=(); [ -n "$nvcc_bin" ] && "$nvcc_bin" --version | grep -qE "release (12\.([4-9]|[1-9][0-9])|1[3-9])" && ptxsplit=(-Xptxas --split-compile=0)
+# of sm_90a PTX in 2,847 kernels took 560 s on one thread and 112 s on 30 (CUDA 12.8). ptxas is asked, since 12.6's lacks it
+# (its help read whole: `| grep -q` closes the pipe on it, which pipefail reads as no)
+ptxsplit=(); [ -n "$nvcc_bin" ] && [[ "$("$(dirname "$nvcc_bin")/ptxas" --help 2>&1)" == *--split-compile* ]] && ptxsplit=(-Xptxas --split-compile=0)
 for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
   [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$root/extras/CUPTI/include"); break; }
 done
