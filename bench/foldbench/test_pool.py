@@ -1,0 +1,59 @@
+import csv
+import os
+import tempfile
+import unittest
+
+import pool
+
+
+def _write_run(root, ref_rows, raw_rows):
+    ref_dir = os.path.join(root, "eval", "run")
+    raw_dir = os.path.join(ref_dir, "raw")
+    os.makedirs(raw_dir, exist_ok=True)
+    with open(os.path.join(ref_dir, "prediction_reference.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["pdb_id", "seed", "sample", "ranking_score"])
+        w.writerows(ref_rows)
+    with open(os.path.join(raw_dir, pool.FILES[0]), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["pdb_id", "interface_chain_id_1", "interface_chain_id_2", "seed", "sample", "dockq_score"])
+        w.writerows(raw_rows)
+
+
+class PoolTopTests(unittest.TestCase):
+    def test_nan_ranking_score_does_not_beat_finite_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = os.path.join(tmp, "mode-run")
+            _write_run(
+                run,
+                ref_rows=[
+                    ["8abc", "42", "0", "nan"],
+                    ["8abc", "42", "1", "0.85"],
+                    ["8abc", "42", "2", "0.40"],
+                ],
+                raw_rows=[
+                    ["8abc", "A", "B", "42", "0", "0.01"],
+                    ["8abc", "A", "B", "42", "1", "0.75"],
+                    ["8abc", "A", "B", "42", "2", "0.30"],
+                ],
+            )
+            got = pool.top(run)
+            self.assertEqual(got, {("8abc", "A", "B"): 0.75})
+
+    def test_raw_target_missing_from_reference_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = os.path.join(tmp, "mode-run")
+            _write_run(
+                run,
+                ref_rows=[["8abc", "42", "0", "0.90"]],
+                raw_rows=[
+                    ["8abc", "A", "B", "42", "0", "0.60"],
+                    ["9missing", "A", "B", "42", "0", "0.80"],
+                ],
+            )
+            got = pool.top(run + os.sep)
+            self.assertEqual(got, {("8abc", "A", "B"): 0.60})
+
+
+if __name__ == "__main__":
+    unittest.main()
