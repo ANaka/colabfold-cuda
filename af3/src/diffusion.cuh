@@ -3837,6 +3837,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (!w8.scVt) {
             CK(keptMalloc(&w8.scVt, (size_t)NQ * sizeof(float)));
             scaleColScRangeK<<<blocks(NQ), 256, 0, STREAM>>>(w8.sc, w8.scVt, NQ, 2 * Wd, 3 * Wd, exp2f((float)vt8K - 8.f));
+            pdlMarkPack();
           }
           const int nT64 = (n + 63) / 64;
           const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
@@ -3848,6 +3849,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         } else if (useTokV512 && !w8.scV512) {
           CK(keptMalloc(&w8.scV512, (size_t)NQ * sizeof(float)));
           scaleColScRangeK<<<blocks(NQ), 256, 0, STREAM>>>(w8.sc, w8.scV512, NQ, 2 * Wd, 3 * Wd, 1.f / 512.f);
+          pdlMarkPack();
         }
         if (!dualDone) { fprintf(stderr, "diffusion: qkvAllE8 expected fused dual AdaLN\n"); lfExit(1); }
         e8Sat("denoiser: QKV All-E8 AdaLN (per-row)", x8, (size_t)krows * C);
@@ -3896,6 +3898,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         } else if (useTokV512 && !w8.scV512) {
           CK(keptMalloc(&w8.scV512, (size_t)NVG * sizeof(float)));
           scaleColScV512K<<<blocks(NVG), 256, 0, STREAM>>>(w8.sc, w8.scV512, NVG, Wd);
+          pdlMarkPack();
         }
         if (!dualDone)
           dgemm90::launchQuantRowE4(at(x, C), x8, xSc, (int)grows, C);

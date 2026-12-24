@@ -55,7 +55,7 @@ template <int N> __device__ __forceinline__ void cpWait() {
 }
 __device__ __forceinline__ void ldsm4(uint32_t (&d)[4], const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(su(p)));
+               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(su(p)) : "memory");
 }
 __device__ __forceinline__ float sigmH(float x) {
   float t;
