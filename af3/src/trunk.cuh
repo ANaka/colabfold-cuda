@@ -2215,14 +2215,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     // row-major P (bi*O x n*O) = L_blk^T R where L_blk is [S][bi*O] with row stride n*O.
     // col-major: P^T (n*O x bi*O) = R^T(op N on R as (n*O x S), ld n*O) * L_blk (op T)
     if (opmP8) {
-      const bool opmPick = !(t.native && t.drawn);
-      fp8GemmTN(n * O, bi * O, Sp8, (down * opmP8Sc) / (opm8Sc * opm8Sc), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P8, n * O, 0, 1, CUDA_R_8F_E4M3, 0.f, true, opmPick, opmAmaxD);
+      fp8GemmTN(n * O, bi * O, Sp8, (down * opmP8Sc) / (opm8Sc * opm8Sc), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P8, n * O, 0, 1, CUDA_R_8F_E4M3, 0.f, true, opmAmaxD);
       e8Sat("trunk: opm P8", P8, (size_t)bi * per);
     } else if (opm8) {
-      // Variable-row MSA draws (Protenix-2 / OpenDDE / Mol-1) change K = Sp8 every pass: skip the 8-algo
-      // online timing loop so cuBLASLt picks its #1 32 MiB workspace kernel directly without 16 benchmark GEMMs.
-      const bool opmPick = !(t.native && t.drawn);
-      fp8GemmTN(n * O, bi * O, Sp8, down / (opm8Sc * opm8Sc), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F, 0.f, true, opmPick);
+      fp8GemmTN(n * O, bi * O, Sp8, down / (opm8Sc * opm8Sc), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F, 0.f, true);
     } else {
       CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
                       L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));

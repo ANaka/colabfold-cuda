@@ -3,21 +3,6 @@
 #include "common.cuh"
 #include "tc8_90.cuh"
 
-// Pin one cuBLASLt plan per (plane, C) for the channel-batched triangle contraction instead of timing
-// at first use, so a cold process and a served one run the same algorithm and write the same bytes.
-//   0  the previous behaviour: time 8 candidates at first use
-//   1  pin the tile, zero workspace only (costs 0.56% at np=608, where the timed winner carries ws=4)
-//   2  pin the tile with its workspace - a fixed scratch size is still a fixed choice
-#ifndef LF_TRI_LT_PIN
-#define LF_TRI_LT_PIN 2
-#endif
-
-// Print the plan each (plane, C) settles on, to measure a new width before giving it a table entry.
-// Off in shipped builds and compiled out entirely, so it costs nothing and reads no environment.
-#ifndef LF_TRI_LT_DUMP
-#define LF_TRI_LT_DUMP 0
-#endif
-
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
 // 84.7 us at np 264 (261 tokens), 83 against 111 at 336, 31 against 39 at 200 - and level at 360
@@ -109,9 +94,52 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 // through cuBLASLt into a bf16 product; else bf16 (bf16Gemms)
 // C (m x n, bf16 or `ct`, column-major, ld ldc) = A^T B, A k x m (ld lda) and B k x n (ld ldb) e4m3 - the one layout
 // (TN) an FP8 GEMM takes, batched over `batch` at the given strides; f32 accumulation. A plan a shape, cached
+// The cuBLASLt plan fp8GemmTN takes: by its tile, from a table or a rule, never timed at run time (two processes timed one shape to two
+// plans, and so to two outputs). 0, or a tile that is not among the offers: the heuristic's first offer.
+//   Ada, Blackwell (sm_89, sm_120, sm_121): tile 20 everywhere. Every plane from 208 to 1,408 in steps of 16, 128 and 256 channels, bf16
+//   and e4m3 products: an RTX PRO 6000's first offers are 21-27% off the best on average and tile 20 0.3% or less, an L40S's 6-11% and 0.4-2%.
+//   H100, B200: no one tile, so the square planes whose first offer is 1% or more slower (the mean 7-10%, 816 on an H100 70%). The winner
+//   hardly depends on the channels (320, 384 and 448 timed on the H100 too), so the idle planes of liveunits.cuh change nothing.
+// Timed with cuBLASLt 12.8's 16 offers; a release that offers other tiles falls back to its own first.
+inline int lt8Tile(int m, int n, int k, int lda, bool e8) {
+  const int cc = ccOf();
+  if (cc != 90 && cc != 100) return 20;
+  if (m != n || n != k) return 0;
+  if (cc == 90 && e8 && m == 1200 && lda == 1280) return 201;
+  static const short H16[][2] = {
+      {272, 235}, {288, 151}, {304, 243}, {320, 29}, {336, 251}, {384, 28}, {400, 266}, {416, 184}, {432, 184}, {448, 29},
+      {480, 30}, {496, 201}, {512, 20}, {528, 460}, {544, 151}, {576, 184}, {592, 243}, {608, 30}, {624, 412}, {640, 29},
+      {656, 495}, {688, 201}, {736, 151}, {784, 29}, {800, 465}, {816, 419}, {832, 184}, {848, 421}, {864, 414}, {880, 409},
+      {896, 165}, {912, 465}, {928, 195}, {944, 465}, {960, 29}, {976, 23}, {1008, 23}, {1024, 20}, {1056, 201}, {1104, 139},
+      {1120, 465}, {1136, 154}, {1152, 184}, {1216, 201}, {1264, 502}, {1280, 184}, {1296, 460}, {1312, 458}, {1328, 467},
+      {1360, 419}, {1376, 201}, {1392, 421},
+  };
+  static const short H8[][2] = {
+      {208, 215}, {224, 221}, {240, 227}, {272, 235}, {288, 151}, {304, 243}, {320, 30}, {336, 251}, {352, 255}, {368, 28},
+      {400, 268}, {416, 184}, {432, 184}, {448, 29}, {464, 276}, {480, 30}, {496, 201}, {528, 166}, {544, 151}, {592, 243},
+      {608, 30}, {624, 215}, {640, 29}, {656, 495}, {672, 221}, {688, 201}, {720, 23}, {768, 29}, {784, 338}, {800, 421},
+      {816, 236}, {832, 184}, {848, 240}, {864, 221}, {880, 221}, {896, 29}, {976, 23}, {1008, 23}, {1024, 201}, {1056, 201},
+      {1072, 236}, {1136, 154}, {1168, 227}, {1200, 244}, {1216, 201}, {1232, 23}, {1264, 248}, {1280, 29}, {1360, 236},
+      {1376, 201}, {1392, 240},
+  };
+  static const short B16[][2] = {
+      {256, 20}, {272, 26}, {304, 243}, {336, 408}, {352, 409}, {368, 32}, {384, 32}, {432, 29}, {544, 458}, {576, 535}, {592, 423},
+      {640, 29}, {656, 24}, {672, 414}, {688, 232}, {704, 209}, {720, 232}, {736, 23}, {768, 23}, {832, 570}, {864, 414},
+      {880, 414}, {896, 32}, {928, 32}, {960, 32}, {992, 23}, {1024, 23}, {1104, 232}, {1136, 177}, {1184, 23}, {1216, 23},
+      {1232, 513}, {1248, 23}, {1264, 502}, {1280, 23}, {1296, 472}, {1312, 232}, {1344, 32}, {1376, 421}, {1392, 443}, {1408, 201},
+  };
+  static const short B8[][2] = {
+      {272, 235}, {304, 243}, {320, 29}, {352, 409}, {368, 32}, {384, 32}, {512, 23}, {544, 194}, {592, 423}, {640, 29}, {656, 24},
+      {672, 414}, {704, 23}, {720, 232}, {736, 23}, {752, 24}, {768, 23}, {864, 414}, {880, 423}, {896, 32}, {928, 32}, {960, 32},
+      {992, 23}, {1024, 23}, {1088, 32}, {1104, 232}, {1136, 177}, {1152, 32}, {1184, 23}, {1216, 23}, {1232, 24}, {1248, 23},
+      {1264, 502}, {1280, 23}, {1312, 414}, {1344, 32}, {1360, 443}, {1376, 443}, {1392, 443}, {1408, 201},
+  };
+  const auto find = [&](const auto& t) { for (const auto& e : t) if (e[0] == m) return (int)e[1]; return 0; };
+  return cc == 90 ? (e8 ? find(H8) : find(H16)) : (e8 ? find(B8) : find(B16));
+}
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f,
-                      bool fastAccum = true, bool pickAlgo = true, float* amaxD = nullptr, const float* dScalePtr = nullptr) {
+                      bool fastAccum = true, float* amaxD = nullptr, const float* dScalePtr = nullptr) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS float* dScale1 = nullptr;
@@ -123,7 +151,6 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   auto it = plans.find(key);
   if (it == plans.end()) {
     static const bool faOn = true;
-    static const bool pickOn = true;
     Plan pl{};
     CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
@@ -156,119 +183,23 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     pl.lc = layout(fp8Out ? CUDA_R_16BF : ct, m, n, ldc, sC);
     pl.ld = fp8Out ? layout(ct, m, n, ldc, sC) : pl.lc;
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(STREAM, &cap);
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
-    static const int tile8Env = -1;
-    static const int tile8E4Env = -1;
-    const bool contr8 = batch == 128 && m == n && n == k && lda == m && ldb == m && ldc == m &&
-                        sA == (long long)m * m && sB == sA && sC == sA && ct == CUDA_R_16BF;
-    const bool contr8E4 = batch == 128 && m == n && n == k && lda == ldb && lda == ldc &&
-                          sA == (long long)lda * lda && sB == sA && sC == sA && ct == CUDA_R_8F_E4M3;
-    const int wantTile8E4 = contr8E4 ? (tile8E4Env >= 0 ? tile8E4Env :
-        (m == 1408 && lda == 1408 ? 201 : m == 1200 && lda == 1280 ? 201 : m == 1024 && lda == 1024 ? 201 :
-         m == 800 && lda == 800 ? 30 : m == 608 && lda == 608 ? 30 : 0)) : 0;
-    // The square triangle contraction is batched over channels, so batch == C and never 128: contr8 and
-    // contr8E4 never match it, every plane took a timed pick, and two fresh processes were observed
-    // choosing different algorithms for one shape (plane 1024 at C=448, plane 1280 at C=320).
-    // Pin one plan per (plane, C), the way wantTile8 does. C: 256, 320 and 448 (Mol-1's pairformer and
-    // PairMixer), 384 (OpenDDE). A shape with no table entry still never times: it takes the heuristic's
-    // first candidate, which is a fixed choice. Tiles measured on H100 SXM 700W / CUDA 13.0,
-    // --family=mol1 --fp8 --approx; hopper-gated, so other cards keep the previous path.
-    static const int tile8MEnv = -1;
-    // (and any other batch: a layer with idle planes contracts only its live ones, liveunits.cuh, a count of 64s that differs from
-    // layer to layer)
-    const bool contr8M = LF_TRI_LT_PIN && hopperKernels() && batch >= 64 && batch % 64 == 0 && batch != 128 &&
-                         m == n && n == k && lda == m && ldb == m && ldc == m &&
-                         sA == (long long)m * m && sB == sA && sC == sA && ct == CUDA_R_16BF;
-    // Only 320 and 448 are measured, so only they may look up a tile. 256 and 384 are still inside
-    // contr8M, so they never time; with no entry they take the heuristic's first candidate.
-    const bool tbl8M = contr8M && (batch == 320 || batch == 448);
-    const int wantTile8M = tbl8M ? (tile8MEnv >= 0 ? tile8MEnv :
-        (m == 304 ? 243 : m == 320 ? 30 : m == 336 ? 251 : m == 352 ? 201 : m == 368 ? 32 :
-         m == 384 ? 28 : m == 400 ? 266 : m == 416 ? 184 : m == 432 ? 184 : m == 496 ? 201 :
-         m == 528 ? 460 : m == 608 ? 30 : m == 800 ? 465 : m == 1024 ? 20 :
-         m == 1280 ? 29 : m == 1408 ? 201 : 0)) : 0;
-    const int wantTile8 = contr8 ? (tile8Env >= 0 ? tile8Env :
-        (m == 1200 ? 244 : m == 1008 ? 24 : m == 800 ? 421 : m == 528 ? 201 : m == 400 ? 220 : 0))
-        : (wantTile8E4 ? wantTile8E4 : wantTile8M);
-    const bool canTime = pickOn && pickAlgo && !wantTile8E4 && !contr8M && beta == 0.f && cap == cudaStreamCaptureStatusNone;
-    if (canTime || !pickAlgo) {
-      size_t wsLim = 32 << 20;
-      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
-      cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, canTime ? 8 : 1, res, &got);
-    }
-    if (!canTime && contr8M && LF_TRI_LT_PIN >= 2) {
-      size_t wsLim2 = 32 << 20;
-      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim2, sizeof(wsLim2)));
-      cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got);
-    }
-    if (!got) {
-      for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {
-        CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-        if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, wantTile8 ? 16 : 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) break;
-      }
-    }
+    size_t wsLim = 32 << 20;     // (the offers ask for a few bytes; ws below is a scratch buffer)
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
+    cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got);
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (!got) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
-    // Scan every candidate rather than stopping at the first match, so the log can report how many
-    // candidates carried the wanted tile: one match is a unique choice, several is a first-of-many.
-    int pick = 0, nMatch = 0;
-    bool pinMatched = false;
-    if (!canTime && wantTile8) {
-      for (int i = 0; i < got; ++i) {
-        // The timed winners all carry a small workspace, which pl.ws honours at call time via scratch().
-        // For the channel-batched contraction we pin the tile with its workspace: a fixed scratch size
-        // is still a fixed choice, and it is what the zero-workspace filter alone was costing at np=608.
-        const bool allowWs = (LF_TRI_LT_PIN >= 2) && contr8M;
-        if (res[i].state != CUBLAS_STATUS_SUCCESS || (!allowWs && res[i].workspaceSize != 0)) continue;
-        uint32_t tile = 0, splitk = 1; size_t sz = 0;
-        if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
-            tile == (uint32_t)wantTile8 &&
-            cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
-            splitk <= 1) {
-          if (!nMatch) { pick = i; pinMatched = true; }
-          ++nMatch;
-        }
-      }
+    const int want = lt8Tile(m, n, k, lda, fp8Out);
+    int pick = -1;
+    for (int i = 0; i < got && pick < 0; ++i) {
+      uint32_t tile = 0, splitk = 1; size_t sz = 0;
+      if (want && res[i].state == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
+          tile == (uint32_t)want && splitk <= 1) pick = i;
     }
+    for (int i = 0; i < got && pick < 0; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS) pick = i;
+    if (pick < 0) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
     pl.algo = res[pick].algo; pl.ws = res[pick].workspaceSize;
-    const bool timedRan = canTime && got > 1;
-    if (timedRan) {
-      size_t maxWs = 0;
-      for (int i = 0; i < got; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize > maxWs) maxWs = res[i].workspaceSize;
-      void* tmpWs = maxWs ? scratch<unsigned char>("tri.fp8ws", maxWs) : nullptr;
-      cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-      float bestMs = 1e9f;
-      const void* cPtr = (beta == 0.f) ? nullptr : Cm;
-      for (int i = 0; i < got; ++i) {
-        if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
-        void* w = res[i].workspaceSize ? tmpWs : nullptr;
-        if (cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &res[i].algo, w, res[i].workspaceSize, STREAM) != CUBLAS_STATUS_SUCCESS) continue;
-        CK(cudaEventRecord(e0, STREAM));
-        for (int r = 0; r < 3; ++r)
-          CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &res[i].algo, w, res[i].workspaceSize, STREAM));
-        CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
-        float ms = 1e9f; CK(cudaEventElapsedTime(&ms, e0, e1));
-        if (ms < bestMs) { bestMs = ms; pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; pick = i; }
-      }
-      CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
-      if (useAmax) CK(cudaMemsetAsync(amaxD, 0, sizeof(float), STREAM));
-    }
-#if LF_TRI_LT_DUMP
-    {
-      uint32_t tile = 0, splitk = 0, aid = 0; size_t sz = 0;
-      cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
-      cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
-      cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_ID, &aid, sizeof(aid), &sz);
-      fprintf(stderr, "LTPLAN m=%d n=%d k=%d batch=%d lda=%d ldb=%d ldc=%d ct=%d timed=%d want=%d matched=%d "
-                      "tile=%u algo=%u splitk=%u ws=%zu got=%d pick=%d nmatch=%d ran=%d\n",
-              m, n, k, batch, lda, ldb, ldc, (int)ct, (int)canTime, wantTile8, (int)pinMatched,
-              tile, aid, splitk, pl.ws, got, pick, nMatch, (int)timedRan);
-    }
-#else
-    (void)pinMatched; (void)nMatch; (void)timedRan;
-#endif
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;
@@ -358,7 +289,7 @@ inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, 
 }
 inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p,
                            cudaDataType ct = CUDA_R_8F_E4M3, const float* dScalePtr = nullptr) {
-  fp8GemmTN(np, np, np, alpha, b, ld, (long long)cs, a, ld, (long long)cs, p, ld, (long long)cs, C, ct, 0.f, true, true, nullptr, dScalePtr);
+  fp8GemmTN(np, np, np, alpha, b, ld, (long long)cs, a, ld, (long long)cs, p, ld, (long long)cs, C, ct, 0.f, true, nullptr, dScalePtr);
 }
 inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
   triContractTN8(np, np, cs, C, alpha, a, b, p);
