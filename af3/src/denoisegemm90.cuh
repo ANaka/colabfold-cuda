@@ -2297,10 +2297,10 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
       if (tg < p.nT64 * 64) {
         const int g0 = 2 * G;
         const int mA0 = m0 + 16 * G + 2 * q, mA1 = mA0 + 8;
-        const float sx0x = (mA0 < p.M) ? __ldg(p.xSc + mA0) : 0.f;
-        const float sx0y = (mA0 + 1 < p.M) ? __ldg(p.xSc + mA0 + 1) : 0.f;
-        const float sx1x = (mA1 < p.M) ? __ldg(p.xSc + mA1) : 0.f;
-        const float sx1y = (mA1 + 1 < p.M) ? __ldg(p.xSc + mA1 + 1) : 0.f;
+        const float sx0x = (mA0 < p.M) ? p.xSc[mA0] : 0.f;
+        const float sx0y = (mA0 + 1 < p.M) ? p.xSc[mA0 + 1] : 0.f;
+        const float sx1x = (mA1 < p.M) ? p.xSc[mA1] : 0.f;
+        const float sx1y = (mA1 + 1 < p.M) ? p.xSc[mA1 + 1] : 0.f;
         uint32_t w0 = q2(acc[4 * g0] * (swA * sx0x), acc[4 * g0 + 1] * (swA * sx0y))
                     | (q2(acc[4 * (g0 + 1)] * (swA * sx1x), acc[4 * (g0 + 1) + 1] * (swA * sx1y)) << 16);
         uint32_t w1 = q2(acc[4 * g0 + 2] * (swB * sx0x), acc[4 * g0 + 3] * (swB * sx0y))
@@ -2330,8 +2330,8 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
       if (c2 < n16) {
         const int g0 = (rOff >> 3) + 2 * c2;
         const int mA0 = m0 + 8 * g0 + 2 * q, mA1 = mA0 + 8;
-        const float2 sx0 = (mA0 < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA0)) : make_float2(0.f, 0.f);
-        const float2 sx1 = (mA1 < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA1)) : make_float2(0.f, 0.f);
+        const float2 sx0 = (mA0 < p.M) ? *reinterpret_cast<const float2*>(p.xSc + mA0) : make_float2(0.f, 0.f);
+        const float2 sx1 = (mA1 < p.M) ? *reinterpret_cast<const float2*>(p.xSc + mA1) : make_float2(0.f, 0.f);
         const int srow = 16 * c2 + 8 * (mtx >> 1) + (lane & 7);
         stsm_x4_t(sO_u + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4),
                   pack_h2(acc[4 * g0] * (swA * sx0.x), acc[4 * g0 + 1] * (swA * sx0.y)),
@@ -2634,6 +2634,7 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
     }
     wgmma_wait<0>();
     if (wiw == 0 && lane == 0) { mbar_arrive_cta(empty + ((u - 1u) & 3u)); }
+    if (iv == 0) PDL_WAIT();
     const int nA = n0 + wg * 64 + wiw * 16 + g, nB = nA + 8;
     const float swA = __ldg(p.wSc + nA), swB = __ldg(p.wSc + nB);
     if (isVt) {
@@ -2654,8 +2655,8 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
           if (mH0 < p.krows) {
             const int g0 = 2 * G;
             const int mA0 = mH0 + 2 * q, mA1 = mA0 + 8;
-            const float2 s0 = __ldg(reinterpret_cast<const float2*>(p.xSc + mA0));
-            const float2 s1 = (mA1 < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA1)) : make_float2(0.f, 0.f);
+            const float2 s0 = *reinterpret_cast<const float2*>(p.xSc + mA0);
+            const float2 s1 = (mA1 < p.M) ? *reinterpret_cast<const float2*>(p.xSc + mA1) : make_float2(0.f, 0.f);
             const uint32_t loA = q2(acc[4 * g0] * (swA * s0.x), acc[4 * g0 + 1] * (swA * s0.y));
             const uint32_t hiA = q2(acc[4 * (g0 + 1)] * (swA * s1.x), acc[4 * (g0 + 1) + 1] * (swA * s1.y));
             const uint32_t loB = q2(acc[4 * g0 + 2] * (swB * s0.x), acc[4 * g0 + 3] * (swB * s0.y));
@@ -2694,14 +2695,14 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
           const int mA0 = m0 + 16 * G + 2 * q, mA1 = mA0 + 8;
           float sx0x, sx0y, sx1x, sx1y;
           if ((p.ntok & 1) == 0) {
-            const float2 s0 = (mA0 < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA0)) : make_float2(0.f, 0.f);
-            const float2 s1 = (mA1 < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA1)) : make_float2(0.f, 0.f);
+            const float2 s0 = (mA0 < p.M) ? *reinterpret_cast<const float2*>(p.xSc + mA0) : make_float2(0.f, 0.f);
+            const float2 s1 = (mA1 < p.M) ? *reinterpret_cast<const float2*>(p.xSc + mA1) : make_float2(0.f, 0.f);
             sx0x = s0.x; sx0y = s0.y; sx1x = s1.x; sx1y = s1.y;
           } else {
-            sx0x = (mA0 < p.M) ? __ldg(p.xSc + mA0) : 0.f;
-            sx0y = (mA0 + 1 < p.M) ? __ldg(p.xSc + mA0 + 1) : 0.f;
-            sx1x = (mA1 < p.M) ? __ldg(p.xSc + mA1) : 0.f;
-            sx1y = (mA1 + 1 < p.M) ? __ldg(p.xSc + mA1 + 1) : 0.f;
+            sx0x = (mA0 < p.M) ? p.xSc[mA0] : 0.f;
+            sx0y = (mA0 + 1 < p.M) ? p.xSc[mA0 + 1] : 0.f;
+            sx1x = (mA1 < p.M) ? p.xSc[mA1] : 0.f;
+            sx1y = (mA1 + 1 < p.M) ? p.xSc[mA1 + 1] : 0.f;
           }
           uint32_t w0 = q2(acc[4 * g0] * (swA * sx0x), acc[4 * g0 + 1] * (swA * sx0y))
                       | (q2(acc[4 * (g0 + 1)] * (swA * sx1x), acc[4 * (g0 + 1) + 1] * (swA * sx1y)) << 16);
@@ -2733,8 +2734,8 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
         if (c2 < n16) {
           const int g0 = (rOff >> 3) + 2 * c2;
           const int mA0 = m0 + 8 * g0 + 2 * q, mA1 = mA0 + 8;
-          const float2 sx0 = (mA0 < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA0)) : make_float2(0.f, 0.f);
-          const float2 sx1 = (mA1 < p.M) ? __ldg(reinterpret_cast<const float2*>(p.xSc + mA1)) : make_float2(0.f, 0.f);
+          const float2 sx0 = (mA0 < p.M) ? *reinterpret_cast<const float2*>(p.xSc + mA0) : make_float2(0.f, 0.f);
+          const float2 sx1 = (mA1 < p.M) ? *reinterpret_cast<const float2*>(p.xSc + mA1) : make_float2(0.f, 0.f);
           const int srow = 16 * c2 + 8 * (mtx >> 1) + (lane & 7);
           stsm_x4_t(sO_u + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4),
                     pack_h2(acc[4 * g0] * (swA * sx0.x), acc[4 * g0 + 1] * (swA * sx0.y)),
@@ -3558,20 +3559,24 @@ DG90_IMPL void launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float*
   p.krows = useVt ? ((M / ntok) * ntok) : M;
   p.vtCont = (vtCont ? 1 : 0) | (rot7 ? 2 : 0);
   p.nBlocks = nBlocks; p.nN = nN;
-  const int rW = sms / 16;
-  const int wResRem = nGRows % rW;
-  const bool useWRes = LF_QKV_WRES && nN == 16 && sms >= 112
-                       && (qk8 != nullptr ? (nGRows >= 14) : (nGRows >= 6 * rW && (wResRem == 0 || wResRem >= rW - 2)));
-  if (useWRes) {
-    constexpr int smemW3 = 6 * 192 * 128 + 3 * BM * 128 + 3 * 8192 + 256;
-    static_assert(smemW3 <= 232448, "qkvAllE8_144WResK smem");
-    static LF_TLS bool attrWRes = false;
-    if (!attrWRes) {
-      CK(cudaFuncSetAttribute(qkvAllE8_144WResK, cudaFuncAttributeMaxDynamicSharedMemorySize, smemW3));
-      attrWRes = true;
+  const int maxRows = (useVt && !vtCont && nVtRows > nGRows) ? nVtRows : nGRows;
+  if (LF_QKV_WRES && nN == 16 && sms >= 112 && maxRows > 0) {
+    const int rMax = sms / 16;
+    const int rounds = (maxRows + rMax - 1) / rMax;
+    const int rW = (maxRows + rounds - 1) / rounds;
+    const int wResRem = maxRows % rW;
+    const bool useWRes = (qk8 != nullptr) ? (nGRows >= 14) : (nGRows >= 6 * rW && (wResRem == 0 || wResRem >= rW - 2));
+    if (useWRes) {
+      constexpr int smemW3 = 6 * 192 * 128 + 3 * BM * 128 + 3 * 8192 + 256;
+      static_assert(smemW3 <= 232448, "qkvAllE8_144WResK smem");
+      static LF_TLS bool attrWRes = false;
+      if (!attrWRes) {
+        CK(cudaFuncSetAttribute(qkvAllE8_144WResK, cudaFuncAttributeMaxDynamicSharedMemorySize, smemW3));
+        attrWRes = true;
+      }
+      pdlLaunch(qkvAllE8_144WResK, dim3((unsigned)(16 * rW)), dim3(512), smemW3, p);
+      return;
     }
-    pdlLaunch(qkvAllE8_144WResK, dim3((unsigned)(16 * rW)), dim3(512), smemW3, p);
-    return;
   }
   static LF_TLS bool attrAllE8 = false;
   if (!attrAllE8) {
