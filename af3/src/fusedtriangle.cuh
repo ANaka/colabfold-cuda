@@ -32,9 +32,9 @@ inline void needF32Pair(const char* where) {
   if (PAIR16) { fprintf(stderr, "%s has no bf16-pair form: the stack should have kept the pair f32\n", where); lfExit(1); }
 }
 // ...and with the flag given (the trunk's pair outside its pair-track updates: t.p16)
-#define WITH_PT(flag, ...) do { if (flag) { using PT = __nv_bfloat16; __VA_ARGS__; } else { using PT = float; __VA_ARGS__; } } while (0)
+#define WITH_PT(flag, ...) do { if (flag) { using PT = P16; __VA_ARGS__; } else { using PT = float; __VA_ARGS__; } } while (0)
 template <class PT> __device__ __forceinline__ void pairSt(float* p, size_t i, float v) { reinterpret_cast<PT*>(p)[i] = fromF<PT>(v); }
-#define WITH_PAIR_T(...) do { if (PAIR16) { using PT = __nv_bfloat16; __VA_ARGS__; } else { using PT = float; __VA_ARGS__; } } while (0)
+#define WITH_PAIR_T(...) do { if (PAIR16) { using PT = P16; __VA_ARGS__; } else { using PT = float; __VA_ARGS__; } } while (0)
 template <class PT> __device__ __forceinline__ float pairLd(const float* p, size_t i) {
   return (float)reinterpret_cast<const PT*>(p)[i];
 }
@@ -42,24 +42,34 @@ template <class PT> __device__ __forceinline__ float4 pairLd4(const float* p, si
   if constexpr (std::is_same_v<PT, float>) return *reinterpret_cast<const float4*>(p + i);
   else {
     uint2 w = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(p) + i);
-    float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&w.x)), b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&w.y));
+    float2 a, b;
+    if constexpr (std::is_same_v<PT, half>) { a = __half22float2(*reinterpret_cast<half2*>(&w.x)); b = __half22float2(*reinterpret_cast<half2*>(&w.y)); }
+    else { a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&w.x)); b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&w.y)); }
     return make_float4(a.x, a.y, b.x, b.y);
   }
 }
 template <class PT> __device__ __forceinline__ void pairSt4(float* p, size_t i, float4 v) {
   if constexpr (std::is_same_v<PT, float>) *reinterpret_cast<float4*>(p + i) = v;
   else {
-    __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y), b = __floats2bfloat162_rn(v.z, v.w);
-    uint2 w; w.x = *reinterpret_cast<uint32_t*>(&a); w.y = *reinterpret_cast<uint32_t*>(&b);
+    uint2 w;
+    if constexpr (std::is_same_v<PT, half>) {
+      half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+      w.x = *reinterpret_cast<uint32_t*>(&a); w.y = *reinterpret_cast<uint32_t*>(&b);
+    } else {
+      __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y), b = __floats2bfloat162_rn(v.z, v.w);
+      w.x = *reinterpret_cast<uint32_t*>(&a); w.y = *reinterpret_cast<uint32_t*>(&b);
+    }
     *reinterpret_cast<uint2*>(reinterpret_cast<PT*>(p) + i) = w;
   }
 }
 template <class PT> __device__ __forceinline__ float2 pairLd2(const float* p, size_t i) {
   if constexpr (std::is_same_v<PT, float>) return *reinterpret_cast<const float2*>(p + i);
+  else if constexpr (std::is_same_v<PT, half>) return __half22float2(*reinterpret_cast<const half2*>(reinterpret_cast<const PT*>(p) + i));
   else return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(reinterpret_cast<const PT*>(p) + i));
 }
 template <class PT> __device__ __forceinline__ void pairSt2(float* p, size_t i, float2 v) {
   if constexpr (std::is_same_v<PT, float>) *reinterpret_cast<float2*>(p + i) = v;
+  else if constexpr (std::is_same_v<PT, half>) *reinterpret_cast<half2*>(reinterpret_cast<PT*>(p) + i) = __floats2half2_rn(v.x, v.y);
   else *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<PT*>(p) + i) = __floats2bfloat162_rn(v.x, v.y);
 }
 #ifndef LN_VEC16
@@ -1463,7 +1473,7 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
       float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + cl0), v;
       if constexpr (PF) v = pv[hh][i];
       else {
-        const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].x)), hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].y));
+        const float2 lo = p2f(*reinterpret_cast<const P162*>(&pv[hh][i].x)), hi = p2f(*reinterpret_cast<const P162*>(&pv[hh][i].y));
         v = make_float4(lo.x, lo.y, hi.x, hi.y);
       }
       if (ob) {
@@ -1586,7 +1596,7 @@ gridOutPK(const half* __restrict__ gathered, const half* __restrict__ Wout,
         float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + cl0), v;
         if constexpr (PF) { v = pv[hh][i]; }
         else {
-          const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].x)), hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].y));
+          const float2 lo = p2f(*reinterpret_cast<const P162*>(&pv[hh][i].x)), hi = p2f(*reinterpret_cast<const P162*>(&pv[hh][i].y));
           v = make_float4(lo.x, lo.y, hi.x, hi.y);
         }
         if (ob) {
@@ -1842,7 +1852,7 @@ gridOutSK(const half* __restrict__ gathered, const half* __restrict__ Wout, floa
     float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + (lane % LR) * 4), v;
     if constexpr (PF) { v = pv[i]; }
     else {
-      const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[i].x)), hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[i].y));
+      const float2 lo = p2f(*reinterpret_cast<const P162*>(&pv[i].x)), hi = p2f(*reinterpret_cast<const P162*>(&pv[i].y));
       v = make_float4(lo.x, lo.y, hi.x, hi.y);
     }
     if (ob) {

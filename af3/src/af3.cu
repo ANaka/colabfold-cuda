@@ -1191,7 +1191,7 @@ static int foldMain(int argc, char** argv) {
         SHORT_PAIR_SHARE = 1;                 // (the one-GPU head, the whole pair: bf16 only where it is short of room)
         const bool p16 = shortPair(nn, t.C);
         float* head = whole;
-        if (!p16) { head = dalloc(pc); fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(whole), head, pc); }
+        if (!p16) { head = dalloc(pc); fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const P16*>(whole), head, pc); }
         const bool was16 = TRUNK_PAIR16; TRUNK_PAIR16 = p16;
         dealConfidence(head);
         TRUNK_PAIR16 = was16; SHORT_PAIR_SHARE = W;
@@ -1288,7 +1288,7 @@ static int foldMain(int argc, char** argv) {
         if (TRUNK_PAIR16) {          // (the head reads an f32 pair)
           const size_t pc = (size_t)t.n * t.n * t.C;
           widened = dalloc(pc);
-          fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(t.pair), widened, pc);
+          fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const P16*>(t.pair), widened, pc);
           resPair = widened;
         }
         DdeConfidence dc = ddeConfidence(resPair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,

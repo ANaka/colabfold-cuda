@@ -688,19 +688,19 @@ constexpr size_t NEVER_WHOLE = ~(size_t)0;     // (transition's rowsMost: always
 template <class T, class PT = float>
 __global__ void __launch_bounds__(256, 6)
 gatedAddK(float* pair, const T* proj, const T* gate, size_t n) {
-  if constexpr (std::is_same_v<T, half> && std::is_same_v<PT, __nv_bfloat16>) {
+  if constexpr (std::is_same_v<T, half> && std::is_same_v<PT, P16>) {
     if ((n & 7) == 0) {
       size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
       if (i >= (n >> 3)) return;
       uint4 p = reinterpret_cast<uint4*>(pair)[i], pr = reinterpret_cast<const uint4*>(proj)[i],
             gt = reinterpret_cast<const uint4*>(gate)[i];
-      __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&p);
+      P162* pp = reinterpret_cast<P162*>(&p);
       const half2* pr2 = reinterpret_cast<const half2*>(&pr);
       const half2* gt2 = reinterpret_cast<const half2*>(&gt);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        float2 x = __bfloat1622float2(pp[k]), a = __half22float2(pr2[k]), g = __half22float2(gt2[k]);
-        pp[k] = __floats2bfloat162_rn(x.x + a.x * sigm(g.x), x.y + a.y * sigm(g.y));
+        float2 x = p2f(pp[k]), a = __half22float2(pr2[k]), g = __half22float2(gt2[k]);
+        pp[k] = f2p(x.x + a.x * sigm(g.x), x.y + a.y * sigm(g.y));
       }
       reinterpret_cast<uint4*>(pair)[i] = p;
       return;
@@ -728,15 +728,15 @@ inline float* pairRow(float* pair, size_t row, int C) {
 inline const float* pairRow(const float* pair, size_t row, int C) { return pairRow(const_cast<float*>(pair), row, C); }
 // pair16[r] += h[r] for rows of C halves (the bf16 pair's row-direction grid output, after its f16 GEMM)
 __global__ void __launch_bounds__(256, 6)
-addHalfToBf16K(__nv_bfloat16* pair, const half* h, size_t n8) {
+addHalfToBf16K(P16* pair, const half* h, size_t n8) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n8) return;
   uint4 p = reinterpret_cast<uint4*>(pair)[i], a = reinterpret_cast<const uint4*>(h)[i];
-  __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&p); const half2* aa = reinterpret_cast<const half2*>(&a);
+  P162* pp = reinterpret_cast<P162*>(&p); const half2* aa = reinterpret_cast<const half2*>(&a);
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
-    float2 x = __bfloat1622float2(pp[k]), y = __half22float2(aa[k]);
-    pp[k] = __floats2bfloat162_rn(x.x + y.x, x.y + y.y);
+    float2 x = p2f(pp[k]), y = __half22float2(aa[k]);
+    pp[k] = f2p(x.x + y.x, x.y + y.y);
   }
   reinterpret_cast<uint4*>(pair)[i] = p;
 }
@@ -747,7 +747,7 @@ inline void rowOut16(const half* gathered, float* pair, size_t rows, int Wd, int
   for (size_t r0 = 0; r0 < rows; r0 += per) {
     size_t r = std::min(per, rows - r0);
     linear<half, half>(gathered + r0 * Wd, o, r, Wd, C, w);
-    addHalfToBf16K<<<blocks(r * C / 8), 256, 0, STREAM>>>(reinterpret_cast<__nv_bfloat16*>(pair) + r0 * C, o, r * C / 8);
+    addHalfToBf16K<<<blocks(r * C / 8), 256, 0, STREAM>>>(reinterpret_cast<P16*>(pair) + r0 * C, o, r * C / 8);
   }
 }
 // LN of pair rows [r0, r0 + rows) into out (the pair f32 or, under PAIR16, bf16)
@@ -1601,7 +1601,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (C == CC && PAIR16 && int8Asked() && smHolds(2, tri8::smem<CC>()) && tri8::wavesFilled512((size_t)np * np)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt, d); });
-            tri8::run<__nv_bfloat16, __nv_bfloat16, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs);
+            tri8::run<P16, __nv_bfloat16, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs);
             i8In = true;
           }
           if (i8In) {} else
@@ -1611,7 +1611,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             // (256 channels on an A100: trii8.cuh's INT8 form - ESMFold2's, 1.37-1.41x of triIn256K from 512 tokens)
             if (CC == 256 && C == 256 && PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>())) {
               const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<256>(), [&](unsigned char* d) { tri8::pack<256>(wt, d); });
-              tri8::run<__nv_bfloat16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs);
+              tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs);
             } else
             if (!(C == 128 && triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr)))
             wideWarps<CC>(C, [&](auto warps) {
@@ -1701,7 +1701,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     linear<T, T>(centred, t1, rows, HW, C, pre + ".outputProjection");
     linear<T, T>(norm + r0 * C, t2, rows, C, C, pre + ".gatingLinear");
     WITH_PAIR_T(
-      size_t gw = std::is_same_v<T, half> && std::is_same_v<PT, __nv_bfloat16> && ((rows * C) & 7) == 0 ? (rows * C) >> 3
+      size_t gw = std::is_same_v<T, half> && std::is_same_v<PT, P16> && ((rows * C) & 7) == 0 ? (rows * C) >> 3
                 : std::is_same_v<T, half> && std::is_same_v<PT, float> && ((rows * C) & 3) == 0 ? (rows * C) >> 2 : rows * C;
       gatedAddK<T, PT><<<blocks(gw), 256, 0, STREAM>>>(pairRow(into(pair), r0, C), t1, t2, rows * C));
   }
@@ -1841,7 +1841,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
       const unsigned char* wq = i8Packed(pre + ".ti8f", ti8f::packedBytes(I),
                                          [&](unsigned char* d) { ti8f::pack(Wh(pre + ".transition1"), Wh(pre + ".transition2"), d, I); });
-      ti8f::run<__nv_bfloat16>(x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, rows, I, into(x));   // (Chai-1's parallel update: into another pair)
+      ti8f::run<P16>(x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, rows, I, into(x));   // (Chai-1's parallel update: into another pair)
       return;
     }
   // (512 channels on an A100, a bf16 pair - IntelliFold-2: the widening on the INT8 tensor cores, ti8w, 1.4x transitionUpK<512>'s;
@@ -1855,7 +1855,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     using G5 = ti8w::Geo<CW, 8, 16>;
     if (!xnGiven && PAIR16 && C == CW && I % 16 == 0 && int8Asked() && smHolds(2, G5::smem()) &&
         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
-      using B16 = __nv_bfloat16;
+      using B16 = P16;
       const unsigned char* wq = i8Packed(pre + ".ti8w", (size_t)(I / 16) * G5::CHUNK,
                                          [&](unsigned char* d) { ti8w::quantiseW1<CW, 16>(Wh(pre + ".transition1"), d, I); });
       const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
@@ -1905,7 +1905,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
           if (PAIR16) {
             // a bf16 pair: the gated rows in bf16 and the second GEMM bf16 throughout, accumulating straight into the
             // pair - no f16 product and add pass
-            using B16 = __nv_bfloat16;
+            using B16 = P16;
             B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
 #if LF_AF3_UP2
             if constexpr (CC == 256 && WU == 8 && NC == 32 && XR == 1) {
@@ -1913,10 +1913,10 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
                 constexpr size_t smem2 = transitionUpSmem<256, 4, 32, 1, 2>();
                 static_assert(smem2 == smem, "MT=2 row footprint matches 8-warp smem");
                 static LF_TLS bool attr2 = false;
-                if (!attr2) { smemAttr((transitionUpK<256, 4, 32, 1, __nv_bfloat16, __nv_bfloat16, 2, 2>), (int)smem2); attr2 = true; }
+                if (!attr2) { smemAttr((transitionUpK<256, 4, 32, 1, P16, P16, 2, 2>), (int)smem2); attr2 = true; }
                 for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
                   size_t r = std::min(rowsPer, rows - r0);
-                  transitionUpK<256, 4, 32, 1, __nv_bfloat16, __nv_bfloat16, 2, 2><<<(unsigned)((r + 127) / 128), 128, smem2, STREAM>>>(
+                  transitionUpK<256, 4, 32, 1, P16, P16, 2, 2><<<(unsigned)((r + 127) / 128), 128, smem2, STREAM>>>(
                     pairRow(x, r0, C), W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1t, gated, r, I);
                   linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
                 }
@@ -1974,7 +1974,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // a width the per-width kernels above are not built for (Mol-1's 448), off Hopper: the widening as one GEMM at any width a multiple
     // of 64, the LayerNorm folded into it (glu80.cuh), then the second GEMM into the pair. (Hopper takes glu90.cuh at every width; here
     // the per-width kernels stay where they exist, glu80 measuring 6-7% slower than them on an A100 and 2-14% on an RTX PRO 6000.)
-    using B16 = __nv_bfloat16;
+    using B16 = P16;
     const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
     const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gatedbf"}))
                         ? full : CHUNK / 2;
@@ -1982,7 +1982,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
     for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
       size_t r = std::min(rowsPer, rows - r0);
-      glu80::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
+      glu80::up(reinterpret_cast<const P16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
       linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
     }
     return;
@@ -2065,7 +2065,7 @@ inline std::string paddedColumns(const std::string& w, int C, int k, int kp) {
 template <class PT = float, class TO = float>
 __global__ void __launch_bounds__(256, 6)
 addGridK(float* __restrict__ pair, const TO* __restrict__ out, int n, int C, size_t r0, size_t R, bool tr) {
-  if constexpr (std::is_same_v<PT, __nv_bfloat16> && std::is_same_v<TO, half>) {
+  if constexpr (std::is_same_v<PT, P16> && std::is_same_v<TO, half>) {
     if ((C & 7) == 0) {
       int c8 = C >> 3;
       size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -2082,12 +2082,12 @@ addGridK(float* __restrict__ pair, const TO* __restrict__ out, int n, int C, siz
         idx8 = to * (size_t)c8 + c;
       }
       uint4 p = reinterpret_cast<uint4*>(pair)[idx8], a = reinterpret_cast<const uint4*>(out)[t];
-      __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&p);
+      P162* pp = reinterpret_cast<P162*>(&p);
       const half2* aa = reinterpret_cast<const half2*>(&a);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        float2 x = __bfloat1622float2(pp[k]), y = __half22float2(aa[k]);
-        pp[k] = __floats2bfloat162_rn(x.x + y.x, x.y + y.y);
+        float2 x = p2f(pp[k]), y = __half22float2(aa[k]);
+        pp[k] = f2p(x.x + y.x, x.y + y.y);
       }
       reinterpret_cast<uint4*>(pair)[idx8] = p;
       return;
@@ -2794,7 +2794,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if constexpr (std::is_same_v<T, half>)
           gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;
             const bool first = r0 == 0;      // (the first chunk's launch reads every pair for the bias)
-            gi8::run<__nv_bfloat16, CW>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, qkvgOut, first ? raw : nullptr, heads, n, tr,
+            gi8::run<P16, CW>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, qkvgOut, first ? raw : nullptr, heads, n, tr,
                                         r0 * n, first ? pairs : prs, r0 * n, r0 * n + prs, 4 * Wd);
             if (first) layBias();
             return 0; });
@@ -2856,10 +2856,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           GRID_JOIN.done16 = true;
           continue;
         }
-        B16* g16 = scratch<B16>("grid.gathered", prs * Wd);
-        if (flashGrid2RDirect<B16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
+        P16* g16 = scratch<P16>("grid.gathered", prs * Wd);
+        if (flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
           endG256K8();
-          linear<B16, B16>(g16, reinterpret_cast<B16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
+          linear<P16, P16>(g16, reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
           continue;
         }
       }
@@ -2906,7 +2906,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (PAIR16 && !outBias) {     // (a bf16 pair: the product in f16, added where it belongs)
         T* o16 = scratch<T>("grid.out16", prs * C);
         linear<T, T>(gathered, o16, prs, Wd, C, pre + ".outputProjection");
-        addGridK<__nv_bfloat16, T><<<blocks((C & 7) == 0 ? prs * C / 8 : prs * C / 4), 256, 0, STREAM>>>(into(pair), o16, n, C, r0, rows, tr);
+        addGridK<P16, T><<<blocks((C & 7) == 0 ? prs * C / 8 : prs * C / 4), 256, 0, STREAM>>>(into(pair), o16, n, C, r0, rows, tr);
         continue;
       }
     }
@@ -3018,6 +3018,7 @@ inline bool gridAttentionJoined256(float* src, float* dst, const float* mask, in
 // grid attention and the fused transition - and nothing takes the big-input or parallel paths (the f32 pair's arm on
 // the fast path removed in 40aeaf6: --f32 is the float32 path)
 inline bool pairBf16Ok(int n, int C, const std::string& B0) {
+  if (LF_PAIR_FP16 && ccMajor() != 8) return false;      // (an FP16 pair: Ampere's and Ada's kernels alone read it yet)
   // the wider tracks (256, 384, 512): their streaming triangle, the unfused one, the 256-channel and unfused
   // transitions and the unfused grid attention all take a bf16 pair - their big-input forms too (the blocked
   // triangle, the grid attention's streamed norm, the single track's chunked pair logits), which held a wide

@@ -578,7 +578,7 @@ inline bool fusedTransitionSplit256(float* x, size_t rows, int I, const float* l
   constexpr int C = 256, WM = 4, R = 16 * WM;
   constexpr size_t smem = ftSplitSmem<C, WM>();
   if (I % FTS_NC || !fitsSmem(smem)) return false;
-  using PT = __nv_bfloat16;
+  using PT = P16;
   const half* w1t = transitionW1Tiles<true>(W1, C, I, FTS_NC);
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((fusedTransitionSplitK<C, WM, PT>), (int)smem); attr = true; }

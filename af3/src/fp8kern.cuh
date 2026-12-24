@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include "pair16.h"
 #include <cuda_fp8.h>
 #include <cstdint>
 #include <cstddef>
@@ -68,7 +69,9 @@ template <class PT> __device__ __forceinline__ float4 pairLd4(const float* p, si
   if constexpr (std::is_same_v<PT, float>) return *reinterpret_cast<const float4*>(p + i);
   else {
     uint2 w = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(p) + i);
-    float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&w.x)), b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&w.y));
+    float2 a, b;
+    if constexpr (std::is_same_v<PT, half>) { a = __half22float2(*reinterpret_cast<half2*>(&w.x)); b = __half22float2(*reinterpret_cast<half2*>(&w.y)); }
+    else { a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&w.x)); b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&w.y)); }
     return make_float4(a.x, a.y, b.x, b.y);
   }
 }
@@ -129,8 +132,14 @@ template <class T2> __device__ __forceinline__ void t2St(T2* p, float x, float y
 template <class PT> __device__ __forceinline__ void pairSt4(float* p, size_t i, float4 v) {
   if constexpr (std::is_same_v<PT, float>) *reinterpret_cast<float4*>(p + i) = v;
   else {
-    __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y), b = __floats2bfloat162_rn(v.z, v.w);
-    uint2 w; w.x = *reinterpret_cast<uint32_t*>(&a); w.y = *reinterpret_cast<uint32_t*>(&b);
+    uint2 w;
+    if constexpr (std::is_same_v<PT, half>) {
+      half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+      w.x = *reinterpret_cast<uint32_t*>(&a); w.y = *reinterpret_cast<uint32_t*>(&b);
+    } else {
+      __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y), b = __floats2bfloat162_rn(v.z, v.w);
+      w.x = *reinterpret_cast<uint32_t*>(&a); w.y = *reinterpret_cast<uint32_t*>(&b);
+    }
     *reinterpret_cast<uint2*>(reinterpret_cast<PT*>(p) + i) = w;
   }
 }

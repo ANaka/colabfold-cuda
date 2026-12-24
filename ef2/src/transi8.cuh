@@ -258,8 +258,13 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
         *reinterpret_cast<uint32_t*>(Os + g * G::LDO + cn * 2) = pack2(gate(0), gate(1));
         *reinterpret_cast<uint32_t*>(Os + (g + 8) * G::LDO + cn * 2) = pack2(gate(2), gate(3));
       } else {
-        *reinterpret_cast<__nv_bfloat162*>(Os + g * G::LDO + cn * 2) = __floats2bfloat162_rn(gate(0), gate(1));
-        *reinterpret_cast<__nv_bfloat162*>(Os + (g + 8) * G::LDO + cn * 2) = __floats2bfloat162_rn(gate(2), gate(3));
+        if constexpr (std::is_same_v<TG, half>) {
+          *reinterpret_cast<half2*>(Os + g * G::LDO + cn * 2) = __floats2half2_rn(gate(0), gate(1));
+          *reinterpret_cast<half2*>(Os + (g + 8) * G::LDO + cn * 2) = __floats2half2_rn(gate(2), gate(3));
+        } else {
+          *reinterpret_cast<__nv_bfloat162*>(Os + g * G::LDO + cn * 2) = __floats2bfloat162_rn(gate(0), gate(1));
+          *reinterpret_cast<__nv_bfloat162*>(Os + (g + 8) * G::LDO + cn * 2) = __floats2bfloat162_rn(gate(2), gate(3));
+        }
       }
     }
     {
@@ -457,7 +462,7 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
   }
   // (a bf16 pair: the update through a warp's 16 x C tile in the finished stages' memory, and the pair read, added and
   // written 16 bytes a lane - these were four-byte loads and stores, rows x C / 2 of each a call. The same values.)
-  if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+  if constexpr (std::is_same_v<PT, P16>) {
     constexpr int LDO = C * 2 + 16;
     static_assert((size_t)WARPS * 16 * LDO <= 2 * STAGE, "the update's tiles fit in the stages");
     __syncthreads();
@@ -478,8 +483,8 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
       uint4* pp = reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(dst) + row * C * 2 + lane * 16);
       uint4 v = *pp;
       auto add = [](uint32_t pv, uint32_t uv) {
-        const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv)), y = __half22float2(*reinterpret_cast<const half2*>(&uv));
-        const __nv_bfloat162 o = __floats2bfloat162_rn(x.x + y.x, x.y + y.y);
+        const float2 x = p2f(*reinterpret_cast<const P162*>(&pv)), y = __half22float2(*reinterpret_cast<const half2*>(&uv));
+        const P162 o = f2p(x.x + y.x, x.y + y.y);
         return *reinterpret_cast<const uint32_t*>(&o);
       };
       v.x = add(v.x, u.x); v.y = add(v.y, u.y); v.z = add(v.z, u.z); v.w = add(v.w, u.w);
@@ -492,10 +497,10 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
   for (int t = 0; t < C / 8; ++t) {
     const int c = t * 8 + tig * 2;
     const float2 a0 = __half22float2(*reinterpret_cast<half2*>(&acc[t][0])), a1 = __half22float2(*reinterpret_cast<half2*>(&acc[t][1]));
-    if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
-      __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(dst);
-      if (r0 < rows) { const float2 v = __bfloat1622float2(p[(r0 * C + c) >> 1]); p[(r0 * C + c) >> 1] = __floats2bfloat162_rn(v.x + a0.x, v.y + a0.y); }
-      if (r1 < rows) { const float2 v = __bfloat1622float2(p[(r1 * C + c) >> 1]); p[(r1 * C + c) >> 1] = __floats2bfloat162_rn(v.x + a1.x, v.y + a1.y); }
+    if constexpr (std::is_same_v<PT, P16>) {
+      P162* p = reinterpret_cast<P162*>(dst);
+      if (r0 < rows) { const float2 v = p2f(p[(r0 * C + c) >> 1]); p[(r0 * C + c) >> 1] = f2p(v.x + a0.x, v.y + a0.y); }
+      if (r1 < rows) { const float2 v = p2f(p[(r1 * C + c) >> 1]); p[(r1 * C + c) >> 1] = f2p(v.x + a1.x, v.y + a1.y); }
     } else {
       float2* p = reinterpret_cast<float2*>(dst);
       if (r0 < rows) { float2 v = p[(r0 * C + c) >> 1]; v.x += a0.x; v.y += a0.y; p[(r0 * C + c) >> 1] = v; }

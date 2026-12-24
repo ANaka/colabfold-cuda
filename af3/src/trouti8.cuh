@@ -185,10 +185,10 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
         if (pr == ~0u) continue;
         const float4 o = *reinterpret_cast<const float4*>(Os + (i * 4 + (lane >> 3)) * LDO + q0_);
         float2 g01, g23; t2Dec4<T2>(gv[mt][i], g01, g23);
-        const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[mt][i].x)), hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[mt][i].y));
+        const float2 lo = p2f(*reinterpret_cast<const P162*>(&pv[mt][i].x)), hi = p2f(*reinterpret_cast<const P162*>(&pv[mt][i].y));
         uint2 w;
-        *reinterpret_cast<__nv_bfloat162*>(&w.x) = __floats2bfloat162_rn(lo.x + o.x * sigmH(g01.x), lo.y + o.y * sigmH(g01.y));
-        *reinterpret_cast<__nv_bfloat162*>(&w.y) = __floats2bfloat162_rn(hi.x + o.z * sigmH(g23.x), hi.y + o.w * sigmH(g23.y));
+        *reinterpret_cast<P162*>(&w.x) = f2p(lo.x + o.x * sigmH(g01.x), lo.y + o.y * sigmH(g01.y));
+        *reinterpret_cast<P162*>(&w.y) = f2p(hi.x + o.z * sigmH(g23.x), hi.y + o.w * sigmH(g23.y));
         *reinterpret_cast<uint2*>(pair + (size_t)pr * C + j * 32 + q0_) = w;
       }
       __syncwarp();
@@ -236,7 +236,7 @@ inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, con
   // (from 1.5 blocks an SM: the f16 form's 64-row blocks are ahead below it - 0.87x at 128 tokens, 0.99x at 144, 1.38x at 160)
   // (512 channels from half a block an SM: 1.11x at 96 tokens, 1.38x at 128, where the f16 form is 0.188 ms)
   if (!PAIR16 || !int8Asked() || (size_t)perSm < (C <= 256 ? 3 : 2) * ((size_t)bytes + 1024) || (plane + R - 1) / R * 2 < (size_t)sms * (C <= 256 ? 3 : 1)) return false;
-  using PT = __nv_bfloat16;
+  using PT = P16;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((triOutI8K<PT, T2, C>), bytes); attr = true; }
   triOutI8K<PT, T2, C><<<(unsigned)((plane + R - 1) / R), NTH, bytes, STREAM>>>(prod, sc, of, packed<C>(Wout), t2, (PT*)pair, L, Lp, rm);

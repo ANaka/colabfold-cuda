@@ -70,7 +70,8 @@ template <> G80_DEVI uint32_t pack2<half>(float lo, float hi) { __half2 v = __fl
 // PLAIN: x is ALREADY the normed rows, as f16, and wt W1 itself as f16 in the same column order - no statistics, no correction
 // (the MSA's transition: its rows are f32, and folding from them rounded to 16 bits is the form the header says was not taken)
 // BS64 (PLAIN only): the gated rows written as silu(a) * b / 64 - BioEmu2's f16 SwiGLU, whose fc3 takes them back at alpha 64
-template <class OT, bool PLAIN = false, bool BS64 = false>
+// HX: the pair is stored in FP16 (pair16.h), so x and wt are f16 and the product is the f16 one
+template <class OT, bool PLAIN = false, bool BS64 = false, bool HX = false>
 __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ wt,
                                                const float2* __restrict__ st, const float* __restrict__ cs, const float* __restrict__ bs,
                                                OT* __restrict__ out, long long rows, int C, int I) {
@@ -121,7 +122,7 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
         ldsm4(b, su32(sB + (wn * 64 + jj * 16 + (lane % 8) + 8 * (lane / 16)) * LDS + kk + ((lane / 8) % 2) * 8));
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-          if constexpr (PLAIN) { mmaH(acc[i][2 * jj], a[i], b[0], b[1]); mmaH(acc[i][2 * jj + 1], a[i], b[2], b[3]); }
+          if constexpr (PLAIN || HX) { mmaH(acc[i][2 * jj], a[i], b[0], b[1]); mmaH(acc[i][2 * jj + 1], a[i], b[2], b[3]); }
           else { mma(acc[i][2 * jj], a[i], b[0], b[1]); mma(acc[i][2 * jj + 1], a[i], b[2], b[3]); }
         }
       }
@@ -179,7 +180,7 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
 }
 
 // the rows' LayerNorm statistics, (mean, rstd): a warp a row, 8 channels a load, any C a multiple of 8 (the second pass from L1)
-__global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps) {
+__global__ void rowStatsK(const P16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps) {
   const long long row = (long long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   const int l = threadIdx.x % 32;
   if (row >= rows) return;
@@ -189,7 +190,8 @@ __global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restric
     float s = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const float lo = __uint_as_float(w[i] << 16) - m, hi = __uint_as_float(w[i] & 0xffff0000u) - m;
+      const float2 v = p2f(*reinterpret_cast<const P162*>(&w[i]));
+      const float lo = v.x - m, hi = v.y - m;
       s += sq ? lo * lo + hi * hi : lo + hi;
     }
     return s;
@@ -210,7 +212,7 @@ inline bool triWide(const float* pair, const float* mask, const float* scale, co
   if (!glutc::triUse(n, np, cs, C)) return false;
   const size_t rows = (size_t)n * n;
   float2* st = scratch<float2>("tri.stats", rows);
-  rowStatsK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), st, (long long)rows, C, 1e-5f);
+  rowStatsK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(reinterpret_cast<const P16*>(pair), st, (long long)rows, C, 1e-5f);
   CK(cudaGetLastError());
   glutc::triRun(pair, st, mask, scale, offset, Wp, Wgate, Wl, a8, b8, t2, n, np, cs, C, T);
   return true;
@@ -219,7 +221,7 @@ inline bool triWide(const float* pair, const float* mask, const float* scale, co
 // gamma W1 bf16 in the kernel's column order, its columns' sums (of those bf16 values) and beta W1: a thread an output column. Column
 // n: tile n / 128, warp column (n % 128) / 64, then 32 of W1a and the matching 32 of W1b
 __global__ void foldK(const half* __restrict__ W1, const float* __restrict__ gamma, const float* __restrict__ beta, int C, int I,
-                      __nv_bfloat16* __restrict__ wt, float* __restrict__ cs, float* __restrict__ bs) {
+                      P16* __restrict__ wt, float* __restrict__ cs, float* __restrict__ bs) {
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n >= 2 * I) return;
   const int tile = n / BN, wcol = (n % BN) / 64, r = n % 64;
@@ -228,9 +230,9 @@ __global__ void foldK(const half* __restrict__ W1, const float* __restrict__ gam
   float sc = 0.f, sb = 0.f;
   for (int k = 0; k < C; ++k) {
     const float wv = __half2float(W1[(size_t)k * 2 * I + col]);
-    const __nv_bfloat16 v = __float2bfloat16(gamma[k] * wv);
+    const P16 v = f1p(gamma[k] * wv);
     wt[(size_t)n * C + k] = v;
-    sc += __bfloat162float(v);
+    sc += p1f(v);
     sb += beta[k] * wv;
   }
   cs[n] = sc; bs[n] = sb;
@@ -243,7 +245,7 @@ inline bool use(int C, int I) {
   return bf16Kernels() && cc != 9 && C % 64 == 0 && I % 64 == 0;
 }
 
-struct Folded { __nv_bfloat16* w; float* cs; float* bs; };
+struct Folded { P16* w; float* cs; float* bs; };
 inline Folded folded(const std::string& pre, int C, int I) {
   static LF_TLS std::map<std::string, Folded> cache;
   static LF_TLS bool hooked = false;
@@ -256,7 +258,7 @@ inline Folded folded(const std::string& pre, int C, int I) {
   }
   auto it = cache.find(pre);
   if (it != cache.end()) return it->second;
-  Folded f{poolAllocT<__nv_bfloat16>((size_t)2 * I * C), poolAllocT<float>((size_t)2 * I), poolAllocT<float>((size_t)2 * I)};
+  Folded f{poolAllocT<P16>((size_t)2 * I * C), poolAllocT<float>((size_t)2 * I), poolAllocT<float>((size_t)2 * I)};
   foldK<<<(unsigned)((2 * I + 127) / 128), 128, 0, STREAM>>>(Wh(pre + ".transition1"), W(pre + ".inputLayerNormScale"),
                                                                W(pre + ".inputLayerNormOffset"), C, I, f.w, f.cs, f.bs);
   return cache[pre] = f;
@@ -264,14 +266,16 @@ inline Folded folded(const std::string& pre, int C, int I) {
 
 // gated [rows][I] (OT) = silu(LN(x) W1a) * (LN(x) W1b), x the bf16 pair's rows [rows][C]
 template <class OT>
-inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::string& pre, OT* gated) {
+inline void up(const P16* x, size_t rows, int C, int I, const std::string& pre, OT* gated) {
   const Folded f = folded(pre, C, I);
   float2* st = scratch<float2>("glu80.stats", rows);
   rowStatsK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(x, st, (long long)rows, C, 1e-5f);
-  if constexpr (std::is_same_v<OT, __nv_bfloat16>) if (glutc::run(x, rows, C, I, f.w, f.cs, f.bs, st, gated)) return;   // (the B200)
+  if constexpr (std::is_same_v<P16, __nv_bfloat16> && std::is_same_v<OT, __nv_bfloat16>) if (glutc::run(reinterpret_cast<const __nv_bfloat16*>(x), rows, C, I, reinterpret_cast<const __nv_bfloat16*>(f.w), f.cs, f.bs, st, gated)) return;   // (the B200)
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(upK<OT>, (size_t)SMEM, "glu80::upK"); attr = true; }
-  upK<OT><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, SMEM, STREAM>>>(x, f.w, st, f.cs, f.bs, gated,
+  constexpr bool HX = std::is_same_v<P16, half>;
+  if (!attr) { smemAttrNamed((upK<OT, false, false, HX>), (size_t)SMEM, "glu80::upK"); attr = true; }
+  upK<OT, false, false, HX><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, SMEM, STREAM>>>(
+    reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(f.w), st, f.cs, f.bs, gated,
                                                                                                   (long long)rows, C, I);
 }
 

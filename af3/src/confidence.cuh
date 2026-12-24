@@ -117,8 +117,8 @@ __global__ void confidencePairInitDirect128K(float* __restrict__ dstPair, const 
     const float4 wdi = __ldg(reinterpret_cast<const float4*>(Wdist + c));
     v.x += dist * wdi.x; v.y += dist * wdi.y; v.z += dist * wdi.z; v.w += dist * wdi.w;
   }
-  const float4 p = pairLd4<__nv_bfloat16>(srcPair, (ij << 7) + c);
-  pairSt4<__nv_bfloat16>(dstPair, (ij << 7) + c, make_float4(p.x + v.x, p.y + v.y, p.z + v.z, p.w + v.w));
+  const float4 p = pairLd4<P16>(srcPair, (ij << 7) + c);
+  pairSt4<P16>(dstPair, (ij << 7) + c, make_float4(p.x + v.x, p.y + v.y, p.z + v.z, p.w + v.w));
 }
 // AlphaFold 3's interface TM term (confidence_head.py's tmscore_adjusted_pae, its second): the same expectation of
 // 1 / (1 + (e / d0)^2) over the PAE distribution as the global term, with d0 from the pair's own chains - the chain's
@@ -451,8 +451,8 @@ inline void boltz2Reembed(float* pair, float* single, const float* trunkPair, co
   layerNorm2<float, float>(targetFeat, sIn, n, F, R + "sInputsNormScale", R + "sInputsNormOffset");
   layerNorm2<float, float>(trunkSingle, single, n, Cs, R + "sNormScale", R + "sNormOffset");
   linear<float, float>(sIn, single, n, F, Cs, R + "sInputToS", false, 1.f);
-  if (p16) layerNorm2<__nv_bfloat16, __nv_bfloat16>(reinterpret_cast<const __nv_bfloat16*>(trunkPair),
-                                                    reinterpret_cast<__nv_bfloat16*>(pair), pairs, C, R + "zNormScale", R + "zNormOffset");
+  if (p16) layerNorm2<P16, P16>(reinterpret_cast<const P16*>(trunkPair),
+                                                    reinterpret_cast<P16*>(pair), pairs, C, R + "zNormScale", R + "zNormOffset");
   else layerNorm2<float, float>(trunkPair, pair, pairs, C, R + "zNormScale", R + "zNormOffset");
   if (lenW(R + "relPosProject") != (size_t)139 * C) { fprintf(stderr, "relPosProject is not 139 x %d\n", C); lfExit(1); }
   WITH_PT(p16, relativeEncodingK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(
@@ -493,8 +493,8 @@ inline void boltz2Reembed(float* pair, float* single, const float* trunkPair, co
     if (!p16) { linear<float, float>(prod, pair + (size_t)i0 * n * C, (size_t)r * n, C, C, R + "sToZProdOut", false, 1.f); continue; }
     float* out = scratch<float>("conf.prodOut", (size_t)std::min(rowsPer, n) * n * C);   // (a bf16 pair: added through f32)
     linear<float, float>(prod, out, (size_t)r * n, C, C, R + "sToZProdOut");
-    pairAddK<__nv_bfloat16, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(
-      reinterpret_cast<float*>(reinterpret_cast<__nv_bfloat16*>(pair) + (size_t)i0 * n * C), out, elems);
+    pairAddK<P16, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(
+      reinterpret_cast<float*>(reinterpret_cast<P16*>(pair) + (size_t)i0 * n * C), out, elems);
   }
 }
 // ...on several GPUs: this rank's rows [lo, lo + rows) of the pair (base: the bf16 slab indexed by global pair), from
@@ -502,7 +502,7 @@ inline void boltz2Reembed(float* pair, float* single, const float* trunkPair, co
 inline void boltz2ReembedRows(float* base, float* single, const void* trunkRows, const float* trunkSingle,
                               const float* targetFeat, const float* pseudoBeta, const float* pairMask, int n, int C, int Cs,
                               int F, int lo, int rows) {
-  using B16 = __nv_bfloat16;
+  using B16 = P16;
   const std::string R = "confidence.reembed.";
   const size_t hf = (size_t)lo * n, hp = (size_t)rows * n;
   float* sIn = scratch<float>("conf.sInputs", (size_t)n * F);
@@ -813,7 +813,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     // vendor's 449 columns, two wider than ours)
     float* tf = scratch<float>("conf.targetFeat", (size_t)n * F);
     CK(cudaMemcpyAsync(tf, targetFeat, (size_t)n * F * 4, cudaMemcpyDeviceToDevice, STREAM));
-    if (p16) maskedGlobalNorm<__nv_bfloat16>(pair, pairMask, pairs, C, C);
+    if (p16) maskedGlobalNorm<P16>(pair, pairMask, pairs, C, C);
     else maskedGlobalNorm(pair, pairMask, pairs, C, C);
     maskedGlobalNorm(single, seqMask, n, Cs, Cs);
     maskedGlobalNorm(tf, seqMask, n, F, 449);
@@ -864,7 +864,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     if (trunkPairRead) trunkPairRead();
   } else {
     size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
-    if (p16) confidencePairInitK<__nv_bfloat16><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
+    if (p16) confidencePairInitK<P16><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
       W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
     else confidencePairInitK<<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
       W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
@@ -1021,14 +1021,14 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     float* own = p16 ? scratch<float>("conf.own", rowsPer * C) : nullptr;
     auto ownRows = [&](size_t r0, size_t cnt) -> const float* {     // a chunk of the pair's rows, as f32
       if (!p16) return pair + r0 * C;
-      ownRowsK<__nv_bfloat16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, own, r0, cnt, C);
+      ownRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, own, r0, cnt, C);
       return own;
     };
     if (needPde) for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
       const float* x = preSym ? nullptr : ownRows(r0, cnt);
       if (preSym) {
-        if (p16) symmetriseRowsK<__nv_bfloat16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym, r0, cnt, n, C);
+        if (p16) symmetriseRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym, r0, cnt, n, C);
         else symmetriseRowsK<<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym, r0, cnt, n, C);
         x = sym;
       }
@@ -1036,7 +1036,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       if (!preSym) {
         // (no head norm, the rows are the pair's own: copied before the transposed rows are added to them)
         if (xn != ln) { CK(cudaMemcpyAsync(ln, xn, cnt * C * 4, cudaMemcpyDeviceToDevice, STREAM)); xn = ln; }
-        if (p16) transposedRowsK<__nv_bfloat16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym2, r0, cnt, n, C);
+        if (p16) transposedRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym2, r0, cnt, n, C);
         else transposedRowsK<<<blocks(cnt * C), 256, 0, STREAM>>>(pair, sym2, r0, cnt, n, C);
         addK<<<blocks(cnt * C), 256, 0, STREAM>>>(ln, headNorm(sym2, ln2, cnt, C, "logitsLn"), cnt * C);
       }
@@ -1064,7 +1064,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       size_t cnt = std::min(rowsPer, pairs - r0);
       const float* xn = nullptr;
       if (confOptOn && p16 && hasW(P + ".paeLogitsLnScale")) {
-        layerNorm2<__nv_bfloat16, float>(reinterpret_cast<const __nv_bfloat16*>(pair) + r0 * C, ln, cnt, C,
+        layerNorm2<P16, float>(reinterpret_cast<const P16*>(pair) + r0 * C, ln, cnt, C,
                                          P + ".paeLogitsLnScale", P + ".paeLogitsLnOffset");
         xn = ln;
       } else {
@@ -1205,7 +1205,7 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   mg::Shared& cz = consume ? const_cast<mg::Shared&>(trunkZ) : mg::shared("sh.cz", slab);
   mg::Shared* czTp = nullptr;                // (made where a form wants it: sh::pairUpdates, the PDE's rows)
   float* pair = (float*)cz.local;
-  float* base = (float*)((__nv_bfloat16*)cz.local - hf * C);
+  float* base = (float*)((P16*)cz.local - hf * C);
   float* single = scratch<float>("conf.single", (size_t)n * Cs);
   if (reembed) boltz2ReembedRows(base, single, trunkZ.local, trunkSingle, targetFeat, pseudoBeta, pairMask, n, C, Cs, F, lo, rowsHere);
   else {
@@ -1240,7 +1240,7 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   if (bins != (caDgram ? 40 : 39)) { fprintf(stderr, "confidence distogram has %d bins\n", bins); lfExit(1); }
   int* binOf = scratch<int>("conf.bin", pairs); float* sqOf = scratch<float>("conf.sq", pairs);
   confidenceBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, caDgram, binOf, sqOf, false);
-  if (hp) confidencePairInitK<__nv_bfloat16><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(base, left, right, binOf, sqOf, pairMask,
+  if (hp) confidencePairInitK<P16><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(base, left, right, binOf, sqOf, pairMask,
     W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, false, hf * C, (hf + hp) * C);
   // (every pair's bin and distance, read by that init alone: 2.4 GB of whole-pair tables a rank at 17,290 tokens on 8)
   if (shortPair(pairs, C)) releaseScratch({ "conf.bin", "conf.sq" });
@@ -1323,8 +1323,8 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   };
   for (size_t r0 = 0; r0 < hp; r0 += rowsPer) {
     size_t cnt = std::min(rowsPer, hp - r0);
-    ownRowsK<__nv_bfloat16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, own, r0, cnt, C);
-    ownRowsK<__nv_bfloat16><<<blocks(cnt * C), 256, 0, STREAM>>>((const float*)czT.local, trn, r0, cnt, C);
+    ownRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, own, r0, cnt, C);
+    ownRowsK<P16><<<blocks(cnt * C), 256, 0, STREAM>>>((const float*)czT.local, trn, r0, cnt, C);
     // the PDE: AF3 symmetrises after the projection (W LN(z_ij) + W LN(z_ji), through linearity one projection of the
     // summed norms), protenix2 before it (LN(z_ij + z_ji) W) - the one-GPU head's chunked forms
     const float* xn;

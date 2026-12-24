@@ -117,7 +117,7 @@ __global__ void scatterPairK(PT* pair, const float* gathered, const float* proje
     if constexpr (std::is_same_v<PT, float>) {
       *reinterpret_cast<float4*>(pair + (size_t)ij * C + c) = v;
     } else {
-      __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
+      P162 lo = f2p(v.x, v.y), hi = f2p(v.z, v.w);
       uint2 w; w.x = *reinterpret_cast<uint32_t*>(&lo); w.y = *reinterpret_cast<uint32_t*>(&hi);
       *reinterpret_cast<uint2*>(pair + (size_t)ij * C + c) = w;
     }
@@ -209,7 +209,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
         W(E + "sameParentEmbedding"), W(E + "sameResidueTwinEmbedding"), W(E + "prevBbChainEmbedding"),
         W(E + "nextBbChainEmbedding"), W(E + "rolePairTypeEmbedding"), n, C, cnt);
     };
-    if (s.pair16) scatter(reinterpret_cast<__nv_bfloat16*>(s.pair)); else scatter(s.pair);
+    if (s.pair16) scatter(reinterpret_cast<P16*>(s.pair)); else scatter(s.pair);
   }
   s.bias = dalloc(pairs);
   attentionBiasK<<<blocks(pairs), 256, 0, STREAM>>>(s.bias, sp, tw, pv, nx, ty, W(E + "attnBiasSameParent"),

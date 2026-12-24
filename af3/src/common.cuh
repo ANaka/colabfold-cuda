@@ -3,6 +3,7 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
+#include "pair16.h"
 #include <cerrno>
 #include <charconv>
 #include <dirent.h>

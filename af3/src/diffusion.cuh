@@ -224,7 +224,7 @@ inline void singleCondEmbeddingNorm(const float* in, float* out, size_t rows, in
 // Bit-exact fusion of pairRowsF32K(bf16->f32) + pairFeaturesK(rel=139) + layerNormSlowK<0>(width=267):
 // reads bf16 trunkPair directly (1 warp/pair) and writes normalized f2n[rows, 267], eliminating trunkRows + f2 round-trips.
 __global__ void __launch_bounds__(256, 6)
-pairCondLnFusedK(const __nv_bfloat16* __restrict__ trunkPair16,
+pairCondLnFusedK(const P16* __restrict__ trunkPair16,
                  const int* __restrict__ residueIndex, const int* __restrict__ tokenIndex,
                  const int* __restrict__ asymId, const int* __restrict__ entityId, const int* __restrict__ symId,
                  const float* __restrict__ scale, const float* __restrict__ offset,
@@ -249,10 +249,10 @@ pairCondLnFusedK(const __nv_bfloat16* __restrict__ trunkPair16,
   c0 = __shfl_sync(~0u, c0, 0); c1 = __shfl_sync(~0u, c1, 0);
   c2 = __shfl_sync(~0u, c2, 0); c3 = __shfl_sync(~0u, c3, 0);
   int se = __shfl_sync(~0u, se0, 0);
-  const __nv_bfloat16* src = trunkPair16 + ij * Cz;
+  const P16* src = trunkPair16 + ij * Cz;
   float xv[4], s = 0.f;
 #pragma unroll
-  for (int k = 0; k < 4; ++k) { xv[k] = __bfloat162float(__ldg(src + lane + k * 32)); s += xv[k]; }
+  for (int k = 0; k < 4; ++k) { xv[k] = p1f(__ldg(src + lane + k * 32)); s += xv[k]; }
 #pragma unroll
   for (int c = 128 + lane; c < width; c += 32) {
     int kk = c - 128;
@@ -316,12 +316,12 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     // chunk of rows at a time
     if (DIFF_PAIR16 && !streamed) { fprintf(stderr, "the conditioning reads a bf16 trunk pair only streamed\n"); lfExit(1); }
     const bool rows16 = streamed && DIFF_PAIR16;
-    const __nv_bfloat16* dev16 = rows16 && trunkPair ? reinterpret_cast<const __nv_bfloat16*>(trunkPair) : nullptr;
+    const P16* dev16 = rows16 && trunkPair ? reinterpret_cast<const P16*>(trunkPair) : nullptr;
     static const bool pairCondFused = true;
     const bool fusedCond = pairCondFused && rows16 && dev16 && !chai && !split && !relpe && Czt == 128 && rel == 139 && width == 267;
     float* f2 = fusedCond ? nullptr : scratch<float>("dc.f2", per * width);
     float* trunkRows = (!fusedCond && (fromHost || rows16)) ? scratch<float>("dc.trunkRows", per * Czt) : nullptr;
-    __nv_bfloat16* stage16 = rows16 && fromHost ? scratch<__nv_bfloat16>("dc.trunkRows16", per * Czt) : nullptr;
+    P16* stage16 = rows16 && fromHost ? scratch<P16>("dc.trunkRows16", per * Czt) : nullptr;
     // (several GPUs on a sharded pair: this rank's rows only, sh::DLO..; streamed, off the bf16 slab's base)
     const size_t pBeg = sh::DLO >= 0 ? (size_t)sh::DLO * n : 0, pEnd = sh::DLO >= 0 ? pBeg + (size_t)sh::DROWS * n : pairs;
     if (sh::DLO >= 0 && !rows16) { fprintf(stderr, "a sharded pair's conditioning is streamed off its bf16 rows\n"); lfExit(1); }
@@ -336,7 +336,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
           f2n, n, width, p0, r);
       } else {
         if (rows16) {
-          const __nv_bfloat16* src = dev16 ? dev16 + p0 * Czt : stage16;
+          const P16* src = dev16 ? dev16 + p0 * Czt : stage16;
           if (!dev16) CK(cudaMemcpyAsync(stage16, reinterpret_cast<const __nv_bfloat16*>(PARK_HOST) + (p0 - hostBase) * Czt, r * Czt * 2,
                                          cudaMemcpyHostToDevice, STREAM));
           pairRowsF32K<<<blocks(r * Czt), 256, 0, STREAM>>>(src, trunkRows, r * Czt);

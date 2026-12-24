@@ -177,14 +177,17 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
     for (int m = 0; m < MT; ++m) {
       size_t r0 = row0 + warp * RW + m * 16 + g, r1 = r0 + 8;
 #if LF_AF3_UP2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
-      if constexpr (NC == 32 && std::is_same_v<TG, __nv_bfloat16>) {
+      if constexpr (NC == 32 && (std::is_same_v<TG, __nv_bfloat16> || std::is_same_v<TG, P16>)) {
         if ((I & 7) == 0) {
           uint32_t w0[4], w1[4];
 #pragma unroll
           for (int nt = 0; nt < 4; ++nt) {
             auto gate = [&](int e) { float v = ha[m][nt][e]; return v * sigmH(v) * hb[m][nt][e]; };
-            __nv_bfloat162 p = __floats2bfloat162_rn(gate(0), gate(1)), q = __floats2bfloat162_rn(gate(2), gate(3));
-            w0[nt] = *reinterpret_cast<uint32_t*>(&p); w1[nt] = *reinterpret_cast<uint32_t*>(&q);
+            if constexpr (std::is_same_v<TG, half>) { w0[nt] = pack2(gate(0), gate(1)); w1[nt] = pack2(gate(2), gate(3)); }
+            else {
+              __nv_bfloat162 p = __floats2bfloat162_rn(gate(0), gate(1)), q = __floats2bfloat162_rn(gate(2), gate(3));
+              w0[nt] = *reinterpret_cast<uint32_t*>(&p); w1[nt] = *reinterpret_cast<uint32_t*>(&q);
+            }
           }
           triangleOutTranspose(w0, lane); triangleOutTranspose(w1, lane);
           int c = j * NC + tig * 8;
@@ -599,7 +602,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   if constexpr (VST && !LF_REG_STAGES) {                      // (sm_75 compiles no body for it and never launches it)
     // VST: four lanes exchange column pairs in registers, so a lane owns eight adjacent channels of two rows and its gate load,
     // residual load and store are 16 bytes each (8 bytes for e4m3 gate). Nothing is staged for the output: two 32-column weight stages fit the tile's bytes
-    static_assert(!BIAS && NC == 32 && std::is_same_v<PT, __nv_bfloat16> && (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>), "the A100/Blackwell VST form");
+    static_assert(!BIAS && NC == 32 && std::is_same_v<PT, P16> && (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>), "the A100/Blackwell VST form");
     using G8 = std::conditional_t<sizeof(T2) == 1, uint2, uint4>;
     const PT* pr2[2]; const T2* gr2[2]; bool live[2];           // rows g and g + 8, columns 8 tig on
 #pragma unroll
@@ -655,9 +658,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
             const uint32_t gs[4] = {gw[h].x, gw[h].y, gw[h].z, gw[h].w};
             g2 = __half22float2(*reinterpret_cast<const half2*>(&gs[s]));
           }
-          float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ps[s]));
+          float2 v = p2f(*reinterpret_cast<const P162*>(&ps[s]));
           v.x += __uint_as_float(ov[0][s]) * sigmH(g2.x); v.y += __uint_as_float(ov[1][s]) * sigmH(g2.y);
-          const __nv_bfloat162 b = __floats2bfloat162_rn(v.x, v.y);
+          const P162 b = f2p(v.x, v.y);
           o[s] = *reinterpret_cast<const uint32_t*>(&b);
         }
         *reinterpret_cast<uint4*>(const_cast<PT*>(pr2[h]) + n * NC) = make_uint4(o[0], o[1], o[2], o[3]);
@@ -1395,7 +1398,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
                 (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>)) {
     if (PAIR16 && !ob && !wtIn && Wout && (ccOf() == 120 || ccOf() == 121)) {
       constexpr int MB12 = C == 128 ? 4 : C <= 320 ? 2 : 1;
-      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, __nv_bfloat16, MB12, T2, true>;
+      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB12, T2, true>;
       constexpr size_t bytes = triangleOutSmem<C, 4, __nv_bfloat16, 16, __nv_bfloat16>();
       static LF_TLS const int ptx = [] {
         cudaFuncAttributes a{};
@@ -1417,7 +1420,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
                 std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
     if (PAIR16 && !ob && !wtIn && Wout && ccOf() == 80) {
       constexpr int MB_VST = (C <= 128) ? 4 : (C == 256) ? 3 : 2;
-      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, __nv_bfloat16, MB_VST, half, true>;
+      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB_VST, half, true>;
       constexpr size_t bytes = triangleOutSmem<C, 4, __nv_bfloat16, 16, __nv_bfloat16>();
       static LF_TLS int ptx = 0;
       if (!ptx) {
