@@ -33,4 +33,12 @@ void launchTriIn8(bool pairBf16, const float* pair, const float* mask, const flo
 // the intermediate f16 and W2 f16 as stored ([I][C], W2h)
 void launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,
                        const half* W2h, size_t rows, int I, float s1, cudaStream_t stream);
+#ifndef LF_PTRANS8H_SM12
+#define LF_PTRANS8H_SM12 1
+#endif
+constexpr float XN_SCALE_H = 1.f;
+constexpr size_t transition8hSmem() { return 32768; }
+bool transition8hReady();
+void launchTransition8h(bool pairBf16, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,
+                        const half* W2h, size_t rows, int I, float s1, unsigned* pvOvf, cudaStream_t stream);
 }
