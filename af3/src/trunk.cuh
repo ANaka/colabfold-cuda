@@ -1752,7 +1752,7 @@ void templateEmbedding(Trunk& t, float* out) {
             reinterpret_cast<const B16*>(pairSrc), W(P + "queryEmbeddingNormScale"), W(P + "queryEmbeddingNormOffset"),
             Wh(P + (fused ? "zProjection" : "templatePairEmbedding8")), row, col, p64, n);
         else toBf16K<<<blocks(pairs * 64), 256, 0, STREAM>>>(act, p64, pairs * 64);
-        const int Lp = trianglePlaneSize(n);
+        const int Lp = trianglePlaneSize(n, 64);
         const size_t cs = (size_t)Lp * Lp;
         const int mC = triangleContractM(n) < Lp ? triangleContractM(n) : Lp;
         const float alpha = t.divide ? 1.f / n : 1.f;
@@ -4638,7 +4638,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
         (fp8TriHopper() || hopperTriangle16(t.n)) && tri90::use(t.n) && fitsSmem(wideTriFitsSmem(t.C))) {
       float* src = t.pair;
       float* dst = scratch<float>("par.base", pairs * t.C / 2);
-      const int np = (fp8TriHopper() || t.n > 320) ? trianglePlaneSize(t.n) : ((t.n + 15) & ~15);
+      const int np = (fp8TriHopper() || t.n > 320) ? trianglePlaneSize(t.n, t.C) : ((t.n + 15) & ~15);
       static const bool triDualOn = true;
       static const bool triDualTransOn = true;
       for (; k < (blocks_ & ~1); ++k) {

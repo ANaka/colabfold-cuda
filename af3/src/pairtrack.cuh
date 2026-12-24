@@ -1211,7 +1211,7 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
   if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 8);
 }
 // 128B-aligned Hopper triangle contraction row strides (WARP 22c280a0 + c2e089ff): logical contraction stays at
-// triangleContractM(n) while row stride widens to 128B (16b n >= 640; 8b m == 800 -> 896 and m == 1200 -> 1280).
+// triangleContractM(n) while row stride widens to 128B (16b n >= 640; 8b m == 1200 -> 1280, over 128 channels 1216).
 inline bool triangle16Ld() {
   static const bool on = true;
   return on && hopperKernels() && !fp8TriHopper() && !fp8Tensor();
@@ -1222,31 +1222,16 @@ inline int triangle8LdGran() {
 }
 inline int trianglePlaneM(int n);
 inline int triangleContractM(int n) { return trianglePlaneM(n); }
-inline int trianglePlaneSize(int n) {
+inline int trianglePlaneSize(int n, int C) {
   const int m = trianglePlaneM(n);
   if (n >= 640 && triangle16Ld() && (m * 2) % 128) return (m + 63) / 64 * 64;
   const int g = triangle8LdGran();
   if (g != 0 && n >= 512 && hopperKernels() && fp8TriHopper()) {
     if (g > 0) return (m + g - 1) / g * g;
-    // 1,200 is a bad plane and padding away from it is right: its best plan runs 7.7-9.1% slower
-    // than 1,280's at 256, 320 and 448 channels. 1,216 is the cheaper way out of it. It is the
-    // smallest plane above 1,200 whose rows are 128-byte aligned (1,216 x 2 = 2,432 = 19 x 128),
-    // which is what the line above this one rounds to 64 for, and it is faster than 1,280 as well
-    // as smaller - 5.4-5.6% on the contraction at all three widths, and 9.75% less pair area.
-    // lt8Tile already carries 1,216 -> 201, in H16 and H8 both, and 201 is what it times fastest
-    // here at every width. Contraction, H100 SXM 700W / CUDA 13.0, best plan a shape, us a call:
-    //        C=256   C=320   C=448
-    //   1200 758.62  939.12 1314.46
-    //   1216 657.70  823.12 1143.99
-    //   1280 695.49  871.61 1211.47
-    // In the fold, Mol-1 at 1,200 tokens, --fp8 --approx, A B B A, warm mean of calls 2-3, one
-    // binary this constant apart, two H100s: -1.82%, -1.56%, -1.54%, -1.64% - -1.64% over four
-    // blocks, 4 of 4 negative, and every cif byte-identical (the padded rows are masked, so the
-    // plane does not reach the output). The other planes this rule produces were checked the same
-    // way and none of them wants moving: 1,008 -> 1,024 is right (1,024 faster by 8.1-9.2%), and
-    // 608 and 1,408 are already the smallest and the fastest of their neighbours.
-    // Hopper's e4m3 triangle path only; C=128's 1,200-inside-1,280 stride is lt8Tile's own rule.
-    if (m == 1200) return 1216;
+    // (1,200 is a bad plane: its best plan 8 to 9% behind 1,280's at 256, 320 and 448 channels. 1,216, the next with 128-byte
+    // rows, is better than both - the contraction 5.4 to 5.6% ahead of 1,280 and the pair a tenth smaller; Mol-1 at 1,200 tokens
+    // -1.6%, identical bytes: #198, gelnesr. Not at 128 channels or fewer, which contract 1,200 inside a 1,280 stride)
+    if (m == 1200) return C > 128 ? 1216 : 1280;
   }
   return m;
 }
@@ -1410,7 +1395,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     const bool planesFused = std::is_same_v<T, half> && wideTriWidth(C) && n >= FUSED_WIDE_MIN_TOKENS && bf16Tensor() && !hopperKernels() &&
                              maxSharedPerSm() >= 96 * 1024 && fitsSmem(wideTriFitsSmem(C));
     const bool fp8Whole = planesFused && C == 128 && fp8Tensor();
-    const size_t npWhole = fp8Whole ? (size_t)trianglePlaneSize(n) : (size_t)np;
+    const size_t npWhole = fp8Whole ? (size_t)trianglePlaneSize(n, C) : (size_t)np;
     const size_t planeBytes = !planesFused ? 10 : fp8Whole ? 6 : 8;
     const size_t askWhole = planeBytes * npWhole * npWhole * C;
     const bool whole = !TIGHT_STACK && !mg::splitting(pair) &&
@@ -1471,7 +1456,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // (...a Hopper card: to the next 32 at the padded sizes where cuBLASLt's FP8 contraction is 7%+ faster there than on the
       // odd 16 below - ef2/src/trunk.cuh's table, the same sizes at 128 planes as at 256 (us a call, 128: 272 20 / 288 18, 304
       // 25 / 320 21, 528 81 / 544 65, 688 151 / 704 105). AF3_LP32=0 for 16)
-      const int np8 = trianglePlaneSize(n);
+      const int np8 = trianglePlaneSize(n, C);
       const size_t cs8 = (size_t)np8 * np8;
       if (C == tri90::CZ && hopperTriangle16(n)) {
         triangle256Bf16(pair, mask, n, n <= 320 ? ((n + 15) & ~15) : np8, pre, outgoing, alpha, into(pair));
@@ -3111,7 +3096,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     static const bool toutTin16On = true &&
                                     true;
     const size_t pairs = (size_t)n * n;
-    const int np8Tri = trianglePlaneSize(n);
+    const int np8Tri = trianglePlaneSize(n, C);
     auto triWholeOk = [&]() {
       return !shortPair(pairs, C) ||
           (!TIGHT_STACK && !mg::splitting(pair) &&
