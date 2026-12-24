@@ -3,6 +3,21 @@
 #include "common.cuh"
 #include "tc8_90.cuh"
 
+// Pin one cuBLASLt plan per (plane, C) for the channel-batched triangle contraction instead of timing
+// at first use, so a cold process and a served one run the same algorithm and write the same bytes.
+//   0  the previous behaviour: time 8 candidates at first use
+//   1  pin the tile, zero workspace only (costs 0.56% at np=608, where the timed winner carries ws=4)
+//   2  pin the tile with its workspace - a fixed scratch size is still a fixed choice
+#ifndef LF_TRI_LT_PIN
+#define LF_TRI_LT_PIN 2
+#endif
+
+// Print the plan each (plane, C) settles on, to measure a new width before giving it a table entry.
+// Off in shipped builds and compiled out entirely, so it costs nothing and reads no environment.
+#ifndef LF_TRI_LT_DUMP
+#define LF_TRI_LT_DUMP 0
+#endif
+
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
 // 84.7 us at np 264 (261 tokens), 83 against 111 at 336, 31 against 39 at 200 - and level at 360
@@ -153,13 +168,37 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     const int wantTile8E4 = contr8E4 ? (tile8E4Env >= 0 ? tile8E4Env :
         (m == 1408 && lda == 1408 ? 201 : m == 1200 && lda == 1280 ? 201 : m == 1024 && lda == 1024 ? 201 :
          m == 800 && lda == 800 ? 30 : m == 608 && lda == 608 ? 30 : 0)) : 0;
+    // The square triangle contraction is batched over channels, so batch == C and never 128: contr8 and
+    // contr8E4 never match it, every plane took a timed pick, and two fresh processes were observed
+    // choosing different algorithms for one shape (plane 1024 at C=448, plane 1280 at C=320).
+    // Pin one plan per (plane, C), the way wantTile8 does. C: 256, 320 and 448 (Mol-1's pairformer and
+    // PairMixer), 384 (OpenDDE). A shape with no table entry still never times: it takes the heuristic's
+    // first candidate, which is a fixed choice. Tiles measured on H100 SXM 700W / CUDA 13.0,
+    // --family=mol1 --fp8 --approx; hopper-gated, so other cards keep the previous path.
+    static const int tile8MEnv = -1;
+    const bool contr8M = LF_TRI_LT_PIN && hopperKernels() &&
+                         (batch == 256 || batch == 320 || batch == 384 || batch == 448) &&
+                         m == n && n == k && lda == m && ldb == m && ldc == m &&
+                         sA == (long long)m * m && sB == sA && sC == sA && ct == CUDA_R_16BF;
+    // Only 320 and 448 are measured, so only they may look up a tile. 256 and 384 are still inside
+    // contr8M, so they never time; with no entry they take the heuristic's first candidate.
+    const bool tbl8M = contr8M && (batch == 320 || batch == 448);
+    const int wantTile8M = tbl8M ? (tile8MEnv >= 0 ? tile8MEnv :
+        (m == 400 ? 266 : m == 304 ? 243 : m == 608 ? 30 : m == 800 ? 465 : m == 1024 ? 20 :
+         m == 1280 ? 29 : m == 1408 ? 201 : 0)) : 0;
     const int wantTile8 = contr8 ? (tile8Env >= 0 ? tile8Env :
-        (m == 1200 ? 244 : m == 1008 ? 24 : m == 800 ? 421 : m == 528 ? 201 : m == 400 ? 220 : 0)) : wantTile8E4;
-    const bool canTime = pickOn && pickAlgo && !wantTile8E4 && beta == 0.f && cap == cudaStreamCaptureStatusNone;
+        (m == 1200 ? 244 : m == 1008 ? 24 : m == 800 ? 421 : m == 528 ? 201 : m == 400 ? 220 : 0))
+        : (wantTile8E4 ? wantTile8E4 : wantTile8M);
+    const bool canTime = pickOn && pickAlgo && !wantTile8E4 && !contr8M && beta == 0.f && cap == cudaStreamCaptureStatusNone;
     if (canTime || !pickAlgo) {
       size_t wsLim = 32 << 20;
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
       cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, canTime ? 8 : 1, res, &got);
+    }
+    if (!canTime && contr8M && LF_TRI_LT_PIN >= 2) {
+      size_t wsLim2 = 32 << 20;
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim2, sizeof(wsLim2)));
+      cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got);
     }
     if (!got) {
       for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {
@@ -169,19 +208,30 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
     if (!got) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
-    int pick = 0;
+    // Scan every candidate rather than stopping at the first match, so the log can report how many
+    // candidates carried the wanted tile: one match is a unique choice, several is a first-of-many.
+    int pick = 0, nMatch = 0;
+    bool pinMatched = false;
     if (!canTime && wantTile8) {
       for (int i = 0; i < got; ++i) {
-        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+        // The timed winners all carry a small workspace, which pl.ws honours at call time via scratch().
+        // For the channel-batched contraction we pin the tile with its workspace: a fixed scratch size
+        // is still a fixed choice, and it is what the zero-workspace filter alone was costing at np=608.
+        const bool allowWs = (LF_TRI_LT_PIN >= 2) && contr8M;
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || (!allowWs && res[i].workspaceSize != 0)) continue;
         uint32_t tile = 0, splitk = 1; size_t sz = 0;
         if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
             tile == (uint32_t)wantTile8 &&
             cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
-            splitk <= 1) { pick = i; break; }
+            splitk <= 1) {
+          if (!nMatch) { pick = i; pinMatched = true; }
+          ++nMatch;
+        }
       }
     }
     pl.algo = res[pick].algo; pl.ws = res[pick].workspaceSize;
-    if (canTime && got > 1) {
+    const bool timedRan = canTime && got > 1;
+    if (timedRan) {
       size_t maxWs = 0;
       for (int i = 0; i < got; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize > maxWs) maxWs = res[i].workspaceSize;
       void* tmpWs = maxWs ? scratch<unsigned char>("tri.fp8ws", maxWs) : nullptr;
@@ -197,11 +247,25 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
           CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &res[i].algo, w, res[i].workspaceSize, STREAM));
         CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
         float ms = 1e9f; CK(cudaEventElapsedTime(&ms, e0, e1));
-        if (ms < bestMs) { bestMs = ms; pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; }
+        if (ms < bestMs) { bestMs = ms; pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; pick = i; }
       }
       CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
       if (useAmax) CK(cudaMemsetAsync(amaxD, 0, sizeof(float), STREAM));
     }
+#if LF_TRI_LT_DUMP
+    {
+      uint32_t tile = 0, splitk = 0, aid = 0; size_t sz = 0;
+      cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+      cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
+      cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_ID, &aid, sizeof(aid), &sz);
+      fprintf(stderr, "LTPLAN m=%d n=%d k=%d batch=%d lda=%d ldb=%d ldc=%d ct=%d timed=%d want=%d matched=%d "
+                      "tile=%u algo=%u splitk=%u ws=%zu got=%d pick=%d nmatch=%d ran=%d\n",
+              m, n, k, batch, lda, ldb, ldc, (int)ct, (int)canTime, wantTile8, (int)pinMatched,
+              tile, aid, splitk, pl.ws, got, pick, nMatch, (int)timedRan);
+    }
+#else
+    (void)pinMatched; (void)nMatch; (void)timedRan;
+#endif
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;
