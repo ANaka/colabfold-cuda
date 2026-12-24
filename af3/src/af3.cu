@@ -1045,6 +1045,7 @@ static int foldMain(int argc, char** argv) {
       mg::finish();
       mg::WORLD = 1; SHORT_PAIR_SHARE = 1;
     }
+    opm0::report(t, passesRun);        // (fable #894, AF3_OPM0_HOIST=2: block 0's form in each pass)
     memReport("trunk: passes done");
     // 🔴 THE PAIR STAYS bf16 PAST THE TRUNK on a card short of room, where every reader after it takes bf16 rows
     // (the distogram's contacts, the streamed diffusion preparation, the confidence head): the f32 pair it was widened
