@@ -281,6 +281,10 @@ static int foldMain(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
   // (...and on Hopper, whose pair kernels - flash90, gin90, gout90, tin90, tout90, trans90, lnh90 - take a bf16 pair alone)
   const bool keep16 = fast && (ptc::ready() || hopperKernels());   // (pairStays16)
+#if LF_PAIR_FP16
+  // (an FP16 pair: the other cards' kernels read bf16, and several stages turn the 16-bit pair on for themselves)
+  if (fast && ccMajor() != 8) { fprintf(stderr, "this build stores the pair in FP16 (LF_PAIR_FP16), which only an Ampere or Ada card's kernels read\n"); return 1; }
+#endif
   if (af3Defaults && modelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
   if (af3Defaults || modelDefaults) {
     bool setR = false, setS = false, setSteps = false;

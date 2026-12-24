@@ -3018,7 +3018,6 @@ inline bool gridAttentionJoined256(float* src, float* dst, const float* mask, in
 // grid attention and the fused transition - and nothing takes the big-input or parallel paths (the f32 pair's arm on
 // the fast path removed in 40aeaf6: --f32 is the float32 path)
 inline bool pairBf16Ok(int n, int C, const std::string& B0) {
-  if (LF_PAIR_FP16 && ccMajor() != 8) return false;      // (an FP16 pair: Ampere's and Ada's kernels alone read it yet)
   // the wider tracks (256, 384, 512): their streaming triangle, the unfused one, the 256-channel and unfused
   // transitions and the unfused grid attention all take a bf16 pair - their big-input forms too (the blocked
   // triangle, the grid attention's streamed norm, the single track's chunked pair logits), which held a wide

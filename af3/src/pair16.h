@@ -3,8 +3,8 @@
 //   LF_PAIR_FP16=1  FP16: 11 significant bits, |x| <= 65,504
 //   LF_PAIR_FP16=0  BF16: 8 significant bits, the range of a float (the default)
 // Under measurement (build.sh --define=LF_PAIR_FP16=1): without an MSA, bf16's rounding in the first two passes tips OpenBind-0's
-// streptavidin into a wrong fold in 34 of 64 exports, FP16's in none (A100). An Ampere or Ada card only: the kernels of the others
-// read bf16 alone, and there the switch turns the 16-bit pair off (pairBf16Ok).
+// streptavidin into a wrong fold in 34 of 64 exports, FP16's in none (A100). cf-af3 on an Ampere or Ada card only: the
+// kernels of the others read bf16 alone, and there such a build runs --f32 and refuses the rest (af3.cu).
 #pragma once
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
