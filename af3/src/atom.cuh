@@ -543,6 +543,14 @@ __device__ __forceinline__ void mmaPV64(float* d, const uint32_t* a, uint64_t b)
                  "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+__device__ __forceinline__ void mmaPV64H(uint32_t* d, const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n64k16.f16.f16.f16 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, "
+               "{%16,%17,%18,%19}, %20, 1, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+                 "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 __device__ __forceinline__ void mmaQK128H(uint32_t* d, const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 "
                "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, "
@@ -550,7 +558,7 @@ __device__ __forceinline__ void mmaQK128H(uint32_t* d, const uint32_t* a, uint64
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]), "+r"(d[16]), "+r"(d[17]), "+r"(d[18]), "+r"(d[19]), "+r"(d[20]), "+r"(d[21]), "+r"(d[22]), "+r"(d[23]), "+r"(d[24]), "+r"(d[25]), "+r"(d[26]), "+r"(d[27]), "+r"(d[28]), "+r"(d[29]), "+r"(d[30]), "+r"(d[31])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
-template <bool HQK = false, int LB = 4, bool ORD0 = false>
+template <bool HQK = false, int LB = 4, bool ORD0 = false, bool PVH = false>
 __global__ void __launch_bounds__(128, LB) atomAttentionWg90K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -613,10 +621,12 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90K(const __grid_const
     }
   }
   half2 ga[4], gb[4];
+  if constexpr (!PVH) {
 #pragma unroll
-  for (int et = 0; et < 4; ++et) {
-    ga[et] = __ldg(reinterpret_cast<const half2*>(qrow + 128 + et * 8));
-    gb[et] = __ldg(reinterpret_cast<const half2*>(qrow + 8 * 256 + 128 + et * 8));
+    for (int et = 0; et < 4; ++et) {
+      ga[et] = __ldg(reinterpret_cast<const half2*>(qrow + 128 + et * 8));
+      gb[et] = __ldg(reinterpret_cast<const half2*>(qrow + 8 * 256 + 128 + et * 8));
+    }
   }
   // Warps 0, 1 hold head h0's 32 query rows, warps 2, 3 head h1's: the other head's two k steps are zeros.
   const bool topH = (wiw < 2);
@@ -628,10 +638,10 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90K(const __grid_const
   }
   barWait(bK, 0);
   const uint32_t uK = su(sK);
-  uint32_t pa[8][4];
   float l0 = 0.f, l1 = 0.f;
   auto toH2 = [](uint32_t u) -> __half2 { __half2 r; memcpy(&r, &u, 4); return r; };
-  if constexpr (HQK) {
+  uint32_t lo[4], hi[4];
+  if constexpr (HQK && PVH) {
 #pragma unroll
     for (int i = 0; i < 32; ++i) asm volatile("" : "+r"(sh[i]));
     wgFence();
@@ -653,67 +663,137 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90K(const __grid_const
     const uint32_t mh0 = pack2(m0, m0), mh1 = pack2(m1, m1);
 #pragma unroll
     for (int t = 0; t < 8; ++t) {
-      pa[t][0] = ex2h2(hsub2(sh[4 * t + 0], mh0));
-      pa[t][1] = ex2h2(hsub2(sh[4 * t + 1], mh1));
-      pa[t][2] = ex2h2(hsub2(sh[4 * t + 2], mh0));
-      pa[t][3] = ex2h2(hsub2(sh[4 * t + 3], mh1));
-      const float2 f0 = __half22float2(__hadd2(toH2(pa[t][0]), toH2(pa[t][2])));
-      const float2 f1 = __half22float2(__hadd2(toH2(pa[t][1]), toH2(pa[t][3])));
+      sh[4 * t + 0] = ex2h2(hsub2(sh[4 * t + 0], mh0));
+      sh[4 * t + 1] = ex2h2(hsub2(sh[4 * t + 1], mh1));
+      sh[4 * t + 2] = ex2h2(hsub2(sh[4 * t + 2], mh0));
+      sh[4 * t + 3] = ex2h2(hsub2(sh[4 * t + 3], mh1));
+      const float2 f0 = __half22float2(__hadd2(toH2(sh[4 * t + 0]), toH2(sh[4 * t + 2])));
+      const float2 f1 = __half22float2(__hadd2(toH2(sh[4 * t + 1]), toH2(sh[4 * t + 3])));
       l0 += f0.x + f0.y; l1 += f1.x + f1.y;
     }
-  } else {
+    barWait(bV, 0);
+    const uint32_t uV = su(sV);
+    uint32_t oh[16] = {};
 #pragma unroll
-    for (int i = 0; i < 64; ++i) asm volatile("" : "+f"(sv[i]));
+    for (int i = 0; i < 16; ++i) asm volatile("" : "+r"(oh[i]));
     wgFence();
-    mmaQK128(sv, a0, desc128(uK + 0));
-    mmaQK128(sv, a1, desc128(uK + 32));
-    mmaQK128(sv, a2, desc128(uK + 64));
-    mmaQK128(sv, a3, desc128(uK + 96));
+#pragma unroll
+    for (int t = 0; t < 8; ++t) mmaPV64H(oh, sh + 4 * t, desc128(uV + t * 2048));
+    wgCommit();
+#pragma unroll
+    for (int et = 0; et < 4; ++et) {
+      ga[et] = __ldg(reinterpret_cast<const half2*>(qrow + 128 + et * 8));
+      gb[et] = __ldg(reinterpret_cast<const half2*>(qrow + 8 * 256 + 128 + et * 8));
+    }
+    l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+    l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+    const float inv0 = fdividef(p.outScale, l0), inv1 = fdividef(p.outScale, l1);
+    wgWait0();
+#pragma unroll
+    for (int i = 0; i < 16; ++i) asm volatile("" : "+r"(oh[i]));
+    __half2 ovfMx = toH2((topH ? oh[0] : oh[8]) & 0x7fff7fffu);
+#pragma unroll
+    for (int et = 0; et < 4; ++et) {
+      const uint32_t ux = topH ? oh[2 * et] : oh[8 + 2 * et];
+      const uint32_t uy = topH ? oh[2 * et + 1] : oh[8 + 2 * et + 1];
+      if (et > 0) ovfMx = __hmax2_nan(ovfMx, toH2(ux & 0x7fff7fffu));
+      ovfMx = __hmax2_nan(ovfMx, toH2(uy & 0x7fff7fffu));
+      const float2 fx = __half22float2(toH2(ux));
+      const float2 fy = __half22float2(toH2(uy));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(lo[et]) : "r"(pack2(fx.x * inv0, fx.y * inv0)), "r"(sg2(ga[et])));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hi[et]) : "r"(pack2(fy.x * inv1, fy.y * inv1)), "r"(sg2(gb[et])));
+    }
+#ifdef LF_FL90
+    {
+      uint32_t mu; memcpy(&mu, &ovfMx, 4);
+      if ((((mu & 0x7c007c00u) + 0x04000400u) & 0x80008000u) != 0u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
+    }
+#endif
+  } else {
+    uint32_t pa[8][4];
+    if constexpr (HQK) {
+#pragma unroll
+      for (int i = 0; i < 32; ++i) asm volatile("" : "+r"(sh[i]));
+      wgFence();
+      mmaQK128H(sh, a0, desc128(uK + 0));
+      mmaQK128H(sh, a1, desc128(uK + 32));
+      mmaQK128H(sh, a2, desc128(uK + 64));
+      mmaQK128H(sh, a3, desc128(uK + 96));
+      wgCommit();
+      wgWait0();
+#pragma unroll
+      for (int i = 0; i < 32; ++i) asm volatile("" : "+r"(sh[i]));
+      uint32_t x0 = sh[0], x1 = sh[1];
+#pragma unroll
+      for (int nt = 1; nt < 16; ++nt) { x0 = hmax2(x0, sh[2 * nt]); x1 = hmax2(x1, sh[2 * nt + 1]); }
+      const float2 e0 = __half22float2(toH2(x0)), e1 = __half22float2(toH2(x1));
+      float m0 = fmaxf(e0.x, e0.y), m1 = fmaxf(e1.x, e1.y);
+      m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 2));
+      m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 2));
+      const uint32_t mh0 = pack2(m0, m0), mh1 = pack2(m1, m1);
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        pa[t][0] = ex2h2(hsub2(sh[4 * t + 0], mh0));
+        pa[t][1] = ex2h2(hsub2(sh[4 * t + 1], mh1));
+        pa[t][2] = ex2h2(hsub2(sh[4 * t + 2], mh0));
+        pa[t][3] = ex2h2(hsub2(sh[4 * t + 3], mh1));
+        const float2 f0 = __half22float2(__hadd2(toH2(pa[t][0]), toH2(pa[t][2])));
+        const float2 f1 = __half22float2(__hadd2(toH2(pa[t][1]), toH2(pa[t][3])));
+        l0 += f0.x + f0.y; l1 += f1.x + f1.y;
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 64; ++i) asm volatile("" : "+f"(sv[i]));
+      wgFence();
+      mmaQK128(sv, a0, desc128(uK + 0));
+      mmaQK128(sv, a1, desc128(uK + 32));
+      mmaQK128(sv, a2, desc128(uK + 64));
+      mmaQK128(sv, a3, desc128(uK + 96));
+      wgCommit();
+      wgWait0();
+#pragma unroll
+      for (int i = 0; i < 64; ++i) asm volatile("" : "+f"(sv[i]));
+      float m0 = -1e30f, m1 = -1e30f;
+#pragma unroll
+      for (int nt = 0; nt < 16; ++nt) {
+        m0 = fmaxf(m0, fmaxf(sv[4 * nt], sv[4 * nt + 1]));
+        m1 = fmaxf(m1, fmaxf(sv[4 * nt + 2], sv[4 * nt + 3]));
+      }
+      m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 2));
+      m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 2));
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        pa[t][0] = ex2h2(pack2(sv[8 * t + 0] - m0, sv[8 * t + 1] - m0));
+        pa[t][1] = ex2h2(pack2(sv[8 * t + 2] - m1, sv[8 * t + 3] - m1));
+        pa[t][2] = ex2h2(pack2(sv[8 * t + 4] - m0, sv[8 * t + 5] - m0));
+        pa[t][3] = ex2h2(pack2(sv[8 * t + 6] - m1, sv[8 * t + 7] - m1));
+        const float2 f0 = __half22float2(__hadd2(toH2(pa[t][0]), toH2(pa[t][2])));
+        const float2 f1 = __half22float2(__hadd2(toH2(pa[t][1]), toH2(pa[t][3])));
+        l0 += f0.x + f0.y; l1 += f1.x + f1.y;
+      }
+    }
+    barWait(bV, 0);
+    const uint32_t uV = su(sV);
+    float o[32] = {};
+#pragma unroll
+    for (int i = 0; i < 32; ++i) asm volatile("" : "+f"(o[i]));
+    wgFence();
+#pragma unroll
+    for (int t = 0; t < 8; ++t) mmaPV64(o, pa[t], desc128(uV + t * 2048));
     wgCommit();
     wgWait0();
 #pragma unroll
-    for (int i = 0; i < 64; ++i) asm volatile("" : "+f"(sv[i]));
-    float m0 = -1e30f, m1 = -1e30f;
+    for (int i = 0; i < 32; ++i) asm volatile("" : "+f"(o[i]));
+    l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+    l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+    const float inv0 = fdividef(p.outScale, l0), inv1 = fdividef(p.outScale, l1);
 #pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      m0 = fmaxf(m0, fmaxf(sv[4 * nt], sv[4 * nt + 1]));
-      m1 = fmaxf(m1, fmaxf(sv[4 * nt + 2], sv[4 * nt + 3]));
+    for (int et = 0; et < 4; ++et) {
+      const float x0 = topH ? o[4 * et] : o[16 + 4 * et], x1 = topH ? o[4 * et + 1] : o[16 + 4 * et + 1];
+      const float y0 = topH ? o[4 * et + 2] : o[16 + 4 * et + 2], y1 = topH ? o[4 * et + 3] : o[16 + 4 * et + 3];
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(lo[et]) : "r"(pack2(x0 * inv0, x1 * inv0)), "r"(sg2(ga[et])));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hi[et]) : "r"(pack2(y0 * inv1, y1 * inv1)), "r"(sg2(gb[et])));
     }
-    m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 2));
-    m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 2));
-#pragma unroll
-    for (int t = 0; t < 8; ++t) {
-      pa[t][0] = ex2h2(pack2(sv[8 * t + 0] - m0, sv[8 * t + 1] - m0));
-      pa[t][1] = ex2h2(pack2(sv[8 * t + 2] - m1, sv[8 * t + 3] - m1));
-      pa[t][2] = ex2h2(pack2(sv[8 * t + 4] - m0, sv[8 * t + 5] - m0));
-      pa[t][3] = ex2h2(pack2(sv[8 * t + 6] - m1, sv[8 * t + 7] - m1));
-      const float2 f0 = __half22float2(__hadd2(toH2(pa[t][0]), toH2(pa[t][2])));
-      const float2 f1 = __half22float2(__hadd2(toH2(pa[t][1]), toH2(pa[t][3])));
-      l0 += f0.x + f0.y; l1 += f1.x + f1.y;
-    }
-  }
-  barWait(bV, 0);
-  const uint32_t uV = su(sV);
-  float o[32] = {};
-#pragma unroll
-  for (int i = 0; i < 32; ++i) asm volatile("" : "+f"(o[i]));
-  wgFence();
-#pragma unroll
-  for (int t = 0; t < 8; ++t) mmaPV64(o, pa[t], desc128(uV + t * 2048));
-  wgCommit();
-  wgWait0();
-#pragma unroll
-  for (int i = 0; i < 32; ++i) asm volatile("" : "+f"(o[i]));
-  l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
-  l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
-  const float inv0 = fdividef(p.outScale, l0), inv1 = fdividef(p.outScale, l1);
-  uint32_t lo[4], hi[4];
-#pragma unroll
-  for (int et = 0; et < 4; ++et) {
-    const float x0 = topH ? o[4 * et] : o[16 + 4 * et], x1 = topH ? o[4 * et + 1] : o[16 + 4 * et + 1];
-    const float y0 = topH ? o[4 * et + 2] : o[16 + 4 * et + 2], y1 = topH ? o[4 * et + 3] : o[16 + 4 * et + 3];
-    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(lo[et]) : "r"(pack2(x0 * inv0, x1 * inv0)), "r"(sg2(ga[et])));
-    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hi[et]) : "r"(pack2(y0 * inv1, y1 * inv1)), "r"(sg2(gb[et])));
   }
   // The warp's 16 rows x 32 columns go through the (dead) K tile to become two 16-byte stores a thread.
   uint8_t* sOut = sK + wiw * 1024;
@@ -1788,11 +1868,16 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           wp.qg = (const half*)qg; wp.qBias = qBias; wp.plH = plH; wp.out = (half*)gathered;
           wp.subsets = subs; wp.kBase = wgPlan.kBase; wp.kLo = wgPlan.kLo; wp.kHi = wgPlan.kHi;
           wp.scale = 1.f / sqrtf((float)D); wp.outScale = outScale;
+          static const bool wgPvhEnv = !(getenv("AF3_ATOM_WG_PVH") && !atoi(getenv("AF3_ATOM_WG_PVH")));
+          const bool wgUsePvh = wgWantF16 && wgPvhEnv && haccOk;
+          if (wgUsePvh) fl90::PV_HACC_USED = true;
           if (wgUseOrd0)
-            pdlLaunch(wgWantF16 ? atomwg::atomAttentionWg90K<true, 5, true> : atomwg::atomAttentionWg90K<false, 4, true>,
+            pdlLaunch(wgUsePvh ? atomwg::atomAttentionWg90K<true, 6, true, true>
+                               : (wgWantF16 ? atomwg::atomAttentionWg90K<true, 5, true, false> : atomwg::atomAttentionWg90K<false, 4, true, false>),
                       dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(32768 + 64), wp);
           else
-            pdlLaunch(wgWantF16 ? atomwg::atomAttentionWg90K<true, 5, false> : atomwg::atomAttentionWg90K<false, 4, false>,
+            pdlLaunch(wgUsePvh ? atomwg::atomAttentionWg90K<true, 6, false, true>
+                               : (wgWantF16 ? atomwg::atomAttentionWg90K<true, 5, false, false> : atomwg::atomAttentionWg90K<false, 4, false, false>),
                       dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(32768 + 64), wp);
         } else
         if (pdl && fusedQkv) pdlLaunch(kH2, gridH2, dim3(64), (size_t)0,
