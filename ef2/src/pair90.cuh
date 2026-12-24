@@ -1423,7 +1423,10 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
       }
       return;
     }
-    if (e8 == 1 && sms == 114 && (L >= 256 || (dst && L >= 192))) {
+#ifndef LF_TRIOUT90_S3_132
+#define LF_TRIOUT90_S3_132 1
+#endif
+    if (e8 == 1 && (LF_TRIOUT90_S3_132 ? sms >= 114 : sms == 114) && (L >= 256 || (dst && L >= 192))) {
       constexpr size_t bytes = G_SMEM - G_NSLOT * G_SLOT + 3 * 24576;
       static_assert(bytes <= 232448, "triOutG90K<1, three> shared memory");
       if (dst) {

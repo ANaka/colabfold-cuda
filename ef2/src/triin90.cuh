@@ -1477,8 +1477,11 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   constexpr bool fastLn = false;
 #endif
 #define T90_LAUNCH(M, Z, G) launch(triIn90K<M, Z, G>, smemOf<Z>())
+#ifndef LF_TRIIN90_SPLIT_132
+#define LF_TRIIN90_SPLIT_132 1
+#endif
   if (f8 && w8s) { if (mask) launch(triIn90W8K<true, true>, smemW8<true>()); else launch(triIn90W8K<false, true>, smemW8<true>()); }
-  else if (f8 && !mask && sms == 114 && n >= 300) {
+  else if (f8 && !mask && (LF_TRIIN90_SPLIT_132 ? sms >= 114 : sms == 114) && n >= 300) {
     if constexpr (fastLn) launch(triIn90W8K<false, false, Params, true, true>, smemW8<false>());
     else                  launch(triIn90W8K<false, false, Params, true, false>, smemW8<false>());
   } else if (f8) {
