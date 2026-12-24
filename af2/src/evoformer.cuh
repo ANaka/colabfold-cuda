@@ -9,6 +9,7 @@
 #include "fp8msa.cuh"
 #include "fp8pair.cuh"
 #include "dropout.cuh"
+#include "msatr90.cuh"     // (Hopper: the MSA transition fused, from the emitted LayerNorm)
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -962,13 +963,19 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
           return;
         }
       }
+      const B16* emitted = (const B16*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows);
+      // (a Hopper card: the whole transition in one kernel from the emitted rows, msatr90.cuh)
+      if constexpr (BF) {
+        if (msatr90::run(reinterpret_cast<__nv_bfloat16*>(x16), reinterpret_cast<const __nv_bfloat16*>(emitted), rows, PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                         P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+          return;
+      }
       B16* xh = scratch<B16>("ftr.xn16", chunk * C);
       B16* mh;
       if constexpr (BF) mh = augmentedInputBf16("ftr.mid16" + std::to_string(I), chunk, I);
       else mh = augmentedInput("ftr.mid16h" + std::to_string(I), chunk, I);
       const void* w1 = msaWeight<B16>(PH(T + "/transition1/weights", blk), (size_t)C * I);
       const void* w2 = msaWeight<B16>(augmentedWeight(T + "/transition2/weights", blk, P(T + "/transition2/bias", blk), I, C), (size_t)(I + 8) * C);
-      const B16* emitted = (const B16*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows);
       for (size_t r0 = 0; r0 < rows; r0 += chunk) {
         size_t r = std::min(chunk, rows - r0);
         const B16* xin = emitted ? emitted + r0 * C : xh;
@@ -2237,6 +2244,7 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
             bf16Of(PH(S + "msa_transition/transition1/weights", b), (size_t)C * I);
             bf16Of(w2, (size_t)(I + 8) * C);
             biasForBf16(P(S + "msa_transition/transition1/bias", b), I);
+            msatr90::warm(PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b), C, I);
           }
         }
       }
