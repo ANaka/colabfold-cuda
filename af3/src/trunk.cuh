@@ -423,6 +423,7 @@ struct Trunk {
   int* msaPairedRows = nullptr; int* hostPaired = nullptr;
   int32_t* dMsaPool = nullptr; int* dSlotChain = nullptr; int* dDrawIdx = nullptr; size_t dDrawIdxCap = 0;
   int* hostDrawIdx = nullptr; size_t hostDrawIdxStride = 0; int drawRing = 0;
+  cudaEvent_t drawHalf[2] = {nullptr, nullptr};      // (each half of the sixteen slots, behind its last copy: fillMsaRows)
   cudaEvent_t drawDone = nullptr;
   bool swap, divide;
   int pass = 0;              // the recycle pass embed() is building (chai-1 seeds the first from z_init/s_init)
@@ -786,13 +787,14 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   struct TrunkHostPin {
     int* rows = nullptr; float* del = nullptr; float* mask = nullptr; int* query = nullptr; int* paired = nullptr;
     int* drawIdx = nullptr; size_t drawIdxCap = 0;
-    size_t cap = 0, pairedCap = 0; cudaEvent_t ev = nullptr;
+    size_t cap = 0, pairedCap = 0; cudaEvent_t ev = nullptr, half[2] = {nullptr, nullptr};
   };
   static LF_TLS TrunkHostPin pin{};
   static LF_TLS bool pinHooked = false;
   if (!pinHooked) {
     FORGET_HOOKS.push_back([] {
       if (pin.ev) { CK(cudaEventDestroy(pin.ev)); pin.ev = nullptr; }
+      for (cudaEvent_t e : pin.half) if (e) CK(cudaEventDestroy(e));
       for (void* p : {(void*)pin.rows, (void*)pin.del, (void*)pin.mask, (void*)pin.query, (void*)pin.paired, (void*)pin.drawIdx})
         if (p) CK(cudaFreeHost(p));
       pin = TrunkHostPin{};
@@ -826,6 +828,10 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
     t.hostPaired = pin.paired;
   }
   t.drawDone = pin.ev;
+  for (int h = 0; h < 2; ++h) {      // (one never recorded counts as done)
+    if (!pin.half[h]) CK(cudaEventCreateWithFlags(&pin.half[h], cudaEventDisableTiming));
+    t.drawHalf[h] = pin.half[h];
+  }
   CK(cudaEventRecord(t.drawDone, STREAM));
   if (!t.drawn) {
     std::vector<int> first(t.S);
@@ -904,11 +910,17 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
         t.dDrawIdx = poolAllocT<int>(needIdx);
         t.dDrawIdxCap = needIdx;
       }
-      int* hSlot = t.hostDrawIdx + (size_t)(t.drawRing & 15) * t.hostDrawIdxStride;
-      ++t.drawRing;
+      // (a slot is written again after sixteen draws, and the host may be that far ahead of the card on a fold of more than sixteen
+      // passes: before the first slot of a half is refilled, that half's last copy must have run. Found by ChatGPT in #894's own ring)
+      const int slot = t.drawRing++ & 15, half = slot >> 3;
+      if (!(slot & 7)) CK(cudaEventSynchronize(t.drawHalf[half]));
+      int* hSlot = t.hostDrawIdx + (size_t)slot * t.hostDrawIdxStride;
       memcpy(hSlot, chosen.data(), nChosen * sizeof(int));
       if (nSlot) memcpy(hSlot + nChosen, slotSrc->data(), nSlot * sizeof(int));
       CK(cudaMemcpyAsync(t.dDrawIdx, hSlot, needIdx * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      if ((slot & 7) == 7) {
+        CK(cudaEventRecord(t.drawHalf[half], STREAM));
+      }
       unpackMsaPoolK<<<blocks((size_t)t.S * n), 256, 0, STREAM>>>(
           poolDev, t.dDrawIdx, nSlot ? (t.dDrawIdx + nChosen) : nullptr, t.dSlotChain,
           t.S, t.n, t.slotChains, t.msaRows, t.deletion, t.msaMask, t.msaPairedRows, t.queryDrawn);
