@@ -1939,6 +1939,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     }
     __syncthreads();
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200     // (an L40S: 0.5-1% of the trunk slower at 200 to 400 tokens, level past them)
   // out = O / l * sigmoid(gate): a warp stages its rows' O / l in the stages' memory (free after the last tile), then a
   // lane loads the gate and stores the output 16 bytes at a time - floats, so nothing is rounded twice
   constexpr int ES = D * 4 + 32, EW = 16 * ES;                         // (32 bytes of padding a row, against bank conflicts)
@@ -1970,6 +1971,27 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
         make_uint4(gated(v0.x, v0.y, gt.x), gated(v0.z, v0.w, gt.y), gated(v1.x, v1.y, gt.z), gated(v1.z, v1.w, gt.w));
     }
     __syncwarp();
+#else
+  // out = O / l * sigmoid(gate)
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
+    float l0 = lsum[mt][0], l1 = lsum[mt][2];
+#pragma unroll
+    for (int et = 0; et < D / 8; ++et) {
+      int e = et * 8 + tig * 2;
+      if (live && i0 < n) {
+        float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i0 * (4 * W) + 3 * W + e));
+        *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
+          __floats2half2_rn(o[mt][et][0] / l0 / (1.f + __expf(-a.x)), o[mt][et][1] / l0 / (1.f + __expf(-a.y)));
+      }
+      if (live && i1 < n) {
+        float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i1 * (4 * W) + 3 * W + e));
+        *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) =
+          __floats2half2_rn(o[mt][et][2] / l1 / (1.f + __expf(-a.x)), o[mt][et][3] / l1 / (1.f + __expf(-a.y)));
+      }
+    }
+#endif
   }
 #endif
 }
