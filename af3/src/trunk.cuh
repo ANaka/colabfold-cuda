@@ -4704,6 +4704,41 @@ void pairformerBlock(Trunk& t, int k) {
                        "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide);
 }
 
+// (#848) pairformerBlock with the overflow flag read between its pair updates and its single track, and the pair updates repeated alone on a hit.
+// False: not taken (no room for the pair's copy, or a form of the pass this does not cover), the caller runs the plain block
+template <class T>
+bool pairformerBlockLooked(Trunk& t, int k) {
+  const size_t pairs = (size_t)t.n * t.n;
+  if (!PAIR16 || sharded(t) || fl90::PV_HACC_OFF || !fl90::PV_HACC_USED || capturingNow() || shortPair(pairs, t.C) || M.flag("trunk.dialect.parallelPairformer")) return false;
+  const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
+  const size_t bytes = pairs * t.C * 2;
+  char* keep = scratchNamed<char>("pvblk.pair", bytes, false);
+  SCRATCH_ASKED.erase("pvblk.pair");               // (pass 0 only: not for the capture to size)
+  if (!keep) return false;
+  static LF_TLS unsigned* before = nullptr;        // (raised by an earlier block: not this one's to clear, the look after the pass takes it)
+  if (!before) CK(cudaMallocHost(&before, sizeof(unsigned)));
+  *before = 0u;
+  CK(cudaMemcpyAsync(before, fl90::pvOvfPtr(), sizeof(unsigned), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(keep, t.pair, bytes, cudaMemcpyDeviceToDevice, STREAM));
+  pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, false);     // (its first tin90K makes the block before's pair logits, as ever)
+  static LF_TLS int force = getenv("AF3_PV_FORCE_BLK") ? atoi(getenv("AF3_PV_FORCE_BLK")) : 0;
+  bool hit = fl90::pvFlagNow() != 0u;
+  if (force > 0) { --force; hit = true; }
+  if (hit && !*before) {
+    fprintf(stderr, "note: a pair attention left the half range in block %d of the trunk's first pass; that block ran again in FP32\n", k);
+    tin90::stLateFlush();                          // (the block before's single track, if it still waits for its place in this one)
+    fl90::pvFlagClear();                           // (no kernel of the single track raises it)
+    CK(cudaMemcpyAsync(t.pair, keep, bytes, cudaMemcpyDeviceToDevice, STREAM));
+    fl90::PV_HACC_OFF = true;
+    pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, false);
+    fl90::PV_HACC_OFF = false;
+    fl90::PV_BLK_REDONE = true;
+  }
+  if (bytes >= (size_t)1 << 29) releaseScratchStream({"pvblk.pair"});      // (from ~1,450 tokens on the copy is not kept between folds; ChatGPT)
+  scheduleSingleTrack<T>(t.pair, t.single, t.seqMask, t.n, t.C, t.Cs, B, nullptr);
+  return true;
+}
+
 // Mol-1's width adapters (PairformerWidthAdapter): pair rows through a bias-free linear into a pair of another width
 // - not added, the output IS the new pair - in row chunks, at the pair's storage (bf16 under t.p16) on both sides
 template <class PT, class T>
@@ -5132,7 +5167,10 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       singleTrackJoin();
     }
   }
-  for (; k < blocks_; ++k) pairformerBlock<T>(t, k);
+  for (; k < blocks_; ++k) {
+    if (k == fl90::PV_BLK_LOOK && !tight && pairformerBlockLooked<T>(t, k)) continue;      // (#848)
+    pairformerBlock<T>(t, k);
+  }
   if (tin90::LNH.want) tin90::lnhStandalone();     // (the last block's logits: no next block to take them)
   tin90::stLateFlush();
   ST_FORK = false; singleTrackJoin();

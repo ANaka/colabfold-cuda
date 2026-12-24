@@ -885,7 +885,12 @@ static int foldMain(int argc, char** argv) {
         // either way). AF3_CAP1=0: off)
         static const bool cap1 = !(getenv("AF3_CAP1") && !atoi(getenv("AF3_CAP1")));
         if (cap1) SCRATCH_ASKED.clear();
+        // (#848: AF3_PV_BLK=<block>, -1 off. A job with a ligand, first attempt of the trunk only)
+        static const int blkEnv = getenv("AF3_PV_BLK") ? atoi(getenv("AF3_PV_BLK")) : 17;
+        fl90::PV_BLK_REDONE = false;
+        fl90::PV_BLK_LOOK = (hasLigand && fast && earlyLook && !trunkRedo && !pvRedo && trunkRedoAllowed()) ? blkEnv : -1;
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
+        fl90::PV_BLK_LOOK = -1;
         if (cap1) recycledEagerly = true;
         // (Fable: the cell that trips it, a dinucleotide's ligand atom pair, is out of range in pass 0 only: the later passes go back to the
         // fast forms, and pass 1 runs eagerly, since pass 0 sized the safe forms' scratch and not theirs. A later hit: level 2, below)
@@ -984,7 +989,7 @@ static int foldMain(int argc, char** argv) {
         startTrunkRedo("the trunk", smaller ? 1 : 2); goto trunkAgain;
       }
       if (trunkRedo && !pvRedo) fl90::PV_HACC_OFF = false;
-      fl90::PV_TRUNK_REDONE = trunkRedo && !pvRedo;
+      fl90::PV_TRUNK_REDONE = (trunkRedo || fl90::PV_BLK_REDONE) && !pvRedo;      // (#848: a repeated block too, the diffusion keeps the form it had)
     }
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
     // rows), and on CASP17 12er (947 tokens, 10,000 rows) the trunk's 32.75 GB of MSA-sized scratch, taken while the

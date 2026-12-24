@@ -172,6 +172,19 @@ inline bool pvRollHit(int pass) {
   PV_ROLL_PASS[i] = -1; CK(cudaEventSynchronize(PV_ROLL_EV[i]));
   return PV_ROLL[i] != 0u;
 }
+// (#848) one block of the eager pass 0 behind a look of its own. NAD / FAD / NAP raise the flag in ONE pair attention, always pairformer block 17
+// of pass 0 (Fable, y969: 14 runs, 400 - 1,000 tokens, both modes; 8 of 56 ligand jobs, all there): the pair is copied before that block's pair
+// updates, the flag read after them, and on a hit the copy comes back and those updates alone run again in the FP32 forms. The block's single track
+// starts after the look, once (ChatGPT's boundary). PV_BLK_LOOK: the block, -1 = off (the driver sets it for pass 0 of a job with a ligand). The
+// looks after the pass and later stay: they catch any other block
+inline LF_TLS int PV_BLK_LOOK = -1;
+inline LF_TLS bool PV_BLK_REDONE = false;
+inline unsigned pvFlagNow() {
+  unsigned v = 0u;
+  CK(cudaStreamSynchronize(STREAM)); CK(cudaMemcpyFromSymbol(&v, LF_FL_PVOVF, sizeof v));
+  return v;
+}
+inline void pvFlagClear() { const unsigned z = 0u; CK(cudaMemcpyToSymbol(LF_FL_PVOVF, &z, sizeof z)); }
 // Single source of truth for PV_HACC + 4x3/4x4 + power-of-two V-scaling (2^-k, default k=4 -> 1/16; k=8 -> 1/256 with
 // #192s+#189 liftK=4 under --approx): shared by V-producers (pvHaccVScale) and flash90's runR() dispatch so producer and
 // consumer cannot drift.

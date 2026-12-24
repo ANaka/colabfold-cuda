@@ -404,7 +404,23 @@ inline bool v8onlyEnv() { static const bool v = !(getenv("AF3_V8ONLY") && !atoi(
 // (the producers' window: the default dispatch of the 8-bit flash kernels that read V^T - 4x4 at AF3_PV8 >= 3, non-solo 4x2 at >= 5;
 // ChatGPT's map: 641..768 bypass streamRows8, 897..960 run ODD_SOLO)
 inline bool flS8_400Env() { static const bool v = !(getenv("AF3_FL_S8_400") && !atoi(getenv("AF3_FL_S8_400"))); return v; }
-inline bool flS8_400(int n) { return flS8_400Env() && n >= 385 && n <= 448 && (n & 3) == 0 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD; }
+// (#849, fable, off-grid generality, not a score item) The n % 4 test of this window dates from before #722: its packed K / V^T
+// boxes hold four rows, and a partial last row group has had its box since then (kv8pOn). Where the last key tile holds 1..16
+// columns (385..400 here) the lengths that are not a multiple of 4 fell to the edge projections and flash90K behind them, 12 of
+// those 16 lengths: GH200, C236, 8a2 R1, warm 2-pass trunk ms, edge form -> this form: 385 68.5 -> 61.5, 387 68.7 -> 61.8,
+// 390 69.0 -> 61.8, 393 69.7 -> 62.2, 395 69.9 -> 61.9, 399 70.8 -> 64.4 (-9..-11 %), against 388 61.6, 400 63.5 on the same
+// kernel. They take that kernel now, streamRows8_4x4K on whole projection tiles and the padded row group (the layout every
+// length of 401..1,408 that is not a multiple of 4 already runs, and 449+ already runs it with a 1..16-column tail: edgeV8T).
+// Level 2 only, as the padded group is. This one predicate is read by both producers' edge tests, the plan, v8tWindow and
+// the dispatch, so writer and reader move together. AF3_KV8P_PAD_FILL=0x7f / 0x7e in the padded quarters: same bytes, no
+// redo. Multiples of 4 (400 among them) and every other length: dispatch and bytes unchanged. AF3_FL_S8_400_ANY=0: as before.
+// Not lower: at 321..336 the same form is level with flash90K's short-tail form (-0.8..+0.6 ms of 50).
+inline bool flS8_400AnyEnv() { static const bool v = !(getenv("AF3_FL_S8_400_ANY") && !atoi(getenv("AF3_FL_S8_400_ANY"))); return v; }
+inline bool flS8_400(int n) {
+  if (!(flS8_400Env() && n >= 385 && n <= 448 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD)) return false;
+  if ((n & 3) == 0) return true;
+  return flS8_400AnyEnv() && (n & 63) >= 1 && (n & 63) <= 16 && kv8pOn(n) && lfmath::allowApprox2();
+}
 inline bool flS8_4x4_600() { static const bool v = !(getenv("AF3_FL_S8_4X4_600") && !atoi(getenv("AF3_FL_S8_4X4_600"))); return v; }
 // (off-grid, 2026-12-20) The 8-bit stream forms' windows were the benchmark lengths' own tile counts (the 400 window, 577..640,
 // 769..832 and 961+ less qt % 4 == 1), and the lengths between them ran flash90K or the 4x2 / 4x3 forms at 3-26% more trunk
