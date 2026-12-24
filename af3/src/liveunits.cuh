@@ -208,6 +208,23 @@ __global__ void orderRowsK(const float* __restrict__ gamma, const float* __restr
   }
 }
 
+// size[c]: the RMS of a triangle multiplication's update in output channel c, before its gate (at most 1): the planes' energies
+// `e` as the centre norm leaves them (it makes the C planes of a pair share C), and the constant its offset puts in the channel
+__global__ void updateSizeK(const float* __restrict__ Wo, const double* __restrict__ e, const double* __restrict__ p, const float* __restrict__ beta,
+                            int C, double* __restrict__ size) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C) return;
+  double s = 0, m = 0, sum = 0;
+  for (int k = 0; k < C; ++k) { const double o = Wo[(size_t)k * C + c]; s += e[k] * o * o; m += (double)beta[k] * o; sum += p[k]; }
+  size[c] = sqrt((sum > 0 ? s * C / sum : 0.) + m * m);
+}
+// SPENT TRIANGLES: weight decay has taken whole updates too. Of 104 triangle multiplications a pass of Mol-1 ten write no channel an
+// update over 1e-3, and of Protenix-2's 96 eight, one of OpenDDE's (the others' largest channel 0.1 to 16) - under what a 16-bit
+// pair holds of a value of one. Their output projection is zeroed, which makes them dead modules (common.cuh). Not in the --f32 arm.
+#ifndef LF_SPENT_RMS
+#define LF_SPENT_RMS 1e-3
+#endif
+
 inline void orderPlanes(int seg, bool f32) {
 #if LF_LIVE_UNITS
   PLANES.clear();
@@ -232,7 +249,8 @@ inline void orderPlanes(int seg, bool f32) {
   }
   const double tol = eps(f32);
   if (layers.empty() || tol < 0) return;
-  double *p = nullptr, *e = nullptr, *tot = nullptr, *share = nullptr;
+  double *p = nullptr, *e = nullptr, *tot = nullptr, *share = nullptr, *size = nullptr;
+  CK(keptMalloc(&size, units * 8));
   CK(keptMalloc(&p, units * 8)); CK(keptMalloc(&e, units * 8)); CK(keptMalloc(&share, units * 8)); CK(keptMalloc(&tot, 512 * 8));
   for (const Layer& l : layers) {
     const float* Wo = M.dev(l.pre + ".outputProjection");
@@ -240,14 +258,24 @@ inline void orderPlanes(int seg, bool f32) {
         M.dev(l.pre + ".leftNormInputOffset"), M.dev(l.pre + ".centerNormScale"), l.C, p + l.at, e + l.at);
     channelEnergyK<<<(unsigned)((l.C + 63) / 64), 64, 0, STREAM>>>(Wo, e + l.at, l.C, l.C, tot);
     unitShareK<<<(unsigned)((l.C + 63) / 64), 64, 0, STREAM>>>(Wo, e + l.at, tot, l.C, l.C, share + l.at);
+    updateSizeK<<<(unsigned)((l.C + 63) / 64), 64, 0, STREAM>>>(Wo, e + l.at, p + l.at, M.dev(l.pre + ".centerNormOffset"), l.C, size + l.at);
   }
-  std::vector<double> hp(units), hs(units);
+  std::vector<double> hp(units), hs(units), hz(units);
+  CK(cudaMemcpyAsync(hz.data(), size, units * 8, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(hp.data(), p, units * 8, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(hs.data(), share, units * 8, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
   std::vector<std::vector<int>> held; held.reserve(layers.size());
   std::vector<void*> tmp;
   for (const Layer& l : layers) {
     const int C = l.C;
+    const double top = *std::max_element(hz.begin() + l.at, hz.begin() + l.at + C);
+#ifdef LF_LIVE_UNITS_LOG
+    fprintf(stderr, "update size: %s %.3g\n", l.pre.c_str(), top);
+#endif
+    if (top < LF_SPENT_RMS) {
+      CK(cudaMemsetAsync(const_cast<float*>(M.dev(l.pre + ".outputProjection")), 0, (size_t)C * C * 4, STREAM));
+      continue;
+    }
     double sum = 0; for (int k = 0; k < C; ++k) sum += hp[l.at + k];
     std::vector<double> s(C); std::vector<int> order(C);
     for (int k = 0; k < C; ++k) s[k] = std::max(hs[l.at + k], sum > 0 ? hp[l.at + k] / sum : 0.);
@@ -280,7 +308,7 @@ inline void orderPlanes(int seg, bool f32) {
   }
   CK(cudaStreamSynchronize(STREAM));
   for (void* q : tmp) CK(cudaFree(q));
-  CK(cudaFree(p)); CK(cudaFree(e)); CK(cudaFree(share)); CK(cudaFree(tot));
+  CK(cudaFree(p)); CK(cudaFree(e)); CK(cudaFree(share)); CK(cudaFree(tot)); CK(cudaFree(size));
 #else
   (void)seg;
 #endif
