@@ -205,6 +205,12 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | 1ce20972 | PLUMB | Hopper, `--fp8`, the full ESMFold2 | The triangle's product and the pair transition stay 16-bit: all in FP8 it lost 2.6 points [-8.1, +1.2] of acceptable interfaces on 78 FoldBench complexes, so +0.5 [-0.7, +1.8] over eight seeds. The trunk at 1,000 tokens 6.3 -> 8.5 s (16-bit 10.6). ESMFold2-Fast unchanged. |
 | ad211d60 | PLUMB; the size of the logits checked by KITE | Hopper, `--approx` | The input embedder's atom attention keeps f32 logits: some ligands (a POPC lipid) overflowed f16 there and the fold came out wrong (pLDDT 28-31, now 90). The same time. The default modes' bytes are unchanged. |
 | eee28292 | GENIE (#139) | Hopper | Contraction plans at 320-384 tokens from the same table. |
+| 35e5e2cc | R (#151) | RTX 50 and PRO 6000 | The pair attention's f16-sum kernel no longer spills registers. |
+| 33ee3bac | R (#152) | RTX 50 and PRO 6000 | The two-row token attention (48-wide heads) from 640 tokens, not 1,280. RTX PRO 6000, OpenBind-0's diffusion at 1,000 tokens, 16-bit: -6%. |
+| 1bbb1c55 | R (#153) | RTX 50 and PRO 6000 | The outgoing triangle's output kernel on exchanged registers, the same bytes. RTX PRO 6000, #151 to #154 together, the trunk: OpenDDE and Mol-1 -2 to -3.5%, Protenix-2 -1 to -2%, OpenBind-0 0 to -2%. |
+| c823d72d | R (#154) | DGX Spark | The denoiser's gated add and adaLN a token at a time on its 48 SMs. R's times: -3.6 to -5.2% at 448 tokens, +0.9 to +2.6% at 614. |
+| 33d5028e | KAIQIANG (#156) | ESMFold2 | The confidence head's PAE and TM sums a chunk of rows at a time: 264 bytes a token pair less memory (2.4 GB at 3,000 tokens). |
+| 094335d7 | main | all | Input fixes (colabfold-cpp #95 to #124). A served job's `--fp8`, `--no-fp8`, `--approx` and `--mem` are taken or refused by name; before, a client dropped them unsaid. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
