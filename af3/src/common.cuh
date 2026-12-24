@@ -1791,11 +1791,20 @@ inline size_t shortPairRoomHere() {
   const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES + SHORT_PAIR_COLD_KEEP;
   return f > keep ? f - keep : 0;
 }
+// A shared slot can be larger than the operand that will reuse it. A sized
+// request credits only that operand, now and in subsequent checks in the same phase.
+struct ScratchUse {
+  std::string name;
+  size_t limit;
+  ScratchUse(const char* n, size_t bytes = SIZE_MAX) : name(n), limit(bytes) {}
+};
 // (the memory levers' record: see lever, below)
 struct LeverAsk {
   std::string phase;      // the phase that first asked
   // the fold's decision (lever): taken for up to `reserved` bytes, held under these scratch names
-  bool decided = false, taken = false; size_t reserved = 0; std::vector<std::string> held;
+  bool decided = false, taken = false, sized = false;
+  size_t reserved = 0;
+  std::vector<ScratchUse> held;
 };
 inline LF_TLS std::map<std::string, LeverAsk> LEVERS;
 inline LF_TLS const char* MEM_PHASE = "setup";
@@ -1894,18 +1903,18 @@ inline void releaseScratchStream(std::initializer_list<const char*> names) {
 // cost time (blocked contractions, recomputed biases), which only a short card should pay. Scratch held
 // under any of `held` already counts toward it, since the whole form would reuse it.
 inline LF_TLS std::map<std::pair<size_t, std::string>, bool> ROOM_ANSWERED;     // (a request -> the eager answer)
-inline bool roomFor(size_t bytes, std::initializer_list<const char*> held = {}) {
-  std::pair<size_t, std::string> asked{bytes, held.size() ? *held.begin() : ""};
+inline bool roomFor(size_t bytes, std::initializer_list<ScratchUse> held = {}) {
+  std::pair<size_t, std::string> asked{bytes, held.size() ? held.begin()->name : ""};
   const void* seen[16]; int nSeen = 0;
-  for (const char* p : held) {
-    auto it = SCRATCH.find(heldAs(p));
+  for (const auto& h : held) {
+    auto it = SCRATCH.find(heldAs(h.name));
     if (it == SCRATCH.end()) continue;
     const void* ptr = &it->second;
     bool dup = false;
     for (int i = 0; i < nSeen; ++i) if (seen[i] == ptr) { dup = true; break; }
     if (dup) continue;
     if (nSeen < 16) seen[nSeen++] = ptr;
-    bytes -= std::min(bytes, it->second.second);
+    bytes -= std::min(bytes, std::min(h.limit, it->second.second));
   }
   // 🔴 inside a capture: only what the eager pass already holds. The held scratch is subtracted above, so where the
   // eager pass (nothing held yet) answered "no room" and sized a chunk, the captured pass would see that chunk
@@ -1945,14 +1954,14 @@ inline size_t othersReserved(const std::string& name) {
     size_t live = 0;
     std::set<std::string> seen;
     for (auto& h : l.held) {
-      auto it = SCRATCH.find(heldAs(h));
-      if (it != SCRATCH.end() && seen.insert(it->first).second) live += it->second.second;
+      auto it = SCRATCH.find(heldAs(h.name));
+      if (it != SCRATCH.end() && seen.insert(it->first).second) live += std::min(h.limit, it->second.second);
     }
     out += l.reserved > live ? l.reserved - live : 0;
   }
   return out;
 }
-inline bool lever(const char* name, size_t bytes, std::initializer_list<const char*> held = {}) {
+inline bool lever(const char* name, size_t bytes, std::initializer_list<ScratchUse> held = {}, bool sized = false) {
   bool yes;
   LeverAsk& l = LEVERS[name];
   if (l.decided && (!l.taken || bytes <= l.reserved)) yes = l.taken;
@@ -1960,10 +1969,25 @@ inline bool lever(const char* name, size_t bytes, std::initializer_list<const ch
   if (proc().mem && !l.decided) fprintf(stderr, "  memory lever %s %.3f GB: %s\n", name, bytes / 1e9, yes ? "whole" : "chunks");
   if (!l.decided || yes) {
     l.decided = true; l.taken = yes;
-    if (yes) { l.reserved = std::max(l.reserved, bytes); for (const char* h : held) l.held.push_back(h); }
+    if (yes) {
+      // A sized plan describes the complete allocation at the high-water mark.
+      // Do not pool its credits with a different (e.g. fallback) layout.
+      if (sized || l.sized) {
+        if (bytes > l.reserved) { l.held.assign(held); l.sized = sized; }
+      } else l.held.insert(l.held.end(), held);
+      l.reserved = std::max(l.reserved, bytes);
+    }
   }
   if (l.phase.empty()) l.phase = MEM_PHASE;
   return yes;
+}
+inline bool leverForScratch(const char* name, std::initializer_list<ScratchUse> buffers) {
+  size_t bytes = 0;
+  for (const auto& h : buffers) {
+    if (h.limit >= SIZE_MAX - bytes) return false;   // no unbounded entries in a sized request
+    bytes += h.limit;
+  }
+  return lever(name, bytes, buffers, true);
 }
 // how many rows of `perRow` bytes (up to `most`) what is free allows, `keep` of the card left spare
 inline size_t leverRows(const char* name, size_t perRow, size_t most, size_t keep, bool includeFloor = true) {
