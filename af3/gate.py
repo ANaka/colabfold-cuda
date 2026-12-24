@@ -330,14 +330,16 @@ def main():
         if "error" in got:
             verdict, failed = "FAILED: " + got["error"], failed + 1
         elif want and not write:
-            ok = abs(got["plddt"] - want["plddt"]) <= TOL_PLDDT
-            # Compare the absolute pTM change at the four decimals printed by the binary.
+            # Round absolute changes to the precision printed by the fold and scorers.
+            ok = round(abs(got["plddt"] - want["plddt"]), 2) <= TOL_PLDDT
             ok = ok and round(abs(float(got["ptm"]) - float(want["ptm"])), 4) <= TOL_PTM
-            if want.get("rmsd") is not None: ok = ok and got["rmsd"] is not None and abs(got["rmsd"] - want["rmsd"]) <= TOL_RMSD
+            if want.get("rmsd") is not None:
+                ok = (ok and got["rmsd"] is not None and
+                      round(abs(got["rmsd"] - want["rmsd"]), 3) <= TOL_RMSD)
             for cls in ("ligand", "nucleic"):     # bond rms may move 0.01 A
-                if cls in want: ok = ok and cls in got and abs(got[cls] - want[cls]) <= 0.01
+                if cls in want: ok = ok and cls in got and round(abs(got[cls] - want[cls]), 3) <= 0.01
             for key, tol in (("affinity", TOL_AFFINITY), ("binder", TOL_BINDER)):
-                if key in want: ok = ok and key in got and abs(got[key] - want[key]) <= tol
+                if key in want: ok = ok and key in got and round(abs(got[key] - want[key]), 4) <= tol
             verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
             failed += not ok
         if write and "error" not in got:
