@@ -3118,7 +3118,8 @@ inline bool diffBiasE8On(int n, int heads, int perSuper, int nblocks, int Cz) {
          !DIFF_EXTRA_BIAS && !M.flag("trunk.dialect.structuralTokens") &&
          mg::WORLD == 1 && sh::DLO < 0 && MASK_ALL_ONES &&
          n >= 577 && heads == 16 && perSuper == 4 && nblocks == 24 && Cz == 128 &&
-         (int)M.meta("diffusion.transformer.channels") == 768 && tk90::use(n, 5);
+         (int)M.meta("diffusion.transformer.channels") == 768 &&
+         (int)M.meta("diffusion.transformer.dimension") == 48 && tk90::use(n, 5);
 #endif
 }
 // E4M3 perm16 bias rows are padded to 64 bytes (matching 64-key TMA tiles and avoiding perm16 cross-row bleed at odd n>1400).
