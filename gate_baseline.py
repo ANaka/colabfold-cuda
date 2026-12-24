@@ -26,17 +26,20 @@ def chip():
 def baseline(here, write=False):
     """This chip's baseline file in `here` - to write, always its own; to read, its own, else its generation's ('m5-pro'
     -> 'm5'), else the M2's."""
-    own = os.path.join(here, f"gate-baseline.{chip()}.json")
+    c = chip()
+    if write and c == "unknown":
+        raise RuntimeError("cannot identify Apple chip for --write")
+    own = os.path.join(here, f"gate-baseline.{c}.json")
     if write or os.path.exists(own):
         return own
-    generation = re.match(r"m\d+", chip())
-    if generation and generation.group(0) != chip():
+    generation = re.match(r"m\d+", c)
+    if generation and generation.group(0) != c:
         family = os.path.join(here, f"gate-baseline.{generation.group(0)}.json")
         if os.path.exists(family):
-            print(f"(no gate baseline for this chip ({chip()}): held to the {generation.group(0).upper()}'s - --write "
+            print(f"(no gate baseline for this chip ({c}): held to the {generation.group(0).upper()}'s - --write "
                   "records its own)")
             return family
-    print(f"(no gate baseline for this chip ({chip()}): held to the M2's - --write records its own)")
+    print(f"(no gate baseline for this chip ({c}): held to the M2's - --write records its own)")
     return os.path.join(here, "gate-baseline.m2.json")
 
 
@@ -60,7 +63,8 @@ def gpu():
     first = visible.split(",", 1)[0].strip() if visible is not None else "0"
     if not re.fullmatch(r"[0-9]+|(?:GPU|MIG)-[A-Za-z0-9-]+(?:/[0-9]+/[0-9]+)?", first):
         raise RuntimeError(f"no usable first device in CUDA_VISIBLE_DEVICES={visible!r}")
-    name = _cuda_name() if visible is not None or "CUDA_DEVICE_ORDER" in os.environ else None
+    # Always ask the CUDA driver first so default FASTEST_FIRST ordering matches CUDA ordinal 0 on heterogeneous hosts.
+    name = _cuda_name()
     if name is None:
         # Without CUDA we can only pass the requested index or UUID through to nvidia-smi.
         try:
@@ -83,6 +87,8 @@ def cuda_baseline(here, write=False):
     byte-identical input - so a card held to another's numbers fails for being a different card."""
     shared = os.path.join(here, "gate-baseline.json")
     card = gpu()
+    if write and card == "unknown":
+        raise RuntimeError("cannot identify CUDA GPU for --write")
     if card.startswith("a100"):
         return shared
     own = os.path.join(here, f"gate-baseline.{card}.json")
