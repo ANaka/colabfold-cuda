@@ -26,6 +26,7 @@ A baseline is this machine's: a fold does not reproduce to the digit on another 
 """
 from decimal import Decimal
 import json
+import math
 import os
 import re
 import subprocess
@@ -115,24 +116,46 @@ def run_fold(name, inputs, ref, codes=None):
     if ref:
         s = subprocess.run([sys.executable, os.path.join(REPO, "af3", "score.py"), pdb, *ref],
                            capture_output=True, text=True)
-        r = re.search(r"CA RMSD ([\d.]+) A", s.stdout)
+        stext = (s.stdout + s.stderr).strip()
+        r = re.search(r"CA RMSD ([\d.]+) A", s.stdout) if s.returncode == 0 else None
         if not r:
-            return {"error": "unscored: " + (s.stdout + s.stderr).strip().splitlines()[-1]}
+            msg = stext.splitlines()[-1] if stext else f"exit {s.returncode}"
+            return {"error": "unscored: " + msg}
         rmsd = float(r.group(1))
     timing = re.search(r"sampler ([\d.]+) ms", text)
     got = {"rmsd": rmsd, "plddt": float(m.group(1)), "ptm": m.group(2), "ms": float(timing.group(1)) if timing else None}
     if codes:
-        b = subprocess.run([sys.executable, os.path.join(REPO, "af3", "bonds.py"), pdb, codes], capture_output=True, text=True).stdout
+        b = subprocess.run([sys.executable, os.path.join(REPO, "af3", "bonds.py"), pdb, codes],
+                           capture_output=True, text=True)
+        if b.returncode:
+            btext = (b.stdout + b.stderr).strip()
+            msg = btext.splitlines()[-1] if btext else f"exit {b.returncode}"
+            return {"error": "bonds: " + msg}
         for cls in ("ligand", "nucleic"):
-            v = re.search(cls + r" ([\d.]+)", b)
+            v = re.search(cls + r" ([\d.]+)", b.stdout)
             if v: got[cls] = float(v.group(1))
     if name == "kras-sotorasib":           # the declared covalent bond, Cys12 SG to the ligand's C25
         atoms = {}
-        for line in open(pdb):
-            if line.startswith(("ATOM", "HETATM")):
-                key = ("SG" if line[17:20] == "CYS" and int(line[22:26]) == 12 and line[12:16].strip() == "SG" else
-                       "C25" if line.startswith("HETATM") and line[12:16].strip() == "C25" else None)
-                if key: atoms[key] = [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+        with open(pdb) as f:
+            for line in f:
+                if line.startswith(("ATOM", "HETATM")):
+                    try:
+                        resseq = int(line[22:26])
+                    except ValueError:
+                        resseq = None
+                    key = ("SG" if line[17:20] == "CYS" and resseq == 12 and line[12:16].strip() == "SG" else
+                           "C25" if line.startswith("HETATM") and line[12:16].strip() == "C25" else None)
+                    if key:
+                        try:
+                            coords = [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+                        except ValueError:
+                            return {"error": f"covalent bond atom {key} has invalid coordinates"}
+                        if not all(math.isfinite(c) for c in coords):
+                            return {"error": f"covalent bond atom {key} has non-finite coordinates"}
+                        atoms[key] = coords
+        missing = [k for k in ("SG", "C25") if k not in atoms]
+        if missing:
+            return {"error": f"missing covalent bond atom(s): {', '.join(missing)}"}
         got["covalent"] = round(sum((a - b) ** 2 for a, b in zip(atoms["SG"], atoms["C25"])) ** 0.5, 2)
     return got
 
@@ -149,9 +172,15 @@ def run_oracle(data, fast):
     text = p.stdout + p.stderr
     got = {}
     for seam in ORACLE_SEAMS:
-        m = re.search(re.escape(seam) + r"\s+relRMS ([\d.e+-]+)", text)
+        m = re.search(re.escape(seam) + r"\s+relRMS (\S+)", text)
         if m:
-            got[seam] = float(m.group(1))
+            try:
+                val = float(m.group(1))
+            except ValueError:
+                return None, f"{seam}: invalid relRMS {m.group(1)}"
+            if not math.isfinite(val) or val < 0:
+                return None, f"{seam}: invalid relRMS {m.group(1)}"
+            got[seam] = val
     if p.returncode or len(got) != len(ORACLE_SEAMS):
         return None, text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"
     return got, None
@@ -219,6 +248,12 @@ def samples_arm():
         outs = {}
         for n in (1, 2, 3):
             pdb = os.path.join(TMP, f"{name}-samples{n}.pdb")
+            stale = list(side(pdb))
+            for k in range(n):
+                stale.extend(side(sample(pdb, k)))
+            for f in stale:
+                if os.path.exists(f):
+                    os.remove(f)
             p = subprocess.run([os.path.join(REPO, "cf-ef2"), f"--out={pdb}", *inputs, f"--samples={n}"],
                                capture_output=True, text=True)
             outs[n] = (pdb, p.stdout + p.stderr, p.returncode)
@@ -251,16 +286,31 @@ def samples_arm():
     return len(problems)
 
 
+def parse_only(argv, folds):
+    selection = [a for a in argv[1:] if a == "--only" or a.startswith("--only=")]
+    if len(selection) > 1 or "--only" in selection:
+        sys.exit("use one --only=<name>[,<name>...]")
+    if not selection:
+        return None
+    only = selection[0].split("=", 1)[1].split(",")
+    valid = {"folds", "oracles", "served", "batch", "samples"} | {c[0] for c in folds}
+    for name in only:
+        if name not in valid:
+            sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
+    return only
+
+
 def main():
     write = "--write" in sys.argv
-    only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
+    folds = fold_cases()
+    only = parse_only(sys.argv, folds)
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     if METAL and os.path.exists(A100):
         a100 = json.load(open(A100))
         print("A100 baseline: " + ", ".join(f"{k} {v.get('rmsd')} / {v.get('plddt')}" for k, v in sorted(a100.items())))
     failed = 0
-    if not only or "folds" in only or any(c[0] in only for c in fold_cases()):
-        for case in fold_cases():
+    if not only or "folds" in only or any(c[0] in only for c in folds):
+        for case in folds:
             name, inputs, ref = case[:3]
             codes = case[3] if len(case) > 3 else None
             if only and "folds" not in only and name not in only:
@@ -288,8 +338,9 @@ def main():
                 base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm", "ligand", "nucleic", "covalent") if k in got}
             extra = "".join(f"{k} {got[k]:.3f}  " for k in ("ligand", "nucleic", "covalent") if k in got)
             rmsd = f"RMSD {got['rmsd']:.3f} A  " if got.get("rmsd") is not None else "RMSD   -      "
+            ms = f"{got['ms']:7.1f} ms" if got.get("ms") is not None else "      - ms"
             body = "" if "error" in got else \
-                f"{rmsd}pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {extra}{got['ms']:7.1f} ms  "
+                f"{rmsd}pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {extra}{ms}  "
             print(f"{name:24s} {body}{verdict}", flush=True)
     if not only or "oracles" in only:
         for name, data in ([] if METAL else oracle_cases()):   # (the oracle arms are this card's)
@@ -307,8 +358,11 @@ def main():
         failed += batch_arm()
     if not only or "samples" in only:
         failed += samples_arm()
-    if write:
-        json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
+    if write and not failed:
+        tmp = BASELINE + ".part"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
+        os.replace(tmp, BASELINE)
         print(f"wrote {BASELINE}")
     if failed:
         print(f"{failed} case(s) failed")
