@@ -1026,9 +1026,15 @@ constexpr size_t gridInSmem(int warps, int nc = 64, int C = 128) {
   size_t xr = (size_t)16 * warps * (C + 8) * 2, st = (size_t)C * (nc + 8) * 2, ys = (size_t)16 * warps * (nc + 8) * 2;
   return st + (xr > st + ys ? xr : st + ys);
 }
+#ifndef LF_GRID_IN_H16
+#define LF_GRID_IN_H16 1
+#endif
+constexpr int gridInMinB(int C, int WARPS, int NCI, int MT) {
+  return (WARPS == 4 && NCI == 64 && MT == 1 && (C == 128 || C == 64)) ? 3
+       : (((WARPS == 8 && NCI == 64 && MT == 1) || (WARPS == 4 && NCI == 32 && MT == 2)) && (C == 128 || C == 64)) ? 2 : 1;
+}
 template <int C, int NQ, int WARPS, class PT = float, int NCI = 64, int MT = 1,
-          int MINB = (WARPS == 4 && NCI == 64 && MT == 1 && (C == 128 || C == 64)) ? 3
-                   : (((WARPS == 8 && NCI == 64 && MT == 1) || (WARPS == 4 && NCI == 32 && MT == 2)) && (C == 128 || C == 64)) ? 2 : 1>
+          int MINB = gridInMinB(C, WARPS, NCI, MT), bool HACC = false>
 __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, NCI, C))) gridInK(const float* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wq, half* __restrict__ out, int n, size_t q0,
     size_t rows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap,
@@ -1147,7 +1153,8 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
     }
 #endif
     const half* w = Wst + st * C * LDW;
-    float acc[MT][NC / 8][4] = {};
+    using AT = std::conditional_t<HACC, uint32_t, float>;
+    AT acc[MT][NC / 8][HACC ? 2 : 4] = {};
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
     uint32_t f[2][4];
     ldsm4t(f[0], w + kl * LDW + cl);
@@ -1160,18 +1167,32 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
         else if (ks + 1 < KS) ldsm4t(f[cur ^ 1], w + ((ks + 1) * 16 + kl) * LDW + cl);
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
-          mma16816(acc[mt][2 * n2], xa[mt][ks], f[cur][0], f[cur][1]);
-          mma16816(acc[mt][2 * n2 + 1], xa[mt][ks], f[cur][2], f[cur][3]);
+          if constexpr (HACC) {
+            mma16816h(acc[mt][2 * n2], xa[mt][ks], f[cur][0], f[cur][1]);
+            mma16816h(acc[mt][2 * n2 + 1], xa[mt][ks], f[cur][2], f[cur][3]);
+          } else {
+            mma16816(acc[mt][2 * n2], xa[mt][ks], f[cur][0], f[cur][1]);
+            mma16816(acc[mt][2 * n2 + 1], xa[mt][ks], f[cur][2], f[cur][3]);
+          }
         }
       }
     }
     if (qb && j * NC >= 3 * (NQ / 4)) {
 #pragma unroll
       for (int nt = 0; nt < NC / 8; ++nt) {
-        float b0 = qbv[nt].x, b1 = qbv[nt].y;
+        if constexpr (HACC) {
+          const half2 bh = __floats2half2_rn(qbv[nt].x, qbv[nt].y);
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-          acc[mt][nt][0] += b0; acc[mt][nt][1] += b1; acc[mt][nt][2] += b0; acc[mt][nt][3] += b1;
+          for (int mt = 0; mt < MT; ++mt) {
+            acc[mt][nt][0] = asU32(__hadd2(asH2(acc[mt][nt][0]), bh));
+            acc[mt][nt][1] = asU32(__hadd2(asH2(acc[mt][nt][1]), bh));
+          }
+        } else {
+          float b0 = qbv[nt].x, b1 = qbv[nt].y;
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            acc[mt][nt][0] += b0; acc[mt][nt][1] += b1; acc[mt][nt][2] += b0; acc[mt][nt][3] += b1;
+          }
         }
       }
     }
@@ -1186,8 +1207,13 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
 #pragma unroll
       for (int nt = 0; nt < NC / 8; ++nt) {
         int c = nt * 8 + tig * 2;
-        *reinterpret_cast<half2*>(Ys + g * LDW + c) = __floats2half2_rn(acc[mt][nt][0], acc[mt][nt][1]);
-        *reinterpret_cast<half2*>(Ys + (g + 8) * LDW + c) = __floats2half2_rn(acc[mt][nt][2], acc[mt][nt][3]);
+        if constexpr (HACC) {
+          *reinterpret_cast<uint32_t*>(Ys + g * LDW + c) = acc[mt][nt][0];
+          *reinterpret_cast<uint32_t*>(Ys + (g + 8) * LDW + c) = acc[mt][nt][1];
+        } else {
+          *reinterpret_cast<half2*>(Ys + g * LDW + c) = __floats2half2_rn(acc[mt][nt][0], acc[mt][nt][1]);
+          *reinterpret_cast<half2*>(Ys + (g + 8) * LDW + c) = __floats2half2_rn(acc[mt][nt][2], acc[mt][nt][3]);
+        }
       }
       __syncwarp();
       size_t tileRow0 = row0 + (warp * MT + mt) * 16;
@@ -1877,6 +1903,19 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
               uint8_t* kv8 = nullptr, uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX) {
   constexpr int NQ = 4 * C, R = 16 * WARPS * MT;
   size_t smem = gridInSmem(WARPS, NCI, C);
+#if LF_GRID_IN_H16
+  if constexpr (MT == 1) {
+    if (ccOf() == 120 && lfmath::allowApprox() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
+      constexpr int MB = gridInMinB(C, WARPS, NCI, MT);
+      WITH_PAIR_T(
+        static LF_TLS bool attrH = false;
+        if (!attrH) { smemAttr((gridInK<C, NQ, WARPS, PT, NCI, MT, MB, true>), (int)smem); attrH = true; }
+        gridInK<C, NQ, WARPS, PT, NCI, MT, MB, true><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+          pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi));
+      return;
+    }
+  }
+#endif
   WITH_PAIR_T(
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((gridInK<C, NQ, WARPS, PT, NCI, MT>), (int)smem); attr = true; }
