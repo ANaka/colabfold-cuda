@@ -139,7 +139,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params
   __syncthreads();
   if (wg == 0) {
     // the producer: every tile's K chunks through the ring
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (t == 0) {
       int s = 0; uint32_t ph = 0;
       for (int tile = blockIdx.x; tile < p.num_tiles; tile += gridDim.x) {
@@ -156,7 +156,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
   const int cw = wg - 1, w = t / 32, l = t % 32;
   __nv_bfloat16* outs = reinterpret_cast<__nv_bfloat16*>(smem + NST * STAGE + cw * OUTB);   // [2][64 rows][64 hidden]
   // ping-pong: consumer c takes the CTA's tiles c, c + 2, ..., and their main loops take turns (order[]), so the ring is read in its
@@ -257,7 +257,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90KOpt(const __grid_constant__ Par
   }
   __syncthreads();
   if (wg == 0) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (t == 0) {
       int s = 0; uint32_t ph = 0;
       for (int tile = blockIdx.x; tile < p.num_tiles; tile += gridDim.x) {
@@ -274,7 +274,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90KOpt(const __grid_constant__ Par
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
   const int cw = wg - 1, w = t / 32, l = t % 32;
   __nv_bfloat16* outs = reinterpret_cast<__nv_bfloat16*>(smem + NST * STAGE + cw * OUTB);
   uint32_t tl = 0, mine = 0;
@@ -895,7 +895,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90Fp8K(const __grid_constant__ Par
   }
   __syncthreads();
   if (wg == 0) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (t == 0) {
       int s = 0; uint32_t ph = 0;
       for (int tile = blockIdx.x; tile < p.num_tiles; tile += gridDim.x) {
@@ -913,7 +913,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90Fp8K(const __grid_constant__ Par
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
   const int cw = wg - 1, w = t / 32, l = t % 32;
   uint8_t* outs = smem + NST8 * F8_STAGE + cw * OUTB8;
   const float inv1 = p.inv1;
@@ -1022,7 +1022,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90Fp8CoopK(const __grid_constant__
     asm volatile("barrier.cluster.arrive.release.aligned;\n barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
   }
   if (wg == 0) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (t == 0) {
       uint32_t seq = 0;
       for (int tile = clId; tile < p.num_tiles; tile += clStride) {
@@ -1048,7 +1048,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90Fp8CoopK(const __grid_constant__
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
   const int cw = wg - 1, w = t / 32, l = t % 32;
   uint8_t* outs = smem + NST_C * STG_C + cw * OUTB8;
   const float inv1 = p.inv1;
@@ -1651,7 +1651,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90F16HaccCoopK(const __grid_consta
     asm volatile("barrier.cluster.arrive.release.aligned;\n barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
   }
   if (wg == 0) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (t == 0) {
       uint32_t seq = 0;
       for (int tile = clId; tile < p.num_tiles; tile += clStride) {
@@ -1677,7 +1677,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90F16HaccCoopK(const __grid_consta
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 168;\n");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 168;\n" ::: "memory");
   const int cw = wg - 1, w = t / 32, l = t % 32;
   uint16_t* outs = reinterpret_cast<uint16_t*>(smem + NST_U * STG_U + cw * OUTB);
   const uint32_t hscH2 = pack_h2(p.hsc, p.hsc);
@@ -1771,7 +1771,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90DownF16HaccCoopK(const __grid_co
   }
   __syncthreads();
   if (wg == 0) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (t == 0) {
       uint32_t seq = 0;
       for (int tile = blockIdx.x; tile < p.num_tiles; tile += gridDim.x) {
@@ -1790,7 +1790,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90DownF16HaccCoopK(const __grid_co
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 168;\n");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 168;\n" ::: "memory");
   const int cw = wg - 1, w = t / 32, l = t % 32, q = l & 3;
   const int rl = w * 16 + (l >> 2);
   const float invHsc = p.hsc;
