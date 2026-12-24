@@ -548,8 +548,13 @@ constexpr int O_BR = O_BI + 128 * 4;             // 224.5 KiB
 constexpr int SMEM_FUSED = O_BR + (2 * NST_LR + 2 * NST_W) * 8 + 128;
 static_assert(SMEM_FUSED <= 232448, "opm16FusedK shared memory");
 
-template <bool E8 = false, bool P8 = false>
-__global__ void __launch_bounds__(384, 1) opm16FusedK(const __grid_constant__ OpmFusedP p) {
+struct OpmFusedKeepP {
+  OpmFusedP p;
+  float* keep;
+};
+
+template <bool E8 = false, bool P8 = false, bool KEEP = false>
+__device__ __forceinline__ void opm16FusedBody(const OpmFusedP& p, float* const keep) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sLR = smem + O_LR;
@@ -843,6 +848,12 @@ __global__ void __launch_bounds__(384, 1) opm16FusedK(const __grid_constant__ Op
       }
       *r0 = __floats2bfloat162_rn(c0.x + v0, c0.y + v1);
       *r1 = __floats2bfloat162_rn(c1.x + v2, c1.y + v3);
+      if constexpr (KEEP) {
+        if (gi0 < p.n && gj0 < p.n)
+          *reinterpret_cast<float2*>(keep + ((size_t)gi0 * p.n + gj0) * 128 + ch) = make_float2(v0, v1);
+        if (gi1 < p.n && gj1 < p.n)
+          *reinterpret_cast<float2*>(keep + ((size_t)gi1 * p.n + gj1) * 128 + ch) = make_float2(v2, v3);
+      }
     }
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
     if (tile + (int)gridDim.x >= p.totalTiles) PDL_TRIGGER();
@@ -859,6 +870,15 @@ __global__ void __launch_bounds__(384, 1) opm16FusedK(const __grid_constant__ Op
 #endif
 }
 
+template <bool E8 = false, bool P8 = false>
+__global__ void __launch_bounds__(384, 1) opm16FusedK(const __grid_constant__ OpmFusedP p) {
+  opm16FusedBody<E8, P8, false>(p, nullptr);
+}
+template <bool E8 = false, bool P8 = false>
+__global__ void __launch_bounds__(384, 1) opm16FusedKeepK(const __grid_constant__ OpmFusedKeepP q) {
+  opm16FusedBody<E8, P8, true>(q.p, q.keep);
+}
+
 // 3-consumer-WG (24 i x 8 j = 192 pairs/CTA, f16 Phase-1 accum + f32 Phase-3 accum, 0 spills, NST_LR=3, NST_W=2, SLABS_P=1) for 16a --approx.
 constexpr int NST_W3 = 2;
 constexpr int LR_B3 = 3 * L_WG + R_B;          // 56 KiB (3 WGs x 8 KiB L + 32 KiB R)
@@ -870,7 +890,8 @@ constexpr int O_BR3 = O_BI3 + 128 * 4;         // 224.5 KiB
 constexpr int SMEM_FUSED3 = O_BR3 + (2 * NST_LR + 2 * NST_W3) * 8 + 128;
 static_assert(SMEM_FUSED3 <= 232448, "opm16Fused3WgK shared memory");
 
-__global__ void __launch_bounds__(512, 1) opm16Fused3WgK(const __grid_constant__ OpmFusedP p) {
+template <bool KEEP = false>
+__device__ __forceinline__ void opm16Fused3WgBody(const OpmFusedP& p, float* const keep) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sLR = smem + O_LR3;
@@ -1072,6 +1093,8 @@ __global__ void __launch_bounds__(512, 1) opm16Fused3WgK(const __grid_constant__
             const __nv_bfloat162 res = __floats2bfloat162_rn(cf.x + v0, cf.y + v1);
             ovf |= (*reinterpret_cast<const uint32_t*>(&res) & 0x7f807f80u) + 0x00800080u;
             *r0 = res;
+            if constexpr (KEEP)
+              *reinterpret_cast<float2*>(keep + ((size_t)gi0 * p.n + gj0) * 128 + ch) = make_float2(v0, v1);
           }
           if (ok1) {
             __nv_bfloat162* r1 = reinterpret_cast<__nv_bfloat162*>(sOut + lp1 * 128 + ch);
@@ -1081,6 +1104,8 @@ __global__ void __launch_bounds__(512, 1) opm16Fused3WgK(const __grid_constant__
             const __nv_bfloat162 res = __floats2bfloat162_rn(cf.x + v2, cf.y + v3);
             ovf |= (*reinterpret_cast<const uint32_t*>(&res) & 0x7f807f80u) + 0x00800080u;
             *r1 = res;
+            if constexpr (KEEP)
+              *reinterpret_cast<float2*>(keep + ((size_t)gi1 * p.n + gj1) * 128 + ch) = make_float2(v2, v3);
           }
         }
       }
@@ -1099,6 +1124,13 @@ __global__ void __launch_bounds__(512, 1) opm16Fused3WgK(const __grid_constant__
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
   }
 #endif
+}
+
+__global__ void __launch_bounds__(512, 1) opm16Fused3WgK(const __grid_constant__ OpmFusedP p) {
+  opm16Fused3WgBody<false>(p, nullptr);
+}
+__global__ void __launch_bounds__(512, 1) opm16Fused3WgKeepK(const __grid_constant__ OpmFusedKeepP q) {
+  opm16Fused3WgBody<true>(q.p, q.keep);
 }
 
 static void mkMap2d(CUtensorMap* m, const void* ptr, uint64_t d0, uint64_t d1, uint32_t b0, uint32_t b1, bool u8 = false) {
@@ -1149,12 +1181,13 @@ void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
                  const float* bias, const float* norm, float* pair,
                  int n, int Sp, float down, float up, bool after,
                  cudaStream_t stream, bool usePdl,
-                 bool use3Wg, unsigned* pvOvf) {
+                 bool use3Wg, unsigned* pvOvf, float* keep) {
   static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
   if (use3Wg) {
     static thread_local bool ready3 = false;
     if (!ready3) {
       cudaFuncSetAttribute(opm16Fused3WgK, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED3);
+      cudaFuncSetAttribute(opm16Fused3WgKeepK, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED3);
       ready3 = true;
     }
     const int np24 = ((n + 23) / 24) * 24;
@@ -1168,12 +1201,18 @@ void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
     p.totalTiles = p.nI * p.nJ;
     p.down = down; p.up = up; p.after = after;
     const unsigned grid = (unsigned)std::min(p.totalTiles, sms);
-    lf_tu::launchPdl(opm16Fused3WgK, dim3(grid), dim3(512), SMEM_FUSED3, stream, usePdl, p);
+    if (keep) {
+      const OpmFusedKeepP q{p, keep};
+      lf_tu::launchPdl(opm16Fused3WgKeepK, dim3(grid), dim3(512), SMEM_FUSED3, stream, usePdl, q);
+    } else {
+      lf_tu::launchPdl(opm16Fused3WgK, dim3(grid), dim3(512), SMEM_FUSED3, stream, usePdl, p);
+    }
     return;
   }
   static thread_local bool ready = false;
   if (!ready) {
     cudaFuncSetAttribute(opm16FusedK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
+    cudaFuncSetAttribute(opm16FusedKeepK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
     ready = true;
   }
   const int np16 = (n + 15) & ~15;
@@ -1187,7 +1226,12 @@ void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
   p.totalTiles = p.nI * p.nJ;
   p.down = down; p.up = up; p.after = after;
   const unsigned grid = (unsigned)std::min(p.totalTiles, sms);
-  lf_tu::launchPdl(opm16FusedK<false>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, p);
+  if (keep) {
+    const OpmFusedKeepP q{p, keep};
+    lf_tu::launchPdl(opm16FusedKeepK<false>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, q);
+  } else {
+    lf_tu::launchPdl(opm16FusedK<false>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, p);
+  }
 }
 
 void tu_runIn8(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
@@ -1226,11 +1270,12 @@ void tu_runIn8(const float* msa, const half* lnIn, const float* lnS, const float
 void tu_runFused8(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
                   const float* bias, const float* norm, float* pair,
                   int n, int Sp, float down, float up, bool after,
-                  cudaStream_t stream, bool usePdl) {
+                  cudaStream_t stream, bool usePdl, float* keep) {
   static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
   static thread_local bool ready8 = false;
   if (!ready8) {
     cudaFuncSetAttribute(opm16FusedK<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
+    cudaFuncSetAttribute(opm16FusedKeepK<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
     ready8 = true;
   }
   const int np16 = (n + 15) & ~15;
@@ -1244,17 +1289,23 @@ void tu_runFused8(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
   p.totalTiles = p.nI * p.nJ;
   p.down = down; p.up = up; p.after = after;
   const unsigned grid = (unsigned)std::min(p.totalTiles, sms);
-  lf_tu::launchPdl(opm16FusedK<true, false>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, p);
+  if (keep) {
+    const OpmFusedKeepP q{p, keep};
+    lf_tu::launchPdl(opm16FusedKeepK<true, false>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, q);
+  } else {
+    lf_tu::launchPdl(opm16FusedK<true, false>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, p);
+  }
 }
 
 void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMajor,
                     const float* bias, const float* norm, float* pair,
                     int n, int Sp, float down, float up, bool after,
-                    cudaStream_t stream, bool usePdl, unsigned* pvOvf) {
+                    cudaStream_t stream, bool usePdl, unsigned* pvOvf, float* keep) {
   static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
   static thread_local bool ready8p8 = false;
   if (!ready8p8) {
     cudaFuncSetAttribute(opm16FusedK<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
+    cudaFuncSetAttribute(opm16FusedKeepK<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
     ready8p8 = true;
   }
   const int np16 = (n + 15) & ~15;
@@ -1268,7 +1319,12 @@ void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMa
   p.totalTiles = p.nI * p.nJ;
   p.down = down; p.up = up; p.after = after;
   const unsigned grid = (unsigned)std::min(p.totalTiles, sms);
-  lf_tu::launchPdl(opm16FusedK<true, true>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, p);
+  if (keep) {
+    const OpmFusedKeepP q{p, keep};
+    lf_tu::launchPdl(opm16FusedKeepK<true, true>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, q);
+  } else {
+    lf_tu::launchPdl(opm16FusedK<true, true>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, p);
+  }
 }
 
 }  // namespace opmFused90
