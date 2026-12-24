@@ -900,6 +900,7 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
+      opm0::pass(t, pass, lastPass);    // (fable #894: a first pass forgets an earlier run's kept update; the last pass keeps none)
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       triP8OnPass(pass);
       if (pass == 0) {

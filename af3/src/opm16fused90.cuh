@@ -495,7 +495,9 @@ inline void run(const half* Lcg, const half* Rt, const half* Wout, const float* 
 }
 
 // 3-consumer-WG (192x256 tile, f16 Phase-1 accum + f32 Phase-3 accum, 0 spills, NST=3, W=2, SLABS_P=1) for 16a --approx.
-__global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Params p) {
+// (fable #894) the kernel's body; KEEP: the f32 addend of every element written to `keep` beside the add (trunk.cuh opm0)
+template <bool KEEP>
+__device__ __forceinline__ void opm16Fused3WgBody(const Params& p, float* const keep) {
 #if LF_GIN90
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sLR = sm + Lay3::LR_O;
@@ -690,6 +692,7 @@ __global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Pa
         const zs::T2 res = zs::pk2(cf.x + v0, cf.y + v1);
         ovf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
         *reinterpret_cast<zs::T2*>(dst + col) = res;
+        if constexpr (KEEP) *reinterpret_cast<float2*>(keep + ((size_t)i0 * p.n + j0) * C + col) = make_float2(v0, v1);
       }
     }
     if (ok1) {
@@ -705,6 +708,7 @@ __global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Pa
         const zs::T2 res = zs::pk2(cf.x + v2, cf.y + v3);
         ovf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
         *reinterpret_cast<zs::T2*>(dst + col) = res;
+        if constexpr (KEEP) *reinterpret_cast<float2*>(keep + ((size_t)i1 * p.n + j1) * C + col) = make_float2(v2, v3);
       }
     }
     if (ovf & 0x80008000u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
@@ -713,6 +717,10 @@ __global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Pa
   if (threadIdx.x == 0) __trap();
 #endif
 }
+__global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Params p) { opm16Fused3WgBody<false>(p, nullptr); }
+// (fable #894) the keeping twin: launched only by an eager pass whose update the later passes add again
+struct ParamsKeep { Params p; float* keep; };
+__global__ void __launch_bounds__(512) opm16Fused3WgKeepK(const __grid_constant__ ParamsKeep q) { opm16Fused3WgBody<true>(q.p, q.keep); }
 
 inline bool canRun3Wg() {
   static const bool on = !(getenv("AF3_OPM16_3WG") && !atoi(getenv("AF3_OPM16_3WG")));
@@ -721,7 +729,7 @@ inline bool canRun3Wg() {
 }
 
 inline void run3Wg(const half* Lcg, const half* Rt, const half* Wout, const float* bias, const float* norm,
-                   float* pair, int n, int nPad8, int Sp, float up, bool after) {
+                   float* pair, int n, int nPad8, int Sp, float up, bool after, float* keep = nullptr) {
   Params p{};
   p.mL = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, Lcg,
                     { (uint64_t)Sp, (uint64_t)(nPad8 * 8), 4 },
@@ -750,12 +758,14 @@ inline void run3Wg(const half* Lcg, const half* Rt, const half* Wout, const floa
   static LF_TLS bool attr3 = false;
   if (!attr3) {
     CK(cudaFuncSetAttribute(opm16Fused3WgK, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay3::SMEM));
+    CK(cudaFuncSetAttribute(opm16Fused3WgKeepK, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay3::SMEM));
     attr3 = true;
   }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int grid = std::min(sms, p.tiles);
   fl90::PV_HACC_USED = true;
-  opm16Fused3WgK<<<dim3((unsigned)grid), dim3(512), Lay3::SMEM, STREAM>>>(p);
+  if (keep) { const ParamsKeep q{p, keep}; opm16Fused3WgKeepK<<<dim3((unsigned)grid), dim3(512), Lay3::SMEM, STREAM>>>(q); }
+  else opm16Fused3WgK<<<dim3((unsigned)grid), dim3(512), Lay3::SMEM, STREAM>>>(p);
   CK(cudaGetLastError());
 }
 
@@ -849,7 +859,9 @@ TR90_DEVI uint32_t pack4_e4m3_ovf(uint32_t hLo, uint32_t hHi, uint32_t sc2, uint
 }
 #endif
 
-__global__ void __launch_bounds__(512) opm8Fused3WgK(const __grid_constant__ Params8 p) {
+// (fable #894) the kernel's body; KEEP: the f32 addend of every element written to `keep` beside the add (trunk.cuh opm0)
+template <bool KEEP>
+__device__ __forceinline__ void opm8Fused3WgBody(const Params8& p, float* const keep) {
 #if LF_GIN90
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sLR = sm + Lay8_3::LR_O;
@@ -1044,6 +1056,7 @@ __global__ void __launch_bounds__(512) opm8Fused3WgK(const __grid_constant__ Par
         const zs::T2 res = zs::pk2(cf.x + v0, cf.y + v1);
         bfOvf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
         *reinterpret_cast<zs::T2*>(dst + col) = res;
+        if constexpr (KEEP) *reinterpret_cast<float2*>(keep + ((size_t)i0 * p.n + j0) * C + col) = make_float2(v0, v1);
       }
     }
     if (ok1) {
@@ -1059,6 +1072,7 @@ __global__ void __launch_bounds__(512) opm8Fused3WgK(const __grid_constant__ Par
         const zs::T2 res = zs::pk2(cf.x + v2, cf.y + v3);
         bfOvf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
         *reinterpret_cast<zs::T2*>(dst + col) = res;
+        if constexpr (KEEP) *reinterpret_cast<float2*>(keep + ((size_t)i1 * p.n + j1) * C + col) = make_float2(v2, v3);
       }
     }
   }
@@ -1069,6 +1083,10 @@ __global__ void __launch_bounds__(512) opm8Fused3WgK(const __grid_constant__ Par
   if (threadIdx.x == 0) __trap();
 #endif
 }
+__global__ void __launch_bounds__(512) opm8Fused3WgK(const __grid_constant__ Params8 p) { opm8Fused3WgBody<false>(p, nullptr); }
+// (fable #894) the keeping twin: launched only by an eager pass whose update the later passes add again
+struct Params8Keep { Params8 p; float* keep; };
+__global__ void __launch_bounds__(512) opm8Fused3WgKeepK(const __grid_constant__ Params8Keep q) { opm8Fused3WgBody<true>(q.p, q.keep); }
 
 inline bool canRun8(bool pair16, int n, int S, int cm, int oCh, int cCh) {
   static const bool hopper = hopperKernels();
@@ -1080,7 +1098,7 @@ inline bool canRun8(bool pair16, int n, int S, int cm, int oCh, int cCh) {
 }
 
 inline void run8(const uint8_t* Lcg8, const uint8_t* Rt8, const opmOut90::E8W& w8, const float* bias, const float* norm,
-                 float* pair, int n, int nPad8, int Sp, float pScale, float up, bool after, unsigned* ovf) {
+                 float* pair, int n, int nPad8, int Sp, float pScale, float up, bool after, unsigned* ovf, float* keep = nullptr) {
   Params8 p{};
   p.mL = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, Lcg8,
                     { (uint64_t)Sp, (uint64_t)(nPad8 * 8), 4 },
@@ -1111,12 +1129,14 @@ inline void run8(const uint8_t* Lcg8, const uint8_t* Rt8, const opmOut90::E8W& w
   static LF_TLS bool attr8 = false;
   if (!attr8) {
     smemAttrNamed(opm8Fused3WgK, (size_t)Lay8_3::SMEM, "opm16Fused90::opm8Fused3WgK");
+    smemAttrNamed(opm8Fused3WgKeepK, (size_t)Lay8_3::SMEM, "opm16Fused90::opm8Fused3WgKeepK");
     attr8 = true;
   }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int grid = std::min(sms, p.tiles);
   fl90::PV_HACC_USED = true;
-  opm8Fused3WgK<<<dim3((unsigned)grid), dim3(512), Lay8_3::SMEM, STREAM>>>(p);
+  if (keep) { const Params8Keep q{p, keep}; opm8Fused3WgKeepK<<<dim3((unsigned)grid), dim3(512), Lay8_3::SMEM, STREAM>>>(q); }
+  else opm8Fused3WgK<<<dim3((unsigned)grid), dim3(512), Lay8_3::SMEM, STREAM>>>(p);
   CK(cudaGetLastError());
 }
 }  // namespace opm16Fused90

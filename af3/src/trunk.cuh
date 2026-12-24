@@ -410,6 +410,13 @@ struct Trunk {
   bool native = false, mcOn = false; uint32_t mcThreshold = 0; float mcScale = 1.f;
   bool prevRow = false;                // (#581: t.prevPair is ONE zero row - prevPairOneRow)
   int* queryDrawn = nullptr;                     // (device: 1 when this pass's row 0 is the pool's query)
+  // (fable #894, namespace opm0 below) block 0's outer product update, kept from an eager pass and re-added by the later
+  // passes of a fold that redraws no MSA row: opm0U the f32 addend [n][n][C], opm0Ln the attention's LayerNorm of the
+  // same rows (named scratch of their own, outside the shared families). The fold's own: opm0Have is cleared before every
+  // first pass and holds only while no scratch was given back (opm0Rel) - never looked up by an address or across jobs
+  float* opm0U = nullptr; void* opm0Ln = nullptr; unsigned* opm0Ovf = nullptr;
+  uint64_t opm0Rel = 0; uint32_t opm0Sig = 0; int opm0Mode = -1;
+  bool opm0Have = false, opm0LnHave = false, opm0Flag = false, opm0NoRoom = false, opm0Later = false;
   int* hostRows = nullptr; float* hostDeletion = nullptr; float* hostMask = nullptr; int* hostQuery = nullptr;
   // Boltz-2's msa_paired a cell (batch.msaPairedBits: bit 17 of each pool cell, boltz_pool.h), widened with the rows a
   // pass reads - a slot-filled chain's cells 0, as Boltz-2 marks a paired row's filled chain; null where the input has none
@@ -2340,6 +2347,116 @@ constexpr int OPM_SHALLOW = 128;
 // over all MSA rows, and on job mixtures above 1,408 tokens the last MSA block's ran past 65504 (three of three such jobs lost the trunk there; a larger
 // divisor AF3_OPM_P8_DIV does nothing, it comes after the sums). Above that length one power more: at 1,024 rows the e4m3 P's 448 binds first then,
 // at 1.75x the old reach. AF3_OPM8_ROOM=<k>: k more at every length
+// ---------------------------------------------------------------- (fable #894) block 0's outer product, once a fold
+// Block 0 reads the MSA before any block has updated it: the embedding of the rows a pass reads plus the target feature's
+// projection, neither of which sees the recycled pair. Where no row is redrawn between passes (an alignment of at most
+// the rows a pass reads, a single sequence, a prefix read) every pass's block-0 outer product is the same sum over the
+// same rows with the same kernel: the first eager pass keeps the f32 value its epilogue adds to the pair (the kernels'
+// `keep`), and the later passes add it again with the epilogue's own last step (opm0ReplayK) instead of projecting and
+// contracting the rows again. The attention's LayerNorm of the same rows is kept beside it. Bytes are the full path's.
+// What a kept update depends on besides the rows is the form that made it: `sig` holds the switches a fold can change
+// between passes (the overflow redo's safe forms), and a pass under other switches runs the full path and, when eager,
+// keeps its own. Not taken: redrawn rows (t.drawn), protenix's draw and dropout, a sharded or short-of-room pair, chai-1's
+// grouped product and its MSA features (they read the recycled single), update-first models, a pair width not a multiple
+// of 4, and the forms without `keep` (anything but opm8Fused3WgK, opm16Fused3WgK and the shallow form's opmAddK).
+// AF3_OPM0_HOIST=0: off; =2: a line at every keep.
+template <class PT>
+__global__ void opm0ReplayK(float* pair, const float* __restrict__ u, size_t total4, unsigned* ovf) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= total4) return;
+  const size_t at = t << 2;
+  const float4 v = *reinterpret_cast<const float4*>(u + at);
+  if constexpr (std::is_same_v<PT, float>) {
+    const float4 p4 = *reinterpret_cast<const float4*>(pair + at);
+    *reinterpret_cast<float4*>(pair + at) = make_float4(p4.x + v.x, p4.y + v.y, p4.z + v.z, p4.w + v.w);
+  } else if constexpr (std::is_same_v<PT, zs::T>) {
+    const uint2 u2 = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(pair) + at);
+    const float2 q0 = zs::up2(*reinterpret_cast<const zs::T2*>(&u2.x)), q1 = zs::up2(*reinterpret_cast<const zs::T2*>(&u2.y));
+    const zs::T2 o0 = zs::pk2(q0.x + v.x, q0.y + v.y), o1 = zs::pk2(q1.x + v.z, q1.y + v.w);
+    const uint2 r = make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+    *reinterpret_cast<uint2*>(reinterpret_cast<PT*>(pair) + at) = r;
+    // (the fused kernels' own check on what they store: a non-finite pair element raises the redo flag)
+    if (ovf && ((zs::nonfinite2(r.x) | zs::nonfinite2(r.y)) & 0x80008000u)) atomicExch(ovf, 1u);
+  } else if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+    const uint2 u2 = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(pair) + at);
+    const float2 q0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u2.x));
+    const float2 q1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u2.y));
+    const __nv_bfloat162 o0 = __floats2bfloat162_rn(q0.x + v.x, q0.y + v.y), o1 = __floats2bfloat162_rn(q1.x + v.z, q1.y + v.w);
+    *reinterpret_cast<uint2*>(reinterpret_cast<PT*>(pair) + at) = make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+  } else {
+    const uint2 u2 = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(pair) + at);
+    const float2 q0 = __half22float2(*reinterpret_cast<const half2*>(&u2.x));
+    const float2 q1 = __half22float2(*reinterpret_cast<const half2*>(&u2.y));
+    const half2 o0 = __floats2half2_rn(q0.x + v.x, q0.y + v.y), o1 = __floats2half2_rn(q1.x + v.z, q1.y + v.w);
+    *reinterpret_cast<uint2*>(reinterpret_cast<PT*>(pair) + at) = make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+  }
+}
+namespace opm0 {
+inline int env() { static const int v = getenv("AF3_OPM0_HOIST") ? atoi(getenv("AF3_OPM0_HOIST")) : 1; return v; }
+inline bool usable(const Trunk& t) {
+  return env() != 0 && !t.drawn && !t.native && !t.mcOn && !sharded(t) && mg::WORLD == 1 && (t.C & 3) == 0 && !t.opm0NoRoom
+         && !shortPair((size_t)t.n * t.n, t.C) && !M.flag("trunk.dialect.chaiMsaFeatures")
+         && !M.flag("trunk.dialect.groupedOuterProduct");
+}
+// the switches a fold can change between two passes and that choose the outer product's form or its arithmetic
+template <class T> inline uint32_t sig(const Trunk& t) {
+  return 1u | (std::is_same_v<T, half> ? 2u : 0u) | (t.p16 ? 4u : 0u) | (fl90::PV_HACC_OFF ? 8u : 0u) | (fl90::PV_HACC_HOLD ? 16u : 0u)
+         | (lfmath::allowApprox() ? 32u : 0u) | (lfmath::allowApprox2() ? 64u : 0u) | (fp8TriHopper() ? 128u : 0u)
+         | (opm16Fused90::canRun3Wg() ? 256u : 0u);
+}
+struct Plan { bool replay = false, keep = false; uint32_t sig = 0; };
+template <class T> inline Plan plan(const Trunk& t, int k, bool updateFirst) {
+  Plan p;
+  if (k != 0 || updateFirst || !usable(t)) return p;
+  p.sig = sig<T>(t);
+  if (t.opm0Have && t.opm0Sig == p.sig && t.opm0Rel == SCRATCH_RELEASES) { p.replay = true; return p; }
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  // (a captured pass replays its launches: it keeps nothing; nor does a fold's last pass, which no pass reads - --recycles=0)
+  p.keep = capturing == cudaStreamCaptureStatusNone && t.opm0Later;
+  return p;
+}
+// the addend's plane - taken only where SIXTEEN of it would fit with the card's usual eighth to spare (roomFor): the
+// trunk's later scratch is not yet held when a first fold asks, and near a card's limit the fold must run as it did.
+// Named scratch, the trunk's like every other stage's: given back before the diffusion with the rest (af3.cu), asked
+// for again by the next fold from the pool's idle pages. (c942 took it from the held pool and freed it each fold: the
+// fold after a first one paid the pool's growth again, +2 ms of trunk at 200 tokens and +14 at 600)
+inline void begin(Trunk& t) { t.opm0Have = false; t.opm0Mode = -1; }     // (before a pass that may keep)
+// (asked by the form that is about to run and can keep - the shallow one and the two 3-warpgroup kernels; a fold whose
+// outer product takes another form never asks, holds no plane, and runs as before)
+inline float* plane(Trunk& t) {
+  const size_t bytes = (size_t)t.n * t.n * t.C * sizeof(float);
+  if (roomFor(16 * bytes, {"keep894.u"})) t.opm0U = scratchNamed<float>("keep894.u", (size_t)t.n * t.n * t.C, false);
+  else t.opm0U = nullptr;
+  if (!t.opm0U) t.opm0NoRoom = true;
+  return t.opm0U;
+}
+// the form that ran says that it kept its addend (outerProductMean); flag: a fused kernel's, which checks what it stores
+inline void kept(Trunk& t, bool flag) {
+  t.opm0Mode = 0; t.opm0Flag = flag;
+  if (flag && !t.opm0Ovf) { void* a = nullptr; CK(cudaGetSymbolAddress(&a, fl90::LF_FL_PVOVF)); t.opm0Ovf = (unsigned*)a; }
+}
+template <class T> inline void done(Trunk& t, uint32_t sg, const T* lnAtt) {
+  if (t.opm0Mode < 0) return;          // (a form without keep ran, or the plane had no room)
+  t.opm0LnHave = false;
+  if (lnAtt) {
+    const size_t count = (size_t)t.S * t.n * t.Cm;
+    T* ln = scratchNamed<T>("keep894.ln", count, false);
+    if (!ln) { t.opm0NoRoom = true; return; }     // (no room for the LayerNorm's copy: this fold as before)
+    CK(cudaMemcpyAsync(ln, lnAtt, count * sizeof(T), cudaMemcpyDeviceToDevice, STREAM));
+    t.opm0Ln = ln; t.opm0LnHave = true;
+  }
+  t.opm0Sig = sg; t.opm0Rel = SCRATCH_RELEASES; t.opm0Have = true;
+  if (env() == 2) fprintf(stderr, "AF3_OPM0_HOIST: kept block 0's outer product (%s form, %.1f MB%s), n %d S %d\n",
+                          t.opm0Flag ? "fused" : "shallow", (size_t)t.n * t.n * t.C * 4 / 1e6, t.opm0LnHave ? " + LayerNorm" : "", t.n, t.S);
+}
+inline void replay(Trunk& t) {
+  const size_t total4 = (size_t)t.n * t.n * (size_t)(t.C >> 2);
+  if (t.opm0Flag) fl90::PV_HACC_USED = true;     // (as the fused kernels' launchers: the redo is armed)
+  WITH_PT(t.p16, opm0ReplayK<PT><<<blocks(total4), 256, 0, STREAM>>>(pairBase(t), t.opm0U, total4, t.opm0Flag ? t.opm0Ovf : nullptr));
+}
+inline void reset(Trunk& t) { t.opm0Have = false; t.opm0NoRoom = false; }     // (before every first pass: a fold, a seed, a redo)
+inline void pass(Trunk& t, int pass, int lastPass) { if (pass == 0) reset(t); t.opm0Later = pass < lastPass; }
+}  // namespace opm0
 inline int opm8Room(int n) {
   static const int env = getenv("AF3_OPM8_ROOM") ? std::min(30, std::max(0, atoi(getenv("AF3_OPM8_ROOM")))) : -1;
   return env >= 0 ? env : n > 1408 ? 1 : 0;
@@ -2347,7 +2464,8 @@ inline int opm8Room(int n) {
 inline int opm8Extra(int shift, int n) { return std::min(shift, std::max(0, shift - 5) + opm8Room(n)); }
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
-                      T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "") {
+                      T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "",
+                      bool keep0 = false) {     // (fable #894: block 0's addend kept by the forms that can - opm0, above)
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   const int qlo = sharded(t) ? t.shardLo : 0, qhi = sharded(t) ? t.shardLo + t.shardRows : n;   // (the rows written)
   int O = (int)M.meta(pre + ".outerChannels");
@@ -2518,12 +2636,14 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       int K = O * S;
       int Bi = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * C)));
       float* X = scratch<float>("opm.X", (size_t)Bi * n * C);
+      float* keep = keep0 ? opm0::plane(t) : nullptr;
       for (int i0 = qlo; i0 < qhi; i0 += Bi) {                 // (a sharded pair: its held rows)
         int bi = std::min(Bi, qhi - i0);
         CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, n * C, bi, K, &one, Tc, CUDA_R_16F, n * C, Lt + (size_t)i0 * K,
                         CUDA_R_16F, K, &zero, X, CUDA_R_32F, n * C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-        WITH_PT(t.p16, opmAddK<PT><<<blocks((C & 3) == 0 ? ((size_t)bi * n * (C >> 2)) : ((size_t)bi * n * C)), 256, 0, STREAM>>>(pairBase(t), X, W(pre + ".outputB"), norm, i0, bi, n, C, after));
+        WITH_PT(t.p16, opmAddK<PT><<<blocks((C & 3) == 0 ? ((size_t)bi * n * (C >> 2)) : ((size_t)bi * n * C)), 256, 0, STREAM>>>(pairBase(t), X, W(pre + ".outputB"), norm, i0, bi, n, C, after, 1.f, 0.f, keep));
       }
+      if (keep) opm0::kept(t, false);
       return;
     }
   }
@@ -2540,15 +2660,19 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       const float up = std::ldexp(1.f, shift) * pDiv;
       static LF_TLS unsigned* ovf = nullptr;
       if (!ovf) { void* a = nullptr; CK(cudaGetSymbolAddress(&a, fl90::LF_FL_PVOVF)); ovf = (unsigned*)a; }
-      opm16Fused90::run8(Lt8, Rt8, opmW8, W(pre + ".outputB"), norm, pairBase(t), n, nPad8_8, Sp8, pScale, up, after, ovf);
+      float* keep = keep0 ? opm0::plane(t) : nullptr;
+      opm16Fused90::run8(Lt8, Rt8, opmW8, W(pre + ".outputB"), norm, pairBase(t), n, nPad8_8, Sp8, pScale, up, after, ovf, keep);
+      if (keep) opm0::kept(t, true);
       return;
     }
     if (opm16Fused) {
       const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
       const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
-      if (opm16Fused90::canRun3Wg())
-        opm16Fused90::run3Wg(L, R, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, nPad8, Sp16, up, after);
-      else
+      if (opm16Fused90::canRun3Wg()) {
+        float* keep = keep0 ? opm0::plane(t) : nullptr;
+        opm16Fused90::run3Wg(L, R, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, nPad8, Sp16, up, after, keep);
+        if (keep) opm0::kept(t, true);
+      } else
         opm16Fused90::run(L, R, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, nPad8, Sp16, down, up, after);
       return;
     }
@@ -3357,7 +3481,13 @@ void msaBlock(Trunk& t, int k, bool last) {
   // on the last MSA block msaAttention does not run, so skip computing lnAtt: in FP8 let gopm::inK8 fuse LN in-register,
   // in 16-bit fuse msa -> (lnAtt [if !last], L, R) in gopm::inK16Dual, eliminating the lnOpm HBM round-trip. AF3_OPM16_FUSE=0 / AF3_MSA_LAST_LN=0 restore legacy.)
   static const bool msaLastLnOpt = !(getenv("AF3_MSA_LAST_LN") && !atoi(getenv("AF3_MSA_LAST_LN")));
-  if (!updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
+  // (fable #894: block 0 of a fold that redraws no row - the kept update added again, the kept LayerNorm read; opm0)
+  const opm0::Plan hoist = opm0::plan<T>(t, k, updateFirst);
+  if (hoist.replay) {
+    opm0::replay(t); stage("msa.opm");
+    lnAtt = t.opm0LnHave ? reinterpret_cast<T*>(t.opm0Ln) : nullptr;
+  }
+  if (!hoist.replay && !updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
       && roomFor(2 * (size_t)t.Smax * t.n * t.Cm * sizeof(T), {"opm.ln", "msaatt.ln"})) {
     size_t rows = (size_t)t.S * t.n;
     bool opm8FuseLast = false;
@@ -3391,10 +3521,12 @@ void msaBlock(Trunk& t, int k, bool last) {
       }
     }
   }
-  if (!updateFirst) {
+  if (!updateFirst && !hoist.replay) {
+    if (hoist.keep) opm0::begin(t);
     outerProductMean<T>(t, B + ".outerProductMean", lnOpm, lnAttFuse,
                         lnAttFuse ? (B + ".msaAttention1.actNormScale") : "",
-                        lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "");
+                        lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "", hoist.keep);
+    if (hoist.keep) opm0::done<T>(t, hoist.sig, last ? nullptr : lnAtt);
     stage("msa.opm");
   }
   // Preserve the outer product's input and normalization path. In
