@@ -75,6 +75,9 @@ constexpr int STREAM_4X4_QT = 8;       // (the 4 x 4 form from this many query t
 #ifndef LF_STREAM_PACK_MIN
 #define LF_STREAM_PACK_MIN 577         // (K and V packed four rows a box by the kernels before, from this length)
 #endif
+#ifndef LF_KEEPKV_TAIL
+#define LF_KEEPKV_TAIL 1
+#endif
 inline bool stream8(int n) { return n >= STREAM_MIN8; }
 inline bool stream16(int n) { return n >= STREAM_MIN16; }
 inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
@@ -105,7 +108,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
       }
     }
     const int maxN = k8 ? keepKvMaxN8 : keepKvMaxN16;
-    if (n >= keepKvMinN && n <= maxN && !(k8 ? stream8(n) : stream16(n))) {
+    if (n >= keepKvMinN && n <= maxN && (!(k8 ? stream8(n) : stream16(n)) || (!k8 && LF_KEEPKV_TAIL && n >= 385 && n <= 400))) {
       pl.mode = 2;
       pl.useKeepKV = true;
       pl.vScaleK = pvHaccVScaleK();

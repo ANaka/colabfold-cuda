@@ -3205,6 +3205,53 @@ __device__ __forceinline__ float sigmH(float x) {
 // The fast path's remaining f32 GEMMs (the conditioning, the atom blocks' aggregation and
 // broadcast projections, ...) on the tensor cores in TF32 - a 10-bit mantissa, as f16 has
 inline LF_TLS bool F32_TF32 = false;
+// C (m x n) = alpha A B, or A B^T (tb), all f16 and column-major with f32 sums, on a cuBLASLt plan picked by its tile, on
+// Blackwell's RTX cards. cuBLAS's own pick there (tile 15) is the slower one: on an RTX PRO 4000, tile 20, or 24 or 23 where 20
+// is not offered, takes 10-34% less at the denoiser's shapes from 1,000 rows (384 -> 768 to 768 -> 3,072), and tile 24
+// 29-36% less at the outer product's (level at worst). One split-K either way, so the same bytes. By a rule and never timed, as
+// fp8GemmTN's; no workspace, so a graph captures it as it is. first: the tile tried first. false: another card, or no such
+// offer - the caller's cuBLAS then. Off: --define=LF_F16_LT=0
+#ifndef LF_F16_LT
+#define LF_F16_LT 1
+#endif
+inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const half* A, int lda, const half* B, int ldb, half* Cm, int ldc,
+                     int first) {
+  if (!LF_F16_LT || ccMajor() != 12) return false;
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; bool ok; };
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<bool, int, int, int, int, int, int, int>, Plan> plans;
+  if (!lt) CB(cublasLtCreate(&lt));
+  const auto key = std::make_tuple(tb, m, n, k, lda, ldb, ldc, first);
+  auto it = plans.find(key);
+  if (it == plans.end()) {
+    Plan pl{};
+    CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t opB = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
+    CB(cublasLtMatrixLayoutCreate(&pl.a, CUDA_R_16F, m, k, lda));
+    CB(cublasLtMatrixLayoutCreate(&pl.b, CUDA_R_16F, tb ? n : k, tb ? k : n, ldb));
+    CB(cublasLtMatrixLayoutCreate(&pl.c, CUDA_R_16F, m, n, ldc));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws = 0;
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+    if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.a, pl.b, pl.c, pl.c, pref, 16, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    for (int want : {first, 20, 24, 23})
+      for (int i = 0; i < got && !pl.ok; ++i) {
+        int tile = 0, splitk = 0; size_t sz;
+        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
+        if (res[i].state == CUBLAS_STATUS_SUCCESS && splitk == 1 && tile == want) { pl.algo = res[i].algo; pl.ok = true; }
+      }
+    it = plans.emplace(key, pl).first;
+  }
+  const Plan& pl = it->second;
+  if (!pl.ok) return false;
+  const float zero = 0.f;
+  CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.a, B, pl.b, &zero, Cm, pl.c, Cm, pl.c, &pl.algo, nullptr, 0, STREAM));
+  return true;
+}
 // Row-major Y[rows x out] = X[rows x in] W + beta Y, W (in,out) or (out,in) if transposed.
 // X and W in T (W's f16 copy for half); Y in TY; f32 accumulation always.
 template <class T, class TY>
@@ -3218,6 +3265,9 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
   if (lenW(w) != (size_t)in * out) {
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
+  if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
+    if (!transposed && beta == 0.f && rows >= 1000 && rows <= INT_MAX && in >= 384 && out >= 768 &&
+        gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out, 20)) return;
   bool tf32 = std::is_same_v<T, float> && F32_TF32;
   CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one,
                   Wp, cudaType<T>(), transposed ? in : out, X, cudaType<T>(), in, &beta,
