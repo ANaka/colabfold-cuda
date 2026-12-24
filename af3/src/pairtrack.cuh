@@ -2383,6 +2383,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered"}))
           R = n;
       }
+      // On sm_120 with FP8 grid attention (f8), keep a single chunk of n rows when memory allows, avoiding the 724->725
+      // launch split and redundant pair reads/LN across extra chunks (bit-identical on bf16 pair; --define=LF_GRID_CHAIN_F8=0 disables).
+#ifndef LF_GRID_CHAIN_F8
+#define LF_GRID_CHAIN_F8 1
+#endif
+      if (LF_GRID_CHAIN_F8 && chain && !lean && f8 && ccOf() == 120 && n <= chainMax && maxR < (size_t)n &&
+          C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
+        const size_t nk = ((size_t)n + 63) / 64 * 64;
+        const size_t bytes = (size_t)n * n * (5 * Wd * 2 + 2 * Wd) + (size_t)n * Wd * nk + 128 * 4 * Wd * sizeof(half);
+        const char* key = strcmp(MEM_PHASE, "confidence") == 0 ? "grid.chain.conf" : "grid.chain";
+        if (lever(key, bytes, {"grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8"}))
+          R = n;
+      }
       if (fusedColGin && !lean && !mg::splitting(pair)) R = n;
       // Wave-aware chunk sizing above 1,400 tokens (OPUS C96 / AF3_GRID_WAVE=0 opt-out): chooses multiple-of-4 R in
       // [R - 64, min(n - 1, leverRows(R + R/16))] minimizing total waves under fl90::rowItems (e.g. R=228 at 2048 & 4096
