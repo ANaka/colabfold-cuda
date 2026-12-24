@@ -2154,6 +2154,11 @@ inline bool fp8TriHopper() {
   static const bool on = proc().fp8Asked && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
   return on;
 }
+// ...and in the denoiser, for every model but Chai-1: with its denoiser in 8-bit, FoldBench's mean DockQ fell by 0.014
+// [-0.027, -0.002]; in 16-bit under the same 8-bit trunk it moved by -0.001 [-0.011, +0.009] (two seeds each), for 1.4-2.7%
+// of the fold's time on an H100. Set once a model, before its first fold (af3.cu, beside setAdaMode).
+inline bool DENOISER16 = false;
+inline bool fp8Denoiser() { return fp8TriHopper() && !DENOISER16; }
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();

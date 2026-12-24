@@ -3253,7 +3253,7 @@ inline int fp8Exact1wMask() {
 // --- Stage 1: FP8 outProj (M x 768 @ 768 x 768^T -> f16[M, 768]) ---
 inline bool useFp8Out(int M, int K, int N) {
   const int lim = fp8WsMode() >= 1 ? 2736 : 1536;
-  return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && (M <= lim || dgemmLongOn(M));
+  return fp8Denoiser() && (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && (M <= lim || dgemmLongOn(M));
 }
 inline bool fp8Exact144() {
   static const bool on = true;
@@ -3284,7 +3284,7 @@ DG90_IMPL void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M,
 // --- Stage 2: FP8 downProj (M x 1536 @ 768 x 1536^T -> f16[M, 768]) ---
 inline bool useFp8Down(int M, int K, int N) {
   const int lim = fp8WsMode() >= 1 ? 2736 : 1536;
-  return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && (M <= lim || dgemmLongOn(M));
+  return fp8Denoiser() && (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && (M <= lim || dgemmLongOn(M));
 }
 DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   static const bool pdlCt8 = true;
@@ -5822,11 +5822,11 @@ inline bool dgemmLongOn(int M) {
 }
 inline bool useFp8Out(int M, int K, int N) {
   const int lim = fp8WsMode() >= 1 ? 2736 : 1536;
-  return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && (M <= lim || dgemmLongOn(M));
+  return fp8Denoiser() && (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && (M <= lim || dgemmLongOn(M));
 }
 inline bool useFp8Down(int M, int K, int N) {
   const int lim = fp8WsMode() >= 1 ? 2736 : 1536;
-  return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && (M <= lim || dgemmLongOn(M));
+  return fp8Denoiser() && (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && (M <= lim || dgemmLongOn(M));
 }
 inline bool useF16Qkv(int M, int K, int N) {
   return (stageMask() & 4) && K == 768 && N == 3072 && M >= 64 && M <= 1024;

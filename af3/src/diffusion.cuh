@@ -2356,7 +2356,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             }
           }
           static const bool preCond2 = true;
-          if (sampleGridOk && (!fp8TriHopper() || adalnS8) && (!A16 || (preCond2 && !out2)) && (!ADALN_DUAL8 || (!out2 && preCond2))) {
+          if (sampleGridOk && (!fp8Denoiser() || adalnS8) && (!A16 || (preCond2 && !out2)) && (!ADALN_DUAL8 || (!out2 && preCond2))) {
             const bool preCond = preCond2;
             static const int preActEnv = -1;
             const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= (A16 ? 64 : 56) * tri90::smCount());
@@ -2366,7 +2366,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             if (ADALN_DUAL8 && !out2 && preCond) {
               ADALN_DUAL_DONE = true;
               static const int dualTok = 1;
-              if (dualTok && period >= 384 && (!fp8TriHopper() || pdl8)) {
+              if (dualTok && period >= 384 && (!fp8Denoiser() || pdl8)) {
                 if constexpr (A16 && !R) {
                   if (period > 448 && lfmath::allowApprox() && gaaA2On()) {
                     static const bool carveDA2 = [] {
@@ -2398,12 +2398,12 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             }
             static const int gaaTokEnv = -1;
             const int gaaTok = gaaTokEnv >= 0 ? gaaTokEnv : (period > 448 ? 2 : 0);
-            if ((gaaTok & 2) && preCond && preAct && !out2 && (!fp8TriHopper() || pdl8)) {
+            if ((gaaTok & 2) && preCond && preAct && !out2 && (!fp8Denoiser() || pdl8)) {
               static const int tokW8 = 1;
               if constexpr (A16) {
                 if (tokW8) {
                   static const int adEnv = 3;
-                  const int ad = (lfmath::allowApprox() && !fp8TriHopper() && !fp8Tensor() && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF) ? adEnv : 0;
+                  const int ad = (lfmath::allowApprox() && !fp8Denoiser() && !fp8Tensor() && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF) ? adEnv : 0;
                   if constexpr (!R) {
                     if (lfmath::allowApprox() && gaaA2On()) {
                       static const bool carveWA2 = [] {
@@ -2461,10 +2461,10 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             const bool gaaW32 = gaaW32Env >= 0 ? (gaaW32Env != 0) : (period >= 384 && period > 2 * tri90::smCount());
             if (gaaW32 && preCond && !out2) {
               static const int adSmEnv = 3;
-              const int adSm = (lfmath::allowApprox() && !fp8TriHopper() && !fp8Tensor() && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF) ? adSmEnv : 0;
-              if (adSm == 4 && (!fp8TriHopper() || pdl8))      pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true, A16, 4>, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
-              else if (adSm == 3 && (!fp8TriHopper() || pdl8)) pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true, A16, 3>, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
-              else if (!fp8TriHopper() || pdl8) pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true, A16, 0>, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
+              const int adSm = (lfmath::allowApprox() && !fp8Denoiser() && !fp8Tensor() && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF) ? adSmEnv : 0;
+              if (adSm == 4 && (!fp8Denoiser() || pdl8))      pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true, A16, 4>, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
+              else if (adSm == 3 && (!fp8Denoiser() || pdl8)) pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true, A16, 3>, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
+              else if (!fp8Denoiser() || pdl8) pdlLaunch(gatedAddAdaLnW32K<R, 1, false, true, A16, 0>, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
               else gatedAddAdaLnW32K<R, 1, false, true, A16, 0><<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
               return;
             }
@@ -2475,11 +2475,11 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             if (gaa480 > 0 && preCond && !out2) {
               if (gaa480 >= 2) {
                 auto k960 = preAct ? gatedAddAdaLnBundledK<R, 2, true, false, true, A16> : gatedAddAdaLnBundledK<R, 2, true, false, false, A16>;
-                if (!fp8TriHopper() || pdl8) pdlLaunch(k960, dim3((unsigned)((period + 1) / 2)), dim3(960), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
+                if (!fp8Denoiser() || pdl8) pdlLaunch(k960, dim3((unsigned)((period + 1) / 2)), dim3(960), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
                 else k960<<<(unsigned)((period + 1) / 2), 960, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
               } else {
                 auto k480 = preAct ? gatedAddAdaLnBundledK<R, 1, true, false, true, A16> : gatedAddAdaLnBundledK<R, 1, true, false, false, A16>;
-                if (!fp8TriHopper() || pdl8) pdlLaunch(k480, dim3((unsigned)period), dim3(480), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
+                if (!fp8Denoiser() || pdl8) pdlLaunch(k480, dim3((unsigned)period), dim3(480), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
                 else k480<<<(unsigned)period, 480, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp);
               }
               return;
@@ -2487,7 +2487,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             if constexpr (A16) {
               auto kernel = preAct ? gatedAddAdaLnSamplesK<R, false, true, false, true, false, true>
                                    : gatedAddAdaLnSamplesK<R, false, true, false, false, false, true>;
-              if (!fp8TriHopper() || pdl8)
+              if (!fp8Denoiser() || pdl8)
                 pdlLaunch(kernel, dim3(5, period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period,
                           scale2, shift2, out2, y2, gate2, 0.f, (uint8_t*)nullptr, (float*)nullptr, aProp);
               else kernel<<<dim3(5, period), th, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period,
@@ -2498,7 +2498,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                                                       : gatedAddAdaLnSamplesK<R, false, true, false, false>))
                                     : (out2 ? gatedAddAdaLnSamplesK<R, true, false, false, false>
                                             : gatedAddAdaLnSamplesK<R, false, false, false, false>);
-              if (!fp8TriHopper() || pdl8)
+              if (!fp8Denoiser() || pdl8)
                 pdlLaunch(kernel, dim3(5, period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period,
                           scale2, shift2, out2, y2, gate2, 0.f, (uint8_t*)nullptr, (float*)nullptr, aProp);
               else kernel<<<dim3(5, period), th, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period,
@@ -3366,7 +3366,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       static const bool blackwell8 = fp8Tensor() && ccMajor() == 12;
       // (...and on a Hopper card, AlphaFold 3 itself, the same way - and, since the RTX PRO 6000 agent's retraction below, the
       // same HALF: the gates' product alone)
-      const bool on = c8env >= 0 ? c8env != 0 && (fp8TriHopper() || blackwell8) : (blackwell8 || fp8TriHopper()) && af3Own == 1;
+      const bool on = c8env >= 0 ? c8env != 0 && (fp8Denoiser() || blackwell8) : (blackwell8 || fp8Denoiser()) && af3Own == 1;
       // 🔴 ...and by default only the SECOND product (the gates' and biases', wRaw: bit 2), the scale-and-shift product (wNorm:
       // bit 1) staying f16. With wNorm e4m3, AlphaFold 3's kitchen-sink case kept its pLDDT and its CA trace and lost LIGAND
       // BOND GEOMETRY: mean deviation over eight seeds 0.0478 A in f16, 0.0532 with both products e4m3 (worse on 6 of 8),
@@ -3488,9 +3488,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool kqNorm = hasW(B + ".queryLayerNormScale");
     bool useO8 = false, useO8Lt = false, qkvOnly = false;
     if constexpr (std::is_same_v<T, half>) {
-      static const bool on = fp8TriHopper() && true && true
+      static const bool on = fp8Denoiser() && true && true
                              && true;
-      static const bool o8on = fp8TriHopper();
+      static const bool o8on = fp8Denoiser();
       static const int hybMode = 2;
       static const bool hybChai = true;
       static const int q8m = 0;
@@ -3513,7 +3513,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // Hybrid FP16 Q/K + per-row/col E4M3 V/G via 144x192 warp-specialized persistent kernel (M > 1344)
       // and token-grid 8-channel dual AdaLN writer beats full-FP16 persistent QKV across L=400..1400.
       const bool hybSz = (hybMode >= 2) || (hybMode == 1 && krows <= 1500);
-      qkvHyb = !qkv8 && fp8TriHopper() && hybSz && !tok && !shardedQ && C == 768 && Wd == 768 && krows >= 192 && grows >= 192
+      qkvHyb = !qkv8 && fp8Denoiser() && hybSz && !tok && !shardedQ && C == 768 && Wd == 768 && krows >= 192 && grows >= 192
                && (ldr % 4) == 0 && (ldn % 4) == 0 && (!qkvOnly || hybChai);
       // ...and Q and K e4m3 with them, but on Boltz-2 (the up-gated transition's model), which keeps them f16: its pLDDT fell by
       // 0.6 - 1.3 at 400 - 1,400 tokens and comes back to within 0.3 of the 16-bit mode's from 600 (0.1 - 0.5 under at 400) for 1% of a fold
@@ -3877,8 +3877,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at adaln8Scale())
     bool up8 = false, upSw90Done = false;
     if constexpr (std::is_same_v<T, half>) {
-      static const bool on = fp8TriHopper();
-      static const bool dOn = fp8TriHopper();
+      static const bool on = fp8Denoiser();
+      static const bool dOn = fp8Denoiser();
       static const bool fuseOn = true;
       if ((on || diffE8Lt()) && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
         uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
@@ -3953,7 +3953,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const int upW192_192 = (upMt * 16 + upSms - 1) / upSms;
         const bool up128x256On = up128x256Env >= 2 || (up128x256Env == 1 && 8 * upW128 < 9 * upW192_192 && 8 * upW128 < 12 * upW192_256);
         const bool up192x256On = up192x256Env >= 2 || (up192x256Env == 1 && 4 * upW192_256 <= 3 * upW192_192);
-        const bool down8Off = !(fp8TriHopper() && true);
+        const bool down8Off = !(fp8Denoiser() && true);
         if (nr8) {
           if (upsw90::useCtE8((int)krows, C, I)) {
             auto wUp = upsw90::packUpW8Ct(Wh(w1), C, I);
@@ -4023,7 +4023,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
       bool down8 = sp24Done;
       if constexpr (std::is_same_v<T, half>) {
-        static const bool on = fp8TriHopper();
+        static const bool on = fp8Denoiser();
         if ((on || diffE8Lt()) && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
           static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
           static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
@@ -4998,7 +4998,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         // Exact same precision contract as diffusionTransformer:
         // wNorm stays 100% FP16 (ligand bond geometry), wRaw uses e4m3 FP8 on Hopper AF3/OB0 in 8-bit mode.
         static const int raw8Env = -1;
-        const bool useRaw8 = raw8Env >= 0 ? (raw8Env != 0 && fp8TriHopper()) : (fp8TriHopper() && af3OrOb0Pre);
+        const bool useRaw8 = raw8Env >= 0 ? (raw8Env != 0 && fp8Denoiser()) : (fp8Denoiser() && af3OrOb0Pre);
         const half* wn = Wh(tc.wNorm);
         const half* bn = wn + (size_t)Cc * ldn;
         const half* wr = Wh(tc.wRaw);

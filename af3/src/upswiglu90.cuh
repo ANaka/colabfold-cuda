@@ -2982,7 +2982,7 @@ __global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst,
 }
 
 inline bool use(int T, int K, int Hd) {
-  static const bool on = fp8TriHopper();
+  static const bool on = fp8Denoiser();
   return on && T >= 64 && K >= 128 && (K & 127) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
 
@@ -3250,7 +3250,7 @@ inline bool useCtF16(int T, int K, int Hd) {
   return on && T >= 960 && K >= 64 && (K & 63) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd, minPct);
 }
 inline bool useCtE8(int T, int K, int Hd) {
-  static const bool on = fp8TriHopper();
+  static const bool on = fp8Denoiser();
   static const int minPct = 75;
   return on && (oneWaveE8(T, K, Hd) || (T >= 960 && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 && ctWaveOk(T, Hd, minPct)));
 }
@@ -3294,7 +3294,7 @@ inline const half* packUpW16Ct(const half* w, int K, int Hd) {
 }
 inline bool useE8_128x256(int T, int K, int Hd) {
   static const int on = 1;
-  if (on <= 0 || !fp8TriHopper() || K != 768 || Hd != 1536 || T <= 1536 || oneWaveE8(T, K, Hd)) return false;
+  if (on <= 0 || !fp8Denoiser() || K != 768 || Hd != 1536 || T <= 1536 || oneWaveE8(T, K, Hd)) return false;
   if (on >= 2) return true;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int m128 = (T + 127) / 128, m192 = (T + 191) / 192;
@@ -3306,7 +3306,7 @@ inline bool useE8_128x256(int T, int K, int Hd) {
 inline bool useE8_192x256(int T, int K, int Hd) {
   static const int on = 1;
   static const int tie = 0;
-  if (on <= 0 || !fp8TriHopper() || K != 768 || Hd != 1536 || T <= 1536 || oneWaveE8(T, K, Hd)) return false;
+  if (on <= 0 || !fp8Denoiser() || K != 768 || Hd != 1536 || T <= 1536 || oneWaveE8(T, K, Hd)) return false;
   if (on >= 2) return true;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int mTiles = (T + 191) / 192;

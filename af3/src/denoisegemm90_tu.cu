@@ -14,6 +14,7 @@ static inline void lfExit(int c) { exit(c); }
 static inline bool pdlOn() { return gPdl; }
 static inline bool hopperKernels() { return true; }
 static inline bool fp8TriHopper() { return true; }
+static inline bool fp8Denoiser() { return true; }
 
 namespace tc5a {
 inline lf_tu::TmaEncodeFn encoder() { return lf_tu::tmaEncoder(); }

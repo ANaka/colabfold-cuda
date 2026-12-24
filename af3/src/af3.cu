@@ -396,6 +396,7 @@ static int foldMain(int argc, char** argv) {
   if (embeddingsOnly && seedList.size() != 1) {
     fprintf(stderr, "--embeddings-only requires exactly one seed (no confidence ranking)\n"); return 1;
   }
+  DENOISER16 = M.flag("trunk.dialect.chaiAtomStack");    // (chai-1 alone: common.cuh, fp8Denoiser)
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
   printf("loaded %zu entries in %.1f s; %d tokens\n", M.index.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
