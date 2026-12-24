@@ -1477,6 +1477,54 @@ gatedAddAdaLnBundledK(float* __restrict__ act, const half* y, const half* gate, 
   }
 }
 
+// (fable #867, 12-24) A fixed orthogonal mix of the 8 consecutive channels one thread holds,
+// applied before the e4m3 conversion of the row the Q / K / V / gate projection reads (dt.x8). The LN output has a few huge
+// channels that meet large weights; mixed in groups of 8 their code errors spread and average. The projection's e4m3 weight
+// pack carries the transposed mix (x8MixRowsK), so the product is the same function. Scaling without a square root (ChatGPT):
+// the writer codes (M x) * 4 where it coded x * 16 (x' = M x / 4, e8 = 4), the pack holds M^T W / 2; M M^T = 8 I.
+// Requested by a NEGATIVE e8 (-4): no new template instance. M[c = 2p + l][k = 2q + m] = S4[p][q] * (l & m ? -1 : 1),
+// S4[p][q] = -1 iff popc(p & rev2(q)) is odd: exactly the butterfly below (pairs across the four half2, then the lane pair).
+__device__ __forceinline__ void x8Mix8H(__half2& a, __half2& b, __half2& c, __half2& d) {
+  const __half2 s0 = __hadd2(a, b), d0 = __hsub2(a, b), s1 = __hadd2(c, d), d1 = __hsub2(c, d);
+  const __half2 t0 = __hadd2(s0, s1), t1 = __hsub2(s0, s1), t2 = __hadd2(d0, d1), t3 = __hsub2(d0, d1);
+  const __half2 w0 = __lowhigh2highlow(t0), w1 = __lowhigh2highlow(t1), w2 = __lowhigh2highlow(t2), w3 = __lowhigh2highlow(t3);
+  a = __halves2half2(__low2half(__hadd2(t0, w0)), __low2half(__hsub2(t0, w0)));
+  b = __halves2half2(__low2half(__hadd2(t1, w1)), __low2half(__hsub2(t1, w1)));
+  c = __halves2half2(__low2half(__hadd2(t2, w2)), __low2half(__hsub2(t2, w2)));
+  d = __halves2half2(__low2half(__hadd2(t3, w3)), __low2half(__hsub2(t3, w3)));
+}
+// the request (set by the block around its LN call) and the writer's answer (set where a mixing writer is launched): the
+// block builds its e4m3 pack from what the writer DID, so a writer without the mix leaves the plain pack in use
+inline LF_TLS bool ADALN_X8_MIX = false;
+inline LF_TLS bool ADALN_X8_MIXED = false;
+// CALL ONLY in the argument path of a kernel that tests e8 < 0 (gatedAddAdaLnW32K FAST_A2 e4m3 instances, adaLnNoResW32K<true, *>):
+// any other writer would multiply by the negative scale and write a wrong row.
+inline float adalnE8Mix(float e8) {
+  if (!ADALN_X8_MIX) return e8;
+  ADALN_X8_MIXED = true;
+  return -0.25f * e8;
+}
+// rows of a (C, N) row-major f16 weight mixed in groups of 8: W'[8g + k][o] = 1/2 sum_c M[c][k] W[8g + c][o]
+__global__ void x8MixRowsK(const half* __restrict__ src, half* __restrict__ dst, int C, int N) {
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= (size_t)(C / 8) * (size_t)N) return;
+  const size_t g = e / (size_t)N, o = e - g * (size_t)N;
+  float v[8];
+#pragma unroll
+  for (int c = 0; c < 8; ++c) { v[c] = __half2float(src[(g * 8 + c) * (size_t)N + o]); }
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int q = k >> 1, m = k & 1, rq = ((q & 1) << 1) | (q >> 1);
+    float t = 0.f;
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      const int pp = c >> 1, l = c & 1;
+      const bool neg = ((__popc(pp & rq) & 1) != 0) != ((l & m) != 0);
+      t += neg ? -v[c] : v[c];
+    }
+    dst[(g * 8 + k) * (size_t)N + o] = __float2half(0.5f * t);
+  }
+}
 // 1-warp-per-sample (32 thr = 24 elems/lane, 0 B SMEM, 0 CTA barriers) byte-exact bundled GAA:
 // Uses 3 virtual warps (j=0..2 over v[2j], v[2j+1]) + level-by-level XOR 16,8,4,2 to match
 // gatedAddAdaLnBundledK bit-for-bit, with all 6 scale/shift loads hoisted (either before PDL_WAIT
@@ -1486,6 +1534,8 @@ __global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : (SH_COND ? 8 :
 gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period,
                   float e8 = 0.f, uint64_t aProp = 0, uint8_t* out8 = nullptr) {
+  bool x8mix = false;                           // (#867: a negative scale asks for the 8-channel mix; only the half2 e4m3 sites
+  if constexpr (FAST_A2 && V8 && ACT_BF16 && !RAW && PRE_ALL && (E8 || E8X)) { x8mix = e8 < 0.f; e8 = fabsf(e8); }   //  honour it, every other instance is unchanged)
   uint64_t aPol = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
@@ -1639,8 +1689,10 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
         const __half2 y67 = __hfma2(__hmul2(sc2[3], invH2), __hsub2(a2[3], meanH2), sh2[3]);
         if constexpr (E8) {
           uint2 packed8;
-          packed8.x = cvtE8x4(__hmul2(y01, e8h2), __hmul2(y23, e8h2));
-          packed8.y = cvtE8x4(__hmul2(y45, e8h2), __hmul2(y67, e8h2));
+          { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
+            if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+            packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
+            packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
           *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + base + h * 256) = packed8;
         } else {
           uint4 packed; __half2* p2 = reinterpret_cast<__half2*>(&packed);
@@ -1753,16 +1805,20 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
         const __half2 y67 = __hfma2(__hmul2(sc2[3], invH2), __hsub2(a2[3], meanH2), sh2[3]);
         if constexpr (E8) {
           uint2 packed8;
-          packed8.x = cvtE8x4(__hmul2(y01, e8h2), __hmul2(y23, e8h2));
-          packed8.y = cvtE8x4(__hmul2(y45, e8h2), __hmul2(y67, e8h2));
+          { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
+            if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+            packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
+            packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
           *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + base + h * 256) = packed8;
         } else if constexpr (E8X) {
           uint4 packed; __half2* p2 = reinterpret_cast<__half2*>(&packed);
           p2[0] = y01; p2[1] = y23; p2[2] = y45; p2[3] = y67;
           *reinterpret_cast<uint4*>(out + base + h * 256) = packed;
           uint2 packed8;
-          packed8.x = cvtE8x4(__hmul2(y01, e8h2), __hmul2(y23, e8h2));
-          packed8.y = cvtE8x4(__hmul2(y45, e8h2), __hmul2(y67, e8h2));
+          { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
+            if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+            packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
+            packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
           *reinterpret_cast<uint2*>(out8 + base + h * 256) = packed8;
         } else {
           uint4 packed; __half2* p2 = reinterpret_cast<__half2*>(&packed);
@@ -1861,16 +1917,20 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
         const __half2 y67 = __hfma2(sc2[3], n67, sh2[3]);
         if constexpr (E8) {
           uint2 packed8;
-          packed8.x = cvtE8x4(__hmul2(y01, e8h2), __hmul2(y23, e8h2));
-          packed8.y = cvtE8x4(__hmul2(y45, e8h2), __hmul2(y67, e8h2));
+          { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
+            if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+            packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
+            packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
           *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + base + h * 256) = packed8;
         } else if constexpr (E8X) {
           uint4 packed; __half2* p2 = reinterpret_cast<__half2*>(&packed);
           p2[0] = y01; p2[1] = y23; p2[2] = y45; p2[3] = y67;
           *reinterpret_cast<uint4*>(out + base + h * 256) = packed;
           uint2 packed8;
-          packed8.x = cvtE8x4(__hmul2(y01, e8h2), __hmul2(y23, e8h2));
-          packed8.y = cvtE8x4(__hmul2(y45, e8h2), __hmul2(y67, e8h2));
+          { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
+            if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+            packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
+            packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
           *reinterpret_cast<uint2*>(out8 + base + h * 256) = packed8;
         } else {
           uint4 packed; __half2* p2 = reinterpret_cast<__half2*>(&packed);
@@ -2347,6 +2407,32 @@ inline std::string qkvgWeightHad(const std::string& pre, int C, int Wd, int head
   }
   return key;
 }
+// (fable #867) the f16 [q | k | v | gate] weight (C, N) with its rows mixed in groups of 8 (x8MixRowsK): the partner
+// of an e4m3 row written through x8Mix8H. Every pack of the block (e4m3 tiles, V^T, K-major) is keyed by this pointer.
+inline const half* x8MixWeight(const std::string& wq, int C, int N) {
+  const std::string key = wq + "~x8m";
+  auto it = WH.find(key);
+  if (it != WH.end()) return it->second;
+  const half* src = Wh(wq);
+  if ((C & 7) || lenW(wq) != (size_t)C * N) { fprintf(stderr, "x8MixWeight: %s is not %d x %d\n", wq.c_str(), C, N); lfExit(1); }
+  const bool cap = capturingNow();
+  const size_t n = (size_t)C * N;
+  half* d = cap ? dallocT<half>(n) : poolAllocT<half>(n);
+  if (!cap) WH_POOL.insert(d);
+  packMark();
+  const unsigned nb = (unsigned)(((size_t)(C / 8) * N + 255) / 256);
+  if (!cap) x8MixRowsK<<<nb, 256, 0, STREAM>>>(src, d, C, N);
+  else {
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreate(&side));
+    x8MixRowsK<<<nb, 256, 0, side>>>(src, d, C, N);
+    CK(cudaStreamSynchronize(side));
+  }
+  WH[key] = d; WLEN[key] = n;
+  static const bool logOn = getenv("AF3_X8_MIX_LOG") != nullptr;
+  if (logOn) fprintf(stderr, "x8MixWeight: %s built%s\n", key.c_str(), cap ? " (in capture)" : "");
+  return d;
+}
 // (fable DIAG: e4m3 [q | k] of AF3_QKVG8=6 back into qkvg's f16 q / k columns, the bias and the scale taken out again - a
 //  stand-in for tok90's e4m3 Q K^T consumer: the producer end to end, and what e4m3 Q / K do to a fold, before that consumer exists)
 //  chk (AF3_QK8_EXPAND=2): also reads the 16 pad bytes after each head's 48; a non-zero one poisons the row's first q with a NaN, so
@@ -2545,6 +2631,8 @@ template <bool E8, bool SH_COND = false>
 __global__ void __launch_bounds__(160, SH_COND ? 8 : 7)
 adaLnNoResW32K(const half* __restrict__ act, const half* __restrict__ scale, const half* __restrict__ shift,
                int lds, half* __restrict__ out, int period, float e8, uint64_t aProp) {
+  bool x8mix = false;                           // (#867)
+  if constexpr (E8) { x8mix = e8 < 0.f; e8 = fabsf(e8); }
   uint64_t aPol = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
@@ -2646,8 +2734,10 @@ adaLnNoResW32K(const half* __restrict__ act, const half* __restrict__ scale, con
     const __half2 y67 = __hfma2(__hmul2(*reinterpret_cast<const __half2*>(&sc.w), invH2), __hsub2(*reinterpret_cast<const __half2*>(&a.w), meanH2), *reinterpret_cast<const __half2*>(&sh.w));
     if constexpr (E8) {
       uint2 packed8;
-      packed8.x = cvtE8x4(__hmul2(y01, e8h2), __hmul2(y23, e8h2));
-      packed8.y = cvtE8x4(__hmul2(y45, e8h2), __hmul2(y67, e8h2));
+      { __half2 m01 = y01, m23 = y23, m45 = y45, m67 = y67;
+        if (x8mix) { x8Mix8H(m01, m23, m45, m67); }
+        packed8.x = cvtE8x4(__hmul2(m01, e8h2), __hmul2(m23, e8h2));
+        packed8.y = cvtE8x4(__hmul2(m45, e8h2), __hmul2(m67, e8h2)); }
       *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + off) = packed8;
     } else {
       uint4 packed;
@@ -2681,14 +2771,18 @@ inline void launchAdaLnNoRes(bool usePdl, const half* act, const half* scale, co
     auto ks = adaLnNoResW32K<E8, true>;
     static LF_TLS bool cSet = false;
     if (!cSet) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); cSet = true; }
-    if (usePdl) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, act, scale, shift, lds, out, period, e8, aProp);
-    else        ks<<<(unsigned)period, 160, 0, STREAM>>>(act, scale, shift, lds, out, period, e8, aProp);
+    // (#867: the handshake sits AT the launch of a kernel that honours a negative e8 - adaLnNoResW32K<true, *> - and nowhere
+    //  above it: a branch added in front of these two launches for another writer keeps the plain scale. ChatGPT's merge trace.)
+    const float e8s = E8 ? adalnE8Mix(e8) : e8;
+    if (usePdl) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, act, scale, shift, lds, out, period, e8s, aProp);
+    else        ks<<<(unsigned)period, 160, 0, STREAM>>>(act, scale, shift, lds, out, period, e8s, aProp);
     return;
   }
+  const float e8w = E8 ? adalnE8Mix(e8) : e8;       // (#867, as above)
   if (usePdl) pdlLaunch(adaLnNoResW32K<E8, false>, dim3((unsigned)period), dim3(160), 0,
-                        act, scale, shift, lds, out, period, e8, aProp);
+                        act, scale, shift, lds, out, period, e8w, aProp);
   else        adaLnNoResW32K<E8, false><<<(unsigned)period, 160, 0, STREAM>>>(
-                        act, scale, shift, lds, out, period, e8, aProp);
+                        act, scale, shift, lds, out, period, e8w, aProp);
 }
 
 template <class TO, class TI>
@@ -2750,8 +2844,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                       auto ks = gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, false, true>;
                       static LF_TLS bool c8 = false;
                       if (!c8 && gaaShCond8Env != 2) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); c8 = true; }
-                      if (pdl8) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr);
-                      else ks<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr);
+                      const float e8s = adalnE8Mix(ADALN_E8);      // (#867: a FAST_A2 instance)
+                      if (pdl8) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, e8s, aProp, (uint8_t*)nullptr);
+                      else ks<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, e8s, aProp, (uint8_t*)nullptr);
                       return;
                     }
                     auto k = DT_ACT_F16
@@ -2763,8 +2858,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                                               : (gaaR72 ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true>
                                                         : gatedAddAdaLnW32K<false, 1, true, true, true, true, false>))
                                      : gatedAddAdaLnW32K<false, 1, true, true, true, false>);
-                    if (pdl8) pdlLaunch(k, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr);
-                    else k<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr);
+                    const float e8k = (DT_ACT_F16 || (v8 && gaaA2)) ? adalnE8Mix(ADALN_E8) : ADALN_E8;      // (#867: only the FAST_A2 instances mix)
+                    if (pdl8) pdlLaunch(k, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, e8k, aProp, (uint8_t*)nullptr);
+                    else k<<<(unsigned)period, 160, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, e8k, aProp, (uint8_t*)nullptr);
                     return;
                   }
                 }
@@ -4015,6 +4111,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     //      it measured -2.7 CA / -3.0 ligand pLDDT on paired kras seeds: kept as a diagnostic, never a default.
     //  AF3_QKVG8_MIX=0: separate kernels (f16 persistent tile, then the e4m3 grids) - same bytes, slower)
     bool qkvg8 = false, vg8 = false; uint8_t* x8 = nullptr;
+    bool x8Mixed = false;                       // (#867: this block's e4m3 row was written through the 8-channel mix)
     const uint8_t* vtBlk = nullptr; float vtBlkScale = 0.f; bool vtMustRun = false;      // (=3: this block's V^T e4m3, for tok90)
     const uint8_t* qkBlk = nullptr; bool qkMustRun = false;                              // (=6: this block's e4m3 Q / K, for tok90)
     const uint8_t* g8Blk = nullptr; bool g8MustRun = false;                              // (#815: this block's u8 sigmoid(gate), for tok90)
@@ -4091,6 +4188,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
         }
         if (!lnDone) {
+          // (#867: ask this block's e4m3 row writer for the 8-channel mix; the writer answers, and the block's packs
+          //  follow the answer. Block 0 stays plain: the aggregation's own e4m3 LN writer (aggregateGatherLnHK8) runs its LN on
+          //  the captured steps and does not mix - one form a block for a whole fold. ChatGPT traced the same writer.
+          //  Mode 6 only: the explicit diagnostic modes 2 and 4 keep their rows as they were.)
+          static const bool x8MixOn = !(getenv("AF3_X8_MIX") && !atoi(getenv("AF3_X8_MIX")));
+          ADALN_X8_MIX = x8MixOn && qkvg8 && qkvg8Mode == 6 && !vg8 && lfmath::allowApprox2() && b > 0 && C == 768 && Wd == 768;
+          ADALN_X8_MIXED = false;
           if constexpr (std::is_same_v<T, half>) {
             if (prevResFused && qkvg8) {
               launchAdaLnNoRes<true>(pdl8Fuse, reinterpret_cast<const half*>(DT_ACT_BF16), at(g, ldn), at(g + C, ldn),
@@ -4105,6 +4209,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (!lnDone)
             gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
                              at(g, ldn), at(g + C, ldn), ldn, qkvg8 ? reinterpret_cast<T*>(x8) : at(x, C), krows, C, n);
+          x8Mixed = ADALN_X8_MIXED; ADALN_X8_MIX = false; ADALN_X8_MIXED = false;
         }
         prevResFused = false;
         ADALN_E8 = 0.f;
@@ -4163,7 +4268,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             static std::map<const half*, Q8> packedQ8;      // (by the weight, as OUT's: forgotten with it)
             static const bool hookQ8 = (FORGET_HOOKS.push_back([] { packedQ8.clear(); }), true);
             (void)hookQ8;
-            const half* wqh = Wh(wq);
+            const half* wqh = x8Mixed ? x8MixWeight(wq, C, 4 * Wd) : Wh(wq);      // (#867: the row-mixed twin where the writer mixed)
             auto& w8 = packedQ8[wqh];
             if (!w8.w) {                                     // [4 Wd (n)][C (k)] e4m3, each of q, k, v, gate at its own power of two
               const half* km = dgemm90::kMajorPerm32(wqh, C, 4 * Wd);
@@ -4369,6 +4474,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             else                  dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
             qDone = qkvEarly = true;
           }
+          if (x8Mixed && !qDone) { fprintf(stderr, "diffusion: block %d wrote a mixed e4m3 row and no e4m3 projection read it\n", b); lfExit(1); }
           if (!qDone && !getenv("AF3_QKV_HAND") && qkv256 && hopperKernels() && dgemm90::useBm128() &&
               (dgemm90::stageMask() & 4) &&
               C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
