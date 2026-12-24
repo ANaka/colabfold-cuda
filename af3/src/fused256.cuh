@@ -15,6 +15,24 @@
 #define TOUT90_R 2
 #define TOUT90_NST 2
 #endif
+#ifndef LF_AF3_OUT32
+#define LF_AF3_OUT32 1
+#endif
+#ifndef LF_AF3_STATS8
+#define LF_AF3_STATS8 1
+#endif
+#ifndef LF_AF3_UP2
+#define LF_AF3_UP2 1
+#endif
+
+// (lane t of a quad holds w[n] = tile n's columns 2 t, 2 t + 1; afterwards w[s] = tile t's columns 2 s, 2 s + 1)
+__device__ __forceinline__ void triangleOutTranspose(uint32_t (&w)[4], int lane) {
+  const bool o1 = lane & 1, o2 = lane & 2;
+  uint32_t r0 = __shfl_xor_sync(~0u, o1 ? w[0] : w[1], 1), r1 = __shfl_xor_sync(~0u, o1 ? w[2] : w[3], 1);
+  if (o1) { w[0] = r0; w[2] = r1; } else { w[1] = r0; w[3] = r1; }
+  uint32_t s0 = __shfl_xor_sync(~0u, o2 ? w[0] : w[2], 2), s1 = __shfl_xor_sync(~0u, o2 ? w[1] : w[3], 2);
+  if (o2) { w[0] = s0; w[1] = s1; } else { w[2] = s0; w[3] = s1; }
+}
 
 // ---------------------------------------------------------------- the transition's widening
 // A block is 16 WARPS rows; the LN'd rows stay in registers as MMA A fragments; W1's [gate | value]
@@ -31,7 +49,7 @@
 // Held to 128 (no spills: LOCAL 0) it runs two: ESMFold2's 676 -> 601 ms of a 988-token fold, byte-identical.
 // Not past 256 channels (the rows' fragments alone are 96-128 registers there, and two blocks do not fit anyway).
 template <int C, int WARPS, int NC = 32, int XROUNDS = 1, class PT = float, class TG = half,
-          int MINB = (C <= 256 && WARPS == 8 && XROUNDS == 1) ? 2 : 1>
+          int MINB = (C <= 256 && WARPS == 8 && XROUNDS == 1) ? 2 : 1, int MT = 1>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, 1)
 #else
@@ -39,7 +57,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB)
 #endif
 transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ W1t, TG* __restrict__ gated, size_t rows, int I) {
-  constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDX = C + 8, KS = C / 16;
+  constexpr int RW = 16 * MT, R = RW * WARPS, NTH = 32 * WARPS, LDX = C + 8, KS = C / 16;
   constexpr size_t STAGE = (size_t)2 * C * NC * 2;
   auto sw = [](int k, int c) { return stageSw<NC>(k, c); };
   extern __shared__ __align__(16) unsigned char smem[];
@@ -71,17 +89,21 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
 #if LF_REG_STAGES
   RegStage<2 * ITER> next;            // (sm_75: the next chunk's weights held in registers across this chunk)
 #endif
-  uint32_t xa[KS][4];
+  uint32_t xa[MT][KS][4];
   if constexpr (XROUNDS == 1) {
     lnRowsToShared<C, R, WARPS, PT>(x, [&](int r) { size_t row = row0 + r; return row < rows ? row : SIZE_MAX; },
                                     lnScale, lnOffset, Xs, LDX, warp, lane);
     __syncthreads();
 #pragma unroll
-    for (int ks = 0; ks < KS; ++ks) ldsm4(xa[ks], Xs + (warp * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
+    for (int m = 0; m < MT; ++m) {
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks)
+        ldsm4(xa[m][ks], Xs + (warp * RW + m * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
+    }
     __syncthreads();                    // every warp has its fragments: the stages may overwrite the rows
     issue(0, 0);
   } else {
-    static_assert(R % XROUNDS == 0 && (R / XROUNDS) % 16 == 0 && (R / XROUNDS) % WARPS == 0, "whole warps' rows a round");
+    static_assert(MT == 1 && R % XROUNDS == 0 && (R / XROUNDS) % 16 == 0 && (R / XROUNDS) % WARPS == 0, "whole warps' rows a round");
     constexpr int XR = R / XROUNDS;
     issue(0, 0);
 #pragma unroll 1
@@ -91,7 +113,7 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
       __syncthreads();
       if (warp * 16 / XR == rd) {
 #pragma unroll
-        for (int ks = 0; ks < KS; ++ks) ldsm4(xa[ks], Xs + (warp * 16 - rd * XR + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
+        for (int ks = 0; ks < KS; ++ks) ldsm4(xa[0][ks], Xs + (warp * 16 - rd * XR + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
       }
       __syncthreads();
     }
@@ -107,7 +129,34 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
     if (j + 1 < chunks) issue(j + 1, st ^ 1);
 #endif
     const half *a = Wa(st), *b = Wb(st);
-    float ha[NC / 8][4] = {}, hb[NC / 8][4] = {};
+    float ha[MT][NC / 8][4] = {}, hb[MT][NC / 8][4] = {};
+#if LF_AF3_UP2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    constexpr int N2 = NC / 16, STEPS = KS * N2;
+    uint32_t fa[4], fb[4];
+    {
+      int k = ((lane >> 3) & 1) * 8 + (lane & 7), c = (lane >> 4) * 8;
+      ldsm4t(fa, a + sw(k, c));
+    }
+#pragma unroll
+    for (int s = 0; s < STEPS; ++s) {
+      int ks = s / N2, n2 = s % N2;
+      int k = ks * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), c = n2 * 16 + (lane >> 4) * 8;
+      ldsm4t(fb, b + sw(k, c));
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        mma16816(ha[m][2 * n2], xa[m][ks], fa[0], fa[1]); mma16816(ha[m][2 * n2 + 1], xa[m][ks], fa[2], fa[3]);
+      }
+      if (s + 1 < STEPS) {
+        int nks = (s + 1) / N2, nn2 = (s + 1) % N2;
+        int nk = nks * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), nc = nn2 * 16 + (lane >> 4) * 8;
+        ldsm4t(fa, a + sw(nk, nc));
+      }
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        mma16816(hb[m][2 * n2], xa[m][ks], fb[0], fb[1]); mma16816(hb[m][2 * n2 + 1], xa[m][ks], fb[2], fb[3]);
+      }
+    }
+#else
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {
 #pragma unroll
@@ -116,26 +165,49 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
         int k = ks * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), c = n2 * 16 + (lane >> 4) * 8;
         ldsm4t(fa, a + sw(k, c));
         ldsm4t(fb, b + sw(k, c));
-        mma16816(ha[2 * n2], xa[ks], fa[0], fa[1]); mma16816(ha[2 * n2 + 1], xa[ks], fa[2], fa[3]);
-        mma16816(hb[2 * n2], xa[ks], fb[0], fb[1]); mma16816(hb[2 * n2 + 1], xa[ks], fb[2], fb[3]);
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+          mma16816(ha[m][2 * n2], xa[m][ks], fa[0], fa[1]); mma16816(ha[m][2 * n2 + 1], xa[m][ks], fa[2], fa[3]);
+          mma16816(hb[m][2 * n2], xa[m][ks], fb[0], fb[1]); mma16816(hb[m][2 * n2 + 1], xa[m][ks], fb[2], fb[3]);
+        }
       }
     }
-    // (staging these through shared memory for 16-byte stores measured SLOWER, 92.6 -> 112 ms: it took
-    // the block past the 82 KB at which two fit an SM, and added a barrier a chunk)
-    size_t r0 = row0 + warp * 16 + g, r1 = r0 + 8;
+#endif
 #pragma unroll
-    for (int nt = 0; nt < NC / 8; ++nt) {
-      auto gate = [&](int e) { float v = ha[nt][e]; return v * sigmH(v) * hb[nt][e]; };   // rounded to f16 next
-      int c = j * NC + nt * 8 + tig * 2;
-      if constexpr (std::is_same_v<TG, half>) {
-        if (r0 < rows) *reinterpret_cast<uint32_t*>(gated + r0 * I + c) = pack2(gate(0), gate(1));
-        if (r1 < rows) *reinterpret_cast<uint32_t*>(gated + r1 * I + c) = pack2(gate(2), gate(3));
-      } else if constexpr (std::is_same_v<TG, __nv_fp8_e4m3>) {     // (e4m3 for an FP8 second GEMM: saturating)
-        if (r0 < rows) *reinterpret_cast<__nv_fp8x2_e4m3*>(gated + r0 * I + c) = __nv_fp8x2_e4m3(make_float2(gate(0), gate(1)));
-        if (r1 < rows) *reinterpret_cast<__nv_fp8x2_e4m3*>(gated + r1 * I + c) = __nv_fp8x2_e4m3(make_float2(gate(2), gate(3)));
-      } else {
-        if (r0 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r0 * I + c) = __floats2bfloat162_rn(gate(0), gate(1));
-        if (r1 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r1 * I + c) = __floats2bfloat162_rn(gate(2), gate(3));
+    for (int m = 0; m < MT; ++m) {
+      size_t r0 = row0 + warp * RW + m * 16 + g, r1 = r0 + 8;
+#if LF_AF3_UP2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+      if constexpr (NC == 32 && std::is_same_v<TG, __nv_bfloat16>) {
+        if ((I & 7) == 0) {
+          uint32_t w0[4], w1[4];
+#pragma unroll
+          for (int nt = 0; nt < 4; ++nt) {
+            auto gate = [&](int e) { float v = ha[m][nt][e]; return v * sigmH(v) * hb[m][nt][e]; };
+            __nv_bfloat162 p = __floats2bfloat162_rn(gate(0), gate(1)), q = __floats2bfloat162_rn(gate(2), gate(3));
+            w0[nt] = *reinterpret_cast<uint32_t*>(&p); w1[nt] = *reinterpret_cast<uint32_t*>(&q);
+          }
+          triangleOutTranspose(w0, lane); triangleOutTranspose(w1, lane);
+          int c = j * NC + tig * 8;
+          if (r0 < rows) *reinterpret_cast<uint4*>(gated + r0 * I + c) = make_uint4(w0[0], w0[1], w0[2], w0[3]);
+          if (r1 < rows) *reinterpret_cast<uint4*>(gated + r1 * I + c) = make_uint4(w1[0], w1[1], w1[2], w1[3]);
+          continue;
+        }
+      }
+#endif
+#pragma unroll
+      for (int nt = 0; nt < NC / 8; ++nt) {
+        auto gate = [&](int e) { float v = ha[m][nt][e]; return v * sigmH(v) * hb[m][nt][e]; };   // rounded to f16 next
+        int c = j * NC + nt * 8 + tig * 2;
+        if constexpr (std::is_same_v<TG, half>) {
+          if (r0 < rows) *reinterpret_cast<uint32_t*>(gated + r0 * I + c) = pack2(gate(0), gate(1));
+          if (r1 < rows) *reinterpret_cast<uint32_t*>(gated + r1 * I + c) = pack2(gate(2), gate(3));
+        } else if constexpr (std::is_same_v<TG, __nv_fp8_e4m3>) {     // (e4m3 for an FP8 second GEMM: saturating)
+          if (r0 < rows) *reinterpret_cast<__nv_fp8x2_e4m3*>(gated + r0 * I + c) = __nv_fp8x2_e4m3(make_float2(gate(0), gate(1)));
+          if (r1 < rows) *reinterpret_cast<__nv_fp8x2_e4m3*>(gated + r1 * I + c) = __nv_fp8x2_e4m3(make_float2(gate(2), gate(3)));
+        } else {
+          if (r0 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r0 * I + c) = __floats2bfloat162_rn(gate(0), gate(1));
+          if (r1 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r1 * I + c) = __floats2bfloat162_rn(gate(2), gate(3));
+        }
       }
     }
 #if LF_REG_STAGES
@@ -228,9 +300,9 @@ inline void tileTransitionUp(const half* W1, int C, int I, half* out) {
 }
 // transitionUpK's dynamic shared memory: the larger of the LN'd rows and the two weight stages
 // (in rounds, Xs shares stage 1 at smem + STAGE while stage 0 is in flight during the prologue)
-template <int C, int WARPS, int NC = 32, int XROUNDS = 1>
+template <int C, int WARPS, int NC = 32, int XROUNDS = 1, int MT = 1>
 constexpr size_t transitionUpSmem() {
-  constexpr size_t stage = (size_t)2 * C * NC * 2, rows = (size_t)16 * WARPS / XROUNDS * (C + 8) * 2;
+  constexpr size_t stage = (size_t)2 * C * NC * 2, rows = (size_t)16 * MT * WARPS / XROUNDS * (C + 8) * 2;
   if constexpr (XROUNDS > 1) return stage + (rows > stage ? rows : stage);
   else return rows > 2 * stage ? rows : 2 * stage;
 }
@@ -305,15 +377,6 @@ template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01
 // 4: occupancy 25%, DRAM 33-52% on a GH200 at 522 tokens. Swept 4/6/8, GH200 us a call at 522 / 261: the input kernel 106.6 /
 // 34.0 -> 99.0 / 28.7 at 6 (8 spills: 164 / 51); the output kernel 99.4 / 30.8 -> 77.9 / 25.4 at 8. fusedTransitionK<64> kept
 // at its own 3: 6 and 8 were level and +60%. Not the BIAS forms - AF2's - unmeasured)
-// (lane t of a quad holds w[n] = tile n's columns 2 t, 2 t + 1; afterwards w[s] = tile t's columns 2 s, 2 s + 1)
-__device__ __forceinline__ void triangleOutTranspose(uint32_t (&w)[4], int lane) {
-  const bool o1 = lane & 1, o2 = lane & 2;
-  uint32_t r0 = __shfl_xor_sync(~0u, o1 ? w[0] : w[1], 1), r1 = __shfl_xor_sync(~0u, o1 ? w[2] : w[3], 1);
-  if (o1) { w[0] = r0; w[2] = r1; } else { w[1] = r0; w[3] = r1; }
-  uint32_t s0 = __shfl_xor_sync(~0u, o2 ? w[0] : w[2], 2), s1 = __shfl_xor_sync(~0u, o2 ? w[1] : w[3], 2);
-  if (o2) { w[0] = s0; w[1] = s1; } else { w[2] = s0; w[3] = s1; }
-}
-
 // sm_120/sm_121 (GeForce Blackwell, 100 KB SMEM): register-exchanged 32-column triangleOutK<VST> (half the weight
 // stages/barriers, zero SMEM output staging, 16 B coalesced bf16 pair loads/stores, half & e4m3 gate support) plus
 // conflict-free 8-lane row stats (C=128/256). Bit-exact; --define=LF_TRIOUT_VST12=0 restores baseline.
@@ -412,10 +475,13 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   float ma = 0.f, ia = 0.f, mb = 0.f, ib = 0.f;
   if constexpr (VEC) {
     // (VST too: its tile is the 16-column form's, and it is the form cf-ef2 launches for a bf16 pair)
-#if (defined(LF_EF2_STATS8) && LF_EF2_STATS8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800) || \
-    (LF_TRIOUT_VST12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))
-    if constexpr ((C == 256 || (C == 128 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))) &&
-                  WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
+#if ((defined(LF_EF2_STATS8) && LF_EF2_STATS8) || (!defined(LF_EF2_STATS8) && LF_AF3_STATS8)) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    if constexpr (C >= 128 && C % 32 == 0 && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
+#elif LF_TRIOUT_VST12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+    if constexpr ((C == 128 || C == 256) && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
+#else
+    if constexpr (false) {
+#endif
       // Assign each group a different row pair. Reproduce the original 32-lane
       // reduction tree: each lane owns the sums that used to meet at xor 16
       // (and xor 8 for groups of eight), in the original order.
@@ -458,7 +524,6 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
         }
       }
     } else
-#endif
     for (int r = 2 * warp; r < R; r += 2 * WARPS) {
       float va[C / 32], vb[C / 32];
 #pragma unroll
@@ -1339,6 +1404,29 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         return a.ptxVersion;
       }();
       if (ptx >= 80) {
+        const size_t rows = rm.J ? rm.size : (size_t)Lp * Lp;
+        kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
+          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm);
+        return;
+      }
+    }
+  }
+#endif
+#if LF_AF3_OUT32 && !LF_REG_STAGES
+  if constexpr (C >= 128 && C % 32 == 0 && WARPS == 4 && NCO == 16 &&
+                std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
+    if (PAIR16 && !ob && !wtIn && Wout && ccOf() == 80) {
+      constexpr int MB_VST = (C <= 128) ? 4 : (C == 256) ? 3 : 2;
+      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, __nv_bfloat16, MB_VST, half, true>;
+      constexpr size_t bytes = triangleOutSmem<C, 4, __nv_bfloat16, 16, __nv_bfloat16>();
+      static LF_TLS int ptx = 0;
+      if (!ptx) {
+        cudaFuncAttributes a{};
+        CK(cudaFuncGetAttributes(&a, kern));
+        ptx = a.ptxVersion;
+        if (ptx >= 80 && fitsSmem(bytes)) smemAttrNamed(kern, bytes, "triangleOutK<VST>");
+      }
+      if (ptx >= 80 && fitsSmem(bytes)) {
         const size_t rows = rm.J ? rm.size : (size_t)Lp * Lp;
         kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
           prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm);
