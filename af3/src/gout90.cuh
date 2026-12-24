@@ -7,6 +7,7 @@
 #pragma once
 #include "tu_common.cuh"
 #include <cuda/annotated_ptr>
+#include "gridbias90.cuh"
 #if !defined(LF_GOUT90_TU)
 #include "gin90.cuh"
 #endif
@@ -897,7 +898,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #if LF_GIN90
   using namespace tr90;
   using L = LayT;
-  constexpr bool EDGE = std::is_same_v<PT, ParamsTE>;
+  constexpr bool EDGE = std::is_base_of_v<ParamsTE, PT>;
+  constexpr bool BIASED = gridbias90::biased<PT>;
   constexpr int NHC = tr90::I / tr90::BH, PER = RELU ? 2 : 3;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem + L::X_O;
@@ -1195,7 +1197,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     barWait(xFull, it & 1);
 #endif
     auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
-    if constexpr (GT_ALU) {
+    if constexpr (GT_ALU && !BIASED) {
       // (the gate in f16x2: a * sigmoid(v) = h + h * tanh(v / 2), h = a / 2)
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
@@ -1265,6 +1267,16 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
+    if constexpr (BIASED && OPT && ((E8 && GT_ALU) || (!E8 && !RELU))) {
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const int c = 8 * nb + 2 * q;
+        acc[4 * nb] = gridbias90::add(acc[4 * nb], p.outBias, c);
+        acc[4 * nb + 1] = gridbias90::add(acc[4 * nb + 1], p.outBias, c + 1);
+        acc[4 * nb + 2] = gridbias90::add(acc[4 * nb + 2], p.outBias, c);
+        acc[4 * nb + 3] = gridbias90::add(acc[4 * nb + 3], p.outBias, c + 1);
+      }
+    }
     GT_CLK_MARK(2);
     // ---- Fused residual into sP + quad-lane LN2 straight into af[8][4] registers (zero sX writes, zero barSync!)
     uint32_t af8[4][4] = {};
@@ -1938,7 +1950,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   static_assert(!X_E8 || (GO_E8 && AB), "goutTrans3K X_E8 requires GO_E8 && AB");
   using namespace tr90;
   using L = std::conditional_t<W2RES, LayT3W2, std::conditional_t<GO_E8, LayT3E8, LayT3>>;
-  constexpr bool EDGE = std::is_same_v<PT, ParamsTE>;
+  constexpr bool EDGE = std::is_base_of_v<ParamsTE, PT>;
+  constexpr bool BIASED = gridbias90::biased<PT>;
   constexpr int NHW = (tr90::I / tr90::BH) / 2, PER = 3;     // (four 128-wide hidden steps a tile: W1 gate, W1 up, W2)
   static_assert(!W2RES || (NHW & 1) == 0, "goutTrans3K W2RES requires even NHW");
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -2198,13 +2211,18 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     }
     // ---- Phase 1b: gate the gathered tile (read from XY), Wout
+    auto gateH = [&](float a, float b, float halfScale, int c) {
+      if constexpr (BIASED) {
+        return packH(gridbias90::gateHalf(a, halfScale, p.gateBias, c), gridbias90::gateHalf(b, halfScale, p.gateBias, c + 1));
+      } else return packH(halfScale * a, halfScale * b);
+    };
     if constexpr (GO_E8 && X_E8) {
       const float hg = p.e8hg;
       uint32_t tA[16], tB[16];
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t v0 = packH(hg * acc[4 * nb], hg * acc[4 * nb + 1]);
-        const uint32_t v1 = packH(hg * acc[4 * nb + 2], hg * acc[4 * nb + 3]);
+        const uint32_t v0 = gateH(acc[4 * nb], acc[4 * nb + 1], hg, 8 * nb + 2 * q);
+        const uint32_t v1 = gateH(acc[4 * nb + 2], acc[4 * nb + 3], hg, 8 * nb + 2 * q);
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tA[nb]) : "r"(v0));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tB[nb]) : "r"(v1));
       }
@@ -2252,8 +2270,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-        const uint32_t v0 = packH(hg * acc[4 * nb], hg * acc[4 * nb + 1]);
-        const uint32_t v1 = packH(hg * acc[4 * nb + 2], hg * acc[4 * nb + 3]);
+        const uint32_t v0 = gateH(acc[4 * nb], acc[4 * nb + 1], hg, 8 * nb + 2 * q);
+        const uint32_t v1 = gateH(acc[4 * nb + 2], acc[4 * nb + 3], hg, 8 * nb + 2 * q);
         uint32_t t0, t1, g0, g1;
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
@@ -2277,8 +2295,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-        const uint32_t v0 = packH(0.5f * acc[4 * nb], 0.5f * acc[4 * nb + 1]);
-        const uint32_t v1 = packH(0.5f * acc[4 * nb + 2], 0.5f * acc[4 * nb + 3]);
+        const uint32_t v0 = gateH(acc[4 * nb], acc[4 * nb + 1], 0.5f, 8 * nb + 2 * q);
+        const uint32_t v1 = gateH(acc[4 * nb + 2], acc[4 * nb + 3], 0.5f, 8 * nb + 2 * q);
         uint32_t t0, t1;
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
@@ -2328,9 +2346,13 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       const float io = GO_E8 ? p.e8io : 1.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t v0 = GO_E8 ? packB(fmaf(acc[4 * nb], io, bflo(x0[nb])), fmaf(acc[4 * nb + 1], io, bfhi(x0[nb])))
+        const uint32_t v0 = BIASED ? packB(gridbias90::residual(bflo(x0[nb]), acc[4 * nb], io, p.ob, 8 * nb + 2 * q),
+                                           gridbias90::residual(bfhi(x0[nb]), acc[4 * nb + 1], io, p.ob, 8 * nb + 2 * q + 1))
+                          : GO_E8 ? packB(fmaf(acc[4 * nb], io, bflo(x0[nb])), fmaf(acc[4 * nb + 1], io, bfhi(x0[nb])))
                                   : packB(bflo(x0[nb]) + acc[4 * nb],          bfhi(x0[nb]) + acc[4 * nb + 1]);
-        const uint32_t v1 = GO_E8 ? packB(fmaf(acc[4 * nb + 2], io, bflo(x1[nb])), fmaf(acc[4 * nb + 3], io, bfhi(x1[nb])))
+        const uint32_t v1 = BIASED ? packB(gridbias90::residual(bflo(x1[nb]), acc[4 * nb + 2], io, p.ob, 8 * nb + 2 * q),
+                                           gridbias90::residual(bfhi(x1[nb]), acc[4 * nb + 3], io, p.ob, 8 * nb + 2 * q + 1))
+                          : GO_E8 ? packB(fmaf(acc[4 * nb + 2], io, bflo(x1[nb])), fmaf(acc[4 * nb + 3], io, bfhi(x1[nb])))
                                   : packB(bflo(x1[nb]) + acc[4 * nb + 2],          bfhi(x1[nb]) + acc[4 * nb + 3]);
         x0[nb] = v0; x1[nb] = v1;
         s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
@@ -3053,6 +3075,10 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 #else
 void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind, const ParamsT* pt, const ParamsTE* pte,
                         int sms, cudaStream_t stream, bool usePdl, bool gatherE8 = false);
+#if LF_RF3_FUSE
+void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind, const ParamsT* pt, const ParamsTE* pte,
+                        int sms, cudaStream_t stream, bool usePdl, bool gatherE8 = false);
+#endif
 #endif
 
 #if !defined(LF_GOUT90_TU)
@@ -3115,8 +3141,18 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   static const bool gtOptEnv = true;
   static const bool gtWpackEnv = true;
   static const bool gtFoldEnv = true;
-  const bool gtOpt = gtOptEnv && !ft.relu && !go.qb && !ob && pkOn;
+  const bool biased = gridbias90::enabled() && (go.qb || ob);
+#if defined(LF_AF3_MAIN_TU)
+#if LF_RF3_FUSE
+  const auto launchTrans = biased ? tu_launchGoutTransBias : tu_launchGoutTrans;
+#else
+  const auto launchTrans = tu_launchGoutTrans;
+#endif
+#endif
+  const bool gtOpt = gtOptEnv && !ft.relu && ((!go.qb && !ob) || biased) && pkOn;
   const bool gtWpack = gtOpt && !e8 && gtWpackEnv;
+  // LN folding and packed SwiGLU (OPT || p.pk) follow the parent's default
+  // F16 path (pkOn=true even without HACC). Biased attention gates stay FP32.
   const bool gtFold = GT_ALU && gtWpack && gtFoldEnv;
   static LF_TLS std::map<std::tuple<const half*, const half*, const float*, const float*, int>, half*> f16RingMade;
   static LF_TLS bool f16RingHook = false;
@@ -3254,7 +3290,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     static const int gt3E8Env = 1;
     const bool useW1h = lfmath::allowApprox() && w1hOn;
     const bool usePdl = n <= outPdlMaxN() && ((trunkPdlMask() & 32) != 0) && pdlUse();
-    if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
+    if (e8 && gtOpt && (!biased || lfmath::allowApprox()) && gt3Use(p.tiles, sms)) {
       bool goE8 = false;
       if (gt3Ab() && gt3E8Env != 0) {
         const half* woutKm = ptc::kMajor(Wout, C, C);
@@ -3271,11 +3307,11 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       if (go.gatherE8 && !(goE8 && useW1h)) { fprintf(stderr, "runGateTrans<edge>: unconsumed gatherE8\n"); lfExit(1); }
-      tu_launchGoutTrans(true, true, gt3Ab(), useW1h, goE8, 0, nullptr, &p, sms, STREAM, usePdl, go.gatherE8);
+      launchTrans(true, true, gt3Ab(), useW1h, goE8, 0, nullptr, &p, sms, STREAM, usePdl, go.gatherE8);
     } else {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
-      tu_launchGoutTrans(true, false, false, useW1h, false, kind, nullptr, &p, sms, STREAM, usePdl, false);
+      launchTrans(true, false, false, useW1h, false, kind, nullptr, &p, sms, STREAM, usePdl, false);
     }
 #else
     auto launchE = [&](auto kern, bool& attr) {
@@ -3324,7 +3360,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     static const int gt3E8Env = 1;
     const bool useW1h = lfmath::allowApprox() && w1hOn;
     const bool usePdl = n <= outPdlMaxN() && ((trunkPdlMask() & 32) != 0) && pdlUse();
-    if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
+    if (e8 && gtOpt && (!biased || lfmath::allowApprox()) && gt3Use(p.tiles, sms)) {
       bool goE8 = false;
       if (gt3Ab() && gt3E8Env != 0) {
         const half* woutKm = ptc::kMajor(Wout, C, C);
@@ -3341,11 +3377,11 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       if (go.gatherE8 && !(goE8 && useW1h)) { fprintf(stderr, "runGateTrans: unconsumed gatherE8\n"); lfExit(1); }
-      tu_launchGoutTrans(false, true, gt3Ab(), useW1h, goE8, 0, &p, nullptr, sms, STREAM, usePdl, go.gatherE8);
+      launchTrans(false, true, gt3Ab(), useW1h, goE8, 0, &p, nullptr, sms, STREAM, usePdl, go.gatherE8);
     } else {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
-      tu_launchGoutTrans(false, false, false, useW1h, false, kind, &p, nullptr, sms, STREAM, usePdl, false);
+      launchTrans(false, false, false, useW1h, false, kind, &p, nullptr, sms, STREAM, usePdl, false);
     }
   }
 #else
@@ -3397,7 +3433,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
 inline bool canConsumeGatherE8(int n, bool tr, bool hasOb, bool hasQb) {
   static const bool on = true;
   if (!on || !lfmath::allowApprox() || !hopperKernels() || !fp8TriHopper()) return false;
-  if (hasOb || hasQb || n < 64 || n < h90Min()) return false;
+  if (((hasOb || hasQb) && !gridbias90::enabled()) || n < 64 || n < h90Min()) return false;
   if (fl90::pv8Level() < 6 || !fl90::pv8tWillConsume(n, 4, 32)) return false;
   static const int fl8_1f = 1;
   if (!fl8_1f) return false;
