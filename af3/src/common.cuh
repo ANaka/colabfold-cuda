@@ -3217,7 +3217,7 @@ inline LF_TLS bool F32_TF32 = false;
 inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const half* A, int lda, const half* B, int ldb, half* Cm, int ldc,
                      int first) {
   if (!LF_F16_LT || ccMajor() != 12) return false;
-  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; bool ok; };
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS std::map<std::tuple<bool, int, int, int, int, int, int, int>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
@@ -3244,10 +3244,22 @@ inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const half* A, i
         cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
         if (res[i].state == CUBLAS_STATUS_SUCCESS && splitk == 1 && tile == want) { pl.algo = res[i].algo; pl.ok = true; }
       }
+    if (pl.ok) {
+      const cublasLtMatmulAlgoCapAttributes_t cap[4] = { CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_A_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_B_BYTES,
+                                                         CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_D_BYTES };
+      size_t sz;
+      for (int i = 0; i < 4; ++i) CB(cublasLtMatmulAlgoCapGetAttribute(&pl.algo, cap[i], &pl.al[i], sizeof(uint32_t), &sz));
+    } else {                 // (nothing offered: the entry alone is kept, one a shape)
+      CB(cublasLtMatrixLayoutDestroy(pl.a)); CB(cublasLtMatrixLayoutDestroy(pl.b)); CB(cublasLtMatrixLayoutDestroy(pl.c));
+      CB(cublasLtMatmulDescDestroy(pl.op)); pl = Plan{};
+    }
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;
   if (!pl.ok) return false;
+  // (a plan is one shape's and its pointers move: the outer product's second chunk of rows starts 64 bytes off a 256-byte line, KITE)
+  const auto off = [](const void* p, uint32_t a) { return a > 1 && (uintptr_t)p % a != 0; };
+  if (off(A, pl.al[0]) || off(B, pl.al[1]) || off(Cm, pl.al[2]) || off(Cm, pl.al[3])) return false;
   const float zero = 0.f;
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.a, B, pl.b, &zero, Cm, pl.c, Cm, pl.c, &pl.algo, nullptr, 0, STREAM));
   return true;
