@@ -2264,6 +2264,89 @@ __global__ void __launch_bounds__(192) vtExpandK(const uint8_t* vt, half* v, int
     v[(size_t)row * ld + c] = __float2half((float)e * inv);
   }
 }
+// (fable #863h, 12-24) A fixed Hadamard mix of each head's 48 dims in the token attention's Q and K weights, for the blocks whose
+// Q / K are made from e4m3 and stored e4m3 (AF3_QKVG8=6, 8-bit level 2). q' = q H and k' = k H with H = H48 / sqrt(48)
+// orthogonal, so q' . k' = q . k: the attention is the same function, only the basis of the 48 codes differs. A few dims of a
+// head carry most of q . k and their e4m3 code errors (3 %) do not average; after the mix every code carries 1 / 48 of every
+// dim. H48 = Paley(11) x Sylvester(4), entries +-1: nothing is fitted or read from the weights' values, and the sum is 48 adds
+// in a fixed order and one multiply, the same bytes on any host. Four 5CAJ copies (1,044 tokens), R10 S5, seeds 1-2, 40 chains:
+// chain size against the 16-bit twin 1.0328 -> 1.0209, CA lDDT to the crystal .9043 -> .9301 (=3: .9559), diffusion 772 = 773 ms.
+// The mixed copies are device weights under their own names (name + "~h48"), built once from the loader's f32 tensor; the
+// plain ones stay as they are for every other mode. AF3_QK_HAD=0: off.
+struct QkHadSigns { uint64_t neg[48]; };
+// neg[d] bit j: H48[j][d] = -1. H48 = kron(H12, H4): H12 = I + S, S the skew Paley matrix of order 12 (first row +1, first
+// column -1, then the quadratic character of i - j mod 11), H4 = Sylvester. Checked once at first use (qkHadSignsOk).
+inline constexpr QkHadSigns QK_HAD_SIGNS = {{
+  0xfffffffffff0ull, 0x55555555555aull, 0x33333333333cull, 0x999999999996ull, 0xf0fff000f000ull, 0x5a555aaa5aaaull,
+  0x3c333ccc3cccull, 0x969996669666ull, 0x0fff000f00f0ull, 0xa555aaa5aa5aull, 0xc333ccc3cc3cull, 0x699966696696ull,
+  0xfff000f00f00ull, 0x555aaa5aa5aaull, 0x333ccc3cc3ccull, 0x999666966966ull, 0xff000f00f0f0ull, 0x55aaa5aa5a5aull,
+  0x33ccc3cc3c3cull, 0x996669669696ull, 0xf000f00f0ff0ull, 0x5aaa5aa5a55aull, 0x3ccc3cc3c33cull, 0x966696696996ull,
+  0x000f00f0fff0ull, 0xaaa5aa5a555aull, 0xccc3cc3c333cull, 0x666966969996ull, 0x00f00f0fff00ull, 0xaa5aa5a555aaull,
+  0xcc3cc3c333ccull, 0x669669699966ull, 0x0f00f0fff000ull, 0xa5aa5a555aaaull, 0xc3cc3c333cccull, 0x696696999666ull,
+  0xf00f0fff0000ull, 0x5aa5a555aaaaull, 0x3cc3c333ccccull, 0x966969996666ull, 0x00f0fff000f0ull, 0xaa5a555aaa5aull,
+  0xcc3c333ccc3cull, 0x669699966696ull, 0x0f0fff000f00ull, 0xa5a555aaa5aaull, 0xc3c333ccc3ccull, 0x696999666966ull,
+}};
+inline bool qkHadSignsOk() {                      // (H^T H = 48 I: any two columns differ in exactly 24 signs)
+  for (int a = 0; a < 48; ++a) for (int b = 0; b < a; ++b)
+    if (__builtin_popcountll(QK_HAD_SIGNS.neg[a] ^ QK_HAD_SIGNS.neg[b]) != 24) return false;
+  for (int a = 0; a < 48; ++a) if (QK_HAD_SIGNS.neg[a] >> 48) return false;
+  return true;
+}
+// one block a (row, head), 48 threads: out[d] = (sum over j ascending of +-in[j]) / sqrt(48)
+template <class O>
+__global__ void __launch_bounds__(48) qkHadMixK(const float* __restrict__ src, O* __restrict__ dst, int heads, QkHadSigns sg) {
+  __shared__ float v[48];
+  const size_t at = ((size_t)blockIdx.y * heads + blockIdx.x) * 48;
+  const int d = threadIdx.x;
+  v[d] = src[at + d];
+  __syncthreads();
+  const uint64_t neg = sg.neg[d];
+  float t = 0.f;
+  for (int j = 0; j < 48; ++j) t += ((neg >> j) & 1) ? -v[j] : v[j];
+  t *= 0.14433756729740643f;
+  if constexpr (std::is_same_v<O, half>) { dst[at + d] = __float2half(t); }
+  else { dst[at + d] = t; }
+}
+// the mixed copy of a (rows, heads x 48) f32 weight: f16 under Wh() (the projections; a concatenation's part), or f32 under W()
+// (the bias). Asked for again after the derived weights were forgotten, it is built again.
+inline std::string qkHadWeight(const std::string& name, int rowsW, int heads, bool f16) {
+  const std::string key = name + "~h48";
+  if (f16 ? WH.count(key) != 0 : WF.count(key) != 0) return key;
+  const size_t n = (size_t)rowsW * heads * 48;
+  if (lenW(name) != n) { fprintf(stderr, "%s has %zu elements, not %d x %d x 48\n", name.c_str(), lenW(name), rowsW, heads); lfExit(1); }
+  const float* src = W(name);
+  static const bool signsOk = qkHadSignsOk();
+  if (!signsOk) { fprintf(stderr, "diffusion: the Hadamard sign table is not orthogonal\n"); lfExit(1); }
+  const QkHadSigns& sg = QK_HAD_SIGNS;
+  const bool cap = capturingNow();
+  packMark();
+  if (f16) {
+    half* d = cap ? dallocT<half>(n) : poolAllocT<half>(n);
+    if (!cap) WH_POOL.insert(d);
+    qkHadMixK<half><<<dim3((unsigned)heads, (unsigned)rowsW), 48, 0, STREAM>>>(src, d, heads, sg);
+    WH[key] = d; WLEN[key] = n;
+  } else {
+    float* d = cap ? dalloc(n) : poolAlloc(n);
+    if (!cap) CONCAT_POOL.insert(d);
+    qkHadMixK<float><<<dim3((unsigned)heads, (unsigned)rowsW), 48, 0, STREAM>>>(src, d, heads, sg);
+    deviceWeight(key, d, n);
+  }
+  return key;
+}
+// [q H | k H | v | gate] (C, 4 Wd), f16 only (Wh): the mixed twin of qkvgWeight / qkvgWeightV256. Built here, at once, so the
+// two mixed parts can go back to the pool (no device memory beyond the plain set's, bias aside)
+inline std::string qkvgWeightHad(const std::string& pre, int C, int Wd, int heads, bool v256) {
+  const std::string key = pre + (v256 ? ".qkvg~v256h48" : ".qkvg~h48");
+  if (WH.count(key)) return key;
+  const std::string q = qkHadWeight(pre + ".qProjection", C, heads, true), k = qkHadWeight(pre + ".kProjection", C, heads, true);
+  concatColumns(key, C, {{q, Wd, false}, {k, Wd, false}, {pre + ".vProjection", Wd, false, v256 ? 1.f / 256.f : 1.f}, {pre + ".gatingQuery", Wd, false}});
+  (void)Wh(key);
+  for (const std::string& part : {q, k}) {
+    auto it = WH.find(part);
+    if (it != WH.end() && WH_POOL.erase(it->second)) { CK(cudaFreeAsync(it->second, STREAM)); WH.erase(it); }
+  }
+  return key;
+}
 // (fable DIAG: e4m3 [q | k] of AF3_QKVG8=6 back into qkvg's f16 q / k columns, the bias and the scale taken out again - a
 //  stand-in for tok90's e4m3 Q K^T consumer: the producer end to end, and what e4m3 Q / K do to a fold, before that consumer exists)
 //  chk (AF3_QK8_EXPAND=2): also reads the 16 pad bytes after each head's 48; a non-zero one poisons the row's first q with a NaN, so
@@ -3904,6 +3987,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   DT_ACT16_WANT = actBf16Shape; DT_ACT16_F16_WANT = actF16Shape; ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false;
   for (int b = 0; b < tc.nblocks; ++b) {
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
+    std::string qBiasKey = B + ".qBias";      // (#863h: the mixed bias where the block takes the mixed Q / K weights - one set)
     const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + (size_t)b * 2 * C;
     // the previous block's transition residual, fused with this block's first adaptive LN
     const T* zPrevAtt = b > 0 ? gRaw + (size_t)(b - 1) * 2 * C : nullptr;
@@ -4048,7 +4132,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                                                 {B + ".vProjection", Wd, false}});
       linear<T, T>(x, qkvg, grows, C, 3 * Wd, wq);
     } else {
-      std::string wq = tokV256 ? qkvgWeightV256(B, C, Wd, false) : qkvgWeight(B, C, Wd, false);
+      // (#863h) the mixed weights and bias as ONE set, for a block in =6 under 8-bit level 2 at the token counts where =6 stores
+      // Q / K e4m3 (577 up, and tok90's R3 window); =3, a retry's =3, the 16-bit modes, plain and --approx=1 keep the plain
+      // set. Every reader of this block's Q / K and of its bias below takes the same set, whichever kernel runs.
+      // (the switch only turns it off: the level is the command line's)
+      static const bool qkHadOn = !(getenv("AF3_QK_HAD") && !atoi(getenv("AF3_QK_HAD")));
+      bool qkHad = false;
+      if constexpr (std::is_same_v<T, half>) {
+        qkHad = qkHadOn && heads == 16 && D == 48 && C == 768 && !kqNorm && !tok && !shardedQ
+                && qkvg8 && qkvg8Mode == 6 && lfmath::allowApprox2() && (n >= 577 || tk90::qk8R3Takes(n, NS, heads));
+      }
+      if (qkHad) qBiasKey = qkHadWeight(B + ".qBias", 1, heads, false);
+      std::string wq = qkHad ? qkvgWeightHad(B, C, Wd, heads, tokV256) : tokV256 ? qkvgWeightV256(B, C, Wd, false) : qkvgWeight(B, C, Wd, false);
       if (grows) {
         bool qDone = false;
         if constexpr (std::is_same_v<T, half>) {
@@ -4193,7 +4288,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                   }
                   mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 0, x8, (int)rows, w8.w, 4 * Wd, 0, w8.a, Wd, o16, (int)grows,
                                                               4 * Wd, C, liveRows, wv, vt, n, NS, heads, vtAlpha, 2 * Wd / 192, 3 * Wd / 192,
-                                                              qk8, W(B + ".qBias"), QK8_S, g8);
+                                                              qk8, W(qBiasKey), QK8_S, g8);
                 }
                 else if (q8Mode == 3)
                   mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 2 * Wd, x8, (int)rows, wg8, Wd, 3 * Wd, w8.a + 3, Wd, o16, (int)grows,
@@ -4240,7 +4335,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 // (AF3_QK8_EXPAND, default 0: tok90_{7wg600,5s3q,6wg,5wg}_pv8tK reads tk90::TOK90_QK8 and sets TOK90_QK8_RAN; 1/2 = DIAG stand-in expand/pad check)
                 static const int qkExpandEnv = getenv("AF3_QK8_EXPAND") ? atoi(getenv("AF3_QK8_EXPAND")) : 0;
                 if (qkExpandEnv > 0)
-                  pdlLaunch(qk8ExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)qk8, o16, 4 * Wd, heads, (const float*)W(B + ".qBias"), 1.f / QK8_S, (int)(qkExpandEnv > 1));
+                  pdlLaunch(qk8ExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)qk8, o16, 4 * Wd, heads, (const float*)W(qBiasKey), 1.f / QK8_S, (int)(qkExpandEnv > 1));
                 else { qkBlk = qk8; qkMustRun = true; }
               }
               if (g8 && mixed) { g8Blk = g8; g8MustRun = true; }
@@ -4260,12 +4355,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               half* o16 = at(qkvg, 4 * Wd);
               static const int qkv8Nw4 = getenv("AF3_QKVG8_NW4") ? atoi(getenv("AF3_QKVG8_NW4")) : 1;
               if (qkv8Nw4 && grows > 1920 && grows <= 2048)
-                dgemm90::launchFp8ZeroYTileBlkQk8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
+                dgemm90::launchFp8ZeroYTileBlkQk8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S);
               else
-                dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
+                dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S);
               static const int qkExpandEnv = getenv("AF3_QK8_EXPAND") ? atoi(getenv("AF3_QK8_EXPAND")) : 0;
               if (qkExpandEnv > 0)
-                pdlLaunch(qk8ExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)qk8, o16, 4 * Wd, heads, (const float*)W(B + ".qBias"), 1.f / QK8_S, (int)(qkExpandEnv > 1));
+                pdlLaunch(qk8ExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)qk8, o16, 4 * Wd, heads, (const float*)W(qBiasKey), 1.f / QK8_S, (int)(qkExpandEnv > 1));
               else { qkBlk = qk8; qkMustRun = true; }
             } else
             if (q8Tile == 3)      dgemm90::launchFp8ZeroYTileBlk<2, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
@@ -4347,16 +4442,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     if (kqNorm && krows) {
       if (Wd == 768)
-        kqNormVecK<T, 6><<<dim3((unsigned)krows, 2), std::is_same_v<T, half> ? 96u : 192u, 0, STREAM>>>(at(qkvg, 4 * Wd), W(B + ".qBias"), W(B + ".queryLayerNormScale"),
+        kqNormVecK<T, 6><<<dim3((unsigned)krows, 2), std::is_same_v<T, half> ? 96u : 192u, 0, STREAM>>>(at(qkvg, 4 * Wd), W(qBiasKey), W(B + ".queryLayerNormScale"),
           W(B + ".queryLayerNormOffset"), W(B + ".keyLayerNormScale"), W(B + ".keyLayerNormOffset"), 768);
       else if (Wd == 384)
-        kqNormVecK<T, 3><<<dim3((unsigned)krows, 2), 96, 0, STREAM>>>(at(qkvg, 4 * Wd), W(B + ".qBias"), W(B + ".queryLayerNormScale"),
+        kqNormVecK<T, 3><<<dim3((unsigned)krows, 2), 96, 0, STREAM>>>(at(qkvg, 4 * Wd), W(qBiasKey), W(B + ".queryLayerNormScale"),
           W(B + ".queryLayerNormOffset"), W(B + ".keyLayerNormScale"), W(B + ".keyLayerNormOffset"), 384);
       else if (Wd % 128 == 0 && Wd / 4 <= 1024)
-        kqNormVecK<T, 0><<<dim3((unsigned)krows, 2), Wd / 4, 0, STREAM>>>(at(qkvg, 4 * Wd), W(B + ".qBias"), W(B + ".queryLayerNormScale"),
+        kqNormVecK<T, 0><<<dim3((unsigned)krows, 2), Wd / 4, 0, STREAM>>>(at(qkvg, 4 * Wd), W(qBiasKey), W(B + ".queryLayerNormScale"),
           W(B + ".queryLayerNormOffset"), W(B + ".keyLayerNormScale"), W(B + ".keyLayerNormOffset"), Wd);
       else
-        kqNormK<T><<<dim3((unsigned)krows, 2), 256, 0, STREAM>>>(at(qkvg, 4 * Wd), W(B + ".qBias"), W(B + ".queryLayerNormScale"),
+        kqNormK<T><<<dim3((unsigned)krows, 2), 256, 0, STREAM>>>(at(qkvg, 4 * Wd), W(qBiasKey), W(B + ".queryLayerNormScale"),
           W(B + ".queryLayerNormOffset"), W(B + ".keyLayerNormScale"), W(B + ".keyLayerNormOffset"), Wd);
     }
     if (tok) {                  // this rank's k and v of this block into every other rank's, theirs into this one's
@@ -4388,20 +4483,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         // (the bias made before the steps - not refreshed by this block: its tiles may be asked for before the wait. Only behind
         // our QKV kernel: behind the library's - 522 tokens - +6 ms on an SXM)
         tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
-        if (qkvOnly) tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, reinterpret_cast<half*>(o8), n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
+        if (qkvOnly) tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, reinterpret_cast<half*>(o8), n, heads, NS, 1.f / sqrtf((float)D), W(qBiasKey));
         else flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
-                        1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+                        1.f / sqrtf((float)D), kqNorm ? nullptr : W(qBiasKey));
         tk90::TOK90_E8 = 0.f; tk90::TOK90_BIASPRE = false; tk90::TOK90_V256 = false;
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
       } else if (qkvOnly) {
         tk90::TOK90_BIASPRE = qkvEarly && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
-        tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
+        tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(qBiasKey));
         tk90::TOK90_BIASPRE = false;
       } else if (!shardedQ || sh::DROWS) {
         tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         tk90::TOK90_V256 = tokV256; tk90::TOK90_RAN = false;
         flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
-                        1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+                        1.f / sqrtf((float)D), kqNorm ? nullptr : W(qBiasKey));
         tk90::TOK90_BIASPRE = false; tk90::TOK90_V256 = false;
         if (tokV256 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to run V/256\n"); lfExit(1); }
       }
@@ -4425,7 +4520,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         mg::fence();
       }
     } else {
-      if (!kqNorm) addQBiasTK<T><<<blocks(rows * Wd), 256, 0, STREAM>>>(qkvg, W(B + ".qBias"), (int)rows, Wd);
+      if (!kqNorm) addQBiasTK<T><<<blocks(rows * Wd), 256, 0, STREAM>>>(qkvg, W(qBiasKey), (int)rows, Wd);
       for (int k = 0; k < NS; ++k) {               // the precise path one sample at a time
         T* qk = qkvg + (size_t)k * n * 4 * Wd; T* ok = o + (size_t)k * n * Wd;
         CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, n, n, D, &one, qk + Wd, cudaType<T>(), 4 * Wd, D,
