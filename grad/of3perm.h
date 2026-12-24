@@ -174,6 +174,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
         for (int k : ks) if (pdCentre[k]) pdAt[P.molTok[keep[k]]] = *pdCentre[k];
         double bd = BIG; int bs = -1; bool first = true;
         for (auto& [gs, ts] : gtSyms) {
+          if (used.count(gs)) continue;
           // the truth copy's centroid over its resolved centres at these positions, and the prediction's over the same
           double gc[3] = {0, 0, 0}, pc[3] = {0, 0, 0}, cnt = 0;
           for (int t : ts) {
@@ -185,8 +186,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
           }
           double d2 = BIG;
           if (cnt > 0) { d2 = 0; for (int q = 0; q < 3; ++q) { const double v = pc[q] / (cnt + 1e-4) - gc[q] / (cnt + 1e-4); d2 += v * v; } }
-          if (used.count(gs)) d2 = std::numeric_limits<double>::infinity();
-          if (first || d2 < bd) { bd = d2; bs = gs; first = false; }
+          if (first || (std::isfinite(d2) && (!std::isfinite(bd) || d2 < bd))) { bd = d2; bs = gs; first = false; }
         }
         used.insert(bs); perm[{e, s}] = bs; dists.push_back(bd);
       }
@@ -195,7 +195,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     for (double v : dists) if (v != BIG && std::isfinite(v)) { maxRes = std::max(maxRes, v); anyRes = true; }
     double sum = 0; for (double v : dists) sum += (v == BIG || !std::isfinite(v)) ? (anyRes ? maxRes + 1 : 1) : v;
     const double rmsd = std::sqrt(sum / std::max<size_t>(1, dists.size()));
-    if (rmsd < bestRmsd) { bestRmsd = rmsd; best = perm; }
+    if (best.empty() || rmsd < bestRmsd) { bestRmsd = rmsd; best = perm; }
   }
   // ---- the crop's tokens in the matched truth copies, and the prediction aligned onto them
   std::map<std::tuple<int, int, int>, int> gtTok;   // (entity, sym, position) -> token
