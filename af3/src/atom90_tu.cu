@@ -38,9 +38,19 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
   static const bool qkvPre = true;
   static const bool fullEnv = true;
   static const int twoCtaEnv = 1;
-  static const bool haccEnvTop = haccAllowed();
+  const bool haccEnvTop = haccAllowed();
   static const int smsQ = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
+#ifndef LF_ATOM_QKV2_WAVE
+#define LF_ATOM_QKV2_WAVE 1
+#endif
+#if LF_ATOM_QKV2_WAVE
+  // atomQkv90Ln2K runs 2 CTAs/SM (2*smsQ CTAs/wave) vs 1 CTA/SM for atomQkv90LnTK (NA=80).
+  const size_t w64 = (((size_t)A + 63) / 64 + (size_t)(2 * smsQ) - 1) / (size_t)(2 * smsQ);
+  const size_t w80 = (((size_t)A + 79) / 80 + (size_t)smsQ - 1) / (size_t)smsQ;
+  const bool qkv2WaveWin = (w64 < w80);
+#else
   const bool qkv2WaveWin = (((size_t)A + 63) / 64 + smsQ - 1) / smsQ * 64 < (((size_t)A + 79) / 80 + smsQ - 1) / smsQ * 80;
+#endif
   if (twoCtaEnv && tOn && qkvPre && haccEnvTop && !p.prevY && !p.prevAtt && A >= 64 &&
       (preNormed || (q1 > 0 && A == 5 * q1)) && (twoCtaEnv >= 2 || qkv2WaveWin)) {
     static const bool pdl = true;
@@ -107,7 +117,7 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
         const unsigned gridT = (unsigned)((A + NA - 1) / NA);
         static const bool pdl = true;
         static const bool s5Env = true;
-        static const bool haccEnv = haccAllowed();
+        const bool haccEnv = haccAllowed();
         const bool isS5 = s5Env && qkvPre && !preNormed && q1 > 0 && A == 5 * q1;
         if constexpr (NA == 80) {
           const bool useFull = fullEnv && qkvPre && ((A % NA) == 0) && (q1 >= NA / 16) && (((uintptr_t)p.qg & 15) == 0) && (((uintptr_t)p.kv & 15) == 0);
@@ -215,7 +225,7 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
         const unsigned gridT = (unsigned)((A + NA - 1) / NA);
         static const bool pdl = true;
         static const bool s5Env = true;
-        static const bool haccEnv = haccAllowed();
+        const bool haccEnv = haccAllowed();
         const bool useSact = !noResidual && (sactMode == 1 || (sactMode == 2 && NA == 80));
         if (useSact) {
           const bool isS5 = s5Env && regActEnv && q1 > 0 && A == 5 * q1;
