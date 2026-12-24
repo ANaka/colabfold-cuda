@@ -1466,6 +1466,11 @@ static int foldMain(int argc, char** argv) {
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
     const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
     const std::string msaDraw0 = MSA_DRAW;
+    // 🔴 THE SERVER'S OWN --seed IS AN EXPLICIT SEED, AND AN EXPLICIT SEED WINS OVER A JOB'S modelSeeds - as a cold
+    // fold's does (seedGiven above). Each job set seedGiven from its OWN flags alone, so `cf-af3 --batch=<file>
+    // --seed=1` (whose command's flags start the server) and `--serve --seed=1` folded a job with modelSeeds at the job's
+    // seed, with only the conformers at 1 (reported by Anthropic, testing OpenBind-0)
+    const bool seedGiven0 = seedGiven;
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
       MSA_DRAW = msaDraw0;
@@ -1505,7 +1510,7 @@ static int foldMain(int argc, char** argv) {
       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
       if (jobSeed && !jobSeeds) seedsArg.clear();      // (a job's --seed over the server's --seeds; both on the job: --seeds, as a cold fold has it)
-      seedGiven = jobSeed; seedNow = jobSeed ? seed : seedArg;
+      seedGiven = jobSeed || seedGiven0; seedNow = jobSeed ? seed : seedArg;
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};
       int seg = (int)M.segs.size();

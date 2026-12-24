@@ -104,6 +104,7 @@ struct ProcessSettings {
   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
   bool f32 = false;              // --f32 (left in argv for the port's parser): the float32 reference arm - no FP8 form
+  bool fp8OptIn = false;         // this port's FP8 forms are off unless --fp8 asks (BioEmu2), so --fp8 is one of its flags
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
@@ -124,7 +125,26 @@ inline void noteFastRetired() {
 }
 // A served job's precision flag, against its server's path (f32: started with --f32): 0 not one, 1 taken (it changes
 // nothing), -1 refused (said why). A job cannot switch the path: the weights and every buffer are laid out for it.
+inline bool fp8Tensor();
+// 🔴 ...AND A JOB'S --no-fp8, --fp8 AND --mem: the process's own flags, which a client (--server=) used to take out of its
+// OWN argv (processSettings) and so never sent - `cf-af3 --server=<dir> --no-fp8` folded with FP8 and said nothing
+// (reported by Anthropic). A client sends them now and the server answers here: taken where the server already folds
+// that way, refused by name where it does not (a job cannot switch it: the server's kernels and weights are chosen for
+// it), and --mem, a whole process's report, is the server's.
+inline int jobProcessFlag(const std::string& f) {
+  if (f == "--no-fp8") {
+    if (fp8Tensor()) { fprintf(stderr, "--no-fp8: this server folds with FP8 forms on this card - start one with --no-fp8 for this fold\n"); return -1; }
+    return 1;      // (the server's own --no-fp8, its --f32, or a card with no FP8 form: the fold it would be anyway)
+  }
+  if (f == "--fp8" && processSettingsHeld().fp8OptIn) {
+    if (proc().noFp8) { fprintf(stderr, "--fp8: this server folds without FP8 forms - start one with --fp8 for this fold\n"); return -1; }
+    return 1;
+  }
+  if (f == "--mem") { fprintf(stderr, "--mem: a report of the whole server's device memory - start the server with --mem\n"); return -1; }
+  return 0;
+}
 inline int jobPrecisionFlag(const std::string& f, bool f32) {
+  if (int p = jobProcessFlag(f)) return p;
   if (f == "--fast") { noteFastRetired(); return 1; }
   if (f != "--f32" && f != "--exact") return 0;   // (--exact: --f32's old name)
   if (!f32) { fprintf(stderr, "--f32: this server folds on the default path - start one with --f32 for this fold\n"); return -1; }
@@ -134,9 +154,15 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
   lf::canonicalWeightsArgs(argc, argv);
   ProcessSettings& s = processSettingsHeld();
   s.noFp8 = !fp8ByDefault;
+  s.fp8OptIn = !fp8ByDefault;
+  // a client (--server=<dir>) folds nothing itself: the process's flags are its job's, left in argv to be sent to the
+  // server, which takes or refuses each (jobProcessFlag)
+  bool client = false;
+  for (int i = 1; i < argc; ++i) client |= !strncmp(argv[i], "--server=", 9);
   int kept = 1;
   for (int i = 1; i < argc; ++i) {
-    if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
+    if (client && (!strcmp(argv[i], "--no-fp8") || !strcmp(argv[i], "--fp8") || !strcmp(argv[i], "--mem"))) argv[kept++] = argv[i];
+    else if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
     else if (!fp8ByDefault && !strcmp(argv[i], "--fp8")) s.noFp8 = false;
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
     else if (!strcmp(argv[i], "--fast")) noteFastRetired();
