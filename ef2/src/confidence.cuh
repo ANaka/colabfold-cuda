@@ -293,6 +293,23 @@ __global__ void tmRowsK(const float* tm, const int* asym, double* rows, int T) {
   }
   if (threadIdx.x == 0) { rows[2 * i] = s[0][0] / (T + 1e-8); rows[2 * i + 1] = s[1][0] / (c[0] + 1e-8); }
 }
+// tmRowsK's, rows [i0, i0 + gridDim.x) of a chunk tm holding those rows alone
+__global__ void tmRowsAtK(const float* tm, const int* asym, double* rows, int T, int i0) {
+  const int il = blockIdx.x, i = i0 + il;
+  __shared__ double s[2][256], c[256];
+  double sum = 0, isum = 0, icnt = 0;
+  for (int j = threadIdx.x; j < T; j += blockDim.x) {
+    double v = tm[(size_t)il * T + j]; sum += v;
+    if (asym[i] != asym[j]) { isum += v; icnt += 1; }
+  }
+  s[0][threadIdx.x] = sum; s[1][threadIdx.x] = isum; c[threadIdx.x] = icnt;
+  __syncthreads();
+  for (int o = blockDim.x / 2; o; o >>= 1) {
+    if (threadIdx.x < o) { s[0][threadIdx.x] += s[0][threadIdx.x + o]; s[1][threadIdx.x] += s[1][threadIdx.x + o]; c[threadIdx.x] += c[threadIdx.x + o]; }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) { rows[2 * i] = s[0][0] / (T + 1e-8); rows[2 * i + 1] = s[1][0] / (c[0] + 1e-8); }
+}
 // AlphaFold 3's INTERFACE TM term (cpp/featurise/ptm.h), what the chain-level scores are reduced from: each pair's
 // softmax against its chain pair's table (ptm::tables, d0 from the pair's own chains). logits [rows, bins] the pairs
 // r0 + r of the T x T; chainOf the dense chain index (ptm::Layout). ESMFold2's own pTM / ipTM stay on the global term
@@ -359,6 +376,9 @@ inline std::vector<float> pairChainsIptm(const ptm::Layout& L, const double* row
 #ifndef LF_EF2_CONF_SHARED
 #define LF_EF2_CONF_SHARED 1       // (build.sh ef2 --define=LF_EF2_CONF_SHARED=0: every sample builds it)
 #endif
+#ifndef LF_EF2_STREAM_PAE
+#define LF_EF2_STREAM_PAE 1        // (build.sh ef2 --define=LF_EF2_STREAM_PAE=0: materialise full [T, T, 64] PAE logits)
+#endif
 struct SharedConfPair {
   float* pair = nullptr; bool built = false;
   void prepare(int T, int C, int samples) {
@@ -378,6 +398,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   // z16Kept: EF2_Z16's trunk pair, kept on the device through the sampler (ef2.cu, where there was the room) - the
   // head builds its own pair over it in place; null where it is parked in PARK_HOST
   int C = (int)dimOf("f/confidence/sToZ", 1), Cs = (int)dimOf("f/confidence/poolingOutput", 1);
+  int pb = (int)dimOf("f/confidence/pae", 1);
   size_t P = (size_t)T * T;
   float* s = scratch<float>("cf.s", (size_t)T * Si);
   layerNorm(sInputs, s, T, Si, F("confidence/sInputsNorm/scale"), F("confidence/sInputsNorm/offset"));
@@ -400,13 +421,29 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   bool tight = !shared && shortPair(P, C) && !roomFor(2 * P * C * 4), inPlace = consume;
   const bool build = !shared || !shared->built;
   if (build) singles();                    // (after the room is measured, as before)
+  std::vector<int> asym(T);
+  CK(cudaMemcpy(asym.data(), Idev("asym_id"), (size_t)T * 4, cudaMemcpyDeviceToHost));
+  const double width = 32.0 / pb, d0 = 1.24 * cbrt(std::max(T, 19) - 15.0) - 1.8;
+  InterfaceTm it = interfaceTm(asym, pb, width);
+  struct FreeIt { InterfaceTm& it; ~FreeIt() { if (it.chainOf) cudaFree(it.chainOf); if (it.tables) cudaFree(it.tables); } } freeIt{it};
+  const int nc = it.L.nc();
+  const bool streamPae = LF_EF2_STREAM_PAE && !check;
+  float* paeD = nullptr; double* rowsD = nullptr; double* dRows = nullptr; double* dRowsGlobal = nullptr;
+  bool paeDone = false;
+  auto reducePaeChunk = [&](const float* paeChunk, float* tmChunk, float* tmIChunk, int i0, int b) {
+    const size_t p0 = (size_t)i0 * T, n = (size_t)b * T;
+    paeK<<<blocks(n), 256, 0, STREAM>>>(paeChunk, paeD + p0, tmChunk, n, pb, width, d0);
+    tmRowsAtK<<<(unsigned)b, 256, 0, STREAM>>>(tmChunk, Idev("asym_id"), rowsD, T, i0);
+    tmInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeChunk, tmIChunk, n, p0, T, pb, it.chainOf, nc, it.tables);
+    if (dRowsGlobal) tmChainRowsK<<<(unsigned)b, 256, nc * sizeof(double), STREAM>>>(tmChunk, it.chainOf, dRowsGlobal, T, nc, i0);
+    tmChainRowsK<<<(unsigned)b, 256, nc * sizeof(double), STREAM>>>(tmIChunk, it.chainOf, dRows, T, nc, i0);
+  };
   // EF2_Z16 (zTrunk null: the trunk's bf16 pair parked in PARK_HOST): the head's pair built a chunk of token rows at
   // a time - normalised, its single and distance terms added, the sum kept (bf16) as the residual -
   // into a bf16 stack its blocks run on in place; then a chunk at a time again, the residual added back, the pooling
-  // score, the row pooling and the PAE logits taken off the f32 rows. One bf16 pair on the card where the f32 head
-  // held one f32 pair beside the blocks' (the head was the next limit: 30 GB at 5,434 tokens)
+  // score, the row pooling and the PAE / TM reductions taken off the f32 rows without holding [P, pb] whole. One bf16
+  // pair on the card where the f32 head held one f32 pair beside the blocks' (the head was the next limit: 30 GB at 5,434 tokens)
   float* pooled16 = nullptr; float* paeL16 = nullptr;
-  int pb = (int)dimOf("f/confidence/pae", 1);
   if (!zTrunk) {
     if (!consume) { fprintf(stderr, "a parked bf16 trunk pair is read by the last confidence call only\n"); lfExit(1); }
     using B16 = __nv_bfloat16;
@@ -456,7 +493,19 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     PAIR16 = false;
     releaseScratch({ "ftri.", "ftr.", "trib." });
     pooled16 = scratch<float>("cf.pooled", (size_t)T * C);
-    paeL16 = scratch<float>("cf.pae", P * pb);
+    float* paeChunk = nullptr; float* tmChunk = nullptr; float* tmIChunk = nullptr;
+    if (streamPae) {
+      const size_t perPae = std::min(P, per);
+      paeD = scratch<float>("cf.paeOut", P);
+      rowsD = scratch<double>("cf.tmRows", (size_t)2 * T);
+      dRows = scratch<double>("cf.tmChainRows", (size_t)T * nc);
+      if (pairScores) dRowsGlobal = scratch<double>("cf.tmGlobalRows", (size_t)T * nc);
+      paeChunk = scratch<float>("cf.paeRows", perPae * pb);
+      tmChunk = scratch<float>("cf.tmRows1", perPae);
+      tmIChunk = scratch<float>("cf.tmInterfaceRows", perPae);
+    } else {
+      paeL16 = scratch<float>("cf.pae", P * pb);
+    }
     zc = scratch<float>("cf.zc", per * C); xn = scratch<float>("cf.xn", per * C);
     float* score = scratch<float>("cf.scoreRows", per);
     B16* rh = kept || keepPair ? nullptr : scratch<B16>("cf.residRows", per * C);
@@ -477,16 +526,20 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
       addK<<<blocks(n * C), 256, 0, STREAM>>>(zc, xn, n * C);
       gemm(zc, F("confidence/poolingAttention"), score, n, C, 1);
       rowPoolK<<<(unsigned)(n / T), 256, 0, STREAM>>>(zc, score, pooled16 + (p0 / T) * C, T, C);
+      float* paeDst = streamPae ? paeChunk : paeL16 + p0 * pb;
       if (M.has("f/confidence/paeNorm/scale")) {
         layerNorm(zc, xn, n, C, F("confidence/paeNorm/scale"), F("confidence/paeNorm/offset"));
-        gemm(xn, F("confidence/pae"), paeL16 + p0 * pb, n, C, pb);
-      } else gemm(zc, F("confidence/pae"), paeL16 + p0 * pb, n, C, pb);
+        gemm(xn, F("confidence/pae"), paeDst, n, C, pb);
+      } else gemm(zc, F("confidence/pae"), paeDst, n, C, pb);
+      if (streamPae) reducePaeChunk(paeChunk, tmChunk, tmIChunk, (int)(p0 / T), (int)(n / T));
     }
     CK(cudaStreamSynchronize(STREAM));
     if (keepPair) CK(cudaFree(stack));          // (the trunk pair untouched: the caller's)
     else if (kept) CK(cudaFree(resid));         // (a kept pair is the caller's, freed with z)
     else CK(cudaFree(stack));
-    releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.residRows", "cf.prodc", "cf.z16" });
+    releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.residRows", "cf.prodc", "cf.z16",
+                     "cf.paeRows", "cf.tmRows1", "cf.tmInterfaceRows" });
+    if (streamPae) paeDone = true;
   }
   float* z = shared ? shared->pair : !zTrunk ? nullptr : inPlace ? const_cast<float*>(zTrunk) : dalloc(P * C);
   if (zTrunk) {
@@ -572,25 +625,54 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   float* pa = scratch<float>("cf.pa", A);
   layerNorm(single, single, T, Cs, F("confidence/plddtNorm/scale"), F("confidence/plddtNorm/offset"));
   plddtAtomK<<<A, 64, 0, STREAM>>>(single, Idev("atom_to_token"), dSlot, F("confidence/plddtWeight"), pa, A, Cs, bins);
-  // PAE logits
-  float* paeL = paeL16 ? paeL16 : scratch<float>("cf.pae", P * pb);
-  if (paeL16) {}
-  else if (M.has("f/confidence/paeNorm/scale")) {
-    // the released heads LayerNorm the pair in front of the PAE projection (pae_ln); a chunk of rows at a time
-    size_t per = std::max<size_t>(1, std::min(P, ((size_t)64 << 20) / (4 * (size_t)C)));
-    float* zn = scratch<float>("cf.paeIn", per * C);
-    for (size_t p0 = 0; p0 < P; p0 += per) {
-      size_t n = std::min(per, P - p0);
-      layerNorm(z + p0 * C, zn, n, C, F("confidence/paeNorm/scale"), F("confidence/paeNorm/offset"));
-      gemm(zn, F("confidence/pae"), paeL + p0 * pb, n, C, pb);
+  // PAE logits and PAE / pTM / ipTM reductions
+  float* paeL = nullptr;
+  if (!paeDone) {
+    if (streamPae) {
+      const bool hasPaeNorm = M.has("f/confidence/paeNorm/scale");
+      const int rb = std::min<int>(T, (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * (size_t)(hasPaeNorm ? C : pb) * 4)));
+      const size_t per = (size_t)rb * T;
+      paeD = scratch<float>("cf.paeOut", P);
+      rowsD = scratch<double>("cf.tmRows", (size_t)2 * T);
+      dRows = scratch<double>("cf.tmChainRows", (size_t)T * nc);
+      if (pairScores) dRowsGlobal = scratch<double>("cf.tmGlobalRows", (size_t)T * nc);
+      float* paeChunk = scratch<float>("cf.paeRows", per * pb);
+      float* tmChunk = scratch<float>("cf.tmRows1", per);
+      float* tmIChunk = scratch<float>("cf.tmInterfaceRows", per);
+      float* zn = hasPaeNorm ? scratch<float>("cf.paeIn", per * C) : nullptr;
+      for (int i0 = 0; i0 < T; i0 += rb) {
+        const int b = std::min(rb, T - i0);
+        const size_t p0 = (size_t)i0 * T, n = (size_t)b * T;
+        if (hasPaeNorm) {
+          layerNorm(z + p0 * C, zn, n, C, F("confidence/paeNorm/scale"), F("confidence/paeNorm/offset"));
+          gemm(zn, F("confidence/pae"), paeChunk, n, C, pb);
+        } else {
+          gemm(z + p0 * C, F("confidence/pae"), paeChunk, n, C, pb);
+        }
+        reducePaeChunk(paeChunk, tmChunk, tmIChunk, i0, b);
+      }
+      if (tight) releaseScratch({ "cf.paeIn", "cf.paeRows", "cf.tmRows1", "cf.tmInterfaceRows" });
+      paeDone = true;
+    } else {
+      paeL = paeL16 ? paeL16 : scratch<float>("cf.pae", P * pb);
+      if (paeL16) {}
+      else if (M.has("f/confidence/paeNorm/scale")) {
+        // the released heads LayerNorm the pair in front of the PAE projection (pae_ln); a chunk of rows at a time
+        size_t per = std::max<size_t>(1, std::min(P, ((size_t)64 << 20) / (4 * (size_t)C)));
+        float* zn = scratch<float>("cf.paeIn", per * C);
+        for (size_t p0 = 0; p0 < P; p0 += per) {
+          size_t n = std::min(per, P - p0);
+          layerNorm(z + p0 * C, zn, n, C, F("confidence/paeNorm/scale"), F("confidence/paeNorm/offset"));
+          gemm(zn, F("confidence/pae"), paeL + p0 * pb, n, C, pb);
+        }
+      } else {
+        gemm(z, F("confidence/pae"), paeL, P, C, pb);
+      }
     }
-  } else {
-    gemm(z, F("confidence/pae"), paeL, P, C, pb);
   }
   Confidence out;
   out.plddtAtom = download(pa, A);
   std::vector<float> mask_ = download(W("atom_mask"), A);
-  std::vector<int> asym(T); CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
   out.plddtToken.assign(T, 0.f);
   std::vector<float> cnt(T, 0.f);
   double wsum = 0, wtot = 0;
@@ -602,27 +684,25 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   out.meanPlddt = wsum / (wtot + 1e-8);
   // PAE and pTM / ipTM, on the device (the logits were 17 MB to download at 261 tokens and 4.4 M
   // exponentials on the host: 50 of the head's 62 ms)
-  double width = 32.0 / pb, d0 = 1.24 * cbrt(std::max(T, 19) - 15.0) - 1.8;
-  float* paeD = scratch<float>("cf.paeOut", P); float* tmD = scratch<float>("cf.tm", P);
-  double* rowsD = scratch<double>("cf.tmRows", (size_t)2 * T);
-  paeK<<<blocks(P), 256, 0, STREAM>>>(paeL, paeD, tmD, P, pb, width, d0);
-  tmRowsK<<<T, 256, 0, STREAM>>>(tmD, Idev("asym_id"), rowsD, T);
-  out.pae = download(paeD, P);
-  {   // the chain-level scores' sums, off AF3's interface term (the global one is pTM's and ipTM's, ESM's)
-    InterfaceTm it = interfaceTm(asym, pb, width);
-    const int nc = it.L.nc();
+  if (!paeDone) {
+    paeD = scratch<float>("cf.paeOut", P);
+    float* tmD = scratch<float>("cf.tm", P);
+    rowsD = scratch<double>("cf.tmRows", (size_t)2 * T);
+    paeK<<<blocks(P), 256, 0, STREAM>>>(paeL, paeD, tmD, P, pb, width, d0);
+    tmRowsK<<<T, 256, 0, STREAM>>>(tmD, Idev("asym_id"), rowsD, T);
     float* tmI = scratch<float>("cf.tmInterface", P);
     tmInterfaceK<<<blocks(P), 256, 0, STREAM>>>(paeL, tmI, P, 0, T, pb, it.chainOf, nc, it.tables);
-    double* dRows = scratch<double>("cf.tmChainRows", (size_t)T * nc);
+    dRows = scratch<double>("cf.tmChainRows", (size_t)T * nc);
     if (pairScores) {
       tmChainRowsK<<<T, 256, nc * sizeof(double), STREAM>>>(tmD, it.chainOf, dRows, T, nc, 0);
       out.pairChainsIptm = pairChainsIptm(it.L, dRows);
     }
     tmChainRowsK<<<T, 256, nc * sizeof(double), STREAM>>>(tmI, it.chainOf, dRows, T, nc, 0);
-    out.tmChainRows.resize((size_t)T * nc);
-    CK(cudaMemcpy(out.tmChainRows.data(), dRows, out.tmChainRows.size() * 8, cudaMemcpyDeviceToHost));
-    CK(cudaFree(it.chainOf)); CK(cudaFree(it.tables));
   }
+  out.pae = download(paeD, P);
+  if (paeDone && pairScores) out.pairChainsIptm = pairChainsIptm(it.L, dRowsGlobal);
+  out.tmChainRows.resize((size_t)T * nc);
+  CK(cudaMemcpy(out.tmChainRows.data(), dRows, out.tmChainRows.size() * 8, cudaMemcpyDeviceToHost));
   out.atomToken = a2t; out.atomMask = mask_;
   std::vector<double> rows(2 * T);
   CK(cudaMemcpy(rows.data(), rowsD, rows.size() * 8, cudaMemcpyDeviceToHost));
