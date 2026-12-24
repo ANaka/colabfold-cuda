@@ -2458,7 +2458,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
     // samples, the token attention's 4,800 calls 1,542 -> 1,477 ms at 1,348 tokens, 1,823 -> 1,656 at 1,490, 2,139 -> 1,952
     // at 1,591, 2,731 -> 2,540 at 1,838, 4,880 -> 4,369 at 2,455; behind below (944 -> 975 at 1,033, 317 -> 330 at 536,
     // 87 -> 102 at 228). Four warps of two tiles each: two-warp, 64-key, one-tile, two-row and non-speculative forms were slower
-    const int tok2rMin = (LF_TOK2R_SM12 > 0 && rows > 1 && (ccOf() == 120 || ccOf() == 121)) ? LF_TOK2R_SM12 : 1280;
+    const int tok2rMin = (LF_TOK2R_SM12 > 0 && rows > 1 && (ccOf() == 89 || ccOf() == 120 || ccOf() == 121)) ? LF_TOK2R_SM12 : 1280;
     if (n >= tok2rMin && !mask && !FLASH_QHI && r0 == 0 && !tr && !flashRegStaged() && warps == 4 &&
         fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>())) {
       flashGrid2RRun<48, 4, 48, 2, 1, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
