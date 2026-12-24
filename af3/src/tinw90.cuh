@@ -36,6 +36,7 @@ struct Params {
   const __nv_bfloat16* pair;
   const float* lnSc;
   const float* lnOf;
+  int idle;                  // the last weight tiles (32 planes each, an even count) of the projection to leave out: planes no one reads (liveunits.cuh)
 };
 
 struct PlaneParams : Params {
@@ -452,7 +453,8 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
   using L = Lay16<C>;
   constexpr int KS = L::KS, K16 = L::K16, NT = L::NT, SLOT = L::SLOT;
   constexpr bool SPLIT_K = L::SPLIT_K;
-  constexpr int SLOTS_PER_IT = (SPLIT_K ? 2 : 1) * (NT + 1);
+  const int NTL = NT - p.idle, LIVE = C / 32 - p.idle;            // (the weight tiles read, and those of them that are planes)
+  const int SLOTS_PER_IT = (SPLIT_K ? 2 : 1) * (NTL + 1);
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + 2 * SLOT + 32768);
   uint64_t* empty = full + 2;
@@ -481,7 +483,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
           }
         }
         barExpect(full + s, (uint32_t)(nsl * 16384));
-        int row = col ? (col - 1) : ((int)blockIdx.x + it * (int)gridDim.x);
+        int row = col ? (col - 1 < LIVE ? col - 1 : col - 1 + p.idle) : ((int)blockIdx.x + it * (int)gridDim.x);
 #pragma unroll
         for (int k = 0; k < L::SLOT_KS; ++k) {
           if (k < nsl) {
@@ -591,8 +593,9 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
       barSync(1 + wg);
       if (lane == 0) barArrive(empty + s0);
 #pragma unroll 1
-      for (int t = 0; t < NT; ++t) {
-        const int idx = seq + 1 + t, s = idx & 1;
+      for (int tt = 0; tt < NTL; ++tt) {
+        const int t = tt < LIVE ? tt : tt + p.idle;
+        const int idx = seq + 1 + tt, s = idx & 1;
         barWait(full + s, (idx >> 1) & 1);
         if constexpr (HACC) {
           uint32_t accH[32];
@@ -680,8 +683,9 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
       }
       }
 #pragma unroll 1
-      for (int t = 0; t < NT; ++t) {
-        const int idx0 = seq + 2 + 2 * t, s0 = idx0 & 1;
+      for (int tt = 0; tt < NTL; ++tt) {
+        const int t = tt < LIVE ? tt : tt + p.idle;
+        const int idx0 = seq + 2 + 2 * tt, s0 = idx0 & 1;
         const int idx1 = idx0 + 1, s1 = idx1 & 1;
         if constexpr (HACC) {
           uint32_t accH[32];
@@ -780,7 +784,8 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
   using L = Lay16PP<C>;
   constexpr int KS = L::KS, K16 = L::K16, NT = L::NT, SLOT = L::SLOT, NSLOT = L::NSLOT;
   constexpr bool SPLIT_K = L::SPLIT_K;
-  constexpr int SLOTS_PER_IT = (SPLIT_K ? 2 : 1) * (NT + 1);
+  const int NTL = NT - p.idle, LIVE = C / 32 - p.idle;            // (the weight tiles read, and those of them that are planes)
+  const int SLOTS_PER_IT = (SPLIT_K ? 2 : 1) * (NTL + 1);
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full  = reinterpret_cast<uint64_t*>(smem + NSLOT * SLOT + 32768);
   uint64_t* empty = full + NSLOT;
@@ -821,7 +826,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
           continue;
         }
         barExpect(full + s, (uint32_t)(nsl * 16384));
-        const int row = col - 1;
+        const int row = col - 1 < LIVE ? col - 1 : col - 1 + p.idle;
 #pragma unroll
         for (int k = 0; k < L::SLOT_KS; ++k) {
           if (k < nsl) {
@@ -942,8 +947,9 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
       barSync(1 + wg);
       arriveEmpty(s0);
 #pragma unroll 1
-      for (int t = 0; t < NT; ++t) {
-        const int idx = seq + 1 + t, s = idx % NSLOT;
+      for (int tt = 0; tt < NTL; ++tt) {
+        const int t = tt < LIVE ? tt : tt + p.idle;
+        const int idx = seq + 1 + tt, s = idx % NSLOT;
         if constexpr (ORD) { barWait(order + wg, ordStep & 1); }
         barWait(full + s, (idx / NSLOT) & 1);
         if constexpr (HACC) {
@@ -1001,8 +1007,9 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
       barSync(1 + wg);
       arriveEmpty(s0); arriveEmpty(s1);
 #pragma unroll 1
-      for (int t = 0; t < NT; ++t) {
-        const int idx0 = seq + 2 + 2 * t, k0s = idx0 % NSLOT;
+      for (int tt = 0; tt < NTL; ++tt) {
+        const int t = tt < LIVE ? tt : tt + p.idle;
+        const int idx0 = seq + 2 + 2 * tt, k0s = idx0 % NSLOT;
         const int idx1 = idx0 + 1,        k1s = idx1 % NSLOT;
         float acc[64];
         if constexpr (ORD) { barWait(order + wg, ordStep & 1); }
@@ -1044,7 +1051,7 @@ inline bool enabled16() {
 
 template <int C>
 inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
-                  const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr) {
+                  const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C) {
   static_assert(C == 320 || C == 384 || C == 448, "tinw90::run16 supports C=320/384/448");
   using L = Lay16<C>;
   const size_t pp = (size_t)np * np;
@@ -1060,7 +1067,7 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
   if (x) d.mx = input(x, pp);
   d.mw = input(w, (size_t)L::NT * 128);
   d.ma = plane(a); d.mb = plane(b);
-  d.pair = pairBf; d.lnSc = lnSc; d.lnOf = lnOf;
+  d.pair = pairBf; d.lnSc = lnSc; d.lnOf = lnOf; d.idle = (C - live) / 32;
   d.mask = mask; d.t2 = t2; d.n = n; d.np = np; d.pp = pp; d.T = tr; d.rowTiles = (int)((pp + 127) / 128);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (pairBf) {
@@ -1618,6 +1625,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ 
   using namespace tr90;
   using L = Lay8_256<C>;
   constexpr int KC = L::KC, NT = L::NT, N256 = L::N256, W_STG = L::W_STG, NSL64 = C / 64;
+  const int idle2 = p.idle / 2, NL = N256 - idle2, LIVE = C / 64 - idle2;      // (the pairs of weight tiles read, and those of them that are planes)
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
   uint8_t* sW  = smem + L::W_O;
@@ -1638,7 +1646,8 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ 
     if (tid == 0) {
       int wIdx = 0;
       for (int it = 0; it < count; ++it) {
-        for (int pt = 0; pt < N256; ++pt) {
+        for (int pp = 0; pp < NL; ++pp) {
+          const int pt = pp < LIVE ? pp : pp + idle2;
 #pragma unroll
           for (int ks = 0; ks < KC; ++ks) {
             const int st = wIdx % W_STG, cyc = wIdx / W_STG;
@@ -1738,7 +1747,8 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ 
     barSync(1 + wg);
 
 #pragma unroll 1
-    for (int pt = 0; pt < N256; ++pt) {
+    for (int pp = 0; pp < NL; ++pp) {
+          const int pt = pp < LIVE ? pp : pp + idle2;
       float acc[128];
       int prevSt = -1;
 #pragma unroll
@@ -1787,6 +1797,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
   using namespace tr90;
   using L = Lay8_256<C>;
   constexpr int KC = L::KC, NT = L::NT, N256 = L::N256, W_STG = L::W_STG, NSL64 = C / 64;
+  const int idle2 = p.idle / 2, NL = N256 - idle2, LIVE = C / 64 - idle2;      // (the pairs of weight tiles read, and those of them that are planes)
   constexpr bool ODD = (NT & 1) != 0;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
@@ -1812,7 +1823,8 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
       barArrive(order + 0);
       int wIdx = 0;
       for (int it = 0; it < count; ++it) {
-        for (int pt = 0; pt < N256; ++pt) {
+        for (int pp = 0; pp < NL; ++pp) {
+          const int pt = pp < LIVE ? pp : pp + idle2;
           const bool oddLast = ODD && (pt == N256 - 1);
 #pragma unroll
           for (int ks = 0; ks < KC; ++ks) {
@@ -1925,7 +1937,8 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
     barSync(1 + wg);
 
 #pragma unroll 1
-    for (int pt = 0; pt < N256; ++pt) {
+    for (int pp = 0; pp < NL; ++pp) {
+          const int pt = pp < LIVE ? pp : pp + idle2;
       barWait(order + wg, ordStep & 1);
       if constexpr (ODD) {
         if (pt == N256 - 1) {
@@ -2103,15 +2116,15 @@ void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, int NT, boo
 void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
                    const Params& p, const PlaneParams* dp, cudaStream_t stream);
 void tu_run16(int C, const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr,
-              const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, cudaStream_t stream);
+              const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, int live, cudaStream_t stream);
 inline bool enabled16() {
   static const bool on = hopperKernels() && !fp8TriHopper();
   return on;
 }
 template <int C>
 inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
-                  const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr) {
-  tu_run16(C, x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, STREAM);
+                  const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C) {
+  tu_run16(C, x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, STREAM);
 }
 #endif
 
@@ -2132,7 +2145,7 @@ inline uint8_t* plane(size_t pp) {
 template <int C>
 inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const float* mask, void* a, void* b, half* t2,
                 int n, int np, size_t cs, bool tr, bool e8,
-                const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr) {
+                const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C) {
   if (!enabled() || (C != 320 && C != 384 && C != 448 && C != 512)) return false;
   using LY = Lay<C>;
   const size_t pp = (size_t)np * np, rowTiles = (pp + 63) / 64, ppAlloc = rowTiles * 64;
@@ -2159,7 +2172,7 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
   p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, { (uint64_t)C, (uint64_t)LY::NT * 128, 1 }, { (uint64_t)C, (uint64_t)LY::NT * 128 * C }, { 128, 128, 1 },
                     CU_TENSOR_MAP_SWIZZLE_128B);
   p.mask = mask; p.a = a; p.b = b; p.t2 = t2; p.n = n; p.np = np; p.pp = (long long)pp; p.cs = (long long)cs; p.rowTiles = (int)rowTiles;
-  p.mxBits = w8.second; p.T = tr; p.pair = pairBf; p.lnSc = lnSc; p.lnOf = lnOf;
+  p.mxBits = w8.second; p.T = tr; p.pair = pairBf; p.lnSc = lnSc; p.lnOf = lnOf; p.idle = (C - live) / 32;      // (tinw90Fp8K256* alone leave them out)
   if (use256) {
     if constexpr (C == 320 || C == 384 || C == 448) {
       static const bool usePP = true;

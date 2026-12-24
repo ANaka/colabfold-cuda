@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <algorithm>
+#include <numeric>
 #include <chrono>
 #include <cmath>
 #include <cstdio>

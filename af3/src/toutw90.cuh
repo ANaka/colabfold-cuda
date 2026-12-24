@@ -50,6 +50,7 @@ struct Params {
   __nv_bfloat16* pPtr;    // bf16 [L][L][C]   (for Zero-SMEM LDG.128/STG.128 epilogue)
   int L, Lp, tilesRow, tiles;
   float scA;              // e4m3 activation scale (default 16.f)
+  int slabs;              // the 64-plane slabs of the product to read (the LIVE forms): the planes past them are zero, with no weight
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -636,7 +637,7 @@ __device__ __forceinline__ void epilogueFinishH(
 
 #endif
 
-template <int C, bool HACC = false>
+template <int C, bool HACC = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
 toutW90F16R2K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -659,6 +660,7 @@ toutW90F16R2K(const __grid_constant__ Params p) {
 
   const int tid = threadIdx.x, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m = lane >> 3, r8 = lane & 7, g = lane >> 2, q = lane & 3;
+  const int N = LIVE ? p.slabs : NSL;          // (the slabs read: every one, or the live ones)
   const int tile = (int)blockIdx.x;
   if (tile >= p.tiles) return;
   const int myI = tile / p.tilesRow, myJ0 = (tile % p.tilesRow) * 64;
@@ -670,7 +672,7 @@ toutW90F16R2K(const __grid_constant__ Params p) {
     for (int s = 0; s < W_RING; ++s) { mbar_init(bW + s, 1); }
     fence_barrier_init();
     mbar_expect(bP + 0, 8192); tma_load_3d(sProd,        &p.mprod, bP + 0, myJ0, myI, 0);
-    mbar_expect(bP + 1, 8192); tma_load_3d(sProd + 8192, &p.mprod, bP + 1, myJ0, myI, 64);
+    if (N > 1) { mbar_expect(bP + 1, 8192); tma_load_3d(sProd + 8192, &p.mprod, bP + 1, myJ0, myI, 64); }
   }
   __syncthreads();
 
@@ -679,6 +681,7 @@ toutW90F16R2K(const __grid_constant__ Params p) {
   float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
   for (int sl = 0; sl < NSL; ++sl) {
+    if (LIVE && sl >= N) break;
     const int cur = sl & 1, ph = (sl >> 1) & 1;
     mbar_wait(bP + cur, ph);
     const uint32_t slabP = sP_u + (uint32_t)(cur * 8192);
@@ -700,7 +703,7 @@ toutW90F16R2K(const __grid_constant__ Params p) {
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
     __syncthreads();
-    if (tid == 0 && sl + 2 < NSL) {
+    if (tid == 0 && sl + 2 < N) {
       mbar_expect(bP + cur, 8192);
       tma_load_3d(sProd + cur * 8192, &p.mprod, bP + cur, myJ0, myI, (sl + 2) * 64);
     }
@@ -716,6 +719,7 @@ toutW90F16R2K(const __grid_constant__ Params p) {
 
 #pragma unroll
   for (int sl = 0; sl < NSL; ++sl) {
+    if (LIVE && sl >= N) break;
     const uint32_t slabA = sA_u + (uint32_t)(sl * 8192);
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
@@ -742,8 +746,9 @@ toutW90F16R2K(const __grid_constant__ Params p) {
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < W_RING; ++s) {
+      if (LIVE && s >= 2 * N) break;
       mbar_expect(bW + s, W_STG);
-      tma_load_2d(sW + s * W_STG, &p.mw, bW + s, s * 64, 0);
+      tma_load_2d(sW + s * W_STG, &p.mw, bW + s, (s % N) * 64, (s / N) * BN);
     }
   }
 #pragma unroll
@@ -758,16 +763,17 @@ toutW90F16R2K(const __grid_constant__ Params p) {
       }
 #pragma unroll
       for (int ks = 1; ks < NSL; ++ks) {
+        if (LIVE && ks >= N) break;
         const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
         mbar_wait(bW + cur, ph);
         stepF16NH<BN, 1>(acc, sA_u + (uint32_t)(ks * 8192), sW_u + (uint32_t)(cur * W_STG));
         const int oldT = wTick - (W_RING - 1), nxtT = oldT + W_RING;
-        if (ks >= (W_RING - 1) && (nxtT / NSL) < 2) {
+        if (ks >= (W_RING - 1) && (nxtT / N) < 2) {
           if constexpr (W_RING == 3) { wgmma_wait<2>(); } else { wgmma_wait<1>(); }
           if (tid == 0) {
             const int rslot = oldT % W_RING;
             mbar_expect(bW + rslot, W_STG);
-            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % N) * 64, (nxtT / N) * BN);
           }
         }
         ++wTick;
@@ -778,11 +784,12 @@ toutW90F16R2K(const __grid_constant__ Params p) {
       if (nb == 0 && tid == 0) {
 #pragma unroll
         for (int e = W_RING - 1; e >= 1; --e) {
+          if (LIVE && e > N) continue;
           const int oldT = wTick - e, nxtT = oldT + W_RING;
-          if ((nxtT / NSL) < 2) {
+          if ((nxtT / N) < 2) {
             const int rslot = oldT % W_RING;
             mbar_expect(bW + rslot, W_STG);
-            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % N) * 64, (nxtT / N) * BN);
           }
         }
       }
@@ -797,16 +804,17 @@ toutW90F16R2K(const __grid_constant__ Params p) {
       }
 #pragma unroll
       for (int ks = 1; ks < NSL; ++ks) {
+        if (LIVE && ks >= N) break;
         const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
         mbar_wait(bW + cur, ph);
         stepF16N<BN, 1>(acc, sA_u + (uint32_t)(ks * 8192), sW_u + (uint32_t)(cur * W_STG));
         const int oldT = wTick - (W_RING - 1), nxtT = oldT + W_RING;
-        if (ks >= (W_RING - 1) && (nxtT / NSL) < 2) {
+        if (ks >= (W_RING - 1) && (nxtT / N) < 2) {
           if constexpr (W_RING == 3) { wgmma_wait<2>(); } else { wgmma_wait<1>(); }
           if (tid == 0) {
             const int rslot = oldT % W_RING;
             mbar_expect(bW + rslot, W_STG);
-            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % N) * 64, (nxtT / N) * BN);
           }
         }
         ++wTick;
@@ -817,11 +825,12 @@ toutW90F16R2K(const __grid_constant__ Params p) {
       if (nb == 0 && tid == 0) {
 #pragma unroll
         for (int e = W_RING - 1; e >= 1; --e) {
+          if (LIVE && e > N) continue;
           const int oldT = wTick - e, nxtT = oldT + W_RING;
-          if ((nxtT / NSL) < 2) {
+          if ((nxtT / N) < 2) {
             const int rslot = oldT % W_RING;
             mbar_expect(bW + rslot, W_STG);
-            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % N) * 64, (nxtT / N) * BN);
           }
         }
       }
@@ -832,7 +841,7 @@ toutW90F16R2K(const __grid_constant__ Params p) {
 }
 
 
-template <int C, bool HACC = false>
+template <int C, bool HACC = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
 toutW90F16R3K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -856,6 +865,7 @@ toutW90F16R3K(const __grid_constant__ Params p) {
 
   const int tid = threadIdx.x, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m = lane >> 3, r8 = lane & 7, g = lane >> 2, q = lane & 3;
+  const int N = LIVE ? p.slabs : NSL;          // (the slabs read: every one, or the live ones)
   const int tile = (int)blockIdx.x;
   if (tile >= p.tiles) return;
   const int myI = tile / p.tilesRow, myJ0 = (tile % p.tilesRow) * 64;
@@ -867,7 +877,7 @@ toutW90F16R3K(const __grid_constant__ Params p) {
     for (int s = 0; s < W_RING; ++s) { mbar_init(bW + s, 1); }
     fence_barrier_init();
     mbar_expect(bP + 0, 8192); tma_load_3d(sProd,        &p.mprod, bP + 0, myJ0, myI, 0);
-    mbar_expect(bP + 1, 8192); tma_load_3d(sProd + 8192, &p.mprod, bP + 1, myJ0, myI, 64);
+    if (N > 1) { mbar_expect(bP + 1, 8192); tma_load_3d(sProd + 8192, &p.mprod, bP + 1, myJ0, myI, 64); }
   }
   __syncthreads();
 
@@ -876,6 +886,7 @@ toutW90F16R3K(const __grid_constant__ Params p) {
   float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
   for (int sl = 0; sl < NSL; ++sl) {
+    if (LIVE && sl >= N) break;
     const int cur = sl & 1, ph = (sl >> 1) & 1;
     mbar_wait(bP + cur, ph);
     const uint32_t slabP = sP_u + (uint32_t)(cur * 8192);
@@ -898,10 +909,10 @@ toutW90F16R3K(const __grid_constant__ Params p) {
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
     __syncthreads();
     if (tid == 0) {
-      if (sl + 2 < NSL) {
+      if (sl + 2 < N) {
         mbar_expect(bP + cur, 8192);
         tma_load_3d(sProd + cur * 8192, &p.mprod, bP + cur, myJ0, myI, (sl + 2) * 64);
-      } else if (sl == NSL - 1) {
+      } else if (sl == N - 1) {
         mbar_expect(bW + 0, W_STG);
         tma_load_2d(sW, &p.mw, bW + 0, 0, 0);
       }
@@ -918,6 +929,7 @@ toutW90F16R3K(const __grid_constant__ Params p) {
 
 #pragma unroll
   for (int sl = 0; sl < NSL; ++sl) {
+    if (LIVE && sl >= N) break;
     const uint32_t slabA = sA_u + (uint32_t)(sl * 8192);
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
@@ -944,8 +956,9 @@ toutW90F16R3K(const __grid_constant__ Params p) {
   if (tid == 0) {
 #pragma unroll
     for (int s = 1; s < W_RING; ++s) {
+      if (LIVE && s >= 2 * N) break;
       mbar_expect(bW + s, W_STG);
-      tma_load_2d(sW + s * W_STG, &p.mw, bW + s, s * 64, 0);
+      tma_load_2d(sW + s * W_STG, &p.mw, bW + s, (s % N) * 64, (s / N) * BN);
     }
   }
 #pragma unroll
@@ -959,21 +972,23 @@ toutW90F16R3K(const __grid_constant__ Params p) {
         stepF16NH<BN, 0>(acc, sA_u, sW_u + (uint32_t)(cur * W_STG));
         ++wTick;
       }
+      if (LIVE && N == 1) { epiloguePreloadR0<C, false, true>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q); }
 #pragma unroll
       for (int ks = 1; ks < NSL; ++ks) {
-        if (ks == NSL - 1) {
+        if (LIVE && ks >= N) break;
+        if (ks == N - 1) {
           epiloguePreloadR0<C, false, true>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
         }
         const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
         mbar_wait(bW + cur, ph);
         stepF16NH<BN, 1>(acc, sA_u + (uint32_t)(ks * 8192), sW_u + (uint32_t)(cur * W_STG));
         const int oldT = wTick - (W_RING - 1), nxtT = oldT + W_RING;
-        if (ks >= (W_RING - 1) && (nxtT / NSL) < 2) {
+        if (ks >= (W_RING - 1) && (nxtT / N) < 2) {
           if constexpr (W_RING == 3) { wgmma_wait<2>(); } else { wgmma_wait<1>(); }
           if (tid == 0) {
             const int rslot = oldT % W_RING;
             mbar_expect(bW + rslot, W_STG);
-            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % N) * 64, (nxtT / N) * BN);
           }
         }
         ++wTick;
@@ -982,11 +997,12 @@ toutW90F16R3K(const __grid_constant__ Params p) {
       if (nb == 0 && tid == 0) {
 #pragma unroll
         for (int e = W_RING - 1; e >= 1; --e) {
+          if (LIVE && e > N) continue;
           const int oldT = wTick - e, nxtT = oldT + W_RING;
-          if ((nxtT / NSL) < 2) {
+          if ((nxtT / N) < 2) {
             const int rslot = oldT % W_RING;
             mbar_expect(bW + rslot, W_STG);
-            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % N) * 64, (nxtT / N) * BN);
           }
         }
       }
@@ -999,21 +1015,23 @@ toutW90F16R3K(const __grid_constant__ Params p) {
         stepF16N<BN, 0>(acc, sA_u, sW_u + (uint32_t)(cur * W_STG));
         ++wTick;
       }
+      if (LIVE && N == 1) { epiloguePreloadR0<C, false, true>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q); }
 #pragma unroll
       for (int ks = 1; ks < NSL; ++ks) {
-        if (ks == NSL - 1) {
+        if (LIVE && ks >= N) break;
+        if (ks == N - 1) {
           epiloguePreloadR0<C, false, true>(t20, p0, p.t2Ptr, p.pPtr, myI, r0, p.L, p.Lp, nb * BN, q);
         }
         const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
         mbar_wait(bW + cur, ph);
         stepF16N<BN, 1>(acc, sA_u + (uint32_t)(ks * 8192), sW_u + (uint32_t)(cur * W_STG));
         const int oldT = wTick - (W_RING - 1), nxtT = oldT + W_RING;
-        if (ks >= (W_RING - 1) && (nxtT / NSL) < 2) {
+        if (ks >= (W_RING - 1) && (nxtT / N) < 2) {
           if constexpr (W_RING == 3) { wgmma_wait<2>(); } else { wgmma_wait<1>(); }
           if (tid == 0) {
             const int rslot = oldT % W_RING;
             mbar_expect(bW + rslot, W_STG);
-            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % N) * 64, (nxtT / N) * BN);
           }
         }
         ++wTick;
@@ -1022,11 +1040,12 @@ toutW90F16R3K(const __grid_constant__ Params p) {
       if (nb == 0 && tid == 0) {
 #pragma unroll
         for (int e = W_RING - 1; e >= 1; --e) {
+          if (LIVE && e > N) continue;
           const int oldT = wTick - e, nxtT = oldT + W_RING;
-          if ((nxtT / NSL) < 2) {
+          if ((nxtT / N) < 2) {
             const int rslot = oldT % W_RING;
             mbar_expect(bW + rslot, W_STG);
-            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % NSL) * 64, (nxtT / NSL) * BN);
+            tma_load_2d(sW + rslot * W_STG, &p.mw, bW + rslot, (nxtT % N) * 64, (nxtT / N) * BN);
           }
         }
       }
@@ -1571,7 +1590,7 @@ toutW90Fp8V2K(const __grid_constant__ Params p) {
 // =========================================================================
 // FP8 e4m3 wide-pair triangle output (CTA_SM=2, 112 KB SMEM at C=512, 104 KB at C=384)
 // =========================================================================
-template <int C, bool T2_E8 = false>
+template <int C, bool T2_E8 = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
 toutW90Fp8K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1609,6 +1628,7 @@ toutW90Fp8K(const __grid_constant__ Params p) {
 
   const int tid = threadIdx.x, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m = lane >> 3, r8 = lane & 7, g = lane >> 2, q = lane & 3;
+  const int N = LIVE ? p.slabs : NSL, N8 = LIVE ? (p.slabs + 1) / 2 : NSL8;          // (the slabs read: every one, or the live ones)
   const int tile = (int)blockIdx.x;
   if (tile >= p.tiles) return;
   const int myI = tile / p.tilesRow, myJ0 = (tile % p.tilesRow) * 64;
@@ -1623,9 +1643,10 @@ toutW90Fp8K(const __grid_constant__ Params p) {
     for (int s = 2; s < NP; ++s) { mbar_init(bX + (s - 2), 1); }
     fence_barrier_init();
     mbar_expect(bP + 0, 8192); tma_load_3d(sProd,        &p.mprod, bP + 0, myJ0, myI, 0);
-    mbar_expect(bP + 1, 8192); tma_load_3d(sProd + 8192, &p.mprod, bP + 1, myJ0, myI, 64);
+    if (N > 1) { mbar_expect(bP + 1, 8192); tma_load_3d(sProd + 8192, &p.mprod, bP + 1, myJ0, myI, 64); }
 #pragma unroll
     for (int s = 2; s < NP; ++s) {
+      if (LIVE && s >= N) break;
       mbar_expect(bX + (s - 2), 8192); tma_load_3d(sPX + (s - 2) * 8192, &p.mprod, bX + (s - 2), myJ0, myI, s * 64);
     }
   }
@@ -1636,6 +1657,7 @@ toutW90Fp8K(const __grid_constant__ Params p) {
   float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
   for (int sl = 0; sl < NSL; ++sl) {
+    if (LIVE && sl >= N) break;
     const int cur = sl % NP, ph = (sl / NP) & 1;
     mbar_wait(cur < 2 ? bP + cur : bX + (cur - 2), ph);
     const uint32_t slabP = cur < 2 ? sP_u + (uint32_t)(cur * 8192) : smem_u32(sPX) + (uint32_t)((cur - 2) * 8192);
@@ -1655,9 +1677,9 @@ toutW90Fp8K(const __grid_constant__ Params p) {
       const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
       stsm_x4(slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), r0, r1, r2, r3);
     }
-    if (sl + NP < NSL) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
+    if (sl + NP < N) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
     __syncthreads();   // (kept with no refill left too: without it ptxas serialises phase C's wgmma at 320 - C7511 - and the kernel is 1% slower)
-    if (sl + NP < NSL) {
+    if (sl + NP < N) {
       if (tid == 0) {
         uint64_t* bc = cur < 2 ? bP + cur : bX + (cur - 2);
         mbar_expect(bc, 8192);
@@ -1678,11 +1700,12 @@ toutW90Fp8K(const __grid_constant__ Params p) {
   const uint32_t rl = (uint32_t)(16 * wiw + g);
 #pragma unroll
   for (int sl8 = 0; sl8 < NSL8; ++sl8) {
+    if (LIVE && sl8 >= N8) break;
     uint32_t e0[4], e1[4];
 #pragma unroll
     for (int half2 = 0; half2 < 2; ++half2) {
       const int sl = sl8 * 2 + half2;
-      if (sl < NSL) {
+      if (LIVE ? sl < N : sl < NSL) {
         const uint32_t slabA = sA_u + (uint32_t)(sl * 8192);
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
@@ -1726,8 +1749,9 @@ toutW90Fp8K(const __grid_constant__ Params p) {
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < W_RING; ++s) {
+      if (LIVE && s >= N8 * NBLK) break;
       mbar_expect(bW + s, 16384);
-      tma_load_2d(sW + s * 16384, &p.mw, bW + s, s * 128, 0);
+      tma_load_2d(sW + s * 16384, &p.mw, bW + s, (s % N8) * 128, (s / N8) * 128);
     }
   }
   for (int nb = 0; nb < NBLK; ++nb) {
@@ -1746,24 +1770,26 @@ toutW90Fp8K(const __grid_constant__ Params p) {
     {
       const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
       mbar_wait(bW + cur, ph);
-      if (tailN) stepFp8X<0, 4, true>(acc, sA_u, sW_u + (uint32_t)(cur * 16384));
+      const bool tail0 = LIVE && LF_TRI_KTAIL && N == 1;      // (one live slab: half a K chunk)
+      if (LIVE && tail0) { if (tailN) stepFp8X<0, 2, true>(acc, sA_u, sW_u + (uint32_t)(cur * 16384)); else stepFp8X<0, 2, false>(acc, sA_u, sW_u + (uint32_t)(cur * 16384)); }
+      else if (tailN) stepFp8X<0, 4, true>(acc, sA_u, sW_u + (uint32_t)(cur * 16384));
       else       stepFp8<0>(acc, sA_u, sW_u + (uint32_t)(cur * 16384));
       ++wTick;
     }
-    for (int ks = 1; ks < NSL8; ++ks) {
+    for (int ks = 1; ks < N8; ++ks) {
       const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
       mbar_wait(bW + cur, ph);
       const uint32_t aK = sA_u + (uint32_t)(ks * 8192), wK = sW_u + (uint32_t)(cur * 16384);
-      const bool tailK = TAIL && ks == NSL8 - 1;
+      const bool tailK = LIVE ? LF_TRI_KTAIL && (N & 1) && ks == N8 - 1 : TAIL && ks == NSL8 - 1;
       if (tailN) { if (tailK) stepFp8X<1, 2, true>(acc, aK, wK);  else stepFp8X<1, 4, true>(acc, aK, wK); }
       else       { if (tailK) stepFp8X<1, 2, false>(acc, aK, wK); else stepFp8<1>(acc, aK, wK); }
       const int oldT = wTick - 2, nxtT = oldT + W_RING;
-      if (ks >= 2 && (nxtT / NSL8) < NBLK) {
+      if (ks >= 2 && (nxtT / N8) < NBLK) {
         wgmma_wait<2>();
         if (tid == 0) {
           const int rslot = oldT % W_RING;
           mbar_expect(bW + rslot, 16384);
-          tma_load_2d(sW + rslot * 16384, &p.mw, bW + rslot, (nxtT % NSL8) * 128, (nxtT / NSL8) * 128);
+          tma_load_2d(sW + rslot * 16384, &p.mw, bW + rslot, (nxtT % N8) * 128, (nxtT / N8) * 128);
         }
       }
       ++wTick;
@@ -1772,11 +1798,12 @@ toutW90Fp8K(const __grid_constant__ Params p) {
     if (tid == 0) {
 #pragma unroll
       for (int e = 2; e >= 1; --e) {
+        if (LIVE && e > N8) continue;
         const int oldT = wTick - e, nxtT = oldT + W_RING;
-        if ((nxtT / NSL8) < NBLK) {
+        if ((nxtT / N8) < NBLK) {
           const int rslot = oldT % W_RING;
           mbar_expect(bW + rslot, 16384);
-          tma_load_2d(sW + rslot * 16384, &p.mw, bW + rslot, (nxtT % NSL8) * 128, (nxtT / NSL8) * 128);
+          tma_load_2d(sW + rslot * 16384, &p.mw, bW + rslot, (nxtT % N8) * 128, (nxtT / N8) * 128);
         }
       }
     }
@@ -2016,19 +2043,28 @@ TW90_API void launchPackW8TU(const half* Wout, uint8_t* w8, unsigned* mx, int C,
   packW8K<<<(unsigned)((e + 255) / 256), 256, 0, stream>>>(Wout, w8, C, mx);
 }
 
+// f(true_type) where some of the product's planes are idle, else f(false_type): the plain form
+template <class F> static void withLive(bool live, F&& f) { if (live) f(std::true_type{}); else f(std::false_type{}); }
+
 template <int C>
 static void launchF16Impl(int variant, bool hacc, const Params& p, cudaStream_t stream) {
   if (variant == 3) {
     constexpr int BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
     constexpr int sm = (C / 64) * 8192 + W_RING * BN * 64 * 2 + 128;
     if (hacc) {
-      static LF_TLS bool a = false;
-      lf_tu::setSmemOnce((toutW90F16R3K<C, true>), a, (size_t)sm, "toutw90::toutW90F16R3K<H>");
-      toutW90F16R3K<C, true><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+      withLive(p.slabs < C / 64, [&](auto live) {
+        constexpr bool LV = decltype(live)::value;
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((toutW90F16R3K<C, true, LV>), a, (size_t)sm, "toutw90::toutW90F16R3K<H>");
+        toutW90F16R3K<C, true, LV><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+      });
     } else {
-      static LF_TLS bool a = false;
-      lf_tu::setSmemOnce((toutW90F16R3K<C, false>), a, (size_t)sm, "toutw90::toutW90F16R3K");
-      toutW90F16R3K<C, false><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+      withLive(p.slabs < C / 64, [&](auto live) {
+        constexpr bool LV = decltype(live)::value;
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((toutW90F16R3K<C, false, LV>), a, (size_t)sm, "toutw90::toutW90F16R3K");
+        toutW90F16R3K<C, false, LV><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+      });
     }
     return;
   }
@@ -2037,13 +2073,19 @@ static void launchF16Impl(int variant, bool hacc, const Params& p, cudaStream_t 
     constexpr int pa = 16384 + 2 * C * 4, pc = W_RING * BN * 64 * 2;
     constexpr int sm = (C / 64) * 8192 + (pa > pc ? pa : pc) + 128;
     if (hacc) {
-      static LF_TLS bool a = false;
-      lf_tu::setSmemOnce((toutW90F16R2K<C, true>), a, (size_t)sm, "toutw90::toutW90F16R2K<H>");
-      toutW90F16R2K<C, true><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+      withLive(p.slabs < C / 64, [&](auto live) {
+        constexpr bool LV = decltype(live)::value;
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((toutW90F16R2K<C, true, LV>), a, (size_t)sm, "toutw90::toutW90F16R2K<H>");
+        toutW90F16R2K<C, true, LV><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+      });
     } else {
-      static LF_TLS bool a = false;
-      lf_tu::setSmemOnce((toutW90F16R2K<C, false>), a, (size_t)sm, "toutw90::toutW90F16R2K");
-      toutW90F16R2K<C, false><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+      withLive(p.slabs < C / 64, [&](auto live) {
+        constexpr bool LV = decltype(live)::value;
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((toutW90F16R2K<C, false, LV>), a, (size_t)sm, "toutw90::toutW90F16R2K");
+        toutW90F16R2K<C, false, LV><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+      });
     }
     return;
   }
@@ -2088,13 +2130,19 @@ static void launchFp8Impl(int variant, bool t2E8, const Params& p, cudaStream_t 
   constexpr int phaseC = ((C + 127) / 128) * 8192 + 3 * 16384 + 32768;
   constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
   if (t2E8) {
-    static LF_TLS bool a = false;
-    lf_tu::setSmemOnce((toutW90Fp8K<C, true>), a, (size_t)sm, "toutw90::toutW90Fp8K<t2e8>");
-    toutW90Fp8K<C, true><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+    withLive(p.slabs < C / 64, [&](auto live) {
+      constexpr bool LV = decltype(live)::value;
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutW90Fp8K<C, true, LV>), a, (size_t)sm, "toutw90::toutW90Fp8K<t2e8>");
+      toutW90Fp8K<C, true, LV><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+    });
   } else {
-    static LF_TLS bool a = false;
-    lf_tu::setSmemOnce((toutW90Fp8K<C, false>), a, (size_t)sm, "toutw90::toutW90Fp8K");
-    toutW90Fp8K<C, false><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+    withLive(p.slabs < C / 64, [&](auto live) {
+      constexpr bool LV = decltype(live)::value;
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutW90Fp8K<C, false, LV>), a, (size_t)sm, "toutw90::toutW90Fp8K");
+      toutW90Fp8K<C, false, LV><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+    });
   }
 }
 
@@ -2119,6 +2167,10 @@ void launchFp8TU(int C, int variant, bool t2E8, const Params& p, cudaStream_t st
 #endif
 
 #if !defined(LF_TOUTW90_TU)
+// The planes of a product that are not contracted (live::planes), zero for an output kernel that reads all C
+inline void zeroPlanes(__nv_bfloat16* p, size_t plane, int K, int C) {
+  if (K < C) CK(cudaMemsetAsync(p + plane * K, 0, plane * (C - K) * sizeof(__nv_bfloat16), STREAM));
+}
 inline CUtensorMap makeMap2D(CUtensorMapDataType dt, const void* ptr, int cols, int rows, size_t rowBytes, int boxC, int boxR,
                              CUtensorMapL2promotion l2p = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
   CUtensorMap m{};
@@ -2135,7 +2187,7 @@ inline CUtensorMap makeMap2D(CUtensorMapDataType dt, const void* ptr, int cols, 
 
 template <int C>
 inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const float* of,
-                const half* Wout, const half* t2, float* pair, int L, int Lp) {
+                const half* Wout, const half* t2, float* pair, int L, int Lp, int K = C) {
   static const int mode = [] {
     if (!hopperKernels()) return 0;
     return fp8TriHopper() ? 1 : 2;
@@ -2144,6 +2196,8 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
 
   const uint64_t plane = (uint64_t)Lp * (uint64_t)Lp;
   Params p{};
+  p.slabs = K / 64;
+  if (C == 512) zeroPlanes(const_cast<__nv_bfloat16*>(prod), plane, K, C);      // (its 16-bit form reads every plane)
   p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod,
                        { (uint64_t)L, (uint64_t)L, (uint64_t)C },
                        { (uint64_t)Lp * 2, plane * 2 },

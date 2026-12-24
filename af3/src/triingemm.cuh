@@ -410,13 +410,13 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       static const int lnMode = 2;
       const bool fuseLn = PAIR16 && (lnMode == 1 || (lnMode == 2 && !tr));
       if (fuseLn) {
-        tinw90::run16<C>(nullptr, w, mask, a, b, t2, n, np, tr, reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
+        tinw90::run16<C>(nullptr, w, mask, a, b, t2, n, np, tr, reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, live::planes(pre, C));
         return true;
       }
       half* x = scratch<half>("tri.lnplane", cs * C);
       if (tr) { WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of)); }
       else    { WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of)); }
-      tinw90::run16<C>(x, w, mask, a, b, t2, n, np, tr);
+      tinw90::run16<C>(x, w, mask, a, b, t2, n, np, tr, nullptr, nullptr, nullptr, live::planes(pre, C));
       return true;
     }
   }
@@ -435,7 +435,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       static const bool fp8_256 = true;
       if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
         tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1,
-                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
+                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, live::planes(pre, C));
         return true;
       }
       if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
@@ -454,7 +454,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       static const bool fp8_256 = true;
       if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || ln8Mode == 2 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
         tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1,
-                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of);
+                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, live::planes(pre, C));
         return true;
       }
       if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
