@@ -234,6 +234,19 @@ template <int D, int WARPS, int BK = FA_BK> __host__ __device__ constexpr size_t
   return (size_t)2 * BK * fa2Ldk<D>() * 2 + (size_t)(16 * WARPS) * (BK + 8) * 2 + BK * 4;
 }
 
+// eight f16 as eight e4m3, saturating (an FP8 card's device code only: elsewhere no caller launches the form)
+__device__ inline uint2 e4m3Pack8(const uint4 h) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  auto e2 = [](uint32_t x) -> uint32_t {
+    __half2_raw r; r.x = (unsigned short)(x & 0xFFFFu); r.y = (unsigned short)(x >> 16);
+    return __nv_cvt_halfraw2_to_fp8x2(r, __NV_SATFINITE, __NV_E4M3);
+  };
+  return make_uint2(e2(h.x) | (e2(h.y) << 16), e2(h.z) | (e2(h.w) << 16));
+#else
+  return make_uint2(0u, 0u);
+#endif
+}
+
 // mask[r * n + j] (rows) or mask[j * n + r] (columns): the KEY's mask, the pair mask
 // transposed for the column direction; -1e9 where it is zero. MASKED false: every key is real
 // (a protein with no padding - the mask is all ones), so no mask is loaded or added and only the
@@ -590,15 +603,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       int u = k * 32 + lane, rq = u / PER, c = (u % PER) * 8, i = q0 + warp * 16 + rq;
       if (i < QN) {
         if constexpr (OUT8) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-          auto e2 = [](uint32_t h) -> uint32_t {
-            __half2_raw r; r.x = (unsigned short)(h & 0xFFFFu); r.y = (unsigned short)(h >> 16);
-            return __nv_cvt_halfraw2_to_fp8x2(r, __NV_SATFINITE, __NV_E4M3);
-          };
-          const uint4 h = *reinterpret_cast<const uint4*>(G + rq * LDK + c);
-          uint8_t* out8 = reinterpret_cast<uint8_t*>(out);
-          *reinterpret_cast<uint2*>(out8 + outAt(i) + c) = make_uint2(e2(h.x) | (e2(h.y) << 16), e2(h.z) | (e2(h.w) << 16));
-#endif
+          *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + outAt(i) + c) = e4m3Pack8(*reinterpret_cast<const uint4*>(G + rq * LDK + c));
         } else {
           *reinterpret_cast<uint4*>(out + outAt(i) + c) = *reinterpret_cast<const uint4*>(G + rq * LDK + c);
         }
@@ -1065,6 +1070,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
   // (n * 4W, 4W, n * W, W); AF2's attention ACROSS a tensor's leading axis passes its own
   constexpr int BQ = 16 * MT * WARPS, LDK = fa2Ldk<D>(), LDB = BK + 8, NT = WARPS * RR * 32, NTR = WARPS * 32;
   constexpr size_t STAGE = fa2Stage<D, WARPS, BK, MT, RR>();
+  constexpr bool OUT8 = std::is_same_v<OT, uint8_t>;
   extern __shared__ __align__(16) unsigned char smem[];
   // the thread's row of the block's RR (constants at RR 1: a runtime offset in every address costs 18%)
   const int rg = RR == 1 ? 0 : (int)threadIdx.x / NTR, tr = RR == 1 ? (int)threadIdx.x : (int)threadIdx.x % NTR;
@@ -1508,7 +1514,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
   if constexpr (!GATE_SM && !ONE) __syncthreads();
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
-    float inv0 = 1.f / lsum0[mt], inv1 = 1.f / lsum2[mt];
+    float inv0 = (OUT8 ? 2.f : 1.f) / lsum0[mt], inv1 = (OUT8 ? 2.f : 1.f) / lsum2[mt];
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
@@ -1521,7 +1527,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
       // staged in the warp's own slice of the (now idle) stage memory, written below as whole rows
       half* Ys = (half*)smem + (size_t)(threadIdx.x >> 5) * (16 * MT) * (D + 8);
       auto cv = [](float x, float y) {
-        if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y); else return __floats2bfloat162_rn(x, y);
+        if constexpr (std::is_same_v<OT, half> || OUT8) return __floats2half2_rn(x, y); else return __floats2bfloat162_rn(x, y);
       };
       using OT2 = decltype(cv(0.f, 0.f));
       *reinterpret_cast<OT2*>(Ys + (mt * 16 + g) * (D + 8) + e) =
@@ -1543,7 +1549,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
       // stored the next warp's rows from its staging before that warp had written them, and past the last warp's)
       int r = r0 + lane / PER, c = (lane % PER) * 8;
       int i = q0 + warp * 16 * MT + r;
-      if ((32 % PER == 0 || (lane < ROWS_AT * PER && r < 16 * MT)) && live && i < n) *reinterpret_cast<uint4*>(out + rl * outRowStride + (size_t)i * outPosStride + h * D + c) = *reinterpret_cast<const uint4*>(Ys + r * (D + 8) + c);
+      if ((32 % PER == 0 || (lane < ROWS_AT * PER && r < 16 * MT)) && live && i < n) {
+        OT* to = out + rl * outRowStride + (size_t)i * outPosStride + h * D + c;
+        const uint4 y = *reinterpret_cast<const uint4*>(Ys + r * (D + 8) + c);
+        if constexpr (OUT8) *reinterpret_cast<uint2*>(to) = e4m3Pack8(y); else *reinterpret_cast<uint4*>(to) = y;
+      }
     }
   }
 }
@@ -2373,17 +2383,44 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
   flashGridHalf<D, WARPS, false, BK, REG, MINB><<<grid, 32 * WARPS, bytes, STREAM>>>(
     qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias, 0, 0, 0, 0, FLASH_QLO, FLASH_QHI, FLASH_BIAS_ROWS);
 }
+// sm_89/sm_120/sm_121: lower flashGrid2R<48,4,48> crossover from 1280 to 640 for multi-sample diffusion (rows > 1).
+// --define=LF_TOK2R_SM12=0 restores 1280; --define=LF_TOK2R_OUT8=0 uses flashGridHalf's OUT8 form alone.
+#ifndef LF_TOK2R_SM12
+#define LF_TOK2R_SM12 640
+#endif
+#ifndef LF_TOK2R_OUT8
+#define LF_TOK2R_OUT8 1
+#endif
+inline int tok2rMinFor(size_t rows) {
+  return (LF_TOK2R_SM12 > 0 && rows > 1 && (ccOf() == 89 || ccOf() == 120 || ccOf() == 121)) ? LF_TOK2R_SM12 : 1280;
+}
+inline bool flashGrid2ROut8For(int n, size_t rows) {
+  return LF_TOK2R_OUT8 && ccOf() == 89 && n >= tok2rMinFor(rows) && fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>());
+}
 inline bool flashGridHalfOut8Ready() {
   static const bool ok = [] {
     if (!fp8Tensor()) return false;
     cudaFuncAttributes a{};
     CK(cudaFuncGetAttributes(&a, flashGridHalf<48, 4, false, 48, false, 4, false, true>));
+#if LF_TOK2R_OUT8
+    if (ccOf() == 89) {
+      cudaFuncAttributes b{};
+      CK(cudaFuncGetAttributes(&b, flashGrid2R<48, 4, 48, 2, 1, false, false, uint8_t, true>));
+      return a.ptxVersion >= 89 && b.ptxVersion >= 89;
+    }
+#endif
     return a.ptxVersion >= 89;
   }();
   return ok;
 }
 inline void flashGridHalfOut8(const half* qkvg, const half* bias, int stride, uint8_t* out8,
                               int n, int heads, size_t rows, float scale, const float* qBias) {
+#if LF_TOK2R_OUT8
+  if (flashGrid2ROut8For(n, rows)) {
+    flashGrid2RRun<48, 4, 48, 2, 1, false, false, uint8_t, true>(qkvg, bias, stride, out8, n, heads, rows, scale, qBias);
+    return;
+  }
+#endif
   constexpr int D = 48, WARPS = 4, BK = 48, MINB = 4;
   dim3 grid((n + 16 * WARPS - 1) / (16 * WARPS), (unsigned)(rows * heads));
   const int bytes = 2 * faStage<D, WARPS, BK>();
@@ -2398,12 +2435,6 @@ void flashGridHalfAt(const half* qkvg, const half* bias, int stride, const float
   if (flashRegStaged()) flashGridHalfRun<D, WARPS, BK, true>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
   else flashGridHalfRun<D, WARPS, BK, false>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
 }
-// sm_120/sm_121 (GeForce Blackwell, 100 KB SMEM, 2x FP16-accum TC): lower flashGrid2R<48,4,48> crossover
-// from 1280 to 640 for multi-sample diffusion (rows > 1), avoiding the +821 ms L=1000->1200 flashGridHalf cliff.
-// Default-precision kernel already used for n >= 1280; --define=LF_TOK2R_SM12=0 restores baseline.
-#ifndef LF_TOK2R_SM12
-#define LF_TOK2R_SM12 640
-#endif
 template <int D>
 void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                          int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
@@ -2458,7 +2489,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
     // samples, the token attention's 4,800 calls 1,542 -> 1,477 ms at 1,348 tokens, 1,823 -> 1,656 at 1,490, 2,139 -> 1,952
     // at 1,591, 2,731 -> 2,540 at 1,838, 4,880 -> 4,369 at 2,455; behind below (944 -> 975 at 1,033, 317 -> 330 at 536,
     // 87 -> 102 at 228). Four warps of two tiles each: two-warp, 64-key, one-tile, two-row and non-speculative forms were slower
-    const int tok2rMin = (LF_TOK2R_SM12 > 0 && rows > 1 && (ccOf() == 89 || ccOf() == 120 || ccOf() == 121)) ? LF_TOK2R_SM12 : 1280;
+    const int tok2rMin = tok2rMinFor(rows);
     if (n >= tok2rMin && !mask && !FLASH_QHI && r0 == 0 && !tr && !flashRegStaged() && warps == 4 &&
         fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>())) {
       flashGrid2RRun<48, 4, 48, 2, 1, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
