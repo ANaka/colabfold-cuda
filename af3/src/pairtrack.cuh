@@ -2803,7 +2803,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #ifndef LF_G256_4X4
 #define LF_G256_4X4 1        // (the 4 x 4 kernel on 256 channels' eight 32-wide heads, Protenix-2's; Chai-1's are 64 wide)
 #endif
-        const float vs = (!g256 || LF_G256_4X4) && ((g256K8 && gated8) || gated16) ? fl90::gated4x4VScale(n, heads, D) : 1.f;
+        // (not under --fp8 --approx: there FoldBench put its mean DockQ at -0.99 x 100, [-3.67, +1.15], where the bound is -2)
+        const bool g4x4 = !g256 || (LF_G256_4X4 && !(fp8TriHopper() && lfmath::allowApprox()));
+        const float vs = g4x4 && ((g256K8 && gated8) || gated16) ? fl90::gated4x4VScale(n, heads, D) : 1.f;
         fl90::GATE_OUT.vScale = vs;
 #ifndef LF_GRID_PACK
 #define LF_GRID_PACK 1
