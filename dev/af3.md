@@ -2106,6 +2106,8 @@ changes nothing).
 - `--no-fp8` - on a card with FP8 tensor instructions (compute capability 8.9 on: an L4, an RTX, a Blackwell), the fast
   path without its FP8 GEMMs and attention. FP8 is an approximation; without it the fold is the one an A100 makes. A
   card without FP8 takes the flag and changes nothing.
+- `--fp8` - 8-bit forms where they are not the default: FP8 on Hopper; on an A100 the INT8 tensor cores, in the wide pair
+  tracks (256 channels and up: Chai-1, Protenix-2, OpenDDE, Mol-1, IntelliFold-2). Chai-1's denoiser stays 16-bit.
 
 #### GPUs and memory
 

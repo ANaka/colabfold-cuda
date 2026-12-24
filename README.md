@@ -160,7 +160,8 @@ FP8 form. It is float32 arithmetic, not bit-for-bit IEEE: af3 and af2 are built 
 its ESM-C tower in f16; on the int8 weights it computes on the quantised values.) On a
 card with FP8 tensor instructions (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where these forms
 measured slower) the default also takes FP8 forms of the largest matrix products, an approximation `--no-fp8` turns
-off; without them a fold is the one an A100 makes. What differs is the weights and that FP8 default:
+off; without them a fold is the one an A100 makes. On a Hopper card, and on an A100 for `cf-af3` and ESMFold2-Fast, `--fp8`
+asks for 8-bit forms (FP8 there, INT8 on the A100). What differs is the weights and that FP8 default:
 
 | Command | Weights (af3-any-model's, unless noted) | FP8 by default |
 |---|---|---|
