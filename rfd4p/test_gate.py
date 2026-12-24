@@ -48,6 +48,32 @@ class Rfd4pGateTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             gate.validate_only(["not-a-real-case"])
 
+    def test_write_refuses_a_nan_coverage_case_and_keeps_the_baseline(self):
+        # A coverage case's NaN CA-CA was recorded, and json.dump(allow_nan=False) then raised half way through a
+        # baseline file it had already truncated.
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            open(os.path.join(tmp, "config.json"), "w").write("{}")
+            open(os.path.join(tmp, "w.bin.zst"), "w").close()
+            baseline = os.path.join(tmp, "baseline.json")
+            before = json.dumps({"chains": {"atoms": 2, "residues": 2}, "fold": {"atoms": 1}}, indent=1)
+            open(baseline, "w").write(before)
+
+            def fake_design(bundle, job, out, *flags, metrics=None):
+                with open(out, "w") as f:
+                    f.write("ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C\n")
+                    f.write("ATOM      2  CA  ALA A   2         nan   0.000   0.000  1.00  0.00           C\n")
+                return "", 0
+
+            argv = ["gate.py", "--write", "--only=chains", f"--weights={tmp}"]
+            with mock.patch.object(gate, "BASELINE", baseline), mock.patch.object(gate, "TMP", tmp), \
+                    mock.patch.object(gate, "BINARY", "/bin/true"), mock.patch.object(gate, "design", fake_design), \
+                    mock.patch.object(gate, "job_path", lambda job: job), mock.patch.object(gate.sys, "argv", argv):
+                with self.assertRaises(SystemExit) as e:
+                    gate.main()
+            self.assertEqual(e.exception.code, 1)
+            self.assertEqual(open(baseline).read(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
