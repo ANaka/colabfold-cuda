@@ -3112,7 +3112,7 @@ inline bool diffBiasE8On(int n, int heads, int perSuper, int nblocks, int Cz) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads; (void)perSuper; (void)nblocks; (void)Cz; return false;
 #else
-  return LF_DIFF_BIAS_E8 && DIFF_HALF && hopperKernels() && !proc().noFp8 && lfmath::allowApprox() &&
+  return LF_DIFF_BIAS_E8 && DIFF_HALF && hopperKernels() && fp8Denoiser() && lfmath::allowApprox() &&
          !DIFF_EXTRA_BIAS && !M.flag("trunk.dialect.structuralTokens") &&
          mg::WORLD == 1 && sh::DLO < 0 && MASK_ALL_ONES &&
          n >= 577 && heads == 16 && perSuper == 4 && nblocks == 24 && Cz == 128 &&
@@ -3243,7 +3243,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     // for every smaller count: none was kept where most fitted - CZ)
     auto fits = [&](size_t need, const char* tier) {
       return lever((std::string("diff.biasesHeld") + tier).c_str(), need > held ? need - held : 0); };
-    int kept = fits((size_t)tc.nblocks * heads * heldRows * tc.stride * elemB, "") ? nSB : 0;
+    int kept = fits((size_t)tc.nblocks * heads * heldRows * tc.stride * elemB + (useBiasE8 ? pnBytes : 0), "") ? nSB : 0;
     if (kept < nSB) while (kept + 1 < nSB && fits((size_t)(kept + 2) * sbBytes + pnBytes, std::to_string(kept + 2).c_str())) ++kept;   // kept + the shared set
     bool lazy = kept < nSB;
     // at the card's limit even one super block's set does not fit beside the f16 pair: one block's set, made as the step
