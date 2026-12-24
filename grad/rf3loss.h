@@ -92,8 +92,10 @@ inline std::vector<double> noiseStart(const of3::Layout& L, const std::vector<in
 // float rounding decides the bin: torch.linspace's float32 edges exactly - the step in float, (end - start) / (n - 1),
 // each edge start + step k (end - step (n - 1 - k) past halfway) in double, then float; all 49 of torch's reproduced)
 inline int binOfF(float v, double maxValue, int n) {
+  if (n <= 1) return 0;
   const double w = maxValue / n;
   const float a = (float)w, b = (float)(maxValue - w);
+  if (n == 2) return a <= v ? 1 : 0;
   const int m = n - 1;
   const float step = (b - a) / (float)(m - 1);
   int bin = 0;
@@ -104,7 +106,9 @@ inline int binOfF(float v, double maxValue, int n) {
   return bin;
 }
 inline int binOf(double v, double maxValue, int n) {
+  if (n <= 1) return 0;
   const double w = maxValue / n;
+  if (n == 2) return w <= v ? 1 : 0;
   int b = 0; for (int k = 0; k < n - 1; ++k) b += w + (maxValue - 2 * w) * k / (n - 2) <= v;
   return b;
 }
@@ -300,7 +304,11 @@ inline Frames frames(const of3::Layout& L, const int* names, const std::vector<s
     const std::array<int, 3> fr = prot ? std::array<int, 3>{slot("N"), slot("CA"), slot("C")} : std::array<int, 3>{slot("O4'"), slot("C1'"), slot("C2'")};
     if (fr[0] >= 0 && fr[1] >= 0 && fr[2] >= 0) { F.f[t] = fr; F.has[t] = 1; }
   }
-  for (const auto& q : lig) { F.f[q[0]] = {L.start[q[1]], L.start[q[2]], L.start[q[3]]}; F.has[q[0]] = 1; }
+  for (const auto& q : lig) {
+    if (q[0] < 0 || q[0] >= n || q[1] < 0 || q[1] >= n || q[2] < 0 || q[2] >= n || q[3] < 0 || q[3] >= n) continue;
+    const std::array<int, 3> fr = {L.start[q[1]], L.start[q[2]], L.start[q[3]]};
+    if (fr[0] >= 0 && fr[1] >= 0 && fr[2] >= 0) { F.f[q[0]] = fr; F.has[q[0]] = 1; }
+  }
   return F;
 }
 
@@ -392,7 +400,8 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
                                          const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   std::vector<char> fi(n, 0), tj(n, 0);
   for (int t = 0; t < n; ++t) {
-    fi[t] = F.has[t] && gm[F.f[t][0]] > 0 && gm[F.f[t][1]] > 0 && gm[F.f[t][2]] > 0;
+    fi[t] = F.has[t] && F.f[t][0] >= 0 && F.f[t][1] >= 0 && F.f[t][2] >= 0 &&
+            gm[F.f[t][0]] > 0 && gm[F.f[t][1]] > 0 && gm[F.f[t][2]] > 0;
     tj[t] = F.ca[t] >= 0 && gm[F.ca[t]] > 0;
   }
   double cnt = 0; for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) cnt += fi[i] && tj[j];

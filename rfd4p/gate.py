@@ -272,7 +272,10 @@ def main():
                 continue
             got = signature(out, metrics if arm == "designs" else None)
             ok, why = True, ""
-            if arm == "designs":
+            unfinite = sorted(k for k, v in got.items() if type(v) is float and not math.isfinite(v))
+            if unfinite:      # (either arm: a NaN coordinate is no signature, and never a baseline)
+                ok, why = False, "NOT FINITE (" + ", ".join(unfinite) + ")"
+            elif arm == "designs":
                 if "caca_mean" in got and not (math.isfinite(got["caca_mean"]) and math.isfinite(got["caca_min"])
                                                and 3.4 <= got["caca_mean"] <= 4.1 and got["caca_min"] > 2.8):
                     ok, why = False, "NOT A CHAIN"
@@ -335,8 +338,9 @@ def main():
         if failed:
             print(f"not writing {os.path.relpath(BASELINE, REPO)} ({failed} case(s) failed)")
         else:
-            json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True, allow_nan=False)
-            open(BASELINE, "a").write("\n")
+            text = json.dumps(base, indent=1, sort_keys=True, allow_nan=False) + "\n"   # (whole, before the file opens)
+            with open(BASELINE, "w") as f:
+                f.write(text)
             print(f"wrote {os.path.relpath(BASELINE, REPO)}")
     print(f"{failed} case(s) failed" if failed else "rfd4p gate: ok")
     sys.exit(1 if failed else 0)

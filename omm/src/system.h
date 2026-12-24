@@ -11,7 +11,7 @@ namespace omm {
 
 struct HostSystem {
     int n = 0, nexc = 0;
-    double box[3], cutoff, tol;
+    double box[3] = {0, 0, 0}, cutoff = 0, tol = 0;
     double boxOff[3] = {0, 0, 0};                      // OpenMM's reduced triclinic box's off-diagonal (b_x, c_x, c_y); zero: rectangular
     std::vector<double> pos, q, sig, eps;              // pos: n*3
     std::vector<int> ei, ej;
@@ -40,6 +40,9 @@ struct HostSystem {
             if (m < 0) throw std::runtime_error("negative section count: " + path);
             return m;
         };
+        auto chkIdx = [&](int idx) {
+            if (idx < 0 || idx >= s.n) throw std::runtime_error("atom index out of range: " + path);
+        };
         rd(h, 4, 3);
         if (h[0] != 0x4f4d4d31) throw std::runtime_error(path + " is not an omm system (magic)");
         if (h[1] < 0 || h[2] < 0) throw std::runtime_error("negative atom or exception count: " + path);
@@ -49,34 +52,34 @@ struct HostSystem {
         auto vec = [&](std::vector<double>& v, size_t cnt) { v.resize(cnt); rd(v.data(), 8, cnt); };
         vec(s.pos, 3 * (size_t)s.n); vec(s.q, s.n); vec(s.sig, s.n); vec(s.eps, s.n);
         s.ei.resize(s.nexc); s.ej.resize(s.nexc); rd(s.ei.data(), 4, s.nexc); rd(s.ej.data(), 4, s.nexc);
+        for (int k = 0; k < s.nexc; ++k) { chkIdx(s.ei[k]); chkIdx(s.ej[k]); }
         vec(s.eqq, s.nexc); vec(s.esig, s.nexc); vec(s.eeps, s.nexc);
         vec(s.ref_force, 3 * (size_t)s.n); rd(&s.ref_energy, 8, 1);
         s.mass.resize(s.n);
         bool hasFull = false;
-        if (s.n == 0) {
-            const int ch = fgetc(f);
-            if (ch != EOF) {
-                ungetc(ch, f);
-                hasFull = true;
-            }
-        } else {
-            const size_t got = fread(s.mass.data(), 8, s.n, f);
-            if (got == (size_t)s.n) hasFull = true;
-            else if (got > 0) throw std::runtime_error("short read: " + path);
+        const int nextCh = fgetc(f);
+        if (nextCh != EOF) {
+            ungetc(nextCh, f);
+            rd(s.mass.data(), 8, s.n);
+            hasFull = true;
         }
         if (hasFull) {
             s.full = true;
             int32_t m = rdCount();
-            for (int k = 0; k < m; k++) { int32_t ij[2]; double v[2]; rd(ij, 4, 2); rd(v, 8, 2); s.bi.push_back(ij[0]); s.bj.push_back(ij[1]); s.br0.push_back(v[0]); s.bk.push_back(v[1]); }
+            for (int k = 0; k < m; k++) { int32_t ij[2]; double v[2]; rd(ij, 4, 2); rd(v, 8, 2); chkIdx(ij[0]); chkIdx(ij[1]); s.bi.push_back(ij[0]); s.bj.push_back(ij[1]); s.br0.push_back(v[0]); s.bk.push_back(v[1]); }
             m = rdCount();
-            for (int k = 0; k < m; k++) { int32_t ij[3]; double v[2]; rd(ij, 4, 3); rd(v, 8, 2); s.ai.push_back(ij[0]); s.aj.push_back(ij[1]); s.ak.push_back(ij[2]); s.at0.push_back(v[0]); s.akk.push_back(v[1]); }
+            for (int k = 0; k < m; k++) { int32_t ij[3]; double v[2]; rd(ij, 4, 3); rd(v, 8, 2); chkIdx(ij[0]); chkIdx(ij[1]); chkIdx(ij[2]); s.ai.push_back(ij[0]); s.aj.push_back(ij[1]); s.ak.push_back(ij[2]); s.at0.push_back(v[0]); s.akk.push_back(v[1]); }
             m = rdCount();
-            for (int k = 0; k < m; k++) { int32_t ij[5]; double v[2]; rd(ij, 4, 5); rd(v, 8, 2);
+            for (int k = 0; k < m; k++) { int32_t ij[5]; double v[2]; rd(ij, 4, 5); rd(v, 8, 2); chkIdx(ij[0]); chkIdx(ij[1]); chkIdx(ij[2]); chkIdx(ij[3]);
                 s.ti.push_back(ij[0]); s.tj.push_back(ij[1]); s.tk.push_back(ij[2]); s.tl.push_back(ij[3]); s.tn.push_back(ij[4]); s.tph.push_back(v[0]); s.tkk.push_back(v[1]); }
             m = rdCount();
-            for (int k = 0; k < m; k++) { int32_t ij[2]; double v; rd(ij, 4, 2); rd(&v, 8, 1); s.ci.push_back(ij[0]); s.cj.push_back(ij[1]); s.cd.push_back(v); }
+            for (int k = 0; k < m; k++) { int32_t ij[2]; double v; rd(ij, 4, 2); rd(&v, 8, 1); chkIdx(ij[0]); chkIdx(ij[1]); s.ci.push_back(ij[0]); s.cj.push_back(ij[1]); s.cd.push_back(v); }
             vec(s.all_force, 3 * (size_t)s.n); rd(&s.all_energy, 8, 1);
-            if (fread(&s.disp, 8, 1, f) != 1) s.disp = 0;   // (older exports end here: no dispersion correction)
+            const int dispCh = fgetc(f);
+            if (dispCh != EOF) {
+                ungetc(dispCh, f);
+                rd(&s.disp, 8, 1);
+            }
         }
         return s;
     }

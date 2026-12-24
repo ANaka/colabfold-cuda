@@ -234,6 +234,19 @@ template <int D, int WARPS, int BK = FA_BK> __host__ __device__ constexpr size_t
   return (size_t)2 * BK * fa2Ldk<D>() * 2 + (size_t)(16 * WARPS) * (BK + 8) * 2 + BK * 4;
 }
 
+// eight f16 as eight e4m3, saturating (an FP8 card's device code only: elsewhere no caller launches the form)
+__device__ inline uint2 e4m3Pack8(const uint4 h) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  auto e2 = [](uint32_t x) -> uint32_t {
+    __half2_raw r; r.x = (unsigned short)(x & 0xFFFFu); r.y = (unsigned short)(x >> 16);
+    return __nv_cvt_halfraw2_to_fp8x2(r, __NV_SATFINITE, __NV_E4M3);
+  };
+  return make_uint2(e2(h.x) | (e2(h.y) << 16), e2(h.z) | (e2(h.w) << 16));
+#else
+  return make_uint2(0u, 0u);
+#endif
+}
+
 // mask[r * n + j] (rows) or mask[j * n + r] (columns): the KEY's mask, the pair mask
 // transposed for the column direction; -1e9 where it is zero. MASKED false: every key is real
 // (a protein with no padding - the mask is all ones), so no mask is loaded or added and only the
@@ -590,15 +603,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       int u = k * 32 + lane, rq = u / PER, c = (u % PER) * 8, i = q0 + warp * 16 + rq;
       if (i < QN) {
         if constexpr (OUT8) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-          auto e2 = [](uint32_t h) -> uint32_t {
-            __half2_raw r; r.x = (unsigned short)(h & 0xFFFFu); r.y = (unsigned short)(h >> 16);
-            return __nv_cvt_halfraw2_to_fp8x2(r, __NV_SATFINITE, __NV_E4M3);
-          };
-          const uint4 h = *reinterpret_cast<const uint4*>(G + rq * LDK + c);
-          uint8_t* out8 = reinterpret_cast<uint8_t*>(out);
-          *reinterpret_cast<uint2*>(out8 + outAt(i) + c) = make_uint2(e2(h.x) | (e2(h.y) << 16), e2(h.z) | (e2(h.w) << 16));
-#endif
+          *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + outAt(i) + c) = e4m3Pack8(*reinterpret_cast<const uint4*>(G + rq * LDK + c));
         } else {
           *reinterpret_cast<uint4*>(out + outAt(i) + c) = *reinterpret_cast<const uint4*>(G + rq * LDK + c);
         }
@@ -1029,7 +1034,8 @@ template <int D, int WARPS, int BK, int MT = 2, int RR = 1> __host__ __device__ 
 // ONE: one stage, the next tile held in registers across the tile's compute and stored between two barriers -
 // a T4's form (no cp.async; two stages are 39 KB, one block of 4 warps an SM there, one is three)
 // (an FP8 part runs flash8 below instead, through the pair track: e4m3 MMAs, half of these)
-// OT: the output's type - f16, or bf16 (af2's bf16 MSA, whose output projection then reads bf16)
+// OT: the output's type - f16, or bf16 (af2's bf16 MSA, whose output projection then reads bf16), or uint8_t: e4m3 at x2, staged
+// in f16 and packed at the store (flashGridHalf's OUT8, for the denoiser's FP8 output projection)
 // A16: the f16 P V accumulators (LF_ACC16's, a form's own choice: AF3's pair attention takes them below ~1,800 tokens)
 // GeForce Blackwell (sm_120 RTX 5090 / sm_121 GB10, 100 KB SMEM/SM): clamp launch_bounds via fitBlocks so A16's
 // 4-block request does not cap registers at 128 on 2-block-SMEM cards (188 regs, 0 spills at BK=48; 149 regs, 0 spills,
@@ -1065,6 +1071,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
   // (n * 4W, 4W, n * W, W); AF2's attention ACROSS a tensor's leading axis passes its own
   constexpr int BQ = 16 * MT * WARPS, LDK = fa2Ldk<D>(), LDB = BK + 8, NT = WARPS * RR * 32, NTR = WARPS * 32;
   constexpr size_t STAGE = fa2Stage<D, WARPS, BK, MT, RR>();
+  constexpr bool OUT8 = std::is_same_v<OT, uint8_t>;
   extern __shared__ __align__(16) unsigned char smem[];
   // the thread's row of the block's RR (constants at RR 1: a runtime offset in every address costs 18%)
   const int rg = RR == 1 ? 0 : (int)threadIdx.x / NTR, tr = RR == 1 ? (int)threadIdx.x : (int)threadIdx.x % NTR;
@@ -1508,7 +1515,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
   if constexpr (!GATE_SM && !ONE) __syncthreads();
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
-    float inv0 = 1.f / lsum0[mt], inv1 = 1.f / lsum2[mt];
+    float inv0 = (OUT8 ? 2.f : 1.f) / lsum0[mt], inv1 = (OUT8 ? 2.f : 1.f) / lsum2[mt];
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
@@ -1521,7 +1528,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
       // staged in the warp's own slice of the (now idle) stage memory, written below as whole rows
       half* Ys = (half*)smem + (size_t)(threadIdx.x >> 5) * (16 * MT) * (D + 8);
       auto cv = [](float x, float y) {
-        if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y); else return __floats2bfloat162_rn(x, y);
+        if constexpr (std::is_same_v<OT, half> || OUT8) return __floats2half2_rn(x, y); else return __floats2bfloat162_rn(x, y);
       };
       using OT2 = decltype(cv(0.f, 0.f));
       *reinterpret_cast<OT2*>(Ys + (mt * 16 + g) * (D + 8) + e) =
@@ -1543,7 +1550,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
       // stored the next warp's rows from its staging before that warp had written them, and past the last warp's)
       int r = r0 + lane / PER, c = (lane % PER) * 8;
       int i = q0 + warp * 16 * MT + r;
-      if ((32 % PER == 0 || (lane < ROWS_AT * PER && r < 16 * MT)) && live && i < n) *reinterpret_cast<uint4*>(out + rl * outRowStride + (size_t)i * outPosStride + h * D + c) = *reinterpret_cast<const uint4*>(Ys + r * (D + 8) + c);
+      if ((32 % PER == 0 || (lane < ROWS_AT * PER && r < 16 * MT)) && live && i < n) {
+        OT* to = out + rl * outRowStride + (size_t)i * outPosStride + h * D + c;
+        const uint4 y = *reinterpret_cast<const uint4*>(Ys + r * (D + 8) + c);
+        if constexpr (OUT8) *reinterpret_cast<uint2*>(to) = e4m3Pack8(y); else *reinterpret_cast<uint4*>(to) = y;
+      }
     }
   }
 }
@@ -1755,6 +1766,12 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
   *reinterpret_cast<uint2*>(V8 + p * W + c) = make_uint2(e4m3x2(v.x) | e4m3x2(v.y) << 16, e4m3x2(v.z) | e4m3x2(v.w) << 16);
 #endif
 }
+// flash8's one barrier a tile and staged 16-byte epilogue: sm_120 only (an L40S's trunk was 0.5-1% slower with the epilogue)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#define F8_STAGED 1
+#else
+#define F8_STAGED 0
+#endif
 template <int WARPS, int BK, int MT, int RR, bool SPEC = false>
 __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
     const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
@@ -1833,8 +1850,15 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
   issue(0, 0);
   for (int tile = 0; tile < tiles; ++tile) {
     int st = tile & 1;
+#if F8_STAGED
+    // (one barrier a tile: past it every warp is done with the tile before, so its stage can take the next one)
+    cpWait<0>();
+    __syncthreads();
+    if (tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1);
+#else
     if (tile + 1 < tiles) { issue((tile + 1) * BK, st ^ 1); cpWait<1>(); } else cpWait<0>();
     __syncthreads();
+#endif
     const uint8_t* Ks = Kst(st); const uint8_t* Vs = Vst(st); const half* Bs = Bst(st);
     uint32_t sh[MT][BK / 8][2];                                        // the scores, starting from the bias
 #pragma unroll
@@ -1926,8 +1950,45 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
         for (int mt = 0; mt < MT; ++mt) { mma8f(o[mt][et], pa[mt], vb[0], vb[1]); mma8f(o[mt][et + 1], pa[mt], vb[2], vb[3]); }
       }
     }
+#if !F8_STAGED
     __syncthreads();
+#endif
   }
+#if F8_STAGED
+  __syncthreads();
+  // out = O / l * sigmoid(gate): a warp stages its rows' O / l in the stages' memory (free after the last tile), then a
+  // lane loads the gate and stores the output 16 bytes at a time - floats, so nothing is rounded twice
+  constexpr int ES = D * 4 + 32, EW = 16 * ES;                         // (32 bytes of padding a row, against bank conflicts)
+  static_assert((size_t)WARPS * RR * EW <= 2 * STAGE, "the staged rows fit the stages' memory");
+  uint8_t* Es = smem + (size_t)(threadIdx.x >> 5) * EW;
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    float l0 = lsum[mt][0], l1 = lsum[mt][2];
+#pragma unroll
+    for (int et = 0; et < D / 8; ++et) {
+      int e = et * 8 + tig * 2;
+      *reinterpret_cast<float2*>(Es + g * ES + e * 4) = make_float2(o[mt][et][0] / l0, o[mt][et][1] / l0);
+      *reinterpret_cast<float2*>(Es + (g + 8) * ES + e * 4) = make_float2(o[mt][et][2] / l1, o[mt][et][3] / l1);
+    }
+    __syncwarp();
+#pragma unroll
+    for (int u = lane; u < 16 * (D / 8); u += 32) {
+      const int r = u / (D / 8), e = u % (D / 8) * 8, i = q0 + warp * 16 * MT + mt * 16 + r;
+      if (!live || i >= n) continue;
+      const uint4 gt = *reinterpret_cast<const uint4*>(base + (size_t)i * (4 * W) + 3 * W + e);
+      const float4* v = reinterpret_cast<const float4*>(Es + r * ES + e * 4);
+      auto gated = [](float x, float y, uint32_t f) -> uint32_t {
+        float2 a = __half22float2(*reinterpret_cast<const half2*>(&f));
+        half2 z = __floats2half2_rn(x / (1.f + __expf(-a.x)), y / (1.f + __expf(-a.y)));
+        return *reinterpret_cast<uint32_t*>(&z);
+      };
+      const float4 v0 = v[0], v1 = v[1];
+      *reinterpret_cast<uint4*>(out + (rl * n + i) * (size_t)W + h * D + e) =
+        make_uint4(gated(v0.x, v0.y, gt.x), gated(v0.z, v0.w, gt.y), gated(v1.x, v1.y, gt.z), gated(v1.z, v1.w, gt.w));
+    }
+    __syncwarp();
+  }
+#else
   // out = O / l * sigmoid(gate)
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
@@ -1948,6 +2009,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
       }
     }
   }
+#endif
 #endif
 }
 // GeForce Blackwell (sm_120 RTX 5090 / sm_121 GB10): f16-accum P@V + lsum flash8 (--approx only).
@@ -2373,6 +2435,19 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
   flashGridHalf<D, WARPS, false, BK, REG, MINB><<<grid, 32 * WARPS, bytes, STREAM>>>(
     qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias, 0, 0, 0, 0, FLASH_QLO, FLASH_QHI, FLASH_BIAS_ROWS);
 }
+// sm_120/sm_121 (GeForce Blackwell, 100 KB SMEM, 2x FP16-accum TC): lower flashGrid2R<48,4,48> crossover
+// from 1280 to 640 for multi-sample diffusion (rows > 1), avoiding the +821 ms L=1000->1200 flashGridHalf cliff.
+// Default-precision kernel already used for n >= 1280; --define=LF_TOK2R_SM12=0 restores baseline.
+#ifndef LF_TOK2R_SM12
+#define LF_TOK2R_SM12 640
+#endif
+// the same kernel with the e4m3 output of flashGridHalfOut8, from the same lengths. --define=LF_TOK2R_OUT8=0: flashGridHalf's alone
+#ifndef LF_TOK2R_OUT8
+#define LF_TOK2R_OUT8 1
+#endif
+inline bool flashGrid2ROut8For(int n, size_t rows) {
+  return LF_TOK2R_OUT8 && n >= (LF_TOK2R_SM12 > 0 && rows > 1 ? LF_TOK2R_SM12 : 1280) && fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>());
+}
 inline bool flashGridHalfOut8Ready() {
   static const bool ok = [] {
     if (!fp8Tensor()) return false;
@@ -2384,6 +2459,10 @@ inline bool flashGridHalfOut8Ready() {
 }
 inline void flashGridHalfOut8(const half* qkvg, const half* bias, int stride, uint8_t* out8,
                               int n, int heads, size_t rows, float scale, const float* qBias) {
+  if (flashGrid2ROut8For(n, rows)) {
+    flashGrid2RRun<48, 4, 48, 2, 1, false, false, uint8_t, true>(qkvg, bias, stride, out8, n, heads, rows, scale, qBias);
+    return;
+  }
   constexpr int D = 48, WARPS = 4, BK = 48, MINB = 4;
   dim3 grid((n + 16 * WARPS - 1) / (16 * WARPS), (unsigned)(rows * heads));
   const int bytes = 2 * faStage<D, WARPS, BK>();
@@ -2398,12 +2477,6 @@ void flashGridHalfAt(const half* qkvg, const half* bias, int stride, const float
   if (flashRegStaged()) flashGridHalfRun<D, WARPS, BK, true>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
   else flashGridHalfRun<D, WARPS, BK, false>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
 }
-// sm_120/sm_121 (GeForce Blackwell, 100 KB SMEM, 2x FP16-accum TC): lower flashGrid2R<48,4,48> crossover
-// from 1280 to 640 for multi-sample diffusion (rows > 1), avoiding the +821 ms L=1000->1200 flashGridHalf cliff.
-// Default-precision kernel already used for n >= 1280; --define=LF_TOK2R_SM12=0 restores baseline.
-#ifndef LF_TOK2R_SM12
-#define LF_TOK2R_SM12 640
-#endif
 template <int D>
 void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                          int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
