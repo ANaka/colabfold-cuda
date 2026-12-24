@@ -2388,8 +2388,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #ifndef LF_GRID_CHAIN_F8
 #define LF_GRID_CHAIN_F8 1
 #endif
-      if (LF_GRID_CHAIN_F8 && chain && !lean && f8 && ccMajor() == 12 && n <= chainMax && maxR < (size_t)n &&
-          C == 128 && Wd == 128 && !mg::splitting(pair)) {
+      if (LF_GRID_CHAIN_F8 && chain && !lean && f8 && ccOf() == 120 && n <= chainMax && maxR < (size_t)n &&
+          C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
         const size_t nk = ((size_t)n + 63) / 64 * 64;
         const size_t bytes = (size_t)n * n * (5 * Wd * 2 + 2 * Wd) + (size_t)n * Wd * nk + 128 * 4 * Wd * sizeof(half);
         const char* key = strcmp(MEM_PHASE, "confidence") == 0 ? "grid.chain.conf" : "grid.chain";
