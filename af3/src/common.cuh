@@ -3295,13 +3295,23 @@ inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const half* A, i
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.a, B, pl.b, &zero, Cm, pl.c, Cm, pl.c, &pl.algo, nullptr, 0, STREAM));
   return true;
 }
-// the projections that take tile 20. A small card (an RTX PRO 4000): every wide one from 1,000 rows. On an RTX PRO 6000 cuBLAS
+inline int gemm16Sms() { static const int s = [] { int d = 0, m = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&m, cudaDevAttrMultiProcessorCount, d)); return m; }(); return s; }
+// the projections that take a tile of cuBLASLt's. A small card (an RTX PRO 4000): every wide one from 1,000 rows. On an RTX PRO 6000 cuBLAS
 // picks tile 23 or 24 by itself for most of those, and 20 is 2-12% behind it (OpenDDE's trunk +1.0%, its diffusion +4.0%): left are
 // 768 -> 3,072 and 4,608 to 4,000 rows (-8 to -20%) and 384 -> 1,536 at 1,000 to 1,400 (-4 to -25%); every shape of five models timed
 inline bool gemm16LtLinear(size_t rows, int in, int out) {
   if (rows < 1000 || rows > INT_MAX || in < 384 || out < 768) return false;
-  static const bool big = [] { int d = 0, m = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&m, cudaDevAttrMultiProcessorCount, d)); return m >= 150; }();
+  const bool big = gemm16Sms() >= 150;
   return !big || (in == 768 && out >= 3072 && rows <= 4500) || (in == 384 && out == 1536 && rows <= 2000);
+}
+// The tile linear() tries first: 24 (256 x 128) or 20 (128 x 128), by the waves each fills on this card. A wave of 24 takes about
+// 1.8 of 20's, so a part-filled last wave decides. On an RTX PRO 4000 (70 SMs), 2,304 and 3,072 columns, 1,000 to 6,000 rows: 24
+// takes up to 15% less where the rule picks it. It holds on an RTX PRO 6000 (188) for the seven
+// shapes timed that gemm16LtLinear lets through: 24 at 3,904 rows, 20 at 2,000 and 4,000
+inline int gemm16First(int m, int n) {
+  const int sms = gemm16Sms();
+  const auto waves = [&](int tm) { const long long b = (long long)((m + tm - 1) / tm) * ((n + 127) / 128); return (b + sms - 1) / sms; };
+  return 9 * waves(256) <= 5 * waves(128) ? 24 : 20;
 }
 // Row-major Y[rows x out] = X[rows x in] W + beta Y, W (in,out) or (out,in) if transposed.
 // X and W in T (W's f16 copy for half); Y in TY; f32 accumulation always.
@@ -3317,8 +3327,8 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
   if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
-    if (!transposed && beta == 0.f && gemm16LtLinear(rows, in, out) &&
-        gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out, 20)) return;
+    if (!transposed && beta == 0.f && LF_F16_LT && ccMajor() == 12 && gemm16LtLinear(rows, in, out) &&
+        gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out, gemm16First(out, (int)rows))) return;
   bool tf32 = std::is_same_v<T, float> && F32_TF32;
   CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one,
                   Wp, cudaType<T>(), transposed ? in : out, X, cudaType<T>(), in, &beta,
