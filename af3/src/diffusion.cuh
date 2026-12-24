@@ -3680,6 +3680,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         } else if (useTokV512 && !w8.scV512) {
           CK(keptMalloc(&w8.scV512, (size_t)NVG * sizeof(float)));
           scaleColScV512K<<<blocks(NVG), 256, 0, STREAM>>>(w8.sc, w8.scV512, NVG, Wd);
+          pdlMarkPack();
         }
         if (!dualDone)
           dgemm90::launchQuantRowE4(at(x, C), x8, xSc, (int)grows, C);

@@ -255,7 +255,6 @@ atomAtt2HDenseRsK(const __grid_constant__ Params p) {
   mma_qk_rs_m64n128k16(d, q3a, db0 + 6ull);
   asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
   asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
 
   half* sg = reinterpret_cast<half*>(sK) + warp * 512;
   {
@@ -459,7 +458,6 @@ atomAtt2HDenseRsHaccK(const __grid_constant__ Params p) {
   mma_qk_rs_m64n128k16_h16(d, q3a[0], q3a[1], q3a[2], q3a[3], db0 + 6ull);
   asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
   asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
 
   const int Wd = p.heads * 32, W2 = 2 * Wd;
   const unsigned smp2 = (ORD == 0) ? (unsigned)blockIdx.y : (unsigned)blockIdx.x;
