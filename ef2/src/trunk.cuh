@@ -383,7 +383,10 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
   }
   // (the Hopper path on a bf16 pair computes the output gate in its output kernel: no t2)
   const bool hopGated = std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16> && C == tri90::CZ && tri90::use(L) && PAIR16 && !fp8Tensor();
-  half* t2 = hopGated ? nullptr : scratch<half>("ftri.t2", plane * C);
+  // (...and the FP8 path below has a gate of its own, e4m3: it returns on every route and read no t2, 512 bytes a pair of tokens held for
+  // nothing - KITE's find)
+  const bool f8Gated = std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16> && fp8Tensor();
+  half* t2 = hopGated || f8Gated ? nullptr : scratch<half>("ftri.t2", plane * C);
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
     // FP8 operands where the card has FP8 tensor instructions (fp8Tensor): both directions in the outgoing layout - the
     // incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3 GEMM into the bf16 product
@@ -988,7 +991,10 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     // (Hopper's kernels on a bf16 pair hold the a/b planes and the product alone - three plane-sized bf16 buffers, on planes padded to 16)
     const bool hop = C == tri90::CZ && tri90::use(L) && PAIR16 && bf16Mma() && !fp8Tensor();
     const size_t plane16 = (size_t)((L + 15) / 16 * 16) * ((L + 15) / 16 * 16);
+    // (the FP8 path: a, b and the gate a byte each, the product two)
+    const bool f8 = C == 256 && bf16Mma() && fp8Tensor() && L >= fused256MinTokens() && fused256Fits();
     if (hop ? !roomFor(3 * plane16 * C * 2, { "ftri.ab90", "ftri.ab90f8", "ftri.prod", "ftri.prod8" })
+        : f8 ? !roomFor(5 * plane16 * C, { "ftri.a8", "ftri.b8", "ftri.t28", "ftri.prod" })
             : !roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri." });
       if (C == 256 && L >= fused256MinTokens() && fused256Fits() &&
