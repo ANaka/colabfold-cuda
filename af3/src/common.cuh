@@ -2132,7 +2132,9 @@ inline void trunkPdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem,
 // --fp8 on an Ampere card (compute capability 8.0 to 8.8): its INT8 tensor instructions (mma.sync m16n8k32 s8, twice the f16 rate) where a
 // kernel has that form. Asked for alone: the default stays 16-bit there
 static __global__ void int8ProbeK() {}
+inline bool INT8_HELD = false;      // (a model kept in 16-bit under --fp8: the full ESMFold2, whose row-split trunk takes the shared kernels)
 inline bool int8Asked() {
+  if (INT8_HELD) return false;
   static const bool on = [] {
     if (!proc().fp8Asked || proc().noFp8 || proc().f32 || ccOf() < 80 || ccOf() >= 89) return false;
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, int8ProbeK));
